@@ -1,0 +1,5 @@
+id = "fuzz-realm"
+name = "Synthetic "
+content_url = "https://#ontent.exa~mple.inva{{d/"
+content_keys = [{ id = "f4ae9af00359a128", key = "rQ8SBIv1pTljYW7SkqEdzgY=" }]
+login = { host = "login%ex.mpli{d", port = 15100 }

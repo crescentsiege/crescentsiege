@@ -1,0 +1,7 @@
+format = 1
+langery_s = 1
+
+[[realm]]
+id = "alpha"
+bel = "Alphi"
+source = "file:/o:_/opavo+"

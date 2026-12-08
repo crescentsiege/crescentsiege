@@ -1,0 +1,5 @@
+id = "vuzz-rlm"
+name = "Synthetic Fuzlm"
+content_url = "https://contentvalid/"
+content_keys = [{ id = "f2ae9af00359a128", key = "rQ8SBIv1pTnjYW7SkqEdSBIv1pTnjYW7SkqEdxLAeFMSo3BK2ddddddddddddvPs/TzgY=" }]
+login = { host = "login(exe\xeaxe\xdample.i", port = 15100 }

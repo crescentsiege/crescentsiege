@@ -1,0 +1,5 @@
+id = "fuzz-realm"
+name = "Synthetic Fuzz Realm"
+content_url = "h:p/tst/						﻿		alid/"
+content_keys = [{ id  ="f1ae9af00358a128", key = "rQ8SBIv1pTnjYW7SkqEdxLAeFMSo6BK2gvKvPs/TzgY=<" }]
+login = { host = "login֚xamp.invalid", port = 15:00 }

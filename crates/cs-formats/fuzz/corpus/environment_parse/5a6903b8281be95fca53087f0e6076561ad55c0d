@@ -1,0 +1,10 @@
+format = 1
+
+[sky]
+sun_disc = "sky/d%"
+sun_flare = "sky/flare.ktx2"
+moon = "sky/moon.ktx2"
+
+[[weater.preset]]
+id = 1
+role = "base"

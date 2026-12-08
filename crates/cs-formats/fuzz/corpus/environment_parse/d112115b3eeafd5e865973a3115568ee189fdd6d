@@ -1,0 +1,11 @@
+format = 1
+
+[sky]
+sun_disc = "sky/dsc.ktx1"
+sun_glouds-b.ktx2"]
+
+[wmather]
+snowglouds-b.ktx2"]
+
+[wmather]
+snow_textur_texture = "sky/snow.ktxsky/disc.ktx1 = "base"

@@ -1,0 +1,4 @@
+panel_axis_quirk = true
+sun_cull_square = true
+star_size = 2.0
+cloud_changes = "by_set"

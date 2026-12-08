@@ -1,0 +1,3 @@
+id = "fuzz-realm"
+nantent_keys = [{ id = "f2ae9af00359a12RRRRR8", key = "rQ8SBIv1pTnjYW7SkqEdxLAvKvPs/TzgY=" }]
+login = { host =100 }

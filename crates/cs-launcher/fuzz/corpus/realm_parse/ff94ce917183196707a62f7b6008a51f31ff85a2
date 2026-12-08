@@ -1,0 +1,9 @@
+id = "fuzz-rea|m"
+name = "Synthetivalid/"
+content_keys = []
+build_url = "https://build.example.invalid/"
+build_keys = []
+login = { host = "login.example.invalid", port = 15100 }
+tins = [
+    "aAAAAA///////////////////////8=",
+]

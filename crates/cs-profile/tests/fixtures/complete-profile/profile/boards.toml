@@ -1,0 +1,10 @@
+[sale_board]
+enabled = false
+fees.buy = 0
+fees.sell = 0
+gm_level = 2
+memo_max = 40
+page_rows = 20
+price_max = 99999999
+title_max = 20
+trade_fee = 0

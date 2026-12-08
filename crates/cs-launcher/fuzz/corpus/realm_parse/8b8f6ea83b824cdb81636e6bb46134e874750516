@@ -1,0 +1,10 @@
+id = "fuzz-realm"
+name = "Synthetic Fu.exampple.invalid/"
+login_keys = []
+login = { hosti = "login.example.invalid", port = 15100 }
+tls_pins = [
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAst:",
+    "////////AAst:",
+    "///////////////AAAAAAAAAAAAAAAst:",
+    "///////////////////&/////////////////////////9=",
+]

@@ -1,0 +1,21 @@
+column = [
+    { name = "id", type = "u32", key = true, min = 0, max = 15 },
+    { name = "key", type = "string", max_len = 32, unique = true },
+    { name = "kind", type = "enum", values = ["worn", "bag", "extra", "storage", "companion"] },
+    { name = "size", type = "u16", min = 1, max = 1024, default = 1 },
+    { name = "pages", type = "u8", min = 1, max = 32, default = 1 },
+    { name = "enabled_by", type = "record", nullable = true, fields = [
+        { name = "area", type = "u8" },
+        { name = "index", type = "u16" },
+    ] },
+    { name = "accept", type = "string", max_len = 4096, default = "" },
+    { name = "place_accept", type = "list<string>", max_len = 4096, max_items = 32, default = [] },
+    { name = "distinct", type = "string", nullable = true },
+    { name = "weight", type = "bool", default = true },
+    { name = "destroy", type = "bool", default = true },
+    { name = "repair", type = "bool", default = true },
+    { name = "trade", type = "bool", default = true },
+    { name = "sell", type = "bool", default = true },
+    { name = "use", type = "bool", default = true },
+    { name = "locked_out", type = "bool", default = false },
+]

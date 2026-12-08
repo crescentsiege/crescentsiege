@@ -1,0 +1,560 @@
+# cs-profile changelog
+
+Format and public-interface changes (ARCH-012).
+
+## Unreleased
+
+- `mch.stall.browse_failures` rows take `text = ""` like `mch.stall.refusals` and `.add_failures`; in all three lists a non-empty `text` must be a string ID (2J, Q-1620).
+- Declare `iwn.trade.asking_colour` (u32, default 0xFFFFFFFF) and the optional string `items.trade.asking` (`{self}`, `{other}`), printed on sending `TradeAsk` (IWN-081, Q-1621).
+
+- `iwn.status.warnings` rows gain the optional `box` flag (default false): the warning opens an OK message box instead of printing a line (IWN-033, Q-1600).
+
+- Add `ItemProfile::load_with_rule_exports` to load structured item options and validate rule exports (ARCH-055, issue #12).
+
+- Resolve front-end string references against the default language's compiled namespace assets (STR-004, STR-005, Q-290).
+
+- Load the front-end, controls, and settings profile files. Register creation and form tables, validate camera paths, and expose the player settings schema (GST-012/013, GST-083, GST-110–113, GST-180–182, GST-190, INP-031/072/160–162, SET-001/005/006/040/041).
+- Store audio profile defaults under `audio.defaults.*` to distinguish them from player settings. Existing top-level keys in `profile/audio.toml` still load.
+
+- Register localization and player-text limits, the blocked-name word table, and the optional font role file with profile API 1.0 (STR-004, STR-020, STR-030, STR-031).
+
+- Add registrar hooks for UI, fonts, front end, controls and settings (ARCH-040, TBL-010, SET-041).
+- Register UI defaults and validate the optional `profile/ui/windows.toml` descriptor (LAY-040, LAY-041, UIS).
+- Register `ui.text.wrap` with `plain` as the default and `carry` as an opt-in (UIS-033, Q-319).
+
+### Profile API 1.28
+
+- Declare `client.window_icon` in `profile/client.toml`, an optional texture asset ID (unset by default): the window icon, RGBA, square, each side at most 256 px. Unset means no icon. `engine::window::load_icon` decodes and checks it; the decoder shared with hardware cursors is `engine::cursors::decode_rgba` (PLAT-013, Q-1567).
+
+### Profile API 1.27
+
+- Declare the nullable NPC template column `reach_radius` (f32, m, 0–100, no default): the radius players' strikes measure to (WLD-080), sent as `EntitySpawn.reach_radius`. When null, `body_radius` is used (SVD-001, Q-1561).
+
+### Profile API 1.26
+
+- `iwn.money_text` and `iwn.weight_text` are string IDs (STR-002), not literal templates. They default to the built-in strings `items.money_text` (`{money:int:grouped}`) and `items.weight_text` (`{weight} / {capacity}`). The named string is looked up in the player's language, then the default language, then the built-in English text, and is formatted as before (IWN-008, Q-1556).
+
+### Profile API 1.25
+
+- `items.worn_out`, `items.broken` and `items.expired` take the placeholder `{item}`, which the client already supplies (IWN-100, engine#57).
+- Declare `wkc.cloak.grade`, an optional string with argument `{grade}` that wraps CSC-014's grade line in the cloak shop's `text_grade`. When unset, the bare line shows (WKC-109, WKC-110, Q-1550).
+
+### Profile API 1.24
+
+- Add `place = { scaled = { fonts = false } }` in `profile/ui/windows.toml` to stretch windows from their design size to the viewport, with optional font scaling (LAY-041, Q-1537).
+- Declare `hotkeys.shared_slots` and `hotkeys.window.frame_over_slots`, both defaulting to false (INP-034, SKC-032, Q-1538).
+- Declare `entities.own_swing` (`on_result` by default, or `predicted`) to time own swings using the server's attack interval (ENT-060, Q-1539).
+- Declare `controls.chase_after_swing` (false by default) to wait for the own swing interval before turning and chasing (INP-085, Q-1541).
+
+### Profile API 1.23
+
+- Replace `blc.tips.font` with `blc.tips.role` and interpret level-tip sizes in points (BLC-033).
+- Declare party and familiar text effects and use the drop shadow for hotkey counts (NQP-060, FAM-130, SKC-032).
+- Declare name visibility, character-pass world text, report style and banner line gap settings (HUD-014, HUD-070, HUD-081, HUD-139).
+- Declare the unknown markup and shadowed multiline text switches (UIS-033, UIS-063).
+- Add `entities.shadow.lod_max`, `mask_frame`, `large_raster`, `angle_rule`, `fold_keep`, `mask_fill`
+  and `pass` (ENT-114, ENT-130). Old profiles use the existing shadow modes.
+- Add `cull.shape_sphere_scale` to select the axis scale for the shape frustum sphere (MESH-045).
+
+### Profile API 1.22
+
+- Declare `preview.npcs` in `profile/world/item_extras.toml` to open the merchant preview for listed NPC templates (MAP-854, Q-988).
+- Apply `iwn.area_kinds` overrides per window, preserving defaults for windows with no applicable row (IWN-002, Q-988, MAP-783).
+
+### Profile API 1.21
+
+- Expose ordered `{ control }` records in `menu_allowed`'s `menu.choices` (MCS-081).
+- Declare optional `bag_free` (u16) on character and player views (WLD-110).
+
+### Profile API 1.20
+
+- Declare the server-role `profile/world/helper.toml` file and its `helper_world` value group (PKG-034).
+- Declare the town return switches, cooldown, zone lists and minimum HP percentage (HLS-001).
+- Declare the town point records and ordered fallback sources (HLS-002).
+- Declare the recommendation cooldown (HLS-010).
+
+### Profile API 1.19
+
+- `fam.lines.<name>`, `fam.texts.<name>` and `fam.stance_lines.<stance>` accept a `{ text, colour }` record (u32 ARGB) besides the string ID; `colour` overrides the default colour (FAM-024, FAM-130, Q-976).
+- Declare `profile/ui/companions.toml` (PKG-034).
+- Declare `fam.windows.<w>.ids` (FAM-001).
+- Declare `fam.windows.<w>.search` (FAM-001).
+- Declare `fam.tooltip.rows` (FAM-011).
+- Declare `fam.tooltip.progress_format` (FAM-011).
+- Declare `fam.tooltip.satiety_format` (FAM-011).
+- Declare `fam.tooltip.name` (FAM-011).
+- Declare `fam.tooltip.level` (FAM-011).
+- Declare `fam.tooltip.progress` (FAM-011).
+- Declare `fam.tooltip.satiety` (FAM-011).
+- Declare `fam.entity.owner_line` (FAM-020).
+- Declare `fam.gone_lines.<reason>` (FAM-023).
+- Declare `fam.lines.hp_lost` (FAM-024).
+- Declare `fam.lines.hp_gained` (FAM-024).
+- Declare `fam.lines.mp_spent` (FAM-024).
+- Declare `fam.lines.mp_gained` (FAM-024).
+- Declare `fam.lines.hit` (FAM-024).
+- Declare `fam.lines.healed` (FAM-024).
+- Declare `fam.lines.experience` (FAM-024).
+- Declare `fam.lines.experience_lost` (FAM-024).
+- Declare `fam.lines.<name>.enabled` (FAM-024).
+- Declare `fam.lines.colour` (FAM-024).
+- Declare `fam.lines.lost_colour` (FAM-024).
+- Declare `fam.lines.gained_colour` (FAM-024).
+- Declare `fam.texts.none` (FAM-030).
+- Declare `fam.window.blocked_by` (FAM-030).
+- Declare `fam.window.close_only_by` (FAM-030).
+- Declare `fam.window.closes` (FAM-030).
+- Declare `fam.window.page_offset` (FAM-031).
+- Declare `fam.vitals.value` (FAM-032).
+- Declare `fam.lines.fed` (FAM-034).
+- Declare `fam.skills.per_page` (FAM-035).
+- Declare `fam.skills.locked_icon` (FAM-035).
+- Declare `fam.skills.auto` (FAM-035).
+- Declare `fam.skills.no_auto` (FAM-035).
+- Declare `skills.tooltip.no_mp` (FAM-035).
+- Declare `skills.tooltip.mp` (FAM-035).
+- Declare `skills.tooltip.level` (FAM-035).
+- Declare `fam.bar.slots` (FAM-050).
+- Declare `fam.texts.not_familiar_skill` (FAM-050).
+- Declare `fam.bar.snap` (FAM-051).
+- Declare `fam.skills.aim_at_target` (FAM-052).
+- Declare `fam.bar.flash` (FAM-053).
+- Declare `fam.bar.auto_interval` (FAM-053).
+- Declare `fam.bar.stance_cycle` (FAM-054).
+- Declare `fam.bar.keys` (FAM-055).
+- Declare `fam.stance_lines.<stance>` (FAM-056).
+- Declare `fam.stance_colour` (FAM-056).
+- Declare `fam.quiet_reasons` (FAM-056).
+- Declare `fam.codes.<code>` (FAM-056).
+- Declare `fam.box_codes` (FAM-056).
+- Declare `fam.vitals.anchor` (FAM-060).
+- Declare `fam.vitals.delay` (FAM-060).
+- Declare `fam.vitals.rate` (FAM-060).
+- Declare `fam.vitals.satiety` (FAM-060).
+- Declare `fam.vitals.status_size` (FAM-061).
+- Declare `fam.hp_low` (FAM-062).
+- Declare `fam.commands.roles` (FAM-070).
+- Declare `fam.commands.only_without_familiar` (FAM-070).
+- Declare `fam.commands.show_values` (FAM-070).
+- Declare `fam.commands.mode` (FAM-070).
+- Declare `fam.commands.list` (FAM-070).
+- Declare `fam.stance_names.<stance>` (FAM-070).
+- Declare `fam.speech.timeout` (FAM-090).
+- Declare `fam.helper.events` (FAM-090).
+- Declare `fam.balloon.offset` (FAM-091).
+- Declare `fam.balloon.time` (FAM-091).
+- Declare `fam.balloon.fade` (FAM-091).
+- Declare `fam.idle_time` (FAM-093).
+- Declare `fam.percent_format` (FAM-130).
+- Declare `fam.commands.dismiss` (FAM-130).
+- Bind `fam.tooltip.name` with built-in English text (FAM-132).
+- Bind `fam.tooltip.level` with built-in English text (FAM-132).
+- Bind `fam.tooltip.progress` with built-in English text (FAM-132).
+- Bind `fam.tooltip.satiety` with built-in English text (FAM-132).
+- Bind `fam.lines.hp_lost` with built-in English text (FAM-132).
+- Bind `fam.lines.hp_gained` with built-in English text (FAM-132).
+- Bind `fam.lines.mp_spent` with built-in English text (FAM-132).
+- Bind `fam.lines.mp_gained` with built-in English text (FAM-132).
+- Bind `fam.lines.hit` with built-in English text (FAM-132).
+- Bind `fam.lines.healed` with built-in English text (FAM-132).
+- Bind `fam.lines.experience` with built-in English text (FAM-132).
+- Bind `fam.lines.experience_lost` with built-in English text (FAM-132).
+- Bind `fam.texts.none` with built-in English text (FAM-132).
+- Bind `fam.lines.fed` with built-in English text (FAM-132).
+- Bind `fam.skills.auto` with built-in English text (FAM-132).
+- Bind `fam.skills.no_auto` with built-in English text (FAM-132).
+- Bind `skills.tooltip.no_mp` with built-in English text (FAM-132).
+- Bind `skills.tooltip.mp` with built-in English text (FAM-132).
+- Bind `skills.tooltip.level` with built-in English text (FAM-132).
+- Bind `fam.texts.not_familiar_skill` with built-in English text (FAM-132).
+- Bind `fam.stance_lines.assist` with built-in English text (FAM-132).
+- Bind `fam.stance_lines.protect` with built-in English text (FAM-132).
+- Bind `fam.stance_lines.loot` with built-in English text (FAM-132).
+- Bind `fam.stance_lines.hide` with built-in English text (FAM-132).
+- Bind `fam.stance_lines.guard` with built-in English text (FAM-132).
+- Bind `fam.stance_lines.hold` with built-in English text (FAM-132).
+- Bind `fam.stance_lines.watch` with built-in English text (FAM-132).
+- Bind `fam.stance_lines.formation` with built-in English text (FAM-132).
+- Bind `fam.stance_lines.rest` with built-in English text (FAM-132).
+- Bind `fam.codes.ok` with built-in English text (FAM-132).
+- Bind `fam.codes.none` with built-in English text (FAM-132).
+- Bind `fam.codes.limit` with built-in English text (FAM-132).
+- Bind `fam.codes.too_far` with built-in English text (FAM-132).
+- Bind `fam.codes.not_allowed` with built-in English text (FAM-132).
+- Bind `fam.codes.stance` with built-in English text (FAM-132).
+- Bind `fam.codes.no_supply` with built-in English text (FAM-132).
+- Bind `fam.codes.dead` with built-in English text (FAM-132).
+- Bind `fam.codes.busy` with built-in English text (FAM-132).
+- Bind `fam.codes.hungry` with built-in English text (FAM-132).
+- Bind `fam.codes.no_target` with built-in English text (FAM-132).
+- Bind `fam.codes.other` with built-in English text (FAM-132).
+- Bind `fam.stance_names.assist` with built-in English text (FAM-132).
+- Bind `fam.stance_names.protect` with built-in English text (FAM-132).
+- Bind `fam.stance_names.loot` with built-in English text (FAM-132).
+- Bind `fam.stance_names.hide` with built-in English text (FAM-132).
+- Bind `fam.stance_names.guard` with built-in English text (FAM-132).
+- Bind `fam.stance_names.hold` with built-in English text (FAM-132).
+- Bind `fam.stance_names.watch` with built-in English text (FAM-132).
+- Bind `fam.stance_names.formation` with built-in English text (FAM-132).
+- Bind `fam.stance_names.rest` with built-in English text (FAM-132).
+- Bind `fam.stance_names.unknown` with built-in English text (FAM-132).
+- Bind `fam.commands.mode` with built-in English text (FAM-132).
+- Bind `fam.commands.dismiss` with built-in English text (FAM-132).
+
+### Profile API 1.18
+
+- Bound u64 TOML profile values to non-negative signed 64-bit integers (PKG-034, Q-975).
+
+- Move server-only item-extras keys to `profile/world/item_extras.toml` with package role `server` (PKG-034, IXS-080, Q-975).
+
+- Move server-only stalls keys to `profile/world/stalls.toml` with package role `server` (PKG-034, MCS-110, Q-975).
+
+- Declare `stall.enabled` (MCS-110).
+- Declare `stall.places` (MCS-110).
+- Declare `stall.title_max` (MCS-110).
+- Declare `stall.price_max` (MCS-110).
+- Declare `stall.forbidden_zones` (MCS-110).
+- Declare `stall.spacing` (MCS-110).
+- Declare `stall.move_tolerance` (MCS-110).
+- Declare `stall.close_when_empty` (MCS-110).
+- Declare `stall.setup_timeout` (MCS-110).
+- Declare `stall.range` (MCS-110).
+- Declare `stall.browsers_max` (MCS-110).
+- Declare `stall.advert_scope` (MCS-110).
+- Declare `stall.styles` (MCS-110).
+- Declare `mall.enabled` (MCS-110).
+- Declare `mall.balance_max` (MCS-110).
+- Declare `mall.deliver` (MCS-110).
+- Declare `mall.play_points` (MCS-110).
+- Declare `mall.play_minutes` (MCS-110).
+- Declare `mall.play_daily_max` (MCS-110).
+- Declare `mall.log_days` (MCS-110).
+- Declare `form_choice.timeout` (IXS-080).
+- Declare `showcase.delay` (IXS-080).
+- Declare `char_seal.enabled` (IXS-080).
+- Declare `char_seal.seal_items` (IXS-080).
+- Declare `char_seal.sealed_items` (IXS-080).
+- Declare `char_seal.result` (IXS-080).
+- Declare `char_seal.result_state` (IXS-080).
+- Declare `char_seal.cost` (IXS-080).
+- Declare `char_seal.min_level` (IXS-080).
+- Declare `char_seal.code_service` (IXS-080).
+- Declare `fortune.enabled` (IXS-080).
+- Declare `fortune.cards` (IXS-080).
+- Declare `fortune.per_day` (IXS-080).
+- Declare `fortune.timeout` (IXS-080).
+- Declare `fortune.cast_on_end` (IXS-080).
+- Declare `mch.notice_colour` (MCH-080).
+- Declare `mch.stall.notice_colour` (MCH-080).
+- Declare `mch.stall.blocked_by` (MCH-080).
+- Declare `mch.stall.silent_codes` (MCH-080).
+- Declare `mch.stall.refusals` (MCH-080).
+- Declare `mch.stall.price_digits` (MCH-080).
+- Declare `mch.stall.add_failures` (MCH-080).
+- Declare `mch.stall.browse_failures` (MCH-080).
+- Declare `mch.stall.refused_windows` (MCH-080).
+- Declare `mch.stall.advert_interval` (MCH-080).
+- Declare `mch.stall.styles` (MCH-080).
+- Declare `mch.stall.board_range` (MCH-080).
+- Declare `mch.stall.board_when` (MCH-080).
+- Declare `mch.stall.board_raise` (MCH-080).
+- Declare `mch.stall.plate` (MCH-080).
+- Declare `mch.stall.browse_idle` (MCH-080).
+- Declare `mch.mall.blocked_by` (MCH-080).
+- Declare `mch.mall.confirm` (MCH-080).
+- Declare `mch.mall.box_codes` (MCH-080).
+- Declare `mch.mall.deliver_bag` (MCH-080).
+- Declare `ixc.form.empty_groups` (IXC-080).
+- Declare `ixc.form.group_text` (IXC-080).
+- Declare `ixc.form.group_colour` (IXC-080).
+- Declare `ixc.form.group_colour_low` (IXC-080).
+- Declare `ixc.form.row_colour` (IXC-080).
+- Declare `ixc.form.focus_colour` (IXC-080).
+- Declare `ixc.form.focus_margin` (IXC-080).
+- Declare `ixc.form.in_form_text` (IXC-080).
+- Declare `ixc.form.level_text` (IXC-080).
+- Declare `ixc.form.confirm` (IXC-080).
+- Declare `ixc.preview.tab_layout` (IXC-080).
+- Declare `ixc.preview.tabs` (IXC-080).
+- Declare `ixc.preview.tab_marker` (IXC-080).
+- Declare `ixc.preview.subtab_label_controls` (IXC-080).
+- Declare `ixc.preview.page_format` (IXC-080).
+- Declare `ixc.preview.start_angle` (IXC-080).
+- Declare `ixc.preview.turn_speed` (IXC-080).
+- Declare `ixc.preview.height` (IXC-080).
+- Declare `ixc.preview.light` (IXC-080).
+- Declare `ixc.preview.store_action` (IXC-080).
+- Declare `ixc.showcase.name_controls` (IXC-080).
+- Declare `ixc.showcase.fade_in` (IXC-080).
+- Declare `ixc.showcase.hold` (IXC-080).
+- Declare `ixc.showcase.fade_out` (IXC-080).
+- Declare `ixc.seal.intro` (IXC-080).
+- Declare `ixc.seal.money_format` (IXC-080).
+- Declare `ixc.seal.refused_states` (IXC-080).
+- Declare `ixc.seal.confirm_seal` (IXC-080).
+- Declare `ixc.seal.confirm_unseal` (IXC-080).
+- Declare `ixc.seal.slot_format` (IXC-080).
+- Declare `ixc.seal.slot_empty` (IXC-080).
+- Declare `ixc.seal.code_max` (IXC-080).
+- Declare `ixc.seal.code_cancellable` (IXC-080).
+- Declare `ixc.seal.code_missing` (IXC-080).
+- Declare `ixc.seal.no_slot` (IXC-080).
+- Declare `ixc.seal.sealed` (IXC-080).
+- Declare `ixc.seal.released` (IXC-080).
+- Declare `ixc.seal.seal_failed` (IXC-080).
+- Declare `ixc.seal.release_failed` (IXC-080).
+- Declare `ixc.seal.info_failed` (IXC-080).
+- Declare `ixc.seal.ok_colour` (IXC-080).
+- Declare `ixc.seal.error_colour` (IXC-080).
+- Declare `ixc.seal.sound` (IXC-080).
+- Declare `ixc.seal.tooltip.rows` (IXC-080).
+- Declare `ixc.seal.progress_format` (IXC-080).
+- Declare `ixc.seal.tooltip.replace` (IXC-080).
+- Declare `ixc.seal.info_interval` (IXC-080).
+- Declare `ixc.seal.info.strings` (IXC-080).
+- Declare `ixc.seal.info.page_labels` (IXC-080).
+- Declare `ixc.fortune.greeting` (IXC-080).
+- Declare `ixc.fortune.rate` (IXC-080).
+- Declare `ixc.fortune.fade_strings.pick` (IXC-080).
+- Declare `ixc.fortune.fade_strings.card` (IXC-080).
+- Declare `ixc.fortune.fade_strings.result` (IXC-080).
+- Declare `ixc.fortune.pick_offset` (IXC-080).
+- Declare `ixc.fortune.light` (IXC-080).
+- Declare `ixc.fortune.loops` (IXC-080).
+- Declare `ixc.fortune.cycle` (IXC-080).
+- Declare `ixc.fortune.final` (IXC-080).
+- Declare `ixc.fortune.final_hold` (IXC-080).
+- Declare `ixc.fortune.escape` (IXC-080).
+- Declare `mch.windows.<window>.ids` (MCH-080).
+- Declare `mch.windows.<window>.search` (MCH-080).
+- Declare `mch.cells.<window>` (MCH-080).
+- Declare `ixc.windows.<window>.ids` (IXC-080).
+- Declare `ixc.windows.<window>.search` (IXC-080).
+- Declare `ixc.cells.<window>` (IXC-080).
+- Declare the `mall_offers` table (MCS-051).
+- Declare the `preview_items` table (IXC-022).
+- Declare the `fortunes` table (IXS-010).
+- Declare the `fortune_weights` table (IXS-010).
+- Declare the `fortune_cards` table (IXS-010).
+- Declare the `items.trade.block.on` string binding (MCH-010).
+- Declare the `items.trade.block.off` string binding (MCH-010).
+- Declare the `items.stall.cannot` string binding (MCH-080).
+- Declare the `items.stall.full` string binding (MCH-022).
+- Declare the `items.stall.count_prompt` string binding (MCH-022).
+- Declare the `items.stall.price_prompt` string binding (MCH-080).
+- Declare the `items.stall.confirm_price` string binding (MCH-022).
+- Declare the `items.stall.confirm_buy` string binding (MCH-042).
+- Declare the `items.stall.quit_confirm` string binding (MCH-080).
+- Declare the `items.stall.opened` string binding (MCH-025).
+- Declare the `items.stall.closed` string binding (MCH-025).
+- Declare the `items.stall.advert_location` string binding (MCH-026).
+- Declare the `items.stall.bought` string binding (MCH-042).
+- Declare the `items.stall.sold` string binding (MCH-044).
+- Declare the `items.mall.balance` string binding (MCH-051).
+- Declare the `items.mall.confirm` string binding (MCH-052).
+- Declare the `items.mall.bought` string binding (MCH-052).
+- Declare the `ixc.form.group` string binding (IXC-011).
+- Declare the `ixc.form.in_form` string binding (IXC-080).
+- Declare the `ixc.form.too_low` string binding (IXC-080).
+- Declare the `ixc.form.confirm_text` string binding (IXC-080).
+- Declare the `ixc.preview.all` string binding (IXC-080).
+- Declare the `ixc.preview.page` string binding (IXC-022).
+- Declare the `ixc.seal.intro_text` string binding (IXC-080).
+- Declare the `ixc.seal.money` string binding (IXC-042).
+- Declare the `ixc.seal.confirm_seal_text` string binding (IXC-080).
+- Declare the `ixc.seal.confirm_unseal_text` string binding (IXC-080).
+- Declare the `ixc.seal.slot` string binding (IXC-044).
+- Declare the `ixc.seal.empty` string binding (IXC-080).
+- Declare the `ixc.seal.text.code_missing` string binding (IXC-080).
+- Declare the `ixc.seal.text.no_slot` string binding (IXC-080).
+- Declare the `ixc.seal.text.sealed` string binding (IXC-080).
+- Declare the `ixc.seal.text.released` string binding (IXC-080).
+- Declare the `ixc.seal.text.seal_failed` string binding (IXC-080).
+- Declare the `ixc.seal.text.release_failed` string binding (IXC-080).
+- Declare the `ixc.seal.text.info_failed` string binding (IXC-080).
+- Declare the `ixc.fortune.greeting_text` string binding (IXC-060).
+
+### Profile API 1.17
+
+- Declare the shared `companion_kinds` table and validate its NPC template and familiar item back-reference. Require 1–16 explicit stances and resolve a null summon stance to the first accepted stance (FMS-001, Q-974).
+- Validate that item kind references resolve in `companion_kinds` (FMS-002).
+- Validate accepted and initial stances against the companion role (FMS-040).
+- Validate summon effects against guard rows in `companion_kinds` and register `guards.limit` (FMS-110).
+- Register shared familiar slot and loot supply keys in `profile/companions.toml` and the server keys in `profile/world/companions.toml` (FMS-150, Q-974).
+- Declare `familiar_experience_next` and `familiar_loot_wanted` (FMS-140).
+- Declare `stall_allowed`, `stall_item_allowed`, `stall_style`, `stall_board`, `stall_fee`, `stall_buy_allowed`, `menu_allowed` and `mall_open_allowed`. Pass `stall_board` one optional item instance, count and price record per stall place (MCS-100, Q-974).
+- Declare `form_choice_allowed`, `item_gained`, `seal_code_check`, `seal_allowed`, `unseal_allowed` and `fortune_draw` (IXS-070).
+- Declare English defaults for the server familiar and guard bindings (FAM-132).
+- Register `familiars.none_worn` (FMS-020).
+- Register `familiars.none` and `familiars.not_familiar_skill` (FMS-052).
+- Register `familiars.loot_too_far` (FMS-081).
+- Register `familiars.limit` and `familiars.cannot_hatch` (FMS-100).
+- Register `familiars.name_invalid` and `familiars.name_taken` (FMS-101).
+- Register the mall purchase refusal IDs `items.mall.limit` and `items.mall.no_points` (MCS-061).
+- Register the mall storage delivery detail `items.mall.to_storage` (MCS-062).
+- Register `items.form.too_low` and `items.form.in_form` (IXS-003).
+- Register `items.fortune.used` (IXS-011).
+- Register `items.seal.nation` (IXS-043).
+- Register `items.seal.leader`, `items.seal.office` and `items.seal.level` (IXS-044).
+
+### Profile API 1.16
+
+- Add the HUD command action `wkc.ruler`. It matches the command row's `word` string ID against `wkc.ruler.commands` (WKC-096, engine issue #44).
+- Register `wkc.ruler.exp_rates_text`, `wkc.ruler.coin_rates_text`, `wkc.ruler.same_weather` and `wkc.ruler.clear_only` for local ruler-command validation (WKC-096, WKC-120).
+- Register optional `wkc.siege.fee_prompt` for the `request:set_fee` entry box (WKC-105, Q-973).
+- Register optional `wkc.siege.fee_changed` for the confirmed fee, formatted with digit grouping (WKC-105, Q-973).
+
+### Profile API 1.15
+
+- Register the `wkc.arena.leave` HUD command (WKC-075) and optional duel text bindings (WKC-070, WKC-071, WKC-120).
+
+### Profile API 1.14
+
+- `iwn.status.warnings` rows gain the optional `zone_rule_not` flag, which keeps a warning silent in zones whose current hostility row is in `wkc.zone_rule_not` (WKC-030).
+- Add the `npc_menus` choice action `party_board`, which opens the party board on the client like HUD-118's `server` `board` command (ISV-060, Q-970).
+
+### Profile API 1.13
+
+- Declare map-vote page views (WKC-086, engine issue #44).
+  Profiles targeting 1.13 or later must give each map-vote page a distinct named view.
+  Profiles targeting 1.12 or earlier can still omit it.
+- Register `clans.no_clan`, `clans.member_count` (CSC-021).
+- Register `clans.remove_confirm` (CSC-023).
+- Register `clans.create.prompt`, `clans.create.taken`, `clans.create.confirm`, `clans.create.in_clan`, `clans.create.cost_line` (CSC-030 to CSC-032).
+- Register `clans.invite.question` (CSC-035).
+- Register `clans.leave.confirm`, `clans.leave.chief_confirm`, `clans.disband.confirm` (CSC-036).
+- Register `clans.event.online`, `clans.event.offline`, `clans.event.joined`, `clans.event.left`, `clans.event.removed`, `clans.event.removed_self`, `clans.event.duty`, `clans.event.chief`, `clans.event.disbanded`, `clans.event.notice`, `clans.event.tier`, `clans.event.points_used`, `clans.event.symbol` (CSC-037).
+- Register `clans.points.too_low_text`, `clans.points.too_high_text` (CSC-041).
+- Register `clans.points.method_text.auto`, `clans.points.method_text.free` (CSC-042).
+- Register `clans.transfer.info`, `clans.transfer.none` (CSC-045).
+- Register `alliances.invite.question` (CSC-051).
+- Register `clans.war.war.question`, `clans.war.battle.question`, `clans.war.war.waiting`, `clans.war.battle.waiting` (CSC-056).
+- Register `mail.date_text`, `mail.history_date_text`, `mail.notice_subject`, `mail.reply_subject` (CSC-132 to CSC-134).
+- Register `rooms.count_text`, `rooms.event.joined`, `rooms.event.left`, `rooms.event.kicked`, `rooms.event.password_set`, `rooms.event.password_cleared`, `rooms.spam_text`, `rooms.owner_only`, `rooms.too_far`, `rooms.no_move`, `rooms.no_zone` (CSC-150 to CSC-154).
+- Register `wkc.arena.kind.clan`, `wkc.arena.kind.single`, `wkc.arena.state.waiting`, `wkc.arena.state.playing`, `wkc.arena.visit`, `wkc.arena.password_prompt` (WKC-072).
+- Register `wkc.arena.not_manager` (WKC-075).
+- Register `wkc.arena.count_prompt` (WKC-076).
+- Register `wkc.report.prompt`, `wkc.report.empty`, `wkc.report.too_long`, `wkc.question.prompt` (WKC-080).
+- Register `wkc.question.asked`, `wkc.question.answered`, `wkc.question.no_answer`, `wkc.question.detained`, `wkc.question.remaining` (WKC-082).
+- Register `wkc.election.no_ruler` (WKC-091).
+- Register `wkc.election.nominate_text`, `wkc.election.no_schedule`, `wkc.election.enter_name`, `wkc.election.bad_name` (WKC-093).
+- Register `wkc.election.no_clan` (WKC-094).
+- Register `wkc.treasury.amount`, `wkc.treasury.have_item`, `wkc.treasury.check` (WKC-097).
+- Register `wkc.introduction.default`, `wkc.introduction.too_long`, `wkc.introduction.saved`, `wkc.introduction.failed` (WKC-099).
+- Register `wkc.siege.dates`, `wkc.siege.dates_none`, `wkc.siege.cancel_confirm`, `wkc.siege.no_nation` (WKC-101).
+- Register `wkc.siege.applicants_text`, `wkc.siege.chosen_text`, `wkc.siege.fee_text` (WKC-102).
+- Register `wkc.siege.no_tax`, `wkc.siege.collect_text` (WKC-104).
+- Register `wkc.cloak.confirm` (WKC-108 and WKC-110).
+
+### Profile API 1.12
+
+- Register shared `item_props`, `item_states` and `currencies` tables (ISV-015, ISV-016, ISV-023).
+  Profiles with their own declarations for these tables must migrate to the engine schemas and recompile.
+- Register `social.gates.friend_remove` (2F §13) and the `enter_window` choice of `rooms.title_centre` (2F §16).
+
+### Profile API 1.11
+
+- Use zero-based category indices in `hud.cmd.list` (HUD-117, HLP-041, spec#123). Convert old category string IDs to ordered `hud.cmd.categories` rows and use their indices in command rows. The category table and notice line gap also load from the HUD profile file.
+- Allow typed window bindings to use explicit root paths and disable individual controls. Add service result areas and prompts, the trade money icon reference, and active status tab controls (HUD-002, IWN-015, IWN-030, IWN-089, SKC-100).
+
+### Profile API 1.10
+
+- Declare the C6 client quest, social, war, helper and board profile keys and tables
+  (NQP-013, NQP-024, NQP-040, NQP-052/053, NQP-090, CSC-170, WKC-020, WKC-041,
+  WKC-130, HLP-030, HLP-060, HLP-067, BLC-030, BLC-040, BLC-050, issue #18).
+
+### Profile API 1.9
+
+- Declare quest, clan and war tables, profile keys and rule signatures (NQS-140, CSS-150, WAR-120, issue #18).
+
+### Profile API 1.8
+
+- Register `inventory_areas`, `item_services`, `npc_menus` and `form_choices` as shared tables.
+  Validate inventory places, menu arguments and service records, and cache table conditions at profile
+  load (ISV-010, ISV-060, ISV-080, ISV-081, IXS-001, TBL-022).
+
+### Profile API 1.6
+
+- Register the WLD-110 character, entity and realm war views, and WLD-111's optional attacker HP loss.
+- Register shared move and item-condition checks, candidate equip slot IDs, shared death snapshots,
+  tagged loot owners, pickup membership and listing currency (ITM-040, ISV-031, ISV-140).
+- Register item and skill tooltip context and named arguments, client skill inputs, and server skill
+  inputs for repeat policy, overtime RNG, resurrection and home warp (IWN-051, SKC-016/040/101,
+  SKS-054/056/061/062/110, WAR-121).
+
+### Profile API 1.5
+
+- Register skill and status tables, profile settings, and rule signatures (SKS-001–010, SKS-110, SKS-120).
+- `hit_chance` and `damage` take action kind `skill`, whose action number is the skill ID (WLD-111, SKS-052, Q-800).
+- Register the six SVD-005 server item tables, the ISV-150 values in `profile/items.toml`,
+  and the ISV-140 rule signatures and defaults.
+
+### Profile API 1.4
+
+- Load client item-window settings, styles, control ID maps and search paths from
+  `profile/ui/items.toml`. Expose typed item settings and IWN-100 string descriptors, and require
+  the marked English strings for profiles that supply the file (IWN-001, IWN-002, IWN-100).
+- Expose the ISV-081 condition parser and evaluator. Cache compiled item-window conditions at profile load.
+
+### Profile API 1.3
+
+- Register the M6 world and combat keys and server rule signatures through `warp_allowed`
+  (WLD-033, WLD-050–099, WLD-110, WLD-111, WLD-120). Expose result-shape checks for `npc_action`
+  and `warp_allowed`.
+- `respawn_redirect` and WLD-111's later fields: `damage.defence_wear_amount`, `death_penalty`'s `cause`,
+  `respawn_vitals.protect_seconds`. Optional outputs default to `RuleDefault::Absent`.
+- `time.start`, the world clock's first date and hour (NQS-110), checked against `time.month_max` and
+  `time.day_max`.
+- `respawn.sources` names are distinct (WLD-120, Q-374).
+
+### Profile API 1.2
+
+- Register HUD values, window roles, HUD string IDs and placeholders, the NPC shout table, and the HUD's
+  skill icon column. Expose typed chat, notice, minimap and other HUD settings (HUD-001–199).
+- Register the client entity settings and validate `profile/entities/bindings.toml`. Expose typed bindings,
+  entity settings, LOD tables, and shared NPC and emote action numbers (ENT-050–059, ENT-130–132, CHR-051,
+  WLD-022, WLD-073).
+- Support optional values, nested lists, checked maps and alternative types in profile entries.
+
+### Profile API 1.1
+
+- Add character lifecycle, start placement, combat logout, movement validation, interest and chat declarations (SES-013, SES-015, CHA-003, CHA-004, CHA-011, WLD-002, WLD-010–013, WLD-040, WLD-120). The existing `move.report_interval` also serves the server (INP-095).
+- Register the `stats` table and optional `creation_stat_limits` table. Check stat names, row limits and references, and apply allocation bounds alongside `creation.points` (CHA-007, CHA-010, GST-110, GST-112).
+- Expose serde rule signatures and fallback data for `derive_stats` and client-side `weapon_visuals`. The profile loader can verify names exported by the rule sandbox and refuses unknown and duplicate bindings (ARCH-051, ARCH-054, ARCH-055, WLD-111, FXR-086, ITM-080).
+
+### Environment profile declarations
+
+Added the game clock and weather entries in `engine::environment` (ENV-001 to ENV-005 and ENV-072).
+See `docs/world/environment.md`.
+
+### Profile API 1.0: profile schema, loader and table extension
+
+First version of the profile format and the `cs_profile` API, documented in `docs/formats/profile.md`.
+
+- Profile API version `major.minor`, current `PROFILE_API` = 1.0. Profiles of the engine's major version and a
+  minor version not newer than the engine's load; others are refused with both versions named (ARCH-043). The
+  package manifest's integer `profile_api` is the major version (`ApiVersion::check_package_major`).
+- Layout: manifest `profile/profile.toml` (`name`, `version`, `profile_api`, `[parts]` with `values`, `tables`
+  and the reserved `rules`); value files `profile/<group>.toml`; table schema files
+  `profile/tables/<name>.schema.toml`; reserved `profile/rules/`. Unknown keys and files are errors.
+- `ProfileSchema` registry of constants, switches and bindings: dotted names, types `bool`, `int`, `float`,
+  `string`, `enum`, asset ID, `duration` and `list`, each with its range, a neutral default and a description;
+  `Registrar` functions for engine crates; `ProfileSchema::dump` (ARCH-040, ARCH-042). No entries registered.
+- `Profile::load` through the `ProfileSource` trait (`FolderSource`, `MemorySource`): strict checks with every
+  problem naming the file and key (ARCH-040); unset entries take their defaults, and a manifest-only profile
+  loads with every default (ARCH-041). `Profile::defaults` for running without a profile.
+- `EngineTables` (engine table declarations, `TableRegistrar`) and `EffectiveTables`: a profile may add tables
+  and add columns to engine tables, but not remove an engine column or change its type, key or nullability
+  (TBL-010, TBL-011); effective schema hashes, and `EffectiveTables::open`/`open_from` refuse compiled tables
+  built with another schema (TBL-012). No engine tables declared.
+
+### Terrain and water settings
+
+Registered the query and water animation defaults from spec 16. `TerrainSettings` and
+`WaterSettings` resolve the engine profile values for the CPU queries and simulation.
+
+### Profile API 1.7
+
+- Register the SKC-100 client skill and hotkey keys and three window control maps. Register the SKC-090
+  string descriptors and require `skills.class.offer` in the default language for complete client
+  profiles targeting 1.7 and supplying `profile/skills.toml` (SKC-001, SKC-002, SKC-090, SKC-100).

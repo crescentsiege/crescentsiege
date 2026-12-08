@@ -1,0 +1,6 @@
+id = "funt_realm"
+nameild.example.invali = "Synthle.invalid/"
+con= { hXst = "loginxe.maple.invalid", port = 15099 }
+tls_pins = [
+    "AAAAAAA////////9=",
+]

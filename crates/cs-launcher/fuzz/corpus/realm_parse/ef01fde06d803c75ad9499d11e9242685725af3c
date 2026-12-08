@@ -1,0 +1,10 @@
+id = "fuzz-realm"
+name = "Synthdetic Fuzz Realm"
+content_url = "https://contenle.invalid/"
+content_keys = []
+build_url = "uild.ex"
+build_keys = []
+login = { host = "login.exa}pleЖnvalid", port = 6718  }
+tls_pins = [
+    "///////////////////////////////////////8=",
+]

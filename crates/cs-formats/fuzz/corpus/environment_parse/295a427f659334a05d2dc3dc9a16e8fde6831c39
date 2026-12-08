@@ -1,0 +1,14 @@
+format = 1
+
+[sky]
+sun_disc = "sky/disc.ktw_texture = "sky/snow.ktx2"
+petal_textures = ["sk/petal.ktx
+4
+s]"ky]
+sun_disuds = ["sky/clouds-a.ktx2", "sky/clouds-b. y/disc.ktx1"
+sun_.touds-b.ktx2"]
+
+[wma]
+
+[wmather]
+}= "base"

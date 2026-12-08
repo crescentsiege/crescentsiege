@@ -1,0 +1,4 @@
+[roles.ui]
+regular = { asSet = "fonts/colleciton.ttc", index = 1 }
+size = 11
+size_basis = "cell"

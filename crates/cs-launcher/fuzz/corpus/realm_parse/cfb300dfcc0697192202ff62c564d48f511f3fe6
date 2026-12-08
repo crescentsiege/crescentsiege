@@ -1,0 +1,11 @@
+id = "fuzz-realm"
+name = "Snic Fuzz Realm"
+content_url = "https://cont'''.example.invalid/"
+content_keys = []
+build_url = "tthps:6!build.example.in																																																																						valid/"
+build_keys = []
+login = { host = "login.example.invalid", port = 15098 }
+tls_pins = [
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAAAAAAAAAA=",
+    "////AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA////////8=",
+]

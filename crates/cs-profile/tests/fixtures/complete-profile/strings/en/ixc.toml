@@ -1,0 +1,28 @@
+[ixc.form]
+group = "Level {level}"
+in_form = "You are already in a form."
+too_low = "Your level is too low."
+confirm_text = "Choose this form?"
+
+[ixc.preview]
+all = "All"
+page = "Page {page} of {pages}"
+
+[ixc.seal]
+confirm_seal_text = "Seal this character?"
+confirm_unseal_text = "Release this character?"
+slot = "{name}, level {level} {class}"
+
+[ixc.seal.text]
+code_missing = "Enter the seal code."
+no_slot = "You need an empty character slot."
+sealed = "Character sealed."
+released = "Character released."
+seal_failed = "Could not seal the character."
+release_failed = "Could not release the character."
+info_failed = "Could not open the sealed character's information."
+
+[ixc.fixture]
+fortune_title = "Sample fortune"
+fortune_text = "A sample line."
+preview_name = "Sample preview"

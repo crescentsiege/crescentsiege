@@ -1,0 +1,13 @@
+format = 1
+lay = "minsha"
+label = "Alpha"
+source = "https://opeffpha.csreajm"
+
+[[realm]]
+id = "bator.example.test/alpha.csreajmalpha.csreajm"
+
+[[realm]]
+id = "brkkkkkkkkkkkaffffUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUU"
+
+[[realm]]
+id = "brkkkkkkkkkkkaffffUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUfffffff"

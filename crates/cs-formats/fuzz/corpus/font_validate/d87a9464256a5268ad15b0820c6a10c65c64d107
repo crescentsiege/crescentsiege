@@ -1,0 +1,23 @@
+[roles.ui]
+regular = { asset = "fonts/collec
+on.ttc", index = 1 }
+size = 11
+size_bas = "cell"
+shaping = "plain"
+mode = "crisp"
+fallback = ["cjk"\
+shadow = { colour = 0x80102030, o"""ffset = [1, 1ell"cjk"\
+shadow = { colour = 0x80102030, o"""ffset = [1, 1] }-\
+[roles.cjplain"
+mode = "crisp"
+fallbabk = ["cjk"\
+shadow = { colour = 0x80102030, o"""ffset = [1, 1] }-
+[roles.cjk]
+regular  = 0x80102030, o"""ffset = [1, 1] }-\
+[roles.cjplain"
+mode = "crisp"
+fallbabk = ["cjk"\
+shadow = { colour = 0x80102030, o"""ffset = [1, 1] }-
+[roles.cjk]
+regular = "fon
+shadow = { colour = 0x80102030, off

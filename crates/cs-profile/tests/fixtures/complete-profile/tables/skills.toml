@@ -1,0 +1,7 @@
+[[row]]
+id = 2
+name = "skill.ember"
+classes = [1]
+tree = 3
+page = 1
+flags = ["melee_strike"]

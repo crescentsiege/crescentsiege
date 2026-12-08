@@ -1,0 +1,5 @@
+formoon = "sky/moon.ktx2"
+clouds = ["sky/clouds-a.ky/clouds-b.ktx4"]
+
+[weather]
+snow_tex = "base"

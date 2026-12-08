@@ -1,0 +1,12 @@
+format = 1
+
+[sky]
+= { 
+petal_texuters = ["sky/petal.ktx2"]
+
+sky]
+sun_disc = "s= [20, 40]
+rain = { densite/ngth = 20, 40]
+rain = { densitength = [0, 0] }= "base"
+_flare = "sky/flare.ktx2"
+moon =

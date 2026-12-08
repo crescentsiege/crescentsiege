@@ -1,0 +1,20 @@
+[[row]]
+id = 7
+name = "npc.synthetic.name"
+kind = "npc"
+type = 2
+look = 2
+scale = 1.5
+marker_class = 3
+title = "npc.synthetic.title"
+nation = 1
+level = 4
+walk_speed = 2.5
+run_speed = 5.5
+body_radius = 0.75
+reach_radius = 1.25
+weapon_right = 60
+weapon_left = 61
+zone_object = 70
+attackable = false
+affinity = 24

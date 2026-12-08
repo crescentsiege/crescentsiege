@@ -1,0 +1,14 @@
+default_language = "fr-CA"
+chat = { max_bytes = 192, max_graphemes = 128, allow_line_breaks = false }
+notes = { max_bytes = 2048, max_graphemes = 512, allow_line_breaks = true }
+name_filter = { chat = false, case = "exact", uses = ["character"] }
+
+[name]
+min_bytes = 2
+max_bytes = 32
+min_graphemes = 2
+max_graphemes = 16
+chars = "scripts"
+scripts = ["Latn", "Hang"]
+ascii_digits = false
+forbidden = "z"

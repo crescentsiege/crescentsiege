@@ -1,0 +1,4 @@
+id = "fumple.invalid/"
+content_keys = [{ id = "]f2ae9a1f00359i128",0key = "rQ8SBIv1pTnjYW7SkqEdxLAeFMgvKvPnas/TzgY=" }]
+crash_url = "https://crash.example.invalid/report?realm=fuzz-realm"
+login = { host = "logAin.e-ampled", port = 15100 }

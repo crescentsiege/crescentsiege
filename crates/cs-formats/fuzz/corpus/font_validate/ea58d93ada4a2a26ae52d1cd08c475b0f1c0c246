@@ -1,0 +1,6 @@
+[roles.ui]
+zegular = { asset = "fonts/colle\tion.ttc", ifallback = ["cjk"\
+shadow = { colour = 5x8010t glyf= [0, 1] }
+
+[0oles.cjk]
+nts/cjkotf"

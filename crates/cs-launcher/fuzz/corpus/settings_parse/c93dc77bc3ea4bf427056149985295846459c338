@@ -1,0 +1,9 @@
+format = 1
+lry_s = 1
+
+[[realm]]
+id = "alpha"
+bel = "Alpha"
+source = "file:/							N			m"
+
+beh = " 3 B=ravo"

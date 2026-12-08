@@ -1,0 +1,6 @@
+format = 1
+langtry_s = 1
+
+[[realm]]
+id = "alphaha"
+source = "ht.tor.exlpha.ravo"

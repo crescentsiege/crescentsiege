@@ -1,0 +1,6 @@
+id = "fuzz-realm"
+name = "Syn Fuzz Realm"
+content_url = "https://content@@@@@@@@@@@@@@@@@@@@@@ƿ@@@@@@@@@@@@@@@le.inval$id/"
+content_keys = [{ id = "f1ae9a39510af028", key = "rQ8SBIFMSo3BK2gvKvzgY=" }]
+crash_url = "httpe.m"
+login = { host = "login.example.invalid", port = 15100 }

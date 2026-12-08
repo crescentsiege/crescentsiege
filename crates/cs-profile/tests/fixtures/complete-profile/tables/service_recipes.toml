@@ -1,0 +1,9 @@
+[[row]]
+service = 1
+id = 1
+match = [{ role = 0, condition = "true" }]
+materials = [{ item = 1, count = 2 }]
+cost = 0
+chance = 1000000
+success = { outcome = 1, target = "keep", consume = [0], grant_table = 1 }
+failure = { outcome = 0, target = "keep", consume = [] }

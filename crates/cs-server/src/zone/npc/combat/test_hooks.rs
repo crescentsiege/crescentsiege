@@ -1,0 +1,393 @@
+//! Actor commands used by the headless combat acceptance tests.
+
+use std::{collections::BTreeMap, time::Duration};
+
+use tokio::time::Instant;
+
+use cs_proto::{EntityDespawnReason, EntityId, EntityMove, MoveMode, entity_state_bits::PROTECTED};
+use cs_storage::CharId;
+
+use super::super::{State, behaviour, search};
+use super::{Action, Zone, death, resolve_strike};
+use crate::data::NpcKind;
+use crate::zone::{kills::KillCause, rules::StrikeKind};
+
+#[derive(Debug)]
+pub enum CombatTestCommand {
+    Inspect(EntityId),
+    InspectBrain(EntityId),
+    SpawnedNpc(u32),
+    RuleEntity(EntityId),
+    WatchRuleInputs(Vec<String>),
+    TakeRuleInputs,
+    /// Answers `ItemLog` with the item-log rows of the zone's shop purchases since the last take.
+    TakeShopLog,
+    GroundPoint([f32; 3]),
+    MallTime(i64),
+    /// Counts placeholder owners as open stalls until the zone holds this many (at most its cap,
+    /// MCS-111); answers `Count` with the zone's open stalls.
+    FillStalls(usize),
+    AdvanceTicks(u64),
+    AdvanceClock {
+        elapsed: Duration,
+        game: Duration,
+    },
+    TownReturnDuringTransfer {
+        player: EntityId,
+        to_zone: cs_storage::ZoneId,
+        seq: u16,
+    },
+    FaintNpc(EntityId),
+    SleepNpc(EntityId),
+    OrderNpc {
+        npc: EntityId,
+        target: EntityId,
+        leash: f64,
+    },
+    RecordNpcDamage {
+        npc: EntityId,
+        striker: EntityId,
+    },
+    SeedSearchTarget {
+        npc: EntityId,
+        target: EntityId,
+    },
+    Strike {
+        attacker: EntityId,
+        target: EntityId,
+    },
+    Protect(EntityId, bool),
+    SetNpcNation(EntityId, u8),
+    DespawnNpc(EntityId),
+    Kill(EntityId),
+    MoveNpc(EntityId, [f32; 3]),
+    /// Holds the NPC's AI and starts a `run` step to `to` through the zone's own step path
+    /// (`EntityMove`, the drawn point of WLD-080), with this sent speed.
+    StepNpc {
+        npc: EntityId,
+        to: [f32; 3],
+        speed: Option<f32>,
+    },
+    SpawnCopy {
+        template: u32,
+        at: [f32; 3],
+    },
+    SpawnCopies {
+        template: u32,
+        count: u16,
+        at: [f32; 3],
+    },
+    PlayerVitals(EntityId),
+    StatusLayers(EntityId),
+    ItemRestrictions {
+        entity: EntityId,
+        locked: Option<cs_storage::ItemPlace>,
+    },
+    NpcStrike {
+        attacker: EntityId,
+        target: EntityId,
+        skill: Option<u32>,
+    },
+    /// Summons a guard of the companion kind for the player through the zone's own guard path
+    /// (FMS-110, no duration) and places it at `at`; answers `Spawned` with the guard.
+    SummonGuard {
+        owner: EntityId,
+        kind: u16,
+        at: [f32; 3],
+    },
+}
+
+#[derive(Debug)]
+pub enum CombatTestReply {
+    Applied,
+    Count(usize),
+    ClockAdvanced(i64),
+    RuleEntity(cs_script::Value),
+    RuleInputs(BTreeMap<String, Vec<Vec<cs_script::Value>>>),
+    ItemLog(Vec<cs_storage::ItemLogEntry>),
+    Spawned(EntityId),
+    SpawnedMany(Vec<EntityId>),
+    NpcSpawn {
+        id: EntityId,
+        kind: NpcKind,
+        nation: u8,
+        position: [f32; 3],
+    },
+    GroundPoint([f32; 3]),
+    StatusLayers(Vec<u8>),
+    PlayerVitals {
+        hp: u32,
+        mp: u32,
+        state: u32,
+    },
+    TickTimes {
+        worst: Duration,
+        mean: Duration,
+    },
+    Brain {
+        position: [f32; 3],
+        state: &'static str,
+        target: Option<EntityId>,
+        returning: bool,
+        last_action: u64,
+        delay: u64,
+    },
+    Player {
+        selected: Option<EntityId>,
+        attacking: bool,
+        last_swing: Option<u64>,
+    },
+    Npc {
+        hp: u32,
+        mp: u32,
+        total_damage: u64,
+        damage: BTreeMap<CharId, u64>,
+    },
+}
+
+pub(in crate::zone) async fn run(ctx: &mut Zone, command: CombatTestCommand) -> Option<CombatTestReply> {
+    match command {
+        CombatTestCommand::Inspect(id) => {
+            if let Some(player) = ctx.residents.get(&id) {
+                let targeting = &player.targeting;
+                return Some(CombatTestReply::Player {
+                    selected: targeting.selected,
+                    attacking: targeting.attacking,
+                    last_swing: targeting.last_swing,
+                });
+            }
+            let npc = ctx.npcs.entities.get(&id)?;
+            return Some(CombatTestReply::Npc {
+                hp: npc.vitals.hp,
+                mp: npc.vitals.mp,
+                total_damage: npc.total_damage,
+                damage: npc.damage.clone(),
+            });
+        }
+        CombatTestCommand::SpawnedNpc(template) => {
+            return ctx
+                .npcs
+                .entities
+                .values()
+                .find(|npc| npc.template == template && npc.spawn_index.is_some() && npc.alive())
+                .map(|npc| CombatTestReply::NpcSpawn {
+                    id: npc.id,
+                    kind: npc.kind,
+                    nation: npc.nation,
+                    position: npc.position,
+                });
+        }
+        CombatTestCommand::RuleEntity(id) => {
+            return ctx
+                .entity_view(id)
+                .ok()
+                .flatten()
+                .map(|view| CombatTestReply::RuleEntity(view.value()));
+        }
+        CombatTestCommand::WatchRuleInputs(names) => ctx.rules.watch_test_inputs(names),
+        CombatTestCommand::TakeRuleInputs => {
+            return Some(CombatTestReply::RuleInputs(ctx.rules.take_test_inputs()));
+        }
+        CombatTestCommand::TakeShopLog => {
+            return Some(CombatTestReply::ItemLog(std::mem::take(&mut ctx.shop_log)));
+        }
+        CombatTestCommand::GroundPoint(position) => {
+            return ctx.map.ground_point(position).map(CombatTestReply::GroundPoint);
+        }
+        CombatTestCommand::TownReturnDuringTransfer { player, to_zone, seq } => {
+            let resident = ctx.residents.get(&player)?;
+            let session = resident.session.clone();
+            ctx.place(
+                player,
+                super::super::super::Placement {
+                    zone: to_zone,
+                    position: resident.spawn.position,
+                    heading: resident.spawn.heading,
+                },
+            )
+            .await
+            .ok()?;
+            // Process a request admitted before the session observes the transfer.
+            ctx.town_return(&session, seq).await;
+        }
+        CombatTestCommand::InspectBrain(id) => {
+            let npc = ctx.npcs.entities.get(&id)?;
+            return Some(CombatTestReply::Brain {
+                position: npc.position,
+                state: npc.state.name(),
+                target: npc.target.map(|target| target.id),
+                returning: npc.returning(),
+                last_action: npc.last_action,
+                delay: npc.delay,
+            });
+        }
+        CombatTestCommand::AdvanceClock { elapsed, game } => {
+            return ctx
+                .time
+                .advance_for_test(elapsed, game)
+                .map(CombatTestReply::ClockAdvanced);
+        }
+        CombatTestCommand::MallTime(time) => {
+            ctx.mall_test_time = Some(time);
+        }
+        CombatTestCommand::FillStalls(total) => {
+            return Some(CombatTestReply::Count(ctx.fill_stalls_for_test(total)));
+        }
+        CombatTestCommand::AdvanceTicks(count) => {
+            if !ctx.simulation.manual_ticks() || count == 0 || count > 10_000 {
+                return None;
+            }
+            let period = Duration::from_secs_f64(1.0 / f64::from(ctx.hz));
+            let mut worst = Duration::ZERO;
+            let mut total = Duration::ZERO;
+            for _ in 0..count {
+                ctx.tick += 1;
+                ctx.tick_at += period;
+                let began = Instant::now();
+                ctx.simulate_tick().await;
+                let elapsed = began.elapsed();
+                worst = worst.max(elapsed);
+                total += elapsed;
+            }
+            return Some(CombatTestReply::TickTimes {
+                worst,
+                mean: total / count as u32,
+            });
+        }
+        CombatTestCommand::FaintNpc(id) => {
+            ctx.npcs.entities.get(&id)?;
+            super::behaviour::faint(id, 1.0, ctx);
+        }
+        CombatTestCommand::SleepNpc(id) => {
+            ctx.npcs
+                .entities
+                .get_mut(&id)?
+                .transition(State::Sleeping, 0, ctx.tick);
+        }
+        CombatTestCommand::OrderNpc { npc, target, leash } => {
+            let tick = ctx.tick;
+            let npc = search::acquire(ctx, npc, target, search::Cause::Order(leash), 0.0)?;
+            npc.transition(State::Attacking, 0, tick);
+        }
+        CombatTestCommand::RecordNpcDamage { npc, striker } => {
+            let striker = ctx.residents.get(&striker)?.character.id;
+            ctx.npcs.entities.get_mut(&npc)?.record_damage(
+                Some(striker),
+                1,
+                ctx.simulation.combat.damage_list_size,
+            );
+        }
+        CombatTestCommand::SeedSearchTarget { npc, target } => {
+            search::acquire(ctx, npc, target, search::Cause::Search, 0.0)?;
+        }
+        CombatTestCommand::Strike { attacker, target } => {
+            resolve_strike(
+                attacker,
+                target,
+                Action {
+                    kind: StrikeKind::Strike,
+                    number: 0,
+                },
+                ctx,
+            )
+            .await;
+        }
+        CombatTestCommand::Protect(id, protected) => {
+            let player = ctx.residents.get_mut(&id)?;
+            if protected {
+                player.spawn.state |= PROTECTED;
+            } else {
+                player.spawn.state &= !PROTECTED;
+            }
+            let position = player.spawn.position;
+            ctx.publish_state_at(id, position);
+        }
+        CombatTestCommand::SetNpcNation(id, nation) => {
+            ctx.npcs.entities.get_mut(&id)?.nation = nation;
+        }
+        CombatTestCommand::Kill(id) => death::kill(id, None, KillCause::Other, ctx).await,
+        CombatTestCommand::MoveNpc(id, position) => {
+            let npc = ctx.npcs.entities.get_mut(&id).filter(|npc| npc.alive())?;
+            let before = std::mem::replace(&mut npc.position, position);
+            npc.motion.drawn.clear_step();
+            ctx.move_interest(id, before);
+        }
+        CombatTestCommand::StepNpc { npc: id, to, speed } => {
+            let npc = ctx.npcs.entities.get_mut(&id).filter(|npc| npc.alive())?;
+            npc.replay_held = Some(true);
+            let heading = behaviour::move_heading(npc.position, to);
+            behaviour::apply_motion(
+                ctx,
+                EntityMove {
+                    id,
+                    tick: ctx.tick as u32,
+                    position: to,
+                    heading,
+                    mode: MoveMode::Run,
+                    speed,
+                },
+            );
+        }
+        CombatTestCommand::SpawnCopy { template, at } => {
+            let ids = ctx.spawn_copies(template, 1, at).ok()?;
+            return ids.first().copied().map(CombatTestReply::Spawned);
+        }
+        CombatTestCommand::ItemRestrictions { entity, locked } => {
+            let player = ctx.residents.get_mut(&entity)?;
+            player.inventory.locked_places = locked.into_iter().collect();
+        }
+        CombatTestCommand::SpawnCopies { template, count, at } => {
+            return ctx
+                .spawn_copies(template, count, at)
+                .ok()
+                .map(CombatTestReply::SpawnedMany);
+        }
+        CombatTestCommand::StatusLayers(id) => {
+            return Some(CombatTestReply::StatusLayers(
+                ctx.status_layers(id).into_iter().collect(),
+            ));
+        }
+        CombatTestCommand::PlayerVitals(id) => {
+            let player = ctx.residents.get(&id)?;
+            return Some(CombatTestReply::PlayerVitals {
+                hp: player.character.state.hp,
+                mp: player.character.state.mp,
+                state: player.spawn.state,
+            });
+        }
+        CombatTestCommand::DespawnNpc(id) => {
+            if !ctx.queue_wave_despawn(id) {
+                let npc = ctx.npcs.entities.remove(&id)?;
+                ctx.remove_interest(id, npc.position, false, EntityDespawnReason::Left);
+            }
+        }
+        CombatTestCommand::NpcStrike {
+            attacker,
+            target,
+            skill,
+        } => {
+            ctx.npcs.entities.get(&attacker)?;
+            let (kind, number) = skill.map_or((StrikeKind::Strike, 0), |id| (StrikeKind::Skill, id));
+            resolve_strike(attacker, target, Action { kind, number }, ctx).await;
+        }
+        CombatTestCommand::SummonGuard { owner, kind, at } => {
+            let companions = |ctx: &Zone| -> Vec<EntityId> {
+                ctx.npcs
+                    .entities
+                    .values()
+                    .filter(|npc| npc.owner == Some(owner))
+                    .map(|npc| npc.id)
+                    .collect()
+            };
+            let before = companions(ctx);
+            ctx.summon_guard(owner, kind, -1.0);
+            let id = companions(ctx).into_iter().find(|id| !before.contains(id))?;
+            let npc = ctx.npcs.entities.get_mut(&id)?;
+            let from = std::mem::replace(&mut npc.position, at);
+            npc.motion.drawn.clear_step();
+            ctx.move_interest(id, from);
+            return Some(CombatTestReply::Spawned(id));
+        }
+    }
+    Some(CombatTestReply::Applied)
+}

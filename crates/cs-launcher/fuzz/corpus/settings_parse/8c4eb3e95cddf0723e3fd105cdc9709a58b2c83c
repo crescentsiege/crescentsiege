@@ -1,0 +1,10 @@
+format = 1
+lany_s = 1
+
+[[realm]]
+id = "alpha"
+label = "Alpha"
+source = "https:/-op%1a[or.exampl%.1ealm"
+
+[[realm]]
+id = "b"

@@ -1,0 +1,1 @@
+rreturn { r_int = function() return rng:int(-5, 5) + n end, r_view = function(rng, v) end }

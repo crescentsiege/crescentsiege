@@ -1,0 +1,832 @@
+use std::{collections::BTreeMap, sync::Arc};
+
+use cs_formats::table::{KeyRef, Lookup, Table, source};
+use cs_formats::zone::{Area, AreaAction, AreaShape};
+use cs_proto::WkcCode;
+use cs_storage::{CharId, GmLevel, WarInstance, WarPhase};
+
+use crate::zone::areas::ZoneAreas;
+
+use super::{
+    Fighter, Settings, Traveller, Wars,
+    data::{Action, Data, Definition, Zone},
+};
+
+pub(super) fn definition() -> Definition {
+    toml::from_str(
+        r#"
+        id = 7
+        name = "war.example"
+        kind = "event"
+        zones = [2, 3]
+        nations = [1, 2]
+        min_level = 10
+        max_level = 20
+        cap = 2
+        max_minutes = 3
+        hostility = 1
+        closing = [{ at = 0, action = "decide" }, { at = 120, action = "end" }]
+        clear_on_open = []
+        crossings = [{ home = 2, from = [3], opens_on = "victory" }]
+        count_interval = 6.0
+        show_counts = true
+        timer = { kind = 1, slot = 0, zones = [] }
+        notices = {}
+        joinable = true
+        arrival_protect = 5
+    "#,
+    )
+    .unwrap()
+}
+
+pub(super) fn instance(phase: WarPhase) -> WarInstance {
+    WarInstance {
+        war: 7,
+        state: phase,
+        opened: 100,
+        scheduled_end: Some(280),
+        closing_started: (phase == WarPhase::Closing).then_some(150),
+        next_step: 0,
+        winner: None,
+        counts: BTreeMap::new(),
+        owners: BTreeMap::from([(3, 2)]),
+        captures: BTreeMap::new(),
+        tallies: BTreeMap::new(),
+        progress: Default::default(),
+    }
+}
+
+fn wars(data: Data) -> Wars {
+    Wars::with_worlds(data, Settings::default(), [1])
+}
+
+#[test]
+fn war_034_war_121_closing_commander_view_stays_set_until_demotion() {
+    use cs_script::{Value, View};
+
+    let wars = wars(Data {
+        definitions: BTreeMap::from([(7, definition())]),
+        ..Data::default()
+    });
+    let world = &wars.worlds[&1];
+    let chief = CharId(12);
+    let marked = || {
+        wars.entity_view(
+            1,
+            2,
+            View::new([
+                ("kind", Value::enum_name("player")),
+                ("nation", Value::Int(1)),
+                ("character_id", Value::str("12")),
+            ]),
+        )
+        .get("commander")
+        .and_then(Value::as_bool)
+        .unwrap()
+    };
+    let mut row = instance(WarPhase::Open);
+    row.progress.commanders.insert(
+        chief,
+        cs_storage::WarCommander {
+            clan: 2,
+            nation: 1,
+            duty: 3,
+            previous: 1,
+            clan_name: "Test".into(),
+            name: "Chief".into(),
+            appointed: true,
+        },
+    );
+    world.state().set_instance(row.clone());
+    assert!(marked());
+
+    row.state = WarPhase::Closing;
+    world.state().set_instance(row.clone());
+    assert!(marked(), "WAR-062 may read this view before the demote step");
+    assert!(!wars.commander_in(1, chief, |phase| phase == WarPhase::Open));
+
+    row.progress.commanders.clear();
+    world.state().set_instance(row);
+    assert!(!marked());
+}
+
+#[test]
+fn q_977_closed_wars_replay_only_with_a_last_winner() {
+    let wars = wars(Data {
+        definitions: BTreeMap::from([(7, definition())]),
+        ..Data::default()
+    });
+    let world = &wars.worlds[&1];
+    world.state().set_instance(instance(WarPhase::Closed));
+
+    let sent = std::cell::RefCell::new(Vec::new());
+    let send = |message| {
+        sent.borrow_mut().push(message);
+        true
+    };
+    assert!(wars.on_enter_world(1, send));
+    assert!(sent.borrow().is_empty());
+
+    world.state().wars.last_winners.insert(7, Some(2));
+    assert!(wars.on_enter_world(1, send));
+    assert!(matches!(sent.borrow().as_slice(),
+        [cs_proto::ServerMessage::WarState(state)] if state.war == 7
+            && state.state == cs_proto::WarPhase::Closed && state.last_winner == Some(2)));
+}
+
+#[test]
+fn t_war_03_leaving_timer_zones_clears_the_slot() {
+    let wars = wars(Data {
+        definitions: BTreeMap::from([(7, definition())]),
+        ..Data::default()
+    });
+    wars.worlds[&1].state().set_instance(instance(WarPhase::Open));
+
+    let sent = std::cell::RefCell::new(Vec::new());
+    let send = |message| {
+        sent.borrow_mut().push(message);
+        true
+    };
+    assert!(wars.on_zone_departure(1, 1, 2, send));
+    assert!(wars.on_zone_departure(1, 2, 3, send));
+    assert!(sent.borrow().is_empty());
+    assert!(wars.on_zone_departure(1, 3, 1, send));
+    assert!(matches!(sent.borrow().as_slice(),
+        [cs_proto::ServerMessage::Timer(timer)] if timer.slot == 0 && timer.kind == 0));
+}
+
+#[test]
+fn t_war_04_entry_refusals_reserve_and_crossings() {
+    let wars = wars(Data {
+        definitions: BTreeMap::from([(7, definition())]),
+        zones: BTreeMap::from([(
+            4,
+            Zone {
+                home: 2,
+                ..Zone::default()
+            },
+        )]),
+        homes_closed: true,
+        ..Data::default()
+    });
+    let world = &wars.worlds[&1];
+    let a = Traveller {
+        clans: None,
+        id: CharId(1),
+        nation: 1,
+        level: 10,
+        gm: GmLevel::Player,
+        from: 1,
+    };
+    assert_eq!(wars.check_entry(1, a, 2, &[]).unwrap_err().warp().1, ["not_open"]);
+    assert!(wars.releases_to_home(1, a, 2));
+    world.state().set_instance(instance(WarPhase::Open));
+    assert!(!wars.releases_to_home(1, a, 2));
+    assert_eq!(
+        wars.check_entry(1, Traveller { nation: 3, ..a }, 2, &[])
+            .unwrap_err()
+            .warp()
+            .1,
+        ["not_allowed"]
+    );
+    for level in [9, 21] {
+        assert_eq!(
+            wars.check_entry(1, Traveller { level, ..a }, 2, &[])
+                .unwrap_err()
+                .warp()
+                .1,
+            ["level"]
+        );
+    }
+    let first = wars.reserve_entry(1, a, 2, &[]).unwrap().unwrap();
+    let second = wars
+        .reserve_entry(1, Traveller { id: CharId(2), ..a }, 3, &[])
+        .unwrap()
+        .unwrap();
+    let inbound = Traveller { id: CharId(3), ..a };
+    assert_eq!(
+        wars.check_entry(1, inbound, 2, &[]).unwrap_err().warp().1,
+        ["full"]
+    );
+    assert!(
+        wars.reserve_entry(1, Traveller { nation: 2, ..inbound }, 2, &[])
+            .is_ok()
+    );
+    assert!(
+        wars.reserve_entry(
+            1,
+            Traveller {
+                id: CharId(2),
+                from: 3,
+                ..a
+            },
+            2,
+            &[]
+        )
+        .is_ok()
+    );
+    drop(second);
+    assert!(wars.check_entry(1, inbound, 2, &[]).is_ok());
+    drop(first);
+    let invader = Traveller { from: 3, ..a };
+    assert!(wars.check_entry(1, invader, 4, &[]).is_err());
+    let mut row = instance(WarPhase::Closing);
+    row.winner = Some(1);
+    world.state().set_instance(row);
+    assert!(wars.check_entry(1, invader, 4, &[]).is_ok());
+    assert!(wars.check_entry(1, a, 4, &[]).is_err());
+    assert!(wars.check_entry(1, a, 2, &[]).is_err());
+    assert!(
+        wars.check_entry(
+            1,
+            Traveller {
+                gm: GmLevel::GameMaster,
+                ..a
+            },
+            2,
+            &[]
+        )
+        .is_ok()
+    );
+}
+
+fn table(name: &str, contents: &str) -> Arc<Table> {
+    let tables = cs_profile::engine::engine_tables().unwrap();
+    let schema = tables.get(name).unwrap();
+    let file = format!("tables/{name}.toml");
+    let compiled = source::compile_with_schema(
+        schema,
+        &file,
+        contents.as_bytes(),
+        &|_: &str, _: KeyRef<'_>| Lookup::Found,
+        &Default::default(),
+    )
+    .unwrap();
+    Arc::new(Table::from_bytes(&compiled.bytes).unwrap())
+}
+
+fn fighter(id: u32, nation: u8) -> Fighter {
+    Fighter {
+        id,
+        nation,
+        gm: GmLevel::Player,
+        alive: true,
+        position: [0.0; 3],
+    }
+}
+
+#[test]
+fn t_war_02_hostile_players_npcs_areas_and_zone_values() {
+    let hostility = table(
+        "hostility",
+        r#"
+        [[row]]
+        id=1
+        players="other_nation"
+        npcs="other_nation"
+        neutral_nations=[3]
+        [[row]]
+        id=2
+        players="all"
+        npcs="all"
+        [[row]]
+        id=3
+        players="not_clan"
+        npcs="nation_zero"
+        [[row]]
+        id=4
+        players="not_alliance"
+        npcs="not_nation_npc"
+        [[row]]
+        id=5
+        players="not_party"
+        npcs="never"
+        [[row]]
+        id=6
+        players="never"
+        npcs="never"
+    "#,
+    );
+    let areas = table(
+        "hostility_areas",
+        r#"
+        [[row]]
+        code=9
+        players="all"
+        npcs="all"
+        friendly_npc_types=[4]
+        outside="never"
+        [[row]]
+        code=10
+        players="never"
+        outside="zone"
+    "#,
+    );
+    let data = Data {
+        definitions: BTreeMap::from([(7, definition())]),
+        zones: (1..=6)
+            .map(|id| {
+                (
+                    id,
+                    Zone {
+                        hostility: Some(id as u8),
+                        trade: id == 2,
+                        talk: id == 2,
+                        ..Zone::default()
+                    },
+                )
+            })
+            .collect(),
+        hostility: Some(hostility),
+        areas: Some(areas),
+        ..Data::default()
+    };
+    let wars = wars(data);
+    let attacker = fighter(1, 1);
+    let enemy = fighter(2, 2);
+    let same = fighter(2, 1);
+    for (zone, other_nation, same_nation, party) in [
+        (1, true, false, true),
+        (2, true, true, true),
+        (3, true, true, true),
+        (4, true, true, true),
+        (5, true, true, false),
+        (6, false, false, false),
+    ] {
+        assert_eq!(
+            wars.hostile_players(
+                1,
+                zone,
+                ZoneAreas::client(&[]),
+                attacker,
+                enemy,
+                (false, crate::clans::api::ClanRelation::None)
+            ),
+            other_nation
+        );
+        assert_eq!(
+            wars.hostile_players(
+                1,
+                zone,
+                ZoneAreas::client(&[]),
+                attacker,
+                same,
+                (false, crate::clans::api::ClanRelation::None)
+            ),
+            same_nation
+        );
+        assert_eq!(
+            wars.hostile_players(
+                1,
+                zone,
+                ZoneAreas::client(&[]),
+                attacker,
+                enemy,
+                (true, crate::clans::api::ClanRelation::None)
+            ),
+            party
+        );
+    }
+    for (zone, wild, other_nation, same_nation) in [
+        (1, true, true, false),
+        (2, true, true, true),
+        (3, true, false, false),
+        (4, true, false, false),
+        (5, false, false, false),
+    ] {
+        for (target, expected) in [(fighter(2, 0), wild), (enemy, other_nation), (same, same_nation)] {
+            assert_eq!(
+                wars.hostile_npc(1, zone, ZoneAreas::client(&[]), attacker, target, true, 0),
+                expected
+            );
+        }
+    }
+    assert!(!wars.hostile_players(
+        1,
+        1,
+        ZoneAreas::client(&[]),
+        attacker,
+        fighter(2, 3),
+        (false, crate::clans::api::ClanRelation::None)
+    ));
+    assert!(!wars.hostile_players(
+        1,
+        2,
+        ZoneAreas::client(&[]),
+        attacker,
+        Fighter {
+            gm: GmLevel::GameMaster,
+            ..enemy
+        },
+        (false, crate::clans::api::ClanRelation::None)
+    ));
+    assert!(!wars.hostile_players(
+        1,
+        2,
+        ZoneAreas::client(&[]),
+        attacker,
+        Fighter {
+            alive: false,
+            ..enemy
+        },
+        (false, crate::clans::api::ClanRelation::None)
+    ));
+    assert!(!wars.hostile_players(
+        1,
+        2,
+        ZoneAreas::client(&[]),
+        attacker,
+        attacker,
+        (false, crate::clans::api::ClanRelation::None)
+    ));
+    let area = |code| Area {
+        code,
+        shape: AreaShape::Circle {
+            center: [0.0; 2],
+            radius: 1.0,
+        },
+        action: AreaAction::None,
+        colour: 0,
+        timing: [0.0; 3],
+        keep_effect: false,
+        text: String::new(),
+    };
+    assert!(wars.hostile_players(
+        1,
+        6,
+        ZoneAreas::client(&[area(9), area(10)]),
+        attacker,
+        same,
+        (false, crate::clans::api::ClanRelation::None)
+    ));
+    assert!(!wars.hostile_players(
+        1,
+        1,
+        ZoneAreas::client(&[area(9)]),
+        attacker,
+        Fighter {
+            position: [2.0; 3],
+            ..enemy
+        },
+        (false, crate::clans::api::ClanRelation::None)
+    ));
+    assert!(wars.hostile_players(
+        1,
+        1,
+        ZoneAreas::client(&[area(10)]),
+        attacker,
+        Fighter {
+            position: [2.0; 3],
+            ..enemy
+        },
+        (false, crate::clans::api::ClanRelation::None)
+    ));
+    assert!(!wars.hostile_npc(1, 6, ZoneAreas::client(&[area(9)]), attacker, enemy, true, 4));
+    assert!(!wars.hostile_npc(1, 6, ZoneAreas::client(&[area(9)]), attacker, enemy, false, 0));
+    let values = |zone| wars.zone_rules(1, zone);
+    assert_eq!(values(2).hostility, Some(2));
+    wars.worlds[&1].state().set_instance(instance(WarPhase::Open));
+    let row = values(2);
+    assert_eq!(
+        (
+            row.hostility,
+            row.trade_other_nations,
+            row.talk_other_nations,
+            row.tax_percent,
+            row.flags
+        ),
+        (Some(1), true, true, 0, 0)
+    );
+    assert_eq!(wars.arrival_protection(1, 2).as_secs(), 5);
+    wars.worlds[&1].state().set_instance(instance(WarPhase::Closing));
+    assert_eq!(values(2).hostility, Some(2));
+    assert_eq!(wars.arrival_protection(1, 2).as_secs(), 0);
+}
+
+#[test]
+fn t_war_04_event_join_checks_the_live_instance() {
+    let wars = wars(Data {
+        definitions: BTreeMap::from([(7, definition())]),
+        ..Data::default()
+    });
+    let join = |player, nation, level, alive, add| wars.join(1, 7, CharId(player), nation, level, alive, add);
+    assert_eq!(join(1, 1, 10, true, true), (WkcCode::NotOpen, false));
+    assert_eq!(join(1, 1, 10, false, true), (WkcCode::Dead, false));
+    wars.worlds[&1].state().set_instance(instance(WarPhase::Open));
+    assert_eq!(join(1, 1, 10, false, true), (WkcCode::Dead, false));
+    assert_eq!(join(1, 1, 9, true, true), (WkcCode::Level, false));
+    assert_eq!(join(1, 9, 10, true, true), (WkcCode::NotAllowed, false));
+    for id in 1..=4 {
+        assert_eq!(join(id, 1, 10, true, true), (WkcCode::Ok, true));
+    }
+    assert_eq!(join(1, 1, 10, true, true), (WkcCode::Already, true));
+    assert_eq!(join(5, 1, 10, true, true), (WkcCode::Full, false));
+    assert_eq!(join(1, 1, 10, false, false), (WkcCode::Ok, false));
+    assert_eq!(join(5, 1, 10, true, true), (WkcCode::Ok, true));
+}
+
+#[test]
+fn t_war_01_profile_defaults_and_invalid_war_data() {
+    use cs_profile::{MANIFEST_ID, MemorySource, Profile, engine};
+    let schema = engine::profile_schema().unwrap();
+    let tables = engine::engine_tables().unwrap();
+    let load = |war: &str| {
+        let source = MemorySource::new()
+            .with(
+                MANIFEST_ID,
+                "name='war_test'\nversion='1.0.0'\nprofile_api='1.9'\n[parts]\nvalues=['war']",
+            )
+            .with("profile/war.toml", war);
+        Profile::load(&source, &schema, &tables)
+    };
+    let prefix = "[[war]]\nid=7\nname='war.example'\n";
+    let profile = load(&format!("{prefix}zones=[1]")).unwrap();
+    let [row] = profile.list("war.definitions").unwrap() else {
+        unreachable!()
+    };
+    let definition: Definition = super::data::toml_value(row).try_into().unwrap();
+    assert_eq!(
+        definition.closing.iter().map(|step| step.at).collect::<Vec<_>>(),
+        [0, 18, 48, 60, 60, 60, 60, 120]
+    );
+    assert_eq!(definition.count_interval, 6.0);
+
+    let fully_specified = load(&format!(
+        "{prefix}{}",
+        r#"
+kind = 'event'
+zones = [1, 2]
+nations = [1, 2]
+min_level = 10
+max_level = 20
+cap = 4
+max_minutes = 5
+hostility = 3
+victory = ['captures', 'score']
+captures_needed = 4
+hold_points = 2
+close_on_victory = false
+closing = [{ at = 0, action = 'announce', text = 'war.example' }, { at = 30, action = 'end' }]
+clear_on_open = [2]
+crossings = [{ home = 1, from = [2], opens_on = 'victory' }]
+commanders = 2
+commanders_after = 10
+count_interval = 2.5
+show_counts = true
+timer = { kind = 4, slot = 3, zones = [2] }
+notices = { opened = 'war.example', won = { text = 'war.example', kind = 'war' } }
+joinable = true
+reward_min_seconds = 15
+reward_online = true
+arrival_protect = 6
+waves_after = 20
+"#
+    ))
+    .unwrap();
+    let [row] = fully_specified.list("war.definitions").unwrap() else {
+        unreachable!()
+    };
+    let definition: Definition = super::data::toml_value(row).try_into().unwrap();
+    assert_eq!((definition.hostility, definition.arrival_protect), (Some(3), 6));
+    assert_eq!(definition.crossings[0].from, [2]);
+    assert_eq!(definition.closing[1].action, Action::End);
+    assert_eq!(definition.timer.unwrap().slot, 3);
+
+    for (fragment, key) in [
+        ("zones=[1]\nunknown_key=1", "unknown_key"),
+        ("zones=[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17]", "zones"),
+    ] {
+        let error = load(&format!("{prefix}{fragment}")).unwrap_err().to_string();
+        assert!(error.contains("war.toml") && error.contains(key), "{error}");
+    }
+    for (table, fragment, key) in [
+        ("hostility", "[[row]]\nid=1\nplayers='unknown'", "players"),
+        (
+            "war_objectives",
+            "[[row]]\nid=1\nwar=7\nindex=1\nkind='keeper'\nzone=1\n[[row]]\nid=2\nwar=7\nindex=1\nkind='gate'\nzone=1",
+            "index",
+        ),
+    ] {
+        let file = format!("tables/{table}.toml");
+        let errors = source::compile_with_schema(
+            tables.get(table).unwrap(),
+            &file,
+            fragment.as_bytes(),
+            &|_: &str, _: KeyRef<'_>| Lookup::Found,
+            &Default::default(),
+        )
+        .unwrap_err();
+        let errors = format!("{errors:?}");
+        assert!(errors.contains(&file) && errors.contains(key), "{errors}");
+    }
+    let error = cs_formats::zone_server::ZoneServer::from_slice(
+        b"format=1\nstart={position=[0,0,0],heading=0}\n[[switch]]\nkind='flag'",
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("object"), "{error}");
+}
+
+// T-WAR-08. A tie falls through in profile order and alone produces no winner.
+#[test]
+fn t_war_08_ordered_victory_kinds_and_ties() {
+    use super::data::{Destroy, Objective, ObjectiveKind};
+    use super::victory::{Trigger, Victory};
+    use cs_storage::WarCount;
+
+    let objective = |id, owner, kind| Objective {
+        id: u32::from(id),
+        owner,
+        kind,
+        zone: 2,
+        link: u32::from(id),
+        destroy: Destroy::Count,
+        name: None,
+        notice: None,
+        points: 3,
+    };
+    let runtime = wars(Data {
+        objectives: BTreeMap::from([(
+            7,
+            BTreeMap::from([
+                (3, objective(3u8, 2, ObjectiveKind::Keeper)),
+                (4, objective(4u8, 1, ObjectiveKind::Monument)),
+            ]),
+        )]),
+        ..Default::default()
+    });
+    let mut war = definition();
+    let mut row = instance(WarPhase::Open);
+    row.owners = BTreeMap::from([(3, 0), (4, 1)]);
+    row.captures.insert(2, 4);
+    row.progress.losses.insert(2, 1);
+    row.progress.scores.insert(2, 7);
+    row.counts = BTreeMap::from([
+        (1, WarCount { dead: 2, kills: 4 }),
+        (2, WarCount { dead: 2, kills: 1 }),
+    ]);
+    war.hold_points = 3;
+    for (kind, trigger, expected) in [
+        (Victory::Keepers, Trigger::Keeper(1), Some(1)),
+        (Victory::Captures, Trigger::Capture(2), Some(2)),
+        (Victory::Hold, Trigger::Objective, Some(1)),
+        (Victory::FewerLost, Trigger::Decide(None), Some(1)),
+        (Victory::NotLastWinner, Trigger::Decide(Some(1)), Some(2)),
+        (Victory::NotLastWinner, Trigger::Decide(Some(3)), None),
+        (Victory::FewerDead, Trigger::Decide(None), None),
+        (Victory::MoreKills, Trigger::Decide(None), Some(1)),
+        (Victory::Score, Trigger::Decide(None), Some(2)),
+    ] {
+        war.victory = vec![kind];
+        assert_eq!(
+            runtime.decide(&war, &row, trigger),
+            expected.map(|nation| (nation, kind))
+        );
+    }
+    war.victory = vec![Victory::FewerDead, Victory::MoreKills, Victory::Score];
+    assert_eq!(
+        runtime.decide(&war, &row, Trigger::Decide(None)),
+        Some((1, Victory::MoreKills))
+    );
+    row.winner = Some(2);
+    assert_eq!(runtime.decide(&war, &row, Trigger::Decide(None)), None);
+}
+
+// T-WAR-06. Each direction reads the previous kill and histories reset per instance.
+#[test]
+fn t_war_06_pair_history_tracks_both_directions() {
+    use cs_script::Value;
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    let mut history = super::points::Pairs::default();
+    let start = Instant::now();
+    let (a, b) = (CharId(1), CharId(2));
+    let first = history.record(a, b, start);
+    assert_eq!(first.field("killer_to_victim"), Some(Value::Nil));
+    let reverse = history.record(b, a, start + Duration::from_secs(3));
+    assert_eq!(reverse.field("killer_to_victim"), Some(Value::Nil));
+    assert_eq!(reverse.field("victim_to_killer"), Some(Value::Int(3)));
+    let repeated = history.record(a, b, start + Duration::from_secs(8));
+    assert_eq!(repeated.field("killer_to_victim"), Some(Value::Int(8)));
+    assert_eq!(repeated.field("victim_to_killer"), Some(Value::Int(5)));
+}
+
+#[test]
+fn war_083_conflicts_follow_the_effective_opponent_flag() {
+    use crate::clans::api::ClanRelation;
+    let data = Data {
+        zones: BTreeMap::from([(
+            1,
+            Zone {
+                hostility: Some(1),
+                ..Zone::default()
+            },
+        )]),
+        hostility: Some(table("hostility", "[[row]]\nid=1\nopponent=false")),
+        areas: Some(table("hostility_areas", "[[row]]\ncode=7\nopponent=true")),
+        ..Data::default()
+    };
+    let wars = wars(data);
+    let area = Area {
+        code: 7,
+        shape: AreaShape::Circle {
+            center: [0.0, 0.0],
+            radius: 1.0,
+        },
+        action: AreaAction::None,
+        colour: 0,
+        timing: [0.0; 3],
+        keep_effect: false,
+        text: String::new(),
+    };
+    for relation in [ClanRelation::War, ClanRelation::Battle] {
+        let attacker = fighter(1, 1);
+        let defender = fighter(2, 1);
+        assert!(!wars.hostile_players(
+            1,
+            1,
+            ZoneAreas::client(&[]),
+            attacker,
+            defender,
+            (false, relation)
+        ));
+        assert!(wars.hostile_players(
+            1,
+            1,
+            ZoneAreas::client(std::slice::from_ref(&area)),
+            attacker,
+            defender,
+            (false, relation)
+        ));
+        assert!(wars.hostile_players(
+            1,
+            2,
+            ZoneAreas::client(&[]),
+            attacker,
+            defender,
+            (false, relation)
+        ));
+    }
+}
+
+#[test]
+fn war_110_ruler_announcements_use_every_applicable_definition() {
+    let mut first = definition();
+    first.notices.insert(
+        "royal_order".into(),
+        super::data::Notice::Text("order.first".into()),
+    );
+    let mut second = first.clone();
+    second.id = 8;
+    second.name = "war.second".into();
+    second.notices.insert(
+        "royal_order".into(),
+        super::data::Notice::WithKind {
+            text: "order.second".into(),
+            kind: "war_chat".into(),
+        },
+    );
+    let mut foreign = second.clone();
+    foreign.id = 9;
+    foreign.nations = vec![2];
+    let wars = wars(Data {
+        definitions: BTreeMap::from([(7, first), (8, second), (9, foreign)]),
+        notice_kind: "war".into(),
+        ..Data::default()
+    });
+    let text = "é".repeat(100);
+    let notices = wars.ruler_notice_messages(
+        "royal_order",
+        1,
+        &[crate::notice_args::string_id_arg("nation.one")],
+        Some(&text),
+    );
+    assert_eq!(notices.len(), 2);
+    assert_eq!(notices[0].args, ["@war.example", "@nation.one"]);
+    assert_eq!(notices[0].kind, "war");
+    assert_eq!(notices[1].args, ["@war.second", "@nation.one"]);
+    assert_eq!(notices[1].kind, "war_chat");
+    assert!(
+        notices
+            .iter()
+            .all(|notice| notice.literal.as_deref() == Some(text.as_str()))
+    );
+}
+
+#[test]
+fn war_113_typed_schedule_refuses_the_65th_entry_and_invalid_days_and_warnings() {
+    let schedule = super::Schedule::new(7, vec![0], "23:59", "00:00", vec![0, 3, 7, 10]).unwrap();
+    let mut settings = Settings {
+        schedule: vec![schedule.clone(); 64],
+        ..Default::default()
+    };
+    let definitions = BTreeMap::from([(7, definition())]);
+    assert!(settings.validate_schedule(&definitions).is_ok());
+    assert!(settings.validate_schedule(&BTreeMap::new()).is_err());
+    settings.schedule.push(schedule);
+    assert!(settings.validate_schedule(&definitions).is_err());
+
+    assert!(super::Schedule::new(7, vec![0], "23:59", "00:00", vec![0; 5]).is_err());
+    assert!(super::Schedule::new(7, vec![7], "23:59", "00:00", vec![]).is_err());
+    assert!(super::Schedule::new(7, vec![0], "24:00", "00:00", vec![]).is_err());
+}

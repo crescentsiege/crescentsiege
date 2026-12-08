@@ -1,0 +1,12 @@
+id = "fuzz-realm"
+X.3=3
+3=3
+a.3=7
+2=7
+22name = "Synthetic Fuzz Realm"
+content_url = "h:/@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@ple.invalid/"
+content_keys = [{ id = "f1ae9af00359a128", key = "rQ8SBIv1pTnjYW7SkqqFMSo3BK2gvKvPs/zgY=" }]
+build_url = "https://build.example.invalid/"
+build_keys = [{ id = "f2ae9af00359a128", key = "rQ8SBIv1pTnjYW7SkqEdxLAeFMSo3BK2gvKvPs/TzgY=" }]
+crash_url = "https://crash.exam=3_3ple.m"
+login = { host = "login.example.invalid", port = 15100 }

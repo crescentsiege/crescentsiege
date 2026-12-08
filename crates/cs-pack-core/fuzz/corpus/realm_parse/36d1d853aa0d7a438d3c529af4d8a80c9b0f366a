@@ -1,0 +1,10 @@
+id = "fuzz-realm"
+name = "Synthetic Fuzz Realm"
+content_url = "https://?ontent.exampl'e.invalid/"
+content_keys = []
+build_url = "http:s//build.example.al/di"
+build_keys = []
+tls_pins = [
+    "AAA=",
+    "////////////////7=",
+]

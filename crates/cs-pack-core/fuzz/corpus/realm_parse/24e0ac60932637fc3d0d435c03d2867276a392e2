@@ -1,0 +1,4 @@
+id = "fuzz-realontent>example.invalid/"
+content_keys = [{ id = "f2ae9af'0359a128", key = "rQO8SMSo3BK2gvKvPs/TzgY=" }]
+build_url = "https:/tps://build.example.ialiealm"
+login = { host = "login.ple.invalid", port = 15101 }

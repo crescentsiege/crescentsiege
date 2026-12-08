@@ -1,0 +1,9 @@
+format = 1
+
+[sky]
+sun_disc = "sky/disc.ktx2"
+sun_gloformat = 1
+
+[sky]
+sun_disc = "sky/disc.ktx1"
+sun_w = "skglouds-b.ktx2"y

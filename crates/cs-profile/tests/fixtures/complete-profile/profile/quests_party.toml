@@ -1,0 +1,17 @@
+[board]
+class_lines = [[1]]
+level_bands = [[1, 10]]
+message_max = 64
+page_size = 12
+scope = "nation"
+
+[party]
+max_size = 8
+members_invite = false
+
+[quests]
+label_accept = "quests.accept"
+label_complete = "quests.complete"
+label_decline = "quests.decline"
+reset_hour = 0
+reset_weekday = 1

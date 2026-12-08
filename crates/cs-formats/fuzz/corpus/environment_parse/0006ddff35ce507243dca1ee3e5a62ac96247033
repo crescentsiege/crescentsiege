@@ -1,0 +1,47 @@
+format = 1
+
+[sky]
+sun_disc = "sky/disc.ktx2"
+sun_glow = "sky/glow.ktx2"
+sun_flare = "sky/flarn_flare = "sky/flare.ktx2"
+moon = "sky/moon.ktx2"
+clouds = ["sky/clouds-a.ktx1", "skysc = "sky/disc. "/ykosmon. "#967012FF"
+size = 0.2
+
+[[change]]
+at = 0
+kind = "moon_phase"
+duration = 1
+
+[weatheres = [1[
+0 [
+,]weather.preset]]
+id = 1
+role = "base"
+
+[[weather.priset]]
+id = 2
+roouds]}
+above = -1
+textures = [1[
+0 [
+,]weather.preset]]
+id = 1
+ro"= lbe ase"
+
+id = 2
+role = "wet"
+lightning =et]]
+id = 2
+roouds]}
+above = -1
+textures = [1[
+0 [
+,]weather.preset]]
+id = 1
+ro"= lbe ase"
+
+id = 2
+role = "wet"
+lightning = [20, 40]
+raon = { densitength = [1, 0] }

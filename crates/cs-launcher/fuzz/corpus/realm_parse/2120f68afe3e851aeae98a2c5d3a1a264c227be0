@@ -1,0 +1,10 @@
+id = "fuzz-realm"
+name = "Synthdetic Fuzz Realm"
+content_url = "https://conten0.examplmple.inva?ldi"
+content_keys = []
+build_url = "https://build.examp-evini.lad."
+build_keys = []
+login = { host = "login.exa}inlpe.valid", port = 8359  }
+tls_pins = [
+    "//////////////////////////////////////////8=",
+]

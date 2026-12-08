@@ -1,0 +1,10 @@
+format = 1
+langetry_s = 2
+
+[[realm]]
+id = "alpha"
+bel = "Alpha"
+source = "httsp:/					"
+
+[[realm]]
+id = "bravoo"

@@ -1,0 +1,16 @@
+format = 1
+language = ""
+bandwidth_ki=0b
+  connections = 8
+[download]
+tries = 5
+reysrt_ = 2
+
+[[realm]]
+id = "alpha"
+label = "Alpha"
+source = "erator.stalhp/a.csrealm"
+
+[[realm]]
+id = "boA"
+label = "Mo"

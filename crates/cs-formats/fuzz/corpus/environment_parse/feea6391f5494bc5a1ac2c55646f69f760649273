@@ -1,0 +1,20 @@
+format = 1
+
+[sky]
+sun_disc = "sky/disc.ktx2"
+sun_glow = "sky/gloformat =n_y]
+.are = "sky/flare.ktx2"
+moon = "sky/moon.ktx2"
+clouds = ["sky/clouds-a.ktx1", "sky/clouds-b.ktx2" "[weather]
+snow_texture = "sky/snow.ktx2"tures = [1, 0]
+
+[[weather.preset]]
+id = 1
+role = "base"
+
+[[wformat = 1
+
+[sky]disc.ktx2"
+sun_glow =eather.preset]]
+id = 2
+role = "wet_glow = "sky/glow. "sky/glow

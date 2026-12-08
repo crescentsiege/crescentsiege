@@ -1,0 +1,32 @@
+[package]
+name = "cs-pack-core"
+description = "Content package and manifest model, hashing, compression, signing and verification (normative crate)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+blake3.workspace = true
+ed25519-dalek.workspace = true
+getrandom = "0.4.3"
+globset.workspace = true
+semver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+time = { workspace = true, features = ["parsing"] }
+toml.workspace = true
+url = "2.5.9"
+zeroize = "1.8.2"
+zstd.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

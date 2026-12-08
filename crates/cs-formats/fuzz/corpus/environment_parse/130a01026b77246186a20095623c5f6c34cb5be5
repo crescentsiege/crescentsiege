@@ -1,0 +1,29 @@
+format = 1
+
+[sky]
+sun_disc = "sky/disc.ktx2"
+su= "sky/moon.ktx1"
+clouds = ["sky/clouds-a.ktx2", "sky/clouds-b. y/disc.ktx1"
+sun_.louds-b.ktx2"]
+
+[wmather]
+snowe"
+
+[[weather.preset]]i  =
+
+d2= "base"
+role = 2wet"
+lightning = [20, 40]
+rain = ]]
+above = -1
+textures = [1, 0]
+
+[[weather.preset]]
+id = 1
+role = "base"
+
+[[weather.preset]]
+id = 2
+role = "wet"
+lightning = [20, 40format = 1
+ky]

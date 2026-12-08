@@ -1,0 +1,9 @@
+name = "complete-profile"
+version = "1.0.0"
+profile_api = "1.28"
+
+[parts]
+values = ["stalls", "stalls_world", "stalls_ui", "item_extras", "item_extras_world", "item_extras_ui", "companions", "companions_world", "companions_ui", "wkc", "quests_party_ui", "helper_ui", "helper_world", "boards_ui", "aim", "anim", "areas", "arrival", "audio", "birds", "boards", "camera", "character", "characters", "chat", "check", "client", "collision", "combat", "controls", "cull", "effects", "emote", "entities", "flags", "front", "gm", "hotkeys", "hud", "interact", "interest", "items", "leash", "level", "lights", "lod", "logout", "looks", "move", "npc", "objects", "pick", "projectile", "quests_party", "regen", "render", "respawn", "screenshot", "skills", "social", "sky", "spawn", "stats", "strings", "targeting", "terrain", "textures", "time", "ui", "view", "wander", "war", "water", "weather", "zone"]
+tables = ["stats"]
+rules = ["derive_stats", "weapon_visuals", "skill_tooltip", "skill_client_check"]
+

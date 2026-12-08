@@ -1,0 +1,5 @@
+column = [
+    { name = "id", type = "u32", key = true, max = 65535 },
+    { name = "title", type = "text" },
+    { name = "order", type = "u16" },
+]

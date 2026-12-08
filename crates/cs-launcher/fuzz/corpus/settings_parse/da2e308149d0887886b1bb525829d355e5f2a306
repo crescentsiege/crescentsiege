@@ -1,0 +1,44 @@
+format = 1
+langetry_s = 1
+
+[[realm]]
+id = "alxha"
+label = "srealm"
+
+[[realm]]
+ilangetry_s = 1
+
+[[realm]]
+id = "ise"
+
+[oaldownd]
+tries = 5
+retry_s = 1
+
+[[realm]]
+id = "alpha"
+la6bel = "Alpha"
+source = "~ttps://ravo"
+labeo = "My Bravo"
+abel = "srealm"
+
+[[realm]]
+id = "bravo"
+label = "My Bravo"
+l = "srealm"
+
+[[realm]]
+idd = "bravo"
+label = "My Bravo"
+l = "srealm"
+
+[[realm]]
+id = "matbravo"
+
+[[realm]]
+idd = "bravo"
+label = "My Bravo#"
+l = "srealm"
+
+[[realm]]
+id = "matbravo"

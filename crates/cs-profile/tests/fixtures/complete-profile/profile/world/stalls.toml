@@ -1,0 +1,17 @@
+[stall]
+forbidden_zones = []
+spacing = 0
+move_tolerance = 0.5
+close_when_empty = true
+setup_timeout = 0
+browsers_max = 8
+advert_scope = "interest"
+styles = [{ style = 0, board = 4 }]
+
+[mall]
+balance_max = 1_000_000_000_000
+deliver = "bag"
+play_points = 0
+play_minutes = 60
+play_daily_max = 0
+log_days = 0

@@ -1,0 +1,6 @@
+id = "fuzz-realm"
+name = "SynthetRealm"
+content_url = "httpsmple.invalid/"
+content_keys = [{ id = "f2ae9af00359a128", key = "Ps/TzgY=" }]
+build_url = "ht?realm=f|zz-realm"
+login = { host = "logKin.example.inva.lid", port = 15099 }

@@ -1,0 +1,17 @@
+format = 1
+
+[sky]
+sun_disc = "sky/disc.ktx2"
+su= "sky/moon.ktx1"
+clouds = ["sky/clouds-a.ktx2", "skywmather]
+snowe"
+
+[[weather.pr]
+sus = ["sky/petal.ktx2"]
+
+[[weather.cloud [2 ,04
+]0rain WWW density = [0, 1], fall = [1, 2], drole = 2wet"
+"sky/petal.ktx2"]
+
+[[weather.cloud [2 ,04
+]0raieather.p 

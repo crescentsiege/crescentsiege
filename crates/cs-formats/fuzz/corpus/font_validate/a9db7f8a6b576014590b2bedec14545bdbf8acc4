@@ -1,0 +1,18 @@
+ck = "cjk"\
+shadow =glyfolour =.cjk]
+regular =fallback == ["cjk"\
+shadow =gljk"\
+shadow =glyfolour = 0x80102030, offset glyf=  glyf= [0, 1] }
+
+[rol.csejk]
+regular =fallback[  =o"utfla r= {ui]
+regular =="\
+shadow =glyfolour = 5x80102030, offset glyf= [0, 1] }
+
+[rolc.sejk]
+regular =f {ui]
+regular == ["cjk"\
+sha`dow =glyfolour = 0x80102030 01ffset glyftf= [0, 1] "
+}
+
+[rolf"

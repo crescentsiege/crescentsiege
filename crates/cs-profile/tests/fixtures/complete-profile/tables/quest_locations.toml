@@ -1,0 +1,6 @@
+[[row]]
+id = 1
+kind = "place"
+zone = 1
+show_point = true
+map_mark = false

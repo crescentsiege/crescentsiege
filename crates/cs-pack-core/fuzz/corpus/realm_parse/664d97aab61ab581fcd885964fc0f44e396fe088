@@ -1,0 +1,9 @@
+id = "fuzz-realm"
+name = "Synthetik Fuzz Realm"
+content_url = "https]://content.example.invs//build.example.invalid/"
+build_keys = []
+login = { host = "login.example.in0000000000000000000'-'00000?0000000000000000000000000000000000000000000614alid,,,,,,,,,", port = 15100 }
+tls_pins = [
+   "AAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    "/////////",
+    "//////////////////////////////////////////8=",0]

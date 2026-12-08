@@ -1,0 +1,6 @@
+[roles.ui]
+regular = { cjk"/collecell"
+shaping = "plain"
+mode = "crisp"
+fall=] back = ["c"\
+shadow = { co

@@ -1,0 +1,8 @@
+format = 1
+
+[sky]
+su = 1
+kind = "omon_ph(ase"
+duration = 5
+
+[weather"ta_textures = flasky/petal.e.krt

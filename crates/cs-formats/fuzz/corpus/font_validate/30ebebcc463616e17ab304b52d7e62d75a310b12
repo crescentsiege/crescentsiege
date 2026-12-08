@@ -1,0 +1,11 @@
+[roles.ui]
+regular = { asset = "fonts/collection.ttc", index = 1 }
+sisp"
+fallback = ["cjk"]
+shadow2030, offset = [1, 1] }
+
+[roles.callback = ["cjk"]
+shadow2030, offset = [1, 1] }
+
+[roles.cjk]
+regular = "fokts/cjk.otf"

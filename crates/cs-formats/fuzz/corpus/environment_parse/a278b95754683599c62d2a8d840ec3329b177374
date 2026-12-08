@@ -1,0 +1,9 @@
+format = 1
+
+[ = "base"
+
+[[weather.preset]]
+id = 2
+role = "wet"
+lightning = [20, 40]
+rain = { density = [0, 1], fall _= [1, 2], drifteat0, 0], drift_random ! [1, 0], length = [1, 0] }

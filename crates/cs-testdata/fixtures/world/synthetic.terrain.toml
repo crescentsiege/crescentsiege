@@ -1,0 +1,54 @@
+samples_per_side = 33
+cell_size = 1.0
+layer_blend = "over"
+tile_image = "world-inputs/tiles.png"
+tile_textures = ["textures/rgba8_mips.ktx2", "textures/rgba8_nomips.ktx2"]
+
+[height]
+image = "world-inputs/height.f32"
+range = [0.0, 1.0]
+
+[colour_map]
+image = "world-inputs/colour.png"
+patches_per_record = 2
+
+[light_map]
+image = "world-inputs/light-map.png"
+texels_per_cell = 2
+used_texels = 2
+
+[[water]]
+kind = "river"
+columns = 2
+rows = 2
+texture = "textures/rgba8_nomips.ktx2"
+caustics = "textures/anim_loop.cstexseq"
+centre = [7.0, 1.25, 12.0]
+radius = 9.0
+vertices = [
+    { position = [6.0, 1.25, 20.0], colour = 0x9088CCEE, uv = [0.0, 0.0], bob_dir = 1 },
+    { position = [8.0, 1.25, 20.0], colour = 0x9088CCEE, uv = [1.0, 0.0], bob_dir = -1 },
+    { position = [6.0, 1.25, 4.0], colour = 0x9088CCEE, uv = [0.0, 4.0], bob_dir = -1 },
+    { position = [8.0, 1.25, 4.0], colour = 0x9088CCEE, uv = [1.0, 4.0], bob_dir = 1 },
+]
+
+[[water]]
+kind = "pond"
+columns = 3
+rows = 3
+texture = "textures/rgba8_nomips.ktx2"
+centre = [24.0, 1.2, 24.0]
+radius = 3.0
+ceiling = 1.4
+ripple_limit = 0.05
+vertices = [
+    { position = [22.0, 1.2, 26.0], colour = 0x9066AAEE, uv = [0.0, 0.0] },
+    { position = [24.0, 1.2, 26.0], colour = 0x9066AAEE, uv = [0.5, 0.0] },
+    { position = [26.0, 1.2, 26.0], colour = 0x9066AAEE, uv = [1.0, 0.0] },
+    { position = [22.0, 1.2, 24.0], colour = 0x9066AAEE, uv = [0.0, 0.5] },
+    { position = [24.0, 1.25, 24.0], colour = 0x9066AAEE, uv = [0.5, 0.5] },
+    { position = [26.0, 1.2, 24.0], colour = 0x9066AAEE, uv = [1.0, 0.5] },
+    { position = [22.0, 1.2, 22.0], colour = 0x9066AAEE, uv = [0.0, 1.0] },
+    { position = [24.0, 1.2, 22.0], colour = 0x9066AAEE, uv = [0.5, 1.0] },
+    { position = [26.0, 1.2, 22.0], colour = 0x9066AAEE, uv = [1.0, 1.0] },
+]

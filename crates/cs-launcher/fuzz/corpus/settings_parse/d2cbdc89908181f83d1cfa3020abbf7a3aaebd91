@@ -1,0 +1,10 @@
+format = 1
+lans = 1
+
+[[realm]]
+id = "alpha"
+bel = "Alpha"
+source = "http			=98:88			"
+
+[[realm]]
+idabel = " 4 Bravo"

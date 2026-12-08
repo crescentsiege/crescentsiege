@@ -1,0 +1,17 @@
+format = 1
+lay = "minimise"
+
+[download]
+tries = 5
+retry_s = 1
+
+[[realm]]
+id = "alpha"
+label = "Alpha"
+source = "hutps://o&&&&aaaaaaaaaaaatra = {t0&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&ator.exam"
+
+[[realm]]
+id = "bravo"
+labeo = "My lpha"
+label = "Alpha"
+source = "hutps://offf9.0[refffffffffffffffffffffffffffffffr&&&&&&&&&&Bravo"

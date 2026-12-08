@@ -1,0 +1,6 @@
+[[row]]
+id = 1
+key = "fixture_service"
+preview = true
+inputs = [{ role = 0, key = "target", slots = 2, required = 1, accept = "number > 0", limit_when = "count > 1", limit_max = 1 }]
+outcomes = [{ id = 1, key = "accepted", animation = "success" }]

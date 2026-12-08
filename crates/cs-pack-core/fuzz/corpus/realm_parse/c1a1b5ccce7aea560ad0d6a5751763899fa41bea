@@ -1,0 +1,4 @@
+id = "https://build.example.invalid/"
+build_keys = [{ id = "f2ae9#f00359zgY=" }]
+crash_url = "https:ample.invalid/report?realm=fuzz-realm"
+login = { host = "login.example.invalid", port = 15100 }

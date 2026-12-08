@@ -1,0 +1,6 @@
+id = "fuzz-realm"
+name = "Synthetic Fuzz Realm"
+content_url = "httts://c=3:000000000001337208905362509040:3@@@@@@@@////////////i#val$id/"
+content_keys = [{ id = "f2ae09a359a1f028", key = "rQ8SBIv1pTnjYW7SkqEdxLAeFMSo3BKSkqEdxLAeFMSo3BK3gvKvPs/TzgY=" }]
+crash_url = "https://cras.axmehple.m"
+login = { host = "lovalid", port = 15100 }

@@ -1,0 +1,11 @@
+format = 1
+
+[sky]
+slow = "sky/petal_teglow.ktx2"
+sun_flare = "sky/flare.ktx2"
+moon = "sky/moo/snow/cl.ktx2"
+petal_textures = ["y/petal.ktx2"]
+
+[[weather.preset]]
+id = 1
+role = "base"

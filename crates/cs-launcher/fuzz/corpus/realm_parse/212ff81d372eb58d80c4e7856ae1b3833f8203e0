@@ -1,0 +1,7 @@
+id = "fuzz-realm"
+name = "Synthetic valid/"
+build_keys = []
+login = { host = "log`n.example.invalid", port = 15099 }
+tls_pins = [
+    "AAAA\\= [//////////9="
+]

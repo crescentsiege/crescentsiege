@@ -1,0 +1,643 @@
+use std::collections::VecDeque;
+
+use cs_formats::{
+    layout::{NodeKind, WindowStyle},
+    strings::{format::Value, player::fold_case},
+};
+use cs_profile::engine::hud::{self, HudSettings};
+use cs_ui::{
+    NodeId, UiEvent, UiFrame, controls::ControlState, text::TextMetrics, tree::ButtonVisual,
+    windows::WindowId,
+};
+
+use super::{FrontRuntime, int, slider, text_colour, text_rows};
+use crate::session::messages::{ChatChannel, ClientMessage};
+
+const OPEN: &str = "whisper_open";
+const FOLDED: &str = "whisper_folded";
+
+#[derive(Default)]
+pub(super) struct Whispers {
+    pairs: Vec<Pair>,
+    suppressed: bool,
+}
+
+struct Pair {
+    name: String,
+    open: WindowId,
+    bar: WindowId,
+    expanded: bool,
+    flashing: Option<f64>,
+    dragged: bool,
+    lines: VecDeque<(String, u32)>,
+    scrollback: usize,
+    local_echo: VecDeque<String>,
+}
+
+impl Whispers {
+    pub(super) fn is_empty(&self) -> bool {
+        self.pairs.is_empty()
+    }
+    pub(super) fn owns(&self, id: WindowId) -> bool {
+        self.pairs.iter().any(|pair| pair.open == id)
+    }
+}
+
+impl FrontRuntime {
+    pub(in crate::front) fn choose_social_whisper(&mut self, name: &str) {
+        if name.is_empty() || name.len() > 32 {
+            return;
+        }
+        if let Some(hud) = &self.hud
+            && let Err(line) = hud.chat.whisper_access(self.social_text())
+        {
+            self.hud_line(line, 0xffffff00);
+            return;
+        }
+        if let Some(hud) = &mut self.hud {
+            hud.chat.select_partner(name.to_owned());
+        }
+        if let Some(index) = self.whisper_pair(name, true) {
+            self.unfold_whisper(index);
+        }
+    }
+
+    pub(in crate::front) fn receive_social_whisper(&mut self) {
+        let Some(delivery) = self.hud.as_mut().and_then(|hud| hud.chat.take_whisper()) else {
+            return;
+        };
+        let index = if delivery.failure {
+            self.whisper_index(&delivery.partner)
+        } else {
+            self.whisper_pair(&delivery.partner, false)
+        };
+        let index = index.filter(|&index| {
+            self.social
+                .whispers
+                .pairs
+                .get(index)
+                .is_some_and(|pair| self.whisper_node(pair.open, "exit_chat").is_some())
+        });
+        let Some(index) = index else {
+            if let Some(hud) = &mut self.hud {
+                let text = crate::hud::Text {
+                    profile: &self.content.profile,
+                    catalog: &self.content.strings,
+                    language: &self.options.language,
+                };
+                hud.fallback_social_whisper(&mut self.ui.windows, text, delivery);
+            }
+            return;
+        };
+        let settings = HudSettings::from_profile(&self.content.profile);
+        let colour = if delivery.failure {
+            delivery.line.colour
+        } else if delivery.own {
+            int(&self.content.profile, "whisper.own_colour", 0xff80ffffu32)
+        } else if self.social.friends.contains(&delivery.partner) {
+            settings.whisper_friend_text
+        } else {
+            settings.whisper_other_text
+        };
+        if let Some(pair) = self.social.whispers.pairs.get_mut(index) {
+            if delivery.own
+                && let Some(found) = pair
+                    .local_echo
+                    .iter()
+                    .position(|line| *line == delivery.line.text)
+            {
+                pair.local_echo.remove(found);
+                return;
+            }
+            if !delivery.own && !delivery.failure && !pair.expanded {
+                pair.flashing.get_or_insert(self.time.now);
+            }
+        }
+        self.push_whisper(index, delivery.line.text, colour);
+    }
+
+    fn whisper_index(&self, name: &str) -> Option<usize> {
+        let key = fold_case(name);
+        self.social
+            .whispers
+            .pairs
+            .iter()
+            .position(|pair| fold_case(&pair.name) == key)
+    }
+
+    fn whisper_pair(&mut self, name: &str, expanded: bool) -> Option<usize> {
+        if let Some(index) = self.whisper_index(name) {
+            return Some(index);
+        }
+        if name.is_empty() {
+            return None;
+        }
+        let nation = self.cursor_nation();
+        let max = usize::from(HudSettings::from_profile(&self.content.profile).whisper_max);
+        let remove = if self.social.whispers.pairs.len() >= max {
+            Some(
+                self.social
+                    .whispers
+                    .pairs
+                    .iter()
+                    .position(|pair| !pair.expanded)?,
+            )
+        } else {
+            None
+        };
+        let open = self.ui.windows.instantiate_copy(OPEN, nation)?;
+        let Some(bar) = self.ui.windows.instantiate_copy(FOLDED, nation) else {
+            self.ui.windows.drop_window(open);
+            return None;
+        };
+        if [open, bar].into_iter().any(|id| {
+            self.ui
+                .windows
+                .window(id)
+                .is_none_or(|window| window.tree.root().is_none())
+        }) {
+            self.ui.windows.drop_window(open);
+            self.ui.windows.drop_window(bar);
+            return None;
+        }
+        if self.whisper_node(open, "exit_chat").is_none() {
+            self.ui.windows.drop_window(open);
+            self.ui.windows.drop_window(bar);
+            return None;
+        }
+        if let Some(index) = remove {
+            self.drop_whisper(index);
+        }
+        let max_input = HudSettings::from_profile(&self.content.profile).chat_max_input;
+        if let Some(node) = self.whisper_node(open, "edit_chat")
+            && let Some(entry) = self
+                .ui
+                .windows
+                .window_mut(open)
+                .and_then(|window| window.tree.node_mut(node))
+            && let NodeKind::Entry(entry) = &mut entry.kind
+        {
+            entry.max_bytes = max_input;
+        }
+        if let Some(node) = self.whisper_node(open, "exit_chat")
+            && let Some(node) = self
+                .ui
+                .windows
+                .window_mut(open)
+                .and_then(|window| window.tree.node_mut(node))
+        {
+            node.right_click = true;
+        }
+        let [x, bottom] = self.whisper_origin();
+        if let Some(window) = self.ui.windows.window(open) {
+            let [_, top, _, end] = window.rect();
+            self.social_place(open, [x, bottom - (end - top)]);
+        }
+        let index = self.social.whispers.pairs.len();
+        self.social.whispers.pairs.push(Pair {
+            name: name.to_owned(),
+            open,
+            bar,
+            expanded,
+            flashing: (!expanded).then_some(self.time.now),
+            dragged: false,
+            lines: VecDeque::new(),
+            scrollback: 0,
+            local_echo: VecDeque::new(),
+        });
+        self.advance_whispers();
+        Some(index)
+    }
+
+    fn whisper_node(&self, id: WindowId, path: &str) -> Option<NodeId> {
+        let window = self.ui.windows.window(id)?;
+        crate::m11::instance_control(&window.tree, &self.content.profile, window.name(), path)
+    }
+
+    fn push_whisper(&mut self, index: usize, text: String, colour: u32) {
+        let limit = int(&self.content.profile, "whisper.lines", 255usize);
+        if let Some(pair) = self.social.whispers.pairs.get_mut(index) {
+            while pair.lines.len() >= limit {
+                pair.lines.pop_front();
+            }
+            pair.lines.push_back((text, colour));
+            if pair.scrollback != 0 {
+                pair.scrollback = pair.scrollback.saturating_add(1);
+            }
+        }
+        self.render_whisper(index, None);
+    }
+
+    fn unfold_whisper(&mut self, index: usize) {
+        if let Some(pair) = self.social.whispers.pairs.get_mut(index) {
+            pair.expanded = true;
+            pair.flashing = None;
+            self.ui.windows.hide_immediately(pair.bar);
+            if !self.social.whispers.suppressed {
+                self.ui.windows.show(pair.open, true);
+                self.ui.windows.focus(pair.open);
+            }
+        }
+    }
+
+    fn fold_whisper(&mut self, index: usize) {
+        if let Some(pair) = self.social.whispers.pairs.get_mut(index) {
+            pair.expanded = false;
+            self.ui.windows.hide_immediately(pair.open);
+        }
+    }
+
+    fn drop_whisper(&mut self, index: usize) {
+        let pair = self.social.whispers.pairs.remove(index);
+        self.ui.windows.drop_window(pair.open);
+        self.ui.windows.drop_window(pair.bar);
+    }
+
+    pub(in crate::front) fn clear_social_whispers(&mut self) {
+        for pair in std::mem::take(&mut self.social.whispers.pairs) {
+            self.ui.windows.drop_window(pair.open);
+            self.ui.windows.drop_window(pair.bar);
+        }
+    }
+
+    fn whisper_origin(&self) -> [i32; 2] {
+        let settings = HudSettings::from_profile(&self.content.profile);
+        let scale = self.ui.windows.scale();
+        [
+            scale.pixels(settings.whisper_x as i32),
+            self.social_viewport()[1] - scale.pixels(settings.whisper_above_bottom as i32),
+        ]
+    }
+
+    pub(super) fn advance_whispers(&mut self) {
+        let [mut x, mut bottom] = self.whisper_origin();
+        let stack_bottom = bottom;
+        let mut column_width = 0;
+        let hidden = self.input.hud_hidden()
+            || self
+                .ui
+                .windows
+                .visible()
+                .any(|(_, window)| window.has_style(WindowStyle::HidesOthers));
+        self.social.whispers.suppressed = hidden;
+        let dragged = self.ui.windows.dragged_window();
+        let settings = HudSettings::from_profile(&self.content.profile);
+        let period = self.content.profile.float("whisper.flash_period").unwrap_or(1.0);
+        let open_colour = int(&self.content.profile, "whisper.open_name_colour", 0xff80ffffu32);
+        let friend_colour = self
+            .content
+            .profile
+            .bool("whisper.open_name_friend")
+            .unwrap_or(true);
+        for index in (0..self.social.whispers.pairs.len()).rev() {
+            let Some(pair) = self.social.whispers.pairs.get_mut(index) else {
+                continue;
+            };
+            let (open, bar) = (pair.open, pair.bar);
+            if hidden {
+                pair.expanded = false;
+                self.ui.windows.hide_immediately(open);
+                self.ui.windows.hide_immediately(bar);
+                continue;
+            }
+            pair.dragged |= dragged == Some(bar);
+            let friend = self.social.friends.contains(&pair.name);
+            let name = pair.name.clone();
+            let flashing = pair.flashing;
+            let expanded = pair.expanded;
+            let dragged = pair.dragged;
+            for (id, colour) in [
+                (
+                    open,
+                    if friend && friend_colour {
+                        settings.whisper_friend_name
+                    } else {
+                        open_colour
+                    },
+                ),
+                (
+                    bar,
+                    if friend {
+                        settings.whisper_friend_name
+                    } else {
+                        settings.whisper_other_name
+                    },
+                ),
+            ] {
+                if let Some(node) = self.whisper_node(id, "exit_id")
+                    && let Some(node) = self
+                        .ui
+                        .windows
+                        .window_mut(id)
+                        .and_then(|window| window.tree.node_mut(node))
+                {
+                    node.text = Some(name.clone());
+                    text_colour(node, colour);
+                }
+            }
+            for id in [open, bar] {
+                if let Some(bar) = self.whisper_node(id, "btn_bar")
+                    && let Some(window) = self.ui.windows.window_mut(id)
+                {
+                    let rect = window.tree.node_mut(bar).map(|node| {
+                        // The bar has button artwork but uses the root drag gesture.
+                        node.disabled = true;
+                        node.rect
+                    });
+                    if let Some(root) = window.tree.root().and_then(|node| window.tree.node_mut(node)) {
+                        root.drag = rect;
+                    }
+                }
+            }
+            if expanded {
+                self.ui.windows.hide_immediately(bar);
+                continue;
+            }
+            self.ui.windows.hide_immediately(open);
+            if self
+                .ui
+                .windows
+                .window(bar)
+                .is_some_and(|window| !window.accepts_input())
+            {
+                let focus = self.ui.windows.focused();
+                self.ui.windows.show(bar, true);
+                if let Some(focus) = focus {
+                    self.ui.windows.focus(focus);
+                }
+            }
+            if let Some(node) = self.whisper_node(bar, "btn_bar")
+                && let Some(node) = self
+                    .ui
+                    .windows
+                    .window_mut(bar)
+                    .and_then(|window| window.tree.node_mut(node))
+            {
+                node.button_visual = flashing.map_or(ButtonVisual::Normal, |since| {
+                    if ((self.time.now - since) / period).floor().rem_euclid(2.0) == 0.0 {
+                        ButtonVisual::Pressed
+                    } else {
+                        ButtonVisual::Disabled
+                    }
+                });
+            }
+            if !dragged && let Some(window) = self.ui.windows.window(bar) {
+                let [l, t, r, b] = window.rect();
+                let height = b - t;
+                if bottom - height < 0 && column_width > 0 {
+                    x = x.saturating_add(column_width);
+                    bottom = stack_bottom;
+                    column_width = 0;
+                }
+                column_width = column_width.max(r - l);
+                bottom -= height;
+                self.social_place(bar, [x, bottom]);
+            }
+        }
+    }
+
+    pub(super) fn whisper_input(&mut self, frame: &UiFrame, escape: Option<WindowId>) {
+        for index in (0..self.social.whispers.pairs.len()).rev() {
+            let Some(pair) = self.social.whispers.pairs.get(index) else {
+                continue;
+            };
+            let (open, bar) = (pair.open, pair.bar);
+            let clicked = |id, path| {
+                self.whisper_node(id, path)
+                    .is_some_and(|node| frame.events.contains(&UiEvent::Click { node }))
+            };
+            if !pair.expanded {
+                if clicked(bar, "btn_open") {
+                    self.unfold_whisper(index);
+                }
+                continue;
+            }
+            if escape == Some(open) || clicked(open, "btn_hide") {
+                self.fold_whisper(index);
+                continue;
+            }
+            if clicked(open, "btn_close") {
+                self.drop_whisper(index);
+                continue;
+            }
+            let Some(entry) = self.whisper_node(open, "edit_chat") else {
+                continue;
+            };
+            let is_submit = clicked(open, "btn_chat")
+                || frame.events.contains(&UiEvent::Submit { node: entry })
+                || self.ui.windows.focused() == Some(open) && super::unhandled_enter(frame);
+            let is_window_click = frame.input.left.press
+                && self.ui.windows.focused() == Some(open)
+                && frame.input.cursor.is_some_and(|point| {
+                    self.ui
+                        .windows
+                        .window(open)
+                        .is_some_and(|window| window.tree.hit_root(point))
+                })
+                && self.whisper_node(open, "btn_bar").is_none_or(|node| {
+                    frame.input.cursor.is_none_or(|point| {
+                        self.ui
+                            .windows
+                            .window(open)
+                            .and_then(|window| window.tree.node(node))
+                            .is_none_or(|node| !node.hit_test(point))
+                    })
+                });
+            self.render_whisper(index, Some(frame));
+            if is_submit {
+                self.submit_whisper(index, entry);
+            } else if is_window_click && let Some(window) = self.ui.windows.window_mut(open) {
+                window.tree.focus_entry(Some(entry));
+            }
+            self.copy_whisper_line(index, entry, frame);
+        }
+        self.advance_whispers();
+    }
+
+    fn submit_whisper(&mut self, index: usize, entry: NodeId) {
+        let Some(pair) = self.social.whispers.pairs.get(index) else {
+            return;
+        };
+        let (name, open) = (pair.name.clone(), pair.open);
+        let Some(window) = self.ui.windows.window_mut(open) else {
+            return;
+        };
+        let Some(input) = window
+            .tree
+            .node_mut(entry)
+            .and_then(|node| node.text.take())
+            .filter(|input| !input.is_empty())
+        else {
+            let focus = (window.tree.focused_entry() != Some(entry)).then_some(entry);
+            window.tree.focus_entry(focus);
+            return;
+        };
+        if self.run_social_command(&input, false) {
+            return;
+        }
+        if let Some(hud) = &self.hud
+            && let Err(line) = hud.chat.whisper_access(self.social_text())
+        {
+            self.hud_line(line, 0xffffff00);
+            return;
+        }
+        if input.trim().is_empty()
+            || !self.chat_send(ClientMessage::ChatSend {
+                channel: ChatChannel::Whisper,
+                to: Some(name),
+                text: input.clone(),
+            })
+        {
+            return;
+        }
+        let line = self.social_chat_line(self.social_name(), &input);
+        if let Some(pair) = self.social.whispers.pairs.get_mut(index) {
+            if pair.local_echo.len() >= 64 {
+                pair.local_echo.pop_front();
+            }
+            pair.local_echo.push_back(line.clone());
+        }
+        self.push_whisper(
+            index,
+            line,
+            int(&self.content.profile, "whisper.own_colour", 0xff80ffffu32),
+        );
+    }
+
+    fn copy_whisper_line(&mut self, index: usize, entry: NodeId, frame: &UiFrame) {
+        let Some(pair) = self.social.whispers.pairs.get(index) else {
+            return;
+        };
+        let Some(output) = self.whisper_node(pair.open, "exit_chat") else {
+            return;
+        };
+        if !frame.events.contains(&UiEvent::RightClick { node: output }) {
+            return;
+        }
+        let Some(cursor) = frame.input.cursor else { return };
+        let Some(window) = self.ui.windows.window_mut(pair.open) else {
+            return;
+        };
+        if window.tree.focused_entry() != Some(entry) {
+            return;
+        }
+        let scale = window.tree.scale().factor() as f32;
+        let Some(node) = window.tree.node(output) else {
+            return;
+        };
+        let (NodeKind::Text(spec), ControlState::Text(state)) = (&node.kind, &node.control) else {
+            return;
+        };
+        let advance = self
+            .controls
+            .text_metrics()
+            .measure(&spec.font, scale, "M")
+            .line_height
+            .max(1.0);
+        let row = ((f64::from(node.rect[3]) - cursor.y) / f64::from(advance)).max(0.0) as usize;
+        let text = state
+            .rows
+            .as_ref()
+            .and_then(|rows| rows.iter().rev().nth(row))
+            .map(|(line, _)| line.clone());
+        if let Some(input) = window.tree.node_mut(entry) {
+            input.text = text;
+        }
+    }
+
+    fn render_whisper(&mut self, index: usize, frame: Option<&UiFrame>) {
+        let Some(pair) = self.social.whispers.pairs.get(index) else {
+            return;
+        };
+        let id = pair.open;
+        let (Some(output), Some(window)) = (self.whisper_node(id, "exit_chat"), self.ui.windows.window(id))
+        else {
+            return;
+        };
+        let scrollbar = self.whisper_node(id, "scroll");
+        let scroll_slider = scrollbar.and_then(|node| slider(&window.tree, node));
+        let Some(node) = window.tree.node(output) else {
+            return;
+        };
+        let NodeKind::Text(spec) = &node.kind else { return };
+        let scale = window.tree.scale().factor() as f32;
+        let cell = self
+            .controls
+            .text_metrics()
+            .measure(&spec.font, scale, "M")
+            .line_height
+            .max(1.0);
+        let visible = (((node.rect[3] - node.rect[1]) as f32 / cell) as usize)
+            .max(1)
+            .min(int(&self.content.profile, "whisper.display_lines", 100usize));
+        let wheel = frame
+            .filter(|frame| {
+                frame
+                    .input
+                    .cursor
+                    .is_some_and(|point| window.tree.hit_root(point))
+            })
+            .map_or(0.0, |frame| frame.input.wheel[1] + frame.camera_wheel[1]);
+        let max = pair.lines.len().saturating_sub(visible);
+        let Some(pair) = self.social.whispers.pairs.get_mut(index) else {
+            return;
+        };
+        let slider_value = frame.and_then(|frame| {
+            frame.events.iter().find_map(|event| match event {
+                UiEvent::ValueChanged { node, value } if Some(*node) == scroll_slider => {
+                    Some(max.saturating_sub((*value).max(0) as usize))
+                }
+                _ => None,
+            })
+        });
+        pair.scrollback = slider_value
+            .unwrap_or_else(|| {
+                pair.scrollback
+                    .saturating_add_signed(if wheel > 0.0 { 1 } else { -isize::from(wheel < 0.0) })
+            })
+            .min(max);
+        let end = pair.lines.len() - pair.scrollback;
+        let first = end.saturating_sub(visible);
+        if let Some(window) = self.ui.windows.window_mut(id) {
+            if let Some(output) = window.tree.node_mut(output) {
+                text_rows(output, pair.lines.iter().skip(first).take(visible).cloned());
+            }
+            if let Some(node) = scroll_slider.and_then(|id| window.tree.node_mut(id))
+                && let ControlState::Slider(slider) = &mut node.control
+            {
+                slider.page = visible as i32;
+                slider.set(0, max as i32, (max - pair.scrollback) as i32);
+            }
+        }
+    }
+
+    pub(super) fn run_social_command(&mut self, value: &str, add_prefix: bool) -> bool {
+        let prefix = hud::chat_command_prefix(&self.content.profile);
+        let line = if add_prefix {
+            format!("{prefix}{value}")
+        } else if value.starts_with(prefix) {
+            value.to_owned()
+        } else {
+            return false;
+        };
+        if let Some(command) = self
+            .hud
+            .as_ref()
+            .and_then(|hud| hud.chat.parse(self.social_text(), &line, self.hud_player()))
+        {
+            self.chat_action(command);
+        }
+        true
+    }
+
+    pub(super) fn social_chat_line(&self, name: &str, text: &str) -> String {
+        self.social_text().format(
+            hud::HudString::ChatLine.id(),
+            &[("name", Value::Text(name)), ("text", Value::Text(text))],
+        )
+    }
+}
+
+#[cfg(test)]
+#[path = "whisper_tests.rs"]
+mod tests;

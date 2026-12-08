@@ -1,0 +1,16 @@
+gormat = 1
+
+[sky&]is"sky/disc.ktx1"fo0rmat =format = 1
+
+[sky]
+sun_disc = "sky/disc.kt82"
+sun_glow = "sky/glow.ktx12"
+sun_flare = "sky/flare.ktx2"
+moon = "sky/moon.ktx2"
+clouds = ["sky/clouds-a.ktx1", "sky/clouds-b.ktx2" "sky/moon.ktx2"
+clouds = ["sky/clouds-a.ktx1", "sky/clouds-b.ktx2"]
+
+[[ 1chan
+
+ge]][sk
+y]a

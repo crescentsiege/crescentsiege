@@ -1,0 +1,922 @@
+mod read;
+
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::fmt;
+use std::future::pending;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use cs_proto::{ClientMessage, Disconnect, FRAME_HEADER_LEN, FrameWriter, ProtocolVersion, ServerMessage};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::time::{Instant, sleep_until, timeout};
+use tracing::instrument::WithSubscriber;
+
+use crate::message::{Control, Message};
+use crate::{
+    AdmissionPermit, ConnectionConfig, DisconnectReason, ExtensionFrame, ExtensionHook, PeerAddresses,
+    PreDecodeHook,
+};
+
+/// Which configured frame limits apply when the next frame starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitsPhase {
+    BeforeLogin,
+    AfterLogin,
+}
+
+/// A decoded application message or the single terminal event. The terminal payload
+/// is a reason code in [`Inbound::recv`] and [`CloseInfo`] in [`Inbound::recv_with_close_info`].
+pub enum Event<M, C = DisconnectReason> {
+    Message(M),
+    Closed { reason: C },
+}
+
+impl<M, C: fmt::Debug> fmt::Debug for Event<M, C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Message(_) => f.write_str("Message(..)"),
+            Self::Closed { reason } => f.debug_struct("Closed").field("reason", reason).finish(),
+        }
+    }
+}
+
+/// Information accompanying a terminal transport event (NET-033).
+#[derive(Debug)]
+pub struct CloseInfo {
+    pub reason: DisconnectReason,
+    /// The peer's explicit Disconnect, including its optional detail.
+    /// EOF, local failures and locally initiated closes have no peer message.
+    pub peer_disconnect: Option<Disconnect>,
+}
+
+impl Default for CloseInfo {
+    fn default() -> Self {
+        Self {
+            reason: DisconnectReason::Other,
+            peer_disconnect: None,
+        }
+    }
+}
+
+/// The bounded receive half. Dropping it closes the connection.
+#[derive(Debug)]
+pub struct Inbound<M> {
+    messages: mpsc::Receiver<ReadMessage<M>>,
+    closed: Option<oneshot::Receiver<CloseInfo>>,
+}
+
+impl<M> Inbound<M> {
+    /// Read messages in order, then receive one terminal event even if the queue
+    /// was full when the connection closed. Subsequent calls return `None`.
+    pub async fn recv(&mut self) -> Option<Event<M>> {
+        Some(match self.recv_with_close_info().await? {
+            Event::Message(message) => Event::Message(message),
+            Event::Closed { reason } => Event::Closed {
+                reason: reason.reason,
+            },
+        })
+    }
+
+    /// Receive the same ordered events as [`Self::recv`], with the peer's explicit
+    /// Disconnect, if any, attached to the terminal event.
+    pub async fn recv_with_close_info(&mut self) -> Option<Event<M, CloseInfo>> {
+        if let Some(ReadMessage(message)) = self.messages.recv().await {
+            return Some(Event::Message(message));
+        }
+        let reason = self.closed.as_mut()?.await.unwrap_or_default();
+        self.closed = None;
+        Some(Event::Closed { reason })
+    }
+}
+
+/// Result of a nonblocking send to the transport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendOutcome {
+    Queued,
+    Dropped,
+}
+
+/// A message could not be queued. Both variants return the original message in a box.
+pub enum TrySendError<M> {
+    Full(Box<M>),
+    Closed(Box<M>),
+}
+
+impl<M> fmt::Debug for TrySendError<M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Full(_) => f.write_str("Full(..)"),
+            Self::Closed(_) => f.write_str("Closed(..)"),
+        }
+    }
+}
+
+impl<M> fmt::Display for TrySendError<M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Full(_) => "outbound queue is full",
+            Self::Closed(_) => "connection is closed",
+        })
+    }
+}
+
+impl<M> std::error::Error for TrySendError<M> {}
+
+/// Point-in-time transport counters. Frame counts include internal control messages.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectionStats {
+    pub frames_sent: u64,
+    pub frames_received: u64,
+    pub outbound_dropped: u64,
+    pub pre_decode_dropped: u64,
+    pub outbound_queued: usize,
+}
+
+#[derive(Default)]
+struct Counters {
+    sent: AtomicU64,
+    received: AtomicU64,
+    outbound_dropped: AtomicU64,
+    pre_decode_dropped: AtomicU64,
+}
+
+#[derive(Default)]
+struct Settings {
+    after_login: AtomicBool,
+    minor: AtomicU16,
+    authenticated: watch::Sender<Option<Instant>>,
+    counters: Counters,
+}
+
+/// A cloneable, nonblocking handle for one direction of the connection.
+pub struct ConnectionHandle<M> {
+    outbox: Arc<Outbox<Outgoing<M>>>,
+    settings: Arc<Settings>,
+}
+
+impl<M> fmt::Debug for ConnectionHandle<M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectionHandle")
+            .field("stats", &self.stats())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<M> Clone for ConnectionHandle<M> {
+    fn clone(&self) -> Self {
+        Self {
+            outbox: self.outbox.clone(),
+            settings: self.settings.clone(),
+        }
+    }
+}
+
+impl<M> ConnectionHandle<M> {
+    /// Request an immediate, best-effort Disconnect, even if the queue is full.
+    /// Returns whether this call initiated the close.
+    pub fn close(&self, reason: DisconnectReason) -> bool {
+        self.outbox.begin_close(End::notify(reason)).is_ok()
+    }
+
+    /// Stop accepting new messages and send the queued messages in order before
+    /// Disconnect. All writes and shutdown share the configured close timeout.
+    /// Returns whether this call initiated the close.
+    pub fn close_after_flush(&self, reason: DisconnectReason) -> bool {
+        self.outbox
+            .begin_close(End {
+                reason,
+                shutdown: Shutdown::Drain,
+            })
+            .is_ok()
+    }
+
+    /// Select the ceiling for subsequent frames in both directions. Apply the
+    /// new phase before allowing the peer to send frames under that ceiling.
+    pub fn set_limits_phase(&self, phase: LimitsPhase) {
+        self.settings
+            .after_login
+            .store(phase == LimitsPhase::AfterLogin, Ordering::Release);
+    }
+
+    /// Clear the server's login deadline. Call this after successful authentication.
+    /// The connector has no login deadline of its own.
+    pub fn clear_login_deadline(&self) {
+        self.settings.authenticated.send_if_modified(|cleared| {
+            if cleared.is_some() {
+                return false;
+            }
+            *cleared = Some(Instant::now());
+            true
+        });
+    }
+
+    /// Select the minor version for subsequent frame codecs. The session layer
+    /// negotiates the version. Until then, the codec uses minor zero.
+    pub fn set_protocol_version(&self, version: ProtocolVersion) {
+        self.settings.minor.store(version.minor, Ordering::Release);
+    }
+
+    /// The minor version the frame codecs currently use (VER-004).
+    pub fn protocol_minor(&self) -> u16 {
+        self.settings.minor.load(Ordering::Acquire)
+    }
+
+    /// Queue an operator extension frame (VER-007) without waiting for I/O. Extension frames are
+    /// reliable. The transport does not check negotiation: the session layer sends only the
+    /// extensions both sides agreed on. A frame too large for the current frame limit is dropped
+    /// and counted, not sent.
+    pub fn try_send_extension(
+        &self,
+        frame: ExtensionFrame,
+    ) -> Result<SendOutcome, TrySendError<ExtensionFrame>> {
+        self.outbox
+            .try_send_with(frame, Outgoing::Extension, true, &self.settings.counters, 0)
+    }
+
+    pub fn stats(&self) -> ConnectionStats {
+        let counters = &self.settings.counters;
+        ConnectionStats {
+            frames_sent: counters.sent.load(Ordering::Relaxed),
+            frames_received: counters.received.load(Ordering::Relaxed),
+            outbound_dropped: counters.outbound_dropped.load(Ordering::Relaxed),
+            pre_decode_dropped: counters.pre_decode_dropped.load(Ordering::Relaxed),
+            outbound_queued: self.outbox.lock().len(),
+        }
+    }
+}
+
+macro_rules! typed_send {
+    ($message:ty) => {
+        impl ConnectionHandle<$message> {
+            /// Queue a typed message without waiting for I/O. Above half capacity,
+            /// unreliable messages may be dropped and counted. A reliable message
+            /// that cannot be queued is returned in `TrySendError::Full`.
+            pub fn try_send(&self, message: $message) -> Result<SendOutcome, TrySendError<$message>> {
+                let reliable = <$message as Message>::info(message.id()).is_none_or(|info| info.reliable);
+                self.outbox.try_send_with(
+                    message,
+                    Outgoing::Message,
+                    reliable,
+                    &self.settings.counters,
+                    0,
+                )
+            }
+        }
+    };
+}
+
+typed_send!(ServerMessage);
+typed_send!(ClientMessage);
+
+impl ConnectionHandle<ServerMessage> {
+    /// Queue a synchronous server publication, using a bounded reserve for reliable messages
+    /// after the saturation timer starts. If the reserve also fills, the transport stops
+    /// accepting publications and closes at the original deadline.
+    pub fn try_send_with_grace(
+        &self,
+        message: ServerMessage,
+    ) -> Result<SendOutcome, TrySendError<ServerMessage>> {
+        const RELIABLE_RESERVE: usize = 128;
+        let reliable = ServerMessage::info(message.id()).is_none_or(|info| info.reliable);
+        self.outbox.try_send_with(
+            message,
+            Outgoing::Message,
+            reliable,
+            &self.settings.counters,
+            RELIABLE_RESERVE,
+        )
+    }
+
+    /// Close with Other after an application failure, honoring any saturation
+    /// deadline already set by exhaustion of the reliable reserve.
+    pub fn close_on_output_failure(&self) -> bool {
+        let _entries = self.outbox.lock();
+        let status = *self.outbox.status.borrow();
+        if status.closing.is_some() || status.overflowed {
+            return false;
+        }
+        self.outbox
+            .status
+            .send_modify(|status| status.closing = Some(End::notify(DisconnectReason::Other)));
+        true
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct QueueStatus {
+    full_since: Option<Instant>,
+    closing: Option<End>,
+    overflowed: bool,
+}
+
+struct Outbox<M> {
+    entries: Mutex<VecDeque<M>>,
+    capacity: usize,
+    full_timeout: Duration,
+    status: watch::Sender<QueueStatus>,
+    ready: Notify,
+}
+
+impl<M> Outbox<M> {
+    fn new(capacity: usize, full_timeout: Duration) -> Self {
+        Self {
+            entries: Mutex::default(),
+            capacity,
+            full_timeout,
+            status: watch::Sender::new(QueueStatus::default()),
+            ready: Notify::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, VecDeque<M>> {
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
+    fn try_send(
+        &self,
+        message: M,
+        reliable: bool,
+        counters: &Counters,
+        reserve: usize,
+    ) -> Result<SendOutcome, TrySendError<M>> {
+        self.try_send_with(message, std::convert::identity, reliable, counters, reserve)
+    }
+
+    /// Queue `message` as `wrap(message)`. A refused message is returned unwrapped.
+    fn try_send_with<T>(
+        &self,
+        message: T,
+        wrap: impl FnOnce(T) -> M,
+        reliable: bool,
+        counters: &Counters,
+        reserve: usize,
+    ) -> Result<SendOutcome, TrySendError<T>> {
+        let mut entries = self.lock();
+        let status = *self.status.borrow();
+        if status.closing.is_some() || status.overflowed {
+            drop(entries);
+            return Err(TrySendError::Closed(Box::new(message)));
+        }
+        if !reliable && entries.len() > self.capacity / 2 {
+            counters.outbound_dropped.fetch_add(1, Ordering::Relaxed);
+            return Ok(SendOutcome::Dropped);
+        }
+        if entries.len() >= self.capacity.saturating_add(reserve) {
+            if reserve != 0 {
+                // The rejected publication prevents recovery of this stream. Keep the
+                // deadline even if the writer subsequently drains the retained prefix.
+                self.status.send_modify(|status| status.overflowed = true);
+            }
+            drop(entries);
+            return Err(TrySendError::Full(Box::new(message)));
+        }
+        entries.push_back(wrap(message));
+        if entries.len() == self.capacity {
+            self.status.send_if_modified(|status| {
+                if status.full_since.is_some() {
+                    return false;
+                }
+                status.full_since = Some(Instant::now());
+                true
+            });
+        }
+        self.ready.notify_one();
+        Ok(SendOutcome::Queued)
+    }
+
+    fn pop(&self) -> Option<M> {
+        let mut entries = self.lock();
+        if self.status.borrow().closing.is_some() {
+            return None;
+        }
+        let elapsed = self
+            .status
+            .borrow()
+            .full_since
+            .is_some_and(|since| since.elapsed() >= self.full_timeout);
+        if elapsed {
+            self.status
+                .send_modify(|status| status.closing = Some(End::timeout()));
+            return None;
+        }
+        let message = entries.pop_front();
+        if entries.len() <= self.capacity / 2 {
+            self.status
+                .send_if_modified(|status| !status.overflowed && status.full_since.take().is_some());
+        }
+        message
+    }
+
+    // Serialize close initiation with enqueuing and with competing close reasons.
+    // The Err value is the close that already won.
+    fn begin_close(&self, end: End) -> Result<End, End> {
+        let _entries = self.lock();
+        if let Some(closing) = self.status.borrow().closing {
+            return Err(closing);
+        }
+        self.status.send_modify(|status| status.closing = Some(end));
+        Ok(end)
+    }
+}
+
+struct Completion<M> {
+    outbox: Arc<Outbox<Outgoing<M>>>,
+    closed: Option<oneshot::Sender<CloseInfo>>,
+    terminal: CloseInfo,
+}
+
+impl<M> Completion<M> {
+    fn finish(mut self, reason: DisconnectReason, peer_disconnect: Option<Disconnect>) {
+        self.terminal = CloseInfo {
+            reason,
+            peer_disconnect,
+        };
+    }
+}
+
+impl<M> Drop for Completion<M> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            tracing::error!("transport connection task panicked");
+        }
+        let _ = self.outbox.begin_close(End::silent(self.terminal.reason));
+        self.outbox.lock().clear();
+        if let Some(closed) = self.closed.take() {
+            let _ = closed.send(std::mem::take(&mut self.terminal));
+        }
+    }
+}
+
+pub(crate) struct Unsplit<I, O> {
+    handle: ConnectionHandle<O>,
+    inbound: Inbound<I>,
+    install_hook: oneshot::Sender<Hooks>,
+}
+
+/// The reader's per-connection hooks, installed before the first frame is read.
+pub(crate) struct Hooks {
+    pub(crate) pre_decode: Option<PreDecodeHook>,
+    pub(crate) extension: Option<ExtensionHook>,
+}
+
+/// An outbound queue entry: a typed message or an operator extension frame (VER-007).
+enum Outgoing<M> {
+    Message(M),
+    Extension(ExtensionFrame),
+}
+
+impl<M: Message> Outgoing<M> {
+    fn control(&self) -> Option<Control> {
+        match self {
+            Self::Message(message) => message.control(),
+            Self::Extension(_) => None,
+        }
+    }
+}
+
+impl<I, O> fmt::Debug for Unsplit<I, O> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Unsplit")
+            .field("handle", &self.handle)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<I, O> Unsplit<I, O> {
+    pub(crate) fn split(self, hook: Option<PreDecodeHook>) -> (ConnectionHandle<O>, Inbound<I>) {
+        self.split_hooks(hook, None)
+    }
+
+    pub(crate) fn split_hooks(
+        self,
+        pre_decode: Option<PreDecodeHook>,
+        extension: Option<ExtensionHook>,
+    ) -> (ConnectionHandle<O>, Inbound<I>) {
+        let _ = self.install_hook.send(Hooks {
+            pre_decode,
+            extension,
+        });
+        (self.handle, self.inbound)
+    }
+}
+
+pub(crate) async fn reject_server<S: AsyncWrite + Unpin>(
+    mut stream: S,
+    config: &ConnectionConfig,
+    peer: PeerAddresses,
+) {
+    let settings = Settings::default();
+    let mut writer = Writer::new(config, &settings, ServerMessage::DIRECTION, peer);
+    let disconnect = ServerMessage::from_control(Control::Disconnect(DisconnectReason::Other));
+    let _ = timeout(config.disconnect_timeout, async {
+        if writer
+            .send(&mut stream, &Outgoing::Message(disconnect))
+            .await
+            .is_ok()
+        {
+            let _ = stream.shutdown().await;
+        }
+    })
+    .await;
+}
+
+pub(crate) trait IncomingMessage: Message {
+    fn disconnect(&self) -> Option<&Disconnect>;
+}
+
+impl IncomingMessage for ClientMessage {
+    fn disconnect(&self) -> Option<&Disconnect> {
+        match self {
+            Self::Disconnect(message) => Some(message),
+            _ => None,
+        }
+    }
+}
+
+impl IncomingMessage for ServerMessage {
+    fn disconnect(&self) -> Option<&Disconnect> {
+        match self {
+            Self::Disconnect(message) => Some(message),
+            _ => None,
+        }
+    }
+}
+
+tokio::task_local! {
+    static PEER_DISCONNECT: Cell<Option<Disconnect>>;
+}
+
+/// Preserve the terminal control message outside the bounded application queue.
+/// The task-local slot is scoped to a single reader future.
+struct ReadMessage<M>(M);
+
+impl<M: IncomingMessage> Message for ReadMessage<M> {
+    const DIRECTION: cs_proto::Direction = M::DIRECTION;
+
+    fn id(&self) -> u16 {
+        self.0.id()
+    }
+
+    fn info(id: u16) -> Option<cs_proto::MessageInfo> {
+        M::info(id)
+    }
+
+    fn encode_into(&self, minor: u16, out: &mut Vec<u8>) -> Result<(), cs_proto::EncodeError> {
+        self.0.encode_into(minor, out)
+    }
+
+    fn decode(id: u16, body: &[u8], minor: u16) -> Result<Self, cs_proto::DecodeError> {
+        M::decode(id, body, minor).map(Self)
+    }
+
+    fn control(&self) -> Option<Control> {
+        let control = self.0.control();
+        if matches!(control, Some(Control::Disconnect(_)))
+            && let Some(disconnect) = self.0.disconnect()
+        {
+            let _ = PEER_DISCONNECT.try_with(|slot| slot.set(Some(disconnect.clone())));
+        }
+        control
+    }
+
+    fn from_control(control: Control) -> Self {
+        Self(M::from_control(control))
+    }
+}
+
+pub(crate) fn start<S, I, O>(
+    stream: S,
+    config: ConnectionConfig,
+    peer: PeerAddresses,
+    login_deadline: Option<Instant>,
+    admission: [Option<AdmissionPermit>; 2],
+    reject_proxy: bool,
+) -> Unsplit<I, O>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    I: IncomingMessage,
+    O: Message,
+{
+    let established = Instant::now();
+    let (send_inbound, messages) = mpsc::channel(config.inbound_capacity);
+    let (send_closed, closed) = oneshot::channel();
+    let (install_hook, wait_for_hook) = oneshot::channel();
+    let outbox = Arc::new(Outbox::new(config.outbound_capacity, config.queue_full_timeout));
+    let settings = Arc::new(Settings::default());
+    let handle = ConnectionHandle {
+        outbox: outbox.clone(),
+        settings: settings.clone(),
+    };
+    let completion = Completion {
+        outbox,
+        closed: Some(send_closed),
+        terminal: CloseInfo::default(),
+    };
+
+    // A panic in the task closes this connection only (ARCH-121): `Completion` ends it.
+    tokio::spawn(crate::panics::handled(async move {
+        let (read, mut write) = tokio::io::split(stream);
+        let reader = read::Reader::new(read, &config, &settings, peer, established, reject_proxy);
+        let mut writer = Writer::new(&config, &settings, O::DIRECTION, peer);
+        let (send_pong, mut pongs) = mpsc::channel(1);
+        let receive = PEER_DISCONNECT.scope(Cell::default(), async {
+            let end = reader.run(&send_inbound, send_pong, wait_for_hook).await;
+            (end, PEER_DISCONNECT.try_with(Cell::take).ok().flatten())
+        });
+        let (end, peer_disconnect) = tokio::select! {
+            biased;
+            end = wait_for_close(completion.outbox.status.subscribe()) => (end, None),
+            () = wait_for_login(login_deadline, settings.authenticated.subscribe()) => (End::timeout(), None),
+            () = wait_for_full(config.queue_full_timeout, completion.outbox.status.subscribe()) => (End::timeout(), None),
+            () = send_inbound.closed() => (End::notify(DisconnectReason::Other), None),
+            result = receive => result,
+            end = writer.run(&mut write, &completion.outbox, &mut pongs, established) => (end, None),
+        };
+        let end = match completion.outbox.begin_close(end) {
+            Ok(end) | Err(end) => end,
+        };
+        drop(send_inbound);
+        let _ = timeout(
+            config.disconnect_timeout,
+            writer.shutdown(&mut write, &completion.outbox, end),
+        )
+        .await;
+        drop(write);
+        drop(admission);
+        completion.finish(end.reason, peer_disconnect);
+    }.with_current_subscriber()));
+
+    Unsplit {
+        handle,
+        inbound: Inbound {
+            messages,
+            closed: Some(closed),
+        },
+        install_hook,
+    }
+}
+
+async fn wait_for_close(mut status: watch::Receiver<QueueStatus>) -> End {
+    loop {
+        if let Some(reason) = status.borrow_and_update().closing {
+            return reason;
+        }
+        if status.changed().await.is_err() {
+            return End::silent(DisconnectReason::Other);
+        }
+    }
+}
+
+async fn wait_for_login(deadline: Option<Instant>, mut authenticated: watch::Receiver<Option<Instant>>) {
+    if let Some(deadline) = deadline {
+        loop {
+            if let Some(cleared) = *authenticated.borrow_and_update() {
+                if cleared <= deadline {
+                    break;
+                }
+                return;
+            }
+            tokio::select! {
+                biased;
+                result = authenticated.changed() => {
+                    if result.is_err() {
+                        return;
+                    }
+                }
+                () = sleep_until(deadline) => return,
+            }
+        }
+    }
+    pending().await
+}
+
+async fn wait_for_full(limit: Duration, mut status: watch::Receiver<QueueStatus>) {
+    loop {
+        let since = status.borrow_and_update().full_since;
+        if let Some(since) = since {
+            tokio::select! {
+                biased;
+                result = status.changed() => {
+                    if result.is_err() {
+                        return;
+                    }
+                }
+                () = sleep_until(since + limit) => return,
+            }
+        } else if status.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shutdown {
+    Silent,
+    Notify,
+    Drain,
+}
+
+#[derive(Clone, Copy)]
+struct End {
+    reason: DisconnectReason,
+    shutdown: Shutdown,
+}
+
+impl End {
+    fn notify(reason: DisconnectReason) -> Self {
+        Self {
+            reason,
+            shutdown: Shutdown::Notify,
+        }
+    }
+
+    fn silent(reason: DisconnectReason) -> Self {
+        Self {
+            reason,
+            shutdown: Shutdown::Silent,
+        }
+    }
+
+    fn timeout() -> Self {
+        Self::notify(DisconnectReason::Timeout)
+    }
+
+    fn protocol() -> Self {
+        Self::notify(DisconnectReason::ProtocolError)
+    }
+}
+
+struct Writer<'a> {
+    codec: FrameWriter,
+    direction: cs_proto::Direction,
+    bytes: Vec<u8>,
+    offset: usize,
+    config: &'a ConnectionConfig,
+    settings: &'a Settings,
+    peer: PeerAddresses,
+}
+
+impl<'a> Writer<'a> {
+    fn new(
+        config: &'a ConnectionConfig,
+        settings: &'a Settings,
+        direction: cs_proto::Direction,
+        peer: PeerAddresses,
+    ) -> Self {
+        Self {
+            codec: FrameWriter::new(direction, config.frame_limits.before_login)
+                .with_compression_threshold(config.compression_threshold),
+            direction,
+            bytes: Vec::new(),
+            offset: 0,
+            config,
+            settings,
+            peer,
+        }
+    }
+
+    async fn run<W: AsyncWrite + Unpin, O: Message>(
+        &mut self,
+        io: &mut W,
+        outbox: &Outbox<Outgoing<O>>,
+        pongs: &mut mpsc::Receiver<u32>,
+        established: Instant,
+    ) -> End {
+        let mut last_sent = established;
+        let mut ping_value = 0u32;
+        loop {
+            let message = if let Ok(value) = pongs.try_recv() {
+                Outgoing::Message(O::from_control(Control::Pong(value)))
+            } else if let Some(message) = outbox.pop() {
+                message
+            } else {
+                tokio::select! {
+                    biased;
+                    value = pongs.recv() => match value {
+                        Some(value) => Outgoing::Message(O::from_control(Control::Pong(value))),
+                        None => return End::silent(DisconnectReason::Other),
+                    },
+                    () = outbox.ready.notified() => continue,
+                    () = sleep_until(last_sent + self.config.ping_after) => {
+                        ping_value = ping_value.wrapping_add(1);
+                        Outgoing::Message(O::from_control(Control::Ping(ping_value)))
+                    }
+                }
+            };
+            if let Err(end) = self.send(io, &message).await {
+                return end;
+            }
+            if let Some(Control::Disconnect(reason)) = message.control() {
+                return End::silent(reason);
+            }
+            last_sent = Instant::now();
+        }
+    }
+
+    async fn shutdown<W: AsyncWrite + Unpin, O: Message>(
+        &mut self,
+        io: &mut W,
+        outbox: &Outbox<Outgoing<O>>,
+        end: End,
+    ) {
+        if end.shutdown == Shutdown::Silent {
+            let _ = io.shutdown().await;
+            return;
+        }
+        // Complete any partial frame before sending Disconnect. When draining,
+        // preserve the in-flight message even if its first write was blocked.
+        if (self.offset != 0 || (end.shutdown == Shutdown::Drain && !self.bytes.is_empty()))
+            && self.flush_pending(io).await.is_err()
+        {
+            return;
+        }
+        if end.shutdown == Shutdown::Drain {
+            loop {
+                let message = outbox.lock().pop_front();
+                let Some(message) = message else {
+                    break;
+                };
+                if self.send(io, &message).await.is_err() {
+                    return;
+                }
+                if matches!(message.control(), Some(Control::Disconnect(_))) {
+                    let _ = io.shutdown().await;
+                    return;
+                }
+            }
+        }
+        let disconnect = Outgoing::Message(O::from_control(Control::Disconnect(end.reason)));
+        if self.send(io, &disconnect).await.is_ok() {
+            let _ = io.shutdown().await;
+        }
+    }
+
+    async fn send<W: AsyncWrite + Unpin, O: Message>(
+        &mut self,
+        io: &mut W,
+        message: &Outgoing<O>,
+    ) -> Result<(), End> {
+        self.bytes.clear();
+        self.bytes.resize(FRAME_HEADER_LEN, 0);
+        self.offset = 0;
+        let limit = self
+            .config
+            .frame_limits
+            .limit(self.direction, self.settings.after_login.load(Ordering::Acquire));
+        self.codec.set_limit(limit);
+        let message = match message {
+            Outgoing::Message(message) => message,
+            Outgoing::Extension(frame) => {
+                self.bytes.extend_from_slice(frame.body());
+                if let Err(error) = self.codec.finish(frame.id(), &mut self.bytes) {
+                    // An operator's frame must not end the session: drop it and count the drop.
+                    tracing::warn!(peer = %self.peer.client, message_id = frame.id(), reason = %error, "outbound extension frame dropped");
+                    self.bytes.clear();
+                    self.settings
+                        .counters
+                        .outbound_dropped
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Ok(());
+                }
+                return self
+                    .flush_pending(io)
+                    .await
+                    .map_err(|_| End::silent(DisconnectReason::Other));
+            }
+        };
+        let minor = self.settings.minor.load(Ordering::Acquire);
+        if let Err(error) = message.encode_into(minor, &mut self.bytes) {
+            tracing::warn!(peer = %self.peer.client, message_id = error.id, reason = %error.reason, "outbound message rejected");
+            return Err(End::protocol());
+        }
+        if let Err(error) = self.codec.finish(message.id(), &mut self.bytes) {
+            tracing::warn!(peer = %self.peer.client, message_id = message.id(), reason = %error, "outbound frame rejected");
+            return Err(End::protocol());
+        }
+        self.flush_pending(io)
+            .await
+            .map_err(|_| End::silent(DisconnectReason::Other))
+    }
+
+    async fn flush_pending(&mut self, io: &mut (impl AsyncWrite + Unpin)) -> std::io::Result<()> {
+        while let Some(remaining) = self.bytes.get(self.offset..).filter(|bytes| !bytes.is_empty()) {
+            let written = io.write(remaining).await?;
+            if written == 0 {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+            self.offset += written;
+        }
+        io.flush().await?;
+        self.settings.counters.sent.fetch_add(1, Ordering::Relaxed);
+        self.offset = 0;
+        self.bytes.clear();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

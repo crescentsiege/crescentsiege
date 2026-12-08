@@ -1,0 +1,5 @@
+id = "fuzz-realm"
+name = "tic Fuzz Realm"
+content_url = "https://content.e|ample.invalid/"
+content_keys = [{ id = "f0ae9af00359a128", key = "rQ8SBIv0pTnjYW7SkqEdxLAeFMSo3BK2gvKvPs/TzgY=" }]
+login = { host = "2ogiPPPPPPPPPPPPPPP﻿PPPPPPP55555555555555555555555555555555555555555555555555555555555555555555555555555555555555555valid", port = 15100 }

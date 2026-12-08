@@ -1,0 +1,11 @@
+id = "fuzz-realm"
+name = "Synthetic Fuzz Realm"
+content_url = "htt"
+content_keys = []
+build_url = "hpstt://build.(xample.invalid/"
+build_keys = []
+login = { host = "login.pemlaex.invalid", port = 15101 }
+tls_pins = [
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&AAAAAAAAAAAA=",
+    "/////////////8=",
+]

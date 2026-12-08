@@ -1,0 +1,10 @@
+format = 1
+langetry_s = 2
+
+[[realm]]
+id = "alpha"
+label = "Alpha"
+source = "https://ope4ator.example.test/alph@\\m"
+
+[[realm]]
+id= " 3ra"

@@ -1,0 +1,857 @@
+//! The login and character-select flow: the announced release (ARCH-020), writes before replies
+//! (ARCH-091), registration (SES-004, ACC-005A), password hashes (ACC-002), bans (ACC-006), the
+//! character list and creation checks (SES-011, SES-012, CHA-006), deletion (SES-013) and the load
+//! timeout (SES-021).
+
+use std::net::SocketAddr;
+
+use cs_bot::proto::{
+    CreateAccountReason, CreateCharacter, CreateCharacterReason, CreationStat, DisconnectReason,
+    LoginFailReason, MoveInput, MoveMode, Role, ServerMessage,
+};
+use cs_bot::{Bot, LeaveAnswer};
+use cs_storage::{CharId, GmLevel};
+
+use super::{
+    Content, PASSWORD, Seed, Timed, WATCHDOG, WORLD, World, closed, hello, session_barrier, zone_barrier,
+};
+
+/// Three nations, a race for each, two classes and the creation rows that pair them.
+fn creation(characters: &str) -> Content {
+    Content::new()
+        .part("characters", characters)
+        .file(
+            "tables/nations.toml",
+            "[[row]]\nid = 1\nname = 'nation.one'\n[[row]]\nid = 2\nname = 'nation.two'\n\
+             [[row]]\nid = 3\nname = 'nation.three'\n",
+        )
+        .file(
+            "tables/races.toml",
+            "[[row]]\nid = 1\nnation = 1\nname = 'race.one'\ndefault_class = 1\nlooks = 0\n\
+             face_count = 2\nhair_count = 2\n\
+             [[row]]\nid = 2\nnation = 2\nname = 'race.two'\ndefault_class = 1\nlooks = 0\n\
+             [[row]]\nid = 3\nnation = 3\nname = 'race.three'\ndefault_class = 2\nlooks = 0\n",
+        )
+        .file(
+            "tables/classes.toml",
+            "[[row]]\nid = 1\nname = 'class.one'\ncreate_slot = 1\nfavoured = [1]\n\
+             [[row]]\nid = 2\nname = 'class.two'\ncreate_slot = 2\nfavoured = [1]\n",
+        )
+        .file(
+            "tables/creation_stats.toml",
+            "[[row]]\nid = 1\nname = 'stat.power'\nui_key = 'power'\norder = 0\n\
+             [[row]]\nid = 4\nname = 'stat.focus'\nui_key = 'focus'\norder = 1\n",
+        )
+        .file(
+            "tables/creation_stat_limits.toml",
+            "[[row]]\nid = 1\nmin_points = 1\nmax_points = 2\n",
+        )
+        .file(
+            "tables/creation.toml",
+            "[[row]]\nid = 1\nrace = 1\nclass = 1\nbase = [5, 8]\npoints = 3\nright_hand = 0\n\
+             left_hand = 0\nparts = []\n\
+             [[row]]\nid = 2\nrace = 2\nclass = 1\nbase = [6, 8]\npoints = 3\nright_hand = 0\n\
+             left_hand = 0\nparts = []\n\
+             [[row]]\nid = 3\nrace = 3\nclass = 2\nbase = [7, 8]\npoints = 3\nright_hand = 0\n\
+             left_hand = 0\nparts = []\n",
+        )
+        .file(
+            "tables/stats.toml",
+            "[[row]]\nid = 1\nkey = 'power'\nbonus = 3\n[[row]]\nid = 3\nkey = 'power_bonus'\n\
+             [[row]]\nid = 4\nkey = 'focus'\n[[row]]\nid = 9\nkey = 'attack'\n",
+        )
+}
+
+/// A valid request of the creation tables for (nation, race, class).
+fn request(slot: u8, name: &str, (nation, race, class): (u8, u16, u16)) -> CreateCharacter {
+    CreateCharacter {
+        slot,
+        name: name.to_owned(),
+        nation,
+        race,
+        class,
+        appearance: vec![0, 0],
+        stats: vec![
+            CreationStat { id: 1, points: 2 },
+            CreationStat { id: 4, points: 1 },
+        ],
+    }
+}
+
+async fn create(bot: &mut Bot, request: CreateCharacter) -> CreateCharacterReason {
+    bot.create_character(request).await.unwrap().result
+}
+
+/// ARCH-020: the server announces the content release it runs, and that file's hash, in its
+/// answer to `Hello`, on the login and on the world connection, before any login.
+#[tokio::test]
+async fn arch_020_hello_ok_announces_the_running_content_release_and_its_hash() {
+    let _timed = Timed::start("arch_020");
+    let world = World::start(Content::new()).await;
+    let file = std::fs::read(world._release.root.join("channels/live.release")).unwrap();
+    let hash = cs_pack_core::BlobHash::digest(&file);
+    let identity = world.server().content().release_identity();
+    assert_eq!(identity.release.get(), 1);
+
+    let mut login = world.connect().unwrap();
+    let ok = login.hello(hello(Role::Login)).await.unwrap().unwrap();
+    assert_eq!(ok.content_release, identity.release.get());
+    assert_eq!(ok.release_hash, hash.as_bytes());
+    let mut session = world.connect_world(WORLD).unwrap();
+    let ok = session.hello(hello(Role::World)).await.unwrap().unwrap();
+    assert_eq!(ok.content_release, 1);
+    assert_eq!(ok.release_hash, hash.as_bytes());
+    world.end().await;
+}
+
+/// ARCH-091: an account, a character and a saved position are in storage by the time the
+/// client is told that the request succeeded.
+#[tokio::test]
+async fn arch_091_account_character_and_position_are_stored_when_the_reply_arrives() {
+    let _timed = Timed::start("arch_091");
+    let world = World::start_with(Content::new(), |config| config.login.open_registration = true).await;
+    let store = world.storage();
+
+    // An account: the read is queued the moment the result arrives.
+    let mut login = world.connect().unwrap();
+    login.hello(hello(Role::Login)).await.unwrap().unwrap();
+    let pending = store.get_account_by_name("Durable").unwrap();
+    assert!(pending.await.unwrap().is_none());
+    let created = login.create_account("Durable", PASSWORD).await.unwrap();
+    assert_eq!(created.result, CreateAccountReason::Ok);
+    let account = store
+        .get_account_by_name("Durable")
+        .unwrap()
+        .await
+        .unwrap()
+        .expect("the account was acknowledged before it was written");
+    let logged = login.login("Durable", PASSWORD).await.unwrap().unwrap();
+    assert_eq!(logged.account_id, account.id.0);
+    let ticket = login.select_server(WORLD).await.unwrap();
+
+    // A character.
+    let mut bot = world.connect_world(WORLD).unwrap();
+    bot.hello(hello(Role::World)).await.unwrap().unwrap();
+    bot.ticket(&ticket.ticket).await.unwrap();
+    let result = bot
+        .create_character(CreateCharacter {
+            stats: Vec::new(),
+            ..request(0, "Keeper", (1, 1, 1))
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.result, CreateCharacterReason::Ok);
+    let id = CharId(result.summary.unwrap().id);
+    let stored = store
+        .load_character(id)
+        .unwrap()
+        .await
+        .unwrap()
+        .expect("the character was acknowledged before it was written");
+    assert_eq!(
+        (stored.name.as_str(), stored.account_id),
+        ("Keeper", Some(account.id))
+    );
+
+    // A position: the character walks, leaves the world, and the answer to leaving comes after
+    // the save.
+    let entered = bot.select_character(id.0).await.unwrap();
+    bot.zone_ready(entered.zone).await.unwrap();
+    let [x, y, z] = entered.position;
+    let target = [x + 0.5, y, z + 0.25];
+    bot.move_input(MoveInput {
+        seq: 1,
+        tick: u32::MAX,
+        position: target,
+        heading: 0.0,
+        mode: MoveMode::Walk,
+        speed: None,
+    })
+    .unwrap();
+    zone_barrier(&mut bot, entered.entity).await;
+    world.tick_zone(WORLD, entered.zone, 1).await.unwrap();
+    zone_barrier(&mut bot, entered.entity).await;
+    assert_ne!(
+        world.saved(id).await.position,
+        target,
+        "nothing is saved while it walks"
+    );
+    let answer = bot.return_to_character_select().await.unwrap();
+    assert!(matches!(answer, LeaveAnswer::CharacterList(_)), "{answer:?}");
+    let saved = world.saved(id).await;
+    assert_eq!((saved.zone, saved.position), (entered.zone, target));
+    world.end().await;
+}
+
+/// SES-004: `CreateAccount` is answered by `CreateAccountResult` with `disabled` unless the
+/// server allows open registration, and then with `ok` or the reason the request fails for.
+#[tokio::test]
+async fn ses_004_create_account_answers_ok_or_its_reason() {
+    let _timed = Timed::start("ses_004");
+    let closed_world = World::start(Content::new()).await;
+    let mut bot = closed_world.connect().unwrap();
+    bot.hello(hello(Role::Login)).await.unwrap().unwrap();
+    assert_eq!(
+        bot.create_account("NewPlayer", PASSWORD).await.unwrap().result,
+        CreateAccountReason::Disabled
+    );
+    assert!(
+        closed_world
+            .storage()
+            .get_account_by_name("NewPlayer")
+            .unwrap()
+            .await
+            .unwrap()
+            .is_none()
+    );
+    closed_world.end().await;
+
+    let world = World::start_with(Content::new(), |config| config.login.open_registration = true).await;
+    world.account("Existing", GmLevel::Player).await;
+    let from = SocketAddr::from(([203, 0, 113, 7], 4000));
+    let mut bot = world.connect_from(from).unwrap();
+    bot.hello(hello(Role::Login)).await.unwrap().unwrap();
+    for (name, password, reason) in [
+        ("!", PASSWORD, CreateAccountReason::NameInvalid),
+        ("NewPlayer", "short", CreateAccountReason::PasswordWeak),
+        ("EXISTING", PASSWORD, CreateAccountReason::NameTaken),
+        ("NewPlayer", PASSWORD, CreateAccountReason::Ok),
+        ("NewPlayer", PASSWORD, CreateAccountReason::NameTaken),
+        ("Second", PASSWORD, CreateAccountReason::Ok),
+        ("Third", PASSWORD, CreateAccountReason::Ok),
+        // The fourth account of one address within a day (ACC-005).
+        ("Fourth", PASSWORD, CreateAccountReason::RateLimited),
+    ] {
+        assert_eq!(
+            bot.create_account(name, password).await.unwrap().result,
+            reason,
+            "{name} {password}"
+        );
+    }
+    // The new account logs in with the password it registered, as a player.
+    let logged = bot.login("NewPlayer", PASSWORD).await.unwrap().unwrap();
+    assert_eq!(logged.gm_level, 0);
+    let names: Vec<_> = world
+        .storage()
+        .list_accounts()
+        .unwrap()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|account| account.name)
+        .collect();
+    assert_eq!(names, ["Existing", "NewPlayer", "Second", "Third"]);
+    world.end().await;
+}
+
+/// ACC-005A: with `auto_register` on, a login naming an unknown account creates it under the
+/// registration rules and logs in; a known account still needs its password.
+#[tokio::test]
+async fn acc_005a_auto_register_creates_an_unknown_account_at_login() {
+    let _timed = Timed::start("acc_005a");
+    let off = World::start(Content::new()).await;
+    let mut bot = off.connect().unwrap();
+    bot.hello(hello(Role::Login)).await.unwrap().unwrap();
+    let fail = bot.login("Newcomer", PASSWORD).await.unwrap().unwrap_err();
+    assert_eq!(fail.reason, LoginFailReason::BadCredentials);
+    assert!(off.storage().list_accounts().unwrap().await.unwrap().is_empty());
+    off.end().await;
+
+    let world = World::start_with(Content::new(), |config| config.login.auto_register = true).await;
+    let mut bot = world.connect().unwrap();
+    bot.hello(hello(Role::Login)).await.unwrap().unwrap();
+    // A name or password the rules refuse fails as any unknown login does, and creates nothing.
+    for (name, password) in [("!", PASSWORD), ("Newcomer", "short")] {
+        let fail = bot.login(name, password).await.unwrap().unwrap_err();
+        assert_eq!(fail.reason, LoginFailReason::BadCredentials, "{name}");
+    }
+    assert!(world.storage().list_accounts().unwrap().await.unwrap().is_empty());
+
+    let logged = bot.login("Newcomer", PASSWORD).await.unwrap().unwrap();
+    assert_eq!(logged.gm_level, 0);
+    let account = world
+        .storage()
+        .get_account_by_name("Newcomer")
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(account.id.0, logged.account_id);
+
+    let mut other = world.connect().unwrap();
+    other.hello(hello(Role::Login)).await.unwrap().unwrap();
+    let fail = other
+        .login("Newcomer", "a different password")
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(fail.reason, LoginFailReason::BadCredentials);
+    assert_eq!(world.storage().list_accounts().unwrap().await.unwrap().len(), 1);
+    world.end().await;
+}
+
+/// ACC-002: passwords are Argon2id hashes that record their parameters, by default 64 MiB, 3
+/// passes, parallelism 1 and a 16-byte salt. A hash made with older parameters verifies, and the next
+/// successful login replaces it with one under the server's current parameters before the login
+/// is answered; a failed login and a login whose hash is current leave it as it is.
+#[tokio::test]
+async fn acc_002_argon2id_hash_records_its_parameters_and_a_successful_login_upgrades_it() {
+    let _timed = Timed::start("acc_002");
+    let defaults = cs_server::config::ServerConfig::load_with_env(None, &Default::default(), &[])
+        .unwrap()
+        .login
+        .password_hash;
+    assert_eq!(
+        (
+            defaults.memory_kib,
+            defaults.iterations,
+            defaults.parallelism,
+            defaults.salt_len
+        ),
+        (64 * 1024, 3, 1, 16)
+    );
+
+    let world = World::start_with(Content::new(), |config| {
+        config.login.password_hash.memory_kib = 128;
+        config.login.password_hash.iterations = 2;
+    })
+    .await;
+    let older = cs_storage::PasswordHashConfig {
+        memory_kib: 64,
+        iterations: 1,
+        ..world.server().config().login.password_hash
+    };
+    let hash = cs_storage::password::hash(PASSWORD, &older).unwrap();
+    let account = world
+        .storage()
+        .create_account("Upgrader", hash.clone())
+        .unwrap()
+        .await
+        .unwrap()
+        .id;
+    let stored = async || {
+        world
+            .storage()
+            .get_account_password_hash(account)
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let mut bot = world.connect().unwrap();
+    bot.hello(hello(Role::Login)).await.unwrap().unwrap();
+
+    let fail = bot
+        .login("Upgrader", "not the password")
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(fail.reason, LoginFailReason::BadCredentials);
+    assert_eq!(stored().await.as_phc(), hash.as_phc());
+
+    bot.login("Upgrader", PASSWORD).await.unwrap().unwrap();
+    let upgraded = stored().await;
+    assert!(
+        upgraded.as_phc().starts_with("$argon2id$v=19$m=128,t=2,p=1$"),
+        "{}",
+        upgraded.as_phc()
+    );
+    let params = upgraded.params().unwrap();
+    assert_eq!((params.algorithm.as_str(), params.salt_len), ("argon2id", 16));
+    assert!(cs_storage::password::verify(PASSWORD, &upgraded).unwrap());
+
+    // A hash already under the current parameters is kept as it is.
+    let current = cs_storage::password::hash(PASSWORD, &world.server().config().login.password_hash).unwrap();
+    let kept = world
+        .storage()
+        .create_account("Current", current.clone())
+        .unwrap()
+        .await
+        .unwrap()
+        .id;
+    let mut again = world.connect().unwrap();
+    again.hello(hello(Role::Login)).await.unwrap().unwrap();
+    again.login("Current", PASSWORD).await.unwrap().unwrap();
+    let after = world
+        .storage()
+        .get_account_password_hash(kept)
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.as_phc(), current.as_phc());
+    world.end().await;
+}
+
+/// ACC-006: a ban has an optional end and a reason. Banning an online account disconnects it
+/// with `banned` and nobody else; its next login gets `LoginFail { banned }` with the end.
+#[tokio::test]
+async fn acc_006_ban_disconnects_the_online_account_and_refuses_its_login() {
+    let _timed = Timed::start("acc_006");
+    let world = World::start(Content::new()).await;
+    let timed = world.player(Seed::new("TimedBan")).await;
+    let bystander = world.player(Seed::new("Bystander").at(8.0, 4.0)).await;
+    let forever = world.account("PermanentBan", GmLevel::Player).await;
+    let (mut banned, _, _) = world.join("TimedBan", timed).await;
+    let (mut other, _, _) = world.join("Bystander", bystander).await;
+    let mut waiting = world.connect().unwrap();
+    waiting.hello(hello(Role::Login)).await.unwrap().unwrap();
+    waiting.login("PermanentBan", PASSWORD).await.unwrap().unwrap();
+
+    let account = world
+        .storage()
+        .get_account_by_name("TimedBan")
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    let session = world
+        .server()
+        .sessions()
+        .unwrap()
+        .claim(account.id)
+        .await
+        .expect_err("the account is online");
+    let until = world.storage_now() + 3_600;
+    world
+        .server()
+        .ban_account(account.id, Some(until), Some("botting".to_owned()))
+        .await
+        .unwrap();
+    assert_eq!(closed(&mut banned).await, DisconnectReason::Banned);
+    world.server().ban_account(forever, None, None).await.unwrap();
+    assert_eq!(closed(&mut waiting).await, DisconnectReason::Banned);
+    // The other session is still served.
+    session_barrier(&mut other).await;
+
+    let stored = world
+        .storage()
+        .get_account_by_id(account.id)
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap()
+        .ban
+        .unwrap();
+    assert_eq!(
+        (stored.until, stored.reason.as_deref()),
+        (Some(until), Some("botting"))
+    );
+
+    let mut login = world.connect().unwrap();
+    login.hello(hello(Role::Login)).await.unwrap().unwrap();
+    for (name, end) in [
+        ("TimedBan", Some(u64::try_from(until).unwrap())),
+        ("PermanentBan", None),
+    ] {
+        let fail = login.login(name, PASSWORD).await.unwrap().unwrap_err();
+        assert_eq!(
+            (fail.reason, fail.until),
+            (LoginFailReason::Banned, end),
+            "{name}"
+        );
+    }
+    // A wrong password on a banned account does not reveal the ban.
+    let fail = login
+        .login("TimedBan", "not the password")
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(fail.reason, LoginFailReason::BadCredentials);
+
+    // Lifted, and with its old session ended, the account logs in again.
+    tokio::time::timeout(WATCHDOG, session.wait_finished())
+        .await
+        .unwrap();
+    world.storage().unban_account(account.id).unwrap().await.unwrap();
+    login.login("TimedBan", PASSWORD).await.unwrap().unwrap();
+    world.end().await;
+}
+
+/// SES-011: after the ticket the server sends `CharacterList` with exactly `characters.slots`
+/// entries in slot order, each empty or the summary of the character in that slot.
+#[tokio::test]
+async fn ses_011_character_list_has_one_entry_for_each_slot_in_slot_order() {
+    let _timed = Timed::start("ses_011");
+    let world = World::start(creation("slots = 4\n")).await;
+    let account = world.account("Owner", GmLevel::Player).await;
+    let empty = world.account("Empty", GmLevel::Player).await;
+    let mut third = Seed::new("Third");
+    third.slot = 3;
+    third.zone = 2;
+    let third = world.character(account, third).await;
+    let mut first = Seed::new("First");
+    first.slot = 1;
+    first.nation = 2;
+    let first = world.character(account, first).await;
+    // A character of another account is not in the list.
+    world.character(empty, Seed::new("Stranger")).await;
+    let mut state = world.saved(third).await;
+    state.level = 7;
+    world
+        .storage()
+        .save_character_state(third, state)
+        .unwrap()
+        .await
+        .unwrap();
+
+    let (mut bot, list) = world.world_session("Owner").await;
+    assert_eq!(list.slots.len(), 4);
+    assert!(list.slots[0].is_none() && list.slots[2].is_none());
+    let one = list.slots[1].as_ref().unwrap();
+    assert_eq!(
+        (
+            one.id,
+            one.name.as_str(),
+            one.nation,
+            one.race,
+            one.class,
+            one.zone
+        ),
+        (first.0, "First", 2, 1, 1, 1)
+    );
+    let three = list.slots[3].as_ref().unwrap();
+    assert_eq!(
+        (
+            three.id,
+            three.name.as_str(),
+            three.nation,
+            three.level,
+            three.zone
+        ),
+        (third.0, "Third", 1, 7, 2)
+    );
+
+    // A created character appears in its slot, numbered from 0 as `CreateCharacter.slot` is.
+    let result = bot
+        .create_character(request(0, "Zeroth", (1, 1, 1)))
+        .await
+        .unwrap();
+    assert_eq!(result.result, CreateCharacterReason::Ok);
+    let summary = result.summary.unwrap();
+    assert_eq!(
+        (summary.name.as_str(), summary.appearance.as_slice()),
+        ("Zeroth", &[0, 0][..])
+    );
+    drop(bot);
+    let (_bot, list) = world.world_session("Empty").await;
+    assert_eq!(list.slots.len(), 4);
+    assert_eq!(list.slots[0].as_ref().unwrap().name, "Stranger");
+    assert!(list.slots[1..].iter().all(Option::is_none));
+    world.end().await;
+}
+
+/// SES-012: `CreateCharacter` is checked in order: the slot, the name, then the nation, race,
+/// class, appearance and stats; the first failing check names the reason.
+#[tokio::test]
+async fn ses_012_create_character_checks_slot_then_name_then_combination() {
+    let _timed = Timed::start("ses_012");
+    let world = World::start(creation("slots = 3\n")).await;
+    world.account("Owner", GmLevel::Player).await;
+    let other = world.account("Other", GmLevel::Player).await;
+    world.character(other, Seed::new("Taken")).await;
+    let (mut bot, list) = world.world_session("Owner").await;
+    assert_eq!(list.slots.len(), 3);
+    let valid = (1, 1, 1);
+
+    // A slot at or beyond `characters.slots` is refused before the name is read.
+    for slot in [3, 200] {
+        let bad = CreateCharacter {
+            class: 99,
+            ..request(slot, "!", valid)
+        };
+        assert_eq!(create(&mut bot, bad).await, CreateCharacterReason::NotAllowed);
+    }
+    let made = bot.create_character(request(0, "HeroName", valid)).await.unwrap();
+    assert_eq!(made.result, CreateCharacterReason::Ok);
+    let summary = made.summary.unwrap();
+    assert_eq!(
+        (
+            summary.name.as_str(),
+            summary.nation,
+            summary.race,
+            summary.class,
+            summary.level
+        ),
+        ("HeroName", 1, 1, 1, 1)
+    );
+
+    let cases = [
+        // A used slot wins over a bad name and a bad class.
+        (
+            CreateCharacter {
+                class: 99,
+                ..request(0, "!", valid)
+            },
+            CreateCharacterReason::SlotUsed,
+        ),
+        // A bad name wins over a bad class.
+        (
+            CreateCharacter {
+                class: 99,
+                ..request(1, "!", valid)
+            },
+            CreateCharacterReason::NameInvalid,
+        ),
+        // Names are unique ignoring case, in the whole world.
+        (
+            CreateCharacter {
+                class: 99,
+                ..request(1, "hEROnAME", valid)
+            },
+            CreateCharacterReason::NameTaken,
+        ),
+        (request(1, "TAKEN", valid), CreateCharacterReason::NameTaken),
+        // Then the combination: nation, race, class, appearance, stats.
+        (
+            request(1, "NewName", (2, 1, 1)),
+            CreateCharacterReason::NotAllowed,
+        ),
+        (
+            request(1, "NewName", (1, 2, 1)),
+            CreateCharacterReason::NotAllowed,
+        ),
+        (
+            request(1, "NewName", (1, 1, 2)),
+            CreateCharacterReason::NotAllowed,
+        ),
+        (
+            CreateCharacter {
+                appearance: vec![0, 2],
+                ..request(1, "NewName", valid)
+            },
+            CreateCharacterReason::NotAllowed,
+        ),
+        (
+            CreateCharacter {
+                stats: vec![
+                    CreationStat { id: 1, points: 3 },
+                    CreationStat { id: 4, points: 0 },
+                ],
+                ..request(1, "NewName", valid)
+            },
+            CreateCharacterReason::NotAllowed,
+        ),
+    ];
+    for (message, expected) in cases {
+        let text = format!("{message:?}");
+        let result = bot.create_character(message).await.unwrap();
+        assert_eq!(result.result, expected, "{text}");
+        assert!(result.summary.is_none(), "{text}");
+    }
+    // Nothing a refusal named was written, and the request that passes every check is.
+    assert_eq!(
+        create(&mut bot, request(1, "NewName", valid)).await,
+        CreateCharacterReason::Ok
+    );
+    let names: Vec<_> = world
+        .storage()
+        .list_characters(
+            world
+                .storage()
+                .get_account_by_name("Owner")
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            WORLD,
+        )
+        .unwrap()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|character| character.name)
+        .collect();
+    assert_eq!(names, ["HeroName", "NewName"]);
+    world.end().await;
+}
+
+/// SES-013: `DeleteCharacter` is answered by `DeleteCharacterResult`: `not_found` for an ID that
+/// is not one of the account's listed characters, `level_too_high` above
+/// `characters.delete_max_level` (a character at it may go), `name_mismatch` unless the typed
+/// name equals the character's under full case folding, else `ok` and the character is gone. With
+/// `characters.delete` false every request is `not_allowed` and nothing is deleted.
+#[tokio::test]
+async fn ses_013_delete_character_checks_policy_listing_level_and_folded_name() {
+    use cs_bot::proto::DeleteCharacterReason as Reason;
+    let _timed = Timed::start("ses_013");
+    let world = World::start(creation("slots = 3\ndelete_max_level = 5\n")).await;
+    let account = world.account("Owner", GmLevel::Player).await;
+    let other = world.account("Other", GmLevel::Player).await;
+    let stranger = world.character(other, Seed::new("Stranger")).await;
+    let folded = world.character(account, Seed::new("Straße")).await;
+    let mut levelled = Vec::new();
+    for (slot, name, level) in [(1, "Veteran", 6), (2, "Fifth", 5)] {
+        let mut seed = Seed::new(name);
+        seed.slot = slot;
+        let id = world.character(account, seed).await;
+        levelled.push(id);
+        let mut state = world.saved(id).await;
+        state.level = level;
+        world
+            .storage()
+            .save_character_state(id, state)
+            .unwrap()
+            .await
+            .unwrap();
+    }
+    let [veteran, fifth] = levelled[..] else {
+        unreachable!()
+    };
+
+    let (mut bot, list) = world.world_session("Owner").await;
+    assert_eq!(list.slots.iter().flatten().count(), 3);
+    let mut delete = async |id: CharId, name: &str| bot.delete_character(id.0, name).await.unwrap().result;
+    // Another account's character, and an ID that names no character.
+    assert_eq!(delete(stranger, "Stranger").await, Reason::NotFound);
+    assert_eq!(
+        delete(CharId(stranger.0 + 1_000), "Stranger").await,
+        Reason::NotFound
+    );
+    assert_eq!(delete(veteran, "Veteran").await, Reason::LevelTooHigh);
+    assert_eq!(delete(folded, "Strase").await, Reason::NameMismatch);
+    assert_eq!(delete(folded, "STRASSE").await, Reason::Ok);
+    assert_eq!(delete(folded, "Straße").await, Reason::NotFound);
+    assert_eq!(delete(fifth, "fIFTH").await, Reason::Ok);
+    drop(bot);
+    let (_bot, list) = world.world_session("Owner").await;
+    let names: Vec<_> = list
+        .slots
+        .iter()
+        .flatten()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(names, ["Veteran"]);
+    let (_bot, list) = world.world_session("Other").await;
+    assert_eq!(list.slots.iter().flatten().count(), 1);
+    world.end().await;
+
+    let world = World::start(creation("slots = 3\ndelete = false\n")).await;
+    let account = world.account("Owner", GmLevel::Player).await;
+    let keeper = world.character(account, Seed::new("Keeper")).await;
+    let (mut bot, _) = world.world_session("Owner").await;
+    let result = bot.delete_character(keeper.0, "Keeper").await.unwrap();
+    assert_eq!(result.result, Reason::NotAllowed);
+    drop(bot);
+    let (_bot, list) = world.world_session("Owner").await;
+    assert_eq!(list.slots[0].as_ref().unwrap().name, "Keeper");
+    world.end().await;
+}
+
+/// CHA-006: with `characters.one_nation_per_account`, a second character of the account in the
+/// world must be of the first one's nation; without it (the default) any nation is allowed.
+#[tokio::test]
+async fn cha_006_one_nation_per_account_refuses_creation_in_another_nation() {
+    let _timed = Timed::start("cha_006");
+    for (one_nation, second) in [
+        (true, CreateCharacterReason::NotAllowed),
+        (false, CreateCharacterReason::Ok),
+    ] {
+        let characters = if one_nation {
+            "slots = 4\none_nation_per_account = true\n"
+        } else {
+            "slots = 4\n"
+        };
+        let world = World::start(creation(characters)).await;
+        world.account("Owner", GmLevel::Player).await;
+        world.account("Other", GmLevel::Player).await;
+        let (mut bot, _) = world.world_session("Owner").await;
+        assert_eq!(
+            create(&mut bot, request(0, "FirstOfTwo", (2, 2, 1))).await,
+            CreateCharacterReason::Ok
+        );
+        assert_eq!(create(&mut bot, request(1, "Elsewhere", (1, 1, 1))).await, second);
+        assert_eq!(create(&mut bot, request(2, "Third", (3, 3, 2))).await, second);
+        // The account's own nation is always allowed.
+        assert_eq!(
+            create(&mut bot, request(3, "SameNation", (2, 2, 1))).await,
+            CreateCharacterReason::Ok
+        );
+        // Another account is not bound by this one's nation.
+        let (mut other, _) = world.world_session("Other").await;
+        assert_eq!(
+            create(&mut other, request(0, "Free", (1, 1, 1))).await,
+            CreateCharacterReason::Ok
+        );
+        world.end().await;
+    }
+}
+
+/// SES-021: while its zone loads the character is in no zone and is sent no entity updates;
+/// the load times out after `load_timeout` (120 s by default) and the session ends.
+#[tokio::test]
+async fn ses_021_zone_load_times_out_after_120_seconds_with_no_entity_updates_queued() {
+    let _timed = Timed::start("ses_021");
+    let world = World::start(Content::new()).await;
+    assert_eq!(
+        world.server().config().worlds[0].load_timeout,
+        std::time::Duration::from_secs(120)
+    );
+    let loading = world.player(Seed::new("Loading")).await;
+    let neighbour = world.player(Seed::new("Neighbour").at(7.0, 4.0)).await;
+    let (mut seen, seen_entity, _) = world.join("Neighbour", neighbour).await;
+
+    let (mut bot, _) = world.world_session("Loading").await;
+    let entered = bot.select_character(loading.0).await.unwrap();
+    assert_eq!(entered.zone, 1);
+    // The neighbour walks next to the loading character while ticks run.
+    for step in 1..=3u16 {
+        seen.move_input(MoveInput {
+            seq: step,
+            tick: u32::MAX,
+            position: [7.0, 0.0, 4.0 + f32::from(step) * 0.2],
+            heading: 0.0,
+            mode: MoveMode::Walk,
+            speed: None,
+        })
+        .unwrap();
+        zone_barrier(&mut seen, seen_entity).await;
+        world.tick_zone(WORLD, 1, 1).await.unwrap();
+    }
+    // The loading character has not joined the zone: its neighbour was never shown it.
+    let shown = zone_barrier(&mut seen, seen_entity).await;
+    assert!(
+        !shown
+            .iter()
+            .any(|message| matches!(message, ServerMessage::EntitySpawn(_))),
+        "{shown:?}"
+    );
+
+    // Only the load timer is left to wait for: the paused Tokio clock jumps to it.
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    let mut queued = Vec::new();
+    let reason = loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(600), bot.recv())
+            .await
+            .expect("the load never timed out")
+        {
+            Ok(message) => queued.push(message),
+            Err(cs_bot::BotError::Disconnected(reason)) => break reason,
+            Err(error) => panic!("{error}"),
+        }
+    };
+    let waited = started.elapsed();
+    tokio::time::resume();
+    assert_eq!(reason, DisconnectReason::Timeout);
+    assert!(
+        (118..=121).contains(&waited.as_secs()),
+        "timed out after {waited:?}"
+    );
+    assert!(
+        !queued.iter().any(|message| matches!(
+            message,
+            ServerMessage::EntitySpawn(_)
+                | ServerMessage::EntityMove(_)
+                | ServerMessage::EntityDespawn(_)
+                | ServerMessage::EntityState(_)
+        )),
+        "{queued:?}"
+    );
+    // The character was logged out: its account can log in again.
+    let (mut again, _) = world.world_session("Loading").await;
+    let entered = again.select_character(loading.0).await.unwrap();
+    again.zone_ready(entered.zone).await.unwrap();
+    world.end().await;
+}

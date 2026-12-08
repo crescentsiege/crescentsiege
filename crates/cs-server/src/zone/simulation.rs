@@ -1,0 +1,1400 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, TryLockError, Weak};
+use std::time::Duration;
+
+use cs_proto::{ChatFailReason, ChatReceive, DisconnectReason, EntityId, Role, ServerMessage, TownCode};
+use cs_storage::{AccountId, CharId, Character, CharacterState, GmLevel, WorldId, ZoneId, fold_name};
+use tokio::{sync::watch, time::Instant};
+
+use crate::config::ServerConfig;
+use crate::content::{ContentBundle, ContentError, RuleSource};
+use crate::data::ServerData;
+use crate::net::SessionOutput;
+use crate::world::{
+    Stats, board,
+    party::{Parties, Vitals},
+};
+
+use super::rules_provider::ZoneRulesProvider;
+use super::{Placement, ZoneError, ZoneHandle, ground, helper, movement, npc, respawn};
+
+#[derive(Debug)]
+pub(crate) struct Simulation {
+    pub(crate) board_settings: board::Settings,
+    boards: BTreeMap<WorldId, board::Board>,
+    pub(crate) wars: Arc<crate::war::Wars>,
+    pub(super) movement: movement::Settings,
+    pub(super) region_size: f64,
+    pub(super) radius: i64,
+    pub(super) emotes: Vec<u16>,
+    pub(super) input_cap: usize,
+    seeds: BTreeMap<WorldId, u64>,
+    pub(crate) data: Arc<ServerData>,
+    pub(crate) storage: Arc<cs_storage::StorageHandle>,
+    pub(super) service_hash: cs_storage::PasswordHashConfig,
+    pub(super) service_hash_slots: Arc<tokio::sync::Semaphore>,
+    pub(crate) inventory: Arc<crate::inventory::InventoryProfile>,
+    pub(super) serials: BTreeMap<WorldId, crate::inventory::Serials>,
+    pub(super) npc: npc::Settings,
+    pub(super) familiars: super::familiars::Settings,
+    pub(super) familiar_cooldowns: std::sync::Mutex<super::familiars::Cooldowns>,
+    pub(super) preview_npcs: BTreeSet<u32>,
+    pub(super) seals: super::inventory::seals::Settings,
+    pub(crate) seal_records: super::item_extras::records::Records,
+    pub(crate) item_extras: super::item_extras::Settings,
+    pub(crate) mall: crate::mall::Settings,
+    stall_settings: RwLock<super::stalls::Settings>,
+    pub(super) shops: super::inventory::ShopSettings,
+    pub(super) shop_stock: super::inventory::WorldStock,
+    pub(super) ground: ground::Settings,
+    pub(super) combat: npc::combat::Settings,
+    pub(super) respawn: respawn::Settings,
+    pub(super) objects: super::objects::Settings,
+    pub(super) creation: crate::world::Characters,
+    pub(super) helper: helper::Settings,
+    pub(crate) stats: Arc<Stats>,
+    pub(super) skill_cooldowns_persist: bool,
+    /// GM-002 `invisible` (Q-1585): `gm.start_invisible`, a GM's session starts invisible.
+    gm_start_invisible: bool,
+    pub(super) skills: super::skills::Settings,
+    pub(super) skills_forms: Option<Arc<cs_formats::table::Table>>,
+    pub(super) rule_source: Arc<RuleSource>,
+    zone_rules_provider: RwLock<Arc<dyn ZoneRulesProvider>>,
+    parties: BTreeMap<WorldId, Parties>,
+    clans: BTreeMap<WorldId, crate::clans::api::ClanService>,
+    pub(super) tick_rates: BTreeMap<WorldId, u16>,
+    zones: Mutex<BTreeMap<(WorldId, ZoneId), ZoneHandle>>,
+    sessions: Mutex<SessionDirectory>,
+    #[cfg(feature = "test-hooks")]
+    manual_ticks: bool,
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fortune_test_time: std::sync::atomic::AtomicI64,
+    #[cfg(feature = "test-hooks")]
+    pub(crate) item_expiry_test_time: std::sync::atomic::AtomicI64,
+    #[cfg(feature = "test-hooks")]
+    quest_test_clock: Option<cs_storage::ManualClock>,
+    #[cfg(feature = "test-hooks")]
+    pub(crate) drop_outcomes: tokio::sync::broadcast::Sender<crate::server::DropOutcome>,
+}
+
+#[derive(Debug, Default)]
+struct SessionDirectory {
+    by_name: HashMap<(WorldId, String), ZoneSession>,
+    selecting: HashMap<(WorldId, CharId), Vec<u32>>,
+    offline_kills: HashMap<(WorldId, CharId), Vec<u32>>,
+}
+
+impl Simulation {
+    pub(crate) fn fortune_time(&self) -> i64 {
+        #[cfg(feature = "test-hooks")]
+        {
+            let now = self.fortune_test_time.load(Ordering::Relaxed);
+            if now != i64::MIN {
+                return now;
+            }
+        }
+        crate::login::now()
+    }
+
+    pub(crate) fn item_expiry_time(&self) -> i64 {
+        #[cfg(feature = "test-hooks")]
+        {
+            let now = self.item_expiry_test_time.load(Ordering::Relaxed);
+            if now != i64::MIN {
+                return now;
+            }
+        }
+        crate::login::now()
+    }
+
+    /// UTC seconds of quest times: `started_at`, `completed_at`, repeat cooldowns and the
+    /// quest payment's item log (the system clock; under test hooks, the configured clock).
+    pub(crate) fn quest_time(&self) -> i64 {
+        #[cfg(feature = "test-hooks")]
+        if let Some(clock) = &self.quest_test_clock {
+            return clock.now();
+        }
+        crate::login::now()
+    }
+
+    pub(crate) fn new(
+        content: &ContentBundle,
+        config: &ServerConfig,
+        stats: Arc<Stats>,
+        wars: Arc<crate::war::Wars>,
+        storage: cs_storage::StorageHandle,
+    ) -> Result<Self, ContentError> {
+        let profile = &content.profile;
+        let rule_source = content
+            .zone_rules
+            .clone()
+            .ok_or_else(|| ContentError::Profile("zone rule loader is unavailable".into()))?;
+        let storage = Arc::new(storage);
+        let social_settings = Arc::new(crate::social::Settings::load(content, &content.inventory)?);
+        let clan_settings = Arc::new(crate::clans::Settings::load(content)?);
+        let clans = config
+            .worlds
+            .iter()
+            .map(|world| {
+                let social = Arc::new(crate::social::Social::new(
+                    world.id,
+                    social_settings.clone(),
+                    &storage,
+                    stats.clone(),
+                    &rule_source,
+                )?);
+                crate::clans::api::ClanService::new(
+                    world.id,
+                    &storage,
+                    clan_settings.clone(),
+                    &rule_source,
+                    social,
+                    wars.clone(),
+                )
+                .map(|clans| (world.id, clans))
+            })
+            .collect::<Result<BTreeMap<_, _>, _>>()
+            .map_err(|error| ContentError::Profile(error.to_string()))?;
+        // CSS-078: the party rules see the clan views and `clan_relation` of their world.
+        let parties = config
+            .worlds
+            .iter()
+            .map(|world| {
+                Parties::new(
+                    profile,
+                    &rule_source,
+                    stats.max_level(),
+                    clans.get(&world.id).cloned(),
+                )
+                .map(|parties| (world.id, parties))
+            })
+            .collect::<Result<_, _>>()
+            .map_err(|error| ContentError::Profile(error.to_string()))?;
+        Ok(Self {
+            zone_rules_provider: RwLock::new(wars.clone()),
+            board_settings: board::Settings::load(profile),
+            boards: config
+                .worlds
+                .iter()
+                .map(|world| (world.id, Default::default()))
+                .collect(),
+            wars,
+            parties,
+            clans,
+            movement: movement::Settings::load(profile),
+            region_size: profile.float("interest.region_size").unwrap_or(48.0),
+            radius: profile.int("interest.radius").unwrap_or(1),
+            emotes: cs_profile::engine::entities::emote_allowed(profile),
+            input_cap: config.limits.max_inputs_per_tick.max(1) as usize,
+            seeds: config
+                .worlds
+                .iter()
+                .map(|world| {
+                    let seed = world
+                        .simulation_seed
+                        // Every drawn seed must fit the replay key's signed TOML integer range.
+                        .unwrap_or_else(|| getrandom::u64().unwrap_or(0) >> 1);
+                    (world.id, seed)
+                })
+                .collect(),
+            data: content.server_data.clone(),
+            seals: super::inventory::seals::Settings::load(profile),
+            seal_records: super::item_extras::records::Records::load(&storage, &stats)?,
+            storage,
+            service_hash: config.login.password_hash,
+            service_hash_slots: Arc::new(tokio::sync::Semaphore::new(config.login.hash_threads)),
+            inventory: content.inventory.clone(),
+            serials: config
+                .worlds
+                .iter()
+                .map(|world| (world.id, Default::default()))
+                .collect(),
+            npc: npc::Settings::load(profile)?,
+            familiars: super::familiars::Settings::load(content),
+            familiar_cooldowns: Default::default(),
+            preview_npcs: profile
+                .list("preview.npcs")
+                .into_iter()
+                .flatten()
+                .filter_map(|value| match value {
+                    cs_profile::ProfileValue::Int(id) => u32::try_from(*id).ok(),
+                    _ => None,
+                })
+                .collect(),
+            item_extras: super::item_extras::Settings::load(profile),
+            mall: crate::mall::Settings::load(profile),
+            stall_settings: RwLock::new(super::stalls::Settings::load(profile)),
+            shops: super::inventory::ShopSettings::load(profile),
+            shop_stock: config
+                .worlds
+                .iter()
+                .flat_map(|world| {
+                    content
+                        .server_data
+                        .shops
+                        .keys()
+                        .map(|&shop| ((world.id, shop), Mutex::default()))
+                })
+                .collect(),
+            ground: ground::Settings::load(profile),
+            combat: npc::combat::Settings::load(profile),
+            respawn: respawn::Settings::load(profile),
+            objects: super::objects::Settings::load(profile),
+            creation: crate::world::Characters::new(content),
+            helper: helper::Settings::load(profile),
+            stats,
+            skill_cooldowns_persist: profile.bool("skills.cooldowns_persist").unwrap_or(true),
+            gm_start_invisible: profile.bool("gm.start_invisible").unwrap_or(false),
+            skills: super::skills::Settings::load(profile),
+            skills_forms: content.tables.get("forms").cloned(),
+            rule_source,
+            tick_rates: config
+                .worlds
+                .iter()
+                .map(|world| (world.id, world.tick_rate_hz.max(1)))
+                .collect(),
+            zones: Mutex::default(),
+            sessions: Mutex::default(),
+            #[cfg(feature = "test-hooks")]
+            manual_ticks: config.manual_zone_ticks_for_test,
+            #[cfg(feature = "test-hooks")]
+            fortune_test_time: std::sync::atomic::AtomicI64::new(i64::MIN),
+            #[cfg(feature = "test-hooks")]
+            item_expiry_test_time: std::sync::atomic::AtomicI64::new(i64::MIN),
+            #[cfg(feature = "test-hooks")]
+            quest_test_clock: config.quest_clock_for_test.0.clone(),
+            #[cfg(feature = "test-hooks")]
+            drop_outcomes: tokio::sync::broadcast::channel(256).0,
+        })
+    }
+
+    pub(super) fn manual_ticks(&self) -> bool {
+        #[cfg(feature = "test-hooks")]
+        {
+            self.manual_ticks
+        }
+        #[cfg(not(feature = "test-hooks"))]
+        {
+            false
+        }
+    }
+
+    pub(crate) fn board(&self, world: WorldId) -> Option<&board::Board> {
+        self.boards.get(&world)
+    }
+
+    pub(crate) fn remove_board_posts(&self, world: WorldId, owner: CharId) {
+        if let Some(board) = self.board(world) {
+            board.posts().prune(|id| id != owner);
+        }
+    }
+
+    pub(super) fn board_sessions(&self, world: WorldId) -> BTreeMap<CharId, ZoneSession> {
+        self.world_sessions(world)
+            .into_iter()
+            .filter(|session| !matches!(session.live().phase, Phase::Offline))
+            .map(|session| (session.char_id, session))
+            .collect()
+    }
+
+    pub(crate) fn clans(&self, world: WorldId) -> Option<&crate::clans::api::ClanService> {
+        self.clans.get(&world)
+    }
+
+    pub(crate) fn social(&self, world: WorldId) -> Option<&Arc<crate::social::Social>> {
+        self.clans(world).map(crate::clans::api::ClanService::social)
+    }
+
+    /// Seed for independent world simulation random streams.
+    pub(crate) fn allocate_item_serial(
+        &self,
+        storage: &cs_storage::StorageHandle,
+        world: WorldId,
+    ) -> Option<u64> {
+        let serials = self.serials.get(&world)?;
+        serials.refill(storage, world);
+        serials.allocate(world, 1).ok()?.into_iter().next()
+    }
+
+    pub(crate) fn seed(&self, world: WorldId) -> u64 {
+        self.seeds.get(&world).copied().unwrap_or(0)
+    }
+
+    pub(super) fn register(&self, world: WorldId, zone: ZoneId, handle: ZoneHandle) {
+        self.zones
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert((world, zone), handle);
+    }
+
+    pub(crate) fn zone(&self, world: WorldId, zone: ZoneId) -> Option<ZoneHandle> {
+        self.zones
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(world, zone))
+            .cloned()
+    }
+
+    pub(super) fn stall_settings(&self) -> super::stalls::Settings {
+        self.stall_settings
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) async fn reload_market_availability(&self, stall_enabled: bool, mall_enabled: bool) {
+        self.mall.set_enabled(mall_enabled);
+        self.stall_settings
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .enabled = stall_enabled;
+        let zones: Vec<_> = self
+            .zones
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        for zone in zones {
+            if let Err(error) = zone
+                .request(|done| super::Command::ProfileReload {
+                    stall_enabled,
+                    mall_enabled,
+                    done,
+                })
+                .await
+            {
+                tracing::warn!(%error, "could not apply market availability in zone");
+            }
+        }
+    }
+
+    pub(crate) fn register_zone_rules_provider(&self, provider: Arc<dyn ZoneRulesProvider>) {
+        let previous = std::mem::replace(
+            &mut *self
+                .zone_rules_provider
+                .write()
+                .unwrap_or_else(PoisonError::into_inner),
+            provider,
+        );
+        drop(previous);
+    }
+
+    pub(super) fn zone_rules_provider(&self) -> Arc<dyn ZoneRulesProvider> {
+        self.zone_rules_provider
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) async fn rules_changed(&self, zone: ZoneId) {
+        self.refresh_zone_rules(zone, None).await;
+    }
+
+    pub(crate) async fn player_rules_changed(&self, zone: ZoneId, player: CharId) {
+        self.refresh_zone_rules(zone, Some(player)).await;
+    }
+
+    async fn refresh_zone_rules(&self, zone: ZoneId, player: Option<CharId>) {
+        for &world in self.tick_rates.keys() {
+            if let Some(handle) = self.zone(world, zone) {
+                handle.refresh_rules(player).await;
+            }
+        }
+    }
+
+    pub(crate) fn tick_stats(&self) -> Vec<ZoneTickStats> {
+        self.zones
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(&(world, zone), handle)| handle.clock.stats(world, zone))
+            .collect()
+    }
+
+    pub(crate) fn parties(&self, world: WorldId) -> Option<&Parties> {
+        self.parties.get(&world)
+    }
+
+    pub(crate) async fn party_rule_view(
+        &self,
+        world: WorldId,
+        session: &ZoneSession,
+    ) -> Option<cs_script::Value> {
+        let zone = self.zone(world, session.resident_zone()?)?;
+        zone.party_rule_view(session.char_id).await
+    }
+
+    /// NQS-061 step 5 (Q-1441): whether the character is alive and busy, from its zone.
+    pub(crate) async fn party_candidate(
+        &self,
+        world: WorldId,
+        session: &ZoneSession,
+    ) -> Option<super::PartyCandidate> {
+        let zone = self.zone(world, session.resident_zone()?)?;
+        zone.party_candidate(session.char_id).await
+    }
+
+    /// Route quest kills to the session being selected and defer offline war payouts.
+    pub(crate) async fn begin_character_selection(
+        self: &Arc<Self>,
+        world: WorldId,
+        id: CharId,
+    ) -> CharacterSelection<'_> {
+        let key = (world, id);
+        loop {
+            {
+                let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+                if !sessions.offline_kills.contains_key(&key) && !sessions.selecting.contains_key(&key) {
+                    sessions.selecting.insert(key, Vec::new());
+                    return CharacterSelection {
+                        simulation: self,
+                        key,
+                        registered: false,
+                    };
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    pub(crate) fn selecting_or_present(&self, world: WorldId, id: CharId) -> bool {
+        let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        // Registration replaces the selection marker with a session under the same lock.
+        sessions.selecting.contains_key(&(world, id))
+            || sessions
+                .by_name
+                .iter()
+                .any(|((w, _), session)| *w == world && session.char_id == id)
+    }
+
+    pub(crate) fn session_by_character(&self, world: WorldId, id: CharId) -> Option<ZoneSession> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .by_name
+            .iter()
+            .find(|((w, _), session)| *w == world && session.char_id == id)
+            .map(|(_, session)| session.clone())
+    }
+
+    /// Register a character from EnterWorld through logout, including every zone load.
+    pub(crate) fn register_session(
+        self: &Arc<Self>,
+        mut selection: CharacterSelection<'_>,
+        character: &mut Character,
+        entity: EntityId,
+        level: GmLevel,
+        output: SessionOutput,
+    ) -> WorldPresence {
+        let world = selection.key.0;
+        let key = (world, fold_name(&character.name));
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        if !character.state.inventory.is_empty() {
+            let mut seen = std::collections::HashSet::new();
+            seen.extend(character.storage_serial_conflicts.iter().copied());
+            for ((id, _), session) in &sessions.by_name {
+                if *id == world && session.char_id != character.id {
+                    seen.extend(
+                        session
+                            .state
+                            .borrow()
+                            .inventory
+                            .iter()
+                            .map(|slot| slot.item.serial),
+                    );
+                }
+            }
+            for slot in Arc::make_mut(&mut character.state.inventory) {
+                if !seen.insert(slot.item.serial) {
+                    tracing::warn!(world, character = %character.id, serial = slot.item.serial, "duplicate item serial loaded");
+                    if self.inventory.duplicate_state != 0 {
+                        slot.item.state = self.inventory.duplicate_state;
+                    }
+                }
+            }
+        }
+        let (snapshot, state) = watch::channel(character.state.clone());
+        let session = ZoneSession {
+            char_id: character.id,
+            account: character.account_id,
+            nation: character.nation,
+            name: Arc::new(Mutex::new(character.name.clone())),
+            block_names: Arc::default(),
+            blocks: Arc::new(Mutex::new(character.blocked_characters.clone())),
+            social_limits: Arc::default(),
+            fortune_day_count: Arc::default(),
+            mall: Arc::default(),
+            mall_play: Arc::default(),
+            clan_list: Arc::new(Mutex::default()),
+            after_clan_tag: Arc::new(Mutex::default()),
+            snapshot,
+            state,
+            entity,
+            output,
+            remote_trade: Default::default(),
+            party_vitals: Arc::new(Mutex::new(Vitals {
+                class: character.class,
+                hp_max: 0,
+                mp_max: 0,
+            })),
+            sent_attack_interval: Arc::default(),
+            live: Arc::new(Mutex::new(LiveSession {
+                event_answer: Default::default(),
+                event_runs: VecDeque::new(),
+                invalid_event_answers: 0,
+                dropped_event_runs: 0,
+                event_login: false,
+                quest_checks: Default::default(),
+                quest_kills: sessions.selecting.remove(&selection.key).unwrap_or_default(),
+                offered_quests: Default::default(),
+                phase: Phase::Loading,
+                gm: GmState {
+                    level,
+                    // GM-002 (Q-1585, Q-1632): with `gm.start_invisible` a GM of `invisible`'s
+                    // own level (2) or above enters as after `invisible on`, so a session never
+                    // starts hidden without the command to undo it.
+                    invisible: self.gm_start_invisible && level >= GmLevel::GameMaster,
+                    speed: 1.0,
+                    revocations: 0,
+                },
+                whispers: VecDeque::new(),
+                summon: None,
+                transfer_skill_timers: None,
+                transfer_fortunes: Vec::new(),
+                last_death: super::respawn::LastDeath::from_saved(&character.state),
+                next_town_return: None,
+                next_recommend: None,
+            })),
+        };
+        sessions.by_name.insert(key.clone(), session.clone());
+        selection.registered = true;
+        WorldPresence {
+            world,
+            session,
+            directory: Arc::downgrade(self),
+            departing: false,
+        }
+    }
+
+    pub(crate) async fn flush_clan_tags(&self, world: WorldId, zones: std::collections::BTreeSet<ZoneId>) {
+        for zone in zones {
+            if let Some(handle) = self.zone(world, zone) {
+                handle.flush_clan_tags().await;
+            }
+        }
+    }
+
+    pub(crate) fn rename_session(&self, world: WorldId, session: &ZoneSession, name: &str) {
+        self.remove_board_posts(world, session.char_id);
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let old = (world, fold_name(&session.name()));
+        if sessions
+            .by_name
+            .get(&old)
+            .is_some_and(|active| Arc::ptr_eq(&active.live, &session.live))
+        {
+            sessions.by_name.remove(&old);
+        }
+        *session.name.lock().unwrap_or_else(PoisonError::into_inner) = name.to_owned();
+        if !matches!(session.live().phase, Phase::Offline) {
+            sessions.by_name.insert((world, fold_name(name)), session.clone());
+        }
+    }
+
+    pub(crate) fn publish_contact_rename(&self, world: WorldId, id: CharId, name: &str) {
+        if let Some(social) = self.social(world) {
+            social.renamed(id, name);
+        }
+        for session in self.world_sessions(world) {
+            session.block_contact_renamed(id, name);
+        }
+    }
+
+    /// Indexed lookup by CHA-003 folded name, including the client's zone-loading window.
+    pub(crate) fn session_by_name(&self, world: WorldId, name: &str) -> Option<ZoneSession> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .by_name
+            .get(&(world, fold_name(name)))
+            .cloned()
+            .filter(|session| !matches!(session.live().phase, Phase::Offline))
+    }
+
+    pub(crate) fn publish_mall_balance(&self, account: AccountId, balance: cs_storage::mall::Balance) {
+        let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        for session in sessions
+            .by_name
+            .values()
+            .filter(|session| session.account == Some(account))
+        {
+            session
+                .mall
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .balance(&session.output, balance);
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn set_account_gm_level(&self, account: AccountId, level: GmLevel) {
+        let entry = self
+            .sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .by_name
+            .iter()
+            .find(|(_, session)| session.account == Some(account))
+            .map(|((world, _), session)| (*world, session.clone()));
+        if let Some((world, session)) = entry {
+            self.update_gm_level(world, &session, level).await;
+        }
+    }
+
+    #[cfg(any(unix, feature = "test-hooks"))]
+    pub(crate) async fn update_gm_level(
+        &self,
+        world: WorldId,
+        session: &ZoneSession,
+        level: GmLevel,
+    ) -> bool {
+        loop {
+            let zone = {
+                let mut live = session.live();
+                match live.phase {
+                    Phase::Loading => {
+                        live.gm.set_level(level);
+                        return true;
+                    }
+                    Phase::Resident(zone) => zone,
+                    Phase::Offline => return false,
+                }
+            };
+            let Some(handle) = self.zone(world, zone) else {
+                return false;
+            };
+            match handle.set_gm_level(session.char_id, level).await {
+                Ok(()) => return true,
+                Err(ZoneError::Missing) if session.resident_zone() != Some(zone) => {}
+                Err(_) => return false,
+            }
+        }
+    }
+
+    /// Snapshot of world sessions, including characters loading a zone.
+    pub(crate) fn world_sessions(&self, world: WorldId) -> Vec<ZoneSession> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .by_name
+            .iter()
+            .filter(|((id, _), _)| *id == world)
+            .map(|(_, session)| session.clone())
+            .collect()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn replay_character_zone(&self, character: CharId) -> Option<ZoneHandle> {
+        let (world, session) = self
+            .sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .by_name
+            .iter()
+            .find(|(_, session)| session.char_id == character)
+            .map(|((world, _), session)| (*world, session.clone()))?;
+        self.zone(world, session.resident_zone()?)
+    }
+
+    pub(super) fn deliver_quest_kill(self: &Arc<Self>, world: WorldId, id: CharId, template: u32) {
+        let zone = {
+            // Queue before selection can begin its ordered load, or give the
+            // credit to the loading, resident or departing session.
+            let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(kills) = sessions.selecting.get_mut(&(world, id)) {
+                kills.push(template);
+                return;
+            }
+            let Some(session) = sessions.by_name.values().find(|session| session.char_id == id) else {
+                self.enqueue_offline_kills(&mut sessions, (world, id), vec![template]);
+                return;
+            };
+            let mut live = session.live();
+            live.quest_kills.push(template);
+            match live.phase {
+                Phase::Resident(zone) => Some(zone),
+                Phase::Loading | Phase::Offline => None,
+            }
+        };
+        if let Some(zone) = zone.and_then(|zone| self.zone(world, zone)) {
+            zone.deliver_quest_kills(id);
+        }
+    }
+
+    fn enqueue_offline_kills(
+        self: &Arc<Self>,
+        directory: &mut SessionDirectory,
+        key: (WorldId, CharId),
+        mut kills: Vec<u32>,
+    ) {
+        if kills.is_empty() {
+            return;
+        }
+        if let Some(pending) = directory.offline_kills.get_mut(&key) {
+            pending.append(&mut kills);
+            return;
+        }
+        if super::events::quests::store_offline_kills(self, key.0, key.1, &kills) {
+            return;
+        }
+        directory.offline_kills.insert(key, kills);
+        let simulation = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let Some(simulation) = simulation.upgrade() else {
+                    return;
+                };
+                let mut sessions = simulation.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+                let Some(kills) = sessions.offline_kills.get(&key) else {
+                    return;
+                };
+                if super::events::quests::store_offline_kills(&simulation, key.0, key.1, kills) {
+                    sessions.offline_kills.remove(&key);
+                    return;
+                }
+            }
+        });
+    }
+}
+
+pub(crate) struct CharacterSelection<'a> {
+    simulation: &'a Arc<Simulation>,
+    key: (WorldId, CharId),
+    registered: bool,
+}
+
+impl Drop for CharacterSelection<'_> {
+    fn drop(&mut self) {
+        if self.registered {
+            return;
+        }
+        let mut sessions = self
+            .simulation
+            .sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(kills) = sessions.selecting.remove(&self.key) {
+            self.simulation
+                .enqueue_offline_kills(&mut sessions, self.key, kills);
+        }
+    }
+}
+
+const MAX_PENDING_WHISPERS: usize = 32;
+
+#[derive(Clone, Copy)]
+enum Phase {
+    Loading,
+    Resident(ZoneId),
+    Offline,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct GmState {
+    pub(super) level: GmLevel,
+    pub(super) invisible: bool,
+    pub(super) speed: f32,
+    pub(super) revocations: u64,
+}
+
+impl GmState {
+    pub(super) fn set_level(&mut self, level: GmLevel) {
+        let previous = std::mem::replace(&mut self.level, level);
+        if previous >= GmLevel::GameMaster && level < GmLevel::GameMaster {
+            self.revocations = self.revocations.wrapping_add(1);
+            self.invisible = false;
+            self.speed = 1.0;
+        }
+    }
+}
+
+pub(super) struct LiveSession {
+    pub(super) event_answer: super::events::Answer,
+    pub(super) event_runs: VecDeque<tokio::time::Instant>,
+    pub(super) invalid_event_answers: u64,
+    pub(super) dropped_event_runs: u64,
+    pub(super) event_login: bool,
+    pub(super) quest_checks: BTreeMap<u32, tokio::time::Instant>,
+    pub(super) quest_kills: Vec<u32>,
+    pub(super) offered_quests: std::collections::BTreeSet<u32>,
+    phase: Phase,
+    pub(super) gm: GmState,
+    whispers: VecDeque<ChatReceive>,
+    summon: Option<Placement>,
+    pub(super) last_death: Option<super::respawn::LastDeath>,
+    pub(super) next_town_return: Option<tokio::time::Instant>,
+    pub(super) next_recommend: Option<tokio::time::Instant>,
+    pub(super) transfer_fortunes: Vec<u16>,
+    pub(super) transfer_skill_timers: Option<super::skills::persistence::LiveTimers>,
+}
+
+impl LiveSession {
+    pub(super) fn is_loading(&self) -> bool {
+        matches!(self.phase, Phase::Loading)
+    }
+
+    /// Call after sending ZoneEntered, while still holding the phase lock.
+    pub(super) fn entered(&mut self, zone: ZoneId, output: &SessionOutput) -> Option<Placement> {
+        self.phase = Phase::Resident(zone);
+        for line in self.whispers.drain(..) {
+            if !output.send(Role::World, ServerMessage::ChatReceive(line)) {
+                break;
+            }
+        }
+        self.summon.take()
+    }
+}
+
+/// Identity and output for one in-world character session across zone residencies.
+#[derive(Clone)]
+pub(crate) struct ZoneSession {
+    pub(crate) char_id: CharId,
+    #[cfg_attr(not(unix), allow(dead_code, reason = "live admin socket is Unix-only"))]
+    account: Option<AccountId>,
+    pub(crate) nation: u8,
+    name: Arc<Mutex<String>>,
+    block_names: Arc<Mutex<Vec<cs_storage::social::Contact>>>,
+    blocks: Arc<Mutex<Vec<CharId>>>,
+    pub(super) mall: Arc<Mutex<super::mall::Window>>,
+    pub(super) mall_play: Arc<Mutex<super::mall::PlayTime>>,
+    pub(super) social_limits: Arc<Mutex<super::social::Limits>>,
+    clan_list: Arc<Mutex<Option<Instant>>>,
+    fortune_day_count: Arc<Mutex<(i64, u32)>>,
+    after_clan_tag: Arc<Mutex<VecDeque<(u64, ServerMessage)>>>,
+    pub(super) snapshot: watch::Sender<CharacterState>,
+    pub(crate) state: watch::Receiver<CharacterState>,
+    pub(crate) entity: EntityId,
+    pub(super) output: SessionOutput,
+    pub(super) remote_trade: super::inventory::trade::remote::Slot,
+    party_vitals: Arc<Mutex<Vitals>>,
+    /// The last `SelfStats.attack_interval` sent in this world session (Q-1539), kept across zones.
+    sent_attack_interval: Arc<Mutex<Option<f32>>>,
+    live: Arc<Mutex<LiveSession>>,
+}
+
+impl std::fmt::Debug for ZoneSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZoneSession")
+            .field("char_id", &self.char_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ZoneSession {
+    pub(super) fn fortune_count(&self, day: i64) -> u32 {
+        let current = self
+            .fortune_day_count
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if current.0 == day { current.1 } else { 0 }
+    }
+
+    pub(crate) fn set_fortune_count(&self, day: i64, count: u32) {
+        *self
+            .fortune_day_count
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = (day, count);
+    }
+
+    pub(crate) fn account(&self) -> Option<AccountId> {
+        self.account
+    }
+
+    pub(crate) fn name(&self) -> String {
+        self.name.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    pub(crate) fn set_block_contacts(&self, contacts: Vec<cs_storage::social::Contact>) {
+        self.set_blocks(contacts.iter().map(|contact| contact.id).collect());
+        *self.block_names.lock().unwrap_or_else(PoisonError::into_inner) = contacts;
+    }
+
+    fn block_contact_renamed(&self, id: CharId, name: &str) {
+        let mut contacts = self.block_names.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(contact) = contacts.iter_mut().find(|contact| contact.id == id) {
+            contact.name = name.to_owned();
+            self.send_clan(super::social::block_list(contacts.clone()));
+        }
+    }
+
+    pub(crate) fn count_interaction_drop(&self) {
+        self.output.count_interaction_drop();
+    }
+
+    pub(crate) fn send_clan(&self, message: ServerMessage) -> bool {
+        self.output.send(Role::World, message)
+    }
+
+    pub(crate) fn queue_after_clan_tag(&self, revision: u64, message: ServerMessage) {
+        let mut events = self.after_clan_tag.lock().unwrap_or_else(PoisonError::into_inner);
+        if events.len() < 64 {
+            events.push_back((revision, message));
+        } else {
+            tracing::warn!(character = %self.char_id, "clan event queue is full");
+        }
+    }
+
+    pub(super) fn flush_clan_events(&self, revision: u64) {
+        let mut events = self.after_clan_tag.lock().unwrap_or_else(PoisonError::into_inner);
+        while events
+            .front()
+            .is_some_and(|(required, _)| revision.wrapping_sub(*required) <= i64::MAX as u64)
+        {
+            if let Some((_, message)) = events.pop_front()
+                && !self.send_clan(message)
+            {
+                break;
+            }
+        }
+    }
+
+    /// CSS-101: whether this character declines a request from `sender` without asking. Every path that
+    /// honours block lists (whispers, invitations, join asks, trades, rooms, challenges) asks this; letters
+    /// apply the same [`super::social::block_limit`] in storage because the receiver may be offline.
+    pub(crate) fn declines(&self, sender: CharId, sender_level: GmLevel, max: usize) -> bool {
+        self.blocks_character(sender, super::social::block_limit(sender_level, max))
+    }
+
+    fn blocks_character(&self, other: CharId, max: usize) -> bool {
+        self.blocks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .take(max)
+            .any(|id| *id == other)
+    }
+
+    pub(crate) fn set_blocks(&self, ids: Vec<CharId>) {
+        *self.blocks.lock().unwrap_or_else(PoisonError::into_inner) = ids;
+    }
+
+    pub(crate) fn set_whisper_block(&self, blocked: bool) {
+        self.output.set_whisper_block(blocked);
+    }
+
+    pub(crate) fn allow_clan_list(&self, now: Instant, interval: std::time::Duration) -> bool {
+        let mut last = self.clan_list.lock().unwrap_or_else(PoisonError::into_inner);
+        if last.is_some_and(|last| now.duration_since(last) < interval) {
+            tracing::debug!(character = %self.char_id, "ignored clan members request inside interval");
+            return false;
+        }
+        *last = Some(now);
+        true
+    }
+
+    pub(crate) fn party_vitals(&self) -> Vitals {
+        *self.party_vitals.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn set_party_vitals(&self, vitals: Vitals) {
+        *self.party_vitals.lock().unwrap_or_else(PoisonError::into_inner) = vitals;
+    }
+
+    /// specs/32 "Stats" (Q-1539): what an outgoing `SelfStats.attack_interval` carries, given the
+    /// character's current wire interval. It is present when it differs from the last one sent in this
+    /// world session (always on the first, after `EnterWorld`), and is then recorded as sent.
+    pub(crate) fn attack_interval_change(&self, current: Option<f32>) -> Option<f32> {
+        let current = current?;
+        let mut sent = self
+            .sent_attack_interval
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        (*sent != Some(current)).then(|| {
+            *sent = Some(current);
+            current
+        })
+    }
+
+    pub(crate) fn send_party(&self, message: ServerMessage) {
+        self.output.send(Role::World, message);
+    }
+
+    pub(crate) fn send_war(&self, message: ServerMessage) -> bool {
+        message.states().contains(&self.output.state()) && self.output.send(Role::World, message)
+    }
+
+    pub(crate) fn queue_party_chat(&self, mut line: ChatReceive) {
+        line.from_id = None;
+        self.queue_chat(line);
+    }
+
+    pub(crate) fn queue_chat(&self, mut line: ChatReceive) {
+        let mut live = self.live();
+        match live.phase {
+            Phase::Resident(_) => self.send_party(ServerMessage::ChatReceive(line)),
+            Phase::Loading if live.whispers.len() < MAX_PENDING_WHISPERS => {
+                line.from_id = None;
+                live.whispers.push_back(line);
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn live(&self) -> MutexGuard<'_, LiveSession> {
+        self.live.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn gm_level(&self) -> GmLevel {
+        self.live().gm.level
+    }
+
+    pub(crate) fn invisible(&self) -> bool {
+        self.live().gm.invisible
+    }
+
+    pub(crate) fn resident_zone(&self) -> Option<ZoneId> {
+        match self.live().phase {
+            Phase::Resident(zone) => Some(zone),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn online(&self) -> bool {
+        !matches!(self.live().phase, Phase::Offline)
+    }
+
+    /// Switch audiences and the position used by GM lookups together.
+    pub(super) fn begin_transfer(
+        &self,
+        destination: CharacterState,
+        timers: super::skills::persistence::LiveTimers,
+    ) -> u64 {
+        let mut live = self.live();
+        self.snapshot.send_replace(destination);
+        live.transfer_skill_timers = Some(timers);
+        if matches!(live.phase, Phase::Resident(_)) {
+            live.phase = Phase::Loading;
+        }
+        live.gm.revocations
+    }
+
+    /// Defer a summon until ZoneReady. A newer summon supersedes the previous destination.
+    pub(crate) fn summon_after_loading(&self, placement: Placement) -> bool {
+        let mut live = self.live();
+        if !matches!(live.phase, Phase::Loading) {
+            return false;
+        }
+        live.summon = Some(placement);
+        true
+    }
+
+    pub(crate) fn blocks_whispers_from(&self, level: GmLevel) -> bool {
+        level < GmLevel::GameMaster && self.output.blocks_whispers()
+    }
+
+    /// A bounded whisper queue follows the character until the server sends ZoneEntered.
+    pub(crate) fn send_whisper(
+        &self,
+        sender_level: GmLevel,
+        source: ZoneId,
+        sender: CharId,
+        blocks_max: usize,
+        mut line: ChatReceive,
+    ) -> Result<(), ChatFailReason> {
+        let mut live = self.live();
+        if matches!(live.phase, Phase::Offline) || (live.gm.invisible && sender_level == GmLevel::Player) {
+            return Err(ChatFailReason::NoSuchPlayer);
+        }
+        if self.blocks_whispers_from(sender_level) || self.declines(sender, sender_level, blocks_max) {
+            return Err(ChatFailReason::Blocked);
+        }
+        match live.phase {
+            Phase::Resident(zone) => {
+                if zone != source {
+                    line.from_id = None;
+                }
+                if self.output.send(Role::World, ServerMessage::ChatReceive(line)) {
+                    Ok(())
+                } else {
+                    Err(ChatFailReason::NoSuchPlayer)
+                }
+            }
+            Phase::Loading if live.whispers.len() < MAX_PENDING_WHISPERS => {
+                line.from_id = None;
+                live.whispers.push_back(line);
+                Ok(())
+            }
+            Phase::Loading => Err(ChatFailReason::RateLimited),
+            Phase::Offline => Err(ChatFailReason::NoSuchPlayer),
+        }
+    }
+
+    pub(crate) fn send_if_resident(&self, message: ServerMessage) -> bool {
+        let live = self.live();
+        matches!(live.phase, Phase::Resident(_)) && self.output.send(Role::World, message)
+    }
+
+    pub(crate) fn kick(&self) -> bool {
+        let mut live = self.live();
+        if matches!(live.phase, Phase::Offline) || !self.output.close_after_flush(DisconnectReason::Kicked) {
+            return false;
+        }
+        live.phase = Phase::Offline;
+        true
+    }
+}
+
+/// Owned by the world session rather than a zone actor.
+pub(crate) struct WorldPresence {
+    world: WorldId,
+    pub(crate) session: ZoneSession,
+    directory: Weak<Simulation>,
+    departing: bool,
+}
+
+impl Drop for WorldPresence {
+    fn drop(&mut self) {
+        self.departing();
+        if let Some(directory) = self.directory.upgrade() {
+            let mut sessions = directory.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            let key = (self.world, fold_name(&self.session.name()));
+            if sessions
+                .by_name
+                .get(&key)
+                .is_some_and(|session| Arc::ptr_eq(&session.live, &self.session.live))
+            {
+                sessions.by_name.remove(&key);
+                let kills = std::mem::take(&mut self.session.live().quest_kills);
+                directory.enqueue_offline_kills(&mut sessions, (self.world, self.session.char_id), kills);
+            }
+        }
+    }
+}
+
+impl WorldPresence {
+    pub(crate) fn departing(&mut self) {
+        if std::mem::replace(&mut self.departing, true) {
+            return;
+        }
+        self.session.live().phase = Phase::Offline;
+        if let Some(seat) = self.session.remote_trade.seat() {
+            seat.cancel(cs_proto::TradeReason::Left);
+        }
+        if let Some(directory) = self.directory.upgrade() {
+            directory.remove_board_posts(self.world, self.session.char_id);
+            if let Some(clans) = directory.clans(self.world) {
+                clans.departed(&self.session);
+                clans.social().departed(&self.session);
+            }
+            if let Some(parties) = directory.parties(self.world) {
+                parties.disconnected(&self.session);
+            }
+        }
+    }
+}
+
+/// Send handle for a single residency. A retained handle cannot send after a transfer or exit.
+#[derive(Clone)]
+pub(crate) struct ZoneOutput(Arc<Mutex<Option<SessionOutput>>>);
+
+impl std::fmt::Debug for ZoneOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZoneOutput").finish_non_exhaustive()
+    }
+}
+
+impl ZoneOutput {
+    pub(super) fn new(output: SessionOutput) -> Self {
+        Self(Arc::new(Mutex::new(Some(output))))
+    }
+
+    #[allow(dead_code, reason = "chat-gm integration API")]
+    pub(crate) fn send(&self, message: ServerMessage) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|output| output.send(Role::World, message))
+    }
+    /// Expire every retained copy at the end of this zone residency.
+    pub(super) fn deactivate(&self) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+    }
+}
+
+pub(super) struct Residency(pub(super) ZoneOutput);
+
+impl Drop for Residency {
+    fn drop(&mut self) {
+        self.0.deactivate();
+    }
+}
+
+/// Cumulative measurements for one zone actor (ARCH-080, ARCH-082).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZoneTickStats {
+    pub world: WorldId,
+    pub zone: ZoneId,
+    pub ticks: u64,
+    pub mean: Duration,
+    pub worst: Duration,
+    /// Inputs discarded by the LIM-012 per-tick cap.
+    pub dropped_inputs: u64,
+    /// Inputs refused when their session queue is full.
+    pub input_overflow: u64,
+    pub dropped_audits: u64,
+    /// HLS-004 refusal counters since the zone worker started, by TownResult code.
+    pub town_refusals: Vec<(TownCode, u64)>,
+}
+
+#[derive(Default, Debug)]
+pub(super) struct TickClock {
+    pub(super) tick: AtomicU64,
+    pub(super) characters: AtomicU32,
+    ticks: AtomicU64,
+    total_nanos: AtomicU64,
+    worst_nanos: AtomicU64,
+    status_window: Mutex<TickWindow>,
+    pub(super) dropped_inputs: AtomicU64,
+    pub(super) input_overflow: AtomicU64,
+    pub(super) dropped_audits: AtomicU64,
+    town_refusals: [AtomicU64; helper::TOWN_CODES.len()],
+}
+
+#[derive(Default, Debug, Clone, Copy)]
+pub(super) struct TickWindow {
+    count: u64,
+    total_nanos: u64,
+    worst_nanos: u64,
+}
+
+impl TickWindow {
+    fn merge(&mut self, other: Self) {
+        self.count = self.count.saturating_add(other.count);
+        self.total_nanos = self.total_nanos.saturating_add(other.total_nanos);
+        self.worst_nanos = self.worst_nanos.max(other.worst_nanos);
+    }
+
+    fn times(self) -> Option<(Duration, Duration)> {
+        Some((
+            Duration::from_nanos(self.total_nanos.checked_div(self.count)?),
+            Duration::from_nanos(self.worst_nanos),
+        ))
+    }
+}
+
+impl TickClock {
+    pub(super) fn record_town_refusal(&self, code: TownCode) {
+        if let Some(counter) = self.town_refusals.get(code as usize) {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn record(&self, command_work: &mut Duration, step_work: Duration, pending: &mut TickWindow) {
+        let duration = std::mem::take(command_work).saturating_add(step_work);
+        let nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
+        self.total_nanos.fetch_add(nanos, Ordering::Relaxed);
+        self.worst_nanos.fetch_max(nanos, Ordering::Relaxed);
+        self.ticks.fetch_add(1, Ordering::Release);
+
+        pending.merge(TickWindow {
+            count: 1,
+            total_nanos: nanos,
+            worst_nanos: nanos,
+        });
+        // Keep samples locally until the next tick if a status reader holds the window.
+        let mut window = match self.status_window.try_lock() {
+            Ok(window) => window,
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(TryLockError::WouldBlock) => return,
+        };
+        window.merge(std::mem::take(pending));
+    }
+
+    pub(super) fn status_tick_times(&self, reset: bool) -> Option<(Duration, Duration)> {
+        let snapshot = {
+            let mut window = self.status_window.lock().unwrap_or_else(PoisonError::into_inner);
+            if reset {
+                std::mem::take(&mut *window)
+            } else {
+                *window
+            }
+        };
+        snapshot.times()
+    }
+
+    fn stats(&self, world: WorldId, zone: ZoneId) -> ZoneTickStats {
+        let ticks = self.ticks.load(Ordering::Acquire);
+        ZoneTickStats {
+            world,
+            zone,
+            ticks,
+            mean: Duration::from_nanos(
+                self.total_nanos
+                    .load(Ordering::Relaxed)
+                    .checked_div(ticks)
+                    .unwrap_or(0),
+            ),
+            worst: Duration::from_nanos(self.worst_nanos.load(Ordering::Relaxed)),
+            dropped_inputs: self.dropped_inputs.load(Ordering::Relaxed),
+            input_overflow: self.input_overflow.load(Ordering::Relaxed),
+            dropped_audits: self.dropped_audits.load(Ordering::Relaxed),
+            town_refusals: helper::TOWN_CODES
+                .iter()
+                .filter(|(code, _)| *code != TownCode::Ok)
+                .filter_map(|&(code, _)| {
+                    Some((
+                        code,
+                        self.town_refusals.get(code as usize)?.load(Ordering::Relaxed),
+                    ))
+                })
+                .collect(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tick_stats_include_command_and_step_work_and_reset_each_iteration() {
+        let clock = TickClock::default();
+        let mut pending = TickWindow::default();
+        let mut commands = Duration::from_millis(7);
+        clock.record(&mut commands, Duration::from_millis(3), &mut pending);
+        assert_eq!(commands, Duration::ZERO);
+        clock.record(&mut commands, Duration::from_millis(2), &mut pending);
+        let stats = clock.stats(1, 1);
+        assert_eq!(
+            (stats.ticks, stats.mean, stats.worst),
+            (2, Duration::from_millis(6), Duration::from_millis(10))
+        );
+    }
+
+    #[test]
+    fn status_windows_reset_without_clearing_lifetime_stats_or_losing_contended_ticks() {
+        let clock = TickClock::default();
+        let mut pending = TickWindow::default();
+        let mut commands = Duration::ZERO;
+        clock.record(&mut commands, Duration::from_millis(10), &mut pending);
+        let first = Some((Duration::from_millis(10), Duration::from_millis(10)));
+        assert_eq!(clock.status_tick_times(false), first);
+        assert_eq!(clock.status_tick_times(true), first);
+        assert_eq!(clock.status_tick_times(false), None);
+
+        let reader = clock.status_window.lock().unwrap();
+        clock.record(&mut commands, Duration::from_millis(2), &mut pending);
+        drop(reader);
+        clock.record(&mut commands, Duration::from_millis(4), &mut pending);
+        assert_eq!(
+            clock.status_tick_times(true),
+            Some((Duration::from_millis(3), Duration::from_millis(4)))
+        );
+        assert_eq!(clock.stats(1, 1).ticks, 3);
+        assert_eq!(clock.stats(1, 1).worst, Duration::from_millis(10));
+    }
+}

@@ -1,0 +1,4 @@
+id = "fuzz-realm"
+name = "Synthetic Fuzz Rnviadl/"
+build_keys = [{ id = "f2ae9af00359a128", ke9 = "rQ8SBIv1pTnjYW7SkqEdxLAeFMSo3BK2gvKvPs/TzgY=" }]
+login = { host = "login.exa0+m0+ple.invalid",rt = 15100 }

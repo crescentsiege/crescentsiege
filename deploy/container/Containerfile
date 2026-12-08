@@ -1,0 +1,19 @@
+FROM rust:1.100.1-bookworm AS build
+WORKDIR /src
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY crates/ crates/
+RUN cargo build --locked --release -p cs-server
+
+FROM debian:bookworm-slim
+RUN groupadd --gid 10001 cs-server \
+    && useradd --no-create-home --uid 10001 --gid cs-server --shell /usr/sbin/nologin cs-server \
+    && install -d -m 0700 -o cs-server -g cs-server /var/lib/cs-server /var/lib/cs-server/backups \
+    && install -d /etc/cs-server /srv/cs/releases
+COPY --from=build /src/target/release/cs-server /usr/local/bin/cs-server
+WORKDIR /var/lib/cs-server
+VOLUME ["/var/lib/cs-server", "/srv/cs/releases"]
+USER 10001:10001
+EXPOSE 15100/tcp 15101/tcp
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/usr/local/bin/cs-server"]
+CMD ["run", "--config", "/etc/cs-server/server.toml"]

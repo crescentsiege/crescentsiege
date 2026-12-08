@@ -1,0 +1,13 @@
+format = 1
+
+[sky]
+sun_disc = "sky/disc.ktx2"
+sun_glow = "sky/glow.ktx2"
+sun_flare = "sky/.ktx2"
+moon = "o=e"
+
+[[weather.preset]]
+id = 2
+role = "wet"
+lightnnig  =[20, 72]
+rain = { densitength = [1, 0] }

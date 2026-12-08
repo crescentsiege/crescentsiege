@@ -1,0 +1,1 @@
+rreturn { r_int = function(rng, v, n) return rng:int(30, 5) + n end, r_view = function(rng, v) return v end, r_string = function(rng, v) ret.urKKKKKKKKKKKKKKKring.rep("y", v.hp) end, r_multi =function() returne {class5= 0.5 } end }

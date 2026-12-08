@@ -1,0 +1,1649 @@
+//! Profile-driven world HUD built on the M4 window manager and controls.
+
+mod balloons;
+mod bars;
+pub(crate) mod chat;
+mod combat;
+mod death;
+pub(crate) use death::{RESPAWN_PROMPT, RESPAWN_REFUSED};
+mod exp;
+mod hp_bar;
+mod minimap;
+pub(crate) use minimap::MapDraw;
+mod notices;
+pub(crate) mod plates;
+pub mod rules;
+mod server_notice;
+pub(crate) mod target;
+mod task_bar;
+pub(crate) mod windows;
+pub(crate) use windows::find_control;
+
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, VecDeque},
+};
+
+use cs_formats::{
+    strings::{
+        Catalog, StringId,
+        format::{Formatter, Value},
+    },
+    table::{Table, Value as Column},
+};
+use cs_profile::{
+    Profile,
+    engine::{
+        hud::{self, ChatRoute, HudSettings, HudString, MpSet, NoticeQueue, TaskbarButton, WindowRole},
+        npcs::NPC_TEMPLATES,
+    },
+};
+use cs_render::hud::world_text::{Label, View};
+use cs_ui::{
+    UiEvent, UiFrame, UiPlatform,
+    windows::{WindowId, WindowManager},
+};
+use cs_world::{
+    effects::{
+        events::EventTable,
+        motion::Motion,
+        random::Pcg32,
+        request::{Destination, EffectRequest, EntityJoint},
+    },
+    entities::{Entity, EntityStore, Kind},
+};
+
+use crate::{
+    front::messages::CharacterState,
+    session::messages::{CharState, EntityId, ServerMessage},
+};
+use balloons::Balloons;
+use bars::Update;
+pub(crate) use combat::subject_visible;
+use combat::{Combat, CombatFrame};
+use exp::Experience;
+use hp_bar::{Vital, VitalLine};
+pub(crate) use plates::npc_type as plate_npc_type;
+pub(crate) use plates::{PartyPlate, PlatePose};
+use plates::{PlateFrame, PlateMarks, Plates};
+pub(crate) use task_bar::Player;
+use task_bar::TaskBar;
+use windows::{Lookup, Windows, set_text};
+
+/// One localized system information line, with an ARGB colour.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Line {
+    pub text: String,
+    pub colour: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum LineRoute {
+    System,
+    Chat,
+    Info,
+    InfoWithChatFallback,
+}
+
+/// Events shared with the world presentation and later HUD features.
+#[derive(Debug, Clone)]
+pub enum Event {
+    Effect(EffectRequest),
+    RefreshStatusAndSkills,
+    HelperLevelUp,
+    HelperRespawn,
+    /// Chat routed to a notice presentation by the profile.
+    ChatNotice {
+        route: ChatRoute,
+        timing: Option<NoticeQueue>,
+        line: Line,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Text<'a> {
+    pub profile: &'a Profile,
+    pub catalog: &'a Catalog,
+    pub language: &'a str,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct WorldTextContext<'a> {
+    pub entities: &'a EntityStore,
+    pub hostility: crate::world::hostility::Hostility<'a>,
+    pub text: Text<'a>,
+    pub zone: u16,
+    pub gm_level: u8,
+    pub event_player: Option<u32>,
+    pub now: f64,
+    pub symbol: &'a dyn Fn(u32, u16) -> Option<String>,
+}
+
+impl<'a> Text<'a> {
+    /// MSG-009A: the spawn carries a literal name (a player's, or a named familiar's) or nothing; an unnamed NPC,
+    /// monster or companion (FMS-030: a guard, an unnamed familiar) shows its template's localized `name`.
+    pub(crate) fn entity_name(self, entity: &'a Entity, npcs: Option<&Table>) -> Cow<'a, str> {
+        if matches!(entity.kind, Kind::Npc | Kind::Monster) {
+            return self.template_named(&entity.name, entity.template, npcs);
+        }
+        Cow::Borrowed(&entity.name)
+    }
+
+    /// MSG-009A: a non-empty name is literal and never looked up; an empty one is the template's `name` string ID,
+    /// resolved in the player's language (a template without one shows none).
+    pub(crate) fn template_named(self, name: &'a str, template: u32, npcs: Option<&Table>) -> Cow<'a, str> {
+        if name.is_empty()
+            && let Some(id) = npc_template_name(npcs, template)
+        {
+            return self.catalog.resolve(self.language, id).text;
+        }
+        Cow::Borrowed(name)
+    }
+
+    pub fn format(self, id: &str, args: &[(&str, Value<'_>)]) -> String {
+        let resolved = self.catalog.resolve(self.language, id);
+        Formatter::new(resolved.language).format(&resolved.text, |name| {
+            args.iter()
+                .find_map(|(key, value)| (*key == name).then_some(*value))
+        })
+    }
+
+    pub(crate) fn optional_format(self, id: &str, args: &[(&str, Value<'_>)]) -> Option<String> {
+        let resolved = self.optional_string(id)?;
+        Some(Formatter::new(resolved.language).format(&resolved.text, |name| {
+            args.iter()
+                .find_map(|(key, value)| (*key == name).then_some(*value))
+        }))
+    }
+
+    pub(crate) fn optional_string(self, id: &str) -> Option<cs_formats::strings::Resolved<'a>> {
+        let default = cs_profile::engine::fonts::default_language(self.profile).to_ascii_lowercase();
+        self.catalog
+            .get(&self.language.to_ascii_lowercase(), id)
+            .or_else(|| self.catalog.get(&default, id))
+    }
+
+    pub fn optional(self, id: HudString) -> Option<String> {
+        Some(
+            id.resolve(self.profile, self.catalog, self.language)?
+                .text
+                .to_string(),
+        )
+    }
+
+    pub(crate) fn positional(self, id: &StringId, args: &[String]) -> String {
+        let resolved = self.catalog.resolve(self.language, id.as_str());
+        let mut names = BTreeMap::new();
+        let mut next = args.iter();
+        Formatter::new(resolved.language).format(&resolved.text, |name| {
+            names
+                .entry(name.to_owned())
+                .or_insert_with(|| next.next())
+                .map(|value| Value::Text(self.catalog.argument(self.language, value)))
+        })
+    }
+
+    /// HUD-131 (Q-1019): a notice with both a template and literal text fills the template's `{text}` from the
+    /// literal (which is never parsed); a template without `{text}` is followed by the literal on its own line.
+    /// The other placeholders take the positional arguments in order, as `positional` does.
+    pub(crate) fn with_literal(self, id: &StringId, args: &[String], literal: &str) -> String {
+        let resolved = self.catalog.resolve(self.language, id.as_str());
+        let mut names = BTreeMap::new();
+        let mut next = args.iter();
+        let mut used = false;
+        let text = Formatter::new(resolved.language).format(&resolved.text, |name| {
+            if name == "text" {
+                used = true;
+                return Some(Value::Text(literal));
+            }
+            names
+                .entry(name.to_owned())
+                .or_insert_with(|| next.next())
+                .map(|value| Value::Text(self.catalog.argument(self.language, value)))
+        });
+        if used { text } else { format!("{text}\n{literal}") }
+    }
+
+    fn hud(self, id: HudString, args: &[(&str, Value<'_>)]) -> String {
+        self.format(id.id(), args)
+    }
+}
+
+fn npc_template_name(npcs: Option<&Table>, template: u32) -> Option<&str> {
+    match npcs?.get(template)?.get("name")? {
+        Column::Text(id) => Some(id),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Alert {
+    Attacked,
+    Death,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Preferences {
+    pub names: bool,
+}
+
+#[derive(Debug)]
+pub(crate) enum Confirmation {
+    Window(String),
+    Action(hud::Action, Option<hud::ActionArgument>),
+}
+
+#[derive(Debug)]
+pub struct Hud {
+    pub(crate) windows: Windows,
+    pub(crate) item_windows: crate::items::Windows,
+    pub(crate) item_info: crate::items::status::ItemInfo,
+    pub(crate) items: crate::items::ItemUi,
+    pub(crate) buffs: crate::skills::buffs::Buffs,
+    pub(crate) skill_window: crate::skills::window::SkillWindow,
+    pub(crate) class_window: crate::skills::class_window::ClassWindow,
+    pub(crate) chat: chat::Chat,
+    command_list: chat::command_list::CommandList,
+    task: TaskBar,
+    placement: hp_bar::Placement,
+    settings: HudSettings,
+    target: target::TargetBar,
+    hp: Vital,
+    mp: Vital,
+    experience: Experience,
+    mp_set: Option<MpSet>,
+    bindings: EventTable,
+    pub(crate) random: Pcg32,
+    lines: VecDeque<Line>,
+    line_routes: VecDeque<LineRoute>,
+    system_route: ChatRoute,
+    plates: Plates,
+    balloons: Balloons,
+    combat: Combat,
+    notices: notices::Notices,
+    server_notice: server_notice::ServerNotice,
+    minimap: minimap::Minimap,
+    death: death::Death,
+    class: u16,
+    events: Vec<Event>,
+    alerts: Vec<(f64, Alert)>,
+    last_attacked: Option<f64>,
+    names: bool,
+    saved_names: Option<bool>,
+    pub(crate) zone: u16,
+    pub(crate) confirmation: Option<Confirmation>,
+}
+
+impl Hud {
+    pub(crate) fn command_list_key(&mut self, ui: &WindowManager, key: &cs_ui::input::KeyboardEvent) -> bool {
+        self.command_list.key(ui, &self.windows, key)
+    }
+
+    pub(crate) fn command_list_input(
+        &mut self,
+        ui: &mut WindowManager,
+        text: Text<'_>,
+        frame: &mut UiFrame,
+        player: Player,
+        player_target: bool,
+    ) -> Option<chat::command::Invocation> {
+        let line = self.command_list.update(
+            ui,
+            &self.windows,
+            text,
+            &self.settings,
+            frame,
+            (player, player_target),
+        )?;
+        self.chat.parse(text, &line, player)
+    }
+
+    pub(crate) fn new(profile: &Profile, initial: &CharState, zone: u16, seed: u64) -> Self {
+        let settings = HudSettings::from_profile(profile);
+        Self {
+            windows: Windows::default(),
+            item_windows: crate::items::Windows::default(),
+            item_info: crate::items::status::ItemInfo::new(profile),
+            items: crate::items::ItemUi::new(profile, initial),
+            buffs: Default::default(),
+            skill_window: crate::skills::window::SkillWindow::new(profile, initial.class, initial.level),
+            class_window: Default::default(),
+            chat: chat::Chat::new(profile),
+            command_list: Default::default(),
+            task: TaskBar::new(settings.taskbar_start_variant, hud::taskbar_buttons(profile)),
+            placement: hp_bar::Placement::default(),
+            plates: Plates::new(profile, &settings),
+            balloons: Balloons::new(profile, &settings),
+            combat: Combat::new(profile),
+            minimap: minimap::Minimap::new(profile, &settings, initial.class),
+            settings,
+            target: Default::default(),
+            hp: Vital::new(initial.hp, initial.hp_max),
+            mp: Vital::new(initial.mp, initial.mp_max),
+            experience: Experience::new(initial.experience, initial.experience_next),
+            mp_set: hud::vitals_mp_sets(profile)
+                .into_iter()
+                .find(|set| set.classes.contains(&initial.class)),
+            bindings: EventTable::from_profile(profile),
+            random: Pcg32::new(seed, 0),
+            lines: VecDeque::new(),
+            line_routes: VecDeque::new(),
+            system_route: hud::chat_channels(profile)
+                .into_iter()
+                .find(|channel| channel.name == "system")
+                .map_or(ChatRoute::Info, |channel| channel.route),
+            notices: notices::Notices::default(),
+            server_notice: Default::default(),
+            death: death::Death::default(),
+            class: initial.class,
+            events: Vec::new(),
+            alerts: Vec::new(),
+            last_attacked: None,
+            names: true,
+            saved_names: None,
+            zone,
+            confirmation: None,
+        }
+    }
+
+    pub fn lines(&self) -> &VecDeque<Line> {
+        &self.lines
+    }
+
+    /// Chat or information scrollback in arrival order, before applying the active tab and view.
+    pub fn chat_lines(&self, information: bool) -> impl Iterator<Item = &Line> {
+        self.chat.lines(information)
+    }
+
+    /// Layout assets or registry roles and controls that did not bind (LAY-060).
+    pub fn missing_bindings(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.windows.missing().chain(self.item_windows.missing())
+    }
+
+    /// Finds an M10 control in the currently bound layout.
+    pub fn m10_control(&self, window: &str, canonical: &str) -> Option<cs_ui::NodeId> {
+        self.windows.m10_control(window, canonical)
+    }
+
+    pub(crate) fn set_social_plate_marks(
+        &mut self,
+        friends: std::collections::BTreeSet<String>,
+        blocked: std::collections::BTreeSet<String>,
+    ) {
+        self.plates.friends = friends;
+        self.plates.blocked = blocked;
+    }
+
+    pub(crate) fn m11_window(&self, name: &str) -> Option<WindowId> {
+        self.windows.m11_window(name)
+    }
+
+    /// The control resolved under a canonical M11 layout path (CSC-001).
+    pub fn m11_control(&self, window: &str, path: &str) -> Option<cs_ui::NodeId> {
+        self.windows.m11_control(window, path)
+    }
+
+    /// The control resolved under a canonical M12 layout path (WKC-001).
+    pub(crate) fn m12_window(&self, name: &str) -> Option<cs_ui::windows::WindowId> {
+        self.windows.m12_window(name)
+    }
+
+    /// Resolves a canonical control in an M13 registry layout.
+    pub fn m13_control(&self, window: &str, path: &str) -> Option<cs_ui::NodeId> {
+        self.windows.m13_control(window, path)
+    }
+
+    pub fn m12_control(&self, window: &str, path: &str) -> Option<cs_ui::NodeId> {
+        self.windows.m12_control(window, path)
+    }
+
+    /// Finds a canonical skill or class-change control in the active layout.
+    pub fn skill_control(
+        &self,
+        ui: &WindowManager,
+        window: cs_profile::engine::skills_ui::Window,
+        canonical: &str,
+    ) -> Option<cs_ui::NodeId> {
+        self.windows.skill_control(ui, window, canonical)
+    }
+
+    #[cfg(feature = "dev")]
+    pub(crate) fn smoke_task_control(
+        &self,
+        ui: &WindowManager,
+        profile: &Profile,
+        role: &str,
+    ) -> Option<[i32; 4]> {
+        let id = self.windows.id(hud::WindowRole::TaskBar)?;
+        self.task.visible_control(&ui.window(id)?.tree, profile, role)
+    }
+
+    /// Item-control bindings for the currently selected layout variants.
+    pub fn item_windows(&self) -> &crate::items::Windows {
+        &self.item_windows
+    }
+
+    pub fn item_core(&self) -> &crate::items::core::Core {
+        &self.items.core
+    }
+
+    pub fn names_visible(&self) -> bool {
+        self.names
+    }
+
+    pub(crate) fn sync_character(&self, character: &mut CharacterState) {
+        character.summary.class = self.class;
+        character.hp = self.hp.current;
+        character.hp_max = self.hp.max;
+        character.mp = self.mp.current;
+        character.mp_max = self.mp.max;
+        character.experience = self.experience.value;
+        character.experience_next = self.experience.next;
+    }
+
+    pub(crate) fn take_events(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.events)
+    }
+
+    pub(crate) fn take_gameplay_effects(&mut self) -> Vec<EffectRequest> {
+        let mut requests = Vec::new();
+        self.events.retain(|event| {
+            if let Event::Effect(request) = event
+                && !matches!(request.motion, Motion::Float { .. })
+            {
+                requests.push(request.clone());
+                return false;
+            }
+            true
+        });
+        requests
+    }
+
+    pub(crate) fn take_effects(&mut self) -> (Vec<EffectRequest>, BTreeSet<EntityId>) {
+        let mut effects = Vec::new();
+        self.events.retain(|event| {
+            if let Event::Effect(request) = event {
+                effects.push(request.clone());
+                false
+            } else {
+                true
+            }
+        });
+        (effects, self.combat.take_stopped())
+    }
+
+    pub(crate) fn enter(
+        &mut self,
+        ui: &mut WindowManager,
+        text: Text<'_>,
+        tables: &BTreeMap<String, Table>,
+        name: &str,
+        nation: u8,
+        level: u16,
+    ) -> Vec<WindowId> {
+        self.confirmation = None;
+        let ids = self.windows.create(ui, text.profile, u32::from(nation));
+        self.windows.diagnose(ui, text.profile, tables, self.class);
+        let show_map = self.placement.minimap_shown && self.has_map(tables.get("zones"));
+        if let Some(id) = self
+            .windows
+            .id(WindowRole::Minimap)
+            .filter(|_| self.windows.has_layout(ui, WindowRole::Minimap) && show_map)
+        {
+            ui.show_without_opening(id, true);
+        }
+        self.placement.reset_layout();
+        self.buffs.layer_targets.clear();
+        self.init_mail_icons(ui, text);
+        self.place(ui, text);
+        self.render_vitals(ui, text, [Some(Update::Immediate); 2]);
+        self.render_experience(ui, text, Update::Immediate);
+        self.render_identity(ui, text, name, level);
+        self.chat.bind(ui, &self.windows, text);
+        ids
+    }
+
+    pub(crate) fn resize(
+        &mut self,
+        ui: &mut WindowManager,
+        text: Text<'_>,
+        roots: [Option<cs_ui::NodeId>; 4],
+        tables: &BTreeMap<String, Table>,
+        name: &str,
+        level: u16,
+    ) {
+        self.placement.reset_layout();
+        self.buffs.layer_targets.clear();
+        self.place(ui, text);
+        let [hp, task, ..] = self.roots(ui);
+        if hp != roots[0] {
+            self.init_mail_icons(ui, text);
+            self.render_identity(ui, text, name, level);
+            self.render_vitals(ui, text, [Some(Update::Immediate); 2]);
+        }
+        if task != roots[1] {
+            self.render_experience(ui, text, Update::Immediate);
+        }
+        self.windows.diagnose(ui, text.profile, tables, self.class);
+        self.chat.bind(ui, &self.windows, text);
+    }
+
+    pub(crate) fn roots(&self, ui: &WindowManager) -> [Option<cs_ui::NodeId>; 4] {
+        [
+            WindowRole::HpBar,
+            WindowRole::TaskBar,
+            WindowRole::Chat,
+            WindowRole::InfoBox,
+        ]
+        .map(|role| self.windows.tree(ui, role).and_then(cs_ui::tree::UiTree::root))
+    }
+
+    fn init_mail_icons(&self, ui: &mut WindowManager, text: Text<'_>) {
+        let role = WindowRole::HpBar;
+        if let Some(tree) = self.windows.tree_mut(ui, role) {
+            let lookup = windows::Lookup::new(text.profile, role, tree, None);
+            for name in ["img_mail_normal", "img_mail_on"] {
+                if let Some(icon) = lookup.find(tree, name) {
+                    tree.set_hidden(icon, true);
+                }
+            }
+        }
+    }
+
+    fn place(&mut self, ui: &mut WindowManager, text: Text<'_>) {
+        self.task
+            .stretch(ui, &self.windows, text, self.settings.taskbar_exp_overlap);
+        if let (Some(hotkeys), Some(task_bar)) = (
+            self.windows.id(WindowRole::Hotkeys),
+            self.windows.id(WindowRole::TaskBar),
+        ) {
+            ui.follow_anchor(hotkeys, task_bar);
+        }
+        self.place_windows(ui, text);
+    }
+
+    pub(crate) fn place_windows(&mut self, ui: &mut WindowManager, text: Text<'_>) {
+        self.placement.update(ui, &self.windows, text, &self.settings);
+        self.windows
+            .place_notice_and_target(ui, hp_bar::scaled(ui, self.settings.top_notice_gap));
+    }
+
+    pub(crate) fn observe_minimap_party(&mut self, own: Option<u64>, message: &ServerMessage) {
+        self.minimap.observe_party(own, message);
+    }
+
+    pub(crate) fn skill_hit_feedback(
+        &mut self,
+        ui: &mut WindowManager,
+        text: Text<'_>,
+        entities: &EntityStore,
+        npcs: Option<&Table>,
+        entries: &[crate::session::messages::SkillHit],
+        now: f64,
+    ) {
+        self.chat.set_time(now);
+        for hit in entries {
+            let name = entities
+                .get(hit.target)
+                .map(|entity| text.entity_name(entity, npcs));
+            let name = ("name", Value::Text(name.as_deref().unwrap_or_default()));
+            let line = if hit.result == crate::session::messages::SkillHitResult::Miss {
+                Some(Line {
+                    text: text.hud(HudString::Missed, &[name]),
+                    colour: u32::MAX,
+                })
+            } else if hit.hp < 0 && self.settings.combat_damage_lines == hud::DamageLines::AttackResult {
+                Some(Line {
+                    text: text.hud(
+                        HudString::TargetDamaged,
+                        &[name, ("amount", Value::UInt(hit.hp.unsigned_abs().into()))],
+                    ),
+                    colour: self.settings.target_damaged_colour,
+                })
+            } else {
+                None
+            };
+            if let Some(line) = line {
+                self.information(ui, text, line);
+            }
+        }
+    }
+
+    pub(crate) fn observe(
+        &mut self,
+        ui: &mut WindowManager,
+        frame: WorldTextContext<'_>,
+        message: &ServerMessage,
+        previous_level: Option<u16>,
+        tables: &BTreeMap<String, Table>,
+    ) {
+        let WorldTextContext {
+            text, now, entities, ..
+        } = frame;
+        self.chat.set_time(now);
+        let npcs = tables.get(NPC_TEMPLATES);
+        self.target_message(ui, text, message, entities, npcs);
+        let combat = CombatFrame {
+            entities,
+            npcs,
+            text,
+            settings: &self.settings,
+            previous_hp: self.hp.current,
+            now,
+        };
+        if let Some(line) = self.combat.observe(combat, message, &mut self.events) {
+            self.information(ui, text, line);
+        }
+        let frame = WorldTextContext {
+            zone: self.zone,
+            ..frame
+        };
+        if let Some((route, line, balloon)) = self.chat.observe(
+            ui,
+            &self.windows,
+            frame,
+            message,
+            tables,
+            &self.plates,
+            &mut self.random,
+        ) {
+            if let Some(id) = balloon {
+                self.balloons.receive(frame, id, &line);
+            }
+            self.record_chat_line(ui, route, line);
+        }
+        match message {
+            ServerMessage::NoticeLines { lines } => self.server_notice(ui, text, lines),
+            ServerMessage::SelfStats {
+                hp,
+                hp_max,
+                mp,
+                mp_max,
+                experience,
+                hp_source,
+                ..
+            } => {
+                self.stats(
+                    ui,
+                    text,
+                    [Vital::new(*hp, *hp_max), Vital::new(*mp, *mp_max)],
+                    hp_source
+                        .and_then(|id| entities.get(id))
+                        .filter(|source| source.kind == Kind::Player)
+                        .map(|source| source.name.as_str()),
+                );
+                let (changed, line) = self
+                    .experience
+                    .update(*experience, text, self.settings.exp_colour);
+                if let Some(line) = line {
+                    self.information(ui, text, line);
+                }
+                if changed {
+                    self.render_experience(
+                        ui,
+                        text,
+                        Update::Smooth {
+                            delay: self.settings.exp_delay,
+                            rate: self.settings.exp_rate,
+                        },
+                    );
+                }
+            }
+            ServerMessage::LevelChange { id, own, .. } => {
+                let (Some(player), Some(previous)) = (entities.get(*id), previous_level) else {
+                    return;
+                };
+                if player.level == previous {
+                    return;
+                }
+                let up = player.level > previous;
+                if Some(*id) == entities.own() {
+                    if let Some(line) = self
+                        .experience
+                        .level_change(up, *own, text, self.settings.exp_colour)
+                    {
+                        self.information(ui, text, line);
+                    }
+                    self.render_identity(ui, text, &player.name, player.level);
+                    self.render_experience(ui, text, Update::Immediate);
+                    self.events.push(Event::RefreshStatusAndSkills);
+                    if up {
+                        self.events.push(Event::HelperLevelUp);
+                        self.task.blink(hud::level_up_blink(text.profile));
+                        self.nation_effect("level_up", *id, player.nation);
+                    }
+                } else if up && player.kind == Kind::Player {
+                    self.nation_effect("level_up", *id, player.nation);
+                }
+            }
+            ServerMessage::ClassChanged { id, class } => {
+                if Some(*id) == entities.own() && self.class != *class {
+                    self.class = *class;
+                    self.windows
+                        .diagnose_skills(ui, text.profile, tables.get("skill_trees"), *class);
+                }
+                if let Some(request) = entities
+                    .get(*id)
+                    .and_then(|character| crate::skills::class_window::effect(text.profile, character))
+                {
+                    self.events.push(Event::Effect(request));
+                }
+            }
+            ServerMessage::ExperienceBonus { id, times } => {
+                if Some(*id) == entities.own() {
+                    self.information(
+                        ui,
+                        text,
+                        Line {
+                            text: text.hud(HudString::ExpBonus, &[("times", Value::UInt((*times).into()))]),
+                            colour: self.settings.exp_colour,
+                        },
+                    );
+                }
+                if entities.get(*id).is_some_and(|entity| entity.kind.is_character())
+                    && let Some(row) = hud::exp_bonus_effects(text.profile)
+                        .into_iter()
+                        .find(|row| row.times == *times)
+                {
+                    let entity = EntityJoint {
+                        entity: *id,
+                        joint: -1,
+                    };
+                    self.events.push(Event::Effect(EffectRequest {
+                        effect_id: row.effect,
+                        source: Some(entity),
+                        destination: Destination::Entity(entity),
+                        motion: Motion::Unspecified,
+                        tag: None,
+                    }));
+                }
+            }
+            // ISV-083 (Q-1615): the effect plays on the NPC (FXR-090, joint −1) only while it is in
+            // view; an unknown or vanished NPC, or one seen while the zone is still loading
+            // (entering or zone_loading), plays nothing.
+            ServerMessage::ServiceEffect { npc, effect } => {
+                if !entities.loading() && entities.get(*npc).is_some_and(subject_visible) {
+                    let entity = EntityJoint {
+                        entity: *npc,
+                        joint: -1,
+                    };
+                    self.events.push(Event::Effect(EffectRequest {
+                        effect_id: *effect,
+                        source: Some(entity),
+                        destination: Destination::Entity(entity),
+                        motion: Motion::Unspecified,
+                        tag: None,
+                    }));
+                }
+            }
+            ServerMessage::MoneyBonus { id, times } => {
+                use crate::m10::town::row_int;
+                if Some(*id) == entities.own() {
+                    let line = text.hud(
+                        HudString::MoneyBonus,
+                        &[("times", Value::UInt(u64::from(*times)))],
+                    );
+                    self.information(
+                        ui,
+                        text,
+                        Line {
+                            text: line,
+                            colour: text
+                                .profile
+                                .int("hlp.money_bonus.colour")
+                                .and_then(|colour| u32::try_from(colour).ok())
+                                .unwrap_or(u32::MAX),
+                        },
+                    );
+                }
+                if entities.get(*id).is_some_and(|entity| entity.kind.is_character())
+                    && let Some(effect_id) = text
+                        .profile
+                        .list("hlp.money_bonus.effects")
+                        .unwrap_or_default()
+                        .iter()
+                        .find(|row| row_int(row, "times") == Some(i64::from(*times)))
+                        .and_then(|row| row_int(row, "effect"))
+                {
+                    let entity = EntityJoint {
+                        entity: *id,
+                        joint: -1,
+                    };
+                    self.events.push(Event::Effect(EffectRequest {
+                        effect_id: effect_id as u32,
+                        source: Some(entity),
+                        destination: Destination::Entity(entity),
+                        motion: Motion::Unspecified,
+                        tag: None,
+                    }));
+                }
+            }
+            ServerMessage::Respawn { zone, hp, mp, .. } => {
+                if *zone != self.zone {
+                    self.zone_change(ui, text, *zone, now, tables);
+                }
+                self.respawned(ui, entities.own_entity());
+                self.hp.current = *hp;
+                self.mp.current = *mp;
+                self.render_vitals(ui, text, [Some(self.vital_update()); 2]);
+            }
+            ServerMessage::ZoneChange { zone, .. } => self.zone_change(ui, text, *zone, now, tables),
+            ServerMessage::AttackResult {
+                attacker,
+                target,
+                target_hp_pct,
+                kind,
+                ..
+            } if Some(*target) == entities.own() => {
+                self.death.last_killing_striker = (*target_hp_pct == 0
+                    && matches!(kind, None | Some(crate::session::messages::AttackKind::Strike)))
+                .then_some(*attacker);
+                self.alerts.push((now, Alert::Attacked));
+            }
+            ServerMessage::Death { id, killer } if Some(*id) == entities.own() => {
+                self.died(ui, text, killer.and_then(|id| entities.get(id)), npcs, now);
+                self.hp.current = 0;
+                self.render_vitals(ui, text, [Some(self.vital_update()), None]);
+            }
+            _ => {}
+        }
+    }
+
+    fn zone_change(
+        &mut self,
+        ui: &mut WindowManager,
+        text: Text<'_>,
+        zone: u16,
+        now: f64,
+        tables: &BTreeMap<String, Table>,
+    ) {
+        self.clear_world_text();
+        if zone != self.zone {
+            let keeps_world = tables
+                .get(cs_profile::engine::zone::ZONES)
+                .and_then(|zones| Some((zones.get(u32::from(self.zone))?, zones.get(u32::from(zone))?)))
+                .is_some_and(|(old, new)| {
+                    ["zone", "environment"].into_iter().all(|key| {
+                        old.get(key)
+                            .zip(new.get(key))
+                            .is_some_and(|(old, new)| old == new)
+                    })
+                });
+            self.zone = zone;
+            self.task.clear_pending();
+            self.chat.zone_change(ui, &self.windows, text, keeps_world);
+            self.events.retain(|event| !matches!(event, Event::Effect(_)));
+        }
+        self.minimap.reset(text.profile, &self.settings, self.class);
+        self.notices.schedule_arrival(zone, now, false);
+    }
+
+    fn clear_world_text(&mut self) {
+        self.plates.clear();
+        self.balloons.clear();
+        self.combat.clear();
+        self.events.retain(|event| {
+            !matches!(event, Event::Effect(request)
+            if matches!(request.motion, Motion::Float { .. }))
+        });
+    }
+
+    pub(crate) fn damage_numbers(&mut self, enabled: bool) {
+        self.combat.enabled(enabled, &mut self.events);
+    }
+
+    pub(crate) fn logout_cancelled(&mut self, ui: &mut WindowManager, text: Text<'_>) {
+        let line = Line {
+            text: text.hud(HudString::LogoutCancelled, &[]),
+            colour: 0xffff0000,
+        };
+        self.chat.post_line(ChatRoute::Chat, line.clone());
+        self.append_line(ui, LineRoute::Chat, line);
+    }
+
+    pub(crate) fn advance_world_labels(
+        &mut self,
+        entities: &EntityStore,
+        tables: &BTreeMap<String, Table>,
+        now: f64,
+        party: &[u32],
+    ) {
+        self.plates.advance(entities, tables, party);
+        self.combat.advance(&self.settings, entities, now);
+    }
+
+    pub(crate) fn own_plate_name(
+        &self,
+        marks: PlateMarks<'_>,
+        tables: &BTreeMap<String, Table>,
+        text: Text<'_>,
+        zone: u16,
+        gm_level: u8,
+    ) -> Option<cs_render::hud::world_text::Line> {
+        let own = marks.entities.own_entity()?;
+        if !plates::eligible(own, self.settings.plate_dead_players) {
+            return None;
+        }
+        let frame = plates::NameFrame {
+            marks,
+            tables,
+            text,
+            zone,
+            gm_level,
+            gm_threshold: self.settings.gm_level,
+        };
+        self.plates.name_line(frame, own, own)
+    }
+
+    pub(crate) fn world_labels(
+        &self,
+        ui: &WindowManager,
+        context: WorldTextContext<'_>,
+        tables: &BTreeMap<String, Table>,
+        view: View,
+        party: plates::PartyPlate<'_>,
+        pose: &mut dyn FnMut(&Entity) -> Option<PlatePose>,
+    ) -> (Vec<Label>, Vec<Label>) {
+        let frame = PlateFrame {
+            marks: PlateMarks {
+                entities: context.entities,
+                hostility: context.hostility,
+                event_player: context.event_player,
+                party: party.members,
+            },
+            tables,
+            text: context.text,
+            settings: &self.settings,
+            view,
+            zone: self.zone,
+            gm_level: context.gm_level,
+            names: self.names,
+            trade_partner: self.items.trade.active_partner(&self.items.core),
+            minimap: self.windows.visible(ui, WindowRole::Minimap),
+            merchants: &self.items.merchants,
+            now: context.now,
+            recruit_sign: party.recruit_sign,
+            symbol: context.symbol,
+            pose,
+        };
+        (
+            self.plates.labels(frame, &self.balloons),
+            self.combat
+                .labels(&self.settings, context.entities, context.now)
+                .collect(),
+        )
+    }
+
+    pub(crate) fn npc_spawned(
+        &mut self,
+        ui: &mut WindowManager,
+        context: WorldTextContext<'_>,
+        tables: &BTreeMap<String, Table>,
+        id: EntityId,
+    ) {
+        if let Some((route, line)) = self.balloons.shout(context, tables, &mut self.chat, id) {
+            self.record_chat_line(ui, route, line);
+        }
+    }
+
+    pub(crate) fn update_shouts(
+        &mut self,
+        ui: &mut WindowManager,
+        context: WorldTextContext<'_>,
+        tables: &BTreeMap<String, Table>,
+    ) {
+        self.chat.set_time(context.now);
+        for (route, line) in self.balloons.advance(context, tables, &mut self.chat) {
+            self.record_chat_line(ui, route, line);
+        }
+    }
+
+    pub(crate) fn quest_marker_effect(
+        &mut self,
+        event: &str,
+        id: u32,
+        nation: usize,
+    ) -> Option<EffectRequest> {
+        self.bindings.request(
+            event,
+            Destination::Entity(EntityJoint {
+                entity: id,
+                joint: -1,
+            }),
+            Some(nation),
+            &mut self.random,
+        )
+    }
+
+    pub(crate) fn nation_effect(&mut self, event: &str, id: EntityId, nation: u8) {
+        let index = usize::from(nation.saturating_sub(1));
+        let endpoint = Destination::Entity(EntityJoint {
+            entity: id,
+            joint: -1,
+        });
+        let request = self
+            .bindings
+            .request(event, endpoint, Some(index), &mut self.random);
+        if let Some(request) =
+            request.or_else(|| self.bindings.request(event, endpoint, Some(0), &mut self.random))
+        {
+            self.events.push(Event::Effect(request));
+        }
+    }
+
+    fn vital_update(&self) -> Update {
+        Update::Smooth {
+            delay: self.settings.vitals_delay,
+            rate: self.settings.vitals_rate,
+        }
+    }
+
+    fn stats(&mut self, ui: &mut WindowManager, text: Text<'_>, [hp, mp]: [Vital; 2], source: Option<&str>) {
+        let lines = [
+            hp.line(
+                self.hp,
+                VitalLine {
+                    hp: true,
+                    source,
+                    mp_set: None,
+                    settings: &self.settings,
+                    text,
+                },
+            ),
+            mp.line(
+                self.mp,
+                VitalLine {
+                    hp: false,
+                    source: None,
+                    mp_set: self.mp_set.as_ref(),
+                    settings: &self.settings,
+                    text,
+                },
+            ),
+        ];
+        let update = self.vital_update();
+        let changes = [
+            (self.hp != hp).then_some(update),
+            (self.mp != mp).then_some(update),
+        ];
+        self.hp = hp;
+        self.mp = mp;
+        self.render_vitals(ui, text, changes);
+        for line in lines.into_iter().flatten() {
+            self.information(ui, text, line);
+        }
+    }
+
+    /// Current client countdown for a timed local status instance.
+    pub fn status_remaining(&self, instance: u32, now: f64) -> Option<f32> {
+        self.buffs.remaining(instance, now)
+    }
+
+    /// Screen rectangles (left, top, right, bottom) of the visible HP and MP gauges and their numbers.
+    #[cfg(feature = "dev")]
+    pub(crate) fn vital_rects(&self, ui: &WindowManager, profile: &Profile) -> Vec<[i32; 4]> {
+        if !self.windows.visible(ui, WindowRole::HpBar) {
+            return Vec::new();
+        }
+        let Some(tree) = self.windows.tree(ui, WindowRole::HpBar) else {
+            return Vec::new();
+        };
+        let lookup = Lookup::new(profile, WindowRole::HpBar, tree, None);
+        ["Progress_HP", "Text_HP", "Progress_MSP", "Text_MSP"]
+            .into_iter()
+            .filter_map(|control| tree.node(lookup.find(tree, control)?))
+            .map(|node| node.rect)
+            .collect()
+    }
+
+    /// Harmful status layers for the local player's vitals and party row.
+    pub fn status_layers(&self) -> &[u8] {
+        &self.buffs.layers
+    }
+
+    pub(crate) fn refresh_buff_layers(&mut self, ui: &mut WindowManager, profile: &Profile, now: f64) {
+        let Some(tree) = self.windows.tree_mut(ui, WindowRole::HpBar) else {
+            return;
+        };
+        let lookup = Lookup::new(profile, WindowRole::HpBar, tree, None);
+        let value = bars::ratio(self.hp.current.into(), self.hp.max.into(), 100);
+        let layers = hud::vitals_layers(profile);
+        let nodes: Vec<_> = layers
+            .iter()
+            .map(|layer| lookup.find(tree, &layer.control))
+            .map(|id| {
+                id.filter(|&id| {
+                    tree.node(id).is_some_and(|node| {
+                        matches!(node.control, cs_ui::controls::ControlState::Progress(_))
+                    })
+                })
+            })
+            .collect();
+        let active: Vec<_> = layers
+            .iter()
+            .zip(&nodes)
+            .filter_map(|(layer, node)| node.filter(|_| self.buffs.layers.contains(&layer.layer)))
+            .collect();
+        let current = (!active.is_empty())
+            .then(|| active.get(now as usize % active.len()).copied())
+            .flatten();
+        if let Some(base) = lookup.find(tree, "Progress_HP") {
+            tree.set_hidden(base, current.is_some());
+        }
+        self.buffs.layer_targets.resize(layers.len(), None);
+        for ((layer, node), target) in layers.iter().zip(nodes).zip(&mut self.buffs.layer_targets) {
+            let Some(node) = node else { continue };
+            tree.set_hidden(node, Some(node) != current);
+            if *target != Some(value) {
+                let update = if target.is_none() {
+                    Update::Immediate
+                } else {
+                    Update::Smooth {
+                        delay: layer.delay,
+                        rate: layer.rate,
+                    }
+                };
+                bars::update(tree, Some(node), 100, value, update);
+                *target = Some(value);
+            }
+        }
+    }
+
+    pub(crate) fn refresh_vitals(&self, ui: &mut WindowManager, text: Text<'_>) {
+        self.render_vitals(ui, text, [Some(Update::Immediate); 2]);
+    }
+
+    fn render_vitals(&self, ui: &mut WindowManager, text: Text<'_>, [hp, mp]: [Option<Update>; 2]) {
+        let Some(tree) = self.windows.tree_mut(ui, WindowRole::HpBar) else {
+            return;
+        };
+        let lookup = Lookup::new(text.profile, WindowRole::HpBar, tree, None);
+        if let Some(update) = hp {
+            self.hp.render(tree, &lookup, true, update, text);
+        }
+        if let Some(update) = mp {
+            self.mp.render(tree, &lookup, false, update, text);
+        }
+    }
+
+    fn render_experience(&self, ui: &mut WindowManager, text: Text<'_>, update: Update) {
+        if let Some(tree) = self.windows.tree_mut(ui, WindowRole::TaskBar) {
+            self.task.experience(tree, text, self.experience, update);
+        }
+    }
+
+    pub(crate) fn render_identity(&self, ui: &mut WindowManager, text: Text<'_>, name: &str, level: u16) {
+        if let Some(tree) = self.windows.tree_mut(ui, WindowRole::HpBar) {
+            let lookup = Lookup::new(text.profile, WindowRole::HpBar, tree, None);
+            set_text(tree, lookup.find(tree, "text_id"), name.to_owned());
+            set_text(tree, lookup.find(tree, "text_level"), level.to_string());
+        }
+    }
+
+    pub(crate) fn coordinates(&self, position: [f32; 3]) -> [Value<'static>; 2] {
+        hp_bar::coordinates(position, self.settings.coords_z_sign).map(Value::Int)
+    }
+
+    pub(crate) fn location(
+        &self,
+        ui: &mut WindowManager,
+        text: Text<'_>,
+        zones: Option<&Table>,
+        position: [f32; 3],
+    ) {
+        let row = minimap::zone_row(zones, self.zone);
+        self.minimap_location(ui, text, row.and_then(minimap::minimap_label), position);
+        let Some(tree) = self.windows.tree_mut(ui, WindowRole::HpBar) else {
+            return;
+        };
+        let lookup = Lookup::new(text.profile, WindowRole::HpBar, tree, None);
+        let [x, z] = self.coordinates(position);
+        set_text(
+            tree,
+            lookup.find(tree, "text_position"),
+            text.hud(HudString::Coordinates, &[("x", x), ("z", z)]),
+        );
+        set_text(
+            tree,
+            lookup.find(tree, "text_zoneid"),
+            row.and_then(minimap::zone_label)
+                .map_or_else(String::new, |label| text.format(label, &[])),
+        );
+    }
+
+    pub(crate) fn social_channel_line(&mut self, ui: &WindowManager, channel: &str, line: Line) {
+        if let Some(route) = self.chat.social_line(channel, line.clone()) {
+            self.record_chat_line(ui, route, line);
+        }
+    }
+
+    pub(crate) fn observe_social_marks(&mut self, message: &ServerMessage) {
+        self.plates.observe_social(message);
+    }
+
+    pub(crate) fn social_plate_mark(&self, entity: &Entity, own: &Entity, name: &str) -> bool {
+        self.plates.social_mark(entity, own, name)
+    }
+
+    pub(crate) fn plate_colour_mark(
+        &self,
+        scene: PlateMarks<'_>,
+        entity: &Entity,
+        own: &Entity,
+        name: &str,
+    ) -> bool {
+        self.plates.colour_mark(scene, entity, own, name)
+    }
+
+    pub(crate) fn war_chat(&mut self, ui: &WindowManager, line: Line) {
+        self.record_chat_line(ui, ChatRoute::Chat, line.clone());
+        self.chat.post_line(ChatRoute::Chat, line);
+    }
+
+    pub(crate) fn information(&mut self, ui: &mut WindowManager, _text: Text<'_>, line: Line) {
+        self.chat
+            .information(self.windows.has_layout(ui, WindowRole::InfoBox), line.clone());
+        self.append_line(ui, LineRoute::System, line);
+    }
+
+    pub(crate) fn fallback_social_whisper(
+        &mut self,
+        ui: &mut WindowManager,
+        text: Text<'_>,
+        delivery: chat::WhisperDelivery,
+    ) {
+        if delivery.failure {
+            self.information(ui, text, delivery.line);
+        } else {
+            self.record_chat_line(ui, ChatRoute::Chat, delivery.line.clone());
+            self.chat.fallback_whisper(delivery);
+        }
+    }
+
+    fn record_chat_line(&mut self, ui: &WindowManager, route: ChatRoute, line: Line) {
+        let route = match route {
+            ChatRoute::Chat | ChatRoute::Whisper => LineRoute::Chat,
+            ChatRoute::Info => LineRoute::Info,
+            _ => return,
+        };
+        self.append_line(ui, route, line);
+    }
+
+    fn line_window(&self, ui: &WindowManager, route: LineRoute) -> Option<WindowRole> {
+        let route = match route {
+            LineRoute::System if self.system_route == ChatRoute::Info => LineRoute::InfoWithChatFallback,
+            LineRoute::System if self.system_route == ChatRoute::Chat => LineRoute::Chat,
+            route => route,
+        };
+        match route {
+            LineRoute::Chat => Some(WindowRole::Chat),
+            LineRoute::Info => Some(WindowRole::InfoBox),
+            LineRoute::InfoWithChatFallback if self.windows.has_layout(ui, WindowRole::InfoBox) => {
+                Some(WindowRole::InfoBox)
+            }
+            LineRoute::InfoWithChatFallback => Some(WindowRole::Chat),
+            LineRoute::System => None,
+        }
+    }
+
+    fn append_line(&mut self, ui: &WindowManager, route: LineRoute, line: Line) {
+        if line.text.is_empty() || self.settings.chat_scrollback == 0 {
+            return;
+        }
+        let window = self.line_window(ui, route);
+        let matching = |route| self.line_window(ui, route) == window;
+        let count = self
+            .line_routes
+            .iter()
+            .copied()
+            .filter(|&route| matching(route))
+            .count();
+        if count >= self.settings.chat_scrollback as usize
+            && let Some(index) = self.line_routes.iter().copied().position(matching)
+        {
+            self.line_routes.remove(index);
+            self.lines.remove(index);
+        }
+        self.line_routes.push_back(route);
+        self.lines.push_back(line);
+    }
+
+    pub(crate) fn alerts(
+        &mut self,
+        platform: &mut dyn UiPlatform,
+        frame: &mut UiFrame,
+        enabled: bool,
+        profile: &Profile,
+        sounds: Option<&Table>,
+    ) {
+        let ids = hud::alerts_sounds(profile);
+        for (now, alert) in std::mem::take(&mut self.alerts) {
+            if !enabled || platform.window_focused() {
+                continue;
+            }
+            let sound = match alert {
+                Alert::Death => ids.death,
+                Alert::Attacked
+                    if self.last_attacked.is_some_and(|then| {
+                        now - then + 0.000_001 < f64::from(self.settings.attacked_interval)
+                    }) =>
+                {
+                    continue;
+                }
+                Alert::Attacked => {
+                    self.last_attacked = Some(now);
+                    ids.attacked
+                }
+            };
+            platform.request_attention();
+            if sound != 0
+                && let Some(Column::Asset(asset)) = sounds
+                    .and_then(|table| table.get(sound))
+                    .and_then(|row| row.get("asset"))
+            {
+                frame.events.push(UiEvent::PlaySound { asset: asset.into() });
+            }
+        }
+    }
+
+    pub(crate) fn apply_preferences(&mut self, prefs: Preferences) {
+        if self.saved_names.replace(prefs.names) != Some(prefs.names) {
+            self.names = prefs.names;
+        }
+    }
+
+    pub(crate) fn before_input(&self, ui: &mut WindowManager, text: Text<'_>, player: Player) {
+        if let Some(tree) = self.windows.tree_mut(ui, WindowRole::TaskBar) {
+            self.task.visibility(tree, text, player);
+            self.task
+                .show_blink(tree, text, &hud::level_up_blink(text.profile));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "one frame of routed world UI input")]
+    pub(crate) fn after_input(
+        &mut self,
+        ui: &mut WindowManager,
+        text: Text<'_>,
+        frame: &UiFrame,
+        actions: &[String],
+        player: Player,
+        zones: Option<&Table>,
+        now: f64,
+    ) -> Vec<TaskbarButton> {
+        use WindowRole::{HpBar, Minimap, TaskBar, WorldMap};
+        let click = |role, canonical| {
+            self.windows.visible(ui, role)
+                && self.windows.tree(ui, role).is_some_and(|tree| {
+                    task_bar::clicked(
+                        tree,
+                        &Lookup::new(text.profile, role, tree, None),
+                        frame,
+                        canonical,
+                    )
+                })
+        };
+        let toggled = |action| actions.iter().any(|routed| routed == action);
+        let map_shown = self.windows.visible(ui, Minimap);
+        let minimize = click(Minimap, "btn_minimize");
+        let maximize = click(HpBar, "btn_maximize");
+        let world_map = click(Minimap, "btn_globalmap") || toggled("hud.world_map");
+        if minimize || maximize || toggled("hud.minimap") {
+            let show = !minimize && (maximize || !map_shown) && self.has_map(zones);
+            self.windows.show(ui, Minimap, show);
+        }
+        self.minimap_input(ui, text, frame, now);
+        if world_map {
+            self.windows
+                .show(ui, WorldMap, !self.windows.visible(ui, WorldMap));
+        }
+        if toggled("hud.names") {
+            self.names = !self.names;
+        }
+        if self.windows.visible(ui, TaskBar)
+            && let Some(tree) = self.windows.tree_mut(ui, TaskBar)
+        {
+            self.task.click(tree, text, frame, player, now);
+            self.task.visibility(tree, text, player);
+            self.task
+                .show_blink(tree, text, &hud::level_up_blink(text.profile));
+        }
+        self.task.ready(now)
+    }
+}
+
+/// Registry roles referenced by profile actions in addition to the HUD's fixed roles.
+pub(crate) fn window_destinations(profile: &Profile) -> Vec<String> {
+    use hud::{Action, ActionArgument};
+    let destination = |action, arg| match (action, arg) {
+        (Action::Window | Action::WindowOpen | Action::WindowKeep, Some(ActionArgument::Text(window))) => {
+            Some(window)
+        }
+        (Action::ConfirmWindow, Some(ActionArgument::ConfirmWindow(arg))) => Some(arg.window),
+        _ => None,
+    };
+    let mut windows: Vec<_> = hud::taskbar_buttons(profile)
+        .into_iter()
+        .filter_map(|row| destination(row.action, row.arg))
+        .chain(
+            hud::commands(profile)
+                .into_iter()
+                .filter_map(|row| destination(row.action, row.arg)),
+        )
+        .chain(
+            cs_profile::engine::merchant_profile::preview_store_action(profile)
+                .and_then(|row| destination(row.action, row.arg)),
+        )
+        .collect();
+    if let Some(bindings) = &profile.front_data().bindings {
+        windows.extend(
+            bindings
+                .iter()
+                .filter_map(|binding| binding.action.strip_prefix("window:").map(str::to_owned)),
+        );
+    }
+    windows
+}
+
+/// Colour of information lines: the `system` channel's (HUD-015, HUD-100), white without one.
+pub(crate) fn system_line_colour(profile: &Profile) -> u32 {
+    hud::chat_channels(profile)
+        .into_iter()
+        .find(|channel| channel.name == "system")
+        .map_or(0xffffffff, |channel| channel.colour)
+}
+
+/// Apply a HUD-004 effect to a runtime text control.
+pub(crate) fn set_text_effect(node: &mut cs_ui::tree::UiNode, effect: cs_profile::engine::hud::TextEffect) {
+    if let (cs_formats::layout::NodeKind::Text(spec), cs_ui::controls::ControlState::Text(state)) =
+        (&mut node.kind, &mut node.control)
+    {
+        spec.shadow = effect == cs_profile::engine::hud::TextEffect::Drop;
+        state.effect_offsets = Some(effect.offsets());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cs_formats::{
+        strings,
+        table::{NoResolver, compile_with_schema},
+    };
+    use cs_profile::engine::{engine_tables, profile_schema};
+
+    use super::*;
+
+    #[test]
+    fn hud_131_template_and_literal_fill_text_or_follow_on_their_own_line() {
+        let schemas = engine_tables().unwrap();
+        let profile = Profile::defaults(&profile_schema().unwrap(), &schemas);
+        let strings = strings::parse_source(
+            "en",
+            "notice",
+            b"'notice.order'='{nation} orders: {text}'\n'notice.plain'='Order from {nation}'",
+        )
+        .unwrap();
+        let mut catalog = Catalog::new("en").unwrap();
+        catalog
+            .insert("strings/en/notice.csstr", strings::write(&strings).unwrap())
+            .unwrap();
+        let text = Text {
+            profile: &profile,
+            catalog: &catalog,
+            language: "en",
+        };
+        let id = |value: &str| value.parse::<StringId>().unwrap();
+        let args = ["Eastmarch".to_owned()];
+        // The literal is inserted as is, never parsed: braces in it stay.
+        assert_eq!(
+            text.with_literal(&id("notice.order"), &args, "Hold {the} gate"),
+            "Eastmarch orders: Hold {the} gate"
+        );
+        assert_eq!(
+            text.with_literal(&id("notice.plain"), &args, "Hold the gate"),
+            "Order from Eastmarch\nHold the gate"
+        );
+    }
+
+    #[test]
+    fn str_012_at_arguments_resolve_before_formatting() {
+        let schemas = engine_tables().unwrap();
+        let profile = Profile::defaults(&profile_schema().unwrap(), &schemas);
+        let strings = strings::parse_source(
+            "en",
+            "notice",
+            b"'notice.appointed'='{war}: {nation} appoints {name}'\n'notice.war'='Field Exercise'\n\
+              'notice.east'='Eastmarch'\n'notice.order'='{nation} orders: {text}'",
+        )
+        .unwrap();
+        let mut catalog = Catalog::new("en").unwrap();
+        catalog
+            .insert("strings/en/notice.csstr", strings::write(&strings).unwrap())
+            .unwrap();
+        let text = Text {
+            profile: &profile,
+            catalog: &catalog,
+            language: "en",
+        };
+        let id = |value: &str| value.parse::<StringId>().unwrap();
+        // A marked war and nation resolve; a player's name escaped as `@@` shows one `@`.
+        let args = ["@notice.war", "@notice.east", "@@Flint"].map(str::to_owned);
+        assert_eq!(
+            text.positional(&id("notice.appointed"), &args),
+            "Field Exercise: Eastmarch appoints @Flint"
+        );
+        // An unknown string ID shows without its `@`; plain values stay as sent.
+        let args = ["@notice.absent", "West", "Reed"].map(str::to_owned);
+        assert_eq!(
+            text.positional(&id("notice.appointed"), &args),
+            "notice.absent: West appoints Reed"
+        );
+        assert_eq!(
+            text.with_literal(&id("notice.order"), &["@notice.east".to_owned()], "Hold"),
+            "Eastmarch orders: Hold"
+        );
+    }
+
+    // STR-010 with 32-messages `Args`: message arguments are text, and a profile string may type their slots.
+    #[test]
+    fn str_010_message_arguments_fill_typed_slots() {
+        let schemas = engine_tables().unwrap();
+        let profile = Profile::defaults(&profile_schema().unwrap(), &schemas);
+        let strings = strings::parse_source(
+            "en",
+            "notice",
+            b"'notice.left'='{count:int:grouped} left at {hh:int}:{mm:int}, {name}'",
+        )
+        .unwrap();
+        let mut catalog = Catalog::new("en").unwrap();
+        catalog
+            .insert("strings/en/notice.csstr", strings::write(&strings).unwrap())
+            .unwrap();
+        let text = Text {
+            profile: &profile,
+            catalog: &catalog,
+            language: "en",
+        };
+        let id = "notice.left".parse::<StringId>().unwrap();
+        let args = ["12000", "9", "05", "Reed"].map(str::to_owned);
+        assert_eq!(text.positional(&id, &args), "12,000 left at 9:05, Reed");
+        assert_eq!(
+            text.with_literal(&id, &args, "unused"),
+            "12,000 left at 9:05, Reed\nunused"
+        );
+    }
+
+    /// The guard for STR-010 slots: an absent number is `Blank`, which prints nothing in any slot, never empty
+    /// text, which a typed slot (`{n:int}`) cannot use and shows as its raw placeholder (STR-013).
+    #[test]
+    fn str_010_absent_format_arguments_are_blank_not_empty_text() {
+        fn scan(dir: &std::path::Path, found: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    scan(&path, found);
+                } else if path.extension().is_some_and(|extension| extension == "rs") {
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    for (line, text) in source.lines().enumerate() {
+                        let flagged = ["Value", "Format", "Arg", "Argument", "FormatValue"]
+                            .iter()
+                            .any(|name| text.contains(&format!("{name}::Text(\"\")")));
+                        if flagged && !text.contains("ActionArgument::Text") {
+                            found.push(format!("{}:{}", path.display(), line + 1));
+                        }
+                    }
+                }
+            }
+        }
+        let mut found = Vec::new();
+        scan(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut found,
+        );
+        assert!(
+            found.is_empty(),
+            "use Value::Blank for absent arguments: {found:?}"
+        );
+    }
+
+    #[test]
+    fn msg_009a_empty_names_take_the_template_name_and_others_stay_literal() {
+        let schemas = engine_tables().unwrap();
+        let profile = Profile::defaults(&profile_schema().unwrap(), &schemas);
+        let compiled = compile_with_schema(
+            schemas.get(NPC_TEMPLATES).unwrap(),
+            "tables/npc_templates.toml",
+            b"[[row]]\nid=1\nname='npc.test.guard'",
+            &NoResolver,
+            &Default::default(),
+        )
+        .unwrap();
+        let npcs = Table::from_bytes(&compiled.bytes).unwrap();
+        let strings = strings::parse_source(
+            "en",
+            "npc",
+            b"'npc.test.guard'='Practice Guard'\n'npc.test.guide'='Practice Guide'",
+        )
+        .unwrap();
+        let mut catalog = Catalog::new("en").unwrap();
+        catalog
+            .insert("strings/en/npc.csstr", strings::write(&strings).unwrap())
+            .unwrap();
+        let text = Text {
+            profile: &profile,
+            catalog: &catalog,
+            language: "en",
+        };
+        for (name, expected) in [
+            ("", "Practice Guard"),
+            ("Sprig", "Sprig"),
+            // The server never sends a string ID as a name; one that looks like it stays literal.
+            ("npc.test.guard", "npc.test.guard"),
+            ("npc.test.guide", "npc.test.guide"),
+        ] {
+            assert_eq!(text.template_named(name, 1, Some(&npcs)), expected);
+        }
+        assert_eq!(text.template_named("", 2, Some(&npcs)), "");
+        assert_eq!(text.template_named("", 1, None), "");
+    }
+}

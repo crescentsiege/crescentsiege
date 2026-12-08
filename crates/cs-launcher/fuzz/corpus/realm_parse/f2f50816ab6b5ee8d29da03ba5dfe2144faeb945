@@ -1,0 +1,6 @@
+id = "f-zzurealm"
+s = []
+login = { host = "lvalid", port = 1e5100 }
+tls_pins = [
+    "A/1=",
+]

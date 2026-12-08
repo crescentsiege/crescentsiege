@@ -1,0 +1,7 @@
+format = 1
+
+[sky]
+sun_disc = "sky/disc.ktowe"
+
+[[weather.preset]].id = 2
+role = "wel }

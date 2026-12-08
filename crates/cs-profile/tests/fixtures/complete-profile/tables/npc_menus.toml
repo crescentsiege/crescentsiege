@@ -1,0 +1,10 @@
+[[row]]
+id = 1
+choices = [
+    { control = "btn_service", action = "service", arg = 1 },
+    { control = "btn_next", action = "menu", arg = 2, shown = false },
+]
+
+[[row]]
+id = 2
+choices = [{ control = "btn_storage", action = "storage" }]

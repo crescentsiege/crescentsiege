@@ -1,0 +1,18 @@
+format = 1
+lange= 1
+
+[[realm]]
+id = "alxamplei2ztepha"
+labetry_s = 1
+
+[[realm]]
+id = "alpha"
+label = "Alpha"
+source = "https:t/alpha.csrealm"
+
+[[realm]]
+id = "ratlenguagesrealm"
+
+[[realm]]
+id = "bravo"
+label = "My''' Bravo"

@@ -1,0 +1,129 @@
+use cs_proto::{EntityId, Role, ServerMessage};
+use cs_storage::CharId;
+
+use super::{Command, Placement, Zone, ZoneError, ZoneHandle, entity::EntityRef, kills::KillCause, npc};
+
+pub(crate) struct Spawn {
+    pub(crate) template: u32,
+    pub(crate) position: [f32; 3],
+    pub(crate) heading: f32,
+    pub(crate) hold: bool,
+}
+
+pub(crate) enum CharacterAction {
+    Kill(Option<EntityId>),
+    Experience(i64),
+    Place(Placement),
+    Send(Box<ServerMessage>),
+}
+
+pub(crate) enum NpcAction {
+    Release,
+    Move { to: [f32; 3], speed: Option<f32> },
+    Turn(f32),
+    Emote(u16),
+    Attack(EntityId),
+}
+
+impl ZoneHandle {
+    pub(crate) async fn replay_spawn(&self, spawn: Spawn) -> Result<EntityId, ZoneError> {
+        self.request(|reply| Command::ReplaySpawn(spawn, reply)).await?
+    }
+
+    pub(crate) async fn replay_character(
+        &self,
+        character: CharId,
+        action: CharacterAction,
+    ) -> Result<(), ZoneError> {
+        self.request(|reply| Command::ReplayCharacter(character, action, reply))
+            .await?
+    }
+
+    pub(crate) async fn replay_npc(&self, entity: EntityId, action: NpcAction) -> Result<(), ZoneError> {
+        self.request(|reply| Command::ReplayNpc(entity, action, reply))
+            .await?
+    }
+}
+
+impl Zone {
+    pub(super) fn replay_entity_alive(&self, entity: EntityId) -> bool {
+        self.entity_ref(entity).is_some_and(|entity| {
+            entity.alive() && !matches!(entity, EntityRef::Player(player) if player.frozen)
+        })
+    }
+
+    pub(super) async fn replay_character(
+        &mut self,
+        character: CharId,
+        action: CharacterAction,
+    ) -> Result<(), ZoneError> {
+        let player = self.resident_in_zone(character).ok_or(ZoneError::Missing)?;
+        if !player.alive() {
+            return Err(ZoneError::ReplayEntity);
+        }
+        let entity = player.spawn.id;
+        match action {
+            CharacterAction::Kill(killer) => {
+                if killer.is_some_and(|id| !self.replay_entity_alive(id)) {
+                    return Err(ZoneError::ReplayEntity);
+                }
+                npc::death::kill(entity, killer, KillCause::Other, self).await;
+            }
+            CharacterAction::Experience(delta) => match delta.cmp(&0) {
+                std::cmp::Ordering::Greater => self.gain_experience(entity, delta.unsigned_abs(), 0),
+                std::cmp::Ordering::Less => self.lose_replay_experience(entity, delta.unsigned_abs())?,
+                std::cmp::Ordering::Equal => {}
+            },
+            CharacterAction::Place(destination) => {
+                if !destination.heading.is_finite()
+                    || !destination.position.into_iter().all(f32::is_finite)
+                    || !self
+                        .maps
+                        .get(&destination.zone)
+                        .is_some_and(|map| map.contains(destination.position))
+                    || !self
+                        .simulation
+                        .zone(self.world, destination.zone)
+                        .is_some_and(|zone| zone.available())
+                {
+                    return Err(ZoneError::Placement);
+                }
+                self.place_arrival(entity, destination, None).await?;
+            }
+            CharacterAction::Send(message) => {
+                if !player.output.send(Role::World, *message) {
+                    return Err(ZoneError::Outbound);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn lose_replay_experience(&mut self, id: EntityId, amount: u64) -> Result<(), ZoneError> {
+        // An event commit can replace the character's experience from its staged state.
+        if self.pending_events.contains_key(&id) {
+            return Err(ZoneError::InventoryBusy);
+        }
+        let player = self.residents.get_mut(&id).ok_or(ZoneError::Missing)?;
+        let previous_level = player.character.state.level;
+        let previous_hp_pct = player.spawn.hp_pct;
+        let stats = &self.simulation.stats;
+        stats.lose_experience(&mut player.character.state, amount);
+        let level_changed = player.character.state.level != previous_level;
+        if level_changed {
+            player.rederive(stats, &self.rules);
+        }
+        player.publish_snapshot();
+        if level_changed {
+            self.publish_level(id);
+            self.refresh_inventory_capacity(id);
+        }
+        if let Some(player) = self.residents.get(&id) {
+            player.send_stats();
+            if player.spawn.hp_pct != previous_hp_pct {
+                self.publish_state_at(id, player.spawn.position);
+            }
+        }
+        Ok(())
+    }
+}

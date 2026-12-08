@@ -1,0 +1,6 @@
+id = "fuzz-realm"
+name = "Sy0.nthezutciF z Realm"
+content_url = "https://content.example.invalid/"
+content_keys = [{ id = "f2ae9af00359a128", key = "xQ8SBIv1pTnjYW7SkqE$xLAeFMSo3BK2gvKvPs/TzgY=" }]
+build_url = "alm"
+login = { host = "login.example.invalid", port = 1510066666666666 }

@@ -1,0 +1,10 @@
+id = "fuzz-realm"
+name = "Synthetic Ftzz Realm"
+content_url = "https://cnvalid/"
+content_keys = []
+build_url = "https://build.example.invalid/"
+build_keys = []
+login = { hXst = "login.example.invalid", po = 15101 }
+tls_pisn = [
+    "AAA8=",
+]

@@ -1,0 +1,16 @@
+[roles.uh]
+regular = { asset = "fonts/collection.ttc", index2 }
+size = 11
+size_fasis = "cell"
+shaping = "plai }
+size = 11
+size_fasis = "cell"
+shaping = "plain"
+mode = "crisp"
+fallback = ["cjk"\
+shadow lyf= [0, 1] }ze_basis = "cell"
+shaping =back = [on"
+mode = "crisp"
+fallback = ["cjk"\
+shadow =glyfolour = 0x80102030, offset glyf= [0, 1] }ze_basis = "cell"
+shaping =back = [otf"

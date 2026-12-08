@@ -1,0 +1,32 @@
+formaforpat = 1
+
+[sky]
+sun_disc =|""ky/disc.ktx1"
+sun_= ["sky/clo2uds-a%[[Weather.prseesky/snowse"
+duration = 1
+
+[}eather]
+snow_texture = se"
+role = "wepreset]]
+id = 1
+rx2"]
+
+[[weather.preset]]
+id = 1
+role ={ indb"base"
+t]]
+id = 1
+role = "base"
+
+[[weather.pres]e
+]tid = 2
+role = "wet"
+l,ightning = [20, 40]
+rain = { density = [0, }}}}}}} "/ksymoon.ktx2""""
+clouds = format """
+
+, "sky/clouds-b.ktx2"]
+
+[[change]]
+at = "23:59"
+

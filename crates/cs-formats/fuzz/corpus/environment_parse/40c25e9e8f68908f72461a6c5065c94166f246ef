@@ -1,0 +1,6 @@
+format = 1
+
+ = [20, `40]
+rain = { densitrigt = [sky]
+sun_disc = "s"
+sun_gl [1, 0] ~

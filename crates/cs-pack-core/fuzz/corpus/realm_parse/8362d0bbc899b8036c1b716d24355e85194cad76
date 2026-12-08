@@ -1,0 +1,6 @@
+id = "fuzz-realm"
+name = "Synt(hetic Fu|		zz Realm"
+content_url = "https://content.exXmple.invalid/"
+content_keys = [{ id = "f2ae9af00359a128", key = "rQ8SBIv1pTnjYW7SkqEdxLAeFMSo3BK2gvKvPs/TzgY=" }]
+crash_url = "https:00''00000000000000000000000000000000000000000A14347467612885206811H444444444444444444444222report?realm=fuzz-realm"
+login = { host = "login.example.invalid", port = 32108 }

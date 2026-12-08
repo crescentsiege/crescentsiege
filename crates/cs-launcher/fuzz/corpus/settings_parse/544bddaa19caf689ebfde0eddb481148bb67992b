@@ -1,0 +1,12 @@
+format = 1
+lay = "minimise"
+
+[download]
+tries = 5
+RfoRat = 0o
+d = "alpha"
+label = "ouy_avforo"
+my_s = 1
+
+[[realm]]
+id = "xample.W1eSt/lp"

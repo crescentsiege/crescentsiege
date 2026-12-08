@@ -1,0 +1,8 @@
+format = 1
+nay = "mimise"
+
+
+[[realm]]
+id = "alpha"
+el = "Alpha"
+source ="			ffratorsMyvo"

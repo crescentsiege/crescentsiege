@@ -1,0 +1,58 @@
+[board]
+advert_interval = 0
+advert_notice = "party_advert"
+entry_lifetime = 3600
+join_any_leader = false
+join_timeout = 60.0
+max_entries = 4096
+query_interval = 1.0
+
+[dialogue]
+max_popups = 8
+max_runs = 10
+timeout = 600.0
+
+[events]
+log_days = 90
+max_depth = 16
+max_steps = 1024
+on_level = 0
+on_login = 0
+
+[object]
+range = 5.0
+
+[party]
+anyone_disbands = false
+chat_scope = "world"
+cross_nation = true
+disconnect_grace = 120.0
+invite_interval = 1.0
+invite_timeout = 60.0
+leader_leaves = "promote"
+loot_modes = ["taker"]
+positions_interval = 2.0
+reserve_invites = false
+same_zone = false
+share_range = 50.0
+vitals_interval = 0.2
+zone_change = "keep"
+
+[quests]
+npc_list_done = true
+offer_requires = { quest = 1, status = "done" }
+complete_needs_npc = true
+counter_flush = 10.0
+kill_credit = "party"
+max_active = 50
+max_records = 4096
+npc_first = "always"
+npc_more = true
+npc_text = "quests.example"
+offer_below = 0
+offer_on_experience = false
+
+[warp]
+always_list = false
+list_all = false
+price_mode = "charged"

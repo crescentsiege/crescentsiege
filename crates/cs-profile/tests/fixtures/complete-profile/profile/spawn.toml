@@ -1,0 +1,5 @@
+min_span = 0.0
+placement_tries = 16
+respawn_min = 0.0
+respawn_substitute = 0.0
+whole_metres = false

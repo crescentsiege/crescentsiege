@@ -1,0 +1,169 @@
+[[row]]
+id = 1
+key = "replace"
+repeat = "replace"
+repeat_friendly = "refuse"
+
+[[row]]
+id = 2
+key = "refuse"
+repeat = "refuse"
+repeat_friendly = "replace"
+
+[[row]]
+id = 3
+key = "same_kind"
+repeat = "refuse_same_kind"
+
+[[row]]
+id = 4
+key = "separate"
+repeat = "separate"
+max_instances = 2
+
+[[row]]
+id = 5
+key = "strength"
+repeat = "keep_stronger"
+
+[[row]]
+id = 6
+key = "periodic"
+visible = true
+persist = "online"
+
+[[row]]
+id = 7
+key = "stun"
+states = ["stunned"]
+visible = true
+
+[[row]]
+id = 8
+key = "root"
+states = ["rooted"]
+visible = true
+
+[[row]]
+id = 9
+key = "silence"
+states = ["silenced"]
+visible = true
+
+[[row]]
+id = 10
+key = "disarm"
+states = ["disarmed"]
+
+[[row]]
+id = 11
+key = "cooldown"
+states = ["no_cooldown"]
+
+[[row]]
+id = 12
+key = "immune"
+states = ["invulnerable"]
+
+[[row]]
+id = 13
+key = "blind"
+states = ["blind", "blocks_stealth"]
+
+[[row]]
+id = 14
+key = "no_npc_effect"
+npc_effect = false
+states = ["invulnerable"]
+visible = true
+
+[[row]]
+id = 15
+key = "on_attack"
+ends_on = ["attack"]
+
+[[row]]
+id = 16
+key = "on_cast"
+ends_on = ["cast"]
+
+[[row]]
+id = 17
+key = "on_damage"
+ends_on = ["damage"]
+
+[[row]]
+id = 18
+key = "on_move"
+ends_on = ["move"]
+
+[[row]]
+id = 19
+key = "no_cancel"
+cancellable = "never"
+ends_on = []
+
+[[row]]
+id = 20
+key = "modifier"
+visible = true
+persist = "online"
+ends_on = []
+
+[[row]]
+id = 21
+key = "expiry"
+repeat = "separate"
+max_instances = 3
+
+[[row]]
+id = 22
+key = "on_zone"
+ends_on = ["zone_change"]
+persist = "real"
+
+[[row]]
+id = 23
+key = "real"
+persist = "real"
+ends_on = []
+
+[[row]]
+id = 24
+key = "can_cancel"
+cancellable = "always"
+ends_on = []
+
+[[row]]
+id = 25
+key = "stealth"
+states = ["stealth"]
+
+[[row]]
+id = 26
+key = "detect"
+states = ["detect"]
+detect_range = 5.0
+
+[[row]]
+id = 27
+key = "layered_ailment"
+layer = 1
+
+[[row]]
+id = 28
+key = "layered_buff"
+layer = 2
+persist = "online"
+repeat = "separate"
+max_instances = 3
+
+[[row]]
+id = 29
+key = "form"
+slot = 29
+
+[[row]]
+id = 30
+key = "shared_slot"
+slot = 20

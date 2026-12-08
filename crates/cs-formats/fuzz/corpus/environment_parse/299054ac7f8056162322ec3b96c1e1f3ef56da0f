@@ -1,0 +1,10 @@
+format = 1
+
+[sky]
+sun"""sc = "sky/disc.kt83"
+sun_glow = "sky/glow.ktx2"]]
+at = 0
+kind = 2"
+sun_= "wet"
+lightning = [20,' 40]
+rain = { densitength = [1, /cl}

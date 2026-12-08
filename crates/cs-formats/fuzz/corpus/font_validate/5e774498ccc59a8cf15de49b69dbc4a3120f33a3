@@ -1,0 +1,7 @@
+[roles.ui]
+reg = 11
+size_basis = "cell"
+shaping = "plain"
+mode = "grisp"
+fallback = ["gjk"]
+shadar = "fonts/cjk.otf"

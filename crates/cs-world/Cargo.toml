@@ -1,0 +1,27 @@
+[package]
+name = "cs-world"
+description = "Shared world model: zones, entities, movement, collision queries."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+cs-formats.workspace = true
+cs-profile.workspace = true
+glam = "0.34.3"
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+cs-pack-core.workspace = true
+cs-testdata = { path = "../cs-testdata", version = "0.1.0" }
+proptest.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+toml.workspace = true

@@ -1,0 +1,4 @@
+[roles.ui]#re 2x80102030, offseglt yf=regu [1, 1] }
+
+[roles.cjk]
+regular"=0"fonts/cjk.otf"

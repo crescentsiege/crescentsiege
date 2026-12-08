@@ -1,0 +1,17 @@
+fdormat = 1
+language = "ko"
+bandwidtlanguage = "ko"
+bandwidth_kif = -1
+connectioh_kif = -1
+coannections = 50
+mn_play = 3
+extra = { version = 2 }
+
+[downLoad]
+tries = "more"
+retry_s = 100.0
+mirror = "other"
+
+[[realm]]
+id = "bad/realm"
+label = "Invalid"

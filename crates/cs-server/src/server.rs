@@ -1,0 +1,1163 @@
+//! Server startup, login listener, and shutdown (SRV-001, SRV-003, NET-003).
+//!
+//! Shutdown (SRV-003) runs in two parts:
+//! - [`Server::graceful_shutdown`]: refuse new logins at once (`HelloReject { maintenance }`),
+//!   then count `[server] shutdown_countdown` down while every client in the world receives
+//!   `Notice { kind: "system", text: "server.shutdown_countdown" }`
+//!   ([`crate::ops::shutdown`]). The countdown ends early when a second signal arrives or no
+//!   client is left.
+//! - [`Server::shutdown`]: every session saves its online character through the world's
+//!   departure save, then receives `Disconnect { shutdown }`; this waits at most
+//!   `[server] shutdown_save_timeout`. Then the status socket closes and storage drains its
+//!   queue and retries.
+//!
+//! [`Server::run_until_signal`] runs both on `SIGTERM` or Ctrl-C. A second signal during the
+//! countdown skips straight to the saves; a third returns [`ServerError::Forced`] at once.
+//!
+//! Exit status of `cs-server run` ([`ServerError::exit_code`]): SRV-003's "exit 0" means a
+//! clean shutdown, with every save confirmed and storage drained. A save phase that hits
+//! `shutdown_save_timeout` still drains storage but exits 2 and logs the characters not
+//! confirmed saved; a forced exit (third signal) exits 3. Supervisors can tell the cases apart.
+
+use std::fs::{self, File};
+use std::future::Future;
+use std::io;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+#[cfg(feature = "test-hooks")]
+mod harness;
+mod reload;
+#[cfg(feature = "test-hooks")]
+mod replay;
+#[cfg(feature = "test-hooks")]
+pub use harness::{Harness, HarnessError};
+#[cfg(feature = "test-hooks")]
+pub use replay::ReplayHookError;
+
+use cs_net::AdmissionCheck;
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use crate::zone::{CombatTestCommand, CombatTestReply};
+use cs_storage::{
+    AccountId, CharId, Clock, DelayedStorage, EnqueueError, ReplyError, SqliteStorage, Storage, StorageError,
+    StorageHandle, StorageWorker, SystemClock, WorldId, WriteDelayHandle, ZoneId, spawn_storage_task,
+};
+use std::time::Duration;
+use thiserror::Error;
+use tokio::sync::oneshot;
+use tokio::time::timeout;
+use tracing::instrument::WithSubscriber as _;
+use tracing::{error, info, warn};
+
+use crate::config::{RedactedBytes, ServerConfig};
+use crate::content::{self, ContentBundle, ContentError};
+use crate::database::{DatabaseError, database_path, lock_database};
+use crate::login::{BanEvent, LoginService, SessionRegistry, TicketStore, now};
+use crate::net::{Network, NetworkSettings};
+use crate::ops::shutdown::{CountdownEnd, countdown};
+use crate::ops::{self, Connections, LoginHooks, Ops, OpsError, StatusReport};
+use crate::rules_provider::ZoneRulesProvider;
+use crate::world;
+use crate::zone::{self, Simulation};
+
+pub(crate) use reload::ProfileReload;
+pub use reload::ReloadReport;
+pub use zone::ZoneTickStats;
+
+pub use crate::net::NetworkError;
+
+/// Errors returned while starting, running, or shutting down [`Server`].
+#[derive(Debug, Error)]
+pub enum ServerError {
+    #[error(transparent)]
+    Config(#[from] crate::config::ConfigError),
+    #[error(transparent)]
+    Content(#[from] ContentError),
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    #[error(transparent)]
+    Database(#[from] DatabaseError),
+    #[error(transparent)]
+    Network(#[from] NetworkError),
+    #[error(transparent)]
+    StorageEnqueue(#[from] EnqueueError),
+    #[error(transparent)]
+    StorageReply(#[from] ReplyError),
+    #[error("account ban task failed: {0}")]
+    BanTask(#[source] tokio::task::JoinError),
+    #[error("server startup task failed: {0}")]
+    StartupTask(#[from] tokio::task::JoinError),
+    #[error("profile reload task failed: {0}")]
+    ReloadTask(#[source] tokio::task::JoinError),
+    #[error("profile reload requires a running world server")]
+    ReloadUnavailable,
+    #[error("cannot write ready file {}: {source}", path.display())]
+    ReadyFile { path: PathBuf, source: io::Error },
+    #[error(transparent)]
+    Ops(#[from] OpsError),
+    #[error(
+        "shutdown saves did not finish within [server] shutdown_save_timeout ({timeout:?}); not confirmed saved: {}",
+        format_ids(unsaved)
+    )]
+    SavesTimedOut { timeout: Duration, unsaved: Vec<CharId> },
+    #[error("a third shutdown signal stopped the server at once; saves in progress may be lost")]
+    Forced,
+}
+
+fn format_ids(ids: &[CharId]) -> String {
+    if ids.is_empty() {
+        return "no character was still saving (sessions were still closing)".to_owned();
+    }
+    ids.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+}
+
+impl ServerError {
+    /// The process exit status for this error (SRV-003):
+    /// - 0 (no error): a clean shutdown; every save confirmed and storage drained.
+    /// - 2: the shutdown saves timed out; storage still drained what was queued, but some
+    ///   characters were not confirmed saved.
+    /// - 3: a third signal forced an immediate exit; saves may be lost.
+    /// - 1: any other failure.
+    #[must_use]
+    pub const fn exit_code(&self) -> u8 {
+        match self {
+            Self::SavesTimedOut { .. } => 2,
+            Self::Forced => 3,
+            _ => 1,
+        }
+    }
+}
+
+/// Server runtime holding validated configuration, verified content, the storage worker,
+/// and the live login listener when started from disk.
+#[derive(Debug)]
+pub struct Server {
+    config: ServerConfig,
+    content: Arc<ContentBundle>,
+    network: Option<Network>,
+    simulation: Option<Arc<Simulation>>,
+    profile_reload: Option<Arc<ProfileReload>>,
+    /// Status line, status socket and shutdown state (SRV-003, SRV-030, SRV-031).
+    ops: Option<Ops>,
+    // Field order matters: dropping `storage` closes the bounded queue before `storage_worker`.
+    storage: StorageHandle,
+    storage_worker: StorageWorker,
+    tls_key: Option<RedactedBytes>,
+    _database_lock: Option<File>,
+}
+
+impl Server {
+    /// Returns the world-scoped M11 clan service when the server is hosting this world.
+    pub fn clans(&self, world: cs_storage::WorldId) -> Option<crate::clans::api::ClanService> {
+        self.simulation.as_ref()?.clans(world).cloned()
+    }
+
+    /// Runs CSS-114 expiry with an injected UTC clock in acceptance tests.
+    #[cfg(feature = "test-hooks")]
+    pub async fn expire_mail_for_test(&self, world: cs_storage::WorldId, now: i64) {
+        if let Some(social) = self.simulation.as_ref().and_then(|s| s.social(world)) {
+            let _ = social.expire(now).await;
+        }
+    }
+
+    /// Sets the UTC clock used for fortune draws in headless acceptance tests.
+    #[cfg(feature = "test-hooks")]
+    pub fn set_fortune_time_for_test(&self, time: i64) {
+        if let Some(simulation) = &self.simulation {
+            simulation
+                .fortune_test_time
+                .store(time, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Sets the UTC clock used to check carried item expiry in headless acceptance tests.
+    #[cfg(feature = "test-hooks")]
+    pub fn set_item_expiry_time_for_test(&self, time: i64) {
+        if let Some(simulation) = &self.simulation {
+            simulation
+                .item_expiry_test_time
+                .store(time, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Subscribes to each NPC kill's drop outcome in every zone (Q-1240: TST-042 step 3 reads it
+    /// from the embedded server). Outcomes sent before the call are not replayed.
+    #[cfg(feature = "test-hooks")]
+    pub fn subscribe_drop_outcomes(&self) -> Option<tokio::sync::broadcast::Receiver<DropOutcome>> {
+        self.simulation
+            .as_ref()
+            .map(|simulation| simulation.drop_outcomes.subscribe())
+    }
+
+    /// Loads content, opens and migrates SQLite, and binds the configured login listener.
+    pub async fn start(config: ServerConfig) -> Result<Self, ServerError> {
+        Self::start_with_admission(config, None).await
+    }
+
+    /// Start the server with an optional transport admission policy (LIM-001 to LIM-004).
+    pub async fn start_with_admission(
+        config: ServerConfig,
+        admission: Option<AdmissionCheck>,
+    ) -> Result<Self, ServerError> {
+        Self::start_file_backed(config, admission, None).await
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub async fn start_with_write_delay(
+        config: ServerConfig,
+        delay: WriteDelayHandle,
+    ) -> Result<Self, ServerError> {
+        Self::start_file_backed(config, None, Some(delay)).await
+    }
+
+    async fn start_file_backed(
+        config: ServerConfig,
+        admission: Option<AdmissionCheck>,
+        delay: Option<WriteDelayHandle>,
+    ) -> Result<Self, ServerError> {
+        config.check_auto_register()?;
+        config.check_war_config()?;
+        let (server, settings, world_data) = tokio::task::spawn_blocking(move || {
+            let content = content::load_content(&config.content)?;
+            let settings = NetworkSettings::load(&config, &content)?;
+            let db = database_path(&config.storage.path, true)?;
+            let lock = lock_database(&db)?;
+            let storage_cfg = config.storage_config(content.retention_config());
+            let sqlite = SqliteStorage::open(&db, storage_cfg, Arc::new(SystemClock))?;
+            sqlite.discard_ground_familiars()?;
+            let server = if let Some(delay) = delay {
+                Self::from_storage(
+                    config,
+                    content,
+                    DelayedStorage::with_handle(sqlite, delay),
+                    Some(lock),
+                )?
+            } else {
+                Self::from_storage(config, content, sqlite, Some(lock))?
+            };
+            let world_data =
+                world::WorldData::load(&server.content, &server.config, server.storage.clone(), db)?;
+            Ok::<_, ServerError>((server, settings, world_data))
+        })
+        .await??;
+        server.start_network(settings, world_data, admission).await
+    }
+
+    /// The part of start-up after content and storage are open: the world services, the status
+    /// socket and the listeners. Every way of starting a serving server ends here.
+    async fn start_network(
+        self,
+        mut settings: NetworkSettings,
+        world_data: world::WorldData,
+        admission: Option<AdmissionCheck>,
+    ) -> Result<Self, ServerError> {
+        let mut server = self;
+        server.tls_key = settings.tls_key.take();
+        server.simulation = Some(world_data.simulation.clone());
+        let reload = Arc::new(ProfileReload::new(
+            server.config.clone(),
+            server.content.clone(),
+            world_data.simulation.clone(),
+            server.storage.clone(),
+        ));
+        server.profile_reload = Some(reload.clone());
+        // Bind the status socket before the listeners so that a bad path fails start-up early.
+        let bound = ops::bind(&server.config)?;
+        let login = LoginService::new(server.config.login.clone(), server.storage.clone())
+            .map_err(NetworkError::HashPool)?;
+        let hooks = LoginHooks {
+            sessions: login.sessions.clone(),
+            bans: login.bans.clone(),
+            #[cfg(unix)]
+            simulation: world_data.simulation.clone(),
+            #[cfg(unix)]
+            maps: world_data.maps.clone(),
+            #[cfg(unix)]
+            reload,
+        };
+        let connections = Arc::new(Connections::default());
+        let network = Network::start(
+            &server.config,
+            login,
+            settings,
+            world_data,
+            server.storage.clone(),
+            admission,
+            connections.clone(),
+        )
+        .await?;
+        server.ops = Some(Ops::start(
+            bound,
+            &server.config,
+            connections,
+            network.worlds().to_vec(),
+            server.storage.clone(),
+            hooks,
+        ));
+        server.network = Some(network);
+        Ok(server)
+    }
+
+    /// Starts the server with in-memory SQLite storage for headless tests (ARCH-003).
+    pub fn start_in_memory(config: ServerConfig) -> Result<Self, ServerError> {
+        config.check_war_config()?;
+        let content = content::load_content(&config.content)?;
+        let storage_cfg = config.storage_config(content.retention_config());
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let sqlite = SqliteStorage::open_in_memory(storage_cfg, clock)?;
+        Self::from_storage(config, content, sqlite, None)
+    }
+
+    fn from_storage(
+        config: ServerConfig,
+        content: ContentBundle,
+        sqlite: impl Storage + 'static,
+        database_lock: Option<File>,
+    ) -> Result<Self, ServerError> {
+        if let cs_storage::world::WorldResponse::Seal(cs_storage::seals::Response::Consistency(issues)) =
+            sqlite.world_request(&cs_storage::world::WorldRequest::Seal(
+                cs_storage::seals::Request::Check,
+            ))?
+        {
+            for issue in issues {
+                tracing::warn!(?issue, "character seal consistency check");
+            }
+        }
+        let (handle, worker) = spawn_storage_task(sqlite, config.storage.task.clone())?;
+        Ok(Self {
+            config,
+            content: Arc::new(content),
+            network: None,
+            simulation: None,
+            profile_reload: None,
+            ops: None,
+            storage: handle,
+            storage_worker: worker,
+            tls_key: None,
+            _database_lock: database_lock,
+        })
+    }
+
+    /// Validated server configuration.
+    #[must_use]
+    pub const fn config(&self) -> &ServerConfig {
+        &self.config
+    }
+
+    /// Verified release, profile, tables and hosted zones.
+    #[must_use]
+    pub const fn content(&self) -> &Arc<ContentBundle> {
+        &self.content
+    }
+
+    /// Non-blocking handle to the bounded storage worker thread (ARCH-081).
+    #[must_use]
+    pub const fn storage(&self) -> &StorageHandle {
+        &self.storage
+    }
+
+    /// Tick work time and dropped movement inputs, by world and zone.
+    #[must_use]
+    pub fn zone_tick_stats(&self) -> Vec<ZoneTickStats> {
+        self.simulation
+            .as_ref()
+            .map_or_else(Vec::new, |simulation| simulation.tick_stats())
+    }
+
+    /// Installs the provider used for subsequent entries and refreshes. Call
+    /// [`Self::rules_changed`] for affected zones if players are already present.
+    /// Returns `false` when the server has no running simulation.
+    pub fn register_zone_rules_provider(&self, provider: Arc<dyn ZoneRulesProvider>) -> bool {
+        let Some(simulation) = &self.simulation else {
+            return false;
+        };
+        simulation.register_zone_rules_provider(provider);
+        true
+    }
+
+    /// Refreshes the rules of every resident in this zone across hosted worlds.
+    /// Publish provider state before calling this. Players still loading get the
+    /// current rules as part of their entry sequence.
+    pub async fn rules_changed(&self, zone: ZoneId) {
+        if let Some(simulation) = &self.simulation {
+            simulation.rules_changed(zone).await;
+        }
+    }
+
+    /// Refreshes the rules of one character if they are resident in this zone.
+    pub async fn player_rules_changed(&self, zone: ZoneId, player: CharId) {
+        if let Some(simulation) = &self.simulation {
+            simulation.player_rules_changed(zone, player).await;
+        }
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub async fn set_character_speed_factor(
+        &self,
+        world: WorldId,
+        zone: ZoneId,
+        character: CharId,
+        factor: f32,
+    ) -> bool {
+        match self
+            .simulation
+            .as_ref()
+            .and_then(|simulation| simulation.zone(world, zone))
+        {
+            Some(zone) => zone.set_speed_factor(character, factor).await.is_ok(),
+            None => false,
+        }
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub async fn set_character_movement_locks_for_test(
+        &self,
+        world: WorldId,
+        zone: ZoneId,
+        character: CharId,
+        [stunned, rooted, in_room]: [bool; 3],
+    ) -> bool {
+        let Some(zone) = self
+            .simulation
+            .as_ref()
+            .and_then(|simulation| simulation.zone(world, zone))
+        else {
+            return false;
+        };
+        zone.set_movement_locks(
+            character,
+            zone::MovementLocks {
+                stunned,
+                rooted,
+                in_room,
+            },
+        )
+        .await
+        .is_ok()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub async fn set_character_gm_level_for_test(
+        &self,
+        world: WorldId,
+        zone: ZoneId,
+        character: CharId,
+        level: cs_storage::GmLevel,
+    ) -> bool {
+        let Some(simulation) = &self.simulation else {
+            return false;
+        };
+        let Some(session) = simulation
+            .world_sessions(world)
+            .into_iter()
+            .find(|entry| entry.char_id == character && entry.state.borrow().zone == zone)
+        else {
+            return false;
+        };
+        simulation.update_gm_level(world, &session, level).await
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn zone_identity_for_test(
+        &self,
+        world: WorldId,
+        name: &str,
+    ) -> Option<(CharId, cs_proto::EntityId, ZoneId)> {
+        let session = self.simulation.as_ref()?.session_by_name(world, name)?;
+        Some((session.char_id, session.entity, session.resident_zone()?))
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub async fn interest_output_for_test(
+        &self,
+        world: WorldId,
+        zone: ZoneId,
+        observer: CharId,
+        recipient: CharId,
+    ) -> Option<(
+        cs_proto::EntityId,
+        impl Fn(cs_proto::ServerMessage) -> bool + use<>,
+    )> {
+        let zone = self.simulation.as_ref()?.zone(world, zone)?;
+        let peer = zone
+            .entities_in_interest(observer)
+            .await
+            .ok()?
+            .into_iter()
+            .find(|peer| peer.char_id == recipient)?;
+        let id = zone.entity_id(recipient).await.ok()?;
+        (id == peer.entity).then_some((id, move |message| peer.output.send(message)))
+    }
+
+    /// Apply a live administrative ban. Ban writers use this method so the storage
+    /// commit and subscriber notification complete together even if the caller stops waiting.
+    pub async fn ban_account(
+        &self,
+        account: AccountId,
+        until: Option<i64>,
+        reason: Option<String>,
+    ) -> Result<(), ServerError> {
+        let bans = self.network.as_ref().map(|network| network.login().bans.clone());
+        let storage = self.storage.clone();
+        tokio::spawn(crate::panics::handled(async move {
+            storage.ban_account(account, until, reason)?.await?;
+            if let Some(bans) = bans {
+                // No receivers means there are no login transports to notify.
+                let _ = bans.send(BanEvent { account, until });
+            }
+            info!(event = "account_ban", account_id = %account, ?until, time = now(), "applied live account ban");
+            Ok(())
+        }.with_current_subscriber())).await.map_err(ServerError::BanTask)?
+    }
+
+    /// Loaded TLS key for the file-backed server's transport.
+    #[must_use]
+    pub fn tls_key(&self) -> Option<&RedactedBytes> {
+        self.tls_key.as_ref()
+    }
+
+    /// The bound login address, including the assigned port if configured as zero.
+    #[must_use]
+    pub fn login_addr(&self) -> Option<SocketAddr> {
+        self.network.as_ref().map(Network::local_addr)
+    }
+
+    /// Actual endpoint for the world, including a port assigned by the OS.
+    #[must_use]
+    pub fn world_addr(&self, world: WorldId) -> Option<SocketAddr> {
+        self.network.as_ref()?.world_addr(world)
+    }
+
+    /// Silently discarded world requests, including stale requests and ineligible stall adverts.
+    #[must_use]
+    pub fn stale_world_requests(&self) -> u64 {
+        self.network.as_ref().map_or(0, Network::world_drops)
+    }
+
+    /// Update the combat flag of a resident for the M5 test hook and future combat simulation.
+    #[cfg(feature = "test-hooks")]
+    pub async fn set_character_combat(
+        &self,
+        world: WorldId,
+        zone: ZoneId,
+        character: CharId,
+        active: bool,
+    ) -> bool {
+        match &self.network {
+            Some(network) => {
+                network
+                    .combat(world, zone, character, zone::CombatEvent::Set(active))
+                    .await
+            }
+            None => false,
+        }
+    }
+
+    /// Notify the resident's session that a hit cancels any logout countdown.
+    #[cfg(feature = "test-hooks")]
+    pub async fn interrupt_character_logout(&self, world: WorldId, zone: ZoneId, character: CharId) -> bool {
+        match &self.network {
+            Some(network) => {
+                network
+                    .combat(world, zone, character, zone::CombatEvent::Hit)
+                    .await
+            }
+            None => false,
+        }
+    }
+
+    /// Run one war tick (`war::TICK`) in every hosted world now: schedules, closing steps,
+    /// head counts, waves and the other timed war work at the war clock's current time. Returns
+    /// false when the server is not serving.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub async fn war_tick_for_test(&self) -> bool {
+        match &self.network {
+            Some(network) => {
+                network.war_tick_for_test().await;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Runs one status-socket request line (SRV-031) on the world command path (`notice`,
+    /// `reload-notices`, `war open|close|list`) without the socket: the output, or the error.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub async fn operator_for_test(&self, line: &str) -> Result<String, String> {
+        match &self.network {
+            Some(network) => network.operator_for_test(line.as_bytes()).await,
+            None => Err("the server is not serving".into()),
+        }
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub async fn test_combat(
+        &self,
+        world: WorldId,
+        zone: ZoneId,
+        command: CombatTestCommand,
+    ) -> Option<CombatTestReply> {
+        self.simulation
+            .as_ref()?
+            .zone(world, zone)?
+            .test_combat(command)
+            .await
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub async fn put_items_for_test(
+        &self,
+        world: WorldId,
+        zone: ZoneId,
+        character: CharId,
+        item: u32,
+        count: u32,
+        check_capacity: bool,
+    ) -> cs_proto::ItemCode {
+        let Some(handle) = self
+            .simulation
+            .as_ref()
+            .and_then(|simulation| simulation.zone(world, zone))
+        else {
+            return cs_proto::ItemCode::Stale;
+        };
+        handle
+            .give_items(character, item, count, None, check_capacity)
+            .await
+            .map_or_else(Into::into, |()| cs_proto::ItemCode::Ok)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub async fn take_items_for_test(
+        &self,
+        world: WorldId,
+        zone: ZoneId,
+        character: CharId,
+        serial: u64,
+        count: u32,
+        seq: Option<u16>,
+    ) -> cs_proto::ItemCode {
+        let Some(handle) = self
+            .simulation
+            .as_ref()
+            .and_then(|simulation| simulation.zone(world, zone))
+        else {
+            return cs_proto::ItemCode::Stale;
+        };
+        handle
+            .edit_inventory(character, zone::inventory::Edit::Take { serial, count }, seq)
+            .await
+            .map_or_else(Into::into, |()| cs_proto::ItemCode::Ok)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub async fn consume_items_for_test(
+        &self,
+        world: WorldId,
+        zone: ZoneId,
+        character: CharId,
+        item: u32,
+        count: u32,
+        skill: bool,
+    ) -> cs_proto::ItemCode {
+        let Some(handle) = self
+            .simulation
+            .as_ref()
+            .and_then(|simulation| simulation.zone(world, zone))
+        else {
+            return cs_proto::ItemCode::Stale;
+        };
+        let source = if skill {
+            zone::inventory::ConsumeSource::Skill
+        } else {
+            zone::inventory::ConsumeSource::Script
+        };
+        handle
+            .take_item_number(character, item, count, source)
+            .await
+            .map_or_else(Into::into, |()| cs_proto::ItemCode::Ok)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub async fn has_items_for_test(
+        &self,
+        world: WorldId,
+        zone: ZoneId,
+        character: CharId,
+        item: u32,
+        count: u32,
+    ) -> bool {
+        let Some(handle) = self
+            .simulation
+            .as_ref()
+            .and_then(|simulation| simulation.zone(world, zone))
+        else {
+            return false;
+        };
+        handle.has_items(character, item, count).await
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub async fn test_item_transfers(
+        &self,
+        world: WorldId,
+        zone: ZoneId,
+        character: CharId,
+        hold_replies: Option<bool>,
+    ) -> Option<(bool, bool)> {
+        self.simulation
+            .as_ref()?
+            .zone(world, zone)?
+            .test_item_transfers(character, hold_replies)
+            .await
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn open_storage_for_test(
+        &self,
+        world: WorldId,
+        zone: ZoneId,
+        character: CharId,
+        npc: cs_proto::EntityId,
+    ) -> bool {
+        self.simulation
+            .as_ref()
+            .and_then(|simulation| simulation.zone(world, zone))
+            .is_some_and(|handle| handle.open_storage(character, npc))
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub async fn install_storage_for_test(
+        &self,
+        world: WorldId,
+        zone: ZoneId,
+        character: CharId,
+        npc: cs_proto::EntityId,
+        owner: cs_storage::StorageOwner,
+        area: u8,
+    ) -> cs_proto::ItemCode {
+        let Some(handle) = self
+            .simulation
+            .as_ref()
+            .and_then(|simulation| simulation.zone(world, zone))
+        else {
+            return cs_proto::ItemCode::Stale;
+        };
+        let Ok(load) = self.storage().open_item_storage(owner, area, zone) else {
+            return cs_proto::ItemCode::Other;
+        };
+        let Ok(holdings) = load.await else {
+            return cs_proto::ItemCode::Other;
+        };
+        handle
+            .install_item_storage(
+                character,
+                zone::inventory::StorageSession {
+                    npc,
+                    owner,
+                    area,
+                    holdings,
+                    records: Vec::new(),
+                    skip_range_check: true,
+                },
+            )
+            .await
+            .map_or_else(Into::into, |()| cs_proto::ItemCode::Ok)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub async fn open_service_for_test(
+        &self,
+        world: WorldId,
+        zone: ZoneId,
+        character: CharId,
+        npc: cs_proto::EntityId,
+        service: u16,
+    ) -> cs_proto::ItemCode {
+        let Some(handle) = self
+            .simulation
+            .as_ref()
+            .and_then(|simulation| simulation.zone(world, zone))
+        else {
+            return cs_proto::ItemCode::Stale;
+        };
+        handle
+            .open_service(character, npc, service)
+            .await
+            .map_or_else(Into::into, |()| cs_proto::ItemCode::Ok)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub async fn transfer_items_for_test(
+        &self,
+        world: WorldId,
+        zone: ZoneId,
+        plan: cs_storage::ItemTransfer,
+    ) -> cs_proto::ItemCode {
+        let Some(handle) = self
+            .simulation
+            .as_ref()
+            .and_then(|simulation| simulation.zone(world, zone))
+        else {
+            return cs_proto::ItemCode::Stale;
+        };
+        handle
+            .commit_item_transfer(plan)
+            .await
+            .map_or_else(Into::into, |()| cs_proto::ItemCode::Ok)
+    }
+
+    /// Inject a failure and wait for the supervisor to mark the zone unavailable.
+    #[cfg(feature = "test-hooks")]
+    pub async fn panic_zone(&self, world: WorldId, zone: ZoneId) -> bool {
+        match &self.network {
+            Some(network) => network.panic_zone(world, zone).await,
+            None => false,
+        }
+    }
+
+    /// Enable or disable maintenance for new Hello and Login requests.
+    pub fn set_login_maintenance(&self, active: bool) {
+        if let Some(network) = &self.network {
+            network.login().set_maintenance(active);
+        }
+    }
+
+    /// The ticket store used to hand off authenticated accounts to the world role.
+    #[must_use]
+    pub fn tickets(&self) -> Option<Arc<TicketStore>> {
+        self.network
+            .as_ref()
+            .map(|network| network.login().tickets.clone())
+    }
+
+    /// Registry shared by authenticated login sessions and future world sessions.
+    #[must_use]
+    pub fn sessions(&self) -> Option<Arc<SessionRegistry>> {
+        self.network
+            .as_ref()
+            .map(|network| network.login().sessions.clone())
+    }
+
+    /// The status numbers of SRV-030, as logged and as `cs-server status` prints them.
+    /// `None` for a server without listeners ([`Self::start_in_memory`]).
+    #[must_use]
+    pub fn status(&self) -> Option<StatusReport> {
+        self.ops.as_ref().map(Ops::report)
+    }
+
+    /// Waits for Ctrl-C, `SIGTERM` or an administrator request, then shuts down gracefully (SRV-003). A second signal
+    /// during the countdown skips to the saves; a third returns [`ServerError::Forced`] at once
+    /// (the caller exits without waiting for saves).
+    ///
+    /// When `ready_file` is given, it is written once the signal handlers are installed (so a
+    /// supervisor or test may send `SIGTERM` from then on) and removed when the server exits.
+    pub async fn run_until_signal(self, ready_file: Option<&Path>) -> Result<(), ServerError> {
+        let mut signals = Signals::install();
+        #[cfg(unix)]
+        let mut reload = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+            .inspect_err(|error| warn!(%error, "could not install profile reload handler"))
+            .ok();
+        let _ready = ReadyFile::create(ready_file)?;
+        self.log_ready();
+        let total = loop {
+            #[cfg(unix)]
+            let reload_event = async {
+                match &mut reload {
+                    Some(signal) => {
+                        let _ = signal.recv().await;
+                    }
+                    None => std::future::pending().await,
+                }
+            };
+            #[cfg(not(unix))]
+            let reload_event = std::future::pending::<()>();
+            tokio::select! {
+                () = signals.next() => {
+                    info!("shutdown signal received; a second signal skips the countdown, a third exits at once");
+                    break self.config.server.shutdown_countdown;
+                }
+                total = self.gm_shutdown() => {
+                    info!(?total, "GM shutdown requested");
+                    break total;
+                }
+                () = reload_event => {
+                    let _ = self.reload_profile().await;
+                }
+            }
+        };
+        let (skip, skipped) = oneshot::channel::<()>();
+        let mut skip = Some(skip);
+        let shutdown = self.graceful_shutdown_for(total, async move {
+            let _ = skipped.await;
+        });
+        tokio::pin!(shutdown);
+        loop {
+            tokio::select! {
+                result = &mut shutdown => return result,
+                () = signals.next() => {
+                    if let Some(skip) = skip.take() {
+                        let _ = skip.send(());
+                    } else {
+                        error!(event = "shutdown",
+                            "third shutdown signal received; exiting now, saves in progress may be lost");
+                        return Err(ServerError::Forced);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Revalidates the running release and applies its reloadable profile keys (SRV-032).
+    pub async fn reload_profile(&self) -> Result<ReloadReport, ServerError> {
+        self.profile_reload
+            .as_ref()
+            .ok_or(ServerError::ReloadUnavailable)?
+            .run()
+            .await
+    }
+
+    /// Runs until `shutdown` resolves or a GM requests shutdown, then shuts down gracefully (SRV-003).
+    pub async fn run_until(self, shutdown: impl Future<Output = ()>) -> Result<(), ServerError> {
+        self.log_ready();
+        let total = tokio::select! {
+            () = shutdown => self.config.server.shutdown_countdown,
+            total = self.gm_shutdown() => total,
+        };
+        info!(?total, "shutdown requested");
+        self.graceful_shutdown_for(total, std::future::pending()).await
+    }
+
+    async fn gm_shutdown(&self) -> Duration {
+        match &self.network {
+            Some(network) => network.gm_shutdown().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    fn log_ready(&self) {
+        let identity = self.content.release_identity();
+        info!(
+            realm = %identity.realm,
+            channel = %identity.channel,
+            release = identity.release.get(),
+            worlds = self.config.worlds.len(),
+            hosted_zones = self.content.hosted_zones.len(),
+            login_address = ?self.login_addr(),
+            status_socket = ?self.ops.as_ref().and(self.config.server.status_socket.as_deref()),
+            "cs-server ready"
+        );
+    }
+
+    /// Graceful shutdown (SRV-003): refuse new logins at once, announce the countdown to every
+    /// connected client and repeat it until it ends (or `skip` resolves, or no client is
+    /// left), then [`Self::shutdown`].
+    pub async fn graceful_shutdown(self, skip: impl Future<Output = ()>) -> Result<(), ServerError> {
+        let total = self.config.server.shutdown_countdown;
+        self.graceful_shutdown_for(total, skip).await
+    }
+
+    async fn graceful_shutdown_for(
+        self,
+        total: Duration,
+        skip: impl Future<Output = ()>,
+    ) -> Result<(), ServerError> {
+        let total = self
+            .network
+            .as_ref()
+            .map_or(total, |network| network.begin_shutdown(total));
+        self.set_login_maintenance(true);
+        if let Some(ops) = &self.ops {
+            ops.begin_shutdown();
+            info!(event = "shutdown", countdown = ?total, clients = ops.connections().len(),
+                "refusing new logins; shutdown countdown started");
+            match countdown(ops.connections(), total, skip).await {
+                CountdownEnd::Elapsed => info!(event = "shutdown", "shutdown countdown ended"),
+                CountdownEnd::Skipped => {
+                    info!(
+                        event = "shutdown",
+                        "second signal received; skipping the rest of the countdown"
+                    );
+                }
+                CountdownEnd::Empty => {
+                    info!(
+                        event = "shutdown",
+                        "no client left to warn; ending the countdown early"
+                    );
+                }
+            }
+        }
+        self.shutdown().await
+    }
+
+    /// Saves every online character, disconnects every client with `Disconnect { shutdown }`,
+    /// closes the status socket and drains queued storage writes and retries (SRV-003,
+    /// SRV-011). The saves and disconnects wait at most `[server] shutdown_save_timeout`.
+    pub async fn shutdown(mut self) -> Result<(), ServerError> {
+        self.set_login_maintenance(true);
+        if let Some(ops) = &self.ops {
+            ops.begin_shutdown();
+        }
+        let network_result = match self.network.take() {
+            Some(network) => {
+                let bound = self.config.server.shutdown_save_timeout;
+                info!(
+                    event = "shutdown",
+                    "saving online characters and disconnecting clients"
+                );
+                let stop = network.stop();
+                tokio::pin!(stop);
+                match timeout(bound, &mut stop).await {
+                    Ok(result) => result.map_err(ServerError::from),
+                    Err(_) => {
+                        // Read who is still saving before dropping the network aborts those
+                        // sessions; their storage requests already queued still drain below.
+                        let unsaved = self
+                            .ops
+                            .as_ref()
+                            .map(|ops| ops.connections().unsaved())
+                            .unwrap_or_default();
+                        let ids = format_ids(&unsaved);
+                        error!(event = "shutdown", timeout = ?bound, unsaved = %ids,
+                            "saves and disconnects did not finish in time; dropping the remaining sessions; these characters were not confirmed saved");
+                        Err(ServerError::SavesTimedOut {
+                            timeout: bound,
+                            unsaved,
+                        })
+                    }
+                }
+            }
+            None => Ok(()),
+        };
+        if let Some(ops) = self.ops.take() {
+            ops.stop().await;
+        }
+        drop(self.profile_reload.take());
+        drop(self.simulation.take());
+        drop(self.storage);
+        let worker = self.storage_worker;
+        tokio::task::spawn_blocking(move || worker.join()).await??;
+        network_result?;
+        info!("cs-server stopped cleanly");
+        Ok(())
+    }
+}
+
+/// The shutdown signals: `SIGTERM` and `SIGINT` (Ctrl-C) on Unix, Ctrl-C elsewhere. Each
+/// [`Self::next`] waits for one more signal.
+struct Signals {
+    #[cfg(unix)]
+    unix: Option<(tokio::signal::unix::Signal, tokio::signal::unix::Signal)>,
+}
+
+impl Signals {
+    /// Installs the handlers now, so a signal sent after this returns is never missed.
+    fn install() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            match (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) {
+                (Ok(term), Ok(interrupt)) => Self {
+                    unix: Some((term, interrupt)),
+                },
+                (Err(err), _) | (_, Err(err)) => {
+                    warn!(error = %err, "failed to install SIGTERM or SIGINT handler; waiting for Ctrl-C only");
+                    Self { unix: None }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        Self {}
+    }
+
+    async fn next(&mut self) {
+        #[cfg(unix)]
+        if let Some((term, interrupt)) = &mut self.unix {
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = interrupt.recv() => {}
+            }
+            return;
+        }
+        wait_for_ctrl_c(tokio::signal::ctrl_c()).await;
+    }
+}
+
+/// The `--ready-file` marker: created after the shutdown signal handlers are installed, removed on drop.
+struct ReadyFile(Option<PathBuf>);
+
+impl ReadyFile {
+    fn create(path: Option<&Path>) -> Result<Self, ServerError> {
+        let Some(path) = path else { return Ok(Self(None)) };
+        fs::write(path, format!("{}\n", std::process::id())).map_err(|source| ServerError::ReadyFile {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Ok(Self(Some(path.to_path_buf())))
+    }
+}
+
+impl Drop for ReadyFile {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0
+            && let Err(err) = fs::remove_file(path)
+        {
+            warn!(error = %err, path = %path.display(), "failed to remove ready file");
+        }
+    }
+}
+
+async fn wait_for_ctrl_c(signal: impl Future<Output = io::Result<()>>) {
+    if let Err(err) = signal.await {
+        warn!(error = %err, "failed to listen for Ctrl-C");
+        std::future::pending().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ctrl_c_listener_failure_does_not_trigger_shutdown() {
+        let failed = wait_for_ctrl_c(std::future::ready(Err(io::Error::other(
+            "injected listener failure",
+        ))));
+        tokio::select! {
+            biased;
+            () = failed => panic!("listener failure ended the shutdown wait"),
+            () = std::future::ready(()) => {}
+        }
+        wait_for_ctrl_c(std::future::ready(Ok(()))).await;
+    }
+}
+
+/// One NPC kill's drop outcome (Q-1240). `bundle` is the ground bundle's entity, or `None` when the
+/// kill dropped nothing (no loot owner, nothing rolled, or no room for a bundle).
+#[cfg(feature = "test-hooks")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DropOutcome {
+    pub zone: cs_storage::ZoneId,
+    pub victim: cs_proto::EntityId,
+    pub template: u32,
+    pub bundle: Option<cs_proto::EntityId>,
+}

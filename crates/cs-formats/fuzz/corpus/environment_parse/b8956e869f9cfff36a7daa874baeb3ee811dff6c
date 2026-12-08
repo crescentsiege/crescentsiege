@@ -1,0 +1,25 @@
+format = 1
+
+[sky]
+sun_d.preset]]
+id = 2
+= "base"
+role = "wet"
+lightning = [20, 40]
+rain = { densitength = [1, 0] glouds-b.ktx2"]
+
+[wtmhaer]
+snowe"
+
+[[weather.preset]]
+id = 2
+= "base"
+role = "wepreset]]
+id = 1
+role=a "bs e"
+
+[[weather.preset]]
+id = 2
+role = "wet"
+lightning = [20, 40]
+rain = { densitength = [1, 0] }

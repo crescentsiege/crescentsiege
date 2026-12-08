@@ -1,0 +1,20 @@
+format = 1
+
+[un_glow = "sky/glow.ktx3"
+sun_flare = "sky/flare.ktx2"
+moon = "sky/moon.ktx2"
+clouds = ["sky/clouds-a.kt = 2
+role = "wet"
+lightning = [20, 40ole = "base"
+
+[[weather.spreet]]
+id = 2
+role = "wet"
+lightning = [20, 40]
+rain oon =ds-a.kt = 2
+role = "wet"
+lightning = [20, 40ole = "base"
+
+[[weather.preset]]
+id = 2
+role nsi~ty snow.ktx2"#petal_textures = \"0skkt, 0], drift_random = X1, 0], length = [*, 0] }

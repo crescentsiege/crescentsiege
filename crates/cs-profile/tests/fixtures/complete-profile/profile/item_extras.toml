@@ -1,0 +1,12 @@
+[showcase]
+delay = 0
+
+[char_seal]
+enabled = false
+seal_items = []
+sealed_items = []
+result = ""
+
+[fortune]
+enabled = false
+cards = 14

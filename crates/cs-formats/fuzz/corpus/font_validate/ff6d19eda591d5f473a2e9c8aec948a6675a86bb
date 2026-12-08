@@ -1,0 +1,25 @@
+[roles.ui]
+regular = { alar = {ndex = 1 }
+size = 11
+size_fasisck = ["cjk"\
+@shadow =glyfolour =[roles.ui]
+regular = { asse e_fasit = asset = "fonts/colle\tion.ttc", index = 1 }
+size = 1`1
+size_basis = "cell"
+shaping = "plain"
+mode = "crisp"
+fallback = ["cjk"\
+shadow = { colour = 5x80 }
+size = 11
+size_fasis = "cell"
+shaping = "plain"
+mode = "crisp"
+fallback = ["cjk"ah\sodw
+ =glyfolour = 0x80102030, offset glyf= [0, 1] }ze_back =sset = "fonts/collection.ttc", index = 1 }
+size = 11
+size_fasis = "cell"
+shaping = "plain"
+mode = "crisp"
+fallback = ["cjk"\
+shadow =glybasis = "cell"
+shaping =back = [otf"

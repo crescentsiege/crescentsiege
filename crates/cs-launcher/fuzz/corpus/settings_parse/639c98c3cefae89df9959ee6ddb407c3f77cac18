@@ -1,0 +1,8 @@
+format = 1
+la_s = 1
+
+[[realm]]
+id = "alpha"
+bel ="Alpha"
+source = "file:/rpbeo/avo"
+label = "=raio"

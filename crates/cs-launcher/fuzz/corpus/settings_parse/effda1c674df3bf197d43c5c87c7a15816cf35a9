@@ -1,0 +1,14 @@
+format = 1
+lang_kif = -1
+conntioh_kif = -1
+coannections = 50
+mn_play = 3
+extra = { version = 2 }
+
+[downLoad]
+tries = "more"
+rekif = -1
+coannections = 50
+mn_play = 3
+extra = "bad/realm"
+label = "Invalid"

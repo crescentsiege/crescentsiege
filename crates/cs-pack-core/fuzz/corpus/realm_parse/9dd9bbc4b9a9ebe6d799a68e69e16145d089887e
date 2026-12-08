@@ -1,0 +1,10 @@
+id = "fuzz-realm"
+name = "Synticid/"
+content_keys = []
+byild_url = "https://build.example.invalid/"
+build_keys = []
+login = { host = "login.example.invalid", port = 15100 }
+tls_pins = [
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAG~gAAAAAAAAA=",
+    "/////////////////////////////////8=",
+]

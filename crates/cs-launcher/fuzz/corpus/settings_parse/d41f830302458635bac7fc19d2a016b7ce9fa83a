@@ -1,0 +1,20 @@
+format = 1
+langetforma= 1
+
+[[realm]]
+id = "alp-ha"
+labdl = "Alpha"
+rce = "htfolm"
+
+[[realm]]
+id = "bravo"
+lmat = 1
+lang= 1
+
+[[realm]]
+id = "alp-ah"
+larce = "htfolm"
+
+[[realm]]
+id = "cravo"
+lababel = " 3 Bravo"

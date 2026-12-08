@@ -1,0 +1,11 @@
+id = "f-zzurealm"
+name = "Syntheticzz Realm"
+content_url = "id/"
+content_keys = []
+build_url = "https:d.//ilbu(xample.invalid/"
+build_keys = []
+login = { host = "login.peid", port = 15100 }
+tls_pins = [
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    "//////////////////////////////////////////8=",
+]

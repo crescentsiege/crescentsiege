@@ -1,0 +1,2 @@
+id,hp_max,mp_max,attack,defence,accuracy,evasion,attack_interval,attack_range,cast_time,search_range,chase_range,idle_time,aggression,family,attack_style,flags,experience,menu,shop,service,feature,talk,talk_arg,quest_text,dialogue_title,repair_percent,drop_table,money_min,money_max,cast_skill,special_skill,special_chance,special_area,special_delay,heal_skill
+7,125,15,22,-3,98,15,1.5,3,0.5,8,18,3,passive_family,2,ranged,healer|guard,120,1,2,3,board,warp_list,6,npc.synthetic.quest,npc.synthetic.dialogue,75,4,12,20,19,20,120,true,2,21

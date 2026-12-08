@@ -1,0 +1,9 @@
+format = 1
+
+[sks]yu
+non = 1
+
+[weather]
+snow_texon = "sky/moon.ktx0"
+clouds = ["sky/clouds-a "sky/clouds-b.ture = "sky/ktx2snow.ktx2"
+"p

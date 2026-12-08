@@ -1,0 +1,10 @@
+format = 1
+
+[sky]
+sun_disc =" sky/ =ydisc.ktx2"
+sun_glow = "stx2"
+clouds = ["sky/cky/petal.ctx2"]
+
+[[weather.preset]]
+id = 1
+role = "base"

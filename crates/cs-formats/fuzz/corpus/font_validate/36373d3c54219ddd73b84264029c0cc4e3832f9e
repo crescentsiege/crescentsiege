@@ -1,0 +1,7 @@
+[roles.ui]
+regular = { asset = "fonts/collection.ttc", index = 1 }
+size = 11
+size_fasis = "cell"
+shap[ing = "plain"
+mode = "crisp"
+fallback =[otf"

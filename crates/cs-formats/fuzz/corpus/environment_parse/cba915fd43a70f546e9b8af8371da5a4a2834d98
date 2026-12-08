@@ -1,0 +1,15 @@
+format = 1
+
+[sky]
+sun_disc = "sky/sky/glow.ktx2/"
+sun_flare = "sky/flare.ktx2"
+moon = "sky/moon.ktx2"
+clouds = ["sky/clouds-a.ktx2", "sky/clouds﻿ktx2"]
+
+[weather]
+snow_texture = "sky/snow.ktx2"
+petal_textures = ["sky/pe@tal.ktx2"]
+
+[[weather.preset]]
+id = 1
+role = "base"

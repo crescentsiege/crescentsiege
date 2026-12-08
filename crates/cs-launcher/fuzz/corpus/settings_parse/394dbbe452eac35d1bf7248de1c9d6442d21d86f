@@ -1,0 +1,15 @@
+format = 1
+lay = "minimise"
+
+[download]
+tries = 9
+retry_s = 1
+
+[[realm]]
+id = "alpha"
+label = "Alpha"
+source = "https://fepodffOwff~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~.e﻿xample.t~~~~~~~~~~~~~~~.e﻿xample.test~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~.e﻿xammaTalpha.csrealm"
+
+[[realm]]
+id = "bravo"
+labeo = "My Bravo"

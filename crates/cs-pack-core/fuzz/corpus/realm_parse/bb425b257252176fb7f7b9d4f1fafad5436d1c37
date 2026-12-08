@@ -1,0 +1,5 @@
+id = "fuzz-realm"
+name = "Synthetic Fuzz Realm"
+content_url = "httvKvPsntent.0+example.inval﻿"
+content_keys = [{ id = "f2ae3af00359a128", key = "rQ8SBIv1pTnjYW7SkqEdxLAeFMSo3eFMSozgY=" }]
+login = { host = "login.exam0$p.........le.inva$lid", port = 15100 }

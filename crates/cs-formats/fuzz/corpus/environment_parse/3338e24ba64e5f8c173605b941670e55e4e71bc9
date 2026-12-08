@@ -1,0 +1,10 @@
+format = 1
+
+[sky]
+id = 1
+role = "base"
+
+[[weather.preset]]
+id = 2WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW
+role = { density = [0sky/flare["sky/petal.ktx2ather]snow_texture = "sk = 1
+role = "base"

@@ -1,0 +1,11 @@
+column = [
+    { name = "id", type = "u32", key = true, min = 1, max = 254 },
+    { name = "label", type = "text", nullable = true },
+    { name = "field_label", type = "text", nullable = true },
+    { name = "permissions", type = "flags", values = ["invite", "remove", "appoint", "notice", "disband", "transfer", "alliance", "symbol", "points_method", "clan_war", "donate"], default = [] },
+    { name = "chief", type = "bool", default = false },
+    { name = "max", type = "u16", default = 0 },
+    { name = "appointable", type = "bool", default = false },
+    { name = "sort", type = "u8", default = 100 },
+    { name = "external", type = "bool", default = false },
+ ]

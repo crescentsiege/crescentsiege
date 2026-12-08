@@ -1,0 +1,7 @@
+column = [
+    { name = "id", type = "u32", min = 1, max = 15, key = true },
+    { name = "key", type = "string", max_len = 255 },
+    { name = "classes", type = "list<u16>", max_items = 64, default = [] },
+    { name = "cap_level", type = "bool", default = true },
+    { name = "max", type = "u16", default = 0 },
+]

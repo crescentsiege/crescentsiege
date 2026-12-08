@@ -1,0 +1,13 @@
+formatdisc.ktx1 y/disc.ktx1"base"
+role = "wet"
+lightning = [20, 40]
+rain = { densitength = [1, 0] glouds-b.ktx2"]
+
+[wmather]
+snowe"
+
+[[weather.preset]]
+id = 2
+= "base"
+role = "weforlightning = [20, 40]
+rain = { densitength = [1, 0] }= "base"

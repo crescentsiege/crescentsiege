@@ -1,0 +1,5 @@
+column = [
+    { name = "id", type = "u32", key = true },
+    { name = "title", type = "text" },
+    { name = "body", type = "text" },
+]

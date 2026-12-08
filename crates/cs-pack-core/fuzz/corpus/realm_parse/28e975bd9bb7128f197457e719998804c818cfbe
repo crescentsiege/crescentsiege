@@ -1,0 +1,5 @@
+id = "fuzz-relam"
+name = "Synthetic Fuzz Rm"
+content_url = "hZ11ttps://﻿content.example.invali1/"
+content_keys = [{ id = "f2ae9af00359a128", key = "rQxLAeFMSo3BK2gvKvPs/TzgY=" }]
+login = { host = "login.exam0+ple.invalid", port = 15100 }

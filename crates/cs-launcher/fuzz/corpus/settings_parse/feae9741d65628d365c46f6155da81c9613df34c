@@ -1,0 +1,7 @@
+format = 1
+langetr = 1
+
+[[realm]]
+id = "alpha"
+lal = "Alpha"
+source = "https://op%4ator.example.(1est/aavo"

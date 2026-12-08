@@ -1,0 +1,37 @@
+[package]
+name = "cs-server-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0 OR MIT"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.10"
+serde = { version = "1", features = ["derive"] }
+toml = "1.2.3"
+
+[workspace]
+
+[[bin]]
+name = "gm_command"
+path = "fuzz_targets/gm_command.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "symbol_pixels"
+path = "fuzz_targets/symbol_pixels.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "entry_notices"
+path = "fuzz_targets/entry_notices.rs"
+test = false
+doc = false
+bench = false

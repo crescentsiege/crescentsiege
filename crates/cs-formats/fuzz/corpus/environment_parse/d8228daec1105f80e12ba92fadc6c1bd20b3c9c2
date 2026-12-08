@@ -1,0 +1,4 @@
+format = 1
+
+[sky]Mun_disc 0]
+rain = { density  reift = [1, 0], drift_randh = [2, 0] }

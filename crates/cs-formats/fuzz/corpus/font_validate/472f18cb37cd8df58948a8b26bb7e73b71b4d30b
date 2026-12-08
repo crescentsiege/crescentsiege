@@ -1,0 +1,5 @@
+[roles.ui]
+regular =  { colour = 0x80102030, offset = [1, 1] }
+
+[roles.cjk]
+regular = "fonts/cjk.otf"

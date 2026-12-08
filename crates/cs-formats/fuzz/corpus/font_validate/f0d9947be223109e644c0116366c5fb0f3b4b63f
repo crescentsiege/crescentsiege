@@ -1,0 +1,7 @@
+[r.ui]
+reg = 11
+size_basis = "cell"
+shaping = "pl\\\ain"
+mode = "grisp"
+fallback = ["gjk"]
+shadar = "fonts/cjktf"

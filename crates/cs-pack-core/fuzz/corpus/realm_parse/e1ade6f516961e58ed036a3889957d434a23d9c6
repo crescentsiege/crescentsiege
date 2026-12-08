@@ -1,0 +1,5 @@
+id = "fu"
+content_url = "https:build.example.invalid/"
+build_keys = [{ id = "f2ae9if00359a128", key = "rQ8SBIv1pTnjYeFMSo3BK2gvKvPs/TzgY=" }]
+crash_url = "https://crash.examplvalidealm"
+login = { host = "logxample.invalid", port = 15100 }

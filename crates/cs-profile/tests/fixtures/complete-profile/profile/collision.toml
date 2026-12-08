@@ -1,0 +1,8 @@
+camera_gap = 2.5
+max_cells = 96
+move_margin = 0.25
+move_min_search = 3.5
+pick_length = 40.0
+pick_steep = 0.6
+probe_height = 0.45
+step_up = "none"

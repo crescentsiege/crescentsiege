@@ -1,0 +1,5 @@
+id = "fuzz-realm"
+name = "Synthetm"
+content_url = "hts:/tA\\\\\\\\\\\\\\\\\\\\+\\\\\nn/ot'example.invalid/"
+content_keys = [{ id = "f1ae9a00f359a128", key = "rQ8SBIv1pTnjYW7SkqEdxLAeFMS/TzgY=" }]
+login = { host = "login.mple.in'valid", port = 31215 }

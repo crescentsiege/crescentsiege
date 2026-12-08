@@ -1,0 +1,53 @@
+# Linux gates on every push and pull request.
+name: ci
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: System packages
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev xvfb mesa-vulkan-drivers libegl1 libgl1-mesa-dri
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - name: Window smoke test (T-PLAT-01, M0 exit)
+        run: xvfb-run -a cargo run --release -p cs-client -- --smoke-test 120
+      - name: cargo deny
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+
+  # T-ARCH-01 / ARCH-010: the normative crates build and test with no GPU, window or audio stack.
+  headless-crates:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: No GPU, window or audio crates in the dependency tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          tree=$(cargo tree -e normal -p cs-formats -p cs-pack-core -p cs-profile)
+          if grep -E '^[^a-z]*(winit|wgpu|wgpu-[a-z]+|arboard|cpal|kira|x11|wayland-[a-z]+|ash|metal|glutin) ' <<<"$tree"; then
+            echo "forbidden dependency found"; exit 1
+          fi
+      - run: cargo test -p cs-formats -p cs-pack-core -p cs-profile
+

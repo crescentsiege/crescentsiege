@@ -1,0 +1,14 @@
+format = 1
+langetry_s = 1
+
+[[realm]]
+id = "alphaha"
+source = "file:								m"
+
+[[realm]]
+id = "bravo"
+label = "																		L																									L																"
+
+[[realm]]
+id = "bravo"
+label = " 3 B=ravo"

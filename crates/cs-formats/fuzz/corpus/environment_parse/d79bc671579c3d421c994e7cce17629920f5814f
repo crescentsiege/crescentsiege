@@ -1,0 +1,53 @@
+format = 1
+
+[sky]
+id = 1
+role = "base"
+
+[[weather.preset]]
+id = 2WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW
+role = { density = [0sky/flare["sky/petal.ktx2ather]snow_disc = "sk"format = 1
+
+[]
+id =e}"
+l[]
+id =e}"
+lightning P [20, 4e}"
+l[]
+id =e}"c = "sk"format = 1
+
+[]
+id =e}"
+l[]
+id =e}"
+lightning P [20, 4e}"
+l[]
+id =e}"
+lid y/c.ktx1"format = 1
+
+[]
+id =e}"
+l[]
+id =e}"
+lightning P [20, 4e}"
+l[]
+id =e}"
+lid =e}"
+lightning P [20, 4e}"
+l[]
+id =e}"
+lightning
+lid y/c.ktx1"format = 1
+
+[]
+id =e}"
+l[]
+id =e}"
+lightning P [20, 4e}"
+l[]
+id =e}"
+lid =e}"
+lightning P [20, 4e}"
+l[]
+id =e}_texture = "sk = 1
+role = "base"

@@ -1,0 +1,14 @@
+format = 1
+
+[sky]
+sun_disc = "sky/d]
+
+[[wea|her.clouds]]
+above = -1
+textures = [1, 0]
+
+[[we)ther.preset]]
+id = 1
+role = "base"
+
+[[weather..presebase"

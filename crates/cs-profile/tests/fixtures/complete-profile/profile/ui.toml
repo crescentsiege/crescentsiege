@@ -1,0 +1,16 @@
+double_click_px = 6
+repeat_delay = 0.6
+blink_period = 0.7
+caret_period = 0.45
+tooltip_delay = 0.35
+tooltip_single_line_max = 32
+message_box_modal = true
+slider_classic_offset = true
+copy_reverses_children = true
+text.wrap = "carry"
+text.shadow_multiline_regular = false
+markup.unknown = "text"
+ime_inline = false
+cursor = "image"
+linger_seconds = 15
+hide_all.restore = [{ window = "fixture_panel", when = ["party_min:2", "target", "familiar"] }]

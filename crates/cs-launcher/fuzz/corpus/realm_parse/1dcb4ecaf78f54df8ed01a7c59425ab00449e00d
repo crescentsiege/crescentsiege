@@ -1,0 +1,10 @@
+id = "fuzz-m"
+name = "Synthetic Fuzz Realm"
+content_url = "ent.example.invalid/"
+content_keys = []
+build_url = "https://build.example.invalid/"
+build_keys = []
+login = { host = "login.exampLe.invalid", port = 15099 }
+tls_pins = [
+    "AAAAAAAAAAAAAAAAAAAAAAAAIAAAAA3/realms/alpha?campaign=summer#invi//////8=",
+]

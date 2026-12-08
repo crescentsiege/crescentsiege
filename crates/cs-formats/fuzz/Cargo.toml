@@ -1,0 +1,254 @@
+[package]
+name = "cs-formats-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0 OR MIT"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.10"
+cs-formats = { path = ".." }
+
+# Not part of the engine workspace (see the root Cargo.toml `exclude`).
+[workspace]
+
+[[bin]]
+name = "character_parse"
+path = "fuzz_targets/character_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "clips_parse"
+path = "fuzz_targets/clips_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cloak_parse"
+path = "fuzz_targets/cloak_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "csb_parse"
+path = "fuzz_targets/csb_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "csv_source"
+path = "fuzz_targets/csv_source.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "environment_parse"
+path = "fuzz_targets/environment_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "glb_read"
+path = "fuzz_targets/glb_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ktx2_read"
+path = "fuzz_targets/ktx2_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mesh_read"
+path = "fuzz_targets/mesh_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "meshopt_decode"
+path = "fuzz_targets/meshopt_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "part_read"
+path = "fuzz_targets/part_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "plug_parse"
+path = "fuzz_targets/plug_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "schema_parse"
+path = "fuzz_targets/schema_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "shape_read"
+path = "fuzz_targets/shape_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "skeleton_read"
+path = "fuzz_targets/skeleton_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "table_read"
+path = "fuzz_targets/table_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "terrain_read"
+path = "fuzz_targets/terrain_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "texseq_parse"
+path = "fuzz_targets/texseq_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "timeline_read"
+path = "fuzz_targets/timeline_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "toml_source"
+path = "fuzz_targets/toml_source.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "zone_parse"
+path = "fuzz_targets/zone_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "effect_read"
+path = "fuzz_targets/effect_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fxplug_parse"
+path = "fuzz_targets/fxplug_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "glow_parse"
+path = "fuzz_targets/glow_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "audio_header"
+path = "fuzz_targets/audio_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "layout_read"
+path = "fuzz_targets/layout_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "strings_read"
+path = "fuzz_targets/strings_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "strings_source"
+path = "fuzz_targets/strings_source.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "string_format"
+path = "fuzz_targets/string_format.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "font_validate"
+path = "fuzz_targets/font_validate.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "zone_server_parse"
+path = "fuzz_targets/zone_server_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "walk_read"
+path = "fuzz_targets/walk_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "events_parse"
+path = "fuzz_targets/events_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "world_weather_parse"
+path = "fuzz_targets/world_weather_parse.rs"
+test = false
+doc = false
+bench = false

@@ -1,0 +1,6 @@
+id = "fuzz-realm"
+name = "Synthetic Fuzz Realm"
+content_url = "https:/XN--tent=[[0:0-0:0 valid/"
+content_keys = [{ id = "f2ae9af00359a128", key = "rQȫBIv0pxLAeFMSo3BK2gvKvP" }]
+crash_url = "https:realm"
+login = { host = "login.example.invalid", port = 35100 }

@@ -1,0 +1,22 @@
+format = 1
+
+[sky]
+sun_disc = "sfl
+[[weather.preset]]
+id = 1
+role = "base"
+
+[[weatheather.c?ouds]]
+above = -1
+textures = [1, 0x2"]
+
+[[weather.clouds]]
+above = -1
+textformat = 1
+ures = [1, 0]
+
+[[fl
+[[weather.preset]]
+i
+[sky]
+d

@@ -1,0 +1,8 @@
+id = "fuzz-realm"
+name = "Synthetic Fuzz Realm"
+content_url = "https://example.invamid/"
+content_keysT= [{ id = "zgY=" }]
+build_url = "https://build.example.invalid/"
+build_keys = [{ id = "f2ae9af00359a1:8", key = "rQ8SBIv1pTnYAeFMSo3BK2gvKvPs/TzgY=" }]
+crash_url = "http{://crasmple.Jinvalid/report?realm=fuzz-realm"
+lo.in = { host = "l'ogin.example.invalid", port = 15101 }

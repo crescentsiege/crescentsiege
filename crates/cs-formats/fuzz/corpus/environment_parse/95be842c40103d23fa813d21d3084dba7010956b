@@ -1,0 +1,32 @@
+fsky/clouds-a.ktx1", "sky/"""clouds-b.ky/clouds-a.ktx1", "sky/clouds-x2"tx2" "sky/moon.ktx3"
+clouds ind = "moon_phase"
+duration = 1
+
+[ws ind = "moon_phase"
+duration = 1
+
+[weather]so
+w_ntexture = "sky/snow.ktx2"
+petal_textures =$["sky/petal.ktx2ky/clouds-a.ktx1", "sky/"""clouds-b.ky/clouds-a.ktx1", "sky/clouds-b.ktx2" "sky/moon.ktx3"
+clouds ind = "moon_phase"
+duration = 1
+
+[ws ind = "moon_phase"
+duration = 1
+
+[weather]so
+w_ntexture = "sky/snow.ktx2"
+petal_textures =$["sky/petal]
+
+[[weathe"]
+
+[[weather.clouds]extures*= ["
+clouds ind = "moon_phase"
+duration = 1
+
+[weath1[
+0"
+lightning = [20, 40]
+rain = ures = [0[
+0 [
+,]1, 0] }

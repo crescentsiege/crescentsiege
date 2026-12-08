@@ -1,0 +1,3 @@
+idamnvrep-realmhost = ""
+content_keys = "https:"
+login = { host = "login.example.invalid", porz = 60400 }

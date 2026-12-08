@@ -1,0 +1,14 @@
+format = 1
+lay = "minimise"
+
+[download]
+tries = 1
+
+[[realm]]
+id = "alpha"
+label = "Alpha"
+source = "https://operat://operale.te2t/alpha.c?srea#l																																																								m																																																																													m"
+
+[[realm]]
+id = "bra2o"
+label = "My Bravo"

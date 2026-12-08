@@ -1,0 +1,11 @@
+format = 1
+lguage = ""
+bandwid= 0
+retry_s = 1
+
+[[realm]]
+id = "alpha"
+label = "Alpha"
+source = "https://oPerator.examplA.Atetrrley_a.csrl"
+
+abel = "Mzy B.avo"

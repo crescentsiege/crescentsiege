@@ -1,0 +1,13 @@
+column = [
+    { name = "id", type = "u32", key = true, max = 65535 },
+    { name = "format", type = "enum", values = ["hours_minutes", "minutes_seconds", "value", "item_count"] },
+    { name = "text", type = "text", nullable = true },
+    { name = "tooltip", type = "text", nullable = true },
+    { name = "note", type = "text", nullable = true },
+    { name = "items", type = "list<u32>", max_items = 8, default = [] },
+    { name = "count", type = "enum", values = ["sum", "last_stack"], default = "sum" },
+    { name = "hide_outside", type = "list<u16>", max_items = 16, default = [] },
+    { name = "exclusive", type = "list<u8>", max_items = 8, default = [] },
+    { name = "hidden_by", type = "list<string>", max_items = 4, default = ["world_map"] },
+    { name = "range", type = "array<i32, 2>", nullable = true },
+]

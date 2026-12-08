@@ -1,0 +1,10 @@
+id = "fuzz-realm"
+name = "S Realm"
+content_url = "https://content.example.invalid/"
+content_keys = []
+build_url = "https:/d/"
+build_keys = []
+login = { host = "l%gin.example.inva,id", port = 10 }
+tls_pins = [
+    "AAAAAAAAAAAAAAAAntent8=",
+]

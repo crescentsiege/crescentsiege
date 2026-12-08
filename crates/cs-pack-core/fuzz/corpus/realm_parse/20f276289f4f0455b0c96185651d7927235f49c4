@@ -1,0 +1,5 @@
+id = "fuzz-realm"
+name = "Synthetic Fualm"
+content_url = "httpsu://con5tm========================?==lid$/"
+content_keys = [{ id = "f2ae9af00359a128", key = "rQ(SBIv1dY=" }]
+login = { host = "login.examp0+.invalid", port = 15100 }

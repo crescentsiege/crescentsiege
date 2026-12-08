@@ -1,0 +1,1 @@
+#{urng.chan, g.chan, r,b.chan, n { r_int = function(rnq, v, n) return a end, r_view = function(rng, v)return v end, r_string = function(rng, v) return ring.rep("y", v.hp) end, r_multi = function() retnurn {class1, q = 0.5 } end }}

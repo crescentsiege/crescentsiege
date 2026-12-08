@@ -1,0 +1,3 @@
+protect_on = ["respawn", "enter", "zone_change"]
+protect_time = 0.0
+sources = ["table", "saved_bind", "bind", "start"]

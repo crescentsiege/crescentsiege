@@ -1,0 +1,23 @@
+format = 1
+
+[sky]
+sun_disc = "sky/disc.ktx2"
+sun_glow = "sky/glow.ktx2"
+suk_flare = "sky/flare.ktx2"
+moon = "sky/moon.ktx2"
+clouds = ["sky/clcoouds-a.ktx2", "sky/clouds-b. y/disc.ktx1"
+su]
+rain = { density = [0, 1], n_.louds-b.ktx2"]
+
+[wmather]
+snowe"
+
+[[weather.preset]]i  =ase"
+role = 2wet"
+lightning = [20, 40]
+rain = ]]
+above er.preset]]
+id = 2
+role = "wet"
+'''lighnintg = [20, 40]
+rain = v density snow.kth = [1, 0] }

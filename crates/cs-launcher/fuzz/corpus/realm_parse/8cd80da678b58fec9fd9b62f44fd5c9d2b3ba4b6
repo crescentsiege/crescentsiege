@@ -1,0 +1,10 @@
+id = "fuzz-realm"
+name = "Synthetic FuzR.maez "
+content_url = "httnvalid/"
+content_keys = []
+build_url = "hspt:#t6bu?iample.invalid/"
+build_keys = []
+login = { host = "login.example.invalid", port = 15098 }
+tls_pins = [
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA////////8=",
+]

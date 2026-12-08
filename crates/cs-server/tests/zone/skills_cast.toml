@@ -1,0 +1,310 @@
+[[row]]
+id = 1
+name = "test.slow"
+aim = "target"
+affects = "enemies"
+range = 0.5
+cast_time = 2
+cooldown = 2
+cooldown_group = 1
+mp_cost = 4
+item = 9001
+
+[[row]]
+id = 2
+name = "test.background"
+aim = "self"
+affects = "self"
+cast_slot = "background"
+cast_time = 0.5
+cooldown = 1
+
+[[row]]
+id = 3
+name = "test.heal"
+aim = "friend_or_self"
+affects = "friends"
+range_mode = "unlimited"
+cooldown = 1
+
+[[row]]
+id = 4
+name = "test.miss"
+aim = "target"
+affects = "enemies"
+range_mode = "unlimited"
+cooldown = 0.5
+cooldown_group = 4
+flight_speed = 2
+
+[[row]]
+id = 5
+name = "test.replace_miss"
+aim = "self"
+affects = "self"
+cooldown = 5
+cooldown_group = 4
+
+[[row]]
+id = 6
+name = "test.flight"
+aim = "target"
+affects = "enemies"
+range_mode = "unlimited"
+flight_speed = 4
+
+[[row]]
+id = 7
+name = "test.ground"
+aim = "ground"
+affects = "enemies"
+range_mode = "unlimited"
+flight_speed = 4
+cooldown = 0.1
+
+[[row]]
+id = 8
+name = "test.capped"
+aim = "ground"
+affects = "enemies"
+range_mode = "unlimited"
+flight_speed = 0.001
+
+[[row]]
+id = 9
+name = "test.interrupted"
+aim = "target"
+affects = "enemies"
+range_mode = "unlimited"
+cast_time = 2
+cast_keep = 0
+cooldown = 10
+mp_cost = 4
+
+[[row]]
+id = 10
+name = "test.retained"
+aim = "target"
+affects = "enemies"
+range = 1
+cast_time = 2
+cast_keep = 100
+cooldown = 10
+mp_cost = 4
+
+[[row]]
+id = 11
+name = "test.unknown_skill"
+required = 99
+hp_cost = 100
+aim = "ground"
+
+[[row]]
+id = 12
+name = "test.weapon"
+weapon_any = true
+hp_cost = 100
+
+[[row]]
+id = 13
+name = "test.costs"
+mp_cost = 51
+hp_cost = 100
+item = 9001
+
+[[row]]
+id = 14
+name = "test.health"
+hp_cost = 100
+item = 9001
+
+[[row]]
+id = 15
+name = "test.item"
+require_item = 9001
+
+[[row]]
+id = 16
+name = "test.zone"
+zones = [2]
+weapon_any = true
+
+[[row]]
+id = 17
+name = "test.own_status"
+aim = "own_status"
+affects = "self"
+
+[[row]]
+id = 18
+name = "test.party_pick"
+aim = "party_pick"
+affects = "party"
+
+[[row]]
+id = 19
+name = "test.dead_friend"
+aim = "target"
+affects = "dead_friends"
+range_mode = "unlimited"
+
+[[row]]
+id = 20
+name = "test.rule_check"
+aim = "self"
+affects = "self"
+
+[[row]]
+id = 21
+name = "test.dead_item_spell"
+aim = "self"
+affects = "self"
+flags = ["usable_dead"]
+item = 9001
+required = 99
+
+[[row]]
+id = 22
+name = "test.dead_item_cost"
+aim = "self"
+affects = "self"
+flags = ["usable_dead"]
+required = 99
+hp_cost = 1
+
+[[row]]
+id = 23
+name = "test.target_or_self"
+aim = "target_or_self"
+affects = "npcs"
+range_mode = "unlimited"
+
+[[row]]
+id = 24
+name = "test.other_friend"
+aim = "target"
+affects = "friends_other"
+range_mode = "unlimited"
+
+[[row]]
+id = 25
+name = "test.clan"
+aim = "target"
+affects = "clan"
+range_mode = "unlimited"
+
+[[row]]
+id = 26
+name = "test.everyone"
+aim = "around_self"
+affects = "everyone"
+cooldown = 1
+
+[[row]]
+id = 27
+name = "test.owner"
+aim = "target"
+affects = "owner"
+range_mode = "unlimited"
+
+[[row]]
+id = 28
+name = "test.miss_now"
+aim = "target"
+affects = "enemies"
+range_mode = "unlimited"
+cooldown = 2
+
+[[row]]
+id = 29
+name = "test.empty_area"
+aim = "ground"
+affects = "enemies"
+range_mode = "unlimited"
+cooldown = 1
+
+[[row]]
+id = 30
+name = "test.global_only"
+aim = "self"
+affects = "self"
+cooldown_group = 1
+
+[[row]]
+id = 31
+name = "test.instant"
+aim = "self"
+affects = "self"
+
+[[row]]
+id = 32
+name = "test.use_ground"
+aim = "ground"
+affects = "enemies"
+range_mode = "unlimited"
+required = 99
+item = 9001
+
+[[row]]
+id = 33
+name = "test.dead_timed"
+aim = "self"
+affects = "self"
+flags = ["usable_dead"]
+cast_time = 2
+
+[[row]]
+id = 34
+name = "test.auto"
+aim = "target"
+affects = "enemies"
+range = 5
+
+[[row]]
+id = 35
+name = "test.background_second"
+aim = "self"
+affects = "self"
+cast_slot = "background"
+cast_time = 0.5
+
+[[row]]
+id = 36
+name = "test.background_third"
+aim = "self"
+affects = "self"
+cast_slot = "background"
+cast_time = 0.5
+
+[[row]]
+id = 37
+name = "test.quest_skill"
+quest = 5
+
+[[row]]
+id = 38
+name = "test.potion"
+aim = "self"
+affects = "self"
+cast_slot = "background"
+cast_time = 0.5
+cooldown = 1
+flags = ["locks_background"]
+
+[[row]]
+id = 39
+name = "test.party_pick"
+aim = "party_pick"
+affects = "party"
+
+[[row]]
+id = 147
+name = "test.random_over_time"
+aim = "around_self"
+affects = "friends"
+
+[[row]]
+id = 148
+name = "test_shared_slot"
+aim = "target"
+affects = "friends"

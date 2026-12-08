@@ -1,0 +1,1180 @@
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use cs_audio::{
+    listener::{Attenuation, Pan},
+    mixer::{Config as AudioConfig, Reverb},
+};
+use cs_formats::character::descriptor::LodThresholds;
+use cs_formats::mesh::{Material, MaterialDefaults, TextureSource};
+use cs_pack_core::{AssetId, AssetKind, ResolvedAsset, Resolver, Role};
+use cs_profile::engine::items::ItemProfile;
+use cs_profile::engine::looks::{PART_SLOTS, PLUG_SLOTS};
+use cs_profile::engine::{audio, engine_tables, profile_schema};
+use cs_profile::{EngineTables, Profile, ProfileSchema, ProfileSource, ProfileValue, SourceError};
+use cs_render::GpuDevice;
+use cs_render::material::{MaterialClock, MaterialTextures, MaterialViews};
+use cs_render::mesh::{MeshCache, MeshCacheConfig, MeshHandle, MeshProfileSettings};
+use cs_render::passes::PassSettings;
+use cs_render::settings::{ProfileSettings, Quality, RenderSettings};
+use cs_render::shading::{LightingSettings, VisibilitySettings};
+use cs_render::texture::{LoadState, TextureAsset, TextureCache, TextureCacheConfig, TextureQualities};
+pub use cs_render::texture::{TextureGroup, TextureGroups};
+use cs_script::profile::RuleLoader;
+use cs_script::{ScriptHost, Side};
+use cs_world::animation::SpeedLimits;
+
+use super::profile_overrides;
+
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+pub const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Loads a client profile, validating the rule exports and retaining a sandbox when scripts are present.
+pub fn load_item_profile(
+    source: &dyn ProfileSource,
+    schema: &ProfileSchema,
+    tables: &EngineTables,
+) -> Result<(ItemProfile, Option<ScriptHost>)> {
+    // Profile API 1.0 predates rule binding: its scripts are not bound or checked, as before ARCH-055, so
+    // releases packed for 1.0 keep loading. Errors in the manifest itself are reported by the full load.
+    let api_1_0 = source
+        .read(cs_profile::MANIFEST_ID, cs_profile::MAX_FILE_BYTES)
+        .ok()
+        .and_then(|bytes| cs_profile::Manifest::parse(&bytes).ok())
+        .is_some_and(|manifest| manifest.profile_api.major == 1 && manifest.profile_api.minor == 0);
+    if api_1_0 {
+        return Ok((ItemProfile::load(source, schema, tables)?, None));
+    }
+    let mut loader = RuleLoader::new(Side::Client).with_table_source(source);
+    let items = ItemProfile::load_with_rule_exports(source, schema, tables, |profile, file, bytes| {
+        let mut names = loader.exports(profile, file, bytes)?;
+        // Keep unknown names so the profile loader reports them with the asset ID.
+        names.retain(|name| cs_profile::rules::engine_rule(name).is_none_or(|rule| rule.client_side));
+        Ok(names)
+    })?;
+    let chunks = loader.take_chunks();
+    let rules = if chunks.is_empty() {
+        None
+    } else {
+        Some(loader.load(items.profile(), &chunks)?)
+    };
+    Ok((items, rules))
+}
+
+/// Resolved release profile and the settings derived from it.
+#[derive(Debug, Clone)]
+pub struct RuntimeProfile {
+    pub profile: Profile,
+    pub items: Arc<ItemProfile>,
+    /// Client-side rule sandbox for this profile, when it ships scripts.
+    pub rules: Option<Arc<Mutex<ScriptHost>>>,
+    pub render: ProfileSettings,
+    pub material: MaterialDefaults,
+    pub lighting: LightingSettings,
+    pub(crate) visibility: VisibilitySettings,
+    pub(crate) passes: PassSettings,
+    pub(crate) mesh: MeshProfileSettings,
+    pub(crate) speed: SpeedLimits,
+    pub(crate) lod: LodThresholds,
+    pub(crate) part_slots: Vec<String>,
+    pub(crate) plug_slots: Vec<String>,
+}
+
+impl RuntimeProfile {
+    /// Loads the release profile or engine defaults with optional development overrides.
+    pub fn load(resolver: &Resolver, overrides: &[String]) -> Result<Self> {
+        let schema = profile_schema()?;
+        let tables = engine_tables()?;
+        let source = ReleaseProfile(resolver);
+        let (mut items, mut rules) = if resolver.get(&cs_profile::MANIFEST_ID.parse()?).is_some() {
+            load_item_profile(&source, &schema, &tables)?
+        } else {
+            (
+                ItemProfile::from_profile(Profile::defaults(&schema, &tables), &tables)?,
+                None,
+            )
+        };
+        if !overrides.is_empty() {
+            (items, rules) = profile_overrides::apply(items, &source, &schema, &tables, overrides)?;
+        }
+        let profile = items.profile().clone();
+        let slots = |key| -> Result<Vec<String>> {
+            let mut names = Vec::new();
+            for value in profile.list(key).unwrap_or_default() {
+                if let ProfileValue::Str(name) = value {
+                    if name.is_empty()
+                        || name.chars().any(char::is_control)
+                        || (key == PART_SLOTS
+                            && !name
+                                .bytes()
+                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'))
+                    {
+                        return Err(format!("{key} has an invalid slot name {name:?}").into());
+                    }
+                    if names.contains(name) {
+                        return Err(format!("{key} repeats slot {name:?}").into());
+                    }
+                    names.push(name.clone());
+                }
+            }
+            Ok(names)
+        };
+        Ok(Self {
+            render: ProfileSettings::from_profile(&profile)?,
+            material: cs_render::material::defaults_from_profile(&profile)?,
+            lighting: LightingSettings::from_profile(&profile),
+            visibility: VisibilitySettings::from_profile(&profile),
+            passes: PassSettings::from_profile(&profile)?,
+            mesh: MeshProfileSettings::from_profile(&profile),
+            speed: SpeedLimits::from_profile(&profile)?,
+            // A descriptor without thresholds stays at full detail in the asset editor.
+            lod: LodThresholds::new(vec![vec![f32::MAX]])?,
+            part_slots: slots(PART_SLOTS)?,
+            plug_slots: slots(PLUG_SLOTS)?,
+            profile,
+            items: Arc::new(items),
+            rules: rules.map(|host| Arc::new(Mutex::new(host))),
+        })
+    }
+}
+
+/// Builds the shared sound mixer configuration from a loaded profile.
+pub fn audio_config(profile: &Profile) -> AudioConfig {
+    let defaults = AudioConfig::default();
+    let number = |key, default| profile.float(key).map_or(default, |value| value as f32);
+    AudioConfig {
+        max_voices: profile
+            .int(audio::MAX_VOICES)
+            .and_then(|n| u16::try_from(n).ok())
+            .unwrap_or(defaults.max_voices),
+        attenuation: Attenuation {
+            min_distance: number(audio::MIN_DISTANCE, defaults.attenuation.min_distance),
+            rolloff: number(audio::ROLLOFF, defaults.attenuation.rolloff),
+            max_distance: number(audio::MAX_DISTANCE, defaults.attenuation.max_distance),
+            pan: if profile.str(audio::PAN) == Some("linear") {
+                Pan::Linear
+            } else {
+                Pan::EqualPower
+            },
+            rear_gain: number(audio::REAR_GAIN, defaults.attenuation.rear_gain),
+        },
+        reverb: if profile.str(audio::REVERB) == Some("hall") {
+            Reverb::Hall
+        } else {
+            Reverb::Off
+        },
+    }
+}
+
+/// Exposes client-visible release assets through the profile and table reader interface.
+#[derive(Debug)]
+pub struct ReleaseProfile<'a>(pub &'a Resolver);
+
+impl ReleaseProfile<'_> {
+    fn get(&self, id: &AssetId) -> Option<&ResolvedAsset> {
+        // Server-only entries remain in the manifest even when their blobs were never downloaded.
+        self.0.get(id).filter(|asset| asset.entry().role != Role::Server)
+    }
+}
+
+impl ProfileSource for ReleaseProfile<'_> {
+    fn is_excluded(&self, id: &str) -> bool {
+        id.parse()
+            .ok()
+            .and_then(|id| self.0.get(&id))
+            .is_some_and(|asset| asset.entry().role == Role::Server)
+    }
+
+    fn asset_kind(&self, id: &str) -> Option<AssetKind> {
+        self.get(&id.parse().ok()?).map(|asset| asset.entry().kind)
+    }
+
+    fn list(&self, prefix: &str) -> std::result::Result<Vec<String>, SourceError> {
+        Ok(self
+            .0
+            .assets_for(Role::Client)
+            .map(|asset| asset.entry().id.as_str())
+            .filter(|id| id.starts_with(prefix))
+            .map(str::to_owned)
+            .collect())
+    }
+
+    fn read(&self, id: &str, max_bytes: usize) -> std::result::Result<Vec<u8>, SourceError> {
+        let key = id.parse().map_err(|_| SourceError::InvalidAssetId(id.into()))?;
+        let asset = self.get(&key).ok_or_else(|| SourceError::NotFound(id.into()))?;
+        let len = asset.entry().size;
+        if len > max_bytes as u64 {
+            return Err(SourceError::TooLarge {
+                id: id.into(),
+                len,
+                max: max_bytes,
+            });
+        }
+        self.0.read(&key).map_err(|error| SourceError::Io {
+            id: id.into(),
+            message: error.to_string(),
+        })
+    }
+}
+
+/// [`ReleaseProfile`] that holds its release, for readers kept beyond one call (the effect library a scene keeps).
+#[derive(Debug, Clone)]
+pub(crate) struct SharedRelease(pub Arc<Resolver>);
+
+impl ProfileSource for SharedRelease {
+    fn is_excluded(&self, id: &str) -> bool {
+        ReleaseProfile(&self.0).is_excluded(id)
+    }
+
+    fn asset_kind(&self, id: &str) -> Option<AssetKind> {
+        ReleaseProfile(&self.0).asset_kind(id)
+    }
+
+    fn list(&self, prefix: &str) -> std::result::Result<Vec<String>, SourceError> {
+        ReleaseProfile(&self.0).list(prefix)
+    }
+
+    fn read(&self, id: &str, max_bytes: usize) -> std::result::Result<Vec<u8>, SourceError> {
+        ReleaseProfile(&self.0).read(id, max_bytes)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("prerequisite missing: {0}")]
+pub struct PrerequisiteMissing(pub String);
+
+/// Reads a mounted asset after checking its declared kind.
+pub fn read_kind(resolver: &Resolver, id: &AssetId, kind: AssetKind) -> Result<Vec<u8>> {
+    let asset = resolver
+        .get(id)
+        .ok_or_else(|| PrerequisiteMissing(id.to_string()))?;
+    if asset.entry().kind != kind {
+        return Err(format!("{id} is {}, expected {kind}", asset.entry().kind).into());
+    }
+    Ok(resolver.read(id)?)
+}
+
+/// A mounted release and its scene mesh and texture caches.
+#[derive(Debug)]
+pub struct Assets {
+    pub resolver: Arc<Resolver>,
+    pub gpu: GpuDevice,
+    pub meshes: MeshCache,
+    pub textures: TextureCache,
+    /// Transient views keyed by a host-supplied runtime identifier outside the package namespace.
+    pub runtime_textures: std::collections::BTreeMap<String, wgpu::TextureView>,
+    /// The group qualities of SET-021. Loads apply a change; [`Self::set_texture_quality`]
+    /// applies it at once.
+    pub texture_groups: TextureGroups,
+    pub profile: RuntimeProfile,
+    pub part_ids: Vec<AssetId>,
+    /// Seed override for a capture host. Live scenes use their regular seed.
+    pub capture_effect_seed: Option<u64>,
+    /// The host's shared worker pool (ENG-042), which the scenes made from these assets run their loads on. A host
+    /// without one leaves it `None`, and each scene then starts a small pool of its own when it first needs one.
+    pub tasks: Option<crate::tasks::TaskSender>,
+    pub(crate) visibility: std::cell::Cell<f64>,
+    /// Set by [`Self::with_streamed_loads`]: loaders return without waiting for their textures and meshes.
+    stream_loads: bool,
+    /// Meshes requested since [`Self::start_mesh_recording`], in request order (ENG-077).
+    mesh_recording: Option<Vec<MeshHandle>>,
+    /// REN-003's per-frame upload budget (`render.upload_budget_mib`), which a frame's mesh and texture uploads
+    /// share.
+    pub(crate) upload_budget: usize,
+    /// What the current frame has left of [`Self::upload_budget`] since [`Self::begin_upload_frame`]; `None` for a
+    /// host that does not count frames, where each upload call has the whole budget.
+    upload_left: Option<usize>,
+}
+
+impl Assets {
+    pub fn new(
+        gpu: GpuDevice,
+        resolver: Arc<Resolver>,
+        profile: RuntimeProfile,
+        settings: &RenderSettings,
+    ) -> Result<Self> {
+        let mesh_source = Arc::clone(&resolver);
+        let texture_source = Arc::clone(&resolver);
+        let meshes = MeshCache::with_colour_pipeline(
+            gpu.clone(),
+            MeshCacheConfig::from_settings(settings),
+            profile.render.color_pipeline,
+            move |id| read_kind(&mesh_source, id, AssetKind::Mesh).map_err(|error| error.to_string()),
+        )?;
+        let mut texture_config = TextureCacheConfig::from_settings(settings, profile.render.color_pipeline);
+        texture_config.reduce_min_side = profile
+            .profile
+            .int(cs_profile::engine::render::REDUCE_MIN_SIDE)
+            .and_then(|side| u16::try_from(side).ok())
+            .unwrap_or(texture_config.reduce_min_side);
+        let textures = TextureCache::new(gpu.clone(), texture_config, move |id| {
+            read_kind(&texture_source, id, AssetKind::Texture).map_err(|error| error.to_string())
+        })?;
+        let part_ids = resolver
+            .assets_for(Role::Both)
+            .filter(|asset| asset.entry().kind == AssetKind::Part)
+            .map(|asset| asset.entry().id.clone())
+            .collect();
+        Ok(Self {
+            resolver,
+            gpu,
+            meshes,
+            textures,
+            runtime_textures: Default::default(),
+            texture_groups: TextureGroups::default(),
+            profile,
+            part_ids,
+            capture_effect_seed: None,
+            tasks: None,
+            visibility: std::cell::Cell::new(1.0),
+            stream_loads: false,
+            mesh_recording: None,
+            upload_budget: settings.upload_budget,
+            upload_left: None,
+        })
+    }
+
+    pub(crate) fn runtime_texture(&self, id: &str) -> Option<cs_render::material::MaterialTexture> {
+        Some(cs_render::material::MaterialTexture {
+            view: self.runtime_textures.get(id)?.clone(),
+            uv_scale: [1.0; 2],
+        })
+    }
+
+    /// Applies the texture quality settings while playing (SET-003 `reload`): new loads use them
+    /// from now on, and every resident texture whose effective quality changed is prepared again
+    /// (ENG-066). Returns how many textures were queued.
+    pub fn set_texture_quality(&mut self, overall: Quality, groups: TextureGroups) -> usize {
+        self.texture_groups = groups;
+        self.textures.set_qualities(TextureQualities { overall, groups })
+    }
+
+    /// Runs `load` with its texture requests counted for `group` (SET-021): each texture uses
+    /// the highest quality among the groups that requested it.
+    pub fn with_texture_group<T>(
+        &mut self,
+        group: Option<TextureGroup>,
+        load: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let overall = self.textures.quality();
+        self.set_texture_quality(overall, self.texture_groups);
+        let previous = self.textures.set_request_group(group);
+        let result = load(self);
+        self.textures.set_request_group(previous);
+        result
+    }
+
+    /// Runs `load` for the group whose setting is `quality`, a field of [`Self::texture_groups`].
+    /// When groups share a setting the first of characters, objects and terrain is used, so
+    /// callers for objects and terrain use [`Self::with_texture_group`].
+    pub fn with_texture_quality<T>(
+        &mut self,
+        quality: Option<Quality>,
+        load: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let group = TextureGroup::ALL
+            .into_iter()
+            .find(|&group| self.texture_groups.get(group) == quality);
+        self.with_texture_group(group, load)
+    }
+
+    /// Runs `load` with its texture and mesh requests streamed: the loaders it calls request them and return
+    /// without waiting, so a loading screen keeps animating while they load (ENG-070) and play never waits for
+    /// an asset first used there (ENG-071). Behind the loading screen the caller waits for them elsewhere, as zone
+    /// entry does through the loading tracker (ENG-077); either way the host uploads them each frame within
+    /// budget ([`Self::upload_pending`]). A texture that fails draws its stand-in, a mesh nothing (ENG-056).
+    pub fn with_streamed_loads<T>(&mut self, load: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let previous = std::mem::replace(&mut self.stream_loads, true);
+        let result = load(self);
+        self.stream_loads = previous;
+        result
+    }
+
+    /// Waits until no texture load or upload is pending, unless loads are streamed
+    /// ([`Self::with_streamed_loads`]).
+    pub(crate) fn finish_textures(&mut self) -> Result<()> {
+        if !self.stream_loads {
+            self.textures.finish_pending(LOAD_TIMEOUT)?;
+        }
+        Ok(())
+    }
+
+    /// Waits for one texture only, until it is ready or failed, also while textures are streamed: for a
+    /// loader that must read the texture on the CPU. Other textures make progress meanwhile.
+    pub(crate) fn finish_texture(&mut self, texture: &cs_render::TextureHandle) -> Result<()> {
+        let deadline = std::time::Instant::now() + LOAD_TIMEOUT;
+        loop {
+            self.textures.upload_frame()?;
+            if texture.state() != LoadState::Loading {
+                return Ok(());
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() || !self.textures.has_pending_work() {
+                return Err(format!("texture {} did not finish loading", texture.id()).into());
+            }
+            self.textures.wait_for_worker(remaining)?;
+        }
+    }
+
+    /// Starts a frame's uploads: from here until the next call, every upload call of these assets
+    /// ([`Self::upload_textures`], [`Self::upload_pending`]) shares one REN-003 budget, so a frame that uploads on
+    /// several paths (the texture-quality reload, the scene's streamed loads, the entities' outfits) spends it at
+    /// most once. A host calls it once per frame, before any of them.
+    pub fn begin_upload_frame(&mut self) {
+        self.upload_left = Some(self.upload_budget);
+    }
+
+    /// What this frame may still upload.
+    fn upload_limit(&self) -> usize {
+        self.upload_left.unwrap_or(self.upload_budget)
+    }
+
+    fn spend_upload(&mut self, bytes: usize) {
+        if let Some(left) = &mut self.upload_left {
+            *left = left.saturating_sub(bytes);
+        }
+    }
+
+    /// Uploads pending texture work, including textures being prepared again, within what the frame has left of
+    /// its budget; never blocks (TEX-014, REN-003).
+    pub fn upload_textures(&mut self) -> Result<usize> {
+        let uploaded = self.textures.upload_frame_within(self.upload_limit())?;
+        self.spend_upload(uploaded);
+        Ok(uploaded)
+    }
+
+    /// Uploads pending mesh work and then pending texture work, where there is any, together within what the
+    /// frame has left of its budget; never blocks (REN-003). What streamed loads ([`Self::with_streamed_loads`])
+    /// requested becomes resident this way.
+    pub fn upload_pending(&mut self) -> Result<usize> {
+        let limit = self.upload_limit();
+        let mut uploaded = 0;
+        if self.meshes.has_pending_work() {
+            uploaded += self.meshes.upload_frame_within(limit)?;
+        }
+        if self.textures.has_pending_work() {
+            uploaded += self
+                .textures
+                .upload_frame_within(limit.saturating_sub(uploaded))?;
+        }
+        self.spend_upload(uploaded);
+        Ok(uploaded)
+    }
+
+    /// Starts recording every mesh requested from now on, including requests that share a cached entry, so a
+    /// caller can learn which meshes a load asked for (ENG-077's zone entry). Restarting discards what was
+    /// recorded.
+    pub fn start_mesh_recording(&mut self) {
+        self.mesh_recording = Some(Vec::new());
+    }
+
+    /// Stops recording and returns a handle for each mesh request made since [`Self::start_mesh_recording`], in
+    /// request order and with repeats; empty when not recording.
+    pub fn finish_mesh_recording(&mut self) -> Vec<MeshHandle> {
+        self.mesh_recording.take().unwrap_or_default()
+    }
+
+    pub fn read(&self, id: &str, kind: AssetKind) -> Result<Vec<u8>> {
+        read_kind(&self.resolver, &id.parse()?, kind)
+    }
+
+    pub(crate) fn request_mesh(&mut self, id: AssetId) -> Result<MeshHandle> {
+        if self.resolver.get(&id).is_none() {
+            return Err(PrerequisiteMissing(id.to_string()).into());
+        }
+        let handle = self.meshes.load(id);
+        if let Some(recording) = &mut self.mesh_recording {
+            recording.push(handle.clone());
+        }
+        Ok(handle)
+    }
+
+    /// Requests a mesh a scene draws, which needs only its GPU copy: the caller reads what it needs on the CPU
+    /// (bounds, collision, picking) from the file it parsed itself. Waits for it unless loads are streamed
+    /// ([`Self::with_streamed_loads`]); a mesh that fails, or is still loading, draws nothing (ENG-056), so a
+    /// failure does not fail the caller. cs-render logs a failed load once.
+    pub fn load_mesh(&mut self, id: AssetId) -> Result<MeshHandle> {
+        let handle = self.request_mesh(id)?;
+        if !self.stream_loads {
+            self.meshes.finish(&handle, LOAD_TIMEOUT)?;
+        }
+        Ok(handle)
+    }
+
+    pub fn mesh(&mut self, id: AssetId) -> Result<MeshHandle> {
+        let handle = self.request_mesh(id)?;
+        self.meshes.finish(&handle, LOAD_TIMEOUT)?;
+        if let Some(error) = handle.error() {
+            return Err(format!("{}: {error}", handle.id()).into());
+        }
+        Ok(handle)
+    }
+
+    pub fn mesh_counts(&self) -> cs_render::resources::CacheCounts {
+        self.meshes.counts()
+    }
+
+    pub fn texture_counts(&self) -> cs_render::resources::CacheCounts {
+        self.textures.counts()
+    }
+
+    pub fn texture_upload_pending_bytes(&self) -> usize {
+        self.textures.upload_pending_bytes()
+    }
+
+    pub fn prune(&mut self) {
+        self.meshes.prune();
+        self.textures.prune();
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Textures {
+    textures: MaterialTextures,
+    required: Vec<TextureAsset>,
+    clock: MaterialClock,
+}
+
+impl Textures {
+    pub fn load(material: &Material, assets: &mut Assets) -> Result<Self> {
+        let ids: Vec<&str> = match &material.texture {
+            TextureSource::None => Vec::new(),
+            TextureSource::Single(id) => vec![id],
+            TextureSource::Frames { frames, .. } => frames.iter().filter_map(Option::as_deref).collect(),
+        };
+        let required = ids
+            .into_iter()
+            .chain(material.texture2.iter().map(|stage| stage.texture.as_str()))
+            .map(|id| {
+                let key = id.parse()?;
+                if assets.resolver.get(&key).is_none() {
+                    return Err(PrerequisiteMissing(id.to_owned()).into());
+                }
+                Ok(assets.textures.load_asset(key))
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            textures: MaterialTextures::load(material, &mut assets.textures)?,
+            required,
+            clock: MaterialClock::default(),
+        })
+    }
+
+    pub(crate) fn loading(&self) -> bool {
+        self.required
+            .iter()
+            .any(|asset| asset.state() == LoadState::Loading)
+    }
+
+    pub fn check(&self) -> Result<()> {
+        for asset in &self.required {
+            let is_2d = |handle: &cs_render::TextureHandle| {
+                handle
+                    .info()
+                    .is_some_and(|info| info.view_dimension == wgpu::TextureViewDimension::D2)
+            };
+            let valid_shape = match asset {
+                TextureAsset::Static(handle) => is_2d(handle),
+                TextureAsset::Sequence(sequence) => {
+                    sequence.frames().is_some_and(|frames| frames.iter().all(is_2d))
+                }
+            };
+            if asset.state() != LoadState::Ready || !valid_shape {
+                return Err(format!("texture {} failed to load as a 2D material texture", asset.id()).into());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn views(&mut self, elapsed: Duration, fixed: bool) -> MaterialViews {
+        if fixed {
+            self.clock = MaterialClock::default();
+        }
+        self.clock.advance(elapsed, &self.textures);
+        self.textures.views(&self.clock)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{num::NonZeroU64, path::Path};
+
+    use cs_formats::mesh::{Address, AlphaTest, Comparison, Filter, MipFilter};
+    use cs_formats::table::{NoResolver, RowInput, TableBuilder};
+    use cs_pack_core::{
+        BlobStore, Channel, ClientVersions, Limits, PackageAsset, PackageBuilder, ReleaseIdentity,
+        ReleaseManifest, ReleasePackage,
+    };
+    use cs_profile::{FolderSource, Origin};
+    use cs_render::settings::Multisampling;
+    use cs_script::{CallError, Value, View};
+    use semver::Version;
+    use time::OffsetDateTime;
+
+    use super::*;
+
+    const CLIENT_RULE: &str = "profile/rules/visuals.luau";
+    const SERVER_RULE: &str = "profile/rules/server.luau";
+    const SERVER_TABLE: &str = "tables/respawn_points.cstbl";
+    const VISUALS: &str = "
+        assert(rules.derive_stats == nil)
+        assert(tables.respawn_points == nil)
+        return { weapon_visuals = function(item)
+            return { hit_effect = item.id + tables.levels:count() }
+        end }
+    ";
+
+    fn resolve_package(store: &BlobStore, builder: PackageBuilder<'_>) -> Resolver {
+        let (manifest, manifest_hash) = builder.build().unwrap();
+        let release = ReleaseManifest::new(
+            ReleaseIdentity {
+                realm: "synthetic".parse().unwrap(),
+                channel: Channel::default(),
+                release: NonZeroU64::MIN,
+            },
+            OffsetDateTime::UNIX_EPOCH,
+            vec![ReleasePackage {
+                name: manifest.name().clone(),
+                version: manifest.version().clone(),
+                manifest_hash,
+            }],
+            ClientVersions {
+                minimum: Version::new(0, 0, 0),
+                recommended: Version::new(0, 0, 0),
+            },
+        )
+        .unwrap();
+        Resolver::resolve(&release, store, &super::super::supported_formats()).unwrap()
+    }
+
+    #[test]
+    fn eng_050_054_cache_keys_keep_asset_ids_distinct_when_blobs_match() {
+        use cs_formats::strings;
+        use cs_render::resources::ResourceCache;
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = BlobStore::new(directory.path(), Limits::default());
+        let mut builder =
+            PackageBuilder::new(&store, "test.shared-blob".parse().unwrap(), Version::new(1, 0, 0));
+        let source = strings::parse_source("en", "fixture", b"'fixture.label' = 'Sample'").unwrap();
+        let bytes = strings::write(&source).unwrap();
+        let first: AssetId = "strings/en/fixture.csstr".parse().unwrap();
+        let alias: AssetId = "strings/en/fixture-copy.csstr".parse().unwrap();
+        for id in [&first, &alias] {
+            builder
+                .add_asset(PackageAsset {
+                    id: id.clone(),
+                    kind: AssetKind::Strings,
+                    role: Role::Client,
+                    bytes: &bytes,
+                    format: strings::FORMAT_VERSION,
+                    already_compressed: false,
+                })
+                .unwrap();
+        }
+        let resolver = resolve_package(&store, builder);
+        assert_eq!(
+            resolver.get(&first).unwrap().entry().hash,
+            resolver.get(&alias).unwrap().entry().hash
+        );
+        let wrong_kind = read_kind(&resolver, &first, AssetKind::Mesh).unwrap_err();
+        assert!(wrong_kind.to_string().contains("is strings, expected mesh"));
+        let load = |id: &AssetId| -> Result<Vec<u8>> { read_kind(&resolver, id, AssetKind::Strings) };
+        let mut cache = ResourceCache::default();
+        let first_handle = cache
+            .get_or_try_insert_with(first.clone(), || load(&first))
+            .unwrap();
+        let shared = cache
+            .get_or_try_insert_with(first.clone(), || load(&first))
+            .unwrap();
+        let alias_handle = cache
+            .get_or_try_insert_with(alias.clone(), || load(&alias))
+            .unwrap();
+
+        assert!(Arc::ptr_eq(&first_handle, &shared));
+        assert!(!Arc::ptr_eq(&first_handle, &alias_handle));
+        assert_eq!(first_handle.as_slice(), alias_handle.as_slice());
+        assert_eq!(first_handle.as_slice(), bytes);
+        let compiled = strings::read(first_handle.as_slice(), first.as_str()).unwrap();
+        assert_eq!(compiled.get("fixture.label"), Some("Sample"));
+        drop((first_handle, shared));
+        assert!(cache.get(&first).is_none());
+        assert!(Arc::ptr_eq(&cache.get(&alias).unwrap(), &alias_handle));
+    }
+
+    fn rule_release(store: &BlobStore, scripts: &[(&str, Role, &str)]) -> Resolver {
+        rule_release_api(store, "1.3", scripts)
+    }
+
+    fn rule_release_api(store: &BlobStore, api: &str, scripts: &[(&str, Role, &str)]) -> Resolver {
+        let manifest = format!(
+            "name = \"synthetic\"\nversion = \"1.0.0\"\nprofile_api = \"{api}\"\n[parts]\nrules = [\"weapon_visuals\", \"derive_stats\"]\n"
+        );
+        let tables = engine_tables().unwrap();
+        let mut levels = TableBuilder::new(tables.get("levels").unwrap());
+        assert!(levels.push_row(RowInput::new(()).with("level", 1u32).with("experience", 0u64)));
+        let levels = levels.finish(&NoResolver).unwrap().into_bytes();
+        let respawns = TableBuilder::<()>::new(tables.get("respawn_points").unwrap())
+            .finish(&NoResolver)
+            .unwrap()
+            .into_bytes();
+        let mut builder =
+            PackageBuilder::new(store, "test.client-rules".parse().unwrap(), Version::new(1, 0, 0));
+        builder.set_profile_api(Some(1));
+        builder
+            .add_asset(PackageAsset {
+                id: cs_profile::MANIFEST_ID.parse().unwrap(),
+                kind: AssetKind::Profile,
+                role: Role::Both,
+                bytes: manifest.as_bytes(),
+                format: 1,
+                already_compressed: false,
+            })
+            .unwrap();
+        for (id, role, bytes) in [
+            ("tables/levels.cstbl", Role::Both, levels.as_slice()),
+            (SERVER_TABLE, Role::Server, respawns.as_slice()),
+        ] {
+            builder
+                .add_asset(PackageAsset {
+                    id: id.parse().unwrap(),
+                    kind: AssetKind::Table,
+                    role,
+                    bytes,
+                    format: u32::from(cs_formats::table::FORMAT_VERSION),
+                    already_compressed: false,
+                })
+                .unwrap();
+        }
+        for (id, role, source) in scripts {
+            builder
+                .add_asset(PackageAsset {
+                    id: id.parse().unwrap(),
+                    kind: AssetKind::Script,
+                    role: *role,
+                    bytes: source.as_bytes(),
+                    format: 1,
+                    already_compressed: false,
+                })
+                .unwrap();
+        }
+        resolve_package(store, builder)
+    }
+
+    fn assert_client_rule(profile: &RuntimeProfile) {
+        assert_eq!(profile.profile.rule_bindings().len(), 1);
+        assert_eq!(
+            profile
+                .profile
+                .rule_bindings()
+                .get("weapon_visuals")
+                .map(String::as_str),
+            Some(CLIENT_RULE)
+        );
+        let mut host = profile.rules.as_ref().unwrap().lock().unwrap();
+        assert!(host.is_scripted("weapon_visuals"));
+        let item = Value::View(View::new([("id", Value::Int(4))]));
+        assert_eq!(
+            host.call("weapon_visuals", &[item]).unwrap(),
+            Value::record([("hit_effect", Value::Int(5))])
+        );
+        assert!(!host.is_scripted("derive_stats"));
+        assert_eq!(
+            host.call("derive_stats", &[]),
+            Err(CallError::NotOnThisSide("derive_stats".into()))
+        );
+    }
+
+    // Issue #12 acceptance, ARCH-054 and ARCH-055: load and call a packaged client-side rule.
+    #[test]
+    fn t_issue_12_client_loads_and_calls_release_rules_after_overrides() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = BlobStore::new(temp.path(), Limits::default());
+        let resolver = rule_release(&store, &[(CLIENT_RULE, Role::Both, VISUALS)]);
+        assert_client_rule(&RuntimeProfile::load(&resolver, &[]).unwrap());
+        let profile = RuntimeProfile::load(&resolver, &["render.pixel_center_offset=0.5".into()]).unwrap();
+        assert_eq!(profile.profile.float("render.pixel_center_offset"), Some(0.5));
+        assert_client_rule(&profile);
+    }
+
+    // Issue #12 acceptance, ARCH-054 and ARCH-055: mixed chunks bind only client-side names.
+    #[test]
+    fn t_issue_12_client_ignores_server_rules_in_a_shared_script() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = BlobStore::new(temp.path(), Limits::default());
+        let mixed = "
+            return {
+                derive_stats = function() error('server rule called') end,
+                weapon_visuals = function(item) return { hit_effect = item.id + 1 } end,
+            }
+        ";
+        let resolver = rule_release(&store, &[(CLIENT_RULE, Role::Client, mixed)]);
+        assert_client_rule(&RuntimeProfile::load(&resolver, &[]).unwrap());
+    }
+
+    // Profile API 1.0 predates rule binding: a 1.0 release whose script returns nothing still loads, unbound.
+    #[test]
+    fn t_issue_12_client_keeps_loading_api_1_0_releases() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = BlobStore::new(temp.path(), Limits::default());
+        let resolver = rule_release_api(&store, "1.0", &[(CLIENT_RULE, Role::Both, "local x = 1")]);
+        let profile = RuntimeProfile::load(&resolver, &[]).unwrap();
+        assert!(profile.rules.is_none());
+    }
+
+    // Issue #12 acceptance, ARCH-055: invalid chunks identify their asset.
+    #[test]
+    fn t_issue_12_client_refuses_invalid_rule_assets() {
+        let extra = "profile/rules/z.luau";
+        for (script, expected) in [
+            ("return { unknown_rule = function() end }", "unknown_rule"),
+            (VISUALS, "already exported"),
+            ("return { weapon_visuals = function( }", "Expected identifier"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let store = BlobStore::new(temp.path(), Limits::default());
+            let resolver = rule_release(
+                &store,
+                &[(CLIENT_RULE, Role::Both, VISUALS), (extra, Role::Both, script)],
+            );
+            let error = RuntimeProfile::load(&resolver, &[]).unwrap_err().to_string();
+            assert!(error.contains(extra) && error.contains(expected), "{error}");
+        }
+    }
+
+    // Issue #12 acceptance, ARCH-021 and ARCH-054: the client store contains only client-visible blobs.
+    #[test]
+    fn t_issue_12_client_requires_only_client_visible_rule_blobs() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = BlobStore::new(temp.path(), Limits::default());
+        let resolver = rule_release(
+            &store,
+            &[
+                (CLIENT_RULE, Role::Both, VISUALS),
+                (
+                    SERVER_RULE,
+                    Role::Server,
+                    "return { derive_stats = function() end }",
+                ),
+            ],
+        );
+        let remove_blob = |id: &str| {
+            let entry = resolver.get(&id.parse().unwrap()).unwrap().entry();
+            std::fs::remove_file(store.blob_path(entry.hash)).unwrap();
+        };
+        remove_blob(SERVER_RULE);
+        remove_blob(SERVER_TABLE);
+        assert_client_rule(&RuntimeProfile::load(&resolver, &[]).unwrap());
+        remove_blob(CLIENT_RULE);
+        let error = RuntimeProfile::load(&resolver, &[]).unwrap_err().to_string();
+        assert!(
+            error.contains(CLIENT_RULE) && !error.contains(SERVER_RULE),
+            "{error}"
+        );
+    }
+
+    // T-ARCH-04 / Q-981: the client can omit server blobs, including the world half of a split group.
+    #[test]
+    fn t_arch_04_client_requires_only_client_visible_value_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = BlobStore::new(temp.path(), Limits::default());
+        let mut builder = PackageBuilder::new(
+            &store,
+            "test.client-values".parse().unwrap(),
+            Version::new(1, 0, 0),
+        );
+        builder.set_profile_api(Some(1));
+        let manifest = b"name = 'synthetic'\nversion = '1.0.0'\nprofile_api = '1.0'\n[parts]\nvalues = ['logout', 'quests_party', 'render']\n";
+        let shared = "profile/quests_party.toml";
+        let world = "profile/world/quests_party.toml";
+        for (id, role, bytes) in [
+            (cs_profile::MANIFEST_ID, Role::Both, manifest.as_slice()),
+            ("profile/logout.toml", Role::Server, b"combat_delay = 45\n"),
+            (
+                shared,
+                Role::Both,
+                b"[board]\nclass_lines = [[1]]\nlevel_bands = [[1, 10]]\npage_size = 9\n",
+            ),
+            (world, Role::Server, b"[quests]\nmax_active = 25\n"),
+            (
+                "profile/render.toml",
+                Role::Client,
+                b"pixel_center_offset = 0.5\n",
+            ),
+        ] {
+            builder
+                .add_asset(PackageAsset {
+                    id: id.parse().unwrap(),
+                    kind: AssetKind::Profile,
+                    role,
+                    bytes,
+                    format: 1,
+                    already_compressed: false,
+                })
+                .unwrap();
+        }
+        let resolver = resolve_package(&store, builder);
+        let remove_blob = |id: &str| {
+            let entry = resolver.get(&id.parse().unwrap()).unwrap().entry();
+            std::fs::remove_file(store.blob_path(entry.hash)).unwrap();
+        };
+        remove_blob("profile/logout.toml");
+        remove_blob(world);
+        let profile = RuntimeProfile::load(&resolver, &[]).unwrap().profile;
+        assert_eq!(profile.int("logout.combat_delay"), Some(0));
+        assert_eq!(profile.int("quests.max_active"), Some(50));
+        assert_eq!(profile.origin("quests.max_active"), Some(&Origin::Default));
+        for key in ["board.class_lines", "board.level_bands", "board.page_size"] {
+            assert_eq!(profile.origin(key), Some(&Origin::File(shared.into())), "{key}");
+        }
+        assert_eq!(profile.int("board.page_size"), Some(9));
+        assert_eq!(profile.float("render.pixel_center_offset"), Some(0.5));
+        let profile = RuntimeProfile::load(
+            &resolver,
+            &[
+                "render.pixel_center_offset=0.25".into(),
+                "board.page_size=7".into(),
+            ],
+        )
+        .unwrap()
+        .profile;
+        assert_eq!(profile.float("render.pixel_center_offset"), Some(0.25));
+        assert_eq!(profile.int("board.page_size"), Some(7));
+        assert_eq!(
+            profile.origin("board.page_size"),
+            Some(&Origin::File(shared.into()))
+        );
+        assert_eq!(profile.origin("quests.max_active"), Some(&Origin::Default));
+
+        remove_blob(shared);
+        let error = RuntimeProfile::load(&resolver, &[]).unwrap_err().to_string();
+        assert!(error.contains(shared), "{error}");
+        assert!(!error.contains(world), "{error}");
+        remove_blob("profile/render.toml");
+        let error = RuntimeProfile::load(&resolver, &[]).unwrap_err().to_string();
+        assert!(error.contains("profile/render.toml"), "{error}");
+        assert!(!error.contains("profile/logout.toml"), "{error}");
+    }
+
+    // ARCH-040 and TBL-011: the complete registries contain the declarations exposed by the runtimes.
+    #[test]
+    fn t_arch_04_complete_schema_matches_every_runtime_registrar() {
+        // Combining the registrars fails if two of them declare the same profile key.
+        let registered = ProfileSchema::from_registrars(&[
+            cs_world::looks::register_profile,
+            cs_world::animation::register_profile,
+            cs_profile::engine::controls::register_profile,
+            cs_profile::engine::environment::register_profile,
+            cs_profile::engine::front::register_profile,
+            cs_profile::engine::helper_server::register_profile,
+            cs_profile::engine::hud::register_profile,
+            cs_profile::engine::settings::register_profile,
+            cs_profile::engine::effects::register_profile,
+            cs_profile::engine::entities::register_profile,
+            cs_profile::engine::fonts::register_profile,
+            cs_profile::engine::audio::register_profile,
+            cs_profile::engine::c6::register_profile,
+            cs_profile::engine::companion_profile::register_profile,
+            cs_profile::engine::c6_client::register_profile,
+            cs_profile::engine::items::register_profile,
+            cs_profile::engine::items_ui::register_profile,
+            cs_profile::engine::merchant_profile::register_profile,
+            cs_profile::engine::familiar_profile::register_profile,
+            cs_profile::engine::skills_ui::register_profile,
+            cs_profile::engine::server::register_profile,
+            cs_render::settings::register_profile,
+            cs_render::shading::register_profile,
+            cs_render::mesh::register_profile,
+            cs_profile::engine::sky::register_profile,
+            cs_profile::engine::zone::register_profile,
+            cs_profile::engine::collision::register_profile,
+            cs_profile::engine::terrain::register_profile,
+            cs_profile::engine::terrain_render::register_profile,
+            cs_profile::engine::ui::register_profile,
+            cs_profile::engine::window::register_profile,
+        ])
+        .unwrap();
+        let complete = profile_schema().unwrap();
+        assert_eq!(complete.dump(), registered.dump());
+
+        let registered = EngineTables::from_registrars(&[
+            cs_world::looks::register_tables,
+            cs_profile::engine::controls::register_tables,
+            cs_profile::engine::front::register_tables,
+            cs_profile::engine::helper::register_tables,
+            cs_profile::engine::hud::register_tables,
+            cs_profile::engine::audio::register_tables,
+            cs_profile::engine::c6::register_tables,
+            cs_profile::engine::c6_client::register_tables,
+            cs_profile::engine::effects::register_tables,
+            cs_profile::engine::fonts::register_tables,
+            cs_profile::engine::items::register_tables,
+            cs_profile::engine::npcs::register_tables,
+            cs_profile::engine::merchant_tables::register_tables,
+            cs_profile::engine::server::register_tables,
+            cs_profile::engine::zone::register_tables,
+        ])
+        .unwrap();
+        let complete = engine_tables().unwrap();
+        assert!(
+            complete
+                .iter()
+                .map(|(name, schema)| (name, schema.hash()))
+                .eq(registered.iter().map(|(name, schema)| (name, schema.hash())))
+        );
+    }
+
+    // PKG-033 and PKG-034: the viewer resolves the client-visible values from the complete profile.
+    #[test]
+    fn t_pkg_033_viewer_loads_every_client_visible_profile_value_from_package() {
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../cs-profile/tests/fixtures/complete-profile");
+        let source = FolderSource::new(fixture);
+        let temp = tempfile::tempdir().unwrap();
+        let store = BlobStore::new(temp.path(), Limits::default());
+        let mut builder = PackageBuilder::new(
+            &store,
+            "test.complete-profile".parse().unwrap(),
+            Version::new(1, 0, 0),
+        );
+        builder.set_profile_api(Some(1));
+        let server_profile_files = [
+            cs_profile::engine::helper_server::FILE,
+            "profile/world/item_extras.toml",
+            "profile/world/quests_party.toml",
+        ];
+        let files = source
+            .list(cs_profile::PROFILE_PREFIX)
+            .unwrap()
+            .into_iter()
+            .map(|id| {
+                let bytes = source.read(&id, cs_profile::MAX_FILE_BYTES).unwrap();
+                (id, bytes)
+            })
+            .collect::<Vec<_>>();
+        for (id, bytes) in &files {
+            builder
+                .add_asset(PackageAsset {
+                    id: id.parse().unwrap(),
+                    kind: AssetKind::Profile,
+                    role: if server_profile_files.contains(&id.as_str()) {
+                        Role::Server
+                    } else if matches!(
+                        id.as_str(),
+                        cs_profile::engine::items_ui::FILE
+                            | "profile/ui/quests_party.toml"
+                            | "profile/ui/helper.toml"
+                            | "profile/ui/boards.toml"
+                            | cs_profile::engine::familiar_profile::FILE
+                            | "profile/ui/stalls.toml"
+                            | "profile/ui/item_extras.toml"
+                    ) {
+                        Role::Client
+                    } else {
+                        Role::Both
+                    },
+                    bytes,
+                    format: 1,
+                    already_compressed: false,
+                })
+                .unwrap();
+        }
+        let icon = "textures/familiar-lock.ktx2";
+        let bytes = source.read(icon, cs_profile::MAX_FILE_BYTES).unwrap();
+        builder
+            .add_asset(PackageAsset {
+                id: icon.parse().unwrap(),
+                kind: AssetKind::Texture,
+                role: Role::Client,
+                bytes: &bytes,
+                format: 1,
+                already_compressed: false,
+            })
+            .unwrap();
+        use cs_formats::strings;
+        let localized =
+            [("en", "items"), ("fr-ca", "items"), ("fr-ca", "skills")].map(|(language, namespace)| {
+                let text = source
+                    .read(
+                        &format!("strings/{language}/{namespace}.toml"),
+                        strings::MAX_FILE_BYTES,
+                    )
+                    .unwrap();
+                let table = strings::parse_source(language, namespace, &text).unwrap();
+                let asset = strings::asset_path(language, namespace).unwrap();
+                (asset, strings::write(&table).unwrap())
+            });
+        for (asset, bytes) in &localized {
+            builder
+                .add_asset(PackageAsset {
+                    id: asset.parse().unwrap(),
+                    kind: AssetKind::Strings,
+                    role: Role::Client,
+                    bytes,
+                    format: strings::FORMAT_VERSION,
+                    already_compressed: false,
+                })
+                .unwrap();
+        }
+        let resolver = resolve_package(&store, builder);
+        let loaded = RuntimeProfile::load(&resolver, &[]).unwrap();
+        let schema = profile_schema().unwrap();
+        let tables = engine_tables().unwrap();
+        let expected = Profile::load(&source, &schema, &tables).unwrap();
+
+        for key in schema.entries() {
+            let file = key.file();
+            assert_eq!(
+                expected.origin(&key.name),
+                Some(&Origin::File(file.clone())),
+                "{}",
+                key.name
+            );
+            let (value, origin) = if server_profile_files.contains(&file.as_str()) {
+                (Some(&key.default), Origin::Default)
+            } else {
+                (expected.get(&key.name), Origin::File(file))
+            };
+            assert_eq!(loaded.profile.get(&key.name), value, "{}", key.name);
+            assert_eq!(loaded.profile.origin(&key.name), Some(&origin), "{}", key.name);
+        }
+        use cs_world::environment::{CloudChanges, ScheduleLookup, Settings};
+        let environment = Settings::from_profile(&loaded.profile);
+        assert_eq!(environment.cloud_changes, CloudChanges::BySet);
+        assert!(!environment.time_set_skips);
+        assert_eq!(
+            environment.schedule_lookup,
+            ScheduleLookup::Ahead { lookahead: 37.5 }
+        );
+        assert_eq!(loaded.render.color_pipeline, cs_render::ColourPipeline::Linear);
+        assert!(!loaded.render.normalize_normals);
+        assert_eq!(loaded.render.multisampling, Multisampling::X2);
+        assert_eq!(cs_render::settings::pixel_center_offset(&loaded.profile), 0.5);
+        assert_eq!(
+            loaded.material,
+            MaterialDefaults {
+                alpha_test: AlphaTest::Compare(Comparison::Greater, 0.0),
+                filter: Filter::Point,
+                mip_filter: MipFilter::None,
+                lod_bias: -1.0,
+                address: Address::Clamp,
+            }
+        );
+        assert_eq!(loaded.mesh.min_opaque_indices, 3);
+        assert_eq!(
+            cs_render::world::sky::SkySettings::from_profile(&loaded.profile),
+            cs_render::world::sky::SkySettings {
+                panel_axis_quirk: true,
+                sun_cull_square: true,
+                star_size: 2.0,
+            }
+        );
+        assert_eq!(loaded.part_slots, ["body", "head", "hair_alt"]);
+        assert_eq!(loaded.plug_slots, ["right_hand"]);
+        let attenuation = audio_config(&loaded.profile).attenuation;
+        assert_eq!(attenuation.pan, Pan::Linear);
+        assert_eq!(attenuation.rear_gain, 0.8);
+        assert_eq!(loaded.profile.float(audio::SLOT_FILL_RANGE), Some(12.0));
+        assert_eq!(loaded.profile.float(audio::SLOT_EMPTY_RANGE), Some(24.0));
+    }
+}

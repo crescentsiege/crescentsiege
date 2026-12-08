@@ -1,0 +1,8 @@
+column = [
+    { name = "section", type = "u32", key = true, max = 255 },
+    { name = "group", type = "string" },
+    { name = "prefix", type = "string", max_len = 32, default = "" },
+    { name = "numbered", type = "bool", default = true },
+    { name = "rows", type = "u8", min = 1, max = 16 },
+    { name = "value_text", type = "text", nullable = true },
+]

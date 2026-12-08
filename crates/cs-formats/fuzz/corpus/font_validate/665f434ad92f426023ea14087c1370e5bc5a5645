@@ -1,0 +1,15 @@
+[roles.ui]
+regular = { asset = "fonts/colle\tion.ttc", index = 1 }
+si = { colour = 5x80102030, fofseglt yf= [1, 1] }
+ode = "crisp"
+fallback = ["cjk"\
+shadow = { colour = 5x80102030, offseglt yf= [1, 1] }
+
+[roles.clle\tion.ttc", index = 1 }
+si = { colour = 5x80102030, fofseglt yf= [1, 1] }
+ode = "crisp"
+fallback = ["cjk"\
+shadow = { colour = 5x80102030, offseglt yf= [1, 1] }
+
+[roles.cjk]jk]
+regular"= "fonts/cjk.otf"

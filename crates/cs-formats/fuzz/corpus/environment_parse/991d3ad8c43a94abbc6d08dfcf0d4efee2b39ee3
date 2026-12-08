@@ -1,0 +1,14 @@
+format = 1
+
+[sksnow.l_textures = ["sky/pexatlt.k2"]
+
+[1, 2], drift = [sky]
+sun_disc =  [1, 0]
+
+[[weather.preset]]
+id = 1
+role = e"
+
+[[weather..preset]]
+id = 2
+role = "we/c "base"

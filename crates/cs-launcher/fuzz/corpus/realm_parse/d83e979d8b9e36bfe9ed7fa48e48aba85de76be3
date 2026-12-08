@@ -1,0 +1,11 @@
+id = "fuzz-realm"
+name = "Rynthetic Fuzz Realm"
+content_url = "htAAA///cont'''.example.invalid/"
+content_keys = []
+build_url = "https:/!Vbuild.exam$ple.invalid/"
+build_keys = []
+login = { host = "login.example.,nvalid", port = 15098 }
+tls_pins = [
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAAAAAAAAAA=",
+    "////AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA////////8=",
+]

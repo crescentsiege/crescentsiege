@@ -1,0 +1,35 @@
+[[row]]
+id = 0
+key = "fixture_worn"
+kind = "worn"
+
+[[row]]
+id = 1
+key = "fixture_bag"
+kind = "bag"
+size = 24
+pages = 2
+
+[[row]]
+id = 2
+key = "fixture_extra"
+kind = "extra"
+size = 12
+enabled_by = { area = 1, index = 3 }
+
+[[row]]
+id = 3
+key = "fixture_storage"
+kind = "storage"
+size = 96
+pages = 4
+weight = false
+
+[[row]]
+id = 4
+key = "fixture_companion"
+kind = "companion"
+size = 2
+accept = "number > 0"
+place_accept = ["count = 1", "true"]
+distinct = "category"

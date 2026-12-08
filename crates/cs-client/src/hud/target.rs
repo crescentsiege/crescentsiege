@@ -1,0 +1,505 @@
+//! Target bar, HP requests and target combat lines (HUD-050 to HUD-058).
+
+use cs_engine::assets::{Assets, Result as AssetResult};
+use cs_formats::{layout::NodeKind, strings::format::Value, table::Table, zone::Object as ZoneObject};
+use cs_profile::engine::hud::{
+    self, ColourRuleUse, DamageLines, HudSettings, HudString, Relation, RelationUse, TextEffect,
+    TextStyleRole, WindowRole,
+};
+use cs_render::{
+    GpuDevice,
+    hud::marker::{Marker, Placement, PreparedMarker},
+    world::objects::ZoneObjects,
+};
+use cs_ui::{NodeId, controls::ControlState, windows::WindowManager};
+use cs_world::{
+    entities::{EntityId, EntityStore, Life},
+    movement::{MovementWorld, Vec3},
+    zone::PlacedObject,
+};
+
+use super::{
+    Hud, Line, Lookup, Text,
+    bars::{self, Update},
+    hp_bar, rules, set_text,
+};
+use crate::{
+    front::FrontRuntime,
+    session::messages::{ClientMessage, EntityKind, ServerMessage},
+    world::pick::{EventObject, Rules, Selection, event_object, kept_while_dying},
+};
+
+#[derive(Debug, Default)]
+pub(super) struct TargetBar {
+    selected: Option<(EntityId, u64)>,
+    last_poll: Option<f64>,
+    first_reply: bool,
+    hp: i32,
+    root: Option<NodeId>,
+    /// The selection is a dying NPC kept by `hud.target.clear_dead = corpse` (HUD-052).
+    dying: bool,
+}
+
+impl Hud {
+    pub(crate) fn target_frame(
+        &mut self,
+        ui: &mut WindowManager,
+        text: Text<'_>,
+        view: TargetView<'_>,
+        now: f64,
+        poll: bool,
+    ) -> Vec<ClientMessage> {
+        let mut requests = Vec::new();
+        let entity = view.selected.and_then(|id| view.store.get(id));
+        let key = entity.map(|entity| (entity.id, entity.generation));
+        let changed = self.target.selected != key;
+        let alive = entity.filter(|entity| entity.life == Life::Alive && !view.rules.hidden(entity));
+        // HUD-052: with `hud.target.clear_dead = corpse` a dying NPC selection stays shown, its bar
+        // at 0 %, until it becomes a corpse (Q-1606).
+        let dying =
+            entity.filter(|entity| kept_while_dying(text.profile, entity) && !view.rules.hidden(entity));
+        let emptied = dying.is_some() && !self.target.dying;
+        self.target.dying = dying.is_some();
+        if emptied {
+            self.target.hp = 0;
+        }
+        if changed {
+            self.target.selected = key;
+            self.target.first_reply = true;
+            self.target.hp = 0;
+            if let Some(entity) = alive {
+                requests.push(ClientMessage::TargetHpRequest { target: entity.id });
+            }
+        }
+        if let Some(entity) = alive
+            && self.settings.target_hp_poll > 0.0
+        {
+            let last_poll = self.target.last_poll.get_or_insert(now);
+            if poll && now - *last_poll + 0.000_001 >= f64::from(self.settings.target_hp_poll) {
+                *last_poll = now;
+                requests.push(ClientMessage::TargetHpRequest { target: entity.id });
+            }
+        }
+        let player_level = view.store.own_entity().map_or(0, |player| player.level);
+        let display = alive
+            .or(dying)
+            .and_then(|entity| {
+                let relation = view.rules.relation(entity, RelationUse::Target)?;
+                let kind = Rules::kind(entity);
+                let appearance = rules::appearance(
+                    &ColourRuleUse::Target.colours(text.profile),
+                    relation,
+                    kind,
+                    view.rules.nation,
+                    |mark| {
+                        rules::gm_mark(entity.state, mark)
+                            || mark == "party" && view.party.contains(&entity.id)
+                    },
+                );
+                let colour = rules::level_colour(
+                    relation,
+                    &hud::target_level_colour_for(text.profile),
+                    &hud::target_level_colours(text.profile),
+                    player_level,
+                    entity.level,
+                )
+                .unwrap_or(appearance.colour);
+                Some(Label {
+                    name: view.rules.content.entity_name(text.language, entity).into_owned(),
+                    level: Some(entity.level),
+                    colour,
+                })
+            })
+            .or_else(|| object_label(text, view.object?, view.rules.nation));
+        let role = WindowRole::TargetBar;
+        let root = self.windows.tree(ui, role).and_then(|tree| tree.root());
+        let replaced = self.target.root != root;
+        self.target.root = root;
+        if display.is_none() {
+            self.windows.show(ui, role, false);
+        } else if !view.hidden
+            && let Some(id) = self
+                .windows
+                .id(role)
+                .filter(|_| self.windows.has_layout(ui, role))
+        {
+            ui.show_managed(id);
+        }
+        if let Some(tree) = self.windows.tree_mut(ui, role) {
+            let lookup = Lookup::new(text.profile, role, tree, None);
+            for name in ["Progress_HP_slow", "Progress_HP_drop", "Progress_HP_lasting"] {
+                if let Some(id) = lookup.find(tree, name) {
+                    tree.set_hidden(id, true);
+                }
+            }
+            if let Some(display) = display {
+                let name = lookup.find(tree, "text_target");
+                set_text(tree, name, display.name);
+                if let Some(node) = name.and_then(|id| tree.node_mut(id))
+                    && let (NodeKind::Text(spec), ControlState::Text(control)) =
+                        (&mut node.kind, &mut node.control)
+                {
+                    let style = TextStyleRole::TargetName.style(text.profile);
+                    spec.font.role = style.role;
+                    spec.font.bold = style.bold;
+                    spec.font.italic = false;
+                    if style.size > 0.0 {
+                        spec.font.size = style.size;
+                    }
+                    spec.colour = display.colour;
+                    spec.shadow = style.effect == TextEffect::Drop;
+                    control.effect_offsets = Some(style.effect.offsets());
+                }
+                let level = lookup.find(tree, "text_level");
+                set_text(
+                    tree,
+                    level,
+                    display.level.map_or_else(String::new, |level| level.to_string()),
+                );
+                if changed || replaced || emptied || view.object.is_some() {
+                    bars::update(
+                        tree,
+                        lookup.find(tree, "pro_target"),
+                        100,
+                        if view.object.is_some() {
+                            100
+                        } else {
+                            self.target.hp
+                        },
+                        Update::Immediate,
+                    );
+                }
+            }
+        }
+        self.windows
+            .place_notice_and_target(ui, hp_bar::scaled(ui, self.settings.top_notice_gap));
+        requests
+    }
+
+    pub(super) fn target_message(
+        &mut self,
+        ui: &mut WindowManager,
+        text: Text<'_>,
+        message: &ServerMessage,
+        store: &EntityStore,
+        npcs: Option<&Table>,
+    ) {
+        let Some((id, generation)) = self.target.selected else {
+            return;
+        };
+        let Some(entity) = store
+            .get(id)
+            .filter(|entity| entity.generation == generation && entity.life == Life::Alive)
+        else {
+            return;
+        };
+        let (value, update) = match *message {
+            ServerMessage::TargetHp {
+                id: from,
+                hp,
+                hp_max,
+                change,
+            } if from == id => {
+                if let Some(line) = hp_line(text, &self.settings, &text.entity_name(entity, npcs), change) {
+                    self.information(ui, text, line);
+                }
+                if hp_max == 0 {
+                    return;
+                }
+                let update = if std::mem::take(&mut self.target.first_reply) {
+                    Update::Immediate
+                } else {
+                    self.target_smoothing()
+                };
+                (bars::ratio(hp.into(), hp_max.into(), 100), update)
+            }
+            ServerMessage::EntityState { id: from, hp_pct, .. }
+            | ServerMessage::AttackResult {
+                target: from,
+                target_hp_pct: hp_pct,
+                ..
+            } if from == id && self.settings.target_hp_from_events => {
+                (i32::from(hp_pct), self.target_smoothing())
+            }
+            _ => return,
+        };
+        self.set_target_hp(ui, text.profile, value, update);
+    }
+
+    pub(crate) fn skill_target_hp(
+        &mut self,
+        ui: &mut WindowManager,
+        profile: &cs_profile::Profile,
+        target: EntityId,
+        percent: u8,
+    ) {
+        if self
+            .target
+            .selected
+            .is_some_and(|(selected, _)| selected == target)
+        {
+            let update = if std::mem::take(&mut self.target.first_reply) {
+                Update::Immediate
+            } else {
+                self.target_smoothing()
+            };
+            self.set_target_hp(ui, profile, i32::from(percent), update);
+        }
+    }
+
+    fn set_target_hp(
+        &mut self,
+        ui: &mut WindowManager,
+        profile: &cs_profile::Profile,
+        value: i32,
+        update: Update,
+    ) {
+        self.target.hp = value;
+        if let Some(tree) = self.windows.tree_mut(ui, WindowRole::TargetBar) {
+            let lookup = Lookup::new(profile, WindowRole::TargetBar, tree, None);
+            bars::update(tree, lookup.find(tree, "pro_target"), 100, value, update);
+        }
+    }
+
+    fn target_smoothing(&self) -> Update {
+        Update::Smooth {
+            delay: 0.0,
+            rate: self.settings.target_rate,
+        }
+    }
+}
+
+pub(crate) struct TargetView<'a> {
+    pub store: &'a EntityStore,
+    pub rules: Rules<'a>,
+    pub party: &'a [EntityId],
+    pub selected: Option<EntityId>,
+    pub object: Option<EventObject>,
+    pub hidden: bool,
+}
+
+struct Label {
+    name: String,
+    level: Option<u16>,
+    colour: u32,
+}
+
+fn object_label(text: Text<'_>, object: EventObject, nation: u8) -> Option<Label> {
+    let row = hud::target_objects(text.profile)
+        .into_iter()
+        .find(|row| row.kind == object.kind && row.nation.is_none_or(|nation| nation == object.nation))?;
+    let relation = if object.nation == 0 || object.nation == nation {
+        Relation::NpcAlly
+    } else {
+        Relation::NpcEnemy
+    };
+    let colour = rules::appearance(
+        &ColourRuleUse::Target.colours(text.profile),
+        relation,
+        EntityKind::Npc,
+        nation,
+        |_| false,
+    )
+    .colour;
+    Some(Label {
+        name: text.format(&row.name, &[]),
+        level: None,
+        colour,
+    })
+}
+
+fn hp_line(text: Text<'_>, settings: &HudSettings, name: &str, change: i32) -> Option<Line> {
+    let (id, colour) = match change {
+        i32::MIN..=-1 if settings.combat_damage_lines == DamageLines::TargetHp => {
+            (HudString::TargetDamaged, settings.target_damaged_colour)
+        }
+        1..=i32::MAX => (HudString::TargetHealed, settings.target_healed_colour),
+        _ => return None,
+    };
+    Some(Line {
+        text: text.hud(
+            id,
+            &[
+                ("name", Value::Text(name)),
+                ("amount", Value::UInt(change.unsigned_abs().into())),
+            ],
+        ),
+        colour,
+    })
+}
+
+/// The marker asset belongs to the world scene. Placement follows the current
+/// selection and is sampled again against the zone at draw time.
+#[derive(Debug)]
+pub(crate) struct TargetMarker {
+    marker: Option<Marker>,
+    current: Option<(Selection, Placement, f64)>,
+    now: f64,
+    ring_part: usize,
+}
+
+impl TargetMarker {
+    pub fn load(assets: &mut Assets) -> AssetResult<Self> {
+        let profile = &assets.profile.profile;
+        let ring_part = usize::from(HudSettings::from_profile(profile).target_ring_part);
+        let marker = hud::target_marker(profile)
+            .map(str::to_owned)
+            .map(|id| -> AssetResult<Marker> {
+                let bytes = assets.read(&id, cs_pack_core::AssetKind::Mesh)?;
+                let shape = cs_formats::shape::ShapeAsset::from_slice(&bytes)?;
+                // Loaded with the zone (ENG-077): it draws nothing until its mesh is resident, or if it fails
+                // (ENG-056).
+                let mesh = assets.load_mesh(id.parse()?)?;
+                Ok(Marker::new(shape, mesh, &mut assets.textures)?)
+            })
+            .transpose()?;
+        Ok(Self {
+            marker,
+            ring_part,
+            current: None,
+            now: 0.0,
+        })
+    }
+
+    pub fn update(&mut self, front: &FrontRuntime, objects: &ZoneObjects<'_>) {
+        if self.marker.is_none() {
+            return;
+        }
+        self.now = front.front_time().now;
+        self.current = front.world_target().and_then(|selection| {
+            let placement = match selection {
+                Selection::Entity(id) => {
+                    let world = front.world_entities.as_ref()?;
+                    let entity = world.store.get(id)?;
+                    let player = front.world_player()?;
+                    let profile = &front.content.profile;
+                    let rules = Rules {
+                        content: &front.content,
+                        zone: player.zone,
+                        nation: player.character.summary.nation,
+                        hide_other_characters: false,
+                        hostility: world.hostility(&front.content),
+                    };
+                    if rules.hidden(entity) || !rules.look_selectable(entity) {
+                        return None;
+                    }
+                    let classes = hud::target_marker_classes(profile);
+                    let class = *classes
+                        .get(rules.marker_class(entity))
+                        .or_else(|| classes.first())?;
+                    Placement::character(
+                        marker_position(
+                            entity.motion.displayed.position,
+                            entity.zone_object,
+                            objects.placements().objects().iter().map(PlacedObject::placement),
+                        ),
+                        entity.traits.radius,
+                        entity.traits.height,
+                        class,
+                    )
+                }
+                Selection::Object(event) => {
+                    let object = event_object(objects, event)?;
+                    Placement::object(object.position, object.size)
+                }
+            };
+            let started = self
+                .current
+                .filter(|(previous, _, _)| *previous == selection)
+                .map_or(self.now, |(_, _, started)| started);
+            Some((selection, placement, started))
+        });
+    }
+
+    pub fn prepare(
+        &self,
+        gpu: &GpuDevice,
+        eye: Vec3,
+        world: &impl MovementWorld,
+    ) -> AssetResult<Option<PreparedMarker<'_>>> {
+        self.marker
+            .as_ref()
+            .zip(self.current)
+            .map(|(marker, (_, placement, started))| {
+                let age = std::time::Duration::from_secs_f64((self.now - started).max(0.0));
+                marker
+                    .prepare(gpu, placement, self.ring_part, age, eye, |point| {
+                        world.entity_ground(point)
+                    })
+                    .map_err(Into::into)
+            })
+            .transpose()
+    }
+}
+
+/// Where a selected entity's marker stands (HUD-059, Q-1624): a linked entity (ENT-120) is marked at its linked
+/// zone object's origin, the first with its event ID in zone object order; any other entity, or a linked one whose
+/// object is not in the zone, at its own position. The marker's scale stays the entity's own.
+fn marker_position<'z>(
+    position: Vec3,
+    zone_object: Option<u32>,
+    objects: impl IntoIterator<Item = &'z ZoneObject>,
+) -> Vec3 {
+    zone_object
+        .and_then(|event| objects.into_iter().find(|object| object.event_id == event))
+        .map_or(position, |object| object.position.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use cs_formats::zone::ObjectFlags;
+    use cs_profile::engine::hud::{MarkerClass, RingGround};
+
+    use super::*;
+
+    fn object(event_id: u32, position: [f32; 3]) -> ZoneObject {
+        ZoneObject {
+            shape: 0,
+            home_cell: [0, 0],
+            position,
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0; 3],
+            flags: ObjectFlags {
+                server_owned: true,
+                ..Default::default()
+            },
+            event_id,
+            event_kind: 1,
+            nation: 0,
+            link_id: 0,
+            link_state: 0,
+        }
+    }
+
+    // HUD-059 (Q-1624): an object NPC standing 3 m from its linked shape is marked at the shape's origin (the
+    // first object with its event ID in zone order), scaled by its own radius, height and marker class.
+    #[test]
+    fn hud_059_an_object_npc_is_marked_at_its_linked_shape_with_its_class_scale() {
+        const EVENT: u32 = 61;
+        let shape = Vec3::new(4.0, 0.5, -2.0);
+        let npc = shape + Vec3::X * 3.0;
+        let objects = [
+            object(7, [9.0, 0.0, 9.0]),
+            object(EVENT, shape.to_array()),
+            object(EVENT, [-6.0, 0.0, 1.0]),
+        ];
+        let class = MarkerClass {
+            width: 2.0,
+            height: 1.3,
+            lift: 0.1,
+            ring_ground: RingGround::Vertex,
+        };
+        let (radius, height) = (0.75, 1.8);
+        let placement =
+            Placement::character(marker_position(npc, Some(EVENT), &objects), radius, height, class);
+        assert_eq!(placement.position, shape);
+        assert_eq!(
+            placement.scale,
+            Vec3::new(radius * 2.0, height * 1.3, radius * 2.0)
+        );
+        assert_eq!(placement.lift, 0.1);
+        // An entity that links no object, or one whose object is not in the zone, keeps its own position.
+        assert_eq!(marker_position(npc, None, &objects), npc);
+        assert_eq!(marker_position(npc, Some(99), &objects), npc);
+    }
+}

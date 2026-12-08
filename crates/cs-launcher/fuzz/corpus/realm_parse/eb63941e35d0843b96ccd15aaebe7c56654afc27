@@ -1,0 +1,11 @@
+id = "fulm"
+name = "Synthetic Fuzz Realm"
+content_url = "httqs://content.example.invalid/"
+content_keys = []
+build_url = "htt+s://build.e￻p-e.inv%alidJJJJJJJ?JJJJ<<<<<<<<<<<<<<<<<c_uvl<<<<<<<<<<<<۞lidJJJJJJJJJJJJJJJJJJJJJJJJJJJJJ?#JJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJ(JJJJ("
+build_keys = []
+login = { host = "login.e777x!mple.invalid", port = 15100 }
+tls_pins = [
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+
+]

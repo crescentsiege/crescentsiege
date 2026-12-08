@@ -1,0 +1,91 @@
+format = 1
+
+[sky]
+sun_disc = "sky/disc.ktx2"
+sun_glow = "sky/glow.ktx2"
+sun_flare = "sky/flare.ktx2"
+moon = "sky/moon.ktx2"
+sun_offset = 0
+clouds = ["sky/a.ktx2", "sky/b.ktx2", "sky/c.ktx2"]
+stars_max = 4
+cloud_scroll = [[0.125, 0.25], [0.5, 1]]
+cloud_scroll_step = 0.125
+
+[initial]
+sky_colour = "#C8C8C8FF"
+fog_colour = "#808080FF"
+light_sun = { diffuse = "#204060FF", ambient = "#102030FF" }
+light_support = { diffuse = "#808080FF" }
+light_camera = { diffuse = "#000000FF" }
+sun_disc = { colour = "#FFFFFFFF", size = 0.25 }
+cloud_colour_1 = "#FFFFFF80"
+moon_phase = 19
+
+[lights]
+sun_base = [1, 0, 1]
+support_direction = [0, -3, 4]
+ambient = "#112233FF"
+lightning = { duration = 2, split = 1.5, gain = [0.25, 0.5, 1] }
+
+[fog]
+start = 0.25
+measure = "depth"
+
+[weather]
+box = 4
+fade_in = 2
+fade_out = 2
+max_particles = 16
+change_delay = 2
+change_duration = 2
+restore_duration = 2
+darken_sky = [0.5, 0]
+darken_light = 0.5
+snow_texture = "sky/snow.ktx2"
+snow_circle = [1, 0.5]
+petal_textures = ["sky/petal-a.ktx2", "sky/petal-b.ktx2"]
+petal_spin = 1
+petal_reshape = 1
+petal_drift = { interval = [4, 4], step = 0.25, steps = 4, rise = -0.125, rise_steps = 3 }
+petal_gust = { interval = [2, 2], duration = 1, strength = [2, 2], strength_step = 0.25 }
+
+[[weather.clouds]]
+above = 50
+textures = [2, 0]
+
+[[weather.clouds]]
+above = -1
+textures = [1, 2]
+
+[[weather.preset]]
+id = 1
+role = "base"
+
+[[weather.preset]]
+id = 2
+role = "clear"
+visibility = [0.7, 0.2]
+petals = { density = [0.125, 0], size = [0.5, 0], fall = [1, 0] }
+
+[[weather.preset]]
+id = 3
+role = "wet"
+intensity = [20, 90]
+scale = 0.015625
+visibility = [0.4, 0.25]
+rain = { density = [0.125, 0.125], fall = [6, 1], drift = [2, 0], drift_random = [1, 0], length = [0.5, 0] }
+
+[[weather.preset]]
+id = 4
+role = "wet"
+visibility = [0.1, 0.2]
+snow = { density = [0.125, 0], fall = [8, 0], drift = [0, 0], drift_random = [0, 0], size = [0.5, 0] }
+
+[[weather.preset]]
+id = 5
+role = "wet"
+visibility = [0.3, 0]
+rain = { density = [0.5, 0], fall = [3, 0], drift = [1, 0], drift_random = [0, 0], length = [0.25, 0] }
+snow = { density = [0.25, 0], fall = [8, 0], drift = [1, 0], drift_random = [0, 0], size = [0.5, 0] }
+petals = { density = [0.125, 0], size = [0.5, 0], fall = [1, 0] }
+lightning = [20, 20]

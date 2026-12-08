@@ -1,0 +1,6 @@
+id = "fuzz-realm"
+name = "Synthetic Fuzz Realm"
+content_url = "httCs://content@@@@@@@@@@@@@@@@@@8al$id/"
+content_keys = [{ id = "f1ae9a39510af028", key = "rQ8SBIv1pTnjYW7SkqEdxLAeFMSs/TzgY=" }]
+crash_url = "hmple.m"
+login = { host = "login.example.inva------------------------lid", port = 15100 }

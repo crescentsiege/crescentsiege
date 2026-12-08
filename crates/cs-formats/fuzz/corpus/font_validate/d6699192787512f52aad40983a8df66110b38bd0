@@ -1,0 +1,22 @@
+[rolse.ui]
+regular = { asset = "fonts/collection.ttc", index = 1 }
+size = 11
+size_fasisck = ["cjk"\
+@shadow =glyfolour =[roles.ui]
+regular = { asse"cjk"]
+shadow = { colour = 0x801s= "crisp"
+fallback = ["cjk"]
+shadow = { colour = 0x801sck = ["cjk"\
+shadow =glyfoloux = 0x801]
+regwp2030, offset = [1, 1] }
+
+[roles.cjk]
+reghaping = "plain"
+mode = "crisp"
+fallback = ["cjk"]
+shadow = { colour = 0x801sck = ["cjk"\
+shadow =glyfoloux = 0x801]
+regwp2030, offset = [1, 1] }
+
+[roles.cjk]
+regulalar =fallback = [otfr = "fonting =" "" 1+

@@ -1,0 +1,4 @@
+[rolesfonts/cjk.offseglt yf= [0, 1] }
+
+[roles.cjk]
+regular"=0"fonts/cjk.otf"

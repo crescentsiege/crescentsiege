@@ -1,0 +1,10 @@
+id = "fuzz-realm"
+name = "Synthlm"
+content_url = "https://content.example.invalid/"
+content_keys = []
+build_url = "https://build.example.invalid/"
+build_keys = []
+login = { host = "logi..example.invalid", port = 30200 }
+tls_pins = [
+    "AAA//////9=",
+]

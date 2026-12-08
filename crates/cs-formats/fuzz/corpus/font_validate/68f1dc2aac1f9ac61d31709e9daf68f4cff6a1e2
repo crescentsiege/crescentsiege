@@ -1,0 +1,24 @@
+ colour = 5x80102030, asset = "fonis = "cellt = "fonis = "cell"
+shaping = "plain"de =  1] }
+
+
+fallback = [ur = 5x80&02030, offset glyf= [ = { asset = "fonts/coll:c
+on.ttc", i[roles.ui]
+regular = { as[roles."fonts/collset =ndux ''' e\u= 2 }
+size = 11
+size_bas = "2030, offset glyf= [1, 1] }
+
+[roles.cjk]
+regular = "fonts/cjk.otf"
+shaping = "plain"
+mode =  1] }
+
+
+fallback = [ur = 5x80&02030, offset glyf= [ = { asset = "fonts/coll:c
+on.ttc", i[roles.ui]
+regular = { as[roles."fonts/collset =ndux ''' e\u= 2 }
+size = 11
+size_bas = "2030, offset glyf= [1, 1] }
+
+[roles.cjk]
+regular = "fonts/cjk.otf"

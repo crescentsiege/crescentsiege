@@ -1,0 +1,15 @@
+column = [
+    { name = "id", type = "u32", key = true, max = 255 },
+    { name = "subject", type = "enum", values = ["character", "clan", "clan_member"] },
+    { name = "score", type = "string", max_len = 64 },
+    { name = "tiebreak", type = "string", max_len = 64, nullable = true },
+    { name = "partition", type = "enum", values = ["none", "nation"], default = "none" },
+    { name = "size", type = "u16", min = 1, max = 1000, default = 100 },
+    { name = "min_score", type = "i64", default = 1 },
+    { name = "exclude_gm", type = "bool", default = true },
+    { name = "every", type = "u32", default = 86400 },
+    { name = "at_midnight", type = "bool", default = false },
+    { name = "sets_clan_ranking", type = "bool", default = false },
+    { name = "clan_places", type = "u16", default = 5 },
+    { name = "public", type = "bool", default = true },
+ ]

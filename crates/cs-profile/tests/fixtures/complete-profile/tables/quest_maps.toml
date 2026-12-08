@@ -1,0 +1,5 @@
+[[row]]
+id = 1
+image = "textures/fixture.ktx2"
+area = [0.0, 0.0, 10.0, 10.0]
+zones = [1]

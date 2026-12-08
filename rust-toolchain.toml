@@ -1,0 +1,5 @@
+# PLAT-001: pinned on purpose; move forward in a dedicated commit.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

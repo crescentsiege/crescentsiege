@@ -1,0 +1,14 @@
+format = 2
+language = "ko"
+b= -1
+connecon_play = 3
+extra = { version = 2 }
+
+[download]
+tries = "mohe"
+retry_s = 100.0
+mi = "other"
+
+[[realm]]
+id = "bad/realm"
+label = "Invalid"

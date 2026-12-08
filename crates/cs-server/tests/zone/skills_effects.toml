@@ -1,0 +1,317 @@
+[[row]]
+id = 101
+name = "test.replace"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 102
+name = "test.refuse"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 103
+name = "test.same_kind"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 104
+name = "test.separate"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 105
+name = "test.strength"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 107
+name = "test.stun"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 108
+name = "test.root"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 109
+name = "test.silence"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 110
+name = "test.disarm"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 111
+name = "test.cooldown"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 112
+name = "test.immune"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 113
+name = "test.blind"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 114
+name = "test.no_npc_effect"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 115
+name = "test.on_attack"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 116
+name = "test.on_cast"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 117
+name = "test.on_damage"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 118
+name = "test.on_move"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 119
+name = "test.no_cancel"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 120
+name = "test.modifier"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 121
+name = "test.expiry"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 122
+name = "test.on_zone"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 123
+name = "test.real"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 124
+name = "test.can_cancel"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 125
+name = "test.stealth"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 126
+name = "test.spell_damage"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 127
+name = "test.spell_heal"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 128
+name = "test.mp_damage"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 129
+name = "test.mp_heal"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 130
+name = "test.area_order"
+aim = "ground"
+affects = "everyone"
+range_mode = "unlimited"
+max_targets = 1
+
+[[row]]
+id = 131
+name = "test.after_miss"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 132
+name = "test.after_immune"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 133
+name = "test.over_time_slow"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 146
+name = "test.over_time_fractional"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 134
+name = "test.stronger"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 135
+name = "test.opposite"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 136
+name = "test.modifier_values"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 137
+name = "test.cure"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 138
+name = "test.silenced_ok"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+flags = ["usable_silenced"]
+
+[[row]]
+id = 139
+name = "test.area_immune"
+aim = "ground"
+affects = "everyone"
+range_mode = "unlimited"
+max_targets = 8
+
+[[row]]
+id = 140
+name = "test.explicit_harm"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 141
+name = "test.wide"
+aim = "ground"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 142
+name = "test.hp_end"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 143
+name = "test.periodic_other"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 144
+name = "test.on_attack_and_cast"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 145
+name = "test.cast_only"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"

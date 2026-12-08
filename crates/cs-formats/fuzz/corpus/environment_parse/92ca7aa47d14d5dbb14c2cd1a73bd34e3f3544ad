@@ -1,0 +1,5 @@
+format = 1
+
+[sky]
+ [20, 40]
+rain = { density _t= [0, 1], fall = [2, 2], drift = [0, 0], drift_random = [1, 0forlength = [1, 0] }

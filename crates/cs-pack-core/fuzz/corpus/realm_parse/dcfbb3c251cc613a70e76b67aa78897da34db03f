@@ -1,0 +1,5 @@
+id = "fuzz-realm"
+name = "Sh*t"
+content_url = "https://content'v$al$alid/"
+content_keys = [{ id= "f2ae9af081592a30", key = "YTzgY=" }]
+login = { host = "login.exampeê(&invalid", port = 15100 }

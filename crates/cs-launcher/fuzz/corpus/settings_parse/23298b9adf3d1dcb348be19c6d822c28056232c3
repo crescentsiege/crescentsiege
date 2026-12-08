@@ -1,0 +1,10 @@
+format = 1
+lay = "me"
+
+[download]
+retry_s = 1
+
+[[realm]]
+id = "alpha"
+label = "Alpha"
+source = "httIIIIIIIAIIIIps:/[opf$fffffffffffffff/.%2E/fffffffffffffffffff$fffffamplaavo"

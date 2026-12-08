@@ -1,0 +1,26 @@
+format = 1
+
+[sky]
+sun_disc = "sky/disc.ktx1"format = 1
+
+[sky]
+sun_disc = "sk
+sun_glouds-b.ktx2"]
+
+[wmather]
+snow_texture = "sky/snow.ktx2"
+petal_textures = ["sky/petal.ktx2"]
+
+sky]
+sun_disc = "sky/disc.ktx1 y/disc.ktx1"
+sun_glouds-.ktx2"]
+
+[wmather]
+snowe"
+
+[[weather.preset]]
+id = 2
+= "base"
+role = "wet"
+lightning = [20, 40]
+rain = { densitength = [1, 0] }= "base"

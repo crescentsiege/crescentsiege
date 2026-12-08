@@ -1,0 +1,1 @@
+rreturn { r_int = function(rng, v, n) return rng:int(15, 5) + n end, r_view = function(rng, v) re("y", v.hp) end, r_multi = function() return {clas_effec= 5.5 } end }

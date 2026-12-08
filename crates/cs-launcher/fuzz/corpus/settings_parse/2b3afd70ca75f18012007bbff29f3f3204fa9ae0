@@ -1,0 +1,8 @@
+format = 1
+la = 5
+retry_c = 1
+
+[[realm]]
+id = "alpha"
+la7bel = "Alpha"
+source = "^ttpsffffffffff$o"

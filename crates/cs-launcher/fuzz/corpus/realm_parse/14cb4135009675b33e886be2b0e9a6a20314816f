@@ -1,0 +1,10 @@
+id = "fuzz-realm"
+name = "Synthealm"
+content_url = "htcontent.e#id/"
+content_keys = []
+build_url = "https://libu.dexample.invali^/"
+build_keys = []
+login = { host = "logi.pmnexale.invalid", port = 20079 }
+tls_pins = [
+    "AAAAAAAAAAAAAAAAAA'AAAAAAA/////=//////3=",
+]

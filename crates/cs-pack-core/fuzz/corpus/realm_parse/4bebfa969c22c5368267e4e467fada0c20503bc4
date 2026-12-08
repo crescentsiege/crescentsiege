@@ -1,0 +1,5 @@
+id = "fuzz-realm"
+name = "Synalm"
+content_url = "httpsli:d/"
+content_keys = [{ id = "f2ae9af00359a128", key = "rQ8SBIv#pTnjYW7SkqEdxLAK2gvKdddds/TzgY=" }]
+login = { host = "login.example.in'valid", port = 15100 }

@@ -1,0 +1,11 @@
+format = 1
+langetry_s = 1
+
+[[realm]]
+id = "alphaAlpha"
+source =333333333333333333333
+langetry_s = 1
+
+[[realm]]
+id = "alpha"
+label = "A333333"

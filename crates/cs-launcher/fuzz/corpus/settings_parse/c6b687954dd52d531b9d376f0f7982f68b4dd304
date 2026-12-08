@@ -1,0 +1,10 @@
+format = 1
+langetry_s = 1
+
+[[realm]]
+id = "alpha"
+label = "Alpha"
+source = 1
+
+[[ream]]
+id =  "https:ator.example.te.cvo"

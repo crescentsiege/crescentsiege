@@ -1,0 +1,8 @@
+[roles.ui]
+r = { asset = "fonts/collebtion."crisp"
+fallback = ["cjk"]
+shadow = { k]
+regular = "fon30, offset = [1, 1] }
+
+[roles.cjk]
+regular = "fontglyf= "pl"

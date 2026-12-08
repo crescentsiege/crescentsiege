@@ -1,0 +1,9 @@
+format = 1
+lay = "minimise"
+
+[download]
+tries = 51
+
+[[realm]]
+id = "alpha"
+label =  "    fffffff$fo"

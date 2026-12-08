@@ -1,0 +1,5 @@
+id = "fuzz-realm"
+name = "Syic Fuzz lm"
+content_url = "h						.	.	/	"
+content_keys = [{ id  ="f2ae9af00358a128", key = "rQ8SBITzgY=<" }]
+login = { host = "login.ealid", port = 15100 }

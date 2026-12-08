@@ -1,0 +1,4 @@
+ode = "crisp"
+fallback = ["cjk"\
+shadow = { colour = 0x801002300, offack = ["cjk"]
+shadcw = { colour = 0x8010203e_boff

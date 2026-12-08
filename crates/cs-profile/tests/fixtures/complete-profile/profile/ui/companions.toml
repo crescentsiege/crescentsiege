@@ -1,0 +1,114 @@
+[fam]
+hp_low = 25
+idle_time = 300
+percent_format = "{value:.2}"
+stance_colour = 0xffff00ff
+quiet_reasons = ["rule"]
+box_codes = ["too_far"]
+
+[fam.windows.familiar_bar]
+search = ["root", "panel"]
+
+[fam.windows.familiar_bar.ids]
+"group_layout_1/area_slot_0" = "panel/skill_slot"
+"btn_layout" = ""
+
+[fam.window]
+page_offset = [-4, 6]
+blocked_by = []
+close_only_by = []
+closes = []
+
+[fam.state]
+text_effects = []
+
+[fam.bar]
+count_effect = "none"
+keys = ["stance_next", "attack", "slot:0"]
+stance_cycle = ["assist", "protect"]
+slots = 8
+snap = 10
+flash = 20
+auto_interval = 0.1
+
+[fam.skills]
+per_page = 10
+aim_at_target = []
+locked_icon = "textures/familiar-lock.ktx2"
+auto = "fam.skills.auto"
+no_auto = "fam.skills.no_auto"
+
+[fam.texts]
+none = "fam.texts.none"
+not_familiar_skill = "fam.texts.not_familiar_skill"
+
+[fam.lines]
+hp_lost = "fam.lines.hp_lost"
+hp_gained = "fam.lines.hp_gained"
+mp_spent = "fam.lines.mp_spent"
+mp_gained = "fam.lines.mp_gained"
+hit = "fam.lines.hit"
+healed = "fam.lines.healed"
+experience = "fam.lines.experience"
+experience_lost = "fam.lines.experience_lost"
+fed = { enabled = false }
+colour = 0xffffff00
+lost_colour = 0xffff3b3b
+gained_colour = 0xff6565ff
+
+[fam.gone_lines]
+dismissed = "fixture.familiar.dismissed"
+
+[fam.stance_lines]
+guard = "fam.stance_lines.guard"
+
+[fam.stance_names]
+guard = "fam.stance_names.guard"
+
+[fam.codes]
+none = "fam.codes.none"
+
+[fam.entity]
+owner_line = "fixture.familiar.owner"
+
+[fam.vitals]
+delay = 0.3
+rate = 100
+status_size = 16
+satiety = "{cur}/{max}"
+value = "{cur}/{max}"
+
+[fam.vitals.anchor]
+window = "hp_bar"
+control = "frame"
+
+[fam.tooltip]
+progress_format = "{value:.2}"
+satiety_format = "{value:.0}"
+rows = [{ text = "fam.tooltip.name" }]
+
+[fam.commands]
+roles = ["guard"]
+only_without_familiar = false
+show_values = true
+mode = "fam.commands.mode"
+
+[[fam.commands.list]]
+label = "fam.stance_names.guard"
+command = "stance"
+stance = "guard"
+
+[[fam.commands.list]]
+label = "fam.commands.dismiss"
+command = "dismiss"
+
+[fam.helper]
+events = ["familiar_summoned", "familiar_idle"]
+
+[fam.speech]
+timeout = 60
+
+[fam.balloon]
+offset = 65
+time = 7
+fade = 1

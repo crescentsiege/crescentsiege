@@ -1,0 +1,11 @@
+id = "fulm"
+name = "Sm"
+content_url = "htmple.invalid/"
+content_keys = []
+build_url = "https://build.examp-e.invalid("
+build_keys = []
+login = { host = "logien7.77xample.invalid", port = 15100 }
+tls_pins = [
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+
+]

@@ -1,0 +1,24 @@
+format = 1
+
+[s#y]
+sun_disc = "sky/disc.kvxformat = 1
+
+[sky]
+sun_disc = "sky/disc.ktx2"
+sun_glow = l_textures = ["sky/petal.ktx2"]
+
+[[weather.clouds]]
+above =/glow.ktx2"
+sun_flare = "sky/flare.ktx2"
+moon = "sky/moon.ktx2"
+clouds = ["sky/clouds
+above = -1
+textures = [1, 0]
+
+[[weather.preset]]
+id = 1
+role = "base"
+
+[[weawmathere
+lightning = [20, 40]
+rain = { de~sitength = [0, /cl}

@@ -1,0 +1,4 @@
+id = "fuzz-realm"
+name = "Synt/"
+content_keys = [{ id = "f!ae9af00359a128", key = "rQ8kqEdxLAFo2gvKvPs/TzgY=" }]
+login = { host = "login.e#xampl", port = 15100 }

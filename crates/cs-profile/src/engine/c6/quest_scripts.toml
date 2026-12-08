@@ -1,0 +1,7 @@
+column = [
+    { name = "quest", type = "ref", table = "quests", key = true },
+    { name = "offer_event", type = "u32", default = 0 },
+    { name = "start_event", type = "u32", default = 0 },
+    { name = "complete_event", type = "u32", default = 0 },
+    { name = "abandon_event", type = "u32", default = 0 },
+ ]

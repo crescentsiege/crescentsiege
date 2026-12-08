@@ -1,0 +1,2339 @@
+//! Zone loading, simulation and draw preparation for interactive and off-screen worlds.
+
+mod audio;
+mod controls;
+mod effects;
+mod resources;
+
+use std::{collections::BTreeMap, num::NonZeroU8, time::Duration};
+
+use cs_audio::{SoundLog, game::music::ZoneMusicInput, listener::Listener};
+use cs_platform::window::PixelSize;
+use cs_render::RenderOptions;
+use cs_render::character::CharacterDrawer;
+use cs_render::character::shadow::{ShadowGround, ShadowSettings};
+use cs_render::mesh::MeshVertexLayout;
+use cs_render::passes::{ClassicRenderer, ClassicTarget, PreparedScene, ScenePass};
+use cs_render::shading::{Camera as RenderCamera, CameraSettings};
+use cs_render::world::{
+    birds::ZoneBirds,
+    flags::{FlagSettings, ZoneFlags},
+    objects::{
+        CachedLightSlots, CellRange, DebugViews, SceneLighting, ShapeRenderSettings, ZoneDebugGeometry,
+        ZoneDebugRenderer, ZoneObjects,
+    },
+    sky::{EnvironmentRenderer, SkySettings},
+    terrain::{TerrainDraw, TerrainRenderSettings, WorldView},
+    water::{MissingCaustics, WaterDraw},
+};
+use cs_world::assembly::{self, Areas, WorldEnvironment, ZoneAssets};
+use cs_world::collision::{CollisionSettings, ZoneCollision};
+use cs_world::effects::{EffectCamera, ground::TerrainGround, part::EffectFrame, request::EffectSound};
+use cs_world::environment::{
+    Camera as EnvironmentCamera, Date, FogCurve, Frame as EnvironmentFrame, PresentationRandom, ServerTime,
+    WeatherState,
+};
+use cs_world::terrain::Terrain;
+use cs_world::water::WaterSettings;
+use cs_world::zone::{AreaSettings, BirdRates, ObjectLink, ZoneRow, Zones};
+use glam::{Mat3, Vec2, Vec3, Vec3Swizzles};
+
+use super::entities::character_culling;
+use crate::assets::{Assets, Result};
+use crate::capture::model::{CaptureDate, Omit, Settle, Weather};
+use crate::front_scene::SelectZone;
+use crate::scene::benchmark::{BenchFrame, CpuStage};
+use crate::scene::camera::{Camera, CameraMode};
+use crate::scene::debug_draw::{DebugViews as PreviewDebug, LineDrawer, Lines};
+use crate::scene::draw::{Object, ObjectDraws, Preview, SceneShadows, View};
+use audio::{AudioFrame, WorldAudio, player_listener};
+pub use controls::{WorldControlEdits, WorldControlState, WorldControls};
+pub use effects::{PreparedEffects, WorldEffects};
+use resources::{EnvironmentTextures, Preloads, ZoneResources, read};
+
+pub use resources::load_zones as zones_for_release;
+
+const SEED: u64 = 0;
+
+/// Inputs for staging a zone entry.
+#[derive(Debug)]
+pub struct WorldEntry<'a> {
+    pub options: RenderOptions,
+    pub size: PixelSize,
+    pub preserve_camera: bool,
+    pub capture: Option<CaptureWorld>,
+    pub objects: &'a [Object],
+}
+
+/// Recorded camera and environment state for a world capture.
+#[derive(Debug, Clone, Copy)]
+pub struct CaptureWorld {
+    pub view: RenderCamera,
+    pub environment_camera: EnvironmentCamera,
+    pub lens: CameraSettings,
+    pub view_distance: Option<u16>,
+    pub date: CaptureDate,
+    pub time: u32,
+    pub weather: Weather,
+    pub settle: Settle,
+    pub fog_start: f64,
+}
+
+/// Which characters in a scene may cast shadows this frame.
+#[derive(Debug, Default, Clone, Copy)]
+pub enum CharacterShadows {
+    /// World characters use their profile settings and the world ground query.
+    #[default]
+    World,
+    Disabled,
+    /// Only the character in view casts a shadow. The floor is the slot's terrain.
+    Select {
+        object_index: usize,
+        settings: ShadowSettings,
+    },
+}
+
+/// Live entity draw settings. Controllers are already advanced by the world screen.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct WorldCharacterDraw {
+    pub nearby: usize,
+    pub limit: Option<usize>,
+    pub own: Option<usize>,
+    pub selected: Option<usize>,
+}
+
+/// Per-frame objects and overrides for a live or recorded world.
+#[derive(Debug, Default)]
+pub struct WorldFrame<'a> {
+    pub objects: &'a mut [Object],
+    /// Complete snapshot of the current flag-slot overrides.
+    pub flag_emblems: &'a [(NonZeroU8, cs_world::zone::Emblem)],
+    pub bench: Option<BenchFrame<'a>>,
+    pub fixed: bool,
+    pub reduced_detail: bool,
+    pub character_draw: Option<WorldCharacterDraw>,
+    pub character_ui: Option<super::draw::CharacterUi<'a>>,
+    pub hide_effects: bool,
+    pub world_categories: bool,
+    pub target_marker: Option<&'a cs_render::hud::marker::PreparedMarker<'a>>,
+    pub character_shadows: CharacterShadows,
+    pub elapsed: Option<Duration>,
+    /// Exact fixed step for REF-014 captures. Zero redraws the current effect state.
+    pub effect_step: Option<f32>,
+    pub omit: &'a [Omit],
+    pub listener: Option<Listener>,
+    /// Sounds and music for a world on its private mixer, such as a capture. A world on its host's
+    /// mixer takes them from `WorldScene::queue_gameplay_audio`.
+    pub effect_sounds: &'a [EffectSound],
+    pub music: ZoneMusicInput,
+}
+
+/// The assembled state and render resources for an entered zone.
+#[derive(Debug)]
+pub struct WorldScene {
+    id: u32,
+    view_factor: f32,
+    weather_lock: Option<u8>,
+    preloads: Preloads,
+    elapsed: f64,
+    environment: WorldEnvironment,
+    environment_textures: EnvironmentTextures,
+    zone: DrawZone,
+    sky: EnvironmentRenderer,
+    classic: ClassicRenderer,
+    target: Option<ClassicTarget>,
+    debug_renderer: ZoneDebugRenderer,
+    wire_renderer: LineDrawer,
+    controls: WorldControls,
+    lens: CameraSettings,
+    capture: Option<CaptureWorld>,
+    characters: Option<CharacterDrawer>,
+    entity_links: BTreeMap<u32, ObjectLink>,
+    audio: Option<WorldAudio>,
+    gameplay_audio: Option<(Vec<EffectSound>, ZoneMusicInput)>,
+    audio_step: AudioStep,
+    pub(crate) select: Option<SelectZone>,
+}
+
+/// What a hosted world's next audio update takes from the frames prepared since the last one.
+#[derive(Debug, Default, Clone, Copy)]
+struct AudioStep {
+    elapsed: Duration,
+    listener: Listener,
+    eye: [f32; 3],
+}
+
+#[derive(Debug)]
+struct DrawZone {
+    resources: ZoneRuntime,
+    effects: WorldEffects,
+    terrain: TerrainDraw,
+    water: WaterDraw,
+    collision: ZoneCollision,
+    collision_settings: CollisionSettings,
+    areas: Areas,
+    debug: Option<(DebugViews, ZoneDebugGeometry)>,
+}
+
+#[derive(Debug)]
+struct ZoneStages<'a> {
+    objects: ZoneObjects<'a>,
+    birds: ZoneBirds<'a>,
+    flags: ZoneFlags<'a>,
+    lights: CachedLightSlots<'a>,
+}
+
+self_cell::self_cell! {
+    struct ZoneRuntime {
+        owner: ZoneResources,
+        #[covariant]
+        dependent: ZoneStages,
+    }
+    impl {Debug}
+}
+
+impl WorldScene {
+    /// The authored zone used by this scene's world and HUD.
+    pub fn zone_asset(&self) -> &cs_formats::zone::Zone {
+        &self.zone.resources.borrow_owner().zone
+    }
+
+    /// Stage all mandatory loads before committing a selection (ZON-091).
+    pub fn enter(
+        current: &mut Option<Self>,
+        zones: &Zones,
+        id: u32,
+        assets: &mut Assets,
+        camera: &mut Camera,
+        entry: WorldEntry<'_>,
+    ) -> Result<()> {
+        Self::enter_with(current, zones, id, assets, camera, entry, None)
+    }
+
+    pub(crate) fn enter_with(
+        current: &mut Option<Self>,
+        zones: &Zones,
+        id: u32,
+        assets: &mut Assets,
+        camera: &mut Camera,
+        entry: WorldEntry<'_>,
+        select: Option<SelectZone>,
+    ) -> Result<()> {
+        if current.as_ref().is_some_and(|scene| scene.id == id) {
+            return Ok(());
+        }
+        let row = zones.get(id).ok_or_else(|| format!("unknown zone ID {id}"))?;
+        let previous_row = current.as_ref().and_then(|old| zones.get(old.id));
+        let same_environment = previous_row
+            .as_ref()
+            .is_some_and(|old| old.environment == row.environment);
+        let preloads = if select.is_some() {
+            Preloads::default()
+        } else {
+            Preloads::load(assets, &row)?
+        };
+        if let Some(scene) = current.as_mut()
+            && previous_row
+                .as_ref()
+                .is_some_and(|old| old.shares_world_with(&row))
+        {
+            scene.environment.change_row(&row)?;
+            if let Some(audio) = &mut scene.audio {
+                audio.enter_zone(&row, &scene.zone.resources.borrow_owner().zone, false);
+            }
+            scene.id = id;
+            scene.view_factor = row.view_factor;
+            scene.weather_lock = row.weather_lock;
+            scene.preloads = preloads;
+            assets.prune();
+            return Ok(());
+        }
+
+        let zone = ZoneAssets::load(&row, &assets.profile.profile, |id, kind| read(assets, id, kind))?;
+        let mut next_camera = if entry.preserve_camera || select.is_some() {
+            camera.clone()
+        } else {
+            camera_at(&zone.terrain, 0.0, false)?
+        };
+        if next_camera.mode == CameraMode::Orbit {
+            next_camera.toggle_mode();
+        }
+        let mut capture = entry.capture;
+        let lens = if let Some(select) = &select {
+            select.lens
+        } else {
+            capture.as_ref().map_or_else(
+                || CameraSettings::from_profile(&assets.profile.profile),
+                |capture| capture.lens,
+            )
+        };
+        let mut controls = current.as_ref().map_or_else(
+            || WorldControls::from_profile(&assets.profile.profile),
+            |old| old.controls,
+        );
+
+        if let Some(select) = &select {
+            controls.set_distance(select.view_distance);
+        } else if let Some(capture) = &capture {
+            controls.set_distance(capture.view_distance);
+        }
+        let new_environment = if same_environment {
+            None
+        } else {
+            let input = assembly::EnvironmentAsset::load(&row, &assets.profile.profile, |id, kind| {
+                read(assets, id, kind)
+            })?;
+            if let Some(capture) = &mut capture {
+                capture.fog_start = f64::from(input.data.fog.start);
+            }
+            let textures = EnvironmentTextures::load(assets, &input.data)?;
+            // Leave capture weather at base until the server-style time setup has run.
+            let mut initial_row = row;
+            if capture.is_some() {
+                initial_row.weather_lock = None;
+            }
+            let mut state = WorldEnvironment::load(
+                input,
+                &initial_row,
+                capture.as_ref().map_or_else(
+                    || {
+                        select.as_ref().map_or_else(
+                            || environment_camera(&next_camera),
+                            SelectZone::environment_camera,
+                        )
+                    },
+                    |capture| capture.environment_camera,
+                ),
+                current.as_ref().map(|old| &old.environment),
+                SEED,
+            )?;
+            if current.is_none() {
+                state.runtime.carry_visibility(assets.visibility.get());
+            }
+            if let Some(capture) = &mut capture {
+                capture.start(&mut state, &row)?;
+            } else {
+                state.runtime.set_clock_scale(controls.clock_scale)?;
+            }
+            if let Some(hour) = select.as_ref().and_then(|scene| scene.time_of_day) {
+                let mut holds = row.environment_holds();
+                holds.clock_lock = Some(hour.rem_euclid(24.0) * f64::from(state.day_length) / 24.0);
+                holds.clock_lock_date = Some(
+                    holds
+                        .clock_lock_date
+                        .unwrap_or_else(|| state.runtime.clock().date()),
+                );
+                state.runtime.change_zone(holds)?;
+            }
+            Some((state, textures))
+        };
+        let environment = new_environment
+            .as_ref()
+            .map(|(env, _)| env)
+            .or_else(|| current.as_ref().map(|old| &old.environment))
+            .ok_or("no world environment")?;
+        let unscaled = controls.unscaled_far(row.view_factor);
+        let visibility = capture.as_ref().map_or_else(
+            || environment.runtime.visibility_after(0.0),
+            |_| capture_visibility(environment),
+        );
+        let far = (unscaled * visibility) as f32;
+        next_camera.fov_y_deg = lens.fov_y.to_degrees();
+        next_camera.near = lens.near;
+        next_camera.far = far;
+        // Water warm-up needs a culling view before the first rendered frame. Use the viewer's
+        // current aspect so its visibility-dependent mode sees the same horizontal frustum.
+        let pixels = cs_render::settings::pixel_center_offset(&assets.profile.profile);
+        let initial = if let Some(select) = &select {
+            select.camera(entry.size, pixels, far)?
+        } else if let Some(capture) = &capture {
+            capture.camera(entry.size, pixels, far)?
+        } else {
+            render_camera(&next_camera, lens, entry.size, pixels)?
+        };
+        let seed = random_word(&mut u64::from(id));
+        let zone = DrawZone::load(
+            zone,
+            assets,
+            WorldView::new(initial),
+            assets.capture_effect_seed.unwrap_or(seed),
+            entry.objects,
+            select.is_none(),
+        )?;
+
+        if let Some((environment, environment_textures)) = new_environment {
+            let gpu = &assets.gpu;
+            let profile = &assets.profile.profile;
+            let options = entry.options;
+            let sky = EnvironmentRenderer::new(gpu, options, SkySettings::from_profile(profile))?;
+            let classic = ClassicRenderer::with_vertex_layout(gpu, options, MeshVertexLayout::LAYOUT)?;
+            let debug_renderer = ZoneDebugRenderer::new(gpu, options)?;
+            let mut audio = if capture.is_some() {
+                None
+            } else if let Some(mut audio) = current.as_mut().and_then(|scene| scene.audio.take()) {
+                audio.change_environment(seed);
+                Some(audio)
+            } else {
+                Some(WorldAudio::load(assets, seed)?)
+            };
+            if let Some(audio) = &mut audio {
+                // The character-selection scene plays on the front end's mixer (AUD-001, AUD-063).
+                if select.is_some() {
+                    audio.host();
+                }
+                audio.enter_zone_with_tracks(
+                    &row,
+                    &zone.resources.borrow_owner().zone,
+                    true,
+                    select.is_none(),
+                );
+            }
+            *current = Some(Self {
+                id,
+                view_factor: row.view_factor,
+                weather_lock: row.weather_lock,
+                preloads,
+                elapsed: 0.0,
+                environment,
+                environment_textures,
+                zone,
+                sky,
+                classic,
+                target: None,
+                debug_renderer,
+                wire_renderer: LineDrawer::new(gpu, options),
+                controls,
+                lens,
+                capture,
+                characters: None,
+                entity_links: BTreeMap::new(),
+                audio,
+                gameplay_audio: None,
+                audio_step: AudioStep::default(),
+                select,
+            });
+        } else if let Some(scene) = current.as_mut() {
+            scene.environment.change_row(&row)?;
+            if let Some(audio) = &mut scene.audio {
+                audio.enter_zone(&row, &zone.resources.borrow_owner().zone, true);
+            }
+            scene.zone = zone;
+            scene.id = id;
+            scene.view_factor = row.view_factor;
+            scene.weather_lock = row.weather_lock;
+            scene.preloads = preloads;
+        }
+        *camera = next_camera;
+        assets.prune();
+        Ok(())
+    }
+
+    /// Apply a recorded camera without changing the zone or the placed objects.
+    pub fn set_capture_camera(
+        &mut self,
+        (view, lens, environment_camera): (RenderCamera, CameraSettings, EnvironmentCamera),
+    ) {
+        if let Some(capture) = &mut self.capture {
+            capture.view = view;
+            capture.lens = lens;
+            capture.environment_camera = environment_camera;
+            self.lens = lens;
+        }
+    }
+
+    pub fn enable_capture_audio(
+        &mut self,
+        assets: &Assets,
+        row: &ZoneRow<'_>,
+        effects: Option<bool>,
+    ) -> Result<()> {
+        let mut audio = WorldAudio::load(assets, assets.capture_effect_seed.unwrap_or(SEED))?;
+        if let Some(enabled) = effects {
+            audio.set_effects_enabled(enabled);
+        }
+        audio.enter_zone(row, self.zone_asset(), true);
+        self.audio = Some(audio);
+        Ok(())
+    }
+
+    pub fn effect_counts(&self) -> (usize, u64) {
+        self.zone.effects.counts()
+    }
+
+    pub fn voice_counts(&self) -> Option<(usize, u64)> {
+        self.audio.as_ref().and_then(WorldAudio::voice_counts)
+    }
+
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    pub fn terrain(&self) -> &Terrain {
+        self.zone.terrain.terrain()
+    }
+
+    /// Applies the store's current event ownership to the live zone objects (ZON-032).
+    pub fn sync_entity_links(&mut self, links: BTreeMap<u32, ObjectLink>) -> Result<()> {
+        self.sync_entity_object_motions(links, |_, _| None)
+    }
+
+    pub fn sync_entity_object_motions<'m>(
+        &mut self,
+        links: BTreeMap<u32, ObjectLink>,
+        mut motion: impl FnMut(u16, u32) -> Option<cs_world::zone::ObjectMotion<'m>>,
+    ) -> Result<()> {
+        self.zone.resources.with_dependent_mut(|_, stages| {
+            for (&event, previous) in &self.entity_links {
+                if !links.contains_key(&event) {
+                    stages.objects.unlink(event, previous.entity);
+                }
+            }
+            for (&event, link) in &links {
+                if self.entity_links.get(&event) != Some(link) {
+                    stages.objects.link(event, link.entity, link.state, &mut motion)?;
+                }
+            }
+            Ok::<_, cs_world::zone::ObjectError>(())
+        })?;
+        self.entity_links = links;
+        Ok(())
+    }
+
+    pub fn zone_objects(&self) -> &cs_render::world::objects::ZoneObjects<'_> {
+        &self.zone.resources.borrow_dependent().objects
+    }
+
+    pub fn movement_geometry<'a>(
+        &'a self,
+        camera: Vec3,
+        characters: &'a [cs_world::movement::CharacterContact<'a>],
+        npc_other_nation_only: bool,
+    ) -> cs_world::movement::ZoneGeometry<'a> {
+        cs_world::movement::ZoneGeometry {
+            terrain: self.terrain(),
+            collision: &self.zone.collision,
+            settings: &self.zone.collision_settings,
+            objects: self.zone.resources.borrow_dependent().objects.placements(),
+            camera,
+            characters,
+            npc_other_nation_only,
+        }
+    }
+
+    /// Project world HUD anchors with the same lens as the live world scene.
+    pub fn render_camera(
+        &self,
+        camera: &Camera,
+        size: PixelSize,
+        profile: &cs_profile::Profile,
+    ) -> Result<RenderCamera> {
+        render_camera(
+            camera,
+            self.lens,
+            size,
+            cs_render::settings::pixel_center_offset(profile),
+        )
+    }
+
+    /// The live world's character view (camera and field of view) for culling outside a draw,
+    /// such as ENT-110's crowding sum.
+    pub fn character_view(
+        &self,
+        camera: &Camera,
+        size: PixelSize,
+        profile: &cs_profile::Profile,
+    ) -> Result<View> {
+        let mut view = View::preview(camera, size, Duration::ZERO, PreviewDebug::default());
+        view.camera = self.render_camera(camera, size, profile)?;
+        view.fov = self.lens.fov_y;
+        Ok(view)
+    }
+
+    pub fn reset_camera(&self, camera: &mut Camera) -> Result<()> {
+        let mut reset = camera_at(self.terrain(), 0.0, false)?;
+        reset.fov_y_deg = self.lens.fov_y.to_degrees();
+        reset.near = self.lens.near;
+        reset.far = camera.far;
+        *camera = reset;
+        Ok(())
+    }
+
+    fn constrain_camera(&self, camera: &mut Camera) {
+        let eye = self.zone.collision.camera_eye(
+            camera.look_target(),
+            camera.eye(),
+            self.lens.near,
+            &self.zone.collision_settings,
+            |point| self.terrain().height_at(point),
+        );
+        camera.position = eye;
+    }
+
+    pub fn choose_fly_through_weather(&mut self) -> Result<()> {
+        let presets = &self.environment.presets;
+        let preset = self
+            .weather_lock
+            .and_then(|id| presets.iter().find(|preset| preset.id == id))
+            .or_else(|| {
+                presets
+                    .iter()
+                    .find(|p| p.rain.is_some() || p.snow.is_some() || p.petals.is_some())
+            })
+            .or_else(|| presets.iter().find(|p| p.id != self.environment.base.preset));
+        if let Some(preset) = preset {
+            self.environment.set_weather(WeatherState {
+                preset: preset.id,
+                intensity: preset.intensity[1],
+            })?;
+        }
+        Ok(())
+    }
+
+    pub fn global_ambient(&self) -> [f32; 3] {
+        let [r, g, b, _] = self.environment.runtime.global_ambient().0;
+        [r, g, b].map(|channel| f32::from(channel) / 255.0)
+    }
+
+    pub fn view_far_after(&self, dt: Duration) -> f32 {
+        (self.controls.unscaled_far(self.view_factor)
+            * self.environment.runtime.visibility_after(dt.as_secs_f64())) as f32
+    }
+
+    pub fn prepare(
+        &mut self,
+        size: PixelSize,
+        assets: &Assets,
+        camera: &mut Camera,
+        dt: Duration,
+    ) -> Result<PreparedScene> {
+        self.prepare_with(size, assets, camera, dt, WorldFrame::default())
+    }
+
+    pub fn prepare_with(
+        &mut self,
+        size: PixelSize,
+        assets: &Assets,
+        camera: &mut Camera,
+        dt: Duration,
+        draws: WorldFrame<'_>,
+    ) -> Result<PreparedScene> {
+        self.prepare_frame(size, assets, camera, (dt, draws.effect_step), Some(draws), None)?
+            .ok_or_else(|| "world frame was not prepared".into())
+    }
+
+    pub fn settle_frame(
+        &mut self,
+        size: PixelSize,
+        assets: &Assets,
+        camera: &mut Camera,
+        dt: Duration,
+    ) -> Result<()> {
+        self.settle_with(size, assets, camera, (dt, None), &mut [])
+    }
+
+    pub fn settle_with(
+        &mut self,
+        size: PixelSize,
+        assets: &Assets,
+        camera: &mut Camera,
+        step: (Duration, Option<f32>),
+        objects: &mut [Object],
+    ) -> Result<()> {
+        self.prepare_frame(size, assets, camera, step, None, Some(objects))?;
+        // Flush uploads produced by the simulation before the following frame.
+        assets.gpu.queue().submit([]);
+        Ok(())
+    }
+
+    /// ENG-011 step 4: advances the zone by `dt` in ZON-092's order (terrain, placed objects, environment and the game
+    /// clock, birds, flags, zone lights, event areas, sound areas), without its effects. [`Self::settle_effects`]
+    /// advances them next (step 5); the two together do what [`Self::settle_with`] does.
+    pub fn settle_zone(
+        &mut self,
+        size: PixelSize,
+        assets: &Assets,
+        camera: &mut Camera,
+        dt: Duration,
+    ) -> Result<()> {
+        self.prepare_frame(size, assets, camera, (dt, None), None, None)?;
+        Ok(())
+    }
+
+    /// ENG-011 step 5 (FXR-072): advances the zone's effects and the effects of `objects` by one step, seen from
+    /// `camera` as [`Self::settle_zone`] left it, then flushes the frame's uploads.
+    pub fn settle_effects(
+        &mut self,
+        size: PixelSize,
+        assets: &Assets,
+        camera: &Camera,
+        (dt, fixed_step): (Duration, Option<f32>),
+        objects: &mut [Object],
+    ) -> Result<()> {
+        let profile = &assets.profile.profile;
+        let (render, env_camera) = self.frame_cameras(camera, size, profile, fixed_step.is_some())?;
+        let effect_camera = effect_camera(&render, &env_camera, self.lens, size);
+        let base = self.zone.terrain.terrain();
+        let collision = &self.zone.collision;
+        let ground = TerrainGround {
+            terrain: base,
+            lift: profile.float("effects.ground_lift").unwrap_or(0.1) as f32,
+            standing: |point| {
+                let surface = collision.surfaces(point, collision.ray_top, None).highest;
+                surface.into_iter().chain(base.height_at(point)).reduce(f32::max)
+            },
+        };
+        let effects = &mut self.zone.effects;
+        let frame = EffectFrame {
+            camera: &effect_camera,
+            ground: &ground,
+            detail: effects.settings.detail,
+        };
+        update_effects(effects, fixed_step.unwrap_or(dt.as_secs_f32()), frame, objects)?;
+        // Flush uploads produced by the simulation before the following frame.
+        assets.gpu.queue().submit([]);
+        Ok(())
+    }
+
+    /// The frame's render and environment cameras: the selection scene's, a capture's (its recorded view when
+    /// `fixed`), or the live camera's.
+    fn frame_cameras(
+        &self,
+        camera: &Camera,
+        size: PixelSize,
+        profile: &cs_profile::Profile,
+        fixed: bool,
+    ) -> Result<(RenderCamera, EnvironmentCamera)> {
+        let pixels = cs_render::settings::pixel_center_offset(profile);
+        Ok(if let Some(select) = &self.select {
+            (
+                select.camera(size, pixels, camera.far)?,
+                select.environment_camera(),
+            )
+        } else if let Some(capture) = &self.capture {
+            let render = if fixed {
+                capture.view.with_pixel_center_offset(size, pixels)
+            } else {
+                capture.camera(size, pixels, camera.far)?
+            };
+            (render, capture.environment_camera)
+        } else {
+            (
+                self.render_camera(camera, size, profile)?,
+                environment_camera(camera),
+            )
+        })
+    }
+
+    fn prepare_frame(
+        &mut self,
+        size: PixelSize,
+        assets: &Assets,
+        camera: &mut Camera,
+        (dt, fixed_step): (Duration, Option<f32>),
+        draws: Option<WorldFrame<'_>>,
+        // Without draws: the characters whose effects settle with the zone's, or `None` to leave the effects to
+        // `settle_effects`.
+        settling: Option<&mut [Object]>,
+    ) -> Result<Option<PreparedScene>> {
+        let effect_step = fixed_step.unwrap_or(dt.as_secs_f32());
+        let cpu = draws
+            .as_ref()
+            .and_then(|draws| draws.bench.as_ref())
+            .map(|bench| bench.cpu);
+        let span = CpuStage::WorldPrepare.start(cpu);
+        let gpu = &assets.gpu;
+        let profile = &assets.profile.profile;
+        let select = self.select.as_ref();
+        if let Some(select) = select {
+            self.controls.set_distance(select.view_distance);
+        }
+        let unscaled = self.controls.unscaled_far(self.view_factor);
+        let now = self.elapsed + dt.as_secs_f64();
+        let visibility = self.capture.as_ref().map_or_else(
+            || self.environment.runtime.visibility_after(now - self.elapsed),
+            |_| capture_visibility(&self.environment),
+        );
+        camera.fov_y_deg = self.lens.fov_y.to_degrees();
+        camera.near = self.lens.near;
+        camera.far = (unscaled * visibility) as f32;
+        if self.controls.collision {
+            self.constrain_camera(camera);
+        }
+        let (render, env_camera) =
+            self.frame_cameras(camera, size, profile, draws.is_some() || fixed_step.is_some())?;
+        let view = WorldView::new(render);
+        let effect_camera = effect_camera(&render, &env_camera, self.lens, size);
+        let terrain = &mut self.zone.terrain;
+        let water = &mut self.zone.water;
+        let effects = &mut self.zone.effects;
+        effects.settings.weapon_effects = self.controls.weapon_effects;
+
+        // ZON-092. Preview the visibility scalar so all stages use this frame's WRN-001 far plane.
+        let mut terrain_settings = TerrainRenderSettings::from_profile(profile);
+        if let Some(select) = select {
+            select.terrain(&mut terrain_settings);
+        }
+        terrain.prepare(gpu, view, terrain_settings)?;
+        water.prepare(
+            gpu,
+            view,
+            dt.as_secs_f64(),
+            MissingCaustics::from_profile(profile),
+        )?;
+        let shapes = ShapeRenderSettings {
+            vertical_fov: self.lens.fov_y,
+            ..ShapeRenderSettings::from_profile(profile)
+        };
+        let environment = &mut self.environment;
+        let audio = &mut self.audio;
+        self.zone
+            .resources
+            .with_dependent_mut(|resources, stages| -> Result<()> {
+                stages
+                    .objects
+                    .prepare(gpu, render, dt, CellRange::from_profile(profile), shapes)?;
+                effects.start_objects(stages.objects.drain_effect_starts())?;
+                effects.sync_object_positions(stages.objects.placements());
+                environment.advance_with_weather_sounds(now, env_camera, |event| {
+                    if let Some(audio) = audio {
+                        audio.queue_weather(event);
+                    }
+                })?;
+                stages.birds.prepare(gpu, render, dt, shapes)?;
+                if let Some(draws) = &draws {
+                    let mut emblems = cs_world::zone::EmblemSlots::default();
+                    for (slot, emblem) in draws.flag_emblems {
+                        emblems.set(*slot, emblem.clone());
+                    }
+                    *stages.flags.emblems_mut() = emblems;
+                }
+                stages
+                    .flags
+                    .prepare(gpu, render, dt, FlagSettings::from_profile(profile), |id| {
+                        assets.runtime_texture(id).or_else(|| resources.flag_view(id))
+                    })?;
+                if select.is_none() {
+                    stages.lights.update(render.eye);
+                }
+                Ok(())
+            })?;
+        self.elapsed = now;
+        assets.visibility.set(environment.runtime.visibility());
+        let resources = self.zone.resources.borrow_owner();
+        self.zone.areas.update(&resources.zone, render.eye, |_| {});
+        let base = terrain.terrain();
+        let collision = &self.zone.collision;
+        let ground = TerrainGround {
+            terrain: base,
+            lift: profile.float("effects.ground_lift").unwrap_or(0.1) as f32,
+            standing: |point| {
+                let surface = collision.surfaces(point, collision.ray_top, None).highest;
+                surface.into_iter().chain(base.height_at(point)).reduce(f32::max)
+            },
+        };
+        let effect_frame = EffectFrame {
+            camera: &effect_camera,
+            ground: &ground,
+            detail: effects.settings.detail,
+        };
+
+        if let Some(audio) = audio {
+            // AUD-020: the player character's feet. The selection scene listens at its camera.
+            let listener = draws
+                .as_ref()
+                .filter(|_| select.is_none())
+                .and_then(|draws| {
+                    draws.listener.or_else(|| {
+                        if let Some(live) = draws.character_draw {
+                            let object = draws.objects.get(live.own?)?;
+                            player_listener(std::slice::from_ref(object))
+                        } else {
+                            player_listener(draws.objects)
+                        }
+                    })
+                })
+                .unwrap_or_else(|| Listener {
+                    feet: render.eye.to_array(),
+                    heading: if self.capture.is_some() || select.is_some() {
+                        let [x, _, z] = env_camera.look_at;
+                        (x as f32 - render.eye.x).atan2(z as f32 - render.eye.z)
+                    } else {
+                        camera.yaw
+                    },
+                });
+            if audio.is_hosted() {
+                // The host plays the world on its output mixer in `advance_audio` (AUD-001).
+                self.audio_step.elapsed += dt;
+                self.audio_step.listener = listener;
+                self.audio_step.eye = render.eye.to_array();
+            } else {
+                let gameplay_audio = self.gameplay_audio.take();
+                let (effects, music) = gameplay_audio.as_ref().map_or_else(
+                    || {
+                        draws
+                            .as_ref()
+                            .map_or((&[][..], ZoneMusicInput::default()), |draw| {
+                                (draw.effect_sounds, draw.music)
+                            })
+                    },
+                    |(sounds, music)| (sounds.as_slice(), *music),
+                );
+                if let Err(error) = audio.advance(
+                    None,
+                    AudioFrame {
+                        dt,
+                        listener,
+                        music,
+                        camera_eye: render.eye.to_array(),
+                        effects,
+                    },
+                    bird_positions(&self.zone.resources.borrow_dependent().birds),
+                ) {
+                    if audio.is_probing() {
+                        return Err(error.into());
+                    }
+                    tracing::warn!(target: "cs_viewer::world", %error, "world audio update failed");
+                }
+            }
+        }
+        let Some(mut draws) = draws else {
+            if let Some(settling) = settling {
+                update_effects(effects, effect_step, effect_frame, settling)?;
+            }
+            return Ok(None);
+        };
+        let mut env_frame = environment_frame(environment, unscaled, self.capture.as_ref());
+        if let Some(select) = select {
+            select.fog(&mut env_frame.fog);
+        }
+        env_frame.draw_weather_particles = !draws.omit.contains(&Omit::WeatherParticles);
+        let stages = self.zone.resources.borrow_dependent();
+        let mut light = SceneLighting::from_slots(&env_frame, stages.lights.slots());
+        if let Some(select) = select {
+            select.lights(&mut light.lights, env_frame.lights.len());
+        }
+        // REN-030. The normal classic renderer owns pass order, including profile overrides.
+        if self.target.as_ref().is_none_or(|target| target.size() != size) {
+            self.target = Some(self.classic.create_target(size)?);
+        }
+        let target = self.target.as_ref().ok_or("world target is unavailable")?;
+        let debug = self.controls.debug;
+        if self
+            .zone
+            .debug
+            .as_ref()
+            .is_none_or(|(previous, _)| debug_key(*previous) != debug_key(debug))
+        {
+            self.zone.debug = Some((
+                debug,
+                ZoneDebugGeometry::new(gpu, &resources.zone, debug, |x, z| {
+                    terrain.terrain().height_at(Vec2::new(x, z)).unwrap_or_default()
+                }),
+            ));
+        }
+        let mut lines = Lines::new(
+            render.projection * render.view,
+            gpu.device().limits().max_buffer_size,
+        );
+        if self.controls.wireframe {
+            terrain.for_each_triangle(|triangle| lines.triangle(triangle));
+            water.for_each_triangle(|triangle| lines.triangle(triangle));
+            stages
+                .objects
+                .for_each_triangle(|triangle| lines.triangle(triangle));
+            stages
+                .birds
+                .for_each_triangle(|triangle| lines.triangle(triangle));
+            stages
+                .flags
+                .for_each_triangle(|triangle| lines.triangle(triangle));
+        }
+        drop(span);
+        let prepared = if draws.objects.is_empty()
+            && draws
+                .character_ui
+                .is_none_or(|ui| ui.plates_without_models.is_empty())
+        {
+            None
+        } else {
+            for object in &mut *draws.objects {
+                if let Preview::Character(character) = &mut object.preview
+                    && !character.is_live_entity()
+                {
+                    character.attach_world_effect(effects)?;
+                }
+            }
+            let mut view = View::preview(camera, size, draws.elapsed.unwrap_or(dt), PreviewDebug::default());
+            view.camera = render;
+            view.fov = self.lens.fov_y;
+            view.ambient = light.ambient;
+            view.fog = Some(light.fog);
+            view.lights.clone_from(&light.lights);
+            view.fixed = draws.fixed;
+            view.full_detail = draws.fixed && draws.character_draw.is_none();
+            view.reduced_detail = draws.reduced_detail;
+            if let Some(limits) = draws.character_draw {
+                view.crowding = cs_profile::engine::entities::lod_crowding(profile);
+                view.nearby_characters = limits.nearby;
+                view.skipped_characters = character_culling(assets, &view, draws.objects, limits);
+            }
+            if self.characters.is_none() {
+                self.characters = Some(CharacterDrawer::with_colour_pipeline(
+                    gpu,
+                    assets.profile.render.color_pipeline,
+                )?);
+            }
+            let drawer = self
+                .characters
+                .as_ref()
+                .ok_or("world character drawer is unavailable")?;
+            let ground = |position: Vec3| {
+                if matches!(draws.character_shadows, CharacterShadows::Select { .. }) {
+                    return select_shadow_ground(base, position);
+                }
+                let xz = position.xz();
+                let found = collision.ground_height(xz, position.y, &self.zone.collision_settings, |xz| {
+                    base.height_at(xz)
+                })?;
+                let normal = if found.on_object {
+                    Vec3::Y
+                } else {
+                    base.normal_at(xz)?.normalize_or_zero().as_vec3()
+                };
+                Some(ShadowGround {
+                    height: found.height,
+                    normal,
+                })
+            };
+            let [x, y, _] = env_frame.sun_direction;
+            let sun_angle = f64::from(y).atan2(f64::from(x));
+            let shadows = match draws.character_shadows {
+                CharacterShadows::World if self.controls.shadows => Some(SceneShadows {
+                    settings: ShadowSettings::from_profile(profile),
+                    sun_angle,
+                    ground: &ground,
+                    only: None,
+                }),
+                CharacterShadows::Select {
+                    object_index,
+                    settings,
+                } => Some(SceneShadows {
+                    settings,
+                    sun_angle,
+                    ground: &ground,
+                    only: Some(object_index),
+                }),
+                _ => None,
+            };
+            Some((
+                ObjectDraws::prepare_with_shadows(
+                    assets,
+                    drawer,
+                    draws.objects,
+                    &view,
+                    &mut lines,
+                    draws.bench.as_mut(),
+                    shadows,
+                )?,
+                view,
+            ))
+        };
+        // FXR-072 uses the final camera and current joint poses for this frame.
+        let span = CpuStage::WorldPrepare.start(cpu);
+        let advance_effects = fixed_step != Some(0.0);
+        if advance_effects {
+            effects.update(effect_step, effect_frame);
+        }
+        let settings = effects.settings;
+        let primitives = effects.character_primitives();
+        primitives.clear();
+        for (index, object) in draws.objects.iter_mut().enumerate() {
+            if let Preview::Character(character) = &mut object.preview {
+                if prepared
+                    .as_ref()
+                    .is_some_and(|(_, view)| view.skipped_characters.get(index) == Some(&true))
+                {
+                    character.gate_entity_effects(false);
+                }
+                if advance_effects {
+                    character.advance_effects(effect_step, effect_frame);
+                }
+                character.draw_effects(effect_frame, settings, primitives);
+            }
+        }
+        let mut effects = effects.prepare(gpu, effect_frame, &stages.objects, draws.omit);
+        let mut frame = light.begin_frame(
+            &mut self.classic,
+            render,
+            assets.profile.lighting,
+            assets.profile.material,
+            assets
+                .profile
+                .passes
+                .with_world_categories(draws.world_categories),
+        );
+        if let Some(select) = select {
+            select.filter(&mut frame);
+        }
+        terrain.submit(&mut frame, &light.lights)?;
+        stages.objects.submit_with_effects(&mut frame, |index, frame| {
+            if draws.hide_effects {
+                Ok(())
+            } else {
+                effects.submit_object(index, frame)
+            }
+        })?;
+        stages.birds.submit(&mut frame)?;
+        stages.flags.submit(&mut frame)?;
+        water.submit(&mut frame, &light.lights)?;
+        drop(span);
+        let span = CpuStage::DrawSubmit.start(cpu);
+        if let Some((prepared, view)) = &prepared {
+            prepared.submit_with_character_ui(&mut frame, view, draws.character_ui)?;
+        }
+        if let Some(marker) = draws.target_marker {
+            marker.submit_ordered(&mut frame, draws.character_ui.is_some())?;
+        }
+        if !draws.hide_effects {
+            effects.submit_other(&mut frame)?;
+        }
+        drop(span);
+        let _span = CpuStage::ScenePrepare.start(cpu);
+        let wire = lines.upload(gpu);
+        Ok(Some(target.prepare_environment_timed(
+            frame,
+            &mut self.sky,
+            &env_frame,
+            |id| self.environment_textures.view(id),
+            |stage, pass| {
+                if stage == ScenePass::WorldUi {
+                    self.wire_renderer.draw(pass, &wire);
+                    if let Some((_, geometry)) = &self.zone.debug {
+                        self.debug_renderer.record(gpu, pass, render, geometry);
+                    }
+                }
+            },
+            draws.bench.map(|bench| bench.timer),
+        )?))
+    }
+
+    pub fn start_sound_log(&mut self) -> Result<()> {
+        self.audio
+            .as_mut()
+            .ok_or("world audio is unavailable")?
+            .start_probe();
+        Ok(())
+    }
+
+    pub fn sound_log(&self) -> &[SoundLog] {
+        self.audio.as_ref().map_or(&[], WorldAudio::records)
+    }
+
+    /// Plays this world's sounds only on the mixer the host passes to [`Self::advance_audio`],
+    /// [`Self::update_entity_sounds`] and [`Self::release_sounds`], and drops the private mixer
+    /// and its null output (AUD-001). Call it before the first frame. A world that is never
+    /// handed to a host keeps the private mixer, for sound logs and captures.
+    pub fn use_host_mixer(&mut self) {
+        if let Some(audio) = &mut self.audio {
+            audio.host();
+        }
+    }
+
+    /// The player's nation picks the zone's battle music and the seasonal tracks that hold back
+    /// town music (AUD-052). A change applies from the next audio update.
+    pub fn set_audio_nation(&mut self, nation: u8) {
+        if let Some(audio) = &mut self.audio {
+            audio.set_nation(nation);
+        }
+    }
+
+    /// Plays zone music, sound areas, weather, birds and this frame's effect sounds on the host's
+    /// output mixer (AUD-001), for the frames prepared since the last call. `listener` is the
+    /// player character's feet and heading (AUD-020); `None` listens at the camera. A world on its
+    /// private mixer (no [`Self::use_host_mixer`]) updates in its frames instead.
+    pub fn advance_audio(
+        &mut self,
+        mixer: &mut cs_audio::mixer::Mixer,
+        listener: Option<Listener>,
+    ) -> std::io::Result<()> {
+        let Some(audio) = self.audio.as_mut().filter(|audio| audio.is_hosted()) else {
+            return Ok(());
+        };
+        let step = std::mem::take(&mut self.audio_step);
+        self.audio_step.listener = step.listener;
+        self.audio_step.eye = step.eye;
+        let (effects, music) = self.gameplay_audio.take().unwrap_or_default();
+        audio.advance(
+            Some(mixer),
+            AudioFrame {
+                dt: step.elapsed,
+                listener: listener.unwrap_or(step.listener),
+                music,
+                camera_eye: step.eye,
+                effects: &effects,
+            },
+            bird_positions(&self.zone.resources.borrow_dependent().birds),
+        )
+    }
+
+    /// Starts or stops a story scene's or the arena lobby's track on the zone's music player, on
+    /// the host's output mixer (AUD-053, WKC-075), so that it replaces the zone's music.
+    pub fn request_music(
+        &mut self,
+        mixer: &mut cs_audio::mixer::Mixer,
+        request: cs_audio::game::music::MusicRequest,
+    ) -> std::io::Result<()> {
+        match self.audio.as_mut().filter(|audio| audio.is_hosted()) {
+            Some(audio) => audio.request_music(Some(mixer), request),
+            None => Ok(()),
+        }
+    }
+
+    /// Runs the selection scene's sounds on the front end's mixer at the camera (AUD-063).
+    pub(crate) fn update_select_sound_areas(
+        &mut self,
+        mixer: &mut cs_audio::mixer::Mixer,
+        position: Vec3,
+    ) -> std::io::Result<()> {
+        let listener = Listener {
+            feet: position.to_array(),
+            ..self.audio_step.listener
+        };
+        self.advance_audio(mixer, Some(listener))
+    }
+
+    pub(crate) fn stop_select_sound_areas(&mut self, mixer: &mut cs_audio::mixer::Mixer) {
+        self.release_sounds(mixer);
+    }
+
+    /// Applies the player's video settings from the next world frame (SET-003, SET-022).
+    pub fn apply_video(&mut self, video: crate::front_scene::SelectVideo) {
+        self.controls.apply_video(video);
+    }
+
+    /// Applies the effective SET-023 shadow setting from the next world frame.
+    pub fn set_shadows(&mut self, enabled: bool) {
+        self.controls.shadows = enabled;
+    }
+
+    /// Releases this world's voices from the host's mixer when the host leaves the scene or drops
+    /// it: entity sound slots, zone music, sound areas and weather loops stop at once.
+    pub fn release_sounds(&mut self, mixer: &mut cs_audio::mixer::Mixer) {
+        if let Some(audio) = &mut self.audio {
+            audio.release(mixer, &self.zone.resources.borrow_owner().zone);
+        }
+    }
+
+    pub(super) fn update_entity_sounds(
+        &mut self,
+        store: &mut cs_world::entities::EntityStore,
+        mixer: Option<&mut cs_audio::mixer::Mixer>,
+    ) {
+        if let Some(audio) = &mut self.audio {
+            audio.update_entities(store, mixer);
+        } else {
+            store.drain_sounds().for_each(drop);
+        }
+    }
+
+    /// The zone's effects, to load the effects of characters placed after the zone was entered.
+    /// Supplies this frame's game-triggered sounds and music to the world audio update.
+    pub fn queue_gameplay_audio(&mut self, sounds: Vec<EffectSound>, music: ZoneMusicInput) {
+        self.gameplay_audio = Some((sounds, music));
+    }
+
+    /// Borrows gameplay effects and the zone geometry used to place and test them.
+    pub fn with_gameplay_effects<T>(
+        &mut self,
+        eye: Vec3,
+        update: impl FnOnce(&mut WorldEffects, cs_world::movement::ZoneGeometry<'_>) -> T,
+    ) -> T {
+        let geometry = cs_world::movement::ZoneGeometry {
+            terrain: self.zone.terrain.terrain(),
+            collision: &self.zone.collision,
+            settings: &self.zone.collision_settings,
+            objects: self.zone.resources.borrow_dependent().objects.placements(),
+            camera: eye,
+            characters: &[],
+            npc_other_nation_only: false,
+        };
+        update(&mut self.zone.effects, geometry)
+    }
+
+    pub fn effects_mut(&mut self) -> &mut WorldEffects {
+        &mut self.zone.effects
+    }
+
+    pub fn set_weapon_effects(&mut self, enabled: bool) {
+        self.controls.weapon_effects = enabled;
+    }
+
+    pub fn set_capture_debug(&mut self, wireframe: bool, collision: bool) {
+        self.controls.wireframe = wireframe;
+        self.controls.debug.collision = collision;
+    }
+
+    /// Applies the server's time at the most recent frame boundary (ENV-003): its date and time,
+    /// and its weather when it was sent for this zone. Without weather it is a time received
+    /// before this zone loaded, so only the clock is set (ENV-004).
+    pub fn receive_server_time(
+        &mut self,
+        game_time: f64,
+        date: Date,
+        weather: Option<WeatherState>,
+    ) -> Result<()> {
+        match weather {
+            Some(weather) => self.environment.receive_server_time(ServerTime {
+                game_time,
+                date,
+                weather,
+            })?,
+            None => self.environment.set_server_clock(game_time, date)?,
+        }
+        Ok(())
+    }
+
+    /// Edit the live controls, then apply clock and weather updates in frame order.
+    pub fn edit_controls(
+        &mut self,
+        edit: impl FnOnce(&mut WorldControls, WorldControlState<'_>) -> WorldControlEdits,
+    ) -> Result<()> {
+        let clock = self.environment.runtime.clock();
+        let day = f64::from(self.environment.day_length);
+        let weather_locked = self.weather_lock.is_some();
+        let edits = edit(
+            &mut self.controls,
+            WorldControlState {
+                clock_locked: clock.is_locked(),
+                hour: 24.0 * clock.time() / day,
+                weather_locked,
+                weather: self.environment.runtime.weather(),
+                presets: &self.environment.presets,
+            },
+        );
+        if let Some(hour) = edits.hour {
+            self.environment.runtime.set_time(hour * day / 24.0)?;
+        }
+        if edits.clock_scale_changed {
+            self.environment
+                .runtime
+                .set_clock_scale(self.controls.clock_scale)?;
+        }
+        if let Some(weather) = edits.weather {
+            if weather_locked {
+                self.environment.set_weather_intensity(weather.intensity)?;
+            } else {
+                self.environment.set_weather(weather)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl CaptureWorld {
+    fn start(&self, environment: &mut WorldEnvironment, row: &ZoneRow<'_>) -> Result<()> {
+        let day = f64::from(environment.day_length);
+        if f64::from(self.time) >= day {
+            return Err(format!("time_of_day must be below the game day length {day}").into());
+        }
+        if self.settle.step * self.settle.time_scale > day {
+            return Err("one settle step cannot advance more than a game day".into());
+        }
+        environment.runtime.set_clock_scale(self.settle.time_scale)?;
+        let CaptureDate {
+            year,
+            month,
+            day: date_day,
+        } = self.date;
+        let game_time = (f64::from(self.time) - self.settle.lead).rem_euclid(day);
+        // The base-weather sample sets the clock without consuming the world's weather stream.
+        // Apply the requested weather once, with the effective weather lock and intensity.
+        environment.runtime.receive_server_time(
+            ServerTime {
+                game_time,
+                date: Date {
+                    year,
+                    month,
+                    day: date_day,
+                },
+                weather: environment.base,
+            },
+            &mut PresentationRandom::new(SEED),
+        )?;
+        if row.weather_lock.is_some() {
+            environment.runtime.change_zone(row.environment_holds())?;
+            // Changing holds reapplies the sun-hour seek. Restore the requested time,
+            // with clock locks handled as they are for a server time update.
+            environment.runtime.set_time(game_time)?;
+        }
+        environment.runtime.sync_moon_phase_to_date();
+        let preset = u8::try_from(self.weather.preset).unwrap_or_else(|_| {
+            tracing::warn!(
+                target: "cs_viewer::world",
+                preset = self.weather.preset,
+                "unknown capture weather preset, using base"
+            );
+            environment.base.preset
+        });
+        environment.set_weather(WeatherState {
+            preset,
+            intensity: f32::from(self.weather.percent),
+        })?;
+        Ok(())
+    }
+
+    fn camera(&self, size: PixelSize, pixels: f32, far: f32) -> Result<RenderCamera> {
+        // Preserve the authored view matrix, including roll, when using the settling frustum.
+        let aspect = size.width as f32 / size.height as f32;
+        let mut camera = self.view;
+        camera.projection = self
+            .lens
+            .camera(Vec3::ZERO, Vec3::Z, Vec3::Y, aspect, Some(far))?
+            .projection;
+        camera.far = far;
+        Ok(camera.with_pixel_center_offset(size, pixels))
+    }
+}
+
+/// The zone's bird positions, in the zone's bird order (AUD-042).
+fn bird_positions<'a>(
+    birds: &'a cs_render::world::birds::ZoneBirds<'_>,
+) -> impl Iterator<Item = [f32; 3]> + 'a {
+    birds
+        .world_matrices()
+        .map(|matrix| matrix.w_axis.truncate().as_vec3().to_array())
+}
+
+fn capture_visibility(environment: &WorldEnvironment) -> f64 {
+    // Apply the ENV-061 target immediately in capture mode. The simulation still handles
+    // the shared weather transitions and particle updates.
+    let frame = environment.runtime.frame(1.0);
+    let weather = frame.weather_asset;
+    let preset = weather
+        .presets
+        .iter()
+        .find(|preset| preset.id == frame.weather.preset);
+    preset.map_or(1.0, |preset| {
+        let [v0, v1] = preset.visibility.map(f64::from);
+        let q = f64::from(frame.weather.intensity) / 100.0;
+        (v0 + (1.0 - q) * v1).clamp(f64::from(weather.visibility_min), 1.0)
+    })
+}
+
+fn environment_frame<'a>(
+    environment: &'a WorldEnvironment,
+    unscaled: f64,
+    capture: Option<&CaptureWorld>,
+) -> EnvironmentFrame<'a> {
+    let Some(capture) = capture else {
+        return environment.runtime.frame(unscaled);
+    };
+    let mut frame = environment.runtime.frame(unscaled);
+    frame.visibility = capture_visibility(environment);
+    frame.far_plane = f64::from(capture.view.far);
+    if matches!(frame.fog.curve, FogCurve::Linear { .. }) {
+        frame.fog.curve = FogCurve::Linear {
+            start: capture.fog_start * frame.far_plane,
+            end: frame.far_plane,
+        };
+    }
+    frame
+}
+
+fn debug_key(views: DebugViews) -> [bool; 3] {
+    [views.collision, views.cells, views.areas]
+}
+
+impl DrawZone {
+    fn load(
+        input: ZoneAssets,
+        assets: &mut Assets,
+        view: WorldView,
+        seed: u64,
+        scene_objects: &[Object],
+        world_looks: bool,
+    ) -> Result<Self> {
+        let ZoneAssets {
+            zone,
+            terrain,
+            shapes,
+            object_effects,
+            collision,
+            collision_settings,
+        } = input;
+        let bodies = terrain.asset().water.clone().unwrap_or_default();
+        let (dependencies, terrain, water_textures) = ZoneResources::load(assets, zone, terrain, shapes)?;
+        let mut effects = WorldEffects::load(assets, object_effects, seed, scene_objects, world_looks)?;
+        let water = WaterDraw::new(
+            &assets.gpu,
+            &mut assets.textures,
+            bodies,
+            WaterSettings::from_profile(&assets.profile.profile),
+            view,
+        )?;
+        drop(water_textures);
+        let gpu = &assets.gpu;
+        let profile = &assets.profile.profile;
+        let resources = ZoneRuntime::try_new(dependencies, |resources| -> Result<_> {
+            let zone = &resources.zone;
+            let resolve = |id: &str| resources.shapes.get(id);
+            let mut seed = SEED;
+            let mut objects = ZoneObjects::new(zone, resolve)?;
+            effects.start_objects(objects.drain_effect_starts())?;
+            Ok(ZoneStages {
+                objects,
+                birds: ZoneBirds::new(
+                    zone,
+                    BirdRates::from_profile(profile)?,
+                    || random_word(&mut seed),
+                    resolve,
+                )?,
+                flags: ZoneFlags::new(gpu, zone),
+                lights: CachedLightSlots::from_profile(&zone.lights, profile),
+            })
+        })?;
+        Ok(Self {
+            resources,
+            effects,
+            terrain,
+            water,
+            collision,
+            collision_settings,
+            areas: Areas::new(AreaSettings::from_profile(profile, 0xffff_ffff)),
+            debug: None,
+        })
+    }
+}
+
+fn random_word(state: &mut u64) -> u64 {
+    // SplitMix64 supplies independent seeded words for the four zone bird rates.
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut word = *state;
+    word = (word ^ (word >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    word = (word ^ (word >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    word ^ (word >> 31)
+}
+
+/// FXR-072: advances the zone's effects and the outfit effects of the settling characters by one step.
+fn update_effects(
+    effects: &mut WorldEffects,
+    step: f32,
+    frame: EffectFrame<'_>,
+    settling: &mut [Object],
+) -> Result<()> {
+    effects.update(step, frame);
+    for object in settling {
+        if let Preview::Character(character) = &mut object.preview
+            && character.outfit_effects().is_some()
+        {
+            if !character.is_live_entity() {
+                character.attach_world_effect(effects)?;
+                character.sample_capture_effect_pose(object.pose, object.placement)?;
+            }
+            character.advance_effects(step, frame);
+        }
+    }
+    Ok(())
+}
+
+/// The effects' view of the frame's render camera.
+fn effect_camera(
+    render: &RenderCamera,
+    env_camera: &EnvironmentCamera,
+    lens: CameraSettings,
+    size: PixelSize,
+) -> EffectCamera {
+    let rotation = Mat3::from_mat4(render.view).transpose();
+    EffectCamera {
+        eye: render.eye,
+        look_at: Vec3::from_array(env_camera.look_at.map(|v| v as f32)),
+        direction: -rotation.z_axis,
+        rotation,
+        near: lens.near,
+        vertical_fov: lens.fov_y,
+        far: render.far,
+        aspect: Some(size.width as f32 / size.height as f32),
+    }
+}
+
+fn environment_camera(camera: &Camera) -> EnvironmentCamera {
+    EnvironmentCamera {
+        eye: camera.eye().as_dvec3().to_array(),
+        look_at: camera.look_target().as_dvec3().to_array(),
+        player: camera.player_anchor.map(|anchor| anchor.as_dvec3().to_array()),
+    }
+}
+
+fn render_camera(
+    camera: &Camera,
+    lens: CameraSettings,
+    size: PixelSize,
+    pixels: f32,
+) -> Result<RenderCamera> {
+    let aspect = size.width as f32 / size.height as f32;
+    let eye = camera.eye();
+    let target = camera.look_target();
+    if !(target.is_finite() && camera.forward().is_finite()) {
+        return Err("non-finite world camera".into());
+    }
+    Ok(lens
+        .camera(eye, target, Vec3::Y, aspect, Some(camera.far))?
+        .with_pixel_center_offset(size, pixels))
+}
+
+/// Each lap stays within sample bounds and uses the interpolated terrain surface.
+pub fn camera_at(terrain: &Terrain, lap: f64, low: bool) -> Result<Camera> {
+    let header = terrain.asset().header;
+    let span = f64::from(header.cell_size) * f64::from(header.samples_per_side - 1);
+    let [ox, oz] = header.origin.map(f64::from);
+    let mid = glam::DVec2::new(ox, oz) + span * 0.5;
+    let (sin, cos) = (lap * std::f64::consts::TAU).sin_cos();
+    let radius = if low { 0.25 } else { 0.38 } * span;
+    let point = (mid + glam::DVec2::new(cos, sin) * radius).as_vec2();
+    let ground = terrain
+        .height_at(point)
+        .ok_or("fly-through camera missed the terrain")?;
+    let height = if low {
+        1.5
+    } else {
+        (span * 0.09).clamp(10.0, 80.0) as f32
+    };
+    let position = Vec3::new(point.x, ground + height, point.y);
+    let yaw = if low {
+        (-sin).atan2(cos)
+    } else {
+        (-cos).atan2(-sin)
+    };
+    Ok(Camera {
+        mode: CameraMode::FreeFly,
+        position,
+        yaw: yaw as f32,
+        pitch: if low { -0.06 } else { -0.27 },
+        distance: header.cell_size.clamp(1.0, 64.0),
+        ..Camera::default()
+    })
+}
+
+/// GST-088 (Q-1560): the select shadow's quad lies at the character's own height, tilted to the terrain normal
+/// below it, so a slot standing above its ground keeps the shadow at its feet. `None` off the terrain.
+fn select_shadow_ground(terrain: &Terrain, position: Vec3) -> Option<ShadowGround> {
+    let normal = terrain.normal_at(position.xz())?.normalize_or_zero().as_vec3();
+    Some(ShadowGround {
+        height: position.y,
+        normal,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use cs_formats::table::{NoResolver, SourceOptions, compile_with_schema};
+    use cs_profile::{Profile, engine};
+
+    use super::*;
+
+    #[test]
+    fn t_gst_088_select_shadow_hangs_at_the_feet_above_the_ground() {
+        use cs_formats::terrain::{Cell, Header, LayerBlend, NO_TILE, Terrain as TerrainAsset};
+        use cs_render::character::shadow::{ShadowCaster, ShadowProjection};
+        use cs_world::terrain::TerrainSettings;
+
+        // A synthetic slope rising 0.25 m per metre along x.
+        const SIDE: usize = 33;
+        const CELL: f32 = 4.0;
+        let heights = (0..SIDE)
+            .flat_map(|_| (0..SIDE).map(|i| i as f32 * CELL * 0.25))
+            .collect();
+        let asset = TerrainAsset {
+            header: Header {
+                samples_per_side: SIDE as u32,
+                cell_size: CELL,
+                origin: [0.0; 2],
+                layer_blend: LayerBlend::Add,
+                colour_map_double_inset: false,
+            },
+            heights,
+            normals: None,
+            cells: vec![
+                Cell {
+                    tiles: [NO_TILE; 2],
+                    orientations: [0; 2],
+                    colour_map_cell: false,
+                };
+                (SIDE - 1) * (SIDE - 1)
+            ],
+            tiles: None,
+            colour_map: None,
+            light_map: None,
+            water: None,
+        };
+        let terrain = Terrain::new(asset, TerrainSettings::default()).unwrap();
+        let xz = Vec2::new(61.0, 63.0);
+        let floor = terrain.height_at(xz).unwrap();
+        // The slot stands 0.3 m above its ground.
+        let position = Vec3::new(xz.x, floor + 0.3, xz.y);
+        let ground = select_shadow_ground(&terrain, position).unwrap();
+        assert!(
+            (ground.height - position.y).abs() < 1e-5,
+            "{} != {}",
+            ground.height,
+            position.y
+        );
+        let slope = Vec3::new(-0.25, 1.0, 0.0).normalize();
+        assert!(
+            ground.normal.normalize().abs_diff_eq(slope, 1e-4),
+            "{}",
+            ground.normal
+        );
+
+        let settings = ShadowSettings {
+            lift: 0.05,
+            ..ShadowSettings::default()
+        };
+        let projection = ShadowProjection::new(
+            settings,
+            ShadowCaster {
+                drawn_lod: Some(0),
+                position,
+                ground,
+                height: 2.0,
+                radius: 0.5,
+                opacity: 1.0,
+                sun_angle: std::f64::consts::FRAC_PI_2,
+            },
+        )
+        .unwrap();
+        let corners = projection.corners();
+        let centre = corners.iter().copied().sum::<Vec3>() / 4.0;
+        let expected = position + settings.lift * slope;
+        assert!(centre.abs_diff_eq(expected, 1e-4), "{centre} != {expected}");
+        for corner in corners {
+            assert!(
+                (corner - centre).dot(slope).abs() < 1e-4,
+                "quad is not tilted to the terrain"
+            );
+        }
+    }
+
+    #[test]
+    fn t_ref_01_capture_uses_clock_and_weather_holds_and_recorded_far() {
+        let tables = engine::engine_tables().unwrap();
+        let profile = Profile::defaults(&engine::profile_schema().unwrap(), &tables);
+        let authored = include_str!("../../../cs-testdata/fixtures/world/zones.toml");
+        let text = format!("{authored}\nclock_lock = 50000\nclock_lock_date = [0, 0, 12]\nweather_lock = 3");
+        let bytes = compile_with_schema(
+            profile.tables().schema(engine::zone::ZONES).unwrap(),
+            "tables/zones.toml",
+            text.as_bytes(),
+            &NoResolver,
+            &SourceOptions::default(),
+        )
+        .unwrap()
+        .bytes;
+        let zones = Zones::open(profile.tables(), &bytes, 86_400).unwrap();
+        let make_environment = |row: ZoneRow<'_>| {
+            let text = include_str!("../../../cs-testdata/fixtures/world/synthetic.csenv").replace(
+                "visibility = [0.7, 0.2]",
+                "visibility = [0.7, 0.2]\nintensity = [20, 80]",
+            );
+            let asset = assembly::EnvironmentAsset::load(&row, &profile, |_, _| Ok(text.as_bytes().to_vec()))
+                .unwrap();
+            let initial_row = ZoneRow {
+                weather_lock: None,
+                ..row
+            };
+            WorldEnvironment::load(asset, &initial_row, EnvironmentCamera::default(), None, SEED).unwrap()
+        };
+        let lens = CameraSettings::default();
+        let view = lens
+            .camera(Vec3::ZERO, Vec3::Z, Vec3::Y, 1.0, Some(35.0))
+            .unwrap();
+        let mut capture = CaptureWorld {
+            view,
+            lens,
+            fog_start: 0.1,
+            environment_camera: EnvironmentCamera::default(),
+            view_distance: Some(240),
+            date: CaptureDate {
+                day: 30,
+                ..CaptureDate::default()
+            },
+            time: 15,
+            weather: Weather {
+                preset: 2,
+                percent: 100,
+            },
+            settle: Settle {
+                lead: 20.0,
+                step: 0.5,
+                frames: 1,
+                time_scale: 10.0,
+            },
+        };
+        let row = zones.get(1u32).unwrap();
+        let mut environment = make_environment(row);
+        capture.start(&mut environment, &row).unwrap();
+        assert_eq!(environment.runtime.clock().time(), 86_395.0);
+        environment
+            .advance(capture.settle.step, capture.environment_camera)
+            .unwrap();
+        let frame = environment_frame(&environment, 240.0, Some(&capture));
+        assert_eq!(environment.runtime.clock().time(), 0.0);
+        assert_eq!(environment.runtime.clock().date().month, 2);
+        assert_eq!(environment.runtime.clock().date().day, 0);
+        assert_eq!(frame.moon.phase, u64::from(frame.sky.moon_phase_per_month) + 31);
+
+        let row = zones.get(2u32).unwrap();
+        let mut environment = make_environment(row);
+        capture.date = CaptureDate {
+            year: 2030,
+            month: 4,
+            day: 26,
+        };
+        capture.start(&mut environment, &row).unwrap();
+        let frame = environment_frame(&environment, 240.0, Some(&capture));
+        assert_eq!(environment.runtime.clock().time(), 50_000.0);
+        assert_eq!(
+            frame.weather,
+            WeatherState {
+                preset: 3,
+                intensity: 80.0
+            }
+        );
+        assert!((frame.visibility - 0.74).abs() < 1e-6);
+        assert_eq!(frame.moon.phase, 12);
+        assert_eq!(frame.far_plane, 35.0);
+        assert_eq!(
+            frame.fog.curve,
+            FogCurve::Linear {
+                start: 3.5,
+                end: 35.0
+            }
+        );
+    }
+
+    // T-SET-06 (SET-022, WRN-001): a view-distance change in the current zone sets the far plane
+    // of the next prepared frame to the new value × the zone's view factor, truncated to whole
+    // metres, × the weather visibility; the frame prepared before the change keeps the old one.
+    #[test]
+    fn t_set_06_view_distance_change_sets_the_far_plane_of_the_next_frame() {
+        use std::sync::Arc;
+
+        use cs_pack_core::Limits;
+        use cs_platform::config::{Player, Registry};
+        use cs_render::{
+            GpuDevice,
+            settings::{RenderSettings, config_keys},
+        };
+
+        use crate::assets::{RuntimeProfile, supported_formats};
+        use crate::front_scene::SelectVideo;
+
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        cs_testdata::generate(root).unwrap();
+        // The second zone row gets a view factor of 1.5.
+        let zones_path = root.join("tables/zones.toml");
+        let zones = std::fs::read_to_string(&zones_path).unwrap();
+        std::fs::write(&zones_path, format!("{zones}\nview_factor = 1.5\n")).unwrap();
+        let resolver =
+            Arc::new(cs_pack::load_folder(root, None, &Limits::default(), &supported_formats()).unwrap());
+        let profile = RuntimeProfile::load(&resolver, &[]).unwrap();
+        let config = Registry::<Player>::new(config_keys())
+            .unwrap()
+            .load_with_env(Default::default(), &Default::default(), &[])
+            .unwrap();
+        let render = RenderSettings::from_config(&config).unwrap();
+        let options = render.render_options(profile.render);
+        let size = PixelSize::new(64, 48);
+        let mut assets = Assets::new(GpuDevice::headless().unwrap(), resolver, profile, &render).unwrap();
+        let zones = zones_for_release(&assets.resolver, &assets.profile)
+            .unwrap()
+            .unwrap();
+        let mut scene = None;
+        let mut camera = Camera::default();
+        WorldScene::enter(
+            &mut scene,
+            &zones,
+            2,
+            &mut assets,
+            &mut camera,
+            WorldEntry {
+                options,
+                size,
+                preserve_camera: false,
+                capture: None,
+                objects: &[],
+            },
+        )
+        .unwrap();
+        let mut scene = scene.unwrap();
+        assert_eq!(scene.view_factor, 1.5);
+        let max = scene.controls.range.max;
+        let frame = |scene: &mut WorldScene, camera: &mut Camera| {
+            let visibility = scene.environment.runtime.visibility_after(0.0);
+            drop(scene.prepare(size, &assets, camera, Duration::ZERO).unwrap());
+            (camera.far, visibility)
+        };
+
+        let (far, visibility) = frame(&mut scene, &mut camera);
+        assert_eq!(far, (f64::from((max * 1.5).trunc()) * visibility) as f32);
+        scene.apply_video(SelectVideo {
+            view_distance: Some(201),
+            ..SelectVideo::default()
+        });
+        assert_eq!(camera.far, far, "the prepared frame keeps its far plane");
+        let (far, visibility) = frame(&mut scene, &mut camera);
+        assert_eq!(far, (301.0 * visibility) as f32);
+        assert_eq!(scene.view_far_after(Duration::ZERO), far);
+    }
+
+    /// ENG-056, ENG-075: zone textures that cannot load do not stop the zone entry, which fails only for its
+    /// zone, terrain and environment assets (ZON-091). Each draws its stand-in: REN-024's pass-through, as
+    /// cs-render's materials draw a failed texture.
+    const ENTRY_SIZE: PixelSize = PixelSize::new(64, 48);
+
+    /// The synthetic release `generate` writes, mounted with headless caches. The folder lives as long as the
+    /// returned guard.
+    fn fixture_assets(
+        generate: impl FnOnce(&std::path::Path),
+    ) -> (tempfile::TempDir, Assets, cs_render::RenderOptions) {
+        use std::sync::Arc;
+
+        use cs_pack_core::Limits;
+        use cs_platform::config::{Player, Registry};
+        use cs_render::{
+            GpuDevice,
+            settings::{RenderSettings, config_keys},
+        };
+
+        use crate::assets::{RuntimeProfile, supported_formats};
+
+        let folder = tempfile::tempdir().unwrap();
+        generate(folder.path());
+        let resolver = Arc::new(
+            cs_pack::load_folder(folder.path(), None, &Limits::default(), &supported_formats()).unwrap(),
+        );
+        let profile = RuntimeProfile::load(&resolver, &[]).unwrap();
+        let config = Registry::<Player>::new(config_keys())
+            .unwrap()
+            .load_with_env(Default::default(), &Default::default(), &[])
+            .unwrap();
+        let render = RenderSettings::from_config(&config).unwrap();
+        let options = render.render_options(profile.render);
+        let assets = Assets::new(GpuDevice::headless().unwrap(), resolver, profile, &render).unwrap();
+        (folder, assets, options)
+    }
+
+    /// Enters the release's zone row 1 as the world does.
+    fn enter_zone_one(assets: &mut Assets, options: cs_render::RenderOptions) -> (WorldScene, Camera) {
+        let zones = zones_for_release(&assets.resolver, &assets.profile)
+            .unwrap()
+            .unwrap();
+        let mut scene = None;
+        let mut camera = Camera::default();
+        WorldScene::enter(
+            &mut scene,
+            &zones,
+            1,
+            assets,
+            &mut camera,
+            WorldEntry {
+                options,
+                size: ENTRY_SIZE,
+                preserve_camera: false,
+                capture: None,
+                objects: &[],
+            },
+        )
+        .unwrap();
+        (scene.unwrap(), camera)
+    }
+
+    /// A mesh cache with the release's colour pipeline that reads through `loader`.
+    fn mesh_cache(
+        assets: &Assets,
+        loader: impl Fn(&cs_pack_core::AssetId) -> std::result::Result<Vec<u8>, String> + Send + Sync + 'static,
+    ) -> cs_render::MeshCache {
+        cs_render::MeshCache::with_colour_pipeline(
+            assets.gpu.clone(),
+            assets.meshes.config(),
+            assets.profile.render.color_pipeline,
+            loader,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn eng_056_zone_entry_with_textures_that_cannot_load_draws_their_stand_ins() {
+        use cs_render::{LoadState, TextureAsset, TextureCache, material::MaterialTexture};
+
+        let (_folder, mut assets, options) = fixture_assets(|path| {
+            cs_testdata::generate(path).unwrap();
+        });
+        let size = ENTRY_SIZE;
+        // Every texture fails to read.
+        assets.textures = TextureCache::new(
+            assets.gpu.clone(),
+            assets.textures.config(),
+            |id: &cs_pack_core::AssetId| Err(format!("{id} is unreadable")),
+        )
+        .unwrap();
+        assets.textures.start_recording();
+        let (mut scene, mut camera) = enter_zone_one(&mut assets, options);
+        let recorded = assets.textures.finish_recording();
+        assert!(!recorded.is_empty());
+        for texture in &recorded {
+            assert_eq!(texture.state(), LoadState::Failed, "{}", texture.id());
+            if let TextureAsset::Static(handle) = texture {
+                assert!(MaterialTexture::from_handle(handle).is_none(), "{}", texture.id());
+            }
+        }
+        for texture in &recorded {
+            assert!(scene.environment_textures.view(texture.id().as_str()).is_none());
+            assert!(
+                scene
+                    .zone
+                    .resources
+                    .borrow_owner()
+                    .flag_view(texture.id().as_str())
+                    .is_none()
+            );
+        }
+        drop(scene.prepare(size, &assets, &mut camera, Duration::ZERO).unwrap());
+    }
+
+    /// ENG-056, ENG-075: zone meshes that cannot load (the objects' shapes, the row's preloads, the object
+    /// effects' parts) do not stop the zone entry, which fails only for its zone, terrain and environment assets
+    /// (ZON-091). Each draws nothing, the mesh stand-in.
+    #[test]
+    fn eng_056_zone_entry_with_meshes_that_cannot_load_draws_nothing_for_them() {
+        use cs_render::MeshLoadState;
+
+        let (_folder, mut assets, options) = fixture_assets(|path| {
+            cs_testdata::generate(path).unwrap();
+        });
+        // Every mesh fails to read.
+        assets.meshes = mesh_cache(&assets, |id| Err(format!("{id} is unreadable")));
+        assets.start_mesh_recording();
+        let (mut scene, mut camera) = enter_zone_one(&mut assets, options);
+        let recorded = assets.finish_mesh_recording();
+        assert!(!recorded.is_empty());
+        for mesh in &recorded {
+            assert_eq!(mesh.state(), MeshLoadState::Failed, "{}", mesh.id());
+            assert!(mesh.asset().is_none(), "{}", mesh.id());
+        }
+        assert!(!scene.zone.resources.borrow_owner().shapes.is_empty());
+        drop(
+            scene
+                .prepare(ENTRY_SIZE, &assets, &mut camera, Duration::ZERO)
+                .unwrap(),
+        );
+    }
+
+    /// ENG-071 with FXR-100 and ENG-053's default readiness: in play (loads streamed), an effect first used whose
+    /// mesh and frame texture are still queued starts without the frame thread waiting for them; the old path
+    /// waited for each, up to `LOAD_TIMEOUT` (30 s). Meanwhile its mesh part draws nothing and its frames show
+    /// TEX-014's placeholder; the per-frame uploads (REN-003) make them resident once read.
+    #[test]
+    fn eng_071_an_effect_first_used_in_play_does_not_wait_for_its_queued_assets() {
+        use std::sync::{Arc, RwLock};
+        use std::time::Instant;
+
+        use cs_pack_core::{AssetId, AssetKind};
+        use cs_render::{LoadState, MeshLoadState, TextureCache};
+        use cs_world::effects::{
+            EffectCamera,
+            hit::{EffectEntity, EffectWorld},
+            motion::Motion,
+            request::{Destination, EffectRequest, RequestTuning},
+        };
+
+        use crate::assets::read_kind;
+
+        /// Rows 1 and 2 of the capture assets' effect table: their parts' mesh and first frame.
+        const MESH: &str = "meshes/shape_banner.glb";
+        const FRAME: &str = "textures/seq_frame_0.ktx2";
+
+        struct NoEntities;
+        impl EffectWorld for NoEntities {
+            fn entity(&self, _id: u32) -> Option<EffectEntity> {
+                None
+            }
+        }
+
+        let (_folder, mut assets, options) = fixture_assets(|path| {
+            cs_testdata::generate_with_capture_assets(path).unwrap();
+        });
+        let (mut scene, mut camera) = enter_zone_one(&mut assets, options);
+        // From here on the effect's mesh and first frame are read only once the gate opens.
+        let gate = Arc::new(RwLock::new(()));
+        let held = gate.write().unwrap();
+        let (source, mesh_gate) = (Arc::clone(&assets.resolver), Arc::clone(&gate));
+        assets.meshes = mesh_cache(&assets, move |id| {
+            if id.as_str() == MESH {
+                drop(mesh_gate.read());
+            }
+            read_kind(&source, id, AssetKind::Mesh).map_err(|error| error.to_string())
+        });
+        let (source, texture_gate) = (Arc::clone(&assets.resolver), Arc::clone(&gate));
+        assets.textures = TextureCache::new(
+            assets.gpu.clone(),
+            assets.textures.config(),
+            move |id: &AssetId| {
+                if id.as_str() == FRAME {
+                    drop(texture_gate.read());
+                }
+                read_kind(&source, id, AssetKind::Texture).map_err(|error| error.to_string())
+            },
+        )
+        .unwrap();
+
+        let started = Instant::now();
+        let effect_camera = EffectCamera {
+            eye: glam::Vec3::new(0.0, 2.0, 6.0),
+            look_at: glam::Vec3::ZERO,
+            direction: glam::Vec3::NEG_Z,
+            rotation: glam::Mat3::IDENTITY,
+            near: 0.1,
+            vertical_fov: 1.0,
+            far: 100.0,
+            aspect: None,
+        };
+        let request = EffectRequest {
+            effect_id: 1,
+            source: None,
+            destination: Destination::Point(glam::Vec3::ZERO),
+            motion: Motion::Fixed,
+            tag: None,
+        };
+        let gameplay = assets
+            .with_streamed_loads(|assets| {
+                scene.effects_mut().start_gameplay_effect(
+                    assets,
+                    &NoEntities,
+                    &effect_camera,
+                    request,
+                    RequestTuning::default(),
+                )
+            })
+            .unwrap();
+        assert!(gameplay.handle.is_some());
+        let point = assets
+            .with_streamed_loads(|assets| scene.effects_mut().load_point_effect(assets, 2))
+            .unwrap()
+            .unwrap();
+        scene
+            .effects_mut()
+            .place_point_effect(&point, glam::Vec3::ZERO)
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "starting took {:?}",
+            started.elapsed()
+        );
+
+        let mesh = assets.request_mesh(MESH.parse().unwrap()).unwrap();
+        let frame = assets.textures.load_asset(FRAME.parse().unwrap());
+        for _ in 0..3 {
+            assets.upload_pending().unwrap();
+            drop(
+                scene
+                    .prepare(ENTRY_SIZE, &assets, &mut camera, Duration::from_millis(16))
+                    .unwrap(),
+            );
+        }
+        assert_eq!(mesh.state(), MeshLoadState::Loading);
+        assert_eq!(frame.state(), LoadState::Loading);
+
+        drop(held);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while mesh.state() == MeshLoadState::Loading || frame.state() == LoadState::Loading {
+            assert!(Instant::now() < deadline, "the effect's assets never arrived");
+            assets.upload_pending().unwrap();
+            assets.meshes.wait_for_worker(Duration::from_millis(50)).ok();
+            assets.textures.wait_for_worker(Duration::from_millis(50)).ok();
+        }
+        assert!(mesh.asset().is_some());
+        assert_eq!(frame.state(), LoadState::Ready);
+        drop(
+            scene
+                .prepare(ENTRY_SIZE, &assets, &mut camera, Duration::from_millis(16))
+                .unwrap(),
+        );
+    }
+    /// REN-003: a frame spends the upload budget once across its upload paths. With a texture-quality reload
+    /// (ENG-066: `apply_video_settings`' `upload_textures`), the scene's streamed meshes and textures
+    /// (`upload_pending`) and the entities' uploads all pending, one frame writes no more than the budget; before,
+    /// each path and each cache had the whole budget. Every load still finishes over later frames.
+    #[test]
+    fn ren_003_one_frame_with_a_quality_reload_and_streamed_loads_uploads_at_most_the_budget() {
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        use cs_pack_core::{AssetId, AssetKind, Role};
+        use cs_render::{MeshLoadState, TextureCache, settings::Quality};
+
+        use crate::assets::read_kind;
+
+        const BUDGET: usize = 4096;
+
+        let (_folder, mut assets, _options) = fixture_assets(|path| {
+            cs_testdata::generate(path).unwrap();
+        });
+        let ids = |kind| -> Vec<AssetId> {
+            assets
+                .resolver
+                .assets_for(Role::Client)
+                .filter(|asset| asset.entry().kind == kind)
+                .map(|asset| asset.entry().id.clone())
+                .collect()
+        };
+        let (texture_ids, mesh_ids) = (ids(AssetKind::Texture), ids(AssetKind::Mesh));
+        assert!(!texture_ids.is_empty() && !mesh_ids.is_empty());
+        let mut config = assets.textures.config();
+        config.upload_budget = BUDGET;
+        let source = Arc::clone(&assets.resolver);
+        assets.textures = TextureCache::new(assets.gpu.clone(), config, move |id: &AssetId| {
+            read_kind(&source, id, AssetKind::Texture).map_err(|error| error.to_string())
+        })
+        .unwrap();
+        let mut config = assets.meshes.config();
+        config.upload_budget = BUDGET;
+        let source = Arc::clone(&assets.resolver);
+        assets.meshes = cs_render::MeshCache::with_colour_pipeline(
+            assets.gpu.clone(),
+            config,
+            assets.profile.render.color_pipeline,
+            move |id| read_kind(&source, id, AssetKind::Mesh).map_err(|error| error.to_string()),
+        )
+        .unwrap();
+        assets.upload_budget = BUDGET;
+
+        // Resident textures, then a quality change that prepares them again.
+        let textures: Vec<_> = texture_ids
+            .iter()
+            .map(|id| assets.textures.load_asset(id.clone()))
+            .collect();
+        assets.textures.finish_pending(Duration::from_secs(30)).unwrap();
+        let groups = assets.texture_groups;
+        assert!(assets.set_texture_quality(Quality::Low, groups) > 0);
+        // Meshes the scene streams.
+        let meshes: Vec<_> = mesh_ids
+            .iter()
+            .map(|id| assets.request_mesh(id.clone()).unwrap())
+            .collect();
+        // Wait, as frames would, until both have more than a frame's budget ready to write.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while assets.textures.upload_pending_bytes() <= BUDGET {
+            assert!(Instant::now() < deadline, "the reload never queued its uploads");
+            assets.textures.wait_for_worker(Duration::from_millis(50)).ok();
+        }
+        while !assets
+            .meshes
+            .wait_for_worker(Duration::from_millis(50))
+            .unwrap_or(false)
+        {
+            assert!(Instant::now() < deadline, "no mesh was decoded");
+        }
+
+        // One frame, in Scene::tick's order: the reload, the scene's uploads, the entities' uploads.
+        let frame = |assets: &mut Assets| {
+            assets.begin_upload_frame();
+            let reload = assets.upload_textures().unwrap();
+            let scene = assets.upload_pending().unwrap();
+            let characters = assets.texture_groups.characters;
+            let entities = assets
+                .with_texture_quality(characters, Assets::upload_pending)
+                .unwrap();
+            reload + scene + entities
+        };
+        let first = frame(&mut assets);
+        assert!(first > 0, "the frame uploaded nothing");
+        assert!(
+            first <= BUDGET,
+            "one frame uploaded {first} bytes, budget {BUDGET}"
+        );
+
+        while assets.textures.has_pending_work() || assets.meshes.has_pending_work() {
+            assert!(Instant::now() < deadline, "the uploads never finished");
+            let spent = frame(&mut assets);
+            assert!(spent <= BUDGET, "a frame uploaded {spent} bytes, budget {BUDGET}");
+            if spent == 0 {
+                assets.textures.wait_for_worker(Duration::from_millis(10)).ok();
+                assets.meshes.wait_for_worker(Duration::from_millis(10)).ok();
+            }
+        }
+        for mesh in &meshes {
+            assert_ne!(mesh.state(), MeshLoadState::Loading, "{}", mesh.id());
+        }
+        drop(textures);
+    }
+
+    /// ENG-041 with FXR-100 (each asset once): the scene keeps the effect library it read on first use. Starting the
+    /// same effect again, a point effect and the shake's asset lookup read neither the effect table nor a bundle
+    /// again; before, each start read the table and every `preload` row's asset once more on the frame thread.
+    #[test]
+    fn eng_041_starting_an_effect_again_reads_the_effect_library_once() {
+        use cs_world::effects::{
+            EffectCamera,
+            hit::{EffectEntity, EffectWorld},
+            motion::Motion,
+            request::{Destination, EffectRequest, RequestTuning},
+        };
+
+        struct NoEntities;
+        impl EffectWorld for NoEntities {
+            fn entity(&self, _id: u32) -> Option<EffectEntity> {
+                None
+            }
+        }
+
+        let (_folder, mut assets, options) = fixture_assets(|path| {
+            cs_testdata::generate_with_capture_assets(path).unwrap();
+        });
+        let (mut scene, _camera) = enter_zone_one(&mut assets, options);
+        let camera = EffectCamera {
+            eye: glam::Vec3::new(0.0, 2.0, 6.0),
+            look_at: glam::Vec3::ZERO,
+            direction: glam::Vec3::NEG_Z,
+            rotation: glam::Mat3::IDENTITY,
+            near: 0.1,
+            vertical_fov: 1.0,
+            far: 100.0,
+            aspect: None,
+        };
+        let request = EffectRequest {
+            effect_id: 1,
+            source: None,
+            destination: Destination::Point(glam::Vec3::ZERO),
+            motion: Motion::Fixed,
+            tag: None,
+        };
+        for _ in 0..2 {
+            let started = assets
+                .with_streamed_loads(|assets| {
+                    scene.effects_mut().start_gameplay_effect(
+                        assets,
+                        &NoEntities,
+                        &camera,
+                        request.clone(),
+                        RequestTuning::default(),
+                    )
+                })
+                .unwrap();
+            assert!(started.handle.is_some());
+            let point = assets
+                .with_streamed_loads(|assets| scene.effects_mut().load_point_effect(assets, 2))
+                .unwrap();
+            assert!(point.is_some());
+            assert!(scene.effects_mut().gameplay_effect_asset(&assets, 1).is_some());
+        }
+        let reads = scene.effects_mut().library_reads();
+        let table = cs_profile::compiled_table_id("effects");
+        assert_eq!(reads.iter().filter(|id| **id == table).count(), 1, "{reads:?}");
+        let mut once = reads.clone();
+        once.sort();
+        once.dedup();
+        assert_eq!(once.len(), reads.len(), "an asset was read twice: {reads:?}");
+    }
+}

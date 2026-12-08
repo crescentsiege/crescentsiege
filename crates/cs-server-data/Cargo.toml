@@ -1,0 +1,17 @@
+[package]
+name = "cs-server-data"
+description = "Shared package-build and server-load checks for server content."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+cs-formats.workspace = true
+cs-pack-core.workspace = true
+toml.workspace = true

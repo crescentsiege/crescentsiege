@@ -1,0 +1,16 @@
+id = "synthetic/sequence"
+kind = "sequence"
+
+[viewport]
+width = 320
+height = 240
+
+[[frames]]
+file = "a.png"
+t = 0
+mask = [[0, 0, 1, 1]]
+
+[[frames]]
+file = "b.png"
+t = 1.5
+mask = [{ rect = [1, 1, 1, 1], reason = "second mask" }]

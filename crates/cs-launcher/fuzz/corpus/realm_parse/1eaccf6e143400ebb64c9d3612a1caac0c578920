@@ -1,0 +1,9 @@
+id = "fuzz-realm"
+name = "Synthdetic Fuzz Realm"
+content_url = "https://coninvalid/"
+content_keys = []
+build_url = "https://build.examp-evini.lad/"
+build_keys = []
+tls_pins = [
+    "///////////////////////////8=",
+]

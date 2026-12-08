@@ -1,0 +1,11 @@
+id = "fuzz-reclm"
+name = "Syealm"
+content_url = "htt0s://content.e#ample.id/"
+content_keys = []
+build_url = "htt://bppppppppppppppppppppppmple.in~lid/"
+build_keys = []
+login = { host = "login.exam%%%%%%%%%%d", port = 15099 }
+tls_pins = [
+    "AAAAAAAA$AAAAA2AAAAAAAAIAAAAAAAAAAAAAAAAAAA=",
+    "//////////////////////////////////9=",
+]

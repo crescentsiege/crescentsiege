@@ -1,0 +1,22 @@
+[package]
+name = "cs-platform-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0 OR MIT"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.10"
+cs-platform = { path = "..", default-features = false }
+
+[workspace]
+
+[[bin]]
+name = "log_file_name"
+path = "fuzz_targets/log_file_name.rs"
+test = false
+doc = false
+bench = false

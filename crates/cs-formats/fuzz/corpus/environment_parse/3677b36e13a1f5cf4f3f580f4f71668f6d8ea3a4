@@ -1,0 +1,12 @@
+format = 1
+
+[sky]
+sun_disc = "sl.ktx2"]
+
+[[weather.preset]]
+id = 0le 2"
+clouds = ["sky/?clouds-aky/clouds-b.ktx2"]
+
+[weather]
+snow_texture = "sweather.preset]]
+id = 1le 9 "base"

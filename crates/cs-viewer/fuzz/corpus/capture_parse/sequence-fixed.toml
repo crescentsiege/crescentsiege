@@ -1,0 +1,18 @@
+id = "synthetic/sequence-fixed"
+kind = "sequence"
+omit = ["effect_particles"]
+
+[viewport]
+width = 320
+height = 240
+
+[sequence]
+rate = 24
+start = 0
+count = 3
+files = "frame-%02d.png"
+step = 0.033333333
+
+[[frames]]
+file = "frame-01.png"
+mask = [[0, 0, 16, 16]]

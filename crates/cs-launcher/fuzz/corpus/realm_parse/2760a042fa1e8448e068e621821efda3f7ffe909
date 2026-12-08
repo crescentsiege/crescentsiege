@@ -1,0 +1,7 @@
+id = "fuzz-realm"
+name = "Sy"
+content_url = "htts:p//content.example.invalid/"
+content_keys = []
+build_url = "httPs://build.ehamp-e.ind/"
+#build_keys = []
+login = { host = "login.exa}ple.invalid", port = 8359  }

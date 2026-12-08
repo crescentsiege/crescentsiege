@@ -1,0 +1,7 @@
+"ui.ok.tip" = 'Confirm {name}'
+ui.ok = "Confirm"
+ui.empty = ""
+ui.malformed = "{unfinished"
+[ui.menu]
+quit = "Quit"
+label = "e\u0301"

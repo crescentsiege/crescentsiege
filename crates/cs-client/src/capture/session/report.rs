@@ -1,0 +1,833 @@
+//! Score live frames using REF-010 tolerances and REF-014 alignment.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File},
+    ops::RangeInclusive,
+    path::{Path, PathBuf},
+};
+
+use cs_engine::{
+    assets::Result,
+    capture::{
+        front::{At, Event},
+        images,
+        model::{MAX_TICKS, Rect, Tolerance},
+    },
+};
+use cs_render::{
+    RgbaImage,
+    passes::categories::{CategoryImage, WorldCategory},
+};
+use serde::Serialize;
+
+use super::model::{self, Checkpoint, Frame, Kind, Recording};
+
+#[derive(Clone, Serialize)]
+pub(super) struct Window {
+    pub name: String,
+    pub rect: [i32; 4],
+}
+
+#[derive(Clone, Serialize)]
+struct Score {
+    pixels: u64,
+    within: f64,
+    mean: [f64; 4],
+    score: f64,
+    passed: bool,
+}
+
+#[derive(Clone, Default)]
+struct Differences {
+    pixels: u64,
+    within: u64,
+    sums: [u64; 4],
+}
+
+impl Differences {
+    fn add_pixel(&mut self, a: [u8; 4], b: [u8; 4], channel: u8) {
+        let [ar, ag, ab, aa] = a;
+        let [br, bg, bb, ba] = b;
+        let difference = [ar.abs_diff(br), ag.abs_diff(bg), ab.abs_diff(bb), aa.abs_diff(ba)];
+        self.pixels += 1;
+        self.within += u64::from(difference.iter().all(|&d| d <= channel));
+        for (sum, delta) in self.sums.iter_mut().zip(difference) {
+            *sum += u64::from(delta);
+        }
+    }
+
+    fn score(&self, tolerance: &Tolerance) -> Score {
+        let pixels = self.pixels.max(1) as f64;
+        let within = if self.pixels == 0 {
+            1.0
+        } else {
+            self.within as f64 / pixels
+        };
+        let mean = self.sums.map(|sum| sum as f64 / pixels);
+        let max_mean = mean.into_iter().fold(0.0, f64::max);
+        Score {
+            pixels: self.pixels,
+            within,
+            mean,
+            score: (1.0 - within).max(max_mean / 255.0),
+            passed: within >= tolerance.within && max_mean <= tolerance.mean,
+        }
+    }
+}
+
+const WORLD_REGIONS: usize = WorldCategory::ALL.len();
+const MASKED: usize = usize::MAX;
+
+fn region_labels(
+    y: usize,
+    labels: &mut [usize],
+    categories: Option<&[WorldCategory]>,
+    windows: &[Window],
+    masks: &[Rect],
+) {
+    labels.fill(WorldCategory::Unclassified as usize);
+    if let Some(categories) = categories {
+        for (label, &category) in labels.iter_mut().zip(categories) {
+            *label = category as usize;
+        }
+    }
+
+    let width = labels.len();
+    // The window stack is front to back. Paint the back windows first.
+    for (index, window) in windows.iter().enumerate().rev() {
+        let [left, top, right, bottom] = window.rect;
+        if (top..bottom).contains(&(y as i32)) {
+            let clip = |x: i32| (x.max(0) as usize).min(width);
+            if let Some(span) = labels.get_mut(clip(left)..clip(right)) {
+                span.fill(WORLD_REGIONS + index);
+            }
+        }
+    }
+    for &Rect([x, top, w, h]) in masks {
+        if (top..top.saturating_add(h)).contains(&(y as u32))
+            && let Some(span) = labels.get_mut(x as usize..x.saturating_add(w) as usize)
+        {
+            span.fill(MASKED);
+        }
+    }
+}
+
+fn category_row(categories: Option<&CategoryImage>, width: usize, y: usize) -> Option<&[WorldCategory]> {
+    categories?.pixels.get(y * width..(y + 1) * width)
+}
+
+fn score(
+    reference: &RgbaImage,
+    actual: &RgbaImage,
+    categories: Option<&CategoryImage>,
+    masks: &[Rect],
+    windows: &[Window],
+    tolerance: &Tolerance,
+) -> Result<(Score, BTreeMap<String, Score>)> {
+    let (width, height) = (reference.width as usize, reference.height as usize);
+    if width == 0
+        || (actual.width, actual.height) != (reference.width, reference.height)
+        || Some(reference.rgba.len()) != width.checked_mul(height).and_then(|pixels| pixels.checked_mul(4))
+        || actual.rgba.len() != reference.rgba.len()
+    {
+        return Err("session comparison images have different sizes".into());
+    }
+    if categories.is_some_and(|categories| {
+        (categories.size.width, categories.size.height) != (reference.width, reference.height)
+            || categories.pixels.len() != reference.rgba.len() / 4
+    }) {
+        return Err("session category image has a different size from the comparison images".into());
+    }
+    let mut areas = vec![Differences::default(); WORLD_REGIONS + windows.len()];
+    let mut total = Differences::default();
+    let mut labels = vec![0; width];
+    for (y, (reference, actual)) in reference
+        .rgba
+        .chunks_exact(width * 4)
+        .zip(actual.rgba.chunks_exact(width * 4))
+        .enumerate()
+    {
+        region_labels(y, &mut labels, category_row(categories, width, y), windows, masks);
+        for ((&a, &b), &region) in reference
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(actual.as_chunks::<4>().0)
+            .zip(&labels)
+        {
+            if let Some(area) = areas.get_mut(region) {
+                area.add_pixel(a, b, tolerance.channel);
+                total.add_pixel(a, b, tolerance.channel);
+            }
+        }
+    }
+    let names = WorldCategory::ALL.map(WorldCategory::name);
+    let mut regions = BTreeMap::<String, Differences>::new();
+    for (name, area) in names
+        .into_iter()
+        .map(str::to_owned)
+        .chain(windows.iter().map(|w| {
+            if names.contains(&w.name.as_str()) {
+                format!("ui/{}", w.name)
+            } else {
+                w.name.clone()
+            }
+        }))
+        .zip(areas)
+    {
+        if area.pixels == 0 {
+            continue;
+        }
+        let region = regions.entry(name).or_default();
+        region.pixels += area.pixels;
+        region.within += area.within;
+        for (sum, delta) in region.sums.iter_mut().zip(area.sums) {
+            *sum += delta;
+        }
+    }
+    Ok((
+        total.score(tolerance),
+        regions
+            .into_iter()
+            .map(|(name, diff)| (name, diff.score(tolerance)))
+            .collect(),
+    ))
+}
+
+fn write_categories(
+    out: &Path,
+    image: &RgbaImage,
+    categories: Option<&CategoryImage>,
+    masks: &[Rect],
+    windows: &[Window],
+) -> Result<()> {
+    let width = image.width as usize;
+    let palette = WorldCategory::ALL.map(WorldCategory::colour);
+    let mut rgba = Vec::with_capacity(image.rgba.len());
+    let mut labels = vec![0; width];
+    for y in 0..image.height as usize {
+        region_labels(y, &mut labels, category_row(categories, width, y), windows, masks);
+        for &label in &labels {
+            rgba.extend_from_slice(
+                &palette
+                    .get(label)
+                    .copied()
+                    .unwrap_or(WorldCategory::Unclassified.colour()),
+            );
+        }
+    }
+    images::write_png(
+        &out.join("categories.png"),
+        &RgbaImage {
+            width: image.width,
+            height: image.height,
+            rgba,
+        },
+    )
+}
+
+fn world_masks([width, height]: [u32; 2], windows: &[Window]) -> Vec<Rect> {
+    let windows: Vec<_> = windows
+        .iter()
+        .filter_map(|window| {
+            let [left, top, right, bottom] = window.rect;
+            let clip = |coordinate: i32, limit| (coordinate.max(0) as u32).min(limit);
+            let (left, top, right, bottom) = (
+                clip(left, width),
+                clip(top, height),
+                clip(right, width),
+                clip(bottom, height),
+            );
+            (left < right && top < bottom).then_some([left, top, right, bottom])
+        })
+        .collect();
+    let mut edges: Vec<_> = windows
+        .iter()
+        .flat_map(|&[_, top, _, bottom]| [top, bottom])
+        .collect();
+    edges.extend([0, height]);
+    edges.sort_unstable();
+    edges.dedup();
+    let mut masks = Vec::new();
+    for &[top, bottom] in edges.array_windows() {
+        let mut spans: Vec<_> = windows
+            .iter()
+            .filter_map(|&[left, y, right, end]| (y <= top && bottom <= end).then_some((left, right)))
+            .collect();
+        spans.sort_unstable();
+        let mut x = 0;
+        for (left, right) in spans.into_iter().chain([(width, width)]) {
+            if left > x {
+                masks.push(Rect([x, top, left - x, bottom - top]));
+            }
+            x = x.max(right);
+        }
+    }
+    masks
+}
+
+#[derive(Serialize)]
+struct Compared {
+    file: String,
+    stock_time: f64,
+    run_time: f64,
+    windows: Vec<Window>,
+    masks: Vec<[u32; 4]>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    mask_reasons: Vec<MaskReason>,
+    artifacts: String,
+    total: Score,
+    regions: BTreeMap<String, Score>,
+}
+
+/// Q-1002 (REF-034): without start `stats`, the HP and MP numbers and fills are `vary`.
+pub(super) const VITALS_VARY: &str = "HP and MP numbers and fills: the start state has no stats (Q-1002)";
+
+#[derive(Serialize)]
+struct MaskReason {
+    rect: [u32; 4],
+    reason: String,
+}
+
+struct Candidate {
+    compared: Compared,
+    image: RgbaImage,
+    categories: Option<CategoryImage>,
+}
+
+impl Candidate {
+    fn rank(&self) -> (usize, f64) {
+        let c = &self.compared;
+        let failed = c.regions.values().filter(|score| !score.passed).count() + usize::from(!c.total.passed);
+        (failed, c.total.score)
+    }
+}
+
+struct Sample<'a> {
+    checkpoint: usize,
+    frame: &'a Frame,
+    align: Option<&'a At>,
+    range: Option<RangeInclusive<u64>>,
+    masks: Vec<(Rect, Option<&'a str>)>,
+    reference: Option<(RgbaImage, bool)>,
+    best: Option<Candidate>,
+}
+
+#[derive(Clone, Serialize)]
+struct Step<'a> {
+    index: usize,
+    t: f64,
+    #[serde(flatten)]
+    action: &'a model::Action,
+}
+
+#[derive(Serialize)]
+struct CheckpointReport<'a> {
+    name: &'a str,
+    kind: &'static str,
+    draw_rate: f64,
+    step: Option<Step<'a>>,
+    frames: Vec<Compared>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    skipped_frames: BTreeMap<String, String>,
+    status: &'static str,
+    reason: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct Ranked<'a> {
+    checkpoint: &'a str,
+    region: String,
+    frame: String,
+    step: Option<Step<'a>>,
+    #[serde(flatten)]
+    score: Score,
+}
+
+fn rank(entries: &mut [Ranked<'_>]) {
+    entries.sort_by(|a, b| {
+        b.score
+            .score
+            .total_cmp(&a.score.score)
+            .then_with(|| a.checkpoint.cmp(b.checkpoint))
+            .then_with(|| a.region.cmp(&b.region))
+    });
+}
+
+pub(super) struct Report<'a> {
+    recording: &'a Recording,
+    out: PathBuf,
+    rate: f64,
+    tolerance: Tolerance,
+    samples: Vec<Sample<'a>>,
+    pending: BTreeSet<usize>,
+    due: BTreeMap<u64, Vec<usize>>,
+    active: BTreeSet<usize>,
+    motion: Vec<(RangeInclusive<u64>, &'a str)>,
+    checkpoints: Vec<CheckpointReport<'a>>,
+    steps: BTreeMap<usize, u64>,
+    events: BTreeMap<Event, u64>,
+}
+
+impl<'a> Report<'a> {
+    pub fn new(recording: &'a Recording, out: &Path) -> Result<Self> {
+        let rate = recording.manifest.session.rate;
+        let mut report = Self {
+            recording,
+            out: out.to_owned(),
+            rate,
+            tolerance: recording.manifest.tolerance.clone().unwrap_or_default(),
+            samples: vec![],
+            pending: BTreeSet::new(),
+            due: BTreeMap::new(),
+            active: BTreeSet::new(),
+            motion: vec![],
+            checkpoints: vec![],
+            steps: BTreeMap::new(),
+            events: BTreeMap::from([(Event::Launch, 0)]),
+        };
+        for (index, checkpoint) in recording.checkpoints.iter().enumerate() {
+            if checkpoint.kind == Kind::Motion {
+                let start = (checkpoint.t * rate - 1e-6).ceil() as u64;
+                let end = ((checkpoint.t + checkpoint.settle) * rate + 1e-6).floor() as u64;
+                report.motion.push((start..=end, &checkpoint.name));
+            }
+            report.checkpoints.push(CheckpointReport {
+                name: &checkpoint.name,
+                kind: checkpoint.kind.name(),
+                draw_rate: checkpoint.draw_rate,
+                step: checkpoint.cause.and_then(|i| {
+                    recording.steps.get(i).map(|step| Step {
+                        index: i + 1,
+                        t: step.t,
+                        action: &step.action,
+                    })
+                }),
+                frames: vec![],
+                skipped_frames: BTreeMap::new(),
+                status: "pending",
+                reason: None,
+            });
+            for frame in model::reference_frames(&recording.frames, checkpoint)? {
+                if let Some(milestone) = recording
+                    .frame_milestone(&frame.file)
+                    .filter(|&milestone| milestone > super::super::timeline::CURRENT_MILESTONE)
+                {
+                    if let Some(checkpoint) = report.checkpoints.last_mut() {
+                        checkpoint
+                            .skipped_frames
+                            .insert(frame.file.clone(), milestone.to_string());
+                    }
+                    continue;
+                }
+                report.pending.insert(report.samples.len());
+                report.samples.push(Sample {
+                    checkpoint: index,
+                    frame,
+                    align: recording.alignment(checkpoint, &frame.file),
+                    masks: recording.masks(checkpoint, frame),
+                    range: None,
+                    reference: None,
+                    best: None,
+                });
+            }
+        }
+        Ok(report)
+    }
+
+    pub fn action(&mut self, step: usize, tick: u64) {
+        self.steps.insert(step, tick);
+    }
+
+    pub fn observe(&mut self, screen: &str, windows: &[Window], tick: u64) -> Result<bool> {
+        self.events.entry(Event::Screen(screen.into())).or_insert(tick);
+        for window in windows {
+            self.events
+                .entry(Event::Window(window.name.clone()))
+                .or_insert(tick);
+        }
+        let ready: Vec<_> = self
+            .pending
+            .iter()
+            .filter_map(|&id| {
+                let sample = self.samples.get(id)?;
+                let checkpoint = self.recording.checkpoints.get(sample.checkpoint)?;
+                let origin = match sample.align.map(|align| &align.event) {
+                    Some(Event::Action) | None => match checkpoint.cause {
+                        Some(step) => self.steps.get(&step).copied(),
+                        None => Some(0),
+                    },
+                    Some(event) => self.events.get(event).copied(),
+                }?;
+                Some((id, origin))
+            })
+            .collect();
+        for (id, origin) in ready {
+            let sample = self.samples.get_mut(id).ok_or("missing report sample")?;
+            let checkpoint = self
+                .recording
+                .checkpoints
+                .get(sample.checkpoint)
+                .ok_or("missing report checkpoint")?;
+            let cause_time = checkpoint
+                .cause
+                .and_then(|i| self.recording.steps.get(i))
+                .map_or(0.0, |step| step.t);
+            let interval = alignment(
+                checkpoint,
+                sample.frame,
+                sample.align,
+                origin,
+                cause_time,
+                self.rate,
+            )?;
+            if *interval.start() < tick {
+                return Err(format!(
+                    "checkpoint {:?} alignment starts before its event can be observed",
+                    checkpoint.name
+                )
+                .into());
+            }
+            self.due.entry(*interval.start()).or_default().push(id);
+            sample.range = Some(interval);
+            self.pending.remove(&id);
+        }
+        self.active.extend(self.due.remove(&tick).into_iter().flatten());
+        Ok(!self.active.is_empty() || self.motion.iter().any(|(range, _)| range.contains(&tick)))
+    }
+
+    pub fn has_scheduled_frames(&self) -> bool {
+        !self.due.is_empty() || !self.active.is_empty()
+    }
+
+    pub fn wants_categories(&self) -> bool {
+        !self.active.is_empty() && self.recording.manifest.session.start.compare.is_none()
+    }
+
+    pub fn frame(
+        &mut self,
+        tick: u64,
+        image: &RgbaImage,
+        categories: Option<&CategoryImage>,
+        windows: &[Window],
+        vary: &[Rect],
+    ) -> Result<()> {
+        for (_, checkpoint) in self.motion.iter().filter(|(range, _)| range.contains(&tick)) {
+            let path = self
+                .out
+                .join(checkpoint)
+                .join("run")
+                .join(format!("frame-{tick:05}.png"));
+            images::write_png(&path, image)?;
+        }
+        let mut done = vec![];
+        for &id in &self.active {
+            let sample = self.samples.get_mut(id).ok_or("missing due report sample")?;
+            let source = self.recording.folder.join(&sample.frame.file);
+            if sample.reference.is_none() {
+                sample.reference = Some(images::read_png(&source).map_err(|error| {
+                    format!("could not read session frame {}: {error}", source.display())
+                })?);
+            }
+            let (reference, alpha) = sample.reference.as_ref().ok_or("missing reference frame")?;
+            let mut actual = image.clone();
+            if !alpha {
+                images::drop_alpha(&mut actual);
+            }
+            let mut masks: Vec<_> = sample.masks.iter().map(|&(rect, _)| rect).collect();
+            masks.extend(vary.iter().copied());
+            if self.recording.manifest.session.start.compare.is_some() {
+                masks.extend(world_masks([reference.width, reference.height], windows));
+            }
+            let (total, regions) = score(reference, &actual, categories, &masks, windows, &self.tolerance)?;
+            let checkpoint = self
+                .checkpoints
+                .get(sample.checkpoint)
+                .ok_or("missing due checkpoint")?;
+            let artifacts = if checkpoint.kind == "motion" {
+                format!("frame-{id:05}")
+            } else {
+                ".".into()
+            };
+            let compared = Compared {
+                file: sample.frame.file.clone(),
+                stock_time: sample.frame.t,
+                run_time: tick as f64 / self.rate,
+                windows: windows.to_vec(),
+                masks: masks.iter().map(|mask| mask.0).collect(),
+                mask_reasons: sample
+                    .masks
+                    .iter()
+                    .filter_map(|&(rect, reason)| {
+                        Some(MaskReason {
+                            rect: rect.0,
+                            reason: reason?.into(),
+                        })
+                    })
+                    .chain(vary.iter().map(|rect| MaskReason {
+                        rect: rect.0,
+                        reason: VITALS_VARY.into(),
+                    }))
+                    .collect(),
+                artifacts,
+                total,
+                regions,
+            };
+            let mut candidate = Candidate {
+                compared,
+                image: actual,
+                categories: None,
+            };
+            if sample
+                .best
+                .as_ref()
+                .is_none_or(|best| candidate.rank() < best.rank())
+            {
+                candidate.categories = categories.cloned();
+                sample.best = Some(candidate);
+            }
+            if sample.range.as_ref().is_some_and(|range| *range.end() == tick) {
+                let checkpoint = self
+                    .checkpoints
+                    .get_mut(sample.checkpoint)
+                    .ok_or("missing due checkpoint")?;
+                let best = sample.best.take().ok_or("no aligned frames")?;
+                let out = self.out.join(checkpoint.name);
+                let out = if checkpoint.kind == "motion" {
+                    out.join(&best.compared.artifacts)
+                } else {
+                    out
+                };
+                let masks: Vec<_> = best.compared.masks.iter().copied().map(Rect).collect();
+                images::write_artifacts(&out, &source, reference, &best.image, &masks).map_err(|error| {
+                    format!("could not write session artifacts in {}: {error}", out.display())
+                })?;
+                write_categories(
+                    &out,
+                    &best.image,
+                    best.categories.as_ref(),
+                    &masks,
+                    &best.compared.windows,
+                )?;
+                sample.reference = None;
+                checkpoint.frames.push(best.compared);
+                done.push(id);
+            }
+        }
+        for id in done {
+            self.active.remove(&id);
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self, notes: &[String], interruption: Option<&str>) -> Result<bool> {
+        let mut largest = vec![];
+        let mut passed = self.pending.is_empty() && !self.has_scheduled_frames() && interruption.is_none();
+        for checkpoint in &mut self.checkpoints {
+            checkpoint
+                .frames
+                .sort_by(|a, b| a.stock_time.total_cmp(&b.stock_time));
+            let unresolved = self.pending.iter().chain(self.due.values().flatten()).any(|&i| {
+                self.samples
+                    .get(i)
+                    .and_then(|s| self.recording.checkpoints.get(s.checkpoint))
+                    .is_some_and(|source| source.name == checkpoint.name)
+            });
+            let mut worst = BTreeMap::<String, (&str, Score)>::new();
+            let mut compared = false;
+            let mut failed = unresolved;
+            for frame in &checkpoint.frames {
+                compared |= frame.total.pixels > 0;
+                failed |= !frame.total.passed || frame.regions.values().any(|score| !score.passed);
+                for (region, score) in &frame.regions {
+                    let entry = worst
+                        .entry(region.clone())
+                        .or_insert((&frame.file, score.clone()));
+                    if (entry.1.passed && !score.passed)
+                        || (entry.1.passed == score.passed && score.score > entry.1.score)
+                    {
+                        *entry = (&frame.file, score.clone());
+                    }
+                }
+            }
+            checkpoint.reason = if unresolved {
+                Some("replay ended before all aligned frames were compared")
+            } else if !compared && checkpoint.frames.is_empty() && !checkpoint.skipped_frames.is_empty() {
+                Some("frame milestone not reached")
+            } else if !compared {
+                Some("all pixels are masked")
+            } else {
+                None
+            };
+            checkpoint.status = if failed {
+                "failed"
+            } else if compared {
+                "passed"
+            } else {
+                "not_compared"
+            };
+            passed &= !failed;
+            json(&self.out.join(checkpoint.name).join("scores.json"), checkpoint)?;
+            largest.extend(worst.into_iter().map(|(region, (frame, score))| Ranked {
+                checkpoint: checkpoint.name,
+                region,
+                frame: frame.into(),
+                step: checkpoint.step.clone(),
+                score,
+            }));
+        }
+        rank(&mut largest);
+        for entry in largest.iter().filter(|entry| !entry.score.passed) {
+            let step = entry.step.as_ref().map_or_else(
+                || "start".into(),
+                |step| format!("step {} ({:?})", step.index, step.action),
+            );
+            println!(
+                "FAIL {} / {} / {} score {:.6} after {step}",
+                self.recording.manifest.name(),
+                entry.checkpoint,
+                entry.region,
+                entry.score.score
+            );
+        }
+        json(
+            &self.out.join("summary.json"),
+            &serde_json::json!({
+                "passed": passed,
+                "setup_notes": notes,
+                "interruption": interruption,
+                "tolerance": self.tolerance,
+                "checkpoints": self.checkpoints,
+                "largest_differences": largest,
+            }),
+        )?;
+        Ok(passed)
+    }
+}
+
+fn alignment(
+    checkpoint: &Checkpoint,
+    frame: &Frame,
+    explicit: Option<&At>,
+    origin: u64,
+    cause: f64,
+    rate: f64,
+) -> Result<RangeInclusive<u64>> {
+    let run_time = match checkpoint.kind {
+        Kind::Still => checkpoint.t + checkpoint.settle,
+        Kind::Motion => frame.t.max(checkpoint.t),
+    };
+    let (dt, within) = explicit.map_or_else(
+        || {
+            let within = if checkpoint.kind == Kind::Motion && checkpoint.draw_rate < rate {
+                1.0 / checkpoint.draw_rate
+            } else {
+                0.0
+            };
+            (run_time - cause, within)
+        },
+        |align| (align.dt, align.within),
+    );
+    let start = origin as f64 + dt * rate;
+    let (first, last) = if within == 0.0 {
+        (start.round(), start.round())
+    } else {
+        ((start - 1e-6).ceil(), (start + within * rate + 1e-6).floor())
+    };
+    if first < 0.0 || last < first || last > f64::from(MAX_TICKS) {
+        return Err(format!("no valid fixed frames for checkpoint {:?}", checkpoint.name).into());
+    }
+    Ok(first as u64..=last as u64)
+}
+
+pub(super) fn json(path: &Path, value: &impl Serialize) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    serde_json::to_writer_pretty(File::create(path)?, value)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t_ref_02_masks_and_ranks_overlapping_windows_and_world() {
+        let reference = RgbaImage {
+            width: 4,
+            height: 2,
+            rgba: [0, 0, 0, 255].repeat(8),
+        };
+        let mut run = reference.clone();
+        run.rgba[0] = 255; // masked
+        run.rgba[4] = 100; // stack overlap, front wins
+        run.rgba[8] = 15; // back
+        let windows = vec![
+            Window {
+                name: "front".into(),
+                rect: [0, 0, 2, 2],
+            },
+            Window {
+                name: "back".into(),
+                rect: [1, 0, 3, 2],
+            },
+        ];
+        let (total, scores) = score(
+            &reference,
+            &run,
+            None,
+            &[Rect([0, 0, 1, 1])],
+            &windows,
+            &Tolerance::default(),
+        )
+        .unwrap();
+        assert_eq!(total.pixels, 7);
+        assert_eq!(scores["front"].pixels, 3);
+        assert_eq!(scores["back"].pixels, 2);
+        assert!(scores["unclassified"].passed);
+        assert!(!scores["front"].passed);
+        let mut entries: Vec<_> = scores
+            .into_iter()
+            .map(|(region, score)| Ranked {
+                region,
+                score,
+                checkpoint: "walk",
+                frame: "fixture".into(),
+                step: None,
+            })
+            .collect();
+        rank(&mut entries);
+        assert_eq!(
+            entries.into_iter().map(|entry| entry.region).collect::<Vec<_>>(),
+            ["back", "front", "unclassified"]
+        );
+    }
+
+    #[test]
+    fn t_ref_02_slow_motion_uses_a_forward_alignment_window() {
+        let mut checkpoint = Checkpoint {
+            name: "walk".into(),
+            t: 2.0,
+            kind: Kind::Motion,
+            settle: 1.0,
+            draw_rate: 10.0,
+            cause: Some(0),
+            image: None,
+        };
+        let frame = Frame {
+            t: 2.05,
+            file: "fixture".into(),
+        };
+        assert_eq!(
+            alignment(&checkpoint, &frame, None, 59, 1.95, 30.0).unwrap(),
+            62..=65
+        );
+        checkpoint.kind = Kind::Still;
+        assert_eq!(
+            alignment(&checkpoint, &frame, None, 59, 1.95, 30.0).unwrap(),
+            91..=91
+        );
+    }
+}

@@ -1,0 +1,146 @@
+
+[nqp]
+windows = {}
+intro = ""
+
+[nqp.npc]
+ignore_types = []
+
+[nqp.dialogue]
+plate_title = false
+fit = true
+line_gap = 5
+portrait_frame = 0.5
+
+[nqp.menu]
+page_size = 10
+previous = "quests.menu.previous"
+next = "quests.menu.next"
+
+[nqp.popup]
+priority = 5
+bottom = 41
+fade = 0.8
+max_time = 30.0
+max_time_helper = 30.0
+helper_colour = ""
+
+[nqp.prompt]
+escape = true
+
+[nqp.quests]
+more = "quests.more"
+skip_single = true
+box_codes = []
+
+[nqp.reset]
+colour = 4294967295
+unequipped_first = false
+
+[nqp.notice]
+style = 0
+order = 0
+
+[nqp.warp]
+colour = 4294967295
+no_money_colour = 4294967295
+check_money = true
+hold_movement = true
+hold_max = 10.0
+box_codes = []
+
+[nqp.complete]
+progress = true
+y = 70
+fade_in = 0.8
+hold = 2.0
+fade_out = 0.8
+
+[nqp.map]
+arrow_colour = 4278255360
+
+[nqp.markers]
+below = 5
+hide_zero_experience_at = 1
+
+[nqp.journal]
+ungrouped = true
+
+[nqp.guide]
+above = 5
+per_page = 3
+title_opens_viewer = false
+
+[nqp.tracker]
+max = 4
+full_colour = 0xffa03412
+save = true
+title_bytes = 20
+colours = {title = 4294967295, title_ready = 4294967295, line = 4294967295, line_ready = 4294967295}
+
+[nqp.party]
+name_effect = "none"
+line_colour = 4294967295
+blocked_colour = 4294967295
+leader_colour = 4294967040
+select_colour = 4278255360
+info_colour = 4294967040
+sign_colour = 4278255360
+layer_period = 1.0
+bar_rate = 50.0
+repeat = 3.0
+check_level = true
+provisional_row = false
+invite_zone_close = false
+recruit_at = 0
+leader_button = "disband"
+leader_symbol = ""
+class_icons = []
+layers = []
+accept_zones = []
+locked_zones = []
+
+[nqp.board]
+seek_message = "party.board.seek_message"
+rows = 12
+row_colour = 4286643968
+page_resets = false
+auto_interval = 5.0
+default_wanted = 1
+ask_colour = 4286644223
+zone_other = "party.board.zone_other"
+kinds = ["party.board.all", "party.board.seekers", "party.board.parties"]
+level_texts = []
+off_zones = []
+zones = []
+zone_names = []
+columns = []
+class_icons = []
+
+[nqp.object]
+confirm = []
+far = []
+texts = []
+
+[nqp.viewer]
+kill_icon = ""
+reward_icons = {national_points = 9}
+tags = []
+
+[nqp.helper]
+requires = ""
+tabs = []
+always = []
+once_queued = []
+removes = []
+item_services = ""
+help_menu = ""
+page_view = []
+faq_view = ""
+
+[nqp.helper.reopen]
+close = "first"
+escape = "first"
+toggle = "first"
+toggle_keep = "keep"
+other = "keep"

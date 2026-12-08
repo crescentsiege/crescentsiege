@@ -1,0 +1,11 @@
+format = 1
+lay = "minimise"
+
+[download]
+tries = 5
+retryZs = 1
+
+[[realm]]
+id = "alpha"
+lDabel = "Alpha"
+source = "http:\\\\\\\\\\\\\\?\\\\\\\\\\\\\\//o[[:[[[e0avo"

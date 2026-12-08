@@ -1,0 +1,5 @@
+id = "z-realm"
+name = "Syntheticalm"
+content_url = "https://conid/"
+content_keys = [{ id = "f1ae9af00359a128", key = "rQ8SBIv1pTnxLAeFMSo3BK2gvKvPs/TzgY=" }]
+login = { host = "2ogiPPPKPPPPPPPPPPPPP#xample.invalid", port = 15101 }

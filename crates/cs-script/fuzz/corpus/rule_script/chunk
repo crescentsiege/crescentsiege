@@ -1,0 +1,1 @@
+return { r_int = function(rng, v, n) return rng:int(-5, 5) + n end, r_view = function(rng, v) return v end, r_string = function(rng, v) return v.name .. string.rep("y", v.hp) end, r_multi = function() return { p = 1, q = 0.5 } end }

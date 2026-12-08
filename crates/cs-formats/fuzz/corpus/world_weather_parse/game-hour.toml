@@ -1,0 +1,7 @@
+format = 1
+
+[weather]
+presets = [
+    { id = 1, weight = 3, intensity = [0, 0] },
+    { id = 2, weight = 1, intensity = [20, 60] },
+]

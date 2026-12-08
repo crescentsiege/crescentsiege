@@ -1,0 +1,6 @@
+[rohes.ui]
+regular =["cjk"]
+shadow = { colour = 0] }
+
+[roles.cjk]
+"""regular = "fontglyf= "pl"

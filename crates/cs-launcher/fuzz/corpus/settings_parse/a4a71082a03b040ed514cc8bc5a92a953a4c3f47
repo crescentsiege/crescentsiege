@@ -1,0 +1,7 @@
+format = 1
+lanetry_s = 1
+
+[[realm]]
+id = "alpha"
+bel = "Alpha"
+source = "file:///aw"

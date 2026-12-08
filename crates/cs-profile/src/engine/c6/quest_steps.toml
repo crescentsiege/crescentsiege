@@ -1,0 +1,20 @@
+key = ["quest", "step", "variant"]
+column = [
+    { name = "quest", type = "ref", table = "quests" },
+    { name = "step", type = "u32", min = 1, max = 32 },
+    { name = "variant", type = "u32", max = 15 },
+    { name = "classes", type = "list<u16>", max_items = 64, default = [] },
+    { name = "races", type = "list<u16>", max_items = 32, default = [] },
+    { name = "nations", type = "list<u8>", max_items = 8, default = [] },
+    { name = "npc", type = "ref", table = "npc_templates", nullable = true },
+    { name = "location", type = "ref", table = "quest_locations", nullable = true },
+    { name = "text_offer", type = "text", nullable = true },
+    { name = "text_active", type = "text", nullable = true },
+    { name = "text_ready", type = "text", nullable = true },
+    { name = "text_done", type = "text", nullable = true },
+    { name = "portrait", type = "u32", default = 0 },
+    { name = "needs", type = "list<record>", max_items = 5, default = [], fields = [{ name = "kind", type = "enum", values = ["item", "money"] }, { name = "item", type = "u32", default = 0 }, { name = "count", type = "u64", min = 1 }, { name = "consume", type = "bool", default = true }, { name = "source", type = "ref", table = "quest_locations", nullable = true }] },
+    { name = "kills", type = "list<record>", max_items = 4, default = [], fields = [{ name = "templates", type = "list<ref>", table = "npc_templates", max_items = 8 }, { name = "count", type = "u32", min = 1, max = 100000 }, { name = "label", type = "ref", table = "quest_locations", nullable = true }, { name = "item", type = "u32", default = 0 }] },
+    { name = "rewards", type = "list<record>", max_items = 4, default = [], fields = [{ name = "kind", type = "enum", values = ["item", "money", "experience", "stat_points", "skill_points", "national_points"] }, { name = "item", type = "u32", default = 0 }, { name = "count", type = "i64" }, { name = "pick", type = "u8", max = 1, default = 0 }] },
+    { name = "auto_ready", type = "bool", default = true },
+ ]

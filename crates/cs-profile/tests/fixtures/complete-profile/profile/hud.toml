@@ -1,0 +1,221 @@
+alerts.attacked_interval = 10.0
+alerts.enabled = false
+alerts.sounds = {"attacked" = 0, "death" = 0}
+alias = [{ zones = [2], names = ["test.rival"] }]
+balloon.per_byte = 0.2
+balloon.range = 4.0
+balloon.style = {"bold" = false, "colour" = 4294967295, "effect" = "shadow", "role" = "balloon", "size" = 12.0}
+balloon.width = 280.0
+banner.arrival_on_enter = true
+banner.line_gap = 50.0
+banner.style = {"bold" = true, "colour" = 4294967295, "effect" = "none", "role" = "banner", "size" = 33.0}
+banner.y = 90.0
+buffs.above_mail = 5.0
+buffs.attach_to = ""
+buffs.bad_colour = 0xffff00ff
+buffs.blink_below = 9.0
+buffs.blink_period = 1.0
+buffs.good_colour = 0xff8080ff
+buffs.icon = [32.0, 32.0]
+buffs.max = 64
+buffs.minutes_plus_one = false
+buffs.per_row = 15
+buffs.pick_colour = 0xffff3b3b
+centre.life = 60.0
+centre.speed = 100.0
+centre.style = {"bold" = true, "colour" = 4294967040, "effect" = "shadow", "role" = "notice", "size" = 20.0}
+centre.y = 20.0
+chat.age = 20.0
+chat.channels = [{"colour" = 4294967295, "name" = "say", "prefix" = "", "receive" = ["say"], "route" = "chat", "send" = "say"}, {"colour" = 4294469125, "name" = "shout", "prefix" = "!", "receive" = ["shout"], "route" = "chat", "send" = "shout"}, {"colour" = 4290822144, "name" = "whisper", "prefix" = "@", "receive" = ["whisper"], "route" = "whisper", "send" = "whisper"}, {"colour" = 4294967295, "name" = "nation", "prefix" = "", "receive" = ["nation"], "route" = "chat", "send" = "nation"}, {"colour" = 4294967295, "name" = "gm", "prefix" = "", "receive" = ["gm"], "route" = "chat", "send" = "gm"}, {"name" = "system", "route" = "info"}]
+chat.command_prefix = "/"
+chat.drag_handles = [{ control = "view_button", views = [0, 1] }]
+chat.entry_controls = ["input_field", "input_frame"]
+chat.fade = 5.0
+chat.filter_on_arrival = true
+chat.filter_lowercase = false
+chat.garble_enemy = false
+chat.gm_colour = 0xffcd9bff
+chat.history = 0
+chat.hit = ["chat_frame", "chat_frame", "view_button", "view_button"]
+chat.label_control = "channel_caption"
+chat.max_input = 128
+chat.max_size = [0.6, 0.7]
+chat.newline = "_"
+chat.pass_through = ["chat_output"]
+chat.repeat_count = 3
+chat.reset_on_zone = true
+chat.scrollback = 255
+chat.snap = 6.0
+chat.stretch = ["text0", "scroll"]
+chat.tabs = [{ button = "tab_main", channels = ["say", "shout", "system"] }]
+chat.views = [{}, {"hide" = []}, {"fade" = true, "output_only" = true}, {"hidden" = true}]
+chat.whisper_fail_select = "say"
+chat.whisper_plain = "partner"
+cmd.category_colour = 0xffffff00
+cmd.entry_colour = 0xffc6c6fb
+cmd.list = [{ word = "test.command.sit", action = "posture" }, { word = "test.command.wave", action = "emote", arg = 16, category = 1, prompt = "never" }]
+cmd.max_words = 4
+cmd.multi_word = true
+cmd.print_colour = 0xffffff00
+cmd.tooltip_colour = 0xff80ff80
+combat.damage_lines = "attack_result"
+coords.z_sign = 1
+death.killed_by_strikes_only = true
+death.line_interval = 5.0
+exp.bonus_effects = []
+exp.colour = 0xffffff00
+exp.delay = 0.3
+exp.rate = 100.0
+floating.colours = {"dealt" = 4294967040, "healed" = 4282417407, "taken" = 4294918208}
+floating.fade = 0.3
+floating.life = 1.0
+floating.max = 39999
+floating.mode = "effects"
+floating.rise = 1.0
+floating.style = {"bold" = true, "colour" = 4294967295, "effect" = "outline", "role" = "damage", "size" = 14.0}
+gm_level = 2
+helper.hp_low = 30
+hp_bar.snap = 10.0
+info.dock = 6.0
+info.drag_handles = [{ control = "view_button" }]
+info.hit = ["info_frame", "info_frame", "view_button", "view_button"]
+info.max_width = 0.3
+info.pass_through = ["info_output"]
+info.snap = 6.0
+level_up.blink = ["open_status"]
+mail.tooltip_colour = 0xff8080ff
+minimap.alpha_steps = 6
+minimap.arrow = ""
+minimap.arrow_colour = 0xff00ff00
+minimap.arrow_divisor = 30.0
+minimap.attached = true
+minimap.colours = [{"colour" = 4286578688, "when" = "npc_enemy"}, {"colour" = 4278231295, "when" = "npc_ally"}, {"colour" = 4278231295, "when" = "npc_neutral"}, {"colour" = 4294918208, "when" = "player_enemy"}, {"colour" = 4294902015, "when" = "player_enemy & clan_war"}, {"colour" = 4278206719, "when" = "player_ally"}, {"colour" = 4278255360, "when" = "player_ally & own_clan"}, {"colour" = 4294967040, "on_top" = true, "when" = "party"}, {"colour" = 4294967295, "on_top" = true, "when" = "event"}]
+minimap.dot = 2.0
+minimap.dot_border = 4.0
+minimap.hide_hidden_zones = [3]
+minimap.repeat = 0.1
+minimap.zoom = 6.0
+minimap.zoom_by_class = [{ classes = [1, 3], zoom = 3.0 }]
+minimap.zoom_max = 6.0
+minimap.zoom_min = 1.0
+minimap.zoom_step = 0.2
+notice.tips = ["test.notice.tip"]
+notice.y = 10.0
+notices = {"gm" = {"show" = "banner"}, "system" = {"show" = "banner"}}
+npc_shout.channel = "shout"
+npc_shout.interval = 60.0
+plate.clan_min_grade = 2
+names.balloon_plate = false
+names.exempt = ["self"]
+names.keep = []
+world_text.pass = "overlay"
+plate.clan_style = {"bold" = true, "colour" = 4294967295, "effect" = "shadow", "role" = "name_plate", "size" = 12.0}
+plate.dead_players = true
+plate.gap = 5.0
+plate.head_raise = 0.1
+plate.hide_social_zones = [3]
+plate.info_style = {"bold" = true, "colour" = 4278255360, "effect" = "shadow", "role" = "name_plate", "size" = 12.0}
+plate.name_style = {"bold" = false, "colour" = 4294967295, "effect" = "shadow", "role" = "name_plate", "size" = 12.0}
+plate.npc.load = 10.0
+plate.npc.unload_from = 20.0
+plate.npc.unload_to = 30.0
+plate.npc_colours = [{"colour" = 4294934656, "when" = "npc_enemy"}, {"colour" = 4290822399, "when" = "npc_neutral"}]
+plate.npc_distance = 48.0
+plate.npc_title_style = {"bold" = false, "colour" = 4294967295, "effect" = "shadow", "role" = "name_plate", "size" = 12.0}
+plate.npc_title_types = []
+plate.player.load = 10.0
+plate.player.unload_from = 20.0
+plate.player.unload_to = ""
+plate.player_colours = [{"colour" = 4284797695, "when" = "self"}, {"colour" = 4294926432, "when" = "player_enemy"}, {"colour" = 4286611711, "when" = "player_ally"}, {"colour" = 4286644096, "when" = "friend"}, {"colour" = 4278255360, "when" = "clan_duty:100"}, {"colour" = 4294967238, "when" = "title:1"}, {"colour" = 4294967040, "when" = "party"}]
+plate.ranked = ["party", "clan_duty:100", "clan_duty:1"]
+plate.symbol_offset = 10.0
+plate.report_style = {"bold" = true, "colour" = 4294967238, "effect" = "shadow", "role" = "name_plate", "size" = 12.0}
+plate.title_style = {"bold" = true, "colour" = 4294967238, "effect" = "shadow", "role" = "name_plate", "size" = 12.0}
+relation.neutral_nations = [9]
+relation.neutral_types = [{ zones = [], uses = ["target", "name"], min_type = 2 }]
+respawn.row_height = 20.0
+respawn.scroll_rule = ""
+respawn.scroll_zones_excluded = [14]
+target.colours = [{"colour" = 4294918208, "when" = "player_enemy"}, {"colour" = 4285243391, "when" = "player_ally"}, {"colour" = 4294926432, "when" = "npc_enemy"}, {"colour" = 4279264511, "when" = "npc_ally"}, {"colour" = 4279264511, "when" = "npc_neutral"}]
+target.damaged_colour = 0xffffffff
+target.clear_dead = "death"
+target.healed_colour = 0xff6565ff
+target.hp_from_events = true
+target.hp_poll = 2.0
+target.keep_dead = false
+target.level_colour_for = ["npc_enemy"]
+target.level_colours = [{ min = -3, max = 2, colour = 0xffcc6633 }]
+target.marker = ""
+target.marker_classes = [{"height" = 1.3, "lift" = 0.1, "ring_ground" = "vertex", "width" = 2.0}]
+target.name_style = {"bold" = false, "colour" = 4294967295, "effect" = "drop", "role" = "name_plate", "size" = 0.0}
+target.objects = [{ kind = 5, name = "test.object" }]
+target.rate = 50.0
+target.ring_part = 1
+taskbar.buttons = [{ control = "stand", action = "posture", show_when = "sitting" }, { control = "open_status", action = "window", arg = "status", off_zones = [2] }]
+taskbar.exp_overlap = 44.0
+taskbar.start_variant = 1
+ticker.inset = 2.0
+ticker.life = 20.0
+ticker.speed = 50.0
+ticker.style = {"bold" = true, "colour" = 4294967040, "effect" = "outline", "role" = "notice", "size" = 12.0}
+top_notice.fade = 0.5
+top_notice.gap = 10.0
+top_notice.hold = 7.0
+top_notice.hold_long = 2.0
+top_notice.max = 32
+top_notice.speed = 75.0
+top_notice.style = {"bold" = true, "colour" = 4294967295, "effect" = "outline", "role" = "notice", "size" = 0.0}
+vitals.delay = 0.0
+vitals.effect_distance = 3.0
+vitals.gain_colour = 0xff6565ff
+vitals.layers = [{"control" = "Progress_HP_lasting", "delay" = 0.3, "layer" = 1, "rate" = 100.0}, {"control" = "Progress_HP_drop", "delay" = 0.0, "layer" = 2, "rate" = 100.0}, {"control" = "Progress_HP_slow", "delay" = 0.0, "layer" = 3, "rate" = 100.0}]
+vitals.loss_colour = 0xffff3b3b
+vitals.mp_sets = [{ classes = [2], used = "test.focus.used", gained = "test.focus.gained" }]
+vitals.rate = 100.0
+whisper.friend.name = 0xff80ff80
+whisper.friend.text = 0xff80ff80
+whisper.other.name = 0xff80ffff
+whisper.other.text = 0xffffff00
+whisper.above_bottom = 300.0
+whisper.max = 8
+whisper.x = 100.0
+windows.buff_bar.ids = {}
+windows.buff_bar.search = ["root"]
+windows.chat.ids = {}
+windows.chat.search = ["root", "base_chat", "edit0", "base_filter", "base_area", "base_option"]
+windows.command_list.ids = {}
+windows.command_list.search = ["root"]
+windows.command_prompt.ids = {}
+windows.command_prompt.search = ["root"]
+windows.exit_menu.ids.btn_cancel = "cancel"
+windows.exit_menu.ids.btn_chr = "return"
+windows.exit_menu.ids.btn_exit = "quit"
+windows.exit_menu.search = ["root"]
+windows.help.ids = {}
+windows.help.search = ["root"]
+windows.hotkeys.ids = {}
+windows.hotkeys.search = ["root"]
+windows.hp_bar.ids = {}
+windows.hp_bar.search = ["root", "group_minimap"]
+windows.info_box.ids = {}
+windows.info_box.search = ["root", "base_msgwnd", "base_area", "base_option"]
+windows.minimap.ids = { scroll_alpha = "alpha_slider" }
+windows.minimap.search = ["root", "Group_MiniMap", "Group_Toggle"]
+windows.notice.ids = {}
+windows.notice.search = ["root"]
+windows.resurrection.ids = {}
+windows.resurrection.search = ["root"]
+windows.target_bar.ids = {}
+windows.target_bar.search = ["root"]
+windows.task_bar.ids = {}
+windows.task_bar.search = ["root", "base_task00", "base_task01", "base_right", "base_menu"]
+windows.task_bar_sub.ids = {}
+windows.task_bar_sub.search = ["root"]
+windows.top_notice.ids = {}
+windows.top_notice.search = ["root"]
+windows.whisper_folded.ids = {}
+windows.whisper_folded.search = ["root"]
+windows.whisper_open.ids = {}
+windows.whisper_open.search = ["root"]
+windows.world_map.ids = {}
+windows.world_map.search = ["root"]

@@ -1,0 +1,11 @@
+id = "fuzz-realm"
+name = "Synz Realm"
+content_url = "https://content.example.invalid/"
+content_keys = []
+build_url = "https://build.examp-e.i#valid/"
+build_keys = []
+login = { host = "login.exa}ple.invAlid", port = 8359  }
+tls_pins = [
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    "//////////////////////////////////////////8=",
+]

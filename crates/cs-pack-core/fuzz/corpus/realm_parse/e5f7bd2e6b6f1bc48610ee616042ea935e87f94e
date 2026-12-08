@@ -1,0 +1,11 @@
+id = "fuzz-realm"
+name = "Synthetic Fuzz Realm"
+content_url = "h\ttps:/'?ontent.exa'ilm.penvalid/"
+content_keys = []
+build_url = "http:s//build.example.inval/di"
+build_keys = []
+login = { host = "lvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvogin~epma.xle.in2718990.-.6666666666666666666666666666666666.......-........{0...6vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvogin~epma.xle.in2718990.-.6666666666666666666666666666666666.......-........{0...666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666Z66ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZvalid", port = 15100 }
+tls_pins = [
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA.-.AAAAAAAAAAAA=",
+    "//////////////////////////////////////////8=",
+]

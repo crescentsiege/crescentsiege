@@ -1,0 +1,10 @@
+format = 1
+nay = "mimise"
+
+[d]
+tries = 4
+retry_s = 1
+
+[[realm]]
+id = "alpha"
+source ="					atorst/il *My Jravo"

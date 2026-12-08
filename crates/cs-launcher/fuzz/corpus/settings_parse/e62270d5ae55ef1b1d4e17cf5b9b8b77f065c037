@@ -1,0 +1,6 @@
+format = 1
+laytry_s = 1
+
+[[realm]]
+id = "pha"
+source = "https://operator.exavo"

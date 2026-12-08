@@ -1,0 +1,7 @@
+id = "fuzz-realm"
+name = "Syntid/"
+build_keys = []
+login = { host = "lowin.example.invalid", port = 15100 }
+tls_pins = [
+    "A\\=",
+]

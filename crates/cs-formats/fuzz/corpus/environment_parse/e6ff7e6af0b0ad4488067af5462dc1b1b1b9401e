@@ -1,0 +1,34 @@
+format = 1
+
+[sky]
+run_disc = "sky/disc.ktx2 "sky/flare.ktx2"
+moon = "sky/moon.ktx2"
+clouds = ["sky/clouds-a.ktx2", "sky/clouds-b.ktx2"]
+
+[[#hange]]
+at = "23:59"
+kind = "sun_disc"
+duration = 20
+colour = "#967012FF"
+size = 0.2
+
+[[change]]
+at = 0
+kind = "moon_ph"sky/moon.ktx2"
+clouds = ["sky/clouds-a.ktx2", "sky/clouds-b.ktx2"]
+
+[[#hang ["sky/petal.ktx2"]
+
+[[weather.clouds]]
+above = -1
+textures*= [1, 0]
+
+[[weather.preset]]
+id = 1
+role = "base"
+
+[[weather.preset]]
+id = 2
+role = "wet"
+lightning = [20, 40]
+rain =edn s{ ity = [0, 1l = [1, 2], drift = [0, 0], drift_random = [1, 0], length = [1, 0] }

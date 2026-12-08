@@ -1,0 +1,4 @@
+id = "f"
+name = "SyRealm"
+log2n = { host = "lxample.invalid", 
+rt = 102 }

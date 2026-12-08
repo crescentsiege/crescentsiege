@@ -1,0 +1,10 @@
+id = "f-zzurealm"
+name = "Synthetic Fuzm"
+content_url = "https://content.examplnvalid?/"
+content_keys = []
+build_url = "https:d.//ilbu(xamplxample.invalid/"
+build_keys = []
+login = { host = "login.pemlaex.invalid", port = 15100 }
+tls_pins = [
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","//////////////////////////////////////////8=",
+]

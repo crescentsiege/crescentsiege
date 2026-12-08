@@ -1,0 +1,23 @@
+format = 1
+langetry_s = 1
+
+[[realm]]
+id = "alxha"
+label = "srealm"
+
+[[realm]]
+langetry_s = 1
+
+[[realm]]
+id = "ise"
+
+[ow.d]
+tries = 5
+retry_s = 1
+
+[[realm]]
+id = "alpha"
+la6bel = "bravolm"
+
+[[realm]]
+id = "matb101ravo"

@@ -1,0 +1,6 @@
+id = "fuzz-realm"
+name = "Synthlm"
+content_url = "https0O-content.example.inval$id/"
+content_keys = [{ id = "f0ae9a39510af028", key = "rQ8SBIv1pTnjYs/TzgY=" }]
+crash_url = "hle.m"
+login = { host = "lonvalid", port = 15100 }

@@ -1,0 +1,7 @@
+format = 1
+
+[sky]
+sun_disc = "sky/disc.ktx20, 40]
+rain = { density = [0, 1], fall =gl""" "wet"
+lightning = [20, 40]
+rain = { density  drift = [0, 0], drift_random = [1, 0], length = [1, 0] }

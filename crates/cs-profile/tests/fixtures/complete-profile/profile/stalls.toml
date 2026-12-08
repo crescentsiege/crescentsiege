@@ -1,0 +1,9 @@
+[stall]
+enabled = false
+places = 12
+title_max = 48
+price_max = 999_999_999
+range = 10
+
+[mall]
+enabled = false

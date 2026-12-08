@@ -1,0 +1,25 @@
+[[binding]]
+kind = ["player"]
+action = "idle"
+weapon = "one_handed"
+clips = ["standing_idle"]
+blend = 0.25
+
+[[binding]]
+kind = ["player"]
+action = "wave"
+clips = [3, 4]
+choice = "cycle"
+upper = true
+
+[[binding]]
+kind = ["npc"]
+action = "talk"
+clips = ["conversation"]
+
+[[binding]]
+kind = ["npc", "form"]
+action = "idle"
+clips = [0, 1]
+choice = "random"
+weights = [3, 1]

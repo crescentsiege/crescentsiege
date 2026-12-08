@@ -1,0 +1,29 @@
+[package]
+name = "cs-ui"
+description = "UI system."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+dev = []
+
+[dependencies]
+cs-formats.workspace = true
+cs-platform = { workspace = true, default-features = false }
+ab_glyph_rasterizer = "0.1.10"
+etagere = "0.3.1"
+harfrust = "0.12.0"
+icu_normalizer = "2.4.0"
+read-fonts = "0.41.0"
+skrifa = "0.44.0"
+tracing.workspace = true
+unicode-bidi = "0.3.18"
+unicode-script = "0.5.9"
+unicode-segmentation = "1.13.3"

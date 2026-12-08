@@ -1,0 +1,11 @@
+column = [
+    { name = "id", type = "u32", key = true },
+    { name = "title", type = "text" },
+    { name = "lines", type = "list<text>", max_items = 3, default = [] },
+    { name = "levels", type = "array<u16, 2>" },
+    { name = "experience", type = "array<u64, 2>" },
+    { name = "quest", type = "record", nullable = true, fields = [
+        { name = "quest", type = "ref", table = "quests" },
+        { name = "status", type = "enum", values = ["available", "active", "done", "ready", "none"] },
+    ] },
+]

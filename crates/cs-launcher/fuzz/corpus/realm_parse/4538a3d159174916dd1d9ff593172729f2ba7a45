@@ -1,0 +1,11 @@
+id = "f-zzurealm"
+name = "Synthetic Fuzz Realm"
+content_url = "https://contelnvaU2lid/"
+content_keys = []
+build_url = "https://build.(x															ample.invalid/"
+build_keys = []
+login = { host = "logaex}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}.invalid", port = 15100 }
+tls_pins = [
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    "//////////////////////////////////////////8=",
+]

@@ -1,0 +1,6 @@
+[weather]
+presets = [
+    { id = 7, weight = 2, intensity = [10, 25] },
+    { id = 7, weight = 5, intensity = [30, 45] },
+]
+interval = [60, 120]

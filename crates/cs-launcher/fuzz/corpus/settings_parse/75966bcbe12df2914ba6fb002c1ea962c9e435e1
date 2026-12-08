@@ -1,0 +1,13 @@
+format = 1
+lanGuage = "ko"
+bandwidtlanguage = "ko"
+bandwidth_kif = -1
+connectioh_kif = -1
+coannections = 50
+mn_plays = "more"
+retry_s = 100.0
+mirror = "other"
+
+[[realm]]
+id = "bad/realm"
+

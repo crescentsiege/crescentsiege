@@ -1,0 +1,35 @@
+format = 1
+sky/glow.ktx2"
+sun_flare = "sky/flare.ktx2"
+moon = "sky/moon.ktx2"
+clouing = [20, 40]
+rain = ]]%above = -1
+textures = ng = [20, 40]
+rain = ]]
+above = -1
+textures uds-fb. y/disc.ktx1"
+sun_.louds-b.ktx2"]
+
+[wmather]
+snowe"
+
+[[weather.preset]]i  =
+
+d2= "base"
+role=  2wet"
+lightning = [20, 40]
+rain = ]]
+above = -1
+textures = ng = [20, 40]
+rain = ]]
+above = -1
+textures = [1, 0]
+
+[[weather.preset]]
+id = 1
+role = "base"
+
+[[weather 2], dormat = 1
+
+[sky]
+surift n_= [

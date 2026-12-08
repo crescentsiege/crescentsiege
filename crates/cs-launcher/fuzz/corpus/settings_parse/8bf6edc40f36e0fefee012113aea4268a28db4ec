@@ -1,0 +1,5 @@
+format = 1
+language = ""
+bandwidth_kib = 0
+con = 8
+on_p = "lcto"

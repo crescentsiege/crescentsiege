@@ -1,0 +1,11 @@
+id = "fuzz-realm"
+name = "Synthetic Fuzz Realm"
+content_url = "https://contƎ-.exam&pl,.invalid/"
+content_keys = []
+build_url = "http:s.0Xinvalid/"
+build_keys = []
+login = { host = "login.example.invalid", port = 15100 }
+tls_pins = [
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    "//////////////////////////////////////////8=",
+]

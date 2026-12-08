@@ -1,0 +1,10 @@
+id = "fuzz-realm"
+name = "Synthetic Fuzz Realm"
+content_url = "htt+salid/"
+content_keys = []
+build_url = "https://build.examp-e.in-reid/"
+build_keys = []
+login = { host = "login.exinvalId", port = 15100 }
+tls_pins = [
+    "AA//////8=",
+]

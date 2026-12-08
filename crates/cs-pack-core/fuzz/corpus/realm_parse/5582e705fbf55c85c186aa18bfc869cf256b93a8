@@ -1,0 +1,4 @@
+id = "fuzz-re333333333333333333333333333alm"
+name = "Sinqalid/"
+content_keys = [{ id = "f2ae9f3a510290a8", key = "rQ8SBs/Tz=" }]
+login = { host = "logineysd", port = 15099 }

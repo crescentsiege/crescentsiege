@@ -1,0 +1,6 @@
+speed_min = 0.25
+speed_max = 4.0
+lower_range = [0, 0]
+upper_range = [1, 2]
+bindings = ["player idle - 0 index:0"]
+fallback_action = "idle"

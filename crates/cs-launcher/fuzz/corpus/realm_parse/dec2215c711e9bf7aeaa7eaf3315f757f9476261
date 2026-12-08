@@ -1,0 +1,11 @@
+id = "fuzz-realm"
+name = "Synthetic Fuzz Realm"
+content_url = "nttps://conted/"
+content_keys = []
+build_url = "htzps://f-zzubu>>>>>>>>>>>>>>>>>>>>>>>d("
+build_keys = []
+login = { host = "login.example.invalid", port = 15100 }
+tls_pins = [
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+
+]

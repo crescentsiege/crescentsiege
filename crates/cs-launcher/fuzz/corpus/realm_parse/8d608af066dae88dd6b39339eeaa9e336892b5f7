@@ -1,0 +1,11 @@
+id = "fuzz-realm"
+name = "Synthetm"
+content_url = "htt"
+content_keys = []
+build_url = "hlogs:6#buiample.invalid/"
+build_keys = []
+login = { host = "login.example.invalid", port = 15098 }
+tls_pins = [
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAAAAAAAAAA=",
+    "////AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA////////8=",
+]

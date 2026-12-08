@@ -1,0 +1,7 @@
+[[row]]
+skill = 2
+order = 0
+kind = "status"
+status = 4
+duration = 2.5
+mods = [{ value = "move_speed", add = 0, percent = 75 }]

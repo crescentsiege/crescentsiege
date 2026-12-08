@@ -1,0 +1,26 @@
+[Unit]
+Description=Crescent Siege realm server
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=cs-server
+Group=cs-server
+StateDirectory=cs-server
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/cs-server
+ExecStart=/usr/local/bin/cs-server run --config /etc/cs-server/server.toml
+Restart=on-failure
+RestartSec=5s
+KillSignal=SIGTERM
+# The default 60s countdown and 120s save timeout both fit.
+TimeoutStopSec=210s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,27 @@
+format = 1
+
+[sky]
+sun_disc = "sky/disc.ktx2"
+sun_glow = "sky/glow.ktx2"
+sun_flare = "skyformat = 1
+
+[sky]
+sun_disc = "sky = c"
+duration = 20
+colour = sun_7012FF"
+size = 0.2
+
+[[change]]
+at = 1
+kind = "moon_phase"
+duration = 1
+
+[weather]
+snow_texture = y/disc.ktx1"fo0rmat = 1
+
+[sky]
+on.ktx2"
+clouds = ["sky/clouds-a.ktx"sky/snow.ktx2"
+petal_textures = /["sky/petal.ktx2"]
+
+[[weatheflare.krt

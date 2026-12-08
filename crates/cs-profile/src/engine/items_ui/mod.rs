@@ -1,0 +1,447 @@
+//! Item-window profile declarations and typed accessors (IWN-100).
+
+pub(super) mod conditions;
+pub mod layouts;
+pub(super) mod rows;
+mod strings;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::engine::hud::{MAX_BINDINGS, valid_control_path};
+
+use cs_formats::cursor::CursorState;
+use serde::Deserialize;
+
+use crate::{
+    Entry, Problem, Profile, ProfileSchema, ProfileSource, ProfileValue, RegisterError, ValueType as V,
+    engine::profile_fields::{self, array, map, optional, read, record, scalar_settings, symbol},
+};
+
+use super::merchant_profile::{PreviewLight, preview_light_type};
+
+pub use conditions::Conditions;
+pub(crate) use conditions::defaults;
+pub use rows::*;
+pub use strings::{
+    ItemExtraString, ItemString, MONEY_TEXT, MerchantString, WEIGHT_TEXT, builtin_english, money_template,
+    weight_template,
+};
+
+pub const FILE: &str = "profile/ui/items.toml";
+pub(crate) const GROUPS: &[&str] = &["iwn", "tooltip", "hotkeys"];
+pub(crate) fn contains_key(name: &str) -> bool {
+    name.starts_with("iwn.")
+        || name.starts_with("tooltip.")
+        || matches!(
+            name,
+            "hotkeys.item_mode"
+                | "hotkeys.count_mode"
+                | "hotkeys.recheck"
+                | "hotkeys.zone_rules"
+                | "hotkeys.mirror_layouts"
+                | "hotkeys.shared_cooldown"
+                | "hotkeys.window.layouts"
+        )
+}
+
+const EMPTY: ProfileValue = ProfileValue::List(Vec::new());
+const WHITE: u32 = 0xFFFF_FFFF;
+const FAILURE: u32 = 0xFFFF_3B3B;
+const U32: V = V::Int {
+    min: 0,
+    max: u32::MAX as i64,
+};
+const I32: V = V::Int {
+    min: i32::MIN as i64,
+    max: i32::MAX as i64,
+};
+const FRACTION: V = V::Float { min: 0.0, max: 1.0 };
+const CONDITION: V = V::String { max_len: 65_536 };
+
+fn u64_value() -> V {
+    // TOML has signed integers. Decimal strings allow values above i64::MAX.
+    V::OneOf(vec![V::int(0, i64::MAX), V::string(20)])
+}
+
+scalar_settings!(Settings, register_scalars, {
+    tint_disabled: u32 = 0xA028_2828u32, "iwn.tint_disabled", constant(U32), "Tint on disabled hotkeys.";
+    count_hide_at_most: u32 = 1, "iwn.count_hide_at_most", constant(U32), "Default minimum visible count or durability.";
+    sound_money: u32 = 0, "iwn.sound_money", constant(U32), "Money transfer sound ID.";
+    sound_repair: u32 = 0, "iwn.sound_repair", constant(U32), "Successful repair sound ID.";
+    money_text: String = String::from(MONEY_TEXT), "iwn.money_text", constant(V::StringId), "String ID of the money text.";
+    weight_text: String = String::from(WEIGHT_TEXT), "iwn.weight_text", constant(V::StringId), "String ID of the weight and capacity text.";
+    weight_divisor: u32 = 1, "iwn.weight_divisor", constant(V::int(1, 1000)), "Scale divisor for displayed weight.";
+    weight_decimals: u8 = 0, "iwn.weight_decimals", constant(V::int(0, 3)), "Decimal places for weight.";
+    reply_timeout: f32 = 10.0, "iwn.reply_timeout", constant(V::float(1.0, 60.0)), "Item reply timeout in seconds.";
+    fail_colour: u32 = FAILURE, "iwn.fail_colour", constant(U32), "Item failure text colour.";
+    count_dialog_above: i32 = 80, "iwn.count_dialog.above", constant(I32), "Count dialog vertical offset.";
+    buy_count_start: u32 = 1, "iwn.shop.buy_count_start", constant(U32), "Initial shop purchase count, or empty at zero.";
+    shop_right_click_buy: bool = true, "iwn.shop.right_click_buy", switch(V::Bool), "Buy when right-clicking a shop item.";
+    shop_right_click_sell: bool = false, "iwn.shop.right_click_sell", switch(V::Bool), "Sell when right-clicking a bag item in the shop.";
+    storage_right_click_move: bool = false, "iwn.storage.right_click_move", switch(V::Bool), "Move a right-clicked item to the other side of storage.";
+    storage_swap: bool = true, "iwn.storage.swap", switch(V::Bool), "Swap occupied cells within storage.";
+    page_wheel: bool = false, "iwn.page_wheel", switch(V::Bool), "Page the focused shop or storage with the wheel.";
+    shop_notice_colour: u32 = WHITE, "iwn.shop.notice_colour", constant(U32), "Shop notice colour.";
+    loot_notice_colour: u32 = WHITE, "iwn.loot.notice_colour", constant(U32), "Party loot notice colour.";
+    bag_confirm: bool = false, "iwn.inventory.bag_confirm", switch(V::Bool), "Confirm equipping an item that expands an area.";
+    tooltip_max_lines: u8 = 40, "tooltip.max_lines", constant(V::int(1, 40)), "Maximum number of drawn tooltip lines.";
+    tooltip_pad_width: i32 = 42, "tooltip.pad_width", constant(I32), "Width added to measured tooltip text.";
+    tooltip_pad_bottom: i32 = 9, "tooltip.pad_bottom", constant(I32), "Padding below the tooltip's last line.";
+    tooltip_offset_x: i32 = 26, "tooltip.offset_x", constant(I32), "Tooltip offset to the right of the cursor.";
+    tooltip_fixed_lines: bool = false, "tooltip.fixed_lines", switch(V::Bool), "Use line rectangles from the layout.";
+    tooltip_money_line: String = String::from("{count:int} {name}"), "tooltip.money_line", constant(V::string(2048)), "Format for a money item's single line.";
+    repair_price_colour: u32 = 0xFFFF_FF00u32, "iwn.repair.price_colour", constant(U32), "Repair tooltip price colour.";
+    repair_short_colour: u32 = 0xFFDD_0000u32, "iwn.repair.short_colour", constant(U32), "Price colour when repair is unaffordable.";
+    repair_right_edge: u32 = 0, "iwn.repair.right_edge", constant(U32), "Right boundary for repair tooltips, or zero for viewport width.";
+    durability_warn_below: f32 = 0.3, "iwn.durability.warn_below", constant(FRACTION), "Durability warning fraction.";
+    trade_local_checks: bool = true, "iwn.trade.local_checks", switch(V::Bool), "Check trade requests locally.";
+    trade_asking_colour: u32 = WHITE, "iwn.trade.asking_colour", constant(U32), "Colour of the line printed on asking to trade.";
+    menu_detail_box: bool = false, "iwn.menu.detail_box", switch(V::Bool), "Show refused NPC menu detail in an OK box.";
+    roulette_step: f32 = 0.05, "iwn.roulette_step", constant(seconds()), "Seconds between service roulette steps.";
+    service_frame: f32 = 0.1, "iwn.service_frame", constant(seconds()), "Seconds per service animation frame.";
+    cover_step: f32 = 0.05, "iwn.cover_step", constant(seconds()), "Seconds per service cover step.";
+    cover_steps: u8 = 9, "iwn.cover_steps", constant(V::int(1, 60)), "Number of service cover steps.";
+    hotkeys_mirror_layouts: bool = false, "hotkeys.mirror_layouts", switch(V::Bool), "Mirror item skill assignments across layouts.";
+    hotkeys_shared_cooldown: f32 = 0.0, "hotkeys.shared_cooldown", constant(V::float(0.0, 10.0)), "Shared item and skill hotkey cooldown in seconds.";
+});
+
+fn seconds() -> V {
+    V::float(f64::from(f32::MIN_POSITIVE), f64::from(f32::MAX))
+}
+
+/// Framing and light for the inventory character preview (IWN-023).
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub struct InventoryPreview {
+    pub fit: f32,
+    pub fit_form: f32,
+    pub pitch: f32,
+    pub turn: f32,
+    pub light: PreviewLight,
+}
+
+impl InventoryPreview {
+    pub fn from_profile(profile: &Profile) -> Option<Self> {
+        read(profile, "iwn.preview")
+    }
+}
+
+pub fn register_profile(schema: &mut ProfileSchema) -> Result<(), RegisterError> {
+    register_scalars(schema)?;
+    let positive = V::float(f64::from(f32::from_bits(1)), f32::MAX.into());
+    let degrees = V::float(f32::MIN.into(), f32::MAX.into());
+    schema.register(Entry::constant(
+        "iwn.preview",
+        record(
+            &[
+                ("fit", positive.clone()),
+                ("fit_form", positive),
+                ("pitch", degrees.clone()),
+                ("turn", degrees),
+                ("light", preview_light_type()),
+            ],
+            &[],
+        ),
+        ProfileValue::Record(BTreeMap::from([
+            ("fit".into(), 1.15.into()),
+            ("fit_form".into(), 1.5.into()),
+            ("pitch".into(), 11.31.into()),
+            ("turn".into(), (-20.0).into()),
+            (
+                "light".into(),
+                ProfileValue::Record(BTreeMap::from([
+                    ("position".into(), vec![0.0, 2.0, 10.0].into()),
+                    ("colour".into(), 0xFFDC_FFDC_i64.into()),
+                    ("attenuation".into(), 0.5.into()),
+                    ("range".into(), 100.0.into()),
+                ])),
+            ),
+        ])),
+        "Orthographic framing and point light for the inventory model.",
+    ))?;
+    let cursor_names: Vec<_> = CursorState::LAYOUT_IDS
+        .into_iter()
+        .map(|(name, _)| name)
+        .chain([CursorState::SkillPicked.as_str()])
+        .collect();
+    for (key, state) in [
+        ("iwn.cursor_repair", CursorState::Repair),
+        ("iwn.cursor_repairing", CursorState::Repairing),
+    ] {
+        schema.register(Entry::binding(
+            key,
+            V::enumeration(&cursor_names),
+            state.as_str(),
+            "Cursor state for repair mode.",
+        ))?;
+    }
+    let windows = |max| array(symbol(64), max);
+    for (key, ty, default) in [
+        (
+            "iwn.windows",
+            map(
+                symbol(64),
+                record(
+                    &[],
+                    &[
+                        ("ids", map(V::string(255), V::string(255), MAX_BINDINGS)),
+                        ("search", array(V::string(255), MAX_BINDINGS)),
+                    ],
+                ),
+                crate::value::MAX_LIST_ITEMS,
+            ),
+            ProfileValue::Record(BTreeMap::new()),
+        ),
+        (
+            "iwn.icon_uv",
+            V::list(FRACTION, 4, 4),
+            vec![0.0, 0.0, 1.0, 1.0].into(),
+        ),
+        (
+            "iwn.hand_cell",
+            map(symbol(64), CellRole::schema(), 32),
+            ProfileValue::Record(BTreeMap::new()),
+        ),
+        ("iwn.icon_missing", optional(V::asset_id()), ProfileValue::Unset),
+        (
+            "iwn.trade.money_start",
+            optional(u64_value()),
+            ProfileValue::Unset,
+        ),
+        ("iwn.trade.money_above", optional(I32), ProfileValue::Unset),
+        ("iwn.page_keys.prev", array(V::string(32), 4), EMPTY),
+        ("iwn.page_keys.next", array(V::string(32), 4), EMPTY),
+        ("iwn.loot.offset", V::list(I32, 2, 2), vec![0_i64, 0].into()),
+        ("iwn.loot.money_icon_item", optional(U32), ProfileValue::Unset),
+        (
+            "iwn.loot.client_range",
+            V::Float { min: 0.0, max: 100.0 },
+            0.0.into(),
+        ),
+        ("iwn.trade.money_icon_item", optional(U32), ProfileValue::Unset),
+        ("iwn.repair.no_money_colour", optional(U32), ProfileValue::Unset),
+        ("iwn.inventory.blocked_by", windows(16), vec!["trade"].into()),
+        (
+            "iwn.inventory.close_only_with",
+            windows(16),
+            vec!["shop", "storage"].into(),
+        ),
+        ("iwn.inventory.with_windows", windows(16), EMPTY),
+        ("iwn.inventory.closes", windows(16), EMPTY),
+        (
+            "iwn.trade.blocks",
+            windows(16),
+            vec!["inventory", "skills"].into(),
+        ),
+        ("iwn.shop.sell_confirm", CONDITION, "false".into()),
+        (
+            "iwn.hotkey.accept",
+            CONDITION,
+            "stack_max > 1 | use_skill != null".into(),
+        ),
+        ("tooltip.money_items", array(U32, 8), EMPTY),
+        (
+            "tooltip.body_limit",
+            optional(record(
+                &[("priced", V::int(1, 40)), ("plain", V::int(1, 40))],
+                &[],
+            )),
+            ProfileValue::Unset,
+        ),
+        (
+            "hotkeys.item_mode",
+            V::enumeration(&["item", "use_skill"]),
+            "item".into(),
+        ),
+        (
+            "hotkeys.count_mode",
+            V::enumeration(&["total", "first"]),
+            "total".into(),
+        ),
+        (
+            "hotkeys.recheck",
+            V::enumeration(&["every_change", "move_reply"]),
+            "every_change".into(),
+        ),
+    ] {
+        schema.register(Entry::binding(key, ty, default, &key.replace(['.', '_'], " ")))?;
+    }
+    rows::register(schema)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default)]
+pub struct WindowBindings {
+    pub ids: BTreeMap<String, String>,
+    pub search: Option<Vec<String>>,
+}
+
+impl WindowBindings {
+    pub fn has_id(&self, canonical: &str) -> bool {
+        self.ids.keys().any(|key| key.eq_ignore_ascii_case(canonical))
+    }
+
+    pub fn id<'a>(&'a self, canonical: &'a str) -> &'a str {
+        self.ids
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(canonical))
+            .map_or(canonical, |(_, value)| value)
+    }
+}
+
+pub fn window_bindings(profile: &Profile) -> BTreeMap<String, WindowBindings> {
+    read(profile, "iwn.windows").unwrap_or_default()
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct TooltipBodyLimit {
+    pub priced: u8,
+    pub plain: u8,
+}
+
+macro_rules! choice {
+    ($ty:ident, $default:ident, $($other:ident),+) => {
+        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum $ty { #[default] $default, $($other),+ }
+    };
+}
+choice!(ItemMode, Item, UseSkill);
+choice!(CountMode, Total, First);
+choice!(Recheck, EveryChange, MoveReply);
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Options<'a> {
+    pub cursor_repair: CursorState,
+    pub cursor_repairing: CursorState,
+    pub icon_uv: [f32; 4],
+    pub hand_cell: BTreeMap<String, CellRole>,
+    pub icon_missing: Option<&'a str>,
+    pub trade_money_start: Option<u64>,
+    pub trade_money_above: Option<i32>,
+    pub loot_offset: [i32; 2],
+    pub loot_money_icon_item: Option<u32>,
+    pub trade_money_icon_item: Option<u32>,
+    pub repair_no_money_colour: u32,
+    pub inventory_blocked_by: Vec<String>,
+    pub inventory_close_only_with: Vec<String>,
+    pub inventory_with_windows: Vec<String>,
+    /// Windows hidden when the inventory opens (IWN-020, Q-1583).
+    pub inventory_closes: Vec<String>,
+    pub trade_blocks: Vec<String>,
+    pub tooltip_body_limit: Option<TooltipBodyLimit>,
+    pub tooltip_money_items: Vec<u32>,
+    pub hotkey_item_mode: ItemMode,
+    pub hotkey_count_mode: CountMode,
+    pub hotkey_recheck: Recheck,
+    pub shop_sell_confirm: &'a str,
+    pub hotkey_accept: &'a str,
+}
+
+impl<'a> Options<'a> {
+    pub fn from_profile(profile: &'a Profile) -> Self {
+        Self {
+            cursor_repair: profile
+                .str("iwn.cursor_repair")
+                .and_then(CursorState::from_name)
+                .unwrap_or(CursorState::Repair),
+            cursor_repairing: profile
+                .str("iwn.cursor_repairing")
+                .and_then(CursorState::from_name)
+                .unwrap_or(CursorState::Repairing),
+            icon_uv: read(profile, "iwn.icon_uv").unwrap_or([0.0, 0.0, 1.0, 1.0]),
+            hand_cell: read(profile, "iwn.hand_cell").unwrap_or_default(),
+            icon_missing: profile.str("iwn.icon_missing"),
+            trade_money_start: read::<Amount>(profile, "iwn.trade.money_start").and_then(|amount| amount.0),
+            trade_money_above: read(profile, "iwn.trade.money_above"),
+            loot_offset: read(profile, "iwn.loot.offset").unwrap_or_default(),
+            loot_money_icon_item: read(profile, "iwn.loot.money_icon_item"),
+            trade_money_icon_item: read(profile, "iwn.trade.money_icon_item"),
+            repair_no_money_colour: read(profile, "iwn.repair.no_money_colour")
+                .or_else(|| read(profile, "iwn.fail_colour"))
+                .unwrap_or(FAILURE),
+            inventory_blocked_by: read(profile, "iwn.inventory.blocked_by")
+                .unwrap_or_else(|| vec!["trade".into()]),
+            inventory_close_only_with: read(profile, "iwn.inventory.close_only_with")
+                .unwrap_or_else(|| vec!["shop".into(), "storage".into()]),
+            inventory_with_windows: read(profile, "iwn.inventory.with_windows").unwrap_or_default(),
+            inventory_closes: read(profile, "iwn.inventory.closes").unwrap_or_default(),
+            trade_blocks: read(profile, "iwn.trade.blocks")
+                .unwrap_or_else(|| vec!["inventory".into(), "skills".into()]),
+            tooltip_body_limit: read(profile, "tooltip.body_limit"),
+            tooltip_money_items: read(profile, "tooltip.money_items").unwrap_or_default(),
+            hotkey_item_mode: read(profile, "hotkeys.item_mode").unwrap_or_default(),
+            hotkey_count_mode: read(profile, "hotkeys.count_mode").unwrap_or_default(),
+            hotkey_recheck: read(profile, "hotkeys.recheck").unwrap_or_default(),
+            shop_sell_confirm: profile.str("iwn.shop.sell_confirm").unwrap_or("false"),
+            hotkey_accept: profile
+                .str("iwn.hotkey.accept")
+                .unwrap_or("stack_max > 1 | use_skill != null"),
+        }
+    }
+}
+
+fn invalid(problems: &mut Vec<Problem>, key: &str, message: impl Into<String>) {
+    problems.push(crate::engine::front::key_error(FILE, key, message.into()));
+}
+
+pub(crate) fn validate(
+    profile: &Profile,
+    source: &dyn ProfileSource,
+    problems: &mut Vec<Problem>,
+) -> Conditions {
+    for key in ["iwn.page_keys.prev", "iwn.page_keys.next"] {
+        for name in read::<Vec<String>>(profile, key).into_iter().flatten() {
+            if !super::controls::is_key_code(&name) {
+                invalid(problems, key, format!("unknown key name {name:?}"));
+            }
+        }
+    }
+    for (window, binding) in window_bindings(profile) {
+        let mut seen = BTreeSet::new();
+        for (key, value) in binding.ids {
+            if key.is_empty()
+                || !valid_control_path(&key)
+                || !valid_control_path(&value)
+                || !seen.insert(key.to_ascii_lowercase())
+            {
+                invalid(
+                    problems,
+                    &format!("iwn.windows.{window}.ids.{key}"),
+                    "invalid or repeated control path",
+                );
+            }
+        }
+        if let Some(path) = binding.search {
+            for (index, id) in path.iter().enumerate() {
+                if !valid_control_path(id) {
+                    invalid(
+                        problems,
+                        &format!("iwn.windows.{window}.search[{index}]"),
+                        "invalid group path",
+                    );
+                }
+            }
+        }
+    }
+    let options = Options::from_profile(profile);
+    if profile
+        .get("iwn.trade.money_start")
+        .is_some_and(|v| *v != ProfileValue::Unset)
+        && options.trade_money_start.is_none()
+    {
+        invalid(
+            problems,
+            "iwn.trade.money_start",
+            "expected an unsigned 64-bit amount",
+        );
+    }
+    if let Some(id) = options.icon_missing {
+        profile_fields::check_asset(source, FILE, "iwn.icon_missing", id, "texture", problems);
+    }
+    if profile.structured_file(FILE).is_some() {
+        strings::validate(source, problems);
+    }
+    let rows = Rows::from_profile(profile);
+    rows::validate(&rows, problems);
+    conditions::validate(profile, source, &options, &rows, problems)
+}

@@ -1,0 +1,14 @@
+g index = 1 }
+size = 11
+size_basis = "cell"
+shaping = "plain"
+mode crisp"
+fallback = ["cjk"]
+shadow = { colour = 0x80102030, offsell"
+shaping = 4 "crisp"
+fallback = ["cjk"]
+r =5, 1] 
+{ colour offset = [1, 1] }
+
+[roles.cjk]
+regular = "fonts/cf"

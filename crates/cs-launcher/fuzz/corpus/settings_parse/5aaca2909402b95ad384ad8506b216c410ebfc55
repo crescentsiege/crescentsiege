@@ -1,0 +1,9 @@
+format = 1
+lay = "minimise"
+
+[download]
+tries = 6
+retry_s = 1
+
+[[realm]]
+'' = "alphaeeeeeeeeeeeeeOeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeffffffffffffffvo"

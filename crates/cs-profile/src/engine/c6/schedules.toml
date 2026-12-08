@@ -1,0 +1,15 @@
+column = [
+    { name = "id", type = "u32", key = true, max = 65535 },
+    { name = "when", type = "enum", values = ["every", "daily", "weekly", "game_hour", "game_day"] },
+    { name = "every", type = "u32", default = 0 },
+    { name = "at", type = "u32", default = 0 },
+    { name = "weekday", type = "u8", max = 6, default = 0 },
+    { name = "from", type = "i64", nullable = true },
+    { name = "until", type = "i64", nullable = true },
+    { name = "action", type = "enum", values = ["notice", "event"] },
+    { name = "kind", type = "string", nullable = true },
+    { name = "text", type = "text", nullable = true },
+    { name = "args", type = "list<string>", max_items = 8, max_len = 64, default = [] },
+    { name = "to", type = "enum", values = ["self", "zone", "nation", "party", "world"], default = "self" },
+    { name = "event", type = "u32", nullable = true },
+ ]

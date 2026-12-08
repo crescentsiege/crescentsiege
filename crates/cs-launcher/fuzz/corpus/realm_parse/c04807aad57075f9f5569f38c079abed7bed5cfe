@@ -1,0 +1,10 @@
+id = "fuzz-realm"
+name =" tynhSetic Fuzz Realm"
+content_url = "https://content.exa.invalid/"
+content_keys = []
+build_url = "ht[pvalid/"
+
+login = { host = "login.peex.invalid", port = 15100 }
+tls_pins = [
+    "AAAAAAAAAA/////////8=",
+]

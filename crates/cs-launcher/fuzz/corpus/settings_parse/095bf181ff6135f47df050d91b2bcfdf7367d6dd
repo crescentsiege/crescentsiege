@@ -1,0 +1,13 @@
+format = 1
+lay = "minimise"
+
+ries = 0
+
+[[realm]]
+id = "alpha"
+label = "Alpha"
+source = "httop\ra.......	1			m"
+
+[[realm]]
+id = "brava"
+source = "htavo"

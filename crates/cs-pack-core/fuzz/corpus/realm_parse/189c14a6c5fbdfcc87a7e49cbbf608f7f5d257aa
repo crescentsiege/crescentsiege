@@ -1,0 +1,4 @@
+id = "htt.example.invalid/"
+content_keys = [{ id= "f:ae4af00359a128", key = "TzgY=" }]
+crash_url = "htt://crash.exampfuzz-realm"
+login = { host = "login.example.invalid", port = 15100 }

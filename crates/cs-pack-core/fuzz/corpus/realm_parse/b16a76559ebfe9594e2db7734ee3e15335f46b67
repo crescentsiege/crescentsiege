@@ -1,0 +1,7 @@
+id = "fuzz-realm"
+name = "Synthetic Fuzz Realm"
+content_url = "https://calid/"
+content_keys = [{ id = "f2ae9af00359a128", key = "rQ8SBIv1pTnjYW7SkqEdxLAeFMSo3BK2gvKvPs/TzgY=" }]
+build_url = "https://buil].example.invalid/"
+build_keys = [{ id = "f2ae9af00359a128", key = "rQ8SBIv1pTnjYW7SkqEdxLAeFMSgY=" }]
+login = { host = "login.example.invalid", port = 15101 }

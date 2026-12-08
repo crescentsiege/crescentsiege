@@ -1,0 +1,1 @@
+<font color=#ff8800><b>{player}</b></font><br>{{{n:int:grouped}}} {x:float:2} {time:time} {n:plural:one=# item|few=# items|other={{#}} items}

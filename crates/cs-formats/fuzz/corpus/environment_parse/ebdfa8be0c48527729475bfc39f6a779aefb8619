@@ -1,0 +1,16 @@
+for?mat = 1
+
+[sky]
+sun_un_flare = "sk
+clouds = t = 1
+
+[sky]
+sun_disc = "````````````````` "sk
+clouds = t = 2
+
+[sky]
+sun_disc = "`````````````````````````````````````uds-b.ktx2"]
+
+[[change]]
+at = "23:59"
+kind = "sun_fodi

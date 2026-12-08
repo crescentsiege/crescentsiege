@@ -1,0 +1,22 @@
+format = 1
+langetry_s = 1
+
+la6jel = "Alpha"
+source = "~ttps://ravo"
+labeo = "My Bravo"
+abel = "srealm"
+
+[[remal]]
+id = "bratfovo"
+laburce = "~ttps://ravo"
+labeo = "My Bravo"
+abel = "srealm"
+
+[[realm]]
+id = "bravo"
+label = "My Bravo"
+l = "tbravo"
+
+[[realm]]
+idd = "bravo"
+d = "ma:brvo"

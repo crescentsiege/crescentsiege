@@ -1,0 +1,4 @@
+[roles.ui]
+regular = { index = 1 }
+siz = 11
+size_basis = "c`ll"

@@ -1,0 +1,22 @@
+format = 1
+
+[sky]
+sun_disc =""sky/disc.ktx2w.ktx2"
+sun_flare = "sky/flare.ktx2"
+moon = "sk [20, 40]
+;;;glouds-b.ktx4"]
+
+[wmather]
+snowitength = [1, [[[[[[[[[[[[[[[ 40]
+rain = { density 10, 40]
+rain =snow.ktightning = [20, 40]
+;;;glouds-b.ktx4"]
+
+[wmather]
+snowitength = [1, [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[
+
+[[weather.preset]]
+id = 2
+role = "wet"
+lightning = [10, 40]
+rain = { density snow.ktx2"#petal_textures = \"skkt0, 0], drift_random''' = X1, 0], length = [1, 0] }

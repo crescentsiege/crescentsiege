@@ -1,0 +1,53 @@
+format = 1
+start = { position = [6.0, 0.0, 4.0], heading = 0.0 }
+
+[[spawn]]
+template = 1
+position = [10.0, 0.0, 4.0]
+heading = 0.0
+
+[[spawn]]
+template = 2
+position = [6.0, 0.0, 5.0]
+heading = 0.0
+
+[[spawn]]
+template = 3
+position = [6.0, 0.0, 5.0]
+heading = 0.0
+
+[[spawn]]
+template = 4
+position = [6.0, 0.0, 5.0]
+heading = 0.0
+
+[[spawn]]
+template = 5
+position = [6.0, 0.0, 5.0]
+heading = 0.0
+
+[[spawn]]
+template = 6
+position = [6.0, 0.0, 5.0]
+heading = 0.0
+
+[[spawn]]
+template = 7
+position = [6.0, 0.0, 5.0]
+heading = 0.0
+
+[[spawn]]
+template = 8
+position = [6.0, 0.0, 5.0]
+heading = 0.0
+
+[[spawn]]
+template = 9
+position = [16.25, 0.0, 4.0]
+heading = 0.0
+
+[[warp]]
+id = 1
+trigger = { circle = [8.5, 4.0, 0.15] }
+to_zone = 2
+to_position = [24.0, 0.0, 24.0]

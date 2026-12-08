@@ -1,0 +1,15 @@
+format =1 
+lanformat =1 
+langetrrce = "https://om.0ealm"
+
+[[realm]]
+id = "bo"
+label = " 3 Bravo"
+getry_s = 1
+
+[[realm]]
+id = ""
+
+[[realm]]
+id = "bo"
+label = " 3 Bravo"

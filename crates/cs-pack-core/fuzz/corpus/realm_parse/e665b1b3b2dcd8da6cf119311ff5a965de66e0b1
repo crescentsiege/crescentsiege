@@ -1,0 +1,5 @@
+id = "fuzz-realm"
+name = "Synthetic Fuzz Realm"
+content_url = "https:11111	v			z1111//content'example.invalid/"
+content_keys = [{ id = "f2ae9af00359a128", key = "rQ8SBIv/TzgY=" }]
+login = { host = "login.example.invalid", port = 15100 }

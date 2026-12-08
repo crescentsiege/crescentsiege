@@ -1,0 +1,6 @@
+id = "fuzz-realm"
+name = "Szz Realm"
+content_url = "http:s//cont:e=Ht.exXmple.invali..=d."
+content_keys = [{ id = "f2ae9af00359a128", key = "rQ8BK2gvKvPs/TeFMSo3BK2gvKvPs/TzgY=e" }]
+crash_url = "htnttps://>-@ash.exa~ple.invalidz-`%alm"
+login = { host = "Alo202322gi.O-x!mple,invalid", port = 30200 }

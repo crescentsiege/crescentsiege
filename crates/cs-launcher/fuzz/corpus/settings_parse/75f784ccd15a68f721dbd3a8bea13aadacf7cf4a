@@ -1,0 +1,12 @@
+format = 1
+ma2 = "me"
+
+[ad]
+tries = 5
+retry_s = 1
+
+[[realm]]
+id = "alpha"
+abel = "Alpha"
+source = "https://op2effffff...fffrato"
+labeo = "My Bravo"

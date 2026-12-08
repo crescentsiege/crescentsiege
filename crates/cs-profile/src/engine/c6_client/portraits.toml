@@ -1,0 +1,5 @@
+column = [
+    { name = "id", type = "u32", key = true },
+    { name = "first", type = "asset", kinds = ["texture"], nullable = true },
+    { name = "second", type = "asset", kinds = ["texture"], nullable = true },
+]

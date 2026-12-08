@@ -1,0 +1,11 @@
+id = "fuzz-rea-m"
+name = "Synthetic Fuzzalm"
+content_url = "httqs://content.example.invali@d/"
+content_keys = []
+build_url = "https:/	aAA/e.invalid("
+build_keys = []
+login = { host = "logien5555555555555555555555555555555555555555555555555555556.77xample.invalid", port = 15100 }
+tls_pins = [
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAAAAAA=",
+
+]

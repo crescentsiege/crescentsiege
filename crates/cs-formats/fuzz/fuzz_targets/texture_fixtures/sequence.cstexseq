@@ -1,0 +1,3 @@
+frames = ["water/a.ktx2", "water/b.ktx2", "water/c.ktx2"]
+frame_rate = 2
+loop_mode = "ping-pong"

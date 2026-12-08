@@ -1,0 +1,8 @@
+column = [
+    { name = "id", type = "u32", key = true, min = 1, max = 255 },
+    { name = "key", type = "string", unique = true },
+    { name = "label", type = "text", nullable = true },
+    { name = "tint", type = "u32", default = 0 },
+    { name = "flags", type = "flags", values = ["no_trade", "no_sell", "no_store", "no_destroy", "no_drop", "no_service", "no_equip", "no_use"], default = [] },
+    { name = "countdown", type = "bool", default = false },
+]

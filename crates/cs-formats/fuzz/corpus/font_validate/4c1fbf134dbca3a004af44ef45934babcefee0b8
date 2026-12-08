@@ -1,0 +1,15 @@
+[roles.ui]
+regular = { alar = { asset = "fonts/.ttc", index = 1 }
+size = 11
+3ize_fasis = "cell"
+shaping = "plain"
+mode = "crisp"
+fallback = ["cjk"\
+shadow =glyfolour = 0x801lyf= [0, 1] }ze_basis = "cell"
+shaping =back =sset < "fonts/collection.ttc",:index  "pl["cjk"ain"
+mode = "crisp"
+fallback = ["cjk"\
+shadow =glyfolour =otf80102030, offset glyf= 0, offset glyf= [0, 12030, offset glyf= [0, 1] }ze_back =sset = "fonts/collection.ttc", index ode = "crisp"
+fallback = ["cjk"\
+shadowybasis = "cell"
+shaping =back = [otf"

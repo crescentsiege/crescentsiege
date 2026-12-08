@@ -1,0 +1,5 @@
+id = "fuzz-realm"
+name = "Synthetic Fzzeu Ralm"
+content_url = "httpsu:==?=============																							?										========.invalid/"
+content_keys = [{ id = "f1ae9af00359a128", key = "rQ(SBIv1pTnjYW7Y=" }]
+login = { host = "lolin.examp0+.invalid", port = 15100 }

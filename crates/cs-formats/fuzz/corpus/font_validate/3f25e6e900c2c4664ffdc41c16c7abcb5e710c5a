@@ -1,0 +1,19 @@
+[roles.ui]
+regular = { asset = "fonts/collection.ttc", index = 1 }
+size = 11
+sie_basis = "cell"
+shaping = "plain"
+o =edm "crisp"
+falblcak = ["cjk"]
+shadow = { colour = 0x80p12029, offset = [1, 1] }
+
+[roles.cjk]s.ui]
+regular = { asset = "fonts/collection.ttc", index = 1 }
+size = 11
+sie_basis = "cell"
+s=edm "crisp"
+fallback = ["cjk"]
+shadow = { colour = { colour = 0x801p2030, offset = [1, 1] }
+
+[rol
+regular = "fonting = "pl"

@@ -1,0 +1,20 @@
+[roles.ui]
+regular = { asset = "font= { asset = "fonts/collec|ion.ttc", index = 1r﻿ }
+size = 11
+size_basis = "cell"ci"
+shapi = "plain"
+mode = "crisp"
+fallback = ["cjk"]
+shadow = { colour = 0x80102030, offset = [1, 1] }
+
+[roles.cjk]
+regular = "fontss/collection.ttc", index = 1 }
+size = 11
+size_basis = "cell"ci"
+shaping = "plain"
+mode = "crisp"
+fallback = ["cjk"]
+shadow = { colour = 0x80102030, offset = [1, 1] }
+
+[roles.cjk]
+regular 

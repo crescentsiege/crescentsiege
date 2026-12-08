@@ -1,0 +1,592 @@
+//! Clan and social replies (specs/32 MSG-053, MSG-054) on the running server.
+
+use cs_bot::proto::{
+    BlockAdd, BlockRemove, ClanCreate, FriendAdd, FriendRemove, InventoryReason, MailAttachment, MailDelete,
+    MailSend, Pos, SocialAction, SocialCode,
+};
+
+use super::*;
+
+/// The clan and social messages in `seen`, in order.
+fn social_kinds(seen: &[ServerMessage]) -> Vec<String> {
+    seen.iter()
+        .filter_map(|message| match message {
+            ServerMessage::InventoryUpdate(update) if update.reason == InventoryReason::Clan => {
+                Some(format!("inventory {:?}", update.money))
+            }
+            ServerMessage::ClanInfo(info) => Some(format!("info {}", info.clan.is_some())),
+            ServerMessage::EntitySocial(social) => Some(format!("social {}", social.id)),
+            ServerMessage::ClanMembers(members) => Some(format!("members {}", members.members.len())),
+            ServerMessage::SocialResult(result) => {
+                Some(format!("result {:?} {:?}", result.action, result.code))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Everything `bot` is sent until `last` has arrived and a zone round trip after it, ticking
+/// the zone between round trips (clan changes are applied by the zone's ticks).
+async fn answered(
+    world: &World,
+    bot: &mut Bot,
+    entity: EntityId,
+    last: impl Fn(&ServerMessage) -> bool,
+) -> Vec<ServerMessage> {
+    answered_by(world, async || zone_barrier(bot, entity).await, last).await
+}
+
+/// Round trips through `trip`, with a tick of zone 1 before each one after the first, until
+/// `last` has arrived; everything the round trips collected. A request's answer can wait on
+/// work off the zone (its storage write), so only the watchdog ends the wait, not a number of
+/// ticks.
+async fn answered_by(
+    world: &World,
+    mut trip: impl AsyncFnMut() -> Vec<ServerMessage>,
+    last: impl Fn(&ServerMessage) -> bool,
+) -> Vec<ServerMessage> {
+    let mut first = true;
+    stepped(
+        async || {
+            if !std::mem::take(&mut first) {
+                world.tick_zone(WORLD, 1, 1).await.unwrap();
+            }
+            trip().await
+        },
+        |seen| seen.iter().any(&last),
+    )
+    .await
+}
+
+/// MSG-053: every state-changing clan request gets exactly one `SocialResult` with its action,
+/// after the updates of its change (the payment's `InventoryUpdate` first); a refusal gets the
+/// result alone; a data request is answered by its data message only. MSG-054: the messages
+/// follow the order of the changes: the creation's `InventoryUpdate`, then `ClanInfo` before the
+/// `EntitySocial` of the same change, then the result; a player near by gets the `EntitySocial`.
+#[tokio::test]
+async fn msg_053_054_clan_creation_pays_then_informs_then_answers_once() {
+    let _timed = Timed::start("msg_053_054");
+    let world = World::start(Content::new().part(
+        "social",
+        "[clans]\ncreate_cost = 40\n[clans.name]\nchars = 'ascii_alnum'\n",
+    ))
+    .await;
+    let alice = world.player(Seed::new("Alice").money(100)).await;
+    let bobby = world.player(Seed::new("Bobby").at(6.5, 4.0).money(100)).await;
+    let (mut a, a_entity, _) = world.join("Alice", alice).await;
+    let (mut b, b_entity, _) = world.join("Bobby", bobby).await;
+    let create = |bot: &Bot, name: &str| {
+        bot.clan_create(ClanCreate {
+            name: name.to_owned(),
+        })
+        .unwrap()
+    };
+    let result_of = |action: SocialAction| move |message: &ServerMessage| matches!(message, ServerMessage::SocialResult(result) if result.action == action);
+
+    // A refused request: its result alone.
+    create(&a, "!");
+    assert_eq!(
+        social_kinds(&answered(&world, &mut a, a_entity, result_of(SocialAction::ClanCreate)).await),
+        ["result ClanCreate NameInvalid"]
+    );
+    // The creation: the payment, the clan, the tag, then the result.
+    create(&a, "Blue");
+    assert_eq!(
+        social_kinds(&answered(&world, &mut a, a_entity, result_of(SocialAction::ClanCreate)).await),
+        [
+            "inventory Some(60)".to_owned(),
+            "info true".to_owned(),
+            format!("social {a_entity}"),
+            "result ClanCreate Ok".to_owned(),
+        ]
+    );
+    // Nothing more for either request.
+    world.tick_zone(WORLD, 1, 1).await.unwrap();
+    let seen = zone_barrier(&mut a, a_entity).await;
+    assert!(social_kinds(&seen).is_empty(), "{seen:?}");
+    // The player near by sees the new tag and no clan reply.
+    let seen = zone_barrier(&mut b, b_entity).await;
+    assert_eq!(social_kinds(&seen), [format!("social {a_entity}")]);
+
+    // A data request: the data alone.
+    a.clan_members_request().unwrap();
+    let seen = answered(&world, &mut a, a_entity, |message| {
+        matches!(message, ServerMessage::ClanMembers(_))
+    })
+    .await;
+    assert_eq!(social_kinds(&seen), ["members 1"]);
+    let seen = zone_barrier(&mut a, a_entity).await;
+    assert!(social_kinds(&seen).is_empty(), "{seen:?}");
+    // A second creation is refused once, and changes nothing.
+    create(&a, "Red");
+    assert_eq!(
+        social_kinds(&answered(&world, &mut a, a_entity, result_of(SocialAction::ClanCreate)).await),
+        ["result ClanCreate AlreadyInClan"]
+    );
+    assert_eq!(world.saved(alice).await.money, 60);
+    drop((a, b));
+    world.end().await;
+}
+
+/// CSS-110's mail checks (Q-1559): a sender of nation 1 with 7 money, a `no_trade` item at (1, 0)
+/// and a plain one at (1, 1); receivers of a one-letter mailbox, nations not crossed, a postage of
+/// 2, money at most 1,000, a 5 s interval, and `mail_allowed` refusing a receiver in zone 2.
+fn mail_content() -> Content {
+    Content::new()
+        .part(
+            "social",
+            "[friends]\ninterval = 0\n\
+             [mail]\ncapacity = 1\nmoney_max = 1000\ncross_nation = false\ninterval = 5\n\
+             [mail.postage]\nletter = 2\n",
+        )
+        .rules(
+            "return {\n\
+               regen = function() return {hp = 0, mp = 0} end,\n\
+               mail_allowed = function(_, receiver) return if receiver.zone == 2 then 'level_too_low' else 'ok' end,\n\
+             }",
+        )
+        .file(
+            "tables/items.toml",
+            "[[row]]\nid = 501\nname = 'test.letter'\nweight = 1\nstack_max = 20\n\
+             [[row]]\nid = 502\nname = 'test.bound'\nweight = 1\nstack_max = 20\nflags = ['no_trade']\n",
+        )
+}
+
+fn mail_items() -> Vec<cs_storage::InventorySlot> {
+    vec![
+        instance(1, 0, (1 << 48) + 7001, 502, 1),
+        instance(1, 1, (1 << 48) + 7002, 501, 2),
+    ]
+}
+
+/// A letter with no money, item or text.
+fn letter(to: &str, postage: u64) -> MailSend {
+    MailSend {
+        to: to.to_owned(),
+        subject: "Hello".to_owned(),
+        text: String::new(),
+        money: 0,
+        item: None,
+        postage,
+    }
+}
+
+/// The code of the one `SocialResult` for `action` that `bot` gets next.
+async fn social_code(world: &World, bot: &mut Bot, entity: EntityId, action: SocialAction) -> SocialCode {
+    let seen = answered(
+        world,
+        bot,
+        entity,
+        |message| matches!(message, ServerMessage::SocialResult(result) if result.action == action),
+    )
+    .await;
+    let codes: Vec<_> = seen
+        .iter()
+        .filter_map(|message| match message {
+            ServerMessage::SocialResult(result) if result.action == action => Some(result.code),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(codes.len(), 1, "{seen:#?}");
+    codes[0]
+}
+
+/// Send `letter` and return its result's code.
+async fn mail(world: &World, bot: &mut Bot, entity: EntityId, letter: MailSend) -> SocialCode {
+    bot.mail_send(letter).unwrap();
+    social_code(world, bot, entity, SocialAction::MailSend).await
+}
+
+/// CSS-110 (Q-1559): the sender's own state is checked first. A dead sender's letter to a name
+/// that does not exist, failing every other check too, is refused `dead`, and again on a retry
+/// at once (the refusal starts no interval).
+#[tokio::test]
+async fn css_110_dead_sender_is_refused_dead_before_the_receiver_and_every_other_check() {
+    let _timed = Timed::start("css_110_dead");
+    let world = World::start(mail_content()).await;
+    let alice = world
+        .player(Seed::new("Alice").money(7).items(mail_items()))
+        .await;
+    let (mut a, a_entity, _) = world.join("Alice", alice).await;
+    world.zone(CombatTestCommand::Kill(a_entity)).await;
+    let mut all_wrong = letter("Nobody", 1);
+    all_wrong.subject = "a".repeat(33);
+    all_wrong.money = 1_001;
+    all_wrong.item = Some(MailAttachment {
+        pos: Pos { area: 1, index: 0 },
+        count: 5,
+    });
+    // A dead player's `TargetHpRequest` is not answered, so the round trips go through the session.
+    for _ in 0..2 {
+        a.mail_send(all_wrong.clone()).unwrap();
+        let seen = answered_by(&world, async || session_barrier(&mut a).await, |message| {
+            matches!(message, ServerMessage::SocialResult(result) if result.action == SocialAction::MailSend)
+        })
+        .await;
+        let codes: Vec<_> = seen
+            .iter()
+            .filter_map(|message| match message {
+                ServerMessage::SocialResult(result) if result.action == SocialAction::MailSend => {
+                    Some(result.code)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(codes, [SocialCode::Dead]);
+    }
+    drop(a);
+    world.end().await;
+}
+
+/// CSS-110: `mail.interval` runs from the last letter sent. A refused send (a mistyped name) does
+/// not start it: the corrected letter right after it is sent.
+#[tokio::test]
+async fn css_110_refused_send_does_not_start_the_interval() {
+    let _timed = Timed::start("css_110_refused");
+    let world = World::start(mail_content()).await;
+    let alice = world.player(Seed::new("Alice").money(7)).await;
+    world.player(Seed::new("Bobby")).await;
+    let (mut a, a_entity, _) = world.join("Alice", alice).await;
+    assert_eq!(
+        mail(&world, &mut a, a_entity, letter("Bobyb", 2)).await,
+        SocialCode::NotFound
+    );
+    assert_eq!(
+        mail(&world, &mut a, a_entity, letter("Bobby", 1)).await,
+        SocialCode::PriceChanged
+    );
+    assert_eq!(
+        mail(&world, &mut a, a_entity, letter("Bobby", 2)).await,
+        SocialCode::Ok
+    );
+    assert_eq!(world.saved(alice).await.money, 5);
+    drop(a);
+    world.end().await;
+}
+
+/// CSS-110: one letter per `mail.interval` (5 s): a second valid letter inside it is `too_soon`
+/// and costs nothing; once the interval has passed on the stepped clock (TST-007) it is sent.
+#[tokio::test]
+async fn css_110_second_send_inside_the_interval_is_too_soon_until_it_passes() {
+    let _timed = Timed::start("css_110_interval");
+    let world = World::start(mail_content()).await;
+    let alice = world.player(Seed::new("Alice").money(7)).await;
+    world.player(Seed::new("Bobby")).await;
+    world.player(Seed::new("Carla")).await;
+    let (mut a, a_entity, _) = world.join("Alice", alice).await;
+    assert_eq!(
+        mail(&world, &mut a, a_entity, letter("Bobby", 2)).await,
+        SocialCode::Ok
+    );
+    assert_eq!(
+        mail(&world, &mut a, a_entity, letter("Carla", 2)).await,
+        SocialCode::TooSoon
+    );
+    world.advance(Duration::from_millis(4_900)).await.unwrap();
+    assert_eq!(
+        mail(&world, &mut a, a_entity, letter("Carla", 2)).await,
+        SocialCode::TooSoon
+    );
+    assert_eq!(world.saved(alice).await.money, 5);
+    world.advance(Duration::from_millis(100)).await.unwrap();
+    assert_eq!(
+        mail(&world, &mut a, a_entity, letter("Carla", 2)).await,
+        SocialCode::Ok
+    );
+    assert_eq!(world.saved(alice).await.money, 3);
+    drop(a);
+    world.end().await;
+}
+
+/// CSS-110 (Q-1559): the checks run in the stated order and the first failure answers. A letter
+/// failing every check is corrected one field at a time; each answer is the next check's code:
+/// `not_found`, `self`, `too_long` (subject, then text), `amount_too_high`, `mailbox_full`,
+/// `not_allowed` (blocked), `stale`, `item_not_allowed`, `other_nation`, the `mail_allowed` code,
+/// `price_changed`, `not_enough_money`, `too_soon`; then, after the interval, `ok`.
+#[tokio::test]
+async fn css_110_checks_run_in_the_stated_order_first_failure_answering() {
+    let _timed = Timed::start("css_110_order");
+    let world = World::start(mail_content()).await;
+    let alice = world
+        .player(Seed::new("Alice").money(7).items(mail_items()))
+        .await;
+    let bobby = world.player(Seed::new("Bobby").at(6.5, 4.0)).await;
+    // Of the other nation, and in zone 2, which `mail_allowed` refuses.
+    world
+        .player(Seed {
+            nation: 2,
+            zone: 2,
+            ..Seed::new("Carla")
+        })
+        .await;
+    world
+        .player(Seed {
+            zone: 2,
+            ..Seed::new("Dania")
+        })
+        .await;
+    world.player(Seed::new("Ezra")).await;
+    let (mut a, a_entity, _) = world.join("Alice", alice).await;
+    let (mut b, b_entity, _) = world.join("Bobby", bobby).await;
+
+    // Alice's letter fills Bobby's one-letter mailbox and starts her interval; Bobby blocks her.
+    assert_eq!(
+        mail(&world, &mut a, a_entity, letter("Bobby", 2)).await,
+        SocialCode::Ok
+    );
+    b.block_add(BlockAdd {
+        name: "Alice".to_owned(),
+    })
+    .unwrap();
+    assert_eq!(
+        social_code(&world, &mut b, b_entity, SocialAction::BlockAdd).await,
+        SocialCode::Ok
+    );
+
+    let mut send = letter("Nobody", 1);
+    send.subject = "a".repeat(33);
+    send.money = 1_001;
+    send.item = Some(MailAttachment {
+        pos: Pos { area: 1, index: 0 },
+        count: 2,
+    });
+    let mut expect = async |send: &MailSend, code: SocialCode| {
+        assert_eq!(
+            mail(&world, &mut a, a_entity, send.clone()).await,
+            code,
+            "{send:?}"
+        );
+    };
+    expect(&send, SocialCode::NotFound).await;
+    send.to = "Alice".to_owned();
+    expect(&send, SocialCode::SelfTarget).await;
+    send.to = "Bobby".to_owned();
+    send.text = "b".repeat(513);
+    expect(&send, SocialCode::TooLong).await;
+    send.subject = "Parcel".to_owned();
+    expect(&send, SocialCode::TooLong).await;
+    send.text = String::new();
+    expect(&send, SocialCode::AmountTooHigh).await;
+    send.money = 10;
+    expect(&send, SocialCode::MailboxFull).await;
+
+    // Bobby empties his mailbox: the block answers next.
+    b.mail_list_request().unwrap();
+    let seen = answered(&world, &mut b, b_entity, |message| {
+        matches!(message, ServerMessage::MailList(_))
+    })
+    .await;
+    let ids: Vec<u64> = seen
+        .iter()
+        .find_map(|message| match message {
+            ServerMessage::MailList(list) => Some(list.letters.iter().map(|head| head.id).collect()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(ids.len(), 1);
+    b.mail_delete(MailDelete { ids }).unwrap();
+    assert_eq!(
+        social_code(&world, &mut b, b_entity, SocialAction::MailDelete).await,
+        SocialCode::Ok
+    );
+    expect(&send, SocialCode::NotAllowed).await;
+    b.block_remove(BlockRemove {
+        name: "Alice".to_owned(),
+    })
+    .unwrap();
+    assert_eq!(
+        social_code(&world, &mut b, b_entity, SocialAction::BlockRemove).await,
+        SocialCode::Ok
+    );
+
+    // The item: more than the place holds, then `no_trade`, then the plain item.
+    expect(&send, SocialCode::Stale).await;
+    send.item = Some(MailAttachment {
+        pos: Pos { area: 1, index: 0 },
+        count: 1,
+    });
+    expect(&send, SocialCode::ItemNotAllowed).await;
+    send.item = Some(MailAttachment {
+        pos: Pos { area: 1, index: 1 },
+        count: 1,
+    });
+    send.to = "Carla".to_owned();
+    expect(&send, SocialCode::OtherNation).await;
+    send.to = "Dania".to_owned();
+    expect(&send, SocialCode::LevelTooLow).await;
+    send.to = "Ezra".to_owned();
+    expect(&send, SocialCode::PriceChanged).await;
+    send.postage = 2;
+    expect(&send, SocialCode::NotEnoughMoney).await;
+    send.money = 3;
+    expect(&send, SocialCode::TooSoon).await;
+    // None of the refusals cost anything or moved the item.
+    let saved = world.saved(alice).await;
+    assert_eq!(saved.money, 5);
+    assert_eq!(saved.inventory.len(), 2);
+
+    world.advance(Duration::from_secs(5)).await.unwrap();
+    expect(&send, SocialCode::Ok).await;
+    assert_eq!(world.saved(alice).await.money, 0);
+    drop((a, b));
+    world.end().await;
+}
+
+/// CSS-100, CSS-101: one friend or block change per `friends.interval`, here 5 s.
+fn contact_content() -> Content {
+    Content::new().part("social", "[friends]\ninterval = 5\n")
+}
+
+/// Which list a contact change in these tests is for.
+#[derive(Clone, Copy, Debug)]
+enum List {
+    Friends,
+    Blocks,
+}
+
+/// Send a friend or block add (`add`) or remove for `name`, and return its result's code with the
+/// names of the last `BlockList` that came before it (CSS-101: sent on a block change that succeeds).
+async fn contact(
+    world: &World,
+    bot: &mut Bot,
+    entity: EntityId,
+    list: List,
+    add: bool,
+    name: &str,
+) -> (SocialCode, Option<Vec<String>>) {
+    let name = name.to_owned();
+    let action = match (list, add) {
+        (List::Friends, true) => {
+            bot.friend_add(FriendAdd { name }).unwrap();
+            SocialAction::FriendAdd
+        }
+        (List::Friends, false) => {
+            bot.friend_remove(FriendRemove { name }).unwrap();
+            SocialAction::FriendRemove
+        }
+        (List::Blocks, true) => {
+            bot.block_add(BlockAdd { name }).unwrap();
+            SocialAction::BlockAdd
+        }
+        (List::Blocks, false) => {
+            bot.block_remove(BlockRemove { name }).unwrap();
+            SocialAction::BlockRemove
+        }
+    };
+    let seen = answered(
+        world,
+        bot,
+        entity,
+        |message| matches!(message, ServerMessage::SocialResult(result) if result.action == action),
+    )
+    .await;
+    let codes: Vec<_> = seen
+        .iter()
+        .filter_map(|message| match message {
+            ServerMessage::SocialResult(result) if result.action == action => Some(result.code),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(codes.len(), 1, "{seen:#?}");
+    let blocks = seen.iter().rev().find_map(|message| match message {
+        ServerMessage::BlockList(blocks) => Some(blocks.names.clone()),
+        _ => None,
+    });
+    (codes[0], blocks)
+}
+
+/// The friends `bot`'s character lists, from `FriendList` (CSS-102).
+async fn friends(world: &World, bot: &mut Bot, entity: EntityId) -> Vec<String> {
+    bot.friend_list_request().unwrap();
+    let seen = answered(world, bot, entity, |message| {
+        matches!(message, ServerMessage::FriendList(_))
+    })
+    .await;
+    seen.iter()
+        .find_map(|message| match message {
+            ServerMessage::FriendList(list) => {
+                Some(list.friends.iter().map(|friend| friend.name.clone()).collect())
+            }
+            _ => None,
+        })
+        .unwrap()
+}
+
+/// CSS-100, CSS-101 (Q-1564): refused adds and removes (`not_found` for a mistyped or unlisted
+/// name, `self`) start no interval: the corrected add right after them succeeds. Then a second
+/// change inside the interval is `too_soon`.
+async fn refused_change_does_not_start_the_interval(list: List) {
+    let world = World::start(contact_content()).await;
+    let alice = world.player(Seed::new("Alice")).await;
+    world.player(Seed::new("Bobby")).await;
+    world.player(Seed::new("Carla")).await;
+    let (mut a, a_entity, _) = world.join("Alice", alice).await;
+    let mut change = async |add: bool, name: &str| contact(&world, &mut a, a_entity, list, add, name).await.0;
+    assert_eq!(change(true, "Bobyb").await, SocialCode::NotFound, "{list:?}");
+    assert_eq!(change(true, "Alice").await, SocialCode::SelfTarget, "{list:?}");
+    assert_eq!(change(false, "Bobby").await, SocialCode::NotFound, "{list:?}");
+    assert_eq!(change(true, "Bobby").await, SocialCode::Ok, "{list:?}");
+    assert_eq!(change(true, "Carla").await, SocialCode::TooSoon, "{list:?}");
+    drop(a);
+    world.end().await;
+}
+
+/// CSS-100, CSS-101 (Q-1564): a change that succeeds starts `friends.interval` (5 s); a second
+/// change inside it is `too_soon` and changes nothing, until the interval has passed on the stepped
+/// clock (TST-007). A refused request after it starts no new interval, and the next change succeeds.
+async fn second_change_inside_the_interval_is_too_soon_until_it_passes(list: List) {
+    let world = World::start(contact_content()).await;
+    let alice = world.player(Seed::new("Alice")).await;
+    world.player(Seed::new("Bobby")).await;
+    world.player(Seed::new("Carla")).await;
+    let (mut a, a_entity, _) = world.join("Alice", alice).await;
+    let mut blocked = None;
+    let mut change = async |add: bool, name: &str| {
+        let (code, names) = contact(&world, &mut a, a_entity, list, add, name).await;
+        if names.is_some() {
+            blocked = names;
+        }
+        code
+    };
+    assert_eq!(change(true, "Bobby").await, SocialCode::Ok, "{list:?}");
+    assert_eq!(change(true, "Carla").await, SocialCode::TooSoon, "{list:?}");
+    world.advance(Duration::from_millis(4_900)).await.unwrap();
+    assert_eq!(change(false, "Bobby").await, SocialCode::TooSoon, "{list:?}");
+    world.advance(Duration::from_millis(100)).await.unwrap();
+    assert_eq!(change(false, "Carla").await, SocialCode::NotFound, "{list:?}");
+    assert_eq!(change(true, "Nobody").await, SocialCode::NotFound, "{list:?}");
+    assert_eq!(change(true, "Carla").await, SocialCode::Ok, "{list:?}");
+    assert_eq!(change(false, "Bobby").await, SocialCode::TooSoon, "{list:?}");
+    world.advance(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(change(false, "Bobby").await, SocialCode::Ok, "{list:?}");
+    match list {
+        List::Friends => assert_eq!(friends(&world, &mut a, a_entity).await, ["Carla"]),
+        List::Blocks => assert_eq!(blocked.as_deref(), Some(&["Carla".to_owned()][..])),
+    }
+    drop(a);
+    world.end().await;
+}
+
+#[tokio::test]
+async fn css_100_refused_friend_add_does_not_start_the_interval() {
+    let _timed = Timed::start("css_100_refused");
+    refused_change_does_not_start_the_interval(List::Friends).await;
+}
+
+#[tokio::test]
+async fn css_100_second_friend_change_inside_the_interval_is_too_soon_until_it_passes() {
+    let _timed = Timed::start("css_100_interval");
+    second_change_inside_the_interval_is_too_soon_until_it_passes(List::Friends).await;
+}
+
+#[tokio::test]
+async fn css_101_refused_block_add_does_not_start_the_interval() {
+    let _timed = Timed::start("css_101_refused");
+    refused_change_does_not_start_the_interval(List::Blocks).await;
+}
+
+#[tokio::test]
+async fn css_101_second_block_change_inside_the_interval_is_too_soon_until_it_passes() {
+    let _timed = Timed::start("css_101_interval");
+    second_change_inside_the_interval_is_too_soon_until_it_passes(List::Blocks).await;
+}

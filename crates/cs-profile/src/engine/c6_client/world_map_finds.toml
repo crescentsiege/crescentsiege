@@ -1,0 +1,8 @@
+column = [
+    { name = "id", type = "u32", key = true },
+    { name = "page", type = "ref", table = "world_map_pages" },
+    { name = "name", type = "text" },
+    { name = "kind", type = "enum", values = ["npc", "monster"] },
+    { name = "x", type = "f32" },
+    { name = "z", type = "f32" },
+]

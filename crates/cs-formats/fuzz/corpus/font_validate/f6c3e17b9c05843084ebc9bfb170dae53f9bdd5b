@@ -1,0 +1,5 @@
+[roles.ui]
+reglcolour = 1-x801pisp
+fallback = ["cjk"]
+jk.otw = { colour = 0-x801p20 ofdset = @.cjk]
+[

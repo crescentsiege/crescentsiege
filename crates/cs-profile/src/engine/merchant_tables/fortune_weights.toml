@@ -1,0 +1,6 @@
+# IXS-010.
+column = [
+    { name = "fortune", type = "ref", table = "fortunes", key = true },
+    { name = "weight", type = "u32" },
+    { name = "skill", type = "ref", table = "skills", nullable = true },
+]

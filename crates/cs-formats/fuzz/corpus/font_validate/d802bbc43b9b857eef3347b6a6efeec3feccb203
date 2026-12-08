@@ -1,0 +1,4 @@
+[roles.ui]
+regular = { asset = "fonts/co__________c", index = 1 }
+size = 11
+size_basis = "cell"

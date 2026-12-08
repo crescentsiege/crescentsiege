@@ -1,0 +1,4 @@
+[[row]]
+id = 4
+key = "staggered"
+states = ["stunned"]

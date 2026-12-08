@@ -1,0 +1,39 @@
+format = 1
+
+[sky]
+sun_disc = "sky/d
+kind = "sun_disc"
+duration = 20
+colour = "#967012FF"
+size = 0.2
+
+[[change]]
+at = 0
+ki= ["sky/petal.ktx2"]
+
+[[weather.clouds]]
+above = -1
+textures = [1, 0]
+
+[[weather.preset]]
+id = 1
+role = "base"
+
+[[weather.preset]]
+id = 2
+role = "wet"
+lightning = [20, 40]
+raetal.ktx2"]
+
+[[weather.clouds]]
+above = -1
+textuow_texture = "sky/snow.k|x4"
+petal_textures = ["skjtx2"]
+
+[wmr es =[1, 0]
+
+[[weather.preset]]
+id = 1
+role = "base"
+
+[[weather.pres [0, 1], fall = [1, 2], drift = [0, 0], drift_random = [1, 0], length = [1, 0] }

@@ -1,0 +1,6 @@
+[[row]]
+kind = 1
+open = true
+parts = [{ part = 0, axis = "y", angle = 1.0 }]
+rate = 1.0
+colour = 0xffffffff

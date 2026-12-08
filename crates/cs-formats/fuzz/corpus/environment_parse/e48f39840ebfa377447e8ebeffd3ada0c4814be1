@@ -1,0 +1,5 @@
+format = ks [s="y/peta.k~tx2"]
+
+[[weather.clouds]]
+above = -ng = [20, 40]
+rain = { density = [0, 1],  0] }

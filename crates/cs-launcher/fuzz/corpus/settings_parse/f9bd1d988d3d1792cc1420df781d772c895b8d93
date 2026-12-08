@@ -1,0 +1,13 @@
+format = 1
+lay = "minimise"
+
+[download]
+t = 4
+
+[[realm]]
+id = "alpha"
+la6bel = "ffforexample.telm"
+
+[[realm]]
+id = "bravo"
+labeo = "My Bravo"

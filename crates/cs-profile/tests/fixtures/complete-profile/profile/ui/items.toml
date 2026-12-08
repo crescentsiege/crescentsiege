@@ -1,0 +1,147 @@
+[iwn]
+area_kinds = [{ kind = "inventory_cells", role = "inv", area = "bag", count_offset = 12 }]
+icon_uv = [0, 0, 1, 1]
+hand_cell = { fixture_slot = "inv" }
+icon_missing = ""
+tints = [{ when = "durability = 0 & durability_max > 0", colour = 0x64C81414, windows = ["inventory"] }]
+tint_disabled = 0xA0282828
+count_rules = [{ when = "stack_max > 1", show = "count" }]
+count_hide_at_most = 1
+sounds = []
+sound_money = 0
+sound_repair = 0
+money_text = "items.money_text"
+weight_text = "items.weight_text"
+weight_divisor = 10
+weight_decimals = 1
+money_colours = [{ at_least = "18446744073709551615", colour = 0xFFEEEEEE }]
+equip_checks = [{ fail_when = "requirement_failed", text = "items.cannot_equip" }]
+reply_timeout = 10
+fail_colour = 0xFFFF3B3B
+cursor_repair = "repair"
+cursor_repairing = "repairing"
+roulette_step = 0.05
+service_frame = 0.1
+cover_step = 0.05
+cover_steps = 9
+page_wheel = true
+
+[iwn.page_keys]
+prev = ["PageUp"]
+next = ["PageDown"]
+
+[iwn.preview]
+fit = 1.25
+fit_form = 1.75
+pitch = 10
+turn = -15
+light = { position = [1, 2, 8], colour = 0xFFF0FFE0, attenuation = 0.75, range = 50 }
+
+[iwn.windows.inventory]
+ids = { btn_close = "close_inventory" }
+search = ["root", "bag_panel"]
+
+[iwn.count_dialog]
+above = 80
+
+[iwn.inventory]
+blocked_by = ["trade"]
+close_only_with = ["shop", "storage"]
+with_windows = []
+closes = ["skills"]
+bag_buttons = []
+bag_confirm = false
+right_click = [
+    { when = "holds_character", action = "seal_info" },
+    { when = "worn", action = "unequip" },
+    { when = "slots != []", action = "equip" },
+    { when = "use_skill != null", action = "use" },
+]
+
+[iwn.status]
+tabs = []
+lines = []
+titles = []
+raise = []
+warnings = []
+
+[iwn.shop]
+buy_count_start = 1
+notice_colour = 0xFFFFFFFF
+sell_confirm = "stack_max = 1 & durability_max > 0"
+right_click_buy = false
+right_click_sell = true
+
+[iwn.storage]
+right_click_move = true
+swap = false
+
+[iwn.loot]
+client_range = 0.0
+money_icon_item = 123
+notice_colour = 0xFFFFFFFF
+offset = [-12, 25]
+
+[iwn.repair]
+price_colour = 0xFFFFFF00
+short_colour = 0xFFDD0000
+no_money_colour = ""
+right_edge = 0
+
+[iwn.durability]
+parts = []
+warn_below = 0.3
+
+[iwn.trade]
+money_icon_item = 100
+money_start = ""
+money_above = ""
+blocks = ["inventory", "skills"]
+name_colours = []
+money_colours = []
+local_checks = true
+asking_colour = 0xffffffff
+
+[iwn.menu]
+detail_box = false
+
+[iwn.services.test_craft]
+result_cells = ["area_result"]
+prompts = { idle = "items.test.service_idle" }
+cells = [{ role = 0, controls = ["target_cell"] }]
+text_when = [{ role = 0, condition = "ctx = service" }]
+refusals = [{ when = "count = 0", text = "items.service.not_accepted" }]
+roulette = {}
+confirms = []
+needs_target = []
+level_from = ""
+final_name = true
+
+[iwn.hotkey]
+accept = "stack_max > 1 | use_skill != null"
+
+[tooltip]
+lines = [
+    { text = "{name}", style = "title" },
+    { when = "description != null", text = "{description}", style = "body", split = true, tail = true },
+]
+styles = { title = { size = 13, bold = true }, body = { size = 11 } }
+max_lines = 40
+body_limit = { priced = 28, plain = 34 }
+pad_width = 42
+pad_bottom = 9
+offset_x = 26
+fixed_lines = false
+money_items = []
+money_line = "{count:int} {name}"
+
+[hotkeys]
+item_mode = "use_skill"
+count_mode = "total"
+recheck = "every_change"
+zone_rules = [{ when = "use_skill != null", zones = [10, 20] }]
+mirror_layouts = false
+shared_cooldown = 0
+
+[hotkeys.window]
+layouts = []

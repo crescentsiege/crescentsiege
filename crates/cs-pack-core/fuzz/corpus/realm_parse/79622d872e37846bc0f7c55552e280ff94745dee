@@ -1,0 +1,5 @@
+id = "fualm"
+content_url = "https://content.example.invalid/"
+content_keys = [{ id = "f1ae9af00359a128", key = "xQ8SBI﻿v1pTnjYW7SkqEdxLAeFMSo3BKqEdxLAeFMSo3BK2gvKvPs/TzgY=" }]
+crash_url = "https://crash.example.invealm"
+login = { host = "login.example.invalid", port = 15100666666666666666666666666 }

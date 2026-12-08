@@ -1,0 +1,98 @@
+format = 1
+start = { position = [4, 0, 4], heading = 1.5 }
+walk_grid = "zones/sample.cswalk"
+events = "events/sample.csevt"
+
+[[bind]]
+id = 3
+nation = 1
+position = [5, 0, 5]
+heading = 0
+radius = 2
+
+[[warp]]
+id = 3
+group = 4
+trigger = { rects = [[0, 0, 1, 1], [1, 1, 2, 2]] }
+name = "warp.test"
+notice = "warp.notice"
+price = 42
+to_zone = 65535
+to_position = [5, 1, 5]
+to_heading = 2.5
+spread = 1
+nations = [1, 2]
+min_level = 7
+
+[[warp]]
+id = 4
+trigger = { circle = [6, 7, 1] }
+to_zone = 2
+to_position = [8, 1, 8]
+
+[[warp]]
+id = 5
+trigger = { object = 7 }
+to_zone = 2
+to_position = [8, 1, 8]
+
+[[warp]]
+id = 6
+to_zone = 2
+to_position = [8, 1, 8]
+
+[[spawn]]
+template = 1
+area = { rect = [8, 8, 4, 4] }
+count = 1000
+heading = -0.25
+respawn = 86400
+move = "path_once"
+path = [[6, 7], [7, 8]]
+respawn_mode = "once"
+placement = "first"
+confine = [4, 4, 8, 8]
+zone_object = 7
+room = 2
+marks = { x = -3 }
+objective = 9
+war = 2
+
+[[spawn]]
+template = 2
+position = [7, 0, 7]
+heading = "random"
+
+[[spawn]]
+template = 2
+area = { circle = [7, 7, 0] }
+
+[[object]]
+event_id = 7
+position = [6, 0, 6]
+service = "bind"
+nation = 1
+range = 2
+bind = 3
+
+[[area_event]]
+code = 8
+event = 9
+on = "enter"
+
+[[switch]]
+object = 8
+gate = 9
+kind = "lever"
+nation = 0
+block = [3, 4, 3, 6]
+open = true
+
+[[switch]]
+object = 10
+kind = "flag"
+nation = 0
+
+[weather]
+presets = [{ id = 1, weight = 1, intensity = [0, 100] }]
+interval = [1, 100]

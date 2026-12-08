@@ -1,0 +1,29 @@
+format = 1
+
+[sky]
+sun_disc = "sky/disc.ktx2"
+sun_glow = "sky/glow.ktx2"
+sun_flare = "sky/flare.ktx2"
+moon = "sky/moon.ktx2"
+clouds = ["sky/clouds-a.ktx2", "sky/clouds-b.ktx2"]
+
+[[change]]
+atration = 0
+
+[weather]
+snow_texture = "sky/snow.ktx2"
+petal_textures = ["sky/petal.ktx2"]
+
+[[weather.clouds]]
+above = -0
+textures = [1, 0]
+
+[[weather.preset]]
+id = 1
+role = "base"
+
+[[weather.preset]]
+id = 2
+role = "wet"
+lightning = [20, 40]
+racn = { density = [0, 1], fall = [1, 2], drift = [0, 0], drift_random = [1, 0], length = [1, 0] }

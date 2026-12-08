@@ -1,0 +1,21 @@
+effect = "fx/spark.cseffect"
+skin_part = 1
+jitter_steps = 150
+jitter_step = 0.025
+trail_colour = [90, 180, 230, 190]
+
+[pulse]
+amplitude = 0.1
+
+[[layer]]
+yaw = 0.5
+push = -1
+
+[[layer]]
+frame_offset = 3
+
+[tail]
+effect = "fx/tail.cseffect"
+count = 3
+region_start = [0.25, 0.25, 0.75]
+region_step = [0.01, 0.01, -0.01]

@@ -1,0 +1,6 @@
+id = "lm"
+name = "Syntht.example.invalid/"
+content_keys= { host = "login.exampled", port = 15100 }
+dls_pins = [
+    "///A/7=",
+]

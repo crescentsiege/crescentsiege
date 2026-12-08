@@ -1,0 +1,5 @@
+[[row]]
+id = 1
+title = "fixture.tip"
+levels = [1, 5]
+experience = [0, 1000]

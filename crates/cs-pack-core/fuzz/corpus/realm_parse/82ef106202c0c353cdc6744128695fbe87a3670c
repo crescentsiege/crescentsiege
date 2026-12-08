@@ -1,0 +1,4 @@
+ieys = [{ id = "f2ae9af00359a128", key = "rMSo3BK2gvKvPs/TzgY=" }]
+build_url = "httpe.invalid/"
+build_keys = [{ id = "f1ae9af00359a[28", key = "rQ8SBIv/pTnjYW7SkqEdxLAeFgvKvPs/TzgY=" }]
+login = { host = "login.exam0+ple.inva$lid", port = 15100 }

@@ -1,0 +1,37 @@
+[package]
+name = "cs-formats"
+description = "Readers, writers and validators for every Crescent Siege content format (normative crate)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+blake3.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+csv.workspace = true
+serde.workspace = true
+zstd.workspace = true
+basisu = { version = "0.1.0", default-features = false, features = ["std"] }
+
+read-fonts = "0.41.0"
+icu_casemap = "2.4.0"
+icu_datetime = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
+icu_decimal = "2.4.0"
+icu_locale_core = "2.4.0"
+icu_normalizer = "2.4.0"
+icu_plurals = "2.4.0"
+icu_properties = "2.4.0"
+icu_provider = "2.4.0"
+tracing.workspace = true
+unicode-script = "0.5.9"
+unicode-segmentation = "1.13.3"
+
+[dev-dependencies]
+proptest.workspace = true

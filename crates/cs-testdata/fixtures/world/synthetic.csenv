@@ -1,0 +1,57 @@
+format = 1
+
+[sky]
+sun_disc = "textures/seq_frame_0.ktx2"
+sun_glow = "textures/seq_frame_1.ktx2"
+sun_flare = "textures/seq_frame_2.ktx2"
+moon = "textures/rgba8_nomips.ktx2"
+clouds = ["textures/rgba8_mips.ktx2", "textures/rgba8_nomips.ktx2"]
+stars_max = 40
+
+[initial]
+sky_colour = "#203052FF"
+fog_colour = "#404D60FF"
+sun_disc = { colour = "#FFF4DBFF", size = 0.25 }
+
+[[change]]
+at = 0
+kind = "sky_colour"
+duration = 30
+colour = "#203052FF"
+
+[[change]]
+at = 21600
+kind = "sky_colour"
+duration = 120
+colour = "#EBAA83FF"
+
+[[change]]
+at = 32400
+kind = "sky_colour"
+duration = 180
+colour = "#75AFE3FF"
+
+[[change]]
+at = 64800
+kind = "sky_colour"
+duration = 120
+colour = "#C27870FF"
+
+[weather]
+snow_texture = "textures/rgba8_nomips.ktx2"
+petal_textures = ["textures/seq_frame_0.ktx2"]
+
+[[weather.preset]]
+id = 1
+role = "base"
+
+[[weather.preset]]
+id = 2
+role = "clear"
+visibility = [0.9, 0.1]
+
+[[weather.preset]]
+id = 3
+role = "wet"
+visibility = [0.7, 0.2]
+rain = { density = [0.08, 0.01], fall = [6.0, 1.0], drift = [1.0, 0.0], drift_random = [0.5, 0.0], length = [0.4, 0.0] }

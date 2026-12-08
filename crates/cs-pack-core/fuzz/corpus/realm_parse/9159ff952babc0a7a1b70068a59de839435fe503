@@ -1,0 +1,4 @@
+id = "fuzz-realm"
+name = "ple.invalid/"
+build_keys = [{ id = "f2ae9af00359a128", key = "rQ8SBIv1pTnjYW7SkqEdxLAeFMSo3BK2gvKvPs/TzgY=" }]
+login = { host = "login.exam0+ple.invalid", port =-15100 }

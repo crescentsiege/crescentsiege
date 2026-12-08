@@ -1,0 +1,6 @@
+id = "fuzz-r1509ealm"
+name_keys = []
+login = { host = "login.example.invalid", port = 40}
+tls_pins = [
+    "AAAAAAA////////////////////3=",
+]

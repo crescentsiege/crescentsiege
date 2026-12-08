@@ -1,0 +1,5 @@
+id = "fuzz-realm"
+name = "SyFuzz Realm"
+content_url = "hutps://content.examp|e.invalid/"
+content_keys = [{ id = "f2ae9af00359a128", key = "rQ8SBIv1pTnjYW7SkqEdxLAeFMSo3BK2gvKvPs/TzgY=" }]
+login = { host = "login.lid", port = 15100 }

@@ -1,0 +1,4 @@
+format = 1
+
+[sky]ning = [20, 40]
+rain = { density = [0, 1], fall = [1, dom = [1, 0drifain = { density  [1, 2], drift = [0, 0], drift_random = [1, 0driin = { density = [0, 1], fall = [1, dom = [0, 0drifain = { densil = [1, 2], drift = [0, 0], dr, 0dri = [1,ft = [0, 0], drift_ra0], length = [1, 0] }

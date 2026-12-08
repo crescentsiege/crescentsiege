@@ -1,0 +1,10 @@
+format = 1
+
+[[event]]
+id = 1
+when = [{ op = "any", any = [{ op = "level", min = 2 }, { op = "always" }] }]
+do = [{ op = "say", text = "demo.greeting" }, { op = "run", event = 2 }]
+else = 2
+
+[[event]]
+id = 2

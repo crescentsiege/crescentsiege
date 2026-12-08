@@ -1,0 +1,4 @@
+say_range = 32
+shout_scope = "interest"
+shout_mp_percent = 10
+max_bytes = 255

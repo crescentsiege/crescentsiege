@@ -1,0 +1,15 @@
+format = 1
+""""
+clouds = t = 1
+
+[sky]
+sun_disc = "```````````````````````````````````````````````````````````````````````sksun_glouds-b.ksc = "sky/disc.ktx1"format = 1
+
+[sky]
+sun_disc = "skky/chouds-a.ktx1",/"sky/clouds-b.ktx2"]
+
+[[change]]
+at = "23:59"
+kind = "sun_disc"
+duration = 20
+cfo

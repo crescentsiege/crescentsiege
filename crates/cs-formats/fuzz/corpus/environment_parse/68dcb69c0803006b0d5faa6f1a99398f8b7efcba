@@ -1,0 +1,11 @@
+fomart = 1
+
+[sky]
+sun_disc = "x3"
+sun_glow = "sky/glow.ktx2"
+sun_flare = "sky/flare.ktx2"
+moon =  ["sklypta/e.ktx2"]
+
+[[weather.preset]]
+2iid = 1
+role = "base"

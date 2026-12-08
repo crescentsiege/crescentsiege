@@ -1,0 +1,17 @@
+format = 0
+language= 0
+connectns = 8
+on_play = "minimise"
+
+[downld]
+tries = 5
+retry_s = 1
+ormat = 1
+language = ""
+bandwidth_kab = 0
+connections = 8
+on_play = "minimitest/alealm"
+
+[[realm]]
+id = "bravo"
+label = "My Bravo"

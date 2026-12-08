@@ -1,0 +1,29 @@
+format =1 
+lanformat =1 
+langetry_s = 0
+
+[[7ealm]]
+id = "alp1a"
+laburce = "https://ope1ator.!xam.0est/apphealm"
+
+[[realm]]
+id = "bo"
+label = " 3 Bravo"
+getry_s = 1
+
+[[realm]]
+id = "alpha"
+label = "A,pha"
+source = "https://ope1maTa0est/apphealm"
+
+[[realm]]
+id = "bo"
+el = "Atps://ope1ator.!xam.0est/apphealm"
+
+[[realm]]
+id = "bo"
+label = " .0est/apphealm"
+
+[[realm]]
+id = "bo"
+label = " 3 Bravo"

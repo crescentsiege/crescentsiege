@@ -1,0 +1,846 @@
+//! Thin command-line entry point for `cs-server` (SRV-001, SRV-002, SRV-031, ARCH-061).
+//!
+//! Write commands open the database offline. While a running server holds the database's
+//! run lock, they go to that server's status socket instead (found through `--config` or
+//! `--socket`), and the server runs them live.
+
+use std::ffi::OsString;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+
+use clap::{Args, Parser, Subcommand};
+use cs_pack_core::{Channel, Limits as ContentLimits, RealmId};
+use cs_platform::log::LogSettings;
+use cs_server::admin::{self, AdminCommand, AdminContext, character::ListCharactersOptions};
+use cs_server::config::{self, ContentConfig, ServerConfig, default_status_socket};
+use cs_server::ops::client;
+use cs_server::ops::protocol::{Password, Request};
+use cs_server::server::{Server, ServerError};
+use cs_storage::{DEFAULT_BUSY_TIMEOUT, SqliteStorage, WorldId, ZoneId};
+
+const PROGRAM_NAME: &str = "cs-server";
+/// Status socket time-outs when no configuration names them.
+const DEFAULT_SOCKET_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Parser)]
+#[command(name = "cs-server", about = "The Crescent Siege server.")]
+struct Cli {
+    /// Path to the TOML server configuration file.
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+
+    /// SQLite database file (for storage commands without --config, or to override storage.path).
+    #[arg(long, global = true)]
+    db: Option<PathBuf>,
+
+    /// Configuration override in `section.key=value` form (repeatable).
+    #[arg(long = "set", value_name = "SECTION.KEY=VALUE", global = true)]
+    overrides: Vec<OsString>,
+
+    /// Path of a running server's status socket (overrides `[server] status_socket`; SRV-031).
+    #[arg(long, global = true, value_name = "PATH")]
+    socket: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Start the server with the given configuration (SRV-001).
+    Run {
+        /// Write this file once the server is ready and its shutdown signal handlers are installed,
+        /// and remove it on exit. Supervisors and tests wait for it instead of sleeping.
+        #[arg(long, value_name = "PATH")]
+        ready_file: Option<PathBuf>,
+    },
+    /// Inspect effective configuration or schema (ARCH-061).
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
+    /// Manage accounts in server storage (SRV-002).
+    Account {
+        #[command(subcommand)]
+        action: AccountAction,
+    },
+    /// Manage characters in server storage (SRV-002).
+    Character {
+        #[command(subcommand)]
+        action: CharacterAction,
+    },
+    /// Inspect or change an account's mall balance (MCS-063).
+    Mall {
+        #[command(subcommand)]
+        action: cs_server::mall::admin::Command,
+    },
+    /// Manage clans in server storage (CSS-161).
+    Clan {
+        #[arg(long, global = true)]
+        world: Option<u16>,
+        #[command(subcommand)]
+        action: admin::social::ClanCommand,
+    },
+    /// Manage mail in server storage (CSS-161).
+    Mail {
+        #[arg(long, global = true)]
+        world: Option<u16>,
+        #[command(subcommand)]
+        action: MailAction,
+    },
+    /// Apply pending numbered SQLite schema migrations (SRV-002, ARCH-093).
+    Migrate,
+    /// Back up SQLite to a new file, including while the realm is running (OPS-031).
+    Backup {
+        /// Destination file, which must not already exist.
+        file: PathBuf,
+    },
+    /// Load and validate every server-side asset of a content release (SRV-002, SRV-004).
+    CheckContent(CheckContentArgs),
+    /// Reload a running server's profile through its status socket (SRV-032).
+    Reload,
+    /// Reload a running server's entry notices (WAR-112).
+    ReloadNotices,
+    /// Broadcast a notice to players on the running server (WAR-111).
+    Notice { text: String },
+    /// Manage wars on the running server (WAR-115).
+    War {
+        /// World ID. The server's default world is used if omitted.
+        #[arg(long, global = true)]
+        world: Option<WorldId>,
+        #[command(subcommand)]
+        action: WarAction,
+    },
+    /// Print a running server's status numbers through its status socket (SRV-030, SRV-031).
+    Status {
+        /// Print the report as JSON instead of the status line.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum MailAction {
+    Purge,
+}
+
+#[derive(Debug, Subcommand)]
+enum WarAction {
+    /// Open a war, optionally overriding its configured duration.
+    Open { war: u16, minutes: Option<u32> },
+    /// Start a war's closing steps.
+    Close { war: u16 },
+    /// List war definitions and their current state.
+    List,
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfigAction {
+    /// Print effective configuration values and their winning sources.
+    Dump,
+    /// Print all declared configuration keys, defaults, ranges and descriptions.
+    Schema,
+}
+
+#[derive(Debug, Subcommand)]
+enum AccountAction {
+    /// Create a new account (reads password from --password-file or stdin, never argv).
+    Create {
+        name: String,
+        #[arg(long)]
+        password_file: Option<PathBuf>,
+    },
+    /// List all accounts.
+    List,
+    /// Change an account's password (reads password from --password-file or stdin, never argv).
+    SetPassword {
+        name: String,
+        #[arg(long)]
+        password_file: Option<PathBuf>,
+    },
+    /// Ban an account with an optional end time and reason (ACC-006).
+    Ban {
+        name: String,
+        /// Optional end time: RFC 3339 UTC timestamp, Unix seconds, or duration (e.g. 24h, 7d).
+        #[arg(long)]
+        until: Option<String>,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Remove any active ban on an account (ACC-006).
+    Unban { name: String },
+    /// Set an account's GM level (0 = player, 1 = helper, 2 = GM, 3 = admin; ACC-007).
+    SetGm { name: String, level: u8 },
+}
+
+#[derive(Debug, Subcommand)]
+enum CharacterAction {
+    /// List characters (defaults to the first configured world).
+    List {
+        #[arg(long)]
+        world: Option<WorldId>,
+        #[arg(long, conflicts_with = "world")]
+        all_worlds: bool,
+        #[arg(long)]
+        account: Option<String>,
+        #[arg(long)]
+        include_deleted: bool,
+    },
+    /// Rename an active character, holding the old name (CHA-008).
+    Rename {
+        /// Character name (in --world) or numeric ID with --by-id.
+        character: String,
+        new_name: String,
+        #[arg(long)]
+        world: Option<WorldId>,
+        #[arg(long, conflicts_with = "world")]
+        by_id: bool,
+    },
+    /// Move an active character to a new zone and position (SRV-002).
+    Move {
+        /// Character name (in --world) or numeric ID with --by-id.
+        character: String,
+        #[arg(long)]
+        zone: ZoneId,
+        #[arg(long, allow_hyphen_values = true)]
+        x: f32,
+        #[arg(long, allow_hyphen_values = true)]
+        y: f32,
+        #[arg(long, allow_hyphen_values = true)]
+        z: f32,
+        #[arg(long, allow_hyphen_values = true)]
+        heading: Option<f32>,
+        #[arg(long)]
+        world: Option<WorldId>,
+        #[arg(long, conflicts_with = "world")]
+        by_id: bool,
+    },
+    /// Restore a soft-deleted character within purge_days (CHA-004).
+    Restore {
+        /// Character name (in --world) or numeric ID with --by-id.
+        character: String,
+        #[arg(long)]
+        slot: Option<u8>,
+        #[arg(long)]
+        world: Option<WorldId>,
+        #[arg(long, conflicts_with = "world")]
+        by_id: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+struct CheckContentArgs {
+    /// Override the configured path. Signed output mode expects a directory; cache mode also accepts a `.release` file.
+    #[arg(long)]
+    path: Option<PathBuf>,
+    /// Expected realm ID in cache mode (overrides `[content].realm`).
+    #[arg(long)]
+    realm: Option<String>,
+    /// Release channel name in cache mode (overrides `[content].channel`).
+    #[arg(long)]
+    channel: Option<String>,
+    /// Optional `.csrealm` file for signature verification (overrides `[content].realm_file`).
+    #[arg(long)]
+    realm_file: Option<PathBuf>,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    if let Command::Run { ready_file } = &cli.command {
+        let ready_file = ready_file.clone();
+        return run(&cli, ready_file.as_deref());
+    }
+    match execute(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("{PROGRAM_NAME}: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `cs-server run`. Exit status (SRV-003): 0 after a clean shutdown (every save confirmed,
+/// storage drained); 2 when the shutdown saves timed out (`[server] shutdown_save_timeout`;
+/// the log names the characters not confirmed saved); 3 when a third signal forced an
+/// immediate exit; 1 for any other failure.
+fn run(cli: &Cli, ready_file: Option<&Path>) -> ExitCode {
+    let fail = |message: &str| {
+        eprintln!("{PROGRAM_NAME}: {message}");
+        ExitCode::FAILURE
+    };
+    let Some(config_path) = cli.config.as_deref() else {
+        return fail("run requires --config <file> (SRV-001)");
+    };
+    let overrides: Vec<&std::ffi::OsStr> = cli.overrides.iter().map(OsString::as_os_str).collect();
+    let mut cfg = match ServerConfig::load(Some(config_path), &overrides) {
+        Ok(cfg) => cfg,
+        Err(err) => return fail(&err.to_string()),
+    };
+    if let Some(db) = cli.db.clone() {
+        cfg.set_storage_path(db);
+    }
+    let _log_guard = match cs_platform::log::init(cfg.log.to_platform()) {
+        Ok(guard) => guard,
+        Err(err) => return fail(&err.to_string()),
+    };
+    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(runtime) => runtime,
+        Err(err) => return fail(&format!("failed to build tokio runtime: {err}")),
+    };
+    let result = runtime.block_on(async {
+        let server = Server::start(cfg).await?;
+        server.run_until_signal(ready_file).await
+    });
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            let code = err.exit_code();
+            eprintln!("{PROGRAM_NAME}: {err}");
+            if matches!(err, ServerError::Forced) {
+                // Do not wait for tasks or blocking threads still saving.
+                runtime.shutdown_background();
+            }
+            ExitCode::from(code)
+        }
+    }
+}
+
+fn execute(cli: Cli) -> Result<(), String> {
+    match cli.command {
+        Command::Config { action } => {
+            let mut stdout = io::stdout().lock();
+            match action {
+                ConfigAction::Schema => config::handle_config_command("schema", None, &[], &mut stdout)
+                    .map_err(|err| err.to_string()),
+                ConfigAction::Dump => {
+                    config::handle_config_command("dump", cli.config.as_deref(), &cli.overrides, &mut stdout)
+                        .map_err(|err| err.to_string())
+                }
+            }
+        }
+        // Handled by `run` in `main`, for its exit status.
+        Command::Run { .. } => Err("internal error: run is handled separately".to_owned()),
+        Command::Migrate => {
+            let cfg = load_optional_config(cli.config.as_deref(), &cli.overrides)?;
+            let _log_guard = init_admin_logging(cfg.as_ref())?;
+            let db_path = resolve_db_path(cli.db.as_deref(), cfg.as_ref())?;
+            let mut stdout = io::stdout().lock();
+            admin::migrate(&db_path, cfg.as_ref(), &mut stdout).map_err(|err| err.to_string())?;
+            Ok(())
+        }
+        Command::Backup { file } => {
+            let cfg = load_optional_config(cli.config.as_deref(), &cli.overrides)?;
+            let db_path = resolve_db_path(cli.db.as_deref(), cfg.as_ref())?;
+            let timeout = cfg.map_or(DEFAULT_BUSY_TIMEOUT, |cfg| cfg.storage.busy_timeout);
+            SqliteStorage::backup(&db_path, &file, timeout).map_err(|err| {
+                format!(
+                    "could not back up {} to {}: {err}",
+                    db_path.display(),
+                    file.display()
+                )
+            })?;
+            println!("backed up {} to {}", db_path.display(), file.display());
+            Ok(())
+        }
+        Command::CheckContent(args) => {
+            let overrides: Vec<_> = cli.overrides.iter().map(OsString::as_os_str).collect();
+            let cfg = cli
+                .config
+                .as_deref()
+                .map(|path| ServerConfig::load_for_content_check(path, &overrides))
+                .transpose()
+                .map_err(|err| err.to_string())?;
+            let _log_guard = init_admin_logging(cfg.as_ref())?;
+            let content_cfg = resolve_content_config(args, cfg.as_ref())?;
+            let mut stdout = io::stdout().lock();
+            if let Some(cfg) = cfg {
+                admin::run_check_content_with_war(&content_cfg, &cfg.war, &mut stdout)
+            } else {
+                admin::run_check_content(&content_cfg, &mut stdout)
+            }
+            .map_err(|err| err.to_string())?;
+            Ok(())
+        }
+        Command::Reload => run_live(&cli, "reload", &Request::Reload {}),
+        Command::ReloadNotices => run_live(&cli, "reload-notices", &Request::ReloadNotices {}),
+        Command::Notice { ref text } => run_live(&cli, "notice", &Request::Notice { text: text.clone() }),
+        Command::War { world, ref action } => {
+            let request = match *action {
+                WarAction::Open { war, minutes } => Request::WarOpen { war, minutes, world },
+                WarAction::Close { war } => Request::WarClose { war, world },
+                WarAction::List => Request::WarList { world },
+            };
+            run_live(&cli, "war", &request)
+        }
+        Command::Status { json } => {
+            let cfg = load_optional_config(cli.config.as_deref(), &cli.overrides)?;
+            let target = LiveTarget::resolve(cfg.as_ref(), cli.db.as_deref(), cli.socket.as_deref())
+                .ok_or_else(|| missing_live_target("status"))?;
+            let response = target.send(&Request::Status {})?;
+            let mut stdout = io::stdout().lock();
+            if json {
+                let report = response
+                    .status
+                    .ok_or_else(|| "the server answered without a status report".to_owned())?;
+                let text = serde_json::to_string_pretty(&report).map_err(|err| err.to_string())?;
+                writeln!(stdout, "{text}").map_err(|err| err.to_string())
+            } else {
+                stdout
+                    .write_all(response.output.as_bytes())
+                    .map_err(|err| err.to_string())
+            }
+        }
+        Command::Account { action } => {
+            let cfg = load_optional_config(cli.config.as_deref(), &cli.overrides)?;
+            let _log_guard = init_admin_logging(cfg.as_ref())?;
+            let command = if matches!(action, AccountAction::List) {
+                AdminCommand::ReadOnly
+            } else {
+                AdminCommand::AccountWrite
+            };
+            let ctx =
+                match open_admin_context(cfg.as_ref(), cli.db.as_deref(), cli.socket.as_deref(), command)? {
+                    Opened::Offline(ctx) => ctx,
+                    Opened::Live(target) => {
+                        let mut stdin = io::stdin().lock();
+                        let request = account_request(action, &mut stdin)?;
+                        return target.run(&request);
+                    }
+                };
+            let mut stdout = io::stdout().lock();
+            let mut stdin = io::stdin().lock();
+            match action {
+                AccountAction::Create { name, password_file } => {
+                    admin::account::create(&ctx, &name, password_file.as_deref(), &mut stdin, &mut stdout)
+                        .map_err(|err| err.to_string())?;
+                }
+                AccountAction::List => {
+                    admin::account::list(&ctx, &mut stdout).map_err(|err| err.to_string())?;
+                }
+                AccountAction::SetPassword { name, password_file } => {
+                    admin::account::set_password(
+                        &ctx,
+                        &name,
+                        password_file.as_deref(),
+                        &mut stdin,
+                        &mut stdout,
+                    )
+                    .map_err(|err| err.to_string())?;
+                }
+                AccountAction::Ban { name, until, reason } => {
+                    admin::account::ban(&ctx, &name, until.as_deref(), reason.as_deref(), &mut stdout)
+                        .map_err(|err| err.to_string())?;
+                    // Offline: no session exists to disconnect (ACC-006 holds at the next login).
+                }
+                AccountAction::Unban { name } => {
+                    admin::account::unban(&ctx, &name, &mut stdout).map_err(|err| err.to_string())?;
+                }
+                AccountAction::SetGm { name, level } => {
+                    admin::account::set_gm(&ctx, &name, level, &mut stdout).map_err(|err| err.to_string())?;
+                }
+            }
+            Ok(())
+        }
+        Command::Mall { action } => {
+            let cfg = load_optional_config(cli.config.as_deref(), &cli.overrides)?;
+            let _log_guard = init_admin_logging(cfg.as_ref())?;
+            let request = action.request();
+            match open_admin_context(
+                cfg.as_ref(),
+                cli.db.as_deref(),
+                cli.socket.as_deref(),
+                AdminCommand::AccountWrite,
+            )? {
+                Opened::Live(target) => target.run(&request),
+                Opened::Offline(ctx) => {
+                    let Request::Mall {
+                        account,
+                        adjustment,
+                        reason,
+                    } = request
+                    else {
+                        return Err("invalid mall command".to_owned());
+                    };
+                    let output =
+                        cs_server::mall::admin::stopped(&ctx, cfg.as_ref(), &account, adjustment, reason)
+                            .map_err(|error| error.to_string())?;
+                    write!(io::stdout().lock(), "{output}").map_err(|error| error.to_string())
+                }
+            }
+        }
+        Command::Clan { world, action } => run_social_admin(
+            &cli.config,
+            &cli.overrides,
+            &cli.db,
+            &cli.socket,
+            world,
+            Some(action),
+        ),
+        Command::Mail {
+            world,
+            action: MailAction::Purge,
+        } => run_social_admin(&cli.config, &cli.overrides, &cli.db, &cli.socket, world, None),
+        Command::Character { action } => {
+            let cfg = load_optional_config(cli.config.as_deref(), &cli.overrides)?;
+            let _log_guard = init_admin_logging(cfg.as_ref())?;
+            let command = match action {
+                CharacterAction::List { .. } => AdminCommand::ReadOnly,
+                CharacterAction::Rename { .. } => AdminCommand::Rename,
+                CharacterAction::Move { zone, .. } => AdminCommand::Move(zone),
+                CharacterAction::Restore { .. } => AdminCommand::Restore,
+            };
+            let ctx =
+                match open_admin_context(cfg.as_ref(), cli.db.as_deref(), cli.socket.as_deref(), command)? {
+                    Opened::Offline(ctx) => ctx,
+                    Opened::Live(target) => return target.run(&character_request(action)?),
+                };
+            let mut stdout = io::stdout().lock();
+            match action {
+                CharacterAction::List {
+                    world,
+                    all_worlds,
+                    account,
+                    include_deleted,
+                } => {
+                    let opts = ListCharactersOptions {
+                        world,
+                        all_worlds,
+                        account_name: account.as_deref(),
+                        include_deleted,
+                    };
+                    admin::character::list(&ctx, &opts, &mut stdout).map_err(|err| err.to_string())?;
+                }
+                CharacterAction::Rename {
+                    character,
+                    new_name,
+                    world,
+                    by_id,
+                } => {
+                    admin::character::rename(&ctx, &character, &new_name, world, by_id, &mut stdout)
+                        .map_err(|err| err.to_string())?;
+                }
+                CharacterAction::Move {
+                    character,
+                    zone,
+                    x,
+                    y,
+                    z,
+                    heading,
+                    world,
+                    by_id,
+                } => {
+                    admin::character::move_character(
+                        &ctx,
+                        &character,
+                        zone,
+                        [x, y, z],
+                        heading,
+                        world,
+                        by_id,
+                        &mut stdout,
+                    )
+                    .map_err(|err| err.to_string())?;
+                }
+                CharacterAction::Restore {
+                    character,
+                    slot,
+                    world,
+                    by_id,
+                } => {
+                    admin::character::restore(&ctx, &character, slot, world, by_id, &mut stdout)
+                        .map_err(|err| err.to_string())?;
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn run_social_admin(
+    config: &Option<PathBuf>,
+    overrides: &[OsString],
+    db: &Option<PathBuf>,
+    socket: &Option<PathBuf>,
+    world: Option<u16>,
+    action: Option<admin::social::ClanCommand>,
+) -> Result<(), String> {
+    let cfg = load_optional_config(config.as_deref(), overrides)?;
+    let _log_guard = init_admin_logging(cfg.as_ref())?;
+    let world = world.unwrap_or_else(|| cfg.as_ref().map_or(1, ServerConfig::default_world_id));
+    let request = action.map_or(Request::MailPurge { world }, |action| Request::Clan {
+        action,
+        world,
+    });
+    let command = request.describe();
+    let result = (|| {
+        let ctx = match open_admin_context(
+            cfg.as_ref(),
+            db.as_deref(),
+            socket.as_deref(),
+            AdminCommand::AccountWrite,
+        )? {
+            Opened::Offline(ctx) => ctx,
+            Opened::Live(target) => return target.run(&request),
+        };
+        let output = match request {
+            Request::Clan { action, .. } => {
+                admin::social::stopped_clan(&ctx, cfg.as_ref(), world, &action).map(|lines| lines.join("\n"))
+            }
+            _ => admin::social::stopped_mail_purge(&ctx, cfg.as_ref(), world)
+                .map(|count| format!("processed {count} expired letters")),
+        }
+        .map_err(|error| error.to_string())?;
+        writeln!(io::stdout().lock(), "{output}").map_err(|error| error.to_string())
+    })();
+    tracing::info!(actor = "local operator", %command, ok = result.is_ok(), error = ?result.as_ref().err(), "social admin command");
+    result
+}
+
+fn load_optional_config(
+    config_path: Option<&std::path::Path>,
+    overrides: &[OsString],
+) -> Result<Option<ServerConfig>, String> {
+    let Some(path) = config_path else {
+        return Ok(None);
+    };
+    let override_refs: Vec<&std::ffi::OsStr> = overrides.iter().map(OsString::as_os_str).collect();
+    ServerConfig::load(Some(path), &override_refs)
+        .map(Some)
+        .map_err(|err| err.to_string())
+}
+
+fn init_admin_logging(cfg: Option<&ServerConfig>) -> Result<cs_platform::log::LogGuard, String> {
+    let settings = cfg.map_or_else(LogSettings::default, |c| c.log.to_platform());
+    cs_platform::log::init(settings).map_err(|err| err.to_string())
+}
+
+fn resolve_db_path(db_flag: Option<&std::path::Path>, cfg: Option<&ServerConfig>) -> Result<PathBuf, String> {
+    if let Some(path) = db_flag {
+        return Ok(path.to_path_buf());
+    }
+    if let Some(cfg) = cfg {
+        return Ok(cfg.storage.path.clone());
+    }
+    Err("expected --config <file> or --db <path>".to_owned())
+}
+
+/// Where an admin command runs: on the database, or on the running server that locks it.
+enum Opened {
+    Offline(Box<AdminContext>),
+    Live(LiveTarget),
+}
+
+fn open_admin_context(
+    cfg: Option<&ServerConfig>,
+    db_flag: Option<&Path>,
+    socket_flag: Option<&Path>,
+    command: AdminCommand,
+) -> Result<Opened, String> {
+    let path = resolve_db_path(db_flag, cfg)?;
+    match AdminContext::open(&path, cfg, command) {
+        Ok(ctx) => Ok(Opened::Offline(Box::new(ctx))),
+        // SRV-002, SRV-031: a running server holds the run lock; send it the command.
+        Err(err) if err.is_locked() => LiveTarget::resolve(cfg, db_flag, socket_flag)
+            .map(Opened::Live)
+            .ok_or_else(|| {
+                format!(
+                    "{err}, and its status socket is disabled; pass --socket <path> to send the command to the running server"
+                )
+            }),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+fn missing_live_target(command: &str) -> String {
+    format!(
+        "{command} needs --config <file>, --db <path> or --socket <path> to find the running server's status socket (or the configured [server] status_socket is disabled)"
+    )
+}
+
+fn run_live(cli: &Cli, command: &str, request: &Request) -> Result<(), String> {
+    let cfg = load_optional_config(cli.config.as_deref(), &cli.overrides)?;
+    let target = LiveTarget::resolve(cfg.as_ref(), cli.db.as_deref(), cli.socket.as_deref())
+        .ok_or_else(|| missing_live_target(command))?;
+    target.run(request)
+}
+
+/// A running server's status socket.
+struct LiveTarget {
+    path: PathBuf,
+    timeout: Duration,
+    command_timeout: Duration,
+}
+
+impl LiveTarget {
+    /// `--socket` wins; otherwise the configured socket. A default socket lives next to the
+    /// database, so `--db` alone (or `--db` with a configuration that keeps the default) finds
+    /// the socket of the server running on that database.
+    fn resolve(
+        cfg: Option<&ServerConfig>,
+        db_flag: Option<&Path>,
+        socket_flag: Option<&Path>,
+    ) -> Option<Self> {
+        let path = match (socket_flag, cfg, db_flag) {
+            (Some(socket), _, _) => socket.to_path_buf(),
+            (None, Some(cfg), Some(db)) if cfg.server.status_socket_follows_storage => {
+                default_status_socket(db)
+            }
+            (None, Some(cfg), _) => cfg.server.status_socket.clone()?,
+            (None, None, Some(db)) => default_status_socket(db),
+            (None, None, None) => return None,
+        };
+        Some(Self {
+            path,
+            timeout: cfg.map_or(DEFAULT_SOCKET_TIMEOUT, |cfg| cfg.server.status_socket_timeout),
+            command_timeout: cfg.map_or(DEFAULT_COMMAND_TIMEOUT, |cfg| cfg.server.status_command_timeout),
+        })
+    }
+
+    fn send(&self, request: &Request) -> Result<cs_server::ops::protocol::Response, String> {
+        let response = client::send(&self.path, request, self.timeout, self.command_timeout)
+            .map_err(|err| err.to_string())?;
+        if response.ok {
+            Ok(response)
+        } else {
+            Err(response
+                .error
+                .unwrap_or_else(|| "the server refused the command".to_owned()))
+        }
+    }
+
+    /// Sends an admin command and prints what it printed on the server.
+    fn run(&self, request: &Request) -> Result<(), String> {
+        let response = self.send(request)?;
+        io::stdout()
+            .lock()
+            .write_all(response.output.as_bytes())
+            .map_err(|err| err.to_string())
+    }
+}
+
+fn account_request(action: AccountAction, stdin: &mut impl io::BufRead) -> Result<Request, String> {
+    let password = |file: Option<PathBuf>, stdin: &mut _| {
+        admin::read_password(file.as_deref(), stdin)
+            .map(Password::new)
+            .map_err(|err| err.to_string())
+    };
+    Ok(match action {
+        AccountAction::Create { name, password_file } => Request::AccountCreate {
+            password: password(password_file, stdin)?,
+            name,
+        },
+        AccountAction::SetPassword { name, password_file } => Request::AccountSetPassword {
+            password: password(password_file, stdin)?,
+            name,
+        },
+        AccountAction::Ban { name, until, reason } => Request::AccountBan { name, until, reason },
+        AccountAction::Unban { name } => Request::AccountUnban { name },
+        AccountAction::SetGm { name, level } => Request::AccountSetGm { name, level },
+        AccountAction::List => return Err("account list reads the database directly".to_owned()),
+    })
+}
+
+fn character_request(action: CharacterAction) -> Result<Request, String> {
+    Ok(match action {
+        CharacterAction::Rename {
+            character,
+            new_name,
+            world,
+            by_id,
+        } => Request::CharacterRename {
+            character,
+            new_name,
+            world,
+            by_id,
+        },
+        CharacterAction::Move {
+            character,
+            zone,
+            x,
+            y,
+            z,
+            heading,
+            world,
+            by_id,
+        } => Request::CharacterMove {
+            character,
+            zone,
+            position: [x, y, z],
+            heading,
+            world,
+            by_id,
+        },
+        CharacterAction::Restore {
+            character,
+            slot,
+            world,
+            by_id,
+        } => Request::CharacterRestore {
+            character,
+            slot,
+            world,
+            by_id,
+        },
+        CharacterAction::List { .. } => {
+            return Err("character list reads the database directly".to_owned());
+        }
+    })
+}
+
+fn resolve_content_config(
+    args: CheckContentArgs,
+    cfg: Option<&ServerConfig>,
+) -> Result<ContentConfig, String> {
+    let mut content = match cfg {
+        Some(cfg) => cfg.content.clone(),
+        None => {
+            let path = args
+                .path
+                .clone()
+                .ok_or_else(|| "check-content requires --config <file> or --path <release>".to_owned())?;
+            let realm: RealmId = args
+                .realm
+                .as_deref()
+                .unwrap_or("local")
+                .parse()
+                .map_err(|err| format!("invalid --realm: {err}"))?;
+            let channel: Channel = args
+                .channel
+                .as_deref()
+                .unwrap_or("live")
+                .parse()
+                .map_err(|err| format!("invalid --channel: {err}"))?;
+            ContentConfig {
+                path,
+                release_dir: None,
+                realm,
+                channel,
+                realm_file: args.realm_file.clone(),
+                limits: ContentLimits::default(),
+                script: cs_script::ScriptConfig::default(),
+            }
+        }
+    };
+    if let Some(path) = args.path {
+        if content.release_dir.is_some() {
+            content.release_dir = Some(path);
+        } else {
+            content.path = path;
+        }
+    }
+    if let Some(realm) = args.realm {
+        content.realm = realm.parse().map_err(|err| format!("invalid --realm: {err}"))?;
+    }
+    if let Some(channel) = args.channel {
+        content.channel = channel
+            .parse()
+            .map_err(|err| format!("invalid --channel: {err}"))?;
+    }
+    if let Some(realm_file) = args.realm_file {
+        content.realm_file = Some(realm_file);
+    }
+    Ok(content)
+}

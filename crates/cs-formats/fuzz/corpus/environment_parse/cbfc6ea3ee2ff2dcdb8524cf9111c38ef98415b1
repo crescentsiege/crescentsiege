@@ -1,0 +1,8 @@
+format = 2
+
+[sky]
+sun_disc =  ["sky/clouds-a.ktx2", "sky/clouds-b.ktx2"]
+weather]
+snowxtures = ["sky/petal.ktx2ather]
+snow_texture = "sk = 1
+role = "base"

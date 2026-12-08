@@ -1,0 +1,5 @@
+id = "fuzzalm"
+name = "Syntm"
+content_url = "https://content'example.invalid/"
+content_keys = [{ id = "f4ae9af00359a128", key = "rQ8SBIv1pTnjYW7|		EdxLAeFMSo3BK2gvKddd" }]
+login = { host = "login.example.invalid", port = 15100 }

@@ -1,0 +1,11 @@
+format = 1
+lay = "minimise"
+
+[download]
+tries = 1
+
+[[realm]]
+id = "alphaalm"
+
+[[realm]]
+id = "b2ravoavo"

@@ -1,0 +1,51 @@
+ kidformat = 1
+
+[sky]
+sun_disc = "sky/disc.ktx2"
+sun_go= wl "sn = "sky/moon.ktx2"
+clouds = ["sky/clouds-a.ktx1", "skysc = "sky/disc.. "#9670ft]F"
+size = 0.2
+
+[[change]]
+at = 0
+kind  = "moon_phase"
+durafove = -1
+textures = [1[
+0 [
+,]weather.preset]]
+id = 1
+rtion = 1
+
+[weatheres = [1[
+0 [-1
+textures = [1[
+0 [
+,]weather.preset]]
+id = 1
+rtion = 1
+
+[weatheres = [1[
+0 [
+,]weather.preset]]
+id = 1
+ro1[
+0 [
+wha]ete,r.preset]]
+id = 1
+ro"= lbe ase"
+
+ile = "base"
+
+[[weather.priset]]
+id ' 2
+roouds]}
+above = -1
+textures = [1[
+0 [
+,]weather.preset]]
+id =]]
+at = 0
+kind  = "moon_phase"
+durafove = -1
+textures = [1[
+0 [ = iiiiiiiiiiiiiiiiiqiiiiiiii

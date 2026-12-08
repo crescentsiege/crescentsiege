@@ -1,0 +1,5 @@
+id = "fuzz-realm"
+name = "SynthetVc Fuzz Realm"
+content_url = "https://content.extps://?ontent.example.98:888888888888888880877776﻿888888888:88amplDD8888888888888*888888888﻿88888@888:88888888(88888888invalid/"
+content_keys = [{ id = "f2ae9af00359a128", key = "rQ8SBLAeFMSo3BK2gvKvPs/TzgY=" }]
+login = { host = "login.example.invalid", port = 15100 }

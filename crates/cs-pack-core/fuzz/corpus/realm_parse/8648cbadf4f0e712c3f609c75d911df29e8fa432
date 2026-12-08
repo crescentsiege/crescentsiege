@@ -1,0 +1,5 @@
+id = "fealm"
+name = "Syntlm"
+content_url = "hT/"
+content_keys = [{ id = "f2ae9af00359a128", key = "rQ8SB@Iv1pTnjYW7SqEdx" }]
+login = { host = "logind", port = 15 }

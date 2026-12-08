@@ -1,0 +1,7 @@
+id = "fuz"
+name = ""
+build_keys = []
+login = { host = "login.exa}ple.invalid", port = 2317  }
+tls_pink = [
+    "/////////",
+]

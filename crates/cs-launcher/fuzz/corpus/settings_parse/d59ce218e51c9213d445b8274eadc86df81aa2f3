@@ -1,0 +1,20 @@
+format = 1
+langetry_s = 1
+
+[[realm]]
+id = "alpah"
+label = "srealm"
+
+[[realm]]
+ilangetry_s = 1
+
+[[realm]]
+id = "alpha"
+label = "srealm"
+
+[[realm]]
+id = "bravo"
+label = "My Bra"
+
+[[realm]]
+id = "matbravo"

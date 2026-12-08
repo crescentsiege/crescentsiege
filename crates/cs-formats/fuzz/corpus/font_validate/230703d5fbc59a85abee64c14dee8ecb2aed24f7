@@ -1,0 +1,6 @@
+[roles.ui]
+regularack = ["cjk"\
+shado, 1] }
+
+[roles.cjk]
+regular =fallback = [otf"

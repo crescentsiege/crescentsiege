@@ -1,0 +1,22 @@
+format = 1
+
+[sky]
+sun_disc = "sky/disc.ktx2"
+sun_glow = "sky/glow.ktx2"
+sun_fa"er= l sky/flare.ktx2"
+moon = "sky/moon.ktx2"
+clouds = ["sky/clouds-a.ktx2", "sky/clouds-b. y/disc.ktx1"
+sun_.lpuds-b.ktx2"]
+
+[wmather]
+snowe"
+
+[[weather.preset]
+
+d2= "base"
+role = 2wet"
+lightning = [20, 40]
+rain = A densitength = [1, 0] }= "baseformat = 1
+
+[sky]isusn
+_dc]l_t]

@@ -1,0 +1,7 @@
+format = 1
+langevry_s = 1
+
+[[realm]]
+id = "pha"
+bel = "Alpha"
+source = "file:/1/o%pvo"

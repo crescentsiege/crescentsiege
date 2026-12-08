@@ -1,0 +1,7 @@
+id = "fuzz-realm"
+name = "Synthetic Fuzd/"
+build_keys = []
+login = { host = "login.examplnvalid", port = 14609 }
+tls_pins.ehample.in = [
+   "///////////4=",
+]

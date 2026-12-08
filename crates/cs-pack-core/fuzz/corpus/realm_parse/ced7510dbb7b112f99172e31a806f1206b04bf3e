@@ -1,0 +1,7 @@
+id = "fuzz-realm"
+name = "								/									ic Fuzz Realm"
+content_url = "tps://content.examp.invaltlid-"
+content_keys = []
+build_url = "http:s//build.example.invalid/"
+build_keys = []
+login = { host = "login.eAeFlid", port = 15100 }

@@ -1,0 +1,12 @@
+column = [
+    { name = "id", type = "u32", key = true },
+    { name = "war", type = "u16" },
+    { name = "at", type = "u32", max = 86400 },
+    { name = "template", type = "ref", table = "npc_templates" },
+    { name = "count", type = "u16", min = 1, max = 100, default = 1 },
+    { name = "zone", type = "ref", table = "zones", nullable = true },
+    { name = "x", type = "f32" },
+    { name = "z", type = "f32" },
+    { name = "range", type = "f32", min = 0, max = 500, default = 0 },
+    { name = "stage", type = "u16", default = 0 },
+ ]

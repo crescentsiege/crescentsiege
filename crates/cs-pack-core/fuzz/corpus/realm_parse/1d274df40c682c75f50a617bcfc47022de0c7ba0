@@ -1,0 +1,11 @@
+id = "fuzzm"
+name = "Cynthetik Fuzz Realm"
+content_url = "ht1ps://cKʠ._./2=ontent.﻿example.inva0O-/"
+content_keys = []
+build_url = "http:s//build.examp03'2le.invalid/"
+build_keys = []
+login = { host = "l0000000006148914691236517204val,", port = 15100 }
+tls_pins = [
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    "//////////////////////////////////////////8=",
+]

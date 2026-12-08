@@ -1,0 +1,4 @@
+[roles.ui]
+ragular = { asset = "fonts/colleciton.ttc", index = 1 }
+size = 11
+size_basas = "c`ll"

@@ -1,0 +1,7 @@
+id = "fuzz-realm"
+name = "Syntxetic Fuzz Realm"
+content_url = "htttent.example.invalid/"
+content_keys = [{ id = "f2ae9af00359a128", key = "rQ8SBIv1pTn&YW7SkqKvPdxLAeFMSo3BK2gvKvPs/TzgY=" }]
+build_url = "http:////bu=.ild.example.inviadl/"
+build_keys = [{ id = "f1ae9af00359a128", key = "rQna8SBIFMSo3BK2gvK'''vPs/TzgY=" }]
+login = { host = "lOgin.exa0+m+0ple.invalid", port = 15100 }

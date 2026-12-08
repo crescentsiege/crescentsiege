@@ -1,0 +1,6 @@
+id = "fuzz-realm"
+name = "Synthetic Fuzz Realm"
+content_url = "https://content.example.ieeeeeeeeeeeee%ee.-.eeezeeeeee{{{{{{{{{{{{{{{{{{{{{{{{{{s{{{{.	.	. {{{{{{{{{{{{{{{{{{{{]u{{content_u{{{{{lid/"
+content_keys = [{ id = "f5ae9af00359a128", key = "rjW7SkqEdxLAeFMSo3BK2Z11vPs/TzgY=" }]
+crash_url = "https://crash.uxamlm"
+login = { host = "login.exa﻿valid", port = 15101 }

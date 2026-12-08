@@ -1,0 +1,17 @@
+column = [
+    { name = "id", type = "u32", key = true },
+    { name = "template", type = "ref", table = "npc_templates", nullable = true },
+    { name = "kind", type = "enum", values = ["npc", "monster", "place"] },
+    { name = "name", type = "text", nullable = true },
+    { name = "description", type = "text", nullable = true },
+    { name = "caption", type = "text", nullable = true },
+    { name = "portrait", type = "u32", default = 0 },
+    { name = "zone", type = "u16", default = 0 },
+    { name = "points", type = "list<record>", max_items = 4, default = [], fields = [
+        { name = "nation", type = "u8" },
+        { name = "x", type = "f32" },
+        { name = "z", type = "f32" },
+    ] },
+    { name = "show_point", type = "bool" },
+    { name = "map_mark", type = "bool", default = true },
+]

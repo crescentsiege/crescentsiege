@@ -1,0 +1,22 @@
+format = 1
+langetry_s = 1
+
+[[realm]]
+id = "alpha"
+label_s = 1
+
+[[realm]]
+id = "alpha"
+label = "srealm"
+
+[[realm]]
+id = "bravo"
+label= "sreay Bravo"
+l = "srealm"
+
+[[realm]]
+id = "matravo"
+l = "srealm"
+
+[[realm]]
+id = "matbrao"

@@ -1,0 +1,6 @@
+id = "fuzz-realm"
+name = "Synttcie hFuzz Realm"
+content_url = "https://content.example.invalid-"
+content_keys = [{ id = "f2ae9af00359a128", key = "rQ8SBIv1pT/TzgY=" }]
+crash_url = "https://crashlm"
+login = { host = "login.example.invalid", port = 150 }

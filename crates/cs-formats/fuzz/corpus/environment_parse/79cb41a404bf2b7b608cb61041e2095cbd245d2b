@@ -1,0 +1,29 @@
+format = 1
+
+[sky]
+es = ["skjtx2 = [0, 1], fall = [1, 2], drift = [0, 0], drift_random = [1, 0], lengt= "#967012FF"
+size = .02
+at = 0
+kind = "moon_phase"
+duration = 0
+
+[weather]
+sno[0,1,]  fall = [1, 2], drift = [0, 0], drift_random = [1, 0], length = [1,  { density = [0, 1], fall = [1, 2], drift = [0, 0], drift_random = [1, 0], lengt= "#972F016F"
+size = 0.2
+
+[[change]]
+at = 0
+kind = "moon_phase"
+duration = 0
+
+[weather]
+sno[0,1,]  fall = [1, 2], drift =om = [1, 0], lengt= "#972F016F"
+size = 0.2
+
+[[change]]
+at = 0
+kind = "moon_phase"
+duration = 0
+
+[weather]
+sno[0,1,]  fall = [1, 2], drift = [0, 0], drift_random = [1, 0], length = [1, 0] }

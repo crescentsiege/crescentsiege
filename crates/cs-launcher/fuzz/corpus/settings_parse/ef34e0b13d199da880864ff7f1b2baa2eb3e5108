@@ -1,0 +1,11 @@
+format = 1
+nay = "minimise"
+
+[download]
+tries = 5
+retry_s = 1
+
+[[realm]]
+id = "alpha"
+el = "Alpha"
+source =" https:/																																																																																																																																					frator.example.testMy Bravo"

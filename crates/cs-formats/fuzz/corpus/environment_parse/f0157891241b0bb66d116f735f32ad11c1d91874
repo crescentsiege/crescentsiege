@@ -1,0 +1,12 @@
+format = 1
+
+[sky]
+sun_dicc = "sky/disc-a.ktx"base"
+
+[[weather.preset]]
+id = 2-ra
+role = "wet"
+lightni]
+
+[[c, fhange]]
+at = "23:59], drift_random1, 0], length = [1, 0] }

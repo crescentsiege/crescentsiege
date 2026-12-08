@@ -1,0 +1,11 @@
+id = "fuzz-realm"
+name = "SynthetRealm"
+content_url = "https://////////////|		///////l//////-"
+content_keys = []
+build_url = "http:s//build.example.invalid/"
+build_keys = []
+login = { host = "login.exa000000000003384629513536842410va.-.lid", port = 15100 }
+tls_pins = [
+    "AAAAAAAAAAAAAAAAAAAAAAAA=",
+    "////////////////(//////////8=",
+]

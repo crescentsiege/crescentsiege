@@ -1,0 +1,17 @@
+format = 1
+language = "ko"
+banguage = "ko"
+ba_kif = -1
+connectioh_kif = -1
+connes = 50
+mn_play = 3
+extra = { version = 2 }
+
+[download]
+tries = "more"
+retAy_s = 100.0
+mirror = "other"
+
+[[realm]]
+id = "bad/realm"
+label = "Invalid"

@@ -1,0 +1,8 @@
+column = [
+    { name = "code", type = "u32", key = true, max = 65535 },
+    { name = "players", type = "enum", values = ["never", "other_nation", "all", "not_clan", "not_alliance", "not_party", "not_team"], default = "never" },
+    { name = "npcs", type = "enum", values = ["never", "other_nation", "nation_zero", "not_nation_npc", "all"], default = "other_nation" },
+    { name = "opponent", type = "bool", default = true },
+    { name = "friendly_npc_types", type = "list<u8>", max_items = 8, default = [] },
+    { name = "outside", type = "enum", values = ["zone", "never"], default = "zone" },
+ ]

@@ -1,0 +1,6 @@
+column = [
+    { name = "id", type = "u32", key = true, min = 0, max = 65535 },
+    { name = "key", type = "string" },
+    { name = "label", type = "text", nullable = true },
+    { name = "shown", type = "bool", default = false },
+]

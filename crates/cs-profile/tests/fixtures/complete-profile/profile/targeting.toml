@@ -1,0 +1,4 @@
+nearest_npc_exclude = [2]
+miss_clears = ["target_nearest_enemy"]
+radius_share = 0.6
+default_attack_interval = 1.25

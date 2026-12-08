@@ -1,0 +1,8 @@
+id = "fuzz-realm"
+name = ""
+content_url = "https://co.invalid/"
+build_keys = []
+login = { host = "login.example.invalid", port = 15100 }
+tls_pins = [
+    "AAAAAA8=",
+]

@@ -1,0 +1,173 @@
+[[row]]
+id = 200
+name = "test.wave_b_200"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+
+[[row]]
+id = 201
+name = "test.wave_b_201"
+aim = "target"
+affects = "dead_friends"
+range_mode = "unlimited"
+
+
+[[row]]
+id = 202
+name = "test.wave_b_202"
+aim = "self"
+affects = "self"
+range_mode = "unlimited"
+
+
+[[row]]
+id = 203
+name = "test.wave_b_203"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+
+[[row]]
+id = 204
+name = "test.wave_b_204"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+flight_speed = 2.0
+
+[[row]]
+id = 205
+name = "test.wave_b_205"
+aim = "self"
+affects = "self"
+range_mode = "unlimited"
+
+
+[[row]]
+id = 206
+name = "test.wave_b_206"
+aim = "self"
+affects = "self"
+range_mode = "unlimited"
+
+
+[[row]]
+id = 207
+name = "test.wave_b_207"
+aim = "self"
+affects = "self"
+range_mode = "unlimited"
+
+
+[[row]]
+id = 208
+name = "test.wave_b_208"
+aim = "target"
+affects = "npcs"
+range_mode = "unlimited"
+
+
+[[row]]
+id = 209
+name = "test.wave_b_209"
+aim = "own_status"
+affects = "self"
+range_mode = "unlimited"
+
+
+[[row]]
+id = 210
+name = "test.wave_b_210"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+flags = ["extendable"]
+
+[[row]]
+id = 211
+name = "test.wave_b_211"
+aim = "self"
+affects = "self"
+range_mode = "unlimited"
+flags = ["extendable"]
+
+[[row]]
+id = 212
+name = "test.wave_b_212"
+aim = "self"
+affects = "self"
+range_mode = "unlimited"
+
+
+[[row]]
+id = 213
+name = "test.wave_b_213"
+aim = "self"
+affects = "self"
+range_mode = "unlimited"
+
+
+[[row]]
+id = 214
+name = "test.wave_b_214"
+aim = "self"
+affects = "self"
+range_mode = "unlimited"
+
+
+[[row]]
+id = 215
+name = "test.wave_b_215"
+aim = "self"
+affects = "self"
+range_mode = "unlimited"
+
+
+[[row]]
+id = 216
+name = "test.wave_b_216"
+aim = "self"
+affects = "self"
+range_mode = "unlimited"
+
+
+[[row]]
+id = 217
+name = "test.wave_b_217"
+aim = "self"
+affects = "self"
+range_mode = "unlimited"
+
+
+[[row]]
+id = 218
+name = "test.wave_b_218"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+
+
+[[row]]
+id = 219
+name = "test.wave_b_219"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"
+flight_speed = 2.0
+
+[[row]]
+id = 220
+name = "test.wave_b_220"
+aim = "around_self"
+affects = "everyone"
+range_mode = "unlimited"
+
+[[row]]
+id = 221
+name = "test.wave_b_221"
+aim = "target"
+affects = "everyone"
+range_mode = "unlimited"

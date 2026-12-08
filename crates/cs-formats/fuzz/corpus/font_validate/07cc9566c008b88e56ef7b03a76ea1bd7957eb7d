@@ -1,0 +1,4 @@
+shadow = {+ colour = 0x8010 offset# = [1, 1] }
+
+[roles.cjk]
+regular = "fonts/cjk.otf"

@@ -1,0 +1,8 @@
+angle_step = -0.5
+back = 1.25
+check = false
+directions = 8
+first_length = 1.1
+length = 1.6
+lift = 0.4
+push = 0.9

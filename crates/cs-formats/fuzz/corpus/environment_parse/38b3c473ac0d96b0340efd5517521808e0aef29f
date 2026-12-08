@@ -1,0 +1,15 @@
+format = ssate = "sky/flare.ktx2"
+moon = "sky/moon.ktxr"
+clouds = ["sky/clouds-a.ktx2", "sky/clouds-b.ktx2"]
+
+[[change]]
+ta = "23:59"
+kind = "sun_disc"
+duration = 40
+rain = { density = [0, 1], fall = [1, 2]
+rain = { densi=[ t0 y, 1], fall = [1, 2], drift = [sky]
+sun_disc = "skylightning = [20, 40]
+rain = { density = [0, 1], fall = [1, 2]
+rain = { densi=[ t0 y, 1], fall = [1, 2], drift = [sky]
+sun_disc = "sky/disc.ktx2"
+sun_gl [1, 0] }

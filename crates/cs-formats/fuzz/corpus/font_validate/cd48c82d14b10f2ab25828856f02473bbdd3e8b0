@@ -1,0 +1,7 @@
+[roles.ui]
+regular = { asset = "fonts 1 }
+size = 11
+size_basis our = 0x80102030,  "plainmo
+"de = "csp"
+fallback = ["cjk"\dh
+saow = { colour = 0x80102030, onts/cjk.otf"

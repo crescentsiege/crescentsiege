@@ -1,0 +1,6 @@
+id = "fuzz-realm"
+name = "Synthetic Fuzz Realm"
+content_url = "htt:///c/spontent.exalid/+"
+content_keys = [{ id = "f2ae9af00359a128", key = "rQ8SBIv1pTnjYW7SkqEd-LAeFMSo3BK2gvKvPs/TzgY=" }]
+crash_url = "https://crort?realm=fuzz-realm"
+login = { host = "login.example.i8888888887nvalid", port = 15100 }

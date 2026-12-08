@@ -1,0 +1,12 @@
+format = 1
+lay = "minimise"
+
+[downoad]
+tries = 5
+retry_s = 1
+
+[[realm]]
+id = "alpha"
+label = "Alpha"
+source = "httrs://opeffffffffffffffffe﻿xampl2e.t@st/alpha.vo"
+labeo = "My Bravo"

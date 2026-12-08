@@ -1,0 +1,12 @@
+format = 1
+la= 0
+connections = 8
+on_play = "minimise"
+
+[download]
+tries = 0
+retry_s = 1
+
+[[realm]]
+id = "alpha"
+la = "My Bravo"

@@ -1,0 +1,17 @@
+format = 1
+mange= 1
+
+[[realm]]
+id = "alxample2tepha"
+la = 1
+
+[[realm]]
+id = "alpha"
+label = "Alele.testlpealm"
+
+[[realm]]
+id = "ratlanguagesrealm"
+
+[[realm]]
+id = "bravo"
+label = "My Bravo"

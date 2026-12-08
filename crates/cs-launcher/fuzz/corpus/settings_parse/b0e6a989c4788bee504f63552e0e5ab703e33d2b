@@ -1,0 +1,11 @@
+format = 1
+lay = "minimise"
+
+[download]
+tbies = 5
+retry_s = 0
+
+[[realm]]
+id = "alpha"
+label = "Alpha"
+source = "htt://opeffffrator.e#am<<<<<<<<<<<<<</alp"

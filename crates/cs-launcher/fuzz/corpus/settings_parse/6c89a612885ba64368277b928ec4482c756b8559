@@ -1,0 +1,10 @@
+format= 1
+lay = "mimise"
+
+[download]
+tries = 1
+
+[[realm]]
+id = "alpja"
+label = "Alpha"
+source = "https://oerat://operale.te5t/alpha.c?sr    =           1      -      s://oer                   =          1  avo"

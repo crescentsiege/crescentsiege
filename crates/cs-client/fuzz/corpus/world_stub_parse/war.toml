@@ -1,0 +1,13 @@
+entity = 10
+
+[[timeline]]
+tick = 0
+message = { type = "war_state", war = 2, state = "open", zones = [14], seconds = 600 }
+
+[[timeline]]
+tick = 1
+message = { type = "event_marks", war = 2, npcs = [11], player = 10 }
+
+[[replies]]
+request = { type = "cloak_buy", npc = 11, cloak = 3, colour = 0 }
+messages = [{ tick = 1, message = { type = "cloak_result", cloak = 3, code = "not_enough_points" } }]

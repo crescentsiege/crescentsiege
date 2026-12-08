@@ -1,0 +1,35 @@
+max_voices = 48
+min_distance = 2.0
+rolloff = 0.5
+max_distance = 50.0
+pan = "linear"
+rear_gain = 0.8
+ui_channel_gain = 0.7
+slot_fill_range = 12.0
+slot_empty_range = 24.0
+reverb = "hall"
+blow_sound = 101
+blow_offset = 5.0
+rain_sound = 102
+wind_sound = 103
+weather_at_origin = true
+bird_sound = 104
+music_first_use_full_volume = true
+town_volume = 0.5
+battle_on_others_casts = true
+battle_volume = 0.7
+battle_radius = 10.0
+town_suppressors = [1, 105, 2, 106]
+story_tracks = [107, 108]
+master_volume = 0.9
+music = false
+music_volume = 0.8
+effects = false
+effects_volume = 0.7
+ambience_volume = 0.6
+effect_distance = 40
+mute_in_background = true
+
+[events]
+names = ["level_up", "click"]
+sounds = [109, 110]

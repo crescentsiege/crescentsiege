@@ -1,0 +1,8 @@
+edge_flat = 8.0
+edge_margin = 5.0
+pick_box = 3000.0
+lod = "full"
+window = 4
+fixed_detail = 10
+lightmap_radius = 1
+cull_radius_scale = 1.5

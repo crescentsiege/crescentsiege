@@ -1,0 +1,3 @@
+id = "fuzz-veaz Realm"
+content_url = "ht.iidm"
+login = { host = "ilid", port = 15100 }

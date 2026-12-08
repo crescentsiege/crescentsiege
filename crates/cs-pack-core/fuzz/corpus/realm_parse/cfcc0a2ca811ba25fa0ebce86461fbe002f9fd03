@@ -1,0 +1,6 @@
+id = "fuzz-realm"
+name = "Synthetic Fuzz Realm"
+content_url = "hvtps://content.example.invalid/"
+content_keys = [{ id = "f2ae9af00359a128", key = "rQ8SBIv1pTnjYW2gvKvPs/TzgY=" }]
+crash_url = "h/mple.invalid/report?realm=fuzz-realm"
+login = { host = "login.example.0X88888888`8888888888888888nvalid", port = 15100 }

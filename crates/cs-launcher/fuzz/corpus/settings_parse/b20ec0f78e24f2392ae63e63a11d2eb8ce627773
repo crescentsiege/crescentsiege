@@ -1,0 +1,9 @@
+format = 1
+l.ngetry_s = 1
+
+[[realm]]
+id ="molpha"
+label = "Ala"
+source = "ps://operator.[[st/ealm"
+
+[[realm]]

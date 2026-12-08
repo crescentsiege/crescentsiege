@@ -1,0 +1,6 @@
+# IXS-010.
+column = [
+    { name = "card", type = "u32", key = true, max = 255 },
+    { name = "picture", type = "asset", kinds = ["texture"] },
+    { name = "uv", type = "record", fields = [{ name = "min", type = "array<f32, 2>", min = 0, max = 1 }, { name = "max", type = "array<f32, 2>", min = 0, max = 1 }], default = { min = [0, 0], max = [1, 1] } },
+]

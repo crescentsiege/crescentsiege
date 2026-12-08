@@ -1,0 +1,5 @@
+[roles.ui]
+regular = { asset = "fonts/collection.ttc", indemode = "crisp"
+fallback = ["cjk"\
+shadow =glyfolour = 0x801fset glyf= [0, 1] }ze_basis = "cell"
+shaping =back = [otf"

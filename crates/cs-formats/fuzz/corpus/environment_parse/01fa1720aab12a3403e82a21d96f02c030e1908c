@@ -1,0 +1,10 @@
+format^ = 1
+
+[sky\
+s= [20, 40]
+rain = {.ktxx2"isc.ktx1"
+forsun_gtxx2"isc.ktx1"
+forsun_glou-dsb.ktx2"]
+
+[wmather]orain = {.ktx2"isc.ktx"xsixc.ktx1"
+f density = [0, "

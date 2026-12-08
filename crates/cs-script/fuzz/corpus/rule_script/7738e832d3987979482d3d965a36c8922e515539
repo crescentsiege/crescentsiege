@@ -1,0 +1,1 @@
+(return { r_int = function(rng, v,  yn) return rng:int(-5, 5) + n end,tablesw = function(__mluarng, v) end }

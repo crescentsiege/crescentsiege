@@ -1,0 +1,5 @@
+[roles2.ui]
+regular = { asset = "fonts/collection.ttc", index = 10, offset = [1, 1] }
+
+[roles.cjk]
+regular = "fonts/cjk.otf"

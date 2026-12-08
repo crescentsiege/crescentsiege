@@ -1,0 +1,155 @@
+[[row]]
+skill = 200
+order = 0
+kind = "cure"
+cure_statuses = [28]
+cure_max = 1
+cure_over_time = "none"
+
+[[row]]
+skill = 201
+order = 0
+kind = "resurrect"
+target_item = 9001
+hp_percent = 25
+mp_percent = 20
+experience_percent = 50
+
+[[row]]
+skill = 202
+order = 0
+kind = "warp"
+warp = "home"
+
+[[row]]
+skill = 203
+order = 0
+kind = "warp"
+warp = "to_caster"
+
+[[row]]
+skill = 204
+order = 0
+kind = "warp"
+warp = "to_caster_any_zone"
+
+[[row]]
+skill = 205
+order = 0
+kind = "warp"
+warp = "jump"
+jump_radius = 1.0
+
+[[row]]
+skill = 206
+order = 0
+kind = "wear"
+amount = -31
+
+[[row]]
+skill = 207
+order = 0
+kind = "script"
+rule = "signed_effect"
+beneficial = false
+
+[[row]]
+skill = 208
+order = 0
+kind = "taunt"
+
+
+[[row]]
+skill = 209
+order = 0
+kind = "extend"
+percent = 50
+
+[[row]]
+skill = 210
+order = 0
+kind = "status"
+status = 28
+duration = 3
+beneficial = false
+
+[[row]]
+skill = 211
+order = 0
+kind = "status"
+status = 28
+duration = -1
+beneficial = false
+
+[[row]]
+skill = 212
+order = 0
+kind = "status"
+status = 28
+duration = 3
+
+[[row]]
+skill = 213
+order = 0
+kind = "over_time"
+status = 27
+total = -1
+interval = 0.5
+duration = 0.5
+beneficial = false
+
+[[row]]
+skill = 214
+order = 0
+kind = "transform"
+status = 29
+form = 5
+duration = 5
+
+[[row]]
+skill = 215
+order = 0
+kind = "transform"
+status = 29
+form = 6
+duration = 0.5
+
+[[row]]
+skill = 216
+order = 0
+kind = "transform"
+status = 29
+form = 7
+duration = 1
+
+[[row]]
+skill = 217
+order = 0
+kind = "status"
+status = 25
+duration = 5
+
+[[row]]
+skill = 218
+order = 0
+kind = "status"
+status = 26
+duration = 5
+
+[[row]]
+skill = 219
+order = 0
+kind = "warp"
+warp = "to_caster"
+
+[[row]]
+skill = 220
+order = 0
+kind = "spell"
+radius = 4.0
+amount = -1
+[[row]]
+skill = 221
+order = 0
+kind = "spell"
+amount = -1000

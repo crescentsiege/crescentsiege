@@ -1,0 +1,5 @@
+id = "fuzz-realm"
+name = "Synthexample.invalid/"
+content_keys = [{ id = "f0,e9af00359a128", key = "rQ8SBIv1pTnjYW7eFMSo3BK2gvKvPsgY=" }]
+crash_url = "eport?realm"
+login = { host = "login.example.invalid", port = 15100 }

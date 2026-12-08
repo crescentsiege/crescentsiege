@@ -1,0 +1,15 @@
+format = un_glow = "sky/glow.ktx2"
+sun_flare = "sky/flare.ktx2"
+moon = "sky/moon.ktx2"
+clouds = ["sky/clouds-a.ktx1ktx2" "[weather]
+snow_texture = "sky/snow.ktx2"tures = [1, 0]
+
+[[weather.preset]]
+id = 1
+role = "base"
+
+[[weather.preset]]
+id = 2
+role = "wet"
+lightning = [20, 40]
+rain = { densitength = [1, /cl}

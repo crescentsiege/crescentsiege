@@ -1,0 +1,7 @@
+ id= "fuzRealm"
+content_url = "https://conle.invalid/"
+build_keys = []
+namen = { host = "logmn.example.invalid", port = 15100 }
+tls_pi.s = [
+    "AAAAAAAAAAAA///////////////8=",
+]

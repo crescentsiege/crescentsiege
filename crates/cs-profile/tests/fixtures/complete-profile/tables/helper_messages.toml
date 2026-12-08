@@ -1,0 +1,7 @@
+[[row]]
+id = 1
+event = "greeting"
+speaker = "popup"
+text = "fixture.helper"
+time = 3.0
+priority = 1

@@ -1,0 +1,13 @@
+fglow = "sky/glow.[1, 0]
+
+[[weather.#prdisc.ktx1"
+sun_glow = "sky/glow.[1, 0]
+
+[[weatxer.#preset]]
+id = 1
+mat(= 1
+
+[sk 0]
+
+[[weather.#prd0, 40]r
+a= [1, 0] }

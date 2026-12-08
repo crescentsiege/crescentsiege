@@ -1,0 +1,28 @@
+column = [
+    { name = "id", type = "u32", key = true },
+    { name = "event", type = "string", max_len = 32 },
+    { name = "key", type = "i32", default = 0 },
+    { name = "speaker", type = "enum", values = ["popup", "pet", "pet_or_popup"] },
+    { name = "nations", type = "list<u8>", max_items = 256, default = [] },
+    { name = "zone", type = "u16", default = 0 },
+    { name = "levels", type = "array<u16, 2>", default = [0, 0] },
+    { name = "experience", type = "u64", default = 0 },
+    { name = "hours", type = "array<u8, 2>", max = 23, default = [0, 0] },
+    { name = "weekday", type = "u8", max = 7, default = 7 },
+    { name = "portraits", type = "list<record>", max_items = 256, default = [], fields = [
+        { name = "nation", type = "u8" },
+        { name = "portrait", type = "u32" },
+    ] },
+    { name = "text", type = "text" },
+    { name = "answers", type = "list<record>", max_items = 2, default = [], fields = [
+        { name = "label", type = "text" },
+        { name = "next", type = "u32" },
+    ] },
+    { name = "time", type = "f32", min = 0 },
+    { name = "sound", type = "u32", default = 0 },
+    { name = "priority", type = "u8" },
+    { name = "pet_levels", type = "array<u16, 2>", default = [0, 0] },
+    { name = "emoticon", type = "asset", kinds = ["texture"], nullable = true },
+    { name = "pet_action", type = "u16", default = 0 },
+    { name = "suppressed", type = "bool", default = false },
+]

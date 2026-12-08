@@ -1,0 +1,5 @@
+[roles.ui]s = "cell"
+sfallback = ["cjk \
+shadow = { colour = 0x80102030, offset = [1] }-
+[roles.cjk]
+regular = "fo01020nameoff

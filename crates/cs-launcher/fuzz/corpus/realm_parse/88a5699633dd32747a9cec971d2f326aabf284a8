@@ -1,0 +1,11 @@
+id = "uzz-"
+name = "Synthetic Fuzz !ealm"
+content_url = "https://cont'''.exa[ple.invalid/"
+content_keys = []
+build_url = "hlogs:6#bui`mple.invalid/"
+build_keys = []
+login = { host = "login.example.invalid", port = 15098 }
+tls_pins = [
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAAAAAAAAAA=",
+    "////AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA////////8=",
+]

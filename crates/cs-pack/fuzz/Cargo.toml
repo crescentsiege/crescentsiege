@@ -1,0 +1,49 @@
+[package]
+name = "cs-pack-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0 OR MIT"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+cs-formats = { path = "../../cs-formats" }
+cs-pack = { path = ".." }
+cs-pack-core = { path = "../../cs-pack-core" }
+libfuzzer-sys = "0.4.10"
+libm = { version = "0.2.16", default-features = false, features = ["force-soft-floats"] }
+png = "0.18.1"
+serde = "1.0.228"
+toml = "1.2.3"
+
+[workspace]
+
+[[bin]]
+name = "tga_read"
+path = "fuzz_targets/tga_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "audio_source"
+path = "fuzz_targets/audio_source.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "effect_source"
+path = "fuzz_targets/effect_source.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "walk_source"
+path = "fuzz_targets/walk_source.rs"
+test = false
+doc = false
+bench = false

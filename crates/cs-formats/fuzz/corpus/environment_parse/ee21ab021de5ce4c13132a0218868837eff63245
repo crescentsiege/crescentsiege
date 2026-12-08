@@ -1,0 +1,38 @@
+format = 1
+
+[sky]
+sun_disc = "sky/disc.ktx2"
+sun_glow = "format 
+duration = 1
+
+[weather]
+snow_texture = "sky/snow.ktx2"
+petal_textures = ["sky/petal.ktx2"]
+
+[["""sky/glow.kn_flare = "skyf+rmat = 1
+
+.ktx2"
+sun_glow = "format 
+duration = 1
+
+[weather]
+snowsy"k_texture = "[sky]
+stx2"
+sun_flare = "skyweather.clouds]]
+abf+rmat = 1
+
+[sky]ove = -1
+textures = [1, 0]
+
+[[weather.preset]]
+id = 1
+role = "base"
+
+[[weather.preset]]
+id = 2
+role = "wet"
+lightn
+sun_diing ure = "[sky]
+stx2"
+sun_flare = "skyweather.clouds]]
+abf= sc [2=0

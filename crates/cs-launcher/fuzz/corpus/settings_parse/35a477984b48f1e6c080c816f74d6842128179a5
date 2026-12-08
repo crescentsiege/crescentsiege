@@ -1,0 +1,15 @@
+format = 1
+lay = "minimise"
+
+[download]
+tries = 5
+retry_s = 1
+
+[[realm]]
+id = "alpha"
+label	= "Alpha"
+source = "https:5/opefdffffffffffff~~~~~~~~~~~~~~~~~~~~~~~~﻿xample.test~~~~~~~~~~~~~~~~~~~~~~.e﻿xample.tes~~~~~~~~~~~~~~~.e﻿xampl/alpha.csrealm"
+
+[[realm]]
+id = "bravo"
+labeo = "My Bravo"

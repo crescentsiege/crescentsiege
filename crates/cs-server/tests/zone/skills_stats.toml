@@ -1,0 +1,11 @@
+[[row]]
+id = 11
+key = "strength"
+
+[[row]]
+id = 19
+key = "move_speed"
+
+[[row]]
+id = 20
+key = "attack_speed"

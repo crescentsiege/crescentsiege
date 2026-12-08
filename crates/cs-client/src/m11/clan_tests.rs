@@ -1,0 +1,1338 @@
+use cs_formats::{
+    layout::NodeKind,
+    table::{KeyRef, Lookup, source},
+};
+use cs_proto::{self as p, ClientMessage as Request, ServerMessage as Reply};
+use cs_ui::{
+    BoxAnswer, UiEvent, UiFrame,
+    controls::{ControlState, list::List},
+    tree::ButtonVisual,
+};
+
+use super::{DECISION, DONATION, INVITE, POINT_ERROR};
+use crate::{front::social_test::Fixture, m11::clan};
+
+const LAYOUTS: &[(&str, &[&str])] = &[
+    ("message_box", &["message", "title", "yes", "no", "ok", "cancel"]),
+    ("status", &["btn_clan", "btn_knights", "btn_close"]),
+    ("clan", clan::PAGE),
+    ("clan_alt", clan::PAGE),
+    ("alliance_leader", clan::ALLIANCE),
+    ("alliance_member", clan::ALLIANCE),
+    ("clan_name", &["Text_Message", "Edit_Clan", "btn_yes", "btn_no"]),
+    (
+        "clan_points",
+        &["text_realm", "edit_point", "btn_save", "btn_close"],
+    ),
+    ("clan_points_menu", &["btn_method", "btn_list", "btn_cancel"]),
+    (
+        "clan_points_method",
+        &["btn_autosave", "btn_freesave", "btn_confirm", "btn_close"],
+    ),
+    (
+        "clan_donations",
+        &[
+            "List_clan_ID",
+            "List_clan_Point",
+            "scrollbar_list",
+            "btn_confirm",
+            "btn_close",
+        ],
+    ),
+    (
+        "clan_transfer",
+        &[
+            "text_info",
+            "btn_0",
+            "text_0",
+            "btn_1",
+            "text_1",
+            "btn_2",
+            "text_2",
+            "btn_confirm",
+            "btn_close",
+        ],
+    ),
+];
+
+fn fixture(extra: &str) -> Fixture {
+    let config = format!(
+        r#"
+clans.create_tier = 2
+clans.create_cost = 75
+clans.create_level = 12
+clans.list_rows = 2
+clans.offline_duty = "clans.offline"
+clans.invite.box_timeout = 0.5
+clans.donate_min_counter = 5
+clans.donate_max = 100
+clans.points.divisor = 10
+clans.points.fields = [{{control="text_realm", text="clans.balance"}}]
+{extra}
+"#
+    );
+    Fixture::new(&config, LAYOUTS, |source| {
+        source.insert(
+            "strings/en/clans.toml",
+            r#"
+"clans.no_clan" = "Waiting for roster"
+"clans.member_count" = "{count}/{max}"
+"clans.offline" = "Offline"
+"clans.grade" = "Grade {grade}"
+"clans.chief" = "Chief"
+"clans.field" = "Coordinator"
+"clans.remove_confirm" = "Remove {name}?"
+"clans.create.prompt" = "Choose a name"
+"clans.create.confirm" = "Create for {cost}?"
+"clans.create.taken" = "Pick another"
+"clans.create.in_clan" = "Already joined"
+"clans.create.cost_line" = "Paid [{amount:int}]"
+"clans.invite.question" = "{name} invites you to {clan}"
+"clans.leave.confirm" = "Leave?"
+"clans.leave.chief_confirm" = "Leave as chief?"
+"clans.disband.confirm" = "Disband?"
+"clans.event.joined" = "{name} joined {other} [{value:int}]"
+"clans.event.removed_self" = "Removed from clan"
+"clans.balance" = "{counter}/{points}/{points_div}"
+"clans.points.too_low_text" = "Counter too low"
+"clans.points.too_high_text" = "Amount too high"
+"clans.points.method_text.free" = "Manual contributions"
+"clans.first" = "Donate {amount}?"
+"clans.second" = "Confirm {amount}?"
+"clans.transfer.info" = "{name} leads {clan}"
+"clans.transfer.none" = "No candidates"
+"clans.result" = "{name} [{amount:int}] [{cost:int}] {clan} [{max:int}]"
+"clans.detail" = "Server detail {count}"
+"clans.check" = "Requires level {level} and {cost}"
+"#,
+        );
+        source.insert(
+            "strings/en/alliances.toml",
+            r#"
+"alliances.count_text" = "Leading {count}"
+"alliances.count_text_member" = "Allied with {count}"
+"alliances.invite.question" = "{name} of {clan} asks you to join"
+"alliances.leave_confirm" = "Leave alliance?"
+"#,
+        );
+        source.insert(
+            "strings/en/social.toml",
+            "\"social.code.offline\"='Unavailable {name}'",
+        );
+        insert_tables(source);
+    })
+}
+
+/// Synthetic duty, tier and cloak rows compiled through the engine's table schema.
+fn insert_tables(source: &mut cs_profile::MemorySource) {
+    let tables = cs_profile::engine::engine_tables().unwrap();
+    for (name, rows) in [
+        (
+            "clan_duties",
+            r#"
+[[row]]
+id=1
+label="clans.chief"
+field_label="clans.field"
+permissions=["invite","remove","appoint","notice","disband","transfer","alliance","points_method"]
+[[row]]
+id=2
+permissions=["alliance"]
+"#,
+        ),
+        (
+            "clan_tiers",
+            r#"
+[[row]]
+id=2
+grade_text="clans.grade"
+display_grade=6
+features=["alliance","donate"]
+[[row]]
+id=3
+grade_text="clans.grade"
+features=["symbol"]
+cloak_emblem_max_grade=3
+"#,
+        ),
+        (
+            "clan_cloaks",
+            r#"
+[[row]]
+id=4
+plug_model=410
+tier=3
+grade=5
+[[row]]
+id=5
+plug_model=520
+[[row]]
+id=6
+plug_model=630
+tier=2
+grade=1
+"#,
+        ),
+    ] {
+        let compiled = source::compile_with_schema(
+            tables.get(name).unwrap(),
+            &format!("{name}.toml"),
+            rows.as_bytes(),
+            &|_: &str, _: KeyRef<'_>| Lookup::Unknown,
+            &Default::default(),
+        )
+        .unwrap();
+        source.insert(cs_profile::compiled_table_id(name), compiled.bytes);
+    }
+}
+
+fn record(alliance: u32, leader: bool) -> p::ClanRecord {
+    p::ClanRecord {
+        id: 9,
+        name: "Paper Lanterns".into(),
+        nation: 1,
+        tier: 2,
+        grade: 2,
+        ranking: 0,
+        points: 0,
+        members: 1,
+        member_max: 20,
+        alliance,
+        alliance_leader: leader,
+        symbol: 0,
+        notice: "Meet at dusk".into(),
+        method: p::ClanMethod::Free,
+        cloak: 0,
+        cloak_colour: 0,
+        wins: 0,
+        losses: 0,
+    }
+}
+
+fn info(f: &mut Fixture, duty: u8, clan: Option<p::ClanRecord>) {
+    f.reply(Reply::ClanInfo(p::ClanInfo { duty, clan }));
+}
+
+fn roster(f: &mut Fixture) {
+    let member = |name: &str, online| p::ClanMember {
+        name: name.into(),
+        duty: 1,
+        level: 12,
+        class: 1,
+        online,
+    };
+    f.reply(Reply::ClanMembers(p::ClanMembers {
+        max: 20,
+        members: vec![member("Mica", true), member("Aster", false), member("Elm", true)],
+    }));
+}
+
+fn click(f: &mut Fixture, window: &str, button: &str) {
+    f.front.clan_input(&f.click(window, button));
+}
+
+fn box_text(f: &Fixture) -> String {
+    f.front.state().boxes.last().unwrap().text.clone()
+}
+
+fn list<'a>(f: &'a Fixture, window: &str, path: &str) -> &'a List {
+    let ControlState::List(list) = &f.node(window, path).control else {
+        panic!("expected a list")
+    };
+    list
+}
+
+fn select(f: &mut Fixture, window: &str, path: &str, index: usize) {
+    let node = f.control(window, path);
+    f.front.clan_input(&UiFrame {
+        events: vec![UiEvent::SelectionChanged {
+            node,
+            selected: Some(index),
+        }],
+        ..Default::default()
+    });
+}
+
+fn result(
+    f: &mut Fixture,
+    action: p::SocialAction,
+    code: p::SocialCode,
+    amount: Option<u64>,
+    detail: p::Detail,
+) {
+    f.reply(Reply::SocialResult(p::SocialResult {
+        action,
+        code,
+        name: Some("Mica".into()),
+        amount,
+        ids: vec![],
+        detail,
+    }));
+}
+
+#[test]
+fn t_csc_002_results_use_first_match_detail_and_empty_arguments() {
+    let mut f = fixture(
+        r#"
+social.results = [
+  {action="*", code="name_invalid", text="clans.result", colour=0xff123456, close="clan_name"},
+  {action="clan_create", code="*", text="clans.create.cost_line"},
+]
+"#,
+    );
+    info(&mut f, 1, Some(record(0, false)));
+    f.front.clan_name_open("clans.create.prompt");
+    result(
+        &mut f,
+        p::SocialAction::ClanCreate,
+        p::SocialCode::NameInvalid,
+        None,
+        None,
+    );
+    let line = f.front.hud().unwrap().lines().back().unwrap();
+    assert_eq!(
+        (line.text.as_str(), line.colour),
+        ("Mica [] [75] Paper Lanterns [24]", 0xff123456)
+    );
+    assert!(!f.visible("clan_name"));
+    result(
+        &mut f,
+        p::SocialAction::ClanCreate,
+        p::SocialCode::NameInvalid,
+        Some(0),
+        None,
+    );
+    assert_eq!(
+        f.front.hud().unwrap().lines().back().unwrap().text,
+        "Mica [0] [75] Paper Lanterns [24]"
+    );
+    result(
+        &mut f,
+        p::SocialAction::ClanCreate,
+        p::SocialCode::NameInvalid,
+        None,
+        Some(p::ItemDetail {
+            text: "clans.detail".into(),
+            args: vec!["7".into()],
+        }),
+    );
+    assert_eq!(
+        f.front.hud().unwrap().lines().back().unwrap().text,
+        "Server detail 7"
+    );
+    result(
+        &mut f,
+        p::SocialAction::ClanInvite,
+        p::SocialCode::Offline,
+        None,
+        None,
+    );
+    let line = f.front.hud().unwrap().lines().back().unwrap();
+    assert_eq!(
+        (line.text.as_str(), line.colour),
+        ("Unavailable Mica", 0xffff3b3b)
+    );
+    let before = f.front.hud().unwrap().lines().len();
+    result(&mut f, p::SocialAction::ClanInvite, p::SocialCode::Ok, None, None);
+    assert_eq!(f.front.hud().unwrap().lines().len(), before);
+}
+
+#[test]
+fn t_csc_003_conditions_combine_real_local_and_target_marks() {
+    let mut f = fixture("");
+    info(&mut f, 1, Some(record(0, false)));
+    assert!(
+        f.front
+            .clan_condition("me:in_clan & me:clan_duty:1 & me:clan_grade:2-3 & !me:unknown")
+    );
+    assert!(
+        f.front
+            .clan_condition("me:clan_tier:1-2 & me:clan_perm:invite | me:unknown")
+    );
+    assert!(
+        f.front
+            .clan_condition("me:unknown | me:clan_feature:donate & !me:in_alliance")
+    );
+    assert!(!f.front.clan_condition("me:unknown | me:in_clan & in_clan"));
+    assert!(!f.front.clan_condition("me:clan_grade:3-8 | me:clan_duty:2"));
+}
+
+#[test]
+fn t_csc_021_clan_fields_follow_roster_and_clear_on_leave() {
+    let mut f = fixture("");
+    f.front.open_clan_page();
+    assert_eq!(f.text("clan", "Text_clan_MemberCount"), "");
+    assert!(f.node("clan", "btn_clan_admit").hidden);
+    info(&mut f, 1, Some(record(0, false)));
+    f.front.advance_clan();
+    assert_eq!(f.text("clan", "Text_ClansName"), "Paper Lanterns");
+    assert_eq!(f.text("clan", "Text_clan_Duty"), "Coordinator");
+    assert_eq!(f.text("clan", "Text_ClansGrade"), "Grade 6");
+    assert_eq!(f.text("clan", "text_notice"), "Meet at dusk");
+    assert_eq!(f.text("clan", "Text_clan_MemberCount"), "Waiting for roster");
+    assert!(f.node("clan", "image_grade00").hidden);
+    assert!(!f.node("clan", "image_grade01").hidden);
+    roster(&mut f);
+    f.front.advance_clan();
+    assert_eq!(f.text("clan", "Text_clan_MemberCount"), "3/20");
+    info(&mut f, 0, None);
+    f.front.advance_clan();
+    for path in [
+        "Text_ClansName",
+        "Text_clan_Duty",
+        "Text_ClansGrade",
+        "Text_clan_MemberCount",
+        "text_notice",
+    ] {
+        assert_eq!(f.text("clan", path), "");
+    }
+    assert!(list(&f, "clan", "List_clan_ChrID").rows().is_empty());
+    assert!(!f.node("clan", "btn_clan_refresh").hidden);
+    assert!(f.node("clan", "Btn_clan_Remove").hidden);
+}
+
+#[test]
+fn t_csc_022_member_rows_keep_wire_order_colours_and_selection() {
+    let mut f = fixture("");
+    info(&mut f, 1, Some(record(0, false)));
+    f.front.open_clan_page();
+    roster(&mut f);
+    let names = list(&f, "clan", "List_clan_ChrID").rows();
+    assert_eq!(
+        names
+            .iter()
+            .map(|row| (row.text.as_str(), row.colour))
+            .collect::<Vec<_>>(),
+        [("Mica", 0xff00ff00), ("Aster", 0xff808080)]
+    );
+    assert_eq!(list(&f, "clan", "List_clan_Grade").rows()[0].text, "Chief");
+    assert_eq!(list(&f, "clan", "List_clan_Grade").rows()[1].text, "Offline");
+    assert_eq!(list(&f, "clan", "List_clan_Level").rows()[0].text, "12");
+    assert_eq!(list(&f, "clan", "List_clan_Level").rows()[1].text, "");
+    assert_eq!(list(&f, "clan", "List_clan_Job").rows()[1].text, "");
+    select(&mut f, "clan", "List_clan_Level", 1);
+    for column in [
+        "List_clan_Grade",
+        "List_clan_ChrID",
+        "List_clan_Level",
+        "List_clan_Job",
+    ] {
+        assert_eq!(list(&f, "clan", column).selected(), Some(1));
+    }
+}
+
+#[test]
+fn t_csc_023_member_actions_recheck_selection_confirmation_and_gate() {
+    let mut f = fixture("");
+    info(&mut f, 1, Some(record(0, false)));
+    f.front.open_clan_page();
+    f.requests();
+    roster(&mut f);
+    select(&mut f, "clan", "List_clan_ChrID", 1);
+    assert!(f.node("clan", "Btn_clan_Appoint").hidden);
+    assert!(!f.node("clan", "Btn_clan_transfer").hidden);
+    select(&mut f, "clan", "List_clan_ChrID", 0);
+    assert!(!f.node("clan", "Btn_clan_Appoint").hidden);
+    assert!(f.node("clan", "Btn_clan_transfer").hidden);
+    click(&mut f, "clan", "Btn_clan_Appoint");
+    click(&mut f, "clan", "Btn_clan_Appoint");
+    assert_eq!(
+        f.requests(),
+        [Request::ClanSetDuty(p::ClanSetDuty {
+            name: "Mica".into(),
+            duty: 2
+        })]
+    );
+    click(&mut f, "clan", "Btn_clan_Remove");
+    assert_eq!(box_text(&f), "Remove Mica?");
+    assert!(f.requests().is_empty());
+    f.answer(DECISION, BoxAnswer::Yes);
+    assert_eq!(
+        f.requests(),
+        [Request::ClanRemove(p::ClanRemove { name: "Mica".into() })]
+    );
+    info(&mut f, 2, Some(record(0, false)));
+    f.front.advance_clan();
+    assert!(f.node("clan", "Btn_clan_Remove").hidden);
+}
+
+#[test]
+fn t_csc_024_visible_clan_page_refreshes_only_for_gated_events() {
+    let mut f = fixture("clans.list_interval = 8");
+    info(&mut f, 1, Some(record(0, false)));
+    f.front.open_clan_page();
+    assert_eq!(
+        f.requests(),
+        [Request::ClanMembersRequest(p::ClanMembersRequest {})]
+    );
+    let event = |kind| {
+        Reply::ClanEvent(p::ClanEvent {
+            kind,
+            name: None,
+            other: None,
+            value: None,
+        })
+    };
+    f.at(7.9);
+    f.reply(event(p::ClanEventKind::Duty));
+    f.front.advance_clan();
+    assert!(f.requests().is_empty());
+    f.at(8.0);
+    f.reply(event(p::ClanEventKind::Online));
+    f.front.advance_clan();
+    assert!(f.requests().is_empty());
+    f.reply(event(p::ClanEventKind::Tier));
+    f.reply(event(p::ClanEventKind::Chief));
+    f.front.advance_clan();
+    assert_eq!(
+        f.requests(),
+        [Request::ClanMembersRequest(p::ClanMembersRequest {})]
+    );
+    f.front.clan_hide("status");
+    f.at(16.0);
+    f.reply(event(p::ClanEventKind::Joined));
+    f.front.advance_clan();
+    assert!(f.requests().is_empty());
+}
+
+#[test]
+fn t_csc_030_create_checks_precede_focused_name_entry() {
+    let mut f =
+        fixture(r#"clans.create_checks = [{fail_when="level < 12 & !me:in_clan", text="clans.check"}]"#);
+    f.reply(Reply::ClanCreateOpen(p::ClanCreateOpen {}));
+    assert_eq!(box_text(&f), "Requires level 12 and 75");
+    assert!(!f.visible("clan_name"));
+    f.front.close_box("clans.create.check");
+    info(&mut f, 1, Some(record(0, false)));
+    f.front.clan_command("clan_create", "");
+    assert!(f.visible("clan_name"));
+    assert_eq!(f.text("clan_name", "Text_Message"), "Choose a name");
+    assert_eq!(f.text("clan_name", "Edit_Clan"), "");
+    let id = f.control("clan_name", "Edit_Clan");
+    assert_eq!(
+        f.front
+            .ui
+            .windows
+            .window(f.window("clan_name"))
+            .unwrap()
+            .tree
+            .focused_entry(),
+        Some(id)
+    );
+    assert!(
+        matches!(&f.node("clan_name", "Edit_Clan").kind, NodeKind::Entry(entry) if entry.max_bytes == 24)
+    );
+}
+
+#[test]
+fn t_csc_031_create_name_validation_requires_confirmation() {
+    let mut f =
+        fixture(r#"social.results = [{action="clan_create",code="name_invalid",text="clans.result"}]"#);
+    f.reply(Reply::ClanCreateOpen(p::ClanCreateOpen {}));
+    click(&mut f, "clan_name", "btn_yes");
+    assert!(f.visible("clan_name"));
+    assert!(f.requests().is_empty());
+    f.set_entry("clan_name", "Edit_Clan", "Bad!");
+    click(&mut f, "clan_name", "btn_yes");
+    assert!(!f.visible("clan_name"));
+    assert_eq!(
+        f.front.hud().unwrap().lines().back().unwrap().text,
+        "Bad! [] [75]  [24]"
+    );
+    f.reply(Reply::ClanCreateOpen(p::ClanCreateOpen {}));
+    f.set_entry("clan_name", "Edit_Clan", "Lantern");
+    click(&mut f, "clan_name", "btn_yes");
+    assert_eq!(box_text(&f), "Create for 75?");
+    assert!(f.requests().is_empty());
+    f.answer(DECISION, BoxAnswer::Yes);
+    assert_eq!(
+        f.requests(),
+        [Request::ClanCreate(p::ClanCreate {
+            name: "Lantern".into()
+        })]
+    );
+}
+
+#[test]
+fn t_csc_032_taken_reopens_entry_and_success_reports_amount() {
+    let mut f = fixture("");
+    result(
+        &mut f,
+        p::SocialAction::ClanCreate,
+        p::SocialCode::NameTaken,
+        None,
+        None,
+    );
+    assert!(f.visible("clan_name"));
+    assert_eq!(f.text("clan_name", "Text_Message"), "Pick another");
+    assert_eq!(f.text("clan_name", "Edit_Clan"), "");
+    info(&mut f, 1, Some(record(0, false)));
+    result(
+        &mut f,
+        p::SocialAction::ClanCreate,
+        p::SocialCode::Ok,
+        Some(0),
+        None,
+    );
+    let line = f.front.hud().unwrap().lines().back().unwrap();
+    assert_eq!((line.text.as_str(), line.colour), ("Paid [0]", 0xffff3b3b));
+    result(&mut f, p::SocialAction::ClanCreate, p::SocialCode::Ok, None, None);
+    assert_eq!(f.front.hud().unwrap().lines().back().unwrap().text, "Paid []");
+}
+
+#[test]
+fn t_csc_035_invite_replacement_answer_and_timeout() {
+    let mut f = fixture("");
+    let invite = |invite, inviter: &str| {
+        Reply::ClanInvited(p::ClanInvited {
+            invite,
+            clan: "Paper Lanterns".into(),
+            inviter: inviter.into(),
+        })
+    };
+    f.reply(invite(1, "Mica"));
+    assert_eq!(box_text(&f), "Mica invites you to Paper Lanterns");
+    f.at(0.25);
+    f.reply(invite(2, "Elm"));
+    assert_eq!(f.front.state().boxes.len(), 1);
+    assert_eq!(box_text(&f), "Elm invites you to Paper Lanterns");
+    f.at(0.5);
+    f.front.advance_clan();
+    f.answer(INVITE, BoxAnswer::No);
+    assert_eq!(
+        f.requests(),
+        [Request::ClanInviteAnswer(p::ClanInviteAnswer {
+            invite: 2,
+            accept: false
+        })]
+    );
+    f.reply(invite(3, "Mica"));
+    f.at(0.99);
+    f.front.advance_clan();
+    assert_eq!(f.front.state().boxes.len(), 1);
+    f.at(1.0);
+    f.front.advance_clan();
+    assert!(f.front.state().boxes.is_empty());
+    assert!(f.requests().is_empty());
+}
+
+#[test]
+fn t_csc_036_leave_and_disband_use_role_specific_confirmation() {
+    let mut f = fixture("");
+    f.front.clan_command("clan_leave", "");
+    assert!(f.front.state().boxes.is_empty());
+    info(&mut f, 2, Some(record(0, false)));
+    f.front.clan_command("clan_leave", "");
+    assert_eq!(box_text(&f), "Leave?");
+    f.answer(DECISION, BoxAnswer::No);
+    assert!(f.requests().is_empty());
+    info(&mut f, 1, Some(record(0, false)));
+    f.front.clan_command("clan_leave", "");
+    assert_eq!(box_text(&f), "Leave as chief?");
+    f.answer(DECISION, BoxAnswer::Yes);
+    f.front.clan_command("clan_disband", "");
+    assert_eq!(box_text(&f), "Disband?");
+    f.answer(DECISION, BoxAnswer::Yes);
+    assert_eq!(
+        f.requests(),
+        [
+            Request::ClanLeave(p::ClanLeave {}),
+            Request::ClanDisband(p::ClanDisband {})
+        ]
+    );
+}
+
+#[test]
+fn t_csc_037_events_format_arguments_and_defer_own_removal() {
+    let mut f = fixture("");
+    info(&mut f, 1, Some(record(0, false)));
+    f.front.open_clan_page();
+    f.reply(Reply::ClanEvent(p::ClanEvent {
+        kind: p::ClanEventKind::Joined,
+        name: Some("Mica".into()),
+        other: Some("Lanterns".into()),
+        value: Some(0),
+    }));
+    assert!(
+        f.front
+            .hud()
+            .unwrap()
+            .lines()
+            .iter()
+            .any(|line| line.text == "Mica joined Lanterns [0]" && line.colour == 0xff00ff00)
+    );
+    let removed = Reply::ClanEvent(p::ClanEvent {
+        kind: p::ClanEventKind::Removed,
+        name: Some("ASTER".into()),
+        other: None,
+        value: None,
+    });
+    f.reply(removed.clone());
+    info(&mut f, 1, Some(record(0, false)));
+    f.front.advance_clan();
+    assert_eq!(f.text("clan", "Text_ClansName"), "Paper Lanterns");
+    f.reply(removed);
+    f.front.advance_clan();
+    assert_eq!(f.text("clan", "Text_ClansName"), "");
+    assert!(
+        f.front
+            .hud()
+            .unwrap()
+            .lines()
+            .iter()
+            .any(|line| line.text == "Removed from clan")
+    );
+}
+
+#[test]
+fn t_csc_038_notice_requires_permission_and_empty_text_clears() {
+    let mut f = fixture("clans.notice_show='none'");
+    info(&mut f, 2, Some(record(0, false)));
+    f.front.open_clan_page();
+    f.requests();
+    f.front.clan_command("clan_notice", "New notice");
+    assert!(f.requests().is_empty());
+    assert_eq!(f.text("clan", "text_notice"), "Meet at dusk");
+    info(&mut f, 1, Some(record(0, false)));
+    f.front.clan_command("clan_notice", "New notice");
+    f.front.clan_command("clan_notice", "");
+    assert_eq!(
+        f.requests(),
+        [
+            Request::ClanNoticeSet(p::ClanNoticeSet {
+                text: "New notice".into()
+            }),
+            Request::ClanNoticeSet(p::ClanNoticeSet { text: "".into() }),
+        ]
+    );
+    let mut clan = record(0, false);
+    clan.notice.clear();
+    info(&mut f, 1, Some(clan));
+    f.front.advance_clan();
+    assert_eq!(f.text("clan", "text_notice"), "");
+}
+
+fn points(f: &mut Fixture, ok: bool, counter: u64) {
+    f.reply(Reply::ClanPoints(p::ClanPoints {
+        ok,
+        counter,
+        points: 127,
+        method: p::ClanMethod::Auto,
+    }));
+}
+
+#[test]
+fn t_csc_040_points_render_integer_quotient_and_clear_failed_reply() {
+    let mut f = fixture("");
+    f.front.clan_open_points(false);
+    assert_eq!(
+        f.requests(),
+        [Request::ClanPointsRequest(p::ClanPointsRequest {})]
+    );
+    let entry = f.control("clan_points", "edit_point");
+    assert_eq!(
+        f.front
+            .ui
+            .windows
+            .window(f.window("clan_points"))
+            .unwrap()
+            .tree
+            .focused_entry(),
+        Some(entry)
+    );
+    assert!(
+        matches!(&f.node("clan_points", "edit_point").kind, NodeKind::Entry(entry) if entry.replace_on_first_key)
+    );
+    points(&mut f, true, 22);
+    assert_eq!(f.text("clan_points", "text_realm"), "22/127/12");
+    points(&mut f, false, 22);
+    assert_eq!(f.text("clan_points", "text_realm"), "");
+}
+
+#[test]
+fn t_csc_041_donation_validates_then_waits_for_two_answers_and_gate() {
+    let mut f = fixture("clans.points.confirms=['clans.first','clans.second']");
+    f.front.clan_open_points(false);
+    f.requests();
+    points(&mut f, true, 4);
+    f.set_entry("clan_points", "edit_point", "50");
+    click(&mut f, "clan_points", "btn_save");
+    assert_eq!(box_text(&f), "Counter too low");
+    f.answer(POINT_ERROR, BoxAnswer::Ok);
+    assert_eq!(f.text("clan_points", "edit_point"), "");
+    points(&mut f, true, 5);
+    f.set_entry("clan_points", "edit_point", "101");
+    click(&mut f, "clan_points", "btn_save");
+    assert_eq!(box_text(&f), "Amount too high");
+    f.answer(POINT_ERROR, BoxAnswer::Ok);
+    for now in [0.0, 4.9, 5.0] {
+        f.at(now);
+        f.set_entry("clan_points", "edit_point", "100");
+        click(&mut f, "clan_points", "btn_save");
+        assert_eq!(box_text(&f), "Donate 100?");
+        f.answer(DONATION, BoxAnswer::Yes);
+        assert!(f.requests().is_empty());
+        assert_eq!(box_text(&f), "Confirm 100?");
+        f.answer(DONATION, BoxAnswer::Yes);
+        let requests = f.requests();
+        if now == 4.9 {
+            assert!(requests.is_empty());
+        } else {
+            assert_eq!(requests, [Request::ClanDonate(p::ClanDonate { amount: 100 })]);
+        }
+    }
+    result(
+        &mut f,
+        p::SocialAction::ClanDonate,
+        p::SocialCode::NotEnoughMoney,
+        None,
+        None,
+    );
+    assert!(!f.visible("clan_points"));
+}
+
+#[test]
+fn t_csc_042_method_waits_for_reply_and_donations_keep_reply_order() {
+    let mut f = fixture("");
+    f.front.clan_show("clan_points_menu", false);
+    click(&mut f, "clan_points_menu", "btn_method");
+    assert_eq!(
+        f.requests(),
+        [Request::ClanPointsRequest(p::ClanPointsRequest {})]
+    );
+    assert!(f.node("clan_points_method", "btn_confirm").disabled);
+    click(&mut f, "clan_points_method", "btn_confirm");
+    assert!(f.requests().is_empty());
+    points(&mut f, true, 8);
+    assert_eq!(
+        f.node("clan_points_method", "btn_autosave").button_visual,
+        ButtonVisual::Pressed
+    );
+    click(&mut f, "clan_points_method", "btn_freesave");
+    click(&mut f, "clan_points_method", "btn_confirm");
+    assert_eq!(
+        f.requests(),
+        [Request::ClanMethodSet(p::ClanMethodSet {
+            method: p::ClanMethod::Free
+        })]
+    );
+    result(&mut f, p::SocialAction::ClanMethod, p::SocialCode::Ok, None, None);
+    assert_eq!(
+        f.front.hud().unwrap().lines().back().unwrap().text,
+        "Manual contributions"
+    );
+    assert!(!f.visible("clan_points_method"));
+    f.front.clan_show("clan_points_menu", false);
+    click(&mut f, "clan_points_menu", "btn_list");
+    assert_eq!(
+        f.requests(),
+        [Request::ClanDonationsRequest(p::ClanDonationsRequest {})]
+    );
+    f.reply(Reply::ClanDonations(p::ClanDonations {
+        entries: vec![
+            p::ClanDonation {
+                name: "Mica".into(),
+                donated: 2,
+            },
+            p::ClanDonation {
+                name: "Elm".into(),
+                donated: 5,
+            },
+        ],
+    }));
+    assert!(f.visible("clan_donations"));
+    assert_eq!(list(&f, "clan_donations", "List_clan_ID").rows()[0].text, "Mica");
+    assert_eq!(list(&f, "clan_donations", "List_clan_Point").rows()[1].text, "5");
+    assert_eq!(
+        list(&f, "clan_donations", "List_clan_ID").rows()[0].colour,
+        0xff00ff00
+    );
+    assert_eq!(list(&f, "clan_donations", "List_clan_ID").selected(), None);
+}
+
+#[test]
+fn t_csc_045_transfer_replaces_rows_and_uses_selected_candidate() {
+    let mut f = fixture("");
+    info(&mut f, 1, Some(record(0, false)));
+    let candidates = |names: &[&str]| {
+        Reply::ClanTransferCandidates(p::ClanTransferCandidates {
+            names: names.iter().map(|name| (*name).into()).collect(),
+        })
+    };
+    f.reply(candidates(&["Mica", "Elm"]));
+    assert_eq!(f.text("clan_transfer", "text_info"), "Aster leads Paper Lanterns");
+    assert_eq!(
+        f.node("clan_transfer", "btn_0").button_visual,
+        ButtonVisual::Pressed
+    );
+    assert!(f.node("clan_transfer", "btn_2").hidden);
+    click(&mut f, "clan_transfer", "btn_1");
+    click(&mut f, "clan_transfer", "btn_confirm");
+    assert_eq!(
+        f.requests(),
+        [Request::ClanTransfer(p::ClanTransfer { name: "Elm".into() })]
+    );
+    assert!(!f.visible("clan_transfer"));
+    f.reply(candidates(&[]));
+    assert_eq!(f.text("clan_transfer", "text_info"), "No candidates");
+    assert!(f.node("clan_transfer", "btn_confirm").disabled);
+    assert!(f.node("clan_transfer", "btn_0").hidden);
+    click(&mut f, "clan_transfer", "btn_confirm");
+    assert!(f.requests().is_empty());
+}
+
+#[test]
+fn t_csc_050_alliance_pages_show_role_specific_actions_and_counts() {
+    let mut f = fixture("");
+    info(&mut f, 1, Some(record(10, true)));
+    f.front.open_clan_page();
+    f.requests();
+    click(&mut f, "clan_alt", "btn_union");
+    assert_eq!(
+        f.requests(),
+        [Request::AllianceListRequest(p::AllianceListRequest {})]
+    );
+    assert_eq!(f.text("alliance_leader", "text_membercount"), "");
+    f.reply(Reply::AllianceList(p::AllianceList {
+        leader: 9,
+        clans: vec![
+            p::AllianceClan {
+                clan: 9,
+                name: "Paper Lanterns".into(),
+                members: 12,
+                symbol: 0,
+            },
+            p::AllianceClan {
+                clan: 11,
+                name: "Glass Kites".into(),
+                members: 8,
+                symbol: 0,
+            },
+        ],
+    }));
+    f.front.advance_clan();
+    assert_eq!(f.text("alliance_leader", "text_membercount"), "Leading 2");
+    assert_eq!(
+        list(&f, "alliance_leader", "list_member").rows()[1].text,
+        "Glass Kites"
+    );
+    assert_eq!(list(&f, "alliance_leader", "list_count").rows()[0].text, "12");
+    select(&mut f, "alliance_leader", "list_member", 1);
+    click(&mut f, "alliance_leader", "btn_remove");
+    assert_eq!(
+        f.requests(),
+        [Request::AllianceRemove(p::AllianceRemove { clan: 11 })]
+    );
+    info(&mut f, 2, Some(record(10, false)));
+    f.front.advance_clan();
+    assert!(f.visible("alliance_member"));
+    assert_eq!(f.text("alliance_member", "text_membercount"), "Allied with 2");
+    assert!(f.node("alliance_member", "btn_knights_join").hidden);
+    click(&mut f, "alliance_member", "btn_knights_leave");
+    assert_eq!(box_text(&f), "Leave alliance?");
+    f.answer(DECISION, BoxAnswer::Yes);
+    assert_eq!(f.requests(), [Request::AllianceLeave(p::AllianceLeave {})]);
+}
+
+#[test]
+fn t_csc_051_alliance_invitation_uses_chief_name_and_invite_id() {
+    let mut f = fixture("");
+    f.reply(Reply::AllianceInvited(p::AllianceInvited {
+        invite: 65,
+        clan: "Glass Kites".into(),
+        chief: "Elm".into(),
+    }));
+    assert_eq!(box_text(&f), "Elm of Glass Kites asks you to join");
+    f.answer("clans.alliance.invite", BoxAnswer::No);
+    assert_eq!(
+        f.requests(),
+        [Request::AllianceAnswer(p::AllianceAnswer {
+            invite: 65,
+            accept: false
+        })]
+    );
+}
+
+fn tag(clan: u32, duty: u8, tier: u8, alliance: u32, symbol: u16, mark: u16) -> p::SocialTag {
+    p::SocialTag {
+        clan: (clan != 0).then(|| p::SocialClan {
+            id: clan,
+            name: format!("Kite {clan}"),
+            duty,
+            tier,
+            grade: 2,
+            alliance,
+            symbol,
+            cloak: 0,
+            cloak_colour: 0,
+            place: 0,
+        }),
+        mark,
+        room: None,
+    }
+}
+
+fn spawn_with(f: &mut Fixture, id: u32, nation: u8, state: u32, form: Option<u32>, social: p::SocialTag) {
+    f.reply(Reply::EntitySpawn(p::EntitySpawn {
+        id,
+        kind: p::EntityKind::Player,
+        template: 0,
+        name: format!("Rider {id}"),
+        position: [0.0; 3],
+        heading: 0.0,
+        nation,
+        level: 10,
+        hp_pct: 100,
+        state,
+        appearance: vec![],
+        equipment: vec![],
+        zone_object: None,
+        form,
+        player: Some(p::PlayerLooks { race: 1, class: 1 }),
+        wear: None,
+        social: Some(social),
+        standing: None,
+        companion: None,
+        reach_radius: None,
+        arrival: None,
+    }));
+}
+
+fn session(message: Reply) -> crate::session::messages::ServerMessage {
+    match crate::net::test_wire::received(message) {
+        Some(crate::front::session::SessionEvent::WorldMessage(message)) => message,
+        other => panic!("not a world message: {other:?}"),
+    }
+}
+
+fn marks_of(f: &Fixture, id: u32) -> Vec<&'static str> {
+    let store = f.front.world_entities().unwrap();
+    let (own, entity) = (store.own_entity().unwrap(), store.get(id).unwrap());
+    [
+        "own_clan",
+        "allied_clan",
+        "clan_duty:0",
+        "clan_duty:1",
+        "clan_duty:3",
+    ]
+    .into_iter()
+    .filter(|name| crate::hud::plates::mark(entity, own, name))
+    .collect()
+}
+
+#[test]
+fn t_csc_010_marks_follow_own_record_tags_relations_and_lists() {
+    let mut f = fixture("");
+    f.reply(Reply::EntitySocial(p::EntitySocial {
+        id: 1,
+        social: tag(9, 1, 2, 40, 0, 0),
+    }));
+    f.spawn(2, "Mica", 1, [0.0; 3], Some(tag(9, 3, 2, 40, 0, 0)));
+    f.spawn(3, "Elm", 1, [0.0; 3], Some(tag(11, 1, 2, 40, 0, 0)));
+    f.spawn(4, "Briar", 1, [0.0; 3], Some(tag(12, 4, 2, 0, 0, 0)));
+    f.spawn(5, "Ash", 1, [0.0; 3], Some(tag(0, 0, 0, 0, 0, 0)));
+    // For the local player own_clan means "in a clan" and allied_clan "in an alliance".
+    assert_eq!(marks_of(&f, 1), ["own_clan", "allied_clan", "clan_duty:1"]);
+    assert_eq!(marks_of(&f, 2), ["own_clan", "clan_duty:3"]);
+    assert_eq!(marks_of(&f, 3), ["allied_clan", "clan_duty:1"]);
+    assert!(marks_of(&f, 4).is_empty());
+    assert!(marks_of(&f, 5).is_empty());
+    // A tag change recomputes the marks.
+    f.reply(Reply::EntitySocial(p::EntitySocial {
+        id: 2,
+        social: tag(11, 3, 2, 40, 0, 0),
+    }));
+    assert_eq!(marks_of(&f, 2), ["allied_clan", "clan_duty:3"]);
+
+    let store = f.front.world_entities().unwrap();
+    let test = |lists: &clan::Marks, id, name| lists.test(store.get(id).unwrap(), name);
+    let mut lists = clan::Marks::default();
+    lists.observe(&session(Reply::ClanRelations(p::ClanRelations {
+        relations: vec![
+            p::ClanRelation {
+                clan: 11,
+                kind: p::ClanRelationKind::War,
+            },
+            p::ClanRelation {
+                clan: 12,
+                kind: p::ClanRelationKind::Battle,
+            },
+        ],
+    })));
+    assert!(test(&lists, 3, "clan_war") && !test(&lists, 3, "clan_battle_opponent"));
+    assert!(test(&lists, 4, "clan_battle_opponent") && !test(&lists, 4, "clan_war"));
+    assert!(!test(&lists, 5, "clan_war") && !test(&lists, 5, "clan_battle_opponent"));
+    lists.observe(&session(Reply::ClanRelations(p::ClanRelations {
+        relations: vec![],
+    })));
+    assert!(!test(&lists, 3, "clan_war"));
+    lists.observe(&session(Reply::FriendList(p::FriendList {
+        friends: vec![p::FriendEntry {
+            name: "MICA".into(),
+            online: true,
+            party: false,
+        }],
+    })));
+    lists.observe(&session(Reply::BlockList(p::BlockList {
+        names: vec!["elm".into()],
+    })));
+    assert!(test(&lists, 2, "friend") && !test(&lists, 2, "blocked"));
+    assert!(test(&lists, 3, "blocked") && !test(&lists, 3, "friend"));
+    lists.observe(&session(Reply::FriendStatus(p::FriendStatus {
+        name: "mica".into(),
+        old_name: None,
+        online: false,
+        party: false,
+        removed: true,
+    })));
+    assert!(!test(&lists, 2, "friend"));
+}
+
+fn plate_lines(f: &mut Fixture, id: u32) -> Vec<(String, u32)> {
+    use cs_world::movement::Vec3;
+    let camera = cs_render::shading::Camera::perspective(
+        Vec3::new(0.0, 3.0, 8.0),
+        Vec3::ZERO,
+        Vec3::Y,
+        1.0,
+        4.0 / 3.0,
+        0.1,
+        100.0,
+    )
+    .unwrap();
+    let view = cs_render::hud::world_text::View::new(camera, cs_platform::window::PixelSize::new(640, 480));
+    f.front
+        .world_labels(view, |_| None)
+        .into_iter()
+        .find(|label| label.entity == id)
+        .map(|label| {
+            label
+                .lines
+                .into_iter()
+                .map(|line| (line.text, line.colour))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn t_csc_011_clan_line_needs_a_symbol_version_and_the_minimum_tier() {
+    for needs_symbol in [true, false] {
+        let mut f = fixture(&format!("clans.line_needs_symbol={needs_symbol}"));
+        f.reply(Reply::EntitySocial(p::EntitySocial {
+            id: 1,
+            social: tag(9, 1, 2, 0, 0, 0),
+        }));
+        f.spawn(2, "Mica", 1, [1.0, 0.0, 0.0], Some(tag(9, 3, 2, 0, 1, 0)));
+        f.spawn(3, "Elm", 1, [-1.0, 0.0, 0.0], Some(tag(11, 3, 2, 0, 0, 0)));
+        // hud.plate.clan_min_grade defaults to 2: tier 1 never shows the line.
+        f.spawn(4, "Briar", 1, [0.0, 0.0, 1.0], Some(tag(12, 3, 1, 0, 1, 0)));
+        let line =
+            |f: &mut Fixture, id, name: &str| plate_lines(f, id).into_iter().find(|(text, _)| text == name);
+        assert_eq!(
+            line(&mut f, 2, "Kite 9").map(|(_, colour)| colour),
+            Some(0xff00ff00)
+        );
+        assert_eq!(line(&mut f, 3, "Kite 11").is_some(), !needs_symbol);
+        assert_eq!(line(&mut f, 4, "Kite 12"), None);
+    }
+}
+
+#[test]
+fn t_csc_012_plate_symbols_take_size_placeholder_duty_rank_and_title_places() {
+    let mut f = fixture(
+        r#"
+clans.symbol.size=[8,8]
+clans.symbol.draw_size=[12,10]
+clans.symbol.placeholder="ui/symbol_wait.ktx2"
+clans.duty_symbols=[{duty=1,nation=1,texture="ui/duty_one.ktx2"}]
+rankings.mark_textures=[{mark=5,texture="ui/mark_five.ktx2"},{mark=6,texture="ui/mark_six.ktx2"}]
+rankings.mark_wide=[6]
+clans.title_symbols=[{title=4,texture="ui/title_four.ktx2"}]
+"#,
+    );
+    // Tier 3 has the feature `symbol`, tier 2 does not.
+    f.spawn(2, "Mica", 1, [0.0; 3], Some(tag(9, 3, 3, 0, 2, 0)));
+    f.spawn(3, "Elm", 1, [0.0; 3], Some(tag(9, 3, 3, 0, 2, 6)));
+    f.spawn(4, "Briar", 1, [0.0; 3], Some(tag(9, 3, 3, 0, 2, 5)));
+    f.spawn(5, "Ash", 1, [0.0; 3], Some(tag(11, 3, 2, 0, 2, 5)));
+    f.spawn(6, "Reed", 1, [0.0; 3], Some(tag(9, 1, 3, 0, 2, 5)));
+    f.spawn(7, "Fern", 1, [0.0; 3], Some(tag(12, 3, 3, 0, 0, 0)));
+    f.reply(Reply::EntityStanding(p::EntityStanding {
+        id: 7,
+        standing: p::Standing { title: 4, flags: 0 },
+    }));
+    let symbols = |f: &Fixture, id| {
+        let entity = f.front.world_entities().unwrap().get(id).unwrap();
+        clan::plate_symbols(
+            &f.front.content.profile,
+            &f.front.content.tables,
+            entity,
+            1,
+            10.0,
+            false,
+            |clan, version| f.front.plate_symbol(clan, version),
+        )
+        .into_iter()
+        .map(|symbol| (symbol.asset, symbol.offset, symbol.size, symbol.line))
+        .collect::<Vec<_>>()
+    };
+    let at = |asset: &str, offset| (asset.to_owned(), offset, Some([12.0, 10.0]), 1);
+    // Not yet cached: the placeholder in the symbol's place.
+    assert_eq!(symbols(&f, 2), [at("ui/symbol_wait.ktx2", 10.0)]);
+    // A rank mark beside a qualifying symbol sits 26 px left of the name, 27 for wide marks.
+    assert_eq!(
+        symbols(&f, 3),
+        [at("ui/symbol_wait.ktx2", 10.0), at("ui/mark_six.ktx2", 27.0)]
+    );
+    assert_eq!(
+        symbols(&f, 4),
+        [at("ui/symbol_wait.ktx2", 10.0), at("ui/mark_five.ktx2", 26.0)]
+    );
+    // Without the tier feature the mark takes the symbol's place.
+    assert_eq!(symbols(&f, 5), [at("ui/mark_five.ktx2", 10.0)]);
+    // A listed duty draws its texture instead, and the rank mark is not drawn.
+    assert_eq!(symbols(&f, 6), [at("ui/duty_one.ktx2", 10.0)]);
+    // Version 0 and no rank mark: the title texture where the mark would go.
+    assert_eq!(symbols(&f, 7), [at("ui/title_four.ktx2", 10.0)]);
+    f.reply(Reply::ClanSymbol(p::ClanSymbol {
+        clan: 9,
+        version: 2,
+        width: 8,
+        height: 8,
+        pixels: vec![255; 256],
+    }));
+    assert_eq!(symbols(&f, 2), [at(&crate::m11::symbols::texture_id(9), 10.0)]);
+}
+
+#[test]
+fn t_csc_014_cloak_emblem_form_title_hidden_zone_and_grade_line() {
+    use crate::{m11::clan::cloak, session::messages::state_bits};
+    let mut f = fixture("clans.title_cloak={title=7,cloak=5}\nclans.cloak_hidden_zones=[7]");
+    let worn = |clan, tier, grade, symbol, design, colour| p::SocialTag {
+        clan: Some(p::SocialClan {
+            id: clan,
+            name: "Kite".into(),
+            duty: 3,
+            tier,
+            grade,
+            alliance: 0,
+            symbol,
+            cloak: design,
+            cloak_colour: colour,
+            place: 0,
+        }),
+        mark: 0,
+        room: None,
+    };
+    // Tier 3 has `symbol` and cloak_emblem_max_grade 3.
+    spawn_with(&mut f, 2, 1, 0, None, worn(9, 3, 3, 2, 4, 0x0012_3456));
+    spawn_with(&mut f, 3, 1, 0, None, worn(9, 3, 4, 2, 4, 0));
+    spawn_with(&mut f, 4, 1, 0, None, worn(11, 2, 1, 2, 4, 0));
+    spawn_with(&mut f, 5, 1, 0, Some(1), worn(9, 3, 3, 2, 4, 0));
+    spawn_with(&mut f, 6, 2, 0, None, worn(12, 3, 1, 0, 6, 0));
+    spawn_with(&mut f, 7, 2, state_bits::GM, None, worn(12, 3, 1, 0, 6, 0));
+    spawn_with(
+        &mut f,
+        8,
+        1,
+        0,
+        None,
+        p::SocialTag {
+            clan: None,
+            mark: 0,
+            room: None,
+        },
+    );
+    f.reply(Reply::EntityStanding(p::EntityStanding {
+        id: 8,
+        standing: p::Standing { title: 7, flags: 0 },
+    }));
+    let dress = |f: &Fixture, id, zone| {
+        let store = f.front.world_entities().unwrap();
+        cloak::outfit(
+            &f.front.content,
+            store.get(id).unwrap(),
+            store.own_entity().unwrap(),
+            zone,
+        )
+        .map(|dress| (dress.model, dress.material.colour, dress.material.emblem))
+    };
+    let emblem = Some(crate::m11::symbols::texture_id(9));
+    assert_eq!(dress(&f, 2, 7), Some((410, 0x0012_3456, emblem.clone())));
+    // Grade above the tier's emblem limit, or a tier without `symbol`: the cloak without an emblem.
+    assert_eq!(dress(&f, 3, 7), Some((410, 0, None)));
+    assert_eq!(dress(&f, 4, 7), Some((410, 0, None)));
+    // A player in a form wears no clan cloak.
+    assert_eq!(dress(&f, 5, 7), None);
+    // Other nations wear none in a hidden zone, unless a GM bit is set; elsewhere they do.
+    assert_eq!(dress(&f, 6, 7), None);
+    assert_eq!(dress(&f, 6, 8), Some((630, 0, None)));
+    assert_eq!(dress(&f, 7, 7), Some((630, 0, None)));
+    // The title cloak with colour 0, with or without a clan.
+    assert_eq!(dress(&f, 8, 7), Some((520, 0, None)));
+    f.reply(Reply::EntityStanding(p::EntityStanding {
+        id: 2,
+        standing: p::Standing { title: 7, flags: 0 },
+    }));
+    assert_eq!(dress(&f, 2, 7), Some((520, 0, emblem)));
+    // Grade line: the tier's grade_text with its display_grade, else the design's grade; empty without a tier.
+    let text = crate::hud::Text {
+        profile: &f.front.content.profile,
+        catalog: &f.front.content.strings,
+        language: "en",
+    };
+    let line = |design| cloak::grade_line(text, &f.front.content.tables, design).unwrap_or_default();
+    assert_eq!(line(4), "Grade 5");
+    assert_eq!(line(6), "Grade 6");
+    assert_eq!(line(5), "");
+}
+
+#[test]
+fn t_csc_180_required_strings_show_their_id_and_optional_ones_print_nothing() {
+    // No clan strings at all: required IDs fall back to the bracketed ID (STR-004), optional ones print nothing.
+    let mut f = Fixture::new("clans.create_tier = 2", LAYOUTS, insert_tables);
+    info(&mut f, 1, Some(record(0, false)));
+    f.front.open_clan_page();
+    f.front.advance_clan();
+    assert_eq!(f.text("clan", "Text_clan_MemberCount"), "[clans.no_clan]");
+    roster(&mut f);
+    f.front.advance_clan();
+    assert_eq!(f.text("clan", "Text_clan_MemberCount"), "[clans.member_count]");
+    let lines = f.front.hud().unwrap().lines().len();
+    f.reply(Reply::ClanEvent(p::ClanEvent {
+        kind: p::ClanEventKind::Joined,
+        name: Some("Mica".into()),
+        other: None,
+        value: None,
+    }));
+    assert_eq!(f.front.hud().unwrap().lines().len(), lines);
+    f.requests();
+    f.reply(Reply::ClanInvited(p::ClanInvited {
+        invite: 3,
+        clan: "Glass Kites".into(),
+        inviter: "Mica".into(),
+    }));
+    assert_eq!(box_text(&f), "[clans.invite.question]");
+    f.answer(INVITE, BoxAnswer::Yes);
+    assert_eq!(
+        f.requests(),
+        [Request::ClanInviteAnswer(p::ClanInviteAnswer {
+            invite: 3,
+            accept: true
+        })]
+    );
+    info(&mut f, 0, None);
+    f.front.clan_command("clan_create", "");
+    assert_eq!(f.text("clan_name", "Text_Message"), "[clans.create.prompt]");
+    f.set_entry("clan_name", "Edit_Clan", "Lantern");
+    click(&mut f, "clan_name", "btn_yes");
+    assert_eq!(box_text(&f), "[clans.create.confirm]");
+    f.answer(DECISION, BoxAnswer::Yes);
+    assert_eq!(
+        f.requests(),
+        [Request::ClanCreate(p::ClanCreate {
+            name: "Lantern".into()
+        })]
+    );
+}

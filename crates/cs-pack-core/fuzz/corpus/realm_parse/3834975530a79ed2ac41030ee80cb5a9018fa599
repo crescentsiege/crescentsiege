@@ -1,0 +1,5 @@
+id = "fuzz-realm"
+name = "Syntheticle.invad/"
+build_keys = [{ id = "f2ae)af00359a128", key = "rQ8SBIv1pTnjYW7SkqEdxLAeFMSo3BK2gvKvPs/TzgY=" }]
+crash_url = "https://mple.m"
+log = { host = "login.example.invalid", port = 15100 }

@@ -1,0 +1,785 @@
+#![allow(clippy::unwrap_used)]
+
+use std::f64::consts::FRAC_PI_6;
+
+use cs_profile::{MemorySource, Profile, engine};
+use cs_world::collision::{
+    ArrivalSettings, CellKind, CollisionSettings, DrawnObject, DrawnTriangle, Face, FaceTest, Grid,
+    GroundHeight, GroundPick, HIT_EPSILON, MainCell, MovementObject, MovementObjects, Ray, SubCell, Surfaces,
+    ZoneCollision, object_pick, segment_hit,
+};
+use glam::{Vec2, Vec3};
+
+fn settings() -> CollisionSettings {
+    let profile = Profile::defaults(
+        &engine::profile_schema().unwrap(),
+        &engine::engine_tables().unwrap(),
+    );
+    CollisionSettings::from_profile(&profile).unwrap()
+}
+
+fn loaded_settings(collision: &str, arrival: &str) -> Profile {
+    let source = MemorySource::new()
+        .with("profile/profile.toml", "name = 'synthetic'\nversion = '1.0.0'\nprofile_api = '1.0'\n[parts]\nvalues = ['collision', 'arrival']\n")
+        .with("profile/collision.toml", collision)
+        .with("profile/arrival.toml", arrival);
+    Profile::load(
+        &source,
+        &engine::profile_schema().unwrap(),
+        &engine::engine_tables().unwrap(),
+    )
+    .unwrap()
+}
+
+fn zone(grid: Grid) -> ZoneCollision {
+    let lists = usize::from(grid.sub_cells_per_cell).pow(2);
+    ZoneCollision {
+        grid,
+        ray_top: 16.0,
+        cells: vec![
+            MainCell {
+                kind: CellKind::Normal,
+                face_lists: vec![Vec::new(); lists],
+                arrival_face_lists: Vec::new(),
+            };
+            usize::from(grid.cells_x) * usize::from(grid.cells_z)
+        ],
+        faces: Vec::new(),
+        arrival_faces: None,
+    }
+}
+
+fn single_cell() -> ZoneCollision {
+    zone(Grid {
+        origin: Vec2::splat(-4.0),
+        sub_cell_size: 16.0,
+        sub_cells_per_cell: 1,
+        cells_x: 1,
+        cells_z: 1,
+    })
+}
+
+fn set_faces(zone: &mut ZoneCollision, faces: Vec<Face>) {
+    let cell = zone.cells.first_mut().unwrap();
+    *cell.face_lists.first_mut().unwrap() = (0..faces.len() as u32).collect();
+    zone.faces = faces;
+}
+
+fn set_arrival_faces(zone: &mut ZoneCollision, faces: Vec<Face>) {
+    zone.cells.first_mut().unwrap().arrival_face_lists = vec![(0..faces.len() as u32).collect()];
+    zone.arrival_faces = Some(faces);
+}
+
+fn floor(y: f32, slope: f32) -> Face {
+    Face {
+        vertices: [
+            Vec3::new(-2.0, y - 2.0 * slope, -2.0),
+            Vec3::new(-2.0, y - 2.0 * slope, 6.0),
+            Vec3::new(6.0, y + 6.0 * slope, -2.0),
+        ],
+        flags: 0,
+    }
+}
+
+fn wall(point: Vec3, normal: Vec3, flags: u8) -> Face {
+    let up = 4.0 * Vec3::Y;
+    let side = 4.0 * normal.cross(Vec3::Y);
+    Face {
+        vertices: [
+            point - up - side,
+            point + 2.0 * up - side,
+            point - up + 2.0 * side,
+        ],
+        flags,
+    }
+}
+
+fn assert_point(got: Vec3, expected: Vec3) {
+    assert!(got.abs_diff_eq(expected, 1e-5), "expected {expected}, got {got}");
+}
+
+#[test]
+fn profile_defaults_and_overrides() {
+    assert_eq!(
+        settings(),
+        CollisionSettings {
+            max_cells: 128,
+            step_up: Some(1.0),
+            probe_height: 0.5,
+            move_min_search: 4.0,
+            move_margin: 0.3,
+            camera_gap: 2.0,
+            pick_length: 50.0,
+            pick_steep: 0.643,
+            arrival: ArrivalSettings {
+                check: true,
+                directions: 12,
+                angle_step: FRAC_PI_6,
+                lift: 0.5,
+                back: 1.0,
+                push: 1.0,
+                first_length: 1.2,
+                length: 1.5,
+            },
+        }
+    );
+    let profile = loaded_settings(
+        "step_up = 'none'\nmax_cells = 64\n",
+        "angle_step = -0.5\ncheck = false\n",
+    );
+    let loaded = CollisionSettings::from_profile(&profile).unwrap();
+    assert_eq!(loaded.step_up, None);
+    assert_eq!(loaded.max_cells, 64);
+    assert_eq!(loaded.arrival.angle_step, -0.5);
+    assert!(!loaded.arrival.check);
+    let profile = loaded_settings("step_up = '2.5'\n", "");
+    assert_eq!(
+        CollisionSettings::from_profile(&profile).unwrap().step_up,
+        Some(2.5)
+    );
+    let profile = loaded_settings("step_up = '-2.5'\n", "");
+    assert_eq!(
+        CollisionSettings::from_profile(&profile).unwrap_err().key,
+        "collision.step_up"
+    );
+}
+
+#[test]
+fn t_zon_03_ray_and_segment_thresholds() {
+    let triangle = [Vec3::ZERO, 2.0 * Vec3::Z, 2.0 * Vec3::X];
+    let above = Ray {
+        origin: Vec3::new(0.5, 1.0, 0.5),
+        direction: Vec3::NEG_Y,
+    };
+    let below = Ray {
+        origin: Vec3::new(0.5, -1.0, 0.5),
+        direction: Vec3::Y,
+    };
+    for (ray, front, reversed) in [(above, true, false), (below, false, true)] {
+        assert_eq!(ray.hit(triangle, FaceTest::Front, 0.0).is_some(), front);
+        assert_eq!(ray.hit(triangle, FaceTest::Reversed, 0.0).is_some(), reversed);
+        let hit = ray.hit(triangle, FaceTest::TwoSided, 0.0).unwrap();
+        assert_eq!(hit.t, 1.0);
+        assert_point(hit.normal, Vec3::Y);
+        assert_point(hit.point, Vec3::new(0.5, 0.0, 0.5));
+    }
+    assert_point(
+        below.hit(triangle, FaceTest::Reversed, 0.0).unwrap().normal,
+        Vec3::NEG_Y,
+    );
+    for point in [
+        Vec3::ZERO,
+        2.0 * Vec3::Z,
+        2.0 * Vec3::X,
+        Vec3::X + Vec3::Z,
+        Vec3::X,
+        Vec3::Z,
+    ] {
+        let ray = Ray {
+            origin: point + Vec3::Y,
+            direction: Vec3::NEG_Y,
+        };
+        assert_point(ray.hit(triangle, FaceTest::Front, 0.0).unwrap().point, point);
+    }
+    let outside = Ray {
+        origin: Vec3::new(1.001, 1.0, 1.0),
+        ..above
+    };
+    assert!(outside.hit(triangle, FaceTest::Front, 0.0).is_none());
+    let parallel = Ray {
+        direction: Vec3::X,
+        ..above
+    };
+    assert!(parallel.hit(triangle, FaceTest::TwoSided, 0.0).is_none());
+
+    let cutoff = HIT_EPSILON as f32;
+    for (width, accepted) in [
+        (cutoff.next_down(), false),
+        (cutoff, true),
+        (cutoff.next_up(), true),
+    ] {
+        let tiny = [Vec3::ZERO, Vec3::Z, width * Vec3::X];
+        let top = Ray {
+            origin: Vec3::Y,
+            direction: Vec3::NEG_Y,
+        };
+        let bottom = Ray {
+            origin: Vec3::NEG_Y,
+            direction: Vec3::Y,
+        };
+        assert_eq!(top.hit(tiny, FaceTest::Front, 0.0).is_some(), accepted);
+        assert_eq!(top.hit(tiny, FaceTest::TwoSided, 0.0).is_some(), accepted);
+        assert_eq!(bottom.hit(tiny, FaceTest::Reversed, 0.0).is_some(), accepted);
+        assert_eq!(bottom.hit(tiny, FaceTest::TwoSided, 0.0).is_some(), accepted);
+    }
+    let near = Ray {
+        origin: cutoff * Vec3::Y,
+        direction: Vec3::NEG_Y,
+    };
+    assert!(near.hit(triangle, FaceTest::Front, HIT_EPSILON).is_some());
+    assert!(
+        near.hit(triangle, FaceTest::Front, HIT_EPSILON.next_up())
+            .is_none()
+    );
+    let on_face = Ray {
+        origin: Vec3::ZERO,
+        direction: Vec3::NEG_Y,
+    };
+    assert!(on_face.hit(triangle, FaceTest::Front, 0.0).is_some());
+    assert!(on_face.hit(triangle, FaceTest::Front, HIT_EPSILON).is_none());
+
+    let face = wall(Vec3::X, Vec3::NEG_X, 0).vertices;
+    for (end_x, t_min, expected) in [
+        (0.0, 0.0, false),
+        (0.9, 0.0, false),
+        (1.0, 0.0, false),
+        (1.1, 0.0, true),
+        (1.0, HIT_EPSILON, true),
+        (1.0 - cutoff * 0.5, HIT_EPSILON, true),
+        (1.0 - cutoff * 2.0, HIT_EPSILON, false),
+        (0.75, 0.25, false), // t - L equals t_min.
+    ] {
+        assert_eq!(
+            segment_hit(Vec3::ZERO, end_x * Vec3::X, face, FaceTest::Front, t_min).is_some(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn t_zon_03_twenty_hand_computed_walks() {
+    let long = zone(Grid {
+        origin: Vec2::ZERO,
+        sub_cell_size: 1.0,
+        sub_cells_per_cell: 1,
+        cells_x: 130,
+        cells_z: 1,
+    });
+    let mut zone = zone(Grid {
+        origin: Vec2::new(10.0, -4.0),
+        sub_cell_size: 1.0,
+        sub_cells_per_cell: 2,
+        cells_x: 2,
+        cells_z: 2,
+    });
+    let world = |(x, z)| Vec3::new(10.0 + x, 0.0, -4.0 + z);
+    let default_cap = settings().max_cells;
+    type Case = ((f32, f32), (f32, f32), usize, &'static [(u32, u32)]);
+    let cases: [Case; 20] = [
+        (
+            (0.25, 0.25),
+            (3.75, 0.25),
+            default_cap,
+            &[(0, 0), (1, 0), (2, 0), (3, 0)],
+        ),
+        (
+            (3.75, 0.25),
+            (0.25, 0.25),
+            default_cap,
+            &[(3, 0), (2, 0), (1, 0), (0, 0)],
+        ),
+        (
+            (0.25, 0.25),
+            (0.25, 3.75),
+            default_cap,
+            &[(0, 0), (0, 1), (0, 2), (0, 3)],
+        ),
+        (
+            (0.25, 3.75),
+            (0.25, 0.25),
+            default_cap,
+            &[(0, 3), (0, 2), (0, 1), (0, 0)],
+        ),
+        (
+            (0.5, 0.5),
+            (3.5, 3.5),
+            default_cap,
+            &[
+                (0, 0),
+                (1, 0),
+                (0, 1),
+                (1, 1),
+                (2, 1),
+                (1, 2),
+                (2, 2),
+                (3, 2),
+                (2, 3),
+                (3, 3),
+            ],
+        ),
+        (
+            (3.5, 3.5),
+            (0.5, 0.5),
+            default_cap,
+            &[
+                (3, 3),
+                (2, 2),
+                (3, 2),
+                (2, 3),
+                (1, 1),
+                (2, 1),
+                (1, 2),
+                (0, 0),
+                (1, 0),
+                (0, 1),
+            ],
+        ),
+        (
+            (0.5, 3.5),
+            (3.5, 0.5),
+            default_cap,
+            &[
+                (0, 3),
+                (0, 2),
+                (1, 2),
+                (1, 3),
+                (1, 1),
+                (2, 1),
+                (2, 2),
+                (2, 0),
+                (3, 0),
+                (3, 1),
+            ],
+        ),
+        (
+            (3.5, 0.5),
+            (0.5, 3.5),
+            default_cap,
+            &[
+                (3, 0),
+                (2, 0),
+                (2, 1),
+                (3, 1),
+                (1, 1),
+                (1, 2),
+                (2, 2),
+                (0, 2),
+                (0, 3),
+                (1, 3),
+            ],
+        ),
+        (
+            (1.0, 1.0),
+            (0.25, 0.25),
+            default_cap,
+            &[(0, 0), (1, 0), (0, 1), (1, 1)],
+        ),
+        ((1.0, 1.0), (1.75, 1.75), default_cap, &[(1, 1)]),
+        (
+            (0.25, 0.25),
+            (1.0, 1.0),
+            default_cap,
+            &[(0, 0), (1, 0), (0, 1), (1, 1)],
+        ),
+        (
+            (0.25, 2.0),
+            (3.75, 2.0),
+            default_cap,
+            &[(0, 2), (1, 2), (2, 2), (3, 2)],
+        ),
+        (
+            (2.0, 3.75),
+            (2.0, 0.25),
+            default_cap,
+            &[(2, 3), (2, 2), (2, 1), (2, 0)],
+        ),
+        ((2.0, 2.0), (2.0, 2.0), default_cap, &[(2, 2)]),
+        ((4.0, 2.0), (4.0, 2.0), default_cap, &[]),
+        (
+            (-2.0, 0.5),
+            (6.0, 0.5),
+            default_cap,
+            &[(0, 0), (1, 0), (2, 0), (3, 0)],
+        ),
+        ((-1.0, 1.0), (1.0, -1.0), default_cap, &[(0, 0)]),
+        ((-2.0, -1.0), (6.0, -0.25), default_cap, &[]),
+        ((0.5, 0.5), (3.5, 3.5), 3, &[(0, 0), (1, 0), (0, 1)]),
+        ((4.0, 0.25), (4.0, 3.75), default_cap, &[]),
+    ];
+    for (number, (a, b, cap, expected)) in cases.into_iter().enumerate() {
+        let actual: Vec<_> = zone
+            .walk_sub_cells(world(a), world(b), false, cap)
+            .into_iter()
+            .map(|cell| (cell.i, cell.j))
+            .collect();
+        assert_eq!(actual, expected, "segment {}: {a:?} to {b:?}", number + 1);
+    }
+    let origin = world((2.0, 2.0));
+    assert_eq!(
+        zone.walk_sub_cells(origin, origin + Vec3::Y, false, default_cap),
+        [SubCell { i: 2, j: 2 }]
+    );
+    zone.cells.get_mut(0).unwrap().kind = CellKind::Absent;
+    zone.cells.get_mut(1).unwrap().kind = CellKind::NoCamera;
+    let (start, end) = (world((0.5, 0.5)), world((3.5, 3.5)));
+    assert_eq!(
+        zone.walk_sub_cells(start, end, false, 1),
+        [SubCell { i: 2, j: 1 }]
+    );
+    assert_eq!(zone.walk_sub_cells(start, end, true, 1), [SubCell { i: 1, j: 2 }]);
+    assert!(zone.walk_sub_cells(start, end, false, 0).is_empty());
+    assert!(zone.walk_sub_cells(start, start, false, default_cap).is_empty());
+
+    assert_eq!(
+        long.walk_sub_cells(Vec3::ZERO, 130.0 * Vec3::X, false, default_cap),
+        (0..128).map(|i| SubCell { i, j: 0 }).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn t_zon_04_surfaces_and_ground_height() {
+    let mut zone = single_cell();
+    let mut ceiling = floor(7.0, 0.0);
+    ceiling.vertices.swap(1, 2);
+    set_faces(
+        &mut zone,
+        vec![floor(1.0, 0.0), floor(5.0, 0.0), ceiling, floor(17.0, 0.0)],
+    );
+    let mut settings = settings();
+    let xz = Vec2::ZERO;
+    for (reference, step_up, nearest) in [
+        (3.75, Some(1.0), Some(1.0)),
+        (3.75, None, Some(5.0)),
+        (4.0, Some(1.0), Some(5.0)),
+        (3.0, None, Some(5.0)),
+        (-0.25, Some(1.0), None),
+    ] {
+        assert_eq!(
+            zone.surfaces(xz, reference, step_up),
+            Surfaces {
+                highest: Some(5.0),
+                nearest
+            }
+        );
+    }
+    assert_eq!(
+        zone.ground_height(xz, 3.75, &settings, |_| Some(2.0)),
+        Some(GroundHeight {
+            height: 2.0,
+            on_object: false
+        })
+    );
+    assert_eq!(
+        zone.ground_height(xz, 3.75, &settings, |_| Some(1.0)),
+        Some(GroundHeight {
+            height: 1.0,
+            on_object: false
+        })
+    );
+    settings.step_up = None;
+    assert_eq!(
+        zone.ground_height(xz, 3.75, &settings, |_| Some(2.0)),
+        Some(GroundHeight {
+            height: 5.0,
+            on_object: true
+        })
+    );
+    assert_eq!(
+        zone.ground_height(xz, 3.75, &settings, |_| None),
+        Some(GroundHeight {
+            height: 5.0,
+            on_object: true
+        })
+    );
+    assert_eq!(
+        zone.ground_height(Vec2::splat(-8.0), 3.75, &settings, |_| None),
+        None
+    );
+}
+
+#[test]
+fn t_zon_05_probe_camera_and_line_of_sight() {
+    let mut zone = single_cell();
+    let mut settings = settings();
+    set_faces(&mut zone, vec![wall(Vec3::X, Vec3::NEG_X, Face::WALL)]);
+    let probe = zone.movement_probe(Vec3::ZERO, Vec3::X, 0.75, &settings, None);
+    assert!(probe.blocked);
+    let hit = probe.hit.unwrap();
+    assert_eq!(hit.t, 1.0);
+    assert_point(hit.normal, Vec3::NEG_X);
+    assert!(
+        !zone
+            .movement_probe(Vec3::ZERO, Vec3::X, 0.5, &settings, None)
+            .blocked
+    );
+    settings.move_margin = 0.25;
+    assert!(
+        !zone
+            .movement_probe(Vec3::ZERO, Vec3::X, 0.75, &settings, None)
+            .blocked
+    );
+    assert!(
+        zone.movement_probe(Vec3::ZERO, Vec3::Z, 2.0, &settings, None)
+            .hit
+            .is_none()
+    );
+    settings.move_min_search = 1.0;
+    assert!(
+        zone.movement_probe(Vec3::ZERO, Vec3::X, 1.0, &settings, None)
+            .hit
+            .is_none()
+    );
+
+    let look = Vec3::Y * 0.5;
+    let close = look + 2.0 * Vec3::X;
+    let far = look + 3.0 * Vec3::X;
+    assert_point(zone.camera_eye(look, close, 0.5, &settings, |_| None), close);
+    assert_point(
+        zone.camera_eye(look, far, 0.5, &settings, |_| None),
+        look + Vec3::X,
+    );
+    let raised = zone.camera_eye(look, far, 0.5, &settings, |xz| {
+        assert_eq!(xz, Vec2::new(3.0, 0.0));
+        Some(2.0)
+    });
+    assert_point(raised, Vec3::new(1.0, 0.5 + 2.0 / 3.0, 0.0));
+    zone.cells.first_mut().unwrap().kind = CellKind::NoCamera;
+    assert_point(zone.camera_eye(look, far, 0.5, &settings, |_| None), far);
+    assert!(zone.line_of_sight_blocked(look, far, &settings));
+    assert!(zone.line_of_sight_blocked(far, look, &settings));
+    assert!(!zone.line_of_sight_blocked(look, look + Vec3::X, &settings));
+    assert!(!zone.line_of_sight_blocked(look, look, &settings));
+}
+
+#[test]
+fn t_zon_05_movement_object_fallback_uses_camera_order() {
+    let mut zone = single_cell();
+    let settings = settings();
+    let nearest = [wall(Vec3::X, Vec3::NEG_X, 0).vertices];
+    let first = [
+        wall(3.0 * Vec3::X, Vec3::NEG_X, 0).vertices,
+        wall(2.0 * Vec3::X, Vec3::NEG_X, 0).vertices,
+    ];
+    let back = [wall(Vec3::X, Vec3::X, 0).vertices];
+    let objects = [
+        MovementObject {
+            position: Vec3::ZERO,
+            world_radius: 1.0,
+            triangles: &nearest,
+        },
+        MovementObject {
+            position: 3.0 * Vec3::Z,
+            world_radius: 3.0,
+            triangles: &first,
+        },
+        MovementObject {
+            position: 4.0 * Vec3::Z,
+            world_radius: 4.0,
+            triangles: &back,
+        },
+        MovementObject {
+            position: 5.0 * Vec3::Z,
+            world_radius: 4.0,
+            triangles: &nearest,
+        },
+    ];
+    let objects = Some(MovementObjects {
+        camera: 5.0 * Vec3::Z,
+        objects: &objects,
+    });
+    let probe = zone.movement_probe(Vec3::ZERO, Vec3::X, 1.0, &settings, objects);
+    assert_eq!(probe.hit.unwrap().t, 2.0);
+    assert!(!probe.blocked);
+    set_faces(&mut zone, vec![wall(3.5 * Vec3::X, Vec3::NEG_X, 0)]);
+    zone.cells.first_mut().unwrap().kind = CellKind::NoCamera;
+    assert_eq!(
+        zone.movement_probe(Vec3::ZERO, Vec3::X, 1.0, &settings, objects)
+            .hit
+            .unwrap()
+            .t,
+        3.5
+    );
+}
+
+#[test]
+fn t_zon_06_ground_pick() {
+    let mut zone = single_cell();
+    let mut settings = settings();
+    let top = Ray {
+        origin: 2.0 * Vec3::Y,
+        direction: Vec3::NEG_Y,
+    };
+    let bottom = Ray {
+        origin: -2.0 * Vec3::Y,
+        direction: Vec3::Y,
+    };
+    for (slope, back_hit) in [(0.5, true), (2.0, false)] {
+        set_faces(&mut zone, vec![floor(0.0, slope)]);
+        for (ray, expect_hit) in [(top, true), (bottom, back_hit)] {
+            let result = zone.ground_pick(ray, &settings, || None);
+            assert_eq!(result.is_some(), expect_hit);
+            if let Some(GroundPick::Zone(hit)) = result {
+                assert_point(hit.point, Vec3::ZERO);
+            }
+        }
+    }
+    assert_eq!(
+        zone.ground_pick(top, &settings, || Some(Vec3::Y)),
+        Some(GroundPick::Terrain(Vec3::Y))
+    );
+    assert!(matches!(
+        zone.ground_pick(top, &settings, || Some(Vec3::NEG_Y)),
+        Some(GroundPick::Zone(_))
+    ));
+    assert_eq!(
+        zone.ground_pick(bottom, &settings, || Some(Vec3::Y)),
+        Some(GroundPick::Terrain(Vec3::Y))
+    );
+    settings.pick_length = 2.0;
+    assert!(zone.ground_pick(top, &settings, || None).is_some());
+    settings.pick_length = 1.5;
+    assert!(zone.ground_pick(top, &settings, || None).is_none());
+}
+
+#[test]
+fn t_zon_06_object_pick() {
+    let ray = Ray {
+        origin: Vec3::ZERO,
+        direction: Vec3::X,
+    };
+    let triangle = |x: f32, normal, two_sided| DrawnTriangle {
+        vertices: wall(x * Vec3::X, normal, 0).vertices,
+        two_sided,
+    };
+    let near = [triangle(1.0, Vec3::NEG_X, false)];
+    let event = [triangle(0.5, Vec3::X, false), triangle(2.0, Vec3::X, true)];
+    let clipped = [
+        triangle(-1.0, Vec3::NEG_X, false),
+        triangle(0.0, Vec3::NEG_X, false),
+    ];
+    let tied = [triangle(1.0, Vec3::NEG_X, false)];
+    let objects = [
+        DrawnObject {
+            position: 2.0 * Vec3::X,
+            event_id: 17,
+            triangles: &event,
+        },
+        DrawnObject {
+            position: Vec3::ZERO,
+            event_id: 19,
+            triangles: &clipped,
+        },
+        DrawnObject {
+            position: 4.0 * Vec3::X,
+            event_id: 0,
+            triangles: &tied,
+        },
+        DrawnObject {
+            position: 3.0 * Vec3::X,
+            event_id: 0,
+            triangles: &near,
+        },
+    ];
+    let hit = object_pick(ray, Vec3::NEG_X, &objects, false).unwrap();
+    assert_eq!((hit.object_index, hit.hit.t), (3, 1.0));
+    let hit = object_pick(ray, Vec3::NEG_X, &objects, true).unwrap();
+    assert_eq!((hit.object_index, hit.hit.t), (0, 2.0));
+    assert!(object_pick(ray, Vec3::NEG_X, objects.get(1..2).unwrap(), true).is_none());
+}
+
+#[test]
+fn t_zon_07_arrival_walls_ordinary_corner_and_open() {
+    let mut settings = settings();
+    let position = 0.25 * Vec3::Y;
+    let terrain = |_| Some(2.0);
+    let mut extra = single_cell();
+    set_arrival_faces(&mut extra, vec![wall(0.8 * Vec3::X, Vec3::X, 0)]);
+    let mut ordinary = single_cell();
+    set_faces(&mut ordinary, vec![wall(-0.25 * Vec3::X, Vec3::X, Face::ARRIVAL)]);
+    let mut corner = single_cell();
+    set_arrival_faces(
+        &mut corner,
+        vec![
+            wall(0.5 * Vec3::X, Vec3::X, Face::WALL),
+            wall(-0.5 * Vec3::Z, Vec3::NEG_Z, Face::WALL),
+        ],
+    );
+    let mut open = single_cell();
+    set_faces(&mut open, vec![wall(-0.25 * Vec3::X, Vec3::X, Face::WALL)]);
+    for (angle, corner_push) in [(FRAC_PI_6, Vec3::NEG_X), (-FRAC_PI_6, Vec3::Z)] {
+        settings.arrival.angle_step = angle;
+        assert_point(
+            extra.check_arrival(position, Vec3::X, &settings, terrain),
+            2.0 * Vec3::Y - Vec3::X,
+        );
+        assert_point(
+            ordinary.check_arrival(position, Vec3::X, &settings, terrain),
+            2.0 * Vec3::Y - Vec3::X,
+        );
+        assert_point(
+            corner.check_arrival(position, Vec3::Z, &settings, terrain),
+            2.0 * Vec3::Y + corner_push,
+        );
+        assert_point(
+            open.check_arrival(position, Vec3::X, &settings, terrain),
+            position,
+        );
+    }
+    assert_point(
+        extra.check_arrival(position, Vec3::X, &settings, |_| None),
+        position - Vec3::X,
+    );
+    set_faces(&mut extra, vec![floor(1.0, 0.0)]);
+    assert_point(
+        extra.check_arrival(position, Vec3::X, &settings, |_| Some(0.0)),
+        Vec3::Y - Vec3::X,
+    );
+    settings.arrival.check = false;
+    assert_point(
+        extra.check_arrival(position, Vec3::X, &settings, terrain),
+        position,
+    );
+}
+
+#[test]
+fn t_zon_07_arrival_list_order_and_fixed_probe_per_direction() {
+    let mut settings = settings();
+    settings.arrival.directions = 1;
+    let mut ordinary = single_cell();
+    let diagonal = Vec3::new(0.2, 0.0, 0.96_f32.sqrt());
+    let x_wall = wall(0.1 * Vec3::X, Vec3::X, Face::ARRIVAL);
+    let diagonal_wall = wall(0.3 * Vec3::X, diagonal, Face::ARRIVAL);
+    set_faces(&mut ordinary, vec![x_wall, diagonal_wall]);
+    assert_point(
+        ordinary.check_arrival(Vec3::ZERO, Vec3::X, &settings, |_| None),
+        Vec3::NEG_X,
+    );
+    ordinary
+        .cells
+        .first_mut()
+        .unwrap()
+        .face_lists
+        .first_mut()
+        .unwrap()
+        .reverse();
+    assert_point(
+        ordinary.check_arrival(Vec3::ZERO, Vec3::X, &settings, |_| None),
+        -diagonal,
+    );
+
+    let mut split = zone(Grid {
+        origin: Vec2::new(-0.875, -0.5),
+        sub_cell_size: 1.0,
+        sub_cells_per_cell: 1,
+        cells_x: 2,
+        cells_z: 1,
+    });
+    set_faces(&mut split, vec![x_wall, diagonal_wall]);
+    split.cells.get_mut(0).unwrap().face_lists = vec![vec![0]];
+    split.cells.get_mut(1).unwrap().face_lists = vec![vec![1, 0]];
+    assert_point(
+        split.check_arrival(Vec3::ZERO, Vec3::X, &settings, |_| None),
+        -Vec3::X - diagonal,
+    );
+
+    // The second signed distance is -0.5, below the first distance of -0.15.
+    split.grid.origin.x = -1.625;
+    split.faces = vec![
+        wall(-0.75 * Vec3::X, diagonal, Face::ARRIVAL),
+        wall(-0.5 * Vec3::X, Vec3::X, Face::ARRIVAL),
+    ];
+    assert_point(
+        split.check_arrival(Vec3::ZERO, Vec3::X, &settings, |_| None),
+        -diagonal - Vec3::X,
+    );
+}

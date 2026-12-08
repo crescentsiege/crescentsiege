@@ -1,0 +1,11 @@
+format = 1
+
+[sky]
+sunind = "sun_disc"
+durat= 1
+
+[sky]
+sun_disc = "sky/disc.ktx2"
+sun_glow = "skon = 40
+y/glow.colour = #967012FF"
+sizktxe

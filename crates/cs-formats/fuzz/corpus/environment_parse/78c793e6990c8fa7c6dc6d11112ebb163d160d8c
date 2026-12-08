@@ -1,0 +1,9 @@
+format = 1
+
+[.ktx2y/snow.ktx2"
+petal_textures = ["sky/petal.ktx2"]
+
+[[weather.clouds]]
+above = -1
+textures = [1, 0]
+ = { densitength ="""""""""""""""""""" [1, 0] }

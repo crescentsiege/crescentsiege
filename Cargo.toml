@@ -1,0 +1,65 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+exclude = ["crates/*/fuzz"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/crescentsiege/crescentsiege"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+indexing_slicing = "warn"
+
+# Shared dependency versions. Crates opt in with `name.workspace = true`.
+# A crate that needs a new dependency may add it to its own Cargo.toml with an
+# explicit version; shared versions move here when a second crate needs them.
+[workspace.dependencies]
+cs-formats = { path = "crates/cs-formats" }
+cs-pack-core = { path = "crates/cs-pack-core" }
+cs-profile = { path = "crates/cs-profile" }
+cs-platform = { path = "crates/cs-platform" }
+
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+toml = "1.2.3"
+thiserror = "2.0.21"
+blake3 = "1.8.8"
+zstd = "0.14.5"
+ed25519-dalek = { version = "3.0.0", features = ["pkcs8", "pem", "rand_core"] }
+base64 = "0.23.1"
+hex = "0.4.3"
+semver = { version = "1.0.28", features = ["serde"] }
+globset = "0.4.22"
+csv = "1.4.0"
+clap = { version = "4.6.10", features = ["derive"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tracing-appender = "0.2.5"
+time = { version = "0.3.55", features = ["formatting", "macros"] }
+tempfile = "3.27.0"
+proptest = "1.12.0"
+criterion = "0.8.2"
+winit = "0.30.13"
+# Q-003: Vulkan, Metal and DX12 only; no GLES or WebGPU backends.
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "parking_lot", "dx12", "metal", "vulkan", "wgsl"] }
+pollster = "1.0.3"
+directories = "6.0.0"
+sysinfo = "0.40.5"
+arboard = "3.7.0"
+webbrowser = "1.2.8"
+
+[profile.release]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 1

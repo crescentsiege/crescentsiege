@@ -1,0 +1,18 @@
+items.cannot_equip = "This item cannot be equipped."
+items.destroy_confirm = "Destroy this item?"
+items.fixture_credit = "Fixture credit"
+items.fixture_familiar = "Fixture familiar"
+
+[items.count]
+quantity = "Quantity"
+
+[items.stall]
+cannot = "You cannot open a stall now."
+price_prompt = "Enter the unit price."
+confirm_price = "List {count} × {item} at {price:int:grouped} each, for {total:int:grouped}?"
+confirm_buy = "Buy {count} × {item} at {price:int:grouped} each, for {total:int:grouped}?"
+quit_confirm = "Close your stall?"
+
+[items.mall]
+balance = "Points {balance:int:grouped}"
+confirm = "Buy {count} × {item} for {price:int:grouped} points? Balance {balance:int:grouped}."

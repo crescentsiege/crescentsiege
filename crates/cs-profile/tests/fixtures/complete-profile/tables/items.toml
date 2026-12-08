@@ -1,0 +1,8 @@
+[[row]]
+id = 9
+name = "items.fixture_familiar"
+icon = "textures/fixture.png"
+category = "other"
+wear = "none"
+familiar = "familiar"
+familiar_kind = 2

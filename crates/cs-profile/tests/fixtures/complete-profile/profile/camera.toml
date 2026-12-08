@@ -1,0 +1,38 @@
+views = ["behind", "orbit"]
+start_view = "behind"
+click_to_move = ["behind"]
+look_height = 0.75
+behind.distance = 2.5
+front.distance = 3.5
+first_person.drop = 0.15
+first_person.draw_self = false
+pitch_min = -0.7
+pitch_max = 1.0
+orbit.pitch_min = 0.1
+orbit.pitch_max = 1.0
+orbit.pitch_start = 0.35
+orbit.start_yaw = 0.1
+orbit.key_pitch_rate = 1.1
+zoom_min = 0.5
+zoom_max = 1.5
+orbit.distance_min = 2.5
+orbit.distance_max = 12.0
+orbit.distance_start = 8.0
+orbit.zoom_metres = 4.5
+wheel_step = 0.15
+free.max = 220.0
+orbit.form_end_rate = 15.0
+orbit.form_end_below = 12.0
+orbit.form_end_rest = 8.0
+
+fov = 1.0
+near = 0.25
+
+[shake]
+amplitude = 4.0
+frequency = 1.5
+offset = 0.75
+rates = [4.0, 2.0, 3.0]
+bands = [0.25, 1.0]
+end = 5.0
+look_factor = 1.5

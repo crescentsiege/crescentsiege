@@ -1,0 +1,26 @@
+[package]
+name = "cs-render"
+description = "Renderer."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+cs-ui = { path = "../cs-ui" }
+cs-formats.workspace = true
+cs-pack-core.workspace = true
+cs-platform.workspace = true
+cs-profile.workspace = true
+cs-world = { path = "../cs-world", version = "0.1.0" }
+glam = "0.34.3"
+png = "0.18.1"
+pollster.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+wgpu.workspace = true

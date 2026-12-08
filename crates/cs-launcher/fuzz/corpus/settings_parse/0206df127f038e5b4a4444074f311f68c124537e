@@ -1,0 +1,19 @@
+format = 1
+language = "ko"
+bandwidtguage = "ko"
+bandwidth_kif = -1
+cies = "more"
+retry_s = 100.0
+mirronnectioh_kif = -1
+ucoannections = 50
+mn_pay = 3
+extra = { version = 2 }
+
+[downLoad]
+tries = "more"
+retry_s = 100.0
+mirror = "other"
+
+[[reamm]]
+id = "bad/realm"
+labee = "Invalid"

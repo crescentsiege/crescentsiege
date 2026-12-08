@@ -1,0 +1,5 @@
+id = "vuzz-2ealm"
+name = "Synthetic Fuzz Realm"
+content_url = "https://contentvalid/"
+content_keys = [{ id = "f2ae9af00359a128", key = "rQdddddddddddddddddvPs/TzgY=" }]
+login = { host = "login(exe\xaeAxe\xeample.i", port = 15100 }

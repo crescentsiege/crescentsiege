@@ -1,0 +1,10 @@
+[roles.ui]
+regular = { asset = "fonts/colleciton.ttc", index = 1 }
+]
+regular = { asset = "fonts/collection.ttc", index = 1 }
+size
+shaping = "tf"
+plain"
+mode = "crisp"
+fallback = ["cjk"]
+shadow = { colour = 0x80102030, off

@@ -1,0 +1,1448 @@
+//! Table-driven item service windows (IWN-086–089).
+
+mod playback;
+mod rows;
+
+use std::{collections::BTreeMap, mem};
+
+use cs_formats::layout::NodeKind;
+use cs_profile::engine::items_ui::{CellRole, Service as UiRules, ServiceCellRole, ServiceFailure};
+use cs_ui::{
+    BoxAnswer, NodeId, UiFrame,
+    input::{ButtonState, KeyboardEvent, LogicalKey, NamedKey},
+    windows::{WindowId, WindowManager},
+};
+use cs_world::effects::random::Pcg32;
+
+use self::{
+    playback::{Cover, Playback, Roulette, Timings},
+    rows::{Animation, Row, Text},
+};
+use super::{
+    Windows,
+    core::{self, Cell, Core, Data, Gesture, Place, Source, place, pos},
+    inventory::{self, Effect},
+    moves::AreaKind,
+    npc::controls,
+};
+use crate::m10::service_help::{Help, HelpAction};
+use crate::session::messages::{
+    ClientMessage, EntityId, ItemCode, ItemInst, NpcWindow, ServerMessage, ServiceAction, ServiceInput,
+    ServiceItem,
+};
+
+pub(crate) const CONFIRM: &str = "items.service.confirm";
+const COVERS: [&str; 2] = ["img_cover_01", "img_cover_02"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct RoleCell {
+    role: u8,
+    index: u8,
+}
+
+#[derive(Debug, Default)]
+pub struct Service {
+    session: Option<Session>,
+    pending_open: Option<(EntityId, u16)>,
+}
+
+#[derive(Debug)]
+struct Session {
+    npc: EntityId,
+    id: u16,
+    row: Row,
+    rules: UiRules,
+    window: WindowId,
+    staged: BTreeMap<RoleCell, ServiceInput>,
+    revision: u64,
+    request: Option<Request>,
+    confirming: bool,
+    playback: Option<Playback>,
+    roulette: Option<Roulette>,
+    cover: Cover,
+    result: Option<ResultItem>,
+    settled_prompt: Option<Option<String>>,
+    rolling_prompt: bool,
+    help: Option<WindowId>,
+    help_page: Option<Help>,
+    clear_text: bool,
+}
+
+#[derive(Debug)]
+struct Request {
+    seq: u16,
+    action: ServiceAction,
+    failure_matches: Vec<bool>,
+}
+
+impl Request {
+    fn matches(&self, seq: u16, action: ServiceAction) -> bool {
+        self.seq == seq && self.action == action
+    }
+}
+
+fn matching_failure<'a>(
+    failures: &'a [ServiceFailure],
+    matches: &[bool],
+    code: ItemCode,
+) -> Option<&'a ServiceFailure> {
+    failures.iter().zip(matches).find_map(|(row, matches)| {
+        (*matches && row.code.as_deref().is_none_or(|name| Some(name) == code.name())).then_some(row)
+    })
+}
+
+#[derive(Debug)]
+struct ResultItem {
+    item: ServiceItem,
+    action: ServiceAction,
+    animation: Animation,
+}
+
+impl Service {
+    pub(crate) fn accepts(&self, message: &ServerMessage) -> bool {
+        match message {
+            ServerMessage::ServiceResult {
+                seq, service, action, ..
+            } => self.session.as_ref().is_some_and(|session| {
+                session.id == *service
+                    && session
+                        .request
+                        .as_ref()
+                        .is_some_and(|request| request.matches(*seq, *action))
+            }),
+            _ => true,
+        }
+    }
+
+    pub(crate) fn observe(
+        &mut self,
+        core: &mut Core,
+        ui: &mut WindowManager,
+        windows: &Windows,
+        data: &Data<'_>,
+        message: &ServerMessage,
+        now: f64,
+    ) -> Vec<Effect> {
+        match message {
+            ServerMessage::ServiceOpen { npc, service } => {
+                let effects = self.close(core, ui, false);
+                self.open(core, ui, windows, data, *npc, *service);
+                effects
+            }
+            ServerMessage::NpcWindowClose {
+                npc,
+                window: NpcWindow::Service,
+                code,
+                detail,
+            } if self.session.as_ref().is_some_and(|session| session.npc == *npc)
+                || self
+                    .pending_open
+                    .is_some_and(|(pending_npc, _)| pending_npc == *npc) =>
+            {
+                controls::notice(
+                    core,
+                    controls::refusal_text(data, NpcWindow::Service, *code, detail.as_ref()),
+                    data.fail_colour(),
+                );
+                self.close(core, ui, false)
+            }
+            ServerMessage::ZoneChange { .. } => self.close(core, ui, false),
+            ServerMessage::ServiceResult {
+                seq,
+                service,
+                action,
+                code,
+                outcome,
+                result,
+                detail,
+                ..
+            } => {
+                let Some(session) = self.session.as_mut().filter(|s| {
+                    s.id == *service
+                        && s.request
+                            .as_ref()
+                            .is_some_and(|request| request.matches(*seq, *action))
+                }) else {
+                    return Vec::new();
+                };
+                let Some(request) = session.request.take() else {
+                    return Vec::new();
+                };
+                session.rolling_prompt = false;
+                if *code != ItemCode::Ok {
+                    let row = matching_failure(&session.rules.failures, &request.failure_matches, *code);
+                    let text = match (detail, row) {
+                        (Some(detail), _) => Some(data.detail_text(detail)),
+                        (None, Some(row)) if row.text.is_empty() => None,
+                        (None, Some(row)) => data.text(&row.text, &[]),
+                        (None, None) => data.failure_text(Some("service_request"), *code, None),
+                    };
+                    let colour = row
+                        .and_then(|row| row.colour)
+                        .unwrap_or_else(|| data.fail_colour());
+                    controls::notice(core, text.clone(), colour);
+                    session.reset();
+                    session.settled_prompt = Some(text);
+                    return Vec::new();
+                }
+                if *action == ServiceAction::Perform {
+                    session.staged.clear();
+                    session.clear_text = true;
+                }
+                let mut animation = Animation::None;
+                session.settled_prompt = Some(None);
+                if let Some(outcome) = session.row.outcomes.iter().find(|row| row.id == *outcome) {
+                    if let Some(text) = &outcome.text {
+                        session.settled_prompt = Some(data.text(text, &[]));
+                        core.line(data, text, outcome.colour);
+                    }
+                    if let Some(sound) = outcome.sound.and_then(|id| data.sound_id(id)) {
+                        core.sounds.push(sound.to_owned());
+                    }
+                    animation = outcome.animation;
+                }
+                let frames: Vec<_> = if let Some(prefix) = frame_prefix(animation) {
+                    (0..=18)
+                        .filter(|n| {
+                            windows
+                                .control(ui, &session.row.window, &format!("{prefix}{n}"))
+                                .is_some()
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                session.playback = (animation != Animation::None).then_some(Playback {
+                    start: now,
+                    frames,
+                    animation,
+                });
+                session.cover = session.playback.as_ref().map_or(Cover::Hidden, |playback| {
+                    playback.cover(Timings::new(data.profile), now)
+                });
+                session.result = result.clone().map(|item| ResultItem {
+                    item,
+                    action: *action,
+                    animation,
+                });
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn open(
+        &mut self,
+        core: &Core,
+        ui: &mut WindowManager,
+        windows: &Windows,
+        data: &Data<'_>,
+        npc: EntityId,
+        id: u16,
+    ) {
+        let Some(row) = Row::read(data, id) else { return };
+        let Some(window) = windows.id(&row.window) else {
+            // The world stub may publish its item messages before the HUD registers layouts.
+            self.pending_open = Some((npc, id));
+            return;
+        };
+        let rules = data.rows.services.get(&row.key).cloned().unwrap_or_default();
+        self.session = Some(Session {
+            npc,
+            id,
+            row,
+            rules,
+            window,
+            staged: BTreeMap::new(),
+            revision: core.copy.revision,
+            request: None,
+            confirming: false,
+            playback: None,
+            roulette: None,
+            cover: Cover::Hidden,
+            result: None,
+            settled_prompt: None,
+            rolling_prompt: false,
+            help: None,
+            help_page: None,
+            clear_text: true,
+        });
+        ui.show(window, false);
+    }
+
+    pub(crate) fn close(&mut self, core: &mut Core, ui: &mut WindowManager, send: bool) -> Vec<Effect> {
+        self.pending_open = None;
+        let Some(session) = self.session.take() else {
+            return Vec::new();
+        };
+        controls::close(core, ui, session.window, false);
+        if let Some(help) = session.help {
+            ui.hide(help);
+        }
+        let mut effects = vec![Effect::DismissBox(CONFIRM)];
+        if send {
+            effects.push(controls::close_message(session.npc, NpcWindow::Service));
+        }
+        effects
+    }
+
+    pub(crate) fn close_on_movement(&mut self, core: &mut Core, ui: &mut WindowManager) -> Vec<Effect> {
+        if self.session.as_ref().is_some_and(|session| {
+            session.help.is_some()
+                || ui
+                    .window(session.window)
+                    .is_some_and(|window| window.has_style(cs_formats::layout::WindowStyle::HideOnMove))
+        }) {
+            return self.close(core, ui, true);
+        }
+        Vec::new()
+    }
+
+    pub(crate) fn reconcile(
+        &mut self,
+        core: &mut Core,
+        ui: &mut WindowManager,
+        windows: &Windows,
+        data: &Data<'_>,
+        now: f64,
+    ) -> Vec<Effect> {
+        if let Some((npc, id)) = self.pending_open.take() {
+            self.open(core, ui, windows, data, npc, id);
+            self.pending_open = None;
+        }
+        let Some(session) = &mut self.session else {
+            return Vec::new();
+        };
+        if !controls::showing(ui, session.window)
+            && session.help.is_none_or(|help| !controls::showing(ui, help))
+        {
+            return self.close(core, ui, true);
+        }
+        if session
+            .request
+            .as_ref()
+            .is_some_and(|request| !core.pending(request.seq))
+        {
+            // A failed send or timed-out reply releases the covers and keeps valid inputs.
+            session.request = None;
+            session.cover = Cover::Hidden;
+        }
+        if session.request.is_none() && session.revision != core.copy.revision {
+            session.rebuild(core, data);
+        }
+        let timings = Timings::new(data.profile);
+        if let Some(playback) = &session.playback {
+            session.cover = playback.cover(timings, now);
+            if session.cover == Cover::Hidden {
+                session.playback = None;
+            }
+        }
+        session.advance_roulette(ui, windows, timings, now);
+        Vec::new()
+    }
+
+    pub(crate) fn key(
+        &mut self,
+        core: &mut Core,
+        ui: &mut WindowManager,
+        key: &KeyboardEvent,
+        effects: &mut Vec<Effect>,
+    ) -> bool {
+        if !matches!(key, KeyboardEvent::Key(key) if key.state == ButtonState::Pressed
+            && key.logical == LogicalKey::Named(NamedKey::Escape))
+        {
+            return false;
+        }
+        let Some(session) = &self.session else {
+            return false;
+        };
+        if ![Some(session.window), session.help].contains(&ui.focused_target()) || core.count.is_some() {
+            return false;
+        }
+        if core.hand.is_some() {
+            core.return_hand();
+        } else if let Some(help) = session.help.filter(|&help| ui.focused_target() == Some(help)) {
+            if controls::showing(ui, session.window) {
+                ui.hide(help);
+                if let Some(session) = &mut self.session {
+                    session.help = None;
+                    session.help_page = None;
+                }
+            } else {
+                effects.extend(self.close(core, ui, true));
+            }
+        } else if !core.locked(session.window) && session.playback.is_none() {
+            effects.extend(self.close(core, ui, true));
+        }
+        true
+    }
+
+    pub(crate) fn input(
+        &mut self,
+        core: &mut Core,
+        ui: &mut WindowManager,
+        windows: &Windows,
+        data: &Data<'_>,
+        frame: &UiFrame,
+        (now, metrics): (f64, &mut impl cs_ui::text::TextMetrics),
+    ) -> Option<Vec<Effect>> {
+        let session = self.session.as_mut()?;
+        if core.count.is_some() {
+            return None;
+        }
+        let point = frame.input.cursor;
+        let top = point.and_then(|point| core::window_at(ui, point, |_| true));
+        if let Some(help) = session.help {
+            if !controls::showing(ui, help) {
+                session.help = None;
+                session.help_page = None;
+            } else if let Some(page) = &mut session.help_page {
+                let focused = ui.focused() == Some(help);
+                if let Some(window) = ui.window_mut(help) {
+                    match page.update(&mut window.tree, data, metrics, frame, focused, true) {
+                        HelpAction::Return => {
+                            session.reset();
+                            ui.show(session.window, false);
+                            return Some(Vec::new());
+                        }
+                        HelpAction::Close => {
+                            ui.hide(help);
+                            if !controls::showing(ui, session.window) {
+                                return Some(self.close(core, ui, true));
+                            }
+                            session.help = None;
+                            session.help_page = None;
+                            return Some(Vec::new());
+                        }
+                        HelpAction::None => {}
+                    }
+                }
+            }
+        }
+        let source = core.hand.as_ref().map(|hand| hand.cell.window);
+        let dropping = frame.input.left.release && source.is_some();
+        let icon_window = dropping
+            .then(|| {
+                point.and_then(|point| {
+                    core::window_at(ui, point, |name| {
+                        name == session.row.window
+                            || windows
+                                .bindings(name)
+                                .is_some_and(|bindings| !bindings.cells.is_empty())
+                    })
+                })
+            })
+            .flatten();
+        if top != Some(session.window)
+            && !(dropping && (source == Some(session.window) || icon_window == Some(session.window)))
+        {
+            return None;
+        }
+        if core.locked(session.window) || session.playback.is_some() {
+            if dropping {
+                core.return_hand();
+            }
+            return Some(Vec::new());
+        }
+        if (frame.input.left.press || frame.input.right.press)
+            && top == Some(session.window)
+            && session
+                .result
+                .as_ref()
+                .is_some_and(|result| result.action == ServiceAction::Perform)
+        {
+            session.result = None;
+        }
+        let clicked = |role| controls::clicked(frame, windows.control(ui, &session.row.window, role));
+        if clicked("btn_close") {
+            return Some(self.close(core, ui, true));
+        }
+        if clicked("btn_cancel") {
+            session.reset();
+            core.return_hand();
+            return Some(Vec::new());
+        }
+        if clicked("btn_conversation") {
+            session.open_help(ui, data, metrics);
+            core.return_hand();
+            return Some(Vec::new());
+        }
+        if clicked("btn_start") {
+            session.start_roulette(core, ui, windows, now);
+            session.advance_roulette(ui, windows, Timings::new(data.profile), now);
+            return Some(Vec::new());
+        }
+        if clicked("btn_stop") && session.roulette.is_some() {
+            session.roulette = None;
+            return Some(session.perform(core, ui, windows, data));
+        }
+        if session.roulette.is_some() {
+            if dropping {
+                core.return_hand();
+            }
+            return Some(Vec::new());
+        }
+        if clicked("btn_ok") {
+            return Some(session.perform(core, ui, windows, data));
+        }
+        if clicked("btn_review") && session.row.preview {
+            return Some(session.request(core, ui, windows, data, ServiceAction::Preview));
+        }
+        let bag = session.copy_cells(ui, windows, core, data);
+        let copy = point
+            .and_then(|point| inventory::cell_at(ui, &bag, point))
+            .and_then(|cell| {
+                let Source::Place(at) = cell.source else {
+                    return None;
+                };
+                Some((cell, session.copy_item(core, at)?.count))
+            });
+        let available = copy.as_ref().map_or(0, |(_, count)| *count);
+        let role_cells = session.role_cells(ui, windows);
+        let role = point.and_then(|point| {
+            role_cells.iter().find_map(|(&cell, &node)| {
+                let tree = &ui.window(session.window)?.tree;
+                (tree.is_visible(node) && tree.node(node)?.icon_hit_test(point)).then_some(cell)
+            })
+        });
+        let hand_cell = |name: &str, role| match role {
+            CellRole::Copy => bag.first().map(|cell| cell.node),
+            CellRole::Service => session
+                .rules
+                .cells
+                .iter()
+                .flat_map(|group| &group.controls)
+                .find_map(|control| {
+                    let node = windows.control(ui, name, control)?;
+                    matches!(
+                        ui.window(session.window)?.tree.node(node)?.kind,
+                        NodeKind::Area { .. }
+                    )
+                    .then_some(node)
+                }),
+            _ => windows.hand_cells(ui)(name, role),
+        };
+        match core.gesture(
+            ui,
+            data,
+            hand_cell,
+            &frame.input,
+            copy.map(|(cell, _)| cell),
+            true,
+        ) {
+            Gesture::Picked => {
+                if let Some(hand) = &mut core.hand {
+                    let context = data.context(&hand.item, &session.row.window);
+                    let count = session
+                        .row
+                        .inputs
+                        .iter()
+                        .find(|input| input.accept.evaluate(&context))
+                        .map_or(1, |input| input.count);
+                    hand.item.count = available.min(count);
+                }
+            }
+            Gesture::Drop(hand) => {
+                if icon_window == Some(session.window)
+                    && let (Some(role), Source::Place(at)) = (role, hand.cell.source)
+                {
+                    session.stage(core, ui, data, at, hand.item.serial, std::iter::once(role));
+                }
+            }
+            Gesture::Right(cell, item) => {
+                if let Source::Place(at) = cell.source {
+                    let candidates: Vec<_> = session
+                        .row
+                        .inputs
+                        .iter()
+                        .flat_map(|input| {
+                            role_cells
+                                .keys()
+                                .filter(move |cell| cell.role == input.role)
+                                .copied()
+                        })
+                        .collect();
+                    session.stage(core, ui, data, at, item.serial, candidates.into_iter());
+                }
+            }
+            _ => {}
+        }
+        Some(Vec::new())
+    }
+
+    pub(crate) fn answer(
+        &mut self,
+        core: &mut Core,
+        ui: &WindowManager,
+        windows: &Windows,
+        data: &Data<'_>,
+        answer: BoxAnswer,
+    ) -> Vec<Effect> {
+        let Some(session) = &mut self.session else {
+            return Vec::new();
+        };
+        if !mem::take(&mut session.confirming) || answer != BoxAnswer::Yes {
+            return Vec::new();
+        }
+        session.request(core, ui, windows, data, ServiceAction::Perform)
+    }
+}
+
+impl Session {
+    fn reset(&mut self) {
+        self.staged.clear();
+        self.request = None;
+        self.confirming = false;
+        self.cover = Cover::Hidden;
+        self.playback = None;
+        self.roulette = None;
+        self.result = None;
+        self.settled_prompt = None;
+        self.rolling_prompt = false;
+        self.clear_text = true;
+    }
+
+    fn result_cells(&self, ui: &WindowManager, windows: &Windows) -> Vec<NodeId> {
+        self.rules
+            .result_controls()
+            .iter()
+            .filter_map(|control| {
+                let id = windows.control(ui, &self.row.window, control)?;
+                let tree = &ui.window(self.window)?.tree;
+                matches!(tree.node(id)?.kind, NodeKind::Area { .. }).then_some(id)
+            })
+            .collect()
+    }
+
+    fn prompt(&self, core: &Core, data: &Data<'_>) -> String {
+        let prompts = &self.rules.prompts;
+        if prompts.idle.is_none() && prompts.staged.is_none() && prompts.rolling.is_none() {
+            return String::new();
+        }
+        if let Some(settled) = &self.settled_prompt {
+            return settled.clone().unwrap_or_default();
+        }
+        let id = if self.rolling_prompt {
+            prompts.rolling.as_deref()
+        } else if self.roulette_items(core).is_some() {
+            prompts.staged.as_deref()
+        } else {
+            prompts.idle.as_deref()
+        };
+        id.and_then(|id| data.text(id, &[])).unwrap_or_default()
+    }
+
+    fn role_cells(&self, ui: &WindowManager, windows: &Windows) -> BTreeMap<RoleCell, NodeId> {
+        self.rules
+            .cells
+            .iter()
+            .filter_map(|group| match group.role {
+                ServiceCellRole::Input(role) => Some((role, &group.controls)),
+                ServiceCellRole::Result => None,
+            })
+            .flat_map(|(role, controls)| {
+                let slots = self
+                    .row
+                    .inputs
+                    .iter()
+                    .find(|input| input.role == role)
+                    .map_or(9, |input| usize::from(input.slots));
+                controls
+                    .iter()
+                    .take(slots)
+                    .enumerate()
+                    .filter_map(move |(index, control)| {
+                        let node = windows.control(ui, &self.row.window, control)?;
+                        let tree = &ui.window(self.window)?.tree;
+                        matches!(tree.node(node)?.kind, NodeKind::Area { .. }).then_some((
+                            RoleCell {
+                                role,
+                                index: u8::try_from(index).ok()?,
+                            },
+                            node,
+                        ))
+                    })
+            })
+            .collect()
+    }
+
+    fn copy_cells(&self, ui: &WindowManager, windows: &Windows, core: &Core, data: &Data<'_>) -> Vec<Cell> {
+        let name = &self.row.window;
+        if name == "familiar_service" && windows.mapped_familiar_service() {
+            let Some(bag) = core
+                .copy
+                .areas(data)
+                .into_iter()
+                .find(|area| area.kind == AreaKind::Bag)
+            else {
+                return Vec::new();
+            };
+            return (0..bag.size)
+                .map_while(|index| {
+                    Some(Cell {
+                        window: self.window,
+                        node: windows.control(ui, name, &format!("a_slot_{index}"))?,
+                        count: windows.control(ui, name, &format!("s_count_{index}")),
+                        role: CellRole::Copy,
+                        source: Source::Place((bag.id, index)),
+                    })
+                })
+                .collect();
+        }
+        let Some(bindings) = windows.bindings(name) else {
+            return Vec::new();
+        };
+        let areas = core.copy.areas(data);
+        bindings
+            .cells
+            .iter()
+            .filter(|cell| cell.role == CellRole::Copy)
+            .filter_map(|cell| {
+                let bag = areas.iter().find(|area| {
+                    matches!(area.kind, AreaKind::Bag | AreaKind::Extra)
+                        && (cell.area.is_empty() && area.kind == AreaKind::Bag
+                            || area.matches_reference(&cell.area))
+                })?;
+                bag.has_place(data, cell.index).then_some(Cell {
+                    window: self.window,
+                    node: windows.node(ui, name, &cell.control)?,
+                    count: cell.count.as_ref().and_then(|path| windows.node(ui, name, path)),
+                    role: CellRole::Copy,
+                    source: Source::Place((bag.id, cell.index)),
+                })
+            })
+            .collect()
+    }
+
+    fn staged_item<'a>(&self, core: &'a Core, staged: &ServiceInput) -> Option<&'a ItemInst> {
+        core.copy
+            .slots
+            .get(&place(staged.pos))
+            .filter(|item| item.serial == staged.serial)
+    }
+
+    fn copy_item(&self, core: &Core, at: Place) -> Option<ItemInst> {
+        let mut item = core.copy.slots.get(&at)?.clone();
+        if self.result.as_ref().is_some_and(|result| {
+            result.action == ServiceAction::Perform
+                && result.item.pos.is_some_and(|pos| place(pos) == at)
+                && result.item.inst.serial == item.serial
+        }) {
+            return None;
+        }
+        for staged in self
+            .staged
+            .values()
+            .filter(|input| place(input.pos) == at && input.serial == item.serial)
+        {
+            item.count = item.count.saturating_sub(staged.count);
+        }
+        (item.count != 0).then_some(item)
+    }
+
+    fn validate(
+        &self,
+        core: &Core,
+        data: &Data<'_>,
+        cell: RoleCell,
+        at: Place,
+        item: &ItemInst,
+    ) -> Result<u32, Refusal> {
+        let input = self
+            .row
+            .inputs
+            .iter()
+            .find(|row| row.role == cell.role)
+            .ok_or(Refusal::Default)?;
+        let context = data.context(item, &self.row.window);
+        if self.staged.len() >= 16
+            || self.staged.contains_key(&cell)
+            || !input.accept.evaluate(&context)
+            || context.flagged("no_service") && !(cell.role == 0 && self.row.unseal_state == Some(item.state))
+        {
+            return Err(Refusal::Default);
+        }
+        let mut count = u64::from(input.count);
+        let mut limit = 0;
+        for staged in self.staged.values() {
+            let Some(other) = self.staged_item(core, staged) else {
+                continue;
+            };
+            if place(staged.pos) == at {
+                if input.one_per_place
+                    || self
+                        .row
+                        .inputs
+                        .iter()
+                        .any(|row| row.role == staged.role && row.one_per_place)
+                {
+                    return Err(Refusal::Default);
+                }
+                count += u64::from(staged.count);
+            }
+            if staged.role == cell.role {
+                if let Some((divisor, modulus)) = input.same
+                    && (other.item / divisor != item.item / divisor
+                        || other.item % modulus != item.item % modulus)
+                {
+                    return Err(Refusal::Default);
+                }
+                if input
+                    .limit
+                    .as_ref()
+                    .is_some_and(|(rule, _)| rule.evaluate(&data.context(other, &self.row.window)))
+                {
+                    limit += 1;
+                }
+            }
+        }
+        if count > u64::from(item.count)
+            || input
+                .limit
+                .as_ref()
+                .is_some_and(|(rule, max)| limit + u8::from(rule.evaluate(&context)) > *max)
+        {
+            return Err(Refusal::Default);
+        }
+        let target = self
+            .staged
+            .values()
+            .find(|staged| staged.role == 0)
+            .and_then(|staged| self.staged_item(core, staged));
+        if let Some(rule) = self.rules.needs_target.iter().find(|rule| rule.role == cell.role)
+            && target.is_none()
+        {
+            return Err(Refusal::Text(rule.text.clone()));
+        }
+        if let Some(rule) = self
+            .rules
+            .level_from
+            .as_ref()
+            .filter(|rule| rule.role == cell.role)
+        {
+            let level = target
+                .and_then(|target| familiar_level(data, target))
+                .ok_or(Refusal::Silent)?;
+            let required = context
+                .view
+                .and_then(|view| view.get(&rule.column))
+                .and_then(|value| value.as_u32())
+                .ok_or(Refusal::Silent)?;
+            if level < required {
+                return Err(Refusal::Text(rule.text.clone()));
+            }
+        }
+        Ok(input.count)
+    }
+
+    fn stage(
+        &mut self,
+        core: &mut Core,
+        ui: &WindowManager,
+        data: &Data<'_>,
+        at: Place,
+        serial: u64,
+        cells: impl Iterator<Item = RoleCell>,
+    ) {
+        let Some(item) = core.copy.slots.get(&at).filter(|item| item.serial == serial) else {
+            return;
+        };
+        if !core.copy.areas(data).iter().any(|area| {
+            area.id == at.0
+                && matches!(area.kind, AreaKind::Bag | AreaKind::Extra)
+                && area.has_place(data, at.1)
+        }) {
+            return;
+        }
+        let mut refusal = Refusal::Default;
+        for cell in cells {
+            match self.validate(core, data, cell, at, item) {
+                Ok(count) => {
+                    core.sounds.extend(data.item_sound(ui, self.window, item));
+                    self.staged.insert(
+                        cell,
+                        ServiceInput {
+                            role: cell.role,
+                            pos: pos(at),
+                            serial,
+                            count,
+                        },
+                    );
+                    return;
+                }
+                Err(reason) if matches!(refusal, Refusal::Default) => refusal = reason,
+                Err(_) => {}
+            }
+        }
+        match refusal {
+            Refusal::Default => {
+                let context = data.context(item, &self.row.window);
+                let row = self
+                    .rules
+                    .refusals
+                    .iter()
+                    .find(|row| data.matches(&row.when, &context));
+                let text = row.map_or("items.service.not_accepted", |row| row.text.as_str());
+                if !text.is_empty() {
+                    let colour = row
+                        .and_then(|row| row.colour)
+                        .unwrap_or_else(|| data.fail_colour());
+                    core.line(data, text, colour);
+                }
+            }
+            Refusal::Text(text) => core.line(data, &text, 0xffff0000),
+            Refusal::Silent => {}
+        }
+    }
+
+    fn rebuild(&mut self, core: &Core, data: &Data<'_>) {
+        self.revision = core.copy.revision;
+        for (cell, staged) in mem::take(&mut self.staged) {
+            if let Some(item) = self.staged_item(core, &staged)
+                && self.validate(core, data, cell, place(staged.pos), item) == Ok(staged.count)
+            {
+                self.staged.insert(cell, staged);
+            }
+        }
+    }
+
+    fn ready(&self) -> bool {
+        self.request.is_none()
+            && self.playback.is_none()
+            && self.row.inputs.iter().all(|input| {
+                self.staged.keys().filter(|cell| cell.role == input.role).count()
+                    >= usize::from(input.required)
+            })
+    }
+
+    fn text_visible(&self, core: &Core, data: &Data<'_>) -> bool {
+        self.final_name(data).is_none()
+            && if self.rules.text_when.is_empty() {
+                self.row.text != Text::None && !self.staged.is_empty()
+            } else {
+                self.rules.text_when.iter().any(|row| {
+                    self.staged.values().any(|staged| {
+                        staged.role == row.role
+                            && self.staged_item(core, staged).is_some_and(|item| {
+                                data.matches(&row.condition, &data.context(item, &self.row.window))
+                            })
+                    })
+                })
+            }
+    }
+
+    fn request_text(
+        &self,
+        core: &Core,
+        ui: &WindowManager,
+        windows: &Windows,
+        data: &Data<'_>,
+    ) -> Option<String> {
+        if !self.text_visible(core, data) {
+            return None;
+        }
+        let entry = windows.control(ui, &self.row.window, "edit_name")?;
+        let text = ui.window(self.window)?.tree.node(entry)?.text.as_ref()?;
+        (!text.is_empty() && text.len() <= 64).then(|| text.clone())
+    }
+
+    fn request(
+        &mut self,
+        core: &mut Core,
+        ui: &WindowManager,
+        windows: &Windows,
+        data: &Data<'_>,
+        action: ServiceAction,
+    ) -> Vec<Effect> {
+        self.rebuild(core, data);
+        if !self.ready() || core.locked(self.window) || !controls::ready(core, data) {
+            return Vec::new();
+        }
+        let text = self.request_text(core, ui, windows, data);
+        if text.is_none() && matches!(self.row.text, Text::Required | Text::Secret) {
+            core.line(data, "items.service.text_needed", data.fail_colour());
+            return Vec::new();
+        }
+        let seq = core.sequence();
+        let target = self
+            .staged
+            .values()
+            .find(|input| input.role == 0)
+            .and_then(|input| {
+                let mut item = self.staged_item(core, input)?.clone();
+                item.count = input.count;
+                Some(item)
+            });
+        let context = target.as_ref().map(|item| data.context(item, &self.row.window));
+        let failure_matches = self
+            .rules
+            .failures
+            .iter()
+            .map(|row| {
+                row.when.is_empty() || context.as_ref().is_some_and(|ctx| data.matches(&row.when, ctx))
+            })
+            .collect();
+        self.request = Some(Request {
+            seq,
+            action,
+            failure_matches,
+        });
+        self.cover = Cover::Closed;
+        vec![Effect::WindowRequest {
+            message: ClientMessage::ServiceRequest {
+                seq,
+                npc: self.npc,
+                service: self.id,
+                action,
+                inputs: self.staged.values().copied().collect(),
+                text,
+            },
+            windows: vec![self.window],
+            seq,
+            sound: None,
+        }]
+    }
+
+    fn perform(
+        &mut self,
+        core: &mut Core,
+        ui: &WindowManager,
+        windows: &Windows,
+        data: &Data<'_>,
+    ) -> Vec<Effect> {
+        if !self.ready() {
+            return Vec::new();
+        }
+        if matches!(self.row.text, Text::Required | Text::Secret)
+            && self.request_text(core, ui, windows, data).is_none()
+        {
+            core.line(data, "items.service.text_needed", data.fail_colour());
+            return Vec::new();
+        }
+        let confirm = self
+            .rules
+            .confirms
+            .iter()
+            .find(|rule| {
+                self.staged
+                    .values()
+                    .filter_map(|staged| self.staged_item(core, staged))
+                    .any(|item| data.matches(&rule.when, &data.context(item, &self.row.window)))
+            })
+            .map(|rule| rule.text.as_str())
+            .or(self.row.confirm.as_deref());
+        if let Some(text) = confirm.and_then(|id| data.text(id, &[])) {
+            self.confirming = true;
+            vec![Effect::YesNo { id: CONFIRM, text }]
+        } else {
+            self.request(core, ui, windows, data, ServiceAction::Perform)
+        }
+    }
+
+    fn roulette_items(&self, core: &Core) -> Option<&[u32]> {
+        self.staged
+            .values()
+            .filter_map(|staged| self.staged_item(core, staged))
+            .find_map(|item| {
+                self.rules
+                    .roulette
+                    .get(&item.item.to_string())
+                    .filter(|items| !items.is_empty())
+            })
+            .map(Vec::as_slice)
+    }
+
+    fn advance_roulette(&mut self, ui: &WindowManager, windows: &Windows, timings: Timings, now: f64) {
+        if self.roulette.is_none() {
+            return;
+        }
+        let cells = self.result_cells(ui, windows);
+        if let Some(roulette) = &mut self.roulette {
+            roulette.advance(timings, now, &cells);
+        }
+    }
+
+    fn start_roulette(&mut self, core: &Core, ui: &WindowManager, windows: &Windows, now: f64) {
+        if !self.ready() || self.roulette.is_some() || self.result_cells(ui, windows).is_empty() {
+            return;
+        }
+        if let Some(items) = self.roulette_items(core) {
+            self.roulette = Some(Roulette {
+                start: now,
+                step: None,
+                items: items.to_vec(),
+                shown: None,
+                random: Pcg32::new(now.to_bits(), u64::from(self.id)),
+            });
+            // A stale preview must not compete with the roulette for the result cell.
+            self.result = None;
+            self.settled_prompt = None;
+            self.rolling_prompt = true;
+        }
+    }
+
+    fn final_name<'a>(&self, data: &'a Data<'_>) -> Option<&'a str> {
+        let result = self.result.as_ref().filter(|result| {
+            self.rules.final_name
+                && result.action == ServiceAction::Perform
+                && result.animation != Animation::Failure
+        })?;
+        let item = &result.item.inst;
+        let kind = data.item(item.item)?.get("familiar");
+        if !matches!(
+            kind,
+            Some(cs_world::items::ItemValue::Enum { name: "familiar", .. })
+        ) {
+            return None;
+        }
+        Some(&data.player.familiar_records.get(&item.serial)?.name)
+    }
+
+    fn open_help(
+        &mut self,
+        ui: &mut WindowManager,
+        data: &Data<'_>,
+        metrics: &mut impl cs_ui::text::TextMetrics,
+    ) {
+        let Some(mut page) = self.row.help.and_then(|page| Help::new(page, data)) else {
+            return;
+        };
+        let Some(help) = ui.named_window("help") else {
+            return;
+        };
+        let Some(window) = ui.window_mut(help) else { return };
+        page.update(&mut window.tree, data, metrics, &UiFrame::default(), false, true);
+        ui.hide(self.window);
+        ui.show(help, false);
+        self.help = Some(help);
+        self.help_page = Some(page);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Refusal {
+    Default,
+    Text(String),
+    Silent,
+}
+
+fn familiar_level(data: &Data<'_>, item: &ItemInst) -> Option<u32> {
+    Some(u32::from(data.player.familiar_records.get(&item.serial)?.level))
+}
+
+fn frame_prefix(animation: Animation) -> Option<&'static str> {
+    match animation {
+        Animation::None => None,
+        Animation::Success => Some("img_s_load_"),
+        Animation::Failure => Some("img_f_load_"),
+    }
+}
+
+impl Service {
+    pub(crate) fn inspect_cells(
+        &self,
+        core: &Core,
+        ui: &WindowManager,
+        windows: &Windows,
+        data: &Data<'_>,
+    ) -> Vec<Cell> {
+        let Some(session) = &self.session else {
+            return Vec::new();
+        };
+        let mut cells = session.copy_cells(ui, windows, core, data);
+        cells.retain(|cell| match cell.source {
+            Source::Place(at) => session.copy_item(core, at).is_some(),
+            _ => false,
+        });
+        cells.extend(
+            session
+                .role_cells(ui, windows)
+                .into_iter()
+                .filter_map(|(role, node)| {
+                    let item = session.staged.get(&role)?;
+                    session.staged_item(core, item)?;
+                    Some(Cell {
+                        window: session.window,
+                        node,
+                        count: None,
+                        role: CellRole::Copy,
+                        source: Source::Place(place(item.pos)),
+                    })
+                }),
+        );
+        cells
+    }
+
+    pub(crate) fn window(&self) -> Option<WindowId> {
+        Some(self.session.as_ref()?.window)
+    }
+
+    pub(crate) fn refresh(
+        &mut self,
+        core: &Core,
+        ui: &mut WindowManager,
+        windows: &Windows,
+        data: &Data<'_>,
+    ) {
+        let Some(session) = &mut self.session else { return };
+        let name = &session.row.window;
+        let set_visible = |ui: &mut WindowManager, role: &str, visible: bool| {
+            if let Some(node) = windows.control(ui, name, role)
+                && let Some(window) = ui.window_mut(session.window)
+            {
+                window.tree.set_hidden(node, !visible);
+            }
+        };
+        let balance = if session.row.currency == 0 {
+            core.copy.money
+        } else {
+            controls::currency_stat(data, session.row.currency)
+                .and_then(|stat| data.player.stats.get(&stat))
+                .and_then(|&amount| u64::try_from(amount).ok())
+                .unwrap_or_default()
+        };
+        windows.set_text(ui, name, "text_gold", data.money(balance));
+        let show_text = session.text_visible(core, data);
+        set_visible(ui, "edit_name", show_text);
+        set_visible(ui, "str_label", show_text);
+        if let Some(node) = windows
+            .control(ui, name, "edit_name")
+            .and_then(|id| ui.window_mut(session.window)?.tree.node_mut(id))
+        {
+            if mem::take(&mut session.clear_text) {
+                node.text = Some(String::new());
+            }
+            if let NodeKind::Entry(entry) = &mut node.kind {
+                entry.password = session.row.text == Text::Secret;
+                entry.max_bytes = entry.max_bytes.min(64);
+            }
+        }
+        set_visible(ui, "btn_review", session.row.preview);
+        set_visible(
+            ui,
+            "btn_conversation",
+            session.row.help.is_some_and(|page| {
+                data.tables
+                    .get("help_pages")
+                    .and_then(|table| table.get(page))
+                    .is_some()
+            }),
+        );
+        let prompt = session.prompt(core, data);
+        windows.set_text(ui, name, "text_prompt", prompt.clone());
+        windows.set_text(ui, name, "text_prompt_sub", prompt);
+        let roulette = session.roulette.is_some();
+        let can_roll =
+            session.roulette_items(core).is_some() && !session.result_cells(ui, windows).is_empty();
+        set_visible(ui, "btn_start", can_roll && !roulette);
+        set_visible(ui, "btn_stop", roulette);
+        for (button, enabled) in [
+            ("btn_ok", session.ready() && !roulette),
+            ("btn_review", session.ready() && !roulette),
+            ("btn_start", session.ready()),
+            (
+                "btn_cancel",
+                session.request.is_none() && session.playback.is_none(),
+            ),
+        ] {
+            if let Some(node) = windows
+                .control(ui, name, button)
+                .and_then(|id| ui.window_mut(session.window)?.tree.node_mut(id))
+            {
+                node.disabled = !enabled;
+            }
+        }
+        for name in COVERS {
+            set_visible(ui, name, session.cover != Cover::Hidden);
+        }
+        for animation in [Animation::Success, Animation::Failure] {
+            if let Some(prefix) = frame_prefix(animation) {
+                for i in 0..=18 {
+                    set_visible(
+                        ui,
+                        &format!("{prefix}{i}"),
+                        session.cover == Cover::Frame(animation, i),
+                    );
+                }
+            }
+        }
+        let success = session
+            .result
+            .as_ref()
+            .is_some_and(|result| result.animation == Animation::Success);
+        let result_visible = session.result.is_some() && !session.result_cells(ui, windows).is_empty();
+        set_visible(ui, "img_upgrade", result_visible && success);
+        set_visible(ui, "img_result", result_visible && !success);
+        let final_name = session.final_name(data);
+        set_visible(ui, "txt_final_name", final_name.is_some());
+        set_visible(ui, "img_final_0", final_name.is_some());
+        set_visible(ui, "img_final_1", final_name.is_some());
+        windows.set_text(ui, name, "txt_final_name", final_name.unwrap_or_default().into());
+        for cell in session.copy_cells(ui, windows, core, data) {
+            let Source::Place(at) = cell.source else { continue };
+            let count = (!core.icon_held(cell.node))
+                .then(|| session.copy_item(core, at))
+                .flatten()
+                .and_then(|item| data.count(&item, name, CellRole::Copy));
+            if let Some(node) = cell
+                .count
+                .and_then(|id| ui.window_mut(session.window)?.tree.node_mut(id))
+            {
+                node.text = Some(count.map_or_else(String::new, |count| count.to_string()));
+                crate::hud::set_text_effect(node, cs_profile::engine::hud::TextEffect::Drop);
+            }
+        }
+    }
+
+    pub(crate) fn draw(
+        &self,
+        core: &Core,
+        ui: &WindowManager,
+        windows: &Windows,
+        data: &Data<'_>,
+        controls: &mut cs_ui::controls::Controls,
+        list: &mut cs_ui::draw::UiDrawList,
+    ) -> Result<(), cs_ui::text::TextError> {
+        let Some(session) = &self.session else {
+            return Ok(());
+        };
+        let Some(tree) = ui.window(session.window).map(|window| &window.tree) else {
+            return Ok(());
+        };
+        let Some(root) = tree.root() else { return Ok(()) };
+        let name = &session.row.window;
+        let cells = session.copy_cells(ui, windows, core, data);
+        let roles = session.role_cells(ui, windows);
+        let covers = COVERS.map(|cover| windows.control(ui, name, cover));
+        let overlays = ["img_upgrade", "img_result"].map(|role| windows.control(ui, name, role));
+        let counts: Vec<_> = cells.iter().filter_map(|cell| cell.count).collect();
+        let frame = match session.cover {
+            Cover::Frame(animation, index) => frame_prefix(animation)
+                .and_then(|prefix| windows.control(ui, name, &format!("{prefix}{index}"))),
+            _ => None,
+        };
+        let skipped: Vec<_> = counts
+            .iter()
+            .copied()
+            .chain(covers.into_iter().flatten())
+            .chain(overlays.into_iter().flatten())
+            .chain(frame)
+            .collect();
+        controls.draw_control_tree(tree, root, &skipped, list)?;
+        let draw_item = |list: &mut cs_ui::draw::UiDrawList, node, item: &ItemInst| {
+            if tree.is_visible(node)
+                && let Some(node) = tree.node(node)
+            {
+                data.draw_icon(list, item, name, node.rect.map(|n| n as f32), false);
+            }
+        };
+        for cell in cells {
+            if let Source::Place(at) = cell.source
+                && !core.icon_held(cell.node)
+                && let Some(item) = session.copy_item(core, at)
+            {
+                draw_item(list, cell.node, &item);
+            }
+        }
+        let result_cell = session.result_cells(ui, windows).first().copied();
+        for (cell, node) in &roles {
+            if let Some(input) = session.staged.get(cell)
+                && let Some(item) = session.staged_item(core, input)
+                && (result_cell != Some(*node) || session.result.is_none())
+            {
+                draw_item(list, *node, item);
+            }
+        }
+        if let Some(result) = &session.result
+            && let Some(node) = result_cell
+        {
+            draw_item(list, node, &result.item.inst);
+        }
+        if let Some((node, item)) = session.roulette.as_ref().and_then(|roulette| roulette.shown) {
+            draw_item(
+                list,
+                node,
+                &ItemInst {
+                    serial: 0,
+                    item,
+                    count: 1,
+                    durability: 0,
+                    state: 0,
+                    expires: None,
+                    props: Vec::new(),
+                },
+            );
+        }
+        for node in counts
+            .into_iter()
+            .chain(overlays.into_iter().flatten())
+            .filter(|&node| tree.is_visible(node))
+        {
+            controls.draw_control_tree(tree, node, &[], list)?;
+        }
+        if session.cover != Cover::Hidden {
+            for (bottom, node) in [false, true].into_iter().zip(covers) {
+                if let Some(node) = node.filter(|&node| tree.is_visible(node))
+                    && let Some(mut quad) = tree.image_quad(node, u32::MAX)
+                {
+                    if let Cover::Open(step) = session.cover {
+                        let fraction = (f32::from(step) + 1.0).min(10.0) / 10.0;
+                        let [left, top, right, lower] = quad.rect;
+                        let [u0, v0, u1, v1] = quad.uv;
+                        let y = (lower - top) * fraction;
+                        let v = (v1 - v0) * fraction;
+                        if bottom {
+                            quad.rect = [left, top, right, lower - y];
+                            quad.uv = [u0, v0 + v, u1, v1];
+                        } else {
+                            quad.rect = [left, top + y, right, lower];
+                            quad.uv = [u0, v0, u1, v1 - v];
+                        }
+                    }
+                    if quad.rect[1] < quad.rect[3] {
+                        list.quads.push(quad);
+                    }
+                }
+            }
+        }
+        if let Some(frame) = frame.filter(|&node| tree.is_visible(node)) {
+            controls.draw_control_tree(tree, frame, &[], list)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selects_first_failure_matching_the_sent_input_and_code() {
+        let row = |code: Option<&str>, text: &str| ServiceFailure {
+            code: code.map(str::to_owned),
+            when: String::new(),
+            text: text.into(),
+            colour: None,
+        };
+        let rows = [
+            row(Some("failed"), "first"),
+            row(Some("busy"), "second"),
+            row(Some("failed"), ""),
+            row(None, "fallback"),
+        ];
+        let matches = [false, true, true, true];
+        assert_eq!(
+            matching_failure(&rows, &matches, ItemCode::Failed).map(|r| r.text.as_str()),
+            Some("")
+        );
+        assert_eq!(
+            matching_failure(&rows, &matches, ItemCode::Busy).map(|r| r.text.as_str()),
+            Some("second")
+        );
+        assert_eq!(
+            matching_failure(&rows, &matches, ItemCode::Stale).map(|r| r.text.as_str()),
+            Some("fallback")
+        );
+        assert!(matching_failure(&[], &[], ItemCode::Failed).is_none());
+    }
+}

@@ -1,0 +1,8 @@
+format = 1
+
+[sky]
+sun_disc = "sky/disc.ktx2"
+sun_glow = "sky/gwlo.ktx2"
+sun_flare = htning = [20, 40]
+rain = { density = [0, 1], fall = [1, 2], drift = [0, 0], drift_random = [1, 0],al_textures = ["sky/petal.ktx2"]
+in = { density = [0, 1], fall = [1, 2], drift = [0, 0], dr, 0], length ="sky 0] }

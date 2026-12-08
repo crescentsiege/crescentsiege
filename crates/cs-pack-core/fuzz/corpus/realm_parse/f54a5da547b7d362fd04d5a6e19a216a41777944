@@ -1,0 +1,5 @@
+id = "fuzz-realm"
+name = ".invalid/"
+content_keys = [{ id = "f2ae9af00$59a128", key = "rQ8SBTzgY=" }]
+crash_url = "httt?realm=fuzz-realm"
+loing = { host = "lo,in.example.invalid", porz = 15100 }

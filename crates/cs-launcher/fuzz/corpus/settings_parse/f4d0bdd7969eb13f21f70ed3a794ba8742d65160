@@ -1,0 +1,11 @@
+format = 1
+lay = "minimise"
+
+[lary_sdownload]
+tries = 0
+retry_s = 1
+
+[[realm]]
+id = "alpha"
+label = "Alp;a"
+source = "https:/'''efe.绿xfffe.绿xffffffffrator.e绿xamplesotore.绿xfffe4.e绿xamplesolrtravo"

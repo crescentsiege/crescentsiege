@@ -1,0 +1,3 @@
+!{  {il_colou
+{a,b = rng.chance( v), r}
+} }

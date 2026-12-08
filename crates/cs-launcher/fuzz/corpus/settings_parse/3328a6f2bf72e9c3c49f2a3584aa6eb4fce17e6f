@@ -1,0 +1,10 @@
+format = 1
+langetry_s =2
+
+[[realm]]
+id = "pha"
+source = "https:///pff."
+
+[[realm]]
+id = "avo"
+label = "My Bravo"

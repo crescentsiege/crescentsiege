@@ -1,0 +1,30 @@
+[package]
+name = "cs-testdata"
+description = "Deterministic generator for the engine's synthetic test content package (test.synthetic)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+cs-formats.workspace = true
+cs-pack-core.workspace = true
+cs-profile.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+cs-ui = { path = "../cs-ui" }
+base64.workspace = true
+semver.workspace = true
+serde.workspace = true
+syn = { version = "2.0.119", features = ["full"] }
+tempfile.workspace = true
+time.workspace = true
+toml.workspace = true
+write-fonts = { version = "0.50.0", features = ["read"] }

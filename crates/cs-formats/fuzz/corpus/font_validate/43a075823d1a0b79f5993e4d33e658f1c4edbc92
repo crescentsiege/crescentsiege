@@ -1,0 +1,10 @@
+[rolesion.ttc", index = 1 }
+size = 11
+size_basis = "cell"
+shaping = "plain"
+mode = "crisp"
+fallback = ["cjk"]
+shadow = { colour = 0x801p2030, offset = [1, 1] }
+
+[roles.cjk]
+regular = "fonts/cjk.otf"

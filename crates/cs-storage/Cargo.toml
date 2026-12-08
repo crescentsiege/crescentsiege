@@ -1,0 +1,31 @@
+[package]
+name = "cs-storage"
+description = "Server storage: SQLite backend, numbered migrations, Argon2id password hashing and the bounded storage task."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0 OR MIT"
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+argon2 = "0.6.0"
+# PanicsHandled (ENG-049); without default features it has no window or GPU code.
+cs-platform = { path = "../cs-platform", default-features = false }
+getrandom = "0.4.3"
+icu_casemap = "2.4.0"
+icu_normalizer = "2.4.0"
+rusqlite = { version = "0.43.0", features = ["backup", "bundled"] }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { version = "1.54.1", default-features = false, features = ["sync"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { version = "1.54.1", default-features = false, features = ["macros", "rt", "time"] }
+tracing-subscriber.workspace = true

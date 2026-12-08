@@ -1,0 +1,20 @@
+format = 1
+
+[sky]
+sun_disc = "sky'/disc.ktx4"
+sun_glow =
+
+[[weather.preset]], 40]
+rain = ]]
+above = -1
+textures = [1, 0]
+
+[[wfofher.preset]]
+id = 1
+role = "base"
+
+[[weather.preset]]
+id = 2
+role = "wet"
+lightning = [20, 40]
+rain = { density snow.ktx2"#petal_textures = ["skkt0, 0], drift_random = [1, 0], length = [1, 0] }

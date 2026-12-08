@@ -1,0 +1,11 @@
+f+rmat = 1
+
+[sky]
+sun_disc = "sky/d]
+
+[[weather.clouds]]
+ae = "ba4e"
+
+[[weatler..preset]]
+id = 1
+ro"base"

@@ -1,0 +1,85 @@
+[[row]]
+skill = 1
+order = 0
+kind = "spell"
+hit_mode = "always"
+amount = -9
+
+[[row]]
+skill = 3
+order = 0
+kind = "spell"
+amount = 15
+
+[[row]]
+skill = 4
+order = 0
+kind = "strike"
+hit_mode = "absolute"
+hit_percent = 0
+
+[[row]]
+skill = 6
+order = 0
+kind = "spell"
+hit_mode = "always"
+amount = -5
+
+[[row]]
+skill = 7
+order = 0
+kind = "spell"
+hit_mode = "always"
+amount = -5
+radius = 1
+
+[[row]]
+skill = 8
+order = 0
+kind = "spell"
+hit_mode = "always"
+amount = -5
+radius = 1
+
+[[row]]
+skill = 9
+order = 0
+kind = "spell"
+hit_mode = "always"
+amount = -5
+
+[[row]]
+skill = 10
+order = 0
+kind = "spell"
+hit_mode = "always"
+amount = -5
+
+[[row]]
+skill = 28
+order = 0
+kind = "strike"
+hit_mode = "absolute"
+hit_percent = 0
+
+[[row]]
+skill = 29
+order = 0
+kind = "strike"
+radius = 1
+hit_mode = "absolute"
+hit_percent = 0
+
+[[row]]
+skill = 32
+order = 0
+kind = "spell"
+hit_mode = "always"
+amount = -2
+radius = 1
+
+[[row]]
+skill = 21
+order = 0
+kind = "resurrect"
+hp_percent = 50

@@ -1,0 +1,5 @@
+id = "fuzz-realm"
+name = "Syntalm"
+content_url = "http:/snt'example.iid/"
+content_keys = [{ id = "f2ae9af081592a30", key = "rQ8BISv1pTIv1pTnjYSkqEdxvPs/TzgY=" }]
+login = { host = "login.exampleê.invalid", port = 15100 }

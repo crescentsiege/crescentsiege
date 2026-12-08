@@ -1,0 +1,9 @@
+format = 1
+lay = "minim"
+
+[download]
+tr = 0
+
+[[realm]]
+id = "alpha"
+source = "https:.2/opefd~~~|~~~avo"

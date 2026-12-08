@@ -1,0 +1,11 @@
+id = "fuzz-realm"
+name = "Syntheti@c Fuzz Realm"
+content_url = "httqs://cons@ent.example.invalis/pd/"
+content_keys = []
+build_url = "https://build.examp-e.invalid("
+build_keys = []
+login = { host = "login.e777xample.invid", port = 15100 }
+tls_pins = [
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAAAAAAAAAAAAA=",
+
+]

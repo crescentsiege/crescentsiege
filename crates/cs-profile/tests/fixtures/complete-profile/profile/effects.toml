@@ -1,0 +1,79 @@
+target_source_joint = 0
+homing_joint = 1
+strike_point = "weapon"
+motion = { "4" = "sweep" }
+shared_transparent_pass = true
+turn_quantum = 0.0005
+turn_degenerate = "negate"
+random_steps = 4096
+spread_roll_unit = 0.025
+empty_frame = "untextured"
+upright_double_roll = true
+pull_forward = "look_at"
+mesh_grow_clock = true
+damage_numbers = true
+thin_near = 5.0
+thin_far = 25.0
+ground_lift = 0.15
+target_scale_max = 10.0
+dying_timeout = 40.0
+mesh_cull_factor = 2.0
+screen_depth_factor = 1.01
+pull_margin = 0.25
+arc_angle = 0.5
+arc_gravity = 8.0
+float_spacing = 0.75
+sweep_ahead = 8.0
+sweep_side = -12.0
+digit_base = 1000
+digit_stride = 20
+digit_first_column = [0.0, 0.0, -1.0, -1.0, -2.0, -2.0, -3.0, -3.0, -4.0]
+area_show_margin = 9.0
+area_repeat_margin = 0.5
+area_repeat_time = 2.0
+max_instances = 128
+
+[events.level_up]
+joint = 0
+ids = [1, 2]
+choice = "nation"
+
+[events.respawn]
+joint = 0
+ids = [3]
+choice = "first"
+
+[events.hit]
+joint = 0
+ids = [4, 5]
+choice = "random"
+
+[events.critical]
+joint = 0
+ids = []
+choice = "first"
+
+[events.move_marker]
+joint = 0
+ids = []
+choice = "first"
+
+[events.quest_available]
+joint = "highest"
+ids = []
+choice = "first"
+
+[events.quest_active]
+joint = "highest"
+ids = []
+choice = "first"
+
+[events.quest_ready]
+joint = "highest"
+ids = []
+choice = "first"
+
+[events.familiar_level_up]
+joint = 0
+ids = []
+choice = "first"

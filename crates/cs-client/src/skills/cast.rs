@@ -1,0 +1,1237 @@
+//! Client cast lifetimes and presentation (SKC-050–059).
+
+mod visuals;
+
+use std::collections::{BTreeMap, VecDeque};
+
+use cs_formats::{strings::format::Value, table::Table};
+use cs_profile::{
+    Profile,
+    engine::{
+        audio::BATTLE_ON_OTHERS_CASTS,
+        hud::HudString,
+        skills_ui::{Rows, Settings, SkillString},
+    },
+};
+use cs_world::entities::{CompanionRole, EntityStore, Kind, Life};
+use cs_world::movement::Vec3;
+
+use crate::{
+    front::FrontRuntime,
+    hud::{Line, Text},
+    session::{
+        messages::{ClientMessage, EntityId, ServerMessage},
+        skills::{SkillCode, SkillHit, SkillInterruptedReason, StatusEntry},
+    },
+};
+
+use super::checks::{self, Picking, Skill, Trigger};
+pub(crate) use visuals::SkillEffects;
+pub use visuals::{CastVisual, FireVisual};
+
+#[derive(Debug, Default)]
+pub(crate) struct Casts {
+    pub(super) triggers: VecDeque<Trigger>,
+    pub(super) picking: Option<Picking>,
+    pub(super) queued: Option<Trigger>,
+    pub(super) selected_buddy: Option<EntityId>,
+    pub(super) party_target: Option<EntityId>,
+    pub(super) pages: BTreeMap<u8, u16>,
+    pub(super) statuses: BTreeMap<u32, StatusEntry>,
+    pub(super) status_regions: Vec<(u32, cs_formats::layout::Rect)>,
+    active: BTreeMap<u32, Cast>,
+    next_token: u32,
+    seq: u16,
+    aim_owner: Option<u32>,
+    pending_landings: Vec<Landing>,
+    pub(crate) visuals: Vec<CastVisual>,
+    pub(crate) battle_music: bool,
+}
+
+#[derive(Debug)]
+struct Cast {
+    skill: u32,
+    caster: EntityId,
+    target: Option<EntityId>,
+    point: Option<Vec3>,
+    seq: Option<u16>,
+    id: Option<u32>,
+    phase: Phase,
+    main: bool,
+    local_item: bool,
+    confirmed_fire: bool,
+    using_announced: bool,
+    started_at: Option<f64>,
+    predicted: bool,
+    prepared: bool,
+    cast_effect_started: bool,
+    movement_stopped: bool,
+    overlay: Option<u64>,
+    cast_overlay: Option<u64>,
+    melee_target: Option<EntityId>,
+    expires: f64,
+    fire_at: Option<f64>,
+    fire_fraction: f64,
+    music_checked: bool,
+    hit: Option<HitReport>,
+    reported: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Request,
+    Prepare,
+    Fire,
+    Landed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone)]
+struct Landing {
+    token: Option<u32>,
+    skill: u32,
+    caster: Option<EntityId>,
+    point: Option<Vec3>,
+    entries: Vec<SkillHit>,
+    until: f64,
+    overlay: Option<u64>,
+    melee_target: Option<EntityId>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HitReport {
+    target: Option<EntityId>,
+    point: Vec3,
+}
+
+impl Casts {
+    pub(crate) fn main_locked(&self, store: &EntityStore, profile: &Profile) -> bool {
+        self.active.values().any(|cast| {
+            Some(cast.caster) == store.own()
+                && cast.main
+                && (cast.locks_input() || cast.action_locked(store, profile))
+        })
+    }
+
+    pub(crate) fn preparing_main(&self, id: EntityId) -> bool {
+        self.active
+            .values()
+            .any(|cast| cast.caster == id && cast.main && cast.phase == Phase::Prepare)
+    }
+
+    pub(super) fn next_sequence(&mut self) -> u16 {
+        self.seq = self.seq.wrapping_add(1);
+        self.seq
+    }
+
+    pub(super) fn busy(
+        &self,
+        own: EntityId,
+        skill: Skill<'_>,
+        store: &EntityStore,
+        profile: &Profile,
+    ) -> bool {
+        let mut waiting = self
+            .active
+            .values()
+            .filter(|cast| cast.caster == own && cast.awaits_fire());
+        if skill.main() {
+            waiting.any(Cast::holds_main) || self.main_locked(store, profile)
+        } else {
+            let background = waiting.filter(|cast| !cast.main);
+            background.clone().any(|cast| cast.skill == skill.id())
+                || background.count() >= profile.int("skills.background_max").unwrap_or(4) as usize
+        }
+    }
+
+    pub(super) fn take_ready_trigger(&mut self, store: &EntityStore, profile: &Profile) -> Option<Trigger> {
+        if self.main_locked(store, profile)
+            || self
+                .active
+                .values()
+                .any(|cast| Some(cast.caster) == store.own() && cast.holds_main())
+        {
+            return None;
+        }
+        self.queued.take()
+    }
+
+    fn insert(&mut self, cast: Cast) -> u32 {
+        self.next_token = self.next_token.wrapping_add(1);
+        self.active.insert(self.next_token, cast);
+        self.next_token
+    }
+
+    fn find(&self, caster: EntityId, id: u32, skill: u32, seq: Option<u16>) -> Option<u32> {
+        self.active.iter().find_map(|(&token, cast)| {
+            (cast.caster == caster
+                && cast.skill == skill
+                && (cast.id == Some(id)
+                    || cast.id.is_none() && cast.seq == seq && (seq.is_some() || cast.local_item)))
+                .then_some(token)
+        })
+    }
+}
+
+impl FrontRuntime {
+    pub(super) fn send_checked_skill(&mut self, mut trigger: Trigger) {
+        let Some(main) = self.skill(trigger.skill).map(Skill::main) else {
+            return;
+        };
+        let predict = self.content.profile.bool("skills.predict").unwrap_or(true);
+        let timeout = self
+            .content
+            .profile
+            .float("skills.request_timeout")
+            .unwrap_or(2.0);
+        let pick_seq = if trigger.item.is_some() && (trigger.point.is_some() || trigger.status.is_some()) {
+            self.hud.as_mut().map(|hud| hud.items.core.sequence())
+        } else {
+            None
+        };
+        if let Some(effect) = checks::item_request(&mut trigger, pick_seq) {
+            use crate::items::inventory::Effect;
+            let (message, window, seq) = match &effect {
+                Effect::Request {
+                    message, window, seq, ..
+                } => (message, Some(*window), *seq),
+                Effect::WindowRequest {
+                    message,
+                    windows,
+                    seq,
+                    ..
+                } => (message, windows.first().copied(), *seq),
+                _ => return,
+            };
+            if window
+                .and_then(|window| self.prepare_item_use(message, window))
+                .flatten()
+                != Some(trigger.skill)
+            {
+                self.cancel_skill_pick();
+                return;
+            }
+            self.item_effects_checked(vec![effect]);
+            if self.hud.as_ref().is_some_and(|hud| hud.items.core.pending(seq))
+                && let Some(world) = &mut self.world_entities
+                && let Some(caster) = world.store.own()
+            {
+                let token = world.skills.insert(Cast {
+                    caster,
+                    skill: trigger.skill,
+                    target: trigger.target,
+                    point: trigger.point,
+                    main,
+                    local_item: true,
+                    expires: self.time.now + timeout,
+                    ..Cast::new()
+                });
+                if trigger.point.is_some() {
+                    world.skills.aim_owner = Some(token);
+                }
+                self.update_skill_lock();
+            } else if trigger.point.is_some() {
+                self.cancel_skill_pick();
+            }
+            return;
+        }
+        let (cast_time, fire_fraction) = self
+            .skill(trigger.skill)
+            .map_or((0.0, 1.0), |skill| self.cast_timing(skill));
+        let Some(world) = &mut self.world_entities else {
+            return;
+        };
+        let Some(caster) = world.store.own() else { return };
+        let seq = world.skills.next_sequence();
+        let message = ClientMessage::SkillCast {
+            seq,
+            skill: trigger.skill,
+            target: trigger.target,
+            point: trigger.point.map(|p| p.to_array()),
+            power: trigger.power.or_else(|| self.catapult_power(trigger.skill)),
+            status: trigger.status,
+            familiar: None,
+        };
+        if self.send_world(message).is_err() {
+            self.cancel_skill_pick();
+            return;
+        }
+        let Some(world) = &mut self.world_entities else {
+            return;
+        };
+        let token = world.skills.insert(Cast {
+            caster,
+            skill: trigger.skill,
+            target: trigger.target,
+            point: trigger.point,
+            seq: Some(seq),
+            main,
+            predicted: predict && main,
+            fire_fraction,
+            expires: self.time.now + timeout,
+            ..Cast::new()
+        });
+        if trigger.point.is_some() {
+            world.skills.aim_owner = Some(token);
+        }
+        self.start_skill_music(token);
+        self.update_skill_lock();
+        if predict && main {
+            if cast_time > 0.0 {
+                self.prepare_skill(token, cast_time, false);
+            } else {
+                self.fire_skill(token, None);
+            }
+        }
+    }
+
+    pub(crate) fn observe_skills(&mut self, message: &ServerMessage) {
+        let now = self.time.now;
+        let Some(world) = &mut self.world_entities else {
+            return;
+        };
+        let own = world.store.own();
+        match message {
+            ServerMessage::SkillPoints { pages, .. } => {
+                world.skills.pages = pages.iter().map(|page| (page.page, page.points)).collect();
+            }
+            ServerMessage::StatusUpdate { full, set, removed } => {
+                if *full {
+                    world.skills.statuses.clear();
+                }
+                for id in removed {
+                    world.skills.statuses.remove(id);
+                }
+                world
+                    .skills
+                    .statuses
+                    .extend(set.iter().map(|entry| (entry.instance, *entry)));
+            }
+            ServerMessage::SkillCastStart {
+                caster,
+                cast,
+                skill,
+                target,
+                point,
+                cast_time,
+                seq,
+            } => {
+                if let Some(token) = self.bind_skill(Announcement {
+                    caster: *caster,
+                    cast: *cast,
+                    skill: *skill,
+                    target: *target,
+                    point: *point,
+                    seq: *seq,
+                }) {
+                    self.prepare_skill(token, *cast_time, true);
+                }
+            }
+            ServerMessage::SkillFire {
+                caster,
+                cast,
+                skill,
+                target,
+                point,
+                landing,
+                seq,
+                ..
+            } => {
+                if let Some(token) = self.bind_skill(Announcement {
+                    caster: *caster,
+                    cast: *cast,
+                    skill: *skill,
+                    target: *target,
+                    point: *point,
+                    seq: *seq,
+                }) {
+                    let first_confirmation = self
+                        .world_entities
+                        .as_ref()
+                        .and_then(|world| world.skills.active.get(&token))
+                        .is_some_and(|cast| !cast.confirmed_fire);
+                    if first_confirmation {
+                        self.fire_skill(token, Some(*landing));
+                    }
+                }
+            }
+            ServerMessage::SkillEffect {
+                cast,
+                skill,
+                caster,
+                point,
+                blocked,
+                entries,
+            } => {
+                let token = world.skills.active.iter().find_map(|(&token, active)| {
+                    (active.id == Some(*cast) && caster.is_none_or(|caster| active.caster == caster))
+                        .then_some(token)
+                });
+                if let Some(active) = token.and_then(|token| world.skills.active.get_mut(&token)) {
+                    if matches!(active.phase, Phase::Landed | Phase::Cancelled) {
+                        return;
+                    }
+                    active.phase = Phase::Landed;
+                    if *blocked
+                        && entries.is_empty()
+                        && let Some(serial) = active.overlay
+                    {
+                        world.store.set_skill_strike_target(active.caster, serial, None);
+                    }
+                }
+                if let Some(token) = token {
+                    world.skills.visuals.push(CastVisual::Stop {
+                        token,
+                        flight_only: true,
+                    });
+                }
+                if !*blocked || !entries.is_empty() {
+                    let active = token.and_then(|token| world.skills.active.get(&token));
+                    let overlay = active.and_then(|active| active.overlay);
+                    let melee_target = active.and_then(|active| active.melee_target);
+                    let caster = caster.or_else(|| active.map(|active| active.caster));
+                    world.skills.pending_landings.push(Landing {
+                        token,
+                        skill: *skill,
+                        caster,
+                        point: point.map(Vec3::from_array),
+                        entries: entries.clone(),
+                        overlay,
+                        melee_target,
+                        until: now + self.content.profile.float("skills.landing_wait").unwrap_or(1.0),
+                    });
+                }
+                self.update_skill_lock();
+                self.advance_skill_landings();
+            }
+            ServerMessage::SkillFailed {
+                seq,
+                cast,
+                skill,
+                caster,
+                ..
+            } => {
+                // A familiar's failure carries its owner's request seq (SKS-089), so it must only ever
+                // stop the familiar's own cast, never the player's (Q-1007).
+                let failed = caster.or(own);
+                let token = world.skills.active.iter().find_map(|(&token, active)| {
+                    (Some(active.caster) == failed
+                        && active.skill == *skill
+                        && !matches!(active.phase, Phase::Landed | Phase::Cancelled)
+                        && ((seq.is_some() && active.seq == *seq)
+                            || (cast.is_some() && active.id == *cast)
+                            || active.local_item && active.id.is_none() && cast.is_none() && seq.is_none()))
+                    .then_some(token)
+                });
+                if let Some(token) = token {
+                    self.stop_skill(token, false);
+                }
+            }
+            ServerMessage::SkillInterrupted { caster, cast, .. } => {
+                let token = world.skills.active.iter().find_map(|(&token, active)| {
+                    (active.caster == *caster && active.id == Some(*cast) && active.phase != Phase::Landed)
+                        .then_some(token)
+                });
+                if let Some(token) = token {
+                    self.stop_skill(token, false);
+                }
+            }
+            ServerMessage::Death { id, .. } if Some(*id) == own => {
+                world.skills.queued = None;
+                world.skills.triggers.clear();
+                let tokens: Vec<_> = world
+                    .skills
+                    .active
+                    .iter()
+                    .filter_map(|(&token, cast)| (cast.caster == *id && cast.awaits_fire()).then_some(token))
+                    .collect();
+                for token in tokens {
+                    self.stop_skill(token, false);
+                }
+            }
+            ServerMessage::EntityDespawn { id, .. } | ServerMessage::CompanionGone { id, .. } => {
+                let tokens: Vec<_> = world
+                    .skills
+                    .active
+                    .iter()
+                    .filter_map(|(&token, cast)| {
+                        (cast.caster == *id && cast.phase != Phase::Landed).then_some(token)
+                    })
+                    .collect();
+                for token in tokens {
+                    self.stop_skill(token, false);
+                }
+            }
+            _ => {}
+        }
+        if self
+            .world_entities()
+            .and_then(|store| store.own_entity())
+            .is_some_and(|own| own.life != Life::Alive)
+            && self
+                .world_entities
+                .as_ref()
+                .is_some_and(|world| world.skills.picking.is_some())
+        {
+            self.cancel_skill_pick();
+        }
+    }
+
+    fn bind_skill(&mut self, announced: Announcement) -> Option<u32> {
+        let skill = self.skill(announced.skill)?;
+        let main = skill.main();
+        let world = self.world_entities.as_mut()?;
+        let caster = world.store.get(announced.caster)?;
+        let npc = caster.kind != Kind::Player;
+        let own = world.store.own() == Some(caster.id);
+        let seq = announced.seq.filter(|_| own);
+        let existing = world.skills.find(caster.id, announced.cast, announced.skill, seq);
+        let token = existing.unwrap_or_else(|| {
+            world.skills.insert(Cast {
+                skill: announced.skill,
+                caster: announced.caster,
+                seq,
+                main: main || npc,
+                local_item: own && seq.is_none(),
+                ..Cast::new()
+            })
+        });
+        if let Some(target) = announced.target
+            && world
+                .store
+                .get(target)
+                .is_none_or(|entity| entity.kind.is_character())
+        {
+            world.store.track_stance_target(announced.caster, target);
+        }
+        let active = world.skills.active.get_mut(&token)?;
+        active.id = Some(announced.cast);
+        active.target = announced.target;
+        active.point = announced.point.map(Vec3::from_array);
+        active.expires = self.time.now + 65.0;
+        Some(token)
+    }
+
+    fn prepare_skill(&mut self, token: u32, cast_time: f32, confirmed: bool) {
+        let Some(world) = &mut self.world_entities else {
+            return;
+        };
+        let Some(active) = world.skills.active.get_mut(&token) else {
+            return;
+        };
+        if confirmed && active.phase == Phase::Fire && !active.confirmed_fire && !active.prepared {
+            if let Some(serial) = active.overlay.take() {
+                world.store.end_skill_action(active.caster, serial);
+            }
+            active.hit = None;
+            active.cast_effect_started = false;
+            world.skills.visuals.push(CastVisual::Stop {
+                token,
+                flight_only: false,
+            });
+        } else if !matches!(active.phase, Phase::Request | Phase::Prepare) {
+            if confirmed && active.phase == Phase::Fire {
+                self.start_caster_effect(token, true);
+            }
+            return;
+        }
+        active.phase = Phase::Prepare;
+        let now = self.time.now;
+        if active.predicted {
+            let start = *active.started_at.get_or_insert(now);
+            const TICKS_PER_SECOND: f32 = 20.0;
+            let fire_seconds = (f64::from(cast_time) * active.fire_fraction) as f32;
+            let ticks = (fire_seconds * TICKS_PER_SECOND).ceil();
+            active.fire_at = Some(start + f64::from(ticks) / f64::from(TICKS_PER_SECOND));
+        }
+        if confirmed {
+            active.expires = now + f64::from(cast_time) + 5.0;
+        }
+        let caster = active.caster;
+        let skill_id = active.skill;
+        let main = active.main;
+        let own = world.store.own() == Some(caster);
+        let first = !std::mem::replace(&mut active.prepared, true);
+        let stop_moving = own && main && !std::mem::replace(&mut active.movement_stopped, true);
+        if stop_moving {
+            world.store.leave_skill_sit(caster);
+            let mut messages = Vec::new();
+            if let Some(controls) = &mut self.world_controls {
+                controls.stop_for_skill(now, &mut messages);
+            }
+            for message in messages {
+                let _ = self.send_world(message);
+            }
+            self.sync_world_placement();
+        }
+        if first {
+            self.start_skill_music(token);
+            if main {
+                self.skill_action(token, false, Some(cast_time));
+            }
+        } else if confirmed {
+            let stretch_min = self.content.profile.float("skills.stretch_min").unwrap_or(0.1) as f32;
+            if cast_time > stretch_min
+                && self
+                    .skill(skill_id)
+                    .is_some_and(|skill| skill.boolean("stretch", true))
+                && let Some(world) = &mut self.world_entities
+                && let Some(active) = world.skills.active.get(&token)
+                && let Some(overlay) = active.overlay
+            {
+                world.store.retime_skill_action(caster, overlay, cast_time);
+            }
+        }
+        self.start_caster_effect(token, confirmed);
+        self.update_skill_lock();
+    }
+
+    fn fire_skill(&mut self, token: u32, landing: Option<f32>) {
+        let Some(world) = &mut self.world_entities else {
+            return;
+        };
+        let Some(active) = world.skills.active.get_mut(&token) else {
+            return;
+        };
+        if matches!(active.phase, Phase::Cancelled | Phase::Landed) {
+            return;
+        }
+        let first = active.phase != Phase::Fire;
+        active.phase = Phase::Fire;
+        active.fire_at = None;
+        active.confirmed_fire = landing.is_some();
+        let (caster, skill_id, main, instant) = (active.caster, active.skill, active.main, !active.prepared);
+        let own = world.store.own() == Some(caster);
+        let target = active.target;
+        let point = active.point;
+        let announce = own && !std::mem::replace(&mut active.using_announced, true);
+        if first {
+            if instant {
+                self.start_skill_music(token);
+            }
+            self.cast_visual(CastVisual::Stop {
+                token,
+                flight_only: false,
+            });
+            if instant || landing.is_some() {
+                self.start_caster_effect(token, landing.is_some());
+            }
+            if main && instant {
+                self.skill_action(token, false, None);
+            }
+            if main {
+                self.skill_action(token, true, None);
+            }
+            let Some(skill) = self.skill(skill_id) else { return };
+            if let Some(visual) = self.skill_fire_visual(token, caster, target, point, skill, landing) {
+                self.cast_visual(visual);
+            }
+            if announce {
+                self.skill_feedback(skill_id, SkillString::Using);
+            }
+            self.clear_cast_aim(token);
+        } else if let Some(landing) = landing {
+            self.start_caster_effect(token, true);
+            self.cast_visual(CastVisual::Retime { token, landing });
+        }
+        self.flush_hit_report(token);
+        self.update_skill_lock();
+    }
+
+    fn start_caster_effect(&mut self, token: u32, confirmed: bool) {
+        let Some(cast) = self
+            .world_entities
+            .as_ref()
+            .and_then(|world| world.skills.active.get(&token))
+        else {
+            return;
+        };
+        let Some(skill) = self.skill(cast.skill) else {
+            return;
+        };
+        if cast.cast_effect_started || !confirmed && skill.name("cast_action").is_none() {
+            return;
+        }
+        let Some(effect) = skill.number("cast_effect") else {
+            return;
+        };
+        let caster = cast.caster;
+        let joints = skill.list("cast_joints").filter_map(joint_value).collect();
+        if let Some(world) = &mut self.world_entities
+            && let Some(cast) = world.skills.active.get_mut(&token)
+        {
+            cast.cast_effect_started = true;
+            world.skills.visuals.push(CastVisual::Prepare {
+                token,
+                caster,
+                effect,
+                joints,
+            });
+        }
+    }
+
+    fn start_skill_music(&mut self, token: u32) {
+        let Some(world) = &self.world_entities else { return };
+        let Some(active) = world.skills.active.get(&token).filter(|cast| !cast.music_checked) else {
+            return;
+        };
+        let own = world.store.own();
+        let eligible = world.store.get(active.caster).is_some_and(|caster| {
+            caster
+                .companion
+                .is_some_and(|pet| pet.role == CompanionRole::Familiar && Some(pet.owner) == own)
+                || (caster.kind == Kind::Player
+                    && (Some(caster.id) == own
+                        || self.content.profile.bool(BATTLE_ON_OTHERS_CASTS).unwrap_or(false)))
+        });
+        let start = eligible
+            && self.skill(active.skill).is_some_and(|skill| {
+                skill.name("affects") == Some("enemies") && !skill.flag("no_battle_music")
+            });
+        if let Some(world) = &mut self.world_entities {
+            if let Some(active) = world.skills.active.get_mut(&token) {
+                active.music_checked = true;
+            }
+            world.skills.battle_music |= start;
+        }
+    }
+
+    /// Consume the battle music request from a qualifying skill cast.
+    pub fn take_skill_battle_music(&mut self) -> bool {
+        self.world_entities
+            .as_mut()
+            .is_some_and(|world| std::mem::take(&mut world.skills.battle_music))
+    }
+
+    /// Consume what starts battle music this frame: auto-attack turned on against a target or a
+    /// qualifying skill cast (AUD-052).
+    pub fn take_battle_trigger(&mut self) -> Option<cs_audio::game::music::BattleTrigger> {
+        self.world_entities
+            .as_mut()
+            .and_then(crate::world::entities::WorldEntities::take_battle_trigger)
+    }
+
+    fn skill_action(&mut self, token: u32, release: bool, duration: Option<f32>) {
+        let Some(world) = &self.world_entities else { return };
+        let Some(active) = world.skills.active.get(&token) else {
+            return;
+        };
+        let Some(skill) = self.skill(active.skill) else {
+            return;
+        };
+        let Some(caster) = world.store.get(active.caster) else {
+            return;
+        };
+        let target = active.point.or_else(|| {
+            active
+                .target
+                .and_then(|id| world.store.get(id))
+                .map(|entity| entity.motion.displayed.position)
+        });
+        let melee_target = active.target.filter(|_| skill.flag("melee_strike"));
+        let already_struck = active
+            .overlay
+            .is_some_and(|serial| world.store.skill_struck_at_hit(active.caster, serial));
+        let npc = caster.kind != Kind::Player;
+        let caster_id = caster.id;
+        let own = world.store.own() == Some(caster_id);
+        let action = skill
+            .name(if release { "release_action" } else { "cast_action" })
+            .map(str::to_owned);
+        let npc_action = npc.then(|| {
+            let (key, default) = if release {
+                ("npc_release_action", "cast_release")
+            } else {
+                ("npc_cast_action", "cast_start")
+            };
+            self.content
+                .profile
+                .str(&format!("skills.{key}"))
+                .unwrap_or(default)
+                .to_owned()
+        });
+        let duration = duration.filter(|&time| {
+            skill.boolean("stretch", true)
+                && f64::from(time) > self.content.profile.float("skills.stretch_min").unwrap_or(0.1)
+        });
+        let Some(world) = &mut self.world_entities else {
+            return;
+        };
+        if !release && let Some(target) = target {
+            let heading = world.store.face_skill(caster_id, target);
+            if own
+                && let Some(controls) = &mut self.world_controls
+                && let Some(heading) = heading
+            {
+                controls.mover.heading = heading;
+            }
+        }
+        let serial = world.store.play_skill_action(
+            caster_id,
+            action.as_deref(),
+            npc_action.as_deref(),
+            duration,
+            self.time.now,
+        );
+        if let Some(serial) = serial {
+            if !already_struck && melee_target.is_some() {
+                world
+                    .store
+                    .set_skill_strike_target(caster_id, serial, melee_target);
+            }
+            if let Some(active) = world.skills.active.get_mut(&token) {
+                active.overlay = Some(serial);
+                if !release && action.is_some() {
+                    active.cast_overlay = Some(serial);
+                }
+                active.melee_target = melee_target;
+            }
+        }
+    }
+
+    fn clear_cast_aim(&mut self, token: u32) {
+        if let Some(world) = &mut self.world_entities
+            && world.skills.aim_owner == Some(token)
+        {
+            world.skills.aim_owner = None;
+            self.cancel_skill_pick();
+        }
+    }
+
+    fn stop_skill(&mut self, token: u32, keep_tombstone: bool) {
+        let Some(world) = &mut self.world_entities else {
+            return;
+        };
+        let Some(active) = world.skills.active.get_mut(&token) else {
+            return;
+        };
+        let caster = active.caster;
+        if let Some(serial) = active.overlay.take() {
+            world.store.end_skill_action(caster, serial);
+        }
+        active.phase = Phase::Cancelled;
+        if !keep_tombstone {
+            world.skills.active.remove(&token);
+        }
+        world
+            .skills
+            .pending_landings
+            .retain(|effect| effect.token != Some(token));
+        world.skills.visuals.push(CastVisual::Stop {
+            token,
+            flight_only: false,
+        });
+        self.clear_cast_aim(token);
+        self.update_skill_lock();
+    }
+
+    fn update_skill_lock(&mut self) {
+        let profile = &self.content.profile;
+        let active = self.world_entities.as_mut().is_some_and(|world| {
+            let own = world.store.own();
+            let active = world.skills.main_locked(&world.store, profile);
+            world.store.update_main_casts(
+                world
+                    .skills
+                    .active
+                    .values()
+                    .filter(|cast| {
+                        cast.main
+                            && if Some(cast.caster) == own {
+                                active
+                            } else {
+                                matches!(cast.phase, Phase::Prepare | Phase::Fire)
+                            }
+                    })
+                    .map(|cast| cast.caster),
+            );
+            active
+        });
+        self.set_main_cast_pending(active);
+    }
+
+    pub(crate) fn skill_movement(&mut self, message: &ClientMessage) {
+        use crate::session::messages::MoveMode;
+        if !matches!(message, ClientMessage::MoveInput { mode, .. } if *mode != MoveMode::Stop) {
+            return;
+        }
+        let Some(world) = &self.world_entities else { return };
+        let token = world.skills.active.iter().find_map(|(&token, cast)| {
+            (cast.main
+                && world.store.own() == Some(cast.caster)
+                && matches!(cast.phase, Phase::Request | Phase::Prepare)
+                && self
+                    .skill(cast.skill)
+                    .is_some_and(|skill| skill.boolean("cancel_on_move", true)))
+            .then_some(token)
+        });
+        if let Some(token) = token {
+            self.stop_skill(token, true);
+        }
+    }
+
+    /// Advance request deadlines and predicted fire on the simulation clock.
+    pub fn advance_skill_casts(&mut self) {
+        let now = self.time.now;
+        let Some(world) = &self.world_entities else { return };
+        let expired: Vec<_> = world
+            .skills
+            .active
+            .iter()
+            .filter_map(|(&token, cast)| {
+                let finishing = (cast.confirmed_fire || cast.phase == Phase::Landed)
+                    && cast.action_locked(&world.store, &self.content.profile);
+                (now >= cast.expires && !finishing).then_some((token, cast.phase))
+            })
+            .collect();
+        let fires: Vec<_> = world
+            .skills
+            .active
+            .iter()
+            .filter_map(|(&token, cast)| {
+                (now < cast.expires
+                    && cast.phase == Phase::Prepare
+                    && cast.fire_at.is_some_and(|at| now + 1e-6 >= at))
+                .then_some(token)
+            })
+            .collect();
+        for (token, phase) in expired {
+            if matches!(phase, Phase::Landed | Phase::Cancelled) {
+                if let Some(world) = &mut self.world_entities {
+                    world.skills.active.remove(&token);
+                }
+            } else {
+                self.stop_skill(token, false);
+            }
+        }
+        for token in fires {
+            self.fire_skill(token, None);
+        }
+        if self.content.profile.bool("skills.busy_through_action") == Some(true) {
+            self.update_skill_lock();
+        }
+    }
+
+    /// Resolve authoritative effects after the entity animation step for this frame.
+    pub fn advance_skill_landings(&mut self) {
+        let now = self.time.now;
+        let Some(world) = &mut self.world_entities else {
+            return;
+        };
+        let mut ready = Vec::new();
+        world.skills.pending_landings.retain(|landing| {
+            let pending = now < landing.until
+                && landing
+                    .caster
+                    .zip(landing.overlay)
+                    .is_some_and(|(caster, serial)| world.store.skill_hit_pending(caster, serial));
+            if !pending {
+                ready.push(landing.clone());
+            }
+            pending
+        });
+        for landing in ready {
+            self.present_skill_landing(landing);
+        }
+    }
+
+    fn present_skill_landing(&mut self, landing: Landing) {
+        let visual = self
+            .skill(landing.skill)
+            .and_then(|skill| self.skill_landing_visual(skill, &landing));
+        let Some(world) = &mut self.world_entities else {
+            return;
+        };
+        let own = landing.caster.is_some() && world.store.own() == landing.caster;
+        for hit in &landing.entries {
+            let _ = world.store.set_hp(hit.target, hit.hp_pct);
+            if hit.hp < 0 && landing.melee_target != Some(hit.target) {
+                world.store.react_to_skill(hit.target);
+            }
+        }
+        if let Some(hud) = &mut self.hud {
+            let text = Text {
+                profile: &self.content.profile,
+                catalog: &self.content.strings,
+                language: &self.options.language,
+            };
+            for hit in &landing.entries {
+                hud.skill_target_hp(&mut self.ui.windows, text.profile, hit.target, hit.hp_pct);
+            }
+            if own {
+                hud.skill_hit_feedback(
+                    &mut self.ui.windows,
+                    text,
+                    &world.store,
+                    self.content.tables.get(cs_profile::engine::npcs::NPC_TEMPLATES),
+                    &landing.entries,
+                    self.time.now,
+                );
+            }
+        }
+        if let Some(visual) = visual {
+            self.cast_visual(visual);
+        }
+    }
+
+    /// Drains the presentation commands for rendered and headless scene hosts.
+    pub fn take_skill_visuals(&mut self) -> Vec<CastVisual> {
+        self.world_entities
+            .as_mut()
+            .map(|world| std::mem::take(&mut world.skills.visuals))
+            .unwrap_or_default()
+    }
+
+    /// Accepts an FXR-095 hit from the scene. The token is bound to the wire cast ID here.
+    pub fn skill_projectile_hit(&mut self, hit: cs_world::effects::request::ProjectileHit) {
+        let token = hit.cast;
+        let (target, point) = (hit.target, hit.point);
+
+        if let Some(world) = &mut self.world_entities
+            && let Some(active) = world.skills.active.get_mut(&token)
+            && world.store.own() == Some(active.caster)
+            && point.is_finite()
+            && active.phase == Phase::Fire
+            && active.hit.is_none()
+            && !active.reported
+        {
+            active.hit = Some(HitReport { target, point });
+            self.flush_hit_report(token);
+        }
+    }
+
+    fn flush_hit_report(&mut self, token: u32) {
+        let Some(world) = &mut self.world_entities else {
+            return;
+        };
+        let Some(active) = world.skills.active.get_mut(&token) else {
+            return;
+        };
+        if active.phase == Phase::Fire
+            && active.confirmed_fire
+            && let Some(cast) = active.id
+            && let Some(hit) = active.hit.take()
+        {
+            active.reported = true;
+            let _ = self.send_world(ClientMessage::ProjectileHit {
+                cast,
+                target: hit.target,
+                point: hit.point.to_array(),
+            });
+        }
+    }
+
+    fn cast_visual(&mut self, effect: CastVisual) {
+        if let Some(world) = &mut self.world_entities {
+            world.skills.visuals.push(effect);
+        }
+    }
+}
+
+struct Announcement {
+    caster: EntityId,
+    cast: u32,
+    skill: u32,
+    target: Option<EntityId>,
+    point: Option<[f32; 3]>,
+    seq: Option<u16>,
+}
+
+impl Cast {
+    fn action_locked(&self, store: &EntityStore, profile: &Profile) -> bool {
+        profile.bool("skills.busy_through_action") == Some(true)
+            && self
+                .cast_overlay
+                .is_some_and(|serial| store.skill_action_active(self.caster, serial))
+    }
+
+    fn awaits_fire(&self) -> bool {
+        matches!(self.phase, Phase::Request | Phase::Prepare)
+            || self.phase == Phase::Fire && !self.confirmed_fire
+    }
+
+    /// SKC-050 (Q-1261): a cast that started no `cast_action` overlay ends at its fire, for the own
+    /// cast at the predicted fire: it no longer locks input or counts as busy while its `SkillFire`
+    /// is on the way.
+    fn ended_at_fire(&self) -> bool {
+        self.phase == Phase::Fire && self.cast_overlay.is_none()
+    }
+
+    /// Whether this cast keeps the caster's main slot busy (SKC-035, SKC-050).
+    fn holds_main(&self) -> bool {
+        self.main && self.awaits_fire() && !self.ended_at_fire()
+    }
+
+    fn locks_input(&self) -> bool {
+        matches!(self.phase, Phase::Request | Phase::Prepare)
+            || self.phase == Phase::Fire && self.id.is_none() && !self.ended_at_fire()
+    }
+
+    fn new() -> Self {
+        Self {
+            skill: 0,
+            caster: 0,
+            target: None,
+            point: None,
+            seq: None,
+            id: None,
+            phase: Phase::Request,
+            main: true,
+            predicted: false,
+            prepared: false,
+            cast_effect_started: false,
+            movement_stopped: false,
+            overlay: None,
+            cast_overlay: None,
+            melee_target: None,
+            expires: 0.0,
+            fire_at: None,
+            fire_fraction: 1.0,
+            music_checked: false,
+            hit: None,
+            reported: false,
+            local_item: false,
+            confirmed_fire: false,
+            using_announced: false,
+            started_at: None,
+        }
+    }
+}
+
+fn joint_value(value: cs_formats::table::Value<'_>) -> Option<i16> {
+    match value {
+        cs_formats::table::Value::Int(value) => i16::try_from(value).ok(),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Feedback {
+    casts: BTreeMap<u32, u32>,
+}
+
+impl Feedback {
+    pub(crate) fn observe(
+        &mut self,
+        text: Text<'_>,
+        skills: Option<&Table>,
+        own: Option<EntityId>,
+        class: u16,
+        message: &ServerMessage,
+    ) -> Option<Line> {
+        let settings = Settings::from_profile(text.profile);
+        let (skill, string, colour) = match message {
+            ServerMessage::SkillCastStart {
+                caster, cast, skill, ..
+            } if Some(*caster) == own => {
+                self.casts.insert(*cast, *skill);
+                return None;
+            }
+            ServerMessage::SkillFire { caster, cast, .. } if Some(*caster) == own => {
+                self.casts.remove(cast);
+                return None;
+            }
+            ServerMessage::SkillFailed {
+                cast,
+                skill,
+                code,
+                detail,
+                ..
+            } => {
+                if let Some(cast) = cast {
+                    self.casts.remove(cast);
+                }
+                if let Some(detail) = detail {
+                    return Some(Line {
+                        text: text.positional(&detail.text, &detail.args),
+                        colour: settings.colour_error,
+                    });
+                }
+                (Some(*skill), failed(*code), settings.colour_error)
+            }
+            ServerMessage::SkillInterrupted { caster, cast, reason } if Some(*caster) == own => {
+                let skill = self.casts.remove(cast);
+                if *reason == SkillInterruptedReason::Hit {
+                    return Some(Line {
+                        text: text.optional_format(HudString::CastFailed.id(), &[])?,
+                        colour: 0xffff3b3b,
+                    });
+                }
+                (skill, interrupted(*reason)?, settings.colour_error)
+            }
+            ServerMessage::ZoneChange { .. } => {
+                self.casts.clear();
+                return None;
+            }
+            ServerMessage::Death { id, .. } if Some(*id) == own => {
+                self.casts.clear();
+                return None;
+            }
+            _ => return None,
+        };
+        let options = string.message(text.profile);
+        if options.as_ref().is_some_and(|options| options.silent) {
+            return None;
+        }
+        let id = options
+            .as_ref()
+            .and_then(|options| {
+                options
+                    .by_class
+                    .iter()
+                    .find(|row| row.classes.contains(&class))
+                    .map(|row| row.string.as_str())
+                    .or(options.string.as_deref())
+            })
+            .unwrap_or_else(|| string.id());
+        let name = skill
+            .and_then(|skill| skills?.get(skill))
+            .and_then(|row| match row.get("name")? {
+                cs_formats::table::Value::Text(id) => text.optional_format(id, &[]),
+                _ => None,
+            })
+            .unwrap_or_default();
+        Some(Line {
+            text: text.optional_format(id, &[("name", Value::Text(&name))])?,
+            colour: options.and_then(|options| options.colour).unwrap_or(colour),
+        })
+    }
+}
+
+fn failed(code: SkillCode) -> SkillString {
+    match code {
+        SkillCode::Unknown => SkillString::Unknown,
+        SkillCode::NotKnown => SkillString::NotKnown,
+        SkillCode::Dead => SkillString::Dead,
+        SkillCode::Stunned => SkillString::Stunned,
+        SkillCode::Silenced => SkillString::Silenced,
+        SkillCode::State => SkillString::State,
+        SkillCode::Busy => SkillString::Busy,
+        SkillCode::Cooldown => SkillString::Cooldown,
+        SkillCode::Zone => SkillString::Zone,
+        SkillCode::Form => SkillString::Form,
+        SkillCode::Weapon => SkillString::Weapon,
+        SkillCode::NoMp => SkillString::NoMp,
+        SkillCode::NoHp => SkillString::NoHp,
+        SkillCode::NoItem => SkillString::NoItem,
+        SkillCode::NoTarget => SkillString::NoTarget,
+        SkillCode::BadTarget => SkillString::BadTarget,
+        SkillCode::TooFar => SkillString::TooFar,
+        SkillCode::Already => SkillString::Already,
+        SkillCode::NotAllowed => SkillString::NotAllowed,
+        SkillCode::Other => SkillString::Other,
+    }
+}
+
+fn interrupted(reason: SkillInterruptedReason) -> Option<SkillString> {
+    Some(match reason {
+        SkillInterruptedReason::Moved => SkillString::InterruptedMoved,
+        SkillInterruptedReason::Stunned => SkillString::InterruptedStunned,
+        SkillInterruptedReason::Silenced => SkillString::InterruptedSilenced,
+        SkillInterruptedReason::TargetLost => SkillString::InterruptedTargetLost,
+        SkillInterruptedReason::Cancelled => SkillString::InterruptedCancelled,
+        SkillInterruptedReason::Died => SkillString::InterruptedDied,
+        SkillInterruptedReason::Zone => SkillString::InterruptedZone,
+        SkillInterruptedReason::Hit | SkillInterruptedReason::Failed => return None,
+    })
+}

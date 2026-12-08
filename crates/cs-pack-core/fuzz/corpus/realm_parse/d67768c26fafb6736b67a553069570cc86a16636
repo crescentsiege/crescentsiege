@@ -1,0 +1,4 @@
+id = "fum"
+name = "Syn/"
+content_keys = [{ id = "f4ae9af00359a128", key = "rQ8SBIv1pTnjYW7SkqEdxLAeFMS3BK2gvKvPs/TzgY=" }]
+login = { host = "login.le.invalid", port = 15102203220 }

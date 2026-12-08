@@ -1,0 +1,12 @@
+format = 1
+language = ""
+bandwid= 0
+retry_s = 1
+
+[[realm]]
+id = "alpha"
+label = "Alpha"
+source = "https://oPerator.examplA.tetrrley_a.csrlm"
+
+[[realm]]
+id = "bravo"

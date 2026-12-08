@@ -1,0 +1,29 @@
+format e"
+
+[[weamat = 1
+
+[sky]
+sun_disc = "sk
+sun_glouds-b.ktx2"]
+
+[wmather]
+snow_te "wet"
+lightning = [20, 40]
+rain = { density = [0, 1], fall = [1, 2], drift = [0, 0], drift_random = [1, 0], lengt= "#967012FF"
+size = 0.2
+
+[[change]]
+at = 0
+kind = "moon_phase"
+duration = 0
+
+[weather]louds-b.ktx2"]
+
+[wmather]
+snow_te "wet"
+lightning = [20, 40]
+rain = { density = [0, 1], fall = [1, 2], drift = [0, 0], drift_random = [1, 8], lengt= "#967012FF"
+size =ration = 0
+
+[weather]
+sno[0,1,]  fall = [1, 2], drift = [0, 0], drift_random = [1, 0], length = [1, 0] }

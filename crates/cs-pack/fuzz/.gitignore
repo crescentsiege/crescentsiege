@@ -1,0 +1,7 @@
+/artifacts/
+/coverage/
+/target/
+/corpus/tga_read/*
+!/corpus/tga_read/*.tga
+/corpus/audio_source/*
+!/corpus/audio_source/tone.*

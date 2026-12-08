@@ -1,0 +1,440 @@
+//! The in-process server harness for fast unit tests (specs/60 TST-007, Q-1545).
+//!
+//! [`Harness`] starts the real server with only its I/O and time replaced:
+//!
+//! | Replaced | By |
+//! |---|---|
+//! | TCP listeners and TLS | `cs_net::testing` in-memory listeners: real frames, connection code, limits |
+//! | the SQLite file | `SqliteStorage::open_in_memory` behind the real storage task |
+//! | the zone tick timer | manual ticks ([`Harness::tick`]) |
+//! | the world clock, limits clock and storage clock | stepped clocks ([`Harness::advance`]) |
+//! | the status socket | none |
+//!
+//! Content is not replaced: the server loads a release folder through the real readers, exactly
+//! as `cs-server run` does, so a test builds a small synthetic release with the real writers.
+//! After accept, a session runs the same code as one from a socket (`net::session::run`).
+//!
+//! The war tick is manual too ([`Harness::war_tick`]), and the war clock is the storage clock
+//! (so [`Harness::advance`] moves it) unless the configuration already sets one with
+//! `config.war.set_clock_for_test`. Quest times (`started_at`, `completed_at`, repeat cooldowns)
+//! are on the storage clock too.
+//!
+//! What stays on Tokio's clock: the transport timers (first message, login deadline, ping, idle)
+//! and the server's other background intervals (world clock broadcast, party and board sweeps,
+//! the audit flush). They do not make a test wait. A test that needs one of them to fire pauses
+//! Tokio's clock itself.
+//!
+//! A harness started with [`Harness::start_restartable`] keeps its in-memory database between
+//! servers: [`Harness::restart`] stops the server and starts a new one on the same data and
+//! clocks, as a process restart over the same database file would.
+//!
+//! Limits of the harness: the GM item-log command reads the database file directly, so it finds
+//! no rows here; profile reload reads the release folder again.
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use cs_bot::Bot;
+use cs_storage::{Clock, SqliteStorage, StorageHandle, WorldId, ZoneId};
+use thiserror::Error;
+
+use super::{CombatTestCommand, CombatTestReply, Server, ServerError};
+use crate::config::{ConfigError, LimitsClockForTest, QuestClockForTest, ServerConfig};
+use crate::content;
+use crate::net::{MemoryHub, NetworkSettings};
+use crate::world;
+
+/// Why a [`Harness`] call failed.
+#[derive(Debug, Error)]
+pub enum HarnessError {
+    #[error(transparent)]
+    Server(#[from] ServerError),
+    #[error(transparent)]
+    Bot(#[from] cs_bot::BotError),
+    #[error("the server is not serving connections")]
+    NotServing,
+    #[error("the server has no listener at {0}")]
+    NoListener(SocketAddr),
+    #[error("the server does not host world {0}")]
+    NoWorld(WorldId),
+    #[error("zone {zone} of world {world} did not run its ticks")]
+    Tick { world: WorldId, zone: ZoneId },
+    #[error("the world clock of world {0} did not advance")]
+    Clock(WorldId),
+    #[error("the harness was not started with `start_restartable`")]
+    NotRestartable,
+}
+
+/// A running in-process server and the doubles that drive it. See the module documentation.
+#[derive(Debug)]
+pub struct Harness {
+    server: Server,
+    hub: MemoryHub,
+    limits_clock: cs_net::limits::ManualClock,
+    storage_clock: cs_storage::ManualClock,
+    /// The part of [`Self::advance`] under one second that the storage clock has not shown yet.
+    storage_carry: Mutex<Duration>,
+    next_port: AtomicU16,
+    /// The database and configuration a restart reuses ([`Self::start_restartable`]).
+    durable: Option<Durable>,
+}
+
+/// What a restartable harness keeps between servers.
+#[derive(Debug)]
+struct Durable {
+    /// The configuration as the harness started the server.
+    config: ServerConfig,
+    /// The shared in-memory database's name.
+    database: String,
+    /// An idle storage on the database that keeps it alive while no server has it open.
+    _keeper: SqliteStorage,
+}
+
+impl Harness {
+    /// A configuration for the release folder `content` of realm `realm`, channel `live`: one
+    /// world (id 1) on the login listener, a cheap password hash, and defaults elsewhere. Change
+    /// any field before [`Self::start`]. Nothing in it names a file the harness opens except
+    /// the content folder.
+    pub fn config(content: &Path, realm: &str) -> Result<ServerConfig, ConfigError> {
+        let mut config = ServerConfig::load_with_env(None, &BTreeMap::new(), &[])?;
+        config.content.path = content.to_path_buf();
+        config.content.realm = realm
+            .parse()
+            .map_err(|_| ConfigError::Validation(format!("content.realm {realm:?} is not a realm id")))?;
+        config.content.realm_file = None;
+        config.content.release_dir = None;
+        config.login.address = "127.0.0.1".to_owned();
+        config.login.port = 0;
+        // The cheapest Argon2id the validation accepts: tests are not measuring the hash.
+        config.login.password_hash.memory_kib = 64;
+        config.login.password_hash.iterations = 1;
+        config.login.password_hash.parallelism = 1;
+        for world in &mut config.worlds {
+            world.address.clone_from(&config.login.address);
+            world.port = 0;
+        }
+        Ok(config)
+    }
+
+    /// Start the server on `config` with every double in place. The harness overrides only what
+    /// the doubles need: manual zone ticks, the limits clock, and no status socket. `[tls]` and
+    /// `[storage] path` are not read.
+    ///
+    /// Give each world that does not share the login listener its own address or port: with no
+    /// socket, port 0 stays 0, and a listener is found by its address.
+    pub async fn start(config: ServerConfig) -> Result<Self, HarnessError> {
+        Self::start_seeded(config, |_| Ok(())).await
+    }
+
+    /// As [`Self::start`], with `seed` writing to the in-memory storage after it is migrated and
+    /// before the server loads its world state from it: the records a running server finds at
+    /// start (clans and their members, contacts, letters), written by the storage's own writers.
+    pub async fn start_seeded(
+        config: ServerConfig,
+        seed: impl FnOnce(&SqliteStorage) -> Result<(), cs_storage::StorageError> + Send + 'static,
+    ) -> Result<Self, HarnessError> {
+        Self::start_on(config, None, seed).await
+    }
+
+    /// As [`Self::start`], on a shared in-memory database that [`Self::restart`] can start the
+    /// next server on.
+    pub async fn start_restartable(config: ServerConfig) -> Result<Self, HarnessError> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let database = format!(
+            "cs_server_harness_{}_{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        Self::start_on(config, Some(database), |_| Ok(())).await
+    }
+
+    async fn start_on(
+        mut config: ServerConfig,
+        database: Option<String>,
+        seed: impl FnOnce(&SqliteStorage) -> Result<(), cs_storage::StorageError> + Send + 'static,
+    ) -> Result<Self, HarnessError> {
+        let limits_clock = cs_net::limits::ManualClock::new();
+        let storage_clock = cs_storage::ManualClock::new(crate::login::now());
+        config.manual_zone_ticks_for_test = true;
+        config.manual_war_ticks_for_test = true;
+        config.limits_clock_for_test = LimitsClockForTest(Some(limits_clock.clone()));
+        config.quest_clock_for_test = QuestClockForTest(Some(storage_clock.clone()));
+        config.server.status_socket = None;
+        config.war.default_clock_for_test(storage_clock.clone());
+        let durable = match database {
+            Some(database) => {
+                let keeper = SqliteStorage::open_shared_in_memory(
+                    &database,
+                    cs_storage::StorageConfig::default(),
+                    Arc::new(storage_clock.clone()),
+                )
+                .map_err(ServerError::from)?;
+                Some(Durable {
+                    config: config.clone(),
+                    database,
+                    _keeper: keeper,
+                })
+            }
+            None => None,
+        };
+        Self::launch(config, limits_clock, storage_clock, durable, seed).await
+    }
+
+    /// Start a server on the harness's doubles. `seed` runs once, on this server's storage; a
+    /// restart passes none, as the data is already in the shared database.
+    async fn launch(
+        config: ServerConfig,
+        limits_clock: cs_net::limits::ManualClock,
+        storage_clock: cs_storage::ManualClock,
+        durable: Option<Durable>,
+        seed: impl FnOnce(&SqliteStorage) -> Result<(), cs_storage::StorageError> + Send + 'static,
+    ) -> Result<Self, HarnessError> {
+        let hub = MemoryHub::default();
+        let server = Server::start_in_process(
+            config,
+            hub.clone(),
+            Arc::new(storage_clock.clone()),
+            durable.as_ref().map(|durable| durable.database.clone()),
+            seed,
+        )
+        .await?;
+        Ok(Self {
+            server,
+            hub,
+            limits_clock,
+            storage_clock,
+            storage_carry: Mutex::default(),
+            next_port: AtomicU16::new(40_000),
+            durable,
+        })
+    }
+
+    /// Stop the server as [`Self::shutdown`] does and start a new one on the same configuration,
+    /// in-memory database and clocks: what a server restart over the same database file sees.
+    /// Every connection of the old server is closed.
+    pub async fn restart(self) -> Result<Self, HarnessError> {
+        let Self {
+            server,
+            limits_clock,
+            storage_clock,
+            durable,
+            ..
+        } = self;
+        let durable = durable.ok_or(HarnessError::NotRestartable)?;
+        server.shutdown().await?;
+        let config = durable.config.clone();
+        Self::launch(config, limits_clock, storage_clock, Some(durable), |_| Ok(())).await
+    }
+
+    /// Run one war tick in every hosted world at the war clock's current time: what the
+    /// server's background war interval does (`war::TICK`), which the harness turns off.
+    pub async fn war_tick(&self) -> Result<(), HarnessError> {
+        if self.server.war_tick_for_test().await {
+            Ok(())
+        } else {
+            Err(HarnessError::NotServing)
+        }
+    }
+
+    /// The running server, for its test hooks and its services.
+    pub const fn server(&self) -> &Server {
+        &self.server
+    }
+
+    /// The in-memory storage, through the real bounded storage task.
+    pub const fn storage(&self) -> &StorageHandle {
+        self.server.storage()
+    }
+
+    /// A bot connected to the login listener from a loopback address the harness picks.
+    pub fn connect(&self) -> Result<Bot, HarnessError> {
+        self.connect_from(self.next_peer())
+    }
+
+    /// A bot connected to the login listener as the peer `from`, which the admission limits,
+    /// the login throttles and the logs see as the client's address.
+    pub fn connect_from(&self, from: SocketAddr) -> Result<Bot, HarnessError> {
+        Ok(Bot::from_connection(self.connection(None, from)?))
+    }
+
+    /// A bot connected to the listener of `world` (the login listener when they share one).
+    pub fn connect_world(&self, world: WorldId) -> Result<Bot, HarnessError> {
+        self.connect_world_from(world, self.next_peer())
+    }
+
+    /// As [`Self::connect_world`], as the peer `from`.
+    pub fn connect_world_from(&self, world: WorldId, from: SocketAddr) -> Result<Bot, HarnessError> {
+        Ok(Bot::from_connection(self.connection(Some(world), from)?))
+    }
+
+    /// The client end of a new in-memory connection to the login listener (`world` is `None`) or
+    /// to a world's listener, for a client that is not cs-bot. Split it as any
+    /// [`cs_net::ClientConnection`].
+    pub fn connection(
+        &self,
+        world: Option<WorldId>,
+        from: SocketAddr,
+    ) -> Result<cs_net::ClientConnection, HarnessError> {
+        let addr = match world {
+            Some(world) => self
+                .server
+                .world_addr(world)
+                .ok_or(HarnessError::NoWorld(world))?,
+            None => self.server.login_addr().ok_or(HarnessError::NotServing)?,
+        };
+        let connector = self.hub.connector(addr).ok_or(HarnessError::NoListener(addr))?;
+        Ok(connector.connect(from).map_err(cs_bot::BotError::Connect)?)
+    }
+
+    /// The client side of a new in-memory connection to the login listener (`world` is `None`)
+    /// or to a world's listener, as raw bytes: a test writes frames on it that no client codec
+    /// would encode (`cs_proto::FrameWriter`), or runs a client over it
+    /// (`cs_net::testing::client_over`) and writes such frames between that client's own. The
+    /// server end is the real connection with the listener's settings and runs the same session
+    /// code; only the listener's admission check is skipped.
+    pub fn raw_connection(
+        &self,
+        world: Option<WorldId>,
+        from: SocketAddr,
+    ) -> Result<tokio::io::DuplexStream, HarnessError> {
+        let addr = match world {
+            Some(world) => self
+                .server
+                .world_addr(world)
+                .ok_or(HarnessError::NoWorld(world))?,
+            None => self.server.login_addr().ok_or(HarnessError::NotServing)?,
+        };
+        self.hub.raw(addr, from).ok_or(HarnessError::NoListener(addr))
+    }
+
+    fn next_peer(&self) -> SocketAddr {
+        let port = self.next_port.fetch_add(1, Ordering::Relaxed).max(40_000);
+        SocketAddr::from(([127, 0, 0, 1], port))
+    }
+
+    /// Run `count` simulation ticks in every hosted zone of every world: one tick in each zone,
+    /// in world and zone order, then the next. Returns when the ticks have run.
+    pub async fn tick(&self, count: u64) -> Result<(), HarnessError> {
+        let zones = self.zones();
+        for _ in 0..count {
+            for &(world, zone) in &zones {
+                self.tick_zone(world, zone, 1).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Run `count` simulation ticks in one zone (at most 10 000 a call).
+    pub async fn tick_zone(&self, world: WorldId, zone: ZoneId, count: u64) -> Result<(), HarnessError> {
+        if count == 0 {
+            return Ok(());
+        }
+        match self
+            .server
+            .test_combat(world, zone, CombatTestCommand::AdvanceTicks(count))
+            .await
+        {
+            Some(CombatTestReply::TickTimes { .. }) => Ok(()),
+            _ => Err(HarnessError::Tick { world, zone }),
+        }
+    }
+
+    /// Step the clocks by `by` without running a tick: each world's clock (elapsed and game
+    /// time), the limits clock (token buckets, connection rates, automatic blocks) and the
+    /// storage clock (whole seconds; the rest carries to the next call). Tokio's clock and the
+    /// zones' tick counters do not move.
+    pub async fn advance(&self, by: Duration) -> Result<(), HarnessError> {
+        self.limits_clock.advance(by);
+        let seconds = {
+            let mut carry = self.storage_carry.lock().unwrap_or_else(PoisonError::into_inner);
+            let total = carry.saturating_add(by);
+            *carry = Duration::from_nanos(u64::from(total.subsec_nanos()));
+            total.as_secs()
+        };
+        self.storage_clock
+            .advance_secs(i64::try_from(seconds).unwrap_or(i64::MAX));
+        let mut advanced = Vec::new();
+        for (world, zone) in self.zones() {
+            if advanced.contains(&world) {
+                continue;
+            }
+            advanced.push(world);
+            let command = CombatTestCommand::AdvanceClock {
+                elapsed: by,
+                game: by,
+            };
+            match self.server.test_combat(world, zone, command).await {
+                Some(CombatTestReply::ClockAdvanced(_)) => {}
+                _ => return Err(HarnessError::Clock(world)),
+            }
+        }
+        Ok(())
+    }
+
+    /// The storage clock's current UTC time, in Unix seconds.
+    pub fn storage_now(&self) -> i64 {
+        self.storage_clock.now()
+    }
+
+    /// The hosted zones, in world and zone order.
+    fn zones(&self) -> Vec<(WorldId, ZoneId)> {
+        let mut zones: Vec<_> = self
+            .server
+            .zone_tick_stats()
+            .into_iter()
+            .map(|stats| (stats.world, stats.zone))
+            .collect();
+        zones.sort_unstable();
+        zones
+    }
+
+    /// Stop the server as [`Server::shutdown`] does: save and disconnect every session, then
+    /// drain storage.
+    pub async fn shutdown(self) -> Result<(), HarnessError> {
+        Ok(self.server.shutdown().await?)
+    }
+}
+
+impl Server {
+    /// [`Server::start`] with the harness's doubles: in-memory storage on `clock`, and
+    /// listeners in `hub` instead of sockets (the shared in-memory database `database` when
+    /// set). `seed` writes to the storage after migration and before the world state loads.
+    /// Content loads through the same reader, and the rest of start-up is the shared
+    /// [`Server::start_network`].
+    async fn start_in_process(
+        config: ServerConfig,
+        hub: MemoryHub,
+        clock: Arc<dyn Clock>,
+        database: Option<String>,
+        seed: impl FnOnce(&SqliteStorage) -> Result<(), cs_storage::StorageError> + Send + 'static,
+    ) -> Result<Self, ServerError> {
+        config.check_auto_register()?;
+        config.check_war_config()?;
+        let (server, settings, world_data) = tokio::task::spawn_blocking(move || {
+            let content = content::load_content(&config.content)?;
+            let settings = NetworkSettings::load_in_memory(&config, &content, hub)?;
+            let storage_cfg = config.storage_config(content.retention_config());
+            let sqlite = match database {
+                Some(name) => SqliteStorage::open_shared_in_memory(&name, storage_cfg, clock)?,
+                None => SqliteStorage::open_in_memory(storage_cfg, clock)?,
+            };
+            sqlite.discard_ground_familiars()?;
+            seed(&sqlite)?;
+            let server = Self::from_storage(config, content, sqlite, None)?;
+            // No database file: the GM item-log reader, which opens the file itself, finds nothing.
+            let world_data = world::WorldData::load(
+                &server.content,
+                &server.config,
+                server.storage.clone(),
+                PathBuf::new(),
+            )?;
+            Ok::<_, ServerError>((server, settings, world_data))
+        })
+        .await??;
+        server.start_network(settings, world_data, None).await
+    }
+}

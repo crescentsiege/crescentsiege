@@ -1,0 +1,15 @@
+format = 1
+
+[sktx2"
+sdisc.ktx4"
+sun_glow = "sky/glow.ktx2"
+sun_flare = "sky=  "wet"
+lightning = [20, 40]
+rain = { density ,al_textures = ["sky/petal.ktx2"]
+
+[[weather.cnoud]
+rain, 5], ft_random = [1, 0],al_tex = [0, 0],ransirfti dandom = [1, 0],al_textures = ["sky/petal.ktxher.cnoud]
+rain, 5], drift_random = [1, 0],al_textures = ["sky/petal.ktx2"]
+
+[[weather.cloud]
+rai

@@ -1,0 +1,10 @@
+id = "f-zzurealm"
+name = "Synthetic Fuzz Rlm"
+content_url = "httidz//content.examplnvalid/"
+content_keys = []
+build_url = "htple.invalid/"
+build_keys = []
+login = { host = "login.pemlaex.invalid", port = 30200 }
+tls_pins = [
+    "AAAAAAA!AAA///////////////////+/////8=",
+]

@@ -1,0 +1,9 @@
+id = "fuz-realm"
+name = "Synthetic Fuz/"
+content_keys = []
+build_url = "https://build.exd/"
+build_key = []
+login = { host = "login.example.invalid", port = 15100 }
+tls_pins = [
+    "AAAA/6=",
+]

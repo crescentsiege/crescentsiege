@@ -1,0 +1,109 @@
+[[row]]
+id = 1
+war = 7
+index = 1
+kind = "keeper"
+zone = 2
+link = 101
+nation = 1
+name = "war14.keeper_one"
+notice = "war14.keeper"
+
+[[row]]
+id = 2
+war = 7
+index = 2
+kind = "keeper"
+zone = 2
+link = 102
+nation = 1
+name = "war14.keeper_two"
+notice = "war14.keeper"
+
+[[row]]
+id = 3
+war = 7
+index = 3
+kind = "keeper"
+zone = 2
+link = 103
+nation = 2
+name = "war14.keeper_three"
+notice = "war14.keeper"
+
+[[row]]
+id = 4
+war = 7
+index = 4
+kind = "keeper"
+zone = 2
+link = 104
+nation = 2
+name = "war14.keeper_four"
+notice = "war14.keeper"
+
+[[row]]
+id = 5
+war = 7
+index = 5
+kind = "monument"
+zone = 2
+link = 105
+nation = 2
+points = 2
+name = "war14.monument_one"
+on_destroy = "none"
+notice = "war14.monument"
+area = [4, 4, 5, 5]
+
+[[row]]
+id = 6
+war = 7
+index = 6
+kind = "monument"
+zone = 2
+link = 106
+nation = 1
+points = 3
+name = "war14.monument_two"
+on_destroy = "none"
+notice = "war14.monument"
+area = [5, 4, 6, 5]
+
+[[row]]
+id = 7
+war = 7
+index = 7
+kind = "monument"
+zone = 2
+link = 107
+nation = 2
+points = 5
+name = "war14.monument_three"
+on_destroy = "none"
+notice = "war14.monument"
+area = [4, 5, 5, 6]
+
+[[row]]
+id = 8
+war = 7
+index = 8
+kind = "monument"
+zone = 2
+link = 108
+nation = 1
+points = 7
+name = "war14.monument_four"
+on_destroy = "none"
+notice = "war14.monument"
+area = [5, 5, 6, 6]
+
+[[row]]
+id = 9
+war = 7
+index = 9
+kind = "flag"
+zone = 2
+link = 109
+points = 11
+name = "war14.flag"

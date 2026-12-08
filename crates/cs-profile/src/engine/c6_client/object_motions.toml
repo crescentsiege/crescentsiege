@@ -1,0 +1,15 @@
+key = ["kind", "open"]
+column = [
+    { name = "kind", type = "u32", max = 65535 },
+    { name = "open", type = "bool" },
+    { name = "visible", type = "bool", default = true },
+    { name = "parts", type = "list<record>", max_items = 8, default = [], fields = [
+        { name = "part", type = "u8" },
+        { name = "axis", type = "enum", values = ["x", "y", "z"] },
+        { name = "angle", type = "f32" },
+    ] },
+    { name = "rate", type = "f32" },
+    { name = "text", type = "text", nullable = true },
+    { name = "text_outdoor", type = "text", nullable = true },
+    { name = "colour", type = "u32" },
+]

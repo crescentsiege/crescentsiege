@@ -1,0 +1,10 @@
+id = "fuzm"
+name = "Synthetic Fuzz Realm"
+content_url = "htlid/"
+content_keys = []
+build_url = "https:/udhel./bx.invalid/"
+build_keys = []
+login = { host = "loeid", port = 15100 }
+tls_pins = [
+    "$AAAAAAAAAAAAAAAAAAAAAAAAAA/////////////#/&8=",
+]

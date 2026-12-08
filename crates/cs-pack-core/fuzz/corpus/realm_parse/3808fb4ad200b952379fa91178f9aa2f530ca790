@@ -1,0 +1,5 @@
+id = "fuzz-realm"
+name = "Syn\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\thetic Fuzz Realm"
+content_url = "httAs:/tec\\\\\\\\\\\\d/"
+content_keys = [{ id = "f2ae9a00f359a128", key = "rQ8SBIv1pTnjYW7SkqEdxLAeFMSo3B``.K3gvdddddddddddvPs/TzgY=" }]
+login = { host = "login.example.in'valid", port = 15100 }

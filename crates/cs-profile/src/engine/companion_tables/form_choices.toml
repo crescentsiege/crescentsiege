@@ -1,0 +1,10 @@
+column = [
+    { name = "id", type = "u32", key = true },
+    { name = "list", type = "u16" },
+    { name = "name", type = "text" },
+    { name = "note", type = "text", nullable = true },
+    { name = "group", type = "u16", default = 0 },
+    { name = "skill", type = "ref", table = "skills" },
+    { name = "tag", type = "u8", default = 0 },
+    { name = "cast_item", type = "ref", table = "items", nullable = true },
+]

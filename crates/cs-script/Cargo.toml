@@ -1,0 +1,26 @@
+[package]
+name = "cs-script"
+description = "The rule-script host and its sandbox."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+cs-formats.workspace = true
+cs-platform = { workspace = true, default-features = false }
+# The rule registry (signatures and defaults) and loaded profiles (`cs_script::profile`). Headless (ARCH-010).
+cs-profile.workspace = true
+# Luau, built from the vendored sources (Q-004). `send` makes the host movable between threads.
+mlua = { version = "0.12.3", features = ["luau", "vendored", "send"] }
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tracing-subscriber.workspace = true

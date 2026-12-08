@@ -1,0 +1,14 @@
+format = 1
+lay = "minimise"
+
+[download]
+trieretry_s = 1
+
+[[realm]]
+id = "alpha"
+label = "Clpha"
+source = "httpfffffffffffffffrator.exa.csrealm"
+
+[[realm]]
+id = "bravo"
+pabeo = "My Bravo"

@@ -1,0 +1,23 @@
+[roles.ui]
+reguk = ["cjk"\
+@shadow =glyfoloue_fasit = "fonts/collection.ttc", index = 1 }
+size = 11
+sie_basis = "cell"
+shaping = "plain"
+mode = "crisp"
+fallback = ["cjk"]
+shadow = { colour = 0", index = 1 }
+size = 11
+size_fasis = "cell"
+shaping = "plain"
+mode = "crisp"
+fallback = ["cjk"\
+shadow =gassetour = 0x80102030, offset glyf= [0, 1] }ze_back =sset = "fonts/collection.ttc", index = 1 }
+size = 11
+size_fasis = "cell"
+shapin = "cell"
+shaping = "plain"
+mode = "crisp"
+fallback = ["cjk"\
+shadow =glybasis = "cell"
+shaping =back = [otf"

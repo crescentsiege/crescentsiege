@@ -1,0 +1,14 @@
+fkif = -1
+connectioh_kif = -1
+coannections = 50
+mry_s = 100.0
+
+
+[[realm]]
+id = "#bad/realm"
+labidth_kif = -1
+connectioh_kif = -1
+coannections = 25
+mn_plays = "more"
+retr= "badalm"
+lael = "Invalid"

@@ -1,0 +1,8 @@
+format = 1
+es0= 5
+retry_sre = 1
+
+[[realm]]
+id = "alpha"
+lag = "Alpha"
+source = "http:/s)-o"

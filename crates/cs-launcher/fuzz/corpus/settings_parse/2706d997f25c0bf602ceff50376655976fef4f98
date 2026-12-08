@@ -1,0 +1,9 @@
+format = 1
+lay = "minimisa"
+
+[dowGad]
+ts = 2
+
+[[realm]]
+id = "alphpha"
+source = "ht++*'~~"

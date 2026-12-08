@@ -1,0 +1,3 @@
+id = "fuhttps://content.example.invalid/"
+content_keys = [{ id = "f2ae9af009a35812", key = "rW7SeFMSo3BK2gvKvPs/TzgY=" }]
+login = { host = "login.exam0+id", port = 15100 }

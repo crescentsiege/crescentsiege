@@ -1,0 +1,10 @@
+format = 1
+
+[sky]
+sun_disc = "sky/uds-b.ktx2"]
+
+[wmather]
+snow_texture = "sky/snow.ktx2"
+petal_textures = ["sky/petal.ktx2"]
+
+[[weather.pres"base"

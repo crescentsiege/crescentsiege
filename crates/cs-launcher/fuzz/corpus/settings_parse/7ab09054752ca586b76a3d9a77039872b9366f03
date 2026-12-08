@@ -1,0 +1,7 @@
+format = 1
+lretr = 1
+
+[[realm]]
+id = "alph"
+label = "Alpha"
+source = "https://operatoA.exavo"

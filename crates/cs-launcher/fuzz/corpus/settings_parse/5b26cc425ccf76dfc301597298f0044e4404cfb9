@@ -1,0 +1,19 @@
+format = 1
+languag="k  eo"
+bandwidtguage = "ko"
+bandwidth_kif = -1
+cies = "more"
+retry_s = 100.0
+mirronnectioh_kif = -1
+coannections = 50
+mn_play = 3
+extra = { version = 1 }
+
+[downLoad]
+
+retry_s = 682.0
+mirror = "other"
+
+[[kealm]]
+id = "bad/realm"
+label = "Invalid"

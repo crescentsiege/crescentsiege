@@ -1,0 +1,55 @@
+[version]
+major = 1
+minor = 0
+
+[[enums]]
+name = "Mode"
+repr = "u8"
+extensible = true
+values = [
+    { name = "Initial", value = 0, since = 0 },
+]
+
+[[enums]]
+name = "Closed"
+repr = "u16"
+extensible = false
+values = [
+    { name = "First", value = 258, since = 0 },
+    { name = "Second", value = 260, since = 0 },
+]
+
+[[messages]]
+id = 1
+name = "Sample"
+direction = "client_to_server"
+states = ["hello"]
+reliable = true
+class = "other"
+since = 0
+fields = [{ name = "mode", type = "Mode", since = 0 }]
+
+[[messages]]
+id = 2
+name = "Reply"
+direction = "server_to_client"
+states = ["hello"]
+reliable = true
+class = "other"
+since = 0
+fields = [{ name = "mode", type = "Mode", since = 0 }]
+
+[[messages]]
+id = 3
+name = "Scalars"
+direction = "client_to_server"
+states = ["hello"]
+reliable = true
+class = "other"
+since = 0
+fields = [
+    { name = "point", type = "vec3", since = 0 },
+    { name = "enabled", type = "bool", since = 0 },
+    { name = "delta", type = "i16", since = 0 },
+    { name = "kind", type = "Closed", since = 0 },
+]

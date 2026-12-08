@@ -1,0 +1,11 @@
+id = "fuzz-realm"
+name = "Synthetic Fuzz Realm"
+content_url = "https:/'?ontent.exampl'e.invalid/"
+content_keys = []
+build_url = "http:s//build.example.inval/di"
+build_keys = []
+login = { host = "lvvvvvvvvvvvvvvvvvvvvv``.vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv``.vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvtvvvvvvvvvvvvvvvvfvvvvvvvvvvvvvvvogin~epma.xle.in2718990.-.6666666666vvvvvvvvvvvfvvvvvvvvvvvvvvvogin~epma.xle.in2718990.-.6666666666666666666666666666666666......+.-........{0..vvvvvvvvvogin~epma.xle.in2718990.-.6666666666vvvvvvvvvvvfvvvvvvvvvvvvvvvogin~epma.xle.in2718990.-.6666666666666666666666666666666666......+.-........{0...666666666666666666666666666666666666666666666666666666666666666666.......-........{0...66666vvvvvvvtvvvvvvvvvvvvvvvvfvvvvvvvvvvvvvvvogin718990.-.6666666666vvvvvvvvvvvfvvvvvvvvvvvvvvvogin~epma.xle.in2718990.-.6666666666666666666666666666666666......+.-........{0...6666666666666666666666666666666666666666666666666666666666666666666.......-........{0...66666vvvvvvvtvvvvvvvvvvvvvvvvfvvvvvvvvvvvvvvvvfvvvvvvvvvvvvvvvogin~epma.xle.in2718990.-.66666666666vvvvvvvvvvvvogin~epma.xle.in2718990.-.6666666666666666666666666666666666......+.-........{vvtvvvvvvvvvvvvvvvvfvvvvvvvvvvvvvvvogin~epma.xle.in2718990.-.6666666666vvvvvvvvvvvfvvvvvvvvvvvvvvvogin~epma.xle.in2718990.-.6666666666666666666666666666666666......+.-........{0...6666666666666666666666666666666666666666666666666666666666666666666666666666666666666666alld", port = 15100 }
+tls_pins = [
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    "//////////////////////////////////////////8=",
+]

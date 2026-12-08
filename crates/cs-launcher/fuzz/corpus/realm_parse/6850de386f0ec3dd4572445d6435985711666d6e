@@ -1,0 +1,7 @@
+id = "fuzz-realm"
+name ="Syntheti//builvalid/"
+build_keys = []
+login = { host = "login.examhle.invalid", port = 15099 }
+tls_pins = [
+    "A///////////////#//8=",2
+]

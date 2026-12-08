@@ -1,0 +1,7 @@
+id = "fuzz-realm"
+name = "Synthetic Fuze.invalid/"
+build_keys = []
+login = { host = "logample.invalid", }
+tls_pins = [
+    "AAAAAAAAA//////////////9=",
+]

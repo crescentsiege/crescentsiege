@@ -1,0 +1,4 @@
+id = "fz,alid/"
+build_keys = [{ id = "f2a'''f00359a128", key = "rQ7SB=" }]
+crash_url = "https://crash.example.m"
+ogin = { host = "login.ex54ple.invalid", port = 15100 }

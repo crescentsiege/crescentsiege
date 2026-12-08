@@ -1,0 +1,104 @@
+[arena]
+group_size = 16
+hostility = 1
+rooms = 16
+rule_kinds = ["chief"]
+rules = 0
+stadium_zones = [1]
+stadiums = 0
+stake_max = 0
+stake_step = 1
+stands = [1]
+
+[board]
+sections = [{ section = 1, source = "ruler", rows = 1 }]
+
+[castle]
+assault = false
+definitions = [{ id = 1, name = "castle.example", war = 1, challengers = 2 }]
+strip_cloak = false
+
+[clan_battle]
+areas = [1, 2]
+gather = "challenger_zone"
+max_seconds = 1800
+stands = 3
+zones = [1]
+
+[cloaks]
+tint_min_tier = 0
+tint_points = 0
+
+[duel]
+answer_time = 30.0
+areas = [[0.0, 0.0, 1.0, 1.0]]
+arenas = [1]
+hostility = 1
+max_seconds = 300
+no_party = true
+same_zone = false
+zones = [1]
+
+[points]
+max = 2147483647
+min = 0
+month_reset = true
+month_stat = "national_points_month"
+stat = "national_points"
+
+[question]
+answer_seconds = 60
+detain = { zone = 1, area = [0.0, 0.0, 10.0, 10.0], heading = 0.0 }
+
+[report]
+charge_max = 30
+consents = 3
+flag_days = 7
+keep_days = 30
+repeat_hours = 24
+
+[ruler]
+coin_rates = [1]
+election_hours = 24
+event_minutes = 60
+exp_rates = [10]
+fund_share = 10
+impeach_blackout_days = 5
+impeach_cost = 30000000
+intro_max = 200
+item = 0
+item_limit = "term"
+map_vote = { war = 1, zones = [1], opens = 0, closes = 1 }
+map_vote_ranking = 1
+nominate_hours = 23
+nominees = 10
+order_max = 100
+plan_max = 1024
+prize_max = 100000000
+public_hours = 48
+reelect_after_hours = 24
+senate_hours = 24
+senator_ranking = 1
+senators = 10
+tax_default = 0
+tax_max = 10
+title = 1
+treasury_max = 9223372036854775807
+vote_min_level = 20
+weather_minutes = 60
+weathers = [1]
+
+[war]
+notices_file = "ops/notices.txt"
+strip_file = "ops/strip.txt"
+definitions = [{ id = 1, name = "war.example", zones = [1] }]
+command_audience = "commanders"
+commander_duty = 1
+commander_entry = "war.commander"
+homes_closed = false
+list_separator = ", "
+notice_kind = "war"
+objective_kind = "war_chat"
+objective_notice_kinds = ["war"]
+results_kept = 100
+switch_refused = "war.refused"

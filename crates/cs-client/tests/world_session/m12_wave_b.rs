@@ -1,0 +1,2118 @@
+//! Scripted acceptance walks for T-WKC-01 and T-WKC-08 (§8–§11).
+
+use std::fmt::Write;
+
+use cs_client::{
+    front::{FrontRuntime, ScreenAction},
+    session::{
+        messages::{AreaSize, EntityKind, ItemInst, ItemSlot},
+        stub::WorldRecording,
+    },
+};
+use cs_engine::frame::FrameLoop;
+use cs_formats::layout::NodeKind;
+use cs_platform::input::{
+    ButtonState, CursorPosition, InputEvent, KeyCode, KeyEvent, LogicalKey, MouseButton, NamedKey,
+    PhysicalKey, TextEvent,
+};
+use cs_profile::{MemorySource, ProfileSource};
+use cs_ui::{controls::ControlState, message_box::BoxAnswer, tree::UiNode};
+
+use super::super::{OTHER, OWN, movement_session_from, target_spawn};
+use super::{C, S, World, WorldRequest, WorldScript, wave_a};
+
+const NPC: u32 = 12;
+const PROFILE: &str = r#"
+[wkc]
+wait_timeout = 0.6
+no_reply = "wave_b.timeout"
+unknown_result = "wave_b.unknown"
+
+[wkc.duel]
+challenged = "wave_b.challenged"
+waiting = "wave_b.waiting"
+fighting = "wave_b.fighting"
+in_party = "wave_b.party"
+result = { won="wave_b.won", lost="wave_b.lost", draw="wave_b.draw" }
+
+[wkc.arena]
+music = 1
+music_fade = 0.25
+visit = "wave_b.visit"
+password_prompt = "wave_b.password"
+count_prompt = "wave_b.count"
+not_manager = "wave_b.manager"
+kind = { clan="wave_b.clan", single="wave_b.single" }
+state = { waiting="wave_b.waiting_room", playing="wave_b.playing" }
+state_colour = { waiting=0xff123456 }
+
+[wkc.arena.keys]
+join = "j"
+visit = "v"
+create = "c"
+
+[wkc.arena.stadium]
+1 = "wave_b.stadium"
+
+[wkc.arena.stadium_picture]
+1 = "ui/fixture/stadium.ktx2"
+
+[wkc.arena.rule]
+1 = "wave_b.rule"
+
+[wkc.report]
+prompt = "wave_b.report"
+empty = "wave_b.empty"
+too_long = "wave_b.long"
+fields = { target="wave_b.target", date="wave_b.date" }
+labels = { cancel="wave_b.cancel", close="wave_b.close", consent="wave_b.consent", object="wave_b.object" }
+
+[wkc.question]
+prompt = "wave_b.ask"
+asked = "wave_b.asked"
+answered = "wave_b.answered"
+no_answer = "wave_b.no_answer"
+detained = "wave_b.detained"
+remaining = "wave_b.remaining"
+
+[wkc.windows.arena_list]
+number = "02"
+ids = { btn_game01 = "first_room" }
+
+[wkc.codes.DuelState]
+ok = { show="none" }
+other = { text="wave_b.other", show="info", colour=0xff112233 }
+offline = { text="wave_b.offline", show="info" }
+
+[wkc.codes.ArenaResult.create]
+ok = { text="wave_b.created" }
+other = { text="wave_b.unknown" }
+[wkc.codes.ArenaResult.join]
+ok = { show="none" }
+other = { text="wave_b.unknown" }
+[wkc.codes.ArenaResult.spectate]
+ok = { show="none" }
+other = { text="wave_b.unknown" }
+[wkc.codes.ArenaResult.leave]
+ok = { text="wave_b.left" }
+other = { text="wave_b.unknown" }
+[wkc.codes.ArenaResult.list]
+other = { text="wave_b.unknown" }
+
+[wkc.codes.LobbyResult.enter]
+ok = { show="none" }
+
+[wkc.codes.ReportList]
+ok = { show="none" }
+
+[wkc.codes.ReportVoteResult]
+ok = { show="none" }
+
+[wkc.codes.MapVoteReply.open]
+ok = { show="none" }
+[wkc.codes.MapVoteReply.time]
+ok = { show="none" }
+[wkc.codes.MapVoteReply.maps]
+ok = { show="none" }
+[wkc.codes.MapVoteReply.vote]
+ok = { show="none" }
+other = { show="none" }
+
+[wkc.map_vote.reply_pages]
+voted = 24
+vote_over = 70
+already_voted = 61
+not_authorised = 53
+
+[[wkc.map_vote.pages]]
+page=3
+view="menu"
+texts={"group_menu/Main_talk"="wave_b.menu", "group_menu/str_time"="wave_b.time"}
+buttons=[{control="btn00",label="wave_b.maps",action="request:maps"}, {control="btn01",label="wave_b.results",action="request:results"}, {control="btn02",label="wave_b.close",action="close"}]
+
+[[wkc.map_vote.pages]]
+page=8
+view="maps"
+back_to=3
+texts={"group_mapList/textmain_half_up"="wave_b.maps"}
+buttons=[{control="btn00",label="wave_b.back",action="back"}]
+
+[[wkc.map_vote.pages]]
+page=15
+view="chosen"
+texts={"group_mapSelect/str_selectmap"="wave_b.chosen"}
+buttons=[{control="btn00",label="wave_b.vote",action="request:vote"}, {control="btn01",label="wave_b.back",action="back"}]
+
+[[wkc.map_vote.pages]]
+page=24
+view="voted"
+texts={"group_mapResult/str_end"="wave_b.time"}
+buttons=[{control="btn00",label="wave_b.results",action="request:results"}]
+
+[[wkc.map_vote.pages]]
+page=33
+view="results"
+texts={"group_mapResult/str_end"="wave_b.time"}
+buttons=[{control="btn00",label="wave_b.back",action="page:3"}]
+
+[[wkc.map_vote.pages]]
+page=53
+view="not_authorised"
+texts={"group_mapSelect/str_selectmap"="wave_b.denied"}
+buttons=[{control="btn00",label="wave_b.back",action="page:8"}]
+
+[[wkc.map_vote.pages]]
+page=61
+view="already_voted"
+texts={"group_mapSelect/str_selectmap"="wave_b.already"}
+buttons=[{control="btn00",label="wave_b.back",action="page:8"}]
+
+[[wkc.map_vote.pages]]
+page=70
+view="vote_over"
+texts={"group_mapSelect/str_selectmap"="wave_b.over"}
+buttons=[{control="btn00",label="wave_b.back",action="page:8"}]
+"#;
+
+const WORDS: &str = r#"
+"wave_b.duel"="duel"
+"wave_b.report_word"="report"
+"wave_b.check_word"="check"
+"wave_b.question_word"="question"
+"wave_b.leave_word"="leavearena"
+"wave_b.timeout"="No reply from stub"
+"wave_b.unknown"="Result {code}"
+"wave_b.other"="Duel result {code}"
+"wave_b.offline"="Opponent is offline"
+"wave_b.challenged"="{name} challenges you"
+"wave_b.waiting"="Waiting for {name}"
+"wave_b.fighting"="Fighting {name}"
+"wave_b.party"="Leave the party first"
+"wave_b.won"="Won against {name}"
+"wave_b.lost"="Lost to {name}"
+"wave_b.draw"="Drew with {name}"
+"wave_b.visit"="Visit the arena?"
+"wave_b.password"="Enter the password"
+"wave_b.count"="Choose a count"
+"wave_b.manager"="Only the manager"
+"wave_b.created"="Room ready"
+"wave_b.left"="Arena closed"
+"wave_b.clan"="Group"
+"wave_b.single"="Individual"
+"wave_b.waiting_room"="Waiting for players"
+"wave_b.playing"="Playing"
+"wave_b.stadium"="Stadium One"
+"wave_b.rule"="Rule One"
+"wave_b.report"="Enter a charge"
+"wave_b.empty"="Charge required"
+"wave_b.long"="Charge too long"
+"wave_b.target"="Target {name}"
+"wave_b.date"="Filed {date}"
+"wave_b.cancel"="Withdraw"
+"wave_b.close"="Close"
+"wave_b.consent"="Consent"
+"wave_b.object"="Object"
+"wave_b.ask"="Enter a question"
+"wave_b.asked"="Question: {question}"
+"wave_b.answered"="Answer: {answer}"
+"wave_b.no_answer"="No answer"
+"wave_b.detained"="{name} detained"
+"wave_b.remaining"="{count} detained"
+"wave_b.menu"="Map ballot"
+"wave_b.time"="{h} hours {m} minutes"
+"wave_b.maps"="Maps"
+"wave_b.results"="Results"
+"wave_b.back"="Back"
+"wave_b.chosen"="Choose {map}"
+"wave_b.vote"="Vote"
+"wave_b.denied"="Not authorised"
+"wave_b.already"="Already voted"
+"wave_b.over"="Vote over"
+"wave_b.zone"="Test Crossing"
+"#;
+
+#[derive(Default)]
+struct Controls {
+    toml: String,
+    next: i32,
+}
+
+impl Controls {
+    fn add(&mut self, scope: &str, name: &str, kind: &str, extra: &str) {
+        let x = 15 + self.next % 6 * 99;
+        let y = 15 + self.next / 6 * 35;
+        self.next += 1;
+        writeln!(
+            self.toml,
+            "[[{scope}.children]]\nid={name:?}\nkind={kind:?}\nrect=[{x},{y},{},{}]\n{extra}",
+            x + 93,
+            y + 31
+        )
+        .unwrap();
+    }
+
+    fn text(&mut self, scope: &str, name: &str) {
+        self.add(scope, name, "text", "font={role='ui',size=12}");
+    }
+
+    fn btn(&mut self, scope: &str, name: &str) {
+        self.add(scope, name, "button", "");
+    }
+
+    fn entry(&mut self, scope: &str, name: &str) {
+        self.add(scope, name, "entry", "font={role='ui',size=12}");
+    }
+
+    fn image(&mut self, scope: &str, name: &str) {
+        self.add(scope, name, "image", "");
+    }
+
+    fn area(&mut self, scope: &str, name: &str) {
+        self.add(scope, name, "area", "area_kind=0");
+    }
+
+    fn group(&mut self, name: &str) -> &'static str {
+        writeln!(
+            self.toml,
+            "[[root.children]]\nid={name:?}\nkind='window'\nrect=[0,0,615,380]"
+        )
+        .unwrap();
+        "root.children"
+    }
+}
+
+fn fixture(missing_count_ok: bool) -> MemorySource {
+    let mut list = Controls::default();
+    list.text("root", "text_page");
+    for button in [
+        "btn_pre",
+        "btn_next",
+        "btn_refresh",
+        "btn_create",
+        "btn_visit",
+        "btn_join",
+        "btn_close",
+    ] {
+        list.btn("root", button);
+    }
+    for index in 1..=5 {
+        let button = if index == 1 {
+            "first_room".into()
+        } else {
+            format!("btn_game{index:02}")
+        };
+        list.add("root", &button, "button", "mode='toggle'");
+        for label in [
+            "text_gamename",
+            "text_Manager",
+            "text_battle_type",
+            "text_battle_state",
+        ] {
+            list.text("root", &format!("{label}{index:02}"));
+        }
+    }
+
+    let mut create = Controls::default();
+    create.entry("root", "edit_name");
+    create.entry("root", "edit_password");
+    for button in ["btn_clan", "btn_individual", "btn_ok", "btn_cancel"] {
+        create.btn("root", button);
+    }
+
+    let mut message = Controls::default();
+    message.text("root", "text_message");
+    message.btn("root", "btn_ok");
+    let mut password = Controls::default();
+    password.text("root", "text_message");
+    password.entry("root", "edit_password");
+    password.btn("root", "btn_ok");
+    password.btn("root", "btn_cancel");
+    let mut count = Controls::default();
+    count.text("root", "message");
+    count.entry("root", "edit_count");
+    if !missing_count_ok {
+        count.btn("root", "btn_ok");
+    }
+    count.btn("root", "btn_cancel");
+
+    let mut lobby = Controls::default();
+    for label in [
+        "text_gamename",
+        "text_managername",
+        "text_money",
+        "text_stadium",
+        "text_gamerule",
+        "text00",
+        "text_team_0",
+        "text_team_1",
+    ] {
+        lobby.text("root", label);
+    }
+    lobby.image("root", "img_stadium");
+    for button in [
+        "btn_stadium_up",
+        "btn_stadium_down",
+        "btn_game_up",
+        "btn_game_down",
+        "btn_money_up",
+        "btn_money_down",
+        "btn_start",
+        "btn_ready",
+        "btn_exit",
+        "btn_groupready_0",
+        "btn_groupready_1",
+    ] {
+        lobby.btn("root", button);
+    }
+    for list in ["list_duelusers_0", "list_duelusers_1"] {
+        lobby.add(
+            "root",
+            list,
+            "list",
+            "font={role='ui',size=12}\nrow_colour=0xffdddddd",
+        );
+    }
+    lobby.entry("root", "edit_chat");
+    lobby.add("root", "scroll_chat", "scrollbar", "");
+    lobby.add("root.children", "slider", "slider", "");
+    for index in 0..4 {
+        lobby.area("root", &format!("ba{index}"));
+        lobby.text("root", &format!("bs{index}"));
+    }
+    let group = lobby.group("Inventory");
+    for index in 0..3 {
+        lobby.area(group, &format!("a{index}"));
+        lobby.text(group, &format!("s{index}"));
+    }
+    lobby.btn(group, "btn_ok");
+    lobby.btn(group, "btn_cancel");
+
+    let mut reports = Controls::default();
+    for label in [
+        "text_cur_page",
+        "text_total_page",
+        "text_target",
+        "text_reporting",
+        "text_agreement",
+        "text_date",
+        "text_contents",
+        "text_waring",
+    ] {
+        reports.text("root", label);
+    }
+    for index in 0..8 {
+        for label in ["text_user", "text_agree", "text_opposite"] {
+            reports.text("root", &format!("{label}{index}"));
+        }
+    }
+    for button in ["btn_prev", "btn_next", "btn_close", "btn_doing0", "btn_doing1"] {
+        reports.btn("root", button);
+        if button.starts_with("btn_doing") {
+            reports.text("root.children", "text_forward");
+            reports.text("root.children", "text_back");
+        }
+    }
+
+    let mut map = Controls::default();
+    for index in 0..3 {
+        map.btn("root", &format!("btn{index:02}"));
+        map.text("root", &format!("btnstr{index:02}"));
+    }
+    let group = map.group("group_menu");
+    map.text(group, "Main_talk");
+    map.text(group, "str_time");
+    let group = map.group("group_mapList");
+    map.text(group, "textmain_half_up");
+    map.text(group, "str_mapname");
+    for index in 0..4 {
+        map.image(group, &format!("img_map{index}"));
+    }
+    map.btn(group, "btn_left");
+    map.btn(group, "btn_right");
+    let group = map.group("group_mapSelect");
+    map.image(group, "img_mainmap");
+    map.text(group, "str_selectmap");
+    let group = map.group("group_mapResult");
+    map.text(group, "str_end");
+    for index in 0..4 {
+        map.image(group, &format!("img_result{index}"));
+        map.text(group, &format!("str_num{index}"));
+    }
+
+    let mut player_menu = Controls::default();
+    player_menu.btn("root", "btn_dynamic00");
+
+    let mut castle_guard = Controls::default();
+    castle_guard.btn("root", "btn_sudden");
+
+    let layouts = [
+        ("arena_list", [0, 0, 615, 310], list.toml.as_str()),
+        ("arena_create", [0, 0, 615, 92], create.toml.as_str()),
+        ("arena_message", [0, 0, 615, 92], message.toml.as_str()),
+        ("arena_password", [0, 0, 615, 92], password.toml.as_str()),
+        ("arena_count", [0, 0, 615, 92], count.toml.as_str()),
+        ("arena_lobby", [0, 0, 615, 380], lobby.toml.as_str()),
+        ("report_check", [0, 0, 615, 340], reports.toml.as_str()),
+        ("map_vote", [0, 0, 615, 380], map.toml.as_str()),
+        ("player_menu", [0, 0, 120, 65], player_menu.toml.as_str()),
+        ("castle_guard", [0, 0, 120, 65], castle_guard.toml.as_str()),
+    ];
+    let mut source = wave_a::fixture(PROFILE, &layouts, "");
+    source.insert(cs_profile::MANIFEST_ID,
+        "name='war-wave-b'\nversion='1.0.0'\nprofile_api='1.15'\n[parts]\nvalues=['hud','effects','wkc','social']");
+    source.insert(
+        "profile/social.toml",
+        r#"
+[menu]
+dynamic = [{ label = "wave_b.duel", action = "duel" }]
+"#,
+    );
+    let path = "ui/message.cslayout";
+    let mut boxes =
+        cs_formats::layout::read(&source.read(path, cs_profile::MAX_FILE_BYTES).unwrap()).unwrap();
+    let mut title = boxes
+        .root
+        .children
+        .iter()
+        .find(|child| child.id == "message")
+        .unwrap()
+        .clone();
+    title.id = "title".into();
+    title.rect = [5, 5, 195, 20];
+    let mut entry = title.clone();
+    entry.id = "entry".into();
+    entry.rect = [5, 41, 195, 58];
+    let NodeKind::Text(text) = title.kind.clone() else {
+        unreachable!()
+    };
+    entry.kind = NodeKind::Entry(cs_formats::layout::Entry {
+        text,
+        password: false,
+        digits: false,
+        multi_line: false,
+        auto_scroll: true,
+        replace_on_first_key: false,
+        max_bytes: 32,
+    });
+    let mut cancel = boxes
+        .root
+        .children
+        .iter()
+        .find(|child| child.id == "ok")
+        .unwrap()
+        .clone();
+    cancel.id = "cancel".into();
+    boxes.root.children.extend([title, entry, cancel]);
+    source.insert(path, cs_formats::layout::write(&boxes).unwrap());
+
+    let hud = cs_testdata::hud::HUD.replace(
+        "cmd.list = [",
+        r#"cmd.list = [
+  {word="wave_b.duel", action="wkc.duel"},
+  {word="wave_b.report_word", action="wkc.report"},
+  {word="wave_b.check_word", action="wkc.report_list"},
+  {word="wave_b.question_word", action="wkc.question"},
+  {word="wave_b.leave_word", action="wkc.arena.leave"},
+"#,
+    );
+    let hud = format!("chat.channels = [{{ name='normal', prefix='!', send='say', route='chat' }}]\n{hud}");
+    let bindings_path = cs_profile::engine::controls::BINDINGS_FILE;
+    let bindings = source.read(bindings_path, cs_profile::MAX_FILE_BYTES).unwrap();
+    let bindings = String::from_utf8(bindings).unwrap();
+    source
+        .with(
+            bindings_path,
+            format!("{bindings}\n[[bind]]\naction='hide_all'\nkeys=['KeyH']"),
+        )
+        .with("profile/hud.toml", hud)
+        .with("strings/en/war_test.toml", "\n")
+        .with("strings/en/wave_b.toml", WORDS)
+}
+
+type Request = super::C;
+
+struct Walk {
+    front: FrontRuntime,
+    clock: FrameLoop,
+    log: WorldRecording,
+}
+
+impl Walk {
+    fn start(script: WorldScript, source: &MemorySource) -> Self {
+        let (front, clock, log) = movement_session_from(script, source, |content| {
+            wave_a::table(
+                content,
+                "zones",
+                r#"
+[[row]]
+id=14
+name="wave_b.zone"
+label="wave_b.zone"
+zone="zones/fixture.cszone"
+environment="environment/fixture.csenv"
+vote_picture="ui/fixture/vote.ktx2"
+
+[[row]]
+id=15
+name="wave_b.zone"
+label="wave_b.zone"
+zone="zones/fixture.cszone"
+environment="environment/fixture.csenv"
+"#,
+            );
+        });
+        Self { front, clock, log }
+    }
+
+    fn step(&mut self) {
+        self.clock.run(&mut self.front);
+    }
+
+    fn wait(&mut self, frames: u32) {
+        for _ in 0..frames {
+            self.step();
+        }
+    }
+
+    fn inject(&mut self, action: u16) {
+        self.front.send_world(World::Emote { action }).unwrap();
+        self.step();
+    }
+
+    fn key(&mut self, code: KeyCode, logical: LogicalKey) {
+        for state in [ButtonState::Pressed, ButtonState::Released] {
+            self.front.queue_input(InputEvent::Key(KeyEvent {
+                physical: PhysicalKey::Code(code),
+                logical: logical.clone(),
+                location: Default::default(),
+                state,
+                repeat: false,
+                synthetic: false,
+            }));
+            self.step();
+        }
+    }
+
+    fn named(&mut self, code: KeyCode, named: NamedKey) {
+        self.key(code, LogicalKey::Named(named));
+    }
+
+    fn enter(&mut self) {
+        self.named(KeyCode::Enter, NamedKey::Enter);
+    }
+
+    fn escape(&mut self) {
+        self.named(KeyCode::Escape, NamedKey::Escape);
+    }
+
+    fn type_text(&mut self, text: &str) {
+        self.front
+            .queue_input(InputEvent::Text(TextEvent::Chars(text.into())));
+        self.step();
+    }
+
+    fn command(&mut self, text: &str) {
+        self.enter();
+        self.type_text(text);
+        self.enter();
+    }
+
+    fn box_(&self) -> &str {
+        &self.front.ui.messages.focused().unwrap().request().text
+    }
+
+    fn answer(&mut self, answer: BoxAnswer, text: Option<&str>) {
+        let role = self.front.ui.messages.focused().unwrap().request().role.clone();
+        assert!(self.front.dispatch(ScreenAction::BoxAnswer {
+            role,
+            answer,
+            text: text.map(str::to_owned)
+        }));
+        self.step();
+    }
+
+    fn point(&self, window: &str, path: &str) -> CursorPosition {
+        let [l, t, r, b] = self.node(window, path).rect;
+        CursorPosition {
+            x: f64::from(l + r) / 2.0,
+            y: f64::from(t + b) / 2.0,
+        }
+    }
+
+    fn click(&mut self, window: &str, path: &str) {
+        let point = self.point(window, path);
+        self.front.queue_input(InputEvent::CursorMoved(point));
+        self.step();
+        self.pointer(point, ButtonState::Pressed);
+        self.pointer(point, ButtonState::Released);
+        self.step();
+    }
+
+    fn pointer(&mut self, position: CursorPosition, state: ButtonState) {
+        self.front.queue_input(InputEvent::CursorMoved(position));
+        self.front.queue_input(InputEvent::MouseButton {
+            button: MouseButton::Left,
+            state,
+            position,
+            synthetic: false,
+        });
+        self.step();
+    }
+
+    fn drag(&mut self, from: &str, to: &str) {
+        self.pointer(self.point("arena_lobby", from), ButtonState::Pressed);
+        self.pointer(self.point("arena_lobby", to), ButtonState::Released);
+        self.step();
+    }
+
+    fn node(&self, name: &str, path: &str) -> &UiNode {
+        let window = self.front.ui.windows.named_window(name).unwrap();
+        let id = self.front.hud().unwrap().m12_control(name, path).unwrap();
+        self.front
+            .ui
+            .windows
+            .window(window)
+            .unwrap()
+            .tree
+            .node(id)
+            .unwrap()
+    }
+
+    fn text(&self, name: &str, path: &str) -> &str {
+        self.node(name, path).text.as_deref().unwrap_or_default()
+    }
+
+    fn visible(&self, name: &str) -> bool {
+        self.front
+            .ui
+            .windows
+            .named_window(name)
+            .and_then(|id| self.front.ui.windows.window(id))
+            .unwrap()
+            .visible()
+    }
+
+    fn requests(&self) -> Vec<Request> {
+        self.log
+            .requests()
+            .into_iter()
+            .filter_map(|row| match row.request {
+                WorldRequest::M12(request) => Some(request),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn line(&self, text: &str) -> bool {
+        self.front
+            .hud()
+            .unwrap()
+            .lines()
+            .iter()
+            .any(|line| line.text == text)
+            || self
+                .front
+                .hud()
+                .unwrap()
+                .chat_lines(true)
+                .any(|line| line.text == text)
+    }
+}
+
+fn push(script: WorldScript, trigger: u16, messages: impl IntoIterator<Item = S>) -> WorldScript {
+    script.on_send(
+        World::Emote { action: trigger },
+        messages.into_iter().map(|msg| (0, msg)),
+    )
+}
+
+fn duel(state: super::DuelPhase, code: super::WkcCode, result: Option<super::DuelResult>) -> S {
+    S::DuelState {
+        state,
+        other: Some("Rival".into()),
+        code,
+        result,
+    }
+}
+
+#[test]
+fn t_wkc_08_duel_decisions_results_party_gate_and_wait() {
+    use super::{
+        DuelPhase::{Challenged, Fighting, None as NoDuel, Waiting},
+        DuelResult::*,
+        WkcCode::*,
+    };
+    let challenge = C::DuelChallenge {
+        target: "Rival".into(),
+    };
+    let yes = C::DuelAnswer { accept: true };
+    let no = C::DuelAnswer { accept: false };
+    let script = WorldScript::new(OWN)
+        .at(0, target_spawn(OTHER, EntityKind::Player, 0.0, 2.0, 1, 0))
+        .on_send(challenge.clone(), [(0, duel(Waiting, Ok, None))])
+        .on_send(no.clone(), [(0, duel(NoDuel, Cancelled, None))])
+        .on_send(yes.clone(), [(0, duel(Fighting, Ok, None))])
+        .on_send(no.clone(), [(0, duel(NoDuel, Declined, None))]);
+    let script = push(script, 1, [duel(Challenged, Ok, None)]);
+    let script = push(script, 2, [duel(Challenged, Ok, None)]);
+    let script = push(
+        script,
+        3,
+        [
+            duel(NoDuel, Ok, Some(Won)),
+            duel(NoDuel, Ok, Some(Lost)),
+            duel(NoDuel, Ok, Some(Draw)),
+        ],
+    );
+    let script = push(script, 4, [duel(NoDuel, Offline, None)]);
+    let script = push(
+        script,
+        5,
+        [S::EntityState {
+            id: OWN,
+            hp_pct: 100,
+            state: cs_client::session::messages::state_bits::IN_PARTY,
+        }],
+    );
+    let mut walk = Walk::start(script, &fixture(false));
+    walk.command("/duel Rival");
+    assert_eq!(walk.box_(), "Waiting for Rival");
+    walk.escape();
+    assert!(walk.line("Duel result cancelled"));
+    walk.inject(1);
+    assert_eq!(walk.box_(), "Rival challenges you");
+    walk.answer(BoxAnswer::Yes, None);
+    assert!(walk.line("Fighting Rival"));
+    walk.inject(2);
+    walk.answer(BoxAnswer::No, None);
+    assert!(walk.line("Duel result declined"));
+    walk.inject(3);
+    for text in ["Won against Rival", "Lost to Rival", "Drew with Rival"] {
+        assert!(walk.line(text), "{text}");
+    }
+    walk.inject(4);
+    assert!(walk.line("Opponent is offline"));
+    assert_eq!(walk.requests(), [challenge.clone(), no.clone(), yes, no]);
+
+    walk.command("/duel Rival");
+    walk.command("/duel Rival");
+    assert_eq!(
+        walk.requests()
+            .iter()
+            .filter(|request| **request == challenge)
+            .count(),
+        2
+    );
+    walk.wait(16);
+    assert!(walk.line("No reply from stub"));
+    walk.inject(5);
+    let before = walk.requests();
+    walk.command("/duel Rival");
+    assert_eq!(walk.requests(), before);
+    assert!(walk.line("Leave the party first"));
+}
+
+fn room(id: u16, locked: bool) -> super::ArenaRoom {
+    super::ArenaRoom {
+        room: id,
+        locked,
+        name: format!("Room {id}"),
+        manager: "Test Player".into(),
+        kind: super::ArenaKind::Clan,
+        state: super::ArenaState::Waiting,
+    }
+}
+
+fn arena_list(page: u8, rooms: Vec<super::ArenaRoom>) -> S {
+    S::ArenaList {
+        npc: NPC,
+        page,
+        pages: 2,
+        rooms,
+    }
+}
+
+fn arena_result(op: super::ArenaOp, code: super::WkcCode) -> S {
+    S::ArenaResult { op, code }
+}
+
+fn lobby(manager_is_you: bool) -> S {
+    S::Lobby {
+        room: 9,
+        name: "Practice".into(),
+        manager: if manager_is_you { "Test Player" } else { "Rival" }.into(),
+        kind: super::ArenaKind::Single,
+        stadium: 1,
+        rule: 1,
+        stake: 1234567,
+        manager_is_you,
+    }
+}
+
+fn members(ready: bool) -> S {
+    S::LobbyMembers {
+        groups: vec![
+            super::LobbyGroup {
+                group: 0,
+                ready,
+                members: vec![super::LobbyMember {
+                    name: "Test Player".into(),
+                    first: true,
+                    ready,
+                }],
+            },
+            super::LobbyGroup {
+                group: 1,
+                ready: false,
+                members: vec![super::LobbyMember {
+                    name: "Rival".into(),
+                    first: true,
+                    ready: false,
+                }],
+            },
+        ],
+    }
+}
+
+fn lobby_result(action: super::LobbyAction, code: super::WkcCode) -> S {
+    S::LobbyResult { action, code }
+}
+
+fn bag() -> S {
+    S::Inventory {
+        money: 10,
+        weight: 0,
+        capacity: 100,
+        areas: vec![AreaSize { area: 1, size: 3 }],
+        slots: [1, 6]
+            .into_iter()
+            .enumerate()
+            .map(|(idx, count)| ItemSlot {
+                pos: super::Pos {
+                    area: 1,
+                    index: idx as u16,
+                },
+                inst: ItemInst {
+                    serial: 100 + idx as u64,
+                    item: 44,
+                    count,
+                    durability: 0,
+                    state: 0,
+                    expires: None,
+                    props: Vec::new(),
+                },
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn t_wkc_08_arena_list_creation_spectating_and_npc_close() {
+    use super::{ArenaKind::*, ArenaOp::*, LobbyAction, WkcCode::*};
+    let request_page = |page| C::ArenaListRequest { npc: NPC, page };
+    let join = |room, spectate, password: Option<&str>| C::ArenaJoin {
+        npc: NPC,
+        room,
+        spectate,
+        password: password.map(str::to_owned),
+    };
+    let create = C::ArenaCreate {
+        npc: NPC,
+        kind: Single,
+        name: "Trial".into(),
+        password: Some("key".into()),
+    };
+    let script = push(
+        WorldScript::new(OWN),
+        1,
+        [arena_list(0, vec![room(9, false), room(10, true)])],
+    )
+    .on_send(request_page(1), [(0, arena_list(1, Vec::new()))])
+    .on_send(
+        request_page(0),
+        [(0, arena_list(0, vec![room(9, false), room(10, true)]))],
+    )
+    .on_send(request_page(0), [(0, arena_result(List, NotAllowed))])
+    .on_send(
+        join(10, false, Some("wrong")),
+        [(0, arena_result(Join, Password))],
+    )
+    .on_send(join(9, true, None), [(0, arena_result(Spectate, Ok))])
+    .on_send(
+        C::LobbyAction {
+            action: LobbyAction::Leave,
+        },
+        [(0, lobby_result(LobbyAction::Leave, Ok))],
+    )
+    .on_send(create.clone(), [(0, arena_result(Create, Ok)), (0, lobby(true))])
+    .on_send(
+        C::LobbyAction {
+            action: LobbyAction::Enter,
+        },
+        [(0, lobby_result(LobbyAction::Enter, Ok))],
+    );
+    let script = push(script, 1, [arena_list(0, vec![room(9, false), room(10, true)])]);
+    let script = push(script, 1, [arena_list(0, vec![room(9, false), room(10, true)])]);
+    let script = push(script, 2, [arena_result(Leave, Ok)]);
+    let mut walk = Walk::start(script, &fixture(false));
+    walk.inject(1);
+    assert_eq!(walk.text("arena_list", "text_gamename01"), "Room 9");
+    assert_eq!(walk.text("arena_list", "text_battle_type01"), "Group");
+    assert_eq!(
+        walk.text("arena_list", "text_battle_state01"),
+        "Waiting for players"
+    );
+    walk.click("arena_list", "btn_next");
+    assert_eq!(walk.text("arena_list", "text_page"), "2");
+    assert!(walk.node("arena_list", "text_gamename01").hidden);
+    let before = walk.requests();
+    walk.click("arena_list", "btn_join");
+    walk.click("arena_list", "btn_visit");
+    walk.named(KeyCode::ArrowRight, NamedKey::ArrowRight);
+    assert_eq!(walk.requests(), before);
+    walk.click("arena_list", "btn_pre");
+
+    walk.named(KeyCode::ArrowDown, NamedKey::ArrowDown);
+    walk.key(KeyCode::KeyJ, LogicalKey::Character("j".into()));
+    assert_eq!(walk.text("arena_password", "text_message"), "Enter the password");
+    let before = walk.requests();
+    walk.enter();
+    walk.click("arena_password", "btn_cancel");
+    assert_eq!(walk.requests(), before);
+    walk.click("arena_list", "btn_join");
+    assert!(walk.visible("arena_password"), "{:?}", walk.front.state());
+    walk.type_text("wrong");
+    assert_eq!(walk.text("arena_password", "edit_password"), "wrong");
+    walk.click("arena_password", "btn_ok");
+    assert_eq!(
+        walk.text("arena_message", "text_message"),
+        "Result password",
+        "{:?}",
+        walk.front.state()
+    );
+    walk.click("arena_message", "btn_ok");
+    walk.named(KeyCode::ArrowUp, NamedKey::ArrowUp);
+    walk.key(KeyCode::KeyV, LogicalKey::Character("v".into()));
+    assert_eq!(walk.text("arena_message", "text_message"), "Visit the arena?");
+    walk.escape();
+    assert!(!walk.visible("arena_list"));
+    assert!(!walk.front.arena_lobby_active());
+    walk.command("/leavearena");
+    assert!(walk.requests().contains(&C::LobbyAction {
+        action: LobbyAction::Leave
+    }));
+    walk.answer(BoxAnswer::Ok, None);
+
+    walk.inject(1);
+    walk.click("arena_list", "btn_refresh");
+    assert!(!walk.visible("arena_list"));
+    assert_eq!(walk.text("arena_message", "text_message"), "Result not_allowed");
+    walk.enter();
+    walk.inject(1);
+    walk.key(KeyCode::KeyC, LogicalKey::Character("c".into()));
+    walk.enter();
+    assert!(walk.visible("arena_create"));
+    walk.click("arena_create", "btn_cancel");
+    walk.click("arena_list", "btn_create");
+    walk.click("arena_create", "btn_individual");
+    walk.click("arena_create", "edit_name");
+    walk.type_text("Trial");
+    walk.named(KeyCode::Tab, NamedKey::Tab);
+    walk.type_text("key");
+    walk.enter();
+    assert!(walk.requests().contains(&create));
+    assert!(walk.front.arena_lobby_active());
+    assert_eq!(walk.text("arena_message", "text_message"), "Room ready");
+    walk.escape();
+    assert_eq!(walk.text("arena_lobby", "text_gamename"), "Practice");
+    assert_eq!(walk.text("arena_lobby", "text_stadium"), "Stadium One");
+    assert_eq!(walk.text("arena_lobby", "text_gamerule"), "Rule One");
+    assert_eq!(walk.text("arena_lobby", "text_money"), "1,234,567");
+    assert!(
+        matches!(&walk.node("arena_lobby", "img_stadium").kind, NodeKind::Image {texture: Some(asset), ..} if asset == "ui/fixture/stadium.ktx2")
+    );
+    walk.inject(2);
+    assert!(!walk.front.arena_lobby_active());
+    assert_eq!(walk.text("arena_message", "text_message"), "Arena closed");
+    walk.enter();
+    let close = World::NpcWindowClose {
+        npc: NPC,
+        window: super::NpcWindow::War,
+        code: None,
+        detail: None,
+    };
+    assert!(!walk.log.messages().iter().any(|row| row.message == close));
+}
+
+#[test]
+fn t_wkc_08_lobby_expires_siege_wait_and_restores_npc_dialog() {
+    use cs_client::session::war::{ArenaOp, LobbyAction, SiegeOp, SiegeWindow, WkcCode};
+
+    let guard = NPC + 1;
+    let assault = C::SiegeRequest {
+        npc: guard,
+        castle: 3,
+        op: SiegeOp::Assault,
+        town: None,
+        rate: None,
+        fee: None,
+    };
+    let script = push(
+        WorldScript::new(OWN),
+        1,
+        [S::SiegeOpen {
+            npc: guard,
+            window: SiegeWindow::Guard,
+            castle: 3,
+            tax: None,
+        }],
+    )
+    .on_send(assault.clone(), [])
+    .on_send(
+        C::ArenaJoin {
+            npc: NPC,
+            room: 9,
+            spectate: false,
+            password: None,
+        },
+        [(0, arena_result(ArenaOp::Join, WkcCode::Ok)), (0, lobby(false))],
+    )
+    .on_send(
+        C::LobbyAction {
+            action: LobbyAction::Enter,
+        },
+        [(0, lobby_result(LobbyAction::Enter, WkcCode::Ok))],
+    );
+    let script = push(script, 2, [arena_list(0, vec![room(9, false)])]);
+    let script = push(script, 3, [arena_result(ArenaOp::Leave, WkcCode::Ok)]);
+
+    let mut walk = Walk::start(script, &fixture(false));
+    walk.inject(1);
+    let guard_id = walk.front.ui.windows.named_window("castle_guard").unwrap();
+    walk.front
+        .ui
+        .windows
+        .add_layout_style(guard_id, cs_formats::layout::WindowStyle::KeepOnHideAll);
+    walk.click("castle_guard", "btn_sudden");
+    assert_eq!(walk.requests().first(), Some(&assault));
+    walk.inject(2);
+    walk.click("arena_list", "btn_join");
+    assert!(walk.front.arena_lobby_active());
+    assert!(!walk.visible("castle_guard"));
+    assert!(!walk.line("No reply from stub"));
+    walk.wait(20);
+    assert!(walk.line("No reply from stub"));
+    assert!(!walk.log.messages().iter().any(|row| matches!(
+        row.message,
+        World::NpcWindowClose { npc, .. } if npc == guard
+    )));
+    walk.inject(3);
+    assert!(!walk.front.arena_lobby_active());
+    walk.enter();
+    assert!(walk.visible("castle_guard"));
+    walk.click("castle_guard", "btn_sudden");
+    assert_eq!(walk.requests().last(), Some(&assault));
+}
+
+#[test]
+fn t_wkc_08_arena_lobby_buttons_bets_and_missing_count_confirm() {
+    use super::{
+        ArenaOp::Join,
+        LobbyAction::*,
+        LobbyBetOp,
+        WkcCode::{Already, Invalid, Limit, NotEnoughMoney, Ok},
+    };
+    let join = C::ArenaJoin {
+        room: 9,
+        npc: NPC,
+        spectate: false,
+        password: None,
+    };
+    let place = |slot, index, count| C::LobbyBet {
+        slot,
+        op: LobbyBetOp::Place,
+        at: Some(super::Pos { area: 1, index }),
+        serial: Some(100 + u64::from(index)),
+        count,
+    };
+    let remove = C::LobbyBet {
+        slot: 0,
+        op: LobbyBetOp::Remove,
+        at: None,
+        serial: None,
+        count: 0,
+    };
+    let chat = C::LobbyChat {
+        from: None,
+        text: "Test lobby".into(),
+    };
+    let slot = super::BetSlot {
+        slot: 0,
+        item: 44,
+        count: 1,
+    };
+    let script = push(
+        WorldScript::new(OWN).at(0, bag()),
+        1,
+        [arena_list(0, vec![room(9, false)])],
+    )
+    .on_send(join, [(0, arena_result(Join, Ok)), (0, lobby(false))])
+    .on_send(
+        C::LobbyAction { action: Enter },
+        [(0, lobby_result(Enter, Ok)), (0, members(false))],
+    )
+    .on_send(
+        chat.clone(),
+        [(
+            0,
+            S::LobbyChat {
+                from: Some("Test Player".into()),
+                text: "Test lobby".into(),
+            },
+        )],
+    )
+    .on_send(
+        place(0, 0, 1),
+        [(
+            0,
+            S::LobbyBets {
+                slots: vec![slot],
+                code: Ok,
+            },
+        )],
+    )
+    .on_send(
+        place(1, 1, 6),
+        [(
+            0,
+            S::LobbyBets {
+                slots: vec![
+                    slot,
+                    super::BetSlot {
+                        slot: 1,
+                        item: 44,
+                        count: 6,
+                    },
+                ],
+                code: Ok,
+            },
+        )],
+    )
+    .on_send(
+        remove.clone(),
+        [(
+            0,
+            S::LobbyBets {
+                slots: Vec::new(),
+                code: Invalid,
+            },
+        )],
+    );
+    let script = push(script, 2, [lobby(true)]);
+    let script = [
+        (
+            Ready,
+            vec![lobby_result(Ready, super::WkcCode::NotReady), members(true)],
+        ),
+        (
+            NotReady,
+            vec![lobby_result(NotReady, super::WkcCode::NotReady), members(false)],
+        ),
+        (
+            GroupReady,
+            vec![lobby_result(GroupReady, super::WkcCode::NotReady)],
+        ),
+        (StadiumUp, vec![lobby_result(StadiumUp, Limit)]),
+        (StadiumDown, vec![lobby_result(StadiumDown, Limit)]),
+        (RuleUp, vec![lobby_result(RuleUp, Limit)]),
+        (RuleDown, vec![lobby_result(RuleDown, Limit)]),
+        (StakeUp, vec![lobby_result(StakeUp, Limit)]),
+        (StakeDown, vec![lobby_result(StakeDown, Limit)]),
+        (Start, vec![lobby_result(Start, NotEnoughMoney)]),
+        (Leave, vec![lobby_result(Leave, Already)]),
+    ]
+    .into_iter()
+    .fold(script, |script, (action, replies)| {
+        script.on_send(
+            C::LobbyAction { action },
+            replies.into_iter().map(|reply| (0, reply)),
+        )
+    });
+    for missing in [false, true] {
+        let mut walk = Walk::start(script.clone(), &fixture(missing));
+        walk.inject(1);
+        walk.click("arena_list", "btn_join");
+        assert!(walk.front.arena_lobby_active());
+        assert!(walk.requests().contains(&C::LobbyAction { action: Enter }));
+        assert!(
+            matches!(&walk.node("arena_lobby", "list_duelusers_0").control, ControlState::List(list) if list.rows()[0].text == "Test Player")
+        );
+
+        let before = walk.requests();
+        walk.click("arena_lobby", "btn_start");
+        walk.click("arena_lobby", "btn_groupready_1");
+        walk.drag("Inventory/a0", "ba2");
+        walk.drag("Inventory/a2", "ba0");
+        assert_eq!(walk.requests(), before);
+        assert!(walk.line("Only the manager"));
+        walk.click("arena_lobby", "edit_chat");
+        walk.type_text("Test lobby");
+        walk.enter();
+        assert!(walk.requests().contains(&chat));
+        assert!(
+            walk.text("arena_lobby", "text00")
+                .ends_with("Test Player: Test lobby")
+        );
+
+        walk.click("arena_lobby", "Inventory/btn_cancel");
+        assert!(walk.node("arena_lobby", "Inventory").hidden);
+        walk.click("arena_lobby", "ba0");
+        assert!(!walk.node("arena_lobby", "Inventory").hidden);
+        walk.click("arena_lobby", "Inventory/btn_ok");
+        assert!(walk.node("arena_lobby", "Inventory").hidden);
+        walk.click("arena_lobby", "ba0");
+        walk.drag("Inventory/a0", "ba0");
+        assert!(walk.requests().contains(&place(0, 0, 1)));
+        assert!(walk.node("arena_lobby", "bs0").hidden);
+        for dismiss in [true, false] {
+            let before = walk.requests();
+            walk.drag("Inventory/a1", "ba1");
+            if missing {
+                assert!(!walk.visible("arena_count"));
+                assert!(
+                    walk.front
+                        .hud()
+                        .unwrap()
+                        .missing_bindings()
+                        .any(|(_, path)| path == "btn_ok")
+                );
+                assert_eq!(walk.requests(), before);
+                break;
+            }
+            assert_eq!(walk.text("arena_count", "message"), "Choose a count");
+            assert_eq!(walk.text("arena_count", "edit_count"), "6");
+            if dismiss {
+                walk.escape();
+                assert_eq!(walk.requests(), before);
+                walk.drag("Inventory/a1", "ba1");
+                walk.click("arena_count", "btn_cancel");
+                assert_eq!(walk.requests(), before);
+            } else {
+                walk.click("arena_count", "btn_ok");
+                assert!(walk.requests().contains(&place(1, 1, 6)));
+                assert_eq!(walk.text("arena_lobby", "bs1"), "6");
+            }
+        }
+        walk.drag("ba0", "text_money");
+        assert!(walk.requests().contains(&remove));
+        assert_eq!(walk.box_(), "Result invalid");
+        walk.answer(BoxAnswer::Ok, None);
+        assert!(walk.node("arena_lobby", "bs1").hidden);
+
+        walk.inject(2);
+        for (button, action) in [
+            ("btn_ready", Ready),
+            ("btn_ready", NotReady),
+            ("btn_groupready_0", GroupReady),
+            ("btn_stadium_up", StadiumUp),
+            ("btn_stadium_down", StadiumDown),
+            ("btn_game_up", RuleUp),
+            ("btn_game_down", RuleDown),
+            ("btn_money_up", StakeUp),
+            ("btn_money_down", StakeDown),
+            ("btn_start", Start),
+            ("btn_exit", Leave),
+        ] {
+            walk.click("arena_lobby", button);
+            assert_eq!(
+                walk.requests().last(),
+                Some(&C::LobbyAction { action }),
+                "{button}"
+            );
+            walk.answer(BoxAnswer::Ok, None);
+        }
+    }
+}
+
+fn report_list(page: u16, rows: Vec<super::ReportRow>, code: super::WkcCode) -> S {
+    S::ReportList {
+        page,
+        pages: 2,
+        rows,
+        code,
+    }
+}
+
+fn report(report: u32, name: &str, mine: bool) -> super::ReportRow {
+    super::ReportRow {
+        report,
+        name: name.into(),
+        reporter: "Witness".into(),
+        consents: 3,
+        objections: 2,
+        date: 1_700_000_000,
+        charge: "{a literal charge}".into(),
+        mine,
+    }
+}
+
+fn question(
+    op: super::QuestionOp,
+    name: Option<&str>,
+    text: Option<&str>,
+    code: Option<super::WkcCode>,
+) -> S {
+    S::Question {
+        op,
+        name: name.map(str::to_owned),
+        text: text.map(str::to_owned),
+        count: None,
+        code,
+    }
+}
+
+#[test]
+fn t_wkc_08_report_entry_checks_pages_selection_and_all_votes() {
+    use super::{ReportVote::*, WkcCode::*};
+    let submit = C::Report {
+        name: "Rival".into(),
+        charge: "Charge {n}".into(),
+    };
+    let request = |page| C::ReportListRequest { page };
+    let vote = |report, vote| C::ReportVote { report, vote };
+    let mine = report(1, "Rival", true);
+    let theirs = report(2, "Other", false);
+    let rows = vec![mine.clone(), theirs.clone()];
+    let script = WorldScript::new(OWN)
+        .on_send(
+            submit.clone(),
+            [
+                (0, S::ReportResult { code: OtherNation }),
+                (
+                    0,
+                    S::Reported {
+                        charge: "{literal}".into(),
+                    },
+                ),
+            ],
+        )
+        .on_send(request(1), [(0, report_list(1, rows.clone(), Ok))])
+        .on_send(request(2), [(0, report_list(2, Vec::new(), Ok))])
+        .on_send(request(1), [(0, report_list(1, rows, Ok))])
+        .on_send(
+            vote(2, Consent),
+            [(0, S::ReportVoteResult { report: 2, code: Ok })],
+        )
+        .on_send(request(1), [(0, report_list(1, vec![mine.clone(), theirs], Ok))])
+        .on_send(
+            vote(2, Object),
+            [(
+                0,
+                S::ReportVoteResult {
+                    report: 2,
+                    code: Already,
+                },
+            )],
+        )
+        .on_send(
+            vote(1, Cancel),
+            [(0, S::ReportVoteResult { report: 1, code: Ok })],
+        )
+        .on_send(request(1), [(0, report_list(1, vec![mine], Ok))])
+        .on_send(request(1), [(0, report_list(1, Vec::new(), NotAllowed))]);
+    let script = push(
+        script,
+        1,
+        [S::EntityStanding {
+            id: OWN,
+            standing: super::Standing { title: 1, flags: 0 },
+        }],
+    );
+    let mut walk = Walk::start(script, &fixture(false));
+    walk.command("/report");
+    walk.command("/check");
+    walk.command("/question Rival");
+    assert!(walk.requests().is_empty());
+    for (charge, line) in [("", "Charge required"), ("éééééééééééééééé", "Charge too long")] {
+        walk.command("/report Rival");
+        walk.type_text(charge);
+        walk.enter();
+        assert!(walk.line(line));
+        assert!(walk.requests().is_empty());
+    }
+    walk.command("/report Rival");
+    walk.type_text("Charge {n}");
+    walk.enter();
+    assert_eq!(walk.requests(), [submit]);
+    assert_eq!(walk.box_(), "{literal}");
+    walk.answer(BoxAnswer::Ok, None);
+    assert_eq!(walk.box_(), "Result other_nation");
+    walk.answer(BoxAnswer::Ok, None);
+
+    walk.inject(1);
+    walk.command("/check");
+    assert_eq!(walk.text("report_check", "text_target"), "Target Rival");
+    assert_eq!(walk.text("report_check", "text_reporting"), "Witness");
+    assert_eq!(walk.text("report_check", "text_agreement"), "3");
+    assert_eq!(walk.text("report_check", "text_contents"), "{a literal charge}");
+    assert!(walk.text("report_check", "text_date").starts_with("Filed "));
+    assert!(walk.node("report_check", "text_waring").hidden);
+    assert_eq!(walk.text("report_check", "btn_doing0/text_forward"), "Withdraw");
+    assert_eq!(walk.text("report_check", "btn_doing1/text_back"), "Close");
+    walk.click("report_check", "btn_next");
+    assert_eq!(walk.text("report_check", "text_cur_page"), "2");
+    assert_eq!(walk.text("report_check", "text_total_page"), "2");
+    assert!(walk.node("report_check", "text_user0").hidden);
+    assert!(walk.node("report_check", "btn_doing0").hidden);
+    assert_eq!(walk.text("report_check", "text_contents"), "");
+    let before = walk.requests();
+    walk.named(KeyCode::ArrowRight, NamedKey::ArrowRight);
+    assert_eq!(walk.requests(), before);
+    walk.click("report_check", "btn_prev");
+    walk.named(KeyCode::ArrowDown, NamedKey::ArrowDown);
+    assert_eq!(walk.text("report_check", "text_target"), "Target Other");
+    assert_eq!(walk.text("report_check", "btn_doing0/text_back"), "Consent");
+    assert_eq!(walk.text("report_check", "btn_doing1/text_forward"), "Object");
+    walk.click("report_check", "btn_doing0");
+    walk.wait(2);
+    assert!(walk.requests().ends_with(&[vote(2, Consent), request(1)]));
+    walk.click("report_check", "text_user1");
+    walk.click("report_check", "btn_doing1");
+    assert_eq!(walk.requests().last(), Some(&vote(2, Object)));
+    assert_eq!(walk.box_(), "Result already");
+    walk.answer(BoxAnswer::Ok, None);
+    walk.named(KeyCode::ArrowUp, NamedKey::ArrowUp);
+    walk.click("report_check", "btn_doing0");
+    walk.wait(2);
+    assert!(walk.requests().ends_with(&[vote(1, Cancel), request(1)]));
+    walk.click("report_check", "btn_doing1");
+    assert!(!walk.visible("report_check"));
+    walk.command("/check");
+    assert_eq!(walk.box_(), "Result not_allowed");
+}
+
+#[test]
+fn t_wkc_08_question_prompts_answer_no_answer_detention_and_timeouts() {
+    use super::{QuestionOp::*, WkcCode::*};
+    let request = |op, name: Option<&str>, text: Option<&str>| C::Question {
+        op,
+        name: name.map(str::to_owned),
+        text: text.map(str::to_owned),
+        count: None,
+        code: None,
+    };
+    let ask = request(Ask, Some("Rival"), Some("Is {this} yours?"));
+    let answer = request(Answer, None, Some("My answer"));
+    let detain = request(Detain, Some("Rival"), None);
+    let script = WorldScript::new(OWN)
+        .on_send(ask.clone(), [(0, question(Status, None, None, Some(Ok)))])
+        .on_send(ask.clone(), [(0, question(Status, None, None, Some(Offline)))])
+        .on_send(answer.clone(), [])
+        .on_send(
+            detain.clone(),
+            [(0, question(Status, Some("Rival"), None, Some(Ok)))],
+        );
+    let script = push(script, 1, [question(Asked, None, Some("Pick {one}"), None)]);
+    let script = push(
+        script,
+        2,
+        [question(Answered, Some("Rival"), Some("It is {mine}"), None)],
+    );
+    let script = push(script, 3, [question(Answered, Some("Rival"), None, None)]);
+    let script = push(
+        script,
+        4,
+        [
+            question(Answered, Some("Rival"), Some("Other answer"), None),
+            S::Question {
+                op: Status,
+                name: None,
+                text: None,
+                count: Some(0),
+                code: Some(Ok),
+            },
+        ],
+    );
+    let script = push(script, 5, [question(Asked, None, Some("Time limit"), None)]);
+    let mut walk = Walk::start(script, &fixture(false));
+    walk.inject(1);
+    assert_eq!(walk.box_(), "Question: Pick {one}");
+    walk.type_text("My answer");
+    walk.enter();
+    assert_eq!(walk.requests(), [answer]);
+    walk.front.input.world.gm_level = 2;
+    walk.command("/question Rival");
+    assert_eq!(walk.box_(), "Enter a question");
+    assert_eq!(
+        walk.front
+            .ui
+            .messages
+            .focused()
+            .unwrap()
+            .request()
+            .title
+            .as_deref(),
+        Some("Rival")
+    );
+    walk.type_text("Is {this} yours?");
+    walk.enter();
+    assert_eq!(walk.requests().last(), Some(&ask));
+    assert!(walk.front.ui.messages.focused().is_none());
+    walk.inject(2);
+    assert_eq!(walk.box_(), "Answer: It is {mine}");
+    let before = walk.requests();
+    walk.answer(BoxAnswer::No, None);
+    assert_eq!(walk.requests(), before);
+    walk.inject(3);
+    assert_eq!(walk.box_(), "No answer");
+    walk.answer(BoxAnswer::Yes, None);
+    assert_eq!(walk.requests().last(), Some(&detain));
+    assert_eq!(walk.box_(), "Rival detained");
+    walk.answer(BoxAnswer::Ok, None);
+    walk.inject(4);
+    assert_eq!(walk.box_(), "0 detained");
+    walk.answer(BoxAnswer::Ok, None);
+    walk.command("/question Rival");
+    walk.type_text("Is {this} yours?");
+    walk.enter();
+    assert_eq!(walk.box_(), "Result offline");
+    walk.answer(BoxAnswer::Ok, None);
+    walk.command("/question Rival");
+    walk.type_text("Is {this} yours?");
+    walk.enter();
+    walk.wait(14);
+    assert!(walk.line("No reply from stub"));
+    walk.inject(5);
+    assert_eq!(walk.box_(), "Question: Time limit");
+    let before = walk.requests();
+    walk.wait(1_215);
+    assert!(walk.front.ui.messages.focused().is_none());
+    assert_eq!(walk.requests(), before);
+}
+
+fn vote_reply(
+    op: super::MapVoteReplyOp,
+    code: super::WkcCode,
+    closes_in: Option<u32>,
+    rows: &[(u16, u32)],
+    voted: Option<u16>,
+) -> S {
+    S::MapVoteReply {
+        npc: NPC,
+        op,
+        code,
+        closes_in,
+        voted,
+        zones: rows
+            .iter()
+            .map(|&(zone, votes)| super::MapVotes { zone, votes })
+            .collect(),
+    }
+}
+
+#[test]
+fn t_wkc_086_npc_open_reply_drives_pages_pictures_votes_and_server_close() {
+    use super::{MapVoteReplyOp as Reply, MapVoteRequestOp as Op, WkcCode::*};
+    let request = |op, zone| C::MapVoteRequest { npc: NPC, op, zone };
+    let talk = World::Interact { target: NPC };
+    let script = WorldScript::new(OWN)
+        .at(0, target_spawn(NPC, EntityKind::Npc, 0.0, 1.0, 1, 0))
+        .on_send(talk.clone(), [(1, vote_reply(Reply::Open, Ok, None, &[], None))])
+        .on_send(
+            request(Op::Time, None),
+            [(9, vote_reply(Reply::Time, Ok, Some(3660), &[], None))],
+        )
+        .on_send(
+            request(Op::Maps, None),
+            [(0, vote_reply(Reply::Maps, Ok, None, &[(14, 0), (15, 5)], None))],
+        );
+    let script = [NotOpen, Already, Invalid, Ok]
+        .into_iter()
+        .fold(script, |script, code| {
+            script.on_send(
+                request(Op::Vote, Some(14)),
+                [(
+                    0,
+                    vote_reply(
+                        Reply::Vote,
+                        code,
+                        None,
+                        &[(14, 0), (15, 5)],
+                        (code == Ok).then_some(14),
+                    ),
+                )],
+            )
+        });
+    let script = script
+        .on_send(
+            request(Op::Maps, None),
+            [(0, vote_reply(Reply::Maps, Ok, Some(7200), &[(14, 0)], Some(14)))],
+        )
+        .on_send(
+            request(Op::Time, None),
+            [(0, vote_reply(Reply::Time, Ok, None, &[], None))],
+        )
+        .on_send(
+            request(Op::Time, None),
+            [(0, vote_reply(Reply::Time, Ok, None, &[], None))],
+        );
+    let script = push(
+        script,
+        2,
+        [S::NpcWindowClose {
+            npc: NPC,
+            window: super::NpcWindow::War,
+            code: None,
+            detail: None,
+        }],
+    );
+    let mut walk = Walk::start(script, &fixture(false));
+    assert!(!walk.visible("map_vote"));
+    walk.front.send_world(talk).unwrap();
+    assert!(!walk.visible("map_vote"));
+    walk.wait(2);
+    assert_eq!(walk.text("map_vote", "group_menu/Main_talk"), "Map ballot");
+    assert_eq!(walk.text("map_vote", "group_menu/str_time"), "");
+    let before = walk.requests();
+    walk.click("map_vote", "btn00");
+    assert_eq!(walk.requests(), before);
+    walk.wait(7);
+    assert_eq!(walk.text("map_vote", "group_menu/str_time"), "1 hours 1 minutes");
+    walk.click("map_vote", "btn00");
+    assert!(!walk.node("map_vote", "group_mapList").hidden);
+    assert!(walk.node("map_vote", "group_mapList/img_map1").hidden);
+    assert!(walk.node("map_vote", "group_mapList/btn_left").hidden);
+    assert!(walk.node("map_vote", "btn01").hidden);
+
+    for text in ["Vote over", "Already voted", "Not authorised", ""] {
+        walk.click("map_vote", "group_mapList/img_map0");
+        if !walk.node("map_vote", "group_mapList").hidden {
+            assert_eq!(
+                walk.text("map_vote", "group_mapList/str_mapname"),
+                "Test Crossing"
+            );
+            let mut draw = cs_ui::draw::UiDrawList::default();
+            walk.front.draw_ui(&mut draw);
+            assert!(draw.quads.iter().any(|quad| quad.colour == 0xff00ff00));
+            walk.click("map_vote", "group_mapList/img_map0");
+        }
+        assert_eq!(
+            walk.text("map_vote", "group_mapSelect/str_selectmap"),
+            "Choose Test Crossing"
+        );
+        walk.click("map_vote", "btn00");
+        assert_eq!(walk.requests().last(), Some(&request(Op::Vote, Some(14))));
+        if !text.is_empty() {
+            assert!(!walk.node("map_vote", "group_mapSelect").hidden);
+            assert!(walk.node("map_vote", "group_mapSelect/img_mainmap").hidden);
+            assert_eq!(walk.text("map_vote", "group_mapSelect/str_selectmap"), text);
+            walk.click("map_vote", "btn00");
+        }
+    }
+    assert!(!walk.node("map_vote", "group_mapResult").hidden);
+    assert_eq!(walk.text("map_vote", "group_mapResult/str_num0"), "0");
+    assert_eq!(walk.text("map_vote", "group_mapResult/str_num1"), "5");
+    walk.click("map_vote", "btn00");
+    walk.wait(2);
+    assert_eq!(walk.requests().last(), Some(&request(Op::Time, None)));
+    assert_eq!(walk.text("map_vote", "group_mapResult/str_num0"), "0");
+    assert_eq!(walk.text("map_vote", "group_mapResult/str_num1"), "");
+    assert_eq!(walk.text("map_vote", "group_mapResult/str_end"), "");
+    walk.click("map_vote", "btn00");
+    walk.inject(2);
+    assert!(!walk.visible("map_vote"));
+    assert!(
+        !walk
+            .log
+            .messages()
+            .iter()
+            .any(|row| matches!(row.message, World::NpcWindowClose { .. }))
+    );
+}
+
+#[test]
+fn t_wkc_01_duel_catalogue_fallback_for_all_wave_b_codes() {
+    use super::{DuelPhase::None as NoDuel, WkcCode::*};
+    let codes = [
+        Ok,
+        NotAllowed,
+        NotOpen,
+        WrongZone,
+        NotFound,
+        Offline,
+        Dead,
+        OtherNation,
+        NotLeader,
+        NotMember,
+        Busy,
+        Already,
+        Full,
+        Level,
+        NotEnoughMoney,
+        NotEnoughTreasury,
+        MoneyLimit,
+        TooLong,
+        Invalid,
+        NoSpace,
+        Limit,
+        Declined,
+        Cancelled,
+        NotNominee,
+        NotRuler,
+        NotSenator,
+        TooSoon,
+        NoRuler,
+        InProgress,
+        NotInProgress,
+        Password,
+        NotReady,
+        InParty,
+        Nothing,
+        Unavailable,
+        NotEnoughPoints,
+        Failed,
+        Unknown(240),
+    ];
+    let names = [
+        "ok",
+        "not_allowed",
+        "not_open",
+        "wrong_zone",
+        "not_found",
+        "offline",
+        "dead",
+        "other_nation",
+        "not_leader",
+        "not_member",
+        "busy",
+        "already",
+        "full",
+        "level",
+        "not_enough_money",
+        "not_enough_treasury",
+        "money_limit",
+        "too_long",
+        "invalid",
+        "no_space",
+        "limit",
+        "declined",
+        "cancelled",
+        "not_nominee",
+        "not_ruler",
+        "not_senator",
+        "too_soon",
+        "no_ruler",
+        "in_progress",
+        "not_in_progress",
+        "password",
+        "not_ready",
+        "in_party",
+        "nothing",
+        "unavailable",
+        "not_enough_points",
+        "failed",
+        "240",
+    ];
+    let script = codes
+        .into_iter()
+        .enumerate()
+        .fold(WorldScript::new(OWN), |script, (index, code)| {
+            push(
+                script,
+                index as u16 + 100,
+                [duel(NoDuel, code, None), S::ReportResult { code }],
+            )
+        });
+    let mut walk = Walk::start(script, &fixture(false));
+    for ((index, code), name) in codes.into_iter().enumerate().zip(names) {
+        walk.inject(index as u16 + 100);
+        if code != Ok {
+            let expected = if code == Offline {
+                "Opponent is offline".into()
+            } else {
+                format!("Duel result {name}")
+            };
+            assert!(walk.line(&expected), "{code:?}");
+        }
+        assert_eq!(walk.box_(), format!("Result {name}"));
+        walk.answer(BoxAnswer::Ok, None);
+    }
+}
+
+#[test]
+fn t_wkc_08_duel_full_name_target_and_player_menu() {
+    use super::super::{PickFixture, click_target};
+    use super::{DuelPhase, WkcCode};
+
+    let mut opponent = target_spawn(OTHER, EntityKind::Player, 2.0, 3.0, 1, 0);
+    if let S::EntitySpawn { name, .. } = &mut opponent {
+        *name = "Rival Name".into();
+    }
+    let challenge = C::DuelChallenge {
+        target: "Rival Name".into(),
+    };
+    let script = WorldScript::new(OWN)
+        .at(0, opponent)
+        .on_send(
+            challenge.clone(),
+            [(0, duel(DuelPhase::None, WkcCode::Offline, None))],
+        )
+        .on_send(
+            challenge.clone(),
+            [(0, duel(DuelPhase::None, WkcCode::Offline, None))],
+        )
+        .on_send(
+            challenge.clone(),
+            [(0, duel(DuelPhase::None, WkcCode::Offline, None))],
+        );
+    let mut walk = Walk::start(script, &fixture(false));
+    walk.command("/duel");
+    assert!(walk.requests().is_empty());
+    walk.command("/duel Rival Name");
+    assert_eq!(walk.requests(), std::slice::from_ref(&challenge));
+    let mut picks = PickFixture::default();
+    picks.body(OTHER, true, false);
+    click_target(
+        &mut walk.front,
+        &mut walk.clock,
+        &mut picks,
+        MouseButton::Left,
+        790.0,
+    );
+    walk.command("/duel");
+    assert_eq!(walk.requests(), [challenge.clone(), challenge.clone()]);
+    click_target(
+        &mut walk.front,
+        &mut walk.clock,
+        &mut picks,
+        MouseButton::Right,
+        790.0,
+    );
+    assert!(walk.visible("player_menu"));
+    let window = walk.front.ui.windows.named_window("player_menu").unwrap();
+    let tree = &walk.front.ui.windows.window(window).unwrap().tree;
+    let [left, top, right, bottom] = tree.node(tree.find(["btn_dynamic00"]).unwrap()).unwrap().rect;
+    let point = CursorPosition {
+        x: f64::from(left + right) / 2.,
+        y: f64::from(top + bottom) / 2.,
+    };
+    walk.pointer(point, ButtonState::Pressed);
+    walk.pointer(point, ButtonState::Released);
+    walk.step();
+    assert_eq!(walk.requests(), [challenge.clone(), challenge.clone(), challenge]);
+}
+
+#[test]
+fn t_wkc_01_arena_waits_for_reply_and_drops_stale_visit() {
+    let script = push(WorldScript::new(OWN), 1, [arena_list(0, vec![room(9, false)])])
+        .on_send(C::ArenaListRequest { npc: NPC, page: 0 }, [])
+        .on_send(
+            C::ArenaListRequest { npc: NPC, page: 0 },
+            [(0, arena_list(0, vec![room(9, false)]))],
+        );
+    let script = push(script, 2, [arena_list(0, Vec::new())]);
+    let mut walk = Walk::start(script, &fixture(false));
+    walk.inject(1);
+    walk.click("arena_list", "btn_refresh");
+    walk.click("arena_list", "btn_refresh");
+    walk.click("arena_list", "btn_create");
+    assert_eq!(walk.requests(), [C::ArenaListRequest { npc: NPC, page: 0 }]);
+    assert!(!walk.visible("arena_create"));
+    walk.wait(15);
+    assert!(walk.line("No reply from stub"));
+    walk.click("arena_list", "btn_refresh");
+    walk.click("arena_list", "btn_visit");
+    assert!(walk.visible("arena_message"));
+    walk.inject(2);
+    let before = walk.requests();
+    walk.click("arena_message", "btn_ok");
+    assert_eq!(walk.requests(), before);
+    walk.click("arena_list", "btn_close");
+    assert!(walk.log.messages().iter().any(|row| matches!(
+        row.message,
+        World::NpcWindowClose {
+            npc: NPC,
+            window: super::NpcWindow::War,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn t_wkc_01_missing_arena_lobby_keeps_admission_inert() {
+    let mut source = fixture(false);
+    let path = cs_formats::layout::registry::ASSET_ID;
+    let bytes = source.read(path, cs_profile::MAX_FILE_BYTES).unwrap();
+    let mut registry: toml::Table = toml::from_str(std::str::from_utf8(&bytes).unwrap()).unwrap();
+    registry.remove("arena_lobby");
+    source.insert(path, toml::to_string(&registry).unwrap());
+    let script = push(WorldScript::new(OWN), 1, [arena_list(0, vec![room(9, false)])]);
+    let mut walk = Walk::start(script, &source);
+    walk.inject(1);
+    walk.click("arena_list", "btn_create");
+    walk.click("arena_list", "btn_join");
+    assert!(walk.requests().is_empty());
+    assert!(!walk.visible("arena_create"));
+    walk.click("arena_list", "btn_visit");
+    assert!(walk.visible("arena_message"));
+}
+
+#[test]
+fn t_wkc_08_arena_music_prefixed_chat_and_match_zone_change() {
+    use super::{ArenaOp, LobbyAction, WkcCode};
+    use cs_audio::game::music::MusicRequest;
+
+    let script = push(WorldScript::new(OWN), 1, [arena_list(0, vec![room(9, false)])])
+        .on_send(
+            C::ArenaJoin {
+                room: 9,
+                npc: NPC,
+                spectate: false,
+                password: None,
+            },
+            [(0, lobby(true)), (0, arena_result(ArenaOp::Join, WkcCode::Ok))],
+        )
+        .on_send(
+            C::LobbyAction {
+                action: LobbyAction::Enter,
+            },
+            [(0, lobby_result(LobbyAction::Enter, WkcCode::Ok))],
+        )
+        .on_send(
+            C::LobbyAction {
+                action: LobbyAction::Start,
+            },
+            [
+                (0, lobby_result(LobbyAction::Start, WkcCode::Ok)),
+                (
+                    0,
+                    S::ZoneChange {
+                        zone: 15,
+                        position: [2.0, 0.0, 3.0],
+                        heading: 1.0,
+                    },
+                ),
+            ],
+        );
+    let mut walk = Walk::start(script, &fixture(false));
+    walk.inject(1);
+    walk.click("arena_list", "btn_join");
+    assert!(walk.front.arena_lobby_active());
+    walk.key(KeyCode::KeyH, LogicalKey::Character("h".into()));
+    assert!(walk.visible("arena_lobby"));
+    // WKC-075: the lobby's track replaces the zone's on the world's music player, once.
+    let lobby_music = MusicRequest::Lobby {
+        id: 1,
+        volume: 1.0,
+        fade: std::time::Duration::from_millis(250),
+    };
+    assert_eq!(walk.front.take_world_music(), [lobby_music]);
+    assert_eq!(walk.front.take_world_music(), []);
+
+    walk.click("arena_lobby", "edit_chat");
+    walk.type_text("!Channel line");
+    walk.enter();
+    assert!(
+        !walk
+            .requests()
+            .iter()
+            .any(|request| matches!(request, C::LobbyChat { .. }))
+    );
+    assert!(walk.log.messages().iter().any(|row| matches!(
+        &row.message, World::ChatSend { text, .. } if text == "Channel line"
+    )));
+    walk.click("arena_lobby", "btn_start");
+    assert!(walk.requests().contains(&C::LobbyAction {
+        action: LobbyAction::Start
+    }));
+    assert!(!walk.front.arena_lobby_active());
+    assert!(!walk.visible("arena_lobby"));
+    assert_eq!(
+        walk.front.take_world_music(),
+        [MusicRequest::Stop {
+            id: 1,
+            fade: std::time::Duration::from_millis(250),
+        }]
+    );
+}
+
+// WKC-082 without the long wait of the timeout walk: `Question { asked }` posts an entry box whose OK sends the
+// answer; a GM's `wkc.question` posts an entry box titled with the target and sends `ask`; `answered` posts a yes/no
+// box with the answer (or `no_answer`) whose Yes sends `detain`; `status` closes the detain box and shows `detained`
+// with a name, `remaining` with a count, and another code's text.
+#[test]
+fn t_wkc_082_question_boxes_answer_detain_and_status_texts() {
+    use super::{QuestionOp::*, WkcCode::*};
+    let request = |op, name: Option<&str>, text: Option<&str>| C::Question {
+        op,
+        name: name.map(str::to_owned),
+        text: text.map(str::to_owned),
+        count: None,
+        code: None,
+    };
+    let ask = request(Ask, Some("Rival"), Some("Is {this} yours?"));
+    let answer = request(Answer, None, Some("My answer"));
+    let detain = request(Detain, Some("Rival"), None);
+    let script = WorldScript::new(OWN)
+        .on_send(ask.clone(), [(0, question(Status, None, None, Some(Offline)))])
+        .on_send(answer.clone(), [])
+        .on_send(
+            detain.clone(),
+            [(0, question(Status, Some("Rival"), None, Some(Ok)))],
+        );
+    let script = push(script, 1, [question(Asked, None, Some("Pick {one}"), None)]);
+    let script = push(
+        script,
+        2,
+        [question(Answered, Some("Rival"), Some("It is {mine}"), None)],
+    );
+    let script = push(script, 3, [question(Answered, Some("Rival"), None, None)]);
+    let script = push(
+        script,
+        4,
+        [S::Question {
+            op: Status,
+            name: None,
+            text: None,
+            count: Some(3),
+            code: Some(Ok),
+        }],
+    );
+    let mut walk = Walk::start(script, &fixture(false));
+    walk.inject(1);
+    assert_eq!(walk.box_(), "Question: Pick {one}");
+    walk.type_text("My answer");
+    walk.enter();
+    assert_eq!(walk.requests(), std::slice::from_ref(&answer));
+    walk.front.input.world.gm_level = 2;
+    walk.command("/question Rival");
+    assert_eq!(walk.box_(), "Enter a question");
+    assert_eq!(
+        walk.front
+            .ui
+            .messages
+            .focused()
+            .unwrap()
+            .request()
+            .title
+            .as_deref(),
+        Some("Rival")
+    );
+    walk.type_text("Is {this} yours?");
+    walk.enter();
+    assert_eq!(walk.requests(), [answer.clone(), ask.clone()]);
+    assert_eq!(walk.box_(), "Result offline");
+    walk.answer(BoxAnswer::Ok, None);
+    walk.inject(2);
+    assert_eq!(walk.box_(), "Answer: It is {mine}");
+    walk.answer(BoxAnswer::No, None);
+    assert_eq!(walk.requests(), [answer.clone(), ask.clone()]);
+    walk.inject(3);
+    assert_eq!(walk.box_(), "No answer");
+    walk.answer(BoxAnswer::Yes, None);
+    assert_eq!(walk.requests(), [answer, ask, detain]);
+    assert_eq!(walk.box_(), "Rival detained");
+    walk.answer(BoxAnswer::Ok, None);
+    walk.inject(4);
+    assert_eq!(walk.box_(), "3 detained");
+}

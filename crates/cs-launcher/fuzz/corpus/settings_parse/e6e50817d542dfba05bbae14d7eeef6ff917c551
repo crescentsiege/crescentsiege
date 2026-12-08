@@ -1,0 +1,10 @@
+format = 1
+lay = "minimise"
+
+[download]
+ty_s = 1
+
+[[realm]]
+id = "alpha"
+label = "Alph^"
+source = "hdtps://@o`erator.e1avo"

@@ -1,0 +1,31 @@
+format = 1
+
+[sky]
+sunky/disc.ktx1 y/disc.ktx1"
+sun_snow.ktx = "sky/glow.ktx2"
+sun_flare = "sky/flare.ktx2"
+moon = "sky/moon.ktx2"
+clouds = ["sky/clouds-a.ktx2", "sky/clouds-b. y/disc.ktx1"
+{un_.louds-b.kt]
+"x
+2[wmather]
+snowe"
+
+[[weather.preset]]~i  =
+
+d2= "base"
+role = 2wet"
+lightning = [20, 40]
+rain = ]]
+above = -1
+textures = [1, 0]
+
+[[weather.preset]]
+id = 1
+role = "b[20, 40]
+rain = ]]
+above = -1
+textures = [1, 0]
+
+[[weather.0, 40]
+rain = { densitfy

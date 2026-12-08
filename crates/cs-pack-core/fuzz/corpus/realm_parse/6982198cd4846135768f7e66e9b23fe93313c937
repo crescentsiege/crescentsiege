@@ -1,0 +1,4 @@
+id = "fuzz-realm"
+name = "Synthetic Fuzz Realm"
+content_url = "https:/@@@@@@@@@@@@@@@@@@@@@@@@@@@xampl.m"
+login = { host = "login.examid", port = 1_c_5100 }

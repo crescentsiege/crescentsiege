@@ -1,0 +1,7 @@
+transitions = "strict"
+fog = true
+scope = "world"
+timing = "game_hour"
+time_set_skips = false
+schedule_lookup = "ahead"
+lookahead = 37.5

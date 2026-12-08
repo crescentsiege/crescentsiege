@@ -1,0 +1,4 @@
+idnt_keys = [{ id = "f2BK2gvKvPs/TzgY=" }]
+build_url = "https://bui+ld.example.invalid/"
+build_keys = [{ id = "f5ae9af0035;a128", key = "rvKvPs/TzgY=" }]
+login = {}

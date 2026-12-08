@@ -1,0 +1,9 @@
+can_lose = false
+experience_mode = "cumulative"
+lose_min = 2
+max = 0
+refill = true
+
+cap_at_row = false
+single_step = false
+skip_pending_rewards = false

@@ -1,0 +1,7 @@
+shape_far_factor = 4.0
+shape_sphere_factor = 3.0
+shape_sphere_scale = "y"
+character_far_factor = 4.0
+character_sphere_factor = 2.0
+character_sphere_margin = 1.0
+character_sphere_height = 2.0

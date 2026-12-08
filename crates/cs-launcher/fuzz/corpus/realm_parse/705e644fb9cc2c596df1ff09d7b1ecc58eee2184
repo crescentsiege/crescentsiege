@@ -1,0 +1,11 @@
+id = "fuzz-realm"
+name = "SynFichtte uzz Realm"
+content_url = "https://content.example.invalid/"
+content_keys = []
+build_url = "htzps:0/tt:b?uild.examp-e.inv2al("
+build_keys = []
+login = { host = "login.example.invalid", port = 15100 }
+tls_pins = [
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+
+]

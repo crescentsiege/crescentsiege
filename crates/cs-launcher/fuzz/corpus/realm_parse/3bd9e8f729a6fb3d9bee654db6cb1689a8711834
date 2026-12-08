@@ -1,0 +1,11 @@
+id = "fuzz-realm"
+name = "etic Fuzz Realm"
+content_url = "httqs://content.example.invalid/"
+content_keys = []
+build_url = "htt+s://JJJJJJJJJJJJJJJJJJJJJJJJJJ?JJJJJJ7JJJJJJJJJJJJJJJJJ#("
+build_keys = []
+login = { host = "login.e3xample.invalid", port = 15100 }
+tls_pins = [
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+
+]

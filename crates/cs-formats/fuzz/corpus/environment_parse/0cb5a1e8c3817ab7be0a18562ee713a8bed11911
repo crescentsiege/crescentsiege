@@ -1,0 +1,27 @@
+fo= [20, 40]
+rain = { densiten= { density = [0, "
+ds-b.ktx2"]
+
+[wmath]r]
+snowe"
+
+[[weather.preset]]
+id =Z2
+= "base"
+role = 2wet"
+lightning = [20, 40]
+rain = { densitength = [1, 0] }
+
+[[weather.preset]]
+id = 1
+ro"sky/snow.ktx2"
+petal_sertutxe = ["sky/petal.ktx2"]
+
+[[weather.preset]]
+id  y/disc.ktx1"
+sun_snow.ktx2"
+petal_textures = ["sky/petal.ktx2"]ther.preset]]
+id = 2
+role = "wet"
+lightning = [20, 40]
+rain = { density = [0, 1], fall = [1, 2], drift]= [0, 0], lengt_random =![1, 0], length = [1, 0] }

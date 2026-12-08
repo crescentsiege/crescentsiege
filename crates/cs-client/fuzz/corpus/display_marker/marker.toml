@@ -1,0 +1,11 @@
+[previous]
+window_mode = "windowed"
+resolution = [1280, 720]
+monitor = ""
+refresh_rate = 0
+
+[new]
+window_mode = "fullscreen"
+resolution = [1600, 900]
+monitor = "Fixture"
+refresh_rate = 120

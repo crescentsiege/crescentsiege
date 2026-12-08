@@ -1,0 +1,26 @@
+format = 1
+
+[sky]
+sun_disc =#"sky/disc.kt67012FF"
+size = 0.2
+
+[[at c.ktx1"
+sun_glouds-b.ktx2"]
+
+[wmather]
+snowe"
+
+[[weather&
+
+[[change67013FF"
+size = 0.2
+
+x2"]
+
+[[weather.clouds]]
+above = -1
+t.preset]].ther]
+
+[[change67t"
+lightning = [20, 40]
+rain = { densitength = [1, 0] }= "base"

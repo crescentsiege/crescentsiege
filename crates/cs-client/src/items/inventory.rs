@@ -1,0 +1,1302 @@
+//! Inventory controls, confirmations and item gestures.
+
+use std::collections::BTreeSet;
+
+use cs_formats::{layout::Rect, strings::format::Value as Format};
+use cs_profile::engine::items_ui::{CellRole, ClickAction, layouts::Cell as BoundCell};
+use cs_ui::{
+    BoxAnswer, NodeId, UiEvent, UiFrame,
+    input::{ButtonState, CursorPosition, KeyboardEvent, LogicalKey, NamedKey},
+    windows::{WindowId, WindowManager},
+};
+
+use super::{
+    Windows,
+    core::{self, Cell, Changes, Core, CountPrompt, Data, Gesture, Hand, Place, Source, pos},
+    moves::{self, AreaKind, Refusal},
+};
+use crate::{
+    m13::Merchants,
+    session::messages::{ClientMessage, EntityId, ItemCode, ItemInst, NpcWindow, ServerMessage, TradePhase},
+};
+
+pub const NAME: &str = "inventory";
+pub const DROP_CONFIRM: &str = "items.drop_confirm";
+const DESTROY_CONTROLS: &[&str] = &[
+    "img_Destroy_top",
+    "img_Destroy_middle",
+    "img_Destroy_bottom",
+    "string_Destroy",
+    "btn_Destroy_ok",
+    "btn_Destroy_cancel",
+];
+const BAG_CONTROLS: &[&str] = &["base_bag", "string_Bag", "btn_bag_ok", "btn_bag_cancel"];
+
+#[derive(Debug, Default)]
+pub struct Inventory {
+    extra: bool,
+    selected_area: Option<String>,
+    opening: bool,
+    /// How far the open extra panel grew the window's region, while it is grown (IWN-021, Q-1557).
+    grown: Option<Growth>,
+    companions: BTreeSet<String>,
+    conflicting: BTreeSet<String>,
+    pending: Option<Confirmation>,
+    repair: Option<Repair>,
+    repair_press: Option<(NodeId, u64)>,
+    confirm_pressed: bool,
+}
+
+/// Pixels added on the left of the window's region and of its root drag area. Only these edges change, so
+/// the growth stays valid while drags translate the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Growth {
+    region: i32,
+    drag: i32,
+}
+
+#[derive(Debug)]
+struct Repair {
+    npc: EntityId,
+    percent: u16,
+}
+
+#[derive(Debug)]
+enum Confirmation {
+    Destroy,
+    Bag(Place),
+    DropCount,
+    Drop(u32),
+}
+
+#[derive(Debug)]
+pub enum Effect {
+    Request {
+        message: ClientMessage,
+        window: WindowId,
+        seq: u16,
+        preview: Changes,
+        sound: Option<String>,
+    },
+    WindowRequest {
+        message: ClientMessage,
+        windows: Vec<WindowId>,
+        seq: u16,
+        sound: Option<String>,
+    },
+    Send(ClientMessage),
+    OpenClanSymbol,
+    /// ISV-060 `party_board` (Q-970): open the party board as HUD-118's `server` `board` command does.
+    OpenPartyBoard,
+    OpenMall,
+    OpenCharSeal,
+    OkBox {
+        id: &'static str,
+        text: String,
+    },
+    YesNo {
+        id: &'static str,
+        text: String,
+    },
+    CancelBox {
+        id: &'static str,
+        text: String,
+    },
+    DismissBox(&'static str),
+    Hotkey {
+        at: Place,
+        serial: u64,
+    },
+}
+
+#[derive(Debug)]
+pub struct Input<'a> {
+    pub frame: &'a UiFrame,
+    pub message_box: bool,
+    pub target: Option<EntityId>,
+    pub(crate) merchants: &'a Merchants,
+}
+
+impl Inventory {
+    pub fn repair_cursor(
+        &self,
+        core: &Core,
+        windows: &Windows,
+        data: &Data<'_>,
+    ) -> Option<cs_formats::cursor::CursorState> {
+        self.repair.as_ref()?;
+        Some(if windows.id(NAME).is_some_and(|window| core.locked(window)) {
+            data.options.cursor_repairing
+        } else {
+            data.options.cursor_repair
+        })
+    }
+
+    pub fn toggle(
+        &mut self,
+        core: &mut Core,
+        ui: &mut WindowManager,
+        windows: &Windows,
+        data: &Data<'_>,
+        toggle: bool,
+    ) -> Vec<Effect> {
+        let Some(id) = windows.id(NAME) else {
+            return Vec::new();
+        };
+        if self.repair.is_some()
+            || core.locked(id)
+            || data
+                .options
+                .inventory_blocked_by
+                .iter()
+                .any(|name| named_visible(ui, name))
+        {
+            return Vec::new();
+        }
+        if core::visible(ui, id) {
+            if toggle {
+                return self.close(core, ui, windows, id);
+            }
+        } else if !data
+            .options
+            .inventory_close_only_with
+            .iter()
+            .any(|name| named_visible(ui, name))
+        {
+            ui.show(id, false);
+            // IWN-020 (Q-1583): opening hides the windows listed in `iwn.inventory.closes`.
+            for name in &data.options.inventory_closes {
+                if let Some(other) = ui.named_window(name).filter(|other| *other != id) {
+                    ui.hide(other);
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    pub(crate) fn end_repair(&mut self, core: &mut Core, ui: &mut WindowManager, windows: &Windows) {
+        if self.repair.take().is_none() {
+            return;
+        }
+        self.repair_press = None;
+        if let Some(id) = windows.id(NAME) {
+            core.cancel_window(ui, id);
+            ui.hide(id);
+        }
+        if let Some(tip) = windows.id("repair_tip") {
+            ui.hide(tip);
+        }
+    }
+
+    pub fn observe(
+        &mut self,
+        core: &mut Core,
+        ui: &mut WindowManager,
+        windows: &Windows,
+        _data: &Data<'_>,
+        message: &ServerMessage,
+    ) -> Vec<Effect> {
+        let Some(id) = windows.id(NAME) else {
+            return Vec::new();
+        };
+        match message {
+            ServerMessage::RepairOpen { npc, price_percent } => {
+                let effects = self.cancel(core, ui);
+                core.return_hand();
+                self.repair_press = None;
+                self.repair = Some(Repair {
+                    npc: *npc,
+                    percent: *price_percent,
+                });
+                ui.show(id, false);
+                return effects;
+            }
+            ServerMessage::NpcWindowClose {
+                npc,
+                window: NpcWindow::Repair,
+                ..
+            } if self.repair.as_ref().is_some_and(|repair| repair.npc == *npc) => {
+                self.end_repair(core, ui, windows);
+            }
+            _ => {}
+        }
+        if self.pending.is_some() && core.hand.is_none() {
+            return self.cancel(core, ui);
+        }
+        Vec::new()
+    }
+
+    pub fn before_input(
+        &mut self,
+        core: &mut Core,
+        ui: &mut WindowManager,
+        windows: &Windows,
+        data: &Data<'_>,
+    ) -> Vec<Effect> {
+        core.track_visibility(ui);
+        let Some(id) = windows.id(NAME) else {
+            return Vec::new();
+        };
+        let companions: BTreeSet<_> = data
+            .options
+            .inventory_with_windows
+            .iter()
+            .filter(|name| named_visible(ui, name))
+            .cloned()
+            .collect();
+        let conflicting: BTreeSet<_> = ["shop", "storage", "trade"]
+            .into_iter()
+            .filter(|name| {
+                !data
+                    .options
+                    .inventory_with_windows
+                    .iter()
+                    .any(|other| other == name)
+                    && named_visible(ui, name)
+                    && windows
+                        .bindings(name)
+                        .is_some_and(|bindings| bindings.cells.iter().any(|cell| cell.role == CellRole::Inv))
+            })
+            .map(str::to_owned)
+            .collect();
+        if self.repair.is_none() {
+            if companions.difference(&self.companions).next().is_some() {
+                ui.show(id, false);
+            }
+            if self.companions.difference(&companions).next().is_some()
+                || conflicting.difference(&self.conflicting).next().is_some()
+            {
+                ui.hide(id);
+            }
+        }
+        self.companions = companions;
+        self.conflicting = conflicting;
+        let visible = ui.window(id).is_some_and(|window| window.accepts_input());
+        if visible && !self.opening {
+            self.extra = false;
+            self.selected_area = data.rows.bag_buttons.first().map(|row| row.area.clone());
+        }
+        self.opening = visible;
+        if !visible {
+            self.extra = false;
+            self.sync_region(ui, windows, id);
+            let mut effects = self.cancel(core, ui);
+            if let Some(repair) = self.repair.take() {
+                effects.push(Effect::Send(close_repair(repair.npc)));
+            }
+            return effects;
+        }
+        if (self.pending.is_some() && core.hand.is_none())
+            || (matches!(self.pending, Some(Confirmation::DropCount)) && core.count.is_none())
+        {
+            return self.cancel(core, ui);
+        }
+        Vec::new()
+    }
+
+    pub fn cells(&self, ui: &WindowManager, windows: &Windows, data: &Data<'_>, core: &Core) -> Vec<Cell> {
+        let Some(id) = windows.id(NAME) else {
+            return Vec::new();
+        };
+        let Some(bindings) = windows.bindings(NAME) else {
+            return Vec::new();
+        };
+        let areas = core.copy.areas(data);
+        bindings
+            .cells
+            .iter()
+            .filter_map(|cell| {
+                if cell.role != CellRole::Inv {
+                    return None;
+                }
+                let node = windows.node(ui, NAME, &cell.control)?;
+                let area_name = self.cell_area(ui, windows, cell)?;
+                let area = areas.iter().find(|area| area.matches_reference(area_name))?;
+                area.has_place(data, cell.index).then(|| Cell {
+                    window: id,
+                    node,
+                    role: cell.role,
+                    source: Source::Place((area.id, cell.index)),
+                    count: cell.count.as_ref().and_then(|path| windows.node(ui, NAME, path)),
+                })
+            })
+            .collect()
+    }
+
+    /// The inventory area a bound cell shows (IWN-002, MAP-403): a cell in the extra panel shows the area
+    /// its bag buttons selected while the panel is open and none while it is closed.
+    pub(crate) fn cell_area<'a>(
+        &'a self,
+        ui: &WindowManager,
+        windows: &Windows,
+        cell: &'a BoundCell,
+    ) -> Option<&'a str> {
+        let tree = &ui.window(windows.id(NAME)?)?.tree;
+        let node = windows.node(ui, NAME, &cell.control)?;
+        let in_extra = windows
+            .control(ui, NAME, "base_cos")
+            .is_some_and(|parent| descendant(tree, node, parent));
+        if !in_extra {
+            return Some(&cell.area);
+        }
+        self.extra
+            .then(|| self.selected_area.as_deref().unwrap_or(&cell.area))
+    }
+
+    pub fn refresh(&mut self, core: &Core, ui: &mut WindowManager, windows: &Windows, data: &Data<'_>) {
+        let Some(id) = windows.id(NAME) else { return };
+        if !core::visible(ui, id) {
+            if let Some(tip) = windows.id("repair_tip") {
+                ui.hide(tip);
+            }
+            return;
+        }
+        self.sync_region(ui, windows, id);
+        set_hidden(ui, windows, "base_cos", !self.extra);
+        set_hidden(ui, windows, "btn_open_cos", self.extra);
+        set_hidden(ui, windows, "btn_close_cos", !self.extra);
+        let covered = self.selected_area.as_ref().is_some_and(|name| {
+            core.copy
+                .areas(data)
+                .iter()
+                .find(|area| area.matches_reference(name))
+                .is_none_or(|area| area.size == 0)
+        });
+        set_hidden(ui, windows, "img_hide", !covered);
+
+        let destroy = matches!(self.pending, Some(Confirmation::Destroy));
+        let bag = matches!(self.pending, Some(Confirmation::Bag(_)));
+        for role in DESTROY_CONTROLS {
+            set_hidden(ui, windows, role, !destroy);
+        }
+        for role in BAG_CONTROLS {
+            set_hidden(ui, windows, role, !bag);
+        }
+        windows.set_text(
+            ui,
+            NAME,
+            "string_Destroy",
+            data.text("items.destroy_confirm", &[]).unwrap_or_default(),
+        );
+        windows.set_text(
+            ui,
+            NAME,
+            "string_Bag",
+            data.text("items.bag_confirm", &[]).unwrap_or_default(),
+        );
+        let money = data.carried_money(&core.copy);
+        windows.set_text(ui, NAME, "text_gold", money);
+        windows.set_text(ui, NAME, "text_weight", data.carried_weight(&core.copy));
+        if let Some(bindings) = windows.bindings(NAME) {
+            for count in bindings.cells.iter().filter_map(|cell| cell.count.as_deref()) {
+                if let Some(node) = windows
+                    .node(ui, NAME, count)
+                    .and_then(|node| ui.window_mut(id)?.tree.node_mut(node))
+                {
+                    node.text = Some(String::new());
+                }
+            }
+        }
+        for cell in self.cells(ui, windows, data, core) {
+            core.refresh_cell(ui, data, &cell);
+        }
+        self.repair_tooltip(core, ui, windows, data);
+    }
+
+    /// IWN-021 (Q-1557): nothing moves when the extra panel opens or closes. While it is open, the window's
+    /// region (hit area) and its root drag area grow left just enough to take in the panel's rectangle;
+    /// closing takes exactly that growth off again. Waits while the window slides, whose resting rectangle
+    /// would otherwise move the controls when the slide places the region again.
+    fn sync_region(&mut self, ui: &mut WindowManager, windows: &Windows, id: WindowId) {
+        if self.extra == self.grown.is_some() || ui.window(id).is_none_or(|window| window.sliding()) {
+            return;
+        }
+        let growth = match self.grown {
+            Some(growth) => Growth {
+                region: -growth.region,
+                drag: -growth.drag,
+            },
+            None => {
+                let Some(panel) = windows
+                    .control(ui, NAME, "base_cos")
+                    .and_then(|node| ui.window(id)?.tree.node(node))
+                    .map(|node| node.rect)
+                else {
+                    return;
+                };
+                let Some(window) = ui.window(id) else { return };
+                let reach = |left: i32| left.saturating_sub(panel[0]).max(0);
+                Growth {
+                    region: reach(window.rect()[0]),
+                    drag: root_drag(ui, id).map_or(0, |drag| reach(drag[0])),
+                }
+            }
+        };
+        if let Some(window) = ui.window(id) {
+            let mut region = window.rect();
+            region[0] = region[0].saturating_sub(growth.region);
+            ui.set_region(id, region);
+        }
+        if let Some(drag) = ui
+            .window_mut(id)
+            .and_then(|window| {
+                let root = window.tree.root()?;
+                window.tree.node_mut(root)
+            })
+            .and_then(|root| root.drag.as_mut())
+        {
+            drag[0] = drag[0].saturating_sub(growth.drag);
+        }
+        self.grown = self.grown.is_none().then_some(growth);
+    }
+
+    /// The pixels the open extra panel added on the left of the window's region, which a saved position
+    /// leaves out (UIS-026: the window itself did not move).
+    pub(crate) fn region_growth(&self) -> i32 {
+        self.grown.map_or(0, |growth| growth.region)
+    }
+
+    /// Takes the panel's growth off before UIS-025 places the window again, so a saved position does not
+    /// carry it into the new placement. The next refresh grows the new region again.
+    pub(crate) fn before_resize(&mut self, ui: &mut WindowManager, windows: &Windows) {
+        let Some(id) = windows.id(NAME) else { return };
+        let extra = std::mem::replace(&mut self.extra, false);
+        self.sync_region(ui, windows, id);
+        self.extra = extra;
+    }
+
+    pub(crate) fn resized(&mut self) {
+        // UIS-025 placed the window's region again from its layout.
+        self.grown = None;
+    }
+
+    pub fn key(
+        &mut self,
+        core: &mut Core,
+        ui: &mut WindowManager,
+        windows: &Windows,
+        key: &KeyboardEvent,
+        effects: &mut Vec<Effect>,
+    ) -> bool {
+        let KeyboardEvent::Key(key) = key else {
+            return false;
+        };
+        if key.state != ButtonState::Pressed {
+            return false;
+        }
+        let Some(id) = windows.id(NAME) else { return false };
+        if key.logical == LogicalKey::Named(NamedKey::Enter)
+            && matches!(self.pending, Some(Confirmation::Destroy | Confirmation::Bag(_)))
+        {
+            self.confirm_pressed = true;
+            return true;
+        }
+        if key.logical == LogicalKey::Named(NamedKey::Escape) {
+            if core.count.is_some() || core.hand.is_some() || self.pending.is_some() {
+                effects.extend(self.cancel(core, ui));
+                core.close_count(ui, true);
+                core.return_hand();
+                return true;
+            }
+            if ui.focused_target() == Some(id) && core::visible(ui, id) {
+                effects.extend(self.close(core, ui, windows, id));
+                return true;
+            }
+        }
+        false
+    }
+
+    fn cancel(&mut self, core: &mut Core, ui: &mut WindowManager) -> Vec<Effect> {
+        match self.pending.take() {
+            None => Vec::new(),
+            Some(pending) => {
+                core.return_hand();
+                core.close_count(ui, true);
+                if matches!(pending, Confirmation::Drop(_)) {
+                    vec![Effect::DismissBox(DROP_CONFIRM)]
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+    }
+
+    fn close(
+        &mut self,
+        core: &mut Core,
+        ui: &mut WindowManager,
+        windows: &Windows,
+        id: WindowId,
+    ) -> Vec<Effect> {
+        if core.locked(id) {
+            return Vec::new();
+        }
+        if self.pending.is_some() {
+            return self.cancel(core, ui);
+        }
+        if core.hand.as_ref().is_some_and(|hand| hand.cell.window == id) {
+            core.return_hand();
+        }
+        self.extra = false;
+        self.sync_region(ui, windows, id);
+        ui.hide(id);
+        self.repair_press = None;
+        self.repair
+            .take()
+            .map_or_else(Vec::new, |repair| vec![Effect::Send(close_repair(repair.npc))])
+    }
+
+    pub fn input(
+        &mut self,
+        core: &mut Core,
+        ui: &mut WindowManager,
+        windows: &Windows,
+        data: &Data<'_>,
+        input: Input<'_>,
+    ) -> Vec<Effect> {
+        let Input {
+            frame, message_box, ..
+        } = input;
+        let Some(id) = windows.id(NAME) else {
+            return Vec::new();
+        };
+        if !core::visible(ui, id) {
+            return Vec::new();
+        }
+        let control = |name| windows.control(ui, NAME, name);
+        let clicked = |role| {
+            frame
+                .events
+                .iter()
+                .any(|event| matches!(event, UiEvent::Click { node } if Some(*node) == control(role)))
+        };
+        if let Some(pending) = &self.pending {
+            let enter = std::mem::take(&mut self.confirm_pressed);
+            match pending {
+                Confirmation::DropCount => {
+                    if let Some(count) = core.count_answer(ui, windows, &frame.events)
+                        && let Ok(count) = u32::try_from(count)
+                    {
+                        return self.confirm_drop(core, data, count);
+                    }
+                    if core.count.is_none() {
+                        return self.cancel(core, ui);
+                    }
+                }
+                Confirmation::Destroy if !message_box && (clicked("btn_Destroy_ok") || enter) => {
+                    return self.confirm(core, ui, data, id, Confirmed::Destroy);
+                }
+                Confirmation::Bag(to) if !message_box && (clicked("btn_bag_ok") || enter) => {
+                    let to = *to;
+                    return self.confirm(core, ui, data, id, Confirmed::Equip(to));
+                }
+                Confirmation::Destroy if clicked("btn_Destroy_cancel") => return self.cancel(core, ui),
+                Confirmation::Bag(_) if clicked("btn_bag_cancel") => return self.cancel(core, ui),
+                _ => {}
+            }
+            return Vec::new();
+        }
+        if message_box || core.count.is_some() || core.locked(id) {
+            return Vec::new();
+        }
+        if clicked("btn_close") {
+            return self.close(core, ui, windows, id);
+        }
+        let point = frame.input.cursor;
+        core.cursor = point;
+        let top = point.and_then(|point| core::window_at(ui, point, |_| true));
+        let cells = self.cells(ui, windows, data, core);
+        let cell = point.and_then(|point| (top == Some(id)).then(|| cell_at(ui, &cells, point)).flatten());
+        if self.repair.is_some() {
+            return self.repair_click(core, data, id, frame, cell);
+        }
+        if clicked("btn_open_cos") && windows.control(ui, NAME, "base_cos").is_some() {
+            self.extra = true;
+        }
+        if clicked("btn_close_cos") {
+            self.extra = false;
+        }
+        if let Some(button) = data
+            .rows
+            .bag_buttons
+            .iter()
+            .find(|button| clicked(&button.control))
+        {
+            self.selected_area = Some(button.area.clone());
+            if core.hand.as_ref().is_some_and(|hand| hand.cell.window == id) {
+                core.return_hand();
+            }
+        }
+        let gesture = core.gesture(ui, data, windows.hand_cells(ui), &frame.input, cell, true);
+        match gesture {
+            Gesture::Drop(hand) => {
+                let Some(point) = point else { return Vec::new() };
+                let icon = core::window_at(ui, point, |name| {
+                    windows
+                        .bindings(name)
+                        .is_some_and(|bindings| !bindings.cells.is_empty())
+                });
+                if icon == Some(id) {
+                    self.drop_inside(core, ui, windows, data, point, hand)
+                } else if top.is_none() {
+                    self.drop_world(core, ui, windows, data, id, hand)
+                } else {
+                    Vec::new()
+                }
+            }
+            Gesture::Right(cell, item) => self.right_click(core, ui, windows, data, (cell, item), input),
+            _ => Vec::new(),
+        }
+    }
+
+    fn drop_inside(
+        &mut self,
+        core: &mut Core,
+        ui: &WindowManager,
+        windows: &Windows,
+        data: &Data<'_>,
+        point: CursorPosition,
+        hand: Hand,
+    ) -> Vec<Effect> {
+        let Some(id) = windows.id(NAME) else {
+            return Vec::new();
+        };
+        let Source::Place(from) = hand.cell.source else {
+            return Vec::new();
+        };
+        let hit = |role| {
+            windows.control(ui, NAME, role).is_some_and(|node| {
+                ui.window(id).is_some_and(|window| {
+                    window.tree.is_visible(node)
+                        && window
+                            .tree
+                            .node(node)
+                            .is_some_and(|node| node.icon_hit_test(point))
+                })
+            })
+        };
+        if hit("area_samma") {
+            let allowed = core.copy.areas(data).into_iter().any(|area| {
+                area.id == from.0 && matches!(area.kind, AreaKind::Bag | AreaKind::Worn) && area.destroy
+            });
+            if !allowed
+                || data.context(&hand.item, NAME).flagged("no_destroy")
+                || moves::area_in_use(&core.copy.areas(data), &core.copy.slots, from)
+            {
+                core.line(data, "items.cannot_destroy", data.fail_colour());
+            } else if windows.control(ui, NAME, "btn_Destroy_ok").is_some() {
+                core.hand = Some(hand);
+                self.pending = Some(Confirmation::Destroy);
+            }
+            return Vec::new();
+        }
+        let to = if hit("area_char") && !data.is_worn(from.0) {
+            self.auto_place(core, data, &hand.item)
+        } else {
+            cell_at(ui, &self.cells(ui, windows, data, core), point).and_then(|cell| match cell.source {
+                Source::Place(at) => Some(at),
+                _ => None,
+            })
+        };
+        let Some(to) = to else { return Vec::new() };
+        self.move_or_confirm(core, ui, windows, data, to, hand)
+    }
+
+    fn auto_place(&self, core: &Core, data: &Data<'_>, item: &ItemInst) -> Option<Place> {
+        let worn = core
+            .copy
+            .areas(data)
+            .into_iter()
+            .find(|area| area.kind == AreaKind::Worn)?;
+        Some((
+            worn.id,
+            moves::auto_equip_slot(data, &core.copy.slots, worn.id, item)?,
+        ))
+    }
+
+    fn move_or_confirm(
+        &mut self,
+        core: &mut Core,
+        ui: &WindowManager,
+        windows: &Windows,
+        data: &Data<'_>,
+        to: Place,
+        hand: Hand,
+    ) -> Vec<Effect> {
+        let Source::Place(from) = hand.cell.source else {
+            return Vec::new();
+        };
+        if data.profile.bool("iwn.inventory.bag_confirm").unwrap_or(false)
+            && core
+                .copy
+                .areas(data)
+                .iter()
+                .any(|area| area.enabled_by == Some(to))
+            && data
+                .item(hand.item.item)
+                .and_then(|view| view.get("capacity"))
+                .and_then(|v| v.as_u32())
+                .is_some_and(|n| n > 0)
+            && from != to
+        {
+            if ["base_bag", "string_Bag", "btn_bag_ok", "btn_bag_cancel"]
+                .into_iter()
+                .any(|id| windows.control(ui, NAME, id).is_none())
+                || data
+                    .text("items.bag_confirm", &[])
+                    .is_none_or(|label| label.is_empty())
+            {
+                return Vec::new();
+            }
+            core.hand = Some(hand);
+            self.pending = Some(Confirmation::Bag(to));
+            Vec::new()
+        } else {
+            Self::send_move(core, ui, data, hand.cell.window, from, to)
+        }
+    }
+
+    pub(super) fn send_move(
+        core: &mut Core,
+        ui: &WindowManager,
+        data: &Data<'_>,
+        id: WindowId,
+        from: Place,
+        to: Place,
+    ) -> Vec<Effect> {
+        match moves::plan_move(data, &core.copy, from, to) {
+            Ok(Some(plan)) => {
+                let Some(item) = core.copy.slots.get(&from) else {
+                    return Vec::new();
+                };
+                let serial = item.serial;
+                let sound = data.item_sound(ui, id, item);
+                let seq = core.sequence();
+                vec![Effect::Request {
+                    message: ClientMessage::ItemMove {
+                        seq,
+                        from: pos(from),
+                        to: pos(plan.to),
+                        serial,
+                        count: 0,
+                    },
+                    seq,
+                    window: id,
+                    preview: plan.changes,
+                    sound,
+                }]
+            }
+            Ok(None) => Vec::new(),
+            Err(refusal) => {
+                match refusal {
+                    Refusal::Code(code) => core.fail(data, code),
+                    Refusal::Equip { text, colour } => core.line(data, &text, colour),
+                    Refusal::Silent => {}
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    fn right_click(
+        &mut self,
+        core: &mut Core,
+        ui: &WindowManager,
+        windows: &Windows,
+        data: &Data<'_>,
+        (cell, item): (Cell, ItemInst),
+        Input {
+            target, merchants, ..
+        }: Input<'_>,
+    ) -> Vec<Effect> {
+        let id = cell.window;
+        let Source::Place(at) = cell.source else {
+            return Vec::new();
+        };
+        let areas = core.copy.areas(data);
+        let Some(area) = areas.iter().find(|area| area.id == at.0) else {
+            return Vec::new();
+        };
+        let mut context = data.context(&item, NAME);
+        context.worn = area.kind == AreaKind::Worn;
+        context.area = Some(at.0);
+        context.holds_character = merchants.inspectable(data.profile, &item);
+        match data
+            .rows
+            .right_click
+            .iter()
+            .find(|row| data.matches(&row.when, &context))
+            .map(|row| row.action)
+        {
+            Some(ClickAction::Equip) => {
+                if let Some(to) = self.auto_place(core, data, &item) {
+                    return self.move_or_confirm(
+                        core,
+                        ui,
+                        windows,
+                        data,
+                        to,
+                        Hand {
+                            cell,
+                            item,
+                            size: [0, 0],
+                        },
+                    );
+                }
+            }
+            Some(ClickAction::Unequip) => {
+                if let Some(to) = moves::first_free(data, &areas, &core.copy.slots, &item) {
+                    return Self::send_move(core, ui, data, id, at, to);
+                }
+                core.fail(data, ItemCode::NoSpace);
+            }
+            Some(ClickAction::Use) => {
+                let view = context.view;
+                let use_dead = view
+                    .is_some_and(|view| view.get("use_dead") == Some(cs_world::items::ItemValue::Bool(true)));
+                let refusal = if core.copy.trade_phase == Some(TradePhase::Open) {
+                    Some(ItemCode::Trading)
+                } else if !area.use_items || context.flagged("no_use") {
+                    Some(ItemCode::NotAllowed)
+                } else if data.player.hp == 0 && !use_dead {
+                    Some(ItemCode::Dead)
+                } else if !moves::meets_character_requirements(data, &item) {
+                    Some(ItemCode::Requirements)
+                } else {
+                    None
+                };
+                if let Some(code) = refusal {
+                    core.fail(data, code);
+                } else {
+                    let serial = item.serial;
+                    return request(core, id, |seq| ClientMessage::ItemUse {
+                        seq,
+                        at: pos(at),
+                        serial,
+                        target,
+                        point: None,
+                        status: None,
+                    });
+                }
+            }
+            Some(ClickAction::Hotkey) => {
+                return vec![Effect::Hotkey {
+                    at,
+                    serial: item.serial,
+                }];
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn drop_world(
+        &mut self,
+        core: &mut Core,
+        ui: &mut WindowManager,
+        windows: &Windows,
+        data: &Data<'_>,
+        id: WindowId,
+        hand: Hand,
+    ) -> Vec<Effect> {
+        let Source::Place(at) = hand.cell.source else {
+            return Vec::new();
+        };
+        if !player_drop(data)
+            || !core
+                .copy
+                .areas(data)
+                .iter()
+                .any(|area| area.id == at.0 && matches!(area.kind, AreaKind::Bag | AreaKind::Extra))
+        {
+            return Vec::new();
+        }
+        let context = data.context(&hand.item, NAME);
+        if context.flagged("no_drop")
+            || context.flagged("no_trade")
+            || moves::area_in_use(&core.copy.areas(data), &core.copy.slots, at)
+        {
+            core.line(data, "items.cannot_drop", data.fail_colour());
+            return Vec::new();
+        }
+        if data.player.hp == 0 {
+            core.fail(data, ItemCode::Dead);
+            return Vec::new();
+        }
+        let count = hand.item.count;
+        let stack = hand.item.clone();
+        core.hand = Some(hand);
+        if count > 1 {
+            if core.open_count(
+                ui,
+                windows,
+                data,
+                CountPrompt {
+                    owner: id,
+                    money: false,
+                    start: Some(u64::from(count)),
+                    available: u64::from(count),
+                    above: None,
+                    icon: Some(stack),
+                },
+            ) {
+                self.pending = Some(Confirmation::DropCount);
+            } else {
+                core.return_hand();
+            }
+            Vec::new()
+        } else {
+            self.confirm_drop(core, data, count)
+        }
+    }
+
+    fn confirm_drop(&mut self, core: &mut Core, data: &Data<'_>, count: u32) -> Vec<Effect> {
+        let Some(hand) = &core.hand else {
+            return Vec::new();
+        };
+        let name = data
+            .item(hand.item.item)
+            .and_then(|item| item.get("name"))
+            .and_then(|name| match name {
+                cs_world::items::ItemValue::Text(id) => {
+                    Some(data.catalog.resolve(data.language, id).text.into_owned())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| hand.item.item.to_string());
+        self.pending = Some(Confirmation::Drop(count));
+        vec![Effect::YesNo {
+            id: DROP_CONFIRM,
+            text: data
+                .text(
+                    DROP_CONFIRM,
+                    &[
+                        ("item", Format::Text(&name)),
+                        ("count", Format::UInt(u64::from(count))),
+                    ],
+                )
+                .unwrap_or(name),
+        }]
+    }
+
+    fn confirm(
+        &mut self,
+        core: &mut Core,
+        ui: &mut WindowManager,
+        data: &Data<'_>,
+        id: WindowId,
+        action: Confirmed,
+    ) -> Vec<Effect> {
+        self.pending = None;
+        let Some(hand) = core.hand.take() else {
+            return Vec::new();
+        };
+        let Source::Place(at) = hand.cell.source else {
+            return Vec::new();
+        };
+        let serial = hand.item.serial;
+        if core.copy.trade_phase == Some(TradePhase::Open) {
+            core.fail(data, ItemCode::Trading);
+            return Vec::new();
+        }
+        match action {
+            Confirmed::Destroy if data.player.hp == 0 => {
+                core.fail(data, ItemCode::Dead);
+                Vec::new()
+            }
+            Confirmed::Destroy => request(core, id, |seq| ClientMessage::ItemDestroy {
+                seq,
+                at: pos(at),
+                serial,
+                count: 0,
+            }),
+            Confirmed::Equip(to) => Self::send_move(core, ui, data, id, at, to),
+            Confirmed::Drop(count) => {
+                let seq = core.sequence();
+                vec![Effect::Request {
+                    message: ClientMessage::ItemDrop {
+                        seq,
+                        at: pos(at),
+                        serial,
+                        count,
+                    },
+                    seq,
+                    window: id,
+                    preview: Changes::new(),
+                    sound: data.item_sound(ui, id, &hand.item),
+                }]
+            }
+        }
+    }
+
+    pub fn answer_drop(
+        &mut self,
+        core: &mut Core,
+        ui: &mut WindowManager,
+        windows: &Windows,
+        data: &Data<'_>,
+        answer: BoxAnswer,
+    ) -> Vec<Effect> {
+        if let (Some(id), Some(Confirmation::Drop(count))) = (windows.id(NAME), &self.pending)
+            && answer == BoxAnswer::Yes
+        {
+            return self.confirm(core, ui, data, id, Confirmed::Drop(*count));
+        }
+        self.cancel(core, ui)
+    }
+
+    pub fn draws_hand(&self) -> bool {
+        self.pending.is_none()
+    }
+
+    pub fn preview_rect(&self, ui: &WindowManager, windows: &Windows) -> Option<Rect> {
+        let id = windows.id(NAME)?;
+        let window = ui.window(id).filter(|window| window.visible())?;
+        let node = windows.control(ui, NAME, "area_char")?;
+        window
+            .tree
+            .is_visible(node)
+            .then(|| window.tree.node(node).map(|node| node.rect))
+            .flatten()
+    }
+
+    fn repair_click(
+        &mut self,
+        core: &mut Core,
+        data: &Data<'_>,
+        id: WindowId,
+        frame: &UiFrame,
+        cell: Option<Cell>,
+    ) -> Vec<Effect> {
+        let Some(repair) = &self.repair else {
+            return Vec::new();
+        };
+        let picked = cell.and_then(|cell| {
+            let Source::Place(at) = cell.source else {
+                return None;
+            };
+            Some((cell.node, at, core.copy.slots.get(&at)?))
+        });
+        if frame.input.left.press {
+            self.repair_press = picked.as_ref().map(|(node, _, item)| (*node, item.serial));
+        }
+        if !frame.input.left.release {
+            return Vec::new();
+        }
+        let previous = self.repair_press.take();
+        let Some((node, at, item)) = picked else {
+            return Vec::new();
+        };
+        if previous != Some((node, item.serial)) || frame.input.left.double {
+            return Vec::new();
+        }
+        let Some(price) = repair_price(data, &core.copy, at, item, repair.percent) else {
+            core.line(data, "items.repair.refused", data.fail_colour());
+            return Vec::new();
+        };
+        let serial = item.serial;
+        if price == 0 {
+            return Vec::new();
+        }
+        if price > core.copy.money {
+            core.line(data, "items.repair.no_money", data.options.repair_no_money_colour);
+            return Vec::new();
+        }
+        let npc = repair.npc;
+        let seq = core.sequence();
+        vec![Effect::Request {
+            message: ClientMessage::Repair {
+                seq,
+                npc,
+                at: pos(at),
+                serial,
+                price,
+            },
+            seq,
+            window: id,
+            preview: Changes::new(),
+            sound: data.repair_sound(),
+        }]
+    }
+
+    fn repair_tooltip(&self, core: &Core, ui: &mut WindowManager, windows: &Windows, data: &Data<'_>) {
+        let Some(tip) = windows.id("repair_tip") else {
+            return;
+        };
+        let hovered = self.repair.as_ref().and_then(|repair| {
+            let point = core.cursor?;
+            if core::window_at(ui, point, |_| true) != windows.id(NAME) {
+                return None;
+            }
+            let cell = cell_at(ui, &self.cells(ui, windows, data, core), point)?;
+            let Source::Place(at) = cell.source else {
+                return None;
+            };
+            let area = core
+                .copy
+                .areas(data)
+                .into_iter()
+                .find(|area| area.id == at.0 && area.repair)?;
+            if !matches!(area.kind, AreaKind::Worn | AreaKind::Bag) {
+                return None;
+            }
+            let item = core.copy.slots.get(&at)?;
+            let view = data.item(item.item)?;
+            let max = view.get("durability_max")?.as_u32()?;
+            Some((
+                point,
+                item.durability,
+                max,
+                repair_price(data, &core.copy, at, item, repair.percent),
+            ))
+        });
+        let Some((point, durability, max, price)) = hovered else {
+            ui.hide(tip);
+            return;
+        };
+        for (role, text, args) in [
+            ("string_title", "items.repair.title", None),
+            (
+                "string_dur_max",
+                "items.repair.max",
+                Some(("durability_max", Format::UInt(max.into()))),
+            ),
+            (
+                "string_dur_current",
+                "items.repair.current",
+                Some(("durability", Format::UInt(durability.into()))),
+            ),
+            (
+                "string_repairgold",
+                if price.is_some() {
+                    "items.repair.price"
+                } else {
+                    "items.repair.cannot"
+                },
+                price.map(|price| ("repair_price", Format::UInt(price))),
+            ),
+        ] {
+            windows.set_text(
+                ui,
+                "repair_tip",
+                role,
+                data.text(text, args.as_slice()).unwrap_or_default(),
+            );
+        }
+        ui.set_passive(tip);
+        ui.show(tip, true);
+        if let Some(window) = ui.window(tip) {
+            let [l, t, r, b] = window.rect();
+            let [w, h] = ui.viewport();
+            let x = (point.x as i32)
+                .saturating_add(16)
+                .min((w as i32).saturating_sub(r - l))
+                .max(0);
+            let y = (point.y as i32)
+                .saturating_add(16)
+                .min((h as i32).saturating_sub(b - t))
+                .max(0);
+            ui.move_to(tip, [x, y]);
+        }
+    }
+}
+
+enum Confirmed {
+    Equip(Place),
+    Destroy,
+    Drop(u32),
+}
+
+fn close_repair(npc: EntityId) -> ClientMessage {
+    ClientMessage::NpcWindowClose {
+        npc,
+        window: NpcWindow::Repair,
+        code: None,
+        detail: None,
+    }
+}
+
+fn request(core: &mut Core, window: WindowId, make: impl FnOnce(u16) -> ClientMessage) -> Vec<Effect> {
+    let seq = core.sequence();
+    vec![Effect::Request {
+        message: make(seq),
+        window,
+        seq,
+        preview: Changes::new(),
+        sound: None,
+    }]
+}
+
+fn set_hidden(ui: &mut WindowManager, windows: &Windows, role: &str, hidden: bool) {
+    if let Some(node) = windows.control(ui, NAME, role)
+        && let Some(window) = windows.id(NAME).and_then(|id| ui.window_mut(id))
+    {
+        window.tree.set_hidden(node, hidden);
+    }
+}
+
+fn root_drag(ui: &WindowManager, id: WindowId) -> Option<Rect> {
+    let tree = &ui.window(id)?.tree;
+    tree.node(tree.root()?)?.drag
+}
+
+pub(crate) fn cell_at(ui: &WindowManager, cells: &[Cell], point: CursorPosition) -> Option<Cell> {
+    cells
+        .iter()
+        .rev()
+        .find(|cell| {
+            ui.window(cell.window).is_some_and(|window| {
+                window.tree.is_visible(cell.node)
+                    && window
+                        .tree
+                        .node(cell.node)
+                        .is_some_and(|node| node.icon_hit_test(point))
+            })
+        })
+        .cloned()
+}
+
+fn descendant(tree: &cs_ui::tree::UiTree, mut node: NodeId, parent: NodeId) -> bool {
+    while let Some(next) = tree.node(node).and_then(|node| node.parent()) {
+        if next == parent {
+            return true;
+        }
+        node = next;
+    }
+    false
+}
+
+fn named_visible(ui: &WindowManager, name: &str) -> bool {
+    ui.named_window(name)
+        .and_then(|id| ui.window(id))
+        .is_some_and(|window| window.visible())
+}
+
+pub fn player_drop(data: &Data<'_>) -> bool {
+    // TODO(engine #9, ISV-150): replace with the typed item-server option.
+    data.profile.bool("ground.player_drop").unwrap_or(false)
+}
+
+fn repair_price(data: &Data<'_>, copy: &core::Copy, at: Place, item: &ItemInst, percent: u16) -> Option<u64> {
+    let area = copy.areas(data).into_iter().find(|area| area.id == at.0)?;
+    let context = data.context(item, NAME);
+    // ISV-150 defaults until the item-server profile keys ship.
+    let cannot = data.profile.str("repair.cannot_when").unwrap_or("false");
+    if !area.repair || context.flagged("no_repair") || data.matches(cannot, &context) {
+        return None;
+    }
+    let view = context.view?;
+    let max = view.get("durability_max")?.as_u32()?;
+    if max == 0 {
+        return None;
+    }
+    let cs_world::items::ItemValue::UInt(price) = view.get("price")? else {
+        return None;
+    };
+    let numerator = u128::from(price) * u128::from(max.saturating_sub(item.durability)) * u128::from(percent);
+    let denominator = u128::from(max) * 100 * u128::from(data.integer("repair.divisor", 2).max(1));
+    Some(u64::try_from(numerator.div_ceil(denominator)).unwrap_or(u64::MAX))
+}
+
+#[cfg(test)]
+mod tests;

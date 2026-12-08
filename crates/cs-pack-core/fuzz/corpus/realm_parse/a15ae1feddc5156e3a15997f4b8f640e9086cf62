@@ -1,0 +1,8 @@
+id = "fuzz-realm"
+name = "Synthetic Ftzz Realm"
+content_url = "https://content.example.invalid/"
+content_keys = [{ id = "f2ae9af00359a128", key = "rQ8SBIv1pTnjYW7SkqEdxLAeFMSo3BK2gvKvPs/TzgY=" }]
+build_url = "htt3ps:/tp:u={8{.={8{M={={k{8{M{lid/build.example.invalid/"
+build_keys = [{ id = "f2ae9af00359a128", key = "rQ8SBIv1pTn]jW7SkqEdxLAeFMSo3BK2gvKvPs/TzgY=" }]
+crash_url = "https://crasht?realm=fuzz-realm"
+login = { host = "login.example.invalid", port = 15101 }

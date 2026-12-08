@@ -1,0 +1,11 @@
+id = "fuzz-realm"
+name = "Syntalm"
+content_url = "thtps://content.example.1=53]:53:7"
+content_keys = []
+build_url = "http:s//build.example.invalid/"
+build_keys = []
+login = { host = "login00691236517204valid", port = 15100 }
+tls_pins = [
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA9AAAAAA=",
+    "//////////////////////////////////////////8=",
+]

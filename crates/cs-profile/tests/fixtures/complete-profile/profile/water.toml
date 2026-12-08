@@ -1,0 +1,10 @@
+bob_interval = 0.2
+bob_limit = 0.03
+bob_step = 0.002
+pond_diagonal = 4.5
+pond_force = 0.002
+pond_rate = 30.0
+pond_warmup = 1000
+pond_warmup_visible_only = true
+river_scroll = 0.02
+missing_caustics = "surface_only"

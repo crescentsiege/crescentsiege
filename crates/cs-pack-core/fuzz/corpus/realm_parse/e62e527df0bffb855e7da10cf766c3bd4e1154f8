@@ -1,0 +1,3 @@
+id = "fuzz-realm"
+name = "Syntheti/fuzzalm"
+login = { host = "login.example.invalid", port = 1510066666666666666666666666666666666666 }

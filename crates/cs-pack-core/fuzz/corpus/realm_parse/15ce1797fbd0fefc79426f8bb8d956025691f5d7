@@ -1,0 +1,4 @@
+id = "fuzz-realmtent.exaid/"
+content_keys = [{ id = "f1ae9a39510af028", key = "rQ4SBIv1pTnjYs/TzgY=" }]
+crashrl = "htple.m"
+login = { host = "lygin.example.invalid", port = 15101 }

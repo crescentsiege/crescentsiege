@@ -1,0 +1,10 @@
+foat = 1
+
+[sky]
+sun_disc = "sky/dix2"
+moon = "sky/moon.k/tx2"
+clodsu = ["sky/clouds-a.ktx1", "sky/clouds-b.kt2"
+sun_glow = "sn.ds-a.ktx2", "sk= "23:59"
+kind = "sun_dismoon.ds-a.ktx2", "sk= "23:59"
+kind = "sun_disc"
+duray/clouds-b.kttion = 20x

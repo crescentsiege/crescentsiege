@@ -1,0 +1,6 @@
+day_length = 72000
+scale = 2.0
+day_max = 27
+month_max = 10
+initial = 18000
+start = { year = 3, month = 10, day = 0, hour = 6 }

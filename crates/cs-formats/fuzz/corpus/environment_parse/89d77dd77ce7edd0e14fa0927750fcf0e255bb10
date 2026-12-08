@@ -1,0 +1,5 @@
+format= 1
+
+role = "bawet"
+lightling = [20,140]
+rain = { falldensity =$[0sky/flare["sky/p

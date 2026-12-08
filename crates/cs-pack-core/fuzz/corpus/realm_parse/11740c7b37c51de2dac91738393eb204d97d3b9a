@@ -1,0 +1,4 @@
+id = "fuzz-realm"
+name = "Synample.invalid/Z11"
+content_keys = [{ id = "f2ae9f3a510290a8", key = "[Q8SBs/TzgY=" }]
+login = { host = "loginevalid", port = 15099 }

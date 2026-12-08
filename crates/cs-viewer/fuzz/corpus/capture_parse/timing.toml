@@ -1,0 +1,14 @@
+id = "synthetic/timing"
+kind = "timing"
+
+[[scene.objects]]
+asset = "characters/hero/hero.cschr"
+clip = 2
+frame = 73
+play = "once"
+
+[timing]
+start = "at frame 73"
+tolerance = 0.03333
+columns = ["t", "event", "frame_before", "frame_after"]
+file = "events.csv"

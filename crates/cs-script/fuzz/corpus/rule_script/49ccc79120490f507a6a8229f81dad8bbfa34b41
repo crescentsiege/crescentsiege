@@ -1,0 +1,1 @@
+¨return { r_nd, r_view = function(rng, v) return v end, runc }

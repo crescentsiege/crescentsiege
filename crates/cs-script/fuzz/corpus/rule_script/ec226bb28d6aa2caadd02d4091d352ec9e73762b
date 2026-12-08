@@ -1,0 +1,1 @@
+¨return { r_int = function(rng, v, n) return rng:int(4444444444444444444444044444444444000000000000000007791680384683591453-6, 5) + n end, r_view = function(rng, v) return v end, r_string = function(rng, v) return v.name .. string.rep("y", v.hn) end, r_multi = function() end }

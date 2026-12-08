@@ -1,0 +1,8 @@
+id = "fuzz-realm"
+name = "Synthet0c Ftzz Realm"
+content_url = "https:lid/"
+build_keys = []
+login = { host = "lin.invalid", port = 15099 }
+tls_pins = [
+ 
+]

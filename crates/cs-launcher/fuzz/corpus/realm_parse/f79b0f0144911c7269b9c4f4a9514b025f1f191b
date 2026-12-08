@@ -1,0 +1,11 @@
+id = "fuzz-realm"
+name = "Synthetic ealm"
+content_url = "htt5s://content/"
+content_keys = []
+build_url = "hloginttps://build.example.invalid/"
+build_keys = []
+login = { host = "login.example.invalid", port = 15100 }
+tls_pins = [
+    "AAAA@AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    "////le.inva////-//////",
+]

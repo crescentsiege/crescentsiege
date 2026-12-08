@@ -1,0 +1,961 @@
+use std::collections::BTreeSet;
+
+use cs_proto::{
+    ClientMessage, Cooldowns, EntityId, ItemDetail, ItemUse, MoveInput, MoveMode, ProjectileHit, Role,
+    ServerMessage, SkillCast, SkillCastStart, SkillCode, SkillFailed, SkillFire, SkillInterrupted,
+    SkillInterruptedReason as Reason, StatusCancel, entity_state_bits::SITTING,
+};
+use cs_script::Value;
+use cs_storage::CooldownKey;
+
+use crate::{
+    data::skills::{Aim, CastSlot, Skill, StatusEnd, StatusState, WeaponHand},
+    zone::{Resident, Zone, ZoneError, entity::EntityRef, inventory, npc::SkillAction},
+};
+
+use super::{checks, distance, flight::Flight, persistence::Clock, seconds, ticks};
+
+#[derive(Debug)]
+pub(crate) enum Request {
+    Cast(SkillCast),
+    Cancel,
+    Hit(ProjectileHit),
+    StatusCancel(StatusCancel),
+}
+
+impl Request {
+    pub(crate) fn from_client(message: &ClientMessage) -> Option<Self> {
+        Some(match message {
+            ClientMessage::SkillCast(input) => Self::Cast(input.clone()),
+            ClientMessage::SkillCancel(_) => Self::Cancel,
+            ClientMessage::ProjectileHit(input) => Self::Hit(input.clone()),
+            ClientMessage::StatusCancel(input) => Self::StatusCancel(input.clone()),
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::zone) struct Input {
+    pub(super) skill: u32,
+    pub(super) seq: Option<u16>,
+    pub(super) target: Option<EntityId>,
+    pub(super) point: Option<[f32; 3]>,
+    pub(super) power: Option<u8>,
+    pub(super) status: Option<u32>,
+    pub(super) item: Option<u32>,
+    pub(super) extra: Option<ExtraCast>,
+    pub(super) familiar: bool,
+    pub(super) automatic: bool,
+    pub(super) gm: bool,
+    npc_action: Option<SkillAction>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ExtraCast {
+    Choice(Option<u32>),
+    Fortune,
+}
+
+impl Input {
+    pub(in crate::zone) fn item(skill: u32, item: u32, input: &ItemUse) -> Self {
+        Self {
+            skill,
+            seq: None,
+            target: input.target,
+            point: input.point,
+            status: input.status,
+            power: None,
+            item: Some(item),
+            extra: None,
+            familiar: false,
+            automatic: false,
+            gm: false,
+            npc_action: None,
+        }
+    }
+
+    fn automatic(skill: u32, target: EntityId) -> Self {
+        Self {
+            skill,
+            target: Some(target),
+            seq: None,
+            point: None,
+            status: None,
+            power: None,
+            item: None,
+            extra: None,
+            familiar: false,
+            automatic: true,
+            gm: false,
+            npc_action: None,
+        }
+    }
+
+    pub(super) fn aim(self, skill: &Skill<'_>) -> Aim {
+        if self.around_self() {
+            Aim::AroundSelf
+        } else {
+            skill.aim
+        }
+    }
+
+    pub(super) fn around_self(self) -> bool {
+        matches!(self.npc_action, Some(SkillAction::Special { area: true, .. }))
+    }
+
+    pub(super) fn slot(self, skill: &Skill<'_>) -> CastSlot {
+        if self.npc_action.is_some() {
+            CastSlot::Main
+        } else {
+            skill.cast_slot
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::zone) struct Cast {
+    pub(super) caster: EntityId,
+    pub(super) id: u32,
+    pub(super) input: Input,
+    pub(super) target: Option<EntityId>,
+    pub(super) point: Option<[f32; 3]>,
+    slot: CastSlot,
+    started_at: [f32; 3],
+    ready: u64,
+    duration: f64,
+    began_silenced: bool,
+}
+
+#[derive(Default)]
+pub(in crate::zone) struct Casts {
+    main: Option<Cast>,
+    background: Vec<Cast>,
+    /// With `skills.busy_through_action`, the tick at which the last main fire's cast action ends
+    /// (SKS-034, Q-1261).
+    action_until: u64,
+}
+
+impl Casts {
+    pub(in crate::zone) fn main_active(&self) -> bool {
+        self.main.is_some()
+    }
+
+    /// Swings pause while a main cast is casting and, with `skills.busy_through_action`, until its
+    /// action ends after fire (SKS-034, WLD-080). The strike interval keeps running.
+    pub(in crate::zone) fn swings_paused(&self, tick: u64) -> bool {
+        self.main_active() || tick < self.action_until
+    }
+
+    /// A cast of `skill` is waiting in either slot (SKS-031 step 5).
+    pub(super) fn pending(&self, skill: u32) -> bool {
+        self.main.is_some_and(|cast| cast.input.skill == skill)
+            || self.background.iter().any(|cast| cast.input.skill == skill)
+    }
+
+    pub(super) fn busy(&self, skill: u32, slot: CastSlot, max: usize) -> bool {
+        match slot {
+            CastSlot::Main => self.main_active(),
+            CastSlot::Background => {
+                self.background.len() >= max || self.background.iter().any(|cast| cast.input.skill == skill)
+            }
+        }
+    }
+}
+
+pub(in crate::zone) struct Failure {
+    pub(in crate::zone) code: SkillCode,
+    pub(in crate::zone) detail: Option<ItemDetail>,
+}
+
+impl From<SkillCode> for Failure {
+    fn from(code: SkillCode) -> Self {
+        Self { code, detail: None }
+    }
+}
+
+impl Zone {
+    pub(in crate::zone) async fn skill_request(&mut self, caster: EntityId, request: Request) {
+        match request {
+            Request::Cast(input) => {
+                if self
+                    .residents
+                    .get(&caster)
+                    .is_none_or(|player| player.locks.in_room)
+                {
+                    return;
+                }
+                let input = Input {
+                    skill: input.skill,
+                    seq: Some(input.seq),
+                    target: input.target,
+                    point: input.point,
+                    power: input.power,
+                    status: input.status,
+                    item: None,
+                    extra: None,
+                    familiar: input.familiar.unwrap_or(false),
+                    automatic: false,
+                    gm: false,
+                    npc_action: None,
+                };
+                let caster = if input.familiar {
+                    let familiar = self.active_familiar(caster);
+                    if !self.residents.get(&caster).is_some_and(|player| player.alive()) {
+                        self.skill_failed(familiar.unwrap_or(caster), input, None, SkillCode::Dead.into());
+                        return;
+                    }
+                    let Some(id) = familiar else {
+                        self.skill_failed(
+                            caster,
+                            input,
+                            None,
+                            Failure {
+                                code: SkillCode::NotAllowed,
+                                detail: Some(crate::zone::familiars::detail("familiars.none")),
+                            },
+                        );
+                        return;
+                    };
+                    id
+                } else {
+                    caster
+                };
+                let _ = self.request_cast(caster, input).await;
+            }
+            Request::Cancel => self.interrupt_main(caster, Reason::Cancelled),
+            Request::Hit(report) => self.projectile_hit(caster, report).await,
+            Request::StatusCancel(input) => self.cancel_status(caster, input.instance),
+        }
+    }
+
+    pub(in crate::zone) async fn cast_form_choice(
+        &mut self,
+        caster: EntityId,
+        skill: u32,
+        item: Option<u32>,
+    ) -> bool {
+        let point = self
+            .skill_row(skill)
+            .and_then(|row| self.npc_skill_point(Some(caster), row.aim));
+        self.request_cast(
+            caster,
+            Input {
+                automatic: false,
+                extra: Some(ExtraCast::Choice(item)),
+                point,
+                ..Input::automatic(skill, caster)
+            },
+        )
+        .await
+    }
+
+    pub(in crate::zone) async fn cast_fortune(&mut self, caster: EntityId, skill: u32) {
+        self.request_cast(
+            caster,
+            Input {
+                automatic: false,
+                extra: Some(ExtraCast::Fortune),
+                ..Input::automatic(skill, caster)
+            },
+        )
+        .await;
+    }
+
+    async fn request_cast(&mut self, caster: EntityId, input: Input) -> bool {
+        match self.prepare_cast(caster, input) {
+            Ok(cast) => self.begin_cast(cast).await,
+            Err(failure) => {
+                self.skill_failed(caster, input, None, failure);
+                self.finish_npc_cast(caster, input, false);
+                false
+            }
+        }
+    }
+
+    pub(in crate::zone) async fn gm_cast(
+        &mut self,
+        caster: EntityId,
+        skill: u32,
+        target: Option<EntityId>,
+    ) -> Result<(), ZoneError> {
+        let row = self
+            .skill_row(skill)
+            .ok_or(ZoneError::GmCast(SkillCode::Unknown))?;
+        let target = target.or(Some(caster));
+        let point = self.npc_skill_point(target, row.aim);
+        let input = Input {
+            skill,
+            seq: None,
+            target,
+            point,
+            power: None,
+            status: None,
+            item: None,
+            extra: None,
+            familiar: false,
+            automatic: false,
+            gm: true,
+            npc_action: None,
+        };
+        let cast = self
+            .prepare_cast(caster, input)
+            .map_err(|failure| ZoneError::GmCast(failure.code))?;
+        if self.begin_cast(cast).await {
+            Ok(())
+        } else {
+            Err(ZoneError::GmCast(SkillCode::Other))
+        }
+    }
+
+    pub(in crate::zone) fn prepare_cast(&mut self, caster: EntityId, input: Input) -> Result<Cast, Failure> {
+        let source = self.entity_ref(caster).ok_or(SkillCode::Other)?;
+        let skill = self.skill_row(input.skill).ok_or(SkillCode::Unknown)?;
+        if !input.gm
+            && input.item.is_none()
+            && input.extra.is_none()
+            && let EntityRef::Player(player) = &source
+            && !super::skill_known(&player.inventory_rule_view(), skill, |name, args| {
+                self.rules.call_override(name, args)
+            })
+        {
+            return Err(SkillCode::NotKnown.into());
+        }
+        let check = self.cast_check(caster, input, &skill, true)?;
+        if !matches!(input.extra, Some(ExtraCast::Fortune)) {
+            self.rule_skill_check(caster, &skill, check.target, check.point)?;
+        }
+
+        let timing = self.skill_timing(&source, &skill);
+        let mut duration = timing.duration;
+        if input.extra.is_some() {
+            duration = 0.0;
+        }
+        let slot = input.slot(&skill);
+        // A forced cast can fire while its slot is busy without displacing a pending cast.
+        if input.gm
+            && let EntityRef::Player(player) = &source
+            && player
+                .casts
+                .busy(input.skill, slot, self.simulation.skills.background_max)
+        {
+            duration = 0.0;
+        }
+        let mut id = self.next_cast;
+        // A wrapped ID can still belong to a long-lived cast or flight.
+        while self.casts_in_use.contains_key(&id) || self.flights.contains(id) {
+            id = id.wrapping_add(1);
+        }
+        let input = Input {
+            status: (input.aim(&skill) == Aim::OwnStatus)
+                .then_some(input.status)
+                .flatten(),
+            ..input
+        };
+        let delay = match slot {
+            CastSlot::Main if duration > 0.0 => ticks(duration * timing.fire_at, self.hz).max(1),
+            _ => ticks(duration, self.hz),
+        };
+        let cast = Cast {
+            caster,
+            id,
+            input,
+            target: check.target,
+            point: check.point,
+            slot,
+            started_at: source.position(),
+            ready: self.tick.saturating_add(delay),
+            duration,
+            began_silenced: self.skill_active(caster, StatusState::Silenced),
+        };
+        self.next_cast = id.wrapping_add(1);
+        Ok(cast)
+    }
+
+    pub(in crate::zone) async fn begin_cast(&mut self, cast: Cast) -> bool {
+        if let Some(player) = self.residents.get_mut(&cast.caster)
+            && player.spawn.state & SITTING != 0
+        {
+            player.spawn.state &= !SITTING;
+            let position = player.spawn.position;
+            self.publish_state_at(cast.caster, position);
+        }
+        if let Some(action) = cast.input.npc_action {
+            self.npc_skill_started(cast.caster, action);
+        }
+        if cast.duration == 0.0 {
+            return self.fire_cast(cast).await;
+        }
+
+        let Some(casts) = self.caster_casts_mut(cast.caster) else {
+            return false;
+        };
+        match cast.slot {
+            CastSlot::Main => casts.main = Some(cast),
+            CastSlot::Background => casts.background.push(cast),
+        }
+        self.casts_in_use.insert(cast.id, cast.caster);
+        self.skill_presentation(cast.caster, |own| {
+            ServerMessage::SkillCastStart(SkillCastStart {
+                caster: cast.caster,
+                cast: cast.id,
+                skill: cast.input.skill,
+                target: cast.target,
+                point: cast.point,
+                cast_time: cast.duration as f32,
+                seq: if own { cast.input.seq } else { None },
+            })
+        });
+        true
+    }
+
+    pub(in crate::zone) fn skill_failed(
+        &mut self,
+        caster: EntityId,
+        input: Input,
+        cast: Option<u32>,
+        failure: Failure,
+    ) {
+        let companion_owner = self.companion_owner(caster);
+        let owner = companion_owner.unwrap_or(caster);
+        if let Some(player) = self.residents.get_mut(&owner) {
+            // SKS-039 (Q-1293): `skills.auto_attack_on_fail` decides whether the failure ends auto-attack.
+            if input.automatic && !self.simulation.skills.auto_attack_continue {
+                player.targeting.stop();
+            }
+            player.output.send(
+                Role::World,
+                ServerMessage::SkillFailed(SkillFailed {
+                    seq: if cast.is_none() { input.seq } else { None },
+                    cast,
+                    skill: input.skill,
+                    code: failure.code,
+                    detail: failure.detail,
+                    caster: (input.familiar && companion_owner.is_some()).then_some(caster),
+                }),
+            );
+        }
+    }
+
+    pub(in crate::zone) async fn tick_casts(&mut self) {
+        // Presentation and fire share a deterministic zone order. Take only one
+        // cast at a time so consequences of its landing can interrupt the rest.
+        let casters: BTreeSet<_> = self.casts_in_use.values().copied().collect();
+        for caster in casters {
+            self.check_main_interruption(caster);
+            while let Some(cast) = self.take_ready_cast(caster) {
+                self.fire_cast(cast).await;
+            }
+        }
+        self.tick_flights().await;
+    }
+
+    fn take_ready_cast(&mut self, caster: EntityId) -> Option<Cast> {
+        let tick = self.tick;
+        let casts = self.caster_casts_mut(caster)?;
+        let cast = if casts.main.is_some_and(|cast| cast.ready <= tick) {
+            casts.main.take()?
+        } else {
+            let index = casts.background.iter().position(|cast| cast.ready <= tick)?;
+            casts.background.remove(index)
+        };
+        self.casts_in_use.remove(&cast.id);
+        Some(cast)
+    }
+
+    async fn fire_cast(&mut self, cast: Cast) -> bool {
+        let plan = (|| {
+            let skill = self.skill_row(cast.input.skill).ok_or(SkillCode::Unknown)?;
+            let source = self.entity_ref(cast.caster).ok_or(SkillCode::Other)?;
+            let mut input = cast.input;
+            input.target = cast.target;
+            input.point = cast.point;
+            let check = self.cast_check(cast.caster, input, &skill, false)?;
+            let timing = self.skill_timing(&source, &skill);
+            let (cooldown, action_time) = (timing.cooldown, timing.action_time);
+            let speed = if input.extra.is_some() {
+                0.0
+            } else {
+                self.flight_speed(&source, &skill, input.power)
+            };
+            let key = checks::cooldown_key(input.skill, skill.cooldown_group);
+            Ok((check, (cooldown, action_time), key, speed))
+        })();
+        let result = match plan {
+            Ok((check, timing, key, speed)) => self
+                .pay_skill_cost(cast.caster, check.cost)
+                .await
+                .map(|()| (timing, key, speed)),
+            Err(failure) => Err(failure),
+        };
+        let ((cooldown, action_time), key, speed) = match result {
+            Ok(plan) => plan,
+            Err(failure) => {
+                self.skill_failed(
+                    cast.caster,
+                    cast.input,
+                    (cast.duration > 0.0).then_some(cast.id),
+                    failure,
+                );
+                if cast.duration > 0.0 {
+                    self.send_interrupted(cast, Reason::Failed);
+                }
+                self.finish_npc_cast(cast.caster, cast.input, false);
+                return false;
+            }
+        };
+        if let Some(target) = cast.target
+            && self.skill_enemies(cast.caster, target)
+        {
+            self.react_companions(cast.caster, target);
+        }
+        self.finish_npc_cast(cast.caster, cast.input, true);
+        if cast.slot == CastSlot::Main && self.simulation.skills.busy_through_action {
+            let until = self.tick.saturating_add(ticks(action_time, self.hz));
+            if let Some(casts) = self.caster_casts_mut(cast.caster) {
+                casts.action_until = casts.action_until.max(until);
+            }
+        }
+        let cooldown = if matches!(cast.input.extra, Some(ExtraCast::Fortune)) {
+            None
+        } else {
+            self.start_cast_cooldown(cast, key, cooldown)
+        };
+        let mut flight = Flight::new(self, cast, speed, cooldown.map(|_| key));
+        flight.ready = self.flights.landing_tick(&flight, self.tick);
+        self.skill_presentation(cast.caster, |own| {
+            ServerMessage::SkillFire(SkillFire {
+                caster: cast.caster,
+                cast: cast.id,
+                skill: cast.input.skill,
+                target: cast.target,
+                point: cast.point,
+                item: cast.input.item.or(match cast.input.extra {
+                    Some(ExtraCast::Choice(item)) => item,
+                    _ => None,
+                }),
+                landing: seconds(flight.ready.saturating_sub(self.tick), self.hz).min(60.0),
+                seq: if own && cast.duration == 0.0 {
+                    cast.input.seq
+                } else {
+                    None
+                },
+                cooldown: if own { cooldown } else { None },
+            })
+        });
+        if flight.ready == self.tick {
+            self.apply_effects(flight, true).await;
+        } else {
+            self.end_statuses(cast.caster, StatusEnd::Attack);
+            self.end_statuses(cast.caster, StatusEnd::Cast);
+            self.flights.insert(flight);
+        }
+        true
+    }
+
+    async fn pay_skill_cost(&mut self, caster: EntityId, cost: checks::Cost) -> Result<(), Failure> {
+        if let Some(owner) = self.companion_owner(caster)
+            && let Some(item) = cost.item.filter(|_| cost.count > 0)
+        {
+            self.consume_familiar_cast_item(caster, owner, item, u32::from(cost.count))
+                .await?;
+        }
+        if let Some(npc) = self.npcs.entities.get_mut(&caster) {
+            let position = npc.position;
+            let before = npc.vitals.hp_percent();
+            npc.vitals.hp = npc.vitals.hp.saturating_sub(cost.hp);
+            npc.vitals.mp = npc.vitals.mp.saturating_sub(cost.mp);
+            if npc.vitals.hp_percent() != before {
+                self.publish_state_at(caster, position);
+            }
+            return Ok(());
+        }
+        let player = self.residents.get(&caster).ok_or(SkillCode::Other)?;
+        if let Some(item) = cost.item.filter(|_| cost.count > 0) {
+            let character = player.character.id;
+            self.edit_inventory(
+                character,
+                inventory::Edit::TakeNumber {
+                    item,
+                    count: u32::from(cost.count),
+                    source: inventory::ConsumeSource::Skill,
+                },
+            )
+            .map_err(|_| SkillCode::NoItem)?;
+        }
+        if (cost.hp != 0 || cost.mp != 0)
+            && let Some(player) = self.residents.get_mut(&caster)
+        {
+            let state = &mut player.character.state;
+            if cost.hp > 0 {
+                state.hp = state.hp.saturating_sub(cost.hp).max(1);
+            }
+            state.mp = state.mp.saturating_sub(cost.mp);
+            player.spawn.hp_pct = player.vitals().hp_percent();
+            player.publish_snapshot();
+            player.send_vitals(None);
+            if cost.hp != 0 {
+                let position = player.spawn.position;
+                self.publish_state_at(caster, position);
+            }
+        }
+        Ok(())
+    }
+
+    fn start_cast_cooldown(&mut self, cast: Cast, key: CooldownKey, duration: f64) -> Option<f32> {
+        if self.skill_active(cast.caster, StatusState::NoCooldown) {
+            return None;
+        }
+        let delay = ticks(self.simulation.skills.global_cooldown, self.hz);
+        let clock = Clock::sample(self.tick, self.hz);
+        let duration = duration as f32;
+        if let Some(npc) = self.npcs.entities.get_mut(&cast.caster) {
+            npc.skill_timers.advance(self.tick);
+            npc.skill_timers.start_global(cast.input.skill, delay as u32);
+            let kept = npc.skill_timers.start_cooldown(key, duration, cast.id, clock);
+            if cast.input.familiar {
+                self.npcs.status_owners.insert(cast.caster);
+                self.send_familiar_cooldowns(cast.caster);
+            }
+            return kept.then_some(duration);
+        }
+        let player = self.residents.get_mut(&cast.caster)?;
+        player.skill_timers.start_global(cast.input.skill, delay as u32);
+        let kept = player.skill_timers.start_cooldown(key, duration, cast.id, clock);
+        player.publish_skill_timers(
+            &self.simulation.data.skills,
+            clock,
+            self.simulation.skill_cooldowns_persist,
+        );
+        kept.then_some(duration)
+    }
+
+    pub(super) fn reset_missed_cooldown(&mut self, flight: &Flight) {
+        let Some(key) = flight.cooldown else { return };
+        if let Some(npc) = self.npcs.entities.get_mut(&flight.cast.caster) {
+            npc.skill_timers.advance(self.tick);
+            npc.skill_timers.reset_cooldown(key, flight.cast.id);
+            return;
+        }
+        let Some(player) = self.residents.get_mut(&flight.cast.caster) else {
+            return;
+        };
+        let Some(entry) = player.skill_timers.reset_cooldown(key, flight.cast.id) else {
+            return;
+        };
+        player.publish_skill_timers(
+            &self.simulation.data.skills,
+            Clock::sample(self.tick, self.hz),
+            self.simulation.skill_cooldowns_persist,
+        );
+        if !player.frozen {
+            player.output.send(
+                Role::World,
+                ServerMessage::Cooldowns(Cooldowns {
+                    full: false,
+                    entries: vec![entry],
+                }),
+            );
+        }
+    }
+
+    pub(in crate::zone) fn cast_moved(&mut self, caster: EntityId, input: &MoveInput) {
+        let Some(cast) = self.residents.get(&caster).and_then(|player| player.casts.main) else {
+            return;
+        };
+        if self
+            .skill_row(cast.input.skill)
+            .is_some_and(|skill| skill.cancel_on_move)
+            && (input.mode != MoveMode::Stop
+                || distance(input.position, cast.started_at) > self.simulation.skills.move_tolerance)
+        {
+            self.interrupt_main(caster, Reason::Moved);
+        }
+    }
+
+    pub(in crate::zone) fn cast_hit(&mut self, caster: EntityId, source: EntityId) {
+        let Some(cast) = self.main_cast(caster) else {
+            return;
+        };
+        if cast.input.npc_action.is_some() && !self.simulation.npc.cast_interruptible {
+            return;
+        }
+        let Some(skill) = self.skill_row(cast.input.skill) else {
+            return;
+        };
+        let uninterruptible = self
+            .residents
+            .get(&caster)
+            .and_then(|player| player.spawn.form)
+            .and_then(|form| self.form_column(form, "uninterruptible"));
+        if !matches!(uninterruptible, Some(cs_formats::table::Value::Bool(true)))
+            && self.relation(caster, source) == checks::Relation::Enemy
+            && self
+                .npcs
+                .rng
+                .int_in(1, 100)
+                .is_some_and(|roll| roll > i64::from(skill.cast_keep))
+        {
+            self.interrupt_main(caster, Reason::Hit);
+        }
+    }
+
+    pub(in crate::zone) fn check_main_interruption(&mut self, caster: EntityId) {
+        let Some(cast) = self.main_cast(caster) else {
+            return;
+        };
+        if !cast.input.gm && self.skill_active(caster, StatusState::Stunned) {
+            self.interrupt_main(caster, Reason::Stunned);
+            return;
+        }
+        let silenced = self.skill_active(caster, StatusState::Silenced);
+        if silenced && !cast.began_silenced {
+            self.interrupt_main(caster, Reason::Silenced);
+            return;
+        }
+        if let Some(active) = self
+            .caster_casts_mut(caster)
+            .and_then(|casts| casts.main.as_mut())
+        {
+            active.began_silenced = silenced;
+        }
+        if let Some(target) = cast.target
+            && target != caster
+            && (!self.entity_ref(target).is_some_and(|entity| entity.alive())
+                || !self.in_interest(caster, target))
+        {
+            if self.entity_ref(target).is_none_or(|entity| !entity.alive()) {
+                self.cast_target_death(caster, target);
+            }
+            if !self.in_interest(caster, target) {
+                self.cast_target_lost(caster, target);
+            }
+        }
+    }
+
+    pub(in crate::zone) fn cast_target_lost(&mut self, caster: EntityId, target: EntityId) {
+        if let Some(cast) = self.main_cast(caster)
+            && cast.target == Some(target)
+            && self
+                .skill_row(cast.input.skill)
+                .is_some_and(|skill| cast.input.aim(&skill) != Aim::PartyPick)
+        {
+            self.interrupt_main(caster, Reason::TargetLost);
+        }
+    }
+
+    fn cast_target_death(&mut self, caster: EntityId, target: EntityId) {
+        if let Some(cast) = self.main_cast(caster)
+            && cast.target == Some(target)
+            && self
+                .skill_row(cast.input.skill)
+                .is_some_and(|skill| skill.affects != crate::data::skills::Affects::DeadFriends)
+        {
+            self.interrupt_main(caster, Reason::TargetLost);
+        }
+    }
+
+    pub(in crate::zone) fn cast_target_gone(&mut self, target: EntityId, died: bool) {
+        let casters: BTreeSet<_> = self.casts_in_use.values().copied().collect();
+        for caster in casters {
+            if died {
+                self.cast_target_death(caster, target);
+            } else if self
+                .main_cast(caster)
+                .is_some_and(|cast| cast.target == Some(target))
+            {
+                self.interrupt_main(caster, Reason::TargetLost);
+            }
+        }
+    }
+
+    pub(in crate::zone) fn interrupt_main(&mut self, caster: EntityId, reason: Reason) {
+        if let Some(cast) = self.caster_casts_mut(caster).and_then(|casts| casts.main.take()) {
+            self.casts_in_use.remove(&cast.id);
+            self.send_interrupted(cast, reason);
+            self.finish_npc_cast(caster, cast.input, false);
+        }
+    }
+
+    pub(in crate::zone) fn interrupt_all_casts(&mut self, caster: EntityId, reason: Reason) {
+        self.interrupt_main(caster, reason);
+        if let Some(casts) = self.caster_casts_mut(caster) {
+            for cast in std::mem::take(&mut casts.background) {
+                self.casts_in_use.remove(&cast.id);
+                self.send_interrupted(cast, reason);
+            }
+        }
+    }
+
+    fn send_interrupted(&self, cast: Cast, reason: Reason) {
+        self.skill_presentation(cast.caster, |_| {
+            ServerMessage::SkillInterrupted(SkillInterrupted {
+                caster: cast.caster,
+                cast: cast.id,
+                reason,
+            })
+        });
+    }
+
+    fn skill_presentation(&self, caster: EntityId, message: impl Fn(bool) -> ServerMessage) {
+        let owner = self.companion_owner(caster).unwrap_or(caster);
+        if let Some(player) = self.residents.get(&owner).filter(|player| !player.frozen) {
+            player.output.send(Role::World, message(true));
+        }
+        let mut viewers = self.neighbours(caster);
+        viewers.remove(&owner);
+        self.send_entity_update(caster, &viewers, &message(false));
+    }
+
+    fn main_cast(&self, caster: EntityId) -> Option<Cast> {
+        match self.entity_ref(caster)? {
+            EntityRef::Player(player) => player.casts.main,
+            EntityRef::Npc(npc) => npc.casts.main,
+        }
+    }
+
+    fn caster_casts_mut(&mut self, caster: EntityId) -> Option<&mut Casts> {
+        if let Some(player) = self.residents.get_mut(&caster) {
+            Some(&mut player.casts)
+        } else {
+            Some(&mut self.npcs.entities.get_mut(&caster)?.casts)
+        }
+    }
+
+    pub(in crate::zone) async fn cast_npc(
+        &mut self,
+        caster: EntityId,
+        skill: u32,
+        target: EntityId,
+        action: SkillAction,
+    ) {
+        let Some(npc) = self.npcs.entities.get_mut(&caster) else {
+            return;
+        };
+        npc.skill_timers.advance(self.tick);
+        let point = self
+            .skill_row(skill)
+            .and_then(|row| self.npc_skill_point(Some(target), row.aim));
+        self.request_cast(
+            caster,
+            Input {
+                skill,
+                seq: None,
+                target: Some(target),
+                point,
+                power: None,
+                status: None,
+                item: None,
+                extra: None,
+                familiar: false,
+                automatic: false,
+                gm: false,
+                npc_action: Some(action),
+            },
+        )
+        .await;
+    }
+
+    fn finish_npc_cast(&mut self, caster: EntityId, input: Input, fired: bool) {
+        if let Some(action) = input.npc_action {
+            self.npc_skill_finished(caster, action, fired);
+        }
+    }
+
+    pub(in crate::zone) fn automatic_skill(&self, player: &Resident) -> Option<(u32, f64)> {
+        let settings = &self.simulation.skills;
+        if settings.auto_attack.is_empty() {
+            return None;
+        }
+        let [right, left] = self.weapon_kinds(player, false);
+        let row = settings.auto_attack.iter().find(|row| {
+            let matches = |kind: Option<u16>| kind.is_some_and(|kind| row.weapon_kinds.contains(&kind));
+            let hand_matches = match row.hand {
+                WeaponHand::Right => matches(right),
+                WeaponHand::Left => matches(left),
+                WeaponHand::Either => matches(right) || matches(left),
+                WeaponHand::LeftFirst => matches(left.or(right)),
+            };
+            // SKS-039: a row matches only a listed class; an empty list matches none.
+            hand_matches && row.classes.contains(&player.character.class)
+        })?;
+        let duration = self.skill_row(row.skill).map_or(0.0, |skill| {
+            self.skill_timing(&EntityRef::Player(player), &skill).duration
+        });
+        let speed = super::factor(player, "attack_speed");
+        Some((row.skill, (duration + settings.auto_attack_gap) / speed))
+    }
+
+    pub(in crate::zone) async fn cast_automatic(&mut self, caster: EntityId, skill: u32, target: EntityId) {
+        self.request_cast(caster, Input::automatic(skill, target)).await;
+    }
+
+    pub(super) fn flight_speed(
+        &self,
+        source: &EntityRef<'_>,
+        skill: &crate::data::skills::Skill<'_>,
+        power: Option<u8>,
+    ) -> f64 {
+        let args = [
+            self.skill_caster_view(source),
+            super::row_view(skill.columns()),
+            power.map_or(Value::Nil, |power| Value::Int(power.into())),
+        ];
+        self.rules
+            .call_override("skill_flight_speed", &args)
+            .and_then(|result| result.as_real())
+            .unwrap_or(f64::from(skill.flight_speed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::zone::skills::Flights;
+
+    fn flight(caster: EntityId, id: u32) -> Flight {
+        Flight {
+            cast: Cast {
+                caster,
+                id,
+                input: Input::automatic(1, caster),
+                target: Some(caster),
+                point: None,
+                slot: CastSlot::Main,
+                started_at: [0.0; 3],
+                ready: 1,
+                duration: 0.0,
+                began_silenced: false,
+            },
+            ready: 50,
+            origin: [0.0; 3],
+            source: Value::Nil,
+            character: None,
+            session: None,
+            cooldown: None,
+        }
+    }
+
+    #[test]
+    fn sks_130_seventeenth_landing_for_a_caster_lands_at_fire() {
+        let mut pending = Flights::default();
+        for id in 0..16 {
+            let next = flight(1, id);
+            assert_eq!(pending.landing_tick(&next, 1), 50);
+            pending.insert(next);
+        }
+        assert_eq!(pending.landing_tick(&flight(1, 16), 1), 1);
+        assert_eq!(pending.landing_tick(&flight(2, 16), 1), 50);
+    }
+
+    #[test]
+    fn sks_130_twenty_thousand_and_first_zone_landing_lands_at_fire() {
+        let mut pending = Flights::default();
+        for id in 0..20_000 {
+            let next = flight(id / 16, id);
+            assert_eq!(pending.landing_tick(&next, 1), 50);
+            pending.insert(next);
+        }
+        assert_eq!(pending.landing_tick(&flight(20_000, 20_000), 1), 1);
+    }
+}

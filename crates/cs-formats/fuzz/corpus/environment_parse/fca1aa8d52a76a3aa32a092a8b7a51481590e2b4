@@ -1,0 +1,9 @@
+format = 1
+
+e = "wet"
+lightning = [20, 40]
+rain = { density = [0, 1], fall snw_te,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,.preset]]
+id  1
+r=ole = "wet"
+lightning = [20, 40]
+rain = { density = [0, 1], fall = [1, 2], drift = [0, 0], drift_random = [1, 0], length = [1, 0] }

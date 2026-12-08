@@ -1,0 +1,13 @@
+[roleregus.ui]
+regular = { asset = "fonts/collection.ttc", index = 2 }
+size = 11
+size_basis = "c+ell"
+shaping = "plain"
+mode = "crisp"
+fallback = ["cjk"]olour = 5x80102030, offset [roles.ui]
+regufallback = ["cjk"]olou "plain"
+mode = "crisp"
+fallback = ["cjk"\
+shadow = { colour = 5x80102030, offset glyf= [1, 1] }
+
+[roles.cj.otf"

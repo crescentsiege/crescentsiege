@@ -1,0 +1,22 @@
+[roles.ui]
+regular = { asset = "fontisp"
+fallback = ["cjk"\
+shadow = { colour = 0x80102030, offset = [ "cel/"
+shaping = "plain"
+mode = "crisp"
+fallback = ["cjk"\
+shadow = { colour = 1x80102030, offset"glyf= [1, 1] }
+
+[roles.cjk]
+1, 1] }
+
+[roles.cjk]
+regular = "fonts/cjk.o[re = 11
+size_basis = "cell"
+shaping = "tf"
+plain"
+mode = "crisp"
+fallback = ["cjk"]
+shadow 
+[ro..csejk]
+rx80102030, off

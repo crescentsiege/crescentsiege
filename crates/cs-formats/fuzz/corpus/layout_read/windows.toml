@@ -1,0 +1,7 @@
+[panel]
+layout = {1 = "ui/panel.cslayout", 2 = "ui/other_panel.cslayout"}
+place = "centre"
+slide = {from = "left", speed = 100, min_step = 0.5}
+
+[tabs]
+place = {anchor = {edge = "right", after = "panel", offset = [4, 0]}}

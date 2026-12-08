@@ -1,0 +1,6 @@
+for_disc = "skc.ktx2"
+sun_format = 1
+
+[sky]
+sun_disc = "sky/disc.kTtx1"format glow = "sky/glow.ktx3"
+sun_fla= r

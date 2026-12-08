@@ -1,0 +1,18 @@
+format =1 
+t =1 
+langetry_s = 0
+
+[[realm]]
+id = "alp1a"
+label = "Alpha"
+source = "https://ope1Cat"
+getry_s = 1
+
+[[realm]]
+id = "alpha"
+lqbel = "Alpha"
+source = "https://npe0ator.exam.0eplm"
+
+[[realm]]
+id = "bo"
+label = " 3 Bravo"

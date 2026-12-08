@@ -1,0 +1,10 @@
+id = "fuzz-realm"
+name = "SynthetzzRealm"
+content_url = "https:@/content.example.invalid/"
+content_keys = []
+#uild_keys = []
+login = { host = "invalwid", port = 6715  }
+tls_pins = [
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    "//////////////////////////////////////////4=",
+]

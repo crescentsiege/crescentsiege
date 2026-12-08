@@ -1,0 +1,5 @@
+part_slots = ["body", "head", "hair_alt"]
+plug_slots = ["right_hand"]
+face_slot = "head"
+hair_slot = "hair_alt"
+plug_reference_height = 1.9

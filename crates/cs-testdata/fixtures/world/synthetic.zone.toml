@@ -1,0 +1,63 @@
+terrain = "terrain/synthetic.csterrain"
+ray_top = 64.0
+
+[grid]
+no_camera = [[1, 0]]
+
+[[objects]]
+shape = "meshes/shape_banner.glb"
+position = [12.0, 0.5, 7.0]
+
+[[objects]]
+shape = "meshes/shape_banner.glb"
+position = [20.0, 0.5, 18.0]
+rotation = [0.0, 0.70710677, 0.0, 0.70710677]
+scale = [1.5, 1.0, 1.0]
+flags = { never_culled = true }
+event_id = 1
+
+[[walls]]
+points = [[1.0, 12.0], [1.0, 1.0], [30.0, 1.0]]
+facing = "right"
+arrival = true
+
+[[walls]]
+points = [[30.0, 1.0], [30.0, 12.0]]
+facing = "right"
+
+[[areas]]
+geometry = { shape = "rectangle", min = [2.0, 2.0], max = [6.0, 6.0] }
+code = 1
+
+[[areas]]
+geometry = { shape = "circle", center = [24.0, 24.0], radius = 3.0 }
+code = 2
+
+[[lights]]
+position = [12.0, 3.0, 7.0]
+diffuse = [1.0, 0.65, 0.3, 1.0]
+specular = [0.8, 0.5, 0.2, 1.0]
+range = 7.0
+attenuation = [1.0, 0.0, 0.05]
+
+[[lights]]
+position = [20.0, 3.0, 18.0]
+diffuse = [0.25, 0.6, 1.0, 1.0]
+range = 6.0
+attenuation = [1.0, 0.0, 0.1]
+
+[[flags]]
+position = [5.0, 2.0, 8.0]
+texture = "textures/seq_frame_0.ktx2"
+divisions = 8
+speed = 2.0
+amplitude = 0.1
+width = 1.2
+height = 0.8
+
+[[birds]]
+shape = "meshes/shape_banner.glb"
+pivot = [16.0, 8.0, 16.0]
+radius = 7.0
+radius_y = 0.5
+speed = 2.0

@@ -1,0 +1,16 @@
+[[row]]
+id = 1
+name = "zone.synthetic.name"
+label = "zone.synthetic.label"
+minimap_label = "zone.synthetic.minimap_label"
+zone = "zones/synthetic.cszone"
+environment = "environment/synthetic.csenv"
+server = "zones/synthetic.cszsrv"
+
+[[row]]
+id = 2
+name = "zone.synthetic_second.name"
+label = "zone.synthetic_second.label"
+zone = "zones/synthetic.cszone"
+environment = "environment/synthetic.csenv"
+server = "zones/synthetic-second.cszsrv"

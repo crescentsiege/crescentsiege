@@ -1,0 +1,34 @@
+[mch]
+notice_colour = 0xffffff00
+
+[mch.stall]
+notice_colour = 0xffffff00
+blocked_by = []
+silent_codes = []
+refusals = []
+price_digits = 19
+add_failures = []
+browse_failures = []
+refused_windows = []
+advert_interval = 0
+styles = [{ style = 0, offset = 0.8, board = "", board_gap = 20, board_cells = 4 }]
+board_range = 10
+board_when = "true"
+board_raise = 0.1
+view_radius = 2.0
+view_margin = 0.5
+view_height = 1.25
+plate = { show = false }
+browse_idle = 0
+
+[mch.mall]
+blocked_by = []
+confirm = ""
+box_codes = {}
+deliver_bag = true
+
+[mch.windows.stall_setup.ids]
+edit_title = "title_entry"
+
+[mch.cells.stall_setup]
+stall = ["offer_cell"]

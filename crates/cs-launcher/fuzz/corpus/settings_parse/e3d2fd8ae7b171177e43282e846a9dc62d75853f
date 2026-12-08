@@ -1,0 +1,8 @@
+format = 1
+nay =  5
+re_s = 1
+
+[[realm]]
+id = "alpha"
+el = "Alpha"
+source="															~											frr"

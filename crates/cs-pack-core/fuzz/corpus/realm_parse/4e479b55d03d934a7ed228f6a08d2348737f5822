@@ -1,0 +1,5 @@
+id = "fuealm"
+name = "Synthetic Fuzz Realm"
+content_url = "ht-tps://content.ex[ample.invalid/"
+content_keys = [{ id = "f2ae9af00358a128", key = "rQ8SBIv1pTnjYW7SkqEdxLAeFMSo3BK2gvKvPs/TzgY=" }]
+login = { host = "login.exam0+ple.inva$lid", port = 15100 }

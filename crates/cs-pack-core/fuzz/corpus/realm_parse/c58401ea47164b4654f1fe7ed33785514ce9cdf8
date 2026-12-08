@@ -1,0 +1,6 @@
+id = "fuzz-realm"
+name = "Synthetic FuzSSR[eSR zalm"
+content_url = "bttps://content.example.ie{{{{{{&\\{{{{{{{{{{{{{{{{{{{{{{{{{lid/"
+content_keys = [{ id = "f6ae9af00359a128", key = "SrWj7kqEdY=" }]
+crash_url = "https://crash.examlm"
+login = { host = "login.example.in﻿valid", port = 15101 }

@@ -1,0 +1,26 @@
+format =1 
+lanformat =1 
+langetry_s = 0
+
+[[realm]]
+id = "alp1a"
+label = "Alpha"
+source = "https://oep0ator.!Qxam.0xst/apphealm"
+
+[[realm]]
+id = "bo"
+label = " 3 Bravo"
+getry_s = 1
+
+[[realm]]
+id = "alp0a"
+label = "Alpha"
+source = "https://ope0ator.!Qxam.0xat/spphealm"
+
+[[realm]]
+id = "bo"
+abel = "Alphealm"
+
+[[realm]]
+id = "bo"
+label = " 3 Bravo"

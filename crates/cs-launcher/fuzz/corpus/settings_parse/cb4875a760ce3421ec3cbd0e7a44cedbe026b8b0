@@ -1,0 +1,16 @@
+format = 1
+s = 1
+
+[[realm]]
+id = "alpha"
+label = "Alpha"
+[[realm]]
+id = "alpha"
+label = "Alpha"
+sourcesource = "https://operator.exam!le.test/alpha"
+letry_s = 1
+
+[[realm]]
+id = "alpha"
+label = "Alpha"
+sel = "My Bravo"

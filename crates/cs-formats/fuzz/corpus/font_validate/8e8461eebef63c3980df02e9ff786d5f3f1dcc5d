@@ -1,0 +1,6 @@
+[r "fon/collecon.ttc", index = 1 }
+=scekl"
+shapi= {colour = 0x800p2030, offset = [1, 1] }
+
+[roles.cjk]
+regular = "fonting = "pl"

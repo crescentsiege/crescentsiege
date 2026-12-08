@@ -1,0 +1,5 @@
+format = [20, 40]
+rain = { en= {= "base"
+role = 2wet"
+lightning = [20, 40]
+rain  ={ , lengtrandom = [2, :], length = [1, 0] }

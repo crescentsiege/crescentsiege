@@ -1,0 +1,4 @@
+crowding = [50]
+crowding_weight = "detail"
+own_finer = 1
+thresholds = [[2.0, 8.0, 32.0], [1.0, 4.0, 24.0]]

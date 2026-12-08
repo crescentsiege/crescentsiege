@@ -1,0 +1,10 @@
+id = "fuzz-realm"
+namtent_keys = []
+buitent_keys = []
+build_url = "http:sD//build.example.invalid/"
+build_ekys = []
+login = { host = "log0000000000000000006148914691236517204valid", port = 15100 }
+tls_pins = [
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAlo=",
+    "/////////////////////////8=",
+]

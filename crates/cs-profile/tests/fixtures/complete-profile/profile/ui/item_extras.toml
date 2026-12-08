@@ -1,0 +1,88 @@
+[ixc.form]
+empty_groups = false
+group_text = "ixc.form.group"
+group_colour = 0xffffffff
+group_colour_low = 0xff808080
+row_colour = 0xffffffff
+focus_colour = 0xffffff00
+focus_margin = 2
+in_form_text = "ixc.form.in_form"
+level_text = "ixc.form.too_low"
+confirm = "ixc.form.confirm_text"
+
+[ixc.preview]
+tab_layout = ""
+tabs = [{ tab = 0, kind = "item", sub_tabs = [{ sub_tab = 0, label = "ixc.preview.all" }] }]
+tab_marker = ""
+subtab_label_controls = []
+page_format = "ixc.preview.page"
+start_angle = 0
+turn_speed = 90
+height = 2
+light = { position = [0.0, 2.0, 10.0], colour = 0xffffffff, attenuation = 1.0, range = 100.0 }
+store_action = ""
+
+[ixc.showcase]
+name_controls = ["str_text"]
+fade_in = 0.5
+hold = 3
+fade_out = 0.5
+
+[ixc.seal]
+intro = "ixc.seal.intro_text"
+money_format = "ixc.seal.money"
+refused_states = []
+confirm_seal = "ixc.seal.confirm_seal_text"
+confirm_unseal = "ixc.seal.confirm_unseal_text"
+slot_format = "ixc.seal.slot"
+slot_empty = "ixc.seal.empty"
+code_max = 32
+code_cancellable = true
+code_missing = "ixc.seal.text.code_missing"
+no_slot = "ixc.seal.text.no_slot"
+sealed = "ixc.seal.text.sealed"
+released = "ixc.seal.text.released"
+seal_failed = "ixc.seal.text.seal_failed"
+release_failed = "ixc.seal.text.release_failed"
+info_failed = "ixc.seal.text.info_failed"
+ok_colour = 0xffffffff
+error_colour = 0xffff0000
+sound = ""
+progress_format = "{:.0}"
+info_interval = 1
+
+[ixc.seal.tooltip]
+rows = [{ text = "{sealed_name}" }, { text = "{sealed_level}" }]
+replace = false
+
+[ixc.seal.info]
+strings = []
+page_labels = []
+
+[ixc.fortune]
+greeting = "ixc.fortune.greeting_text"
+rate = 1
+pick_offset = 20
+light = { base = 0.05, amplitude = 0.05, speed = 0.2 }
+loops = []
+cycle = 0
+final = ""
+final_hold = 0.4
+escape = true
+
+[ixc.fortune.fade_strings]
+pick = []
+card = []
+result = []
+
+[ixc.windows.preview.ids]
+area_model = "model_view"
+
+[ixc.cells.preview]
+entries = ["preview_entry"]
+
+[ixc.cells.char_seal_items]
+copy = []
+
+[ixc.cells.char_seal_info]
+places = []

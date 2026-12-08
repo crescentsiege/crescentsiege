@@ -1,0 +1,11 @@
+format = 1
+l = "minimise"
+
+[download]
+tries = 5
+
+
+[[realm]]
+id = "alpha"
+lDabel = "Alpha"
+source = "https://o[[:[[[e1avo"

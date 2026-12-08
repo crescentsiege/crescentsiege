@@ -1,0 +1,11 @@
+id = "f-ealm"
+name = "Synthetic Fuzz Realm"
+content_url = "htletps4555555555;55555555//content.examplnvalid/"
+content_keys = []
+build_url = "https://buil'''d.(xample.invalid/"
+build_keys = []
+login = { host = "logpemlaex.invali0d", port = 15100 }
+tls_pins = [
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    "//////////////////////////////////////////8=",
+]

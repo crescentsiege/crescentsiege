@@ -1,0 +1,26 @@
+format = 1
+
+[sky]
+ky/clouds-b.ktx2"]
+
+[[change]]
+at b.ktx2"]
+
+[wmather]
+snowe"
+
+[[weather.preset]]
+id = 2
+= "base"
+role = "wet"
+lightning = [2= { densitength 2
+= "base"
+role = "wet"
+lightning = [20, 40]
+rain "
+duration = = "ba= "sky/snow.ktx2"
+petal_textures = ["sky/petal.ktx2"]'weather]
+snow_textwr
+sun_disc  = "#967012FFes = ["sky/petal.ktx2"]'we_textur
+sun_disc  = "#967012DF"
+sizeun_gl [1, 0] }

@@ -1,0 +1,15 @@
+unique = [["war", "index"]]
+column = [
+    { name = "id", type = "u32", key = true },
+    { name = "war", type = "u16" },
+    { name = "index", type = "u8" },
+    { name = "kind", type = "enum", values = ["keeper", "monument", "flag", "lever", "gate"] },
+    { name = "nation", type = "u8", default = 0 },
+    { name = "points", type = "u16", default = 0 },
+    { name = "name", type = "text", nullable = true },
+    { name = "zone", type = "ref", table = "zones" },
+    { name = "link", type = "u32", default = 0 },
+    { name = "on_destroy", type = "enum", values = ["count", "capture", "open_crossing", "none"], default = "count" },
+    { name = "notice", type = "text", nullable = true },
+    { name = "area", type = "array<f32, 4>", nullable = true },
+ ]

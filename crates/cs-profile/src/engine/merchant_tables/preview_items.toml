@@ -1,0 +1,15 @@
+# IXC-022.
+column = [
+    { name = "id", type = "u32", key = true },
+    { name = "tab", type = "u8" },
+    { name = "sub_tab", type = "u8" },
+    { name = "item", type = "ref", table = "items", nullable = true },
+    { name = "with", type = "list<ref>", table = "items", max_items = 8, default = [] },
+    { name = "form", type = "ref", table = "forms", nullable = true },
+    { name = "icon", type = "ref", table = "items", nullable = true },
+    { name = "name", type = "text" },
+    { name = "text", type = "text", nullable = true },
+    { name = "races", type = "list<u16>", max_items = 32, default = [] },
+    { name = "nations", type = "list<u8>", max_items = 8, default = [] },
+    { name = "order", type = "u16" },
+]

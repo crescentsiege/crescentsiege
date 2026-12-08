@@ -1,0 +1,33 @@
+format = 3
+
+[sky]
+sun_disc = "skynge]]
+at = 0
+k""" = "moon_phase"
+duration = 0
+
+[weather]
+snow_texture = "sky/snow.ktx2"
+petal_textures = ["sky/petal.ktx2"]
+
+[[weather.clouds]]
+above = -0
+textures = [1, 0]
+
+[[weather.preset]]
+id = 1
+role = { dens0, 0], drift_random = [, 0], le2"]
+
+[[weather.clouds]]
+above = -0
+textures = 0], drift_random = [1, 0], le2"]
+
+[[weather.clouds]]
+above = -0
+textures = [1, 0]
+
+[[weather.preset]]
+id = 1
+role = "baseformakformaky/fo="
+
+[=rmat =  { de

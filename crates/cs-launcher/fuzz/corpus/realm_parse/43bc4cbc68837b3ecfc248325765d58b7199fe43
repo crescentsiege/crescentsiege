@@ -1,0 +1,9 @@
+id = "futps:/nvalid/"
+content_keys = []
+build_url = "\\$\"https://build.fxample.invalid/"
+build_keys = []
+login = { host = "login.exaaLeid",nt_rt = 10997 }
+tls_pins = [
+   "A AAAAAAEAAAAAAAAAAAAAAAAA4",
+    "//////////////",
+]

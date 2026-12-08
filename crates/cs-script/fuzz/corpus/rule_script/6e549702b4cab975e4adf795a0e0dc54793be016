@@ -1,0 +1,1 @@
+rreturn {  r_view = function(rng, p) end, rtrtialac_blesolou_multi = function() return { p = 1, q = 0.5 } end }

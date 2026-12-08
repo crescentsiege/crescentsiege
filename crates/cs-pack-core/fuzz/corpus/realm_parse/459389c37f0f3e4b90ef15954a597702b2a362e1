@@ -1,0 +1,5 @@
+id = "fuzz-realm"
+name = "Syn Realm"
+content_url = "h2ttps://{o2tpleҜnvalid/"
+content_keys = [{ id = "f1ae9af00359a128", key = "rQ8SBIv1" }]
+login = { host = "login.W70000000000000709551615SkqEdxLAeFlid", port = 15100 }

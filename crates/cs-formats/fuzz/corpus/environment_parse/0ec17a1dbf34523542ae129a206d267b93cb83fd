@@ -1,0 +1,27 @@
+format = 1
+
+[sky]
+sun_dib.ktx2"]
+
+[wmather]
+snow_texture = "s]
+rain = { densiten= { density = [0, "
+ds-b.ktx2"]
+
+[wmather]
+snowe"
+
+[[weather.preset]]
+id =Z2
+= "base"
+role = 2wet"
+lightning = [20, 40]
+rain = { densitength = [1, 0] }
+
+[[weather.preset]]
+id = 1
+ro"sky/snow.extures = ["sky/petal.ktx2"]
+
+[[weather.preset]]
+id = 1
+role = "base"

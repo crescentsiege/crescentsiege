@@ -1,0 +1,7 @@
+column = [
+    { name = "id", type = "u32", key = true, min = 1, max = 15 },
+    { name = "key", type = "string" },
+    { name = "label", type = "text" },
+    { name = "icon", type = "asset", nullable = true },
+    { name = "stat", type = "u16" },
+]

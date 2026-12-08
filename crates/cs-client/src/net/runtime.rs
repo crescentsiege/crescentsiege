@@ -1,0 +1,406 @@
+//! Socket ownership, transport state and backpressure on the runtime thread (ENG-090, ENG-091, ENG-095).
+
+use std::{
+    io,
+    net::Ipv6Addr,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use cs_net::{
+    ClientConnection, ClientTls, ConnectError, ConnectionConfig, ConnectionHandle, Event, Inbound,
+    LimitsPhase, PreDecodeDecision, SendOutcome, TrySendError, connect_with_config,
+};
+use cs_proto::{
+    ClientMessage, DisconnectReason, Ping, Pong, ProtocolVersion, Role, ServerMessage, SessionState,
+    StateCheck, check_client_state, state_after_server_message,
+};
+use tokio::{
+    net::lookup_host,
+    sync::{mpsc, oneshot},
+    task::JoinSet,
+    time::{sleep, sleep_until, timeout},
+};
+
+use crate::front::{
+    messages::SessionRole,
+    session::{SessionError, SessionEvent},
+};
+
+use super::{
+    NetConfig, Shared, mapping,
+    queues::{self, Forward, PING_FRAME_BYTES, PingSchedule, rtt_period},
+};
+
+/// How long cs-net lets the application leave a decoded message undelivered, or its outbound queue full, before
+/// it closes. The client's own queues decide instead: a full receive queue pauses reading until space frees
+/// (ENG-091) and a full outbound queue closes after `engine.send_stall_s` (ENG-095), so cs-net's limits are set
+/// far beyond any session.
+const TRANSPORT_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Decoded messages cs-net buffers ahead of the receive queue. Small, so that the receive queue's bounds hold
+/// nearly all of what the network thread has read.
+const TRANSPORT_INBOUND: usize = 8;
+
+/// How often the network thread looks at an outbound queue that is not empty or is full.
+const SEND_POLL: Duration = Duration::from_millis(10);
+
+pub(super) struct Connect {
+    pub role: SessionRole,
+    pub host: String,
+    pub port: u16,
+    pub shared: Arc<Shared>,
+    pub config: NetConfig,
+    pub cancelled: oneshot::Receiver<()>,
+}
+
+/// The transport settings of client connections: NET-030 liveness, with cs-net's application limits left to the
+/// client's queues.
+fn transport_config() -> ConnectionConfig {
+    ConnectionConfig {
+        application_stall_timeout: TRANSPORT_WAIT,
+        queue_full_timeout: TRANSPORT_WAIT,
+        inbound_capacity: TRANSPORT_INBOUND,
+        ..ConnectionConfig::default()
+    }
+}
+
+/// Closes the receive queue when the network thread has finished with the connection, however it ends.
+struct Finished(Arc<Shared>);
+
+impl Drop for Finished {
+    fn drop(&mut self) {
+        self.0.recv().close();
+    }
+}
+
+pub(super) async fn run(
+    mut connections: mpsc::Receiver<Connect>,
+    tls: ClientTls,
+    wrong_state_requests: Arc<AtomicU64>,
+) {
+    let mut sessions = JoinSet::new();
+    loop {
+        tokio::select! {
+            request = connections.recv() => {
+                let Some(request) = request else { break };
+                sessions.spawn(connect(request, tls.clone(), Arc::clone(&wrong_state_requests)));
+            }
+            result = sessions.join_next(), if !sessions.is_empty() => {
+                if let Some(Err(error)) = result {
+                    tracing::error!(%error, "client network task failed");
+                }
+            }
+        }
+    }
+    while sessions.join_next().await.is_some() {}
+}
+
+async fn dial(host: &str, port: u16, tls: ClientTls) -> Result<ClientConnection, ConnectError> {
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .filter(|host| host.parse::<Ipv6Addr>().is_ok())
+        .unwrap_or(host);
+    let config = transport_config();
+    let addresses = timeout(config.handshake_timeout, lookup_host((host, port)))
+        .await
+        .map_err(|_| ConnectError::HandshakeTimeout)??;
+    let mut last = ConnectError::Io(io::Error::from(io::ErrorKind::AddrNotAvailable));
+    for addr in addresses {
+        match connect_with_config(addr, host, tls.clone(), config.clone()).await {
+            Ok(connection) => return Ok(connection),
+            Err(
+                error @ (ConnectError::Io(_)
+                | ConnectError::HandshakeTimeout
+                | ConnectError::LoopbackRequired),
+            ) => {
+                last = error;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last)
+}
+
+fn connection_error(error: &ConnectError) -> SessionError {
+    match error {
+        ConnectError::InvalidServerName
+        | ConnectError::TrustStore
+        | ConnectError::TlsConfig(_)
+        | ConnectError::Tls(_) => SessionError::tls(),
+        ConnectError::Io(error) => SessionError::socket(error.raw_os_error().unwrap_or_default()),
+        _ => SessionError::socket(0),
+    }
+}
+
+async fn connect(request: Connect, tls: ClientTls, wrong_state_requests: Arc<AtomicU64>) {
+    let Connect {
+        role,
+        host,
+        port,
+        shared,
+        config,
+        mut cancelled,
+    } = request;
+    let _finished = Finished(Arc::clone(&shared));
+    let connection = tokio::select! {
+        biased;
+        _ = &mut cancelled => return,
+        result = dial(&host, port, tls) => result,
+    };
+    match connection {
+        Ok(connection) => {
+            // The transport answers and consumes Pongs itself; the hook sees each one arrive (ENG-090).
+            let pong = ServerMessage::Pong(Pong { value: 0 }).id();
+            let probe = Arc::clone(&shared);
+            let (handle, mut incoming) = connection.split_with(Box::new(move |id, _| {
+                if id == pong {
+                    probe.rtt().pong(Instant::now());
+                }
+                PreDecodeDecision::Accept
+            }));
+            let mut state = State::new(role.into(), &wrong_state_requests);
+            tokio::select! {
+                biased;
+                _ = &mut cancelled => {}
+                () = session(role, &handle, &mut incoming, &shared, &config, &mut state) => {}
+            }
+            // Requests queued before the close still go out ahead of it, as far as the transport takes them.
+            shared.send().forward(|request| state.send(&handle, request));
+            handle.close_after_flush(DisconnectReason::Other);
+            // Receiving the terminal event means cs-net finished writing and shut down the stream.
+            while let Some(Event::Message(_)) = incoming.recv().await {}
+        }
+        Err(error) => {
+            tracing::debug!(?role, %error, "client connection failed");
+            let failed = SessionEvent::ConnectionFailed {
+                role,
+                error: connection_error(&error),
+            };
+            // The queue is empty, so the event fits.
+            let _ = shared.recv().push(failed, 0, Instant::now());
+        }
+    }
+}
+
+/// Queue `event` for the frame thread, or give it back while the receive queue is full (ENG-091).
+fn offer(shared: &Shared, event: SessionEvent, bytes: usize) -> Option<(SessionEvent, usize)> {
+    shared
+        .recv()
+        .push(event, bytes, Instant::now())
+        .err()
+        .map(|event| (event, bytes))
+}
+
+/// Queue `event` for the frame thread, waiting for space.
+async fn deliver(shared: &Shared, event: SessionEvent, bytes: usize) {
+    let mut held = offer(shared, event, bytes);
+    while let Some((event, bytes)) = held {
+        shared.recv_space.notified().await;
+        held = offer(shared, event, bytes);
+    }
+}
+
+/// The frame bytes of a decoded server message (ENG-091), measured by encoding it again.
+fn message_bytes(message: &ServerMessage, minor: u16, scratch: &mut Vec<u8>) -> usize {
+    scratch.clear();
+    let _ = message.encode_into(scratch, minor);
+    queues::frame_bytes(scratch.len())
+}
+
+async fn session(
+    role: SessionRole,
+    handle: &ConnectionHandle<ClientMessage>,
+    incoming: &mut Inbound<ServerMessage>,
+    shared: &Shared,
+    config: &NetConfig,
+    state: &mut State<'_>,
+) {
+    deliver(shared, SessionEvent::Connected(role), 0).await;
+    #[cfg(test)]
+    super::tests::panic_if_asked(shared);
+    let mut scratch = Vec::new();
+    let mut ping = PingSchedule::new(
+        rtt_period(config.rtt_interval, transport_config().ping_after),
+        Instant::now(),
+    );
+    // A message the receive queue had no room for. While one is held the socket is not read (ENG-091).
+    let mut held: Option<(SessionEvent, usize)> = None;
+    let mut stalled = false;
+    loop {
+        // Hand the frame thread's requests to the transport, and close if the queue stayed full (ENG-095).
+        let busy = {
+            let mut send = shared.send();
+            send.written(handle.stats().outbound_queued);
+            send.forward(|request| state.send(handle, request));
+            if !stalled && send.stalled(Instant::now(), config.send_stall) {
+                stalled = true;
+                tracing::warn!(
+                    ?role,
+                    stall_s = config.send_stall.as_secs_f32(),
+                    "outbound queue stayed full"
+                );
+                handle.close(DisconnectReason::Timeout);
+            }
+            send.is_busy()
+        };
+        shared.minor.store(handle.protocol_minor(), Ordering::Release);
+        tokio::select! {
+            received = incoming.recv_with_close_info(), if held.is_none() => {
+                match received {
+                    Some(Event::Message(message)) => {
+                        let bytes = message_bytes(&message, handle.protocol_minor(), &mut scratch);
+                        match state.receive(role, handle, message) {
+                            Ok(Some(event)) => held = offer(shared, event, bytes),
+                            Ok(None) => {}
+                            Err(reason) => {
+                                handle.close(reason);
+                            }
+                        }
+                    }
+                    Some(Event::Closed { reason: closed }) => {
+                        let reason = closed.reason;
+                        let disconnect = closed.peer_disconnect.or_else(|| {
+                            (reason != DisconnectReason::Other)
+                                .then_some(cs_proto::Disconnect { reason, detail: None })
+                        });
+                        if let Some(disconnect) = disconnect {
+                            deliver(shared, mapping::disconnect(role, disconnect), 0).await;
+                        }
+                        break;
+                    }
+                    None => break,
+                }
+            }
+            () = shared.recv_space.notified(), if held.is_some() => {
+                if let Some((event, bytes)) = held.take() {
+                    held = offer(shared, event, bytes);
+                }
+            }
+            () = shared.send_ready.notified() => {}
+            () = sleep_until(ping.next_due().into()) => {
+                let now = Instant::now();
+                match handle.try_send(ClientMessage::Ping(Ping { value: ping.value() })) {
+                    Ok(SendOutcome::Queued) => {
+                        shared.rtt().sent(now);
+                        shared.send().handed_own(PING_FRAME_BYTES);
+                        ping.sent(now);
+                    }
+                    Ok(SendOutcome::Dropped) | Err(_) => ping.refused(now),
+                }
+            }
+            () = sleep(SEND_POLL), if busy => {}
+        }
+    }
+}
+
+struct State<'a> {
+    role: Role,
+    phase: SessionState,
+    advertised: Option<ProtocolVersion>,
+    wrong_state_requests: &'a AtomicU64,
+}
+
+impl<'a> State<'a> {
+    fn new(role: Role, wrong_state_requests: &'a AtomicU64) -> Self {
+        Self {
+            role,
+            phase: SessionState::Hello,
+            advertised: None,
+            wrong_state_requests,
+        }
+    }
+
+    fn send(
+        &mut self,
+        handle: &ConnectionHandle<ClientMessage>,
+        message: ClientMessage,
+    ) -> Forward<ClientMessage> {
+        // Both stale in-world inputs and other UI races have the same disposition here.
+        if !matches!(
+            check_client_state(message.id(), self.phase, false),
+            StateCheck::Accept
+        ) {
+            self.wrong_state_requests.fetch_add(1, Ordering::Relaxed);
+            return Forward::Discarded;
+        }
+        let advertised = if let ClientMessage::Hello(hello) = &message {
+            if hello.role != self.role || self.advertised.is_some() {
+                self.wrong_state_requests.fetch_add(1, Ordering::Relaxed);
+                return Forward::Discarded;
+            }
+            Some(hello.protocol)
+        } else {
+            None
+        };
+        match handle.try_send(message) {
+            Ok(outcome) => {
+                if advertised.is_some() {
+                    self.advertised = advertised;
+                }
+                match outcome {
+                    SendOutcome::Queued => Forward::Queued,
+                    SendOutcome::Dropped => Forward::Discarded,
+                }
+            }
+            Err(TrySendError::Full(message)) => Forward::Full(*message),
+            Err(TrySendError::Closed(_)) => Forward::Discarded,
+        }
+    }
+
+    fn receive(
+        &mut self,
+        role: SessionRole,
+        handle: &ConnectionHandle<ClientMessage>,
+        message: ServerMessage,
+    ) -> Result<Option<SessionEvent>, DisconnectReason> {
+        let previous = self.phase;
+        if let Some(next) = state_after_server_message(message.id(), self.role) {
+            self.phase = next;
+        }
+        if !self.valid_message(&message, previous) {
+            tracing::debug!(message_id = message.id(), state = ?self.phase, "server message in wrong state");
+            return Err(DisconnectReason::ProtocolError);
+        }
+        match &message {
+            ServerMessage::HelloOk(hello) => {
+                let local = self.advertised.ok_or(DisconnectReason::ProtocolError)?;
+                let version = local
+                    .negotiate(hello.protocol)
+                    .map_err(|_| DisconnectReason::Version)?;
+                handle.set_protocol_version(version);
+            }
+            ServerMessage::LoginOk(_) | ServerMessage::CharacterList(_) => {
+                handle.set_limits_phase(LimitsPhase::AfterLogin);
+            }
+            _ => {}
+        }
+        mapping::received(role, message).map_err(|field| {
+            tracing::debug!(field, "server message has an invalid field");
+            DisconnectReason::ProtocolError
+        })
+    }
+
+    fn valid_message(&self, message: &ServerMessage, previous: SessionState) -> bool {
+        use SessionState::*;
+        if !cs_proto::server_message_info(message.id()).is_some_and(|info| info.states.contains(&self.phase))
+        {
+            return false;
+        }
+        match message {
+            ServerMessage::HelloOk(_) => previous == Hello,
+            ServerMessage::LoginOk(_) => previous == Login,
+            ServerMessage::CharacterList(_) => {
+                matches!(previous, Ticket | CharacterSelect | InWorld)
+            }
+            ServerMessage::EnterWorld(_) => previous == CharacterSelect,
+            ServerMessage::ZoneEntered(_) => matches!(previous, Entering | ZoneLoading),
+            ServerMessage::ZoneChange(_) => previous == InWorld,
+            _ => true,
+        }
+    }
+}

@@ -1,0 +1,10 @@
+format = 1
+cora = { version = 2 }
+
+[download]
+tries = 4.0
+r = "other"
+
+[[reale]]
+id = "bad/realm"
+la.el = "Iid"

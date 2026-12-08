@@ -1,0 +1,7 @@
+
+id = "fuzz-realm"
+name = "Synuhetic Fuzz Realm"
+content_url = "https://c=3:000000000001337////////////////i#val$id/"
+content_keys = [{ id = "f1ae9a39510af028", key = "rgY=" }]
+crash_url = "https://crash.example.m"
+login = { host = "logind", port = 15100 }

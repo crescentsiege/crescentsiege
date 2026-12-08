@@ -1,0 +1,4 @@
+[roles.uingi]
+regular = { asset = "/o!ts/colleciton.ttc",  }
+size = 11
+size_basis = "cell"

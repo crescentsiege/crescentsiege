@@ -1,0 +1,3 @@
+[familiars]
+slot = 1
+loot_supply = "count > 0"

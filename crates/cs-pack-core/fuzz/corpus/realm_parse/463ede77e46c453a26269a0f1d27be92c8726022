@@ -1,0 +1,3 @@
+id = "fuzz-realm"
+name = "Sic Fuzz Realmrealm"
+login = { host = "login.example.invalid", port =+15100 }

@@ -1,0 +1,9 @@
+key = ["from", "to"]
+column = [
+    { name = "from", type = "u32", min = 0, max = 65535 },
+    { name = "to", type = "u32", min = 0, max = 65535 },
+    { name = "level", type = "u16", default = 0 },
+    { name = "money", type = "u64", default = 0 },
+    { name = "offered", type = "bool", default = true },
+    { name = "pages_reset", type = "bool", default = false },
+]

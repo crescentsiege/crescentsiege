@@ -1,0 +1,11 @@
+id = "fuzz-realm"
+name = "Synthetic Fuzz Realm"
+content_url = "https://content.exImplbuild_keye.zgYinva0O-."
+content_keys = []
+build_url = "http:s//build.exalid/"
+build_keys = []
+login = { host = "login00000000000012297829382473034407valid", port = 15100 }
+tls_pins = [
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    "//////////////////////////////////////////8=",
+]

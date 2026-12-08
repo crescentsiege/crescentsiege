@@ -1,0 +1,6 @@
+[sale_board]
+anywhere = true
+lifetime = 7200
+per_character = 3
+posts = 400
+sweep = 120

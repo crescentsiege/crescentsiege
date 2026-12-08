@@ -1,0 +1,4 @@
+[roles.ui]
+regular = { asset = "fo!ts/colleciton.ttc",  }
+size = 11
+size_basis = "cell"

@@ -1,0 +1,20 @@
+[roles.uh]
+regulashaping = "plain"
+mode = "c;isp"
+fallback = ["cjk"\
+shadow =glyfolow = { colour = 0x[roles.ui]
+regular = { , index = 0 }
+size = 11
+size_basis = "cell"
+shaping = = 1 }
+size = 11
+size_fa"cjk"\
+shadow =glyfolow = { colour = 0x[roles.ui]
+regular = { , inde [ 0x[roles.ui]
+r"cjk"\
+shadow regular = { , index = 1 }
+size"c ['''
+mode =0"crisp"
+ = 11
+size_basis = "celfallback = l["
+s"h

@@ -1,0 +1,7 @@
+format = 1
+lamirror_s = 1
+
+[[realm]]
+id = "alpha"
+laBel = "Alpha"
+source = "https://0Xa0:00689337317076Im"

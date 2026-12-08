@@ -1,0 +1,13 @@
+format = 1
+languagg = "ko"
+bandwidth_kib = -1
+connections = 50
+on_play = 3
+extra = { version = 2 }
+
+[dwnload]
+tr = "other"
+
+[[realm]]
+id = "bad/realm"
+lal = "I{ verd"

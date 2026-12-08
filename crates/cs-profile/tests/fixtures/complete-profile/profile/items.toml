@@ -1,0 +1,62 @@
+variant_divisor = 1000
+missing_variant = "base"
+durability_notify_step = 5
+durability_look_bands = [25, 50]
+log_days = 30
+emissive = [
+    { when = "category = weapon", mode = "pulse", brighten = true },
+    { when = "grade >= 1", mode = "steady" },
+]
+emissive_timing = { rise = 1.5, hold = 3, fall = 5, cycle = 6 }
+
+[inventory]
+capacity = 100
+money_max = 500
+merge_on_move = false
+duplicate_state = 1
+
+[characters]
+start_equipment = "none"
+
+[ground]
+look = 2
+model = "meshes/bundle.glb"
+model_scale = 1.25
+model_offset = 0.5
+bundle_max = 4
+lifetime = 120
+with_corpse = true
+owner_time = 30
+party_sees = false
+open_range = 4
+party_mode = "round_robin"
+party_range = 25
+party_range_from = "taker"
+player_drop = true
+drop_owner_time = 5
+
+[npc]
+window_range = 5
+
+[shop]
+sell_divisor = 2
+
+[repair]
+divisor = 3
+cannot_when = "flags has no_repair"
+
+[storage]
+scope = "character"
+open_fee = 12
+
+[trade]
+range = 4
+cross_nation = false
+ask_interval = 2
+answer_timeout = 15
+max_items = 8
+change_clears_decision = false
+
+[stats]
+raisable = ["power"]
+points_stat = "skill"

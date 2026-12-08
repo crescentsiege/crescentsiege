@@ -1,0 +1,7 @@
+[[row]]
+id = 1
+page = 1
+name = "fixture.place"
+kind = "npc"
+x = 1.0
+z = 2.0

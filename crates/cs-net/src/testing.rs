@@ -1,0 +1,579 @@
+//! In-memory transport doubles for unit tests (specs/60 TST-007).
+//!
+//! These replace only the socket and TLS. Each end is the real connection: the same reader and
+//! writer tasks, frame encoding and compression, frame limits, timeouts, pings, pre-decode and
+//! extension hooks, and outbound queue as a TCP connection has. The bytes between the two ends
+//! are the real encoded frames, carried by a [`tokio::io::duplex`] pipe.
+//!
+//! - [`memory_pair`] makes one connected client and server end.
+//! - [`Listener::in_memory`] makes a [`Listener`] with no socket and the [`MemoryConnector`] that
+//!   dials it, admission check included. A server that serves a [`Listener`] runs unchanged.
+//! - [`client_over`] and [`incoming_over`] start an end on any byte stream.
+//!
+//! Every function here spawns the connection's tasks, so call them inside a Tokio runtime.
+//! The connection's timers read Tokio's clock: a test that pauses it (`start_paused`,
+//! [`tokio::time::pause`]) steps them with [`tokio::time::advance`].
+//!
+//! Compiled with the `testing` feature, and in this crate's own tests.
+
+use std::io;
+use std::net::SocketAddr;
+use std::panic::AssertUnwindSafe;
+
+use cs_platform::crash::catch_panic;
+use cs_proto::{ClientMessage, ServerMessage};
+use tokio::io::{AsyncRead, AsyncWrite, duplex};
+use tokio::sync::mpsc;
+use tokio::time::Instant;
+
+use crate::{
+    AdmissionCheck, AdmissionPermit, AdmissionRejected, AdmissionStage, ClientConnection, ConnectError,
+    ConnectionConfig, Incoming, Listener, PeerAddresses, canonical_addr, connection, validate_capacity,
+};
+
+/// Bytes each direction of an in-memory pipe holds before the writer waits, as a socket buffer does.
+pub const DEFAULT_PIPE_BYTES: usize = 64 * 1024;
+
+/// The settings of one in-memory connection made by [`memory_pair`].
+#[derive(Debug, Clone)]
+pub struct MemoryPair {
+    /// The address the server end reports as its peer: [`Incoming::peer`], both fields.
+    pub client_addr: SocketAddr,
+    /// The address the client end reports as its peer: [`ClientConnection::peer`].
+    pub server_addr: SocketAddr,
+    pub client: ConnectionConfig,
+    pub server: ConnectionConfig,
+    /// Capacity of each direction of the pipe, in bytes.
+    pub pipe_bytes: usize,
+}
+
+impl Default for MemoryPair {
+    fn default() -> Self {
+        Self {
+            client_addr: SocketAddr::from(([127, 0, 0, 1], 50000)),
+            server_addr: SocketAddr::from(([127, 0, 0, 1], 15100)),
+            client: ConnectionConfig::default(),
+            server: ConnectionConfig::default(),
+            pipe_bytes: DEFAULT_PIPE_BYTES,
+        }
+    }
+}
+
+/// A connected client end and server end with no socket or TLS between them.
+pub fn memory_pair(pair: MemoryPair) -> Result<(ClientConnection, Incoming), ConnectError> {
+    pair.client.validate()?;
+    pair.server.validate()?;
+    let (client, server) = duplex(pair.pipe_bytes.max(1));
+    let peer = peer_of(pair.client_addr);
+    Ok((
+        client_over(client, pair.client, pair.server_addr)?,
+        incoming_over(server, pair.server, peer)?,
+    ))
+}
+
+/// Start the client end of a connection on an established byte stream. `server` is reported as
+/// [`ClientConnection::peer`]; nothing connects to it.
+pub fn client_over<S>(
+    stream: S,
+    config: ConnectionConfig,
+    server: SocketAddr,
+) -> Result<ClientConnection, ConnectError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    config.validate()?;
+    let peer = peer_of(server);
+    Ok(ClientConnection {
+        peer: peer.client,
+        connection: connection::start(stream, config, peer, None, [None, None], false),
+        #[cfg(test)]
+        socket_options: Err(io::ErrorKind::Unsupported.into()),
+    })
+}
+
+/// Start the server end of a connection on an established byte stream, as [`Listener::accept`]
+/// returns it. The login deadline (`authenticated_by`) starts now.
+pub fn incoming_over<S>(
+    stream: S,
+    config: ConnectionConfig,
+    peer: PeerAddresses,
+) -> Result<Incoming, ConnectError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    config.validate()?;
+    Ok(start_incoming(stream, config, peer, None))
+}
+
+fn start_incoming<S>(
+    stream: S,
+    config: ConnectionConfig,
+    peer: PeerAddresses,
+    admission: Option<AdmissionPermit>,
+) -> Incoming
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let login_deadline = Some(Instant::now() + config.authenticated_by);
+    Incoming {
+        peer,
+        connection: connection::start::<_, ClientMessage, ServerMessage>(
+            stream,
+            config,
+            peer,
+            login_deadline,
+            [admission, None],
+            false,
+        ),
+        #[cfg(test)]
+        socket_options: Err(io::ErrorKind::Unsupported.into()),
+    }
+}
+
+fn peer_of(addr: SocketAddr) -> PeerAddresses {
+    let addr = canonical_addr(addr);
+    PeerAddresses {
+        client: addr,
+        transport: addr,
+    }
+}
+
+/// Configuration of a listener without a socket ([`Listener::in_memory`]).
+#[derive(Clone)]
+pub struct MemoryListenerConfig {
+    /// The address [`Listener::local_addr`] reports and clients see as their peer. Nothing binds it.
+    pub addr: SocketAddr,
+    /// Settings of each accepted (server) end.
+    pub connection: ConnectionConfig,
+    /// Capacity of the accept queue. A connection that arrives while it is full is told
+    /// `Disconnect` and closed, as a bound listener does under overload.
+    pub accept_capacity: usize,
+    /// Checked for every connection at [`AdmissionStage::TcpPeer`], as a bound listener does.
+    pub admission: Option<AdmissionCheck>,
+    /// Capacity of each direction of each connection's pipe, in bytes.
+    pub pipe_bytes: usize,
+}
+
+impl MemoryListenerConfig {
+    pub fn new(addr: SocketAddr) -> Self {
+        Self {
+            addr,
+            connection: ConnectionConfig::default(),
+            accept_capacity: 200,
+            admission: None,
+            pipe_bytes: DEFAULT_PIPE_BYTES,
+        }
+    }
+}
+
+impl std::fmt::Debug for MemoryListenerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemoryListenerConfig")
+            .field("addr", &self.addr)
+            .field("connection", &self.connection)
+            .field("accept_capacity", &self.accept_capacity)
+            .field("admission", &self.admission.is_some())
+            .field("pipe_bytes", &self.pipe_bytes)
+            .finish()
+    }
+}
+
+impl Listener {
+    /// A listener that accepts the connections its [`MemoryConnector`] makes, with no socket.
+    /// `accept` returns [`Incoming`] values that run the real connection code.
+    pub fn in_memory(config: MemoryListenerConfig) -> Result<(Self, MemoryConnector), ConnectError> {
+        config.connection.validate()?;
+        validate_capacity(config.accept_capacity, "accept_capacity")?;
+        let (deliver, established) = mpsc::channel(config.accept_capacity);
+        let (report, errors) = mpsc::channel(config.accept_capacity);
+        let listener = Self::from_queues(config.addr, established, errors);
+        Ok((
+            listener,
+            MemoryConnector {
+                config,
+                deliver,
+                report,
+            },
+        ))
+    }
+}
+
+/// Dials an in-memory [`Listener`]. Clones dial the same listener. While any clone lives the
+/// listener's `accept` waits; after the last one drops it reports a broken pipe, as a closed
+/// socket does.
+#[derive(Clone)]
+pub struct MemoryConnector {
+    config: MemoryListenerConfig,
+    deliver: mpsc::Sender<Incoming>,
+    report: mpsc::Sender<ConnectError>,
+}
+
+impl std::fmt::Debug for MemoryConnector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemoryConnector")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MemoryConnector {
+    /// The listener's address.
+    pub fn addr(&self) -> SocketAddr {
+        self.config.addr
+    }
+
+    /// Connect as the peer `from` with default client settings.
+    pub fn connect(&self, from: SocketAddr) -> Result<ClientConnection, ConnectError> {
+        self.connect_with_config(from, ConnectionConfig::default())
+    }
+
+    /// Connect as the peer `from`. The listener's admission check sees `from` first; a refusal
+    /// returns [`ConnectError::Admission`] here and reaches the listener's `accept` as well.
+    /// If the listener is gone the result is a broken pipe.
+    pub fn connect_with_config(
+        &self,
+        from: SocketAddr,
+        client: ConnectionConfig,
+    ) -> Result<ClientConnection, ConnectError> {
+        client.validate()?;
+        let peer = peer_of(from);
+        if self.deliver.is_closed() {
+            return Err(io::Error::from(io::ErrorKind::BrokenPipe).into());
+        }
+        let admission = match self.admit(peer) {
+            Ok(admission) => admission,
+            Err(rejected) => {
+                let _ = self.report.try_send(rejected.into());
+                return Err(rejected.into());
+            }
+        };
+        let (client_stream, server_stream) = duplex(self.config.pipe_bytes.max(1));
+        let connection = client_over(client_stream, client, self.config.addr)?;
+        let server = self.config.connection.clone();
+        match self.deliver.try_reserve() {
+            Ok(slot) => slot.send(start_incoming(server_stream, server, peer, admission)),
+            Err(mpsc::error::TrySendError::Full(())) => {
+                tokio::spawn(async move {
+                    let _admission = admission;
+                    connection::reject_server(server_stream, &server, peer).await;
+                });
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => {
+                return Err(io::Error::from(io::ErrorKind::BrokenPipe).into());
+            }
+        }
+        Ok(connection)
+    }
+
+    fn admit(&self, peer: PeerAddresses) -> Result<Option<AdmissionPermit>, AdmissionRejected> {
+        let Some(check) = &self.config.admission else {
+            return Ok(None);
+        };
+        let stage = AdmissionStage::TcpPeer { trusted_proxy: false };
+        match catch_panic(AssertUnwindSafe(|| check(stage, peer))) {
+            Ok(result) => result,
+            Err(_) => {
+                tracing::error!(peer = %peer.client, "transport admission check panicked");
+                Err(AdmissionRejected)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic)]
+
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use cs_proto::{
+        Disconnect, DisconnectReason, FrameLimits, Hello, HelloOk, PROTOCOL_VERSION, Platform, Role,
+        ServerListRequest,
+    };
+
+    use super::*;
+    use crate::{Event, Inbound, PreDecodeDecision};
+
+    async fn message<M: std::fmt::Debug>(inbound: &mut Inbound<M>) -> M {
+        match inbound.recv().await {
+            Some(Event::Message(message)) => message,
+            other => panic!("expected a message, got {other:?}"),
+        }
+    }
+
+    async fn closed<M: std::fmt::Debug>(inbound: &mut Inbound<M>) -> DisconnectReason {
+        match inbound.recv().await {
+            Some(Event::Closed { reason }) => reason,
+            other => panic!("expected the close, got {other:?}"),
+        }
+    }
+
+    async fn close_info<M: std::fmt::Debug>(inbound: &mut Inbound<M>) -> crate::CloseInfo {
+        match inbound.recv_with_close_info().await {
+            Some(Event::Closed { reason }) => reason,
+            other => panic!("expected the close, got {other:?}"),
+        }
+    }
+
+    fn hello() -> ClientMessage {
+        ClientMessage::Hello(Hello {
+            protocol: PROTOCOL_VERSION,
+            client_build: "0.1.0".into(),
+            platform: Platform::Linux,
+            realm: "synthetic-test".into(),
+            role: Role::Login,
+            extensions: Vec::new(),
+        })
+    }
+
+    fn hello_ok() -> ServerMessage {
+        ServerMessage::HelloOk(HelloOk {
+            protocol: PROTOCOL_VERSION,
+            realm_name: "Synthetic ".repeat(6),
+            content_release: 1,
+            release_hash: vec![7; 32],
+            motd: None,
+            extensions: Vec::new(),
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tst_007_memory_pair_carries_typed_messages_both_ways_with_the_chosen_peers() {
+        let client_addr = SocketAddr::from(([203, 0, 113, 9], 4242));
+        let server_addr = SocketAddr::from(([198, 51, 100, 1], 15100));
+        let (client, incoming) = memory_pair(MemoryPair {
+            client_addr,
+            server_addr,
+            server: ConnectionConfig {
+                compression_threshold: 16,
+                ..ConnectionConfig::default()
+            },
+            ..MemoryPair::default()
+        })
+        .unwrap();
+        assert_eq!(client.peer, server_addr);
+        assert_eq!(incoming.peer.client, client_addr);
+        assert_eq!(incoming.peer.transport, client_addr);
+        let (to_server, mut from_server) = client.split();
+        let (to_client, mut from_client) = incoming.split();
+
+        to_server.try_send(hello()).unwrap();
+        assert_eq!(message(&mut from_client).await, hello());
+        // A body over the server's compression threshold goes through the real frame writer
+        // and reader, and arrives whole.
+        let reply = hello_ok();
+        to_client.try_send(reply.clone()).unwrap();
+        assert_eq!(message(&mut from_server).await, reply);
+
+        to_client.close_after_flush(DisconnectReason::Kicked);
+        assert_eq!(closed(&mut from_server).await, DisconnectReason::Kicked);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tst_007_memory_pair_runs_the_pre_decode_hook_and_the_frame_limits() {
+        let (client, incoming) = memory_pair(MemoryPair {
+            server: ConnectionConfig {
+                frame_limits: FrameLimits {
+                    before_login: 64,
+                    ..FrameLimits::default()
+                },
+                ..ConnectionConfig::default()
+            },
+            ..MemoryPair::default()
+        })
+        .unwrap();
+        let (to_server, mut from_server) = client.split();
+        let seen = Arc::new(AtomicUsize::new(0));
+        let counted = seen.clone();
+        let (_to_client, mut from_client) = incoming.split_with(Box::new(move |id, _| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            if id == ClientMessage::ServerListRequest(ServerListRequest {}).id() {
+                PreDecodeDecision::Drop
+            } else {
+                PreDecodeDecision::Accept
+            }
+        }));
+
+        // The hook drops the first message and passes the second.
+        to_server
+            .try_send(ClientMessage::ServerListRequest(ServerListRequest {}))
+            .unwrap();
+        to_server.try_send(hello()).unwrap();
+        assert_eq!(message(&mut from_client).await, hello());
+        assert_eq!(seen.load(Ordering::Relaxed), 2);
+
+        // A frame over the server's pre-login limit is a protocol error on the real reader.
+        let ClientMessage::Hello(mut big) = hello() else {
+            panic!("hello is a Hello");
+        };
+        big.client_build = "b".repeat(32);
+        big.realm = "r".repeat(64);
+        to_server.try_send(ClientMessage::Hello(big)).unwrap();
+        assert_eq!(closed(&mut from_client).await, DisconnectReason::ProtocolError);
+        assert_eq!(closed(&mut from_server).await, DisconnectReason::ProtocolError);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tst_007_memory_pair_keeps_the_transport_timers() {
+        let (client, incoming) = memory_pair(MemoryPair::default()).unwrap();
+        let (_to_server, mut from_server) = client.split();
+        let (_to_client, mut from_client) = incoming.split();
+        // No first message: the server end closes at its deadline, on Tokio's stepped clock.
+        let started = Instant::now();
+        assert_eq!(closed(&mut from_client).await, DisconnectReason::Timeout);
+        assert_eq!(started.elapsed(), Duration::from_secs(5));
+        assert_eq!(closed(&mut from_server).await, DisconnectReason::Timeout);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn net_033_either_side_sends_disconnect_with_its_reason_before_closing() {
+        let reasons = [
+            DisconnectReason::Shutdown,
+            DisconnectReason::Kicked,
+            DisconnectReason::Banned,
+            DisconnectReason::DuplicateLogin,
+            DisconnectReason::ProtocolError,
+            DisconnectReason::Timeout,
+            DisconnectReason::Version,
+            DisconnectReason::Maintenance,
+            DisconnectReason::Other,
+        ];
+        for reason in reasons {
+            for server_closes in [true, false] {
+                let (client, incoming) = memory_pair(MemoryPair::default()).unwrap();
+                let (to_server, mut from_server) = client.split();
+                let (to_client, mut from_client) = incoming.split();
+                to_server.try_send(hello()).unwrap();
+                assert_eq!(message(&mut from_client).await, hello());
+                let (local, remote) = if server_closes {
+                    assert!(to_client.close(reason));
+                    (
+                        close_info(&mut from_client).await,
+                        close_info(&mut from_server).await,
+                    )
+                } else {
+                    assert!(to_server.close(reason));
+                    (
+                        close_info(&mut from_server).await,
+                        close_info(&mut from_client).await,
+                    )
+                };
+                // The closing side ends with its own reason; the other learns it from the Disconnect.
+                assert_eq!((local.reason, local.peer_disconnect), (reason, None));
+                assert_eq!(
+                    (remote.reason, remote.peer_disconnect),
+                    (reason, Some(Disconnect { reason, detail: None }))
+                );
+            }
+        }
+
+        // A Disconnect follows the messages queued before it, and keeps its detail.
+        let (client, incoming) = memory_pair(MemoryPair::default()).unwrap();
+        let (to_server, _from_server) = client.split();
+        let (_to_client, mut from_client) = incoming.split();
+        let goodbye = Disconnect {
+            reason: DisconnectReason::Other,
+            detail: Some("disconnect.test_detail".into()),
+        };
+        to_server.try_send(hello()).unwrap();
+        to_server
+            .try_send(ClientMessage::Disconnect(goodbye.clone()))
+            .unwrap();
+        assert_eq!(message(&mut from_client).await, hello());
+        let info = close_info(&mut from_client).await;
+        assert_eq!(
+            (info.reason, info.peer_disconnect),
+            (DisconnectReason::Other, Some(goodbye))
+        );
+        assert!(from_client.recv().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tst_007_in_memory_listener_accepts_admits_and_refuses() {
+        let blocked = SocketAddr::from(([203, 0, 113, 66], 1));
+        let admitted = Arc::new(AtomicUsize::new(0));
+        let count = admitted.clone();
+        let mut config = MemoryListenerConfig::new(SocketAddr::from(([127, 0, 0, 1], 15100)));
+        config.accept_capacity = 1;
+        config.admission = Some(Arc::new(move |stage, peer| {
+            assert_eq!(stage, AdmissionStage::TcpPeer { trusted_proxy: false });
+            if peer.client == blocked {
+                return Err(AdmissionRejected);
+            }
+            count.fetch_add(1, Ordering::Relaxed);
+            Ok(None)
+        }));
+        let (listener, connector) = Listener::in_memory(config).unwrap();
+        assert_eq!(listener.local_addr().unwrap(), connector.addr());
+
+        // A refused peer gets the error, and so does the listener.
+        assert!(matches!(
+            connector.connect(blocked),
+            Err(ConnectError::Admission(_))
+        ));
+        assert!(matches!(listener.accept().await, Err(ConnectError::Admission(_))));
+
+        let from = SocketAddr::from(([203, 0, 113, 5], 2));
+        let first = connector.connect(from).unwrap();
+        // The accept queue holds one connection: the next is told to disconnect.
+        let second = connector.connect(from).unwrap();
+        let (_handle, mut inbound) = second.split();
+        assert_eq!(closed(&mut inbound).await, DisconnectReason::Other);
+        assert_eq!(admitted.load(Ordering::Relaxed), 2);
+
+        let incoming = listener.accept().await.unwrap();
+        assert_eq!(incoming.peer.client, from);
+        let (to_server, _from_server) = first.split();
+        let (_to_client, mut from_client) = incoming.split();
+        to_server.try_send(hello()).unwrap();
+        assert_eq!(message(&mut from_client).await, hello());
+
+        // With the last connector gone, accept ends as a closed socket does.
+        drop(connector);
+        assert!(matches!(
+            listener.accept().await,
+            Err(ConnectError::Io(error)) if error.kind() == io::ErrorKind::BrokenPipe
+        ));
+    }
+
+    /// ENG-049, ARCH-121: a panicking pre-decode hook, extension hook or admission check is
+    /// handled where it runs (a `PanicsHandled` scope, so a process with the crash hook goes
+    /// on): the connection closes, or the peer is refused, as before.
+    #[tokio::test(start_paused = true)]
+    async fn eng_049_a_panicking_hook_or_admission_check_is_handled() {
+        const MARKER: &str = "eng-049 cs-net probe";
+        let probe = crate::panics::probe::Probe::install(MARKER);
+
+        // The pre-decode hook.
+        let (client, incoming) = memory_pair(MemoryPair::default()).unwrap();
+        let (to_server, mut from_server) = client.split();
+        let (_to_client, mut from_client) =
+            incoming.split_with(Box::new(|_, _| std::panic::panic_any(MARKER)));
+        to_server.try_send(hello()).unwrap();
+        assert_eq!(closed(&mut from_client).await, DisconnectReason::Other);
+        assert_eq!(closed(&mut from_server).await, DisconnectReason::Other);
+
+        // The extension hook.
+        let (client, incoming) = memory_pair(MemoryPair::default()).unwrap();
+        let (to_server, mut from_server) = client.split();
+        let (_to_client, mut from_client) =
+            incoming.split_with_extensions(None, Box::new(|_| std::panic::panic_any(MARKER)));
+        let frame = crate::ExtensionFrame::new(0x7001, vec![1]).unwrap();
+        to_server.try_send_extension(frame).unwrap();
+        assert_eq!(closed(&mut from_client).await, DisconnectReason::Other);
+        assert_eq!(closed(&mut from_server).await, DisconnectReason::Other);
+
+        // The in-memory listener's admission check.
+        let mut config = MemoryListenerConfig::new(SocketAddr::from(([127, 0, 0, 1], 15100)));
+        config.admission = Some(Arc::new(|_, _| std::panic::panic_any(MARKER)));
+        let (_listener, connector) = Listener::in_memory(config).unwrap();
+        assert!(matches!(
+            connector.connect(SocketAddr::from(([203, 0, 113, 5], 2))),
+            Err(ConnectError::Admission(_))
+        ));
+
+        assert_eq!(probe.seen(), [true; 3]);
+    }
+}

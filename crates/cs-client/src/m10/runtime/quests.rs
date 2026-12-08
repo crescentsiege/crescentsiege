@@ -1,0 +1,2374 @@
+#[path = "journal.rs"]
+mod journal;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use cs_formats::{
+    layout::{ButtonMode, LayoutNode, NodeKind, Rect},
+    strings::format::Value as Arg,
+    table::{KeyPart, KeyTuple, RowRef, Value},
+};
+use cs_ui::{NodeId, UiEvent, UiFrame, controls::ControlState, tree::RuntimeDraw, windows::WindowId};
+
+use crate::{
+    front::FrontRuntime,
+    session::{
+        m10::ClientMessage,
+        messages::{ItemInst, ServerMessage},
+        npc::{DialogQuest, QuestAction, QuestCode, QuestRecord, QuestRewardKind, QuestStatus},
+    },
+};
+
+const VIEWER: &str = "quest_viewer";
+const MAP: &str = "quest_map";
+const REWARD: &str = "quest_reward";
+const COMPLETE: &str = "quest_complete";
+const JOURNAL: &str = "helper";
+const TRACKER: &str = "quest_tracker";
+
+#[derive(Debug, Default)]
+struct Records {
+    current: BTreeMap<u32, QuestRecord>,
+    assembling: Option<(u8, u8, BTreeMap<u32, QuestRecord>)>,
+    ready: bool,
+}
+
+impl Records {
+    fn list(&mut self, part: u8, parts: u8, records: &[QuestRecord]) -> bool {
+        if parts == 0 || part >= parts {
+            return false;
+        }
+        if part == 0 {
+            self.assembling = Some((0, parts, BTreeMap::new()));
+        }
+        let Some((expected, total, snapshot)) = &mut self.assembling else {
+            return false;
+        };
+        if *expected != part || *total != parts {
+            self.assembling = None;
+            return false;
+        }
+        snapshot.extend(records.iter().map(|record| (record.quest, record.clone())));
+        *expected += 1;
+        if *expected != parts {
+            return false;
+        }
+        self.current = std::mem::take(snapshot);
+        self.assembling = None;
+        self.ready = true;
+        true
+    }
+
+    fn update(&mut self, record: &QuestRecord, deleted: bool) {
+        let apply = |records: &mut BTreeMap<_, _>| {
+            if deleted {
+                records.remove(&record.quest);
+            } else {
+                records.insert(record.quest, record.clone());
+            }
+        };
+        apply(&mut self.current);
+        if let Some((_, _, records)) = &mut self.assembling {
+            apply(records);
+        }
+    }
+
+    fn counter(&mut self, quest: u32, index: u8, value: u32) -> bool {
+        let set = |records: &mut BTreeMap<_, QuestRecord>| {
+            let Some(record) = records.get_mut(&quest) else {
+                return false;
+            };
+            if index >= 4 {
+                return false;
+            }
+            if record.counters.len() <= usize::from(index) {
+                record.counters.resize(usize::from(index) + 1, 0);
+            }
+            let Some(counter) = record.counters.get_mut(usize::from(index)) else {
+                return false;
+            };
+            std::mem::replace(counter, value) != value
+        };
+        if let Some((_, _, records)) = &mut self.assembling {
+            set(records);
+        }
+        set(&mut self.current)
+    }
+}
+
+#[derive(Debug)]
+struct Viewer {
+    window: WindowId,
+    quest: Option<u32>,
+    journal: bool,
+    dialogue: bool,
+    location: Option<u32>,
+    requirements: Vec<Option<u32>>,
+    picks: BTreeSet<u8>,
+    pick: Option<u8>,
+    accept: bool,
+    abandon: bool,
+}
+
+#[derive(Debug)]
+struct Map {
+    window: WindowId,
+    location: u32,
+    return_to: Option<WindowId>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct State {
+    records: Records,
+    viewer: Option<Viewer>,
+    map: Option<Map>,
+    reward: Option<WindowId>,
+    viewer_items: Vec<(NodeId, ItemInst)>,
+    reward_items: Vec<(NodeId, ItemInst)>,
+    complete: Option<(WindowId, f64, [f64; 3])>,
+    journal: Option<WindowId>,
+    journal_rows: BTreeMap<NodeId, u32>,
+    journal_checks: BTreeMap<NodeId, u32>,
+    tab: usize,
+    keep_journal_talk: bool,
+    guide: Vec<u32>,
+    guide_page: usize,
+    progress: BTreeMap<u32, Vec<Requirement>>,
+    markers: BTreeMap<u32, (u64, &'static str)>,
+    tracked: Vec<u32>,
+    tracking_loaded: bool,
+    folded: BTreeSet<u32>,
+    tracker_rows: Vec<NodeId>,
+    tracker_buttons: BTreeMap<NodeId, u32>,
+    tracker_minimized: bool,
+    seq: u16,
+}
+
+impl State {
+    pub(in crate::front) fn markers(&self) -> &BTreeMap<u32, (u64, &'static str)> {
+        &self.markers
+    }
+
+    pub(super) fn tracker_has_quests(&self) -> bool {
+        self.tracked.iter().any(|&id| self.record(id).is_some())
+    }
+
+    pub(super) fn record(&self, id: u32) -> Option<&QuestRecord> {
+        self.records.current.get(&id)
+    }
+
+    pub(super) fn pick(&self) -> Option<u8> {
+        self.viewer.as_ref()?.pick
+    }
+
+    pub(super) fn owns(&self, window: WindowId) -> bool {
+        self.viewer.as_ref().is_some_and(|viewer| viewer.window == window)
+            || self.map.as_ref().is_some_and(|map| map.window == window)
+            || self.reward == Some(window)
+            || self.journal == Some(window)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Notice {
+    pub(super) style: u8,
+    pub(super) order: u16,
+    pub(super) label: String,
+    pub(super) body: String,
+}
+
+#[derive(Debug)]
+struct Requirement {
+    name: String,
+    source: Option<u32>,
+    asset: Option<String>,
+    display_item: Option<u32>,
+    count: u64,
+    done: u64,
+    kill_name: Option<String>,
+    money: bool,
+}
+
+#[derive(Debug)]
+struct Reward {
+    name: String,
+    asset: Option<String>,
+    display_item: Option<u32>,
+    count: Option<u64>,
+    pick: bool,
+    tag: bool,
+    shade: bool,
+}
+
+impl FrontRuntime {
+    pub(super) fn observe_nqp_quests(&mut self, message: &ServerMessage) {
+        let progress = match message {
+            ServerMessage::QuestList { part, parts, records } => {
+                if self.nqp.quests.records.list(*part, *parts, records) {
+                    self.refresh_nqp_records(None, false);
+                    self.enqueue_helper_event("greeting", None);
+                    self.nqp_milestone();
+                    self.start_nqp_intro();
+                }
+                return;
+            }
+            ServerMessage::QuestUpdate { record, deleted, .. } => {
+                let became_ready = !deleted
+                    && record.status == QuestStatus::Ready
+                    && self
+                        .nqp
+                        .quests
+                        .record(record.quest)
+                        .is_none_or(|prior| prior.status != QuestStatus::Ready);
+                self.nqp.quests.records.update(record, *deleted);
+                self.refresh_nqp_records(Some(record.quest), became_ready);
+                return;
+            }
+            ServerMessage::QuestCounter { quest, index, value } => {
+                if self.nqp.quests.records.counter(*quest, *index, *value) {
+                    Some(*quest)
+                } else {
+                    return;
+                }
+            }
+            ServerMessage::Inventory { .. } | ServerMessage::InventoryUpdate { .. } => None,
+            ServerMessage::QuestResult { code, detail, .. } => {
+                if *code != QuestCode::Ok {
+                    let code = quest_code(*code);
+                    self.nqp_result(
+                        "quests.result",
+                        code,
+                        detail,
+                        &[],
+                        self.nqp_box_code("nqp.quests.box_codes", code),
+                    );
+                }
+                return;
+            }
+            ServerMessage::QuestReward { rewards, .. } => {
+                let rewards = rewards
+                    .iter()
+                    .map(|reward| {
+                        let kind = match reward.kind {
+                            QuestRewardKind::Item => "item",
+                            QuestRewardKind::Money => "money",
+                            QuestRewardKind::Experience => "experience",
+                            QuestRewardKind::StatPoints => "stat_points",
+                            QuestRewardKind::SkillPoints => "skill_points",
+                            QuestRewardKind::NationalPoints => "national_points",
+                        };
+                        self.nqp_reward(kind, reward.item, Some(reward.count), false)
+                    })
+                    .collect::<Vec<_>>();
+                self.draw_nqp_rewards(&rewards);
+                return;
+            }
+            ServerMessage::QuestMapOpen { location } => {
+                self.open_nqp_map(*location);
+                return;
+            }
+            _ => return,
+        };
+        self.refresh_nqp_records(progress, false);
+    }
+
+    fn refresh_nqp_records(&mut self, changed: Option<u32>, ready: bool) {
+        if !self.nqp.quests.tracking_loaded && self.settings.store.character_ready() {
+            self.nqp.quests.tracking_loaded = true;
+            if self.content.profile.bool("nqp.tracker.save").unwrap_or(true) {
+                let max = self.content.profile.int("nqp.tracker.max").unwrap_or(4) as usize;
+                self.nqp.quests.tracked = self
+                    .settings
+                    .value("quests.tracked")
+                    .and_then(toml::Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|value| u32::try_from(value.as_integer()?).ok())
+                    .take(max)
+                    .collect();
+            }
+        }
+        let keep: BTreeSet<_> = self
+            .nqp
+            .quests
+            .records
+            .current
+            .values()
+            .filter(|record| tracked_status(record.status))
+            .map(|record| record.quest)
+            .collect();
+        let prior = self.nqp.quests.tracked.len();
+        if self.nqp.quests.records.ready || changed.is_some() {
+            self.nqp.quests.tracked.retain(|id| keep.contains(id));
+            self.nqp.quests.folded.retain(|id| keep.contains(id));
+        }
+        if prior != self.nqp.quests.tracked.len() {
+            self.save_nqp_tracked();
+        }
+        let progress: BTreeMap<_, _> = self
+            .nqp
+            .quests
+            .records
+            .current
+            .values()
+            .filter(|record| tracked_status(record.status))
+            .map(|record| (record.quest, self.nqp_progress_rows(record)))
+            .collect();
+        if ready && let Some(id) = changed {
+            if let Some(rows) = progress.get(&id).filter(|rows| !rows.is_empty()) {
+                let text = if rows.iter().any(|row| row.kill_name.is_some()) {
+                    "quests.progress.kills_done"
+                } else {
+                    "quests.progress.items_done"
+                };
+                self.show_nqp_progress(id, vec![self.nqp_text(text, &[])], true);
+            }
+        } else if self.content.profile.bool("nqp.complete.progress").unwrap_or(true) {
+            let notification = progress
+                .iter()
+                .find(|(id, lines)| {
+                    changed.is_none_or(|changed| changed == **id)
+                        && self
+                            .nqp
+                            .quests
+                            .record(**id)
+                            .is_some_and(|record| record.status == QuestStatus::Active)
+                        && self.nqp.quests.progress.get(id).is_some_and(|previous| {
+                            previous.iter().zip(*lines).any(|(old, new)| {
+                                old.done != new.done
+                                    && !new.money
+                                    && (new.kill_name.is_some() || new.done <= new.count)
+                            })
+                        })
+                })
+                .map(|(id, lines)| (*id, lines.iter().map(|row| self.nqp_progress_line(row)).collect()));
+            if let Some((id, lines)) = notification {
+                self.show_nqp_progress(id, lines, false);
+            }
+        }
+        let completed: Vec<_> = self
+            .nqp
+            .quests
+            .records
+            .current
+            .values()
+            .filter(|record| record.status == QuestStatus::Done || record.completions > 0)
+            .map(|record| record.quest)
+            .collect();
+        self.set_completed_skill_quests(completed);
+        self.nqp.quests.progress = progress;
+        if let Some(id) = self
+            .nqp
+            .quests
+            .viewer
+            .as_ref()
+            .filter(|viewer| !viewer.dialogue)
+            .and_then(|viewer| viewer.quest)
+        {
+            self.draw_journal_viewer(id);
+        }
+        self.draw_nqp_journal();
+        self.draw_nqp_tracker();
+        self.update_quest_strip();
+    }
+
+    pub(super) fn nqp_quest_title(&self, id: u32) -> String {
+        self.nqp_quest(id)
+            .map(|quest| self.nqp_row_text(quest, "title"))
+            .unwrap_or_default()
+    }
+
+    pub(super) fn nqp_status_suffix(&self, status: Option<QuestStatus>) -> Option<String> {
+        let id = match status? {
+            QuestStatus::Active => "quests.suffix_active",
+            QuestStatus::Ready => "quests.suffix_ready",
+            _ => return None,
+        };
+        Some(self.nqp_text(id, &[]))
+    }
+
+    fn nqp_quest(&self, id: u32) -> Option<RowRef<'_>> {
+        self.content.tables.get("quests")?.get(id)
+    }
+
+    fn nqp_step(&self, id: u32, step: u8, variant: u8) -> Option<RowRef<'_>> {
+        let key = KeyTuple::new(&[
+            KeyPart::U32(id),
+            KeyPart::U32(step.into()),
+            KeyPart::U32(variant.into()),
+        ])?;
+        self.content.tables.get("quest_steps")?.get(key)
+    }
+
+    fn nqp_row_text(&self, row: RowRef<'_>, field: &str) -> String {
+        match row.get(field) {
+            Some(Value::Text(text)) => self.nqp_personal(text, &[]),
+            _ => String::new(),
+        }
+    }
+
+    fn nqp_item_display(&self, item: u32) -> Option<(String, Option<String>)> {
+        use cs_world::items::{ItemValue, resolve_rows};
+        let profile = self.content.item_profile.as_ref()?;
+        let rows = resolve_rows(
+            self.content.tables.get("items")?,
+            self.content.tables.get("item_variants"),
+            profile.variant_divisor(),
+            profile.missing_variant_uses_base(),
+            item,
+        )?;
+        let view = rows.view(profile, item);
+        let name = match view.get("name") {
+            Some(ItemValue::Text(id)) => self.nqp_text(id, &[]),
+            _ => String::new(),
+        };
+        let asset = match view.get("icon") {
+            Some(ItemValue::Asset(id)) => Some(id.to_owned()),
+            _ => None,
+        };
+        Some((name, asset))
+    }
+
+    fn nqp_reward(&self, kind: &str, item: u32, count: Option<u64>, pick: bool) -> Reward {
+        let display = if kind == "item" {
+            Some(item)
+        } else {
+            crate::m10::field(
+                self.content
+                    .profile
+                    .get("nqp.viewer.reward_icons")
+                    .unwrap_or(&cs_profile::ProfileValue::Unset),
+                kind,
+            )
+            .and_then(|value| match value {
+                cs_profile::ProfileValue::Int(value) => u32::try_from(*value).ok(),
+                _ => None,
+            })
+        };
+        let (name, asset) = display
+            .and_then(|id| self.nqp_item_display(id))
+            .unwrap_or_else(|| {
+                (
+                    if kind == "item" {
+                        String::new()
+                    } else {
+                        self.nqp_text(&format!("quests.reward.{kind}"), &[])
+                    },
+                    None,
+                )
+            });
+        Reward {
+            name,
+            asset,
+            display_item: display,
+            count,
+            pick,
+            tag: false,
+            shade: false,
+        }
+    }
+
+    fn nqp_reward_amount(&self, kind: &str, value: Value<'_>) -> Option<u64> {
+        let Value::Int(code) = value else {
+            return number(Some(value));
+        };
+        if code >= 0 {
+            return u64::try_from(code).ok();
+        }
+        let (Some(hud), Some(player)) = (&self.hud, &self.player) else {
+            return Some(0);
+        };
+        let options = cs_profile::engine::items_ui::Options::from_profile(&self.content.profile);
+        let data = crate::front::item_runtime::data(
+            &self.content,
+            &self.options.language,
+            &hud.items.player,
+            &hud.items.rows,
+            &options,
+        );
+        let context = crate::skills::window::rules::Context::new(
+            &data,
+            &hud.item_core().copy,
+            player,
+            self.world_entities()?.own_entity(),
+            self.content.rules.as_deref(),
+            self.input.world.gm_level,
+            None,
+        );
+        let records = cs_script::Value::map(self.nqp.quests.records.current.iter().map(|(id, record)| {
+            let status = match record.status {
+                QuestStatus::Available => "available",
+                QuestStatus::Active => "active",
+                QuestStatus::Done => "done",
+                QuestStatus::Ready => "ready",
+            };
+            (id.to_string(), cs_script::Value::enum_name(status))
+        }));
+        Some(
+            context
+                .quest_reward_amount(&hud.skill_window, kind, code, records)
+                .unwrap_or_default(),
+        )
+    }
+
+    fn nqp_reward_tags(&self, kind: &str, item: u32, count: Option<u64>, pick: bool) -> (bool, bool) {
+        use crate::m10::{field, profile_str};
+        use cs_profile::{
+            ProfileValue,
+            items::condition::{Condition, FieldKind, Value as Field},
+        };
+        struct RewardFields<'a> {
+            kind: &'a str,
+            item: u32,
+            count: Option<u64>,
+            pick: bool,
+        }
+        impl cs_profile::items::condition::Context for RewardFields<'_> {
+            fn value(&self, field: &str) -> Option<Field<'_>> {
+                match field.strip_prefix("reward.").unwrap_or(field) {
+                    "kind" => Some(Field::Name(self.kind)),
+                    "id" | "item" | "item.id" => Some(Field::Int(self.item.into())),
+                    "count" => self.count.map(|count| Field::Int(count.into())),
+                    "pick" => Some(Field::Bool(self.pick)),
+                    _ => None,
+                }
+            }
+        }
+        let fields = RewardFields {
+            kind,
+            item,
+            count,
+            pick,
+        };
+        self.content
+            .profile
+            .list("nqp.viewer.tags")
+            .unwrap_or_default()
+            .iter()
+            .find_map(|row| {
+                let when = field(row, "when").and_then(profile_str)?;
+                let condition = Condition::parse(when, |name| {
+                    Some(match name.strip_prefix("reward.").unwrap_or(name) {
+                        "kind" => FieldKind::Name,
+                        "id" | "item" | "item.id" | "count" => FieldKind::Number,
+                        "pick" => FieldKind::Bool,
+                        _ => return None,
+                    })
+                })
+                .ok()?;
+                let flag = |key| matches!(field(row, key), Some(ProfileValue::Bool(true)));
+                condition.evaluate(&fields).then(|| (flag("tag"), flag("shade")))
+            })
+            .unwrap_or_default()
+    }
+
+    fn nqp_location(&self, id: u32) -> Option<RowRef<'_>> {
+        self.content.tables.get("quest_locations")?.get(id)
+    }
+
+    fn nqp_requirements(&self, step: RowRef<'_>, record: Option<&QuestRecord>) -> Vec<Requirement> {
+        let kills = list(step, "kills");
+        let needs = list(step, "needs");
+        let mut rows = Vec::new();
+        for (index, kill) in kills.iter().enumerate() {
+            let source = number(field(kill, "label")).map(|id| id as u32);
+            let location = source.and_then(|id| self.nqp_location(id));
+            let name = location
+                .map(|row| self.nqp_row_text(row, "name"))
+                .filter(|name| !name.is_empty())
+                .or_else(|| {
+                    let Value::List(templates) = field(kill, "templates")? else {
+                        return None;
+                    };
+                    let id = number(templates.first().cloned())? as u32;
+                    let row = self.content.tables.get("npc_templates")?.get(id)?;
+                    Some(self.nqp_row_text(row, "name"))
+                })
+                .unwrap_or_default();
+            let item = number(field(kill, "item")).unwrap_or_default() as u32;
+            let (display, asset) = self.nqp_item_display(item).unwrap_or_else(|| {
+                (
+                    name.clone(),
+                    self.content
+                        .profile
+                        .str("nqp.viewer.kill_icon")
+                        .map(str::to_owned),
+                )
+            });
+            rows.push(Requirement {
+                name: display,
+                source,
+                asset,
+                display_item: (item != 0).then_some(item),
+                count: number(field(kill, "count")).unwrap_or_default(),
+                done: record
+                    .and_then(|record| record.counters.get(index))
+                    .copied()
+                    .unwrap_or_default()
+                    .into(),
+                kill_name: Some(name),
+                money: false,
+            });
+        }
+        for need in &needs {
+            let item = number(field(need, "item")).unwrap_or_default() as u32;
+            let kind = enumeration(field(need, "kind")).unwrap_or("item");
+            let reward = self.nqp_reward(kind, item, None, false);
+            let done = if kind == "money" {
+                self.hud.as_ref().map_or(0, |hud| hud.item_core().copy.money)
+            } else {
+                self.nqp_carried(item)
+            };
+            rows.push(Requirement {
+                name: reward.name,
+                source: number(field(need, "source")).map(|id| id as u32),
+                asset: reward.asset,
+                display_item: reward.display_item,
+                count: number(field(need, "count")).unwrap_or_default(),
+                done,
+                kill_name: None,
+                money: kind == "money",
+            });
+        }
+        rows
+    }
+
+    fn nqp_carried(&self, item: u32) -> u64 {
+        use crate::items::moves::AreaKind;
+        let Some(hud) = &self.hud else { return 0 };
+        let options = cs_profile::engine::items_ui::Options::from_profile(&self.content.profile);
+        let data = crate::front::item_runtime::data(
+            &self.content,
+            &self.options.language,
+            &hud.items.player,
+            &hud.items.rows,
+            &options,
+        );
+        let copy = &hud.item_core().copy;
+        copy.areas(&data)
+            .into_iter()
+            .filter(|area| matches!(area.kind, AreaKind::Bag | AreaKind::Extra | AreaKind::Worn))
+            .flat_map(|area| copy.slots.range((area.id, 0)..=(area.id, u16::MAX)))
+            .filter(|(_, entry)| entry.item == item)
+            .map(|(_, entry)| u64::from(entry.count))
+            .sum()
+    }
+
+    fn nqp_progress_rows(&self, record: &QuestRecord) -> Vec<Requirement> {
+        self.nqp_step(record.quest, record.step, record.variant)
+            .map_or_else(Vec::new, |step| self.nqp_requirements(step, Some(record)))
+    }
+
+    fn nqp_progress_line(&self, row: &Requirement) -> String {
+        self.nqp_text(
+            if row.kill_name.is_some() {
+                "quests.progress.kill"
+            } else {
+                "quests.progress.item"
+            },
+            &[
+                ("name", Arg::Text(row.kill_name.as_deref().unwrap_or(&row.name))),
+                ("done", Arg::UInt(row.done)),
+                ("count", Arg::UInt(row.count)),
+            ],
+        )
+    }
+
+    pub(super) fn draw_dialogue_viewer(
+        &mut self,
+        selection: Option<&DialogQuest>,
+        portrait: u32,
+        body: &str,
+        choices: &[String],
+    ) {
+        self.draw_nqp_viewer(selection.cloned(), body.to_owned(), portrait, Some(choices));
+    }
+
+    fn draw_journal_viewer(&mut self, id: u32) {
+        let Some(quest) = self.nqp_quest(id) else { return };
+        let record = self.nqp.quests.record(id);
+        let step = record.map(|record| (record.step, record.variant)).or_else(|| {
+            (0..16)
+                .find(|variant| {
+                    self.nqp_step(id, 1, *variant)
+                        .is_some_and(|step| self.nqp_filters(step))
+                })
+                .map(|variant| (1, variant))
+        });
+        let Some((step, variant)) = step else { return };
+        let Some(row) = self.nqp_step(id, step, variant) else {
+            return;
+        };
+        let status = record.map(|record| record.status);
+        let mut text = String::new();
+        if let Some(record) = record.filter(|record| tracked_status(record.status)) {
+            text = self.nqp_row_text(quest, "description");
+            let rows = self.nqp_progress_rows(record);
+            let kills = rows.iter().filter(|row| row.kill_name.is_some());
+            let needs = rows
+                .iter()
+                .filter(|row| row.kill_name.is_none() && row.done > 0)
+                .take(4);
+            for row in kills.chain(needs) {
+                text.push_str("<br>");
+                text.push_str(&self.nqp_progress_line(row));
+            }
+            text.push_str("<br>");
+        }
+        text.push_str(&self.nqp_row_text(
+            row,
+            match status {
+                Some(QuestStatus::Active) => "text_active",
+                Some(QuestStatus::Ready) => "text_ready",
+                Some(QuestStatus::Done) => "text_done",
+                _ => "text_offer",
+            },
+        ));
+        let portrait = number(row.get("portrait"))
+            .filter(|&id| id != 0)
+            .or_else(|| number(quest.get("portrait")))
+            .unwrap_or_default() as u32;
+        self.draw_nqp_viewer(
+            Some(DialogQuest {
+                quest: id,
+                step,
+                variant,
+            }),
+            text,
+            portrait,
+            None,
+        );
+    }
+
+    fn draw_nqp_viewer(
+        &mut self,
+        selection: Option<DialogQuest>,
+        body: String,
+        portrait: u32,
+        choices: Option<&[String]>,
+    ) {
+        let Some(window) = self.nqp_window(VIEWER) else {
+            return;
+        };
+        let resolved = selection.as_ref().and_then(|selection| {
+            Some((
+                selection.quest,
+                self.nqp_quest(selection.quest)?,
+                self.nqp_step(selection.quest, selection.step, selection.variant)?,
+            ))
+        });
+        let mut viewer = Viewer {
+            window,
+            quest: None,
+            journal: choices.is_none(),
+            dialogue: choices.is_some(),
+            location: None,
+            requirements: Vec::new(),
+            picks: BTreeSet::new(),
+            pick: None,
+            accept: false,
+            abandon: false,
+        };
+        let (title, requirements, rewards) = if let Some((id, quest, step)) = resolved {
+            let record = self.nqp.quests.record(id);
+            viewer.quest = Some(id);
+            viewer.location = number(step.get("location"))
+                .map(|id| id as u32)
+                .filter(|&id| self.nqp_location(id).is_some());
+            viewer.accept = !viewer.dialogue
+                && matches!(quest.get("start_anywhere"), Some(Value::Bool(true)))
+                && self.nqp_may_start(quest, false);
+            viewer.abandon = !viewer.dialogue
+                && matches!(quest.get("abandon"), Some(Value::Bool(true)))
+                && record.is_some_and(|record| tracked_status(record.status));
+            let requirements = self.nqp_requirements(step, record);
+            let rewards = list(step, "rewards")
+                .iter()
+                .map(|row| {
+                    let kind = enumeration(field(row, "kind")).unwrap_or("item");
+                    let item = number(field(row, "item")).unwrap_or_default() as u32;
+                    let count = field(row, "count").and_then(|value| self.nqp_reward_amount(kind, value));
+                    let pick = number(field(row, "pick")).unwrap_or_default() != 0;
+                    let mut reward = self.nqp_reward(kind, item, count, pick);
+                    (reward.tag, reward.shade) = self.nqp_reward_tags(kind, item, count, pick);
+                    reward
+                })
+                .collect();
+            (self.nqp_row_text(quest, "title"), requirements, rewards)
+        } else {
+            (String::new(), Vec::new(), Vec::new())
+        };
+        self.nqp_set_text(VIEWER, "txt_title", title);
+        self.nqp_set_text(VIEWER, "txt_note", body);
+        self.nqp_markup(VIEWER, "txt_note", None);
+        self.nqp_texture(VIEWER, "img_npc", self.nqp_portrait(portrait).0);
+        self.nqp_hidden(VIEWER, "btn_npc", viewer.location.is_none());
+        self.nqp_hidden(VIEWER, "group_bottom/btn_close", viewer.dialogue);
+        self.nqp_hidden(VIEWER, "group_middle", true);
+        self.nqp_hidden(VIEWER, "group_bottom/btn_accept", !viewer.accept);
+        self.nqp_hidden(VIEWER, "group_bottom/btn_giveup", !viewer.abandon);
+        for index in 0..2 {
+            let role = format!("group_bottom/btn_menu_{index}");
+            let label = choices.and_then(|choices| choices.get(index));
+            self.nqp_hidden(VIEWER, &role, label.is_none());
+            self.nqp_set_text(VIEWER, &role, label.cloned().unwrap_or_default());
+        }
+        let mut need_draws = Vec::new();
+        let mut reward_draws = Vec::new();
+        let mut overlays = Vec::new();
+        let mut items = Vec::new();
+        for index in 0..4 {
+            let group = format!("group_{index}");
+            let need = requirements.get(index);
+            let reward = rewards.get(index);
+            let location = need.and_then(|row| row.source).and_then(|id| {
+                self.nqp_location(id)
+                    .map(|row| (id, self.nqp_row_text(row, "name")))
+            });
+            viewer.requirements.push(location.as_ref().map(|(id, _)| *id));
+            if reward.is_some_and(|reward| reward.pick) {
+                viewer.picks.insert(index as u8);
+            }
+            self.nqp_hidden(VIEWER, &group, need.is_none() && reward.is_none());
+            let source_name = match need {
+                Some(row) if row.money => row.count.to_string(),
+                Some(row) if row.kill_name.is_some() => row.kill_name.clone().unwrap_or_default(),
+                _ => location.map(|(_, name)| name).unwrap_or_default(),
+            };
+            if let Some(icon) = need.and_then(|row| {
+                self.nqp_icon(
+                    VIEWER,
+                    &format!("{group}/area_needs_{index}"),
+                    (row.asset.as_deref(), row.display_item, row.count),
+                    &mut items,
+                )
+            }) {
+                need_draws.push(icon);
+                need_draws.extend(
+                    self.nqp_control(VIEWER, &format!("{group}/txt_needs_count_{index}"))
+                        .map(RuntimeDraw::Overlay),
+                );
+            }
+            reward_draws.extend(reward.and_then(|row| {
+                self.nqp_icon(
+                    VIEWER,
+                    &format!("{group}/area_return_{index}"),
+                    (row.asset.as_deref(), row.display_item, row.count.unwrap_or(1)),
+                    &mut items,
+                )
+            }));
+            for (role, visible, text) in [
+                (
+                    "txt_needs_count",
+                    need.is_some(),
+                    need.filter(|row| !row.money)
+                        .map(|row| row.count.to_string())
+                        .unwrap_or_default(),
+                ),
+                (
+                    "txt_needs_first",
+                    need.is_some(),
+                    need.map(|row| row.name.clone()).unwrap_or_default(),
+                ),
+                ("txt_needs_second", need.is_some(), source_name),
+                (
+                    "txt_return_first",
+                    reward.is_some(),
+                    reward.map(|row| row.name.clone()).unwrap_or_default(),
+                ),
+                (
+                    "txt_return_second",
+                    reward.is_some(),
+                    reward
+                        .and_then(|row| row.count)
+                        .map(|count| count.to_string())
+                        .unwrap_or_default(),
+                ),
+            ] {
+                let role = format!("{group}/{role}_{index}");
+                self.nqp_hidden(VIEWER, &role, !visible);
+                self.nqp_set_text(VIEWER, &role, text);
+            }
+            self.nqp_hidden(VIEWER, &format!("{group}/btn_needs_{index}"), need.is_none());
+            let button = format!("{group}/btn_return_{index}");
+            self.nqp_hidden(VIEWER, &button, reward.is_none());
+            if let Some(id) = self.nqp_control(VIEWER, &button)
+                && let Some(node) = self
+                    .ui
+                    .windows
+                    .window_mut(window)
+                    .and_then(|window| window.tree.node_mut(id))
+                && let (NodeKind::Button { mode, .. }, ControlState::Button(state)) =
+                    (&mut node.kind, &mut node.control)
+            {
+                *mode = if viewer.picks.contains(&(index as u8)) {
+                    ButtonMode::Toggle
+                } else {
+                    ButtonMode::Push
+                };
+                state.set_checked(false);
+            }
+            for (kind, shown) in [
+                ("tag", reward.is_some_and(|reward| reward.tag)),
+                ("shade", reward.is_some_and(|reward| reward.shade)),
+            ] {
+                let role = format!("img_{kind}_{}", index + 1);
+                self.nqp_hidden(VIEWER, &role, !shown);
+                if shown {
+                    // Redraw from the bound root so a group carries all its visible children.
+                    overlays.extend(self.nqp_control(VIEWER, &role).map(RuntimeDraw::Overlay));
+                }
+            }
+        }
+        need_draws.extend(reward_draws);
+        need_draws.extend(overlays);
+        if let Some(window) = self.ui.windows.window_mut(window) {
+            window.tree.set_runtime_draws(need_draws);
+        }
+        // A dialogue filling the viewer while the reward window is shown puts that window's top-left
+        // at the viewer's top-right, taken before the viewer is re-centred (NQP-044; Q-1565).
+        if viewer.dialogue
+            && let Some(reward) = self
+                .nqp
+                .quests
+                .reward
+                .filter(|&id| self.ui.windows.window(id).is_some_and(|window| window.visible()))
+            && let Some([_, top, right, _]) = self.ui.windows.window(window).map(|view| view.rect())
+        {
+            self.ui.windows.move_to(reward, [right, top]);
+        }
+        let used = requirements.len().max(rewards.len()).min(4);
+        self.nqp_fit_rows(VIEWER, "group_bottom", used, Some("group_middle"));
+        if let Some(bottom) = self.nqp_control(VIEWER, "group_bottom")
+            && let Some(view) = self.ui.windows.window(window)
+            && let Some(bottom) = view.tree.node(bottom)
+        {
+            let [left, top, right, _] = view.rect();
+            let end = bottom.rect[3].max(top);
+            let [width, height] = self.ui.windows.viewport().map(|side| side as i32);
+            self.ui.windows.set_region(window, [left, top, right, end]);
+            self.ui
+                .windows
+                .move_to(window, [(width - (right - left)) / 2, (height - (end - top)) / 2]);
+        }
+        self.nqp.quests.viewer_items = items;
+        self.nqp.quests.viewer = Some(viewer);
+    }
+
+    fn nqp_icon(
+        &self,
+        window: &str,
+        role: &str,
+        (asset, item, count): (Option<&str>, Option<u32>, u64),
+        items: &mut Vec<(NodeId, ItemInst)>,
+    ) -> Option<RuntimeDraw> {
+        let asset = asset?.to_owned();
+        let slot = self.nqp_control(window, role)?;
+        if let Some(item) = item {
+            items.push((
+                slot,
+                ItemInst {
+                    item,
+                    count: u32::try_from(count).unwrap_or(u32::MAX),
+                    serial: 0,
+                    durability: 0,
+                    state: 0,
+                    expires: None,
+                    props: Vec::new(),
+                },
+            ));
+        }
+        // Quest icons sample the item icon area like every item window (IWN-004, UIS-065; Q-1565).
+        let uv = cs_profile::engine::items_ui::Options::from_profile(&self.content.profile).icon_uv;
+        Some(RuntimeDraw::Icon { asset, slot, uv })
+    }
+
+    pub(crate) fn quest_hover_item(
+        &self,
+        point: cs_ui::input::CursorPosition,
+    ) -> Option<(WindowId, &ItemInst)> {
+        let owner = crate::items::core::window_at(&self.ui.windows, point, |_| true)?;
+        let items = match self.ui.windows.window(owner)?.name() {
+            VIEWER => &self.nqp.quests.viewer_items,
+            REWARD => &self.nqp.quests.reward_items,
+            _ => return None,
+        };
+        let tree = &self.ui.windows.window(owner)?.tree;
+        items.iter().rev().find_map(|(slot, item)| {
+            (tree.is_visible(*slot) && tree.node(*slot)?.icon_hit_test(point)).then_some((owner, item))
+        })
+    }
+
+    fn nqp_fit_rows(&mut self, name: &str, tail: &str, count: usize, empty: Option<&str>) {
+        let Some(end) = self.nqp_control(name, tail) else {
+            return;
+        };
+        let row = if count == 0 {
+            empty.and_then(|role| self.nqp_control(name, role))
+        } else {
+            self.nqp_control(name, &format!("group_{}", count - 1))
+        };
+        if let Some(row) = row
+            && let Some(window) = self
+                .nqp_window(name)
+                .and_then(|id| self.ui.windows.window_mut(id))
+            && let Some([_, _, _, bottom]) = window.tree.node(row).map(|node| node.rect)
+        {
+            let tree = &mut window.tree;
+            if let Some(parent) = tree.node(end).and_then(|node| node.parent())
+                && let Some([left, top, _, _]) = tree.node(parent).map(|node| node.rect)
+                && let Some(x) = tree.node(end).map(|node| node.rect[0])
+            {
+                tree.move_subtree(end, parent, [x - left, bottom - top]);
+            }
+        }
+    }
+
+    fn draw_nqp_rewards(&mut self, rewards: &[Reward]) {
+        let Some(window) = self.nqp_window(REWARD) else {
+            return;
+        };
+        let mut draws = Vec::new();
+        let mut items = Vec::new();
+        for index in 0..4 {
+            let reward = rewards.get(index);
+            let group = format!("group_{index}");
+            self.nqp_hidden(REWARD, &group, reward.is_none());
+            draws.extend(reward.and_then(|row| {
+                self.nqp_icon(
+                    REWARD,
+                    &format!("{group}/area_{index}"),
+                    (row.asset.as_deref(), row.display_item, row.count.unwrap_or(1)),
+                    &mut items,
+                )
+            }));
+            self.nqp_set_text(
+                REWARD,
+                &format!("{group}/txt_first_{index}"),
+                reward.map(|row| row.name.clone()).unwrap_or_default(),
+            );
+            self.nqp_set_text(
+                REWARD,
+                &format!("{group}/txt_second_{index}"),
+                reward
+                    .and_then(|row| row.count)
+                    .filter(|&count| count > 0)
+                    .map(|count| count.to_string())
+                    .unwrap_or_default(),
+            );
+        }
+        if let Some(window) = self.ui.windows.window_mut(window) {
+            window.tree.set_runtime_draws(draws);
+        }
+        self.nqp.quests.reward_items = items;
+        self.nqp_fit_rows(REWARD, "group_bottom", rewards.len().min(4), None);
+        if rewards.is_empty() {
+            self.nqp.quests.reward = None;
+            self.ui.windows.hide_immediately(window);
+        } else {
+            self.nqp.quests.reward = Some(window);
+            self.ui.windows.show(window, false);
+            // Every reward list places the window by its rule as if newly shown, by its full layout
+            // rectangle; opening it never moves it beside the viewer (NQP-046, NQP-044; Q-1565).
+            self.ui.windows.place_as_shown(window);
+            self.ui.windows.focus(window);
+        }
+    }
+
+    fn show_nqp_progress(&mut self, id: u32, lines: Vec<String>, ready: bool) {
+        let Some(window) = self.nqp_window(COMPLETE) else {
+            return;
+        };
+        if lines.is_empty() {
+            self.nqp.quests.complete = None;
+            self.ui.windows.hide_immediately(window);
+            return;
+        }
+        let title = self.nqp_quest_title(id);
+        self.nqp_set_text(
+            COMPLETE,
+            "txt_title",
+            self.nqp_text("quests.progress.title", &[("title", Arg::Text(&title))]),
+        );
+        for index in 0..10 {
+            let group = format!("group_{index}");
+            self.nqp_hidden(COMPLETE, &group, index >= lines.len());
+            self.nqp_set_text(
+                COMPLETE,
+                &format!("{group}/txt_msg_{index}"),
+                lines.get(index).cloned().unwrap_or_default(),
+            );
+            self.nqp_hidden(
+                COMPLETE,
+                &format!("{group}/img_msg_{index}"),
+                !ready || index != 0,
+            );
+        }
+        self.nqp_fit_rows(COMPLETE, "group_base", lines.len().min(10), Some("group_top"));
+        let phases = [
+            ("nqp.complete.fade_in", 0.8),
+            ("nqp.complete.hold", 2.0),
+            ("nqp.complete.fade_out", 0.8),
+        ]
+        .map(|(key, default)| self.content.profile.float(key).unwrap_or(default));
+        self.nqp.quests.complete = Some((window, self.time.now, phases));
+        self.ui.windows.show_passive(window);
+        if let Some(w) = self.ui.windows.window(window) {
+            let [left, _, right, _] = w.rect();
+            let y = w
+                .tree
+                .scale()
+                .pixels(self.content.profile.int("nqp.complete.y").unwrap_or(70) as i32);
+            self.ui.windows.move_to(
+                window,
+                [(self.ui.windows.viewport()[0] as i32 - right + left) / 2, y],
+            );
+        }
+    }
+
+    fn open_nqp_map(&mut self, location: u32) {
+        if self.nqp_location(location).is_none() {
+            return;
+        }
+        let Some(window) = self.nqp_window(MAP) else {
+            return;
+        };
+        let return_to = self
+            .nqp
+            .quests
+            .map
+            .as_ref()
+            .and_then(|map| map.return_to)
+            .or_else(|| {
+                [VIEWER, JOURNAL].iter().find_map(|name| {
+                    let id = self.nqp_window(name)?;
+                    self.ui.windows.window(id)?.visible().then_some(id)
+                })
+            });
+        if let Some(id) = return_to {
+            self.ui.windows.hide_immediately(id);
+        }
+        self.nqp.quests.map = Some(Map {
+            window,
+            location,
+            return_to,
+        });
+        self.ui.windows.show(window, false);
+        self.ui.windows.focus(window);
+        self.draw_nqp_map(true);
+    }
+
+    fn draw_nqp_map(&mut self, initial: bool) {
+        let Some(map) = &self.nqp.quests.map else { return };
+        let Some(location) = self.nqp_location(map.location) else {
+            return;
+        };
+        let id = map.window;
+        let portrait = number(location.get("portrait")).unwrap_or_default() as u32;
+        let body = self.nqp_row_text(location, "description");
+        let caption = self.nqp_row_text(location, "caption");
+        let map = number(location.get("zone"))
+            .and_then(|zone| self.content.tables.get("quest_maps")?.get(zone as u32));
+        let picture = map.and_then(|row| asset(row, "image"));
+        let area = map.and_then(|row| {
+            let area = list(row, "area");
+            let [Value::F32(l), Value::F32(t), Value::F32(r), Value::F32(b)] = area.as_slice() else {
+                return None;
+            };
+            Some([*l, *t, *r, *b])
+        });
+        let nation = self
+            .player
+            .as_ref()
+            .map_or(0, |player| player.character.summary.nation);
+        let points = list(location, "points");
+        let point = [nation, 0].iter().find_map(|&nation| {
+            points
+                .iter()
+                .find(|row| number(field(row, "nation")) == Some(u64::from(nation)))
+                .and_then(|row| Some([float(field(row, "x"))?, float(field(row, "z"))?]))
+        });
+        let show = matches!(location.get("show_point"), Some(Value::Bool(true))) && picture.is_some();
+        if initial {
+            self.nqp_set_text(MAP, "txt_talk", body);
+            self.nqp_markup(MAP, "txt_talk", None);
+            self.nqp_set_text(MAP, "txt_map_desc", caption);
+            self.nqp_texture(MAP, "img_npc", self.nqp_portrait(portrait).0);
+            self.nqp_texture(MAP, "img_map", picture);
+        }
+        let position = area
+            .zip(point)
+            .and_then(|(area, point)| {
+                let image = self.nqp_control(MAP, "img_map")?;
+                let rect = self.ui.windows.window(id)?.tree.node(image)?.rect;
+                project(area, rect, point)
+            })
+            .filter(|_| show);
+        self.nqp_hidden(MAP, "img_point", position.is_none());
+        if let Some([x, y]) = position
+            && let Some(pin) = self.nqp_control(MAP, "img_point")
+            && let Some(window) = self.ui.windows.window_mut(id)
+            && let Some([l, t, r, b]) = window.tree.node(pin).map(|node| node.rect)
+        {
+            let w = r - l;
+            let h = b - t;
+            cs_ui::controls::image::set_rect(
+                &mut window.tree,
+                pin,
+                [x - w / 2, y - h / 2, x - w / 2 + w, y - h / 2 + h],
+            );
+        }
+    }
+
+    pub(super) fn nqp_completion_opacity(&self) -> Option<(WindowId, f32)> {
+        let (id, started, [fade_in, hold, fade_out]) = self.nqp.quests.complete?;
+        let age = self.time.now - started;
+        let opacity = if age < fade_in {
+            age / fade_in
+        } else if age < fade_in + hold {
+            1.0
+        } else if fade_out > 0.0 {
+            1.0 - (age - fade_in - hold) / fade_out
+        } else {
+            0.0
+        };
+        Some((id, opacity as f32))
+    }
+
+    pub(super) fn nqp_map_arrow(&self) -> Option<(NodeId, crate::m10::overlay::Arrow)> {
+        let map = self.nqp.quests.map.as_ref()?;
+        let player = self.player.as_ref()?;
+        let location = self.nqp_location(map.location)?;
+        let zone = number(location.get("zone"))? as u32;
+        let row = self.content.tables.get("quest_maps")?.get(zone)?;
+        if asset(row, "image").is_none() || !list(row, "zones").contains(&Value::UInt(u64::from(player.zone)))
+        {
+            return None;
+        }
+        let area = list(row, "area");
+        let [Value::F32(l), Value::F32(t), Value::F32(r), Value::F32(b)] = area.as_slice() else {
+            return None;
+        };
+        let tree = &self.ui.windows.window(map.window)?.tree;
+        let root = tree.root()?;
+        let image = tree.node(self.nqp_control(MAP, "img_map")?)?;
+        let [x, _, z] = player.position;
+        let centre = project([*l, *t, *r, *b], image.rect, [x, z])?.map(|coordinate| coordinate as f32);
+        let colour = self
+            .content
+            .profile
+            .int("nqp.map.arrow_colour")
+            .unwrap_or(0xff00_ff00) as u32;
+        Some((
+            root,
+            crate::m10::overlay::Arrow {
+                centre,
+                bounds: image.rect.map(|edge| edge as f32),
+                heading: player.heading,
+                colour,
+            },
+        ))
+    }
+
+    pub(super) fn advance_nqp_quests(&mut self) {
+        if let Some((window, started, [fade_in, hold, fade_out])) = self.nqp.quests.complete
+            && self.time.now - started >= fade_in + hold + fade_out
+        {
+            self.ui.windows.hide_immediately(window);
+            self.nqp.quests.complete = None;
+        }
+        self.draw_nqp_map(false);
+    }
+
+    pub(super) fn close_all_nqp_quests(&mut self) {
+        for name in [VIEWER, MAP, REWARD, COMPLETE, JOURNAL] {
+            if let Some(window) = self.nqp_window(name) {
+                self.ui.windows.hide_immediately(window);
+            }
+        }
+        self.nqp.quests.viewer = None;
+        self.nqp.quests.map = None;
+        self.nqp.quests.reward = None;
+        self.nqp.quests.complete = None;
+        if self.nqp.quests.journal.is_some() {
+            self.remember_nqp_tab("other");
+        }
+        self.nqp.quests.markers.clear();
+    }
+
+    pub(super) fn clear_dialogue_viewer(&mut self) {
+        if self
+            .nqp
+            .quests
+            .viewer
+            .as_ref()
+            .is_some_and(|viewer| viewer.dialogue)
+        {
+            self.nqp.quests.viewer = None;
+        }
+    }
+
+    fn open_journal_viewer(&mut self, id: u32) {
+        self.close_nqp_dialogue(true);
+        self.draw_journal_viewer(id);
+        if let Some(viewer) = &self.nqp.quests.viewer {
+            if let Some(journal) = self.nqp.quests.journal {
+                self.ui.windows.hide_immediately(journal);
+            }
+            self.ui.windows.show(viewer.window, false);
+            self.ui.windows.focus(viewer.window);
+        }
+    }
+
+    fn request_nqp_quest(&mut self, quest: u32, action: QuestAction) {
+        let seq = self.nqp.quests.seq.wrapping_add(1);
+        if self.nqp_send(ClientMessage::QuestRequest {
+            seq,
+            action,
+            quest,
+            npc: None,
+            pick: None,
+        }) {
+            self.nqp.quests.seq = seq;
+        }
+    }
+
+    pub(super) fn nqp_quest_input(&mut self, frame: &UiFrame, escape: Option<WindowId>) {
+        if let Some(map) = &self.nqp.quests.map
+            && (escape == Some(map.window)
+                || self.nqp_clicked(frame, MAP, "btn_back")
+                || self.nqp_clicked(frame, MAP, "btn_close"))
+        {
+            self.ui.windows.hide_immediately(map.window);
+            if let Some(id) = map.return_to {
+                self.ui.windows.show(id, true);
+                self.ui.windows.focus(id);
+            }
+            self.nqp.quests.map = None;
+            return;
+        }
+        if let Some(reward) = self.nqp.quests.reward
+            && (escape == Some(reward) || self.nqp_clicked(frame, REWARD, "btn_close"))
+        {
+            self.ui.windows.hide_immediately(reward);
+            self.nqp.quests.reward = None;
+        }
+        if let Some(viewer) = &self.nqp.quests.viewer {
+            if !viewer.dialogue
+                && (escape == Some(viewer.window)
+                    || self.nqp_clicked(frame, VIEWER, "btn_hide")
+                    || self.nqp_clicked(frame, VIEWER, "group_bottom/btn_close"))
+            {
+                self.ui.windows.hide_immediately(viewer.window);
+                if viewer.journal
+                    && let Some(journal) = self.nqp.quests.journal
+                {
+                    self.ui.windows.show(journal, true);
+                    self.ui.windows.focus(journal);
+                }
+                self.nqp.quests.viewer = None;
+                return;
+            }
+            if viewer.accept
+                && self.nqp_clicked(frame, VIEWER, "group_bottom/btn_accept")
+                && let Some(id) = viewer.quest
+            {
+                self.request_nqp_quest(id, QuestAction::Start);
+                return;
+            }
+            if viewer.abandon
+                && self.nqp_clicked(frame, VIEWER, "group_bottom/btn_giveup")
+                && let Some(id) = viewer.quest
+            {
+                self.request_nqp_quest(id, QuestAction::Abandon);
+                return;
+            }
+            if let Some(id) = viewer
+                .location
+                .filter(|_| self.nqp_clicked(frame, VIEWER, "btn_npc"))
+                .or_else(|| {
+                    viewer
+                        .requirements
+                        .iter()
+                        .enumerate()
+                        .find_map(|(index, location)| {
+                            location.filter(|_| {
+                                self.nqp_clicked(frame, VIEWER, &format!("group_{index}/btn_needs_{index}"))
+                            })
+                        })
+                })
+            {
+                self.open_nqp_map(id);
+                return;
+            }
+            let picked =
+                viewer.picks.iter().copied().find(|index| {
+                    self.nqp_clicked(frame, VIEWER, &format!("group_{index}/btn_return_{index}"))
+                });
+            if let Some(index) = picked
+                && let Some(viewer) = &mut self.nqp.quests.viewer
+            {
+                viewer.pick = (viewer.pick != Some(index)).then_some(index);
+                let selected = viewer.pick;
+                let window = viewer.window;
+                for index in 0..4 {
+                    let button = self.nqp_control(VIEWER, &format!("group_{index}/btn_return_{index}"));
+                    if let Some(node) =
+                        button.and_then(|button| self.ui.windows.window_mut(window)?.tree.node_mut(button))
+                        && let ControlState::Button(button) = &mut node.control
+                    {
+                        button.set_checked(selected == Some(index));
+                    }
+                }
+            }
+        }
+        self.nqp_journal_input(frame, escape);
+        self.nqp_tracker_input(frame);
+    }
+
+    fn nqp_class_line(&self, class: u16) -> Option<u64> {
+        self.content
+            .tables
+            .get("classes")
+            .and_then(|table| table.get(u32::from(class)))
+            .and_then(|row| number(row.get("line")))
+    }
+
+    fn nqp_filters(&self, quest: RowRef<'_>) -> bool {
+        let Some(player) = &self.player else { return false };
+        let player = &player.character.summary;
+        matches_quest_filter(
+            quest.get("classes"),
+            u64::from(player.class),
+            self.nqp_class_line(player.class),
+        ) && matches_quest_filter(quest.get("races"), u64::from(player.race), None)
+            && matches_quest_filter(quest.get("nations"), u64::from(player.nation), None)
+    }
+
+    fn nqp_givers(&self, quest: RowRef<'_>) -> impl Iterator<Item = u64> {
+        let player = self.player.as_ref().map(|player| &player.character.summary);
+        let class_line = player.and_then(|player| self.nqp_class_line(player.class));
+        list(quest, "giver").into_iter().filter_map(move |giver| {
+            // The legacy schema stores unfiltered template references.
+            if let Value::UInt(template) = giver {
+                return Some(template);
+            }
+            let player = player?;
+            if !matches_quest_filter(field(&giver, "classes"), u64::from(player.class), class_line)
+                || !matches_quest_filter(field(&giver, "nations"), u64::from(player.nation), None)
+            {
+                return None;
+            }
+            number(field(&giver, "template"))
+        })
+    }
+
+    pub(super) fn nqp_list_order(&self, quest: u32, npc: u32, status: Option<QuestStatus>) -> Option<u64> {
+        let Some(row) = self.nqp_quest(quest) else {
+            return Some(0);
+        };
+        if let Some(template) = self
+            .world_entities()
+            .and_then(|store| store.get(npc))
+            .map(|npc| u64::from(npc.template))
+            && matches!(row.get("giver"), Some(Value::List(givers)) if !givers.is_empty())
+            && !self.nqp_givers(row).any(|giver| giver == template)
+        {
+            // Existing quests can be handed in at a step NPC other than their offer givers.
+            let hand_in = status.is_some_and(|status| {
+                matches!(
+                    status,
+                    QuestStatus::Active | QuestStatus::Ready | QuestStatus::Done
+                )
+            }) && self
+                .nqp
+                .quests
+                .record(quest)
+                .and_then(|record| self.nqp_step(quest, record.step, record.variant))
+                .and_then(|step| number(step.get("npc")))
+                == Some(template);
+            if !hand_in {
+                return None;
+            }
+        }
+        Some(number(row.get("list_order")).unwrap_or_default())
+    }
+
+    pub(super) fn nqp_quest_notices(&self) -> BTreeMap<String, Notice> {
+        let style = self.content.profile.int("nqp.notice.style").unwrap_or_default() as u8;
+        let order = self.content.profile.int("nqp.notice.order").unwrap_or_default() as u16;
+        self.nqp
+            .quests
+            .records
+            .current
+            .values()
+            .filter_map(|record| {
+                if record.status == QuestStatus::Done {
+                    return None;
+                }
+                let quest = self.nqp_quest(record.quest)?;
+                matches!(quest.get("notice"), Some(Value::Bool(true))).then(|| {
+                    (
+                        format!("quest.{}", record.quest),
+                        Notice {
+                            style,
+                            order,
+                            label: self.nqp_row_text(quest, "title"),
+                            body: self.nqp_row_text(quest, "summary"),
+                        },
+                    )
+                })
+            })
+            .collect()
+    }
+
+    pub(super) fn refresh_nqp_markers(&mut self) {
+        let mut by_template = BTreeMap::new();
+        let level = self
+            .player
+            .as_ref()
+            .map_or(0, |player| player.character.summary.level);
+        let low = u64::from(level)
+            .saturating_sub(self.content.profile.int("nqp.markers.below").unwrap_or(5) as u64);
+        let hidden_level = self
+            .content
+            .profile
+            .int("nqp.markers.hide_zero_experience_at")
+            .unwrap_or(0);
+        let hide_zero_experience = hidden_level != 0 && hidden_level == i64::from(level);
+        for quest in self
+            .content
+            .tables
+            .get("quests")
+            .into_iter()
+            .flat_map(|table| table.rows())
+        {
+            let id = number(quest.get("id")).unwrap_or_default() as u32;
+            let record = self.nqp.quests.record(id);
+            let hand_in = record
+                .and_then(|record| self.nqp_step(id, record.step, record.variant))
+                .and_then(|row| number(row.get("npc")));
+            let (priority, event) = match record.map(|record| record.status) {
+                Some(QuestStatus::Ready) => (3, "quest_ready"),
+                Some(QuestStatus::Active) => (1, "quest_active"),
+                _ if number(quest.get("level_min")).unwrap_or(1) >= low
+                    && (!hide_zero_experience || number(quest.get("experience_min")).unwrap_or(0) > 0)
+                    && self.nqp_may_start(quest, false) =>
+                {
+                    (2, "quest_available")
+                }
+                _ => continue,
+            };
+            let givers = (priority == 2)
+                .then(|| self.nqp_givers(quest))
+                .into_iter()
+                .flatten();
+            for template in givers.chain(hand_in) {
+                let entry = by_template.entry(template as u32).or_insert((0, ""));
+                if priority > entry.0 {
+                    *entry = (priority, event);
+                }
+            }
+        }
+        self.nqp.quests.markers = self
+            .world_entities()
+            .into_iter()
+            .flat_map(|store| store.remote())
+            .filter(|entity| entity.kind == cs_world::entities::Kind::Npc)
+            .filter_map(|entity| {
+                let (_, event) = by_template.get(&entity.template)?;
+                Some((entity.id, (entity.generation, *event)))
+            })
+            .collect();
+    }
+
+    fn nqp_can_repeat(&self, quest: RowRef<'_>, record: &QuestRecord) -> bool {
+        let max = number(quest.get("max_completions")).unwrap_or_default();
+        if max > 0 && u64::from(record.completions) >= max {
+            return false;
+        }
+        let repeat = enumeration(quest.get("repeat"));
+        if repeat == Some("unlimited") {
+            return true;
+        }
+        let Some(completed) = record.completed_at else {
+            return false;
+        };
+        let now = self
+            .nqp
+            .clock
+            .map(|clock| clock.utc_at(self.time.now))
+            .or_else(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .map(|time| time.as_secs())
+            });
+        let hour = self.content.profile.int("quests.reset_hour").unwrap_or_default() as u64 * 3600;
+        let next = match repeat {
+            Some("cooldown") => completed.saturating_add(number(quest.get("cooldown")).unwrap_or_default()),
+            Some("daily") => {
+                let reset = (completed / 86_400 * 86_400).saturating_add(hour);
+                if reset > completed {
+                    reset
+                } else {
+                    reset.saturating_add(86_400)
+                }
+            }
+            Some("weekly") => {
+                let day = completed / 86_400;
+                let weekday = (day + 4) % 7;
+                let reset_day = self.content.profile.int("quests.reset_weekday").unwrap_or(1) as u64;
+                let advance = (reset_day + 7 - weekday) % 7;
+                let reset = (day + advance).saturating_mul(86_400).saturating_add(hour);
+                if reset > completed {
+                    reset
+                } else {
+                    reset.saturating_add(7 * 86_400)
+                }
+            }
+            _ => return false,
+        };
+        now.is_some_and(|now| now >= next)
+    }
+
+    fn nqp_may_start(&self, quest: RowRef<'_>, guide: bool) -> bool {
+        let Some(player) = &self.player else { return false };
+        let id = number(quest.get("id")).unwrap_or_default() as u32;
+        let record = self.nqp.quests.record(id);
+        let allowed = record.is_none_or(|record| match record.status {
+            QuestStatus::Available => true,
+            QuestStatus::Done => self.nqp_can_repeat(quest, record),
+            _ => false,
+        });
+        let level = u64::from(player.character.summary.level);
+        let min = number(quest.get("level_min")).unwrap_or(1);
+        let max = number(quest.get("level_max")).unwrap_or_default();
+        allowed
+            && self.nqp_filters(quest)
+            && (guide
+                || level >= min
+                    && (max == 0 || level <= max)
+                    && (level != min
+                        || player.character.experience
+                            >= number(quest.get("experience_min")).unwrap_or_default()))
+            && list(quest, "requires")
+                .into_iter()
+                .filter_map(|value| number(Some(value)))
+                .all(|id| {
+                    self.nqp
+                        .quests
+                        .record(id as u32)
+                        .is_some_and(|record| record.status == QuestStatus::Done)
+                })
+            && (0..16).any(|variant| {
+                self.nqp_step(id, 1, variant)
+                    .is_some_and(|row| self.nqp_filters(row))
+            })
+    }
+}
+
+fn matches_quest_filter(values: Option<Value<'_>>, id: u64, class_line: Option<u64>) -> bool {
+    match values {
+        Some(Value::List(values)) => {
+            values.is_empty()
+                || values
+                    .into_iter()
+                    .filter_map(|value| number(Some(value)))
+                    .any(|value| value == id || Some(value) == class_line)
+        }
+        _ => true,
+    }
+}
+
+fn tracked_status(status: QuestStatus) -> bool {
+    matches!(status, QuestStatus::Active | QuestStatus::Ready)
+}
+
+fn layout(id: &str, kind: NodeKind, rect: Rect) -> LayoutNode {
+    LayoutNode {
+        kind,
+        id: id.to_owned(),
+        rect,
+        drag: None,
+        role: 0,
+        tooltip: None,
+        sounds: Default::default(),
+        resident: Default::default(),
+        hidden: false,
+        children: Vec::new(),
+    }
+}
+
+fn number(value: Option<Value<'_>>) -> Option<u64> {
+    match value? {
+        Value::UInt(value) => Some(value),
+        Value::Int(value) => u64::try_from(value).ok(),
+        _ => None,
+    }
+}
+
+fn float(value: Option<Value<'_>>) -> Option<f32> {
+    if let Value::F32(value) = value? {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+fn enumeration(value: Option<Value<'_>>) -> Option<&str> {
+    if let Value::Enum { name, .. } = value? {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+fn list<'a>(row: RowRef<'a>, name: &str) -> Vec<Value<'a>> {
+    if let Some(Value::List(values)) = row.get(name) {
+        values
+    } else {
+        Vec::new()
+    }
+}
+
+fn field<'a>(value: &Value<'a>, key: &str) -> Option<Value<'a>> {
+    value
+        .record_fields()?
+        .find_map(|(name, value)| (name == key).then(|| value.clone()))
+}
+
+fn asset(row: RowRef<'_>, name: &str) -> Option<String> {
+    if let Some(Value::Asset(value)) = row.get(name) {
+        Some(value.to_owned())
+    } else {
+        None
+    }
+}
+
+fn project([min_x, min_z, max_x, max_z]: [f32; 4], [l, t, r, b]: Rect, [x, z]: [f32; 2]) -> Option<[i32; 2]> {
+    if max_x <= min_x || max_z <= min_z || r <= l || b <= t {
+        return None;
+    }
+    let u = (x - min_x) / (max_x - min_x);
+    let v = (z - min_z) / (max_z - min_z);
+    ((0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v)).then(|| {
+        [
+            l + ((r - l) as f32 * u).round() as i32,
+            t + ((b - t) as f32 * v).round() as i32,
+        ]
+    })
+}
+
+fn quest_code(code: QuestCode) -> &'static str {
+    match code {
+        QuestCode::Ok => "ok",
+        QuestCode::NotAllowed => "not_allowed",
+        QuestCode::WrongState => "wrong_state",
+        QuestCode::Requirements => "requirements",
+        QuestCode::Level => "level",
+        QuestCode::Class => "class",
+        QuestCode::Nation => "nation",
+        QuestCode::TooFar => "too_far",
+        QuestCode::TooMany => "too_many",
+        QuestCode::Cooldown => "cooldown",
+        QuestCode::Choose => "choose",
+        QuestCode::TooHeavy => "too_heavy",
+        QuestCode::NoSpace => "no_space",
+        QuestCode::MoneyLimit => "money_limit",
+        QuestCode::Failed => "failed",
+        QuestCode::Other => "other",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(quest: u32, status: QuestStatus) -> QuestRecord {
+        QuestRecord {
+            quest,
+            status,
+            step: 1,
+            variant: 0,
+            counters: vec![],
+            completions: 0,
+            completed_at: None,
+        }
+    }
+
+    #[test]
+    fn t_nqp_05_only_complete_snapshots_replace_the_visible_records() {
+        let mut records = Records::default();
+        assert!(records.list(0, 1, &[record(1, QuestStatus::Active)]));
+        assert!(!records.list(0, 2, &[record(2, QuestStatus::Active)]));
+        assert!(records.current.contains_key(&1));
+        assert!(records.list(1, 2, &[record(3, QuestStatus::Ready)]));
+        assert!(!records.current.contains_key(&1));
+        assert!(records.counter(2, 1, 4));
+        assert!(!records.counter(2, 1, 4));
+        assert_eq!(records.current.get(&2).unwrap().counters, [0, 4]);
+        records.update(&record(2, QuestStatus::Done), true);
+        assert!(!records.current.contains_key(&2));
+    }
+
+    #[test]
+    fn t_nqp_05_fixed_map_projection_rejects_outside_marks() {
+        assert_eq!(
+            project([0.0, 0.0, 100.0, 400.0], [20, 30, 420, 230], [25.0, 300.0]),
+            Some([120, 180])
+        );
+        assert_eq!(
+            project([0.0, 0.0, 100.0, 400.0], [20, 30, 420, 230], [25.0, -1.0]),
+            None
+        );
+    }
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+    /// The item icon area of [`quest_fixture`]'s profile (`iwn.icon_uv`).
+    const ICON_UV: [f32; 4] = [0.25, 0.0, 0.75, 0.5];
+
+    /// A world runtime with a 100 × 100 `quest_viewer` and a 120 × 80 `centre_on_show` `quest_reward`
+    /// (groups 15 px high, `group_bottom` at 70), one quest (needs item 1, rewards items 2 and 3) and
+    /// [`ICON_UV`].
+    fn quest_fixture() -> TestResult<FrontRuntime> {
+        use crate::front::{FrontOptions, Screen, roles::FrontContent, stub::StubConfig};
+        use cs_formats::{
+            font::roles,
+            layout::{self, registry},
+            table::{KeyRef, Lookup, Table, source},
+        };
+        use cs_profile::{
+            MemorySource, Profile,
+            engine::{self, items::ItemProfile},
+        };
+
+        const LAYOUT_ASSET: &str = "ui/viewer.cslayout";
+        const REWARD_ASSET: &str = "ui/reward.cslayout";
+        let layout = layout::read(
+            br#"
+format=1
+design_size=[100,100]
+[root]
+kind='window'
+rect=[0,0,100,100]
+[[root.children]]
+id='overlays'
+kind='window'
+rect=[0,0,30,30]
+[[root.children.children]]
+id='tag'
+kind='window'
+rect=[0,0,30,30]
+[[root.children.children.children]]
+kind='image'
+texture='ui/tag.ktx2'
+rect=[0,0,30,30]
+[[root.children.children.children]]
+kind='window'
+rect=[0,0,30,30]
+[[root.children.children.children.children]]
+kind='image'
+texture='ui/tag-detail.ktx2'
+rect=[0,0,30,30]
+[[root.children.children.children]]
+kind='image'
+texture='ui/hidden.ktx2'
+rect=[0,0,30,30]
+hidden=true
+[[root.children.children]]
+id='shade'
+kind='window'
+rect=[0,0,30,30]
+[[root.children.children.children]]
+kind='image'
+texture='ui/shade.ktx2'
+rect=[0,0,30,30]
+[[root.children]]
+id='group_0'
+kind='window'
+rect=[0,0,30,30]
+[[root.children.children]]
+id='area_needs_0'
+kind='area'
+area_kind='fixture'
+rect=[0,0,30,30]
+[[root.children.children]]
+id='txt_needs_count_0'
+kind='text'
+font={role='ui',size=12}
+colour=0xff112233
+rect=[0,0,30,30]
+[[root.children.children]]
+id='area_return_0'
+kind='area'
+area_kind='fixture'
+rect=[0,0,30,30]
+[[root.children]]
+id='group_1'
+kind='window'
+rect=[0,0,30,30]
+[[root.children.children]]
+id='area_return_1'
+kind='area'
+area_kind='fixture'
+rect=[0,0,30,30]
+[[root.children]]
+id='group_bottom'
+kind='window'
+rect=[0,90,100,100]
+[[root.children]]
+kind='image'
+texture='ui/frame.ktx2'
+rect=[0,0,30,30]
+"#,
+        )?;
+        let layout = layout::write(&layout)?;
+        let mut reward =
+            String::from("format=1\ndesign_size=[100,100]\n[root]\nkind='window'\nrect=[0,0,120,80]\n");
+        for index in 0..4 {
+            let [top, bottom] = [index * 15, index * 15 + 15];
+            reward.push_str(&format!(
+                "[[root.children]]\nid='group_{index}'\nkind='window'\nrect=[0,{top},120,{bottom}]\n\
+                 [[root.children.children]]\nid='area_{index}'\nkind='area'\narea_kind='fixture'\n\
+                 rect=[0,{top},15,{bottom}]\n"
+            ));
+        }
+        reward.push_str("[[root.children]]\nid='group_bottom'\nkind='window'\nrect=[0,70,120,80]\n");
+        let reward = layout::write(&layout::read(reward.as_bytes())?)?;
+        let tables = engine::engine_tables()?;
+        let profile = Profile::load(
+            &MemorySource::new()
+                .with(
+                    cs_profile::MANIFEST_ID,
+                    "name='viewer-fixture'\nversion='1.0.0'\nprofile_api='1.18'\n[parts]\nvalues=['quests_party_ui']",
+                )
+                .with(
+                    registry::ASSET_ID,
+                    "[quest_viewer]\nlayout='ui/viewer.cslayout'\n\
+                     [quest_reward]\nlayout='ui/reward.cslayout'\nplace='centre_on_show'",
+                )
+                .with(LAYOUT_ASSET, layout.as_bytes())
+                .with(REWARD_ASSET, reward.as_bytes())
+                .with("profile/ui/items.toml", "[iwn]\nicon_uv=[0.25,0,0.75,0.5]")
+                .with(
+                    "strings/en/items.toml",
+                    "'items.cannot_equip'='-'\n'items.destroy_confirm'='-'\n'items.count.quantity'='-'",
+                )
+                .with(
+                    "profile/ui/quests_party.toml",
+                    r#"
+[nqp.windows.quest_viewer.ids]
+img_tag_1='overlays/tag'
+img_shade_1='overlays/shade'
+[nqp.viewer]
+tags=[{when='id = 2',tag=true,shade=true}]
+"#,
+                ),
+            &engine::profile_schema()?,
+            &tables,
+        )?;
+        let mut content = FrontContent::empty(profile.clone())?;
+        content.item_profile = Some(ItemProfile::from_profile(profile.clone(), &tables)?);
+        content
+            .layouts
+            .insert(LAYOUT_ASSET.into(), layout::read(layout.as_bytes())?);
+        content
+            .layouts
+            .insert(REWARD_ASSET.into(), layout::read(reward.as_bytes())?);
+        content.font_roles = roles::read(b"[roles.ui]\nregular='fonts/fixture.ttf'")?;
+        content.fonts.hold(
+            cs_engine::sets::FrontSet::FrontEnd,
+            "fonts/fixture.ttf".parse()?,
+            (&include_bytes!("../../../../cs-testdata/fixtures/captures/regular.ttf")[..]).into(),
+        );
+        for (name, rows) in [
+            (
+                "items",
+                "[[row]]\nid=1\nname='fixture.need'\nicon='ui/need.ktx2'\n\
+                 [[row]]\nid=2\nname='fixture.reward'\nicon='ui/reward.ktx2'\n\
+                 [[row]]\nid=3\nname='fixture.bonus'\nicon='ui/bonus.ktx2'",
+            ),
+            ("quests", "[[row]]\nid=1\ntitle='fixture.training'"),
+            (
+                "quest_steps",
+                "[[row]]\nquest=1\nstep=1\nvariant=0\nneeds=[{kind='item',item=1,count=3}]\n\
+                 rewards=[{kind='item',item=2,count=1},{kind='item',item=3,count=1}]",
+            ),
+        ] {
+            let schema = tables.get(name).ok_or("missing quest table schema")?;
+            let compiled = source::compile_with_schema(
+                schema,
+                &format!("tables/{name}.toml"),
+                rows.as_bytes(),
+                &|table: &str, key: KeyRef<'_>| {
+                    if content
+                        .tables
+                        .get(table)
+                        .is_some_and(|table| table.get(key).is_some())
+                    {
+                        Lookup::Found
+                    } else {
+                        Lookup::Missing
+                    }
+                },
+                &Default::default(),
+            )
+            .map_err(|errors| format!("{name}: {errors:?}"))?;
+            content
+                .tables
+                .insert(name.into(), Table::from_bytes_expecting(&compiled.bytes, schema)?);
+        }
+        let mut front = FrontRuntime::new(
+            FrontOptions::default(),
+            profile,
+            Ok(content),
+            Box::new(StubConfig::default().into_port(3, "|")?),
+        )?;
+        front.screen = Screen::World;
+        Ok(front)
+    }
+
+    #[test]
+    fn quest_viewer_draws_group_overlays_above_reward_icons() -> TestResult {
+        use cs_ui::draw::{UiDrawList, UiTexture};
+
+        let mut front = quest_fixture()?;
+        let window = front.ui.windows.create(VIEWER, 1).ok_or("missing quest viewer")?;
+        front.ui.windows.show(window, false);
+        let selection = DialogQuest {
+            quest: 1,
+            step: 1,
+            variant: 0,
+        };
+        for selection in [Some(&selection), None] {
+            front.draw_dialogue_viewer(selection, 0, "", &[]);
+            let tree = &front
+                .ui
+                .windows
+                .window(window)
+                .ok_or("missing quest viewer")?
+                .tree;
+            for group in ["tag", "shade"] {
+                let root = tree.find(["overlays", group]).ok_or("missing overlay group")?;
+                let &image = tree
+                    .node(root)
+                    .and_then(|node| node.children().first())
+                    .ok_or("missing overlay child")?;
+                assert!(
+                    tree.node(image)
+                        .ok_or("missing overlay image")?
+                        .control_id
+                        .is_empty()
+                );
+                assert_eq!(tree.is_visible(root), selection.is_some());
+                assert_eq!(tree.is_visible(image), selection.is_some());
+            }
+            let mut list = UiDrawList::default();
+            front.draw_ui(&mut list);
+            let layers: Vec<_> = list
+                .quads
+                .iter()
+                .filter_map(|quad| match &quad.texture {
+                    UiTexture::GlyphAtlas(_) if quad.colour == 0xff112233 => Some("count"),
+                    texture => texture.asset_id(),
+                })
+                .collect();
+            let expected = if selection.is_some() {
+                [
+                    "ui/tag.ktx2",
+                    "ui/tag-detail.ktx2",
+                    "ui/shade.ktx2",
+                    "count",
+                    "ui/frame.ktx2",
+                    "ui/need.ktx2",
+                    "count",
+                    "ui/reward.ktx2",
+                    "ui/bonus.ktx2",
+                    "ui/tag.ktx2",
+                    "ui/tag-detail.ktx2",
+                    "ui/shade.ktx2",
+                ]
+                .as_slice()
+            } else {
+                ["ui/frame.ktx2"].as_slice()
+            };
+            assert_eq!(layers, expected);
+        }
+        Ok(())
+    }
+
+    /// The viewer and reward windows of [`quest_fixture`], the viewer shown at `viewer_at`.
+    fn quest_windows(front: &mut FrontRuntime, viewer_at: [i32; 2]) -> TestResult<(WindowId, WindowId)> {
+        let viewer = front.ui.windows.create(VIEWER, 1).ok_or("missing quest viewer")?;
+        let reward = front.ui.windows.create(REWARD, 1).ok_or("missing quest reward")?;
+        front.ui.windows.show(viewer, false);
+        front.ui.windows.move_to(viewer, viewer_at);
+        Ok((viewer, reward))
+    }
+
+    fn origin(front: &FrontRuntime, id: WindowId) -> TestResult<[i32; 2]> {
+        let [x, y, _, _] = front.ui.windows.window(id).ok_or("missing window")?.rect();
+        Ok([x, y])
+    }
+
+    /// The `centre_on_show` origin of the 120 × 80 reward layout in the fixture's viewport.
+    fn reward_centre(front: &FrontRuntime) -> [i32; 2] {
+        let [width, height] = front.ui.windows.viewport().map(|side| side as i32);
+        [(width - 120) / 2, (height - 80) / 2]
+    }
+
+    fn item_rewards(front: &FrontRuntime, items: &[u32]) -> Vec<Reward> {
+        items
+            .iter()
+            .map(|&item| front.nqp_reward("item", item, Some(1), false))
+            .collect()
+    }
+
+    #[test] // NQP-046, LAY-041 (Q-1565): every reward list centres the window by its full layout.
+    fn nqp_046_reward_window_is_centred_on_every_reward_list() -> TestResult {
+        let mut front = quest_fixture()?;
+        let (_, reward) = quest_windows(&mut front, [7, 9])?;
+        // A dialogue fill while the reward window is hidden: the viewer is open and filled.
+        front.draw_dialogue_viewer(None, 0, "", &[]);
+        let centre = reward_centre(&front);
+        let [x, y] = centre;
+        for (items, bottom) in [(&[2][..], 15), (&[2, 3][..], 30)] {
+            let rewards = item_rewards(&front, items);
+            front.draw_nqp_rewards(&rewards);
+            let window = front.ui.windows.window(reward).ok_or("missing quest reward")?;
+            assert!(window.visible());
+            assert_eq!(window.rect(), [x, y, x + 120, y + 80], "{items:?}");
+            // `group_bottom` moved under the last group without changing the placed rectangle.
+            let group_bottom = front
+                .nqp_control(REWARD, "group_bottom")
+                .ok_or("missing group_bottom")?;
+            let moved = window.tree.node(group_bottom).ok_or("missing group_bottom")?.rect;
+            assert_eq!(moved[1], y + bottom, "{items:?}");
+            // The player drags it away; the next reward list, while it is still open, places it again.
+            front.ui.windows.move_to(reward, [5, 5]);
+        }
+        Ok(())
+    }
+
+    #[test] // NQP-044 (Q-1565): only a dialogue fill while the reward window is shown moves it.
+    fn nqp_044_reward_moves_beside_the_viewer_only_on_a_dialogue_fill_while_shown() -> TestResult {
+        let mut front = quest_fixture()?;
+        let (viewer, reward) = quest_windows(&mut front, [7, 9])?;
+        let centre = reward_centre(&front);
+        let [width, height] = front.ui.windows.viewport().map(|side| side as i32);
+        // The viewer re-centres for its height, which ends at `group_bottom` (100 px when no group is used).
+        let viewer_centre = [(width - 100) / 2, (height - 100) / 2];
+        // Opening the reward window next to an open, filled viewer leaves it centred.
+        front.draw_dialogue_viewer(None, 0, "", &[]);
+        front.ui.windows.move_to(viewer, [7, 9]);
+        let rewards = item_rewards(&front, &[2]);
+        front.draw_nqp_rewards(&rewards);
+        assert_eq!(origin(&front, reward)?, centre);
+        // A journal or guide fill does not move it.
+        front.draw_nqp_viewer(None, String::new(), 0, None);
+        assert_eq!(origin(&front, reward)?, centre);
+        assert_eq!(origin(&front, viewer)?, viewer_centre);
+        // A dialogue fill does: top-left at the viewer's top-right from before the viewer re-centres.
+        front.ui.windows.move_to(viewer, [7, 9]);
+        front.draw_dialogue_viewer(None, 0, "", &[]);
+        assert_eq!(origin(&front, reward)?, [7 + 100, 9]);
+        assert_eq!(origin(&front, viewer)?, viewer_centre);
+        // Not while the reward window is hidden.
+        front.ui.windows.hide_immediately(reward);
+        front.ui.windows.move_to(reward, [3, 4]);
+        front.ui.windows.move_to(viewer, [7, 9]);
+        front.draw_dialogue_viewer(None, 0, "", &[]);
+        assert_eq!(origin(&front, reward)?, [3, 4]);
+        Ok(())
+    }
+
+    #[test] // UIS-065, IWN-004 (Q-1565): quest window icons sample `iwn.icon_uv`, never the whole texture.
+    fn uis_065_quest_window_icons_sample_the_item_icon_uv() -> TestResult {
+        use cs_ui::draw::{UiDrawList, UiTexture};
+
+        let mut front = quest_fixture()?;
+        let (_, reward) = quest_windows(&mut front, [0, 0])?;
+        let selection = DialogQuest {
+            quest: 1,
+            step: 1,
+            variant: 0,
+        };
+        front.draw_dialogue_viewer(Some(&selection), 0, "", &[]);
+        let rewards = item_rewards(&front, &[2]);
+        front.draw_nqp_rewards(&rewards);
+        // Keep the two windows apart so both draw every icon.
+        front.ui.windows.move_to(reward, [600, 600]);
+        let mut list = UiDrawList::default();
+        front.draw_ui(&mut list);
+        let icons: Vec<_> = list
+            .quads
+            .iter()
+            .filter_map(|quad| match &quad.texture {
+                UiTexture::MappedAsset { id, .. } => Some((id.as_str(), quad.uv)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            icons,
+            [
+                ("ui/need.ktx2", ICON_UV),
+                ("ui/reward.ktx2", ICON_UV),
+                ("ui/bonus.ktx2", ICON_UV),
+                ("ui/reward.ktx2", ICON_UV),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn t_nqp_06_available_markers_respect_zero_experience_level() {
+        use crate::{
+            front::{
+                FrontOptions,
+                messages::{CharacterState, CharacterSummary},
+                roles::FrontContent,
+                screens::world::WorldPlayer,
+                stub::StubConfig,
+            },
+            session::messages::EntityKind,
+            world::entities::WorldEntities,
+        };
+        use cs_formats::table::{KeyRef, Lookup, Table, source};
+        use cs_profile::{Profile, engine};
+
+        let tables = engine::engine_tables().unwrap();
+        let profile = Profile::defaults(&engine::profile_schema().unwrap(), &tables);
+        let mut content = FrontContent::empty(profile.clone()).unwrap();
+        for (name, rows) in [
+            (
+                "quests",
+                "[[row]]\nid=1\ntitle='fixture.training'\ngiver=[{template=7}]",
+            ),
+            ("quest_steps", "[[row]]\nquest=1\nstep=1\nvariant=0"),
+        ] {
+            let schema = tables.get(name).unwrap();
+            let compiled = source::compile_with_schema(
+                schema,
+                &format!("tables/{name}.toml"),
+                rows.as_bytes(),
+                &|_: &str, _: KeyRef<'_>| Lookup::Found,
+                &Default::default(),
+            )
+            .unwrap();
+            content.tables.insert(
+                name.to_owned(),
+                Table::from_bytes_expecting(&compiled.bytes, schema).unwrap(),
+            );
+        }
+        let mut world = WorldEntities::new(&profile, 1);
+        for (id, template) in [(11, 7), (12, 8)] {
+            let spawn = ServerMessage::EntitySpawn {
+                id,
+                kind: EntityKind::Npc,
+                template,
+                name: format!("NPC {id}"),
+                position: [0.0; 3],
+                heading: 0.0,
+                nation: 1,
+                level: 1,
+                hp_pct: 100,
+                state: 0,
+                appearance: vec![],
+                equipment: vec![],
+                zone_object: None,
+                form: None,
+                player: None,
+                wear: None,
+                social: None,
+                standing: None,
+                companion: None,
+                reach_radius: None,
+                arrival: None,
+            };
+            assert!(world.observe(&spawn, &content, 0.0));
+        }
+        let generation = world.store.get(11).unwrap().generation;
+        let mut front = FrontRuntime::new(
+            FrontOptions::default(),
+            profile,
+            Ok(content),
+            Box::new(StubConfig::default().into_port(3, "|").unwrap()),
+        )
+        .unwrap();
+        front.player = Some(WorldPlayer {
+            zone: 1,
+            position: [0.0; 3],
+            heading: 0.0,
+            time_of_day: 12.0,
+            tick: 0,
+            tick_rate: 20,
+            character: Box::new(CharacterState {
+                summary: CharacterSummary {
+                    id: 1,
+                    name: "Player".into(),
+                    nation: 1,
+                    race: 1,
+                    class: 1,
+                    level: 1,
+                    zone: 1,
+                    appearance: vec![],
+                    equipment: vec![],
+                },
+                hp: 1,
+                hp_max: 1,
+                mp: 0,
+                mp_max: 0,
+                stats: vec![],
+                experience: 0,
+                experience_next: 0,
+                flags: 0,
+                social: None,
+            }),
+        });
+        front.world_entities = Some(world);
+        front.refresh_nqp_markers();
+        assert_eq!(
+            front.nqp.quests.markers,
+            BTreeMap::from([(11, (generation, "quest_available"))])
+        );
+        let source = cs_profile::MemorySource::new()
+            .with(cs_profile::MANIFEST_ID,
+                "name='marker-fixture'\nversion='1.0.0'\nprofile_api='1.14'\n[parts]\nvalues=['quests_party_ui']")
+            .with("profile/ui/quests_party.toml", "[nqp.markers]\nhide_zero_experience_at=1");
+        front.content.profile = Profile::load(&source, &engine::profile_schema().unwrap(), &tables).unwrap();
+        front.refresh_nqp_markers();
+        assert!(front.nqp.quests.markers.is_empty());
+        front.player.as_mut().unwrap().character.summary.level = 2;
+        front.refresh_nqp_markers();
+        assert_eq!(
+            front.nqp.quests.markers,
+            BTreeMap::from([(11, (generation, "quest_available"))])
+        );
+    }
+
+    #[test]
+    fn hlp_011_hiding_sets_the_remembered_tab_by_cause() {
+        let (mut front, _) = super::super::helper_tests::front(
+            "",
+            "[nqp.helper]\ntabs=[{tab='quests',groups=['quests']},{tab='help',groups=['list']}]\n\
+             reopen={close='first_keep_talk',escape='keep'}",
+            &[],
+        );
+        // (cause, next tab, talk kept) from tab 1. Defaults: `first`, except `toggle_keep` and `other` (`keep`).
+        for (cause, tab, keep_talk) in [
+            ("close", 0, true),
+            ("escape", 1, true),
+            ("toggle", 0, false),
+            ("toggle_keep", 1, true),
+            ("other", 1, true),
+        ] {
+            front.nqp.quests.tab = 1;
+            front.remember_nqp_tab(cause);
+            assert_eq!(front.nqp.quests.tab, tab, "{cause}");
+            assert_eq!(front.nqp.quests.keep_journal_talk, keep_talk, "{cause}");
+            assert_eq!(front.nqp.quests.journal, None, "{cause}");
+        }
+    }
+}

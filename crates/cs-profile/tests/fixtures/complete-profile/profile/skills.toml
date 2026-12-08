@@ -1,0 +1,138 @@
+repeat_statuses = ["staggered"]
+weapon_kinds = [{ name = "skill_grip", right = [1], min_weight = 10 }]
+icon_uv = [0.125, 0.125, 0.875, 0.875]
+range_margin = 0.5
+range_target_radius = true
+range_caster_radius = true
+range_margin_ground = 0.25
+range_tolerance = 1.5
+area_target_radius = true
+area_skip_protected = true
+move_tolerance = 0.15
+cooldown_tolerance = 0.05
+global_cooldown = 0.5
+miss_resets_cooldown = true
+cast_while_protected = true
+background_max = 2
+hit_report_early = 0.25
+ground_hit_radius = 1.5
+over_time_max = 8
+statuses_max = 16
+stun_status = "staggered"
+cooldowns_persist = true
+auto_attack = [{ weapon_kinds = [3], classes = [1], skill = 2, hand = "left" }]
+auto_attack_gap = 0.25
+busy_through_action = true
+auto_attack_on_fail = "continue"
+interrupt_on = "strikes_and_flagged"
+stealth_despawn_delay = 0.2
+
+reset_hotkeys = "keep"
+class_change_hotkeys = "validate"
+check_order = ["dead", "target", "rule.fixture", "sight", "rule"]
+sight_affects = ["enemies", "npcs"]
+sight_short = 0.4
+sight_ignore_zones = [14]
+aim_ring_shrink = 1.0
+queue_classes = [1]
+predict = false
+request_timeout = 3.0
+stretch_min = 0.15
+npc_cast_action = "prepare"
+npc_release_action = "release"
+release_sounds = [{ weapon_kinds = [2], sound = 4 }]
+landing_wait = 0.5
+stunned_action = "stunned"
+class_change_effects = [{ nation = 0, effect = 0 }]
+
+[window]
+ids = { points_free = "unspent", slot_0 = "first_slot" }
+search = ["panel", "root"]
+blocked_by = ["trade"]
+closes = ["inventory"]
+wheel_up_previous = false
+pages = 2
+rebuild_keeps_page = false
+blink_pages = [1]
+slots = 4
+slot_area_kind = 10
+show = [{ classes = [1], controls = ["class_banner"] }]
+unknown_icon = ""
+disabled_colour = 0xff707070
+cooldown_pie = true
+
+[class_window]
+ids = { message = "offer_text" }
+search = ["root"]
+
+[tooltip]
+lines = [{ control = "tip_0", source = "description" }]
+weapon_texts = [{ kinds = [2], any = false, string = "skills.tooltip.fixture_weapon" }]
+drag_colour = 0xff8080ff
+
+[messages]
+colour_error = 0xffff3b3b
+colour_state = 0xffffff00
+unknown = ""
+not_known = ""
+dead = ""
+stunned = ""
+silenced = ""
+state = ""
+busy = { silent = true }
+cooldown = ""
+zone = ""
+form = ""
+weapon = ""
+no_mp = ""
+no_hp = ""
+no_item = ""
+no_target = ""
+bad_target = ""
+too_far = ""
+already = ""
+not_allowed = ""
+other = ""
+known = ""
+mp = ""
+hp = ""
+item = ""
+target = ""
+range = ""
+sight = ""
+repeat = ""
+rule = ""
+no_weapon = ""
+cooldown_group = ""
+
+[buffs]
+item_icon = false
+
+[hotkeys]
+count_effect = "outline"
+mouse_frames = []
+mouse_frame_time = 0.1
+mouse_alpha = 0.8
+
+[hotkeys.window]
+ids = { page = "page_label" }
+search = ["root"]
+layout_button = "rotate"
+page_up = "previous"
+page_down = "next"
+start_layout = 1
+frame_over_slots = true
+
+[hotkeys.cooldown]
+segments = 12
+per_group = false
+clockwise = false
+colour = 0x88404040
+shape = "square"
+ready_sound = 0
+flash_frames = []
+flash_frame_time = 0.05
+flash_alpha = 0.5
+
+[aim]
+marker_effect = ""

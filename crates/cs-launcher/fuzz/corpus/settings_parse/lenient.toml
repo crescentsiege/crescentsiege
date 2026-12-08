@@ -1,0 +1,15 @@
+format = 1
+language = "ko"
+bandwidth_kib = -1
+connections = 50
+on_play = 3
+extra = { version = 2 }
+
+[download]
+tries = "more"
+retry_s = 100.0
+mirror = "other"
+
+[[realm]]
+id = "bad/realm"
+label = "Invalid"

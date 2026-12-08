@@ -1,0 +1,7 @@
+column = [
+    { name = "id", type = "u32", key = true, max = 65535 },
+    { name = "nation", type = "u8" },
+    { name = "zone", type = "ref", table = "zones" },
+    { name = "area", type = "array<f32, 4>" },
+    { name = "heading", type = "f32", nullable = true },
+ ]

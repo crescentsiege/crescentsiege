@@ -1,0 +1,13 @@
+format = 1
+lay = "minimise"
+
+[download]
+tries = 1
+
+[[realm]]
+id = "alpha"
+label = "Alpha"
+source = "at://o.te5t/al?sreal								age	m																					{								&																					m"
+
+[[realm]]
+iel = " Bravo"

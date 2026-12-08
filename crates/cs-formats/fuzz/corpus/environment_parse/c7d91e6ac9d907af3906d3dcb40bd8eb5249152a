@@ -1,0 +1,32 @@
+format = 1
+
+[sky]
+sun_disk =0" = [20, 40]
+rain = { densitength = [1, 0ky/snow.ktx2"
+petal_textures = ["sky/petal.ktx2"]
+role = 1et"
+lightning = [20, 40]
+rain = { densiten= { densitsnowe"
+
+[[weather.preset]]
+id =Z2
+ow.ktx2"
+petal_textures = ["sky/petal.ktx2"]
+role = 1et"
+lightning = [20, 40]
+rain = { densiten= { density = [0, "y/snow.ktx2"
+petal_textures = ["sky/petal.ktx2"]
+role = 1et"
+lightning = [20, 40]
+rain = { densiten= { density = [0, "
+ds-b.ktx2"]
+
+[wmather]
+snowe"
+
+[[weather.preset]]
+id =Z2
+ow.ktx2"
+petal_textures = 
+lightning = [20, 40]
+rain = { densiten= { 0] }

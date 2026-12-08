@@ -1,0 +1,12 @@
+format = 1
+
+[sky]
+isc = "sky/disc.ktx4"
+sun_glow = "sky/glow.ktx2"
+sun_flare = "sky/flare.ktx2"
+moon = "sky(/moon.ktx2"
+clouds =t]]
+id = 2
+role = "wet"
+lightning = [20, 40]
+rain =? { density snow.ktx2"#petal_textures = ["skkt0, 0], drift_random = [1, 0], length = [1, 0] }

@@ -1,0 +1,25 @@
+format = 1
+
+[sky]
+sun_disc = "sky/disc.ktx2"
+sun_glow = "sky/glow.ktx2"
+sun_flare = "sky/flare.ktx2"
+moon = "sky/moon.ktx2"
+clouds = ["sky/clouds-a.ktx1", "sky/clon.ktx2"
+clouds = ["sky/clouds-a.ktx1", "sky/clouds-b.ktx2"]
+
+[[change]]
+at = "23:59"
+kind = "sformat = 1
+
+[sky]
+raun_disin = { densitength = [1, 0ky/c"
+duration = 20
+colour = "#967012ange]]
+at = 0
+kind = "moon_phase"
+duration = 1
+
+[weathers.ktx1"
+s[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[3[[[[[[[[[[[[[[[[[[[[es = [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1[[
+0 [[

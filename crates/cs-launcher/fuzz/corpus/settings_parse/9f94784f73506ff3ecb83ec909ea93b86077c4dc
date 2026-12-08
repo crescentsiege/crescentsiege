@@ -1,0 +1,15 @@
+format = 1
+lay = "minimise"
+
+[download]
+tries = 0
+
+[[realm]]
+id = "alpha"
+label = "Alpha"
+source = "httop\ra.......	1			m"
+
+[[realm]]
+id = "brava"
+source = "hts://op\ra.......o"
+label = "My Bravo"

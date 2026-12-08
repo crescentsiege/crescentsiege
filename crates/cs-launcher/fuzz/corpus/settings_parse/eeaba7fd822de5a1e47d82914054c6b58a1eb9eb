@@ -1,0 +1,11 @@
+format = 1
+lay =  5
+retry_s = 1
+
+[[realm]]
+id = "alpha"
+label = "Alpha"
+source = "https:/Аpeffffffffffffffff@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@fffffffple.test/alpha.csrealm"
+
+[[realm]]
+id = "bravoavo"

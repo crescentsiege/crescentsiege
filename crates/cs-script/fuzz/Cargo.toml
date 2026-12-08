@@ -1,0 +1,23 @@
+[package]
+name = "cs-script-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0 OR MIT"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.10"
+cs-script = { path = ".." }
+
+# Not part of the engine workspace (see the root Cargo.toml `exclude`).
+[workspace]
+
+[[bin]]
+name = "rule_script"
+path = "fuzz_targets/rule_script.rs"
+test = false
+doc = false
+bench = false

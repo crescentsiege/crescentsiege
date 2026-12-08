@@ -1,0 +1,8 @@
+format = 1
+
+[sky]
+sun_dformat = 1
+
+[sky]
+un_disc = "sky/disc.ktx2"
+sun_glow = "sky/glow.ktxi2"

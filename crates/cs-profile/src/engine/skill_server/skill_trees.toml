@@ -1,0 +1,9 @@
+column = [
+    { name = "id", type = "u32", min = 0, max = 65535, key = true },
+    { name = "label", type = "text" },
+    { name = "description", type = "text", nullable = true },
+    { name = "classes", type = "list<u16>", max_items = 64, default = [] },
+    { name = "page", type = "u8", min = 0, max = 15, default = 0 },
+    { name = "button", type = "u8", min = 0, max = 31, default = 0 },
+    { name = "forms", type = "list<u32>", max_items = 32, default = [] },
+]

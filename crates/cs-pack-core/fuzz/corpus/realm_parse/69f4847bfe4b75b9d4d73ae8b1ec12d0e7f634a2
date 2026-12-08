@@ -1,0 +1,11 @@
+id = "fuzz-realm"
+name = "Synthetim"
+content_url = "htpst:/'?ontent.exampl'e.invalid/"
+content_keys = []
+build_url = "http:gggggggxample.inval/.."
+build_keys = []
+login = { host = "lvvvvvvvv000000000001509234082valid", port = 15100 }
+tls_pins = [
+    "AAAAAAAAAAAGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    "//////////////////////////////////////////8=",
+]

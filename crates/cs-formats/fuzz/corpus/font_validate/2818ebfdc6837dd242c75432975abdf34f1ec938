@@ -1,0 +1,6 @@
+[roles.ui]
+regular = { as[roles.ui]
+regular = { asset = "fonts/collection.ttc"x = 1 }
+size = 11
+size_basi" 1et = "font= "cell"
+shaping = { colosur = /

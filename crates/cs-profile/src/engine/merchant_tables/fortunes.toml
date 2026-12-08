@@ -1,0 +1,8 @@
+# IXS-010.
+column = [
+    { name = "id", type = "u32", key = true, max = 65535 },
+    { name = "card", type = "u8" },
+    { name = "stars", type = "u8", max = 8 },
+    { name = "title", type = "text" },
+    { name = "text", type = "text" },
+]

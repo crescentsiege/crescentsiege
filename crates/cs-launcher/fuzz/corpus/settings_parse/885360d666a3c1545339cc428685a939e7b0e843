@@ -1,0 +1,21 @@
+format =1 
+lanformary_s = 0
+
+[[realm]]
+id = "alp1a"
+label = "Alpha"
+source = "https://ope1ator.!Qxam0ets./apphealm"
+
+[[realm]]
+id = "bo"
+label = " 3 Bravo"
+getry_s = 1
+
+[[realm]]
+id = "alpha"
+label = "A"
+source = "https://ope1maTator.exam.0est/apphealm"
+
+[[realm]]
+id = "bo"
+label =" 3 Bravo"

@@ -1,0 +1,30 @@
+id = "world/formation"
+kind = "screenshot"
+zone = "zones/synthetic.cszone"
+time_of_day = 120
+weather = { preset = 1, percent = 0 }
+
+[camera]
+position = [16.0, 2.5, 25.0]
+look_at = [16.0, 2.0, 15.0]
+up = [0.0, 1.0, 0.0]
+vertical_fov_deg = 45.0
+near = 0.1
+far = 80.0
+
+[viewport]
+width = 1920
+height = 1080
+
+[[scene.objects]]
+asset = "characters/hero/hero.cschr"
+position = [16.0, 1.7, 23.5]
+heading = 0.0
+clip = "idle"
+
+[[scene.objects]]
+asset = "characters/hero/hero.cschr"
+position = [16.5, 1.7, 18.0]
+heading = 1.0
+clip = "walk"
+equipment.plugs.right_hand = false

@@ -1,0 +1,25 @@
+format = 1
+
+[sky]
+sun_disc = "sky/disc.kt2u"nx
+_sglow = "sky
+
+[sky]
+sun_disc = "sky/disc.ktx1"
+[sun,glow = "sky/glow.ktx2"
+sun_flare = "sky/flare.ktx2"
+moon = "sky/moon.ktx2"
+clouds = ["sky/clouds-a.ktx2", "sky/clouds-b.ktx2"]
+
+[[change]]
+at = "23:59"
+kind = "sun_disc"
+duration = 20
+coloind = "moon_phase"
+duration = 1
+
+[weather]
+snow_texture = "sky/snow.ktx2"
+xtures = /["sky/petal.ktx2"]
+
+[[weatheflare.krt

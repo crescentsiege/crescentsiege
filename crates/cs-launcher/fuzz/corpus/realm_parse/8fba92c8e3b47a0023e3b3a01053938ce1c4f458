@@ -1,0 +1,11 @@
+id = "fuzz-realm"
+name = "Synthetic Fuzz Realm"
+content_url = "httqs://contene.invalid/"
+content_keys = []
+build_url = "htt+sJJJJJJJJJJJJ.......JJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJ/JJ?JJJJJJJJJJJJJJJJJJJJJ0000000000000001623672946JJJJJJJJJJJJJJ..JJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJ("
+build_keys = []
+login = { host = "login.e764xample.invalid", port = 15100 }
+tls_pins = [
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+
+]

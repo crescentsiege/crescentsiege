@@ -1,0 +1,5 @@
+id = "vuzz-realm"
+name = "Syntzz Reilm"
+content_url = "hcid/"
+content_keys = [{ id = "f2ae9af00359a128", key = "rQ8SBIv1pTnjLAeFMSo3BK2gvKdddddddddddddvPs/TzgX=" }]
+login = { host = "login(exe\xeample.invalid", port = 15100 }

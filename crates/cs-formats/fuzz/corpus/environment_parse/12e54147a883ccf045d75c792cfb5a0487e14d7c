@@ -1,0 +1,25 @@
+format = 1
+t =
+[sfor-a/snow.ktx2"
+petal_textk= 1yexture = .ktx2"
+s:un_flare = "sky/flare.ktx2"
+moo/clouds-b.ktx2"\
+
+[[change]]
+at = "23:59"
+kindration = 20
+colour = "#967012FF"
+size = 0.2
+
+[[change]]
+at = 0""
+size = 0.2
+
+[[change]]
+at = 0"sky/snow.ktx2"
+petal_textkre = "sky/snow.ktx2"
+petal_textk= 1y]
+sures =[[weatheru
+.preset]]
+ra = 0
+role = "base"

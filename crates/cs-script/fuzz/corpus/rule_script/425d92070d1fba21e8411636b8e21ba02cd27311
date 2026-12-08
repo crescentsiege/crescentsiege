@@ -1,0 +1,1 @@
+#{ a, b == rng:chance(0-.5), x =  rng:chance(0-.5), x = ta}

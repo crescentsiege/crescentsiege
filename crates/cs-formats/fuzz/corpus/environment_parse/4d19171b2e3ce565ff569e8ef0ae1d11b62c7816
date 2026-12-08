@@ -1,0 +1,9 @@
+foformat  1
+
+[sky]
+sun_disc = "sky/2", "sk= "23:59"
+kind = "sun_dismoon.ds-a.ktx2", "sk= "23:59"
+kind = "sun_disc"
+duray/csc = "sky/2", "sk= "23:59"
+kind = "sun_dismoon.ds-a.ktx2", "sk= "23:59"
+kind = "sun_d_dismoon.ds-a.ktx2", "sk=  20x

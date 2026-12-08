@@ -1,0 +1,27 @@
+[package]
+name = "cs-bot"
+description = "Headless scripted client for the Crescent Siege server."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+dev-plaintext = ["cs-net/dev-plaintext"]
+# `Bot::over`: the bot on any byte stream, through cs-net's in-memory transport (TST-007).
+testing = ["cs-net/testing", "dep:tokio"]
+
+[dependencies]
+cs-net = { path = "../cs-net" }
+cs-proto = { path = "../cs-proto" }
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", default-features = false, features = ["io-util"], optional = true }
+
+[dev-dependencies]
+cs-net = { path = "../cs-net", features = ["testing"] }
+tokio = { version = "1.54.1", default-features = false, features = ["io-util", "macros", "rt", "test-util"] }

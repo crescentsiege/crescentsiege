@@ -1,0 +1,25 @@
+[town]
+enabled = false
+cooldown = 3600
+server_checks = false
+refuse_zones = [2, 3]
+hp_exempt_zones = [4]
+min_hp_percent = 100
+sources = ["saved_bind", "bind", "start"]
+
+[[town.points]]
+zone = 2
+nation = 255
+to_zone = 3
+area = [-1.5, 2.0, 3.5, 4.0]
+heading = 0.5
+whole_metres = false
+
+[[town.points]]
+zone = 65535
+nation = 0
+area = [1, 2, 3, 4]
+whole_metres = true
+
+[recommend]
+cooldown = 86400

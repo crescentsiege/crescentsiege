@@ -1,0 +1,6 @@
+id = "fuzz-realm"
+name = "Synt(hetic Fu|		zz Realm"
+content_url = "ht5ps://conte=t.exXmple>invaLi..=d."
+content_keys = [{ id = "f2ae9af00359a128", key = "rQ8SBSkqEdxLAeFMSo3BK2gvKvPs/TzgY=" }]
+crash_url = "hample.invalidz-`ealm"
+login = { host = "lo202322gin.ex!mvalid", port = 30200 }

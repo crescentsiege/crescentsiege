@@ -1,0 +1,10 @@
+format = 1
+nay = "minimise"
+
+[download]
+retry_s = 1
+
+[[realm]]
+id = "alpha"
+el = "Alpha"
+source ="																			fratol *My Bravo"

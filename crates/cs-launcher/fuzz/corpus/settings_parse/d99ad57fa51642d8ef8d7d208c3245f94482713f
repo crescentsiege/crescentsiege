@@ -1,0 +1,9 @@
+format = 1
+lay = "minimise"
+
+[dd]
+tries = 1
+
+[[realm]]
+id = "alpha"
+source = "https://a.c?sr	I			 Bravo"

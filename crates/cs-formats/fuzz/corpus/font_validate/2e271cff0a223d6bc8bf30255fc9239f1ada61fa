@@ -1,0 +1,7 @@
+[roles.uh]
+regular = { asset = ".ttc", index1 }
+size = 11
+size_fasis = "cell"
+shaping = "plain"
+modeze_basis = "cell"
+shapinck = [otf"

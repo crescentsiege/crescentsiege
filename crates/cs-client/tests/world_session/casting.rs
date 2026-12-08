@@ -1,0 +1,2421 @@
+//! Stub-driven SKC acceptance with fixed world frames and synthetic animation/effect assets.
+
+use super::*;
+use cs_client::{
+    session::skills::{
+        CooldownEntry, CooldownKey, SkillCode, SkillHit, SkillHitResult, SkillInterruptedReason, StatusEntry,
+    },
+    skills::cast::CastVisual,
+};
+use cs_formats::{
+    character::{
+        Clip, ClipEvent, ClipTable, EventKind, Skeleton, Timeline,
+        descriptor::Layers,
+        skeleton::{Joint, JointTransform},
+        timeline::{Channel, ChannelKeys, TimelineNode},
+    },
+    table::{KeyRef, Lookup, RowInput, Table, TableBuilder},
+};
+use cs_world::animation::{Animation, SpeedLimits};
+
+fn row(id: u32) -> RowInput<()> {
+    RowInput::new(())
+        .with("id", id)
+        .with("name", "skills.fixture")
+        .with("range", 20.0)
+}
+
+fn table(name: &str, rows: Vec<RowInput<()>>) -> Table {
+    let engine = engine_tables().unwrap();
+    let schema = engine.get(name).unwrap();
+    let mut builder = TableBuilder::new(schema);
+    for row in rows {
+        assert!(builder.push_row(row), "{:?}", builder.errors());
+    }
+    let compiled = builder.finish(&|_: &str, _: KeyRef<'_>| Lookup::Found).unwrap();
+    Table::from_bytes_expecting(compiled.bytes(), schema).unwrap()
+}
+
+fn source(settings: &str) -> cs_profile::MemorySource {
+    fixture::source(false, false)
+        .unwrap()
+        .with(
+            cs_profile::MANIFEST_ID,
+            "name='cast-test'\nversion='1.0.0'\nprofile_api='1.7'\n[parts]\nvalues=['skills']",
+        )
+        .with("profile/skills.toml", settings)
+        .with(
+            "strings/en/skills.toml",
+            r#"
+"skills.class.offer" = "Offer"
+"skills.fixture" = "Fixture"
+"skills.messages.using" = "Fire {name}"
+"skills.messages.busy" = "Busy {name}"
+"skills.messages.dead" = "Dead {name}"
+"skills.messages.state" = "State {name}"
+"skills.messages.cooldown_group" = "Group {name}"
+"skills.messages.cooldown" = "Cooldown {name}"
+"skills.messages.zone" = "Zone {name}"
+"skills.messages.form" = "Form {name}"
+"skills.messages.known" = "Known {name}"
+"skills.messages.mp" = "MP {name}"
+"skills.messages.hp" = "HP {name}"
+"skills.messages.weapon" = "Weapon {name}"
+"skills.messages.no_weapon" = "Empty hands {name}"
+"skills.messages.item" = "Item {name}"
+"skills.messages.target" = "Target {name}"
+"skills.messages.bad_target" = "Wrong target {name}"
+"skills.messages.range" = "Range {name}"
+"skills.messages.sight" = "Sight {name}"
+"skills.messages.not_allowed" = "Refused {name}"
+"skills.messages.already" = "Already held {name}"
+"skills.messages.interrupted_target_lost" = "Lost {name}"
+"skills.class_mp" = "Class MP {name}"
+"#,
+        )
+}
+
+fn world() -> WorldScript {
+    WorldScript::new(OWN).at(0, target_spawn(OTHER, EntityKind::Monster, 0.0, 5.0, 2, 0))
+}
+
+fn posted(front: &FrontRuntime) -> Option<&str> {
+    front.hud()?.lines().back().map(|line| line.text.as_str())
+}
+
+fn casts(log: &Recording) -> Vec<ClientMessage> {
+    log.messages()
+        .into_iter()
+        .map(|entry| entry.message)
+        .filter(|message| matches!(message, ClientMessage::SkillCast { .. }))
+        .collect()
+}
+
+fn request(seq: u16, skill: u32, target: Option<u32>) -> ClientMessage {
+    ClientMessage::SkillCast {
+        seq,
+        skill,
+        target,
+        point: None,
+        power: None,
+        status: None,
+        familiar: None,
+    }
+}
+
+#[test]
+fn t_skc_05_party_pick_prioritizes_self_target_and_row() {
+    for (target, party_row, range, in_view, expected) in [
+        (None, None, 1.0, true, Some(OWN)),
+        (Some(OTHER), None, 10.0, true, Some(OTHER)),
+        (Some(OTHER), None, 1.0, true, None),
+        (None, Some(OTHER), 1.0, true, Some(OTHER)),
+        (None, Some(OTHER), 1.0, false, Some(OTHER)),
+    ] {
+        let mut script = WorldScript::new(OWN);
+        if in_view {
+            script = script.at(0, target_spawn(OTHER, EntityKind::Player, 0.0, 9.0, 1, 0));
+        }
+        let (mut front, mut clock, log) = movement_session_from(script, &source(""), |content| {
+            let skill = RowInput::new(())
+                .with("id", 1u32)
+                .with("name", "skills.fixture")
+                .with("aim", "party_pick")
+                .with("affects", "party")
+                .with("range", range);
+            content
+                .tables
+                .insert("skills".into(), table("skills", vec![skill]));
+        });
+        step_player(&mut front, &mut clock);
+        front.set_world_party(vec![OWN, OTHER]);
+        front.set_skill_party_target(party_row);
+        front.request_cast(1, target);
+        step_player(&mut front, &mut clock);
+        if let Some(expected) = expected {
+            assert_eq!(casts(&log), [request(1, 1, Some(expected))]);
+        } else {
+            assert!(casts(&log).is_empty());
+            assert_eq!(posted(&front), Some("Range Fixture"));
+        }
+    }
+}
+
+#[test]
+fn t_skc_05_ordered_checks_and_class_message() {
+    use cs_client::session::messages::state_bits;
+
+    let cooldowns = ServerMessage::Cooldowns {
+        full: true,
+        entries: vec![
+            CooldownEntry {
+                key: CooldownKey::Group,
+                id: 8,
+                remaining: 50.0,
+                total: 50.0,
+            },
+            CooldownEntry {
+                key: CooldownKey::Skill,
+                id: 8,
+                remaining: 50.0,
+                total: 50.0,
+            },
+        ],
+    };
+    let cases = [
+        (
+            row(1),
+            Some(OTHER),
+            0,
+            Some(ServerMessage::Death {
+                id: OWN,
+                killer: None,
+            }),
+            "Dead Fixture",
+        ),
+        (row(2), Some(OTHER), state_bits::STUNNED, None, "State Fixture"),
+        (
+            row(3).with("cooldown_group", 8u16),
+            Some(OTHER),
+            0,
+            Some(cooldowns.clone()),
+            "Group Fixture",
+        ),
+        (row(8), Some(OTHER), 0, Some(cooldowns), "Cooldown Fixture"),
+        (
+            row(4).with("zones", vec![15u16]),
+            Some(OTHER),
+            0,
+            None,
+            "Zone Fixture",
+        ),
+        (
+            row(5).with("forms", vec![42u32]),
+            Some(OTHER),
+            0,
+            None,
+            "Form Fixture",
+        ),
+        (
+            row(6).with("required", 50u16),
+            Some(OTHER),
+            0,
+            None,
+            "Known Fixture",
+        ),
+        (
+            row(7).with("mp_cost", 10_000u32),
+            Some(OTHER),
+            0,
+            None,
+            "Class MP Fixture",
+        ),
+        (
+            row(9).with("hp_cost", 10_000u32),
+            Some(OTHER),
+            0,
+            None,
+            "HP Fixture",
+        ),
+        (
+            row(10).with("weapon_any", true),
+            Some(OTHER),
+            0,
+            None,
+            "Empty hands Fixture",
+        ),
+        (row(11).with("item", 32u32), Some(OTHER), 0, None, "Item Fixture"),
+        (row(12), None, 0, None, "Target Fixture"),
+        (
+            row(13).with("affects", "friends"),
+            Some(OTHER),
+            0,
+            None,
+            "Wrong target Fixture",
+        ),
+        (
+            RowInput::new(())
+                .with("id", 14u32)
+                .with("name", "skills.fixture")
+                .with("range", 0.0),
+            Some(OTHER),
+            0,
+            None,
+            "Range Fixture",
+        ),
+    ];
+    for ((skill, target, bits, event, expected), id) in cases
+        .into_iter()
+        .zip([1, 2, 3, 8, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14])
+    {
+        let mut script = world();
+        if bits != 0 {
+            script = script.at(
+                0,
+                ServerMessage::EntityState {
+                    id: OWN,
+                    state: bits,
+                    hp_pct: 100,
+                },
+            );
+        }
+        if let Some(event) = event {
+            script = script.at(0, event);
+        }
+        let source = source(
+            r#"[messages.no_mp]
+by_class=[{classes=[1],string='skills.class_mp'}]
+colour=0xff112233
+"#,
+        );
+        let (mut front, mut clock, log) = movement_session_from(script, &source, |content| {
+            content
+                .tables
+                .insert("skills".into(), table("skills", vec![skill]));
+        });
+        step_player(&mut front, &mut clock);
+        front.request_cast(id, target);
+        step_player(&mut front, &mut clock);
+        assert_eq!(posted(&front), Some(expected), "skill {id}");
+        assert!(casts(&log).is_empty(), "skill {id}");
+        if id == 7 {
+            assert_eq!(front.hud().unwrap().lines().back().unwrap().colour, 0xff112233);
+        }
+    }
+
+    for (order, expected) in [
+        ("['mp','zone','target']", "MP Fixture"),
+        ("['zone','mp','target']", "Zone Fixture"),
+    ] {
+        let source = source(&format!("check_order={order}"));
+        let (mut front, mut clock, log) = movement_session_from(world(), &source, |content| {
+            content.tables.insert(
+                "skills".into(),
+                table(
+                    "skills",
+                    vec![row(30).with("mp_cost", 10_000u32).with("zones", vec![15u16])],
+                ),
+            );
+        });
+        assert!(!front.skill_light_check(30));
+        front.request_cast(30, Some(OTHER));
+        step_player(&mut front, &mut clock);
+        assert_eq!(posted(&front), Some(expected));
+        assert!(casts(&log).is_empty());
+    }
+}
+
+#[test]
+fn t_skc_05_sight_ignore_and_ground_pick() {
+    for (ignore, expected) in [(false, 0), (true, 1)] {
+        let source = source(if ignore { "sight_ignore_zones=[14]" } else { "" });
+        let (mut front, mut clock, log) = movement_session_from(world(), &source, |content| {
+            content
+                .tables
+                .insert("skills".into(), table("skills", vec![row(1)]));
+        });
+        let mut picks = PickFixture::default();
+        picks.object_at(80, 0.5);
+        front.request_cast(1, Some(OTHER));
+        target_step(&mut front, &mut clock, &mut picks);
+        assert_eq!(casts(&log).len(), expected);
+        if !ignore {
+            assert_eq!(posted(&front), Some("Sight Fixture"));
+        }
+    }
+
+    let source = source("predict=false\n[aim]\nmarker_effect=42");
+    let (mut front, mut clock, log) = movement_session_from(world(), &source, |content| {
+        content.tables.insert(
+            "skills".into(),
+            table(
+                "skills",
+                vec![row(2).with("aim", "ground").with("aim_radius", 3.0)],
+            ),
+        );
+    });
+    let mut picks = PickFixture::default();
+    front.request_cast(2, None);
+    target_step(&mut front, &mut clock, &mut picks);
+    let aim = front.ground_aim().unwrap();
+    assert_eq!((aim.effect, aim.radius), (42, 3.0));
+    assert!(aim.fixed_at.is_none());
+    press_target(&mut front, &mut clock, &mut picks, KeyCode::Escape);
+    assert!(front.ground_aim().is_none());
+    assert!(casts(&log).is_empty());
+    front.request_cast(2, None);
+    target_step(&mut front, &mut clock, &mut picks);
+    click_target(&mut front, &mut clock, &mut picks, MouseButton::Left, 400.0);
+    let aim = front.ground_aim().unwrap();
+    assert!(aim.fixed_at.is_some());
+    assert!(
+        matches!(casts(&log).as_slice(), [ClientMessage::SkillCast { skill: 2, point: Some(point), .. }]
+        if Some(Vec3::from_array(*point)) == aim.point)
+    );
+    assert!(!log.messages().iter().any(|entry| matches!(
+        entry.message,
+        ClientMessage::MoveInput {
+            mode: MoveMode::Run,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn t_skc_05_repeat_is_silent_and_light_check_reacts_to_vitals() {
+    let statuses = vec![StatusEntry {
+        instance: 81,
+        status: 7,
+        skill: Some(11),
+        item: None,
+        beneficial: true,
+        remaining: Some(4.0),
+        total: Some(5.0),
+        cancellable: true,
+        form: None,
+        extended: false,
+    }];
+    let script = world()
+        .at(
+            0,
+            ServerMessage::SelfStats {
+                hp: 50,
+                hp_max: 50,
+                mp: 25,
+                mp_max: 50,
+                stats: vec![],
+                experience: 0,
+                hp_source: None,
+                attack_interval: None,
+            },
+        )
+        .at(
+            0,
+            ServerMessage::StatusUpdate {
+                full: true,
+                set: statuses,
+                removed: vec![],
+            },
+        )
+        .on_send(
+            ClientMessage::Emote { action: 5 },
+            [
+                (
+                    0,
+                    ServerMessage::StatusUpdate {
+                        full: false,
+                        set: vec![],
+                        removed: vec![81],
+                    },
+                ),
+                (
+                    0,
+                    ServerMessage::SelfStats {
+                        hp: 50,
+                        hp_max: 50,
+                        mp: 0,
+                        mp_max: 50,
+                        stats: vec![],
+                        experience: 0,
+                        hp_source: None,
+                        attack_interval: None,
+                    },
+                ),
+            ],
+        );
+    let (mut front, mut clock, log) = movement_session_from(script, &source(""), |content| {
+        content.tables.insert(
+            "skills".into(),
+            table(
+                "skills",
+                vec![row(11).with("aim", "self"), row(12).with("mp_cost", 1u32)],
+            ),
+        );
+        content.tables.insert(
+            "skill_effects".into(),
+            table(
+                "skill_effects",
+                vec![
+                    RowInput::new(())
+                        .with("skill", 11u32)
+                        .with("order", 0u8)
+                        .with("kind", "status")
+                        .with("status", 7u16),
+                ],
+            ),
+        );
+        content.tables.insert(
+            "statuses".into(),
+            table(
+                "statuses",
+                vec![
+                    RowInput::new(())
+                        .with("id", 7u16)
+                        .with("key", "fixture")
+                        .with("repeat_friendly", "refuse"),
+                ],
+            ),
+        );
+    });
+    step_player(&mut front, &mut clock);
+    let before = front.hud().unwrap().lines().len();
+    front.request_cast(11, None);
+    step_player(&mut front, &mut clock);
+    assert_eq!(front.hud().unwrap().lines().len(), before);
+    assert!(casts(&log).is_empty());
+    assert!(front.skill_light_check(12));
+    front.send_world(ClientMessage::Emote { action: 5 }).unwrap();
+    step_player(&mut front, &mut clock);
+    assert!(!front.skill_light_check(12));
+    front.request_cast(11, None);
+    step_player(&mut front, &mut clock);
+    assert_eq!(casts(&log), [request(1, 11, None)]);
+}
+
+#[test]
+fn t_skc_05_expired_cooldown_and_repeat_status_allowlist_are_independent() {
+    for (list, refused) in [("[]", true), ("['held']", true), ("['other']", false)] {
+        let ready = ServerMessage::Cooldowns {
+            full: false,
+            entries: vec![CooldownEntry {
+                key: CooldownKey::Skill,
+                id: 11,
+                total: 1.0,
+                remaining: 1.0,
+            }],
+        };
+        let status = StatusEntry {
+            instance: 81,
+            status: 7,
+            skill: Some(11),
+            item: None,
+            beneficial: true,
+            remaining: Some(3.0),
+            total: Some(3.0),
+            cancellable: true,
+            form: None,
+            extended: false,
+        };
+        let script = world()
+            .on_send(
+                ClientMessage::Emote { action: 1 },
+                [
+                    (0, ready),
+                    (
+                        0,
+                        ServerMessage::StatusUpdate {
+                            full: true,
+                            set: vec![status],
+                            removed: vec![],
+                        },
+                    ),
+                ],
+            )
+            .on_send(
+                request(1, 11, None),
+                [(
+                    0,
+                    ServerMessage::SkillFailed {
+                        seq: Some(1),
+                        cast: None,
+                        skill: 11,
+                        code: SkillCode::Already,
+                        detail: None,
+                        caster: None,
+                    },
+                )],
+            )
+            .on_send(
+                ClientMessage::Emote { action: 2 },
+                [(
+                    0,
+                    ServerMessage::StatusUpdate {
+                        full: false,
+                        set: vec![],
+                        removed: vec![81],
+                    },
+                )],
+            );
+        let fixture = source(&format!("repeat_statuses={list}\npredict=false"));
+        let (mut front, mut clock, log) = movement_session_from(script, &fixture, |content| {
+            content.tables.insert(
+                "skills".into(),
+                table("skills", vec![row(11).with("aim", "self")]),
+            );
+            content.tables.insert(
+                "skill_effects".into(),
+                table(
+                    "skill_effects",
+                    vec![
+                        RowInput::new(())
+                            .with("skill", 11u32)
+                            .with("order", 0u8)
+                            .with("kind", "status")
+                            .with("status", 7u16),
+                    ],
+                ),
+            );
+            content.tables.insert(
+                "statuses".into(),
+                table(
+                    "statuses",
+                    vec![
+                        RowInput::new(())
+                            .with("id", 7u32)
+                            .with("key", "held")
+                            .with("repeat_friendly", "refuse"),
+                    ],
+                ),
+            );
+        });
+        front.send_world(ClientMessage::Emote { action: 1 }).unwrap();
+        step_player(&mut front, &mut clock);
+        front.request_cast(11, None);
+        step_player(&mut front, &mut clock);
+        assert_eq!(posted(&front), Some("Cooldown Fixture"));
+        let end = front.front_time().now + 1.1;
+        while front.front_time().now < end {
+            step_player(&mut front, &mut clock);
+        }
+        let lines = front.hud().unwrap().lines().len();
+        assert!(front.skill_light_check(11));
+        front.request_cast(11, None);
+        step_player(&mut front, &mut clock);
+        if refused {
+            assert_eq!(front.hud().unwrap().lines().len(), lines);
+            assert!(casts(&log).is_empty());
+            front.send_world(ClientMessage::Emote { action: 2 }).unwrap();
+            step_player(&mut front, &mut clock);
+            front.request_cast(11, None);
+            step_player(&mut front, &mut clock);
+        } else {
+            step_player(&mut front, &mut clock);
+            assert_eq!(posted(&front), Some("Already held Fixture"));
+        }
+        assert_eq!(casts(&log), [request(1, 11, None)]);
+    }
+}
+
+fn fire(caster: u32, cast: u32, skill: u32, seq: Option<u16>, landing: f32) -> ServerMessage {
+    ServerMessage::SkillFire {
+        caster,
+        cast,
+        skill,
+        target: Some(OTHER),
+        point: None,
+        item: None,
+        landing,
+        seq,
+        cooldown: None,
+    }
+}
+
+#[test]
+fn t_fxr_11_homing_and_landing_use_the_profile_joints() {
+    use cs_world::effects::request::{Destination, EntityJoint};
+    for (configured, expected) in [("", 3), ("homing_joint=0", 0)] {
+        let fixture = source("predict=false")
+            .with(cs_profile::MANIFEST_ID,
+                "name='effect-test'\nversion='1.0.0'\nprofile_api='1.7'\n[parts]\nvalues=['skills','effects']")
+            .with("profile/effects.toml", format!("target_source_joint=2\n{configured}"));
+        let script = world().on_send(
+            request(1, 1, Some(OTHER)),
+            [
+                (0, fire(OWN, 9, 1, Some(1), 0.2)),
+                (
+                    2,
+                    ServerMessage::SkillEffect {
+                        cast: 9,
+                        skill: 1,
+                        caster: Some(OWN),
+                        point: None,
+                        blocked: false,
+                        entries: vec![SkillHit {
+                            target: OTHER,
+                            result: SkillHitResult::Hit,
+                            hp: 0,
+                            mp: 0,
+                            hp_pct: 100,
+                        }],
+                    },
+                ),
+            ],
+        );
+        let (mut front, mut clock, _) = movement_session_from(script, &fixture, |content| {
+            content.tables.insert(
+                "skills".into(),
+                table(
+                    "skills",
+                    vec![
+                        row(1)
+                            .with("target_joint", 3i16)
+                            .with("target_effect", 20u32)
+                            .with("projectile_effect", 21u32)
+                            .with("projectile_motion", "homing")
+                            .with("release_effect", 22u32)
+                            .with("release_joint", 4i16),
+                    ],
+                ),
+            );
+        });
+        front.request_cast(1, Some(OTHER));
+        let mut visuals = Vec::new();
+        for _ in 0..6 {
+            step_player(&mut front, &mut clock);
+            visuals.extend(front.take_skill_visuals());
+        }
+        let projectile = visuals
+            .iter()
+            .find_map(|visual| match visual {
+                CastVisual::Fire(fire) => {
+                    assert_eq!((fire.release, fire.release_joint), (Some(22), 4));
+                    fire.projectiles().next().map(|(request, _)| request)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            projectile.destination,
+            Destination::Entity(EntityJoint {
+                entity: OTHER,
+                joint: expected
+            })
+        );
+        assert!(visuals.iter().any(|visual| matches!(visual, CastVisual::Land {
+            effect: 20, source: Some(EntityJoint { entity: OWN, joint: 2 }), destinations, ..
+        } if destinations == &[Destination::Entity(EntityJoint { entity: OTHER, joint: 3 })])));
+    }
+}
+
+fn start(caster: u32, cast: u32, skill: u32, seq: Option<u16>, time: f32) -> ServerMessage {
+    ServerMessage::SkillCastStart {
+        caster,
+        cast,
+        skill,
+        target: Some(OTHER),
+        point: None,
+        cast_time: time,
+        seq,
+    }
+}
+
+fn fixture_rig() -> (Skeleton, Timeline) {
+    let skeleton = Skeleton::new(vec![Joint {
+        name: Some("root".into()),
+        parent: None,
+        rest: JointTransform::IDENTITY,
+        scale_in_parent_space: false,
+        inverse_bind: [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ],
+    }])
+    .unwrap();
+    let timeline = Timeline::new(
+        vec![TimelineNode {
+            name: Some("root".into()),
+            children: vec![],
+        }],
+        30.0,
+        vec![Channel {
+            node: 0,
+            times: vec![0.0, 3.0],
+            keys: ChannelKeys::Translation(vec![[0.0; 3]; 2]),
+            keys_per_second: None,
+        }],
+    )
+    .unwrap();
+    (skeleton, timeline)
+}
+
+fn fixture_clips() -> ClipTable {
+    let mut melee = Clip::new("melee", 30.0, 39.0);
+    melee.events.push(ClipEvent {
+        kind: EventKind::Hit0,
+        frame: 36.0,
+    });
+    ClipTable::new(vec![
+        Clip::new("idle", 0.0, 1.0),
+        Clip::new("prepare", 2.0, 32.0),
+        Clip::new("release", 40.0, 47.0),
+        melee,
+        Clip::new("npc_prepare", 48.0, 55.0),
+        Clip::new("npc_release", 56.0, 62.0),
+    ])
+    .unwrap()
+}
+
+fn attach(front: &mut FrontRuntime, id: u32, clips: &ClipTable) {
+    let now = front.front_time().now;
+    front.world_entities_mut().unwrap().attach_model(
+        id,
+        cs_world::entities::anim::Model {
+            asset: "fixture".into(),
+            clips: std::sync::Arc::new(clips.clone()),
+            look: None,
+            weapon: "none".into(),
+            upper: false,
+            placeholder: false,
+            turns: true,
+            scale: 1.0,
+            remove_on_death: false,
+        },
+        None,
+        false,
+        now,
+    );
+}
+
+fn animate_step(front: &mut FrontRuntime, clock: &mut FrameLoop, actors: &mut [(u32, Animation<'_>)]) {
+    let time = clock.run(front);
+    front.step_world_with_picks(&FlatWorld, &mut PickFixture::default(), VIEWPORT, None);
+    for (id, animation) in actors {
+        front
+            .world_entities_mut()
+            .unwrap()
+            .animate(*id, animation, time.now, time.dt)
+            .unwrap();
+    }
+    front.advance_skill_casts();
+    front.advance_skill_landings();
+}
+
+#[test]
+fn t_skc_06_main_cast_locks_input_through_the_cast_action() {
+    for (cast_time, cast_action) in [(0.0, Some("melee")), (0.5, Some("prepare")), (0.0, None)] {
+        let script = world().on_send(request(1, 1, Some(OTHER)), [(1, fire(OWN, 8, 1, Some(1), 0.0))]);
+        let (mut front, mut clock, log) =
+            movement_session_from(script, &source("busy_through_action=true"), |content| {
+                npc_templates(content);
+                let mut first = row(1).with("cast_time", cast_time);
+                if let Some(action) = cast_action {
+                    first = first.with("cast_action", action);
+                }
+                content
+                    .tables
+                    .insert("skills".into(), table("skills", vec![first, row(2)]));
+            });
+        let clips = fixture_clips();
+        let (skeleton, timeline) = fixture_rig();
+        let layers = Layers::default();
+        step_player(&mut front, &mut clock);
+        attach(&mut front, OWN, &clips);
+        let mut actor = [(
+            OWN,
+            Animation::new(&skeleton, &timeline, &clips, 0, &layers, SpeedLimits::default()).unwrap(),
+        )];
+        front.request_cast(1, Some(OTHER));
+        for _ in 0..4 {
+            animate_step(&mut front, &mut clock, &mut actor);
+        }
+        let locked = cast_action.is_some();
+        assert_eq!(front.world_controls().unwrap().mover.locks.casting, locked);
+        front.request_cast(2, Some(OTHER));
+        animate_step(&mut front, &mut clock, &mut actor);
+        assert_eq!(casts(&log).len(), if locked { 1 } else { 2 });
+        if locked {
+            let start = front.world_controls().unwrap().mover.position;
+            key(&mut front, KeyCode::KeyW, true);
+            key(&mut front, KeyCode::KeyZ, true);
+            animate_step(&mut front, &mut clock, &mut actor);
+            key(&mut front, KeyCode::KeyW, false);
+            key(&mut front, KeyCode::KeyZ, false);
+            assert_eq!(front.world_controls().unwrap().mover.position, start);
+            assert!(front.world_target().is_none());
+            for _ in 0..11 {
+                animate_step(&mut front, &mut clock, &mut actor);
+            }
+            assert!(!front.world_controls().unwrap().mover.locks.casting);
+            key(&mut front, KeyCode::KeyZ, true);
+            animate_step(&mut front, &mut clock, &mut actor);
+            assert!(front.world_target().is_some());
+            key(&mut front, KeyCode::KeyW, true);
+            animate_step(&mut front, &mut clock, &mut actor);
+            assert!(front.world_controls().unwrap().mover.position.distance(start) > 0.0);
+            key(&mut front, KeyCode::KeyW, false);
+            front.request_cast(2, Some(OTHER));
+            animate_step(&mut front, &mut clock, &mut actor);
+            assert_eq!(casts(&log).len(), 2);
+        }
+    }
+}
+
+#[test]
+fn t_skc_06_auto_run_interrupts_before_fire_while_forward_is_locked() {
+    let script = world().on_send(request(1, 1, Some(OTHER)), [(0, start(OWN, 8, 1, Some(1), 1.0))]);
+    let (mut front, mut clock, log) =
+        movement_session_from(script, &source("busy_through_action=true"), |content| {
+            content.tables.insert(
+                "skills".into(),
+                table(
+                    "skills",
+                    vec![
+                        row(1)
+                            .with("cast_time", 1.0)
+                            .with("cast_action", "prepare")
+                            .with("cast_effect", 9u32)
+                            .with("cast_joints", vec![-1i16]),
+                    ],
+                ),
+            );
+        });
+    front.request_cast(1, Some(OTHER));
+    step_player(&mut front, &mut clock);
+    key(&mut front, KeyCode::KeyW, true);
+    step_player(&mut front, &mut clock);
+    assert!(front.world_controls().unwrap().mover.locks.casting);
+    assert_eq!(
+        front.world_controls().unwrap().mover.mode,
+        cs_world::movement::Mode::Stopped
+    );
+    key(&mut front, KeyCode::KeyE, true);
+    step_player(&mut front, &mut clock);
+    assert!(!front.world_controls().unwrap().mover.locks.casting);
+    assert!(front.world_controls().unwrap().mover.auto_run);
+    assert!(log.messages().iter().any(|entry| matches!(
+        entry.message,
+        ClientMessage::MoveInput {
+            mode: MoveMode::Walk | MoveMode::Run,
+            ..
+        }
+    )));
+    let mut visuals = front.take_skill_visuals();
+    for _ in 0..22 {
+        step_player(&mut front, &mut clock);
+        visuals.extend(front.take_skill_visuals());
+    }
+    assert!(visuals.iter().any(|visual| matches!(
+        visual,
+        CastVisual::Stop {
+            flight_only: false,
+            ..
+        }
+    )));
+    assert!(!visuals.iter().any(|visual| matches!(visual, CastVisual::Fire(_))));
+}
+
+#[test]
+fn t_skc_06_prepare_hit_event_background_and_message_only_actors() {
+    let script = world()
+        .at(0, target_spawn(12, EntityKind::Npc, 1.0, 2.0, 2, 0))
+        .on_send(
+            request(1, 1, Some(OTHER)),
+            [
+                (0, start(OWN, 71, 1, Some(1), 0.25)),
+                (9, fire(OWN, 71, 1, Some(1), 0.0)),
+            ],
+        )
+        .on_send(
+            request(2, 2, Some(OTHER)),
+            [
+                (0, start(OWN, 72, 2, Some(2), 0.05)),
+                (2, fire(OWN, 72, 2, Some(2), 0.0)),
+            ],
+        )
+        .on_send(
+            request(3, 3, Some(OTHER)),
+            [
+                (0, fire(OWN, 73, 3, Some(3), 0.0)),
+                (
+                    0,
+                    ServerMessage::SkillEffect {
+                        cast: 73,
+                        skill: 3,
+                        caster: Some(OWN),
+                        point: None,
+                        blocked: false,
+                        entries: vec![SkillHit {
+                            target: OTHER,
+                            result: SkillHitResult::Hit,
+                            hp: -9,
+                            mp: 0,
+                            hp_pct: 40,
+                        }],
+                    },
+                ),
+            ],
+        )
+        .on_send(
+            ClientMessage::Emote { action: 5 },
+            [
+                (0, start(OTHER, 75, 1, None, 0.25)),
+                (0, start(12, 76, 1, None, 0.25)),
+                (6, fire(OTHER, 75, 1, None, 0.0)),
+                (6, fire(12, 76, 1, None, 0.0)),
+            ],
+        );
+    let source = source("npc_cast_action='npc_prepare'\nnpc_release_action='npc_release'").with(
+        "strings/en/hud.toml",
+        r#""hud.target.damaged" = "{name} took {amount} damage""#,
+    );
+    let (mut front, mut clock, log) = movement_session_from(script, &source, |content| {
+        npc_templates(content);
+        content.tables.insert(
+            "skills".into(),
+            table(
+                "skills",
+                vec![
+                    row(1)
+                        .with("cast_time", 0.25)
+                        .with("cast_action", "prepare")
+                        .with("release_action", "release"),
+                    row(2)
+                        .with("cast_time", 0.05)
+                        .with("cast_slot", "background")
+                        .with("cast_action", "melee")
+                        .with("release_action", "melee"),
+                    row(3).with("cast_action", "melee"),
+                ],
+            ),
+        );
+    });
+    let clips = fixture_clips();
+    let remote = ClipTable::new(
+        clips
+            .clips()
+            .iter()
+            .filter(|clip| !matches!(clip.name.as_str(), "prepare" | "release"))
+            .cloned()
+            .collect(),
+    )
+    .unwrap();
+    let (skeleton, timeline) = fixture_rig();
+    let layers = Layers::default();
+    step_player(&mut front, &mut clock);
+    let mut actors = [(OWN, &clips), (OTHER, &clips), (12, &remote)].map(|(id, clips)| {
+        attach(&mut front, id, clips);
+        (
+            id,
+            Animation::new(&skeleton, &timeline, clips, 0, &layers, SpeedLimits::default()).unwrap(),
+        )
+    });
+    animate_step(&mut front, &mut clock, &mut actors);
+    assert_eq!(
+        actors.each_ref().map(|(_, animation)| animation.main().clip),
+        [0, 0, 0]
+    );
+
+    front.request_cast(1, Some(OTHER));
+    front.request_cast(1, Some(OTHER));
+    animate_step(&mut front, &mut clock, &mut actors);
+    assert_eq!(casts(&log), [request(1, 1, Some(OTHER))]);
+    assert_eq!(posted(&front), Some("Busy Fixture"));
+    assert_eq!(actors[0].1.main().clip, 1);
+    assert_close(actors[0].1.main().frame, 2.0);
+    assert!(front.world_controls().unwrap().mover.locks.casting);
+
+    front.request_cast(1, Some(OTHER));
+    animate_step(&mut front, &mut clock, &mut actors);
+    assert_eq!(posted(&front), Some("Busy Fixture"));
+    assert_close(actors[0].1.main().frame, 8.0);
+
+    front.request_cast(2, Some(OTHER));
+    for frame in 2..=4 {
+        animate_step(&mut front, &mut clock, &mut actors);
+        assert_eq!(actors[0].1.main().clip, 1);
+        assert_close(actors[0].1.main().frame, 2.0 + 6.0 * frame as f32);
+        assert!(front.world_controls().unwrap().mover.locks.casting);
+    }
+    assert_eq!(
+        casts(&log),
+        [request(1, 1, Some(OTHER)), request(2, 2, Some(OTHER))]
+    );
+    assert_eq!(
+        log.messages()
+            .iter()
+            .filter(|entry| matches!(
+                entry.message,
+                ClientMessage::MoveInput {
+                    mode: MoveMode::Stop,
+                    ..
+                }
+            ))
+            .count(),
+        1
+    );
+
+    animate_step(&mut front, &mut clock, &mut actors);
+    assert_eq!(actors[0].1.main().clip, 1);
+    assert_close(actors[0].1.main().frame, 32.0);
+    animate_step(&mut front, &mut clock, &mut actors);
+    assert_eq!(actors[0].1.main().clip, 2);
+    assert!(!front.world_controls().unwrap().mover.locks.casting);
+
+    for _ in 0..6 {
+        animate_step(&mut front, &mut clock, &mut actors);
+    }
+    let before = store(&front).get(OTHER).unwrap().hp_pct;
+    let damage_lines = |front: &FrontRuntime| {
+        front
+            .hud()
+            .unwrap()
+            .chat_lines(false)
+            .filter(|line| line.text.ends_with("took 9 damage"))
+            .count()
+    };
+    front.request_cast(3, Some(OTHER));
+    for _ in 0..4 {
+        animate_step(&mut front, &mut clock, &mut actors);
+        assert_eq!(store(&front).get(OTHER).unwrap().hp_pct, before);
+        assert_eq!(damage_lines(&front), 0);
+    }
+    animate_step(&mut front, &mut clock, &mut actors);
+    assert_eq!(store(&front).get(OTHER).unwrap().hp_pct, 40);
+    assert_eq!(damage_lines(&front), 1);
+
+    front.send_world(ClientMessage::Emote { action: 5 }).unwrap();
+    animate_step(&mut front, &mut clock, &mut actors);
+    assert_eq!(actors[1].1.main().clip, 1);
+    assert_eq!(remote.get(actors[2].1.main().clip).unwrap().name, "npc_prepare");
+    for _ in 0..5 {
+        animate_step(&mut front, &mut clock, &mut actors);
+    }
+    assert_eq!(actors[1].1.main().clip, 2);
+    assert_eq!(remote.get(actors[2].1.main().clip).unwrap().name, "npc_release");
+    assert_eq!(casts(&log).len(), 3);
+}
+
+#[test]
+fn t_skc_06_failure_interruption_and_request_timeout() {
+    let script = world()
+        .on_send(
+            request(1, 1, Some(OTHER)),
+            [(
+                1,
+                ServerMessage::SkillFailed {
+                    seq: Some(1),
+                    cast: None,
+                    skill: 1,
+                    code: SkillCode::NotAllowed,
+                    detail: None,
+                    caster: None,
+                },
+            )],
+        )
+        .on_send(
+            request(2, 1, Some(OTHER)),
+            [
+                (0, start(OWN, 80, 1, Some(2), 1.0)),
+                (
+                    3,
+                    ServerMessage::SkillInterrupted {
+                        caster: OWN,
+                        cast: 80,
+                        reason: SkillInterruptedReason::TargetLost,
+                    },
+                ),
+            ],
+        );
+    let (mut front, mut clock, log) =
+        movement_session_from(script, &source("request_timeout=0.5"), |content| {
+            content.tables.insert(
+                "skills".into(),
+                table(
+                    "skills",
+                    vec![
+                        row(1)
+                            .with("cast_time", 1.0)
+                            .with("cast_action", "prepare")
+                            .with("cast_effect", 9u32)
+                            .with("cast_joints", vec![-1i16]),
+                    ],
+                ),
+            );
+        });
+    step_player(&mut front, &mut clock);
+    for (seq, expected) in [(1, Some("Refused Fixture")), (2, Some("Lost Fixture")), (3, None)] {
+        front.request_cast(1, Some(OTHER));
+        step_player(&mut front, &mut clock);
+        assert!(front.world_controls().unwrap().mover.locks.casting);
+        let start = front.front_time().now;
+        let mut visuals = front.take_skill_visuals();
+        assert!(matches!(
+            visuals.as_slice(),
+            [CastVisual::Prepare {
+                caster: OWN,
+                effect: 9,
+                ..
+            }]
+        ));
+        for _ in 0..10 {
+            step_player(&mut front, &mut clock);
+            visuals.extend(front.take_skill_visuals());
+            if !front.world_controls().unwrap().mover.locks.casting {
+                break;
+            }
+        }
+        assert!(!front.world_controls().unwrap().mover.locks.casting);
+        assert!(matches!(
+            visuals.last(),
+            Some(CastVisual::Stop {
+                flight_only: false,
+                ..
+            })
+        ));
+        if let Some(expected) = expected {
+            assert_eq!(posted(&front), Some(expected));
+        } else {
+            assert!((front.front_time().now - start - 0.5).abs() < 1e-6);
+        }
+        assert_eq!(casts(&log).last(), Some(&request(seq, 1, Some(OTHER))));
+    }
+}
+
+#[test]
+fn q_1007_a_familiar_failure_with_the_owner_seq_leaves_the_players_cast() {
+    const FAMILIAR: u32 = 77;
+    let script = world().on_send(
+        request(1, 1, Some(OTHER)),
+        [
+            (0, start(OWN, 80, 1, Some(1), 1.0)),
+            (
+                1,
+                ServerMessage::SkillFailed {
+                    seq: Some(1),
+                    cast: Some(90),
+                    skill: 1,
+                    code: SkillCode::NotAllowed,
+                    detail: None,
+                    caster: Some(FAMILIAR),
+                },
+            ),
+        ],
+    );
+    let (mut front, mut clock, _log) =
+        movement_session_from(script, &source("request_timeout=5"), |content| {
+            content.tables.insert(
+                "skills".into(),
+                table(
+                    "skills",
+                    vec![
+                        row(1)
+                            .with("cast_time", 1.0)
+                            .with("cast_action", "prepare")
+                            .with("cast_effect", 9u32)
+                            .with("cast_joints", vec![-1i16]),
+                    ],
+                ),
+            );
+        });
+    step_player(&mut front, &mut clock);
+    front.request_cast(1, Some(OTHER));
+    let mut visuals = Vec::new();
+    for _ in 0..4 {
+        step_player(&mut front, &mut clock);
+        visuals.extend(front.take_skill_visuals());
+    }
+    assert!(front.world_controls().unwrap().mover.locks.casting);
+    assert!(
+        !visuals
+            .iter()
+            .any(|visual| matches!(visual, CastVisual::Stop { .. })),
+        "{visuals:?}"
+    );
+}
+
+#[test]
+fn t_skc_06_render_requests_fan_and_report_the_first_hit_only() {
+    use cs_formats::{
+        effect::{Effect, EffectPart, GroundPart, PartCommon, PartKind},
+        mesh::{BlendFactor, Bounds},
+    };
+    use cs_world::effects::{
+        EffectDetail, FlatGround,
+        hit::{EffectEntity, EffectWorld, EntityKind, ProjectileSettings},
+        instance::EffectRuntime,
+        motion::MotionSettings,
+        part::EffectFrame,
+    };
+    use std::sync::Arc;
+
+    struct Targets([EffectEntity; 2]);
+    impl EffectWorld for Targets {
+        fn entity(&self, id: u32) -> Option<EffectEntity> {
+            self.0.iter().copied().find(|entity| entity.id == id)
+        }
+        fn local_player(&self) -> Option<EffectEntity> {
+            self.entity(OWN)
+        }
+        fn characters(&self) -> &[EffectEntity] {
+            &self.0
+        }
+        fn hostile(&self, shooter: u32, target: u32) -> bool {
+            shooter == OWN && target == OTHER
+        }
+    }
+    let script = world().on_send(request(1, 1, Some(OTHER)), [(0, fire(OWN, 91, 1, Some(1), 1.0))]);
+    let (mut front, mut clock, log) = movement_session_from(script, &source("predict=false"), |content| {
+        content.tables.insert(
+            "skills".into(),
+            table(
+                "skills",
+                vec![
+                    row(1)
+                        .with("projectile_effect", 4u32)
+                        .with("projectile_count", 3u8)
+                        .with("projectile_spread", 0.2),
+                ],
+            ),
+        );
+    });
+    step_player(&mut front, &mut clock);
+    front.request_cast(1, Some(OTHER));
+    step_player(&mut front, &mut clock);
+    step_player(&mut front, &mut clock);
+    let visuals = front.take_skill_visuals();
+    let fire = visuals
+        .iter()
+        .find_map(|visual| match visual {
+            CastVisual::Fire(fire) => Some(fire),
+            _ => None,
+        })
+        .unwrap();
+    let entity = |id, kind, z| EffectEntity {
+        id,
+        kind,
+        position: Vec3::Z * z,
+        heading: 0.0,
+        scale: Vec3::ONE,
+        radius: 1.5,
+        height: 2.0,
+        bounds: Bounds {
+            min: [-1.5, 0.0, -1.0],
+            max: [1.5, 2.0, 1.0],
+        },
+    };
+    let targets = Targets([
+        entity(OWN, EntityKind::Player, 0.0),
+        entity(OTHER, EntityKind::Monster, 5.0),
+    ]);
+    let mut runtime = EffectRuntime::new(1);
+    let camera = Camera::default().effect_camera();
+    let motion = MotionSettings::default();
+    let bundle = Arc::new(Effect {
+        life: 10.0,
+        speed: 1.0,
+        shake_delay: 0.0,
+        forward: 1,
+        flags: 1,
+        parts: vec![EffectPart {
+            common: PartCommon {
+                state: 0,
+                src_factor: BlendFactor::One,
+                dst_factor: BlendFactor::Zero,
+                start_time: 0.0,
+                life: 10.0,
+                fade_in: 0.0,
+                fade_out: 0.0,
+                hide_time: 0.0,
+                show_time: 0.0,
+                offset: [0.0; 3],
+                velocity: [0.0; 3],
+                acceleration: [0.0; 3],
+                spin: [0.0; 3],
+                frame_rate: 0.0,
+                frame_flags: 0,
+                frames: vec![None],
+            },
+            kind: PartKind::Ground(GroundPart {
+                size: [1.0, 1.0],
+                grow: [0.0; 2],
+                lift: 0.0,
+                flags: 0,
+            }),
+        }],
+    });
+    for (request, tuning) in fire.projectiles() {
+        runtime
+            .start_tuned_bundle(bundle.clone(), request, &targets, &camera, motion, tuning)
+            .unwrap();
+    }
+    let angles: Vec<_> = runtime
+        .requests()
+        .iter()
+        .map(|effect| {
+            let direction = effect.placement.direction();
+            direction.x.atan2(direction.z)
+        })
+        .collect();
+    assert_eq!(angles.len(), 3);
+    for (angle, expected) in angles.into_iter().zip([-0.2, 0.0, 0.2]) {
+        assert_close(angle, expected);
+    }
+
+    let mut hits = Vec::new();
+    let frame = EffectFrame {
+        camera: &camera,
+        ground: &FlatGround {
+            height: 0.0,
+            lift: 0.0,
+        },
+        detail: EffectDetail::Full,
+    };
+    for _ in 0..20 {
+        runtime.update_effects(
+            0.05,
+            frame,
+            &targets,
+            motion,
+            ProjectileSettings::default(),
+            |hit| hits.push(hit),
+        );
+    }
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].target, Some(OTHER));
+    for _ in 0..2 {
+        front.skill_projectile_hit(hits[0]);
+    }
+    let reports: Vec<_> = log
+        .messages()
+        .into_iter()
+        .filter(|entry| matches!(entry.message, ClientMessage::ProjectileHit { .. }))
+        .collect();
+    assert!(
+        matches!(reports.as_slice(), [entry] if entry.message == ClientMessage::ProjectileHit {
+            cast: 91, target: Some(OTHER), point: hits[0].point.to_array()
+        })
+    );
+}
+
+#[test]
+fn t_skc_05_scripted_stages_use_the_target_and_independent_buddy() {
+    let source = source("check_order=['rule.buddy','target','rule','sight']");
+    let rule_source = source.clone().with(cs_profile::MANIFEST_ID,
+        "name='cast-test'\nversion='1.0.0'\nprofile_api='1.7'\n[parts]\nvalues=['skills']\nrules=['skill_client_check']")
+        .with("profile/rules/cast.luau", r#"
+return {
+    skill_client_check = function(character, skill, target, point, stage)
+        if stage == "buddy" and skill.id == 1 and target.id == 11 and character.selected_buddy == 99 then
+            return { kind = "not_allowed", text = "skills.class_mp", colour = 0xffaabbcc }
+        end
+        return { kind = "ok" }
+    end,
+}
+"#);
+    let (mut front, mut clock, log) = movement_session_from(world(), &source, |content| {
+        content
+            .tables
+            .insert("skills".into(), table("skills", vec![row(1)]));
+        let (_, host) = cs_engine::assets::load_item_profile(
+            &rule_source,
+            &profile_schema().unwrap(),
+            &engine_tables().unwrap(),
+        )
+        .unwrap();
+        assert!(host.as_ref().unwrap().is_scripted("skill_client_check"));
+        content.set_skill_rule_host(host.map(|host| std::sync::Arc::new(std::sync::Mutex::new(host))));
+    });
+    step_player(&mut front, &mut clock);
+    front.set_skill_buddy(Some(99));
+    front.request_cast(1, Some(OTHER));
+    step_player(&mut front, &mut clock);
+    assert_eq!(posted(&front), Some("Class MP Fixture"));
+    assert_eq!(front.hud().unwrap().lines().back().unwrap().colour, 0xffaabbcc);
+    assert!(casts(&log).is_empty());
+    front.set_skill_buddy(None);
+    front.request_cast(1, Some(OTHER));
+    step_player(&mut front, &mut clock);
+    assert_eq!(casts(&log), [request(1, 1, Some(OTHER))]);
+}
+
+#[test]
+fn t_skc_054_melee_skill_miss_strikes_once_at_the_casters_hit_event() {
+    use cs_world::entities::strike::Outcome;
+
+    let script = world().on_send(
+        ClientMessage::Emote { action: 7 },
+        [
+            (0, fire(OWN, 92, 3, None, 0.0)),
+            (
+                0,
+                ServerMessage::SkillEffect {
+                    cast: 92,
+                    skill: 3,
+                    caster: Some(OWN),
+                    point: None,
+                    blocked: false,
+                    entries: vec![SkillHit {
+                        target: OTHER,
+                        result: SkillHitResult::Miss,
+                        hp: 0,
+                        mp: 0,
+                        hp_pct: 100,
+                    }],
+                },
+            ),
+        ],
+    );
+    let skills = table(
+        "skills",
+        vec![
+            row(3)
+                .with("cast_action", "melee_fixture")
+                .with("flags", vec!["melee_strike"]),
+        ],
+    );
+    let source = source("weapon_kinds=[{name='grip',right=[],left=[]}]")
+        .with("tables/skills.cstbl", skills.as_bytes())
+        .with(
+            "profile/entities/bindings.toml",
+            "[[binding]]
+kind=['player']
+action='melee_fixture'
+weapon='grip'
+clips=['melee']",
+        );
+    let (mut front, mut clock, _) = movement_session_from(script, &source, |content| {
+        content.tables.insert("skills".into(), skills);
+    });
+    step_player(&mut front, &mut clock);
+    let (skeleton, timeline) = fixture_rig();
+    let clips = fixture_clips();
+    let target_clips =
+        ClipTable::new(vec![Clip::new("idle", 0.0, 1.0), Clip::new("hit", 4.0, 16.0)]).unwrap();
+    let layers = Layers::default();
+    let mut actors = [(OWN, &clips), (OTHER, &target_clips)].map(|(id, clips)| {
+        attach(&mut front, id, clips);
+        (
+            id,
+            Animation::new(&skeleton, &timeline, clips, 0, &layers, SpeedLimits::default()).unwrap(),
+        )
+    });
+    front.send_world(ClientMessage::Emote { action: 7 }).unwrap();
+    let mut struck = false;
+    for _ in 0..12 {
+        animate_step(&mut front, &mut clock, &mut actors);
+        let impacts: Vec<_> = front.world_entities_mut().unwrap().drain_impacts().collect();
+        if let Some(impact) = impacts.first() {
+            assert!(!struck);
+            assert_eq!(impacts.len(), 1);
+            assert_eq!(impact.attack.target, OTHER);
+            assert_eq!(impact.attack.result, Outcome::Hit);
+            assert!((36.0..=37.5).contains(&actors[0].1.main().frame));
+            assert_eq!(actors[1].1.main().clip, 1);
+            struck = true;
+        } else if !struck {
+            assert_eq!(actors[1].1.main().clip, 0);
+        }
+    }
+    assert!(struck);
+}
+
+#[test]
+fn t_skc_051_weapon_rows_select_skill_clips_independently_of_stance() {
+    let clips = ClipTable::new(vec![
+        Clip::new("idle", 0.0, 1.0),
+        Clip::new("prepare", 2.0, 16.0),
+        Clip::new("prepare_grip", 18.0, 32.0),
+        Clip::new("prepare_stance", 34.0, 48.0),
+    ])
+    .unwrap();
+    let (skeleton, timeline) = fixture_rig();
+    let layers = Layers::default();
+    for (setting, expected) in [
+        ("weapon_kinds=[{name='grip',right=[],left=[]}]", 2),
+        ("weapon_kinds=[{name='grip',right=[8]}]", 1),
+        ("", 3),
+    ] {
+        let (mut front, mut clock, _) = movement_session_from(world(), &source(setting), |content| {
+            content.tables.insert(
+                "skills".into(),
+                table(
+                    "skills",
+                    vec![row(1).with("cast_time", 0.4).with("cast_action", "prepare")],
+                ),
+            );
+        });
+        step_player(&mut front, &mut clock);
+        let now = front.front_time().now;
+        front.world_entities_mut().unwrap().attach_model(
+            OWN,
+            cs_world::entities::anim::Model {
+                asset: "fixture".into(),
+                clips: std::sync::Arc::new(clips.clone()),
+                look: None,
+                weapon: "stance".into(),
+                upper: false,
+                placeholder: false,
+                turns: true,
+                scale: 1.0,
+                remove_on_death: false,
+            },
+            None,
+            false,
+            now,
+        );
+        front.request_cast(1, Some(OTHER));
+        let animation =
+            Animation::new(&skeleton, &timeline, &clips, 0, &layers, SpeedLimits::default()).unwrap();
+        let mut actor = [(OWN, animation)];
+        animate_step(&mut front, &mut clock, &mut actor);
+        assert_eq!(actor[0].1.main().clip, expected, "{setting}");
+    }
+}
+
+#[test]
+fn t_skc_052_predicts_fire_on_the_rounded_tick_and_keeps_cast_stretch() {
+    let rules = source("").with(cs_profile::MANIFEST_ID,
+        "name='cast-test'\nversion='1.0.0'\nprofile_api='1.7'\n[parts]\nvalues=['skills']\nrules=['skill_timing']")
+        .with("profile/rules/cast.luau",
+            "return { skill_timing = function() return {cast_time=0.4,cooldown=0,fire_at=0.26} end }");
+    let (mut front, mut clock, _) = movement_session_from(world(), &source(""), |content| {
+        content.tables.insert(
+            "skills".into(),
+            table(
+                "skills",
+                vec![
+                    row(1)
+                        .with("cast_time", 1.0)
+                        .with("cast_action", "prepare")
+                        .with("release_effect", 9_u32),
+                ],
+            ),
+        );
+        let (_, host) = cs_engine::assets::load_item_profile(
+            &rules,
+            &profile_schema().unwrap(),
+            &engine_tables().unwrap(),
+        )
+        .unwrap();
+        content.set_skill_rule_host(host.map(|host| std::sync::Arc::new(std::sync::Mutex::new(host))));
+    });
+    let clips = fixture_clips();
+    let (skeleton, timeline) = fixture_rig();
+    let layers = Layers::default();
+    step_player(&mut front, &mut clock);
+    attach(&mut front, OWN, &clips);
+    let mut actor = [(
+        OWN,
+        Animation::new(&skeleton, &timeline, &clips, 0, &layers, SpeedLimits::default()).unwrap(),
+    )];
+    front.request_cast(1, Some(OTHER));
+    animate_step(&mut front, &mut clock, &mut actor);
+    let started = front.front_time().now;
+    let mut fired = None;
+    while front.front_time().now < started + 0.3 {
+        let elapsed = front.front_time().now - started;
+        for effect in front.take_skill_visuals() {
+            if matches!(effect, CastVisual::Fire(_)) {
+                assert!(fired.replace(elapsed).is_none());
+            }
+        }
+        assert_eq!(actor[0].1.main().clip, 1);
+        let frame = actor[0].1.main().frame;
+        assert!(
+            (frame - (2.0 + elapsed as f32 * 75.0)).abs() < 0.1,
+            "frame {frame} at {elapsed}s"
+        );
+        animate_step(&mut front, &mut clock, &mut actor);
+    }
+    assert!((fired.unwrap() - 0.15).abs() < 1e-6);
+}
+
+#[test]
+fn t_skc_059_own_battle_music_starts_on_request_even_without_prediction() {
+    let (mut front, mut clock, log) = movement_session_from(world(), &source("predict=false"), |content| {
+        content.tables.insert(
+            "skills".into(),
+            table(
+                "skills",
+                vec![row(1).with("cast_time", 0.4).with("affects", "enemies")],
+            ),
+        );
+    });
+    step_player(&mut front, &mut clock);
+    front.request_cast(1, Some(OTHER));
+    step_player(&mut front, &mut clock);
+    assert_eq!(casts(&log), [request(1, 1, Some(OTHER))]);
+    assert!(front.take_skill_battle_music());
+    assert!(!front.take_skill_battle_music());
+}
+
+#[test]
+fn t_aud_052_battle_music_uses_caster_and_cast_stage() {
+    use cs_client::session::messages::{CompanionRole, SpawnCompanion};
+
+    const NPC: u32 = 12;
+    const FAMILIAR: u32 = 13;
+    const FOREIGN_FAMILIAR: u32 = 14;
+    let pet = |id, owner| {
+        let mut spawn = target_spawn(id, EntityKind::Npc, 1.0, 2.0, 1, 0);
+        if let ServerMessage::EntitySpawn { companion, .. } = &mut spawn {
+            *companion = Some(SpawnCompanion {
+                owner,
+                role: CompanionRole::Familiar,
+                kind: 1,
+            });
+        }
+        spawn
+    };
+    for others in [false, true] {
+        let script = WorldScript::new(OWN)
+            .at(0, target_spawn(OTHER, EntityKind::Player, 0.0, 5.0, 2, 0))
+            .at(0, target_spawn(NPC, EntityKind::Npc, 2.0, 3.0, 2, 0))
+            .at(0, pet(FAMILIAR, OWN))
+            .at(0, pet(FOREIGN_FAMILIAR, OTHER))
+            .on_send(
+                ClientMessage::Emote { action: 1 },
+                [(0, start(FAMILIAR, 10, 1, None, 0.5))],
+            )
+            .on_send(
+                ClientMessage::Emote { action: 2 },
+                [(0, fire(FAMILIAR, 10, 1, None, 0.0))],
+            )
+            .on_send(
+                ClientMessage::Emote { action: 3 },
+                [(0, start(OTHER, 11, 1, None, 0.5))],
+            )
+            .on_send(
+                ClientMessage::Emote { action: 4 },
+                [(0, fire(OTHER, 11, 1, None, 0.0))],
+            )
+            .on_send(
+                ClientMessage::Emote { action: 5 },
+                [(0, fire(OTHER, 12, 1, None, 0.0))],
+            )
+            .on_send(
+                ClientMessage::Emote { action: 6 },
+                [(0, start(NPC, 13, 1, None, 0.5))],
+            )
+            .on_send(
+                ClientMessage::Emote { action: 7 },
+                [(0, fire(NPC, 14, 1, None, 0.0))],
+            )
+            .on_send(
+                ClientMessage::Emote { action: 8 },
+                [(0, fire(OTHER, 15, 2, None, 0.0))],
+            )
+            .on_send(
+                ClientMessage::Emote { action: 9 },
+                [(0, fire(OTHER, 16, 3, None, 0.0))],
+            )
+            .on_send(
+                ClientMessage::Emote { action: 10 },
+                [(0, fire(FOREIGN_FAMILIAR, 17, 1, None, 0.0))],
+            );
+        let fixture = source("")
+            .with(
+                cs_profile::MANIFEST_ID,
+                "name='cast-test'\nversion='1.0.0'\nprofile_api='1.7'\n[parts]\nvalues=['skills','audio']",
+            )
+            .with("profile/audio.toml", format!("battle_on_others_casts={others}"));
+        let (mut front, mut clock, _) = movement_session_from(script, &fixture, |content| {
+            npc_templates(content);
+            content.tables.insert(
+                "skills".into(),
+                table(
+                    "skills",
+                    vec![
+                        row(1).with("affects", "enemies"),
+                        row(2)
+                            .with("affects", "enemies")
+                            .with("flags", vec!["no_battle_music"]),
+                        row(3).with("affects", "friends"),
+                    ],
+                ),
+            );
+        });
+        step_player(&mut front, &mut clock);
+        for (action, expected) in (1..).zip([
+            true, false, others, false, others, false, false, false, false, false,
+        ]) {
+            front.send_world(ClientMessage::Emote { action }).unwrap();
+            step_player(&mut front, &mut clock);
+            assert_eq!(
+                front.take_skill_battle_music(),
+                expected,
+                "action {action}, others={others}"
+            );
+        }
+    }
+}
+
+#[test]
+fn t_aud_051_fading_music_stays_playing_and_cannot_restart() {
+    use cs_audio::{
+        game::{
+            events::{DecodedAssets, SoundPlayback, SoundTable},
+            log::SoundProbe,
+            music::MusicPlayer,
+        },
+        mixer::Mixer,
+    };
+    let table = SoundTable::bind(table(
+        "sound",
+        vec![
+            RowInput::new(())
+                .with("id", 1_u32)
+                .with("asset", "audio/fixture.flac")
+                .with("kind", "music")
+                .with("max_instances", 1_u8),
+        ],
+    ))
+    .unwrap();
+    let mut mixer = Mixer::new(Default::default(), Default::default()).unwrap();
+    let mut assets = DecodedAssets::new(|_: &str| {
+        Ok(std::sync::Arc::from(
+            include_bytes!("../../../cs-audio/fuzz/corpus/decode/sine.flac").as_slice(),
+        ))
+    });
+    let mut music = MusicPlayer::new(false, 1);
+    let mut probe = SoundProbe::new(0);
+    let mut play = |music: &mut MusicPlayer, mixer: &mut Mixer| {
+        let mut playback = SoundPlayback::new(mixer, &table, &mut assets).with_probe(
+            &mut probe,
+            Default::default(),
+            Default::default(),
+        );
+        assert!(music.play(&mut playback, 1, 1.0, Duration::ZERO, true).unwrap());
+    };
+    play(&mut music, &mut mixer);
+    music.stop_all(&mut mixer, Duration::from_millis(10));
+    mixer.render(&mut [[0.0; 2]; 240]);
+    assert!(music.is_playing(&mixer, 1));
+    play(&mut music, &mut mixer);
+    mixer.render(&mut [[0.0; 2]; 241]);
+    assert!(!music.is_playing(&mixer, 1));
+    play(&mut music, &mut mixer);
+    assert_eq!(probe.records().len(), 2);
+}
+
+/// How the own player keeps running through the cast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunDrive {
+    Forward,
+    AutoRun,
+    MouseSteer,
+}
+
+const SPEED_STAT: u16 = 17;
+/// The server's answer comes eight ticks (a 400 ms round trip) after the request.
+const ANSWER_TICKS: u32 = 8;
+/// Close enough ahead that a steering destination frozen for the round trip is reached.
+const STEER_CURSOR: CursorPosition = CursorPosition { x: 400.0, y: 330.0 };
+
+fn run_clips() -> ClipTable {
+    ClipTable::new(vec![
+        Clip::new("idle", 0.0, 1.0),
+        Clip::new("run", 2.0, 62.0),
+        Clip::new("walk", 64.0, 84.0),
+    ])
+    .unwrap()
+}
+
+/// An instant main self-buff (skill 1, and a second one, skill 2) with no cast clip, no caster effect
+/// and no cast time, answered after [`ANSWER_TICKS`] by its fire and a 150 % move speed.
+fn self_buff_session(busy: bool) -> (FrontRuntime, FrameLoop, Recording) {
+    let fire = ServerMessage::SkillFire {
+        caster: OWN,
+        cast: 30,
+        skill: 1,
+        target: Some(OWN),
+        point: None,
+        item: None,
+        landing: 0.0,
+        seq: Some(1),
+        cooldown: None,
+    };
+    let effect = ServerMessage::SkillEffect {
+        cast: 30,
+        skill: 1,
+        caster: Some(OWN),
+        point: None,
+        blocked: false,
+        entries: vec![],
+    };
+    let faster = ServerMessage::SelfStats {
+        hp: 100,
+        hp_max: 100,
+        mp: 100,
+        mp_max: 100,
+        experience: 0,
+        hp_source: None,
+        attack_interval: None,
+        stats: vec![cs_client::session::messages::StatValue {
+            id: SPEED_STAT,
+            value: 150,
+        }],
+    };
+    let script = WorldScript::new(OWN).on_send(
+        request(1, 1, None),
+        [
+            (ANSWER_TICKS, fire),
+            (ANSWER_TICKS, effect),
+            (ANSWER_TICKS, faster),
+        ],
+    );
+    let settings = format!("busy_through_action={busy}");
+    movement_session_from(script, &source(&settings), |content| {
+        let buff = |id| {
+            row(id)
+                .with("aim", "self")
+                .with("affects", "self")
+                .with("cast_time", 0.0)
+        };
+        content
+            .tables
+            .insert("skills".into(), table("skills", vec![buff(1), buff(2)]));
+        content.tables.insert(
+            "stats".into(),
+            table(
+                "stats",
+                vec![
+                    RowInput::new(())
+                        .with("id", u32::from(SPEED_STAT))
+                        .with("key", "move_speed"),
+                ],
+            ),
+        );
+    })
+}
+
+fn steer_button(front: &mut FrontRuntime, state: ButtonState) {
+    front.queue_input(InputEvent::MouseButton {
+        button: MouseButton::Left,
+        state,
+        position: STEER_CURSOR,
+        synthetic: false,
+    });
+}
+
+fn start_running(
+    front: &mut FrontRuntime,
+    clock: &mut FrameLoop,
+    actor: &mut [(u32, Animation<'_>)],
+    drive: RunDrive,
+) {
+    match drive {
+        RunDrive::Forward => key(front, KeyCode::KeyW, true),
+        RunDrive::AutoRun => {
+            key(front, KeyCode::KeyE, true);
+            animate_step(front, clock, actor);
+            key(front, KeyCode::KeyE, false);
+        }
+        RunDrive::MouseSteer => {
+            front.queue_input(InputEvent::CursorMoved(STEER_CURSOR));
+            steer_button(front, ButtonState::Pressed);
+        }
+    }
+    for _ in 0..12 {
+        animate_step(front, clock, actor);
+    }
+    assert_eq!(
+        front.world_controls().unwrap().mover.mode,
+        cs_world::movement::Mode::Run,
+        "{drive:?} runs before the cast"
+    );
+}
+
+fn own_rate(front: &FrontRuntime) -> f32 {
+    store(front).own_entity().unwrap().motion.displayed.animation_rate
+}
+
+fn move_stops(log: &Recording, from: usize) -> Vec<ClientMessage> {
+    log.messages()
+        .into_iter()
+        .skip(from)
+        .map(|entry| entry.message)
+        .filter(|message| {
+            matches!(
+                message,
+                ClientMessage::MoveInput {
+                    mode: MoveMode::Stop,
+                    ..
+                }
+            )
+        })
+        .collect()
+}
+
+/// SKC-050, INP-088, ENT-051, ENT-058, INP-071: an instant self-buff without a cast clip, cast while
+/// running, ends at its predicted fire: no input lock, the run clip plays on from where it was, no
+/// stop is sent, and only the clip's rate follows the faster speed.
+fn hold_run_through_instant_self_buff(busy: bool, drive: RunDrive) {
+    let (mut front, mut clock, log) = self_buff_session(busy);
+    let clips = run_clips();
+    let (skeleton, timeline) = fixture_rig();
+    let layers = Layers::default();
+    step_player(&mut front, &mut clock);
+    attach(&mut front, OWN, &clips);
+    let mut actor = [(
+        OWN,
+        Animation::new(&skeleton, &timeline, &clips, 0, &layers, SpeedLimits::default()).unwrap(),
+    )];
+    start_running(&mut front, &mut clock, &mut actor, drive);
+    let run = clips.index_of("run").unwrap();
+    assert_eq!(actor[0].1.main().clip, run, "{drive:?}");
+    assert_close(own_rate(&front), 1.0);
+    let sent = log.messages().len();
+    let fps = timeline.frame_rate();
+    let mut frame = actor[0].1.main().frame;
+    let loops = actor[0].1.main().loop_count;
+    front.request_cast(1, None);
+    for step in 0..2 * ANSWER_TICKS {
+        animate_step(&mut front, &mut clock, &mut actor);
+        let dt = front.front_time().dt;
+        let context = format!("busy={busy} {drive:?} step {step}");
+        let controls = front.world_controls().unwrap();
+        assert!(
+            !controls.mover.locks.casting,
+            "{context}: the cast ended at its predicted fire"
+        );
+        assert_eq!(controls.mover.mode, cs_world::movement::Mode::Run, "{context}");
+        let main = actor[0].1.main();
+        assert_eq!(main.clip, run, "{context}: the run clip keeps playing");
+        assert_eq!(main.loop_count, loops, "{context}: the run clip did not restart");
+        let expected = frame + fps * dt * own_rate(&front);
+        assert!(
+            (main.frame - expected).abs() < 1e-3,
+            "{context}: frame {} after {frame}, expected {expected}",
+            main.frame
+        );
+        frame = main.frame;
+    }
+    assert_eq!(casts(&log).len(), 1);
+    assert_eq!(
+        move_stops(&log, sent),
+        [],
+        "busy={busy} {drive:?}: no stop is sent"
+    );
+    assert_close(own_rate(&front), 1.5);
+}
+
+#[test]
+fn skc_050_instant_self_buff_keeps_the_held_forward_run_clip() {
+    for busy in [true, false] {
+        hold_run_through_instant_self_buff(busy, RunDrive::Forward);
+    }
+}
+
+#[test]
+fn skc_050_instant_self_buff_keeps_the_auto_run_clip() {
+    for busy in [true, false] {
+        hold_run_through_instant_self_buff(busy, RunDrive::AutoRun);
+    }
+}
+
+#[test]
+fn skc_050_instant_self_buff_keeps_the_mouse_steered_run_clip() {
+    for busy in [true, false] {
+        hold_run_through_instant_self_buff(busy, RunDrive::MouseSteer);
+    }
+}
+
+/// INP-088, SKC-050: the movement keys are not dropped between an instant self-buff's predicted fire
+/// and its `SkillFire`: releasing forward there stops the run at once.
+#[test]
+fn inp_088_releasing_forward_after_an_instant_self_buff_stops_the_run() {
+    for busy in [true, false] {
+        let (mut front, mut clock, log) = self_buff_session(busy);
+        step_player(&mut front, &mut clock);
+        key(&mut front, KeyCode::KeyW, true);
+        for _ in 0..6 {
+            step_player(&mut front, &mut clock);
+        }
+        let sent = log.messages().len();
+        front.request_cast(1, None);
+        step_player(&mut front, &mut clock);
+        key(&mut front, KeyCode::KeyW, false);
+        step_player(&mut front, &mut clock);
+        assert_eq!(
+            front.world_controls().unwrap().mover.mode,
+            cs_world::movement::Mode::Stopped,
+            "busy={busy}"
+        );
+        assert_eq!(move_stops(&log, sent).len(), 1, "busy={busy}");
+    }
+}
+
+/// SKC-050: an instant main skill without a cast clip is not `busy` after its predicted fire, so the
+/// next main skill is sent at once rather than refused.
+#[test]
+fn skc_050_next_main_skill_follows_an_instant_self_buff_without_waiting() {
+    for busy in [true, false] {
+        let (mut front, mut clock, log) = self_buff_session(busy);
+        step_player(&mut front, &mut clock);
+        front.request_cast(1, None);
+        step_player(&mut front, &mut clock);
+        front.request_cast(2, None);
+        step_player(&mut front, &mut clock);
+        assert_eq!(
+            casts(&log),
+            [request(1, 1, None), request(2, 2, None)],
+            "busy={busy}: {:?}",
+            posted(&front)
+        );
+    }
+}
+
+/// The steps (0.05 s) the `strike` clip spans: 15 frames, half a second at the rig's 30 fps.
+const STRIKE_FRAMES: u32 = 10;
+const FAR_CURSOR: CursorPosition = CursorPosition { x: 520.0, y: 200.0 };
+
+fn strike_clips() -> ClipTable {
+    ClipTable::new(vec![
+        Clip::new("idle", 0.0, 1.0),
+        Clip::new("run", 2.0, 62.0),
+        Clip::new("walk", 64.0, 84.0),
+        Clip::new("strike", 20.0, 35.0),
+    ])
+    .unwrap()
+}
+
+/// An instant main self-aimed skill (1) whose `cast_action` binds to the `strike` clip, on the upper
+/// body when `upper` is true, under `skills.busy_through_action`; the server answers it with its
+/// fire at once. `script` adds the world around the player.
+fn upper_strike_session(script: WorldScript, upper: bool) -> (FrontRuntime, FrameLoop, Recording) {
+    let fire = ServerMessage::SkillFire {
+        caster: OWN,
+        cast: 40,
+        skill: 1,
+        target: Some(OWN),
+        point: None,
+        item: None,
+        landing: 0.0,
+        seq: Some(1),
+        cooldown: None,
+    };
+    let script = script.on_send(request(1, 1, None), [(1, fire)]);
+    let skills = table(
+        "skills",
+        vec![
+            row(1)
+                .with("aim", "self")
+                .with("affects", "self")
+                .with("cast_time", 0.0)
+                .with("cast_action", "strike_fixture"),
+        ],
+    );
+    let source = source("busy_through_action=true")
+        .with("tables/skills.cstbl", skills.as_bytes())
+        .with(
+            "profile/entities/bindings.toml",
+            format!(
+                "[[binding]]
+kind=['player']
+action='strike_fixture'
+clips=['strike']
+upper={upper}"
+            ),
+        );
+    movement_session_from(script, &source, |content| {
+        npc_templates(content);
+        content.tables.insert("skills".into(), skills);
+    })
+}
+
+/// The own model with `upper` saying whether it has an upper-body range (CHR-052), and its
+/// animation over the one-joint rig with that range.
+fn attach_with_upper<'a>(
+    front: &mut FrontRuntime,
+    rig: &'a (Skeleton, Timeline),
+    clips: &'a ClipTable,
+    layers: &'a Layers,
+) -> [(u32, Animation<'a>); 1] {
+    let now = front.front_time().now;
+    front.world_entities_mut().unwrap().attach_model(
+        OWN,
+        cs_world::entities::anim::Model {
+            asset: "fixture".into(),
+            clips: std::sync::Arc::new(clips.clone()),
+            look: None,
+            weapon: "none".into(),
+            upper: layers.upper.is_some(),
+            placeholder: false,
+            turns: true,
+            scale: 1.0,
+            remove_on_death: false,
+        },
+        None,
+        false,
+        now,
+    );
+    [(
+        OWN,
+        Animation::new(&rig.0, &rig.1, clips, 0, layers, SpeedLimits::default()).unwrap(),
+    )]
+}
+
+fn upper_layers() -> Layers {
+    use cs_formats::character::{descriptor::JointRange, plug::JointRef};
+    Layers {
+        lower: None,
+        upper: Some(JointRange {
+            first: JointRef::Index(0),
+            last: JointRef::Index(0),
+        }),
+    }
+}
+
+fn locked(front: &FrontRuntime) -> bool {
+    front.world_controls().unwrap().mover.locks.casting
+}
+
+fn own_mode(front: &FrontRuntime) -> cs_world::movement::Mode {
+    front.world_controls().unwrap().mover.mode
+}
+
+/// Casts skill 1 while running and checks that its upper-body action holds the movement lock.
+fn cast_into_upper_lock(
+    front: &mut FrontRuntime,
+    clock: &mut FrameLoop,
+    actor: &mut [(u32, Animation<'_>); 1],
+) {
+    front.request_cast(1, None);
+    animate_step(front, clock, actor);
+    assert!(
+        locked(front),
+        "the upper-body cast action locks movement (INP-088)"
+    );
+    assert!(
+        actor[0].1.upper().is_some(),
+        "the cast action plays on the upper body"
+    );
+    assert_eq!(own_mode(front), cs_world::movement::Mode::Run);
+}
+
+/// Steps until the cast action's lock ends, at most twice the clip's span.
+fn until_unlocked(front: &mut FrontRuntime, clock: &mut FrameLoop, actor: &mut [(u32, Animation<'_>)]) {
+    for _ in 0..2 * STRIKE_FRAMES {
+        if !locked(front) {
+            break;
+        }
+        animate_step(front, clock, actor);
+    }
+    assert!(!locked(front), "the cast action's lock ended");
+}
+
+/// INP-076 step 5, INP-079, INP-088: under `busy_through_action`, a cast action that plays on the
+/// upper body while the player runs blocks movement commands, but releasing `move_forward` during
+/// it is a stop command, which no lock holds: the run stops at once and stays stopped after it.
+#[test]
+fn inp_088_releasing_forward_during_a_cast_action_lock_stops_the_run() {
+    let (mut front, mut clock, log) = upper_strike_session(WorldScript::new(OWN), true);
+    let rig = fixture_rig();
+    let clips = strike_clips();
+    let layers = upper_layers();
+    step_player(&mut front, &mut clock);
+    let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+    start_running(&mut front, &mut clock, &mut actor, RunDrive::Forward);
+    cast_into_upper_lock(&mut front, &mut clock, &mut actor);
+    let sent = log.messages().len();
+    key(&mut front, KeyCode::KeyW, false);
+    animate_step(&mut front, &mut clock, &mut actor);
+    assert!(locked(&front), "the release comes inside the lock");
+    assert_eq!(own_mode(&front), cs_world::movement::Mode::Stopped);
+    assert_eq!(move_stops(&log, sent).len(), 1);
+    until_unlocked(&mut front, &mut clock, &mut actor);
+    animate_step(&mut front, &mut clock, &mut actor);
+    assert_eq!(own_mode(&front), cs_world::movement::Mode::Stopped);
+    assert_eq!(move_stops(&log, sent).len(), 1);
+}
+
+/// INP-076, INP-082, INP-088 (Q-1573): with the left button pressed in the world (ignored under
+/// `move_forward`) and still held, a release of `move_forward` during a cast action's lock sends no
+/// stop, as INP-076 does not run while the button is held; once the lock ends, the hold steers.
+#[test]
+fn inp_088_releasing_forward_with_the_left_button_held_during_a_cast_action_lock_sends_no_stop() {
+    let (mut front, mut clock, log) = upper_strike_session(WorldScript::new(OWN), true);
+    let rig = fixture_rig();
+    let clips = strike_clips();
+    let layers = upper_layers();
+    step_player(&mut front, &mut clock);
+    let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+    start_running(&mut front, &mut clock, &mut actor, RunDrive::Forward);
+    front.queue_input(InputEvent::CursorMoved(STEER_CURSOR));
+    steer_button(&mut front, ButtonState::Pressed);
+    animate_step(&mut front, &mut clock, &mut actor);
+    let destination = |front: &FrontRuntime| front.world_controls().unwrap().mover.destination;
+    assert_eq!(
+        destination(&front),
+        None,
+        "the press under move_forward is ignored"
+    );
+    cast_into_upper_lock(&mut front, &mut clock, &mut actor);
+    let sent = log.messages().len();
+    key(&mut front, KeyCode::KeyW, false);
+    animate_step(&mut front, &mut clock, &mut actor);
+    assert!(locked(&front), "the release comes inside the lock");
+    assert!(
+        move_stops(&log, sent).is_empty(),
+        "no stop while the button is held"
+    );
+    assert_eq!(own_mode(&front), cs_world::movement::Mode::Run);
+    until_unlocked(&mut front, &mut clock, &mut actor);
+    animate_step(&mut front, &mut clock, &mut actor);
+    assert!(destination(&front).is_some(), "the hold steers after the lock");
+    assert!(
+        move_stops(&log, sent).is_empty(),
+        "no stop while the button is held"
+    );
+    assert_eq!(own_mode(&front), cs_world::movement::Mode::Run);
+}
+
+/// INP-076 steps 2 and 3, INP-088: `move_forward` held through a cast action's lock is still held
+/// when it ends, not pressed again: in a click-to-move view it does not cancel auto-attack, and
+/// pressing it during the lock does not run the player.
+#[test]
+fn inp_088_forward_held_through_a_cast_action_lock_keeps_auto_attack() {
+    let script = WorldScript::new(OWN).at(0, target_spawn(OTHER, EntityKind::Monster, 30.0, 30.0, 2, 0));
+    let (mut front, mut clock, log) = upper_strike_session(script, true);
+    let rig = fixture_rig();
+    let clips = strike_clips();
+    let layers = upper_layers();
+    step_player(&mut front, &mut clock);
+    assert!(
+        front
+            .world_controls()
+            .unwrap()
+            .camera
+            .click_to_move(&front.content.profile),
+        "the fixture's start view is click-to-move"
+    );
+    let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+    start_running(&mut front, &mut clock, &mut actor, RunDrive::Forward);
+    for code in [KeyCode::KeyZ, KeyCode::KeyR] {
+        key(&mut front, code, true);
+        animate_step(&mut front, &mut clock, &mut actor);
+        key(&mut front, code, false);
+        animate_step(&mut front, &mut clock, &mut actor);
+    }
+    assert!(
+        front.world_auto_attack(),
+        "auto-attack is on while forward is held"
+    );
+    cast_into_upper_lock(&mut front, &mut clock, &mut actor);
+    assert!(front.world_auto_attack());
+    until_unlocked(&mut front, &mut clock, &mut actor);
+    for _ in 0..3 {
+        animate_step(&mut front, &mut clock, &mut actor);
+    }
+    assert!(
+        front.world_auto_attack(),
+        "a key held through the lock is no new press: auto-attack stays on"
+    );
+    assert!(
+        !log.messages()
+            .iter()
+            .any(|entry| entry.message == ClientMessage::AttackStop)
+    );
+    assert_eq!(own_mode(&front), cs_world::movement::Mode::Run);
+}
+
+/// INP-082, INP-088: click-to-move is a movement command, so under a cast action's lock steering
+/// leaves the destination where it was; the left button still held when the lock ends steers
+/// again from that frame, to the cursor's new point.
+#[test]
+fn inp_088_mouse_steering_resumes_toward_the_cursor_when_a_cast_action_lock_ends() {
+    let (mut front, mut clock, _) = upper_strike_session(WorldScript::new(OWN), true);
+    let rig = fixture_rig();
+    let clips = strike_clips();
+    let layers = upper_layers();
+    step_player(&mut front, &mut clock);
+    let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+    start_running(&mut front, &mut clock, &mut actor, RunDrive::MouseSteer);
+    let destination = |front: &FrontRuntime| front.world_controls().unwrap().mover.destination;
+    let before = destination(&front).expect("steering sets a destination");
+    cast_into_upper_lock(&mut front, &mut clock, &mut actor);
+    front.queue_input(InputEvent::CursorMoved(FAR_CURSOR));
+    animate_step(&mut front, &mut clock, &mut actor);
+    assert!(locked(&front));
+    assert_eq!(destination(&front), Some(before), "the lock blocks steering");
+    until_unlocked(&mut front, &mut clock, &mut actor);
+    animate_step(&mut front, &mut clock, &mut actor);
+    let after = destination(&front).expect("steering resumes after the lock");
+    assert!(
+        after.distance(before) > 1.0,
+        "the destination follows the moved cursor: {before:?} -> {after:?}"
+    );
+    assert_eq!(own_mode(&front), cs_world::movement::Mode::Run);
+}
+
+/// ENT-050, SKC-050: a skill's cast action that has no upper-body clip is not started while the
+/// player runs: the run clip plays on without restarting, and with no cast action the cast holds
+/// no lock after its fire.
+#[test]
+fn ent_050_cast_action_without_upper_body_clip_does_not_start_while_running() {
+    for (upper_binding, upper_range) in [(false, true), (true, false)] {
+        let context = format!("upper binding {upper_binding}, upper range {upper_range}");
+        let (mut front, mut clock, _) = upper_strike_session(WorldScript::new(OWN), upper_binding);
+        let rig = fixture_rig();
+        let clips = strike_clips();
+        let layers = if upper_range {
+            upper_layers()
+        } else {
+            Layers::default()
+        };
+        step_player(&mut front, &mut clock);
+        let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+        start_running(&mut front, &mut clock, &mut actor, RunDrive::Forward);
+        let run = clips.index_of("run").unwrap();
+        let loops = actor[0].1.main().loop_count;
+        let mut frame = actor[0].1.main().frame;
+        front.request_cast(1, None);
+        for step in 0..2 * STRIKE_FRAMES {
+            animate_step(&mut front, &mut clock, &mut actor);
+            let main = actor[0].1.main();
+            assert_eq!(
+                main.clip, run,
+                "{context} step {step}: the run clip keeps playing"
+            );
+            assert_eq!(
+                main.loop_count, loops,
+                "{context} step {step}: the run clip did not restart"
+            );
+            assert!(main.frame > frame, "{context} step {step}");
+            frame = main.frame;
+            assert!(actor[0].1.upper().is_none(), "{context} step {step}");
+            assert!(!locked(&front), "{context} step {step}: no cast action, no lock");
+            assert_eq!(own_mode(&front), cs_world::movement::Mode::Run, "{context}");
+        }
+    }
+}
+
+/// ENT-050: an overlay on the main controller, a skill's cast action included, ends when the
+/// character starts moving, and the moving base action starts at once.
+#[test]
+fn ent_050_moving_ends_a_cast_action_on_the_main_controller() {
+    let script = WorldScript::new(OWN).on_send(request(1, 1, None), [(0, start(OWN, 41, 1, Some(1), 1.0))]);
+    let skills = table(
+        "skills",
+        vec![
+            row(1)
+                .with("aim", "self")
+                .with("affects", "self")
+                .with("cast_time", 1.0)
+                .with("cast_action", "prepare")
+                .with("cancel_on_move", false),
+        ],
+    );
+    let (mut front, mut clock, _) =
+        movement_session_from(script, &source("busy_through_action=false"), |content| {
+            content.tables.insert("skills".into(), skills);
+        });
+    let rig = fixture_rig();
+    let clips = ClipTable::new(vec![
+        Clip::new("idle", 0.0, 1.0),
+        Clip::new("run", 2.0, 62.0),
+        Clip::new("prepare", 64.0, 84.0),
+    ])
+    .unwrap();
+    let layers = Layers::default();
+    step_player(&mut front, &mut clock);
+    let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+    front.request_cast(1, None);
+    for _ in 0..3 {
+        animate_step(&mut front, &mut clock, &mut actor);
+    }
+    let prepare = clips.index_of("prepare").unwrap();
+    assert_eq!(
+        actor[0].1.main().clip,
+        prepare,
+        "the cast action plays while standing"
+    );
+    key(&mut front, KeyCode::KeyW, true);
+    animate_step(&mut front, &mut clock, &mut actor);
+    assert_eq!(own_mode(&front), cs_world::movement::Mode::Run);
+    assert_eq!(
+        actor[0].1.main().clip,
+        clips.index_of("run").unwrap(),
+        "starting to move ends the cast action on the main controller"
+    );
+}

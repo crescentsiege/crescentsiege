@@ -1,0 +1,10 @@
+format = 1
+lay = "minimise"
+
+[download]
+triy_s = 1
+
+[[real]]
+mid = "alpha"
+label = "Alpha"
+source = " 1atovo"

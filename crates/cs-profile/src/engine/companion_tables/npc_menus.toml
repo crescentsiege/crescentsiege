@@ -1,0 +1,19 @@
+column = [
+    { name = "id", type = "u32", key = true, min = 0, max = 65535 },
+    { name = "window", type = "string", default = "npc_menu" },
+    { name = "title", type = "text", nullable = true },
+    { name = "choices", type = "list<record>", max_items = 8, default = [], fields = [
+        { name = "control", type = "string", max_len = 32 },
+        { name = "label", type = "text", nullable = true },
+        { name = "label_control", type = "string", max_len = 32, nullable = true },
+        { name = "action", type = "enum", values = [
+            "shop", "repair", "storage", "service", "skill_reset", "class_change", "stat_reset",
+            "event", "quests", "warp_list", "clan_create", "clan_symbol", "party_board", "board", "election",
+            "treasury", "castle_guard", "castle_admin", "cloaks", "arenas", "map_vote", "menu",
+            "mall", "fortune", "preview", "char_seal", "sale_board", "close", "none",
+        ] },
+        { name = "arg", type = "u32", default = 0 },
+        { name = "shown", type = "bool", default = true },
+        { name = "enabled", type = "bool", default = true },
+    ] },
+]

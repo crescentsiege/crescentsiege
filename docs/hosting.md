@@ -1,0 +1,393 @@
+# Hosting a Crescent Siege realm
+
+A realm is one game world that players reach through the launcher.
+
+A realm needs a Linux game host running `cs-server` with a SQLite database and a TLS certificate and key for the public game hostname, a static HTTPS content host (a web server, object store or CDN) for the signed content release, a realm file that tells players' launchers where the game server and content host are, and a content signing key. Keep the content signing secret on the publishing machine and the game TLS key on the game host.
+
+This guide covers each part in order. [Run the game server](#run-the-game-server), [Accounts and GMs](#accounts-and-gms), [Update a realm](#update-a-realm) and [Back up and restore](#back-up-and-restore) are the day-to-day sections. For a throwaway realm on one machine, see [Quick local realm](#quick-local-realm).
+
+## Requirements
+
+- **Game host:** Linux with persistent local storage for the SQLite database, its WAL and backups. The status socket and the live admin commands use a Unix socket. The repository ships a systemd unit (`deploy/systemd/`) and a container build (`deploy/container/`).
+- **Build machine:** the Rust toolchain pinned in [`rust-toolchain.toml`](../rust-toolchain.toml). `rustup` installs it on the first `cargo` command in the checkout. A C and C++ compiler is also needed, for the bundled SQLite, the Luau script runtime and zstd.
+- **Content:** a package folder to build with `cs-pack`, or a finished signed release. If your content comes from a Git checkout that stores large files with Git LFS, install Git LFS and fetch the files there before packing (`git lfs install --local && git lfs pull`).
+- **Network:** a DNS name or IP address for the login host, a client-reachable IP address for the world listener, and an HTTPS host for content.
+- **Optional:** the `sqlite3` command-line tool to check backups.
+
+## Build the server and tools
+
+From the engine checkout:
+
+```sh
+cargo build --locked --release -p cs-server -p cs-pack
+```
+
+The binaries are `target/release/cs-server` and `target/release/cs-pack`. Install `cs-server` on the game host and `cs-pack` on the publishing machine. Every `cs-server` subcommand prints its options with `--help`.
+
+To distribute your own client and launcher, build them on each target platform:
+
+```sh
+cargo build --locked --release -p cs-client -p cs-launcher
+```
+
+The launcher reads two optional build-time variables, `CS_BUILD_URL` and `CS_BUILD_KEYS`. Set both or neither. `CS_BUILD_URL` is the HTTPS base URL of your client build host. `CS_BUILD_KEYS` is the build signing public-key table that `cs-pack keygen` prints, for example `[{ id = "<build key ID>", key = "<build public key>" }]`. Those settings supply the launcher's self-update source and its default client build source. A launcher built without them needs each realm file to name a build host (see [Realm file and news](#realm-file-and-news)).
+
+## Game content
+
+A realm serves one signed content release. On disk, a release is a package store: the `blobs/` tree, the `packages/` indexes, `channels/<channel>.release` and its detached signature `channels/<channel>.release.sig`, and `server-only.txt`. The [cs-pack guide](tools/cs-pack.md#publish-and-read-a-release) describes the layout.
+
+You can build the release yourself from a package folder with `cs-pack`, as below, or obtain a finished store. Either way, the release must be signed by a key listed in your realm file's `content_keys`, and the game server needs the complete store, including its server-only blobs.
+
+### Build and sign a release
+
+Run these examples on the publishing machine with `cs-pack` on the path. Replace the example realm, package name, version, release number and paths for your realm. Use a fresh output directory per release. Generate the signing key once, in an existing private directory outside the web root and repository. Save the public-key table printed by the command for your realm file, and write the realm file before running `verify`.
+
+```sh
+cs-pack keygen --out "$HOME/.config/crescent/realm-signing.pem"
+cs-pack build ./my-package --out ./release-1
+cs-pack release --out ./release-1 --realm example-realm --channel live \
+  --number 1 --created 2026-12-03T17:00:00Z --package my-package@1.0.0
+cs-pack sign ./release-1/channels/live.release --key "$HOME/.config/crescent/realm-signing.pem"
+cs-pack verify ./release-1 --realm-file ./example-realm.csrealm
+```
+
+Repeat `--package name@version` to compose overlays, in order from bottom to top. Use a higher release number whenever the signed release bytes change. Keep a complete private copy of each output for the game server, including its server-only blobs.
+
+### Upload to the content host
+
+Upload objects in this order. Keep the same relative paths on the content host.
+
+1. Upload the asset blobs under `blobs/<first-two-hash-digits>/<hash>`. Pass `./release-1/server-only.txt`, written by `cs-pack release`, to your uploader as the list of blob hashes to exclude. A hash shared with any public asset stays public. Keep the exclusion file and the `packages/` indexes on the publishing machine.
+2. Upload the package manifest blobs to the same `blobs/` hierarchy. Each local `packages/<name>/<version>.manifest` index gives the corresponding hash. The public client fetches the hashed manifest blobs.
+3. Once all referenced public blobs and manifests are readable from the public origin, publish `channels/live.release` and `channels/live.release.sig` last, in that order. Make each object visible only after the upload completes. On a file server, stage it on the same filesystem and rename it into place. A client polling between the two channel uploads may see a mismatched signature and retry. Keep the prior release's objects available throughout the upload.
+
+When preparing an update, run `cs-pack diff ./release-1 ./release-2 --channel live`. The `update_objects` section lists the two channel files and the new public blob hashes with their stored sizes. Use it to review what a client updating from the prior release will fetch and confirm every referenced public object is available before publishing the channel files.
+
+## Client and launcher builds
+
+Players' launchers download the game client from a build host: the one compiled into the launcher, or the one the realm file names. To serve your own builds, use a separate signing key. Generate it with `cs-pack keygen --out "$HOME/.config/crescent/build-signing.pem"`, put its public-key table in the realm file's `build_keys` and set `build_url` to your HTTPS build host. For a launcher you build yourself, set `CS_BUILD_URL` and `CS_BUILD_KEYS` as described in [Build the server and tools](#build-the-server-and-tools).
+
+Make one folder package per program and platform. Use `client.<platform>` and `launcher.<platform>`, where the platform is `windows-x86-64`, `linux-x86-64` or `macos-aarch64`. Set the package version to the program's version. For example, the Linux client folder has this `package.toml`.
+
+```toml
+name = "client.linux-x86-64"
+version = "0.1.0"
+
+[kinds]
+raw = ["**"]
+
+[roles]
+client = ["**"]
+```
+
+Place the client executable and its adjacent files under `bin/`, using `bin/cs-client.exe` on Windows and `bin/cs-client` elsewhere. From the client package root, run `./bin/cs-client --formats > formats.json` (use `bin/cs-client.exe` on Windows). The command exports the client's supported asset format versions and profile API and exits before starting the game.
+
+For launcher packages, put `cs-launcher.exe` at the package root on Windows, `cs-launcher.appimage` and `cs-launcher` on Linux, and `cs-launcher.app.zip` on macOS. Preserve the app bundle's symbolic links and extended attributes in the ZIP.
+
+Build every folder into the same output, then compose one release on the `builds` realm's `live` channel. Set both client version fields to the version you're shipping. This example publishes both Linux packages. Add the other platform packages to the same release when shipping them.
+
+```sh
+cs-pack build ./client.linux-x86-64 --out ./build-release-1
+cs-pack build ./launcher.linux-x86-64 --out ./build-release-1
+cs-pack release --out ./build-release-1 --realm builds --channel live \
+  --number 1 --created 2026-12-03T17:00:00Z \
+  --client-minimum 0.1.0 --client-recommended 0.1.0 \
+  --package client.linux-x86-64@0.1.0 --package launcher.linux-x86-64@0.1.0
+cs-pack sign ./build-release-1/channels/live.release --key "$HOME/.config/crescent/build-signing.pem"
+```
+
+Publish to the build host using the same object order as game content.
+
+## Realm file and news
+
+Save `example-realm.csrealm` like this, filling in the content URL, game host and content signing public keys. Omit both `build_url` and `build_keys` to use the build host and signing keys compiled into the launcher. Set both fields when publishing your own client builds or when players use a launcher built without a default build host.
+
+```toml
+id = "example-realm"
+name = "Example Realm"
+channel = "live"
+content_url = "https://content.example.net/realm"
+content_keys = [{ id = "<content key ID>", key = "<content public key>" }]
+
+[login]
+host = "game.example.net"
+port = 15100
+```
+
+The [realm file format](formats/release-manifest.md#realm-file) lists every key, including the optional `website`, `support`, `crash_url` and `tls_pins`.
+
+Upload the realm file to `<content_url>/<realm-id>.csrealm`. For this example, give players `csrealm://content.example.net/realm/example-realm`. The link comes from the HTTPS file URL by replacing `https:` with `csrealm:` and dropping the final `.csrealm`. Players can also open a downloaded `.csrealm` file with the launcher. Install a local copy of the same file on the game host. To rotate the content key, add the new public key to both copies, publish the realm file, sign with both keys during the transition, then retire the old public key. Rotating signatures preserves the release bytes.
+
+Put `news.json` at `<content_url>/news.json`. Use UTF-8 JSON, at most 64 KiB. The launcher displays the first 20 items in file order. Each item has a `YYYY-MM-DD` date and a title of 1–128 bytes. The optional body is plain text up to 2,048 bytes. The optional URL must be HTTPS.
+
+```json
+{"format":1,"items":[{"date":"2026-12-03","title":"Realm opens","body":"Welcome to the realm.","url":"https://example.net/news"}]}
+```
+
+### Static host settings
+
+- Serve everything over HTTPS with a certificate trusted by the players' platforms. Realm file URLs must use HTTPS, except on `localhost` and loopback addresses.
+- Serve files byte-for-byte, with no `Content-Encoding`. Disable automatic content compression on these paths at both the origin and the CDN.
+- Serve byte-range requests for `blobs/` with HTTP `206 Partial Content`. Without range support, an interrupted download restarts from the beginning.
+- Cache immutable `blobs/` objects for up to one year. Use a maximum of 60 seconds for `channels/*`, `news.json` and the realm file.
+- Keep old blobs for at least 24 hours after a replacement release goes live. Use the `unreferenced_blobs` section from `cs-pack diff ./release-1 ./release-2 --channel live` to identify deletion candidates. Check every channel's currently published release and keep all its manifest and asset references.
+
+## Configure the game server
+
+`cs-server` reads one TOML file, given with `--config <file>`. Every key has a default, so the file only needs the values you change. Unknown keys are errors.
+
+- `cs-server config schema` prints every key with its type, default, allowed range and description. It is the complete key reference.
+- `cs-server config dump --config <file>` prints the effective value of every key and where it came from.
+- Environment variables named `CS_<SECTION>_<KEY>`, such as `CS_LOGIN_PORT`, override the file. `--set section.key=value`, repeatable, overrides both.
+- Relative paths in the file are resolved from the file's directory. Relative paths given with `--set` or the environment are resolved from the working directory.
+
+The keys most realms set:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `login.address`, `login.port` | `127.0.0.1`, `15100` | Bind address and TCP port of the login listener. The address is an IP address. |
+| `login.open_registration` | `false` | Let clients register accounts themselves, at most `login.registration_per_ip_per_day` (3) attempts per address per UTC day. |
+| `login.maintenance` | `false` | Refuse new connections and logins. |
+| `world.id`, `world.name` | `1`, `World 1` | World number and display name. One server process hosts one world. |
+| `world.address`, `world.port` | `127.0.0.1`, `15101` | World listener bind address and port. The server also sends this address and port to clients in their world ticket, so use a client-reachable IP address. |
+| `world.capacity`, `world.status` | `1000`, `open` | Online character limit, and `open`, `locked` or `maintenance`. |
+| `tls.cert`, `tls.key_file` | `server.crt`, `server.key` | PEM certificate chain and PEM private key files. |
+| `content.release_dir`, `content.realm_file` | unset | Signed release directory and the local realm file. See [Content modes](#content-modes). |
+| `storage.path` | `server.sqlite` | SQLite database file. |
+| `server.status_socket` | `run/cs-server.sock` | Owner-only status and admin socket. The default sits in a `run/` directory next to the database. Empty turns it off. |
+| `server.shutdown_countdown`, `server.shutdown_save_timeout` | `60s`, `120s` | Countdown announced before a graceful shutdown, and the limit on saving characters and closing connections. |
+| `server.status_interval` | `60s` | Interval of the status line in the log. |
+| `log.level`, `log.console`, `log.dir` | `info`, `true`, unset | Log level, logging to standard error, and an optional directory for rotated log files. |
+| `accounts.auto_register` | `false` | Playtest aid: logging in with an unknown name creates the account. Refused unless every listener is on a loopback address. |
+| `proxy.trusted_addresses` | `[]` | Addresses of a TCP proxy that sends PROXY v2 headers. |
+| `[limits]` keys | see [Abuse limits](#abuse-limits) | Connection, rate and frame limits. |
+
+The `login` section also sets account name and password rules (`login.account_name_*`, `login.password_*`; by default names are 3–20 ASCII letters, digits or `_`, and passwords 8–128 bytes) and login lockouts (`login.account_fail_*`, `login.ip_fail_*`).
+
+### Content modes
+
+The server loads its release at startup and fails to start if authenticity, identity or server-asset validation fails. Run `cs-server check-content --config <file>` to perform the same checks without starting.
+
+- **Signed release directory (recommended).** Set `content.release_dir` to the complete signed output and `content.realm_file` to the local realm file. The server takes the realm ID, channel and verification keys from the realm file and reads `channels/<channel>.release` from the directory. It opens the directory read-only.
+- **Package store or release file.** Set `content.path` to a store directory that contains `channels/<content.channel>.release` or a `current` marker naming the release file, or to a `.release` file. `content.realm` names the expected realm ID and `content.channel` the channel (default `live`). With `content.realm_file` set, the server verifies the signature and records accepted release numbers in `history.json` at the store root, refusing an older release; the service account then needs write access there. Without a realm file the release loads unverified and the server logs a warning, which suits local testing only.
+
+## Ports and TLS
+
+The server listens on two TCP ports: login (`login.port`, default 15100) and world (`world.port`, default 15101). Allow inbound TCP on those ports only. If the world uses the same address and port as login, one listener serves both. Keep SQLite, the status socket and the admin tools off public interfaces.
+
+Clients connect to the login host named in the realm file, then to the world address and port from their world ticket. Bind `world.address` to a client-reachable IP address assigned to a host interface. Binding `0.0.0.0` would hand clients an address they can't reach.
+
+Both listeners use TLS 1.3 with the same certificate and key. The server reads them at startup, so restart it after renewing the certificate.
+
+- **Trusted certificate.** Use a certificate trusted by the client's platform, with subject alternative names for the login hostname and the world IP address.
+- **Pinned certificate.** For a self-signed certificate, set the realm file's top-level `tls_pins` array to the Base64-encoded SHA-256 hashes of the acceptable leaf public keys' DER SubjectPublicKeyInfo. Clients then accept only those keys. List both the old and the new key while you replace a pinned certificate.
+
+The content and build hosts always need trusted HTTPS certificates.
+
+## Run the game server
+
+Put `server.toml`, the local realm file and the certificate chain and private key under `/etc/cs-server/`. Install the complete signed output in its own directory, for example `/srv/cs/releases/<release>/`, with read access for the service user. This example serves release 1.
+
+```toml
+[login]
+address = "0.0.0.0"
+port = 15100
+open_registration = false
+
+[world]
+id = 1
+name = "Example World"
+address = "203.0.113.10"
+port = 15101
+
+[tls]
+cert = "server.crt"
+key_file = "server.key"
+
+[content]
+release_dir = "/srv/cs/releases/1"
+realm_file = "example-realm.csrealm"
+
+[storage]
+path = "/var/lib/cs-server/realm.sqlite"
+
+[log]
+level = "info"
+console = true
+```
+
+Replace the example world address with your host's client-reachable IP.
+
+### systemd
+
+From the engine checkout, install the release binary and unit. The service uses a dedicated system account. Grant it read access to the config, TLS files and complete releases, with the TLS private key restricted to the service account and its administrators. The state and backup directories must be writable by the service account.
+
+```sh
+sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin cs-server
+cargo build --locked --release -p cs-server
+sudo install -m 0755 target/release/cs-server /usr/local/bin/cs-server
+sudo install -m 0644 deploy/systemd/cs-server.service /etc/systemd/system/cs-server.service
+sudo install -d -o cs-server -g cs-server -m 0700 /var/lib/cs-server /var/lib/cs-server/backups
+```
+
+Validate the release, initialize SQLite and start the service. Registration is closed by default; [Accounts and GMs](#accounts-and-gms) shows how to create accounts.
+
+```sh
+sudo -u cs-server cs-server check-content --config /etc/cs-server/server.toml
+sudo -u cs-server cs-server migrate --config /etc/cs-server/server.toml
+sudo systemctl daemon-reload
+sudo systemctl enable --now cs-server.service
+sudo journalctl -u cs-server.service -f
+```
+
+### Container
+
+Build from the engine checkout. The runtime image runs as UID and GID 10001 by default. The example reuses directories prepared for the systemd account, so it selects that account's numeric UID and GID. Prepare the config, TLS files, signed release and writable state directories as above. On Linux, host networking lets the container listen on the same reachable world IP that it puts in world tickets. Run either the service or the container for a given database and pair of ports.
+
+```sh
+docker build -f deploy/container/Containerfile -t cs-server:local .
+docker run -d --name cs-server --restart on-failure --stop-timeout 210 \
+  --network host \
+  --user "$(id -u cs-server):$(id -g cs-server)" \
+  --mount type=bind,src=/etc/cs-server,dst=/etc/cs-server,readonly \
+  --mount type=bind,src=/srv/cs/releases,dst=/srv/cs/releases,readonly \
+  --mount type=bind,src=/var/lib/cs-server,dst=/var/lib/cs-server \
+  cs-server:local
+docker logs -f cs-server
+docker exec cs-server cs-server status --config /etc/cs-server/server.toml
+```
+
+In the container, prefix the admin commands in this guide with `docker exec cs-server`.
+
+### Status, logs and live commands
+
+The server logs a status line every minute by default, with connection states, characters per zone, tick timing and queue depths. `cs-server status --config <file>` prints the same numbers from the running server, and `--json` prints them as JSON. Container logs go to the runtime and systemd logs go to the journal. Set `[log].dir` to a writable state subdirectory if you also want rotated log files.
+
+`status` and the commands below talk to the running server through its owner-only status socket, by default `run/cs-server.sock` next to the database. Run them as the server user with `--config <file>`, `--db <path>` for a default socket, or `--socket <path>`.
+
+| Command | Effect |
+| --- | --- |
+| `cs-server status [--json]` | Print the running server's status numbers. |
+| `cs-server reload` | Validate the live release's profile and apply reloadable settings. The reply lists changed keys that need a restart. |
+| `cs-server notice "<text>"` | Broadcast a GM notice to players in all hosted worlds. |
+| `cs-server reload-notices` | Reload the two entry notice files together for future entrants. |
+| `cs-server war open <id> [minutes]` | Open a war with an optional duration override. |
+| `cs-server war close <id>` | Start the war's configured closing steps. |
+| `cs-server war list` | Show war definitions, phases, resident counts by nation, and winners. |
+
+War commands use the first configured world by default and accept `--world <id>`. File formats and reload behavior are in [Server wars](server/war.md#notices). The `character`, `clan`, `mail` and `mall` subcommands manage stored characters, clans, mail and mall balances; see their `--help`.
+
+### Stop and restart
+
+A stop or restart sends SIGTERM. The server stops new logins, announces a countdown, saves characters and disconnects clients. A second signal skips the rest of the countdown. The 210-second stop timeout in the systemd unit and the container example covers the default 60-second countdown and 120-second save timeout. Increase it if you increase those server settings.
+
+## Accounts and GMs
+
+Registration is closed by default, so you create accounts yourself. The `account` commands work on a stopped server by opening the database directly. While the server runs, commands that change an account are sent to it through the status socket, and `account list` reads the database directly. Run them as the server user with `--config <file>` (or `--db <path>`).
+
+| Command | Effect |
+| --- | --- |
+| `cs-server account create <name> [--password-file <file>]` | Create an account. |
+| `cs-server account set-password <name> [--password-file <file>]` | Change an account's password. |
+| `cs-server account list` | List accounts with their GM level, ban state, creation and last login times. |
+| `cs-server account ban <name> [--until <time>] [--reason <text>]` | Ban an account. `--until` takes an RFC 3339 UTC time, Unix seconds or a duration such as `24h` or `7d`. Without it the ban is permanent. |
+| `cs-server account unban <name>` | Remove any active ban. |
+| `cs-server account set-gm <name> <level>` | Set the account's GM level. |
+
+Passwords are never taken on the command line. Put the password in a temporary file readable only by the provisioning account, pass it with `--password-file` and remove the file after use, or omit the option and type the password on standard input.
+
+```sh
+sudo -u cs-server cs-server account create ExamplePlayer --config /etc/cs-server/server.toml \
+  --password-file /var/lib/cs-server/player-password
+```
+
+GM levels are `0` player, `1` helper, `2` GM and `3` admin. Each in-game GM command has a minimum level. To make an account a GM:
+
+```sh
+sudo -u cs-server cs-server account set-gm ExampleGM 2 --config /etc/cs-server/server.toml
+```
+
+The new level takes effect at the account's next login. Set level `0` to remove GM rights. Every change is logged with the old and new level. In game, a GM types `/help` in chat to list the commands their level allows. The `/` prefix is the default; a profile can change it with `hud.chat.command_prefix`.
+
+To let players register from the client instead, set `login.open_registration = true`.
+
+## Update a realm
+
+### New content release
+
+1. Build, sign and upload the next release to the content host as in [Game content](#game-content), with a higher release number.
+2. Install the complete output in a new local directory, such as `/srv/cs/releases/2/`, and change `[content].release_dir` to point at it. Keep the previous directory until the new release has run cleanly.
+3. Run `check-content` with the updated config, then restart and check status.
+
+```sh
+sudo -u cs-server cs-server check-content --config /etc/cs-server/server.toml
+sudo systemctl restart cs-server.service
+sudo -u cs-server cs-server status --config /etc/cs-server/server.toml
+```
+
+For the container, run `check-content` through `docker exec` and restart with `docker restart cs-server`.
+
+### New server version
+
+1. [Back up the database](#back-up-and-restore).
+2. Build and install the new `cs-server` binary, or rebuild the container image.
+3. Restart. At startup the server applies any pending numbered database migrations. You can apply them beforehand, with the server stopped, by running `cs-server migrate --config <file>`.
+
+Migrations only move forward. An older `cs-server` refuses a database migrated by a newer one, so going back to an older version means restoring the backup taken before the upgrade.
+
+### Settings
+
+Configuration changes take effect at the next restart. `cs-server reload` re-reads the live release's profile and applies the switches that can change while running; its reply lists changed profile keys that need a restart.
+
+## Back up and restore
+
+The realm's state is one SQLite file, `[storage].path`, plus its `-wal` and `-shm` files while the server runs. Don't copy those files while the server runs. Use `cs-server backup`, which takes a consistent snapshot through a separate read-only connection while the server keeps running and writing. The destination must not exist yet; the backup appears there only once it is complete.
+
+Schedule backups at the interval your realm requires. Give each backup a fresh filename in a private directory. Verify the copy before transferring it to separate storage with restricted access.
+
+```sh
+sudo -u cs-server cs-server backup --config /etc/cs-server/server.toml \
+  /var/lib/cs-server/backups/realm-2026-12-03.sqlite
+sudo -u cs-server sqlite3 /var/lib/cs-server/backups/realm-2026-12-03.sqlite 'PRAGMA integrity_check;'
+```
+
+Expect `ok` from the integrity check. In the container deployment use `docker exec cs-server cs-server backup --config /etc/cs-server/server.toml /var/lib/cs-server/backups/realm-2026-12-03.sqlite` and check the copy from the host.
+
+To restore, stop the server, preserve the existing database and any WAL/SHM files together, then restore the backup into an empty state location with service-user ownership and update `[storage].path`. Start the server and check status and logs.
+
+## Quick local realm
+
+For a playtest on one Linux machine, `tools/playtest.sh` builds the server, client and launcher, packs a content package into a signed release, and starts a fresh loopback realm with a self-signed certificate, a new database and two printed test accounts, one of them a level-2 GM. It runs with `accounts.auto_register`, so any new name and password also logs in. See [Local playtest](playtest.md) for its options, requirements and cleanup.
+
+```sh
+tools/playtest.sh --crescent /path/to/assets
+```
+
+## Abuse limits
+
+The defaults apply without a `[limits]` section. Change one setting at a time and check status, violation counts and impact on legitimate players. Keep SQLite, the status socket and admin tools off public interfaces. If a TCP proxy or scrubbing service fronts the game listeners, list only its exact source addresses in `[proxy].trusted_addresses` and require it to send PROXY v2. This makes the connection limits apply to the original client addresses.
+
+| Requirement | Default and configuration | When to change it |
+| --- | --- | --- |
+| LIM-001 | 5 concurrent connections and 10 new connections/minute per address, before TLS. Keys `max_connections_per_ip`, `new_connections_per_ip_per_minute`. IPv6 is grouped by `ipv6_prefix_len`, default 64. | Raise per-address limits cautiously for confirmed shared NATs. Change the IPv6 prefix only to match the client network's allocation. |
+| LIM-002 | 2,000 concurrent connections server-wide and 200 concurrent TLS handshakes. Keys `max_connections`, `max_tls_handshakes`. | Size these from measured socket, CPU and memory capacity, including reconnect spikes. |
+| LIM-003 | 5 seconds each for TLS and the first message, and 30 seconds to complete login. Keys `tls_handshake_timeout`, `first_message_timeout`, `login_timeout`. | Increase the affected timeout if measured latency or login work causes legitimate failures. |
+| LIM-004 | Block after 5 violations in 10 minutes, for 10 minutes. Keys `auto_block_violations`, `auto_block_window`, `auto_block_duration`. Optional `blocklist_file` lists IP addresses or CIDRs, one per line, and reloads on change, checked every 5 seconds by default (`blocklist_poll_interval`). | Add persistent offenders to the file. Tune automatic blocks when legitimate shared addresses are affected or repeated abuse returns after expiry. |
+| LIM-010 | Frame caps of 4 KiB before login, 64 KiB client-to-server after login, and 1 MiB server-to-client after login. Keys `frame_max_pre_login_bytes`, `frame_max_client_bytes`, `frame_max_server_bytes`. Oversized frames close the connection before allocation. | Change only for a measured, supported payload that needs the space, with matching client/server limits. |
+| LIM-011 | Per-connection token buckets by message class, listed below. Excess messages are dropped and counted. Sending more than 5 × (10 × rate + burst) messages of a class in 10 seconds disconnects the sender for `protocol_error`. | Tune only the affected bucket after reproducing a legitimate burst or sustained rate. Keep the burst large enough for the class's highest-cost allowed message. |
+| LIM-012 | Apply at most 4 player inputs per simulation tick, dropping and counting excess. Key `max_inputs_per_tick`. | Raise only when legitimate input is lost and the zone has measured tick-time headroom. |
+| LIM-013 | Duplicate chat with the same channel, recipient and text is suppressed for 3 seconds (`chat_duplicate_window`; `0s` turns the check off, Q-1402). Duplicate and bucket-limited sends receive at most one `rate_limited` reply per second. GM mutes return `muted`. | Change the duplicate window to suit moderation needs. The reply cadence stays at one per second. |
+| LIM-020 | Count violations per address and log totals at most once per minute per address (`violation_log_interval`). The tracking caps `max_tracked_addresses` and `max_auto_blocks` default to 100,000 each. | Increase the interval to reduce log volume, or tune the caps to match available memory and observed address counts. |
+
+Set token bucket rates with `rate_<class>_per_sec` and bursts with `rate_<class>_burst`, except chat, whose keys are `chat_rate` and `chat_burst` (Q-1402); `chat_rate = 0` or `chat_burst = 0` turns the chat bucket off, so chat is neither dropped nor counted towards a flood disconnect. The default `message_costs` entry charges 10 tokens for a clan symbol upload. Other messages cost one.
+
+| Class | Rate per second / burst | Traffic |
+| --- | --- | --- |
+| `movement` | 20 / 40 | Movement input |
+| `chat` | 2 / 5 | Chat, whispers and whisper blocking, room chat, war lobby chat, reports and questions, familiar speech and stall adverts |
+| `combat` | 10 / 20 | Targeting, target HP, attacks, respawn, skill casts/cancellation/projectile hits/status cancellation and companion commands |
+| `gm` | 5 / 5 | GM commands |
+| `items` | 10 / 20 | Item operations, familiar feeding, stalls and mall, item extras, boards and scenes |
+| `social` | 5 / 10 | NPC, quest, party, clan and social operations including symbol uploads and guide recommendations. Room chat uses the chat bucket. |
+| `war` | 5 / 10 | War operations other than lobby chat, reports and questions |
+| `other` | 30 / 60 | Login, characters, posture, interaction, emotes, town return, familiar loot filter and other uncategorized messages |

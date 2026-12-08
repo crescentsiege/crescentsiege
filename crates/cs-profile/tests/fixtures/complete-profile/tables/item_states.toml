@@ -1,0 +1,5 @@
+[[row]]
+id = 1
+key = "fixture_restricted"
+tint = 0x80402010
+flags = ["no_trade", "no_service"]

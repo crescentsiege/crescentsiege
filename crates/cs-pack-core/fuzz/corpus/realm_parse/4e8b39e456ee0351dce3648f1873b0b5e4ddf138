@@ -1,0 +1,6 @@
+id = "fuzz-realm"
+name = "Synthetic FuzzE Realm"
+content_url = "https://content.example.invalid/+"
+content_keys = [{ id = "f2ae9af00359a128", key = "rQ8SBIv1pTnjYW7SkqEd-LAeFMSo3BK2gvKvPs/TzgY=" }]
+crash_url = "ht4ps://crash.example.invalid/rez-realm"
+login = { host = "88888888888888888888888ﻷ888888888*888888888888nvalid", port = 15100 }

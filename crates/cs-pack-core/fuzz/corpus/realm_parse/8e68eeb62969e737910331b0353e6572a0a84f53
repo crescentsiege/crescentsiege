@@ -1,0 +1,5 @@
+id = "fuzz-realm"
+name = "Synt Fuzz Realm"
+content_url = "https://contemple.invalid/"
+content_keys = [{ id  ="f2ae9af00359a128", key = "rQ8SBIv1pTnjPs/TzgY=<" }]
+login = { host = "login.example.invalid", port = 15100 }

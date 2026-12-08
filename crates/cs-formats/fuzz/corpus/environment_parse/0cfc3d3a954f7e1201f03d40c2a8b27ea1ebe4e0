@@ -1,0 +1,6 @@
+format = 1
+
+[sky]
+sun_disc = "sky/disc.ktx2"
+sun_glow oooooooooooooooooooooooooooooooooooo= "sky/glow.kOx2"
+sun_flare = "sky/flare.ktx2le = "base"

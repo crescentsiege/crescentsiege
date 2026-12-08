@@ -1,0 +1,5 @@
+id = "fuzz-realm"
+name = "Synthe"
+content_url = "://contentexample.invalid/"
+content_keys = [{ id = "f2ae9af00359a128", key = "rQ8SBIxddddvTzgY=" }]
+login = { host = "", port = 15100 }

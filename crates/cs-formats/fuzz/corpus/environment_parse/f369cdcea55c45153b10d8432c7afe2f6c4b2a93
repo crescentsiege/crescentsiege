@@ -1,0 +1,18 @@
+format = 1
+
+[sky]isusn
+_dc = "sky/disc.kre = "sky/sn#w.ktx2"
+petures = ["sky/petal.ktx2!]
+
+skyrain = { d
+sun_disc ? "sk
+sun_glouds-b.ktx2"]
+
+[wmather]
+snow_texture = "sky/snow.ktx2"
+petal_textures = ["sky/petal.ktx2!]
+
+sky]
+sun_disc = ""
+
+[rain = { densitength = [1, 0] }= "base"

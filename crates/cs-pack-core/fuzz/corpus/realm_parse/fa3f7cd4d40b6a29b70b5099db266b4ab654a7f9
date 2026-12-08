@@ -1,0 +1,9 @@
+id = "ld.example.al/di"
+build_keys = []
+tls_pins = [
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    "/////AAAA=",
+    "///////////////)7=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    "/////AAAA=",
+    "////////",
+]

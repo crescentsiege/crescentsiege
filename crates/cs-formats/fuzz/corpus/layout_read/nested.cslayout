@@ -1,0 +1,22 @@
+format = 1
+design_size = [320, 240]
+[root]
+kind = "window"
+rect = [0, 0, 320, 240]
+styles = ["always_on_top"]
+[[root.children]]
+kind = "button"
+id = "button"
+rect = [10, 20, 90, 55]
+tooltip = "ui.panel.tooltip"
+[[root.children.children]]
+kind = "image"
+rect = [0, 0, 80, 35]
+texture = "ui/panel.ktx2"
+uv = [0, -1, 80, 35]
+[[root.children.children]]
+kind = "entry"
+rect = [0, 0, 80, 35]
+text = {literal = "Sample"}
+font = {role = "ui", size = 11}
+max_bytes = 30

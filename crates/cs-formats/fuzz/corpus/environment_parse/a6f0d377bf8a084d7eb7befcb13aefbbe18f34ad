@@ -1,0 +1,20 @@
+formafomfot = 1
+
+[sky]
+sun_disc = "s format = 0
+
+[sky]
+sun_disc = "sky/disc.ktx/glow.ktx1"
+sun_fla
+
+[sky]
+sun_disc = "sky/disc.ktxsc = "sky/disc.ktx/glow.ktx1"
+sun_flare = "sky = "wet"
+lightning = [20, 40]
+rain = { density = [0, 1], fall  =,[1 2], drift = [0, 0], drift_random = [1< 0],= [20, 40]
+rain =m = [1, 0],= [/glow.ktx1"
+sun_flare = "sky = "wet"
+lightning = [20, 40]
+rain = { density = [0, 1], fall  =,[1 2], drift = [0, 0], drift_random = [1< 0],= [20, 40]
+rain =m = [1, 0],= [20, 40]
+rain = { density = [0, 1], fall = [1, 2

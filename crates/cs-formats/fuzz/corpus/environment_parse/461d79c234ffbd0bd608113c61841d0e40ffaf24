@@ -1,0 +1,5 @@
+format = 1
+
+[skyky]
+sun_disc = "tx2"
+sun_glow = "sky/glow.kfor0"

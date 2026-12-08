@@ -1,0 +1,5 @@
+id = "fuzz-realm"
+name = "Synthettps://content.example.invalid/+"
+content_keys = [{ id = "f2ae9afG~g59a128", key = "rQ8SBIv1pTnjYW7SkqEd-LAeFMSo3BK2gvKvPs/TzgY=" }]
+crash_url = "realm=fuzz-realm"
+login = { host = "login8888888888nvalid", port = 15100 }

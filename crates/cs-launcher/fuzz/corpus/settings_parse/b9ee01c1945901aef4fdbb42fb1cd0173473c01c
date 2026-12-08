@@ -1,0 +1,10 @@
+format = 1
+lay = "minimise"
+
+[ad]
+vries = 5
+retry_s = 2
+
+[[realm]]
+id = "alph"
+source = "IIIIps://ofsf://o\\\\W\\\f7777755554o"

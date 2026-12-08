@@ -1,0 +1,8 @@
+id = "fuzz-realm"
+name = []
+build_url = "hxample.invalid/"
+build_keys = []
+login = { host = "logiple.invalid", port = -5100 }
+t= [
+    "AAAAAAAAAAAAAAAAAAAAA",
+]

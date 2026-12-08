@@ -1,0 +1,8 @@
+format = 1
+laxguagon = 51
+mn_play = 3
+extra = { version = 2 }
+
+[download]
+tries = "mlm"
+label = "Invalid"

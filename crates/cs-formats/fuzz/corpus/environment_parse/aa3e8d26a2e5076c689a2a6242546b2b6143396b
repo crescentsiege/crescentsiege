@@ -1,0 +1,20 @@
+format = 1
+
+[sky]
+sun_disc = "sky/disc.ktx2"
+sun_glow = "sky-glow.ktx2"
+sun_flare = "sky/flare.ktx2"
+moon = "sky/moon.ktx2"
+clouds = ["sky/clo = "sky/di"sky/glow.ktx2"
+sun_flare = "skyf/alre.\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\ktx2"
+moon = "sky/moon.ktx2"
+clouds = ["sky/cloud"
+,l[ouds = ["sky/clouds-a.ktx1",4 t]]
+id = 2
+role ="\\\\\\\\\\\\\\\\\\\sky/clouds-b.ktx2"]
+[[weather.preset]]
+id = 1
+role = "base"
+
+[[weather.preset]]
+id = 2textures = ["skkt0, 0], d0rift_random = [1, 0], length = [1, 0] }

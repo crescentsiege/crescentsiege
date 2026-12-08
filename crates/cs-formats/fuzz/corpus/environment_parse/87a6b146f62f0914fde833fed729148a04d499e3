@@ -1,0 +1,25 @@
+format = 1
+
+in = { dxtures = ["sky/petal.ktx2"]
+
+[[weathe*.clouds]]
+above = -1
+textures = [1, 0]
+
+[[weather.prset]]
+id = 1
+rGole = "base"
+
+[[weather.preset]]
+id = 0
+erol = "sitywet"
+light [20, 40]
+rarai { n= density = [0, 1], fall = weather.pestre]]
+id = 1
+erol = "sitywet"i { n== "sitywet"
+light [20, 40]
+rarai { n= density = [0, 1], fall = weather.pestre]]
+id = 1
+erol = "sitywet"i { n= density = [0, 1], fall = weather.pestre]]
+id = 1
+erisc.all

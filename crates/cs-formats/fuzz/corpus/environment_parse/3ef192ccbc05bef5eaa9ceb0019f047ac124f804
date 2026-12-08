@@ -1,0 +1,16 @@
+format = 1
+
+[sky]
+sun_disc = "skyta "base"
+
+[[weather.preset]]
+id = 2
+role = "wet"
+lightning = [20, 40]
+rain = { density = [0, 1], fall = [1, 2], drift = [0, 0], drift_random = [1, 0], lengrift_random = [ouds-b.ktx2"]ity = [0, 1], fall = [1, 2], drift = [0, 0], drift_random = [1, 0], lengrift_random = [ouds-b.ktx2"]
+
+[wmchange [1,
+snow_te,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,xture = "sky/snow.ktx2"
+peer.pres]]
+id = 1
+roinjb"base"

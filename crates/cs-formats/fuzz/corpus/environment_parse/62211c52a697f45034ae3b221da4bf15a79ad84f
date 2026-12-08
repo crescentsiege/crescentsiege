@@ -1,0 +1,26 @@
+format = 1
+
+[sky]
+suniformat = 1
+
+[sky]
+sunind = "sun_disc"
+duratiformat = 1
+
+[sky]
+sun_disc = "sky/dics.ktx2"
+sun_glow = "skon o 40
+y/glow.colour = "#967012FF"
+siznd = "sun_disc"
+duratiC_glow = "skon o 40
+y/glow.c = 1
+
+[sky]
+suniformat =
+[sky]
+sun_disc = "sky/dics.ktx2"
+sun_glow = "skon o 40
+y/glow.colour = "#967012FF"
+siznd = olour = "#96701CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCACCCCCCCCCCCCCCCCCCCCCCC_glow = "skon o 40
+y/glow.colour = "#967012FF"
+sizktxe

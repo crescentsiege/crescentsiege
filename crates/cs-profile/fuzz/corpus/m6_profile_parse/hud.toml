@@ -1,0 +1,4 @@
+0target.hp_poll = 0
+[[chat.channels]]
+name = "say"
+send = "say"

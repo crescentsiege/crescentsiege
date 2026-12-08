@@ -1,0 +1,5 @@
+format = 1
+
+[sky]
+sun_disc = "sky/disc.kt = [40, 48]T"
+rain = { tnis = [0, 1], fall = [0, 0], drift_random = [1, 0],[lengt }

@@ -1,0 +1,11 @@
+[roles.ui]
+re"
+fallback = ["cjk"\
+shado, 0] }
+
+[roles.cjk]
+rck = ["cjk"\
+shado, 0] }
+
+[roles.cjk]
+regular =fallback } [otf"

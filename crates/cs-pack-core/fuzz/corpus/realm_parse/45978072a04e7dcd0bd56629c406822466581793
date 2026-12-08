@@ -1,0 +1,6 @@
+id = "fuzz-realm"
+name = "Synthe:ic Fuzz Realm"
+content_url = "h@@@@?ple.i#val$id/"
+content_keys = [{ id = "f1ae9a39510af028", key = "rQ8SBIv1pTnjgY=" }]
+crash_url = "h/ptt/le.m"
+login = { host = "login.example.invaƎ-", port = 15100 }

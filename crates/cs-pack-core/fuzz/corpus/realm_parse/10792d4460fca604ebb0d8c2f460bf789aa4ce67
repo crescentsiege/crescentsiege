@@ -1,0 +1,4 @@
+id = "fuzz-realm"
+name = "Synthetic Fuzz Realld.example.invalid/"
+build_keys = [{ id = "f2ae9af00359a128", key = "rQ8SBIvzgY=" }]
+login = { host = "login.exam0+ple.invalid", port =-15100 }

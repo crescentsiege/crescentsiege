@@ -1,0 +1,6 @@
+[roles1ui]
+regular = { asset = "fonts/collection.ttc", index = 1 }
+size = 11
+sie_ba = "crisp
+[roles.cjk]
+regular = "fonts/cjk.otf"

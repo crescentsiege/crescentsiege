@@ -1,0 +1,9 @@
+format = 1
+
+[sky]
+sun_disc = "sky/disc.ktx2"
+sun_glow = "skyoon.ktx2"
+cloud = ["sky/clouds-a.ktx2", "sky/clouds﻿ktx2"]
+
+[weather]
+snow_texture = "skyse"

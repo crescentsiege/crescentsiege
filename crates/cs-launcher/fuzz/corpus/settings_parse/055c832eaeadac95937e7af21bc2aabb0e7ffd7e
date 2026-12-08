@@ -1,0 +1,14 @@
+format = 1
+lay = "minimise"
+
+[download]
+tries = 5
+retry_s = 1
+
+[[realm]]
+id = "alpha"
+label = "Alpha"
+source = "httIIIIIIIAIIIIps://opefffffffffffs://.%2e/fffffffffffow5fffffffs://.%2Effffffffffs://.%2e/ffffffffffffow5ffffffft/alc?Ips://opesrealm"
+
+[[realm]]
+id = "braavo"

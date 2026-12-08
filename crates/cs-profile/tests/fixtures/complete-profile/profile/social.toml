@@ -1,0 +1,295 @@
+[alliances]
+invite.question = "fixture.help_body"
+max_clans = 4
+share_cloak = true
+count_text = ""
+count_text_member = ""
+
+[blocks]
+hide_chat = false
+max = 50
+
+[clans]
+no_clan = "fixture.help_body"
+member_count = "fixture.help_body"
+remove_confirm = "fixture.help_body"
+create.prompt = "fixture.help_body"
+create.taken = "fixture.help_body"
+create.confirm = "fixture.help_body"
+create.in_clan = "fixture.help_body"
+create.cost_line = "fixture.help_body"
+leave.confirm = "fixture.help_body"
+leave.chief_confirm = "fixture.help_body"
+disband.confirm = "fixture.help_body"
+event.online = "fixture.help_body"
+event.offline = "fixture.help_body"
+event.joined = "fixture.help_body"
+event.left = "fixture.help_body"
+event.removed = "fixture.help_body"
+event.removed_self = "fixture.help_body"
+event.duty = "fixture.help_body"
+event.chief = "fixture.help_body"
+event.disbanded = "fixture.help_body"
+event.notice = "fixture.help_body"
+event.tier = "fixture.help_body"
+event.points_used = "fixture.help_body"
+event.symbol = "fixture.help_body"
+transfer.info = "fixture.help_body"
+transfer.none = "fixture.help_body"
+war.war.question = "fixture.help_body"
+war.battle.question = "fixture.help_body"
+war.war.waiting = "fixture.help_body"
+war.battle.waiting = "fixture.help_body"
+action_zones = [1]
+chat_scope = "world"
+chief_duty = 1
+chief_leave = "transfer"
+cloak_hidden_zones = [1]
+cloak_palette = [255]
+cloak_replaces = true
+create_cost = 0
+create_level = 1
+create_npc = false
+create_tier = 1
+create_zones = [1]
+donate_interval = 5.0
+donate_max = 1000000000
+donate_min_counter = 0
+donations_all = false
+duty_offline = true
+grade_max = 5
+grade_pictures = ["ui/example.png"]
+grades = [{ points = 10, grade = 1 }]
+invite_timeout = 30.0
+join_duty = 2
+list_interval = 2.0
+member_max = 50
+method_interval = 5.0
+name.chars = "letters_digits"
+name.max_bytes = 24
+name.max_graphemes = 16
+name.min_bytes = 2
+name.min_graphemes = 2
+name_hold_days = 7
+notice_max = 256
+online_lines = true
+points_counter = "example"
+purge_days = 30
+refund_on_disband = false
+symbol.cooldown = 60.0
+symbol.cost = 0
+symbol.pixel_format = "rgba8"
+symbol.send_rate = 20
+symbol.size = [32, 32]
+title_cloak = { title = 1, cloak = 1 }
+transfer_interval = 3600.0
+transfer_old_duty = 2
+transfer_online = true
+transfer_rows = 3
+transfer_to = [2]
+war.answer_timeout = 30.0
+war.duration = 3600.0
+war.nation = "same"
+war.record_days = 7
+war.record_on_entry = false
+war.zones = [1]
+line_needs_symbol = true
+duty_symbols = []
+title_symbols = [{title = 4, texture = "textures/fixture.png"}]
+grade_plugs = [{tiers = [2, 3], grades = [1, 2], plug_model = 500}]
+rank_effect = {places = [1, 3], effect = 17}
+refresh_clears = "clans.no_clan"
+tab = {control = "btn_clan", alt_control = "btn_knights", active = "btn_clan_active", alt_active = "btn_knights_active"}
+list_rows = 40
+member_colours = {online = 4278255360, offline = 4286611584}
+offline_duty = ""
+buttons = [{control = "btn_clan_admit", shown_when = "me:clan_perm:invite"}, {control = "Btn_clan_Appoint", shown_when = "me:clan_perm:appoint & !me:selected_self"}, {control = "Btn_clan_Remove", shown_when = "me:clan_perm:remove"}, {control = "Btn_clan_transfer", shown_when = "me:clan_perm:transfer & me:selected_self"}, {control = "btn_union", shown_when = "me:clan_feature:alliance | me:in_alliance"}, {control = "btn_clan_save", shown_when = "me:clan_feature:donate"}, {control = "btn_clan_point", shown_when = "me:clan_feature:donate"}]
+appoint_duty = 2
+confirm_remove = true
+create_checks = [{fail_when = "me:in_clan", text = "clans.create.in_clan"}]
+event_channel = "clan"
+event_colour = 4278255360
+notice_show = "strip"
+notice_style = 0
+notice_kind = "system"
+notice_title = ""
+symbol.preview_name_y = 15
+symbol.preview_gap = 2
+symbol.draw_size = [16, 16]
+symbol.placeholder = ""
+symbol.cache_max = 2048
+symbol.sources = []
+symbol.nation_images = []
+war.colour = 4294967040
+war.checks = []
+war.states = []
+
+[friends]
+cross_nation = true
+interval = 1.0
+list_interval = 3.0
+max = 50
+colours = {party = 4294901760, online = 4278255360, offline = 4286611584}
+
+[mail]
+count_text = "fixture.help_body"
+page_text = "fixture.help_body"
+sender_text = "fixture.help_body"
+days_text = "fixture.help_body"
+postage_text = "fixture.help_body"
+alarm_text = "fixture.help_body"
+alarm_name = "fixture.help_body"
+sent_text = "fixture.help_body"
+full_text = "fixture.help_body"
+date_text = "fixture.help_body"
+history_date_text = "fixture.help_body"
+notice_subject = "fixture.help_body"
+reply_subject = "fixture.help_body"
+capacity = 20
+cross_nation = true
+daily_max = 50
+dead_can_send = false
+delete_when_empty = true
+delete_with_contents = false
+interval = 5.0
+money_max = 100000000
+postage.item = 0
+postage.letter = 0
+postage.money = 0
+read_days = 7
+read_extends = false
+refuse_items = false
+returned_days = 7
+subject_max = 32
+system_days = 30
+system_over_capacity = true
+text_max = 512
+unread_days = 7
+blocked_by = []
+alarm_on_entry = true
+alarm_above = 160
+alarm_sound = 0
+order = "newest"
+hide_days_for = []
+page_size = 8
+icon_money = ""
+icon_letter = ""
+
+[names]
+character.start = "fixture.help_body"
+character.taken = "fixture.help_body"
+character.invalid = "fixture.help_body"
+character.confirm = "fixture.help_body"
+character.ok = "fixture.help_body"
+clan.start = "fixture.help_body"
+clan.taken = "fixture.help_body"
+clan.invalid = "fixture.help_body"
+clan.confirm = "fixture.help_body"
+clan.ok = "fixture.help_body"
+invalid = "fixture.help_body"
+too_long = "fixture.help_body"
+character_in_clan = true
+clan_duties = [1]
+ticket_timeout = 300.0
+
+[rankings]
+marks = [{ ranking = 1, nation = 1, from = 1, to = 2, mark = 1 }]
+mark_choice = "best_place"
+page_size = 10
+request_interval = 1.0
+mark_textures = []
+mark_wide = []
+windows = []
+top_clans = ""
+top_refresh = 600.0
+
+[rooms]
+count_text = "fixture.help_body"
+event.joined = "fixture.help_body"
+event.left = "fixture.help_body"
+event.kicked = "fixture.help_body"
+event.password_set = "fixture.help_body"
+event.password_cleared = "fixture.help_body"
+spam_text = "fixture.help_body"
+owner_only = "fixture.help_body"
+too_far = "fixture.help_body"
+no_move = "fixture.help_body"
+no_zone = "fixture.help_body"
+enter_range = 5.0
+forbidden_zones = [1]
+kick = true
+max_members = 15
+max_per_zone = 200
+name_max = 20
+password_max = 4
+repeat_interval = 1.0
+sit = true
+spam_lines = 3
+spam_mute = 10.0
+spam_window = 1.5
+text_max = 100
+blocked_by = []
+password_digits = true
+window_y = 0.3
+own_colour = 4294967040
+event_colour = 4294967040
+line_colour = 4294967295
+join_sound = 0
+garble_enemy = false
+title_raise = 70
+title_centre = "own"
+no_move_interval = 10.0
+
+[whisper]
+block_persist = false
+own_colour = 4286644223
+lines = 255
+display_lines = 100
+open_name_colour = 4286644223
+open_name_friend = true
+flash_period = 1.0
+clear_on_zone = false
+boxes_take_keys = true
+
+[social]
+windows = {}
+results = []
+fail_colour = 4294916923
+
+[social.gates]
+clan_refresh = 5.0
+clan_admit = 3.0
+clan_appoint = 3.0
+clan_remove = 3.0
+clan_transfer = 5.0
+clan_donate = 5.0
+clan_method = 5.0
+alliance_list = 3.0
+symbol_request = 1.0
+ranking = 1.0
+friend_refresh = 3.0
+friend_add = 3.0
+friend_remove = 3.0
+mail_list = 2.0
+
+[clans.invite]
+question = "fixture.help_body"
+box_timeout = 30.0
+
+[clans.points]
+too_low_text = "fixture.help_body"
+too_high_text = "fixture.help_body"
+method_text.auto = "fixture.help_body"
+method_text.free = "fixture.help_body"
+divisor = 1
+list_colour = 4278255360
+line_colour = 4294967295
+fields = []
+confirms = []
+
+[menu]
+open_when = "player_ally"
+offset_x = 45
+print_colour = 4294967040
+dynamic = [{label = "menu.fixture", action = "none", stop_when = "player_enemy"}]
+fixed = []

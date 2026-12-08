@@ -1,0 +1,9 @@
+column = [
+    { name = "cloak", type = "ref", table = "clan_cloaks", key = true },
+    { name = "price", type = "u64" },
+    { name = "clan_points", type = "u64" },
+    { name = "min_tier", type = "u8" },
+    { name = "max_grade", type = "u8" },
+    { name = "owner_only", type = "bool" },
+    { name = "listed", type = "bool", default = true },
+ ]

@@ -1,0 +1,838 @@
+//! World-session chat policy and the state shared by the chat and information windows.
+
+pub(crate) mod command;
+pub(super) mod command_list;
+mod filter;
+pub(super) mod output;
+mod window;
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use cs_formats::{
+    strings::{format::Value, player::fold_case},
+    table::Table,
+};
+use cs_profile::{
+    Profile,
+    engine::hud::{
+        self, ChatChannel, ChatProtocolChannel, ChatRoute, ChatTab, ChatView, HudSettings, HudString,
+        NoticeKind, WhisperPlain, WindowRole,
+    },
+};
+use cs_ui::windows::WindowManager;
+use cs_world::{
+    effects::random::Pcg32,
+    entities::{Kind, state},
+};
+
+use crate::session::messages::{ChatChannel as Wire, ChatFailReason, ClientMessage, EntityId, ServerMessage};
+
+use super::{
+    Event, Line, Player, Text, WorldTextContext,
+    plates::{AliasContext, Plates},
+    windows::Windows,
+};
+use filter::Filter;
+use output::Output;
+use window::Window;
+
+pub(super) const ROLES: [WindowRole; 2] = [WindowRole::Chat, WindowRole::InfoBox];
+
+#[derive(Debug)]
+pub(crate) enum Intent {
+    Send(ClientMessage),
+    Command(command::Invocation),
+    WhisperPartner(String),
+}
+
+#[derive(Debug)]
+pub(crate) struct WhisperDelivery {
+    pub partner: String,
+    pub line: Line,
+    pub own: bool,
+    pub failure: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Preferences {
+    pub views: [usize; 2],
+    pub enabled: [bool; 2],
+}
+
+#[derive(Debug)]
+pub(crate) struct Chat {
+    channels: Vec<ChatChannel>,
+    in_party: bool,
+    clan_alt: bool,
+    shown: Vec<bool>,
+    selected: Option<usize>,
+    tabs: Vec<ChatTab>,
+    tab: usize,
+    views: Vec<ChatView>,
+    preferences: Option<Preferences>,
+    windows: [Window; 2],
+    docked: bool,
+    outputs: [Output; 2],
+    commands: Vec<hud::Command>,
+    settings: HudSettings,
+    recent: VecDeque<String>,
+    history: VecDeque<String>,
+    recall: Option<usize>,
+    draft: String,
+    partner: Option<String>,
+    filter: Filter,
+    blocked_names: BTreeSet<String>,
+    whisper_blocked: Option<bool>,
+    addressed_whispers: VecDeque<String>,
+    whisper_delivery: Option<WhisperDelivery>,
+    block_sent: bool,
+    filter_open: bool,
+    close_entry: bool,
+    pending: Vec<Event>,
+    now: f64,
+}
+
+impl Chat {
+    pub fn new(profile: &Profile) -> Self {
+        let channels = hud::chat_channels(profile);
+        Self {
+            selected: channels.iter().position(|channel| channel.send.is_some()),
+            shown: channels.iter().map(|channel| channel.shown).collect(),
+            channels,
+            in_party: false,
+            clan_alt: false,
+            tabs: hud::chat_tabs(profile),
+            tab: 0,
+            views: hud::chat_views(profile),
+            preferences: None,
+            windows: Default::default(),
+            docked: false,
+            outputs: Default::default(),
+            commands: hud::commands(profile),
+            settings: HudSettings::from_profile(profile),
+            recent: VecDeque::new(),
+            history: VecDeque::new(),
+            recall: None,
+            draft: String::new(),
+            partner: None,
+            filter: Filter::default(),
+            blocked_names: BTreeSet::new(),
+            whisper_blocked: None,
+            addressed_whispers: VecDeque::new(),
+            whisper_delivery: None,
+            block_sent: false,
+            filter_open: false,
+            close_entry: false,
+            pending: Vec::new(),
+            now: 0.0,
+        }
+    }
+
+    pub fn load_filter(&mut self, table: Option<&Table>) {
+        self.filter = Filter::from_table(table);
+    }
+
+    pub fn set_blocked_names(&mut self, names: &[String]) {
+        self.blocked_names = names.iter().map(|name| fold_case(name).into_owned()).collect();
+    }
+
+    pub fn set_time(&mut self, now: f64) {
+        self.now = now;
+    }
+
+    pub fn zone_change(
+        &mut self,
+        ui: &mut WindowManager,
+        windows: &Windows,
+        text: Text<'_>,
+        keeps_world: bool,
+    ) {
+        self.close_entry = false;
+        self.recall = None;
+        if self.settings.chat_reset_on_zone
+            && !keeps_world
+            && let Some(index) = self.channels.iter().position(|channel| channel.send.is_some())
+        {
+            self.select_channel(ui, windows, text, index);
+        }
+    }
+
+    pub fn lines(&self, info: bool) -> impl Iterator<Item = &Line> {
+        self.outputs
+            .get(usize::from(info))
+            .into_iter()
+            .flat_map(Output::lines)
+    }
+
+    pub fn take_notices(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.pending)
+    }
+
+    pub fn select_partner(&mut self, partner: String) {
+        if !partner.is_empty() {
+            self.partner = Some(partner);
+        }
+    }
+
+    pub fn parse(&self, text: Text<'_>, line: &str, player: Player) -> Option<command::Invocation> {
+        command::parse(&self.commands, &self.settings, text, line, player)
+    }
+
+    pub fn expand_command(
+        &self,
+        template: &str,
+        invocation: &command::Invocation,
+        zone: u16,
+        target: Option<&str>,
+    ) -> Option<String> {
+        command::expand(template, invocation, zone, target)
+    }
+
+    pub fn sync_block(&mut self, blocked: bool) -> Option<ClientMessage> {
+        if self.whisper_blocked.replace(blocked) != Some(blocked)
+            && let Some(index) = self.whisper()
+            && let Some(shown) = self.shown.get_mut(index)
+        {
+            *shown = !blocked;
+        }
+        (self.block_sent != blocked).then_some(ClientMessage::WhisperBlock { blocked })
+    }
+
+    pub fn block_sent(&mut self, blocked: bool) {
+        self.block_sent = blocked;
+    }
+
+    fn whisper(&self) -> Option<usize> {
+        self.channels
+            .iter()
+            .position(|row| row.send == Some(ChatProtocolChannel::Whisper))
+    }
+
+    pub(crate) fn set_party_available(&mut self, available: bool) {
+        self.in_party = available;
+        if let Some(selected) = self.selected
+            && !self.available(selected)
+        {
+            self.selected = (0..self.channels.len())
+                .find(|&i| self.available(i) && self.channels.get(i).is_some_and(|row| row.send.is_some()));
+        }
+    }
+
+    pub(crate) fn set_clan_alt(&mut self, alternate: bool) {
+        self.clan_alt = alternate;
+    }
+
+    fn available(&self, channel: usize) -> bool {
+        self.in_party
+            || self
+                .channels
+                .get(channel)
+                .is_some_and(|row| row.name != "party" && row.send != Some(ChatProtocolChannel::Party))
+    }
+
+    fn shown(&self, channel: usize) -> bool {
+        self.available(channel) && self.shown.get(channel) == Some(&true)
+    }
+
+    pub(crate) fn channel(&self, name: &str) -> Option<usize> {
+        self.channels.iter().position(|row| row.name == name)
+    }
+
+    pub(super) fn social_line(&mut self, channel: &str, line: Line) -> Option<ChatRoute> {
+        let index = self.channel(channel);
+        let route = index
+            .and_then(|index| self.channels.get(index))
+            .map_or(ChatRoute::Chat, |row| row.route);
+        self.route(index, route, None, line);
+        if index.is_none_or(|index| self.shown(index)) {
+            Some(route)
+        } else {
+            None
+        }
+    }
+
+    pub fn information(&mut self, has_info: bool, line: Line) {
+        let system = self.channel("system");
+        let route = system
+            .and_then(|i| self.channels.get(i))
+            .map_or(ChatRoute::Info, |channel| channel.route);
+        let route = if route == ChatRoute::Info && !has_info {
+            ChatRoute::Chat
+        } else {
+            route
+        };
+        self.route(system, route, None, line);
+    }
+
+    pub(super) fn post_line(&mut self, route: ChatRoute, line: Line) {
+        self.route(None, route, None, line);
+    }
+
+    pub(crate) fn filter_text(&self, value: &str) -> String {
+        self.filter.apply(value, self.settings.chat_filter_lowercase)
+    }
+
+    fn route(&mut self, channel: Option<usize>, route: ChatRoute, sender: Option<String>, line: Line) {
+        let is_output = matches!(route, ChatRoute::Chat | ChatRoute::Info | ChatRoute::Whisper);
+        if line.text.is_empty()
+            || (self.settings.chat_filter_on_arrival || !is_output)
+                && channel.is_some_and(|channel| !self.shown(channel))
+        {
+            return;
+        }
+        let out = match route {
+            ChatRoute::Chat | ChatRoute::Whisper => self.outputs.first_mut(),
+            ChatRoute::Info => self.outputs.get_mut(1),
+            ChatRoute::TopNotice | ChatRoute::Centre | ChatRoute::Ticker => {
+                let timing = channel.and_then(|i| self.channels.get(i)?.notice);
+                self.pending.push(Event::ChatNotice { route, timing, line });
+                return;
+            }
+            ChatRoute::Drop => return,
+        };
+        if let Some(out) = out {
+            out.push(
+                channel,
+                sender,
+                line,
+                self.now,
+                self.settings.chat_scrollback as usize,
+            );
+        }
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "an incoming world-session event and its presentation context"
+    )]
+    pub(super) fn observe(
+        &mut self,
+        ui: &mut WindowManager,
+        windows: &Windows,
+        frame: WorldTextContext<'_>,
+        message: &ServerMessage,
+        tables: &BTreeMap<String, Table>,
+        plates: &Plates,
+        random: &mut Pcg32,
+    ) -> Option<(ChatRoute, Line, Option<EntityId>)> {
+        let WorldTextContext {
+            entities,
+            text,
+            zone,
+            gm_level,
+            ..
+        } = frame;
+        match message {
+            ServerMessage::ChatReceive {
+                channel,
+                from_id,
+                from,
+                text: body,
+                sender,
+                to,
+            } => {
+                let index = self
+                    .channels
+                    .iter()
+                    .position(|row| row.receive.iter().any(|kind| kind == protocol(*channel)))?;
+                let row = self.channels.get(index)?;
+                let route = row.route;
+                let switches = route == ChatRoute::Chat && row.send.is_some() && *channel != Wire::Whisper;
+                let balloon = from_id.filter(|_| row.balloon);
+                let own = to.is_some()
+                    || match from_id {
+                        Some(id) => Some(*id) == entities.own(),
+                        None => {
+                            sender.is_some() && entities.own_entity().is_some_and(|own| own.name == *from)
+                        }
+                    };
+                let speaker_gm = sender.is_some_and(|sender| sender.gm);
+                if self.settings.blocks_hide_chat
+                    && !speaker_gm
+                    && *channel != Wire::Gm
+                    && !from_id
+                        .and_then(|id| entities.get(id))
+                        .is_some_and(|entity| entity.state & state::GM != 0)
+                    && row.name != "system"
+                    && self.blocked_names.contains(fold_case(from).as_ref())
+                {
+                    return None;
+                }
+                let mut body = if row.word_filter {
+                    self.filter_text(body)
+                } else {
+                    body.clone()
+                };
+                body = body.replace('\n', hud::chat_newline(text.profile));
+                let speaker = from_id.and_then(|id| entities.get(id));
+                let local = entities.own_entity();
+                let nation = local.map_or(0, |own| own.nation);
+                let gm = speaker_gm
+                    || gm_level > 0
+                    || speaker.is_some_and(|speaker| speaker.state & state::GM != 0)
+                    || local.is_some_and(|own| own.state & state::GM != 0);
+                let enemy_nation = match speaker {
+                    Some(speaker) if speaker.kind == Kind::Player => Some(speaker.nation),
+                    None => sender.map(|sender| sender.nation),
+                    _ => None,
+                };
+                let name = enemy_nation
+                    .filter(|_| !from.is_empty())
+                    .and_then(|enemy_nation| {
+                        plates.alias(
+                            text,
+                            AliasContext {
+                                zone,
+                                own_nation: nation,
+                                enemy_nation,
+                                gm,
+                            },
+                        )
+                    });
+                if row.garble
+                    && self.settings.chat_garble_enemy
+                    && sender.is_some_and(|sender| sender.nation != nation)
+                    && !gm
+                    && !frame.hostility.zone_rules().talk_other_nations
+                {
+                    body = body
+                        .chars()
+                        .map(|_| {
+                            let number = random.integer(10);
+                            char::from(b'!' + number as u8)
+                        })
+                        .collect();
+                }
+                let colour = if speaker_gm && row.gm_colour {
+                    self.settings.chat_gm_colour
+                } else {
+                    row.colour
+                };
+                let entity_name = speaker
+                    .filter(|speaker| matches!(speaker.kind, Kind::Npc | Kind::Monster))
+                    .map(|speaker| {
+                        text.entity_name(speaker, tables.get(cs_profile::engine::npcs::NPC_TEMPLATES))
+                    });
+                let line = named(
+                    text,
+                    name.as_deref().or(entity_name.as_deref()).unwrap_or(from),
+                    body,
+                    colour,
+                );
+                let reply = (!from.is_empty()
+                    && name.is_none()
+                    && speaker.is_none_or(|speaker| speaker.kind == Kind::Player))
+                .then(|| from.to_owned());
+                let shown = self.shown(index);
+                if *channel == Wire::Whisper && route == ChatRoute::Whisper && shown {
+                    self.whisper_delivery = Some(WhisperDelivery {
+                        partner: to.as_ref().unwrap_or(from).clone(),
+                        line,
+                        own,
+                        failure: false,
+                    });
+                    if let Some(to) = to {
+                        self.acknowledge_whisper(to);
+                        self.select_partner(to.clone());
+                    }
+                    return None;
+                }
+                self.route(Some(index), route, reply, line.clone());
+                if own {
+                    if let Some(to) = to {
+                        if let Some(index) = self.addressed_whispers.iter().position(|name| name == to) {
+                            self.addressed_whispers.remove(index);
+                        }
+                        self.select_partner(to.clone());
+                    }
+                    if switches {
+                        self.select_channel(ui, windows, text, index);
+                    }
+                }
+                return shown.then_some((route, line, balloon));
+            }
+            ServerMessage::ChatFail { reason } => {
+                let id = match reason {
+                    ChatFailReason::NoSuchPlayer => HudString::NoSuchPlayer,
+                    ChatFailReason::Blocked => HudString::WhisperBlocked,
+                    _ => return None,
+                };
+                if *reason == ChatFailReason::NoSuchPlayer
+                    && let Some(name) = text.profile.str("hud.chat.whisper_fail_select")
+                    && let Some(index) = self.channel(name)
+                {
+                    self.select_channel(ui, windows, text, index);
+                }
+                let name = self.addressed_whispers.pop_front().unwrap_or_default();
+                let line = Line {
+                    text: text.hud(id, &[("name", Value::Text(&name))]),
+                    colour: 0xffffff00,
+                };
+                self.whisper_delivery = Some(WhisperDelivery {
+                    partner: name,
+                    line,
+                    own: false,
+                    failure: true,
+                });
+            }
+            _ => {}
+        }
+        None
+    }
+
+    pub(super) fn notice(
+        &mut self,
+        text: Text<'_>,
+        (kind, definition): (&str, &NoticeKind),
+        value: String,
+        from: Option<&str>,
+        route: ChatRoute,
+    ) -> Option<Line> {
+        let channel = definition
+            .channel
+            .as_deref()
+            .and_then(|name| self.channel(name))
+            .or_else(|| {
+                self.channels
+                    .iter()
+                    .position(|row| row.receive.iter().any(|name| name == kind))
+            })
+            .or_else(|| self.channel("system"));
+        let shown = channel.is_none_or(|channel| self.shown(channel));
+        if !shown
+            && (self.settings.chat_filter_on_arrival || !matches!(route, ChatRoute::Chat | ChatRoute::Info))
+        {
+            return None;
+        }
+        let row = channel.and_then(|i| self.channels.get(i));
+        let value = if definition.word_filter || row.is_some_and(|row| row.word_filter) {
+            self.filter_text(&value)
+        } else {
+            value
+        };
+        let line = named(
+            text,
+            from.filter(|_| definition.named).unwrap_or_default(),
+            value.replace('\n', hud::chat_newline(text.profile)),
+            row.map_or(definition.colour, |row| row.colour),
+        );
+        self.route(channel, route, from.map(str::to_owned), line.clone());
+        shown.then_some(line)
+    }
+
+    pub(super) fn npc_shout(
+        &mut self,
+        text: Text<'_>,
+        name: &str,
+        value: String,
+    ) -> Option<(ChatRoute, Line, Line)> {
+        let index = self.channel(hud::npc_shout_channel(text.profile))?;
+        let row = self.channels.get(index)?;
+        let route = row.route;
+        let value = if row.word_filter {
+            self.filter_text(&value)
+        } else {
+            value
+        };
+        let balloon = Line {
+            text: value.replace('\n', hud::chat_newline(text.profile)),
+            colour: row.colour,
+        };
+        let line = named(text, name, balloon.text.clone(), balloon.colour);
+        self.route(Some(index), route, None, line.clone());
+        self.shown(index).then_some((route, line, balloon))
+    }
+
+    pub fn send_clan(
+        &mut self,
+        ui: &mut WindowManager,
+        windows: &Windows,
+        text: Text<'_>,
+        rest: &str,
+        player: Player,
+    ) -> Option<Intent> {
+        let index = self
+            .channels
+            .iter()
+            .position(|channel| channel.send == Some(ChatProtocolChannel::Clan))?;
+        if rest.is_empty() {
+            self.select_channel(ui, windows, text, index);
+            return None;
+        }
+        self.send(index, false, rest, player)
+    }
+
+    pub(crate) fn has_channel_prefix(&self, value: &str) -> bool {
+        self.channels
+            .iter()
+            .any(|channel| !channel.prefix.is_empty() && value.starts_with(&channel.prefix))
+    }
+
+    pub(crate) fn submit(&mut self, text: Text<'_>, value: String, player: Player) -> Option<Intent> {
+        if value.is_empty() {
+            return None;
+        }
+        push_bounded(
+            &mut self.history,
+            usize::from(self.settings.chat_history),
+            value.clone(),
+        );
+        let value = value.replace('\n', hud::chat_newline(text.profile));
+        let command_prefix = hud::chat_command_prefix(text.profile);
+        let prefix = self
+            .channels
+            .iter()
+            .enumerate()
+            .filter(|(_, channel)| !channel.prefix.is_empty() && value.starts_with(&channel.prefix))
+            .max_by_key(|(i, channel)| (channel.prefix.len(), std::cmp::Reverse(*i)));
+        let stripped = prefix.and_then(|(i, row)| Some((i, value.strip_prefix(&row.prefix)?)));
+        let explicit_command = stripped
+            .map(|(_, body)| body)
+            .filter(|body| body.starts_with(command_prefix));
+        if let Some(command) = value
+            .starts_with(command_prefix)
+            .then_some(value.as_str())
+            .or(explicit_command)
+        {
+            return self.parse(text, command, player).map(Intent::Command);
+        }
+        let (channel, body) = stripped.or_else(|| Some((self.selected?, value.as_str())))?;
+        self.send(channel, stripped.is_some(), body, player)
+    }
+
+    fn send(&mut self, channel: usize, prefixed: bool, value: &str, player: Player) -> Option<Intent> {
+        let row = self.channels.get(channel)?;
+        if !self.shown(channel) || row.requires.as_deref().is_some_and(|term| !player.matches(term)) {
+            return None;
+        }
+        let protocol = row.send?;
+        let repeat_block = row.repeat_block;
+        let (to, body) = if protocol == ChatProtocolChannel::Whisper {
+            if let (false, WhisperPlain::Partner, Some(partner)) =
+                (prefixed, self.settings.chat_whisper_plain, &self.partner)
+            {
+                (Some(partner.clone()), value)
+            } else {
+                let Some((name, body)) = value.split_once(' ') else {
+                    return (!value.is_empty()).then(|| Intent::WhisperPartner(value.to_owned()));
+                };
+                let name = if !prefixed && self.settings.chat_whisper_plain == WhisperPlain::FirstWordCut {
+                    name.char_indices()
+                        .next_back()
+                        .and_then(|(i, _)| name.get(..i))
+                        .unwrap_or_default()
+                } else {
+                    name
+                };
+                if name.is_empty() {
+                    return None;
+                }
+                if body.is_empty() && prefixed {
+                    return Some(Intent::WhisperPartner(name.to_owned()));
+                }
+                self.select_partner(name.into());
+                (Some(name.into()), body)
+            }
+        } else {
+            (None, value)
+        };
+        let limit = usize::from(self.settings.chat_repeat_count);
+        if body.trim_matches(' ').is_empty() || body.len() > 512 {
+            return None;
+        }
+        if repeat_block && player.gm_level == 0 && limit > 0 {
+            push_bounded(&mut self.recent, limit, body.to_owned());
+            if self.recent.len() == limit && self.recent.iter().all(|line| line == body) {
+                return None;
+            }
+        }
+        Some(Intent::Send(ClientMessage::ChatSend {
+            channel: wire(protocol),
+            to,
+            text: body.to_owned(),
+        }))
+    }
+
+    pub(crate) fn take_whisper(&mut self) -> Option<WhisperDelivery> {
+        self.whisper_delivery.take()
+    }
+
+    pub(crate) fn whisper_access(&self, text: Text<'_>) -> Result<(), String> {
+        if let Some(index) = self.whisper()
+            && !self.shown(index)
+        {
+            let line = self
+                .channels
+                .get(index)
+                .and_then(|row| row.blocked_text.as_deref())
+                .map_or_else(String::new, |id| text.format(id, &[]));
+            return Err(line);
+        }
+        if self.whisper_blocked == Some(true) {
+            return Err(String::new());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn fallback_whisper(&mut self, delivery: WhisperDelivery) {
+        self.route(
+            self.whisper(),
+            ChatRoute::Chat,
+            Some(delivery.partner),
+            delivery.line,
+        );
+    }
+
+    fn acknowledge_whisper(&mut self, name: &str) {
+        if let Some(index) = self
+            .addressed_whispers
+            .iter()
+            .position(|target| fold_case(target) == fold_case(name))
+        {
+            self.addressed_whispers.remove(index);
+        }
+    }
+
+    pub fn sent_whisper(&mut self, addressed: String) {
+        push_bounded(&mut self.addressed_whispers, 256, addressed);
+    }
+}
+
+fn push_bounded<T>(queue: &mut VecDeque<T>, limit: usize, value: T) {
+    if limit != 0 {
+        if queue.len() == limit {
+            queue.pop_front();
+        }
+        queue.push_back(value);
+    }
+}
+
+fn named(text: Text<'_>, name: &str, value: String, colour: u32) -> Line {
+    let value = if name.is_empty() {
+        value
+    } else {
+        text.hud(
+            HudString::ChatLine,
+            &[("name", Value::Text(name)), ("text", Value::Text(&value))],
+        )
+    };
+    Line { text: value, colour }
+}
+
+fn protocol(channel: Wire) -> &'static str {
+    match channel {
+        Wire::Say => "say",
+        Wire::Shout => "shout",
+        Wire::Whisper => "whisper",
+        Wire::Nation => "nation",
+        Wire::Gm => "gm",
+        Wire::Party => "party",
+        Wire::Clan => "clan",
+        Wire::Alliance => "alliance",
+        Wire::Command => "command",
+        Wire::Stall => "stall",
+    }
+}
+
+fn wire(channel: ChatProtocolChannel) -> Wire {
+    match channel {
+        ChatProtocolChannel::Say => Wire::Say,
+        ChatProtocolChannel::Shout => Wire::Shout,
+        ChatProtocolChannel::Whisper => Wire::Whisper,
+        ChatProtocolChannel::Nation => Wire::Nation,
+        ChatProtocolChannel::Gm => Wire::Gm,
+        ChatProtocolChannel::Party => Wire::Party,
+        ChatProtocolChannel::Clan => Wire::Clan,
+        ChatProtocolChannel::Alliance => Wire::Alliance,
+        ChatProtocolChannel::Command => Wire::Command,
+        ChatProtocolChannel::Stall => Wire::Stall,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cs_profile::engine::{engine_tables, profile_schema};
+
+    fn fixture(extra: &str) -> Profile {
+        let source = cs_profile::MemorySource::new()
+            .with(
+                cs_profile::MANIFEST_ID,
+                "name='chat-fixture'\nversion='1.0.0'\nprofile_api='1.2'\n[parts]\nvalues=['hud']",
+            )
+            .with("profile/hud.toml", extra);
+        Profile::load(&source, &profile_schema().unwrap(), &engine_tables().unwrap()).unwrap()
+    }
+
+    fn player() -> Player {
+        Player {
+            zone: 1,
+            nation: 1,
+            gm_level: 0,
+            gm: false,
+            sitting: false,
+            still: true,
+            helper_ready: false,
+            party: false,
+            in_party: false,
+            party_leader: false,
+            recruiting: false,
+        }
+    }
+
+    #[test]
+    fn t_hud_12_first_word_cut_selects_the_whole_word_without_a_separator() {
+        let mut chat = Chat::new(&fixture("chat.whisper_plain='first_word_cut'"));
+        let whisper = chat.whisper().unwrap();
+        assert!(matches!(
+            chat.send(whisper, false, "Rowan", player()),
+            Some(Intent::WhisperPartner(name)) if name == "Rowan"
+        ));
+        assert!(chat.send(whisper, false, " leading space", player()).is_none());
+    }
+
+    #[test]
+    fn t_hud_11_records_blocked_repeats_across_channels_and_exempts_gms() {
+        let mut chat = Chat::new(&fixture(""));
+        let say = chat.channel("say").unwrap();
+        let shout = chat.channel("shout").unwrap();
+        assert!(chat.send(say, false, "echo", player()).is_some());
+        assert!(chat.send(shout, true, "echo", player()).is_some());
+        assert!(chat.send(say, false, "echo", player()).is_none());
+        assert_eq!(chat.recent, ["echo", "echo", "echo"]);
+        assert!(chat.send(shout, false, "echo", player()).is_none());
+        let gm = Player {
+            gm_level: 1,
+            ..player()
+        };
+        assert!(chat.send(say, false, "different", gm).is_some());
+        assert!(chat.send(say, false, "echo", player()).is_none());
+    }
+
+    #[test]
+    fn t_hud_11_zone_reset_respects_the_profile_and_world_reuse() {
+        for (enabled, keeps_world, channel) in [
+            (true, false, "say"),
+            (true, true, "party"),
+            (false, false, "party"),
+        ] {
+            let profile = fixture(&format!(
+                "chat.reset_on_zone={enabled}\nchat.channels=[{{name='say',send='say'}},{{name='party',send='party'}}]"
+            ));
+            let mut chat = Chat::new(&profile);
+            chat.set_party_available(true);
+            let mut ui = WindowManager::new(Default::default(), [800, 600], Default::default()).unwrap();
+            let windows = Windows::default();
+            let catalog = cs_formats::strings::Catalog::new("en").unwrap();
+            let text = Text {
+                profile: &profile,
+                catalog: &catalog,
+                language: "en",
+            };
+            let party = chat.channel("party").unwrap();
+            chat.select_channel(&mut ui, &windows, text, party);
+            chat.zone_change(&mut ui, &windows, text, keeps_world);
+            assert_eq!(chat.selected, chat.channel(channel));
+        }
+    }
+}

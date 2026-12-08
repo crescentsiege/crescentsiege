@@ -1,0 +1,4 @@
+id = "tic Fuzz Realm"
+content_url = "https://content'example.invalid/"
+content_keys = [{ id = "f2ae9af00`59a128", key = "rQ8SBIv1pTddtdddddddddddddddddvPs/TzgY=" }]
+login = { host = "login.examp05.invalid", port =100 }

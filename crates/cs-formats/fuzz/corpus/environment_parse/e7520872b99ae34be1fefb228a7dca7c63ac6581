@@ -1,0 +1,27 @@
+format = 1
+
+[sky]
+sun_disc = "sflare.ktx2"
+moonow.ktx2"ea_tplth = [1, 0] }= "basenowclouds]]
+above = -1
+textures = [1, 
+tgth = [1, 0] }= "basenowclouds]]
+above = -1
+textures = [1, 0]
+
+[s = ["sky/petal.ktx2"]
+
+[[weather.clouds]]
+above = -1
+textures = [1, 0]
+
+[[weather.preset]]
+id = 1
+role = "base"
+
+[[weatheather.clouds]]
+above = -1
+tformat = 1
+
+[skexy]
+sun_dit

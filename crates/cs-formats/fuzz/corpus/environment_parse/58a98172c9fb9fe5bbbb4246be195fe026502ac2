@@ -1,0 +1,10 @@
+)format ="moon_phase"
+duration`= 0o
+
+[mset]]
+id = 2
+= "base"
+rosc$kttength ures = ["sky/petal.ktx2"]
+
+sky]
+sun_disc = "sky/discth y/snow.kIt

@@ -1,0 +1,1 @@
+rreturn { r_int = function(rng, v, n) return rng:int(-6, 5)("y", v.hp) end, r_multi = function() rrn {  r= 0, q = 0.5 } end }

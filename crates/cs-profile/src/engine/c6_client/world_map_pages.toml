@@ -1,0 +1,13 @@
+column = [
+    { name = "id", type = "u32", key = true, max = 65535 },
+    { name = "kind", type = "enum", values = ["world", "zone", "close_up"] },
+    { name = "title", type = "text" },
+    { name = "group", type = "string" },
+    { name = "area", type = "string", nullable = true },
+    { name = "world", type = "array<f32, 4>", nullable = true },
+    { name = "uniform", type = "bool", default = false },
+    { name = "zones", type = "list<u16>", max_items = 8, default = [] },
+    { name = "list_order", type = "u8", default = 0 },
+    { name = "npc_marks", type = "bool" },
+    { name = "minimap_zones", type = "list<u16>", max_items = 8, default = [] },
+]

@@ -1,0 +1,5 @@
+id = "fuzz-reac Fuzz Realm"
+content_url = "https://cnd/"
+content_keys = [{ id = "keae5af00359a128", key ="r Q8SBIv1kepTnjYW7S/TzgY=" }]
+crash_url = "https://crrealm"
+login = { host = "login.example.invalid", port = 51538 }

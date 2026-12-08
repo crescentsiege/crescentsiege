@@ -1,0 +1,7 @@
+format = 1
+lay= 1
+
+[[realm]]
+id = "alpha"
+label = "Alpha"
+source = "http:/le.te5t/alc?sreal														My Bravo"

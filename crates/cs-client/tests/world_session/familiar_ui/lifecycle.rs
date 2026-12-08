@@ -1,0 +1,1168 @@
+use super::*;
+
+fn popup_rows(source: &mut cs_profile::MemorySource, events: &[(&str, &str)]) {
+    use std::fmt::Write;
+    let mut rows = String::new();
+    let mut strings = String::new();
+    for (index, (event, message)) in events.iter().enumerate() {
+        let id = index + 1;
+        writeln!(rows, "[[row]]\nid={id}\nevent='{event}'\nspeaker='popup'\ntext='familiar_helper.{id}'\ntime=1.0\npriority=5").unwrap();
+        writeln!(strings, "'familiar_helper.{id}'={message:?}").unwrap();
+    }
+    source.insert("strings/en/familiar_helper.toml", strings);
+    add_tables(source, &[("helper_messages", &rows)]);
+}
+
+fn familiar_progress(change: i64, progress: u16, level: u16, levelled: bool) -> ServerMessage {
+    ServerMessage::FamiliarProgress {
+        id: PET,
+        level,
+        progress,
+        change,
+        levelled,
+        attack: 13,
+        defence: 11,
+        resists: vec![18, 20],
+    }
+}
+
+#[test]
+fn t_fam_03_summon_replacement_notices_and_dismissal() {
+    let mut source = item_source(true);
+    familiar_settings(
+        &mut source,
+        r#"
+[fam.skills]
+per_page = 1
+[fam.state]
+text_effects = [
+    { controls = ["txt_progress", "txt_hp", "txt_mp", "txt_satiety"], effect = "drop" },
+    { controls = ["txt_progress"], effect = "outline" },
+]
+[fam.bar]
+count_effect = "drop"
+"#,
+    );
+    add_tables(
+        &mut source,
+        &[(
+            "skills",
+            r#"
+[[row]]
+id=1
+name='fixture.skill.focus'
+caster='familiar'
+familiar_kinds=[1]
+icon='ui/fixture-first-skill.png'
+[[row]]
+id=2
+name='fixture.skill.spark'
+caster='familiar'
+familiar_kinds=[1]
+icon='ui/fixture-second-skill.png'
+[[row]]
+id=3
+name='fixture.skill.burst'
+caster='familiar'
+familiar_kinds=[2]
+icon='ui/fixture-replacement-skill.png'
+"#,
+        )],
+    );
+    familiar_settings(
+        &mut source,
+        "[fam.gone_lines]\ndismissed='familiar_lifecycle.dismissed'",
+    );
+    source.insert(
+        "strings/en/familiar_lifecycle.toml",
+        "'familiar_lifecycle.dismissed'='The familiar left.'",
+    );
+    source.insert(
+        "profile/effects.toml",
+        "[events.familiar_level_up]\nids=[70,71]\nchoice='nation'",
+    );
+    popup_rows(
+        &mut source,
+        &[
+            ("familiar_summoned", "A familiar arrived."),
+            ("familiar_replaced", "A familiar took its place."),
+        ],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let script = WorldScript::new(OWN)
+        .at(0, inventory([(COMPANION_PLACE, item(42, 612, 1))]))
+        .at(
+            0,
+            spawn_companion(PET, OWN, CompanionRole::Familiar, 1, "Tern", [0.0, 0.0, 8.0]),
+        )
+        .at(
+            0,
+            spawn_companion(PET + 1, OWN, CompanionRole::Familiar, 1, "Wren", [0.0, 0.0, 9.0]),
+        )
+        .at(
+            0,
+            spawn_companion(
+                CAST_TARGET + 1,
+                OWN + 1,
+                CompanionRole::Guard,
+                2,
+                "Practice Target",
+                [0.0, 0.0, 6.0],
+            ),
+        );
+    let script = replies(script, 90, [info(PET, "Tern", Some(2345))]);
+    let script = replies(script, 91, [vitals(PET, [45, 80], [23, 25], None)]);
+    let script = replies(
+        script,
+        92,
+        [
+            vitals(PET, [40, 80], [20, 25], None),
+            familiar_progress(1234, 3456, 5, true),
+        ],
+    );
+    let script = replies(
+        script,
+        93,
+        [
+            vitals(PET, [47, 80], [24, 25], None),
+            familiar_progress(-987, 2469, 5, false),
+            ServerMessage::AttackResult {
+                attacker: PET,
+                target: CAST_TARGET + 1,
+                result: AttackOutcome::Hit,
+                damage: 1500,
+                target_hp_pct: 80,
+                kind: None,
+            },
+            ServerMessage::SkillEffect {
+                cast: 1,
+                skill: 1,
+                caster: Some(PET),
+                point: None,
+                blocked: false,
+                entries: [(CAST_TARGET + 1, -11), (CAST_TARGET + 1, 23), (PET, 4)]
+                    .into_iter()
+                    .map(|(target, hp)| SkillHit {
+                        target,
+                        result: SkillHitResult::Hit,
+                        hp,
+                        mp: 0,
+                        hp_pct: 80,
+                    })
+                    .collect(),
+            },
+        ],
+    );
+    let mut replacement = info(PET + 1, "Wren", Some(4567));
+    if let ServerMessage::CompanionInfo { kind, .. } = &mut replacement {
+        *kind = 2;
+    }
+    let script = replies(script, 94, [replacement]);
+    let script = replies(script, 95, [gone(PET + 1)]);
+    let (mut front, mut clock, log) = prepare_movement_session(stub(script, ""), &source, "0.05", |_| {});
+    let mut store =
+        cs_client::settings::store::SettingsStore::open(dir.path(), &front.content.profile, true).unwrap();
+    store.login_ok(1).unwrap();
+    store.select_character(1, 42).unwrap();
+    store.wait_for_worker().unwrap();
+    let mut saved: toml::Table = "slots=[{slot=0,skill=1},{slot=7,skill=8}]".parse().unwrap();
+    let saved = saved.remove("slots").unwrap();
+    store.commit("state.familiar_bar", saved.clone()).unwrap();
+    front.install_settings_store(store);
+    enter_stub_world(&mut front, &mut clock);
+    deliver(&mut front, &mut clock, 90);
+    for name in ["familiar_bar", "familiar_vitals"] {
+        assert!(window(&front, name).visible());
+    }
+    assert!(!window(&front, "familiar").visible());
+    assert!(icon_at(
+        &mut front,
+        "familiar_bar",
+        "group_layout_0/area_slot_0",
+        "ui/fixture-first-skill.png"
+    ));
+    assert_eq!(text(&front, "familiar_state", "txt_progress"), "23.45");
+    assert_eq!(text(&front, "familiar_state", "txt_name"), "Tern");
+    let effect = |window, control| {
+        let cs_ui::controls::ControlState::Text(state) = &node(&front, window, control).control else {
+            panic!("expected a text control");
+        };
+        state.effect_offsets
+    };
+    assert_eq!(
+        effect("familiar_state", "txt_progress"),
+        Some(&[[1.0, 1.0], [2.0, 2.0]][..])
+    );
+    assert!(effect("familiar_state", "txt_name").is_none_or(|offsets| offsets.is_empty()));
+    assert_eq!(
+        effect("familiar_bar", "group_layout_0/txt_count_0"),
+        Some(&[[1.0, 1.0], [2.0, 2.0]][..])
+    );
+
+    assert_eq!(text(&front, "quest_popup", "txt_talk"), "A familiar arrived.");
+    front.close_quest_popup();
+    let loot_filters = || {
+        requests(&log)
+            .into_iter()
+            .filter_map(|request| match request {
+                Request::FamiliarLootFilter {
+                    stackable,
+                    min_value,
+                    enabled,
+                } => Some((stackable, min_value, enabled)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(loot_filters(), [(true, 0, true)]);
+    front
+        .settings_store()
+        .commit("familiar.loot_stackable", toml::Value::Boolean(false))
+        .unwrap();
+    clock.run(&mut front);
+    assert_eq!(loot_filters(), [(true, 0, true), (false, 0, true)]);
+
+    let before = front.hud().unwrap().chat_lines(true).count();
+    deliver(&mut front, &mut clock, 91);
+    assert_eq!(
+        before,
+        front.hud().unwrap().chat_lines(true).count(),
+        "the first vitals packet is silent"
+    );
+    deliver(&mut front, &mut clock, 92);
+    let nation = front.world_player().unwrap().character.summary.nation;
+    let effect_id = if nation == 2 { 71 } else { 70 };
+    assert!(front.take_hud_events().iter().any(|event| matches!(
+        event, cs_client::hud::Event::Effect(request)
+        if request.effect_id == effect_id && request.destination.entity() == Some(PET)
+    )));
+    deliver(&mut front, &mut clock, 93);
+    for (line, colour) in [
+        ("Your familiar lost 5 health.", 0xffff3b3b),
+        ("Your familiar spent 3 mana.", 0xffff3b3b),
+        ("Your familiar gained 7 health.", 0xff6565ff),
+        ("Your familiar gained 4 mana.", 0xff6565ff),
+        ("Your familiar gained 1234 experience.", 0xffffff00),
+        ("Your familiar lost 987 experience.", 0xffffff00),
+        ("Your familiar hit Practice Target for 1500.", 0xffffffff),
+        ("Your familiar hit Practice Target for 11.", 0xffffffff),
+        ("Your familiar healed Practice Target for 23.", 0xffffff00),
+    ] {
+        assert_eq!(chat_count(&front, line, colour), 1, "{line}");
+    }
+    assert_eq!(
+        chat_count(&front, "Your familiar healed Tern for 4.", 0xffffff00),
+        0
+    );
+    assert_eq!(text(&front, "familiar_state", "txt_progress"), "24.69");
+    assert_eq!(text(&front, "familiar_state", "txt_attack"), "13");
+
+    tap(&mut front, &mut clock, KeyCode::KeyF);
+    click(&mut front, &mut clock, "familiar", "btn_items");
+    assert!(icon_at(&mut front, ITEMS, "area_place_0", FOOD_ICON));
+    click(&mut front, &mut clock, "familiar", "btn_skills");
+    assert!(icon_at(
+        &mut front,
+        SKILLS,
+        "area_skill_0",
+        "ui/fixture-first-skill.png"
+    ));
+    click(&mut front, &mut clock, SKILLS, "btn_next");
+    assert!(icon_at(
+        &mut front,
+        SKILLS,
+        "area_skill_0",
+        "ui/fixture-second-skill.png"
+    ));
+    deliver(&mut front, &mut clock, 94);
+    assert_eq!(
+        text(&front, "quest_popup", "txt_talk"),
+        "A familiar took its place."
+    );
+    assert_eq!(text(&front, "familiar_state", "txt_name"), "Wren");
+    assert_eq!(text(&front, "familiar_state", "txt_progress"), "45.67");
+    assert!(window(&front, SKILLS).visible());
+    assert!(node(&front, SKILLS, "btn_prev").disabled);
+    assert!(icon_at(
+        &mut front,
+        SKILLS,
+        "area_skill_0",
+        "ui/fixture-replacement-skill.png"
+    ));
+    deliver(&mut front, &mut clock, 95);
+    for name in [
+        "familiar",
+        STATE,
+        ITEMS,
+        SKILLS,
+        "familiar_bar",
+        "familiar_vitals",
+    ] {
+        assert!(!window(&front, name).visible(), "{name}");
+    }
+    assert_eq!(front.current_setting("state.familiar_bar").unwrap(), &saved);
+    assert_eq!(chat_count(&front, "The familiar left.", 0xffffff00), 1);
+}
+
+const STATE: &str = "familiar_state";
+const ITEMS: &str = "familiar_items";
+const SKILLS: &str = "familiar_skills";
+const FOOD_ICON: &str = "ui/fixture-food.png";
+const CHARM_ICON: &str = "ui/fixture-charm.png";
+const STONE_ICON: &str = "ui/fixture-stone.png";
+const LOCKED_ICON: &str = "ui/fixture-locked.ktx2";
+const COMPANION_PLACE: Pos = Pos { area: 5, index: 0 };
+const SECOND_BAG: Pos = Pos { area: 1, index: 1 };
+const WORN: Pos = Pos { area: 0, index: 1 };
+
+pub(super) fn item(serial: u64, item: u32, count: u32) -> ItemInst {
+    ItemInst {
+        serial,
+        item,
+        count,
+        durability: 0,
+        state: 0,
+        expires: None,
+        props: vec![],
+    }
+}
+
+pub(super) fn inventory(slots: impl IntoIterator<Item = (Pos, ItemInst)>) -> ServerMessage {
+    ServerMessage::Inventory {
+        money: 0,
+        weight: 0,
+        capacity: 0,
+        areas: vec![
+            AreaSize { area: 0, size: 2 },
+            AreaSize { area: 1, size: 2 },
+            AreaSize { area: 5, size: 1 },
+        ],
+        slots: slots
+            .into_iter()
+            .map(|(pos, inst)| ItemSlot { pos, inst })
+            .collect(),
+    }
+}
+
+fn worn_info(id: EntityId, serial_number: Option<u64>, value: Option<u16>) -> ServerMessage {
+    let mut message = info(id, if id == PET { "Tern" } else { "Wren" }, value);
+    if let ServerMessage::CompanionInfo { serial, .. } = &mut message {
+        *serial = serial_number;
+    }
+    message
+}
+
+pub(super) fn item_source(feed_text: bool) -> cs_profile::MemorySource {
+    let mut source = familiar_source(feed_text);
+    source.insert(cs_profile::MANIFEST_ID, "name='familiar-items-test'\nversion='1.0.0'\nprofile_api='1.22'\n[parts]\nvalues=['hud','effects','items','skills','companions','companions_ui']");
+    source.insert("profile/companions.toml", "[familiars]\nslot=1");
+    source.insert("profile/items.toml", "");
+    source.insert("profile/skills.toml", "");
+    source.insert("strings/en/items.toml", "'items.cannot_equip'='Cannot equip'\n'items.destroy_confirm'='Destroy this item?'\n'items.count.quantity'='Quantity'");
+    source.insert("strings/en/item.toml", "'item.test_food'='Seed Cake'\n'item.test_stone'='Practice Stone'\n'item.test_charm'='Practice Charm'");
+    source.insert("strings/en/skills.toml", "'skills.class.offer'='Offer'");
+    source.insert(
+        "strings/en/fixture.toml",
+        r#"
+'fixture.skill.focus'='Focus'
+'fixture.skill.focus.description'='Restore focus'
+'fixture.skill.spark'='Spark'
+'fixture.skill.burst'='Burst'
+'fixture.skill.other'='Excluded skill'
+'fixture.item.refused'='The item was refused.'
+"#,
+    );
+    let items = format!(
+        "{FOOD}\nicon='{FOOD_ICON}'\n[[row]]\nid=613\nname='item.test_stone'\nicon='{STONE_ICON}'\n[[row]]\nid=614\nname='item.test_charm'\nicon='{CHARM_ICON}'\nfamiliar='familiar'"
+    );
+    add_tables(
+        &mut source,
+        &[("items", &items), ("inventory_areas", fixture::AREAS)],
+    );
+    source
+}
+
+pub(super) fn named_detail(id: &str) -> Detail {
+    Some(ItemDetail {
+        text: id.parse().unwrap(),
+        args: Vec::new(),
+    })
+}
+
+#[test]
+fn t_fam_04_pages_item_moves_food_and_skills() {
+    use cs_platform::input::{WheelSource, WheelSteps};
+    let mut source = item_source(true);
+    let path = "profile/ui/companions.toml";
+    let settings = String::from_utf8(source.read(path, 16384).unwrap()).unwrap();
+    source.insert(
+        path,
+        settings.replace(
+            "page_offset = [0, 30]",
+            "page_offset = [0, 30]\nblocked_by=['status']\nclose_only_by=['inventory']\ncloses=['npc_menu']",
+        ),
+    );
+    familiar_settings(
+        &mut source,
+        &format!("[fam.skills]\nper_page=2\nlocked_icon='{LOCKED_ICON}'"),
+    );
+    source.insert(LOCKED_ICON, fixture::solid_texture());
+    popup_rows(&mut source, &[("familiar_fed", "The familiar ate.")]);
+    add_tables(
+        &mut source,
+        &[(
+            "skills",
+            r#"
+[[row]]
+id=3
+name='fixture.skill.burst'
+caster='familiar'
+order=10
+icon='ui/fixture-burst.png'
+required=5
+[[row]]
+id=2
+name='fixture.skill.spark'
+caster='familiar'
+order=10
+icon='ui/fixture-spark.png'
+[[row]]
+id=8
+name='fixture.skill.focus'
+description='fixture.skill.focus.description'
+caster='familiar'
+order=1
+icon='ui/fixture-focus.png'
+mp_cost=12
+required=4
+familiar_auto=true
+item=612
+familiar_kinds=[1]
+[[row]]
+id=5
+name='fixture.skill.other'
+caster='familiar'
+familiar_kinds=[2]
+[[row]]
+id=6
+name='fixture.skill.other'
+caster='self'
+"#,
+        )],
+    );
+    let food = item(42, 612, 3);
+    let move_to_places = |seq| ClientMessage::ItemMove {
+        seq,
+        from: BAG,
+        to: COMPANION_PLACE,
+        serial: 42,
+        count: 0,
+    };
+    let move_between = |from, to, food: ItemInst, seq| {
+        [
+            (
+                2,
+                ServerMessage::InventoryUpdate {
+                    reason: InventoryReason::Move,
+                    changes: vec![
+                        SlotChange {
+                            pos: from,
+                            inst: None,
+                        },
+                        SlotChange {
+                            pos: to,
+                            inst: Some(food),
+                        },
+                    ],
+                    money: None,
+                    weight: None,
+                    areas: None,
+                    notice: None,
+                },
+            ),
+            (
+                2,
+                ServerMessage::ItemResult {
+                    seq,
+                    code: ItemCode::Ok,
+                    detail: None,
+                },
+            ),
+        ]
+    };
+    let script = WorldScript::new(OWN)
+        .at(
+            0,
+            inventory([
+                (BAG, food.clone()),
+                (SECOND_BAG, item(43, 613, 1)),
+                (WORN, item(44, 614, 1)),
+            ]),
+        )
+        .on_send(
+            move_to_places(0),
+            [(
+                3,
+                ServerMessage::ItemResult {
+                    seq: 0,
+                    code: ItemCode::NotAllowed,
+                    detail: named_detail("fixture.item.refused"),
+                },
+            )],
+        )
+        .on_send(
+            move_to_places(1),
+            move_between(BAG, COMPANION_PLACE, food.clone(), 1),
+        )
+        .on_send(
+            ClientMessage::ItemMove {
+                seq: 2,
+                from: COMPANION_PLACE,
+                to: BAG,
+                serial: 42,
+                count: 0,
+            },
+            move_between(COMPANION_PLACE, BAG, food, 2),
+        )
+        .on_send(
+            Request::FamiliarFeed {
+                seq: 3,
+                at: BAG,
+                serial: 42,
+            },
+            [(
+                0,
+                ServerMessage::FamiliarFeedResult {
+                    seq: 3,
+                    code: ItemCode::NotAllowed,
+                    gain: 0,
+                    satiety: 1234,
+                    detail: named_detail("fixture.item.refused"),
+                },
+            )],
+        )
+        .on_send(
+            Request::FamiliarFeed {
+                seq: 4,
+                at: BAG,
+                serial: 42,
+            },
+            [(
+                0,
+                ServerMessage::FamiliarFeedResult {
+                    seq: 4,
+                    code: ItemCode::Ok,
+                    gain: 250,
+                    satiety: 1484,
+                    detail: None,
+                },
+            )],
+        );
+    let script = replies(script, 90, [worn_info(PET, Some(44), Some(1234))]);
+    let script = replies(script, 91, [familiar_progress(0, 1234, 5, false)]);
+    let trade = |state| ServerMessage::TradeState {
+        state,
+        partner: (state == TradePhase::Open).then(|| TradePartner {
+            id: 19,
+            name: "Practice Partner".into(),
+        }),
+        decided_self: false,
+        decided_partner: false,
+        reason: None,
+        detail: None,
+    };
+    let script = replies(script, 92, [trade(TradePhase::Open)]);
+    let script = replies(script, 93, [trade(TradePhase::None)]);
+    let (mut front, mut clock, log) = movement_session_from(script, &source, |_| {});
+    tap(&mut front, &mut clock, KeyCode::KeyF);
+    assert_eq!(
+        chat_count(&front, "You have no summoned familiar.", 0xffff0000),
+        1
+    );
+    assert!(!window(&front, "familiar").visible());
+    deliver(&mut front, &mut clock, 90);
+    deliver(&mut front, &mut clock, 92);
+    tap(&mut front, &mut clock, KeyCode::KeyF);
+    assert!(
+        !window(&front, "familiar").visible(),
+        "the active trade blocks opening"
+    );
+    deliver(&mut front, &mut clock, 93);
+    for blocker in ["status", "inventory"] {
+        front.open_window(blocker, false, false).unwrap();
+        tap(&mut front, &mut clock, KeyCode::KeyF);
+        assert!(!window(&front, "familiar").visible(), "{blocker}");
+        front.close_window(blocker);
+    }
+    front.open_window("npc_menu", false, false).unwrap();
+    tap(&mut front, &mut clock, KeyCode::KeyF);
+    assert!(!window(&front, "npc_menu").visible());
+    for (id, expected) in [
+        ("txt_name", "Tern"),
+        ("txt_level", "4"),
+        ("txt_progress", "12.34"),
+        ("txt_hp", "40/80"),
+        ("txt_mp", "20/25"),
+        ("txt_satiety", "12.34"),
+        ("txt_attack", "7"),
+        ("txt_defence", "5"),
+        ("txt_resist_0", "12"),
+        ("txt_resist_1", ""),
+    ] {
+        assert_eq!(text(&front, STATE, id), expected, "{id}");
+    }
+    for (bar, value) in [
+        ("bar_hp", 50.0),
+        ("bar_mp", 80.0),
+        ("bar_progress", 12.0),
+        ("bar_satiety", 12.0),
+    ] {
+        assert_eq!(progress(&front, STATE, bar), value, "{bar}");
+    }
+    assert!(icon_at(&mut front, STATE, "img_familiar", CHARM_ICON));
+    for tab in ["items", "skills", "state", "items"] {
+        click(&mut front, &mut clock, "familiar", &format!("btn_{tab}"));
+        for page in ["state", "items", "skills"] {
+            assert_eq!(window(&front, &format!("familiar_{page}")).visible(), page == tab);
+            assert_eq!(
+                node(&front, "familiar", &format!("btn_{page}")).hidden,
+                page == tab
+            );
+            assert_eq!(
+                node(&front, "familiar", &format!("btn_{page}_active")).hidden,
+                page != tab
+            );
+        }
+    }
+    drag_window(&mut front, &mut clock, "familiar", [550, 180]);
+    assert_eq!(window(&front, ITEMS).rect()[..2], [550, 210]);
+    front.open_window("status", false, false).unwrap();
+    tap(&mut front, &mut clock, KeyCode::KeyF);
+    assert!(window(&front, ITEMS).visible());
+    front.close_window("status");
+    front.open_window("inventory", false, false).unwrap();
+    tap(&mut front, &mut clock, KeyCode::KeyF);
+    assert!(!window(&front, "familiar").visible());
+    front.close_window("inventory");
+    tap(&mut front, &mut clock, KeyCode::KeyF);
+    assert!(window(&front, ITEMS).visible(), "reopen on the last page");
+
+    let moves = || {
+        log.messages()
+            .into_iter()
+            .filter_map(|row| matches!(row.message, ClientMessage::ItemMove { .. }).then_some(row.message))
+            .collect::<Vec<_>>()
+    };
+    let feed = || {
+        requests(&log)
+            .into_iter()
+            .filter(|req| matches!(req, Request::FamiliarFeed { .. }))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(text(&front, ITEMS, "txt_count_0"), "3");
+    pointer(&mut front, &mut clock, ITEMS, "area_bag_1", "area_place_0");
+    assert!(moves().is_empty(), "place_accept refuses the stone locally");
+    assert!(icon_at(&mut front, ITEMS, "area_bag_1", STONE_ICON));
+    pointer(&mut front, &mut clock, ITEMS, "area_bag_0", "area_place_0");
+    assert_eq!(moves(), [move_to_places(0)]);
+    assert!(
+        icon_at(&mut front, ITEMS, "area_bag_0", FOOD_ICON),
+        "waits for the server"
+    );
+    super::super::run_until(&mut front, &mut clock, |front| {
+        front
+            .hud()
+            .unwrap()
+            .chat_lines(true)
+            .any(|line| line.text == "The item was refused.")
+    });
+    let at_bag = centre(node(&front, ITEMS, "area_bag_0").rect);
+    let page = front.ui.windows.named_window(ITEMS).unwrap();
+    assert!(front.ui.messages.focused().is_none(), "unexpected message box");
+    assert!(
+        !front.hud().unwrap().item_core().locked(page),
+        "refusal must unlock the page"
+    );
+    let under_pointer = cs_client::items::core::window_at(&front.ui.windows, at_bag, |_| true);
+    assert_eq!(
+        under_pointer
+            .and_then(|id| front.ui.windows.window(id))
+            .map(|window| window.name()),
+        Some(ITEMS),
+        "{at_bag:?}"
+    );
+    hover(&mut front, &mut clock, at_bag);
+    mouse(&mut front, &mut clock, MouseButton::Right, at_bag);
+    assert_eq!(moves(), [move_to_places(0), move_to_places(1)]);
+    for _ in 0..4 {
+        clock.run(&mut front);
+    }
+    assert!(icon_at(&mut front, ITEMS, "area_place_0", FOOD_ICON));
+    control_mouse(&mut front, &mut clock, MouseButton::Right, ITEMS, "area_place_0");
+    assert!(matches!(
+        moves().last(),
+        Some(ClientMessage::ItemMove {
+            from: COMPANION_PLACE,
+            to: BAG,
+            ..
+        })
+    ));
+    for _ in 0..4 {
+        clock.run(&mut front);
+    }
+
+    pointer(&mut front, &mut clock, ITEMS, "area_bag_1", "area_feed");
+    assert!(node(&front, ITEMS, "group_feed_confirm").hidden);
+    assert!(icon_at(&mut front, ITEMS, "area_bag_1", STONE_ICON));
+    let stage = |front: &mut FrontRuntime, clock: &mut FrameLoop| {
+        pointer(front, clock, ITEMS, "area_bag_0", "area_feed");
+        assert!(!node(front, ITEMS, "group_feed_confirm").hidden);
+        let prompt = node(front, ITEMS, "group_feed_confirm/text_msg");
+        let cs_formats::layout::NodeKind::Text(style) = &prompt.kind else {
+            unreachable!();
+        };
+        assert_eq!(
+            prompt.text.as_deref().or(match &style.text {
+                Some(cs_formats::layout::TextValue::Literal(literal)) => Some(literal.as_str()),
+                _ => None,
+            }),
+            Some("Give food?")
+        );
+        let [l, t, r, b] = prompt.rect.map(|edge| edge as f32);
+        assert!(draw(front).quads.iter().any(|quad| {
+            matches!(quad.texture, cs_ui::draw::UiTexture::GlyphAtlas(_))
+                && quad.rect[0] >= l
+                && quad.rect[1] >= t
+                && quad.rect[2] <= r
+                && quad.rect[3] <= b
+        }));
+        assert!(icon_at(front, ITEMS, "area_feed", FOOD_ICON));
+        assert!(!icon_at(front, ITEMS, "area_bag_0", FOOD_ICON));
+    };
+    stage(&mut front, &mut clock);
+    assert!(feed().is_empty());
+    click(&mut front, &mut clock, "familiar", "btn_skills");
+    assert!(window(&front, ITEMS).visible(), "confirmation consumes tab input");
+    click(&mut front, &mut clock, ITEMS, "group_feed_confirm/btn_cancel");
+    assert!(icon_at(&mut front, ITEMS, "area_bag_0", FOOD_ICON));
+    stage(&mut front, &mut clock);
+    tap(&mut front, &mut clock, KeyCode::Escape);
+    assert!(window(&front, ITEMS).visible());
+    assert!(node(&front, ITEMS, "group_feed_confirm").hidden);
+    assert!(feed().is_empty());
+    for seq in 3..=4 {
+        stage(&mut front, &mut clock);
+        click(&mut front, &mut clock, ITEMS, "group_feed_confirm/btn_ok");
+        clock.run(&mut front);
+        assert_eq!(
+            feed().last(),
+            Some(&Request::FamiliarFeed {
+                seq,
+                at: BAG,
+                serial: 42
+            })
+        );
+        assert!(node(&front, ITEMS, "group_feed_confirm").hidden);
+        assert!(icon_at(&mut front, ITEMS, "area_bag_0", FOOD_ICON));
+    }
+    assert_eq!(
+        front
+            .hud()
+            .unwrap()
+            .chat_lines(true)
+            .filter(|line| line.text == "The item was refused.")
+            .count(),
+        2
+    );
+    assert_eq!(
+        chat_count(&front, "Your familiar gained 2.50 satiety.", 0xffffffff),
+        1
+    );
+    assert_eq!(text(&front, "quest_popup", "txt_talk"), "The familiar ate.");
+    front.close_quest_popup();
+    assert_eq!(text(&front, STATE, "txt_satiety"), "14.84");
+
+    click(&mut front, &mut clock, "familiar", "btn_skills");
+    assert!(node(&front, SKILLS, "btn_prev").disabled);
+    assert!(icon_at(
+        &mut front,
+        SKILLS,
+        "area_skill_0",
+        "ui/fixture-focus.png"
+    ));
+    assert!(icon_at(
+        &mut front,
+        SKILLS,
+        "area_skill_1",
+        "ui/fixture-spark.png"
+    ));
+    let point = centre(node(&front, SKILLS, "area_skill_0").rect);
+    hover(&mut front, &mut clock, point);
+    for (control, expected) in [
+        ("txt_name", "Focus"),
+        ("txt_info", "Restore focus"),
+        ("txt_mp", "Mana cost: 12"),
+        ("txt_level", "Required level: 4"),
+        ("txt_auto", "Supports automatic casts"),
+        ("txt_item", "Seed Cake"),
+    ] {
+        assert_eq!(text(&front, SKILLS, control), expected, "{control}");
+    }
+    let point = centre(node(&front, SKILLS, "area_skill_1").rect);
+    hover(&mut front, &mut clock, point);
+    assert_eq!(text(&front, SKILLS, "txt_mp"), "No mana cost");
+    assert_eq!(text(&front, SKILLS, "txt_auto"), "Manual casts only");
+    assert_eq!(text(&front, SKILLS, "txt_info"), "");
+    assert!(node(&front, SKILLS, "txt_item").hidden);
+    click(&mut front, &mut clock, SKILLS, "btn_next");
+    assert_eq!(text(&front, SKILLS, "txt_name"), "");
+    assert!(node(&front, SKILLS, "btn_next").disabled);
+    assert!(icon_at(&mut front, SKILLS, "area_skill_0", LOCKED_ICON));
+    assert!(!icon_at(
+        &mut front,
+        SKILLS,
+        "area_skill_1",
+        "ui/fixture-spark.png"
+    ));
+    let right_skill = |front: &mut FrontRuntime, clock: &mut FrameLoop| {
+        control_mouse(front, clock, MouseButton::Right, SKILLS, "area_skill_0");
+    };
+    right_skill(&mut front, &mut clock);
+    assert!(!icon_at(
+        &mut front,
+        "familiar_bar",
+        "group_layout_0/area_slot_0",
+        "ui/fixture-burst.png"
+    ));
+    let wheel = |front: &mut FrontRuntime, clock: &mut FrameLoop, y| {
+        front.queue_input(InputEvent::Wheel(WheelSteps {
+            x: 0.0,
+            y,
+            source: WheelSource::Lines,
+        }));
+        clock.run(front);
+    };
+    wheel(&mut front, &mut clock, -1.0);
+    assert!(icon_at(&mut front, SKILLS, "area_skill_0", LOCKED_ICON));
+    wheel(&mut front, &mut clock, 1.0);
+    assert!(icon_at(
+        &mut front,
+        SKILLS,
+        "area_skill_0",
+        "ui/fixture-focus.png"
+    ));
+    assert_eq!(
+        text(&front, SKILLS, "txt_name"),
+        "",
+        "the wheel clears the previous page's hover"
+    );
+    right_skill(&mut front, &mut clock);
+    assert!(icon_at(
+        &mut front,
+        "familiar_bar",
+        "group_layout_0/area_slot_0",
+        "ui/fixture-focus.png"
+    ));
+    click(&mut front, &mut clock, SKILLS, "btn_next");
+    deliver(&mut front, &mut clock, 91);
+    assert!(
+        icon_at(&mut front, SKILLS, "area_skill_0", "ui/fixture-burst.png"),
+        "level change unlocks the skill"
+    );
+    let origin = centre(node(&front, SKILLS, "area_skill_0").rect);
+    let destination = centre(node(&front, "familiar_bar", "group_layout_0/area_slot_1").rect);
+    mouse_event(
+        &mut front,
+        &mut clock,
+        MouseButton::Left,
+        ButtonState::Pressed,
+        origin,
+    );
+    mouse_event(
+        &mut front,
+        &mut clock,
+        MouseButton::Left,
+        ButtonState::Released,
+        destination,
+    );
+    assert!(icon_at(
+        &mut front,
+        "familiar_bar",
+        "group_layout_0/area_slot_1",
+        "ui/fixture-burst.png"
+    ));
+    click(&mut front, &mut clock, SKILLS, "btn_prev");
+    assert!(node(&front, SKILLS, "btn_prev").disabled);
+    tap(&mut front, &mut clock, KeyCode::Escape);
+    assert!(!window(&front, "familiar").visible());
+    assert!(!window(&front, SKILLS).visible());
+}
+
+#[test]
+fn t_fam_11_replacement_clears_values_and_missing_feed_prompt_returns_food() {
+    let source = item_source(false);
+    let script = WorldScript::new(OWN).at(0, inventory([(BAG, item(42, 612, 1)), (WORN, item(44, 614, 1))]));
+    let script = replies(script, 90, [worn_info(PET, Some(44), Some(5678))]);
+    let mut replacement = worn_info(PET + 1, Some(99), None);
+    if let ServerMessage::CompanionInfo { hp_max, resists, .. } = &mut replacement {
+        *hp_max = 0;
+        resists.clear();
+    }
+    let script = replies(script, 91, [replacement]);
+    let script = replies(script, 92, [vitals(PET + 1, [30, 60], [25, 25], Some(1234))]);
+    let script = replies(script, 93, [vitals(PET + 1, [29, 60], [24, 25], None)]);
+    let (mut front, mut clock, log) = movement_session_from(script, &source, |_| {});
+    deliver(&mut front, &mut clock, 90);
+    tap(&mut front, &mut clock, KeyCode::KeyF);
+    assert!(icon_at(&mut front, STATE, "img_familiar", CHARM_ICON));
+    assert_eq!(text(&front, STATE, "txt_progress"), "56.78");
+    assert_eq!(text(&front, STATE, "txt_satiety"), "56.78");
+    assert_eq!(text(&front, STATE, "txt_resist_0"), "12");
+    assert_eq!(text(&front, "familiar_vitals", "txt_satiety"), "56/100");
+    deliver(&mut front, &mut clock, 91);
+    assert_eq!(text(&front, STATE, "txt_name"), "Wren");
+    assert_eq!(text(&front, "familiar_vitals", "pet_label"), "Wren");
+    for control in ["txt_progress", "txt_satiety", "txt_resist_0"] {
+        assert_eq!(text(&front, STATE, control), "", "{control}");
+    }
+    assert_eq!(text(&front, "familiar_vitals", "txt_satiety"), "");
+    for window in [STATE, "familiar_vitals"] {
+        for bar in ["bar_progress", "bar_satiety", "bar_hp"] {
+            assert_eq!(progress(&front, window, bar), 0.0, "{window}/{bar}");
+        }
+    }
+    assert!(!icon_at(&mut front, STATE, "img_familiar", CHARM_ICON));
+    deliver(&mut front, &mut clock, 92);
+    assert_eq!(text(&front, STATE, "txt_satiety"), "12.34");
+    assert_eq!(text(&front, "familiar_vitals", "txt_satiety"), "12/100");
+    deliver(&mut front, &mut clock, 93);
+    assert_eq!(text(&front, STATE, "txt_satiety"), "12.34");
+    assert_eq!(text(&front, STATE, "txt_progress"), "");
+    click(&mut front, &mut clock, "familiar", "btn_items");
+    pointer(&mut front, &mut clock, ITEMS, "area_bag_0", "area_feed");
+    assert!(node(&front, ITEMS, "group_feed_confirm").hidden);
+    assert!(icon_at(&mut front, ITEMS, "area_bag_0", FOOD_ICON));
+    assert!(!icon_at(&mut front, ITEMS, "area_feed", FOOD_ICON));
+    assert!(
+        !requests(&log)
+            .iter()
+            .any(|req| matches!(req, Request::FamiliarFeed { .. }))
+    );
+}
+
+#[test]
+fn t_fam_06_vitals_animation_status_cancellation_and_health_crossings() {
+    const VITALS: &str = "familiar_vitals";
+    const FIRST: EntityStatus = EntityStatus {
+        status: 1,
+        skill: Some(8),
+    };
+    const SECOND: EntityStatus = EntityStatus {
+        status: 2,
+        skill: None,
+    };
+    let mut source = item_source(true);
+    source.insert("strings/en/familiar_status.toml", "'familiar_status.skill'='Focus Ward'\n'familiar_status.first'='Unused status label'\n'familiar_status.second'='Rooted'");
+    add_tables(
+        &mut source,
+        &[
+            (
+                "skills",
+                "[[row]]\nid=8\nname='familiar_status.skill'\ncaster='familiar'",
+            ),
+            (
+                "statuses",
+                "[[row]]\nid=1\nkey='fixture_focus'\nname='familiar_status.first'\nicon='ui/fixture-focus-status.png'\n[[row]]\nid=2\nkey='fixture_rooted'\nname='familiar_status.second'\nicon='ui/fixture-root-status.png'",
+            ),
+        ],
+    );
+    popup_rows(&mut source, &[("familiar_hp_low", "The familiar is hurt.")]);
+    let statuses = |statuses| ServerMessage::EntityStatuses { id: PET, statuses };
+    let cancel = |seq, status| Request::CompanionCommand {
+        seq,
+        companion: PET,
+        command: CompanionCommand::CancelStatus,
+        stance: None,
+        target: None,
+        status: Some(status),
+    };
+    let result = |seq, code| ServerMessage::CompanionCommandResult {
+        seq,
+        companion: Some(PET),
+        command: CompanionCommand::CancelStatus,
+        code,
+        stance: None,
+        detail: None,
+    };
+    let script = WorldScript::new(OWN)
+        .on_send(
+            cancel(0, 1),
+            [(0, result(0, CompanionCode::Ok)), (0, statuses(vec![SECOND]))],
+        )
+        .on_send(cancel(1, 2), [(0, result(1, CompanionCode::NotAllowed))]);
+    let script = replies(
+        script,
+        90,
+        [info(PET, "Tern", Some(1234)), statuses(vec![FIRST, SECOND])],
+    );
+    let script = replies(
+        script,
+        91,
+        [
+            vitals(PET, [24, 80], [10, 25], Some(5432)),
+            familiar_progress(0, 3456, 5, false),
+        ],
+    );
+    let script = replies(script, 92, [vitals(PET, [23, 80], [10, 25], None)]);
+    let script = replies(script, 93, [vitals(PET, [20, 80], [12, 25], None)]);
+    let script = replies(script, 94, [vitals(PET, [24, 80], [10, 25], None)]);
+    let script = replies(script, 95, [vitals(PET, [21, 80], [10, 25], None)]);
+    let script = replies(script, 96, [statuses(vec![])]);
+    let (mut front, mut clock, log) = movement_session_from(script, &source, |_| {});
+    deliver(&mut front, &mut clock, 90);
+    let [_, top, right, _] = window(&front, "hp_bar").rect();
+    assert_eq!(
+        window(&front, VITALS).rect()[..2],
+        [right, if top <= 10 { 0 } else { top }]
+    );
+    let win = front.ui.windows.named_window(VITALS).unwrap();
+    let [width, _] = front.ui.windows.viewport();
+    front.ui.windows.move_to(win, [width as i32 + 20, 6]);
+    clock.run(&mut front);
+    assert_eq!(window(&front, VITALS).rect()[2], width as i32);
+    assert_eq!(window(&front, VITALS).rect()[1], 0);
+    assert_eq!(progress(&front, VITALS, "bar_hp"), 50.0);
+    assert_eq!(progress(&front, VITALS, "bar_mp"), 80.0);
+    assert_eq!(progress(&front, VITALS, "bar_satiety"), 12.0);
+    assert_eq!(progress(&front, VITALS, "bar_progress"), 12.0);
+    deliver(&mut front, &mut clock, 91);
+    for (control, value) in [
+        ("pet_label", "Tern"),
+        ("txt_level", "5"),
+        ("txt_hp", "24/80"),
+        ("txt_mp", "10/25"),
+        ("txt_satiety", "54/100"),
+    ] {
+        assert_eq!(text(&front, VITALS, control), value);
+    }
+    assert!(!front.quest_popup_open(), "exactly at the threshold");
+    let show_hp = |front: &FrontRuntime| progress(front, VITALS, "bar_hp");
+    for _ in 0..5 {
+        clock.run(&mut front);
+    }
+    assert!(
+        (show_hp(&front) - 50.0).abs() < 0.01,
+        "0.3 s delay, value={}",
+        show_hp(&front)
+    );
+    clock.run(&mut front);
+    assert!((show_hp(&front) - 45.0).abs() < 0.01, "100 points per second");
+    for _ in 0..10 {
+        clock.run(&mut front);
+    }
+    for (control, value) in [
+        ("bar_hp", 30.0),
+        ("bar_mp", 40.0),
+        ("bar_satiety", 54.0),
+        ("bar_progress", 34.0),
+    ] {
+        assert_eq!(progress(&front, VITALS, control), value);
+    }
+    deliver(&mut front, &mut clock, 92);
+    assert_eq!(text(&front, "quest_popup", "txt_talk"), "The familiar is hurt.");
+    assert!(front.quest_popup_open());
+    front.close_quest_popup();
+    deliver(&mut front, &mut clock, 93);
+    assert!(!front.quest_popup_open(), "staying below the threshold");
+    deliver(&mut front, &mut clock, 94);
+    assert!(!front.quest_popup_open(), "recovering to the threshold");
+    deliver(&mut front, &mut clock, 95);
+    assert!(front.quest_popup_open(), "crossing below a second time");
+    front.close_quest_popup();
+    front.ui.windows.move_to(win, [300, 90]);
+    let [x, y, _, _] = node(&front, VITALS, "area_statuses").rect;
+    let first = centre([x, y, x + 16, y + 16]);
+    let second = centre([x + 16, y, x + 32, y + 16]);
+    let icons = |front: &mut FrontRuntime| {
+        draw(front)
+            .quads
+            .into_iter()
+            .filter_map(|quad| {
+                let asset = quad.texture.asset_id()?;
+                asset
+                    .ends_with("-status.png")
+                    .then(|| (asset.to_owned(), quad.rect))
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        icons(&mut front),
+        [
+            (
+                "ui/fixture-focus-status.png".into(),
+                [x, y, x + 16, y + 16].map(|v| v as f32)
+            ),
+            (
+                "ui/fixture-root-status.png".into(),
+                [x + 16, y, x + 32, y + 16].map(|v| v as f32)
+            ),
+        ]
+    );
+    for (position, label) in [(first, "Focus Ward"), (second, "Rooted")] {
+        hover(&mut front, &mut clock, position);
+        let actual = draw(&mut front);
+        let mut expected = UiDrawList::default();
+        front
+            .controls
+            .draw_pointer_tooltip(&front.ui.windows, &mut expected, position, label, None)
+            .unwrap();
+        assert!(!expected.quads.is_empty(), "fixture must render tooltip text");
+        assert!(
+            actual
+                .quads
+                .windows(expected.quads.len())
+                .any(|quads| quads == expected.quads),
+            "{label}"
+        );
+    }
+    for _ in 0..2 {
+        mouse(&mut front, &mut clock, MouseButton::Left, first);
+    }
+    clock.run(&mut front);
+    assert!(requests(&log).contains(&cancel(0, 1)));
+    assert_eq!(
+        icons(&mut front),
+        [(
+            "ui/fixture-root-status.png".into(),
+            [x, y, x + 16, y + 16].map(|v| v as f32)
+        )]
+    );
+    for _ in 0..10 {
+        clock.run(&mut front);
+    }
+    for _ in 0..2 {
+        mouse(&mut front, &mut clock, MouseButton::Left, first);
+    }
+    clock.run(&mut front);
+    assert!(requests(&log).contains(&cancel(1, 2)));
+    assert_eq!(
+        chat_count(&front, "That companion command is not allowed.", 0xffff0000),
+        1
+    );
+    assert_eq!(icons(&mut front).len(), 1);
+    deliver(&mut front, &mut clock, 96);
+    assert!(icons(&mut front).is_empty());
+    for _ in 0..10 {
+        clock.run(&mut front);
+    }
+    for _ in 0..2 {
+        mouse(&mut front, &mut clock, MouseButton::Left, first);
+    }
+    assert_eq!(
+        requests(&log)
+            .into_iter()
+            .filter(|req| matches!(req, Request::CompanionCommand { .. }))
+            .collect::<Vec<_>>(),
+        [cancel(0, 1), cancel(1, 2)]
+    );
+}

@@ -1,0 +1,13 @@
+format = 1
+8nay = "Sminimise"
+
+[download]
+tries =0
+
+[[realm]]
+id = "alpha"
+el = "Alpha"
+source =" https:/~~~~~~~~~.e﻿xample.test~~~~~~.e﻿xample.test~~~~~~~~~~~~~~~~~~~.e﻿xampl.test~~.e﻿xample.tes~~~~$			p#"
+
+[[realm]]
+o = "My Bravo"

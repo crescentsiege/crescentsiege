@@ -1,0 +1,40 @@
+//! Source string compilation (STR-003).
+
+use cs_formats::strings;
+use cs_pack_core::{AssetId, AssetKind};
+
+use super::Input;
+use crate::{files::Result, validate::strings::warn_templates};
+
+pub(super) fn compiled_id(kind: AssetKind, source: &AssetId) -> Result<Option<AssetId>> {
+    if kind != AssetKind::Strings || !source.as_str().ends_with(".toml") {
+        return Ok(None);
+    }
+    let (language, namespace) = source_parts(source)?;
+    Ok(Some(strings::asset_path(language, namespace)?.parse()?))
+}
+
+pub(super) fn is_source(input: &Input) -> bool {
+    input.kind.asset_kind == AssetKind::Strings && input.source.as_str().ends_with(".toml")
+}
+
+fn source_parts(source: &AssetId) -> Result<(&str, &str)> {
+    source
+        .as_str()
+        .strip_prefix("strings/")
+        .and_then(|path| path.strip_suffix(".toml"))
+        .and_then(|path| path.split_once('/'))
+        .ok_or_else(|| "expected a string source at strings/<lang>/<namespace>.toml".into())
+}
+
+pub(super) fn compile(input: &Input, bytes: &[u8], max_asset_size: u64) -> Result<Vec<u8>> {
+    let (language, namespace) = source_parts(&input.source)?;
+    let table = strings::parse_source(language, namespace, bytes)?;
+    let entries = table
+        .entries
+        .iter()
+        .map(|(id, text)| (id.as_str(), text.as_str()));
+    warn_templates(input.path.display(), entries);
+    let max_bytes = usize::try_from(max_asset_size).unwrap_or(usize::MAX);
+    Ok(strings::write_with_limit(&table, max_bytes)?)
+}

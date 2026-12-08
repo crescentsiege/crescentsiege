@@ -1,0 +1,16 @@
+[form_choice]
+timeout = 300
+
+[preview]
+npcs = [55]
+
+[char_seal]
+result_state = 0
+cost = 0
+min_level = 1
+code_service = ""
+
+[fortune]
+per_day = 1
+timeout = 600
+cast_on_end = true

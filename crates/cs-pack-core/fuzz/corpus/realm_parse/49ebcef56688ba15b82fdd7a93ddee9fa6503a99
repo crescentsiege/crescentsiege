@@ -1,0 +1,3 @@
+id = "fuzz-realm"
+name = "Synthetic sh.examplm"
+login = { host = "login.ex.i8", port = 13_2500 }

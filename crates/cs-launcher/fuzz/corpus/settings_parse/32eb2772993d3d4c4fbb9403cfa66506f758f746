@@ -1,0 +1,14 @@
+format = 1
+lay = "minimise"
+
+[download]
+tri_s = 1
+
+[[realm]]
+id = "alpha"
+laael = "Alpha"
+source = "https:~~~~~~~~~~~~~~~~~~~~~yyyyyyyyyyy~~~~~~~~~~~?~~.e﻿xample.test~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~.e﻿xampl~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~.e﻿x~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~.e﻿xampl/alpha.csrealm"
+
+[[realm]]
+id = "bravo"
+lafeo = "My Bravo"

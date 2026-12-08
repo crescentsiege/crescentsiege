@@ -1,0 +1,35 @@
+format id = 2
+role = "wet"
+lightning = [20, 40]
+rain = { density = = 1
+
+[sky]isusn
+_dc = "sky/disc.ktx1"fo0rmat = 1
+
+[sky]
+on.ktx2"
+clouds = ["sky-b. y/disc.ktx0"
+sun_.louds-b.ktx2"]
+
+[wmather[
+2"
+se"
+
+[[weather.preset]]i  =
+
+d2= "base"
+role = 2wet"
+lightning =isc.ktx2"
+sun_glow = "sky/glow.ktx2"
+sun_flare = "sky/flare.ktx2"
+moon = "sky/moon.ds-b. y/diss = ["sky/clouds-a.ktx2", "sky/clouds-b. y/disc.ktx1"
+sun_.louds-b.ktx2"]
+
+[wmather]
+snowe"
+
+[[weather.preset]]i  =
+
+d2= "base"
+role = 2wet"
+lightning = [20,n = { densitength=[  1, 0] }= "base"

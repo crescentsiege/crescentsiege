@@ -1,0 +1,1089 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use cs_proto::{
+    EntityId, EntityStatus, EntityStatuses, Role, ServerMessage, SkillCode, SkillInterruptedReason,
+    StatusEntry, StatusUpdate,
+    entity_state_bits::{HIDDEN, ROOTED, SILENCED, STUNNED},
+};
+use cs_script::{Value, View};
+use cs_storage::{CharId, StatusInstance};
+use serde::{Deserialize, Serialize};
+
+use crate::data::skills::{
+    CureOverTime, CureSide, EffectStat, SkillEffect, SkillFlag, SkillTables, Status, StatusCancellable,
+    StatusEnd, StatusPersist, StatusRepeat, StatusState,
+};
+use crate::zone::{Zone, ZoneError, npc::Npc, rules::EntityView};
+
+use super::checks::Relation;
+use super::persistence::{Clock, LiveTimers, StatusDuration};
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct Modifier {
+    pub(crate) value: String,
+    pub(crate) add: i32,
+    pub(crate) percent: u16,
+    #[serde(default, rename = "override")]
+    pub(crate) overrides: bool,
+}
+
+impl Modifier {
+    pub(super) fn from_rule(value: &Value) -> Option<Self> {
+        Some(Self {
+            value: value.field("value")?.as_str()?.to_owned(),
+            add: i32::try_from(value.field("add")?.as_int()?).ok()?,
+            percent: u16::try_from(value.field("percent")?.as_int()?).ok()?,
+            overrides: value
+                .field("override")
+                .and_then(|flag| flag.as_bool())
+                .unwrap_or(false),
+        })
+    }
+
+    fn rule_value(&self) -> Value {
+        let fields = [
+            ("value", Value::str(&self.value)),
+            ("add", Value::Int(self.add.into())),
+            ("percent", Value::Int(self.percent.into())),
+        ];
+        Value::record(
+            fields
+                .into_iter()
+                .chain(self.overrides.then_some(("override", Value::Bool(true)))),
+        )
+    }
+
+    fn valid(&self) -> bool {
+        self.value.len() <= 255 && self.percent <= 10_000
+    }
+}
+
+#[derive(Clone, Default)]
+pub(in crate::zone) struct EffectSource {
+    pub(in crate::zone) entity: Option<EntityId>,
+    pub(in crate::zone) character: Option<CharId>,
+    pub(in crate::zone) view: Option<EntityView>,
+}
+
+impl EffectSource {
+    pub(in crate::zone) fn present(&self, zone: &Zone) -> Option<EntityId> {
+        self.character
+            .and_then(|id| zone.characters.get(&id).copied())
+            .or(self.entity)
+            .filter(|&id| zone.entity_ref(id).is_some())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub(super) struct Schedule {
+    interval: f64,
+    count: u16,
+    next: u16,
+    pub(super) change: i32,
+    pub(super) mp: bool,
+    pub(super) cast: u32,
+    #[serde(default)]
+    tail: u64,
+}
+
+impl Schedule {
+    pub(super) fn new(interval: f64, count: u16, change: i32, stat: EffectStat, cast: u32) -> Self {
+        Self {
+            interval,
+            count,
+            next: 1,
+            change,
+            mp: stat == EffectStat::Mp,
+            cast,
+            tail: 0,
+        }
+    }
+
+    fn valid(self) -> bool {
+        (0.05..=600.0).contains(&self.interval)
+            && (1..=10_000).contains(&self.count)
+            && (1..=self.count + 1).contains(&self.next)
+    }
+
+    fn offset(self, index: u16, hz: u16) -> u32 {
+        let ticks = self.interval * f64::from(hz) * f64::from(index);
+        let nearest = ticks.round();
+        if (ticks - nearest).abs() <= ticks * f64::EPSILON * 2.0 {
+            nearest as u32
+        } else {
+            ticks.ceil() as u32
+        }
+    }
+
+    pub(super) fn duration(self) -> f64 {
+        self.interval * f64::from(self.count)
+    }
+}
+
+#[derive(Default, Deserialize, Serialize)]
+pub(super) struct StatusPayload {
+    modifiers: Vec<Modifier>,
+    total: Option<f64>,
+    schedule: Option<Schedule>,
+    source_character: Option<u64>,
+    pub(super) online_remaining_ms: Option<u64>,
+}
+
+pub(super) struct PendingStatus {
+    pub(super) status: u16,
+    pub(super) skill: Option<u32>,
+    pub(super) item: Option<u32>,
+    pub(super) beneficial: bool,
+    pub(super) duration: f64,
+    pub(super) modifiers: Vec<Modifier>,
+    pub(super) source: EffectSource,
+    pub(super) schedule: Option<Schedule>,
+    pub(super) form: Option<u32>,
+    pub(super) relation: Relation,
+}
+
+pub(super) struct LiveStatus {
+    pub(super) id: u32,
+    pub(super) saved: StatusInstance<Option<StatusDuration>>,
+    pub(super) modifiers: Vec<Modifier>,
+    total: Option<f64>,
+    pub(super) schedule: Option<Schedule>,
+    pub(super) source: EffectSource,
+    preserve_payload: bool,
+}
+
+impl StatusPayload {
+    pub(super) fn read(bytes: &[u8]) -> Option<Self> {
+        serde_json::from_slice(bytes).ok()
+    }
+}
+
+impl LiveStatus {
+    pub(super) fn restore(
+        saved: StatusInstance<Option<StatusDuration>>,
+        hz: u16,
+        realtime: bool,
+        payload: Option<StatusPayload>,
+    ) -> Self {
+        let preserve_payload = payload.is_none() && !saved.mods.is_empty();
+        let mut payload = payload.unwrap_or_default();
+        payload.modifiers.truncate(16);
+        payload.modifiers.retain(Modifier::valid);
+        let remaining = saved.time.map(|time| time.ticks as f64 / f64::from(hz));
+        let total = payload
+            .total
+            .filter(|total| total.is_finite() && *total >= 0.0)
+            .or(remaining);
+        let mut schedule = payload
+            .schedule
+            .filter(|schedule| schedule.valid() && remaining.is_some());
+        if realtime && let (Some(schedule), Some(time)) = (&mut schedule, saved.time) {
+            // UTC time advances while logged out. Already elapsed ticks are not replayed.
+            while schedule.next <= schedule.count && schedule_due(*schedule, time.ticks, hz) {
+                schedule.next += 1;
+            }
+        }
+        Self {
+            id: 0,
+            saved,
+            modifiers: payload.modifiers,
+            preserve_payload,
+            total,
+            schedule,
+            source: EffectSource {
+                character: payload.source_character.map(CharId),
+                ..Default::default()
+            },
+        }
+    }
+
+    pub(super) fn encode_payload(&self, online_remaining_ms: Option<u64>) -> Vec<u8> {
+        if self.preserve_payload {
+            return self.saved.mods.clone();
+        }
+        serde_json::to_vec(&StatusPayload {
+            modifiers: self.modifiers.clone(),
+            total: self.total,
+            schedule: self.schedule,
+            source_character: self.source.character.map(|id| id.0),
+            online_remaining_ms,
+        })
+        .unwrap_or_default()
+    }
+
+    fn new(id: u32, incoming: PendingStatus, hz: u16) -> Self {
+        let total = (incoming.duration >= 0.0).then_some(incoming.duration);
+        let time = total.map(|duration| {
+            StatusDuration::from_ticks(incoming.schedule.map_or_else(
+                || super::ticks(duration, hz),
+                |schedule| u64::from(schedule.offset(schedule.count, hz)),
+            ))
+        });
+        let source_name = incoming
+            .source
+            .view
+            .as_ref()
+            .and_then(|view| Some(view.value().field("name")?.as_str()?.to_owned()));
+        Self {
+            id,
+            saved: StatusInstance {
+                status: incoming.status,
+                skill: incoming.skill,
+                item: incoming.item,
+                beneficial: incoming.beneficial,
+                time,
+                mods: Vec::new(),
+                form: incoming.form,
+                source_name,
+                extended: false,
+            },
+            modifiers: incoming.modifiers,
+            preserve_payload: false,
+            total,
+            schedule: incoming.schedule,
+            source: incoming.source,
+        }
+    }
+
+    pub(super) fn due(&self, hz: u16) -> bool {
+        self.schedule
+            .zip(self.saved.time)
+            .is_some_and(|(schedule, time)| {
+                schedule.next <= schedule.count && schedule_due(schedule, time.ticks, hz)
+            })
+    }
+
+    fn remaining(&self, hz: u16) -> Option<f32> {
+        self.saved
+            .time
+            .map(|time| super::seconds(time.ticks, hz).min(604_800.0))
+    }
+
+    fn wire(&self, row: Status<'_>, hz: u16) -> StatusEntry {
+        StatusEntry {
+            instance: self.id,
+            status: self.saved.status,
+            skill: self.saved.skill,
+            item: self.saved.item,
+            beneficial: self.saved.beneficial,
+            remaining: self.remaining(hz),
+            total: self.total.map(|v| v as f32),
+            cancellable: cancellable(row, self.saved.beneficial),
+            form: self.saved.form,
+            extended: self.saved.extended,
+        }
+    }
+}
+
+fn schedule_due(schedule: Schedule, remaining: u64, hz: u16) -> bool {
+    remaining
+        <= schedule.tail.saturating_add(u64::from(
+            schedule
+                .offset(schedule.count, hz)
+                .saturating_sub(schedule.offset(schedule.next, hz)),
+        ))
+}
+
+fn cancellable(row: Status<'_>, beneficial: bool) -> bool {
+    match row.cancellable {
+        StatusCancellable::Never => false,
+        StatusCancellable::Beneficial => beneficial,
+        StatusCancellable::Always => true,
+    }
+}
+
+fn strength(modifiers: &[Modifier]) -> u64 {
+    modifiers
+        .iter()
+        .map(|m| u64::from(m.add.unsigned_abs()) + u64::from(m.percent.abs_diff(100)))
+        .sum()
+}
+
+fn mods_value(modifiers: &[Modifier]) -> Value {
+    Value::List(modifiers.iter().map(Modifier::rule_value).collect())
+}
+
+#[derive(Default)]
+pub(crate) struct StatusEffects {
+    pub(crate) modifiers: Vec<Modifier>,
+    pub(crate) statuses: Vec<Value>,
+    pub(crate) states: Vec<StatusState>,
+}
+
+impl StatusEffects {
+    pub(crate) fn state_value(&self) -> Value {
+        Value::Flags(
+            self.states
+                .iter()
+                .map(|state| state.symbol().to_owned())
+                .collect(),
+        )
+    }
+
+    pub(crate) fn factor(&self, key: &str) -> f64 {
+        if matches!(key, "move_speed" | "attack_speed" | "cast_speed")
+            && let Some(factor) = self.override_factor(key)
+        {
+            return factor;
+        }
+        self.modifiers
+            .iter()
+            .filter(|modifier| modifier.value == key)
+            .map(|modifier| f64::from(modifier.percent) / 100.0)
+            .product()
+    }
+
+    pub(super) fn override_factor(&self, key: &str) -> Option<f64> {
+        // Modifiers are collected in instance order, oldest first.
+        self.modifiers
+            .iter()
+            .rfind(|modifier| modifier.value == key && modifier.overrides)
+            .map(|modifier| f64::from(modifier.percent) / 100.0)
+    }
+
+    pub(crate) fn value(&self, key: &str, base: f64) -> f64 {
+        let add: f64 = self
+            .modifiers
+            .iter()
+            .filter(|modifier| modifier.value == key)
+            .map(|modifier| f64::from(modifier.add))
+            .sum();
+        base * self.factor(key) + add
+    }
+
+    pub(crate) fn base_inputs(&self, base: &BTreeMap<String, Value>) -> BTreeMap<String, Value> {
+        let mut inputs = base.clone();
+        for modifier in &self.modifiers {
+            if let Some(key) = modifier.value.strip_prefix("base.") {
+                let input = inputs.entry(key.to_owned()).or_insert(Value::Int(0));
+                let value = input.as_int().unwrap_or_default() * i64::from(modifier.percent) / 100
+                    + i64::from(modifier.add);
+                *input = Value::Int(value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)));
+            }
+        }
+        inputs
+    }
+
+    pub(in crate::zone) fn bits(&self) -> u32 {
+        self.states.iter().fold(0, |bits, state| {
+            bits | match state {
+                StatusState::Stunned => STUNNED,
+                StatusState::Rooted => ROOTED,
+                StatusState::Silenced => SILENCED,
+                StatusState::Stealth => HIDDEN,
+                _ => 0,
+            }
+        })
+    }
+}
+
+impl LiveTimers {
+    pub(in crate::zone) fn detection(
+        &self,
+        tables: &crate::data::skills::SkillTables,
+        requires_npc_effect: bool,
+    ) -> Option<f64> {
+        self.statuses
+            .iter()
+            .filter_map(|status| {
+                let row = tables.status(status.saved.status)?;
+                ((!requires_npc_effect || row.npc_effect) && row.states.contains(StatusState::Detect))
+                    .then_some(f64::from(row.detect_range))
+            })
+            .max_by(f64::total_cmp)
+    }
+
+    pub(in crate::zone) fn effects(
+        &self,
+        tables: &SkillTables,
+        hz: u16,
+        requires_npc_effect: bool,
+    ) -> StatusEffects {
+        let mut effects = StatusEffects::default();
+        for status in &self.statuses {
+            let Some(row) = tables
+                .status(status.saved.status)
+                .filter(|row| !requires_npc_effect || row.npc_effect)
+            else {
+                continue;
+            };
+            for state in row.states.iter() {
+                if !effects.states.contains(&state) {
+                    effects.states.push(state);
+                }
+            }
+            effects.modifiers.extend(status.modifiers.iter().cloned());
+            effects.statuses.push(Value::record([
+                ("status", Value::str(row.key)),
+                (
+                    "skill",
+                    status
+                        .saved
+                        .skill
+                        .map_or(Value::Nil, |skill| Value::Int(skill.into())),
+                ),
+                ("mods", mods_value(&status.modifiers)),
+                ("beneficial", Value::Bool(status.saved.beneficial)),
+                (
+                    "remaining",
+                    status
+                        .remaining(hz)
+                        .map_or(Value::Nil, |remaining| Value::Real(remaining.into())),
+                ),
+            ]));
+        }
+        effects
+    }
+
+    pub(in crate::zone) fn form(&self) -> Option<u32> {
+        self.statuses.iter().rev().find_map(|status| status.saved.form)
+    }
+
+    fn layers(&self, tables: &SkillTables) -> BTreeSet<u8> {
+        self.statuses
+            .iter()
+            .filter(|status| !status.saved.beneficial)
+            .filter_map(|status| tables.status(status.saved.status).map(|row| row.layer))
+            .filter(|&layer| layer != 0)
+            .collect()
+    }
+
+    pub(in crate::zone) fn full_statuses(&self, tables: &SkillTables, hz: u16) -> StatusUpdate {
+        StatusUpdate {
+            full: true,
+            set: self
+                .statuses
+                .iter()
+                .filter_map(|status| Some(status.wire(tables.status(status.saved.status)?, hz)))
+                .collect(),
+            removed: Vec::new(),
+        }
+    }
+}
+
+impl Zone {
+    pub(in crate::zone) fn gm_apply_status(
+        &mut self,
+        target: EntityId,
+        status: u16,
+        duration: f64,
+        caller: CharId,
+    ) -> Result<(), ZoneError> {
+        let entity = self.resident_in_zone(caller).map(|player| player.spawn.id);
+        let relation = entity.map_or(Relation::Friend, |source| self.relation(source, target));
+        let source = EffectSource {
+            entity,
+            character: Some(caller),
+            view: entity.and_then(|id| self.entity_view(id).ok().flatten()),
+        };
+        let incoming = PendingStatus {
+            status,
+            skill: None,
+            item: None,
+            beneficial: relation != Relation::Enemy,
+            duration,
+            modifiers: Vec::new(),
+            source,
+            schedule: None,
+            form: None,
+            relation,
+        };
+        self.apply_status(target, incoming, false)
+            .then_some(())
+            .ok_or(ZoneError::GmArgument("status was refused"))
+    }
+
+    pub(in crate::zone) fn gm_end_statuses(&mut self, target: EntityId, status: Option<u16>) {
+        self.end_statuses_matching(target, |row| status.is_none_or(|id| row.id == u32::from(id)));
+    }
+
+    fn status_timers(&self, id: EntityId) -> Option<&LiveTimers> {
+        self.residents
+            .get(&id)
+            .map(|player| &player.skill_timers)
+            .or_else(|| self.npcs.entities.get(&id).map(|npc| &npc.skill_timers))
+    }
+
+    pub(super) fn status_timers_mut(&mut self, id: EntityId) -> Option<&mut LiveTimers> {
+        if let Some(player) = self.residents.get_mut(&id) {
+            Some(&mut player.skill_timers)
+        } else {
+            self.npcs.entities.get_mut(&id).map(|npc| &mut npc.skill_timers)
+        }
+    }
+
+    pub(in crate::zone) fn skill_active(&self, id: EntityId, state: StatusState) -> bool {
+        self.residents
+            .get(&id)
+            .is_some_and(|player| state == StatusState::Stunned && player.locks.stunned)
+            || self.status_timers(id).is_some_and(|timers| {
+                timers.has_state(
+                    &self.simulation.data.skills,
+                    state,
+                    self.npcs.entities.get(&id).is_some_and(Npc::requires_npc_effect),
+                )
+            })
+    }
+
+    pub(super) fn apply_status(&mut self, target: EntityId, incoming: PendingStatus, area: bool) -> bool {
+        let tables = &self.simulation.data.skills;
+        let Some(row) = tables.status(incoming.status) else {
+            return false;
+        };
+        let Some(timers) = self.status_timers(target) else {
+            return false;
+        };
+        if row.states.contains(StatusState::Stealth) && self.skill_active(target, StatusState::BlocksStealth)
+        {
+            return false;
+        }
+        let slot = row.slot.unwrap_or(incoming.status);
+        let held: Vec<_> = timers
+            .statuses
+            .iter()
+            .filter(|status| {
+                tables
+                    .status(status.saved.status)
+                    .is_some_and(|other| other.slot.unwrap_or(status.saved.status) == slot)
+            })
+            .collect();
+        let default = if incoming.relation == Relation::Enemy {
+            row.repeat
+        } else {
+            row.repeat_friendly.unwrap_or(row.repeat)
+        };
+        let policy = self
+            .status_policy(target, &incoming, slot, area, &held)
+            .unwrap_or(default);
+        let remove = match policy {
+            _ if held.is_empty() => Vec::new(),
+            StatusRepeat::Refuse => return false,
+            StatusRepeat::RefuseSameKind
+                if held
+                    .iter()
+                    .any(|status| status.saved.beneficial == incoming.beneficial) =>
+            {
+                return false;
+            }
+            StatusRepeat::KeepStronger
+                if held
+                    .iter()
+                    .any(|status| strength(&status.modifiers) >= strength(&incoming.modifiers)) =>
+            {
+                return false;
+            }
+            StatusRepeat::Separate => held
+                .iter()
+                .take(
+                    held.len()
+                        .saturating_add(1)
+                        .saturating_sub(usize::from(row.max_instances)),
+                )
+                .map(|status| status.id)
+                .collect(),
+            _ => held.iter().map(|status| status.id).collect(),
+        };
+        let retained = |status: &&LiveStatus| !remove.contains(&status.id);
+        let settings = &self.simulation.skills;
+        if timers.statuses.iter().filter(retained).count() >= settings.statuses_max
+            || (incoming.schedule.is_some()
+                && timers
+                    .statuses
+                    .iter()
+                    .filter(retained)
+                    .filter(|status| status.schedule.is_some())
+                    .count()
+                    >= settings.over_time_max)
+        {
+            return false;
+        }
+        let Some(id) = self.population.allocate_status() else {
+            return false;
+        };
+        let now = self.tick;
+        if let Some(timers) = self.status_timers_mut(target) {
+            timers.advance(now);
+        }
+        let status = LiveStatus::new(id, incoming, self.hz);
+        let instant = status.saved.time.is_some_and(|time| time.ticks == 0);
+        self.change_statuses(target, &remove, Some(status));
+        if instant {
+            self.change_statuses(target, &[id], None);
+        }
+        true
+    }
+
+    fn status_policy(
+        &self,
+        target: EntityId,
+        incoming: &PendingStatus,
+        slot: u16,
+        area: bool,
+        held: &[&LiveStatus],
+    ) -> Option<StatusRepeat> {
+        if !self.rules.is_scripted("status_repeat") {
+            return None;
+        }
+        let instance = |status, beneficial, duration, modifiers: &[Modifier], relation| {
+            let fields = [
+                ("status", Value::Int(i64::from(status))),
+                ("slot", Value::Int(slot.into())),
+                ("beneficial", Value::Bool(beneficial)),
+                ("duration", Value::Real(f64::min(duration, 604_800.0))),
+                ("mods", mods_value(modifiers)),
+            ];
+            Value::View(View::new(fields.into_iter().chain(relation)))
+        };
+        let held = Value::List(
+            held.iter()
+                .map(|status| {
+                    instance(
+                        status.saved.status,
+                        status.saved.beneficial,
+                        status.total.unwrap_or(-1.0),
+                        &status.modifiers,
+                        None,
+                    )
+                })
+                .collect(),
+        );
+        let relation = match incoming.relation {
+            Relation::Same => "self",
+            Relation::Friend => "friend",
+            Relation::Enemy => "enemy",
+        };
+        let new = instance(
+            incoming.status,
+            incoming.beneficial,
+            incoming.duration,
+            &incoming.modifiers,
+            Some(("relation", Value::enum_name(relation))),
+        );
+        let value = self.rules.call_override(
+            "status_repeat",
+            &[
+                self.entity_view(target).ok()??.value(),
+                held,
+                new,
+                Value::Bool(area),
+            ],
+        )?;
+        let policy = value.field("policy").unwrap_or(value);
+        StatusRepeat::from_name(policy.as_str()?)
+    }
+
+    pub(in crate::zone) fn cancel_companion_status(&mut self, target: EntityId, kind: u32) -> bool {
+        let Ok(kind) = u16::try_from(kind) else {
+            return false;
+        };
+        let instance = self.status_timers(target).and_then(|timers| {
+            timers
+                .statuses
+                .iter()
+                .rev()
+                .find(|status| {
+                    status.saved.status == kind
+                        && self
+                            .simulation
+                            .data
+                            .skills
+                            .status(kind)
+                            .is_some_and(|row| cancellable(row, status.saved.beneficial))
+                })
+                .map(|status| status.id)
+        });
+        if let Some(id) = instance {
+            self.cancel_status(target, id);
+        }
+        instance.is_some()
+    }
+
+    pub(super) fn cancel_status(&mut self, target: EntityId, id: u32) {
+        if self.status_timers(target).is_some_and(|timers| {
+            timers.statuses.iter().any(|status| {
+                status.id == id
+                    && self
+                        .simulation
+                        .data
+                        .skills
+                        .status(status.saved.status)
+                        .is_some_and(|row| cancellable(row, status.saved.beneficial))
+            })
+        }) {
+            self.change_statuses(target, &[id], None);
+        }
+    }
+
+    pub(in crate::zone) fn end_statuses(&mut self, entity: EntityId, event: StatusEnd) {
+        self.end_statuses_matching(entity, |row| row.ends_on.contains(event));
+    }
+
+    pub(in crate::zone) fn end_logout_statuses(&mut self, entity: EntityId) {
+        self.end_statuses_matching(entity, |row| row.persist == StatusPersist::None);
+    }
+
+    fn end_statuses_matching(&mut self, entity: EntityId, matches: impl Fn(Status<'_>) -> bool) {
+        let Some(timers) = self.status_timers(entity) else {
+            return;
+        };
+        let ids: Vec<_> = timers
+            .statuses
+            .iter()
+            .filter(|status| {
+                self.simulation
+                    .data
+                    .skills
+                    .status(status.saved.status)
+                    .is_some_and(&matches)
+            })
+            .map(|status| status.id)
+            .collect();
+        self.change_statuses(entity, &ids, None);
+    }
+
+    pub(super) fn cure_statuses(&mut self, entity: EntityId, effect: &SkillEffect<'_>) {
+        let limit = if effect.cure_max == 0 {
+            usize::MAX
+        } else {
+            usize::from(effect.cure_max)
+        };
+        let ids: Vec<_> = self
+            .status_timers(entity)
+            .into_iter()
+            .flat_map(|timers| &timers.statuses)
+            .filter(|status| {
+                (match effect.cure_side {
+                    CureSide::Any => true,
+                    CureSide::Harmful => !status.saved.beneficial,
+                    CureSide::Beneficial => status.saved.beneficial,
+                }) && (match effect.cure_over_time {
+                    CureOverTime::Any => true,
+                    CureOverTime::Only => status.schedule.is_some(),
+                    CureOverTime::None => status.schedule.is_none(),
+                }) && (effect.cure_statuses.is_empty()
+                    || effect.cure_statuses.iter().any(|id| id == status.saved.status))
+            })
+            .take(limit)
+            .map(|status| status.id)
+            .collect();
+        self.change_statuses(entity, &ids, None);
+    }
+
+    pub(super) fn clear_statuses(&mut self, entity: EntityId) {
+        self.end_statuses_matching(entity, |_| true);
+    }
+
+    pub(super) fn check_extension(&self, entity: EntityId, instance: Option<u32>) -> Result<(), SkillCode> {
+        let status = self
+            .status_timers(entity)
+            .and_then(|timers| timers.statuses.iter().find(|status| Some(status.id) == instance))
+            .ok_or(SkillCode::NoTarget)?;
+        if status.total.is_none()
+            || !status
+                .saved
+                .skill
+                .and_then(|skill| self.skill_row(skill))
+                .is_some_and(|skill| skill.flags.contains(SkillFlag::Extendable))
+        {
+            return Err(SkillCode::BadTarget);
+        }
+        if status.saved.extended {
+            return Err(SkillCode::Already);
+        }
+        Ok(())
+    }
+
+    pub(super) fn extend_status(&mut self, entity: EntityId, instance: u32, effect: &SkillEffect<'_>) {
+        let tables = &self.simulation.data.skills;
+        let Some(player) = self.residents.get_mut(&entity) else {
+            return;
+        };
+        let Some(status) = player.skill_timers.statuses.iter_mut().find(|s| s.id == instance) else {
+            return;
+        };
+        let (Some(total), Some(time), Some(row)) = (
+            status.total,
+            &mut status.saved.time,
+            tables.status(status.saved.status),
+        ) else {
+            return;
+        };
+        let added = total * f64::from(effect.percent) / 100.0 + f64::from(effect.duration.max(0.0));
+        let ticks = super::ticks(added, self.hz);
+        time.ticks = time.ticks.saturating_add(ticks);
+        if let Some(schedule) = &mut status.schedule {
+            schedule.tail = schedule.tail.saturating_add(ticks);
+        }
+        status.total = Some((total + added).min(f64::from(f32::MAX)));
+        status.saved.extended = true;
+        let entry = status.wire(row, self.hz);
+        player.output.send(
+            Role::World,
+            ServerMessage::StatusUpdate(StatusUpdate {
+                full: false,
+                set: vec![entry],
+                removed: Vec::new(),
+            }),
+        );
+        player.refresh_status_effects(tables, self.hz);
+        player
+            .rule_stats
+            .statuses
+            .clone_from(&player.status_effects.statuses);
+        player.publish_skill_timers(
+            tables,
+            Clock::sample(self.tick, self.hz),
+            self.simulation.skill_cooldowns_persist,
+        );
+    }
+
+    pub(in crate::zone) fn status_layers(&self, entity: EntityId) -> BTreeSet<u8> {
+        self.status_timers(entity).map_or_else(BTreeSet::new, |timers| {
+            timers.layers(&self.simulation.data.skills)
+        })
+    }
+
+    fn party_status(&self, entity: EntityId, layer: u8, on: bool) {
+        if let Some(player) = self.residents.get(&entity)
+            && let Some(parties) = self.simulation.parties(self.world)
+        {
+            parties.status(player.character.id, layer, on);
+        }
+    }
+
+    fn change_statuses(&mut self, entity: EntityId, removed: &[u32], incoming: Option<LiveStatus>) {
+        if removed.is_empty() && incoming.is_none() {
+            return;
+        }
+        let before = self.entity_statuses(entity);
+        let old_form = self.status_timers(entity).and_then(LiveTimers::form);
+        let layers = self.status_layers(entity);
+        let was_hidden = self.skill_active(entity, StatusState::Stealth);
+        let detection = self.detect_range(entity);
+        let was_stunned = self.skill_active(entity, StatusState::Stunned);
+        let was_silenced = self.skill_active(entity, StatusState::Silenced);
+        let was_locked = self.movement_locked(entity);
+        let hz = self.hz;
+        let Some(timers) = self.status_timers_mut(entity) else {
+            return;
+        };
+        timers.statuses.retain(|status| !removed.contains(&status.id));
+        let added = incoming.as_ref().map(|status| status.id);
+        timers.statuses.extend(incoming);
+        let tables = &self.simulation.data.skills;
+        let set = added
+            .and_then(|id| {
+                let status = self
+                    .status_timers(entity)?
+                    .statuses
+                    .iter()
+                    .find(|status| status.id == id)?;
+                Some(status.wire(tables.status(status.saved.status)?, hz))
+            })
+            .into_iter()
+            .collect();
+        if let Some(player) = self.residents.get_mut(&entity) {
+            player.output.send(
+                Role::World,
+                ServerMessage::StatusUpdate(StatusUpdate {
+                    full: false,
+                    set,
+                    removed: removed.to_vec(),
+                }),
+            );
+            let previous = player.current_stats();
+            let old_state = player.spawn.state;
+            player.refresh_status_effects(tables, hz);
+            let speed =
+                player.base_speed * player.gm_speed * player.status_effects.factor("move_speed") as f32;
+            player
+                .movement
+                .set_factor(self.tick, self.tick_at, speed, &self.simulation.movement);
+            player.rederive(&self.simulation.stats, &self.rules);
+            player.update_saved_skill_timers(
+                tables,
+                Clock::sample(self.tick, hz),
+                self.simulation.skill_cooldowns_persist,
+            );
+            player.publish_snapshot();
+            if previous != player.current_stats() {
+                player.send_stats();
+            }
+            let position = player.spawn.position;
+            let state_changed = old_state != player.spawn.state
+                || previous.hp != player.stats.hp
+                || previous.hp_max != player.stats.hp_max;
+            if state_changed {
+                self.publish_state_at(entity, position);
+            }
+        } else {
+            self.refresh_npc_statuses(entity);
+        }
+        if was_hidden != self.skill_active(entity, StatusState::Stealth)
+            || detection != self.detect_range(entity)
+        {
+            self.refresh_stealth_interest(entity);
+        }
+        if old_form != self.status_timers(entity).and_then(LiveTimers::form) {
+            self.publish_form_looks(entity);
+        }
+        let after_layers = self.status_layers(entity);
+        for &layer in layers.symmetric_difference(&after_layers) {
+            self.party_status(entity, layer, after_layers.contains(&layer));
+        }
+        self.note_movement_lock(entity, was_locked);
+        if !was_stunned && self.skill_active(entity, StatusState::Stunned) {
+            if let Some(player) = self.residents.get_mut(&entity) {
+                player.targeting.stop();
+                player.pending_move = None;
+                player.movement.place(self.tick, self.tick_at);
+            }
+            self.interrupt_main(entity, SkillInterruptedReason::Stunned);
+        } else if !was_silenced && self.skill_active(entity, StatusState::Silenced) {
+            self.interrupt_main(entity, SkillInterruptedReason::Silenced);
+        }
+        let after = self.entity_statuses(entity);
+        if before != after {
+            self.send_entity_update(
+                entity,
+                &self.neighbours(entity),
+                &ServerMessage::EntityStatuses(after),
+            );
+        }
+    }
+
+    pub(in crate::zone) fn entity_statuses(&self, id: EntityId) -> EntityStatuses {
+        let statuses = self
+            .status_timers(id)
+            .into_iter()
+            .flat_map(|timers| &timers.statuses)
+            .filter_map(|status| {
+                self.simulation
+                    .data
+                    .skills
+                    .status(status.saved.status)
+                    .filter(|row| row.visible)?;
+                Some(EntityStatus {
+                    status: status.saved.status,
+                    skill: status.saved.skill,
+                })
+            })
+            .collect();
+        EntityStatuses { id, statuses }
+    }
+
+    pub(in crate::zone) fn spawn_statuses(
+        &self,
+        entity: EntityId,
+        send: impl FnOnce(ServerMessage) -> bool,
+    ) -> bool {
+        let statuses = self.entity_statuses(entity);
+        statuses.statuses.is_empty() || send(ServerMessage::EntityStatuses(statuses))
+    }
+
+    pub(in crate::zone) async fn tick_statuses(&mut self) {
+        let clock = Clock::sample(self.tick, self.hz);
+        let mut active = Vec::new();
+        for (&id, player) in self.residents.iter_mut().filter(|(_, player)| !player.frozen) {
+            if player.skill_timers.advance(self.tick) {
+                player.rule_stats.statuses = player
+                    .skill_timers
+                    .effects(&self.simulation.data.skills, self.hz, false)
+                    .statuses;
+                player
+                    .status_effects
+                    .statuses
+                    .clone_from(&player.rule_stats.statuses);
+                player.publish_skill_timers(
+                    &self.simulation.data.skills,
+                    clock,
+                    self.simulation.skill_cooldowns_persist,
+                );
+                if !player.skill_timers.statuses.is_empty() {
+                    active.push(id);
+                }
+            }
+        }
+        self.npcs.status_owners.retain(|id| {
+            let Some(npc) = self.npcs.entities.get_mut(id) else {
+                return false;
+            };
+            if npc.skill_timers.advance(self.tick) {
+                active.push(*id);
+            }
+            true
+        });
+        for entity in active {
+            let Some(timers) = self.status_timers(entity) else {
+                continue;
+            };
+            let ids: Vec<_> = timers
+                .statuses
+                .iter()
+                .filter(|status| status.due(self.hz) || status.saved.time.is_some_and(|time| time.ticks == 0))
+                .map(|status| status.id)
+                .collect();
+            for id in ids {
+                self.tick_status(entity, id).await;
+            }
+        }
+    }
+
+    async fn tick_status(&mut self, entity: EntityId, id: u32) {
+        loop {
+            let hz = self.hz;
+            let Some(status) = self
+                .status_timers_mut(entity)
+                .and_then(|timers| timers.statuses.iter_mut().find(|status| status.id == id))
+            else {
+                return;
+            };
+            if status.due(hz)
+                && let Some(schedule) = &mut status.schedule
+            {
+                schedule.next += 1;
+                let (schedule, source, skill, row) = (
+                    *schedule,
+                    status.source.clone(),
+                    status.saved.skill,
+                    status.saved.status,
+                );
+                let change_vitals = !self
+                    .npcs
+                    .entities
+                    .get(&entity)
+                    .is_some_and(Npc::requires_npc_effect)
+                    || self
+                        .simulation
+                        .data
+                        .skills
+                        .status(row)
+                        .is_some_and(|row| row.npc_effect);
+                if let Some(player) = self.residents.get_mut(&entity) {
+                    player.publish_skill_timers(
+                        &self.simulation.data.skills,
+                        Clock::sample(self.tick, self.hz),
+                        self.simulation.skill_cooldowns_persist,
+                    );
+                }
+                if change_vitals {
+                    self.periodic_effect(entity, schedule, &source, skill, row).await;
+                }
+            } else {
+                if status.saved.time.is_some_and(|time| time.ticks == 0) {
+                    self.change_statuses(entity, &[id], None);
+                }
+                return;
+            }
+        }
+    }
+}
+
+impl super::super::Resident {
+    pub(in crate::zone) fn refresh_status_effects(&mut self, tables: &SkillTables, hz: u16) {
+        self.status_effects = self.skill_timers.effects(tables, hz, false);
+        self.spawn.form = self.skill_timers.form();
+        self.spawn.state =
+            (self.spawn.state & !(STUNNED | ROOTED | SILENCED | HIDDEN)) | self.status_effects.bits();
+    }
+}

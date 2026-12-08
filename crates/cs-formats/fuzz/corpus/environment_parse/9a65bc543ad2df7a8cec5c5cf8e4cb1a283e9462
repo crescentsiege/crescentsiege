@@ -1,0 +1,17 @@
+format = 1
+
+[sky]
+sun_disc = "sky/disc.ktx2"
+sun_glow = "format 
+duration = 1
+
+[weather]
+snow_texture = "sky/snow.ktx2"
+petal_textures = ["sky/petal.1
+role = "base"
+
+[[weather.preset]]
+id = 2
+role = "wet"
+lightn
+sun_diing = sc [2=0

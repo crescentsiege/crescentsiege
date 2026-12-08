@@ -1,0 +1,18 @@
+format = 1
+language = ""
+bandwidth_kib = 0
+connections = 8
+on_play = "minimise"
+
+[download]
+tries = 5
+retry_s = 1
+
+[[realm]]
+id = "alpha"
+label = "Alpha"
+source = "https://operator.example.test/alpha.csrealm"
+
+[[realm]]
+id = "bravo"
+label = "My Bravo"

@@ -1,0 +1,39 @@
+default_nation = 1
+connect_timeout = 20
+login.random_nation_layout = true
+login.account_max_bytes = 21
+login.password_max_bytes = 120
+login.options_confirm = true
+login.homepage_exits = false
+login.timeout = 500
+login.keep_credentials = false
+login.retry_delay = 4
+login.hide_window_on_ban = true
+world_list.separator = "/"
+world_list.max_groups = 10
+world_list.offset_x = 25
+world_list.colour = 0xff000000
+world_list.selected_colour = 0xff112233
+introduction.offset = [4, 5]
+introduction.default = "front.introduction.default"
+notice.separator = "!"
+world_entry.origin = [10, 15]
+world_entry.group_step = 35
+world_entry.entry_step = 30
+world_entry.gauge = { low = 2, medium = 3, high = 5, full = 10 }
+nation_select = "never"
+select.level = "front.select.level"
+select.delete = "disabled"
+select.handover = "both"
+create.slide = { speed = 1500, min_step = 1, lead = "class_group" }
+create.help_colour = 0xff113355
+create.checks = ["name_empty", "name_length"]
+loading.version_position = [15, 25]
+loading.version = "front.loading.version"
+loading.version_source = "fixed"
+loading.version_value = "demo"
+
+music = []
+
+[splash]
+sound = []

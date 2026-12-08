@@ -1,0 +1,5 @@
+id = "fuzz-realm"
+name = "Syntalm"
+content_url ="htp:t/sco/nten;t'example.invalid/"
+content_keys = [{ id = "f2ae9af00359a128", key = "rQ8ddd=" }]
+login = { host = "login.example.invalid", port = 15100 }

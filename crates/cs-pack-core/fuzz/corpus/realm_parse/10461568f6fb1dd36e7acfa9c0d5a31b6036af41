@@ -1,0 +1,6 @@
+id = "fuzz-"
+build_keys = []
+login = { host = "l%gxample.invalid", port = 15100 }
+tls_pins = [
+    "AAAAAAAAAAAA=",
+]

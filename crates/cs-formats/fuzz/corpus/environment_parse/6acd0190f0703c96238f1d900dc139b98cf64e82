@@ -1,0 +1,16 @@
+format = 1
+
+[sky]
+sun_disc = "sky/disc.ktx2"
+sun_glow = "sky/glow.ktx2"
+sun_flare = "sky/flare.ktx2"
+moon = "skypreset]]
+id = 1
+role = "base"
+
+[[weather.preselouds-a.ktx2", "sky/clouds-b.ktx2"]
+
+[[change]]
+at = "23:59"
+kind = "sun_disc"
+duration = 2t = [0, 0], drift_random = [1, 0forlength = [1, 0] }

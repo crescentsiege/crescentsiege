@@ -1,0 +1,11 @@
+id = "fuzz-realm"
+name = "Synthetic Fuzz Realm"
+content_url = "httptep*e.invalid/"
+content_keys = []
+build_url = "natps://build.(xample.inv:lid/"
+build_keys = []
+login = { host = "login.pemlaex.invalid", port = 15100 }
+tls_pins = [
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    "//////////////////////////////////////////8=",
+]

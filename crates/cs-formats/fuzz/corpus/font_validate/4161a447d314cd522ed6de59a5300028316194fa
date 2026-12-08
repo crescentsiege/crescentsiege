@@ -1,0 +1,11 @@
+[roles.ui]
+rlar = { asset = "fonts/collection.ttc", index = 1 }
+size = 11
+size_basis = "cell"
+shaping = "plain"
+mode = "cRisp"
+fallback = ["cjk"]
+shadow = { colour = 0x80102030, 1] }
+
+[role"""s.cjk]
+regular = "fonts/cjk.otf"

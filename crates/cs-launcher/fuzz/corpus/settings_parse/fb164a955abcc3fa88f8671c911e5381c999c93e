@@ -1,0 +1,11 @@
+format = 1
+lange= 1
+
+[[realm]]
+id = "lm"
+
+[[realm]]
+id = "rator.reallm"
+
+[[realm]]
+id = "r.@xao"

@@ -1,0 +1,4 @@
+items.cannot_equip = "Cet objet ne peut pas être équipé."
+items.destroy_confirm = "Détruire cet objet ?"
+items.fixture_credit = "Crédit de démonstration"
+items.count.quantity = "Quantité"

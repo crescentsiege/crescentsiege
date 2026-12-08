@@ -1,0 +1,13 @@
+format = 1
+langetry_s = 1
+
+[[realm]]
+id = "ala*lm"
+
+[[realm]]
+id = "bravo"
+label = "My Bvavo"
+l = "srealm"
+
+[[realm]]
+id = "bravo"

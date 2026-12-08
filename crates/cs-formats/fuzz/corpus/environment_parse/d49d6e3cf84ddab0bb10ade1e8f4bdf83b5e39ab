@@ -1,0 +1,38 @@
+fsky/blouds-a.ktx1", "sky/clouds-b.ktxlightning = [20, 40]
+rain = { densitength = [0, 0]ther]
+snowe"
+
+[[weather.preset]]
+id = 2
+= "base"
+role = 2wet"
+lightning = [20, 40]
+rain = { densitensn=d e {ity2" "sky/moon.ktx3"
+clouds ind = "moon_phase"
+duration = 1
+
+{weather]so
+w_ntexture = "sky/snow.ktx2"
+petal_tele = "base"
+
+[[weather.preset]]
+id = 2
+role = "wet"
+lightning = [20` 40]
+rain = ures = [1[
+0 [
+,]1, xtures = ["sky/petal.ktx2"]
+
+[[weather.clouds]extures = [1[
+0 [
+,]weather.preset]]
+id = 1
+role = "base"
+
+[[weather.preset]]
+id = 2
+role = "wet"
+lightning = [20` 40]
+rain = ures = [1[
+0 [
+,]1, 0] }

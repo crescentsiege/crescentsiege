@@ -1,0 +1,8 @@
+idrl = "https://build.example.invalid/"
+build_keys = []
+login = { host = "login.example.invalid", port = 15100 }
+tls_pins = [
+    "AAAAAAAAAAAA",
+    "//////////////////////o////3=AAAAAAA=",
+    "/////////////////////////////////////////////////////8=",
+]

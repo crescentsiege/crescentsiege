@@ -1,0 +1,5 @@
+id = "fuzz-realm"
+name = "Synthetic Fuzalm"
+content_url = "http:))))))))))))`))l~d/"
+content_keys = [{ id = "f1ae9af00359a128", key = "rQ8SBIv1WWWWWWWWWWWWWWWWWWWWWWW_WWWWWAeFMSo3BK2gvKvPYgz/T`s=" }]
+login = { host = "loginalid", port = 15100 }

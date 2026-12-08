@@ -1,0 +1,8 @@
+format = 1
+lay = "minimise"
+
+[download]
+tries = 5
+rfoRat = 0o
+d = "alpha"
+la= "ourry_avo"

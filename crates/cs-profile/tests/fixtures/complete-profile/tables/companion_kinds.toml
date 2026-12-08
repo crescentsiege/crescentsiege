@@ -1,0 +1,14 @@
+[[row]]
+id = 1
+key = "watcher"
+role = "guard"
+template = 7
+stances = ["watch", "rest"]
+stance = "watch"
+
+[[row]]
+id = 2
+key = "helper"
+role = "familiar"
+template = 7
+item = 9

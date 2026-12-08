@@ -1,0 +1,4 @@
+2[[binding]]
+kind = ["npc"]
+action = "idle"
+clips = [0, "rest"]

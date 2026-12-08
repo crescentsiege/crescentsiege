@@ -1,0 +1,963 @@
+use super::*;
+
+const SKILL_ICON: &str = "icons/skill-fixture.ktx2";
+const MOUSE_A: &str = "icons/mouse-a.ktx2";
+const MOUSE_B: &str = "icons/mouse-b.ktx2";
+const SOURCE_WINDOW: &str = "skills";
+const BAR: &str = "hotkeys";
+const TREE: u32 = 1;
+const SKILL: u32 = 30;
+const SECOND: u32 = 31;
+const FIXED: u32 = 32;
+const CLASS_ONLY: u32 = 33;
+const POINTS: u32 = 34;
+const FAMILIAR: u32 = 35;
+const NO_QUEUE: u32 = 36;
+const REPLACEMENT: u32 = 37;
+const COOLDOWN: u32 = 38;
+const TEXT: &str = "kind='text'\nfont={role='default',size=12}";
+
+fn hotbar_source() -> cs_profile::MemorySource {
+    use cs_profile::ProfileSource;
+
+    let mut source = fixture::source(false, false).unwrap();
+    let mut registry = String::from_utf8(source.read(layout::registry::ASSET_ID, 32768).unwrap()).unwrap();
+    for (name, place, controls) in [
+        (SOURCE_WINDOW, "right", skill_window()),
+        (BAR, "top-left", bar_layout()),
+        ("inventory", "centre", layout_source("[0,0,175,140]", "")),
+        ("exit_menu", "centre", layout_source("[0,0,140,55]", "")),
+    ] {
+        let asset = format!("ui/{name}.cslayout");
+        let place = if place == "centre" {
+            "'centre'".into()
+        } else {
+            format!("{{anchor={{edge='{place}'}}}}")
+        };
+        registry += &format!("[{name}]\nlayout='{asset}'\nplace={place}\n");
+        source.insert(asset, layout::write(&controls).unwrap());
+    }
+    source.insert(layout::registry::ASSET_ID, registry);
+    source.insert(
+        cs_profile::MANIFEST_ID,
+        r#"
+name='skill-hotbar-test'
+version='1.0.0'
+profile_api='1.7'
+[parts]
+values=['skills']
+rules=['skill_known']
+"#,
+    );
+    source.insert(
+        "profile/rules/hotbar.luau",
+        r#"
+return { skill_known = function(character, skill)
+    if skill.id == 30 then return character.class == 1 or character.class == 2 end
+    if skill.id == 33 then return character.class == 1 end
+    if skill.id == 34 then return (character.skill_pages['1'] or 0) >= 2 end
+    return skill.id ~= 31 or character.level >= 7
+end }
+"#,
+    );
+    source.insert(
+        "strings/en/skills.toml",
+        r#"
+"skills.class.offer" = "Change class?"
+"skills.fixture" = "Fixture Skill"
+"skills.fixture.description" = "Uses a reagent"
+"skills.tooltip.drag" = "{name}: {description}"
+"#,
+    );
+    source.insert("profile/skills.toml", format!(r#"
+queue_classes = [1]
+
+[window]
+slots = 9
+slot_area_kind = 'skills'
+
+[hotkeys]
+mouse_frames = ['{MOUSE_A}', '{MOUSE_B}']
+mouse_frame_time = 0.19
+mouse_alpha = 0.5
+count_effect = 'none'
+
+[hotkeys.window]
+start_layout = 1
+layout_button = 'cycle'
+page_up = 'prev'
+page_down = 'next'
+ids = {{cycle='change'}}
+layouts = [
+    {{group='layout_a', slots=['slot_0','slot_1','slot_2','slot_3'], icons=[], names=['slot_0'], counts=['count'], page='page'}},
+    {{group='layout_b', slots=['slot_0','slot_1','slot_2','slot_3'], icons=[], names=['slot_0'], counts=['count'], page='page'}}
+]
+"#));
+    source.insert(cs_profile::engine::controls::CONTROLS_FILE, "[hotkeys]\npages=3");
+    source.insert(
+        cs_profile::engine::controls::BINDINGS_FILE,
+        r#"
+[[bind]]
+action='window:skills'
+keys=['KeyK']
+[[bind]]
+action='window:inventory'
+keys=['KeyI']
+[[bind]]
+action='hotkey:1'
+keys=['Digit1']
+[[bind]]
+action='hotkey:2'
+keys=['Digit2']
+[[bind]]
+action='hotkey:3'
+keys=['Digit3']
+[[bind]]
+action='hotkey:4'
+keys=['Digit4']
+[[bind]]
+action='target_nearest_enemy'
+keys=['KeyZ']
+[[bind]]
+action='auto_attack'
+keys=['KeyR']
+"#,
+    );
+    source.insert(
+        cs_profile::engine::items_ui::FILE,
+        "[iwn]\narea_kinds=[{kind='items_bag',role='inv',area='bag',count_offset=20}]",
+    );
+    source.insert(
+        "strings/en/items.toml",
+        r#"
+"items.cannot_equip" = "Cannot equip"
+"items.destroy_confirm" = "Destroy this item?"
+"items.count.quantity" = "Quantity"
+"items.fixture" = "Fixture item"
+"#,
+    );
+    for asset in [SKILL_ICON, MOUSE_A, MOUSE_B] {
+        source.insert(asset, Vec::new());
+    }
+    source
+}
+
+fn skill_window() -> layout::Layout {
+    let mut children = node("root.children", "tab_0", "[5,27,55,47]", "kind='button'");
+    for i in 0..9 {
+        let x = 5 + i * 24;
+        children += &node(
+            "root.children",
+            &format!("slot_{i}"),
+            &format!("[{x},5,{},25]", x + if i == 1 { 17 } else { 20 }),
+            "kind='area'\narea_kind='skills'",
+        );
+    }
+    layout_source("[0,0,230,50]", &children)
+}
+
+fn bar_layout() -> layout::Layout {
+    let mut children = String::new();
+    for group in ["layout_a", "layout_b"] {
+        children += &node("root.children", group, "[0,0,220,50]", "kind=\'window\'");
+        for i in 0..4 {
+            let x = 5 + i * 24;
+            children += &node(
+                "root.children.children",
+                &format!("slot_{i}"),
+                &format!("[{x},5,{},25]", x + if i == 1 { 17 } else { 20 }),
+                "kind='area'\narea_kind='hotkey'",
+            );
+        }
+        for (id, rect, kind) in [
+            ("slot_0", "[5,29,90,45]", TEXT),
+            ("count", "[5,5,25,25]", TEXT),
+            ("page", "[186,5,209,25]", TEXT),
+            ("prev", "[110,5,129,25]", "kind='button'"),
+            ("next", "[138,5,157,25]", "kind='button'"),
+            ("change", "[163,5,182,25]", "kind='button'"),
+        ] {
+            children += &node("root.children.children", id, rect, kind);
+        }
+    }
+    layout_source("[0,0,220,50]", &children)
+}
+
+fn hotbar_tables(content: &mut FrontContent) {
+    fixture_tables(content);
+    fixture_layouts(content);
+    let inventory = content.layouts.remove("ui/item-test.cslayout").unwrap();
+    content.layouts.insert("ui/inventory.cslayout".into(), inventory);
+    npc_templates(content);
+
+    let engine = engine_tables().unwrap();
+    let mut trees = cs_formats::table::TableBuilder::new(engine.get("skill_trees").unwrap());
+    let tree = RowInput::<()>::new(())
+        .with("id", TREE)
+        .with("label", "skills.fixture");
+    assert!(trees.push_row(tree));
+    content.tables.insert(
+        "skill_trees".into(),
+        cs_formats::table::Table::from_bytes(trees.finish(&cs_formats::table::NoResolver).unwrap().bytes())
+            .unwrap(),
+    );
+
+    let mut table = cs_formats::table::TableBuilder::new(engine.get("skills").unwrap());
+    for id in SKILL..=COOLDOWN {
+        let mut row = RowInput::new(())
+            .with("id", id)
+            .with("tree", TREE)
+            .with("order", id - SKILL)
+            .with("name", "skills.fixture")
+            .with("description", "skills.fixture.description")
+            .with("icon", SKILL_ICON)
+            .with("aim", "self")
+            .with("affects", "self");
+        row = match id {
+            SKILL => row
+                .with("item", 100_u32)
+                .with("item_count", 5_u16)
+                .with("classes", vec![77_u16]),
+            FIXED => row.with("flags", vec!["fixed"]),
+            CLASS_ONLY => row.with("classes", vec![1_u16]),
+            POINTS => row.with("page", 1_u8).with("required", 2_u16),
+            FAMILIAR => row.with("caster", "familiar"),
+            NO_QUEUE => row.with("flags", vec!["no_queue"]),
+            COOLDOWN => row.with("cooldown_group", 4_u16),
+            _ => row,
+        };
+        assert!(table.push_row(row));
+    }
+    content.tables.insert(
+        "skills".into(),
+        cs_formats::table::Table::from_bytes(table.finish(&cs_formats::table::NoResolver).unwrap().bytes())
+            .unwrap(),
+    );
+}
+
+fn start_bar(script: WorldScript) -> (FrontRuntime, FrameLoop, Recording, tempfile::TempDir) {
+    start_bar_from(script, &hotbar_source())
+}
+
+fn start_bar_from(
+    script: WorldScript,
+    source: &cs_profile::MemorySource,
+) -> (FrontRuntime, FrameLoop, Recording, tempfile::TempDir) {
+    start_bar_with_store(script, source, |_| {})
+}
+
+fn start_bar_with_store(
+    script: WorldScript,
+    source: &cs_profile::MemorySource,
+    prepare: impl FnOnce(&mut cs_client::settings::store::SettingsStore),
+) -> (FrontRuntime, FrameLoop, Recording, tempfile::TempDir) {
+    let schema = profile_schema().unwrap();
+    let tables = engine_tables().unwrap();
+    let (items, _) = cs_engine::assets::load_item_profile(source, &schema, &tables).unwrap();
+    let profile = items.profile().clone();
+    let mut content = FrontContent::load(profile.clone(), source).unwrap();
+    hotbar_tables(&mut content);
+    let port = stub(script, "");
+    let log = port.world_recording();
+    let mut front = FrontRuntime::new(
+        FrontOptions {
+            loading_wait: Duration::ZERO,
+            startup: StartupChecks {
+                developer: true,
+                ..FrontOptions::default().startup
+            },
+            ..FrontOptions::default()
+        },
+        Profile::defaults(&schema, &tables),
+        Ok(content),
+        Box::new(port),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = cs_client::settings::store::SettingsStore::open(dir.path(), &profile, true).unwrap();
+    prepare(&mut store);
+    front.install_settings_store(store);
+    let mut clock = FrameLoop::new(
+        FrameClock::new(Duration::from_millis(100), Some("0.05".parse().unwrap())),
+        true,
+    );
+    enter_stub_world(&mut front, &mut clock);
+    front.settings_store().wait_for_worker().unwrap();
+    clock.run(&mut front);
+    (front, clock, log, dir)
+}
+
+fn open_skills(front: &mut FrontRuntime, clock: &mut FrameLoop) {
+    key(front, KeyCode::KeyK, true);
+    clock.run(front);
+    key(front, KeyCode::KeyK, false);
+    clock.run(front);
+}
+
+fn group_node(front: &FrontRuntime, group: &str, id: &str) -> cs_ui::NodeId {
+    let tree = window_tree(front, BAR);
+    let group = tree.node(tree.find([group]).unwrap()).unwrap();
+    group
+        .children()
+        .iter()
+        .copied()
+        .find(|&node| {
+            let node = tree.node(node).unwrap();
+            node.control_id == id
+                && (!id.starts_with("slot_") || matches!(node.kind, layout::NodeKind::Area { .. }))
+        })
+        .unwrap()
+}
+
+fn group_point(front: &FrontRuntime, group: &str, id: &str) -> CursorPosition {
+    let [l, t, r, b] = window_tree(front, BAR)
+        .node(group_node(front, group, id))
+        .unwrap()
+        .rect;
+    CursorPosition {
+        x: f64::from(l + r) / 2.0,
+        y: f64::from(t + b) / 2.0,
+    }
+}
+
+fn bar_text<'a>(front: &'a FrontRuntime, group: &str, id: &str) -> &'a str {
+    window_tree(front, BAR)
+        .node(group_node(front, group, id))
+        .unwrap()
+        .text
+        .as_deref()
+        .unwrap()
+}
+
+fn left(front: &mut FrontRuntime, clock: &mut FrameLoop, from: CursorPosition, to: CursorPosition) {
+    mouse(front, clock, MouseButton::Left, ButtonState::Pressed, from);
+    mouse(front, clock, MouseButton::Left, ButtonState::Released, to);
+}
+
+fn right(front: &mut FrontRuntime, clock: &mut FrameLoop, point: CursorPosition) {
+    mouse(front, clock, MouseButton::Right, ButtonState::Pressed, point);
+    mouse(front, clock, MouseButton::Right, ButtonState::Released, point);
+}
+
+fn place_by_right_click(front: &mut FrontRuntime, clock: &mut FrameLoop, index: u32) {
+    let from = point(front, SOURCE_WINDOW, &format!("slot_{index}"));
+    right(front, clock, from);
+}
+
+fn saved(front: &mut FrontRuntime) -> Vec<String> {
+    front
+        .settings_store()
+        .effective("state.hotkeys")
+        .unwrap()
+        .value
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|slot| slot["ref"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn set_frames(front: &mut FrontRuntime) -> Vec<(String, u32)> {
+    let mut draw = UiDrawList::default();
+    front.draw_ui(&mut draw);
+    draw.quads
+        .into_iter()
+        .filter_map(|quad| {
+            let asset = quad.texture.asset_id()?;
+            ([MOUSE_A, MOUSE_B, SKILL_ICON].contains(&asset)).then(|| (asset.to_owned(), quad.colour))
+        })
+        .collect()
+}
+
+fn cast(seq: u16, skill: u32) -> ClientMessage {
+    ClientMessage::SkillCast {
+        seq,
+        skill,
+        target: None,
+        point: None,
+        power: None,
+        status: None,
+        familiar: None,
+    }
+}
+
+fn skill_requests(log: &Recording) -> Vec<ClientMessage> {
+    log.messages()
+        .into_iter()
+        .map(|message| message.message)
+        .filter(|message| matches!(message, ClientMessage::SkillCast { .. }))
+        .collect()
+}
+
+#[test]
+fn t_skc_030_places_and_drags_skills_at_first_slot_size() {
+    let (mut front, mut clock, _, _dir) = start_bar(WorldScript::new(OWN));
+    let assert_icon = |front: &mut FrontRuntime, slot| {
+        let node = group_node(front, "layout_b", slot);
+        let rect = window_tree(front, BAR).node(node).unwrap().rect;
+        let mut draw = UiDrawList::default();
+        front.draw_ui(&mut draw);
+        assert!(draw.quads.iter().any(|quad| {
+            quad.texture.asset_id() == Some(SKILL_ICON) && quad.rect == rect.map(|coord| coord as f32)
+        }));
+    };
+
+    open_skills(&mut front, &mut clock);
+    assert!(saved(&mut front).is_empty());
+    place_by_right_click(&mut front, &mut clock, 0);
+    assert_eq!(saved(&mut front), ["skill:30"]);
+    assert_icon(&mut front, "slot_0");
+
+    let source = point(&front, SOURCE_WINDOW, "slot_1");
+    let destination = group_point(&front, "layout_b", "slot_1");
+    mouse(
+        &mut front,
+        &mut clock,
+        MouseButton::Left,
+        ButtonState::Pressed,
+        source,
+    );
+    front.queue_input(InputEvent::CursorMoved(destination));
+    clock.run(&mut front);
+    let mut draw = UiDrawList::default();
+    front.draw_ui(&mut draw);
+    let icon = draw
+        .quads
+        .iter()
+        .rfind(|quad| quad.texture.asset_id() == Some(SKILL_ICON))
+        .unwrap();
+    let (x, y) = (destination.x as f32, destination.y as f32);
+    assert_eq!(icon.rect, [x - 10.0, y - 10.0, x + 10.0, y + 10.0]);
+    mouse(
+        &mut front,
+        &mut clock,
+        MouseButton::Left,
+        ButtonState::Released,
+        destination,
+    );
+    assert_eq!(saved(&mut front), ["skill:30", "skill:31"]);
+    assert_icon(&mut front, "slot_1");
+}
+
+#[test]
+fn t_skc_04_place_count_mouse_and_validate_mixed_slots() {
+    use cs_client::session::messages::{SkillPagePoints, SkillPointsReason, SkillResetCode};
+
+    let script = WorldScript::new(OWN)
+        .at(
+            0,
+            snapshot(
+                0,
+                0,
+                20,
+                vec![(at(BAG, 0), stack(100, 3)), (at(WORN, 0), stack(100, 5))],
+            ),
+        )
+        .at(
+            0,
+            ServerMessage::SkillPoints {
+                reason: SkillPointsReason::Enter,
+                free: 0,
+                pages: vec![SkillPagePoints { page: 1, points: 2 }],
+            },
+        )
+        .on_send(
+            ClientMessage::Emote { action: 1 },
+            [(0, ServerMessage::ClassChanged { id: OTHER, class: 2 })],
+        )
+        .on_send(
+            ClientMessage::Emote { action: 2 },
+            [(0, ServerMessage::ClassChanged { id: OWN, class: 2 })],
+        )
+        .on_send(
+            ClientMessage::Emote { action: 3 },
+            [(
+                0,
+                ServerMessage::SkillResetResult {
+                    query: true,
+                    code: SkillResetCode::Ok,
+                    price: 10,
+                    free: 0,
+                },
+            )],
+        )
+        .on_send(
+            ClientMessage::Emote { action: 4 },
+            [(
+                0,
+                ServerMessage::SkillResetResult {
+                    query: false,
+                    code: SkillResetCode::Ok,
+                    price: 10,
+                    free: 2,
+                },
+            )],
+        )
+        .on_send(
+            cast(1, SKILL),
+            [(
+                0,
+                ServerMessage::SkillFire {
+                    caster: OWN,
+                    cast: 1,
+                    skill: SKILL,
+                    target: None,
+                    point: None,
+                    item: None,
+                    landing: 0.,
+                    seq: Some(1),
+                    cooldown: None,
+                },
+            )],
+        );
+    let (mut front, mut clock, log, _dir) = start_bar(script);
+    open_skills(&mut front, &mut clock);
+    let slot = group_point(&front, "layout_b", "slot_0");
+    let source = point(&front, SOURCE_WINDOW, "slot_0");
+    let outside = CursorPosition { x: 500.0, y: 500.0 };
+    left(&mut front, &mut clock, source, outside);
+    assert!(saved(&mut front).is_empty());
+    mouse(
+        &mut front,
+        &mut clock,
+        MouseButton::Left,
+        ButtonState::Pressed,
+        source,
+    );
+    assert!(set_frames(&mut front).contains(&(SKILL_ICON.into(), u32::MAX)));
+    mouse(
+        &mut front,
+        &mut clock,
+        MouseButton::Left,
+        ButtonState::Released,
+        slot,
+    );
+    assert_eq!(saved(&mut front), ["skill:30"]);
+    assert_eq!(bar_text(&front, "layout_b", "count"), "8");
+    let area = group_node(&front, "layout_b", "slot_0");
+    let name_text = |front: &FrontRuntime| {
+        let tree = window_tree(front, BAR);
+        let node = tree.find(["layout_b", "slot_0"]).unwrap();
+        tree.node(node).unwrap().text.clone().unwrap_or_default()
+    };
+    assert_eq!(window_tree(&front, BAR).node(area).unwrap().tooltip, None);
+    assert_eq!(name_text(&front), "Fixture Skill");
+    front.queue_input(InputEvent::CursorMoved(outside));
+    clock.run(&mut front);
+    assert_eq!(name_text(&front), "");
+
+    left(&mut front, &mut clock, slot, slot);
+    assert_eq!(skill_requests(&log), [cast(1, SKILL)]);
+    right(&mut front, &mut clock, slot);
+    assert!(set_frames(&mut front).contains(&(MOUSE_A.into(), 0x80ff_ffff)));
+    for _ in 0..4 {
+        clock.run(&mut front);
+    }
+    assert!(set_frames(&mut front).contains(&(MOUSE_B.into(), 0x80ff_ffff)));
+
+    right(&mut front, &mut clock, outside);
+    right(&mut front, &mut clock, outside);
+    assert_eq!(skill_requests(&log), [cast(1, SKILL), cast(2, SKILL)]);
+
+    let fixed = point(&front, SOURCE_WINDOW, "slot_2");
+    left(&mut front, &mut clock, fixed, slot);
+    // The fixed skill occupies slot 2. The familiar skill is filtered out, leaving slot 8 empty.
+    for index in [2, 8] {
+        place_by_right_click(&mut front, &mut clock, index);
+    }
+    assert_eq!(saved(&mut front), ["skill:30"]);
+    place_by_right_click(&mut front, &mut clock, 3);
+    place_by_right_click(&mut front, &mut clock, 4);
+
+    open(&mut front, &mut clock);
+    let bag = point(&front, "inventory", "bag0");
+    let bar = group_point(&front, "layout_b", "slot_3");
+    left(&mut front, &mut clock, bag, bar);
+    assert_eq!(
+        saved(&mut front),
+        ["skill:30", "skill:33", "skill:34", "item:100"]
+    );
+
+    for (action, expected) in [
+        (1, &["skill:30", "skill:33", "skill:34", "item:100"][..]),
+        (2, &["skill:30", "skill:34", "item:100"]),
+        (3, &["skill:30", "skill:34", "item:100"]),
+        (4, &["skill:30", "item:100"]),
+    ] {
+        front.send_world(ClientMessage::Emote { action }).unwrap();
+        clock.run(&mut front);
+        assert_eq!(saved(&mut front), expected);
+    }
+}
+
+#[test]
+fn t_skc_04_keeps_only_the_latest_eligible_queued_main_skill() {
+    use cs_client::session::messages::{CooldownEntry, CooldownKey};
+    let script = WorldScript::new(OWN)
+        .at(0, target_spawn(OTHER, EntityKind::Monster, 0.0, 2.0, 2, 0))
+        .at(
+            0,
+            ServerMessage::Cooldowns {
+                full: true,
+                entries: vec![CooldownEntry {
+                    key: CooldownKey::Group,
+                    id: 4,
+                    remaining: 15.,
+                    total: 15.,
+                }],
+            },
+        )
+        .on_send(
+            cast(1, SECOND),
+            [
+                (
+                    0,
+                    ServerMessage::SkillCastStart {
+                        caster: OWN,
+                        cast: 1,
+                        skill: SECOND,
+                        target: None,
+                        point: None,
+                        cast_time: 2.,
+                        seq: Some(1),
+                    },
+                ),
+                (
+                    60,
+                    ServerMessage::SkillFire {
+                        caster: OWN,
+                        cast: 1,
+                        seq: Some(1),
+                        skill: SECOND,
+                        target: None,
+                        point: None,
+                        item: None,
+                        landing: 0.,
+                        cooldown: None,
+                    },
+                ),
+            ],
+        );
+    let (mut front, mut clock, log, _dir) = start_bar(script);
+    open_skills(&mut front, &mut clock);
+    // Familiar skills are omitted, so the entries after POINTS start at slot 5.
+    for index in [1, 6, 5, 7] {
+        place_by_right_click(&mut front, &mut clock, index);
+    }
+    assert_eq!(
+        saved(&mut front),
+        ["skill:31", "skill:37", "skill:36", "skill:38"]
+    );
+    let mut picks = PickFixture::default();
+    press_target(&mut front, &mut clock, &mut picks, KeyCode::KeyZ);
+    press_target(&mut front, &mut clock, &mut picks, KeyCode::KeyR);
+    assert!(front.world_auto_attack());
+    for key in [
+        KeyCode::Digit1,
+        KeyCode::Digit1,
+        KeyCode::Digit2,
+        KeyCode::Digit3,
+        KeyCode::Digit4,
+    ] {
+        press_target(&mut front, &mut clock, &mut picks, key);
+    }
+    assert_eq!(skill_requests(&log), [cast(1, SECOND)]);
+    for _ in 0..48 {
+        target_step(&mut front, &mut clock, &mut picks);
+    }
+    assert_eq!(skill_requests(&log), [cast(1, SECOND), cast(2, REPLACEMENT)]);
+}
+
+#[test]
+fn t_skc_09_class_hotkey_policies_across_layouts_and_pages() {
+    use cs_profile::ProfileSource;
+
+    for (policy, expected) in [
+        ("keep", &["skill:33", "skill:30", "skill:33", "item:100"][..]),
+        ("validate", &["skill:30", "item:100"]),
+        ("clear", &["item:100"]),
+    ] {
+        let mut source = hotbar_source();
+        let config = String::from_utf8(source.read("profile/skills.toml", 32768).unwrap()).unwrap();
+        // Use the built-in policy in the validate case.
+        if policy != "validate" {
+            source.insert(
+                "profile/skills.toml",
+                format!("class_change_hotkeys='{policy}'\n{config}"),
+            );
+        }
+        let changed = ClientMessage::Emote { action: 1 };
+        let script = WorldScript::new(OWN)
+            .at(0, snapshot(0, 0, 20, vec![(at(BAG, 0), stack(100, 3))]))
+            .on_send(
+                changed.clone(),
+                [(0, ServerMessage::ClassChanged { id: OWN, class: 2 })],
+            );
+        let (mut front, mut clock, _, _dir) = start_bar_from(script, &source);
+        open_skills(&mut front, &mut clock);
+        place_by_right_click(&mut front, &mut clock, 0);
+        place_by_right_click(&mut front, &mut clock, 3);
+        open(&mut front, &mut clock);
+        let bag = point(&front, "inventory", "bag0");
+        let bar = group_point(&front, "layout_b", "slot_2");
+        left(&mut front, &mut clock, bag, bar);
+        let change = group_point(&front, "layout_b", "change");
+        left(&mut front, &mut clock, change, change);
+        let next = group_point(&front, "layout_a", "next");
+        left(&mut front, &mut clock, next, next);
+        assert_eq!(bar_text(&front, "layout_a", "page"), "2");
+        place_by_right_click(&mut front, &mut clock, 3);
+        assert_eq!(
+            saved(&mut front),
+            ["skill:33", "skill:30", "skill:33", "item:100"]
+        );
+
+        front.send_world(changed).unwrap();
+        clock.run(&mut front);
+        assert_eq!(saved(&mut front), expected, "{policy}");
+    }
+}
+
+#[test]
+fn t_skc_09_class_change_before_hotkey_restore_clears_saved_skills() {
+    use cs_profile::ProfileSource;
+
+    let mut source = hotbar_source();
+    let config = String::from_utf8(source.read("profile/skills.toml", 32768).unwrap()).unwrap();
+    source.insert(
+        "profile/skills.toml",
+        format!("class_change_hotkeys='clear'\n{config}"),
+    );
+    let script = WorldScript::new(OWN).at(0, ServerMessage::ClassChanged { id: OWN, class: 2 });
+    let (mut front, _, _, _dir) = start_bar_with_store(script, &source, |store| {
+        store.login_ok(1).unwrap();
+        store.select_character(1, 42).unwrap();
+        store.wait_for_worker().unwrap();
+        let mut values: toml::Table = r#"
+slots = [
+  { layout=0, page=1, slot=0, ref="skill:30" },
+  { layout=1, page=0, slot=1, ref="item:100" },
+]
+"#
+        .parse()
+        .unwrap();
+        store
+            .commit("state.hotkeys", values.remove("slots").unwrap())
+            .unwrap();
+    });
+    assert_eq!(saved(&mut front), ["item:100"]);
+}
+
+#[test]
+fn t_skc_11_layout_cycles_pages_stop_and_relog_restores_choice() {
+    let script = WorldScript::new(OWN).at(0, snapshot(0, 0, 20, vec![(at(BAG, 0), stack(100, 8))]));
+    let (mut front, mut clock, _, _dir) = start_bar(script);
+    let click = |front: &mut FrontRuntime, clock: &mut FrameLoop, group, id| {
+        let point = group_point(front, group, id);
+        left(front, clock, point, point);
+    };
+    let shown = |front: &FrontRuntime, (visible, hidden)| {
+        let tree = window_tree(front, BAR);
+        assert!(
+            tree.is_visible(tree.find([visible]).unwrap()),
+            "expected {visible} to be the active layout"
+        );
+        assert!(!tree.is_visible(tree.find([hidden]).unwrap()));
+    };
+    shown(&front, ("layout_b", "layout_a"));
+    click(&mut front, &mut clock, "layout_b", "prev");
+    assert_eq!(bar_text(&front, "layout_b", "page"), "1");
+    click(&mut front, &mut clock, "layout_b", "change");
+    shown(&front, ("layout_a", "layout_b"));
+    for expected in ["2", "3", "3"] {
+        click(&mut front, &mut clock, "layout_a", "next");
+        assert_eq!(bar_text(&front, "layout_a", "page"), expected);
+    }
+    click(&mut front, &mut clock, "layout_a", "change");
+    shown(&front, ("layout_b", "layout_a"));
+    for expected in ["2", "1", "1"] {
+        click(&mut front, &mut clock, "layout_b", "prev");
+        assert_eq!(bar_text(&front, "layout_b", "page"), expected);
+    }
+    click(&mut front, &mut clock, "layout_b", "change");
+    shown(&front, ("layout_a", "layout_b"));
+    assert_eq!(
+        front
+            .settings_store()
+            .effective("state.hotkeys_layout")
+            .unwrap()
+            .value
+            .as_integer(),
+        Some(0)
+    );
+    open_skills(&mut front, &mut clock);
+    place_by_right_click(&mut front, &mut clock, 1);
+    open(&mut front, &mut clock);
+    let bag = point(&front, "inventory", "bag0");
+    let slot = group_point(&front, "layout_a", "slot_1");
+    left(&mut front, &mut clock, bag, slot);
+    let stored = front
+        .settings_store()
+        .effective("state.hotkeys")
+        .unwrap()
+        .value
+        .clone();
+    let mut records = stored.as_array().unwrap().clone();
+    for (slot, value) in [(2, "skill:35"), (3, "skill:999")] {
+        records.push(toml::Value::Table(toml::Table::from_iter([
+            ("layout".into(), toml::Value::Integer(0)),
+            ("page".into(), toml::Value::Integer(0)),
+            ("slot".into(), toml::Value::Integer(slot)),
+            ("ref".into(), toml::Value::String(value.into())),
+        ])));
+    }
+    front
+        .settings_store()
+        .commit("state.hotkeys", toml::Value::Array(records))
+        .unwrap();
+    front.queue_action(ScreenAction::ExitMenuOpen);
+    clock.run(&mut front);
+    front.queue_action(ScreenAction::ExitMenuReturnToCharacterSelect);
+    run_until(&mut front, &mut clock, |front| {
+        front.screen() == Screen::CharacterSelect
+    });
+    front.queue_action(ScreenAction::SelectStart);
+    run_until(&mut front, &mut clock, |front| front.screen() == Screen::World);
+    front.settings_store().wait_for_worker().unwrap();
+    clock.run(&mut front);
+    shown(&front, ("layout_a", "layout_b"));
+    assert_eq!(bar_text(&front, "layout_a", "page"), "1");
+    assert_eq!(saved(&mut front), ["skill:31", "item:100"]);
+}
+
+#[path = "skill_effects.rs"]
+mod skill_effects;
+
+#[test]
+fn t_inp_034_rotation_uses_the_configured_slot_set() {
+    for shared in [None, Some(false), Some(true)] {
+        let mut source = hotbar_source();
+        if let Some(shared) = shared {
+            source.insert(
+                cs_profile::engine::controls::CONTROLS_FILE,
+                format!("[hotkeys]\npages=3\nshared_slots={shared}"),
+            );
+        }
+        let script = WorldScript::new(OWN).at(0, snapshot(0, 0, 20, vec![(at(BAG, 0), stack(100, 8))]));
+        let (mut front, mut clock, _, _dir) = start_bar_with_store(script, &source, |store| {
+            store.login_ok(1).unwrap();
+            store.select_character(1, 42).unwrap();
+            store.wait_for_worker().unwrap();
+            let mut values: toml::Table = r#"
+slots = [{ layout=1, page=1, slot=0, ref="skill:30" }]
+"#
+            .parse()
+            .unwrap();
+            store
+                .commit("state.hotkeys", values.remove("slots").unwrap())
+                .unwrap();
+        });
+        let click = |front: &mut FrontRuntime, clock: &mut FrameLoop, group, id| {
+            let point = group_point(front, group, id);
+            left(front, clock, point, point);
+        };
+        click(&mut front, &mut clock, "layout_b", "next");
+        let slot = group_point(&front, "layout_b", "slot_0");
+        right(&mut front, &mut clock, slot);
+        assert_eq!(bar_text(&front, "layout_b", "count"), "8");
+        assert_eq!(set_frames(&mut front).len(), 2);
+
+        click(&mut front, &mut clock, "layout_b", "change");
+        assert_eq!(bar_text(&front, "layout_a", "page"), "2");
+        let shared = shared.unwrap_or_default();
+        assert_eq!(
+            bar_text(&front, "layout_a", "count"),
+            if shared { "8" } else { "" }
+        );
+        assert_eq!(set_frames(&mut front).len(), if shared { 2 } else { 0 });
+
+        let from = group_point(&front, "layout_a", "slot_0");
+        let to = group_point(&front, "layout_a", "slot_1");
+        left(&mut front, &mut clock, from, to);
+        let records = front
+            .settings_store()
+            .effective("state.hotkeys")
+            .unwrap()
+            .value
+            .as_array()
+            .unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["layout"].as_integer(), Some(i64::from(!shared)));
+        assert_eq!(records[0]["slot"].as_integer(), Some(i64::from(shared)));
+        click(&mut front, &mut clock, "layout_a", "change");
+        assert_eq!(
+            bar_text(&front, "layout_b", "count"),
+            if shared { "" } else { "8" }
+        );
+        assert_eq!(set_frames(&mut front).len(), if shared { 1 } else { 2 });
+
+        if shared {
+            front.queue_action(ScreenAction::ExitMenuOpen);
+            clock.run(&mut front);
+            front.queue_action(ScreenAction::ExitMenuReturnToCharacterSelect);
+            run_until(&mut front, &mut clock, |front| {
+                front.screen() == Screen::CharacterSelect
+            });
+            front.queue_action(ScreenAction::SelectStart);
+            run_until(&mut front, &mut clock, |front| front.screen() == Screen::World);
+            front.settings_store().wait_for_worker().unwrap();
+            clock.run(&mut front);
+            assert_eq!(bar_text(&front, "layout_b", "page"), "1");
+            click(&mut front, &mut clock, "layout_b", "next");
+            assert_eq!(set_frames(&mut front).len(), 1);
+        }
+    }
+}
+
+#[test]
+fn t_inp_035_hotkey_drag_keeps_grab_point_only_when_enabled() {
+    for keep in [false, true] {
+        let mut source = hotbar_source();
+        if keep {
+            source.insert(
+                cs_profile::engine::controls::CONTROLS_FILE,
+                "[hotkeys]\npages=3\ndrag_keep_offset=true",
+            );
+        }
+        let (mut front, mut clock, _, _dir) = start_bar_from(WorldScript::new(OWN), &source);
+        open_skills(&mut front, &mut clock);
+        place_by_right_click(&mut front, &mut clock, 0);
+        place_by_right_click(&mut front, &mut clock, 1);
+        let slot = group_node(&front, "layout_b", "slot_1");
+        let [left, top, _, _] = window_tree(&front, BAR).node(slot).unwrap().rect;
+        let grab = CursorPosition {
+            x: f64::from(left) + 2.0,
+            y: f64::from(top) + 3.0,
+        };
+        mouse(
+            &mut front,
+            &mut clock,
+            MouseButton::Left,
+            ButtonState::Pressed,
+            grab,
+        );
+        let cursor = CursorPosition { x: 410.0, y: 230.0 };
+        front.queue_input(InputEvent::CursorMoved(cursor));
+        clock.run(&mut front);
+        let mut draw = UiDrawList::default();
+        front.draw_ui(&mut draw);
+        let dragged = draw
+            .quads
+            .iter()
+            .rfind(|quad| quad.texture.asset_id() == Some(SKILL_ICON))
+            .unwrap();
+        assert_eq!(
+            dragged.rect,
+            if keep {
+                [408.0, 227.0, 428.0, 247.0]
+            } else {
+                [400.0, 220.0, 420.0, 240.0]
+            }
+        );
+    }
+}

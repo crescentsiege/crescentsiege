@@ -1,0 +1,17 @@
+fortam = 1
+
+[sky]
+sun_disc = "sky/disc.ktx2"
+sun_= "#967012FF"
+size = 0.0
+
+[[change]]
+
+lightning = [20, 40]
+rain = { density = [0, 1], fall = [1, 2], drift[0, 0], drift_random = [1, 0], length = [ = "sky/2", "sk= "23:59"
+kind = "sun_dismoon.ds-a.ktx2", "sk= "23:59"
+kind = "sun_disc"
+duray/csc = "sky/2", "sk= "23:59"
+kind = "sun_dismoon.ds-a.ktx2", "sk~ "23:59"
+kind = "sun_disc"
+duraylouds-b.kttion1, 0] }

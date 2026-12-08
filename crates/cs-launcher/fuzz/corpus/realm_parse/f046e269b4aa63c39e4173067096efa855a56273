@@ -1,0 +1,8 @@
+id = "fuz[-realm"
+name = "Synthd/"
+build_keys = []
+login = { host = "loginvalid", port = 15100 }
+tls_pins = [
+    "AAAAAAAAA",
+    "////////////8=",
+]

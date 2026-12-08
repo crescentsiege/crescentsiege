@@ -1,0 +1,4 @@
+combat_window = 5.0
+interval = 3.0
+npc_interval = 0.0
+pause_protected = true

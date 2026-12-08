@@ -1,0 +1,27 @@
+format = 1
+lanGuage = "ko"
+bandwid = "ko"
+bandwh_kif = -1
+connectioh_kif = -1
+coannections = 50
+mry_s = 100.0
+mirror = "other"
+
+[[realm]]
+id = "bad/realm"
+labidth_kif = -1
+connectioh_kifandwh_kif = -1
+connectioh_kif = -1
+coannections = 50
+mry_s = 100.0
+mirror = "other"
+
+[[realm]]
+id = "bad/realm"
+labidth_kif = -1
+connectioh_kif = -1
+coannect = -1
+coannections = 50
+mn_plays = "more"
+retr= "bad/realm"
+lael = "Invalid"

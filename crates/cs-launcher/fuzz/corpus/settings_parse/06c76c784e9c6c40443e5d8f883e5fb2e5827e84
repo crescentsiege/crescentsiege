@@ -1,0 +1,7 @@
+foamtlangetry_s = 0
+
+[[m]]
+id = "aps://opalm"
+
+[[r]]
+id = "b"

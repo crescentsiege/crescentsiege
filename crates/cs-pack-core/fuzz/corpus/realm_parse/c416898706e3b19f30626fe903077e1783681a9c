@@ -1,0 +1,4 @@
+id = "fuzz-alm"
+namle = "Syn/"
+content_keys = [{ id = "0fafe29a0359a128", key = "rQ8SB" }]
+login = { host = "lo", port = 15100 }

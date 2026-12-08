@@ -1,0 +1,8 @@
+id = "fuzz-realm"
+name = "Syealm"
+content_url = "https://cample.invalid/"
+content_keys = []
+#uild_url = "httPs= 8359  }
+tls_pins = [
+    "AAAAAAAAAAAAAAAAAAAAAAAA////",
+]

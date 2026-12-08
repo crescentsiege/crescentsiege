@@ -1,0 +1,25 @@
+format = 1
+nowe"
+
+[[weather.preset]]i  -=
+
+d2= "base"
+role = 2wet"
+lightning = [20, 40]
+rain = { densitength = [1, 0] }baser.clouds]]
+above = -1
+textur=
+
+d2= "base"
+es = [1, 0]
+
+[[weather.preset]]
+i "wet"
+lightning = [20, 40]
+rain = { density = [0, 1], fall = [1, 2], drift = [0, 0], drift_random = [1now_texture = "sky/snow.ktx2"
+petal_tgth = [1, 0] }= "basenow_t1xture = "sky/snow.ks = [1, 0]
+
+[[weather.preset]]
+i "wet"
+lightning = [20, 40]
+rain = { density = [0, 1], fall = [1, 2], drift = [0, 0], drift_random = [1, 0], length = [1, 0] }

@@ -1,0 +1,1997 @@
+//! Window control bindings for TST-041 and TST-042 (Q-1242, Q-1243).
+//!
+//! [WindowTable] indexes one entry per window name. Each entry has canonical
+//! control paths, an expected [Kind], and a [Requirement].
+//! A [Binding] can be a literal or have decimal half-open ranges and a nation
+//! placeholder, for example `panel_{0..8}/area_slot_{0..4}` or `nation_image_{nation}`.
+//! HUD-007 checks empty mappings first, then hide-only and profile-gated
+//! controls, explicit mappings, table marks, profile entries and fixed
+//! ranges, with required as the default. A run stops at the first absent
+//! index. Only its start can be unresolved, and element children are checked
+//! only for found indices. Optional marks carry the spec rule for a warning.
+//!
+//! The public [expand] signature is
+//! `expand(&Profile, &str, u32, &LayoutNode, &BTreeMap<String, Table>) -> Expanded<Vec<usize>>`.
+//! Pass the window name, nation, and root of one applicable layout variant.
+//! [ExpandedBinding] contains the canonical path and the resolved child indices,
+//! including when the profile remaps the path. A missing node means the path
+//! or kind failed to resolve. An explicit empty remap disables a binding.
+//! Reuse a [WindowTable] to check several windows or variants.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use cs_formats::{
+    layout::{LayoutNode, NodeKind},
+    table::Table,
+};
+
+use crate::{Profile, ProfileValue};
+
+pub mod companion;
+pub mod foundation;
+pub mod hud;
+pub mod social;
+pub mod world;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Requirement {
+    Required,
+    Optional {
+        rule: &'static str,
+    },
+    Run,
+    /// Resolved for visibility changes. Absence carries no diagnostic.
+    HideOnly,
+}
+
+impl Requirement {
+    pub const fn rule(self) -> Option<&'static str> {
+        match self {
+            Self::Optional { rule } => Some(rule),
+            _ => None,
+        }
+    }
+
+    pub const fn is_error(self) -> bool {
+        matches!(self, Self::Required | Self::Run)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Kind {
+    Any,
+    Area,
+    Button,
+    ButtonOrImage,
+    Entry,
+    Image,
+    List,
+    Progress,
+    Scrollbar,
+    SliderOrScrollbar,
+    Static,
+    Text,
+    TextOrList,
+    TextOrButton,
+    Tree,
+    Window,
+    WindowOrArea,
+}
+
+impl Kind {
+    pub fn matches(self, node: &NodeKind) -> bool {
+        matches!(
+            (self, node),
+            (Self::Any, _)
+                | (Self::Area | Self::WindowOrArea, NodeKind::Area { .. })
+                | (
+                    Self::Button | Self::TextOrButton | Self::ButtonOrImage,
+                    NodeKind::Button { .. }
+                )
+                | (Self::Entry, NodeKind::Entry(_))
+                | (Self::Image | Self::ButtonOrImage, NodeKind::Image { .. })
+                | (Self::List | Self::TextOrList, NodeKind::List { .. })
+                | (Self::Progress, NodeKind::Progress { .. })
+                | (
+                    Self::Scrollbar | Self::SliderOrScrollbar,
+                    NodeKind::Scrollbar { .. }
+                )
+                | (Self::SliderOrScrollbar, NodeKind::Slider { .. })
+                | (Self::Static, NodeKind::Static)
+                | (
+                    Self::Text | Self::TextOrList | Self::TextOrButton,
+                    NodeKind::Text(_)
+                )
+                | (Self::Tree, NodeKind::Tree)
+                | (Self::Window | Self::WindowOrArea, NodeKind::Window { .. })
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Binding<'a> {
+    pub pattern: &'a str,
+    pub kind: Kind,
+    pub requirement: Requirement,
+}
+
+impl<'a> Binding<'a> {
+    pub const fn new(pattern: &'a str, kind: Kind, requirement: Requirement) -> Self {
+        Self {
+            pattern,
+            kind,
+            requirement,
+        }
+    }
+
+    /// Expand a binding against a presence test. Runs are contiguous at each
+    /// range in the pattern, including when a path has multiple ranges.
+    pub fn paths(self, nation: u32, mut present: impl FnMut(&str) -> bool) -> Vec<String> {
+        let mut paths = Vec::new();
+        let pattern = self.pattern.replace("{nation}", &nation.to_string());
+        expand_pattern(&pattern, self.requirement, &mut present, &mut paths, true);
+        paths
+    }
+    /// Include explicitly mapped indices even after the layout-sized part of a run ends.
+    pub(in crate::engine) fn paths_with_mappings<'key>(
+        self,
+        nation: u32,
+        present: impl FnMut(&str) -> bool,
+        keys: impl Iterator<Item = &'key str>,
+    ) -> Vec<String> {
+        let mut paths = self.paths(nation, present);
+        if self.requirement != Requirement::Run {
+            return paths;
+        }
+        let pattern = self
+            .pattern
+            .replace("{nation}", &nation.to_string())
+            .to_ascii_lowercase();
+        let Some((prefix, range_and_suffix)) = pattern.split_once('{') else {
+            return paths;
+        };
+        let Some((range, suffix)) = range_and_suffix.split_once('}') else {
+            return paths;
+        };
+        let Some((first, last)) = range.split_once("..") else {
+            return paths;
+        };
+        let width = if first.starts_with('0') { first.len() } else { 0 };
+        let (Ok(first), Ok(last)) = (first.parse::<u32>(), last.parse::<u32>()) else {
+            return paths;
+        };
+        let leaf = prefix.rsplit('/').next().unwrap_or(prefix);
+        for key in keys {
+            let key = key.to_ascii_lowercase();
+            let Some(index) = key
+                .strip_prefix(if key.contains('/') { prefix } else { leaf })
+                .and_then(|rest| rest.strip_suffix(suffix))
+                .and_then(|index| index.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if (first..last).contains(&index) {
+                let path = format!("{prefix}{index:0width$}{suffix}");
+                if (key == path || path.rsplit('/').next() == Some(key.as_str())) && !paths.contains(&path) {
+                    paths.push(path);
+                }
+            }
+        }
+        paths
+    }
+}
+
+fn expand_pattern(
+    pattern: &str,
+    requirement: Requirement,
+    present: &mut impl FnMut(&str) -> bool,
+    paths: &mut Vec<String>,
+    first: bool,
+) -> bool {
+    let range = pattern.split_once('{').and_then(|(prefix, rest)| {
+        let (range, suffix) = rest.split_once('}')?;
+        let (first, end) = range.split_once("..")?;
+        let width = if first.starts_with('0') && first.len() > 1 {
+            first.len()
+        } else {
+            0
+        };
+        Some((
+            prefix,
+            first.parse::<u32>().ok()?..end.parse::<u32>().ok()?,
+            suffix,
+            width,
+        ))
+    });
+    if let Some((prefix, range, suffix, width)) = range {
+        let mut found = false;
+        for index in range {
+            let concrete = format!("{prefix}{index:0width$}{suffix}");
+            let matched = expand_pattern(&concrete, requirement, present, paths, first && !found);
+            if !matched && requirement == Requirement::Run {
+                break;
+            }
+            found |= matched;
+        }
+        found
+    } else if requirement != Requirement::Run || present(pattern) {
+        paths.push(pattern.to_owned());
+        true
+    } else {
+        if first {
+            paths.push(pattern.to_owned());
+        }
+        false
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExpandedBinding<Id> {
+    pub path: String,
+    pub kind: Kind,
+    pub requirement: Requirement,
+    pub node: Option<Id>,
+}
+
+#[derive(Debug)]
+pub struct Expanded<Id> {
+    pub bindings: Vec<ExpandedBinding<Id>>,
+}
+
+impl<Id: Copy> Expanded<Id> {
+    pub fn controls(&self) -> BTreeMap<String, Id> {
+        self.bindings
+            .iter()
+            .filter_map(|entry| Some((entry.path.clone(), entry.node?)))
+            .collect()
+    }
+}
+
+impl<Id> Expanded<Id> {
+    pub fn missing_required(&self) -> impl Iterator<Item = &str> {
+        self.bindings.iter().filter_map(|entry| {
+            (entry.requirement.is_error() && entry.node.is_none()).then_some(entry.path.as_str())
+        })
+    }
+
+    /// Missing controls that TST-041 can report with their spec citation.
+    pub fn missing_optional(&self) -> impl Iterator<Item = (&str, &'static str)> {
+        self.bindings.iter().filter_map(|entry| {
+            entry
+                .node
+                .is_none()
+                .then_some((entry.path.as_str(), entry.requirement.rule()?))
+        })
+    }
+}
+
+impl<Id> Default for Expanded<Id> {
+    fn default() -> Self {
+        Self { bindings: Vec::new() }
+    }
+}
+
+impl<Id> Expanded<Id> {
+    pub(in crate::engine) fn push(
+        &mut self,
+        path: impl Into<String>,
+        kind: Kind,
+        requirement: Requirement,
+        node: Option<Id>,
+    ) {
+        self.bindings.push(ExpandedBinding {
+            path: path.into(),
+            kind,
+            requirement,
+            node,
+        });
+    }
+
+    pub(in crate::engine) fn apply_mappings<'a>(&mut self, mapped: impl Fn(&str) -> Option<&'a str>) {
+        self.bindings.retain_mut(|entry| {
+            let Some(requirement) = binding_mark(&entry.path, entry.requirement, &mapped) else {
+                return false;
+            };
+            entry.requirement = requirement;
+            requirement != Requirement::HideOnly || entry.node.is_some()
+        });
+    }
+}
+
+/// The effective ID mapping is applied before the table mark.
+pub(in crate::engine) fn binding_mark<'a>(
+    path: &str,
+    mark: Requirement,
+    mapped: &impl Fn(&str) -> Option<&'a str>,
+) -> Option<Requirement> {
+    let mut steps = path.split('/').peekable();
+    let mapped_control = mapped(path).or_else(|| path.rsplit_once('/').and_then(|(_, leaf)| mapped(leaf)));
+    if mapped_control == Some("") {
+        return None;
+    }
+    if mapped(path).is_none() && !mapped_control.is_some_and(|id| id.contains('/')) {
+        while let Some(step) = steps.next() {
+            if steps.peek().is_some() && mapped(step) == Some("") {
+                return None;
+            }
+        }
+    }
+    Some(if mapped_control.is_some() && mark != Requirement::HideOnly {
+        Requirement::Required
+    } else {
+        mark
+    })
+}
+
+pub(in crate::engine) fn mapped_id(value: &ProfileValue, nation: u32) -> Option<&str> {
+    use foundation::{field, profile_str};
+    match value {
+        ProfileValue::Record(_) => field(value, &nation.to_string()).and_then(profile_str),
+        _ => profile_str(value),
+    }
+}
+
+pub(in crate::engine) fn id_mapping<'a>(
+    ids: Option<&'a ProfileValue>,
+    path: &str,
+    nation: u32,
+) -> Option<&'a str> {
+    let Some(ProfileValue::Record(ids)) = ids else {
+        return None;
+    };
+    ids.iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(path))
+        .and_then(|(_, value)| mapped_id(value, nation))
+}
+
+fn mapping_keys(ids: Option<&ProfileValue>, nation: u32) -> impl Iterator<Item = &str> {
+    let Some(ProfileValue::Record(ids)) = ids else {
+        return None.into_iter().flatten();
+    };
+    Some(
+        ids.iter()
+            .filter_map(move |(key, value)| mapped_id(value, nation).map(|_| key.as_str())),
+    )
+    .into_iter()
+    .flatten()
+}
+
+/// Read-only view shared by authored layouts and live client trees.
+pub trait Tree {
+    type Id: Copy;
+
+    fn root(&self) -> Option<Self::Id>;
+    fn node(&self, id: Self::Id) -> Option<Node<'_, Self::Id>>;
+
+    fn find_from(&self, root: Self::Id, ids: impl IntoIterator<Item = impl AsRef<str>>) -> Option<Self::Id> {
+        ids.into_iter().try_fold(root, |parent, id| {
+            let id = id.as_ref();
+            let lowercase = (!id.is_ascii()).then(|| id.to_lowercase());
+            let key = lowercase.as_deref().unwrap_or(id);
+            self.node(parent)?
+                .children()
+                .iter()
+                .rev()
+                .copied()
+                .find(|&child| {
+                    self.node(child).is_some_and(|node| {
+                        if node.control_id.is_ascii() {
+                            node.control_id.eq_ignore_ascii_case(key)
+                        } else {
+                            node.control_id.to_lowercase().eq_ignore_ascii_case(key)
+                        }
+                    })
+                })
+        })
+    }
+
+    fn find(&self, ids: impl IntoIterator<Item = impl AsRef<str>>) -> Option<Self::Id> {
+        self.find_from(self.root()?, ids)
+    }
+}
+
+#[derive(Debug)]
+pub struct Node<'a, Id> {
+    pub control_id: &'a str,
+    pub kind: &'a NodeKind,
+    pub children: &'a [Id],
+}
+
+impl<'a, Id> Node<'a, Id> {
+    fn children(&self) -> &'a [Id] {
+        self.children
+    }
+}
+
+pub fn child_path<T: Tree>(
+    tree: &T,
+    mut parent: T::Id,
+    path: &str,
+    kind: impl Fn(&NodeKind) -> bool,
+) -> Option<T::Id> {
+    let mut steps = path.split('/').peekable();
+    while let Some(step) = steps.next() {
+        if step.is_empty() {
+            return None;
+        }
+        let last = steps.peek().is_none();
+        parent = tree
+            .node(parent)?
+            .children()
+            .iter()
+            .rev()
+            .copied()
+            .find(|&child| {
+                tree.node(child).is_some_and(|node| {
+                    let matches_id = if node.control_id.is_ascii() && step.is_ascii() {
+                        node.control_id.eq_ignore_ascii_case(step)
+                    } else {
+                        node.control_id.to_lowercase() == step.to_lowercase()
+                    };
+                    matches_id && (!last || kind(node.kind))
+                })
+            })?;
+    }
+    Some(parent)
+}
+
+fn find_control<'a, T: Tree>(
+    tree: &T,
+    groups: impl IntoIterator<Item = T::Id>,
+    path: impl IntoIterator<Item = &'a str> + Clone,
+) -> Option<T::Id> {
+    groups
+        .into_iter()
+        .find_map(|group| tree.find_from(group, path.clone()))
+}
+
+struct LayoutTree<'a> {
+    nodes: Vec<(&'a LayoutNode, Vec<usize>, Vec<usize>)>,
+}
+
+impl<'a> LayoutTree<'a> {
+    fn new(root: &'a LayoutNode) -> Self {
+        let mut tree = Self { nodes: Vec::new() };
+        tree.insert(root, Vec::new());
+        tree
+    }
+
+    fn insert(&mut self, node: &'a LayoutNode, path: Vec<usize>) -> usize {
+        let id = self.nodes.len();
+        self.nodes.push((node, Vec::new(), path.clone()));
+        let children = node
+            .children
+            .iter()
+            .enumerate()
+            .map(|(index, child)| self.insert(child, path.iter().copied().chain([index]).collect()))
+            .collect();
+        if let Some((_, stored, _)) = self.nodes.get_mut(id) {
+            *stored = children;
+        }
+        id
+    }
+}
+
+impl Tree for LayoutTree<'_> {
+    type Id = usize;
+
+    fn root(&self) -> Option<usize> {
+        Some(0)
+    }
+
+    fn node(&self, id: usize) -> Option<Node<'_, usize>> {
+        let (node, children, _) = self.nodes.get(id)?;
+        Some(Node {
+            control_id: &node.id,
+            kind: &node.kind,
+            children,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Source {
+    Hud(crate::engine::hud::WindowRole),
+    Foundation,
+    Social,
+    World,
+    Companion,
+    Items,
+    MessageBox,
+}
+
+/// An index with one entry per window. Profile-named windows and table-driven
+/// controls use the effective profile and tables passed here.
+#[derive(Debug)]
+pub struct WindowTable<'a> {
+    profile: &'a Profile,
+    tables: &'a BTreeMap<String, Table>,
+    items: crate::engine::items_ui::layouts::Layouts,
+    windows: BTreeMap<String, Vec<Source>>,
+}
+
+impl<'a> WindowTable<'a> {
+    pub fn new(profile: &'a Profile, tables: &'a BTreeMap<String, Table>) -> Self {
+        use crate::engine::{hud::WindowRole, items_ui::layouts::Layouts};
+        let items = Layouts::new(profile, |name| tables.get(name));
+        let mut windows: BTreeMap<String, Vec<Source>> = BTreeMap::new();
+        for (name, source) in WindowRole::ALL
+            .iter()
+            .map(|&role| (role.name(), Source::Hud(role)))
+            .chain(
+                foundation::window_names(&profile.front_data().windows)
+                    .map(|name| (name, Source::Foundation)),
+            )
+            .chain(social::window_names(profile).map(|name| (name, Source::Social)))
+            .chain(world::window_names().map(|name| (name, Source::World)))
+            .chain(companion::window_names(profile).map(|name| (name, Source::Companion)))
+            .chain([("message_box", Source::MessageBox)])
+            .chain(
+                items
+                    .windows()
+                    .into_iter()
+                    .filter(|name| *name != "familiar_service")
+                    .map(|name| (name, Source::Items)),
+            )
+            .chain(companion::item_cell_windows(profile).map(|name| (name, Source::Items)))
+        {
+            windows.entry(name.into()).or_default().push(source);
+        }
+        Self {
+            profile,
+            tables,
+            items,
+            windows,
+        }
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.windows.keys().map(String::as_str)
+    }
+
+    /// Whether this window uses bindings expanded with the playing character's class.
+    pub fn depends_on_class(&self, window: &str) -> bool {
+        self.windows.get(window).is_some_and(|sources| {
+            sources
+                .iter()
+                .any(|source| matches!(source, Source::Hud(role) if role.skill_window().is_some()))
+        })
+    }
+
+    /// Expand one entry against an authored layout variant.
+    pub fn expand(&self, window: &str, nation: u32, root: &LayoutNode) -> Expanded<Vec<usize>> {
+        self.expand_for_class(window, nation, None, root)
+    }
+
+    /// Expand a layout for a particular playing class (TST-041).
+    pub fn expand_for_class(
+        &self,
+        window: &str,
+        nation: u32,
+        class: Option<u16>,
+        root: &LayoutNode,
+    ) -> Expanded<Vec<usize>> {
+        use crate::engine::skills_ui::layouts;
+        let Some(sources) = self.windows.get(window) else {
+            return Expanded::default();
+        };
+        let tree = LayoutTree::new(root);
+        let mut bindings = Vec::new();
+        for source in sources {
+            let live = match source {
+                Source::Hud(role) => {
+                    if let Some(skill) = role.skill_window() {
+                        bindings.extend(
+                            layouts::expand(skill, self.profile, root, class, self.tables.get("skill_trees"))
+                                .bindings,
+                        );
+                    }
+                    hud::expand_for_nation(&tree, self.profile, *role, nation)
+                }
+                Source::Foundation => foundation::expand(
+                    &tree,
+                    self.profile,
+                    window,
+                    nation,
+                    self.tables.get("world_map_pages"),
+                ),
+                Source::Social => social::expand_for(&tree, self.profile, window, nation),
+                Source::World => world::expand(
+                    &tree,
+                    self.profile,
+                    window,
+                    nation,
+                    self.tables.get("board_sections"),
+                ),
+                Source::Companion => companion::expand_for(&tree, self.profile, window, nation, self.tables),
+                Source::MessageBox => hud::message_box(&tree, self.profile),
+                Source::Items => {
+                    let items = self.items.resolve(window, root);
+                    if window == "status" {
+                        // CSC-020: clan tabs first use item bindings, then their root paths.
+                        for ([idle, active], page) in social::tab_ids(self.profile)
+                            .into_iter()
+                            .zip(["clan", "clan_alt"])
+                        {
+                            for (path, kind) in [(idle, Kind::Button), (active, Kind::ButtonOrImage)] {
+                                let node = items
+                                    .controls
+                                    .get(path)
+                                    .and_then(|paths| paths.first())
+                                    .cloned()
+                                    .or_else(|| {
+                                        tree.find(path.split('/')).and_then(|id| {
+                                            tree.nodes.get(id).map(|(_, _, path)| path.clone())
+                                        })
+                                    })
+                                    .filter(|indices| {
+                                        indices
+                                            .iter()
+                                            .try_fold(root, |parent, &index| parent.children.get(index))
+                                            .is_some_and(|node| kind.matches(&node.kind))
+                                    });
+                                let requirement = if self.profile.front_data().windows.contains_key(page) {
+                                    Requirement::Required
+                                } else {
+                                    Requirement::Optional { rule: "CSC-020" }
+                                };
+                                bindings.push(ExpandedBinding {
+                                    path: path.into(),
+                                    kind,
+                                    requirement,
+                                    node,
+                                });
+                            }
+                        }
+                    }
+                    bindings.extend(items.expanded);
+                    continue;
+                }
+            };
+            bindings.extend(live.bindings.into_iter().map(|entry| {
+                let node = entry.node.and_then(|id| {
+                    let (node, _, path) = tree.nodes.get(id)?;
+                    entry.kind.matches(&node.kind).then(|| path.clone())
+                });
+                ExpandedBinding {
+                    path: entry.path,
+                    node,
+                    kind: entry.kind,
+                    requirement: entry.requirement,
+                }
+            }));
+        }
+        let mut seen = BTreeSet::new();
+        bindings.retain(|entry| {
+            seen.insert((
+                entry.path.clone(),
+                entry.kind,
+                entry.requirement,
+                entry.node.clone(),
+            ))
+        });
+        Expanded { bindings }
+    }
+}
+
+/// Expand one window. Reuse a [WindowTable] to check more than one variant.
+pub fn expand(
+    profile: &Profile,
+    window: &str,
+    nation: u32,
+    root: &LayoutNode,
+    tables: &BTreeMap<String, Table>,
+) -> Expanded<Vec<usize>> {
+    WindowTable::new(profile, tables).expand(window, nation, root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MemorySource;
+
+    #[test]
+    fn patterns_expand_ranges_nation_runs_and_sparse_paths() {
+        use Requirement::{Optional, Required, Run};
+        let present = |path: &str| matches!(path, "panel_0/slot_0" | "panel_0/slot_1" | "panel_0/slot_3");
+        assert_eq!(
+            Binding::new("panel_{0..2}/nation_image_{nation}_{1..3}", Kind::Image, Required)
+                .paths(7, |_| false),
+            [
+                "panel_0/nation_image_7_1",
+                "panel_0/nation_image_7_2",
+                "panel_1/nation_image_7_1",
+                "panel_1/nation_image_7_2",
+            ],
+        );
+        assert_eq!(
+            Binding::new("panel_{0..2}/slot_{0..4}", Kind::Area, Run).paths(7, present),
+            ["panel_0/slot_0", "panel_0/slot_1"],
+        );
+        assert_eq!(
+            Binding::new(
+                "panel_{0..2}/slot_{0..4}",
+                Kind::Area,
+                Optional { rule: "HUD-007" }
+            )
+            .paths(7, present),
+            [
+                "panel_0/slot_0",
+                "panel_0/slot_1",
+                "panel_0/slot_2",
+                "panel_0/slot_3",
+                "panel_1/slot_0",
+                "panel_1/slot_1",
+                "panel_1/slot_2",
+                "panel_1/slot_3"
+            ],
+        );
+        assert_eq!(
+            Binding::new("button_{00..2}", Kind::Button, Required).paths(0, |_| false),
+            ["button_00", "button_01"],
+        );
+    }
+    fn profile(files: &[(&str, &str)], parts: &str) -> Profile {
+        profile_with_source(MemorySource::new(), files, parts)
+    }
+
+    fn profile_with_source(source: MemorySource, files: &[(&str, &str)], parts: &str) -> Profile {
+        use crate::engine::{engine_tables, profile_schema};
+        let mut source = source.with(
+            crate::MANIFEST_ID,
+            format!("name='ui-fixture'\nversion='1.0.0'\nprofile_api='1.18'\n[parts]\nvalues=[{parts}]"),
+        );
+        for &(file, value) in files {
+            source.insert(file, value);
+        }
+        Profile::load(&source, &profile_schema().unwrap(), &engine_tables().unwrap()).unwrap()
+    }
+
+    fn fixture(children: &str) -> LayoutNode {
+        cs_formats::layout::read(
+            format!("format=1\ndesign_size=[100,100]\n[root]\nkind='window'\nrect=[0,0,100,100]\n{children}")
+                .as_bytes(),
+        )
+        .unwrap()
+        .root
+    }
+
+    fn fixture_control(id: &str, kind: &str) -> String {
+        let fields = match kind {
+            "text" | "list" | "entry" => "font={role='ui',size=12}\n",
+            "area" => "area_kind='fixture'\n",
+            _ => "",
+        };
+        format!("[[root.children]]\nid={id:?}\nkind={kind:?}\nrect=[0,0,10,10]\n{fields}")
+    }
+
+    fn written_fixture(children: &str) -> LayoutNode {
+        let layout = cs_formats::layout::Layout {
+            format: cs_formats::layout::FORMAT_VERSION,
+            design_size: [100, 100],
+            root: fixture(children),
+        };
+        let bytes = cs_formats::layout::write(&layout).unwrap();
+        cs_formats::layout::read(bytes.as_bytes()).unwrap().root
+    }
+
+    fn resolved_path<'a>(result: &'a Expanded<Vec<usize>>, path: &str) -> Option<&'a [usize]> {
+        result
+            .bindings
+            .iter()
+            .filter(|entry| entry.path == path)
+            .find_map(|entry| entry.node.as_deref())
+    }
+
+    fn table(name: &str, rows: &str) -> Table {
+        use cs_formats::table::{KeyRef, Lookup, source};
+        let registry = crate::engine::engine_tables().unwrap();
+        let schema = registry.get(name).unwrap();
+        let table = source::compile_with_schema(
+            schema,
+            "fixture.toml",
+            rows.as_bytes(),
+            &|_: &str, _: KeyRef<'_>| Lookup::Found,
+            &Default::default(),
+        )
+        .unwrap();
+        Table::from_bytes_expecting(&table.bytes, schema).unwrap()
+    }
+
+    #[test]
+    fn hud007_prioritizes_empty_hide_only_explicit_and_table_marks() {
+        let profile = profile(
+            &[(
+                "profile/ui/item_extras.toml",
+                r#"
+[ixc.windows.preview.ids]
+btn_close = 'fixture_missing'
+btn_prev = ''
+btn_store = 'fixture_inactive'
+btn_subtab_7 = 'fixture_hidden'
+"#,
+            )],
+            "'item_extras_ui'",
+        );
+        let root = fixture("");
+        let result = expand(&profile, "preview", 1, &root, &BTreeMap::new());
+        let binding = |path| result.bindings.iter().find(|entry| entry.path == path);
+        assert!(binding("btn_prev").is_none());
+        assert!(binding("btn_subtab_7").is_none());
+        assert!(binding("btn_store").is_none());
+        assert_eq!(binding("btn_close").unwrap().requirement, Requirement::Required);
+        assert!(result.missing_required().any(|path| path == "btn_close"));
+        assert_eq!(
+            binding("btn_subtab_0").unwrap().requirement,
+            Requirement::Required
+        );
+        assert_eq!(binding("area_model").unwrap().requirement, Requirement::Required);
+
+        let unmapped = self::profile(&[], "");
+        let result = expand(&unmapped, "preview", 1, &root, &BTreeMap::new());
+        assert!(result.bindings.iter().any(|entry| entry.path == "btn_close"
+            && entry.node.is_none()
+            && entry.requirement.rule() == Some("IXC-027")));
+    }
+
+    #[test]
+    fn mail_runs_check_the_first_group_and_only_children_of_found_groups() {
+        let profile = profile(&[], "");
+        let root = fixture(
+            r#"
+[[root.children]]
+id='group_receive_item'
+kind='window'
+rect=[0,0,80,80]
+[[root.children.children]]
+id='group_mail00'
+kind='window'
+rect=[0,0,70,20]
+[[root.children.children]]
+id='group_mail02'
+kind='window'
+rect=[0,30,70,50]
+"#,
+        );
+        let result = expand(&profile, "mail", 1, &root, &BTreeMap::new());
+        let missing: Vec<_> = result.missing_required().collect();
+        assert!(missing.contains(&"group_receive_item/group_mail00/str_subject"));
+        assert!(missing.contains(&"group_remove_item/group_remove_mail00"));
+        assert!(
+            !result
+                .bindings
+                .iter()
+                .any(|entry| entry.path.contains("group_mail01")
+                    || entry.path.contains("group_mail02")
+                    || entry.path.starts_with("group_remove_item/group_remove_mail00/"))
+        );
+    }
+
+    #[test]
+    fn clan_optional_controls_become_required_when_mapped() {
+        let profile = profile(
+            &[(
+                "profile/social.toml",
+                "[social.windows.clan_alt.ids]\nimg_symbol='fixture_emblem'",
+            )],
+            "'social'",
+        );
+        let root = fixture("");
+        for name in ["clan", "clan_alt"] {
+            let result = expand(&profile, name, 1, &root, &BTreeMap::new());
+            let missing: Vec<_> = result.missing_required().collect();
+            assert!(missing.contains(&"btn_clan_refresh"));
+            assert_eq!(missing.len(), if name == "clan" { 16 } else { 17 });
+            assert_eq!(missing.contains(&"img_symbol"), name == "clan_alt");
+        }
+    }
+
+    #[test]
+    fn alliance_pages_bind_only_the_buttons_they_have_without_errors() {
+        let profile = profile(&[], "");
+        let common = [
+            ("text_membercount", "text"),
+            ("text_knightsname", "text"),
+            ("text_knights_duty", "text"),
+            ("text_knightsgrade", "text"),
+            ("img_symbol", "image"),
+            ("list_member", "list"),
+            ("list_count", "list"),
+            ("btn_refresh", "button"),
+            ("btn_union_chat", "button"),
+            ("btn_knights_chat", "button"),
+            ("btn_knights", "button"),
+        ];
+        let leader = ["btn_knights_admit", "btn_remove"];
+        let member = ["btn_knights_join", "btn_knights_leave"];
+        let tables = BTreeMap::new();
+        let windows = WindowTable::new(&profile, &tables);
+        for (name, present, absent) in [
+            ("alliance_leader", leader, member),
+            ("alliance_member", member, leader),
+        ] {
+            let children = common
+                .into_iter()
+                .chain(present.map(|id| (id, "button")))
+                .map(|(id, kind)| fixture_control(id, kind))
+                .collect::<String>();
+            let result = windows.expand(name, 1, &fixture(&children));
+            assert!(result.missing_required().next().is_none());
+            assert_eq!(
+                result.missing_optional().collect::<Vec<_>>(),
+                absent.map(|id| (id, "CSC-001"))
+            );
+            assert!(present.iter().all(|id| resolved_path(&result, id).is_some()));
+        }
+    }
+
+    #[test]
+    fn friends_block_controls_are_optional_unless_explicitly_mapped() {
+        let profile = profile(
+            &[(
+                "profile/social.toml",
+                r#"
+[social.windows.friends.ids]
+Btn_Block='fixture_missing'
+Btn_Unblock=''
+"#,
+            )],
+            "'social'",
+        );
+        let root = fixture("");
+        let result = expand(&profile, "friends", 1, &root, &BTreeMap::new());
+        assert!(result.missing_required().any(|path| path == "Btn_Block"));
+        assert!(!result.bindings.iter().any(|entry| entry.path == "Btn_Unblock"));
+        assert_eq!(
+            result.missing_optional().collect::<Vec<_>>(),
+            [("List_Blocked", "CSC-001")]
+        );
+
+        let profile = self::profile(&[], "");
+        let result = expand(&profile, "friends", 1, &root, &BTreeMap::new());
+        assert_eq!(
+            result.missing_optional().collect::<Vec<_>>(),
+            [
+                ("Btn_Block", "CSC-001"),
+                ("Btn_Unblock", "CSC-001"),
+                ("List_Blocked", "CSC-001"),
+            ]
+        );
+        assert!(result.missing_required().any(|path| path == "List_Friends"));
+    }
+
+    #[test]
+    fn name_change_result_cancel_is_optional() {
+        let profile = profile(&[], "");
+        let children = fixture_control("text_01", "text") + &fixture_control("btn_ok", "button");
+        let result = expand(
+            &profile,
+            "name_change_ok",
+            1,
+            &fixture(&children),
+            &BTreeMap::new(),
+        );
+        assert!(result.missing_required().next().is_none());
+        assert_eq!(
+            result.missing_optional().collect::<Vec<_>>(),
+            [("btn_cancel", "CSC-160")]
+        );
+    }
+
+    #[test]
+    fn target_level_is_optional_and_player_level_is_required() {
+        let profile = profile(&[], "");
+        let root = fixture("");
+        let tables = BTreeMap::new();
+        let windows = WindowTable::new(&profile, &tables);
+        let target = windows.expand("target_bar", 1, &root);
+        let player = windows.expand("hp_bar", 1, &root);
+        assert!(
+            target
+                .missing_optional()
+                .any(|entry| entry == ("text_level", "HUD-054"))
+        );
+        assert!(player.missing_required().any(|path| path == "text_level"));
+    }
+
+    #[test]
+    fn ixc_001_item_extras_controls_resolve_through_search_paths_and_id_maps() {
+        let nested = |id: &str, kind: &str| {
+            fixture_control(id, kind).replace("[[root.children]]", "[[root.children.children]]")
+        };
+        let mut children = String::from("[[root.children]]\nid='panel'\nkind='window'\nrect=[0,0,90,90]\n");
+        for (id, kind) in [
+            ("area_input", "area"),
+            ("text_money", "text"),
+            ("fixture_accept", "button"),
+            ("btn_cancel", "button"),
+        ] {
+            children.push_str(&nested(id, kind));
+        }
+        // A control of the wrong kind does not bind.
+        children.push_str(&nested("btn_close", "text"));
+        let root = fixture(&children);
+        let profile = profile(
+            &[(
+                "profile/ui/item_extras.toml",
+                r#"
+[ixc.windows.char_seal_items]
+search = ['panel']
+[ixc.windows.char_seal_items.ids]
+btn_ok = 'fixture_accept'
+"#,
+            )],
+            "'item_extras_ui'",
+        );
+        let result = expand(&profile, "char_seal_items", 1, &root, &BTreeMap::new());
+        assert_eq!(resolved_path(&result, "area_input"), Some(&[0, 0][..]));
+        assert_eq!(resolved_path(&result, "text_money"), Some(&[0, 1][..]));
+        assert_eq!(resolved_path(&result, "btn_ok"), Some(&[0, 2][..]));
+        assert_eq!(resolved_path(&result, "btn_cancel"), Some(&[0, 3][..]));
+        // LAY-060 lists what is missing.
+        assert_eq!(result.missing_required().collect::<Vec<_>>(), ["btn_close"]);
+
+        // Without the search path the root is searched, where none of the panel's controls are.
+        let unmapped = self::profile(&[], "");
+        let result = expand(&unmapped, "char_seal_items", 1, &root, &BTreeMap::new());
+        assert!(resolved_path(&result, "area_input").is_none());
+        assert!(result.missing_required().any(|path| path == "btn_ok"));
+    }
+
+    #[test]
+    fn ixc_003_cells_bind_by_their_declared_kind_and_empty_lists_bind_nothing() {
+        let mut children = String::new();
+        for (id, kind) in [
+            ("cell_a", "area"),
+            ("cell_b", "text"),
+            ("name_a", "text"),
+            ("name_b", "area"),
+            ("place_a", "area"),
+            ("count_a", "text"),
+        ] {
+            children.push_str(&fixture_control(id, kind));
+        }
+        let root = fixture(&children);
+        let profile = profile(
+            &[(
+                "profile/ui/item_extras.toml",
+                r#"
+[ixc.cells.preview]
+entries = ['cell_a', 'cell_b']
+entry_names = ['name_a', 'name_b']
+entry_texts = []
+[ixc.cells.char_seal_info]
+places = [{ control = 'place_a', pos = { area = 1, index = 0 } }]
+place_counts = [{ control = 'count_a', pos = { area = 1, index = 0 } }]
+"#,
+            )],
+            "'item_extras_ui'",
+        );
+        let result = expand(&profile, "preview", 1, &root, &BTreeMap::new());
+        let binding = |path: &str| result.bindings.iter().find(|entry| entry.path == path).unwrap();
+        assert_eq!(binding("cell_a").kind, Kind::Area);
+        assert!(binding("cell_a").node.is_some());
+        // Entry cells are areas and names are texts, whatever the IDs say.
+        assert!(binding("cell_b").node.is_none() && binding("name_b").node.is_none());
+        assert_eq!(binding("name_a").kind, Kind::Text);
+        assert!(binding("name_a").node.is_some());
+        let configured = |result: &Expanded<Vec<usize>>| {
+            result
+                .bindings
+                .iter()
+                .filter(|entry| entry.path.starts_with("cell_") || entry.path.starts_with("name_"))
+                .count()
+        };
+        assert_eq!(configured(&result), 4);
+
+        let result = expand(&profile, "char_seal_info", 1, &root, &BTreeMap::new());
+        assert!(resolved_path(&result, "place_a").is_some());
+        assert!(resolved_path(&result, "count_a").is_some());
+
+        let empty = self::profile(&[], "");
+        let result = expand(&empty, "preview", 1, &root, &BTreeMap::new());
+        assert_eq!(configured(&result), 0);
+    }
+
+    #[test]
+    fn seal_code_cancel_follows_cancellable_setting_even_with_a_remap() {
+        let tables = BTreeMap::new();
+        let root = fixture("");
+        let default_profile = profile(&[], "");
+        let result = expand(&default_profile, "char_seal", 1, &root, &tables);
+        assert!(
+            result
+                .missing_optional()
+                .any(|entry| entry == ("base_code/btn_cancel", "IXC-044"))
+        );
+        let disabled = profile(
+            &[(
+                "profile/ui/item_extras.toml",
+                r#"
+[ixc.seal]
+code_cancellable=false
+[ixc.windows.char_seal.ids]
+btn_cancel='fixture_cancel'
+"#,
+            )],
+            "'item_extras_ui'",
+        );
+        let result = expand(&disabled, "char_seal", 1, &root, &tables);
+        assert!(
+            !result
+                .bindings
+                .iter()
+                .any(|entry| entry.path == "base_code/btn_cancel")
+        );
+        for path in ["base_pick/btn_cancel", "base_release/btn_cancel"] {
+            assert!(result.missing_required().any(|missing| missing == path));
+        }
+    }
+
+    #[test]
+    fn helper_binds_the_fallback_body_only_for_lists_without_a_page_view() {
+        for (views, has_faq, needs_fallback) in [
+            ("[]", false, true),
+            ("[{text='fixture_body'}]", false, false),
+            ("[{text='fixture_body'}]", true, true),
+            (
+                "[{text='fixture_body'}, {from='faq', text='fixture_answer'}]",
+                true,
+                false,
+            ),
+        ] {
+            let mut settings =
+                format!("[nqp.helper]\ntabs=[{{tab='help',button='fixture_help_tab'}}]\npage_view={views}\n");
+            if has_faq {
+                settings.push_str("faq_view={group='fixture_faq',results='fixture_results',tree='fixture_tree',line='fixture_line'}\n");
+            }
+            let profile = profile(
+                &[("profile/ui/quests_party.toml", &settings)],
+                "'quests_party_ui'",
+            );
+            let result = expand(&profile, "helper", 1, &fixture(""), &BTreeMap::new());
+            assert_eq!(
+                result.missing_required().any(|path| path == "txt_help"),
+                needs_fallback
+            );
+            assert!(result.missing_required().any(|path| path == "fixture_help_tab"));
+            assert!(
+                !result
+                    .bindings
+                    .iter()
+                    .any(|entry| entry.path.starts_with("btn_tab_"))
+            );
+        }
+    }
+
+    #[test]
+    fn world_map_note_kinds_resolve_inside_their_popup_or_at_an_explicit_path() {
+        let profile = profile(
+            &[
+                (
+                    "profile/ui/helper.toml",
+                    r#"
+[hlp.world_map]
+note_kinds=[
+    {kind=0,image='tex/fixture.ktx2',size=16,button='btn_kind_0'},
+    {kind=1,image='tex/fixture.ktx2',size=16,button='fixture_popup/fixture_choice'},
+    {kind=2,image='tex/fixture.ktx2',size=16,button='btn_kind_2'},
+    {kind=3,image='tex/fixture.ktx2',size=16,button='btn_kind_3'},
+]
+"#,
+                ),
+                (
+                    "profile/hud.toml",
+                    r#"
+[windows.world_map.ids]
+grp_kind='fixture_popup'
+btn_kind_0='fixture_pin'
+btn_kind_3=''
+"#,
+                ),
+            ],
+            "'helper_ui','hud'",
+        );
+        let root = fixture(
+            r#"
+[[root.children]]
+id='btn_kind_2'
+kind='button'
+rect=[0,0,10,10]
+[[root.children]]
+id='fixture_popup'
+kind='window'
+rect=[0,0,50,50]
+[[root.children.children]]
+id='fixture_pin'
+kind='button'
+rect=[0,0,10,10]
+[[root.children.children]]
+id='fixture_choice'
+kind='button'
+rect=[0,0,10,10]
+[[root.children.children]]
+id='btn_kind_2'
+kind='window'
+rect=[0,0,10,10]
+"#,
+        );
+        let result = expand(&profile, "world_map", 1, &root, &BTreeMap::new());
+        assert_eq!(
+            resolved_path(&result, "grp_kind/btn_kind_0"),
+            Some([1, 0].as_slice())
+        );
+        assert_eq!(
+            resolved_path(&result, "fixture_popup/fixture_choice"),
+            Some([1, 1].as_slice())
+        );
+        assert!(
+            result
+                .missing_required()
+                .any(|path| path == "grp_kind/btn_kind_2")
+        );
+        assert!(
+            !result
+                .bindings
+                .iter()
+                .any(|entry| entry.path.ends_with("btn_kind_3"))
+        );
+    }
+
+    #[test]
+    fn quest_viewer_tag_and_shade_accept_group_paths() {
+        let profile = profile(
+            &[(
+                "profile/ui/quests_party.toml",
+                r#"
+[nqp.windows.quest_viewer.ids]
+img_tag_1='fixture_overlays/tag'
+img_shade_1='fixture_overlays/shade'
+img_npc='fixture_overlays/tag'
+"#,
+            )],
+            "'quests_party_ui'",
+        );
+        let root = written_fixture(
+            r#"
+[[root.children]]
+id='fixture_overlays'
+kind='window'
+rect=[0,0,30,30]
+[[root.children.children]]
+id='tag'
+kind='window'
+rect=[0,0,30,30]
+[[root.children.children.children]]
+kind='image'
+rect=[0,0,30,30]
+[[root.children.children]]
+id='shade'
+kind='window'
+rect=[0,0,30,30]
+[[root.children.children.children]]
+kind='image'
+rect=[0,0,30,30]
+[[root.children]]
+id='img_tag_2'
+kind='image'
+rect=[0,0,30,30]
+[[root.children]]
+id='img_shade_2'
+kind='image'
+rect=[0,0,30,30]
+"#,
+        );
+        let result = expand(&profile, "quest_viewer", 1, &root, &BTreeMap::new());
+        for (role, path) in [
+            ("img_tag_1", [0, 0].as_slice()),
+            ("img_shade_1", [0, 1].as_slice()),
+            ("img_tag_2", [1].as_slice()),
+            ("img_shade_2", [2].as_slice()),
+        ] {
+            assert_eq!(resolved_path(&result, role), Some(path), "{role}");
+        }
+        assert!(result.missing_required().any(|path| path == "img_npc"));
+    }
+
+    #[test]
+    fn world_map_link_highlight_accepts_any_element_kind() {
+        // HLP-063 (Q-1547): a highlight is any element path, an image or a group, shown and hidden as a whole.
+        let profile = profile(
+            &[(
+                "profile/ui/helper.toml",
+                r#"
+[hlp.world_map]
+links=[
+    {area='fixture_area',highlight='fixture_group'},
+    {area='fixture_area',highlight='fixture_image'},
+    {area='fixture_area',highlight='fixture_absent'},
+]
+"#,
+            )],
+            "'helper_ui'",
+        );
+        let root = fixture(
+            r#"
+[[root.children]]
+id='fixture_area'
+kind='area'
+area_kind='fixture'
+rect=[0,0,30,30]
+[[root.children]]
+id='fixture_group'
+kind='window'
+rect=[0,0,30,30]
+[[root.children.children]]
+id=''
+kind='image'
+rect=[0,0,30,30]
+[[root.children]]
+id='fixture_image'
+kind='image'
+rect=[0,0,30,30]
+"#,
+        );
+        let result = expand(&profile, "world_map", 1, &root, &BTreeMap::new());
+        assert_eq!(resolved_path(&result, "fixture_group"), Some([1].as_slice()));
+        assert_eq!(resolved_path(&result, "fixture_image"), Some([2].as_slice()));
+        assert!(result.missing_required().any(|path| path == "fixture_absent"));
+        assert!(
+            !result
+                .missing_required()
+                .any(|path| path == "fixture_group" || path == "fixture_image")
+        );
+    }
+
+    #[test]
+    fn world_map_page_groups_and_areas_require_the_declared_kind_and_full_path() {
+        let profile = profile(&[], "");
+        let root = fixture(
+            r#"
+[[root.children]]
+id='fixture_page'
+kind='window'
+rect=[0,0,50,50]
+[[root.children.children]]
+id='fixture_panel'
+kind='window'
+rect=[0,0,40,40]
+[[root.children.children.children]]
+id='fixture_area'
+kind='area'
+area_kind='fixture'
+rect=[0,0,30,30]
+"#,
+        );
+        let tables = BTreeMap::from([(
+            "world_map_pages".into(),
+            table(
+                "world_map_pages",
+                r#"
+[[row]]
+id=1
+kind='world'
+title='fixture.overview'
+group='fixture_page'
+list_order=0
+npc_marks=false
+[[row]]
+id=2
+kind='zone'
+title='fixture.zone'
+group='fixture_page/fixture_panel'
+area='fixture_page/fixture_area'
+world=[0.0,0.0,1.0,1.0]
+list_order=1
+npc_marks=false
+[[row]]
+id=3
+kind='close_up'
+title='fixture.close_up'
+group='fixture_page/fixture_panel/fixture_area'
+area='fixture_page/fixture_panel/fixture_area'
+world=[0.0,0.0,1.0,1.0]
+list_order=2
+npc_marks=false
+"#,
+            ),
+        )]);
+        let result = expand(&profile, "world_map", 1, &root, &tables);
+        assert_eq!(resolved_path(&result, "fixture_page"), Some([0].as_slice()));
+        assert_eq!(
+            resolved_path(&result, "fixture_page/fixture_panel"),
+            Some([0, 0].as_slice())
+        );
+        assert_eq!(
+            resolved_path(&result, "fixture_page/fixture_panel/fixture_area"),
+            Some([0, 0, 0].as_slice())
+        );
+        assert!(
+            result
+                .missing_required()
+                .any(|path| path == "fixture_page/fixture_area")
+        );
+        assert!(
+            result
+                .bindings
+                .iter()
+                .any(|entry| entry.path == "fixture_page/fixture_panel/fixture_area"
+                    && entry.kind == Kind::Window
+                    && entry.node.is_none())
+        );
+    }
+
+    #[test]
+    fn castle_fee_is_required_only_when_an_action_is_configured() {
+        let root = fixture("");
+        let tables = BTreeMap::new();
+        let disabled = profile(&[], "");
+        let result = expand(&disabled, "castle_tariff", 1, &root, &tables);
+        assert!(!result.bindings.iter().any(|entry| entry.path == "btn_fee"));
+        let enabled = profile(
+            &[("profile/wkc.toml", "[wkc.siege]\nfee_button='request:set_fee'")],
+            "'wkc'",
+        );
+        let result = expand(&enabled, "castle_tariff", 1, &root, &tables);
+        assert!(result.missing_required().any(|path| path == "btn_fee"));
+    }
+
+    #[test]
+    fn story_skip_hint_is_optional() {
+        let profile = profile(&[], "");
+        let result = foundation::expand(&LayoutTree::new(&fixture("")), &profile, "story_bottom", 1, None);
+        assert!(
+            result
+                .missing_optional()
+                .any(|entry| entry == ("txt_skip", "BLC-042"))
+        );
+        assert!(result.missing_required().any(|path| path == "img_background"));
+    }
+
+    #[test]
+    fn quest_reward_uses_an_unqualified_key_with_an_absolute_value() {
+        let profile = profile(
+            &[(
+                "profile/ui/quests_party.toml",
+                "[nqp.windows.quest_reward.ids]\narea_0='group_0/fixture_cell'",
+            )],
+            "'quests_party_ui'",
+        );
+        let root = fixture(
+            r#"
+[[root.children]]
+id='group_0'
+kind='window'
+rect=[0,0,40,40]
+[[root.children.children]]
+id='fixture_cell'
+kind='area'
+area_kind='fixture'
+rect=[0,0,20,20]
+"#,
+        );
+        let result = expand(&profile, "quest_reward", 1, &root, &BTreeMap::new());
+        assert!(result.bindings.iter().any(|entry| entry.path == "group_0/area_0"
+            && entry.requirement == Requirement::Required
+            && entry.node.as_deref() == Some(&[0, 0])));
+    }
+
+    // HUD-008 (Q-1276): a path binding `P/C` resolves by the whole path's `ids` value (rule 1), else the
+    // last step's value containing `/` (rule 2), else `P` as a single ID and each later step among the
+    // direct children by its `ids` value without `/` or its canonical ID (rule 3).
+    #[test]
+    fn hud_008_path_bindings_resolve_by_whole_path_last_step_then_panel_steps() {
+        let profile = profile(
+            &[(
+                "profile/ui/quests_party.toml",
+                r#"
+[nqp.windows.quest_reward.ids]
+group_0='fixture_box'
+area_0='cell'
+'group_1/area_1'='spare/slot'
+area_2='spare/other'
+"#,
+            )],
+            "'quests_party_ui'",
+        );
+        let area = |id: &str| {
+            format!(
+                "[[root.children.children]]\nid='{id}'\nkind='area'\narea_kind='fixture'\nrect=[0,0,20,20]\n"
+            )
+        };
+        let group = |id: &str| format!("[[root.children]]\nid='{id}'\nkind='window'\nrect=[0,0,40,40]\n");
+        let mut children = String::new();
+        for (panel, cells) in [
+            ("fixture_box", ["area_0", "cell"].as_slice()),
+            ("group_1", ["area_1"].as_slice()),
+            ("spare", ["slot", "other"].as_slice()),
+            ("group_2", ["area_2"].as_slice()),
+            ("group_3", ["area_3"].as_slice()),
+        ] {
+            children.push_str(&group(panel));
+            for cell in cells {
+                children.push_str(&area(cell));
+            }
+        }
+        let result = expand(&profile, "quest_reward", 1, &fixture(&children), &BTreeMap::new());
+        for (path, node) in [
+            // Rule 3: the panel by its `ids` value, then the step by its value among its children.
+            ("group_0/area_0", [0, 1]),
+            // Rule 1: the whole path's value, from the window root, over the canonical path.
+            ("group_1/area_1", [2, 0]),
+            // Rule 2: the last step's value contains `/`: from the window root.
+            ("group_2/area_2", [2, 1]),
+            // No mapping: canonical IDs.
+            ("group_3/area_3", [4, 0]),
+        ] {
+            assert_eq!(resolved_path(&result, path), Some(&node[..]), "{path}");
+        }
+    }
+
+    // FAM-001 (T-FAM-01): familiar windows resolve their controls among the descendants (case ignored) of
+    // `fam.windows.<window>.search`, through `.ids`; a numbered run ends at the first missing number, nation
+    // images are each looked up alone, and missing controls are listed (LAY-060).
+    #[test]
+    fn fam_001_familiar_windows_resolve_controls_through_id_maps_and_list_missing_ones() {
+        let nested = |id: &str, kind: &str| {
+            fixture_control(id, kind).replace("[[root.children]]", "[[root.children.children]]")
+        };
+        let mut children = String::from("[[root.children]]\nid='panel'\nkind='window'\nrect=[0,0,90,90]\n");
+        for (id, kind) in [
+            ("fixture_level", "text"),
+            ("TXT_PROGRESS", "text"),
+            ("txt_attack", "text"),
+            ("txt_defence", "text"),
+            ("txt_resist_0", "text"),
+            ("txt_resist_1", "text"),
+            ("txt_resist_3", "text"),
+            ("txt_name", "text"),
+            ("txt_hp", "text"),
+            ("txt_mp", "text"),
+            ("txt_satiety", "text"),
+            ("bar_hp", "progress"),
+            ("bar_mp", "progress"),
+            ("bar_satiety", "progress"),
+            // The wrong kind does not bind.
+            ("bar_progress", "text"),
+        ] {
+            children.push_str(&nested(id, kind));
+        }
+        // Outside the search group: not found.
+        children.push_str(&fixture_control("img_familiar", "image"));
+        let root = fixture(&children);
+        let profile = profile(
+            &[(
+                crate::engine::familiar_profile::FILE,
+                "[fam.windows.familiar_state]\nsearch = ['panel']\n[fam.windows.familiar_state.ids]\ntxt_level = 'fixture_level'",
+            )],
+            "'companions_ui'",
+        );
+        let result = expand(&profile, "familiar_state", 1, &root, &BTreeMap::new());
+        assert_eq!(resolved_path(&result, "txt_level"), Some(&[0, 0][..]));
+        assert_eq!(resolved_path(&result, "txt_progress"), Some(&[0, 1][..]));
+        assert_eq!(resolved_path(&result, "txt_resist_1"), Some(&[0, 5][..]));
+        assert!(
+            !result.bindings.iter().any(|entry| entry.path == "txt_resist_3"),
+            "the run ends at the first missing number"
+        );
+        assert_eq!(
+            result.missing_required().collect::<Vec<_>>(),
+            ["bar_progress", "img_familiar"]
+        );
+
+        // Without the search path the whole window is searched; nation images are sparse.
+        let mut children = String::new();
+        for (id, kind) in [
+            ("img_nation_0", "image"),
+            ("img_nation_2", "image"),
+            ("txt_name", "text"),
+            ("txt_level", "text"),
+            ("txt_hp", "text"),
+            ("txt_mp", "text"),
+            ("txt_progress", "text"),
+            ("txt_message", "text"),
+            ("list_commands", "list"),
+        ] {
+            children.push_str(&fixture_control(id, kind));
+        }
+        let root = fixture(&children);
+        let result = expand(&profile, "companion_commands", 1, &root, &BTreeMap::new());
+        assert_eq!(resolved_path(&result, "img_nation_0"), Some(&[0][..]));
+        assert_eq!(resolved_path(&result, "img_nation_2"), Some(&[1][..]));
+        assert_eq!(resolved_path(&result, "list_commands"), Some(&[8][..]));
+        assert!(
+            result
+                .missing_optional()
+                .any(|entry| entry == ("img_nation_1", "FAM-070"))
+        );
+        assert_eq!(result.missing_required().collect::<Vec<_>>(), ["btn_close"]);
+    }
+
+    #[test]
+    fn stance_and_board_work_bindings_follow_profile_data() {
+        let profile = profile(&[], "");
+        let root = fixture(
+            r#"
+[[root.children]]
+id='group_layout_0'
+kind='window'
+rect=[0,0,40,40]
+"#,
+        );
+        let tables = BTreeMap::from([
+            (
+                "companion_kinds".into(),
+                table(
+                    "companion_kinds",
+                    r#"
+[[row]]
+id=1
+key='test_helper'
+role='familiar'
+template=1
+stances=['protect']
+[[row]]
+id=2
+key='test_guard'
+role='guard'
+template=2
+stances=['hold']
+"#,
+                ),
+            ),
+            (
+                "board_sections".into(),
+                table(
+                    "board_sections",
+                    r#"
+[[row]]
+section=1
+group='group_one'
+prefix='row_'
+rows=2
+[[row]]
+section=2
+group='group_two'
+prefix='row_'
+rows=2
+value_text='fixture.work'
+"#,
+                ),
+            ),
+        ]);
+        let result = expand(&profile, "familiar_bar", 1, &root, &tables);
+        let stances: Vec<_> = result
+            .missing_required()
+            .filter(|path| path.contains("stance"))
+            .collect();
+        assert_eq!(stances, ["group_layout_0/btn_stance_protect"]);
+        let result = expand(&profile, "vote_board", 1, &root, &tables);
+        let missing: Vec<_> = result.missing_required().collect();
+        assert!(missing.contains(&"group_one/row_id_1"));
+        assert!(missing.contains(&"group_two/row_work_1"));
+        assert!(
+            !result
+                .bindings
+                .iter()
+                .any(|entry| entry.path.starts_with("group_one/row_work"))
+        );
+        assert!(!missing.contains(&"nation_image_1"));
+    }
+
+    #[test]
+    fn optional_bindings_cite_their_spec_rule() {
+        let profile = profile(&[], "");
+        let root = fixture("");
+        let tables = BTreeMap::new();
+        let index = WindowTable::new(&profile, &tables);
+        let mut count = 0;
+        for name in index.names() {
+            for binding in index.expand(name, 1, &root).bindings {
+                if let Requirement::Optional { rule } = binding.requirement {
+                    assert!(!rule.is_empty(), "{name}/{}", binding.path);
+                    count += 1;
+                }
+            }
+        }
+        assert!(count > 0);
+    }
+
+    #[test]
+    fn vitals_bars_skip_effect_only_layers() {
+        let effects = table("effects", "[[row]]\nid=12");
+        let profile = profile_with_source(
+            MemorySource::new().with("tables/effects.cstbl", effects.as_bytes()),
+            &[(
+                "profile/hud.toml",
+                "[vitals]\nlayers=[{control='',layer=7,effect=12},{control='fixture_layer',layer=8}]",
+            )],
+            "'hud'",
+        );
+        let root = written_fixture(&fixture_control("fixture_layer", "progress"));
+        for name in ["hp_bar", "target_bar"] {
+            let result = expand(&profile, name, 1, &root, &BTreeMap::new());
+            assert!(
+                !result.bindings.iter().any(|entry| entry.path.is_empty()),
+                "{name}"
+            );
+            assert!(result.bindings.iter().any(|entry| entry.path == "fixture_layer"
+                && entry.kind == Kind::Progress
+                && entry.requirement == Requirement::Required
+                && entry.node.as_deref() == Some(&[0])));
+        }
+    }
+
+    #[test]
+    fn loot_allows_layouts_without_close_take_all_or_money_text() {
+        let profile = profile(&[], "");
+        let root = written_fixture(&fixture_control("fixture_background", "image"));
+        let result = expand(&profile, "loot", 1, &root, &BTreeMap::new());
+        assert_eq!(result.missing_required().count(), 0);
+        assert_eq!(
+            result.missing_optional().collect::<Vec<_>>(),
+            [
+                ("btn_close", "MAP-417"),
+                ("btn_take_all", "MAP-417"),
+                ("text_money", "IWN-095"),
+            ]
+        );
+
+        let mapped = self::profile(
+            &[
+                (
+                    "profile/ui/items.toml",
+                    "[iwn.windows.loot.ids]\nbtn_close=''\nbtn_take_all='fixture_collect'",
+                ),
+                (
+                    "strings/en/items.toml",
+                    "[items]\ncannot_equip='Cannot equip'\ndestroy_confirm='Destroy?'\n[items.count]\nquantity='Quantity'",
+                ),
+            ],
+            "",
+        );
+        let result = expand(&mapped, "loot", 1, &root, &BTreeMap::new());
+        assert_eq!(result.missing_required().collect::<Vec<_>>(), ["btn_take_all"]);
+        assert_eq!(
+            result.missing_optional().collect::<Vec<_>>(),
+            [("text_money", "IWN-095")]
+        );
+    }
+
+    #[test]
+    fn npc_menus_bind_fallback_captions_and_close_buttons_when_present() {
+        let profile = profile(&[], "");
+        let tables = BTreeMap::from([(
+            "npc_menus".into(),
+            table(
+                "npc_menus",
+                r#"
+[[row]]
+id=1
+window='fixture_menu'
+choices=[{control='fixture_exit',label_control='fixture_label',action='close'}]
+[[row]]
+id=2
+window='fixture_titled_menu'
+choices=[{control='btn_close',action='close'}]
+[[row]]
+id=3
+window='fixture_titled_menu'
+title='fixture.greeting'
+[[row]]
+id=4
+window='fixture_escape_menu'
+choices=[{control='fixture_open',action='shop'}]
+"#,
+            ),
+        )]);
+        let windows = WindowTable::new(&profile, &tables);
+        let choices = fixture_control("fixture_exit", "button") + &fixture_control("fixture_label", "text");
+        let root = written_fixture(&choices);
+        let result = windows.expand("fixture_menu", 1, &root);
+        assert_eq!(result.missing_required().count(), 0);
+        assert_eq!(
+            result.missing_optional().collect::<Vec<_>>(),
+            [("Text_Title", "IWN-061"), ("btn_close", "IWN-061")]
+        );
+
+        let root = written_fixture(
+            &(choices + &fixture_control("Text_Title", "text") + &fixture_control("btn_close", "button")),
+        );
+        let result = windows.expand("fixture_menu", 1, &root);
+        assert_eq!(resolved_path(&result, "Text_Title"), Some([2].as_slice()));
+        assert_eq!(resolved_path(&result, "btn_close"), Some([3].as_slice()));
+
+        let result = windows.expand("fixture_titled_menu", 1, &written_fixture(""));
+        assert_eq!(
+            result.missing_required().collect::<Vec<_>>(),
+            ["Text_Title", "btn_close"]
+        );
+
+        let root = written_fixture(&fixture_control("fixture_open", "button"));
+        let result = windows.expand("fixture_escape_menu", 1, &root);
+        assert_eq!(result.missing_required().count(), 0);
+        assert!(
+            result
+                .missing_optional()
+                .any(|entry| entry == ("btn_close", "IWN-061"))
+        );
+    }
+
+    #[test]
+    fn count_dialog_binds_controls_at_the_root_without_a_wrapper() {
+        let profile = profile(&[], "");
+        let children = [
+            ("edit_trade", "entry"),
+            ("area_trade_icon", "area"),
+            ("String_PersonTradeEdit_Msg", "text"),
+            ("btn_ok", "button"),
+            ("btn_cancel", "button"),
+        ]
+        .into_iter()
+        .map(|(id, kind)| fixture_control(id, kind))
+        .collect::<String>();
+        let root = written_fixture(&children);
+        let result = expand(&profile, "count_dialog", 1, &root, &BTreeMap::new());
+        assert_eq!(result.missing_required().count(), 0);
+        assert_eq!(
+            result.missing_optional().collect::<Vec<_>>(),
+            [("base_tradeedit", "IWN-001")]
+        );
+        assert_eq!(resolved_path(&result, "edit_trade"), Some([0].as_slice()));
+
+        let nested = fixture_control("base_tradeedit", "window")
+            + &children.replace("[[root.children]]", "[[root.children.children]]");
+        let root = written_fixture(&nested);
+        let result = expand(&profile, "count_dialog", 1, &root, &BTreeMap::new());
+        assert_eq!(result.missing_optional().count(), 0);
+        assert_eq!(result.missing_required().count(), 0);
+        assert_eq!(
+            resolved_path(&result, "base_tradeedit/edit_trade"),
+            Some([0, 0].as_slice())
+        );
+    }
+
+    #[test]
+    fn service_controls_follow_the_services_using_each_window() {
+        let profile = profile(&[], "");
+        let tables = BTreeMap::from([(
+            "item_services".into(),
+            table(
+                "item_services",
+                r#"
+[[row]]
+id=1
+key='plain'
+window='plain_service'
+[[row]]
+id=2
+key='with_preview'
+window='preview_service'
+preview=true
+text='required'
+"#,
+            ),
+        )]);
+        let root = fixture("");
+        let plain = expand(&profile, "plain_service", 1, &root, &tables);
+        assert!(plain.missing_required().any(|path| path == "btn_ok"));
+        assert!(
+            !plain
+                .bindings
+                .iter()
+                .any(|entry| entry.path == "btn_review" || entry.path == "edit_name")
+        );
+        assert!(
+            plain
+                .missing_optional()
+                .any(|entry| entry == ("btn_cancel", "IWN-001"))
+        );
+        let preview = expand(&profile, "preview_service", 1, &root, &tables);
+        let missing: Vec<_> = preview.missing_required().collect();
+        assert!(missing.contains(&"btn_review"));
+        assert!(missing.contains(&"edit_name"));
+        assert!(!missing.contains(&"btn_start"));
+    }
+
+    #[test]
+    fn skill_tabs_are_required_for_the_playing_class_and_slot_count_is_required() {
+        let profile = profile(
+            &[
+                (
+                    "profile/skills.toml",
+                    r#"
+[window]
+show=[
+    {classes=[7], controls=['fixture_banner']},
+    {classes=[8], controls=['fixture_other_banner']},
+]
+ids={fixture_other_banner='fixture_unavailable'}
+"#,
+                ),
+                ("strings/en/skills.toml", "'skills.class.offer'='Fixture offer'"),
+            ],
+            "'skills'",
+        );
+        let tables = BTreeMap::from([(
+            "skill_trees".into(),
+            table(
+                "skill_trees",
+                r#"
+[[row]]
+id=1
+label='fixture.first'
+classes=[7]
+button=0
+[[row]]
+id=2
+label='fixture.second'
+classes=[8]
+button=1
+"#,
+            ),
+        )]);
+        let root = fixture("");
+        let window = WindowTable::new(&profile, &tables);
+        assert!(window.depends_on_class("skills"));
+        assert!(window.depends_on_class("class_change"));
+        assert!(!window.depends_on_class("hp_bar"));
+        assert!(!window.depends_on_class("fixture_unknown"));
+        let result = window.expand_for_class("skills", 2, Some(7), &root);
+        let missing: Vec<_> = result.missing_required().collect();
+        assert!(missing.contains(&"tab_0"));
+        assert!(missing.contains(&"fixture_banner"));
+        assert!(!missing.contains(&"fixture_other_banner"));
+        assert!(!result.bindings.iter().any(|entry| entry.path == "tab_1"));
+        assert!(missing.contains(&"page_points_1"));
+        assert!(!missing.contains(&"page_points_2"));
+        assert!(missing.contains(&"slot_5"));
+        assert!(!missing.contains(&"slot_6"));
+    }
+    #[test]
+    fn fold_mappings_are_checked_only_for_styles_selected_by_the_profile() {
+        let profile = profile(
+            &[(
+                "profile/wkc.toml",
+                r#"
+[wkc.strip]
+styles=['quest','notice']
+foldable=[]
+fold_carriers=['quest']
+[wkc.windows.event_strip_quest.ids]
+btn_fold='fixture_fold'
+btn_unfold='fixture_unfold'
+[wkc.windows.event_strip_notice.ids]
+btn_fold='fixture_missing'
+"#,
+            )],
+            "'wkc'",
+        );
+        let root = fixture(
+            r#"
+[[root.children]]
+id='fixture_fold'
+kind='button'
+rect=[0,0,10,10]
+[[root.children]]
+id='fixture_unfold'
+kind='button'
+rect=[0,0,10,10]
+"#,
+        );
+        let tree = LayoutTree::new(&root);
+        let quest = foundation::expand(&tree, &profile, "event_strip_quest", 1, None);
+        for path in ["btn_fold", "btn_unfold"] {
+            assert!(quest.bindings.iter().any(|entry| entry.path == path
+                && entry.requirement == Requirement::Required
+                && entry.node.is_some()));
+        }
+        let notice = foundation::expand(&tree, &profile, "event_strip_notice", 1, None);
+        assert!(
+            !notice
+                .bindings
+                .iter()
+                .any(|entry| matches!(entry.path.as_str(), "btn_fold" | "btn_unfold"))
+        );
+    }
+}

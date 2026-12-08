@@ -1,0 +1,94 @@
+# TST-040 unit-test rule (Q-1545): the backlog ratchet. docs/testing.md, section 6.
+#
+# Each ID is a behaviour row of docs/trace.toml that lists no TST-007 unit test and has no
+# `unit = "none" | "n/a"` mark. The trace check fails on a gap not listed here, and on a listed ID
+# that is no longer a gap: when a row gains a unit test or a mark, delete its line. Never add one.
+# 690 rows when the rule arrived (spec fad3530): client 301, server 389.
+
+# 02-architecture.md (client)
+
+# 03-platform.md (client)
+
+# 10-content-model.md (client)
+
+# 11-tables.md (client)
+
+# 12-strings-fonts.md (client)
+
+# 13-textures.md (client)
+
+# 14-meshes.md (client)
+
+# 15-characters.md (client)
+
+# 16-terrain.md (client)
+
+# 17-zones.md (client)
+
+# 18-environment.md (client)
+
+# 19-effects.md (client)
+
+# 1A-ui-layouts.md (client)
+
+# 1B-audio-formats.md (client)
+
+# 1D-items-looks.md (client)
+
+# 20-engine-core.md (client)
+
+# 21-renderer.md (client)
+
+# 22-world-rendering.md (client)
+
+# 23-animation-runtime.md (client)
+
+# 24-effects-runtime.md (client)
+
+# 27-input-camera.md (client)
+
+# 29-hud.md (client)
+
+# 2A-entities.md (client)
+
+# 2C-item-windows.md (client)
+
+# 2D-skills.md (client)
+
+# 2I-familiars.md (client)
+
+# 30-transport.md (server)
+
+# 31-session-flow.md (server)
+
+# 32-messages.md (server)
+
+# 40-server.md (server)
+
+# 41-accounts.md (server)
+
+# 42-characters.md (server)
+
+# 45-abuse-limits.md (server)
+
+# 46-items-server.md (server)
+
+# 47-skills-server.md (server)
+
+# 49-clans-social-server.md (server)
+
+# 4A-war-server.md (server)
+
+# 4C-familiars-server.md (server)
+
+# 4D-merchants-mall-server.md (server)
+
+# 4E-item-extras-server.md (server)
+
+# 4F-boards-leftovers-server.md (server)
+
+# 4G-server-data.md (server)
+
+# 70-hosting.md (server)
+
+# 71-launcher.md (server)

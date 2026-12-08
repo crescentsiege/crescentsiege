@@ -1,0 +1,7 @@
+name = "test.complete-profile"
+version = "1.0.0"
+
+[roles]
+both = ["profile/companions.toml", "profile/item_extras.toml", "profile/quests_party.toml", "profile/stalls.toml"]
+server = ["tables/mall_offers.toml", "tables/fortune_weights.toml", "profile/world/companions.toml", "profile/world/helper.toml", "profile/world/item_extras.toml", "profile/world/quests_party.toml", "profile/world/stalls.toml", "profile/world/boards.toml", "profile/world/war.toml"]
+client = ["profile/ui/companions.toml", "profile/ui/stalls.toml", "profile/ui/item_extras.toml", "tables/preview_items.toml", "tables/fortune_cards.toml", "profile/entities/*.toml", "profile/ui/items.toml", "profile/ui/quests_party.toml", "profile/ui/helper.toml", "profile/ui/boards.toml", "textures/fixture.png", "textures/familiar-lock.ktx2"]

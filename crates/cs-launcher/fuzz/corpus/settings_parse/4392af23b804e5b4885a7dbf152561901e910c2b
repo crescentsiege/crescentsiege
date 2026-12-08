@@ -1,0 +1,15 @@
+format = 1
+langetry_s = 1
+
+[[realm]]
+id = "alpha"
+bel = "Alpha"
+source = "file:																	\\e					m"
+
+[[realm]]
+id = "bravo"
+label = "										\\e					m"
+
+[[realm]]
+id = "bravo"
+label = "										"

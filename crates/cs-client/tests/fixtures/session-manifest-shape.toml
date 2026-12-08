@@ -1,0 +1,98 @@
+id = "session/example"
+kind = "session"
+zone = "town"
+zone_row = 1
+
+[viewport]
+width = 1024
+height = 768
+
+[session]
+steps = "steps.toml"
+rate = 1
+video = "frames/frame-%05d.png"
+recorded_frames = 1
+unique_frames = 1
+frames = 1
+draw_rate = 1.5
+checkpoints = "checkpoints.csv"
+traffic = "traffic.csv"
+frame_times = "frames.csv"
+
+[session.start]
+time_of_day = "22:02"
+weather = [{ t = 1.5, type = 1, amount = 1 }]
+hotkey_page = 1
+hotkeys = [{ page = 1, slot = 1, skill = 1 }, { page = 1, slot = 1, skill = 1 }]
+
+[session.start.camera]
+yaw = 1.5
+pitch = 1.5
+distance = 1.5
+
+[session.start.character]
+nation = "nation_a"
+race = 1
+race_name = "text"
+class = 1
+class_name = "text"
+level = 1
+hp = 1
+mp = 1
+skills = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+bag = [[0, 1, 9999], [1, 1, 5]]  # [slot, item, count]
+gold = 1
+zone = 1
+position = [0.0, 0.0, 0.0]
+heading = 1.5
+equipment = [["upper", 1], ["hands", 1]]  # [converted slot key, item]
+
+[session.start.character.skill_points]
+tree_a = 1
+tree_b = 2
+
+[settings]
+
+
+[settings.video]
+texture_quality_characters = "text"
+texture_quality_objects = "text"
+texture_quality_terrain = "text"
+shadows = true
+resolution = [1, 1]
+view_distance = 1
+window_mode = "text"
+
+[settings.audio]
+effect_distance = 1
+music = false
+effects = false
+
+[settings.custom]
+sound_duplicate = false
+
+[settings.effects]
+primitive_limit = 1
+weapon_effects = true
+
+[settings.interface]
+cursor = "text"
+
+[[mask]]
+rect = [864, 0, 160, 72]
+reason = "text"
+
+[[mask]]
+rect = [756, 580, 250, 125]
+reason = "text"
+t = [15.0, 104.0]
+
+[[checkpoint]]
+name = "text"
+mask = [[1, 1, 1, 1], [1, 1, 1, 1]]
+reason = "text"
+
+[[checkpoint]]
+name = "text"
+mask = [[1, 1, 1, 1], [1, 1, 1, 1]]
+reason = "text"

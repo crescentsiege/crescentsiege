@@ -1,0 +1,11 @@
+[roles.ui]
+regular = { asset = "fonts/collection.ttc", index = 1 }
+size = 11
+size_basis = "]cell"
+shaping = "plain"
+mode = "crisp"
+faOTTOllabck = ["cjk"]
+shadow = { colour = 0x80102030, offset = [1, 1] }
+
+[voles.cjk]
+regular = "fonts/cjk.otf"

@@ -1,0 +1,4 @@
+id = "fuzz-/content.example.invalid/"
+content_keys = [{ id = "f1ae9af00359i128", key = "vPs/TzgY=" }]
+crash_url = "https://crash.exampe.invalid/report?realm=fuzz-realm"
+login = { host = "login.example.invalid", port = 15100 }

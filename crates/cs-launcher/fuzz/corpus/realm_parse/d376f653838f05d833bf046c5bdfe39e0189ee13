@@ -1,0 +1,11 @@
+id = "f-zzurealm"
+name = "Synthetialm"
+content_url = "https://Content.examplnv@lid/"
+content_keys = []
+build_url = "https://build.(xample.invalid/"
+build_keys = []
+login = { host = "login.pemlaex.invalid", port = 15100 }
+tls_pins = [
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    "//////////////////////////////////////////8=",
+]

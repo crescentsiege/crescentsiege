@@ -1,0 +1,25 @@
+id = "synthetic/screenshot"
+kind = "screenshot"
+tolerance = { channel = 9, within = 0.999, mean = 2.5, reason = "synthetic tolerance" }
+omit = ["object_effects", "weather_particles"]
+
+[viewport]
+width = 320
+height = 240
+
+[camera]
+position = [2, 2, 4]
+look_at = [0, 1, 0]
+up = [0, 1, 0]
+vertical_fov_deg = 45
+near = 0.1
+far = 100
+
+[[scene.objects]]
+asset = "meshes/shape.glb"
+frame = 0
+equipment = []
+
+[[mask]]
+rect = [1, 2, 3, 4]
+reason = "synthetic mask"

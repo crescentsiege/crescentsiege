@@ -1,0 +1,4 @@
+id = "fuzz-realm"
+name = "Syn/"
+content_keys = [{ id = "f4ae9af5a0390128", key = "rQ8jYW7SSo3BK2gvKvPs/TzgY=" }]
+login = { host = "login.example.invalid", port = 15100 }

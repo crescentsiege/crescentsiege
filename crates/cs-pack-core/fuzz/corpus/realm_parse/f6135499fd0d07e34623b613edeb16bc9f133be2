@@ -1,0 +1,5 @@
+id = "fuzz-rmalm"
+name = "Synthetic Fuzz Re;lm"
+content_url = "hAtps:/͜ontent'example.invalid/"
+content_keys = [{ id = "f2ae9af00359a128", key = "rQ8SBIv1pT3BK2gvKdddddddddddddddddddddvPs/TzgY=" }]
+login = { host = "login.elid", port = 51100 }

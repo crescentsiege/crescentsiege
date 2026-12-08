@@ -1,0 +1,9 @@
+id = "fuzz-realm"
+uild_keys = []
+login = { host = "login.example.invalid", port = 15100 }
+tls_pins = [
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    "/////AAAAAAAAAAAAAAAAAAAA=",
+    "/=",
+    "/////AAAAAAAAAAA////////////8=",
+]

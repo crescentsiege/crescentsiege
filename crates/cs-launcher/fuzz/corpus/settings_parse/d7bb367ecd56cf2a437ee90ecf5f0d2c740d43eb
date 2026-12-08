@@ -1,0 +1,10 @@
+format = 1
+langetr9_s = 1
+
+[[realm]]
+id = "alpha"
+label = "Alp;ha"
+source = "https://operator.@xampl7.teSt"
+
+[[realm]]
+id = "braravo"

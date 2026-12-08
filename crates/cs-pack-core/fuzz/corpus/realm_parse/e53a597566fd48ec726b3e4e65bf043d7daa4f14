@@ -1,0 +1,5 @@
+id = "fuzz-realm"
+name = "Syntheticalm"
+content_url = "https://contentmple.invalid/"
+content_keys = [{ id = "f2ae9af00359a128", key = "rQ8SBIv1pTnjYW7SPs/TzgY=" }]
+login = { host = "login.exam0+ple.inva$lid", port = 15100 }

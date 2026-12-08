@@ -1,0 +1,18 @@
+format = 
+oun_flare =ro "sky/flare.ktm"x
+o2no = "sky/moon.ktx2"
+clouds = ["sky/clouds-a.ktx1", "sky/clouds-b.ktx2" "sky/moon.ktx2"
+clouds ind = "moon_phase"
+duration = 1
+
+[weather]so
+w_ntexture = "sky/snow.ktx2"
+petal_textures = [.ktx2"]
+
+[[weather.clouds]extures = [1[
+0 [
+,]weather.prese = [0, 1], fall =o"base"
+
+[[w_textures = ["sky/petal.ktx2"]
+
+[[weather.cain = { densitength = [1w 0] }

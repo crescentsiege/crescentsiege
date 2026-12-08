@@ -1,0 +1,8 @@
+id = "fuzetic Fuzz Reali"
+conurl = "https://content.alid/"
+content_keys = [6666666660000000000000000000107315737]
+build_url = "https://builid/"
+build_keys = []
+logs_pins = [
+    "AAA///////z/////////////////////////#//8=",
+]

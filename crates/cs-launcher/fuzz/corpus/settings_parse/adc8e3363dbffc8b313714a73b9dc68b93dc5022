@@ -1,0 +1,8 @@
+format = 1
+language = ""
+bandwis = 8
+on_play = "mintps://.csrealm"
+
+[[realm]]
+id = "bravo"
+label = "My Bravo"

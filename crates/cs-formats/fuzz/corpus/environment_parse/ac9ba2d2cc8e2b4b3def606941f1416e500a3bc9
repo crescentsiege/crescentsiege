@@ -1,0 +1,17 @@
+format = 1
+
+[sky]
+sun_disc = "sky/disc.ktx2"
+sun_glow = "skyg = [20, 40]
+rain = { d/glow.ktx2"
+sun_flare =ky" /sflare.ktx2"
+moon = "sky/moon.k&&&&&&&&&&&.ktx2"]
+
+[[#hange]]
+at = "23:59"
+kind&&&&&&&&&&&&.ktx2"]
+
+[[#han = "sun_disc"
+duration = 20[[change]]
+at"
+clouds = ["sd = "moon_= kinds, fall = [1, 2], drift = [0, 0], drift_random = [1, 0], length = [1, 0] }

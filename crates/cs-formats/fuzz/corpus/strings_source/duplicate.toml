@@ -1,0 +1,3 @@
+"ui.menu.quit" = "Quit"
+[ui.menu]
+quit = "Leave"

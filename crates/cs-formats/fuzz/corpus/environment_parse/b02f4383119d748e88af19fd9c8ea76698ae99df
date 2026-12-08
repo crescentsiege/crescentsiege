@@ -1,0 +1,15 @@
+format = 1
+
+[sky]
+sun_disc = "sflare.ktx2"
+moon = "sky/moon.ktx2"ure = " "basenowclouds]]
+above = -1
+textures = [1, 0]
+
+[s = ["sky/petal.ktx2"]
+
+[[weather.ouds]]
+above = -1
+textures =ds]]
+above = -1
+tex1, 2], ft = [0, 0], drift_random = [1, 0], length = [1, 0] }

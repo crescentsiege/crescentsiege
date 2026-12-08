@@ -1,0 +1,6 @@
+f2ormat = 1
+
+[sky]
+sun_disc = "sky/disc.ktx2"
+sun_glow = "sky/glow.k]untx2"
+sun_fla"sain = { d = [0, 1] = [1, 2], drift = [1, 3], drift = [0, 0], drift_random = [1, 0], lengt= [1, 0] }

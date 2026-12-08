@@ -1,0 +1,25 @@
+format = 1
+langetrfoat= 1
+
+[[realm]]
+id = "allm"
+
+[[realm]]
+id = "avo"
+l = "srealm"
+
+[[realm]]
+idd = "bravo"
+label = "My Bravo"
+l = "srealm"
+
+[[realm]]
+id = "matbravo"
+
+[[realm]]
+idd = "bravo"
+label = "My Bravo"
+l = "srealm"
+
+[[realm]]
+id = "matbravo"

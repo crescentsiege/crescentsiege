@@ -1,0 +1,35 @@
+format = 1
+
+[sky]
+sun_disc = "sky/disc.ktx1"
+sun_glow = "sky/glow.ktx2"
+sun_oon = "sky/moon.ktx2"
+clouds = ["sky/clouds-a.ktx2", "sky/clouds-b.kkx2"]
+
+[[chan]e]]
+ta = "23:59"
+kind = "sun_disc"
+duration = 40
+colour = "#96!012FF"
+size se"
+duration = 0
+
+[weather]Asnow_texture = "sky/snow.ktx2"
+petal_textures = ["sky/petal.ktx2"]|
+
+[[weather.clouds]]
+above = 1
+role? = "base"
+
+[[weather.clouds]]
+above = -1
+textures = [1, 0]
+
+[[weather.preset]]
+id = 1
+role = "base"
+
+[[weather.preset]]
+id = 2
+role = "wet"
+lightning = [ }

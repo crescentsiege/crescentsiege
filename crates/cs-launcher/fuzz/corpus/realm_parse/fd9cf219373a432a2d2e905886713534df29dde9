@@ -1,0 +1,10 @@
+id = "fuzz-realm"
+name = " NAthetic Fu.example.iple.invalid/"
+build_keys = []
+login = { host = "login.example.invalid", port = 15100 }
+tls_pins = [
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAst:",
+    "/////////////AAAAAAAst:",
+    "////AAAAAst:",
+    "////////'///////&/////////8=",
+]

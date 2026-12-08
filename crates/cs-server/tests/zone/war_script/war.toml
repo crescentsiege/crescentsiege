@@ -1,0 +1,68 @@
+commander_duty = 3
+
+[points]
+month_reset = false
+
+[[war]]
+id = 7
+name = "war14.name"
+zones = [2]
+nations = [1, 2]
+cap = 12
+commanders = 1
+hostility = 2
+victory = ["keepers", "fewer_dead"]
+timer = { kind = 1, slot = 0 }
+
+[war.notices]
+opened = "war14.opened"
+victory = "war14.victory"
+won = "war14.won"
+lost = "war14.lost"
+no_winner = "war14.no_winner"
+closing = "war14.closing"
+banish = "war14.banish"
+commanders = "war14.commanders"
+commander_killed = "war14.commander_killed"
+no_commanders = "war14.no_commanders"
+capture = "war14.capture"
+objective_own = "war14.objective_own"
+objective_other = "war14.objective_other"
+
+[[war.closing]]
+at = 0
+action = "decide"
+
+[[war.closing]]
+at = 0
+action = "announce"
+text = "closing"
+
+[[war.closing]]
+at = 18
+action = "announce_result"
+
+[[war.closing]]
+at = 48
+action = "announce"
+text = "banish"
+
+[[war.closing]]
+at = 60
+action = "demote"
+
+[[war.closing]]
+at = 60
+action = "banish"
+
+[[war.closing]]
+at = 60
+action = "rewards"
+
+[[war.closing]]
+at = 60
+action = "despawn"
+
+[[war.closing]]
+at = 120
+action = "end"

@@ -1,0 +1,36 @@
+[package]
+name = "cs-proto"
+description = "Protocol schema, generated message types, framing and codecs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+default = []
+schema = ["dep:serde", "dep:toml"]
+# Test support: proptest strategies for every schema type and message (T-MSG-01).
+proptest-strategies = ["dep:proptest"]
+
+[dependencies]
+proptest = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+thiserror.workspace = true
+toml = { workspace = true, optional = true }
+zstd = { workspace = true }
+
+[build-dependencies]
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+cs-proto = { path = ".", features = ["schema", "proptest-strategies"] }
+proptest.workspace = true
+toml.workspace = true
+allocation-counter = "0.8.1"

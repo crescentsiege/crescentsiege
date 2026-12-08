@@ -1,0 +1,1945 @@
+use std::sync::Arc;
+
+use cs_formats::character::{ClipTable, Skeleton, Timeline, clips, descriptor};
+use cs_profile::engine::entities::{AnimationBinding, AnimationKind, ClipChoice, ClipReference, WeaponKind};
+
+use super::{
+    anim::{Bindings, Model},
+    sound::{Action, Event, StrikeReaction},
+    strike::{Attack, AttackKind, Outcome},
+    *,
+};
+
+fn spawn(id: u32, kind: Kind, state: u32) -> Spawn {
+    Spawn {
+        id,
+        kind,
+        template: 3,
+        name: String::new(),
+        position: Vec3::new(id as f32, 1.0, 0.0),
+        heading: 0.0,
+        nation: 1,
+        level: 1,
+        hp_pct: 100,
+        state,
+        outfit: Outfit::default(),
+        player: (kind == Kind::Player).then_some(Player { race: 1, class: 1 }),
+        social: (kind == Kind::Player).then(SocialTag::default),
+        standing: None,
+        companion: None,
+        zone_object: None,
+        arrival: None,
+    }
+}
+
+fn traits(hostile: bool) -> Traits {
+    Traits {
+        speeds: Speeds {
+            walk: 2.0,
+            run: 5.0,
+            back: 2.0,
+        },
+        template_object: None,
+        turns: true,
+        look: Some(1),
+        model: Some("characters/hero/hero.cschr".into()),
+        scale: 1.0,
+        height: 1.8,
+        look_height: None,
+        look_radius: None,
+        radius: 0.5,
+        reach_radius: None,
+        death_effect: Some(17),
+        remove_on_death: false,
+        look_opacity: 0.8,
+        hostile,
+        platform: false,
+        sounds: OutfitSounds {
+            movement: 2,
+            death: [3, 3],
+            ..Default::default()
+        },
+    }
+}
+
+fn store(settings: EntitySettings) -> EntityStore {
+    let mut store = EntityStore::new(settings, SpeedLimits::default());
+    store
+        .enter(spawn(1, Kind::Player, 0), traits(false), 0.0)
+        .unwrap();
+    store.spawn(spawn(2, Kind::Npc, 0), traits(false), 0.0).unwrap();
+    store
+        .spawn(spawn(3, Kind::Monster, 0), traits(true), 0.0)
+        .unwrap();
+    store.entered();
+    store
+}
+
+struct Fixture {
+    skeleton: Skeleton,
+    timeline: Timeline,
+    clips: Arc<ClipTable>,
+    layers: descriptor::Layers,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let files = cs_testdata::build_files().unwrap();
+        let bytes = |suffix: &str| {
+            files
+                .iter()
+                .find(|(name, _)| name.ends_with(suffix))
+                .unwrap()
+                .1
+                .as_slice()
+        };
+        Self {
+            skeleton: Skeleton::from_slice(bytes("/hero.skel.glb")).unwrap(),
+            timeline: Timeline::from_slice(bytes("/hero.timeline.glb")).unwrap(),
+            clips: Arc::new(clips::parse(bytes("/hero.csclips")).unwrap()),
+            layers: descriptor::parse(bytes("/hero.cschr")).unwrap().layers,
+        }
+    }
+
+    fn runtime(&self) -> Animation<'_> {
+        Animation::new(
+            &self.skeleton,
+            &self.timeline,
+            &self.clips,
+            0,
+            &self.layers,
+            SpeedLimits::default(),
+        )
+        .unwrap()
+    }
+
+    fn model(&self, look: u32, weapon: &str) -> Model {
+        Model {
+            asset: Arc::from("synthetic character"),
+            clips: Arc::clone(&self.clips),
+            look: Some(look),
+            weapon: Arc::from(weapon),
+            upper: true,
+            placeholder: false,
+            turns: true,
+            scale: 1.0,
+            remove_on_death: false,
+        }
+    }
+}
+
+fn attack(attacker: u32, target: u32, result: Outcome) -> Attack {
+    Attack {
+        attacker,
+        target,
+        kind: AttackKind::Strike,
+        result,
+        hp: 43,
+    }
+}
+
+#[test]
+fn t_ent_02_unloaded_bounds_contact_and_load_fade() {
+    let fixture = Fixture::new();
+    let mut store = store(EntitySettings::default());
+    let own = store.get(1).unwrap();
+    assert_eq!(own.pick(), Some(Pick::Body));
+    assert_eq!(own.opacity(0.0), 0.8);
+    assert_eq!(store.get(2).unwrap().contact().unwrap().height, 1.8);
+    store
+        .move_remote(
+            2,
+            MoveSample {
+                tick: 1,
+                position: Vec3::new(2.5, 1.0, 0.0),
+                heading: 0.0,
+                mode: Mode::Walk,
+                speed: None,
+            },
+        )
+        .unwrap();
+    store.advance(0.1, 0.1, |_| Some(0.0));
+    assert_eq!(
+        store.get(2).unwrap().motion.displayed.position,
+        Vec3::new(2.2, 0.0, 0.0)
+    );
+    assert!(store.drain_sounds().next().is_none());
+    store.attach_model(2, fixture.model(1, "none"), None, false, 0.1);
+    assert_eq!(store.get(2).unwrap().opacity(0.1), 0.0);
+    assert!((store.get(2).unwrap().opacity(0.2) - 0.4).abs() < 1e-5);
+}
+
+#[test]
+fn t_ent_06_binding_order_choices_overlay_fit_and_sit() {
+    let fixture = Fixture::new();
+    let mut store = store(EntitySettings {
+        attack_speed: cs_profile::engine::entities::AttackSpeed::Fit,
+        ..Default::default()
+    });
+    let row = |looks, action: &str, weapon: &str, clips: &[u16], choice, upper| AnimationBinding {
+        kind: vec![AnimationKind::Npc],
+        looks,
+        action: action.into(),
+        weapon: weapon.into(),
+        clips: clips.iter().copied().map(ClipReference::Index).collect(),
+        choice,
+        weights: None,
+        upper,
+        blend: Some(0.0),
+    };
+    store.bindings = Bindings::for_test(vec![
+        row(Some(vec![1]), "idle", "blade", &[99], ClipChoice::First, false),
+        row(Some(vec![1]), "idle", "none", &[4], ClipChoice::First, false),
+        row(None, "idle", "blade", &[1], ClipChoice::First, false),
+        row(None, "idle", "none", &[0], ClipChoice::First, false),
+        row(None, "attack_moving", "blade", &[2, 3], ClipChoice::Cycle, true),
+        row(None, "sit_down", "none", &[4], ClipChoice::First, false),
+        row(None, "stand_up", "none", &[3], ClipChoice::First, false),
+    ]);
+    let weapons = [
+        WeaponKind {
+            name: "two".into(),
+            right: Some(vec![4]),
+            left: Some(vec![8]),
+            min_weight: None,
+        },
+        WeaponKind {
+            name: "blade".into(),
+            right: Some(vec![4]),
+            left: Some(vec![]),
+            min_weight: None,
+        },
+    ];
+    assert_eq!(looks::weapon_kind(&weapons, Some(4), Some(8)), "two");
+    assert_eq!(looks::weapon_kind(&weapons, Some(4), None), "blade");
+    assert_eq!(looks::weapon_kind(&weapons, None, Some(8)), "none");
+
+    let mut runtime = fixture.runtime();
+    store.attach_model(2, fixture.model(1, "blade"), None, false, 0.0);
+    store.animate(2, &mut runtime, 0.0, 0.0).unwrap();
+    assert_eq!(runtime.main().clip, 4);
+    store.attach_model(2, fixture.model(2, "blade"), None, true, 0.0);
+    store.animate(2, &mut runtime, 0.0, 0.0).unwrap();
+    assert_eq!(runtime.main().clip, 1);
+    store.update_state(2, state::SITTING, 100, 0.1).unwrap();
+    store.animate(2, &mut runtime, 0.1, 0.05).unwrap();
+    assert_eq!(runtime.main().clip, 4);
+    assert!(store.get(2).unwrap().posture_transition());
+    // HUD-072 keeps the standing anchor when the sitting action falls back to idle.
+    assert!(!store.get(2).unwrap().has_sitting_pose());
+    store.animate(2, &mut runtime, 0.14, 0.4).unwrap();
+    store.animate(2, &mut runtime, 0.15, 0.0).unwrap();
+    store.update_state(2, 0, 100, 0.2).unwrap();
+    store.animate(2, &mut runtime, 0.2, 0.05).unwrap();
+    assert_eq!(runtime.main().clip, 3);
+    store
+        .move_remote(
+            2,
+            MoveSample {
+                tick: 1,
+                position: Vec3::new(3.0, 1.0, 0.0),
+                heading: 0.0,
+                mode: Mode::Walk,
+                speed: None,
+            },
+        )
+        .unwrap();
+    store.advance(0.3, 0.05, |_| Some(0.0));
+    store.animate(2, &mut runtime, 0.3, 0.05).unwrap();
+    assert!(!runtime.main().once_and_hold);
+    assert_eq!(runtime.main().clip, 1);
+    // ANI-041: `sitting` has no binding or clip here, so it played idle and was reported once for this model.
+    let reported: Vec<_> = store
+        .bindings
+        .fell_back
+        .iter()
+        .map(|(_, action)| action.as_str())
+        .collect();
+    assert_eq!(reported, ["sitting"]);
+    for (time, expected) in [(0.4, 2), (0.5, 3), (0.6, 2)] {
+        store.attack(attack(2, 3, Outcome::Hit), time).unwrap();
+        store.animate(2, &mut runtime, time, 0.025).unwrap();
+        assert_eq!(runtime.upper().unwrap().clip, expected);
+    }
+    assert!(runtime.upper().unwrap().frame > 65.0);
+}
+
+#[test]
+fn t_ent_07_scripted_impacts_wait_for_hit_or_timeout() {
+    let fixture = Fixture::new();
+    let mut store = store(EntitySettings::default());
+    let mut runtime = fixture.runtime();
+    store.attach_model(2, fixture.model(1, "none"), None, false, 0.0);
+    store.attack(attack(2, 3, Outcome::Critical), 0.0).unwrap();
+    assert_eq!(store.get(3).unwrap().hp_pct, 43);
+    store.animate(2, &mut runtime, 0.4, 0.4).unwrap();
+    assert!(store.drain_impacts().next().is_none());
+    store.animate(2, &mut runtime, 0.5, 0.1).unwrap();
+    assert_eq!(
+        store.drain_impacts().next().unwrap().attack.result,
+        Outcome::Critical
+    );
+    assert_eq!(store.get(3).unwrap().anim.last_strike, Some(0.5));
+    store.attack(attack(2, 3, Outcome::Block), 0.6).unwrap();
+    store.attack(attack(2, 3, Outcome::Miss), 0.7).unwrap();
+    assert_eq!(
+        store.drain_impacts().next().unwrap().attack.result,
+        Outcome::Block
+    );
+    store.advance(1.8, 0.1, |_| None);
+    assert!(store.pending.is_empty());
+    assert!(store.drain_impacts().next().is_none());
+    store.attack(attack(999, 3, Outcome::Hit), 2.0).unwrap();
+    assert_eq!(store.drain_impacts().next().unwrap().attack.target, 3);
+}
+
+#[test]
+fn t_ent_08_death_waits_holds_revives_and_fades() {
+    let fixture = Fixture::new();
+    let mut store = store(EntitySettings {
+        die_max: 2.0,
+        corpse_fade: 0.5,
+        ..Default::default()
+    });
+    let (mut attacker, mut victim) = (fixture.runtime(), fixture.runtime());
+    for id in [2, 3] {
+        store.attach_model(id, fixture.model(1, "none"), None, false, 0.0);
+    }
+    store.attack(attack(2, 3, Outcome::Hit), 0.0).unwrap();
+    store.death(3, 0.1);
+    assert_eq!(store.get(3).unwrap().life, Life::Doomed);
+    assert!(store.drain_death_effects().next().is_none());
+    assert!(store.get(3).unwrap().contact().is_none());
+    store.despawn(3, Despawn::Died, 0.2);
+    store.animate(2, &mut attacker, 0.5, 0.5).unwrap();
+    store.finish_presentation(0.5);
+    assert_eq!(store.drain_death_effects().next().unwrap().id, 17);
+    store.animate(3, &mut victim, 0.6, 0.1).unwrap();
+    assert_eq!(store.get(3).unwrap().life, Life::Dying);
+    store.animate(3, &mut victim, 1.6, 1.0).unwrap();
+    store.finish_presentation(1.6);
+    assert_eq!(store.get(3).unwrap().life, Life::Corpse);
+    assert_eq!(victim.main().frame, 30.0);
+    assert!((store.get(3).unwrap().opacity(1.85) - 0.4).abs() < 1e-5);
+    store.update_state(3, 0, 75, 1.9).unwrap();
+    assert_eq!(store.get(3).unwrap().life, Life::Alive);
+    assert_eq!(store.get(3).unwrap().opacity(2.0), 0.8);
+    store.death(1, 2.0);
+    store.advance(4.0, 0.1, |_| None);
+    assert_eq!(store.own_entity().unwrap().life, Life::Corpse);
+    store.respawn(100);
+    assert_eq!(store.own_entity().unwrap().life, Life::Alive);
+}
+
+#[test]
+fn t_ent_09_hidden_enemy_fades_but_exits_interaction_and_sound_immediately() {
+    let mut store = store(EntitySettings {
+        hidden_fade: 0.5,
+        ..Default::default()
+    });
+    for id in [2, 3] {
+        store.update_state(id, state::HIDDEN, 100, 1.0).unwrap();
+    }
+    let ally = store.get(2).unwrap();
+    let enemy = store.get(3).unwrap();
+    assert_eq!(ally.opacity(1.5), 0.4);
+    assert_eq!(enemy.opacity(1.25), 0.4);
+    assert_eq!(enemy.opacity(1.5), 0.0);
+    assert!(ally.pick().is_some() && ally.can_sound());
+    assert!(enemy.pick().is_none() && enemy.contact().is_none() && !enemy.can_sound());
+}
+
+#[test]
+fn t_ent_10_looks_revision_preserves_clock_and_reselects_changed_weapon() {
+    let fixture = Fixture::new();
+    let mut store = store(EntitySettings::default());
+    let mut runtime = fixture.runtime();
+    store.attach_model(2, fixture.model(1, "none"), None, false, 0.0);
+    store.animate(2, &mut runtime, 0.4, 0.4).unwrap();
+    let previous = runtime.main().frame;
+    let changed = Outfit {
+        equipment: vec![(0, 42)],
+        ..Default::default()
+    };
+    store.replace_outfit(2, changed.clone(), None, 0.4).unwrap();
+    store.replace_outfit(2, changed, None, 0.5).unwrap();
+    assert_eq!(store.get(2).unwrap().looks_revision, 1);
+    assert_eq!(store.get(2).unwrap().looks_changed, 0.4);
+    store.attach_model(2, fixture.model(1, "none"), None, true, 0.5);
+    store.animate(2, &mut runtime, 0.5, 0.0).unwrap();
+    assert_eq!(runtime.main().frame, previous);
+    store.attach_model(2, fixture.model(1, "none"), None, false, 0.6);
+    store.animate(2, &mut runtime, 0.6, 0.0).unwrap();
+    assert_eq!(runtime.main().frame, 0.0);
+}
+
+fn wear_bands() -> crate::items::outfit::WearBands {
+    use cs_profile::engine::items::WearOverlay;
+    let overlay = |at_most, texture: &str| WearOverlay {
+        at_most,
+        texture: texture.to_owned(),
+    };
+    // Body slots 7 and 8; overlays at 30% and 70%.
+    crate::items::outfit::WearBands::with_body_slots(
+        &[overlay(0.3, "hard.ktx2"), overlay(0.7, "soft.ktx2")],
+        [7, 8],
+    )
+}
+
+#[test]
+fn itm_077_a_wear_change_redresses_only_when_a_chosen_overlay_changes() {
+    let mut store = store(EntitySettings::default());
+    store.set_wear_bands(wear_bands());
+    store
+        .spawn(spawn(4, Kind::Player, 0), traits(false), 0.0)
+        .unwrap();
+    let looks = |appearance: u16, wear: &[(u8, u8)]| Outfit {
+        appearance: vec![appearance],
+        equipment: vec![(3, 12), (7, 10), (8, 11)],
+        wear: Some(wear.to_vec()),
+        ..Default::default()
+    };
+    // Another player, and the own player before its inventory copy (Q-1571), read `wear` the same way.
+    for id in [4, 1] {
+        let dressed = |store: &EntityStore| {
+            let entity = store.get(id).unwrap();
+            (entity.looks_revision, entity.looks_changed)
+        };
+        store.replace_outfit(id, looks(1, &[(7, 50)]), None, 0.1).unwrap();
+        assert_eq!(dressed(&store), (1, 0.1), "{id}");
+        // 1% within the same band: the percentages are stored without dressing again.
+        store.replace_outfit(id, looks(1, &[(7, 49)]), None, 0.2).unwrap();
+        assert_eq!(dressed(&store), (1, 0.1), "{id}");
+        assert_eq!(store.get(id).unwrap().outfit.wear, Some(vec![(7, 49)]));
+        // A hand's wear, or a body slot listed as full, chooses no new overlay.
+        let same = looks(1, &[(3, 1), (7, 49), (8, 100)]);
+        store.replace_outfit(id, same.clone(), None, 0.3).unwrap();
+        assert_eq!(dressed(&store), (1, 0.1), "{id}");
+        assert_eq!(store.get(id).unwrap().outfit, same);
+        // Crossing a band, either way, dresses again.
+        store.replace_outfit(id, looks(1, &[(7, 30)]), None, 0.4).unwrap();
+        assert_eq!(dressed(&store), (2, 0.4), "{id}");
+        store.replace_outfit(id, looks(1, &[(7, 31)]), None, 0.5).unwrap();
+        assert_eq!(dressed(&store), (3, 0.5), "{id}");
+        // Any other looks change dresses again, whatever the wear does.
+        store.replace_outfit(id, looks(2, &[(7, 32)]), None, 0.6).unwrap();
+        assert_eq!(dressed(&store), (4, 0.6), "{id}");
+    }
+
+    // Once the own player has its inventory copy's choices, `wear` alone never dresses it again.
+    store.set_own_wear(vec![(7, 1)], 0.7);
+    assert_eq!(store.get(1).unwrap().looks_revision, 5);
+    store.replace_outfit(1, looks(2, &[(7, 10)]), None, 0.8).unwrap();
+    let own = store.get(1).unwrap();
+    assert_eq!((own.looks_revision, own.looks_changed), (5, 0.7));
+    assert_eq!(own.outfit.wear, Some(vec![(7, 10)]));
+}
+
+#[test]
+fn itm_077_worn_wear_follows_the_inventory_copy_for_the_own_player_and_wear_for_others() {
+    use crate::items::outfit::WornWear;
+    let mut store = store(EntitySettings::default());
+    store
+        .spawn(spawn(4, Kind::Player, 0), traits(false), 0.0)
+        .unwrap();
+    // A player without `wear`, the own player included, is full in every slot; an NPC's durability is
+    // not known.
+    assert_eq!(
+        store.get(1).unwrap().worn_wear(true),
+        WornWear::Percent(Vec::new())
+    );
+    assert_eq!(
+        store.get(4).unwrap().worn_wear(false),
+        WornWear::Percent(Vec::new())
+    );
+    assert_eq!(store.get(2).unwrap().worn_wear(false), WornWear::Unknown);
+    let worn = Outfit {
+        equipment: vec![(7, 10)],
+        wear: Some(vec![(7, 20)]),
+        ..Default::default()
+    };
+    store.replace_outfit(4, worn, None, 0.1).unwrap();
+    assert_eq!(
+        store.get(4).unwrap().worn_wear(false),
+        WornWear::Percent(vec![(7, 20)])
+    );
+
+    // The own player's choices dress it again only when they change.
+    store.set_own_wear(vec![(7, 1)], 0.2);
+    store.set_own_wear(vec![(7, 1)], 0.3);
+    let own = store.get(1).unwrap();
+    assert_eq!((own.looks_revision, own.looks_changed), (1, 0.2));
+    assert_eq!(own.worn_wear(true), WornWear::Chosen(vec![(7, 1)]));
+    store.set_own_wear(vec![(7, 0)], 0.4);
+    store.set_own_wear(Vec::new(), 0.5);
+    let own = store.get(1).unwrap();
+    assert_eq!((own.looks_revision, own.looks_changed), (3, 0.5));
+    assert_eq!(own.worn_wear(true), WornWear::Chosen(Vec::new()));
+}
+
+#[test]
+fn itm_077_the_own_player_uses_its_own_wear_until_its_inventory_copy() {
+    use crate::items::outfit::WornWear;
+    // Q-1571: until the client sets the choices from its inventory copy, the own player's `EntityLooks`
+    // `wear` is read the same way as another player's.
+    let mut store = store(EntitySettings::default());
+    let worn = Outfit {
+        equipment: vec![(7, 10), (8, 11)],
+        wear: Some(vec![(7, 20), (8, 90)]),
+        ..Default::default()
+    };
+    store.replace_outfit(1, worn, None, 0.1).unwrap();
+    assert_eq!(
+        store.get(1).unwrap().worn_wear(true),
+        WornWear::Percent(vec![(7, 20), (8, 90)])
+    );
+    // The inventory copy's choices then win, even when they list no slot.
+    store.set_own_wear(Vec::new(), 0.2);
+    assert_eq!(
+        store.get(1).unwrap().worn_wear(true),
+        WornWear::Chosen(Vec::new())
+    );
+    // Read as another player's, the same record still gives its `wear`.
+    assert_eq!(
+        store.get(1).unwrap().worn_wear(false),
+        WornWear::Percent(vec![(7, 20), (8, 90)])
+    );
+}
+
+#[test]
+fn t_ent_11_clip_sounds_are_positioned_and_require_eligibility() {
+    let fixture = Fixture::new();
+    let mut store = store(EntitySettings::default());
+    let mut runtime = fixture.runtime();
+    store.attach_model(3, fixture.model(1, "none"), None, false, 0.0);
+    store
+        .move_remote(
+            3,
+            MoveSample {
+                tick: 1,
+                position: Vec3::new(4.0, 0.0, 0.0),
+                heading: 0.0,
+                mode: Mode::Walk,
+                speed: Some(1.0),
+            },
+        )
+        .unwrap();
+    store.advance(0.3, 0.3, |_| Some(0.0));
+    store.animate(3, &mut runtime, 0.6, 0.6).unwrap();
+    assert!(
+        matches!(store.drain_sounds().next(), Some(Event::Clip { actor, action: Action::Moving, .. })
+        if actor.id == 3 && actor.position[0] > 3.0 && actor.slots.movement == 2)
+    );
+    store.update_state(3, state::HIDDEN, 100, 0.7).unwrap();
+    store.animate(3, &mut runtime, 1.6, 1.0).unwrap();
+    assert!(store.drain_sounds().next().is_none());
+}
+
+#[test]
+fn t_aud_04_running_strikes_play_both_slots_at_upper_clip_events() {
+    let fixture = Fixture::new();
+    for kind in [AttackKind::Strike, AttackKind::Ranged] {
+        let mut store = store(EntitySettings::default());
+        store.bindings = Bindings::for_test(vec![
+            binding(AnimationKind::Monster, "run", "none", &[0]),
+            AnimationBinding {
+                upper: true,
+                ..binding(AnimationKind::Monster, "attack_moving", "none", &[1])
+            },
+            AnimationBinding {
+                upper: true,
+                ..binding(AnimationKind::Monster, "shoot", "none", &[1])
+            },
+        ]);
+        store.attach_model(3, fixture.model(1, "none"), None, false, 0.0);
+        let mut runtime = fixture.runtime();
+        store
+            .move_remote(
+                3,
+                MoveSample {
+                    tick: 1,
+                    position: Vec3::new(4.0, 0.0, 0.0),
+                    heading: 0.0,
+                    mode: Mode::Run,
+                    speed: Some(1.0),
+                },
+            )
+            .unwrap();
+        store.advance(0.3, 0.3, |_| Some(0.0));
+        store
+            .attack(
+                Attack {
+                    kind,
+                    ..attack(3, 2, Outcome::Hit)
+                },
+                0.3,
+            )
+            .unwrap();
+        store.animate(3, &mut runtime, 1.2, 0.9).unwrap();
+        let actions: Vec<_> = store
+            .drain_sounds()
+            .filter_map(|event| match event {
+                Event::Clip { action, event, .. } => Some((action, event)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            actions,
+            [
+                (Action::Attack, clips::EventKind::Sound0),
+                (Action::Moving, clips::EventKind::Sound0),
+                (Action::Attack, clips::EventKind::Sound1),
+                (Action::Moving, clips::EventKind::Sound1),
+            ]
+        );
+    }
+}
+
+#[test]
+fn t_aud_04_only_the_local_attacker_uses_the_near_blow_position() {
+    let mut store = store(EntitySettings::default());
+    store
+        .spawn(spawn(4, Kind::Player, 0), traits(false), 0.0)
+        .unwrap();
+    for (attacker, own) in [(1, true), (4, false)] {
+        store.attack(attack(attacker, 3, Outcome::Hit), 0.0).unwrap();
+        assert!(
+            matches!(store.drain_sounds().next(), Some(Event::Strike { player, target, .. })
+            if player == own && target.id == 3)
+        );
+    }
+}
+
+#[test]
+fn ent_120_object_npc_with_a_null_look_plays_no_character_sounds_and_is_picked_through_its_object() {
+    let mut store = store(EntitySettings::default());
+    let mut object_npc = spawn(4, Kind::Npc, 0);
+    object_npc.zone_object = Some(61);
+    let shape_only = Traits {
+        look: None,
+        model: None,
+        ..traits(false)
+    };
+    store.spawn(object_npc, shape_only, 0.0).unwrap();
+    // A linked entity with its own look keeps its character sounds (ENT-120: "when its look is null").
+    let mut linked = spawn(5, Kind::Npc, 0);
+    linked.zone_object = Some(62);
+    store.spawn(linked, traits(false), 0.0).unwrap();
+    let entity = store.get(4).unwrap();
+    assert!(entity.drawn_through_object());
+    assert!(!entity.can_sound());
+    assert_eq!(entity.pick(), Some(Pick::Object(61)));
+    assert!(entity.contact().is_none());
+    let with_look = store.get(5).unwrap();
+    assert!(!with_look.drawn_through_object());
+    assert!(with_look.can_sound());
+    for (attacker, target) in [(1, 4), (4, 1), (1, 5)] {
+        store.attack(attack(attacker, target, Outcome::Hit), 0.0).unwrap();
+    }
+    let strikes: Vec<_> = store
+        .drain_sounds()
+        .filter_map(|event| match event {
+            Event::Strike { attacker, target, .. } => Some((attacker.map(|actor| actor.id), target.id)),
+            Event::Clip { .. } => None,
+        })
+        .collect();
+    assert_eq!(strikes, [(None, 1), (Some(1), 5)]);
+}
+
+#[test]
+fn t_ent_062_lethal_strike_keeps_impact_without_reaction() {
+    let fixture = Fixture::new();
+    for (death_waits, outcome, reaction_action) in [
+        (false, Outcome::Hit, "hit"),
+        (true, Outcome::Hit, "hit"),
+        (false, Outcome::Block, "guard"),
+        (true, Outcome::Block, "guard"),
+    ] {
+        let mut store = store(EntitySettings::default());
+        store.bindings = Bindings::for_test(vec![
+            binding(AnimationKind::Npc, "attack", "none", &[2]),
+            binding(AnimationKind::Monster, reaction_action, "none", &[3]),
+        ]);
+        for id in [2, 3] {
+            store.attach_model(id, fixture.model(1, "none"), None, false, 0.0);
+        }
+        let (mut attacker, mut victim) = (fixture.runtime(), fixture.runtime());
+        let strike = Attack {
+            hp: if death_waits { 43 } else { 0 },
+            ..attack(2, 3, outcome)
+        };
+        store.attack_with_swing(strike, 0.0, death_waits, false).unwrap();
+        if death_waits {
+            assert!(store.drain_impacts().next().is_none());
+            assert!(store.drain_sounds().next().is_none());
+            store.death(3, 0.1);
+            store.animate(2, &mut attacker, 0.5, 0.5).unwrap();
+        }
+        assert_eq!(store.drain_impacts().next().unwrap().attack.hp, strike.hp);
+        let strikes: Vec<_> = store
+            .drain_sounds()
+            .filter(|event| matches!(event, Event::Strike { .. }))
+            .collect();
+        assert!(matches!(
+            strikes.as_slice(),
+            [Event::Strike { target, reaction: None, .. }] if target.id == 3
+        ));
+        store.animate(3, &mut victim, 0.5, 0.0).unwrap();
+        assert_eq!(victim.main().clip, 0);
+    }
+}
+
+#[test]
+fn t_ent_12_crowding_thresholds_and_effective_draw_limits() {
+    let mut store = store(EntitySettings {
+        draw_max: 20,
+        ..Default::default()
+    });
+    for count in 3..=100 {
+        store
+            .spawn(spawn(count + 1, Kind::Monster, 0), traits(true), 0.0)
+            .unwrap();
+        if let Some(expected) = [(29, 0), (30, 1), (60, 2), (100, 3)]
+            .into_iter()
+            .find_map(|(threshold, level)| (count == threshold).then_some(level))
+        {
+            assert_eq!(
+                store.crowding(&[30, 60, 100], CrowdingWeight::Count, |_| None),
+                expected
+            );
+        }
+    }
+    store
+        .spawn(spawn(151, Kind::Item, 0), traits(false), 0.0)
+        .unwrap();
+    assert_eq!(store.crowding_count(CrowdingWeight::Count, |_| None), 100);
+    assert_eq!(store.draw_limit(0), Some(20));
+    assert_eq!(store.draw_limit(1), Some(1));
+    assert_eq!(store.draw_limit(30), Some(20));
+}
+
+// ENT-110 (Q-1586): `detail` sums 4 − the update-step LOD over the other characters in view.
+#[test]
+fn ent_110_detail_crowding_weights_characters_by_update_lod() {
+    let thresholds = [30, 60, 100];
+    let crowd = |count: u32| {
+        let mut store = EntityStore::new(EntitySettings::default(), SpeedLimits::default());
+        store
+            .enter(spawn(1, Kind::Player, 0), traits(false), 0.0)
+            .unwrap();
+        for id in 2..2 + count {
+            store
+                .spawn(spawn(id, Kind::Monster, 0), traits(true), 0.0)
+                .unwrap();
+        }
+        store
+    };
+    let level = |store: &EntityStore, weight, lod: &dyn Fn(EntityId) -> Option<usize>| {
+        store.crowding(&thresholds, weight, |entity| lod(entity.id))
+    };
+    // Eight characters in view at LOD 0: 32 by detail, 8 by count.
+    let store = crowd(8);
+    assert_eq!(store.crowding_count(CrowdingWeight::Detail, |_| Some(0)), 32);
+    assert_eq!(level(&store, CrowdingWeight::Detail, &|_| Some(0)), 1);
+    assert_eq!(level(&store, CrowdingWeight::Count, &|_| Some(0)), 0);
+    // Thirty characters behind the camera are culled by the update step.
+    let mut store = crowd(30);
+    assert_eq!(level(&store, CrowdingWeight::Detail, &|_| None), 0);
+    assert_eq!(level(&store, CrowdingWeight::Count, &|_| None), 1);
+    // A LOD outside 0 to 3 adds nothing; the own entity is never asked.
+    assert_eq!(
+        store.crowding_count(CrowdingWeight::Detail, |entity| {
+            assert_ne!(entity.id, 1);
+            Some(4)
+        }),
+        0
+    );
+    // Ten at LOD 3 and five at LOD 0 sum to 30.
+    let mixed = |id: EntityId| {
+        Some(if id < 12 {
+            3
+        } else if id < 17 {
+            0
+        } else {
+            4
+        })
+    };
+    assert_eq!(level(&store, CrowdingWeight::Detail, &mixed), 1);
+    // Corpses count; removing characters and items do not.
+    store
+        .spawn(spawn(50, Kind::Player, state::DEAD), traits(true), 0.0)
+        .unwrap();
+    store.despawn(12, Despawn::OutOfRange, 0.0);
+    store.spawn(spawn(40, Kind::Item, 0), traits(false), 0.0).unwrap();
+    assert_eq!(store.get(50).unwrap().life, Life::Corpse);
+    assert_eq!(store.get(12).unwrap().life, Life::Removing);
+    let with_corpse = |entity: &Entity| {
+        if entity.id == 50 {
+            Some(1)
+        } else {
+            mixed(entity.id)
+        }
+    };
+    assert_eq!(store.crowding_count(CrowdingWeight::Detail, with_corpse), 29);
+}
+
+// ENT-080, HUD-051 (Q-1584): a hidden enemy is seen through `detect` within its horizontal range,
+// tested every frame, and through the GM level; only `detect` lets the player pick or select it.
+#[test]
+fn ent_080_detect_in_range_and_gm_level_see_hidden_enemies() {
+    let mut store = store(EntitySettings {
+        hidden_fade: 0.3,
+        ..Default::default()
+    });
+    let own = Vec3::new(1.0, 1.0, 0.0);
+    let enemy = |id, position| Spawn {
+        position,
+        ..spawn(id, Kind::Monster, state::HIDDEN)
+    };
+    // 20 m away horizontally but far above, and 31 m away.
+    store
+        .spawn(enemy(4, Vec3::new(1.0, 31.0, 20.0)), traits(true), 0.0)
+        .unwrap();
+    store
+        .spawn(enemy(5, Vec3::new(1.0, 1.0, 31.0)), traits(true), 0.0)
+        .unwrap();
+    store.update_state(3, state::HIDDEN, 100, 0.0).unwrap();
+    let now = 1.0;
+    let seen = |store: &EntityStore, id| {
+        let entity = store.get(id).unwrap();
+        (
+            entity.opacity(now),
+            !entity.unseen_enemy(),
+            !entity.hidden_enemy(),
+            entity.pick().is_some(),
+        )
+    };
+    assert_eq!(seen(&store, 4), (0.0, false, false, false));
+
+    store.set_viewer(Some(30.0), 0);
+    assert_eq!(seen(&store, 4), (0.4, true, true, true));
+    assert_eq!(seen(&store, 5), (0.0, false, false, false));
+    assert_eq!(store.get(4).unwrap().sight(), Sight::Detect);
+    assert!(store.get(4).unwrap().can_sound());
+    // The range is tested again every frame.
+    store.place_own(own + Vec3::new(0.0, 0.0, 2.0), 0.0, Mode::Stopped, 1.0);
+    store.advance(now, 0.0, |_| None);
+    assert_eq!(seen(&store, 5), (0.4, true, true, true));
+    store.place_own(own, 0.0, Mode::Stopped, 1.0);
+    store.advance(now, 0.0, |_| None);
+    assert_eq!(seen(&store, 5), (0.0, false, false, false));
+
+    // A level-2 GM sees it with its plate but may not select it.
+    store.set_viewer(None, 2);
+    assert_eq!(seen(&store, 4), (0.4, true, false, false));
+    assert_eq!(store.get(4).unwrap().sight(), Sight::Gm);
+    store.set_viewer(None, 1);
+    assert_eq!(seen(&store, 4), (0.0, false, false, false));
+    // An unseen enemy revealed by the bit fades in from 0, with its exclusions ended at once.
+    store.update_state(4, 0, 100, 2.0).unwrap();
+    let revealed = store.get(4).unwrap();
+    assert_eq!(revealed.opacity(2.0), 0.0);
+    assert!((revealed.opacity(2.15) - 0.4).abs() < 1e-6);
+    assert!(!revealed.hidden_enemy() && revealed.pick().is_some());
+    // Friends are unaffected.
+    store.update_state(2, state::HIDDEN, 100, 0.0).unwrap();
+    assert_eq!(seen(&store, 2), (0.4, true, true, true));
+
+    let mut never = store_with_gm_level(0);
+    never.set_viewer(None, 255);
+    assert_eq!(never.get(3).unwrap().opacity(now), 0.0);
+}
+
+fn store_with_gm_level(level: u8) -> EntityStore {
+    let mut store = store(EntitySettings {
+        hidden_gm_level: level,
+        ..Default::default()
+    });
+    store.update_state(3, state::HIDDEN, 100, 0.0).unwrap();
+    store
+}
+
+// ENT-081 (Q-1589): with `entities.plug_looks_opacity` false the plugs drop the looks row's term.
+#[test]
+fn ent_081_plugs_can_skip_the_looks_row_opacity() {
+    let mut store = store(EntitySettings {
+        fade_in: 1.0,
+        ..Default::default()
+    });
+    store
+        .spawn(
+            spawn(4, Kind::Player, 0),
+            Traits {
+                look_opacity: 0.5,
+                ..traits(false)
+            },
+            0.0,
+        )
+        .unwrap();
+    let entity = store.get(4).unwrap();
+    for (now, parts, plugs) in [(1.0, 0.5, 1.0), (0.4, 0.2, 0.4)] {
+        assert!((entity.opacity(now) - parts).abs() < 1e-6, "{now}");
+        assert!((entity.plug_opacity(now, false) - plugs).abs() < 1e-6, "{now}");
+        assert!((entity.plug_opacity(now, true) - parts).abs() < 1e-6, "{now}");
+    }
+}
+
+fn binding(kind: AnimationKind, action: &str, weapon: &str, clips: &[u16]) -> AnimationBinding {
+    AnimationBinding {
+        kind: vec![kind],
+        looks: None,
+        action: action.into(),
+        weapon: weapon.into(),
+        clips: clips.iter().copied().map(ClipReference::Index).collect(),
+        choice: ClipChoice::First,
+        weights: None,
+        upper: false,
+        blend: Some(0.0),
+    }
+}
+
+#[test]
+fn t_ent_055_min_weight_picks_stance_b_and_its_attack_clips() {
+    use cs_profile::engine::entities::StanceWhen;
+
+    let fixture = Fixture::new();
+    let mut store = store(EntitySettings {
+        stance_when: StanceWhen::HostileTarget,
+        ..Default::default()
+    });
+    let player = AnimationKind::Player;
+    store.bindings = Bindings::for_test(vec![
+        binding(player, "stance_idle", "light", &[0]),
+        binding(player, "stance_idle", "heavy", &[1]),
+        AnimationBinding {
+            choice: ClipChoice::Random,
+            ..binding(player, "attack", "heavy", &[2, 3])
+        },
+        AnimationBinding {
+            upper: true,
+            ..binding(player, "attack_moving", "heavy", &[4])
+        },
+    ]);
+    store.bindings.weapons = vec![
+        WeaponKind {
+            name: "heavy".into(),
+            right: Some(vec![7]),
+            left: None,
+            min_weight: Some(100),
+        },
+        WeaponKind {
+            name: "light".into(),
+            right: Some(vec![7]),
+            left: None,
+            min_weight: None,
+        },
+    ];
+    let mut runtime = fixture.runtime();
+    for (weight, expected_clip) in [(99, 0), (100, 1)] {
+        let right = crate::items::outfit::OutfitHand {
+            kind: Some(7),
+            weight: Some(weight),
+            ..Default::default()
+        };
+        let weapon = store.dressed_weapon_kind(right, Default::default());
+        store.attach_model(1, fixture.model(1, weapon), None, false, 0.0);
+        store.judge_stance_targets(None, |_, target, _| target.traits.hostile);
+        store.animate(1, &mut runtime, 0.0, 0.0).unwrap();
+        assert_eq!(runtime.main().clip, 0);
+        store.death(3, 0.0);
+        store.judge_stance_targets(Some(3), |_, target, _| target.traits.hostile);
+        store.animate(1, &mut runtime, 0.0, 0.0).unwrap();
+        assert_eq!(runtime.main().clip, expected_clip);
+    }
+    store.attack(attack(1, 3, Outcome::Hit), 1.0).unwrap();
+    store.animate(1, &mut runtime, 1.0, 0.0).unwrap();
+    assert!([2, 3].contains(&runtime.main().clip));
+    store.place_own(Vec3::ZERO, 0.0, Mode::Walk, 1.0);
+    store.attack(attack(1, 3, Outcome::Hit), 1.1).unwrap();
+    store.animate(1, &mut runtime, 1.1, 0.0).unwrap();
+    assert_eq!(runtime.main().clip, 1);
+    assert_eq!(runtime.upper().unwrap().clip, 4);
+}
+
+#[test]
+fn t_ent_051_weighted_idle_draws_after_the_clip_ends_and_retries_the_same_clip() {
+    use cs_profile::engine::entities::IdleJudge;
+
+    let fixture = Fixture::new();
+    let npc = AnimationKind::Npc;
+    let exercise = |judge| {
+        let mut store = store(EntitySettings {
+            idle_judge: judge,
+            ..Default::default()
+        });
+        store.bindings = Bindings::for_test_seed(
+            vec![AnimationBinding {
+                choice: ClipChoice::Random,
+                weights: Some(vec![7, 3, 0]),
+                ..binding(npc, "idle", "none", &[0, 1, 4])
+            }],
+            6,
+        );
+        store.attach_model(2, fixture.model(1, "none"), None, false, 0.0);
+        let mut runtime = fixture.runtime();
+        for step in 0..=3 {
+            store
+                .animate(2, &mut runtime, f64::from(step) * 0.1, 0.1)
+                .unwrap();
+            assert_eq!(runtime.main().clip, 0);
+        }
+        store.animate(2, &mut runtime, 1.1, 0.8).unwrap();
+        assert_eq!(runtime.main().clip, 0);
+        store.animate(2, &mut runtime, 1.2, 0.0).unwrap();
+        assert_eq!(runtime.main().clip, 0, "the first redraw chooses the same clip");
+        store.animate(2, &mut runtime, 1.3, 0.0).unwrap();
+        runtime.main().clip
+    };
+    assert_eq!(exercise(IdleJudge::Ended), 1);
+    assert_eq!(exercise(IdleJudge::EachFrame), 0);
+}
+
+#[test]
+fn ent_056_rigid_character_draws_its_rest_pose_and_logs_nothing() {
+    let fixture = Fixture::new();
+    let mut store = store(EntitySettings::default());
+    let npc = AnimationKind::Npc;
+    store.bindings = Bindings::for_test(vec![
+        AnimationBinding {
+            choice: ClipChoice::Random,
+            ..binding(npc, "idle", "none", &[0, 1])
+        },
+        binding(npc, "walk", "none", &[2]),
+    ]);
+    let empty = Arc::new(ClipTable::new(Vec::new()).unwrap());
+    let rigid = Model {
+        asset: Arc::from("synthetic board"),
+        clips: Arc::clone(&empty),
+        ..fixture.model(1, "none")
+    };
+    store.attach_model(2, rigid, None, false, 0.0);
+    let mut runtime = Animation::new(
+        &fixture.skeleton,
+        &fixture.timeline,
+        &empty,
+        0,
+        &fixture.layers,
+        SpeedLimits::default(),
+    )
+    .unwrap();
+    store.animate(2, &mut runtime, 0.0, 0.0).unwrap();
+    assert_eq!(runtime.main().clip, crate::animation::Controller::NO_CLIP);
+    store
+        .move_remote(
+            2,
+            MoveSample {
+                tick: 1,
+                position: Vec3::new(2.5, 1.0, 0.0),
+                heading: 0.0,
+                mode: Mode::Walk,
+                speed: None,
+            },
+        )
+        .unwrap();
+    store.advance(0.1, 0.1, |_| Some(0.0));
+    store.animate(2, &mut runtime, 0.1, 0.1).unwrap();
+    assert_eq!(runtime.main().clip, crate::animation::Controller::NO_CLIP);
+    assert!(!store.bindings.logged_missing("synthetic board"));
+    assert!(store.bindings.fell_back.is_empty());
+}
+
+#[test]
+fn q_1539_own_stance_is_rejudged_before_the_idle_clip_ends() {
+    use cs_profile::engine::entities::{IdleJudge, StanceWhen};
+
+    let fixture = Fixture::new();
+    let mut store = store(EntitySettings {
+        idle_judge: IdleJudge::Ended,
+        stance_when: StanceWhen::HostileTarget,
+        ..Default::default()
+    });
+    let player = AnimationKind::Player;
+    store.bindings = Bindings::for_test(vec![
+        binding(player, "idle", "none", &[0]),
+        binding(player, "stance_idle", "none", &[1]),
+    ]);
+    store.attach_model(1, fixture.model(1, "none"), None, false, 0.0);
+    let mut runtime = fixture.runtime();
+    store.judge_stance_targets(Some(3), |_, _, _| false);
+    store.animate(1, &mut runtime, 0.0, 0.0).unwrap();
+    assert_eq!(runtime.main().clip, 0);
+
+    // Hostility can change while the selection stays the same. Switching on
+    // auto-attack re-judges the base action even with that unchanged selection.
+    store.judge_stance_targets(Some(3), |_, _, _| true);
+    store.judge_own_base_action();
+    store.animate(1, &mut runtime, 0.1, 0.1).unwrap();
+    assert_eq!(runtime.main().clip, 1);
+
+    store.judge_stance_targets(None, |_, _, _| true);
+    store.animate(1, &mut runtime, 0.2, 0.1).unwrap();
+    assert_eq!(runtime.main().clip, 0);
+}
+
+#[test]
+fn q_1539_predicted_own_swing_uses_hit0_without_restarting_on_result() {
+    let fixture = Fixture::new();
+    let mut store = store(EntitySettings {
+        own_swing: cs_profile::engine::entities::OwnSwing::Predicted,
+        ..Default::default()
+    });
+    store.bindings = Bindings::for_test(vec![AnimationBinding {
+        upper: true,
+        ..binding(AnimationKind::Player, "attack_moving", "none", &[4])
+    }]);
+    store.attach_model(1, fixture.model(1, "none"), None, false, 0.0);
+    let mut runtime = fixture.runtime();
+    let hit = attack(1, 3, Outcome::Hit);
+
+    store.predict_own_swing(0.0);
+    assert!(store.own_entity().unwrap().anim.overlay.is_none());
+    store.attack(hit, 0.1).unwrap();
+    store.animate(1, &mut runtime, 0.1, 0.0).unwrap();
+    assert_eq!(
+        runtime.main().clip,
+        2,
+        "fall back to the attack result until SelfStats"
+    );
+    store.animate(1, &mut runtime, 1.1, 1.0).unwrap();
+    assert_eq!(store.drain_impacts().count(), 1);
+
+    store.set_own_attack_interval(1.0);
+    store.predict_own_swing(2.0);
+    store.animate(1, &mut runtime, 2.0, 0.1).unwrap();
+    assert_eq!(runtime.main().clip, 2);
+    let frame = runtime.main().frame;
+    store.attack(hit, 2.1).unwrap();
+    assert_eq!(store.drain_impacts().count(), 0, "hit0 is still ahead");
+    store.animate(1, &mut runtime, 2.1, 0.0).unwrap();
+    assert_eq!(runtime.main().frame, frame, "result must not restart the overlay");
+    store.animate(1, &mut runtime, 2.15, 0.05).unwrap(); // Finish the blend before advancing the clip.
+    store.animate(1, &mut runtime, 2.65, 0.5).unwrap();
+    assert_eq!(store.drain_impacts().count(), 1);
+    store.attack(hit, 2.7).unwrap();
+    assert_eq!(store.drain_impacts().count(), 1, "hit0 already passed");
+
+    store.predict_own_swing(2.75);
+    assert!(!store.own_swing_ready(2.75));
+    assert!(
+        store.own_swing_ready(3.0),
+        "result arrival did not shift the timer"
+    );
+    store.place_own(Vec3::ZERO, 0.0, Mode::Run, 1.0);
+    store.predict_own_swing(3.0);
+    store.animate(1, &mut runtime, 3.0, 0.0).unwrap();
+    assert_eq!(runtime.upper().unwrap().clip, 4);
+    assert!(!store.own_swing_ready(3.0));
+    store.set_own_attack_interval(0.5);
+    assert!(!store.own_swing_ready(3.49));
+    assert!(
+        store.own_swing_ready(3.5),
+        "use the updated interval for the last swing"
+    );
+}
+
+/// The predicted swings a run of frames starts: `attackable` is the INP-063 test on each frame,
+/// and the client predicts only on frames that pass it (ENT-060).
+fn predicted_swings(store: &mut EntityStore, frames: impl IntoIterator<Item = (f64, bool)>) -> Vec<f64> {
+    let mut swings = Vec::new();
+    for (now, attackable) in frames {
+        if attackable {
+            let before = store.own_predicted_swing_at;
+            store.predict_own_swing(now);
+            if store.own_predicted_swing_at != before {
+                assert_eq!(store.own_predicted_swing_at, Some(now));
+                swings.push(now);
+            }
+        }
+    }
+    swings
+}
+
+#[test]
+fn q_1560_predicted_swings_wait_for_the_interval_since_the_previous_one() {
+    let fixture = Fixture::new();
+    let mut store = store(EntitySettings {
+        own_swing: cs_profile::engine::entities::OwnSwing::Predicted,
+        ..Default::default()
+    });
+    store.bindings = Bindings::for_test(vec![binding(AnimationKind::Player, "attack", "none", &[2])]);
+    store.attach_model(1, fixture.model(1, "none"), None, false, 0.0);
+    store.set_own_attack_interval(1.0);
+    // Frames every 1/16 s, exact in binary.
+    let frame = |n: u32| f64::from(n) / 16.0;
+
+    // The first swing, with none before it, starts on the first attackable frame.
+    assert_eq!(predicted_swings(&mut store, [(frame(32), true)]), [2.0]);
+    assert!(store.own_entity().unwrap().anim.overlay.is_some());
+
+    // Auto-attack switched off for 0.25 s and on again: no extra swing until the interval is up.
+    let off_and_on = (33..=48).map(|n| (frame(n), !(36..40).contains(&n)));
+    assert_eq!(predicted_swings(&mut store, off_and_on), [3.0]);
+
+    // A target flickering in and out of reach (or facing) every frame starts none either.
+    let flicker = (49..=80).map(|n| (frame(n), n % 2 == 1));
+    assert_eq!(predicted_swings(&mut store, flicker), [4.0 + 1.0 / 16.0]);
+}
+
+#[test]
+fn t_ent_062_upper_always_flinches_over_attacks_while_standing_and_moving() {
+    use cs_profile::engine::entities::MovingReaction;
+
+    let fixture = Fixture::new();
+    let player = AnimationKind::Player;
+    let mut store = store(EntitySettings {
+        struck_while_moving: MovingReaction::UpperAlways,
+        ..Default::default()
+    });
+    store.bindings = Bindings::for_test(vec![
+        AnimationBinding {
+            upper: true,
+            ..binding(player, "attack_moving", "none", &[2])
+        },
+        AnimationBinding {
+            upper: true,
+            ..binding(player, "hit", "none", &[3])
+        },
+        binding(player, "cast_start", "none", &[4]),
+    ]);
+    let mut runtime = fixture.runtime();
+    store.attach_model(1, fixture.model(1, "none"), None, false, 0.0);
+    for (i, mode) in [Mode::Stopped, Mode::Walk].into_iter().enumerate() {
+        let now = i as f64;
+        store.set_own_status_stunned(mode == Mode::Stopped);
+        store.place_own(Vec3::ZERO, 0.0, mode, 1.0);
+        store.attack(attack(1, 2, Outcome::Hit), now).unwrap();
+        store.animate(1, &mut runtime, now, 0.01).unwrap();
+        let swing = runtime.upper().unwrap_or(runtime.main());
+        assert_eq!(swing.clip, 2);
+        store.attack(attack(2, 1, Outcome::Hit), now + 0.1).unwrap();
+        store.animate(1, &mut runtime, now + 0.1, 0.01).unwrap();
+        assert_eq!(runtime.upper().unwrap().clip, 3);
+        assert_eq!(runtime.main().clip, i);
+    }
+
+    store.place_own(Vec3::ZERO, 0.0, Mode::Stopped, 1.0);
+    store.animate(1, &mut runtime, 2.0, 1.0).unwrap();
+    store.animate(1, &mut runtime, 2.5, 0.5).unwrap();
+    store.update_state(1, state::SITTING, 100, 2.6).unwrap();
+    store.attack(attack(2, 1, Outcome::Hit), 2.6).unwrap();
+    store.animate(1, &mut runtime, 2.6, 0.0).unwrap();
+    assert!(runtime.upper().is_none());
+    store.leave_skill_sit(1);
+    store
+        .play_skill_action(1, Some("cast_start"), None, None, 3.0)
+        .unwrap();
+    store.attack(attack(2, 1, Outcome::Hit), 3.0).unwrap();
+    store.animate(1, &mut runtime, 3.0, 0.0).unwrap();
+    assert_eq!(runtime.main().clip, 4);
+    assert!(runtime.upper().is_none());
+}
+
+#[test]
+fn t_ent_070_killing_weapon_selects_the_death_pose_and_pushes_on_ground() {
+    let fixture = Fixture::new();
+    let mut store = store(EntitySettings {
+        death_push_speed: 4.0,
+        death_push_hold: 0.25,
+        death_push_end: 0.5,
+        death_push_base: 0.5,
+        death_push_radius_factor: 0.75,
+        ..Default::default()
+    });
+    store.death_styles = vec![cs_profile::engine::entities::DeathStyle {
+        weapons: vec!["hammer".into()],
+        variant: 1,
+        push: true,
+        victims: vec![cs_profile::engine::entities::EntityKind::Monster],
+    }];
+    store.bindings = Bindings::for_test(vec![binding(AnimationKind::Monster, "die", "none", &[0, 4])]);
+    store.attach_model(2, fixture.model(1, "hammer"), None, false, 0.0);
+    store.attach_model(3, fixture.model(1, "none"), None, false, 0.0);
+    let mut victim = fixture.runtime();
+    store
+        .attack_with_swing(attack(2, 3, Outcome::Hit), 0.0, false, false)
+        .unwrap();
+    store.death(3, 0.0);
+    store.animate(3, &mut victim, 0.0, 0.0).unwrap();
+    assert_eq!(victim.main().clip, 4);
+    for (now, x) in [(0.125, 4.0), (0.25, 5.0), (0.5, 5.25), (0.75, 5.25)] {
+        store.advance_with_corpse_ground(now, 0.125, |_| None, |_| Some(2.0));
+        assert_eq!(
+            store.get(3).unwrap().motion.displayed.position,
+            Vec3::new(x, 2.0, 0.0)
+        );
+    }
+
+    store.update_state(3, 0, 100, 0.8).unwrap();
+    store
+        .attack_with_swing(attack(2, 3, Outcome::Miss), 0.9, false, false)
+        .unwrap();
+    store.death(3, 0.9);
+    store.animate(3, &mut victim, 0.9, 0.0).unwrap();
+    assert_eq!(victim.main().clip, 0);
+    store.advance(1.5, 0.5, |_| None);
+    assert_eq!(
+        store.get(3).unwrap().motion.displayed.position,
+        Vec3::new(5.25, 2.0, 0.0)
+    );
+}
+
+#[test]
+fn t_ent_053_form_sitting_uses_the_form_idle_and_attaches_the_effect() {
+    let fixture = Fixture::new();
+    let mut store = store(EntitySettings::default());
+    store.form_sit_effect = Some(27);
+    store.bindings = Bindings::for_test(vec![
+        binding(AnimationKind::Form, "idle", "none", &[1]),
+        binding(AnimationKind::Player, "sit_down", "none", &[2]),
+        binding(AnimationKind::Form, "sit_down", "none", &[3]),
+    ]);
+    store.attach_model(1, fixture.model(1, "none"), None, false, 0.0);
+    let mut runtime = fixture.runtime();
+    store.animate(1, &mut runtime, 0.0, 0.0).unwrap();
+    store.set_form_animations(1, true);
+    store.update_state(1, state::SITTING, 100, 0.1).unwrap();
+    store.animate(1, &mut runtime, 0.1, 0.0).unwrap();
+    assert_eq!(runtime.main().clip, 1);
+    assert_eq!(store.form_sit_effect(1), Some(27));
+    store.update_state(1, 0, 100, 0.2).unwrap();
+    store.animate(1, &mut runtime, 0.2, 0.0).unwrap();
+    assert_eq!(runtime.main().clip, 1);
+    assert_eq!(store.form_sit_effect(1), None);
+    store.set_form_animations(1, false);
+    store.update_state(1, state::SITTING, 100, 0.3).unwrap();
+    store.animate(1, &mut runtime, 0.3, 0.0).unwrap();
+    assert_eq!(runtime.main().clip, 2);
+    assert_eq!(store.form_sit_effect(1), None);
+    store.set_form_animations(1, true);
+    store.attach_model(1, fixture.model(1, "none"), None, true, 0.4);
+    store.animate(1, &mut runtime, 0.4, 0.0).unwrap();
+    assert_eq!(
+        runtime.main().clip,
+        1,
+        "entering a form ends the sit-down overlay"
+    );
+    assert_eq!(store.form_sit_effect(1), Some(27));
+}
+
+#[test]
+fn t_ent_054_binding_context_follows_the_form_looks_and_restores_the_player() {
+    let fixture = Fixture::new();
+    let mut store = store(EntitySettings::default());
+    store.bindings = Bindings::for_test(vec![
+        binding(AnimationKind::Player, "attack", "none", &[2]),
+        binding(AnimationKind::Form, "attack", "none", &[3]),
+        AnimationBinding {
+            looks: Some(vec![7]),
+            ..binding(AnimationKind::Form, "attack", "heavy", &[4])
+        },
+    ]);
+    for (form, look, weapon, clip) in [
+        (false, 1, "none", 2),
+        (true, 7, "heavy", 4),
+        (true, 8, "heavy", 3),
+        (false, 1, "none", 2),
+    ] {
+        store.set_form_animations(1, form);
+        store.attach_model(1, fixture.model(look, weapon), None, false, 0.0);
+        let mut runtime = fixture.runtime();
+        store.attack(attack(1, 3, Outcome::Miss), 0.0).unwrap();
+        store.animate(1, &mut runtime, 0.0, 0.0).unwrap();
+        assert_eq!(runtime.main().clip, clip);
+    }
+}
+
+#[test]
+fn t_ent_052_hostile_stance_uses_the_own_selection_and_the_remote_attack_target() {
+    use cs_profile::engine::entities::StanceWhen;
+
+    let fixture = Fixture::new();
+    let mut store = store(EntitySettings {
+        stance_when: StanceWhen::HostileTarget,
+        ..Default::default()
+    });
+    store
+        .spawn(spawn(4, Kind::Player, 0), traits(false), 0.0)
+        .unwrap();
+    store.bindings = Bindings::for_test(vec![AnimationBinding {
+        kind: vec![AnimationKind::Player, AnimationKind::Npc],
+        ..binding(AnimationKind::Player, "stance_idle", "none", &[1])
+    }]);
+    for id in [1, 2, 4] {
+        store.attach_model(id, fixture.model(1, "none"), None, false, 0.0);
+    }
+    for id in [2, 4] {
+        store
+            .attack_with_swing(attack(id, 3, Outcome::Miss), 0.0, false, false)
+            .unwrap();
+    }
+    store.death(3, 0.1);
+    store.judge_stance_targets(Some(3), |_, target, _| target.traits.hostile);
+    for (id, expected) in [(1, 1), (2, 0), (4, 1)] {
+        let mut runtime = fixture.runtime();
+        store.animate(id, &mut runtime, 0.1, 0.0).unwrap();
+        assert_eq!(runtime.main().clip, expected, "entity {id}");
+    }
+
+    store.track_stance_target(4, 1);
+    store.judge_stance_targets(None, |_, target, _| target.traits.hostile);
+    for id in [1, 4] {
+        let mut runtime = fixture.runtime();
+        store.animate(id, &mut runtime, 0.2, 0.0).unwrap();
+        assert_eq!(runtime.main().clip, 0, "entity {id}");
+    }
+}
+
+#[test]
+fn t_ent_033_move_action_by_speed_uses_npc_radius_and_preserves_backpedaling() {
+    use cs_profile::engine::entities::MoveAction;
+
+    let fixture = Fixture::new();
+    for (policy, npc_clip, player_clip) in [(MoveAction::Speed, 2, 1), (MoveAction::Mode, 1, 1)] {
+        let mut store = store(EntitySettings {
+            move_action: policy,
+            ..Default::default()
+        });
+        store
+            .spawn(spawn(4, Kind::Player, 0), traits(false), 0.0)
+            .unwrap();
+        store.bindings = Bindings::for_test(
+            [AnimationKind::Npc, AnimationKind::Player]
+                .into_iter()
+                .flat_map(|kind| {
+                    [
+                        binding(kind, "run", "none", &[2]),
+                        binding(kind, "walk_back", "none", &[3]),
+                    ]
+                })
+                .collect(),
+        );
+        for (id, expected) in [(2, npc_clip), (4, player_clip)] {
+            store.attach_model(id, fixture.model(1, "none"), None, false, 0.0);
+            let mut runtime = fixture.runtime();
+            for (tick, mode, clip) in [(1, Mode::Walk, expected), (2, Mode::Back, 3)] {
+                store
+                    .move_remote(
+                        id,
+                        MoveSample {
+                            tick,
+                            position: Vec3::new(id as f32 + 1.0, 1.0, 0.0),
+                            heading: 0.0,
+                            mode,
+                            speed: Some(2.0),
+                        },
+                    )
+                    .unwrap();
+                store.advance(f64::from(tick) * 0.1, 0.1, |_| None);
+                store
+                    .animate(id, &mut runtime, f64::from(tick) * 0.1, 0.0)
+                    .unwrap();
+                assert_eq!(runtime.main().clip, clip);
+            }
+        }
+    }
+}
+
+#[test]
+fn t_ent_058_standing_own_attack_uses_stat_without_remote_fit() {
+    use cs_profile::engine::entities::AttackSpeed;
+
+    let fixture = Fixture::new();
+    for (policy, remote_frame) in [(AttackSpeed::Clip, 66.0), (AttackSpeed::Fit, 75.0)] {
+        let mut store = store(EntitySettings {
+            attack_speed: policy,
+            ..Default::default()
+        });
+        store.set_own_attack_rate(1.5);
+        for (id, expected) in [(1, 69.0), (2, remote_frame)] {
+            store.attach_model(id, fixture.model(1, "none"), None, false, 0.0);
+            let mut runtime = fixture.runtime();
+            for time in [0.0, 0.4] {
+                store.attack(attack(id, 3, Outcome::Hit), time).unwrap();
+            }
+            store.animate(id, &mut runtime, 0.4, 0.0).unwrap();
+            store.animate(id, &mut runtime, 0.6, 0.2).unwrap();
+            assert_eq!(runtime.main().frame, expected);
+        }
+    }
+}
+
+#[test]
+fn t_ent_062_miss_hit_presentation_captures_prepare_at_arrival() {
+    use cs_profile::engine::entities::MissPresentation;
+
+    let fixture = Fixture::new();
+    for (policy, preparing, expected_sound, victim_clip) in [
+        (MissPresentation::None, false, None, 0),
+        (MissPresentation::Hit, false, Some(StrikeReaction::Struck), 3),
+        (MissPresentation::Hit, true, Some(StrikeReaction::Armour), 0),
+    ] {
+        let mut store = store(EntitySettings {
+            miss_presentation: policy,
+            ..Default::default()
+        });
+        store.bindings = Bindings::for_test(vec![binding(AnimationKind::Monster, "hit", "none", &[3])]);
+        for id in [2, 3] {
+            store.attach_model(id, fixture.model(1, "none"), None, false, 0.0);
+        }
+        let (mut attacker, mut victim) = (fixture.runtime(), fixture.runtime());
+        store
+            .attack_with_swing(attack(2, 3, Outcome::Miss), 0.0, true, preparing)
+            .unwrap();
+        assert!(store.drain_impacts().next().is_none());
+        store.update_main_casts((!preparing).then_some(3));
+        store.animate(2, &mut attacker, 0.5, 0.5).unwrap();
+        assert_eq!(
+            store.drain_impacts().next().map(|impact| impact.attack.result),
+            expected_sound.map(|reaction| match reaction {
+                StrikeReaction::Struck => Outcome::Hit,
+                StrikeReaction::Armour => Outcome::Block,
+            })
+        );
+        assert_eq!(
+            store.drain_sounds().find_map(|event| match event {
+                Event::Strike { reaction, .. } => Some(reaction),
+                _ => None,
+            }),
+            expected_sound.map(Some)
+        );
+        store.animate(3, &mut victim, 0.5, 0.0).unwrap();
+        assert_eq!(victim.main().clip, victim_clip);
+    }
+}
+
+#[test]
+fn t_ent_041_contact_dimensions_follow_status_and_form_draw_scale() {
+    let mut store = store(EntitySettings::default());
+    let npc = store.records.get_mut(&2).unwrap();
+    npc.traits.scale = 2.0;
+    npc.traits.look_height = Some(1.5);
+    npc.traits.look_radius = Some(0.25);
+    // An unloaded character uses the look overrides when present.
+    store.refresh_dimensions(0.0);
+    let npc = store.get(2).unwrap();
+    assert_eq!(npc.contact().unwrap().height, 3.0);
+    assert_eq!(npc.traits.radius, 0.5);
+
+    let dimensions = LookDimensions {
+        scale: [2.0; 3],
+        height: 3.0,
+        radius: 0.5,
+    };
+    store.set_loaded_dimensions(2, dimensions, 0.0);
+    store.set_status_visuals(
+        2,
+        StatusVisuals {
+            scale: 2.0,
+            scale_rate: 1.0,
+            ..Default::default()
+        },
+        0.0,
+    );
+    for (now, ratio) in [(0.5, 1.5), (1.0, 2.0)] {
+        store.advance(now, 0.1, |_| Some(0.0));
+        let npc = store.get(2).unwrap();
+        assert_eq!(npc.draw_scale(now), 2.0 * ratio);
+        assert_eq!(npc.contact().unwrap().height, dimensions.height * ratio);
+        assert_eq!(npc.traits.radius, dimensions.radius * ratio);
+    }
+
+    let mut outfit = store.own_entity().unwrap().outfit.clone();
+    outfit.form = Some(7);
+    store.replace_outfit(1, outfit, None, 1.0).unwrap();
+    store.set_form_scale(1, 1.0, 2.0, 1.0, 1.0);
+    store.set_loaded_dimensions(1, dimensions, 1.0);
+    store.set_status_visuals(
+        1,
+        StatusVisuals {
+            scale: 2.0,
+            ..Default::default()
+        },
+        1.0,
+    );
+    store.advance(1.5, 0.1, |_| Some(0.0));
+    let player = store.own_entity().unwrap();
+    assert_eq!(player.draw_scale(1.5), 3.0);
+    assert_eq!(player.traits.height, 4.5);
+    assert_eq!(player.traits.radius, 0.75);
+}
+
+#[test]
+fn t_ent_03_distance_pace_keeps_npc_steps_continuous_and_selects_the_clip() {
+    use cs_profile::engine::entities::{MoveAction, NpcPace};
+
+    let fixture = Fixture::new();
+    let mut store = store(EntitySettings {
+        npc_pace: NpcPace::Distance,
+        move_action: MoveAction::Speed,
+        run_threshold: 3.53,
+        catch_up: 1.0,
+        hold_time: 0.0,
+        ..Default::default()
+    });
+    let mut npc_traits = traits(false);
+    npc_traits.radius = 0.6;
+    let template_speed = npc_traits.speeds.run;
+    store.spawn(spawn(2, Kind::Npc, 0), npc_traits, 0.0).unwrap();
+    store.bindings = Bindings::for_test(vec![binding(AnimationKind::Npc, "run", "none", &[2])]);
+    store.attach_model(2, fixture.model(1, "none"), None, false, 0.0);
+    let mut runtime = fixture.runtime();
+    for (index, (speed, clip)) in [(1.7_f32, 1), (1.955, 2), (1.99325, 2)].into_iter().enumerate() {
+        let step = (index + 1) as u32;
+        store
+            .move_remote(
+                2,
+                MoveSample {
+                    tick: step,
+                    position: Vec3::new(2.0, 1.0, 3.0 * step as f32),
+                    heading: 0.0,
+                    mode: Mode::Run,
+                    speed: Some(7.0),
+                },
+            )
+            .unwrap();
+        let start = store.get(2).unwrap().motion.displayed.position.z;
+        let now = 1.5 * f64::from(step);
+        store.advance(now, 1.5, |_| None);
+        store.animate(2, &mut runtime, now, 0.0).unwrap();
+        let pose = store.get(2).unwrap().motion.displayed;
+        assert!((pose.position.z - start - speed * 1.5).abs() < 1e-5);
+        assert!((pose.animation_rate - speed / template_speed).abs() < 1e-5);
+        assert_eq!(runtime.main().clip, clip);
+        assert_ne!(pose.movement, Mode::Stopped);
+    }
+    store.advance(5.0, 0.5, |_| None);
+    let pose = store.get(2).unwrap().motion.displayed;
+    assert_eq!(pose.position.z, 9.0);
+    assert_eq!(pose.movement, Mode::Stopped);
+}
+
+#[test]
+fn t_ent_06_moving_monster_swings_whole_until_clip_end_or_stop() {
+    use cs_profile::engine::entities::NpcAttackWhileMoving;
+
+    let fixture = Fixture::new();
+    for (policy, distance, swing, after) in [
+        (NpcAttackWhileMoving::None, 4.0, 1, 1),
+        (NpcAttackWhileMoving::Whole, 4.0, 2, 1),
+        (NpcAttackWhileMoving::Whole, 0.25, 2, 0),
+    ] {
+        let mut store = store(EntitySettings {
+            npc_attack_while_moving: policy,
+            catch_up: 1.0,
+            hold_time: 0.0,
+            ..Default::default()
+        });
+        store.bindings = Bindings::for_test(vec![
+            binding(AnimationKind::Monster, "run", "none", &[1]),
+            binding(AnimationKind::Monster, "attack", "none", &[2]),
+        ]);
+        store.attach_model(3, fixture.model(1, "none"), None, false, 0.0);
+        let mut runtime = fixture.runtime();
+        store
+            .move_remote(
+                3,
+                MoveSample {
+                    tick: 1,
+                    position: Vec3::new(3.0, 1.0, distance),
+                    heading: 0.0,
+                    mode: Mode::Run,
+                    speed: Some(1.0),
+                },
+            )
+            .unwrap();
+        store.advance(0.1, 0.1, |_| None);
+        store.attack(attack(3, 2, Outcome::Hit), 0.1).unwrap();
+        store.advance(0.2, 0.1, |_| None);
+        store.animate(3, &mut runtime, 0.2, 0.1).unwrap();
+        assert_eq!(runtime.main().clip, swing);
+        assert!(runtime.upper().is_none());
+        assert!((store.get(3).unwrap().motion.displayed.position.z - 0.2).abs() < 1e-5);
+        if distance > 1.0 {
+            store.advance(1.2, 1.0, |_| None);
+            store.animate(3, &mut runtime, 1.2, 1.0).unwrap();
+        }
+        store.advance(1.3, 0.1, |_| None);
+        store.animate(3, &mut runtime, 1.3, 0.1).unwrap();
+        assert_eq!(runtime.main().clip, after);
+    }
+}
+
+#[test]
+fn t_ent_08_death_stops_a_step_and_bounds_the_wait_independently_of_the_clip() {
+    let mut fixture = Fixture::new();
+    let mut clips = fixture.clips.clips().to_vec();
+    clips[4].start = 0.0;
+    clips[4].end = 30.0;
+    clips[4].rate = 5.0;
+    fixture.clips = Arc::new(ClipTable::new(clips).unwrap());
+
+    let mut store = store(EntitySettings {
+        death_wait: 3.0,
+        die_max: 60.0,
+        ..Default::default()
+    });
+    store.bindings = Bindings::for_test(vec![binding(AnimationKind::Monster, "die", "none", &[4])]);
+    for id in [2, 3] {
+        store.attach_model(id, fixture.model(1, "none"), None, false, 0.0);
+    }
+    store
+        .move_remote(
+            3,
+            MoveSample {
+                tick: 1,
+                position: Vec3::new(3.0, 1.0, 3.0),
+                heading: 0.0,
+                mode: Mode::Walk,
+                speed: Some(2.0),
+            },
+        )
+        .unwrap();
+    store.advance(0.25, 0.25, |_| None);
+    let killed_at = store.get(3).unwrap().motion.displayed.position;
+    assert!(killed_at.z > 0.0 && killed_at.z < 3.0);
+    store.attack(attack(2, 3, Outcome::Hit), 0.25).unwrap();
+    store.death(3, 0.25);
+    store.advance(1.5, 1.25, |_| None);
+    let monster = store.get(3).unwrap();
+    assert_eq!(monster.life, Life::Doomed);
+    assert_eq!(monster.motion.goal, killed_at);
+    assert_eq!(monster.motion.displayed.position, killed_at);
+    assert!(monster.contact().is_none());
+
+    store.advance(3.25, 1.75, |_| None);
+    assert_eq!(store.get(3).unwrap().life, Life::Dying);
+    let mut runtime = fixture.runtime();
+    store.animate(3, &mut runtime, 3.25, 0.0).unwrap();
+    for now in [4.25, 5.25, 6.25, 7.25, 8.25] {
+        store.advance(now, 1.0, |_| None);
+        store.animate(3, &mut runtime, now, 1.0).unwrap();
+        assert_eq!(store.get(3).unwrap().life, Life::Dying);
+        assert_eq!(store.get(3).unwrap().motion.displayed.position, killed_at);
+    }
+    store.animate(3, &mut runtime, 9.3, 1.05).unwrap();
+    assert_eq!(store.get(3).unwrap().life, Life::Corpse);
+    assert_eq!(runtime.main().frame, 30.0);
+}
+
+#[test]
+fn t_ent_08_player_death_can_skip_waiting_and_weapon_styles() {
+    use cs_profile::engine::entities::{DeathStyle, EntityKind};
+
+    let fixture = Fixture::new();
+    for wait_kinds in [vec![EntityKind::Npc], vec![EntityKind::Npc, EntityKind::Player]] {
+        let waits = wait_kinds.contains(&EntityKind::Player);
+        let mut store = store(EntitySettings {
+            death_wait_kinds: wait_kinds,
+            death_push_speed: 5.0,
+            death_push_hold: 0.2,
+            death_push_end: 0.4,
+            ..Default::default()
+        });
+        store.bindings = Bindings::for_test(vec![binding(AnimationKind::Player, "die", "none", &[4, 0])]);
+        store.death_styles = vec![DeathStyle {
+            weapons: vec!["hammer".into()],
+            variant: 1,
+            push: true,
+            victims: vec![EntityKind::Npc, EntityKind::Monster],
+        }];
+        store.attach_model(2, fixture.model(1, "hammer"), None, false, 0.0);
+        store.attach_model(1, fixture.model(1, "none"), None, false, 0.0);
+        let position = store.own_entity().unwrap().motion.displayed.position;
+        store.attack(attack(2, 1, Outcome::Hit), 0.0).unwrap();
+        store.death(1, 0.1);
+        assert_eq!(
+            store.own_entity().unwrap().life,
+            if waits { Life::Doomed } else { Life::Dying }
+        );
+        assert_eq!(store.pending.len(), usize::from(waits));
+        store.animate(2, &mut fixture.runtime(), 0.5, 0.5).unwrap();
+        store.finish_presentation(0.5);
+        let mut victim = fixture.runtime();
+        store.animate(1, &mut victim, 0.5, 0.0).unwrap();
+        assert_eq!(victim.main().clip, 4);
+        store.advance(0.7, 0.2, |_| None);
+        assert_eq!(store.own_entity().unwrap().motion.displayed.position, position);
+    }
+}
+
+#[test]
+fn t_ent_08_player_bodies_fade_and_leave_a_body_beside_a_new_spawn() {
+    for from_death in [false, true] {
+        let fixture = Fixture::new();
+        let mut store = store(EntitySettings {
+            corpse_players: true,
+            corpse_from_death: from_death,
+            corpse_remain: 20.0,
+            corpse_fade: 10.0,
+            ..Default::default()
+        });
+        store
+            .spawn(spawn(4, Kind::Player, 0), traits(false), 0.0)
+            .unwrap();
+        store.attach_model(2, fixture.model(1, "none"), None, false, 0.0);
+        store.attack(attack(2, 1, Outcome::Hit), 0.0).unwrap();
+        store.death(1, 0.0);
+        store.advance(1.0, 0.0, |_| None);
+        store.death(4, 1.0);
+        store.advance(15.0, 0.0, |_| None);
+        let own = store.own_entity().unwrap();
+        let expected = if from_death { 0.4 } else { 0.48 };
+        assert!((own.opacity(15.0) - expected).abs() < 1e-6);
+        let generation = store.get(4).unwrap().generation;
+        store.despawn(4, Despawn::Left, 15.0);
+        assert!(store.get(4).is_none());
+        let mut replacement = spawn(4, Kind::Player, 0);
+        replacement.position.z = 3.0;
+        store.spawn(replacement, traits(false), 15.0).unwrap();
+        let body = store.body(4, generation).unwrap();
+        assert_eq!(body.motion.displayed.position.z, 0.0);
+        assert_eq!(store.get(4).unwrap().motion.displayed.position.z, 3.0);
+        assert!((body.opacity(20.0) - 0.24).abs() < 1e-6);
+        store.advance(22.0, 0.0, |_| None);
+        assert_eq!(store.own_entity().unwrap().opacity(22.0), 0.0);
+        store.respawn(100);
+        assert_eq!(store.own_entity().unwrap().opacity(22.0), 0.8);
+        assert!(store.body(4, generation).is_some());
+        store.advance(25.0, 0.0, |_| None);
+        assert!(store.body(4, generation).is_none());
+        assert_eq!(store.get(4).unwrap().life, Life::Alive);
+    }
+}
+
+#[test]
+fn t_ent_08_own_respawn_clears_dying_corpses_and_left_behind_bodies() {
+    let mut store = store(EntitySettings {
+        corpse_players: true,
+        respawn_clears_corpses: true,
+        ..Default::default()
+    });
+    store.death(2, 0.0);
+    store
+        .spawn(spawn(4, Kind::Player, state::DEAD), traits(false), 0.0)
+        .unwrap();
+    store
+        .spawn(spawn(5, Kind::Monster, state::DEAD), traits(false), 0.0)
+        .unwrap();
+    let generation = store.get(4).unwrap().generation;
+    store.despawn(4, Despawn::OutOfRange, 0.0);
+    assert!(store.body(4, generation).is_some());
+    store.death(1, 0.0);
+    store.respawn(100);
+    assert_eq!(store.own_entity().unwrap().life, Life::Alive);
+    assert!(store.get(2).is_none());
+    assert!(store.get(5).is_none());
+    assert!(store.body(4, generation).is_none());
+    assert_eq!(store.get(3).unwrap().life, Life::Alive);
+}
+
+#[test]
+fn t_ent_09_protected_and_status_flicker_restart_and_yield_to_corpse_fade() {
+    let mut store = store(EntitySettings {
+        protected_flicker: 0.7,
+        flicker_on: 0.5,
+        flicker_off: 0.5,
+        flicker_low: 0.5,
+        corpse_players: true,
+        corpse_remain: 2.0,
+        corpse_fade: 1.0,
+        ..Default::default()
+    });
+    let opacity = |store: &EntityStore, at: f64, expected: f32| {
+        let actual = store.own_entity().unwrap().opacity(at);
+        assert!((actual - expected).abs() < 1e-6, "{actual} != {expected} at {at}");
+    };
+    opacity(&store, 0.75, 0.8);
+    store.update_state(1, state::PROTECTED, 100, 1.0).unwrap();
+    opacity(&store, 1.0, 0.56);
+    opacity(&store, 1.5, 0.28);
+    store.set_status_visuals(
+        1,
+        StatusVisuals {
+            flicker: 0.4,
+            ..Default::default()
+        },
+        1.75,
+    );
+    opacity(&store, 1.75, 0.32);
+    opacity(&store, 2.25, 0.16);
+    store.update_state(1, 0, 100, 2.5).unwrap();
+    opacity(&store, 2.5, 0.16);
+    store.death(1, 3.0);
+    opacity(&store, 3.0, 0.32);
+    store.advance(4.25, 0.0, |_| None);
+    opacity(&store, 4.25, 0.6);
+    store.respawn(100);
+    store.set_status_visuals(1, StatusVisuals::default(), 4.25);
+    opacity(&store, 4.75, 0.8);
+}
+
+// ENT-057: `entities.actions` maps an `EntityAction` number to an overlay: the first row whose `id` and `kinds`
+// match starts it (`strike` marks the cast), after a heading request toward the target; an unmapped number
+// starts nothing and is logged once.
+#[test]
+fn ent_057_mapped_action_starts_the_first_matching_overlay_and_logs_unmapped_once() {
+    use cs_profile::engine::entities::{EntityKind, MappedAction};
+    let fixture = Fixture::new();
+    let mut store = store(EntitySettings::default());
+    store.bindings = Bindings::for_test(vec![
+        binding(AnimationKind::Npc, "idle", "none", &[0]),
+        binding(AnimationKind::Npc, "wave", "none", &[2]),
+        binding(AnimationKind::Npc, "dance", "none", &[3]),
+    ]);
+    let row = |id, kinds, action: &str, strike| MappedAction {
+        id,
+        kinds,
+        action: action.into(),
+        variant: None,
+        strike,
+    };
+    store.bindings.actions = vec![
+        row(8, None, "wave", false),
+        row(
+            9,
+            Some(vec![EntityKind::Player, EntityKind::Monster]),
+            "wave",
+            false,
+        ),
+        row(9, Some(vec![EntityKind::Npc]), "dance", true),
+        row(9, None, "wave", false),
+    ];
+    let mut runtime = fixture.runtime();
+    store.attach_model(2, fixture.model(1, "none"), None, false, 0.0);
+    store.animate(2, &mut runtime, 0.0, 0.0).unwrap();
+    assert_eq!(runtime.main().clip, 0);
+
+    // NPC 2 at x = 2 turns toward monster 3 at x = 3 (heading atan2(1, 0)).
+    store.mapped_action(2, 9, Some(3));
+    let overlay = store.get(2).unwrap().anim.overlay.as_ref().unwrap();
+    assert!(overlay.cast(), "the NPC row with `strike = true` matched first");
+    let serial = overlay.serial;
+    store.animate(2, &mut runtime, 0.05, 0.05).unwrap();
+    assert_eq!(runtime.main().clip, 3);
+    for step in 1..=10 {
+        store.advance(0.05 + f64::from(step) * 0.1, 0.1, |_| Some(1.0));
+    }
+    let heading = store.get(2).unwrap().motion.displayed.heading;
+    assert!((heading - std::f32::consts::FRAC_PI_2).abs() < 1e-3, "{heading}");
+
+    // An unmapped number starts nothing and is recorded (logged) once.
+    for _ in 0..2 {
+        store.mapped_action(2, 77, None);
+        assert_eq!(
+            store.get(2).unwrap().anim.overlay.as_ref().unwrap().serial,
+            serial
+        );
+    }
+    assert_eq!(store.bindings.unmapped.iter().copied().collect::<Vec<_>>(), [77]);
+    // Another number takes its own row: 8 starts `wave`, which is not a cast.
+    store.mapped_action(2, 8, None);
+    assert!(
+        !store.get(2).unwrap().anim.overlay.as_ref().unwrap().cast(),
+        "row 8 starts `wave`"
+    );
+}

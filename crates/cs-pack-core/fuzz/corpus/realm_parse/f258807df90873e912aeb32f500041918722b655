@@ -1,0 +1,6 @@
+id = "falm"
+name = "Sy0.nthezutciF z Realm"
+content_url = "https://content.example.invd/"
+content_keys = [{ id = "f1ae9af00359a128", key = "xQ9SBIv1pTnjYW7SkqE$xLAeFMSo3BK2gvKvPsz/TzgY=" }]
+build_url = "alm"
+login = { host = "login.example.invalid", port = 151006666666666.666666666666666 }

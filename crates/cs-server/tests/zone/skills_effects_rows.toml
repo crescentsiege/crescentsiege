@@ -1,0 +1,380 @@
+[[row]]
+skill = 101
+order = 0
+kind = "status"
+status = 1
+duration = -1
+
+[[row]]
+skill = 102
+order = 0
+kind = "status"
+status = 2
+duration = -1
+
+[[row]]
+skill = 103
+order = 0
+kind = "status"
+status = 3
+duration = -1
+
+[[row]]
+skill = 104
+order = 0
+kind = "status"
+status = 4
+duration = -1
+
+[[row]]
+skill = 105
+order = 0
+kind = "status"
+status = 5
+duration = -1
+mods = [{"value" = "hp_max", "add" = 4, "percent" = 100}]
+
+[[row]]
+skill = 107
+order = 0
+kind = "status"
+status = 7
+duration = -1
+
+[[row]]
+skill = 108
+order = 0
+kind = "status"
+status = 8
+duration = -1
+
+[[row]]
+skill = 109
+order = 0
+kind = "status"
+status = 9
+duration = -1
+
+[[row]]
+skill = 110
+order = 0
+kind = "status"
+status = 10
+duration = -1
+
+[[row]]
+skill = 111
+order = 0
+kind = "status"
+status = 11
+duration = -1
+
+[[row]]
+skill = 112
+order = 0
+kind = "status"
+status = 12
+duration = -1
+
+[[row]]
+skill = 113
+order = 0
+kind = "status"
+status = 13
+duration = -1
+
+[[row]]
+skill = 114
+order = 0
+kind = "status"
+status = 14
+duration = -1
+
+[[row]]
+skill = 115
+order = 0
+kind = "status"
+status = 15
+duration = -1
+
+[[row]]
+skill = 116
+order = 0
+kind = "status"
+status = 16
+duration = -1
+
+[[row]]
+skill = 117
+order = 0
+kind = "status"
+status = 17
+duration = -1
+
+[[row]]
+skill = 118
+order = 0
+kind = "status"
+status = 18
+duration = -1
+
+[[row]]
+skill = 119
+order = 0
+kind = "status"
+status = 19
+duration = -1
+
+[[row]]
+skill = 120
+order = 0
+kind = "status"
+status = 20
+duration = 2
+
+[[row]]
+skill = 121
+order = 0
+kind = "status"
+status = 21
+duration = 0.25
+
+[[row]]
+skill = 122
+order = 0
+kind = "status"
+status = 22
+duration = -1
+
+[[row]]
+skill = 123
+order = 0
+kind = "status"
+status = 23
+duration = -1
+
+[[row]]
+skill = 124
+order = 0
+kind = "status"
+status = 24
+duration = -1
+
+[[row]]
+skill = 125
+order = 0
+kind = "status"
+status = 25
+duration = -1
+
+[[row]]
+skill = 126
+order = 0
+kind = "spell"
+amount = -14
+hit_mode = "always"
+
+[[row]]
+skill = 127
+order = 0
+kind = "spell"
+amount = 999
+
+[[row]]
+skill = 128
+order = 0
+kind = "spell"
+amount = -999
+stat = "mp"
+hit_mode = "always"
+
+[[row]]
+skill = 129
+order = 0
+kind = "spell"
+amount = 999
+stat = "mp"
+
+[[row]]
+skill = 130
+order = 0
+kind = "spell"
+amount = -1
+hit_mode = "always"
+radius = 0.5
+affects = "npcs"
+
+[[row]]
+skill = 130
+order = 1
+kind = "spell"
+amount = -10
+hit_mode = "always"
+radius = 0.5
+center = "caster"
+affects = "npcs"
+
+[[row]]
+skill = 131
+order = 0
+kind = "strike"
+hit_percent = 0
+hit_mode = "absolute"
+
+[[row]]
+skill = 131
+order = 1
+kind = "spell"
+amount = -47
+hit_mode = "always"
+after_hit = true
+
+[[row]]
+skill = 132
+order = 0
+kind = "strike"
+hit_mode = "always"
+
+[[row]]
+skill = 132
+order = 1
+kind = "spell"
+amount = 99
+after_hit = true
+
+[[row]]
+skill = 133
+order = 0
+kind = "over_time"
+status = 6
+total = -12
+duration = 1
+interval = 2
+
+[[row]]
+skill = 146
+order = 0
+kind = "over_time"
+status = 6
+total = -24
+duration = 0.5
+interval = 0.125
+
+[[row]]
+skill = 134
+order = 0
+kind = "status"
+status = 5
+duration = -1
+mods = [{"value" = "hp_max", "add" = 8, "percent" = 100}]
+
+[[row]]
+skill = 135
+order = 0
+kind = "status"
+status = 3
+duration = -1
+beneficial = false
+
+[[row]]
+skill = 136
+order = 0
+kind = "status"
+status = 20
+duration = 1
+mods = [{"value" = "base.strength", "add" = 5, "percent" = 100}, {"value" = "attack", "add" = 2, "percent" = 200}, {"value" = "attack_interval", "add" = 0, "percent" = 80}, {"value" = "attack_speed", "add" = 0, "percent" = 50}, {"value" = "move_speed", "add" = 0, "percent" = 75}, {"value" = "cast_speed", "add" = 0, "percent" = 200}]
+
+[[row]]
+skill = 137
+order = 0
+kind = "cure"
+
+[[row]]
+skill = 139
+order = 0
+kind = "spell"
+radius = 2
+amount = -8
+hit_mode = "always"
+
+[[row]]
+skill = 140
+order = 0
+kind = "status"
+status = 24
+duration = -1
+beneficial = false
+
+[[row]]
+skill = 141
+order = 0
+kind = "spell"
+radius = 0.1
+amount = -1
+hit_mode = "always"
+affects = "npcs"
+
+[[row]]
+skill = 141
+order = 1
+kind = "spell"
+radius = 0.1
+center = "caster"
+amount = -1
+hit_mode = "always"
+affects = "npcs"
+
+[[row]]
+skill = 142
+order = 0
+kind = "spell"
+amount = -999
+hit_mode = "always"
+
+[[row]]
+skill = 143
+order = 0
+kind = "over_time"
+status = 21
+total = 12
+duration = 1
+interval = 2
+
+[[row]]
+skill = 144
+order = 0
+kind = "status"
+status = 15
+duration = -1
+
+[[row]]
+skill = 144
+order = 1
+kind = "status"
+status = 16
+duration = -1
+
+[[row]]
+skill = 145
+order = 0
+kind = "status"
+status = 16
+duration = -1
+
+[[row]]
+skill = 147
+order = 0
+kind = "over_time"
+status = 6
+radius = 4
+center = "caster"
+total = -2
+duration = 0.1
+interval = 0.05
+
+[[row]]
+skill = 148
+order = 0
+kind = "status"
+status = 30
+duration = -1

@@ -1,0 +1,19 @@
+format = 1
+langetry_s = 1
+
+[[realm]]
+id = "alpha"
+bel = "Alpha"
+source = "file://opep[le.1est/a							nndr							m"
+
+[[realm]]
+id = "brato"
+label = "																		L																																										nndr							m"
+
+[[realm]]
+id = "bravo"
+label = "																		L																																																				"
+
+[[realm]]
+id = "bravo"
+label = " 3 B=ravo"

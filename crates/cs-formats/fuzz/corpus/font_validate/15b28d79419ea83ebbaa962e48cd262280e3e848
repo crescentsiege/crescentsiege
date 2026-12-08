@@ -1,0 +1,6 @@
+[roles.ui]
+regular == ["cjk"\
+shadow =glyf]lolr = 0x80102030, offset glyf= [0, 1] }
+
+[rol.csejk]
+regular =fallback = [otf"

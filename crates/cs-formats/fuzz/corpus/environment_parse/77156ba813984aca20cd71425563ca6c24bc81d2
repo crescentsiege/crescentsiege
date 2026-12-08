@@ -1,0 +1,10 @@
+format = 1
+
+[sky]
+sun_disc = "sky0/di = sc.ktx2"
+sun_glow = "sky/glow.ktx4"
+sun_flare = "sk"
+petald = 2
+role = "wet"
+lightning = [20, 40]
+rain = {l = [1, 2], drifh = [1, 0] }

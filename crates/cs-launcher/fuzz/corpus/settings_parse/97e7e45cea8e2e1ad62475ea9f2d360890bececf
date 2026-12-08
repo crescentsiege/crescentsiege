@@ -1,0 +1,6 @@
+format = 1
+lan = 1
+
+[[realm]]
+id = "alppha"
+source = "https://op%2ator.amxeple.1est/alo"

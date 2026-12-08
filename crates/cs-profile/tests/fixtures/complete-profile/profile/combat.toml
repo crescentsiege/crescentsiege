@@ -1,0 +1,9 @@
+approach_margin = 0.25
+gm_immune = true
+player_radius = 0.5
+protect_own_nation = true
+radius_share = 0.5
+reach_slack = 0.0
+stand_on_miss = false
+target_hp_push = true
+target_hp_reply_change = "zero"

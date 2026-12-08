@@ -1,0 +1,399 @@
+//! Runtime projection of the validated GST-080 document.
+
+use cs_formats::{mesh::Filter, table::Value};
+use cs_profile::Profile;
+use cs_render::{
+    Color,
+    shading::{CameraSettings, Light, LightKind},
+};
+use cs_world::environment::{FogCurve, FogFrame};
+use glam::Vec3;
+use serde::Deserialize;
+
+use crate::assets::Result;
+
+#[derive(Debug, Clone)]
+pub struct SelectDescriptor {
+    pub(crate) id: String,
+    pub(super) data: Document,
+}
+
+impl SelectDescriptor {
+    /// Resolve the nation's scene. An unmapped nation has no authored scene.
+    pub fn for_nation(profile: &Profile, nation: u32) -> Result<Option<Self>> {
+        let id = profile
+            .front_data()
+            .creation
+            .table("nations")
+            .and_then(|table| table.get(nation))
+            .and_then(|row| match row.get("select_scene") {
+                Some(Value::Asset(id) | Value::Str(id)) => Some(id),
+                _ => None,
+            });
+        id.map(|id| Self::load(profile, id)).transpose()
+    }
+
+    /// Read an already validated scene from the effective profile.
+    pub fn load(profile: &Profile, id: &str) -> Result<Self> {
+        let doc = profile
+            .structured_file(id)
+            .ok_or_else(|| format!("missing select scene {id}"))?;
+        let data = toml::Value::Table(doc.clone())
+            .try_into()
+            .map_err(|error| format!("{id}: {error}"))?;
+        Ok(Self {
+            id: id.to_owned(),
+            data,
+        })
+    }
+
+    pub fn fade_per_second(&self) -> f32 {
+        self.data.fade_per_second
+    }
+
+    pub fn start_region(&self) -> Option<[f64; 4]> {
+        self.data.start_region
+    }
+
+    pub fn slot_order(&self) -> impl Iterator<Item = u8> + '_ {
+        self.order(&self.data.slot_order)
+    }
+
+    pub fn create_order(&self) -> impl Iterator<Item = u8> + '_ {
+        self.order(&self.data.create_order)
+    }
+
+    fn order<'a>(&'a self, order: &'a [u8]) -> impl Iterator<Item = u8> + 'a {
+        let count = if order.is_empty() {
+            self.data.slots.len() as u8
+        } else {
+            0
+        };
+        order.iter().copied().chain(0..count)
+    }
+
+    pub fn first_slot(&self) -> Option<u8> {
+        self.data.first_slot.or_else(|| self.create_order().next())
+    }
+
+    pub fn slot(&self, index: u8) -> Option<&SelectSlot> {
+        self.data.slots.iter().find(|slot| slot.index == index)
+    }
+
+    pub fn backdrop(&self) -> Color {
+        let [a, r, g, b] = self.data.backdrop.to_be_bytes().map(|v| f64::from(v) / 255.0);
+        Color { r, g, b, a }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub(super) struct Document {
+    pub zone: Option<String>,
+    backdrop: u32,
+    pub time_of_day: Option<f64>,
+    pub terrain_fixed_detail: u8,
+    pub texture_filter: TextureFilter,
+    pub camera: Lens,
+    pub fog: Option<SceneFog>,
+    pub opening: Option<String>,
+    pub camera_before_opening: OpeningPose,
+    slots: Vec<SelectSlot>,
+    slot_order: Vec<u8>,
+    first_slot: Option<u8>,
+    create_order: Vec<u8>,
+    pub moves: Vec<Move>,
+    pub lights: Vec<AuthoredLight>,
+    pub environment_lights: bool,
+    pub spot: Option<Spot>,
+    pub clips: Clips,
+    pub chosen_blend: f32,
+    pub plug_joints: HandJoints,
+    fade_per_second: f32,
+    start_region: Option<[f64; 4]>,
+}
+
+impl Default for Document {
+    fn default() -> Self {
+        Self {
+            zone: None,
+            backdrop: 0xff00_0000,
+            time_of_day: None,
+            terrain_fixed_detail: 10,
+            texture_filter: TextureFilter::Setting,
+            camera: Lens::default(),
+            fog: None,
+            opening: None,
+            camera_before_opening: OpeningPose::Start,
+            slots: Vec::new(),
+            slot_order: Vec::new(),
+            first_slot: None,
+            create_order: Vec::new(),
+            moves: Vec::new(),
+            lights: Vec::new(),
+            environment_lights: true,
+            spot: None,
+            clips: Clips::default(),
+            chosen_blend: 0.6,
+            plug_joints: HandJoints::default(),
+            fade_per_second: 0.2588,
+            start_region: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub(super) struct SceneFog {
+    colour: u32,
+    start: f64,
+    end: f64,
+}
+
+impl SceneFog {
+    pub(super) fn apply(self, fog: &mut FogFrame) {
+        let [_, r, g, b] = self.colour.to_be_bytes();
+        fog.colour = [r, g, b];
+        fog.curve = FogCurve::Linear {
+            start: self.start,
+            end: self.end,
+        };
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum TextureFilter {
+    #[default]
+    Setting,
+    Linear,
+}
+
+impl TextureFilter {
+    pub(super) fn force(self) -> Option<Filter> {
+        match self {
+            Self::Setting => None,
+            Self::Linear => Some(Filter::Linear),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(default)]
+pub(super) struct Lens {
+    fov: f32,
+    near: f32,
+    far: f32,
+}
+
+impl Default for Lens {
+    fn default() -> Self {
+        Self {
+            fov: 0.96,
+            near: 0.1,
+            far: 500.0,
+        }
+    }
+}
+
+impl From<Lens> for CameraSettings {
+    fn from(lens: Lens) -> Self {
+        Self {
+            fov_y: lens.fov,
+            near: lens.near,
+            far: lens.far,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum OpeningPose {
+    Start,
+    End,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct SelectSlot {
+    pub index: u8,
+    pub position: [f32; 3],
+    pub heading: f32,
+    pub create_heading: f32,
+    pub spot_from: [f32; 3],
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(super) struct Move {
+    pub from: u8,
+    pub to: u8,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Kind {
+    Directional,
+    Point,
+    Spot,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub(super) struct AuthoredLight {
+    kind: Kind,
+    #[serde(flatten)]
+    fields: LightFields,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(default)]
+struct LightFields {
+    position: [f32; 3],
+    direction: [f32; 3],
+    diffuse: [f32; 4],
+    specular: [f32; 4],
+    ambient: [f32; 4],
+    range: f32,
+    attenuation: [f32; 3],
+    falloff: f32,
+    inner: f32,
+    outer: f32,
+}
+
+impl Default for LightFields {
+    fn default() -> Self {
+        Self {
+            position: [0.0; 3],
+            direction: [0.0, -1.0, 0.0],
+            diffuse: [1.0; 4],
+            specular: [0.0; 4],
+            ambient: [0.0; 4],
+            range: f32::MAX,
+            attenuation: [1.0, 0.0, 0.0],
+            falloff: 1.0,
+            inner: 0.0,
+            outer: std::f32::consts::PI,
+        }
+    }
+}
+
+impl From<AuthoredLight> for Light {
+    fn from(light: AuthoredLight) -> Self {
+        let LightFields {
+            position,
+            direction,
+            diffuse: [r, g, b, _],
+            specular: [sr, sg, sb, _],
+            ambient: [ar, ag, ab, _],
+            range,
+            attenuation,
+            falloff,
+            inner,
+            outer,
+        } = light.fields;
+        let position = position.into();
+        let direction = direction.into();
+        let kind = match light.kind {
+            Kind::Directional => LightKind::Directional { direction },
+            Kind::Point => LightKind::Point {
+                position,
+                range,
+                attenuation,
+            },
+            Kind::Spot => LightKind::Spot {
+                position,
+                direction,
+                range,
+                attenuation,
+                falloff,
+                inner,
+                outer,
+            },
+        };
+        Self {
+            kind,
+            diffuse: [r, g, b],
+            specular: [sr, sg, sb],
+            ambient: [ar, ag, ab],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(default)]
+pub(super) struct Spot {
+    colour: u32,
+    range: f32,
+    attenuation: [f32; 3],
+    falloff: f32,
+    outer: f32,
+    pub inner_max: f32,
+    pub open_rate: f64,
+    pub open_per: OpenPer,
+}
+
+impl Default for Spot {
+    fn default() -> Self {
+        Self {
+            colour: 0xffff_ffff,
+            range: 6.0,
+            attenuation: [0.1, 0.0, 0.0],
+            falloff: 20.0,
+            outer: 1.5,
+            inner_max: 0.5,
+            open_rate: 0.6,
+            open_per: OpenPer::Second,
+        }
+    }
+}
+
+impl Spot {
+    pub fn light(self, slot: &SelectSlot, inner: f32) -> Light {
+        let [_, r, g, b] = self.colour.to_be_bytes().map(|v| f32::from(v) / 255.0);
+        let offset = Vec3::from_array(slot.spot_from);
+        Light {
+            kind: LightKind::Spot {
+                position: Vec3::from_array(slot.position) + offset,
+                direction: -offset.normalize_or_zero(),
+                range: self.range,
+                attenuation: self.attenuation,
+                inner,
+                outer: self.outer,
+                falloff: self.falloff,
+            },
+            diffuse: [r, g, b],
+            specular: [0.0; 3],
+            ambient: [0.0; 3],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum OpenPer {
+    Second,
+    Frame,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub(super) struct Clips {
+    pub waiting: String,
+    pub in_view: String,
+    pub chosen: String,
+}
+
+impl Default for Clips {
+    fn default() -> Self {
+        Self {
+            waiting: "waiting".into(),
+            in_view: "in_view".into(),
+            chosen: "chosen".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+pub(super) struct HandJoints {
+    pub right: Option<u32>,
+    pub left: Option<u32>,
+    pub shield: Option<u32>,
+}

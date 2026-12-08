@@ -1,0 +1,41 @@
+format = 1
+
+[sky]
+sun_disc = "ssky/clouds-a.ktx1", "sky/clouds-b.ktx2"]
+
+[[change]]59"
+ksdn=_ui n" disc"
+duration = 20
+colour = "#967012FF"
+size = 0.2
+
+[[c 0]
+
+[[weather.preset]]now_texture = "sky/snow.ktx2"tures & [1, 2]
+
+[[weather.preset]]
+ation = 20
+colour = ""967012FF"
+size = 0.2
+
+[[c 0]
+
+[[weather.preset]]
+id = 1
+role = at.preset]]
+ation = 20
+colour = ""967012FF"
+size = 0.2
+
+[[c 0]
+
+[[weather.preset]]
+id = 1
+role = ation = 0
+
+[weather]
+snow_texture = "=ky/snow.ktx2"tures & set]]
+id = 2
+role = "wet"
+lightning = [20, 40]
+rain(= { den

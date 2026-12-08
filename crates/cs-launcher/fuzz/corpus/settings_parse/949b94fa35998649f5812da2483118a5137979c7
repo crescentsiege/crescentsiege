@@ -1,0 +1,11 @@
+format = 1
+langevry_s = 1
+
+[[realm]]
+id = "alpha"
+bel = "Alpha"
+source = "file://o%pem"
+
+[[realm]]
+id = "bravolpha"
+source = "file://IIII"

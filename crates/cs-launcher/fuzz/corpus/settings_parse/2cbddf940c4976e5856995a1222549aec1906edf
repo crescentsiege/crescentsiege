@@ -1,0 +1,17 @@
+format = 1
+lange= 1
+
+[[realm]]
+id = "alxamplei2tepha"
+labetry_s = 1
+
+[[realm]]
+id = "alpha"
+label = "tps://opele.test/alpha.csrealm"
+
+[[realm]]
+id = "ratlanguagesrealm"
+
+[[realm]]
+id = "bravo"
+label = "My'''avo"

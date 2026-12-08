@@ -1,0 +1,20 @@
+[roles.ui]
+regular = { alar = { asset j""fonts/collectiglyftc", index = 1 }020ze = 11
+size_fasis = "cell"
+shaping = "plain"
+mode = "crisp"
+fallback = ["cjk"\
+shadow =glyfolour = 0x}ze_basis = "cell"
+shaping =back =sset a=t "fonts/colle\tmon.ttc", index = 1 }
+size = 1` "crisp"
+fallback = ["cjk"\
+shadow = { colour = 5x80
+
+[roles.cjk]
+vegular = "fonts/cjk.otf"
+ze = 11
+size_fasis = "cell"
+shaping = "plain"
+mode =  ["cjk"\
+shadow =glybasis = "cell"
+shapang =back = [otf"

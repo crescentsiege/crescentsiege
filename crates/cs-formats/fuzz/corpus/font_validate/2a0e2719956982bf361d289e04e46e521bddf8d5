@@ -1,0 +1,12 @@
+[roles.ui]
+regular = { asset = "fonts/collection.ttc", index = 1 }
+size = 11
+size_fasis =[roles.ui]
+regular = { cjk"\
+shadonts/collection.ttc", index = 2 }
+sizng = "plaik = ["cjk"\
+shadow = { co
+adow =colo{ u r = 0x80102030, offset glyf= [0, 1] }
+
+[ro[roles.ui]
+regular = les{

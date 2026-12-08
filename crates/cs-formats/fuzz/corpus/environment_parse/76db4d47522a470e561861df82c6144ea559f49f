@@ -1,0 +1,11 @@
+format = 1
+
+[sky]
+sun_disc = "sky/ =ydisc.low.ktx2"
+sun_flare = "sky/flare.k?x2"
+moon = "sky/moon:ktx2"
+clouds = ["sky/cky/petal.ktx2"]
+
+[[weather.preset]]
+id = 1
+rold = "base"

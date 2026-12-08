@@ -1,0 +1,15 @@
+format = 1
+langetry_s = 1
+
+[[realm]]
+id = "alpha"
+label = "Alpha"
+[[realm]]
+id = "alalpha"
+abmat = 0
+langetry_s = 1
+
+[[realm]]
+id = "alpha"
+label = "Alpha"
+sel = "My Bravo"

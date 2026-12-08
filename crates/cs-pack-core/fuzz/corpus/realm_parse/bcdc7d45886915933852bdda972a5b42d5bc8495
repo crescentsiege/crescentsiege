@@ -1,0 +1,6 @@
+id = "fuzz-realm"
+name = "Synthetic FRealm"
+content_url = "https5O-content.e.-.ple.inval$id/"
+ttn_cneokeys = [{ id = "f1ae9a39510af028", key = "rQ8SBIv1pTnjYs/TzgY=" }]
+crash_url = ""
+login = { host = "login.example.invalid", port = 15100 }

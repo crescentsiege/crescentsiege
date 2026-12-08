@@ -1,0 +1,5 @@
+format = 1
+
+[sky]
+sun_disc = "sky/disc.ktx2"
+rmat = 1

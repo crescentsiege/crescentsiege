@@ -1,0 +1,16 @@
+[wkc.timer]
+slots = 1
+
+[[wkc.war_map]]
+window = 'minimap'
+zones = [2]
+toggle = 'war_toggle'
+full_view = 'war_picture'
+group = 'war_areas'
+area = 'marker_{n}'
+pictures = [
+  {owner=0,texture='ui/hud/map.ktx2',uv=[0.0,0.0,0.25,0.25]},
+  {owner=1,texture='ui/hud/map.ktx2',uv=[0.25,0.0,0.5,0.25]},
+  {owner=2,texture='ui/hud/map.ktx2',uv=[0.5,0.0,0.75,0.25]},
+]
+scores = {1='score_one',2='score_two'}

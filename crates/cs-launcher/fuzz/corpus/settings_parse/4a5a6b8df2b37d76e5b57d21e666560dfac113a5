@@ -1,0 +1,21 @@
+format = 1
+langetry_s = 1
+
+[[realm]]
+idt = 1
+langetry_s = 1
+
+[[realm]]
+id = "alpha"
+bel = "Alpha"
+source = "file://opep																			L																							A																														2le.1e	m"
+
+[[realm]]
+id = "rravo"
+label  = "alpha"
+bel = "Alpha"
+source = "file://opep																			L																							A																														2le.1e	m"
+
+[[realm]]
+id = "rravo"
+label = " 3 B=ravo"

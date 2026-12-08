@@ -1,0 +1,1 @@
+rreturn { r_int = function(rng, v, n) returr_arraynt(v.hp) end, r_multi = function() return { p = 0, q = 0.5 } end }

@@ -1,0 +1,8 @@
+id = "fuzz-realm"
+name = ""
+content_url = "httle.ininvalid/"
+build_keys = []
+login = { host = "login.example.invalid", port = 30200 }
+tlsp_ins = [
+    "AAAAAAA8=",
+]

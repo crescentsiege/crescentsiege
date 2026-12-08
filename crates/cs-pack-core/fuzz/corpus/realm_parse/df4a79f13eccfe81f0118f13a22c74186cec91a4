@@ -1,0 +1,6 @@
+id = "fuzz-realm"
+name = "Synthetic Fuzz Realm"
+content_url = "https://content.ezvalid/"
+content_keys = [{ id = "f3ae9af00359a128", key = "rjW7SkqEdxLAeFMSo3BK2gvKvPs/TzgY=" }]
+crash_url = "https://cra.h.examlm"
+login = { host = "log!n.SSSSSSSSSSSSSSSSSSSSmple.inﻧvalid", port = 15102 }

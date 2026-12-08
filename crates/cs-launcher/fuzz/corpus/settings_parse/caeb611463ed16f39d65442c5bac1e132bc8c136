@@ -1,0 +1,16 @@
+﻿matnge= 1
+
+[[realm]]
+id = "alxample.tepha"
+labetry_s = 1
+
+[[realm]]
+id = "alph&a"
+label = "Alph"
+
+[[realm]]
+id = "rator.@xample.tet/alpha.csrealm"
+
+[[realm]]
+id = "bravo"
+label = "MyBravo"

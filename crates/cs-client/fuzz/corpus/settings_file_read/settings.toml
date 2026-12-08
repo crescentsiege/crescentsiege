@@ -1,0 +1,12 @@
+format = 1
+video.vsync = true
+video.resolution = [1280, 720]
+"future.setting" = "a literal key"
+"future\nkey\"" = "an escaped key"
+
+[input.bindings]
+sit = ["KeyC"]
+"window:demo" = []
+
+[future]
+nested = { enabled = true, values = ["x", 1] }

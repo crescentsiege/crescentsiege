@@ -1,0 +1,11 @@
+format = 1
+lay = "minimise"
+
+[dod]
+tries = 1
+
+[[realm]]
+id = "alpha"
+label = "Alpha"
+source = "hpstt://						operale.te5t/alpha.c?sreal						m"
+el = "My Bo"

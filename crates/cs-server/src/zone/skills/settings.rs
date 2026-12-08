@@ -1,0 +1,114 @@
+use cs_profile::{Profile, ProfileValue};
+
+use crate::data::skills::WeaponHand;
+
+#[derive(Debug)]
+pub(in crate::zone) struct Settings {
+    pub(super) range_margin: f64,
+    pub(super) ground_margin: f64,
+    pub(super) target_radius: bool,
+    pub(super) caster_radius: bool,
+    pub(super) range_tolerance: f64,
+    pub(super) move_tolerance: f64,
+    pub(super) cooldown_tolerance: f64,
+    pub(super) global_cooldown: f64,
+    pub(super) miss_resets_cooldown: bool,
+    pub(super) cast_while_protected: bool,
+    pub(super) background_max: usize,
+    pub(super) hit_report_early: f64,
+    pub(super) ground_hit_radius: f64,
+    pub(in crate::zone) stealth_despawn_delay: f64,
+    pub(super) area_target_radius: bool,
+    pub(super) area_skip_protected: bool,
+    pub(super) statuses_max: usize,
+    pub(super) over_time_max: usize,
+    pub(super) stun_status: Option<String>,
+    pub(in crate::zone) heal_notice_range: f64,
+    pub(super) auto_attack_gap: f64,
+    pub(super) auto_attack: Vec<AutoAttack>,
+    /// `skills.busy_through_action` (SKS-034, Q-1261): swings also pause for `action_time` after a main fire.
+    pub(super) busy_through_action: bool,
+    /// `skills.auto_attack_on_fail = continue` (SKS-039, Q-1293): a failed automatic cast keeps auto-attack on.
+    pub(in crate::zone) auto_attack_continue: bool,
+    /// `skills.interrupt_on = strikes_and_flagged` (SKS-035, Q-1605): every resolved enemy strike
+    /// and the hits of `interrupts_casts` skills roll the `hit` interruption instead of hp loss.
+    pub(in crate::zone) interrupt_on_strikes: bool,
+}
+
+#[derive(Debug)]
+pub(super) struct AutoAttack {
+    pub(super) weapon_kinds: Vec<u16>,
+    pub(super) classes: Vec<u16>,
+    pub(super) skill: u32,
+    pub(super) hand: WeaponHand,
+}
+
+impl Settings {
+    pub(in crate::zone) fn load(profile: &Profile) -> Self {
+        let range_margin = profile.float("skills.range_margin").unwrap_or_default();
+        let auto_attack = match profile.get("skills.auto_attack") {
+            Some(ProfileValue::List(rows)) => rows.iter().filter_map(auto_attack).collect(),
+            _ => Vec::new(),
+        };
+        Self {
+            range_margin,
+            ground_margin: profile
+                .float("skills.range_margin_ground")
+                .unwrap_or(range_margin),
+            target_radius: profile.bool("skills.range_target_radius").unwrap_or(true),
+            caster_radius: profile.bool("skills.range_caster_radius").unwrap_or(false),
+            range_tolerance: profile.float("skills.range_tolerance").unwrap_or(1.0),
+            move_tolerance: profile.float("skills.move_tolerance").unwrap_or(0.1),
+            cooldown_tolerance: profile.float("skills.cooldown_tolerance").unwrap_or_default(),
+            global_cooldown: profile.float("skills.global_cooldown").unwrap_or_default(),
+            miss_resets_cooldown: profile.bool("skills.miss_resets_cooldown").unwrap_or(false),
+            cast_while_protected: profile.bool("skills.cast_while_protected").unwrap_or(false),
+            background_max: profile.int("skills.background_max").unwrap_or(4) as usize,
+            hit_report_early: profile.float("skills.hit_report_early").unwrap_or(0.3),
+            ground_hit_radius: profile.float("skills.ground_hit_radius").unwrap_or(2.0),
+            stealth_despawn_delay: profile.float("skills.stealth_despawn_delay").unwrap_or(0.3),
+            area_target_radius: profile.bool("skills.area_target_radius").unwrap_or(false),
+            area_skip_protected: profile.bool("skills.area_skip_protected").unwrap_or(false),
+            statuses_max: profile.int("skills.statuses_max").unwrap_or(64) as usize,
+            over_time_max: profile.int("skills.over_time_max").unwrap_or(20) as usize,
+            stun_status: profile.str("skills.stun_status").map(str::to_owned),
+            heal_notice_range: profile.float("npc.heal_notice_range").unwrap_or_default(),
+            auto_attack_gap: profile.float("skills.auto_attack_gap").unwrap_or_default(),
+            auto_attack,
+            busy_through_action: profile.bool("skills.busy_through_action").unwrap_or(false),
+            auto_attack_continue: profile.str("skills.auto_attack_on_fail") == Some("continue"),
+            interrupt_on_strikes: profile.str("skills.interrupt_on") == Some("strikes_and_flagged"),
+        }
+    }
+}
+
+fn auto_attack(row: &ProfileValue) -> Option<AutoAttack> {
+    let ProfileValue::Record(fields) = row else {
+        return None;
+    };
+    let ProfileValue::Int(skill) = fields.get("skill")? else {
+        return None;
+    };
+    let ids = |name| {
+        let ProfileValue::List(values) = fields.get(name)? else {
+            return None;
+        };
+        values
+            .iter()
+            .map(|value| match value {
+                ProfileValue::Int(value) => u16::try_from(*value).ok(),
+                _ => None,
+            })
+            .collect()
+    };
+    Some(AutoAttack {
+        weapon_kinds: ids("weapon_kinds")?,
+        classes: ids("classes")?,
+        skill: u32::try_from(*skill).ok()?,
+        hand: match fields.get("hand") {
+            Some(ProfileValue::Str(hand)) if hand == "right" => WeaponHand::Right,
+            Some(ProfileValue::Str(hand)) if hand == "left" => WeaponHand::Left,
+            _ => WeaponHand::Either,
+        },
+    })
+}

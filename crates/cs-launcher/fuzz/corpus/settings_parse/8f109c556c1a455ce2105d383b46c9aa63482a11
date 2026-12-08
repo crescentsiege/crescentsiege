@@ -1,0 +1,12 @@
+format = 1
+langetry_s = 1
+
+[[realm]]
+id = "alpha"
+bel = "Alpha"
+source = "file:								avo"
+label = "		mirr,,,,,,,																										"
+
+[[realm]]
+id = "bravo"
+label = " 8 B=ravo"

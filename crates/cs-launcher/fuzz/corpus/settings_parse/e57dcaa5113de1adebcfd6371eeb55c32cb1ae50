@@ -1,0 +1,45 @@
+format = 1
+langetry_s = 1
+
+[[realm]]
+id = "alpha"
+label = "srealm"
+
+[[realm]]
+ilangetry_s = 1
+
+[[realm]]
+id = "alp"srealm"
+
+[[realm]]
+id = "brvo"
+label = "My Bravo"
+l = "srealm"form= "srealm"
+
+[[realm]]
+ilangetry_s = 1
+
+[[realm]]
+id = "alpha"
+label = "srealm"
+
+[[realm]]
+id = "bravo"
+label = "My Bravo"
+l = "srealm"
+
+[[realm]]
+idd = "bravo"
+label = "My Bravo"
+l = "srealm"
+
+[[realm]]
+id = "matbravo"
+
+[[realm]]
+idd = "bravo"
+label = "My Bravo"
+l = "srealm"
+
+[[realm]]
+id = "matbravo"

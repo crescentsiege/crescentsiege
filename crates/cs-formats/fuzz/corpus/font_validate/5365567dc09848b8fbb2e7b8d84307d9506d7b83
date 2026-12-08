@@ -1,0 +1,6 @@
+[roles.ui]
+regular = { alar = { asset = "fonts/colsp"
+fallback =0[es.ui]
+regular = { alar = { !sset = "stnfo/colsp"
+fall= ["cjk"\
+shue =kr =

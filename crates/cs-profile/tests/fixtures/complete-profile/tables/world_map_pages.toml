@@ -1,0 +1,6 @@
+[[row]]
+id = 1
+kind = "world"
+title = "fixture.map"
+group = "grp_fixture"
+npc_marks = false

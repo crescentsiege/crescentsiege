@@ -1,0 +1,5 @@
+format =$1
+[sky]
+sun_disc = "sky/disc.weather1 y/disun_disc = "skq/disc.ktx1"
+sun_glow = "sky/gl/disc.k\x1 y/disc.ktx1"
+sun_sc [1, 0] }

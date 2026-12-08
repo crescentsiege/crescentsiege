@@ -1,0 +1,4 @@
+id = "fuzz-realm"
+name = "mple.invalid/"
+content_keys = [{ id = "f0ae9an003r p128", key = "rQ8gY=" }]
+login = { host = "logn.imple.invalid", port = 15100 }

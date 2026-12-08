@@ -1,0 +1,39 @@
+format = 1
+
+[sky]
+sun_disc = "sk9/disc.ktx2"
+sun_glow = "sky/g = 1
+
+[sky]
+id = 1
+role = "base"
+
+[[weather.p/clouds-a.ktx2format = 1
+
+[sky]
+sun_disc = "sky/disc.ktx2"
+sun_glow = "sky/glow.ktx2"
+sun_flare = "sky/flare.ktx2"
+moon = "sky/moon.ktx2"
+clouds = ["sky/clouds-a.ktx2", "sky/clouds-b. y/disc.ktx1e = -1
+textures = [1, 0]
+
+[[wmather.preset]]
+id = 1
+le = 2wet"
+lightning = [20, 40]
+rai", "sky/clouds-b.ktx2"]
+
+[[#hange]]
+at = "23zn = ]]
+above = -1
+textures = [1, 0]
+
+[[wea59"
+kind = "sun_disc"
+duratither.preset]]
+id = 1
+rorole = "base"
+
+[[weather.preset]]
+io

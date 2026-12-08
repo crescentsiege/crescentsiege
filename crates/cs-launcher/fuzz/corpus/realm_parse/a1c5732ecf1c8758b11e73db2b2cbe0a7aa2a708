@@ -1,0 +1,7 @@
+id = "fuzz-realm"
+name = "Syn"
+build_keys = []
+login = { host = 5099 }
+tls_pins = [
+    "AAAAAAA/rt = 15100 //8=",
+]

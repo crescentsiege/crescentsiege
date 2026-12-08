@@ -1,0 +1,6 @@
+id = "fuzz-ealm"
+s = []
+login = { host = "login*id", port = 15100 }
+tls.pins = [
+    "AAAAA6=",
+]

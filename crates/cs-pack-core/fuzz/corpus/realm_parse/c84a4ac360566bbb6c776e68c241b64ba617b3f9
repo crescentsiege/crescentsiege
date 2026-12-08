@@ -1,0 +1,3 @@
+id = "nvl/dai"
+content_keys = [{ id = "f2ae9f3a5a009128", key = "/" }]
+login = { host = "logivalid", port = 15099 }

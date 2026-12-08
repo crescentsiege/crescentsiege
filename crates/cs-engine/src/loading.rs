@@ -1,0 +1,541 @@
+//! Bounded loading waits and ordered progress (ENG-070 to ENG-073, GST-153).
+
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    panic::Location,
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
+};
+
+use crate::{sets::LoadClass, tasks::CompletionSource};
+
+macro_rules! phases {
+    ($($phase:ident => $name:literal),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        pub enum LoadingPhase { $($phase),+ }
+
+        impl LoadingPhase {
+            pub const ALL: &'static [Self] = &[$(Self::$phase),+];
+
+            pub fn name(self) -> &'static str {
+                match self { $(Self::$phase => $name),+ }
+            }
+
+            pub fn named(name: &str) -> Option<Self> {
+                Self::ALL.iter().copied().find(|phase| phase.name() == name)
+            }
+        }
+    };
+}
+
+phases! {
+    Start => "start",
+    Effects => "effects",
+    Zone => "zone",
+    TerrainAlloc => "terrain_alloc",
+    TerrainPatches => "terrain_patches",
+    Grass => "grass",
+    TerrainTiles => "terrain_tiles",
+    TerrainLightmap => "terrain_lightmap",
+    Water => "water",
+    ColourMap => "colour_map",
+    Objects => "objects",
+    ObjectEffects => "object_effects",
+    Characters => "characters",
+    WorldData => "world_data",
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadingContext {
+    Startup,
+    ZoneEntry,
+    SelectBlack,
+    CaptureSetup,
+    ViewerOpen,
+    Play,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadState {
+    Queued,
+    Loading,
+    Ready,
+    Failed,
+}
+
+impl LoadState {
+    fn done(self) -> bool {
+        matches!(self, Self::Ready | Self::Failed)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Request {
+    class: LoadClass,
+    size: u64,
+    state: LoadState,
+}
+
+/// F3's limits for one frame (ENG-048, ENG-070).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApplyBudget {
+    /// Time that applying results may spend: `engine.apply_ms` in play, `engine.apply_loading_ms` in a loading
+    /// context (ENG-048). The frame's first result is applied even when it alone exceeds it.
+    pub apply: Duration,
+    /// How long a loading context may wait for `blocking` requests, counted from the start of F3:
+    /// `engine.loading_wait_ms` (ENG-070). Play never waits.
+    pub wait: Duration,
+}
+
+/// Tracks a load's requests, including dependencies discovered by completion handlers.
+#[derive(Debug)]
+pub struct Loading {
+    requests: BTreeMap<u64, Request>,
+    reported: BTreeMap<LoadingPhase, f64>,
+    pending_uploads: usize,
+    developer_checks: bool,
+}
+
+impl Loading {
+    pub const DEFAULT_WAIT: Duration = Duration::from_millis(30);
+
+    pub fn new() -> Self {
+        Self::with_developer_checks(cfg!(debug_assertions))
+    }
+
+    pub fn with_developer_checks(developer_checks: bool) -> Self {
+        Self {
+            requests: BTreeMap::new(),
+            reported: BTreeMap::new(),
+            pending_uploads: 0,
+            developer_checks,
+        }
+    }
+
+    /// A repeated request ID counts once. Dependencies use their own IDs and manifest sizes.
+    pub fn request(&mut self, id: u64, class: LoadClass, size: u64) -> bool {
+        let Entry::Vacant(entry) = self.requests.entry(id) else {
+            return false;
+        };
+        entry.insert(Request {
+            class,
+            size,
+            state: LoadState::Queued,
+        });
+        true
+    }
+
+    pub fn set_state(&mut self, id: u64, state: LoadState) -> bool {
+        if let Some(request) = self.requests.get_mut(&id)
+            && !request.state.done()
+            && state != LoadState::Queued
+        {
+            request.state = state;
+            return true;
+        }
+        false
+    }
+
+    pub fn set_pending_uploads(&mut self, count: usize) {
+        self.pending_uploads = count;
+    }
+
+    pub fn blocking_done(&self) -> bool {
+        self.requests
+            .values()
+            .all(|r| !matches!(r.class, LoadClass::Blocking(_)) || r.state.done())
+    }
+
+    pub fn all_loaded(&self) -> bool {
+        self.pending_uploads == 0 && self.requests.values().all(|r| r.state.done())
+    }
+
+    pub fn phase_done(&self, phase: LoadingPhase) -> bool {
+        self.requests
+            .values()
+            .all(|r| r.class != LoadClass::Blocking(phase) || r.state.done())
+    }
+
+    pub fn fraction(&mut self, phase: LoadingPhase) -> f64 {
+        let (done, total) = self
+            .requests
+            .values()
+            .filter(|r| r.class == LoadClass::Blocking(phase))
+            .fold((0_u128, 0_u128), |(done, total), r| {
+                let size = u128::from(r.size);
+                (done + if r.state.done() { size } else { 0 }, total + size)
+            });
+        let fraction = if total == 0 {
+            f64::from(self.phase_done(phase))
+        } else {
+            done as f64 / total as f64
+        };
+        let reported = self.reported.entry(phase).or_default();
+        *reported = reported.max(fraction);
+        *reported
+    }
+
+    /// Drains completions at F3: a channel, or the worker pool's completion queue (ENG-047). Results are applied
+    /// until the time spent applying them reaches `budget.apply` (ENG-048); in a loading context it then waits for
+    /// the `blocking` requests until `budget.wait` has passed since F3 began (ENG-070), applying what arrives while
+    /// the apply budget lasts. The callback can enqueue dependencies and account for upload work before the next
+    /// check.
+    #[track_caller]
+    pub fn apply_completions<C: CompletionSource + ?Sized>(
+        &mut self,
+        context: LoadingContext,
+        budget: ApplyBudget,
+        completions: &C,
+        mut apply: impl FnMut(&mut Self, C::Item),
+    ) {
+        let start = Instant::now();
+        let mut spent = Duration::ZERO;
+        // Applies one result; false once the apply budget is spent.
+        let mut apply_within = |load: &mut Self, value| {
+            let applying = Instant::now();
+            apply(load, value);
+            spent = spent.saturating_add(applying.elapsed());
+            spent < budget.apply
+        };
+        while let Some(value) = completions.try_next() {
+            if !apply_within(self, value) {
+                return;
+            }
+        }
+        if context != LoadingContext::Play {
+            self.wait_for(
+                context,
+                budget.wait.saturating_sub(start.elapsed()),
+                completions,
+                false,
+                apply_within,
+            );
+        }
+    }
+
+    /// Waits in bounded slices during capture or viewer setup. A caller can continue pumping
+    /// frames between slices while upload work finishes.
+    #[track_caller]
+    pub fn wait_all<C: CompletionSource + ?Sized>(
+        &mut self,
+        context: LoadingContext,
+        budget: Duration,
+        completions: &C,
+        mut apply: impl FnMut(&mut Self, C::Item),
+    ) {
+        self.wait_for(context, budget, completions, true, |load, value| {
+            apply(load, value);
+            true
+        });
+    }
+
+    #[track_caller]
+    fn wait_for<C: CompletionSource + ?Sized>(
+        &mut self,
+        context: LoadingContext,
+        budget: Duration,
+        completions: &C,
+        all: bool,
+        mut apply: impl FnMut(&mut Self, C::Item) -> bool,
+    ) {
+        if context == LoadingContext::Play {
+            invalid_wait(Location::caller(), self.developer_checks);
+            return;
+        }
+        let start = Instant::now();
+        let done = |load: &Self| {
+            if all {
+                load.all_loaded()
+            } else {
+                load.blocking_done()
+            }
+        };
+        while !done(self) {
+            let remaining = budget.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            let Some(value) = completions.next_timeout(remaining) else {
+                break;
+            };
+            if !apply(self, value) {
+                break;
+            }
+        }
+    }
+}
+
+impl Default for Loading {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[allow(clippy::panic)] // ENG-071 requires an assertion for a programmer-requested wait in play.
+fn invalid_wait(caller: &'static Location<'static>, developer_checks: bool) {
+    assert!(!developer_checks, "loading wait requested in play at {caller}");
+    static WARNED: OnceLock<Mutex<Vec<&'static Location<'static>>>> = OnceLock::new();
+    let mut warned = WARNED
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !warned.contains(&caller) {
+        warned.push(caller);
+        tracing::warn!(%caller, "loading wait requested in play");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    /// One budget for applying and for the loading wait.
+    fn both(budget: Duration) -> ApplyBudget {
+        ApplyBudget {
+            apply: budget,
+            wait: budget,
+        }
+    }
+
+    #[test] // ENG-071: a wait in play fails an assertion with developer checks; otherwise it returns at once.
+    fn eng_071_wait_in_play_asserts_with_developer_checks_and_otherwise_returns_at_once() {
+        let (sender, completions) = mpsc::channel::<u64>();
+        let mut loading = Loading::with_developer_checks(false);
+        loading.request(1, LoadClass::Blocking(LoadingPhase::Zone), 1);
+        assert!(sender.send(1).is_ok());
+        for _ in 0..2 {
+            loading.wait_all(
+                LoadingContext::Play,
+                Duration::from_secs(60),
+                &completions,
+                |_, _| {
+                    panic!("a wait in play must not consume completions");
+                },
+            );
+        }
+        assert!(!loading.blocking_done());
+        assert_eq!(completions.try_recv().ok(), Some(1));
+
+        let failed = std::panic::catch_unwind(|| {
+            let (_sender, completions) = mpsc::channel::<u64>();
+            let mut loading = Loading::with_developer_checks(true);
+            loading.wait_all(LoadingContext::Play, Duration::ZERO, &completions, |_, _| {});
+        });
+        assert!(failed.is_err());
+    }
+
+    #[test]
+    fn eng_070_f3_applies_ready_work_and_returns_when_budget_runs_out() -> Result<(), mpsc::SendError<u64>> {
+        let (sender, completions) = mpsc::channel();
+        let mut loading = Loading::with_developer_checks(true);
+        let class = LoadClass::Blocking(LoadingPhase::Zone);
+        loading.request(1, class, 1);
+        loading.request(2, class, 1);
+        sender.send(1)?;
+        sender.send(2)?;
+
+        let apply = |loading: &mut Loading, id| {
+            assert!(loading.set_state(id, LoadState::Ready));
+        };
+        loading.apply_completions(LoadingContext::Play, both(Duration::ZERO), &completions, apply);
+        assert!(!loading.blocking_done());
+        loading.apply_completions(
+            LoadingContext::ZoneEntry,
+            both(Duration::ZERO),
+            &completions,
+            apply,
+        );
+        assert!(loading.blocking_done());
+
+        loading.request(3, class, 1);
+        // Play with an empty completion queue must not enter the loading wait.
+        loading.apply_completions(LoadingContext::Play, both(Duration::ZERO), &completions, apply);
+        assert!(!loading.blocking_done());
+        Ok(())
+    }
+
+    #[test]
+    fn eng_048_f3_applies_whole_results_in_completion_order_and_always_the_first()
+    -> Result<(), mpsc::SendError<u64>> {
+        let (sender, completions) = mpsc::channel();
+        let mut loading = Loading::with_developer_checks(true);
+        for id in [3, 1, 2] {
+            loading.request(id, LoadClass::Normal, 1);
+            sender.send(id)?;
+        }
+        // A spent budget still applies the frame's first result; the rest wait for later frames.
+        let mut applied = Vec::new();
+        for frame in 0..3 {
+            loading.apply_completions(
+                LoadingContext::Play,
+                both(Duration::ZERO),
+                &completions,
+                |load, id| {
+                    assert!(load.set_state(id, LoadState::Ready));
+                    applied.push((frame, id));
+                },
+            );
+        }
+        assert_eq!(applied, [(0, 3), (1, 1), (2, 2)]);
+        assert!(loading.all_loaded());
+
+        // Within budget, everything queued is applied in one frame, still in completion order.
+        for id in [6, 4, 5] {
+            loading.request(id, LoadClass::Normal, 1);
+            sender.send(id)?;
+        }
+        let mut order = Vec::new();
+        loading.apply_completions(
+            LoadingContext::Play,
+            both(Duration::from_secs(60)),
+            &completions,
+            |load, id| {
+                load.set_state(id, LoadState::Ready);
+                order.push(id);
+            },
+        );
+        assert_eq!(order, [6, 4, 5]);
+        Ok(())
+    }
+
+    /// ENG-048, ENG-070, ENG-140: F3's apply budget (`engine.apply_ms`, `engine.apply_loading_ms`) is apart from
+    /// the loading wait (`engine.loading_wait_ms`): a large apply budget applies everything queued with no wait, a
+    /// spent one ends a loading context's wait at once and leaves later results for the next frame, and the wait
+    /// alone bounds how long F3 waits for `blocking` requests.
+    #[test]
+    fn eng_048_070_140_the_apply_budget_is_apart_from_the_loading_wait() -> Result<(), mpsc::SendError<u64>> {
+        let (sender, completions) = mpsc::channel();
+        let mut loading = Loading::with_developer_checks(true);
+        fn apply(applied: &mut Vec<u64>) -> impl FnMut(&mut Loading, u64) + '_ {
+            move |load, id| {
+                assert!(load.set_state(id, LoadState::Ready));
+                applied.push(id);
+            }
+        }
+        let long = Duration::from_secs(60);
+        let mut applied = Vec::new();
+        for id in 1..=3 {
+            loading.request(id, LoadClass::Normal, 1);
+            sender.send(id)?;
+        }
+        let budget = ApplyBudget {
+            apply: long,
+            wait: Duration::ZERO,
+        };
+        loading.apply_completions(LoadingContext::Play, budget, &completions, apply(&mut applied));
+        assert_eq!(applied, [1, 2, 3]);
+
+        // A `blocking` request that never finishes. With the apply budget spent by the first result that arrives
+        // during the wait, F3 returns at once; the second result waits for the next frame.
+        loading.request(4, LoadClass::Blocking(LoadingPhase::Zone), 1);
+        for id in [5, 6] {
+            loading.request(id, LoadClass::Normal, 1);
+        }
+        let late = sender.clone();
+        let arrivals = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            late.send(5).and_then(|()| late.send(6))
+        });
+        let wait = Duration::from_secs(5);
+        let budget = ApplyBudget {
+            apply: Duration::ZERO,
+            wait,
+        };
+        let start = Instant::now();
+        applied.clear();
+        loading.apply_completions(
+            LoadingContext::ZoneEntry,
+            budget,
+            &completions,
+            apply(&mut applied),
+        );
+        assert!(start.elapsed() < wait, "waited {:?}", start.elapsed());
+        assert_eq!(applied, [5]);
+        assert!(arrivals.join().is_ok_and(|sent| sent.is_ok()));
+        assert_eq!(completions.try_recv(), Ok(6));
+
+        // With apply time to spare, the wait for `blocking` requests ends when the loading wait has passed.
+        let wait = Duration::from_millis(20);
+        let start = Instant::now();
+        let budget = ApplyBudget { apply: long, wait };
+        loading.apply_completions(LoadingContext::ZoneEntry, budget, &completions, |_, _| {});
+        let waited = start.elapsed();
+        assert!(
+            waited >= wait && waited < Duration::from_secs(5),
+            "waited {waited:?}"
+        );
+        assert!(!loading.blocking_done());
+        Ok(())
+    }
+
+    #[test]
+    fn eng_072_progress_weights_finished_bytes_and_never_recedes() {
+        let phase = LoadingPhase::Zone;
+        let class = LoadClass::Blocking(phase);
+        let mut loading = Loading::new();
+        assert!(loading.request(1, class, 3));
+        assert!(loading.request(2, class, 1));
+        assert!(!loading.request(1, class, 100));
+        loading.request(3, LoadClass::Blocking(LoadingPhase::Effects), 100);
+        loading.request(4, LoadClass::High, 100);
+        assert_eq!(loading.fraction(phase), 0.0);
+        loading.set_state(1, LoadState::Ready);
+        assert_eq!(loading.fraction(phase), 0.75);
+
+        loading.request(5, class, 12); // Dependency discovered while applying a result.
+        loading.set_state(2, LoadState::Failed);
+        assert_eq!(loading.fraction(phase), 0.75);
+        assert!(!loading.phase_done(phase));
+        loading.set_state(5, LoadState::Ready);
+        assert_eq!(loading.fraction(phase), 1.0);
+        assert!(loading.phase_done(phase));
+        assert!(!loading.blocking_done());
+    }
+
+    #[test]
+    fn eng_073_all_loaded_includes_every_class_and_pending_uploads() -> Result<(), mpsc::SendError<u64>> {
+        let (sender, completions) = mpsc::channel();
+        let mut loading = Loading::new();
+        loading.request(1, LoadClass::Blocking(LoadingPhase::Zone), 1);
+        loading.request(2, LoadClass::Normal, 1);
+        loading.request(3, LoadClass::High, 1);
+        loading.set_state(1, LoadState::Failed);
+        loading.set_state(2, LoadState::Ready);
+        loading.set_pending_uploads(1);
+        assert!(loading.blocking_done());
+        assert!(!loading.all_loaded());
+
+        sender.send(3)?;
+        loading.wait_all(
+            LoadingContext::CaptureSetup,
+            Duration::ZERO,
+            &completions,
+            |_, _| unreachable!("a zero budget cannot wait"),
+        );
+        assert_eq!(completions.try_recv(), Ok(3));
+        assert!(loading.set_state(3, LoadState::Loading));
+        assert!(!loading.all_loaded());
+        sender.send(3)?;
+        sender.send(4)?;
+        sender.send(5)?;
+        drop(sender);
+        loading.wait_all(
+            LoadingContext::CaptureSetup,
+            Duration::from_secs(1),
+            &completions,
+            |load, id| {
+                if id == 3 {
+                    assert!(load.set_state(id, LoadState::Failed));
+                    assert!(!load.all_loaded());
+                } else {
+                    assert_eq!(id, 4);
+                    load.set_pending_uploads(0);
+                }
+            },
+        );
+        assert!(loading.all_loaded());
+        assert_eq!(completions.try_recv(), Ok(5));
+        Ok(())
+    }
+}

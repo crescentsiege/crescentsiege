@@ -1,0 +1,9 @@
+format = 1
+[[realm]]
+id = "alpha"
+la6bel = "Alpha"
+source = "https://opeffffffffffffffffffff$fAfffffffffffffffrator.example.test6alpha.csrealm"
+
+[[realm]]
+id = "bravo"
+labeo = "My Bravo"

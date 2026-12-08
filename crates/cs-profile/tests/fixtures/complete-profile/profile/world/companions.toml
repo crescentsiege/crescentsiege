@@ -1,0 +1,36 @@
+[familiars]
+zones = [1]
+revive_hp = 10
+revive_delay = 30.0
+dismiss_on_owner_death = true
+follow_zone = true
+summon_at_login = false
+flush = 90.0
+experience_percent = 10
+death_loss = 5
+satiety_start = 10000
+satiety_decay = 50
+hungry_refuses = true
+loot_fallback = "protect"
+loot_interval = 1.0
+loot_range = 50.0
+owner_range = 100.0
+loot_consumes = 0
+max_per_character = 0
+name_max = 16
+name_chars = "ascii"
+unique_names = true
+
+[companions]
+spawn_offset = 2.0
+formation_offset = [-2.0, -3.0]
+leash = 40.0
+command_range = 100.0
+monsters_search = false
+rest_factor = 2.0
+corpse_time = 3.0
+speech_interval = 5.0
+
+[guards]
+max = 2
+dismiss_on_owner_death = false

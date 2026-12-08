@@ -1,0 +1,7 @@
+[roles.ui]
+regular = { asset = "fonts/collection.ttc", index = 1 }
+size = 11
+size_fasisck = ["cjk"\
+shadow =glyfolour = e_fasisck = ["cjk"\
+shadow =glyfolour = 0x801]
+regular =fallback = [otf"

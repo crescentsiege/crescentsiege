@@ -1,0 +1,2622 @@
+//! Each world has a bounded command task per hosted zone (SRV-010).
+//! Zone commands for chat and GM callers are serialized with movement:
+//! - `Simulation::session_by_name` resolves an online character, including during zone loads.
+//! - `ZoneHandle::place` operates on the character's current zone; its destination may be another zone.
+//! - `ZoneHandle::set_movement_locks` and `ZoneHandle::set_gm_level` update live character state.
+//! - `ZoneHandle::entity_id` resolves a character ID for wire messages.
+//! - `ZoneHandle::set_speed_factor` refreshes the authoritative speed and preserves its grace history.
+//! - `ZoneHandle::entities_in_interest` returns the current neighbour set with positions and session handles.
+//! - `ZoneHandle::broadcast` sends a server message to every resident of one zone.
+//! - World directory entries expose live character snapshots, account privilege and whisper settings.
+//! - `ZoneHandle::spend_mp` charges a percentage of maximum MP and publishes the saved state and stats.
+//! - `ZoneHandle::set_gm_speed` stacks a session override with base movement speed and updates wire stats.
+//! - `ZoneHandle::set_invisible` updates entity visibility for existing and future neighbours.
+//! - `ZoneHandle::refresh_time` sends the world clock and weather using the same snapshot as admission.
+//!
+//! Commands verify residency on arrival. Interest outputs expire at the end of their zone residency.
+pub(crate) mod areas;
+pub(crate) mod castle_npcs;
+mod clans;
+mod content;
+pub(crate) mod entity;
+mod events;
+pub(crate) mod familiars;
+mod gm;
+pub(crate) mod ground;
+pub(crate) mod helper;
+mod input;
+mod interest;
+pub(crate) mod inventory;
+pub(crate) mod item_extras;
+mod kills;
+mod live;
+mod log_gate;
+pub(crate) mod mall;
+mod movement;
+mod names;
+mod npc;
+pub(crate) use npc::combat::{BasicStrikeResult, probe_basic_strike};
+pub(crate) use npc::spawned_npc_view;
+mod objects;
+mod progression;
+#[cfg(feature = "test-hooks")]
+pub(crate) mod replay;
+pub(crate) mod respawn;
+pub(crate) mod rules;
+pub mod rules_provider;
+mod simulation;
+pub mod skills;
+pub(crate) mod social;
+pub(crate) mod stalls;
+mod stealth;
+#[path = "../war/zone_hooks.rs"]
+mod war_hooks;
+mod warp;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering},
+};
+
+use cs_proto::{
+    Emote, EntityDespawnReason, EntityId, EntityMove, EntitySpawn, Role, SelfStats, ServerMessage,
+    ZoneEntered,
+};
+use cs_storage::{CharId, Character, CharacterState, GmLevel, WorldId, ZoneId};
+pub(crate) use gm::{GmItems, GmQuests, GmSkills, GmVitals};
+pub(crate) use ground::Request as GroundRequest;
+use input::MoveInbox;
+pub(crate) use input::MoveReports;
+use interest::Regions;
+use movement::Movement;
+pub(crate) use movement::SpeedHistory;
+pub(crate) use npc::combat::Request as CombatRequest;
+#[cfg(feature = "test-hooks")]
+pub use npc::combat::test_hooks::{CombatTestCommand, CombatTestReply};
+use rules::{PlayerRuleStats, Rules};
+use rules_provider::PlayerView;
+use simulation::{TickClock, TickWindow};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::task::{Id, JoinSet};
+use tokio::time::{Duration, Instant, MissedTickBehavior, interval_at};
+use tracing::{debug, error, instrument::WithSubscriber as _, warn};
+
+use crate::clock::WorldClock;
+use crate::net::SessionOutput;
+
+pub(crate) use self::content::{ZoneMap, ZoneMaps, load, validate_content};
+use self::simulation::Residency;
+pub(crate) use self::simulation::Simulation;
+pub use self::simulation::ZoneTickStats;
+pub(crate) use self::simulation::{WorldPresence, ZoneOutput, ZoneSession};
+
+pub(crate) fn quest_updates_after_load(
+    simulation: &Simulation,
+    state: &mut CharacterState,
+    previous: &[cs_storage::InventorySlot],
+    old_money: u64,
+) -> Vec<cs_proto::QuestUpdate> {
+    events::quests::inventory_readiness(
+        &simulation.data,
+        &simulation.inventory,
+        previous,
+        old_money,
+        &crate::inventory::from_slots(&state.inventory),
+        state.money,
+        &mut state.events.quests,
+    )
+}
+
+const COMMAND_CAPACITY: usize = 128;
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ZoneError {
+    #[error("character has no chat room")]
+    GmRoom,
+    #[error("an item transfer is pending")]
+    InventoryBusy,
+    #[error("the zone task has stopped")]
+    Closed,
+    #[error("the world is full")]
+    Full,
+    #[error("the character is not in this zone")]
+    Missing,
+    #[error("the character is already in this zone")]
+    Duplicate,
+    #[error("the session could not queue the zone entry")]
+    Outbound,
+    #[error("invalid or unavailable placement destination")]
+    Placement,
+    #[error("could not save the familiar")]
+    FamiliarSave,
+    #[error("war entry refused")]
+    WarEntry,
+    #[error("castle entry fee could not be paid")]
+    CastleFee(cs_proto::WkcCode),
+    #[error("invalid speed factor")]
+    SpeedFactor,
+    #[error("the world has exhausted its entity ids")]
+    EntityIds,
+    #[error("could not load zone rule host: {0}")]
+    RuleHost(#[from] cs_script::LoadError),
+    #[error("unknown NPC template")]
+    NpcTemplate,
+    #[cfg(feature = "test-hooks")]
+    #[error("no live entity for this replay command in the zone")]
+    ReplayEntity,
+    #[cfg(feature = "test-hooks")]
+    #[error("invalid replay NPC movement speed")]
+    ReplaySpeed,
+    #[error("no such player")]
+    GmPlayer,
+    #[error("no such player")]
+    GmHigherTarget(u8),
+    #[error("no selected target")]
+    GmSelection,
+    #[error("target is dead")]
+    GmDead,
+    #[error("level must be in 1–{0}")]
+    GmLevelRange(u16),
+    #[error("could not derive stats for that level")]
+    GmLevelStats,
+    #[error("{0}")]
+    GmArgument(&'static str),
+    #[error("skill cast failed ({0:?})")]
+    GmCast(cs_proto::SkillCode),
+    #[error("quest operation failed ({0:?})")]
+    GmQuest(cs_proto::QuestCode),
+    #[error("item operation failed ({0:?})")]
+    GmItem(cs_proto::ItemCode),
+    #[error("stat reset refused ({0:?})")]
+    GmStatReset(cs_proto::StatResetCode),
+}
+
+impl From<crate::inventory::ItemError> for ZoneError {
+    fn from(error: crate::inventory::ItemError) -> Self {
+        Self::GmItem(error.into())
+    }
+}
+
+pub(crate) struct Population {
+    count: AtomicU32,
+    capacity: u32,
+    next_entity: AtomicU32,
+    next_status: AtomicU32,
+}
+
+impl Population {
+    pub(crate) fn new(capacity: u32) -> Self {
+        Self {
+            count: AtomicU32::new(0),
+            capacity,
+            next_entity: AtomicU32::new(1),
+            next_status: AtomicU32::new(1),
+        }
+    }
+
+    pub(crate) fn count(&self) -> u32 {
+        self.count.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn allocate_entities(&self, count: u32) -> Option<std::ops::Range<EntityId>> {
+        let first = self
+            .next_entity
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(count))
+            .ok()?;
+        Some(first..first + count)
+    }
+
+    fn allocate_status(&self) -> Option<u32> {
+        self.next_status
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .ok()
+    }
+
+    fn reserve(self: &Arc<Self>) -> Result<PopulationSlot, ZoneError> {
+        self.count
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < self.capacity).then(|| n + 1)
+            })
+            .map_err(|_| ZoneError::Full)?;
+        Ok(PopulationSlot(self.clone()))
+    }
+}
+
+pub(crate) struct PopulationSlot(Arc<Population>);
+
+impl Drop for PopulationSlot {
+    fn drop(&mut self) {
+        self.0.count.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Combat {
+    pub(crate) active: bool,
+    pub(crate) hit_sequence: u64,
+    // The final snapshot has the destination before this is published.
+    pub(crate) transfer: Option<Arc<TransferMovement>>,
+}
+
+pub(crate) struct TransferMovement {
+    pub(crate) follow_familiar: Option<u64>,
+    pub(crate) familiar_loot_filter: Option<cs_proto::FamiliarLootFilter>,
+    pub(crate) last_familiar_speech: Option<Instant>,
+    pub(crate) class: u16,
+    pub(crate) previous_inventory: crate::inventory::InventorySummary,
+    pub(crate) ended_fortunes: Vec<u16>,
+    pub(crate) item_cooldowns: inventory::ItemCooldowns,
+    pub(crate) next_trade_ask: Option<Instant>,
+    pub(crate) speed: SpeedHistory,
+    pub(crate) base_speed: f32,
+    pub(crate) gm_revocations: u64,
+    pub(crate) locks: MovementLocks,
+    pub(crate) protection: Option<Instant>,
+    pub(crate) respawn: Option<respawn::RespawnArrival>,
+    pub(crate) placement_reply: Option<PlacementReply>,
+    pub(crate) _war_place: Option<Arc<crate::war::Place>>,
+}
+
+#[derive(Clone)]
+pub(crate) enum PlacementReply {
+    Warp(cs_proto::WarpResult, Option<u64>),
+    Town(cs_proto::TownResult),
+}
+
+impl PlacementReply {
+    pub(crate) fn message(self) -> ServerMessage {
+        match self {
+            Self::Warp(result, _) => ServerMessage::WarpResult(result),
+            Self::Town(result) => ServerMessage::TownResult(result),
+        }
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+pub(crate) enum CombatEvent {
+    Set(bool),
+    Hit,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Placement {
+    pub(crate) zone: ZoneId,
+    pub(crate) position: [f32; 3],
+    pub(crate) heading: f32,
+}
+
+/// Future status and chat-room systems can set these without altering movement validation.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct MovementLocks {
+    pub(crate) stunned: bool,
+    pub(crate) rooted: bool,
+    pub(crate) in_room: bool,
+}
+
+pub(crate) struct Admission {
+    pub(crate) follow_familiar: Option<u64>,
+    pub(crate) familiar_loot_filter: Option<cs_proto::FamiliarLootFilter>,
+    pub(crate) last_familiar_speech: Option<Instant>,
+    pub(crate) character: Character,
+    pub(crate) expired: Vec<cs_storage::InventorySlot>,
+    pub(crate) quest_updates: Vec<cs_proto::QuestUpdate>,
+    pub(crate) previous_inventory: Option<crate::inventory::InventorySummary>,
+    pub(crate) ended_fortunes: Vec<u16>,
+    pub(crate) item_cooldowns: inventory::ItemCooldowns,
+    pub(crate) next_trade_ask: Option<Instant>,
+    pub(crate) spawn: EntitySpawn,
+    pub(crate) stats: SelfStats,
+    pub(crate) rule_stats: PlayerRuleStats,
+    pub(crate) move_speed_stat: Option<u16>,
+    pub(crate) base_speed: f32,
+    pub(crate) gm_revocations: u64,
+    pub(crate) session: ZoneSession,
+    pub(crate) output: SessionOutput,
+    pub(crate) combat: watch::Sender<Combat>,
+    pub(crate) speed: SpeedHistory,
+    pub(crate) locks: MovementLocks,
+    pub(crate) slot: Option<Arc<PopulationSlot>>,
+    pub(crate) protection: Option<Instant>,
+    pub(crate) respawn_protection: Option<Duration>,
+}
+
+pub(crate) struct Admitted {
+    pub(crate) slot: Arc<PopulationSlot>,
+    pub(crate) reports: MoveReports,
+}
+
+struct Resident {
+    familiar: familiars::Owner,
+    wars: Arc<crate::war::Wars>,
+    data: Arc<crate::data::ServerData>,
+    character: Character,
+    skill_timers: skills::persistence::LiveTimers,
+    status_effects: skills::statuses::StatusEffects,
+    casts: skills::Casts,
+    inventory: inventory::ResidentInventory,
+    form_choice: Option<item_extras::FormChoice>,
+    fortune: Option<item_extras::Fortune>,
+    ended_fortunes: Vec<u16>,
+    item_gains: Vec<(cs_storage::ItemInstance, &'static str)>,
+    dialogue: events::Dialogue,
+    browsing: Option<EntityId>,
+    stall_items_changed: bool,
+    open_loot: BTreeSet<EntityId>,
+    rule_stats: PlayerRuleStats,
+    spawn: EntitySpawn,
+    output: SessionOutput,
+    combat: watch::Sender<Combat>,
+    targeting: npc::combat::Targeting,
+    last_striker: Option<CharId>,
+    snapshot: watch::Sender<CharacterState>,
+    _slot: Arc<PopulationSlot>,
+    gm_level: GmLevel,
+    session: ZoneSession,
+    // Current HP, MP and experience come from character.state when an update is sent.
+    stats: SelfStats,
+    move_speed_stat: Option<u16>,
+    base_speed: f32,
+    gm_speed: f32,
+    invisible: bool,
+    frozen: bool,
+    warping: bool,
+    warp_offer: Option<warp::Offer>,
+    /// SKS-024 (Q-1529). Held only by this zone's resident, so a zone change or logout ends it.
+    npcless_class_offer: Option<skills::NpclessOffer>,
+    protected_until: Option<Instant>,
+    movement: Movement,
+    locks: MovementLocks,
+    /// WLD-010 (Q-1592): the tick the current movement lock (stunned, rooted or in a chat room)
+    /// began; inputs applied within `move.speed_grace` of it are checked as any other.
+    lock_started: Option<u64>,
+    pending_move: Option<EntityMove>,
+    last_broadcast: Option<u64>,
+    inbox: MoveInbox,
+    presence: Option<Residency>,
+}
+
+impl Resident {
+    fn publish_snapshot(&self) {
+        self.session
+            .set_party_vitals(crate::world::party::Vitals::new(&self.character, &self.stats));
+        self.snapshot.send_replace(self.persistent_state());
+    }
+
+    fn persistent_state(&self) -> CharacterState {
+        let mut state = self.character.state.clone();
+        strip_familiar_places(&mut state, self.familiar.area);
+        state
+    }
+}
+
+fn strip_familiar_places(state: &mut CharacterState, area: Option<u8>) {
+    if let Some(area) = area
+        && state.inventory.iter().any(|slot| slot.place.area == area)
+    {
+        state.inventory = state
+            .inventory
+            .iter()
+            .filter(|slot| slot.place.area != area)
+            .cloned()
+            .collect();
+    }
+}
+
+/// NQS-061 step 5 (Q-1441): what the party module needs of a character from its zone.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PartyCandidate {
+    pub(crate) alive: bool,
+    /// A trade open, a stall that is not none or a browse session.
+    pub(crate) busy: bool,
+}
+
+enum Command {
+    ReportFlag(CharId, bool, oneshot::Sender<bool>),
+    ArenaWindow(CharId, EntityId, oneshot::Sender<bool>),
+    PrepareArenaInventory(
+        CharId,
+        inventory::arena::Edit,
+        oneshot::Sender<crate::inventory::ItemOutcome<inventory::arena::Prepared>>,
+    ),
+    FinishArenaInventory(CharId, Option<inventory::arena::Prepared>, oneshot::Sender<()>),
+    ArenaStanding(CharId, oneshot::Sender<()>),
+    FinishDuel(CharId, Placement, oneshot::Sender<bool>),
+    WarFlagClosed(u32, oneshot::Sender<()>),
+    CastleNpc(
+        CharId,
+        castle_npcs::Request,
+        oneshot::Sender<castle_npcs::Response>,
+    ),
+    WarReward(
+        Box<(cs_storage::WarCommit, cs_storage::WarReward)>,
+        oneshot::Sender<Result<(), crate::war::Error>>,
+    ),
+    WarAdjust(
+        CharId,
+        Option<u16>,
+        Vec<crate::war::Adjustment>,
+        oneshot::Sender<Result<(), ZoneError>>,
+    ),
+    TownReturn(ZoneSession, u16, oneshot::Sender<()>),
+    Recommend(CharId, EntityId),
+    PartyRuleView(CharId, oneshot::Sender<Option<cs_script::Value>>),
+    PartyCandidate(CharId, oneshot::Sender<Option<PartyCandidate>>),
+    RefreshRules(Option<CharId>, oneshot::Sender<()>),
+    SiegeStandings(u16, bool, oneshot::Sender<()>),
+    InventoryRequest(CharId),
+    RulerRequest(
+        CharId,
+        Box<inventory::rulers::Request>,
+        oneshot::Sender<ServerMessage>,
+    ),
+    RulerStanding(CharId),
+    SaleBoardRequest(CharId, crate::world::board::Request, inventory::board::Reply),
+    RemoteTrade(inventory::trade::remote::Command),
+    StallRequest(CharId, stalls::Request, oneshot::Sender<()>),
+    StallAdvert(CharId, Option<cs_proto::ChatReceive>, oneshot::Sender<bool>),
+    ProfileReload {
+        stall_enabled: bool,
+        mall_enabled: bool,
+        done: oneshot::Sender<()>,
+    },
+    Stalls(oneshot::Sender<Vec<String>>),
+    CloseStall(CharId, oneshot::Sender<bool>),
+    ClanRequest(CharId, crate::clans::Request),
+    ClanCounterReserve(
+        CharId,
+        oneshot::Sender<Result<(cs_storage::CharacterState, cs_script::Value), cs_proto::SocialCode>>,
+    ),
+    ClanCounterFinish(
+        CharId,
+        Option<cs_storage::clans::CounterChange>,
+        oneshot::Sender<()>,
+    ),
+    SocialRequest(CharId, social::Request),
+    NameChange(CharId, cs_proto::NameChange),
+    FlushClanTags(oneshot::Sender<()>),
+    GmCloseRoom(CharId, u8, oneshot::Sender<Result<(), ZoneError>>),
+    GmRename(
+        CharId,
+        CharId,
+        u8,
+        String,
+        oneshot::Sender<Result<String, cs_proto::SocialCode>>,
+    ),
+    NpcWindowRequest(CharId, inventory::WindowRequest),
+    MallRequest(CharId, mall::Request, oneshot::Sender<()>),
+    MallGive(CharId, u32, String, oneshot::Sender<Result<(), ZoneError>>),
+    QuestRequest(CharId, cs_proto::QuestRequest),
+    QuestKills(CharId),
+    SaveBind(
+        CharId,
+        u16,
+        oneshot::Sender<Result<cs_storage::world::SavedBind, ZoneError>>,
+    ),
+    RunWorldEvent(u32, events::EventReply),
+    RunCharacterEvent(CharId, u32, events::EventReply),
+    GmVariable(
+        cs_storage::world::VariableScope,
+        String,
+        Option<i64>,
+        oneshot::Sender<Result<Option<i64>, String>>,
+    ),
+    PointAndClassRequest(CharId, skills::PointAndClassRequest),
+    Ground(CharId, ground::Request),
+    ItemRequest(CharId, inventory::Request, oneshot::Sender<()>),
+    ItemExtras(CharId, item_extras::Request, oneshot::Sender<()>),
+    Seal(CharId, inventory::seals::Request, oneshot::Sender<()>),
+    SealLocations(Arc<BTreeSet<u64>>, oneshot::Sender<BTreeMap<u64, String>>),
+    ServiceRequest(CharId, inventory::service::Request, oneshot::Sender<()>),
+    #[cfg(feature = "test-hooks")]
+    OpenService(
+        CharId,
+        EntityId,
+        u16,
+        oneshot::Sender<crate::inventory::ItemOutcome<()>>,
+    ),
+    TransferRequest(CharId, inventory::TransferRequest, oneshot::Sender<()>),
+    OpenStorage(CharId, EntityId),
+    #[cfg(feature = "test-hooks")]
+    TestItemTransfers(CharId, Option<bool>, oneshot::Sender<Option<(bool, bool)>>),
+    #[cfg(feature = "test-hooks")]
+    ItemStorage(
+        CharId,
+        inventory::StorageSession,
+        oneshot::Sender<crate::inventory::ItemOutcome<()>>,
+    ),
+    HasItems(CharId, u32, u32, oneshot::Sender<bool>),
+    ItemTransfer(
+        Box<cs_storage::ItemTransfer>,
+        oneshot::Sender<crate::inventory::ItemOutcome<()>>,
+    ),
+    InventoryEdit(
+        CharId,
+        inventory::Edit,
+        Option<u16>,
+        oneshot::Sender<crate::inventory::ItemOutcome<()>>,
+    ),
+    Enter(Box<Admission>, oneshot::Sender<Result<Admitted, ZoneError>>),
+    Remove(CharId, oneshot::Sender<Result<(), ZoneError>>),
+    Freeze(CharId, oneshot::Sender<()>),
+    Posture(CharId, bool),
+    Emote(CharId, Emote),
+    Place(CharId, Placement, oneshot::Sender<Result<(), ZoneError>>),
+    WarSpawns(u16, bool, oneshot::Sender<Result<(), ZoneError>>),
+    PrepareWaveSpawn(
+        u32,
+        u16,
+        oneshot::Sender<Result<std::ops::Range<EntityId>, ZoneError>>,
+    ),
+    SpawnWave(
+        u16,
+        crate::war::Wave,
+        std::ops::Range<EntityId>,
+        oneshot::Sender<Result<(), ZoneError>>,
+    ),
+    FinishWaveRemoval(EntityId, oneshot::Sender<()>),
+    DespawnWaves(u16, oneshot::Sender<()>),
+    Speed(CharId, f32, oneshot::Sender<Result<(), ZoneError>>),
+    GmSpeed(CharId, f32, oneshot::Sender<Result<(), ZoneError>>),
+    Invisible(CharId, bool, oneshot::Sender<Result<(), ZoneError>>),
+    SpendMp(CharId, u8, oneshot::Sender<Result<bool, ZoneError>>),
+    Locks(CharId, MovementLocks, oneshot::Sender<Result<(), ZoneError>>),
+    GmLevel(CharId, GmLevel, oneshot::Sender<Result<(), ZoneError>>),
+    Entity(CharId, oneshot::Sender<Result<EntityId, ZoneError>>),
+    Interest(CharId, oneshot::Sender<Result<Vec<InterestEntity>, ZoneError>>),
+    Broadcast(Box<ServerMessage>),
+    Gate(u32, bool),
+    CombatRequest(CharId, CombatRequest),
+    SkillRequest(CharId, skills::Request),
+    CompanionRequest(CharId, familiars::Request),
+    GmFamiliars(
+        CharId,
+        GmLevel,
+        familiars::Gm,
+        oneshot::Sender<Result<Vec<String>, ZoneError>>,
+    ),
+    SpawnCopies(
+        CharId,
+        u32,
+        u16,
+        oneshot::Sender<Result<Vec<EntityId>, ZoneError>>,
+    ),
+    GmQuests(
+        CharId,
+        GmLevel,
+        GmQuests,
+        oneshot::Sender<Result<Vec<String>, ZoneError>>,
+    ),
+    GmKill(CharId, Option<CharId>, oneshot::Sender<Result<(), ZoneError>>),
+    GmVitals(CharId, GmLevel, GmVitals, oneshot::Sender<Result<(), ZoneError>>),
+    GmStatReset(CharId, GmLevel, oneshot::Sender<Result<u32, ZoneError>>),
+    GmSkills(CharId, GmLevel, GmSkills, oneshot::Sender<Result<(), ZoneError>>),
+    GmItems(
+        CharId,
+        GmLevel,
+        GmItems,
+        oneshot::Sender<Result<Vec<String>, ZoneError>>,
+    ),
+    #[cfg(feature = "test-hooks")]
+    Combat(CharId, CombatEvent, oneshot::Sender<bool>),
+    #[cfg(feature = "test-hooks")]
+    TestCombat(CombatTestCommand, oneshot::Sender<Option<CombatTestReply>>),
+    #[cfg(feature = "test-hooks")]
+    ReplaySpawn(replay::Spawn, oneshot::Sender<Result<EntityId, ZoneError>>),
+    #[cfg(feature = "test-hooks")]
+    ReplayCharacter(
+        CharId,
+        replay::CharacterAction,
+        oneshot::Sender<Result<(), ZoneError>>,
+    ),
+    #[cfg(feature = "test-hooks")]
+    ReplayNpc(
+        EntityId,
+        replay::NpcAction,
+        oneshot::Sender<Result<(), ZoneError>>,
+    ),
+    #[cfg(feature = "test-hooks")]
+    Panic,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ZoneHandle {
+    rules: Arc<Rules>,
+    commands: mpsc::Sender<Command>,
+    time_update: Arc<Notify>,
+    health: watch::Receiver<bool>,
+    clock: Arc<TickClock>,
+}
+
+pub(crate) struct ZoneSnapshot {
+    pub(crate) available: bool,
+    pub(crate) characters: Option<u32>,
+    pub(crate) tick_times: Option<(Duration, Duration)>,
+    pub(crate) queue_depth: Option<usize>,
+    pub(crate) dropped_inputs: u64,
+    pub(crate) input_overflow: u64,
+}
+
+impl ZoneHandle {
+    pub(crate) async fn town_return(&self, session: ZoneSession, seq: u16) -> bool {
+        self.request(|done| Command::TownReturn(session, seq, done))
+            .await
+            .is_ok()
+    }
+
+    pub(crate) async fn recommend(&self, character: CharId, target: EntityId) -> bool {
+        self.commands
+            .send(Command::Recommend(character, target))
+            .await
+            .is_ok()
+    }
+
+    pub(crate) fn available(&self) -> bool {
+        *self.health.borrow() && !self.commands.is_closed()
+    }
+
+    /// Reads the last tick's resident count, published tick times (mean, worst), current command
+    /// queue depth, and cumulative input counters without sending an actor command. Only the
+    /// periodic status line resets the published tick window. Tick writers never wait on readers.
+    pub(crate) fn status_snapshot(&self, reset_tick_window: bool) -> ZoneSnapshot {
+        let available = self.available();
+        ZoneSnapshot {
+            available,
+            characters: available.then(|| self.clock.characters.load(Ordering::Relaxed)),
+            tick_times: self.clock.status_tick_times(reset_tick_window),
+            queue_depth: available.then(|| self.commands.max_capacity() - self.commands.capacity()),
+            dropped_inputs: self.clock.dropped_inputs.load(Ordering::Relaxed),
+            input_overflow: self.clock.input_overflow.load(Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn health(&self) -> watch::Receiver<bool> {
+        self.health.clone()
+    }
+
+    async fn request<T>(&self, command: impl FnOnce(oneshot::Sender<T>) -> Command) -> Result<T, ZoneError> {
+        let (send, receive) = oneshot::channel();
+        self.commands
+            .send(command(send))
+            .await
+            .map_err(|_| ZoneError::Closed)?;
+        receive.await.map_err(|_| ZoneError::Closed)
+    }
+
+    pub(crate) async fn party_rule_view(&self, character: CharId) -> Option<cs_script::Value> {
+        self.request(|reply| Command::PartyRuleView(character, reply))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// NQS-061 step 5 (Q-1441): whether the character is alive and whether it is busy.
+    pub(crate) async fn party_candidate(&self, character: CharId) -> Option<PartyCandidate> {
+        self.request(|reply| Command::PartyCandidate(character, reply))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    pub(crate) async fn refresh_rules(&self, player: Option<CharId>) {
+        let _ = self.request(|reply| Command::RefreshRules(player, reply)).await;
+    }
+
+    pub(crate) async fn enter(&self, admission: Admission) -> Result<Admitted, ZoneError> {
+        self.request(|reply| Command::Enter(Box::new(admission), reply))
+            .await?
+    }
+
+    pub(crate) async fn remove(&self, character: CharId) -> Result<(), ZoneError> {
+        self.request(|reply| Command::Remove(character, reply)).await?
+    }
+
+    pub(crate) async fn freeze(&self, character: CharId) {
+        let _ = self.request(|reply| Command::Freeze(character, reply)).await;
+    }
+
+    pub(crate) fn tick(&self) -> u64 {
+        self.clock.tick.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn posture(&self, character: CharId, sitting: bool) -> bool {
+        self.commands
+            .try_send(Command::Posture(character, sitting))
+            .is_ok()
+    }
+
+    pub(crate) fn emote(&self, character: CharId, emote: Emote) -> bool {
+        self.commands.try_send(Command::Emote(character, emote)).is_ok()
+    }
+
+    fn deliver_quest_kills(&self, character: CharId) {
+        if let Err(mpsc::error::TrySendError::Full(command)) =
+            self.commands.try_send(Command::QuestKills(character))
+        {
+            let commands = self.commands.clone();
+            tokio::spawn(async move {
+                let _ = commands.send(command).await;
+            });
+        }
+    }
+
+    pub(crate) fn quest_request(&self, character: CharId, request: cs_proto::QuestRequest) -> bool {
+        self.commands
+            .try_send(Command::QuestRequest(character, request))
+            .is_ok()
+    }
+
+    pub(crate) async fn gm_save_bind(
+        &self,
+        character: CharId,
+        id: u16,
+    ) -> Result<cs_storage::world::SavedBind, ZoneError> {
+        self.request(|reply| Command::SaveBind(character, id, reply))
+            .await?
+    }
+
+    pub(crate) async fn run_event_set(
+        &self,
+        character: Option<CharId>,
+        event: u32,
+    ) -> Result<&'static str, &'static str> {
+        self.request(|reply| match character {
+            Some(character) => Command::RunCharacterEvent(character, event, reply),
+            None => Command::RunWorldEvent(event, reply),
+        })
+        .await
+        .map_err(|_| "event zone is unavailable")?
+    }
+
+    pub(crate) async fn gm_variable(
+        &self,
+        scope: cs_storage::world::VariableScope,
+        key: String,
+        value: Option<i64>,
+    ) -> Result<Option<i64>, String> {
+        self.request(|reply| Command::GmVariable(scope, key, value, reply))
+            .await
+            .map_err(|error| error.to_string())?
+    }
+
+    pub(crate) fn clan_request(&self, character: CharId, request: crate::clans::Request) -> bool {
+        self.commands
+            .try_send(Command::ClanRequest(character, request))
+            .is_ok()
+    }
+
+    pub(super) async fn flush_clan_tags(&self) {
+        let _ = self.request(Command::FlushClanTags).await;
+    }
+
+    pub(crate) fn name_change(&self, id: CharId, request: cs_proto::NameChange) -> bool {
+        self.commands.try_send(Command::NameChange(id, request)).is_ok()
+    }
+
+    pub(crate) async fn gm_close_room(&self, owner: CharId, level: u8) -> Result<(), ZoneError> {
+        self.request(|reply| Command::GmCloseRoom(owner, level, reply))
+            .await?
+    }
+
+    pub(crate) async fn gm_rename(
+        &self,
+        actor: CharId,
+        target: CharId,
+        level: u8,
+        name: String,
+    ) -> Result<String, cs_proto::SocialCode> {
+        self.request(|reply| Command::GmRename(actor, target, level, name, reply))
+            .await
+            .map_err(|_| cs_proto::SocialCode::Other)?
+    }
+
+    pub(crate) fn social_request(&self, id: CharId, request: social::Request) -> bool {
+        self.commands
+            .try_send(Command::SocialRequest(id, request))
+            .is_ok()
+    }
+
+    /// Returns once the request has been answered (MSG-082), or false when the zone is gone.
+    pub(crate) async fn mall_request(&self, character: CharId, request: mall::Request) -> bool {
+        self.request(|done| Command::MallRequest(character, request, done))
+            .await
+            .is_ok()
+    }
+
+    pub(crate) async fn mall_give(&self, character: CharId, offer: u32, by: String) -> Result<(), ZoneError> {
+        self.request(|reply| Command::MallGive(character, offer, by, reply))
+            .await?
+    }
+
+    pub(crate) async fn ruler_request(
+        &self,
+        id: CharId,
+        request: inventory::rulers::Request,
+    ) -> Result<ServerMessage, ZoneError> {
+        self.request(|reply| Command::RulerRequest(id, Box::new(request), reply))
+            .await
+    }
+
+    pub(crate) fn refresh_ruler_standing(&self, id: CharId) {
+        if let Err(mpsc::error::TrySendError::Full(command)) =
+            self.commands.try_send(Command::RulerStanding(id))
+        {
+            let queue = self.commands.clone();
+            tokio::spawn(async move {
+                let _ = queue.send(command).await;
+            });
+        }
+    }
+
+    pub(crate) fn npc_window_request(&self, character: CharId, request: inventory::WindowRequest) -> bool {
+        self.commands
+            .try_send(Command::NpcWindowRequest(character, request))
+            .is_ok()
+    }
+
+    pub(crate) fn point_and_class_request(
+        &self,
+        character: CharId,
+        request: skills::PointAndClassRequest,
+    ) -> bool {
+        self.commands
+            .try_send(Command::PointAndClassRequest(character, request))
+            .is_ok()
+    }
+
+    pub(crate) fn combat_request(&self, character: CharId, request: CombatRequest) -> bool {
+        self.commands
+            .try_send(Command::CombatRequest(character, request))
+            .is_ok()
+    }
+
+    pub(crate) async fn war_spawns(&self, war: u16, spawn: bool) -> Result<(), ZoneError> {
+        self.request(|reply| Command::WarSpawns(war, spawn, reply))
+            .await?
+    }
+
+    pub(crate) async fn prepare_wave_spawn(
+        &self,
+        template: u32,
+        count: u16,
+    ) -> Result<std::ops::Range<EntityId>, ZoneError> {
+        self.request(|reply| Command::PrepareWaveSpawn(template, count, reply))
+            .await?
+    }
+
+    pub(crate) async fn spawn_wave(
+        &self,
+        war: u16,
+        wave: crate::war::Wave,
+        ids: std::ops::Range<EntityId>,
+    ) -> Result<(), ZoneError> {
+        self.request(|reply| Command::SpawnWave(war, wave, ids, reply))
+            .await?
+    }
+
+    pub(crate) async fn finish_wave_removal(&self, entity: EntityId) -> Result<(), ZoneError> {
+        self.request(|reply| Command::FinishWaveRemoval(entity, reply))
+            .await
+    }
+
+    pub(crate) async fn despawn_waves(&self, war: u16) -> Result<(), ZoneError> {
+        self.request(|reply| Command::DespawnWaves(war, reply)).await
+    }
+
+    /// Spawn transient copies at the caller's live position (SVD-012).
+    pub(crate) async fn spawn_copies(
+        &self,
+        caller: CharId,
+        template: u32,
+        count: u16,
+    ) -> Result<Vec<EntityId>, ZoneError> {
+        self.request(|reply| Command::SpawnCopies(caller, template, count, reply))
+            .await?
+    }
+
+    pub(crate) async fn gm_quests(
+        &self,
+        target: CharId,
+        caller: GmLevel,
+        action: GmQuests,
+    ) -> Result<Vec<String>, ZoneError> {
+        self.request(|reply| Command::GmQuests(target, caller, action, reply))
+            .await?
+    }
+
+    pub(crate) async fn gm_kill(&self, caller: CharId, target: Option<CharId>) -> Result<(), ZoneError> {
+        self.request(|reply| Command::GmKill(caller, target, reply))
+            .await?
+    }
+
+    pub(crate) async fn gm_skills(
+        &self,
+        target: CharId,
+        caller_level: GmLevel,
+        action: GmSkills,
+    ) -> Result<(), ZoneError> {
+        self.request(|reply| Command::GmSkills(target, caller_level, action, reply))
+            .await?
+    }
+
+    pub(crate) async fn gm_vitals(
+        &self,
+        target: CharId,
+        caller_level: GmLevel,
+        action: GmVitals,
+    ) -> Result<(), ZoneError> {
+        self.request(|reply| Command::GmVitals(target, caller_level, action, reply))
+            .await?
+    }
+
+    /// GM-002 `statreset` (Q-1603): answers after the reset's storage write, with the free points.
+    pub(crate) async fn gm_stat_reset(
+        &self,
+        target: CharId,
+        caller_level: GmLevel,
+    ) -> Result<u32, ZoneError> {
+        self.request(|reply| Command::GmStatReset(target, caller_level, reply))
+            .await?
+    }
+
+    pub(crate) async fn gm_items(
+        &self,
+        target: CharId,
+        caller_level: GmLevel,
+        action: GmItems,
+    ) -> Result<Vec<String>, ZoneError> {
+        self.request(|reply| Command::GmItems(target, caller_level, action, reply))
+            .await?
+    }
+
+    /// Place a resident from this zone. Cross-zone placement starts its session's loading handshake.
+    #[allow(dead_code, reason = "chat-gm integration API")]
+    pub(crate) async fn place(
+        &self,
+        character: CharId,
+        zone: ZoneId,
+        position: [f32; 3],
+        heading: f32,
+    ) -> Result<(), ZoneError> {
+        self.request(|reply| {
+            Command::Place(
+                character,
+                Placement {
+                    zone,
+                    position,
+                    heading,
+                },
+                reply,
+            )
+        })
+        .await?
+    }
+
+    #[allow(dead_code, reason = "chat-gm integration API")]
+    pub(crate) async fn set_speed_factor(&self, character: CharId, factor: f32) -> Result<(), ZoneError> {
+        self.request(|reply| Command::Speed(character, factor, reply))
+            .await?
+    }
+
+    pub(crate) async fn set_gm_speed(&self, character: CharId, factor: f32) -> Result<(), ZoneError> {
+        self.request(|reply| Command::GmSpeed(character, factor, reply))
+            .await?
+    }
+
+    pub(crate) async fn set_invisible(&self, character: CharId, invisible: bool) -> Result<(), ZoneError> {
+        self.request(|reply| Command::Invisible(character, invisible, reply))
+            .await?
+    }
+
+    pub(crate) async fn spend_mp(&self, character: CharId, percent: u8) -> Result<bool, ZoneError> {
+        self.request(|reply| Command::SpendMp(character, percent, reply))
+            .await?
+    }
+
+    /// Coalesce clock/weather refreshes without waiting for the zone command mailbox.
+    pub(crate) fn refresh_time(&self) {
+        self.time_update.notify_one();
+    }
+
+    #[allow(dead_code, reason = "chat-gm integration API")]
+    pub(crate) async fn set_movement_locks(
+        &self,
+        character: CharId,
+        locks: MovementLocks,
+    ) -> Result<(), ZoneError> {
+        self.request(|reply| Command::Locks(character, locks, reply))
+            .await?
+    }
+
+    #[allow(dead_code, reason = "chat-gm integration API")]
+    pub(crate) async fn set_gm_level(&self, character: CharId, level: GmLevel) -> Result<(), ZoneError> {
+        self.request(|reply| Command::GmLevel(character, level, reply))
+            .await?
+    }
+
+    #[allow(dead_code, reason = "commit API for trade and storage request handlers")]
+    pub(crate) async fn commit_item_transfer(
+        &self,
+        plan: cs_storage::ItemTransfer,
+    ) -> crate::inventory::ItemOutcome<()> {
+        self.request(|reply| Command::ItemTransfer(Box::new(plan), reply))
+            .await
+            .unwrap_or(Err(crate::inventory::ItemError::Other))
+    }
+
+    pub(crate) async fn arena_window(&self, character: CharId, npc: EntityId) -> bool {
+        self.request(|reply| Command::ArenaWindow(character, npc, reply))
+            .await
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn ground_request(&self, id: CharId, request: GroundRequest) -> bool {
+        self.commands.try_send(Command::Ground(id, request)).is_ok()
+    }
+
+    pub(crate) fn request_inventory(&self, id: CharId) -> bool {
+        self.commands.try_send(Command::InventoryRequest(id)).is_ok()
+    }
+
+    pub(crate) async fn seal_locations(
+        &self,
+        serials: Arc<BTreeSet<u64>>,
+    ) -> Result<BTreeMap<u64, String>, ZoneError> {
+        self.request(|reply| Command::SealLocations(serials, reply)).await
+    }
+
+    pub(crate) async fn seal_request(&self, id: CharId, request: inventory::seals::Request) -> bool {
+        self.request(|done| Command::Seal(id, request, done))
+            .await
+            .is_ok()
+    }
+
+    pub(crate) async fn item_extra_request(&self, id: CharId, request: item_extras::Request) -> bool {
+        self.request(|done| Command::ItemExtras(id, request, done))
+            .await
+            .is_ok()
+    }
+
+    pub(crate) async fn item_request(&self, id: CharId, request: inventory::Request) -> bool {
+        self.request(|done| Command::ItemRequest(id, request, done))
+            .await
+            .is_ok()
+    }
+
+    pub(crate) async fn gm_familiars(
+        &self,
+        owner: CharId,
+        level: GmLevel,
+        action: familiars::Gm,
+    ) -> Result<Vec<String>, ZoneError> {
+        self.request(|reply| Command::GmFamiliars(owner, level, action, reply))
+            .await?
+    }
+
+    pub(crate) fn companion_request(&self, character: CharId, request: familiars::Request) -> bool {
+        self.commands
+            .try_send(Command::CompanionRequest(character, request))
+            .is_ok()
+    }
+
+    pub(crate) fn skill_request(&self, character: CharId, request: skills::Request) -> bool {
+        self.commands
+            .try_send(Command::SkillRequest(character, request))
+            .is_ok()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub(crate) async fn open_service(
+        &self,
+        character: CharId,
+        npc: EntityId,
+        service: u16,
+    ) -> crate::inventory::ItemOutcome<()> {
+        self.request(|reply| Command::OpenService(character, npc, service, reply))
+            .await
+            .unwrap_or(Err(crate::inventory::ItemError::Other))
+    }
+
+    pub(crate) async fn service_request(&self, character: CharId, input: cs_proto::ServiceRequest) -> bool {
+        self.request(|done| Command::ServiceRequest(character, input.into(), done))
+            .await
+            .is_ok()
+    }
+
+    async fn sale_board_request(
+        &self,
+        id: CharId,
+        request: crate::world::board::Request,
+    ) -> Result<inventory::board::Routed, ZoneError> {
+        self.request(|reply| Command::SaleBoardRequest(id, request, reply))
+            .await
+    }
+
+    pub(crate) async fn transfer_request(&self, id: CharId, request: inventory::TransferRequest) -> bool {
+        self.request(|done| Command::TransferRequest(id, request, done))
+            .await
+            .is_ok()
+    }
+
+    #[allow(dead_code, reason = "entry point for NPC menu dispatch")]
+    pub(crate) fn open_storage(&self, character: CharId, npc: EntityId) -> bool {
+        self.commands
+            .try_send(Command::OpenStorage(character, npc))
+            .is_ok()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub(crate) async fn test_item_transfers(
+        &self,
+        character: CharId,
+        hold_replies: Option<bool>,
+    ) -> Option<(bool, bool)> {
+        self.request(|reply| Command::TestItemTransfers(character, hold_replies, reply))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub(crate) async fn install_item_storage(
+        &self,
+        id: CharId,
+        session: inventory::StorageSession,
+    ) -> crate::inventory::ItemOutcome<()> {
+        self.request(|reply| Command::ItemStorage(id, session, reply))
+            .await
+            .unwrap_or(Err(crate::inventory::ItemError::Other))
+    }
+
+    /// Event-host query for ISV-036.
+    #[allow(dead_code, reason = "event host entry point")]
+    pub(crate) async fn has_items(&self, id: CharId, item: u32, count: u32) -> bool {
+        self.request(|reply| Command::HasItems(id, item, count, reply))
+            .await
+            .unwrap_or(false)
+    }
+
+    /// ISV-036 native entry point for rule and event actions.
+    #[allow(dead_code, reason = "rule and event host entry point")]
+    pub(crate) async fn give_items(
+        &self,
+        id: CharId,
+        item: u32,
+        count: u32,
+        state: Option<u8>,
+        check_capacity: bool,
+    ) -> crate::inventory::ItemOutcome<()> {
+        self.edit_inventory(
+            id,
+            inventory::Edit::Put {
+                item,
+                count,
+                check_capacity,
+                state: state.unwrap_or_default(),
+            },
+            None,
+        )
+        .await
+    }
+
+    /// ISV-034 consumption for accepted skills and ISV-036 script takes.
+    #[allow(dead_code, reason = "rule, event and skill host entry point")]
+    pub(crate) async fn take_item_number(
+        &self,
+        id: CharId,
+        item: u32,
+        count: u32,
+        source: inventory::ConsumeSource,
+    ) -> crate::inventory::ItemOutcome<()> {
+        self.edit_inventory(id, inventory::Edit::TakeNumber { item, count, source }, None)
+            .await
+    }
+
+    #[allow(dead_code, reason = "internal item mutation API for the request handlers")]
+    pub(crate) async fn edit_inventory(
+        &self,
+        id: CharId,
+        edit: inventory::Edit,
+        seq: Option<u16>,
+    ) -> crate::inventory::ItemOutcome<()> {
+        self.request(|reply| Command::InventoryEdit(id, edit, seq, reply))
+            .await
+            .unwrap_or(Err(crate::inventory::ItemError::Other))
+    }
+
+    #[allow(dead_code, reason = "chat-gm integration API")]
+    pub(crate) async fn entity_id(&self, character: CharId) -> Result<EntityId, ZoneError> {
+        self.request(|reply| Command::Entity(character, reply)).await?
+    }
+
+    #[allow(dead_code, reason = "chat-gm integration API")]
+    pub(crate) async fn entities_in_interest(
+        &self,
+        character: CharId,
+    ) -> Result<Vec<InterestEntity>, ZoneError> {
+        self.request(|reply| Command::Interest(character, reply)).await?
+    }
+
+    #[allow(dead_code, reason = "chat-gm integration API")]
+    pub(crate) async fn broadcast(&self, message: ServerMessage) -> Result<(), ZoneError> {
+        self.commands
+            .send(Command::Broadcast(Box::new(message)))
+            .await
+            .map_err(|_| ZoneError::Closed)
+    }
+
+    #[allow(dead_code, reason = "war gate integration API")]
+    pub(crate) async fn set_gate_closed(&self, gate: u32, closed: bool) -> Result<(), ZoneError> {
+        self.commands
+            .send(Command::Gate(gate, closed))
+            .await
+            .map_err(|_| ZoneError::Closed)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub(crate) async fn combat(&self, character: CharId, event: CombatEvent) -> bool {
+        self.request(|reply| Command::Combat(character, event, reply))
+            .await
+            .unwrap_or(false)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub(crate) async fn test_combat(&self, command: CombatTestCommand) -> Option<CombatTestReply> {
+        self.request(|reply| Command::TestCombat(command, reply))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub(crate) async fn panic_for_test(&self) -> bool {
+        if self.commands.send(Command::Panic).await.is_err() {
+            return false;
+        }
+        let mut health = self.health();
+        health.wait_for(|available| !*available).await.is_ok()
+    }
+}
+
+/// A neighbour snapshot for range filtering, for example the additional distance check for say.
+#[allow(dead_code, reason = "chat-gm integration API")]
+pub(crate) struct InterestEntity {
+    pub(crate) char_id: CharId,
+    pub(crate) entity: EntityId,
+    pub(crate) position: [f32; 3],
+    pub(crate) output: ZoneOutput,
+    pub(crate) gm_level: GmLevel,
+}
+
+struct ZoneWorker {
+    world: WorldId,
+    zone: ZoneId,
+    health: watch::Sender<bool>,
+}
+
+/// Watches zone tasks separately from connections so an actor failure can be
+/// reported to resident sessions while their cached save state is still available.
+pub(crate) struct ZoneSupervisor {
+    tasks: JoinSet<()>,
+    workers: HashMap<Id, ZoneWorker>,
+    audit: (mpsc::Sender<MovementAudit>, mpsc::Receiver<MovementAudit>),
+}
+
+impl Default for ZoneSupervisor {
+    fn default() -> Self {
+        Self {
+            tasks: JoinSet::new(),
+            workers: HashMap::new(),
+            audit: mpsc::channel(1024),
+        }
+    }
+}
+
+struct MovementAudit {
+    id: CharId,
+    world: WorldId,
+    zone: ZoneId,
+    tick: u64,
+    seq: u16,
+    claimed_tick: u32,
+    suspect: bool,
+}
+
+impl MovementAudit {
+    fn log(self) {
+        let Self {
+            id,
+            world,
+            zone,
+            tick,
+            seq,
+            claimed_tick,
+            suspect,
+        } = self;
+        debug!(character = %id, world, zone, tick, seq, claimed_tick, "corrected move");
+        if suspect {
+            warn!(character = %id, world, zone, "suspected speed hacking");
+        }
+    }
+}
+
+impl ZoneSupervisor {
+    pub(crate) fn start(
+        &mut self,
+        world: WorldId,
+        map: Arc<ZoneMap>,
+        population: Arc<Population>,
+        time: Arc<WorldClock>,
+        simulation: Arc<Simulation>,
+        maps: Arc<ZoneMaps>,
+    ) -> Result<ZoneHandle, ZoneError> {
+        let (commands, receive) = mpsc::channel(COMMAND_CAPACITY);
+        let (health, status) = watch::channel(true);
+        let id = map.server.id;
+        let clock = Arc::new(TickClock::default());
+        let hz = simulation.tick_rates.get(&world).copied().unwrap_or(20);
+        let seed = simulation.seed(world) ^ (u64::from(world) << 16) ^ u64::from(id);
+        let time_update = Arc::new(Notify::new());
+        let rules = Arc::new(Rules::with_clans(
+            &simulation.rule_source,
+            simulation.clans(world).cloned(),
+        )?);
+        let mut zone = Zone {
+            hz,
+            regions: Regions::new(simulation.region_size, simulation.radius),
+            player_regions: Regions::new(simulation.region_size, simulation.radius),
+            stealth_interest: BTreeMap::new(),
+            seed,
+            companions: familiars::State::new(),
+            npcs: npc::Npcs::new(&simulation.npc, hz, seed),
+            regen: npc::combat::RegenTimers::new(&simulation.combat, hz),
+            rules: rules.clone(),
+            clock: clock.clone(),
+            audit: self.audit.0.clone(),
+            simulation: simulation.clone(),
+            world,
+            maps,
+            tick: 0,
+            tick_at: Instant::now(),
+            war_npc_links: BTreeMap::new(),
+            switch_links: objects::switch_links(&map.server.data.switches),
+            closed_gates: map
+                .server
+                .data
+                .switches
+                .iter()
+                .filter(|switch| !switch.open)
+                .filter_map(|switch| switch.gate)
+                .collect(),
+            map,
+            population,
+            time_update: time_update.clone(),
+            time,
+            residents: BTreeMap::new(),
+            next_cast: 0,
+            casts_in_use: BTreeMap::new(),
+            flights: skills::Flights::default(),
+            item_transfers: Vec::new(),
+            mall_work: mall::Work::default(),
+            #[cfg(feature = "test-hooks")]
+            mall_test_time: None,
+            stalls: stalls::Market::default(),
+            stall_settings: simulation.stall_settings(),
+            clan_writes: Vec::new(),
+            war_adjustments: Vec::new(),
+            commander_death_completions: Vec::new(),
+            social_writes: Vec::new(),
+            name_writes: Vec::new(),
+            rooms: social::rooms::Rooms::default(),
+            clan_after_tag: Vec::new(),
+            clan_revision: 0,
+            pending_events: BTreeMap::new(),
+            event_queue: BTreeMap::new(),
+            event_placements: Vec::new(),
+            castle_warps: Vec::new(),
+            familiar_wear: Vec::new(),
+            service_checks: Vec::new(),
+            service_rng: cs_script::Rng::seeded(seed),
+            fortune_rng: cs_script::Rng::seeded(seed ^ 0x9ecc_3d34_d755_a651),
+            pending_fortunes: Vec::new(),
+            pending_seals: Vec::new(),
+            next_npc_window_check: Zone::initial_npc_window_check(),
+            shop_viewers: Vec::new(),
+            npc_windows_to_close: Vec::new(),
+            #[cfg(feature = "test-hooks")]
+            hold_item_transfer_replies: false,
+            #[cfg(feature = "test-hooks")]
+            shop_log: Vec::new(),
+            ground: ground::Ground::default(),
+            characters: HashMap::new(),
+        };
+        zone.spawn_initial_npcs()?;
+        // A zone's panic ends that zone only (ARCH-121), handled (ENG-049): `observe_exit` reports it.
+        let task = self.tasks.spawn(crate::panics::handled(
+            zone.run(receive).with_current_subscriber(),
+        ));
+        self.workers.insert(
+            task.id(),
+            ZoneWorker {
+                world,
+                zone: id,
+                health,
+            },
+        );
+        let handle = ZoneHandle {
+            rules,
+            commands,
+            time_update,
+            health: status,
+            clock,
+        };
+        simulation.register(world, id, handle.clone());
+        Ok(handle)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.tasks.is_empty()
+    }
+
+    pub(crate) async fn observe_exit(&mut self) {
+        let result = tokio::select! {
+            Some(event) = self.audit.1.recv() => {
+                event.log();
+                return;
+            }
+            result = self.tasks.join_next_with_id() => result,
+        };
+        let Some(result) = result else { return };
+
+        let id = match &result {
+            Ok((id, ())) => *id,
+            Err(error) => error.id(),
+        };
+        if let Some(worker) = self.workers.remove(&id) {
+            match result {
+                Ok(_) => error!(
+                    world = worker.world,
+                    zone = worker.zone,
+                    "zone task exited unexpectedly"
+                ),
+                Err(error) => {
+                    error!(world = worker.world, zone = worker.zone, reason = %error, "zone task failed")
+                }
+            }
+            worker.health.send_replace(false);
+        }
+    }
+
+    pub(crate) async fn shutdown(&mut self) {
+        self.tasks.shutdown().await;
+        while let Ok(event) = self.audit.1.try_recv() {
+            event.log();
+        }
+    }
+}
+
+struct Zone {
+    map: Arc<ZoneMap>,
+    population: Arc<Population>,
+    time: Arc<WorldClock>,
+    time_update: Arc<Notify>,
+    residents: BTreeMap<EntityId, Resident>,
+    next_cast: u32,
+    casts_in_use: BTreeMap<u32, EntityId>,
+    flights: skills::Flights,
+    item_transfers: Vec<inventory::PendingTransfer>,
+    mall_work: mall::Work,
+    #[cfg(feature = "test-hooks")]
+    mall_test_time: Option<i64>,
+    stalls: stalls::Market,
+    stall_settings: stalls::Settings,
+    clan_writes: Vec<crate::clans::Write>,
+    war_adjustments: Vec<(CharId, Option<u16>, Vec<crate::war::Adjustment>)>,
+    commander_death_completions: Vec<watch::Sender<bool>>,
+    social_writes: Vec<social::Pending>,
+    name_writes: Vec<names::Pending>,
+    rooms: social::rooms::Rooms,
+    clan_after_tag: Vec<(ZoneSession, ServerMessage)>,
+    clan_revision: u64,
+    pending_events: BTreeMap<EntityId, events::Pending>,
+    event_queue: BTreeMap<EntityId, std::collections::VecDeque<events::Invocation>>,
+    castle_warps: Vec<(warp::Commit, u64)>,
+    event_placements: Vec<(EntityId, Placement, Option<Arc<crate::war::Place>>)>,
+    familiar_wear: Vec<(EntityId, inventory::WearEvent, u32)>,
+    service_checks: Vec<inventory::service::SecretCheck>,
+    service_rng: cs_script::Rng,
+    fortune_rng: cs_script::Rng,
+    pending_fortunes: Vec<item_extras::PendingFortune>,
+    pending_seals: Vec<inventory::seals::Pending>,
+    next_npc_window_check: Instant,
+    shop_viewers: Vec<EntityId>,
+    npc_windows_to_close: Vec<(EntityId, cs_proto::ItemCode)>,
+    #[cfg(feature = "test-hooks")]
+    hold_item_transfer_replies: bool,
+    /// The item-log rows of this zone's completed shop purchases, as handed to storage; the
+    /// in-memory database has no reader for them (`CombatTestCommand::TakeShopLog`).
+    #[cfg(feature = "test-hooks")]
+    shop_log: Vec<cs_storage::ItemLogEntry>,
+    ground: ground::Ground,
+    npcs: npc::Npcs,
+    companions: familiars::State,
+    regen: npc::combat::RegenTimers,
+    rules: Arc<Rules>,
+    characters: HashMap<CharId, EntityId>,
+    world: WorldId,
+    maps: Arc<ZoneMaps>,
+    simulation: Arc<Simulation>,
+    clock: Arc<TickClock>,
+    audit: mpsc::Sender<MovementAudit>,
+    hz: u16,
+    tick: u64,
+    seed: u64,
+    regions: Regions,
+    player_regions: Regions,
+    // A pair is either fading until its deadline or already despawned.
+    stealth_interest: BTreeMap<(EntityId, EntityId), Option<u64>>,
+    tick_at: Instant,
+    switch_links: BTreeMap<u32, objects::SwitchLink>,
+    closed_gates: BTreeSet<u32>,
+    war_npc_links: BTreeMap<EntityId, u32>,
+}
+
+impl Zone {
+    async fn run(mut self, mut receive: mpsc::Receiver<Command>) {
+        let period = Duration::from_secs_f64(1.0 / f64::from(self.hz));
+        let start = Instant::now();
+        let mut timer = interval_at(start + period, period);
+        timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut transfers = interval_at(start + Duration::from_millis(20), Duration::from_millis(20));
+        transfers.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut command_work = Duration::ZERO;
+        let mut pending_ticks = TickWindow::default();
+        loop {
+            let command = tokio::select! {
+                biased;
+                _ = timer.tick(), if !self.simulation.manual_ticks() => {
+                    let began = Instant::now();
+                    self.tick_at = began;
+                    let elapsed = began.duration_since(start).as_nanos() / period.as_nanos();
+                    self.tick = self.tick.saturating_add(1).max(u64::try_from(elapsed).unwrap_or(u64::MAX));
+                    self.simulate_tick().await;
+                    self.clock.record(&mut command_work, began.elapsed(), &mut pending_ticks);
+                    continue;
+                }
+                _ = transfers.tick(), if !self.castle_warps.is_empty() || !self.pending_events.is_empty() || !self.event_queue.is_empty() || !self.item_transfers.is_empty() || !self.clan_writes.is_empty() || !self.social_writes.is_empty() || !self.name_writes.is_empty() || self.has_storage_reads() || !self.service_checks.is_empty() || self.mall_work.pending() || !self.pending_fortunes.is_empty() || !self.pending_seals.is_empty() => {
+                    self.complete_item_transfers().await;
+                    self.complete_mall_reads();
+                    self.release_mall_waiters();
+                    self.complete_clan_writes();
+                    self.complete_social().await;
+                    self.complete_names();
+                    self.complete_quest_inventory_updates();
+                    self.complete_events();
+                    self.finish_event_placements().await;
+                    self.complete_storage_reads().await;
+                    self.complete_service_checks();
+                    self.finish_fortune_draws();
+                    self.complete_seal_requests();
+                    self.flush_stall_changes();
+                    self.flush_item_gains();
+                    continue;
+                }
+                () = self.time_update.notified() => {
+                    self.broadcast(&self.ruler_time_message());
+                    continue;
+                }
+                command = receive.recv() => command,
+            };
+            let Some(command) = command else { break };
+            let began = Instant::now();
+            match command {
+                Command::ReportFlag(id, value, reply) => {
+                    let _ = reply.send(self.set_report_flag(id, value));
+                }
+                Command::ArenaWindow(id, npc, reply) => {
+                    let _ = reply.send(self.arena_window(id, npc));
+                }
+                Command::PrepareArenaInventory(id, edit, reply) => {
+                    let _ = reply.send(self.prepare_arena_inventory(id, edit));
+                }
+                Command::FinishArenaInventory(id, applied, reply) => {
+                    self.finish_arena_inventory(id, applied);
+                    let _ = reply.send(());
+                }
+                Command::ArenaStanding(id, reply) => {
+                    self.refresh_war_standing(id);
+                    let _ = reply.send(());
+                }
+                Command::FinishDuel(id, origin, reply) => {
+                    let result = self.return_duelist(id, origin).await;
+                    let _ = reply.send(result);
+                }
+                Command::WarFlagClosed(link, reply) => {
+                    self.apply_closed_flag(link);
+                    let _ = reply.send(());
+                }
+                Command::CastleNpc(id, request, reply) => {
+                    let _ = reply.send(self.handle_castle_npc(id, request).await);
+                }
+                Command::WarReward(grant, reply) => {
+                    let (commit, reward) = *grant;
+                    let _ = reply.send(self.finish_war_reward(commit, reward).await);
+                }
+                Command::RulerRequest(id, request, reply) => {
+                    let _ = reply.send(self.ruler_request(id, *request).await);
+                }
+                Command::RulerStanding(id) => self.refresh_war_standing(id),
+                Command::WarAdjust(id, war, awards, reply) => {
+                    let _ = reply.send(self.finish_war_adjustment(id, war, &awards).await);
+                }
+                Command::TownReturn(session, seq, done) => {
+                    self.town_return(&session, seq).await;
+                    let _ = done.send(());
+                }
+                Command::Recommend(character, target) => self.recommend(character, target),
+                Command::PartyRuleView(character, reply) => {
+                    let value = self.resident_in_zone(character).and_then(|player| {
+                        self.entity_view(player.spawn.id)
+                            .ok()
+                            .flatten()
+                            .map(|view| view.value())
+                    });
+                    let _ = reply.send(value);
+                }
+                Command::PartyCandidate(character, reply) => {
+                    let candidate = self.resident_in_zone(character).map(|player| PartyCandidate {
+                        alive: player.alive(),
+                        busy: player.party_busy(),
+                    });
+                    let _ = reply.send(candidate);
+                }
+                Command::SiegeStandings(war, clear, reply) => {
+                    self.refresh_siege_standings(war, clear);
+                    let _ = reply.send(());
+                }
+                Command::RefreshRules(player, reply) => {
+                    self.refresh_rules(player);
+                    let _ = reply.send(());
+                }
+                Command::InventoryRequest(character) => self.send_inventory(character),
+                Command::StallRequest(character, request, done) => {
+                    self.stall_request(character, request, done)
+                }
+                Command::StallAdvert(character, advert, reply) => {
+                    let _ = reply.send(self.route_stall_advert(character, advert));
+                }
+                Command::ProfileReload {
+                    stall_enabled,
+                    mall_enabled,
+                    done,
+                } => {
+                    self.set_stall_enabled(stall_enabled);
+                    if !mall_enabled {
+                        self.close_disabled_malls();
+                    }
+                    let _ = done.send(());
+                }
+                Command::Stalls(reply) => {
+                    let _ = reply.send(self.list_stalls());
+                }
+                Command::CloseStall(character, reply) => {
+                    let closed = self
+                        .entity(character)
+                        .is_ok_and(|entity| self.close_stall(entity));
+                    let _ = reply.send(closed);
+                }
+                Command::ClanRequest(character, request) => self.clan_request(character, request),
+                Command::ClanCounterReserve(id, reply) => {
+                    let reservation = self.reserve_clan_counter(id);
+                    let reserved = reservation.is_ok();
+                    if reply.send(reservation).is_err() && reserved {
+                        self.finish_clan_counter(id, None);
+                    }
+                }
+                Command::ClanCounterFinish(id, counter, reply) => {
+                    self.finish_clan_counter(id, counter);
+                    let _ = reply.send(());
+                }
+                Command::SocialRequest(character, request) => self.social_request(character, request),
+                Command::FlushClanTags(reply) => {
+                    self.tick_clans();
+                    let _ = reply.send(());
+                }
+                Command::NameChange(character, request) => self.name_change(character, request),
+                Command::GmCloseRoom(owner, level, reply) => {
+                    let _ = reply.send(self.gm_close_room(owner, level));
+                }
+                Command::GmRename(actor, target, level, name, reply) => {
+                    self.gm_rename(actor, target, level, name, reply)
+                }
+                Command::MallRequest(character, request, done) => {
+                    self.process_mall_request(character, request, done);
+                }
+                Command::MallGive(character, offer, by, reply) => self.mall_give(character, offer, by, reply),
+                Command::NpcWindowRequest(character, request) => {
+                    if !matches!(request, inventory::WindowRequest::Interact(_))
+                        || self
+                            .resident_in_zone(character)
+                            .is_some_and(|player| player.inventory.stall.is_none())
+                    {
+                        self.npc_window_request(character, request).await;
+                    }
+                }
+                Command::RunWorldEvent(event, reply) => {
+                    let _ = reply.send(self.run_world_event(event).await);
+                }
+                Command::RunCharacterEvent(character, event, reply) => {
+                    if let Ok(entity) = self.entity(character) {
+                        self.start_event_with_reply(entity, None, event, events::Trigger::Gm, Some(reply));
+                    } else {
+                        let _ = reply.send(Err("character is unavailable"));
+                    }
+                }
+                Command::GmVariable(scope, name, value, reply) => {
+                    let _ = reply.send(self.gm_event_variable(scope, name, value).await);
+                }
+                Command::SaveBind(character, id, reply) => {
+                    let result = match self.entity(character) {
+                        Ok(entity) => self.save_bind(entity, id).await,
+                        Err(error) => Err(error),
+                    };
+                    let _ = reply.send(result);
+                }
+                Command::QuestKills(character) => self.drain_quest_kills(character),
+                Command::QuestRequest(character, request) => {
+                    if let Ok(entity) = self.entity(character) {
+                        self.quest_request(entity, request);
+                    }
+                }
+                Command::PointAndClassRequest(character, request) => {
+                    self.point_and_class_request(character, request)
+                }
+                Command::Ground(character, request) => self.ground_request(character, request).await,
+                Command::SealLocations(serials, reply) => {
+                    let _ = reply.send(self.seal_locations(&serials));
+                }
+                Command::Seal(character, request, done) => {
+                    if let Some(entity) = self.resident_in_zone(character).map(|player| player.spawn.id) {
+                        self.seal_request(entity, request, done);
+                    } else {
+                        let _ = done.send(());
+                    }
+                }
+                Command::ItemExtras(character, request, done) => {
+                    if let Some(entity) = self.resident_in_zone(character).map(|player| player.spawn.id) {
+                        self.item_extra_request(entity, request, done).await;
+                    } else {
+                        let _ = done.send(());
+                    }
+                }
+                Command::ItemRequest(character, request, done) => {
+                    self.item_request(character, request, done).await
+                }
+                #[cfg(feature = "test-hooks")]
+                Command::OpenService(character, npc, service, reply) => {
+                    let _ = reply.send(self.open_service(character, npc, service));
+                }
+                Command::ServiceRequest(character, input, done) => {
+                    self.service_request(character, input, done)
+                }
+                Command::RemoteTrade(command) => self.remote_trade_command(command),
+                Command::SaleBoardRequest(character, request, done) => {
+                    self.sale_board_request(character, request, done)
+                }
+                Command::TransferRequest(character, request, done) => {
+                    self.transfer_request(character, request, done)
+                }
+                Command::OpenStorage(character, npc) => {
+                    if self
+                        .resident_in_zone(character)
+                        .is_some_and(|player| player.inventory.stall.is_none())
+                    {
+                        self.open_storage(character, npc);
+                    }
+                }
+                #[cfg(feature = "test-hooks")]
+                Command::TestItemTransfers(character, hold, reply) => {
+                    if let Some(hold) = hold {
+                        self.hold_item_transfer_replies = hold;
+                    }
+                    let state = self
+                        .entity(character)
+                        .ok()
+                        .and_then(|id| self.residents.get(&id))
+                        .map(|player| (player.inventory.transfer_pending, player.frozen));
+                    let _ = reply.send(state);
+                }
+                #[cfg(feature = "test-hooks")]
+                Command::ItemStorage(character, session, reply) => {
+                    let _ = reply.send(self.install_item_storage(character, session));
+                }
+                Command::HasItems(character, item, count, reply) => {
+                    let _ = reply.send(self.has_items(character, item, count));
+                }
+                Command::ItemTransfer(plan, reply) => self.begin_item_transfer(*plan, reply),
+                Command::InventoryEdit(character, edit, seq, reply) => {
+                    let result = self.edit_inventory(character, edit);
+                    if result == Err(crate::inventory::ItemError::Other) {
+                        warn!(%character, "inventory mutation failed");
+                    }
+                    if let Some(seq) = seq
+                        && let Ok(player) = self.resident_mut(character)
+                        && !player.frozen
+                    {
+                        let code = result.map_or_else(Into::into, |()| cs_proto::ItemCode::Ok);
+                        player.output.send(
+                            Role::World,
+                            ServerMessage::ItemResult(cs_proto::ItemResult {
+                                seq,
+                                code,
+                                detail: None,
+                            }),
+                        );
+                    }
+                    let _ = reply.send(result);
+                }
+                Command::Enter(admission, reply) => {
+                    if !reply.is_closed() {
+                        let entity = admission.spawn.id;
+                        let first = admission.previous_inventory.is_none();
+                        let familiar_serial = admission.follow_familiar;
+                        let records = self.familiar_records(admission.character.id).await;
+                        let result = match self.enter(*admission, records) {
+                            Ok((admitted, summon)) => {
+                                if let Some(destination) = summon
+                                    && let Err(error) = self.place_unrestricted(entity, destination).await
+                                {
+                                    warn!(entity, %error, "could not apply deferred GM summon");
+                                }
+                                self.restore_familiar(entity, first, familiar_serial).await;
+                                Ok(admitted)
+                            }
+                            Err(error) => Err(error),
+                        };
+                        let entered = result.is_ok();
+                        if reply.send(result).is_err() && entered {
+                            let _ = self.remove(entity, EntityDespawnReason::Left).await;
+                        }
+                    }
+                }
+                Command::Remove(character, reply) => {
+                    let result = match self.entity(character) {
+                        Ok(entity) => self.remove(entity, EntityDespawnReason::Left).await.map(|_| ()),
+                        Err(error) => Err(error),
+                    };
+                    let _ = reply.send(result);
+                }
+                Command::Freeze(character, reply) => {
+                    if let Ok(entity) = self.entity(character) {
+                        // Answer held companion replies before the resident leaves (MSG-093).
+                        self.release_held_replies(entity);
+                        self.close_stall(entity);
+                        self.leave_stall(entity, None);
+                        self.interrupt_all_casts(entity, cs_proto::SkillInterruptedReason::Zone);
+                        self.end_item_extras_silently(entity).await;
+                        self.end_logout_statuses(entity);
+                        self.dismiss_owner_companions(entity, cs_proto::CompanionGoneReason::Logout)
+                            .await;
+                        self.stash_quest_kills(entity);
+                    }
+                    if let Ok(entity) = self.entity(character)
+                        && let Some(resident) = self.residents.get_mut(&entity)
+                    {
+                        resident.frozen = true;
+                        let clock = skills::persistence::Clock::sample(self.tick, self.hz);
+                        resident.skill_timers.advance(self.tick);
+                        resident.publish_skill_timers(
+                            &self.simulation.data.skills,
+                            clock,
+                            self.simulation.skill_cooldowns_persist,
+                        );
+                        resident.clear_npc_window();
+                        resident.close_mall(None);
+                        resident
+                            .session
+                            .mall_play
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .sampled = None;
+                        resident.dialogue = events::Dialogue::default();
+                        resident.pending_move = None;
+                        resident.inbox.close();
+                        resident.presence.take();
+                        if let Some(seat) = resident.inventory.remote.seat() {
+                            seat.cancel(cs_proto::TradeReason::Left);
+                        }
+                        if resident.inventory.transfer_pending {
+                            resident.inventory.after_transfer_freeze.push(reply);
+                        } else {
+                            self.cancel_trade(entity, cs_proto::TradeReason::Left);
+                            let _ = reply.send(());
+                        }
+                    } else {
+                        let _ = reply.send(());
+                    }
+                }
+                Command::WarSpawns(war, spawn, reply) => {
+                    let _ = reply.send(self.war_spawns(war, spawn));
+                }
+                Command::PrepareWaveSpawn(template, count, reply) => {
+                    let _ = reply.send(self.prepare_wave_spawn(template, count));
+                }
+                Command::SpawnWave(war, wave, ids, reply) => {
+                    let _ = reply.send(self.spawn_wave(war, wave, ids));
+                }
+                Command::FinishWaveRemoval(entity, reply) => {
+                    self.finish_wave_removal(entity).await;
+                    let _ = reply.send(());
+                }
+                Command::DespawnWaves(war, reply) => {
+                    self.despawn_waves(war).await;
+                    let _ = reply.send(());
+                }
+                Command::Place(character, position, reply) => {
+                    let result = match self.entity(character) {
+                        Ok(entity) => self.place_unrestricted(entity, position).await,
+                        Err(error) => Err(error),
+                    };
+                    let _ = reply.send(result);
+                }
+                Command::Speed(character, factor, reply) => {
+                    let result = self.set_speed_factor(character, factor, false);
+                    let _ = reply.send(result);
+                }
+                Command::GmSpeed(character, factor, reply) => {
+                    let result = self.set_speed_factor(character, factor, true);
+                    let _ = reply.send(result);
+                }
+                Command::Invisible(character, invisible, reply) => {
+                    let result = self.set_invisible(character, invisible);
+                    let _ = reply.send(result);
+                }
+                Command::SpendMp(character, percent, reply) => {
+                    let _ = reply.send(
+                        self.resident_mut(character)
+                            .map(|resident| resident.spend_mp(percent)),
+                    );
+                }
+                Command::Locks(character, locks, reply) => {
+                    let was_locked = self
+                        .entity(character)
+                        .is_ok_and(|entity| self.movement_locked(entity));
+                    let result = self.resident_mut(character).map(|resident| {
+                        resident.locks = locks;
+                        resident.spawn.id
+                    });
+                    if let Ok(entity) = result {
+                        self.note_movement_lock(entity, was_locked);
+                        self.check_main_interruption(entity);
+                    }
+                    let _ = reply.send(result.map(|_| ()));
+                }
+                Command::GmLevel(character, level, reply) => {
+                    let result = self.set_gm_level(character, level);
+                    let _ = reply.send(result);
+                }
+                Command::Posture(character, sitting) => {
+                    if let Ok(entity) = self.entity(character) {
+                        self.posture(entity, sitting);
+                    } else {
+                        debug!(%character, "ignored Posture after leaving the zone");
+                    }
+                }
+                Command::Emote(character, emote) => {
+                    if let Ok(entity) = self.entity(character) {
+                        self.emote(entity, emote.action);
+                    } else {
+                        debug!(%character, "ignored Emote after leaving the zone");
+                    }
+                }
+                Command::Entity(character, reply) => {
+                    let _ = reply.send(self.entity(character));
+                }
+                Command::Interest(character, reply) => {
+                    let _ = reply.send(self.entity(character).map(|entity| self.interest(entity)));
+                }
+                Command::Broadcast(message) => {
+                    self.broadcast(&message);
+                }
+                Command::Gate(gate, closed) => {
+                    if closed {
+                        self.closed_gates.insert(gate);
+                    } else {
+                        self.closed_gates.remove(&gate);
+                    }
+                }
+                Command::GmFamiliars(owner, level, action, reply) => {
+                    let result = self.gm_companion(owner, level, action).await;
+                    let _ = reply.send(result);
+                }
+                Command::CompanionRequest(character, request) => {
+                    if let Some(owner) = self.resident_in_zone(character).map(|p| p.spawn.id) {
+                        self.companion_request(owner, request).await;
+                    }
+                }
+                Command::SkillRequest(character, request) => {
+                    if let Some(caster) = self.resident_in_zone(character).map(|player| player.spawn.id) {
+                        self.skill_request(caster, request).await;
+                    }
+                }
+                Command::CombatRequest(character, request) => {
+                    if let Ok(entity) = self.entity(character)
+                        && self
+                            .residents
+                            .get(&entity)
+                            .is_some_and(|resident| !resident.frozen)
+                    {
+                        npc::combat::request(entity, request, &mut self).await;
+                    } else {
+                        debug!(zone = self.map.server.id, %character, ?request, reason = "resident_absent_or_frozen", "combat request refused");
+                    }
+                }
+                Command::SpawnCopies(caller, template, count, reply) => {
+                    if !reply.is_closed() {
+                        let result = self
+                            .resident_in_zone(caller)
+                            .map(|player| player.spawn.position)
+                            .ok_or(ZoneError::Missing)
+                            .and_then(|at| self.spawn_copies(template, count, at));
+                        let _ = reply.send(result);
+                    }
+                }
+                Command::GmQuests(target, caller, action, reply) => {
+                    self.gm_quests(target, caller, action, reply)
+                }
+                Command::GmKill(caller, target, reply) => {
+                    if !reply.is_closed() {
+                        let _ = reply.send(self.gm_kill(caller, target).await);
+                    }
+                }
+                Command::GmVitals(target, level, action, reply) => {
+                    if !reply.is_closed() {
+                        let _ = reply.send(self.gm_vitals(target, level, action));
+                    }
+                }
+                Command::GmStatReset(target, level, reply) => {
+                    if !reply.is_closed() {
+                        self.gm_stat_reset(target, level, reply);
+                    }
+                }
+                Command::GmSkills(target, level, action, reply) => {
+                    if !reply.is_closed() {
+                        let _ = reply.send(self.gm_skills(target, level, action).await);
+                    }
+                }
+                Command::GmItems(target, level, action, reply) => {
+                    if !reply.is_closed() {
+                        let _ = reply.send(self.gm_items(target, level, action));
+                    }
+                }
+                #[cfg(feature = "test-hooks")]
+                Command::Combat(character, event, reply) => {
+                    let resident = self
+                        .characters
+                        .get(&character)
+                        .and_then(|entity| self.residents.get(entity));
+                    if let Some(resident) = resident {
+                        resident.combat.send_modify(|state| match event {
+                            CombatEvent::Set(active) => state.active = active,
+                            CombatEvent::Hit => state.hit_sequence = state.hit_sequence.wrapping_add(1),
+                        });
+                    }
+                    let _ = reply.send(resident.is_some());
+                }
+                #[cfg(feature = "test-hooks")]
+                Command::TestCombat(command, reply) => {
+                    if !reply.is_closed() {
+                        let _ = reply.send(npc::combat::test_hooks::run(&mut self, command).await);
+                    }
+                }
+                #[cfg(feature = "test-hooks")]
+                Command::ReplaySpawn(spawn, reply) => {
+                    if !reply.is_closed() {
+                        let _ = reply.send(self.spawn_replay_npc(spawn));
+                    }
+                }
+                #[cfg(feature = "test-hooks")]
+                Command::ReplayCharacter(character, action, reply) => {
+                    if !reply.is_closed() {
+                        let _ = reply.send(self.replay_character(character, action).await);
+                    }
+                }
+                #[cfg(feature = "test-hooks")]
+                Command::ReplayNpc(entity, action, reply) => {
+                    if !reply.is_closed() {
+                        let _ = reply.send(self.replay_npc(entity, action).await);
+                    }
+                }
+                #[cfg(feature = "test-hooks")]
+                Command::Panic => panic_zone_for_test(),
+            }
+            self.finish_war_awards().await;
+            self.finish_event_placements().await;
+            self.flush_stall_changes();
+            self.flush_item_gains();
+            command_work = command_work.saturating_add(began.elapsed());
+        }
+    }
+
+    async fn simulate_tick(&mut self) {
+        self.clock.tick.store(self.tick, Ordering::Relaxed);
+        self.refresh_party_flags();
+        self.tick_social().await;
+        self.tick_clans();
+        self.expire_protection();
+        self.tick_statuses().await;
+        self.tick_ground().await;
+        self.step().await;
+        self.tick_casts().await;
+        self.tick_companions().await;
+        self.tick_npcs().await;
+        self.finish_war_awards().await;
+        self.finish_event_placements().await;
+        self.tick_stealth_interest();
+        self.tick_inventory().await;
+        self.flush_stall_changes();
+        self.tick_stalls();
+        let check_npc_range = self.tick_at >= self.next_npc_window_check;
+        self.tick_npc_windows();
+        self.tick_item_extras(check_npc_range).await;
+        self.flush_item_gains();
+        self.tick_mall();
+        self.flush_npc_moves();
+        self.clock.characters.store(
+            u32::try_from(self.characters.len()).unwrap_or(u32::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
+    fn ruler_time_message(&self) -> ServerMessage {
+        let zone = self.map.server.id;
+        let Some(weather) = self.simulation.wars.royal_weather(self.world, zone) else {
+            return self.time.message(zone);
+        };
+        let mut time = self.time.snapshot(zone);
+        time.weather = weather.preset;
+        time.intensity = weather.intensity;
+        ServerMessage::TimeOfDay(time)
+    }
+
+    fn broadcast(&self, message: &ServerMessage) {
+        for player in self.residents.values().filter(|player| !player.frozen) {
+            player.output.send(Role::World, message.clone());
+        }
+    }
+
+    fn refresh_rules(&self, player: Option<CharId>) {
+        let provider = self.simulation.zone_rules_provider();
+        let send = |player: &Resident| {
+            let view = PlayerView::new(&player.character, player.spawn.id);
+            player.output.send(
+                Role::World,
+                self.war_rules_message(provider.as_ref(), &view, || {
+                    self.war_flags_view(&player.character, &player.spawn, &player.rule_stats)
+                }),
+            );
+        };
+        if let Some(player) = player {
+            if let Some(resident) = self.resident_in_zone(player) {
+                send(resident);
+            }
+        } else {
+            self.residents
+                .values()
+                .filter(|player| !player.frozen)
+                .for_each(send);
+        }
+    }
+
+    fn entity(&self, character: CharId) -> Result<EntityId, ZoneError> {
+        self.characters.get(&character).copied().ok_or(ZoneError::Missing)
+    }
+
+    fn resident_in_zone(&self, character: CharId) -> Option<&Resident> {
+        let entity = self.entity(character).ok()?;
+        self.residents.get(&entity).filter(|player| !player.frozen)
+    }
+
+    fn resident_mut(&mut self, character: CharId) -> Result<&mut Resident, ZoneError> {
+        let entity = self.entity(character)?;
+        self.residents
+            .get_mut(&entity)
+            .filter(|r| !r.frozen)
+            .ok_or(ZoneError::Missing)
+    }
+
+    fn enter(
+        &mut self,
+        admission: Admission,
+        records: Vec<cs_storage::FamiliarRecord>,
+    ) -> Result<(Admitted, Option<Placement>), ZoneError> {
+        self.refresh_party_claims();
+        let Admission {
+            mut character,
+            expired,
+            quest_updates,
+            previous_inventory,
+            mut ended_fortunes,
+            item_cooldowns,
+            next_trade_ask,
+            mut spawn,
+            mut stats,
+            mut rule_stats,
+            move_speed_stat,
+            base_speed,
+            gm_revocations,
+            session,
+            output,
+            combat,
+            speed,
+            locks,
+            slot,
+            protection,
+            respawn_protection,
+            follow_familiar: _,
+            familiar_loot_filter,
+            last_familiar_speech,
+        } = admission;
+        character.name = session.name();
+        spawn.name.clone_from(&character.name);
+        let now = self.protection_clock();
+        let war_protection = (stats.hp != 0)
+            .then(|| {
+                self.simulation
+                    .wars
+                    .arrival_protection(self.world, self.map.server.id)
+            })
+            .and_then(|duration| respawn::protected_until(now, duration));
+        let mut protected_until = respawn_protection
+            .and_then(|duration| respawn::protected_until(now, duration))
+            .or_else(|| protection.filter(|&until| until > now))
+            .max(war_protection);
+        if protected_until.is_some() {
+            spawn.state |= cs_proto::entity_state_bits::PROTECTED;
+        }
+        if let Some(parties) = self.simulation.parties(self.world) {
+            spawn.state |= parties.flags(character.id);
+        }
+        // EnterWorld holds no population slot yet; a zone change brings its own (SES-014, SES-020).
+        let first_entry = slot.is_none();
+        let clan_entry = self.simulation.clans(self.world).and_then(|clans| {
+            spawn.social = Some(clans.tag(character.id));
+            slot.is_none().then(|| clans.entry_messages(character.id))
+        });
+        let mut live = session.live();
+        if !live.is_loading() {
+            return Err(ZoneError::Missing);
+        }
+        let gm_level = live.gm.level;
+        let gm_speed = live.gm.speed;
+        let invisible = live.gm.invisible;
+        let speed = if live.gm.revocations == gm_revocations {
+            speed
+        } else {
+            SpeedHistory::new(base_speed * gm_speed)
+        };
+        let entity = spawn.id;
+        let standing = self
+            .simulation
+            .wars
+            .player_standing(&character, self.map.server.id);
+        spawn.standing = Some(standing.clone());
+        if self.residents.contains_key(&entity) || self.characters.contains_key(&character.id) {
+            return Err(ZoneError::Duplicate);
+        }
+        let slot = match slot {
+            Some(held) => held,
+            None => Arc::new(self.population.reserve()?),
+        };
+        let send = |message| output.send(Role::World, message);
+        let clock = skills::persistence::Clock::sample(self.tick, self.hz);
+        let skill_tables = &self.simulation.data.skills;
+        character
+            .state
+            .skill_points
+            .retain(|&page, _| skill_tables.page(page).is_some());
+        let mut skill_timers = live.transfer_skill_timers.take().unwrap_or_else(|| {
+            skills::persistence::LiveTimers::restore(
+                &character.state.skill_timers,
+                skill_tables,
+                clock,
+                self.simulation.skill_cooldowns_persist,
+            )
+        });
+        skill_timers.limit_statuses(&self.simulation.skills);
+        skill_timers.rebase(self.tick);
+        skill_timers.identify(&self.population);
+        character.state.skill_timers =
+            skill_timers.saved(skill_tables, clock, self.simulation.skill_cooldowns_persist);
+        let status_effects = skill_timers.effects(skill_tables, self.hz, false);
+        if !status_effects.statuses.is_empty() {
+            spawn.state |= status_effects.bits();
+            spawn.form = skill_timers.form();
+            let view = self
+                .simulation
+                .stats
+                .live_view(
+                    &character,
+                    spawn.id,
+                    spawn.form,
+                    spawn.state,
+                    &self.rules,
+                    &status_effects,
+                )
+                .map_err(|_| ZoneError::Placement)?;
+            spawn.hp_pct = view.spawn.hp_pct;
+            stats = view.stats;
+            rule_stats = view.rule_stats;
+        }
+        // specs/32 "Stats" (Q-1539): after EnterWorld this SelfStats carries the attack interval; after a
+        // zone change only when it changed since the last one sent.
+        let mut entry_stats = live::speed_stats(&stats, move_speed_stat, gm_speed);
+        entry_stats.attack_interval = session.attack_interval_change(stats.attack_interval);
+        if !send(self.ruler_time_message()) || !send(ServerMessage::SelfStats(entry_stats)) {
+            return Err(ZoneError::Outbound);
+        }
+        character.state.hp = stats.hp;
+        character.state.mp = stats.mp;
+        let entered_at = if self.simulation.manual_ticks() {
+            self.tick_at
+        } else {
+            Instant::now()
+        };
+        let mut inventory = inventory::ResidentInventory::new(
+            &self.simulation.inventory,
+            &character,
+            &rule_stats,
+            &spawn,
+            gm_level,
+            &self.rules,
+            entered_at,
+        );
+        inventory.cooldowns = item_cooldowns;
+        inventory.next_trade_ask = next_trade_ask;
+        inventory.remote = session.remote_trade.clone();
+        if previous_inventory.is_none() {
+            let records_shown = records.iter().map(|record| self.wire_familiar_record(record));
+            for message in familiars::record_messages(records_shown, true, &[]) {
+                if !send(message) {
+                    return Err(ZoneError::Outbound);
+                }
+            }
+        }
+        if let Some(previous) = previous_inventory {
+            let slots = &character.state.inventory;
+            for update in inventory.summary.updates(
+                &previous,
+                &self.simulation.inventory,
+                slots,
+                slots,
+                cs_proto::InventoryReason::Other,
+                None,
+            ) {
+                if !send(ServerMessage::InventoryUpdate(update)) {
+                    return Err(ZoneError::Outbound);
+                }
+            }
+        } else if !send(ServerMessage::Inventory(
+            inventory
+                .summary
+                .inventory(&self.simulation.inventory, &character.state.inventory),
+        )) {
+            return Err(ZoneError::Outbound);
+        }
+        for slot in &expired {
+            if !send(ServerMessage::InventoryUpdate(inventory::entry_expiry(
+                slot,
+                &self.simulation.inventory,
+            ))) {
+                return Err(ZoneError::Outbound);
+            }
+        }
+        let region = self.regions.at(spawn.position);
+        let nearby = self.regions.nearby(region, entity);
+        let detection = skill_timers.detection(skill_tables, false);
+        let entering = rules::player_view(&character, &spawn, &rule_stats, gm_level, "standing").value();
+        let mut hidden_on_entry = Vec::new();
+        for id in &nearby {
+            if !self.send_bundle_spawn(*id, character.id, send) {
+                return Err(ZoneError::Outbound);
+            }
+            if let Some(peer) = self.entity_ref(*id)
+                && peer.visible_to(gm_level)
+            {
+                if self.stealth_hidden(*id, entity, spawn.position, gm_level, detection, Some(&entering)) {
+                    hidden_on_entry.push(*id);
+                } else if !send(ServerMessage::EntitySpawn(peer.spawn()))
+                    || self
+                        .siege_standing_on_spawn(*id, &character)
+                        .is_some_and(|message| !send(message))
+                    || self.stall_sign(*id).is_some_and(|sign| !send(sign))
+                    || !self.spawn_statuses(*id, send)
+                {
+                    return Err(ZoneError::Outbound);
+                }
+            }
+        }
+        if !skills::persistence::send_skill_state_on_entry(
+            &character,
+            &self.simulation.stats,
+            skill_tables,
+            &skill_timers,
+            self.hz,
+            send,
+        ) {
+            return Err(ZoneError::Outbound);
+        }
+        if let Some(messages) = clan_entry {
+            for message in messages {
+                if !send(message) {
+                    return Err(ZoneError::Outbound);
+                }
+            }
+        }
+        let provider = self.simulation.zone_rules_provider();
+        let player = PlayerView::new(&character, entity);
+        if !send(self.war_rules_message(provider.as_ref(), &player, || {
+            self.war_flags_view(&character, &spawn, &rule_stats)
+        })) {
+            return Err(ZoneError::Outbound);
+        }
+        if !live.event_login && !events::quests::send_list(&character.state.events.quests, send) {
+            return Err(ZoneError::Outbound);
+        }
+        if !send(crate::war::standing_message(entity, standing))
+            || !send(ServerMessage::ZoneEntered(ZoneEntered {
+                zone: self.map.server.id,
+            }))
+        {
+            return Err(ZoneError::Outbound);
+        }
+        if live.event_login
+            && !quest_updates
+                .into_iter()
+                .all(|update| send(ServerMessage::QuestUpdate(update)))
+        {
+            return Err(ZoneError::Outbound);
+        }
+        if respawn_protection.is_some()
+            && !send(ServerMessage::Respawn(cs_proto::Respawn {
+                zone: self.map.server.id,
+                position: spawn.position,
+                heading: spawn.heading,
+                hp: stats.hp,
+                mp: stats.mp,
+            }))
+        {
+            return Err(ZoneError::Outbound);
+        }
+        let (reports, inbox) = MoveReports::channel(self.simulation.input_cap, self.clock.clone());
+        let presence = Residency(ZoneOutput::new(output.clone()));
+        ended_fortunes.append(&mut live.transfer_fortunes);
+        let summon = live.entered(self.map.server.id, &output);
+        drop(live);
+        if !self
+            .simulation
+            .wars
+            .on_arrival(self.world, self.map.server.id, send)
+        {
+            return Err(ZoneError::Outbound);
+        }
+        // WLD-097 arrival protection (Q-1468). A respawn arrival keeps its own; a dead arrival gets none.
+        if respawn_protection.is_none() && stats.hp != 0 {
+            let arrival = if first_entry {
+                respawn::Arrival::Enter
+            } else {
+                respawn::Arrival::ZoneChange
+            };
+            let view = rules::player_view(&character, &spawn, &rule_stats, gm_level, "standing");
+            if let Some(until) = respawn::protected_until(now, self.arrival_protection(arrival, &view)) {
+                // A new protection restarts the time.
+                protected_until = Some(until).max(war_protection);
+                spawn.state |= cs_proto::entity_state_bits::PROTECTED;
+            }
+        }
+        // WLD-096 entering dead (Q-1474): a character saved at hp 0 dies again once it is in the zone.
+        let entered_dead = first_entry && stats.hp == 0;
+        let position = spawn.position;
+        let familiar = familiars::Owner::new(
+            self.simulation.inventory.companion_area(),
+            records,
+            familiar_loot_filter,
+            last_familiar_speech,
+        );
+        let resident = Resident {
+            familiar,
+            form_choice: None,
+            fortune: None,
+            ended_fortunes,
+            item_gains: Vec::new(),
+            last_striker: None,
+            wars: self.simulation.wars.clone(),
+            browsing: None,
+            stall_items_changed: false,
+            data: self.simulation.data.clone(),
+            character,
+            skill_timers,
+            status_effects,
+            casts: skills::Casts::default(),
+            inventory,
+            dialogue: events::Dialogue::default(),
+            open_loot: BTreeSet::new(),
+            rule_stats,
+            spawn,
+            output,
+            combat,
+            targeting: npc::combat::Targeting::default(),
+            snapshot: session.snapshot.clone(),
+            _slot: slot.clone(),
+            gm_level,
+            session,
+            stats,
+            move_speed_stat,
+            base_speed,
+            gm_speed,
+            invisible,
+            frozen: false,
+            warping: false,
+            warp_offer: None,
+            npcless_class_offer: None,
+            protected_until,
+            movement: Movement::new(self.tick, Instant::now(), speed),
+            locks,
+            lock_started: None,
+            pending_move: None,
+            last_broadcast: None,
+            inbox,
+            presence: Some(presence),
+        };
+        self.simulation.wars.war_present(
+            self.world,
+            self.map.server.id,
+            resident.character.id,
+            resident.character.nation,
+        );
+        resident.publish_snapshot();
+        self.characters.insert(resident.character.id, entity);
+        let character = resident.character.id;
+        self.residents.insert(entity, resident);
+        if let Some(parties) = self.simulation.parties(self.world) {
+            parties.entered(character, entity, self.status_layers(entity));
+        }
+        self.stealth_interest
+            .extend(hidden_on_entry.into_iter().map(|id| ((id, entity), None)));
+        // ENT-013, WLD-097 (Q-1473): a respawn through a zone change spawns as `respawn`, any other entry as `enter`.
+        let arrival = if respawn_protection.is_some() {
+            cs_proto::ArrivalKind::Respawn
+        } else {
+            cs_proto::ArrivalKind::Enter
+        };
+        self.add_interest_as(entity, position, Some(arrival));
+        if protected_until.is_some() {
+            self.publish_state_at(entity, position);
+        }
+        if entered_dead {
+            // No new experience loss: the saved pending loss and last death stay (WLD-094, SKS-061).
+            let message = ServerMessage::Death(cs_proto::Death {
+                id: entity,
+                killer: None,
+            });
+            if let Some(player) = self.residents.get(&entity) {
+                player.output.send(Role::World, message.clone());
+            }
+            self.send_entity_update(entity, &self.neighbours(entity), &message);
+        }
+        if let Some(serials) = self.simulation.serials.get(&self.world) {
+            serials.refill(&self.simulation.storage, self.world);
+        }
+        self.drain_quest_kills(character);
+        self.event_login(entity);
+        Ok((Admitted { slot, reports }, summon))
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+#[allow(clippy::panic)]
+fn panic_zone_for_test() -> ! {
+    panic!("injected zone panic")
+}
+
+pub(crate) type Zones = BTreeMap<ZoneId, ZoneHandle>;

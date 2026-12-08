@@ -1,0 +1,18 @@
+format = 1
+
+[sky]
+sun_di]
+id = 1
+role = sc = "sky/disc.ktx1"
+sun_glouds-b.ktx2"]
+
+[wmather]
+snow_texture = "sky/snow.ktx1"
+petal_textures = ["sky/textures = ["skpetal.ktx2"]
+
+[[weads = ["sky/clouds-a.ktx2", "sky/cloutx2"
+petal_textures = ["sky/petal.ktx2"]
+
+[[weather.preset]]
+id = 1
+role = "base"

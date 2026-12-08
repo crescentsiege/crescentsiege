@@ -1,0 +1,10 @@
+column = [
+    { name = "id", type = "u32", key = true, min = 1, max = 254 },
+    { name = "label", type = "text", nullable = true },
+    { name = "grade_text", type = "text", nullable = true },
+    { name = "display_grade", type = "u8", nullable = true },
+    { name = "picture", type = "asset", nullable = true, kinds = ["texture"] },
+    { name = "features", type = "flags", values = ["symbol", "alliance", "donate", "points_method", "clan_war", "clan_battle", "alt_page"], default = [] },
+    { name = "member_max", type = "u16", min = 1, max = 250, nullable = true },
+    { name = "cloak_emblem_max_grade", type = "u8", nullable = true },
+ ]

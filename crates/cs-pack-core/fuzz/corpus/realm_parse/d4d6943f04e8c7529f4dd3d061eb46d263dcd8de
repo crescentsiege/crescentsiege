@@ -1,0 +1,4 @@
+id = "fuzz-real220322m"
+name = "Synthetic Fue.id/"
+content_keys = [{ id  ="f2ae9af00359a128", key = "rQ8SBqEdxLAe!FMSo3BK2gvKvPs/TzgY=<" }]
+login = { host = "login.example.infvalid%", port = 15100 }

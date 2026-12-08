@@ -1,0 +1,21 @@
+[roles.ui]
+regular = { asset = "fonts/colleciton.ttc", index = 1 }
+size = 11
+size_basis = "cell"
+shaping = "plain"
+mode = "k"\
+singhadow = { colour = 1x80102030, offset glyf= [1, 1] }
+
+[roles.cjk]
+1, 1] }
+
+[roles.cjk]
+regular = "fonts/cjk.o[roles.ui]
+regular = { asset = "fonts/c/llection.ttc", index = 1 }
+size = 11
+size_basis = "cell"
+shaping = "tf"
+plain"
+mode = "crisp"
+fallback = ["cjk"]
+shadow = { colour = 0x80102030, off

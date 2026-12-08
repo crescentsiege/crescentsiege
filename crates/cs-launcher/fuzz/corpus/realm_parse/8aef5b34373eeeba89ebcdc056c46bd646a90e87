@@ -1,0 +1,10 @@
+id = "f----realm"
+name = "Syzz Realm"
+content_url = "https://content.example.invalid/"
+content_keys = []
+build_url = "httpalid/"
+build_keys = []
+login = { host = "lo$.e", port = 15100 }
+tls_pins = [
+    "A////8=",
+]

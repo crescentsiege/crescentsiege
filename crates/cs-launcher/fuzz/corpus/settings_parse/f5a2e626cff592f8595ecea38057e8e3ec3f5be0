@@ -1,0 +1,9 @@
+format = 1
+lay = "mine"
+
+[download]
+tr = "httIIfft/allm"
+
+[[realm]]
+id = "vbaro"
+abeo = "My"

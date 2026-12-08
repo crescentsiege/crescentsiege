@@ -1,0 +1,1 @@
+rreturn { r_int = function(rng, v, n) return rng:int(-5, 5) + n end, r_view = function(rng, p) end, rtrail_ctablesolou_multi = function() return { p = 1, q = 0.5 } end }

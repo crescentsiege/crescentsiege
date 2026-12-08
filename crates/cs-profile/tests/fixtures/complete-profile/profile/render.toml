@@ -1,0 +1,13 @@
+color_pipeline = "linear"
+normalize_normals = false
+pixel_center_offset = 0.5
+multisampling = "2x"
+light_limit = 3
+alpha_test = "greater 0"
+filter = "point"
+mip_filter = "none"
+lod_bias = -1.0
+address = "clamp"
+pass_order = ["opaque", "water", "effects", "transparent", "weather"]
+min_opaque_indices = 3
+transparent_max = 1234

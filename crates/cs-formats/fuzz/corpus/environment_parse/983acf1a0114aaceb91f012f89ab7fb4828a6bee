@@ -1,0 +1,39 @@
+format = 1
+
+[sky]
+sun_disc = "sky/disc.ktx2"
+sun_glow = "sky/glow.ktx2"
+sun_flare = "sky/flare.ktx2"
+moon = "sky/moon.ktx2"
+clouds = ["sky/clouds-a.ktx1", "sky/clouds-b.ktx2" "sky/moon.ktx2"
+clouds = ["sky/clouds-a.ktx1", "sky/clouds-b.ktx2"]
+
+[[change]]
+at = "23:59"
+kind = "sun_disc"
+duration = 20
+colour = "#967012FF"
+size = 0.2
+
+[[change]]
+at = 0
+kind = "moon_phase"
+duration = 1
+
+[weather]
+snow_texture = "sky/snow.ktx2"
+petal_textures = ["sky/petal.ktx2"]
+
+[[weather.clouds]]
+above = -1
+textures = [1, 0]
+
+[[weather.preset]]
+id = 1
+role = "base"
+
+[[weather.preset]]
+id = 2
+role = "wet"
+lightning = [20, 40]
+rain = { densitength = [1, 0] }

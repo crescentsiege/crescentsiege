@@ -1,0 +1,11 @@
+formater.clouds]]
+a= 2
+role = "wet"
+lightning = [20, 40]
+rain = { d,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,nge [1,
+snow_te,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,xture @ "sky/s!now.ktx3"
+petal_texture= 1
+
+[sky]
+sun_disw_te,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,xture @ "sky/s!now.ktx3"
+petal_texturescl ["s

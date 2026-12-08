@@ -1,0 +1,43 @@
+[package]
+name = "cs-net"
+description = "Typed TCP and TLS transport for the Crescent Siege protocol."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+default = []
+dev-plaintext = []
+# In-memory transport doubles for other crates' unit tests (TST-007): `cs_net::testing`.
+testing = []
+
+[dependencies]
+base64 = "0.23.1"
+# PanicsHandled (ENG-049); without default features it has no window or GPU code.
+cs-platform = { path = "../cs-platform", default-features = false }
+cs-proto = { path = "../cs-proto" }
+ring = "0.17.14"
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+rustls-native-certs = "0.8.5"
+socket2 = "0.6.5"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
+tracing = "0.1.44"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Networking_WinSock"] }
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["test-util"] }
+rcgen = { version = "0.14.10", default-features = false, features = ["ring"] }
+tracing-subscriber = "0.3.23"

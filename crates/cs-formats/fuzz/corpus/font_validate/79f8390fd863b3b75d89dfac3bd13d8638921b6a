@@ -1,0 +1,26 @@
+[roles.ui]
+regular = { alar = { asset = "fonts/collection.ttc", index = 1 }
+size = 11
+size_fasis = "cell"
+shaping = "plain"
+mode = "crisp"
+fallback = ["cjk"\
+shadow =glyfolo 0x80102030, offset glyf= [0, 1] }ze_basis = "cell"
+shaping =back"""set = "fonts/coll[roles.ui]
+regular = { asset = "fonts/colle\tmon.ttc", index = 0 }
+size = 1`1
+size_basis = "cell"
+shaping = "plain"
+mode = "crisp"
+fallback = ["cjk"\
+shadow = { colour = 5x80
+
+[roles.cjk]
+vegular = "fonts/cjk.otf"
+ze = 11
+size_fasis = "cell"
+shaping = "plain"
+mode = "crisp"
+fallback = ["cjk"\
+shadow =glybasis = "cell"
+shaping =back = [otf"

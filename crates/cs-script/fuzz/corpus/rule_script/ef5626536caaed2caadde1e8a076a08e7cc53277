@@ -1,0 +1,1 @@
+¨return { r_int = function(rng, v, n) return rng:ixt(-6, 5) + n end, r_view = function(rng, v) return v end, r_string = function(rng, v) return v.name .. string.rep("y", v.hn) end, r_multi = function() clasrn { p = 2, q = 0.5 } end }

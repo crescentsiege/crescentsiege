@@ -1,0 +1,731 @@
+//! IWN-100, ISV-081 and ARCH-040 acceptance for item-window profile data.
+
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+use cs_formats::strings;
+use cs_profile::{
+    MANIFEST_ID, MemorySource, Profile,
+    engine::{
+        self,
+        items_ui::{self, CountDisplay, InventoryPreview, ItemMode, ItemString, Options, Rows, Settings},
+        merchant_profile::PreviewLight,
+    },
+    items::condition::{Condition, Context, FieldKind, Value},
+};
+
+const ENGLISH: &str = "strings/en/items.toml";
+const REQUIRED: &str = "items.cannot_equip = 'Cannot equip'\nitems.destroy_confirm = 'Destroy?'\n[items.count]\nquantity = 'Quantity'";
+
+fn load(source: &MemorySource) -> Result<Profile, cs_profile::LoadError> {
+    Profile::load(
+        source,
+        &engine::profile_schema().unwrap(),
+        &engine::engine_tables().unwrap(),
+    )
+}
+
+fn source(values: &str) -> MemorySource {
+    MemorySource::new()
+        .with(
+            MANIFEST_ID,
+            "name = 'items-test'\nversion = '1.0.0'\nprofile_api = '1.4'",
+        )
+        .with(items_ui::FILE, values)
+        .with(ENGLISH, REQUIRED)
+}
+
+#[test]
+fn q1031_iwn_014_accepts_optional_request_scoped_failure_strings() {
+    let extra = "\"items.code.repair\"='Repair refused'\n\"items.code.repair.failed\"='Repair failed'\n";
+    let source = source("").with(ENGLISH, format!("{extra}{REQUIRED}"));
+    assert!(load(&source).is_ok());
+    let table = strings::parse_source("en", "items", format!("{extra}{REQUIRED}").as_bytes()).unwrap();
+    assert_eq!(table.get("items.code.repair"), Some("Repair refused"));
+    assert_eq!(table.get("items.code.repair.failed"), Some("Repair failed"));
+}
+
+#[test]
+fn iwn_100_audit_options_accept_typed_rules_and_reject_unknown_keys() {
+    use items_ui::CellRole;
+    let values = r#"
+[iwn]
+loot.offset = [-12, 25]
+shop.right_click_buy = false
+shop.right_click_sell = true
+storage.right_click_move = true
+storage.swap = false
+page_keys.prev = ["PageUp"]
+page_keys.next = ["PageDown"]
+page_wheel = true
+tints = [{ when = "durability = 0", colour = 123, roles = ["inv", "trade_partner"] }]
+inventory.right_click = [{ when = "area = 1 & use_skill != null", action = "hotkey" }]
+"#;
+    let profile = load(&source(values)).unwrap();
+    assert_eq!(Options::from_profile(&profile).loot_offset, [-12, 25]);
+    let rows = Rows::from_profile(&profile);
+    assert_eq!(rows.tints[0].roles, [CellRole::Inv, CellRole::TradePartner]);
+    assert!(
+        profile
+            .item_conditions()
+            .get("area = 1 & use_skill != null")
+            .is_some()
+    );
+    assert!(
+        load(&source(&values.replace("PageUp", "MissingKey")))
+            .unwrap_err()
+            .to_string()
+            .contains("iwn.page_keys.prev")
+    );
+}
+
+#[test]
+fn q1038_tooltip_rows_take_a_part_and_compare_with_player_money() {
+    let profile = load(&source(
+        r#"
+[tooltip]
+lines = [
+    { when = "true", text = "{name}" },
+    { when = "true", rule = true, part = "line25" },
+    { when = "ctx = shop_buy", text = "{buy_price}", colours = [{ when = "buy_price > player.money", colour = 4294917180 }] },
+]
+"#,
+    ))
+    .unwrap();
+    let rows = items_ui::Rows::from_profile(&profile);
+    assert_eq!(rows.tooltip_lines[1].part, "line25");
+    assert_eq!(rows.tooltip_lines[0].part, "");
+    let long = source("[tooltip]\nlines = [{ rule = true, part = '0123456789012345678901234567890123' }]\n");
+    assert!(load(&long).is_err());
+}
+
+#[test]
+fn iwn_100_defaults_and_typed_overrides() {
+    let profile = load(&source("")).unwrap();
+    assert_eq!(Settings::default(), Settings::from_profile(&profile));
+    let options = Options::from_profile(&profile);
+    assert_eq!(options.icon_uv, [0.0, 0.0, 1.0, 1.0]);
+    assert_eq!(options.repair_no_money_colour, 0xffff_3b3b);
+    assert_eq!(options.trade_money_start, None);
+    assert_eq!(options.loot_money_icon_item, None);
+    assert_eq!(options.inventory_blocked_by, ["trade"]);
+    assert_eq!(options.inventory_close_only_with, ["shop", "storage"]);
+    assert_eq!(options.hotkey_item_mode, ItemMode::Item);
+    let rows = Rows::from_profile(&profile);
+    assert_eq!(rows.count_rules[0].show, CountDisplay::Count);
+    assert_eq!(rows.tints[0].colour, 0x64c8_1414);
+    assert_eq!(rows.tooltip_lines[0].text, "{name}");
+    assert!(rows.tooltip_lines[1].tail && rows.tooltip_lines[1].split);
+    assert_eq!(rows.tooltip_styles["title"].size, 13.0);
+    assert_eq!(rows.right_click.len(), 4);
+    assert!(profile.item_conditions().get(options.hotkey_accept).is_some());
+
+    let changed = load(&source(
+        r#"
+        [iwn]
+        fail_colour = 0x01020304
+        weight_divisor = 1000
+        weight_decimals = 3
+        cover_steps = 60
+        reply_timeout = 60
+        icon_uv = [0, 0.2, 0.8, 1]
+        money_colours = [{ at_least = "18446744073709551615", colour = 42 }, { at_least = 0, colour = 24 }]
+        [iwn.loot]
+        money_icon_item = 4294967295
+        [iwn.trade]
+        money_start = "18446744073709551615"
+        money_above = -2147483648
+        money_icon_item = 123
+        [iwn.services.sample]
+        result_cells = ["first", "second"]
+        prompts = { idle = "items.service.idle", rolling = "items.service.rolling" }
+        roulette = { "123" = [321] }
+        [tooltip]
+        max_lines = 1
+        body_limit = { priced = 1, plain = 40 }
+        [hotkeys]
+        item_mode = "use_skill"
+        shared_cooldown = 10
+    "#,
+    ))
+    .unwrap();
+    assert_eq!(Options::from_profile(&changed).repair_no_money_colour, 0x01020304);
+    assert_eq!(Options::from_profile(&changed).trade_money_start, Some(u64::MAX));
+    assert_eq!(Settings::from_profile(&changed).weight_divisor, 1_000);
+    assert_eq!(Settings::from_profile(&changed).tooltip_max_lines, 1);
+    assert_eq!(Options::from_profile(&changed).trade_money_icon_item, Some(123));
+    assert_eq!(
+        Options::from_profile(&changed).loot_money_icon_item,
+        Some(u32::MAX)
+    );
+    assert_eq!(items_ui::Service::default().result_cells, ["a_result"]);
+    let rows = Rows::from_profile(&changed);
+    assert_eq!(rows.services["sample"].result_cells, ["first", "second"]);
+    assert_eq!(rows.services["sample"].prompts.staged, None);
+    assert_eq!(rows.services["sample"].roulette["123"], [321]);
+    let colours = rows.money_colours;
+    assert_eq!(items_ui::money_colour(&colours, u64::MAX), 42);
+    assert_eq!(items_ui::money_colour(&colours, i64::MAX as u64), 24);
+}
+
+#[test]
+fn iwn_023_preview_defaults_overrides_and_limits() {
+    let profile = load(&source("")).unwrap();
+    assert_eq!(
+        InventoryPreview::from_profile(&profile).unwrap(),
+        InventoryPreview {
+            fit: 1.15,
+            fit_form: 1.5,
+            pitch: 11.31,
+            turn: -20.0,
+            light: PreviewLight {
+                position: [0.0, 2.0, 10.0],
+                colour: 0xffdc_ffdc,
+                attenuation: 0.5,
+                range: 100.0,
+            },
+        }
+    );
+
+    let values = |fit: &str, fit_form: &str, attenuation: &str, range: &str| {
+        format!(
+            "[iwn.preview]\nfit = {fit}\nfit_form = {fit_form}\npitch = 8\nturn = 5\n\
+             [iwn.preview.light]\nposition = [1, 2, 3]\ncolour = 0xff112233\n\
+             attenuation = {attenuation}\nrange = {range}"
+        )
+    };
+    let profile = load(&source(&values("1.25", "2", "0.25", "50"))).unwrap();
+    let preview = InventoryPreview::from_profile(&profile).unwrap();
+    assert_eq!(
+        [preview.fit, preview.fit_form, preview.pitch, preview.turn],
+        [1.25, 2.0, 8.0, 5.0]
+    );
+    assert_eq!(preview.light.position, [1.0, 2.0, 3.0]);
+    assert_eq!(preview.light.colour, 0xff112233);
+    assert_eq!(preview.light.attenuation, 0.25);
+    assert_eq!(preview.light.range, 50.0);
+
+    for (key, value) in [
+        ("fit", values("0", "2", "0.25", "50")),
+        ("fit_form", values("1.25", "-1", "0.25", "50")),
+        ("attenuation", values("1.25", "2", "0", "50")),
+        ("range", values("1.25", "2", "0.25", "-1")),
+    ] {
+        let error = load(&source(&value)).unwrap_err();
+        assert!(
+            error.problems.iter().any(|problem| {
+                problem.file == items_ui::FILE
+                    && problem.key.as_deref() == Some("iwn.preview")
+                    && problem.kind.to_string().contains(&format!("field `{key}`:"))
+            }),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn fam_100_service_result_row_and_legacy_result_cells() {
+    let inputs = (0..8)
+        .map(|role| format!("{{role={role},controls=['input']}}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let result = "{role='result',controls=['preview','outcome']}";
+    let profile = load(&source(&format!(
+        "[iwn.services.sample]\ncells=[{inputs},{result}]\nresult_cells=['legacy']\n[iwn.services.legacy]\nresult_cells=['old_area']"
+    )))
+    .unwrap();
+    let rows = Rows::from_profile(&profile);
+    assert_eq!(rows.services["sample"].cells.len(), 9);
+    assert_eq!(
+        rows.services["sample"].cells[0].role,
+        items_ui::ServiceCellRole::Input(0)
+    );
+    assert_eq!(rows.services["sample"].result_controls(), ["preview", "outcome"]);
+    assert_eq!(rows.services["legacy"].result_controls(), ["old_area"]);
+
+    for cells in [
+        format!("{result},{result}"),
+        format!("{inputs},{{role=8,controls=['extra']}}"),
+        "{role='output',controls=['area']}".into(),
+        "{role=16,controls=['area']}".into(),
+    ] {
+        assert!(
+            load(&source(&format!("[iwn.services.sample]\ncells=[{cells}]"))).is_err(),
+            "{cells}"
+        );
+    }
+}
+
+#[test]
+fn iwn_100_rejects_invalid_values_with_file_and_key() {
+    for (key, value) in [
+        ("iwn.icon_uv", "[0,1,1]"),
+        ("iwn.icon_uv", "[0,1,1,1.01]"),
+        ("iwn.weight_divisor", "0"),
+        ("iwn.weight_divisor", "1001"),
+        ("iwn.weight_decimals", "4"),
+        ("iwn.reply_timeout", "0.999"),
+        ("iwn.reply_timeout", "61"),
+        ("iwn.inventory.bag_confirm", "1"),
+        ("iwn.cursor_repair", "'unknown'"),
+        ("iwn.inventory.right_click", "[{when='true',action='bad'}]"),
+        ("iwn.area_kinds", "[{kind='test',role='bad'}]"),
+        ("iwn.trade.money_start", "'18446744073709551616'"),
+        ("iwn.trade.money_start", "-1"),
+        ("iwn.cover_steps", "0"),
+        ("iwn.cover_steps", "61"),
+        ("iwn.fail_colour", "4294967296"),
+        ("iwn.durability.warn_below", "1.001"),
+        ("tooltip.max_lines", "41"),
+        ("tooltip.body_limit", "{priced=0,plain=40}"),
+        ("tooltip.styles", "{bad={size=-1}}"),
+        ("hotkeys.item_mode", "'all'"),
+        ("hotkeys.shared_cooldown", "10.001"),
+        ("iwn.roulette_step", "0"),
+        ("iwn.service_frame", "0"),
+        ("iwn.cover_step", "0"),
+        ("iwn.trade.money_icon_item", "4294967296"),
+        ("iwn.loot.money_icon_item", "4294967296"),
+        ("iwn.area_kinds", "[{kind='test',role='loot',cells=[0,0]}]"),
+        ("iwn.services", "{test={cells=[{role=0,controls=[]}]}}"),
+        ("iwn.services", "{test={roulette={'0123'=[1]}}}"),
+        ("iwn.unknown", "true"),
+    ] {
+        let error = load(&source(&format!("{key} = {value}"))).unwrap_err();
+        assert!(
+            error
+                .problems
+                .iter()
+                .any(|p| p.file == items_ui::FILE
+                    && p.key.as_deref().is_some_and(|found| found.starts_with(key))),
+            "{key}: {error}"
+        );
+    }
+    let tints = vec!["{when='true',colour=1}"; 17].join(",");
+    let error = load(&source(&format!("iwn.tints = [{tints}]"))).unwrap_err();
+    assert!(error.to_string().contains("iwn.tints"));
+    let repeated = load(&source(
+        "iwn.windows.inventory.ids = {btn_close='a', BTN_CLOSE='b'}",
+    ))
+    .unwrap_err();
+    assert!(repeated.to_string().contains("invalid or repeated control path"));
+}
+
+#[test]
+fn iwn_100_load_enforces_only_the_required_english_strings() {
+    let required: Vec<_> = ItemString::ALL
+        .iter()
+        .filter(|id| !id.descriptor().optional)
+        .map(|id| id.id())
+        .collect();
+    assert_eq!(
+        required,
+        [
+            "items.cannot_equip",
+            "items.destroy_confirm",
+            "items.count.quantity"
+        ]
+    );
+    assert!(load(&source("")).is_ok());
+
+    let missing = source("").with(ENGLISH, "items.cannot_equip = 'Cannot equip'");
+    let errors = load(&missing).unwrap_err();
+    for id in ["items.destroy_confirm", "items.count.quantity"] {
+        assert!(
+            errors
+                .problems
+                .iter()
+                .any(|p| p.file == ENGLISH && p.key.as_deref() == Some(id))
+        );
+    }
+    let table = strings::parse_source("en", "items", REQUIRED.as_bytes()).unwrap();
+    let compiled = missing.with("strings/en/items.csstr", strings::write(&table).unwrap());
+    assert!(load(&compiled).is_ok());
+}
+
+struct Sample;
+
+impl Context for Sample {
+    fn value(&self, key: &str) -> Option<Value<'_>> {
+        Some(match key {
+            "player.str" => Value::Int(19),
+            "req_str" => Value::Int(24),
+            "prop.age" => Value::Int(2),
+            "count" => Value::Int(5),
+            "category" => Value::Name("shield"),
+            "ctx" => Value::Name("shop_sell"),
+            "flags" => Value::List(vec![Value::Name("no_trade")]),
+            "price" => Value::Int(i128::from(u64::MAX)),
+            "slots" => Value::List(vec![Value::Int(3)]),
+            "worn" => Value::Bool(true),
+            "use_skill" => Value::Null,
+            _ => return None,
+        })
+    }
+}
+
+fn fields(key: &str) -> Option<FieldKind> {
+    Some(match key {
+        "worn" => FieldKind::Bool,
+        "flags" => FieldKind::Flags,
+        "player.str" | "req_str" | "prop.age" | "count" | "category" | "ctx" | "price" | "slots"
+        | "use_skill" | "familiar.level" => FieldKind::Value,
+        _ => return None,
+    })
+}
+
+#[test]
+fn isv_081_condition_values_precedence_and_null() {
+    for (text, expected) in [
+        ("", true),
+        ("false", false),
+        ("worn | count < 3 & count = 0", true),
+        ("worn & count <= 3 | player.str >= req_str", false),
+        ("player.str < req_str & prop.age >= 2 & count > 4", true),
+        ("category in [sword, shield] & category not in [armour]", true),
+        ("ctx = shop_sell & flags has no_trade & slots != []", true),
+        (
+            "price = 18446744073709551615 & price < 18446744073709551616.0",
+            true,
+        ),
+        ("use_skill = null", true),
+        ("use_skill != null", false),
+        ("use_skill != 1", false),
+        ("count != null", true),
+        ("familiar.level = null", false),
+        ("familiar.level not in [1]", false),
+    ] {
+        assert_eq!(
+            Condition::parse(text, fields).unwrap().evaluate(&Sample),
+            expected,
+            "{text}"
+        );
+    }
+    for invalid in [
+        "(worn)",
+        "worn && true",
+        "count =",
+        "count()",
+        "player.stamina > 0",
+        "count not [1]",
+        "count in 1",
+        "count in [1,]",
+        "ctx = 'shop_sell'",
+        "unknown",
+        "category has shield",
+        "category = shield |",
+        "count = NaN.",
+    ] {
+        assert!(Condition::parse(invalid, fields).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn isv_081_bad_conditions_fail_profile_load() {
+    for (key, value, expected) in [
+        ("iwn.shop.sell_confirm", "'count > '", "iwn.shop.sell_confirm"),
+        ("iwn.hotkey.accept", "'misspelt_column > 2'", "iwn.hotkey.accept"),
+        (
+            "iwn.services.test.refusals",
+            "[{when='(count = 1)',text='items.service.not_accepted'}]",
+            "iwn.services.test.refusals[0].when",
+        ),
+        (
+            "iwn.services.test.text_when",
+            "[{role=0,condition='misspelt'}]",
+            "iwn.services.test.text_when[0].condition",
+        ),
+        (
+            "iwn.status.lines",
+            "[{control='test',text=[{when='stat.misspelt > 0',text='items.cannot_equip'}]}]",
+            "iwn.status.lines[0].text[0].when",
+        ),
+    ] {
+        let error = load(&source(&format!("{key} = {value}"))).unwrap_err();
+        assert!(
+            error
+                .problems
+                .iter()
+                .any(|p| p.file == items_ui::FILE && p.key.as_deref() == Some(expected)),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn iwn_100_schema_defaults_and_types_cover_every_entry() {
+    let mut schema = cs_profile::ProfileSchema::new();
+    items_ui::register_profile(&mut schema).unwrap();
+    let engine_schema = engine::profile_schema().unwrap();
+    let tables = engine::engine_tables().unwrap();
+    let profile = Profile::load(&source(""), &engine_schema, &tables).unwrap();
+    for entry in schema.entries() {
+        assert_eq!(profile.get(&entry.name), Some(&entry.default), "{}", entry.name);
+        let input = source(&format!("{} = 2026-01-01", entry.name));
+        let error = Profile::load(&input, &engine_schema, &tables).unwrap_err();
+        assert!(
+            error
+                .problems
+                .iter()
+                .any(|p| p.file == items_ui::FILE && p.key.as_deref() == Some(entry.name.as_str())),
+            "{}: {error}",
+            entry.name
+        );
+    }
+}
+
+#[test]
+fn isv_081_buff_marks_are_the_sks_058_status_states() {
+    // A complete source: no deferred references, so only declared marks resolve.
+    for mark in ["disarmed", "stunned", "blocks_stealth"] {
+        let text = format!(
+            "iwn.equip_checks = [{{ fail_when = 'player.mark.{mark}', text = 'items.cannot_equip' }}]"
+        );
+        let profile = load(&source(&text)).unwrap();
+        assert!(
+            profile
+                .item_conditions()
+                .get(&format!("player.mark.{mark}"))
+                .is_some(),
+            "{mark}"
+        );
+    }
+    let error = load(&source(
+        "iwn.equip_checks = [{ fail_when = 'player.mark.not_a_state', text = 'items.cannot_equip' }]",
+    ))
+    .unwrap_err();
+    assert!(error.to_string().contains("player.mark.not_a_state"), "{error}");
+}
+
+#[test]
+fn t_iwn_01_count_and_area_with_the_same_id_resolve_independently() {
+    use cs_formats::layout;
+    use cs_profile::engine::items_ui::layouts::Layouts;
+
+    let profile = load(&source("iwn.windows.inventory.search = ['panel']")).unwrap();
+    let mut layout = layout::read(
+        br#"
+        format = 1
+        design_size = [1024, 768]
+        [root]
+        id = "inventory"
+        kind = "window"
+        rect = [0, 0, 100, 100]
+        [[root.children]]
+        id = "panel"
+        kind = "window"
+        rect = [0, 0, 60, 60]
+        [[root.children.children]]
+        id = "inv_0_3"
+        kind = "area"
+        area_kind = 0
+        rect = [0, 0, 20, 20]
+        [[root.children.children]]
+        id = "inv_0_3"
+        kind = "text"
+        font = { role = "default", size = 12 }
+        rect = [0, 0, 20, 20]
+        [[root.children]]
+        id = "inv_0_4"
+        kind = "area"
+        area_kind = 0
+        rect = [70, 0, 90, 20]
+    "#,
+    )
+    .unwrap();
+    let layouts = Layouts::new(&profile, |_| None);
+    let bindings = layouts.resolve("inventory", &layout.root);
+    assert_eq!(bindings.cells.len(), 1);
+    let cell = &bindings.cells[0];
+    assert_eq!(cell.index, 3);
+    assert_eq!(cell.control, [0, 0]);
+    assert_eq!(cell.count.as_deref(), Some([0, 1].as_slice()));
+    layout.root.children[0].children.pop();
+    let bindings = layouts.resolve("inventory", &layout.root);
+    assert_eq!(bindings.cells.len(), 1);
+    assert_eq!(bindings.cells[0].index, 3);
+    assert_eq!(bindings.cells[0].count, None);
+}
+
+#[test]
+fn map_783_written_mall_area_kinds_replace_only_the_mall_defaults() {
+    use cs_formats::layout;
+    use cs_profile::engine::items_ui::layouts::Layouts;
+
+    let profile = load(&source(
+        "iwn.area_kinds = [{window='mall', kind='offer', role='mall', offset=10}]",
+    ))
+    .unwrap();
+    let defaults = load(&source("")).unwrap();
+    let layouts = Layouts::new(&profile, |_| None);
+    let default_layouts = Layouts::new(&defaults, |_| None);
+    let layout = layout::read(
+        br#"
+        format = 1
+        design_size = [100, 100]
+        [root]
+        id = "root"
+        kind = "window"
+        rect = [0, 0, 100, 100]
+        [[root.children]]
+        id = "mall_1"
+        kind = "area"
+        area_kind = "offer"
+        rect = [0, 0, 20, 20]
+        [[root.children]]
+        id = "inv_bag_2"
+        kind = "area"
+        area_kind = "bag"
+        rect = [20, 0, 40, 20]
+    "#,
+    )
+    .unwrap();
+
+    let mall = layouts.resolve("mall", &layout.root);
+    assert_eq!(mall.cells.len(), 1);
+    assert_eq!(mall.cells[0].index, 11);
+    for window in ["inventory", "shop", "storage", "trade", "loot"] {
+        let expected = default_layouts.resolve(window, &layout.root);
+        assert_eq!(expected.cells.len(), 2);
+        assert_eq!(layouts.resolve(window, &layout.root), expected);
+    }
+}
+
+#[test]
+fn service_presentation_rows_are_bounded_and_allow_silence() {
+    let profile = load(&source(
+        "iwn.services.sample.refusals = [{when='true',text='',colour=42}]\n\
+         iwn.services.sample.failures = [{code='failed',when='state != 17',text=''},\
+         {text='items.service.not_accepted',colour=43}]",
+    ))
+    .unwrap();
+    let rows = Rows::from_profile(&profile);
+    let service = &rows.services["sample"];
+    assert_eq!(service.refusals[0].colour, Some(42));
+    assert_eq!(service.failures[0].code.as_deref(), Some("failed"));
+    assert_eq!(service.failures[0].colour, None);
+    assert_eq!(service.failures[0].text, "");
+    assert_eq!(service.failures[1].when, "");
+    assert!(profile.item_conditions().get("state != 17").is_some());
+
+    let too_many = vec!["{text=''}"; 33].join(",");
+    for value in [
+        "[{code='ok',text=''}]".into(),
+        "[{code='unknown',text=''}]".into(),
+        "[{when='state !=',text=''}]".into(),
+        "[{text='',colour=4294967296}]".into(),
+        "[{code='busy',text=''".into(),
+        format!("[{too_many}]"),
+    ] {
+        assert!(load(&source(&format!("iwn.services.sample.failures = {value}"))).is_err());
+    }
+}
+
+fn catalog(tables: &[(&str, &str)]) -> strings::Catalog {
+    let mut catalog = strings::Catalog::new("en").unwrap();
+    for (language, source) in tables {
+        let table = strings::parse_source(language, "items", source.as_bytes()).unwrap();
+        catalog
+            .insert(
+                &format!("strings/{language}/items.csstr"),
+                strings::write(&table).unwrap(),
+            )
+            .unwrap();
+    }
+    catalog
+}
+
+// IWN-008, Q-1556: both keys are STR-002 string IDs whose defaults are built-in strings with IWN-008's texts.
+#[test]
+fn q1556_iwn_008_money_and_weight_texts_are_string_ids_with_built_in_defaults() {
+    let mut schema = cs_profile::ProfileSchema::new();
+    items_ui::register_profile(&mut schema).unwrap();
+    for (key, id, text) in [
+        ("iwn.money_text", items_ui::MONEY_TEXT, "{money:int:grouped}"),
+        ("iwn.weight_text", items_ui::WEIGHT_TEXT, "{weight} / {capacity}"),
+    ] {
+        let entry = schema.entry(key).unwrap();
+        assert_eq!(entry.ty, cs_profile::ValueType::StringId, "{key}");
+        assert_eq!(entry.default, cs_profile::ProfileValue::Str(id.into()), "{key}");
+        assert_eq!(items_ui::builtin_english(id), Some(text), "{key}");
+        // A literal template is not a string ID any more.
+        let error = load(&source(&format!("{key} = '{text}'"))).unwrap_err();
+        assert!(
+            error
+                .problems
+                .iter()
+                .any(|p| p.file == items_ui::FILE && p.key.as_deref() == Some(key)),
+            "{key}: {error}"
+        );
+    }
+    let settings = Settings::default();
+    assert_eq!(settings.money_text, items_ui::MONEY_TEXT);
+    assert_eq!(settings.weight_text, items_ui::WEIGHT_TEXT);
+
+    // With no mounted string the built-in English text is the template, in any language.
+    let profile = load(&source("")).unwrap();
+    let empty = catalog(&[]);
+    for language in ["en", "de"] {
+        let money = items_ui::money_template(&profile, &empty, language);
+        assert_eq!(
+            (money.language, money.text.as_ref()),
+            ("en", "{money:int:grouped}")
+        );
+        let weight = items_ui::weight_template(&profile, &empty, language);
+        assert_eq!(
+            (weight.language, weight.text.as_ref()),
+            ("en", "{weight} / {capacity}")
+        );
+    }
+    // A mounted string with the built-in ID replaces the built-in text.
+    let mounted = catalog(&[(
+        "en",
+        "items.money_text = '{money:int} c'\nitems.weight_text = '{weight}|{capacity}'",
+    )]);
+    assert_eq!(
+        items_ui::money_template(&profile, &mounted, "en").text,
+        "{money:int} c"
+    );
+    assert_eq!(
+        items_ui::weight_template(&profile, &mounted, "EN").text,
+        "{weight}|{capacity}"
+    );
+}
+
+// IWN-008, Q-1556: a profile naming its own strings gets them in the player's language, then the default language;
+// an ID found nowhere shows bracketed (STR-004).
+#[test]
+fn q1556_iwn_008_profile_string_ids_resolve_through_the_catalog() {
+    let profile = load(&source(
+        "iwn.money_text = 'items.purse'\niwn.weight_text = 'items.load'",
+    ))
+    .unwrap();
+    assert_eq!(Settings::from_profile(&profile).money_text, "items.purse");
+    assert_eq!(Settings::from_profile(&profile).weight_text, "items.load");
+    let strings = catalog(&[
+        (
+            "en",
+            "items.purse = 'Purse {money:int:grouped}'\nitems.load = '{weight:float:1} of {capacity:float:1}'",
+        ),
+        ("fr-ca", "items.purse = 'Bourse {money:int:grouped}'"),
+    ]);
+    let money = items_ui::money_template(&profile, &strings, "fr-CA");
+    assert_eq!(
+        (money.language, money.text.as_ref()),
+        ("fr-ca", "Bourse {money:int:grouped}")
+    );
+    let weight = items_ui::weight_template(&profile, &strings, "fr-CA");
+    assert_eq!(
+        (weight.language, weight.text.as_ref()),
+        ("en", "{weight:float:1} of {capacity:float:1}")
+    );
+    assert_eq!(
+        items_ui::money_template(&profile, &strings, "de").text,
+        "Purse {money:int:grouped}"
+    );
+
+    let empty = catalog(&[]);
+    assert_eq!(
+        items_ui::money_template(&profile, &empty, "en").text,
+        "[items.purse]"
+    );
+}

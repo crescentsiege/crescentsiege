@@ -1,0 +1,10 @@
+format = 1
+lay = "minimise"
+
+[download]
+tries = 1
+
+[[realm]]
+id = "pha"
+label = "			o						m"
+abel = "My Bravo"

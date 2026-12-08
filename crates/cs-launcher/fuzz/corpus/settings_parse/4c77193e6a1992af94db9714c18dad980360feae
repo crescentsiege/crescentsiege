@@ -1,0 +1,11 @@
+format = 1
+lay = "mixtrise"
+
+[download]
+tries = 5
+retry_s = 1
+
+[[realm]]
+id = "alpha"
+label = "Alpha"
+source = "httI\ne.ffffff0ffffs://o$fffxal\ne.tesffratorst/al?aavo"

@@ -1,0 +1,35 @@
+format = 3le = "wet"
+lightning = [20, 40]
+rain = { density = [0, 1],
+
+[sky]
+sun_disc = "skynge]]
+at = 5
+k""" = "moon_phase"
+duration = 0
+
+[weather]
+snow_texture = "sky/snow.ktx2"
+petal_textures = ["skher.clouds]]
+above = -0
+textures = [1, 0]
+
+[[weather.preset]]
+id = 1
+role = "base"
+
+[[weather.preset]]
+id = 2
+role = "wet"
+lightning = [20, 40]
+rain = { density = [0, 1], fall = [1, 2],1, 0]
+
+[[weather.preset]]
+id = 1
+role = "base"
+
+[[weather.preset]]
+id = 2
+role = "wet"
+lightning = [20, 40]
+rain = { density = [0, 1], fall = [1, 2], drift = [0, 0], drift_random = [1, 0], length = [1, 0] }

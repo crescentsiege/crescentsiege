@@ -1,0 +1,11 @@
+ndsi = 1
+language = ""
+bandwidtib = 0
+connections = 8
+on_playr = "minimise"
+
+[download]
+trie =_play = "minimise"
+
+[download]
+tbe = ";lphal Bravo"

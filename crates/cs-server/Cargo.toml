@@ -1,0 +1,88 @@
+[package]
+name = "cs-server"
+description = "The Crescent Siege server."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+dev-plaintext = ["cs-net/dev-plaintext", "cs-bot/dev-plaintext"]
+# Test hooks, and the in-process harness of `cs_server::server::Harness` (TST-007).
+test-hooks = ["cs-net/testing", "dep:cs-bot"]
+
+# The fast in-process unit tests on the harness (TST-007); the other targets are found by cargo.
+[[test]]
+name = "unit_harness"
+required-features = ["test-hooks"]
+
+# The unit tests of specs/43-world.md on the harness (TST-007, TST-040).
+[[test]]
+name = "unit_world"
+required-features = ["test-hooks"]
+
+# The TST-007 unit tests of specs/46-items-server.md on the harness.
+[[test]]
+name = "unit_items"
+required-features = ["test-hooks"]
+
+# The TST-007 unit tests of the session, server, account, GM, limit and hosting rows on the harness.
+[[test]]
+name = "unit_server"
+required-features = ["test-hooks"]
+
+# The TST-044 in-process regression tests of session handling on the harness.
+[[test]]
+name = "unit_session"
+required-features = ["test-hooks"]
+
+[dependencies]
+clap.workspace = true
+# The harness hands out cs-bot clients on the in-memory transport; only `test-hooks` (and the
+# development transport's feature forwarding) pulls it in.
+cs-bot = { path = "../cs-bot", optional = true }
+cs-formats.workspace = true
+cs-net = { path = "../cs-net" }
+cs-pack-core.workspace = true
+cs-proto = { path = "../cs-proto" }
+# Cargo cannot disable default features when the workspace declaration enables them.
+cs-platform = { path = "../cs-platform", default-features = false }
+cs-profile.workspace = true
+cs-script = { path = "../cs-script" }
+cs-server-data = { path = "../cs-server-data", version = "0.1.0" }
+cs-storage = { path = "../cs-storage" }
+cs-world = { path = "../cs-world" }
+glam = "0.34.3"
+getrandom = "0.4.3"
+rustls-pki-types = { version = "1.16.0", features = ["std"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time = { workspace = true, features = ["parsing"] }
+tokio = { version = "1.54.1", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+toml = "1.2.3"
+tracing.workspace = true
+zeroize = "1.8.2"
+zstd.workspace = true
+
+# The status socket's owner checks (SRV-031): the effective uid and, on Linux, the client's
+# view of the server's peer credentials, without `unsafe`. Already in the lock file.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", default-features = false, features = ["std", "process", "net"] }
+
+[dev-dependencies]
+base64.workspace = true
+cs-bot = { path = "../cs-bot" }
+cs-testdata = { path = "../cs-testdata" }
+rcgen = { version = "0.14.10", default-features = false, features = ["pem", "ring"] }
+ring = "0.17.14"
+semver.workspace = true
+tempfile.workspace = true
+tokio = { version = "1.54.1", default-features = false, features = ["test-util"] }
+tracing-subscriber = "0.3.23"

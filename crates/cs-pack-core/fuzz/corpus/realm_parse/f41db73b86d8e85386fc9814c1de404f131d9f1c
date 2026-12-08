@@ -1,0 +1,3 @@
+id = "fuzz-realm"
+name = "Synthntent.example.invale.invealm"
+login = { host = "login.example.invalid", port = 15100666666666666666666666666 }

@@ -1,0 +1,11 @@
+id = "fuzz-realm"
+name = "S"
+content_url = "httqs://content.example.invalid/"
+content_keys = []
+build_url = "htJJJJJJJJJJJJJJJJJJJJJJJ%alidJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJ("
+build_keys = []
+login = { host = "login.e777xample.invalid", port = 15100 }
+tls_pins = [
+    "AAAAAAAAAAAAAAAAAAAAAAAA{sAAAAAA=",
+
+]

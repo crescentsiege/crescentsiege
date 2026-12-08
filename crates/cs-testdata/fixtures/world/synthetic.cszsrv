@@ -1,0 +1,28 @@
+format = 1
+start = { position = [7.0, 0.25, 7.0], heading = 0.0 }
+
+[[bind]]
+id = 1
+nation = 1
+position = [8.0, 0.3125, 7.0]
+heading = 0.0
+radius = 0.5
+
+[[bind]]
+id = 2
+nation = 2
+position = [9.0, 0.375, 7.0]
+heading = 0.0
+radius = 0.5
+
+[[warp]]
+id = 1
+trigger = { rects = [[10.0, 9.0, 12.0, 11.0]] }
+to_zone = 2
+to_position = [16.0, 0.875, 16.0]
+
+[[warp]]
+id = 2
+trigger = { circle = [18.0, 10.0, 1.0] }
+to_zone = 2
+to_position = [16.0, 0.875, 16.0]

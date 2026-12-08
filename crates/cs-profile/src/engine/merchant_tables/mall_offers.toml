@@ -1,0 +1,15 @@
+# MCS-051.
+column = [
+    { name = "id", type = "u32", key = true },
+    { name = "item", type = "u32" },
+    { name = "count", type = "u32", min = 1, default = 1 },
+    { name = "price", type = "u64", min = 1 },
+    { name = "page", type = "u8", max = 31 },
+    { name = "place", type = "u8" },
+    { name = "state", type = "u8", default = 0 },
+    { name = "lifetime", type = "u32", default = 0 },
+    { name = "limit", type = "u32", default = 0 },
+    { name = "from", type = "u64", nullable = true },
+    { name = "until", type = "u64", nullable = true },
+    { name = "shown", type = "bool", default = true },
+]

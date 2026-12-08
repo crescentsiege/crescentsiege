@@ -1,0 +1,56 @@
+
+[hlp.help]
+line_gap = 3
+colour = 4294967295
+page_step = 2
+
+[hlp.cmd]
+row_gap = 2
+selection_colour = 4278255360
+focus_colour = 4294967040
+
+[hlp.world_map]
+arrow_colour = 4278255360
+arrow_divisor = 60
+npc_colour = 4294967295
+gm_level = 1
+gm_move = "goto {zone} {x} {z}"
+note_bytes = 40
+max_notes = 256
+editor_gap = 16
+open = []
+links = []
+npc_mark = ""
+find_colours = {npc = 4294967295, monster = 4294967295, chosen = 4294967040}
+find_arrow = ""
+note_kinds = []
+
+[hlp.minimap]
+note_tip_offset = [32, 32]
+
+[hlp.town]
+refuse_zones = []
+hp_exempt_zones = []
+min_hp_percent = 0
+colour = 4294967295
+only_levels = []
+
+[hlp.money_bonus]
+colour = 4294967295
+effects = []
+
+[hud.cmd]
+categories = [{ text = "test.command.actions" }, { text = "test.command.emotes", tooltip = "test.command.emotes_tip" }]
+
+[hud.notice]
+line_gap = 5
+
+[hlp.subbar]
+collapse = ""
+buttons = []
+
+[hlp.events]
+zones = []
+items = []
+experience_bonus = []
+money_bonus = []

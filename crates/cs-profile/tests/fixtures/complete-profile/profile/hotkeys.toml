@@ -1,0 +1,6 @@
+pages = 3
+slots = 4
+layouts = 1
+drag_keep_offset = true
+shared_slots = true
+blocking_windows = []

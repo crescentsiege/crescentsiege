@@ -1,0 +1,5 @@
+lerid.exampnameld.example.inle.invali = []
+login = { hXst = "logialid", port = 15099 }
+tls_pins = [   
+ "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA//////////9=",
+]

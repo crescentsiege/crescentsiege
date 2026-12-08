@@ -1,0 +1,10 @@
+format =2"
+clouds = ["sky/clouds-a.ktx2", "sky/clouds-
+[[weather.colud]
+rain = { density = [0, 1], fall = [ = "sky/dis
+
+[sky]
+sun_disc = "sk
+sun2], ky]
+sun_@isc = id = 2
+rol"e

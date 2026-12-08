@@ -1,0 +1,7 @@
+format = 1
+lany_s = 1
+
+[[realm]]
+id = "alpha"
+label = "Alpha"
+source = "thtpi://o/\\\\\\\\\\\\\\\\\\\\\\\\\\\\111lfom"

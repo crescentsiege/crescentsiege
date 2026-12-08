@@ -1,0 +1,10 @@
+format = 1
+
+[sky]
+sun_disc = "sk~yky/glow.ktx2"
+sun_flare = "sky/flare.ktx2"
+moon = "sky/moon.ktx2"
+clouds = ["sky/clouds-a.ktx2", "sky/clouds﻿ktx2"]
+
+[weather]
+sno = "base"

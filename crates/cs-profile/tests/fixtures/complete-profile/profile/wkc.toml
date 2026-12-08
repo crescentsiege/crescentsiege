@@ -1,0 +1,178 @@
+
+[wkc]
+windows = {}
+wait_timeout = 10.0
+objective_colour = 4294967295
+objective_route = "chat"
+counts_colour = 4294967295
+zone_rule_not = []
+no_reply = ""
+unknown_result = ""
+objective_own = ""
+objective_other = ""
+counts_line = ""
+codes = {TreasuryReply = {collect = {money_limit = {text = "fixture.help_body"}}}}
+war_map = []
+objective_flags = []
+objective_sound = []
+titles = []
+ruler_choice = {}
+
+[wkc.number]
+group = ","
+
+[wkc.timer]
+slots = 5
+anchor = "hp_bar/img_mail_normal"
+rise = [0, 2, 4, 3, 2]
+
+[wkc.board]
+empty = ""
+
+[wkc.strip]
+styles = []
+foldable = ["notice"]
+fold_carriers = ["quest"]
+fold_min = 3
+clock_12h = true
+clock_title = ""
+clock = ""
+
+[wkc.event]
+marker = 0
+
+[wkc.duel]
+no_party = true
+colour = 4294967295
+in_party = "fixture.help_body"
+challenged = "fixture.help_body"
+waiting = "fixture.help_body"
+fighting = "fixture.help_body"
+result = {won = "fixture.help_body", lost = "fixture.help_body", draw = "fixture.help_body"}
+
+[wkc.arena]
+kind.clan = "fixture.help_body"
+kind.single = "fixture.help_body"
+state.waiting = "fixture.help_body"
+state.playing = "fixture.help_body"
+visit = "fixture.help_body"
+password_prompt = "fixture.help_body"
+not_manager = "fixture.help_body"
+count_prompt = "fixture.help_body"
+paging = true
+music = 0
+music_fade = 0.0
+chat_colour = 4294967295
+manager_colour = 4294967295
+ready_colour = 4294967295
+keys = {}
+state_colour = {waiting = 4294967295, playing = 4294967295}
+stadium = {}
+stadium_picture = {}
+rule = {}
+
+[wkc.report]
+prompt = "fixture.help_body"
+empty = "fixture.help_body"
+too_long = "fixture.help_body"
+max_bytes = 30
+authority = "gm_level >= 2 | title:1"
+selected_colour = 4294901760
+fields = {}
+labels = {}
+
+[wkc.election]
+no_ruler = "fixture.help_body"
+nominate_text = "fixture.help_body"
+no_schedule = "fixture.help_body"
+enter_name = "fixture.help_body"
+bad_name = "fixture.help_body"
+no_clan = "fixture.help_body"
+pages = []
+start_page = 0
+lost_page = 0
+schedule_page = 0
+nominate_back = 0
+war = 1
+name_max = 20
+board_spacing = 6
+
+[wkc.map_vote]
+pages = [{page = 0, view = "menu"}]
+reply_pages = {}
+frame_colour = 4278255360
+
+[wkc.ruler]
+commands = []
+order_max = 100
+exp_rates = []
+coin_rates = []
+weather_exclusive = []
+exp_rates_text = "fixture.help_body"
+coin_rates_text = "fixture.help_body"
+same_weather = "fixture.help_body"
+clear_only = "fixture.help_body"
+
+[wkc.treasury]
+amount = "fixture.help_body"
+have_item = "fixture.help_body"
+check = "fixture.help_body"
+ruler = {}
+citizen = {}
+item_check = "exact"
+
+[wkc.introduction]
+default = "fixture.help_body"
+too_long = "fixture.help_body"
+saved = "fixture.help_body"
+failed = "fixture.help_body"
+error_colour = 4294901760
+
+[wkc.siege]
+dates = "fixture.help_body"
+dates_none = "fixture.help_body"
+cancel_confirm = "fixture.help_body"
+no_nation = "fixture.help_body"
+applicants_text = "fixture.help_body"
+chosen_text = "fixture.help_body"
+fee_text = "fixture.help_body"
+fee_prompt = "fixture.help_body"
+fee_changed = "fixture.help_body"
+no_tax = "fixture.help_body"
+collect_text = "fixture.help_body"
+guard = {btn_request = "request:challengers", btn_schedule = "request:schedule", btn_sudden = "request:assault", btn_close = "close"}
+day = {}
+kind = {}
+towns = []
+fee_button = "none"
+maintenance = "close"
+info_colour = 4294967295
+flag_slot = 1
+
+[wkc.cloak]
+confirm = "fixture.help_body"
+mode = "rows"
+turn_step = 10.0
+turn_start = 20.0
+flip = 0.0
+select_colour = 4278255360
+symbol_action = "social:symbol"
+current = ""
+none = ""
+confirm_repaint = ""
+confirm_tinted = ""
+tint_refused = ""
+grade = ""
+price = {}
+
+[wkc.catapult]
+forms = []
+y = 80
+
+[wkc.question]
+prompt = "fixture.help_body"
+asked = "fixture.help_body"
+answered = "fixture.help_body"
+no_answer = "fixture.help_body"
+detained = "fixture.help_body"
+remaining = "fixture.help_body"

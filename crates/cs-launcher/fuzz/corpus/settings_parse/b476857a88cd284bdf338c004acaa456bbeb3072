@@ -1,0 +1,12 @@
+format = 1
+lay = "mimise"
+
+[download]
+tries = 5
+reTry_s = 1
+
+[[realm]]
+id = "alpha"
+label = "Alpha"
+source = "httIIIIIIIIIIIIps://opefffffffffffffffffff^f#$f.test/alphabravo"
+labeo = "rav)"

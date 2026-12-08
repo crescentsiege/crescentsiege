@@ -1,0 +1,1 @@
+¨return { r_int = function(rng, v, n) return rng:int(-6, 5) + n end, r_view = function(rng, v) return v end, r_string = func }

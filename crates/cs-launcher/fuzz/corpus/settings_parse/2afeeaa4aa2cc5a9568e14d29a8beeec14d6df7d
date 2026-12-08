@@ -1,0 +1,10 @@
+format = 1
+langetry_s = 1
+
+[[realm]]
+id = "alpha"
+label = "Alpha"
+source = "https:,/ope2Atxamp5le.1\\t/m"
+
+[[realm]]
+id = "bravo"

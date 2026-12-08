@@ -1,0 +1,8 @@
+id = "fuzz-realbuildidm"
+name = "Synthetic Fuzz Realm"
+content_url = "https://content.xample.ilvalidinvalid/"
+build_keys = []
+login = { host = "login.example.invalid", port = 15100 }
+tls_ppl	 = [
+    "AAUUUUUUUUUUUUUea////build.example////////8=",
+]

@@ -1,0 +1,42 @@
+
+[blc]
+windows = {}
+
+[blc.board]
+row_colour = 4294967295
+select_colour = 4278255360
+page = "board.sale.page"
+wait = 10.0
+no_reply = "board.sale.no_reply"
+refresh_interval = 3.0
+price_digits = 8
+fail_colour = 4294901760
+rows = 20
+group = ""
+columns = []
+codes = {}
+
+[blc.end_screen]
+hold = 1.0
+sets = []
+
+[blc.tips]
+enabled = true
+y = 200
+first_gap = 45
+line_gap = 25
+title_size = 28
+line_size = 18
+colour = 4294967040
+fade_in = 0.5
+hold = 3.5
+fade_out = 1.0
+role = "banner"
+
+[blc.story]
+fade_out = 3.9
+hold = 0.1
+fade_in = 3.9
+caption_fade = 0.8
+close_fade = 0.8
+colour = 4294967295

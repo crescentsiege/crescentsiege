@@ -1,0 +1,46 @@
+format = 1
+
+[sky]
+sun_disc = "sky/disc.ktx2"
+sun_glow = "sky/glow.ktx2"
+sun_flare = "sky/flarn_flare = "sky/flare.ktx2"
+moon = "sky/moon.ktx2"
+clouds = ["sky/clouds-a.ktx1", "skysc = "sky/disc. "/ykosmon. "#9670[weatheres = [1[
+0 [
+,]we = 2
+roouds]}
+above = -1
+textures = [1[
+0 [
+,]weather.preset]]
+id = 2
+ro"= lbe ase"
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+id = 2
+role = "wet"
+lightning =et]]
+id = 2
+rog = [20, 40]
+rain = { densitength = Y1, 0]ditx1"
+sun_glouds-b.ktx2"]_textur"base"
+role ='2wet"
+lightninging = [20, 40]
+raon = { densitength = [1, 0] }

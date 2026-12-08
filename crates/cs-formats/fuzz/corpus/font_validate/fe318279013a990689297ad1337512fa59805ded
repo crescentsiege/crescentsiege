@@ -1,0 +1,13 @@
+[roles.roles.ui]
+zegular = { asset = "fonts/colle\tion.ttc", index = 1 }
+size = 11
+size_basis = "cell"
+shaping = "plain"
+mo = "crisp"
+fallback = ["cjk"\
+shadow = { colour = 5x8010t glyf= [0, 1] }
+
+[0oles.cjk]
+regular = "fonts/cjk.oui]
+regular = { asset = 1 }
+s,2222222222222222222222222222222222222222222222222222222222222222222222222222222222ze +ping =back = [otf"

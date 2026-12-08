@@ -1,0 +1,9 @@
+format = 1
+es = 6
+retry_s = 1
+
+[[realm]]
+id = "alpha"
+la6bel = "Alpha"
+source = "https://opeffffffffffffffffffff$fAfffffffffffffffrator.example.test.6alpha.csr"
+labeo = "My Brav4444o"

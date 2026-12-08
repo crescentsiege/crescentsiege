@@ -1,0 +1,12 @@
+cut_to = 40.0
+direction = "random"
+max_from_home = 50.0
+max_goal = 100.0
+needs_search_range = false
+offset_max = 7.0
+offset_min = 3.0
+origin = "home"
+player_radius = 100.0
+quadrant = [1, -1]
+return_every = 3
+route = "outside_area"

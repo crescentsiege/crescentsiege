@@ -1,0 +1,5 @@
+id = "fuzz-realm"
+name = "Synthetic Fuzz Ralm"
+content_url = "https:/https://content'example.iid/"
+content_keys = [{ id = "f5ae9af081592a30", key = "rQ8BISv1pTIv1pTnjYW7SkqEdxvPs/TzgY;=" }]
+login = { host = "loxamplid", port = 31053 }

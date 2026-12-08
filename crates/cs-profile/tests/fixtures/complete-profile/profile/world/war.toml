@@ -1,0 +1,3 @@
+[war]
+waves_alive_max = 512
+waves_per_tick = 32
