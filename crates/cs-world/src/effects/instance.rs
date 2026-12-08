@@ -93,6 +93,30 @@ impl Placement {
         }
     }
 
+    /// A placement made before its bundle is loaded (ENG-067: an effect row without `preload` starts once its
+    /// meshes are resident). Its forward axis is unknown, so a direction left unset or set to zero stays zero
+    /// until [`Self::resolve`] gives it the bundle's forward axis.
+    pub fn deferred() -> Self {
+        Self {
+            position: Vec3::ZERO,
+            direction: Vec3::ZERO,
+            forward: Vec3::ZERO,
+            plug_scale: 1.0,
+            target_scale: 1.0,
+            scale_by_target: false,
+        }
+    }
+
+    /// The placement `asset` starts with, carrying the position, scales and direction set on this deferred one.
+    pub fn resolve(self, asset: &Effect) -> Self {
+        let mut placement = Self::new(asset);
+        placement.position = self.position;
+        placement.plug_scale = self.plug_scale;
+        placement.target_scale = self.target_scale;
+        placement.set_direction(self.direction);
+        placement
+    }
+
     pub fn direction(self) -> Vec3 {
         self.direction
     }
@@ -385,9 +409,22 @@ impl<R> EffectRuntime<R> {
 
     fn next_random(&mut self, asset: &Effect) -> Result<(u64, EffectRandom), CreateError> {
         check_asset(asset)?;
+        let serial = self.reserve_serial()?;
+        Ok((serial, EffectRandom::new(self.seed, serial, self.steps)))
+    }
+
+    /// Takes the next instance serial now for an instance created later, whose bundle is still loading (ENG-067):
+    /// the serial seeds its random stream (FXR-004), so the order of the calls, not of the loads, decides it.
+    pub fn reserve_serial(&mut self) -> Result<u64, CreateError> {
         let serial = self.next_serial;
         self.next_serial = serial.checked_add(1).ok_or(CreateError::SerialLimit)?;
-        Ok((serial, EffectRandom::new(self.seed, serial, self.steps)))
+        Ok(serial)
+    }
+
+    /// The random stream of a reserved serial ([`Self::reserve_serial`]).
+    fn reserved_random(&self, asset: &Effect, serial: u64) -> Result<EffectRandom, CreateError> {
+        check_asset(asset)?;
+        Ok(EffectRandom::new(self.seed, serial, self.steps))
     }
 
     pub fn create_persistent(&mut self, asset: Arc<Effect>) -> Result<Instance, CreateError> {
@@ -404,9 +441,37 @@ impl<R> EffectRuntime<R> {
         Ok(Instance::new(asset, serial, random(rng), None, &self.factories))
     }
 
+    /// As [`Self::create_persistent`], with a serial taken earlier by [`Self::reserve_serial`].
+    pub fn create_persistent_as(&mut self, serial: u64, asset: Arc<Effect>) -> Result<Instance, CreateError> {
+        let rng = self.reserved_random(&asset, serial)?;
+        Ok(Instance::new(asset, serial, rng, None, &self.factories))
+    }
+
     /// Creates, places and starts a request, preserving creation order.
     pub fn spawn_request(
         &mut self,
+        asset: Arc<Effect>,
+        request: R,
+        place: impl FnOnce(&mut Placement),
+    ) -> Result<&mut Instance<R>, CreateError> {
+        self.spawn(None, asset, request, place)
+    }
+
+    /// As [`Self::spawn_request`], with a serial taken earlier by [`Self::reserve_serial`]. The request limit
+    /// applies now, when the instance is created.
+    pub fn spawn_request_as(
+        &mut self,
+        serial: u64,
+        asset: Arc<Effect>,
+        request: R,
+        place: impl FnOnce(&mut Placement),
+    ) -> Result<&mut Instance<R>, CreateError> {
+        self.spawn(Some(serial), asset, request, place)
+    }
+
+    fn spawn(
+        &mut self,
+        reserved: Option<u64>,
         asset: Arc<Effect>,
         request: R,
         place: impl FnOnce(&mut Placement),
@@ -421,7 +486,10 @@ impl<R> EffectRuntime<R> {
             self.refused_requests = self.refused_requests.saturating_add(1);
             return Err(CreateError::RequestLimit);
         }
-        let (serial, rng) = self.next_random(&asset)?;
+        let (serial, rng) = match reserved {
+            Some(serial) => (serial, self.reserved_random(&asset, serial)?),
+            None => self.next_random(&asset)?,
+        };
         let mut instance = Instance::new(asset, serial, rng, Some(request), &self.factories);
         place(&mut instance.placement);
         instance.start();

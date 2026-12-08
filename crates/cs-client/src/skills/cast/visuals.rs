@@ -483,7 +483,8 @@ impl SkillEffects {
                     world.geometry.entity_ground(Vec3::new(point.x, 0.0, point.y))
                 },
             };
-            effects.advance_gameplay_effects(
+            // FXR-099: a request that waited for its bundle (ENG-067) plays its sound as it starts.
+            let started = effects.advance_gameplay_effects(
                 dt,
                 &world,
                 EffectFrame {
@@ -493,6 +494,7 @@ impl SkillEffects {
                 },
                 |hit| hits.push(hit),
             );
+            self.sounds.extend(started);
             self.live
                 .retain(|entry| effects.gameplay_effect_is_live(entry.handle));
         });

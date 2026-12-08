@@ -9,7 +9,7 @@ use cs_formats::effect::Effect;
 use glam::Vec3;
 
 use super::hit::{EffectWorld, Probe, ProjectileSettings};
-use super::instance::{CreateError, EffectRuntime, Instance, InstanceLife};
+use super::instance::{CreateError, EffectRuntime, Instance, InstanceLife, Placement};
 use super::math::forward_axis;
 use super::motion::{Motion, MotionContext, MotionSettings, MotionState, StartPlacement, ballistic_speed};
 use super::part::EffectFrame;
@@ -314,6 +314,49 @@ impl EffectRuntime<RequestState> {
         settings: MotionSettings,
         tuning: RequestTuning,
     ) -> Result<StartedEffect, StartError> {
+        self.start_row(None, library, request, world, camera, settings, tuning)
+    }
+
+    /// Takes the handle of a request whose start waits for its bundle (ENG-067). Its serial is taken now, so it
+    /// seeds the same random stream as an immediate start would (FXR-004); [`Self::start_reserved_effect`] starts
+    /// it later.
+    pub fn reserve_effect(&mut self) -> Result<EffectHandle, CreateError> {
+        self.reserve_serial().map(EffectHandle)
+    }
+
+    /// As [`Self::start_tuned_effect`], for a handle from [`Self::reserve_effect`]: the instance takes its serial.
+    /// A row without a visual still gives its sound, and no instance.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the reserved handle and the arguments of a start"
+    )]
+    pub fn start_reserved_effect(
+        &mut self,
+        handle: EffectHandle,
+        library: &mut EffectLibrary<'_>,
+        request: EffectRequest,
+        world: &dyn EffectWorld,
+        camera: &EffectCamera,
+        settings: MotionSettings,
+        tuning: RequestTuning,
+    ) -> Result<StartedEffect, StartError> {
+        self.start_row(Some(handle), library, request, world, camera, settings, tuning)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the reserved handle and the arguments of a start"
+    )]
+    fn start_row(
+        &mut self,
+        reserved: Option<EffectHandle>,
+        library: &mut EffectLibrary<'_>,
+        request: EffectRequest,
+        world: &dyn EffectWorld,
+        camera: &EffectCamera,
+        settings: MotionSettings,
+        tuning: RequestTuning,
+    ) -> Result<StartedEffect, StartError> {
         let row = library
             .table()
             .get(request.effect_id)
@@ -327,7 +370,7 @@ impl EffectRuntime<RequestState> {
         let (state, placement) =
             RequestState::prepare(request, forward, world, camera, settings, trail, tuning)?;
         let handle = asset
-            .map(|asset| self.spawn_placed(asset, state, placement))
+            .map(|asset| self.spawn_placed(reserved, asset, state, placement))
             .transpose()?;
         let sound = sound_id.map(|sound_id| EffectSound {
             sound_id,
@@ -366,20 +409,25 @@ impl EffectRuntime<RequestState> {
             None,
             tuning,
         )?;
-        Ok(self.spawn_placed(asset, state, placement)?)
+        Ok(self.spawn_placed(None, asset, state, placement)?)
     }
 
     fn spawn_placed(
         &mut self,
+        reserved: Option<EffectHandle>,
         asset: Arc<Effect>,
         state: RequestState,
         start: StartPlacement,
     ) -> Result<EffectHandle, CreateError> {
-        let instance = self.spawn_request(asset, state, |placement| {
+        let place = |placement: &mut Placement| {
             placement.position = start.position;
             placement.set_direction(start.direction);
             placement.target_scale = start.target_scale;
-        })?;
+        };
+        let instance = match reserved {
+            Some(handle) => self.spawn_request_as(handle.0, asset, state, place)?,
+            None => self.spawn_request(asset, state, place)?,
+        };
         Ok(EffectHandle(instance.serial()))
     }
 

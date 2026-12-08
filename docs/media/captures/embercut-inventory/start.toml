@@ -1,0 +1,18 @@
+# 13:48 zone-local, clear weather, at the caravan turn.
+time_of_day = "13:48"
+weather = [{ t = 0, type = 1, amount = 0 }]
+camera = { yaw = 160, pitch = 12, distance = 6 }
+
+# Beastfolk man (race 8) Warrior (class 1): Sun Cleaver, Disc Shield, Gatekeeper upper and lower.
+# Pack: Field Dressing x12, Long Falchion, Reed Spur x4, Bramble Pelt x2, Blank Travel Seal.
+[character]
+name = "Caravanner"
+race = 8
+class = 1
+level = 10
+zone = 10
+position = [106.0, 11.58, 64.0]
+heading = 300
+money = 1250
+equipment = [{ slot = 0, item = 218 }, { slot = 1, item = 219 }, { slot = 2, item = 221 }, { slot = 3, item = 222 }]
+inventory = [{ slot = 0, item = 400, count = 12 }, { slot = 1, item = 220, count = 1 }, { slot = 2, item = 410, count = 4 }, { slot = 3, item = 412, count = 2 }, { slot = 4, item = 705, count = 1 }]

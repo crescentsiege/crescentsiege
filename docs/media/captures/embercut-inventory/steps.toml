@@ -1,0 +1,10 @@
+# Open the inventory (I) once the zone has loaded, then take the frame.
+[[step]]
+t = 7.0
+action = "key"
+name = "i"
+
+[[step]]
+t = 8.0
+action = "mark"
+name = "image"

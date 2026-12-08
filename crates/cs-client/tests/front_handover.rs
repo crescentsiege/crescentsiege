@@ -796,6 +796,45 @@ fn eng_077_zone_ready_waits_for_a_queued_zone_mesh_but_not_a_failed_one() {
     assert_eq!(driver.sent(ClientMessage::ZoneReady { zone: 14 }), 1);
 }
 
+/// A load whose state a test sets, standing in for the world set's effect preload.
+#[derive(Clone, Default)]
+struct HeldLoad(std::sync::Arc<std::sync::Mutex<Option<LoadState>>>);
+
+impl cs_client::front::screens::loading::ZoneAsset for HeldLoad {
+    fn load_state(&self) -> LoadState {
+        self.0.lock().unwrap().unwrap_or(LoadState::Loading)
+    }
+}
+
+/// ENG-067, FXR-100: the effect preload started on the zone-entry loading screen is a `blocking` request of phase
+/// `effects` (GST-153), so the screen stays in that phase and `ZoneReady` waits until it is loaded; with ENG-056 a
+/// failed preload counts as done and does not fail zone entry.
+#[test]
+fn eng_067_the_zone_entry_loading_screen_waits_at_phase_effects_for_the_effect_preload() {
+    for outcome in [LoadState::Ready, LoadState::Failed] {
+        let preload = HeldLoad::default();
+        let mut driver = loading_driver();
+        driver.front.wait_for_effect_preload(preload.clone(), 32);
+        for _ in 0..40 {
+            driver.frame();
+        }
+        let display = driver.front.state().loading.unwrap();
+        assert_eq!(display.phase, LoadingPhase::Effects);
+        assert!(driver.front.zone_assets_pending());
+        assert_eq!(driver.sent(ClientMessage::ZoneReady { zone: 14 }), 0);
+
+        *preload.0.lock().unwrap() = Some(outcome);
+        driver.until(|front| front.loading_phase() == Some(LoadingPhase::WorldData));
+        driver.frame();
+        assert!(!driver.front.zone_assets_pending());
+        assert_eq!(
+            driver.sent(ClientMessage::ZoneReady { zone: 14 }),
+            1,
+            "{outcome:?}"
+        );
+    }
+}
+
 #[test]
 fn inp_026_world_close_logs_out_when_the_exit_menu_is_missing_or_shown() {
     for has_menu in [true, false] {

@@ -12,8 +12,8 @@ use cs_engine::{
     front_scene::{SelectScene, SelectVideo, SlotSummary},
     loading::{LoadingContext, LoadingPhase},
     scene::{
-        CaptureWorld, Character, Object, Preview, WorldEntry, WorldFrame, WorldScene, camera::Camera,
-        zones_for_release,
+        CaptureWorld, Character, EffectPreload, Object, Preview, WorldEntry, WorldFrame, WorldScene,
+        camera::Camera, zones_for_release,
     },
     tasks::TaskSender,
 };
@@ -55,6 +55,9 @@ pub struct Scene {
     create_preview: CreatePreview,
     world: Option<WorldScene>,
     placeholder: Option<PlaceholderWorld>,
+    /// The world set's preloaded effects (FXR-100, ENG-067): loaded on the first loading screen after entering the
+    /// world, held until the world is left.
+    effect_preload: Option<EffectPreload>,
     inventory_preview: crate::items::preview::Renderer,
     symbol_preview: crate::items::preview::Renderer,
     cloak_preview: crate::items::preview::Renderer,
@@ -117,6 +120,7 @@ impl Scene {
             create_preview: CreatePreview::default(),
             world: None,
             placeholder: None,
+            effect_preload: None,
             inventory_preview: Default::default(),
             symbol_preview: Default::default(),
             cloak_preview: Default::default(),
@@ -290,6 +294,7 @@ impl Scene {
         {
             world.release_sounds(front.mixer());
         }
+        self.tick_effect_preload(front)?;
         let active = self.screen == Screen::World;
         let phase = front.loading_phase();
         if active && front.changing_world_zone() {
@@ -303,8 +308,10 @@ impl Scene {
             let assets = self.assets.as_mut().ok_or("missing world assets")?;
             if self.placeholder.is_none() {
                 let (options, size, video) = (self.options, self.size, self.video);
-                let load =
-                    |assets: &mut Assets| PlaceholderWorld::load_zone(player, assets, options, size, video);
+                let preload = self.effect_preload.as_ref();
+                let load = |assets: &mut Assets| {
+                    PlaceholderWorld::load_zone_with(player, assets, options, size, video, preload)
+                };
                 self.placeholder = if matches!(phase, Some(LoadingPhase::Zone | LoadingPhase::Characters)) {
                     // ENG-070: behind the loading screen the zone's loaders do not wait for their textures and
                     // meshes, so it keeps animating; it holds `ZoneReady` until they are ready or failed (ENG-077).
@@ -428,6 +435,38 @@ impl Scene {
             select.stop_sound_areas(front.mixer());
         }
         self.nation = None;
+    }
+
+    /// Starts the world set's effect preload on the first loading screen after entering the world, which waits for it
+    /// at phase `effects` (FXR-100, ENG-067, GST-153), and polls it until it is ready or failed; drops it once the
+    /// world is left (ENG-063). A host without a worker pool loads `preload` rows on first use instead.
+    fn tick_effect_preload(&mut self, front: &mut FrontRuntime) -> Result<()> {
+        let in_world = matches!(self.screen, Screen::Loading | Screen::World)
+            && front.world_player().is_some_and(|player| player.zone != 0);
+        if !in_world {
+            self.effect_preload = None;
+            return Ok(());
+        }
+        if self.effect_preload.is_none()
+            && self.screen == Screen::Loading
+            && self.world_input.is_none()
+            && self.tasks.is_some()
+        {
+            self.load_assets()?;
+            let assets = self.assets.as_mut().ok_or("missing world assets")?;
+            if let Some(preload) = EffectPreload::start(assets)? {
+                front.wait_for_effect_preload(preload.progress(), EffectPreload::size(assets));
+                self.effect_preload = Some(preload);
+            }
+        }
+        if let (Some(preload), Some(assets)) = (&mut self.effect_preload, &mut self.assets)
+            && preload.progress().state() == cs_engine::loading::LoadState::Loading
+        {
+            preload.poll(assets);
+            // The preloaded meshes upload within the frame's budget (REN-003).
+            assets.upload_pending()?;
+        }
+        Ok(())
     }
 
     fn load_assets(&mut self) -> Result<()> {

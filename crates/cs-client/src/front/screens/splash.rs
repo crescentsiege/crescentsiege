@@ -2,7 +2,8 @@
 
 use std::{io, sync::Arc, time::Duration};
 
-use cs_audio::game::events::DecodedAssets;
+use cs_audio::game::events::{DecodedAssets, SoundAssets};
+use cs_engine::{sounds::PooledSounds, tasks::TaskSender};
 use cs_profile::{
     ProfileSource, SourceError,
     engine::{audio, front::SPLASH_FILE},
@@ -31,7 +32,7 @@ pub(in crate::front) struct Splash {
     override_display: Option<SplashDisplay>,
     backdrop: u32,
     first_tick: Option<f64>,
-    logo: Option<String>,
+    pub(in crate::front) logo: Option<String>,
     logo_delay: f64,
     logo_fade: Option<(f64, Duration)>,
     logo_started: bool,
@@ -87,12 +88,21 @@ pub(in crate::front) fn load_front_audio(
     Ok(())
 }
 
-fn audio_asset(content: &FrontContent, id: &str) -> io::Result<Arc<[u8]>> {
-    content
-        .front_audio
-        .get(id)
-        .cloned()
-        .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+/// The provider for a front-end stream, `id`, whose bytes were read at start-up: with the client's pool its decoder
+/// is set up and decodes ahead there (ENG-041, ENG-042, AUD-003); without one the mixer decodes it as it renders.
+fn front_streams(content: &FrontContent, tasks: Option<&TaskSender>, id: &str) -> Box<dyn SoundAssets> {
+    let bytes = content.front_audio.get(id).cloned();
+    let id = id.to_owned();
+    let read = move |asset: &str| {
+        bytes
+            .clone()
+            .filter(|_| asset == id)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+    };
+    match tasks {
+        Some(tasks) => Box::new(PooledSounds::new(tasks.clone(), Arc::new(read))),
+        None => Box::new(DecodedAssets::new(read)),
+    }
 }
 
 impl FrontRuntime {
@@ -236,10 +246,10 @@ impl FrontRuntime {
         if !self.splash.logo_started && elapsed >= self.splash.logo_delay {
             self.splash.logo_started = true;
             if let Some(id) = self.splash.logo.as_deref() {
-                let mut assets = DecodedAssets::new(|id: &str| audio_asset(&self.content, id));
+                let mut assets = front_streams(&self.content, self.sound_tasks.as_ref(), id);
                 if let Err(error) = self
                     .front_audio
-                    .start_logo(&mut self.audio.mixer, &mut assets, id)
+                    .start_logo(&mut self.audio.mixer, assets.as_mut(), id)
                 {
                     tracing::warn!(asset = id, %error, "could not play splash sound");
                 }
@@ -274,10 +284,10 @@ impl FrontRuntime {
 
     pub(in crate::front) fn start_front_music(&mut self) {
         if let Some(id) = audio::front_music(&self.content.profile) {
-            let mut assets = DecodedAssets::new(|id: &str| audio_asset(&self.content, id));
+            let mut assets = front_streams(&self.content, self.sound_tasks.as_ref(), id);
             if let Err(error) = self
                 .front_audio
-                .start_music(&mut self.audio.mixer, &mut assets, id)
+                .start_music(&mut self.audio.mixer, assets.as_mut(), id)
             {
                 tracing::warn!(asset = id, %error, "could not play front-end music");
             }

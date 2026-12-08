@@ -1,0 +1,17 @@
+# Embercut Court, caravan turn: the inventory window of a Solar Dominion beastfolk Warrior in the
+# Solar starter kit. Live session capture at the session renderer's fixed 1024 x 768.
+id = "readme/embercut-inventory"
+kind = "screenshot"
+
+[viewport]
+width = 1024
+height = 768
+
+[settings]
+"video.msaa" = "x4"
+"video.texture_quality" = "high"
+"video.shadows" = true
+"video.character_detail" = "normal"
+"video.terrain_detail" = "full"
+"effects.detail" = "full"
+"effects.weapon_effects" = true

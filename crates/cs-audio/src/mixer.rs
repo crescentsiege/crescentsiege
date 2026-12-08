@@ -1,7 +1,8 @@
 //! Sample-clock mixer and voice policy (AUD-002, AUD-003, AUD-010 to AUD-013).
 //!
 //! Own the mixer on a control or audio worker thread. Its render calls may decode, seek and
-//! release sources. The device callback reads pre-mixed frames from the output ring instead.
+//! release sources. The device callback reads pre-mixed frames from the output ring instead. A stream
+//! given as a [`StreamFeed`] is decoded ahead by a worker, so rendering it only copies samples (AUD-003).
 
 use std::{collections::HashMap, io, time::Duration};
 
@@ -10,12 +11,14 @@ use crate::{
     listener::{Attenuation, Listener},
 };
 
+mod feed;
 mod gains;
 mod pcm;
 mod reverb;
 #[cfg(test)]
 pub(crate) mod tests;
 
+pub use feed::{REFILL_BELOW, Refill, STREAM_AHEAD, StreamFeed, StreamFill, StreamRefill};
 pub use gains::{Group, Settings};
 pub use pcm::{Clip, ClipLoad, LoadingClip};
 
@@ -127,6 +130,41 @@ impl Play {
             max_instances: 0,
         }
     }
+
+    /// Whether the voice loops: never for UI voices, by default for streams (AUD-011).
+    #[must_use]
+    pub fn loops(&self) -> bool {
+        let kind = self.target.kind();
+        kind != VoiceKind::Ui && self.looping.unwrap_or(kind == VoiceKind::Stream)
+    }
+}
+
+/// What an asset provider has for a stream: a decoder the mixer pulls from as it renders (hosts without a worker
+/// pool), or a feed that a worker opens and decodes ahead (AUD-003, ENG-042).
+pub enum StreamLoad {
+    Decoder(Box<dyn PcmSource>),
+    Feed(StreamFeed),
+}
+
+impl std::fmt::Debug for StreamLoad {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Decoder(_) => f.debug_struct("Decoder").finish_non_exhaustive(),
+            Self::Feed(feed) => f.debug_tuple("Feed").field(feed).finish(),
+        }
+    }
+}
+
+impl From<Box<dyn PcmSource>> for StreamLoad {
+    fn from(source: Box<dyn PcmSource>) -> Self {
+        Self::Decoder(source)
+    }
+}
+
+impl From<StreamFeed> for StreamLoad {
+    fn from(feed: StreamFeed) -> Self {
+        Self::Feed(feed)
+    }
 }
 
 /// Handle of an active voice, valid until it ends or is stolen.
@@ -153,6 +191,16 @@ pub struct Mixer {
     /// `engine.sound_late_max` in frames.
     late_max: u64,
     late_dropped: u64,
+    /// Stream plays waiting for their opens (AUD-003), in request order.
+    opening: Vec<Opening>,
+}
+
+/// A stream play whose feed is still opening. It has no deadline: it starts whenever its first chunk is decoded.
+#[derive(Debug)]
+struct Opening {
+    id: VoiceId,
+    play: Play,
+    feed: StreamFeed,
 }
 
 /// A play asked for before its clip was ready (ENG-068).
@@ -191,6 +239,7 @@ impl Mixer {
             late: Vec::new(),
             late_max: fade_frames(DEFAULT_LATE_MAX),
             late_dropped: 0,
+            opening: Vec::new(),
         })
     }
 
@@ -216,6 +265,31 @@ impl Mixer {
     #[must_use]
     pub fn waiting(&self) -> usize {
         self.late.len()
+    }
+
+    /// Stream plays waiting for their opens (AUD-003).
+    #[must_use]
+    pub fn opening(&self) -> usize {
+        self.opening.len()
+    }
+
+    /// How much a fed stream's voice has decoded ahead of its playback (AUD-003), including while it opens.
+    /// `None` for other voices.
+    #[must_use]
+    pub fn stream_ahead(&self, id: VoiceId) -> Option<Duration> {
+        self.voices
+            .iter()
+            .find(|voice| voice.id == id)
+            .and_then(|voice| match &voice.source {
+                Source::Feed(feed) => Some(feed.ahead()),
+                _ => None,
+            })
+            .or_else(|| {
+                self.opening
+                    .iter()
+                    .find(|opening| opening.id == id)
+                    .map(|opening| opening.feed.ahead())
+            })
     }
 
     /// Current playing voices and total voices replaced due to the mixer limit.
@@ -247,6 +321,8 @@ impl Mixer {
             settings.enabled(voice.play.group) || voice.resume_pending(self.frame)
         });
         self.late.retain(|late| settings.enabled(late.play.group));
+        self.opening
+            .retain(|opening| settings.enabled(opening.play.group));
         for (index, (group, epoch)) in Group::ALL.into_iter().zip(&mut self.group_epochs).enumerate() {
             if !settings.enabled(group) && self.settings.enabled(group) {
                 *epoch = epoch.wrapping_add(1);
@@ -279,6 +355,7 @@ impl Mixer {
     pub(crate) fn release_slot(&mut self, target: VoiceTarget) {
         self.voices.retain(|voice| voice.play.target != target);
         self.late.retain(|late| late.play.target != target);
+        self.opening.retain(|opening| opening.play.target != target);
         self.forget_position(target);
     }
 
@@ -325,6 +402,52 @@ impl Mixer {
             return Err(wrong_source());
         }
         self.play(play, || Stream::new(source).map(Source::Stream), None)
+    }
+
+    /// Trigger a stream voice that a worker opens and decodes ahead (AUD-003). Its voice ID is returned at once:
+    /// [`Self::is_playing`] and [`Self::stop`] know it while the feed opens, and the voice starts from the beginning
+    /// as soon as the open's first chunk is decoded, with no deadline. Until then a voice already playing on the
+    /// same stream slot keeps playing, and the new one replaces it under the same ID, as a restart does (AUD-011). A
+    /// failed open drops the play; the opener reports the failure.
+    pub fn play_feed(&mut self, play: Play, feed: StreamFeed) -> io::Result<Option<VoiceId>> {
+        if play.target.kind() != VoiceKind::Stream {
+            return Err(wrong_source());
+        }
+        if !self.settings.enabled(play.group) {
+            return Ok(None);
+        }
+        // A new play on the slot replaces one still opening there, under its ID.
+        let replaced = self
+            .opening
+            .iter()
+            .position(|opening| opening.play.target == play.target)
+            .map(|index| self.opening.remove(index).id);
+        match feed.opened() {
+            Some(Ok(())) => {
+                return self.play(play, || Ok(Source::Feed(feed)), replaced.map(|id| id.0));
+            }
+            Some(Err(_)) => return Ok(None),
+            None => {}
+        }
+        // A restart keeps the slot's voice ID, as play_stream's does.
+        let id = match replaced {
+            Some(id) => id,
+            None => match self.voices.iter().find(|voice| voice.play.target == play.target) {
+                Some(voice) => voice.id,
+                None => VoiceId(self.next_serial()?),
+            },
+        };
+        self.opening.push(Opening { id, play, feed });
+        Ok(Some(id))
+    }
+
+    /// Trigger a stream voice from whatever the asset provider has for it ([`Self::play_stream`] or
+    /// [`Self::play_feed`]).
+    pub fn play_stream_load(&mut self, play: Play, stream: StreamLoad) -> io::Result<Option<VoiceId>> {
+        match stream {
+            StreamLoad::Decoder(source) => self.play_stream(play, source),
+            StreamLoad::Feed(feed) => self.play_feed(play, feed),
+        }
     }
 
     fn next_serial(&mut self) -> io::Result<u64> {
@@ -449,16 +572,21 @@ impl Mixer {
             .map(|(i, _, _)| i)
     }
 
-    /// Whether the voice plays. A play waiting for its clip (ENG-068) counts until it starts or is dropped.
+    /// Whether the voice plays. A play waiting for its clip (ENG-068) counts until it starts or is dropped, and a
+    /// stream play waiting for its open (AUD-003) until it starts or its open fails.
     #[must_use]
     pub fn is_playing(&self, id: VoiceId) -> bool {
-        self.voices.iter().any(|voice| voice.id == id) || self.late.iter().any(|late| late.id == id)
+        self.voices.iter().any(|voice| voice.id == id)
+            || self.late.iter().any(|late| late.id == id)
+            || self.opening.iter().any(|opening| opening.id == id)
     }
 
     /// Stop a voice and cancel its pending UI trigger. A paused stream's next trigger seeks to zero. A play waiting
-    /// for its clip (ENG-068) is cancelled.
+    /// for its clip (ENG-068) or a stream play waiting for its open (AUD-003) is cancelled, fade or not: it has not
+    /// sounded, so its fade-out would be silent.
     pub fn stop(&mut self, id: VoiceId, fade_out: Duration) {
         self.late.retain(|late| late.id != id);
+        self.opening.retain(|opening| opening.id != id);
         let Some(index) = self.voices.iter().position(|voice| voice.id == id) else {
             return;
         };
@@ -490,6 +618,9 @@ impl Mixer {
     pub(crate) fn render_groups(&mut self) -> GroupFrame {
         if !self.late.is_empty() {
             self.start_late();
+        }
+        if !self.opening.is_empty() {
+            self.start_opened();
         }
         let [mut music, mut effects, mut ambience] = [[0.0; 2]; 3];
         self.voices.retain_mut(|voice| match voice.frame() {
@@ -547,6 +678,32 @@ impl Mixer {
     }
 }
 
+impl Mixer {
+    /// Starts the stream plays whose feeds have opened and drops those whose opens failed (AUD-003).
+    fn start_opened(&mut self) {
+        let mut index = 0;
+        while let Some(opening) = self.opening.get(index) {
+            let Some(opened) = opening.feed.opened() else {
+                index += 1;
+                continue;
+            };
+            let Opening { id, play, feed } = self.opening.remove(index);
+            // The opener reports a failed open.
+            if opened.is_err() {
+                continue;
+            }
+            // The play's group, the voice limit and its instance rules apply as at any start.
+            if let Ok(Some(started)) = self.play(play, || Ok(Source::Feed(feed)), Some(id.0))
+                && started != id
+                && let Some(voice) = self.voices.iter_mut().find(|voice| voice.id == started)
+            {
+                // The caller holds the ID it was given at the request.
+                voice.id = id;
+            }
+        }
+    }
+}
+
 fn wrong_source() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
@@ -557,6 +714,7 @@ fn wrong_source() -> io::Error {
 enum Source {
     Clip(Clip, usize),
     Stream(Stream),
+    Feed(StreamFeed),
 }
 
 impl std::fmt::Debug for Source {
@@ -564,6 +722,7 @@ impl std::fmt::Debug for Source {
         match self {
             Self::Clip(clip, cursor) => f.debug_tuple("Clip").field(clip).field(cursor).finish(),
             Self::Stream(_) => f.debug_struct("Stream").finish_non_exhaustive(),
+            Self::Feed(feed) => f.debug_tuple("Feed").field(feed).finish(),
         }
     }
 }
@@ -615,10 +774,12 @@ impl Voice {
 
     fn frame(&mut self) -> io::Result<Option<(StereoFrame, bool)>> {
         let kind = self.play.target.kind();
-        let looping = kind != VoiceKind::Ui && self.play.looping.unwrap_or(kind == VoiceKind::Stream);
+        let looping = self.play.loops();
         let source = match &mut self.source {
             Source::Clip(clip, cursor) => clip.frame(cursor, looping),
             Source::Stream(stream) => stream.frame(looping)?.map(|frame| (frame, false)),
+            // The feed's decoder wraps at the loop end itself.
+            Source::Feed(feed) => feed.frame()?.map(|frame| (frame, false)),
         };
         let Some(([mut left, mut right], ended)) = source else {
             return Ok(None);

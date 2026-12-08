@@ -245,13 +245,20 @@ pub struct PrerequisiteMissing(pub String);
 
 /// Reads a mounted asset after checking its declared kind.
 pub fn read_kind(resolver: &Resolver, id: &AssetId, kind: AssetKind) -> Result<Vec<u8>> {
+    check_kind(resolver, id, kind)?;
+    Ok(resolver.read(id)?)
+}
+
+/// [`read_kind`]'s check alone, for a load that reads the bytes through another reader: the asset must be mounted
+/// (else ENG-055 `missing`) and declared as `kind` (else `kind`).
+pub(crate) fn check_kind(resolver: &Resolver, id: &AssetId, kind: AssetKind) -> Result<()> {
     let asset = resolver
         .get(id)
         .ok_or_else(|| PrerequisiteMissing(id.to_string()))?;
     if asset.entry().kind != kind {
         return Err(format!("{id} is {}, expected {kind}", asset.entry().kind).into());
     }
-    Ok(resolver.read(id)?)
+    Ok(())
 }
 
 /// A mounted release and its scene mesh and texture caches.

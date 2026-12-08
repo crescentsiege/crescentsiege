@@ -460,7 +460,7 @@ mod tests {
     use crate::{
         PcmSource, VoiceKind,
         game::events::tests::{Assets, mixer, render, sound_table},
-        mixer::{ClipLoad, Config, SAMPLE_RATE, Settings, tests::Pcm},
+        mixer::{ClipLoad, Config, SAMPLE_RATE, Settings, StreamLoad, tests::Pcm},
         output::NullOutput,
     };
 
@@ -492,7 +492,7 @@ mod tests {
             Ok(Pcm::new(samples).clip().into())
         }
 
-        fn stream(&mut self, asset: &str) -> io::Result<Box<dyn PcmSource>> {
+        fn stream(&mut self, asset: &str, _looping: bool) -> io::Result<StreamLoad> {
             let samples = match asset {
                 "town" => vec![0.2; 3],
                 "battle" => vec![0.5; 3],
@@ -500,7 +500,8 @@ mod tests {
                 "ambience" => vec![0.25; (6 * SECOND) as usize],
                 _ => return Err(io::Error::from(io::ErrorKind::NotFound)),
             };
-            Ok(Box::new(Pcm::new(samples)))
+            let source: Box<dyn PcmSource> = Box::new(Pcm::new(samples));
+            Ok(source.into())
         }
     }
 

@@ -1365,6 +1365,28 @@ impl Character {
         })
     }
 
+    /// Whether a weapon glow is attached to one of the character's plugs.
+    #[cfg(test)]
+    pub(crate) fn has_attached_glow(&self) -> bool {
+        self.plugs
+            .iter()
+            .any(|(_, plug)| plug.as_ref().is_some_and(|plug| plug.glow.is_some()))
+    }
+
+    /// The clocks of the effects the character's attached effect plugs show, in attachment order: empty while
+    /// none is attached.
+    #[cfg(test)]
+    pub(crate) fn effect_plug_clocks(&self) -> Vec<f32> {
+        self.world_effect
+            .iter()
+            .flat_map(|effect| &effect.plugs)
+            .flat_map(|plug| plug.instances().map(|instance| instance.clock()))
+            .collect()
+    }
+
+    /// Attaches the character's effect plugs, plug effects and weapon glows to `effects`, once. In a hosted scene
+    /// whose loads for them are still running (ENG-067) it attaches nothing yet, and the scene's settle step calls
+    /// it again each frame; there a failure is reported once and not tried again.
     pub fn attach_world_effect(&mut self, effects: &mut crate::scene::WorldEffects) -> Result<()> {
         if self
             .effect_owner
@@ -1373,6 +1395,17 @@ impl Character {
         {
             return Ok(());
         }
+        if !effects.character_ready(self) {
+            return Ok(());
+        }
+        let attached = self.attach_ready_world_effect(effects);
+        if attached.is_err() && effects.is_hosted() {
+            self.effect_owner = Some(Arc::clone(&effects.owner));
+        }
+        attached
+    }
+
+    fn attach_ready_world_effect(&mut self, effects: &mut crate::scene::WorldEffects) -> Result<()> {
         let mut plugs = effects.attach_character(self.id.as_str(), self.outfit_effects.as_deref())?;
         for (effect, joint, offset) in self.plug_effects() {
             if let Some(attachment) = effects.attach_plug_effect(effect, joint, offset)? {

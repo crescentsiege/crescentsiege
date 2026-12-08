@@ -1,0 +1,45 @@
+# Siltglass Weir, Crown gate at dusk: a Lunar Accord guard and a Solar Dominion shield bearer before the closed gate.
+id = "readme/siltglass-weir"
+kind = "screenshot"
+zone = "zones/weir.cszone"
+# 17:30 zone-local, in game seconds.
+time_of_day = 63000
+weather = { preset = 1, percent = 0 }
+
+[camera]
+# The scene notes give the eye height as 10.19. It is raised by about 1 m so the gate's lift arm
+# behind the shield bearer ends at his shield, not across his head.
+position = [201.0, 11.2, 258.0]
+look_at = [216.0, 10.80, 256.0]
+up = [0.0, 1.0, 0.0]
+vertical_fov_deg = 58.0
+near = 0.1
+far = 400.0
+
+[viewport]
+width = 3200
+height = 1800
+
+[settings]
+"video.msaa" = "x4"
+"video.texture_quality" = "high"
+"video.shadows" = true
+"video.character_detail" = "normal"
+"effects.detail" = "full"
+"effects.weapon_effects" = true
+
+# Lunar human Warrior in the Hingeward set: Hinge Sabre, Glass Board, Hingeward upper and lower.
+[[scene.objects]]
+asset = "chr/lunar_human_m/player.cschr"
+position = [207.0, 8.381, 256.0]
+heading = -1.9
+clip = "idle_shield"
+equipment = [{ slot = 0, item = 1600 }, { slot = 1, item = 1601 }, { slot = 2, item = 1616 }, { slot = 3, item = 1617 }]
+
+# Solar human Priest in the Dawn Scale set: Knuckle Maul, Sun Buckler, Dawn Scale upper and lower.
+[[scene.objects]]
+asset = "chr/solar_human_m/player.cschr"
+position = [209.0, 8.591, 259.0]
+heading = -1.3
+clip = "idle_shield"
+equipment = [{ slot = 0, item = 1615 }, { slot = 1, item = 1609 }, { slot = 2, item = 1330 }, { slot = 3, item = 1331 }]

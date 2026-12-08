@@ -1,4 +1,29 @@
+<p align="center"><img src="docs/media/banner.webp" alt="Crescent Siege title banner (concept art)" width="800"></p>
+
 # Crescent Siege
+
+Crescent Siege is an open-source online RPG about a river at war. The Lunar Accord and the Solar Dominion share one
+waterway, and whoever holds its weirs, gates and crossings holds the valley. Take contracts from the towns that
+work the river, grow your character from Bellwater Reach to Siltglass Weir, and fight with your clan for the
+crossings.
+
+<table>
+  <tr>
+    <td><img src="docs/media/stillmere-quay.jpg" alt="In-game screenshot: two Lunar Accord travellers on the market road at Stillmere Quay" width="400"><br>In-game: Stillmere Quay</td>
+    <td><img src="docs/media/embercut-court.jpg" alt="In-game screenshot: a Solar Dominion beastfolk Warrior walking towards a crimson awning in Embercut Court" width="400"><br>In-game: Embercut Court</td>
+  </tr>
+  <tr>
+    <td><img src="docs/media/bellwater-green.webp" alt="In-game screenshot: a traveller by the market well on Bellwater Green, with the game's interface" width="400"><br>In-game: Bellwater Green</td>
+    <td><img src="docs/media/gate-step.webp" alt="In-game screenshot: a Solar Dominion warrior casting Gate Step at the Cistern Stair in Embercut Court" width="400"><br>In-game: Gate Step in Embercut Court</td>
+  </tr>
+  <tr>
+    <td><img src="docs/media/siltglass-weir.jpg" alt="In-game screenshot: a Lunar guard and a Solar shield bearer before the closed gate of Siltglass Weir at dusk" width="400"><br>In-game: Siltglass Weir at dusk</td>
+    <td><img src="docs/media/embercut-inventory.jpg" alt="In-game screenshot: the inventory window of a beastfolk Warrior in Embercut Court" width="400"><br>In-game: the inventory, Embercut Court</td>
+  </tr>
+</table>
+
+Screenshots are in-game captures of the Crescent Siege content; the banner is concept art. See
+[docs/media/CREDITS.md](docs/media/CREDITS.md) for each image's source and capture manifest.
 
 Crescent Siege is an open-source, cross-platform client/server MMORPG written in Rust. This repository holds
 the engine: the game client, the game server, the launcher and updater, the content packer and viewer, and the

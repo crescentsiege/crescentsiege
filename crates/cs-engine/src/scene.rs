@@ -19,7 +19,7 @@ pub use debug_draw::{DebugViews, LineDrawer, Lines};
 pub use draw::{CLEAR, CharacterUi, Object, ObjectDraws, Placement, Preview, SceneRenderer, View};
 pub use geometry::mesh_node_matrix;
 pub use world::{
-    CaptureWorld, CharacterShadows, PreparedEffects, WorldCharacterDraw, WorldControlEdits,
-    WorldControlState, WorldControls, WorldEffects, WorldEntry, WorldFrame, WorldScene, camera_at,
-    zones_for_release,
+    CaptureWorld, CharacterShadows, EffectPreload, PreloadProgress, PreparedEffects, WorldCharacterDraw,
+    WorldControlEdits, WorldControlState, WorldControls, WorldEffects, WorldEntry, WorldFrame, WorldScene,
+    camera_at, zones_for_release,
 };

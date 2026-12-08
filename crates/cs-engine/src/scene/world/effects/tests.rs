@@ -237,13 +237,25 @@ fn effects() -> WorldEffects {
         status_assets: BTreeMap::new(),
         status_frame: 0,
         library: LibraryCache::default(),
+        host_pool: None,
+        loader: None,
+        shape_meshes: BTreeMap::new(),
+        bundle_meshes: BTreeMap::new(),
+        failed_assets: BTreeSet::new(),
+        glow_assets: BTreeMap::new(),
+        waiting_gameplay: Vec::new(),
+        waiting_points: Vec::new(),
+        waiting_status: BTreeMap::new(),
+        preloaded: None,
+        from_preload: BTreeSet::new(),
     }
 }
 
-/// The release as the effect library reads it, recording each asset ID read.
+/// The release as the effect library and the pooled loads read it, recording each asset ID read and the name of
+/// the thread that read it.
 pub(super) struct CountingSource {
     pub(super) source: SharedRelease,
-    pub(super) reads: Arc<Mutex<Vec<String>>>,
+    pub(super) reads: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 impl cs_profile::ProfileSource for CountingSource {
@@ -260,7 +272,8 @@ impl cs_profile::ProfileSource for CountingSource {
     }
 
     fn read(&self, id: &str, max_bytes: usize) -> std::result::Result<Vec<u8>, cs_profile::SourceError> {
-        lock(&self.reads).push(id.to_owned());
+        let thread = std::thread::current().name().unwrap_or_default().to_owned();
+        lock(&self.reads).push((id.to_owned(), thread));
         self.source.read(id, max_bytes)
     }
 }

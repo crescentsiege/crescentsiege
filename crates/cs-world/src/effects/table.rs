@@ -104,9 +104,11 @@ pub enum EffectAsset {
 /// A library made by [`Self::load_owned`] owns its source, so a scene can keep it for the life of its content
 /// and parse the table once (FXR-100: each asset once).
 pub struct EffectLibrary<'a> {
-    table: EffectTable,
+    table: Arc<EffectTable>,
     source: LibrarySource<'a>,
     assets: HashMap<String, EffectAsset>,
+    /// Assets that failed to load elsewhere ([`Self::insert_failed`]): their rows have no visual (ENG-056).
+    failed: HashSet<String>,
     refused_glows: HashSet<u32>,
 }
 
@@ -158,27 +160,66 @@ impl<'a> EffectLibrary<'a> {
             load_asset(source.get(), &mut assets, asset)?;
         }
         Ok(Self {
-            table,
+            table: Arc::new(table),
             source,
             assets,
+            failed: HashSet::new(),
             refused_glows: HashSet::new(),
         })
+    }
+
+    /// A library whose table and `preload` assets were read and parsed beforehand ([`PreloadedEffects::load`]),
+    /// keeping `source` for the assets loaded on first use. Preloaded assets that failed have no visual.
+    pub fn from_preloaded(preloaded: &PreloadedEffects, source: impl ProfileSource + 'a) -> Self {
+        Self {
+            table: Arc::clone(&preloaded.table),
+            source: LibrarySource::Owned(Box::new(source)),
+            assets: preloaded.assets.clone(),
+            failed: preloaded.failed.keys().cloned().collect(),
+            refused_glows: HashSet::new(),
+        }
     }
 
     pub fn table(&self) -> &EffectTable {
         &self.table
     }
 
+    /// The asset with this ID when it is loaded, without reading it.
+    pub fn cached_asset(&self, asset: &str) -> Option<&EffectAsset> {
+        self.assets.get(asset)
+    }
+
+    /// Whether the asset is known to have failed ([`Self::insert_failed`]).
+    pub fn is_failed(&self, asset: &str) -> bool {
+        self.failed.contains(asset)
+    }
+
+    /// Adds an asset that was read and parsed elsewhere, for example on a worker thread with [`read_asset`]
+    /// (ENG-042), so that later starts of its rows read nothing.
+    pub fn insert_asset(&mut self, asset: &str, value: EffectAsset) {
+        self.failed.remove(asset);
+        self.assets.insert(asset.to_owned(), value);
+    }
+
+    /// Records an asset that failed to load elsewhere: its rows start without a visual, as a row with no asset
+    /// does (ENG-056's stand-in), and their sounds still play.
+    pub fn insert_failed(&mut self, asset: &str) {
+        if !self.assets.contains_key(asset) {
+            self.failed.insert(asset.to_owned());
+        }
+    }
+
     pub fn row_asset(&mut self, id: u32) -> Result<Option<EffectAsset>, EffectTableError> {
         let row = self.table.get(id).ok_or(EffectTableError::UnknownId(id))?;
         row.effect
+            .filter(|asset| !self.failed.contains(*asset))
             .map(|asset| load_asset(self.source.get(), &mut self.assets, asset))
             .transpose()
     }
 
     pub(super) fn request_bundle(&mut self, id: u32) -> Result<Option<Arc<Effect>>, EffectTableError> {
         let row = self.table.get(id).ok_or(EffectTableError::UnknownId(id))?;
-        let Some(asset) = row.effect else {
+        let Some(asset) = row.effect.filter(|asset| !self.failed.contains(*asset)) else {
             return Ok(None);
         };
         // A glow may be used by equipment, but cannot be started as a request.
@@ -209,7 +250,71 @@ fn load_asset(
     if let Some(asset) = assets.get(id) {
         return Ok(asset.clone());
     }
-    let asset = if id.ends_with(GLOW_SUFFIX) {
+    let asset = read_asset(source, id)?;
+    assets.insert(id.to_owned(), asset.clone());
+    Ok(asset)
+}
+
+/// The effect table and the assets of its `preload` rows (FXR-100), read and parsed together, each asset once,
+/// before the world starts: a loading screen does it on a worker thread (ENG-067). An asset that fails does not
+/// fail the others; it is kept with its error, and its rows have no visual (ENG-056).
+#[derive(Debug, Clone)]
+pub struct PreloadedEffects {
+    table: Arc<EffectTable>,
+    assets: HashMap<String, EffectAsset>,
+    failed: HashMap<String, String>,
+}
+
+impl PreloadedEffects {
+    /// Opens the table, which must succeed, and reads its `preload` rows' assets.
+    pub fn load(tables: &EffectiveTables, source: &dyn ProfileSource) -> Result<Self, EffectTableError> {
+        let table = EffectTable::open_from(tables, source)?;
+        let mut assets = HashMap::new();
+        let mut failed = HashMap::new();
+        for asset in table
+            .iter()
+            .filter(|row| row.preload)
+            .filter_map(|row| row.effect)
+        {
+            if assets.contains_key(asset) || failed.contains_key(asset) {
+                continue;
+            }
+            match read_asset(source, asset) {
+                Ok(loaded) => {
+                    assets.insert(asset.to_owned(), loaded);
+                }
+                Err(error) => {
+                    failed.insert(asset.to_owned(), error.to_string());
+                }
+            }
+        }
+        Ok(Self {
+            table: Arc::new(table),
+            assets,
+            failed,
+        })
+    }
+
+    pub fn table(&self) -> &EffectTable {
+        &self.table
+    }
+
+    /// The preloaded assets, by asset ID.
+    pub fn assets(&self) -> impl Iterator<Item = (&str, &EffectAsset)> {
+        self.assets.iter().map(|(id, asset)| (id.as_str(), asset))
+    }
+
+    /// The `preload` assets that failed, with their errors.
+    pub fn failed(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.failed
+            .iter()
+            .map(|(id, error)| (id.as_str(), error.as_str()))
+    }
+}
+
+/// Reads and parses one effect table asset, a bundle or a glow by its suffix, on any thread.
+pub fn read_asset(source: &dyn ProfileSource, id: &str) -> Result<EffectAsset, EffectTableError> {
+    Ok(if id.ends_with(GLOW_SUFFIX) {
         let bytes = source.read(id, MAX_DESCRIPTOR_BYTES)?;
         EffectAsset::Glow(Arc::new(effect::glow::parse(id, &bytes)?))
     } else {
@@ -219,9 +324,7 @@ fn load_asset(
             source,
         })?;
         EffectAsset::Bundle(Arc::new(bundle))
-    };
-    assets.insert(id.to_owned(), asset.clone());
-    Ok(asset)
+    })
 }
 
 #[cfg(test)]

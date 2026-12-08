@@ -3465,15 +3465,35 @@ tested = [
 file = "20-engine-core.md"
 # Gap: log output goes through the bounded `engine.log_queue` queue to `cs-log` (full: new lines dropped, counted
 # and reported when space returns); settings saves, screenshots, the display marker, the stats file and the
+# diagnostics run on the pool; textures, meshes and entity outfits are read off the frame thread. In the client's
+# world, an effect bundle first used in play, its shapes, and characters' effect plugs and weapon glows are read and
+# parsed on the pool, as are the effect table and its `preload` rows on the first loading screen (ENG-067); the
+# viewer, captures and tests still read them when first used. Short sounds are read and decoded on the pool in the
+# client (cs-engine sounds.rs, ENG-068). Streams are too: the hosted world's music, ambience and weather loops and the
+# splash sound and front-end music open on the pool (a read stage, then a stage that sets up the decoder and decodes
+# the first chunk) and are decoded ahead there by refill tasks, so the mixer only copies decoded samples (cs-audio
+# mixer/feed.rs, AUD-003); the splash sound's and front-end music's bytes are read with the rest of the front-end
+# content (load_front_audio). A host without a pool (the viewer, sound logs, captures) still reads and decodes its
+# sounds when asked, and FrontMusic (front_scene/music.rs), which no host with a pool uses, still reads and opens its
+# stream on the caller's thread. Still on the frame thread: reading and parsing zones, terrain and environments
+# through Assets::read (assets/loading.rs); the world profile, loaded again at world entry (capture/scene.rs
+# load_assets); and the developer folder reload (app.rs reload_folder). Moving the rest is the asset manager's work
+# (ENG-050, ENG-052).
 status = "todo"
 implemented = [
     "crates/cs-platform/src/log.rs::LogQueue",
     "crates/cs-platform/src/log.rs::build_subscriber",
     "crates/cs-client/src/config.rs::registry",
     "crates/cs-engine/src/sounds.rs::PooledSounds",
+    "crates/cs-audio/src/mixer/feed.rs::StreamFeed",
+    "crates/cs-client/src/front/screens/splash.rs::front_streams",
+    "crates/cs-engine/src/scene/world/effects/loader.rs::EffectTasks",
+    "crates/cs-engine/src/scene/world/effects/loader.rs::submit_preload",
 ]
 tested = [
     "cs-engine::sounds::tests::eng_068_a_first_play_returns_while_the_sound_loads_on_a_cs_worker",
+    "cs-engine::sounds::tests::eng_041_a_stream_opens_on_a_cs_worker_and_its_voice_waits_for_it",
+    "cs-client::front::tests::eng_041_the_splash_sound_opens_on_the_clients_pool",
     "cs-engine::scene::world::audio::tests::eng_068_a_hosted_world_loads_its_short_sounds_on_the_hosts_pool",
     "cs-platform::log::tests::eng_041_queued_lines_are_written_in_order",
     "cs-platform::log::tests::eng_041_a_full_queue_drops_new_lines_and_reports_how_many",
@@ -3481,12 +3501,23 @@ tested = [
     "cs-platform::log::tests::eng_041_events_reach_the_log_file_through_cs_log",
     "cs-client::config::tests::eng_041_log_queue_has_its_default_and_range",
     "cs-engine::scene::world::tests::eng_041_starting_an_effect_again_reads_the_effect_library_once",
+    "cs-engine::scene::world::tests::eng_041_a_first_used_effect_bundle_is_read_on_the_pool",
 ]
 
 [id."ENG-042"]
 file = "20-engine-core.md"
 # Gap: the pool runs `engine.workers` threads (0: logical processors − 2, clamped to 2 to 8), the client starts it
-# from the key, and settings saves, screenshots and entity outfit loads (character, part and plug reading and
+# from the key, and settings saves, screenshots, entity outfit loads (character, part and plug reading and parsing,
+# one task per outfit), short sounds (a read stage and a decode stage, `high`, ENG-067) and streams run on it. A
+# stream (music, ambience and weather loops, the splash sound, front-end music) opens as a `high` task (a read stage,
+# then decoder set-up and a first chunk of 2 s), and its voice asks for a `high` refill once less than 1.5 s is
+# decoded ahead, so at least 1 s stays ahead while a refill waits up to 0.5 s for a worker (cs-audio mixer/feed.rs);
+# its compressed file is read whole at the open, not in chunks. In the client's world, effect bundles, their shapes,
+# effect plugs and weapon glows first used in play are `high` tasks, and the effect table with its `preload` rows is
+# one `blocking` task (ENG-067). The rest of the listed work does not: texture transcoding and mesh decoding run on
+# cs-render's own workers (ENG-040); zone, terrain, environment, layout, table and string parsing run on the frame
+# thread (ENG-041); glyph rasterisation is not a task; there is no per-file hot-reload validation (ENG-085). Stream
+# buffers are not charged to `memory.stream_mib`, which does not exist yet (ENG-061).
 status = "todo"
 implemented = [
     "crates/cs-engine/src/tasks.rs::worker_count",
@@ -3500,10 +3531,14 @@ implemented = [
     "crates/cs-engine/src/scene/entities/loader.rs::OutfitTasks",
     "crates/cs-client/src/capture/scene.rs::attach_tasks",
     "crates/cs-engine/src/sounds.rs::PooledSounds",
+    "crates/cs-audio/src/mixer/feed.rs::StreamRefill",
+    "crates/cs-engine/src/scene/world/effects/loader.rs::EffectTasks",
+    "crates/cs-engine/src/scene/world/effects/loader.rs::submit_preload",
 ]
 tested = [
     "cs-engine::tasks::tests::eng_042_automatic_workers_are_logical_processors_less_two_clamped_to_2_to_8",
     "cs-engine::sounds::tests::eng_068_a_first_play_returns_while_the_sound_loads_on_a_cs_worker",
+    "cs-engine::sounds::tests::aud_003_a_pooled_stream_stays_1_s_ahead_of_playback",
     "cs-engine::scene::entities::loader::tests::eng_042_outfit_loads_run_on_cs_worker_threads_with_or_without_a_host_pool",
     "cs-engine::scene::entities::tests::eng_040_entity_outfits_load_on_the_host_pool_without_entity_outfit_threads",
     "cs-engine::tasks::tests::eng_042_workers_are_named_cs_worker_n_and_run_tasks",
@@ -3713,6 +3748,7 @@ tested = [
     "cs-engine::scene::world::tests::eng_056_zone_entry_with_meshes_that_cannot_load_draws_nothing_for_them",
     "cs-client/tests/world_session/model_dimensions.rs::eng_077_zone_entry_streams_its_textures_behind_the_loading_screen",
     "cs-client/tests/world_session/model_dimensions.rs::eng_077_a_zone_mesh_that_fails_does_not_fail_the_entry",
+    "cs-engine::front_scene::tests::eng_056_a_wrong_kind_effect_plug_fails_on_the_pool_as_on_the_frame_thread",
 ]
 
 [id."ENG-057"]
@@ -3775,10 +3811,28 @@ tested = [
 
 [id."ENG-067"]
 file = "20-engine-core.md"
-implemented = ["crates/cs-engine/src/sets.rs"]
+implemented = [
+    "crates/cs-engine/src/sets.rs",
+    "crates/cs-engine/src/scene/world/effects/loader.rs::EffectTasks",
+    "crates/cs-engine/src/scene/world/effects/loader.rs::submit_preload",
+    "crates/cs-engine/src/scene/world/effects.rs::WorldEffects::poll_loads",
+    "crates/cs-engine/src/scene/world/effects.rs::EffectPreload",
+    "crates/cs-engine/src/scene/character.rs::Character::attach_world_effect",
+    "crates/cs-client/src/capture/scene.rs::Scene::tick_effect_preload",
+    "crates/cs-client/src/front/screens/loading.rs::FrontRuntime::wait_for_effect_preload",
+]
 tested = [
     "cs-client/tests/front_runtime.rs::eng_067_and_070_to_073_front_sets_and_completions",
     "cs-engine::sets::tests::eng_067_front_needs_map_to_their_class_and_set_and_a_released_set_drops_only_its_hold",
+    "cs-engine::scene::world::tests::eng_067_an_effect_first_used_in_play_starts_on_the_frame_its_mesh_is_resident",
+    "cs-engine::scene::world::tests::eng_067_a_waiting_effect_that_is_stopped_never_starts",
+    "cs-engine::scene::world::tests::eng_067_textures_not_ready_do_not_delay_the_start",
+    "cs-engine::scene::world::tests::eng_067_preload_rows_are_loaded_by_the_end_of_the_zone_entry_loading_screen",
+    "cs-engine::front_scene::tests::eng_067_a_hosted_scene_attaches_a_weapon_glow_once_its_assets_are_ready",
+    "cs-engine::front_scene::tests::eng_067_a_hosted_scene_attaches_an_effect_plug_once_its_assets_are_ready",
+    "cs-engine::front_scene::tests::eng_067_a_plug_effect_starts_once_its_meshes_are_resident",
+    "cs-engine::front_scene::tests::eng_056_a_wrong_kind_effect_plug_fails_on_the_pool_as_on_the_frame_thread",
+    "cs-client/tests/front_handover.rs::eng_067_the_zone_entry_loading_screen_waits_at_phase_effects_for_the_effect_preload",
 ]
 
 [id."ENG-068"]
@@ -3786,16 +3840,19 @@ file = "20-engine-core.md"
 # Gap: the client's short sounds (UI sounds and the hosted world's effect, character, bird, point and origin-weather
 # sounds) are read and decoded as `high` pool tasks (cs-engine sounds.rs PooledSounds); a play whose clip is not
 # ready waits on the mixer under its voice ID and starts when the clip is, within `engine.sound_late_max` of the
-# request, or is dropped and counted (Mixer::play_load, late_dropped). Streams (music, ambience and weather loops)
-# still open on the frame thread, so they are never late (ENG-041); the drop count is not yet in ENG-121's
-# statistics. A world on its private mixer (viewer, sound logs, captures) still decodes when asked, so its sound
-# starts do not depend on load times. Windows are built from layouts read at start-up (front/roles.rs
+# request, or is dropped and counted (Mixer::play_load, late_dropped); the drop count is not yet in ENG-121's
+# statistics. The deadline is applied to short sounds only: a stream (music, ambience and weather loops, the splash
+# sound, front-end music), which opens on the pool too, waits on the mixer under its voice ID until its first chunk
+# is decoded however long that takes, and stopping it there cancels it, fade or not (Mixer::play_feed). A world on
+# its private mixer (viewer, sound logs, captures) still decodes when asked, so its sound starts do not depend on
+# load times. Windows are built from layouts read at start-up (front/roles.rs
 # load_layouts), so opening one never waits for its layout, and its textures show placeholders until ready
 # (ENG-056).
 status = "todo"
 implemented = [
     "crates/cs-audio/src/mixer.rs::play_load",
     "crates/cs-audio/src/mixer.rs::start_late",
+    "crates/cs-audio/src/mixer.rs::play_feed",
     "crates/cs-audio/src/mixer/pcm.rs::LoadingClip",
     "crates/cs-engine/src/sounds.rs::PooledSounds",
     "crates/cs-engine/src/scene/world/audio.rs::host",
@@ -3807,6 +3864,7 @@ tested = [
     "cs-engine::sounds::tests::eng_068_a_first_play_returns_while_the_sound_loads_on_a_cs_worker",
     "cs-engine::sounds::tests::t_eng_10_a_pooled_sound_loaded_within_sound_late_max_plays_and_one_beyond_is_dropped",
     "cs-engine::scene::world::audio::tests::eng_068_a_hosted_world_loads_its_short_sounds_on_the_hosts_pool",
+    "cs-audio::mixer::tests::aud_003_a_stream_waiting_for_its_open_stops_fades_in_and_restarts_under_its_id",
     "cs-client::front::tests::eng_068_140_the_mixer_takes_sound_late_max",
     "cs-client::config::tests::eng_068_140_sound_late_max_has_its_default_and_range",
 ]
@@ -5567,12 +5625,19 @@ source = "auto"
 
 [id."FXR-100"]
 file = "24-effects-runtime.md"
-implemented = ["crates/cs-world/src/effects/table.rs"]
+implemented = [
+    "crates/cs-world/src/effects/table.rs",
+    "crates/cs-world/src/effects/table.rs::PreloadedEffects",
+    "crates/cs-engine/src/scene/world/effects.rs::EffectPreload",
+    "crates/cs-engine/src/scene/world/effects/loader.rs::EffectTasks",
+]
 tested = [
     "cs-world::effects::table::tests::t_fxr_11_effect_table_compiles_defaults_and_refuses_bad_rows",
     "cs-world::effects::table::tests::t_fxr_11_preload_lazy_loading_sound_and_trail",
+    "cs-engine::scene::world::tests::eng_067_an_effect_first_used_in_play_starts_on_the_frame_its_mesh_is_resident",
+    "cs-engine::scene::world::tests::eng_067_textures_not_ready_do_not_delay_the_start",
+    "cs-engine::scene::world::tests::eng_067_preload_rows_are_loaded_by_the_end_of_the_zone_entry_loading_screen",
 ]
-source = "auto"
 
 [id."FXR-101"]
 file = "24-effects-runtime.md"
@@ -5718,8 +5783,20 @@ tested = ["cs-audio::mixer::tests::aud_002_groups_switches_and_linear_background
 
 [id."AUD-003"]
 file = "25-audio.md"
-implemented = ["crates/cs-audio/src/output.rs", "crates/cs-audio/src/mixer.rs", "crates/cs-audio/src/decode/mod.rs"]
-tested = ["cs-audio::mixer::tests::aud_003_stream_decodes_in_bounded_blocks_and_reports_source_errors", "cs-audio::output::tests::t_aud_06_device_loss_retries_and_preserves_playback_with_allocation_free_callback"]
+implemented = [
+    "crates/cs-audio/src/output.rs",
+    "crates/cs-audio/src/mixer.rs",
+    "crates/cs-audio/src/mixer/feed.rs",
+    "crates/cs-audio/src/decode/mod.rs",
+    "crates/cs-engine/src/sounds.rs::PooledSounds",
+]
+tested = [
+    "cs-audio::mixer::tests::aud_003_stream_decodes_in_bounded_blocks_and_reports_source_errors",
+    "cs-audio::mixer::tests::aud_003_a_fed_stream_plays_only_what_workers_decoded_and_stays_1_s_ahead",
+    "cs-audio::mixer::tests::aud_003_a_stream_waiting_for_its_open_stops_fades_in_and_restarts_under_its_id",
+    "cs-engine::sounds::tests::aud_003_a_pooled_stream_stays_1_s_ahead_of_playback",
+    "cs-audio::output::tests::t_aud_06_device_loss_retries_and_preserves_playback_with_allocation_free_callback",
+]
 
 [id."AUD-010"]
 file = "25-audio.md"
@@ -14246,6 +14323,7 @@ file = "30-transport.md"
 implemented = [
     "crates/cs-net/src/lib.rs",
     "crates/cs-net/src/listener.rs",
+    "crates/cs-net/src/lib.rs::tune_socket",
 ]
 tested = ["cs-net::tests::net_004_connected_and_accepted_tcp_sockets_use_nodelay_and_keepalive"]
 
@@ -14321,6 +14399,10 @@ implemented = [
     "crates/cs-server/src/ops/registry.rs",
     "crates/cs-net/src/connection.rs",
     "crates/cs-server/src/net/session.rs",
+    "crates/cs-net/src/connection.rs::Outbox",
+    "crates/cs-net/src/connection.rs::wait_for_full",
+    "crates/cs-proto/protocol/messages.toml",
+    "crates/cs-server/src/net/session.rs::send",
 ]
 tested = [
     "cs-proto/tests/m5_messages.rs::lim_011_and_net_032_metadata_for_all_catalogue_ids",
@@ -14328,6 +14410,8 @@ tested = [
     "cs-net::connection::tests::net_032_reliable_server_publications_survive_pressure_in_order",
     "cs-net::connection::tests::net_032_exhausted_reliable_reserve_waits_for_the_configured_deadline",
     "cs-server/tests/world/network.rs::net_032_world_entry_recovers_from_a_full_reliable_queue",
+    "cs-net/tests/transport.rs::t_net_04_nonreading_peer_saturates_outbound_queue",
+    "cs-net::connection::tests::queue_timeout_closes_a_reader_that_makes_progress_every_4_9_seconds",
 ]
 
 [id."NET-033"]
@@ -14356,6 +14440,8 @@ implemented = [
     "crates/cs-client/src/startup.rs",
     "crates/cs-server/src/content.rs",
     "crates/cs-server/src/net/mod.rs",
+    "crates/cs-client/src/front/screens/login.rs::login_hello",
+    "crates/cs-server/src/net/mod.rs::release_hello",
 ]
 tested = [
     "cs-client/tests/front_login.rs::t_ses_002_different_number_disconnects_both_roles",
@@ -14440,6 +14526,9 @@ implemented = [
     "crates/cs-proto/src/metadata.rs",
     "crates/cs-proto/protocol/codegen.rs",
     "crates/cs-server/src/net/session.rs",
+    "crates/cs-server/src/net/session.rs::state_check",
+    "crates/cs-server/src/net/session.rs::begin_world_departure",
+    "crates/cs-proto/protocol/messages.toml",
 ]
 tested = [
     "cs-proto::metadata::tests::ses_030_entering_drops_in_world_only_requests_like_zone_loading",
@@ -14479,6 +14568,9 @@ implemented = [
     "crates/cs-proto/protocol/codegen.rs",
     "crates/cs-server/src/world/session.rs",
     "crates/cs-server/src/net/session.rs",
+    "crates/cs-proto/protocol/messages.toml",
+    "crates/cs-server/src/net/session.rs::state_check",
+    "crates/cs-client/src/net/runtime.rs",
 ]
 tested = [
     "cs-proto::metadata::tests::ses_030_entering_drops_in_world_only_requests_like_zone_loading",
@@ -14493,22 +14585,28 @@ tested = [
     "cs-server/tests/unit_session.rs::msg_003_sweep_in_world",
     "cs-server/tests/unit_session.rs::msg_003_sweep_departing",
     "cs-server/tests/unit_session.rs::msg_003_sweep_left_world",
+    "cs-proto/tests/m5_messages.rs::t_msg_04_all_ids_and_states_and_ses_030_transitions",
+    "cs-server/tests/world/network.rs::t_ses_05_world_states_reject_and_drop_stale_movement",
 ]
 
 [id."MSG-004"]
 file = "32-messages.md"
 implemented = ["crates/cs-proto/protocol/messages.toml", "crates/cs-server/src/world/session.rs::dispatch", "crates/cs-server/src/zone/input.rs"]
-tested = ["cs-server/tests/zone/combat.rs::wld_032_dead_player_requests_are_dropped_and_logout_works", "cs-server/tests/world/items.rs::t_isv_05_and_msg_004_destroy_use_cooldown_and_dead_requests", "cs-proto/tests/skill_messages.rs::t_msg_04_18_dead_skill_requests_continue_drop_or_get_their_reply", "cs-proto/tests/m10_messages.rs::t_msg_04_52_62_dead_m10_requests_have_the_specified_disposition", "cs-server/tests/unit_session.rs::msg_004_sweep_dead"]
+tested = ["cs-server/tests/zone/combat.rs::wld_032_dead_player_requests_are_dropped_and_logout_works", "cs-server/tests/world/items.rs::t_isv_05_and_msg_004_destroy_use_cooldown_and_dead_requests", "cs-proto/tests/skill_messages.rs::t_msg_04_18_dead_skill_requests_continue_drop_or_get_their_reply", "cs-server/tests/unit_session.rs::msg_004_sweep_dead"]
 
 [id."MSG-020"]
 file = "32-messages.md"
 implemented = [
     "crates/cs-client/src/session/items.rs",
     "crates/cs-server/src/net/session.rs",
+    "crates/cs-proto/protocol/messages.toml",
+    "crates/cs-server/src/net/session.rs::state_check",
 ]
 tested = [
     "cs-client/tests/world_session.rs::item_timeline_round_trips_through_the_world_port",
     "cs-server/tests/world/network.rs::ses_030_entering_drops_world_requests_across_message_ranges",
+    "cs-proto/tests/item_messages.rs::t_msg_02_04_11_item_catalogue_directions_states_and_classes",
+    "cs-server/tests/world/network.rs::t_ses_05_world_states_reject_and_drop_stale_movement",
 ]
 
 [id."MSG-021"]
@@ -14539,8 +14637,8 @@ tested = ["cs-proto/tests/item_messages.rs::t_msg_04_13_dead_item_requests_conti
 
 [id."MSG-090"]
 file = "32-messages.md"
-implemented = ["crates/cs-server/src/net/session.rs"]
-tested = ["cs-server/tests/world/network.rs::ses_030_entering_drops_world_requests_across_message_ranges", "cs-proto::metadata::tests::msg_090_companion_range_is_valid_only_in_world"]
+implemented = ["crates/cs-server/src/net/session.rs", "crates/cs-proto/protocol/messages.toml", "crates/cs-server/src/net/session.rs::state_check"]
+tested = ["cs-server/tests/world/network.rs::ses_030_entering_drops_world_requests_across_message_ranges", "cs-proto::metadata::tests::msg_090_companion_range_is_valid_only_in_world", "cs-proto/tests/m13_messages.rs::t_msg_04_65_68_69_73_74_77_78_m13_states_and_classes", "cs-client/tests/net_session/m13.rs::t_msg_68_73_77_m13_wrong_state_and_malformed_requests_close_the_connection"]
 
 [id."MSG-091"]
 file = "32-messages.md"
@@ -14590,10 +14688,13 @@ tested = ["cs-server/tests/zone/familiars.rs::t_msg_67_struck_companion_vitals_a
 [id."MSG-060"]
 file = "32-messages.md"
 implemented = [
-    "crates/cs-proto/src/m10.rs",
+    "crates/cs-server/src/zone/objects.rs",
     "crates/cs-server/src/net/session.rs",
+    "crates/cs-proto/protocol/messages.toml",
+    "crates/cs-server/src/net/session.rs::state_check",
+    "crates/cs-server/src/zone/events/mod.rs",
 ]
-tested = ["cs-server/tests/world/network.rs::ses_030_entering_drops_world_requests_across_message_ranges", "cs-proto::metadata::tests::msg_060_npc_quest_and_party_range_is_valid_only_in_world", "cs-proto::m10::tests::msg_060_dead_quest_start_and_object_use_are_refused_and_answers_are_dropped"]
+tested = ["cs-server/tests/world/network.rs::ses_030_entering_drops_world_requests_across_message_ranges", "cs-proto::metadata::tests::msg_060_npc_quest_and_party_range_is_valid_only_in_world", "cs-proto/tests/m10_messages.rs::t_msg_04_50_55_60_77_m10_states_classes_and_reliability", "cs-server/tests/unit_server/services.rs::msg_060_dead_warp_choice_and_object_use_are_refused_and_move_nothing", "cs-server/tests/unit_server/npc_events.rs::nqs_007_dead_quest_choice_from_an_open_list_is_ignored"]
 
 [id."MSG-061"]
 file = "32-messages.md"
@@ -14607,7 +14708,7 @@ tested = ["cs-server/tests/zone/dialogues.rs::t_nqs_02_replaced_invalid_late_and
 
 [id."MSG-063"]
 file = "32-messages.md"
-implemented = ["crates/cs-proto/protocol/messages.toml", "crates/cs-proto/src/m10.rs", "crates/cs-server/src/zone/events/dialogue.rs"]
+implemented = ["crates/cs-proto/protocol/messages.toml", "crates/cs-server/src/zone/events/dialogue.rs"]
 tested = ["cs-proto/tests/m10_messages.rs::t_msg_50_rejects_invalid_fields_but_accepts_contextual_values", "cs-proto/tests/m10_messages.rs::t_msg_50_rejects_oversized_lists_strings_and_nested_fields", "cs-server/tests/zone/dialogues.rs::t_nqs_02_replaced_invalid_late_and_replayed_tokens"]
 
 [id."MSG-064"]
@@ -14631,8 +14732,11 @@ implemented = [
     "crates/cs-client/src/m11/runtime.rs",
     "crates/cs-client/src/session/social.rs",
     "crates/cs-server/src/net/session.rs",
+    "crates/cs-proto/protocol/messages.toml",
+    "crates/cs-server/src/net/session.rs::state_check",
+    "crates/cs-server/src/zone/social.rs",
 ]
-tested = ["cs-server/tests/world/network.rs::ses_030_entering_drops_world_requests_across_message_ranges", "cs-proto::metadata::tests::msg_050_clan_and_social_ranges_are_valid_only_in_world"]
+tested = ["cs-server/tests/world/network.rs::ses_030_entering_drops_world_requests_across_message_ranges", "cs-proto::metadata::tests::msg_050_clan_and_social_ranges_are_valid_only_in_world", "cs-proto/tests/m11_messages.rs::t_msg_02_40_m11_ids_direction_states_classes_and_reliability", "cs-proto/tests/m11_messages.rs::t_msg_04_css_144_dead_social_requests_follow_their_feature_rules", "cs-client/tests/net_session/live.rs::t_msg_40_41_m11_wrong_state_and_malformed_requests_close_the_connection"]
 
 [id."MSG-051"]
 file = "32-messages.md"
@@ -14656,10 +14760,11 @@ tested = ["cs-server/tests/zone/clans.rs::t_css_02_creation_order_money_fold_and
 
 [id."MSG-030"]
 file = "32-messages.md"
-implemented = ["crates/cs-server/src/net/session.rs"]
+implemented = ["crates/cs-server/src/net/session.rs", "crates/cs-proto/protocol/messages.toml", "crates/cs-server/src/net/session.rs::state_check", "crates/cs-server/src/world/session.rs"]
 tested = [
     "cs-proto/tests/war_messages.rs::msg_030_application_bounds_are_decodable_for_typed_refusal",
     "cs-server/tests/world/network.rs::ses_030_entering_drops_world_requests_across_message_ranges",
+    "cs-proto/tests/war_messages.rs::t_msg_30_war_messages_round_trip_at_their_bounds",
 ]
 
 [id."MSG-031"]
@@ -14685,10 +14790,12 @@ tested = ["cs-proto/tests/war_messages.rs::t_msg_30_war_messages_round_trip_at_t
 [id."MSG-140"]
 file = "32-messages.md"
 implemented = [
-    "crates/cs-proto/src/m10.rs",
     "crates/cs-server/src/net/session.rs",
+    "crates/cs-proto/protocol/messages.toml",
+    "crates/cs-server/src/net/session.rs::state_check",
+    "crates/cs-server/src/zone/helper.rs",
 ]
-tested = ["cs-server/tests/world/network.rs::ses_030_entering_drops_world_requests_across_message_ranges", "cs-proto::metadata::tests::msg_140_helper_range_is_in_world_and_town_result_is_valid_while_a_zone_loads", "cs-proto::m10::tests::msg_140_dead_town_return_is_answered_dead_and_recommend_continues"]
+tested = ["cs-server/tests/world/network.rs::ses_030_entering_drops_world_requests_across_message_ranges", "cs-proto::metadata::tests::msg_140_helper_range_is_in_world_and_town_result_is_valid_while_a_zone_loads", "cs-server/tests/zone/helper.rs::t_hls_01_town_checks_order_and_reports_one_result", "cs-server/tests/zone/helper.rs::t_hls_02_town_point_precedence_fallback_and_warp_order"]
 
 [id."MSG-141"]
 file = "32-messages.md"
@@ -14702,13 +14809,13 @@ tested = ["cs-server/tests/zone/helper.rs::t_hls_01_town_checks_order_and_report
 
 [id."MSG-143"]
 file = "32-messages.md"
-implemented = ["crates/cs-proto/protocol/messages.toml", "crates/cs-proto/src/m10.rs", "crates/cs-net/src/connection/read.rs", "crates/cs-server/src/zone/helper.rs"]
+implemented = ["crates/cs-proto/protocol/messages.toml", "crates/cs-net/src/connection/read.rs", "crates/cs-server/src/zone/helper.rs"]
 tested = ["cs-proto/tests/m10_messages.rs::t_msg_60_rejects_invalid_money_multiplier_and_unknown_town_code", "cs-server/tests/zone/helper.rs::t_hls_03_recommend_visible_player_once_per_cooldown_without_reply"]
 
 [id."MSG-080"]
 file = "32-messages.md"
-implemented = ["crates/cs-server/src/net/session.rs"]
-tested = ["cs-server/tests/world/network.rs::ses_030_entering_drops_world_requests_across_message_ranges", "cs-proto::metadata::tests::msg_080_stall_and_mall_range_is_valid_only_in_world"]
+implemented = ["crates/cs-server/src/net/session.rs", "crates/cs-proto/protocol/messages.toml", "crates/cs-server/src/net/session.rs::state_check"]
+tested = ["cs-server/tests/world/network.rs::ses_030_entering_drops_world_requests_across_message_ranges", "cs-proto::metadata::tests::msg_080_stall_and_mall_range_is_valid_only_in_world", "cs-proto/tests/m13_messages.rs::t_msg_04_65_68_69_73_74_77_78_m13_states_and_classes", "cs-client/tests/net_session/m13.rs::t_msg_68_73_77_m13_wrong_state_and_malformed_requests_close_the_connection"]
 
 [id."MSG-081"]
 file = "32-messages.md"
@@ -14753,8 +14860,8 @@ tested = ["cs-server/tests/world/stalls.rs::t_mcs_01_setup_refusal_order_and_pla
 
 [id."MSG-150"]
 file = "32-messages.md"
-implemented = ["crates/cs-server/src/net/session.rs"]
-tested = ["cs-server/tests/world/network.rs::ses_030_entering_drops_world_requests_across_message_ranges", "cs-proto::metadata::tests::msg_150_item_extras_range_is_valid_only_in_world"]
+implemented = ["crates/cs-server/src/net/session.rs", "crates/cs-proto/protocol/messages.toml", "crates/cs-server/src/net/session.rs::state_check"]
+tested = ["cs-server/tests/world/network.rs::ses_030_entering_drops_world_requests_across_message_ranges", "cs-proto::metadata::tests::msg_150_item_extras_range_is_valid_only_in_world", "cs-proto/tests/m13_messages.rs::t_msg_04_65_68_69_73_74_77_78_m13_states_and_classes", "cs-client/tests/net_session/m13.rs::t_msg_68_73_77_m13_wrong_state_and_malformed_requests_close_the_connection"]
 
 [id."MSG-151"]
 file = "32-messages.md"
@@ -14821,8 +14928,8 @@ tested = ["cs-server/tests/zone/item_extras.rs::t_ixs_05_showcase_event_award_ru
 
 [id."MSG-160"]
 file = "32-messages.md"
-implemented = ["crates/cs-server/src/net/session.rs"]
-tested = ["cs-server/tests/world/network.rs::ses_030_entering_drops_world_requests_across_message_ranges", "cs-proto::metadata::tests::msg_160_board_and_scene_range_is_valid_only_in_world"]
+implemented = ["crates/cs-server/src/net/session.rs", "crates/cs-proto/protocol/messages.toml", "crates/cs-server/src/net/session.rs::state_check"]
+tested = ["cs-server/tests/world/network.rs::ses_030_entering_drops_world_requests_across_message_ranges", "cs-proto::metadata::tests::msg_160_board_and_scene_range_is_valid_only_in_world", "cs-proto/tests/m13_messages.rs::t_msg_04_65_68_69_73_74_77_78_m13_states_and_classes", "cs-client/tests/net_session/m13.rs::t_msg_68_73_77_m13_wrong_state_and_malformed_requests_close_the_connection"]
 
 [id."MSG-161"]
 file = "32-messages.md"
@@ -15183,7 +15290,7 @@ tested = ["cs-server/tests/zone/combat.rs::t_wld_12_seeded_swings_reach_interval
 [id."WLD-032"]
 file = "43-world.md"
 implemented = ["crates/cs-server/src/zone/npc/death.rs", "crates/cs-server/src/world/session.rs", "crates/cs-proto/protocol/messages.toml"]
-tested = ["cs-server/tests/zone/combat.rs::wld_032_dead_player_requests_are_dropped_and_logout_works", "cs-proto/tests/item_messages.rs::t_msg_04_13_dead_item_requests_continue_drop_or_get_their_reply", "cs-proto/tests/m10_messages.rs::t_msg_04_52_62_dead_m10_requests_have_the_specified_disposition", "cs-proto/tests/m11_messages.rs::t_msg_04_css_144_dead_social_requests_follow_their_feature_rules", "cs-server/tests/unit_session.rs::msg_004_sweep_dead"]
+tested = ["cs-server/tests/zone/combat.rs::wld_032_dead_player_requests_are_dropped_and_logout_works", "cs-proto/tests/item_messages.rs::t_msg_04_13_dead_item_requests_continue_drop_or_get_their_reply", "cs-proto/tests/m11_messages.rs::t_msg_04_css_144_dead_social_requests_follow_their_feature_rules", "cs-server/tests/unit_session.rs::msg_004_sweep_dead"]
 
 [id."WLD-033"]
 file = "43-world.md"
@@ -16013,6 +16120,7 @@ implemented = [
     "crates/cs-server/src/zone/ground/mod.rs",
     "crates/cs-server/src/content.rs",
     "crates/cs-profile/src/engine/item_server.rs",
+    "crates/cs-proto/protocol/messages.toml",
 ]
 tested = [
     "cs-server::inventory::tests::t_isv_01_area_kinds_and_free_place_order",
@@ -16020,6 +16128,8 @@ tested = [
     "cs-server::inventory::tests::isv_151_drop_entry_indices_allow_256_entries_per_table",
     "cs-server::inventory::tests::isv_151_service_recipe_limit_applies_per_service",
     "cs-server::inventory::tests::isv_151_production_limit_applies_to_the_whole_table",
+    "cs-proto/tests/item_messages.rs::t_msg_11_item_decoder_rejects_every_oversize_list_and_text",
+    "cs-server::zone::ground::roll::tests::t_isv_12_tables_roll_depth_first_at_configured_rates",
 ]
 
 [file."47-skills-server.md"]
@@ -16478,7 +16588,7 @@ tested = ["cs-server::t_nqs_01_talk_dispatch_and_single_use_quest_list", "cs-ser
 [id."NQS-007"]
 file = "48-npc-quest-party-server.md"
 implemented = ["crates/cs-proto/protocol/messages.toml", "crates/cs-server/src/zone/inventory/windows.rs::npc_window_request", "crates/cs-server/src/zone/events/dialogue.rs::prompt_answer", "crates/cs-server/src/zone/events/quests.rs::quest_request", "crates/cs-server/src/zone/objects.rs::use_object", "crates/cs-server/src/zone/events/dialogue.rs::close_on_death"]
-tested = ["cs-server::t_nqs_01_talk_dispatch_and_single_use_quest_list", "cs-server::t_nqs_12_stat_reset_quote_refusals_and_skill_dispatch", "cs-server::nqs_007_dead_character_allow_drop_and_refuse_matrix"]
+tested = ["cs-server::t_nqs_01_talk_dispatch_and_single_use_quest_list", "cs-server::t_nqs_12_stat_reset_quote_refusals_and_skill_dispatch", "cs-server::nqs_007_dead_character_allow_drop_and_refuse_matrix", "cs-server/tests/unit_server/services.rs::msg_060_dead_warp_choice_and_object_use_are_refused_and_move_nothing", "cs-server/tests/unit_server/npc_events.rs::nqs_007_dead_quest_choice_from_an_open_list_is_ignored"]
 
 [id."NQS-010"]
 file = "48-npc-quest-party-server.md"
@@ -16710,7 +16820,7 @@ tested = ["cs-formats::t_svd_03_reads_every_spawn_field_and_trigger", "cs-format
 [id."NQS-101"]
 file = "48-npc-quest-party-server.md"
 implemented = ["crates/cs-server/src/zone/objects.rs::use_object", "crates/cs-server/src/zone/objects.rs::save_bind"]
-tested = ["cs-server::t_nqs_13_lever_bind_and_saved_respawn", "cs-server::t_nqs_13_warp_modes_stale_choices_and_reply_order", "cs-server::nqs_101_102_103_objects_bind_lever_and_saved_respawn", "cs-server::nqs_101_warp_object_refuses_another_nation"]
+tested = ["cs-server::t_nqs_13_lever_bind_and_saved_respawn", "cs-server::t_nqs_13_warp_modes_stale_choices_and_reply_order", "cs-server::nqs_101_102_103_objects_bind_lever_and_saved_respawn", "cs-server::nqs_101_warp_object_refuses_another_nation", "cs-server/tests/unit_server/services.rs::msg_060_dead_warp_choice_and_object_use_are_refused_and_move_nothing"]
 
 [id."NQS-102"]
 file = "48-npc-quest-party-server.md"
@@ -16746,7 +16856,7 @@ tested = ["cs-server::wld_041_world_weather_game_hour_lock_and_checkpoint", "cs-
 
 [id."NQS-113"]
 file = "48-npc-quest-party-server.md"
-implemented = ["crates/cs-formats/src/events/references.rs", "crates/cs-pack/src/validate/server_data.rs", "crates/cs-profile/src/engine/c6.rs", "crates/cs-server-data/src/events/mod.rs", "crates/cs-server/src/world/schedules.rs", "crates/cs-server/src/zone/events/world.rs", "crates/cs-profile/src/engine/c6/schedules.toml", "crates/cs-server/src/world/schedules.rs::tick", "crates/cs-server/src/zone/events/world.rs::run_world_event"]
+implemented = ["crates/cs-formats/src/events/references.rs", "crates/cs-pack/src/validate/server_data.rs", "crates/cs-profile/src/engine/c6.rs", "crates/cs-server-data/src/events/mod.rs", "crates/cs-server/src/world/schedules.rs", "crates/cs-server/src/zone/events/world.rs", "crates/cs-profile/src/engine/c6/schedules.toml", "crates/cs-server/src/world/schedules.rs::tick", "crates/cs-server/src/zone/events/world.rs::run_world_event", "crates/cs-server-data/src/events/graph.rs::diagnose"]
 tested = ["cs-pack/tests/cli/server_data.rs::nqs_113_build_checks_transitive_schedule_events_in_world_context", "cs-formats::events::references::tests::local_event_references_take_precedence_over_the_global_set", "cs-formats::events::references::tests::schedule_checks_fallbacks_and_allows_cycles", "cs-profile::engine::c6::tests::all_c6_tables_are_registered_with_roles_and_limits", "cs-profile::engine::c6::tests::quest_steps_round_trip_records_and_compound_key", "cs-server::world::schedules::tests::t_nqs_14_schedule_slots_follow_each_of_the_five_clocks", "cs-server::t_nqs_14_schedule_slots_follow_each_of_the_five_clocks", "cs-server::t_nqs_16_world_commands_at_their_minimum_levels"]
 
 [id."NQS-114"]
@@ -18856,10 +18966,12 @@ file = "70-hosting.md"
 implemented = [
     "docs/hosting.md",
     "crates/cs-launcher/src/realms.rs",
+    "crates/cs-launcher/src/update/build.rs",
 ]
 tested = [
     "cs-launcher/tests/headless.rs::t_lch_01_realm_without_a_build_host_requires_a_launcher_default",
     "cs-launcher/tests/updater.rs::t_lch_01_installs_and_rechecks_a_build_from_the_default_host",
+    "cs-launcher/tests/headless.rs::refresh_compares_effective_build_trust_when_adding_or_removing_the_pair",
 ]
 
 [id."OPS-010"]
@@ -18885,8 +18997,10 @@ file = "70-hosting.md"
 implemented = [
     "docs/hosting.md",
     "crates/cs-client/src/main.rs",
+    "crates/cs-pack/src/releases.rs",
+    "crates/cs-launcher/src/update/build.rs",
 ]
-tested = ["cs-client/tests/launcher_startup.rs::pkg_062_formats_prints_the_admitted_table_without_starting_the_client"]
+tested = ["cs-client/tests/launcher_startup.rs::pkg_062_formats_prints_the_admitted_table_without_starting_the_client", "cs-launcher/tests/updater.rs::pkg_062_installs_unedited_client_formats_output"]
 status = "deferred"
 reason = "The hosting guide documents the format export. T-OPS-03 still needs publishing and play on fresh Windows, Linux and macOS hosts."
 

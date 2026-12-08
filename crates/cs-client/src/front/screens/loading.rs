@@ -17,7 +17,8 @@ use crate::front::{
 /// Load request IDs of zone assets in the loading tracker, apart from other requests' IDs.
 const ZONE_ASSET_IDS: u64 = 1 << 63;
 
-/// A texture or mesh zone entry requested (ENG-077), whose state the loading screen reads each frame.
+/// A texture or mesh zone entry requested (ENG-077), or the world set's effect preload (ENG-067), whose state the
+/// loading screen reads each frame.
 pub trait ZoneAsset: Send {
     /// `Ready` once resident; `Failed` also counts as done, since the asset then has its stand-in (ENG-056): a
     /// texture its placeholder, a mesh nothing drawn.
@@ -41,6 +42,12 @@ impl ZoneAsset for cs_render::mesh::MeshHandle {
             cs_render::mesh::MeshLoadState::Ready => LoadState::Ready,
             cs_render::mesh::MeshLoadState::Failed => LoadState::Failed,
         }
+    }
+}
+
+impl ZoneAsset for cs_engine::scene::PreloadProgress {
+    fn load_state(&self) -> LoadState {
+        self.state()
     }
 }
 
@@ -128,16 +135,28 @@ impl FrontRuntime {
         &mut self,
         assets: impl IntoIterator<Item = (T, u64)>,
     ) {
+        self.wait_for_assets(LoadingPhase::Zone, assets);
+    }
+
+    /// Makes the loading screen wait for the world set's effect preload (FXR-100, ENG-067): a `blocking` request of
+    /// phase `effects` (GST-153), weighted by `size` (ENG-072), done once ready or failed. A failed preload does not
+    /// fail zone entry: its rows then have no visual (ENG-056). Outside a loading screen nothing waits.
+    pub fn wait_for_effect_preload<T: ZoneAsset + 'static>(&mut self, preload: T, size: u64) {
+        self.wait_for_assets(LoadingPhase::Effects, [(preload, size)]);
+    }
+
+    fn wait_for_assets<T: ZoneAsset + 'static>(
+        &mut self,
+        phase: LoadingPhase,
+        assets: impl IntoIterator<Item = (T, u64)>,
+    ) {
         let Some(zone) = &mut self.zone_loading else {
             return;
         };
         for (asset, size) in assets {
             let id = ZONE_ASSET_IDS | zone.asset_requests;
             zone.asset_requests += 1;
-            if self
-                .loading
-                .request(id, LoadClass::Blocking(LoadingPhase::Zone), size)
-            {
+            if self.loading.request(id, LoadClass::Blocking(phase), size) {
                 zone.assets.push((id, Box::new(asset)));
             }
         }

@@ -766,6 +766,19 @@ impl PlaceholderWorld {
         size: cs_platform::window::PixelSize,
         video: cs_engine::front_scene::SelectVideo,
     ) -> cs_engine::assets::Result<Option<Self>> {
+        Self::load_zone_with(player, assets, options, size, video, None)
+    }
+
+    /// [`Self::load_zone`] whose effects take the effect table and its `preload` rows from the world set's
+    /// `preload`, loaded on the first loading screen after entering the world (FXR-100, ENG-067).
+    pub fn load_zone_with(
+        player: &WorldPlayer,
+        assets: &mut cs_engine::assets::Assets,
+        options: cs_render::RenderOptions,
+        size: cs_platform::window::PixelSize,
+        video: cs_engine::front_scene::SelectVideo,
+        preload: Option<&cs_engine::scene::EffectPreload>,
+    ) -> cs_engine::assets::Result<Option<Self>> {
         let Some(zones) = cs_engine::scene::zones_for_release(&assets.resolver, &assets.profile)? else {
             return Ok(None);
         };
@@ -773,7 +786,7 @@ impl PlaceholderWorld {
         // markers) is recorded, so the loading screen holds `ZoneReady` until each is resident or failed.
         assets.textures.start_recording();
         assets.start_mesh_recording();
-        let world = Self::enter_zone(player, &zones, assets, options, size, video);
+        let world = Self::enter_zone(player, &zones, assets, options, size, video, preload);
         let textures = assets.textures.finish_recording();
         let meshes = assets.finish_mesh_recording();
         let mut world = world?;
@@ -800,6 +813,7 @@ impl PlaceholderWorld {
         options: cs_render::RenderOptions,
         size: cs_platform::window::PixelSize,
         video: cs_engine::front_scene::SelectVideo,
+        preload: Option<&cs_engine::scene::EffectPreload>,
     ) -> cs_engine::assets::Result<Self> {
         use cs_engine::scene::{WorldEntry, WorldScene, camera::Camera};
 
@@ -823,6 +837,11 @@ impl PlaceholderWorld {
         let mut scene = scene.ok_or("the placeholder world did not load")?;
         // AUD-001: every world sound plays on the client's one output mixer.
         scene.use_host_mixer();
+        // ENG-041, ENG-067: effects first used in play load on the client's worker pool.
+        scene.use_host_pool();
+        if let Some(preload) = preload {
+            scene.use_effect_preload(preload);
+        }
         scene.set_audio_nation(player.character.summary.nation);
         // WRN-001: the view distance applies on entering the zone and every frame after.
         scene.apply_video(video);

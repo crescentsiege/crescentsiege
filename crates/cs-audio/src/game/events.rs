@@ -15,7 +15,7 @@ use crate::{
     PcmSource,
     decode::{SoundCache, StreamDecoder},
     listener::{Attenuation, Listener},
-    mixer::{Clip, ClipLoad, Group, Mixer, Play, VoiceId, VoiceTarget},
+    mixer::{Clip, ClipLoad, Group, Mixer, Play, StreamLoad, VoiceId, VoiceTarget},
 };
 
 use super::log::SoundProbe;
@@ -70,7 +70,11 @@ pub trait SoundAssets {
     /// The short sound's clip, or the load that gives it when the provider reads and decodes off the frame thread
     /// (ENG-068); [`Mixer::play_load`] plays either.
     fn clip(&mut self, asset: &str) -> io::Result<ClipLoad>;
-    fn stream(&mut self, asset: &str) -> io::Result<Box<dyn PcmSource>>;
+
+    /// A stream for one play: a decoder, or a feed opened and decoded ahead off the frame thread when the provider
+    /// has a worker pool (AUD-003); [`Mixer::play_stream_load`] plays either. `looping` is the play's
+    /// ([`Play::loops`]), which a feed's decoder follows.
+    fn stream(&mut self, asset: &str, looping: bool) -> io::Result<StreamLoad>;
 }
 
 /// Decode short sounds once per asset and open an independent decoder for each stream.
@@ -101,8 +105,9 @@ impl<R: FnMut(&str) -> io::Result<Arc<[u8]>>> SoundAssets for DecodedAssets<R> {
         Clip::new(buffer).map(ClipLoad::Ready)
     }
 
-    fn stream(&mut self, asset: &str) -> io::Result<Box<dyn PcmSource>> {
-        Ok(Box::new(StreamDecoder::new((self.read)(asset)?)?))
+    fn stream(&mut self, asset: &str, _looping: bool) -> io::Result<StreamLoad> {
+        let source: Box<dyn PcmSource> = Box::new(StreamDecoder::new((self.read)(asset)?)?);
+        Ok(source.into())
     }
 }
 
@@ -209,7 +214,8 @@ impl<'a> SoundPlayback<'a> {
             return Ok(None);
         }
         play.max_instances = max_instances;
-        let voice = self.mixer.play_stream(play, self.assets.stream(asset)?)?;
+        let stream = self.assets.stream(asset, play.loops())?;
+        let voice = self.mixer.play_stream_load(play, stream)?;
         self.record(play, voice);
         Ok(voice)
     }
@@ -284,8 +290,9 @@ pub(super) mod tests {
             Ok(Pcm::new([0.25, 0.5, 0.75]).clip().into())
         }
 
-        fn stream(&mut self, _asset: &str) -> io::Result<Box<dyn PcmSource>> {
-            Ok(Box::new(Pcm::new([0.25; 3])))
+        fn stream(&mut self, _asset: &str, _looping: bool) -> io::Result<StreamLoad> {
+            let source: Box<dyn PcmSource> = Box::new(Pcm::new([0.25; 3]));
+            Ok(source.into())
         }
     }
 

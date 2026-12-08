@@ -696,3 +696,222 @@ fn eng_068_waiting_plays_stop_follow_the_switches_and_drop_failed_loads() {
             .is_err()
     );
 }
+
+/// A source that counts its reads, to show which side of a feed decodes.
+struct CountedSource {
+    pcm: Pcm,
+    reads: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl PcmSource for CountedSource {
+    fn sample_rate(&self) -> u32 {
+        SAMPLE_RATE
+    }
+    fn channels(&self) -> u16 {
+        1
+    }
+    fn loop_points(&self) -> Option<Range<u64>> {
+        self.pcm.points.clone()
+    }
+    fn read_frames(&mut self, destination: &mut [f32]) -> io::Result<usize> {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.pcm.read_frames(destination)
+    }
+    fn seek_frame(&mut self, frame: u64) -> io::Result<()> {
+        self.pcm.seek_frame(frame)
+    }
+}
+
+/// A feed whose refills wait in a queue until the test, standing in for a worker, runs them.
+struct Worker {
+    refills: Arc<std::sync::Mutex<Vec<StreamRefill>>>,
+}
+
+impl Worker {
+    fn new() -> Self {
+        Self {
+            refills: Arc::default(),
+        }
+    }
+
+    fn feed(&self, looping: bool) -> (StreamFeed, StreamFill) {
+        let refills = Arc::clone(&self.refills);
+        StreamFeed::new(
+            looping,
+            Arc::new(move |refill| refills.lock().unwrap().push(refill)),
+        )
+    }
+
+    /// Runs the queued refills; returns how many there were.
+    fn run(&self) -> usize {
+        let refills = std::mem::take(&mut *self.refills.lock().unwrap());
+        let count = refills.len();
+        refills.into_iter().for_each(StreamRefill::run);
+        count
+    }
+}
+
+fn counted(pcm: Pcm) -> (Box<dyn PcmSource>, Arc<std::sync::atomic::AtomicUsize>) {
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let source = CountedSource {
+        pcm,
+        reads: Arc::clone(&reads),
+    };
+    (Box::new(source), reads)
+}
+
+/// AUD-003, ENG-042: a fed stream's voice ID is returned at once and the voice waits, silent, until a worker has
+/// opened it; from then on rendering only copies what workers decoded, which stays at least `STREAM_AHEAD` ahead
+/// of playback while refills run as the voice asks for them. Loop points and the end of a stream that does not
+/// loop play as on a decoder the mixer pulls from.
+#[test]
+fn aud_003_a_fed_stream_plays_only_what_workers_decoded_and_stays_1_s_ahead() {
+    use std::sync::atomic::Ordering;
+
+    let mut mixer = mixer();
+    let worker = Worker::new();
+    let play = Play::new(1, VoiceTarget::Stream { slot: 10 }, Group::Music);
+    let (feed, fill) = worker.feed(play.loops());
+    let mut pcm = Pcm::new([0.125, 0.25, 0.5, 0.75]);
+    pcm.points = Some(1..3);
+    let (source, reads) = counted(pcm);
+    let id = mixer.play_feed(play, feed).unwrap().unwrap();
+    assert!(mixer.is_playing(id));
+    assert_eq!((mixer.opening(), mixer.voice_counts().0), (1, 0));
+    assert_eq!(
+        render::<2>(&mut mixer),
+        [ZERO; 2],
+        "nothing plays before the open"
+    );
+
+    fill.open(Ok(source)).unwrap();
+    let opened = reads.load(Ordering::Relaxed);
+    assert!(opened > 0);
+    assert!(mixer.stream_ahead(id).unwrap() >= STREAM_AHEAD);
+    assert_eq!(
+        render::<6>(&mut mixer),
+        [[0.125; 2], [0.25; 2], [0.5; 2], [0.25; 2], [0.5; 2], [0.25; 2]],
+        "starts from the beginning and wraps at the loop end"
+    );
+    assert_eq!(mixer.opening(), 0);
+
+    // Ten seconds of playback in 0.1 s steps: the voice asks for refills, and never has less than STREAM_AHEAD.
+    let mut refills = 0;
+    for _ in 0..100 {
+        let before = reads.load(Ordering::Relaxed);
+        NullOutput.advance(&mut mixer, u64::from(SAMPLE_RATE) / 10);
+        assert_eq!(reads.load(Ordering::Relaxed), before, "rendering never decodes");
+        assert!(mixer.stream_ahead(id).unwrap() >= STREAM_AHEAD);
+        refills += worker.run();
+    }
+    assert!(refills >= 10, "{refills} refills");
+    assert!(mixer.is_playing(id));
+
+    // Without refills the feed runs dry and plays silence rather than ending.
+    NullOutput.advance(&mut mixer, u64::from(SAMPLE_RATE) * 3);
+    assert_eq!(mixer.stream_ahead(id), Some(Duration::ZERO));
+    assert_eq!(render::<1>(&mut mixer), [ZERO]);
+    assert!(mixer.is_playing(id));
+    worker.run();
+    assert_ne!(render::<1>(&mut mixer), [ZERO]);
+
+    // A play that does not loop plays the whole stream once, then ends.
+    let mut once = play;
+    once.looping = Some(false);
+    let (feed, fill) = worker.feed(once.loops());
+    let mut pcm = Pcm::new([0.125, 0.25, 0.5, 0.75]);
+    pcm.points = Some(1..3);
+    fill.open(Ok(counted(pcm).0)).unwrap();
+    let id = mixer.play_feed(once, feed).unwrap().unwrap();
+    assert_eq!(
+        render::<5>(&mut mixer),
+        [[0.125; 2], [0.25; 2], [0.5; 2], [0.75; 2], ZERO]
+    );
+    assert!(!mixer.is_playing(id));
+    assert_eq!(worker.run(), 0, "an ended stream asks for no refills");
+    assert!(mixer.take_stream_error().is_none());
+}
+
+/// AUD-003 with AUD-011 and AUD-012: a stream play waiting for its open is stopped by its ID, with or without a
+/// fade, and its decoder is told to stop; one that opens later starts with its fade-in; a new play on the slot
+/// keeps the slot's ID and the playing voice until it starts; a failed open drops the play.
+#[test]
+fn aud_003_a_stream_waiting_for_its_open_stops_fades_in_and_restarts_under_its_id() {
+    let mut mixer = mixer();
+    let worker = Worker::new();
+    let play = Play::new(1, VoiceTarget::Stream { slot: 4 }, Group::Music);
+
+    for fade_out in [Duration::ZERO, Duration::from_secs(1)] {
+        let (feed, fill) = worker.feed(true);
+        let id = mixer.play_feed(play, feed).unwrap().unwrap();
+        mixer.stop(id, fade_out);
+        assert!(!mixer.is_playing(id));
+        assert_eq!(mixer.opening(), 0);
+        assert!(fill.is_abandoned(), "the opener can stop");
+        fill.open(Ok(Box::new(Pcm::new([1.0; 8])))).unwrap();
+        assert_eq!(render::<2>(&mut mixer), [ZERO; 2]);
+        assert!(!mixer.is_playing(id));
+    }
+
+    let mut fading = play;
+    fading.gain = 0.5;
+    fading.fade_in = fade(4);
+    let (feed, fill) = worker.feed(true);
+    let id = mixer.play_feed(fading, feed).unwrap().unwrap();
+    NullOutput.advance(&mut mixer, 100);
+    fill.open(Ok(Box::new(Pcm::new([1.0; 8])))).unwrap();
+    assert_eq!(
+        render::<3>(&mut mixer),
+        [0.0, 0.125, 0.25].map(|gain| [gain; 2]),
+        "the fade-in starts with the voice"
+    );
+    mixer.stop(id, fade(3));
+    assert_eq!(
+        render::<4>(&mut mixer),
+        [0.375, 0.375 * (1.0 - 1.0 / 3.0), 0.375 * (1.0 - 2.0 / 3.0), 0.0].map(|gain| [gain; 2])
+    );
+    assert!(!mixer.is_playing(id));
+
+    // Restart on a playing slot: the old voice plays until the new one opens, under the same ID.
+    let (feed, fill) = worker.feed(true);
+    fill.open(Ok(Box::new(Pcm::new([0.25; 8])))).unwrap();
+    let id = mixer.play_feed(play, feed).unwrap().unwrap();
+    assert_eq!(render::<1>(&mut mixer), [[0.25; 2]]);
+    let (feed, fill) = worker.feed(true);
+    assert_eq!(mixer.play_feed(play, feed).unwrap(), Some(id));
+    let (feed, replaced) = worker.feed(true);
+    assert_eq!(mixer.play_feed(play, feed).unwrap(), Some(id));
+    assert!(
+        fill.is_abandoned(),
+        "the newer play replaced the one still opening"
+    );
+    assert_eq!(render::<1>(&mut mixer), [[0.25; 2]]);
+    replaced.open(Ok(Box::new(Pcm::new([0.5; 8])))).unwrap();
+    assert_eq!(render::<1>(&mut mixer), [[0.5; 2]]);
+    assert_eq!(mixer.voice_counts().0, 1);
+    mixer.stop(id, Duration::ZERO);
+    assert!(!mixer.is_playing(id));
+
+    // A failed open, or an opener that ends without opening, drops the play; the opener reports it.
+    let (feed, fill) = worker.feed(true);
+    let failed = mixer.play_feed(play, feed).unwrap().unwrap();
+    assert!(fill.open(Err(io::Error::other("synthetic failure"))).is_err());
+    let (feed, fill) = worker.feed(true);
+    let other = Play::new(2, VoiceTarget::Stream { slot: 5 }, Group::Music);
+    let dropped = mixer.play_feed(other, feed).unwrap().unwrap();
+    drop(fill);
+    assert_eq!(render::<1>(&mut mixer), [ZERO]);
+    assert!(!mixer.is_playing(failed) && !mixer.is_playing(dropped));
+    assert!(mixer.take_stream_error().is_none());
+
+    // A stream waiting for its open follows its group's switch.
+    let (feed, _fill) = worker.feed(true);
+    let switched = mixer.play_feed(play, feed).unwrap().unwrap();
+    let settings = mixer.settings();
+    mixer.set_settings(Settings {
+        music: false,
+        ..settings
+    });
+    assert!(!mixer.is_playing(switched));
+    assert_eq!(mixer.opening(), 0);
+}

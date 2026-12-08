@@ -18,7 +18,7 @@ impl FrontAudio {
     pub fn start_logo(
         &mut self,
         mixer: &mut Mixer,
-        assets: &mut impl SoundAssets,
+        assets: &mut (impl SoundAssets + ?Sized),
         asset: &str,
     ) -> io::Result<()> {
         self.stop_logo(mixer, Duration::ZERO);
@@ -40,7 +40,7 @@ impl FrontAudio {
     pub fn start_music(
         &mut self,
         mixer: &mut Mixer,
-        assets: &mut impl SoundAssets,
+        assets: &mut (impl SoundAssets + ?Sized),
         asset: &str,
     ) -> io::Result<()> {
         if !self.music_playing(mixer) {
@@ -62,7 +62,7 @@ impl FrontAudio {
 
 fn play(
     mixer: &mut Mixer,
-    assets: &mut impl SoundAssets,
+    assets: &mut (impl SoundAssets + ?Sized),
     asset: &str,
     slot: u64,
     group: Group,
@@ -70,7 +70,8 @@ fn play(
 ) -> io::Result<Option<VoiceId>> {
     let mut play = Play::new(0, VoiceTarget::Stream { slot }, group);
     play.looping = Some(looping);
-    mixer.play_stream(play, assets.stream(asset)?)
+    let stream = assets.stream(asset, play.loops())?;
+    mixer.play_stream_load(play, stream)
 }
 
 #[cfg(test)]
@@ -79,7 +80,7 @@ mod tests {
     use crate::{
         PcmSource,
         game::events::tests::{mixer, render},
-        mixer::{ClipLoad, SAMPLE_RATE, tests::Pcm},
+        mixer::{ClipLoad, SAMPLE_RATE, StreamLoad, tests::Pcm},
         output::NullOutput,
     };
 
@@ -90,13 +91,14 @@ mod tests {
             Err(io::Error::from(io::ErrorKind::Unsupported))
         }
 
-        fn stream(&mut self, asset: &str) -> io::Result<Box<dyn PcmSource>> {
+        fn stream(&mut self, asset: &str, _looping: bool) -> io::Result<StreamLoad> {
             let samples = if asset == "logo" {
                 vec![0.25; SAMPLE_RATE as usize * 6]
             } else {
                 vec![0.125, 0.25, 0.375]
             };
-            Ok(Box::new(Pcm::new(samples)))
+            let source: Box<dyn PcmSource> = Box::new(Pcm::new(samples));
+            Ok(source.into())
         }
     }
 

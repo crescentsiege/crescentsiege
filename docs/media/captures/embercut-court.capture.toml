@@ -1,0 +1,37 @@
+# Embercut Court, caravan turn: a Solar Dominion beastfolk Warrior walking towards the crimson awning.
+id = "readme/embercut-court"
+kind = "screenshot"
+zone = "zones/embercut.cszone"
+# 13:48 zone-local, in game seconds.
+time_of_day = 49680
+weather = { preset = 1, percent = 0 }
+
+[camera]
+# The scene notes give the eye as (118, 13.49, 62). It moves about 6 m along the view line towards the
+# look-at point, past a brazier at the frame edge, so the Warrior is larger in the frame.
+position = [112.0, 13.2, 62.5]
+look_at = [82.0, 13.84, 67.0]
+up = [0.0, 1.0, 0.0]
+vertical_fov_deg = 61.0
+near = 0.1
+far = 400.0
+
+[viewport]
+width = 3200
+height = 1800
+
+[settings]
+"video.msaa" = "x4"
+"video.texture_quality" = "high"
+"video.shadows" = true
+"video.character_detail" = "normal"
+"effects.detail" = "full"
+"effects.weapon_effects" = true
+
+# Beastfolk Warrior in the Solar starter kit: Sun Cleaver, Disc Shield, Gatekeeper upper and lower.
+[[scene.objects]]
+asset = "chr/solar_beast_m/player.cschr"
+position = [106.0, 11.58, 64.0]
+heading = -1.107
+clip = "walk_shield"
+equipment = [{ slot = 0, item = 218 }, { slot = 1, item = 219 }, { slot = 2, item = 221 }, { slot = 3, item = 222 }]

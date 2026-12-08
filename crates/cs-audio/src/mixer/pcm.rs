@@ -10,11 +10,11 @@ use super::{SAMPLE_RATE, StereoFrame};
 
 const BLOCK_FRAMES: usize = 512;
 
-fn invalid(message: &'static str) -> io::Error {
+pub(super) fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-fn channels(rate: u32, channels: u16) -> io::Result<usize> {
+pub(super) fn channels(rate: u32, channels: u16) -> io::Result<usize> {
     if rate == SAMPLE_RATE && matches!(channels, 1 | 2) {
         Ok(usize::from(channels))
     } else {
@@ -22,14 +22,14 @@ fn channels(rate: u32, channels: u16) -> io::Result<usize> {
     }
 }
 
-fn loop_points(points: Option<Range<u64>>) -> io::Result<Option<Range<u64>>> {
+pub(super) fn loop_points(points: Option<Range<u64>>) -> io::Result<Option<Range<u64>>> {
     if points.as_ref().is_some_and(|range| range.start >= range.end) {
         return Err(invalid("empty or reversed PCM loop range"));
     }
     Ok(points)
 }
 
-fn stereo(samples: &[f32]) -> StereoFrame {
+pub(super) fn stereo(samples: &[f32]) -> StereoFrame {
     match samples {
         [mono] => [*mono, *mono],
         [left, right] => [*left, *right],

@@ -879,36 +879,47 @@ fn t_gst_088_only_in_view_slot_characters_cast_shadows() {
     assert!(image.rgba.as_chunks::<4>().0.contains(&[32, 64, 128, 255]));
 }
 
-// GST-120: a create preview placed after the scene was loaded gets its weapon glow loaded into the scene's effects.
-#[test]
-fn t_gst_120_create_preview_with_weapon_glow_loads_its_effects() {
+/// The capture assets' board bundle, whose mesh part draws [`BOARDS_MESH`].
+const BOARDS: &str = "fx/boards.cseffect";
+const BOARDS_MESH: &str = "meshes/shape_banner.glb";
+
+/// The slot fixture with item 1002, a blade whose weapon glow (effect row 2, with `row` added to it) shows
+/// [`BOARDS`].
+fn weapon_glow_assets(row: &str) -> (tempfile::TempDir, Assets, cs_render::RenderOptions) {
+    armed_assets(|root| {
+        write(
+            root,
+            "fx/blade.csglow",
+            &format!("effect = '{BOARDS}'\njitter_steps = 1\n"),
+        );
+        append(
+            root,
+            "tables/effects.toml",
+            &format!("[[row]]\nid = 2\neffect = 'fx/blade.csglow'\n{row}"),
+        );
+        "glow_effect = 2".into()
+    })
+}
+
+/// The slot fixture with [`BOARDS`] and item 1002, a blade with the item columns `setup` writes its assets for and
+/// returns.
+fn armed_assets(
+    setup: impl FnOnce(&Path) -> String,
+) -> (tempfile::TempDir, Assets, cs_render::RenderOptions) {
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
     fixture(root);
     let effects = tempfile::tempdir().unwrap();
     cs_testdata::generate_with_capture_assets(effects.path()).unwrap();
-    let boards = "fx/boards.cseffect";
     fs::create_dir_all(root.join("fx")).unwrap();
-    fs::copy(effects.path().join(boards), root.join(boards)).unwrap();
-    write(
-        root,
-        "fx/blade.csglow",
-        &format!("effect = '{boards}'\njitter_steps = 1\n"),
-    );
-    append(
-        root,
-        "tables/effects.toml",
-        "[[row]]\nid = 2\neffect = 'fx/blade.csglow'\n",
-    );
+    fs::copy(effects.path().join(BOARDS), root.join(BOARDS)).unwrap();
+    let columns = setup(root);
     let items = fs::read_to_string(root.join("tables/items.toml")).unwrap();
     let blade = items.split("[[row]]").nth(1).unwrap();
     append(
         root,
         "tables/items.toml",
-        &format!(
-            "[[row]]{}\nglow_effect = 2\n",
-            blade.replace("id = 1001", "id = 1002")
-        ),
+        &format!("[[row]]{}\n{columns}\n", blade.replace("id = 1001", "id = 1002")),
     );
     let resolver =
         Arc::new(cs_pack::load_folder(root, None, &Limits::default(), &supported_formats()).unwrap());
@@ -919,26 +930,46 @@ fn t_gst_120_create_preview_with_weapon_glow_loads_its_effects() {
         .unwrap();
     let render = RenderSettings::from_config(&config).unwrap();
     let options = render.render_options(profile.render);
-    let size = PixelSize::new(96, 72);
     let gpu = GpuDevice::headless().unwrap();
-    let mut assets = Assets::new(gpu, resolver, profile, &render).unwrap();
+    (
+        folder,
+        Assets::new(gpu, resolver, profile, &render).unwrap(),
+        options,
+    )
+}
+
+/// The select scene with one created slot wearing `equipment`.
+fn armed_scene(
+    assets: &mut Assets,
+    options: cs_render::RenderOptions,
+    size: PixelSize,
+    video: SelectVideo,
+    equipment: &[(u8, u32)],
+) -> SelectScene {
+    let backdrop = SelectDescriptor::load(&assets.profile.profile, BACKDROP_ID).unwrap();
+    let camera = SelectCamera::new(backdrop, &assets.profile.profile).unwrap();
+    let summary = SlotSummary {
+        slot: 1,
+        race: 1,
+        class: 1,
+        appearance: &[0, 0],
+        equipment,
+        created: true,
+    };
+    SelectScene::load(assets, camera, &[summary], options, size, video).unwrap()
+}
+
+// GST-120: a create preview placed after the scene was loaded gets its weapon glow loaded into the scene's effects.
+#[test]
+fn t_gst_120_create_preview_with_weapon_glow_loads_its_effects() {
+    let (_folder, mut assets, options) = weapon_glow_assets("");
+    let size = PixelSize::new(96, 72);
     let video = SelectVideo {
         shadows: false,
         ..SelectVideo::default()
     };
-    let scene = |assets: &mut Assets, equipment: &[(u8, u32)]| {
-        let backdrop = SelectDescriptor::load(&assets.profile.profile, BACKDROP_ID).unwrap();
-        let camera = SelectCamera::new(backdrop, &assets.profile.profile).unwrap();
-        let summary = SlotSummary {
-            slot: 1,
-            race: 1,
-            class: 1,
-            appearance: &[0, 0],
-            equipment,
-            created: true,
-        };
-        SelectScene::load(assets, camera, &[summary], options, size, video).unwrap()
-    };
+    let scene =
+        |assets: &mut Assets, equipment: &[(u8, u32)]| armed_scene(assets, options, size, video, equipment);
     let mut armed = scene(&mut assets, &[(0, 1002)]);
     assert!(armed.prepare(size, &assets, Duration::ZERO, video).is_ok());
     let preview = armed.objects.remove(0);
@@ -950,6 +981,367 @@ fn t_gst_120_create_preview_with_weapon_glow_loads_its_effects() {
     }
     select.set_create_preview(&mut assets, None).unwrap();
     assert!(select.create_preview_mut().is_none());
+}
+
+/// ENG-067 (FXR-100, Q-1641) for a character's effects: in a hosted world scene a weapon glow whose effect row has
+/// no `preload` loads on the pool, and the character attaches it once the glow, the bundle it shows and that
+/// bundle's mesh are ready. Before, `add_characters` read and parsed them on the frame thread; with the glow's load
+/// still running the attachment now waits instead of failing.
+#[test]
+fn eng_067_a_hosted_scene_attaches_a_weapon_glow_once_its_assets_are_ready() {
+    use std::sync::RwLock;
+
+    use cs_pack_core::AssetKind;
+    use cs_render::MeshLoadState;
+
+    use crate::{
+        assets::read_kind,
+        scene::{Preview, WorldEntry, WorldScene, camera::Camera, zones_for_release},
+        tasks::{PoolConfig, TaskPool},
+    };
+
+    const MESH: &str = "meshes/shape_banner.glb";
+
+    let (_folder, mut assets, options) = weapon_glow_assets("preload = false\n");
+    let size = PixelSize::new(96, 72);
+    let video = SelectVideo {
+        shadows: false,
+        ..SelectVideo::default()
+    };
+    let mut armed = armed_scene(&mut assets, options, size, video, &[(0, 1002)]);
+    let mut preview = armed.objects.remove(0);
+    drop(armed);
+
+    let pool = TaskPool::start(&PoolConfig::new(2, 65_536, 512).unwrap()).unwrap();
+    assets.tasks = Some(pool.sender());
+    let zones = zones_for_release(&assets.resolver, &assets.profile)
+        .unwrap()
+        .unwrap();
+    let mut world = None;
+    WorldScene::enter(
+        &mut world,
+        &zones,
+        1,
+        &mut assets,
+        &mut Camera::default(),
+        WorldEntry {
+            options,
+            size,
+            preserve_camera: false,
+            capture: None,
+            objects: &[],
+        },
+    )
+    .unwrap();
+    let mut world = world.unwrap();
+    world.use_host_pool();
+    // The bundle's mesh reads only once the gate opens.
+    let gate = Arc::new(RwLock::new(()));
+    let held = gate.write().unwrap();
+    let (source, mesh_gate) = (Arc::clone(&assets.resolver), Arc::clone(&gate));
+    assets.meshes = cs_render::MeshCache::with_colour_pipeline(
+        assets.gpu.clone(),
+        assets.meshes.config(),
+        assets.profile.render.color_pipeline,
+        move |id| {
+            if id.as_str() == MESH {
+                drop(mesh_gate.read());
+            }
+            read_kind(&source, id, AssetKind::Mesh).map_err(|error| error.to_string())
+        },
+    )
+    .unwrap();
+
+    let effects = world.effects_mut();
+    assets
+        .with_streamed_loads(|assets| effects.add_characters(assets, std::slice::from_ref(&preview)))
+        .unwrap();
+    let Preview::Character(character) = &mut preview.preview else {
+        panic!("the slot is a character");
+    };
+    // The glow is loading: nothing attaches and nothing fails.
+    character.attach_world_effect(effects).unwrap();
+    assert!(!character.has_attached_glow());
+    // The glow arrives and names its bundle, which loads next; the bundle's mesh stays behind the gate.
+    effects.wait_for_loads(&mut assets);
+    effects.wait_for_loads(&mut assets);
+    let mesh = assets.request_mesh(MESH.parse().unwrap()).unwrap();
+    assets.upload_pending().unwrap();
+    assert_eq!(mesh.state(), MeshLoadState::Loading);
+    character.attach_world_effect(effects).unwrap();
+    assert!(
+        !character.has_attached_glow(),
+        "attached before its mesh was resident"
+    );
+
+    drop(held);
+    assets.meshes.finish(&mesh, crate::assets::LOAD_TIMEOUT).unwrap();
+    assert_eq!(mesh.state(), MeshLoadState::Ready);
+    character.attach_world_effect(effects).unwrap();
+    assert!(character.has_attached_glow());
+    drop(pool);
+}
+
+/// The effect plug item 1002 wears: one entry showing [`BOARDS`] on joint 0.
+const EFFECT_PLUG: &str = "fx/aura.csfxplug";
+
+/// The slot fixture with item 1002, a blade whose effect plug [`EFFECT_PLUG`] shows [`BOARDS`].
+fn effect_plug_assets() -> (tempfile::TempDir, Assets, cs_render::RenderOptions) {
+    armed_assets(|root| {
+        write(
+            root,
+            EFFECT_PLUG,
+            &format!("[[entry]]\neffect = '{BOARDS}'\njoint = 0\n"),
+        );
+        format!("effect_plug = '{EFFECT_PLUG}'")
+    })
+}
+
+/// The created slot character of `assets` wearing item 1002.
+fn armed_preview(assets: &mut Assets, options: cs_render::RenderOptions) -> crate::scene::Object {
+    let size = PixelSize::new(96, 72);
+    let video = SelectVideo {
+        shadows: false,
+        ..SelectVideo::default()
+    };
+    armed_scene(assets, options, size, video, &[(0, 1002)])
+        .objects
+        .remove(0)
+}
+
+/// Zone 1 of the fixture, its effects able to load on `pool` once hosted (ENG-067).
+fn pooled_world(
+    assets: &mut Assets,
+    pool: &crate::tasks::TaskPool,
+    options: cs_render::RenderOptions,
+) -> crate::scene::WorldScene {
+    use crate::scene::{WorldEntry, WorldScene, camera::Camera, zones_for_release};
+
+    assets.tasks = Some(pool.sender());
+    let zones = zones_for_release(&assets.resolver, &assets.profile)
+        .unwrap()
+        .unwrap();
+    let mut world = None;
+    WorldScene::enter(
+        &mut world,
+        &zones,
+        1,
+        assets,
+        &mut Camera::default(),
+        WorldEntry {
+            options,
+            size: PixelSize::new(96, 72),
+            preserve_camera: false,
+            capture: None,
+            objects: &[],
+        },
+    )
+    .unwrap();
+    world.unwrap()
+}
+
+/// Makes `assets` read the mesh `id` only while nobody holds the returned lock for writing.
+fn gate_mesh(assets: &mut Assets, id: &'static str) -> Arc<std::sync::RwLock<()>> {
+    use cs_pack_core::AssetKind;
+
+    let gate = Arc::new(std::sync::RwLock::new(()));
+    let (source, mesh_gate) = (Arc::clone(&assets.resolver), Arc::clone(&gate));
+    assets.meshes = cs_render::MeshCache::with_colour_pipeline(
+        assets.gpu.clone(),
+        assets.meshes.config(),
+        assets.profile.render.color_pipeline,
+        move |mesh| {
+            if mesh.as_str() == id {
+                drop(mesh_gate.read());
+            }
+            crate::assets::read_kind(&source, mesh, AssetKind::Mesh).map_err(|error| error.to_string())
+        },
+    )
+    .unwrap();
+    gate
+}
+
+fn character(object: &mut crate::scene::Object) -> &mut crate::scene::Character {
+    match &mut object.preview {
+        crate::scene::Preview::Character(character) => character,
+        crate::scene::Preview::Geometry(_) => panic!("the slot is a character"),
+    }
+}
+
+/// ENG-067 (FXR-100) for a character's effect plug: in a hosted world scene the plug a worn item names is read and
+/// parsed on the pool, and the character attaches it only once the plug and the bundle it shows are loaded, with
+/// that bundle's mesh resident. While the plug's load runs the attachment waits instead of failing.
+#[test]
+fn eng_067_a_hosted_scene_attaches_an_effect_plug_once_its_assets_are_ready() {
+    use crate::tasks::{PoolConfig, TaskPool};
+
+    let (_folder, mut assets, options) = effect_plug_assets();
+    let mut preview = armed_preview(&mut assets, options);
+    let pool = TaskPool::start(&PoolConfig::new(2, 65_536, 512).unwrap()).unwrap();
+    let mut world = pooled_world(&mut assets, &pool, options);
+    world.use_host_pool();
+
+    let effects = world.effects_mut();
+    assets
+        .with_streamed_loads(|assets| effects.add_characters(assets, std::slice::from_ref(&preview)))
+        .unwrap();
+    let character = character(&mut preview);
+    // The plug is loading: nothing attaches and nothing fails.
+    character.attach_world_effect(effects).unwrap();
+    assert!(character.effect_plug_clocks().is_empty());
+
+    effects.wait_for_loads(&mut assets);
+    effects.wait_for_loads(&mut assets);
+    let mesh = assets.request_mesh(BOARDS_MESH.parse().unwrap()).unwrap();
+    assets.meshes.finish(&mesh, crate::assets::LOAD_TIMEOUT).unwrap();
+    character.attach_world_effect(effects).unwrap();
+    assert_eq!(character.effect_plug_clocks(), [0.0]);
+
+    let caller = std::thread::current().name().unwrap_or_default().to_owned();
+    let reads = effects.library_read_threads();
+    let readers: Vec<_> = reads
+        .iter()
+        .filter(|(id, _)| id == EFFECT_PLUG)
+        .map(|(_, thread)| thread.as_str())
+        .collect();
+    assert_eq!(readers.len(), 1, "{reads:?}");
+    assert!(
+        readers[0].starts_with("cs-worker-") && readers[0] != caller,
+        "{reads:?}"
+    );
+    assert!(effects.load_errors().is_empty());
+    drop(pool);
+}
+
+/// ENG-067 (Q-1641) for the effect an effect plug shows: once the plug is loaded, its bundle loads on the pool and
+/// the effect starts, with its clock at 0, only once the bundle's mesh is resident; while the mesh loads the
+/// character attaches nothing.
+#[test]
+fn eng_067_a_plug_effect_starts_once_its_meshes_are_resident() {
+    use cs_render::MeshLoadState;
+
+    use crate::tasks::{PoolConfig, TaskPool};
+
+    let (_folder, mut assets, options) = effect_plug_assets();
+    let mut preview = armed_preview(&mut assets, options);
+    let pool = TaskPool::start(&PoolConfig::new(2, 65_536, 512).unwrap()).unwrap();
+    let mut world = pooled_world(&mut assets, &pool, options);
+    world.use_host_pool();
+    let gate = gate_mesh(&mut assets, BOARDS_MESH);
+    let held = gate.write().unwrap();
+
+    let effects = world.effects_mut();
+    assets
+        .with_streamed_loads(|assets| effects.add_characters(assets, std::slice::from_ref(&preview)))
+        .unwrap();
+    let character = character(&mut preview);
+    // The plug arrives and names its bundle, which loads next; the bundle's mesh stays behind the gate.
+    effects.wait_for_loads(&mut assets);
+    effects.wait_for_loads(&mut assets);
+    assert!(
+        effects.library_reads().iter().any(|id| id == BOARDS),
+        "the plug's bundle was never read"
+    );
+    let mesh = assets.request_mesh(BOARDS_MESH.parse().unwrap()).unwrap();
+    assets.upload_pending().unwrap();
+    assert_eq!(mesh.state(), MeshLoadState::Loading);
+    character.attach_world_effect(effects).unwrap();
+    assert!(
+        character.effect_plug_clocks().is_empty(),
+        "the plug's effect started before its mesh was resident"
+    );
+
+    drop(held);
+    assets.meshes.finish(&mesh, crate::assets::LOAD_TIMEOUT).unwrap();
+    assert_eq!(mesh.state(), MeshLoadState::Ready);
+    character.attach_world_effect(effects).unwrap();
+    assert_eq!(character.effect_plug_clocks(), [0.0]);
+    drop(pool);
+}
+
+/// `resolver` with `id` declared as a character plug instead of its own kind, as a package whose manifest names
+/// the asset wrongly would.
+fn redeclared_as_plug(resolver: &cs_pack_core::Resolver, id: &str) -> cs_pack_core::Resolver {
+    use cs_pack_core::{AssetKind, PackageAsset, PackageBuilder, Resolver, Role};
+
+    let limits = Limits::default();
+    let package = resolver.get(&id.parse().unwrap()).unwrap().package().clone();
+    let assets: Vec<_> = resolver
+        .assets_for(Role::Both)
+        .map(|asset| (asset.entry().clone(), resolver.read(&asset.entry().id).unwrap()))
+        .collect();
+    let mut builder = PackageBuilder::in_memory(&limits, package.name.clone(), package.version.clone());
+    for (entry, bytes) in &assets {
+        let (kind, format) = if entry.id.as_str() == id {
+            (AssetKind::Plug, cs_formats::character::plug::FORMAT_VERSION)
+        } else {
+            (entry.kind, entry.format)
+        };
+        builder
+            .add_asset_with_licence(
+                PackageAsset {
+                    id: entry.id.clone(),
+                    kind,
+                    format,
+                    role: entry.role,
+                    bytes,
+                    already_compressed: false,
+                },
+                entry.licence.clone(),
+            )
+            .unwrap();
+    }
+    let (manifest, hash) = builder.build_manifest().unwrap();
+    let bytes = assets
+        .into_iter()
+        .map(|(entry, bytes)| (entry.id, bytes))
+        .collect();
+    Resolver::from_memory(manifest, hash, bytes, &supported_formats()).unwrap()
+}
+
+/// ENG-056 (ENG-055 `kind`, ENG-067): an effect plug, or the bundle it shows, whose package declares it of another
+/// kind fails on the pool as it does when read on the frame thread, with the same error and before its bytes are
+/// read, so it never parses as an effect asset. The character attaches none of its effect plugs, the failure is
+/// reported once, and a failed plug's bundle is never loaded.
+#[test]
+fn eng_056_a_wrong_kind_effect_plug_fails_on_the_pool_as_on_the_frame_thread() {
+    use crate::tasks::{PoolConfig, TaskPool};
+
+    for wrong in [EFFECT_PLUG, BOARDS] {
+        let (_folder, mut assets, options) = effect_plug_assets();
+        let mut preview = armed_preview(&mut assets, options);
+        assets.resolver = Arc::new(redeclared_as_plug(&assets.resolver, wrong));
+        let pool = TaskPool::start(&PoolConfig::new(2, 65_536, 512).unwrap()).unwrap();
+        let mut world = pooled_world(&mut assets, &pool, options);
+
+        // Not hosted: the plug and its bundle are read when the character is added, and the read fails.
+        let synchronous = world
+            .effects_mut()
+            .add_characters(&mut assets, std::slice::from_ref(&preview))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(synchronous, format!("{wrong} is plug, expected effect"));
+
+        world.use_host_pool();
+        let effects = world.effects_mut();
+        assets
+            .with_streamed_loads(|assets| effects.add_characters(assets, std::slice::from_ref(&preview)))
+            .unwrap();
+        let character = character(&mut preview);
+        character.attach_world_effect(effects).unwrap();
+        effects.wait_for_loads(&mut assets);
+        assert_eq!(effects.load_errors(), [(wrong.to_owned(), synchronous)]);
+        assert!(character.attach_world_effect(effects).is_err(), "{wrong}");
+        assert!(character.effect_plug_clocks().is_empty(), "{wrong}");
+        // Reported once: the next frame's settle step does not try again.
+        character.attach_world_effect(effects).unwrap();
+        let reads = effects.library_reads();
+        assert!(!reads.iter().any(|id| id == wrong), "{reads:?}");
+        if wrong == EFFECT_PLUG {
+            assert!(!reads.iter().any(|id| id == BOARDS), "{reads:?}");
+        }
+        drop(pool);
+    }
 }
 
 // ZON-094: the character-selection scene loads its zone row without the row's `preload` list,

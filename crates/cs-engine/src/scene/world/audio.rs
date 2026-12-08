@@ -1041,9 +1041,10 @@ mod tests {
         assert_eq!(mixer.voice_counts().0, 1, "only the one-shot effect plays out");
     }
 
-    /// ENG-041, ENG-042, ENG-068: a world hosted with the host's worker pool loads its short sounds there. The
-    /// update that asks for an effect sound returns with the sound waiting on the host's mixer while its read waits
-    /// on a `cs-worker` thread; the sound starts once it is decoded.
+    /// ENG-041, ENG-042, ENG-068, AUD-003: a world hosted with the host's worker pool loads its short sounds and
+    /// opens its streams there. The update that asks for an effect sound and town music returns with the sound
+    /// waiting on the host's mixer and the music opening, while both reads wait on `cs-worker` threads; each starts
+    /// once it is decoded.
     #[test]
     fn eng_068_a_hosted_world_loads_its_short_sounds_on_the_hosts_pool() {
         use crate::tasks::{CompletionSource, PoolConfig, TaskPool};
@@ -1055,7 +1056,7 @@ mod tests {
         let (seen, workers) = mpsc::channel();
         let seen = Mutex::new(seen);
         let mut audio = hosted_world(BTreeMap::new());
-        // Streams still open on the frame thread; only reads on a worker wait for the release.
+        // Reads on a worker each wait for a release; a read on the frame thread does not.
         audio.read = Arc::new(move |_: &str| {
             let thread = std::thread::current().name().unwrap_or_default().to_owned();
             if thread.starts_with("cs-worker-") {
@@ -1078,10 +1079,14 @@ mod tests {
         }];
         update(&mut audio, &mut mixer, ZoneMusicInput::default(), &effects);
         assert_eq!(mixer.waiting(), 1, "the effect sound waits for its load");
-        assert_eq!(mixer.voice_counts().0, 1, "only town music plays");
-        let worker = workers.recv_timeout(Duration::from_secs(30)).unwrap();
-        assert!(worker.starts_with("cs-worker-"), "read on {worker}");
+        assert_eq!(mixer.opening(), 1, "town music waits for its open");
+        assert_eq!(mixer.voice_counts().0, 0);
+        for _ in 0..2 {
+            let worker = workers.recv_timeout(Duration::from_secs(30)).unwrap();
+            assert!(worker.starts_with("cs-worker-"), "read on {worker}");
+        }
 
+        release.send(()).unwrap();
         release.send(()).unwrap();
         let start = std::time::Instant::now();
         while !matches!(
@@ -1097,7 +1102,17 @@ mod tests {
         let mut heard = [[0.0_f32; 2]; 1];
         mixer.render(&mut heard);
         assert_eq!((mixer.waiting(), mixer.late_dropped()), (0, 0));
-        assert_eq!(mixer.voice_counts().0, 2, "town music and the effect sound");
+        while mixer.opening() > 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "the music never opened"
+            );
+            std::thread::yield_now();
+            mixer.render(&mut heard);
+        }
+        // The effect sound may have played out while the music opened.
+        assert!(audio.zone.player().is_playing(&mixer, TOWN), "town music plays");
+        assert!(mixer.voice_counts().0 >= 1);
         while pool.try_next().is_some() {}
     }
 

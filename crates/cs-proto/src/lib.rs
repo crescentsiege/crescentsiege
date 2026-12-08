@@ -4,7 +4,6 @@
 mod constraints;
 mod frame;
 mod items;
-mod m10;
 mod m11;
 mod metadata;
 #[cfg(feature = "schema")]
@@ -21,7 +20,6 @@ pub use frame::{
 };
 pub use frame::{Frame, FrameError, FrameLimits, FrameReader, FrameWriter};
 pub use items::{DeadItemRequest, check_dead_item_request};
-pub use m10::{DeadM10Request, check_dead_m10_request};
 pub use m11::dead_social_refusal;
 #[cfg(feature = "schema")]
 pub use schema::MESSAGE_SCHEMA;

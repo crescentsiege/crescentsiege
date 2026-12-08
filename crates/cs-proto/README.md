@@ -41,10 +41,6 @@ Skill handlers can use `check_dead_skill_request` for the skills range's livenes
 rules. Supply the current reset price, free points and class for refusal replies.
 The cast handler still applies SKS-031, including the `usable_dead` and self-aim checks.
 
-M10 handlers can use `check_dead_m10_request` for the rules in MSG-060 and MSG-140.
-Dead players' quest starts and completions, object uses, and town returns get refusals.
-The NPC session checks still apply to requests that continue to their handlers.
-
 Clan and social handlers can use `dead_social_refusal` for CSS-144. `RoomCreate`
 and `RoomEnter` refuse dead requesters, as does `MailSend` unless the profile allows it.
 Other requests proceed to their usual checks. The M11 wave-0 dispatcher ignores admitted

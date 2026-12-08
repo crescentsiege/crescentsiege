@@ -782,6 +782,69 @@ async fn nqs_007_dead_character_allow_drop_and_refuse_matrix() {
     talk.end().await;
 }
 
+/// NQS-007, MSG-060: death closes an open quest list (`NpcWindowClose { quests, dead }`), so a
+/// dead character's `NpcQuestChoose` of a quest that list offered is ignored as stale: no offer
+/// while dead, and none after the respawn.
+#[tokio::test]
+async fn nqs_007_dead_quest_choice_from_an_open_list_is_ignored() {
+    use cs_bot::proto::{ItemCode, NpcWindow, StatReset};
+
+    let _timed = Timed::start("nqs_007_list");
+    let mut talk = Talk::start(talk_content(TALK, "return {}", "", "")).await;
+    talk.talk(4);
+    let list = talk
+        .receive(|message| match message {
+            ServerMessage::NpcQuestList(list) => Some(list.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(
+        list.quests.iter().map(|quest| quest.quest).collect::<Vec<_>>(),
+        [41]
+    );
+    talk.world.zone(CombatTestCommand::Kill(talk.id)).await;
+    let closed = talk
+        .receive(|message| match message {
+            ServerMessage::NpcWindowClose(close) => Some(close.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(
+        (closed.npc, closed.window, closed.code),
+        (talk.npcs[&4], NpcWindow::Quests, Some(ItemCode::Dead))
+    );
+
+    talk.choose(4, 41);
+    // A dead character's zone round trip (`TargetHpRequest`) is dropped (WLD-032); its
+    // `StatReset` is answered `too_far` in arrival order, so that reply is the barrier.
+    talk.bot
+        .stat_reset(StatReset {
+            npc: talk.npcs[&4],
+            query: true,
+            price: 0,
+        })
+        .unwrap();
+    let seen = until(&mut talk.bot, |message| {
+        matches!(message, ServerMessage::StatResetResult(_))
+    })
+    .await;
+    assert!(
+        !seen.iter().any(|message| dialogue_response(message)
+            || matches!(
+                message,
+                ServerMessage::NpcQuestList(_) | ServerMessage::QuestUpdate(_)
+            )),
+        "a dead character's quest choice was answered: {seen:?}"
+    );
+
+    talk.bot.respawn_request().unwrap();
+    talk.world.tick(2).await.unwrap();
+    talk.receive(|message| matches!(message, ServerMessage::Respawn(_)).then_some(()))
+        .await;
+    talk.no_dialogue().await;
+    talk.end().await;
+}
+
 /// NQS-011, NQS-012: a token is answered once; a replaced dialogue's token is dead; a choice at or
 /// above the choice count is ignored; `NpcDialogClose` from the client kills the token; a token
 /// past `dialogue.timeout` is closed with `timeout` and its answer ignored.

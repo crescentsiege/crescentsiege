@@ -48,7 +48,7 @@ use crate::scene::debug_draw::{DebugViews as PreviewDebug, LineDrawer, Lines};
 use crate::scene::draw::{Object, ObjectDraws, Preview, SceneShadows, View};
 use audio::{AudioFrame, WorldAudio, player_listener};
 pub use controls::{WorldControlEdits, WorldControlState, WorldControls};
-pub use effects::{PreparedEffects, WorldEffects};
+pub use effects::{EffectPreload, PreloadProgress, PreparedEffects, WorldEffects};
 use resources::{EnvironmentTextures, Preloads, ZoneResources, read};
 
 pub use resources::load_zones as zones_for_release;
@@ -417,7 +417,8 @@ impl WorldScene {
             if let Some(audio) = &mut scene.audio {
                 audio.enter_zone(&row, &zone.resources.borrow_owner().zone, true);
             }
-            scene.zone = zone;
+            let mut old = std::mem::replace(&mut scene.zone, zone);
+            scene.zone.effects.carry_from(&mut old.effects);
             scene.id = id;
             scene.view_factor = row.view_factor;
             scene.weather_lock = row.weather_lock;
@@ -660,15 +661,18 @@ impl WorldScene {
     }
 
     /// ENG-011 step 5 (FXR-072): advances the zone's effects and the effects of `objects` by one step, seen from
-    /// `camera` as [`Self::settle_zone`] left it, then flushes the frame's uploads.
+    /// `camera` as [`Self::settle_zone`] left it, then flushes the frame's uploads. In a hosted scene
+    /// ([`Self::use_host_pool`]) it first takes the effect bundles the pool has loaded and requests their meshes and
+    /// textures (ENG-067).
     pub fn settle_effects(
         &mut self,
         size: PixelSize,
-        assets: &Assets,
+        assets: &mut Assets,
         camera: &Camera,
         (dt, fixed_step): (Duration, Option<f32>),
         objects: &mut [Object],
     ) -> Result<()> {
+        self.zone.effects.poll_loads(assets);
         let profile = &assets.profile.profile;
         let (render, env_camera) = self.frame_cameras(camera, size, profile, fixed_step.is_some())?;
         let effect_camera = effect_camera(&render, &env_camera, self.lens, size);
@@ -1139,6 +1143,23 @@ impl WorldScene {
         }
     }
 
+    /// Loads the bundles of effect rows without `preload` as tasks of the host's worker pool from now on (ENG-042,
+    /// ENG-067), when the assets the scene was made from have one ([`Assets::tasks`]): a start then waits, without
+    /// the frame thread waiting, until its bundle is loaded and its meshes are resident. Call it before the first
+    /// frame; the host's [`Self::settle_effects`] then takes the finished loads each frame. A world that is never
+    /// hosted (the viewer, captures) keeps loading effects when asked, so its effect starts never depend on load
+    /// times. A zone change that keeps this scene keeps it hosted.
+    pub fn use_host_pool(&mut self) {
+        self.zone.effects.host();
+    }
+
+    /// Takes the effect table and its `preload` rows from the world set's preload, loaded on the first loading
+    /// screen after entering the world (FXR-100, ENG-063, ENG-067), instead of reading them on first use. Call it
+    /// with [`Self::use_host_pool`], before the first effect starts.
+    pub fn use_effect_preload(&mut self, preload: &EffectPreload) {
+        self.zone.effects.use_preload(preload);
+    }
+
     /// The player's nation picks the zone's battle music and the seasonal tracks that hold back
     /// town music (AUD-052). A change applies from the next audio update.
     pub fn set_audio_nation(&mut self, nation: u8) {
@@ -1529,6 +1550,12 @@ fn update_effects(
             if !character.is_live_entity() {
                 character.attach_world_effect(effects)?;
                 character.sample_capture_effect_pose(object.pose, object.placement)?;
+            } else if effects.is_hosted()
+                && let Err(error) = character.attach_world_effect(effects)
+            {
+                // ENG-067: an entity whose effect assets were still loading when it was built attaches them now;
+                // a failure is reported once.
+                tracing::warn!(%error, "entity attachments could not load");
             }
             character.advance_effects(step, frame);
         }
@@ -2335,5 +2362,505 @@ mod tests {
         once.sort();
         once.dedup();
         assert_eq!(once.len(), reads.len(), "an asset was read twice: {reads:?}");
+    }
+
+    /// Row 1 of the capture assets' effect table: its bundle and its mesh part's mesh, and its sound.
+    const FIRST_USE: u32 = 1;
+    const FIRST_USE_BUNDLE: &str = "fx/boards.cseffect";
+    const FIRST_USE_MESH: &str = "meshes/shape_banner.glb";
+    const FIRST_USE_FRAME: &str = "textures/seq_frame_0.ktx2";
+    const FIRST_USE_SOUND: u32 = 11;
+
+    struct NoEntities;
+    impl cs_world::effects::hit::EffectWorld for NoEntities {
+        fn entity(&self, _id: u32) -> Option<cs_world::effects::hit::EffectEntity> {
+            None
+        }
+    }
+
+    fn hosted_camera() -> EffectCamera {
+        EffectCamera {
+            eye: glam::Vec3::new(0.0, 2.0, 6.0),
+            look_at: glam::Vec3::ZERO,
+            direction: glam::Vec3::NEG_Z,
+            rotation: glam::Mat3::IDENTITY,
+            near: 0.1,
+            vertical_fov: 1.0,
+            far: 100.0,
+            aspect: None,
+        }
+    }
+
+    fn hosted_frame(camera: &EffectCamera) -> EffectFrame<'_> {
+        EffectFrame {
+            camera,
+            ground: &cs_world::effects::FlatGround {
+                height: 0.0,
+                lift: 0.1,
+            },
+            detail: cs_world::effects::EffectSettings::default().detail,
+        }
+    }
+
+    /// The capture assets with effect rows 1 and 2 loaded on first use (`preload = false`, FXR-100), mounted for a
+    /// host with a worker pool, and zone 1 entered and hosted (ENG-067). The pool lives as long as the returned one.
+    fn hosted_effects() -> (
+        tempfile::TempDir,
+        Assets,
+        WorldScene,
+        Camera,
+        crate::tasks::TaskPool,
+    ) {
+        hosted_effects_without_preload(&[1, 2])
+    }
+
+    /// [`hosted_effects`] where only the effect rows `first_use` lack `preload`.
+    fn hosted_effects_without_preload(
+        first_use: &[u32],
+    ) -> (
+        tempfile::TempDir,
+        Assets,
+        WorldScene,
+        Camera,
+        crate::tasks::TaskPool,
+    ) {
+        use crate::tasks::{PoolConfig, TaskPool};
+
+        let (folder, mut assets, options) = fixture_assets(|path| {
+            cs_testdata::generate_with_capture_assets(path).unwrap();
+            let table = path.join("tables/effects.toml");
+            let mut rows = std::fs::read_to_string(&table).unwrap();
+            for id in first_use {
+                rows = rows.replace(&format!("id = {id}\n"), &format!("id = {id}\npreload = false\n"));
+            }
+            std::fs::write(&table, rows).unwrap();
+        });
+        let pool = TaskPool::start(&PoolConfig::new(2, 65_536, 512).unwrap()).unwrap();
+        assets.tasks = Some(pool.sender());
+        let (mut scene, camera) = enter_zone_one(&mut assets, options);
+        scene.use_host_pool();
+        (folder, assets, scene, camera, pool)
+    }
+
+    /// Replaces the mesh cache with one whose reads of `mesh` wait until the returned gate's guard is dropped.
+    fn gate_mesh(assets: &mut Assets, mesh: &'static str) -> std::sync::Arc<std::sync::RwLock<()>> {
+        use std::sync::{Arc, RwLock};
+
+        use cs_pack_core::AssetKind;
+
+        use crate::assets::read_kind;
+
+        let gate = Arc::new(RwLock::new(()));
+        let (source, mesh_gate) = (Arc::clone(&assets.resolver), Arc::clone(&gate));
+        assets.meshes = mesh_cache(assets, move |id| {
+            if id.as_str() == mesh {
+                drop(mesh_gate.read());
+            }
+            read_kind(&source, id, AssetKind::Mesh).map_err(|error| error.to_string())
+        });
+        gate
+    }
+
+    /// One world frame of a host, in its order (ENG-011): the frame's uploads, the gameplay effects (F6.5) and then
+    /// the zone's effects. Returns the sounds of the gameplay effects that started.
+    fn hosted_step(
+        scene: &mut WorldScene,
+        assets: &mut Assets,
+        camera: &Camera,
+        dt: f32,
+    ) -> Vec<cs_world::effects::request::EffectSound> {
+        assets.begin_upload_frame();
+        assets.upload_pending().unwrap();
+        let effect_camera = hosted_camera();
+        let sounds = scene.with_gameplay_effects(effect_camera.eye, |effects, _| {
+            effects.advance_gameplay_effects(dt, &NoEntities, hosted_frame(&effect_camera), |_| {})
+        });
+        scene
+            .settle_effects(
+                ENTRY_SIZE,
+                assets,
+                camera,
+                (Duration::from_secs_f32(dt), None),
+                &mut [],
+            )
+            .unwrap();
+        sounds
+    }
+
+    /// Waits until the mesh cache has decoded what it was reading, so that the next frame's uploads make it resident.
+    fn wait_for_decode(assets: &mut Assets) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !assets
+            .meshes
+            .wait_for_worker(Duration::from_millis(50))
+            .unwrap_or(false)
+        {
+            assert!(std::time::Instant::now() < deadline, "the mesh was never decoded");
+        }
+    }
+
+    fn first_use_request() -> cs_world::effects::request::EffectRequest {
+        use cs_world::effects::{
+            motion::Motion,
+            request::{Destination, EffectRequest},
+        };
+
+        EffectRequest {
+            effect_id: FIRST_USE,
+            source: None,
+            destination: Destination::Point(glam::Vec3::ZERO),
+            motion: Motion::Fixed,
+            tag: None,
+        }
+    }
+
+    /// T-ENG-10's effect case (ENG-067, FXR-100, Q-1641): in play, an effect row without `preload` first used waits
+    /// for its mesh. With the mesh resident 3 frames after the call, the call returns its handle at once and with no
+    /// sound; frames 1 and 2 neither start nor draw it; on frame 3 it starts, its sound plays (FXR-099), it draws
+    /// its mesh part, and its elapsed time is frame 3's step alone.
+    #[test]
+    fn eng_067_an_effect_first_used_in_play_starts_on_the_frame_its_mesh_is_resident() {
+        use cs_render::MeshLoadState;
+        use cs_world::effects::request::{EffectSound, RequestTuning};
+
+        let (_folder, mut assets, mut scene, mut camera, _pool) = hosted_effects();
+        let gate = gate_mesh(&mut assets, FIRST_USE_MESH);
+        let held = gate.write().unwrap();
+
+        let effect_camera = hosted_camera();
+        let started = scene
+            .effects_mut()
+            .start_gameplay_effect(
+                &mut assets,
+                &NoEntities,
+                &effect_camera,
+                first_use_request(),
+                RequestTuning::default(),
+            )
+            .unwrap();
+        let handle = started.handle.expect("a waiting start returns its handle");
+        assert_eq!(started.sound, None, "the sound waits for the start");
+        assert!(scene.effects_mut().gameplay_effect_is_live(handle));
+        // The bundle arrives from the pool; its mesh is requested and stays loading behind the gate.
+        scene.effects_mut().wait_for_loads(&mut assets);
+        let mesh = assets.request_mesh(FIRST_USE_MESH.parse().unwrap()).unwrap();
+
+        for frame in 1..=2 {
+            let sounds = hosted_step(&mut scene, &mut assets, &camera, 0.1);
+            assert_eq!(mesh.state(), MeshLoadState::Loading);
+            assert!(
+                sounds.is_empty(),
+                "frame {frame} played the waiting effect's sound"
+            );
+            assert_eq!(
+                scene.effects_mut().gameplay_clock(handle),
+                None,
+                "frame {frame} started it"
+            );
+            assert_eq!(
+                scene
+                    .effects_mut()
+                    .gameplay_mesh_draws(&assets.gpu, hosted_frame(&effect_camera)),
+                0
+            );
+            assert!(scene.effects_mut().gameplay_effect_is_live(handle));
+        }
+
+        drop(held);
+        wait_for_decode(&mut assets);
+        let sounds = hosted_step(&mut scene, &mut assets, &camera, 0.05);
+        assert_eq!(mesh.state(), MeshLoadState::Ready);
+        assert_eq!(
+            sounds,
+            [EffectSound {
+                sound_id: FIRST_USE_SOUND,
+                position: glam::Vec3::ZERO,
+            }]
+        );
+        assert_eq!(
+            scene.effects_mut().gameplay_clock(handle),
+            Some(0.05),
+            "the elapsed time counts from the frame the mesh is resident"
+        );
+        assert!(
+            scene
+                .effects_mut()
+                .gameplay_mesh_draws(&assets.gpu, hosted_frame(&effect_camera))
+                > 0,
+            "the mesh part draws from the effect's first frame"
+        );
+        drop(
+            scene
+                .prepare(ENTRY_SIZE, &assets, &mut camera, Duration::ZERO)
+                .unwrap(),
+        );
+    }
+
+    /// ENG-041, ENG-042 with ENG-067: in a hosted scene the first use of an effect row without `preload` reads its
+    /// bundle on a pool worker (`cs-worker-<n>`), never on the calling thread, and the call does not wait for it.
+    #[test]
+    fn eng_041_a_first_used_effect_bundle_is_read_on_the_pool() {
+        use cs_world::effects::request::RequestTuning;
+
+        let (_folder, mut assets, mut scene, _camera, _pool) = hosted_effects();
+        let effect_camera = hosted_camera();
+        let started = scene
+            .effects_mut()
+            .start_gameplay_effect(
+                &mut assets,
+                &NoEntities,
+                &effect_camera,
+                first_use_request(),
+                RequestTuning::default(),
+            )
+            .unwrap();
+        assert!(started.handle.is_some());
+        let point = scene.effects_mut().load_point_effect(&mut assets, 2).unwrap();
+        assert_eq!(point.as_deref(), Some("fx/particles.cseffect"));
+        scene.effects_mut().wait_for_loads(&mut assets);
+        let reads = scene.effects_mut().library_read_threads();
+        let caller = std::thread::current().name().unwrap_or_default().to_owned();
+        for bundle in [FIRST_USE_BUNDLE, "fx/particles.cseffect"] {
+            let readers: Vec<_> = reads
+                .iter()
+                .filter(|(id, _)| id == bundle)
+                .map(|(_, thread)| thread.as_str())
+                .collect();
+            assert_eq!(readers.len(), 1, "{bundle}: {reads:?}");
+            assert!(
+                readers
+                    .iter()
+                    .all(|thread| thread.starts_with("cs-worker-") && *thread != caller),
+                "{bundle} was read on {readers:?}, the caller is {caller:?}"
+            );
+        }
+    }
+
+    /// ENG-067, FXR-100: rows with `preload` are loaded by the end of the zone-entry loading screen. The preload is
+    /// one pool task: it reads the effect table and the bundle on a worker thread, and is ready only once the
+    /// bundle's mesh is resident. A scene given it then starts a `preload` row on the call, clock 0 and sound
+    /// playing, with no read at all, while a row without `preload` still loads on first use.
+    #[test]
+    fn eng_067_preload_rows_are_loaded_by_the_end_of_the_zone_entry_loading_screen() {
+        use cs_world::effects::request::RequestTuning;
+
+        use crate::{loading::LoadState, scene::EffectPreload};
+
+        // Row 1 (the board bundle, with a mesh part) keeps `preload`; row 2 loads on first use.
+        let (_folder, mut assets, mut scene, _camera, _pool) = hosted_effects_without_preload(&[2]);
+        let gate = gate_mesh(&mut assets, FIRST_USE_MESH);
+        let held = gate.write().unwrap();
+        let mut preload = EffectPreload::start(&assets).unwrap().unwrap();
+        let progress = preload.progress();
+        assert_eq!(progress.state(), LoadState::Loading);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !preload.is_loaded() {
+            assert!(std::time::Instant::now() < deadline, "the preload did not load");
+            assets.begin_upload_frame();
+            assets.upload_pending().unwrap();
+            preload.poll(&mut assets);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Loaded, but the bundle's mesh is not resident: the loading screen still waits.
+        for _ in 0..3 {
+            assets.begin_upload_frame();
+            assets.upload_pending().unwrap();
+            assert_eq!(preload.poll(&mut assets), LoadState::Loading);
+        }
+        drop(held);
+        while preload.poll(&mut assets) != LoadState::Ready {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the preloaded mesh did not load"
+            );
+            assets.begin_upload_frame();
+            assets.upload_pending().unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(progress.state(), LoadState::Ready);
+        let reads = preload.read_threads();
+        let caller = std::thread::current().name().unwrap_or_default().to_owned();
+        assert!(reads.iter().any(|(id, _)| id == FIRST_USE_BUNDLE), "{reads:?}");
+        assert!(
+            !reads.iter().any(|(id, _)| id == "fx/particles.cseffect"),
+            "{reads:?}"
+        );
+        assert!(
+            reads
+                .iter()
+                .all(|(_, thread)| thread.starts_with("cs-worker-") && *thread != caller),
+            "{reads:?}"
+        );
+
+        scene.use_effect_preload(&preload);
+        let effect_camera = hosted_camera();
+        let started = scene
+            .effects_mut()
+            .start_gameplay_effect(
+                &mut assets,
+                &NoEntities,
+                &effect_camera,
+                first_use_request(),
+                RequestTuning::default(),
+            )
+            .unwrap();
+        let handle = started.handle.unwrap();
+        assert_eq!(started.sound.map(|sound| sound.sound_id), Some(FIRST_USE_SOUND));
+        assert_eq!(scene.effects_mut().gameplay_clock(handle), Some(0.0));
+        assert_eq!(scene.effects_mut().library_reads(), Vec::<String>::new());
+        // A row without `preload` still loads on first use, on the pool.
+        let point = scene.effects_mut().load_point_effect(&mut assets, 2).unwrap();
+        assert_eq!(point.as_deref(), Some("fx/particles.cseffect"));
+        scene.effects_mut().wait_for_loads(&mut assets);
+        assert_eq!(scene.effects_mut().library_reads(), ["fx/particles.cseffect"]);
+    }
+
+    /// ENG-067: a waiting gameplay effect that is stopped never starts, even once its mesh is resident; nor does a
+    /// waiting point effect that is stopped, and neither plays a sound.
+    #[test]
+    fn eng_067_a_waiting_effect_that_is_stopped_never_starts() {
+        use cs_render::MeshLoadState;
+        use cs_world::effects::request::RequestTuning;
+
+        let (_folder, mut assets, mut scene, camera, _pool) = hosted_effects();
+        let gate = gate_mesh(&mut assets, FIRST_USE_MESH);
+        let held = gate.write().unwrap();
+        let effect_camera = hosted_camera();
+        let handle = scene
+            .effects_mut()
+            .start_gameplay_effect(
+                &mut assets,
+                &NoEntities,
+                &effect_camera,
+                first_use_request(),
+                RequestTuning::default(),
+            )
+            .unwrap()
+            .handle
+            .unwrap();
+        let asset = scene
+            .effects_mut()
+            .load_point_effect(&mut assets, FIRST_USE)
+            .unwrap()
+            .unwrap();
+        let serial = scene
+            .effects_mut()
+            .place_point_effect(&asset, glam::Vec3::ZERO)
+            .unwrap();
+        scene.effects_mut().wait_for_loads(&mut assets);
+        hosted_step(&mut scene, &mut assets, &camera, 0.1);
+        scene.effects_mut().stop_gameplay_effect(handle);
+        scene.effects_mut().stop_point_effect(serial);
+        assert!(!scene.effects_mut().gameplay_effect_is_live(handle));
+        assert!(!scene.effects_mut().move_point_effect(serial, None));
+
+        drop(held);
+        wait_for_decode(&mut assets);
+        let mesh = assets.request_mesh(FIRST_USE_MESH.parse().unwrap()).unwrap();
+        for _ in 0..3 {
+            let sounds = hosted_step(&mut scene, &mut assets, &camera, 0.1);
+            assert!(sounds.is_empty(), "a stopped effect played its sound");
+        }
+        assert_eq!(mesh.state(), MeshLoadState::Ready);
+        assert_eq!(scene.effects_mut().gameplay_clock(handle), None);
+        assert!(!scene.effects_mut().gameplay_effect_is_live(handle));
+        assert_eq!(scene.effects_mut().point_state(serial), None);
+    }
+
+    /// ENG-067 (Q-1641), TEX-014: textures that are not uploaded do not hold an effect's start. With its frame
+    /// texture still loading, an effect first used starts on the first frame its mesh is resident, and so do a point
+    /// effect, at the position it was moved to while waiting, and a status attachment, each with the serial taken at
+    /// its call.
+    #[test]
+    fn eng_067_textures_not_ready_do_not_delay_the_start() {
+        use std::sync::{Arc, RwLock};
+
+        use cs_pack_core::{AssetId, AssetKind};
+        use cs_render::{LoadState, MeshLoadState, TextureCache};
+        use cs_world::effects::request::RequestTuning;
+
+        use crate::assets::read_kind;
+
+        let (_folder, mut assets, mut scene, camera, _pool) = hosted_effects();
+        let gate = Arc::new(RwLock::new(()));
+        let held = gate.write().unwrap();
+        let (source, texture_gate) = (Arc::clone(&assets.resolver), Arc::clone(&gate));
+        assets.textures = TextureCache::new(
+            assets.gpu.clone(),
+            assets.textures.config(),
+            move |id: &AssetId| {
+                if id.as_str() == FIRST_USE_FRAME {
+                    drop(texture_gate.read());
+                }
+                read_kind(&source, id, AssetKind::Texture).map_err(|error| error.to_string())
+            },
+        )
+        .unwrap();
+        let mesh_gate = gate_mesh(&mut assets, FIRST_USE_MESH);
+        let mesh_held = mesh_gate.write().unwrap();
+
+        let effect_camera = hosted_camera();
+        let handle = scene
+            .effects_mut()
+            .start_gameplay_effect(
+                &mut assets,
+                &NoEntities,
+                &effect_camera,
+                first_use_request(),
+                RequestTuning::default(),
+            )
+            .unwrap()
+            .handle
+            .unwrap();
+        let asset = scene
+            .effects_mut()
+            .load_point_effect(&mut assets, FIRST_USE)
+            .unwrap()
+            .unwrap();
+        let serial = scene
+            .effects_mut()
+            .place_point_effect(&asset, glam::Vec3::ZERO)
+            .unwrap();
+        let status = (7, 9, None);
+        scene.effects_mut().begin_status_frame();
+        scene
+            .effects_mut()
+            .status_attachment(&mut assets, status, FIRST_USE, glam::Vec3::X, 0.0, true)
+            .unwrap();
+        scene.effects_mut().finish_status_frame();
+        scene.effects_mut().wait_for_loads(&mut assets);
+        let moved = glam::Vec3::new(1.0, 0.0, -2.0);
+        assert!(scene.effects_mut().move_point_effect(serial, Some(moved)));
+        let mesh = assets.request_mesh(FIRST_USE_MESH.parse().unwrap()).unwrap();
+        let frame = assets.textures.load_asset(FIRST_USE_FRAME.parse().unwrap());
+        hosted_step(&mut scene, &mut assets, &camera, 0.1);
+        assert_eq!(scene.effects_mut().gameplay_clock(handle), None);
+
+        drop(mesh_held);
+        wait_for_decode(&mut assets);
+        let sounds = hosted_step(&mut scene, &mut assets, &camera, 0.05);
+        scene.effects_mut().begin_status_frame();
+        scene
+            .effects_mut()
+            .status_attachment(&mut assets, status, FIRST_USE, glam::Vec3::X, 0.0, true)
+            .unwrap();
+        scene.effects_mut().finish_status_frame();
+        assert_eq!(mesh.state(), MeshLoadState::Ready);
+        assert_eq!(
+            frame.state(),
+            LoadState::Loading,
+            "the frame texture is still loading"
+        );
+        assert_eq!(sounds.len(), 1);
+        assert_eq!(scene.effects_mut().gameplay_clock(handle), Some(0.05));
+        assert_eq!(scene.effects_mut().point_state(serial), Some((0.05, moved)));
+        let (status_serial, status_clock) = scene.effects_mut().status_state(status).unwrap();
+        assert_eq!(
+            status_serial,
+            serial + 1,
+            "the status keeps the serial of its first frame"
+        );
+        assert_eq!(status_clock, 0.0);
+        drop(held);
     }
 }

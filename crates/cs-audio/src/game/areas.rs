@@ -51,9 +51,10 @@ impl AreaAsset {
         play.fade_in = fade_in;
         play.looping = Some(group == Group::Music);
         let voice = match target.kind() {
-            VoiceKind::Stream => playback
-                .mixer
-                .play_stream(play, playback.assets.stream(&self.name)?)?,
+            VoiceKind::Stream => {
+                let stream = playback.assets.stream(&self.name, play.loops())?;
+                playback.mixer.play_stream_load(play, stream)?
+            }
             // A loading clip waits under its voice ID, which the slot keeps like a playing one (ENG-068).
             _ => playback
                 .mixer

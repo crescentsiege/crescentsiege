@@ -835,6 +835,8 @@ impl WindowFront {
         );
         let mut runtime = FrontRuntime::new(options, fallback, content, port)?;
         runtime.install_settings_store(settings.store);
+        // ENG-041, AUD-003: the splash sound and front-end music open and decode on the pool.
+        runtime.install_sound_tasks(tasks.clone());
         if developer && let Some(path) = stats_file {
             runtime.install_stats_file(cs_client::stats::file::StatsFile::create(path, tasks));
         }

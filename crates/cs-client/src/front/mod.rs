@@ -295,6 +295,9 @@ pub struct FrontRuntime {
     port: Box<dyn SessionPort>,
     audio: HeadlessAudio,
     front_audio: cs_audio::game::front::FrontAudio,
+    /// The client's worker pool, on which the splash sound and front-end music open and decode (ENG-041, AUD-003).
+    /// Without it (tests, captures) they open and decode as the mixer renders, as before.
+    sound_tasks: Option<cs_engine::tasks::TaskSender>,
     /// Story scene and arena lobby tracks for the world's music player (AUD-053, WKC-075).
     world_music: Vec<cs_audio::game::music::MusicRequest>,
     ui_sounds: UiSounds,
@@ -485,6 +488,7 @@ impl FrontRuntime {
             port,
             audio,
             front_audio: Default::default(),
+            sound_tasks: None,
             world_music: Vec::new(),
             ui_sounds: Default::default(),
             splash: Splash::default(),
@@ -675,6 +679,12 @@ impl FrontRuntime {
             Some(WindowRequest::Quit) => self.quit(),
             None => {}
         }
+    }
+
+    /// Opens and decodes the splash sound and front-end music on the client's worker pool from now on (ENG-041,
+    /// ENG-042, AUD-003), as UI sounds load there.
+    pub fn install_sound_tasks(&mut self, tasks: cs_engine::tasks::TaskSender) {
+        self.sound_tasks = Some(tasks);
     }
 
     pub fn install_settings_store(&mut self, mut store: SettingsStore) {
@@ -2156,6 +2166,72 @@ mod tests {
             );
         }
         assert_eq!(FrontOptions::default().limits, FrameLimits::DEFAULT);
+    }
+
+    /// ENG-041, ENG-042, AUD-003: once the client's pool is installed, the splash sound opens on it: its voice waits
+    /// on the mixer while a worker sets up its decoder and decodes ahead, then plays. Without a pool (tests,
+    /// captures) it starts at once, decoded as the mixer renders.
+    #[test]
+    fn eng_041_the_splash_sound_opens_on_the_clients_pool() {
+        use cs_engine::tasks::{CompletionSource, PoolConfig, TaskPool};
+
+        const LOGO: &str = "sound/logo.flac";
+        let tone: Arc<[u8]> =
+            Arc::from(&include_bytes!("../../../cs-audio/fuzz/corpus/decode/sine.flac")[..]);
+        let pool = TaskPool::start(&PoolConfig::new(2, 65_536, 512).unwrap()).unwrap();
+        for pooled in [false, true] {
+            let (mut front, _) = recording_front();
+            front
+                .content
+                .front_audio
+                .insert(LOGO.to_owned(), Arc::clone(&tone));
+            if pooled {
+                front.install_sound_tasks(pool.sender());
+            }
+            front.splash.logo = Some(LOGO.to_owned());
+            front.tick_splash();
+            let mixer = front.mixer();
+            if !pooled {
+                assert_eq!((mixer.opening(), mixer.voice_counts().0), (0, 1));
+                continue;
+            }
+            assert_eq!(
+                (mixer.opening(), mixer.voice_counts().0),
+                (1, 0),
+                "the splash sound waits for its open"
+            );
+            let start = std::time::Instant::now();
+            let mut frames = [[0.0; 2]; 256];
+            loop {
+                mixer.render(&mut frames);
+                if mixer.opening() == 0 {
+                    break;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(30),
+                    "the splash sound never opened"
+                );
+                std::thread::yield_now();
+            }
+            assert!(
+                frames.iter().any(|frame| *frame != [0.0; 2]),
+                "the splash sound plays once opened"
+            );
+            assert!(mixer.take_stream_error().is_none());
+        }
+        // The pool posts a task's completion after its last stage hands the chunk over, so wait for it.
+        let mut completions = Vec::new();
+        let found = loop {
+            let Some(completion) = pool.next_timeout(Duration::from_secs(30)) else {
+                break false;
+            };
+            let hit = completion.description() == format!("stream {LOGO}");
+            completions.push(completion);
+            if hit {
+                break true;
+            }
+        };
+        assert!(found, "{completions:?}");
     }
 
     /// ENG-068, ENG-140: the front end's mixer, which plays every sound of the client (AUD-001), drops sounds later

@@ -417,6 +417,110 @@ async fn nqs_101_102_103_objects_bind_lever_and_saved_respawn() {
     world.end().await;
 }
 
+/// MSG-060, NQS-007, NQS-101: death closes a live warp offer (`NpcWindowClose { warp, dead }`),
+/// so a dead character's `WarpChoose` with that offer's token moves nothing and is not answered,
+/// and the token is still dead after the respawn. A dead character's `ObjectUse` of a bind or a
+/// warp object is answered `failed` (no bind saved, no `WarpList`); one of a switch or its gate
+/// is answered as WAR-052 answers a dead player, `{ switch, not_allowed }` with the switch's
+/// object (specs/32's note on specs/48's objects), and opens nothing.
+#[tokio::test]
+async fn msg_060_dead_warp_choice_and_object_use_are_refused_and_move_nothing() {
+    let _timed = Timed::start("msg_060_dead_objects");
+    let world = services_world("[warp]\nalways_list=true", STAT_SUCCESS).await;
+    let id = world
+        .player(
+            Seed::new("Operator")
+                .gm(GmLevel::GameMaster)
+                .at(4.0, 4.0)
+                .money(10),
+        )
+        .await;
+    let (mut bot, entity, _) = world.join("Operator", id).await;
+    let offer = warp_offer(&mut bot).await;
+    bot.gm_command("kill Operator").unwrap();
+    let (mut closed, mut killed) = (None, false);
+    message(&mut bot, |message| {
+        match message {
+            ServerMessage::NpcWindowClose(close) => closed = Some(close),
+            ServerMessage::GmResult(result) => killed = result.ok,
+            _ => {}
+        }
+        (killed && closed.is_some()).then_some(())
+    })
+    .await;
+    let closed = closed.unwrap();
+    assert_eq!(
+        (closed.window, closed.code),
+        (proto::NpcWindow::Warp, Some(proto::ItemCode::Dead))
+    );
+
+    bot.warp_choose(proto::WarpChoose {
+        token: offer.token,
+        id: 40,
+    })
+    .unwrap();
+    for event_id in [1, 3, 4, 5] {
+        bot.object_use(proto::ObjectUse { event_id }).unwrap();
+    }
+    // The zone answers in arrival order, so the gate's refusal is the last reply.
+    let mut seen = Vec::new();
+    message(&mut bot, |message| {
+        seen.push(message);
+        let replies = seen
+            .iter()
+            .filter(|message| matches!(message, ServerMessage::ObjectResult(_)))
+            .count();
+        (replies == 4).then_some(())
+    })
+    .await;
+    let results: Vec<_> = seen
+        .iter()
+        .filter_map(|message| match message {
+            ServerMessage::ObjectResult(result) => Some((result.event_id, result.service, result.code)),
+            _ => None,
+        })
+        .collect();
+    let switch = (4, proto::ObjectService::Switch, ObjectCode::NotAllowed);
+    assert_eq!(
+        results,
+        [
+            (1, proto::ObjectService::Bind, ObjectCode::Failed),
+            (3, proto::ObjectService::Warp, ObjectCode::Failed),
+            switch,
+            switch,
+        ]
+    );
+    assert!(
+        !seen.iter().any(|message| matches!(
+            message,
+            ServerMessage::WarpList(_) | ServerMessage::WarpResult(_) | ServerMessage::Teleport(_)
+        ) || matches!(message, ServerMessage::EntityState(state)
+            if state.state & proto::entity_state_bits::OPEN != 0)),
+        "{seen:?}"
+    );
+
+    bot.respawn_request().unwrap();
+    message(&mut bot, |message| {
+        matches!(message, ServerMessage::Respawn(_)).then_some(())
+    })
+    .await;
+    bot.warp_choose(proto::WarpChoose {
+        token: offer.token,
+        id: 40,
+    })
+    .unwrap();
+    let seen = zone_barrier(&mut bot, entity).await;
+    assert!(
+        !seen
+            .iter()
+            .any(|message| matches!(message, ServerMessage::WarpResult(_) | ServerMessage::Teleport(_))),
+        "{seen:?}"
+    );
+    let saved = world.saved(id).await;
+    assert_eq!((saved.money, saved.events.bind), (10, None));
+    world.end().await;
+}
+
 /// NQS-002 case 1 (Q-1610): an NPC linked to a zone object that has no `[[object]]` or
 /// `[[switch]]` row goes on to the later cases, so `Interact` within range answers its
 /// template's menu (`NpcMenu`) and no `ObjectResult`. An NPC linked to a `[[switch]]` lever still

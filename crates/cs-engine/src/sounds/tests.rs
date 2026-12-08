@@ -5,7 +5,9 @@ use std::{
 };
 
 use cs_audio::{
-    mixer::{Config, Group, Mixer, Play, SAMPLE_RATE, Settings, StereoFrame, VoiceTarget},
+    mixer::{
+        Config, Group, Mixer, Play, SAMPLE_RATE, STREAM_AHEAD, Settings, StereoFrame, VoiceId, VoiceTarget,
+    },
     output::NullOutput,
 };
 
@@ -158,5 +160,103 @@ fn t_eng_10_a_pooled_sound_loaded_within_sound_late_max_plays_and_one_beyond_is_
         sounds.clip("sound/missing").unwrap(),
         ClipLoad::Loading(_)
     ));
+    while pool.try_next().is_some() {}
+}
+
+fn music(slot: u64) -> Play {
+    Play::new(1, VoiceTarget::Stream { slot }, Group::Music)
+}
+
+/// Renders until the stream's open has started its voice.
+fn wait_for_start(mixer: &mut Mixer) {
+    let start = Instant::now();
+    while !audible(mixer) || mixer.opening() > 0 {
+        assert!(start.elapsed() < PATIENCE, "the stream never opened");
+        std::thread::yield_now();
+    }
+}
+
+/// ENG-041, ENG-042, ENG-067, AUD-003: opening a stream returns its voice ID to the frame at once while the
+/// stream's read waits on a `cs-worker` thread; the voice is silent until the open has decoded its first chunk,
+/// then plays with at least `STREAM_AHEAD` decoded.
+#[test]
+fn eng_041_a_stream_opens_on_a_cs_worker_and_its_voice_waits_for_it() {
+    let pool = pool();
+    let (reader, mut releases) = GatedReader::new(&["music/tone"]);
+    let mut sounds = PooledSounds::new(pool.sender(), reader.read());
+    let mut mixer = Mixer::new(Config::default(), Settings::default()).unwrap();
+
+    // The frame: the request returns while the read is held.
+    let play = music(1);
+    let stream = sounds.stream("music/tone", play.loops()).unwrap();
+    let voice = mixer.play_stream_load(play, stream).unwrap().unwrap();
+    assert!(mixer.is_playing(voice));
+    assert_eq!((mixer.opening(), mixer.voice_counts().0), (1, 0));
+    assert!(!audible(&mut mixer), "nothing plays before the stream opens");
+    assert!(mixer.is_playing(voice));
+
+    releases.remove("music/tone").unwrap().send(()).unwrap();
+    wait_for_start(&mut mixer);
+    assert!(mixer.is_playing(voice));
+    assert!(mixer.stream_ahead(voice).unwrap() >= STREAM_AHEAD);
+    let threads = reader.threads.lock().unwrap().clone();
+    assert_eq!(threads.len(), 1);
+    assert!(threads[0].starts_with("cs-worker-"), "read on {threads:?}");
+    while pool.try_next().is_some() {}
+}
+
+/// AUD-003, ENG-042, ENG-067: driven by the mixer clock in 0.1 s steps over 6 s, a looping stream on the pool never
+/// has less than `STREAM_AHEAD` decoded ahead of playback; the voice asks for refills, which run as `high` tasks.
+/// Stopping a stream still opening cancels it, fade or not.
+#[test]
+fn aud_003_a_pooled_stream_stays_1_s_ahead_of_playback() {
+    let pool = pool();
+    let (reader, mut releases) = GatedReader::new(&["music/tone"]);
+    releases.remove("music/tone").unwrap().send(()).unwrap();
+    let mut sounds = PooledSounds::new(pool.sender(), reader.read());
+    let mut mixer = Mixer::new(Config::default(), Settings::default()).unwrap();
+    let play = music(1);
+    let stream = sounds.stream("music/tone", play.loops()).unwrap();
+    let voice: VoiceId = mixer.play_stream_load(play, stream).unwrap().unwrap();
+    wait_for_start(&mut mixer);
+
+    let mut refills = 0;
+    for _ in 0..60 {
+        NullOutput.advance(&mut mixer, u64::from(SAMPLE_RATE) / 10);
+        let ahead = mixer.stream_ahead(voice).unwrap();
+        assert!(ahead >= STREAM_AHEAD, "{ahead:?} ahead");
+        // The refill the voice asked for, if any, finishes on a worker while the mixer clock stands still.
+        let start = Instant::now();
+        while {
+            let stats = pool.stats();
+            stats.queued != [0; 4] || stats.busy > 0
+        } {
+            assert!(start.elapsed() < PATIENCE, "the refill never finished");
+            std::thread::yield_now();
+        }
+        while let Some(completion) = pool.try_next() {
+            assert!(completion.failure().is_none(), "{completion:?}");
+            if completion.description().starts_with("stream refill ") {
+                assert_eq!(completion.class(), TaskClass::High);
+                refills += 1;
+            }
+        }
+    }
+    assert!(refills >= 6, "{refills} refills");
+    assert!(mixer.is_playing(voice));
+    assert!(mixer.take_stream_error().is_none());
+
+    // A stream still opening stops at once, faded or not, and never sounds.
+    for fade in [Duration::ZERO, Duration::from_secs(2)] {
+        mixer.stop(voice, Duration::ZERO);
+        let (reader, _held) = GatedReader::new(&["music/held"]);
+        let mut sounds = PooledSounds::new(pool.sender(), reader.read());
+        let stream = sounds.stream("music/held", true).unwrap();
+        let pending = mixer.play_stream_load(music(2), stream).unwrap().unwrap();
+        mixer.stop(pending, fade);
+        assert!(!mixer.is_playing(pending));
+        assert_eq!(mixer.opening(), 0);
+        assert!(!audible(&mut mixer));
+    }
     while pool.try_next().is_some() {}
 }

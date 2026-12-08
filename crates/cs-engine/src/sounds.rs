@@ -1,10 +1,16 @@
-//! Short sounds read and decoded as tasks of the worker pool (ENG-041, ENG-042, ENG-068).
+//! Sounds read and decoded as tasks of the worker pool (ENG-041, ENG-042, ENG-068, AUD-003).
 //!
 //! The frame thread asks for a clip and gets it at once when it is decoded, or the load that will give it: a `high`
 //! task (ENG-044, ENG-067: a sound asked to play) with a read stage and a decode stage (ENG-043). The mixer plays a
 //! loading clip as soon as it is ready if that is within `engine.sound_late_max` of the request, and drops and
 //! counts it otherwise ([`Mixer::play_load`](cs_audio::mixer::Mixer::play_load)). Decoded clips stay cached for the
 //! provider's lifetime (AUD-003).
+//!
+//! A stream (music, ambience and weather loops) is a feed: its open is a `high` task (ENG-067: opening and refills)
+//! with a read stage and a stage that sets up the decoder and decodes the first chunk, and each refill that keeps it
+//! [`STREAM_AHEAD`](cs_audio::mixer::STREAM_AHEAD) ahead of playback is another `high` task. The mixer returns the
+//! stream's voice ID at once and starts it when the first chunk is decoded
+//! ([`Mixer::play_feed`](cs_audio::mixer::Mixer::play_feed)); rendering it only copies decoded samples.
 
 use std::{collections::HashMap, io, sync::Arc};
 
@@ -12,7 +18,7 @@ use cs_audio::{
     PcmSource,
     decode::{StreamDecoder, decode},
     game::events::SoundAssets,
-    mixer::{Clip, ClipLoad, LoadingClip},
+    mixer::{Clip, ClipLoad, LoadingClip, Refill, StreamFeed, StreamLoad, StreamRefill},
 };
 
 use crate::tasks::{Next, Owner, Stage, Task, TaskClass, TaskSender};
@@ -105,9 +111,64 @@ impl SoundAssets for PooledSounds {
         }
     }
 
-    /// Streams still open on the caller's thread (ENG-041's gap): music and ambience keep their voices' state.
-    fn stream(&mut self, asset: &str) -> io::Result<Box<dyn PcmSource>> {
-        Ok(Box::new(StreamDecoder::new((self.read)(asset)?)?))
+    /// Queues the stream's open (AUD-003, ENG-067): a read stage, then a stage that sets up the decoder and decodes
+    /// the first chunk. A refused submission (ENG-047) is the request's failure; a failed open is logged here and
+    /// drops the play.
+    fn stream(&mut self, asset: &str, looping: bool) -> io::Result<StreamLoad> {
+        let tasks = self.tasks.clone();
+        let name: Arc<str> = Arc::from(asset);
+        let refill: Refill = Arc::new(move |work: StreamRefill| {
+            let stage = Stage::new(move || {
+                work.run();
+                Next::done(())
+            });
+            // A refused refill is dropped, which stops its stream with an error the mixer reports.
+            if let Err(error) = tasks.submit(Task::new(
+                OWNER,
+                TaskClass::High,
+                format!("stream refill {name}"),
+                stage,
+            )) {
+                tracing::warn!(asset = %name, %error, "stream refill refused");
+            }
+        });
+        let (feed, fill) = StreamFeed::new(looping, refill);
+        let read = Arc::clone(&self.read);
+        let id = asset.to_owned();
+        let stage = Stage::new(move || {
+            // Its play was refused, stopped or replaced before the read.
+            if fill.is_abandoned() {
+                return Next::done(());
+            }
+            match read(&id) {
+                Ok(bytes) => {
+                    let size = bytes.len() as u64;
+                    Next::then(Stage::new(move || {
+                        let source =
+                            StreamDecoder::new(bytes).map(|decoder| Box::new(decoder) as Box<dyn PcmSource>);
+                        if let Err(error) = fill.open(source) {
+                            tracing::warn!(asset = %id, %error, "stream could not open");
+                        }
+                        Next::done(())
+                    }))
+                    .holding(size)
+                }
+                Err(error) => {
+                    tracing::warn!(asset = %id, %error, "stream could not open");
+                    let _ = fill.open(Err(error));
+                    Next::done(())
+                }
+            }
+        });
+        self.tasks
+            .submit(Task::new(
+                OWNER,
+                TaskClass::High,
+                format!("stream {asset}"),
+                stage,
+            ))
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        Ok(StreamLoad::Feed(feed))
     }
 }
 
