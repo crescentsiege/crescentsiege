@@ -16,7 +16,9 @@ use cs_ui::{
 
 use cs_render::timing::{GPU_PASS_NAMES, GpuPassTimes};
 
-use super::{Connection, StatsSnapshot};
+use cs_engine::assets::manager::{AssetState, Reason};
+
+use super::{Connection, MANAGED_BUDGETS, MANAGED_KINDS, StatsSnapshot};
 
 /// The setting that stores the level (SET-070).
 pub const LEVEL_SETTING: &str = "interface.stats_overlay";
@@ -415,7 +417,25 @@ fn full(lines: &mut Vec<String>, page: usize, snapshot: &StatsSnapshot, log: &[S
             ));
         }
         2 => {
-            lines.push(format!("budgets {:>8}", NA));
+            // ENG-060, ENG-061, ENG-065: the managed kinds' budgets: charge, referenced charge, size and over-budget
+            // flag. The budgets of kinds still loaded by their own caches have no source yet.
+            let assets = snapshot.assets.as_ref();
+            for budget in MANAGED_BUDGETS {
+                let charge = assets.map(|assets| assets.charge(budget));
+                lines.push(format!(
+                    "{:<7} {} ref {} MiB",
+                    budget.name(),
+                    mib(charge.map(|charge| charge.charge)),
+                    mib(charge.map(|charge| charge.referenced))
+                ));
+                let over = assets.map(|assets| if assets.over_budget(budget) { "yes" } else { "no" });
+                lines.push(format!(
+                    "  budget {} MiB over {:>3}",
+                    mib(assets.map(|assets| assets.budget(budget))),
+                    over.unwrap_or(NA)
+                ));
+            }
+            lines.push(format!("other budgets {:>3}", NA));
             lines.push(format!("process {} MiB", mib(None)));
             lines.push(format!("GPU     {} MiB", mib(snapshot.gauges.gpu_memory)));
         }
@@ -427,27 +447,62 @@ fn full(lines: &mut Vec<String>, page: usize, snapshot: &StatsSnapshot, log: &[S
                 count(textures.map(|counts| counts.ready), 5),
                 count(textures.map(|counts| counts.failed), 5)
             ));
-            for label in [
-                "other kinds  ",
-                "loads/s      ",
-                "load time    ",
-                "failures     ",
-                "evictions    ",
-                "late sounds  ",
-            ] {
+            // ENG-051: the asset manager's entries per state, for the kinds it loads.
+            let assets = snapshot.assets.as_ref();
+            for kind in MANAGED_KINDS {
+                let mut line = format!("{:<8}", kind.as_str());
+                for state in AssetState::ALL {
+                    let entries = assets.map(|assets| assets.entries(kind, state));
+                    let _ = write!(line, " {} {}", state.name(), count(entries, 5));
+                }
+                lines.push(line);
+            }
+            for label in ["other kinds  ", "loads/s      ", "load time    "] {
                 lines.push(format!("{label}{:>5}", NA));
+            }
+            // ENG-055: failures by reason.
+            let total = assets.map(|assets| Reason::ALL.iter().map(|reason| assets.failures(*reason)).sum());
+            lines.push(format!("failures     {}", int(total, 5)));
+            for reasons in Reason::ALL.chunks(5) {
+                let mut line = String::from(" ");
+                for reason in reasons {
+                    let failed = assets.map(|assets| assets.failures(*reason));
+                    let _ = write!(line, " {} {}", reason.name(), int(failed, 5));
+                }
+                lines.push(line);
+            }
+            // ENG-064: entries released over budget.
+            lines.push(format!(
+                "evictions    {}",
+                int(assets.map(cs_engine::assets::manager::AssetStats::evictions), 5)
+            ));
+            lines.push(format!("late sounds  {}", int(snapshot.late_sounds, 5)));
+            // The last failed asset IDs, oldest first.
+            for id in assets.map_or(&[][..], |assets| assets.failed_ids()) {
+                lines.push(format!("failed {id}"));
             }
         }
         4 => {
-            for label in [
-                "queued    ",
-                "busy      ",
-                "waiting F3",
-                "in flight ",
-                "refusals  ",
-            ] {
-                lines.push(format!("{label} {:>6}", NA));
+            let tasks = snapshot.tasks;
+            let mut queued = String::from("queued    ");
+            for (index, class) in cs_engine::tasks::TaskClass::ALL.iter().enumerate() {
+                let waiting = tasks.and_then(|tasks| tasks.queued.get(index).copied());
+                let _ = write!(queued, " {} {}", class.name(), count(waiting, 6));
             }
+            lines.push(queued);
+            lines.push(format!("busy       {}", count(tasks.map(|tasks| tasks.busy), 6)));
+            lines.push(format!(
+                "waiting F3 {}",
+                count(tasks.map(|tasks| tasks.results), 6)
+            ));
+            lines.push(format!(
+                "in flight  {} MiB",
+                mib(tasks.map(|tasks| tasks.inflight_bytes))
+            ));
+            lines.push(format!(
+                "refusals   {}",
+                int(tasks.map(|tasks| tasks.refusals), 6)
+            ));
         }
         5 => {
             lines.push(format!("state {:>8}", network.connection.name()));
@@ -487,7 +542,12 @@ fn full(lines: &mut Vec<String>, page: usize, snapshot: &StatsSnapshot, log: &[S
             ));
         }
         7 => {
-            lines.push(format!("effects {} refused {}", int(None, 6), int(None, 6)));
+            let effects = snapshot.effects;
+            lines.push(format!(
+                "effects {} refused {}",
+                count(effects.map(|effects| effects.live), 6),
+                int(effects.map(|effects| effects.refused), 6)
+            ));
             lines.push(format!(
                 "voices  {} stolen  {}",
                 count(snapshot.voices.map(|(playing, _)| playing), 6),
@@ -495,11 +555,12 @@ fn full(lines: &mut Vec<String>, page: usize, snapshot: &StatsSnapshot, log: &[S
             ));
         }
         _ => {
+            let counts = snapshot.log;
             lines.push(format!(
                 "warnings {} errors {} dropped {}",
-                int(None, 6),
-                int(None, 6),
-                int(None, 6)
+                int(counts.map(|counts| counts.warnings), 6),
+                int(counts.map(|counts| counts.errors), 6),
+                int(counts.map(|counts| counts.dropped), 6)
             ));
             lines.extend(warnings_and_errors(log));
         }
@@ -591,6 +652,7 @@ mod tests {
                         refused: 0,
                     }),
                     voices: None,
+                    ..Sources::default()
                 },
             );
         }
@@ -629,6 +691,7 @@ mod tests {
                     refused: 0,
                 }),
                 voices: None,
+                ..Sources::default()
             },
         );
         stats.snapshot().clone()
@@ -771,6 +834,149 @@ mod tests {
                 &[]
             )
         );
+    }
+
+    /// ENG-121: the assets page shows late sounds dropped (ENG-068), the tasks page the pool's figures, the effects
+    /// page live instances and refusals (FXR-122), and the log page the warning, error and dropped-line counts, each
+    /// at the width of its `n/a`.
+    #[test]
+    fn eng_121_pages_show_late_sounds_tasks_effects_and_log_counts() {
+        use crate::stats::{EffectFigures, LogCounts, TaskStats};
+
+        let filled = StatsSnapshot {
+            late_sounds: Some(3),
+            tasks: Some(TaskStats {
+                queued: [0, 1, 25, 300],
+                busy: 2,
+                results: 4,
+                inflight_bytes: 3 << 20,
+                refusals: 1,
+            }),
+            effects: Some(EffectFigures { live: 42, refused: 5 }),
+            log: Some(LogCounts {
+                warnings: 12,
+                errors: 1,
+                dropped: 0,
+            }),
+            ..StatsSnapshot::default()
+        };
+        let empty = StatsSnapshot::default();
+        assert_eq!(
+            format(Level::Full, 3, &filled, &[]).last().unwrap(),
+            "late sounds      3"
+        );
+        assert_eq!(
+            format(Level::Full, 4, &filled, &[])[1..],
+            [
+                "queued     blocking      0 high      1 normal     25 low    300",
+                "busy            2",
+                "waiting F3      4",
+                "in flight       3.0 MiB",
+                "refusals        1",
+            ]
+        );
+        assert_eq!(
+            format(Level::Full, 7, &filled, &[])[1],
+            "effects     42 refused      5"
+        );
+        assert_eq!(
+            format(Level::Full, LOG_PAGE, &filled, &[])[1],
+            "warnings     12 errors      1 dropped      0"
+        );
+        assert_eq!(
+            format(Level::Full, LOG_PAGE, &empty, &[])[1],
+            "warnings    n/a errors    n/a dropped    n/a"
+        );
+        for page in [3, 4, 7, LOG_PAGE] {
+            let lengths = |snapshot| {
+                format(Level::Full, page, snapshot, &[])
+                    .iter()
+                    .map(String::len)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(lengths(&filled), lengths(&empty), "page {page}");
+        }
+    }
+
+    /// ENG-121, ENG-051, ENG-055, ENG-060, ENG-064, ENG-065: the assets page shows the managed kinds' entries per
+    /// state, failures by reason, evictions and the last failed IDs, oldest first; the memory page the managed
+    /// budgets' charge, referenced charge, size and over-budget flag. Each figure keeps the width of its `n/a`.
+    #[test]
+    fn eng_121_assets_and_memory_pages_show_the_asset_managers_figures() {
+        use cs_engine::{
+            assets::manager::{AssetManager, Request},
+            sounds::sound_reader,
+            tasks::{PoolConfig, TaskClass, TaskPool},
+        };
+
+        // Two sounds that fail `missing`: no release is mounted.
+        let pool = TaskPool::start(&PoolConfig::new(1, 1_024, 64).unwrap()).unwrap();
+        let assets = AssetManager::new(pool.sender());
+        let _held: Vec<_> = ["sound/a.flac", "sound/b.flac"]
+            .into_iter()
+            .map(|id| {
+                let request = Request::new(
+                    id.parse().unwrap(),
+                    cs_pack_core::AssetKind::Sound,
+                    TaskClass::High,
+                );
+                assets.request(request, &sound_reader())
+            })
+            .collect();
+        let filled = StatsSnapshot {
+            assets: Some(assets.stats()),
+            ..StatsSnapshot::default()
+        };
+        let empty = StatsSnapshot::default();
+        let page = format(Level::Full, 3, &filled, &[]);
+        assert_eq!(
+            page[2],
+            "sound    queued     0 loading     0 ready     0 failed     2"
+        );
+        assert_eq!(
+            page[6..9],
+            [
+                "failures         2",
+                "  missing     2 kind     0 read     0 size     0 hash     0",
+                "  invalid     0 dependency     0 limit     0 queue_full     0 internal     0",
+            ]
+        );
+        assert_eq!(
+            page[page.len() - 2..],
+            ["failed sound/a.flac", "failed sound/b.flac"]
+        );
+        let blank = format(Level::Full, 3, &empty, &[]);
+        assert_eq!(
+            blank[2],
+            "sound    queued   n/a loading   n/a ready   n/a failed   n/a"
+        );
+        assert_eq!(
+            blank.last().unwrap(),
+            "late sounds    n/a",
+            "no failed IDs without the manager"
+        );
+        let lengths = |lines: &[String]| lines.iter().map(String::len).collect::<Vec<_>>();
+        assert_eq!(lengths(&page[..blank.len()]), lengths(&blank));
+
+        let memory = format(Level::Full, 2, &filled, &[]);
+        assert_eq!(memory[1], "sound        0.0 ref      0.0 MiB");
+        assert_eq!(memory[2], "  budget    256.0 MiB over  no");
+        let blank = format(Level::Full, 2, &empty, &[]);
+        assert_eq!(blank[1], "sound        n/a ref      n/a MiB");
+        assert_eq!(blank[2], "  budget      n/a MiB over n/a");
+        assert_eq!(lengths(&memory), lengths(&blank));
+
+        // ENG-064, ENG-065: a budget over its size, and an eviction.
+        let over = StatsSnapshot {
+            assets: Some(crate::stats::tests::over_budget_assets()),
+            ..StatsSnapshot::default()
+        };
+        let memory = format(Level::Full, 2, &over, &[]);
+        assert_eq!(memory[2], "  budget      0.0 MiB over yes");
+        assert_eq!(lengths(&memory), lengths(&blank));
+        let assets = format(Level::Full, 3, &over, &[]);
+        assert!(assets.contains(&"evictions        1".to_owned()), "{assets:#?}");
+        assert!(page.contains(&"evictions        0".to_owned()), "{page:#?}");
     }
 
     #[test]

@@ -1,0 +1,34 @@
+[package]
+name = "cs-playtest"
+description = "Local playtest tool: builds the engine, packs content and runs a loopback realm (TST-046)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+cs-pack-core.workspace = true
+# PLAT-030 folders only; no window or GPU code.
+cs-platform = { path = "../cs-platform", default-features = false }
+rcgen = { version = "0.14.10", default-features = false, features = ["pem", "ring"] }
+ring = "0.17.14"
+serde_json.workspace = true
+time.workspace = true
+# Ctrl-C (and Ctrl-Break on Windows) for the tool's own terminal.
+tokio = { version = "1.54.1", default-features = false, features = ["macros", "rt", "signal"] }
+toml.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", default-features = false, features = ["std", "process", "event"] }
+
+[dev-dependencies]
+cs-bot = { path = "../cs-bot" }
+cs-testdata = { path = "../cs-testdata" }
+tempfile.workspace = true
+tokio = { version = "1.54.1", default-features = false, features = ["macros", "net", "rt", "time"] }

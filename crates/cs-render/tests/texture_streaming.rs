@@ -801,6 +801,11 @@ fn arch_121_corrupt_texture_and_sequence_log_once_and_keep_placeholder() {
                 assert_eq!(h_missing.state(), LoadState::Failed);
                 assert_eq!(h_seq.state(), LoadState::Failed);
                 assert_eq!(cache.live_gpu_textures(), 0);
+                // ENG-056: the failed live textures and sequence are listed, sorted, for a caller to report.
+                assert_eq!(
+                    cache.failed_ids(),
+                    [bad_seq_id.clone(), corrupt_id.clone(), missing_id.clone()]
+                );
 
                 // Corrupt textures and sequences still render the mid-grey placeholder without panicking.
                 let size = PixelSize::new(4, 4);

@@ -7,6 +7,7 @@ use std::num::NonZeroU32;
 pub struct Pcg32 {
     state: u64,
     increment: u64,
+    draws: u64,
 }
 
 impl Pcg32 {
@@ -15,16 +16,24 @@ impl Pcg32 {
         let mut rng = Self {
             state: 0,
             increment: (stream << 1) | 1,
+            draws: 0,
         };
         rng.next();
         rng.state = rng.state.wrapping_add(seed);
         rng.next();
+        rng.draws = 0;
         rng
+    }
+
+    /// How many words the generator has given since it was seeded.
+    pub fn draws(&self) -> u64 {
+        self.draws
     }
 
     /// Returns the next full 32-bit word.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> u32 {
+        self.draws = self.draws.wrapping_add(1);
         let old = self.state;
         self.state = old
             .wrapping_mul(6_364_136_223_846_793_005)

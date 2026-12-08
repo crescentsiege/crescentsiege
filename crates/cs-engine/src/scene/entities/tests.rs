@@ -27,8 +27,16 @@ use crate::{
 };
 
 fn world() -> (tempfile::TempDir, Assets, WorldScene, Camera, OffscreenTarget) {
+    world_with(|_| {})
+}
+
+/// [`world`] with `fixture` applied to the synthetic package first.
+fn world_with(
+    fixture: impl FnOnce(&std::path::Path),
+) -> (tempfile::TempDir, Assets, WorldScene, Camera, OffscreenTarget) {
     let folder = tempfile::tempdir().unwrap();
     cs_testdata::generate_with_looks(folder.path()).unwrap();
+    fixture(folder.path());
     let resolver = Arc::new(
         cs_pack::load_folder(folder.path(), None, &Limits::default(), &supported_formats()).unwrap(),
     );
@@ -1105,5 +1113,424 @@ fn itm_087_a_redress_keeps_the_pulse_clock_across_skeleton_and_clip_changes() {
         entities.character(2).unwrap().pulse(),
         Default::default(),
         "a new entity's clock starts at 0"
+    );
+}
+
+/// The item [`with_plugged_blade`] adds: the synthetic blade, wearing an effect plug that shows a ground effect on
+/// joint 0.
+const PLUGGED_BLADE: u32 = 1002;
+
+/// The NPC template [`with_plugged_blade`] adds: the synthetic player look holding [`PLUGGED_BLADE`].
+const WEARER_TEMPLATE: u32 = 7;
+
+/// Adds [`PLUGGED_BLADE`] and [`WEARER_TEMPLATE`] to the synthetic package.
+fn with_plugged_blade(root: &std::path::Path) {
+    use cs_formats::{
+        effect::{self, Effect, EffectPart, GroundPart, PartCommon, PartKind},
+        mesh::BlendFactor,
+    };
+
+    let part = EffectPart {
+        common: PartCommon {
+            state: 0b0001_0010,
+            src_factor: BlendFactor::SrcAlpha,
+            dst_factor: BlendFactor::InvSrcAlpha,
+            start_time: 0.0,
+            life: 0.0,
+            fade_in: 0.0,
+            fade_out: 0.0,
+            hide_time: 0.0,
+            show_time: 0.0,
+            offset: [0.0; 3],
+            velocity: [0.0; 3],
+            acceleration: [0.0; 3],
+            spin: [0.0; 3],
+            frame_rate: 0.0,
+            frame_flags: 0,
+            frames: Vec::new(),
+        },
+        kind: PartKind::Ground(GroundPart {
+            size: [1.0, 1.0],
+            grow: [0.0; 2],
+            lift: 0.05,
+            flags: 0,
+        }),
+    };
+    let bytes = effect::write(&Effect {
+        life: 0.0,
+        speed: 0.0,
+        shake_delay: 0.0,
+        forward: -1,
+        flags: 0,
+        parts: vec![part],
+    })
+    .unwrap();
+    std::fs::create_dir_all(root.join("fx")).unwrap();
+    std::fs::write(root.join("fx/plugged.cseffect"), bytes).unwrap();
+    std::fs::write(
+        root.join("fx/plugged.csfxplug"),
+        "[[entry]]\neffect = 'fx/plugged.cseffect'\njoint = 0\n",
+    )
+    .unwrap();
+    let items = root.join("tables/items.toml");
+    let mut rows = std::fs::read_to_string(&items).unwrap();
+    let blade = rows.split("[[row]]").nth(1).unwrap().to_owned();
+    rows.push_str(&format!(
+        "\n[[row]]{}\neffect_plug = 'fx/plugged.csfxplug'\n",
+        blade.replace("id = 1001", &format!("id = {PLUGGED_BLADE}"))
+    ));
+    std::fs::write(items, rows).unwrap();
+    std::fs::write(
+        root.join("tables/npc_templates.toml"),
+        format!(
+            "[[row]]\nid = {WEARER_TEMPLATE}\nkind = 'npc'\nname = 'fixture.wearer'\nlook = 1\nweapon_right = {PLUGGED_BLADE}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("tables/npc_combat.toml"),
+        format!("[[row]]\nid = {WEARER_TEMPLATE}\naggression = 'peaceful'\nhp_max = 10\n"),
+    )
+    .unwrap();
+}
+
+// ANI-050 (Q-1642), ENG-012: the effects attached to a moving character advance at this frame's pose. The entity
+// update (F6.3) takes the pose the entity's motion (F6.1) and animation reached this frame, so the effect step (F6.5)
+// advances the attachment where the character is now; the draw (F9) moves it no further.
+#[test]
+fn ani_050_an_effect_attached_to_a_moving_character_sits_at_this_frames_pose() {
+    const DT: f32 = 0.05;
+    let (_folder, mut assets, mut scene, mut camera, _output) = world_with(with_plugged_blade);
+    let mut store = EntityStore::new(
+        EntitySettings {
+            load_fade: 0.0,
+            ..Default::default()
+        },
+        SpeedLimits::default(),
+    );
+    let position = Vec3::new(16.0, 0.0, 16.0);
+    let (mut wearer, mut traits) = spawn(2, Kind::Npc, position);
+    wearer.template = WEARER_TEMPLATE;
+    traits.look = Some(1);
+    traits.model = Some("looks/1.cschr".into());
+    store.spawn(wearer, traits, 0.0).unwrap();
+    let mut entities = EntityScene::new(&mut assets);
+    camera.target = position;
+    camera.distance = 6.0;
+    let size = PixelSize::new(128, 96);
+    let mut now = 0.0;
+    let mut frame = |store: &mut EntityStore, now: f64, dt: f32| {
+        // F6.1, F6.3.
+        store.advance(now, dt, |_| None);
+        let eye = camera.eye();
+        entities
+            .update(
+                store,
+                &mut scene,
+                &mut assets,
+                EntityFrame {
+                    now,
+                    dt,
+                    eye,
+                    selected: None,
+                },
+                None,
+            )
+            .unwrap();
+        let character = entities.character(2);
+        let posed = character.and_then(Character::effect_pose);
+        // F6.5.
+        scene
+            .settle_zone(size, &assets, &mut camera, Duration::from_secs_f32(dt))
+            .unwrap();
+        entities
+            .with_effects(|objects| {
+                scene.settle_effects(
+                    size,
+                    &mut assets,
+                    &camera,
+                    (Duration::from_secs_f32(dt), None),
+                    objects,
+                )
+            })
+            .unwrap();
+        let stepped = entities.character(2).map(Character::effect_plug_positions);
+        // F9.
+        entities.with_draws(None, true, None, |objects, own, selected| {
+            drop(
+                scene
+                    .prepare_with(
+                        size,
+                        &assets,
+                        &mut camera,
+                        Duration::ZERO,
+                        WorldFrame {
+                            objects,
+                            character_draw: Some(WorldCharacterDraw {
+                                own,
+                                selected,
+                                ..WorldCharacterDraw::default()
+                            }),
+                            draw_only: true,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap(),
+            );
+        });
+        let drawn = entities.character(2).map(Character::effect_plug_positions);
+        (posed, stepped, drawn)
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !frame(&mut store, now, 0.0)
+        .1
+        .is_some_and(|plugs| !plugs.is_empty())
+    {
+        assert!(Instant::now() < deadline, "the wearer's attachment did not start");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    store
+        .move_remote(
+            2,
+            MoveSample {
+                tick: 1,
+                position: position + Vec3::X * 4.0,
+                heading: 0.0,
+                mode: Mode::Walk,
+                speed: None,
+            },
+        )
+        .unwrap();
+    let mut last = None;
+    for _ in 0..4 {
+        now += f64::from(DT);
+        let (posed, stepped, drawn) = frame(&mut store, now, DT);
+        let at = store.get(2).unwrap().motion.displayed.position;
+        let posed = posed.unwrap().w_axis.truncate();
+        assert!(
+            posed.abs_diff_eq(at, 1e-5),
+            "the attachment advanced at the pose at {posed}, not this frame's at {at}"
+        );
+        assert_ne!(last, Some(at), "the character moves");
+        last = Some(at);
+        assert_eq!(drawn, stepped, "the draw moved the attachment");
+    }
+}
+
+/// [`with_plugged_blade`], and the effect plug on look 2's character, so that a character loaded from it on its own
+/// (as a stall counter is, with no outfit) shows the plug's effect.
+fn with_plugged_look(root: &std::path::Path) {
+    with_plugged_blade(root);
+    let looks = root.join("tables/looks.toml");
+    let rows = std::fs::read_to_string(&looks).unwrap().replace(
+        "character = \"looks/2.cschr\"",
+        "character = \"looks/2.cschr\"\neffect_plug = \"fx/plugged.csfxplug\"",
+    );
+    std::fs::write(looks, rows).unwrap();
+}
+
+// ENG-012 (Q-1642), FXR-072: a character drawn in the world that is no entity and wears no outfit, as a stall
+// counter is, has its attached effects advanced in the effect step (F6.5) like every other: the effect starts there
+// and advances once per frame by the frame's step, and the draw (F9) advances it no further.
+#[test]
+fn eng_012_a_counter_characters_attached_effect_advances_once_per_frame() {
+    const DT: f32 = 0.05;
+    let (_folder, mut assets, mut scene, mut camera, _output) = world_with(with_plugged_look);
+    let id = "looks/2.cschr".parse().unwrap();
+    let character = Character::load(&mut assets, &id).unwrap();
+    assert!(character.outfit_effects().is_none(), "a counter wears no outfit");
+    let mut objects = vec![Object {
+        placement: Placement {
+            position: Vec3::new(16.0, 0.0, 16.0),
+            ..Placement::default()
+        },
+        ..Object::from(Preview::Character(Box::new(character)))
+    }];
+    scene.effects_mut().add_characters(&mut assets, &objects).unwrap();
+    camera.target = Vec3::new(16.0, 0.0, 16.0);
+    camera.distance = 6.0;
+    let size = PixelSize::new(128, 96);
+    let clocks = |objects: &[Object]| match &objects[0].preview {
+        Preview::Character(character) => character.effect_plug_clocks(),
+        Preview::Geometry(_) => unreachable!(),
+    };
+    for frame in 1..=3 {
+        let step = Duration::from_secs_f32(DT);
+        scene.settle_zone(size, &assets, &mut camera, step).unwrap();
+        scene
+            .settle_effects(size, &mut assets, &camera, (step, None), &mut objects)
+            .unwrap();
+        let stepped = clocks(&objects);
+        assert_eq!(stepped.len(), 1, "frame {frame}: the look's plug effect started");
+        assert!(
+            (stepped[0] - DT * frame as f32).abs() < 1e-5,
+            "frame {frame}: advanced to {}, not by one step a frame",
+            stepped[0]
+        );
+        drop(
+            scene
+                .prepare_with(
+                    size,
+                    &assets,
+                    &mut camera,
+                    Duration::ZERO,
+                    WorldFrame {
+                        objects: &mut objects,
+                        draw_only: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+        );
+        assert_eq!(clocks(&objects), stepped, "frame {frame}: the draw advanced it");
+    }
+}
+
+// ANI-050 (Q-1642), CHR-041: an entity's cloak simulates in the entity update (F6.3), once per frame at the update
+// LOD from this frame's camera; the draw (F9), given the frame's elapsed time as the live world gives it, only draws
+// it and leaves the simulated vertices as the update left them.
+#[test]
+fn ani_050_a_cloak_simulates_once_per_frame_in_the_update_not_in_the_draw() {
+    const DT: f32 = 0.05;
+    let (_folder, mut assets, mut scene, mut camera, _output) = world_with(with_plugged_blade);
+    let mut store = EntityStore::new(
+        EntitySettings {
+            load_fade: 0.0,
+            ..Default::default()
+        },
+        SpeedLimits::default(),
+    );
+    let position = Vec3::new(16.0, 0.0, 16.0);
+    let (mut wearer, mut traits) = spawn(2, Kind::Npc, position);
+    wearer.template = WEARER_TEMPLATE;
+    traits.look = Some(1);
+    traits.model = Some("looks/1.cschr".into());
+    store.spawn(wearer, traits, 0.0).unwrap();
+    let mut entities = EntityScene::new(&mut assets);
+    camera.target = position;
+    // Near enough for the simple cloak's LODs (0 and 1) at row 0.
+    camera.distance = 2.0;
+    let size = PixelSize::new(128, 96);
+    let cloaks = |entities: &EntityScene| entities.character(2).map(Character::cloak_positions);
+    let mut now = 0.0;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while cloaks(&entities).is_none_or(|cloaks| cloaks.is_empty()) {
+        assert!(Instant::now() < deadline, "the wearer's character did not load");
+        std::thread::sleep(Duration::from_millis(2));
+        store.advance(now, 0.0, |_| None);
+        let frame = EntityFrame {
+            now,
+            dt: 0.0,
+            eye: camera.eye(),
+            selected: None,
+        };
+        entities
+            .update(&mut store, &mut scene, &mut assets, frame, None)
+            .unwrap();
+    }
+    for _ in 0..3 {
+        now += f64::from(DT);
+        // F6.1, F6.3: the entity update, then its cloak step from this frame's camera.
+        store.advance(now, DT, |_| None);
+        let frame = EntityFrame {
+            now,
+            dt: DT,
+            eye: camera.eye(),
+            selected: None,
+        };
+        entities
+            .update(&mut store, &mut scene, &mut assets, frame, None)
+            .unwrap();
+        let before = cloaks(&entities).unwrap();
+        let view = scene
+            .character_view(&camera, size, &assets.profile.profile)
+            .unwrap();
+        entities
+            .update_cloaks(&store, &assets, &view, Duration::from_secs_f32(DT))
+            .unwrap();
+        let updated = cloaks(&entities).unwrap();
+        assert_ne!(updated[0], before[0], "the update did not simulate the cloak");
+        // F9, with the frame's elapsed time.
+        entities.with_draws(None, true, None, |objects, own, selected| {
+            drop(
+                scene
+                    .prepare_with(
+                        size,
+                        &assets,
+                        &mut camera,
+                        Duration::ZERO,
+                        WorldFrame {
+                            objects,
+                            elapsed: Some(Duration::from_secs_f32(DT)),
+                            character_draw: Some(WorldCharacterDraw {
+                                own,
+                                selected,
+                                ..WorldCharacterDraw::default()
+                            }),
+                            draw_only: true,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap(),
+            );
+        });
+        assert_eq!(
+            cloaks(&entities).unwrap(),
+            updated,
+            "the draw simulated the cloak again"
+        );
+    }
+}
+
+// ANI-050 (Q-1642), CHR-051: the cloak's update LOD uses row 0 of the thresholds; the draw's LOD uses the crowding
+// row r. Where row 0 gives a LOD with a cloak grid and row r one without, the update still simulates the cloak.
+#[test]
+fn ani_050_the_cloak_update_uses_row_0_while_the_draw_uses_the_crowding_row() {
+    let (_folder, mut assets, _scene, _camera, _output) = world();
+    let id = "looks/1.cschr".parse().unwrap();
+    let mut character = Character::load(&mut assets, &id).unwrap();
+    let radius = character.motion_dimensions().1 / 1.1;
+    let fov: f32 = 0.8;
+    // CHR-051's value v = 3.5: row 0 [1.5, 4, 8, 16] gives LOD 1 and row 1 [1, 3, 6] gives LOD 2. The simple cloak's
+    // grids are listed for LODs 0 and 1 only.
+    let camera = Camera {
+        mode: CameraMode::Orbit,
+        target: Vec3::ZERO,
+        yaw: 0.0,
+        pitch: 0.0,
+        distance: 3.5 * radius / fov,
+        fov_y_deg: fov.to_degrees(),
+        near: 0.1,
+        far: 10_000.0,
+        ..Camera::default()
+    };
+    let mut view = View::preview(
+        &camera,
+        PixelSize::new(128, 96),
+        Duration::ZERO,
+        Default::default(),
+    );
+    view.crowding = vec![1];
+    view.nearby_characters = 1;
+    let placement = Placement::default();
+    assert_eq!(
+        character.draw_lod(&assets, &view, placement).map(|lod| lod.index),
+        Some(2)
+    );
+    let before = character.cloak_positions();
+    let lod = character
+        .update_cloak(
+            &assets,
+            &view,
+            placement,
+            Movement::Walk,
+            Duration::from_secs_f32(0.05),
+        )
+        .unwrap();
+    assert_eq!(lod, Some(1), "the update's LOD is row 0's");
+    assert_ne!(
+        character.cloak_positions()[0],
+        before[0],
+        "the cloak simulated at the update's LOD"
     );
 }

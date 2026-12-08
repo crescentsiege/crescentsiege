@@ -1050,13 +1050,18 @@ impl Inventory {
     }
 
     pub fn preview_rect(&self, ui: &WindowManager, windows: &Windows) -> Option<Rect> {
+        self.preview_control(ui, windows).map(|(_, rect)| rect)
+    }
+
+    /// The visible preview area `area_char` (IWN-023) and its rectangle: the model is drawn into it.
+    pub fn preview_control(&self, ui: &WindowManager, windows: &Windows) -> Option<(NodeId, Rect)> {
         let id = windows.id(NAME)?;
         let window = ui.window(id).filter(|window| window.visible())?;
         let node = windows.control(ui, NAME, "area_char")?;
         window
             .tree
             .is_visible(node)
-            .then(|| window.tree.node(node).map(|node| node.rect))
+            .then(|| window.tree.node(node).map(|area| (node, area.rect)))
             .flatten()
     }
 

@@ -24,6 +24,11 @@
 //! the audit flush). They do not make a test wait. A test that needs one of them to fire pauses
 //! Tokio's clock itself.
 //!
+//! A harness started with [`Harness::start_on_file`] uses a real SQLite file instead, locked as
+//! `cs-server run` locks it, and [`Harness::run_until_stop_file`] runs it to its end as
+//! `cs-server run --ready-file --stop-file` does ([`Harness::run_until_signal_for_test`] with
+//! shutdown signals the test sends, such as a Windows console close).
+//!
 //! A harness started with [`Harness::start_restartable`] keeps its in-memory database between
 //! servers: [`Harness::restart`] stops the server and starts a new one on the same data and
 //! clocks, as a process restart over the same database file would.
@@ -45,6 +50,7 @@ use thiserror::Error;
 use super::{CombatTestCommand, CombatTestReply, Server, ServerError};
 use crate::config::{ConfigError, LimitsClockForTest, QuestClockForTest, ServerConfig};
 use crate::content;
+use crate::database::{database_path, lock_database};
 use crate::net::{MemoryHub, NetworkSettings};
 use crate::world;
 
@@ -152,11 +158,61 @@ impl Harness {
         Self::start_on(config, Some(database), |_| Ok(())).await
     }
 
-    async fn start_on(
+    /// As [`Self::start`], on the SQLite database file `db` (created and migrated if missing)
+    /// with its run lock held, as `cs-server run` opens it: for tests of how a run ends with
+    /// its database (a temporary file is local I/O, which TST-007 allows).
+    pub async fn start_on_file(config: ServerConfig, db: &Path) -> Result<Self, HarnessError> {
+        let (config, limits_clock, storage_clock) = Self::doubles(config);
+        let hub = MemoryHub::default();
+        let server = Server::start_in_process(
+            config,
+            hub.clone(),
+            Arc::new(storage_clock.clone()),
+            Store::File(db.to_path_buf()),
+            |_| Ok(()),
+        )
+        .await?;
+        Ok(Self::assemble(server, hub, limits_clock, storage_clock, None))
+    }
+
+    /// Runs the server as `cs-server run --ready-file --stop-file` does, with the stop file as
+    /// its only shutdown signal ([`Server::run_until_stop_file`]): writes `ready_file`, waits
+    /// for the stop file, shuts down gracefully and removes `ready_file` last.
+    ///
+    /// # Errors
+    ///
+    /// As [`Server::run_until_signal`].
+    pub async fn run_until_stop_file(
+        self,
+        ready_file: Option<&Path>,
+        stop_file: super::StopFile,
+    ) -> Result<(), HarnessError> {
+        Ok(self.server.run_until_stop_file(ready_file, stop_file).await?)
+    }
+
+    /// As [`Self::run_until_stop_file`], with the shutdown signals a test sends on `signals`
+    /// in place of the process's ones ([`Server::run_until_signal_for_test`]), such as a
+    /// Windows console close; the stop file is optional.
+    ///
+    /// # Errors
+    ///
+    /// As [`Server::run_until_signal`].
+    pub async fn run_until_signal_for_test(
+        self,
+        ready_file: Option<&Path>,
+        stop_file: Option<super::StopFile>,
+        signals: tokio::sync::mpsc::UnboundedReceiver<super::ShutdownSignal>,
+    ) -> Result<(), HarnessError> {
+        Ok(self
+            .server
+            .run_until_signal_for_test(ready_file, stop_file, signals)
+            .await?)
+    }
+
+    /// The harness's clocks, and `config` with the settings its doubles need.
+    fn doubles(
         mut config: ServerConfig,
-        database: Option<String>,
-        seed: impl FnOnce(&SqliteStorage) -> Result<(), cs_storage::StorageError> + Send + 'static,
-    ) -> Result<Self, HarnessError> {
+    ) -> (ServerConfig, cs_net::limits::ManualClock, cs_storage::ManualClock) {
         let limits_clock = cs_net::limits::ManualClock::new();
         let storage_clock = cs_storage::ManualClock::new(crate::login::now());
         config.manual_zone_ticks_for_test = true;
@@ -165,6 +221,15 @@ impl Harness {
         config.quest_clock_for_test = QuestClockForTest(Some(storage_clock.clone()));
         config.server.status_socket = None;
         config.war.default_clock_for_test(storage_clock.clone());
+        (config, limits_clock, storage_clock)
+    }
+
+    async fn start_on(
+        config: ServerConfig,
+        database: Option<String>,
+        seed: impl FnOnce(&SqliteStorage) -> Result<(), cs_storage::StorageError> + Send + 'static,
+    ) -> Result<Self, HarnessError> {
+        let (config, limits_clock, storage_clock) = Self::doubles(config);
         let durable = match database {
             Some(database) => {
                 let keeper = SqliteStorage::open_shared_in_memory(
@@ -198,11 +263,23 @@ impl Harness {
             config,
             hub.clone(),
             Arc::new(storage_clock.clone()),
-            durable.as_ref().map(|durable| durable.database.clone()),
+            durable
+                .as_ref()
+                .map_or(Store::Private, |durable| Store::Shared(durable.database.clone())),
             seed,
         )
         .await?;
-        Ok(Self {
+        Ok(Self::assemble(server, hub, limits_clock, storage_clock, durable))
+    }
+
+    fn assemble(
+        server: Server,
+        hub: MemoryHub,
+        limits_clock: cs_net::limits::ManualClock,
+        storage_clock: cs_storage::ManualClock,
+        durable: Option<Durable>,
+    ) -> Self {
+        Self {
             server,
             hub,
             limits_clock,
@@ -210,7 +287,7 @@ impl Harness {
             storage_carry: Mutex::default(),
             next_port: AtomicU16::new(40_000),
             durable,
-        })
+        }
     }
 
     /// Stop the server as [`Self::shutdown`] does and start a new one on the same configuration,
@@ -399,17 +476,26 @@ impl Harness {
     }
 }
 
+/// The storage a harness server opens.
+enum Store {
+    /// A private in-memory database.
+    Private,
+    /// The shared in-memory database of this name.
+    Shared(String),
+    /// A database file, locked as `cs-server run` locks it.
+    File(PathBuf),
+}
+
 impl Server {
-    /// [`Server::start`] with the harness's doubles: in-memory storage on `clock`, and
-    /// listeners in `hub` instead of sockets (the shared in-memory database `database` when
-    /// set). `seed` writes to the storage after migration and before the world state loads.
+    /// [`Server::start`] with the harness's doubles: storage on `clock` as `store` says, and
+    /// listeners in `hub` instead of sockets. `seed` writes to the storage after migration and before the world state loads.
     /// Content loads through the same reader, and the rest of start-up is the shared
     /// [`Server::start_network`].
     async fn start_in_process(
         config: ServerConfig,
         hub: MemoryHub,
         clock: Arc<dyn Clock>,
-        database: Option<String>,
+        store: Store,
         seed: impl FnOnce(&SqliteStorage) -> Result<(), cs_storage::StorageError> + Send + 'static,
     ) -> Result<Self, ServerError> {
         config.check_auto_register()?;
@@ -418,19 +504,33 @@ impl Server {
             let content = content::load_content(&config.content)?;
             let settings = NetworkSettings::load_in_memory(&config, &content, hub)?;
             let storage_cfg = config.storage_config(content.retention_config());
-            let sqlite = match database {
-                Some(name) => SqliteStorage::open_shared_in_memory(&name, storage_cfg, clock)?,
-                None => SqliteStorage::open_in_memory(storage_cfg, clock)?,
+            let (sqlite, lock, file) = match store {
+                Store::Shared(name) => (
+                    SqliteStorage::open_shared_in_memory(&name, storage_cfg, clock)?,
+                    None,
+                    None,
+                ),
+                Store::Private => (SqliteStorage::open_in_memory(storage_cfg, clock)?, None, None),
+                Store::File(path) => {
+                    let db = database_path(&path, true)?;
+                    let lock = lock_database(&db)?;
+                    (
+                        SqliteStorage::open(&db, storage_cfg, clock)?,
+                        Some(lock),
+                        Some(db),
+                    )
+                }
             };
             sqlite.discard_ground_familiars()?;
             seed(&sqlite)?;
-            let server = Self::from_storage(config, content, sqlite, None)?;
-            // No database file: the GM item-log reader, which opens the file itself, finds nothing.
+            let server = Self::from_storage(config, content, sqlite, lock)?;
+            // Without a database file the GM item-log reader, which opens the file itself,
+            // finds nothing.
             let world_data = world::WorldData::load(
                 &server.content,
                 &server.config,
                 server.storage.clone(),
-                PathBuf::new(),
+                file.unwrap_or_default(),
             )?;
             Ok::<_, ServerError>((server, settings, world_data))
         })

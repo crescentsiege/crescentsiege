@@ -60,7 +60,8 @@ pub struct ConnectionConfig {
     pub queue_full_timeout: Duration,
     /// Total time allowed for close writes and stream shutdown.
     pub disconnect_timeout: Duration,
-    /// Number of application messages held in the outbound queue, excluding a write in progress.
+    /// Number of application messages held in the outbound queue, excluding the first message of a
+    /// write in progress. Messages the writer has coalesced behind it (ENG-094) count until written.
     pub outbound_capacity: usize,
     /// Number of decoded application messages buffered for the receiver.
     pub inbound_capacity: usize,

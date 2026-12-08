@@ -692,3 +692,47 @@ fn eng_047_a_full_completion_queue_holds_the_worker_and_loses_nothing() {
     }
     assert_eq!(results, (0..10).collect::<Vec<_>>());
 }
+
+/// ENG-121, ENG-120: a sender reads the pool's figures as the pool does: queued per class, busy workers, results
+/// waiting for F3, in-flight bytes and refusals. While another thread holds the pool's lock it gives none at once
+/// instead of waiting, and once the pool has quit it gives none.
+#[test]
+fn eng_121_a_sender_reads_the_pools_figures_without_waiting_for_its_lock() {
+    let config = PoolConfig::new(0, 1_024, 512).unwrap();
+    let pool = TaskPool::manual(1, &config, COMPLETION_QUEUE_MAX, Arc::new(ManualClock::new()));
+    let sender = pool.sender();
+    assert_eq!(sender.try_stats(), Some(TaskStats::default()));
+    let held = Stage::new(|| Next::done(()).holding(4_096));
+    pool.submit(Task::new(OWNER, TaskClass::Blocking, "held", held))
+        .unwrap();
+    pool.submit(task(TaskClass::High, 0, "high")).unwrap();
+    pool.submit(task(TaskClass::Normal, 0, "normal")).unwrap();
+    for key in 0..1_021 {
+        pool.submit(task(TaskClass::Low, key, "low")).unwrap();
+    }
+    assert_eq!(
+        sender.submit(task(TaskClass::Low, 0, "refused")),
+        Err(TaskError::QueueFull)
+    );
+    // The held task finishes with its bytes waiting for F3; the high one is running.
+    let first = pool.begin().unwrap();
+    pool.end(first).unwrap();
+    let running = pool.begin().unwrap();
+    let expected = TaskStats {
+        queued: [0, 0, 1, 1_021],
+        busy: 1,
+        results: 1,
+        inflight_bytes: 4_096,
+        refusals: 1,
+    };
+    assert_eq!(pool.stats(), expected);
+    assert_eq!(sender.try_stats(), Some(expected));
+
+    let lock = pool.shared.lock();
+    assert_eq!(sender.try_stats(), None, "a held lock gives no figures");
+    drop(lock);
+    assert_eq!(sender.try_stats(), Some(expected));
+    drop(running);
+    drop(pool);
+    assert_eq!(sender.try_stats(), None);
+}

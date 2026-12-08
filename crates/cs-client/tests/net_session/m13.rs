@@ -421,18 +421,17 @@ async fn t_msg_68_73_77_m13_wrong_state_and_malformed_requests_close_the_connect
             .unwrap();
         assert_wire_protocol_error(stream).await;
     }
-    let (mut entering, _) = m13_entering_bot(&server, "Entering", "EnteringHero", 50).await;
+    let (mut entering, zone) = m13_entering_bot(&server, "Entering", "EnteringHero", 50).await;
+    // SES-030 and MSG-003 (Q-1559): an in-world request that arrives in `entering` is dropped and
+    // counted, not a protocol error; the session then enters the world.
+    let before = server.stale_world_requests();
     entering.stall_open(proto::StallOpen { seq: 1 }).unwrap();
     timeout(WAIT, async {
-        loop {
-            if let Err(error) = entering.recv().await {
-                assert!(matches!(
-                    error,
-                    cs_bot::BotError::Disconnected(proto::DisconnectReason::ProtocolError)
-                ));
-                break;
-            }
+        while server.stale_world_requests() == before {
+            sleep(Duration::from_millis(10)).await;
         }
+        assert_eq!(server.stale_world_requests() - before, 1);
+        entering.zone_ready(zone).await.unwrap();
     })
     .await
     .unwrap();

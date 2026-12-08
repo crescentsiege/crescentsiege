@@ -2500,18 +2500,28 @@ tested = ["cs-formats/tests/layout_format.rs::t_lay_01_layout_kinds_and_round_tr
 
 [id."LAY-002"]
 file = "1A-ui-layouts.md"
+# Q-1646: a character model an area control shows takes that area's place in the layout's drawing order (the
+# inventory's `area_char`, the cloak window's `area_char`, the item preview's `area_model` and the crest
+# confirmation's `area_chr`): layout controls before the area draw under it and those after it draw over it.
 implemented = [
     "crates/cs-formats/src/layout/mod.rs",
     "crates/cs-formats/src/layout/io.rs",
     "crates/cs-ui/src/controls/mod.rs::resolve",
     "crates/cs-formats/src/strings/table.rs::layout_text",
     "crates/cs-client/src/front/mod.rs::layout_strings",
+    "crates/cs-ui/src/controls/mod.rs::draw_control_tree_marked",
+    "crates/cs-client/src/items/preview.rs::draw_with_model",
 ]
 tested = [
     "cs-formats/tests/layout_format.rs::t_lay_01_layout_kinds_and_round_trip",
     "cs-ui::controls::tests::lay_002_q1564_unresolved_id_shows_what_the_lookup_gives_in_every_build",
     "cs-formats::strings::table::tests::lay_002_q1564_layout_text_brackets_unresolved_ids_once_strings_are_loaded",
     "cs-client::front::tests::lay_002_q1564_loaded_strings_bracket_unresolved_ids_and_no_strings_show_nothing",
+    "cs-ui::controls::tests::lay_002_a_marked_control_keeps_its_place_in_the_drawing_order",
+    "cs-client/tests/world_session/item_windows.rs::t_iwn_023_inventory_model_keeps_its_area_and_place_in_the_drawing_order",
+    "cs-client/tests/world_session/m12_wave_c.rs::t_wkc_110_cloak_model_keeps_its_area_and_place_in_the_drawing_order",
+    "cs-client/tests/world_session/item_windows/extras.rs::t_ixc_025_preview_model_keeps_its_area_and_place_in_the_drawing_order",
+    "cs-client/tests/world_session/m11_symbols_rankings.rs::t_csc_084_character_model_keeps_its_area_and_place_in_the_drawing_order",
 ]
 
 [id."LAY-003"]
@@ -3260,6 +3270,7 @@ implemented = ["crates/cs-engine/src/frame.rs", "crates/cs-ui/src/lib.rs"]
 tested = [
     "cs-engine::frame::tests::eng_002_010_020_samples_once_and_runs_each_step_in_order",
     "cs-client::front::tests::eng_010_013_front_screen_ticks_at_f6_and_its_change_applies_at_the_next_f1",
+    "cs-client::capture::scene::tests::t_eng_01_an_effect_a_message_starts_at_f4_first_updates_at_f6_5_of_the_same_frame",
 ]
 
 [id."ENG-011"]
@@ -3268,25 +3279,79 @@ file = "20-engine-core.md"
 # keeps the order and times them (ENG-111); the zone (WorldScene::settle_zone) and the effects (settle_effects) are
 # separate sub-steps. A sitting player's camera uses the pose drawn in the previous frame. The world's sound update,
 # whose one call runs the music rules (AUD-052) and plays F6.5's effect sounds, runs at the end of F6.5, not in F6.4.
+# The entity update (F6.3) takes the pose that the effects attached to each entity follow (Character::take_effect_pose)
+# and then, from this frame's camera, simulates each entity's and stall counter's cloak (EntityScene::update_cloaks,
+# StallModels::update_cloaks; ANI-050). F6.5 advances the effects attached to the entities and to the stall counters.
 implemented = [
     "crates/cs-engine/src/frame.rs::WorldStep",
     "crates/cs-engine/src/stats.rs::WorldStepTimer",
     "crates/cs-client/src/front/screens/world.rs::run_steps",
     "crates/cs-engine/src/scene/world.rs::settle_zone",
     "crates/cs-engine/src/scene/world.rs::settle_effects",
+    "crates/cs-engine/src/scene/entities.rs::present",
+    "crates/cs-engine/src/scene/entities.rs::update_cloaks",
+    "crates/cs-client/src/m13/stall_display.rs::update_cloaks",
 ]
 tested = [
     "cs-engine::stats::tests::eng_011_world_step_timer_keeps_each_sub_step_in_order_with_its_time",
     "cs-client/tests/world_session/model_dimensions.rs::t_eng_01_world_tick_runs_f6_1_to_f6_6_in_order_and_the_statistics_time_each",
     "cs-client/tests/world_session/model_dimensions.rs::eng_011_sitting_camera_uses_the_pose_drawn_in_the_previous_frame",
+    "cs-client::capture::scene::tests::t_eng_01_an_effect_a_message_starts_at_f4_first_updates_at_f6_5_of_the_same_frame",
+    "cs-client::capture::scene::tests::t_eng_01_a_cloak_simulates_at_f6_3_once_per_frame",
+    "cs-client::capture::scene::tests::t_eng_01_a_stall_counters_attached_effect_starts_and_advances_once_per_frame",
+    "cs-engine::scene::entities::tests::ani_050_an_effect_attached_to_a_moving_character_sits_at_this_frames_pose",
 ]
 
 [id."ENG-012"]
 file = "20-engine-core.md"
-# Gap: ENG-011's sub-steps are now separate, so an effect started at F4 or before F6.5 is first advanced at F6.5 and one
-# the HUD starts at F6.6 at the next frame's F6.5, but no test shows it (T-ENG-01), and F9's draw
-# (WorldScene::prepare_with from PlaceholderWorld::prepare, with no effect step) still advances every effect a second
-# time in the frame, by a zero step. Entities, sounds and windows created mid-frame are not checked.
+# With step markers, the tests show that an effect a message starts at F4 first advances at F6.5 of the same frame and
+# one started at F6.6 at the next frame's F6.5; that a running effect changes once a frame, at F6.5, F9 included; that an
+# entity a message creates at F4 first moves at the same frame's entity motion, which runs at F6.1 before the player's
+# movement (not in F6.3, where ENG-011 lists remote motion), and one created after it at the next frame's; that a sound
+# started at F6 first mixes at F7; and that a window opened by input in F5 ticks in that F5, one opened after F5 at the
+# next frame's. In the world, F9 is a draw that only prepares draw data (WorldFrame::draw_only, Q-1642). It rebuilds the
+# effects' draw data (Instance::refresh): particle quads from the final camera, particles past their end age hidden, mesh
+# parts placed again. It runs the zone's stages at no elapsed time, so objects, birds and flags do not move, and it
+# starts no object effects, syncs no object positions, draws no environment random numbers and updates no light slots,
+# event areas or sound listener: F6.4 does each once. Cloaks simulate at F6.3 (ANI-050), and the stall counters drawn
+# beside the entities start and advance their attached effects at F6.5 like every other world character. Gap: the
+# character-selection scene (front_scene::prepare_select, with the frame's step) and the options screen's world preview
+# (capture::scene, with a fixed zero step) have no update step and still advance their zone, effects and cloaks in the
+# draw.
+implemented = [
+    "crates/cs-world/src/effects/instance.rs::refresh",
+    "crates/cs-world/src/effects/part.rs::refresh",
+    "crates/cs-world/src/effects/glow.rs::refresh",
+    "crates/cs-world/src/effects/attach.rs::refresh",
+    "crates/cs-engine/src/scene/world/effects.rs::refresh",
+    "crates/cs-engine/src/scene/character.rs::refresh_effects",
+    "crates/cs-engine/src/scene/character.rs::hold_cloak",
+    "crates/cs-engine/src/scene/world.rs::WorldFrame",
+    "crates/cs-engine/src/scene/world.rs::prepare_frame",
+    "crates/cs-engine/src/scene/world.rs::update_effects",
+    "crates/cs-client/src/front/screens/world.rs::prepare",
+    "crates/cs-client/src/front/screens/world.rs::run_steps",
+]
+tested = [
+    "cs-client::capture::scene::tests::t_eng_01_an_effect_a_message_starts_at_f4_first_updates_at_f6_5_of_the_same_frame",
+    "cs-client::capture::scene::tests::t_eng_01_an_effect_started_at_f6_6_first_updates_at_f6_5_of_the_next_frame",
+    "cs-client::capture::scene::tests::t_eng_01_no_effect_updates_twice_in_a_frame_counting_f9",
+    "cs-client::capture::scene::tests::t_eng_01_an_entity_created_mid_frame_first_updates_at_its_next_motion_step",
+    "cs-client::capture::scene::tests::t_eng_01_a_stall_counters_attached_effect_starts_and_advances_once_per_frame",
+    "cs-client::capture::scene::tests::t_eng_01_a_cloak_simulates_at_f6_3_once_per_frame",
+    "cs-client::front::tests::t_eng_01_a_sound_started_at_f6_first_mixes_at_f7_of_the_same_frame",
+    "cs-ui/tests/core_windows.rs::eng_012_a_window_opened_mid_frame_first_ticks_at_the_next_ui_step",
+    "cs-world::effects::particle::tests::eng_012_an_interval_0_emitter_emits_once_per_frame",
+    "cs-world::effects::particle::tests::eng_012_the_rebuild_hides_a_particle_past_its_end_age_until_the_next_step",
+    "cs-world::effects::mesh_part::tests::eng_012_a_grow_clock_mesh_grows_once_per_frame",
+    "cs-world::effects::glow::tests::eng_012_a_glow_tail_draws_the_same_random_sequence_with_and_without_the_draw_pass",
+    "cs-engine::scene::entities::tests::ani_050_an_effect_attached_to_a_moving_character_sits_at_this_frames_pose",
+    "cs-engine::scene::entities::tests::eng_012_a_counter_characters_attached_effect_advances_once_per_frame",
+    "cs-engine::scene::world::tests::eng_012_the_draw_draws_no_environment_random_numbers",
+    "cs-engine::scene::world::tests::eng_012_the_draw_updates_no_light_slots",
+    "cs-engine::scene::world::tests::eng_012_the_draw_updates_no_areas",
+    "cs-engine::scene::world::tests::eng_012_the_draw_advances_no_birds",
+]
 status = "todo"
 
 [id."ENG-013"]
@@ -3627,16 +3692,54 @@ tested = [
 
 [id."ENG-048"]
 file = "20-engine-core.md"
-# Completion order, the first-result rule, `blocking` results first (the worker pool's completion queue, which F3
-# drains through `apply_completions`) and the `engine.apply_ms` / `engine.apply_loading_ms` time budgets are
-# covered. The upload budget for loading contexts (`engine.upload_loading_mib`) is pending.
-implemented = ["crates/cs-engine/src/loading.rs::apply_completions", "crates/cs-engine/src/loading.rs::ApplyBudget", "crates/cs-engine/src/tasks.rs::CompletionSource", "crates/cs-client/src/front/mod.rs::FrameLimits"]
+# F3 (`apply_completions_within`) applies whole results in completion order, `blocking` ones first (the worker pool's
+# completion queue), until the time spent reaches `engine.apply_ms` in play or `engine.apply_loading_ms` in a loading
+# context, checked after each result so the result that crosses it is applied, or until the frame's upload budget
+# cannot take the next result (Q-1650). The upload budget is one per frame (cs-render UploadBudget): the front runtime
+# makes it at F1 for the frame's loading context, REN-003's `render.upload_budget_mib` in play and
+# `engine.upload_loading_mib` in a loading context (FrameLimits::upload_budget), and every upload of the frame draws
+# from it in turn: F3's loop, then the front end's UI texture cache (app.rs upload_textures), then the world's texture
+# and mesh caches at F6 (Scene::tick hands it to Assets::begin_upload_frame_with and takes back what is left). Each
+# checks it before each upload job: a job is written whole or waits for the next frame, and the frame's first job,
+# taken while nothing has been spent, goes even when it alone exceeds the budget, once per frame across all of them.
+# A completion source cannot take a result back, so F3 asks what a result will upload (ResultUploads::bytes) once it
+# has taken it; a result that does not fit is held (ResultUploads::held), F3 stops, and the next F3 applies it first.
+# The client's F3 results are load-state changes, which upload nothing; the asset manager's step at F3
+# (AssetManager::apply) applies CPU-side results under the time budget only. A texture job is one queued mip chunk or
+# placeholder, at most REN-003's budget in size; a mesh is written in aligned parts, each cut to what the frame has
+# left, so its parts always fit. Gap: the viewer's open action (ViewerOpen) is a blocking wait, not a frame loop: it
+# uploads its textures through finish_pending, each call with REN-003's budget rather than `engine.upload_loading_mib`.
+implemented = [
+    "crates/cs-engine/src/loading.rs::apply_completions_within",
+    "crates/cs-engine/src/loading.rs::apply_completions",
+    "crates/cs-engine/src/loading.rs::ApplyBudget",
+    "crates/cs-engine/src/loading.rs::ResultUploads",
+    "crates/cs-engine/src/tasks.rs::CompletionSource",
+    "crates/cs-render/src/resources.rs::UploadBudget",
+    "crates/cs-render/src/resources.rs::upload_within",
+    "crates/cs-render/src/texture/mod.rs::upload_frame_within",
+    "crates/cs-render/src/mesh/cache.rs::upload_frame_within",
+    "crates/cs-engine/src/assets/loading.rs::begin_upload_frame_with",
+    "crates/cs-client/src/front/mod.rs::FrameLimits",
+    "crates/cs-client/src/front/mod.rs::upload_budget",
+    "crates/cs-client/src/front/mod.rs::begin_upload_frame",
+    "crates/cs-client/src/front/mod.rs::frame_upload",
+    "crates/cs-client/src/capture/scene.rs::tick",
+    "crates/cs-client/src/app.rs::upload_textures",
+]
 tested = [
     "cs-engine::loading::tests::eng_048_070_140_the_apply_budget_is_apart_from_the_loading_wait",
     "cs-client::front::tests::eng_048_140_f3_takes_the_apply_budget_of_its_context",
     "cs-engine::loading::tests::eng_048_f3_applies_whole_results_in_completion_order_and_always_the_first",
     "cs-engine::tasks::tests::eng_048_blocking_results_are_drained_first_in_completion_order",
     "cs-engine::tasks::tests::eng_048_f3_applies_the_pools_results",
+    "cs-engine::loading::tests::eng_048_f3_checks_the_upload_budget_before_each_result_and_holds_one_that_does_not_fit",
+    "cs-engine::loading::tests::eng_048_the_first_result_is_applied_even_when_it_alone_exceeds_the_upload_budget",
+    "cs-client::front::tests::eng_048_140_the_frame_takes_the_upload_budget_of_its_context",
+    "cs-render::resources::tests::eng_048_a_frame_limit_above_the_queue_budget_and_the_first_job_rule",
+    "cs-render::resources::tests::eng_048_two_caches_in_one_frame_share_one_upload_budget",
+    "cs-render::resources::tests::eng_048_the_frames_first_job_goes_whole_once_across_the_caches",
+    "cs-engine::scene::world::tests::eng_048_a_loading_frame_uploads_within_its_own_budget_and_always_its_first_job",
 ]
 
 [id."ENG-049"]
@@ -3684,25 +3787,91 @@ tested = [
 
 [id."ENG-050"]
 file = "20-engine-core.md"
-# Per-kind caches cover sharing. The common request manager and request priorities are pending.
-implemented = ["crates/cs-engine/src/assets/loading.rs::read_kind", "crates/cs-render/src/resources.rs::ResourceCache"]
-tested = ["cs-engine::assets::loading::tests::eng_050_054_cache_keys_keep_asset_ids_distinct_when_blobs_match"]
+# The asset manager (assets/manager.rs AssetManager) takes requests naming an asset ID, the expected kind, a class, a
+# sort key and an optional group, and returns counted handles; requests for the same ID and kind share one entry, a
+# kind other than the manifest's fails with `kind`, and an entry whose last handle is dropped is unreferenced and
+# stays for its keep time (ENG-062). A later request for a shared entry that is more urgent than its load (a higher
+# class, or the same class and a smaller sort key) moves a load that has not started to the request's class and key
+# in the pool's queues (tasks.rs TaskSender::raise), so it is queued once; a load whose read has started keeps its
+# own, and a less urgent request changes nothing (Q-1648). Gap: only the client's UI sounds (kind `sound`) go through
+# it (app.rs, PooledSounds::managed). Every other kind still loads through its own cache, which shares by asset ID
+# but has no common entry, class or sort key: textures and meshes in cs-render's caches (resources.rs ResourceCache,
+# weak references), entity outfit plans in the entities loader (ENT-026), the front-end sets (sets.rs FrontSets), the
+# hosted world's and the splash's sounds (PooledSounds without the manager), and the kinds read on the frame thread
+# (ENG-041).
+implemented = [
+    "crates/cs-engine/src/assets/manager.rs::request",
+    "crates/cs-engine/src/assets/manager.rs::raise",
+    "crates/cs-engine/src/tasks.rs::raise",
+    "crates/cs-engine/src/assets/manager.rs::Handle",
+    "crates/cs-engine/src/sounds.rs::managed",
+    "crates/cs-client/src/front/mod.rs::play_ui_sound",
+    "crates/cs-engine/src/assets/loading.rs::read_kind",
+    "crates/cs-render/src/resources.rs::ResourceCache",
+]
+tested = [
+    "cs-engine::assets::manager::tests::eng_050_requests_for_the_same_id_and_kind_share_one_entry",
+    "cs-engine::assets::manager::tests::eng_050_a_kind_other_than_the_manifests_fails_with_kind",
+    "cs-engine::assets::manager::tests::eng_050_dropping_the_last_handle_makes_the_entry_unreferenced",
+    "cs-engine::assets::manager::tests::q_1648_a_queued_low_entry_asked_for_as_high_starts_before_queued_normal_entries",
+    "cs-engine::assets::manager::tests::q_1648_a_loading_entry_keeps_its_class_when_asked_for_again",
+    "cs-engine::assets::manager::tests::q_1648_a_less_urgent_repeat_request_does_not_lower_a_queued_entry",
+    "cs-engine::sounds::tests::eng_050_a_managed_clip_is_a_sound_entry_that_plays_from_the_f3_that_readies_it",
+    "cs-client::front::tests::eng_050_ui_sounds_load_through_the_clients_asset_manager",
+    "cs-engine::assets::loading::tests::eng_050_054_cache_keys_keep_asset_ids_distinct_when_blobs_match",
+]
 
 [id."ENG-051"]
 file = "20-engine-core.md"
-# Gap: there is no common entry. Textures and meshes have their own Loading, Ready and Failed states (cs-render
-# LoadState, MeshLoadState), with no `queued`; the loading tracker (loading.rs Loading) has all four for the requests
-# registered with it. Nothing lists, at F3, the entries that changed state that frame. Needs the asset manager
-# (ENG-050).
-status = "todo"
+# An asset manager entry is `queued`, `loading` (from the F3 after its read starts on a worker), `ready` or `failed`;
+# holders read it through their handles (Handle::state) and nothing waits on it. Workers never write an entry: every
+# change is applied at F3 (AssetManager::apply), which lists the changes since the last F3 (AssetManager::changed).
+# A load can also fail without a completion: a request that fails at once, or a held load (ENG-065) whose submission
+# is refused at F3 or when a later request raises it; the handle reads `failed` from then on, and the change is listed
+# at the next F3. Every entry that becomes `ready` or `failed`, however it does, is queued in the order it finished,
+# and the next F3 tells the waiters its handles registered (Handle::on_finish) once, after the manager's lock is
+# dropped; a waiter registered on an entry already finished is told at once. Waiters thus run on the frame thread
+# from F3 or from on_finish, never inside a request. Kinds not yet loaded through the manager keep their own states
+# (ENG-050's gap).
+implemented = [
+    "crates/cs-engine/src/assets/manager.rs::AssetState",
+    "crates/cs-engine/src/assets/manager.rs::apply",
+    "crates/cs-engine/src/assets/manager.rs::changed",
+    "crates/cs-engine/src/assets/manager.rs::on_finish",
+    "crates/cs-engine/src/assets/manager.rs::fail",
+    "crates/cs-client/src/front/mod.rs::install_assets",
+]
+tested = [
+    "cs-engine::assets::manager::tests::eng_051_states_move_from_queued_to_loading_to_ready_or_failed_at_f3",
+    "cs-engine::assets::manager::tests::eng_051_a_held_load_refused_at_f3_tells_its_waiters_once",
+    "cs-engine::assets::manager::tests::eng_051_a_held_load_refused_when_raised_tells_its_waiters_once",
+    "cs-engine::assets::manager::tests::eng_051_a_new_entry_refused_at_its_request_tells_its_waiter_once",
+    "cs-client::front::tests::eng_050_ui_sounds_load_through_the_clients_asset_manager",
+]
 
 [id."ENG-052"]
 file = "20-engine-core.md"
-# Gap: the resolver's in-memory index and the reading, decompressing and checking of a stored blob exist
-# (cs-pack-core Resolver::read), followed by each kind's reader; but a load is not split into stages: textures and
-# meshes run whole on cs-render's own workers, outfits as one pool task, every other kind on the frame thread
-# (ENG-041), and there is no common upload step at F3. Needs the asset manager (ENG-050).
+# An asset manager load resolves the ID on the frame thread through the current release's in-memory index
+# (AssetSource::resolve: ReleaseSource for a mounted release, the client's Content for its release or loose developer
+# folders), failing `missing`, `kind` or, over the kind reader's limit, `invalid` without a read; then one pool task
+# with a read stage (read the stored blob, refusing a stored size over the limit, decompress to exactly the manifest
+# size and verify the hash: BlobStore::read_asset) and a prepare stage (the kind's Reader); then F3 makes it ready.
+# Gap: reading, decompressing and verifying are one stage, not three, and parsing and preparing are one; no GPU kind
+# goes through the manager, so there is no upload step within ENG-048's upload budget at F3; and only UI sounds use
+# this pipeline (ENG-050): textures and meshes run whole on cs-render's own workers, outfits as one pool task, other
+# sounds as PooledSounds' own tasks, and the kinds of ENG-041's list on the frame thread.
 status = "todo"
+implemented = [
+    "crates/cs-engine/src/assets/manager.rs::queue",
+    "crates/cs-engine/src/assets/manager.rs::ReleaseSource",
+    "crates/cs-engine/src/assets/manager.rs::prepare",
+    "crates/cs-client/src/capture/content.rs::read_asset",
+    "crates/cs-client/src/tasks.rs::drain",
+]
+tested = [
+    "cs-engine::assets::manager::tests::eng_052_055_a_release_load_reads_and_verifies_the_stored_blob",
+    "cs-engine::assets::manager::tests::eng_051_states_move_from_queued_to_loading_to_ready_or_failed_at_f3",
+]
 
 [id."ENG-053"]
 file = "20-engine-core.md"
@@ -3717,11 +3886,28 @@ tested = ["cs-engine::assets::loading::tests::eng_050_054_cache_keys_keep_asset_
 
 [id."ENG-055"]
 file = "20-engine-core.md"
-# Gap: the pool's failures carry `queue_full` and `internal` (tasks.rs TaskError), and failed textures and outfit
-# pieces are logged once per asset ID (ARCH-121, ENT-025); the other reasons are free-form error text, there is no
-# common reason per load, failures are not counted per reason (ENG-121), and `hash` failures do not suggest "verify
-# files". Needs the asset manager (ENG-050).
+# An asset manager load fails with one of the ten reasons (manager.rs Reason): `missing`, `kind`, `read`, `size`,
+# `hash` (a blob whose compressed frame does not decode counts as damaged, `hash`, since the same repair applies),
+# `invalid` (the reader's message, or an asset over the reader's limit), `queue_full` and `internal` from the pool,
+# and `dependency` and `limit`, which nothing raises yet (no dependencies, ENG-053; no entry limit, ENG-065). Failures
+# are counted per reason, every failure of an ID included, and the last 32 failed IDs are kept, an ID failing again
+# moving to the end (ENG-121); the first failure of an ID in a session logs one warning with the ID, kind, reason and
+# detail, and a `hash` failure's line names the launcher's verify files. Gap: only the manager's loads, UI sounds so
+# far (ENG-050), have these reasons; textures and outfit pieces are logged once per asset ID with free-form text
+# (ARCH-121, ENT-025) and other loads report free-form errors.
 status = "todo"
+implemented = [
+    "crates/cs-engine/src/assets/manager.rs::Reason",
+    "crates/cs-engine/src/assets/manager.rs::fail",
+    "crates/cs-engine/src/assets/manager.rs::read_failure",
+    "crates/cs-engine/src/tasks.rs::TaskError",
+]
+tested = [
+    "cs-engine::assets::manager::tests::eng_055_failures_are_counted_by_reason_and_the_last_32_ids_are_kept",
+    "cs-engine::assets::manager::tests::eng_055_release_read_errors_map_to_their_reasons",
+    "cs-engine::assets::manager::tests::eng_052_055_a_release_load_reads_and_verifies_the_stored_blob",
+    "cs-engine::assets::manager::tests::eng_050_a_kind_other_than_the_manifests_fails_with_kind",
+]
 
 [id."ENG-056"]
 file = "20-engine-core.md"
@@ -3758,22 +3944,73 @@ tested = ["cs-render::resources::tests::eng_057_a_failed_load_keeps_no_entry_and
 
 [id."ENG-060"]
 file = "20-engine-core.md"
-# Gap: no entry is charged to a budget. Textures are prepared on cs-render's workers and meshes on its mesh worker; the
-# other kinds are parsed on the frame thread (ENG-041). The only memory figure kept is the GPU allocator's total
-# (ENG-121). Needs the asset manager (ENG-050).
+# An asset manager entry is charged, when it becomes ready, what its kind's reader reports it owns, against its kind's
+# budget by the spec's table (manager.rs Budget::for_kind); each budget keeps its charge and the referenced part of
+# it, and an entry leaves the referenced charge when unreferenced and the charge when released. A sound is prepared
+# on a worker as its whole decoded clip and charged its decoded samples (sounds.rs sound_reader). Gap: only UI sounds
+# go through the manager (ENG-050), so no other kind is charged: textures are prepared on cs-render's workers and
+# meshes on its mesh worker, uncharged, and the other kinds are parsed on the frame thread (ENG-041); music and
+# streamed ambience are streams outside the manager, so their demuxing state and stream buffers are not charged to
+# the stream budget; no GPU kind is charged its GPU allocation; and the renderer's own memory is not charged.
 status = "todo"
+implemented = [
+    "crates/cs-engine/src/assets/manager.rs::Budget",
+    "crates/cs-engine/src/assets/manager.rs::Charge",
+    "crates/cs-engine/src/assets/manager.rs::Prepared",
+    "crates/cs-engine/src/sounds.rs::sound_reader",
+]
+tested = [
+    "cs-engine::assets::manager::tests::eng_060_charges_go_to_the_kinds_budget",
+    "cs-engine::assets::manager::tests::eng_060_each_kind_counts_against_its_budget",
+    "cs-engine::sounds::tests::eng_050_a_managed_clip_is_a_sound_entry_that_plays_from_the_f3_that_readies_it",
+]
 
 [id."ENG-061"]
 file = "20-engine-core.md"
-# Gap: there are no memory budgets and no `memory.*_mib` keys (ENG-140). Needs ENG-060's charges.
+# Each budget's size is its `memory.<budget>_mib` key, declared with the spec's defaults (adding up to 4,000 MiB) and
+# range-checked at start-up (ENG-140); the client starts its asset manager with them (AssetConfig), and the statistics
+# show each managed budget's size (ENG-121). Gap: a budget bounds only what is charged to it, and only UI sounds are
+# (ENG-060), so the other kinds' memory and the renderer's own memory are not held to theirs, nor the client's content
+# to the 4,000 MiB total (ENG-112); the streams' buffers are not charged to `stream` until streams become manager
+# entries, which Q-1652 (item 7) leaves to a later phase.
 status = "todo"
+implemented = [
+    "crates/cs-engine/src/assets/manager.rs::AssetConfig",
+    "crates/cs-engine/src/assets/manager.rs::default_mib",
+    "crates/cs-client/src/config.rs::asset_keys",
+    "crates/cs-client/src/config.rs::asset_config",
+    "crates/cs-client/src/tasks.rs::start",
+]
+tested = [
+    "cs-engine::assets::manager::tests::eng_061_budgets_have_the_spec_defaults_and_reach_the_statistics",
+    "cs-client::config::tests::eng_140_asset_and_memory_keys_have_their_defaults_and_ranges",
+]
 
 [id."ENG-062"]
 file = "20-engine-core.md"
-# Gap: no keep time for assets in general: cs-render's caches hold weak references, so an unreferenced texture or mesh
-# is released at once, and `assets.keep_s` is not declared. Only entity outfit plans and parts stay for ENT-026's
-# `entities.keep_assets` (loader.rs keep_cached). Needs the asset manager (ENG-050).
+# The asset manager keeps an unreferenced entry for `assets.keep_s` (default 10 s, ENG-140) from the F3 that finds it
+# unreferenced, or for longer when a request of its last referenced span asked for longer (Request::keep_for; the
+# longest asked wins); a request in that time takes it back without reloading, and the first F3 after it releases the
+# entry, cancelling a load not yet ready. Keep times follow the frame clock. A failed entry has none (ENG-057). A
+# request that takes back an entry whose load has not started raises that load when it is more urgent, as any later
+# request does (Q-1648). Gap: only UI sounds go through the manager (ENG-050). cs-render's caches hold weak references, so an unreferenced
+# texture or mesh is released at once; entity outfit plans and parts keep for ENT-026's `entities.keep_assets` in the
+# entity loader (loader.rs keep_cached), not through Request::keep_for; layouts' LAY-002 `linger` does not reach it;
+# and the manager has no GPU resources to free yet.
 status = "todo"
+implemented = [
+    "crates/cs-engine/src/assets/manager.rs::release_expired",
+    "crates/cs-engine/src/assets/manager.rs::keep_for",
+    "crates/cs-engine/src/assets/manager.rs::apply",
+    "crates/cs-engine/src/assets/manager.rs::raise",
+    "crates/cs-client/src/front/mod.rs::step_with_placement_world",
+]
+tested = [
+    "cs-engine::assets::manager::tests::eng_062_an_unreferenced_entry_stays_for_its_keep_time_then_is_released",
+    "cs-engine::assets::manager::tests::eng_062_a_request_within_the_keep_time_takes_the_entry_back_without_reloading",
+    "cs-engine::assets::manager::tests::eng_062_a_queued_entry_taken_back_within_its_keep_time_is_raised",
+    "cs-engine::sounds::tests::eng_050_a_managed_clip_is_a_sound_entry_that_plays_from_the_f3_that_readies_it",
+]
 
 [id."ENG-063"]
 file = "20-engine-core.md"
@@ -3785,15 +4022,53 @@ implemented = ["crates/cs-engine/src/sets.rs::FrontSets"]
 
 [id."ENG-064"]
 file = "20-engine-core.md"
-# Gap: not implemented: there are no charges or budgets (ENG-060, ENG-061), and no unreferenced entries to evict,
-# since nothing is kept (ENG-062).
+# At F3, after applying finished loads, each budget whose charge exceeds its size has its unreferenced entries
+# released at once, the longest unreferenced first (by the order their last handles were found dropped) and whatever
+# their keep times, until it is within budget or none remain; an unreferenced entry still loading counts as one and
+# its load is cancelled. Referenced entries are never released. Each release is counted in the statistics' evictions
+# (ENG-121). Gap: only the kinds loaded through the manager (UI sounds) are charged, so no other kind is evicted
+# (ENG-050, ENG-060).
 status = "todo"
+implemented = [
+    "crates/cs-engine/src/assets/manager.rs::evict",
+    "crates/cs-engine/src/assets/manager.rs::evictions",
+]
+tested = [
+    "cs-engine::assets::manager::tests::eng_064_eviction_releases_the_longest_unreferenced_first_until_within_budget",
+]
 
 [id."ENG-065"]
 file = "20-engine-core.md"
-# Gap: not implemented: no over-budget warning or flag, no holding back of `normal` and `low` loads above 1.5 x the
-# budget, and no `assets.max_entries` limit or `limit` failure. Needs ENG-060 to ENG-062.
+# At each F3 a budget's over-budget flag is set while its referenced entries alone exceed it, and cleared when they do
+# not; the warning naming the budget with its charge and size is logged once per crossing, and at most once per
+# minute of frame time, so a crossing within a minute of the last warning sets the flag without one. While a budget's
+# charge is above 1.5 x its size, new `normal` and `low` loads of its kinds stay queued, unread, and start at the
+# first F3 that finds it at or below that; `blocking` and `high` loads go ahead; nothing is refused for memory. A
+# request for a new entry when the manager holds `assets.max_entries` (ENG-140) fails at once with `limit`, without an
+# entry, counted with the failures; these refusals are logged at most once a minute, each line with the count since
+# the last. A later `blocking` or `high` request for a held entry raises its load (Q-1648) and submits it at once,
+# while the budget still holds; a held `low` load raised to `normal` stays held, in its place, until the budget allows
+# it (Q-1652 item 3). A held load whose submission is refused, at F3 or when raised, fails with the refusal's reason
+# (`queue_full`, or `internal` once the pool has quit), and its waiters are told at the next F3 (ENG-051). Gap: only
+# the kinds loaded through the manager (UI sounds) are charged, so the other kinds are never held back or flagged
+# (ENG-050, ENG-060).
 status = "todo"
+implemented = [
+    "crates/cs-engine/src/assets/manager.rs::check_budgets",
+    "crates/cs-engine/src/assets/manager.rs::holds",
+    "crates/cs-engine/src/assets/manager.rs::submit_held",
+    "crates/cs-engine/src/assets/manager.rs::raise",
+    "crates/cs-engine/src/assets/manager.rs::refuse_over_limit",
+    "crates/cs-engine/src/assets/manager.rs::over_budget",
+]
+tested = [
+    "cs-engine::assets::manager::tests::eng_065_the_over_budget_flag_and_warning_come_once_per_crossing",
+    "cs-engine::assets::manager::tests::eng_065_normal_and_low_loads_wait_above_one_and_a_half_times_the_budget",
+    "cs-engine::assets::manager::tests::q_1652_a_held_normal_load_is_released_by_a_later_high_request",
+    "cs-engine::assets::manager::tests::eng_065_a_new_entry_beyond_max_entries_fails_with_limit",
+    "cs-engine::assets::manager::tests::eng_051_a_held_load_refused_at_f3_tells_its_waiters_once",
+    "cs-engine::assets::manager::tests::eng_051_a_held_load_refused_when_raised_tells_its_waiters_once",
+]
 
 [id."ENG-066"]
 file = "20-engine-core.md"
@@ -3840,8 +4115,8 @@ file = "20-engine-core.md"
 # Gap: the client's short sounds (UI sounds and the hosted world's effect, character, bird, point and origin-weather
 # sounds) are read and decoded as `high` pool tasks (cs-engine sounds.rs PooledSounds); a play whose clip is not
 # ready waits on the mixer under its voice ID and starts when the clip is, within `engine.sound_late_max` of the
-# request, or is dropped and counted (Mixer::play_load, late_dropped); the drop count is not yet in ENG-121's
-# statistics. The deadline is applied to short sounds only: a stream (music, ambience and weather loops, the splash
+# request, or is dropped and counted (Mixer::play_load, late_dropped); the count is ENG-121's late sounds dropped.
+# The deadline is applied to short sounds only: a stream (music, ambience and weather loops, the splash
 # sound, front-end music), which opens on the pool too, waits on the mixer under its voice ID until its first chunk
 # is decoded however long that takes, and stopping it there cancels it, fade or not (Mixer::play_feed). A world on
 # its private mixer (viewer, sound logs, captures) still decodes when asked, so its sound starts do not depend on
@@ -4119,8 +4394,24 @@ tested = [
 [id."ENG-094"]
 file = "20-engine-core.md"
 # Front-end messages use the frame outbox. In-world requests go to the port as they are made; the batch cap is pending.
-implemented = ["crates/cs-client/src/front/session.rs::flush_outbox"]
-tested = ["cs-client::front::tests::eng_094_frame_outbox_is_handed_over_whole_at_f8_in_order"]
+# The transport takes a batch under one queue lock with one wake-up (`try_send_batch`), and its writer coalesces queued
+# frames into one write, stopping at the empty queue, a Disconnect, or one TLS record's 16 KiB (RFC 8446 §5.1) plus the
+# frame that reaches it. The client's send queue does not hand its batch to `try_send_batch` yet.
+implemented = [
+    "crates/cs-client/src/front/session.rs::flush_outbox",
+    "crates/cs-net/src/connection.rs::try_send_batch",
+    "crates/cs-net/src/connection.rs::try_send_batch_with",
+    "crates/cs-net/src/connection.rs::send_batch",
+    "crates/cs-net/src/connection.rs::WRITE_COALESCE_BYTES",
+]
+tested = [
+    "cs-client::front::tests::eng_094_frame_outbox_is_handed_over_whole_at_f8_in_order",
+    "cs-net::connection::tests::batch::eng_094_a_batch_reaches_the_socket_in_one_write_in_order",
+    "cs-net::connection::tests::batch::eng_094_messages_queued_before_the_writer_runs_share_one_write",
+    "cs-net::connection::tests::batch::eng_094_a_disconnect_inside_a_batch_ends_the_coalesced_write",
+    "cs-net::connection::tests::batch::eng_094_a_coalesced_write_stops_at_one_tls_record",
+    "cs-net::connection::tests::batch::eng_094_try_send_batch_keeps_the_drop_rules_and_returns_the_rest_when_full",
+]
 
 [id."ENG-095"]
 file = "20-engine-core.md"
@@ -4231,13 +4522,26 @@ tested = [
 
 [id."ENG-121"]
 file = "20-engine-core.md"
-# In the client's snapshot: the frame group, with the F6 sub-steps (ENG-011); draw calls, triangles, characters per LOD level,
-# sorted-pass drops, upload bytes this frame and pending; GPU memory; texture entries by state; connection state, round-trip
-# times, receive-queue depth and oldest age, outbox bytes, messages per second in and out; entity store size,
-# unknown ids and refused spawns; voices; the last 32 warning and error lines; GPU time per pass (REN-051) as a
-# 1 s mean, absent where the device has no timestamp queries. Not yet sourced, shown as n/a: memory budgets, process
-# memory (needs a task: ENG-041), other asset kinds and load figures, tasks, wire bytes, per-class message rates,
-# effect instances, log counts.
+# In the client's snapshot: the frame group, with the F6 sub-steps (ENG-011); draw calls, triangles, characters per
+# LOD level, sorted-pass drops, upload bytes this frame and pending, and GPU time per pass (REN-051) as a 1 s mean,
+# absent where the device has no timestamp queries; GPU memory. Upload bytes this frame is read at F10 from the
+# frame's one upload budget (REN-003, ENG-048, Q-1650): what F3's loop, the UI texture cache and the world's caches
+# together took since F1, textures and meshes, one total with no per-cache figures; it is 0 on a frame, or in a
+# headless client, that uploads nothing. The stats file keeps the column name `render_texture_upload_frame_bytes`,
+# which counts mesh uploads too. Pending upload bytes are still the UI texture cache's alone. Also: texture entries by
+# state and late sounds dropped (ENG-068); the worker pool's queued tasks per class, busy workers, results waiting for
+# F3, in-flight bytes and refusals, read without waiting for the pool's lock (a frame that finds it held keeps the
+# figures read before); connection state, round-trip times, receive-queue depth and oldest age, outbox bytes, messages
+# per second in and out; entity store size, unknown ids and refused spawns; the world scene's live effect instances
+# and refusals (FXR-122), counted in a window host's world with the gauges, four times a second while the overlay
+# shows or the file is written; playing and stolen voices; warnings and errors logged and log lines dropped since
+# start, and the last 32 warning and error lines. From the asset manager (AssetManager::stats), for the kinds it loads
+# (UI sounds, stats/mod.rs MANAGED_KINDS): entries per state, failures by reason with the last 32 failed IDs (the
+# overlay lists the IDs; the stats file has a column per reason), evictions (ENG-064), and each managed budget's
+# charge, referenced charge, size (ENG-061) and over-budget flag (ENG-065). Not yet sourced, shown as n/a: the other
+# kinds' entries and the other budgets' figures (ENG-050), process memory (needs a task: ENG-041), loads per second,
+# load times, wire bytes, per-class message rates (LIM-011). The effect count leaves out effects held by characters
+# (plugs and glows), and the headless client has no effect figures.
 implemented = [
     "crates/cs-render/src/passes/effect_queue.rs",
     "crates/cs-render/src/passes/target.rs",
@@ -4245,6 +4549,12 @@ implemented = [
     "crates/cs-client/src/stats/mod.rs::StatsSnapshot",
     "crates/cs-client/src/stats/mod.rs::ClientStats",
     "crates/cs-client/src/front/stats_runtime.rs::record_gpu_passes",
+    "crates/cs-client/src/front/stats_runtime.rs::publish_stats",
+    "crates/cs-engine/src/tasks.rs::try_stats",
+    "crates/cs-engine/src/scene/world/effects.rs::counts",
+    "crates/cs-platform/src/log.rs::LogCounters",
+    "crates/cs-engine/src/assets/manager.rs::AssetStats",
+    "crates/cs-client/src/stats/mod.rs::MANAGED_KINDS",
 ]
 tested = [
     "cs-render::passes::effect_queue::tests::t_eng_16_counts_one_character_per_lod_with_admitted_geometry",
@@ -4253,14 +4563,31 @@ tested = [
     "cs-client::stats::overlay::tests::eng_121_frame_page_shows_cpu_time_per_world_sub_step",
     "cs-client::stats::overlay::tests::ren_051_render_page_shows_gpu_time_per_pass_or_a_dash_where_absent",
     "cs-render/tests/pass_times.rs::ren_051_presented_frames_read_back_gpu_time_per_pass",
+    "cs-engine::tasks::tests::eng_121_a_sender_reads_the_pools_figures_without_waiting_for_its_lock",
+    "cs-engine::scene::world::effects::tests::eng_121_effect_counts_include_gameplay_requests_and_their_refusals",
+    "cs-platform::log::tests::eng_121_warnings_errors_and_dropped_lines_are_counted",
+    "cs-client::front::stats_runtime::tests::eng_121_late_sounds_dropped_by_the_mixer_reach_the_snapshot",
+    "cs-client::front::stats_runtime::tests::eng_121_the_snapshot_reads_the_worker_pools_figures",
+    "cs-client::front::stats_runtime::tests::eng_121_the_snapshot_reads_the_loggers_counts",
+    "cs-client::front::stats_runtime::tests::eng_121_effect_figures_show_in_the_world_and_are_absent_outside_it",
+    "cs-client::stats::overlay::tests::eng_121_pages_show_late_sounds_tasks_effects_and_log_counts",
+    "cs-client::front::stats_runtime::tests::eng_121_the_snapshot_reads_the_asset_managers_figures",
+    "cs-client::front::stats_runtime::tests::eng_121_the_upload_figure_is_what_the_whole_frame_spent",
+    "cs-client::stats::overlay::tests::eng_121_assets_and_memory_pages_show_the_asset_managers_figures",
+    "cs-client::stats::file::tests::eng_121_stats_file_has_the_asset_managers_columns_in_the_memory_and_assets_groups",
+    "cs-engine::assets::manager::tests::eng_061_budgets_have_the_spec_defaults_and_reach_the_statistics",
 ]
 
 [id."ENG-122"]
 file = "20-engine-core.md"
-# The client writes one line per second of the frame clock from its F10 snapshot, with columns for ENG-121's groups
-# it sources (in the table's order, with a `frame_cpu_f6_<sub-step>_ms` column per ENG-011 sub-step after F1 to F10
-# and a `render_gpu_<pass>_ms` column per REN-051 pass); the file is written and flushed by serial jobs on the `cs-worker-<n>` pool
-# (ENG-040), so it has no thread of its own. At quit the window host leaves queued lines to the pool's quit (ENG-131);
+# The client writes one line per second of the frame clock from its F10 snapshot, with columns for the figures of
+# ENG-121 it sources, in the table's order of groups (frame, render, memory, assets, tasks, network, entities,
+# effects, audio, log), with a `frame_cpu_f6_<sub-step>_ms` column per ENG-011 sub-step after F1 to F10, a
+# `render_gpu_<pass>_ms` column per REN-051 pass, `memory_<budget>_charge_bytes`, `_referenced_bytes`, `_budget_bytes`
+# and `_over_budget` (1 or 0) per budget of the kinds the asset manager loads, an `assets_<kind>_<state>` column per
+# such kind and ENG-051 state, an `assets_failures_<reason>` column per ENG-055 reason, `assets_evictions`, and a
+# `tasks_queued_<class>` column per ENG-044 class; the file is
+# written and flushed by serial jobs on the `cs-worker-<n>` pool (ENG-040), so it has no thread of its own. At quit the window host leaves queued lines to the pool's quit (ENG-131);
 # the headless runner waits for them, at most 2 s. The viewer writes its own for its benchmarks (ENG-114).
 implemented = [
     "crates/cs-client/src/stats/file.rs::StatsFile",
@@ -4273,6 +4600,7 @@ implemented = [
 ]
 tested = [
     "cs-client::stats::file::tests::eng_122_stats_file_writes_the_header_and_one_line_per_1_s_window",
+    "cs-client::stats::file::tests::eng_121_stats_file_has_the_asset_managers_columns_in_the_memory_and_assets_groups",
     "cs-client::stats::file::tests::eng_122_a_stall_writes_one_line_for_the_second_reached",
     "cs-client::stats::file::tests::eng_122_an_unwritable_stats_file_logs_once_and_the_client_keeps_running",
     "cs-client::stats::file::tests::eng_040_stats_lines_are_written_on_the_pool_without_a_thread_of_their_own",
@@ -4281,6 +4609,7 @@ tested = [
     "cs-client/tests/launcher_startup.rs::eng_122_stats_file_implies_developer_mode_and_a_release_build_refuses_it",
     "cs-client::stats::file::tests::ren_051_stats_file_has_a_gpu_time_column_per_pass",
     "cs-client::stats::file::tests::eng_121_stats_file_has_a_cpu_time_column_per_world_sub_step",
+    "cs-client::stats::file::tests::eng_121_stats_file_has_late_sound_task_effect_and_log_columns_in_their_groups",
     "cs-viewer::stats::tests::eng_122_stats_file_writes_one_line_per_second_for_the_frames_begun_in_it",
 ]
 
@@ -4333,19 +4662,20 @@ tested = [
 file = "20-engine-core.md"
 # Gap: declared and range-checked are `engine.max_step`, `hidden_hz`, `headless_hz`, `long_frame_ms`, `workers`,
 # `task_queue_max`, `inflight_mib` and `log_queue`; F3's and F4's `apply_ms`, `apply_loading_ms`, `loading_wait_ms`,
-# `dispatch_max`, `dispatch_ms` and `dispatch_loading_ms`; the mixer's `sound_late_max` (ENG-068); and the network
-# thread's `rtt_interval`, `recv_queue_max`, `recv_queue_mib`, `backlog_warn_s`, `send_queue_mib` and
-# `send_stall_s`. Missing, because what they control does not exist yet: `engine.upload_loading_mib` (no larger
-# upload budget in loading contexts, ENG-048), `engine.send_batch_max` (the outbox has no cap, ENG-094);
-# `assets.keep_s` and `assets.max_entries` (no asset manager, ENG-050, ENG-062); the eleven `memory.*_mib` (no
-# memory budgets, ENG-061); `dev.reload_debounce_ms` (no `cs-watch` thread, ENG-085).
+# `upload_loading_mib` (ENG-048), `dispatch_max`, `dispatch_ms` and `dispatch_loading_ms`; the mixer's
+# `sound_late_max` (ENG-068); the network thread's `rtt_interval`, `recv_queue_max`, `recv_queue_mib`,
+# `backlog_warn_s`, `send_queue_mib` and `send_stall_s`; and the asset manager's `assets.keep_s`,
+# `assets.max_entries` and the eleven `memory.*_mib` (ENG-061, ENG-062, ENG-065). Missing, because what they control
+# does not exist yet: `engine.send_batch_max` (the outbox has no cap, ENG-094); `dev.reload_debounce_ms` (no
+# `cs-watch` thread, ENG-085).
 status = "todo"
-implemented = ["crates/cs-client/src/config.rs::registry", "crates/cs-client/src/config.rs::frame_keys", "crates/cs-client/src/config.rs::net_keys", "crates/cs-client/src/front/mod.rs::FrameLimits", "crates/cs-engine/src/loading.rs::ApplyBudget", "crates/cs-engine/src/pacing.rs::headless_interval", "crates/cs-engine/src/pacing.rs::long_frame_threshold", "crates/cs-engine/src/tasks.rs::PoolConfig", "crates/cs-audio/src/mixer.rs::set_late_max"]
+implemented = ["crates/cs-client/src/config.rs::registry", "crates/cs-client/src/config.rs::frame_keys", "crates/cs-client/src/config.rs::net_keys", "crates/cs-client/src/config.rs::asset_keys", "crates/cs-client/src/front/mod.rs::FrameLimits", "crates/cs-engine/src/loading.rs::ApplyBudget", "crates/cs-engine/src/pacing.rs::headless_interval", "crates/cs-engine/src/pacing.rs::long_frame_threshold", "crates/cs-engine/src/tasks.rs::PoolConfig", "crates/cs-audio/src/mixer.rs::set_late_max"]
 tested = [
     "cs-client::config::tests::eng_140_frame_limit_keys_have_their_defaults_and_ranges",
     "cs-client::front::tests::eng_092_140_dispatch_max_caps_the_messages_of_a_frame",
     "cs-client::front::tests::eng_092_140_dispatch_time_follows_the_loading_context",
     "cs-client::front::tests::eng_048_140_f3_takes_the_apply_budget_of_its_context",
+    "cs-client::front::tests::eng_048_140_the_frame_takes_the_upload_budget_of_its_context",
     "cs-engine::loading::tests::eng_048_070_140_the_apply_budget_is_apart_from_the_loading_wait",
     "cs-client::config::tests::eng_140_headless_hz_and_long_frame_ms_have_their_ranges",
     "cs-engine::pacing::tests::eng_140_headless_hz_and_long_frame_ms_are_checked",
@@ -4355,6 +4685,7 @@ tested = [
     "cs-client::config::tests::eng_140_network_keys_have_their_defaults_and_ranges",
     "cs-client::config::tests::eng_068_140_sound_late_max_has_its_default_and_range",
     "cs-client::front::tests::eng_068_140_the_mixer_takes_sound_late_max",
+    "cs-client::config::tests::eng_140_asset_and_memory_keys_have_their_defaults_and_ranges",
 ]
 
 [id."ENG-141"]
@@ -4397,21 +4728,35 @@ reason = "Swap-chain sizing, vsync and GPU blocking need a window surface and a 
 
 [id."REN-003"]
 file = "21-renderer.md"
-# The world's frame (capture/scene.rs Scene::tick) starts one upload budget a frame (Assets::begin_upload_frame) that
-# the texture-quality reload, the scene's streamed meshes and textures and the entities' uploads share. The front
-# end's UI texture cache (app.rs upload_textures) still has a budget of its own each frame.
+# Textures and meshes are shared by asset ID (ResourceCache) and freed when their last handle goes. Uploads go
+# through one budget a frame (cs-render UploadBudget), REN-003's `render.upload_budget_mib` in play (ENG-048 gives
+# loading contexts `engine.upload_loading_mib` instead): the front runtime makes it at F1, and F3's loop, the front
+# end's UI texture cache (app.rs upload_textures) and the world's caches at F6 (Scene::tick, then
+# Assets::begin_upload_frame_with for the texture-quality reload, the scene's streamed meshes and textures and the
+# entities' uploads) all draw from it, so together they upload at most one budget a frame, plus the frame's first job
+# when that alone is larger (Q-1650). Each cache checks the budget before each upload job: a texture job (a mip chunk
+# or placeholder, split at REN-003's budget when queued) is written whole or waits; a mesh is written in aligned parts
+# cut to what is left. A cache called on its own (upload_frame: tools, tests, finish_pending) has REN-003's budget per
+# call.
 implemented = [
     "crates/cs-render/src/texture/pool.rs",
     "crates/cs-render/src/mesh/cache.rs",
     "crates/cs-render/src/resources.rs",
+    "crates/cs-render/src/resources.rs::UploadBudget",
     "crates/cs-engine/src/assets/loading.rs::begin_upload_frame",
+    "crates/cs-engine/src/assets/loading.rs::begin_upload_frame_with",
+    "crates/cs-client/src/front/mod.rs::frame_upload",
     "crates/cs-client/src/capture/scene.rs::tick",
+    "crates/cs-client/src/app.rs::upload_textures",
 ]
 tested = [
     "cs-render/tests/texture_streaming.rs::ren_003_sharing_by_asset_id_and_freeing_on_last_release",
     "cs-render/tests/mesh_gpu.rs::ren_003_meshes_share_streaming_uploads_and_release_on_last_drop",
     "cs-render::resources::tests::ren_003_fake_uploads_stay_within_each_frame_budget",
     "cs-engine::scene::world::tests::ren_003_one_frame_with_a_quality_reload_and_streamed_loads_uploads_at_most_the_budget",
+    "cs-engine::scene::world::tests::eng_048_a_loading_frame_uploads_within_its_own_budget_and_always_its_first_job",
+    "cs-render::resources::tests::eng_048_two_caches_in_one_frame_share_one_upload_budget",
+    "cs-render::resources::tests::eng_048_the_frames_first_job_goes_whole_once_across_the_caches",
 ]
 
 [id."REN-004"]
@@ -4950,8 +5295,30 @@ tested = ["cs-world/tests/animation.rs::t_ani_05_actions_use_profile_bindings_an
 
 [id."ANI-050"]
 file = "23-animation-runtime.md"
-implemented = ["crates/cs-world/src/animation/frame.rs::update_frame", "crates/cs-world/src/animation/frame.rs::draw_frame", "crates/cs-render/src/character/mod.rs::prepare_timed"]
-tested = ["cs-world/tests/animation.rs::frame_order_lod_explicit_frame_trails_and_opacity_ani_050_051"]
+# Q-1642: a live entity's update (F6.3, EntityScene::present) takes the pose its effect attachments and weapon glows
+# follow, so F6.5 advances them at this frame's pose; the draw only marks them drawn. Then, from this frame's camera, the
+# update chooses the LOD with CHR-051's row 0 after culling and simulates the cloak once at that LOD, with the
+# character's facing and its displayed movement state (Character::update_cloak). The draw chooses its own LOD with the
+# crowding row and the character_detail setting and only draws the cloak: CHR-040's grid for the draw's LOD over the
+# vertices the update simulated, none where that LOD lists none (the specs do not say which LOD's grid a draw at another
+# LOD uses; the simulation covers every vertex). Gap: characters with no update step, in the character-selection scene,
+# the options screen's preview and the viewer, still simulate their cloaks in the draw.
+implemented = [
+    "crates/cs-world/src/animation/frame.rs::update_frame",
+    "crates/cs-world/src/animation/frame.rs::draw_frame",
+    "crates/cs-render/src/character/mod.rs::prepare_timed",
+    "crates/cs-engine/src/scene/character.rs::take_effect_pose",
+    "crates/cs-engine/src/scene/character.rs::update_cloak",
+    "crates/cs-engine/src/scene/entities.rs::update_cloaks",
+]
+tested = [
+    "cs-world/tests/animation.rs::frame_order_lod_explicit_frame_trails_and_opacity_ani_050_051",
+    "cs-engine::scene::entities::tests::ani_050_an_effect_attached_to_a_moving_character_sits_at_this_frames_pose",
+    "cs-engine::scene::entities::tests::ani_050_a_cloak_simulates_once_per_frame_in_the_update_not_in_the_draw",
+    "cs-engine::scene::entities::tests::ani_050_the_cloak_update_uses_row_0_while_the_draw_uses_the_crowding_row",
+    "cs-client::capture::scene::tests::t_eng_01_a_cloak_simulates_at_f6_3_once_per_frame",
+]
+status = "todo"
 
 [id."ANI-051"]
 file = "23-animation-runtime.md"
@@ -6203,10 +6570,15 @@ tested = [
 
 [id."UIS-065"]
 file = "26-ui-system.md"
+# Q-1646: a character model an area control shows (the inventory's, the cloak window's, the item preview's and the
+# crest confirmation's) is not a run-time icon: it draws at its area's place in the layout order, while the windows'
+# run-time draws (item icons, cloak pictures, the crest beside the name) still come after all of their layout
+# controls. The inventory, cloak and crest confirmation model tests check both orders.
 implemented = [
     "crates/cs-ui/src/controls/paint.rs",
     "crates/cs-ui/src/tree.rs",
     "crates/cs-client/src/m10/runtime/quests.rs::nqp_icon",
+    "crates/cs-client/src/items/preview.rs::draw_with_model",
 ]
 tested = [
     "cs-client::front::nqp_runtime::quests::tests::quest_viewer_draws_group_overlays_above_reward_icons",
@@ -6216,6 +6588,9 @@ tested = [
     "cs-client/tests/world_session/m10/audit.rs::t_nqp_05_viewer_and_reward_icons_draw_over_frames",
     "cs-client/tests/world_session/item_windows.rs::t_iwn_02_scripted_inventory_draw_lists",
     "cs-client::items::hotkey::tests::hotkey_draw_orders_cooldown_frame_mouse_and_text",
+    "cs-client/tests/world_session/item_windows.rs::t_iwn_023_inventory_model_keeps_its_area_and_place_in_the_drawing_order",
+    "cs-client/tests/world_session/m12_wave_c.rs::t_wkc_110_cloak_model_keeps_its_area_and_place_in_the_drawing_order",
+    "cs-client/tests/world_session/m11_symbols_rankings.rs::t_csc_084_character_model_keeps_its_area_and_place_in_the_drawing_order",
 ]
 
 [id."UIS-070"]
@@ -10310,10 +10685,20 @@ tested = ["cs-client/tests/world_session/item_windows/npc_windows.rs::t_iwn_08_s
 
 [id."IWN-023"]
 file = "2C-item-windows.md"
-implemented = ["crates/cs-client/src/items/preview.rs::prepare_preview", "crates/cs-client/src/items/preview.rs::equipped_preview", "crates/cs-client/src/items/inventory.rs::preview_rect"]
+implemented = [
+    "crates/cs-client/src/items/preview.rs::prepare_preview",
+    "crates/cs-client/src/items/preview.rs::equipped_preview",
+    "crates/cs-client/src/items/preview.rs::target_size",
+    "crates/cs-client/src/items/inventory.rs::preview_rect",
+    "crates/cs-client/src/items/inventory.rs::preview_control",
+    "crates/cs-client/src/items/mod.rs::draw_window",
+    "crates/cs-client/src/items/preview.rs::draw_with_model",
+]
 tested = [
     "cs-client/tests/hud_core/fidelity.rs::t_iwn_04_f06_inventory_preview_draws_without_a_backing",
     "cs-client::items::preview::tests::t_iwn_023_preview_uses_the_fitted_height_and_control_aspect",
+    "cs-client::items::preview::tests::t_iwn_023_a_wide_model_is_cut_at_its_area",
+    "cs-client/tests/world_session/item_windows.rs::t_iwn_023_inventory_model_keeps_its_area_and_place_in_the_drawing_order",
     "cs-client::items::preview::tests::non_siege_form_fit_uses_the_larger_of_padded_height_and_diameter",
     "cs-client::items::preview::tests::inventory_preview_light_uses_camera_axes_from_the_model_origin",
     "cs-client/tests/world_session/m12_wave_c.rs::t_wkc_110_cloak_turn_controls_wrap_and_leave_inventory_turn_alone",
@@ -11950,9 +12335,11 @@ implemented = [
     "crates/cs-profile/src/engine/ui_bindings/social.rs",
     "crates/cs-client/src/m11/symbols.rs",
     "crates/cs-client/src/m11/symbols_runtime.rs",
+    "crates/cs-client/src/m11/symbols_preview.rs::symbol_preview_overlay",
 ]
 tested = [
     "cs-client::m11::symbols_runtime::tests::t_csc_084_symbol_confirmation_checks_uploads_and_caches_the_same_pixels",
+    "cs-client/tests/world_session/m11_symbols_rankings.rs::t_csc_084_character_model_keeps_its_area_and_place_in_the_drawing_order",
 ]
 
 [id."CSC-090"]
@@ -12635,13 +13022,25 @@ tested = ["cs-client/tests/world_session/m12_wave_c.rs::t_wkc_08_catapult_power_
 
 [id."WKC-110"]
 file = "2G-war-king-siege.md"
-implemented = ["crates/cs-profile/src/engine/c6_client/profile/war.rs", "crates/cs-client/src/m12/cloaks_runtime.rs::cloak_grade", "crates/cs-profile/src/engine/ui_bindings/world.rs", "crates/cs-client/src/m12/cloaks_runtime.rs::cloak_grid_input", "crates/cs-client/src/m12/cloaks_runtime.rs::cloak_character_preview", "crates/cs-client/src/items/preview.rs::prepare_preview"]
+# Q-1646: the character model in `area_char` draws at that area's place in the window's drawing order (LAY-002), so
+# the window's later layout controls draw over it; the cloak pictures, outlines and swatches still draw after all of
+# the window's layout controls (UIS-065). The test checks both orders and that the model's quad is the area.
+implemented = [
+    "crates/cs-profile/src/engine/c6_client/profile/war.rs",
+    "crates/cs-client/src/m12/cloaks_runtime.rs::cloak_grade",
+    "crates/cs-profile/src/engine/ui_bindings/world.rs",
+    "crates/cs-client/src/m12/cloaks_runtime.rs::cloak_grid_input",
+    "crates/cs-client/src/m12/cloaks_runtime.rs::cloak_character_preview",
+    "crates/cs-client/src/items/preview.rs::prepare_preview",
+    "crates/cs-client/src/m12/cloaks_runtime.rs::cloak_shop_model",
+    "crates/cs-client/src/items/preview.rs::draw_with_model",
+]
 tested = [
     "cs-client/tests/world_session/m12_wave_c.rs::t_wkc_110_cloak_turn_controls_wrap_and_leave_inventory_turn_alone",
     "cs-client/tests/world_session/m12_wave_c.rs::t_blc_07_cloak_grid_orders_pairs_and_flips_each_cell_before_accepting_input",
     "cs-client/tests/world_session/m12_wave_c.rs::t_wkc_08_cloak_row_swatches_toggle_and_absent_tint_sends_zero",
+    "cs-client/tests/world_session/m12_wave_c.rs::t_wkc_110_cloak_model_keeps_its_area_and_place_in_the_drawing_order",
 ]
-source = "auto"
 
 [id."WKC-120"]
 file = "2G-war-king-siege.md"
@@ -13820,12 +14219,16 @@ tested = ["cs-client::m13::item_extras::tests::ixc_024_form_entry_shows_the_form
 
 [id."IXC-025"]
 file = "2K-item-extras.md"
-implemented = ["crates/cs-client/src/m13/item_extras.rs::turn", "crates/cs-client/src/items/preview.rs::prepare_preview"]
+implemented = [
+    "crates/cs-client/src/m13/item_extras.rs::turn",
+    "crates/cs-client/src/items/preview.rs::prepare_preview",
+    "crates/cs-client/src/m13/merchant_ui.rs::draw_extras",
+]
 tested = [
     "cs-profile/tests/merchant.rs::ixc_025_preview_light_attenuation_must_be_positive",
     "cs-client/tests/world_session/item_windows/extras.rs::t_ixc_025_preview_model_turning_reset_and_store_action",
+    "cs-client/tests/world_session/item_windows/extras.rs::t_ixc_025_preview_model_keeps_its_area_and_place_in_the_drawing_order",
 ]
-source = "auto"
 
 [id."IXC-026"]
 file = "2K-item-extras.md"
@@ -14376,6 +14779,7 @@ tested = [
     "cs-net/tests/transport.rs::wire_compression_ping_pong_and_disconnect",
     "cs-net/tests/transport.rs::t_net_04_silent_peer_hits_idle_timeout",
     "cs-net::connection::tests::net_030_pings_after_10_s_unsent_answers_pings_and_closes_after_30_s_unreceived",
+    "cs-net::connection::tests::batch::eng_094_net_030_a_pong_goes_first_and_shares_the_write_with_the_queue",
 ]
 
 [id."NET-031"]
@@ -14401,6 +14805,8 @@ implemented = [
     "crates/cs-server/src/net/session.rs",
     "crates/cs-net/src/connection.rs::Outbox",
     "crates/cs-net/src/connection.rs::wait_for_full",
+    "crates/cs-net/src/connection.rs::borrow_next",
+    "crates/cs-net/src/connection.rs::release",
     "crates/cs-proto/protocol/messages.toml",
     "crates/cs-server/src/net/session.rs::send",
 ]
@@ -14412,6 +14818,8 @@ tested = [
     "cs-server/tests/world/network.rs::net_032_world_entry_recovers_from_a_full_reliable_queue",
     "cs-net/tests/transport.rs::t_net_04_nonreading_peer_saturates_outbound_queue",
     "cs-net::connection::tests::queue_timeout_closes_a_reader_that_makes_progress_every_4_9_seconds",
+    "cs-net::connection::tests::batch::eng_094_net_032_coalesced_messages_count_in_the_queue_until_written",
+    "cs-net::connection::tests::batch::eng_094_try_send_batch_keeps_the_drop_rules_and_returns_the_rest_when_full",
 ]
 
 [id."NET-033"]
@@ -14421,6 +14829,7 @@ tested = [
     "cs-net/tests/transport.rs::t_net_033_peer_disconnect_preserves_detail_after_queued_messages",
     "cs-net/tests/transport.rs::wire_compression_ping_pong_and_disconnect",
     "cs-net::testing::tests::net_033_either_side_sends_disconnect_with_its_reason_before_closing",
+    "cs-net::connection::tests::batch::eng_094_a_disconnect_inside_a_batch_ends_the_coalesced_write",
 ]
 
 [file."31-session-flow.md"]
@@ -15036,8 +15445,8 @@ tested = ["cs-server/tests/ops/network.rs::t_srv_02_every_admin_command_live_and
 
 [id."SRV-003"]
 file = "40-server.md"
-implemented = ["crates/cs-server/src/ops/shutdown.rs", "crates/cs-server/src/world/session.rs::finish"]
-tested = ["cs-server/tests/ops/network.rs::t_srv_03_ten_clients_get_the_notice_are_saved_and_the_server_exits_zero", "cs-server/tests/ops/network.rs::srv_003_countdown_refuses_new_logins", "cs-server/tests/unit_harness.rs::tst_007_harness_steps_ticks_and_clocks_and_admits_by_peer"]
+implemented = ["crates/cs-server/src/ops/shutdown.rs", "crates/cs-server/src/world/session.rs::finish", "crates/cs-server/src/server.rs::run_until_signal", "crates/cs-server/src/ops/stop_file.rs"]
+tested = ["cs-server/tests/ops/network.rs::t_srv_03_ten_clients_get_the_notice_are_saved_and_the_server_exits_zero", "cs-server/tests/ops/network.rs::srv_003_countdown_refuses_new_logins", "cs-server/tests/unit_harness.rs::tst_007_harness_steps_ticks_and_clocks_and_admits_by_peer", "cs-server/tests/unit_server/ops_stop.rs::ops_tst_046_srv_003_a_stop_file_shuts_the_server_down_and_the_ready_file_goes_last", "cs-server/tests/unit_server/ops_stop.rs::ops_srv_003_a_console_close_saves_every_character_at_once_without_the_countdown", "cs-server/tests/unit_server/ops_stop.rs::ops_srv_003_a_signal_after_a_console_close_forces_exit_3", "cs-server/tests/unit_server/ops_stop.rs::ops_srv_003_a_sigterm_still_waits_out_the_countdown", "cs-server::ops::stop_file::tests::tst_046_a_stop_file_left_at_start_up_is_removed", "cs-server::ops::stop_file::tests::tst_046_a_stop_file_that_cannot_be_removed_refuses_start_up", "cs-server::ops::stop_file::tests::tst_046_each_new_stop_file_is_one_request", "cs-server::ops::stop_file::tests::tst_046_a_stop_file_that_cannot_be_removed_counts_once"]
 
 [id."SRV-004"]
 file = "40-server.md"
@@ -15076,12 +15485,12 @@ tested = ["cs-server/tests/ops/network.rs::srv_030_and_srv_031_report_live_metri
 
 [id."SRV-031"]
 file = "40-server.md"
-implemented = ["crates/cs-server/src/ops/socket.rs", "crates/cs-server/src/ops/live.rs", "crates/cs-server/src/main.rs"]
-tested = ["cs-server/tests/ops/network.rs::srv_031_live_admin_commands_go_through_the_status_socket", "cs-server/tests/ops/network.rs::srv_030_and_srv_031_report_live_metrics_for_two_zones", "cs-server/tests/ops/network.rs::srv_031_a_failed_start_removes_the_socket_and_an_unsafe_directory_is_refused", "cs-server::ops::protocol::tests::srv_031_status_socket_requests_cover_status_notice_war_and_mall_and_status_answers_the_numbers", "cs-server/tests/unit_server/runtime.rs::srv_031_status_reports_the_running_servers_connections_worlds_zones_and_queues"]
+implemented = ["crates/cs-server/src/ops/socket.rs", "crates/cs-server/src/ops/pipe.rs", "crates/cs-server/src/ops/endpoint.rs", "crates/cs-server/src/ops/serve.rs", "crates/cs-server/src/ops/live.rs", "crates/cs-server/src/main.rs"]
+tested = ["cs-server::ops::endpoint::tests::srv_031_pipe_names_follow_the_socket_path", "cs-server::ops::endpoint::tests::srv_031_a_relative_socket_path_is_taken_from_the_current_directory", "cs-server/tests/ops/network.rs::srv_031_live_admin_commands_go_through_the_status_socket", "cs-server/tests/ops/network.rs::srv_030_and_srv_031_report_live_metrics_for_two_zones", "cs-server/tests/ops/network.rs::srv_031_a_failed_start_removes_the_socket_and_an_unsafe_directory_is_refused", "cs-server::ops::protocol::tests::srv_031_status_socket_requests_cover_status_notice_war_and_mall_and_status_answers_the_numbers", "cs-server/tests/unit_server/runtime.rs::srv_031_status_reports_the_running_servers_connections_worlds_zones_and_queues"]
 
 [id."SRV-032"]
 file = "40-server.md"
-implemented = ["crates/cs-server/src/ops/live.rs", "crates/cs-server/src/ops/socket.rs", "crates/cs-server/src/server.rs"]
+implemented = ["crates/cs-server/src/ops/live.rs", "crates/cs-server/src/ops/socket.rs", "crates/cs-server/src/ops/pipe.rs", "crates/cs-server/src/server.rs"]
 tested = ["cs-server/tests/ops/network.rs::t_srv_032_t_mcs_07_sighup_reloads_stall_and_mall_availability", "cs-server/tests/ops/network.rs::t_srv_032_cli_validates_and_applies_only_reloadable_keys", "cs-server/tests/ops/network.rs::t_srv_032_cli_refuses_unknown_shop_item_on_reload", "cs-server/tests/unit_server/content.rs::srv_032_reload_applies_the_reloadable_keys_lists_the_rest_and_refuses_an_invalid_profile"]
 
 [file."41-accounts.md"]
@@ -18801,6 +19210,50 @@ tested = [
 file = "60-testing.md"
 # Gap: no coverage or mutation measurement exists yet; it belongs to the integration run (TST-043).
 status = "todo"
+
+[id."TST-046"]
+file = "60-testing.md"
+# Q-1645: one tool, crates/cs-playtest, on Windows and Linux; tools/playtest.sh runs it. State and logs in
+# PLAT-030's logs folder (logs/playtest/run.*), packed assets in the content cache (_playtest/<key>).
+# The stop goes through `cs-server run --stop-file` when the built server lists that option; without it,
+# Linux sends SIGTERM and Windows relies on the console's Ctrl-C reaching the server.
+# Gap: T-TST-06's Windows half has not run; on Windows the tool is only checked by
+# cross-compiling cs-playtest. Its Crescent half runs only with CS_PLAYTEST_CRESCENT set.
+implemented = [
+    "crates/cs-playtest/src/main.rs::playtest",
+    "crates/cs-playtest/src/args.rs::parse",
+    "crates/cs-playtest/src/build.rs::release",
+    "crates/cs-playtest/src/config.rs::server_toml",
+    "crates/cs-playtest/src/config.rs::RealmFile",
+    "crates/cs-playtest/src/fingerprint.rs::fingerprint",
+    "crates/cs-playtest/src/folders.rs::Folders",
+    "crates/cs-playtest/src/http.rs::serve",
+    "crates/cs-playtest/src/server.rs::StopMethod",
+    "crates/cs-playtest/src/server.rs::stop_remote",
+    "crates/cs-playtest/src/signals.rs::install",
+    "crates/cs-playtest/src/stage.rs::prepare",
+    "crates/cs-playtest/src/tls.rs::loopback",
+    "tools/playtest.sh",
+    "docs/playtest.md",
+]
+tested = [
+    "cs-playtest/tests/playtest_realm.rs::t_tst_06_synthetic_realm_logs_in_enters_the_world_and_stops",
+    "cs-playtest/tests/playtest_realm.rs::t_tst_06_crescent_realm_logs_in_enters_the_world_and_stops",
+    "cs-playtest::args::tests::tst_046_accepts_the_script_options_and_rejects_others",
+    "cs-playtest::build::tests::tst_046_reads_the_executable_folder_from_cargo_messages",
+    "cs-playtest::config::tests::tst_046_realm_file_carries_the_pin_keys_and_login_port",
+    "cs-playtest::config::tests::tst_046_server_config_turns_on_auto_register_and_quotes_paths",
+    "cs-playtest::fingerprint::tests::tst_046_cache_key_follows_package_contents_and_refuses_lfs_pointers",
+    "cs-playtest::http::tests::tst_046_content_host_serves_public_files_only",
+    "cs-playtest::server::tests::tst_046_reads_the_login_port_from_the_ready_line",
+    "cs-playtest::server::tests::tst_046_stop_file_is_used_when_the_server_offers_it",
+    "cs-playtest::server::tests::tst_046_only_the_server_of_this_ready_file_is_signalled",
+    "cs-playtest::server::tests::tst_046_remote_stop_writes_the_stop_file_and_waits_for_the_ready_file",
+    "cs-playtest::stage::tests::tst_046_stages_draft_events_and_unpublished_menu_references_only",
+    "cs-playtest::tls::tests::tst_046_pin_is_the_hash_of_the_certificates_public_key",
+    "cs-playtest::tests::tst_046_pack_cache_keeps_the_current_and_two_newest_entries",
+    "cs-playtest::tests::tst_046_printed_commands_quote_for_the_users_shell",
+]
 
 [file."61-reference-captures.md"]
 side = "client"

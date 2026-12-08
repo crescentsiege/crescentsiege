@@ -3,6 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     sync::{Arc, Mutex, OnceLock},
+    time::Duration,
 };
 
 use cs_formats::{
@@ -18,6 +19,7 @@ use cs_profile::engine::{
 };
 use cs_world::{
     animation::CharacterKind,
+    character_runtime::cloak::Movement,
     effects::{
         events::EventTable,
         glow::melee_hit_request,
@@ -485,6 +487,43 @@ impl EntityScene {
         })
     }
 
+    /// ANI-050 (Q-1642): the entity update's cloak step, after the poses (F6.3). Each entity's and body's character
+    /// chooses its update LOD from `view` (this frame's camera, row 0 of CHR-051) and simulates its cloak by one
+    /// frame of `elapsed` with its facing and movement state; the draw (F9) only draws it.
+    ///
+    /// # Errors
+    /// Returns an error when a cloak's step fails.
+    pub fn update_cloaks(
+        &mut self,
+        store: &EntityStore,
+        assets: &Assets,
+        view: &View,
+        elapsed: Duration,
+    ) -> Result<()> {
+        for (id, visual) in &mut self.visuals {
+            let Some(entity) = store
+                .get(*id)
+                .filter(|entity| visual.revision.0 == entity.generation)
+            else {
+                continue;
+            };
+            if let Some(object) = &mut visual.object
+                && let Preview::Character(character) = &mut object.preview
+            {
+                let movement = cloak_movement(entity.motion.displayed.movement);
+                character.update_cloak(assets, view, object.placement, movement, elapsed)?;
+            }
+        }
+        for visual in self.bodies.values_mut() {
+            if let Some(object) = &mut visual.object
+                && let Preview::Character(character) = &mut object.preview
+            {
+                character.update_cloak(assets, view, object.placement, Movement::Stand, elapsed)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The entity's update-step LOD (row 0 of CHR-051) after its culling; None without a model.
     pub fn update_lod(&self, entity: &Entity, assets: &Assets, view: &View) -> Option<usize> {
         let visual = self.visuals.get(&entity.id)?;
@@ -655,7 +694,7 @@ impl EntityScene {
                 .is_some_and(|entity| Revision::from(entity) == staged.revision)
         });
         if !self.staged.is_empty() || !self.visuals.is_empty() {
-            // Within what the frame's other uploads have left of REN-003's budget (Assets::begin_upload_frame).
+            // Within what the frame's other uploads have left of its one upload budget (Assets::begin_upload_frame_with).
             assets.with_texture_quality(assets.texture_groups.characters, Assets::upload_pending)?;
         }
         let timeout = f64::from(store.settings().swap_timeout);
@@ -887,6 +926,9 @@ impl EntityScene {
                     }
                 }
             }
+            // ANI-050 (Q-1642): the pose is taken here, in the update, so that the effects attached to it advance at
+            // this frame's pose in the effect step.
+            character.take_effect_pose(object.placement)?;
         }
         for (&(id, generation), visual) in &mut self.bodies {
             let Some(body) = store.body(id, generation) else {
@@ -913,6 +955,7 @@ impl EntityScene {
             }
             character.gate_entity_effects(visual.drawn && !body.unseen_enemy());
             character.animate_entity_body(store, id, generation, now)?;
+            character.take_effect_pose(object.placement)?;
         }
         scene.effects_mut().finish_status_frame();
         store.finish_presentation(now);
@@ -1344,7 +1387,7 @@ impl EntityScene {
         )
     }
 
-    pub fn with_effects<T>(&mut self, update: impl FnOnce(&mut [Object]) -> T) -> T {
+    pub fn with_effects<T>(&mut self, update: impl FnOnce(&mut Vec<Object>) -> T) -> T {
         self.with_objects(None, None, |_, _| true, |objects, _, _, _| update(objects))
     }
 
@@ -1395,6 +1438,17 @@ impl EntityScene {
             }
         }
         result
+    }
+}
+
+/// The cloak's movement state (CHR-041, CHR-042) for the entity's displayed movement.
+fn cloak_movement(mode: cs_world::movement::Mode) -> Movement {
+    use cs_world::movement::Mode;
+    match mode {
+        Mode::Stopped => Movement::Stand,
+        Mode::Walk => Movement::Walk,
+        Mode::Run => Movement::Run,
+        Mode::Back => Movement::Back,
     }
 }
 

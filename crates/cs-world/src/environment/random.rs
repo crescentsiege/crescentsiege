@@ -20,6 +20,11 @@ impl PresentationRandom {
         }
     }
 
+    /// How many words the weather stream has given (ENG-012: only the update step draws them).
+    pub fn draws(&self) -> u64 {
+        self.weather.draws()
+    }
+
     pub(super) fn stars(&self) -> Pcg32 {
         Pcg32::new(self.seed, STAR_STREAM)
     }

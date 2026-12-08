@@ -36,7 +36,7 @@ use cs_world::effects::{
     instance::{EffectRuntime, Instance, InstanceLife, Placement},
     mesh_part::{MeshShape, MeshTuning},
     motion::MotionSettings,
-    part::{EffectFrame, PartFactories},
+    part::{EffectFrame, PartFactories, PartLife},
     particle::{self, EmitterShape, ParticleTuning},
     request::{
         EffectHandle, EffectRequest, EffectSound, ProjectileHit, RequestState, RequestTuning, StartedEffect,
@@ -369,6 +369,8 @@ struct ObjectEffect {
 type ShapeMap<T> = Arc<Mutex<BTreeMap<String, Arc<T>>>>;
 
 impl WorldEffects {
+    /// ENG-121's effects figures: the live instances (point and gameplay requests, placed objects' effects and
+    /// status attachments) and the requests refused by FXR-122's instance limit since the scene began.
     pub fn counts(&self) -> (usize, u64) {
         let live = self
             .runtime
@@ -378,7 +380,38 @@ impl WorldEffects {
             .chain(self.status_effects.values().map(|effect| &effect.instance))
             .filter(|instance| instance.life() != InstanceLife::Dead)
             .count();
-        (live, self.runtime.refused_requests())
+        let gameplay = self
+            .gameplay
+            .requests()
+            .iter()
+            .filter(|instance| instance.life() != InstanceLife::Dead)
+            .count();
+        (
+            live + gameplay,
+            self.runtime
+                .refused_requests()
+                .saturating_add(self.gameplay.refused_requests()),
+        )
+    }
+
+    /// The serial and elapsed time of each started gameplay effect that has not ended, in start order.
+    pub fn gameplay_clocks(&self) -> Vec<(u64, f32)> {
+        self.gameplay
+            .requests()
+            .iter()
+            .filter(|instance| instance.life() != InstanceLife::Dead)
+            .map(|instance| (instance.serial(), instance.clock()))
+            .collect()
+    }
+
+    /// Each point effect that has not ended, in start order, as its update left it.
+    pub fn point_effect_states(&self) -> Vec<EffectState> {
+        self.runtime
+            .requests()
+            .iter()
+            .filter(|instance| instance.life() != InstanceLife::Dead)
+            .map(EffectState::of)
+            .collect()
     }
 
     pub fn load(
@@ -1577,6 +1610,19 @@ impl WorldEffects {
         });
     }
 
+    /// The draw pass's rebuild of the draw data of the effects [`Self::update`] advances, from their current state and
+    /// the frame's camera (ENG-012, Q-1642): no time passes, no random number is drawn, nothing emits, grows or
+    /// starts. A waiting point effect stays waiting, and one placed since the last update stays unstarted.
+    pub(super) fn refresh(&mut self, frame: EffectFrame<'_>) {
+        self.runtime.refresh_requests(frame);
+        for attached in self.status_effects.values_mut() {
+            attached.instance.refresh(frame);
+        }
+        for object in self.objects.values_mut() {
+            object.instance.refresh(frame);
+        }
+    }
+
     /// Starts the waiting point effects whose bundle is loaded and whose meshes are resident (ENG-067), with the
     /// serials taken when they were placed; those whose bundle failed are dropped.
     fn start_waiting_points(&mut self) {
@@ -1840,4 +1886,31 @@ fn submit<'a>(
         }
     }
     Ok(())
+}
+
+/// An effect instance's state as its last update left it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EffectState {
+    pub serial: u64,
+    /// Its elapsed time.
+    pub clock: f32,
+    /// How many of its parts are showing (live or dying).
+    pub active_parts: usize,
+    /// How many random numbers it has drawn.
+    pub random_draws: u64,
+}
+
+impl EffectState {
+    fn of<R>(instance: &Instance<R>) -> Self {
+        Self {
+            serial: instance.serial(),
+            clock: instance.clock(),
+            active_parts: instance
+                .parts()
+                .iter()
+                .filter(|part| matches!(part.state().life, PartLife::Live | PartLife::Dying))
+                .count(),
+            random_draws: instance.random_draws(),
+        }
+    }
 }

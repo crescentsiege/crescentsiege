@@ -1157,6 +1157,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "cs-playtest"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "cs-bot",
+ "cs-pack-core",
+ "cs-platform",
+ "cs-testdata",
+ "rcgen",
+ "ring",
+ "rustix 1.1.6",
+ "serde_json",
+ "tempfile",
+ "time",
+ "tokio",
+ "toml",
+]
+
+[[package]]
 name = "cs-profile"
 version = "0.1.0"
 dependencies = [

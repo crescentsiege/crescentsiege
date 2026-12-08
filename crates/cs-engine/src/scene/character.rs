@@ -676,6 +676,8 @@ pub struct Character {
     entity_capped: Option<Arc<std::sync::atomic::AtomicBool>>,
     playback: PlaybackControls,
     lod: LodOverride,
+    /// ANI-050 (Q-1642): the update step simulates the cloak (`update_cloak`); the draw only draws it.
+    cloak_in_update: bool,
     pub cloaks: bool,
     pub trails: bool,
 }
@@ -956,6 +958,7 @@ impl Character {
             entity_capped: None,
             playback: PlaybackControls::new(seek_speed),
             lod: LodOverride::default(),
+            cloak_in_update: false,
             cloaks: true,
             trails: true,
         })
@@ -1375,8 +1378,8 @@ impl Character {
 
     /// The clocks of the effects the character's attached effect plugs show, in attachment order: empty while
     /// none is attached.
-    #[cfg(test)]
-    pub(crate) fn effect_plug_clocks(&self) -> Vec<f32> {
+    #[must_use]
+    pub fn effect_plug_clocks(&self) -> Vec<f32> {
         self.world_effect
             .iter()
             .flat_map(|effect| &effect.plugs)
@@ -1475,15 +1478,16 @@ impl Character {
             _ => {
                 return self.animation.with_dependent_mut(|source, animation| {
                     let clip = animation.main().clip;
+                    let joints = animation.pose().joint_matrices();
                     set_effect_pose(
                         source,
                         Some(clip),
                         placement,
-                        animation.pose().joint_matrices(),
-                        true,
+                        joints,
                         self.world_effect.as_mut(),
                         &mut self.plugs,
                     );
+                    set_effects_drawn(joints.len(), true, self.world_effect.as_mut(), &mut self.plugs);
                     Ok(())
                 });
             }
@@ -1493,11 +1497,72 @@ impl Character {
             clip,
             placement,
             joints,
-            true,
             self.world_effect.as_mut(),
             &mut self.plugs,
         );
+        set_effects_drawn(joints.len(), true, self.world_effect.as_mut(), &mut self.plugs);
         Ok(())
+    }
+
+    /// ANI-050 (Q-1642) for a live entity: takes the pose its update has just advanced to, at `placement`, for its
+    /// effect attachments and weapon glows, so that they advance at this frame's pose in the effect step (F6.5). The
+    /// draw then only marks them drawn or not.
+    pub fn take_effect_pose(&mut self, placement: Placement) -> Result<()> {
+        if self.world_effect.is_none()
+            && !self
+                .plugs
+                .iter()
+                .any(|(_, plug)| plug.as_ref().is_some_and(|plug| plug.glow.is_some()))
+        {
+            return Ok(());
+        }
+        let mut placement = placement;
+        placement.scale *= Vec3::from(self.descriptor.scale);
+        self.animation.with_dependent_mut(|source, animation| {
+            set_effect_pose(
+                source,
+                Some(animation.main().clip),
+                placement,
+                animation.pose().joint_matrices(),
+                self.world_effect.as_mut(),
+                &mut self.plugs,
+            );
+        });
+        Ok(())
+    }
+
+    /// Where the character's effect attachments follow it: the placement of the pose they last took, if it has any.
+    pub fn effect_pose(&self) -> Option<Mat4> {
+        self.world_effect.as_ref().map(|effect| effect.placement)
+    }
+
+    /// The position of each started effect attachment instance, in plug order.
+    pub fn effect_plug_positions(&self) -> Vec<Vec3> {
+        self.world_effect
+            .iter()
+            .flat_map(|effect| &effect.plugs)
+            .flat_map(|plug| plug.instances().map(|instance| instance.placement.position))
+            .collect()
+    }
+
+    /// The draw pass's rebuild of the draw data of the character's effect attachments and weapon glows, where their
+    /// last update left them (ENG-012, Q-1642): no time passes, nothing is placed again and nothing starts.
+    pub fn refresh_effects(&mut self, frame: EffectFrame<'_>) {
+        for effect in self.world_effect.iter_mut().chain(&mut self.retiring_effects) {
+            for plug in &mut effect.plugs {
+                plug.refresh(frame);
+            }
+        }
+        for (glow, _) in &mut self.retiring_glows {
+            glow.refresh(frame);
+        }
+        for (_, plug) in &mut self.plugs {
+            if let Some(plug) = plug
+                && let Some(glow) = &mut plug.glow
+            {
+                glow.refresh(frame);
+            }
+        }
     }
 
     pub fn advance_effects(&mut self, dt: f32, frame: EffectFrame<'_>) {
@@ -1901,6 +1966,66 @@ impl Character {
         self.lod.select(automatic, visible, view.full_detail)
     }
 
+    /// ANI-050 (Q-1642), CHR-040 to CHR-042: the update step's cloak simulation. Chooses the update LOD from this
+    /// frame's view (row 0 of CHR-051, after culling) and advances each enabled cloak by one frame of `elapsed` at
+    /// that LOD, with the character's facing and movement state. From then on the draw only draws the cloak, at the
+    /// draw's own LOD (its crowding row and detail setting): the grid that LOD lists, over the simulated vertices.
+    /// Returns the update LOD; a culled character (None) simulates nothing.
+    ///
+    /// # Errors
+    /// Returns an error when a cloak's frame is invalid or its step gives a non-finite result.
+    pub fn update_cloak(
+        &mut self,
+        assets: &Assets,
+        view: &View,
+        placement: Placement,
+        movement: Movement,
+        elapsed: Duration,
+    ) -> Result<Option<usize>> {
+        self.cloak_in_update = true;
+        let lod = self.update_lod(assets, view, placement);
+        if !self.cloaks {
+            return Ok(lod);
+        }
+        let frame = CloakFrame {
+            lod,
+            seconds: elapsed.as_secs_f32(),
+            facing: placement.heading,
+            movement,
+        };
+        for (_, plug) in &mut self.plugs {
+            if let Some(plug) = plug
+                && plug.enabled
+                && let Attachment::Cloak(cloak) = &mut plug.attachment
+            {
+                let seed = &mut plug.seed;
+                cloak.with_dependent_mut(|_, simulation| -> Result<()> {
+                    simulation.advance(frame, &mut || random_word(seed))?;
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(lod)
+    }
+
+    /// Leaves the cloak to the update step from now on, so that a draw that only prepares draw data (ENG-012's F9)
+    /// never simulates it, even for a character no update step has reached yet.
+    pub(crate) fn hold_cloak(&mut self) {
+        self.cloak_in_update = true;
+    }
+
+    /// Each cloak's simulated vertex positions, in plug order.
+    #[must_use]
+    pub fn cloak_positions(&self) -> Vec<Vec<[f32; 3]>> {
+        self.plugs
+            .iter()
+            .filter_map(|(_, plug)| match &plug.as_ref()?.attachment {
+                Attachment::Cloak(cloak) => Some(cloak.borrow_dependent().positions().to_vec()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The update step's LOD (row 0 of CHR-051) after its culling, for ENT-110's crowding sum.
     pub(super) fn update_lod(&self, assets: &Assets, view: &View, mut placement: Placement) -> Option<usize> {
         placement.scale *= Vec3::from(self.descriptor.scale);
@@ -2021,6 +2146,8 @@ impl Character {
             hide_hands: self.hide_hands,
             pulse: self.pulse,
             effects_visible: self.entity_effects_visible,
+            effect_pose_taken: self.live_entity,
+            cloak_in_update: self.cloak_in_update,
             world_effect: self.world_effect.as_mut(),
             lines,
             bench,
@@ -2199,6 +2326,10 @@ struct CharacterFrame<'a, 'frame> {
     hide_hands: bool,
     pulse: PulseClock,
     effects_visible: bool,
+    /// A live entity's update took the effect pose (ANI-050): the draw leaves it.
+    effect_pose_taken: bool,
+    /// The update step simulates the cloak (ANI-050): the draw only draws it.
+    cloak_in_update: bool,
     world_effect: Option<&'a mut CharacterEffect>,
     lines: &'a mut Lines,
     bench: Option<BenchCharacter<'a, 'frame>>,
@@ -2272,6 +2403,8 @@ impl CharacterFrame<'_, '_> {
             opacity,
             plug_opacity,
             effects_visible,
+            effect_pose_taken,
+            cloak_in_update,
             hide_hands,
             pulse,
             world_effect,
@@ -2281,11 +2414,22 @@ impl CharacterFrame<'_, '_> {
         let cpu = bench.as_ref().map(|bench| bench.cpu);
         let span = CpuStage::CloakUpdate.start(cpu);
         let model = placement.matrix();
-        set_effect_pose(
-            source,
-            main_clip,
-            placement,
-            bind_joints.unwrap_or_else(|| pose.joint_matrices()),
+        let joints = bind_joints.unwrap_or_else(|| pose.joint_matrices());
+        // ANI-050 (Q-1642): a live entity's update took this frame's pose (`take_effect_pose`); the draw only
+        // marks its attachments drawn or not.
+        let mut world_effect = world_effect;
+        if !effect_pose_taken {
+            set_effect_pose(
+                source,
+                main_clip,
+                placement,
+                joints,
+                world_effect.as_deref_mut(),
+                plugs,
+            );
+        }
+        set_effects_drawn(
+            joints.len(),
             draw_lod.is_some() && effects_visible,
             world_effect,
             plugs,
@@ -2294,6 +2438,7 @@ impl CharacterFrame<'_, '_> {
             if let Some(plug) = plug
                 && plug.enabled
                 && cloaks
+                && !cloak_in_update
                 && let Attachment::Cloak(cloak) = &mut plug.attachment
             {
                 let frame = CloakFrame {
@@ -2621,12 +2766,13 @@ fn bind_matrices(skeleton: &Skeleton) -> Result<Vec<Mat4>> {
         .collect()
 }
 
+/// The pose the character's effect attachments and weapon glows follow: its placement and joints, whether it moves,
+/// and the stop of its effect plugs on a death clip (ANI-050).
 fn set_effect_pose(
     source: &AnimationSource,
     clip: Option<usize>,
     placement: Placement,
     joints: &[Mat4],
-    drawn: bool,
     world_effect: Option<&mut CharacterEffect>,
     attachments: &mut [(String, Option<AttachmentSlot>)],
 ) {
@@ -2646,7 +2792,6 @@ fn set_effect_pose(
             .replace(placement.position)
             .is_some_and(|previous| previous != placement.position)
             || active(&source.movement_clips);
-        effect.drawn = drawn;
     }
     for (_, plug) in attachments {
         if let Some(plug) = plug
@@ -2655,6 +2800,26 @@ fn set_effect_pose(
             && let Some(matrix) = joints.get(plug.joint)
         {
             plug.world_from_plug = model * *matrix * Mat4::from_cols_array(&mesh.descriptor.matrix());
+        }
+    }
+}
+
+/// Whether the character's effect attachments and weapon glows draw this frame (ANI-050's draw).
+fn set_effects_drawn(
+    joints: usize,
+    drawn: bool,
+    world_effect: Option<&mut CharacterEffect>,
+    attachments: &mut [(String, Option<AttachmentSlot>)],
+) {
+    if let Some(effect) = world_effect {
+        effect.drawn = drawn;
+    }
+    for (_, plug) in attachments {
+        if let Some(plug) = plug
+            && plug.glow.is_some()
+            && matches!(plug.attachment, Attachment::Mesh(_))
+            && plug.joint < joints
+        {
             plug.drawn = plug.enabled && drawn;
         }
     }

@@ -2,7 +2,6 @@
 
 use std::{collections::BTreeMap, io, path::PathBuf, sync::Arc, time::Duration};
 
-use cs_audio::game::events::SoundAssets;
 #[cfg(feature = "audio-device")]
 use cs_audio::output::{CpalBackend, RealtimeOutput};
 use cs_client::{
@@ -103,6 +102,8 @@ pub struct Startup {
     pub net: NetConfig,
     /// The worker pool's settings (ENG-140).
     pub tasks: PoolConfig,
+    /// The asset manager's keep time, entry limit and budgets (ENG-140).
+    pub assets: cs_engine::assets::manager::AssetConfig,
     /// F3's apply budgets and F4's dispatch limits (ENG-140).
     pub frame_limits: FrameLimits,
     /// F3's wait in a loading context, `engine.loading_wait_ms` (ENG-070).
@@ -652,7 +653,7 @@ impl AfterWindow for WindowSteps<'_, '_> {
 
     /// I/O the settings store and the display marker queued before now runs on the pool from here.
     fn threads(&mut self) -> Result<ClientTasks> {
-        let tasks = ClientTasks::start(&self.startup.tasks)?;
+        let tasks = ClientTasks::start(&self.startup.tasks, self.startup.assets)?;
         self.startup.settings.store.attach_tasks(&tasks.sender());
         self.display.attach_tasks(&tasks.sender());
         Ok(tasks)
@@ -680,7 +681,7 @@ impl AfterWindow for WindowSteps<'_, '_> {
             self.ctx,
             self.display,
             self.notice,
-            &tasks.sender(),
+            tasks,
             audio,
         )?)))
     }
@@ -697,7 +698,6 @@ struct WindowFront {
     developer: bool,
     #[cfg(feature = "audio-device")]
     audio: RealtimeOutput<CpalBackend>,
-    sounds: Box<dyn SoundAssets>,
     paths: Paths,
     events: Vec<WindowEvent>,
     display: Display,
@@ -748,11 +748,14 @@ impl WindowFront {
         ctx: &mut WindowContext<'_>,
         display: Display,
         display_notice: Option<DisplayNotice>,
-        tasks: &TaskSender,
+        pool: &ClientTasks,
         audio: AudioOutput,
     ) -> Result<Self> {
         #[cfg(not(feature = "audio-device"))]
         let () = audio;
+        let sender = pool.sender();
+        let tasks = &sender;
+        let assets = pool.assets();
         let Startup {
             settings,
             developer,
@@ -761,6 +764,7 @@ impl WindowFront {
             crash_report,
             net,
             tasks: _,
+            assets: _,
             frame_limits,
             loading_wait,
             stats_file,
@@ -837,6 +841,11 @@ impl WindowFront {
         runtime.install_settings_store(settings.store);
         // ENG-041, AUD-003: the splash sound and front-end music open and decode on the pool.
         runtime.install_sound_tasks(tasks.clone());
+        // ENG-121: the statistics read the pool's figures.
+        runtime.install_task_stats(tasks.clone());
+        // ENG-050, ENG-052: the asset manager loads from this content; its results are applied at F3.
+        assets.set_source(Arc::clone(&source) as Arc<dyn cs_engine::assets::manager::AssetSource>);
+        runtime.install_assets(assets.clone());
         if developer && let Some(path) = stats_file {
             runtime.install_stats_file(cs_client::stats::file::StatsFile::create(path, tasks));
         }
@@ -869,9 +878,9 @@ impl WindowFront {
             ctx.set_icon(Some(image))
         });
         let sound_source = Arc::clone(&source);
-        // ENG-041, ENG-068: UI sounds read and decode on the pool; the mixer starts them when ready, or drops them
-        // past `engine.sound_late_max`.
-        let sounds = Box::new(cs_engine::sounds::PooledSounds::new(
+        // ENG-041, ENG-050, ENG-068: UI sounds are `sound` entries of the asset manager, read and decoded on the
+        // pool; the mixer starts them from the F3 that readies them, or drops them past `engine.sound_late_max`.
+        let sounds = cs_engine::sounds::PooledSounds::new(
             tasks.clone(),
             Arc::new(move |id: &str| {
                 sound_source
@@ -879,7 +888,9 @@ impl WindowFront {
                     .map(Arc::from)
                     .map_err(io::Error::other)
             }),
-        ));
+        )
+        .managed(assets);
+        runtime.install_ui_sounds(Box::new(sounds));
         Ok(Self {
             runtime,
             source,
@@ -890,7 +901,6 @@ impl WindowFront {
             developer,
             #[cfg(feature = "audio-device")]
             audio,
-            sounds,
             paths,
             events: Vec::new(),
             display,
@@ -1181,16 +1191,7 @@ impl WindowFront {
                     }
                 }
                 event @ (UiEvent::PlaySound { .. } | UiEvent::PlayUiOneShot { .. }) => {
-                    let Some((asset, play)) = self.runtime.ui_sound_play(&event) else {
-                        continue;
-                    };
-                    if let Err(error) = self
-                        .sounds
-                        .clip(asset)
-                        .and_then(|clip| self.runtime.mixer().play_load(play, clip))
-                    {
-                        tracing::warn!(%asset, %error, "could not play UI sound");
-                    }
+                    self.runtime.play_ui_sound(&event);
                 }
                 UiEvent::TextureHold { asset, held } => {
                     if !Scene::is_dynamic_ui_texture(&asset)
@@ -1400,8 +1401,13 @@ impl WindowFrame<'_, '_> {
                     .map(|report| report.total_allocated_bytes),
             });
         }
-        let uploaded = graphics.cache.upload_frame()?;
-        self.front.runtime.record_upload_bytes(uploaded as u64);
+        // The front end's own cache draws, after F3's loop, from the frame's one upload budget, which the world's
+        // caches then share at F6: REN-003's in play, `engine.upload_loading_mib` in a loading context (ENG-048,
+        // Q-1650).
+        // F10's statistics read what the whole frame spent of that budget (ENG-121).
+        let uploaded = graphics
+            .cache
+            .upload_frame_within(self.front.runtime.frame_upload())?;
         if uploaded != 0 {
             // Texture writes are deferred by wgpu until a submission. F9 may be
             // suspended by the window system while this frame still applies uploads.
@@ -1582,6 +1588,11 @@ impl FrameHost for WindowFrame<'_, '_> {
             }
             if self.front.end_screen.is_some() {
                 self.error = match step {
+                    // The front runtime's F1 is not run here, so the frame's upload budget starts here (ENG-048).
+                    FrameStep::Begin => {
+                        self.front.runtime.begin_upload_frame();
+                        Ok(())
+                    }
                     FrameStep::Completions => self.upload_textures(),
                     FrameStep::Render => self.render(time),
                     _ => Ok(()),

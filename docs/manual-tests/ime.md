@@ -20,7 +20,7 @@ The automated parts run without a person:
   preedit callbacks. It checks all three commits, caret-area movement and the password and digits focus modes.
   Set `CS_IME_VULKAN_ICD` if the lavapipe ICD is installed outside the system ICD directory.
 
-The cases below cover what those can't: Wayland, Windows and macOS input methods, and the system's candidate
+The cases below cover what those can't: Wayland and Windows input methods, and the system's candidate
 and composition windows.
 
 ## Setup
@@ -36,7 +36,6 @@ and composition windows.
 5. Input methods per OS:
    - **Linux:** Wayland (your compositor with fcitx5 over text-input-v3) and X11 (fcitx5 or IBus).
    - **Windows:** Microsoft Korean, Microsoft Japanese and Microsoft Pinyin.
-   - **macOS:** Korean 2-Set, Japanese Romaji and Pinyin.
 
 ## Cases
 
@@ -82,18 +81,18 @@ and the raw IME rows with F6.
 
 ## Results
 
-| Case | Linux Wayland | Linux X11 | Windows | macOS |
-|---|---|---|---|---|
-| 1 focus turns IME on | | | | |
-| 2 inline composition | | | | |
-| 3 candidate window at the caret | | | | |
-| 4 commit (Korean, Japanese, Chinese) | | | | |
-| 5 cancel | | | | |
-| 6 focus change | | | | |
-| 7 byte limit | | | | |
-| 8 password entry | | | | |
-| 9 digits entry | | | | |
-| 10 legacy-profile front end | | | | |
+| Case | Linux Wayland | Linux X11 | Windows |
+|---|---|---|---|
+| 1 focus turns IME on | | | |
+| 2 inline composition | | | |
+| 3 candidate window at the caret | | | |
+| 4 commit (Korean, Japanese, Chinese) | | | |
+| 5 cancel | | | |
+| 6 focus change | | | |
+| 7 byte limit | | | |
+| 8 password entry | | | |
+| 9 digits entry | | | |
+| 10 legacy-profile front end | | | |
 
-Windows and macOS stay "unverified, needs a person" until someone records results here. The hosted CI
+Windows stays "unverified, needs a person" until someone records results here. The hosted CI
 workflows are disabled, so their builds are not exercised in CI either.

@@ -257,9 +257,13 @@ impl ItemUi {
                 trade::Trade::cells(ui, windows, data, &self.core)
             };
             let counts: Vec<_> = cells.iter().filter_map(|cell| cell.count).collect();
-            controls.draw_control_tree(tree, root, &counts, list)?;
-            if inventory && let Some(rect) = self.inventory.preview_rect(ui, windows) {
-                list.quads.push(UiQuad {
+            let model = inventory
+                .then(|| self.inventory.preview_control(ui, windows))
+                .flatten();
+            // IWN-023: the model shows exactly in `area_char`, drawn at that control's place in the layout's
+            // drawing order (LAY-002), so layout controls after it (slot frames) draw over it.
+            let model = model.map(|(node, rect)| {
+                let quad = UiQuad {
                     texture: UiTexture::MappedAsset {
                         id: preview::TEXTURE.into(),
                         angle: 0.0,
@@ -268,8 +272,10 @@ impl ItemUi {
                     uv: [0.0, 0.0, 1.0, 1.0],
                     colour: 0xffffffff,
                     filter: UiFilter::Linear,
-                });
-            }
+                };
+                (node, quad)
+            });
+            preview::draw_with_model(controls, tree, (root, &counts), model, list)?;
             for cell in &cells {
                 self.core.draw_cell(ui, data, cell, list);
             }

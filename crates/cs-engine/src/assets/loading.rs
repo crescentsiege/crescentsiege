@@ -16,6 +16,7 @@ use cs_render::GpuDevice;
 use cs_render::material::{MaterialClock, MaterialTextures, MaterialViews};
 use cs_render::mesh::{MeshCache, MeshCacheConfig, MeshHandle, MeshProfileSettings};
 use cs_render::passes::PassSettings;
+use cs_render::resources::UploadBudget;
 use cs_render::settings::{ProfileSettings, Quality, RenderSettings};
 use cs_render::shading::{LightingSettings, VisibilitySettings};
 use cs_render::texture::{LoadState, TextureAsset, TextureCache, TextureCacheConfig, TextureQualities};
@@ -288,9 +289,10 @@ pub struct Assets {
     /// REN-003's per-frame upload budget (`render.upload_budget_mib`), which a frame's mesh and texture uploads
     /// share.
     pub(crate) upload_budget: usize,
-    /// What the current frame has left of [`Self::upload_budget`] since [`Self::begin_upload_frame`]; `None` for a
-    /// host that does not count frames, where each upload call has the whole budget.
-    upload_left: Option<usize>,
+    /// The frame's upload budget since [`Self::begin_upload_frame`] or [`Self::begin_upload_frame_with`], which every
+    /// upload call of these assets draws from; `None` for a host that does not count frames, where each upload call
+    /// has REN-003's whole budget.
+    frame_upload: Option<UploadBudget>,
 }
 
 impl Assets {
@@ -337,7 +339,7 @@ impl Assets {
             stream_loads: false,
             mesh_recording: None,
             upload_budget: settings.upload_budget,
-            upload_left: None,
+            frame_upload: None,
         })
     }
 
@@ -423,48 +425,48 @@ impl Assets {
         }
     }
 
-    /// Starts a frame's uploads: from here until the next call, every upload call of these assets
-    /// ([`Self::upload_textures`], [`Self::upload_pending`]) shares one REN-003 budget, so a frame that uploads on
-    /// several paths (the texture-quality reload, the scene's streamed loads, the entities' outfits) spends it at
-    /// most once. A host calls it once per frame, before any of them.
+    /// Starts a frame's uploads with REN-003's budget, for a host whose frame has no other uploads: from here until
+    /// the next call, every upload call of these assets ([`Self::upload_textures`], [`Self::upload_pending`]) draws
+    /// from one budget, so a frame that uploads on several paths (the texture-quality reload, the scene's streamed
+    /// loads, the entities' outfits) spends it at most once. A host calls it once per frame, before any of them.
     pub fn begin_upload_frame(&mut self) {
-        self.upload_left = Some(self.upload_budget);
+        self.begin_upload_frame_with(UploadBudget::new(self.upload_budget));
     }
 
-    /// What this frame may still upload.
-    fn upload_limit(&self) -> usize {
-        self.upload_left.unwrap_or(self.upload_budget)
+    /// As [`Self::begin_upload_frame`], continuing `frame`: the frame's one upload budget, REN-003's in play and
+    /// `engine.upload_loading_mib` in a loading context, of which the frame's earlier uploads (F3, the UI texture
+    /// cache) may have spent part (ENG-048, Q-1650). [`Self::frame_upload`] returns what is left of it.
+    pub fn begin_upload_frame_with(&mut self, frame: UploadBudget) {
+        self.frame_upload = Some(frame);
     }
 
-    fn spend_upload(&mut self, bytes: usize) {
-        if let Some(left) = &mut self.upload_left {
-            *left = left.saturating_sub(bytes);
-        }
+    /// The frame's upload budget as these assets' uploads left it, to hand back to the host; `None` before the
+    /// first [`Self::begin_upload_frame`].
+    pub fn frame_upload(&self) -> Option<UploadBudget> {
+        self.frame_upload
     }
 
     /// Uploads pending texture work, including textures being prepared again, within what the frame has left of
-    /// its budget; never blocks (TEX-014, REN-003).
+    /// its budget; never blocks (TEX-014, REN-003, ENG-048).
     pub fn upload_textures(&mut self) -> Result<usize> {
-        let uploaded = self.textures.upload_frame_within(self.upload_limit())?;
-        self.spend_upload(uploaded);
-        Ok(uploaded)
+        let mut call = UploadBudget::new(self.upload_budget);
+        let frame = self.frame_upload.as_mut().unwrap_or(&mut call);
+        Ok(self.textures.upload_frame_within(frame)?)
     }
 
     /// Uploads pending mesh work and then pending texture work, where there is any, together within what the
-    /// frame has left of its budget; never blocks (REN-003). What streamed loads ([`Self::with_streamed_loads`])
-    /// requested becomes resident this way.
+    /// frame has left of its budget; never blocks (REN-003, ENG-048). What streamed loads
+    /// ([`Self::with_streamed_loads`]) requested becomes resident this way.
     pub fn upload_pending(&mut self) -> Result<usize> {
-        let limit = self.upload_limit();
+        let mut call = UploadBudget::new(self.upload_budget);
+        let frame = self.frame_upload.as_mut().unwrap_or(&mut call);
         let mut uploaded = 0;
         if self.meshes.has_pending_work() {
-            uploaded += self.meshes.upload_frame_within(limit)?;
+            uploaded += self.meshes.upload_frame_within(frame)?;
         }
         if self.textures.has_pending_work() {
-            uploaded += self
-                .textures
-                .upload_frame_within(limit.saturating_sub(uploaded))?;
+            uploaded += self.textures.upload_frame_within(frame)?;
         }
-        self.spend_upload(uploaded);
         Ok(uploaded)
     }
 

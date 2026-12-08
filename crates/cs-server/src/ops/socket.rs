@@ -22,23 +22,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::{sleep, timeout};
+use tokio::time::sleep;
 use tracing::instrument::WithSubscriber as _;
-use tracing::{debug, info, warn};
-use zeroize::Zeroizing;
+use tracing::{info, warn};
 
 use super::OpsError;
-use super::live::LiveAdmin;
-use super::protocol::{MAX_REQUEST_BYTES, Request, Response};
-use super::status::StatusSource;
-
-/// Commands served at once. A client's slot is held until its command has finished, including
-/// blocking admin work that outlives a timed-out client; further connections are closed.
-const MAX_CLIENTS: usize = 8;
+use super::serve::{Caller, Handler, MAX_CLIENTS, drain};
 
 /// The longest Unix socket path, in bytes, that `bind` accepts: `sun_path` holds 108 bytes on
 /// Linux and 104 on the BSDs and macOS, including the terminating NUL.
@@ -192,158 +184,34 @@ fn remove_stale(path: &Path) -> Result<(), OpsError> {
     }
 }
 
-/// Answers requests: status reports and live admin commands.
-pub(crate) struct Handler {
-    pub(crate) status: Arc<StatusSource>,
-    pub(crate) live: Arc<LiveAdmin>,
-    pub(crate) command_timeout: Duration,
-    pub(crate) io_timeout: Duration,
-}
-
-/// How reading one request line ended.
-enum ReadLine {
-    /// A full line (without its newline), or the bytes before end of input.
-    Line,
-    /// The client closed without sending anything.
-    Empty,
-    /// More than [`MAX_REQUEST_BYTES`] arrived without a newline.
-    TooLong,
-}
-
-/// Reads one request line into `buf`, which was allocated with room for the whole bound, so it
-/// never reallocates and leaves no unzeroized copy of a password behind.
-async fn read_line(stream: &mut UnixStream, buf: &mut Zeroizing<Vec<u8>>) -> io::Result<ReadLine> {
-    let mut scanned = 0;
-    loop {
-        if let Some(end) = buf
-            .get(scanned..)
-            .and_then(|new| new.iter().position(|&byte| byte == b'\n'))
-        {
-            buf.truncate(scanned + end);
-            return Ok(ReadLine::Line);
-        }
-        scanned = buf.len();
-        if buf.len() > MAX_REQUEST_BYTES {
-            return Ok(ReadLine::TooLong);
-        }
-        let room = MAX_REQUEST_BYTES + 1 - buf.len();
-        let read = (&mut *stream).take(room as u64).read_buf(&mut **buf).await?;
-        if read == 0 {
-            return Ok(if buf.is_empty() {
-                ReadLine::Empty
-            } else {
-                ReadLine::Line
-            });
-        }
-    }
-}
-
-impl Handler {
-    async fn answer(
-        &self,
-        line: &[u8],
-        uid: u32,
-        pid: Option<i32>,
-        permit: OwnedSemaphorePermit,
-    ) -> Response {
-        let request = match Request::parse(line) {
-            Ok(request) => request,
-            Err(error) => {
-                warn!(event = "ops_command", uid, ?pid, command = error.command(), ok = false,
-                    reason = %error, "refused a status socket request");
-                return Response::error(error);
-            }
-        };
-        let command = request.describe();
-        let war_command = matches!(
-            request,
-            Request::WarOpen { .. } | Request::WarClose { .. } | Request::WarList { .. }
-        );
-        let response = match request {
-            Request::Status {} => Response::status(self.status.report()),
-            // The permit moves into the blocking work, so a command that outlives its time-out
-            // still counts against MAX_CLIENTS until it has finished.
-            admin => match timeout(self.command_timeout, self.live.run(admin, permit)).await {
-                Ok(response) => response,
-                Err(_) => Response::error(format!(
-                    "the command did not finish within {:?}; it may still complete",
-                    self.command_timeout
-                )),
-            },
-        };
-        if response.ok {
-            let result = war_command.then(|| {
-                // A list can span many GM pages. Log its heading and row count.
-                let mut lines = response.output.lines();
-                let first = lines.next().unwrap_or_default();
-                if command.starts_with("war list") {
-                    format!("{first} ({} rows)", lines.count())
-                } else {
-                    first.to_owned()
-                }
-            });
-            info!(event = "ops_command", uid, ?pid, %command, ok = true, result = result.as_deref(), "status socket command");
-        } else {
-            warn!(event = "ops_command", uid, ?pid, %command, ok = false,
-                error = response.error.as_deref().unwrap_or(""), "status socket command failed");
-        }
-        response
-    }
-
-    async fn serve(&self, mut stream: UnixStream, owner: u32, permit: OwnedSemaphorePermit) {
-        // Fail closed: a peer whose credentials cannot be read is not served.
-        let credentials = match stream.peer_cred() {
-            Ok(credentials) => credentials,
-            Err(error) => {
-                warn!(event = "ops_command", ok = false, %error,
-                    "refused a status socket peer whose credentials could not be read");
-                return;
-            }
-        };
-        let uid = credentials.uid();
-        let pid = credentials.pid();
-        // The socket is 0600 in a 0700 directory; this also keeps out a peer that kept a
-        // descriptor across a permission change. Root is allowed (see the module docs).
-        if uid != owner && uid != 0 {
-            warn!(
-                event = "ops_command",
-                uid,
-                ?pid,
-                ok = false,
-                "refused a status socket peer of another user"
-            );
+/// Admits a peer of the server's own uid or root, then answers its request.
+async fn serve(handler: &Handler, stream: UnixStream, owner: u32, permit: OwnedSemaphorePermit) {
+    // Fail closed: a peer whose credentials cannot be read is not served.
+    let credentials = match stream.peer_cred() {
+        Ok(credentials) => credentials,
+        Err(error) => {
+            warn!(event = "ops_command", ok = false, %error,
+                "refused a status socket peer whose credentials could not be read");
             return;
         }
-        let mut line = Zeroizing::new(Vec::with_capacity(MAX_REQUEST_BYTES + 1));
-        let response = match timeout(self.io_timeout, read_line(&mut stream, &mut line)).await {
-            Err(_) => Response::error("timed out waiting for the request line"),
-            Ok(Err(error)) => {
-                debug!(%error, "status socket read failed");
-                return;
-            }
-            Ok(Ok(ReadLine::TooLong)) => {
-                warn!(
-                    event = "ops_command",
-                    uid,
-                    ?pid,
-                    ok = false,
-                    "refused an oversized status socket request"
-                );
-                Response::error(format!("request exceeds {MAX_REQUEST_BYTES} bytes"))
-            }
-            Ok(Ok(ReadLine::Empty)) => return,
-            Ok(Ok(ReadLine::Line)) => self.answer(&line, uid, pid, permit).await,
-        };
-        drop(line);
-        let written = timeout(self.io_timeout, async {
-            stream.write_all(&response.encode()).await?;
-            stream.shutdown().await
-        })
-        .await;
-        if !matches!(written, Ok(Ok(()))) {
-            debug!("status socket client left before its response was written");
-        }
+    };
+    let uid = credentials.uid();
+    let pid = credentials.pid();
+    // The socket is 0600 in a 0700 directory; this also keeps out a peer that kept a
+    // descriptor across a permission change. Root is allowed (see the module docs).
+    if uid != owner && uid != 0 {
+        warn!(
+            event = "ops_command",
+            uid,
+            ?pid,
+            ok = false,
+            "refused a status socket peer of another user"
+        );
+        return;
     }
+    handler
+        .respond(stream, Caller { uid: Some(uid), pid }, permit)
+        .await;
 }
 
 /// The running socket server. The accept task owns the socket file's guard, so the file is
@@ -399,7 +267,7 @@ async fn accept(bound: BoundSocket, handler: Arc<Handler>, mut stop: watch::Rece
                     let handler = handler.clone();
                     // A client's panic ends that client only (ARCH-121), handled (ENG-049).
                     clients.spawn(crate::panics::handled(async move {
-                        handler.serve(stream, owner, permit).await;
+                        serve(&handler, stream, owner, permit).await;
                     }.with_current_subscriber()));
                 }
                 Err(error) => {
@@ -411,15 +279,7 @@ async fn accept(bound: BoundSocket, handler: Arc<Handler>, mut stop: watch::Rece
     }
     drop(listener);
     drop(file);
-    // Give requests in flight a short while to answer. A live command whose client is dropped
-    // here still completes its storage work before storage drains.
-    let drained = timeout(handler.io_timeout, async {
-        while clients.join_next().await.is_some() {}
-    })
-    .await;
-    if drained.is_err() {
-        clients.shutdown().await;
-    }
+    drain(clients, handler.io_timeout).await;
 }
 
 #[cfg(test)]
@@ -505,41 +365,5 @@ mod tests {
             !path.parent().unwrap().exists(),
             "checked before anything is created"
         );
-    }
-
-    #[tokio::test]
-    async fn requests_are_read_into_one_buffer_up_to_the_bound() {
-        let (mut client, mut server) = UnixStream::pair().unwrap();
-        client
-            .write_all(b"{\"command\":\"status\"}\nignored")
-            .await
-            .unwrap();
-        let mut buf = Zeroizing::new(Vec::with_capacity(MAX_REQUEST_BYTES + 1));
-        assert!(matches!(
-            read_line(&mut server, &mut buf).await.unwrap(),
-            ReadLine::Line
-        ));
-        assert_eq!(buf.as_slice(), b"{\"command\":\"status\"}");
-
-        let (mut client, mut server) = UnixStream::pair().unwrap();
-        let writer = tokio::spawn(async move {
-            let _ = client.write_all(&vec![b'x'; MAX_REQUEST_BYTES + 10]).await;
-        });
-        let mut buf = Zeroizing::new(Vec::with_capacity(MAX_REQUEST_BYTES + 1));
-        assert!(matches!(
-            read_line(&mut server, &mut buf).await.unwrap(),
-            ReadLine::TooLong
-        ));
-        assert_eq!(buf.capacity(), MAX_REQUEST_BYTES + 1, "never reallocated");
-        drop(server);
-        writer.await.unwrap();
-
-        let (client, mut server) = UnixStream::pair().unwrap();
-        drop(client);
-        let mut buf = Zeroizing::new(Vec::with_capacity(MAX_REQUEST_BYTES + 1));
-        assert!(matches!(
-            read_line(&mut server, &mut buf).await.unwrap(),
-            ReadLine::Empty
-        ));
     }
 }

@@ -234,6 +234,26 @@ impl MeshPart {
         Mat4::from_translation(position) * Mat4::from_scale(scale) * Mat4::from_mat3(rotation)
     }
 
+    /// Each shape part's model matrix and camera distance for the current state, or none where it is hidden or
+    /// culled.
+    fn place(&mut self, state: PartState, context: PartContext<'_>) {
+        let Some(shape) = self.shape.clone() else {
+            return;
+        };
+        let world_from_root = state
+            .shown
+            .then(|| self.world_from_root(&shape, state, context))
+            .flatten();
+        for (part, frame) in shape.parts.iter().zip(&mut self.parts) {
+            frame.visible = world_from_root.and_then(|world_from_root| {
+                let model = world_from_root * Mat4::from_translation(part.pivot);
+                let (centre, radius) = part.world_sphere(model, self.tuning.mesh_cull_factor);
+                let distance = context.frame.camera.mesh_distance(centre, radius)?;
+                Some((model, distance))
+            });
+        }
+    }
+
     fn world_from_root(&self, shape: &MeshShape, state: PartState, context: PartContext<'_>) -> Option<Mat4> {
         let frame = self.shape_frame(state.clock, shape.frame_count());
         let root = shape
@@ -264,24 +284,19 @@ impl PartBehavior for MeshPart {
         };
         self.growth += Vec3::from(self.asset.grow_acceleration) * growth_time;
         state.move_by(common, dt);
+        self.place(*state, context);
         let Some(shape) = &self.shape else {
             return;
         };
-        let world_from_root = state
-            .shown
-            .then(|| self.world_from_root(shape, *state, context))
-            .flatten();
         for (part, frame) in shape.parts.iter().zip(&mut self.parts) {
-            frame.visible = world_from_root.and_then(|world_from_root| {
-                let model = world_from_root * Mat4::from_translation(part.pivot);
-                let (centre, radius) = part.world_sphere(model, self.tuning.mesh_cull_factor);
-                let distance = context.frame.camera.mesh_distance(centre, radius)?;
-                Some((model, distance))
-            });
             if frame.visible.is_some() && part.textures.len() > 1 {
                 frame.flipbook += dt * common.frame_rate;
             }
         }
+    }
+
+    fn refresh(&mut self, state: PartState, context: PartContext<'_>) {
+        self.place(state, context);
     }
 
     fn ended(&self, state: PartState, common: &PartCommon) -> bool {
@@ -715,6 +730,34 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    // ENG-012 (Q-1642): with the growth clock (`effects.mesh_grow_clock`) a mesh part grows once per frame, in its
+    // step; the draw pass's rebuild places it again without growing it.
+    #[test]
+    fn eng_012_a_grow_clock_mesh_grows_once_per_frame() {
+        let shape = fixture(false);
+        let (common, mut mesh) = asset();
+        mesh.grow = [0.0, 2.0, 0.0];
+        mesh.grow_acceleration = [0.0, 4.0, 0.0];
+        let tuning = MeshTuning {
+            mesh_grow_clock: true,
+            ..MeshTuning::default()
+        };
+        let new = || {
+            let mut instance = instance(common.clone(), mesh.clone(), tuning, Arc::clone(&shape));
+            instance.placement.target_scale = 1.0;
+            instance
+        };
+        let (mut refreshed, mut stepped) = (new(), new());
+        for _ in 0..4 {
+            refreshed.update(0.25, FRAME, 60.0);
+            refreshed.refresh(FRAME);
+            stepped.update(0.25, FRAME, 60.0);
+            let drawn = draws(&refreshed);
+            assert!(!drawn.is_empty());
+            assert_eq!(drawn, draws(&stepped));
         }
     }
 

@@ -2140,6 +2140,76 @@ fn t_wkc_110_cloak_turn_controls_wrap_and_leave_inventory_turn_alone() {
     assert_angles(&front, -175);
 }
 
+// WKC-110, LAY-002, Q-1646: the cloak window's character model shows exactly over `area_char`, at that area's place
+// in the layout's drawing order: a layout control before the area draws under it, one after the area draws over it,
+// and the cloak pictures (run-time icons, UIS-065) still draw after every layout control.
+#[test]
+fn t_wkc_110_cloak_model_keeps_its_area_and_place_in_the_drawing_order() {
+    use cs_client::items::preview::CLOAK_TEXTURE;
+    const BACK: &str = "texture/fixture-cloak-back.ktx2";
+    const FRAME: &str = "texture/fixture-cloak-frame.ktx2";
+    let controls = "btn_base_prev btn_base_next text_base_page img_current img_current_back area_current area_char btn_turn_left btn_turn_right text_price text_grade btn_buy btn_close area_base0 img_base0 area_pattern0 img_pattern0 img_pattern_back0 btn_colour0 btn_colour1 area_base1 img_base1 area_base2 img_base2 area_pattern1 img_pattern1 img_pattern_back1 area_pattern2 img_pattern2 img_pattern_back2";
+    let image = |id: &str, rect: [i32; 4], texture: &str| {
+        format!("[[root.children]]\nid='{id}'\nrect={rect:?}\nkind='image'\ntexture='{texture}'\n")
+    };
+    // The window's backing comes first; a frame placed over the model's area comes after the area.
+    let nodes = layout(controls).replacen(
+        "[[root.children]]\nid='area_char'",
+        &format!(
+            "{}[[root.children]]\nid='area_char'",
+            image("img_back", [0, 0, 238, 196], BACK)
+        ),
+        1,
+    ) + &image("img_frame", [110, 15, 180, 50], FRAME);
+    let mut fixture = source("", None, true).with("texture/picker.ktx2", picker());
+    fixture.insert(
+        "ui/war_test/cloak_shop.cslayout",
+        format!("format=1\ndesign_size=[800,600]\n[root]\nid='root'\nkind='window'\nrect=[200,100,438,296]\n{nodes}"),
+    );
+    let script = WorldScript::new(OWN).on_send(
+        World::Emote { action: 77 },
+        [(0, grid_clan(1)), (0, grid_offers(Some(15)))],
+    );
+    let (mut front, mut clock, _) = movement_session_from(script, &fixture, add_grid_designs);
+    push(&mut front, &mut clock, 77);
+    click(&mut front, &mut clock, "cloak_list", "btn_mantle");
+    assert!(shown(&front, CLOAK_SHOP));
+    let area = node(window(&front, CLOAK_SHOP), "area_char").rect;
+    assert_eq!(
+        front.cloak_character_preview().map(|request| request.rect),
+        Some(area)
+    );
+    let mut draw = UiDrawList::default();
+    front.draw_ui(&mut draw);
+    let models: Vec<_> = (0..draw.quads.len())
+        .filter(|&index| draw.quads[index].texture.asset_id() == Some(CLOAK_TEXTURE))
+        .collect();
+    let [model] = models[..] else {
+        panic!("one model quad, not {models:?}");
+    };
+    // The model is shown whole over its area and nowhere else.
+    assert_eq!(draw.quads[model].rect, area.map(|n| n as f32));
+    assert_eq!(draw.quads[model].uv, [0.0, 0.0, 1.0, 1.0]);
+    let index = |asset: &str| {
+        draw.quads
+            .iter()
+            .position(|quad| quad.texture.asset_id() == Some(asset))
+            .unwrap_or_else(|| panic!("no {asset} quad"))
+    };
+    assert!(index(BACK) < model);
+    assert!(model < index(FRAME));
+    let picture = draw
+        .quads
+        .iter()
+        .position(|quad| {
+            quad.texture
+                .asset_id()
+                .is_some_and(|id| id.starts_with("texture/base-"))
+        })
+        .expect("a cloak picture");
+    assert!(index(FRAME) < picture);
+}
+
 // WKC-140: a citizen's treasury keeps `btn_close` (and its label) while the ruler-only buttons hide, and the siege
 // list's nation column shows each row's own nation rather than the first row's.
 #[test]

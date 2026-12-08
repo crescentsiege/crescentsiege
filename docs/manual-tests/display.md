@@ -44,7 +44,6 @@ OS, window system, GPU, monitor models, desktop modes, available refresh rates a
 | Linux X11 | | Unverified |
 | Linux Wayland | | Unverified |
 | Windows | | Unverified |
-| macOS | | Unverified |
 
 On Linux, the client smoke walk uses Xvfb, xdotool and xprop to check the fixed size hints
 and verify the surface, scene, camera and UI after a forced resize. The walk also samples the

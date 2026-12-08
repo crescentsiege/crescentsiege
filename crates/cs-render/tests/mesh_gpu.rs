@@ -813,6 +813,8 @@ fn ren_003_mesh_loader_panic_fails_the_handle_and_finish_is_bounded() {
             let ok = cache.load(id("after-panic"));
             assert!(cache.finish(&ok, LOAD_TIMEOUT).unwrap() > 0);
             assert_eq!(ok.state(), MeshLoadState::Ready);
+            // ENG-056: only the failed live mesh is listed, for a caller to report.
+            assert_eq!(cache.failed_ids(), [id("panics")]);
             assert!(!cache.has_pending_work());
             assert!(!cache.wait_for_worker(Duration::ZERO).unwrap());
         },

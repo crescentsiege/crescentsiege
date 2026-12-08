@@ -24,7 +24,7 @@ use tracing::{Event, Subscriber};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields, MakeWriter};
-use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 use tracing_subscriber::registry::LookupSpan;
 
 /// Redacted placeholder printed by [`Secret`]'s `Debug` and `Display` implementations (ARCH-123).
@@ -50,6 +50,7 @@ pub const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
 static GLOBAL_RING: OnceLock<Mutex<Option<LogRingBuffer>>> = OnceLock::new();
 static GLOBAL_QUEUE: OnceLock<LogQueue> = OnceLock::new();
+static GLOBAL_COUNTERS: OnceLock<LogCounters> = OnceLock::new();
 
 fn global_ring_slot() -> &'static Mutex<Option<LogRingBuffer>> {
     GLOBAL_RING.get_or_init(|| Mutex::new(None))
@@ -959,6 +960,65 @@ impl<'a> MakeWriter<'a> for QueueMakeWriter {
     }
 }
 
+/// Warning and error events logged since start, counted as they pass the level filter (ENG-121).
+#[derive(Debug, Default)]
+struct EventCounts {
+    warnings: AtomicU64,
+    errors: AtomicU64,
+}
+
+/// Counts each warning and error event the subscriber logs.
+struct CountLayer(Arc<EventCounts>);
+
+impl<S: Subscriber> Layer<S> for CountLayer {
+    fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+        let counter = match *event.metadata().level() {
+            tracing::Level::WARN => &self.0.warnings,
+            tracing::Level::ERROR => &self.0.errors,
+            _ => return,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// A logger's counts for the statistics (ENG-121's log group).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LogCounts {
+    /// Warning events logged since start.
+    pub warnings: u64,
+    /// Error events logged since start.
+    pub errors: u64,
+    /// Lines the `cs-log` queue dropped because it was full (ENG-041); always 0 without a queue.
+    pub dropped: u64,
+}
+
+/// Reads a logger's [`LogCounts`] from any thread: a few atomic loads, no lock.
+#[derive(Debug, Clone)]
+pub struct LogCounters {
+    events: Arc<EventCounts>,
+    drops: Option<Arc<DropCounts>>,
+}
+
+impl LogCounters {
+    #[must_use]
+    pub fn read(&self) -> LogCounts {
+        LogCounts {
+            warnings: self.events.warnings.load(Ordering::Relaxed),
+            errors: self.events.errors.load(Ordering::Relaxed),
+            dropped: self
+                .drops
+                .as_ref()
+                .map_or(0, |drops| drops.total.load(Ordering::Relaxed)),
+        }
+    }
+}
+
+/// The counts of the process-wide logger installed by [`init`] (ENG-121); `None` without one.
+#[must_use]
+pub fn log_counters() -> Option<LogCounters> {
+    GLOBAL_COUNTERS.get().cloned()
+}
+
 /// Lines dropped by the process-wide log queue installed by [`init`] (ENG-041); 0 without one.
 #[must_use]
 pub fn dropped_log_lines() -> u64 {
@@ -1023,6 +1083,7 @@ pub struct LogGuard {
     ring_buffer: LogRingBuffer,
     file_writer: Option<SharedRotatingWriter>,
     queue: Option<LogQueue>,
+    events: Arc<EventCounts>,
 }
 
 impl LogGuard {
@@ -1057,6 +1118,15 @@ impl LogGuard {
     #[must_use]
     pub fn dropped_lines(&self) -> u64 {
         self.queue.as_ref().map_or(0, LogQueue::dropped)
+    }
+
+    /// The warnings and errors this guard's subscriber has logged and the lines its queue dropped (ENG-121).
+    #[must_use]
+    pub fn counters(&self) -> LogCounters {
+        LogCounters {
+            events: Arc::clone(&self.events),
+            drops: self.queue.as_ref().map(|queue| Arc::clone(&queue.drops)),
+        }
     }
 
     /// Writes out everything logged so far: flushes the rotating log file, or waits (at most
@@ -1146,8 +1216,11 @@ pub fn build_subscriber(
             .with_ansi(false)
     });
 
+    // ENG-121: after the filter, so only events that are logged count.
+    let events = Arc::<EventCounts>::default();
     let subscriber = tracing_subscriber::registry()
         .with(env_filter)
+        .with(CountLayer(Arc::clone(&events)))
         .with(console_layer)
         .with(file_layer)
         .with(ring_layer)
@@ -1158,6 +1231,7 @@ pub fn build_subscriber(
         ring_buffer,
         file_writer,
         queue,
+        events,
     };
 
     Ok((subscriber, guard))
@@ -1167,8 +1241,9 @@ pub fn build_subscriber(
 /// (ARCH-120, PLAT-060).
 ///
 /// Also registers the in-memory ring buffer globally so [`recent_log_lines`] and
-/// `cs_platform::crash` automatically include recent formatted log lines in crash reports, and the `cs-log`
-/// queue, if any, so the crash handler can flush it ([`flush_global_log`]).
+/// `cs_platform::crash` automatically include recent formatted log lines in crash reports, the `cs-log`
+/// queue, if any, so the crash handler can flush it ([`flush_global_log`]), and the counts the statistics read
+/// ([`log_counters`]).
 pub fn init(settings: LogSettings) -> Result<LogGuard, LogError> {
     let (subscriber, guard) = build_subscriber(&settings)?;
     tracing::subscriber::set_global_default(subscriber).map_err(|_| LogError::AlreadyInitialized)?;
@@ -1180,6 +1255,7 @@ pub fn init(settings: LogSettings) -> Result<LogGuard, LogError> {
     if let Some(queue) = &guard.queue {
         let _ = GLOBAL_QUEUE.set(queue.clone());
     }
+    let _ = GLOBAL_COUNTERS.set(guard.counters());
 
     Ok(guard)
 }
@@ -1334,6 +1410,60 @@ mod tests {
         assert_eq!(queue.dropped(), 2);
     }
 
+    /// ENG-121: the counters read the warning and error events logged, after the level filter, and the lines the
+    /// queue dropped.
+    #[test]
+    fn eng_121_warnings_errors_and_dropped_lines_are_counted() {
+        const QUIET: &str = "cs_platform::log::tests::quiet";
+        let settings = LogSettings {
+            console: false,
+            filter: Some(format!("{QUIET}=error")),
+            ..LogSettings::default()
+        };
+        let (subscriber, guard) = build_subscriber(&settings).unwrap();
+        let counters = guard.counters();
+        assert_eq!(counters.read(), LogCounts::default());
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!("not counted");
+            tracing::warn!("first warning");
+            tracing::warn!("second warning");
+            tracing::error!("first error");
+            tracing::warn!(target: QUIET, "filtered out, not counted");
+            tracing::error!(target: QUIET, "second error");
+        });
+        assert_eq!(
+            counters.read(),
+            LogCounts {
+                warnings: 2,
+                errors: 2,
+                dropped: 0
+            }
+        );
+
+        // A queue that is full drops lines; the counters read them as the queue counts them.
+        let (entered, held) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let recorder = Recorder {
+            hold: Some((entered, wait)),
+            ..Recorder::default()
+        };
+        let queue = LogQueue::spawn(1, recorder).unwrap();
+        let guard = LogGuard {
+            started: OffsetDateTime::now_utc(),
+            ring_buffer: LogRingBuffer::new(0),
+            file_writer: None,
+            queue: Some(queue.clone()),
+            events: Arc::default(),
+        };
+        queue.send(b"line 0\n".to_vec());
+        held.recv_timeout(WAIT).unwrap();
+        for index in 1..5 {
+            queue.send(format!("line {index}\n").into_bytes());
+        }
+        assert_eq!(guard.counters().read().dropped, 3);
+        release.send(()).unwrap();
+    }
+
     /// ENG-131: dropping the guard at quit waits until `cs-log` has written every queued line.
     #[test]
     fn eng_131_dropping_the_log_guard_writes_every_queued_line() {
@@ -1348,6 +1478,7 @@ mod tests {
             ring_buffer: LogRingBuffer::new(0),
             file_writer: None,
             queue: Some(queue.clone()),
+            events: Arc::default(),
         };
         for index in 0..100 {
             queue.send(format!("line {index}\n").into_bytes());

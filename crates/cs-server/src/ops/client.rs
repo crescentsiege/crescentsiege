@@ -6,6 +6,11 @@
 //! others, and the path must name a socket, not a symlink. After connecting, where the OS
 //! reports the peer's credentials (Linux, `SO_PEERCRED`), the server process must run as the
 //! client's uid or as root. Anything else is refused with an error that says why.
+//!
+//! On Windows the client opens the local named pipe named after the socket path
+//! ([`super::endpoint::pipe_name`]) at the impersonation level "identification" only, so the
+//! server can never act as the client. It cannot check which user serves the pipe without
+//! `unsafe` Win32 calls; see `docs/hosting.md` for what that means on a shared machine.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -36,7 +41,7 @@ pub enum ClientError {
     Encode(PathBuf),
     #[error("refusing to use the status socket {}: {reason}", path.display())]
     Untrusted { path: PathBuf, reason: String },
-    #[error("the status socket is implemented for Unix domain sockets only; this platform has none")]
+    #[error("the status socket is implemented for Unix and Windows only")]
     Unsupported,
 }
 
@@ -53,10 +58,102 @@ pub fn send(
     {
         unix::send(path, request, timeout, command_timeout)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows::send(path, request, timeout, command_timeout)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (path, request, timeout, command_timeout);
         Err(ClientError::Unsupported)
+    }
+}
+
+/// Reads one response line of at most [`MAX_RESPONSE_BYTES`] and decodes it.
+#[cfg(windows)]
+fn decode(path: &Path, reply: &[u8]) -> Result<Response, ClientError> {
+    use super::protocol::MAX_RESPONSE_BYTES;
+    if reply.len() > MAX_RESPONSE_BYTES || reply.last() != Some(&b'\n') {
+        return Err(ClientError::Malformed(path.to_owned()));
+    }
+    serde_json::from_slice(reply).map_err(|_| ClientError::Malformed(path.to_owned()))
+}
+
+#[cfg(windows)]
+mod windows {
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio::net::windows::named_pipe::ClientOptions;
+    use tokio::time::{Instant, sleep, timeout as within};
+
+    use super::*;
+    use crate::ops::endpoint::pipe_name;
+    use crate::ops::protocol::MAX_RESPONSE_BYTES;
+
+    /// `ERROR_PIPE_BUSY`: every instance is serving; another opens when one is handed off.
+    const ERROR_PIPE_BUSY: i32 = 231;
+
+    fn timed_out(path: &Path) -> ClientError {
+        ClientError::Io {
+            path: path.to_owned(),
+            source: io::Error::from(io::ErrorKind::TimedOut),
+        }
+    }
+
+    pub(super) fn send(
+        path: &Path,
+        request: &Request,
+        timeout: Duration,
+        command_timeout: Duration,
+    ) -> Result<Response, ClientError> {
+        let io = |source| ClientError::Io {
+            path: path.to_owned(),
+            source,
+        };
+        let name = pipe_name(path).map_err(io)?;
+        let line = request
+            .encode()
+            .map_err(|_| ClientError::Encode(path.to_owned()))?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(io)?;
+        runtime.block_on(async {
+            let deadline = Instant::now() + timeout;
+            let mut pipe = loop {
+                match ClientOptions::new().open(&name) {
+                    Ok(pipe) => break pipe,
+                    Err(error)
+                        if error.raw_os_error() == Some(ERROR_PIPE_BUSY) && Instant::now() < deadline =>
+                    {
+                        sleep(Duration::from_millis(20)).await;
+                    }
+                    Err(source) => {
+                        return Err(ClientError::Connect {
+                            path: path.to_owned(),
+                            source: io::Error::new(source.kind(), format!("pipe {name}: {source}")),
+                        });
+                    }
+                }
+            };
+            within(timeout, async {
+                pipe.write_all(&line).await?;
+                pipe.flush().await
+            })
+            .await
+            .map_err(|_| timed_out(path))?
+            .map_err(io)?;
+            let mut reply = Vec::new();
+            within(
+                timeout.saturating_add(command_timeout),
+                BufReader::new(pipe)
+                    .take(MAX_RESPONSE_BYTES as u64 + 1)
+                    .read_until(b'\n', &mut reply),
+            )
+            .await
+            .map_err(|_| timed_out(path))?
+            .map_err(io)?;
+            decode(path, &reply)
+        })
     }
 }
 

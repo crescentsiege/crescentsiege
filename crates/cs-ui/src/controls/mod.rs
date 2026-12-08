@@ -273,6 +273,22 @@ impl Controls {
         skip: &[NodeId],
         list: &mut UiDrawList,
     ) -> Result<(), TextError> {
+        self.draw_control_tree_marked(tree, root, skip, None, list)
+            .map(|_| ())
+    }
+
+    /// As [Self::draw_control_tree], returning the draw-list length right after `mark`'s subtree was
+    /// painted (`None` when it was not: hidden, skipped or outside `root`). A host inserts what the
+    /// control shows at that index to keep the control's place in the drawing order (LAY-002): later
+    /// controls draw over it.
+    pub fn draw_control_tree_marked(
+        &mut self,
+        tree: &UiTree,
+        root: NodeId,
+        skip: &[NodeId],
+        mark: Option<NodeId>,
+        list: &mut UiDrawList,
+    ) -> Result<Option<usize>, TextError> {
         let mut frame = if std::mem::replace(&mut self.drawing, true) {
             self.text.continue_frame(list)
         } else {
@@ -280,7 +296,7 @@ impl Controls {
         };
         frame.text_lines = self.text_lines.as_mut();
         paint::draw(
-            (root, skip),
+            (root, skip, mark),
             &mut frame,
             tree,
             &mut *self.strings,
@@ -1033,5 +1049,43 @@ mod tests {
         assert_eq!(resolve(&TextValue::Id(id), &mut found).as_deref(), Some("Found"));
         let literal = TextValue::Literal("ui.missing".into());
         assert_eq!(resolve(&literal, &mut none_loaded).as_deref(), Some("ui.missing"));
+    }
+
+    #[test]
+    fn lay_002_a_marked_control_keeps_its_place_in_the_drawing_order() {
+        let layout = cs_formats::layout::read(
+            b"format=1\ndesign_size=[800,600]\n[root]\nkind='window'\nrect=[0,0,200,200]\n\
+              [[root.children]]\nkind='image'\nid='back'\nrect=[0,0,200,200]\ntexture='ui/back.png'\n\
+              [[root.children]]\nkind='area'\nid='model'\narea_kind=0\nrect=[20,20,120,180]\n\
+              [[root.children.children]]\nkind='image'\nid='inner'\nrect=[0,0,10,10]\ntexture='ui/inner.png'\n\
+              [[root.children]]\nkind='image'\nid='frame'\nrect=[110,20,150,60]\ntexture='ui/frame.png'",
+        )
+        .unwrap();
+        let mut tree = UiTree::new(&layout.root, crate::placement::UiScale::default());
+        let mut controls = Controls::new(
+            crate::text::TextEngine::new(Default::default(), |_| None).unwrap(),
+            Default::default(),
+        );
+        let root = tree.root().unwrap();
+        let model = tree.find(["model"]).unwrap();
+        let mut draws = UiDrawList::default();
+        let at = controls
+            .draw_control_tree_marked(&tree, root, &[], Some(model), &mut draws)
+            .unwrap();
+        let assets: Vec<_> = draws
+            .quads
+            .iter()
+            .filter_map(|quad| quad.texture.asset_id())
+            .collect();
+        assert_eq!(assets, ["ui/back.png", "ui/inner.png", "ui/frame.png"]);
+        // After the area's own subtree, before the later sibling that overlaps it.
+        assert_eq!(at, Some(2));
+
+        tree.set_hidden(model, true);
+        let mut draws = UiDrawList::default();
+        let at = controls
+            .draw_control_tree_marked(&tree, root, &[], Some(model), &mut draws)
+            .unwrap();
+        assert_eq!(at, None);
     }
 }

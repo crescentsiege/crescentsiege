@@ -8,7 +8,7 @@ This guide covers each part in order. [Run the game server](#run-the-game-server
 
 ## Requirements
 
-- **Game host:** Linux with persistent local storage for the SQLite database, its WAL and backups. The status socket and the live admin commands use a Unix socket. The repository ships a systemd unit (`deploy/systemd/`) and a container build (`deploy/container/`).
+- **Game host:** Linux with persistent local storage for the SQLite database, its WAL and backups. The status socket and the live admin commands use a Unix socket. The repository ships a systemd unit (`deploy/systemd/`) and a container build (`deploy/container/`). `cs-server` also builds and runs on Windows x86-64, for local playtests and small realms; see [Windows](#windows) for what differs there.
 - **Build machine:** the Rust toolchain pinned in [`rust-toolchain.toml`](../rust-toolchain.toml). `rustup` installs it on the first `cargo` command in the checkout. A C and C++ compiler is also needed, for the bundled SQLite, the Luau script runtime and zstd.
 - **Content:** a package folder to build with `cs-pack`, or a finished signed release. If your content comes from a Git checkout that stores large files with Git LFS, install Git LFS and fetch the files there before packing (`git lfs install --local && git lfs pull`).
 - **Network:** a DNS name or IP address for the login host, a client-reachable IP address for the world listener, and an HTTPS host for content.
@@ -67,7 +67,7 @@ When preparing an update, run `cs-pack diff ./release-1 ./release-2 --channel li
 
 Players' launchers download the game client from a build host: the one compiled into the launcher, or the one the realm file names. To serve your own builds, use a separate signing key. Generate it with `cs-pack keygen --out "$HOME/.config/crescent/build-signing.pem"`, put its public-key table in the realm file's `build_keys` and set `build_url` to your HTTPS build host. For a launcher you build yourself, set `CS_BUILD_URL` and `CS_BUILD_KEYS` as described in [Build the server and tools](#build-the-server-and-tools).
 
-Make one folder package per program and platform. Use `client.<platform>` and `launcher.<platform>`, where the platform is `windows-x86-64`, `linux-x86-64` or `macos-aarch64`. Set the package version to the program's version. For example, the Linux client folder has this `package.toml`.
+Make one folder package per program and platform. Use `client.<platform>` and `launcher.<platform>`, where the platform is `windows-x86-64` or `linux-x86-64`. Set the package version to the program's version. For example, the Linux client folder has this `package.toml`.
 
 ```toml
 name = "client.linux-x86-64"
@@ -82,7 +82,7 @@ client = ["**"]
 
 Place the client executable and its adjacent files under `bin/`, using `bin/cs-client.exe` on Windows and `bin/cs-client` elsewhere. From the client package root, run `./bin/cs-client --formats > formats.json` (use `bin/cs-client.exe` on Windows). The command exports the client's supported asset format versions and profile API and exits before starting the game.
 
-For launcher packages, put `cs-launcher.exe` at the package root on Windows, `cs-launcher.appimage` and `cs-launcher` on Linux, and `cs-launcher.app.zip` on macOS. Preserve the app bundle's symbolic links and extended attributes in the ZIP.
+For launcher packages, put `cs-launcher.exe` at the package root on Windows, and `cs-launcher.appimage` and `cs-launcher` on Linux.
 
 Build every folder into the same output, then compose one release on the `builds` realm's `live` channel. Set both client version fields to the version you're shipping. This example publishes both Linux packages. Add the other platform packages to the same release when shipping them.
 
@@ -154,7 +154,7 @@ The keys most realms set:
 | `tls.cert`, `tls.key_file` | `server.crt`, `server.key` | PEM certificate chain and PEM private key files. |
 | `content.release_dir`, `content.realm_file` | unset | Signed release directory and the local realm file. See [Content modes](#content-modes). |
 | `storage.path` | `server.sqlite` | SQLite database file. |
-| `server.status_socket` | `run/cs-server.sock` | Owner-only status and admin socket. The default sits in a `run/` directory next to the database. Empty turns it off. |
+| `server.status_socket` | `run/cs-server.sock` | Owner-only status and admin socket. The default sits in a `run/` directory next to the database. On Windows the server answers on a local named pipe named after this path instead (see [Windows](#windows)). Empty turns it off. |
 | `server.shutdown_countdown`, `server.shutdown_save_timeout` | `60s`, `120s` | Countdown announced before a graceful shutdown, and the limit on saving characters and closing connections. |
 | `server.status_interval` | `60s` | Interval of the status line in the log. |
 | `log.level`, `log.console`, `log.dir` | `info`, `true`, unset | Log level, logging to standard error, and an optional directory for rotated log files. |
@@ -259,6 +259,15 @@ docker exec cs-server cs-server status --config /etc/cs-server/server.toml
 
 In the container, prefix the admin commands in this guide with `docker exec cs-server`.
 
+### Windows
+
+Build with the MSVC toolchain (`cargo build --locked --release -p cs-server`) and run `target\release\cs-server.exe run --config <file>` from a console as the user who owns the realm's files. Use the same commands as on Linux with Windows paths. What differs:
+
+- **Stopping.** Ctrl-C and Ctrl-Break in the server's console act like SIGTERM: the countdown, the saves and the disconnects follow, a second press skips the rest of the countdown, and a third exits at once. Closing the console window or shutting Windows down leaves the server only a few seconds before Windows ends it, so the server skips the countdown and saves every character at once, as after a second press. Any signal after that exits at once without waiting for the saves. A program that cannot press a key in the server's console uses `--stop-file`, see [Stop and restart](#stop-and-restart). There is no SIGHUP, so use `cs-server reload` to reload the profile.
+- **Status and live commands.** The server answers `status`, `reload`, `account` and the other live commands on a local named pipe instead of a Unix socket. The pipe is named `\\.\pipe\cs-server-<16 hex digits>`, from a hash of the absolute `server.status_socket` path, so two realms on one machine get different pipes and nothing is created at that path. The commands find the pipe from the same `--config`, `--db` or `--socket` as on Linux, and the server logs the pipe's name when it starts. The server refuses remote clients and refuses to start if another program already holds the pipe name.
+- **Who can use the pipe.** The pipe has Windows' default named-pipe access: full control for the user running the server, Administrators and SYSTEM, and read-only access for other users. Other users can open it but can't send a command. The commands can't check which user serves the pipe. Start the server before running commands that carry a password (`account create`, `account password`) on a machine shared with users you don't trust.
+- **File permissions.** On Linux, the status socket's directory and the socket are created owner-only (`0700` and `0600`), and the guide relies on owner-only state directories. Windows has no such modes, and the server doesn't change any file's access list. Its database, WAL, lock file, backups, logs and TLS key get the access list inherited from their folder. Keep them in a folder that only you can open, such as one under your user profile (`%LOCALAPPDATA%`). Folders such as `C:\ProgramData` or a new folder under `C:\` are readable by every user by default.
+
 ### Status, logs and live commands
 
 The server logs a status line every minute by default, with connection states, characters per zone, tick timing and queue depths. `cs-server status --config <file>` prints the same numbers from the running server, and `--json` prints them as JSON. Container logs go to the runtime and systemd logs go to the journal. Set `[log].dir` to a writable state subdirectory if you also want rotated log files.
@@ -279,7 +288,12 @@ War commands use the first configured world by default and accept `--world <id>`
 
 ### Stop and restart
 
-A stop or restart sends SIGTERM. The server stops new logins, announces a countdown, saves characters and disconnects clients. A second signal skips the rest of the countdown. The 210-second stop timeout in the systemd unit and the container example covers the default 60-second countdown and 120-second save timeout. Increase it if you increase those server settings.
+A stop or restart sends SIGTERM. The server stops new logins, announces a countdown, saves characters and disconnects clients. A second signal skips the rest of the countdown, and a third exits at once without waiting for saves (exit status 3). The 210-second stop timeout in the systemd unit and the container example covers the default 60-second countdown and 120-second save timeout. Increase it if you increase those server settings. Ctrl-C in the server's terminal does the same as SIGTERM, and so does Ctrl-Break on Windows. Closing the console window or shutting Windows down skips the countdown and saves at once (see [Windows](#windows)).
+
+Two options of `cs-server run` help scripts and tools that start the server, on every platform:
+
+- `--ready-file <path>` writes the file, holding the server's process ID, once the server is ready and its shutdown handlers are installed. The server removes it as the last step of its exit, after the saves, the status socket and the database are closed. The exception is a forced exit by a third signal, which removes it without waiting for the saves. Wait for it to appear before connecting, and for it to disappear before reusing the database.
+- `--stop-file <path>` stops the server when a file appears at that path, as a signal does. Create the file with any content. The server checks for it every quarter second and deletes it when it is found. Creating it again counts as a second signal, which skips the countdown, and a third time exits at once. A stop file left over from an earlier run is deleted when the server starts. If it can't be deleted, the server refuses to start.
 
 ## Accounts and GMs
 

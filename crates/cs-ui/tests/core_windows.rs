@@ -1253,3 +1253,55 @@ fn t_uis_052_hidden_boxes_keep_mouse_and_keys_and_shield_the_previous_position()
         [ui.messages.focused().unwrap().tree.root().unwrap()]
     );
 }
+
+/// Records each window tick by the ticked window's root control.
+#[derive(Default)]
+struct Ticks(Vec<String>);
+
+impl UiBehaviour for Ticks {
+    fn tick(&mut self, tree: &mut UiTree, _: f64, _: &mut Vec<UiEvent>) {
+        let root = tree.node(tree.root().unwrap()).unwrap();
+        self.0.push(root.control_id.clone());
+    }
+}
+
+fn name_root(ui: &mut UiRuntime, window: WindowId, name: &str) {
+    let tree = &mut ui.windows.window_mut(window).unwrap().tree;
+    let root = tree.root().unwrap();
+    tree.node_mut(root).unwrap().control_id = name.into();
+}
+
+#[test] // T-ENG-01, ENG-012: a window opened during a frame first ticks at the next window tick (UIS-001 step 5).
+fn eng_012_a_window_opened_mid_frame_first_ticks_at_the_next_ui_step() {
+    let mut ui = runtime(BOX_REGISTRY);
+    let by_key = ui.windows.create("background", 0).unwrap();
+    let later = ui.windows.create("foreground", 0).unwrap();
+    name_root(&mut ui, by_key, "by key");
+    name_root(&mut ui, later, "later");
+    let mut ticks = Ticks::default();
+    let input = UiInput {
+        keyboard: vec![key(NamedKey::Enter)],
+        ..UiInput::default()
+    };
+    // F5: a key handled in step 3 opens a window; step 5 of the same F5 ticks it, once.
+    ui.frame_sampled_with_key_hook(
+        input,
+        Duration::from_millis(16),
+        &mut Platform::default(),
+        &mut ticks,
+        |_, windows, stage| matches!(stage, cs_ui::KeyStage::BeforeWindow) && windows.show(by_key, true),
+    );
+    assert_eq!(ticks.0, ["by key"]);
+    // After F5 (a message at F6, say), another opens: nothing ticks it in this frame.
+    assert!(ui.windows.show(later, true));
+    assert_eq!(ticks.0, ["by key"]);
+    // The next frame's F5 ticks each open window once.
+    ui.frame_sampled(
+        UiInput::default(),
+        Duration::from_millis(16),
+        &mut Platform::default(),
+        &mut ticks,
+    );
+    ticks.0.sort();
+    assert_eq!(ticks.0, ["by key", "by key", "later"]);
+}

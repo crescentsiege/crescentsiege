@@ -7,6 +7,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use cs_render::resources::UploadBudget;
+
 use crate::{sets::LoadClass, tasks::CompletionSource};
 
 macro_rules! phases {
@@ -87,6 +89,20 @@ pub struct ApplyBudget {
     pub wait: Duration,
 }
 
+/// What F3's results upload to the GPU (ENG-048, Q-1650): the frame's one upload budget, which F3's loop shares with
+/// every cache, and the result taken from the completion source whose upload did not fit it. A completion source
+/// cannot take a result back, so F3 holds that one result here; the next frame applies it first, before taking
+/// another, so completion order is kept.
+#[derive(Debug)]
+pub struct ResultUploads<'a, T, F> {
+    /// The frame's upload budget: REN-003's in play, `engine.upload_loading_mib` in a loading context.
+    pub frame: &'a mut UploadBudget,
+    /// The result held for the next frame, if any; it stays with the caller between frames.
+    pub held: &'a mut Option<T>,
+    /// Bytes a result will upload when applied; 0 for a result with no GPU upload.
+    pub bytes: F,
+}
+
 /// Tracks a load's requests, including dependencies discovered by completion handlers.
 #[derive(Debug)]
 pub struct Loading {
@@ -98,6 +114,8 @@ pub struct Loading {
 
 impl Loading {
     pub const DEFAULT_WAIT: Duration = Duration::from_millis(30);
+    /// `engine.upload_loading_mib`'s default, 256 MiB, in bytes (ENG-048, ENG-140).
+    pub const DEFAULT_UPLOAD_LOADING: usize = 256 * 1024 * 1024;
 
     pub fn new() -> Self {
         Self::with_developer_checks(cfg!(debug_assertions))
@@ -175,28 +193,64 @@ impl Loading {
         *reported
     }
 
-    /// Drains completions at F3: a channel, or the worker pool's completion queue (ENG-047). Results are applied
-    /// until the time spent applying them reaches `budget.apply` (ENG-048); in a loading context it then waits for
-    /// the `blocking` requests until `budget.wait` has passed since F3 began (ENG-070), applying what arrives while
-    /// the apply budget lasts. The callback can enqueue dependencies and account for upload work before the next
-    /// check.
+    /// Drains completions at F3 for results that upload nothing to the GPU: as [`Self::apply_completions_within`]
+    /// with no upload budget to check.
     #[track_caller]
     pub fn apply_completions<C: CompletionSource + ?Sized>(
         &mut self,
         context: LoadingContext,
         budget: ApplyBudget,
         completions: &C,
+        apply: impl FnMut(&mut Self, C::Item),
+    ) {
+        let uploads = ResultUploads {
+            frame: &mut UploadBudget::new(usize::MAX),
+            held: &mut None,
+            bytes: |_: &C::Item| 0,
+        };
+        self.apply_completions_within(context, budget, completions, uploads, apply);
+    }
+
+    /// Drains completions at F3: a channel, or the worker pool's completion queue (ENG-047). Results are applied
+    /// whole, in completion order, until the time spent applying them reaches `budget.apply` or the frame's upload
+    /// budget (`uploads.frame`) cannot take the next one (ENG-048); in a loading context it then waits for the
+    /// `blocking` requests until `budget.wait` has passed since F3 began (ENG-070), applying what arrives while both
+    /// budgets last. The time budget is checked after each result, so the result that crosses it is applied. The
+    /// upload budget is checked before each result, from what `uploads.bytes` says it will upload: a result that
+    /// does not fit what the frame has left is held (`uploads.held`) and F3 stops, except the frame's first upload,
+    /// which is applied whole (Q-1650). A held result is applied first at the next F3. The callback can enqueue
+    /// dependencies before the next check.
+    #[track_caller]
+    pub fn apply_completions_within<C: CompletionSource + ?Sized>(
+        &mut self,
+        context: LoadingContext,
+        budget: ApplyBudget,
+        completions: &C,
+        uploads: ResultUploads<'_, C::Item, impl Fn(&C::Item) -> usize>,
         mut apply: impl FnMut(&mut Self, C::Item),
     ) {
         let start = Instant::now();
         let mut spent = Duration::ZERO;
-        // Applies one result; false once the apply budget is spent.
-        let mut apply_within = |load: &mut Self, value| {
+        let ResultUploads { frame, held, bytes } = uploads;
+        let first = held.take();
+        // Applies one result if the frame's upload budget takes it, else holds it; false once F3 must stop.
+        let mut apply_within = |load: &mut Self, value: C::Item| {
+            let upload = bytes(&value);
+            if !frame.admits(upload) {
+                *held = Some(value);
+                return false;
+            }
+            frame.spend(upload);
             let applying = Instant::now();
             apply(load, value);
             spent = spent.saturating_add(applying.elapsed());
             spent < budget.apply
         };
+        if let Some(value) = first
+            && !apply_within(self, value)
+        {
+            return;
+        }
         while let Some(value) = completions.try_next() {
             if !apply_within(self, value) {
                 return;
@@ -466,6 +520,118 @@ mod tests {
             "waited {waited:?}"
         );
         assert!(!loading.blocking_done());
+        Ok(())
+    }
+
+    /// One F3 over `completions` with `frame` as the frame's upload budget: returns the results applied.
+    fn f3_within(
+        loading: &mut Loading,
+        context: LoadingContext,
+        completions: &mpsc::Receiver<u64>,
+        frame: &mut UploadBudget,
+        held: &mut Option<u64>,
+        bytes: impl Fn(&u64) -> usize,
+    ) -> Vec<u64> {
+        let budget = ApplyBudget {
+            apply: Duration::from_secs(60),
+            wait: Duration::ZERO,
+        };
+        let mut applied = Vec::new();
+        let uploads = ResultUploads { frame, held, bytes };
+        loading.apply_completions_within(context, budget, completions, uploads, |load, id| {
+            load.set_state(id, LoadState::Ready);
+            applied.push(id);
+        });
+        applied
+    }
+
+    /// ENG-048 (Q-1650): F3 checks the frame's upload budget before each result. A result whose upload does not fit
+    /// what the frame has left is not applied: F3 holds it and stops, and the next frame applies it first, in
+    /// completion order, with the budget afresh. Results that upload nothing cost nothing. What F3 leaves, the
+    /// frame's caches share.
+    #[test]
+    fn eng_048_f3_checks_the_upload_budget_before_each_result_and_holds_one_that_does_not_fit()
+    -> Result<(), mpsc::SendError<u64>> {
+        let (sender, completions) = mpsc::channel();
+        let mut loading = Loading::with_developer_checks(true);
+        // Result `id` uploads `id` bytes; 0 is a result with no GPU upload.
+        for id in [40, 0, 41, 30, 42, 0] {
+            loading.request(id, LoadClass::Normal, 1);
+            sender.send(id)?;
+        }
+        let bytes = |id: &u64| usize::try_from(*id).unwrap_or(usize::MAX);
+        let mut held = None;
+        let mut frame = UploadBudget::new(100);
+        let context = LoadingContext::ZoneEntry;
+        let applied = f3_within(&mut loading, context, &completions, &mut frame, &mut held, bytes);
+        // 30 bytes would take the frame to 111: it waits, held, and nothing after it is taken.
+        assert_eq!((applied, frame.spent(), held), (vec![40, 0, 41], 81, Some(30)));
+        // The frame's caches draw what F3 left: 19 bytes.
+        let mut cache = cs_render::resources::UploadQueue::new(32);
+        for job in [16, 8] {
+            assert!(cache.enqueue(job, job).is_ok());
+        }
+        assert_eq!(cache.upload_within(&mut frame, |_| Ok::<_, ()>(())), Ok(16));
+        assert_eq!((frame.spent(), cache.len()), (97, 1));
+
+        let mut frame = UploadBudget::new(100);
+        let applied = f3_within(&mut loading, context, &completions, &mut frame, &mut held, bytes);
+        assert_eq!((applied, frame.spent(), held), (vec![30, 42, 0], 72, None));
+        let mut frame = UploadBudget::new(100);
+        let applied = f3_within(&mut loading, context, &completions, &mut frame, &mut held, bytes);
+        assert_eq!((applied, frame.spent(), held), (vec![], 0, None));
+        assert!(loading.all_loaded());
+        Ok(())
+    }
+
+    /// ENG-048 (Q-1650): the frame's first upload is applied whole even when it alone exceeds the upload budget, in
+    /// play as in a loading context, and only once per frame across F3 and the caches: the next result waits, and
+    /// in a frame whose budget something else already drew from, an oversized result waits too.
+    #[test]
+    fn eng_048_the_first_result_is_applied_even_when_it_alone_exceeds_the_upload_budget()
+    -> Result<(), mpsc::SendError<u64>> {
+        let (sender, completions) = mpsc::channel();
+        let mut loading = Loading::with_developer_checks(true);
+        for id in [1, 2, 3, 4] {
+            loading.request(id, LoadClass::Normal, 1);
+            sender.send(id)?;
+        }
+        let mut held = None;
+        let mut applied = Vec::new();
+        // Every result uploads 1,000 bytes; a budget of 0 is used up before the first, which goes all the same.
+        for (context, budget) in [
+            (LoadingContext::Play, 64),
+            (LoadingContext::Startup, 0),
+            (LoadingContext::Play, 64),
+        ] {
+            let mut frame = UploadBudget::new(budget);
+            let frame_applied = f3_within(&mut loading, context, &completions, &mut frame, &mut held, |_| {
+                1_000
+            });
+            assert_eq!(frame.spent(), 1_000, "{context:?}");
+            applied.extend(frame_applied.into_iter().map(|id| (context, id)));
+        }
+        assert_eq!(
+            applied,
+            [
+                (LoadingContext::Play, 1),
+                (LoadingContext::Startup, 2),
+                (LoadingContext::Play, 3)
+            ]
+        );
+        assert_eq!(held, Some(4));
+        // A frame whose first job was a cache's: the held result no longer goes over the budget.
+        let mut frame = UploadBudget::new(64);
+        frame.spend(1);
+        let frame_applied = f3_within(
+            &mut loading,
+            LoadingContext::Play,
+            &completions,
+            &mut frame,
+            &mut held,
+            |_| 1_000,
+        );
+        assert_eq!((frame_applied, frame.spent(), held), (vec![], 1, Some(4)));
         Ok(())
     }
 

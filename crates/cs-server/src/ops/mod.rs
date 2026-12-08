@@ -8,24 +8,32 @@
 //!   `[server] status_interval`, and answers `cs-server status` with the same report.
 //! - [`protocol`] is the status socket's line protocol: one JSON request line, one JSON
 //!   response line. [`client`] is the `cs-server` side of it.
-//! - The socket (Unix only) lives in a directory that must be owner-only (created so if
+//! - On Unix the socket lives in a directory that must be owner-only (created so if
 //!   missing, checked before the socket is touched), is itself `0600`, refuses peers of
 //!   another user and peers whose uid cannot be read, bounds each request's size and time, and
 //!   logs every command with its caller's uid and pid from `SO_PEERCRED`, never with a
 //!   password. The file is removed when the server stops or fails to start.
+//! - On Windows the same requests go through a local named pipe named after the socket path
+//!   ([`endpoint`], [`pipe`]); [`serve`] answers a connection on either.
 //! - Live admin commands run the same functions as `cs-server account|character` against the
 //!   running server's storage queue; see [`crate::admin`].
 //! - [`shutdown`] is the countdown of SRV-003. [`crate::server::Server`] runs it, then saves,
 //!   disconnects and drains storage.
 
 pub mod client;
+pub mod endpoint;
 pub(crate) mod live;
+#[cfg(windows)]
+mod pipe;
 pub mod protocol;
 mod registry;
+#[cfg(any(unix, windows))]
+mod serve;
 pub mod shutdown;
 #[cfg(unix)]
 mod socket;
 pub mod status;
+pub mod stop_file;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -43,7 +51,11 @@ use crate::config::ServerConfig;
 use crate::login::{BanEvent, SessionRegistry};
 use crate::net::HostedWorld;
 
+#[cfg(windows)]
+use self::pipe::{BoundPipe as BoundStatus, PipeServer as StatusServer};
 pub(crate) use self::registry::Connections;
+#[cfg(unix)]
+use self::socket::{BoundSocket as BoundStatus, SocketServer as StatusServer};
 pub use self::status::StatusReport;
 
 /// Errors raised while opening the status socket (SRV-031).
@@ -72,6 +84,11 @@ pub enum OpsError {
         path.display()
     )]
     PathTooLong { path: PathBuf, len: usize, limit: usize },
+    #[error(
+        "status pipe {name} (for status socket {}): another server, or another program, already holds it; stop that server or configure another [server] status_socket",
+        path.display()
+    )]
+    PipeInUse { path: PathBuf, name: String },
 }
 
 /// The running server's operations: status line task, status socket and shutdown state.
@@ -81,8 +98,8 @@ pub(crate) struct Ops {
     shutting_down: Arc<AtomicBool>,
     stop: watch::Sender<bool>,
     status_line: Option<JoinHandle<()>>,
-    #[cfg(unix)]
-    socket: Option<socket::SocketServer>,
+    #[cfg(any(unix, windows))]
+    socket: Option<StatusServer>,
 }
 
 impl std::fmt::Debug for Ops {
@@ -96,17 +113,18 @@ impl std::fmt::Debug for Ops {
 
 /// The status socket bound before the network starts, so a bad path fails start-up early.
 pub(crate) struct BoundOps {
-    #[cfg(unix)]
-    socket: Option<socket::BoundSocket>,
+    #[cfg(any(unix, windows))]
+    socket: Option<BoundStatus>,
 }
 
-/// Binds the configured status socket (SRV-031). On platforms without Unix domain sockets the
-/// socket is not opened and a warning says so.
+/// Binds the configured status socket (SRV-031): a Unix domain socket on Unix, a local named
+/// pipe named after the socket path on Windows. On other platforms it is not opened and a
+/// warning says so.
 pub(crate) fn bind(config: &ServerConfig) -> Result<BoundOps, OpsError> {
     let Some(path) = config.server.status_socket.as_deref() else {
         info!("status socket disabled ([server] status_socket is empty)");
         return Ok(BoundOps {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             socket: None,
         });
     };
@@ -116,11 +134,17 @@ pub(crate) fn bind(config: &ServerConfig) -> Result<BoundOps, OpsError> {
         info!(path = %path.display(), "status socket listening (SRV-031)");
         Ok(BoundOps { socket: Some(socket) })
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let pipe = pipe::bind(path)?;
+        info!(path = %path.display(), pipe = pipe.name(), "status pipe listening (SRV-031)");
+        Ok(BoundOps { socket: Some(pipe) })
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         warn!(
             path = %path.display(),
-            "the status socket is implemented for Unix domain sockets only; cs-server status and live admin commands are not available on this platform"
+            "the status socket is implemented for Unix and Windows only; cs-server status and live admin commands are not available on this platform"
         );
         Ok(BoundOps {})
     }
@@ -130,11 +154,8 @@ pub(crate) fn bind(config: &ServerConfig) -> Result<BoundOps, OpsError> {
 pub(crate) struct LoginHooks {
     pub(crate) sessions: Arc<SessionRegistry>,
     pub(crate) bans: broadcast::Sender<BanEvent>,
-    #[cfg(unix)]
     pub(crate) simulation: Arc<crate::zone::Simulation>,
-    #[cfg(unix)]
     pub(crate) maps: Arc<crate::zone::ZoneMaps>,
-    #[cfg(unix)]
     pub(crate) reload: Arc<crate::server::ProfileReload>,
 }
 
@@ -161,17 +182,17 @@ impl Ops {
             status::log_every(status.clone(), config.server.status_interval, stopped.clone())
                 .with_current_subscriber(),
         );
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let socket = bound.socket.map(|bound| {
-            let handler = Arc::new(socket::Handler {
+            let handler = Arc::new(serve::Handler {
                 status: status.clone(),
                 live: Arc::new(live::LiveAdmin::new(Arc::new(config.clone()), storage, login)),
                 command_timeout: config.server.status_command_timeout,
                 io_timeout: config.server.status_socket_timeout,
             });
-            socket::SocketServer::spawn(bound, handler, stopped)
+            StatusServer::spawn(bound, handler, stopped)
         });
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let _ = (bound, storage, login, stopped);
         Self {
             connections,
@@ -179,7 +200,7 @@ impl Ops {
             shutting_down,
             stop,
             status_line: Some(status_line),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             socket,
         }
     }
@@ -208,7 +229,7 @@ impl Ops {
         {
             warn!(%error, "status line task failed");
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if let Some(socket) = self.socket.take() {
             socket.stop().await;
         }

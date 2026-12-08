@@ -142,6 +142,11 @@ pub trait PartBehavior: std::fmt::Debug {
     }
 
     fn draw(&self, _state: PartState, _context: PartContext<'_>, _sink: &mut dyn PrimitiveSink) {}
+
+    /// Rebuilds the draw data a step leaves from the part's current state and the frame's camera, without advancing
+    /// time, drawing random numbers, emitting or growing (ENG-012, Q-1642). Kinds that build their draw data in
+    /// [`Self::draw`] have nothing to do.
+    fn refresh(&mut self, _state: PartState, _context: PartContext<'_>) {}
 }
 
 #[derive(Debug)]
@@ -275,6 +280,19 @@ impl Part {
             textures: &self.textures,
         };
         self.kind.step(&mut self.state, context, dt, random);
+    }
+
+    /// The draw pass's rebuild of an active part's draw data (ENG-012, Q-1642): no time passes and nothing starts.
+    pub(super) fn refresh(&mut self, common: &PartCommon, placement: Placement, frame: EffectFrame<'_>) {
+        if self.state.life.active() {
+            let context = PartContext {
+                common,
+                placement,
+                frame,
+                textures: &self.textures,
+            };
+            self.kind.refresh(self.state, context);
+        }
     }
 
     pub(super) fn draw(

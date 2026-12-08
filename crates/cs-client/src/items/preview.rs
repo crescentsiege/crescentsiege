@@ -38,6 +38,32 @@ pub const CLOAK_TEXTURE: &str = "@cloak-preview";
 
 pub const ITEM_TEXTURE: &str = "@item-preview";
 
+/// A character model an area control shows: its quad over the area `area` of the window whose root is `root`.
+#[derive(Debug, Clone)]
+pub(crate) struct AreaModel {
+    pub root: cs_ui::NodeId,
+    pub area: cs_ui::NodeId,
+    pub quad: cs_ui::draw::UiQuad,
+}
+
+/// Draws `root`'s control tree (skipping `skip`) with `model`'s quad at its area's place in the layout's drawing
+/// order (LAY-002, Q-1646): layout controls after the area draw over the model. Unlike run-time item and skill
+/// icons (UIS-065), the model is not lifted over the window's controls. Nothing is shown for a hidden area.
+pub(crate) fn draw_with_model(
+    controls: &mut cs_ui::controls::Controls,
+    tree: &cs_ui::tree::UiTree,
+    (root, skip): (cs_ui::NodeId, &[cs_ui::NodeId]),
+    model: Option<(cs_ui::NodeId, cs_ui::draw::UiQuad)>,
+    list: &mut cs_ui::draw::UiDrawList,
+) -> std::result::Result<(), cs_ui::text::TextError> {
+    let place =
+        controls.draw_control_tree_marked(tree, root, skip, model.as_ref().map(|(area, _)| *area), list)?;
+    if let (Some((_, quad)), Some(place)) = (model, place) {
+        list.quads.insert(place.min(list.quads.len()), quad);
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 pub struct PreviewRequest {
     pub rect: cs_formats::layout::Rect,
@@ -150,10 +176,7 @@ impl Renderer {
         else {
             return Ok(None);
         };
-        let size = PixelSize {
-            width: r.saturating_sub(l).max(0) as u32,
-            height: b.saturating_sub(t).max(0) as u32,
-        };
+        let size = target_size([l, t, r, b]);
         if size.is_empty() {
             return Ok(None);
         }
@@ -360,6 +383,15 @@ impl FrontRuntime {
     }
 }
 
+/// IWN-023: the model renders into a target of exactly its area's size, composited over that area only, so
+/// nothing of it reaches past the control's rectangle whatever the model's width.
+fn target_size([l, t, r, b]: cs_formats::layout::Rect) -> PixelSize {
+    PixelSize {
+        width: r.saturating_sub(l).max(0) as u32,
+        height: b.saturating_sub(t).max(0) as u32,
+    }
+}
+
 pub(crate) fn turn_preview(angle: f32, delta: f32) -> f32 {
     (angle + delta + 180.0).rem_euclid(360.0) - 180.0
 }
@@ -447,6 +479,38 @@ mod tests {
         assert!((projected_height(Vec3::Y) - pixels * camera.pitch.cos()).abs() < 1e-4);
         let half_width = fitted * size.width as f32 / size.height as f32 * 0.5;
         assert!((project(centre + camera.right() * half_width).x - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn t_iwn_023_a_wide_model_is_cut_at_its_area() {
+        let settings = preview_settings();
+        // A broad synthetic character: shoulders and shield reach 1.6 m either side, wider than its area.
+        let dimensions = LookDimensions {
+            height: 2.0,
+            radius: 1.6,
+            scale: [1.0; 3],
+        };
+        let rect = [195, 215, 402, 572];
+        let size = target_size(rect);
+        assert_eq!((size.width, size.height), (207, 357));
+        let camera = preview_camera(dimensions, settings, false);
+        // Only the height fits the view; the width does not widen it (F × the area's width ÷ height).
+        assert_eq!(camera.orthographic_height, Some(dimensions.height * settings.fit));
+        let view = View::preview(&camera, size, Duration::ZERO, Default::default());
+        let project = |point: Vec3| view.clip().project_point3(point);
+        let fitted = dimensions.height * settings.fit;
+        let centre = Vec3::Y * (fitted * 0.5);
+        let half_width = fitted * size.width as f32 / size.height as f32 * 0.5;
+        // The view volume's sides are the area's sides...
+        for side in [-1.0, 1.0] {
+            let x = project(centre + camera.right() * (side * half_width)).x;
+            assert!((x - side).abs() < 1e-5, "{x}");
+        }
+        // ...so the parts past them fall outside it and are clipped, not drawn over the neighbouring slots.
+        for side in [-1.0, 1.0] {
+            let x = project(centre + camera.right() * (side * dimensions.radius)).x;
+            assert!(x.abs() > 1.0, "{x}");
+        }
     }
 
     #[test]

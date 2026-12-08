@@ -48,7 +48,7 @@ use crate::scene::debug_draw::{DebugViews as PreviewDebug, LineDrawer, Lines};
 use crate::scene::draw::{Object, ObjectDraws, Preview, SceneShadows, View};
 use audio::{AudioFrame, WorldAudio, player_listener};
 pub use controls::{WorldControlEdits, WorldControlState, WorldControls};
-pub use effects::{EffectPreload, PreloadProgress, PreparedEffects, WorldEffects};
+pub use effects::{EffectPreload, EffectState, PreloadProgress, PreparedEffects, WorldEffects};
 use resources::{EnvironmentTextures, Preloads, ZoneResources, read};
 
 pub use resources::load_zones as zones_for_release;
@@ -120,6 +120,10 @@ pub struct WorldFrame<'a> {
     pub elapsed: Option<Duration>,
     /// Exact fixed step for REF-014 captures. Zero redraws the current effect state.
     pub effect_step: Option<f32>,
+    /// ENG-012 (Q-1642): the frame loop's draw pass (F9), whose steps have already advanced the effects this frame
+    /// (`settle_effects`). The effects only rebuild their draw data from the final camera: no time passes and
+    /// nothing emits, grows or starts.
+    pub draw_only: bool,
     pub omit: &'a [Omit],
     pub listener: Option<Listener>,
     /// Sounds and music for a world on its private mixer, such as a capture. A world on its host's
@@ -739,6 +743,11 @@ impl WorldScene {
         // `settle_effects`.
         settling: Option<&mut [Object]>,
     ) -> Result<Option<PreparedScene>> {
+        // ENG-012 (Q-1642): a draw that only prepares draw data (F9) runs the zone's stages at no elapsed time and
+        // leaves their per-frame work to the update (F6.4): it starts no object effects, draws no environment random
+        // numbers and updates no lights, areas or listener.
+        let draw_only = draws.as_ref().is_some_and(|draws| draws.draw_only);
+        let dt = if draw_only { Duration::ZERO } else { dt };
         let effect_step = fixed_step.unwrap_or(dt.as_secs_f32());
         let cpu = draws
             .as_ref()
@@ -796,13 +805,15 @@ impl WorldScene {
                 stages
                     .objects
                     .prepare(gpu, render, dt, CellRange::from_profile(profile), shapes)?;
-                effects.start_objects(stages.objects.drain_effect_starts())?;
-                effects.sync_object_positions(stages.objects.placements());
-                environment.advance_with_weather_sounds(now, env_camera, |event| {
-                    if let Some(audio) = audio {
-                        audio.queue_weather(event);
-                    }
-                })?;
+                if !draw_only {
+                    effects.start_objects(stages.objects.drain_effect_starts())?;
+                    effects.sync_object_positions(stages.objects.placements());
+                    environment.advance_with_weather_sounds(now, env_camera, |event| {
+                        if let Some(audio) = audio {
+                            audio.queue_weather(event);
+                        }
+                    })?;
+                }
                 stages.birds.prepare(gpu, render, dt, shapes)?;
                 if let Some(draws) = &draws {
                     let mut emblems = cs_world::zone::EmblemSlots::default();
@@ -816,7 +827,7 @@ impl WorldScene {
                     .prepare(gpu, render, dt, FlagSettings::from_profile(profile), |id| {
                         assets.runtime_texture(id).or_else(|| resources.flag_view(id))
                     })?;
-                if select.is_none() {
+                if select.is_none() && !draw_only {
                     stages.lights.update(render.eye);
                 }
                 Ok(())
@@ -824,7 +835,9 @@ impl WorldScene {
         self.elapsed = now;
         assets.visibility.set(environment.runtime.visibility());
         let resources = self.zone.resources.borrow_owner();
-        self.zone.areas.update(&resources.zone, render.eye, |_| {});
+        if !draw_only {
+            self.zone.areas.update(&resources.zone, render.eye, |_| {});
+        }
         let base = terrain.terrain();
         let collision = &self.zone.collision;
         let ground = TerrainGround {
@@ -841,7 +854,7 @@ impl WorldScene {
             detail: effects.settings.detail,
         };
 
-        if let Some(audio) = audio {
+        if let Some(audio) = audio.as_mut().filter(|_| !draw_only) {
             // AUD-020: the player character's feet. The selection scene listens at its camera.
             let listener = draws
                 .as_ref()
@@ -961,10 +974,14 @@ impl WorldScene {
             None
         } else {
             for object in &mut *draws.objects {
-                if let Preview::Character(character) = &mut object.preview
-                    && !character.is_live_entity()
-                {
-                    character.attach_world_effect(effects)?;
+                if let Preview::Character(character) = &mut object.preview {
+                    if !character.is_live_entity() {
+                        character.attach_world_effect(effects)?;
+                    }
+                    // ENG-012 (Q-1642): a draw that only prepares draw data leaves the cloak to the update.
+                    if draws.draw_only {
+                        character.hold_cloak();
+                    }
                 }
             }
             let mut view = View::preview(camera, size, draws.elapsed.unwrap_or(dt), PreviewDebug::default());
@@ -1044,9 +1061,11 @@ impl WorldScene {
         };
         // FXR-072 uses the final camera and current joint poses for this frame.
         let span = CpuStage::WorldPrepare.start(cpu);
-        let advance_effects = fixed_step != Some(0.0);
+        let advance_effects = fixed_step != Some(0.0) && !draws.draw_only;
         if advance_effects {
             effects.update(effect_step, effect_frame);
+        } else if draws.draw_only {
+            effects.refresh(effect_frame);
         }
         let settings = effects.settings;
         let primitives = effects.character_primitives();
@@ -1061,6 +1080,8 @@ impl WorldScene {
                 }
                 if advance_effects {
                     character.advance_effects(effect_step, effect_frame);
+                } else if draws.draw_only {
+                    character.refresh_effects(effect_frame);
                 }
                 character.draw_effects(effect_frame, settings, primitives);
             }
@@ -1535,7 +1556,8 @@ fn random_word(state: &mut u64) -> u64 {
     word ^ (word >> 31)
 }
 
-/// FXR-072: advances the zone's effects and the outfit effects of the settling characters by one step.
+/// FXR-072: advances the zone's effects and the attached effects of the settling characters by one step: effect
+/// plugs (an outfit's or a look's), plug effects and weapon glows. A character with none attaches nothing.
 fn update_effects(
     effects: &mut WorldEffects,
     step: f32,
@@ -1544,9 +1566,7 @@ fn update_effects(
 ) -> Result<()> {
     effects.update(step, frame);
     for object in settling {
-        if let Preview::Character(character) = &mut object.preview
-            && character.outfit_effects().is_some()
-        {
+        if let Preview::Character(character) = &mut object.preview {
             if !character.is_live_entity() {
                 character.attach_world_effect(effects)?;
                 character.sample_capture_effect_pose(object.pose, object.placement)?;
@@ -1976,6 +1996,131 @@ mod tests {
         (scene.unwrap(), camera)
     }
 
+    /// A draw of `scene` that only prepares draw data, as the world's F9 does (ENG-012), from `camera`.
+    fn draw_only(scene: &mut WorldScene, assets: &Assets, camera: &mut Camera) {
+        let frame = WorldFrame {
+            draw_only: true,
+            ..Default::default()
+        };
+        drop(
+            scene
+                .prepare_with(ENTRY_SIZE, assets, camera, Duration::ZERO, frame)
+                .unwrap(),
+        );
+    }
+
+    /// ENG-012 (Q-1642): the environment draws its random numbers in the zone's update (F6.4) only. The draw (F9)
+    /// draws none, even from a camera the update did not see, where the weather's particles would respawn.
+    #[test]
+    fn eng_012_the_draw_draws_no_environment_random_numbers() {
+        let (_folder, mut assets, options) = fixture_assets(|root| {
+            cs_testdata::generate(root).unwrap();
+        });
+        let (mut scene, mut camera) = enter_zone_one(&mut assets, options);
+        scene.choose_fly_through_weather().unwrap();
+        let step = Duration::from_millis(50);
+        let mut updated = 0;
+        for frame in 0..4 {
+            let before = scene.environment.random_draws();
+            scene.settle_zone(ENTRY_SIZE, &assets, &mut camera, step).unwrap();
+            updated += scene.environment.random_draws() - before;
+            let mut elsewhere = camera.clone();
+            elsewhere.position.y += 500.0;
+            elsewhere.target.y += 500.0;
+            let before = scene.environment.random_draws();
+            draw_only(&mut scene, &assets, &mut elsewhere);
+            assert_eq!(
+                scene.environment.random_draws(),
+                before,
+                "frame {frame}: the draw drew environment random numbers"
+            );
+        }
+        assert!(updated > 0, "the update drew no environment random numbers");
+    }
+
+    /// What `read` gives of zone row 1's state after its update (F6.4) with the camera at `updated`, and after a
+    /// draw that only prepares draw data (F9) from a camera at `drawn`, handed `elapsed` (ENG-012).
+    fn update_then_draw<T>(
+        updated: Vec3,
+        drawn: Vec3,
+        elapsed: Duration,
+        read: impl Fn(&WorldScene) -> T,
+    ) -> (T, T) {
+        let (_folder, mut assets, options) = fixture_assets(|root| {
+            cs_testdata::generate(root).unwrap();
+        });
+        let (mut scene, camera) = enter_zone_one(&mut assets, options);
+        let at = |eye| Camera {
+            mode: crate::scene::camera::CameraMode::FreeFly,
+            position: eye,
+            ..camera.clone()
+        };
+        let step = Duration::from_millis(50);
+        scene
+            .settle_zone(ENTRY_SIZE, &assets, &mut at(updated), step)
+            .unwrap();
+        let before = read(&scene);
+        let frame = WorldFrame {
+            draw_only: true,
+            ..Default::default()
+        };
+        drop(
+            scene
+                .prepare_with(ENTRY_SIZE, &assets, &mut at(drawn), elapsed, frame)
+                .unwrap(),
+        );
+        (before, read(&scene))
+    }
+
+    // Away from the synthetic zone's lights and areas; and inside area 1 and light 1's range.
+    const OUTSIDE: Vec3 = Vec3::new(28.0, 5.0, 4.0);
+    const INSIDE: Vec3 = Vec3::new(5.9, 3.0, 5.9);
+
+    /// ENG-012 (Q-1642), WRN-060: the zone's light slots follow the update's camera (F6.4); the draw (F9) leaves them,
+    /// even from a camera in the lights' range.
+    #[test]
+    fn eng_012_the_draw_updates_no_light_slots() {
+        let slots = |scene: &WorldScene| {
+            scene
+                .zone
+                .resources
+                .borrow_dependent()
+                .lights
+                .slots()
+                .indices()
+                .to_vec()
+        };
+        // Farther than the default 100 m light range from both of the zone's lights.
+        let away = Vec3::new(300.0, 5.0, 300.0);
+        let (updated, drawn) = update_then_draw(away, INSIDE, Duration::ZERO, slots);
+        assert!(
+            updated.iter().all(Option::is_none),
+            "no light is in range of the update's camera"
+        );
+        assert_eq!(drawn, updated, "the draw chose the light slots");
+    }
+
+    /// ENG-012 (Q-1642): area membership follows the update's camera (F6.4); the draw (F9) leaves it, even from a
+    /// camera inside an area.
+    #[test]
+    fn eng_012_the_draw_updates_no_areas() {
+        let areas = |scene: &WorldScene| format!("{:?}", scene.zone.areas);
+        let (updated, drawn) = update_then_draw(OUTSIDE, INSIDE, Duration::ZERO, areas);
+        assert_eq!(drawn, updated, "the draw updated the areas");
+    }
+
+    /// ENG-012 (Q-1642): the birds fly in the update (F6.4); a draw (F9) advances them by no time, even when handed
+    /// an elapsed time.
+    #[test]
+    fn eng_012_the_draw_advances_no_birds() {
+        let birds = |scene: &WorldScene| {
+            bird_positions(&scene.zone.resources.borrow_dependent().birds).collect::<Vec<_>>()
+        };
+        let (updated, drawn) = update_then_draw(OUTSIDE, OUTSIDE, Duration::from_millis(500), birds);
+        assert!(!updated.is_empty(), "the zone has birds");
+        assert_eq!(drawn, updated, "the draw moved the birds");
+    }
+
     /// A mesh cache with the release's colour pipeline that reads through `loader`.
     fn mesh_cache(
         assets: &Assets,
@@ -2294,6 +2439,159 @@ mod tests {
             assert_ne!(mesh.state(), MeshLoadState::Loading, "{}", mesh.id());
         }
         drop(textures);
+    }
+
+    /// ENG-048: a frame in a loading context uploads within `engine.upload_loading_mib` instead of REN-003's
+    /// budget, so it may write more than REN-003's budget and never more than its own; and its first job is written
+    /// even when it alone exceeds that budget. A frame in play keeps REN-003's budget. The front end's UI cache and
+    /// the world's caches uploading in one frame draw from that one budget together (Q-1650).
+    #[test]
+    fn eng_048_a_loading_frame_uploads_within_its_own_budget_and_always_its_first_job() {
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        use cs_pack_core::{AssetKind, Role};
+        use cs_render::{TextureCache, resources::UploadBudget, settings::Quality};
+
+        use crate::assets::read_kind;
+
+        // REN-003's budget for the test; textures split their uploads into jobs of at most this.
+        const BUDGET: usize = 4096;
+        const LOADING: usize = 3 * BUDGET;
+
+        let (_folder, mut assets, _options) = fixture_assets(|path| {
+            cs_testdata::generate(path).unwrap();
+        });
+        let texture_ids: Vec<_> = assets
+            .resolver
+            .assets_for(Role::Client)
+            .filter(|asset| asset.entry().kind == AssetKind::Texture)
+            .map(|asset| asset.entry().id.clone())
+            .collect();
+        let mut config = assets.textures.config();
+        config.upload_budget = BUDGET;
+        let source = Arc::clone(&assets.resolver);
+        assets.textures = TextureCache::new(assets.gpu.clone(), config, move |id: &cs_pack_core::AssetId| {
+            read_kind(&source, id, AssetKind::Texture).map_err(|error| error.to_string())
+        })
+        .unwrap();
+        assets.upload_budget = BUDGET;
+        let textures: Vec<_> = texture_ids
+            .iter()
+            .map(|id| assets.textures.load_asset(id.clone()))
+            .collect();
+        assets.textures.finish_pending(Duration::from_secs(30)).unwrap();
+        // Prepares every texture again, which queues more than a loading frame's budget of uploads.
+        let groups = assets.texture_groups;
+        assert!(assets.set_texture_quality(Quality::Low, groups) > 0);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let wait_for_uploads = |assets: &mut Assets, bytes: usize| {
+            while assets.textures.upload_pending_bytes() <= bytes {
+                assert!(
+                    Instant::now() < deadline,
+                    "the reload never queued {bytes} bytes of uploads"
+                );
+                assets.textures.wait_for_worker(Duration::from_millis(50)).ok();
+            }
+        };
+
+        wait_for_uploads(&mut assets, LOADING);
+        assets.begin_upload_frame();
+        let play = assets.upload_textures().unwrap() + assets.upload_textures().unwrap();
+        assert!(
+            play > 0 && play <= BUDGET,
+            "a frame in play uploaded {play} bytes"
+        );
+
+        wait_for_uploads(&mut assets, LOADING);
+        assets.begin_upload_frame_with(UploadBudget::new(LOADING));
+        let loading = assets.upload_textures().unwrap() + assets.upload_textures().unwrap();
+        assert!(
+            loading > BUDGET && loading <= LOADING,
+            "a loading frame uploaded {loading} bytes, REN-003's budget {BUDGET}, its own {LOADING}"
+        );
+
+        // The front end's UI cache and the world's caches in one frame share one budget (Q-1650): the UI cache
+        // draws first, at F3, and its first job takes the frame over a budget of 1 byte; the world's caches then get
+        // what it left, nothing, and their jobs wait, as the frame's first job has gone.
+        let source = Arc::clone(&assets.resolver);
+        let mut ui = TextureCache::new(
+            assets.gpu.clone(),
+            assets.textures.config(),
+            move |id: &cs_pack_core::AssetId| {
+                read_kind(&source, id, AssetKind::Texture).map_err(|error| error.to_string())
+            },
+        )
+        .unwrap();
+        let ui_texture = ui.load_asset(texture_ids[0].clone());
+        while ui.upload_pending_bytes() == 0 {
+            assert!(Instant::now() < deadline, "the UI texture queued no uploads");
+            ui.wait_for_worker(Duration::from_millis(50)).ok();
+        }
+        wait_for_uploads(&mut assets, BUDGET);
+        let mut frame = UploadBudget::new(1);
+        let ui_bytes = ui.upload_frame_within(&mut frame).unwrap();
+        assets.begin_upload_frame_with(frame);
+        let world = assets.upload_textures().unwrap() + assets.upload_pending().unwrap();
+        let frame = assets.frame_upload().unwrap();
+        assert!(
+            ui_bytes > 1 && world == 0 && frame.spent() >= ui_bytes,
+            "one frame: the UI cache {ui_bytes} bytes, the world's caches {world}, {} taken",
+            frame.spent()
+        );
+        drop((ui_texture, ui));
+
+        // A loading budget below one job: the frame's first job goes alone, and later calls of the frame wait.
+        wait_for_uploads(&mut assets, BUDGET);
+        assets.begin_upload_frame_with(UploadBudget::new(1));
+        let first = assets.upload_textures().unwrap();
+        assert!(first > 1 && first <= BUDGET, "the first job wrote {first} bytes");
+        assert_eq!(assets.upload_textures().unwrap(), 0);
+
+        while assets.textures.has_pending_work() {
+            assert!(Instant::now() < deadline, "the uploads never finished");
+            assets.begin_upload_frame_with(UploadBudget::new(LOADING));
+            if assets.upload_textures().unwrap() == 0 {
+                assets.textures.wait_for_worker(Duration::from_millis(10)).ok();
+            }
+        }
+        drop(textures);
+
+        // Meshes upload in aligned parts: with REN-003's budget below a decoded mesh, a loading frame writes past it.
+        const MESH_BUDGET: usize = 64;
+        let mut config = assets.meshes.config();
+        config.upload_budget = MESH_BUDGET;
+        let source = Arc::clone(&assets.resolver);
+        assets.meshes = cs_render::MeshCache::with_colour_pipeline(
+            assets.gpu.clone(),
+            config,
+            assets.profile.render.color_pipeline,
+            move |id| read_kind(&source, id, AssetKind::Mesh).map_err(|error| error.to_string()),
+        )
+        .unwrap();
+        assets.upload_budget = MESH_BUDGET;
+        let mesh = assets
+            .resolver
+            .assets_for(Role::Client)
+            .filter(|asset| asset.entry().kind == AssetKind::Mesh)
+            .max_by_key(|asset| asset.entry().size)
+            .map(|asset| asset.entry().id.clone())
+            .unwrap();
+        let mesh = assets.request_mesh(mesh).unwrap();
+        while !assets
+            .meshes
+            .wait_for_worker(Duration::from_millis(50))
+            .unwrap_or(false)
+        {
+            assert!(Instant::now() < deadline, "the mesh was not decoded");
+        }
+        assets.begin_upload_frame_with(UploadBudget::new(LOADING));
+        let written = assets.upload_pending().unwrap();
+        assert!(
+            written > MESH_BUDGET && written <= LOADING,
+            "a loading frame wrote {written} mesh bytes, REN-003's budget {MESH_BUDGET}, its own {LOADING}"
+        );
+        drop(mesh);
     }
 
     /// ENG-041 with FXR-100 (each asset once): the scene keeps the effect library it read on first use. Starting the

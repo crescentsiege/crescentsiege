@@ -8,13 +8,23 @@
 pub mod file;
 pub mod overlay;
 
+pub use cs_engine::assets::manager::{AssetStats, Budget, Charge};
+pub use cs_engine::tasks::TaskStats;
 use cs_engine::{
     clock::FrameTime,
     stats::{FrameFigures, FrameStats, LoopMeasure, Rolling, SHORT_WINDOW, WorldStepTimes},
 };
+pub use cs_platform::log::LogCounts;
 use cs_render::timing::{GPU_PASSES, GpuPassTimes};
 
 use crate::net::NetStats;
+
+/// The kinds the client loads through the asset manager so far (ENG-050): UI sounds. The other kinds still load
+/// through their own caches, so their entries and charges have no source yet and show `n/a`.
+pub const MANAGED_KINDS: [cs_pack_core::AssetKind; 1] = [cs_pack_core::AssetKind::Sound];
+
+/// The budgets the managed kinds count against (ENG-060).
+pub const MANAGED_BUDGETS: [Budget; 1] = [Budget::Sound];
 
 /// The render group's per-frame counts (ENG-121; cs-render's `FrameStats`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -96,13 +106,23 @@ pub struct EntityFigures {
     pub refused: u64,
 }
 
+/// The effects group (ENG-121, FXR-122).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EffectFigures {
+    /// Live effect instances in the world scene.
+    pub live: usize,
+    /// Requests refused at the instance limit since the scene began.
+    pub refused: u64,
+}
+
 /// ENG-121's snapshot, published at F10 (ENG-120). `None` is a figure the client has no source for yet, or one
 /// not measured this session (no scene drawn, no transport).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StatsSnapshot {
     pub frame: FrameFigures,
     pub render: Option<RenderFigures>,
-    /// Texture bytes written to the GPU this frame (TEX-014).
+    /// Bytes uploaded to the GPU this frame, textures and meshes: what the frame's one upload budget gave out to F3,
+    /// the UI texture cache and the world's caches together (ENG-048, ENG-121, REN-003).
     pub upload_frame: Option<u64>,
     /// GPU milliseconds per pass, the mean over the 1 s window, in `cs_render::timing::GPU_PASS_NAMES` order
     /// (REN-051). `None` where the device has no timestamp queries; a pass not timed in the window is `None`.
@@ -112,6 +132,17 @@ pub struct StatsSnapshot {
     pub entities: Option<EntityFigures>,
     /// Playing voices and voices stolen since start (AUD-013).
     pub voices: Option<(usize, u64)>,
+    /// Sounds dropped since start because their clips were not ready within `engine.sound_late_max` (ENG-068).
+    pub late_sounds: Option<u64>,
+    /// The worker pool's figures (ENG-042 to ENG-047), as last read without waiting for its lock.
+    pub tasks: Option<TaskStats>,
+    /// The asset manager's entries per kind and state, failures by reason with the last 32 failed IDs, and charges
+    /// per budget (ENG-121's assets and memory groups); only [`MANAGED_KINDS`] and [`MANAGED_BUDGETS`] have a source.
+    pub assets: Option<AssetStats>,
+    /// The world scene's effects, sampled with the gauges ([`ClientStats::gauges_due`]); absent outside the world.
+    pub effects: Option<EffectFigures>,
+    /// Warnings and errors logged and log lines dropped since start (ENG-041).
+    pub log: Option<LogCounts>,
 }
 
 /// The counters and timers behind the snapshot (ENG-120). Each update is a few additions, so they run in every
@@ -132,6 +163,9 @@ pub struct ClientStats {
     sent: u64,
     messages_in: Rolling,
     messages_out: Rolling,
+    tasks: Option<TaskStats>,
+    assets: Option<AssetStats>,
+    effects: Option<EffectFigures>,
     snapshot: StatsSnapshot,
 }
 
@@ -150,6 +184,9 @@ impl Default for ClientStats {
             sent: 0,
             messages_in: Rolling::new(SHORT_WINDOW),
             messages_out: Rolling::new(SHORT_WINDOW),
+            tasks: None,
+            assets: None,
+            effects: None,
             snapshot: StatsSnapshot::default(),
         }
     }
@@ -161,6 +198,8 @@ pub struct Sources {
     pub network: NetworkFigures,
     pub entities: Option<EntityFigures>,
     pub voices: Option<(usize, u64)>,
+    pub late_sounds: Option<u64>,
+    pub log: Option<LogCounts>,
 }
 
 impl ClientStats {
@@ -190,7 +229,7 @@ impl ClientStats {
         self.render = Some(render);
     }
 
-    /// Texture bytes the cache wrote to the GPU this frame.
+    /// Bytes the frame's upload budget gave out this frame, recorded at F10 (ENG-121).
     pub fn record_upload(&mut self, bytes: u64) {
         self.upload_frame = Some(bytes);
     }
@@ -211,6 +250,21 @@ impl ClientStats {
     pub fn gauges_due(&self) -> bool {
         self.gauges_at
             .is_none_or(|at| self.now - at >= GAUGE_INTERVAL || self.now < at)
+    }
+
+    /// The worker pool's figures, read without waiting; they stay as they were on a frame they could not be read.
+    pub fn record_tasks(&mut self, tasks: TaskStats) {
+        self.tasks = Some(tasks);
+    }
+
+    /// The asset manager's figures, read at F10.
+    pub fn record_assets(&mut self, assets: AssetStats) {
+        self.assets = Some(assets);
+    }
+
+    /// The world scene's effects, sampled when the gauges are due; `None` once there is no world scene.
+    pub fn record_effects(&mut self, effects: Option<EffectFigures>) {
+        self.effects = effects;
     }
 
     pub fn record_gauges(&mut self, gauges: Gauges) {
@@ -250,6 +304,11 @@ impl ClientStats {
             },
             entities: sources.entities,
             voices: sources.voices,
+            late_sounds: sources.late_sounds,
+            tasks: self.tasks,
+            assets: self.assets.clone(),
+            effects: self.effects,
+            log: sources.log,
         };
     }
 
@@ -261,6 +320,65 @@ impl ClientStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The figures of an asset manager whose sound budget is 8 bytes: a referenced 10-byte sound alone exceeds it,
+    /// so its over-budget flag is set, and an unreferenced 1-byte sound was evicted (ENG-064, ENG-065).
+    pub(super) fn over_budget_assets() -> AssetStats {
+        use std::sync::Arc;
+
+        use cs_engine::{
+            assets::manager::{
+                AssetConfig, AssetManager, AssetSource, AssetState, Failure, Prepared, Reader, Reason,
+                Request, Resolved,
+            },
+            tasks::{CompletionSource, PoolConfig, TaskClass, TaskPool},
+        };
+        use cs_pack_core::{AssetId, AssetKind};
+
+        /// Two synthetic sounds of 10 bytes and 1 byte.
+        struct Sounds;
+        impl AssetSource for Sounds {
+            fn resolve(&self, id: &AssetId) -> Result<Resolved, Failure> {
+                let size = match id.as_str() {
+                    "sound/large.flac" => 10,
+                    "sound/small.flac" => 1,
+                    _ => return Err(Failure::new(Reason::Missing, id.as_str())),
+                };
+                Ok(Resolved {
+                    kind: Some(AssetKind::Sound),
+                    size: Some(size),
+                })
+            }
+            fn read_asset(&self, id: &AssetId, _: u64) -> Result<Vec<u8>, Failure> {
+                let size = self.resolve(id)?.size.unwrap_or_default();
+                Ok(vec![0; usize::try_from(size).unwrap()])
+            }
+        }
+
+        let pool = TaskPool::start(&PoolConfig::new(1, 1_024, 64).unwrap()).unwrap();
+        let config = AssetConfig::default()
+            .with_keep(std::time::Duration::from_secs(600))
+            .with_budget(Budget::Sound, 8);
+        let assets = AssetManager::with_config(pool.sender(), config);
+        assets.set_source(Arc::new(Sounds));
+        let bytes = Reader::new(64, |_, bytes: Vec<u8>| {
+            let charge = bytes.len() as u64;
+            Ok(Prepared { value: bytes, charge })
+        });
+        let request = |asset: &str| Request::new(asset.parse().unwrap(), AssetKind::Sound, TaskClass::High);
+        drop(assets.request(request("sound/small.flac"), &bytes));
+        let large = assets.request(request("sound/large.flac"), &bytes);
+        let start = std::time::Instant::now();
+        while large.state() != AssetState::Ready || assets.stats().evictions() == 0 {
+            assert!(start.elapsed().as_secs() < 30, "the sounds never loaded");
+            std::thread::yield_now();
+            while let Some(completion) = pool.try_next() {
+                assert!(assets.accept(completion).is_none());
+            }
+            assets.apply(std::time::Duration::ZERO, std::time::Duration::from_secs(1));
+        }
+        assets.stats()
+    }
 
     fn time(number: u64, now: f64) -> FrameTime {
         FrameTime {
@@ -319,6 +437,7 @@ mod tests {
                 refused: 0,
             }),
             voices: Some((3, 1)),
+            ..Sources::default()
         };
         stats.publish(time(1, 1.125), sources);
         assert!(!stats.gauges_due());

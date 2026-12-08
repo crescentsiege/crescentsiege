@@ -6,6 +6,8 @@ window = 'minimap'
 zones = [2]
 toggle = 'war_toggle'
 full_view = 'war_picture'
+# Hidden at zone entry so the script's war_toggle click shows it (WKC-021, Q-1347).
+start_shown = false
 group = 'war_areas'
 area = 'marker_{n}'
 pictures = [

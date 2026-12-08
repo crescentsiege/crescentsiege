@@ -1328,10 +1328,17 @@ fn eng_056_a_wrong_kind_effect_plug_fails_on_the_pool_as_on_the_frame_thread() {
             .with_streamed_loads(|assets| effects.add_characters(assets, std::slice::from_ref(&preview)))
             .unwrap();
         let character = character(&mut preview);
-        character.attach_world_effect(effects).unwrap();
+        // The pool can finish the failing read before `add_characters` last polls it, and the first attachment then
+        // reports the failure; otherwise that attachment waits for the read and the one after the loads reports it.
+        let mut failed = vec![character.attach_world_effect(effects).is_err()];
         effects.wait_for_loads(&mut assets);
         assert_eq!(effects.load_errors(), [(wrong.to_owned(), synchronous)]);
-        assert!(character.attach_world_effect(effects).is_err(), "{wrong}");
+        failed.push(character.attach_world_effect(effects).is_err());
+        assert_eq!(
+            failed.iter().filter(|failed| **failed).count(),
+            1,
+            "{wrong}: {failed:?}"
+        );
         assert!(character.effect_plug_clocks().is_empty(), "{wrong}");
         // Reported once: the next frame's settle step does not try again.
         character.attach_world_effect(effects).unwrap();

@@ -713,3 +713,64 @@ fn f11_t_wrn_11_visible_placement_keeps_effect_when_its_mesh_lod_is_suppressed()
     let image = output.read_back().unwrap();
     assert_eq!(image.rgba[(48 * 96 + 48) * 4..][..4], [255; 4]);
 }
+
+/// ENG-121, FXR-122: the effects figures count the live point and gameplay requests, and the requests refused at
+/// the instance limit (`effects.max_instances`) by either.
+#[test]
+fn eng_121_effect_counts_include_gameplay_requests_and_their_refusals() {
+    use cs_world::effects::{hit::EffectEntity, motion::Motion, request::Destination};
+
+    struct NoEntities;
+
+    impl EffectWorld for NoEntities {
+        fn entity(&self, _id: u32) -> Option<EffectEntity> {
+            None
+        }
+    }
+
+    let source = MemorySource::new()
+        .with(
+            "profile/profile.toml",
+            "name = 'fx-count-test'\nversion = '1.0.0'\nprofile_api = '1.0'\n[parts]\nvalues = ['effects']",
+        )
+        .with("profile/effects.toml", "max_instances = 16");
+    let profile = Profile::load(
+        &source,
+        &engine::profile_schema().unwrap(),
+        &engine::engine_tables().unwrap(),
+    )
+    .unwrap();
+    let mut effects = effects();
+    effects.gameplay = EffectRuntime::from_profile(42, &profile).unwrap();
+    assert_eq!(effects.counts(), (0, 0));
+
+    effects.place_point_effect(FX, Vec3::ZERO).unwrap();
+    assert_eq!(effects.counts(), (1, 0));
+    let bundle = Arc::clone(&effects.bundles[FX]);
+    let request = EffectRequest {
+        effect_id: 1,
+        source: None,
+        destination: Destination::Point(Vec3::ZERO),
+        motion: Motion::Fixed,
+        tag: None,
+    };
+    let camera = simulation_camera();
+    let start = |effects: &mut WorldEffects| {
+        effects.gameplay.start_bundle(
+            Arc::clone(&bundle),
+            request.clone(),
+            &NoEntities,
+            &camera,
+            MotionSettings::default(),
+        )
+    };
+    for _ in 0..16 {
+        start(&mut effects).unwrap();
+    }
+    assert_eq!(effects.counts(), (17, 0));
+    assert!(start(&mut effects).is_err(), "over the limit of 16");
+    assert_eq!(effects.counts(), (17, 1));
+    // An instance stopped at once no longer counts as live; the refusal still counts.
+    effects.gameplay.request_mut(1).unwrap().stop(true);
+    assert_eq!(effects.counts(), (16, 1));
+}

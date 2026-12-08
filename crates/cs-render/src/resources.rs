@@ -123,26 +123,74 @@ impl<T> UploadQueue<T> {
     /// non-empty queue consumes at least one job: a queue of `n` jobs drains in at most `n`
     /// frames and the budget can never stall it (TEX-014).
     pub fn upload_frame<E>(&mut self, upload: impl FnMut(T) -> Result<(), E>) -> Result<usize, E> {
-        self.upload_within(self.budget, upload)
+        self.upload_within(&mut UploadBudget::new(self.budget), upload)
     }
 
-    /// As [`Self::upload_frame`], spending at most `limit` bytes (and never more than the budget): the part of a
-    /// frame's budget that other queues have left (REN-003). Returns the bytes spent. A job larger than `limit`
-    /// waits for a frame with more left, so a `limit` of 0 uploads nothing.
+    /// As [`Self::upload_frame`], drawing from `frame`, the frame's one upload budget that every cache and F3's loop
+    /// share (REN-003, ENG-048). The budget is checked before each job: a job that does not fit what the frame has
+    /// left waits for the next frame, unless it is the frame's first, which is written whole (Q-1650). The queue's
+    /// own budget only caps the size of one job, so a loading context's larger budget may write more. Returns the
+    /// bytes of the jobs taken.
     pub fn upload_within<E>(
         &mut self,
-        limit: usize,
+        frame: &mut UploadBudget,
         mut upload: impl FnMut(T) -> Result<(), E>,
     ) -> Result<usize, E> {
-        let limit = limit.min(self.budget);
-        let mut remaining = limit;
-        while self.pending.front().is_some_and(|(bytes, _)| *bytes <= remaining) {
+        let mut spent = 0_usize;
+        while let Some(&(bytes, _)) = self.pending.front() {
+            if !frame.admits(bytes) {
+                break;
+            }
             if let Some((bytes, job)) = self.pending.pop_front() {
-                remaining -= bytes;
+                frame.spend(bytes);
+                spent += bytes;
                 upload(job)?;
             }
         }
-        Ok(limit - remaining)
+        Ok(spent)
+    }
+}
+
+/// One frame's GPU upload budget (REN-003, ENG-048): REN-003's per-frame budget in play, `engine.upload_loading_mib`
+/// in a loading context. The host makes one at the start of each frame and every upload of that frame draws from it
+/// (F3's apply loop, the UI texture cache, the world's texture and mesh caches), so together they stay within one
+/// budget (Q-1650). Each upload job is checked before it is written and is written whole or waits; the frame's first
+/// job, taken while nothing has been spent, goes even when it alone exceeds the budget, so uploads always progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UploadBudget {
+    budget: usize,
+    spent: usize,
+}
+
+impl UploadBudget {
+    /// A frame's budget of `budget` bytes, nothing spent yet.
+    pub const fn new(budget: usize) -> Self {
+        Self { budget, spent: 0 }
+    }
+
+    /// The frame's budget in bytes.
+    pub fn budget(&self) -> usize {
+        self.budget
+    }
+
+    /// Bytes the frame's jobs have taken so far; above the budget only by the frame's first job.
+    pub fn spent(&self) -> usize {
+        self.spent
+    }
+
+    /// Bytes the frame may still take.
+    pub fn left(&self) -> usize {
+        self.budget.saturating_sub(self.spent)
+    }
+
+    /// Whether a job of `bytes` may go now: it fits what is left, or it is the frame's first job.
+    pub fn admits(&self, bytes: usize) -> bool {
+        self.spent == 0 || bytes <= self.left()
+    }
+
+    /// Counts a job of `bytes` that was admitted ([`Self::admits`]).
+    pub fn spend(&mut self, bytes: usize) {
+        self.spent = self.spent.saturating_add(bytes);
     }
 }
 
@@ -230,6 +278,86 @@ mod tests {
             assert_eq!(bytes, actual.iter().sum::<usize>());
             assert!(bytes <= 32);
         }
+    }
+
+    /// Uploads one queue's jobs within `frame` and returns them.
+    fn draw(queue: &mut UploadQueue<usize>, frame: &mut UploadBudget) -> Vec<usize> {
+        let mut jobs = Vec::new();
+        let spent = frame.spent();
+        let bytes = queue
+            .upload_within(frame, |job| {
+                jobs.push(job);
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert_eq!(bytes, jobs.iter().sum::<usize>());
+        assert_eq!(frame.spent(), spent + bytes);
+        jobs
+    }
+
+    /// ENG-048: a loading context's frame budget may exceed the queue's budget, which caps only a job's size; a job
+    /// that does not fit what is left waits, unless it is the frame's first upload, which always goes.
+    #[test]
+    fn eng_048_a_frame_limit_above_the_queue_budget_and_the_first_job_rule() {
+        let mut queue = UploadQueue::new(32);
+        for bytes in [32, 32, 32, 20] {
+            queue.enqueue(bytes, bytes).unwrap();
+        }
+        // A loading frame of 80 bytes writes two whole 32-byte jobs, more than the queue's 32, and leaves the third.
+        let mut frame = UploadBudget::new(80);
+        assert_eq!(draw(&mut queue, &mut frame), [32, 32]);
+        assert_eq!(draw(&mut queue, &mut frame), Vec::<usize>::new());
+        // Below one job, the frame's first goes alone, whole; a later upload of the frame waits.
+        let mut frame = UploadBudget::new(8);
+        assert_eq!(draw(&mut queue, &mut frame), [32]);
+        assert_eq!(draw(&mut queue, &mut frame), Vec::<usize>::new());
+        assert_eq!(draw(&mut queue, &mut UploadBudget::new(0)), [20]);
+        assert!(queue.is_empty());
+    }
+
+    /// ENG-048, REN-003 (Q-1650): two caches uploading in one frame draw from the frame's one budget, so together
+    /// they stay within it; the second cache gets what the first left, checked before each of its jobs, and a job
+    /// that does not fit waits whole for the next frame, which has the budget afresh.
+    #[test]
+    fn eng_048_two_caches_in_one_frame_share_one_upload_budget() {
+        let mut ui = UploadQueue::new(32);
+        let mut world = UploadQueue::new(32);
+        for bytes in [24, 20] {
+            ui.enqueue(bytes, bytes).unwrap();
+        }
+        for bytes in [8, 16, 4] {
+            world.enqueue(bytes, bytes).unwrap();
+        }
+        let mut frame = UploadBudget::new(56);
+        assert_eq!(draw(&mut ui, &mut frame), [24, 20]);
+        // 12 bytes are left: the 8-byte job fits, the 16-byte one waits and the 4-byte one behind it with it.
+        assert_eq!(draw(&mut world, &mut frame), [8]);
+        assert_eq!((frame.spent(), frame.left()), (52, 4));
+        let mut frame = UploadBudget::new(56);
+        assert_eq!(draw(&mut world, &mut frame), [16, 4]);
+        assert!(ui.is_empty() && world.is_empty());
+    }
+
+    /// ENG-048 (Q-1650): the frame's first job is written whole even when it alone exceeds the budget, once per
+    /// frame across every cache: after it, the other caches' jobs of the frame wait, however small.
+    #[test]
+    fn eng_048_the_frames_first_job_goes_whole_once_across_the_caches() {
+        let mut ui = UploadQueue::new(64);
+        let mut world = UploadQueue::new(64);
+        ui.enqueue(64, 64).unwrap();
+        ui.enqueue(1, 1).unwrap();
+        world.enqueue(1, 1).unwrap();
+        let mut frame = UploadBudget::new(16);
+        assert!(frame.admits(64));
+        assert_eq!(draw(&mut ui, &mut frame), [64]);
+        assert_eq!((frame.spent(), frame.left()), (64, 0));
+        assert!(!frame.admits(1));
+        assert_eq!(draw(&mut world, &mut frame), Vec::<usize>::new());
+        assert_eq!(draw(&mut ui, &mut frame), Vec::<usize>::new());
+        // The next frame's first job is the world's; the UI's job fits what is left.
+        let mut frame = UploadBudget::new(16);
+        assert_eq!(draw(&mut world, &mut frame), [1]);
+        assert_eq!(draw(&mut ui, &mut frame), [1]);
     }
 
     #[test]

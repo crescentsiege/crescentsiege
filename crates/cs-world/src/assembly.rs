@@ -297,6 +297,11 @@ impl WorldEnvironment {
         })
     }
 
+    /// How many random words the environment's presentation has drawn.
+    pub fn random_draws(&self) -> u64 {
+        self.random.draws()
+    }
+
     pub fn advance(&mut self, now: f64, camera: environment::Camera) -> Result<(), Error> {
         self.advance_with_weather_sounds(now, camera, |_| {})
     }

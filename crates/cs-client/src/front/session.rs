@@ -303,6 +303,12 @@ impl FrontRuntime {
         false
     }
 
+    /// Test builds only: applies a world message outside F4, as one created later in the frame would be (T-ENG-01).
+    #[cfg(all(test, feature = "dev"))]
+    pub(crate) fn receive_world_message(&mut self, message: WorldMessage) {
+        self.world_message(message);
+    }
+
     fn world_message(&mut self, message: WorldMessage) {
         let front_message = match &message {
             WorldMessage::EnterWorld {

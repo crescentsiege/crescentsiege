@@ -11,8 +11,11 @@
 //!   `[server] shutdown_save_timeout`. Then the status socket closes and storage drains its
 //!   queue and retries.
 //!
-//! [`Server::run_until_signal`] runs both on `SIGTERM` or Ctrl-C. A second signal during the
-//! countdown skips straight to the saves; a third returns [`ServerError::Forced`] at once.
+//! [`Server::run_until_signal`] runs both on `SIGTERM` or Ctrl-C (and Ctrl-Break on Windows), or
+//! each time the `--stop-file` appears. A second signal during the countdown skips straight to
+//! the saves; a third returns [`ServerError::Forced`] at once. A console close or system shutdown
+//! on Windows ([`ShutdownSignal::TerminateNow`]) acts as the second signal at once: no countdown,
+//! straight to the saves, and the next signal is the third (Q-1651).
 //!
 //! Exit status of `cs-server run` ([`ServerError::exit_code`]): SRV-003's "exit 0" means a
 //! clean shutdown, with every save confirmed and storage drained. A save phase that hits
@@ -58,6 +61,7 @@ use crate::database::{DatabaseError, database_path, lock_database};
 use crate::login::{BanEvent, LoginService, SessionRegistry, TicketStore, now};
 use crate::net::{Network, NetworkSettings};
 use crate::ops::shutdown::{CountdownEnd, countdown};
+pub use crate::ops::stop_file::{StopFile, StopFileError};
 use crate::ops::{self, Connections, LoginHooks, Ops, OpsError, StatusReport};
 use crate::rules_provider::ZoneRulesProvider;
 use crate::world;
@@ -96,6 +100,8 @@ pub enum ServerError {
     ReloadUnavailable,
     #[error("cannot write ready file {}: {source}", path.display())]
     ReadyFile { path: PathBuf, source: io::Error },
+    #[error(transparent)]
+    StopFile(#[from] StopFileError),
     #[error(transparent)]
     Ops(#[from] OpsError),
     #[error(
@@ -271,11 +277,8 @@ impl Server {
         let hooks = LoginHooks {
             sessions: login.sessions.clone(),
             bans: login.bans.clone(),
-            #[cfg(unix)]
             simulation: world_data.simulation.clone(),
-            #[cfg(unix)]
             maps: world_data.maps.clone(),
-            #[cfg(unix)]
             reload,
         };
         let connections = Arc::new(Connections::default());
@@ -865,48 +868,104 @@ impl Server {
         self.ops.as_ref().map(Ops::report)
     }
 
-    /// Waits for Ctrl-C, `SIGTERM` or an administrator request, then shuts down gracefully (SRV-003). A second signal
-    /// during the countdown skips to the saves; a third returns [`ServerError::Forced`] at once
-    /// (the caller exits without waiting for saves).
+    /// Waits for a shutdown signal or an administrator request, then shuts down gracefully
+    /// (SRV-003). The signals are `SIGTERM` and `SIGINT` (Ctrl-C) on Unix; Ctrl-C, Ctrl-Break,
+    /// closing the console and system shutdown on Windows; and, on every platform, `stop_file`
+    /// appearing ([`StopFile`]). A second signal during the countdown skips to the saves; a
+    /// third returns [`ServerError::Forced`] at once (the caller exits without waiting for
+    /// saves). Closing the console or shutting Windows down skips the countdown at once, as a
+    /// second signal would, since Windows ends the process a few seconds later; the next
+    /// signal is the third (Q-1651). `SIGHUP` reloads the profile (SRV-032; Unix only,
+    /// `cs-server reload` everywhere).
     ///
     /// When `ready_file` is given, it is written once the signal handlers are installed (so a
-    /// supervisor or test may send `SIGTERM` from then on) and removed when the server exits.
-    pub async fn run_until_signal(self, ready_file: Option<&Path>) -> Result<(), ServerError> {
-        let mut signals = Signals::install();
-        #[cfg(unix)]
-        let mut reload = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
-            .inspect_err(|error| warn!(%error, "could not install profile reload handler"))
-            .ok();
+    /// supervisor or test may send `SIGTERM` or create the stop file from then on) and removed
+    /// when the server exits: after the saves, the status socket's close and the database's
+    /// close, so its removal means the server is gone.
+    pub async fn run_until_signal(
+        self,
+        ready_file: Option<&Path>,
+        stop_file: Option<StopFile>,
+    ) -> Result<(), ServerError> {
+        let signals = Signals::install(stop_file);
+        let reload = ReloadSignal::install();
+        self.run_until_stopped(signals, reload, ready_file).await
+    }
+
+    /// [`Self::run_until_signal`] with the stop file as the only signal: no process signal
+    /// handler is installed, so tests can drive a whole run in process (TST-007).
+    #[cfg(feature = "test-hooks")]
+    pub async fn run_until_stop_file(
+        self,
+        ready_file: Option<&Path>,
+        stop_file: StopFile,
+    ) -> Result<(), ServerError> {
+        let signals = Signals {
+            os: None,
+            stop_file: Some(stop_file),
+            injected: None,
+        };
+        self.run_until_stopped(signals, ReloadSignal::none(), ready_file)
+            .await
+    }
+
+    /// [`Self::run_until_signal`] with `signals` in place of the process's signals, and the
+    /// stop file when given: tests send [`ShutdownSignal`]s, such as a Windows console close,
+    /// without a real console event (TST-007).
+    #[cfg(feature = "test-hooks")]
+    pub async fn run_until_signal_for_test(
+        self,
+        ready_file: Option<&Path>,
+        stop_file: Option<StopFile>,
+        signals: tokio::sync::mpsc::UnboundedReceiver<ShutdownSignal>,
+    ) -> Result<(), ServerError> {
+        let signals = Signals {
+            os: None,
+            stop_file,
+            injected: Some(signals),
+        };
+        self.run_until_stopped(signals, ReloadSignal::none(), ready_file)
+            .await
+    }
+
+    async fn run_until_stopped(
+        self,
+        mut signals: Signals,
+        mut reload: ReloadSignal,
+        ready_file: Option<&Path>,
+    ) -> Result<(), ServerError> {
+        // Declared before the shutdown future, so it is dropped (removed) after it.
         let _ready = ReadyFile::create(ready_file)?;
         self.log_ready();
-        let total = loop {
-            #[cfg(unix)]
-            let reload_event = async {
-                match &mut reload {
-                    Some(signal) => {
-                        let _ = signal.recv().await;
-                    }
-                    None => std::future::pending().await,
-                }
-            };
-            #[cfg(not(unix))]
-            let reload_event = std::future::pending::<()>();
+        let (total, at_once) = loop {
             tokio::select! {
-                () = signals.next() => {
-                    info!("shutdown signal received; a second signal skips the countdown, a third exits at once");
-                    break self.config.server.shutdown_countdown;
-                }
+                signal = signals.next() => match signal {
+                    ShutdownSignal::Terminate => {
+                        info!("shutdown signal received; a second signal skips the countdown, a third exits at once");
+                        break (self.config.server.shutdown_countdown, false);
+                    }
+                    ShutdownSignal::TerminateNow => {
+                        warn!(event = "shutdown",
+                            "console closed or system shutting down; skipping the countdown and saving at once; another signal exits at once");
+                        break (Duration::ZERO, true);
+                    }
+                },
                 total = self.gm_shutdown() => {
                     info!(?total, "GM shutdown requested");
-                    break total;
+                    break (total, false);
                 }
-                () = reload_event => {
+                () = reload.next() => {
                     let _ = self.reload_profile().await;
                 }
             }
         };
         let (skip, skipped) = oneshot::channel::<()>();
+        // A console close or system shutdown is the second signal too (Q-1651): it skips any
+        // countdown (even a GM's that `total` gives way to) and leaves the third.
         let mut skip = Some(skip);
+        if at_once && let Some(skip) = skip.take() {
+            let _ = skip.send(());
+        }
         let shutdown = self.graceful_shutdown_for(total, async move {
             let _ = skipped.await;
         });
@@ -914,7 +973,7 @@ impl Server {
         loop {
             tokio::select! {
                 result = &mut shutdown => return result,
-                () = signals.next() => {
+                _ = signals.next() => {
                     if let Some(skip) = skip.take() {
                         let _ = skip.send(());
                     } else {
@@ -1062,15 +1121,92 @@ impl Server {
     }
 }
 
-/// The shutdown signals: `SIGTERM` and `SIGINT` (Ctrl-C) on Unix, Ctrl-C elsewhere. Each
-/// [`Self::next`] waits for one more signal.
+/// One shutdown request from a signal source (SRV-003, Q-1651).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutdownSignal {
+    /// `SIGTERM`, `SIGINT` (Ctrl-C), Ctrl-Break on Windows, or a new stop file: the first starts
+    /// the countdown, a second skips the rest of it, a third forces exit 3.
+    Terminate,
+    /// A console close or system shutdown on Windows, which ends the process a few seconds
+    /// later: skips the countdown and saves at once, as a second [`Self::Terminate`] would. Any
+    /// signal after it forces exit 3, as a third would.
+    TerminateNow,
+}
+
+/// The shutdown signals (SRV-003): the process signals of [`OsSignals`] and the stop file. Each
+/// [`Self::next`] waits for one more of either and says which kind it is.
 struct Signals {
-    #[cfg(unix)]
-    unix: Option<(tokio::signal::unix::Signal, tokio::signal::unix::Signal)>,
+    os: Option<OsSignals>,
+    stop_file: Option<StopFile>,
+    /// Signals a test sends in place of the process's ones.
+    #[cfg(feature = "test-hooks")]
+    injected: Option<tokio::sync::mpsc::UnboundedReceiver<ShutdownSignal>>,
 }
 
 impl Signals {
     /// Installs the handlers now, so a signal sent after this returns is never missed.
+    fn install(stop_file: Option<StopFile>) -> Self {
+        Self {
+            os: Some(OsSignals::install()),
+            stop_file,
+            #[cfg(feature = "test-hooks")]
+            injected: None,
+        }
+    }
+
+    async fn next(&mut self) -> ShutdownSignal {
+        #[cfg(feature = "test-hooks")]
+        let Self {
+            os,
+            stop_file,
+            injected,
+        } = self;
+        #[cfg(not(feature = "test-hooks"))]
+        let Self { os, stop_file } = self;
+        let os = async {
+            match os {
+                Some(os) => os.next().await,
+                None => std::future::pending().await,
+            }
+        };
+        let stop_file = async {
+            match stop_file {
+                Some(stop_file) => stop_file.next().await,
+                None => std::future::pending().await,
+            }
+        };
+        #[cfg(feature = "test-hooks")]
+        let injected = async {
+            match injected {
+                Some(injected) => match injected.recv().await {
+                    Some(signal) => signal,
+                    None => std::future::pending().await,
+                },
+                None => std::future::pending().await,
+            }
+        };
+        #[cfg(not(feature = "test-hooks"))]
+        let injected = std::future::pending::<ShutdownSignal>();
+        tokio::select! {
+            signal = os => signal,
+            () = stop_file => ShutdownSignal::Terminate,
+            signal = injected => signal,
+        }
+    }
+}
+
+/// The process's shutdown signals: `SIGTERM` and `SIGINT` (Ctrl-C) on Unix; Ctrl-C,
+/// Ctrl-Break, console close and system shutdown on Windows (a closed console or a shutting
+/// down system gives the process only a few seconds, so those two are
+/// [`ShutdownSignal::TerminateNow`], see `docs/hosting.md`); Ctrl-C elsewhere.
+struct OsSignals {
+    #[cfg(unix)]
+    unix: Option<(tokio::signal::unix::Signal, tokio::signal::unix::Signal)>,
+    #[cfg(windows)]
+    windows: windows_signals::WindowsSignals,
+}
+
+impl OsSignals {
     fn install() -> Self {
         #[cfg(unix)]
         {
@@ -1085,20 +1221,161 @@ impl Signals {
                 }
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            Self {
+                windows: windows_signals::WindowsSignals::install(),
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
         Self {}
     }
 
-    async fn next(&mut self) {
+    async fn next(&mut self) -> ShutdownSignal {
         #[cfg(unix)]
         if let Some((term, interrupt)) = &mut self.unix {
             tokio::select! {
                 _ = term.recv() => {}
                 _ = interrupt.recv() => {}
             }
-            return;
+            return ShutdownSignal::Terminate;
+        }
+        #[cfg(windows)]
+        if self.windows.any() {
+            return self.windows.next().await;
         }
         wait_for_ctrl_c(tokio::signal::ctrl_c()).await;
+        ShutdownSignal::Terminate
+    }
+}
+
+#[cfg(windows)]
+mod windows_signals {
+    use std::future::pending;
+    use std::io;
+
+    use tokio::signal::windows::{
+        CtrlBreak, CtrlC, CtrlClose, CtrlShutdown, ctrl_break, ctrl_c, ctrl_close, ctrl_shutdown,
+    };
+    use tracing::warn;
+
+    use super::ShutdownSignal;
+
+    /// The console events that stop the server, each `None` when its handler failed to install.
+    pub(super) struct WindowsSignals {
+        c: Option<CtrlC>,
+        brk: Option<CtrlBreak>,
+        close: Option<CtrlClose>,
+        shutdown: Option<CtrlShutdown>,
+    }
+
+    fn installed<T>(event: &str, listener: io::Result<T>) -> Option<T> {
+        listener
+            .inspect_err(|error| warn!(%error, event, "failed to install a console event handler"))
+            .ok()
+    }
+
+    impl WindowsSignals {
+        pub(super) fn install() -> Self {
+            Self {
+                c: installed("Ctrl-C", ctrl_c()),
+                brk: installed("Ctrl-Break", ctrl_break()),
+                close: installed("console close", ctrl_close()),
+                shutdown: installed("system shutdown", ctrl_shutdown()),
+            }
+        }
+
+        pub(super) fn any(&self) -> bool {
+            self.c.is_some() || self.brk.is_some() || self.close.is_some() || self.shutdown.is_some()
+        }
+
+        /// Ctrl-C and Ctrl-Break are [`ShutdownSignal::Terminate`]; a console close or system
+        /// shutdown is [`ShutdownSignal::TerminateNow`] (Q-1651).
+        pub(super) async fn next(&mut self) -> ShutdownSignal {
+            let Self {
+                c,
+                brk,
+                close,
+                shutdown,
+            } = self;
+            // A listener whose driver has gone never fires again.
+            let c = async {
+                if let Some(c) = c
+                    && c.recv().await.is_some()
+                {
+                    return;
+                }
+                pending().await
+            };
+            let brk = async {
+                if let Some(brk) = brk
+                    && brk.recv().await.is_some()
+                {
+                    return;
+                }
+                pending().await
+            };
+            let close = async {
+                if let Some(close) = close
+                    && close.recv().await.is_some()
+                {
+                    return;
+                }
+                pending().await
+            };
+            let shutdown = async {
+                if let Some(shutdown) = shutdown
+                    && shutdown.recv().await.is_some()
+                {
+                    return;
+                }
+                pending().await
+            };
+            tokio::select! {
+                () = c => ShutdownSignal::Terminate,
+                () = brk => ShutdownSignal::Terminate,
+                () = close => ShutdownSignal::TerminateNow,
+                () = shutdown => ShutdownSignal::TerminateNow,
+            }
+        }
+    }
+}
+
+/// `SIGHUP`, which reloads the profile (SRV-032), on Unix; nothing elsewhere.
+struct ReloadSignal {
+    #[cfg(unix)]
+    hangup: Option<tokio::signal::unix::Signal>,
+}
+
+impl ReloadSignal {
+    fn install() -> Self {
+        #[cfg(unix)]
+        {
+            Self {
+                hangup: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+                    .inspect_err(|error| warn!(%error, "could not install profile reload handler"))
+                    .ok(),
+            }
+        }
+        #[cfg(not(unix))]
+        Self {}
+    }
+
+    #[cfg(feature = "test-hooks")]
+    fn none() -> Self {
+        Self {
+            #[cfg(unix)]
+            hangup: None,
+        }
+    }
+
+    async fn next(&mut self) {
+        #[cfg(unix)]
+        if let Some(signal) = &mut self.hangup {
+            let _ = signal.recv().await;
+            return;
+        }
+        std::future::pending().await
     }
 }
 

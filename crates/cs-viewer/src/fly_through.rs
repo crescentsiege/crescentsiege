@@ -88,6 +88,18 @@ pub fn run(
                 .map_err(|error| format!("frame {}: {error}", frame + 1))?;
                 samples.push(start.elapsed().as_secs_f64() * 1000.0);
             }
+            // ENG-056: a failed texture or mesh draws its stand-in and every frame above still renders. The run
+            // checks that each zone loads (T-ZON-14), so a zone holding a failed asset still fails, naming it.
+            let failed_assets: Vec<String> = assets
+                .textures
+                .failed_ids()
+                .into_iter()
+                .chain(assets.meshes.failed_ids())
+                .map(|id| id.to_string())
+                .collect();
+            if !failed_assets.is_empty() {
+                return Err(format!("assets failed to load: {}", failed_assets.join(", ")).into());
+            }
             samples.sort_unstable_by(f64::total_cmp);
             let mean = samples.iter().sum::<f64>() / f64::from(frames);
             let percentile = (u64::from(frames) * 95).div_ceil(100).saturating_sub(1) as usize;

@@ -653,6 +653,23 @@ pub struct PlaceholderWorld {
     steps: WorldStepTimer,
     /// The meshes zone entry requested, with their manifest sizes, for the loading screen to wait for (ENG-077).
     zone_meshes: Vec<(cs_render::mesh::MeshHandle, u64)>,
+    /// Test builds only: called after each sub-step, to record what it changed (T-ENG-01).
+    #[cfg(test)]
+    pub(crate) step_probe: Option<StepProbe>,
+}
+
+/// A test's recorder of the world tick, called with each sub-step as it ends (T-ENG-01).
+#[cfg(test)]
+pub(crate) struct StepProbe(pub(crate) Box<StepRecorder>);
+
+#[cfg(test)]
+pub(crate) type StepRecorder = dyn FnMut(WorldStep, &mut PlaceholderWorld, &FrontRuntime);
+
+#[cfg(test)]
+impl std::fmt::Debug for StepProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StepProbe")
+    }
 }
 
 /// Each recorded asset once, in asset ID order, with its manifest size (ENG-072's weight; 0 when unknown).
@@ -881,6 +898,8 @@ impl PlaceholderWorld {
             zone_textures: Vec::new(),
             steps: WorldStepTimer::default(),
             zone_meshes: Vec::new(),
+            #[cfg(test)]
+            step_probe: None,
         })
     }
 
@@ -898,6 +917,10 @@ impl PlaceholderWorld {
         // without waiting and draws its placeholder, or nothing, until the host's per-frame uploads make it resident.
         let result = assets.with_streamed_loads(|assets| self.run_steps(front, assets, size));
         front.record_world_steps(&self.steps.finish());
+        // ENG-121: counting the effects walks their instances, so it is sampled with the gauges.
+        if front.stats_gauges_due() {
+            front.record_effect_stats(self.scene.effect_counts());
+        }
         result
     }
 
@@ -936,6 +959,7 @@ impl PlaceholderWorld {
             camera: &self.camera,
         };
         let marker = front.step_world_with_picks(&world, &mut picks, size, Some(&self.camera));
+        self.after_step(front, WorldStep::Player);
 
         // F6.2: the camera (INP-100 onward) from the own entity's position after F6.1, with shake (FXR-111). A
         // sitting player's anchor (INP-102) uses the pose drawn in the previous frame.
@@ -962,6 +986,7 @@ impl PlaceholderWorld {
                 &mut self.camera,
             );
         }
+        self.after_step(front, WorldStep::Camera);
 
         // F6.3: entities (specs/2A) seen from this frame's camera, the skill casts and landings their animation
         // drives, and ENT-110's crowding sum culled with the camera.
@@ -994,6 +1019,11 @@ impl PlaceholderWorld {
         let crowding_view = self
             .scene
             .character_view(&self.camera, size, &front.content.profile)?;
+        // ANI-050 (Q-1642): the cloaks simulate here, at the update LOD from this frame's camera; F9 only draws them.
+        if let Some(store) = front.world_entities() {
+            self.entities.update_cloaks(store, assets, &crowding_view, step)?;
+        }
+        self.stall_models.update_cloaks(assets, &crowding_view, step)?;
         self.character_draw = front.world_entities().map(|store| {
             let setting = front
                 .current_setting("video.character_limit")
@@ -1006,11 +1036,13 @@ impl PlaceholderWorld {
                 ..Default::default()
             }
         });
+        self.after_step(front, WorldStep::Entities);
 
         // F6.4: the zone in ZON-092's order, with the objects linked to entities.
         self.steps.begin(WorldStep::Zone);
         sync_links(&mut self.scene, front)?;
         self.scene.settle_zone(size, assets, &mut self.camera, step)?;
+        self.after_step(front, WorldStep::Zone);
 
         // F6.5: effects (FXR-072): skill visuals and gameplay effects, the ground aim, the move marker and the war
         // markers start or move, then every effect advances. The world's sounds, music rules among them, follow on
@@ -1043,14 +1075,19 @@ impl PlaceholderWorld {
             assets,
             self.scene.effects_mut(),
         )?;
+        // The stall counters drawn beside the entities start and advance their attached effects here too
+        // (ENG-012): F9 only draws them.
+        let (scene, stalls, camera) = (&mut self.scene, &mut self.stall_models, &self.camera);
         self.entities.with_effects(|objects| {
-            self.scene
-                .settle_effects(size, assets, &self.camera, (step, None), objects)
+            stalls.with_objects(objects, |objects| {
+                scene.settle_effects(size, assets, camera, (step, None), objects)
+            })
         })?;
         // The loading screen stays silent; the world's sounds start with the world (AUD-050).
         if front.screen() == Screen::World {
             self.advance_audio(front);
         }
+        self.after_step(front, WorldStep::Effects);
 
         // F6.6: the HUD (specs/29). Effects it starts are first updated in the next frame.
         self.steps.begin(WorldStep::Hud);
@@ -1085,7 +1122,46 @@ impl PlaceholderWorld {
             let visible = drawn(entity) && self.entities.world_text_pose(entity).is_some();
             Some((radius, visible))
         });
+        self.after_step(front, WorldStep::Hud);
         Ok(())
+    }
+
+    /// The end of a sub-step: a test build's probe records it (T-ENG-01); otherwise nothing.
+    fn after_step(&mut self, front: &FrontRuntime, step: WorldStep) {
+        #[cfg(test)]
+        if let Some(mut probe) = self.step_probe.take() {
+            (probe.0)(step, self, front);
+            self.step_probe = Some(probe);
+        }
+        #[cfg(not(test))]
+        let _ = (front, step);
+    }
+
+    /// The serial and elapsed time of each started gameplay effect (T-ENG-01).
+    #[cfg(all(test, feature = "dev"))]
+    pub(crate) fn gameplay_effect_clocks(&mut self) -> Vec<(u64, f32)> {
+        self.scene.effects_mut().gameplay_clocks()
+    }
+
+    /// The clocks of the effects each visible stall counter's attached effect plugs show (T-ENG-01).
+    #[cfg(all(test, feature = "dev"))]
+    pub(crate) fn stall_effect_clocks(&self) -> Vec<Vec<f32>> {
+        self.stall_models.effect_plug_clocks()
+    }
+
+    /// Each cloak's simulated vertex positions on entity `id`'s character (T-ENG-01).
+    #[cfg(all(test, feature = "dev"))]
+    pub(crate) fn entity_cloaks(&self, id: cs_world::entities::EntityId) -> Vec<Vec<[f32; 3]>> {
+        self.entities
+            .character(id)
+            .map(cs_engine::scene::Character::cloak_positions)
+            .unwrap_or_default()
+    }
+
+    /// The world's effects (T-ENG-01).
+    #[cfg(all(test, feature = "dev"))]
+    pub(crate) fn world_effects(&mut self) -> &mut cs_engine::scene::WorldEffects {
+        self.scene.effects_mut()
     }
 
     /// ENV-003 and ENV-004: each server time reaches the environment once, at the game time it
@@ -1298,6 +1374,8 @@ impl PlaceholderWorld {
                             world_categories,
                             character_ui,
                             target_marker: target_marker.as_ref(),
+                            // ENG-012 (Q-1642): F6.5 advanced the effects; F9 only rebuilds their draw data.
+                            draw_only: true,
                             ..Default::default()
                         },
                     )

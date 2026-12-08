@@ -21,7 +21,7 @@ use cs_platform::{
     config::{LoadOptions, Program, Registry},
     window::PixelSize,
 };
-use cs_render::{GpuDevice, RenderOptions, RenderSettings, passes::PreparedScene};
+use cs_render::{GpuDevice, RenderOptions, RenderSettings, passes::PreparedScene, resources::UploadBudget};
 use toml::Value;
 
 use crate::front::{
@@ -49,6 +49,8 @@ pub struct Scene {
     /// Resident textures are being prepared again after a quality change (ENG-066).
     textures_reloading: bool,
     assets: Option<Assets>,
+    /// The frame's one upload budget as [`Self::tick`] received it, for assets made during the tick (ENG-048).
+    frame_upload: UploadBudget,
     /// The client's worker pool, which the scenes' outfit loads run on (ENG-042).
     tasks: Option<TaskSender>,
     select: Option<SelectScene>,
@@ -110,10 +112,11 @@ impl Scene {
             options,
             size,
             groups,
-            render,
             video,
             front_video: None,
             textures_reloading: false,
+            frame_upload: UploadBudget::new(render.upload_budget),
+            render,
             assets: None,
             tasks: None,
             select: None,
@@ -272,12 +275,23 @@ impl Scene {
         Ok(())
     }
 
+    /// The world's part of the frame (F6). Its uploads draw from the frame's one upload budget, what F3 and the
+    /// UI texture cache left of it (ENG-048, REN-003, Q-1650), which is handed back afterwards.
     pub fn tick(&mut self, front: &mut FrontRuntime) -> Result<()> {
-        // REN-003: the texture-quality reload, the world's streamed loads and the entities' outfits share one
-        // upload budget a frame.
+        // The texture-quality reload, the world's streamed loads and the entities' outfits draw from it in turn,
+        // including assets made during this tick (load_assets).
+        self.frame_upload = *front.frame_upload();
         if let Some(assets) = &mut self.assets {
-            assets.begin_upload_frame();
+            assets.begin_upload_frame_with(self.frame_upload);
         }
+        let result = self.tick_frame(front);
+        if let Some(frame) = self.assets.as_ref().and_then(Assets::frame_upload) {
+            *front.frame_upload() = frame;
+        }
+        result
+    }
+
+    fn tick_frame(&mut self, front: &mut FrontRuntime) -> Result<()> {
         self.apply_video_settings(front)?;
         self.screen = front.screen();
         if self.screen != Screen::CharacterSelect {
@@ -477,7 +491,7 @@ impl Scene {
             assets.set_texture_quality(self.render.texture_quality, self.groups);
             assets.capture_effect_seed = self.seed;
             assets.tasks.clone_from(&self.tasks);
-            assets.begin_upload_frame();
+            assets.begin_upload_frame_with(self.frame_upload);
             self.assets = Some(assets);
         }
         Ok(())

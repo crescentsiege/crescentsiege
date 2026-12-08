@@ -658,17 +658,16 @@ async fn t_msg_40_41_m11_wrong_state_and_malformed_requests_close_the_connection
             .unwrap()
             .unwrap();
         world.ticket(&ticket.ticket).await.unwrap();
-        world.select_character(character).await.unwrap();
+        let entry = world.select_character(character).await.unwrap();
+        // SES-030 and MSG-003 (Q-1559): an in-world request that arrives in `entering` is dropped and
+        // counted, not a protocol error; the session then enters the world.
+        let before = server.stale_world_requests();
         world.clan_members_request().unwrap();
-        loop {
-            if let Err(error) = world.recv().await {
-                assert!(matches!(
-                    error,
-                    cs_bot::BotError::Disconnected(proto::DisconnectReason::ProtocolError)
-                ));
-                break;
-            }
+        while server.stale_world_requests() == before {
+            sleep(Duration::from_millis(10)).await;
         }
+        assert_eq!(server.stale_world_requests() - before, 1);
+        world.zone_ready(entry.zone).await.unwrap();
     })
     .await
     .unwrap();

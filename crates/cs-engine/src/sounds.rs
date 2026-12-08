@@ -6,6 +6,10 @@
 //! counts it otherwise ([`Mixer::play_load`](cs_audio::mixer::Mixer::play_load)). Decoded clips stay cached for the
 //! provider's lifetime (AUD-003).
 //!
+//! A provider given the client's asset manager ([`PooledSounds::managed`]) requests its clips there instead: each is
+//! an entry of kind `sound` (ENG-050, ENG-060) whose read and decode stages run on the pool, and which becomes ready
+//! at F3 ([`AssetManager::apply`]); the provider holds its handle for its own lifetime.
+//!
 //! A stream (music, ambience and weather loops) is a feed: its open is a `high` task (ENG-067: opening and refills)
 //! with a read stage and a stage that sets up the decoder and decodes the first chunk, and each refill that keeps it
 //! [`STREAM_AHEAD`](cs_audio::mixer::STREAM_AHEAD) ahead of playback is another `high` task. The mixer returns the
@@ -15,13 +19,17 @@
 use std::{collections::HashMap, io, sync::Arc};
 
 use cs_audio::{
-    PcmSource,
+    PcmSource, SoundBuffer,
     decode::{StreamDecoder, decode},
     game::events::SoundAssets,
     mixer::{Clip, ClipLoad, LoadingClip, Refill, StreamFeed, StreamLoad, StreamRefill},
 };
+use cs_pack_core::{AssetId, AssetKind};
 
-use crate::tasks::{Next, Owner, Stage, Task, TaskClass, TaskSender};
+use crate::{
+    assets::manager::{AssetManager, AssetState, Handle, Prepared, Reader, Request},
+    tasks::{Next, Owner, Stage, Task, TaskClass, TaskSender},
+};
 
 /// The owner of sound loads in the pool (ENG-043).
 pub const OWNER: Owner = Owner("sounds");
@@ -29,11 +37,92 @@ pub const OWNER: Owner = Owner("sounds");
 /// Reads a sound's encoded package bytes by asset ID, on any thread.
 pub type ReadSound = Arc<dyn Fn(&str) -> io::Result<Arc<[u8]>> + Send + Sync>;
 
+/// The reader of kind `sound` (ENG-060): the whole clip decoded, charged its decoded samples.
+pub fn sound_reader() -> Reader<Clip> {
+    Reader::new(cs_formats::audio::MAX_FILE_BYTES as u64, |_, bytes| {
+        let sound = decode(Arc::from(bytes)).map_err(|error| error.to_string())?;
+        let charge = std::mem::size_of_val(sound.samples()) as u64;
+        let value = Clip::new(Arc::new(sound)).map_err(|error| error.to_string())?;
+        Ok(Prepared { value, charge })
+    })
+}
+
+/// A clip requested through the asset manager, and what the mixer was given for it.
+struct ManagedClip {
+    handle: Handle<Clip>,
+    load: ClipLoad,
+}
+
+/// The clips of a provider with the asset manager.
+struct Managed {
+    assets: AssetManager,
+    reader: Reader<Clip>,
+    clips: HashMap<String, ManagedClip>,
+}
+
+impl Managed {
+    /// The clip from the manager's entry for `asset` (ENG-050): a ready entry's clip, or a loading clip that its
+    /// F3 finishes. A failed entry is reported once and its handle dropped, so that the entry is released and a
+    /// later request loads again (ENG-057).
+    fn clip(&mut self, asset: &str) -> io::Result<ClipLoad> {
+        if let Some(held) = self.clips.get_mut(asset) {
+            match held.handle.state() {
+                AssetState::Ready => {
+                    if let Some(clip) = held.handle.get() {
+                        held.load = ClipLoad::Ready((*clip).clone());
+                    }
+                    return Ok(held.load.clone());
+                }
+                AssetState::Failed => {
+                    let failure = held.handle.failure().cloned();
+                    self.clips.remove(asset);
+                    return Err(io::Error::other(failure.map_or_else(
+                        || format!("{asset} failed"),
+                        |failure| failure.to_string(),
+                    )));
+                }
+                AssetState::Queued | AssetState::Loading => return Ok(held.load.clone()),
+            }
+        }
+        let id: AssetId = asset
+            .parse()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, format!("{asset}: {error}")))?;
+        // ENG-067: a sound asked to play is `high`.
+        let handle = self
+            .assets
+            .request(Request::new(id, AssetKind::Sound, TaskClass::High), &self.reader);
+        let load = match (handle.state(), handle.get()) {
+            (AssetState::Failed, _) => {
+                let failure = handle.failure().map(ToString::to_string).unwrap_or_default();
+                return Err(io::Error::other(failure));
+            }
+            (_, Some(clip)) => ClipLoad::Ready((*clip).clone()),
+            _ => {
+                let loading = LoadingClip::new();
+                let finish = loading.clone();
+                handle.on_finish(move |result| {
+                    finish.finish(result.map(|clip| (*clip).clone()).map_err(io::Error::other));
+                });
+                ClipLoad::Loading(loading)
+            }
+        };
+        self.clips.insert(
+            asset.to_owned(),
+            ManagedClip {
+                handle,
+                load: load.clone(),
+            },
+        );
+        Ok(load)
+    }
+}
+
 /// A sound provider whose clips load on the host's worker pool (ENG-042) instead of the frame thread.
 pub struct PooledSounds {
     tasks: TaskSender,
     read: ReadSound,
     clips: HashMap<String, ClipLoad>,
+    managed: Option<Managed>,
 }
 
 impl std::fmt::Debug for PooledSounds {
@@ -41,6 +130,10 @@ impl std::fmt::Debug for PooledSounds {
         f.debug_struct("PooledSounds")
             .field("tasks", &self.tasks)
             .field("clips", &self.clips.len())
+            .field(
+                "managed",
+                &self.managed.as_ref().map(|managed| managed.clips.len()),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -51,7 +144,19 @@ impl PooledSounds {
             tasks,
             read,
             clips: HashMap::new(),
+            managed: None,
         }
+    }
+
+    /// Requests clips through `assets` from now on (ENG-050), as entries of kind `sound`; streams still open and
+    /// refill as pool tasks of their own.
+    pub fn managed(mut self, assets: AssetManager) -> Self {
+        self.managed = Some(Managed {
+            assets,
+            reader: sound_reader(),
+            clips: HashMap::new(),
+        });
+        self
     }
 
     /// Queues `asset`'s read and decode (ENG-043). A refused submission (ENG-047) is the request's failure.
@@ -85,6 +190,9 @@ impl PooledSounds {
 
 impl SoundAssets for PooledSounds {
     fn clip(&mut self, asset: &str) -> io::Result<ClipLoad> {
+        if let Some(managed) = &mut self.managed {
+            return managed.clip(asset);
+        }
         let finished = match self.clips.get(asset) {
             Some(ClipLoad::Loading(loading)) => loading.result(),
             Some(ready @ ClipLoad::Ready(_)) => return Ok(ready.clone()),

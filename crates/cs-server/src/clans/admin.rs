@@ -610,7 +610,6 @@ pub(crate) fn stopped(
     }
 }
 
-#[cfg(unix)]
 impl ClanService {
     pub(crate) fn admin_list(&self) -> Vec<String> {
         self.0

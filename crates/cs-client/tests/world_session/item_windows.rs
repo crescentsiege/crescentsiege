@@ -634,6 +634,41 @@ fn t_iwn_02_scripted_inventory_draw_lists() {
 }
 
 #[test]
+fn t_iwn_023_inventory_model_keeps_its_area_and_place_in_the_drawing_order() {
+    use cs_client::items::preview::TEXTURE;
+    let script = WorldScript::new(OWN).at(0, snapshot(0, 0, 10, vec![(at(BAG, 0), stack(100, 1))]));
+    let (mut front, mut clock, _) = start(script, false);
+    open(&mut front, &mut clock);
+    let area = window_tree(&front, "inventory")
+        .node(control(&front, "inventory", "area_char"))
+        .unwrap()
+        .rect;
+    // The model renders into a target of the area's size (IWN-023)...
+    assert_eq!(front.inventory_preview().map(|(rect, _)| rect), Some(area));
+    let mut draw = UiDrawList::default();
+    front.draw_ui(&mut draw);
+    let models: Vec<_> = (0..draw.quads.len())
+        .filter(|&index| draw.quads[index].texture.asset_id() == Some(TEXTURE))
+        .collect();
+    let [model] = models[..] else {
+        panic!("one model quad, not {models:?}");
+    };
+    // ...shown whole over that area and nowhere else.
+    assert_eq!(draw.quads[model].rect, area.map(|n| n as f32));
+    assert_eq!(draw.quads[model].uv, [0.0, 0.0, 1.0, 1.0]);
+    let index = |asset| {
+        draw.quads
+            .iter()
+            .position(|quad| quad.texture.asset_id() == Some(asset))
+            .unwrap()
+    };
+    // LAY-002: `bag_frame` follows `area_char` in the layout, so it draws over the model; run-time icons
+    // still draw after every layout control (UIS-065).
+    assert!(model < index("tex/fixture-bag-frame.ktx2"));
+    assert!(index("tex/fixture-bag-frame.ktx2") < index(ICON));
+}
+
+#[test]
 fn t_iwn_03_drag_reverts_and_resynchronises() {
     use cs_platform::input::NamedKey;
     let from = at(BAG, 0);

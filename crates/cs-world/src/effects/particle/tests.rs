@@ -912,6 +912,7 @@ fn t_fxr_04_reused_slot_keeps_the_previous_spin() {
             colour: [0; 4],
         }; 4],
         frame: 0,
+        hidden: false,
     };
     let mut slot = Slot::default();
     slot.occupy(blank());
@@ -929,4 +930,54 @@ fn t_fxr_04_reused_slot_keeps_the_previous_spin() {
     assert_eq!(slot.live.as_ref().unwrap().spin, 1.5);
     // A new instance starts at 0.
     assert_eq!(Slot::default().carried_spin, 0.0);
+}
+
+/// A started instance of the particle part `particle` with the [`common`] part fields.
+fn started(particle: &ParticlePart) -> Instance {
+    let mut instance = EffectRuntime::<()>::new(1)
+        .create_persistent(Arc::new(bundle(common(), particle.clone())))
+        .unwrap();
+    instance.placement.plug_scale = 1.0;
+    instance.start();
+    instance
+}
+
+// ENG-012 (Q-1642): an interval-0 emitter emits once per frame, in its step. The draw pass's rebuild after the step
+// emits nothing and draws no random number: each frame adds one particle, and the instance draws the same random
+// numbers as one that is only stepped.
+#[test]
+fn eng_012_an_interval_0_emitter_emits_once_per_frame() {
+    let mut particle = particle_asset();
+    particle.max_particles = 16;
+    let (mut refreshed, mut stepped) = (started(&particle), started(&particle));
+    for frame in 1..=6 {
+        refreshed.update(DT, FRAME, 60.0);
+        refreshed.refresh(FRAME);
+        stepped.update(DT, FRAME, 60.0);
+        assert_eq!(draw(&refreshed, FRAME).len(), frame, "one new particle per frame");
+        assert_eq!(refreshed.random_draws(), stepped.random_draws());
+    }
+}
+
+// ENG-012 (Q-1642): the draw pass rebuilds each particle's quad from its state after the step, seen from the frame's
+// camera, and hides one past its end age without ending it; the next step ends it as it would have.
+#[test]
+fn eng_012_the_rebuild_hides_a_particle_past_its_end_age_until_the_next_step() {
+    let mut particle = particle_asset();
+    particle.life_min = DT;
+    particle.life_max = DT;
+    particle.emit_interval = 1.0;
+    let (mut refreshed, mut stepped) = (started(&particle), started(&particle));
+    for instance in [&mut refreshed, &mut stepped] {
+        // The step emits the particle, draws it at age 0 and ages it to its end age.
+        instance.update(DT, FRAME, 60.0);
+    }
+    assert_eq!(draw(&refreshed, FRAME).len(), 1);
+    refreshed.refresh(FRAME);
+    assert!(draw(&refreshed, FRAME).is_empty(), "hidden past its end age");
+    assert_eq!(refreshed.random_draws(), stepped.random_draws());
+    refreshed.update(DT, FRAME, 60.0);
+    stepped.update(DT, FRAME, 60.0);
+    assert_eq!(refreshed.random_draws(), stepped.random_draws());
+    assert_eq!(draw(&refreshed, FRAME), draw(&stepped, FRAME));
 }

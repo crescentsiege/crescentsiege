@@ -62,6 +62,7 @@ pub fn run_headless(
     max_step: Duration,
     pacing: cs_engine::pacing::PacingConfig,
     workers: &cs_engine::tasks::PoolConfig,
+    assets: cs_engine::assets::manager::AssetConfig,
     limits: front::FrameLimits,
     loading_wait: Duration,
     mut trace: startup::StartupTrace,
@@ -69,7 +70,7 @@ pub fn run_headless(
     let error = |error: &dyn std::fmt::Display| CliError::Startup(error.to_string());
     // ENG-130: with no window, GPU or output device, the threads start once the settings are read. Quit (ENG-131)
     // stops the pool when this returns, after the settings store has saved.
-    let tasks = tasks::ClientTasks::start(workers).map_err(|e| error(&e))?;
+    let tasks = tasks::ClientTasks::start(workers, assets).map_err(|e| error(&e))?;
     prepared.store.attach_tasks(&tasks.sender());
     trace.record(startup::StartupStep::Threads);
     // ENG-130's loading context: the release and the profile open only now (GST-020, Q-1627).
@@ -110,6 +111,11 @@ pub fn run_headless(
     let mut front = FrontRuntime::new(options, fallback, content, Box::new(port)).map_err(|e| error(&e))?;
     let developer = prepared.startup.developer;
     front.install_settings_store(prepared.store);
+    // ENG-121: the statistics read the pool's figures.
+    front.install_task_stats(tasks.sender());
+    // ENG-050, ENG-121: the asset manager's loads are applied at F3 and its figures shown. The headless client
+    // plays no UI sounds, so nothing requests through it yet.
+    front.install_assets(tasks.assets());
     // ENG-122: `main` passes the path only in developer mode.
     if developer && let Some(path) = stats_file {
         front.install_stats_file(stats::file::StatsFile::create(path, &tasks.sender()));

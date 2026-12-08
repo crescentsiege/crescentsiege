@@ -17,7 +17,7 @@ use cs_server::admin::{self, AdminCommand, AdminContext, character::ListCharacte
 use cs_server::config::{self, ContentConfig, ServerConfig, default_status_socket};
 use cs_server::ops::client;
 use cs_server::ops::protocol::{Password, Request};
-use cs_server::server::{Server, ServerError};
+use cs_server::server::{Server, ServerError, StopFile};
 use cs_storage::{DEFAULT_BUSY_TIMEOUT, SqliteStorage, WorldId, ZoneId};
 
 const PROGRAM_NAME: &str = "cs-server";
@@ -53,9 +53,16 @@ enum Command {
     /// Start the server with the given configuration (SRV-001).
     Run {
         /// Write this file once the server is ready and its shutdown signal handlers are installed,
-        /// and remove it on exit. Supervisors and tests wait for it instead of sleeping.
+        /// and remove it on exit, last, after the saves and the database's close. Supervisors and
+        /// tests wait for it instead of sleeping.
         #[arg(long, value_name = "PATH")]
         ready_file: Option<PathBuf>,
+        /// Shut down, as on SIGTERM or Ctrl-C, when this file appears (checked every 250 ms; its
+        /// contents are ignored, and it is removed when seen, so creating it again skips the
+        /// countdown). A file already there at start-up is removed first; the server refuses to
+        /// start if it cannot be removed.
+        #[arg(long, value_name = "PATH")]
+        stop_file: Option<PathBuf>,
     },
     /// Inspect effective configuration or schema (ARCH-061).
     Config {
@@ -249,9 +256,12 @@ struct CheckContentArgs {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    if let Command::Run { ready_file } = &cli.command {
-        let ready_file = ready_file.clone();
-        return run(&cli, ready_file.as_deref());
+    if let Command::Run {
+        ready_file,
+        stop_file,
+    } = &cli.command
+    {
+        return run(&cli, ready_file.as_deref(), stop_file.as_deref());
     }
     match execute(cli) {
         Ok(()) => ExitCode::SUCCESS,
@@ -266,7 +276,7 @@ fn main() -> ExitCode {
 /// storage drained); 2 when the shutdown saves timed out (`[server] shutdown_save_timeout`;
 /// the log names the characters not confirmed saved); 3 when a third signal forced an
 /// immediate exit; 1 for any other failure.
-fn run(cli: &Cli, ready_file: Option<&Path>) -> ExitCode {
+fn run(cli: &Cli, ready_file: Option<&Path>, stop_file: Option<&Path>) -> ExitCode {
     let fail = |message: &str| {
         eprintln!("{PROGRAM_NAME}: {message}");
         ExitCode::FAILURE
@@ -286,13 +296,18 @@ fn run(cli: &Cli, ready_file: Option<&Path>) -> ExitCode {
         Ok(guard) => guard,
         Err(err) => return fail(&err.to_string()),
     };
+    // Before anything is opened: a stale stop file must not stop the new server at once.
+    let stop_file = match stop_file.map(StopFile::prepare).transpose() {
+        Ok(stop_file) => stop_file,
+        Err(err) => return fail(&err.to_string()),
+    };
     let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(runtime) => runtime,
         Err(err) => return fail(&format!("failed to build tokio runtime: {err}")),
     };
     let result = runtime.block_on(async {
         let server = Server::start(cfg).await?;
-        server.run_until_signal(ready_file).await
+        server.run_until_signal(ready_file, stop_file).await
     });
     match result {
         Ok(()) => ExitCode::SUCCESS,

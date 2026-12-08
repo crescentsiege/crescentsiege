@@ -9,7 +9,7 @@ use cs_ui::{draw::UiDrawList, text::TextError};
 
 use super::{FrontRuntime, messages::SessionRole};
 use crate::stats::{
-    Connection, EntityFigures, Gauges, NetworkFigures, RenderFigures, Sources, StatsSnapshot,
+    Connection, EffectFigures, EntityFigures, Gauges, NetworkFigures, RenderFigures, Sources, StatsSnapshot,
     file::StatsFile,
     overlay::{CORNER_SETTING, Corner, LEVEL_SETTING, Level},
 };
@@ -62,9 +62,21 @@ impl FrontRuntime {
         self.stats_file.take()
     }
 
-    /// Texture bytes the cache wrote to the GPU this frame.
-    pub fn record_upload_bytes(&mut self, bytes: u64) {
-        self.stats.record_upload(bytes);
+    /// ENG-121's tasks group: from the next F10 the snapshot reads `tasks`' pool, without waiting for its lock (a
+    /// frame on which a worker holds it keeps the figures read before).
+    pub fn install_task_stats(&mut self, tasks: cs_engine::tasks::TaskSender) {
+        self.stats_tasks = Some(tasks);
+    }
+
+    /// The counts the log group reads (ENG-121), in place of the process-wide logger's.
+    pub fn install_log_counters(&mut self, counters: cs_platform::log::LogCounters) {
+        self.log_counters = Some(counters);
+    }
+
+    /// The world scene's effects (ENG-121, FXR-122): `(live instances, refused requests)`. A window host's world
+    /// passes them when [`Self::stats_gauges_due`]; they show until the world is left.
+    pub fn record_effect_stats(&mut self, (live, refused): (usize, u64)) {
+        self.stats.record_effects(Some(EffectFigures { live, refused }));
     }
 
     pub fn record_stats_gauges(&mut self, gauges: Gauges) {
@@ -144,6 +156,23 @@ impl FrontRuntime {
                 refused: counts.full,
             }
         });
+        if entities.is_none() {
+            self.stats.record_effects(None);
+        }
+        if let Some(tasks) = self
+            .stats_tasks
+            .as_ref()
+            .and_then(cs_engine::tasks::TaskSender::try_stats)
+        {
+            self.stats.record_tasks(tasks);
+        }
+        if let Some(assets) = &self.assets {
+            self.stats.record_assets(assets.stats());
+        }
+        // ENG-121's upload bytes this frame: what the frame's one upload budget gave out since F1, to F3's loop, the
+        // UI texture cache and the world's caches together (ENG-048, REN-003, Q-1650).
+        self.stats
+            .record_upload(u64::try_from(self.frame_upload.spent()).unwrap_or(u64::MAX));
         let sources = Sources {
             network: NetworkFigures {
                 connection,
@@ -152,6 +181,11 @@ impl FrontRuntime {
             },
             entities,
             voices: Some(self.audio.mixer.voice_counts()),
+            late_sounds: Some(self.audio.mixer.late_dropped()),
+            log: self
+                .log_counters
+                .as_ref()
+                .map(cs_platform::log::LogCounters::read),
         };
         self.stats.publish(time, sources);
         if let Some(file) = &mut self.stats_file {
@@ -188,5 +222,222 @@ impl FrontRuntime {
             list.quads.splice(index..index, overlay);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::mpsc, time::Duration};
+
+    use cs_audio::{
+        mixer::{ClipLoad, Group, LoadingClip, Play, VoiceTarget},
+        output::NullOutput,
+    };
+    use cs_engine::{
+        clock::FrameTime,
+        tasks::{Next, Owner, PoolConfig, Stage, Task, TaskClass, TaskPool},
+    };
+    use cs_platform::log::{LogSettings, build_subscriber};
+    use cs_profile::{
+        Profile,
+        engine::{engine_tables, profile_schema},
+    };
+
+    use crate::{
+        front::{FrontOptions, FrontRuntime, roles::FrontContent, stub::StubConfig},
+        stats::{EffectFigures, LogCounts, TaskStats},
+        world::entities::WorldEntities,
+    };
+
+    const PATIENCE: Duration = Duration::from_secs(30);
+
+    fn front() -> FrontRuntime {
+        let defaults = Profile::defaults(&profile_schema().unwrap(), &engine_tables().unwrap());
+        let content = FrontContent::empty(defaults.clone()).unwrap();
+        let port = StubConfig::default().into_port(3, "|").unwrap();
+        FrontRuntime::new(FrontOptions::default(), defaults, Ok(content), Box::new(port)).unwrap()
+    }
+
+    fn time(number: u64) -> FrameTime {
+        FrameTime {
+            number,
+            now: 1.0 + number as f64 * 0.125,
+            dt: 0.125,
+            clamped: false,
+            fixed: true,
+        }
+    }
+
+    /// ENG-121, ENG-068: a sound whose clip is not ready within `engine.sound_late_max` is dropped and counted by the
+    /// mixer, and F10's snapshot shows the count.
+    #[test]
+    fn eng_121_late_sounds_dropped_by_the_mixer_reach_the_snapshot() {
+        let mut front = front();
+        front.publish_stats(time(0));
+        assert_eq!(front.stats_snapshot().late_sounds, Some(0));
+        let mixer = front.mixer();
+        mixer.set_late_max(Duration::ZERO);
+        let never = LoadingClip::new();
+        mixer
+            .play_load(
+                Play::new(1, VoiceTarget::UiOneShot, Group::Effects),
+                ClipLoad::Loading(never.clone()),
+            )
+            .unwrap();
+        NullOutput.advance(mixer, 2);
+        assert_eq!(mixer.late_dropped(), 1);
+        front.publish_stats(time(1));
+        assert_eq!(front.stats_snapshot().late_sounds, Some(1));
+    }
+
+    /// ENG-121, ENG-048, REN-003, Q-1650: F10's upload figure is the frame's total, what F3, the UI texture cache
+    /// and the world's caches together took from the frame's one upload budget, not one cache's part; the next
+    /// frame's F1 starts it again.
+    #[test]
+    fn eng_121_the_upload_figure_is_what_the_whole_frame_spent() {
+        use cs_engine::frame::{FrameHost, FrameStep};
+
+        let mut front = front();
+        let frame = time(1);
+        front.step(FrameStep::Begin, frame);
+        front.step(FrameStep::Completions, frame);
+        // After F3, the UI texture cache draws from the frame's budget.
+        front.frame_upload().spend(3 << 10);
+        // At F6 the world's caches take what is left and hand it back, as the scene's tick does.
+        let mut world = *front.frame_upload();
+        world.spend(5 << 10);
+        world.spend(7 << 10);
+        *front.frame_upload() = world;
+        front.step(FrameStep::End, frame);
+        assert_eq!(front.stats_snapshot().upload_frame, Some(15 << 10));
+
+        let next = time(2);
+        front.step(FrameStep::Begin, next);
+        front.step(FrameStep::End, next);
+        assert_eq!(front.stats_snapshot().upload_frame, Some(0), "nothing uploaded");
+    }
+
+    /// ENG-121, ENG-042 to ENG-047: with the pool installed, F10's snapshot shows its figures: a worker busy with a
+    /// `blocking` task and two `normal` tasks queued behind it.
+    #[test]
+    fn eng_121_the_snapshot_reads_the_worker_pools_figures() {
+        const OWNER: Owner = Owner("stats-test");
+        let mut front = front();
+        front.publish_stats(time(0));
+        assert_eq!(front.stats_snapshot().tasks, None, "no pool installed");
+        let pool = TaskPool::start(&PoolConfig::new(1, 1_024, 64).unwrap()).unwrap();
+        let (started, running) = mpsc::channel();
+        let (release, held) = mpsc::channel::<()>();
+        let stage = Stage::new(move || {
+            let _ = started.send(());
+            let _ = held.recv_timeout(PATIENCE);
+            Next::done(())
+        });
+        pool.submit(Task::new(OWNER, TaskClass::Blocking, "held", stage))
+            .unwrap();
+        running.recv_timeout(PATIENCE).unwrap();
+        for key in 0..2 {
+            let stage = Stage::new(|| Next::done(()));
+            pool.submit(Task::new(OWNER, TaskClass::Normal, "queued", stage).key(key))
+                .unwrap();
+        }
+        front.install_task_stats(pool.sender());
+        front.publish_stats(time(1));
+        assert_eq!(
+            front.stats_snapshot().tasks,
+            Some(TaskStats {
+                queued: [0, 0, 2, 0],
+                busy: 1,
+                ..TaskStats::default()
+            })
+        );
+        drop(release);
+        drop(pool);
+        // Once the pool has quit the figures read last stay.
+        front.publish_stats(time(2));
+        assert_eq!(front.stats_snapshot().tasks.map(|tasks| tasks.busy), Some(1));
+    }
+
+    /// ENG-121, ENG-055: with the asset manager installed, F10's snapshot reads its figures: entries per kind and
+    /// state, failures by reason with the failed IDs, and charges per budget. Without it they are absent.
+    #[test]
+    fn eng_121_the_snapshot_reads_the_asset_managers_figures() {
+        use cs_engine::{
+            assets::manager::{AssetManager, AssetState, Reason, Request},
+            sounds::sound_reader,
+        };
+        use cs_pack_core::AssetKind;
+
+        let mut front = front();
+        front.publish_stats(time(0));
+        assert_eq!(front.stats_snapshot().assets, None, "no manager installed");
+        let pool = TaskPool::start(&PoolConfig::new(1, 1_024, 64).unwrap()).unwrap();
+        let assets = AssetManager::new(pool.sender());
+        front.install_assets(assets.clone());
+        front.publish_stats(time(1));
+        assert_eq!(front.stats_snapshot().assets, Some(assets.stats()));
+        // No release is mounted: the request fails `missing`, which the next F10 shows.
+        let id = "sound/none.flac".parse().unwrap();
+        let _held = assets.request(
+            Request::new(id, AssetKind::Sound, TaskClass::High),
+            &sound_reader(),
+        );
+        front.publish_stats(time(2));
+        let shown = front.stats_snapshot().assets.clone().unwrap();
+        assert_eq!(shown.entries(AssetKind::Sound, AssetState::Failed), 1);
+        assert_eq!(shown.failures(Reason::Missing), 1);
+        assert_eq!(shown.failed_ids(), ["sound/none.flac".parse().unwrap()]);
+        assert_eq!(shown, assets.stats());
+    }
+
+    /// ENG-121, ENG-041: F10's snapshot shows the warnings and errors the logger has logged and the lines its queue
+    /// dropped; without a logger the figures are absent.
+    #[test]
+    fn eng_121_the_snapshot_reads_the_loggers_counts() {
+        let mut front = front();
+        front.log_counters = None;
+        front.publish_stats(time(0));
+        assert_eq!(front.stats_snapshot().log, None);
+        let settings = LogSettings {
+            console: false,
+            ..LogSettings::default()
+        };
+        let (subscriber, guard) = build_subscriber(&settings).unwrap();
+        front.install_log_counters(guard.counters());
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!("a warning");
+            tracing::warn!("another warning");
+            tracing::error!("an error");
+        });
+        front.publish_stats(time(1));
+        assert_eq!(
+            front.stats_snapshot().log,
+            Some(LogCounts {
+                warnings: 2,
+                errors: 1,
+                dropped: 0,
+            })
+        );
+    }
+
+    /// ENG-121, FXR-122: the world's effect figures show from the F10 after they are recorded, and are absent
+    /// outside the world.
+    #[test]
+    fn eng_121_effect_figures_show_in_the_world_and_are_absent_outside_it() {
+        let mut front = front();
+        front.record_effect_stats((3, 1));
+        front.publish_stats(time(0));
+        assert_eq!(front.stats_snapshot().effects, None, "not in the world");
+        front.world_entities = Some(WorldEntities::new(&front.content.profile, 14));
+        front.record_effect_stats((3, 1));
+        front.publish_stats(time(1));
+        let shown = Some(EffectFigures { live: 3, refused: 1 });
+        assert_eq!(front.stats_snapshot().effects, shown);
+        // Sampled with the gauges: a frame that records none keeps them.
+        front.publish_stats(time(2));
+        assert_eq!(front.stats_snapshot().effects, shown);
+        front.world_entities = None;
+        front.publish_stats(time(3));
+        assert_eq!(front.stats_snapshot().effects, None);
     }
 }

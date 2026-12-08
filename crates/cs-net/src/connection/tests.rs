@@ -10,6 +10,8 @@ use tokio::time::advance;
 
 use super::*;
 
+mod batch;
+
 #[test]
 fn outbound_pressure_drops_only_unreliable_and_counts_drops() {
     let outbox = Outbox::new(4, Duration::from_secs(5));

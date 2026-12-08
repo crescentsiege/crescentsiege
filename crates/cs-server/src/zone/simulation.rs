@@ -638,7 +638,6 @@ impl Simulation {
         }
     }
 
-    #[cfg(unix)]
     pub(crate) async fn set_account_gm_level(&self, account: AccountId, level: GmLevel) {
         let entry = self
             .sessions
@@ -653,7 +652,6 @@ impl Simulation {
         }
     }
 
-    #[cfg(any(unix, feature = "test-hooks"))]
     pub(crate) async fn update_gm_level(
         &self,
         world: WorldId,

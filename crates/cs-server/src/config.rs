@@ -413,8 +413,9 @@ pub fn registry() -> Result<Registry, config::Error> {
             "run/cs-server.sock",
             "Local status and live admin socket. A relative path set in a file is taken from that \
              file's directory; the default sits in a run/ directory next to the database. The \
-             server creates its directory owner-only (0700) and the socket 0600. Empty disables \
-             it (SRV-031; specs/45 section 4). Unix only.",
+             server creates its directory owner-only (0700) and the socket 0600. On Windows the \
+             server answers on a local named pipe named after this path instead, and creates \
+             nothing at the path. Empty disables it (SRV-031; specs/45 section 4).",
         ),
         Key::new(
             "server",

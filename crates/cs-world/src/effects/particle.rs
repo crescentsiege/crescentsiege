@@ -326,11 +326,7 @@ impl PartBehavior for Particles {
                 return false;
             };
             let life = slot.dimensions.life;
-            let end = if self.asset.keys.is_empty() {
-                context.common.fade_in + life + context.common.fade_out
-            } else {
-                life
-            };
+            let end = particle_end(&self.asset, context.common, life);
             if particle.age >= end {
                 slot.end(&self.asset, random);
                 self.free.push_back(index);
@@ -346,11 +342,35 @@ impl PartBehavior for Particles {
         self.alive.is_empty()
     }
 
+    /// Each live particle's quad again, from its current state and the frame's camera; one past its end age is hidden
+    /// until the next step ends it (ENG-012, Q-1642).
+    fn refresh(&mut self, _state: PartState, context: PartContext<'_>) {
+        for &index in &self.alive {
+            let Some(slot) = self.slots.get_mut(index) else {
+                continue;
+            };
+            let life = slot.dimensions.life;
+            let end = particle_end(&self.asset, context.common, life);
+            if let Some(particle) = &mut slot.live {
+                if particle.age >= end {
+                    particle.hidden = true;
+                } else {
+                    particle.build(&self.asset, context, life);
+                }
+            }
+        }
+    }
+
     fn draw(&self, _state: PartState, context: PartContext<'_>, sink: &mut dyn PrimitiveSink) {
         if self.limit(context) == 0 {
             return;
         }
-        for particle in self.slots.iter().filter_map(|slot| slot.live.as_ref()) {
+        for particle in self
+            .slots
+            .iter()
+            .filter_map(|slot| slot.live.as_ref())
+            .filter(|particle| !particle.hidden)
+        {
             let [a, b, c, _] = particle.vertices;
             let distance = context
                 .frame
@@ -382,6 +402,8 @@ struct Particle {
     drop: f32,
     vertices: [EffectVertex; 4],
     frame: usize,
+    /// Past its end age at the draw pass's rebuild; the next step ends it.
+    hidden: bool,
 }
 
 impl Particle {
@@ -430,23 +452,29 @@ impl Particle {
                 colour: [0; 4],
             }; 4],
             frame: 0,
+            hidden: false,
         }
     }
 
-    fn step(&mut self, asset: &ParticlePart, context: PartContext<'_>, life: f32, dt: f32) {
+    /// The quad for the particle's current state, seen from the frame's camera.
+    fn build(&mut self, asset: &ParticlePart, context: PartContext<'_>, life: f32) {
         let center = self.anchor + rotation(self.axis, self.spin) * self.offset - Vec3::Y * self.drop;
         let camera = context.frame.camera;
         let orientation = orientation(asset, camera, center);
         let size = (Vec2::splat(self.size) + Vec2::from(asset.grow) * self.age).max(Vec2::ZERO);
         let turn = orientation * Mat3::from_rotation_z(asset.texture_spin * self.age);
-        self.offset += self.velocity * dt;
         let colour = colour(asset, context.common, self.age, life);
         self.vertices = QUAD_CORNERS.map(|(corner, uv)| EffectVertex {
             position: center + turn * (corner * size).extend(0.0),
             uv,
             colour,
         });
+    }
 
+    /// Draws the quad from the state before the step, then advances by `dt`.
+    fn step(&mut self, asset: &ParticlePart, context: PartContext<'_>, life: f32, dt: f32) {
+        self.build(asset, context, life);
+        self.offset += self.velocity * dt;
         self.spin += asset.particle_spin * dt;
         self.drop_speed += asset.gravity * dt;
         self.drop += self.drop_speed * dt;
@@ -464,6 +492,15 @@ fn orientation(asset: &ParticlePart, camera: &EffectCamera, center: Vec3) -> Mat
         Mat3::IDENTITY
     } else {
         Mat3::from_rotation_y(back.x.atan2(back.z))
+    }
+}
+
+/// The age at which a particle of lifetime `life` ends.
+fn particle_end(asset: &ParticlePart, common: &PartCommon, life: f32) -> f32 {
+    if asset.keys.is_empty() {
+        common.fade_in + life + common.fade_out
+    } else {
+        life
     }
 }
 

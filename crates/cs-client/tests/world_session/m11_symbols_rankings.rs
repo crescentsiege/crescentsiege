@@ -397,6 +397,70 @@ symbol.preview_gap=5",
     );
 }
 
+// CSC-084, LAY-002, Q-1646: the character window's model shows exactly over `area_chr`, at that area's place in the
+// layout's drawing order: a layout image before the area draws under it, one after the area draws over it, and the
+// crest beside the name still draws after every layout control.
+#[test]
+fn t_csc_084_character_model_keeps_its_area_and_place_in_the_drawing_order() {
+    const BACK: &str = "texture/fixture-symbol-back.ktx2";
+    const FRAME: &str = "texture/fixture-symbol-frame.ktx2";
+    let mut source = profile_source(PROFILE, false);
+    let path = "ui/clans/symbol_preview_char.cslayout";
+    let mut window = layout::read(&source.read(path, cs_profile::MAX_FILE_BYTES).unwrap()).unwrap();
+    let image = |id: &str, rect, texture: &str| {
+        let kind = NodeKind::Image {
+            texture: Some(texture.into()),
+            uv: [0.0, 0.0, 1.0, 1.0],
+            animated: false,
+            fps: 0.0,
+        };
+        node(id, rect, kind, vec![])
+    };
+    let at = window
+        .root
+        .children
+        .iter()
+        .position(|child| child.id == "area_chr")
+        .unwrap();
+    window
+        .root
+        .children
+        .insert(at + 1, image("img_frame", [0, 0, 60, 20], FRAME));
+    window
+        .root
+        .children
+        .insert(at, image("img_back", [0, 0, 310, 160], BACK));
+    source.insert(path, layout::write(&window).unwrap());
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("settings/symbols");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("crest.png"), png(8, 8, &[84, 40, 20, 200].repeat(64))).unwrap();
+    let (mut front, mut clock, _) = session(WorldScript::new(OWN).at(0, own_symbol(0)), &source, temp.path());
+    pressed(&mut front, &mut clock, KeyCode::KeyY);
+    click(&mut front, &mut clock, "symbol_source", "btn_png");
+    click(&mut front, &mut clock, "symbol_preview", "btn_ok");
+    assert!(visible(&front, "symbol_preview_char"));
+    let area = ui_node(&front, "symbol_preview_char", "area_chr").rect;
+    let mut draw = UiDrawList::default();
+    front.draw_ui(&mut draw);
+    let index = |asset: &str| {
+        let found: Vec<_> = (0..draw.quads.len())
+            .filter(|&index| draw.quads[index].texture.asset_id() == Some(asset))
+            .collect();
+        let [index] = found[..] else {
+            panic!("one {asset} quad, not {found:?}");
+        };
+        index
+    };
+    let model = index("@symbol-preview-character");
+    // The model is shown whole over its area and nowhere else.
+    assert_eq!(draw.quads[model].rect, area.map(|n| n as f32));
+    assert_eq!(draw.quads[model].uv, [0.0, 0.0, 1.0, 1.0]);
+    assert!(index(BACK) < model);
+    assert!(model < index(FRAME));
+    assert!(index(FRAME) < index("@symbol-preview"));
+}
+
 #[test]
 fn t_csc_07_register_png_bmp_tga_and_cache_uploaded_pixels() {
     for (button, label, file, good, bad) in [

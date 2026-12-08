@@ -2034,10 +2034,18 @@ fn t_m2_synthetic_world_fly_through() {
             .iter()
             .find(|entry| entry.id.as_str() == "textures/seq_frame_0.ktx2")
             .unwrap();
+        // The zone's flag texture. ENG-056 draws its stand-in, so the frames render, but the run still reports
+        // the zone as failed and names the texture in its own line, not only in the log (T-ZON-14).
         fs::remove_file(blobs.blob_path(texture.hash)).unwrap();
         let failed = run("all", "1");
-        assert!(!failed.status.success());
-        assert!(String::from_utf8_lossy(&failed.stderr).contains("textures/seq_frame_0.ktx2"));
+        let stderr = String::from_utf8_lossy(&failed.stderr);
+        assert!(!failed.status.success(), "{stderr}");
+        assert!(
+            stderr.contains(
+                "failed zone 1 zones/synthetic.cszone: assets failed to load: textures/seq_frame_0.ktx2\n"
+            ),
+            "{stderr}"
+        );
         assert!(String::from_utf8_lossy(&failed.stdout).contains("0 zone(s) passed, 1 failed"));
     });
 }

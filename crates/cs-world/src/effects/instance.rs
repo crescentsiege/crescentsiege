@@ -27,6 +27,7 @@ pub struct EffectRandom {
     pcg: Pcg32,
     steps: NonZeroU32,
     replay: Option<DrawReplay>,
+    draws: u64,
 }
 
 type DrawReplay = Box<dyn FnMut(NonZeroU32) -> u32>;
@@ -37,6 +38,7 @@ impl std::fmt::Debug for EffectRandom {
             .field("pcg", &self.pcg)
             .field("steps", &self.steps)
             .field("replaying", &self.replay.is_some())
+            .field("draws", &self.draws)
             .finish()
     }
 }
@@ -47,7 +49,13 @@ impl EffectRandom {
             pcg: Pcg32::new(seed, stream),
             steps,
             replay: None,
+            draws: 0,
         }
+    }
+
+    /// How many numbers the source has drawn.
+    pub fn draws(&self) -> u64 {
+        self.draws
     }
 
     /// Feeds numeric comparisons the same integer draws as the reference evaluator (MAP-166).
@@ -58,6 +66,7 @@ impl EffectRandom {
     }
 
     pub fn rand_int(&mut self, bound: NonZeroU32) -> u32 {
+        self.draws += 1;
         let generated = self.pcg.integer(bound.get());
         self.replay
             .as_mut()
@@ -202,6 +211,11 @@ impl<R> Instance<R> {
         self.clock
     }
 
+    /// How many random numbers the instance has drawn (FXR-004).
+    pub fn random_draws(&self) -> u64 {
+        self.random.draws()
+    }
+
     pub fn serial(&self) -> u64 {
         self.serial
     }
@@ -277,6 +291,18 @@ impl<R> Instance<R> {
         }
         for (part, asset) in self.parts.iter_mut().zip(&self.asset.parts) {
             part.advance(&asset.common, self.placement, frame, dt, &mut self.random);
+        }
+    }
+
+    /// The draw pass's rebuild of the instance's draw data from its current state and the frame's camera (ENG-012,
+    /// Q-1642): unlike an [`Self::update`] by 0 it advances no clock, draws no random number, emits, grows and starts
+    /// nothing, so an instance started since its last step stays unstarted until the next.
+    pub fn refresh(&mut self, frame: EffectFrame<'_>) {
+        if self.life == InstanceLife::Dead {
+            return;
+        }
+        for (part, asset) in self.parts.iter_mut().zip(&self.asset.parts) {
+            part.refresh(&asset.common, self.placement, frame);
         }
     }
 
@@ -512,6 +538,13 @@ impl<R> EffectRuntime<R> {
         for instance in &mut self.requests {
             before_update(instance);
             instance.update(dt, frame, self.dying_timeout);
+        }
+    }
+
+    /// [`Instance::refresh`] for every request (ENG-012, Q-1642).
+    pub fn refresh_requests(&mut self, frame: EffectFrame<'_>) {
+        for instance in &mut self.requests {
+            instance.refresh(frame);
         }
     }
 

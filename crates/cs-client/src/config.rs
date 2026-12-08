@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use cs_client::front::FrameLimits;
 use cs_client::net::{MIB, NetConfig};
+use cs_engine::assets::manager::{AssetConfig, Budget};
 use cs_platform::config::{self, Config, Key, Kind, Registry, Source, Value};
 use cs_platform::log::LogSettings;
 use cs_platform::paths::Paths;
@@ -139,13 +140,14 @@ pub fn registry() -> Result<Registry, config::Error> {
             .into_iter()
             .chain(frame_keys())
             .chain(net_keys())
+            .chain(asset_keys())
             .chain(cs_render::settings::config_keys()),
     )
 }
 
 // ENG-048, ENG-068, ENG-070, ENG-092: the frame thread's F3 and F4 limits and its late-sound limit (ENG-140), read
 // by `frame_limits` and `ClientSettings::from_config`.
-fn frame_keys() -> [Key; 7] {
+fn frame_keys() -> [Key; 8] {
     [
         Key::new(
             "engine",
@@ -161,6 +163,14 @@ fn frame_keys() -> [Key; 7] {
             Kind::Float(1.0..=100.0),
             "25.0",
             "Milliseconds F3 may spend applying finished tasks in a loading context (ENG-048).",
+        ),
+        Key::new(
+            "engine",
+            "upload_loading_mib",
+            Kind::Integer(8..=4_096),
+            "256",
+            "MiB a frame may upload to the GPU in a loading context; in play render.upload_budget_mib applies \
+             (ENG-048).",
         ),
         Key::new(
             "engine",
@@ -201,9 +211,15 @@ fn frame_keys() -> [Key; 7] {
     ]
 }
 
-/// F3's apply budgets and F4's dispatch limits from the keys of `frame_keys` (ENG-140).
+/// F3's apply and upload budgets and F4's dispatch limits from the keys of `frame_keys` and REN-003's
+/// `render.upload_budget_mib` (ENG-048, ENG-140).
 fn frame_limits(cfg: &Config) -> Result<FrameLimits, String> {
     let millis = |key: &str| get_float(cfg, key).map(millis_to_duration);
+    let mib = |key: &str| {
+        usize::try_from(get_integer(cfg, key)?)
+            .map(|count| count.saturating_mul(MIB))
+            .map_err(|_| format!("{key} out of range"))
+    };
     Ok(FrameLimits {
         apply: millis("engine.apply_ms")?,
         apply_loading: millis("engine.apply_loading_ms")?,
@@ -212,6 +228,8 @@ fn frame_limits(cfg: &Config) -> Result<FrameLimits, String> {
         dispatch: millis("engine.dispatch_ms")?,
         dispatch_loading: millis("engine.dispatch_loading_ms")?,
         sound_late_max: seconds_to_duration(get_float(cfg, "engine.sound_late_max")?),
+        upload: mib("render.upload_budget_mib")?,
+        upload_loading: mib("engine.upload_loading_mib")?,
     })
 }
 
@@ -277,6 +295,113 @@ fn net_config(cfg: &Config) -> Result<NetConfig, String> {
     })
 }
 
+// ENG-061, ENG-062, ENG-065: the asset manager's keep time, entry limit and memory budgets (ENG-140), read by
+// `asset_config`.
+fn asset_keys() -> impl Iterator<Item = Key> {
+    [
+        Key::new(
+            "assets",
+            "keep_s",
+            Kind::Float(0.0..=600.0),
+            "10.0",
+            "Seconds an unreferenced asset stays loaded, unless its holder asked for longer (ENG-062).",
+        ),
+        Key::new(
+            "assets",
+            "max_entries",
+            Kind::Integer(4_096..=1_048_576),
+            "131072",
+            "Asset entries the asset manager holds at most; a request for a new one beyond it fails with `limit` \
+             (ENG-065).",
+        ),
+    ]
+    .into_iter()
+    .chain(MEMORY_KEYS.map(|(name, default, description, _)| {
+        Key::new("memory", name, Kind::Integer(16..=65_536), default, description)
+    }))
+}
+
+/// The `memory.*_mib` keys (ENG-061): name, default, description and the budget each sizes.
+const MEMORY_KEYS: [(&str, &str, &str, Budget); 11] = [
+    (
+        "texture_mib",
+        "1536",
+        "MiB budget of textures (ENG-061).",
+        Budget::Texture,
+    ),
+    (
+        "mesh_mib",
+        "512",
+        "MiB budget of meshes and parts (ENG-061).",
+        Budget::Mesh,
+    ),
+    (
+        "character_mib",
+        "256",
+        "MiB budget of skeletons, animations, characters and plugs (ENG-061).",
+        Budget::Character,
+    ),
+    (
+        "terrain_mib",
+        "256",
+        "MiB budget of terrain (ENG-061).",
+        Budget::Terrain,
+    ),
+    ("zone_mib", "128", "MiB budget of zones (ENG-061).", Budget::Zone),
+    (
+        "effect_mib",
+        "128",
+        "MiB budget of effects (ENG-061).",
+        Budget::Effect,
+    ),
+    (
+        "sound_mib",
+        "256",
+        "MiB budget of decoded sounds (ENG-061).",
+        Budget::Sound,
+    ),
+    (
+        "stream_mib",
+        "32",
+        "MiB budget of music and streamed ambience: demuxing state and stream buffers (ENG-061).",
+        Budget::Stream,
+    ),
+    (
+        "ui_mib",
+        "128",
+        "MiB budget of layouts and fonts (ENG-061).",
+        Budget::Ui,
+    ),
+    (
+        "data_mib",
+        "256",
+        "MiB budget of tables, strings, the profile, scripts, environments and raw data (ENG-061).",
+        Budget::Data,
+    ),
+    (
+        "renderer_mib",
+        "512",
+        "MiB budget of the renderer's own targets, buffers, placeholders and pipelines (ENG-061).",
+        Budget::Renderer,
+    ),
+];
+
+/// The asset manager's limits from the keys of `asset_keys` (ENG-140).
+fn asset_config(cfg: &Config) -> Result<AssetConfig, String> {
+    let keep = seconds_to_duration(get_float(cfg, "assets.keep_s")?);
+    let max_entries = usize::try_from(get_integer(cfg, "assets.max_entries")?)
+        .map_err(|_| "assets.max_entries out of range".to_owned())?;
+    let mut config = AssetConfig::default()
+        .with_keep(keep)
+        .with_max_entries(max_entries);
+    for (name, _, _, budget) in MEMORY_KEYS {
+        let key = format!("memory.{name}");
+        let mib = u64::try_from(get_integer(cfg, &key)?).map_err(|_| format!("{key} out of range"))?;
+        config = config.with_budget(budget, mib.saturating_mul(cs_engine::assets::manager::MIB));
+    }
+    Ok(config)
+}
+
 /// Returns `paths.settings().join("client.toml")` unless the file does not exist.
 ///
 /// Missing files return `None` so startup falls back to defaults. Any other metadata error
@@ -316,6 +441,8 @@ pub struct ClientSettings {
     pub frame_limits: FrameLimits,
     /// How long F3 may wait in a loading context, `engine.loading_wait_ms` (ENG-070).
     pub loading_wait: Duration,
+    /// The asset manager's keep time, entry limit and budgets: `assets.*` and `memory.*_mib` (ENG-061 to ENG-065).
+    pub assets: AssetConfig,
 }
 
 impl ClientSettings {
@@ -379,6 +506,7 @@ impl ClientSettings {
             tasks,
             frame_limits: frame_limits(cfg)?,
             loading_wait: millis_to_duration(get_float(cfg, "engine.loading_wait_ms")?),
+            assets: asset_config(cfg)?,
         })
     }
 
@@ -443,9 +571,9 @@ fn get_float(cfg: &Config, key: &str) -> Result<f64, String> {
 }
 
 /// Seconds to a [`Duration`], rounded to whole nanoseconds so that 0.05 s is exactly 50 ms and the ENG-031
-/// comparison (in nanoseconds) sees the value as written. `seconds` is finite and in a key's range: at most 60.
+/// comparison (in nanoseconds) sees the value as written. `seconds` is finite and in a key's range: at most 600.
 fn seconds_to_duration(seconds: f64) -> Duration {
-    // In range, seconds × 10⁹ is at most 6 × 10¹⁰, well inside u64 and exact to the nanosecond.
+    // In range, seconds × 10⁹ is at most 6 × 10¹¹, well inside u64 and exact to the nanosecond.
     Duration::from_nanos((seconds * 1e9).round() as u64)
 }
 
@@ -732,8 +860,9 @@ mod tests {
         }
     }
 
-    /// ENG-048, ENG-070, ENG-092, ENG-140: F3's apply budgets and loading wait and F4's dispatch limits load with
-    /// their defaults, accept their range ends, and refuse values outside them at start-up.
+    /// ENG-048, ENG-070, ENG-092, ENG-140: F3's apply budgets, its upload budgets (`engine.upload_loading_mib`, and
+    /// REN-003's `render.upload_budget_mib` in play) and loading wait and F4's dispatch limits load with their
+    /// defaults, accept their range ends, and refuse values outside them at start-up.
     #[test]
     fn eng_140_frame_limit_keys_have_their_defaults_and_ranges() {
         let defaults = load(&[]).unwrap();
@@ -744,8 +873,11 @@ mod tests {
             dispatch: Duration::from_millis(2),
             dispatch_loading: Duration::from_millis(8),
             sound_late_max: Duration::from_millis(500),
+            upload: 32 * MIB,
+            upload_loading: 256 * MIB,
         };
         assert_eq!(defaults.frame_limits, expected);
+        assert_eq!(defaults.frame_limits.upload, defaults.render.upload_budget);
         assert_eq!(FrameLimits::DEFAULT, expected);
         assert_eq!(defaults.loading_wait, Duration::from_millis(30));
         assert_eq!(cs_engine::loading::Loading::DEFAULT_WAIT, defaults.loading_wait);
@@ -758,6 +890,8 @@ mod tests {
                     "engine.dispatch_max=1",
                     "engine.dispatch_ms=0.1",
                     "engine.dispatch_loading_ms=0.1",
+                    "engine.upload_loading_mib=8",
+                    "render.upload_budget_mib=1",
                 ],
                 FrameLimits {
                     apply: Duration::from_micros(100),
@@ -766,6 +900,8 @@ mod tests {
                     dispatch: Duration::from_micros(100),
                     dispatch_loading: Duration::from_micros(100),
                     sound_late_max: Duration::from_millis(500),
+                    upload: MIB,
+                    upload_loading: 8 * MIB,
                 },
                 Duration::from_millis(1),
             ),
@@ -777,6 +913,8 @@ mod tests {
                     "engine.dispatch_max=65536",
                     "engine.dispatch_ms=50",
                     "engine.dispatch_loading_ms=100",
+                    "engine.upload_loading_mib=4096",
+                    "render.upload_budget_mib=1024",
                 ],
                 FrameLimits {
                     apply: Duration::from_millis(50),
@@ -785,6 +923,8 @@ mod tests {
                     dispatch: Duration::from_millis(50),
                     dispatch_loading: Duration::from_millis(100),
                     sound_late_max: Duration::from_millis(500),
+                    upload: 1_024 * MIB,
+                    upload_loading: 4_096 * MIB,
                 },
                 Duration::from_millis(100),
             ),
@@ -807,6 +947,9 @@ mod tests {
             "engine.dispatch_ms=51",
             "engine.dispatch_loading_ms=0.09",
             "engine.dispatch_loading_ms=101",
+            "engine.upload_loading_mib=7",
+            "engine.upload_loading_mib=4097",
+            "engine.upload_loading_mib=16.5",
         ] {
             let error = load(&[value]).unwrap_err();
             let key = value.split('=').next().unwrap_or_default();
@@ -880,6 +1023,82 @@ mod tests {
         }
     }
 
+    /// ENG-061, ENG-062, ENG-065, ENG-140: `assets.keep_s`, `assets.max_entries` and the eleven `memory.*_mib`
+    /// keys load with their defaults into the asset manager's limits, accept their range ends, and refuse values
+    /// outside them at start-up.
+    #[test]
+    fn eng_140_asset_and_memory_keys_have_their_defaults_and_ranges() {
+        let defaults = load(&[]).unwrap().assets;
+        assert_eq!(defaults, AssetConfig::default());
+        assert_eq!(defaults.keep(), Duration::from_secs(10));
+        assert_eq!(defaults.max_entries(), 131_072);
+        for budget in Budget::ALL {
+            assert_eq!(
+                defaults.budget(budget),
+                u64::from(budget.default_mib()) << 20,
+                "{}",
+                budget.name()
+            );
+        }
+        let names: Vec<String> = MEMORY_KEYS
+            .iter()
+            .map(|(name, _, _, budget)| {
+                assert_eq!(*name, format!("{}_mib", budget.name()));
+                format!("memory.{name}")
+            })
+            .collect();
+        assert_eq!(names.len(), Budget::ALL.len());
+
+        let low: Vec<String> = ["assets.keep_s=0", "assets.max_entries=4096"]
+            .into_iter()
+            .map(str::to_owned)
+            .chain(names.iter().map(|key| format!("{key}=16")))
+            .collect();
+        let low = load(&low.iter().map(String::as_str).collect::<Vec<_>>())
+            .unwrap()
+            .assets;
+        assert_eq!(low.keep(), Duration::ZERO);
+        assert_eq!(low.max_entries(), 4_096);
+        let high: Vec<String> = ["assets.keep_s=600", "assets.max_entries=1048576"]
+            .into_iter()
+            .map(str::to_owned)
+            .chain(names.iter().map(|key| format!("{key}=65536")))
+            .collect();
+        let high = load(&high.iter().map(String::as_str).collect::<Vec<_>>())
+            .unwrap()
+            .assets;
+        assert_eq!(high.keep(), Duration::from_secs(600));
+        assert_eq!(high.max_entries(), 1_048_576);
+        for budget in Budget::ALL {
+            assert_eq!(low.budget(budget), 16 << 20, "{}", budget.name());
+            assert_eq!(high.budget(budget), 65_536 << 20, "{}", budget.name());
+        }
+        // Each budget's key sizes its own budget.
+        let sound = load(&["memory.sound_mib=100", "assets.keep_s=2.5"])
+            .unwrap()
+            .assets;
+        assert_eq!(sound.budget(Budget::Sound), 100 << 20);
+        assert_eq!(sound.budget(Budget::Stream), 32 << 20);
+        assert_eq!(sound.keep(), Duration::from_millis(2_500));
+
+        let mut refused = vec![
+            "assets.keep_s=-0.1".to_owned(),
+            "assets.keep_s=600.5".to_owned(),
+            "assets.max_entries=4095".to_owned(),
+            "assets.max_entries=1048577".to_owned(),
+            "assets.max_entries=5000.5".to_owned(),
+        ];
+        for key in &names {
+            refused.push(format!("{key}=15"));
+            refused.push(format!("{key}=65537"));
+        }
+        for value in &refused {
+            let error = load(&[value]).unwrap_err();
+            let key = value.split('=').next().unwrap_or_default();
+            assert!(error.contains(key), "{value}: {error}");
+        }
+    }
+
     #[test]
     fn arch_061_schema_lists_declared_keys() {
         let reg = registry().unwrap();
@@ -919,6 +1138,19 @@ mod tests {
             "engine.dispatch_max",
             "engine.dispatch_ms",
             "engine.dispatch_loading_ms",
+            "assets.keep_s",
+            "assets.max_entries",
+            "memory.texture_mib",
+            "memory.mesh_mib",
+            "memory.character_mib",
+            "memory.terrain_mib",
+            "memory.zone_mib",
+            "memory.effect_mib",
+            "memory.sound_mib",
+            "memory.stream_mib",
+            "memory.ui_mib",
+            "memory.data_mib",
+            "memory.renderer_mib",
         ] {
             assert!(schema.contains(key), "schema missing {key}:\n{schema}");
         }

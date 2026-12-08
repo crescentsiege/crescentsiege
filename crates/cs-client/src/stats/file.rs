@@ -21,10 +21,13 @@ use std::{
 
 use cs_engine::tasks::{Owner, QUIT_GRACE, Serial, TaskClass, TaskSender};
 
-use super::{StatsSnapshot, overlay::state_name};
+use cs_engine::assets::manager::{AssetState, Reason};
 
-/// The columns in ENG-121's order: frame, render, memory, assets, network, entities, audio. Groups the client has no
-/// source for yet (ENG-121's trace note) have no column; a column whose figure is not measured this session is empty.
+use super::{MANAGED_BUDGETS, MANAGED_KINDS, StatsSnapshot, overlay::state_name};
+
+/// The columns in ENG-121's order: frame, render, memory, assets, tasks, network, entities, effects, audio, log.
+/// Figures the client has no source for yet (ENG-121's trace note) have no column; a column whose figure is not
+/// measured this session is empty.
 pub const COLUMNS: &[&str] = &[
     "second",
     "frame_fps",
@@ -72,10 +75,38 @@ pub const COLUMNS: &[&str] = &[
     "render_gpu_worldui_ms",
     "render_gpu_screenui_ms",
     "render_gpu_display_ms",
+    "memory_sound_charge_bytes",
+    "memory_sound_referenced_bytes",
+    "memory_sound_budget_bytes",
+    "memory_sound_over_budget",
     "memory_gpu_allocated_bytes",
     "assets_texture_loading",
     "assets_texture_ready",
     "assets_texture_failed",
+    "assets_sound_queued",
+    "assets_sound_loading",
+    "assets_sound_ready",
+    "assets_sound_failed",
+    "assets_failures_missing",
+    "assets_failures_kind",
+    "assets_failures_read",
+    "assets_failures_size",
+    "assets_failures_hash",
+    "assets_failures_invalid",
+    "assets_failures_dependency",
+    "assets_failures_limit",
+    "assets_failures_queue_full",
+    "assets_failures_internal",
+    "assets_evictions",
+    "assets_late_sounds_dropped",
+    "tasks_queued_blocking",
+    "tasks_queued_high",
+    "tasks_queued_normal",
+    "tasks_queued_low",
+    "tasks_busy_workers",
+    "tasks_results_waiting",
+    "tasks_inflight_bytes",
+    "tasks_refusals",
     "network_connection",
     "network_messages_in_per_s",
     "network_messages_out_per_s",
@@ -87,8 +118,13 @@ pub const COLUMNS: &[&str] = &[
     "entities_store_size",
     "entities_unknown_ignored",
     "entities_refused_spawns",
+    "effects_live_instances",
+    "effects_refused",
     "audio_playing_voices",
     "audio_stolen_voices",
+    "log_warnings",
+    "log_errors",
+    "log_dropped_lines",
 ];
 
 /// The header line, without its line end.
@@ -135,10 +171,41 @@ pub fn line(second: u64, snapshot: &StatsSnapshot) -> String {
     for time in passes {
         cells.float(time);
     }
+    // ENG-060, ENG-061, ENG-065: the managed kinds' budgets (MANAGED_BUDGETS): charge, referenced charge, size and
+    // over-budget flag (1 or 0).
+    let assets = snapshot.assets.as_ref();
+    for budget in MANAGED_BUDGETS {
+        let charge = assets.map(|assets| assets.charge(budget));
+        cells.int(charge.map(|charge| charge.charge));
+        cells.int(charge.map(|charge| charge.referenced));
+        cells.int(assets.map(|assets| assets.budget(budget)));
+        cells.int(assets.map(|assets| u64::from(assets.over_budget(budget))));
+    }
     cells.int(gauges.gpu_memory);
     cells.int(gauges.textures.map(|textures| textures.loading));
     cells.int(gauges.textures.map(|textures| textures.ready));
     cells.int(gauges.textures.map(|textures| textures.failed));
+    // ENG-051: the managed kinds' entries per state (MANAGED_KINDS).
+    for kind in MANAGED_KINDS {
+        for state in AssetState::ALL {
+            cells.int(assets.map(|assets| assets.entries(kind, state)));
+        }
+    }
+    // ENG-055: failures by reason. The last failed IDs are a list, which the overlay shows and a CSV cell does not.
+    for reason in Reason::ALL {
+        cells.int(assets.map(|assets| assets.failures(reason)));
+    }
+    // ENG-064: entries released over budget.
+    cells.int(assets.map(cs_engine::assets::manager::AssetStats::evictions));
+    cells.int(snapshot.late_sounds);
+    let tasks = snapshot.tasks;
+    for class in 0..4 {
+        cells.int(tasks.and_then(|tasks| tasks.queued.get(class).copied()));
+    }
+    cells.int(tasks.map(|tasks| tasks.busy));
+    cells.int(tasks.map(|tasks| tasks.results));
+    cells.int(tasks.map(|tasks| tasks.inflight_bytes));
+    cells.int(tasks.map(|tasks| tasks.refusals));
     let network = &snapshot.network;
     let transport = network.transport;
     cells.text(Some(network.connection.name()));
@@ -154,8 +221,14 @@ pub fn line(second: u64, snapshot: &StatsSnapshot) -> String {
     cells.int(entities.map(|entities| entities.store));
     cells.int(entities.map(|entities| entities.unknown));
     cells.int(entities.map(|entities| entities.refused));
+    cells.int(snapshot.effects.map(|effects| effects.live));
+    cells.int(snapshot.effects.map(|effects| effects.refused));
     cells.int(snapshot.voices.map(|(playing, _)| playing));
     cells.int(snapshot.voices.map(|(_, stolen)| stolen));
+    let log = snapshot.log;
+    cells.int(log.map(|log| log.warnings));
+    cells.int(log.map(|log| log.errors));
+    cells.int(log.map(|log| log.dropped));
     cells.0
 }
 
@@ -499,6 +572,20 @@ mod tests {
             refused: 0,
         });
         snapshot.voices = Some((6, 1));
+        snapshot.late_sounds = Some(2);
+        snapshot.tasks = Some(crate::stats::TaskStats {
+            queued: [1, 2, 3, 4],
+            busy: 2,
+            results: 5,
+            inflight_bytes: 65_536,
+            refusals: 0,
+        });
+        snapshot.effects = Some(crate::stats::EffectFigures { live: 14, refused: 3 });
+        snapshot.log = Some(crate::stats::LogCounts {
+            warnings: 7,
+            errors: 1,
+            dropped: 0,
+        });
         snapshot
     }
 
@@ -542,12 +629,173 @@ mod tests {
         assert_eq!(
             lines[1],
             "1,62.500000,16.000000,16.000000,17.000000,18.000000,0.250000,,,,,,,,,,,,,,,,3,1,0.500000,focused,\
-             60,300,1,2,3,4,4096,8192,5,,,,,,,,,,,,1048576,1,7,0,world,40,9,,,,,,12,2,0,6,1"
+             60,300,1,2,3,4,4096,8192,5,,,,,,,,,,,,,,,,1048576,1,7,0,,,,,,,,,,,,,,,,2,1,2,3,4,2,5,65536,0,world,40,9,,,,,,12,2,\
+             0,14,3,6,1,7,1,0"
         );
         // An empty snapshot leaves every unmeasured figure empty.
         let empty = line(9, &StatsSnapshot::default());
         assert_eq!(empty.split(',').count(), COLUMNS.len());
         assert!(empty.starts_with("9,0.000000,,,,,"), "{empty}");
+    }
+
+    /// ENG-121, ENG-122: late sounds (ENG-068) close the assets group; the tasks group follows it, before the
+    /// network group; the effects group comes between entities and audio, and the log group last. Columns before
+    /// them keep their names and order, and an unmeasured figure is an empty cell.
+    #[test]
+    fn eng_121_stats_file_has_late_sound_task_effect_and_log_columns_in_their_groups() {
+        let after = |column: &str, names: &[&str]| {
+            let start = COLUMNS.iter().position(|name| *name == column).unwrap() + 1;
+            assert_eq!(&COLUMNS[start..start + names.len()], names, "after {column}");
+        };
+        after(
+            "assets_failures_internal",
+            &[
+                "assets_evictions",
+                "assets_late_sounds_dropped",
+                "tasks_queued_blocking",
+                "tasks_queued_high",
+                "tasks_queued_normal",
+                "tasks_queued_low",
+                "tasks_busy_workers",
+                "tasks_results_waiting",
+                "tasks_inflight_bytes",
+                "tasks_refusals",
+                "network_connection",
+            ],
+        );
+        after(
+            "entities_refused_spawns",
+            &[
+                "effects_live_instances",
+                "effects_refused",
+                "audio_playing_voices",
+                "audio_stolen_voices",
+                "log_warnings",
+                "log_errors",
+                "log_dropped_lines",
+            ],
+        );
+        assert_eq!(COLUMNS.last(), Some(&"log_dropped_lines"));
+        let index = |name: &str| COLUMNS.iter().position(|column| *column == name).unwrap();
+        // The class columns follow `TaskClass::ALL`.
+        let queued = index("tasks_queued_blocking");
+        for (class, column) in cs_engine::tasks::TaskClass::ALL.iter().zip(&COLUMNS[queued..]) {
+            assert_eq!(*column, format!("tasks_queued_{}", class.name()));
+        }
+        let filled = line(1, &window(60, 16.0));
+        let cells: Vec<&str> = filled.split(',').collect();
+        let cell = |name: &str| cells[index(name)];
+        assert_eq!(cell("assets_late_sounds_dropped"), "2");
+        assert_eq!(cell("tasks_queued_low"), "4");
+        assert_eq!(cell("tasks_inflight_bytes"), "65536");
+        assert_eq!(cell("effects_live_instances"), "14");
+        assert_eq!(cell("effects_refused"), "3");
+        assert_eq!(cell("log_warnings"), "7");
+        assert_eq!(cell("log_dropped_lines"), "0");
+        let empty = line(1, &StatsSnapshot::default());
+        let cells: Vec<&str> = empty.split(',').collect();
+        let new = [
+            index("assets_late_sounds_dropped")..index("network_connection"),
+            index("effects_live_instances")..index("audio_playing_voices"),
+            index("log_warnings")..COLUMNS.len(),
+        ];
+        for range in new {
+            assert!(cells[range].iter().all(|cell| cell.is_empty()), "{empty}");
+        }
+    }
+
+    /// ENG-121, ENG-122: the managed budgets' charge, referenced charge, size and over-budget flag come first in the
+    /// memory group, before GPU memory; the managed kinds' entries per state, the failures per reason and the
+    /// evictions follow the texture entries in the assets group, in `AssetState::ALL` and `Reason::ALL` order.
+    /// Without the asset manager they are empty.
+    #[test]
+    fn eng_121_stats_file_has_the_asset_managers_columns_in_the_memory_and_assets_groups() {
+        use cs_engine::{
+            assets::manager::{AssetManager, AssetState, Reason, Request},
+            sounds::sound_reader,
+            tasks::{PoolConfig, TaskClass, TaskPool},
+        };
+
+        let index = |name: &str| COLUMNS.iter().position(|column| *column == name).unwrap();
+        let after = |column: &str, names: &[String]| {
+            let start = index(column) + 1;
+            assert_eq!(&COLUMNS[start..start + names.len()], names, "after {column}");
+        };
+        let memory = index("memory_sound_charge_bytes");
+        assert_eq!(COLUMNS[memory - 1], "render_gpu_display_ms");
+        after(
+            "memory_sound_charge_bytes",
+            &[
+                "memory_sound_referenced_bytes".into(),
+                "memory_sound_budget_bytes".into(),
+                "memory_sound_over_budget".into(),
+                "memory_gpu_allocated_bytes".into(),
+            ],
+        );
+        let states: Vec<String> = AssetState::ALL
+            .iter()
+            .map(|state| format!("assets_sound_{}", state.name()))
+            .collect();
+        after("assets_texture_failed", &states);
+        let reasons: Vec<String> = Reason::ALL
+            .iter()
+            .map(|reason| format!("assets_failures_{}", reason.name()))
+            .collect();
+        after("assets_sound_failed", &reasons);
+        after("assets_failures_internal", &["assets_evictions".into()]);
+
+        // Two sounds that fail `missing`: no release is mounted.
+        let pool = TaskPool::start(&PoolConfig::new(1, 1_024, 64).unwrap()).unwrap();
+        let assets = AssetManager::new(pool.sender());
+        let _held: Vec<_> = ["sound/a.flac", "sound/b.flac"]
+            .into_iter()
+            .map(|id| {
+                let request = Request::new(
+                    id.parse().unwrap(),
+                    cs_pack_core::AssetKind::Sound,
+                    TaskClass::High,
+                );
+                assets.request(request, &sound_reader())
+            })
+            .collect();
+        let snapshot = StatsSnapshot {
+            assets: Some(assets.stats()),
+            ..StatsSnapshot::default()
+        };
+        let filled = line(1, &snapshot);
+        let cells: Vec<&str> = filled.split(',').collect();
+        let cell = |name: &str| cells[index(name)];
+        assert_eq!(cell("memory_sound_charge_bytes"), "0");
+        assert_eq!(cell("memory_sound_referenced_bytes"), "0");
+        assert_eq!(cell("memory_sound_budget_bytes"), "268435456");
+        assert_eq!(cell("memory_sound_over_budget"), "0");
+        assert_eq!(cell("assets_evictions"), "0");
+        assert_eq!(cell("assets_sound_queued"), "0");
+        assert_eq!(cell("assets_sound_failed"), "2");
+        assert_eq!(cell("assets_failures_missing"), "2");
+        assert_eq!(cell("assets_failures_kind"), "0");
+        let empty = line(1, &StatsSnapshot::default());
+        let cells: Vec<&str> = empty.split(',').collect();
+        for range in [
+            memory..index("memory_gpu_allocated_bytes"),
+            index("assets_sound_queued")..index("assets_late_sounds_dropped"),
+        ] {
+            assert!(cells[range].iter().all(|cell| cell.is_empty()), "{empty}");
+        }
+
+        // ENG-064, ENG-065: a budget over its size, and an eviction.
+        let snapshot = StatsSnapshot {
+            assets: Some(crate::stats::tests::over_budget_assets()),
+            ..StatsSnapshot::default()
+        };
+        let over = line(1, &snapshot);
+        let cells: Vec<&str> = over.split(',').collect();
+        let cell = |name: &str| cells[index(name)];
+        assert_eq!(cell("memory_sound_charge_bytes"), "10");
+        assert_eq!(cell("memory_sound_referenced_bytes"), "10");
+        assert_eq!(cell("memory_sound_budget_bytes"), "8");
+        assert_eq!(cell("memory_sound_over_budget"), "1");
+        assert_eq!(cell("assets_evictions"), "1");
     }
 
     /// ENG-011, ENG-121: after F1 to F10, one column per world sub-step F6.1 to F6.6 holding its 1 s mean; empty for

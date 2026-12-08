@@ -122,6 +122,13 @@ impl EffectPlugInstance {
         }
     }
 
+    /// The draw pass's rebuild of the entries' draw data where the last update placed them (ENG-012, Q-1642).
+    pub fn refresh(&mut self, frame: EffectFrame<'_>) {
+        for entry in &mut self.entries {
+            entry.instance.refresh(frame);
+        }
+    }
+
     /// Stops the entries normally at the owner's death and disables subsequent periodic starts.
     pub fn stop(&mut self) {
         if self.stopped {

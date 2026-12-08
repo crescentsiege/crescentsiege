@@ -434,7 +434,6 @@ impl Wars {
         }
     }
 
-    #[cfg(unix)]
     pub(crate) fn reload_notices(&self) -> Result<(), ContentError> {
         self.notices.reload()
     }

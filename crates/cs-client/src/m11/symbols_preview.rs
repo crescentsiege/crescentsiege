@@ -6,7 +6,10 @@ use cs_formats::layout::Rect;
 use cs_render::{ColourPipeline, GpuDevice, wgpu};
 use cs_ui::draw::{UiDrawList, UiFilter, UiQuad, UiTexture};
 
-use crate::{front::FrontRuntime, items::preview::PreviewRequest};
+use crate::{
+    front::FrontRuntime,
+    items::preview::{AreaModel, PreviewRequest},
+};
 
 use super::{CHARACTER, CHARACTER_TEXTURE, PREVIEW, PREVIEW_TEXTURE};
 
@@ -95,6 +98,16 @@ impl FrontRuntime {
         };
         let root = self.ui.windows.window(self.clan_window(window)?)?.tree.root()?;
         let character = window == CHARACTER;
+        // CSC-084: the character model shows in `area_chr` at that area's place in the drawing order (LAY-002,
+        // Q-1646); the name and crest over it draw after the window's controls.
+        let model = character
+            .then(|| self.clan_node(CHARACTER, "area_chr"))
+            .flatten()
+            .map(|area| AreaModel {
+                root,
+                area,
+                quad: quad(CHARACTER_TEXTURE, rect.map(|coordinate| coordinate as f32)),
+            });
         let plate = character.then(|| {
             let size = self
                 .content
@@ -119,7 +132,12 @@ impl FrontRuntime {
                 scale: self.ui.windows.scale().factor() as f32,
             }
         });
-        Some(PreviewOverlay { root, rect, plate })
+        Some(PreviewOverlay {
+            root,
+            rect,
+            plate,
+            model,
+        })
     }
 }
 
@@ -128,6 +146,8 @@ pub(crate) struct PreviewOverlay {
     pub root: cs_ui::NodeId,
     rect: Rect,
     plate: Option<Plate>,
+    /// The character window's model, drawn with the window's controls rather than by [Self::draw].
+    pub model: Option<AreaModel>,
 }
 
 #[derive(Debug)]
@@ -146,7 +166,6 @@ impl PreviewOverlay {
             list.quads.push(quad(PREVIEW_TEXTURE, rect));
             return;
         };
-        list.quads.push(quad(CHARACTER_TEXTURE, rect));
         let Some(name) = &plate.name else { return };
         use cs_ui::text::{TextDraw, TextMetrics};
         let font = cs_formats::layout::Font {

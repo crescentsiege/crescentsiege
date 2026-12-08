@@ -2,7 +2,7 @@
 
 The M4 UI entry cases (UIS-034, UIS-061) are in [ime.md](ime.md).
 
-These need a person at a real desktop. Run them on each release OS (Windows, Linux, macOS) and
+These need a person at a real desktop. Run them on each release OS (Windows, Linux) and
 record the results in the table at the end. The automated parts run in CI: the unit tests in
 `crates/cs-platform/tests/` and the smoke test (`cs-client --smoke-test 120`).
 
@@ -13,8 +13,6 @@ record the results in the table at the end. The automated parts run in CI: the u
 2. Start it from a terminal with the input log on, so you can read the events:
    `target/release/cs-client --input-log`
 3. The test keys below are **physical** keys: they sit in the same place on every layout.
-   On macOS laptops hold `Fn` with the F-keys (or turn on "Use F1, F2, etc. keys as standard
-   function keys").
 
 | Key | Action |
 |---|---|
@@ -53,18 +51,16 @@ On a fresh machine of each OS, logged in as a normal (non-administrator) user:
 4. With two monitors, drag the window to the second monitor and repeat F3 and F4: full screen
    uses the monitor the window is on.
 5. Minimise the window. The log shows `RenderingChanged { rendering: false }`. Watch GPU use for
-   10 seconds (Windows: Task Manager > Performance > GPU; macOS: Activity Monitor > Window > GPU
-   History; Linux: `nvidia-smi -l 1`, `intel_gpu_top` or `radeontop`): it must be near zero, and
+   10 seconds (Windows: Task Manager > Performance > GPU; Linux: `nvidia-smi -l 1`, `intel_gpu_top` or `radeontop`): it must be near zero, and
    the process CPU use must stay low. Restore the window: `rendering: true`, the colour is back.
    (On Wayland the compositor gives no minimise signal; there, rendering is throttled by the
    compositor instead. Note what you see.)
-6. Hold W, and while holding it alt-tab (Cmd-Tab on macOS) to another application. The log must
+6. Hold W, and while holding it alt-tab to another application. The log must
    show `Key(... physical: Code(KeyW) ... state: Released ...)` before
    `FocusChanged { focused: false }` (marked `synthetic: true` when the platform layer made it).
    Release W, alt-tab back: no further W events; W is not stuck.
 7. Press F8 until the log shows grab `Confined`. The cursor cannot leave the window. Alt-tab
-   away: the cursor is free. Come back: it is confined again. (macOS cannot confine; the log says
-   the grab is not supported. Linux X11 cannot lock; `Locked` falls back to `Confined`.)
+   away: the cursor is free. Come back: it is confined again. (Linux X11 cannot lock; `Locked` falls back to `Confined`.)
 8. Repeat steps 1 to 6 once in each full-screen mode. No crash, no stuck key.
 
 ## T-PLAT-03: layouts and IME (PLAT-020, PLAT-021)
@@ -107,14 +103,14 @@ There is no on-screen text field yet (specs/26); the console log stands in for i
 
 ## Results
 
-| Test | Windows | Linux X11 | Linux Wayland | macOS |
-|---|---|---|---|---|
-| T-PLAT-01 | | | | |
-| T-PLAT-02 | | | | |
-| T-PLAT-03 layouts | | | | |
-| T-PLAT-03 Korean IME | | | | |
-| T-PLAT-03 Japanese IME | | | | |
-| T-PLAT-03 Chinese IME | | | | |
-| Cursors, clipboard | | | | |
+| Test | Windows | Linux X11 | Linux Wayland |
+|---|---|---|---|
+| T-PLAT-01 | | | |
+| T-PLAT-02 | | | |
+| T-PLAT-03 layouts | | | |
+| T-PLAT-03 Korean IME | | | |
+| T-PLAT-03 Japanese IME | | | |
+| T-PLAT-03 Chinese IME | | | |
+| Cursors, clipboard | | | |
 
 Write the date, OS version, and any deviation in each cell.

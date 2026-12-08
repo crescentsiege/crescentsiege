@@ -301,6 +301,11 @@ impl FrontRuntime {
         self.cloak_shop_overlay(&mut party_overlay);
         party_overlay.extend(self.map_vote_overlay());
         let symbol_preview = self.symbol_preview_overlay();
+        let area_models: Vec<_> = self
+            .cloak_shop_model()
+            .into_iter()
+            .chain(symbol_preview.as_ref().and_then(|preview| preview.model.clone()))
+            .collect();
         let world_map = self.helper_map_overlay();
         let war_minimap = self.war_minimap_overlay();
         let minimap_notes = self.minimap_notes();
@@ -318,6 +323,7 @@ impl FrontRuntime {
             MapDraw {
                 nqp,
                 party_overlay: &party_overlay,
+                area_models: &area_models,
                 symbol_preview: symbol_preview.as_ref(),
                 world_map: world_map.as_ref(),
                 war_minimap: &war_minimap,

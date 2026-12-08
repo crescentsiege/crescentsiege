@@ -13,6 +13,7 @@ use cs_audio::{
 
 use super::*;
 use crate::tasks::{CompletionSource, PoolConfig, TaskPool};
+use cs_pack_core::AssetKind;
 
 /// A synthetic tone, the fixture of cs-audio's decoder.
 const TONE: &[u8] = include_bytes!("../../../cs-audio/fuzz/corpus/decode/sine.flac");
@@ -259,4 +260,79 @@ fn aud_003_a_pooled_stream_stays_1_s_ahead_of_playback() {
         assert!(!audible(&mut mixer));
     }
     while pool.try_next().is_some() {}
+}
+
+/// ENG-050, ENG-051, ENG-060, ENG-068: with the asset manager, a clip is an entry of kind `sound` loaded on the pool:
+/// its play waits until the F3 that makes the entry ready, then plays; later requests share the entry, which is
+/// charged its decoded samples against the sound budget. A sound declared as another kind fails with `kind`, is
+/// reported to the next request and loads again after it.
+#[test]
+fn eng_050_a_managed_clip_is_a_sound_entry_that_plays_from_the_f3_that_readies_it() {
+    use crate::assets::manager::{AssetManager, AssetSource, Budget, Reason, tests::Synthetic};
+
+    let pool = TaskPool::stepped(2);
+    let assets = AssetManager::new(pool.sender());
+    let source = Arc::new(
+        Synthetic::default()
+            .with("sound/tone.flac", AssetKind::Sound, TONE)
+            .with("music/tone.flac", AssetKind::Music, TONE),
+    );
+    assets.set_source(Arc::clone(&source) as Arc<dyn AssetSource>);
+    let unused: ReadSound =
+        Arc::new(|asset: &str| Err(io::Error::other(format!("{asset} read outside the manager"))));
+    let mut sounds = PooledSounds::new(pool.sender(), unused).managed(assets.clone());
+    let mut mixer = Mixer::new(Config::default(), Settings::default()).unwrap();
+    // F3 at `seconds` of frame time.
+    let f3 = |seconds: u64| {
+        while let Some(completion) = pool.try_next() {
+            assert!(assets.accept(completion).is_none());
+        }
+        assets.apply(Duration::from_secs(seconds), Duration::from_secs(60));
+    };
+
+    let load = sounds.clip("sound/tone.flac").unwrap();
+    let pending = loading(&load);
+    mixer.play_load(ui(1), load).unwrap().unwrap();
+    while pool.step() {}
+    assert!(
+        !pending.is_finished(),
+        "the clip is ready at F3, not when its stages end"
+    );
+    assert!(!audible(&mut mixer));
+    f3(0);
+    assert!(pending.is_finished());
+    assert!(audible(&mut mixer), "the sound plays from the F3 that readies it");
+    assert!(matches!(
+        sounds.clip("sound/tone.flac").unwrap(),
+        ClipLoad::Ready(_)
+    ));
+    assert_eq!(source.reads(), 1, "one entry, one load");
+    let stats = assets.stats();
+    assert_eq!(stats.entries(AssetKind::Sound, AssetState::Ready), 1);
+    let charge = stats.charge(Budget::Sound);
+    assert!(
+        charge.charge > 0 && charge.charge.is_multiple_of(4),
+        "decoded f32 samples: {charge:?}"
+    );
+    assert_eq!(charge.referenced, charge.charge, "the provider holds it");
+
+    // A music asset played as a clip: `kind`, reported to the next request, then tried again.
+    assert!(sounds.clip("music/tone.flac").is_err());
+    f3(0);
+    assert!(sounds.clip("music/tone.flac").is_err());
+    assert_eq!(assets.stats().failures(Reason::Kind), 2);
+    assert_eq!(source.reads(), 1);
+    drop(sounds);
+    f3(1);
+    assert_eq!(
+        assets.stats().charge(Budget::Sound).referenced,
+        0,
+        "unreferenced with its provider"
+    );
+    f3(11);
+    assert_eq!(
+        assets.stats().charge(Budget::Sound),
+        Default::default(),
+        "released when the keep time ends (ENG-062)"
+    );
 }

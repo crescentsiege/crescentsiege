@@ -13,7 +13,7 @@ use cs_formats::mesh::{Bounds, Indices, Material, MeshAsset, MeshError, Progress
 use crate::ColourPipeline;
 
 use super::{GpuIndices, GpuMesh, GpuMeshAsset, GpuPrimitive, MeshVertexLayout, layout::pack_vertices};
-use crate::resources::{AssetId, ResourceCache, UploadQueue, UploadSizeError};
+use crate::resources::{AssetId, ResourceCache, UploadBudget, UploadQueue, UploadSizeError};
 use crate::settings::DEFAULT_UPLOAD_BUDGET;
 use crate::{GpuDevice, RenderError, RenderSettings};
 
@@ -222,6 +222,18 @@ impl MeshCache {
         counts
     }
 
+    /// The IDs of live meshes whose load failed, sorted: each draws nothing (ENG-056).
+    pub fn failed_ids(&self) -> Vec<AssetId> {
+        let mut ids: Vec<_> = self
+            .slots
+            .live()
+            .filter(|slot| matches!(slot.result.get(), Some(Err(_))))
+            .map(|slot| slot.id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
     pub fn is_cached(&self, id: &AssetId) -> bool {
         self.slots.get(id).is_some()
     }
@@ -334,14 +346,16 @@ impl MeshCache {
     /// recording the frame and submit the frame on the same queue. Never blocks; see
     /// [`Self::wait_for_worker`] for waiting between frames without spinning.
     pub fn upload_frame(&mut self) -> Result<usize, MeshLoadError> {
-        self.upload_frame_within(self.config.upload_budget)
+        self.upload_frame_within(&mut UploadBudget::new(self.config.upload_budget))
     }
 
-    /// As [`Self::upload_frame`], writing at most `limit` bytes: the part of the frame's budget that the frame's
-    /// other uploads have left (REN-003). Below one aligned write it collects nothing, and the next frame does.
-    pub fn upload_frame_within(&mut self, limit: usize) -> Result<usize, MeshLoadError> {
+    /// As [`Self::upload_frame`], drawing from `frame`, the frame's one upload budget that the frame's other uploads
+    /// share (REN-003, ENG-048, Q-1650). A mesh is written in aligned parts, each cut to what the frame has left, so
+    /// every part fits whole and the rest of the mesh waits for the next frame; below one aligned write it collects
+    /// nothing, and the next frame does.
+    pub fn upload_frame_within(&mut self, frame: &mut UploadBudget) -> Result<usize, MeshLoadError> {
         self.gpu.check_health()?;
-        let limit = limit.min(self.config.upload_budget);
+        let limit = frame.left();
         let mut remaining = limit;
         while remaining >= ALIGNMENT {
             let slot = self.uploading.as_ref().and_then(Weak::upgrade);
@@ -360,6 +374,7 @@ impl MeshCache {
             }
             self.uploading = None;
         }
+        frame.spend(limit - remaining);
         self.gpu.check_health()?;
         Ok(limit - remaining)
     }

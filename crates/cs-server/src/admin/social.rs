@@ -128,7 +128,6 @@ pub fn stopped_mail_purge(
     }
 }
 
-#[cfg(unix)]
 pub(crate) async fn running_clan(
     service: &crate::clans::api::ClanService,
     simulation: &crate::zone::Simulation,

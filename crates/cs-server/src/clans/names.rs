@@ -253,7 +253,6 @@ impl ClanService {
             .collect()
     }
 
-    #[cfg(unix)]
     pub(crate) fn update_offline_character_name(&self, id: CharId, name: &str) {
         if let Some(member) = self.0.lock().member_mut(id) {
             member.name = name.to_owned();

@@ -17,7 +17,7 @@ use std::{
     ops::RangeInclusive,
     panic::AssertUnwindSafe,
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak,
+        Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
@@ -326,6 +326,12 @@ impl Task {
         self
     }
 
+    /// The priority class (ENG-044).
+    pub fn class(mut self, class: TaskClass) -> Self {
+        self.class = class;
+        self
+    }
+
     /// The owner's group, whose cap [`TaskPool::set_group_cap`] sets (ENG-045).
     pub fn group(mut self, group: u32) -> Self {
         self.group = Some(group);
@@ -413,7 +419,7 @@ impl<T> CompletionSource for mpsc::Receiver<T> {
     }
 }
 
-/// The pool's figures for the statistics (ENG-120's tasks row).
+/// The pool's figures for the statistics (ENG-121's tasks group).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TaskStats {
     /// Tasks waiting, per class in [`TaskClass::ALL`] order, including tasks between stages.
@@ -755,6 +761,17 @@ impl Shared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The figures of [`TaskStats`] from the pool's state.
+    fn stats(&self, state: &State) -> TaskStats {
+        TaskStats {
+            queued: TaskClass::ALL.map(|class| state.queues.class(class).len()),
+            busy: state.running,
+            results: state.results(),
+            inflight_bytes: self.inflight.load(Ordering::Acquire),
+            refusals: state.refusals.total,
+        }
+    }
+
     /// Queues a task (ENG-047); see [`TaskPool::submit`]. A pool that is quitting takes no new work.
     fn submit(&self, task: Task) -> Result<TaskId, TaskError> {
         let mut state = self.lock();
@@ -807,6 +824,30 @@ impl Shared {
         self.space.notify_all();
         drop(removed);
         true
+    }
+
+    /// See [`TaskSender::raise`]. The task leaves its queue and comes back under its new class and key, so it is
+    /// queued once.
+    fn raise(&self, id: TaskId, class: TaskClass, key: u64) -> bool {
+        let mut state = self.lock();
+        // Only a queued task leaves its queue: unqueueing forgets any other task's place.
+        if !matches!(state.places.get(&id), Some((_, Place::Queued { .. }))) {
+            return false;
+        }
+        let Some(mut pending) = state.unqueue(id) else {
+            return false;
+        };
+        let raised = !pending.started;
+        if raised {
+            pending.meta.class = class;
+            pending.meta.key = key;
+        }
+        state.enqueue(pending);
+        drop(state);
+        if raised {
+            self.work.notify_all();
+        }
+        raised
     }
 
     /// See [`TaskPool::set_group_cap`].
@@ -1066,12 +1107,36 @@ impl TaskSender {
         self.shared.upgrade().is_some_and(|shared| shared.cancel(id))
     }
 
+    /// Moves a queued task that has not started to `class` with sort key `key` (ENG-044), for an owner that asks
+    /// for its work again more urgently. Returns false when a stage of the task has run, when it has finished, when
+    /// it is unknown, and once the pool has quit; the task then keeps its class and key.
+    pub fn raise(&self, id: TaskId, class: TaskClass, key: u64) -> bool {
+        self.shared
+            .upgrade()
+            .is_some_and(|shared| shared.raise(id, class, key))
+    }
+
     /// Caps a group as [`TaskPool::set_group_cap`] does (ENG-045), so that an owner holding only a sender caps its
     /// own loads. Once the pool has quit it does nothing.
     pub fn set_group_cap(&self, owner: Owner, group: u32, cap: Option<usize>) {
         if let Some(shared) = self.shared.upgrade() {
             shared.set_group_cap(owner, group, cap);
         }
+    }
+
+    /// The pool's figures as [`TaskPool::stats`] gives them (ENG-121), without waiting: `None` while another thread
+    /// holds the pool's lock, or once the pool has quit. A frame thread that samples them once a frame therefore
+    /// never waits for a worker (ENG-120).
+    pub fn try_stats(&self) -> Option<TaskStats> {
+        let shared = self.shared.upgrade()?;
+        let state = match shared.state.try_lock() {
+            Ok(state) => state,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        let stats = shared.stats(&state);
+        drop(state);
+        Some(stats)
     }
 }
 
@@ -1211,13 +1276,7 @@ impl TaskPool {
 
     pub fn stats(&self) -> TaskStats {
         let state = self.shared.lock();
-        TaskStats {
-            queued: TaskClass::ALL.map(|class| state.queues.class(class).len()),
-            busy: state.running,
-            results: state.results(),
-            inflight_bytes: self.shared.inflight.load(Ordering::Acquire),
-            refusals: state.refusals.total,
-        }
+        self.shared.stats(&state)
     }
 }
 
@@ -1304,6 +1363,25 @@ impl TaskPool {
 
     fn retry(&self, completion: Completion) -> Result<(), Completion> {
         self.shared.deliver(completion, false)
+    }
+
+    /// A pool with no threads for other modules' tests, whose stages run one at a time on [`Self::step`].
+    pub(crate) fn stepped(workers: usize) -> Self {
+        Self::manual(
+            workers,
+            &PoolConfig::default(),
+            COMPLETION_QUEUE_MAX,
+            Arc::new(cs_platform::clock::ManualClock::new()),
+        )
+    }
+
+    /// Runs the next stage as a free worker would; false when none can start.
+    pub(crate) fn step(&self) -> bool {
+        let Some(running) = self.begin() else {
+            return false;
+        };
+        let _ = self.end(running);
+        true
     }
 }
 

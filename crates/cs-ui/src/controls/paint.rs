@@ -14,15 +14,17 @@ use super::{
     list_scrollbar, resolve, slider_geometry, text,
 };
 
+/// Paint `id`'s subtree in drawing order (LAY-002), then the root's run-time draws (UIS-065). Returns the
+/// draw-list length right after `mark`'s subtree was first painted, if it was.
 pub(super) fn draw(
-    (id, skip): (NodeId, &[NodeId]),
+    (id, skip, mark): (NodeId, &[NodeId], Option<NodeId>),
     frame: &mut TextFrame<'_>,
     tree: &UiTree,
     strings: &mut StringLookup,
     settings: ControlSettings,
     focus: &entry::Focus,
     loop_phase: f64,
-) -> Result<(), TextError> {
+) -> Result<Option<usize>, TextError> {
     let mut painter = Painter {
         tree,
         strings,
@@ -30,6 +32,7 @@ pub(super) fn draw(
         focus,
         loop_phase,
         skip,
+        mark: mark.map(|mark| (mark, None)),
     };
     painter.node(frame, id)?;
     if tree.root() == Some(id) && tree.is_visible(id) {
@@ -56,12 +59,14 @@ pub(super) fn draw(
             }
         }
     }
-    Ok(())
+    Ok(painter.mark.and_then(|(_, at)| at))
 }
 
 struct Painter<'a> {
     tree: &'a UiTree,
     skip: &'a [NodeId],
+    /// A node whose place in the drawing order the host asks for, and that place once painted.
+    mark: Option<(NodeId, Option<usize>)>,
     strings: &'a mut StringLookup,
     focus: &'a entry::Focus,
     loop_phase: f64,
@@ -231,6 +236,11 @@ impl Painter<'_> {
                 }
             }
             _ => self.children(frame, children)?,
+        }
+        if let Some((mark, at @ None)) = &mut self.mark
+            && *mark == id
+        {
+            *at = Some(frame.draw_list().quads.len());
         }
         Ok(())
     }

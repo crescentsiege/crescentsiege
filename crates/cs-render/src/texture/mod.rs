@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use cs_formats::texture::{ColorSpace, TextureShape};
 
-use crate::resources::{AssetId, ResourceCache, UploadQueue};
+use crate::resources::{AssetId, ResourceCache, UploadBudget, UploadQueue};
 use crate::settings::{DEFAULT_UPLOAD_BUDGET, Quality, RenderSettings};
 use crate::{ColourPipeline, GpuDevice, RenderError};
 
@@ -450,6 +450,34 @@ impl TextureCache {
         counts
     }
 
+    /// The IDs of live textures and sequences whose load failed, sorted: each draws its stand-in (ENG-056).
+    pub fn failed_ids(&self) -> Vec<AssetId> {
+        let textures = self
+            .textures
+            .live()
+            .filter(|slot| {
+                matches!(
+                    *slot.state.lock().unwrap_or_else(|e| e.into_inner()),
+                    SlotState::Failed { .. }
+                )
+            })
+            .map(|slot| slot.id.clone());
+        let sequences = self
+            .sequences
+            .live()
+            .filter(|slot| {
+                matches!(
+                    *slot.state.lock().unwrap_or_else(|e| e.into_inner()),
+                    SequenceState::Failed
+                )
+            })
+            .map(|slot| slot.id.clone());
+        let mut ids: Vec<_> = textures.chain(sequences).collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
     pub fn upload_pending_bytes(&self) -> usize {
         self.uploads.queued_bytes()
     }
@@ -641,12 +669,14 @@ impl TextureCache {
     /// frames as it has chunks. Use [`Self::wait_for_worker`] to sleep until a worker result
     /// arrives instead of calling this in a tight loop.
     pub fn upload_frame(&mut self) -> Result<usize, RenderError> {
-        self.upload_frame_within(self.config.upload_budget)
+        self.upload_frame_within(&mut UploadBudget::new(self.config.upload_budget))
     }
 
-    /// As [`Self::upload_frame`], writing at most `limit` bytes: the part of the frame's budget that the frame's
-    /// other uploads have left (REN-003). Worker results are still collected and loads dispatched.
-    pub fn upload_frame_within(&mut self, limit: usize) -> Result<usize, RenderError> {
+    /// As [`Self::upload_frame`], drawing from `frame`, the frame's one upload budget that the frame's other uploads
+    /// share (REN-003, ENG-048): each job is checked before it is written and waits when it does not fit what is
+    /// left, except the frame's first, which is written whole (Q-1650). Worker results are still collected and loads
+    /// dispatched. Returns the bytes written to the GPU.
+    pub fn upload_frame_within(&mut self, frame: &mut UploadBudget) -> Result<usize, RenderError> {
         self.gpu.check_health()?;
         if let Err(error) = self.drain_worker_events() {
             tracing::error!(%error, "texture worker pool stopped");
@@ -657,7 +687,7 @@ impl TextureCache {
         let color_pipeline = self.config.color_pipeline;
         let mut uploaded_bytes = 0usize;
 
-        let result = self.uploads.upload_within(limit, |job| match job {
+        let write = |job| match job {
             UploadJob::AveragePlaceholder {
                 slot,
                 rgba,
@@ -732,9 +762,8 @@ impl TextureCache {
                 }
                 Ok(())
             }
-        });
-
-        result?;
+        };
+        self.uploads.upload_within(frame, write)?;
         self.gpu.check_health()?;
         Ok(uploaded_bytes)
     }

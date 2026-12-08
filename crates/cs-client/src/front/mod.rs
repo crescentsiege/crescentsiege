@@ -63,11 +63,12 @@ use std::{
 use cs_engine::{
     clock::FrameTime,
     frame::{FrameHost, FrameStep, HeadlessAudio},
-    loading::{ApplyBudget, LoadState, Loading, LoadingContext, LoadingPhase},
+    loading::{ApplyBudget, LoadState, Loading, LoadingContext, LoadingPhase, ResultUploads},
 };
 use cs_formats::{layout::Rect, strings::format::Value};
 use cs_platform::window::WindowEvent;
 use cs_profile::{Profile, engine::front as config};
+use cs_render::resources::UploadBudget;
 use cs_ui::{
     CursorShape, ImePurpose, UiEvent, UiPlatform, UiRuntime,
     controls::{ControlSettings, Controls},
@@ -198,6 +199,11 @@ pub struct FrameLimits {
     /// How long after its request a sound whose asset was not ready still starts; later, it is dropped and
     /// counted: `engine.sound_late_max` (ENG-068).
     pub sound_late_max: Duration,
+    /// Bytes a frame may upload to the GPU in play: REN-003's per-frame budget, `render.upload_budget_mib`
+    /// (ENG-048).
+    pub upload: usize,
+    /// Bytes a frame may upload to the GPU in a loading context: `engine.upload_loading_mib` (ENG-048).
+    pub upload_loading: usize,
 }
 
 impl FrameLimits {
@@ -209,6 +215,8 @@ impl FrameLimits {
         dispatch: Duration::from_millis(2),
         dispatch_loading: Duration::from_millis(8),
         sound_late_max: cs_audio::mixer::DEFAULT_LATE_MAX,
+        upload: cs_render::settings::DEFAULT_UPLOAD_BUDGET,
+        upload_loading: Loading::DEFAULT_UPLOAD_LOADING,
     };
 
     /// F3's budget in `context`, with `wait` (`engine.loading_wait_ms`) as the loading wait (ENG-048, ENG-070).
@@ -220,6 +228,16 @@ impl FrameLimits {
                 self.apply_loading
             },
             wait,
+        }
+    }
+
+    /// The upload budget of a frame in `context`: REN-003's in play, `engine.upload_loading_mib` in a loading
+    /// context (ENG-048). F3's loop and every cache of the frame share it (Q-1650).
+    pub fn upload_budget(&self, context: LoadingContext) -> usize {
+        if context == LoadingContext::Play {
+            self.upload
+        } else {
+            self.upload_loading
         }
     }
 
@@ -298,6 +316,10 @@ pub struct FrontRuntime {
     /// The client's worker pool, on which the splash sound and front-end music open and decode (ENG-041, AUD-003).
     /// Without it (tests, captures) they open and decode as the mixer renders, as before.
     sound_tasks: Option<cs_engine::tasks::TaskSender>,
+    /// The client's asset manager (ENG-050): its finished loads are applied at F3, and the statistics read it.
+    assets: Option<cs_engine::assets::manager::AssetManager>,
+    /// The provider UI sounds play from ([`Self::play_ui_sound`]); without one they are not played.
+    ui_sound_assets: Option<Box<dyn cs_audio::game::events::SoundAssets>>,
     /// Story scene and arena lobby tracks for the world's music player (AUD-053, WKC-075).
     world_music: Vec<cs_audio::game::music::MusicRequest>,
     ui_sounds: UiSounds,
@@ -338,6 +360,12 @@ pub struct FrontRuntime {
     loading_override: Option<LoadingOverride>,
     completion_tx: SyncSender<(u64, LoadState)>,
     completions: Receiver<(u64, LoadState)>,
+    /// A completion F3 took whose upload did not fit the frame's upload budget; the next F3 applies it first
+    /// (ENG-048, Q-1650).
+    held_completion: Option<(u64, LoadState)>,
+    /// The frame's one upload budget, made at F1 for the frame's loading context: F3's loop, the UI texture cache
+    /// and the world's caches all draw from it (ENG-048, REN-003, Q-1650).
+    frame_upload: UploadBudget,
     last_winner: u8,
     war_open: bool,
     login: LoginState,
@@ -369,6 +397,10 @@ pub struct FrontRuntime {
     stats_overlay: crate::stats::overlay::StatsOverlay,
     /// `--stats-file` (ENG-122), in developer mode.
     stats_file: Option<crate::stats::file::StatsFile>,
+    /// The worker pool whose figures the snapshot reads (ENG-121), read without waiting for its lock.
+    stats_tasks: Option<cs_engine::tasks::TaskSender>,
+    /// The process-wide logger's warning, error and dropped-line counts (ENG-121); absent without a logger.
+    log_counters: Option<cs_platform::log::LogCounters>,
 }
 
 impl FrontRuntime {
@@ -475,6 +507,7 @@ impl FrontRuntime {
         let settings_cursor = settings.value("interface.cursor").cloned();
         let (completion_tx, completions) = mpsc::sync_channel(1024);
         let loading = options.startup.loading();
+        let frame_upload = UploadBudget::new(options.limits.upload_budget(LoadingContext::Startup));
         let mut runtime = Self {
             content,
             ui,
@@ -489,6 +522,8 @@ impl FrontRuntime {
             audio,
             front_audio: Default::default(),
             sound_tasks: None,
+            assets: None,
+            ui_sound_assets: None,
             world_music: Vec::new(),
             ui_sounds: Default::default(),
             splash: Splash::default(),
@@ -533,6 +568,8 @@ impl FrontRuntime {
             loading,
             completion_tx,
             completions,
+            held_completion: None,
+            frame_upload,
             last_winner: 0,
             war_open: false,
             login: LoginState::default(),
@@ -562,6 +599,8 @@ impl FrontRuntime {
             stats: Default::default(),
             stats_overlay: Default::default(),
             stats_file: None,
+            stats_tasks: None,
+            log_counters: cs_platform::log::log_counters(),
         };
         runtime.bind_front_cursor();
         runtime.set_front_cursor_mode(
@@ -685,6 +724,18 @@ impl FrontRuntime {
     /// ENG-042, AUD-003), as UI sounds load there.
     pub fn install_sound_tasks(&mut self, tasks: cs_engine::tasks::TaskSender) {
         self.sound_tasks = Some(tasks);
+    }
+
+    /// The client's asset manager (ENG-050): from the next F3 its finished loads are applied there (ENG-048,
+    /// ENG-051), and the statistics read its figures (ENG-121).
+    pub fn install_assets(&mut self, assets: cs_engine::assets::manager::AssetManager) {
+        self.assets = Some(assets);
+    }
+
+    /// The provider [`Self::play_ui_sound`] takes UI sounds' clips from: the window host's, which loads them through
+    /// the asset manager (ENG-050, ENG-068).
+    pub fn install_ui_sounds(&mut self, sounds: Box<dyn cs_audio::game::events::SoundAssets>) {
+        self.ui_sound_assets = Some(sounds);
     }
 
     pub fn install_settings_store(&mut self, mut store: SettingsStore) {
@@ -838,6 +889,19 @@ impl FrontRuntime {
             Screen::CharacterSelect if !self.select.loaded => LoadingContext::SelectBlack,
             _ => LoadingContext::Play,
         }
+    }
+
+    /// Starts the frame's one upload budget for the current loading context: REN-003's in play,
+    /// `engine.upload_loading_mib` in a loading context (ENG-048). F1 calls it; a host that skips F1 for a frame
+    /// calls it instead.
+    pub fn begin_upload_frame(&mut self) {
+        self.frame_upload = UploadBudget::new(self.options.limits.upload_budget(self.loading_context()));
+    }
+
+    /// The frame's one upload budget, which F3's loop, the UI texture cache and the world's caches draw from in
+    /// turn, each checking it before each upload job (ENG-048, REN-003, Q-1650).
+    pub fn frame_upload(&mut self) -> &mut UploadBudget {
+        &mut self.frame_upload
     }
 
     pub fn control(&mut self, window: WindowId, role: &str) -> Option<cs_ui::NodeId> {
@@ -1708,19 +1772,39 @@ impl FrontRuntime {
         placement_world: Option<PlacementWorld<'_>>,
     ) {
         match step {
-            FrameStep::Begin => self.begin(time, placement_world),
+            FrameStep::Begin => {
+                self.begin(time, placement_world);
+                self.begin_upload_frame();
+            }
             FrameStep::Completions => {
                 let context = self.loading_context();
-                self.loading.apply_completions(
+                let budget = self
+                    .options
+                    .limits
+                    .apply_budget(context, self.options.loading_wait);
+                // F3 draws first from the frame's upload budget, checking it before each result (ENG-048, Q-1650).
+                // These results are load-state changes, which upload nothing to the GPU; the textures and meshes
+                // upload in the renderer's caches, which draw from the same budget after F3.
+                let uploads = ResultUploads {
+                    frame: &mut self.frame_upload,
+                    held: &mut self.held_completion,
+                    bytes: |_: &(u64, LoadState)| 0,
+                };
+                self.loading.apply_completions_within(
                     context,
-                    self.options
-                        .limits
-                        .apply_budget(context, self.options.loading_wait),
+                    budget,
                     &self.completions,
+                    uploads,
                     |loading, (id, state)| {
                         loading.set_state(id, state);
                     },
                 );
+                // ENG-048, ENG-051, ENG-062 to ENG-065: the asset manager's finished loads become ready or failed
+                // here, by its own apply budget, and keep times, eviction and held loads follow the frame clock.
+                if let Some(assets) = &self.assets {
+                    let now = Duration::try_from_secs_f64(time.now).unwrap_or_default();
+                    assets.apply(now, budget.apply);
+                }
             }
             FrameStep::Network => {
                 self.receive(placement_world);
@@ -1780,6 +1864,24 @@ impl std::fmt::Debug for FrontRuntime {
 }
 
 impl FrontRuntime {
+    /// Plays a UI sound event (`PlaySound`, `PlayUiOneShot`) on the front end's mixer, with its clip from the
+    /// installed provider: at once when it is loaded, else when it becomes ready within `engine.sound_late_max`
+    /// (ENG-068). A failure is logged.
+    pub fn play_ui_sound(&mut self, event: &UiEvent) {
+        let Some((asset, play)) = self.ui_sound_play(event) else {
+            return;
+        };
+        let Some(sounds) = self.ui_sound_assets.as_mut() else {
+            return;
+        };
+        if let Err(error) = sounds
+            .clip(asset)
+            .and_then(|clip| self.audio.mixer.play_load(play, clip))
+        {
+            tracing::warn!(%asset, %error, "could not play UI sound");
+        }
+    }
+
     /// Resolve a UI playback event using the profile's per-channel gain.
     pub fn ui_sound_play<'a>(&mut self, event: &'a UiEvent) -> Option<(&'a str, cs_audio::mixer::Play)> {
         self.ui_sounds
@@ -2159,13 +2261,51 @@ mod tests {
             } else {
                 limits.apply_loading
             };
-            assert_eq!(
-                limits.apply_budget(context, wait),
-                ApplyBudget { apply, wait },
-                "{context:?}"
-            );
+            assert_eq!(limits.apply_budget(context, wait).apply, apply, "{context:?}");
+            assert_eq!(limits.apply_budget(context, wait).wait, wait, "{context:?}");
         }
         assert_eq!(FrontOptions::default().limits, FrameLimits::DEFAULT);
+    }
+
+    /// ENG-048, ENG-140 (Q-1650): the frame's one upload budget is REN-003's per-frame budget in play and
+    /// `engine.upload_loading_mib` in every loading context. F1 makes it afresh for the frame's context, which
+    /// follows the screen; F3 draws from the same budget the frame's caches draw from, and nothing spent in one
+    /// frame carries over to the next.
+    #[test]
+    fn eng_048_140_the_frame_takes_the_upload_budget_of_its_context() {
+        let limits = FrameLimits {
+            upload: 3 << 20,
+            upload_loading: 40 << 20,
+            ..FrameLimits::DEFAULT
+        };
+        for context in [
+            LoadingContext::Startup,
+            LoadingContext::ZoneEntry,
+            LoadingContext::SelectBlack,
+            LoadingContext::CaptureSetup,
+            LoadingContext::ViewerOpen,
+            LoadingContext::Play,
+        ] {
+            let upload = if context == LoadingContext::Play {
+                3 << 20
+            } else {
+                40 << 20
+            };
+            assert_eq!(limits.upload_budget(context), upload, "{context:?}");
+        }
+        let (mut front, read) = slow_front(limits, 0, Duration::ZERO);
+        let mut clock = FrameClock::new(Duration::from_millis(100), None);
+        assert_eq!(front.loading_context(), LoadingContext::Startup);
+        dispatch_frame(&mut front, &mut clock, &read);
+        assert_eq!(*front.frame_upload(), UploadBudget::new(40 << 20));
+        // A cache draws from the frame's budget; F3 of the same frame sees what it left and starts nothing anew.
+        front.frame_upload().spend(5 << 20);
+        front.step(FrameStep::Completions, front.time);
+        assert_eq!(front.frame_upload().left(), 35 << 20);
+        front.request_screen(Screen::Login);
+        dispatch_frame(&mut front, &mut clock, &read);
+        assert_eq!(front.loading_context(), LoadingContext::Play);
+        assert_eq!(*front.frame_upload(), UploadBudget::new(3 << 20));
     }
 
     /// ENG-041, ENG-042, AUD-003: once the client's pool is installed, the splash sound opens on it: its voice waits
@@ -2232,6 +2372,88 @@ mod tests {
             }
         };
         assert!(found, "{completions:?}");
+    }
+
+    /// ENG-050, ENG-051, ENG-068, ENG-121: with the client's asset manager installed, a UI sound's clip is a `sound`
+    /// entry loaded on the client's pool: its play waits until the pool's drain has handed the finished load to the
+    /// manager and F3 has made the entry ready, then plays; a second play shares the entry; F10's snapshot shows
+    /// the entry and its charge.
+    #[test]
+    fn eng_050_ui_sounds_load_through_the_clients_asset_manager() {
+        use cs_engine::{
+            assets::manager::{AssetManager, AssetSource, AssetState, Budget, Failure, Reason, Resolved},
+            sounds::{PooledSounds, ReadSound},
+            tasks::PoolConfig,
+        };
+        use cs_pack_core::{AssetId, AssetKind};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const CLICK: &str = "sound/click.flac";
+        const TONE: &[u8] = include_bytes!("../../../cs-audio/fuzz/corpus/decode/sine.flac");
+        /// A release with one sound, counting its reads.
+        #[derive(Default)]
+        struct Click(AtomicUsize);
+        impl AssetSource for Click {
+            fn resolve(&self, id: &AssetId) -> Result<Resolved, Failure> {
+                (id.as_str() == CLICK)
+                    .then_some(Resolved {
+                        kind: Some(AssetKind::Sound),
+                        size: Some(TONE.len() as u64),
+                    })
+                    .ok_or_else(|| Failure::new(Reason::Missing, id.as_str()))
+            }
+            fn read_asset(&self, _: &AssetId, _: u64) -> Result<Vec<u8>, Failure> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(TONE.to_vec())
+            }
+        }
+
+        let tasks = crate::tasks::ClientTasks::start(
+            &PoolConfig::new(2, 65_536, 512).unwrap(),
+            cs_engine::assets::manager::AssetConfig::default(),
+        )
+        .unwrap();
+        let assets = tasks.assets();
+        let source = Arc::new(Click::default());
+        assets.set_source(Arc::clone(&source) as Arc<dyn AssetSource>);
+        let (mut front, _) = recording_front();
+        front.install_assets(assets.clone());
+        let elsewhere: ReadSound =
+            Arc::new(|asset: &str| Err(std::io::Error::other(format!("{asset} read elsewhere"))));
+        front.install_ui_sounds(Box::new(
+            PooledSounds::new(tasks.sender(), elsewhere).managed(assets.clone()),
+        ));
+        let click = UiEvent::PlaySound { asset: CLICK.into() };
+        front.play_ui_sound(&click);
+        assert_eq!(front.mixer().waiting(), 1, "the play waits for its clip");
+
+        let start = std::time::Instant::now();
+        let ready = |assets: &AssetManager| assets.stats().entries(AssetKind::Sound, AssetState::Ready) == 1;
+        while !ready(&assets) {
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "the sound never became ready"
+            );
+            std::thread::yield_now();
+            // Between frames the host drains the pool; at F3 the manager applies what it was given.
+            tasks.drain();
+            front.step(FrameStep::Completions, front.time);
+        }
+        // The mixer starts the play whose clip is now ready; no mixer time passed while it loaded.
+        front.mixer().render(&mut [[0.0; 2]; 16]);
+        assert_eq!(front.mixer().waiting(), 0);
+        assert_eq!(front.mixer().voice_counts().0, 1, "the UI sound plays");
+        front.play_ui_sound(&click);
+        assert_eq!(
+            source.0.load(Ordering::SeqCst),
+            1,
+            "the second play shares the entry"
+        );
+        front.step(FrameStep::End, front.time);
+        let stats = front.stats_snapshot().assets.clone().unwrap();
+        assert_eq!(stats.entries(AssetKind::Sound, AssetState::Ready), 1);
+        assert!(stats.charge(Budget::Sound).referenced > 0);
+        tasks.quit();
     }
 
     /// ENG-068, ENG-140: the front end's mixer, which plays every sound of the client (AUD-001), drops sounds later
@@ -2316,6 +2538,83 @@ mod tests {
         front.step(Begin, clock.begin());
         assert_eq!(front.screen, Screen::Login);
         assert_eq!(front.pending_screen, None);
+    }
+
+    /// T-ENG-01, ENG-012: a sound started at F6 (in the world, the HUD at F6.6 is its last part) first mixes at F7 of
+    /// the same frame: no step before F7 renders the mixer, F7 renders the frame's samples with the new voice among
+    /// them, and no later step renders again.
+    #[test]
+    fn t_eng_01_a_sound_started_at_f6_first_mixes_at_f7_of_the_same_frame() {
+        use FrameStep::{Audio, Begin, Completions, End, Network, Platform, Render, Screen, Send, Ui};
+        use cs_audio::{
+            SoundBuffer,
+            mixer::{Clip, Group, Play, SAMPLE_RATE, VoiceTarget},
+        };
+
+        /// Eight samples: the voice ends within the first block that mixes it.
+        struct Click;
+
+        impl SoundBuffer for Click {
+            fn sample_rate(&self) -> u32 {
+                SAMPLE_RATE
+            }
+            fn channels(&self) -> u16 {
+                1
+            }
+            fn samples(&self) -> &[f32] {
+                &[1.0; 8]
+            }
+            fn loop_points(&self) -> Option<std::ops::Range<u64>> {
+                None
+            }
+        }
+
+        let (mut front, _) = recording_front();
+        let mut clock = FrameClock::new(Duration::from_millis(100), Some("0.05".parse().unwrap()));
+        let steps = [
+            Begin,
+            Platform,
+            Completions,
+            Network,
+            Ui,
+            Screen,
+            Audio,
+            Send,
+            Render,
+            End,
+        ];
+        // A first frame, so that the next one has a step to mix (T-ENG-02: the first frame's dt is 0).
+        let time = clock.begin();
+        for step in steps {
+            front.step(step, time);
+        }
+        let time = clock.begin();
+        let start = front.mixer().frame();
+        for step in [Begin, Platform, Completions, Network, Ui, Screen] {
+            front.step(step, time);
+            assert_eq!(front.mixer().frame(), start, "{step:?} mixed");
+        }
+        let voice = front
+            .mixer()
+            .play_clip(
+                Play::new(1, VoiceTarget::Ui, Group::Effects),
+                Clip::new(std::sync::Arc::new(Click)).unwrap(),
+            )
+            .unwrap()
+            .expect("the voice starts");
+        assert!(front.mixer().is_playing(voice));
+        front.step(Audio, time);
+        let mixed = front.mixer().frame() - start;
+        let step = (f64::from(time.dt) * f64::from(SAMPLE_RATE)) as u64;
+        assert!(
+            step > 0 && mixed.abs_diff(step) <= 1,
+            "F7 mixed {mixed} frames for a step of {step}"
+        );
+        assert!(!front.mixer().is_playing(voice), "F7 mixed the voice to its end");
+        for step in [Send, Render, End] {
+            front.step(step, time);
+            assert_eq!(front.mixer().frame(), start + mixed, "{step:?} mixed again");
+        }
     }
 
     /// ENG-030, ENG-141: the loop paces by the video settings in use: their defaults at start, and a committed change

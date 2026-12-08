@@ -886,6 +886,75 @@ fn t_ixc_025_preview_model_turning_reset_and_store_action() {
     assert!(!panel_shown(&front, PREVIEW, &["btn_store"]));
 }
 
+// IXC-025, LAY-002, Q-1646: the preview window's model shows exactly over `area_model`, at that area's place in the
+// layout's drawing order: a layout image before the area draws under it, one after the area draws over it.
+#[test]
+fn t_ixc_025_preview_model_keeps_its_area_and_place_in_the_drawing_order() {
+    use cs_client::items::preview::ITEM_TEXTURE;
+    const BACK: &str = "texture/fixture-preview-back.ktx2";
+    const FRAME: &str = "texture/fixture-preview-frame.ktx2";
+    let mut source = preview_model_source(false);
+    let layout_id = "ui/merchant/preview.cslayout";
+    let mut window = layout::read(&source.read(layout_id, 32768).unwrap()).unwrap();
+    let image = |id: &str, rect: &str, texture: &str| {
+        let children = node(
+            "root.children",
+            id,
+            rect,
+            &format!("kind='image'\ntexture='{texture}'"),
+        );
+        layout_source("[0,0,220,140]", &children).root.children.remove(0)
+    };
+    let at = window
+        .root
+        .children
+        .iter()
+        .position(|child| child.id == "area_model")
+        .unwrap();
+    window
+        .root
+        .children
+        .insert(at + 1, image("img_frame", "[40,65,100,90]", FRAME));
+    window
+        .root
+        .children
+        .insert(at, image("img_back", "[0,0,220,140]", BACK));
+    source.insert(layout_id, layout::write(&window).unwrap());
+    let script = on(
+        WorldScript::new(OWN),
+        ClientMessage::Emote { action: 41 },
+        vec![ServerMessage::FeatureOpen {
+            window: FeatureWindow::Preview,
+            npc: None,
+            arg: 0,
+        }],
+    );
+    let (mut front, mut clock, _) = movement_session_from(script, &source, |_| {});
+    send_signal(&mut front, &mut clock, 41);
+    let area = window_tree(&front, PREVIEW)
+        .node(control(&front, PREVIEW, "area_model"))
+        .unwrap()
+        .rect;
+    assert_eq!(front.item_preview().map(|request| request.rect), Some(area));
+    let mut draw = UiDrawList::default();
+    front.draw_ui(&mut draw);
+    let index = |asset: &str| {
+        let found: Vec<_> = (0..draw.quads.len())
+            .filter(|&index| draw.quads[index].texture.asset_id() == Some(asset))
+            .collect();
+        let [index] = found[..] else {
+            panic!("one {asset} quad, not {found:?}");
+        };
+        index
+    };
+    let model = index(ITEM_TEXTURE);
+    // The model is shown whole over its area and nowhere else.
+    assert_eq!(draw.quads[model].rect, area.map(|n| n as f32));
+    assert_eq!(draw.quads[model].uv, [0.0, 0.0, 1.0, 1.0]);
+    assert!(index(BACK) < model);
+    assert!(model < index(FRAME));
+}
+
 #[test]
 fn sale_board_npc_menu_renders_posted_rows_and_outline() {
     let script = on(

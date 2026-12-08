@@ -30,7 +30,7 @@ use crate::{
     },
 };
 
-use crate::items::preview::{CLOAK_TEXTURE, turn_preview};
+use crate::items::preview::{AreaModel, CLOAK_TEXTURE, turn_preview};
 const SHOP: &str = "cloak_shop";
 const PALETTE: &str = "cloak_palette";
 const APPROVAL: &str = "wkc.cloak.buy";
@@ -789,6 +789,28 @@ impl FrontRuntime {
         Some(preview)
     }
 
+    /// WKC-110: the character model in `area_char`. It draws at that area's place in the window's drawing order
+    /// (LAY-002, Q-1646), so the window's later layout controls draw over it, while the cloak pictures, outlines
+    /// and swatches of [Self::cloak_shop_overlay] draw after all of its controls.
+    pub(in crate::front) fn cloak_shop_model(&self) -> Option<AreaModel> {
+        if !self.cloak_grid() {
+            return None;
+        }
+        let window = self
+            .war_window(SHOP)
+            .and_then(|id| self.ui.windows.window(id))
+            .filter(|window| window.visible())?;
+        let area = self.war_control(SHOP, "area_char")?;
+        Some(AreaModel {
+            root: window.tree.root()?,
+            area,
+            quad: picture(
+                CLOAK_TEXTURE,
+                window.tree.node(area)?.rect.map(|value| value as f32),
+            ),
+        })
+    }
+
     pub(in crate::front) fn cloak_shop_overlay(&self, output: &mut Vec<(NodeId, UiQuad)>) {
         let Some(window) = self
             .war_window(SHOP)
@@ -863,9 +885,6 @@ impl FrontRuntime {
                 {
                     outline(rect, colour, &mut emit);
                 }
-            }
-            if let Some(rect) = area("area_char") {
-                emit(picture(CLOAK_TEXTURE, rect));
             }
         } else {
             let rows = self.cloak_rows(&["btn_cloak{n}", "img_cloak{n}", "text_name{n}", "text_price{n}"]);

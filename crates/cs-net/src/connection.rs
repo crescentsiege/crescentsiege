@@ -255,7 +255,7 @@ macro_rules! typed_send {
             /// unreliable messages may be dropped and counted. A reliable message
             /// that cannot be queued is returned in `TrySendError::Full`.
             pub fn try_send(&self, message: $message) -> Result<SendOutcome, TrySendError<$message>> {
-                let reliable = <$message as Message>::info(message.id()).is_none_or(|info| info.reliable);
+                let reliable = is_reliable(&message);
                 self.outbox.try_send_with(
                     message,
                     Outgoing::Message,
@@ -264,8 +264,44 @@ macro_rules! typed_send {
                     0,
                 )
             }
+
+            /// Queue a frame's outbox as one batch, in order, without waiting for I/O (ENG-094).
+            ///
+            /// The result is what calling [`Self::try_send`] on each message in turn and stopping
+            /// at the first error would give, but the whole batch takes the queue's lock once and
+            /// wakes the network task once, so the writer sees all of it together and writes it
+            /// with as few socket writes as it can (normally one).
+            ///
+            /// - Each message keeps its own reliability (NET-032): above half the queue's capacity
+            ///   an unreliable message is dropped and counted in [`ConnectionStats::outbound_dropped`];
+            ///   a reliable one never is.
+            /// - `Ok(n)`: every message was taken; `n` were queued and the rest were dropped.
+            /// - `Err(TrySendError::Full(rest))`: the queue filled. The messages before the one
+            ///   that did not fit are queued (or dropped, as above); `rest` holds that message and
+            ///   every later one, in order, none of them queued or dropped.
+            /// - `Err(TrySendError::Closed(all))`: the connection is closing; nothing was queued
+            ///   and `all` holds the whole batch in order.
+            ///
+            /// An empty batch on an open connection returns `Ok(0)` and wakes nothing.
+            pub fn try_send_batch(
+                &self,
+                messages: impl IntoIterator<Item = $message>,
+            ) -> Result<usize, TrySendError<Vec<$message>>> {
+                self.outbox.try_send_batch_with(
+                    messages,
+                    Outgoing::Message,
+                    is_reliable,
+                    &self.settings.counters,
+                    0,
+                )
+            }
         }
     };
+}
+
+/// Whether the schema marks `message` reliable (NET-032). Unknown IDs are treated as reliable.
+fn is_reliable<M: Message>(message: &M) -> bool {
+    M::info(message.id()).is_none_or(|info| info.reliable)
 }
 
 typed_send!(ServerMessage);
@@ -280,7 +316,7 @@ impl ConnectionHandle<ServerMessage> {
         message: ServerMessage,
     ) -> Result<SendOutcome, TrySendError<ServerMessage>> {
         const RELIABLE_RESERVE: usize = 128;
-        let reliable = ServerMessage::info(message.id()).is_none_or(|info| info.reliable);
+        let reliable = is_reliable(&message);
         self.outbox.try_send_with(
             message,
             Outgoing::Message,
@@ -312,8 +348,39 @@ struct QueueStatus {
     overflowed: bool,
 }
 
+/// The outbound queue's entries, and the messages the writer has taken from its front to coalesce
+/// into the write in progress (ENG-094). Those still count toward the queue until they are written,
+/// so coalescing never changes NET-032's limit, drop rule or full timer.
+struct Queue<M> {
+    entries: VecDeque<M>,
+    borrowed: usize,
+}
+
+impl<M> Queue<M> {
+    /// Messages waiting in the queue, coalesced ones included.
+    fn len(&self) -> usize {
+        self.entries.len().saturating_add(self.borrowed)
+    }
+}
+
+impl<M> Default for Queue<M> {
+    fn default() -> Self {
+        Self {
+            entries: VecDeque::new(),
+            borrowed: 0,
+        }
+    }
+}
+
+/// Whether a message may join the queue (NET-032).
+enum Admission {
+    Queue,
+    Drop,
+    Full,
+}
+
 struct Outbox<M> {
-    entries: Mutex<VecDeque<M>>,
+    entries: Mutex<Queue<M>>,
     capacity: usize,
     full_timeout: Duration,
     status: watch::Sender<QueueStatus>,
@@ -331,7 +398,7 @@ impl<M> Outbox<M> {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, VecDeque<M>> {
+    fn lock(&self) -> MutexGuard<'_, Queue<M>> {
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -346,6 +413,43 @@ impl<M> Outbox<M> {
         self.try_send_with(message, std::convert::identity, reliable, counters, reserve)
     }
 
+    fn accepts(&self) -> bool {
+        let status = *self.status.borrow();
+        status.closing.is_none() && !status.overflowed
+    }
+
+    /// Apply NET-032 to one message joining `queue`. Call with the lock held.
+    fn admit(&self, queue: &Queue<M>, reliable: bool, counters: &Counters, reserve: usize) -> Admission {
+        if !reliable && queue.len() > self.capacity / 2 {
+            counters.outbound_dropped.fetch_add(1, Ordering::Relaxed);
+            return Admission::Drop;
+        }
+        if queue.len() >= self.capacity.saturating_add(reserve) {
+            if reserve != 0 {
+                // The rejected publication prevents recovery of this stream. Keep the
+                // deadline even if the writer subsequently drains the retained prefix.
+                self.status.send_modify(|status| status.overflowed = true);
+            }
+            return Admission::Full;
+        }
+        Admission::Queue
+    }
+
+    /// Queue an admitted message and start the full timer when it fills the queue. Call with the
+    /// lock held; the caller wakes the writer.
+    fn push(&self, queue: &mut Queue<M>, message: M) {
+        queue.entries.push_back(message);
+        if queue.len() == self.capacity {
+            self.status.send_if_modified(|status| {
+                if status.full_since.is_some() {
+                    return false;
+                }
+                status.full_since = Some(Instant::now());
+                true
+            });
+        }
+    }
+
     /// Queue `message` as `wrap(message)`. A refused message is returned unwrapped.
     fn try_send_with<T>(
         &self,
@@ -355,41 +459,72 @@ impl<M> Outbox<M> {
         counters: &Counters,
         reserve: usize,
     ) -> Result<SendOutcome, TrySendError<T>> {
-        let mut entries = self.lock();
-        let status = *self.status.borrow();
-        if status.closing.is_some() || status.overflowed {
-            drop(entries);
+        let mut queue = self.lock();
+        if !self.accepts() {
+            drop(queue);
             return Err(TrySendError::Closed(Box::new(message)));
         }
-        if !reliable && entries.len() > self.capacity / 2 {
-            counters.outbound_dropped.fetch_add(1, Ordering::Relaxed);
-            return Ok(SendOutcome::Dropped);
-        }
-        if entries.len() >= self.capacity.saturating_add(reserve) {
-            if reserve != 0 {
-                // The rejected publication prevents recovery of this stream. Keep the
-                // deadline even if the writer subsequently drains the retained prefix.
-                self.status.send_modify(|status| status.overflowed = true);
+        match self.admit(&queue, reliable, counters, reserve) {
+            Admission::Drop => return Ok(SendOutcome::Dropped),
+            Admission::Full => {
+                drop(queue);
+                return Err(TrySendError::Full(Box::new(message)));
             }
-            drop(entries);
-            return Err(TrySendError::Full(Box::new(message)));
+            Admission::Queue => self.push(&mut queue, wrap(message)),
         }
-        entries.push_back(wrap(message));
-        if entries.len() == self.capacity {
-            self.status.send_if_modified(|status| {
-                if status.full_since.is_some() {
-                    return false;
-                }
-                status.full_since = Some(Instant::now());
-                true
-            });
-        }
+        drop(queue);
         self.ready.notify_one();
         Ok(SendOutcome::Queued)
     }
 
+    /// Queue each message as `wrap(message)`, in order, under one lock and with one wake-up
+    /// (ENG-094). Each message is admitted as [`Self::try_send_with`] would admit it; at the first
+    /// that does not fit, it and all later messages are returned unwrapped, in order.
+    fn try_send_batch_with<T>(
+        &self,
+        messages: impl IntoIterator<Item = T>,
+        wrap: impl Fn(T) -> M,
+        reliable: impl Fn(&T) -> bool,
+        counters: &Counters,
+        reserve: usize,
+    ) -> Result<usize, TrySendError<Vec<T>>> {
+        let mut messages = messages.into_iter();
+        let mut queue = self.lock();
+        if !self.accepts() {
+            drop(queue);
+            return Err(TrySendError::Closed(Box::new(messages.collect())));
+        }
+        let mut queued = 0usize;
+        let mut full = None;
+        for message in messages.by_ref() {
+            match self.admit(&queue, reliable(&message), counters, reserve) {
+                Admission::Drop => {}
+                Admission::Full => {
+                    full = Some(message);
+                    break;
+                }
+                Admission::Queue => {
+                    self.push(&mut queue, wrap(message));
+                    queued += 1;
+                }
+            }
+        }
+        drop(queue);
+        if queued != 0 {
+            self.ready.notify_one();
+        }
+        match full {
+            None => Ok(queued),
+            Some(first) => Err(TrySendError::Full(Box::new(
+                std::iter::once(first).chain(messages).collect(),
+            ))),
+        }
+    }
+
+    /// Take the first message for a new write. Checks the full timer, and stops it once the
+    /// queue is back to half its capacity.
     fn pop(&self) -> Option<M> {
-        let mut entries = self.lock();
+        let mut queue = self.lock();
         if self.status.borrow().closing.is_some() {
             return None;
         }
@@ -403,12 +538,39 @@ impl<M> Outbox<M> {
                 .send_modify(|status| status.closing = Some(End::timeout()));
             return None;
         }
-        let message = entries.pop_front();
-        if entries.len() <= self.capacity / 2 {
+        let message = queue.entries.pop_front();
+        self.recover(&queue);
+        message
+    }
+
+    /// Take the next queued message to coalesce into the write in progress (ENG-094). It keeps
+    /// counting toward the queue until [`Self::release`] says it was written.
+    fn borrow_next(&self) -> Option<M> {
+        let mut queue = self.lock();
+        if self.status.borrow().closing.is_some() {
+            return None;
+        }
+        let message = queue.entries.pop_front()?;
+        queue.borrowed = queue.borrowed.saturating_add(1);
+        Some(message)
+    }
+
+    /// `count` coalesced messages were written: they leave the queue.
+    fn release(&self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let mut queue = self.lock();
+        queue.borrowed = queue.borrowed.saturating_sub(count);
+        self.recover(&queue);
+    }
+
+    /// Stop the full timer once the queue is back to half its capacity. Call with the lock held.
+    fn recover(&self, queue: &Queue<M>) {
+        if queue.len() <= self.capacity / 2 {
             self.status
                 .send_if_modified(|status| !status.overflowed && status.full_since.take().is_some());
         }
-        message
     }
 
     // Serialize close initiation with enqueuing and with competing close reasons.
@@ -444,7 +606,7 @@ impl<M> Drop for Completion<M> {
             tracing::error!("transport connection task panicked");
         }
         let _ = self.outbox.begin_close(End::silent(self.terminal.reason));
-        self.outbox.lock().clear();
+        *self.outbox.lock() = Queue::default();
         if let Some(closed) = self.closed.take() {
             let _ = closed.send(std::mem::take(&mut self.terminal));
         }
@@ -750,11 +912,22 @@ impl End {
     }
 }
 
+/// A coalesced write stops taking queued frames once it holds this many bytes (ENG-094): the most
+/// plaintext one TLS 1.3 record carries (RFC 8446 §5.1, 2^14 bytes). The frame that reaches the cap
+/// is still included, so a write holds at most this plus one frame. TLS cuts a write into records
+/// of this size anyway, so stopping after that frame never costs an extra record.
+const WRITE_COALESCE_BYTES: usize = 1 << 14;
+
 struct Writer<'a> {
     codec: FrameWriter,
     direction: cs_proto::Direction,
+    /// Complete frames of the write in progress; `offset` of them are written.
     bytes: Vec<u8>,
     offset: usize,
+    /// Frames in `bytes`, counted as sent once all of `bytes` is written and flushed.
+    frames: u64,
+    /// Scratch space for a frame coalesced behind others, appended to `bytes` once it is complete.
+    frame: Vec<u8>,
     config: &'a ConnectionConfig,
     settings: &'a Settings,
     peer: PeerAddresses,
@@ -773,6 +946,8 @@ impl<'a> Writer<'a> {
             direction,
             bytes: Vec::new(),
             offset: 0,
+            frames: 0,
+            frame: Vec::new(),
             config,
             settings,
             peer,
@@ -807,11 +982,10 @@ impl<'a> Writer<'a> {
                     }
                 }
             };
-            if let Err(end) = self.send(io, &message).await {
-                return end;
-            }
-            if let Some(Control::Disconnect(reason)) = message.control() {
-                return End::silent(reason);
+            match self.send_batch(io, outbox, message).await {
+                Err(end) => return end,
+                Ok(Some(reason)) => return End::silent(reason),
+                Ok(None) => {}
             }
             last_sent = Instant::now();
         }
@@ -827,8 +1001,8 @@ impl<'a> Writer<'a> {
             let _ = io.shutdown().await;
             return;
         }
-        // Complete any partial frame before sending Disconnect. When draining,
-        // preserve the in-flight message even if its first write was blocked.
+        // Complete any partial write before sending Disconnect. When draining,
+        // preserve the in-flight frames even if their first write was blocked.
         if (self.offset != 0 || (end.shutdown == Shutdown::Drain && !self.bytes.is_empty()))
             && self.flush_pending(io).await.is_err()
         {
@@ -836,7 +1010,7 @@ impl<'a> Writer<'a> {
         }
         if end.shutdown == Shutdown::Drain {
             loop {
-                let message = outbox.lock().pop_front();
+                let message = outbox.lock().entries.pop_front();
                 let Some(message) = message else {
                     break;
                 };
@@ -855,51 +1029,121 @@ impl<'a> Writer<'a> {
         }
     }
 
+    /// Write `first` together with the messages already queued behind it (ENG-094): their frames
+    /// go into one buffer, in queue order, written with as few writes as the stream takes and one
+    /// flush. Coalescing stops when the queue is empty, when the buffer reaches
+    /// [`WRITE_COALESCE_BYTES`], or after a Disconnect, whose reason is returned. Frames encoded
+    /// before a message that fails to encode are still written, ahead of the close.
+    async fn send_batch<W: AsyncWrite + Unpin, O: Message>(
+        &mut self,
+        io: &mut W,
+        outbox: &Outbox<Outgoing<O>>,
+        first: Outgoing<O>,
+    ) -> Result<Option<DisconnectReason>, End> {
+        self.begin();
+        let mut borrowed = 0usize;
+        let mut message = first;
+        let outcome = loop {
+            if let Err(end) = self.encode(&message) {
+                break Err(end);
+            }
+            if let Some(Control::Disconnect(reason)) = message.control() {
+                break Ok(Some(reason));
+            }
+            if self.bytes.len() >= WRITE_COALESCE_BYTES {
+                break Ok(None);
+            }
+            let Some(next) = outbox.borrow_next() else {
+                break Ok(None);
+            };
+            borrowed += 1;
+            message = next;
+        };
+        if !self.bytes.is_empty() {
+            self.flush_pending(io)
+                .await
+                .map_err(|_| End::silent(DisconnectReason::Other))?;
+        }
+        outbox.release(borrowed);
+        outcome
+    }
+
+    /// Write one message on its own.
     async fn send<W: AsyncWrite + Unpin, O: Message>(
         &mut self,
         io: &mut W,
         message: &Outgoing<O>,
     ) -> Result<(), End> {
+        self.begin();
+        self.encode(message)?;
+        if self.bytes.is_empty() {
+            return Ok(());
+        }
+        self.flush_pending(io)
+            .await
+            .map_err(|_| End::silent(DisconnectReason::Other))
+    }
+
+    fn begin(&mut self) {
         self.bytes.clear();
-        self.bytes.resize(FRAME_HEADER_LEN, 0);
         self.offset = 0;
+        self.frames = 0;
+    }
+
+    /// Append the message's complete frame to `bytes`. On failure `bytes` is left as it was: an
+    /// operator extension frame that does not fit is dropped and counted; a message that fails to
+    /// encode or frame is a protocol error.
+    fn encode<O: Message>(&mut self, message: &Outgoing<O>) -> Result<(), End> {
         let limit = self
             .config
             .frame_limits
             .limit(self.direction, self.settings.after_login.load(Ordering::Acquire));
         self.codec.set_limit(limit);
-        let message = match message {
-            Outgoing::Message(message) => message,
+        // The first frame is built in place; later ones in scratch space, as framing needs the
+        // header at the start of its buffer.
+        let alone = self.bytes.is_empty();
+        let out = if alone { &mut self.bytes } else { &mut self.frame };
+        out.clear();
+        out.resize(FRAME_HEADER_LEN, 0);
+        let result = match message {
             Outgoing::Extension(frame) => {
-                self.bytes.extend_from_slice(frame.body());
-                if let Err(error) = self.codec.finish(frame.id(), &mut self.bytes) {
+                out.extend_from_slice(frame.body());
+                if let Err(error) = self.codec.finish(frame.id(), out) {
                     // An operator's frame must not end the session: drop it and count the drop.
                     tracing::warn!(peer = %self.peer.client, message_id = frame.id(), reason = %error, "outbound extension frame dropped");
-                    self.bytes.clear();
                     self.settings
                         .counters
                         .outbound_dropped
                         .fetch_add(1, Ordering::Relaxed);
+                    out.clear();
                     return Ok(());
                 }
-                return self
-                    .flush_pending(io)
-                    .await
-                    .map_err(|_| End::silent(DisconnectReason::Other));
+                Ok(())
+            }
+            Outgoing::Message(message) => {
+                let minor = self.settings.minor.load(Ordering::Acquire);
+                if let Err(error) = message.encode_into(minor, out) {
+                    tracing::warn!(peer = %self.peer.client, message_id = error.id, reason = %error.reason, "outbound message rejected");
+                    Err(End::protocol())
+                } else if let Err(error) = self.codec.finish(message.id(), out) {
+                    tracing::warn!(peer = %self.peer.client, message_id = message.id(), reason = %error, "outbound frame rejected");
+                    Err(End::protocol())
+                } else {
+                    Ok(())
+                }
             }
         };
-        let minor = self.settings.minor.load(Ordering::Acquire);
-        if let Err(error) = message.encode_into(minor, &mut self.bytes) {
-            tracing::warn!(peer = %self.peer.client, message_id = error.id, reason = %error.reason, "outbound message rejected");
-            return Err(End::protocol());
+        if result.is_err() {
+            out.clear();
+            return result;
         }
-        if let Err(error) = self.codec.finish(message.id(), &mut self.bytes) {
-            tracing::warn!(peer = %self.peer.client, message_id = message.id(), reason = %error, "outbound frame rejected");
-            return Err(End::protocol());
+        if !alone {
+            self.bytes.extend_from_slice(&self.frame);
+            self.frame.clear();
+            self.frame.shrink_to(WRITE_COALESCE_BYTES);
         }
-        self.flush_pending(io)
-            .await
-            .map_err(|_| End::silent(DisconnectReason::Other))
+        self.frames += 1;
+        Ok(())
     }
 
     async fn flush_pending(&mut self, io: &mut (impl AsyncWrite + Unpin)) -> std::io::Result<()> {
@@ -911,9 +1155,11 @@ impl<'a> Writer<'a> {
             self.offset += written;
         }
         io.flush().await?;
-        self.settings.counters.sent.fetch_add(1, Ordering::Relaxed);
-        self.offset = 0;
-        self.bytes.clear();
+        self.settings
+            .counters
+            .sent
+            .fetch_add(self.frames, Ordering::Relaxed);
+        self.begin();
         Ok(())
     }
 }

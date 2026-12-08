@@ -1,8 +1,9 @@
 //! In-process unit tests on `cs_server::server::Harness` (specs/60 TST-007, TST-040, Q-1545) for
 //! the requirements of the architecture, session, message, server, account, GM, limit and hosting
 //! specs that only had socket-level tests. The real server, sessions, zones, rule host, tables
-//! and storage SQL run; nothing opens a socket or a database file, and ticks and clocks move
-//! only when a test steps them.
+//! and storage SQL run; nothing opens a socket, only the run-to-the-end tests of `ops_stop`
+//! open a database file (in a temporary folder), and ticks and clocks move only when a test
+//! steps them.
 //!
 //! Run with `cargo test -p cs-server --features test-hooks --test unit_server`. Add
 //! `-- --nocapture` to print each test's time.
@@ -64,6 +65,8 @@ mod messages;
 mod notice_delivery;
 #[path = "unit_server/npc_events.rs"]
 mod npc_events;
+#[path = "unit_server/ops_stop.rs"]
+mod ops_stop;
 #[path = "unit_server/parties.rs"]
 mod parties;
 #[path = "unit_server/quests.rs"]
@@ -171,6 +174,16 @@ impl World {
         seed: impl FnOnce(&cs_storage::SqliteStorage) -> Result<(), cs_storage::StorageError> + Send + 'static,
     ) -> Self {
         let release = content.build();
+        let config = Self::config(&release, configure);
+        let harness = Harness::start_seeded(config, seed).await.unwrap();
+        Self {
+            harness,
+            _release: release,
+        }
+    }
+
+    /// The harness configuration of these tests for `release`, then `configure`.
+    fn config(release: &Release, configure: impl FnOnce(&mut ServerConfig)) -> ServerConfig {
         let mut config = Harness::config(&release.root, REALM).unwrap();
         config.limits.rate_items_burst = 400;
         config.limits.rate_gm_burst = 400;
@@ -182,7 +195,18 @@ impl World {
         config.limits.new_connections_per_ip_per_minute = 600;
         config.worlds[0].simulation_seed = Some(4417);
         configure(&mut config);
-        let harness = Harness::start_seeded(config, seed).await.unwrap();
+        config
+    }
+
+    /// As [`Self::start_with`], on the database file `db` ([`Harness::start_on_file`]).
+    async fn start_on_file(
+        content: Content,
+        configure: impl FnOnce(&mut ServerConfig),
+        db: &std::path::Path,
+    ) -> Self {
+        let release = content.build();
+        let config = Self::config(&release, configure);
+        let harness = Harness::start_on_file(config, db).await.unwrap();
         Self {
             harness,
             _release: release,

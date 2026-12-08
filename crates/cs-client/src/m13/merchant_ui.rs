@@ -760,13 +760,12 @@ impl Merchants {
         };
         let counts: Vec<_> = cells.iter().filter_map(|cell| cell.count).collect();
         Some((|| {
-            controls.draw_control_tree(tree, root, &counts, list)?;
-            if owns(PREVIEW)
-                && let Some(node) = bindings.control(PREVIEW, "area_model")
-                && let Some(quad) = Preview::model_quad(tree, node)
-            {
-                list.quads.push(quad);
-            }
+            // The preview's model shows in `area_model` at that area's place in the drawing order (LAY-002, Q-1646).
+            let model = owns(PREVIEW)
+                .then(|| bindings.control(PREVIEW, "area_model"))
+                .flatten()
+                .and_then(|node| Some((node, Preview::model_quad(tree, node)?)));
+            items::preview::draw_with_model(controls, tree, (root, &counts), model, list)?;
             for cell in cells {
                 core.draw_cell(windows, data, cell, list);
             }

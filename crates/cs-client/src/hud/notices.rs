@@ -379,6 +379,9 @@ impl Hud {
                     return;
                 }
                 let quads_start = list.quads.len();
+                let model = tree
+                    .and_then(UiTree::root)
+                    .and_then(|root| scene.area_models.iter().find(|model| model.root == root));
                 let result = match tree {
                     None if !ui.boxes_hidden => self.draw_banners(&ui.windows, controls, list, profile, now),
                     None => Ok(()),
@@ -425,6 +428,13 @@ impl Hud {
                             .draw_window(&self.skill_window, tree, &items, now, list);
                         Ok(())
                     }
+                    Some(tree) if let Some(model) = model => crate::items::preview::draw_with_model(
+                        controls,
+                        tree,
+                        (model.root, &[]),
+                        Some((model.area, model.quad.clone())),
+                        list,
+                    ),
                     Some(tree) => self
                         .items
                         .merchants

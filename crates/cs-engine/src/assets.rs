@@ -4,6 +4,7 @@
 //! caches in [`Assets`].
 
 mod loading;
+pub mod manager;
 mod profile_overrides;
 
 pub use loading::{

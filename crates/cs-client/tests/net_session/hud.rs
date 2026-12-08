@@ -622,7 +622,9 @@ async fn die_and_respawn<'a>(walker: &mut LiveSession<'a>, watcher: &mut LiveSes
     )
     .await;
     assert!(walker.received.contains(&lethal));
-    assert_eq!(walker.entity(walker_id).life, Life::Dying);
+    // `Death` arrived while the lethal strike still waits for the cast's hit frame: doomed until it resolves
+    // (ENT-003, ENT-070).
+    assert_eq!(walker.entity(walker_id).life, Life::Doomed);
     assert!(!walker.entity(walker_id).death_playing());
     assert_eq!(vitals(&walker.front), ["0/100", "50/50"]);
     assert!(has_line(

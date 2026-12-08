@@ -289,6 +289,15 @@ impl GlowInstance {
         }
     }
 
+    /// The draw pass's rebuild of the skin's and tails' draw data where the last update placed them: no tail is
+    /// placed again and no random number is drawn (ENG-012, Q-1642).
+    pub fn refresh(&mut self, frame: EffectFrame<'_>) {
+        self.skin.refresh(frame);
+        for tail in &mut self.tails {
+            tail.refresh(frame);
+        }
+    }
+
     /// Draws the skin's mesh layers and then the tails, when enabled and the weapon is drawn.
     pub fn draw(
         &self,
@@ -596,6 +605,51 @@ region_step = [0.125, 0.125, -0.125]
                 .iter()
                 .all(|primitive| matches!(primitive, Primitive::GroundFan { .. }))
         );
+    }
+
+    // ENG-012 (Q-1642): a glow's tails draw their random placements in the glow's update only. The draw pass's
+    // rebuild after each update places no tail again: the tails draw the same random sequence, and sit at the same
+    // places, as those of a glow that is only updated.
+    #[test]
+    fn eng_012_a_glow_tail_draws_the_same_random_sequence_with_and_without_the_draw_pass() {
+        let skin = Arc::new(skin_bundle());
+        let tail = Arc::new(bundle());
+        let new = || {
+            let mut runtime = EffectRuntime::<()>::new(23).with_factories(PartFactories {
+                billboard: BillboardTuning::default().factory(),
+                ..PartFactories::default()
+            });
+            GlowInstance::new_with(
+                &mut runtime,
+                Arc::new(descriptor()),
+                mesh(),
+                |id| match id {
+                    SKIN => Some(skin.clone()),
+                    TAIL => Some(tail.clone()),
+                    _ => None,
+                },
+                |random| random,
+            )
+            .unwrap()
+        };
+        let (mut refreshed, mut updated) = (new(), new());
+        let camera = camera();
+        let frame = frame(&camera);
+        let tails = |glow: &GlowInstance| {
+            glow.tails()
+                .iter()
+                .map(|tail| (tail.random_draws(), tail.placement.position))
+                .collect::<Vec<_>>()
+        };
+        for step in 1..=4 {
+            let world_from_plug = Mat4::from_translation(Vec3::X * step as f32);
+            refreshed.update(0.25, frame, world_from_plug);
+            refreshed.refresh(frame);
+            updated.update(0.25, frame, world_from_plug);
+            assert_eq!(tails(&refreshed), tails(&updated));
+            // Each update places each tail with three draws, one per axis.
+            assert!(tails(&refreshed).iter().all(|(draws, _)| *draws >= 3 * step));
+        }
     }
 
     #[test]

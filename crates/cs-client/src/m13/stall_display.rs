@@ -324,6 +324,37 @@ impl StallModels {
         }
     }
 
+    /// ANI-050 (Q-1642): each visible counter's character simulates its cloak in the entity update (F6.3), standing,
+    /// at its update LOD from this frame's `view`; the draw (F9) only draws it.
+    pub(crate) fn update_cloaks(
+        &mut self,
+        assets: &Assets,
+        view: &cs_engine::scene::View,
+        elapsed: std::time::Duration,
+    ) -> Result<()> {
+        for id in &self.visible {
+            if let Some((_, object)) = self.loaded.get_mut(id)
+                && let Preview::Character(character) = &mut object.preview
+            {
+                let stand = cs_world::character_runtime::cloak::Movement::Stand;
+                character.update_cloak(assets, view, object.placement, stand, elapsed)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The clocks of the effects each visible counter's attached effect plugs show (T-ENG-01).
+    #[cfg(all(test, feature = "dev"))]
+    pub(crate) fn effect_plug_clocks(&self) -> Vec<Vec<f32>> {
+        self.visible
+            .iter()
+            .filter_map(|id| match &self.loaded.get(id)?.1.preview {
+                Preview::Character(character) => Some(character.effect_plug_clocks()),
+                Preview::Geometry(_) => None,
+            })
+            .collect()
+    }
+
     pub(crate) fn with_objects<T>(
         &mut self,
         objects: &mut Vec<Object>,

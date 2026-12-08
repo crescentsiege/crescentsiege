@@ -1,102 +1,208 @@
 # Local playtest
 
-Run from the engine checkout on Linux with the Rust build prerequisites, Bash,
-Python 3.11+, OpenSSL and `flock`. Crescent also uses Git and, for the launcher
-on Linux x86-64, `strip`. The `--package-store` mode uses `zstd`.
+`cs-playtest` runs a complete realm on one machine, on Windows and Linux alike. From source checkouts of the
+engine and an assets repository it:
 
-```sh
-tools/playtest.sh --crescent /path/to/assets
+- builds the server, client and launcher with Cargo's release profile;
+- packs `assets/package/` and signs it into a `playtest` release on `live` (or uses a composed release store);
+- makes a self-signed TLS certificate for `127.0.0.1` and puts its public-key pin in the realm file;
+- starts a fresh loopback realm with a new SQLite database, `accounts.auto_register` and two printed test
+  accounts, `Playtester` and the level-2 GM `PlaytestGM`;
+- prints the client command and starts the client against the realm;
+- keeps the realm running until you press Ctrl-C (or Ctrl-Break on Windows) or run `--stop` from another
+  terminal.
+
+It needs the engine's build requirements (see the [README](../README.md#requirements)) and Git LFS for the
+assets checkout. It does not use Bash, Python or OpenSSL.
+
+```text
+cs-playtest --crescent <assets-checkout> [--repack] [--trace-anim] [--no-client]
+cs-playtest --package-store <release-dir-or-store> [--trace-anim] [--no-client]
+cs-playtest --stop
 ```
 
-The script builds the server, client and launcher with Cargo's release profile.
-It packs `assets/package/` into a signed `playtest` release on `live`. The first
-build and pack can take several minutes. If the checkout contains Git LFS
-pointers, it prints the Git LFS commands to run there. If the package references
-unpublished M10 event or NPC menu drafts, the script uses empty event sets and
-omits the unpublished menu references in a private package copy.
+Run it from the engine checkout with `cargo run --release -p cs-playtest -- <options>`. On Linux,
+`tools/playtest.sh <options>` does the same.
 
-Each start creates a private `run.*` directory under
-`${XDG_STATE_HOME:-$HOME/.local/state}/crescent-playtest/`, with a fresh SQLite
-database and a self-signed TLS key and certificate for `127.0.0.1`. The game
-uses one free loopback port for both login and world traffic. The script prints
-its PID and log path, the `Playtester` and level-2 `PlaytestGM` passwords, and
-the direct client command. That command uses `--dev` and a portable realm with
-the TLS public-key pin and matching release cache.
+- `--repack` rebuilds the packed assets even when the cache has them.
+- `--trace-anim` adds the client's own-animation trace (`cs_client::own_animation=debug`, developer mode) to
+  the client command.
+- `--no-client` prints the client command without starting the client.
 
-You don't have to use the printed passwords. The playtest server runs with
-`accounts.auto_register` (ACC-005A), so logging in with any new account name and
-a password creates that account. The usual account name and password rules
-apply. A wrong password for an existing account still fails. The option is
-refused unless every listener is on a loopback address, so it can't be turned on
-for a public realm. To make a new account a GM while the realm runs, run
-`cs-server account set-gm <name> 2 --config server.toml` from the run folder
-(the printed `Server log` path's folder).
+## Linux
 
-Leave the server terminal open and run the printed client command in another
-terminal. Log in, create a character and enter the world. Try `/heal` in chat
-as `PlaytestGM`. On Linux x86-64,
-Crescent also prints a launcher command that opens a local `.csrealm` file.
-Accept the realm and choose **Play**. A static HTTP server on loopback serves
-signed content and a signed client build while the playtest runs.
-
-## Crescent pack cache
-
-The packed store is kept under
-`${XDG_STATE_HOME:-$HOME/.local/state}/crescent-playtest/cache/<key>/`.
-Both checkout commits, package contents, local engine edits and the script's
-staging rules affect the key. Content changes in untracked package files count.
-The script prints the key and whether it reused or rebuilt the pack. It checks
-the release and its blobs before serving them and rebuilds a broken entry.
-
-The cache holds the three most recently used packs. Every start still composes
-and signs its own release and creates fresh signing keys, TLS credentials,
-passwords and SQLite state. Pass `--repack` to rebuild the current key.
+Install the [requirements](../README.md#requirements) and Git LFS, then:
 
 ```sh
-tools/playtest.sh --crescent /path/to/assets --repack
+git clone https://github.com/crescentsiege/crescentsiege.git
+git lfs install
+git clone https://github.com/crescentsiege/assets.git assets
+cd crescentsiege
+rustup toolchain install
+cargo run --release -p cs-playtest -- --crescent ../assets
 ```
 
-To clear all packed entries, stop the playtest and remove the `cache` directory.
+The first build and pack can take several minutes. When the realm is ready, the tool prints the server PID and
+log path, the `Playtester` and `PlaytestGM` passwords, the client command and the command that stops the
+realm, then starts the client. Log in with one of the printed accounts, create a character and enter the
+world.
+
+To stop the realm, press Ctrl-C in the tool's terminal, or run this from another terminal:
 
 ```sh
-rm -rf -- "${XDG_STATE_HOME:-$HOME/.local/state}/crescent-playtest/cache"
+cargo run --release -p cs-playtest -- --stop
 ```
+
+Folders (PLAT-030):
+
+| What | Where |
+|---|---|
+| Each run's logs, database, keys and client folder | `${XDG_STATE_HOME:-$HOME/.local/state}/crescentsiege/logs/playtest/run.*/` |
+| Packed assets | `${XDG_CACHE_HOME:-$HOME/.cache}/crescentsiege/_playtest/<key>/` |
+
+## Windows
+
+Prerequisites:
+
+- Rust through [rustup](https://rustup.rs) with the default MSVC toolchain;
+- Visual Studio 2022 Build Tools with the "Desktop development with C++" workload (the C and C++ compiler and
+  Windows SDK);
+- CMake, for the bundled C libraries (installed with that workload, or from cmake.org);
+- Git for Windows with Git LFS (included in the standard installer);
+- a GPU driver with DX12.
+
+In PowerShell:
+
+```powershell
+git clone https://github.com/crescentsiege/crescentsiege.git
+git lfs install
+git clone https://github.com/crescentsiege/assets.git assets
+cd assets
+git lfs pull
+cd ..\crescentsiege
+rustup toolchain install
+cargo run --release -p cs-playtest -- --crescent ..\assets
+```
+
+When the realm is ready, the tool prints the passwords, the client command (in PowerShell form, starting with
+`&`) and the stop command, then starts the client. Log in as `Playtester` with its printed password, create a
+character and enter the world. Log in as `PlaytestGM` to try the GM commands.
+
+To stop the realm, press Ctrl-C or Ctrl-Break in the tool's window. Or open a second PowerShell window and
+run:
+
+```powershell
+cd crescentsiege
+cargo run --release -p cs-playtest -- --stop
+```
+
+It prints `Playtest realm stopped.` when the server has saved and closed its database (see
+[Stop and reset](#stop-and-reset)). The first window then
+prints the same line and returns to the prompt.
+
+Folders (PLAT-030):
+
+| What | Where |
+|---|---|
+| Each run's logs, database, keys and client folder | `%LOCALAPPDATA%\CrescentSiege\logs\playtest\run.*\` |
+| Packed assets | `%LOCALAPPDATA%\CrescentSiege\cache\_playtest\<key>\` |
+
+The server's log is `server.log` in the run folder, and the client's output is `client.log` there; the client
+also keeps its own logs in the run folder's `client\logs\`. To open the folder:
+`explorer "$env:LOCALAPPDATA\CrescentSiege\logs\playtest"`.
+
+Windows does not let ordinary users create symbolic links, so the tool hard-links the packed content into each
+run instead, or copies it where a hard link is refused (another drive).
+
+## Accounts
+
+You don't have to use the printed passwords. The playtest server runs with `accounts.auto_register`
+(ACC-005A), so logging in with any new account name and a password creates that account. The usual account
+name and password rules apply. A wrong password for an existing account still fails. The option is refused
+unless every listener is on a loopback address, so it can't be turned on for a public realm. To make a new
+account a GM while the realm runs, go to the run folder (the printed `Server log` path's folder) and run the
+server binary the tool built, from your engine checkout. On Linux:
+
+```sh
+<checkout>/target/release/cs-server account set-gm <name> 2 --config server.toml
+```
+
+On Windows, in PowerShell:
+
+```powershell
+& <checkout>\target\release\cs-server.exe account set-gm <name> 2 --config server.toml
+```
+
+## The run
+
+Each start creates a private `run.*` folder with a fresh SQLite database and a self-signed TLS key and
+certificate for `127.0.0.1`. The game uses one free loopback port for both login and world traffic. The
+client command uses `--dev` and a portable client folder in the run folder, with the realm file (with the TLS
+public-key pin) and the release cache already in place.
+
+On x86-64, an assets playtest also prints a launcher command that opens a local `.csrealm` file. Accept the
+realm and choose **Play**. A small HTTP server on loopback serves the signed content and a signed client build
+while the playtest runs. It publishes only the release, its signature and the blobs a client may receive.
+
+If the assets checkout contains Git LFS pointers, the tool stops and prints the Git LFS commands to run
+there. If the package references event sets or an NPC menu table that exist only as authoring drafts under
+`src/`, the tool uses empty event sets and leaves out the menu references in a private copy of the package.
+
+## Assets pack cache
+
+The packed assets are kept in the cache folder above, one entry per key. Both checkout commits, the package
+contents (including untracked files), local engine edits and `CS_PACK_*` settings affect the key. The tool
+prints the key and whether it reused or rebuilt the pack. It checks the release and its blobs before serving
+them and rebuilds a broken entry.
+
+The cache holds the three most recently used packs. Every start still composes and signs its own release and
+creates fresh signing keys, TLS credentials, passwords and SQLite state. Pass `--repack` to rebuild the
+current key. To clear all packed entries, stop the playtest and delete the `_playtest` cache folder.
 
 ## Using a content package store
 
-To play an existing composed release instead of packing an assets checkout, pass
-its root or its `store/` directory.
+To play an existing composed release instead of packing an assets checkout, pass its root or its `store/`
+folder:
 
 ```sh
-tools/playtest.sh --package-store /srv/cs/releases/RELEASE_NAME/store
+cargo run --release -p cs-playtest -- --package-store /srv/cs/releases/RELEASE_NAME/store
 ```
 
-Replace `RELEASE_NAME` with the actual release directory name. A package-store run
-turns off the chat rate limit and the duplicate window (`[limits] chat_rate = 0` and
-`chat_duplicate_window = "0s"`, Q-1402), so fast or repeated short lines are
-delivered, not dropped.
+A package-store run turns off the chat rate limit and the duplicate window (`[limits] chat_rate = 0` and
+`chat_duplicate_window = "0s"`, Q-1402), so fast or repeated short lines are delivered, not dropped. The
+store is used in place and keeps its own realm, release number and signatures, so the local launcher setup,
+which needs content signed by this run, is not available. Use the direct client.
 
-If your account can't read the release (for example, it is readable only by
-another group), print the one-time root commands first and review them before
-running them as an administrator.
+On Linux, if your account can't read the release (for example, it is readable only by another group), print
+the one-time root commands first and review them before running them as an administrator:
 
 ```sh
-tools/playtest.sh --print-store-copy /path/to/releases/RELEASE_NAME
+cargo run --release -p cs-playtest -- --print-store-copy /path/to/releases/RELEASE_NAME
 ```
 
-The commands grant traversal on `/srv/cs` and copy only the composed `store/`
-to `/srv/cs/releases/RELEASE_NAME/store`. Other folders keep their permissions.
-The script reads the supplied store in place and leaves its release and
-signatures as supplied, so the local launcher setup, which needs content signed
-by this run, is not available. Use the direct client.
+The commands grant traversal on `/srv/cs` and copy only the composed `store/` to
+`/srv/cs/releases/RELEASE_NAME/store`. Other folders keep their permissions.
 
 ## Stop and reset
 
-Press Ctrl-C or run `tools/playtest.sh --stop` from another terminal with the
-same `XDG_STATE_HOME`. The server saves and disconnects active players before
-exiting. Starting again resets the realm with a new database, passwords and
-TLS pin. After stopping, delete the printed `run.*` directory to remove that
-run's database, logs, keys and local client files.
+**Stopping the realm.** `cs-playtest` starts the server as `cs-server run --config <run>/server.toml
+--ready-file <run>/cs-server.ready --stop-file <run>/cs-server.stop --set server.shutdown_countdown=0s`, where
+`<run>` is the run folder. It waits for the ready file to appear before it starts the client. Ctrl-C in the
+playtest's console, and Ctrl-Break on Windows, stop the realm. `cs-playtest --stop` from another terminal
+creates the stop file (any content), then waits for the ready file to disappear. The server removes it last,
+after it saves characters and closes the database, so the realm is then fully down. Creating the stop file a
+second time skips the countdown, and a third time exits at once (exit status 3, saves may be lost). A stop
+file left from an earlier run is deleted when the server starts. On Windows,
+`cs-server status --config <run>/server.toml` reaches the running realm through a local named pipe.
+
+Don't rely on closing the playtest's console window on Windows: Windows ends the tool about five seconds
+later. The tool asks the server to stop when the window closes, and the server finishes its stop on its own,
+but the tool can no longer report it. With a server build that lacks `--stop-file`, Linux falls back to
+SIGTERM; on Windows, Ctrl-C still reaches the server directly, but Ctrl-Break ends it without saving and
+`--stop` reports that it needs the option.
+
+Starting again resets the realm with a new database, passwords and TLS pin. After stopping, delete the printed
+`run.*` folder to remove that run's database, logs, keys and client files.
 
 ## Window size on tiling compositors
 

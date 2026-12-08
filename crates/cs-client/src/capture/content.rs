@@ -10,8 +10,12 @@ use std::{
 
 #[cfg(feature = "dev")]
 use cs_engine::assets::load_item_profile;
-use cs_engine::assets::{PrerequisiteMissing, ReleaseProfile, Result, supported_formats};
-use cs_pack_core::{BlobHash, BlobStore, Limits, ReleaseManifest, Resolver};
+use cs_engine::assets::{
+    PrerequisiteMissing, ReleaseProfile, Result,
+    manager::{AssetSource, Failure, Reason, ReleaseSource, Resolved, too_large},
+    supported_formats,
+};
+use cs_pack_core::{AssetId, BlobHash, BlobStore, Limits, ReleaseManifest, Resolver};
 use cs_profile::{FolderSource, ProfileSource, SourceError};
 #[cfg(feature = "dev")]
 use cs_profile::{
@@ -210,6 +214,34 @@ impl ProfileSource for Content {
             }
             Self::Release { resolver, .. } => ReleaseProfile(resolver).read(id, max_bytes),
         }
+    }
+}
+
+/// The content as the asset manager's current release (ENG-052): a release through its resolver; loose developer
+/// folders, which have no manifest, by their files, unchecked for kind and missing only when the read finds no file.
+impl AssetSource for Content {
+    fn resolve(&self, id: &AssetId) -> std::result::Result<Resolved, Failure> {
+        match self {
+            Self::Release { resolver, .. } => ReleaseSource(Arc::clone(resolver)).resolve(id),
+            Self::Folder { .. } => Ok(Resolved {
+                kind: None,
+                size: None,
+            }),
+        }
+    }
+
+    fn read_asset(&self, id: &AssetId, max_bytes: u64) -> std::result::Result<Vec<u8>, Failure> {
+        if let Self::Release { resolver, .. } = self {
+            return ReleaseSource(Arc::clone(resolver)).read_asset(id, max_bytes);
+        }
+        let limit = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+        ProfileSource::read(self, id.as_str(), limit).map_err(|error| match error {
+            SourceError::NotFound(_) | SourceError::InvalidAssetId(_) => {
+                Failure::new(Reason::Missing, error.to_string())
+            }
+            SourceError::TooLarge { len, .. } => too_large(id, len, max_bytes),
+            _ => Failure::new(Reason::Read, error.to_string()),
+        })
     }
 }
 
