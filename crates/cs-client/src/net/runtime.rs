@@ -49,6 +49,13 @@ const TRANSPORT_INBOUND: usize = 8;
 /// How often the network thread looks at an outbound queue that is not empty or is full.
 const SEND_POLL: Duration = Duration::from_millis(10);
 
+/// The network thread's clock: Tokio's, which reads the monotonic clock unless a test pauses it. Its round-trip
+/// pings, receive-queue stamps and send stall (ENG-090, ENG-091, ENG-095) then step with the transport's own
+/// timers.
+fn now() -> Instant {
+    tokio::time::Instant::now().into_std()
+}
+
 pub(super) struct Connect {
     pub role: SessionRole,
     pub host: String,
@@ -155,15 +162,7 @@ async fn connect(request: Connect, tls: ClientTls, wrong_state_requests: Arc<Ato
     };
     match connection {
         Ok(connection) => {
-            // The transport answers and consumes Pongs itself; the hook sees each one arrive (ENG-090).
-            let pong = ServerMessage::Pong(Pong { value: 0 }).id();
-            let probe = Arc::clone(&shared);
-            let (handle, mut incoming) = connection.split_with(Box::new(move |id, _| {
-                if id == pong {
-                    probe.rtt().pong(Instant::now());
-                }
-                PreDecodeDecision::Accept
-            }));
+            let (handle, mut incoming) = split(connection, &shared);
             let mut state = State::new(role.into(), &wrong_state_requests);
             tokio::select! {
                 biased;
@@ -183,16 +182,32 @@ async fn connect(request: Connect, tls: ClientTls, wrong_state_requests: Arc<Ato
                 error: connection_error(&error),
             };
             // The queue is empty, so the event fits.
-            let _ = shared.recv().push(failed, 0, Instant::now());
+            let _ = shared.recv().push(failed, 0, now());
         }
     }
+}
+
+/// The two halves of a connection, with the round-trip probe on its reader: the transport answers and consumes
+/// `Pong`s itself, and the hook sees each one arrive (ENG-090).
+fn split(
+    connection: ClientConnection,
+    shared: &Arc<Shared>,
+) -> (ConnectionHandle<ClientMessage>, Inbound<ServerMessage>) {
+    let pong = ServerMessage::Pong(Pong { value: 0 }).id();
+    let probe = Arc::clone(shared);
+    connection.split_with(Box::new(move |id, _| {
+        if id == pong {
+            probe.rtt().pong(now());
+        }
+        PreDecodeDecision::Accept
+    }))
 }
 
 /// Queue `event` for the frame thread, or give it back while the receive queue is full (ENG-091).
 fn offer(shared: &Shared, event: SessionEvent, bytes: usize) -> Option<(SessionEvent, usize)> {
     shared
         .recv()
-        .push(event, bytes, Instant::now())
+        .push(event, bytes, now())
         .err()
         .map(|event| (event, bytes))
 }
@@ -227,7 +242,7 @@ async fn session(
     let mut scratch = Vec::new();
     let mut ping = PingSchedule::new(
         rtt_period(config.rtt_interval, transport_config().ping_after),
-        Instant::now(),
+        now(),
     );
     // A message the receive queue had no room for. While one is held the socket is not read (ENG-091).
     let mut held: Option<(SessionEvent, usize)> = None;
@@ -238,7 +253,7 @@ async fn session(
             let mut send = shared.send();
             send.written(handle.stats().outbound_queued);
             send.forward(|batch| state.send_batch(handle, batch));
-            if !stalled && send.stalled(Instant::now(), config.send_stall) {
+            if !stalled && send.stalled(now(), config.send_stall) {
                 stalled = true;
                 tracing::warn!(
                     ?role,
@@ -284,14 +299,14 @@ async fn session(
             }
             () = shared.send_ready.notified() => {}
             () = sleep_until(ping.next_due().into()) => {
-                let now = Instant::now();
+                let at = now();
                 match handle.try_send(ClientMessage::Ping(Ping { value: ping.value() })) {
                     Ok(SendOutcome::Queued) => {
-                        shared.rtt().sent(now);
+                        shared.rtt().sent(at);
                         shared.send().handed_own(PING_FRAME_BYTES);
-                        ping.sent(now);
+                        ping.sent(at);
                     }
-                    Ok(SendOutcome::Dropped) | Err(_) => ping.refused(now),
+                    Ok(SendOutcome::Dropped) | Err(_) => ping.refused(at),
                 }
             }
             () = sleep(SEND_POLL), if busy => {}

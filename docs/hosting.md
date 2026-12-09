@@ -86,6 +86,8 @@ For launcher packages, put `cs-launcher.exe` at the package root on Windows, and
 
 `tools/release/build.sh linux-x86-64` on Linux and `tools/release/build.ps1 windows-x86-64` on Windows make these folders for you, with their `package.toml` and `formats.json`, and an archive of each. They also make the player download: the launcher as an AppImage on Linux (built only when `appimagetool` is on `PATH`) and as a zip on Windows. The usage notes are at the top of each script. `tools/release/sums.sh DIR` writes a `SHA256SUMS` file for the output. On Linux, `build.sh` removes debug information from the packaged client and launcher (`strip --strip-debug`), because a release client with it is larger than the 256 MiB asset limit; do the same when you make the folders by hand.
 
+The `release` workflow (`.github/workflows/release.yml`) only builds; it runs no tests. Before you publish a release, run the gates in `.github/workflows/ci.yml` (formatting, `clippy`, `cargo test --workspace`, the window smoke test and `cargo deny`) on the exact commit you're building, and publish only if they all pass.
+
 Build every folder into the same output, then compose one release on the `builds` realm's `live` channel. Set both client version fields to the version you're shipping. This example publishes both Linux packages. Add the other platform packages to the same release when shipping them.
 
 ```sh

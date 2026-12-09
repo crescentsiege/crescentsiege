@@ -163,6 +163,11 @@ struct Driver {
 
 impl Driver {
     fn new(mode: &str, answers: &str, version_source: &str) -> Self {
+        Self::with_loading_wait(mode, answers, version_source, Duration::ZERO)
+    }
+
+    /// [`Self::new`] with F3's wait in loading contexts, `engine.loading_wait_ms` (ENG-070).
+    fn with_loading_wait(mode: &str, answers: &str, version_source: &str, loading_wait: Duration) -> Self {
         let mut source = fixture::source(false, false).unwrap();
         let scene =
             cs_profile::ProfileSource::read(&source, "profile/front/scenes/fixture.toml", 4096).unwrap();
@@ -181,14 +186,14 @@ impl Driver {
             "{}\n[select]\nhandover = '{mode}'\n[loading]\nversion_source = '{version_source}'\nversion_value = 'fixture'\nversion_position = [17, 21]",
             fixture::FRONT,
         ));
-        Self::from_source(source, answers)
+        Self::build(source, answers, true, loading_wait)
     }
 
-    fn from_source(source: MemorySource, answers: &str) -> Self {
-        Self::from_source_with_exit_menu(source, answers, true)
+    fn from_source_with_exit_menu(source: MemorySource, answers: &str, exit_menu: bool) -> Self {
+        Self::build(source, answers, exit_menu, Duration::ZERO)
     }
 
-    fn from_source_with_exit_menu(mut source: MemorySource, answers: &str, exit_menu: bool) -> Self {
+    fn build(mut source: MemorySource, answers: &str, exit_menu: bool, loading_wait: Duration) -> Self {
         source.insert(
             cs_profile::MANIFEST_ID,
             "name = 'test-front'\nversion = '1.0.0'\nprofile_api = '1.0'\n[parts]\nvalues = ['hud']",
@@ -268,7 +273,7 @@ impl Driver {
                     manifests_match: true,
                     launch_token_valid: false,
                 },
-                loading_wait: Duration::ZERO,
+                loading_wait,
                 build: "fixture-build".into(),
                 content_release: 0,
                 ..FrontOptions::default()
@@ -617,14 +622,13 @@ fn gst_156_loading_waits_without_a_client_deadline() {
     assert!(driver.front.state().boxes.is_empty());
 }
 
-/// A headless texture cache for ENG-077: `zone/held.ktx2` waits for the returned gate, `zone/fails.ktx2` fails to
-/// read, and any other ID is a 4 × 4 texture.
-fn zone_texture_cache() -> (cs_render::TextureCache, std::sync::mpsc::Sender<()>) {
+/// A 4 × 4 texture file.
+fn zone_texture_bytes() -> Vec<u8> {
     use cs_formats::texture::{
         ColorSpace, Payload, PixelFormat, Supercompression, TextureInfo, TextureShape, WriteTexture, write,
     };
     let pixels = [90_u8, 120, 150, 255].repeat(16);
-    let bytes = write(&WriteTexture {
+    write(&WriteTexture {
         info: TextureInfo {
             width: 4,
             height: 4,
@@ -639,7 +643,13 @@ fn zone_texture_cache() -> (cs_render::TextureCache, std::sync::mpsc::Sender<()>
         levels: &[&pixels],
         global_data: &[],
     })
-    .unwrap();
+    .unwrap()
+}
+
+/// A headless texture cache for ENG-077: `zone/held.ktx2` waits for the returned gate, `zone/fails.ktx2` fails to
+/// read, and any other ID is a 4 × 4 texture.
+fn zone_texture_cache() -> (cs_render::TextureCache, std::sync::mpsc::Sender<()>) {
+    let bytes = zone_texture_bytes();
     let (open, gate) = std::sync::mpsc::channel::<()>();
     let gate = std::sync::Mutex::new(gate);
     let cache = cs_render::TextureCache::new(
@@ -674,6 +684,97 @@ fn settle_texture(cache: &mut cs_render::TextureCache, texture: &cs_render::Text
             cache.wait_for_worker(Duration::from_millis(100)).ok();
         }
     }
+}
+
+/// The front's frame steps, with F3's time and whether a loading window is shown at the end of each frame.
+struct Timed<'a> {
+    front: &'a mut FrontRuntime,
+    frames: Vec<(Duration, bool)>,
+}
+
+impl cs_engine::frame::FrameHost for Timed<'_> {
+    fn step(&mut self, step: cs_engine::frame::FrameStep, time: cs_engine::clock::FrameTime) {
+        use cs_engine::frame::FrameStep;
+
+        let started = std::time::Instant::now();
+        self.front.step(step, time);
+        match step {
+            FrameStep::Completions => self.frames.push((started.elapsed(), false)),
+            FrameStep::End => {
+                let shown = self
+                    .front
+                    .state()
+                    .visible_windows
+                    .iter()
+                    .any(|window| window.starts_with("loading_"));
+                if let Some(frame) = self.frames.last_mut() {
+                    frame.1 = shown;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn in_play(&self) -> bool {
+        self.front.in_play()
+    }
+}
+
+/// T-ENG-11 (ENG-070, ENG-077): with zone loads slowed to 1 s per asset the loading screen's frames go on: each
+/// frame's F3 waits for the zone's `blocking` requests at most `engine.loading_wait_ms`, and the frame then runs to
+/// its end with the loading window shown, so the window is drawn again at least every `loading_wait_ms` plus one
+/// frame. Answering `Ping` meanwhile is the network thread's
+/// (`t_eng_14_liveness_holds_through_60_s_minimised_and_a_60_s_loading_wait`).
+#[test]
+fn t_eng_11_loads_slowed_to_1_s_per_asset_keep_the_loading_screen_drawn() {
+    const WAIT: Duration = Duration::from_millis(200);
+    // Scheduling noise on a loaded 4-core machine, still below the 1 s loads; an F3 that waited three times
+    // `WAIT` (600 ms) is over the bound.
+    const SLACK: Duration = Duration::from_millis(200);
+    let bytes = zone_texture_bytes();
+    let mut cache = cs_render::TextureCache::new(
+        cs_render::GpuDevice::headless().unwrap(),
+        cs_render::TextureCacheConfig::default(),
+        move |_: &cs_render::resources::AssetId| {
+            std::thread::sleep(Duration::from_secs(1));
+            Ok::<_, &str>(bytes.clone())
+        },
+    )
+    .unwrap();
+    let mut driver = Driver::with_loading_wait("clip_end", "[answers.zone_ready]\ndelay = 8", "build", WAIT);
+    driver.login();
+    driver.action(ScreenAction::SelectStart);
+    driver.until(|front| front.screen() == Screen::Loading);
+    let started = std::time::Instant::now();
+    let textures: Vec<_> = ["zone/a.ktx2", "zone/b.ktx2", "zone/c.ktx2"]
+        .into_iter()
+        .map(|id| (cache.load_asset(id.parse().unwrap()), 16))
+        .collect();
+    driver.front.wait_for_zone_assets(textures.clone());
+
+    let mut timed = Timed {
+        front: &mut driver.front,
+        frames: Vec::new(),
+    };
+    while timed.front.zone_assets_pending() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the loads never finished"
+        );
+        cache.upload_frame().unwrap();
+        driver.clock.run(&mut timed);
+    }
+    let frames = timed.frames;
+    for (n, &(f3, shown)) in frames.iter().enumerate() {
+        assert!(f3 <= WAIT + SLACK, "frame {n}: F3 took {f3:?}");
+        assert!(shown, "frame {n} ended without the loading window");
+    }
+    assert!(
+        frames
+            .iter()
+            .any(|&(f3, _)| f3 >= WAIT - Duration::from_millis(1)),
+        "F3 waits while the loads are pending"
+    );
 }
 
 fn loading_driver() -> Driver {

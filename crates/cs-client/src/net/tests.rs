@@ -521,3 +521,41 @@ fn eng_094_a_batch_reaches_the_outbound_queue_whole_and_in_order() {
     assert_eq!(queued, expected);
     port.shutdown();
 }
+
+/// T-ENG-14 (ENG-096, ENG-131): quitting with an unresponsive server finishes within 5 s. The server takes the TCP
+/// connection and then answers nothing, so the connection never completes; quitting closes the role (as
+/// `FrontRuntime::quit` does) and shuts the port down (as the client's teardown does), within ENG-096's 1 s wait; the
+/// network thread stops within that wait instead of being left behind.
+#[test]
+fn t_eng_14_quitting_with_an_unresponsive_server_finishes_within_5_s() {
+    use std::{
+        net::TcpListener,
+        sync::mpsc::TryRecvError,
+        time::{Duration, Instant},
+    };
+
+    use crate::front::{messages::SessionRole, session::SessionPort as _};
+
+    let host = "127.0.0.1";
+    let listener = TcpListener::bind((host, 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut port = super::NetSessionPort::new(realm_tls(&[[7; 32]], false, host).unwrap()).unwrap();
+    port.connect(SessionRole::Login, host, address.port()).unwrap();
+    let (_unresponsive, _) = listener.accept().unwrap();
+    // Time for the client's handshake to reach the server, which never answers it.
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(port.poll().is_none(), "nothing arrives from the server");
+
+    let quit = Instant::now();
+    port.close(SessionRole::Login);
+    port.shutdown();
+    // ENG-096's wait of at most 1 s, well inside ENG-131's 5 s for the whole quit.
+    let took = quit.elapsed();
+    // ENG-131 allows 5 s; 4 s leaves room for a loaded machine and still fails a port that waits out its 10 s shutdown.
+    assert!(took < Duration::from_secs(4), "quitting took {took:?}");
+    assert_eq!(
+        port.finished.try_recv(),
+        Err(TryRecvError::Disconnected),
+        "the network thread stopped within the wait"
+    );
+}

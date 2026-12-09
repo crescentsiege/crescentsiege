@@ -344,3 +344,374 @@ async fn eng_094_a_frames_outbox_reaches_the_stream_in_one_write() {
     let writes = writes.lock().unwrap_or_else(PoisonError::into_inner).clone();
     assert_eq!(writes.len(), 1, "one write for the whole frame: {writes:?}");
 }
+
+/// The address the client end reports as its server, and the one the server end reports as its peer.
+fn addresses() -> (SocketAddr, PeerAddresses) {
+    let client: SocketAddr = ([127, 0, 0, 1], 50000).into();
+    (
+        ([127, 0, 0, 1], 15100).into(),
+        PeerAddresses {
+            client,
+            transport: client,
+        },
+    )
+}
+
+/// A server end over `stream` with `config`.
+fn server_over(stream: DuplexStream, config: ConnectionConfig) -> cs_net::Incoming {
+    testing::incoming_over(stream, config, addresses().1).unwrap()
+}
+
+/// A world message numbered `n`, for checking order.
+fn numbered(n: u32) -> cs_proto::ServerMessage {
+    cs_proto::ServerMessage::SystemMessage(cs_proto::SystemMessage {
+        text: format!("queue.{n}"),
+        args: Vec::new(),
+        style: cs_proto::SystemMessageStyle::Chat,
+    })
+}
+
+/// Takes every event in the receive queue, as the frame thread's F4 does: the numbers of the numbered messages and
+/// any other event.
+fn take_events(shared: &crate::net::Shared) -> (Vec<u32>, Vec<crate::front::session::SessionEvent>) {
+    use crate::{front::session::SessionEvent, session::messages::ServerMessage as WorldMessage};
+
+    let mut numbers = Vec::new();
+    let mut others = Vec::new();
+    while let Some((event, _)) = shared.recv().pop(Instant::now()) {
+        shared.recv_space.notify_one();
+        match event {
+            SessionEvent::WorldMessage(WorldMessage::SystemMessage { text, .. }) => {
+                numbers.push(text.0.strip_prefix("queue.").unwrap().parse().unwrap());
+            }
+            event => others.push(event),
+        }
+    }
+    (numbers, others)
+}
+
+/// Queues `message` for the network thread at the network thread's time, as the frame thread's F8 does
+/// (ENG-094); `false` when the outbound queue refuses it (ENG-095).
+fn offer(shared: &crate::net::Shared, message: ClientMessage) -> bool {
+    let bytes = crate::net::request_bytes(&message, 0, &mut Vec::new());
+    let queued = shared.send().offer(message, bytes, super::now()).is_ok();
+    shared.send_ready.notify_one();
+    queued
+}
+
+/// T-ENG-14 (ENG-095, GST-170): a server that stops reading leaves the client's outbound queue full; once it has
+/// stayed full for `engine.send_stall_s` the network thread closes the connection, and the frame thread gets the
+/// close as a lost connection. Not before: the queue had been full for less than that until then.
+#[tokio::test(start_paused = true)]
+async fn t_eng_14_a_server_that_stops_reading_closes_the_connection_after_send_stall_s() {
+    use crate::front::{
+        messages::{DisconnectReason, ServerMessage as FrontMessage, SessionRole},
+        session::SessionEvent,
+    };
+
+    let config = NetConfig {
+        send_queue_bytes: 4096,
+        ..NetConfig::default()
+    };
+    assert_eq!(config.send_stall, Duration::from_secs(5));
+    let (client_end, server_end) = tokio::io::duplex(1024);
+    let shared = Arc::new(crate::net::Shared::new(&config));
+    let (handle, mut incoming) = super::split(
+        testing::client_over(client_end, transport_config(), addresses().0).unwrap(),
+        &shared,
+    );
+    // The server's application never takes a message, and its transport waits for it rather than closing.
+    let (server, _never_read) = server_over(
+        server_end,
+        ConnectionConfig {
+            application_stall_timeout: Duration::from_secs(3_600),
+            ..ConnectionConfig::default()
+        },
+    )
+    .split();
+    server.clear_login_deadline();
+    assert!(matches!(
+        server.try_send(numbered(0)),
+        Ok(cs_net::SendOutcome::Queued)
+    ));
+    let wrong_state = AtomicU64::new(0);
+    let mut state = in_world(&wrong_state);
+
+    // The frame thread produces requests every frame while the outbound queue takes them. `full_since` is the frame of
+    // the first refusal with no request taken after it. Once the connection closes the queue takes requests again
+    // (the transport discards them), so the frame thread stops at the first request taken after a full
+    // `send_stall_s`.
+    let full_since = Cell::new(None);
+    let frames = async {
+        let mut n = 0;
+        loop {
+            let at = super::now();
+            while offer(&shared, target(n)) {
+                n += 1;
+                if full_since
+                    .get()
+                    .is_some_and(|since| at.duration_since(since) >= config.send_stall)
+                {
+                    std::future::pending::<()>().await;
+                }
+                full_since.set(None);
+            }
+            if full_since.get().is_none() {
+                full_since.set(Some(at));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let session = super::session(
+        SessionRole::World,
+        &handle,
+        &mut incoming,
+        &shared,
+        &config,
+        &mut state,
+    );
+    tokio::select! {
+        () = session => {}
+        () = frames => unreachable!(),
+        () = tokio::time::sleep(Duration::from_secs(60)) => panic!("the connection stayed open"),
+    }
+    let closed = super::now();
+    let since = full_since.get().expect("the outbound queue filled");
+    let stalled = closed.duration_since(since);
+    let (_, events) = take_events(&shared);
+    assert!(
+        stalled >= config.send_stall,
+        "closed after {stalled:?} full: {events:?}, {:?}",
+        handle.stats()
+    );
+    assert!(
+        stalled < config.send_stall + Duration::from_millis(500),
+        "closed after {stalled:?} full"
+    );
+    assert_eq!(
+        events.last(),
+        Some(&SessionEvent::Message {
+            role: SessionRole::World,
+            message: FrontMessage::Disconnect {
+                reason: DisconnectReason::Timeout,
+                detail: None,
+            },
+        })
+    );
+}
+
+/// The client `Ping`s and `Pong`s a server's transport received, seen by its pre-decode hook.
+#[derive(Default)]
+struct Liveness {
+    pings: std::sync::atomic::AtomicUsize,
+    pongs: std::sync::atomic::AtomicUsize,
+}
+
+/// T-ENG-14, T-ENG-11 (ENG-090, NET-030): liveness is the network thread's, apart from the frame rate. Through 60 s
+/// minimised, the frame thread taking messages at `engine.hidden_hz`, then 60 s of a loading wait in which it takes
+/// nothing at all, the client answers every `Ping` the server sends, sends its own round-trip `Ping` at least every
+/// `engine.rtt_interval` and measures the round trip, and the connection stays open. The messages the server sent
+/// meanwhile all arrive afterwards, in order.
+#[tokio::test(start_paused = true)]
+async fn t_eng_14_liveness_holds_through_60_s_minimised_and_a_60_s_loading_wait() {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    use cs_net::PreDecodeDecision;
+
+    use crate::front::{messages::SessionRole, session::SessionEvent};
+
+    const PHASE: Duration = Duration::from_secs(60);
+    let config = NetConfig::default();
+    assert_eq!(config.rtt_interval, Duration::from_secs(5));
+    let (client_end, server_end) = tokio::io::duplex(testing::DEFAULT_PIPE_BYTES);
+    let shared = Arc::new(crate::net::Shared::new(&config));
+    let (handle, mut incoming) = super::split(
+        testing::client_over(client_end, transport_config(), addresses().0).unwrap(),
+        &shared,
+    );
+    // The server's transport closes a connection that sends it nothing for `idle_timeout` (NET-030).
+    let server_config = ConnectionConfig::default();
+    assert!(server_config.idle_timeout < PHASE);
+    let seen = Arc::new(Liveness::default());
+    let hook = Arc::clone(&seen);
+    let (ping, pong) = (
+        ClientMessage::Ping(cs_proto::Ping { value: 0 }).id(),
+        ClientMessage::Pong(cs_proto::Pong { value: 0 }).id(),
+    );
+    let (server, mut from_client) =
+        server_over(server_end, server_config).split_with(Box::new(move |id, _| {
+            if id == ping {
+                hook.pings.fetch_add(1, Relaxed);
+            } else if id == pong {
+                hook.pongs.fetch_add(1, Relaxed);
+            }
+            PreDecodeDecision::Accept
+        }));
+    server.clear_login_deadline();
+    let wrong_state = AtomicU64::new(0);
+    let mut state = in_world(&wrong_state);
+
+    // Each second the server sends a numbered message and a `Ping` of its own.
+    let sent = Cell::new(0);
+    let server_side = async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let n = sent.get();
+            for message in [
+                numbered(n),
+                cs_proto::ServerMessage::Ping(cs_proto::Ping { value: n }),
+            ] {
+                assert!(matches!(
+                    server.try_send(message),
+                    Ok(cs_net::SendOutcome::Queued)
+                ));
+            }
+            sent.set(n + 1);
+        }
+    };
+    let received = RefCell::new(Vec::new());
+    let other_events = RefCell::new(Vec::new());
+    let checkpoints = RefCell::new(Vec::new());
+    let frames = async {
+        // The client's first request, as a frame sends one.
+        assert!(offer(&shared, target(1)));
+        // Minimised: frames at `engine.hidden_hz` (20) still take what arrived (ENG-031).
+        let start = tokio::time::Instant::now();
+        while start.elapsed() < PHASE {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let (numbers, others) = take_events(&shared);
+            received.borrow_mut().extend(numbers);
+            other_events.borrow_mut().extend(others);
+        }
+        checkpoints.borrow_mut().push((
+            seen.pings.load(Relaxed),
+            seen.pongs.load(Relaxed),
+            sent.get() as usize,
+        ));
+        // A loading wait whose frames take nothing.
+        tokio::time::sleep(PHASE).await;
+        checkpoints.borrow_mut().push((
+            seen.pings.load(Relaxed),
+            seen.pongs.load(Relaxed),
+            sent.get() as usize,
+        ));
+    };
+    let session = super::session(
+        SessionRole::World,
+        &handle,
+        &mut incoming,
+        &shared,
+        &config,
+        &mut state,
+    );
+    tokio::select! {
+        () = session => panic!("the connection closed: {:?}", take_events(&shared)),
+        () = server_side => unreachable!(),
+        () = frames => {}
+    }
+
+    let checkpoints = checkpoints.take();
+    let mut before = (0, 0, 0);
+    for (phase, &(pings, pongs, sent)) in ["minimised", "loading wait"].iter().zip(&checkpoints) {
+        // A round-trip ping at least every `engine.rtt_interval`.
+        assert!(pings - before.0 >= 11, "{phase}: {} pings", pings - before.0);
+        // Every server `Ping` answered, but for the one of the last second still in flight.
+        assert!(sent - before.2 >= 59, "{phase}: {sent}");
+        assert!(sent - pongs <= 1, "{phase}: {pongs} of {sent} pings answered");
+        before = (pings, pongs, sent);
+    }
+    assert!(shared.rtt().last().is_some(), "the round trip is measured");
+    // The server's transport is still open: it holds the client's first request and nothing else.
+    assert!(matches!(
+        from_client.recv().await,
+        Some(Event::Message(message)) if message == target(1)
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), from_client.recv())
+            .await
+            .is_err()
+    );
+    // Afterwards every message sent meanwhile arrives, in order.
+    let (numbers, others) = take_events(&shared);
+    received.borrow_mut().extend(numbers);
+    other_events.borrow_mut().extend(others);
+    let received = received.take();
+    assert!(received.len() >= 118, "{} messages", received.len());
+    assert_eq!(received, (0..received.len() as u32).collect::<Vec<_>>());
+    assert_eq!(other_events.take(), [SessionEvent::Connected(SessionRole::World)]);
+    drop(server);
+}
+
+/// T-ENG-14 (ENG-094): a frame that produces 20 requests hands them to the network thread at F8 as one batch
+/// (`NetSessionPort::send_batch`), and the network thread's loop writes all 20 to the stream in one write, in order.
+#[tokio::test]
+async fn t_eng_14_a_frames_20_requests_reach_the_stream_in_one_write() {
+    use crate::{
+        front::{messages::SessionRole, session::OutboxMessage, session::SessionPort as _},
+        session::messages::ClientMessage as WorldRequest,
+    };
+
+    let (client_end, server_end) = tokio::io::duplex(testing::DEFAULT_PIPE_BYTES);
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let config = NetConfig::default();
+    let shared = Arc::new(crate::net::Shared::new(&config));
+    let (handle, mut incoming) = super::split(
+        testing::client_over(
+            CountingStream {
+                inner: client_end,
+                writes: Arc::clone(&writes),
+            },
+            transport_config(),
+            addresses().0,
+        )
+        .unwrap(),
+        &shared,
+    );
+    let (_server, mut from_client) = server_over(server_end, ConnectionConfig::default()).split();
+    let mut port =
+        crate::net::NetSessionPort::new(crate::net::realm_tls(&[[7; 32]], false, "127.0.0.1").unwrap())
+            .unwrap();
+    let (cancel, _cancelled) = tokio::sync::oneshot::channel();
+    port.world = Some(crate::net::RolePort {
+        shared: Arc::clone(&shared),
+        _cancel: cancel,
+    });
+    let wrong_state = AtomicU64::new(0);
+    let mut state = in_world(&wrong_state);
+
+    let frame: Vec<_> = (1..=20)
+        .map(|n| OutboxMessage::World(WorldRequest::Target { target: Some(n) }))
+        .collect();
+    let session = super::session(
+        SessionRole::World,
+        &handle,
+        &mut incoming,
+        &shared,
+        &config,
+        &mut state,
+    );
+    let received = async {
+        let results = port.send_batch(frame);
+        assert!(results.iter().all(|(_, result)| result.is_ok()), "{results:?}");
+        let mut received = Vec::new();
+        while received.len() < 20 {
+            let Some(Event::Message(message)) = from_client.recv().await else {
+                panic!("the connection closed after {received:?}");
+            };
+            received.push(message);
+        }
+        received
+    };
+    let received = tokio::select! {
+        () = session => panic!("the session ended"),
+        received = tokio::time::timeout(Duration::from_secs(5), received) => received.unwrap(),
+    };
+    assert_eq!(received, (1..=20).map(target).collect::<Vec<_>>());
+    let writes = writes.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    assert_eq!(
+        writes.len(),
+        1,
+        "one write for the frame's 20 requests: {writes:?}"
+    );
+    port.shutdown();
+}

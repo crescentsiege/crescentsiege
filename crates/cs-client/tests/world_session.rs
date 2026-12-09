@@ -3843,6 +3843,9 @@ mod familiar_ui;
 #[path = "world_session/model_dimensions.rs"]
 mod model_dimensions;
 
+#[path = "world_session/headless.rs"]
+mod headless;
+
 #[test]
 fn t_ent_03_reported_npc_step_uses_message_speed_instead_of_template_speed() {
     use cs_world::movement::Mode;

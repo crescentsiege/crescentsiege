@@ -378,8 +378,10 @@ impl Wars {
         crate::login::now()
     }
 
-    /// The monotonic clock of the war's in-memory deadlines (question answers, the information
-    /// interval and audience): Tokio's clock, or, under a test war clock, that clock's steps.
+    /// The war's own monotonic clock (WAR-013): every in-memory war timing reads it (participation
+    /// seconds, the head-count interval, duel, arena and question deadlines, kill-pair history,
+    /// clan battle start times, the information interval and audience). Tokio's clock, or, under
+    /// a test war clock, that clock's steps.
     pub(crate) fn instant(&self) -> Instant {
         #[cfg(feature = "test-hooks")]
         if let Some(clock) = &self.settings.test_clock {

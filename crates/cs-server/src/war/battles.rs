@@ -87,6 +87,7 @@ pub(crate) struct Refusal;
 pub(crate) struct Battles<'a> {
     settings: &'a Settings,
     places: &'a Places,
+    wars: &'a Wars,
 }
 
 #[derive(Default)]
@@ -214,6 +215,7 @@ impl Wars {
         Some(Battles {
             settings: &self.data.battles,
             places: &self.worlds.get(&world)?.battles,
+            wars: self,
         })
     }
 
@@ -376,7 +378,7 @@ impl Battles<'_> {
             reservation.conflict,
             Battle {
                 reservation,
-                started: Instant::now(),
+                started: self.wars.instant(),
                 chiefs: None,
                 entrants: BTreeMap::new(),
                 result: None,
@@ -528,6 +530,12 @@ fn initial_scores(clans: [ClanId; 2]) -> ConflictScores {
 }
 
 impl Battle {
+    /// WAR-082, WAR-013: `clan_battle.max_seconds` since the start, on the war's own clock.
+    fn timed_out(&self, places: &Battles<'_>) -> bool {
+        places.wars.instant().saturating_duration_since(self.started)
+            >= Duration::from_secs(places.settings.max_seconds)
+    }
+
     async fn advance(&mut self, ctx: &Context<'_>, places: &Battles<'_>, clans: &ClanService) {
         if self.result.is_some() {
             return;
@@ -659,11 +667,7 @@ impl Battle {
         let present = self.chiefs.map_or([false; 2], |chiefs| {
             chiefs.map(|id| self.entrants.contains_key(&id) && in_arena(id).is_some())
         });
-        self.result = outcome(
-            present,
-            living,
-            self.started.elapsed() >= Duration::from_secs(places.settings.max_seconds),
-        );
+        self.result = outcome(present, living, self.timed_out(places));
     }
 
     async fn restore(&mut self, ctx: &Context<'_>, places: &Battles<'_>) -> bool {
@@ -790,5 +794,51 @@ mod tests {
         assert_eq!(outcome([true, true], [1, 1], true), Some(ConflictResult::Draw));
         assert_eq!(outcome([false, true], [3, 1], false), Some(ConflictResult::WinB));
         assert_eq!(outcome([true, true], [0, 1], false), Some(ConflictResult::WinB));
+    }
+
+    /// WAR-082, WAR-013, TST-007: a battle's start time and `clan_battle.max_seconds` are on the
+    /// war clock, so the battle times out only when that clock is stepped.
+    #[cfg(feature = "test-hooks")]
+    #[tokio::test(start_paused = true)]
+    async fn war_082_battle_start_time_follows_the_war_clock() {
+        let mut settings = super::super::Settings::default();
+        let clock = settings.set_clock_for_test(1_000);
+        let data = super::super::data::Data {
+            battles: Settings {
+                max_seconds: 60,
+                ..Settings::default()
+            },
+            ..Default::default()
+        };
+        let wars = Wars::with_worlds(data, settings, [1]);
+        let Some(battles) = wars.battles(1) else {
+            panic!("world 1 has battle places")
+        };
+        battles.start(Reservation {
+            conflict: 4,
+            clans: [10, 20],
+            challenger_zone: 1,
+            zone: 2,
+            _lease: Arc::new(()),
+        });
+        let timed_out = || {
+            battles
+                .places
+                .lock()
+                .queued
+                .get(&4)
+                .map(|battle| battle.timed_out(&battles))
+        };
+        assert_eq!(timed_out(), Some(false));
+        tokio::time::advance(Duration::from_secs(600)).await;
+        assert_eq!(
+            timed_out(),
+            Some(false),
+            "process time alone does not end a battle"
+        );
+        clock.set(1_059);
+        assert_eq!(timed_out(), Some(false));
+        clock.set(1_060);
+        assert_eq!(timed_out(), Some(true));
     }
 }

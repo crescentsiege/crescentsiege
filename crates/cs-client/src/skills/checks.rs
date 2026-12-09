@@ -563,8 +563,10 @@ impl FrontRuntime {
                         return Err(SkillString::Sight.into());
                     }
                     Check::Rule(stage) => ctx.client_rule(target, point, stage)?,
-                    Check::Repeat if target == Some(caster) && ctx.repeat_refused() => {
-                        return Err(Refusal::Silent);
+                    // SKC-046 tests the player's own statuses, so it applies when the familiar aims at the
+                    // player, and refuses as the player's cast does.
+                    Check::Repeat if target == Some(player.id) && ctx.repeat_refused() => {
+                        return Err(SkillString::Repeat.into());
                     }
                     _ => ctx.simple(check, false)?,
                 }

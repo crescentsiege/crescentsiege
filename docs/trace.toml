@@ -1926,6 +1926,10 @@ source = "auto"
 
 [id."ZON-091"]
 file = "17-zones.md"
+# Gap: in the windowed client a zone, terrain or environment that fails to load ends the client with the error (the
+# scene's tick fails and the frame loop stops) rather than showing a message box and returning to character selection;
+# the protocol has no return while the server holds the character in zone loading (MSG-003 drops
+# `ReturnToCharacterSelect` there) (T-ZON-11, T-ENG-11).
 implemented = ["crates/cs-engine/src/scene/world.rs"]
 tested = ["cs-viewer/tests/integration.rs::t_m2_synthetic_world_fly_through"]
 unit = "none"
@@ -3419,7 +3423,10 @@ tested = [
 file = "20-engine-core.md"
 # World validation for GPU kinds needs a headless asset path.
 implemented = ["crates/cs-engine/src/frame.rs", "crates/cs-ui/src/draw.rs", "crates/cs-ui/src/lib.rs"]
-tested = ["cs-engine::frame::tests::eng_014_headless_keeps_game_steps_and_advances_the_real_mixer"]
+tested = [
+    "cs-client/tests/world_session/headless.rs::t_eng_17_headless_client_enters_measures_its_silent_mixer_and_changes_zone",
+    "cs-engine::frame::tests::eng_014_headless_keeps_game_steps_and_advances_the_real_mixer",
+]
 
 [id."ENG-020"]
 file = "20-engine-core.md"
@@ -3475,6 +3482,7 @@ file = "20-engine-core.md"
 implemented = ["crates/cs-engine/src/clock.rs", "crates/cs-ui/src/input.rs"]
 tested = [
     "cs-client/tests/front_runtime.rs::eng_024_dt_representation_and_real_clamping",
+    "cs-client/tests/world_session/headless.rs::t_eng_03_a_fixed_step_scripted_session_runs_twice_with_identical_frames",
     "cs-engine::clock::tests::eng_024_fixed_step_is_the_nearest_f32_and_ignores_the_wall_clock",
     "cs-engine::frame::tests::eng_014_headless_keeps_game_steps_and_advances_the_real_mixer",
 ]
@@ -4710,6 +4718,7 @@ tested = [
     "cs-client::config::tests::eng_140_frame_limit_keys_have_their_defaults_and_ranges",
     "cs-client/tests/world_session/model_dimensions.rs::eng_077_zone_entry_streams_its_textures_behind_the_loading_screen",
     "cs-client/tests/world_session/model_dimensions.rs::eng_077_zone_entry_streams_its_meshes_behind_the_loading_screen",
+    "cs-client/tests/front_handover.rs::t_eng_11_loads_slowed_to_1_s_per_asset_keep_the_loading_screen_drawn",
 ]
 
 [id."ENG-071"]
@@ -4787,6 +4796,7 @@ tested = [
     "cs-engine::assets::meshes::tests::eng_075_076_an_unused_mesh_is_released_at_once_and_its_gpu_buffers_freed",
     "cs-client::capture::scene::tests::eng_075_a_zone_change_releases_an_unreferenced_mesh_within_its_keep_time",
     "cs-client::capture::scene::tests::eng_067_a_zone_entry_requests_its_meshes_blocking",
+    "cs-client::capture::scene::tests::t_eng_11_twenty_zone_changes_between_two_zones_reload_nothing_and_keep_charged_memory",
 ]
 
 [id."ENG-076"]
@@ -4909,6 +4919,7 @@ file = "20-engine-core.md"
 implemented = [
     "crates/cs-client/src/net/mod.rs::NetSessionPort",
     "crates/cs-client/src/net/runtime.rs::session",
+    "crates/cs-client/src/net/runtime.rs::split",
     "crates/cs-client/src/net/queues.rs::PingSchedule",
     "crates/cs-client/src/net/queues.rs::RttProbe",
     "crates/cs-client/src/net/queues.rs::rtt_period",
@@ -4919,6 +4930,7 @@ tested = [
     "cs-client::net::queues::tests::eng_140_net_config_defaults",
     "cs-client::config::tests::eng_140_network_keys_have_their_defaults_and_ranges",
     "cs-client/tests/net_session/queues.rs::eng_090_091_full_receive_queue_pauses_reading_and_pings_measure_the_round_trip",
+    "cs-client::net::runtime::tests::t_eng_14_liveness_holds_through_60_s_minimised_and_a_60_s_loading_wait",
 ]
 
 [id."ENG-091"]
@@ -4934,6 +4946,8 @@ tested = [
     "cs-client::net::queues::tests::eng_091_one_frame_over_the_byte_bound_passes_alone",
     "cs-client::config::tests::eng_140_network_keys_have_their_defaults_and_ranges",
     "cs-client/tests/net_session/queues.rs::eng_090_091_full_receive_queue_pauses_reading_and_pings_measure_the_round_trip",
+    "cs-client/tests/net_session/queues.rs::t_eng_14_100000_messages_at_once_stay_within_the_queue_bounds_in_order_and_the_dispatch_limit",
+    "cs-client::net::runtime::tests::t_eng_14_liveness_holds_through_60_s_minimised_and_a_60_s_loading_wait",
 ]
 
 [id."ENG-092"]
@@ -4944,6 +4958,7 @@ tested = [
     "cs-client::net::mapping::tests::eng_092_f4_preserves_fifo_across_the_dispatch_cap",
     "cs-client::front::tests::eng_092_140_dispatch_max_caps_the_messages_of_a_frame",
     "cs-client::front::tests::eng_092_140_dispatch_time_follows_the_loading_context",
+    "cs-client/tests/net_session/queues.rs::t_eng_14_100000_messages_at_once_stay_within_the_queue_bounds_in_order_and_the_dispatch_limit",
 ]
 
 [id."ENG-093"]
@@ -5006,6 +5021,7 @@ tested = [
     "cs-net::connection::tests::batch::eng_094_a_disconnect_inside_a_batch_ends_the_coalesced_write",
     "cs-net::connection::tests::batch::eng_094_a_coalesced_write_stops_at_one_tls_record",
     "cs-net::connection::tests::batch::eng_094_try_send_batch_keeps_the_drop_rules_and_returns_the_rest_when_full", "cs-net::connection::tests::batch::eng_094_net_032_a_counted_batch_reports_its_queued_and_dropped_messages",
+    "cs-client::net::runtime::tests::t_eng_14_a_frames_20_requests_reach_the_stream_in_one_write",
 ]
 
 [id."ENG-095"]
@@ -5022,13 +5038,17 @@ tested = [
     "cs-client::net::runtime::tests::eng_095_dropped_and_closed_messages_free_their_bytes",
     "cs-client::net::runtime::tests::eng_095_a_batchs_own_drops_free_exactly_those_messages_bytes",
     "cs-client::net::runtime::tests::eng_094_on_full_the_rest_stays_at_the_front_in_order_and_goes_out_next",
+    "cs-client::net::runtime::tests::t_eng_14_a_server_that_stops_reading_closes_the_connection_after_send_stall_s",
 ]
 
 [id."ENG-096"]
 file = "20-engine-core.md"
 # The 1 s write wait is the network thread's shutdown, which needs the thread.
 implemented = ["crates/cs-client/src/front/mod.rs::quit", "crates/cs-client/src/net/mod.rs::SHUTDOWN_TIMEOUT"]
-tested = ["cs-client::front::tests::eng_096_quit_sends_disconnect_on_each_open_connection_before_closing_it"]
+tested = [
+    "cs-client::front::tests::eng_096_quit_sends_disconnect_on_each_open_connection_before_closing_it",
+    "cs-client::net::tests::t_eng_14_quitting_with_an_unresponsive_server_finishes_within_5_s",
+]
 
 [id."ENG-100"]
 file = "20-engine-core.md"
@@ -5045,6 +5065,7 @@ tested = [
     "cs-audio::game::world::tests::aud_040_uses_camera_for_admission_and_restarts_aliased_effect_assets",
     "cs-audio::game::world::tests::aud_041_weather_streams_loop_and_crossfade_on_environment_events",
     "cs-audio::game::world::tests::aud_042_birds_reset_individual_timers_after_strict_threshold",
+    "cs-world::assembly::tests::t_eng_03_zone_stars_are_the_same_whatever_was_drawn_before_entering",
 ]
 source = "auto"
 
@@ -12080,11 +12101,13 @@ tested = [
 [id."SKC-046"]
 file = "2D-skills.md"
 implemented = [
+    "crates/cs-client/src/skills/checks.rs::cast_familiar_skill",
     "crates/cs-client/src/skills/checks.rs::repeat_refused",
     "crates/cs-client/src/skills/checks.rs::run_skill_checks",
 ]
 tested = [
     "cs-client/tests/world_session/casting.rs::t_skc_05_expired_cooldown_and_repeat_status_allowlist_are_independent",
+    "cs-client/tests/world_session/familiar_ui.rs::t_skc_05_familiar_repeat_check_tests_casts_aimed_at_the_player",
     "cs-client/tests/world_session/item_windows/extras.rs::t_ixc_03_yes_prints_each_refusal_and_aims_every_skill_at_the_player",
 ]
 
@@ -18656,13 +18679,13 @@ tested = ["cs-server::t_war_03_live_open_overlap_broadcast_info_and_restart", "c
 
 [id."WAR-012"]
 file = "4A-war-server.md"
-implemented = ["crates/cs-server/src/war/state.rs::count_if_due", "crates/cs-server/src/war/state.rs::collect_counts", "crates/cs-server/src/war/state.rs::advance"]
-tested = ["cs-server::t_war_15_all_war_commands_at_and_below_their_levels", "cs-server::t_war_03_starts_inside_configured_realm_window", "cs-server::war_012_periodic_counts_sent_only_when_shown", "cs-server/tests/unit_server/war_life.rs::war_010_to_015_open_overlap_counts_closing_sequence_banish_and_result"]
+implemented = ["crates/cs-server/src/war/state.rs::count_if_due", "crates/cs-server/src/war/state.rs::collect_counts", "crates/cs-server/src/war/state.rs::advance", "crates/cs-server/src/war/state.rs::count_due"]
+tested = ["cs-server::t_war_15_all_war_commands_at_and_below_their_levels", "cs-server::t_war_03_starts_inside_configured_realm_window", "cs-server::war_012_periodic_counts_sent_only_when_shown", "cs-server/tests/unit_server/war_life.rs::war_010_to_015_open_overlap_counts_closing_sequence_banish_and_result", "cs-server::war_012_head_count_interval_follows_the_war_clock"]
 
 [id."WAR-013"]
 file = "4A-war-server.md"
-implemented = ["crates/cs-server/src/war/state.rs::begin_closing", "crates/cs-server/src/war/state.rs::closing", "crates/cs-server/src/war/state.rs::run_step", "crates/cs-profile/src/engine/c6/profile.rs::default_closing"]
-tested = ["cs-server::t_war_03_live_open_overlap_broadcast_info_and_restart", "cs-server::t_war_03_expired_stored_open_is_finalized_at_startup", "cs-server::t_war_14_scripted_war_replays_identically", "cs-server/tests/unit_server/war_life.rs::war_010_to_015_open_overlap_counts_closing_sequence_banish_and_result"]
+implemented = ["crates/cs-server/src/war/state.rs::begin_closing", "crates/cs-server/src/war/state.rs::closing", "crates/cs-server/src/war/state.rs::run_step", "crates/cs-profile/src/engine/c6/profile.rs::default_closing", "crates/cs-server/src/war/mod.rs::instant"]
+tested = ["cs-server::t_war_03_live_open_overlap_broadcast_info_and_restart", "cs-server::t_war_03_expired_stored_open_is_finalized_at_startup", "cs-server::t_war_14_scripted_war_replays_identically", "cs-server/tests/unit_server/war_life.rs::war_010_to_015_open_overlap_counts_closing_sequence_banish_and_result", "cs-server::war_012_head_count_interval_follows_the_war_clock", "cs-server::war_041_kill_pair_history_follows_the_war_clock", "cs-server::war_062_participation_seconds_follow_the_war_clock", "cs-server::war_081_duel_deadlines_follow_the_war_clock", "cs-server::war_082_battle_start_time_follows_the_war_clock", "cs-server::war_084_arena_match_limit_follows_the_war_clock"]
 
 [id."WAR-014"]
 file = "4A-war-server.md"
@@ -18732,7 +18755,7 @@ tested = ["cs-server::t_war_06_party_kill_standing_money_and_outside_kills", "cs
 [id."WAR-041"]
 file = "4A-war-server.md"
 implemented = ["crates/cs-server/src/war/kills.rs::war_player_killed", "crates/cs-server/src/war/objectives.rs::player_death", "crates/cs-server/src/war/zone_hooks.rs::protect_war_teleport"]
-tested = ["cs-server::t_war_06_party_kill_standing_money_and_outside_kills", "cs-server::t_war_06_pair_history_tracks_both_directions", "cs-server::t_war_06_periodic_kill_credits_striker_after_departure"]
+tested = ["cs-server::t_war_06_party_kill_standing_money_and_outside_kills", "cs-server::t_war_06_pair_history_tracks_both_directions", "cs-server::t_war_06_periodic_kill_credits_striker_after_departure", "cs-server::war_041_kill_pair_history_follows_the_war_clock"]
 
 [id."WAR-042"]
 file = "4A-war-server.md"
@@ -18847,12 +18870,12 @@ tested = ["cs-server::t_war_10_event_join_gather_and_marks", "cs-server::t_war_1
 [id."WAR-081"]
 file = "4A-war-server.md"
 implemented = ["crates/cs-server/src/war/duels.rs", "crates/cs-server/src/war/entry.rs::draw_point"]
-tested = ["cs-server::t_war_10_duel_refusals_fight_and_timeouts", "cs-server::war_021_war_081_placement_replays_with_the_simulation_seed"]
+tested = ["cs-server::t_war_10_duel_refusals_fight_and_timeouts", "cs-server::war_021_war_081_placement_replays_with_the_simulation_seed", "cs-server::war_081_duel_deadlines_follow_the_war_clock"]
 
 [id."WAR-082"]
 file = "4A-war-server.md"
 implemented = ["crates/cs-server/src/war/battles.rs", "crates/cs-server/src/war/clan_hooks.rs::reserve_battle", "crates/cs-server/src/war/clan_hooks.rs::war_conflict_started", "crates/cs-storage/src/migrations/015_battle_returns.sql"]
-tested = ["cs-server::war_082_battle_rechecks_reservation_and_returns_living_and_dead_rosters", "cs-server::war_082_interrupted_battle_draw_returns_online_and_offline_members", "cs-server::war_082_zones_without_areas_gather_clans_at_start_points", "cs-server::war_082_chief_departure_and_timeout_choose_the_result", "cs-storage/tests/storage_tests.rs::war_082_battle_returns_round_trip_and_acknowledgement"]
+tested = ["cs-server::war_082_battle_rechecks_reservation_and_returns_living_and_dead_rosters", "cs-server::war_082_interrupted_battle_draw_returns_online_and_offline_members", "cs-server::war_082_zones_without_areas_gather_clans_at_start_points", "cs-server::war_082_chief_departure_and_timeout_choose_the_result", "cs-storage/tests/storage_tests.rs::war_082_battle_returns_round_trip_and_acknowledgement", "cs-server::war_082_battle_start_time_follows_the_war_clock"]
 
 [id."WAR-083"]
 file = "4A-war-server.md"
@@ -18862,7 +18885,7 @@ tested = ["cs-server::war_083_clan_war_makes_same_nation_enemies_and_supplies_ki
 [id."WAR-084"]
 file = "4A-war-server.md"
 implemented = ["crates/cs-server/src/war/arenas.rs", "crates/cs-server/src/war/arenas/matches.rs", "crates/cs-server/src/war/arenas/escrow.rs"]
-tested = ["cs-server::t_war_10_arena_chief_positions_stakes_bets_and_team_flags", "cs-server::t_war_10_arena_survival_draw_refunds_stakes_and_bet", "cs-server::t_war_10_arena_restart_refunds_escrow_by_mail_once", "cs-server::t_war_10_arena_clan_refusals_and_empty_room_timeout", "cs-server/tests/unit_server/war_arenas.rs::war_084_085_chief_match_stakes_bets_spectators_and_team_flags", "cs-server/tests/unit_server/war_arenas.rs::war_084_restart_refunds_escrow_by_mail_once", "cs-server/tests/unit_server/war_arenas.rs::war_084_clan_refusals_bets_cancel_and_empty_room_timeout"]
+tested = ["cs-server::t_war_10_arena_chief_positions_stakes_bets_and_team_flags", "cs-server::t_war_10_arena_survival_draw_refunds_stakes_and_bet", "cs-server::t_war_10_arena_restart_refunds_escrow_by_mail_once", "cs-server::t_war_10_arena_clan_refusals_and_empty_room_timeout", "cs-server/tests/unit_server/war_arenas.rs::war_084_085_chief_match_stakes_bets_spectators_and_team_flags", "cs-server/tests/unit_server/war_arenas.rs::war_084_restart_refunds_escrow_by_mail_once", "cs-server/tests/unit_server/war_arenas.rs::war_084_clan_refusals_bets_cancel_and_empty_room_timeout", "cs-server::war_084_arena_match_limit_follows_the_war_clock"]
 
 [id."WAR-085"]
 file = "4A-war-server.md"

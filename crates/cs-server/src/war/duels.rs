@@ -143,6 +143,16 @@ impl Duel {
 }
 
 impl Wars {
+    /// WAR-081, WAR-013: a duel deadline `after` from now on the war's own clock.
+    pub(super) fn duel_deadline(&self, after: Duration) -> Instant {
+        self.instant() + after
+    }
+
+    /// Whether the war's own clock has reached the duel deadline `ends`.
+    pub(super) fn duel_passed(&self, ends: Instant) -> bool {
+        self.instant() >= ends
+    }
+
     pub(super) fn occupied_duel(&self, world: &super::World, id: CharId) -> bool {
         let state = world.state();
         state.duels.returns.contains_key(&id)
@@ -216,7 +226,7 @@ impl Wars {
             Duel {
                 peers: [player.clone(), peer],
                 phase: Phase::Asked {
-                    ends: Instant::now() + self.data.duels.answer,
+                    ends: self.duel_deadline(self.data.duels.answer),
                 },
             },
         );
@@ -274,7 +284,7 @@ impl Wars {
         let Phase::Asked { ends } = duel.phase else {
             return refusal(WkcCode::InProgress);
         };
-        if Instant::now() >= ends || duel.peers.iter().any(|peer| !peer.online()) {
+        if self.duel_passed(ends) || duel.peers.iter().any(|peer| !peer.online()) {
             world.state().duels.pairs.remove(&id);
             duel.tell([DuelPhase::None; 2], [WkcCode::Cancelled; 2], [None; 2]);
             return None;
@@ -352,7 +362,7 @@ impl Wars {
         if let Some(pair) = world.state().duels.pairs.get_mut(&id) {
             pair.phase = Phase::Fighting {
                 zone,
-                ends: Instant::now() + self.data.duels.fight,
+                ends: self.duel_deadline(self.data.duels.fight),
                 origins,
                 loser: None,
             };
@@ -379,11 +389,12 @@ impl Wars {
     }
 
     pub(super) async fn tick_duels(&self, ctx: &Context<'_>, world: &World) {
-        let now = Instant::now();
         let pairs = world.state().duels.pairs.clone();
         for (id, pair) in pairs {
             match pair.phase {
-                Phase::Asked { ends } if now >= ends || pair.peers.iter().any(|peer| !peer.online()) => {
+                Phase::Asked { ends }
+                    if self.duel_passed(ends) || pair.peers.iter().any(|peer| !peer.online()) =>
+                {
                     world.state().duels.pairs.remove(&id);
                     pair.tell([DuelPhase::None; 2], [WkcCode::Cancelled; 2], [None; 2]);
                 }
@@ -401,7 +412,7 @@ impl Wars {
                         (Some(0), _) | (None, [false, true]) => [DuelResult::Lost, DuelResult::Won],
                         (Some(_), _) | (None, [true, false]) => [DuelResult::Won, DuelResult::Lost],
                         (None, [false, false]) => [DuelResult::Draw; 2],
-                        _ if now >= ends => [DuelResult::Draw; 2],
+                        _ if self.duel_passed(ends) => [DuelResult::Draw; 2],
                         _ => continue,
                     };
                     {

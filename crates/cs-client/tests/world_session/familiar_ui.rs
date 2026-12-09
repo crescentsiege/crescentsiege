@@ -293,7 +293,7 @@ fn familiar_cast_session(
         .with("profile/skills.toml", "")
         .with(
             "strings/en/skills.toml",
-            "'skills.class.offer'='Offer'\n'skills.fixture'='Practice Cast'\n'skills.messages.sight'='Sight blocked'\n'skills.messages.bad_target'='Invalid aim'",
+            "'skills.class.offer'='Offer'\n'skills.fixture'='Practice Cast'\n'skills.messages.sight'='Sight blocked'\n'skills.messages.bad_target'='Invalid aim'\n'skills.messages.repeat'='Already held'",
         );
     fixture::layouts(&mut source, true);
     let path = "profile/ui/companions.toml";
@@ -321,11 +321,25 @@ range=20.0
 id=4
 name='skills.fixture'
 range=20.0
+[[row]]
+id=5
+name='skills.fixture'
+caster='familiar'
+aim='party_pick'
+range=20.0
+[[row]]
+id=6
+name='skills.fixture'
+caster='familiar'
+aim='self'
 "#;
+    let effects = "[[row]]\nskill=5\norder=0\nkind='status'\nstatus=7\n[[row]]\nskill=6\norder=0\nkind='status'\nstatus=7";
     add_tables(
         &mut source,
         &[
             ("skills", skills),
+            ("skill_effects", effects),
+            ("statuses", "[[row]]\nid=7\nkey='held'\nrepeat_friendly='refuse'"),
             ("npc_templates", "[[row]]\nid=7\nname='skills.fixture_target'"),
         ],
     );
@@ -351,9 +365,10 @@ range=20.0
     store.login_ok(1).unwrap();
     store.select_character(1, 42).unwrap();
     store.wait_for_worker().unwrap();
-    let mut slots: toml::Table = "slots=[{slot=0,skill=1},{slot=1,skill=2},{slot=2,skill=3}]"
-        .parse()
-        .unwrap();
+    let mut slots: toml::Table =
+        "slots=[{slot=0,skill=1},{slot=1,skill=2},{slot=2,skill=3},{slot=3,skill=5},{slot=4,skill=6}]"
+            .parse()
+            .unwrap();
     store
         .commit("state.familiar_bar", slots.remove("slots").unwrap())
         .unwrap();
@@ -549,6 +564,63 @@ fn familiar_ground_casts_use_its_position_or_the_selected_ground() {
     geometry.wall = None;
     click_familiar_slot(&mut front, &mut clock, 2, &geometry);
     assert_eq!(skill_casts(&log), [own_aim, target_aim]);
+}
+
+#[test]
+fn t_skc_05_familiar_repeat_check_tests_casts_aimed_at_the_player() {
+    let held = ClientMessage::Emote { action: 91 };
+    let script = WorldScript::new(OWN).on_send(
+        held.clone(),
+        [(
+            0,
+            ServerMessage::StatusUpdate {
+                full: true,
+                set: vec![StatusEntry {
+                    instance: 81,
+                    status: 7,
+                    skill: Some(6),
+                    item: None,
+                    beneficial: true,
+                    remaining: Some(30.0),
+                    total: Some(30.0),
+                    cancellable: true,
+                    form: None,
+                    extended: false,
+                }],
+                removed: vec![],
+            },
+        )],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let (mut front, mut clock, log) = familiar_cast_session(script, dir.path());
+    front.send_world(held).unwrap();
+    clock.run(&mut front);
+    let geometry = CastGeometry::default();
+    let refusals = |front: &FrontRuntime| {
+        front
+            .hud()
+            .unwrap()
+            .chat_lines(true)
+            .filter(|line| line.text == "Already held")
+            .count()
+    };
+    // A familiar cast aimed at the player is tested against the player's statuses and refused with the message.
+    front.set_skill_party_target(Some(OWN));
+    click_familiar_slot(&mut front, &mut clock, 3, &geometry);
+    assert_eq!(refusals(&front), 1);
+    assert!(skill_casts(&log).is_empty());
+    // A familiar casting on itself is not tested against the player's statuses.
+    click_familiar_slot(&mut front, &mut clock, 4, &geometry);
+    assert_eq!(refusals(&front), 1);
+    assert!(matches!(
+        skill_casts(&log).as_slice(),
+        [ClientMessage::SkillCast {
+            skill: 6,
+            target: None,
+            familiar: Some(true),
+            ..
+        }]
+    ));
 }
 
 const SERVICE_SETTINGS: &str = r#"

@@ -29,6 +29,17 @@ enum Outcome {
 }
 
 impl Wars {
+    /// WAR-084, WAR-013: a match started now ends after the arena time limit on the war's own
+    /// clock.
+    fn arena_match_ends(&self) -> Instant {
+        self.instant() + self.data.arenas.limit
+    }
+
+    /// Whether the war's own clock has reached a match's end.
+    fn arena_time_up(&self, ends: Instant) -> bool {
+        self.instant() >= ends
+    }
+
     pub(in crate::war) fn occupied_arena(&self, world: &World, player: CharId) -> bool {
         world.state().arenas.occupied(player)
     }
@@ -279,7 +290,7 @@ impl Wars {
             current.lease = Some(lease);
             current.escrow.extend(stakes);
             current.fight = Some(Fight {
-                ends: Instant::now() + self.data.arenas.limit,
+                ends: self.arena_match_ends(),
                 rule,
                 origins: entrants
                     .iter()
@@ -437,7 +448,7 @@ impl Wars {
                     };
                     (chief_present, alive)
                 });
-                if let Some(result) = outcome(flags, Instant::now() >= fight.ends) {
+                if let Some(result) = outcome(flags, self.arena_time_up(fight.ends)) {
                     tracing::debug!(world = ctx.world, room = room.id, ?result, "arena match ended");
                     let winner = match result {
                         Outcome::Winner(side) => Some(side),
@@ -657,4 +668,33 @@ async fn save_returns(ctx: &Context<'_>, records: Vec<BattleReturn>) -> bool {
         return false;
     }
     true
+}
+
+#[cfg(all(test, feature = "test-hooks"))]
+mod tests {
+    use std::time::Duration;
+
+    use crate::war::{Settings, Wars, data::Data};
+
+    /// WAR-084, WAR-013, TST-007: an arena match's time limit runs on the war clock, so it ends
+    /// only when that clock is stepped, never with the time the process takes.
+    #[tokio::test(start_paused = true)]
+    async fn war_084_arena_match_limit_follows_the_war_clock() {
+        let mut settings = Settings::default();
+        let clock = settings.set_clock_for_test(1_000);
+        let mut data = Data::default();
+        data.arenas.limit = Duration::from_secs(30);
+        let wars = Wars::with_worlds(data, settings, [1]);
+        let ends = wars.arena_match_ends();
+        assert!(!wars.arena_time_up(ends));
+        tokio::time::advance(Duration::from_secs(120)).await;
+        assert!(
+            !wars.arena_time_up(ends),
+            "process time alone does not end a match"
+        );
+        clock.set(1_029);
+        assert!(!wars.arena_time_up(ends));
+        clock.set(1_030);
+        assert!(wars.arena_time_up(ends));
+    }
 }

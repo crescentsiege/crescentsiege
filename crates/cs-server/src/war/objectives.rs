@@ -246,7 +246,7 @@ impl Wars {
             Trigger::Objective
         };
         let decision = self.decide(definition, row, trigger);
-        let view = super::state::war_view(war, Some(row), crate::login::now());
+        let view = super::state::war_view(war, Some(row), self.wall_time());
         let mut change = Change::new(
             (previous != Some(owner) || (is_castle_monument && previous_holder != row.progress.siege_holder))
                 .then_some(index),
@@ -498,17 +498,16 @@ impl Wars {
             tally.nation = nation;
             tally.kills = tally.kills.saturating_add(1);
             let killer_tally = super::points::tally_view(*tally);
-            let view = super::state::war_view(war, Some(row), crate::login::now());
+            let view = super::state::war_view(war, Some(row), self.wall_time());
             (killer, view, killer_tally)
         });
         state.dirty.insert(war);
         context.map(|(killer, view, killer_tally)| {
-            let pair =
-                state
-                    .pairs
-                    .entry(war)
-                    .or_default()
-                    .record(killer, victim, tokio::time::Instant::now());
+            let pair = state
+                .pairs
+                .entry(war)
+                .or_default()
+                .record(killer, victim, self.instant());
             (war, view, killer_tally, victim_tally, pair)
         })
     }

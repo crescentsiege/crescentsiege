@@ -280,3 +280,53 @@ fn t_zon_11_maps_faces_and_sub_cells_in_file_order() {
         first_face.vertices.map(Vec3::from_array)
     );
 }
+
+// T-ENG-03 (ENG-100): a zone's stars come from their own stream, seeded again at every environment load, so the
+// draws other presentation users made before entering it (the carried weather stream, effects' generators) do
+// not change them.
+#[test]
+fn t_eng_03_zone_stars_are_the_same_whatever_was_drawn_before_entering() {
+    let profile = Profile::defaults(
+        &engine::profile_schema().unwrap(),
+        &engine::engine_tables().unwrap(),
+    );
+    let zones = held_zones(&profile);
+    let row = zones.get(1u32).unwrap();
+    let camera = environment::Camera::default();
+    let load = |previous: Option<&WorldEnvironment>, seed| {
+        let asset = EnvironmentAsset::load(&row, &profile, |_, _| {
+            Ok(include_bytes!("../../../cs-testdata/fixtures/world/synthetic.csenv").to_vec())
+        })
+        .unwrap();
+        WorldEnvironment::load(asset, &row, camera, previous, seed).unwrap()
+    };
+    let stars = |state: &WorldEnvironment| state.runtime.frame(512.0).stars.to_vec();
+
+    let fresh = load(None, 77);
+    assert_eq!(stars(&fresh).len(), 40);
+
+    let mut played = load(None, 77);
+    // Effects draw from their own generators with the same seed (FXR-004's streams 0, 1, …).
+    let mut effects = crate::effects::random::Pcg32::new(77, 0);
+    let mut instance = crate::effects::random::Pcg32::new(77, 1);
+    for _ in 0..500 {
+        effects.next();
+        instance.next();
+    }
+    let before = played.random_draws();
+    let mut now = 0.0;
+    for (preset, intensity) in [(2, 70.0), (3, 40.0), (1, 0.0)] {
+        played.set_weather(WeatherState { preset, intensity }).unwrap();
+        for _ in 0..20 {
+            now += 0.1;
+            played.advance(now, camera).unwrap();
+        }
+    }
+    assert!(
+        played.random_draws() > before,
+        "the weather stream was drawn from"
+    );
+    let entered = load(Some(&played), 77);
+    assert_eq!(stars(&entered), stars(&fresh));
+    assert_ne!(stars(&load(None, 78)), stars(&fresh), "the stars follow the seed");
+}

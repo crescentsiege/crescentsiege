@@ -1468,3 +1468,70 @@ fn t_hud_03_a_layer_effect_starts_once_while_it_plays() {
         "a full list while it plays starts no second one"
     );
 }
+
+impl Session {
+    /// Changes the zone to row `zone` from the world and runs frames until the world screen is back in it; returns the
+    /// texture and mesh entries queued or loading at the frame the scene entered it (ENG-075).
+    fn change_zone_to(&mut self, zone: u16) -> usize {
+        use cs_engine::assets::manager::AssetState::{Loading, Queued};
+
+        let position = self.front.world_player().unwrap().position;
+        self.inject.borrow_mut().push_back(ServerMessage::ZoneChange {
+            zone,
+            position,
+            heading: 0.0,
+        });
+        self.until("the loading screen", |front, _| front.screen() == Screen::Loading);
+        self.until("the zone entered", |_, scene| {
+            scene
+                .placeholder
+                .as_ref()
+                .is_some_and(|world| world.zone() == u32::from(zone))
+        });
+        let reloading = [Queued, Loading]
+            .into_iter()
+            .map(|state| self.texture_entries(state) + self.mesh_entries(state))
+            .sum();
+        self.until("the world", |front, _| front.screen() == Screen::World);
+        reloading
+    }
+
+    /// Bytes the asset manager charges over every budget (ENG-060).
+    fn charged(&self) -> u64 {
+        let stats = self.manager().stats();
+        cs_engine::assets::manager::Budget::ALL
+            .into_iter()
+            .map(|budget| stats.charge(budget).charge)
+            .sum()
+    }
+}
+
+// T-ENG-11 (ENG-075, ZON-011, ENG-060): 20 zone changes between rows 1 and 2, which share their zone, terrain and
+// environment. No change loads a shared texture or mesh again: none is queued or loading at the frame the new zone is
+// entered. After the 20th the memory the asset manager charges is within 5 % of its value after the second, and the
+// texture and mesh caches and their GPU textures hold what they held then.
+#[test]
+fn t_eng_11_twenty_zone_changes_between_two_zones_reload_nothing_and_keep_charged_memory() {
+    let mut session = Session::in_world_managed(|_| {});
+    for _ in 0..5 {
+        session.frame();
+    }
+    let mut after_second = None;
+    let mut reloading = Vec::new();
+    for change in 1..=20 {
+        let zone = if change % 2 == 1 { 2 } else { 1 };
+        reloading.push(session.change_zone_to(zone));
+        if change == 2 {
+            after_second = Some((session.charged(), session.cached()));
+        }
+    }
+    let (charged, cached) = after_second.unwrap();
+    assert!(charged > 0, "the zones' assets are charged");
+    let now = session.charged();
+    assert!(
+        now.abs_diff(charged) * 20 <= charged,
+        "charged {now} bytes after 20 zone changes, {charged} after the second"
+    );
+    assert_eq!(session.cached(), cached);
+    assert_eq!(reloading, [0; 20], "entries loaded again at each change");
+}

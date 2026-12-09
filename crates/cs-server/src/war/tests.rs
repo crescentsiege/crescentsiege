@@ -148,6 +148,98 @@ async fn war_062_participation_seconds_follow_the_war_clock() {
     assert_eq!(seconds(fighter), Some(4));
 }
 
+/// A world-1 runtime with event war 7 and a stepped war clock at 1,000 s.
+#[cfg(feature = "test-hooks")]
+fn wars_on_a_war_clock() -> (Wars, Arc<cs_storage::ManualClock>) {
+    let mut settings = Settings::default();
+    let clock = settings.set_clock_for_test(1_000);
+    let wars = Wars::with_worlds(
+        Data {
+            definitions: BTreeMap::from([(7, definition())]),
+            ..Data::default()
+        },
+        settings,
+        [1],
+    );
+    (wars, clock)
+}
+
+/// WAR-012, WAR-013, TST-007: the head count is due at once and then every `count_interval`
+/// (6 s) of the war clock; the time the process takes does not bring the next one closer.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(start_paused = true)]
+async fn war_012_head_count_interval_follows_the_war_clock() {
+    let (wars, clock) = wars_on_a_war_clock();
+    let war = definition();
+    let mut counts = super::Clock::default();
+    assert!(
+        wars.count_due(&mut counts, &war),
+        "the first count is due at once"
+    );
+    assert!(!wars.count_due(&mut counts, &war));
+    tokio::time::advance(std::time::Duration::from_secs(60)).await;
+    assert!(
+        !wars.count_due(&mut counts, &war),
+        "process time alone is no interval"
+    );
+    clock.set(1_005);
+    assert!(!wars.count_due(&mut counts, &war));
+    clock.set(1_006);
+    assert!(wars.count_due(&mut counts, &war));
+    assert!(!wars.count_due(&mut counts, &war));
+}
+
+/// WAR-081, WAR-013, TST-007: duel deadlines (`duel.answer_time`, `duel.max_seconds`) are on
+/// the war clock, so a duel is cancelled or drawn only when that clock is stepped.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(start_paused = true)]
+async fn war_081_duel_deadlines_follow_the_war_clock() {
+    let (wars, clock) = wars_on_a_war_clock();
+    let answer = wars.duel_deadline(std::time::Duration::from_secs(30));
+    let fight = wars.duel_deadline(std::time::Duration::from_secs(300));
+    tokio::time::advance(std::time::Duration::from_secs(600)).await;
+    assert!(
+        !wars.duel_passed(answer),
+        "process time alone does not cancel a challenge"
+    );
+    assert!(!wars.duel_passed(fight), "process time alone does not end a duel");
+    clock.set(1_029);
+    assert!(!wars.duel_passed(answer));
+    clock.set(1_030);
+    assert!(wars.duel_passed(answer));
+    assert!(!wars.duel_passed(fight));
+    clock.set(1_300);
+    assert!(wars.duel_passed(fight));
+}
+
+/// WAR-041, WAR-013, TST-007: the kill-pair history in the kill rule's context counts the war
+/// clock's seconds between kills, not the time the process takes.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(start_paused = true)]
+async fn war_041_kill_pair_history_follows_the_war_clock() {
+    use cs_script::Value;
+
+    let (wars, clock) = wars_on_a_war_clock();
+    wars.worlds[&1].state().set_instance(instance(WarPhase::Open));
+    let (a, b) = (CharId(1), CharId(2));
+    let pair = |killer, victim| {
+        let Some((7, _, _, _, pair)) = wars.player_death(1, 2, (victim, 2), Some((killer, 1))) else {
+            panic!("a kill in war 7's zone")
+        };
+        (pair.field("killer_to_victim"), pair.field("victim_to_killer"))
+    };
+    assert_eq!(pair(a, b), (Some(Value::Nil), Some(Value::Nil)));
+    tokio::time::advance(std::time::Duration::from_secs(60)).await;
+    assert_eq!(
+        pair(b, a),
+        (Some(Value::Nil), Some(Value::Int(0))),
+        "process time alone is no time between kills"
+    );
+    clock.set(1_007);
+    tokio::time::advance(std::time::Duration::from_secs(60)).await;
+    assert_eq!(pair(a, b), (Some(Value::Int(7)), Some(Value::Int(7))));
+}
+
 #[test]
 fn q_977_closed_wars_replay_only_with_a_last_winner() {
     let wars = wars(Data {

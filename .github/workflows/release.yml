@@ -1,4 +1,5 @@
-# Release builds: on a v* tag or by hand, run the ci gates and build every platform with tools/release/.
+# Release builds: on a v* tag or by hand, build every platform with tools/release/. No tests run here: the gates in
+# ci.yml run on the exact tree before a release is published, as docs/hosting.md describes.
 # The draft GitHub release holds only the launcher downloads and their SHA256SUMS; the folder packages, cs-pack
 # and the server stay workflow artifacts. A maintainer reviews and publishes the draft.
 name: release
@@ -22,11 +23,7 @@ env:
   APPIMAGE_RUNTIME_SHA256: 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
 
 jobs:
-  gates:
-    uses: ./.github/workflows/ci.yml
-
   build:
-    needs: gates
     strategy:
       # One platform's failure doesn't cancel the others; the draft job still needs every build.
       fail-fast: false

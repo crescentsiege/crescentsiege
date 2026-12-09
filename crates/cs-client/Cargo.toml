@@ -60,3 +60,5 @@ cs-testdata = { path = "../cs-testdata" }
 rcgen = { version = "0.14.10", default-features = false, features = ["ring"] }
 ring = "0.17.14"
 tempfile.workspace = true
+# Paused time for the network thread's timer tests (T-ENG-14).
+tokio = { version = "1.54.1", default-features = false, features = ["test-util"] }

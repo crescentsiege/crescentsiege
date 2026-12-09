@@ -8,7 +8,6 @@ use cs_script::{Value, View};
 use cs_storage::{
     EnqueueError, ReplyError, StorageHandle, WarCommit, WarInstance, WarPhase, WarResult, WorldId, ZoneId,
 };
-use tokio::time::Instant;
 
 use crate::zone::{Simulation, ZoneMaps, ZoneSession};
 
@@ -1111,13 +1110,22 @@ impl Wars {
         })
     }
 
-    fn count_if_due(&self, ctx: &Context<'_>, world: &World, clock: &mut Clock, war: &Definition) {
-        let current = Instant::now();
+    /// WAR-012, WAR-013: whether `war`'s head count is due, on the war's own clock; when it is,
+    /// the next one is due `count_interval` later.
+    pub(super) fn count_due(&self, clock: &mut Clock, war: &Definition) -> bool {
+        let current = self.instant();
         let due = clock.next_count.entry(war.id).or_insert(current);
         if current < *due {
-            return;
+            return false;
         }
         *due = current + war.interval();
+        true
+    }
+
+    fn count_if_due(&self, ctx: &Context<'_>, world: &World, clock: &mut Clock, war: &Definition) {
+        if !self.count_due(clock, war) {
+            return;
+        }
         let counts = self.collect_counts(ctx, war);
         world.state().head_counts.insert(war.id, counts.clone());
         if war.show_counts {
