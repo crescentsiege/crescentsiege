@@ -270,6 +270,7 @@ fn main() -> ExitCode {
             assets: settings.assets,
             frame_limits: settings.frame_limits,
             loading_wait: settings.loading_wait,
+            reload_debounce: settings.reload_debounce,
             stats_file: options.stats_file.clone(),
             presentation_seed,
             effective_config: configuration_dump(&loaded),

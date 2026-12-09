@@ -189,6 +189,11 @@ impl Controls {
         self.strings = Box::new(lookup);
     }
 
+    /// The text the installed lookup gives the string `id`: what a control showing it draws next.
+    pub fn string(&mut self, id: &StringId) -> Option<String> {
+        (self.strings)(id)
+    }
+
     /// Override the registry's tooltip layout.
     pub fn set_tooltip_layout(&mut self, root: LayoutNode) {
         self.tooltip_layout = Some(root);

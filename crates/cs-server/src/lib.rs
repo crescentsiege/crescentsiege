@@ -25,6 +25,7 @@ mod net;
 mod notice_args;
 pub mod ops;
 mod panics;
+pub mod report;
 pub mod server;
 mod social;
 #[cfg(test)]

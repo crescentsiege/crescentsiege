@@ -43,7 +43,7 @@ pub struct SystemClientSpawner;
 
 impl ClientSpawner for SystemClientSpawner {
     fn spawn(&self, command: &mut Command) -> io::Result<Box<dyn ClientProcess>> {
-        Ok(Box::new(command.spawn()?))
+        Ok(Box::new(crate::spawn::spawn(command)?))
     }
 }
 

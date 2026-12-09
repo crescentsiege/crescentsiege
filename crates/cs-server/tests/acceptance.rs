@@ -107,6 +107,10 @@ mod zone_network;
 #[cfg(unix)]
 #[path = "ops/network.rs"]
 mod ops_network;
+// OPS-030, OPS-031, SRV-002, SRV-003 and SRV-031 drills: the real binary behind a PROXY v2 forwarder.
+#[cfg(unix)]
+#[path = "ops/drills.rs"]
+mod ops_drills;
 
 const BIN: &str = env!("CARGO_BIN_EXE_cs-server");
 const NO_REGEN: &str = "return { regen = function() return {hp = 0, mp = 0} end }";
@@ -549,9 +553,19 @@ fn write_server_config(
     (cfg_path, key_path)
 }
 
+/// `cs-server` with none of the test runner's environment, so no variable of the runner's
+/// changes what the command does. On Windows the system's own location stays: without
+/// `SystemRoot`, Winsock cannot load its providers and every socket fails (WSAEPROVIDERFAILEDINIT),
+/// which no operator's environment lacks.
 fn cmd_with_clean_env() -> Command {
     let mut cmd = Command::new(BIN);
     cmd.env_clear();
+    #[cfg(windows)]
+    for name in ["SystemRoot", "SystemDrive", "windir", "TEMP", "TMP"] {
+        if let Some(value) = std::env::var_os(name) {
+            cmd.env(name, value);
+        }
+    }
     cmd
 }
 
@@ -2900,13 +2914,15 @@ fn t_srv_02_running_server_blocks_writes_and_releases_lock_on_exit() {
     let db = db.with_file_name("live #.sqlite");
     let (cfg, _) = write_server_config(work.path(), &release, &db, "");
     let ready = work.path().join("server.ready");
+    let log = work.path().join("server.log");
     let mut server = RunningServer(
         cmd_with_clean_env()
             .args(["run", "--config"])
             .arg(&cfg)
             .arg("--ready-file")
             .arg(&ready)
-            .stderr(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(&log).unwrap())
             .spawn()
             .unwrap(),
     );
@@ -2925,7 +2941,8 @@ fn t_srv_02_running_server_blocks_writes_and_releases_lock_on_exit() {
     while !ready.is_file() {
         assert!(
             server.0.try_wait().unwrap().is_none(),
-            "server exited before opening storage"
+            "server exited before it was ready: {}",
+            fs::read_to_string(&log).unwrap_or_default()
         );
         assert!(Instant::now() < deadline, "server failed to become ready");
         std::thread::sleep(Duration::from_millis(25));
@@ -2969,10 +2986,14 @@ fn t_srv_02_running_server_blocks_writes_and_releases_lock_on_exit() {
         let out = admin(command);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success(), "{command:?}");
-        #[cfg(unix)]
+        // On Windows the status socket is a named pipe (SRV-031), so the command goes live there too.
+        #[cfg(any(unix, windows))]
         assert!(!stderr.contains("is locked"), "{command:?} went live: {stderr}");
-        #[cfg(not(unix))]
-        assert!(stderr.contains("Unix domain sockets only"), "{stderr}");
+        #[cfg(not(any(unix, windows)))]
+        assert!(
+            stderr.contains("implemented for Unix and Windows only"),
+            "{stderr}"
+        );
     }
     // Migration never runs on a live database.
     let out = admin(&["migrate"]);
@@ -2987,6 +3008,98 @@ fn t_srv_02_running_server_blocks_writes_and_releases_lock_on_exit() {
         "migration blocked after server was killed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// ARCH-093 (Q-1690): the offline admin commands never migrate. On a realm database whose
+/// schema is one version older than the binary's ([`older_schema`]), every one
+/// of them prints "run `cs-server migrate` first", exits 2 and leaves the file's bytes as they
+/// were; `migrate` then upgrades it and the commands run.
+#[test]
+fn arch_093_offline_admin_commands_refuse_an_older_schema_with_exit_2() {
+    let work = TempDir::new().unwrap();
+    let db = fs::canonicalize(work.path()).unwrap().join("realm.sqlite");
+    older_schema(&db);
+    let before = fs::read(&db).unwrap();
+    let run = |command: &[&str]| {
+        cmd_with_clean_env()
+            .current_dir(work.path())
+            .args(command)
+            .arg("--db")
+            .arg(&db)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    for command in [
+        &["account", "list"][..],
+        &["account", "create", "Newcomer", "--generate-password"][..],
+        &["account", "set-password", "Ashfall"][..],
+        &["account", "ban", "Exile"][..],
+        &["account", "unban", "Exile"][..],
+        &["account", "set-gm", "Ashfall", "1"][..],
+        &["character", "list"][..],
+        &["character", "rename", "Ashen", "Ashby"][..],
+        &[
+            "character",
+            "move",
+            "Ashen",
+            "--zone",
+            "1",
+            "--x",
+            "7",
+            "--y",
+            "0",
+            "--z",
+            "7",
+        ][..],
+        &["character", "restore", "Ashen"][..],
+        &["clan", "list"][..],
+        &["clan", "disband", "Lanterns"][..],
+        &["mail", "purge"][..],
+        &["mall", "show", "Ashfall"][..],
+        &["mall", "grant", "Ashfall", "5"][..],
+    ] {
+        let out = run(command);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{command:?}: {stderr}");
+        assert!(
+            stderr.ends_with("cs-server: run `cs-server migrate` first\n"),
+            "{command:?}: {stderr}"
+        );
+        assert!(
+            fs::read(&db).unwrap() == before,
+            "{command:?} changed the database"
+        );
+    }
+    let out = run(&["migrate"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = run(&["account", "list"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// Writes at `db` the schema one version older than this binary's, as the previous release's
+/// `migrate` left it: every migration but the last, with both version records. (Release 1's
+/// fixture has the current schema, so the older one is made here.) Returns its version.
+fn older_schema(db: &Path) -> u32 {
+    let older = cs_storage::LATEST_SCHEMA_VERSION - 1;
+    let conn = rusqlite::Connection::open(db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL);",
+    )
+    .unwrap();
+    for migration in cs_storage::MIGRATIONS
+        .iter()
+        .filter(|migration| migration.version <= older)
+    {
+        conn.execute_batch(migration.sql).unwrap();
+        conn.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, 0)",
+            rusqlite::params![migration.version, migration.name],
+        )
+        .unwrap();
+    }
+    conn.pragma_update(None, "user_version", older).unwrap();
+    older
 }
 
 #[test]

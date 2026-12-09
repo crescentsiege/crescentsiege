@@ -9,11 +9,11 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum DatabaseError {
-    #[error("database {0:?} does not exist; use cs-server migrate to create it")]
+    #[error("database {} does not exist; use cs-server migrate to create it", .0.display())]
     Missing(PathBuf),
-    #[error("database {0:?} is locked by a running server or another admin command")]
+    #[error("database {} is locked by a running server or another admin command", .0.display())]
     Locked(PathBuf),
-    #[error("database path or lock {path:?}: {source}")]
+    #[error("database path or lock {}: {source}", path.display())]
     Io { path: PathBuf, source: io::Error },
 }
 

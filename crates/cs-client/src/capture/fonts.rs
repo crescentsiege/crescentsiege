@@ -140,7 +140,7 @@ impl FontOverride {
         {
             content
                 .fonts
-                .hold(FrontSet::FrontEnd, file.id.clone(), Arc::clone(&file.bytes));
+                .hold(FrontSet::Session, file.id.clone(), Arc::clone(&file.bytes));
         }
     }
 }
@@ -275,7 +275,7 @@ fallback = ["ui"]"#,
             .unwrap()
             .apply(&mut content);
         let text = TextEngine::new(content.font_roles, |id| {
-            content.fonts.get(FrontSet::FrontEnd, &id.parse().ok()?).cloned()
+            content.fonts.get(FrontSet::Session, &id.parse().ok()?).cloned()
         })
         .unwrap();
 

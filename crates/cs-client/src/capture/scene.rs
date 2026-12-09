@@ -18,6 +18,7 @@ use cs_engine::{
         CaptureWorld, Character, EffectPreload, Object, Preview, WorldEntry, WorldFrame, WorldScene,
         camera::Camera, zones_for_release,
     },
+    sets::{WorldSet, ZoneSets},
     tasks::{TaskClass, TaskSender},
 };
 use cs_platform::{
@@ -61,16 +62,16 @@ pub struct Scene {
     select: Option<SelectScene>,
     create_preview: CreatePreview,
     world: Option<WorldScene>,
-    placeholder: Option<PlaceholderWorld>,
-    /// On a zone change, the old zone's world scene: it holds the old zone set until the new one is requested, so that
-    /// what both zones use stays referenced (ENG-075 step 3). Not drawn.
-    old_zone: Option<PlaceholderWorld>,
+    /// The zone sets (ENG-063, ENG-075): each is the world scene of its zone, which owns the handles zone entry
+    /// requested. The entered zone's is drawn; on a zone change the old zone's is kept aside, not drawn, until the new
+    /// one is requested, so that what both zones use stays referenced (ENG-075 step 3).
+    zones: ZoneSets<PlaceholderWorld>,
     /// Whether the front had an entity store at the previous tick: it is cleared when the world is left or its
     /// connection lost (ENG-076).
     world_store: bool,
-    /// The world set's preloaded effects (FXR-100, ENG-067): loaded on the first loading screen after entering the
-    /// world, held until the world is left.
-    effect_preload: Option<EffectPreload>,
+    /// The world set (ENG-063): FXR-100's preloaded effects, loaded on the first loading screen after entering the
+    /// world, and ENT-023's entity placeholder, loaded at the first zone entry; held until the world is left.
+    world_set: WorldSet,
     inventory_preview: crate::items::preview::Renderer,
     symbol_preview: crate::items::preview::Renderer,
     cloak_preview: crate::items::preview::Renderer,
@@ -138,10 +139,9 @@ impl Scene {
             select: None,
             create_preview: CreatePreview::default(),
             world: None,
-            placeholder: None,
-            old_zone: None,
+            zones: ZoneSets::default(),
             world_store: false,
-            effect_preload: None,
+            world_set: WorldSet::default(),
             inventory_preview: Default::default(),
             symbol_preview: Default::default(),
             cloak_preview: Default::default(),
@@ -234,12 +234,12 @@ impl Scene {
 
     #[cfg(feature = "dev")]
     pub(super) fn entity_clips(&self, id: u32) -> Option<(usize, Option<usize>)> {
-        self.placeholder.as_ref()?.entity_clips(id)
+        self.zones.entered()?.entity_clips(id)
     }
 
     #[cfg(feature = "dev")]
     pub(super) fn session_entity_point(&self, entity: &cs_world::entities::Entity) -> Option<[f32; 2]> {
-        self.placeholder.as_ref()?.session_entity_point(entity)
+        self.zones.entered()?.session_entity_point(entity)
     }
 
     #[cfg(feature = "dev")]
@@ -248,7 +248,7 @@ impl Scene {
         hour: Option<f64>,
         weather: Option<cs_world::environment::WeatherState>,
     ) -> Result<bool> {
-        if let Some(world) = &mut self.placeholder {
+        if let Some(world) = self.zones.entered_mut() {
             world.session_environment(hour, weather)?;
             return Ok(true);
         }
@@ -257,8 +257,35 @@ impl Scene {
 
     #[cfg(feature = "dev")]
     pub fn release_folder_scene(&mut self, front: &mut FrontRuntime) {
-        if let Some(world) = &mut self.placeholder {
+        if let Some(world) = self.zones.entered_mut() {
             world.release_sounds(front.mixer());
+        }
+    }
+
+    /// ENG-085: the scenes read the folder package's packed view `resolver` from now on: the next zone load, and every
+    /// asset loaded after this, has the changed files.
+    #[cfg(feature = "dev")]
+    pub fn replace_resolver(&mut self, resolver: Arc<cs_pack_core::Resolver>) {
+        if let Some(assets) = &mut self.assets {
+            assets.replace_resolver(resolver);
+        }
+    }
+
+    /// ENG-085, ENG-086: a changed texture (or sequence) the scenes hold is prepared again behind its handles, and
+    /// drawn from the frame its new version is uploaded.
+    #[cfg(feature = "dev")]
+    pub fn reload_texture(&mut self, id: &cs_pack_core::AssetId) {
+        if let Some(assets) = &mut self.assets {
+            self.textures_reloading |= assets.textures.reload(id);
+        }
+    }
+
+    /// ENG-085: a deleted texture's slot is forgotten, so a later load of its ID fails with `missing`; holders keep
+    /// what they have.
+    #[cfg(feature = "dev")]
+    pub fn forget_texture(&mut self, id: &cs_pack_core::AssetId) {
+        if let Some(assets) = &mut self.assets {
+            assets.textures.forget(id);
         }
     }
 
@@ -269,7 +296,7 @@ impl Scene {
     /// Runs a front-end frame step with access to the loaded zone during message receipt.
     pub fn step_front(&self, front: &mut FrontRuntime, step: FrameStep, time: FrameTime) {
         if matches!(step, FrameStep::Begin | FrameStep::Network)
-            && let Some(world) = &self.placeholder
+            && let Some(world) = self.zones.entered()
         {
             let geometry = world.movement_geometry();
             front.step_with_placement_world(step, time, Some((world.zone(), &geometry)));
@@ -346,25 +373,24 @@ impl Scene {
         let world_store = front.world_entities().is_some();
         let store_cleared = std::mem::replace(&mut self.world_store, world_store) && !world_store;
         let in_world = matches!(self.screen, Screen::Loading | Screen::World);
-        if (!in_world
-            || self.screen == Screen::Loading
-                && self.placeholder.as_ref().is_some_and(|world| {
-                    front
-                        .world_player()
-                        .is_some_and(|player| u32::from(player.zone) != world.zone())
-                }))
-            && let Some(mut world) = self.placeholder.take()
-        {
-            world.release_sounds(front.mixer());
-            if in_world {
-                // ENG-075 step 3: a zone change keeps the old zone set until the new one is requested.
-                self.old_zone = Some(world);
-            }
-        }
         if !in_world {
-            self.old_zone = None;
+            // ENG-076: leaving the world drops the zone sets.
+            if let Some(mut world) = self.zones.take_entered() {
+                world.release_sounds(front.mixer());
+            }
+            self.zones.leave();
+        } else if self.screen == Screen::Loading
+            && self.zones.entered().is_some_and(|world| {
+                front
+                    .world_player()
+                    .is_some_and(|player| u32::from(player.zone) != world.zone())
+            })
+            && let Some(world) = self.zones.set_aside()
+        {
+            // ENG-075 step 3: a zone change keeps the old zone set until the new one is requested.
+            world.release_sounds(front.mixer());
         }
-        self.tick_effect_preload(front)?;
+        self.tick_world_set(front)?;
         if store_cleared {
             // ENG-076: leaving the world dropped the world scene with its zone set and the world set above; a lost
             // connection cleared the entity store, the scene staying drawn behind the quit box (GST-170). What no one
@@ -384,11 +410,11 @@ impl Scene {
         {
             self.load_assets()?;
             let assets = self.assets.as_mut().ok_or("missing world assets")?;
-            if self.placeholder.is_none() {
+            if self.zones.entered().is_none() {
                 let (options, size, video) = (self.options, self.size, self.video);
-                let preload = self.effect_preload.as_ref();
-                let load = |assets: &mut Assets| {
-                    PlaceholderWorld::load_zone_with(player, assets, options, size, video, preload)
+                let world_set = &mut self.world_set;
+                let mut load = |assets: &mut Assets| {
+                    PlaceholderWorld::load_zone_with(player, assets, options, size, video, Some(world_set))
                 };
                 let loaded = if loading_zone {
                     // ENG-070: behind the loading screen the zone's loaders do not wait for their textures and
@@ -397,7 +423,7 @@ impl Scene {
                 } else {
                     load(assets)
                 };
-                self.placeholder = match loaded {
+                let loaded = match loaded {
                     Ok(world) => world,
                     // ZON-091: a zone, terrain or environment that fails to load (the other assets draw their
                     // stand-ins, ENG-056) is never entered. The loading screen shows the error box and stops; closing
@@ -408,19 +434,18 @@ impl Scene {
                     }
                     Err(error) => return Err(error),
                 };
-                if let Some(world) = &mut self.placeholder {
+                // ENG-075 step 3: the new zone set is requested, so what both zones use is held by it; then the old
+                // zone set's handles are dropped and every entry no one holds is released at once, ignoring keep times.
+                if let Some(world) = self.zones.enter(loaded) {
                     front.wait_for_zone_assets(world.take_zone_textures());
                     front.wait_for_zone_assets(world.take_zone_meshes());
                 }
-                // ENG-075 step 3: the new zone set is requested, so what both zones use is held by it; then the old
-                // zone set's handles are dropped and every entry no one holds is released at once, ignoring keep times.
-                self.old_zone = None;
                 release_unreferenced(self.manager.as_ref());
             }
             // The frame's budgeted uploads (REN-003): of the zone textures and meshes the loading screen waits for
             // (ENG-077), and in play of what effects first used there requested without waiting (ENG-071).
             assets.upload_pending()?;
-            if let Some(world) = &mut self.placeholder {
+            if let Some(world) = self.zones.entered_mut() {
                 world.tick(front, assets, self.size)?;
                 if active {
                     return Ok(());
@@ -531,17 +556,18 @@ impl Scene {
         self.nation = None;
     }
 
-    /// Starts the world set's effect preload on the first loading screen after entering the world, which waits for it
-    /// at phase `effects` (FXR-100, ENG-067, GST-153), and polls it until it is ready or failed; drops it once the
-    /// world is left (ENG-063). A host without a worker pool loads `preload` rows on first use instead.
-    fn tick_effect_preload(&mut self, front: &mut FrontRuntime) -> Result<()> {
+    /// Holds the world set from entering the world until leaving it (ENG-063): starts its effect preload on the first
+    /// loading screen after entering the world, which waits for it at phase `effects` (FXR-100, ENG-067, GST-153), and
+    /// polls it until it is ready or failed; drops the set, its preload and entity placeholder, once the world is left
+    /// (ENG-076). A host without a worker pool loads `preload` rows on first use instead.
+    fn tick_world_set(&mut self, front: &mut FrontRuntime) -> Result<()> {
         let in_world = matches!(self.screen, Screen::Loading | Screen::World)
             && front.world_player().is_some_and(|player| player.zone != 0);
         if !in_world {
-            self.effect_preload = None;
+            self.world_set = WorldSet::default();
             return Ok(());
         }
-        if self.effect_preload.is_none()
+        if self.world_set.effects().is_none()
             && self.screen == Screen::Loading
             && self.world_input.is_none()
             && self.tasks.is_some()
@@ -550,10 +576,10 @@ impl Scene {
             let assets = self.assets.as_mut().ok_or("missing world assets")?;
             if let Some(preload) = EffectPreload::start(assets)? {
                 front.wait_for_effect_preload(preload.progress(), EffectPreload::size(assets));
-                self.effect_preload = Some(preload);
+                self.world_set.hold_effects(preload);
             }
         }
-        if let (Some(preload), Some(assets)) = (&mut self.effect_preload, &mut self.assets)
+        if let (Some(preload), Some(assets)) = (self.world_set.effects_mut(), &mut self.assets)
             && preload.progress().state() == cs_engine::loading::LoadState::Loading
         {
             preload.poll(assets);
@@ -677,8 +703,8 @@ impl Scene {
         front: &mut FrontRuntime,
         draw: &mut cs_ui::draw::UiDrawList,
     ) -> BTreeMap<u32, std::ops::Range<u32>> {
-        self.placeholder
-            .as_mut()
+        self.zones
+            .entered_mut()
             .filter(|_| !front.arena_lobby_active())
             .map_or_else(BTreeMap::new, |world| world.draw_hud_text(front, draw))
     }
@@ -701,8 +727,8 @@ impl Scene {
     }
 
     fn preview_ambient(&self) -> [f32; 3] {
-        self.placeholder
-            .as_ref()
+        self.zones
+            .entered()
             .map(PlaceholderWorld::global_ambient)
             .or_else(|| self.world.as_ref().map(WorldScene::global_ambient))
             .unwrap_or_default()
@@ -785,7 +811,7 @@ impl Scene {
             return Ok(None);
         }
         let emblems = if self.screen == Screen::World {
-            if let Some(world) = &self.placeholder {
+            if let Some(world) = self.zones.entered() {
                 world.hold_cloak_symbols(front);
             }
             let emblems = front.world_flag_emblems();
@@ -804,7 +830,7 @@ impl Scene {
         if self.screen == Screen::Loading {
             return Ok(None);
         }
-        if let (Some(world), Some(assets)) = (&mut self.placeholder, &mut self.assets) {
+        if let (Some(world), Some(assets)) = (self.zones.entered_mut(), &mut self.assets) {
             return Ok(Some(
                 world.prepare(
                     self.size,

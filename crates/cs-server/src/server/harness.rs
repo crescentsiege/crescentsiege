@@ -75,6 +75,8 @@ pub enum HarnessError {
     NotRestartable,
     #[error("could not seed the storage: {0}")]
     Seed(String),
+    #[error("a wire script needs at least one source address")]
+    NoSource,
 }
 
 /// A running in-process server and the doubles that drive it. See the module documentation.

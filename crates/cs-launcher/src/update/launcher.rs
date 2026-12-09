@@ -145,7 +145,9 @@ struct Restart(Arc<RestartFn>);
 
 impl Default for Restart {
     fn default() -> Self {
-        Self(Arc::new(|command: &mut Command| command.spawn().map(drop)))
+        Self(Arc::new(|command: &mut Command| {
+            crate::spawn::spawn(command).map(drop)
+        }))
     }
 }
 

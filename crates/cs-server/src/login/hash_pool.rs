@@ -93,6 +93,25 @@ impl Drop for Slot {
     }
 }
 
+/// Slots taken by [`HashPool::fill_new_source_slots_for_test`], given back on drop.
+#[cfg(feature = "test-hooks")]
+pub(crate) struct FilledSlots {
+    capacity: Arc<Capacity>,
+    count: usize,
+}
+
+#[cfg(feature = "test-hooks")]
+impl Drop for FilledSlots {
+    fn drop(&mut self) {
+        let mut jobs = self
+            .capacity
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        jobs.total -= self.count;
+    }
+}
+
 /// A bounded queue feeding dedicated blocking threads. No storage wait occupies a hash slot.
 pub(super) struct HashPool {
     jobs: std::sync::mpsc::SyncSender<Job>,
@@ -185,6 +204,21 @@ impl HashPool {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .total
+    }
+
+    /// Takes, without a job, the slots new sources may still take, as a flood from new sources
+    /// would: until the guard drops, only returning sources are admitted, to the reserved slots
+    /// (ACC-003, Q-1685).
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn fill_new_source_slots_for_test(&self) -> FilledSlots {
+        let capacity = &self.capacity;
+        let mut jobs = capacity.in_flight.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = (capacity.total - capacity.reserved).saturating_sub(jobs.total);
+        jobs.total += count;
+        FilledSlots {
+            capacity: Arc::clone(capacity),
+            count,
+        }
     }
 
     /// Reserve capacity synchronously so registration can charge the quota only for admitted work.

@@ -161,6 +161,20 @@ impl SqliteStorage {
         migrations::current_schema_version(&conn)
     }
 
+    /// The schema version of the existing database file at `path`, read through a read-only
+    /// connection that writes nothing to the file (ARCH-093, Q-1690): an offline admin command
+    /// checks it before it opens the database. Refuses as every open path does: a database
+    /// newer than this code knows, or one whose two version records disagree.
+    pub fn file_schema_version(path: &Path, busy_timeout: Duration) -> Result<u32, StorageError> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(map_sqlite_err)?;
+        configure_connection(&conn, false, busy_timeout)?;
+        migrations::verify_schema_compatible(&conn)
+    }
+
     /// Copies a consistent snapshot of an existing database to a new file (OPS-031).
     ///
     /// The source uses a separate read-only connection, so the server can still commit WAL

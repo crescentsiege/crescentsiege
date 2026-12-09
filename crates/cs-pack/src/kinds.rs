@@ -8,7 +8,7 @@ use cs_formats::{
     table::{self, SourceFormat},
     terrain, texture, walk, zone,
 };
-use cs_pack_core::{AssetId, AssetKind, SupportedFormats};
+use cs_pack_core::{AssetId, AssetKind, SupportedFormats, shown};
 
 use crate::{
     files::{Context, Result},
@@ -214,20 +214,24 @@ pub(crate) fn validate_effect<'a>(
         effect::validate_with_refs(bytes, scope, resolve).at(path)
     } else if id.ends_with(effect::PLUG_SUFFIX) {
         Ok(effect::plug::validate_with_refs(
-            &path.to_string_lossy(),
+            &shown(path).to_string(),
             bytes,
             scope,
             resolve,
         )?)
     } else if id.ends_with(effect::GLOW_SUFFIX) {
         Ok(effect::glow::validate_with_refs(
-            &path.to_string_lossy(),
+            &shown(path).to_string(),
             bytes,
             scope,
             resolve,
         )?)
     } else {
-        Err(format!("{path:?}: unsupported compiled effect asset extension for {id}").into())
+        Err(format!(
+            "{}: unsupported compiled effect asset extension for {id}",
+            shown(path)
+        )
+        .into())
     }
 }
 
@@ -292,7 +296,10 @@ mod tests {
         let resolve = |_: &str| Some(Asset::Bundle(&bundle));
         validate_effect(plug_id, Path::new(plug_id), plug, scope, resolve).unwrap();
         let error = validate_effect(glow_id, Path::new(glow_id), glow, scope, resolve).unwrap_err();
-        assert!(error.to_string().starts_with("fx/sample.csglow: skin_part:"));
+        assert!(
+            error.to_string().starts_with("\"fx/sample.csglow\": skin_part:"),
+            "{error}"
+        );
         let source_id = "fx/sample.effect.toml";
         assert!(validate_effect(source_id, Path::new(source_id), glow, scope, |_| None).is_err());
     }

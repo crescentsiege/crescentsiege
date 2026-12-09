@@ -538,6 +538,70 @@ impl TextureCache {
         true
     }
 
+    /// ENG-085: texture or texture sequence `id`'s file changed. A texture is read and prepared again at the quality
+    /// it has; it keeps its current version, bound by every handle, until the new one is uploaded, and then every
+    /// handle draws the new one, so it shows from the frame that uploads it. A new version that fails keeps the
+    /// current one. A sequence's descriptor is read again and its frames requested from it. A failed texture stays
+    /// failed until it is released and requested again (ENG-057). Returns whether anything was queued: false when
+    /// the cache has no live texture or sequence `id`.
+    pub fn reload(&mut self, id: &AssetId) -> bool {
+        let mut queued = false;
+        if let Some(slot) = self.textures.get(id)
+            && !matches!(
+                *slot.state.lock().unwrap_or_else(|e| e.into_inner()),
+                SlotState::Failed { .. }
+            )
+        {
+            let item = {
+                let mut quality = slot.quality.lock().unwrap_or_else(|e| e.into_inner());
+                quality.generation += 1;
+                WorkItem::Texture {
+                    id: id.clone(),
+                    slot: Arc::downgrade(&slot),
+                    quality: to_format_quality(quality.prepared),
+                    generation: quality.generation,
+                }
+            };
+            self.schedule_reload(id, item);
+            queued = true;
+        }
+        if let Some(slot) = self.sequences.get(id)
+            && matches!(
+                *slot.state.lock().unwrap_or_else(|e| e.into_inner()),
+                SequenceState::Ready { .. }
+            )
+        {
+            let item = WorkItem::Sequence {
+                id: id.clone(),
+                slot: Arc::downgrade(&slot),
+            };
+            self.schedule_reload(id, item);
+            queued = true;
+        }
+        queued
+    }
+
+    /// ENG-085: texture `id`'s file was deleted. Its handles keep what they have; the next request for `id` makes a
+    /// new slot, which asks the host's manager again (and fails `missing` there).
+    pub fn forget(&mut self, id: &AssetId) {
+        self.textures.forget(id);
+        self.sequences.forget(id);
+    }
+
+    /// Runs a reload's job on the host's pool when the ledger takes it, else on the cache's own workers.
+    fn schedule_reload(&mut self, id: &AssetId, item: WorkItem) {
+        let job = pool::job(item, Arc::clone(&self.loader), self.context, self.events.clone());
+        let job = match &mut self.ledger {
+            Some(ledger) => ledger.reload(id, job),
+            None => Some(job),
+        };
+        match job {
+            Some(job) if self.in_flight >= self.config.max_in_flight => self.pending_loads.push_back(job),
+            Some(job) => self.submit_own(job),
+            None => self.in_flight += 1,
+        }
+    }
+
     /// The cache's own worker threads (`cs-tex-worker-<n>`, `worker_threads` of them), started when a job first needs
     /// them; 0 until then, and for good in a cache whose ledger runs its jobs on the host's pool (ENG-040).
     pub fn worker_count(&self) -> usize {

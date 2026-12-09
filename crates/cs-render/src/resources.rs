@@ -47,6 +47,12 @@ impl<T> ResourceCache<T> {
         Ok(resource)
     }
 
+    /// Stops sharing `id`'s resource: its users keep it, and the next request makes a new one (ENG-085: a file deleted
+    /// from a folder package).
+    pub fn forget(&mut self, id: &AssetId) {
+        self.entries.remove(id);
+    }
+
     /// Every resource that still has a user.
     pub fn live(&self) -> impl Iterator<Item = Arc<T>> + '_ {
         self.entries.values().filter_map(Weak::upgrade)

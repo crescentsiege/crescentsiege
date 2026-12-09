@@ -159,6 +159,27 @@ impl Rates {
         }
     }
 
+    /// Forgets every failure count, lockout and registration charge, keeping only the attempts
+    /// still under way, as a restart would (`hello_login_variants`: each input starts alike).
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn forget_for_test(&self) {
+        let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
+        let Counts { accounts, ips, .. } = &mut *counts;
+        for failures in accounts.values_mut().chain(ips.values_mut()) {
+            failures.times.clear();
+            failures.locked_until = None;
+        }
+        accounts.retain(|_, failures| failures.pending > 0);
+        ips.retain(|_, failures| failures.pending > 0);
+        accounts.shrink_to_fit();
+        ips.shrink_to_fit();
+        counts.registrations.retain(|_, slots| {
+            slots.charged = 0;
+            slots.pending > 0
+        });
+        counts.registrations.shrink_to_fit();
+    }
+
     pub(super) fn registration(&self, ip: IpAddr, now: i64) -> Option<Registration<'_>> {
         let day = now.div_euclid(SECS_PER_DAY);
         let key = (self.ip_group(ip), day);

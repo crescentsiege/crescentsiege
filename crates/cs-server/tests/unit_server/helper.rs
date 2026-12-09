@@ -9,7 +9,7 @@ use cs_pack_core::{AssetKind, Role as AssetRole};
 
 use super::*;
 
-fn helper_content(profile: &str, rules: &str) -> Content {
+pub(super) fn helper_content(profile: &str, rules: &str) -> Content {
     Content::new()
         .file(
             "profile/profile.toml",
@@ -19,7 +19,7 @@ fn helper_content(profile: &str, rules: &str) -> Content {
         .file("profile/rules/helper.luau", rules)
 }
 
-const NO_REGEN: &str = "return { regen = function() return {hp = 0, mp = 0} end }";
+pub(super) const NO_REGEN: &str = "return { regen = function() return {hp = 0, mp = 0} end }";
 
 /// The players `(name, zone, hp)` at (6, 0, 4), heading 0.75.
 async fn helper_players(world: &World, players: &[(&'static str, u16, u32)]) -> Vec<CharId> {

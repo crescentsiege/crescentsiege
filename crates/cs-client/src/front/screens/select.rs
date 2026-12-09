@@ -2,7 +2,12 @@
 
 use std::time::Duration;
 
-use cs_engine::front_scene::{SelectCamera, SelectDescriptor};
+use cs_engine::{
+    assets::manager::AssetState,
+    front_scene::{SelectCamera, SelectDescriptor},
+    loading::{LoadState, LoadingPhase},
+    sets::LoadClass,
+};
 use cs_formats::{strings::format::Value, table::Value as TableValue};
 use cs_ui::{UiEvent, UiFrame, input::NamedKey, windows::WindowId};
 
@@ -11,6 +16,13 @@ use crate::front::{
     CharacterSummary, FrontRuntime, Screen, ScreenAction,
     messages::{ClientMessage, DeleteResult, SessionRole},
 };
+
+/// Load request IDs of the front-end set's entries in character selection's loading tracker, apart from other
+/// requests' IDs.
+const FRONT_END_SET_IDS: u64 = 1 << 62;
+
+/// The state of an entry of the front-end set requested again on the return to character selection.
+type HeldState = Box<dyn Fn() -> AssetState + Send>;
 
 #[derive(Default)]
 pub(in crate::front) struct SelectState {
@@ -21,6 +33,8 @@ pub(in crate::front) struct SelectState {
     create_after_move: bool,
     pub(in crate::front) selecting: Option<u64>,
     delete: Option<Deletion>,
+    /// The front-end set's entries the loading state still waits for, by request ID (ENG-063, ENG-067).
+    front_end_set: Vec<(u64, HeldState)>,
 }
 
 #[derive(Clone, Copy)]
@@ -58,8 +72,54 @@ impl FrontRuntime {
         self.ui_enabled = false;
     }
 
+    /// Makes character selection's loading state wait for the front-end set requested again on the return from the
+    /// world (ENG-063, Q-1692): each sound the front-end windows' layouts name and the front-end music's streamed
+    /// entry becomes a `blocking` request of phase `start` (ENG-067), done once ready or failed (a failed sound plays
+    /// silent, ENG-056). The screen stays black and its UI disabled until then (GST-081, `SelectBlack`).
+    pub(in crate::front) fn wait_for_front_end_set(&mut self) {
+        let front_end = &self.content.front_end_layouts;
+        let sounds = self
+            .layout_sounds
+            .iter()
+            .filter(|(id, _)| front_end.contains(*id))
+            .flat_map(|(_, sounds)| sounds)
+            .map(|handle| {
+                let handle = handle.clone();
+                Box::new(move || handle.state()) as HeldState
+            });
+        let music = self
+            .front_music_hold
+            .clone()
+            .map(|handle| Box::new(move || handle.state()) as HeldState);
+        let held: Vec<_> = sounds.chain(music).collect();
+        for (index, state) in (0_u64..).zip(held) {
+            let id = FRONT_END_SET_IDS | index;
+            if self
+                .loading
+                .request(id, LoadClass::Blocking(LoadingPhase::Start), 1)
+            {
+                self.select.front_end_set.push((id, state));
+            }
+        }
+        self.poll_front_end_set();
+    }
+
+    fn poll_front_end_set(&mut self) {
+        let loading = &mut self.loading;
+        self.select.front_end_set.retain(|(id, state)| {
+            let done = match state() {
+                AssetState::Ready => LoadState::Ready,
+                AssetState::Failed => LoadState::Failed,
+                AssetState::Queued | AssetState::Loading => return true,
+            };
+            loading.set_state(*id, done);
+            false
+        });
+    }
+
     pub(in crate::front) fn tick_select(&mut self) {
         if !self.select.loaded {
+            self.poll_front_end_set();
             if !self.select.has_list || !self.loading.blocking_done() {
                 return;
             }

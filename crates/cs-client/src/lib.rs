@@ -3,6 +3,8 @@
 pub mod capture;
 mod crash_context;
 pub mod front;
+#[cfg(feature = "dev")]
+pub mod hot_reload;
 pub mod hud;
 pub mod input;
 pub mod items;

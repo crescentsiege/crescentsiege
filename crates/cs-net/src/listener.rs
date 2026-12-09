@@ -47,7 +47,7 @@ impl Listener {
             crate::require_loopback(config.addr)?;
         }
 
-        let socket = TcpListener::bind(config.addr).await?;
+        let socket = bind_named(config.addr, TcpListener::bind).await?;
         let addr = socket.local_addr()?;
         let (deliver, established) = mpsc::channel(capacity);
         let (report, errors) = mpsc::channel(capacity);
@@ -87,9 +87,21 @@ impl Listener {
             biased;
             Some(incoming) = established.recv() => Ok(incoming),
             Some(error) = errors.recv() => Err(error),
-            else => Err(io::Error::from(io::ErrorKind::BrokenPipe).into()),
+            else => Err(ConnectError::ListenerClosed),
         }
     }
+}
+
+/// Binds `addr` with `bind`. A failure names the address and keeps the OS error as its source,
+/// so `cs-server run` can show the operator why the listener could not open.
+async fn bind_named<T, F, Bound>(addr: SocketAddr, bind: F) -> Result<T, ConnectError>
+where
+    F: FnOnce(SocketAddr) -> Bound,
+    Bound: Future<Output = io::Result<T>>,
+{
+    bind(addr)
+        .await
+        .map_err(|source| ConnectError::Bind { addr, source })
 }
 
 impl Drop for Listener {
@@ -997,6 +1009,49 @@ mod tests {
         assert_eq!(refusals.due(), None);
         assert_eq!(refusals.refuse(0, at(61)), (true, None));
         assert_eq!(refusals.due(), Some(at(120)));
+    }
+
+    /// SRV-001: a bind failure names the address and keeps the OS's reason (shown by `cs-server
+    /// run`); an address in use fails at once.
+    #[tokio::test]
+    async fn srv_001_a_bind_failure_names_the_address_and_keeps_the_os_reason() {
+        let addr = SocketAddr::from(([127, 0, 0, 1], 15100));
+        let error = bind_named(addr, |_| async {
+            Err::<(), _>(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "only one usage of each socket address",
+            ))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "could not listen on 127.0.0.1:15100");
+        let source = std::error::Error::source(&error).unwrap();
+        assert_eq!(source.to_string(), "only one usage of each socket address");
+        assert!(matches!(
+            error,
+            ConnectError::Bind { addr: at, source } if at == addr && source.kind() == io::ErrorKind::AddrInUse
+        ));
+    }
+
+    /// NET-005: `accept` reports the listener's own end as its own variant, never as an I/O
+    /// error kind a single connection could also produce.
+    #[tokio::test]
+    async fn net_005_a_closed_listener_is_its_own_signal() {
+        let (deliver, established) = mpsc::channel(1);
+        let (report, errors) = mpsc::channel(1);
+        let listener = Listener::from_queues(SocketAddr::from(([127, 0, 0, 1], 15100)), established, errors);
+        report
+            .try_send(io::Error::from(io::ErrorKind::BrokenPipe).into())
+            .unwrap();
+        assert!(matches!(
+            listener.accept().await,
+            Err(ConnectError::Io(error)) if error.kind() == io::ErrorKind::BrokenPipe
+        ));
+        drop((deliver, report));
+        assert!(matches!(
+            listener.accept().await,
+            Err(ConnectError::ListenerClosed)
+        ));
     }
 
     #[test]

@@ -5,6 +5,8 @@ use std::{
     path::Path,
 };
 
+use cs_pack_core::shown;
+
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub(crate) trait Context<T> {
@@ -14,7 +16,7 @@ pub(crate) trait Context<T> {
     where
         Self: Sized,
     {
-        self.context(format_args!("{path:?}"))
+        self.context(shown(path))
     }
 }
 
@@ -45,7 +47,7 @@ pub(crate) fn check_size(size: u64, max: u64) -> io::Result<()> {
 }
 
 pub(crate) fn read(path: &Path, max: u64) -> Result<Vec<u8>> {
-    read_optional(path, max)?.ok_or_else(|| format!("{path:?}: file does not exist").into())
+    read_optional(path, max)?.ok_or_else(|| format!("{}: file does not exist", shown(path)).into())
 }
 
 pub(crate) fn read_optional(path: &Path, max: u64) -> Result<Option<Vec<u8>>> {

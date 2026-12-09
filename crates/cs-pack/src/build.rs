@@ -17,6 +17,7 @@ use cs_pack_core::{
     PackageBuilder, PackageDependency, PackageName, Resolver, Role, SupportedFormats,
     folder::{AudioSource, TextureSource, walk},
     package::Licence,
+    shown,
 };
 use cs_profile::{
     MAX_FILE_BYTES, MemorySource, Origin, PROFILE_PREFIX, Profile,
@@ -44,6 +45,8 @@ use crate::{
 };
 
 mod characters;
+#[cfg(feature = "dev")]
+pub(crate) mod dev_file;
 mod effect;
 mod strings;
 mod terrain;
@@ -279,8 +282,8 @@ fn compile(
     } else if let Some(input) = first_table {
         let profile_folder = external_profile.ok_or_else(|| {
             format!(
-                "{:?}: a package with tables without a profile requires --profile <folder>",
-                input.path
+                "{}: a package with tables without a profile requires --profile <folder>",
+                shown(&input.path)
             )
         })?;
         load_external_profile(profile_folder, &depends, limits, &event_sets)?
@@ -315,8 +318,8 @@ fn compile(
             Validator::Table => {
                 let name = kinds::table_name(id.as_str()).ok_or_else(|| {
                     format!(
-                        "{:?}: a table must use the asset ID tables/<name>.cstbl",
-                        input.path
+                        "{}: a table must use the asset ID tables/<name>.cstbl",
+                        shown(&input.path)
                     )
                 })?;
                 let schema = tables::schema(profile.tables(), name).at(&input.path)?;
@@ -378,7 +381,9 @@ fn compile(
                         character::validate_animation(&data).at(&input.path)?,
                         AnimationInfo::Timeline(_)
                     ) {
-                        return Err(format!("{:?}: expected a clip table in .csclips", input.path).into());
+                        return Err(
+                            format!("{}: expected a clip table in .csclips", shown(&input.path)).into(),
+                        );
                     }
                     data
                 }
@@ -401,14 +406,17 @@ fn compile(
                 for (id, texture) in textures {
                     if let Some(previous) = inputs.get(&id) {
                         return Err(format!(
-                            "{:?} and {:?} both produce asset {id}",
-                            input.path, previous.path
+                            "{} and {} both produce asset {id}",
+                            shown(&input.path),
+                            shown(&previous.path)
                         )
                         .into());
                     }
                     check_count(inputs.len() + generated.len() + 1, limits, &input.path)?;
                     if generated.insert(id.clone(), (input, texture)).is_some() {
-                        return Err(format!("{:?}: duplicate generated texture {id}", input.path).into());
+                        return Err(
+                            format!("{}: duplicate generated texture {id}", shown(&input.path)).into(),
+                        );
                     }
                 }
                 progress.total(inputs.len() + generated.len());
@@ -454,7 +462,7 @@ fn compile(
                 } else if id.as_str().ends_with(".cszone") {
                     cs_formats::zone::validate(&data).at(&input.path)?;
                 } else {
-                    return Err(format!("{:?}: unsupported zone asset extension", input.path).into());
+                    return Err(format!("{}: unsupported zone asset extension", shown(&input.path)).into());
                 }
                 data
             }
@@ -615,8 +623,8 @@ fn compile(
                     .is_ok_and(|text| input_ids.contains(&text) || assets.contains_key(&text))
                 {
                     return Err(format!(
-                        "{:?}: an OFL-1.1 font needs its licence text {text} in the same folder (STR-024)",
-                        input.path
+                        "{}: an OFL-1.1 font needs its licence text {text} in the same folder (STR-024)",
+                        shown(&input.path)
                     )
                     .into());
                 }
@@ -710,14 +718,17 @@ fn inputs(
             None
         };
         let asset_kind = rules.kind_for(world.as_ref().unwrap_or(&source)).ok_or_else(|| {
-            format!("{path:?}: unknown asset kind, add a matching [kinds] rule in package.toml")
+            format!(
+                "{}: unknown asset kind, add a matching [kinds] rule in package.toml",
+                shown(&path)
+            )
         })?;
         let kind = kinds::get(asset_kind).ok_or_else(|| no_validator(&path, asset_kind))?;
         if asset_kind == AssetKind::Mesh && !source.as_str().ends_with(".glb") {
             return Err(no_validator(&path, asset_kind).into());
         }
         if matches!(kind.validator, Validator::Profile) && !source.as_str().starts_with(PROFILE_PREFIX) {
-            return Err(format!("{path:?}: a profile asset must be under profile/").into());
+            return Err(format!("{}: a profile asset must be under profile/", shown(&path)).into());
         }
         let compiled = world
             .or(effect::compiled_id(&source).at(&path)?)
@@ -769,7 +780,12 @@ fn inputs(
             audio_source = Some(format);
         }
         if let Some(previous) = inputs.get(&id) {
-            return Err(format!("{path:?} and {:?} both produce asset {id}", previous.path).into());
+            return Err(format!(
+                "{} and {} both produce asset {id}",
+                shown(&path),
+                shown(&previous.path)
+            )
+            .into());
         }
         let mut max = source_size(&source, limits);
         if matches!(kind.validator, Validator::Audio) {
@@ -834,15 +850,17 @@ fn load_external_profile(
         .any(|dependency| dependency.name == package.name && dependency.requirement.matches(&package.version))
     {
         return Err(format!(
-            "{path:?}: --profile package {}@{} must match a dependency in package.toml",
-            package.name, package.version
+            "{}: --profile package {}@{} must match a dependency in package.toml",
+            shown(&path),
+            package.name,
+            package.version
         )
         .into());
     }
 
     let dir = folder.join("profile");
     if !fs::symlink_metadata(&dir).at(&dir)?.is_dir() {
-        return Err(format!("{dir:?}: expected a profile directory").into());
+        return Err(format!("{}: expected a profile directory", shown(&dir)).into());
     }
     let mut files = BTreeMap::new();
     walk(&dir, PROFILE_PREFIX, &mut |path, id| -> Result<()> {
@@ -871,7 +889,7 @@ fn check_count(count: usize, limits: &Limits, path: &Path) -> Result<()> {
 }
 
 fn no_validator(path: &Path, kind: AssetKind) -> String {
-    format!("{path:?}: no validator for kind {kind} in this build")
+    format!("{}: no validator for kind {kind} in this build", shown(path))
 }
 
 fn check_local_refs(

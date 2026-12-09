@@ -532,7 +532,7 @@ fn realm_tls_pins_reject_wrong_decoded_lengths() {
         assert_eq!(
             error.to_string(),
             format!(
-                "realm file example.csrealm: invalid tls_pins[0]: expected 32 decoded bytes, got {length}"
+                "realm file \"example.csrealm\": invalid tls_pins[0]: expected 32 decoded bytes, got {length}"
             )
         );
     }
@@ -550,7 +550,7 @@ fn realm_tls_pins_enforce_list_limit() {
     assert!(matches!(error, RealmError::TooManyTlsPins { count: 17, .. }));
     assert_eq!(
         error.to_string(),
-        "realm file example.csrealm: tls_pins has 17 entries, exceeding 16"
+        "realm file \"example.csrealm\": tls_pins has 17 entries, exceeding 16"
     );
 }
 

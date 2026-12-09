@@ -140,7 +140,7 @@ pub(crate) fn bind(config: &ServerConfig) -> Result<BoundOps, OpsError> {
     #[cfg(windows)]
     {
         let pipe = pipe::bind(path)?;
-        info!(path = %path.display(), pipe = pipe.name(), "status pipe listening (SRV-031)");
+        info!(path = %path.display(), pipe = %pipe.name(), "status pipe listening (SRV-031)");
         Ok(BoundOps { socket: Some(pipe) })
     }
     #[cfg(not(any(unix, windows)))]

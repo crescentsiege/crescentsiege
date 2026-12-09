@@ -7,6 +7,7 @@ pub mod capture;
 pub mod clock;
 pub mod frame;
 pub mod front_scene;
+pub mod hot_reload;
 pub mod loading;
 pub mod pacing;
 pub mod scene;

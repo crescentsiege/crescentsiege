@@ -28,6 +28,8 @@ use self::rates::Rates;
 use self::returning::{RETURNING_CAPACITY, RETURNING_WINDOW, ReturningSources};
 use crate::config::LoginConfig;
 
+#[cfg(feature = "test-hooks")]
+pub(crate) use self::hash_pool::FilledSlots;
 pub use self::sessions::{ExistingSession, SessionLease, SessionRegistry};
 pub(crate) use self::tickets::IssueError;
 pub use self::tickets::{TicketError, TicketStore};
@@ -123,6 +125,22 @@ impl LoginService {
     #[cfg(feature = "test-hooks")]
     pub(crate) fn hash_jobs_for_test(&self) -> usize {
         self.pool.jobs_for_test()
+    }
+
+    /// Fills the hashing slots new sources may take (ACC-003 tests); see [`HashPool`].
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn fill_new_source_hash_slots_for_test(&self) -> FilledSlots {
+        self.pool.fill_new_source_slots_for_test()
+    }
+
+    /// Forgets the ACC-004 failure counts and lockouts, the registration charges and the
+    /// returning sources, as a restart does, and writes the failed-login audit (ACC-008) now
+    /// rather than at the next minute.
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn forget_limits_for_test(&self) {
+        self.rates.forget_for_test();
+        self.returning.forget_for_test();
+        self.audit.flush();
     }
 
     pub(crate) fn set_maintenance(&self, active: bool) {

@@ -220,7 +220,7 @@ impl Session {
         session.front.queue_action(ScreenAction::SelectStart);
         session.until("the other player in the world", |front, scene| {
             front.screen() == Screen::World
-                && scene.placeholder.is_some()
+                && scene.zones.entered().is_some()
                 && front
                     .world_entities()
                     .is_some_and(|store| store.get(OTHER).is_some())
@@ -354,7 +354,7 @@ impl Session {
                     FrameStep::Screen => self.scene.tick(self.front).unwrap(),
                     FrameStep::Render => {
                         let scene = &mut *self.scene;
-                        if let (Some(world), Some(assets)) = (&mut scene.placeholder, &scene.assets) {
+                        if let (Some(world), Some(assets)) = (scene.zones.entered_mut(), &scene.assets) {
                             world
                                 .prepare(scene.size, assets, scene.video, &scene.omit, &[], (false, None))
                                 .unwrap();
@@ -379,7 +379,7 @@ impl Session {
     ) -> Rc<RefCell<Vec<(String, T)>>> {
         let marks = Rc::new(RefCell::new(Vec::new()));
         let recorded = Rc::clone(&marks);
-        self.scene.placeholder.as_mut().unwrap().step_probe =
+        self.scene.zones.entered_mut().unwrap().step_probe =
             Some(crate::front::screens::world::StepProbe(Box::new(
                 move |step: WorldStep, world: &mut PlaceholderWorld, front: &FrontRuntime| {
                     let value = read(world, front);
@@ -399,7 +399,7 @@ impl Session {
         let read = Rc::new(RefCell::new(read));
         let marks = Rc::new(RefCell::new(Vec::new()));
         let (probe_read, recorded) = (Rc::clone(&read), Rc::clone(&marks));
-        self.scene.placeholder.as_mut().unwrap().step_probe =
+        self.scene.zones.entered_mut().unwrap().step_probe =
             Some(crate::front::screens::world::StepProbe(Box::new(
                 move |step: WorldStep, world: &mut PlaceholderWorld, front: &FrontRuntime| {
                     let value = (probe_read.borrow_mut())(step.label(), world, front);
@@ -408,11 +408,11 @@ impl Session {
             )));
         for _ in 0..frames {
             self.stepped_frame(|step, front, scene| {
-                let value = (read.borrow_mut())(label(step), scene.placeholder.as_mut().unwrap(), front);
+                let value = (read.borrow_mut())(label(step), scene.zones.entered_mut().unwrap(), front);
                 marks.borrow_mut().push((label(step).to_owned(), value));
             });
         }
-        self.scene.placeholder.as_mut().unwrap().step_probe = None;
+        self.scene.zones.entered_mut().unwrap().step_probe = None;
         marks.take()
     }
 
@@ -422,7 +422,7 @@ impl Session {
         for _ in 0..400 {
             self.frame();
             let scene = &mut self.scene;
-            let (Some(world), Some(assets)) = (&mut scene.placeholder, &mut scene.assets) else {
+            let (Some(world), Some(assets)) = (scene.zones.entered_mut(), &mut scene.assets) else {
                 continue;
             };
             let effects = world.world_effects();
@@ -487,7 +487,10 @@ fn eng_076_returning_to_character_select_releases_the_world() {
         session.front.world_entities().is_none(),
         "the entity store is cleared"
     );
-    assert!(session.scene.placeholder.is_none(), "the world scene is dropped");
+    assert!(
+        session.scene.zones.entered().is_none(),
+        "the world scene is dropped"
+    );
     assert!(session.scene.world.is_none());
     assert_eq!(
         session.cached(),
@@ -585,7 +588,7 @@ impl Session {
         });
         self.until("the loading screen", |front, _| front.screen() == Screen::Loading);
         self.until("zone 2 entered", |_, scene| {
-            scene.placeholder.as_ref().is_some_and(|world| world.zone() == 2)
+            scene.zones.entered().is_some_and(|world| world.zone() == 2)
         });
         use cs_engine::assets::manager::AssetState::{Loading, Queued};
         self.texture_entries(Queued) + self.texture_entries(Loading)
@@ -661,7 +664,7 @@ fn eng_076_a_lost_connection_releases_unreferenced_textures_at_once() {
     session.frame();
     assert!(session.front.world_entities().is_none());
     assert!(!session.probe_cached());
-    assert!(session.scene.placeholder.is_some());
+    assert!(session.scene.zones.entered().is_some());
     assert!(session.texture_entries(cs_engine::assets::manager::AssetState::Ready) > 0);
 }
 
@@ -837,7 +840,7 @@ fn t_eng_01_an_effect_a_message_starts_at_f4_first_updates_at_f6_5_of_the_same_f
         if step == FrameStep::Network {
             assert!(inject.borrow().is_empty(), "F4 dispatched the message");
         }
-        let clocks = scene.placeholder.as_mut().unwrap().gameplay_effect_clocks();
+        let clocks = scene.zones.entered_mut().unwrap().gameplay_effect_clocks();
         recorded.borrow_mut().push((label(step).to_owned(), clocks));
     });
     let marks = marks.borrow();
@@ -1058,7 +1061,7 @@ fn t_eng_01_an_effect_started_at_f6_6_first_updates_at_f6_5_of_the_next_frame() 
     let mut session = Session::in_world_with(with_effects);
     let position = Vec3::new(1.0, 0.0, 2.0);
     let (asset, loaded) = session.started_point_effect(EMITTER, position);
-    let world = session.scene.placeholder.as_mut().unwrap();
+    let world = session.scene.zones.entered_mut().unwrap();
     world.world_effects().stop_point_effect(loaded);
     let placed = Rc::new(Cell::new(None));
     let serial = Rc::clone(&placed);
@@ -1227,7 +1230,7 @@ fn t_eng_01_a_stall_counters_attached_effect_starts_and_advances_once_per_frame(
     let mut started = false;
     for _ in 0..400 {
         session.frame();
-        let world = session.scene.placeholder.as_mut().unwrap();
+        let world = session.scene.zones.entered_mut().unwrap();
         if world
             .stall_effect_clocks()
             .first()
@@ -1277,8 +1280,8 @@ fn t_eng_01_a_cloak_simulates_at_f6_3_once_per_frame() {
     let cloaks = |world: &PlaceholderWorld| world.entity_cloaks(MERCHANT);
     session.until("the merchant's cloak", |_, scene| {
         scene
-            .placeholder
-            .as_ref()
+            .zones
+            .entered()
             .is_some_and(|world| !cloaks(world).is_empty())
     });
     let marks = session.record_frames(3, move |_, world, _| cloaks(world));
@@ -1492,8 +1495,8 @@ fn t_hud_03_a_layer_effect_starts_once_while_it_plays() {
     let playing = |session: &mut Session| {
         session
             .scene
-            .placeholder
-            .as_mut()
+            .zones
+            .entered_mut()
             .unwrap()
             .world_effects()
             .point_effect_states()
@@ -1545,8 +1548,8 @@ impl Session {
         self.until("the loading screen", |front, _| front.screen() == Screen::Loading);
         self.until("the zone entered", |_, scene| {
             scene
-                .placeholder
-                .as_ref()
+                .zones
+                .entered()
                 .is_some_and(|world| world.zone() == u32::from(zone))
         });
         let reloading = [Queued, Loading]
@@ -1749,7 +1752,7 @@ fn t_zon_11_a_zone_whose_terrain_fails_to_load_returns_to_character_select_with_
     });
     session.frame();
     assert!(
-        session.scene.placeholder.is_none() && session.scene.old_zone.is_none(),
+        session.scene.zones.entered().is_none() && session.scene.zones.leaving().is_none(),
         "the old zone set is dropped"
     );
     assert_eq!(
@@ -1831,7 +1834,7 @@ fn t_zon_11_a_first_zone_whose_terrain_fails_to_load_returns_from_entering_to_ch
     );
 
     assert!(
-        session.scene.effect_preload.is_some(),
+        session.scene.world_set.effects().is_some(),
         "the world set's effect preload is held behind the box"
     );
     assert!(session.front.dispatch(ScreenAction::BoxAnswer {
@@ -1868,11 +1871,11 @@ fn t_zon_11_a_first_zone_whose_terrain_fails_to_load_returns_from_entering_to_ch
     assert_eq!(session.front.state().exit_code, None, "the client does not quit");
     assert_eq!(session.sent_count(returns), 1, "and is not sent again");
     assert!(
-        session.scene.placeholder.is_none() && session.scene.old_zone.is_none(),
+        session.scene.zones.entered().is_none() && session.scene.zones.leaving().is_none(),
         "no zone set is held"
     );
     assert!(
-        session.scene.effect_preload.is_none(),
+        session.scene.world_set.effects().is_none(),
         "the world set's effect preload is dropped"
     );
     assert_eq!(
@@ -1883,5 +1886,282 @@ fn t_zon_11_a_first_zone_whose_terrain_fails_to_load_returns_from_entering_to_ch
     assert!(
         session.front.world_entities().is_none(),
         "the entity store is cleared"
+    );
+}
+
+/// The character [`with_entity_placeholder`] draws for an entity whose model is not ready (ENT-023): one skinned part
+/// whose materials name the hero's three body textures.
+const PLACEHOLDER: &str = "looks/3.cschr";
+/// A texture of [`PLACEHOLDER`]'s part that no zone uses.
+const PLACEHOLDER_TEXTURE: &str = "textures/bc7_mips.ktx2";
+
+/// Draws [`PLACEHOLDER`] for entities whose model is not ready (`entities.placeholder = character`, ENT-023).
+fn with_entity_placeholder(root: &std::path::Path) {
+    let manifest = root.join("profile/profile.toml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    let edited = text.replacen("values = [\"looks\"]", "values = [\"looks\", \"entities\"]", 1);
+    assert_ne!(edited, text, "the package's profile lists its value groups");
+    std::fs::write(manifest, edited).unwrap();
+    let settings = root.join(cs_profile::engine::entities::FILE);
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::write(
+        settings,
+        format!("placeholder = \"character\"\nplaceholder_character = \"{PLACEHOLDER}\"\n"),
+    )
+    .unwrap();
+}
+
+impl Session {
+    /// Whether the asset manager has a texture entry for `asset` that something holds.
+    fn texture_held(&self, asset: &str) -> bool {
+        let (id, kind) = (texture_id(asset), cs_pack_core::AssetKind::Texture);
+        self.manager().contains(&id, kind) && !self.manager().is_unreferenced(&id, kind)
+    }
+
+    /// Returns to character selection through the exit menu and runs a frame there.
+    fn return_to_select(&mut self) {
+        assert!(self.front.dispatch(ScreenAction::ExitMenuOpen));
+        assert!(self.front.dispatch(ScreenAction::ExitMenuReturnToCharacterSelect));
+        self.until("select", |front, _| front.screen() == Screen::CharacterSelect);
+        self.frame();
+    }
+
+    /// What the session set holds of the front's content (ENG-063): its strings catalogue, tables and layouts.
+    fn session_content(&self) -> (Arc<cs_formats::strings::Catalog>, Vec<String>, Vec<String>) {
+        let content = &self.front.content;
+        (
+            Arc::clone(&content.strings),
+            content.tables.keys().cloned().collect(),
+            content.layouts.keys().cloned().collect(),
+        )
+    }
+}
+
+// ENG-063, ENG-067, ENT-023, FXR-100, ENG-076: from entering the world until leaving it, the world set holds the
+// preloaded effects and the entity placeholder, read once at the first zone entry and built `blocking`. Its textures
+// stay held through a zone change, when the old zone's entities are gone and the new zone's are not built yet: at the
+// frame the next zone is entered no texture is loaded again. Returning to character select drops the set, and
+// ENG-076's release frees what only it held. The session set is the same throughout.
+#[test]
+fn eng_063_the_world_set_holds_the_preloaded_effects_and_the_entity_placeholder_until_the_world_is_left() {
+    let mut session = Session::in_world_managed(with_entity_placeholder);
+    let session_content = session.session_content();
+    for _ in 0..5 {
+        session.frame();
+    }
+    let set = &session.scene.world_set;
+    assert!(
+        set.effects().is_some(),
+        "the world set holds the preloaded effects"
+    );
+    assert_eq!(
+        set.held_placeholder()
+            .map(|placeholder| placeholder.asset().as_str()),
+        Some(PLACEHOLDER),
+        "the world set holds the entity placeholder"
+    );
+    assert!(session.texture_held(PLACEHOLDER_TEXTURE));
+    assert_eq!(
+        session
+            .manager()
+            .entry_class(&texture_id(PLACEHOLDER_TEXTURE), cs_pack_core::AssetKind::Texture),
+        Some(cs_engine::tasks::TaskClass::Blocking),
+        "requested `blocking` at zone entry"
+    );
+
+    let reloading = session.change_zone();
+    assert_eq!(reloading, 0, "no texture is loaded again");
+    assert!(
+        session.texture_held(PLACEHOLDER_TEXTURE),
+        "the placeholder's textures are held through the zone change"
+    );
+    assert!(session.scene.world_set.held_placeholder().is_some());
+
+    session.until("the world", |front, _| front.screen() == Screen::World);
+    session.return_to_select();
+    assert!(
+        session.scene.world_set.is_empty(),
+        "the world set is dropped on leaving the world"
+    );
+    assert!(
+        !session
+            .manager()
+            .contains(&texture_id(PLACEHOLDER_TEXTURE), cs_pack_core::AssetKind::Texture),
+        "what only the world set held is released"
+    );
+    assert_eq!(session.cached(), (0, 0, 0));
+    let (strings, tables, layouts) = session.session_content();
+    assert!(
+        Arc::ptr_eq(&strings, &session_content.0)
+            && tables == session_content.1
+            && layouts == session_content.2,
+        "the session set is unaffected"
+    );
+}
+
+/// The environment of zone row [`OWN_ZONE`]: zone row 1's, with [`PROBE`] as its moon.
+const OWN_ENVIRONMENT: &str = "environment/probe.csenv";
+/// A zone row that shares zone row 1's zone and terrain and has an environment of its own, which uses one texture,
+/// [`PROBE`], that zone row 1 does not.
+const OWN_ZONE: u16 = 3;
+/// Textures both zone row 1's environment and [`OWN_ENVIRONMENT`] use.
+const SHARED_TEXTURES: [&str; 4] = [
+    "textures/seq_frame_0.ktx2",
+    "textures/seq_frame_1.ktx2",
+    "textures/rgba8_mips.ktx2",
+    "textures/rgba8_nomips.ktx2",
+];
+
+fn with_own_zone(root: &std::path::Path) {
+    with_probe(root);
+    let environment = std::fs::read_to_string(root.join("environment/synthetic.csenv")).unwrap();
+    let moon = "moon = \"textures/rgba8_nomips.ktx2\"";
+    assert!(environment.contains(moon));
+    std::fs::write(
+        root.join(OWN_ENVIRONMENT),
+        environment.replacen(moon, &format!("moon = \"{PROBE}\""), 1),
+    )
+    .unwrap();
+    let table = root.join("tables/zones.toml");
+    let mut rows = std::fs::read_to_string(&table).unwrap();
+    rows.push_str(&format!(
+        "\n[[row]]\nid = {OWN_ZONE}\nname = \"zone.synthetic_second.name\"\nlabel = \"zone.synthetic_second.label\"\n\
+         zone = \"zones/synthetic.cszone\"\nenvironment = \"{OWN_ENVIRONMENT}\"\n\
+         server = \"zones/synthetic-second.cszsrv\"\n"
+    ));
+    std::fs::write(table, rows).unwrap();
+}
+
+// ENG-063, ENG-075 step 3, ZON-011: the zone set is the world scene of its zone. On a change to a zone with an
+// environment of its own, the textures both zones use are referenced by the new set before the old one lets go: none
+// is loaded again; only the new zone's own texture is requested. On the change back, the old zone's set holds its own
+// texture, within its keep time, until the next zone is entered, and only then is it released.
+#[test]
+fn eng_063_075_the_zone_set_keeps_what_both_zones_use_and_releases_the_old_zones_own_assets_once_the_next_is_entered()
+ {
+    use cs_engine::assets::manager::AssetState::{Loading, Queued};
+
+    let mut session = Session::in_world_managed(with_own_zone);
+    for _ in 0..5 {
+        session.frame();
+    }
+    let loading = |session: &Session| session.texture_entries(Queued) + session.texture_entries(Loading);
+    for texture in SHARED_TEXTURES {
+        assert!(session.texture_held(texture), "{texture} is zone row 1's");
+    }
+    assert!(!session.probe_cached(), "zone row 1 does not use the probe");
+
+    let reloading = session.change_zone_to(OWN_ZONE);
+    assert_eq!(reloading, 1, "only the new zone's own texture is requested");
+    for texture in SHARED_TEXTURES {
+        assert!(
+            session.texture_held(texture),
+            "{texture} is held through the change"
+        );
+    }
+    assert!(session.texture_held(PROBE), "the new zone's own texture");
+    assert_eq!(loading(&session), 0);
+
+    let position = session.front.world_player().unwrap().position;
+    session.inject.borrow_mut().push_back(ServerMessage::ZoneChange {
+        zone: 1,
+        position,
+        heading: 0.0,
+    });
+    let mut aside = 0;
+    for _ in 0..400 {
+        session.frame();
+        if session
+            .scene
+            .zones
+            .entered()
+            .is_some_and(|world| world.zone() == 1)
+        {
+            break;
+        }
+        if session.scene.zones.leaving().is_some() {
+            aside += 1;
+            assert!(
+                session.texture_held(PROBE),
+                "the old zone's set holds its own texture until the next zone is entered"
+            );
+        }
+    }
+    assert!(aside > 0, "the old zone set was kept aside during the change");
+    assert!(
+        session.scene.zones.leaving().is_none(),
+        "the old zone set is dropped"
+    );
+    assert!(
+        !session.probe_cached(),
+        "the old zone's own texture is released once the next zone is entered"
+    );
+    assert_eq!(loading(&session), 0, "no texture both zones use is loaded again");
+    for texture in SHARED_TEXTURES {
+        assert!(
+            session.texture_held(texture),
+            "{texture} is held through the change"
+        );
+    }
+}
+
+// ENG-063, GST-160, GST-162 (Q-1692): the character-selection scene is the front-end set's. It is released when the
+// front end is left for the loading screen `EnterWorld` starts, and on the return to character select it is
+// requested again only once the screen's loading state ends: no selection scene is loaded or drawn while the screen
+// is black. The session set is the same throughout.
+#[test]
+fn eng_063_gst_160_the_select_scene_is_released_in_the_world_and_loaded_again_behind_its_loading_state() {
+    let tasks = crate::tasks::ClientTasks::start(
+        &cs_engine::tasks::PoolConfig::new(2, 65_536, 512).unwrap(),
+        cs_engine::assets::manager::AssetConfig::default().with_keep(Duration::from_secs(3_600)),
+    )
+    .unwrap();
+    let mut session = Session::start_at_select(|_| {}, |_| {}, Some(tasks), false);
+    let session_content = session.session_content();
+    session.until("the selection scene", |_, scene| scene.select.is_some());
+
+    session.front.queue_action(ScreenAction::SelectStart);
+    session.until("the loading screen", |front, _| front.screen() == Screen::Loading);
+    session.frame();
+    assert!(
+        session.scene.select.is_none(),
+        "entering the world releases the selection scene"
+    );
+    session.until("the world", |front, scene| {
+        front.screen() == Screen::World && scene.zones.entered().is_some()
+    });
+    assert!(session.scene.select.is_none());
+
+    // The return is answered only once `hold_returns` is cleared, so the screen's loading state lasts until then.
+    session.hold_returns.set(true);
+    assert!(session.front.dispatch(ScreenAction::ExitMenuOpen));
+    assert!(
+        session
+            .front
+            .dispatch(ScreenAction::ExitMenuReturnToCharacterSelect)
+    );
+    session.until("select", |front, _| front.screen() == Screen::CharacterSelect);
+    for frame in 0..5 {
+        session.frame();
+        assert_eq!(
+            session.front.loading_context(),
+            LoadingContext::SelectBlack,
+            "frame {frame}"
+        );
+        assert!(
+            session.scene.select.is_none(),
+            "frame {frame}: no selection scene is loaded while the screen waits"
+        );
+    }
+    session.hold_returns.set(false);
+    session.until("the selection scene again", |front, scene| {
+        front.loading_context() == LoadingContext::Play && scene.select.is_some()
+    });
+    let (strings, tables, layouts) = session.session_content();
+    assert!(
+        Arc::ptr_eq(&strings, &session_content.0)
+            && tables == session_content.1
+            && layouts == session_content.2,
+        "the session set is unaffected"
     );
 }

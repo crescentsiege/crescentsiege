@@ -262,10 +262,48 @@ pub(crate) fn check_kind(resolver: &Resolver, id: &AssetId, kind: AssetKind) -> 
     Ok(())
 }
 
+/// The release the scene caches read through, which a hot reload replaces (ENG-085).
+#[derive(Debug, Clone)]
+struct LiveRelease(Arc<std::sync::RwLock<Arc<Resolver>>>);
+
+impl LiveRelease {
+    fn new(resolver: Arc<Resolver>) -> Self {
+        Self(Arc::new(std::sync::RwLock::new(resolver)))
+    }
+
+    fn current(&self) -> Arc<Resolver> {
+        Arc::clone(&self.0.read().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
+    fn replace(&self, resolver: Arc<Resolver>) {
+        *self.0.write().unwrap_or_else(std::sync::PoisonError::into_inner) = resolver;
+    }
+}
+
+impl super::manager::AssetSource for LiveRelease {
+    fn resolve(
+        &self,
+        id: &AssetId,
+    ) -> std::result::Result<super::manager::Resolved, super::manager::Failure> {
+        super::manager::ReleaseSource(self.current()).resolve(id)
+    }
+
+    fn read_asset(
+        &self,
+        id: &AssetId,
+        max_bytes: u64,
+    ) -> std::result::Result<Vec<u8>, super::manager::Failure> {
+        super::manager::ReleaseSource(self.current()).read_asset(id, max_bytes)
+    }
+}
+
 /// A mounted release and its scene mesh and texture caches.
 #[derive(Debug)]
 pub struct Assets {
     pub resolver: Arc<Resolver>,
+    /// The release the texture and mesh caches read through: [`Self::resolver`], replaced with it by
+    /// [`Self::replace_resolver`].
+    live: LiveRelease,
     pub gpu: GpuDevice,
     pub meshes: MeshCache,
     pub textures: TextureCache,
@@ -325,8 +363,8 @@ impl Assets {
         profile: RuntimeProfile,
         settings: &RenderSettings,
     ) -> Result<Self> {
-        let texture_source: Arc<dyn super::manager::AssetSource> =
-            Arc::new(super::manager::ReleaseSource(Arc::clone(&resolver)));
+        let live = LiveRelease::new(Arc::clone(&resolver));
+        let texture_source: Arc<dyn super::manager::AssetSource> = Arc::new(live.clone());
         let mesh_source = Arc::clone(&texture_source);
         let texture_reads = super::textures::ReadFailures::default();
         let mesh_reads = super::textures::ReadFailures::default();
@@ -355,6 +393,7 @@ impl Assets {
             .collect();
         Ok(Self {
             resolver,
+            live,
             gpu,
             meshes,
             textures,
@@ -378,6 +417,14 @@ impl Assets {
             upload_budget: settings.upload_budget,
             frame_upload: None,
         })
+    }
+
+    /// ENG-085: a compiled folder view with a changed file's asset replaced, added or removed: every load from now on
+    /// resolves and reads through it, the texture and mesh caches' included; what is loaded stays until its holder
+    /// reloads it.
+    pub fn replace_resolver(&mut self, resolver: Arc<Resolver>) {
+        self.live.replace(Arc::clone(&resolver));
+        self.resolver = resolver;
     }
 
     /// Attaches the host's asset manager (ENG-050): the hosted world's short sounds load through it, and every

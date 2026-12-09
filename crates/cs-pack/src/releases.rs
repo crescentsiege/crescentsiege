@@ -11,7 +11,8 @@ use cs_formats::{strings, table::Table};
 use cs_pack_core::{
     AssetEntry, AssetId, AssetKind, BlobHash, BlobStore, Channel, ClientVersions, Limits,
     MAX_REALM_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, PackageManifest, Realm, ReleaseHistory, ReleaseIdentity,
-    ReleaseManifest, Resolver, Role, SecretKey, SignatureFile, VerifiedRelease, sign_release, verify_release,
+    ReleaseManifest, Resolver, Role, SecretKey, SignatureFile, VerifiedRelease, shown, sign_release,
+    verify_release,
 };
 use cs_profile::{
     PROFILE_PREFIX, Profile, ProfileSource, SourceError,
@@ -254,8 +255,11 @@ fn authenticated(
     let temp = tempfile::tempdir().context("could not create temporary release history")?;
     let history_file = temp.path().join("history.json");
     let history = ReleaseHistory::open(&history_file).at(&history_file)?;
-    verify_release(&frame, &signatures, &realm, &history, store, &kinds::supported())
-        .context(format_args!("{path:?} with signatures {signature:?}"))
+    verify_release(&frame, &signatures, &realm, &history, store, &kinds::supported()).context(format_args!(
+        "{} with signatures {}",
+        shown(&path),
+        shown(&signature)
+    ))
 }
 
 pub(crate) fn local_resolver(root: &Path, store: &BlobStore, channel: &Channel) -> Result<Resolver> {
@@ -270,7 +274,8 @@ fn local_release(root: &Path, store: &BlobStore, channel: &Channel) -> Result<(R
     let identity = manifest.identity();
     if &identity.channel != channel {
         return Err(format!(
-            "{path:?}: manifest declares channel {}, expected {channel}",
+            "{}: manifest declares channel {}, expected {channel}",
+            shown(&path),
             identity.channel
         )
         .into());

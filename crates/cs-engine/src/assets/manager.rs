@@ -679,6 +679,15 @@ impl Request {
     }
 }
 
+/// What [`AssetManager::reload`] did for a changed file (ENG-085).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reload {
+    /// Entries the manager reads and prepares again, to replace at an F3.
+    pub queued: usize,
+    /// The kinds of the external entries of the ID, which their holders reload (cs-render's texture and mesh caches).
+    pub external: Vec<AssetKind>,
+}
+
 /// An entry's state change, listed at the F3 that applied it (ENG-051).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
@@ -700,7 +709,9 @@ struct Cell {
     id: AssetId,
     kind: AssetKind,
     state: AtomicU8,
-    value: OnceLock<Value>,
+    /// The prepared asset once ready. A hot reload replaces it at F3 (ENG-085), so holders see the new data through
+    /// the handles they have.
+    value: Mutex<Option<Value>>,
     failure: OnceLock<Failure>,
     waiters: Mutex<Vec<Waiter>>,
     /// Whether an F3 has told the entry's waiters that it finished (ENG-051); written and read under `waiters`' lock.
@@ -721,6 +732,14 @@ impl Cell {
         self.waiters.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn value(&self) -> Option<Value> {
+        self.value.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    fn set_value(&self, value: Value) {
+        *self.value.lock().unwrap_or_else(PoisonError::into_inner) = Some(value);
+    }
+
     /// Calls the waiters of a finished entry, at F3; later waiters run at once. Called without the manager's lock,
     /// so a waiter may request.
     fn notify(&self) {
@@ -735,8 +754,8 @@ impl Cell {
     }
 
     fn call(&self, waiter: Waiter) {
-        match (self.value.get(), self.failure.get()) {
-            (Some(value), _) => waiter(Ok(value)),
+        match (self.value(), self.failure.get()) {
+            (Some(value), _) => waiter(Ok(&value)),
             (None, Some(failure)) => waiter(Err(failure)),
             (None, None) => {}
         }
@@ -796,9 +815,9 @@ impl<T: Any + Send + Sync> Handle<T> {
         self.holder.cell.state()
     }
 
-    /// The prepared asset, once ready.
+    /// The prepared asset, once ready: after a hot reload (ENG-085), the new data.
     pub fn get(&self) -> Option<Arc<T>> {
-        self.holder.cell.value.get().cloned()?.downcast::<T>().ok()
+        self.holder.cell.value()?.downcast::<T>().ok()
     }
 
     /// Why the load failed, once failed.
@@ -947,7 +966,16 @@ struct Slot {
     dependencies: Vec<Keeper>,
     /// Whether the entry's load is its holder's ([`AssetManager::request_external`]).
     external: bool,
+    /// The entry's reader, kept to prepare the asset again when its file changes (ENG-085); `None` for an external
+    /// entry, whose holder prepares it.
+    reprepare: Option<Reprepare>,
+    /// A hot reload asked for while the entry's load was reading: the load may have read the old file, so the entry
+    /// is reloaded once it is ready.
+    reload_after_load: bool,
 }
+
+/// An entry's reader as a hot reload runs it again (ENG-085).
+type Reprepare = Arc<dyn Fn(&AssetId, Vec<u8>) -> Next + Send + Sync>;
 
 impl Slot {
     fn referenced(&self) -> bool {
@@ -1010,6 +1038,16 @@ struct Inner {
     /// the entries that name each entry. Never a cycle: a request that would close one is refused.
     depends: HashMap<u64, BTreeSet<u64>>,
     dependents: HashMap<u64, BTreeSet<u64>>,
+    /// ENG-085: the hot reloads running, by task: the entry and the round of [`AssetManager::reload`] they belong to.
+    reloads: HashMap<TaskId, (u64, u64)>,
+    reload_round: u64,
+    /// The IDs whose refused reload has been logged in their round: one error line per changed file.
+    reload_logged: HashSet<(AssetId, u64)>,
+    /// Entries replaced by a reload since start.
+    reloaded: u64,
+    /// ENG-085: IDs whose files were deleted from a folder package. Their entries stay for their holders until
+    /// released; a new request fails with `missing`.
+    removed: HashSet<AssetId>,
 }
 
 impl Inner {
@@ -1102,7 +1140,7 @@ impl Inner {
             id: request.id.clone(),
             kind: request.kind,
             state: AtomicU8::new(AssetState::Failed as u8),
-            value: OnceLock::new(),
+            value: Mutex::new(None),
             failure: OnceLock::new(),
             waiters: Mutex::new(Vec::new()),
             told: AtomicBool::new(false),
@@ -1119,6 +1157,21 @@ impl Inner {
         }
         self.finished.push(Arc::clone(&cell));
         cell
+    }
+
+    /// ENG-085: a request for an ID whose file was deleted from its folder package fails with `missing`, as a failed
+    /// handle with no entry; the entries loaded before the deletion stay for their holders. `None` for any other ID.
+    fn refuse_removed(&mut self, request: &Request) -> Option<Arc<Cell>> {
+        if !self.removed.contains(&request.id) {
+            return None;
+        }
+        let failure = Failure::new(
+            Reason::Missing,
+            format!("{} was deleted from its folder package", request.id),
+        );
+        self.note_failure(&request.id, Reason::Missing);
+        self.log_failure(&request.id, request.kind, &failure);
+        Some(self.refused(request, failure))
     }
 
     /// The holder of a failed cell that has no entry ([`Self::refused`]).
@@ -1613,7 +1666,7 @@ impl Inner {
             id: request.id.clone(),
             kind: request.kind,
             state: AtomicU8::new(AssetState::Queued as u8),
-            value: OnceLock::new(),
+            value: Mutex::new(None),
             failure: OnceLock::new(),
             waiters: Mutex::new(Vec::new()),
             told: AtomicBool::new(false),
@@ -1637,6 +1690,8 @@ impl Inner {
                 external: keeper.is_some(),
                 keeper,
                 dependencies: Vec::new(),
+                reprepare: None,
+                reload_after_load: false,
             },
         );
         self.keys.insert(entry, key);
@@ -1743,7 +1798,7 @@ impl Inner {
                         charge.referenced = charge.referenced.saturating_add(bytes);
                     }
                 }
-                let _ = cell.value.set(Arc::new(()));
+                cell.set_value(Arc::new(()));
                 self.set_state(&cell, AssetState::Ready);
                 self.finished.push(cell);
             }
@@ -1754,6 +1809,10 @@ impl Inner {
 
     /// Applies one finished load, queueing its entry so that this F3 tells its waiters.
     fn finish(&mut self, completion: Completion) {
+        if let Some((entry, round)) = self.reloads.remove(&completion.id()) {
+            self.finish_reload(entry, round, completion);
+            return;
+        }
         let Some(entry) = self.loads.remove(&completion.id()) else {
             return;
         };
@@ -1779,11 +1838,110 @@ impl Inner {
                         budget.referenced = budget.referenced.saturating_add(charge);
                     }
                 }
-                let _ = cell.value.set(value);
+                cell.set_value(value);
                 self.set_state(&cell, AssetState::Ready);
                 self.finished.push(cell);
+                if let Some(slot) = self.entries.get_mut(&key)
+                    && std::mem::take(&mut slot.reload_after_load)
+                {
+                    self.reload_entry(entry);
+                }
             }
             Outcome::Failed(failure) => self.fail(&cell, failure),
+        }
+    }
+
+    /// ENG-085: queues a `high` task that reads `entry`'s asset again and prepares it with the entry's own reader, to
+    /// replace its value at F3 ([`Self::finish_reload`]). An entry without a reader (an external entry, whose holder
+    /// reloads it) or that is not ready is left alone. Returns whether a task was queued.
+    fn reload_entry(&mut self, entry: u64) -> bool {
+        let Some(key) = self.keys.get(&entry).cloned() else {
+            return false;
+        };
+        let Some(slot) = self.entries.get(&key) else {
+            return false;
+        };
+        let Some(reprepare) = slot.reprepare.clone() else {
+            return false;
+        };
+        if slot.cell.state() != AssetState::Ready {
+            return false;
+        }
+        let Some(source) = self.source.clone() else {
+            return false;
+        };
+        let (id, kind, streamed, sort) = (key.0.clone(), key.1, key.2, slot.key);
+        let max_bytes = self.config.max_asset_bytes;
+        let read_id = id.clone();
+        let stage = Stage::read(0, move || match source.read_asset(&read_id, max_bytes) {
+            Ok(bytes) => {
+                let held = bytes.len() as u64;
+                Next::then(Stage::new(move || reprepare(&read_id, bytes))).holding(held)
+            }
+            Err(failure) => Next::done(Outcome::Failed(failure)),
+        });
+        let description = if streamed {
+            format!("reload {kind} stream {id}")
+        } else {
+            format!("reload {kind} {id}")
+        };
+        let task = Task::new(OWNER, TaskClass::High, description, stage).key(sort);
+        match self.tasks.submit(task) {
+            Ok(task) => {
+                self.reloads.insert(task, (entry, self.reload_round));
+                true
+            }
+            Err(error) => {
+                tracing::warn!(asset = %id, %kind, %error, "a hot reload could not be submitted; the old data stays");
+                false
+            }
+        }
+    }
+
+    /// ENG-085: applies a finished reload of `entry`. A valid one replaces the entry's value and charge in this F3 and
+    /// lists the entry as changed (ENG-051), its holders keeping their handles; an invalid one leaves the old data and
+    /// logs one error line naming the asset (its file in a folder package) and the validator's message. A reload of
+    /// an entry released meanwhile changes nothing.
+    fn finish_reload(&mut self, entry: u64, round: u64, completion: Completion) {
+        let outcome = completion
+            .into_result::<Outcome>()
+            .unwrap_or_else(|error| Outcome::Failed(error.into()));
+        let Some(key) = self.keys.get(&entry).cloned() else {
+            return;
+        };
+        let Some(slot) = self.entries.get_mut(&key) else {
+            return;
+        };
+        let cell = Arc::clone(&slot.cell);
+        match outcome {
+            Outcome::Ready { value, charge } => {
+                let (budget, referenced, before) = (slot.budget, slot.referenced(), slot.charge);
+                slot.charge = charge;
+                if let Some(total) = self.charge_mut(budget) {
+                    total.charge = total.charge.saturating_sub(before).saturating_add(charge);
+                    if referenced {
+                        total.referenced = total.referenced.saturating_sub(before).saturating_add(charge);
+                    }
+                }
+                cell.set_value(value);
+                self.pending.push(Change {
+                    id: cell.id.clone(),
+                    kind: cell.kind,
+                    state: AssetState::Ready,
+                });
+                self.reloaded = self.reloaded.saturating_add(1);
+            }
+            Outcome::Failed(failure) => {
+                if self.reload_logged.insert((cell.id.clone(), round)) {
+                    tracing::error!(
+                        asset = %cell.id,
+                        kind = %cell.kind,
+                        reason = %failure.reason,
+                        detail = %failure.detail,
+                        "hot reload refused the changed file; the old data stays"
+                    );
+                }
+            }
         }
     }
 }
@@ -1845,6 +2003,11 @@ impl AssetManager {
                 last_limit_line: None,
                 depends: HashMap::new(),
                 dependents: HashMap::new(),
+                reloads: HashMap::new(),
+                reload_round: 0,
+                reload_logged: HashSet::new(),
+                reloaded: 0,
+                removed: HashSet::new(),
             })),
         }
     }
@@ -1883,6 +2046,12 @@ impl AssetManager {
     /// have not finished failing with it too (ENG-053).
     pub fn request<T: Any + Send + Sync>(&self, mut request: Request, reader: &Reader<T>) -> Handle<T> {
         let mut inner = self.lock();
+        if let Some(cell) = inner.refuse_removed(&request) {
+            return Handle {
+                holder: inner.holder_of(cell),
+                _value: PhantomData,
+            };
+        }
         let parent = match inner.check_dependency(&mut request) {
             Ok(parent) => parent,
             Err(cell) => {
@@ -1916,6 +2085,13 @@ impl AssetManager {
         }
         let cell = Arc::clone(&holder.cell);
         let entry = cell.entry;
+        if let Some(slot) = inner
+            .entries
+            .get_mut(&(request.id.clone(), request.kind, request.streamed))
+        {
+            let reader = reader.clone();
+            slot.reprepare = Some(Arc::new(move |id, bytes| prepare(&reader, id, bytes)));
+        }
         let budget = request.budget();
         let held = inner.held_back(request.class, budget);
         let queued = Self::load(&inner, &request, entry, reader).and_then(|task| {
@@ -1956,6 +2132,15 @@ impl AssetManager {
     /// dependency is checked as [`Self::request`] checks it (ENG-053); a refused one drops `keeper` and is not new.
     pub fn request_external(&self, mut request: Request, keeper: Keeper) -> (Handle<()>, bool) {
         let mut inner = self.lock();
+        if let Some(cell) = inner.refuse_removed(&request) {
+            let handle = Handle {
+                holder: inner.holder_of(cell),
+                _value: PhantomData,
+            };
+            drop(inner);
+            drop(keeper);
+            return (handle, false);
+        }
         let parent = match inner.check_dependency(&mut request) {
             Ok(parent) => parent,
             Err(cell) => {
@@ -2094,6 +2279,80 @@ impl AssetManager {
         self.lock()
             .external
             .push_back(((id.clone(), kind, false), result));
+    }
+
+    /// ENG-085: the file of `id` changed and is valid. Each ready entry of `id` that the manager prepared (a sound, a
+    /// streamed music or ambience entry) is read and prepared again by a `high` task with its own reader, and its
+    /// value replaced at the F3 that applies the task, in that one frame: holders keep their handles and get the new
+    /// data from them; an invalid file leaves the old data and logs one error line naming the file and the
+    /// validator's message. An entry whose load is reading is reloaded once it is ready; one still queued reads the
+    /// new file anyway. An unreferenced failed entry is released, so the next request tries the new file (ENG-057).
+    /// External entries are their holders' to reload: their kinds are returned. A deleted ID that came back is
+    /// requestable again.
+    pub fn reload(&self, id: &AssetId) -> Reload {
+        let mut inner = self.lock();
+        inner.note_drops();
+        inner.removed.remove(id);
+        inner.reload_round += 1;
+        let entries: Vec<(u64, AssetState, bool, bool, AssetKind)> = inner
+            .entries
+            .iter()
+            .filter(|((entry_id, _, _), _)| entry_id == id)
+            .map(|((_, kind, _), slot)| {
+                (
+                    slot.cell.entry,
+                    slot.cell.state(),
+                    slot.external,
+                    slot.referenced(),
+                    *kind,
+                )
+            })
+            .collect();
+        let mut reload = Reload::default();
+        for (entry, state, external, referenced, kind) in entries {
+            if external {
+                if !reload.external.contains(&kind) {
+                    reload.external.push(kind);
+                }
+                continue;
+            }
+            match state {
+                AssetState::Ready => {
+                    if inner.reload_entry(entry) {
+                        reload.queued += 1;
+                    }
+                }
+                AssetState::Loading => {
+                    if let Some(slot) = inner
+                        .keys
+                        .get(&entry)
+                        .cloned()
+                        .and_then(|key| inner.entries.get_mut(&key))
+                    {
+                        slot.reload_after_load = true;
+                        reload.queued += 1;
+                    }
+                }
+                AssetState::Queued => {}
+                AssetState::Failed => {
+                    if !referenced {
+                        inner.release(entry);
+                    }
+                }
+            }
+        }
+        reload
+    }
+
+    /// ENG-085: the file of `id` was deleted from its folder package. Its entries stay for their holders until
+    /// released (ENG-062); every later request fails with `missing`, until the file comes back ([`Self::reload`]).
+    pub fn remove(&self, id: &AssetId) {
+        self.lock().removed.insert(id.clone());
+    }
+
+    /// Entries whose value a hot reload replaced since start (ENG-085).
+    pub fn reloaded(&self) -> u64 {
+        self.lock().reloaded
     }
 
     /// Resolves `request` and builds its load: a read stage, then a prepare stage (ENG-043, ENG-052).

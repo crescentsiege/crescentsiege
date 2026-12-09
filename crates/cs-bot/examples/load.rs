@@ -1,13 +1,16 @@
 //! Load check (SRV-010, TST-004): scripted bots log in to one zone of a running `cs-server`, walk
 //! to random points of a bounded area and strike the nearest monster, reviving when they die. With
 //! `--server-pid` and `--server-log` it also samples the server's memory and CPU and summarises the
-//! per-tick event (`cs_server::zone::tick` at `debug`) over the measured span. See
-//! docs/hosting.md, "Load check".
+//! per-tick event (`cs_server::zone::tick` at `debug`) over the measured span. With `--cycle` the
+//! bots soak the server instead: they keep logging out or dropping their connection and logging in
+//! again, and can chat, trade and walk through gates to other zones. See docs/hosting.md, "Load
+//! check" and "Soak".
 //!
 //! `cargo run --release -p cs-bot --example load -- --help`
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::future::pending;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::process::ExitCode;
@@ -15,15 +18,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use cs_bot::load::{self, Area, Command, LoadArgs, PasswordSource, ProcessSample, Rng, Summary, Usage};
+use cs_bot::load::{
+    self, Area, Command, LoadArgs, PasswordSource, ProcessSample, Rng, SessionEnd, Summary, Usage,
+};
 use cs_bot::proto::{
-    CreateAccountReason, CreateCharacter, CreateCharacterReason, CreationStat, DisconnectReason, EnterWorld,
-    EntityId, EntityKind, EntitySpawn, LoginFailReason, MoveInput, MoveMode, Platform, Role, ServerMessage,
-    SkillCast, entity_state_bits,
+    ChatChannel, ChatSend, ClientMessage, CreateAccountReason, CreateCharacter, CreateCharacterReason,
+    CreationStat, DisconnectReason, EnterWorld, EntityId, EntityKind, EntitySpawn, LoginFailReason, Logout,
+    MoveInput, MoveMode, Platform, Role, ServerMessage, SkillCast, TradePhase, entity_state_bits,
 };
 use cs_bot::{Bot, BotError, BotTls, ZoneEntry};
 use tokio::sync::watch;
-use tokio::time::{Instant, MissedTickBehavior, interval, sleep, timeout};
+use tokio::time::{Instant, MissedTickBehavior, interval, sleep, sleep_until, timeout, timeout_at};
 
 /// The client's report interval while moving (INP-095).
 const REPORT: Duration = Duration::from_millis(100);
@@ -32,6 +37,10 @@ const STEP: Duration = Duration::from_secs(30);
 const RESPAWN_RETRY: Duration = Duration::from_secs(3);
 /// A bot gives up a target it has not killed in this time.
 const HUNT_LIMIT: Duration = Duration::from_secs(30);
+/// A bot that has not reached a gate in this time walks on.
+const TRAVEL_LIMIT: Duration = Duration::from_secs(60);
+/// The farthest player a bot asks to trade.
+const TRADE_REACH: f32 = 6.0;
 
 fn main() -> ExitCode {
     match load::parse_args(std::env::args().skip(1)) {
@@ -80,6 +89,8 @@ struct Counters {
     in_world: AtomicUsize,
     failed: AtomicUsize,
     disconnected: AtomicUsize,
+    /// Soak: logins that failed after a bot's first session.
+    relogin_failures: AtomicUsize,
     moves: AtomicU64,
     corrections: AtomicU64,
     attacks: AtomicU64,
@@ -89,14 +100,25 @@ struct Counters {
     respawns: AtomicU64,
     casts: AtomicU64,
     cast_failures: AtomicU64,
+    /// Soak: sessions entered, and how they ended.
+    sessions: AtomicU64,
+    logouts: AtomicU64,
+    drops: AtomicU64,
+    travels: AtomicU64,
+    chats: AtomicU64,
+    trade_asks: AtomicU64,
     errors: Mutex<BTreeMap<String, u64>>,
+    /// How trades ended, by `TradeState` reason.
+    trades: Mutex<BTreeMap<String, u64>>,
 }
 
 impl Counters {
     fn error(&self, kind: impl Into<String>) {
-        *self
-            .errors
-            .lock()
+        Self::count(&self.errors, kind);
+    }
+
+    fn count(map: &Mutex<BTreeMap<String, u64>>, kind: impl Into<String>) {
+        *map.lock()
             .unwrap_or_else(PoisonError::into_inner)
             .entry(kind.into())
             .or_default() += 1;
@@ -220,7 +242,12 @@ async fn run(args: LoadArgs) -> Result<bool, String> {
     let (stop, stopped) = watch::channel(false);
     let mut tasks = Vec::with_capacity(bots);
     for index in 0..bots {
-        tasks.push(tokio::spawn(bot(index, shared.clone(), stopped.clone())));
+        let task = if args.cycle.is_some() {
+            tokio::spawn(cycle_bot(index, shared.clone(), stopped.clone()))
+        } else {
+            tokio::spawn(bot(index, shared.clone(), stopped.clone()))
+        };
+        tasks.push(task);
         sleep(args.ramp).await;
     }
     let counters = &shared.counters;
@@ -248,7 +275,8 @@ async fn run(args: LoadArgs) -> Result<bool, String> {
     sampling.store(false, Ordering::Relaxed);
     let _ = stop.send(true);
     for task in tasks {
-        if timeout(STEP, task).await.is_err() {
+        // A soak bot logs out before it stops, which takes up to a step.
+        if timeout(STEP * 2, task).await.is_err() {
             counters.error("bot did not stop");
         }
     }
@@ -256,6 +284,9 @@ async fn run(args: LoadArgs) -> Result<bool, String> {
         sampler.abort();
     }
     println!("load: loadavg after {}", uptime_load());
+    if args.census {
+        census(&shared).await;
+    }
 
     let samples = std::mem::take(&mut *samples.lock().unwrap_or_else(PoisonError::into_inner));
     let in_phase = |wanted: usize| -> Vec<ProcessSample> {
@@ -275,7 +306,9 @@ async fn run(args: LoadArgs) -> Result<bool, String> {
     );
     let whole = load::usage(&load_samples, ticks_per_second);
 
-    let failures = counters.failed.load(Ordering::Relaxed) + counters.disconnected.load(Ordering::Relaxed);
+    let failures = counters.failed.load(Ordering::Relaxed)
+        + counters.disconnected.load(Ordering::Relaxed)
+        + counters.relogin_failures.load(Ordering::Relaxed);
     report(&shared, measured, entered, idle, steady, whole);
     if let Some(text) = log_span(log, idle_from, idle_to).filter(|_| !args.idle.is_zero()) {
         print_ticks("idle ticks", &text);
@@ -327,6 +360,23 @@ fn report(
         count(&counters.casts),
         count(&counters.cast_failures),
     );
+    if args.cycle.is_some() {
+        println!(
+            "soak: sessions {} logouts {} drops {} failed logins after the first {} gate trips {} chat lines {} trade requests {}",
+            count(&counters.sessions),
+            count(&counters.logouts),
+            count(&counters.drops),
+            counters.relogin_failures.load(Ordering::Relaxed),
+            count(&counters.travels),
+            count(&counters.chats),
+            count(&counters.trade_asks),
+        );
+        let trades = counters.trades.lock().unwrap_or_else(PoisonError::into_inner);
+        println!("trades: {}", trades.values().sum::<u64>());
+        for (kind, count) in trades.iter() {
+            println!("  {count:>6}  {kind}");
+        }
+    }
     let errors = counters.errors.lock().unwrap_or_else(PoisonError::into_inner);
     println!("errors: {}", errors.values().sum::<u64>());
     for (kind, count) in errors.iter() {
@@ -416,6 +466,14 @@ enum Outcome {
     Disconnected,
 }
 
+/// Why `play` returned without an error.
+enum Ended {
+    /// The run is over.
+    Stopped,
+    /// The session's planned time is up.
+    Planned,
+}
+
 async fn bot(index: usize, shared: Arc<Shared>, mut stop: watch::Receiver<bool>) -> Outcome {
     let counters = &shared.counters;
     let entered = tokio::select! {
@@ -431,8 +489,8 @@ async fn bot(index: usize, shared: Arc<Shared>, mut stop: watch::Receiver<bool>)
         }
     };
     counters.in_world.fetch_add(1, Ordering::Relaxed);
-    let outcome = match play(index, &shared, &mut bot, (&enter, &entry), &mut stop).await {
-        Ok(()) => Outcome::Finished,
+    let outcome = match play(index, &shared, &mut bot, (&enter, &entry), &mut stop, None).await {
+        Ok(_) => Outcome::Finished,
         Err(error) => {
             counters.error(error);
             counters.disconnected.fetch_add(1, Ordering::Relaxed);
@@ -441,6 +499,139 @@ async fn bot(index: usize, shared: Arc<Shared>, mut stop: watch::Receiver<bool>)
     };
     bot.close(DisconnectReason::Other);
     outcome
+}
+
+/// A soak bot (`--cycle`): sessions of jittered length, each ended by a logout or a dropped
+/// connection, with a jittered pause before the next login. A failed login or an unexpected
+/// disconnect is counted and the bot carries on with its next session. When the run ends, a bot in
+/// the world logs out.
+async fn cycle_bot(index: usize, shared: Arc<Shared>, mut stop: watch::Receiver<bool>) -> Outcome {
+    let Some(cycle) = shared.args.cycle else {
+        return bot(index, shared, stop).await;
+    };
+    let counters = &shared.counters;
+    // Apart from the in-world generator, so the plans don't follow the walk.
+    let mut rng = Rng::new(0x50a4_0000 + index as u64);
+    let mut first = true;
+    let mut outcome = Outcome::Finished;
+    loop {
+        let plan = cycle.plan(&mut rng);
+        let entered = tokio::select! {
+            entered = enter(index, &shared) => entered,
+            () = stopped(&mut stop) => return outcome,
+        };
+        match entered {
+            Err(error) => {
+                counters.error(error);
+                let counter = if first {
+                    &counters.failed
+                } else {
+                    &counters.relogin_failures
+                };
+                counter.fetch_add(1, Ordering::Relaxed);
+                outcome = Outcome::Failed;
+            }
+            Ok((mut bot, enter, entry)) => {
+                if first {
+                    counters.in_world.fetch_add(1, Ordering::Relaxed);
+                }
+                Counters::add(&counters.sessions);
+                let deadline = Instant::now() + plan.length;
+                let played = play(
+                    index,
+                    &shared,
+                    &mut bot,
+                    (&enter, &entry),
+                    &mut stop,
+                    Some(deadline),
+                )
+                .await;
+                match played {
+                    Ok(Ended::Stopped) => {
+                        leave(&mut bot, counters).await;
+                        return outcome;
+                    }
+                    Ok(Ended::Planned) => match plan.end {
+                        SessionEnd::Logout => leave(&mut bot, counters).await,
+                        SessionEnd::Drop => {
+                            // No Logout: the connection just goes.
+                            drop(bot);
+                            Counters::add(&counters.drops);
+                        }
+                    },
+                    Err(error) => {
+                        counters.error(error);
+                        counters.disconnected.fetch_add(1, Ordering::Relaxed);
+                        outcome = Outcome::Disconnected;
+                    }
+                }
+            }
+        }
+        first = false;
+        tokio::select! {
+            () = sleep(plan.pause) => {}
+            () = stopped(&mut stop) => return outcome,
+        }
+    }
+}
+
+/// Sends `Logout` and waits for the server to close the connection.
+async fn logout(bot: &mut Bot) -> Result<(), String> {
+    bot.send(ClientMessage::Logout(Logout {}))
+        .map_err(|error| failure("logout", error))?;
+    let deadline = Instant::now() + STEP;
+    loop {
+        match timeout_at(deadline, bot.recv()).await {
+            Err(_) => return Err("logout: timed out".to_owned()),
+            Ok(Err(BotError::Disconnected(_) | BotError::Closed)) => return Ok(()),
+            Ok(Err(error)) => return Err(failure("logout", error)),
+            // A countdown, or the world's traffic until the server lets go.
+            Ok(Ok(_)) => {}
+        }
+    }
+}
+
+async fn leave(bot: &mut Bot, counters: &Counters) {
+    match logout(bot).await {
+        Ok(()) => Counters::add(&counters.logouts),
+        Err(error) => {
+            counters.error(error);
+            counters.disconnected.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    bot.close(DisconnectReason::Other);
+}
+
+/// After the run: one more bot logs in and counts what its zone's snapshot holds, then logs out.
+async fn census(shared: &Shared) {
+    // Leave the server a moment to finish the last logouts and saves.
+    sleep(Duration::from_secs(5)).await;
+    match enter(shared.args.bots, shared).await {
+        Err(error) => println!("census: could not enter: {error}"),
+        Ok((mut bot, enter, entry)) => {
+            let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+            for spawn in entry.entities.iter().filter(|spawn| spawn.id != enter.entity) {
+                *kinds.entry(format!("{:?}", spawn.kind)).or_default() += 1;
+            }
+            let kinds: Vec<String> = kinds
+                .iter()
+                .map(|(kind, count)| format!("{kind} {count}"))
+                .collect();
+            println!(
+                "census: zone {} around the start point holds {}",
+                enter.zone,
+                if kinds.is_empty() {
+                    "nothing".to_owned()
+                } else {
+                    kinds.join(", ")
+                }
+            );
+            if let Err(error) = logout(&mut bot).await {
+                println!("census: {error}");
+            }
+            bot.close(DisconnectReason::Other);
+        }
+    }
 }
 
 fn failure(stage: &str, error: BotError) -> String {
@@ -534,7 +725,11 @@ async fn enter(index: usize, shared: &Shared) -> Result<(Bot, EnterWorld, ZoneEn
     };
     let enter = step("select character", bot.select_character(id)).await?;
     let entry = step("zone ready", bot.zone_ready(enter.zone)).await?;
-    if let Some(zone) = args.zone.filter(|&zone| zone != enter.zone) {
+    // Bots that walk through gates may log in again in another zone.
+    if let Some(zone) = args
+        .zone
+        .filter(|&zone| zone != enter.zone && args.gates.is_empty())
+    {
         return Err(format!("entered zone {}, not zone {zone}", enter.zone));
     }
     Ok((bot, enter, entry))
@@ -542,28 +737,43 @@ async fn enter(index: usize, shared: &Shared) -> Result<(Bot, EnterWorld, ZoneEn
 
 enum Mode {
     Wander([f32; 3]),
-    Hunt { target: EntityId, until: Instant },
+    Hunt {
+        target: EntityId,
+        until: Instant,
+    },
+    /// Walking into the zone's gate.
+    Travel {
+        goal: [f32; 3],
+        until: Instant,
+    },
 }
 
 /// One bot's state in the world.
 struct Player {
+    index: usize,
     me: EntityId,
+    zone: u16,
     position: [f32; 3],
     area: Area,
     rng: Rng,
     seq: u16,
     tick: (u32, u16, Instant),
     monsters: HashMap<EntityId, [f32; 3]>,
+    players: HashMap<EntityId, [f32; 3]>,
     mode: Mode,
     dead: bool,
     moving: bool,
     attacking: Option<EntityId>,
     next_respawn: Instant,
     next_skill: Instant,
+    next_chat: Option<Instant>,
+    next_trade: Option<Instant>,
+    next_travel: Option<Instant>,
+    lines: u32,
 }
 
 impl Player {
-    /// Takes the live monsters of a zone's initial snapshot.
+    /// Takes the live monsters and the players of a zone's initial snapshot.
     fn seen(&mut self, entry: &ZoneEntry) {
         for spawn in &entry.entities {
             self.spawned(spawn);
@@ -571,13 +781,36 @@ impl Player {
     }
 
     fn spawned(&mut self, spawn: &EntitySpawn) {
+        if spawn.id == self.me {
+            return;
+        }
         if spawn.kind == EntityKind::Monster && spawn.state & entity_state_bits::DEAD == 0 {
             self.monsters.insert(spawn.id, spawn.position);
+        } else if spawn.kind == EntityKind::Player {
+            self.players.insert(spawn.id, spawn.position);
         }
     }
 
     fn wander(&mut self) -> Mode {
         Mode::Wander(self.area.random_point(&mut self.rng, self.position[1]))
+    }
+
+    /// The next time of a jittered recurring action, `None` when it is off.
+    fn after(&mut self, mean: Option<Duration>) -> Option<Instant> {
+        mean.map(|mean| Instant::now() + load::jitter(&mut self.rng, mean))
+    }
+
+    /// Starts over in `zone` at `position`: a new walk area and no remembered entities.
+    fn arrive(&mut self, args: &LoadArgs, zone: u16, position: [f32; 3]) {
+        self.zone = zone;
+        self.position = position;
+        self.area = args.area_in(zone, position);
+        self.monsters.clear();
+        self.players.clear();
+        self.attacking = None;
+        self.moving = false;
+        self.mode = self.wander();
+        self.next_travel = self.after(args.travel);
     }
 
     /// The server tick now, estimated from `EnterWorld` (INP-095).
@@ -636,6 +869,43 @@ impl Player {
         Ok(())
     }
 
+    /// Chat, trade requests and gate trips, when their time has come.
+    fn social(&mut self, shared: &Shared, bot: &Bot, now: Instant) -> Result<(), BotError> {
+        let args = &shared.args;
+        let counters = &shared.counters;
+        if self.next_chat.is_some_and(|at| now >= at) {
+            self.lines += 1;
+            bot.send_chat(ChatSend {
+                channel: ChatChannel::Say,
+                to: None,
+                text: format!("soak bot {} line {}", self.index + 1, self.lines),
+            })?;
+            Counters::add(&counters.chats);
+            self.next_chat = self.after(args.chat);
+        }
+        if self.next_trade.is_some_and(|at| now >= at) {
+            let near = self.players.iter().map(|(&id, &at)| (id, at));
+            if let Some((partner, _)) =
+                load::nearest(self.position, near).filter(|&(_, distance)| distance <= TRADE_REACH)
+            {
+                bot.ask_trade(partner)?;
+                Counters::add(&counters.trade_asks);
+            }
+            self.next_trade = self.after(args.trade);
+        }
+        if self.next_travel.is_some_and(|at| now >= at)
+            && let Some(gate) = args.gates.get(&self.zone)
+        {
+            self.stop_attack(bot)?;
+            self.mode = Mode::Travel {
+                goal: gate.centre(self.position[1]),
+                until: now + TRAVEL_LIMIT,
+            };
+            self.next_travel = None;
+        }
+        Ok(())
+    }
+
     /// One report interval of behaviour.
     fn act(&mut self, shared: &Shared, bot: &Bot) -> Result<(), BotError> {
         let args = &shared.args;
@@ -648,7 +918,19 @@ impl Player {
             }
             return Ok(());
         }
+        self.social(shared, bot, now)?;
         match self.mode {
+            Mode::Travel { goal, until } => {
+                if now >= until {
+                    counters.error(format!("zone {} gate: no zone change", self.zone));
+                    self.mode = self.wander();
+                    self.next_travel = self.after(args.travel);
+                } else if load::distance(self.position, goal) > 0.01 {
+                    self.walk_to(bot, counters, goal, args.speed)?;
+                } else {
+                    self.stop(bot, counters)?;
+                }
+            }
             Mode::Wander(goal) => {
                 if self.walk_to(bot, counters, goal, args.speed)? {
                     let near = self
@@ -702,17 +984,26 @@ impl Player {
         Ok(())
     }
 
-    /// Applies one server message. Returns a zone to load when the server moved the bot to another.
-    fn apply(&mut self, counters: &Counters, message: ServerMessage) -> Option<u16> {
+    /// Applies one server message, answering trades. Returns the zone and position the server
+    /// moved the bot to, if it did.
+    fn apply(
+        &mut self,
+        bot: &Bot,
+        counters: &Counters,
+        message: ServerMessage,
+    ) -> Result<Option<(u16, [f32; 3])>, BotError> {
         match message {
             ServerMessage::EntitySpawn(spawn) => self.spawned(&spawn),
             ServerMessage::EntityMove(moved) => {
                 if let Some(at) = self.monsters.get_mut(&moved.id) {
                     *at = moved.position;
+                } else if let Some(at) = self.players.get_mut(&moved.id) {
+                    *at = moved.position;
                 }
             }
             ServerMessage::EntityDespawn(gone) => {
                 self.monsters.remove(&gone.id);
+                self.players.remove(&gone.id);
             }
             ServerMessage::Death(death) if death.id == self.me => {
                 Counters::add(&counters.deaths);
@@ -744,9 +1035,9 @@ impl Player {
             ServerMessage::ZoneChange(change) => {
                 self.position = change.position;
                 self.monsters.clear();
+                self.players.clear();
                 self.attacking = None;
-                self.mode = self.wander();
-                return Some(change.zone);
+                return Ok(Some((change.zone, change.position)));
             }
             ServerMessage::AttackResult(result) if result.attacker == self.me => {
                 Counters::add(&counters.strikes);
@@ -754,9 +1045,27 @@ impl Player {
             ServerMessage::SkillFailed(failed) if failed.caster.is_none() => {
                 Counters::add(&counters.cast_failures);
             }
+            // Soak bots take every trade they are offered and agree to it as soon as it opens.
+            ServerMessage::TradeAsked(_) => bot.answer_trade(true)?,
+            ServerMessage::TradeState(state) => {
+                if state.state == TradePhase::Open && !state.decided_self {
+                    bot.decide_trade()?;
+                }
+                if let Some(reason) = state.reason.filter(|_| state.state == TradePhase::None) {
+                    Counters::count(&counters.trades, format!("{reason:?}"));
+                }
+            }
             _ => {}
         }
-        None
+        Ok(None)
+    }
+}
+
+/// Resolves at `deadline`, or never without one.
+async fn until(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => sleep_until(deadline).await,
+        None => pending().await,
     }
 }
 
@@ -766,35 +1075,46 @@ async fn play(
     bot: &mut Bot,
     (enter, entry): (&EnterWorld, &ZoneEntry),
     stop: &mut watch::Receiver<bool>,
-) -> Result<(), String> {
+    deadline: Option<Instant>,
+) -> Result<Ended, String> {
     let args = &shared.args;
     let counters = &shared.counters;
     let mut player = Player {
+        index,
         me: enter.entity,
+        zone: enter.zone,
         position: enter.position,
-        area: args
-            .area
-            .unwrap_or_else(|| Area::around(enter.position, args.radius)),
-        rng: Rng::new(index as u64 + 1),
+        area: args.area_in(enter.zone, enter.position),
+        // Each session walks its own way.
+        rng: Rng::new((index as u64 + 1) ^ counters.sessions.load(Ordering::Relaxed) << 20),
         seq: 0,
         tick: (enter.tick, enter.tick_rate.max(1), Instant::now()),
         monsters: HashMap::new(),
+        players: HashMap::new(),
         mode: Mode::Wander(enter.position),
         dead: enter.self_state.hp == 0,
         moving: false,
         attacking: None,
         next_respawn: Instant::now(),
         next_skill: Instant::now(),
+        next_chat: None,
+        next_trade: None,
+        next_travel: None,
+        lines: 0,
     };
     player.seen(entry);
     player.mode = player.wander();
+    player.next_chat = player.after(args.chat);
+    player.next_trade = player.after(args.trade);
+    player.next_travel = player.after(args.travel);
     // Start the bots' reports out of step with each other, as real clients are.
     sleep(REPORT.mul_f64(f64::from(player.rng.unit()))).await;
     let mut timer = interval(REPORT);
     timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         tokio::select! {
-            () = stopped(stop) => return Ok(()),
+            () = stopped(stop) => return Ok(Ended::Stopped),
+            () = until(deadline) => return Ok(Ended::Planned),
             _ = timer.tick() => {
                 if let Err(error) = player.act(shared, bot) {
                     if matches!(error, BotError::QueueFull) {
@@ -806,9 +1126,22 @@ async fn play(
             }
             message = bot.recv() => {
                 let message = message.map_err(|error| failure("in world", error))?;
-                if let Some(zone) = player.apply(counters, message) {
-                    counters.error(format!("moved to zone {zone}"));
+                let moved = match player.apply(bot, counters, message) {
+                    Ok(moved) => moved,
+                    Err(BotError::QueueFull) => {
+                        counters.error("outbound queue full");
+                        None
+                    }
+                    Err(error) => return Err(failure("in world", error)),
+                };
+                if let Some((zone, position)) = moved {
+                    if args.gates.is_empty() {
+                        counters.error(format!("moved to zone {zone}"));
+                    } else {
+                        Counters::add(&counters.travels);
+                    }
                     let entry = step("zone change", bot.zone_ready(zone)).await?;
+                    player.arrive(args, zone, position);
                     player.seen(&entry);
                 }
             }

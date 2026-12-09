@@ -18,6 +18,7 @@ use cs_server::config::{self, ContentConfig, ServerConfig, default_status_socket
 use cs_server::ops::client;
 use cs_server::ops::protocol::{Password, Request};
 use cs_server::ops::shutdown;
+use cs_server::report::chain;
 use cs_server::server::{Server, ServerError, StopFile};
 use cs_storage::{DEFAULT_BUSY_TIMEOUT, SqliteStorage, WorldId, ZoneId};
 
@@ -277,9 +278,33 @@ fn main() -> ExitCode {
     }
     match execute(cli) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(message) => {
-            eprintln!("{PROGRAM_NAME}: {message}");
-            ExitCode::FAILURE
+        Err(failure) => {
+            eprintln!("{PROGRAM_NAME}: {}", failure.message);
+            ExitCode::from(failure.code)
+        }
+    }
+}
+
+/// A command that failed: the message `main` prints and the exit status. Every failure exits
+/// 1, except an offline admin command given a database that needs `migrate` first, which exits
+/// 2 (ARCH-093, Q-1690).
+#[derive(Debug)]
+struct Failure {
+    message: String,
+    code: u8,
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self { message, code: 1 }
+    }
+}
+
+impl From<admin::AdminError> for Failure {
+    fn from(error: admin::AdminError) -> Self {
+        Self {
+            message: chain(&error),
+            code: error.exit_code(),
         }
     }
 }
@@ -299,14 +324,14 @@ fn run(cli: &Cli, ready_file: Option<&Path>, stop_file: Option<&Path>) -> ExitCo
     let overrides: Vec<&std::ffi::OsStr> = cli.overrides.iter().map(OsString::as_os_str).collect();
     let mut cfg = match ServerConfig::load(Some(config_path), &overrides) {
         Ok(cfg) => cfg,
-        Err(err) => return fail(&err.to_string()),
+        Err(err) => return fail(&chain(&err)),
     };
     if let Some(db) = cli.db.clone() {
         cfg.set_storage_path(db);
     }
     let log = match cs_server::logging::init(&cfg.log.to_platform(), cfg.log.audit_queue_lines) {
         Ok(guard) => guard,
-        Err(err) => return fail(&err.to_string()),
+        Err(err) => return fail(&chain(&err)),
     };
     let code = serve(cfg, ready_file, stop_file);
     // SRV-010, ARCH-120: every line goes through the log queues, so before the process exits
@@ -314,7 +339,7 @@ fn run(cli: &Cli, ready_file: Option<&Path>, stop_file: Option<&Path>) -> ExitCo
     // `SHUTDOWN_FLUSH_TIMEOUT`. The runtime is gone by now, so no task adds lines. A panic on
     // this thread unwinds through `log`, whose drop does the same.
     if let Err(err) = log.flush() {
-        eprintln!("{PROGRAM_NAME}: the log may miss its last lines: {err}");
+        eprintln!("{PROGRAM_NAME}: the log may miss its last lines: {}", chain(&err));
     }
     code
 }
@@ -328,11 +353,11 @@ fn serve(cfg: ServerConfig, ready_file: Option<&Path>, stop_file: Option<&Path>)
     // Before anything is opened: a stale stop file must not stop the new server at once.
     let stop_file = match stop_file.map(StopFile::prepare).transpose() {
         Ok(stop_file) => stop_file,
-        Err(err) => return fail(&err.to_string()),
+        Err(err) => return fail(&chain(&err)),
     };
     let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(runtime) => runtime,
-        Err(err) => return fail(&format!("failed to build tokio runtime: {err}")),
+        Err(err) => return fail(&format!("failed to build tokio runtime: {}", chain(&err))),
     };
     let result = runtime.block_on(async {
         let server = Server::start(cfg).await?;
@@ -342,7 +367,7 @@ fn serve(cfg: ServerConfig, ready_file: Option<&Path>, stop_file: Option<&Path>)
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             let code = err.exit_code();
-            eprintln!("{PROGRAM_NAME}: {err}");
+            eprintln!("{PROGRAM_NAME}: {}", chain(&err));
             if matches!(err, ServerError::Forced) {
                 // Do not wait for tasks or blocking threads still saving.
                 runtime.shutdown_background();
@@ -352,27 +377,28 @@ fn serve(cfg: ServerConfig, ready_file: Option<&Path>, stop_file: Option<&Path>)
     }
 }
 
-fn execute(cli: Cli) -> Result<(), String> {
+fn execute(cli: Cli) -> Result<(), Failure> {
     match cli.command {
         Command::Config { action } => {
             let mut stdout = io::stdout().lock();
-            match action {
-                ConfigAction::Schema => config::handle_config_command("schema", None, &[], &mut stdout)
-                    .map_err(|err| err.to_string()),
+            Ok(match action {
+                ConfigAction::Schema => {
+                    config::handle_config_command("schema", None, &[], &mut stdout).map_err(|err| chain(&err))
+                }
                 ConfigAction::Dump => {
                     config::handle_config_command("dump", cli.config.as_deref(), &cli.overrides, &mut stdout)
-                        .map_err(|err| err.to_string())
+                        .map_err(|err| chain(&err))
                 }
-            }
+            }?)
         }
         // Handled by `run` in `main`, for its exit status.
-        Command::Run { .. } => Err("internal error: run is handled separately".to_owned()),
+        Command::Run { .. } => Err("internal error: run is handled separately".to_owned().into()),
         Command::Migrate => {
             let cfg = load_optional_config(cli.config.as_deref(), &cli.overrides)?;
             let _log_guard = init_admin_logging(cfg.as_ref())?;
             let db_path = resolve_db_path(cli.db.as_deref(), cfg.as_ref())?;
             let mut stdout = io::stdout().lock();
-            admin::migrate(&db_path, cfg.as_ref(), &mut stdout).map_err(|err| err.to_string())?;
+            admin::migrate(&db_path, cfg.as_ref(), &mut stdout).map_err(|err| chain(&err))?;
             Ok(())
         }
         Command::Backup { file } => {
@@ -381,9 +407,10 @@ fn execute(cli: Cli) -> Result<(), String> {
             let timeout = cfg.map_or(DEFAULT_BUSY_TIMEOUT, |cfg| cfg.storage.busy_timeout);
             SqliteStorage::backup(&db_path, &file, timeout).map_err(|err| {
                 format!(
-                    "could not back up {} to {}: {err}",
+                    "could not back up {} to {}: {}",
                     db_path.display(),
-                    file.display()
+                    file.display(),
+                    chain(&err)
                 )
             })?;
             println!("backed up {} to {}", db_path.display(), file.display());
@@ -396,7 +423,7 @@ fn execute(cli: Cli) -> Result<(), String> {
                 .as_deref()
                 .map(|path| ServerConfig::load_for_content_check(path, &overrides))
                 .transpose()
-                .map_err(|err| err.to_string())?;
+                .map_err(|err| chain(&err))?;
             let _log_guard = init_admin_logging(cfg.as_ref())?;
             let content_cfg = resolve_content_config(args, cfg.as_ref())?;
             let mut stdout = io::stdout().lock();
@@ -405,26 +432,28 @@ fn execute(cli: Cli) -> Result<(), String> {
             } else {
                 admin::run_check_content(&content_cfg, &mut stdout)
             }
-            .map_err(|err| err.to_string())?;
+            .map_err(|err| chain(&err))?;
             Ok(())
         }
-        Command::Reload => run_live(&cli, "reload", &Request::Reload {}),
-        Command::ReloadNotices => run_live(&cli, "reload-notices", &Request::ReloadNotices {}),
-        Command::Notice { ref text } => run_live(&cli, "notice", &Request::Notice { text: text.clone() }),
-        Command::Shutdown { countdown } => run_live(
+        Command::Reload => Ok(run_live(&cli, "reload", &Request::Reload {})?),
+        Command::ReloadNotices => Ok(run_live(&cli, "reload-notices", &Request::ReloadNotices {})?),
+        Command::Notice { ref text } => {
+            Ok(run_live(&cli, "notice", &Request::Notice { text: text.clone() })?)
+        }
+        Command::Shutdown { countdown } => Ok(run_live(
             &cli,
             "shutdown",
             &Request::Shutdown {
                 countdown_secs: countdown.map(|countdown| countdown.as_secs()),
             },
-        ),
+        )?),
         Command::War { world, ref action } => {
             let request = match *action {
                 WarAction::Open { war, minutes } => Request::WarOpen { war, minutes, world },
                 WarAction::Close { war } => Request::WarClose { war, world },
                 WarAction::List => Request::WarList { world },
             };
-            run_live(&cli, "war", &request)
+            Ok(run_live(&cli, "war", &request)?)
         }
         Command::Status { json } => {
             let cfg = load_optional_config(cli.config.as_deref(), &cli.overrides)?;
@@ -432,17 +461,17 @@ fn execute(cli: Cli) -> Result<(), String> {
                 .ok_or_else(|| missing_live_target("status"))?;
             let response = target.send(&Request::Status {})?;
             let mut stdout = io::stdout().lock();
-            if json {
+            Ok(if json {
                 let report = response
                     .status
                     .ok_or_else(|| "the server answered without a status report".to_owned())?;
-                let text = serde_json::to_string_pretty(&report).map_err(|err| err.to_string())?;
-                writeln!(stdout, "{text}").map_err(|err| err.to_string())
+                let text = serde_json::to_string_pretty(&report).map_err(|err| chain(&err))?;
+                writeln!(stdout, "{text}").map_err(|err| chain(&err))
             } else {
                 stdout
                     .write_all(response.output.as_bytes())
-                    .map_err(|err| err.to_string())
-            }
+                    .map_err(|err| chain(&err))
+            }?)
         }
         Command::Account { action } => {
             let cfg = load_optional_config(cli.config.as_deref(), &cli.overrides)?;
@@ -462,11 +491,11 @@ fn execute(cli: Cli) -> Result<(), String> {
                             ..
                         } = action
                         {
-                            return create_generated_live(&target, cfg.as_ref(), name);
+                            return Ok(create_generated_live(&target, cfg.as_ref(), name)?);
                         }
                         let mut stdin = io::stdin().lock();
                         let request = account_request(action, &mut stdin)?;
-                        return target.run(&request);
+                        return Ok(target.run(&request)?);
                     }
                 };
             let mut stdout = io::stdout().lock();
@@ -477,8 +506,7 @@ fn execute(cli: Cli) -> Result<(), String> {
                     generate_password: true,
                     ..
                 } => {
-                    admin::account::create_generated(&ctx, &name, &mut stdout)
-                        .map_err(|err| err.to_string())?;
+                    admin::account::create_generated(&ctx, &name, &mut stdout).map_err(|err| chain(&err))?;
                 }
                 AccountAction::Create {
                     name,
@@ -486,10 +514,10 @@ fn execute(cli: Cli) -> Result<(), String> {
                     generate_password: false,
                 } => {
                     admin::account::create(&ctx, &name, password_file.as_deref(), &mut stdin, &mut stdout)
-                        .map_err(|err| err.to_string())?;
+                        .map_err(|err| chain(&err))?;
                 }
                 AccountAction::List => {
-                    admin::account::list(&ctx, &mut stdout).map_err(|err| err.to_string())?;
+                    admin::account::list(&ctx, &mut stdout).map_err(|err| chain(&err))?;
                 }
                 AccountAction::SetPassword { name, password_file } => {
                     admin::account::set_password(
@@ -499,18 +527,18 @@ fn execute(cli: Cli) -> Result<(), String> {
                         &mut stdin,
                         &mut stdout,
                     )
-                    .map_err(|err| err.to_string())?;
+                    .map_err(|err| chain(&err))?;
                 }
                 AccountAction::Ban { name, until, reason } => {
                     admin::account::ban(&ctx, &name, until.as_deref(), reason.as_deref(), &mut stdout)
-                        .map_err(|err| err.to_string())?;
+                        .map_err(|err| chain(&err))?;
                     // Offline: no session exists to disconnect (ACC-006 holds at the next login).
                 }
                 AccountAction::Unban { name } => {
-                    admin::account::unban(&ctx, &name, &mut stdout).map_err(|err| err.to_string())?;
+                    admin::account::unban(&ctx, &name, &mut stdout).map_err(|err| chain(&err))?;
                 }
                 AccountAction::SetGm { name, level } => {
-                    admin::account::set_gm(&ctx, &name, level, &mut stdout).map_err(|err| err.to_string())?;
+                    admin::account::set_gm(&ctx, &name, level, &mut stdout).map_err(|err| chain(&err))?;
                 }
             }
             Ok(())
@@ -525,7 +553,7 @@ fn execute(cli: Cli) -> Result<(), String> {
                 cli.socket.as_deref(),
                 AdminCommand::AccountWrite,
             )? {
-                Opened::Live(target) => target.run(&request),
+                Opened::Live(target) => Ok(target.run(&request)?),
                 Opened::Offline(ctx) => {
                     let Request::Mall {
                         account,
@@ -533,12 +561,12 @@ fn execute(cli: Cli) -> Result<(), String> {
                         reason,
                     } = request
                     else {
-                        return Err("invalid mall command".to_owned());
+                        return Err("invalid mall command".to_owned().into());
                     };
                     let output =
                         cs_server::mall::admin::stopped(&ctx, cfg.as_ref(), &account, adjustment, reason)
-                            .map_err(|error| error.to_string())?;
-                    write!(io::stdout().lock(), "{output}").map_err(|error| error.to_string())
+                            .map_err(|error| chain(&error))?;
+                    Ok(write!(io::stdout().lock(), "{output}").map_err(|error| chain(&error))?)
                 }
             }
         }
@@ -566,7 +594,7 @@ fn execute(cli: Cli) -> Result<(), String> {
             let ctx =
                 match open_admin_context(cfg.as_ref(), cli.db.as_deref(), cli.socket.as_deref(), command)? {
                     Opened::Offline(ctx) => ctx,
-                    Opened::Live(target) => return target.run(&character_request(action)?),
+                    Opened::Live(target) => return Ok(target.run(&character_request(action)?)?),
                 };
             let mut stdout = io::stdout().lock();
             match action {
@@ -582,7 +610,7 @@ fn execute(cli: Cli) -> Result<(), String> {
                         account_name: account.as_deref(),
                         include_deleted,
                     };
-                    admin::character::list(&ctx, &opts, &mut stdout).map_err(|err| err.to_string())?;
+                    admin::character::list(&ctx, &opts, &mut stdout).map_err(|err| chain(&err))?;
                 }
                 CharacterAction::Rename {
                     character,
@@ -591,7 +619,7 @@ fn execute(cli: Cli) -> Result<(), String> {
                     by_id,
                 } => {
                     admin::character::rename(&ctx, &character, &new_name, world, by_id, &mut stdout)
-                        .map_err(|err| err.to_string())?;
+                        .map_err(|err| chain(&err))?;
                 }
                 CharacterAction::Move {
                     character,
@@ -613,7 +641,7 @@ fn execute(cli: Cli) -> Result<(), String> {
                         by_id,
                         &mut stdout,
                     )
-                    .map_err(|err| err.to_string())?;
+                    .map_err(|err| chain(&err))?;
                 }
                 CharacterAction::Restore {
                     character,
@@ -622,7 +650,7 @@ fn execute(cli: Cli) -> Result<(), String> {
                     by_id,
                 } => {
                     admin::character::restore(&ctx, &character, slot, world, by_id, &mut stdout)
-                        .map_err(|err| err.to_string())?;
+                        .map_err(|err| chain(&err))?;
                 }
             }
             Ok(())
@@ -637,7 +665,7 @@ fn run_social_admin(
     socket: &Option<PathBuf>,
     world: Option<u16>,
     action: Option<admin::social::ClanCommand>,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let cfg = load_optional_config(config.as_deref(), overrides)?;
     let _log_guard = init_admin_logging(cfg.as_ref())?;
     let world = world.unwrap_or_else(|| cfg.as_ref().map_or(1, ServerConfig::default_world_id));
@@ -646,7 +674,7 @@ fn run_social_admin(
         world,
     });
     let command = request.describe();
-    let result = (|| {
+    let result: Result<(), Failure> = (|| {
         let ctx = match open_admin_context(
             cfg.as_ref(),
             db.as_deref(),
@@ -654,7 +682,7 @@ fn run_social_admin(
             AdminCommand::AccountWrite,
         )? {
             Opened::Offline(ctx) => ctx,
-            Opened::Live(target) => return target.run(&request),
+            Opened::Live(target) => return Ok(target.run(&request)?),
         };
         let output = match request {
             Request::Clan { action, .. } => {
@@ -663,10 +691,10 @@ fn run_social_admin(
             _ => admin::social::stopped_mail_purge(&ctx, cfg.as_ref(), world)
                 .map(|count| format!("processed {count} expired letters")),
         }
-        .map_err(|error| error.to_string())?;
-        writeln!(io::stdout().lock(), "{output}").map_err(|error| error.to_string())
+        .map_err(|error| chain(&error))?;
+        Ok(writeln!(io::stdout().lock(), "{output}").map_err(|error| chain(&error))?)
     })();
-    tracing::info!(event = cs_server::logging::ADMIN_COMMAND_EVENT, actor = "local operator", %command, ok = result.is_ok(), error = ?result.as_ref().err(), "social admin command");
+    tracing::info!(event = cs_server::logging::ADMIN_COMMAND_EVENT, actor = "local operator", %command, ok = result.is_ok(), error = ?result.as_ref().err().map(|failure| &failure.message), "social admin command");
     result
 }
 
@@ -680,7 +708,7 @@ fn load_optional_config(
     let override_refs: Vec<&std::ffi::OsStr> = overrides.iter().map(OsString::as_os_str).collect();
     ServerConfig::load(Some(path), &override_refs)
         .map(Some)
-        .map_err(|err| err.to_string())
+        .map_err(|err| chain(&err))
 }
 
 /// Starts an administrative command's log. Its lines go through the log queues too; the guard
@@ -697,7 +725,7 @@ fn init_admin_logging(cfg: Option<&ServerConfig>) -> Result<cs_server::logging::
         },
         |c| (c.log.to_platform_for_admin(), c.log.audit_queue_lines),
     );
-    cs_server::logging::init(&settings, audit_lines).map_err(|err| err.to_string())
+    cs_server::logging::init(&settings, audit_lines).map_err(|err| chain(&err))
 }
 
 fn resolve_db_path(db_flag: Option<&std::path::Path>, cfg: Option<&ServerConfig>) -> Result<PathBuf, String> {
@@ -721,7 +749,7 @@ fn open_admin_context(
     db_flag: Option<&Path>,
     socket_flag: Option<&Path>,
     command: AdminCommand,
-) -> Result<Opened, String> {
+) -> Result<Opened, Failure> {
     let path = resolve_db_path(db_flag, cfg)?;
     match AdminContext::open(&path, cfg, command) {
         Ok(ctx) => Ok(Opened::Offline(Box::new(ctx))),
@@ -732,8 +760,10 @@ fn open_admin_context(
                 format!(
                     "{err}, and its status socket is disabled; pass --socket <path> to send the command to the running server"
                 )
+                .into()
             }),
-        Err(err) => Err(err.to_string()),
+        // ARCH-093 (Q-1690): "run `cs-server migrate` first", exit 2.
+        Err(err) => Err(err.into()),
     }
 }
 
@@ -784,7 +814,7 @@ impl LiveTarget {
 
     fn send(&self, request: &Request) -> Result<cs_server::ops::protocol::Response, String> {
         let response = client::send(&self.path, request, self.timeout, self.command_timeout)
-            .map_err(|err| err.to_string())?;
+            .map_err(|err| chain(&err))?;
         if response.ok {
             Ok(response)
         } else {
@@ -800,7 +830,7 @@ impl LiveTarget {
         io::stdout()
             .lock()
             .write_all(response.output.as_bytes())
-            .map_err(|err| err.to_string())
+            .map_err(|err| chain(&err))
     }
 }
 
@@ -808,7 +838,7 @@ fn account_request(action: AccountAction, stdin: &mut impl io::BufRead) -> Resul
     let password = |file: Option<PathBuf>, stdin: &mut _| {
         admin::read_password(file.as_deref(), stdin)
             .map(Password::new)
-            .map_err(|err| err.to_string())
+            .map_err(|err| chain(&err))
     };
     Ok(match action {
         AccountAction::Create {
@@ -840,10 +870,9 @@ fn create_generated_live(
         .map(|cfg| cfg.login.account_rules.password.clone())
         .unwrap_or_default();
     let (request, password) =
-        admin::account::generated_create_request(name, &rule).map_err(|err| err.to_string())?;
+        admin::account::generated_create_request(name, &rule).map_err(|err| chain(&err))?;
     target.run(&request)?;
-    admin::account::print_generated_password(&password, &mut io::stdout().lock())
-        .map_err(|err| err.to_string())
+    admin::account::print_generated_password(&password, &mut io::stdout().lock()).map_err(|err| chain(&err))
 }
 
 fn character_request(action: CharacterAction) -> Result<Request, String> {

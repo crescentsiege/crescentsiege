@@ -5,7 +5,7 @@ use cs_formats::character::{
     descriptor::{self, Character, CharacterSet, JointProblem},
     part, plug,
 };
-use cs_pack_core::{AssetId, AssetKind};
+use cs_pack_core::{AssetId, AssetKind, shown};
 
 use super::Input;
 use crate::files::{Context, Result};
@@ -36,13 +36,20 @@ pub(super) fn check_local_refs(
         if let Some((timeline_path, data)) = assets.get(&character.timeline, AssetKind::Animation, path)? {
             let timeline = Timeline::from_slice(data).at(timeline_path)?;
             if let Some((skeleton_path, skeleton)) = &skeleton {
-                timeline
-                    .check_skeleton(skeleton)
-                    .context(format_args!("{path:?}: {timeline_path:?} with {skeleton_path:?}"))?;
+                timeline.check_skeleton(skeleton).context(format_args!(
+                    "{}: {} with {}",
+                    shown(path),
+                    shown(timeline_path),
+                    shown(skeleton_path)
+                ))?;
             }
             if let Some((clips_path, data)) = assets.get(&character.clips, AssetKind::Animation, path)? {
-                clips::validate_with_timeline(data, &timeline)
-                    .context(format_args!("{path:?}: {clips_path:?} with {timeline_path:?}"))?;
+                clips::validate_with_timeline(data, &timeline).context(format_args!(
+                    "{}: {} with {}",
+                    shown(path),
+                    shown(clips_path),
+                    shown(timeline_path)
+                ))?;
             }
         }
     }
@@ -71,7 +78,7 @@ fn check_joints(
         if issue.key.starts_with("plugs.") && matches!(issue.problem, JointProblem::OutOfRange { .. }) {
             continue;
         }
-        return Err(format!("{path:?} with {skeleton_path:?}: {issue}").into());
+        return Err(format!("{} with {}: {issue}", shown(path), shown(skeleton_path)).into());
     }
 
     // Keep only one decoded part at a time. CharacterSet uses this same skin check.
@@ -84,7 +91,13 @@ fn check_joints(
         if let Some((part_path, data)) = assets.get(id, AssetKind::Part, path)? {
             let part = part::read(data).at(part_path)?;
             if let Some(issue) = part.check_skeleton(skeleton).first() {
-                return Err(format!("{path:?}: {key} {part_path:?} with {skeleton_path:?}: {issue}").into());
+                return Err(format!(
+                    "{}: {key} {} with {}: {issue}",
+                    shown(path),
+                    shown(part_path),
+                    shown(skeleton_path)
+                )
+                .into());
             }
         }
     }
@@ -111,8 +124,10 @@ impl<'a> Assets<'a> {
         };
         if input.kind.asset_kind != kind {
             return Err(format!(
-                "{owner:?}: expected {kind} at {:?}, found {}",
-                input.path, input.kind.asset_kind
+                "{}: expected {kind} at {}, found {}",
+                shown(owner),
+                shown(&input.path),
+                input.kind.asset_kind
             )
             .into());
         }

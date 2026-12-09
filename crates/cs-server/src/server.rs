@@ -48,7 +48,9 @@ mod wire_script;
 #[cfg(feature = "test-hooks")]
 pub use wire_script::{
     WIRE_SCRIPT_ACCOUNT, WIRE_SCRIPT_EXTENSION, WIRE_SCRIPT_EXTENSION_ID, WIRE_SCRIPT_PASSWORD,
-    WIRE_SCRIPT_WORLD, WireTranscript,
+    WIRE_SCRIPT_WORLD, WIRE_VARIANT_ACCOUNT_FAIL_LIMIT, WIRE_VARIANT_IP_FAIL_LIMIT, WireFlags,
+    WireScriptOptions, WireTranscript, WireVariant, WireVariantInput, WireVariantServer, WireWorld,
+    WorldOccupants,
 };
 
 use cs_net::AdmissionCheck;
@@ -612,6 +614,31 @@ impl Server {
         self.network
             .as_ref()
             .map_or(0, |network| network.login().hash_jobs_for_test())
+    }
+
+    /// Takes every free place in world `world`, as admitted characters would, until the slots
+    /// drop: the world is full (SES-001, SES-005).
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn fill_world_for_test(&self, world: WorldId) -> Option<Vec<crate::zone::PopulationSlot>> {
+        self.network.as_ref()?.fill_world_for_test(world)
+    }
+
+    /// Takes the password hashing slots new sources may take until the guard drops, so only
+    /// returning sources are admitted (ACC-003, Q-1685).
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn fill_new_source_hash_slots_for_test(&self) -> Option<crate::login::FilledSlots> {
+        self.network
+            .as_ref()
+            .map(|network| network.login().fill_new_source_hash_slots_for_test())
+    }
+
+    /// Forgets the login failure counts, lockouts, registration charges and returning sources,
+    /// as a restart does (ACC-003 to ACC-005).
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn forget_login_limits_for_test(&self) {
+        if let Some(network) = &self.network {
+            network.login().forget_limits_for_test();
+        }
     }
 
     /// Update the combat flag of a resident for the M5 test hook and future combat simulation.

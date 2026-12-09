@@ -78,7 +78,12 @@ pub struct Resolver {
 #[derive(Debug)]
 enum AssetBytes {
     Store(BlobStore),
-    Memory(BTreeMap<AssetId, Vec<u8>>),
+    /// A compiled folder package: its assets' bytes, shared between the views [`Resolver::with_asset`] and
+    /// [`Resolver::without_asset`] make, and the package they belong to.
+    Memory {
+        bytes: BTreeMap<AssetId, Arc<Vec<u8>>>,
+        package: Arc<ReleasePackage>,
+    },
 }
 
 impl Resolver {
@@ -99,9 +104,9 @@ impl Resolver {
                         source,
                     })
             }
-            AssetBytes::Memory(bytes) => bytes
+            AssetBytes::Memory { bytes, .. } => bytes
                 .get(id)
-                .cloned()
+                .map(|bytes| bytes.as_ref().clone())
                 .ok_or_else(|| ReadAssetError::NotFound(id.clone())),
         }
     }
@@ -228,10 +233,87 @@ impl Resolver {
             }
         }
         let mut assets = BTreeMap::new();
+        let shared = Arc::new(package.clone());
         insert_assets(&mut assets, package, manifest, supported)?;
+        let package = assets
+            .values()
+            .next()
+            .map_or(shared, |asset| Arc::clone(&asset.package));
         bytes.retain(|id, _| assets.contains_key(id));
         Ok(Self {
-            storage: AssetBytes::Memory(bytes),
+            storage: AssetBytes::Memory {
+                bytes: bytes
+                    .into_iter()
+                    .map(|(id, bytes)| (id, Arc::new(bytes)))
+                    .collect(),
+                package,
+            },
+            assets,
+        })
+    }
+
+    /// A compiled folder view with one asset added or replaced: a file of a folder package that changed and was
+    /// compiled and validated again (ENG-085). The other assets' bytes are shared with this view. `entry`'s size and
+    /// hash must be `bytes`' and its kind and format supported; a view of a release's blob store is not changed and
+    /// gives `None`.
+    pub fn with_asset(
+        &self,
+        entry: AssetEntry,
+        bytes: Vec<u8>,
+        supported: &SupportedFormats,
+    ) -> Option<Result<Self, VerifyReleaseError>> {
+        let AssetBytes::Memory {
+            bytes: shared,
+            package,
+        } = &self.storage
+        else {
+            return None;
+        };
+        if bytes.len() as u64 != entry.size || BlobHash::digest(&bytes) != entry.hash {
+            return Some(Err(VerifyReleaseError::FolderAssetBytes(entry.id)));
+        }
+        if !supported.supports(entry.kind, entry.format) {
+            return Some(Err(VerifyReleaseError::UnsupportedAssetFormat {
+                package: package.name.clone(),
+                asset: entry.id,
+                kind: entry.kind,
+                format: entry.format,
+            }));
+        }
+        let mut shared = shared.clone();
+        shared.insert(entry.id.clone(), Arc::new(bytes));
+        let mut assets = self.assets.clone();
+        assets.insert(
+            entry.id.clone(),
+            ResolvedAsset {
+                package: Arc::clone(package),
+                entry,
+            },
+        );
+        Some(Ok(Self {
+            storage: AssetBytes::Memory {
+                bytes: shared,
+                package: Arc::clone(package),
+            },
+            assets,
+        }))
+    }
+
+    /// A compiled folder view without `id`: a file deleted from a folder package (ENG-085). `None` for a view of a
+    /// release's blob store.
+    pub fn without_asset(&self, id: &AssetId) -> Option<Self> {
+        let AssetBytes::Memory { bytes, package } = &self.storage else {
+            return None;
+        };
+        let mut bytes = bytes.clone();
+        bytes.remove(id);
+        let mut assets = self.assets.clone();
+        assets.remove(id);
+        Some(Self {
+            storage: AssetBytes::Memory {
+                bytes,
+                package: Arc::clone(package),
+            },
             assets,
         })
     }
@@ -420,4 +502,99 @@ pub enum VerifyReleaseError {
         kind: AssetKind,
         format: u32,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use semver::Version;
+
+    use super::*;
+    use crate::{Limits, PackageAsset, PackageBuilder};
+
+    fn id(text: &str) -> AssetId {
+        text.parse().unwrap()
+    }
+
+    fn supported() -> SupportedFormats {
+        let mut formats = SupportedFormats::new();
+        formats.support(AssetKind::Raw, 1..=1);
+        formats
+    }
+
+    /// A compiled folder view with `raw/a.txt`.
+    fn folder_view() -> Resolver {
+        let limits = Limits::default();
+        let mut builder =
+            PackageBuilder::in_memory(&limits, "test.folder".parse().unwrap(), Version::new(1, 0, 0));
+        builder
+            .add_asset(PackageAsset {
+                id: id("raw/a.txt"),
+                kind: AssetKind::Raw,
+                role: Role::Both,
+                bytes: b"first",
+                format: 1,
+                already_compressed: false,
+            })
+            .unwrap();
+        let (manifest, hash) = builder.build_manifest().unwrap();
+        let bytes = BTreeMap::from([(id("raw/a.txt"), b"first".to_vec())]);
+        Resolver::from_memory(manifest, hash, bytes, &supported()).unwrap()
+    }
+
+    fn entry(asset: &str, bytes: &[u8]) -> AssetEntry {
+        AssetEntry {
+            id: id(asset),
+            hash: BlobHash::digest(bytes),
+            size: bytes.len() as u64,
+            stored_size: bytes.len() as u64,
+            kind: AssetKind::Raw,
+            format: 1,
+            role: Role::Both,
+            licence: None,
+        }
+    }
+
+    /// ENG-085: a compiled folder view takes one changed file's asset (replaced or added) and drops a deleted one,
+    /// each as a new view; the view it was made from is unchanged, and an entry whose bytes do not match is refused.
+    #[test]
+    fn eng_085_a_folder_view_adds_replaces_and_removes_one_asset() {
+        let view = folder_view();
+        let changed = view
+            .with_asset(entry("raw/a.txt", b"second"), b"second".to_vec(), &supported())
+            .unwrap()
+            .unwrap();
+        assert_eq!(changed.read(&id("raw/a.txt")).unwrap(), b"second");
+        assert_eq!(
+            view.read(&id("raw/a.txt")).unwrap(),
+            b"first",
+            "the old view is unchanged"
+        );
+        assert_eq!(changed.get(&id("raw/a.txt")).unwrap().entry().size, 6);
+
+        let added = changed
+            .with_asset(entry("raw/b.txt", b"new"), b"new".to_vec(), &supported())
+            .unwrap()
+            .unwrap();
+        assert_eq!(added.read(&id("raw/b.txt")).unwrap(), b"new");
+        assert_eq!(
+            added.get(&id("raw/b.txt")).unwrap().package().name.as_str(),
+            "test.folder"
+        );
+        assert!(changed.get(&id("raw/b.txt")).is_none());
+
+        let removed = added.without_asset(&id("raw/a.txt")).unwrap();
+        assert!(removed.get(&id("raw/a.txt")).is_none());
+        assert!(matches!(
+            removed.read(&id("raw/a.txt")),
+            Err(ReadAssetError::NotFound(_))
+        ));
+        assert_eq!(removed.read(&id("raw/b.txt")).unwrap(), b"new");
+        assert_eq!(added.read(&id("raw/a.txt")).unwrap(), b"second");
+
+        let mismatched = view.with_asset(entry("raw/a.txt", b"secone"), b"second".to_vec(), &supported());
+        assert!(matches!(
+            mismatched,
+            Some(Err(VerifyReleaseError::FolderAssetBytes(_)))
+        ));
+    }
 }

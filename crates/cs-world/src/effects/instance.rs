@@ -3,7 +3,6 @@
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use cs_formats::effect::{Effect, PartKind};
 use cs_profile::{Profile, engine::effects as profile_keys};
@@ -13,15 +12,6 @@ use super::PrimitiveSink;
 use super::math::{forward_axis, unit_or_zero};
 use super::part::{EffectFrame, Part, PartFactories, PartLife};
 use super::random::{Pcg32, stepped_pick};
-
-/// Resolves the developer seed once at startup (FXR-004, FXR-120).
-pub fn resolve_seed(configured: u64, startup: SystemTime) -> u64 {
-    if configured == 0 {
-        startup.duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64
-    } else {
-        configured
-    }
-}
 
 /// The instance's stepped random source (FXR-004).
 pub struct EffectRandom {

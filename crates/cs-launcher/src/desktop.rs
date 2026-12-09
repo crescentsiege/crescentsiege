@@ -300,7 +300,9 @@ fn exec_argument(executable: &Path) -> io::Result<String> {
     Ok(quoted)
 }
 
-#[cfg(test)]
+/// A Linux desktop entry quotes a Linux path; Windows registers through its installer
+/// (LCH-010), so the fixtures are Unix paths and the tests run where they are absolute.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 

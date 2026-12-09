@@ -214,6 +214,19 @@ impl TextEngine {
     pub fn clear_glyphs(&mut self) {
         self.clear = true;
     }
+
+    /// Load other faces for the same roles' fonts, and drop the cached atlas at the start of the next frame, so the
+    /// next draw uses them. A failure keeps the faces loaded before.
+    pub fn reload_fonts<'a>(
+        &mut self,
+        roles: FontRoles,
+        font_assets: impl IntoIterator<Item = &'a str>,
+        resolve: impl FnMut(&str) -> Option<Arc<[u8]>>,
+    ) -> Result<(), TextError> {
+        self.fonts = Fonts::load(roles, font_assets.into_iter().min(), resolve)?;
+        self.clear = true;
+        Ok(())
+    }
 }
 
 /// Options for one draw. Coordinates and spacing are in physical pixels.

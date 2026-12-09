@@ -1,7 +1,7 @@
 //! Source string compilation (STR-003).
 
 use cs_formats::strings;
-use cs_pack_core::{AssetId, AssetKind};
+use cs_pack_core::{AssetId, AssetKind, shown};
 
 use super::Input;
 use crate::{files::Result, validate::strings::warn_templates};
@@ -34,7 +34,7 @@ pub(super) fn compile(input: &Input, bytes: &[u8], max_asset_size: u64) -> Resul
         .entries
         .iter()
         .map(|(id, text)| (id.as_str(), text.as_str()));
-    warn_templates(input.path.display(), entries);
+    warn_templates(shown(&input.path), entries);
     let max_bytes = usize::try_from(max_asset_size).unwrap_or(usize::MAX);
     Ok(strings::write_with_limit(&table, max_bytes)?)
 }

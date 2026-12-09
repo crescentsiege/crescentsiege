@@ -61,6 +61,13 @@ pub enum NetworkError {
     Io(#[from] io::Error),
     #[error(transparent)]
     Transport(#[from] cs_net::ConnectError),
+    /// A listener could not be opened; the source names the address and the OS's reason.
+    #[error("could not open the {listener} listener")]
+    Listen {
+        listener: String,
+        #[source]
+        source: cs_net::ConnectError,
+    },
     #[error(transparent)]
     Clock(#[from] clock::Error),
     #[error("network task failed: {0}")]
@@ -530,7 +537,14 @@ impl Network {
             resolved.push((world, world_addr));
         }
         let login_capacity = config.login.outbound_capacity.max(shared_capacity.unwrap_or(0));
-        let login_listener = binder.bind(addr, login_capacity).await?;
+        let login_listener =
+            binder
+                .bind(addr, login_capacity)
+                .await
+                .map_err(|source| NetworkError::Listen {
+                    listener: "login".to_owned(),
+                    source,
+                })?;
         let local_addr = login_listener.local_addr()?;
         let mut supervisor = ZoneSupervisor::default();
         let mut listeners = Vec::new();
@@ -547,7 +561,11 @@ impl Network {
             } else {
                 let listener = binder
                     .bind(world_addr, world_queue_capacity(&world, startup_npcs))
-                    .await?;
+                    .await
+                    .map_err(|source| NetworkError::Listen {
+                        listener: format!("world {}", world.id),
+                        source,
+                    })?;
                 (listener.local_addr()?, Some(listener))
             };
             world.port = address.port();
@@ -672,6 +690,16 @@ impl Network {
             .iter()
             .find(|world| world.config.id == id)
             .map(|world| world.address)
+    }
+
+    /// Takes every free place in world `id` until the slots drop (SES-001 `full` tests).
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn fill_world_for_test(&self, id: WorldId) -> Option<Vec<crate::zone::PopulationSlot>> {
+        self.service
+            .worlds
+            .iter()
+            .find(|world| world.config.id == id)
+            .map(|world| world.population.fill_for_test())
     }
 
     /// Hosted worlds, for the status line (SRV-030 hook).
@@ -1018,7 +1046,7 @@ async fn serve(
                     sessions.spawn(crate::panics::handled(session::run(incoming, route.clone(), service.clone(), shutdown.clone()).with_current_subscriber()));
                 }
                 Err(error) => if let Some(closed) = rejected(error) {
-                    break Err(closed.into());
+                    break Err(closed);
                 },
             },
             Some(incoming) = next_raw(&mut raw) => {
@@ -1037,12 +1065,14 @@ async fn serve(
 }
 
 /// A connection that failed before it was established, as `accept` reports it: the listener's
-/// own end (a broken pipe) is returned. Anything else is logged at `debug` only: a forwarder's
-/// health check that closed at or before TLS (NET-005), a failed TLS handshake, or a refusal
-/// that the transport and the limits already counted and log at most once a minute (LIM-020).
-fn rejected(error: cs_net::ConnectError) -> Option<io::Error> {
+/// own end ([`cs_net::ConnectError::ListenerClosed`]) is returned. Anything else is logged at
+/// `debug` only: a forwarder's health check that closed at or before TLS (NET-005), a failed
+/// TLS handshake, a connection's I/O error of any kind (a reset peer is a broken pipe on
+/// Windows), or a refusal that the transport and the limits already counted and log at most
+/// once a minute (LIM-020).
+fn rejected(error: cs_net::ConnectError) -> Option<NetworkError> {
     match error {
-        cs_net::ConnectError::Io(error) if error.kind() == io::ErrorKind::BrokenPipe => Some(error),
+        cs_net::ConnectError::ListenerClosed => Some(cs_net::ConnectError::ListenerClosed.into()),
         error => {
             debug!(%error, "transport rejected a connection");
             None
@@ -1068,7 +1098,8 @@ mod tests {
     /// NET-005, LIM-020: what reaches the accept loop from a forwarder's health checks (a
     /// trusted peer that closes with no bytes, or after a PROXY header, at the TLS handshake) and
     /// from the other failed handshakes and refusals is logged at `debug`, never at `warn`; only
-    /// the listener's own broken pipe ends the loop.
+    /// the listener's own end stops the loop, and a connection's broken pipe (a reset peer on
+    /// Windows) is one more rejection.
     #[test]
     fn net_005_rejected_connections_log_at_debug_and_only_a_closed_listener_ends_the_loop() {
         use cs_net::ConnectError;
@@ -1107,6 +1138,7 @@ mod tests {
             [
                 ConnectError::Proxy(ProxyError::Truncated),
                 ConnectError::Io(io::ErrorKind::ConnectionReset.into()),
+                ConnectError::Io(io::ErrorKind::BrokenPipe.into()),
                 ConnectError::Tls(io::ErrorKind::UnexpectedEof.into()),
                 ConnectError::Tls(io::ErrorKind::ConnectionReset.into()),
                 ConnectError::Tls(io::Error::new(io::ErrorKind::InvalidData, "bad hello")),
@@ -1115,7 +1147,7 @@ mod tests {
                 ConnectError::Admission(cs_net::AdmissionRejected),
             ]
         };
-        // Every captured line is one of the eight rejections, at `debug`: none is at `warn` or above.
+        // Every captured line is one of the nine rejections, at `debug`: none is at `warn` or above.
         let (debug, subscriber) = capture(tracing::Level::DEBUG);
         tracing::subscriber::with_default(subscriber, || {
             for error in errors() {
@@ -1123,7 +1155,7 @@ mod tests {
             }
         });
         let debug = String::from_utf8_lossy(&debug.0.lock().unwrap()).into_owned();
-        assert_eq!(debug.lines().count(), 8, "{debug}");
+        assert_eq!(debug.lines().count(), 9, "{debug}");
         assert!(
             debug
                 .lines()
@@ -1131,8 +1163,11 @@ mod tests {
             "{debug}"
         );
 
-        let closed = rejected(ConnectError::Io(io::ErrorKind::BrokenPipe.into()));
-        assert_eq!(closed.map(|error| error.kind()), Some(io::ErrorKind::BrokenPipe));
+        let closed = rejected(ConnectError::ListenerClosed);
+        assert!(matches!(
+            closed,
+            Some(NetworkError::Transport(ConnectError::ListenerClosed))
+        ));
     }
 
     fn tls_config(dir: &std::path::Path) -> TlsConfig {

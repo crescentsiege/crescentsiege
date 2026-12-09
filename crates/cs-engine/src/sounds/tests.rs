@@ -672,3 +672,53 @@ fn eng_064_a_playing_or_fading_streams_entry_is_not_evicted() {
     assert!(!fixture.music_stream_kept(), "evicted once its fade-out ended");
     drop(sounds);
 }
+
+/// The frames a ready clip has, from its debug form (the mixer keeps them private).
+fn frames(load: &ClipLoad) -> String {
+    let ClipLoad::Ready(clip) = load else {
+        panic!("the clip is not ready");
+    };
+    let text = format!("{clip:?}");
+    let start = text.find("frames: ").expect("frames");
+    text[start..].split([',', ' ', '}']).nth(1).unwrap().to_owned()
+}
+
+/// ENG-085, ENG-086: a sound whose file changed takes effect at its next play. The clip a voice already has stays as
+/// it is; once the manager's reload is applied at F3, the next play of the sound gets the new clip from the same
+/// entry, without a load of its own.
+#[test]
+fn eng_085_086_a_changed_sound_plays_the_new_data_at_its_next_play() {
+    use crate::assets::manager::{AssetConfig, AssetManager, AssetSource, Budget, tests::Folder};
+    const OTHER: &[u8] = include_bytes!("../../../cs-audio/fuzz/corpus/decode/sine.opus");
+
+    let pool = TaskPool::stepped(2);
+    let assets = AssetManager::with_config(pool.sender(), AssetConfig::default());
+    let folder = Arc::new(Folder::default());
+    folder.write("sound/tone.flac", TONE);
+    assets.set_source(Arc::clone(&folder) as Arc<dyn AssetSource>);
+    let f3 = || {
+        while pool.step() {}
+        while let Some(completion) = pool.try_next() {
+            assert!(assets.accept(completion).is_none());
+        }
+        assets.apply(Duration::ZERO, Duration::from_secs(60));
+    };
+    let unused: ReadSound = Arc::new(|asset: &str| Err(io::Error::other(format!("{asset} read outside"))));
+    let mut sounds = PooledSounds::new(pool.sender(), unused).managed(assets.clone());
+
+    let first = sounds.clip("sound/tone.flac").unwrap();
+    f3();
+    let playing = sounds.clip("sound/tone.flac").unwrap();
+    let old = frames(&playing);
+    let old_charge = assets.stats().charge(Budget::Sound).charge;
+
+    folder.write("sound/tone.flac", OTHER);
+    assets.reload(&"sound/tone.flac".parse().unwrap());
+    f3();
+    assert_eq!(frames(&playing), old, "the clip a voice has stays");
+    let next = sounds.clip("sound/tone.flac").unwrap();
+    assert_ne!(frames(&next), old, "the next play has the new data");
+    assert_ne!(assets.stats().charge(Budget::Sound).charge, old_charge);
+    assert_eq!(assets.stats().entries(AssetKind::Sound, AssetState::Ready), 1);
+    drop((first, playing, next));
+}

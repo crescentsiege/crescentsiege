@@ -114,6 +114,8 @@ pub struct Startup {
     pub frame_limits: FrameLimits,
     /// F3's wait in a loading context, `engine.loading_wait_ms` (ENG-070).
     pub loading_wait: Duration,
+    /// `dev.reload_debounce_ms` (ENG-085): how long a folder package's file is left alone before it is reloaded.
+    pub reload_debounce: Duration,
     /// `--stats-file` (ENG-122); `main` sets it only in developer mode.
     pub stats_file: Option<PathBuf>,
     /// The presentation random source's seed (ENG-100): `effects.seed` as `main` resolved it once.
@@ -510,10 +512,6 @@ impl App for ClientApp {
         if let Some(front) = &mut self.front
             && gpu.gpu().is_some()
         {
-            #[cfg(feature = "dev")]
-            if let Err(error) = front.reload_folder() {
-                tracing::warn!(%error, "could not reload developer content");
-            }
             let mut frame = WindowFrame {
                 front,
                 gpu,
@@ -711,8 +709,9 @@ impl AfterWindow for WindowSteps<'_, '_> {
 struct WindowFront {
     runtime: FrontRuntime,
     source: Arc<Content>,
+    /// ENG-085: the per-file hot reload of folder packages, in developer mode.
     #[cfg(feature = "dev")]
-    folder_watch: Option<cs_pack::dev::FolderWatch>,
+    hot_reload: Option<cs_client::hot_reload::HotReload>,
     crash_report: Option<PathBuf>,
     graphics: Option<FrontGraphics>,
     developer: bool,
@@ -789,27 +788,24 @@ impl WindowFront {
             assets: _,
             frame_limits,
             loading_wait,
+            reload_debounce,
             stats_file,
             presentation_seed,
             effective_config,
             trace: _,
         } = startup;
+        #[cfg(not(feature = "dev"))]
+        let _ = reload_debounce;
         let source = Arc::clone(&settings.source);
+        // ENG-081, ENG-085: folder packages hot-reload in developer mode only; the watch starts before the content is
+        // read, so edits made while it loads are seen.
         #[cfg(feature = "dev")]
-        let folder_watch = {
-            let roots = source.folder_roots();
-            if developer && !roots.is_empty() {
-                match cs_pack::dev::FolderWatch::new(&roots) {
-                    Ok(watch) => Some(watch),
-                    Err(error) => {
-                        tracing::warn!(%error, "could not watch developer content");
-                        None
-                    }
-                }
-            } else {
-                None
-            }
-        };
+        let hot_reload = cs_client::hot_reload::HotReload::start(
+            developer,
+            source.folder_roots(),
+            reload_debounce,
+            pool.sender(),
+        );
         let content = settings.front_content(&fallback);
         let profile = content.as_ref().map_or(&fallback, |content| &content.profile);
         let size = ctx.size();
@@ -921,7 +917,7 @@ impl WindowFront {
             runtime,
             source,
             #[cfg(feature = "dev")]
-            folder_watch,
+            hot_reload,
             crash_report,
             graphics: None,
             developer,
@@ -950,25 +946,63 @@ impl WindowFront {
         })
     }
 
+    /// F3 (ENG-085, ENG-086): submits a `high` check of each folder package file that settled since the last frame,
+    /// and applies the checks that came back: the asset manager and the packed view through the hot reload, the rest
+    /// here, by the changed kind.
     #[cfg(feature = "dev")]
-    fn reload_folder(&mut self) -> Result<()> {
-        let Some(changes) = self
-            .folder_watch
-            .as_ref()
-            .and_then(cs_pack::dev::FolderWatch::changes)
-        else {
+    fn hot_reload(&mut self) -> Result<()> {
+        let Some(reload) = &mut self.hot_reload else {
             return Ok(());
         };
-        self.source.reload_packed_folder()?;
-        self.runtime.reload_folder_ui(self.source.as_ref())?;
-        if let Some(mut graphics) = self.graphics.take() {
-            graphics.scene.release_folder_scene(&mut self.runtime);
+        let rescan = reload.poll();
+        let mut applied = reload.apply(&self.assets, &self.source);
+        applied.rescan |= rescan;
+        if applied.is_empty() {
+            return Ok(());
         }
-        for path in changes.paths {
-            tracing::info!(asset = %path.display(), "reloaded developer content");
+        if applied.rescan {
+            // The watch lost events: the whole folder package is read again, as before per-file reload.
+            tracing::info!("reloading all developer content after the watch lost events");
+            self.source.reload_packed_folder()?;
+            self.runtime.reload_folder_ui(self.source.as_ref())?;
+            if let Some(mut graphics) = self.graphics.take() {
+                graphics.scene.release_folder_scene(&mut self.runtime);
+            }
+            return Ok(());
         }
-        if changes.rescan {
-            tracing::info!("reloaded developer content after a watcher rescan");
+        if applied.strings || applied.layouts {
+            // STR-004, LAY-002: the next draw has the new strings; the front end's layouts are read again (ENG-086's
+            // rebuilt windows are phase 2).
+            self.runtime.reload_folder_ui(self.source.as_ref())?;
+        }
+        if applied.fonts {
+            // ENG-086: the next draw uses the changed font, with the glyph caches cleared.
+            self.runtime.reload_folder_fonts(self.source.as_ref())?;
+            self.runtime.controls.text.clear_glyphs();
+            if let Some(graphics) = &mut self.graphics {
+                graphics.ui.reset_glyph_cache();
+            }
+        }
+        if applied.rebuild_scene {
+            // Meshes and characters' pieces: the loaded scene goes, and is built again from the packed view.
+            if let Some(mut graphics) = self.graphics.take() {
+                graphics.scene.release_folder_scene(&mut self.runtime);
+            }
+            return Ok(());
+        }
+        if let Some(graphics) = &mut self.graphics {
+            if let Some(packed) = applied.packed {
+                graphics.scene.replace_resolver(packed);
+            }
+            for id in &applied.forgotten {
+                graphics.textures.remove(id.as_str());
+                graphics.cache.forget(id);
+                graphics.scene.forget_texture(id);
+            }
+            for id in &applied.textures {
+                graphics.cache.reload(id);
+                graphics.scene.reload_texture(id);
+            }
         }
         Ok(())
     }
@@ -1671,6 +1705,10 @@ impl FrameHost for WindowFrame<'_, '_> {
             }
             FrameStep::Completions => {
                 self.front.runtime.step(step, time);
+                #[cfg(feature = "dev")]
+                if let Err(error) = self.front.hot_reload() {
+                    tracing::warn!(%error, "could not reload developer content");
+                }
                 self.error = self.upload_textures().err();
             }
             FrameStep::Network => self.step_front(step, time),

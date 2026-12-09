@@ -1979,7 +1979,7 @@ tags=[{when='id = 2',tag=true,shade=true}]
             .insert(REWARD_ASSET.into(), layout::read(reward.as_bytes())?);
         content.font_roles = roles::read(b"[roles.ui]\nregular='fonts/fixture.ttf'")?;
         content.fonts.hold(
-            cs_engine::sets::FrontSet::FrontEnd,
+            cs_engine::sets::FrontSet::Session,
             "fonts/fixture.ttf".parse()?,
             (&include_bytes!("../../../../cs-testdata/fixtures/captures/regular.ttf")[..]).into(),
         );

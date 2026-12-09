@@ -37,6 +37,10 @@ pub struct FrontContent {
     pub strings: Arc<Catalog>,
     pub name_filter: fonts::NameFilter,
     pub layouts: BTreeMap<String, Layout>,
+    /// The loaded layouts only world windows name: the world set's (ENG-063).
+    pub(crate) world_layouts: BTreeSet<String>,
+    /// The loaded layouts only front-end windows name: the front-end set's (ENG-063).
+    pub(crate) front_end_layouts: BTreeSet<String>,
     pub(crate) cloak_palettes: BTreeMap<String, crate::m12::cloak_palette::Palette>,
     // Boxed: FrontRuntime is built on the stack, and the catalog would push it past
     // a 2 MiB test thread in debug builds.
@@ -55,6 +59,19 @@ pub enum ContentError {
     Data(Error),
     #[error("{0}")]
     Strings(Error),
+}
+
+/// The layout IDs of the windows the client opens, by the set that holds what the asset manager loads for them
+/// (ENG-063). A layout may be named by windows of more than one group.
+struct WindowLayoutIds {
+    front_end: BTreeSet<String>,
+    session: BTreeSet<String>,
+    world: BTreeSet<String>,
+}
+
+/// Whether a node of the layout is marked `always` (LAY-002): such a layout is the session set's (ENG-063).
+fn marked_always(node: &layout::LayoutNode) -> bool {
+    node.resident == layout::Residency::Always || node.children.iter().any(marked_always)
 }
 
 fn window_layout_assets(window: &layout::registry::Window) -> Vec<&str> {
@@ -125,13 +142,13 @@ impl FrontContent {
         Ok(Arc::new(catalog))
     }
 
-    pub(super) fn load_layouts(
-        &self,
-        source: &dyn ProfileSource,
-    ) -> Result<BTreeMap<String, Layout>, ContentError> {
-        let data = |error: Error| ContentError::Data(error);
+    /// The layouts of the windows the client opens (ENG-063): those of the front-end windows, which only front-end
+    /// screens open; those of the session windows, which a front-end screen and the world can both open (message
+    /// boxes, the cursor, the settings windows, the end screen) or which the loading screen shows; and those of the
+    /// world windows, the HUD's and the windows the world opens, which only the world shows.
+    fn window_layout_ids(&self) -> WindowLayoutIds {
         let registry = &self.profile.front_data().windows;
-        let mut names: BTreeSet<_> = [
+        let mut front_end: BTreeSet<_> = [
             "splash",
             "login",
             "world_entry",
@@ -140,66 +157,119 @@ impl FrontContent {
             "character_select",
             "character_create",
             "rename",
-            "loading",
-            "exit_menu",
-            "end_screen",
-            "message_box",
-            "helper",
-            "cursor",
-            crate::front::skill_window_runtime::RESET_BILL,
         ]
         .into_iter()
         .collect();
         if let Some(splash) = self.profile.structured_file(front::SPLASH_FILE)
             && let Some(name) = splash.get("window").and_then(toml::Value::as_str)
         {
-            names.insert(name);
+            front_end.insert(name);
         }
-        names.extend(LoadingWindow::variants(&self.profile).filter_map(|row| row.get("window")?.as_str()));
+        let mut session: BTreeSet<_> = ["loading", "end_screen", "message_box", "cursor"]
+            .into_iter()
+            .collect();
+        session.extend(LoadingWindow::variants(&self.profile).filter_map(|row| row.get("window")?.as_str()));
         if let Some(windows) = self
             .profile
             .settings()
             .and_then(|settings| settings.document.get("window"))
             .and_then(toml::Value::as_array)
         {
-            names.extend(windows.iter().filter_map(|window| window.get("name")?.as_str()));
+            session.extend(windows.iter().filter_map(|window| window.get("name")?.as_str()));
         }
-        names.extend(
+        let mut world: BTreeSet<_> = [
+            "exit_menu",
+            "helper",
+            crate::front::skill_window_runtime::RESET_BILL,
+        ]
+        .into_iter()
+        .collect();
+        world.extend(
             cs_profile::engine::hud::WindowRole::ALL
                 .iter()
                 .map(|role| role.name()),
         );
         let item_layouts =
             cs_profile::engine::items_ui::layouts::Layouts::new(&self.profile, |name| self.tables.get(name));
-        names.extend(item_layouts.windows());
-        names.extend(crate::m10::window_names(registry));
-        names.extend(crate::m11::window_names(&self.profile));
+        world.extend(item_layouts.windows());
+        world.extend(crate::m10::window_names(registry));
+        world.extend(crate::m11::window_names(&self.profile));
         for name in crate::m12::window_names() {
-            names.insert(name);
+            world.insert(name);
         }
-        names.extend(crate::m13::window_names(&self.profile));
-        names.extend(
+        world.extend(crate::m13::window_names(&self.profile));
+        world.extend(
             self.profile
                 .str("wkc.timer.anchor")
                 .and_then(|path| path.split_once('/').map(|(window, _)| window)),
         );
         let item_rows = cs_profile::engine::items_ui::Rows::from_profile(&self.profile);
-        names.extend(item_rows.status_tabs.iter().map(|tab| tab.window.as_str()));
+        world.extend(item_rows.status_tabs.iter().map(|tab| tab.window.as_str()));
         let destinations = crate::hud::window_destinations(&self.profile);
-        names.extend(destinations.iter().map(String::as_str));
-        let mut ids = BTreeSet::new();
-        if registry.contains_key("preview") {
-            ids.extend(self.profile.str("ixc.preview.tab_layout"));
-        }
-        names.remove("preview_tabs");
-        ids.extend(
+        world.extend(destinations.iter().map(String::as_str));
+        world.remove("preview_tabs");
+        let layouts = |names: &BTreeSet<&str>| -> BTreeSet<String> {
             names
-                .into_iter()
-                .filter_map(|name| registry.get(name))
-                .flat_map(window_layout_assets),
-        );
+                .iter()
+                .filter_map(|name| registry.get(*name))
+                .flat_map(window_layout_assets)
+                .map(str::to_owned)
+                .collect()
+        };
+        let front_end_ids = layouts(&front_end);
+        let session_ids = layouts(&session);
+        let mut world_ids = layouts(&world);
+        if registry.contains_key("preview") {
+            world_ids.extend(self.profile.str("ixc.preview.tab_layout").map(str::to_owned));
+        }
+        WindowLayoutIds {
+            front_end: front_end_ids,
+            session: session_ids,
+            world: world_ids,
+        }
+    }
+
+    /// The layouts only world windows name (ENG-063): the world set's, whose sounds are held while the client is in
+    /// the world (FrontRuntime::hold_layout_sounds).
+    pub(super) fn world_window_layouts(&self) -> BTreeSet<String> {
+        let WindowLayoutIds {
+            front_end,
+            session,
+            mut world,
+        } = self.window_layout_ids();
+        world.retain(|id| !front_end.contains(id) && !session.contains(id));
+        world
+    }
+
+    /// The loaded layouts only front-end windows name (ENG-063): the front-end set's, whose sounds are held while a
+    /// front-end screen is active, released when the client enters the world and requested again on return to
+    /// character select (FrontRuntime::hold_layout_sounds). A layout a session or world window also names, or one
+    /// marked `always` (a node with `resident = "always"`, LAY-002), is the session set's instead.
+    pub(super) fn front_end_window_layouts(&self) -> BTreeSet<String> {
+        let WindowLayoutIds {
+            mut front_end,
+            session,
+            world,
+        } = self.window_layout_ids();
+        front_end.retain(|id| {
+            !session.contains(id)
+                && !world.contains(id)
+                && self
+                    .layouts
+                    .get(id)
+                    .is_some_and(|layout| !marked_always(&layout.root))
+        });
+        front_end
+    }
+
+    pub(super) fn load_layouts(
+        &self,
+        source: &dyn ProfileSource,
+    ) -> Result<BTreeMap<String, Layout>, ContentError> {
+        let data = |error: Error| ContentError::Data(error);
+        let ids = self.window_layout_ids();
         let mut layouts = BTreeMap::new();
-        for id in ids {
+        for id in ids.front_end.union(&ids.session).chain(&ids.world) {
             let bytes = match source.read(id, cs_profile::MAX_FILE_BYTES) {
                 Ok(bytes) => bytes,
                 Err(cs_profile::SourceError::NotFound(_)) => continue,
@@ -306,6 +376,8 @@ impl FrontContent {
             content.tables.get(fonts::CHAT_FILTER),
         );
         content.layouts = content.load_layouts(source)?;
+        content.world_layouts = content.world_window_layouts();
+        content.front_end_layouts = content.front_end_window_layouts();
         let registry = &content.profile.front_data().windows;
         content.cloak_palettes = crate::m12::cloak_palette::load(&content, source);
         if registry.contains_key("preview")
@@ -317,6 +389,15 @@ impl FrontContent {
                     .map_err(data)?,
             ));
         }
+        content.load_fonts(source)?;
+        super::screens::splash::load_front_audio(&mut content, source).map_err(|error| data(error.into()))?;
+        Ok(content)
+    }
+
+    /// The font roles and the font assets they name (STR-026), read from `source`; each font is checked before any
+    /// replaces the ones held, so a failure keeps them all (ENG-085).
+    pub fn load_fonts(&mut self, source: &dyn ProfileSource) -> Result<(), ContentError> {
+        let data = |error: Error| ContentError::Data(error);
         let roles = fonts::load_roles(source).map_err(|error| data(error.into()))?;
         let default_face = if roles.role("ui").is_none() {
             source
@@ -345,7 +426,8 @@ impl FrontContent {
             .chain(default_face.as_deref())
             .collect::<BTreeSet<_>>();
         use cs_engine::sets::{FrontNeed, FrontSet};
-        let set = FrontNeed::Font.policy().0.unwrap_or(FrontSet::FrontEnd);
+        let mut fonts = cs_engine::sets::FrontSets::default();
+        let set = FrontNeed::Font.policy().0.unwrap_or(FrontSet::Session);
         for id in font_ids {
             let bytes = source
                 .read(id, 64 * 1024 * 1024)
@@ -363,16 +445,16 @@ impl FrontContent {
                     ));
                 }
             }
-            content.fonts.hold(
+            fonts.hold(
                 set,
                 id.parse().map_err(|error| data(Box::new(error)))?,
                 Arc::from(bytes),
             );
         }
-        content.font_roles = roles;
-        content.default_face = default_face;
-        super::screens::splash::load_front_audio(&mut content, source).map_err(|error| data(error.into()))?;
-        Ok(content)
+        self.fonts = fonts;
+        self.font_roles = roles;
+        self.default_face = default_face;
+        Ok(())
     }
 
     pub fn empty(profile: Profile) -> Result<Self, strings::LanguageError> {
@@ -386,6 +468,8 @@ impl FrontContent {
             item_profile: None,
             rules: None,
             layouts: BTreeMap::new(),
+            world_layouts: BTreeSet::new(),
+            front_end_layouts: BTreeSet::new(),
             cloak_palettes: BTreeMap::new(),
             item_preview_catalog: None,
             tables: BTreeMap::new(),
@@ -914,6 +998,60 @@ mod control_role_tests {
                 "login homepage panel_account/homepage",
                 "login register panel_account/register"
             ]
+        );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod front_set_tests {
+    use super::*;
+    use cs_profile::{
+        MANIFEST_ID, MemorySource,
+        engine::{engine_tables, profile_schema},
+    };
+
+    /// ENG-063 (Q-1692): a layout only front-end windows name is the front-end set's; one a session window (a message
+    /// box) or a world window also names, or one marked `always`, is not; the world set keeps the layouts only world
+    /// windows name.
+    #[test]
+    fn eng_063_the_front_end_set_has_the_layouts_only_front_end_windows_name_and_none_marked_always() {
+        let layout = |always: bool| {
+            let resident = if always { "\nresident='always'" } else { "" };
+            format!(
+                "format=1\ndesign_size=[100,100]\n[root]\nkind='window'\nrect=[0,0,100,100]\n\
+                 [[root.children]]\nkind='window'\nrect=[0,0,10,10]{resident}\n"
+            )
+        };
+        let source = MemorySource::new()
+            .with_deferred_references()
+            .with(MANIFEST_ID, "name='test'\nversion='1.0.0'\nprofile_api='1.0'")
+            .with(
+                "profile/ui/windows.toml",
+                "[login]\nlayout='ui/login.cslayout'\n\
+                 [character_select]\nlayout='ui/select.cslayout'\n\
+                 [message_box]\nlayout='ui/box.cslayout'\n\
+                 [nation_select]\nlayout='ui/box.cslayout'\n\
+                 [rename]\nlayout='ui/shared.cslayout'\n\
+                 [exit_menu]\nlayout='ui/shared.cslayout'\n\
+                 [helper]\nlayout='ui/helper.cslayout'\n",
+            )
+            .with("ui/login.cslayout", layout(false))
+            .with("ui/select.cslayout", layout(true))
+            .with("ui/box.cslayout", layout(false))
+            .with("ui/shared.cslayout", layout(false))
+            .with("ui/helper.cslayout", layout(false));
+        let profile = Profile::load(&source, &profile_schema().unwrap(), &engine_tables().unwrap()).unwrap();
+        let content = FrontContent::load(profile, &source).unwrap();
+        assert_eq!(content.layouts.len(), 5);
+        assert_eq!(
+            content.front_end_layouts,
+            BTreeSet::from(["ui/login.cslayout".to_owned()]),
+            "a session window's, a world window's and an `always` layout are not the front-end set's"
+        );
+        assert_eq!(
+            content.world_layouts,
+            BTreeSet::from(["ui/helper.cslayout".to_owned()])
         );
     }
 }

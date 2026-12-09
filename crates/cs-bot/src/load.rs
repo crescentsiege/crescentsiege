@@ -8,6 +8,9 @@ use std::time::Duration;
 
 /// The log target of the server's opt-in per-tick event (`cs_server::zone::tick`, `debug`).
 pub const TICK_TARGET: &str = "cs_server::zone::tick";
+/// The per-tick event's message. The server's own log names an event's module rather than its
+/// target (SET-073), so its tick lines are found by the message.
+const TICK_MESSAGE: &str = " zone tick ";
 
 /// Where the bots' password comes from. Never a literal on the command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +47,15 @@ impl Area {
 
     pub fn contains(&self, point: [f32; 3]) -> bool {
         (self.min[0]..=self.max[0]).contains(&point[0]) && (self.min[1]..=self.max[1]).contains(&point[2])
+    }
+
+    /// The middle of the area at height `y`.
+    pub fn centre(&self, y: f32) -> [f32; 3] {
+        [
+            (self.min[0] + self.max[0]) / 2.0,
+            y,
+            (self.min[1] + self.max[1]) / 2.0,
+        ]
     }
 
     /// A uniformly random point of the area at height `y`.
@@ -119,6 +131,58 @@ pub fn nearest<K: Copy>(
         .min_by(|a, b| a.1.total_cmp(&b.1))
 }
 
+/// `mean` scaled by a uniform factor in [0.5, 1.5), so bots that share a setting drift out of
+/// step with each other.
+pub fn jitter(rng: &mut Rng, mean: Duration) -> Duration {
+    mean.mul_f64(0.5 + f64::from(rng.unit()))
+}
+
+/// How a soak session ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionEnd {
+    /// `Logout`, then wait for the server to close the connection.
+    Logout,
+    /// Close the connection with no `Logout`, as a client that loses its link or is killed.
+    Drop,
+}
+
+/// One session of a soak bot: its time in the world, how it leaves and the pause before it logs in
+/// again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionPlan {
+    pub length: Duration,
+    pub end: SessionEnd,
+    pub pause: Duration,
+}
+
+/// The soak cycle (`--cycle`): bots log in, play, leave and come back until the run ends.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Cycle {
+    /// Mean time in the world per session.
+    pub session: Duration,
+    /// Mean time logged out between sessions.
+    pub pause: Duration,
+    /// Share of sessions that end by dropping the connection instead of logging out.
+    pub drop_chance: f32,
+}
+
+impl Cycle {
+    /// The next session, each time jittered around its mean.
+    pub fn plan(&self, rng: &mut Rng) -> SessionPlan {
+        let length = jitter(rng, self.session);
+        let end = if rng.unit() < self.drop_chance {
+            SessionEnd::Drop
+        } else {
+            SessionEnd::Logout
+        };
+        SessionPlan {
+            length,
+            end,
+            pause: jitter(rng, self.pause),
+        }
+    }
+}
+
 /// One reading of the per-tick event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TickSample {
@@ -137,7 +201,7 @@ fn field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
 
 /// Reads a per-tick event from a server log line; `None` for any other line.
 pub fn parse_tick_line(line: &str) -> Option<TickSample> {
-    if !line.contains(TICK_TARGET) {
+    if !line.contains(TICK_TARGET) && !line.contains(TICK_MESSAGE) {
         return None;
     }
     Some(TickSample {
@@ -350,6 +414,31 @@ pub struct LoadArgs {
     pub sample_interval: Duration,
     /// Bots that may fail or disconnect before the tool exits non-zero.
     pub max_failures: usize,
+    /// The soak cycle; `None` keeps every bot in the world for the whole run.
+    pub cycle: Option<Cycle>,
+    /// Mean time between a bot's chat lines (`Say`); `None` sends none.
+    pub chat: Option<Duration>,
+    /// Mean time between a bot's trade requests to the nearest player; `None` asks for none.
+    pub trade: Option<Duration>,
+    /// Mean time a bot stays in a zone before it walks into that zone's gate; `None` never.
+    pub travel: Option<Duration>,
+    /// Per zone, the rectangle a bot walks into to change zone (a warp trigger of the realm).
+    pub gates: BTreeMap<u16, Area>,
+    /// Per zone, where bots walk, instead of `area`.
+    pub zone_areas: BTreeMap<u16, Area>,
+    /// After the run, log in one more bot and count what its zone holds.
+    pub census: bool,
+}
+
+impl LoadArgs {
+    /// Where a bot walks in `zone`, entered at `entry`.
+    pub fn area_in(&self, zone: u16, entry: [f32; 3]) -> Area {
+        self.zone_areas
+            .get(&zone)
+            .copied()
+            .or(self.area)
+            .unwrap_or_else(|| Area::around(entry, self.radius))
+    }
 }
 
 /// What the tool was asked to do.
@@ -394,12 +483,40 @@ usage: load --addr <ip:port> --realm <id> --pin <base64> [options]
   --sample-interval <t>   process sampling interval [2s]
   --max-failures <n>      bots that may fail before exiting non-zero [0]
 
-Times take ms, s, m or h (default s).";
+Soak (bots keep leaving and coming back):
+  --cycle                 log out or drop after each session and log in again
+  --session <time>        mean time in the world per session [5m]
+  --pause <time>          mean time logged out between sessions [20s]
+  --drop-chance <0..1>    share of sessions that drop the connection [0.2]
+  --chat <time>           mean time between chat lines [none]
+  --trade <time>          mean time between trade requests [none]
+  --travel <time>         mean time in a zone before walking into its gate [none]
+  --gate <zone:x1,z1,x2,z2>       a zone's gate rectangle (repeatable)
+  --zone-area <zone:x1,z1,x2,z2>  a zone's walk area (repeatable)
+  --census                after the run, count the zone's players and monsters
+
+Times take ms, s, m or h (default s); every soak time is jittered by up to half.";
 
 fn number<T: std::str::FromStr>(name: &str, value: &str) -> Result<T, String> {
     value
         .parse()
         .map_err(|_| format!("{name}: not a valid number: {value}"))
+}
+
+/// `x1,z1,x2,z2`.
+fn area(name: &str, value: &str) -> Result<Area, String> {
+    match list::<f32>(name, value)?.as_slice() {
+        &[x1, z1, x2, z2] => Ok(Area::new([x1, z1], [x2, z2])),
+        _ => Err(format!("{name}: expected x1,z1,x2,z2: {value}")),
+    }
+}
+
+/// `zone:x1,z1,x2,z2`.
+fn zone_area(name: &str, value: &str) -> Result<(u16, Area), String> {
+    let (zone, rect) = value
+        .split_once(':')
+        .ok_or_else(|| format!("{name}: expected zone:x1,z1,x2,z2: {value}"))?;
+    Ok((number(name, zone)?, area(name, rect)?))
 }
 
 fn list<T: std::str::FromStr>(name: &str, value: &str) -> Result<Vec<T>, String> {
@@ -446,6 +563,19 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, Str
         idle: Duration::from_secs(20),
         sample_interval: Duration::from_secs(2),
         max_failures: 0,
+        cycle: None,
+        chat: None,
+        trade: None,
+        travel: None,
+        gates: BTreeMap::new(),
+        zone_areas: BTreeMap::new(),
+        census: false,
+    };
+    let mut cycle = false;
+    let mut soak = Cycle {
+        session: Duration::from_secs(300),
+        pause: Duration::from_secs(20),
+        drop_chance: 0.2,
     };
     let mut first = true;
     while let Some(arg) = args.next() {
@@ -457,8 +587,13 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, Str
         if matches!(arg.as_str(), "-h" | "--help") {
             return Ok(Command::Help);
         }
-        if arg == "--no-spread" {
-            parsed.spread_sources = false;
+        match arg.as_str() {
+            "--no-spread" => parsed.spread_sources = false,
+            "--cycle" => cycle = true,
+            "--census" => parsed.census = true,
+            _ => {}
+        }
+        if matches!(arg.as_str(), "--no-spread" | "--cycle" | "--census") {
             continue;
         }
         let value = args.next().ok_or_else(|| format!("{arg}: missing value"))?;
@@ -480,10 +615,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, Str
             "--bots" => parsed.bots = number(&arg, &value)?,
             "--duration" => parsed.duration = time(&value)?,
             "--zone" => parsed.zone = Some(number(&arg, &value)?),
-            "--area" => match list::<f32>(&arg, &value)?.as_slice() {
-                &[x1, z1, x2, z2] => parsed.area = Some(Area::new([x1, z1], [x2, z2])),
-                _ => return Err(format!("--area: expected x1,z1,x2,z2: {value}")),
-            },
+            "--area" => parsed.area = Some(area(&arg, &value)?),
             "--radius" => parsed.radius = number(&arg, &value)?,
             "--prefix" => parsed.prefix = value,
             "--password-env" => parsed.password = PasswordSource::Env(value),
@@ -514,6 +646,20 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, Str
             "--idle" => parsed.idle = time(&value)?,
             "--sample-interval" => parsed.sample_interval = time(&value)?,
             "--max-failures" => parsed.max_failures = number(&arg, &value)?,
+            "--session" => soak.session = time(&value)?,
+            "--pause" => soak.pause = time(&value)?,
+            "--drop-chance" => soak.drop_chance = number(&arg, &value)?,
+            "--chat" => parsed.chat = Some(time(&value)?),
+            "--trade" => parsed.trade = Some(time(&value)?),
+            "--travel" => parsed.travel = Some(time(&value)?),
+            "--gate" => {
+                let (zone, rect) = zone_area(&arg, &value)?;
+                parsed.gates.insert(zone, rect);
+            }
+            "--zone-area" => {
+                let (zone, rect) = zone_area(&arg, &value)?;
+                parsed.zone_areas.insert(zone, rect);
+            }
             _ => return Err(format!("unknown argument {arg}")),
         }
     }
@@ -529,6 +675,23 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, Str
     if !(parsed.speed > 0.0 && parsed.reach > 0.0 && parsed.radius > 0.0) {
         return Err("--speed, --reach and --radius must be positive".to_owned());
     }
+    if !(0.0..=1.0).contains(&soak.drop_chance) {
+        return Err("--drop-chance must be between 0 and 1".to_owned());
+    }
+    if soak.session.is_zero() {
+        return Err("--session must be longer than zero".to_owned());
+    }
+    if parsed.travel.is_some() && parsed.gates.is_empty() {
+        return Err("--travel needs at least one --gate".to_owned());
+    }
+    if [parsed.chat, parsed.trade, parsed.travel]
+        .iter()
+        .flatten()
+        .any(Duration::is_zero)
+    {
+        return Err("--chat, --trade and --travel must be longer than zero".to_owned());
+    }
+    parsed.cycle = cycle.then_some(soak);
     parsed.spread_sources &= matches!(parsed.addr, SocketAddr::V4(v4) if v4.ip().is_loopback());
     Ok(Command::Run(Box::new(parsed)))
 }
@@ -608,6 +771,110 @@ mod tests {
     }
 
     #[test]
+    fn srv_010_soak_args_set_the_cycle_gates_and_per_zone_areas() {
+        let parsed = run("--addr 127.0.0.1:15100 --realm r --pin A");
+        assert_eq!(parsed.cycle, None);
+        assert_eq!((parsed.chat, parsed.trade, parsed.travel), (None, None, None));
+        assert!(parsed.gates.is_empty() && !parsed.census);
+
+        let parsed = run("--addr 127.0.0.1:15100 --realm r --pin A --cycle --census");
+        assert_eq!(
+            parsed.cycle,
+            Some(Cycle {
+                session: Duration::from_secs(300),
+                pause: Duration::from_secs(20),
+                drop_chance: 0.2
+            })
+        );
+        assert!(parsed.census);
+
+        let parsed = run(
+            "--addr 127.0.0.1:15100 --realm r --pin A --cycle --session 90s --pause 5s --drop-chance 0.5 \
+             --chat 30s --trade 2m --travel 1m --gate 1:80,50,76,46 --gate 2:2,2,5,5 \
+             --zone-area 2:8,8,28,28 --area 24,24,72,72",
+        );
+        let cycle = parsed.cycle.unwrap();
+        assert_eq!(
+            (cycle.session, cycle.pause, cycle.drop_chance),
+            (Duration::from_secs(90), Duration::from_secs(5), 0.5)
+        );
+        assert_eq!(
+            (parsed.chat, parsed.trade, parsed.travel),
+            (
+                Some(Duration::from_secs(30)),
+                Some(Duration::from_secs(120)),
+                Some(Duration::from_secs(60))
+            )
+        );
+        assert_eq!(parsed.gates[&1], Area::new([76.0, 46.0], [80.0, 50.0]));
+        assert_eq!(parsed.gates[&1].centre(0.5), [78.0, 0.5, 48.0]);
+        assert_eq!(parsed.gates[&2], Area::new([2.0, 2.0], [5.0, 5.0]));
+        // Zone 2 walks its own area, zone 1 the general one, and a zone with neither the square
+        // around its entry point.
+        assert_eq!(parsed.area_in(2, [0.0; 3]), Area::new([8.0, 8.0], [28.0, 28.0]));
+        assert_eq!(parsed.area_in(1, [0.0; 3]), Area::new([24.0, 24.0], [72.0, 72.0]));
+        let plain = run("--addr 127.0.0.1:1 --realm r --pin A --radius 5");
+        assert_eq!(
+            plain.area_in(3, [10.0, 0.0, 10.0]),
+            Area::new([5.0, 5.0], [15.0, 15.0])
+        );
+
+        for bad in [
+            "--drop-chance 1.5",
+            "--drop-chance NaN",
+            "--session 0",
+            "--travel 1m",
+            "--chat 0",
+            "--gate 1,2,3,4",
+            "--gate x:1,2,3,4",
+            "--zone-area 2:1,2,3",
+        ] {
+            assert!(
+                args(&format!("--addr 127.0.0.1:1 --realm r --pin A --cycle {bad}")).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn srv_010_soak_sessions_jitter_around_their_means_and_some_drop() {
+        let mut rng = Rng::new(3);
+        let mean = Duration::from_secs(60);
+        let draws: Vec<Duration> = (0..1000).map(|_| jitter(&mut rng, mean)).collect();
+        assert!(draws.iter().all(|&draw| draw >= mean / 2 && draw < mean * 3 / 2));
+        // Spread over the range, so bots that share a setting drift apart.
+        assert!(draws.iter().any(|&draw| draw < Duration::from_secs(40)));
+        assert!(draws.iter().any(|&draw| draw > Duration::from_secs(80)));
+        let average = draws.iter().sum::<Duration>() / 1000;
+        assert!(average > Duration::from_secs(57) && average < Duration::from_secs(63));
+
+        let cycle = Cycle {
+            session: Duration::from_secs(300),
+            pause: Duration::from_secs(20),
+            drop_chance: 0.25,
+        };
+        let plans: Vec<SessionPlan> = (0..1000).map(|_| cycle.plan(&mut rng)).collect();
+        let drops = plans.iter().filter(|plan| plan.end == SessionEnd::Drop).count();
+        assert!((200..300).contains(&drops), "{drops}");
+        assert!(plans.iter().all(|plan| {
+            plan.length >= Duration::from_secs(150)
+                && plan.length < Duration::from_secs(450)
+                && plan.pause >= Duration::from_secs(10)
+                && plan.pause < Duration::from_secs(30)
+        }));
+        let never = Cycle {
+            drop_chance: 0.0,
+            ..cycle
+        };
+        assert!((0..100).all(|_| never.plan(&mut rng).end == SessionEnd::Logout));
+        let always = Cycle {
+            drop_chance: 1.0,
+            ..cycle
+        };
+        assert!((0..100).all(|_| always.plan(&mut rng).end == SessionEnd::Drop));
+    }
+
+    #[test]
     fn srv_010_durations_take_units() {
         assert_eq!(parse_duration("300"), Some(Duration::from_secs(300)));
         assert_eq!(parse_duration("2m"), Some(Duration::from_secs(120)));
@@ -681,6 +948,25 @@ mod tests {
                 micros: 7,
                 budget_micros: None
             })
+        );
+
+        // The server's own log (SET-073) names the event's module, not its target.
+        assert_eq!(
+            parse_tick_line(
+                "2026-12-09T20:07:21.844Z DEBUG cs_server::zone::simulation zone tick world=1 zone=2 \
+                 tick=3912 micros=343 budget_micros=50000"
+            ),
+            Some(TickSample {
+                zone: 2,
+                micros: 343,
+                budget_micros: Some(50_000)
+            })
+        );
+        assert_eq!(
+            parse_tick_line(
+                "2026-12-09T20:07:21.848Z INFO cs_server::zone::ground npc drop: bundle zone=2 victim=47"
+            ),
+            None
         );
 
         let zones = tick_summaries(LOG);

@@ -44,6 +44,14 @@ impl ReturningSources {
         sources.insert(group, now);
     }
 
+    /// Forgets every source, as a restart does (`hello_login_variants`: each input starts alike).
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn forget_for_test(&self) {
+        let mut sources = self.last_login.lock().unwrap_or_else(PoisonError::into_inner);
+        sources.clear();
+        sources.shrink_to_fit();
+    }
+
     /// Whether `group` may take a reserved hash slot at `now`.
     pub(super) fn source(&self, group: IpAddr, now: Instant) -> Source {
         let sources = self.last_login.lock().unwrap_or_else(PoisonError::into_inner);

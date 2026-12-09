@@ -341,6 +341,20 @@ pub enum ConnectError {
     Proxy(#[from] proxy::ProxyError),
     #[error("TCP I/O failed")]
     Io(#[from] io::Error),
+    /// [`Listener::bind`] could not open its socket at `addr`; `source` is the OS's reason
+    /// (an address still in use after the retry window, an address that is not local, or no
+    /// usable network stack).
+    #[error("could not listen on {addr}")]
+    Bind {
+        addr: SocketAddr,
+        #[source]
+        source: io::Error,
+    },
+    /// The listener has stopped accepting: no connection or error follows. This is the
+    /// listener's own end, never a per-connection error, whatever I/O kind a connection
+    /// failed with (on Windows a reset peer can surface as a broken pipe).
+    #[error("the listener has closed")]
+    ListenerClosed,
 }
 
 /// An accepted server-side connection. The caller selects the role using inbound messages.

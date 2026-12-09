@@ -120,4 +120,10 @@ pub trait TextureLedger: Send {
         let _ = id;
         Some(job)
     }
+
+    /// Texture or texture sequence `id` read and prepared again because its file changed (ENG-085); `None` when the
+    /// host took the job, else the job back for the cache's own workers. By default as [`Self::prepare_again`].
+    fn reload(&mut self, id: &AssetId, job: LoadJob) -> Option<LoadJob> {
+        self.prepare_again(id, job)
+    }
 }

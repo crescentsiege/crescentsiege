@@ -224,6 +224,15 @@ impl Population {
     }
 }
 
+impl Population {
+    /// Takes every free place, as characters admitted to the world would, until the slots drop
+    /// (`world_full` tests: `HelloReject { full }` and the `full` band, SES-001, SES-005).
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn fill_for_test(self: &Arc<Self>) -> Vec<PopulationSlot> {
+        std::iter::from_fn(|| self.reserve().ok()).collect()
+    }
+}
+
 pub(crate) struct PopulationSlot(Arc<Population>);
 
 impl Drop for PopulationSlot {
@@ -1386,6 +1395,7 @@ impl ZoneSupervisor {
             maps,
             tick: 0,
             tick_at: Instant::now(),
+            applying_moves: false,
             war_npc_links: BTreeMap::new(),
             switch_links: objects::switch_links(&map.server.data.switches),
             closed_gates: map
@@ -1573,6 +1583,9 @@ struct Zone {
     // A pair is either fading until its deadline or already despawned.
     stealth_interest: BTreeMap<(EntityId, EntityId), Option<u64>>,
     tick_at: Instant,
+    /// Set while move reports are applied (a tick's batches, or a leave's waiting reports): a
+    /// zone change one of them causes does not apply the mover's waiting reports again.
+    applying_moves: bool,
     switch_links: BTreeMap<u32, objects::SwitchLink>,
     closed_gates: BTreeSet<u32>,
     war_npc_links: BTreeMap<EntityId, u32>,
@@ -1919,6 +1932,8 @@ impl Zone {
                 }
                 Command::Freeze(character, reply) => {
                     if let Ok(entity) = self.entity(character) {
+                        // SRV-003 (Q-1690): the leave's save holds where the character stopped.
+                        self.apply_waiting_moves(entity).await;
                         // Answer held companion replies before the resident leaves (MSG-093).
                         self.release_held_replies(entity);
                         self.close_stall(entity);
@@ -2343,10 +2358,7 @@ impl Zone {
         let send = |message| output.send(Role::World, message);
         let clock = skills::persistence::Clock::sample(self.tick, self.hz);
         let skill_tables = &self.simulation.data.skills;
-        character
-            .state
-            .skill_points
-            .retain(|&page, _| skill_tables.page(page).is_some());
+        refund_pageless_skill_points(&mut character, skill_tables, &self.simulation.stats);
         let mut skill_timers = live.transfer_skill_timers.take().unwrap_or_else(|| {
             skills::persistence::LiveTimers::restore(
                 &character.state.skill_timers,
@@ -2654,3 +2666,44 @@ fn panic_zone_for_test() -> ! {
 }
 
 pub(crate) type Zones = BTreeMap<ZoneId, ZoneHandle>;
+
+/// SKS-021 (Q-1691): points a stored character holds on a page with no `skill_pages` row (a content
+/// update removed or renumbered it) go back to the free pool when the character is loaded, logged
+/// once. They are gone from the page map afterwards, so a later entry finds nothing to move.
+fn refund_pageless_skill_points(
+    character: &mut Character,
+    skill_tables: &crate::data::skills::SkillTables,
+    stats: &crate::world::Stats,
+) {
+    let mut refunded: Vec<(u8, u16)> = Vec::new();
+    character.state.skill_points.retain(|&page, &mut points| {
+        let kept = skill_tables.page(page).is_some();
+        if !kept && points > 0 {
+            refunded.push((page, points));
+        }
+        kept
+    });
+    if refunded.is_empty() {
+        return;
+    }
+    let returned: u16 = refunded
+        .iter()
+        .fold(0, |sum, &(_, points)| sum.saturating_add(points));
+    let free = stats.free_skill_points(&character.state).saturating_add(returned);
+    if stats.set_free_skill_points(&mut character.state, free) {
+        tracing::info!(
+            character = %character.name,
+            pages = ?refunded,
+            returned,
+            free,
+            "skill points on pages with no skill_pages row returned to the free pool"
+        );
+    } else {
+        tracing::warn!(
+            character = %character.name,
+            pages = ?refunded,
+            returned,
+            "skill points on pages with no skill_pages row dropped: the profile has no free_skill_points stat"
+        );
+    }
+}

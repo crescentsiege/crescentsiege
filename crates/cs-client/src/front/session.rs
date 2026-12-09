@@ -346,7 +346,10 @@ impl FrontRuntime {
                 self.world_connected = false;
                 self.leaving_world.clear_battle();
                 self.world_inbox.clear();
-                self.world_entities = None;
+                if self.world_entities.take().is_some() {
+                    // ENG-063, ENG-076: a lost connection drops the world set's hold on the world windows' sounds.
+                    self.hold_layout_sounds();
+                }
                 self.select_session_closed();
                 self.handover = None;
                 self.set_logout_countdown(0);

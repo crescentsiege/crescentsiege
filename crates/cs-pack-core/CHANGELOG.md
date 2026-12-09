@@ -4,6 +4,8 @@ Format and public-interface changes (ARCH-012).
 
 ## Unreleased
 
+- Add `shown`, which shows a file path in error and warning messages quoted, with `/` as the separator on
+  Windows. Folder-walk and realm file errors use it, so realm file errors now quote the file name.
 - Realm readers accept the optional build host and key pair and the optional
   crash report URL (PKG-001, LCH-002, Q-899). `Realm::build_url` and `Realm::build_keys`
   return options.

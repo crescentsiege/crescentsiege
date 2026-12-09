@@ -58,29 +58,29 @@ pub fn supported_formats() -> Result<SupportedFormats, cs_pack_core::package::Un
 /// Errors encountered while opening or validating server content at start-up.
 #[derive(Debug, Error)]
 pub enum ContentError {
-    #[error("could not read {path:?}: {source}")]
+    #[error("could not read {}: {source}", path.display())]
     Io {
         path: PathBuf,
         #[source]
         source: io::Error,
     },
-    #[error("file {path:?} exceeds maximum size of {max_bytes} bytes")]
+    #[error("file {} exceeds maximum size of {max_bytes} bytes", path.display())]
     FileTooLarge { path: PathBuf, max_bytes: u64 },
-    #[error("no release manifest found at {0:?}")]
+    #[error("no release manifest found at {}", .0.display())]
     MissingRelease(PathBuf),
-    #[error("could not load realm file {path:?}: {source}")]
+    #[error("could not load realm file {}: {source}", path.display())]
     RealmFile {
         path: PathBuf,
         #[source]
         source: Box<cs_pack_core::RealmError>,
     },
-    #[error("could not open release history {path:?}: {source}")]
+    #[error("could not open release history {}: {source}", path.display())]
     History {
         path: PathBuf,
         #[source]
         source: Box<cs_pack_core::HistoryError>,
     },
-    #[error("could not decode release manifest {path:?}: {source}")]
+    #[error("could not decode release manifest {}: {source}", path.display())]
     ReleaseDecode {
         path: PathBuf,
         #[source]

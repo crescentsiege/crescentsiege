@@ -9,7 +9,7 @@ use cs_formats::{
     },
     mesh::{Address, BlendFactor, SortGroup},
 };
-use cs_pack_core::{AssetId, AssetIdError};
+use cs_pack_core::{AssetId, AssetIdError, shown};
 use toml::{
     Spanned,
     de::{DeTable, DeValue},
@@ -40,12 +40,12 @@ pub(super) fn compile(path: &Path, bytes: &[u8]) -> BuildResult<(Vec<u8>, Refere
             .take_while(|&at| at < error.valid_up_to())
             .count()
             + 1;
-        format!("{path:?}:{line}: document: {error}")
+        format!("{}:{line}: document: {error}", shown(path))
     })?;
     let line = |offset| line_breaks(bytes).take_while(|&at| at < offset).count() + 1;
     let doc = DeTable::parse(text).map_err(|error| {
         let offset = error.span().map_or(0, |span| span.start);
-        format!("{path:?}:{}: document: {error}", line(offset))
+        format!("{}:{}: document: {error}", shown(path), line(offset))
     })?;
     let mut root = Table::new(doc.get_ref(), Site::root());
     let mut references = BTreeMap::new();
@@ -105,10 +105,16 @@ impl ReferenceLocations {
                     self.0.get(key)
                 });
                 if let Some((line, key)) = site {
-                    return format!("{path:?}:{line}: {key}: {:?} {}", reference.id, reference.reason).into();
+                    return format!(
+                        "{}:{line}: {key}: {:?} {}",
+                        shown(path),
+                        reference.id,
+                        reference.reason
+                    )
+                    .into();
                 }
             }
-            format!("{path:?}:1: document: {error}").into()
+            format!("{}:1: document: {error}", shown(path)).into()
         })
     }
 }
@@ -566,7 +572,7 @@ impl Site {
         line: impl Fn(usize) -> usize,
         error: impl Display,
     ) -> Box<dyn std::error::Error> {
-        format!("{path:?}:{}: {}: {error}", line(self.offset), self.key).into()
+        format!("{}:{}: {}: {error}", shown(path), line(self.offset), self.key).into()
     }
 }
 

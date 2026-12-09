@@ -331,9 +331,17 @@ pub struct FrontRuntime {
     /// The presentation random source's seed (ENG-100): `effects.seed` as the host resolved it at start-up. The HUD
     /// and the entity store seed their generators with it.
     presentation_seed: u64,
+    /// The front end's generator of the presentation random source (ENG-100, stream 2⁶³ + 9): the login screen's
+    /// nation layout (GST-040) and the end-screen set (BLC-020). It is apart from the HUD's, so its draws never shift
+    /// the HUD's.
+    front_random: cs_world::effects::random::Pcg32,
     /// The front-end music's streamed entry, held by the front-end set while a front-end screen is active (ENG-063,
     /// ENG-067, Q-1656).
     front_music_hold: Option<cs_engine::assets::manager::Handle<cs_engine::sounds::StreamBytes>>,
+    /// Whether the front-end set is held (ENG-063), and with it the sounds of the layouts only front-end windows name:
+    /// from start-up until the front end is left for the loading screen `EnterWorld` starts (GST-160), and again from
+    /// the return to a front-end screen (Q-1692).
+    front_end_set: bool,
     /// The provider UI sounds play from ([`Self::play_ui_sound`]); without one they are not played.
     ui_sound_assets: Option<Box<dyn cs_audio::game::events::SoundAssets>>,
     /// Story scene and arena lobby tracks for the world's music player (AUD-053, WKC-075).
@@ -486,7 +494,7 @@ impl FrontRuntime {
             |id| {
                 content
                     .fonts
-                    .get(cs_engine::sets::FrontSet::FrontEnd, &id.parse().ok()?)
+                    .get(cs_engine::sets::FrontSet::Session, &id.parse().ok()?)
                     .cloned()
             },
             AtlasConfig::default(),
@@ -546,7 +554,9 @@ impl FrontRuntime {
             assets: None,
             layout_sounds: BTreeMap::new(),
             presentation_seed: 0,
+            front_random: front_random(0),
             front_music_hold: None,
+            front_end_set: true,
             ui_sound_assets: None,
             world_music: Vec::new(),
             ui_sounds: Default::default(),
@@ -647,12 +657,42 @@ impl FrontRuntime {
         crate::m13::apply_window_layouts(&self.content.profile, &mut registry);
         self.ui.windows.reload_layouts(registry, layouts.clone());
         self.content.layouts = layouts;
+        self.content.world_layouts = self.content.world_window_layouts();
+        self.content.front_end_layouts = self.content.front_end_window_layouts();
         self.hold_layout_sounds();
         self.roles = ControlRoles::default();
         self.content.strings = Arc::clone(&strings);
         self.controls
             .set_strings(layout_strings(strings, self.options.language.clone()));
         self.bind_front_cursor();
+        Ok(())
+    }
+
+    /// ENG-085, ENG-086: reads the font roles and fonts from `source` again; the next draw uses them, its glyph cache
+    /// cleared. A font that does not load keeps the ones before.
+    pub fn reload_folder_fonts(
+        &mut self,
+        source: &dyn cs_profile::ProfileSource,
+    ) -> Result<(), ContentError> {
+        let mut content = FrontContent::empty(self.content.profile.clone())
+            .map_err(|error| ContentError::Data(error.into()))?;
+        content.load_fonts(source)?;
+        self.controls
+            .text
+            .reload_fonts(
+                content.font_roles.clone(),
+                content.default_face.as_deref(),
+                |id| {
+                    content
+                        .fonts
+                        .get(cs_engine::sets::FrontSet::FrontEnd, &id.parse().ok()?)
+                        .cloned()
+                },
+            )
+            .map_err(|error| ContentError::Data(error.into()))?;
+        self.content.fonts = content.fonts;
+        self.content.font_roles = content.font_roles;
+        self.content.default_face = content.default_face;
         Ok(())
     }
 
@@ -763,10 +803,18 @@ impl FrontRuntime {
     }
 
     /// Seeds the presentation random source (ENG-100) with `seed`, `effects.seed` as the host resolved it once at
-    /// start-up (FXR-120: 0 replaced by a clock seed). The HUD and the world's entities made from now on use it; a
-    /// runtime never given one uses 0.
+    /// start-up (FXR-120: 0 replaced by a clock seed). The HUD and the world's entities made from now on use it, and
+    /// the front end's own generator starts again from it; a runtime never given one uses 0.
     pub fn set_presentation_seed(&mut self, seed: u64) {
         self.presentation_seed = seed;
+        self.front_random = front_random(seed);
+    }
+
+    /// A uniform choice of 0..count from the front end's generator (ENG-100's front-end stream), drawing one word;
+    /// `None`, drawing nothing, when `count` is 0.
+    pub(crate) fn front_choice(&mut self, count: usize) -> Option<usize> {
+        let count = u32::try_from(count).ok().filter(|count| *count > 0)?;
+        Some(self.front_random.integer(count) as usize)
     }
 
     /// The presentation random source's seed ([`Self::set_presentation_seed`]).
@@ -796,17 +844,28 @@ impl FrontRuntime {
 
     /// Holds the sounds each loaded layout names, as `high` entries of kind `sound`, for as long as the layout is
     /// loaded (ENG-053, ENG-067, Q-1654): its sounds stay referenced while no voice plays them, and a layout no
-    /// longer loaded lets its sounds go, to their keep time (ENG-062). The new holds are taken before the old ones
-    /// are dropped, so a sound still named keeps its entry. Without the asset manager nothing is held.
+    /// longer loaded lets its sounds go, to their keep time (ENG-062). The layouts only world windows name are the
+    /// world set's (ENG-063): their sounds are held from entering the world (`EnterWorld`) until leaving it, by
+    /// returning to character select, logging out or losing the connection, when ENG-076's release frees them. The
+    /// layouts only front-end windows name are the front-end set's: their sounds are held while a front-end screen is
+    /// active, let go when the front end is left for the world (GST-160) and requested again on the return to
+    /// character select (Q-1692). The other loaded layouts are the session set's, held throughout. The new holds are taken before the
+    /// old ones are dropped, so a sound still named keeps its entry. Without the asset manager nothing is held.
     pub(crate) fn hold_layout_sounds(&mut self) {
         let Some((_, assets)) = self.managed_sounds() else {
             self.layout_sounds.clear();
             return;
         };
+        let in_world = self.world_entities.is_some();
+        let front_end = self.front_end_set;
+        let (world_layouts, front_end_layouts) =
+            (&self.content.world_layouts, &self.content.front_end_layouts);
         let held = self
             .content
             .layouts
             .iter()
+            .filter(|(id, _)| in_world || !world_layouts.contains(*id))
+            .filter(|(id, _)| front_end || !front_end_layouts.contains(*id))
             .map(|(id, layout)| {
                 let sounds = layout_sound_ids(layout)
                     .into_iter()
@@ -1307,16 +1366,29 @@ impl FrontRuntime {
         self.select.has_list = has_list;
         self.rename = None;
         self.handover = None;
+        let mut front_end_requested = false;
         if matches!(screen, Screen::Loading | Screen::World) {
-            // Leaving the front end releases the front-end set's hold on its music (ENG-063).
+            // Leaving the front end for the world (GST-160) releases the front-end set (ENG-063): its hold on the
+            // front-end music and on the front-end windows' sounds. The select scene goes with the screen (the host's
+            // Scene::release_select); zone entry's release then frees what only they held (ENG-075 step 3).
             self.front_music_hold = None;
+            if std::mem::take(&mut self.front_end_set) {
+                self.hold_layout_sounds();
+            }
         } else {
             self.leaving_world.clear_battle();
             self.player = None;
             if let Some(controls) = self.world_controls.take() {
                 self.camera_adjustments = Some(controls.camera.adjustments);
             }
-            self.world_entities = None;
+            let left_world = self.world_entities.take().is_some();
+            // ENG-063 (Q-1692): a front-end screen after the world requests the front-end set again.
+            front_end_requested = !std::mem::replace(&mut self.front_end_set, true);
+            if left_world || front_end_requested {
+                // ENG-063, ENG-076: leaving the world drops the world set's hold on the world windows' sounds, and the
+                // front-end set holds the front-end windows' sounds again.
+                self.hold_layout_sounds();
+            }
             self.hud = None;
             self.world_inbox.clear();
             self.pending_zone = None;
@@ -1348,6 +1420,10 @@ impl FrontRuntime {
             Screen::CharacterSelect => {
                 self.start_front_music();
                 self.enter_select();
+                if front_end_requested {
+                    // Behind character selection's loading state (ENG-063, ENG-067, GST-162).
+                    self.wait_for_front_end_set();
+                }
             }
             Screen::Loading => self.enter_loading(),
             Screen::World => self.enter_world(),
@@ -2059,6 +2135,11 @@ impl UiSounds {
 }
 
 /// The sound assets `layout` names (ENG-053): every node's open, close, hover, click and typing sounds, each once.
+/// The front end's generator on ENG-100's front-end stream, seeded with the presentation seed.
+fn front_random(seed: u64) -> cs_world::effects::random::Pcg32 {
+    cs_world::effects::random::Pcg32::new(seed, cs_world::effects::random::streams::FRONT)
+}
+
 fn layout_sound_ids(layout: &cs_formats::layout::Layout) -> std::collections::BTreeSet<&str> {
     let mut ids = std::collections::BTreeSet::new();
     let mut nodes = vec![&layout.root];
@@ -2822,6 +2903,325 @@ mod tests {
             "released when it ends"
         );
         assert!(!assets.contains(&open, AssetKind::Sound));
+    }
+
+    /// ENG-063, ENG-076: the layouts only world windows name are the world set's. Their sounds are held from entering
+    /// the world (`EnterWorld`) until leaving it, by returning to character select or losing the connection, and are
+    /// then unreferenced for ENG-076's release; the other loaded layouts' sounds stay held throughout.
+    #[test]
+    fn eng_063_the_world_windows_sounds_are_held_from_entering_the_world_until_leaving_it() {
+        use cs_engine::{
+            assets::manager::{AssetManager, AssetSource, Failure, Reason, Resolved},
+            tasks::{PoolConfig, TaskPool},
+        };
+        use cs_formats::layout::{self, Layout, LayoutNode, NodeKind, NodeSounds};
+        use cs_pack_core::{AssetId, AssetKind};
+
+        const FRONT: &str = "sound/front.flac";
+        const WORLD: &str = "sound/world.flac";
+        const TONE: &[u8] = include_bytes!("../../../cs-audio/fuzz/corpus/decode/sine.flac");
+        struct Sounds;
+        impl AssetSource for Sounds {
+            fn resolve(&self, id: &AssetId) -> Result<Resolved, Failure> {
+                [FRONT, WORLD]
+                    .contains(&id.as_str())
+                    .then_some(Resolved {
+                        kind: Some(AssetKind::Sound),
+                        size: Some(TONE.len() as u64),
+                    })
+                    .ok_or_else(|| Failure::new(Reason::Missing, id.as_str()))
+            }
+            fn read_asset(&self, _: &AssetId, _: u64) -> Result<Vec<u8>, Failure> {
+                Ok(TONE.to_vec())
+            }
+        }
+        let window = |sound: &str| Layout {
+            format: layout::FORMAT_VERSION,
+            design_size: [1024, 768],
+            root: LayoutNode {
+                kind: NodeKind::Window { styles: vec![] },
+                id: "window".into(),
+                rect: [0, 0, 64, 32],
+                drag: None,
+                role: 0,
+                tooltip: None,
+                sounds: NodeSounds {
+                    open: Some(sound.into()),
+                    ..NodeSounds::default()
+                },
+                resident: Default::default(),
+                hidden: false,
+                children: Vec::new(),
+            },
+        };
+
+        let pool = TaskPool::start(&PoolConfig::new(2, 65_536, 512).unwrap()).unwrap();
+        let assets = AssetManager::new(pool.sender());
+        assets.set_source(Arc::new(Sounds));
+        let (front_sound, world_sound): (AssetId, AssetId) = (FRONT.parse().unwrap(), WORLD.parse().unwrap());
+        let held = |id: &AssetId| {
+            assets.contains(id, AssetKind::Sound) && !assets.is_unreferenced(id, AssetKind::Sound)
+        };
+        let (mut front, _) = recording_front();
+        front
+            .content
+            .layouts
+            .insert("ui/front.cslayout".into(), window(FRONT));
+        front
+            .content
+            .layouts
+            .insert("ui/world.cslayout".into(), window(WORLD));
+        front.content.world_layouts.insert("ui/world.cslayout".into());
+        front.install_assets(assets.clone());
+        front.install_sound_tasks(pool.sender());
+        assert!(held(&front_sound), "a front-end layout's sound is held");
+        assert!(
+            !assets.contains(&world_sound, AssetKind::Sound),
+            "a world window's sound is not held before entering the world"
+        );
+
+        let enter = |front: &mut FrontRuntime| {
+            front.player = Some(WorldPlayer {
+                zone: 1,
+                position: [0.0; 3],
+                heading: 0.0,
+                character: Box::new(CharacterState {
+                    summary: CharacterSummary {
+                        id: 1,
+                        name: "Player".into(),
+                        nation: 1,
+                        race: 1,
+                        class: 1,
+                        level: 1,
+                        zone: 1,
+                        appearance: vec![],
+                        equipment: vec![],
+                    },
+                    hp: 10,
+                    hp_max: 10,
+                    mp: 0,
+                    mp_max: 0,
+                    stats: vec![],
+                    experience: 0,
+                    experience_next: 0,
+                    flags: 0,
+                    social: None,
+                }),
+                time_of_day: 12.0,
+                tick: 0,
+                tick_rate: 20,
+            });
+            front.start_world_controls();
+            front.screen = Screen::World;
+        };
+        enter(&mut front);
+        assert!(
+            held(&world_sound),
+            "entering the world holds the world windows' sounds"
+        );
+        assert!(held(&front_sound));
+
+        front.return_to_character_select();
+        front.begin(front.time, None);
+        assert!(front.world_entities().is_none());
+        assert!(
+            assets.is_unreferenced(&world_sound, AssetKind::Sound),
+            "returning to character select lets the world windows' sounds go"
+        );
+        assert!(held(&front_sound), "the front-end layout's sound stays held");
+
+        enter(&mut front);
+        assert!(held(&world_sound), "entering the world again holds them again");
+        front.close_session(SessionRole::World);
+        assert!(
+            assets.is_unreferenced(&world_sound, AssetKind::Sound),
+            "a lost connection lets the world windows' sounds go"
+        );
+        assert!(held(&front_sound));
+    }
+
+    /// ENG-063, GST-160, GST-162 (Q-1692): the layouts only front-end windows name are the front-end set's. Their
+    /// sounds are let go when the front end is left for the loading screen `EnterWorld` starts, so zone entry's
+    /// release frees them, and are requested again on the return to character select, whose loading state waits for
+    /// them; the session set's layouts keep their sounds throughout, and the world windows' sounds are held only in
+    /// the world, as before.
+    #[test]
+    fn eng_063_gst_160_front_end_set_sounds_are_released_in_the_world_and_awaited_on_return_to_select() {
+        use cs_engine::{
+            assets::manager::{AssetManager, AssetSource, AssetState, Failure, Reason, Resolved},
+            tasks::{CompletionSource, PoolConfig, TaskPool},
+        };
+        use cs_formats::layout::{self, Layout, LayoutNode, NodeKind, NodeSounds};
+        use cs_pack_core::{AssetId, AssetKind};
+
+        const FRONT_END: &str = "sound/front_end.flac";
+        const SESSION: &str = "sound/session.flac";
+        const WORLD: &str = "sound/world.flac";
+        const TONE: &[u8] = include_bytes!("../../../cs-audio/fuzz/corpus/decode/sine.flac");
+        struct Sounds;
+        impl AssetSource for Sounds {
+            fn resolve(&self, id: &AssetId) -> Result<Resolved, Failure> {
+                [FRONT_END, SESSION, WORLD]
+                    .contains(&id.as_str())
+                    .then_some(Resolved {
+                        kind: Some(AssetKind::Sound),
+                        size: Some(TONE.len() as u64),
+                    })
+                    .ok_or_else(|| Failure::new(Reason::Missing, id.as_str()))
+            }
+            fn read_asset(&self, _: &AssetId, _: u64) -> Result<Vec<u8>, Failure> {
+                Ok(TONE.to_vec())
+            }
+        }
+        let window = |sound: &str| Layout {
+            format: layout::FORMAT_VERSION,
+            design_size: [1024, 768],
+            root: LayoutNode {
+                kind: NodeKind::Window { styles: vec![] },
+                id: "window".into(),
+                rect: [0, 0, 64, 32],
+                drag: None,
+                role: 0,
+                tooltip: None,
+                sounds: NodeSounds {
+                    click: Some(sound.into()),
+                    ..NodeSounds::default()
+                },
+                resident: Default::default(),
+                hidden: false,
+                children: Vec::new(),
+            },
+        };
+
+        let pool = TaskPool::start(&PoolConfig::new(2, 65_536, 512).unwrap()).unwrap();
+        let assets = AssetManager::new(pool.sender());
+        assets.set_source(Arc::new(Sounds));
+        let (front_end_sound, session_sound, world_sound): (AssetId, AssetId, AssetId) = (
+            FRONT_END.parse().unwrap(),
+            SESSION.parse().unwrap(),
+            WORLD.parse().unwrap(),
+        );
+        let held = |id: &AssetId| {
+            assets.contains(id, AssetKind::Sound) && !assets.is_unreferenced(id, AssetKind::Sound)
+        };
+        let ready = || assets.stats().entries(AssetKind::Sound, AssetState::Ready);
+        // The pool's finished loads, applied at F3 as the host does.
+        let finish = |loads: usize| {
+            for _ in 0..loads {
+                let completion = pool
+                    .next_timeout(Duration::from_secs(30))
+                    .expect("a sound never loaded");
+                assert!(assets.accept(completion).is_none());
+            }
+            assets.apply(Duration::ZERO, Duration::from_secs(60));
+        };
+        let (mut front, _) = recording_front();
+        for (id, sound) in [
+            ("ui/login.cslayout", FRONT_END),
+            ("ui/box.cslayout", SESSION),
+            ("ui/world.cslayout", WORLD),
+        ] {
+            front.content.layouts.insert(id.into(), window(sound));
+        }
+        front.content.front_end_layouts.insert("ui/login.cslayout".into());
+        front.content.world_layouts.insert("ui/world.cslayout".into());
+        front.install_assets(assets.clone());
+        front.install_sound_tasks(pool.sender());
+        finish(2);
+        assert_eq!(ready(), 2);
+        assert!(
+            held(&front_end_sound),
+            "the front-end set holds its windows' sounds"
+        );
+        assert!(held(&session_sound));
+        assert!(!assets.contains(&world_sound, AssetKind::Sound));
+
+        // `EnterWorld` (session.rs), then the loading screen it starts.
+        front.player = Some(WorldPlayer {
+            zone: 1,
+            position: [0.0; 3],
+            heading: 0.0,
+            character: Box::new(CharacterState {
+                summary: CharacterSummary {
+                    id: 1,
+                    name: "Player".into(),
+                    nation: 1,
+                    race: 1,
+                    class: 1,
+                    level: 1,
+                    zone: 1,
+                    appearance: vec![],
+                    equipment: vec![],
+                },
+                hp: 10,
+                hp_max: 10,
+                mp: 0,
+                mp_max: 0,
+                stats: vec![],
+                experience: 0,
+                experience_next: 0,
+                flags: 0,
+                social: None,
+            }),
+            time_of_day: 12.0,
+            tick: 0,
+            tick_rate: 20,
+        });
+        front.start_world_controls();
+        assert!(
+            held(&world_sound),
+            "entering the world holds the world windows' sounds"
+        );
+        finish(1);
+        front.request_screen(Screen::Loading);
+        front.begin(front.time, None);
+        assert_eq!(front.screen, Screen::Loading);
+        assert!(
+            assets.is_unreferenced(&front_end_sound, AssetKind::Sound),
+            "entering the world lets the front-end windows' sounds go"
+        );
+        assert!(held(&session_sound), "the session set's sounds stay held");
+        assert!(
+            held(&world_sound),
+            "the world windows' sounds are held in the world"
+        );
+        // Zone entry's release (ENG-075 step 3) frees what only the front-end set held.
+        assets.release_unreferenced();
+        assert!(!assets.contains(&front_end_sound, AssetKind::Sound));
+        assert!(held(&session_sound) && held(&world_sound));
+        assert_eq!(ready(), 2);
+        front.screen = Screen::World;
+
+        // The return to character select requests the front-end set again, behind the screen's loading state.
+        front.return_to_character_select();
+        front.begin(front.time, None);
+        assert_eq!(front.screen, Screen::CharacterSelect);
+        assert!(
+            held(&front_end_sound),
+            "the return to character select requests the front-end windows' sounds again"
+        );
+        assert!(assets.is_unreferenced(&world_sound, AssetKind::Sound));
+        assert!(held(&session_sound));
+        front.select.has_list = true;
+        for frame in 0..3 {
+            front.tick_select();
+            assert_eq!(
+                front.loading_context(),
+                LoadingContext::SelectBlack,
+                "frame {frame}: character selection waits for the front-end set"
+            );
+            assert!(!front.ui_enabled);
+        }
+        finish(1);
+        front.tick_select();
+        assert_eq!(
+            front.loading_context(),
+            LoadingContext::Play,
+            "the screen shows once the front-end set is ready"
+        );
+        assert!(front.ui_enabled);
+        assert_eq!(ready(), 3, "the front-end windows' sound is ready again");
+        assert!(held(&front_end_sound) && held(&session_sound));
     }
 
     /// ENG-068, ENG-140: the front end's mixer, which plays every sound of the client (AUD-001), drops sounds later

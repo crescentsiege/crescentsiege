@@ -1000,3 +1000,66 @@ fn eng_053_a_sequence_naming_itself_as_a_frame_fails_with_dependency_and_is_rele
         "released: nothing but its handle held it"
     );
 }
+
+/// ENG-085, ENG-086: a texture whose file changed is read and prepared again for its entry; every handle keeps
+/// drawing the current version until the new one is uploaded, and from then on draws the new one, through the same
+/// handle and slot, its entry charged the new version's bytes. A texture the cache does not hold is not reloaded.
+#[test]
+fn eng_085_a_changed_texture_replaces_its_version_behind_the_handles_it_has() {
+    let pool = threads();
+    let manager = AssetManager::with_config(pool.sender(), AssetConfig::default());
+    let folder = Arc::new(crate::assets::manager::tests::Folder::default());
+    folder.write("textures/a.ktx2", &solid_ktx2([200, 30, 30, 255]));
+    let source: Arc<dyn AssetSource> = folder.clone();
+    manager.set_source(Arc::clone(&source));
+    let failures = ReadFailures::default();
+    let mut cache = TextureCache::new(
+        GpuDevice::headless().unwrap(),
+        TextureCacheConfig::default(),
+        texture_reader(source, failures.clone(), manager.read_limit()),
+    )
+    .unwrap();
+    cache.set_ledger(Box::new(ManagedTextures::new(
+        manager.clone(),
+        TaskClass::Normal,
+        failures,
+    )));
+    let texture = cache.load(id("textures/a.ktx2"));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while texture.state() == LoadState::Loading {
+        assert!(Instant::now() < deadline, "the first version never loaded");
+        cache.upload_frame().unwrap();
+        cache.wait_for_worker(Duration::from_millis(50)).ok();
+    }
+    manager.apply(Duration::ZERO, Duration::from_secs(60));
+    let first = texture.texture().unwrap();
+    assert_eq!(first.mip_level_count(), 1);
+    assert_eq!(manager.stats().charge(Budget::Texture).charge, BYTES);
+
+    folder.write("textures/a.ktx2", &mips_ktx2());
+    assert!(cache.reload(&id("textures/a.ktx2")));
+    assert!(!cache.reload(&id("textures/other.ktx2")), "not held");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        assert_eq!(
+            texture.state(),
+            LoadState::Ready,
+            "the current version stays bound"
+        );
+        if texture.texture().unwrap().mip_level_count() == 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the new version never replaced the old"
+        );
+        cache.upload_frame().unwrap();
+        cache.wait_for_worker(Duration::from_millis(50)).ok();
+    }
+    assert_ne!(texture.texture().unwrap(), first);
+    let again = cache.load(id("textures/a.ktx2"));
+    assert!(again.shares_resource(&texture), "one slot");
+    manager.apply(Duration::ZERO, Duration::from_secs(60));
+    assert_eq!(manager.stats().charge(Budget::Texture).charge, BYTES + BYTES / 4);
+    assert_eq!(manager.stats().entries(AssetKind::Texture, AssetState::Ready), 1);
+}

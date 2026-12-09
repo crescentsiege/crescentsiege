@@ -1,7 +1,5 @@
 //! Login panel and login-role exchange (GST-040 to GST-048).
 
-use std::hash::{BuildHasher, RandomState};
-
 use cs_formats::{layout::NodeKind, strings::format::Value};
 use cs_ui::{
     NodeId, UiFrame,
@@ -45,13 +43,10 @@ impl FrontRuntime {
             .unwrap_or(false)
             && !nations.is_empty()
         {
-            let random = RandomState::new();
-            let bound = nations.len() as u64;
-            let limit = u64::MAX - u64::MAX % bound;
-            if let Some(id) = (0u64..)
-                .map(|i| random.hash_one(i))
-                .find(|n| *n < limit)
-                .and_then(|n| nations.get((n % bound) as usize))
+            // ENG-100: the front-end stream of the presentation random source.
+            if let Some(id) = self
+                .front_choice(nations.len())
+                .and_then(|index| nations.get(index))
             {
                 nation = *id;
             }
@@ -245,6 +240,12 @@ impl FrontRuntime {
         self.login.connect_at = None;
         let sent_ticket = self.login.ticket.take().is_none();
         match (role, reason) {
+            // GST-062, SES-006: a locked or maintenance world refuses `SelectServer` from a non-GM account this way.
+            (SessionRole::Login, DisconnectReason::Maintenance) => {
+                self.login.attempt = None;
+                self.refuse_world("world.closed", reason as u64, false);
+                true
+            }
             (SessionRole::Login, _) => {
                 self.login.attempt = None;
                 self.refuse_world("world.login_failed", reason as u64, false);
@@ -664,5 +665,62 @@ impl FrontRuntime {
 
     pub fn website(&self) -> Option<&str> {
         self.options.website.as_deref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cs_profile::{
+        Profile,
+        engine::{engine_tables, front::FRONT_FILE, profile_schema},
+    };
+    use cs_testdata::front::login;
+    use cs_world::effects::random::{Pcg32, streams};
+
+    use crate::front::{FrontOptions, FrontRuntime, roles::FrontContent, stub::StubConfig};
+
+    /// The nation whose login layout each of `entries` entries to the login screen shows, on a front end with two
+    /// nations, `front.login.random_nation_layout` and presentation seed `seed`.
+    fn login_nations(seed: u64, entries: usize) -> Vec<u32> {
+        let source = login::source(true, false).unwrap().with(
+            FRONT_FILE,
+            format!("login.random_nation_layout = true\n{}", login::FRONT),
+        );
+        let schema = profile_schema().unwrap();
+        let tables = engine_tables().unwrap();
+        let profile = Profile::load(&source, &schema, &tables).unwrap();
+        let mut front = FrontRuntime::new(
+            FrontOptions::default(),
+            Profile::defaults(&schema, &tables),
+            FrontContent::load(profile, &source),
+            Box::new(StubConfig::default().into_port(3, "|").unwrap()),
+        )
+        .unwrap();
+        front.set_presentation_seed(seed);
+        assert_eq!(front.content.profile.front_data().creation.nation_ids(), [1, 2]);
+        (0..entries)
+            .map(|_| {
+                front.enter_login();
+                let window = front.ui.windows.named_window("login").unwrap();
+                front.ui.windows.window(window).unwrap().tree.nation().unwrap()
+            })
+            .collect()
+    }
+
+    /// ENG-100, GST-040 (Q-1689): the login screen's random nation layout is drawn from the front-end stream
+    /// (2⁶³ + 9) seeded with the presentation seed, one word per entry: the same seed shows the same layouts, and
+    /// they follow the stream's next words.
+    #[test]
+    fn eng_100_gst_040_login_nation_layout_draws_from_the_front_stream() {
+        let mut stream = Pcg32::new(41, streams::FRONT);
+        let expected: Vec<u32> = (0..12).map(|_| [1, 2][stream.integer(2) as usize]).collect();
+        assert!(expected.contains(&1) && expected.contains(&2));
+        assert_eq!(login_nations(41, 12), expected);
+        assert_eq!(
+            login_nations(41, 12),
+            expected,
+            "the same seed gives the same layouts"
+        );
+        assert_ne!(login_nations(42, 12), expected, "the layouts follow the seed");
     }
 }

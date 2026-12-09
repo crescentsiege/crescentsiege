@@ -1061,6 +1061,9 @@ fn assert_files_clean(path: &Path) {
         let path = entry.unwrap().path();
         if path.is_dir() {
             assert_files_clean(&path);
+        } else if path.extension().is_some_and(|extension| extension == "lock") {
+            // The log's empty lock files stay locked while the log is open, which Windows enforces on reads.
+            assert_eq!(fs::metadata(&path).unwrap().len(), 0, "{path:?}");
         } else {
             let bytes = fs::read(&path).unwrap();
             for token in [data::ACCOUNT, data::PASSWORD] {
@@ -1568,6 +1571,12 @@ fn t_gst_07_world_checks_refusals_and_reentry() {
             "world.login_failed",
             false,
             Some("World one (0)"),
+        ),
+        (
+            "[answers.select_server]\ndisconnect='maintenance'",
+            "world.closed",
+            false,
+            None,
         ),
         (
             "[answers.hello_world]\nresult='version'",

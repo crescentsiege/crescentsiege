@@ -398,7 +398,7 @@ impl MemoryConnector {
     }
 
     /// Report a refusal to the listener's `accept`, as a bound listener reports it, and return it.
-    /// I/O errors are not reported: a broken pipe there means a closed listener.
+    /// I/O errors are not reported: they are this connector's own, such as a closed listener.
     fn refuse(&self, error: ConnectError) -> ConnectError {
         let reported = match &error {
             ConnectError::Admission(rejected) => ConnectError::Admission(*rejected),
@@ -702,7 +702,7 @@ mod tests {
         drop(connector);
         assert!(matches!(
             listener.accept().await,
-            Err(ConnectError::Io(error)) if error.kind() == io::ErrorKind::BrokenPipe
+            Err(ConnectError::ListenerClosed)
         ));
     }
 

@@ -315,30 +315,83 @@ fn outfit_class(own: Option<EntityId>, selected: Option<EntityId>, id: EntityId)
     }
 }
 
+/// ENT-023's placeholder character, drawn for an entity whose model is not ready when `entities.placeholder` is
+/// `character`: the world set's (ENG-063). Its plan is read once, at the first zone entry after entering the world,
+/// and one model built from it requests its textures and meshes `blocking` (ENG-067) and keeps them referenced, so
+/// that they stay resident through zone changes until the world set is dropped (ENG-076). Each entity drawn with it
+/// builds its own instance from the plan, sharing those assets by ID (ENT-022).
+#[derive(Debug)]
+pub struct EntityPlaceholder {
+    plan: LoadPlan,
+    /// Holds the placeholder's textures and meshes; never drawn.
+    _model: Character,
+}
+
+impl EntityPlaceholder {
+    /// Reads the profile's placeholder character and builds the model that holds its assets; `None` when the
+    /// profile draws no placeholder or it cannot load, which is logged.
+    pub fn load(assets: &mut Assets) -> Option<Self> {
+        let plan = placeholder_plan(assets)?;
+        let (mut failures, mut parts) = (BTreeSet::new(), HashMap::new());
+        let model = assets.with_request_class(TaskClass::Blocking, |assets| {
+            assets.with_texture_quality(assets.texture_groups.characters, |assets| {
+                Character::build_entity(assets, &plan, &mut failures, &mut parts)
+            })
+        });
+        match model {
+            Ok(model) => Some(Self { plan, _model: model }),
+            Err(error) => {
+                tracing::warn!(asset = %plan.asset, %error, "entity placeholder could not load");
+                None
+            }
+        }
+    }
+
+    /// The placeholder character's asset.
+    pub fn asset(&self) -> &AssetId {
+        &self.plan.asset
+    }
+}
+
+/// The plan of ENT-023's placeholder character, when the profile draws one (`entities.placeholder = character`);
+/// `None` otherwise or when it cannot be read, which is logged.
+fn placeholder_plan(assets: &Assets) -> Option<LoadPlan> {
+    let profile = &assets.profile.profile;
+    let asset = (entities::EntitySettings::from_profile(profile).placeholder == Placeholder::Character)
+        .then(|| entities::placeholder_character(profile))
+        .flatten()?;
+    let loaded = (|| {
+        LoadPlan::load(
+            &assets.resolver,
+            &assets.profile,
+            asset.parse()?,
+            CharacterKind::Npc,
+        )
+    })();
+    match loaded {
+        Ok(plan) => Some(plan),
+        Err(error) => {
+            tracing::warn!(%asset, %error, "entity placeholder could not load");
+            None
+        }
+    }
+}
+
 impl EntityScene {
+    /// An entity scene that reads the profile's placeholder character itself, for a host without a world set.
     pub fn new(assets: &mut Assets) -> Self {
+        let placeholder = placeholder_plan(assets);
+        Self::with_plan(assets, placeholder)
+    }
+
+    /// An entity scene whose placeholder character is the world set's (ENT-023, ENG-063): it reads nothing, and
+    /// draws no placeholder when the world set holds none.
+    pub fn with_world_placeholder(assets: &mut Assets, placeholder: Option<&EntityPlaceholder>) -> Self {
+        Self::with_plan(assets, placeholder.map(|placeholder| placeholder.plan.clone()))
+    }
+
+    fn with_plan(assets: &mut Assets, placeholder: Option<LoadPlan>) -> Self {
         let profile = &assets.profile.profile;
-        let placeholder = (entities::EntitySettings::from_profile(profile).placeholder
-            == Placeholder::Character)
-            .then(|| entities::placeholder_character(profile))
-            .flatten()
-            .and_then(|asset| {
-                let loaded = (|| {
-                    LoadPlan::load(
-                        &assets.resolver,
-                        &assets.profile,
-                        asset.parse()?,
-                        CharacterKind::Npc,
-                    )
-                })();
-                match loaded {
-                    Ok(plan) => Some(plan),
-                    Err(error) => {
-                        tracing::warn!(%asset, %error, "entity placeholder could not load");
-                        None
-                    }
-                }
-            });
         Self {
             visuals: BTreeMap::new(),
             bodies: BTreeMap::new(),

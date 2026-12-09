@@ -1,4 +1,8 @@
 //! File-change detection for developer folder mounts (PKG-081).
+//!
+//! [`FolderWatch`] settles a burst of changes anywhere in the mount into one batch. [`FileWatch`] passes each raw event
+//! on, for a consumer that debounces per file (ENG-085). [`compile_file`] compiles and validates one changed file
+//! alone, as the build would.
 
 use std::{
     collections::BTreeSet,
@@ -9,6 +13,8 @@ use std::{
 };
 
 use notify::{Config, Event, EventKind, PollWatcher, RecommendedWatcher, RecursiveMode, Watcher};
+
+pub use crate::build::dev_file::{CompiledFile, compile_file, file_kind};
 
 const SETTLE: Duration = Duration::from_millis(150);
 const MAX_CHANGED_PATHS: usize = 4096;
@@ -43,14 +49,8 @@ impl FolderWatch {
     /// Watch explicitly mounted folders. Start before reading the assets to catch edits during loading.
     pub fn new(roots: &[PathBuf]) -> notify::Result<Self> {
         let pending = Arc::new(Mutex::new(Pending::default()));
-        let config = Config::default().with_follow_symlinks(false);
-        let watcher = match watch::<RecommendedWatcher>(roots, &pending, config.clone()) {
-            Ok(watcher) => watcher,
-            Err(error) => {
-                tracing::warn!(%error, "using one-second polling for developer content");
-                watch::<PollWatcher>(roots, &pending, config.with_poll_interval(Duration::from_secs(1)))?
-            }
-        };
+        let receiver = Arc::clone(&pending);
+        let watcher = watch_roots(roots, move |event| receive(&receiver, event))?;
         Ok(Self {
             _watcher: watcher,
             pending,
@@ -68,13 +68,78 @@ impl FolderWatch {
     }
 }
 
+/// A raw change in a watched folder: a file's path, or a rescan when the backend lost events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RawChange {
+    Path(PathBuf),
+    Rescan,
+}
+
+/// A native recursive watch of the mounted folders, with one-second polling for folders the native backend cannot
+/// watch, that hands every change to a callback as it comes, on the backend's thread (ENG-085). Package metadata
+/// (`provenance.toml`) and reads are left out. Dropping it stops the watch, and drops the callback.
+pub struct FileWatch {
+    _watcher: Box<dyn Watcher>,
+}
+
+impl fmt::Debug for FileWatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileWatch").finish_non_exhaustive()
+    }
+}
+
+impl FileWatch {
+    pub fn new(
+        roots: &[PathBuf],
+        on_change: impl Fn(RawChange) + Send + Sync + 'static,
+    ) -> notify::Result<Self> {
+        let watcher = watch_roots(roots, move |event: notify::Result<Event>| match event {
+            Ok(event) if event.need_rescan() => on_change(RawChange::Rescan),
+            Ok(event) if matches!(event.kind, EventKind::Access(_)) => {}
+            Ok(event) => {
+                for path in event.paths {
+                    if path.file_name().is_some_and(|name| name == "provenance.toml") {
+                        continue;
+                    }
+                    on_change(RawChange::Path(path));
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "developer content watcher lost events");
+                on_change(RawChange::Rescan);
+            }
+        })?;
+        Ok(Self { _watcher: watcher })
+    }
+}
+
+/// Watches `roots` recursively with the native backend, or with one-second polling where it cannot.
+fn watch_roots(
+    roots: &[PathBuf],
+    handler: impl Fn(notify::Result<Event>) + Send + Sync + 'static,
+) -> notify::Result<Box<dyn Watcher>> {
+    let handler = Arc::new(handler);
+    let config = Config::default().with_follow_symlinks(false);
+    let native = Arc::clone(&handler);
+    match watch::<RecommendedWatcher>(roots, move |event| native(event), config.clone()) {
+        Ok(watcher) => Ok(watcher),
+        Err(error) => {
+            tracing::warn!(%error, "using one-second polling for developer content");
+            watch::<PollWatcher>(
+                roots,
+                move |event| handler(event),
+                config.with_poll_interval(Duration::from_secs(1)),
+            )
+        }
+    }
+}
+
 fn watch<W: Watcher + 'static>(
     roots: &[PathBuf],
-    pending: &Arc<Mutex<Pending>>,
+    handler: impl Fn(notify::Result<Event>) + Send + 'static,
     config: Config,
 ) -> notify::Result<Box<dyn Watcher>> {
-    let pending = Arc::clone(pending);
-    let mut watcher = W::new(move |event| receive(&pending, event), config)?;
+    let mut watcher = W::new(handler, config)?;
     for root in roots {
         watcher.watch(root, RecursiveMode::Recursive)?;
     }

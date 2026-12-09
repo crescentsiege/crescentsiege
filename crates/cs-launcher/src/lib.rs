@@ -12,6 +12,7 @@ pub mod play;
 mod realm_record;
 pub mod realms;
 pub mod settings;
+mod spawn;
 pub mod startup;
 pub mod strings;
 // Only the window's tests read captured log lines.

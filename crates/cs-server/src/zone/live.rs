@@ -7,6 +7,7 @@ use cs_proto::{
 };
 use cs_storage::{CharId, GmLevel};
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 use tokio::time::Instant;
 
 use super::{
@@ -72,13 +73,15 @@ impl Zone {
                 (!reports.is_empty()).then_some((entity, reports))
             })
             .collect();
+        self.applying_moves = true;
         for (entity, reports) in batches {
             for input in reports {
-                if !self.apply_move(entity, input).await {
+                if !self.apply_move(entity, input, MoveSource::Tick).await {
                     break;
                 }
             }
         }
+        self.applying_moves = false;
 
         let interval = self.broadcast_interval();
         // Retain the latest report and flush it on a tick even if the client sends no more.
@@ -141,8 +144,48 @@ impl Zone {
         }
     }
 
-    async fn apply_move(&mut self, entity: EntityId, input: MoveInput) -> bool {
+    /// SRV-003 (Q-1690): before a character leaves the zone (a logout, a return to character
+    /// selection, a disconnect, the shutdown's save or a zone change), the move reports still
+    /// waiting in its inbox go through the validation a tick runs (stale sequences, speed,
+    /// walkability, gates, locks, corrections and anti-cheat strikes), and the accepted ones are
+    /// applied, so the save holds where the character stopped. As at a tick, at most
+    /// `input_cap` are taken, and none while the character is frozen, warping or dead.
+    ///
+    /// A zone change that a tick's own move causes takes the character away with the rest of
+    /// that tick's reports dropped, as before: the reports waiting then are not applied either.
+    pub(super) async fn apply_waiting_moves(&mut self, entity: EntityId) {
+        if self.applying_moves {
+            return;
+        }
+        let cap = self.simulation.input_cap;
+        let Some(resident) = self
+            .residents
+            .get_mut(&entity)
+            .filter(|resident| !resident.frozen && !resident.warping && resident.alive())
+        else {
+            return;
+        };
+        let reports = resident.inbox.batch(cap, &self.clock);
+        if reports.is_empty() {
+            return;
+        }
+        self.applying_moves = true;
+        for input in reports {
+            // Boxed: a zone change applies the waiting reports before it takes the character.
+            if !Box::pin(self.apply_move(entity, input, MoveSource::Leave)).await {
+                break;
+            }
+        }
+        self.applying_moves = false;
+    }
+
+    async fn apply_move(&mut self, entity: EntityId, input: MoveInput, source: MoveSource) -> bool {
         let lock = self.movement_locked(entity);
+        // A leave's reports are judged as the next tick would judge them: one tick period on.
+        let now = match source {
+            MoveSource::Tick => self.tick_at,
+            MoveSource::Leave => self.tick_at + Duration::from_secs_f64(1.0 / f64::from(self.hz.max(1))),
+        };
         let Some(resident) = self.residents.get_mut(&entity) else {
             return false;
         };
@@ -158,16 +201,14 @@ impl Zone {
         let gm = settings.gm(resident.gm_level.as_u8());
         let factor =
             resident.base_speed * resident.gm_speed * super::skills::factor(resident, "move_speed") as f32;
-        resident
-            .movement
-            .set_factor(self.tick, self.tick_at, factor, settings);
+        resident.movement.set_factor(self.tick, now, factor, settings);
         // Q-1560: which walkability test refused the report, for the correction's log line.
         let mut blocked = "not_walkable";
         let outcome = resident.movement.apply(
             movement::Step {
                 settings,
                 tick: self.tick,
-                now: self.tick_at,
+                now,
                 hz: self.hz,
                 input: &input,
                 distance: dx.hypot(dz),
@@ -267,7 +308,8 @@ impl Zone {
             speed: input.speed,
         });
         let mut warps = Vec::new();
-        if resident.alive() && !resident.locks.in_room {
+        // A leaving character starts no warp and no area event: it is on its way out.
+        if source == MoveSource::Tick && resident.alive() && !resident.locks.in_room {
             warps.extend(self.map.server.data.warps.iter().filter(|warp| {
                 resident.character.state.level >= warp.min_level
                     && (warp.nations.is_empty() || warp.nations.contains(&resident.character.nation))
@@ -289,7 +331,9 @@ impl Zone {
         self.move_interest(entity, before);
         if before != to {
             self.end_statuses(entity, crate::data::skills::StatusEnd::Move);
-            self.area_events(entity, before, to);
+            if source == MoveSource::Tick {
+                self.area_events(entity, before, to);
+            }
         }
         if let Some(destination) = destination
             && self.place(entity, destination).await.is_ok()
@@ -434,6 +478,8 @@ impl Zone {
         placement_reply: Option<super::PlacementReply>,
         war_place: Option<std::sync::Arc<crate::war::Place>>,
     ) -> Result<(), ZoneError> {
+        // SRV-003 (Q-1690): a zone change is a leave; its save follows the moves already sent.
+        self.apply_waiting_moves(entity).await;
         if let Some(player) = self.residents.get(&entity)
             && self
                 .simulation
@@ -1099,6 +1145,15 @@ pub(super) fn speed_stats(base: &SelfStats, move_speed_stat: Option<u16>, factor
         speed.value = (f64::from(speed.value) * f64::from(factor)).round() as i32;
     }
     stats
+}
+
+/// Where a move report that [`Zone::apply_move`] judges comes from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MoveSource {
+    /// A tick's batch.
+    Tick,
+    /// The reports still waiting when the character leaves the zone (SRV-003, Q-1690).
+    Leave,
 }
 
 fn take_due_move(

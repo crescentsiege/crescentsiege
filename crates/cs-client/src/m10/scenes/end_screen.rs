@@ -2,11 +2,7 @@
 
 // Profile hook: configured texture sets supply the image control IDs.
 
-use std::{
-    collections::BTreeMap,
-    hash::{BuildHasher, RandomState},
-    time::Duration,
-};
+use std::{collections::BTreeMap, time::Duration};
 
 use cs_formats::layout::NodeKind;
 use cs_profile::{Profile, ProfileValue};
@@ -98,11 +94,13 @@ impl FrontRuntime {
     pub fn begin_end_screen(&mut self) -> Option<EndScreen> {
         self.content.profile.front_data().windows.get("end_screen")?;
         let window = self.open_window("end_screen", true, false)?;
+        self.ui.windows.window(window)?.tree.root()?;
+        // ENG-100: the set is drawn from the front-end stream of the presentation random source.
+        let chosen = self.front_choice(sets(&self.content.profile).len());
         let profile = &self.content.profile;
         let tree = &self.ui.windows.window(window)?.tree;
-        tree.root()?;
         let sets = sets(profile);
-        let replacements = choose_set(sets.len())
+        let replacements = chosen
             .and_then(|index| sets.get(index))
             .and_then(fields)
             .into_iter()
@@ -127,15 +125,82 @@ impl FrontRuntime {
     }
 }
 
-fn choose_set(count: usize) -> Option<usize> {
-    if count == 0 {
-        return None;
+#[cfg(test)]
+mod tests {
+    use std::fmt::Write;
+
+    use cs_formats::layout::registry;
+    use cs_profile::{
+        MANIFEST_ID, Profile, ProfileSource,
+        engine::{engine_tables, profile_schema},
+    };
+    use cs_testdata::front::login;
+    use cs_world::effects::random::{Pcg32, streams};
+
+    use crate::front::{FrontOptions, FrontRuntime, roles::FrontContent, stub::StubConfig};
+
+    const SETS: usize = 5;
+
+    /// The set each of `quits` end screens shows, on a front end with five sets and presentation seed `seed`.
+    fn end_sets(seed: u64, quits: usize) -> Vec<usize> {
+        let mut source = login::source(false, false).unwrap().with(
+            MANIFEST_ID,
+            "name='end-fixture'\nversion='1.0.0'\nprofile_api='1.11'\n[parts]\nvalues=['boards_ui']",
+        );
+        let mut entries = String::from_utf8(
+            source
+                .read(registry::ASSET_ID, cs_profile::MAX_FILE_BYTES)
+                .unwrap(),
+        )
+        .unwrap();
+        entries += "[end_screen]\nlayout='ui/end.cslayout'\nplace='centre'\n";
+        source.insert(registry::ASSET_ID, entries);
+        source.insert(
+            "ui/end.cslayout",
+            "format=1\ndesign_size=[800,600]\n[root]\nid='root'\nkind='window'\nrect=[0,0,400,300]\n\
+             [[root.children]]\nkind='image'\nid='picture'\nrect=[0,0,400,300]\ntexture='ui/layout.ktx2'\n\
+             uv=[0,0,400,300]\n",
+        );
+        let mut boards = String::from("[blc.end_screen]\nsets=[");
+        for set in 0..SETS {
+            write!(boards, "{{art='ui/set_{set}.ktx2'}},").unwrap();
+        }
+        boards += "]\n[blc.windows.end_screen.ids]\nart='picture'\n";
+        source.insert("profile/ui/boards.toml", boards);
+        let schema = profile_schema().unwrap();
+        let tables = engine_tables().unwrap();
+        let profile = Profile::load(&source, &schema, &tables).unwrap();
+        let mut front = FrontRuntime::new(
+            FrontOptions::default(),
+            Profile::defaults(&schema, &tables),
+            FrontContent::load(profile, &source),
+            Box::new(StubConfig::default().into_port(3, "|").unwrap()),
+        )
+        .unwrap();
+        front.set_presentation_seed(seed);
+        (0..quits)
+            .map(|_| {
+                front.close_window("end_screen");
+                let end = front.begin_end_screen().unwrap();
+                let [(_, asset)] = end.replacements.as_slice() else {
+                    panic!("one replacement expected: {:?}", end.replacements);
+                };
+                (0..SETS)
+                    .find(|set| *asset == format!("ui/set_{set}.ktx2"))
+                    .unwrap()
+            })
+            .collect()
     }
-    let random = RandomState::new();
-    let count = count as u64;
-    // Rejection keeps the distribution even when the number of sets is not a power of two.
-    (0..)
-        .map(|nonce: u64| random.hash_one(nonce))
-        .find(|&value| value >= count.wrapping_neg() % count)
-        .map(|value| (value % count) as usize)
+
+    /// ENG-100, BLC-020 (Q-1689): the end-screen set is drawn from the front-end stream (2⁶³ + 9) seeded with the
+    /// presentation seed, one word per end screen: the same seed shows the same sets, and they follow the stream's
+    /// next words.
+    #[test]
+    fn eng_100_blc_020_end_screen_set_draws_from_the_front_stream() {
+        let mut stream = Pcg32::new(23, streams::FRONT);
+        let expected: Vec<usize> = (0..12).map(|_| stream.integer(SETS as u32) as usize).collect();
+        assert_eq!(end_sets(23, 12), expected);
+        assert_eq!(end_sets(23, 12), expected, "the same seed gives the same sets");
+        assert_ne!(end_sets(24, 12), expected, "the sets follow the seed");
+    }
 }

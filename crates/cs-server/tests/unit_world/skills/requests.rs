@@ -620,8 +620,10 @@ async fn sks_021_024_025_points_resets_and_class_changes() {
 }
 
 /// SKS-021: a character holds the free pool (the stat `free_skill_points`) and points on each page
-/// of a `skill_pages` row for its class; a page with no row holds nothing. Levels add to the pool
-/// through `level_rewards` (`SkillPoints { level }`), and the pool is saved with the character.
+/// of a `skill_pages` row for its class; a page with no row holds nothing: stored points there go
+/// back to the free pool when the character enters (Q-1691), and the next save leaves the page
+/// out. Levels add to the pool through `level_rewards` (`SkillPoints { level }`), and the pool is
+/// saved with the character.
 #[tokio::test]
 async fn sks_021_levels_add_to_the_pool_and_a_page_without_a_row_holds_nothing() {
     let _timed = Timed::start("sks_021");
@@ -651,21 +653,22 @@ async fn sks_021_levels_add_to_the_pool_and_a_page_without_a_row_holds_nothing()
     let pages = [(1, 2), (2, 0), (4, 0), (5, 0)];
     assert_eq!(
         entry.skill_state.last(),
-        Some(&expected_points(SkillPointsReason::Enter, 20, &pages))
+        // Page 6's 4 points are back in the pool: 20 + 4.
+        Some(&expected_points(SkillPointsReason::Enter, 24, &pages))
     );
     harness.server().add_experience_for_test(id, 60).await.unwrap();
     let points = world_message(&mut bot, |message| {
         matches!(message, ServerMessage::SkillPoints(_)).then_some(message)
     })
     .await;
-    assert_eq!(points, expected_points(SkillPointsReason::Level, 23, &pages));
+    assert_eq!(points, expected_points(SkillPointsReason::Level, 27, &pages));
     // Page 6 has no row: a spend there is refused and the true values come back.
     bot.skill_point_spend(6, 1).unwrap();
     let points = world_message(&mut bot, |message| {
         matches!(message, ServerMessage::SkillPoints(_)).then_some(message)
     })
     .await;
-    assert_eq!(points, expected_points(SkillPointsReason::Refused, 23, &pages));
+    assert_eq!(points, expected_points(SkillPointsReason::Refused, 27, &pages));
     bot.send(ClientMessage::Logout(cs_bot::proto::Logout {})).unwrap();
     assert!(matches!(
         timeout(WATCHDOG, bot.leave_answer()).await.unwrap().unwrap(),
@@ -679,7 +682,10 @@ async fn sks_021_levels_add_to_the_pool_and_a_page_without_a_row_holds_nothing()
         .unwrap()
         .unwrap();
     assert_eq!(saved.state.level, 4);
-    assert_eq!(saved.state.stats, [StoredStat { id: 31, value: 23 }]);
+    assert_eq!(saved.state.stats, [StoredStat { id: 31, value: 27 }]);
+    // The save keeps page 1's points; page 6's, returned to the pool at entry, are gone from the
+    // page map, so the next entry has nothing to return twice.
+    assert_eq!(saved.state.skill_points, [(1, 2)].into());
     harness.shutdown().await.unwrap();
 }
 

@@ -17,6 +17,7 @@ pub mod signing;
 
 mod files;
 mod json;
+mod shown;
 mod text;
 
 pub use asset_id::{AssetId, AssetIdError};
@@ -37,6 +38,7 @@ pub use resolver::{
     ReadAssetError, ResolvedAsset, Resolver, SupportedFormats, VerifiedRelease, VerifyReleaseError,
     verify_release,
 };
+pub use shown::{Shown, shown};
 pub use signing::{
     KeyId, MAX_SIGNATURE_FILE_BYTES, SIGNATURE_FORMAT, SecretKey, SignatureFile, SignatureReport,
     SigningError, TrustedKey, sign_release,

@@ -22,8 +22,9 @@ use cs_formats::{terrain, zone::Zone, zone_server::ZoneServer};
 use cs_pack_core::{AssetId, AssetKind, Role};
 use cs_profile::engine::{fonts, terrain::TerrainSettings, zone::ZONES};
 use cs_storage::{
-    AccountId, AccountRules, Character, CharacterRetentionConfig, Clock, MigrationReport, PasswordHashConfig,
-    SqliteStorage, Storage, StorageConfig, StorageError, SystemClock, WorldId, ZoneId,
+    AccountId, AccountRules, Character, CharacterRetentionConfig, Clock, LATEST_SCHEMA_VERSION,
+    MigrationReport, PasswordHashConfig, SqliteStorage, Storage, StorageConfig, StorageError, SystemClock,
+    WorldId, ZoneId,
 };
 use thiserror::Error;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -71,6 +72,10 @@ pub enum AdminError {
         "character {name:?} is online (its account has a session); log it out before you rename or move it"
     )]
     CharacterOnline { name: String },
+    /// ARCH-093 (Q-1690): the database's schema is older than this binary's, and an offline
+    /// admin command never migrates. The text is the spec's.
+    #[error("run `cs-server migrate` first")]
+    NeedsMigration { found: u32, current: u32 },
 }
 
 impl AdminError {
@@ -79,6 +84,16 @@ impl AdminError {
     #[must_use]
     pub const fn is_locked(&self) -> bool {
         matches!(self, Self::Database(DatabaseError::Locked(_)))
+    }
+
+    /// The exit status of `cs-server` for this error: 2 for a database that needs `migrate`
+    /// first (ARCH-093, Q-1690), 1 for any other.
+    #[must_use]
+    pub const fn exit_code(&self) -> u8 {
+        match self {
+            Self::NeedsMigration { .. } => 2,
+            _ => 1,
+        }
     }
 }
 
@@ -155,6 +170,18 @@ impl AdminContext {
         let db_path = database_path(db_path, false)?;
         let writable = command != AdminCommand::ReadOnly;
         let database_lock = writable.then(|| lock_database(&db_path)).transpose()?;
+        // ARCH-093 (Q-1690): never migrate here. A database that needs it is left as it is,
+        // read only through a read-only connection; upgrading stays the one `migrate` step.
+        let busy_timeout = config.map_or(StorageConfig::default().busy_timeout, |cfg| {
+            cfg.storage.busy_timeout
+        });
+        let found = SqliteStorage::file_schema_version(&db_path, busy_timeout.max(Duration::from_secs(5)))?;
+        if found < LATEST_SCHEMA_VERSION {
+            return Err(AdminError::NeedsMigration {
+                found,
+                current: LATEST_SCHEMA_VERSION,
+            });
+        }
         let (retention, character_content) = match command {
             AdminCommand::ReadOnly | AdminCommand::AccountWrite => {
                 (CharacterRetentionConfig::default(), None)
@@ -171,11 +198,8 @@ impl AdminContext {
         }
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let db = existing_database_uri(&db_path, writable);
-        let storage = if writable {
-            SqliteStorage::open(db, storage_cfg, Arc::clone(&clock))?
-        } else {
-            SqliteStorage::open_unmigrated(db, storage_cfg, Arc::clone(&clock))?
-        };
+        // Checked above: the schema is current, so nothing is left to migrate.
+        let storage = SqliteStorage::open_unmigrated(db, storage_cfg, Arc::clone(&clock))?;
         Ok(Self {
             account_rules: storage.config().account_rules.clone(),
             password_hash: config.map_or_else(PasswordHashConfig::default, |cfg| cfg.login.password_hash),
@@ -413,7 +437,8 @@ pub fn read_password(
             let meta = fs::metadata(path)?;
             if !meta.is_file() {
                 return Err(AdminError::InvalidArgument(format!(
-                    "password file {path:?} is not a regular file"
+                    "password file {} is not a regular file",
+                    path.display()
                 )));
             }
             if meta.len() > MAX_PASSWORD_INPUT_BYTES as u64 {

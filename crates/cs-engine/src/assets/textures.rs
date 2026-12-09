@@ -185,6 +185,19 @@ impl TextureLedger for ManagedTextures {
         );
         None
     }
+
+    /// ENG-085: a texture whose file changed is read and prepared again as a `high` task for its entry
+    /// ([`AssetManager::run_external`]); without an entry the job is dropped and the texture keeps what it has.
+    fn reload(&mut self, id: &AssetId, job: LoadJob) -> Option<LoadJob> {
+        self.manager.run_external(
+            id,
+            AssetKind::Texture,
+            TaskClass::High,
+            "reload",
+            Box::new(move || job.run()),
+        );
+        None
+    }
 }
 
 /// Textures a host holds by ID, such as the UI's: each is requested once, with the class of its first hold, and

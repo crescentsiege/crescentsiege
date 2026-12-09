@@ -16,6 +16,7 @@ use url::{Host, Url};
 
 use crate::{
     files::read_limited,
+    shown,
     signing::{KeyId, SigningError, TrustedKey, decode_base64},
     text::deserialize_parsed,
 };
@@ -443,15 +444,15 @@ pub enum RealmError {
     EmptyName,
     #[error("invalid login.host: {0}")]
     LoginHost(#[source] url::ParseError),
-    #[error("realm file {file}: missing {field}; build_url and build_keys must appear together", file = .file.display())]
+    #[error("realm file {file}: missing {field}; build_url and build_keys must appear together", file = shown(.file))]
     MissingBuildField { file: PathBuf, field: &'static str },
-    #[error("realm file {file}: invalid tls_pins[{index}]: {reason}", file = .file.display())]
+    #[error("realm file {file}: invalid tls_pins[{index}]: {reason}", file = shown(.file))]
     TlsPin {
         file: PathBuf,
         index: usize,
         reason: String,
     },
-    #[error("realm file {file}: tls_pins has {count} entries, exceeding {MAX_TLS_PINS}", file = .file.display())]
+    #[error("realm file {file}: tls_pins has {count} entries, exceeding {MAX_TLS_PINS}", file = shown(.file))]
     TooManyTlsPins { file: PathBuf, count: usize },
     #[error("invalid {field}: {source}")]
     UrlParse {

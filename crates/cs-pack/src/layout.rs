@@ -4,7 +4,7 @@ use std::{
     str::FromStr,
 };
 
-use cs_pack_core::{BlobHash, BlobStore, Channel, PackageManifest, PackageName, ReleasePackage};
+use cs_pack_core::{BlobHash, BlobStore, Channel, PackageManifest, PackageName, ReleasePackage, shown};
 use semver::Version;
 
 use crate::files::{self, Context, Result};
@@ -59,7 +59,8 @@ impl PackageSpec {
         let manifest = PackageManifest::read(store, hash).at(&path)?;
         if manifest.name() != &self.name || manifest.version() != &self.version {
             return Err(format!(
-                "{path:?}: manifest {hash} declares {}@{}, expected {self}",
+                "{}: manifest {hash} declares {}@{}, expected {self}",
+                shown(&path),
                 manifest.name(),
                 manifest.version()
             )

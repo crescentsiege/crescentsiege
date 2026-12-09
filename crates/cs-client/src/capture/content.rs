@@ -139,6 +139,29 @@ impl Content {
         Ok(())
     }
 
+    /// ENG-085: replaces the packed view of a single folder package, when a scene has loaded it, with `change`'s view
+    /// of it (one file's asset replaced, added or removed). Returns the new view; `None` when no scene has loaded the
+    /// packed view, which then compiles from the files as they are when one does, or when `change` keeps it.
+    #[cfg(feature = "dev")]
+    pub fn update_packed(&self, change: impl FnOnce(&Resolver) -> Option<Resolver>) -> Option<Arc<Resolver>> {
+        let Self::Folder { packed, .. } = self else {
+            return None;
+        };
+        let mut packed = packed.lock().ok()?;
+        let updated = Arc::new(change(packed.as_deref()?)?);
+        *packed = Some(Arc::clone(&updated));
+        Some(updated)
+    }
+
+    /// Whether a scene has loaded the packed view of the folder package ([`Self::resolver`]).
+    #[cfg(feature = "dev")]
+    pub fn packed(&self) -> Option<Arc<Resolver>> {
+        match self {
+            Self::Folder { packed, .. } => packed.lock().ok()?.clone(),
+            Self::Release { .. } => None,
+        }
+    }
+
     #[cfg(feature = "dev")]
     fn compile_folder(path: &Path) -> Result<Arc<Resolver>> {
         cs_pack::load_folder(path, None, &Limits::default(), &supported_formats())

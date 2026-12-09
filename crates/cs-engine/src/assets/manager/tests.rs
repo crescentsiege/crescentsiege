@@ -2047,3 +2047,186 @@ fn eng_053_a_dependency_has_its_parents_class_and_its_failure_does_not_fail_the_
     assert_eq!(orphan.state(), AssetState::Ready);
     assert_eq!(assets.stats().failures(Reason::Dependency), 0);
 }
+
+/// A folder package's files as the manager's source, which a test edits as a developer would (ENG-085): no manifest,
+/// so kinds are not checked, and a missing file is `missing`.
+#[derive(Default)]
+pub(crate) struct Folder(Mutex<BTreeMap<AssetId, Vec<u8>>>);
+
+impl Folder {
+    pub(crate) fn write(&self, asset: &str, bytes: &[u8]) {
+        self.0.lock().unwrap().insert(id(asset), bytes.to_vec());
+    }
+
+    pub(crate) fn delete(&self, asset: &str) {
+        self.0.lock().unwrap().remove(&id(asset));
+    }
+}
+
+impl AssetSource for Folder {
+    fn resolve(&self, _id: &AssetId) -> Result<Resolved, Failure> {
+        Ok(Resolved {
+            kind: None,
+            size: None,
+        })
+    }
+
+    fn read_asset(&self, id: &AssetId, _max_bytes: u64) -> Result<Vec<u8>, Failure> {
+        self.0
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .ok_or_else(|| Failure::new(Reason::Missing, format!("{id}: no such file")))
+    }
+}
+
+fn folder_manager() -> (TaskPool, AssetManager, Arc<Folder>) {
+    let pool = TaskPool::stepped(2);
+    let assets = AssetManager::with_config(pool.sender(), AssetConfig::default());
+    let folder = Arc::new(Folder::default());
+    assets.set_source(Arc::clone(&folder) as Arc<dyn AssetSource>);
+    (pool, assets, folder)
+}
+
+/// Runs every stage; each completion must be of `class`, then F3.
+fn settle_as(pool: &TaskPool, assets: &AssetManager, class: TaskClass) {
+    while pool.step() {}
+    while let Some(completion) = pool.try_next() {
+        assert_eq!(completion.class(), class, "{}", completion.description());
+        assert!(assets.accept(completion).is_none());
+    }
+    f3(assets, Duration::ZERO);
+}
+
+/// ENG-085: a valid change of a loaded asset is read and prepared again by a `high` task and replaces the entry's
+/// value at the F3 that applies it, in that frame: the holders keep their handles and get the new data from them, a
+/// new request shares the entry and has it too, the charge follows the new size, and the entry is listed as changed.
+#[test]
+fn eng_085_a_valid_change_replaces_the_entry_with_its_handles_kept() {
+    let (pool, assets, folder) = folder_manager();
+    folder.write("textures/a.txt", b"old");
+    let holder = assets.request(request("textures/a.txt", AssetKind::Raw), &text());
+    settle(&pool, &assets);
+    assert_eq!(holder.get().as_deref().map(String::as_str), Some("old"));
+
+    folder.write("textures/a.txt", b"newer");
+    let reload = assets.reload(&id("textures/a.txt"));
+    assert_eq!(
+        reload,
+        Reload {
+            queued: 1,
+            external: Vec::new()
+        }
+    );
+    // Nothing changes before the F3 that applies the reload.
+    while pool.step() {}
+    assert_eq!(holder.get().as_deref().map(String::as_str), Some("old"));
+    while let Some(completion) = pool.try_next() {
+        assert_eq!(
+            completion.class(),
+            TaskClass::High,
+            "{}",
+            completion.description()
+        );
+        assert!(assets.accept(completion).is_none());
+    }
+    f3(&assets, Duration::ZERO);
+    assert_eq!(holder.state(), AssetState::Ready);
+    assert_eq!(holder.get().as_deref().map(String::as_str), Some("newer"));
+    assert_eq!(
+        assets.changed(),
+        [Change {
+            id: id("textures/a.txt"),
+            kind: AssetKind::Raw,
+            state: AssetState::Ready,
+        }]
+    );
+    assert_eq!(assets.stats().charge(Budget::Data).charge, 5);
+    assert_eq!(assets.reloaded(), 1);
+    let again = assets.request(request("textures/a.txt", AssetKind::Raw), &text());
+    assert_eq!(again.get().as_deref().map(String::as_str), Some("newer"));
+    assert_eq!(
+        assets.stats().entries(AssetKind::Raw, AssetState::Ready),
+        1,
+        "one entry"
+    );
+}
+
+/// ENG-085: an invalid change leaves the old data with its holders, and logs exactly one error line naming the file
+/// and the validator's message.
+#[test]
+fn eng_085_an_invalid_change_keeps_the_old_data_and_logs_one_line() {
+    // The error line is a call site other tests may reach (crate::test_process).
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::eng_085_an_invalid_change_keeps_the_old_data_and_logs_one_line"
+    )) {
+        return;
+    }
+    use cs_platform::log::{LogSettings, build_subscriber};
+
+    let (pool, assets, folder) = folder_manager();
+    folder.write("strings/a.txt", b"good");
+    let whole = assets.request(request("strings/a.txt", AssetKind::Raw), &text());
+    let streamed = assets.request(request("strings/a.txt", AssetKind::Raw).streamed(), &text());
+    settle(&pool, &assets);
+    let settings = LogSettings {
+        console: false,
+        ..LogSettings::default()
+    };
+    let (subscriber, guard) = build_subscriber(&settings).unwrap();
+    tracing::subscriber::with_default(subscriber, || {
+        folder.write("strings/a.txt", b"bad");
+        assert_eq!(assets.reload(&id("strings/a.txt")).queued, 2);
+        settle_as(&pool, &assets, TaskClass::High);
+    });
+    for holder in [&whole, &streamed] {
+        assert_eq!(holder.state(), AssetState::Ready);
+        assert_eq!(holder.get().as_deref().map(String::as_str), Some("good"));
+    }
+    assert!(assets.changed().is_empty(), "{:?}", assets.changed());
+    assert_eq!(assets.reloaded(), 0);
+    let lines: Vec<String> = guard
+        .recent_lines()
+        .into_iter()
+        .filter(|line| line.contains("hot reload refused"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{lines:#?}");
+    assert!(lines[0].contains("ERROR"), "{}", lines[0]);
+    assert!(lines[0].contains("strings/a.txt"), "{}", lines[0]);
+    assert!(lines[0].contains("not a valid text"), "{}", lines[0]);
+}
+
+/// ENG-085: a deleted file's ID is removed: the entry loaded before stays with its holders, and a later request fails
+/// with `missing`; once the file is added again, a request loads it.
+#[test]
+fn eng_085_a_deleted_file_fails_later_requests_with_missing_until_it_is_added() {
+    let (pool, assets, folder) = folder_manager();
+    folder.write("sounds/a.txt", b"there");
+    let holder = assets.request(request("sounds/a.txt", AssetKind::Raw), &text());
+    settle(&pool, &assets);
+
+    folder.delete("sounds/a.txt");
+    assets.remove(&id("sounds/a.txt"));
+    let later = assets.request(request("sounds/a.txt", AssetKind::Raw), &text());
+    assert_eq!(
+        later.failure().map(|failure| failure.reason),
+        Some(Reason::Missing)
+    );
+    settle(&pool, &assets);
+    assert_eq!(
+        holder.get().as_deref().map(String::as_str),
+        Some("there"),
+        "kept until released"
+    );
+    assert_eq!(later.state(), AssetState::Failed);
+
+    folder.write("sounds/a.txt", b"back");
+    assets.reload(&id("sounds/a.txt"));
+    settle(&pool, &assets);
+    let added = assets.request(request("sounds/a.txt", AssetKind::Raw), &text());
+    settle(&pool, &assets);
+    assert_eq!(added.get().as_deref().map(String::as_str), Some("back"));
+    assert_eq!(holder.get().as_deref().map(String::as_str), Some("back"));
+}

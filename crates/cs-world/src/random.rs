@@ -25,6 +25,8 @@ pub mod streams {
     pub const CLOAK: u64 = HIGH + 7;
     /// Placed-object sway phases and draws (MESH-042, WRN-051).
     pub const SWAY: u64 = HIGH + 8;
+    /// Front-end choices: the login screen's nation layout (GST-040) and the end-screen set (BLC-020).
+    pub const FRONT: u64 = HIGH + 9;
 }
 
 /// FXR-120's `effects.seed` as the presentation random source uses it (ENG-100): a configured seed as it is, and 0
@@ -145,6 +147,7 @@ mod tests {
             (streams::ENTITIES, high + 6),
             (streams::CLOAK, high + 7),
             (streams::SWAY, high + 8),
+            (streams::FRONT, high + 9),
         ];
         for (stream, expected) in table {
             assert_eq!(stream, expected);

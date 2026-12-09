@@ -13,7 +13,7 @@ use std::{
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 
-use crate::{AssetId, AssetIdError, AssetKind, Role, UnknownValue};
+use crate::{AssetId, AssetIdError, AssetKind, Role, UnknownValue, shown};
 
 const RULES_PREFIX: &str = "profile/rules/";
 
@@ -67,13 +67,13 @@ pub fn walk<E: From<FolderWalkError>>(
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum FolderWalkError {
-    #[error("{path:?}: {source}")]
+    #[error("{}: {source}", shown(.path))]
     Io { path: PathBuf, source: io::Error },
-    #[error("{0:?}: asset ID must be ASCII")]
+    #[error("{}: asset ID must be ASCII", shown(.0))]
     NonAscii(PathBuf),
-    #[error("{path:?}: {source}")]
+    #[error("{}: {source}", shown(.path))]
     AssetId { path: PathBuf, source: AssetIdError },
-    #[error("{0:?}: expected a regular file or directory")]
+    #[error("{}: expected a regular file or directory", shown(.0))]
     EntryType(PathBuf),
 }
 

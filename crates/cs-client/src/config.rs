@@ -135,6 +135,14 @@ pub fn registry() -> Result<Registry, config::Error> {
             "Log lines the cs-log thread's queue holds; when it is full new lines are dropped and counted (ENG-041).",
         ),
         Key::new(
+            "dev",
+            "reload_debounce_ms",
+            Kind::Integer(50..=5_000),
+            "250",
+            "Developer mode: milliseconds without a further change to a folder package's file before it is reloaded; \
+             each file waits on its own (ENG-085).",
+        ),
+        Key::new(
             "effects",
             "seed",
             Kind::Integer(0..=i64::MAX),
@@ -474,6 +482,9 @@ pub struct ClientSettings {
     pub assets: AssetConfig,
     /// `effects.seed` as configured (FXR-120): 0 asks for a clock seed at start-up (ENG-100).
     pub effects_seed: u64,
+    /// How long a folder package's file must be left alone before it is reloaded, `dev.reload_debounce_ms`
+    /// (ENG-085). Used in developer mode only.
+    pub reload_debounce: Duration,
 }
 
 impl ClientSettings {
@@ -553,6 +564,10 @@ impl ClientSettings {
             assets: asset_config(cfg)?,
             effects_seed: u64::try_from(get_integer(cfg, "effects.seed")?)
                 .map_err(|_| "effects.seed out of range".to_owned())?,
+            reload_debounce: Duration::from_millis(
+                u64::try_from(get_integer(cfg, "dev.reload_debounce_ms")?)
+                    .map_err(|_| "dev.reload_debounce_ms out of range".to_owned())?,
+            ),
         })
     }
 
@@ -1075,6 +1090,35 @@ mod tests {
         }
     }
 
+    /// ENG-085, ENG-140: `dev.reload_debounce_ms` loads with its default, 250 ms, accepts its range ends, 50 and
+    /// 5,000, and refuses values outside them at start-up.
+    #[test]
+    fn eng_085_140_reload_debounce_has_its_default_and_range() {
+        assert_eq!(load(&[]).unwrap().reload_debounce, Duration::from_millis(250));
+        assert_eq!(
+            cs_engine::hot_reload::DEFAULT_DEBOUNCE,
+            load(&[]).unwrap().reload_debounce
+        );
+        for (value, millis) in [
+            ("dev.reload_debounce_ms=50", 50),
+            ("dev.reload_debounce_ms=5000", 5_000),
+        ] {
+            assert_eq!(
+                load(&[value]).unwrap().reload_debounce,
+                Duration::from_millis(millis),
+                "{value}"
+            );
+        }
+        for value in [
+            "dev.reload_debounce_ms=49",
+            "dev.reload_debounce_ms=5001",
+            "dev.reload_debounce_ms=1.5",
+        ] {
+            let error = load(&[value]).unwrap_err();
+            assert!(error.contains("dev.reload_debounce_ms"), "{value}: {error}");
+        }
+    }
+
     /// ENG-042, ENG-047, ENG-140: the worker pool's keys load with their defaults, accept their range ends, and
     /// refuse values outside them at start-up.
     #[test]
@@ -1240,6 +1284,7 @@ mod tests {
             "engine.dispatch_ms",
             "engine.dispatch_loading_ms",
             "engine.send_batch_max",
+            "dev.reload_debounce_ms",
             "assets.keep_s",
             "assets.max_entries",
             "assets.max_asset_mib",

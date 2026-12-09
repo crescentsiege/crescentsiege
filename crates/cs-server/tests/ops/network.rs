@@ -57,7 +57,7 @@ impl Drop for Running {
     }
 }
 
-fn free_port() -> u16 {
+pub(super) fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -197,14 +197,14 @@ fn text(output: &Output) -> (String, String) {
 }
 
 #[track_caller]
-fn succeeded(output: &Output) -> String {
+pub(super) fn succeeded(output: &Output) -> String {
     let (stdout, stderr) = text(output);
     assert!(output.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
     stdout
 }
 
 #[track_caller]
-fn failed(output: &Output) -> String {
+pub(super) fn failed(output: &Output) -> String {
     let (stdout, stderr) = text(output);
     assert!(!output.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
     stderr
@@ -523,7 +523,7 @@ async fn ticketed_world(login: SocketAddr, tls: &BotTls, account: &str) -> Bot {
 }
 
 /// The next shutdown notice's seconds-left argument, skipping world traffic.
-async fn next_notice(bot: &mut Bot) -> Result<String, DisconnectReason> {
+pub(super) async fn next_notice(bot: &mut Bot) -> Result<String, DisconnectReason> {
     timeout(WAIT, async {
         loop {
             match bot.recv().await {
@@ -549,7 +549,7 @@ async fn next_notice(bot: &mut Bot) -> Result<String, DisconnectReason> {
 }
 
 /// Collects the remaining notices until the server disconnects the bot.
-async fn notices_until_disconnect(mut bot: Bot) -> (Vec<String>, DisconnectReason) {
+pub(super) async fn notices_until_disconnect(mut bot: Bot) -> (Vec<String>, DisconnectReason) {
     let mut notices = Vec::new();
     loop {
         match next_notice(&mut bot).await {

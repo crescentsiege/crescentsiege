@@ -739,7 +739,10 @@ fn t_pkg_02_t_arch_02_deduplication_and_determinism() {
             put(&overlay, name, RAW);
         }
         let modified = if root == &first { 1 } else { 2 };
-        fs::File::open(input.join("z.bin"))
+        // Setting file times needs a writable handle on Windows; a read-only one is refused.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(input.join("z.bin"))
             .unwrap()
             .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(modified))
             .unwrap();

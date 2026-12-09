@@ -215,8 +215,12 @@ impl FrontRuntime {
                 WorldEntities::with_seed(&self.content.profile, player.zone, self.presentation_seed());
             // ENT-080 (Q-1584): a GM at `entities.hidden_gm_level` sees hidden enemies.
             entities.store.set_viewer(None, self.input.world.gm_level);
-            self.world_entities = Some(entities);
+            let entering = self.world_entities.replace(entities).is_none();
             self.world_controls = Some(controls);
+            if entering {
+                // ENG-063: entering the world holds the world set's world windows' sounds.
+                self.hold_layout_sounds();
+            }
         }
     }
 
@@ -793,27 +797,29 @@ impl PlaceholderWorld {
         Self::load_zone_with(player, assets, options, size, video, None)
     }
 
-    /// [`Self::load_zone`] whose effects take the effect table and its `preload` rows from the world set's
-    /// `preload`, loaded on the first loading screen after entering the world (FXR-100, ENG-067).
+    /// [`Self::load_zone`] with the world set (ENG-063): the zone's effects take the effect table and its `preload`
+    /// rows from the set's preloaded effects, loaded on the first loading screen after entering the world (FXR-100,
+    /// ENG-067), and its entities take ENT-023's placeholder from the set, which reads and builds it at the first
+    /// zone entry and holds it until the world is left. Without a world set the scene reads its placeholder itself.
     pub fn load_zone_with(
         player: &WorldPlayer,
         assets: &mut cs_engine::assets::Assets,
         options: cs_render::RenderOptions,
         size: cs_platform::window::PixelSize,
         video: cs_engine::front_scene::SelectVideo,
-        preload: Option<&cs_engine::scene::EffectPreload>,
+        world: Option<&mut cs_engine::sets::WorldSet>,
     ) -> cs_engine::assets::Result<Option<Self>> {
         let Some(zones) = cs_engine::scene::zones_for_release(&assets.resolver, &assets.profile)? else {
             return Ok(None);
         };
         // ENG-077: every texture and mesh zone entry asks for (terrain, objects, environment, preloads, effects,
-        // markers) is recorded, so the loading screen holds `ZoneReady` until each is resident or failed.
+        // markers, and the entity placeholder at the first zone) is recorded, so the loading screen holds `ZoneReady` until each is resident or failed.
         assets.textures.start_recording();
         assets.start_mesh_recording();
         // ENG-067, ENG-075: the zone set, its textures and meshes, is requested `blocking`, which the loading screen
         // waits for.
         let world = assets.with_request_class(cs_engine::tasks::TaskClass::Blocking, |assets| {
-            Self::enter_zone(player, &zones, assets, options, size, video, preload)
+            Self::enter_zone(player, &zones, assets, options, size, video, world)
         });
         let textures = assets.textures.finish_recording();
         let meshes = assets.finish_mesh_recording();
@@ -841,7 +847,7 @@ impl PlaceholderWorld {
         options: cs_render::RenderOptions,
         size: cs_platform::window::PixelSize,
         video: cs_engine::front_scene::SelectVideo,
-        preload: Option<&cs_engine::scene::EffectPreload>,
+        world: Option<&mut cs_engine::sets::WorldSet>,
     ) -> cs_engine::assets::Result<Self> {
         use cs_engine::scene::{WorldEntry, WorldScene, camera::Camera};
 
@@ -867,7 +873,7 @@ impl PlaceholderWorld {
         scene.use_host_mixer();
         // ENG-041, ENG-067: effects first used in play load on the client's worker pool.
         scene.use_host_pool();
-        if let Some(preload) = preload {
+        if let Some(preload) = world.as_ref().and_then(|world| world.effects()) {
             scene.use_effect_preload(preload);
         }
         scene.set_audio_nation(player.character.summary.nation);
@@ -884,9 +890,17 @@ impl PlaceholderWorld {
             None => None,
         };
         let target_marker = TargetMarker::load(assets)?;
+        // ENT-023, ENG-067: the entity placeholder is the world set's, `blocking` at zone entry.
+        let entities = match world {
+            Some(world) => {
+                let placeholder = world.placeholder(assets);
+                EntityScene::with_world_placeholder(assets, placeholder)
+            }
+            None => EntityScene::new(assets),
+        };
         Ok(Self {
             scene,
-            entities: EntityScene::new(assets),
+            entities,
             own_entity: None,
             character_draw: None,
             selected_entity: None,

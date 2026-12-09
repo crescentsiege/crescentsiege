@@ -54,3 +54,10 @@ path = "fuzz_targets/hello_login.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "hello_login_variants"
+path = "fuzz_targets/hello_login_variants.rs"
+test = false
+doc = false
+bench = false

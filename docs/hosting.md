@@ -4,7 +4,7 @@ A realm is one game world that players reach through the launcher.
 
 A realm needs a Linux game host running `cs-server` with a SQLite database and a TLS certificate and key for the public game hostname, a static HTTPS content host (a web server, object store or CDN) for the signed content release, a realm file that tells players' launchers where the game server and content host are, and a content signing key. Keep the content signing secret on the publishing machine and the game TLS key on the game host.
 
-This guide covers each part in order. [Run the game server](#run-the-game-server), [Accounts and GMs](#accounts-and-gms), [Update a realm](#update-a-realm) and [Back up and restore](#back-up-and-restore) are the day-to-day sections. For a throwaway realm on one machine, see [Quick local realm](#quick-local-realm). To measure a host's headroom with scripted players, see [Load check](#load-check).
+This guide covers each part in order. [Run the game server](#run-the-game-server), [Accounts and GMs](#accounts-and-gms), [Update a realm](#update-a-realm) and [Back up and restore](#back-up-and-restore) are the day-to-day sections. For a throwaway realm on one machine, see [Quick local realm](#quick-local-realm). To measure a host's headroom with scripted players, see [Load check](#load-check), and to check that a realm running for hours stays within bounds, see [Soak](#soak).
 
 ## Requirements
 
@@ -86,7 +86,7 @@ For launcher packages, put `cs-launcher.exe` at the package root on Windows, and
 
 `tools/release/build.sh linux-x86-64` on Linux and `tools/release/build.ps1 windows-x86-64` on Windows make these folders for you, with their `package.toml` and `formats.json`, and an archive of each. They also make the player download: the launcher as an AppImage on Linux (built only when `appimagetool` is on `PATH`) and as a zip on Windows. The usage notes are at the top of each script. `tools/release/sums.sh DIR` writes a `SHA256SUMS` file for the output. On Linux, `build.sh` removes debug information from the packaged client and launcher (`strip --strip-debug`), because a release client with it is larger than the 256 MiB asset limit; do the same when you make the folders by hand.
 
-Every release needs a new version. The launcher updates itself only when `launcher.<platform>` is newer than its own version, so a rebuilt launcher with the same version never reaches installed launchers. Before you build a release, raise `version` under `[workspace.package]` in the root `Cargo.toml` above the last published version, and run `cargo update --workspace --offline` so that `Cargo.lock` follows. `tools/release/published-version` records the last published version, and both build scripts stop before building anything when the crate version isn't newer, comparing MAJOR.MINOR.PATCH as numbers. After you publish a release, write its version into that file. To rebuild a version that's already published, set `CS_RELEASE_SAME_VERSION=1`; the scripts then warn and carry on, but installed launchers won't update themselves to that build. An empty value counts as unset, and an older version is always refused.
+Every release needs a new version. The launcher updates itself only when `launcher.<platform>` is newer than its own version, so a rebuilt launcher with the same version never reaches installed launchers. Before you build a release, raise `version` under `[workspace.package]` in the root `Cargo.toml` above the last published version, and run `cargo update --workspace --offline` so that `Cargo.lock` follows. `tools/release/published-version` records the last published version, and both build scripts stop before building anything when the crate version isn't newer, comparing MAJOR.MINOR.PATCH as numbers. After you publish a release, write its version into that file. If the release changes the database schema version (`LATEST_SCHEMA_VERSION` in `crates/cs-storage/src/migrations.rs`) since the last published release, add `crates/cs-storage/tests/fixtures/schema/release-N.sql`, where N is the last published release's number, before you publish: a `sqlite3 .dump` of a realm that release's own server wrote, with `PRAGMA user_version=<its schema version>;` added before the final `COMMIT`. Make it with `make_schema_fixture.rs` beside the fixtures, run from a checkout of that release as its header says, and add the characters the upgrade test plays to `PLAYERS` in `crates/cs-server/tests/unit_server/upgrade.rs`. The fixtures' `README.md` lists what each one holds and how it was made. To rebuild a version that's already published, set `CS_RELEASE_SAME_VERSION=1`; the scripts then warn and carry on, but installed launchers won't update themselves to that build. An empty value counts as unset, and an older version is always refused.
 
 The `release` workflow (`.github/workflows/release.yml`) builds every platform and runs one set of tests: before the Windows build, its `windows-tests` job runs the workspace's tests on Windows with `tools/release/windows-tests.sh`. That is `cargo test --workspace` without the tests that need a GPU, and a failure stops the Windows build. The Linux builds run no tests and don't wait for it. Before you publish a release, run the gates in `.github/workflows/ci.yml` (formatting, `clippy`, `cargo test --workspace`, the window smoke test and `cargo deny`) on the exact commit you're building, and publish only if they all pass.
 
@@ -316,6 +316,14 @@ docker exec cs-server cs-server status --config /etc/cs-server/server.toml
 
 In the container, prefix the admin commands in this guide with `docker exec cs-server`, or `docker exec -i cs-server` for a command that reads a password on standard input. `--stop-timeout` gives the server time to save everyone when the container stops (see [Stop and restart](#stop-and-restart)), and the `--log-opt` options bound the log the runtime keeps of the server's standard error (see [Log files](#log-files)).
 
+Before players use a new image or container, check it:
+
+1. `docker inspect --format '{{.Config.StopSignal}} {{json .Config.Entrypoint}} {{.Config.User}}' cs-server:local` prints `SIGTERM ["/usr/local/bin/cs-server"] 10001:10001`.
+2. `docker inspect --format '{{.Config.StopTimeout}} {{.Config.User}}' cs-server` prints `210` (or your larger stop timeout) and the user you passed with `--user`.
+3. `docker exec cs-server cat /proc/1/cmdline | tr '\0' ' '` prints `/usr/local/bin/cs-server run --config /etc/cs-server/server.toml`. The server is the container's first process, so `docker stop` signals it directly.
+4. `docker exec cs-server cs-server status --config /etc/cs-server/server.toml` prints the status numbers, and `docker exec cs-server ls -ln /var/lib/cs-server/run` shows the socket as `srw-------`, owned by the number that `docker exec cs-server id -u` prints. `docker exec` runs as the container's user, the one that owns the socket.
+5. With a test character online, `docker stop cs-server` takes about the countdown plus a second or two, `docker logs cs-server` ends with `cs-server stopped cleanly`, and `docker inspect --format '{{.State.ExitCode}}' cs-server` prints `0`. After `docker start cs-server`, the character logs in where it stopped.
+
 ### Windows
 
 Build with the MSVC toolchain (`cargo build --locked --release -p cs-server`) and run `target\release\cs-server.exe run --config <file>` from a console as the user who owns the realm's files. Use the same commands as on Linux with Windows paths. What differs:
@@ -365,7 +373,9 @@ A stop or restart sends SIGTERM. The server drains itself:
 3. It saves every online character and disconnects each client with the reason `shutdown`. The saves may take up to `server.shutdown_save_timeout` (120 s by default).
 4. It closes the status socket, writes what is left in its storage queue, and exits with status 0. If the saves ran out of time it still writes what it can, logs the characters that were not confirmed saved, and exits with status 2.
 
-A second signal skips the rest of the countdown, and a third exits at once without waiting for saves (exit status 3). The next start on the same database finds every saved character where the stop saved it.
+A second signal skips the rest of the countdown, and a third exits at once without waiting for saves (exit status 3). The next start on the same database finds every saved character where the stop saved it. A player who moved just before the stop, or just before logging out, disconnecting or changing zones, comes back where they stopped: the moves the server had received but not yet applied are checked and applied before the save, and a move the server refuses is not saved.
+
+A signal that arrives during a countdown an operator started with `cs-server shutdown` counts as the second signal: it skips the rest of that countdown and the server goes straight to the saves. So `docker stop`, `systemctl stop` or Ctrl-C during an operator's countdown does not wait for it to run out. One more signal after that forces an immediate exit with status 3, without waiting for the saves.
 
 The stop timeout of the service manager must cover the whole drain: at least `server.shutdown_countdown` + `server.shutdown_save_timeout` + 30 s for the last storage writes. The 210-second stop timeout in the systemd unit (`TimeoutStopSec`) and the container example (`--stop-timeout`) covers the default 60-second countdown and 120-second save timeout. Increase it if you increase those server settings. A shorter timeout kills the server in the middle of its saves; Docker's own default is 10 seconds, so always create the container with `--stop-timeout`. `docker stop` and `docker restart` use the value set at creation.
 
@@ -457,11 +467,24 @@ For the container, run `check-content` through `docker exec` and restart with `d
 
 ### New server version
 
-1. [Back up the database](#back-up-and-restore).
+1. Back up the database with `cs-server backup` and check the copy, as in [Back up and restore](#back-up-and-restore). Keep that backup until the new version has run cleanly: it's the only way back.
 2. Build and install the new `cs-server` binary, or rebuild the container image.
-3. Restart. At startup the server applies any pending numbered database migrations. You can apply them beforehand, with the server stopped, by running `cs-server migrate --config <file>`.
+3. Stop the server, then run the new binary's `migrate` on the stopped realm. It prints the versions it applied, or that the schema is already up to date:
 
-Migrations only move forward. An older `cs-server` refuses a database migrated by a newer one, so going back to an older version means restoring the backup taken before the upgrade.
+   ```sh
+   sudo systemctl stop cs-server.service
+   sudo -u cs-server cs-server migrate --config /etc/cs-server/server.toml
+   ```
+
+4. Start the server, then check `status`, the log, and a login.
+
+`cs-server run` also migrates on its own: at startup it applies every pending migration before it opens the listeners. Running `migrate` first is still the safer order, because a migration that fails stops there with the realm still down and the server never half-started. Each migration runs in its own transaction, so a failed one leaves the database at the version before it.
+
+The admin commands that open a stopped realm's database (`account`, `character`, `clan`, `mail`, `mall`) never migrate. Given a database that the new binary would migrate, they change nothing, print ``run `cs-server migrate` first`` and exit with status 2, so upgrading stays the one deliberate step above. Run `migrate` (step 3), then the command again. `backup` still copies an older database, so step 1 works with either binary, and the commands that talk to a running server through its status socket (`status`, `notice`, `shutdown`, `reload`) are unaffected.
+
+Migrations only move forward. A `cs-server` refuses a database whose schema is newer than the binary knows, such as one a newer version has already migrated: `migrate`, `run` and every admin command stop with `database schema version N is newer than supported version M` and change nothing. They also refuse a database whose two version records disagree. To go back to an older version, restore the backup taken before the upgrade. Anything players did after the upgrade is lost.
+
+Every released schema has a test copy under `crates/cs-storage/tests/fixtures/schema/`, and the tests upgrade each copy to the current schema and play on it. So a released realm's database upgrades the same way the tests check.
 
 ### Settings
 
@@ -488,7 +511,7 @@ To restore:
 3. Copy the backup to the database path, or to a new path in an empty state directory that you set as `[storage].path`, owned by the service user and readable only by it (`install -m 0600 -o cs-server -g cs-server <backup> /var/lib/cs-server/realm.sqlite`). Never copy a backup next to another database's `-wal` file.
 4. Start the server, check `status` and the log, and log in with an account to check its characters.
 
-A backup made by an older server version is upgraded by the server's migrations at the start.
+A backup made by an older server version is upgraded by `cs-server migrate` or by the server's migrations at the start. Until then the offline admin commands refuse it with ``run `cs-server migrate` first``.
 
 ## Quick local realm
 
@@ -524,6 +547,27 @@ CS_LOAD_PASSWORD='<password>' target/release/examples/load \
 - `/proc/loadavg` before and after.
 
 `load ticks <log file>` prints the same tick and warning summary for a whole log. The tool exits 1 when more bots failed to enter or disconnected early than `--max-failures` (default 0), and 2 on bad arguments. `--help` lists every option. Results depend on the host, so measure on the realm host itself. A good first check is 50 bots for 5 minutes. If p99 stays well under the budget, try 100 and 200 bots for 2 minutes each to see where p99 crosses it.
+
+### Soak
+
+A soak shows that a realm running for hours stays within bounds: memory, file descriptors, the database's write-ahead log and the log directory level off instead of growing. With `--cycle`, each bot of the load tool keeps leaving and coming back. It plays a session of about `--session` (default 5 minutes), then logs out, or with chance `--drop-chance` (default 0.2) closes its connection without logging out. It waits about `--pause` (default 20 s) and logs in again. Every one of these times varies by up to half either way, so the bots drift out of step. While in the world a bot walks and fights as above, and optionally:
+
+- `--chat <time>` says a line in `Say` about that often;
+- `--trade <time>` asks the nearest player within 6 m to trade about that often; bots accept every request and agree to the empty trade at once;
+- `--travel <time>` walks into the zone's gate about that often. Give each zone's gate rectangle with `--gate <zone>:<x1,z1,x2,z2>`, matching a warp trigger of the zone, and each zone's walk area with `--zone-area <zone>:<x1,z1,x2,z2>`.
+
+When the run ends, bots in the world log out. `--census` then logs in one more bot and prints what its zone's first snapshot holds, which should be monsters and NPCs only. The report adds the sessions, logouts, dropped connections, failed logins after a bot's first session, gate trips, chat lines, trade requests and how the trades ended, counted on each side.
+
+```sh
+CS_LOAD_PASSWORD='<password>' nice -n 19 target/release/examples/load \
+  --addr 127.0.0.1:15100 --realm <realm id> --pin <base64 SPKI pin> \
+  --bots 50 --duration 65m --cycle --session 5m --pause 20s --drop-chance 0.2 \
+  --chat 1m --trade 3m --travel 3m --area <x1,z1,x2,z2> \
+  --gate 1:<x1,z1,x2,z2> --gate 2:<x1,z1,x2,z2> --zone-area 2:<x1,z1,x2,z2> --census \
+  --server-pid "$(pgrep -x cs-server)" --server-log <server log file>
+```
+
+Run the server as its own release process, with the default `world.save_interval` and a small `[log]` `max_file_mib` and `max_files`, so that the log rotates during the run. Every 30 s or so, record the server's `VmRSS`, `VmHWM` and thread count from `/proc/<pid>/status`, its open descriptors (`ls /proc/<pid>/fd`), the sizes of the database file and its `-wal` file, the log directory's size and file count, and `cs-server status --json`. Judge the samples after a warm-up of about 20 minutes. Memory and descriptors should stay level, with no upward trend. The `-wal` file should stop growing once SQLite's automatic checkpoints reuse it. The log directory should hold at most `max_files` files of `max_file_mib` per prefix, plus the open file. The database should grow only with the characters and items the bots create. Once every bot has logged out, `cs-server status` should show 0 characters in every zone.
 
 ## Abuse limits
 

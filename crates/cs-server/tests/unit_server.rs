@@ -58,6 +58,8 @@ mod gm_commands;
 mod helper;
 #[path = "unit_server/item_extras.rs"]
 mod item_extras;
+#[path = "unit_server/leave_moves.rs"]
+mod leave_moves;
 #[path = "unit_server/mall.rs"]
 mod mall;
 #[path = "unit_server/market.rs"]
@@ -92,6 +94,10 @@ mod social_services;
 mod stalls;
 #[path = "unit_server/story.rs"]
 mod story;
+#[path = "unit_server/upgrade.rs"]
+mod upgrade;
+#[path = "unit_server/upgrade_content.rs"]
+mod upgrade_content;
 #[path = "unit_server/war.rs"]
 mod war;
 #[path = "unit_server/war_arenas.rs"]
