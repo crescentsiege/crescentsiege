@@ -538,8 +538,7 @@ impl FrontRuntime {
         self.close_window("exit_menu");
         match action {
             ExitMenuReturnToCharacterSelect => {
-                self.outbox
-                    .push((SessionRole::World, ClientMessage::ReturnToCharacterSelect));
+                let _ = self.queue_front(SessionRole::World, ClientMessage::ReturnToCharacterSelect);
                 self.select.has_list = false;
                 self.request_screen(Screen::CharacterSelect);
             }
@@ -554,7 +553,7 @@ impl FrontRuntime {
         if !self.leaving_world.logout_expected {
             self.close_stall_before_exit();
             self.leaving_world.logout_expected = true;
-            self.outbox.push((SessionRole::World, ClientMessage::Logout));
+            let _ = self.queue_front(SessionRole::World, ClientMessage::Logout);
         }
     }
 
@@ -803,7 +802,11 @@ impl PlaceholderWorld {
         // markers) is recorded, so the loading screen holds `ZoneReady` until each is resident or failed.
         assets.textures.start_recording();
         assets.start_mesh_recording();
-        let world = Self::enter_zone(player, &zones, assets, options, size, video, preload);
+        // ENG-067, ENG-075: the zone set, its textures and meshes, is requested `blocking`, which the loading screen
+        // waits for.
+        let world = assets.with_request_class(cs_engine::tasks::TaskClass::Blocking, |assets| {
+            Self::enter_zone(player, &zones, assets, options, size, video, preload)
+        });
         let textures = assets.textures.finish_recording();
         let meshes = assets.finish_mesh_recording();
         let mut world = world?;

@@ -2,12 +2,13 @@
 //!
 //! Every client in the world (states `entering`, `in_world` and `zone_loading`, where
 //! `Notice` is valid) receives `Notice { kind: "system", text: "server.shutdown_countdown",
-//! args: [seconds left] }` when the countdown starts and again at 60, 30, 10 and 5 seconds left
-//! and every second after (longer countdowns also at 1 h, 30, 15, 10, 5 and 2 min). Clients
+//! args: [seconds left] }` when the countdown starts and again at each of 60, 30, 10 and 5
+//! seconds left that falls inside the countdown (Q-1676). A start that is itself one of those
+//! marks is announced once. A countdown of 0 is immediate and announces nothing. Clients
 //! still at login, server select or character select get no notice, only the final
-//! `Disconnect { shutdown }`. Neither the spec nor the profiles name a string for this notice,
-//! so the engine defines `server.shutdown_countdown`, whose one argument is the number of
-//! seconds left; a profile provides its text.
+//! `Disconnect { shutdown }`. The string's one placeholder is `{seconds}`; `Args` are
+//! positional, so it travels as the notice's only argument (OPS-030A has every package set
+//! define the string).
 //!
 //! The countdown ends early when a second signal arrives or when no client is left to warn.
 
@@ -23,8 +24,11 @@ use super::Connections;
 /// String ID of the shutdown notice; its one argument is the number of seconds left.
 pub const SHUTDOWN_NOTICE: &str = "server.shutdown_countdown";
 
-/// Seconds left at which the notice repeats.
-const STEPS: [u64; 15] = [3_600, 1_800, 900, 600, 300, 120, 60, 30, 10, 5, 4, 3, 2, 1, 0];
+/// Seconds left at which the notice repeats (SRV-003).
+const MARKS: [u64; 4] = [60, 30, 10, 5];
+
+/// Longest countdown an operator may ask for, as `[server] shutdown_countdown` allows.
+pub const MAX_COUNTDOWN: Duration = Duration::from_secs(3_600);
 
 /// How a countdown ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,9 +55,50 @@ pub(crate) fn notice(seconds: u64) -> ServerMessage {
     })
 }
 
+/// The countdown's length in whole seconds, rounded up: what its first notice says.
+fn whole_seconds(total: Duration) -> u64 {
+    total.as_secs() + u64::from(total.subsec_nanos() > 0)
+}
+
 /// The seconds-left marks after the first notice, for a countdown announced as `first`.
 fn marks(first: u64) -> impl Iterator<Item = u64> {
-    STEPS.into_iter().filter(move |&left| left < first)
+    MARKS.into_iter().filter(move |&left| left < first)
+}
+
+/// The seconds-left values a countdown of `total` announces, in order, when it runs to its
+/// end: its start, then each mark inside it. None for an immediate shutdown.
+#[must_use]
+pub fn announcements(total: Duration) -> Vec<u64> {
+    let first = whole_seconds(total);
+    if first == 0 {
+        return Vec::new();
+    }
+    std::iter::once(first).chain(marks(first)).collect()
+}
+
+/// Parses `cs-server shutdown --countdown <duration>` (SRV-002): whole seconds, bare or with
+/// `s`, or a number of minutes (`m`) or hours (`h`), at most [`MAX_COUNTDOWN`].
+pub fn parse_countdown(text: &str) -> Result<Duration, String> {
+    let invalid = || {
+        format!(
+            "invalid countdown {text:?}: expected seconds such as 30 or 30s, or minutes such as 2m, at most 1h"
+        )
+    };
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    let (count, unit) = text.split_at_checked(digits).ok_or_else(invalid)?;
+    let count: u64 = count.parse().map_err(|_| invalid())?;
+    let unit = match unit {
+        "" | "s" => 1,
+        "m" => 60,
+        "h" => 3_600,
+        _ => return Err(invalid()),
+    };
+    let seconds = count.checked_mul(unit).ok_or_else(invalid)?;
+    let countdown = Duration::from_secs(seconds);
+    if countdown > MAX_COUNTDOWN {
+        return Err(invalid());
+    }
+    Ok(countdown)
 }
 
 fn announce(connections: &Connections, seconds: u64) {
@@ -73,23 +118,27 @@ pub(crate) async fn countdown(
     skip: impl Future<Output = ()>,
 ) -> CountdownEnd {
     let deadline = Instant::now() + total;
-    let first = total.as_secs() + u64::from(total.subsec_nanos() > 0);
-    announce(connections, first);
-    if first == 0 {
+    let mut plan = announcements(total).into_iter();
+    let Some(first) = plan.next() else {
         return CountdownEnd::Elapsed;
-    }
+    };
+    announce(connections, first);
     tokio::pin!(skip);
-    for left in marks(first) {
-        let at = deadline
-            .checked_sub(Duration::from_secs(left))
-            .unwrap_or(deadline);
+    // Each mark inside the countdown is announced when it is reached; the last wait is for
+    // the end itself (0 s left), which is not announced.
+    for left in plan.map(Some).chain([None]) {
+        let at = left.map_or(deadline, |left| {
+            deadline
+                .checked_sub(Duration::from_secs(left))
+                .unwrap_or(deadline)
+        });
         tokio::select! {
             biased;
             () = &mut skip => return CountdownEnd::Skipped,
             () = connections.wait_empty() => return CountdownEnd::Empty,
             () = sleep_until(at) => {}
         }
-        if left > 0 {
+        if let Some(left) = left {
             announce(connections, left);
         }
     }
@@ -100,12 +149,22 @@ pub(crate) async fn countdown(
 mod tests {
     use super::*;
 
+    /// SRV-003, Q-1676: the notice goes out at the start and at each of 60, 30, 10 and 5 s
+    /// left that fits in the countdown, once each; a start on a mark is one notice, and an
+    /// immediate shutdown sends none.
     #[test]
-    fn notice_steps_follow_the_countdown() {
-        assert_eq!(marks(60).collect::<Vec<_>>(), [30, 10, 5, 4, 3, 2, 1, 0]);
-        assert_eq!(marks(90).collect::<Vec<_>>(), [60, 30, 10, 5, 4, 3, 2, 1, 0]);
-        assert_eq!(marks(3).collect::<Vec<_>>(), [2, 1, 0]);
-        assert_eq!(marks(1).collect::<Vec<_>>(), [0]);
+    fn srv_003_the_countdown_announces_its_start_and_the_marks_that_fit() {
+        let secs = Duration::from_secs;
+        assert_eq!(announcements(secs(60)), [60, 30, 10, 5]);
+        assert_eq!(announcements(secs(30)), [30, 10, 5]);
+        assert_eq!(announcements(secs(7)), [7, 5]);
+        assert_eq!(announcements(secs(0)), [] as [u64; 0]);
+        assert_eq!(announcements(secs(90)), [90, 60, 30, 10, 5]);
+        assert_eq!(announcements(secs(5)), [5]);
+        assert_eq!(announcements(secs(3)), [3]);
+        // A part of a second counts as a whole one.
+        assert_eq!(announcements(Duration::from_millis(5_500)), [6, 5]);
+        assert_eq!(announcements(Duration::from_millis(1)), [1]);
         let message = notice(5);
         assert!(
             matches!(&message, ServerMessage::Notice(notice)
@@ -118,6 +177,38 @@ mod tests {
         );
         // The notice is valid on the wire.
         assert!(message.encode(0).is_ok());
+    }
+
+    /// SRV-002: `cs-server shutdown --countdown` takes whole seconds, minutes or hours up to the
+    /// longest configurable countdown, and refuses anything else.
+    #[test]
+    fn srv_002_shutdown_countdown_argument_parses_seconds_minutes_and_hours() {
+        let secs = Duration::from_secs;
+        for (text, countdown) in [
+            ("0", secs(0)),
+            ("30", secs(30)),
+            ("30s", secs(30)),
+            ("2m", secs(120)),
+            ("1h", secs(3_600)),
+            ("60m", secs(3_600)),
+        ] {
+            assert_eq!(parse_countdown(text), Ok(countdown), "{text}");
+        }
+        for text in [
+            "",
+            "s",
+            "-5",
+            "1.5s",
+            "500ms",
+            "3601",
+            "61m",
+            "2h",
+            "1d",
+            "30 s",
+            "99999999999999999999",
+        ] {
+            assert!(parse_countdown(text).is_err(), "{text}");
+        }
     }
 
     #[tokio::test]

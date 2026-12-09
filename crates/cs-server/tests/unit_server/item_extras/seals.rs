@@ -43,7 +43,7 @@ return {
 /// little money, then seals Finch (slot 1) for `char_seal.cost` 9: the sealed item comes in its
 /// own place with count 1 by `InventoryUpdate { seal }`, then `SealRecords` with Finch's record,
 /// then `ok`.
-async fn make_seal(f: &mut Fixture) -> (Pos, u64) {
+pub(super) async fn make_seal(f: &mut Fixture) -> (Pos, u64) {
     let (at, serial) = scroll();
     f.a.seal_list(SealList {
         seq: 10,
@@ -851,5 +851,147 @@ async fn ixs_044_045_default_rule_refuses_leader_office_and_level() {
     for member in [f.first, heron] {
         assert!(clans.membership(member).is_some());
     }
+    f.end().await;
+}
+
+/// T-MSG-73 (MSG-150, MSG-153), the server's half (the wire half is
+/// `cs-proto/tests/m13_messages.rs::t_msg_73_…`): each client message of the item extras range
+/// sent at character selection closes the connection; each listed protocol error sent in the
+/// world (a pick above 31, a slot above 15, an unknown enum value, a client close with a reason
+/// other than `closed`) closes it; a pick at the session's `cards`, a slot at
+/// `characters.slots`, a stale token and an unknown serial do not, and are answered by code.
+#[tokio::test]
+async fn t_msg_73_item_extras_requests_close_in_a_wrong_state_or_malformed_and_contextual_values_are_answered_by_code()
+ {
+    use crate::wire::{each_closes, each_closes_before_the_world, patched};
+    let _timed = Timed::start("t_msg_73");
+    let mut f = Fixture::new(true, false, false).await;
+    let at = Pos { area: 1, index: 0 };
+    let requests = || {
+        vec![
+            ClientMessage::FormChoose(FormChoose {
+                seq: 1,
+                token: 1,
+                row: 1,
+            }),
+            ClientMessage::FormChoiceClose(FormChoiceClose {
+                token: 1,
+                reason: FormChoiceCloseReason::Closed,
+            }),
+            ClientMessage::FortuneDraw(FortuneDraw {
+                seq: 1,
+                token: 1,
+                pick: 31,
+            }),
+            ClientMessage::FortuneAccept(FortuneAccept { seq: 1, token: 1 }),
+            ClientMessage::FortuneClose(FortuneClose {
+                token: 1,
+                reason: FortuneCloseReason::Closed,
+            }),
+            ClientMessage::SealList(SealList {
+                seq: 1,
+                mode: SealMode::Seal,
+                at: at.clone(),
+                serial: 1,
+            }),
+            ClientMessage::SealCharacter(SealCharacter {
+                seq: 1,
+                at: at.clone(),
+                serial: 1,
+                character: 1,
+                name: "Finch".into(),
+                code: String::new(),
+            }),
+            ClientMessage::UnsealCharacter(UnsealCharacter {
+                seq: 1,
+                at: at.clone(),
+                serial: 1,
+                slot: 15,
+            }),
+            ClientMessage::SealInfoRequest(SealInfoRequest { seq: 1, serial: 1 }),
+        ]
+    };
+    each_closes_before_the_world(&f.world, "Early", requests()).await;
+
+    let [_, close_choice, draw, _, close_fortune, list, _, unseal, _] = requests().try_into().unwrap();
+    each_closes(
+        &f.world,
+        "Broken",
+        &[
+            patched(&draw, 6, 32),
+            patched(&unseal, 13, 16),
+            patched(&list, 2, 2),
+            // `dead` and `too_far`: reasons only the server sends.
+            patched(&close_choice, 4, 1),
+            patched(&close_choice, 4, 4),
+            patched(&close_fortune, 4, 1),
+            patched(&close_fortune, 4, 5),
+        ],
+    )
+    .await;
+
+    // In bounds but not valid now: answered by code, the connection stays open.
+    let (sealed_at, sealed) = make_seal(&mut f).await;
+    f.a.unseal_character(UnsealCharacter {
+        seq: 20,
+        at: sealed_at,
+        serial: sealed,
+        // The fixture's `characters.slots`.
+        slot: 3,
+    })
+    .unwrap();
+    item_result(&mut f.a, 20, ItemCode::Stale).await;
+    f.menu(0).await;
+    let open = f.fortune_open().await;
+    assert_eq!(open.cards, 4);
+    for request in [
+        ClientMessage::FortuneDraw(FortuneDraw {
+            seq: 21,
+            token: open.token,
+            pick: open.cards,
+        }),
+        ClientMessage::FormChoose(FormChoose {
+            seq: 22,
+            token: open.token.wrapping_add(1000),
+            row: 1,
+        }),
+        ClientMessage::FortuneAccept(FortuneAccept {
+            seq: 23,
+            token: open.token.wrapping_add(1000),
+        }),
+        ClientMessage::SealInfoRequest(SealInfoRequest { seq: 24, serial: 99 }),
+        ClientMessage::SealList(SealList {
+            seq: 25,
+            mode: SealMode::Unseal,
+            at: at.clone(),
+            serial: 99,
+        }),
+    ] {
+        f.a.send(request).unwrap();
+    }
+    let mut seen = until(
+        &mut f.a,
+        |message| matches!(message, ServerMessage::ItemResult(result) if result.seq == 25),
+    )
+    .await;
+    seen.extend(session_barrier(&mut f.a).await);
+    let results: Vec<_> = seen
+        .iter()
+        .filter_map(|message| match message {
+            ServerMessage::ItemResult(result) => Some((result.seq, result.code)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        results,
+        [
+            (21, ItemCode::NotAllowed),
+            (22, ItemCode::Stale),
+            (23, ItemCode::Stale),
+            (24, ItemCode::Stale),
+            (25, ItemCode::Stale),
+        ]
+    );
+    zone_barrier(&mut f.a, f.actor).await;
     f.end().await;
 }

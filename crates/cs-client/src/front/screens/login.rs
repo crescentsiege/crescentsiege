@@ -310,7 +310,7 @@ impl FrontRuntime {
             self.hello_refused(role, HelloRejectReason::Version);
         } else if role == SessionRole::World {
             if let Some(ticket) = self.login.ticket.take() {
-                self.outbox.push((role, ClientMessage::Ticket { ticket }));
+                let _ = self.queue_front(role, ClientMessage::Ticket { ticket });
             }
         } else if let Some(attempt) = &self.login.attempt {
             let (account, password) = attempt.credentials.clone();
@@ -319,14 +319,14 @@ impl FrontRuntime {
                 self.set_notices(motd);
             }
             self.show_account(false);
-            self.outbox.push((
+            let _ = self.queue_front(
                 role,
                 if registration {
                     ClientMessage::CreateAccount { account, password }
                 } else {
                     ClientMessage::Login { account, password }
                 },
-            ));
+            );
         }
     }
 
@@ -371,8 +371,7 @@ impl FrontRuntime {
             self.request_world_ticket();
         } else {
             self.clear_boxes();
-            self.outbox
-                .push((SessionRole::Login, ClientMessage::ServerListRequest));
+            let _ = self.queue_front(SessionRole::Login, ClientMessage::ServerListRequest);
         }
     }
 
@@ -474,7 +473,7 @@ impl FrontRuntime {
             LoginSubmit { account, password } | LoginRegister { account, password }
                 if !account.0.is_empty() && !password.0.is_empty() =>
             {
-                if registration && !self.options.allow_registration {
+                if registration && !self.registration_allowed() {
                     return false;
                 }
                 let profile = &self.content.profile;

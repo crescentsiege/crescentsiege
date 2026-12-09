@@ -265,8 +265,7 @@ impl FrontRuntime {
                 if let Some(id) = self.character_in_view().map(|character| character.id) {
                     self.select.selecting = Some(id);
                     self.ui_enabled = false;
-                    self.outbox
-                        .push((SessionRole::World, ClientMessage::SelectCharacter { id }));
+                    let _ = self.queue_front(SessionRole::World, ClientMessage::SelectCharacter { id });
                 } else {
                     self.open_create();
                 }
@@ -387,13 +386,13 @@ impl FrontRuntime {
         };
         self.select.delete = yes.then_some(Deletion::Pending { slot, id });
         if yes {
-            self.outbox.push((
+            let _ = self.queue_front(
                 SessionRole::World,
                 ClientMessage::DeleteCharacter {
                     id,
                     confirm_name: text,
                 },
-            ));
+            );
         }
     }
 

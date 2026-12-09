@@ -736,6 +736,101 @@ async fn wld_130_attack_kind_death_order_emotes_no_moves_for_the_dead_and_respaw
     arena.stop().await;
 }
 
+/// T-MSG-08 (with T-WLD-15; the notes "43, `Emote`" and "43, respawn"): an allowed `Emote` from a
+/// standing player reaches the sender and its neighbour as `EntityAction`; one from a sitting or
+/// a moving player is ignored; a player respawning in the same zone within sight of a second
+/// client produces, for that client, `EntityDespawn { left }` then `EntitySpawn` without the
+/// `dead` bit.
+#[tokio::test]
+async fn t_msg_08_emotes_need_a_standing_player_and_a_respawn_in_sight_leaves_then_spawns() {
+    let _timed = Timed::start("t_msg_08");
+    let content = Content::new()
+        .part("emote", "allowed = [5]\n")
+        .part("respawn", "sources = ['start']\n")
+        .part("regen", "interval = 600.0\n")
+        .rules(TEN_HP);
+    let mut arena = Arena::start(content, &[player("Viewer", 6.0, 4.0), player("Dancer", 6.0, 4.5)]).await;
+    let dancer = arena.ids[1];
+    let emotes = |messages: &[ServerMessage]| -> Vec<(EntityId, u16, Option<EntityId>)> {
+        messages
+            .iter()
+            .filter_map(|message| match message {
+                ServerMessage::EntityAction(action) => Some((action.id, action.action, action.target)),
+                _ => None,
+            })
+            .collect()
+    };
+    let emote = |arena: &Arena| {
+        arena.bots[1]
+            .send(ClientMessage::Emote(Emote { action: 5 }))
+            .unwrap();
+    };
+    arena.messages(0).await;
+    arena.messages(1).await;
+
+    // Standing: the sender and its neighbour see it.
+    emote(&arena);
+    assert_eq!(emotes(&arena.messages(1).await), [(dancer, 5, None)]);
+    assert_eq!(emotes(&arena.messages(0).await), [(dancer, 5, None)]);
+
+    // Sitting: ignored.
+    arena.bots[1]
+        .send(ClientMessage::Posture(Posture { sitting: true }))
+        .unwrap();
+    emote(&arena);
+    arena.bots[1]
+        .send(ClientMessage::Posture(Posture { sitting: false }))
+        .unwrap();
+    assert_eq!(emotes(&arena.messages(1).await), []);
+    assert_eq!(emotes(&arena.messages(0).await), []);
+
+    // Moving (a tick applies the walk): ignored; stopped again, accepted.
+    arena.bots[1]
+        .move_input(input([6.0, 0.0, 4.5], 1, MoveMode::Walk))
+        .unwrap();
+    arena.messages(1).await;
+    arena.tick(1).await;
+    emote(&arena);
+    arena.bots[1]
+        .move_input(input([6.0, 0.0, 4.5], 2, MoveMode::Stop))
+        .unwrap();
+    assert_eq!(emotes(&arena.messages(1).await), []);
+    assert_eq!(emotes(&arena.messages(0).await), []);
+    arena.tick(1).await;
+    emote(&arena);
+    assert_eq!(emotes(&arena.messages(1).await), [(dancer, 5, None)]);
+    assert_eq!(emotes(&arena.messages(0).await), [(dancer, 5, None)]);
+
+    // The respawn at the zone's start, in the viewer's sight: the corpse leaves, then the living
+    // character comes back, and nothing else of the two.
+    arena.apply(Command::Kill(dancer)).await;
+    arena.session_messages(1).await;
+    let dead = arena.messages(0).await;
+    assert!(
+        dead.iter()
+            .any(|message| matches!(message, ServerMessage::Death(death) if death.id == dancer)),
+        "{dead:?}"
+    );
+    arena.bots[1].respawn_request().unwrap();
+    let own = arena.session_messages(1).await;
+    assert!(
+        !own.iter()
+            .any(|message| matches!(message, ServerMessage::ZoneChange(_))),
+        "{own:?}"
+    );
+    let after = arena.messages(0).await;
+    let shown: Vec<_> = after
+        .iter()
+        .filter_map(|message| match message {
+            ServerMessage::EntityDespawn(gone) if gone.id == dancer => Some(Ok(gone.reason)),
+            ServerMessage::EntitySpawn(spawn) if spawn.id == dancer => Some(Err(spawn.state & DEAD)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shown, [Ok(EntityDespawnReason::Left), Err(0)], "{after:?}");
+    arena.stop().await;
+}
+
 /// Q-1560: "Reacher" is limited by its reach, "Centred" by its centre limit, both at 5.85 m; the
 /// swing interval is the rules' least, 0.1 s (2 ticks), and the swings do no damage.
 const DRAWN_REACH: &str = r#"

@@ -110,3 +110,46 @@ fn ops_010_release_lists_exactly_the_server_only_blobs_beside_channels() {
     release(&out, 2, &["base@1.0.0"]);
     assert_eq!(fs::read_to_string(&exclusions).unwrap(), "");
 }
+
+// OPS-030A: a release whose default language lacks `server.shutdown_countdown` warns, naming the source file that
+// would hold it. A definition passes, even one without `{seconds}`, and a release without strings is not checked.
+#[test]
+fn ops_030a_release_warns_when_the_shutdown_countdown_string_is_missing() {
+    let warnings = |strings: Option<&str>| {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        let base = dir.path().join("base");
+        if let Some(text) = strings {
+            descriptor(&base, "base", "");
+            put(&base, "strings/en/server.toml", text);
+        } else {
+            descriptor(&base, "base", RULES);
+            put(&base, "both-only.bin", "no strings");
+        }
+        crate::build_folder(&base, &out, Limits::default()).unwrap();
+        release(&out, 1, &["base@1.0.0"]);
+        let store = BlobStore::new(&out, Limits::default());
+        let resolver = super::local_resolver(&out, &store, &"live".parse().unwrap()).unwrap();
+        let (profile, _) =
+            super::load_profile(&resolver, &cs_server_data::events::EventAssets::new()).unwrap();
+        super::validate_strings(&resolver, &profile, &Progress::default()).unwrap()
+    };
+    assert_eq!(
+        warnings(Some("server.motd = 'Welcome'")),
+        [
+            "strings/en/server.toml: missing string server.shutdown_countdown (OPS-030A): \
+          the client shows [server.shutdown_countdown]"
+        ]
+    );
+    assert_eq!(
+        warnings(Some(
+            "server.shutdown_countdown = 'The realm closes in {seconds} s.'"
+        )),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        warnings(Some("server.shutdown_countdown = 'The realm closes soon.'")),
+        Vec::<String>::new()
+    );
+    assert_eq!(warnings(None), Vec::<String>::new());
+}

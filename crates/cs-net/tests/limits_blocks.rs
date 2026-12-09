@@ -151,9 +151,13 @@ fn t_lim_03_strikes_outside_the_window_do_not_block() {
         Refusal::AutoBlocked
     );
     // A forwarded client is blocked the same way.
+    let forwarded = PeerAddresses {
+        transport: SocketAddr::new(ip("10.77.0.1"), 40_000),
+        ..peer(address)
+    };
     assert_eq!(
         limits
-            .admit(AdmissionStage::ForwardedClient, peer(address))
+            .admit(AdmissionStage::ForwardedClient, forwarded)
             .unwrap_err(),
         Refusal::AutoBlocked
     );

@@ -295,6 +295,7 @@ mod tests {
                     release_hash: vec![0; 32],
                     motd: None,
                     extensions: Vec::new(),
+                    registration: false,
                 }),
                 ClientMessage::Login(_) => ServerMessage::LoginFail(LoginFail {
                     reason: LoginFailReason::BadCredentials,

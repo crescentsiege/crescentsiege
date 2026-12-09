@@ -538,9 +538,15 @@ mod tests {
         "area_e0",
         "area_e1",
         "area_e2",
+        "area_e3",
+        "area_e4",
+        "area_e5",
         "str_n0",
         "str_n1",
         "str_n2",
+        "str_n3",
+        "str_n4",
+        "str_n5",
         "str_t0",
         "str_t1",
         "str_t2",
@@ -829,6 +835,48 @@ entry_texts = ['str_t0', 'str_t1', 'str_t2']
             assert_eq!(label(ui, PREVIEW, "text_page"), "1/1");
             assert!(preview.cells.is_empty());
         });
+    }
+
+    // T-IXC-04 (IXC-022): with six entry cells, 0, 6 and 13 rows show "1/1", "1/1" and "1/3"; the last page of 13
+    // holds one entry and the next button stops there.
+    #[test]
+    fn t_ixc_04_six_cells_page_zero_six_and_thirteen_rows() {
+        let profile = TABS_PROFILE.replace(
+            "entries = ['area_e0', 'area_e1', 'area_e2']\nentry_names = ['str_n0', 'str_n1', 'str_n2']",
+            "entries = ['area_e0', 'area_e1', 'area_e2', 'area_e3', 'area_e4', 'area_e5']\n\
+             entry_names = ['str_n0', 'str_n1', 'str_n2', 'str_n3', 'str_n4', 'str_n5']",
+        );
+        assert_ne!(profile, TABS_PROFILE);
+        let six = |ui: &Ui<'_, '_>| {
+            ["str_n0", "str_n1", "str_n2", "str_n3", "str_n4", "str_n5"].map(|path| label(ui, PREVIEW, path))
+        };
+        for (count, pages) in [(0_u32, "1/1"), (6, "1/1"), (13, "1/3")] {
+            let mut fixture = setup(&profile);
+            let rows: String = (1..=count)
+                .map(|id| format!("[[row]]\nid = {id}\ntab = 0\nsub_tab = 0\nitem = 1\nname = \"pv.n{}\"\norder = {id}\n", id.min(12)))
+                .collect();
+            fixture
+                .tables
+                .insert(PREVIEW_ITEMS.into(), table(PREVIEW_ITEMS, &rows));
+            fixture.ui(0.0, |ui| {
+                let mut preview = Preview::default();
+                preview.open(ui, Some(0));
+                assert_eq!(label(ui, PREVIEW, "text_page"), pages, "{count} rows");
+                assert_eq!(preview.cells.len(), 6);
+                let filled = six(ui).iter().filter(|name| !name.is_empty()).count();
+                assert_eq!(filled, count.min(6) as usize, "{count} rows");
+                if count == 13 {
+                    for page in ["2/3", "3/3", "3/3"] {
+                        preview.input(ui, &click(ui, PREVIEW, "btn_next"), PREVIEW);
+                        assert_eq!(label(ui, PREVIEW, "text_page"), page);
+                    }
+                    assert_eq!(six(ui), ["Entry 12", "", "", "", "", ""].map(String::from));
+                } else {
+                    preview.input(ui, &click(ui, PREVIEW, "btn_next"), PREVIEW);
+                    assert_eq!(label(ui, PREVIEW, "text_page"), "1/1");
+                }
+            });
+        }
     }
 
     #[test]

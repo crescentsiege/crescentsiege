@@ -314,7 +314,7 @@ mod tests {
     }
 
     #[test]
-    fn ixc_030_showcase_waits_its_delay_then_shows_the_icon_durability_and_name() {
+    fn t_ixc_05_ixc_030_showcase_waits_its_delay_then_shows_the_icon_durability_and_name() {
         let mut fixture = setup(PROFILE);
         let mut showcase = Showcase::default();
         fixture.ui(10.0, |ui| {
@@ -386,7 +386,7 @@ mod tests {
     }
 
     #[test]
-    fn ixc_030_a_second_showcase_replaces_a_waiting_or_shown_one() {
+    fn t_ixc_05_ixc_030_a_second_showcase_replaces_a_waiting_or_shown_one() {
         let mut fixture = setup(PROFILE);
         let mut showcase = Showcase::default();
         fixture.ui(0.0, |ui| {
@@ -419,7 +419,7 @@ mod tests {
     }
 
     #[test]
-    fn ixc_031_alpha_rises_holds_falls_and_the_window_hides() {
+    fn t_ixc_05_ixc_031_alpha_rises_holds_falls_and_the_window_hides() {
         let mut fixture = setup(PROFILE);
         let mut showcase = Showcase::default();
         fixture.ui(10.0, |ui| {
@@ -459,7 +459,8 @@ mod tests {
     }
 
     #[test]
-    fn ixc_031_drawing_applies_the_alpha_to_images_and_strings() -> Result<(), Box<dyn std::error::Error>> {
+    fn t_ixc_05_ixc_031_drawing_applies_the_alpha_to_images_and_strings()
+    -> Result<(), Box<dyn std::error::Error>> {
         let font =
             Arc::<[u8]>::from(&include_bytes!("../../../cs-testdata/fixtures/captures/regular.ttf")[..]);
         let font_roles = roles::read(b"[roles.ui]\nregular='fonts/fixture.ttf'")?;
@@ -516,7 +517,7 @@ mod tests {
     }
 
     #[test]
-    fn ixc_032_hovering_the_icon_shows_the_showcase_tooltip() {
+    fn t_ixc_05_ixc_032_hovering_the_icon_shows_the_showcase_tooltip() {
         let mut fixture = setup(PROFILE);
         fixture.ui(0.0, |ui| {
             let mut merchants = Merchants::new(ui.data.profile);

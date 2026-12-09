@@ -12,6 +12,9 @@ use cs_bot::proto::{
 
 use super::*;
 
+#[path = "party_level_award.rs"]
+mod party_level_award;
+
 /// One player of a party test.
 #[derive(Clone, Copy)]
 struct Player {
@@ -747,6 +750,207 @@ async fn board_declined(seeker: &mut Bot, code: PartyCode) {
     })
     .await;
     assert_eq!((declined.leader.as_str(), declined.code), ("Chief", code));
+}
+
+/// The party copy messages (`PartyInfo` by its leader, `PartyMember` by its member) among `seen`.
+fn copy_messages(seen: &[ServerMessage]) -> Vec<(&'static str, u64)> {
+    seen.iter()
+        .filter_map(|message| match message {
+            ServerMessage::PartyInfo(info) => Some(("info", info.leader)),
+            ServerMessage::PartyMember(member) => Some(("member", member.member.id)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// T-MSG-55 (MSG-066, the note "48, parties"): a joiner gets `PartyInfo` and then every member's
+/// `PartyMember` in join order with the leader first, the others only the joiner's; a joiner of
+/// race 300 arrives as 300 in every `PartyMember` about it; `PartyVitals` and `PartyPositions`
+/// dropped under a simulated full queue do not break the copy: the reliable party messages still
+/// arrive, and once the queue drains the next vitals and positions carry the current values.
+/// NQS-065 (Q-1675): after a drop to a receiver its next `PartyVitals` lists every other member,
+/// so a member that changed only during the drop reaches it; other receivers still get only
+/// what changed.
+#[tokio::test]
+async fn t_msg_55_joiner_order_race_300_and_dropped_vitals_keep_the_copy() {
+    let _timed = Timed::start("t_msg_55");
+    let world = party_world(party_content(
+        "",
+        "[party]\ninvite_interval=0.0\nvitals_interval=1.0\npositions_interval=0.5",
+    ))
+    .await;
+    let ids = seed(&world, &[Player::at("Chief", 1), Player::at("Buddy", 1)]).await;
+    let account = world.account("Joiner", GmLevel::Player).await;
+    let joiner_id = world
+        .storage()
+        .create_character(NewCharacter {
+            account_id: account,
+            world: WORLD,
+            slot: 0,
+            name: "Joiner".to_owned(),
+            nation: 1,
+            race: 300,
+            class: 1,
+            appearance: vec![],
+            state: CharacterState {
+                level: 3,
+                zone: 1,
+                position: [7.0, 0.0, 5.0],
+                hp: 100,
+                mp: 50,
+                ..CharacterState::default()
+            },
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .id;
+    let (mut chief, a, _) = world.join("Chief", ids[0]).await;
+    let (mut buddy, b, _) = world.join("Buddy", ids[1]).await;
+    let (mut joiner, j, _) = world.join("Joiner", joiner_id).await;
+    form(&mut chief, &mut buddy, [ids[0], ids[1]], "Buddy").await;
+
+    invite(&chief, "Joiner");
+    invited(&mut joiner, ids[0]).await;
+    answer(&joiner, ids[0], true, false);
+    let joined = |message: &ServerMessage| matches!(message, ServerMessage::PartyMember(member) if member.member.id == joiner_id.0);
+    let mut seen = until(&mut joiner, joined).await;
+    seen.extend(zone_barrier(&mut joiner, j).await);
+    assert_eq!(
+        copy_messages(&seen),
+        [
+            ("info", ids[0].0),
+            ("member", ids[0].0),
+            ("member", ids[1].0),
+            ("member", joiner_id.0)
+        ]
+    );
+    let races = |seen: &[ServerMessage]| -> Vec<u16> {
+        seen.iter()
+            .filter_map(|message| match message {
+                ServerMessage::PartyMember(member) if member.member.id == joiner_id.0 => {
+                    Some(member.member.race)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(races(&seen), [300]);
+    for (bot, entity) in [(&mut chief, a), (&mut buddy, b)] {
+        let mut seen = until(bot, joined).await;
+        seen.extend(zone_barrier(bot, entity).await);
+        assert_eq!(copy_messages(&seen), [("member", joiner_id.0)]);
+        assert_eq!(races(&seen), [300]);
+    }
+
+    // The intervals run on Tokio's clock. Buddy's queue is full: the chief's death and every
+    // position reach the joiner but not Buddy. The joiner's vitals list only what changed.
+    tokio::time::pause();
+    assert!(world.server().set_outbound_full_for_test(WORLD, ids[1], true));
+    world.zone(CombatTestCommand::Kill(a)).await;
+    tokio::time::advance(Duration::from_millis(1_100)).await;
+    let vitals = message(&mut joiner, |message| match message {
+        ServerMessage::PartyVitals(vitals) => Some(vitals.vitals),
+        _ => None,
+    })
+    .await;
+    assert!(
+        matches!(vitals.as_slice(), [vital] if vital.member == ids[0].0 && vital.hp == 0),
+        "{vitals:?}"
+    );
+    message(&mut joiner, |message| match message {
+        ServerMessage::PartyPositions(_) => Some(()),
+        _ => None,
+    })
+    .await;
+    let dropped = zone_barrier(&mut buddy, b).await;
+    assert!(
+        !dropped.iter().any(|message| matches!(
+            message,
+            ServerMessage::PartyVitals(_) | ServerMessage::PartyPositions(_)
+        )),
+        "{dropped:?}"
+    );
+
+    // NQS-065 (Q-1675): the queue drains. Nothing changes, yet Buddy's next vitals list every
+    // other member with its current values: the chief's death, changed only during the drop,
+    // reaches it. The other receivers are sent nothing at that interval.
+    assert!(world.server().set_outbound_full_for_test(WORLD, ids[1], false));
+    tokio::time::advance(Duration::from_millis(1_100)).await;
+    let mut vitals = message(&mut buddy, |message| match message {
+        ServerMessage::PartyVitals(vitals) => Some(vitals.vitals),
+        _ => None,
+    })
+    .await;
+    vitals.sort_by_key(|vital| vital.member);
+    let mut expected = [ids[0].0, joiner_id.0];
+    expected.sort_unstable();
+    assert_eq!(
+        vitals.iter().map(|vital| vital.member).collect::<Vec<_>>(),
+        expected,
+        "{vitals:?}"
+    );
+    assert!(
+        vitals
+            .iter()
+            .all(|vital| (vital.member == ids[0].0) == (vital.hp == 0)),
+        "{vitals:?}"
+    );
+    for bot in [&mut chief, &mut joiner] {
+        let seen = session_barrier(bot).await;
+        assert!(
+            !seen
+                .iter()
+                .any(|message| matches!(message, ServerMessage::PartyVitals(_))),
+            "{seen:?}"
+        );
+    }
+
+    // Reliable party messages are still sent while the queue is full: the joiner leaves.
+    assert!(world.server().set_outbound_full_for_test(WORLD, ids[1], true));
+    joiner.party_leave().unwrap();
+    removed(&mut buddy, joiner_id, PartyRemovedReason::Left).await;
+    let dropped = zone_barrier(&mut buddy, b).await;
+    assert!(
+        !dropped.iter().any(|message| matches!(
+            message,
+            ServerMessage::PartyVitals(_) | ServerMessage::PartyPositions(_)
+        )),
+        "{dropped:?}"
+    );
+
+    // The queue drains; the chief comes back. The next vitals and positions Buddy gets carry the
+    // party as it is now: with no vitals dropped since the last list, only what changed.
+    assert!(world.server().set_outbound_full_for_test(WORLD, ids[1], false));
+    chief.respawn_request().unwrap();
+    session_barrier(&mut chief).await;
+    tokio::time::advance(Duration::from_millis(1_100)).await;
+    let vitals = message(&mut buddy, |message| match message {
+        ServerMessage::PartyVitals(vitals) => Some(vitals.vitals),
+        ServerMessage::PartyInfo(_) | ServerMessage::PartyMember(_) | ServerMessage::PartyRemoved(_) => {
+            panic!("the copy changed: {message:?}")
+        }
+        _ => None,
+    })
+    .await;
+    assert!(
+        matches!(vitals.as_slice(), [vital] if vital.member == ids[0].0 && vital.hp > 0),
+        "{vitals:?}"
+    );
+    let positions = message(&mut buddy, |message| match message {
+        ServerMessage::PartyPositions(positions) => Some(positions.positions),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        positions
+            .iter()
+            .map(|position| position.member)
+            .collect::<Vec<_>>(),
+        [ids[0].0]
+    );
+    tokio::time::resume();
+    world.end().await;
 }
 
 /// NQS-080 – NQS-082, NQS-084, NQS-085: registering (`not_member`, `not_leader`, an empty message

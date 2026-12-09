@@ -486,3 +486,172 @@ async fn hls_010_recommend_a_visible_player_once_per_cooldown_without_reply() {
     counts(2).await;
     world.end().await;
 }
+
+/// A world on `profile` and `rules` with the "everything else" and `social` buckets of LIM-011
+/// at their defaults (the harness raises them).
+async fn bucket_world(profile: &str, rules: &str) -> World {
+    World::start_with(helper_content(profile, rules), |config| {
+        config.limits.rate_other_per_sec = 30;
+        config.limits.rate_other_burst = 60;
+        config.limits.rate_social_per_sec = 5;
+        config.limits.rate_social_burst = 10;
+    })
+    .await
+}
+
+/// T-MSG-61 (MSG-141, LIM-011): 70 `TownReturn` in one second: the 60 of the "everything else"
+/// bucket pass and each gets exactly one `TownResult` with its `seq`, `cooldown` after the first
+/// accepted when `town.cooldown` > 0 and `ok` (with its move) for each when it is 0; the rest get
+/// nothing. 12 `Recommend` in one second: 10 pass the shared `social` bucket (each runs the
+/// `recommend` rule once with `recommend.cooldown` 0), the rest are dropped.
+#[tokio::test]
+async fn t_msg_61_town_returns_and_recommends_pass_their_buckets() {
+    let _timed = Timed::start("t_msg_61");
+    let rules = "return {\n\
+        regen = function() return { hp = 0, mp = 0 } end,\n\
+        recommend = function(player, target) return {} end,\n\
+    }";
+    for cooldown in [30, 0] {
+        let profile = format!("[town]\ncooldown = {cooldown}\n[recommend]\ncooldown = 0\n");
+        let world = bucket_world(&profile, rules).await;
+        let ids = helper_players(&world, &[("Target", 1, 100), ("Sender", 1, 100)]).await;
+        let (_target, target, _) = world.join("Target", ids[0]).await;
+        let (mut sender, own, _) = world.join("Sender", ids[1]).await;
+        // A full bucket of each class at the same instant of the limits clock.
+        world.advance(Duration::from_secs(10)).await.unwrap();
+
+        for seq in 1..=70 {
+            sender.town_return(TownReturn { seq }).unwrap();
+        }
+        let mut results = Vec::new();
+        let mut moves = 0;
+        while results.len() < 60 {
+            message(&mut sender, |message| match message {
+                ServerMessage::TownResult(result) => {
+                    results.push(result);
+                    Some(())
+                }
+                ServerMessage::Teleport(_) => {
+                    moves += 1;
+                    None
+                }
+                ServerMessage::ZoneChange(change) => panic!("{change:?}"),
+                _ => None,
+            })
+            .await;
+        }
+        let late = zone_barrier(&mut sender, own).await;
+        assert!(
+            !late
+                .iter()
+                .any(|message| matches!(message, ServerMessage::TownResult(_) | ServerMessage::Teleport(_))),
+            "a dropped return was answered: {late:?}"
+        );
+        let expected: Vec<_> = (1..=60)
+            .map(|seq| TownResult {
+                seq,
+                code: if seq == 1 || cooldown == 0 {
+                    TownCode::Ok
+                } else {
+                    TownCode::Cooldown
+                },
+            })
+            .collect();
+        assert_eq!(results, expected, "cooldown {cooldown}");
+        assert_eq!(moves, if cooldown == 0 { 60 } else { 1 });
+
+        if cooldown == 0 {
+            world.end().await;
+            continue;
+        }
+        world
+            .zone(CombatTestCommand::WatchRuleInputs(vec!["recommend".into()]))
+            .await;
+        for _ in 0..12 {
+            sender.recommend(Recommend { target }).unwrap();
+        }
+        zone_barrier(&mut sender, own).await;
+        let CombatTestReply::RuleInputs(calls) = world.zone(CombatTestCommand::TakeRuleInputs).await else {
+            unreachable!()
+        };
+        assert_eq!(calls.get("recommend").map(Vec::len), Some(10));
+        world.end().await;
+    }
+}
+
+/// Every move and `TownResult` `bot` gets up to the `TownResult` of `seq`, in order.
+async fn town_replies(bot: &mut Bot, seq: u16) -> Vec<ServerMessage> {
+    bot.town_return(TownReturn { seq }).unwrap();
+    until(
+        bot,
+        |message| matches!(message, ServerMessage::TownResult(result) if result.seq == seq),
+    )
+    .await
+    .into_iter()
+    .filter(|message| {
+        matches!(
+            message,
+            ServerMessage::TownResult(_) | ServerMessage::Teleport(_) | ServerMessage::ZoneChange(_)
+        )
+    })
+    .collect()
+}
+
+/// T-MSG-62 (MSG-142, the note "4B, order of replies"): an accepted return to a point in another
+/// zone produces `ZoneChange` then `TownResult { ok }` with the request's `seq`, one in the same
+/// zone `Teleport` then `TownResult { ok }`; a dead sender gets `TownResult { dead }` and no move.
+#[tokio::test]
+async fn t_msg_62_accepted_returns_move_then_answer_and_a_dead_sender_does_not_move() {
+    let _timed = Timed::start("t_msg_62");
+    let profile = r#"
+[town]
+sources = []
+[[town.points]]
+zone = 1
+nation = 0
+to_zone = 2
+area = [12, 13, 12, 13]
+whole_metres = true
+[[town.points]]
+zone = 2
+nation = 0
+area = [14, 15, 14, 15]
+heading = 0.5
+whole_metres = true
+"#;
+    let world = World::start(helper_content(profile, NO_REGEN)).await;
+    let ids = helper_players(&world, &[("Returning", 1, 100), ("Dead", 1, 0)]).await;
+    let (mut bot, _, _) = world.join("Returning", ids[0]).await;
+    let ok = |seq| TownResult {
+        seq,
+        code: TownCode::Ok,
+    };
+
+    let across = town_replies(&mut bot, 41).await;
+    assert!(
+        matches!(across.as_slice(), [ServerMessage::ZoneChange(change), ServerMessage::TownResult(result)]
+            if change.zone == 2 && [change.position[0], change.position[2]] == [12.0, 13.0] && *result == ok(41)),
+        "{across:?}"
+    );
+    bot.zone_ready(2).await.unwrap();
+    let within = town_replies(&mut bot, 42).await;
+    assert!(
+        matches!(within.as_slice(), [ServerMessage::Teleport(tp), ServerMessage::TownResult(result)]
+            if [tp.position[0], tp.position[2]] == [14.0, 15.0] && tp.heading == 0.5 && *result == ok(42)),
+        "{within:?}"
+    );
+    quiet(&mut bot).await;
+
+    let (mut dead, _, _) = world.join("Dead", ids[1]).await;
+    assert_eq!(
+        town_replies(&mut dead, 43).await,
+        [ServerMessage::TownResult(TownResult {
+            seq: 43,
+            code: TownCode::Dead
+        })]
+    );
+    quiet(&mut dead).await;
+    let saved = world.saved(ids[1]).await;
+    assert_eq!((saved.zone, saved.position), (1, [6.0, 0.0, 4.0]));
+    world.end().await;
+}

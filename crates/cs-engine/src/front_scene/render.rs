@@ -220,15 +220,62 @@ impl SelectScene {
         }
     }
 
-    /// Prepare the staged background and posed slot models. A zero step keeps the zone clock
-    /// at its current time, for example on the frame before the first opening update.
+    /// ENG-012 (Q-1655): the scene's update at F6, once per frame by the frame's `step`, after the screen has stepped
+    /// the slot and creation clips (`advance_with_camera`). As the world's ENG-011 steps 3 to 5: each character's
+    /// pulse clock and cloak (ANI-050: once, at the update LOD from this frame's camera, with its facing), then the
+    /// zone in ZON-092's order, then the effects, the characters' attached effects included, at this frame's pose.
+    /// The flat backdrop has no zone; its characters and their attached effects advance the same way. The draw
+    /// ([`Self::prepare`]) advances none of them.
+    ///
+    /// # Errors
+    /// Returns an error when the frame's camera cannot be built or a step fails.
+    pub fn update(
+        &mut self,
+        size: PixelSize,
+        assets: &Assets,
+        step: Duration,
+        video: SelectVideo,
+    ) -> Result<()> {
+        match &mut self.background {
+            Background::Zone(world) => {
+                if let Some(zone) = &mut world.select {
+                    zone.update(&self.camera, video.view_distance);
+                }
+                world.set_weapon_effects(video.weapon_effects);
+                let mut camera = Camera::default();
+                let view = world.update_view(size, assets, &camera)?;
+                update_characters(assets, &view, &mut self.objects, step)?;
+                world.settle_with(
+                    size,
+                    assets,
+                    &mut camera,
+                    (step, Some(step.as_secs_f32())),
+                    &mut self.objects,
+                )
+            }
+            Background::Backdrop(backdrop) => {
+                backdrop.presentation.update(&self.camera, video.view_distance);
+                backdrop.update(assets, size, &mut self.objects, step, video)
+            }
+        }
+    }
+
+    /// The scene's draw (F9, ENG-012, Q-1655): it only prepares draw data from the state [`Self::update`] left. No
+    /// time passes for the zone, its effects or the characters' controllers, pulse clocks, cloaks and attached
+    /// effects; nothing emits or starts, also before the first update. `elapsed`, the time since the previous draw,
+    /// only drives the texture animation clocks.
     pub fn prepare(
         &mut self,
         size: PixelSize,
         assets: &Assets,
-        dt: Duration,
+        elapsed: Duration,
         video: SelectVideo,
     ) -> Result<PreparedScene> {
+        for object in &mut self.objects {
+            if let Preview::Character(character) = &mut object.preview {
+                character.hold_preview();
+            }
+        }
         match &mut self.background {
             Background::Zone(world) => {
                 if let Some(zone) = &mut world.select {
@@ -246,7 +293,7 @@ impl SelectScene {
                     size,
                     assets,
                     &mut Camera::default(),
-                    dt,
+                    Duration::ZERO,
                     WorldFrame {
                         objects: &mut self.objects,
                         reduced_detail: video.reduced_character_detail,
@@ -254,6 +301,8 @@ impl SelectScene {
                             feet: pose.eye.to_array(),
                             heading: direction.x.atan2(direction.z),
                         }),
+                        elapsed: Some(elapsed),
+                        draw_only: true,
                         ..WorldFrame::default()
                     },
                     SelectShadow {
@@ -269,13 +318,23 @@ impl SelectScene {
                     assets,
                     size,
                     &mut self.objects,
-                    dt,
+                    elapsed,
                     self.camera.descriptor.backdrop(),
                     video,
                 )
             }
         }
     }
+}
+
+/// ANI-050 for the scene's characters at its update: each one's pulse clock and cloak advance by `step`, from `view`.
+fn update_characters(assets: &Assets, view: &View, objects: &mut [Object], step: Duration) -> Result<()> {
+    for object in objects {
+        if let Preview::Character(character) = &mut object.preview {
+            character.update_staged(assets, view, object.placement, step)?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -314,20 +373,15 @@ impl Backdrop {
         })
     }
 
-    fn prepare(
-        &mut self,
+    /// The backdrop's view of the frame: the character view from the presentation camera, and the effects' camera
+    /// and settings.
+    fn frame(
+        &self,
         assets: &Assets,
         size: PixelSize,
-        objects: &mut [Object],
-        dt: Duration,
-        clear: cs_render::Color,
+        elapsed: Duration,
         video: SelectVideo,
-    ) -> Result<PreparedScene> {
-        let gpu = &assets.gpu;
-        if self.target.as_ref().is_none_or(|target| target.size() != size) {
-            self.target = Some(self.renderer.create_target(size)?);
-        }
-        let target = self.target.as_ref().ok_or("select target is unavailable")?;
+    ) -> Result<BackdropFrame> {
         let render = self.presentation.camera(
             size,
             cs_render::settings::pixel_center_offset(&assets.profile.profile),
@@ -338,20 +392,11 @@ impl Backdrop {
         let view = View {
             camera: render,
             fov: self.presentation.lens.fov_y,
-            clear,
             ambient: [0.0; 3],
             lights,
             reduced_detail: video.reduced_character_detail,
-            ..View::preview(&Camera::default(), size, dt, Default::default())
+            ..View::preview(&Camera::default(), size, elapsed, Default::default())
         };
-        for object in &mut *objects {
-            if let Preview::Character(character) = &mut object.preview {
-                character.attach_world_effect(&mut self.effects)?;
-            }
-        }
-        let mut lines = Lines::new(view.clip(), gpu.device().limits().max_buffer_size);
-        let draws = ObjectDraws::prepare(assets, &self.drawer, objects, &view, &mut lines, None)?;
-
         let rotation = Mat3::from_mat4(render.view).transpose();
         let camera = EffectCamera {
             eye: render.eye,
@@ -367,25 +412,84 @@ impl Backdrop {
             weapon_effects: video.weapon_effects,
             ..EffectSettings::for_profile(&assets.profile.profile)
         };
+        Ok(BackdropFrame {
+            view,
+            camera,
+            settings,
+        })
+    }
+
+    /// The backdrop scene's update (F6, ENG-012, Q-1655): its characters' pulse clocks and cloaks advance by `step`
+    /// from the presentation camera (ANI-050), then their attached effects take this frame's pose and advance by
+    /// `step`.
+    fn update(
+        &mut self,
+        assets: &Assets,
+        size: PixelSize,
+        objects: &mut [Object],
+        step: Duration,
+        video: SelectVideo,
+    ) -> Result<()> {
+        let frame = self.frame(assets, size, Duration::ZERO, video)?;
+        update_characters(assets, &frame.view, objects, step)?;
+        let effect_frame = EffectFrame {
+            camera: &frame.camera,
+            ground: &FLAT_GROUND,
+            detail: frame.settings.detail,
+        };
+        for object in objects {
+            if let Preview::Character(character) = &mut object.preview {
+                character.attach_world_effect(&mut self.effects)?;
+                character.sample_capture_effect_pose(object.pose, object.placement)?;
+                character.advance_effects(step.as_secs_f32(), effect_frame);
+            }
+        }
+        // Flush uploads produced by the simulation before the following frame.
+        assets.gpu.queue().submit([]);
+        Ok(())
+    }
+
+    /// The backdrop scene's draw (F9, ENG-012): it only prepares draw data. The characters' attached effects, which
+    /// the update attaches, rebuild theirs from where the update left them; `elapsed` only drives the texture
+    /// animation clocks.
+    fn prepare(
+        &mut self,
+        assets: &Assets,
+        size: PixelSize,
+        objects: &mut [Object],
+        elapsed: Duration,
+        clear: cs_render::Color,
+        video: SelectVideo,
+    ) -> Result<PreparedScene> {
+        let gpu = &assets.gpu;
+        if self.target.as_ref().is_none_or(|target| target.size() != size) {
+            self.target = Some(self.renderer.create_target(size)?);
+        }
+        let target = self.target.as_ref().ok_or("select target is unavailable")?;
+        let BackdropFrame {
+            view,
+            camera,
+            settings,
+        } = self.frame(assets, size, elapsed, video)?;
+        let view = View { clear, ..view };
+        let mut lines = Lines::new(view.clip(), gpu.device().limits().max_buffer_size);
+        let draws = ObjectDraws::prepare(assets, &self.drawer, objects, &view, &mut lines, None)?;
         let effect_frame = EffectFrame {
             camera: &camera,
-            ground: &FlatGround {
-                height: 0.0,
-                lift: 0.0,
-            },
+            ground: &FLAT_GROUND,
             detail: settings.detail,
         };
         let primitives = self.effects.character_primitives();
         primitives.clear();
         for object in objects {
             if let Preview::Character(character) = &mut object.preview {
-                character.advance_effects(dt.as_secs_f32(), effect_frame);
+                character.refresh_effects(effect_frame);
                 character.draw_effects(effect_frame, settings, primitives);
             }
         }
         let mut frame = self.renderer.begin_frame_with_lights(
             Scene {
-                camera: render,
+                camera: view.camera,
                 ambient: view.ambient,
                 fog: None,
                 lighting: assets.profile.lighting,
@@ -401,4 +505,17 @@ impl Backdrop {
             .submit_other(&mut frame)?;
         Ok(target.prepare(frame, clear, |_, _| {})?)
     }
+}
+
+/// The flat backdrop's ground for its characters' effects.
+const FLAT_GROUND: FlatGround = FlatGround {
+    height: 0.0,
+    lift: 0.0,
+};
+
+/// [`Backdrop::frame`]'s views of a frame.
+struct BackdropFrame {
+    view: View,
+    camera: EffectCamera,
+    settings: EffectSettings,
 }

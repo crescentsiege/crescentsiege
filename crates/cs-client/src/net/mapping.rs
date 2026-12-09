@@ -1048,12 +1048,14 @@ pub(super) fn received(
             release_hash,
             motd,
             extensions: _, // The local client does not use operator extensions yet.
+            registration,
         }) => front(F::HelloOk {
             protocol: [protocol.major, protocol.minor],
             realm_name,
             content_release,
             release_hash: release_hash.try_into().map_err(|_| "release_hash")?,
             motd: motd.map(StringId),
+            registration,
         }),
         p::ServerMessage::HelloReject(value) => front(F::HelloReject {
             reason: value.reason.into(),

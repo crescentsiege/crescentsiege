@@ -22,7 +22,7 @@ use std::panic::PanicHookInfo;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use thiserror::Error;
 use time::OffsetDateTime;
@@ -869,6 +869,45 @@ pub fn pending_reports(dir: &Path) -> Result<Vec<PathBuf>, CrashError> {
     Ok(pending.into_iter().map(|(_, path)| path).collect())
 }
 
+/// The report the next start offers (SET-076): the newest report this program wrote in `dir`, when it has not been
+/// offered yet (no `<report>.seen` file and not recorded by [`mark_shown`]). `None` when there is no report or the
+/// newest one was offered; an older report is never offered in its place, and a file the program did not write,
+/// whatever its name, is never offered (SET-077).
+pub fn newest_unoffered_report(dir: &Path) -> Result<Option<PathBuf>, CrashError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(CrashError::Io(err)),
+    };
+    let mut newest: Option<(SystemTime, PathBuf)> = None;
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_file()
+            && entry.file_name().to_str().is_some_and(generated_report_name)
+            && has_report_header(&path)?
+        {
+            let modified = entry.metadata()?.modified()?;
+            if newest
+                .as_ref()
+                .is_none_or(|(time, other)| (modified, &path) > (*time, other))
+            {
+                newest = Some((modified, path));
+            }
+        }
+    }
+    let Some((_, path)) = newest else {
+        return Ok(None);
+    };
+    let shown = load_shown_ledger(dir)?;
+    let offered = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| shown.contains(name))
+        || path.with_extension("txt.seen").is_file();
+    Ok((!offered).then_some(path))
+}
+
 /// Records that `report` has been offered to the player so future [`pending_reports`]
 /// calls will not return it again (PLAT-061).
 ///
@@ -893,7 +932,6 @@ pub fn mark_shown(report: &Path) -> Result<(), CrashError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, SystemTime};
 
     #[test]
     fn startup_retention_keeps_newest_crash_reports() {
@@ -917,6 +955,31 @@ mod tests {
         assert!(!old.exists());
         assert!(!old.with_extension("txt.seen").exists());
         assert!(!legacy.exists());
+    }
+
+    /// SET-076, SET-077: only the newest report the program wrote is offered, and only until it is marked; an older
+    /// unoffered report and a report-named file the program did not write are never offered.
+    #[test]
+    fn set_076_only_the_newest_written_report_is_offered() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            newest_unoffered_report(&dir.path().join("missing")).unwrap(),
+            None
+        );
+        let older = dir.path().join("crash-20261201-000000.txt");
+        let newer = dir.path().join("crash-20261201-000001.txt");
+        let foreign = dir.path().join("crash-20261201-000002.txt");
+        let now = SystemTime::now();
+        for (age, path) in [(2, &older), (1, &newer)] {
+            let mut file = fs::File::create(path).unwrap();
+            file.write_all(REPORT_HEADER.as_bytes()).unwrap();
+            file.set_modified(now - Duration::from_secs(age)).unwrap();
+        }
+        fs::write(&foreign, "ordinary notes").unwrap();
+        assert_eq!(newest_unoffered_report(dir.path()).unwrap(), Some(newer.clone()));
+        mark_shown(&newer).unwrap();
+        assert_eq!(newest_unoffered_report(dir.path()).unwrap(), None);
+        assert!(older.is_file() && foreign.is_file());
     }
 
     fn report_data(context: CrashContextSnapshot, recent_logs: Vec<String>) -> CrashReportData {

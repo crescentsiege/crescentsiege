@@ -134,6 +134,11 @@ pub(super) fn character_encoder(gpu: &GpuDevice, label: &'static str) -> wgpu::C
 }
 
 impl IndexBuffer {
+    /// The GPU memory the buffer was allocated with.
+    pub(super) fn bytes(&self) -> u64 {
+        self.buffer.size()
+    }
+
     pub fn for_part(
         gpu: &GpuDevice,
         indices: &Indices,

@@ -974,7 +974,7 @@ mod tests {
 copy=['area_copy']
 copy_counts=['text_count']
 [ixc.seal]
-refused_states=[{state=5,text='test.refusal',colour=0xffcc0000}]
+refused_states=[{state=5,text='sl.refused_state',colour=0xffcc0000}]
 [ixc.seal.info]
 strings=[{control='text_info',text={literal='{name} {level} {stat:example} {page:4}'}},{control='text_page',text={literal='{page:6}'}}]
 page_labels=[{classes=[1],controls=['text_page']}]
@@ -1072,7 +1072,10 @@ page_labels=[{classes=[1],controls=['text_page']}]
 "ixc.seal.text.info_failed"="Inspection failed"
 "#,
         );
-        fixture.strings("sl", "\"sl.class\"='Sample Class'\n\"sl.race\"='Sample Race'");
+        fixture.strings(
+            "sl",
+            "\"sl.class\"='Sample Class'\n\"sl.race\"='Sample Race'\n\"sl.refused_state\"='Not in this state'",
+        );
         for (name, label) in [("classes", "sl.class"), ("races", "sl.race")] {
             use cs_formats::table::{NoResolver, RowInput, Schema, Table, TableBuilder};
             let schema =
@@ -1475,7 +1478,7 @@ page_labels=[{classes=[1],controls=['text_page']}]
     }
 
     #[test]
-    fn ixc_042_placing_qualifies_by_mode_refuses_states_and_replaces() {
+    fn t_ixc_06_ixc_042_placing_qualifies_by_mode_refuses_states_with_their_text_and_replaces() {
         fixture().ui(0.0, |ui| {
             ui.core.copy.money_known = true;
             ui.core.copy.money = 1_234_567;
@@ -1490,6 +1493,7 @@ page_labels=[{classes=[1],controls=['text_page']}]
             seal.place(ui, (1, 1), &item(31, 18, 5));
             assert_eq!(seal.staged.map(|item| item.serial), Some(17));
             assert_eq!(ui.core.notices.len(), 1);
+            assert_eq!(ui.core.notices[0].text, "Not in this state");
             assert_eq!(ui.core.notices[0].colour, 0xffcc0000);
             // A sealed item does not qualify in seal mode and is refused silently.
             ui.core.copy.slots.insert((1, 2), item(32, 19, 0));

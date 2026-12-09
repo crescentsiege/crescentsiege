@@ -430,7 +430,7 @@ impl WindowSpec {
         Self { groups, ..self }
     }
 
-    // HUD helpers and party controls already enforce kinds when they bind.
+    // HUD helpers, the journal (HLP-001, Q-1672) and party controls enforce kinds when they bind.
     // Other descendant lookups are also used for generic visibility and placement.
     fn checks_kind(&self) -> bool {
         matches!(
@@ -443,6 +443,7 @@ impl WindowSpec {
                 | "command_prompt"
                 | "world_map"
                 | "minimap"
+                | "helper"
                 | "party"
                 | "party_board"
                 | "board_party_dialog"
@@ -476,6 +477,22 @@ impl WindowSpec {
     ) -> Option<&'a str> {
         super::id_mapping(binding.and_then(|value| field(value, "ids")), path, nation)
             .or_else(|| self.hud_role()?.control_override(profile, path, nation))
+            .or_else(|| self.screen_mapping(binding, profile, path))
+    }
+
+    /// GST-012 and NQP-001: a role of a window that is also a front-end screen (the journal's `tree_help`,
+    /// `txt_help`, `edit_find` and `txt_back`) takes its `profile/ui/screens.toml` path when the window's `ids` has
+    /// no entry for it. The `ids` entry decides first, so the two maps never combine for one control.
+    fn screen_mapping<'a>(
+        &self,
+        binding: Option<&ProfileValue>,
+        profile: &'a Profile,
+        path: &str,
+    ) -> Option<&'a str> {
+        if super::has_id_entry(binding.and_then(|value| field(value, "ids")), path) {
+            return None;
+        }
+        crate::engine::front::screen_mapping(profile, self.name, path)
     }
 
     fn control<T: Tree>(
@@ -499,6 +516,12 @@ impl WindowSpec {
             let label = mapped(label).unwrap_or(label);
             return (!label.is_empty())
                 .then(|| find_descendant(tree, parent, label))
+                .flatten();
+        }
+        if let Some(path) = self.screen_mapping(binding, profile, canonical) {
+            // GST-012: a path from the window's root, each step a direct child; the empty path is absent.
+            return (!path.is_empty())
+                .then(|| tree.find_from(root, path.split('/')))
                 .flatten();
         }
         let search = binding.and_then(|value| field(value, "search"));
@@ -704,18 +727,23 @@ pub fn expand<T: Tree>(
             .iter()
             .any(|row| field(row, "from").and_then(profile_str).unwrap_or("help") == source)
     };
-    let mut bind = |path: &str, requirement, kind: Kind, candidate: Option<T::Id>| {
-        let node = candidate
-            .filter(|&id| !spec.checks_kind() || tree.node(id).is_some_and(|node| kind.matches(node.kind)));
-        result.push(path, kind, requirement, node);
+    // HUD-007 rule 3: controls a rule uses only under a profile setting, with that setting.
+    let mut gated = Vec::new();
+    // HUD-008 and HLP-001: a control found with another kind is unresolved, and reported as of the wrong kind. A
+    // `strict` lookup checks the kind whatever the window.
+    let matches_kind = |id: T::Id, kind: Kind| tree.node(id).is_some_and(|node| kind.matches(node.kind));
+    let mut bind = |path: &str, requirement, kind: Kind, found: Option<T::Id>, strict: bool| {
+        let node = found.filter(|&id| !(strict || spec.checks_kind()) || matches_kind(id, kind));
+        result.push_found(path, kind, requirement, found.is_some(), node);
     };
     for &path in spec.controls {
-        if name == "helper"
-            && path == "txt_help"
-            && has_page_view("help")
-            && (!matches!(faq_view, Some(ProfileValue::Record(_))) || has_page_view("faq"))
-        {
-            continue;
+        if name == "helper" && path == "txt_help" {
+            if has_page_view("help")
+                && (!matches!(faq_view, Some(ProfileValue::Record(_))) || has_page_view("faq"))
+            {
+                continue;
+            }
+            gated.push((path, HELP_TEXT_SETTING));
         }
         // HLP-001 and HLP-020: the helper menu is used when the subbar is configured.
         let requirement = if name == "story_bottom" && path == "txt_skip" {
@@ -736,9 +764,18 @@ pub fn expand<T: Tree>(
         {
             continue;
         } else {
+            if name.starts_with(STRIP_PREFIX) && matches!(path, "btn_fold" | "btn_unfold") {
+                gated.push((path, STRIP_FOLD_SETTING));
+            }
             Required
         };
-        bind(path, requirement, canonical_kind(name, path), resolve(path));
+        bind(
+            path,
+            requirement,
+            canonical_kind(name, path),
+            resolve(path),
+            false,
+        );
     }
     for &(first, last, patterns) in spec.runs {
         let Some((anchor, others)) = patterns.split_first() else {
@@ -759,21 +796,28 @@ pub fn expand<T: Tree>(
                 continue;
             }
             let kind = canonical_kind(name, &path);
-            let node = resolve(&path).filter(|&id| tree.node(id).is_some_and(|node| kind.matches(node.kind)));
+            let found = resolve(&path);
+            let node = found.filter(|&id| matches_kind(id, kind));
             if node.is_none() && requirement == Run {
                 if index == first || marked == Some(Required) {
-                    bind(&path, Run, kind, None);
+                    bind(&path, Run, kind, found, true);
                 }
                 ended = true;
                 continue;
             }
-            bind(&path, requirement, kind, node);
+            bind(&path, requirement, kind, found, true);
             if node.is_none() {
                 continue;
             }
             for pattern in others {
                 let path = indexed_id(pattern, index);
-                bind(&path, Required, canonical_kind(name, &path), resolve(&path));
+                bind(
+                    &path,
+                    Required,
+                    canonical_kind(name, &path),
+                    resolve(&path),
+                    false,
+                );
             }
         }
     }
@@ -785,11 +829,17 @@ pub fn expand<T: Tree>(
                 break;
             }
             let path = format!("txt_level_{index}");
-            bind(&path, Optional { rule: "NQP-060" }, Kind::Text, resolve(&path));
+            bind(
+                &path,
+                Optional { rule: "NQP-060" },
+                Kind::Text,
+                resolve(&path),
+                false,
+            );
             for layer in profile.list("nqp.party.layers").unwrap_or_default() {
                 if let Some(suffix) = field(layer, "suffix").and_then(profile_str) {
                     let path = format!("progress_hp_{index}_{suffix}");
-                    bind(&path, Required, Kind::Progress, resolve(&path));
+                    bind(&path, Required, Kind::Progress, resolve(&path), false);
                 }
             }
         }
@@ -798,10 +848,10 @@ pub fn expand<T: Tree>(
         // NQP-071: the profile supplies the row count and column offsets.
         for index in 0..row_count(profile) {
             let path = format!("btn_{index:02}");
-            bind(&path, Required, Kind::Button, resolve(&path));
+            bind(&path, Required, Kind::Button, resolve(&path), false);
             for (_, first) in columns(profile) {
                 let path = format!("text_{:02}", first + index);
-                bind(&path, Required, Kind::Text, resolve(&path));
+                bind(&path, Required, Kind::Text, resolve(&path), false);
             }
         }
     }
@@ -821,19 +871,14 @@ pub fn expand<T: Tree>(
             .flatten()
             .collect();
         for path in paths {
-            bind(
-                path,
-                Required,
-                Kind::Image,
-                resolve(path).filter(|&id| tree.node(id).is_some_and(|node| Kind::Image.matches(node.kind))),
-            );
+            bind(path, Required, Kind::Image, resolve(path), true);
         }
     }
     match name {
         "task_bar_sub" => {
             // HLP-021 and HLP-023: the profile supplies button and collapse bindings.
             for row in subbar_buttons(profile) {
-                bind(&row.control, Required, Kind::Button, resolve(&row.control));
+                bind(&row.control, Required, Kind::Button, resolve(&row.control), false);
             }
             if let Some(collapse) = profile.get("hlp.subbar.collapse") {
                 let measure = field(collapse, "measure").and_then(profile_str);
@@ -841,7 +886,13 @@ pub fn expand<T: Tree>(
                     .chain(profile_paths(collapse, "shift"))
                     .chain(measure)
                 {
-                    bind(path, Optional { rule: "HLP-023" }, Kind::Any, resolve(path));
+                    bind(
+                        path,
+                        Optional { rule: "HLP-023" },
+                        Kind::Any,
+                        resolve(path),
+                        false,
+                    );
                 }
             }
         }
@@ -850,29 +901,28 @@ pub fn expand<T: Tree>(
             for row in map_pages.into_iter().flat_map(Table::rows) {
                 for (key, kind) in [("group", Kind::Window), ("area", Kind::Area)] {
                     if let Some(Value::Str(path) | Value::Text(path)) = row.get(key) {
-                        bind(path, Required, kind, resolve(path));
+                        bind(path, Required, kind, resolve(path), false);
                     }
                 }
             }
             for row in profile.list("hlp.world_map.links").unwrap_or_default() {
                 for (key, kind) in [("area", Kind::Area), ("highlight", Kind::Any)] {
                     if let Some(path) = field(row, key).and_then(profile_str) {
-                        bind(path, Required, kind, resolve(path));
+                        bind(path, Required, kind, resolve(path), false);
                     }
                 }
             }
             for row in profile.list("hlp.world_map.note_kinds").unwrap_or_default() {
                 if let Some(path) = field(row, "button").and_then(profile_str) {
                     let path = world_map_note_kind_path(path);
-                    bind(&path, Required, Kind::Button, resolve(&path));
+                    bind(&path, Required, Kind::Button, resolve(&path), false);
                 }
             }
         }
         "helper" => {
             // NQP-048 and HLP-014 to HLP-017: these selectors are paths from the journal root.
             let mut direct = |path: &str, kind| {
-                let node = direct_control(tree, path, kind);
-                bind(path, Required, kind, node);
+                bind(path, Required, kind, tree.find(path.split('/')), true);
             };
             for tab in &profile.front_data().helper.tabs {
                 direct(&tab.button, Kind::Button);
@@ -911,15 +961,24 @@ pub fn expand<T: Tree>(
                 ("confirm_box/btn_ok", Kind::Button),
                 ("confirm_box/btn_cancel", Kind::Button),
             ] {
-                bind(path, Required, kind, direct_control(tree, path, kind));
+                bind(path, Required, kind, tree.find(path.split('/')), true);
             }
         }
         _ => {}
+    }
+    for (path, setting) in gated {
+        result.gate(path, setting);
     }
     result.apply_mappings(remap);
 
     result
 }
+
+/// NQP-048 and HLP-016: the helper's fallback help text is bound only while a help list has no page view.
+const HELP_TEXT_SETTING: &str = "nqp.helper.page_view does not cover the help lists";
+
+/// WKC-052: a strip's fold buttons are bound only for the styles these settings list.
+const STRIP_FOLD_SETTING: &str = "wkc.strip.foldable or wkc.strip.fold_carriers lists the strip's style";
 
 /// HLP-001 and HLP-073: a bare note-kind button ID names a child of the kind popup.
 pub fn world_map_note_kind_path(button: &str) -> Cow<'_, str> {
@@ -940,11 +999,6 @@ fn profile_paths<'a>(row: &'a ProfileValue, key: &str) -> impl Iterator<Item = &
         _ => &[],
     };
     values.iter().filter_map(profile_str)
-}
-
-fn direct_control<T: Tree>(tree: &T, path: &str, kind: Kind) -> Option<T::Id> {
-    tree.find(path.split('/'))
-        .filter(|&id| tree.node(id).is_some_and(|node| kind.matches(node.kind)))
 }
 
 #[cfg(test)]

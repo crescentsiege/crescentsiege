@@ -1,4 +1,5 @@
-//! Socket ownership, transport state and backpressure on the runtime thread (ENG-090, ENG-091, ENG-095).
+//! Socket ownership, transport state, send batches and backpressure on the runtime thread (ENG-090, ENG-091, ENG-094,
+//! ENG-095).
 
 use std::{
     io,
@@ -11,8 +12,8 @@ use std::{
 };
 
 use cs_net::{
-    ClientConnection, ClientTls, ConnectError, ConnectionConfig, ConnectionHandle, Event, Inbound,
-    LimitsPhase, PreDecodeDecision, SendOutcome, TrySendError, connect_with_config,
+    BatchError, BatchFull, BatchSent, ClientConnection, ClientTls, ConnectError, ConnectionConfig,
+    ConnectionHandle, Event, Inbound, LimitsPhase, PreDecodeDecision, SendOutcome, connect_with_config,
 };
 use cs_proto::{
     ClientMessage, DisconnectReason, Ping, Pong, ProtocolVersion, Role, ServerMessage, SessionState,
@@ -32,7 +33,7 @@ use crate::front::{
 
 use super::{
     NetConfig, Shared, mapping,
-    queues::{self, Forward, PING_FRAME_BYTES, PingSchedule, rtt_period},
+    queues::{self, Forward, Handed, PING_FRAME_BYTES, PingSchedule, rtt_period},
 };
 
 /// How long cs-net lets the application leave a decoded message undelivered, or its outbound queue full, before
@@ -170,7 +171,7 @@ async fn connect(request: Connect, tls: ClientTls, wrong_state_requests: Arc<Ato
                 () = session(role, &handle, &mut incoming, &shared, &config, &mut state) => {}
             }
             // Requests queued before the close still go out ahead of it, as far as the transport takes them.
-            shared.send().forward(|request| state.send(&handle, request));
+            shared.send().forward(|batch| state.send_batch(&handle, batch));
             handle.close_after_flush(DisconnectReason::Other);
             // Receiving the terminal event means cs-net finished writing and shut down the stream.
             while let Some(Event::Message(_)) = incoming.recv().await {}
@@ -236,7 +237,7 @@ async fn session(
         let busy = {
             let mut send = shared.send();
             send.written(handle.stats().outbound_queued);
-            send.forward(|request| state.send(handle, request));
+            send.forward(|batch| state.send_batch(handle, batch));
             if !stalled && send.stalled(Instant::now(), config.send_stall) {
                 stalled = true;
                 tracing::warn!(
@@ -298,6 +299,23 @@ async fn session(
     }
 }
 
+/// The transport's counted batch send, apart from the connection so tests can stand in for it (ENG-094).
+trait BatchTransport {
+    /// [`ConnectionHandle::try_send_batch_counted`]: how many of the taken messages were queued, and how many
+    /// unreliable ones this batch dropped.
+    fn take_batch(&self, messages: Vec<ClientMessage>) -> Result<BatchSent, BatchError<ClientMessage>>;
+    /// Whether the transport never drops `message`: the schema marks it reliable, or does not know it (NET-032).
+    fn is_reliable(&self, message: &ClientMessage) -> bool {
+        cs_proto::client_message_info(message.id()).is_none_or(|info| info.reliable)
+    }
+}
+
+impl BatchTransport for ConnectionHandle<ClientMessage> {
+    fn take_batch(&self, messages: Vec<ClientMessage>) -> Result<BatchSent, BatchError<ClientMessage>> {
+        self.try_send_batch_counted(messages)
+    }
+}
+
 struct State<'a> {
     role: Role,
     phase: SessionState,
@@ -315,41 +333,98 @@ impl<'a> State<'a> {
         }
     }
 
-    fn send(
-        &mut self,
-        handle: &ConnectionHandle<ClientMessage>,
-        message: ClientMessage,
-    ) -> Forward<ClientMessage> {
+    /// Whether `message` may go out in the session's state: a request for another state, or a second `Hello` or
+    /// one for another role, is discarded (`hello` says a `Hello` already goes out ahead of it). Counts nothing.
+    fn admits(&self, message: &ClientMessage, hello: bool) -> bool {
         // Both stale in-world inputs and other UI races have the same disposition here.
         if !matches!(
             check_client_state(message.id(), self.phase, false),
             StateCheck::Accept
         ) {
-            self.wrong_state_requests.fetch_add(1, Ordering::Relaxed);
-            return Forward::Discarded;
+            return false;
         }
-        let advertised = if let ClientMessage::Hello(hello) = &message {
-            if hello.role != self.role || self.advertised.is_some() {
-                self.wrong_state_requests.fetch_add(1, Ordering::Relaxed);
-                return Forward::Discarded;
+        match message {
+            ClientMessage::Hello(message) => message.role == self.role && self.advertised.is_none() && !hello,
+            _ => true,
+        }
+    }
+
+    /// Hand a connection's waiting messages to the transport in one call, in order (ENG-094, ENG-095).
+    ///
+    /// A message the session's state refuses is discarded and counted, as are the transport's drops (an
+    /// unreliable message above half its queue, NET-032) and every message once the connection is closing. If the
+    /// transport's queue fills, the first message that did not fit and everything after it, refused ones included,
+    /// are given back in order and judged again next time.
+    fn send_batch(
+        &mut self,
+        transport: &impl BatchTransport,
+        messages: Vec<ClientMessage>,
+    ) -> Handed<ClientMessage> {
+        // `None` for a message handed to the transport, at its place in `batch`; a refused one is kept until it is
+        // known whether the transport reached its place.
+        let mut slots: Vec<Option<ClientMessage>> = Vec::with_capacity(messages.len());
+        let mut batch = Vec::with_capacity(messages.len());
+        let mut reliable = Vec::with_capacity(messages.len());
+        let mut hello = None;
+        for message in messages {
+            if !self.admits(&message, hello.is_some()) {
+                slots.push(Some(message));
+                continue;
             }
-            Some(hello.protocol)
-        } else {
-            None
+            if let ClientMessage::Hello(message) = &message {
+                hello = Some((batch.len(), message.protocol));
+            }
+            reliable.push(transport.is_reliable(&message));
+            batch.push(message);
+            slots.push(None);
+        }
+        // Every message the transport took is queued or dropped; once the connection is closing, all are discarded.
+        let (outcome, taken, dropped, rest) = match transport.take_batch(batch) {
+            Ok(BatchSent { queued, dropped }) => (Forward::Queued, queued + dropped, dropped, Vec::new()),
+            Err(BatchError::Full(BatchFull {
+                rest,
+                queued,
+                dropped,
+            })) => (Forward::Queued, queued + dropped, dropped, rest),
+            Err(BatchError::Closed(all)) => (Forward::Discarded, all.len(), 0, Vec::new()),
         };
-        match handle.try_send(message) {
-            Ok(outcome) => {
-                if advertised.is_some() {
-                    self.advertised = advertised;
-                }
-                match outcome {
-                    SendOutcome::Queued => Forward::Queued,
-                    SendOutcome::Dropped => Forward::Discarded,
-                }
-            }
-            Err(TrySendError::Full(message)) => Forward::Full(*message),
-            Err(TrySendError::Closed(_)) => Forward::Discarded,
+        if let Some((index, protocol)) = hello
+            && index < taken
+            && outcome == Forward::Queued
+        {
+            self.advertised = Some(protocol);
         }
+        // The transport's queue only grows while it takes a batch, so once it drops an unreliable message it drops
+        // every later one: this batch's drops are the last unreliable messages it took.
+        let mut outcomes = vec![outcome; taken];
+        outcomes
+            .iter_mut()
+            .zip(&reliable)
+            .rev()
+            .filter(|(_, reliable)| !**reliable)
+            .take(dropped)
+            .for_each(|(outcome, _)| *outcome = Forward::Discarded);
+        let mut outcomes = outcomes.into_iter();
+        let mut rest = rest.into_iter();
+        let mut handed = Handed {
+            taken: Vec::with_capacity(slots.len()),
+            rest: Vec::new(),
+        };
+        for slot in slots {
+            let reached = handed.rest.is_empty();
+            match slot {
+                Some(_) if reached => {
+                    self.wrong_state_requests.fetch_add(1, Ordering::Relaxed);
+                    handed.taken.push(Forward::Discarded);
+                }
+                Some(refused) => handed.rest.push(refused),
+                None => match outcomes.next() {
+                    Some(outcome) if reached => handed.taken.push(outcome),
+                    _ => handed.rest.extend(rest.next()),
+                },
+            }
+        }
+        handed
     }
 
     fn receive(
@@ -404,3 +479,6 @@ impl<'a> State<'a> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

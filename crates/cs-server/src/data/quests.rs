@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use cs_formats::table::{ColumnType, KeyRef, KeyType, RowRef, ScalarType, Schema, SchemaError, Table, Value};
 use cs_profile::{Profile, ProfileValue};
 use cs_proto::QuestRewardKind;
-use cs_storage::QuestStatus;
+use cs_storage::{QuestRecord, QuestStatus};
 
 use super::events::{uint, unsigned_list};
 
@@ -39,6 +39,80 @@ pub(crate) struct Quests {
     pub givers: BTreeMap<u32, Vec<u32>>,
     pub automatic: Vec<u32>,
     pub config: Config,
+    pub state_bits: QuestStateBits,
+}
+
+/// NQS-070 (Q-1667, Q-1669): the entity state bits a player holds while a quest record has a status
+/// (`entities.quest_state_bits`). Only these bits are ever set or cleared from quest records.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct QuestStateBits {
+    rows: Vec<QuestStateBit>,
+    mask: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct QuestStateBit {
+    bit: u32,
+    quest: u32,
+    status: QuestStatus,
+}
+
+impl QuestStateBits {
+    /// Reads the profile rows. A row whose quest is not in the content can never match, so it is left out
+    /// and its bit is never touched.
+    pub(crate) fn load(profile: &Profile, known: impl Fn(u32) -> bool) -> Self {
+        let rows: Vec<_> = profile
+            .list(cs_profile::engine::server::QUEST_STATE_BITS)
+            .into_iter()
+            .flatten()
+            .filter_map(|row| {
+                let ProfileValue::Record(fields) = row else {
+                    return None;
+                };
+                let int = |name| match fields.get(name) {
+                    Some(ProfileValue::Int(value)) => Some(*value),
+                    _ => None,
+                };
+                // Q-1669: a status name, read as `quests.offer_requires.status` is.
+                let status = match fields.get("status") {
+                    Some(ProfileValue::Str(name)) => QuestStatus::parse(name),
+                    _ => None,
+                };
+                let bit = int("bit")
+                    .filter(|bit| cs_profile::engine::server::PROFILE_STATE_BITS.contains(bit))
+                    .and_then(|bit| u32::try_from(bit).ok())?;
+                Some(QuestStateBit {
+                    bit: 1 << bit,
+                    quest: int("quest").and_then(|quest| u32::try_from(quest).ok())?,
+                    status: status?,
+                })
+            })
+            .filter(|row| known(row.quest))
+            .collect();
+        let mask = rows.iter().fold(0, |mask, row| mask | row.bit);
+        Self { rows, mask }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// The quest bits `records` hold. Each row decides its own bit.
+    pub(crate) fn bits(&self, records: &BTreeMap<u32, QuestRecord>) -> u32 {
+        self.rows
+            .iter()
+            .filter(|row| {
+                records
+                    .get(&row.quest)
+                    .is_some_and(|record| record.status == row.status)
+            })
+            .fold(0, |bits, row| bits | row.bit)
+    }
+
+    /// `state` with its quest bits replaced by the ones `records` hold; every other bit is kept.
+    pub(crate) fn apply(&self, state: u32, records: &BTreeMap<u32, QuestRecord>) -> u32 {
+        (state & !self.mask) | self.bits(records)
+    }
 }
 
 #[derive(Debug)]
@@ -292,6 +366,7 @@ impl Quests {
                     .insert(variant, Step::load(&row));
             }
         }
+        result.state_bits = QuestStateBits::load(profile, |quest| result.entries.contains_key(&quest));
         result.automatic.sort_unstable_by_key(|id| {
             result.entries.get(id).map(|quest| {
                 use std::cmp::Reverse;
@@ -493,5 +568,72 @@ fn enum_name(value: Option<Value<'_>>) -> Option<&str> {
     match value? {
         Value::Enum { name, .. } => Some(name),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cs_profile::{MANIFEST_ID, MemorySource, PROFILE_API};
+
+    use super::*;
+
+    fn record(status: QuestStatus) -> QuestRecord {
+        QuestRecord {
+            status,
+            step: 1,
+            variant: 0,
+            counters: [0; 4],
+            completions: 0,
+            started_at: None,
+            completed_at: None,
+        }
+    }
+
+    // NQS-070 (Q-1667, Q-1669): each row holds its own bit while its quest's record has its status name; a quest
+    // not in the content never matches; bits outside the rows are kept.
+    #[test]
+    fn nqs_070_rows_set_only_their_own_bits() {
+        let source = MemorySource::new()
+            .with(
+                MANIFEST_ID,
+                format!("name = 'x'\nversion = '0.0.0'\nprofile_api = '{PROFILE_API}'\n[parts]\nvalues = ['entities']"),
+            )
+            .with(
+                "profile/entities/entities.toml",
+                "quest_state_bits = [{ bit = 16, quest = 5, status = 'active' }, \
+                 { bit = 17, quest = 5, status = 'done' }, { bit = 18, quest = 6, status = 'ready' }, \
+                 { bit = 19, quest = 6, status = 'available' }, { bit = 31, quest = 9, status = 'active' }]",
+            );
+        let profile = Profile::load(
+            &source,
+            &cs_profile::engine::profile_schema().unwrap(),
+            &cs_profile::engine::engine_tables().unwrap(),
+        )
+        .unwrap();
+        let bits = QuestStateBits::load(&profile, |quest| quest != 9);
+        assert!(!bits.is_empty());
+        assert!(QuestStateBits::default().is_empty());
+        let other = 1 << 31 | 1 << 20 | 1 << 1;
+        for (records, expected) in [
+            (vec![], 0),
+            (vec![(5, QuestStatus::Active)], 1 << 16),
+            (vec![(5, QuestStatus::Done)], 1 << 17),
+            (vec![(5, QuestStatus::Ready), (6, QuestStatus::Ready)], 1 << 18),
+            (
+                vec![(5, QuestStatus::Active), (6, QuestStatus::Available)],
+                1 << 16 | 1 << 19,
+            ),
+            // Quest 9 is not in the content: its row never matches and bit 31 is not a quest bit.
+            (vec![(9, QuestStatus::Active)], 0),
+        ] {
+            let records: BTreeMap<_, _> = records
+                .into_iter()
+                .map(|(id, status)| (id, record(status)))
+                .collect();
+            assert_eq!(bits.bits(&records), expected, "{records:?}");
+            let all = (1 << 16) | (1 << 17) | (1 << 18) | (1 << 19);
+            assert_eq!(bits.apply(other | all, &records), other | expected, "{records:?}");
+            assert_eq!(bits.apply(other, &records), other | expected, "{records:?}");
+        }
     }
 }

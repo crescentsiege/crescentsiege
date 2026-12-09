@@ -200,11 +200,48 @@ controls, including hidden controls. Use `--highlight-ids='pattern'` to
 match whole IDs case-insensitively. `*` matches any sequence and `?` matches
 one character.
 
-Each `missing control ID` line names the registry window, layout asset and
-unresolved control path. The check uses the front-end role mappings,
-including `profile/ui/screens.toml` overrides and the default paths used by
-the client. It covers all declared nation and width variants. Missing IDs
-are diagnostics and the PNGs still render.
+Each `missing control ID` line has the form
+`missing control ID: <window> / <asset> / <path> (<mark>)`: the registry
+window, the layout asset (`(no layout)` when the window has none, and then
+every control it expects is listed) and the unresolved control path,
+followed by the control's mark (HUD-007):
+
+- `required`: the window cannot work without it. A numbered series' missing
+  first element is listed as `required`.
+- `run`: an element after the first of a numbered series, such as the world
+  list's group names. The client tries the elements in order and stops at the
+  first one the layout lacks without a report, so only a missing first
+  element is an error.
+- `optional`: the client leaves it out without a report.
+- `required when <condition>`: required only while the condition holds.
+  Front-end screens name a realm condition, such as `required when the realm
+  has a website` or `required when registration is open` (otherwise
+  optional). Other windows name the profile setting under which their rules
+  use the control, such as `required when nqp.helper.page_view does not cover
+  the help lists`.
+
+A control the layout has, but with another kind than its binding needs
+(HUD-008, HLP-001), is unresolved too. It is listed in the same way with
+`wrong kind` in place of `missing`:
+`wrong kind control ID: <window> / <asset> / <path> (<mark>)`, for example
+`wrong kind control ID: helper / ui/helper / txt_back (required)` for a
+journal `txt_back` authored as a button. A path that is missing for one
+nation and of the wrong kind for another is listed in both forms. HUD
+windows whose lookup passes over a control of another kind and keeps
+searching list such a control as missing.
+
+Every window the client binds controls in is checked: the front-end screens,
+the HUD, and the skill, item, social, companion, world and helper windows.
+The viewer uses the same binding tables, marks and `ids` mappings that the
+client resolves, so both list the same controls. Front-end screens that no
+binding table covers use their control roles, including
+`profile/ui/screens.toml` overrides and the default paths used by the
+client. Within each layout, `required` lines come first, then `required
+when` lines, then `optional` ones. Controls the window only hides, bindings
+mapped to an empty ID, and controls whose setting is off are not listed. The
+check covers all declared nation and width variants, with each variant
+checked for the nations that show it. Missing IDs are diagnostics and the
+PNGs still render.
 
 ### Zone fly-through (M2 and REN-061)
 
@@ -275,7 +312,7 @@ are in milliseconds and timing columns per step or pass are window means.
 | Group | Columns |
 | --- | --- |
 | Frame | `second`, `frame_fps`, `frame_last_ms`, `frame_mean_ms`, `frame_p99_ms`, `frame_max_ms`. Timed benchmarks also report `frame_cpu_ms` and `frame_cpu_<step_or_pass>_ms` |
-| Render | `render_draw_calls`, `render_triangles`, `render_characters_lod0` through `render_characters_lod3`, `render_sorted_primitives_dropped`, `render_texture_upload_pending_bytes`. Timestamp-enabled timed benchmarks also report `render_gpu_ms` and supported `render_gpu_<pass>_ms` |
+| Render | `render_draw_calls`, `render_triangles`, `render_characters_lod0` through `render_characters_lod3`, `render_sorted_primitives_dropped`, `render_upload_pending_bytes` (texture and mesh bytes waiting to upload). Timestamp-enabled timed benchmarks also report `render_gpu_ms` and supported `render_gpu_<pass>_ms` |
 | Memory | `memory_process_resident_bytes` on Linux, `memory_gpu_allocated_bytes` on backends that report GPU allocations |
 | Assets | `assets_mesh_loading`, `assets_mesh_ready`, `assets_mesh_failed`, `assets_texture_loading`, `assets_texture_ready`, `assets_texture_failed` |
 | Entities | `entities_store_size` (characters in the formation or preview), `entities_drawn` |

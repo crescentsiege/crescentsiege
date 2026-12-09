@@ -17,6 +17,11 @@
 //! on Windows ([`ShutdownSignal::TerminateNow`]) acts as the second signal at once: no countdown,
 //! straight to the saves, and the next signal is the third (Q-1651).
 //!
+//! A GM's `/shutdown <seconds>` and the operator's `cs-server shutdown [--countdown]` (through
+//! the status socket, SRV-002) start the same shutdown with their own countdown. A second
+//! `cs-server shutdown` skips the rest of the countdown as a second signal does; it never
+//! forces an exit.
+//!
 //! Exit status of `cs-server run` ([`ServerError::exit_code`]): SRV-003's "exit 0" means a
 //! clean shutdown, with every save confirmed and storage drained. A save phase that hits
 //! `shutdown_save_timeout` still drains storage but exits 2 and logs the characters not
@@ -111,6 +116,14 @@ pub enum ServerError {
     SavesTimedOut { timeout: Duration, unsaved: Vec<CharId> },
     #[error("a third shutdown signal stopped the server at once; saves in progress may be lost")]
     Forced,
+}
+
+/// Resolves when an operator asks to skip the countdown; never without a network.
+async fn skip_requested(operator_skip: Option<&tokio::sync::Notify>) {
+    match operator_skip {
+        Some(notify) => notify.notified().await,
+        None => std::future::pending().await,
+    }
 }
 
 fn format_ids(ids: &[CharId]) -> String {
@@ -274,13 +287,8 @@ impl Server {
         let bound = ops::bind(&server.config)?;
         let login = LoginService::new(server.config.login.clone(), server.storage.clone())
             .map_err(NetworkError::HashPool)?;
-        let hooks = LoginHooks {
-            sessions: login.sessions.clone(),
-            bans: login.bans.clone(),
-            simulation: world_data.simulation.clone(),
-            maps: world_data.maps.clone(),
-            reload,
-        };
+        let (sessions, bans, lockouts) = (login.sessions.clone(), login.bans.clone(), login.lockouts());
+        let (simulation, maps) = (world_data.simulation.clone(), world_data.maps.clone());
         let connections = Arc::new(Connections::default());
         let network = Network::start(
             &server.config,
@@ -292,6 +300,15 @@ impl Server {
             connections.clone(),
         )
         .await?;
+        let hooks = LoginHooks {
+            sessions,
+            bans,
+            lockouts,
+            simulation,
+            maps,
+            reload,
+            shutdown: network.shutdown_control(),
+        };
         server.ops = Some(Ops::start(
             bound,
             &server.config,
@@ -465,6 +482,27 @@ impl Server {
         simulation.update_gm_level(world, &session, level).await
     }
 
+    /// Simulates a full (`full`) or drained outbound queue for the world session of `character`:
+    /// while full, its unreliable messages (NET-032: far `EntityMove`, `PartyVitals`,
+    /// `PartyPositions`) are dropped and its reliable ones are sent as before. False when the
+    /// character has no world session.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn set_outbound_full_for_test(&self, world: WorldId, character: CharId, full: bool) -> bool {
+        let Some(simulation) = &self.simulation else {
+            return false;
+        };
+        let Some(session) = simulation
+            .world_sessions(world)
+            .into_iter()
+            .find(|entry| entry.char_id == character)
+        else {
+            return false;
+        };
+        session.set_outbound_full_for_test(full);
+        true
+    }
+
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn zone_identity_for_test(
@@ -602,6 +640,26 @@ impl Server {
         }
     }
 
+    /// Runs one status-socket request line (SRV-031) as the socket does once it has read it:
+    /// every live admin command (`account`, `character`, `clan`, `mail`, `mall`, `notice`,
+    /// `war`, `reload`) and `status`, without the socket. The output, or the error.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub async fn admin_for_test(&self, line: &str) -> Result<String, String> {
+        match &self.ops {
+            Some(ops) => ops.admin_lines().run(line).await,
+            None => Err("the server is not serving".into()),
+        }
+    }
+
+    /// [`Self::admin_for_test`] as a handle that outlives the borrow, for request lines sent
+    /// while the server runs until a signal (`shutdown` among them). None when not serving.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn admin_lines_for_test(&self) -> Option<crate::ops::AdminLines> {
+        self.ops.as_ref().map(crate::ops::Ops::admin_lines)
+    }
+
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub async fn test_combat(
@@ -728,6 +786,51 @@ impl Server {
             .zone(world, zone)?
             .test_item_transfers(character, hold_replies)
             .await
+    }
+
+    /// WAR-042 (Q-1671) race gates: closes or opens (`Some`) the gate that holds war kill
+    /// awards' offline writes and the gate that holds character selections, then gives the
+    /// offline writes waiting, the offline writes finished and the selections waiting.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn test_award_race(
+        &self,
+        offline: Option<bool>,
+        selection: Option<bool>,
+    ) -> Option<(usize, usize, usize)> {
+        let gates = &self.simulation.as_ref()?.award_race;
+        let offline = gates.offline.set(offline);
+        let selection = gates.selection.set(selection);
+        Some((offline.waiting, offline.finished, selection.waiting))
+    }
+
+    /// WAR-042 (Q-1671) offline write rounds: closes or opens (`Some`) the gate that holds an
+    /// offline write which found its character selected or present before it hands the awards
+    /// back, then gives the offline writes waiting there and the character selections that
+    /// ended without registering a session.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn test_award_hand_back(&self, held: Option<bool>) -> Option<(usize, usize)> {
+        let gates = &self.simulation.as_ref()?.award_race;
+        let hand_back = gates.hand_back.set(held);
+        Some((hand_back.waiting, gates.selection.set(None).finished))
+    }
+
+    /// WAR-042 (Q-1671): makes the next selection of `character` fail once it is listed as
+    /// selecting and its stored character is loaded (the connection is closed with
+    /// `Disconnect { other }`), so that it ends without registering a session. False without a
+    /// simulation.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn test_fail_next_selection(&self, character: CharId) -> bool {
+        self.simulation.as_ref().is_some_and(|simulation| {
+            *simulation
+                .award_race
+                .failing_selection
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(character);
+            true
+        })
     }
 
     #[cfg(feature = "test-hooks")]
@@ -960,6 +1063,8 @@ impl Server {
             }
         };
         let (skip, skipped) = oneshot::channel::<()>();
+        // An operator's second `cs-server shutdown` skips the countdown too, but never forces.
+        let operator_skip = self.operator_skip();
         // A console close or system shutdown is the second signal too (Q-1651): it skips any
         // countdown (even a GM's that `total` gives way to) and leaves the third.
         let mut skip = Some(skip);
@@ -973,6 +1078,11 @@ impl Server {
         loop {
             tokio::select! {
                 result = &mut shutdown => return result,
+                () = skip_requested(operator_skip.as_deref()) => {
+                    if let Some(skip) = skip.take() {
+                        let _ = skip.send(());
+                    }
+                }
                 _ = signals.next() => {
                     if let Some(skip) = skip.take() {
                         let _ = skip.send(());
@@ -1003,9 +1113,19 @@ impl Server {
             total = self.gm_shutdown() => total,
         };
         info!(?total, "shutdown requested");
-        self.graceful_shutdown_for(total, std::future::pending()).await
+        let operator_skip = self.operator_skip();
+        self.graceful_shutdown_for(total, async move {
+            skip_requested(operator_skip.as_deref()).await;
+        })
+        .await
     }
 
+    /// The operator's request to skip a running countdown (`cs-server shutdown` again).
+    fn operator_skip(&self) -> Option<Arc<tokio::sync::Notify>> {
+        self.network.as_ref().map(Network::operator_skip)
+    }
+
+    /// Waits for a GM's `/shutdown` or an operator's `cs-server shutdown`.
     async fn gm_shutdown(&self) -> Duration {
         match &self.network {
             Some(network) => network.gm_shutdown().await,

@@ -1,4 +1,4 @@
-//! ENG-094 send batching: `try_send_batch` and the writer's coalesced writes.
+//! ENG-094 send batching: `try_send_batch_counted` and the writer's coalesced writes.
 
 use std::io;
 use std::pin::Pin;
@@ -111,7 +111,10 @@ async fn eng_094_a_batch_reaches_the_socket_in_one_write_in_order() {
     let (handle, _inbound, mut peer, log) = counting_transport(ConnectionConfig::default());
     let messages: Vec<_> = (0..20).map(scene).collect();
     let total: usize = messages.iter().map(frame_len).sum();
-    assert_eq!(handle.try_send_batch(messages.clone()).unwrap(), 20);
+    assert_eq!(
+        handle.try_send_batch_counted(messages.clone()).unwrap().queued,
+        20
+    );
 
     for expected in &messages {
         assert_eq!(&read_server(&mut peer).await, expected);
@@ -153,7 +156,7 @@ async fn eng_094_a_disconnect_inside_a_batch_ends_the_coalesced_write() {
         scene(4),
     ];
     let written: usize = batch.iter().take(3).map(frame_len).sum();
-    assert_eq!(handle.try_send_batch(batch.clone()).unwrap(), 5);
+    assert_eq!(handle.try_send_batch_counted(batch.clone()).unwrap().queued, 5);
 
     for expected in batch.iter().take(3) {
         assert_eq!(&read_server(&mut peer).await, expected);
@@ -181,7 +184,13 @@ async fn eng_094_net_030_a_pong_goes_first_and_shares_the_write_with_the_queue()
     peer.write_all(&encode_client(&ClientMessage::Ping(Ping { value: 77 })).unwrap())
         .await
         .unwrap();
-    assert_eq!(handle.try_send_batch([scene(1), scene(2)]).unwrap(), 2);
+    assert_eq!(
+        handle
+            .try_send_batch_counted([scene(1), scene(2)])
+            .unwrap()
+            .queued,
+        2
+    );
 
     assert_eq!(
         read_server(&mut peer).await,
@@ -244,23 +253,77 @@ async fn eng_094_try_send_batch_keeps_the_drop_rules_and_returns_the_rest_when_f
         vitals(),
         scene(5),
     ];
-    let Err(TrySendError::Full(rest)) = handle.try_send_batch(batch) else {
+    let Err(BatchError::Full(full)) = handle.try_send_batch_counted(batch) else {
         panic!("expected Full");
     };
-    assert_eq!(*rest, [scene(4), vitals(), scene(5)]);
+    assert_eq!(full.rest, [scene(4), vitals(), scene(5)]);
     let stats = handle.stats();
     assert_eq!(stats.outbound_queued, 4);
     assert_eq!(stats.outbound_dropped, 1);
     assert!(handle.outbox.status.borrow().full_since.is_some());
 
     // An empty batch queues nothing.
-    assert_eq!(handle.try_send_batch(Vec::new()).unwrap(), 0);
+    assert_eq!(handle.try_send_batch_counted(Vec::new()).unwrap().queued, 0);
 
     assert!(handle.close(DisconnectReason::Other));
-    let Err(TrySendError::Closed(all)) = handle.try_send_batch([scene(6), scene(7)]) else {
+    let Err(BatchError::Closed(all)) = handle.try_send_batch_counted([scene(6), scene(7)]) else {
         panic!("expected Closed");
     };
-    assert_eq!(*all, [scene(6), scene(7)]);
+    assert_eq!(all, [scene(6), scene(7)]);
+}
+
+/// ENG-094, NET-032: the counted batch says how many of its own messages were queued and how many
+/// unreliable ones were dropped, both when every message was taken and when the queue filled.
+#[tokio::test]
+async fn eng_094_net_032_a_counted_batch_reports_its_queued_and_dropped_messages() {
+    let config = ConnectionConfig {
+        outbound_capacity: 4,
+        ..ConnectionConfig::default()
+    };
+    let (handle, _inbound, _peer, _log) = counting_transport(config.clone());
+    // Three reliable messages pass half the capacity, so both unreliable ones are dropped.
+    let sent = handle
+        .try_send_batch_counted([scene(1), scene(2), scene(3), vitals(), vitals()])
+        .unwrap();
+    assert_eq!(
+        sent,
+        BatchSent {
+            queued: 3,
+            dropped: 2
+        }
+    );
+    assert_eq!(handle.stats().outbound_dropped, 2);
+
+    let (handle, _inbound, _peer, _log) = counting_transport(config);
+    let batch = vec![
+        scene(1),
+        scene(2),
+        vitals(),
+        scene(3),
+        vitals(),
+        scene(4),
+        vitals(),
+        scene(5),
+    ];
+    let Err(BatchError::Full(full)) = handle.try_send_batch_counted(batch) else {
+        panic!("expected Full");
+    };
+    assert_eq!(full.rest, [scene(4), vitals(), scene(5)]);
+    assert_eq!((full.queued, full.dropped), (4, 1));
+    assert_eq!(handle.stats().outbound_dropped, 1);
+
+    assert_eq!(
+        handle.try_send_batch_counted(Vec::new()).unwrap(),
+        BatchSent {
+            queued: 0,
+            dropped: 0
+        }
+    );
+    assert!(handle.close(DisconnectReason::Other));
+    let Err(BatchError::Closed(all)) = handle.try_send_batch_counted([scene(6)]) else {
+        panic!("expected Closed");
+    };
+    assert_eq!(all, [scene(6)]);
 }
 
 /// NET-032: frames the writer has coalesced behind the one in flight still count toward the

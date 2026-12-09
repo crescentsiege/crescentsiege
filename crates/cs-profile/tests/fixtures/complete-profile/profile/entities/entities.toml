@@ -49,6 +49,7 @@ placeholder = "none"
 placeholder_character = ""
 plug_looks_opacity = false
 protected_flicker = 0.75
+quest_state_bits = [{ bit = 16, quest = 3, status = "active" }, { bit = 21, quest = 7, status = "done" }]
 respawn_clears_corpses = true
 run_threshold = 3.0
 shadow.alpha = 0.8

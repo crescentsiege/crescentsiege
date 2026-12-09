@@ -125,6 +125,7 @@ mod tests {
             release_hash: vec![7; 32],
             motd: None,
             extensions: Vec::new(),
+            registration: false,
         });
         let body = ok.encode(0).unwrap();
         assert_eq!(body.get(..4), Some(&[1_u8, 0, 0, 0][..]));

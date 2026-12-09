@@ -43,7 +43,7 @@ use cs_world::{
 };
 
 use crate::{
-    assets::{Assets, ReleaseProfile, Result, audio_config, read_kind},
+    assets::{Assets, ReleaseProfile, Result, audio_config, manager::AssetManager, read_kind},
     scene::draw::{Object, Preview},
     sounds::{PooledSounds, ReadSound},
     tasks::TaskSender,
@@ -165,6 +165,8 @@ pub(super) struct WorldAudio {
     read: ReadSound,
     /// The host's worker pool, which a hosted world's short sounds load on (ENG-042, ENG-068).
     tasks: Option<TaskSender>,
+    /// The host's asset manager, which a hosted world's short sounds load through (ENG-050).
+    manager: Option<AssetManager>,
     sound_ids: BTreeMap<String, u32>,
     zone: ZoneAudio,
     /// `None` where the zone plays no music: the character-selection scene.
@@ -254,6 +256,7 @@ impl WorldAudio {
         });
         let mut audio = Self::new(&AudioProfile::read(profile)?, sounds, sound_ids, read, seed)?;
         audio.tasks.clone_from(&assets.tasks);
+        audio.manager.clone_from(&assets.manager);
         Ok(audio)
     }
 
@@ -275,6 +278,7 @@ impl WorldAudio {
             assets: decoded(&read),
             read,
             tasks: None,
+            manager: None,
             sound_ids,
             zone: ZoneAudio::new(profile.music.clone(), WORLD_STREAMS),
             zone_music: None,
@@ -300,12 +304,21 @@ impl WorldAudio {
     /// the private mixer and its null output (AUD-001). Call it before the first update.
     ///
     /// With the host's worker pool, short sounds then load as its tasks and play late or are dropped by the host
-    /// mixer's `engine.sound_late_max` (ENG-068). A world on its private mixer (the viewer, sound logs and
-    /// captures) keeps decoding when asked, so its sound starts never depend on load times.
+    /// mixer's `engine.sound_late_max` (ENG-068); with the host's asset manager too, they load through it as `high`
+    /// entries of kind `sound`, charged to the `sound` budget and held by the voices that play them (ENG-050,
+    /// ENG-060, ENG-067), so that a finished sound's entry keeps for its keep time and can be evicted (ENG-062,
+    /// ENG-064); its streams (music, ambience and weather loops) load through it as `high` streamed entries, charged
+    /// to the `stream` budget and held by their voices until they end or their fade-outs do, and open and refill on
+    /// the pool. A world on its private mixer (the viewer, sound logs and captures) keeps decoding when asked, so its
+    /// sound starts never depend on load times.
     pub(super) fn host(&mut self) {
         self.own = None;
         if let Some(tasks) = self.tasks.take() {
-            self.assets = Box::new(PooledSounds::new(tasks, Arc::clone(&self.read)));
+            let sounds = PooledSounds::new(tasks, Arc::clone(&self.read));
+            self.assets = Box::new(match self.manager.take() {
+                Some(manager) => sounds.managed(manager),
+                None => sounds,
+            });
         }
     }
 
@@ -1114,6 +1127,101 @@ mod tests {
         assert!(audio.zone.player().is_playing(&mixer, TOWN), "town music plays");
         assert!(mixer.voice_counts().0 >= 1);
         while pool.try_next().is_some() {}
+    }
+
+    /// ENG-050, ENG-060, ENG-067: a world hosted with the host's asset manager requests its sounds there. An effect
+    /// sound asked to play is a `high` load of a `sound` entry, and the town music a `high` load of a streamed entry,
+    /// both read from the manager's release and not by the world's own reader, which reads nothing. The effect's
+    /// play waits for the F3 that readies its entry, which is charged to the `sound` budget; the music's open runs
+    /// from that F3, and its entry is charged to the `stream` budget. Both are held by their plays.
+    #[test]
+    fn eng_050_a_hosted_worlds_effect_sound_is_a_high_sound_entry_of_the_asset_manager() {
+        use crate::{
+            assets::manager::{AssetManager, AssetSource, AssetState, Budget, tests::Synthetic},
+            tasks::{CompletionSource, TaskClass, TaskPool},
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const TONE: &[u8] = include_bytes!("../../../../cs-audio/fuzz/corpus/decode/sine.flac");
+        let pool = TaskPool::stepped(2);
+        let assets = AssetManager::new(pool.sender());
+        let source = Arc::new(Synthetic::default().with("sound/tone.flac", AssetKind::Sound, TONE));
+        assets.set_source(Arc::clone(&source) as Arc<dyn AssetSource>);
+        let own_reads = Arc::new(AtomicUsize::new(0));
+        let mut audio = hosted_world(BTreeMap::new());
+        let counted = Arc::clone(&own_reads);
+        audio.read = Arc::new(move |_: &str| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Ok(Arc::from(TONE))
+        });
+        audio.tasks = Some(pool.sender());
+        audio.manager = Some(assets.clone());
+        audio.host();
+        let mut mixer = client_mixer();
+        let effects = [EffectSound {
+            sound_id: 20,
+            position: glam::Vec3::new(1.0, 0.0, 1.0),
+        }];
+        update(&mut audio, &mut mixer, ZoneMusicInput::default(), &effects);
+        assert_eq!(mixer.waiting(), 1, "the effect sound waits for its entry");
+        assert_eq!(
+            assets.stats().entries(AssetKind::Sound, AssetState::Queued),
+            2,
+            "the effect's clip entry and the town music's streamed entry"
+        );
+
+        while pool.step() {}
+        let mut loads = Vec::new();
+        while let Some(completion) = pool.try_next() {
+            let load = (completion.class(), completion.description().to_owned());
+            assert!(
+                assets.accept(completion).is_none(),
+                "only the manager's loads: {load:?}"
+            );
+            loads.push(load);
+        }
+        loads.sort();
+        assert_eq!(
+            loads,
+            [
+                (TaskClass::High, "sound sound/tone.flac".to_owned()),
+                (TaskClass::High, "sound stream sound/tone.flac".to_owned())
+            ],
+            "a `high` load of a `sound` entry and one of a streamed entry (ENG-067)"
+        );
+        assets.apply(Duration::ZERO, Duration::from_secs(60));
+        let stats = assets.stats();
+        assert_eq!(stats.entries(AssetKind::Sound, AssetState::Ready), 2);
+        let charge = stats.charge(Budget::Sound);
+        assert!(charge.charge > 0, "charged to the sound budget");
+        assert_eq!(charge.referenced, charge.charge, "held by its play");
+        let stream = stats.charge(Budget::Stream);
+        assert_eq!(
+            stream.charge,
+            TONE.len() as u64,
+            "its encoded bytes, charged to the stream budget"
+        );
+        assert_eq!(stream.referenced, stream.charge, "held by the music's play");
+        assert_eq!(
+            source.reads(),
+            2,
+            "the clip and the stream are read through the manager"
+        );
+        assert_eq!(
+            own_reads.load(Ordering::SeqCst),
+            0,
+            "the world's own reader reads nothing"
+        );
+        // The music's open, queued by the F3 that readied its entry.
+        while pool.step() {}
+        let opens: Vec<_> = std::iter::from_fn(|| pool.try_next())
+            .map(|completion| (completion.class(), completion.description().to_owned()))
+            .collect();
+        assert_eq!(opens, [(TaskClass::High, "stream sound/tone.flac".to_owned())]);
+        let mut heard = [[0.0_f32; 2]; 64];
+        mixer.render(&mut heard);
+        assert_eq!((mixer.waiting(), mixer.late_dropped()), (0, 0));
+        assert!(mixer.voice_counts().0 >= 1, "the effect sound plays");
     }
 
     #[test]

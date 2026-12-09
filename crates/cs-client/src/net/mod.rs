@@ -31,7 +31,7 @@ pub use queues::{MIB, NetConfig, NetStats};
 use crate::{
     front::{
         messages::{ClientMessage, SessionRole},
-        session::{SessionError, SessionEvent, SessionPort},
+        session::{Destination, OutboxMessage, SessionError, SessionEvent, SessionPort},
     },
     session::messages::ClientMessage as WorldRequest,
 };
@@ -251,6 +251,73 @@ impl NetSessionPort {
         Ok(())
     }
 
+    /// The wire request of an outbox message; `None` for one the network session does not support.
+    fn wire_request(&mut self, message: OutboxMessage) -> Option<WireRequest> {
+        match message {
+            OutboxMessage::Front(_, message) => mapping::front_request(message, &mut self.dropped),
+            OutboxMessage::World(message) => mapping::world_request(message, &mut self.dropped),
+            OutboxMessage::M10(message) => Some(mapping::m10_request(message)),
+            OutboxMessage::M11(message) => Some(mapping::m11_request(message)),
+            OutboxMessage::M12(message) => Some(mapping::war_request(message)),
+            OutboxMessage::M13(message) => mapping::m13_request(message, &mut self.dropped),
+        }
+    }
+
+    /// Queues one connection's part of an F8 batch (ENG-094) under one lock of its outbound queue and wakes the
+    /// network thread once, so that it takes the part whole. Each message is answered as `send_request` answers it.
+    fn send_part(
+        &mut self,
+        role: SessionRole,
+        part: Vec<OutboxMessage>,
+        results: &mut Vec<(Destination, Result<(), SessionError>)>,
+    ) {
+        let shared = match role {
+            SessionRole::Login => self.login.as_ref(),
+            SessionRole::World => self.world.as_ref(),
+        }
+        .map(|port| Arc::clone(&port.shared))
+        .filter(|shared| !shared.recv().is_closed());
+        let minor = shared
+            .as_ref()
+            .map_or(0, |shared| shared.minor.load(Ordering::Acquire));
+        let requests: Vec<_> = part
+            .into_iter()
+            .map(|message| {
+                let destination = message.destination();
+                let request = self.wire_request(message).map(|request| {
+                    let bytes = request_bytes(&request, minor, &mut self.scratch);
+                    (request, bytes)
+                });
+                (destination, request)
+            })
+            .collect();
+        let Some(shared) = shared else {
+            results.extend(requests.into_iter().map(|(destination, request)| {
+                (
+                    destination,
+                    request.map_or(Ok(()), |_| Err(SessionError::socket(0))),
+                )
+            }));
+            return;
+        };
+        let now = Instant::now();
+        let mut queued = false;
+        {
+            let mut send = shared.send();
+            for (destination, request) in requests {
+                let result = request.map_or(Ok(()), |(request, bytes)| {
+                    send.offer(request, bytes, now)
+                        .map_err(|_| SessionError::socket(0))
+                });
+                queued |= result.is_ok();
+                results.push((destination, result));
+            }
+        }
+        if queued {
+            shared.send_ready.notify_one();
+        }
+    }
+
     fn poll_role(&mut self, role: SessionRole) -> Option<SessionEvent> {
         let now = Instant::now();
         let slot = match role {
@@ -341,6 +408,21 @@ impl SessionPort for NetSessionPort {
     fn send_m13(&mut self, message: crate::session::m13::ClientMessage) -> Result<(), SessionError> {
         let request = mapping::m13_request(message, &mut self.dropped);
         self.send_request(SessionRole::World, request)
+    }
+
+    /// F8's batch goes to each connection's outbound queue in one piece, in order (ENG-094).
+    fn send_batch(&mut self, batch: Vec<OutboxMessage>) -> Vec<(Destination, Result<(), SessionError>)> {
+        let mut results = Vec::with_capacity(batch.len());
+        let mut batch = batch.into_iter().peekable();
+        while let Some(first) = batch.next() {
+            let role = first.role();
+            let mut part = vec![first];
+            while let Some(next) = batch.next_if(|message| message.role() == role) {
+                part.push(next);
+            }
+            self.send_part(role, part, &mut results);
+        }
+        results
     }
 
     fn close(&mut self, role: SessionRole) {

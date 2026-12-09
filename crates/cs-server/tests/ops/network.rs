@@ -678,10 +678,11 @@ async fn t_srv_03_ten_clients_get_the_notice_are_saved_and_the_server_exits_zero
     let work = TempDir::new().unwrap();
     let accounts: Vec<String> = LETTERS.iter().map(|letter| format!("Player{letter}")).collect();
     let names: Vec<&str> = accounts.iter().map(String::as_str).collect();
+    // Long enough for one mark of SRV-003's countdown (60, 30, 10 and 5 s left) after its start.
     let mut server = Running::start(
         work.path(),
         &release,
-        "shutdown_countdown = \"3s\"\n",
+        "shutdown_countdown = \"6s\"\n",
         &names,
         |_| {},
     );
@@ -735,7 +736,7 @@ async fn t_srv_03_ten_clients_get_the_notice_are_saved_and_the_server_exits_zero
     while let Some(result) = clients.join_next().await {
         let (notices, reason) = result.unwrap();
         assert_eq!(reason, DisconnectReason::Shutdown);
-        assert_eq!(notices, ["3", "2", "1"], "every client hears every step");
+        assert_eq!(notices, ["6", "5"], "every client hears every step");
     }
     let (notices, reason) = lobby.await.unwrap();
     assert_eq!(reason, DisconnectReason::Shutdown);

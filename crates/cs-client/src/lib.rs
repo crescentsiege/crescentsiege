@@ -18,6 +18,8 @@ pub mod skills;
 pub mod startup;
 pub mod stats;
 pub mod tasks;
+#[cfg(test)]
+mod test_process;
 pub mod ui_test;
 pub mod world;
 

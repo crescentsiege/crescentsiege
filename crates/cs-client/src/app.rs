@@ -19,7 +19,7 @@ use cs_client::{
     screenshot::Screenshots,
     settings::{
         diagnostics::{self, Folders},
-        display::{Display, DisplayNotice, PresentSizes, WindowDisplay},
+        display::{Display, DisplayNotice, PresentSizes, WindowDisplay, initial_window_on},
         flags::{CliError, PreparedSettings, show_startup_error},
         window::Service,
     },
@@ -28,18 +28,24 @@ use cs_client::{
     tasks::ClientTasks,
 };
 use cs_engine::{
-    assets::Result,
+    assets::{
+        Result,
+        classes::RequestClasses,
+        manager::AssetSource,
+        textures::{HeldTextures, ManagedTextures, ReadFailures, texture_reader},
+    },
     clock::FrameTime,
     frame::{FrameHost, FrameLoop, FrameStep},
-    tasks::{PoolConfig, TaskSender},
+    tasks::{PoolConfig, TaskClass, TaskSender},
 };
 use cs_platform::clipboard::Clipboard;
 use cs_platform::clock::monotonic_now;
 use cs_platform::input::{ButtonState, InputEvent, KeyCode, PhysicalKey};
 use cs_platform::paths::Paths;
 use cs_platform::window::{
-    App, CursorGrab, CursorHandle, CursorImage, CursorMode, CursorShape, DragMotion, ModePlan, MonitorChoice,
-    PixelRect, PixelSize, PlatformEvent, RgbaImage, VideoModeRequest, WindowContext, WindowEvent, WindowMode,
+    App, CursorGrab, CursorHandle, CursorImage, CursorMode, CursorShape, DisplayCapabilities, DragMotion,
+    ModePlan, MonitorChoice, MonitorInfo, PixelRect, PixelSize, PlatformEvent, RgbaImage, VideoModeRequest,
+    WindowContext, WindowEvent, WindowMode,
 };
 use cs_profile::engine::{engine_tables, profile_schema};
 use cs_profile::{Profile, ProfileSource};
@@ -325,6 +331,18 @@ fn test_cursor() -> CursorImage {
 }
 
 impl App for ClientApp {
+    /// SET-039, Q-1659, Q-1663: the stored display values or the schema defaults, with a schema-default
+    /// `video.resolution` sized for `video.monitor`'s monitor (else the primary) now, so a first start opens at the
+    /// size [`Display::start`] keeps.
+    fn initial_mode(
+        &mut self,
+        monitors: &[MonitorInfo],
+        capabilities: DisplayCapabilities,
+    ) -> Option<WindowMode> {
+        let startup = self.startup.as_ref()?;
+        Some(initial_window_on(&startup.settings.store, monitors, capabilities))
+    }
+
     fn started(&mut self, ctx: &mut WindowContext<'_>) {
         self.started_at = monotonic_now();
         let Some(mut startup) = self.startup.take() else {
@@ -710,6 +728,8 @@ struct WindowFront {
     effective_config: Arc<str>,
     /// The worker pool, for the scenes' loads (ENG-042).
     tasks: TaskSender,
+    /// The asset manager, which the hosted scenes' short sounds load through (ENG-050).
+    assets: cs_engine::assets::manager::AssetManager,
     submitted_screenshot: bool,
     screenshot_line: Option<(String, Duration)>,
     cursor: Option<DisplayedCursor>,
@@ -843,7 +863,9 @@ impl WindowFront {
         runtime.install_sound_tasks(tasks.clone());
         // ENG-121: the statistics read the pool's figures.
         runtime.install_task_stats(tasks.clone());
-        // ENG-050, ENG-052: the asset manager loads from this content; its results are applied at F3.
+        // ENG-050, ENG-052: the asset manager loads from this content; its results are applied at F3. With the pool,
+        // the splash sound and front-end music become its streamed entries and the loaded layouts hold their sounds
+        // there (ENG-053, Q-1654, Q-1656).
         assets.set_source(Arc::clone(&source) as Arc<dyn cs_engine::assets::manager::AssetSource>);
         runtime.install_assets(assets.clone());
         if developer && let Some(path) = stats_file {
@@ -889,7 +911,7 @@ impl WindowFront {
                     .map_err(io::Error::other)
             }),
         )
-        .managed(assets);
+        .managed(assets.clone());
         runtime.install_ui_sounds(Box::new(sounds));
         Ok(Self {
             runtime,
@@ -910,6 +932,7 @@ impl WindowFront {
             folders: Folders::new(tasks, diagnostics::file_manager()),
             effective_config: effective_config.into(),
             tasks: tasks.clone(),
+            assets,
             submitted_screenshot: false,
             screenshot_line: None,
             cursor: None,
@@ -1180,14 +1203,9 @@ impl WindowFront {
                         self.runtime.display_notice(notice);
                     }
                 }
-                UiEvent::BoxAnswered { role, answer, .. } if role == "settings.crash_found" => {
-                    if let Some(report) = self.crash_report.take() {
-                        if let Err(error) = cs_platform::crash::mark_shown(&report) {
-                            tracing::warn!(%error, "could not mark crash report as offered");
-                        }
-                        if answer == BoxAnswer::Yes {
-                            self.settings_service(Service::OpenLogs, ctx, gpu);
-                        }
+                UiEvent::BoxAnswered { role, answer, .. } if role == CRASH_OFFER => {
+                    if answer_crash_offer(&mut self.crash_report, answer) {
+                        self.settings_service(Service::OpenLogs, ctx, gpu);
                     }
                 }
                 event @ (UiEvent::PlaySound { .. } | UiEvent::PlayUiOneShot { .. }) => {
@@ -1198,7 +1216,8 @@ impl WindowFront {
                         && let Some(graphics) = &mut self.graphics
                     {
                         if held {
-                            graphics.hold_texture(&asset)?;
+                            // ENG-067: an opened window's textures are `high`.
+                            graphics.hold_texture(&asset, TaskClass::High)?;
                         } else {
                             graphics.textures.remove(&asset);
                         }
@@ -1216,12 +1235,14 @@ impl WindowFront {
 
     fn recover_render_error(&mut self, ctx: &mut WindowContext<'_>, retry_device: bool) -> bool {
         let mut platform = WindowDisplay::new(ctx, None, &mut self.sizes);
-        if let Some(notice) =
-            self.display
-                .renderer_failed(self.runtime.settings_store(), &mut platform, monotonic_now())
+        if let Some(notices) = self
+            .display
+            .renderer_failed(self.runtime.settings_store(), &mut platform)
         {
             self.runtime.display_notice(DisplayNotice::CloseConfirmation);
-            self.runtime.display_notice(notice);
+            for notice in notices {
+                self.runtime.display_notice(notice);
+            }
         } else if !retry_device {
             return false;
         }
@@ -1295,7 +1316,10 @@ struct FrontGraphics {
     scene: Scene,
     ui: UiRenderer,
     cache: TextureCache,
-    textures: BTreeMap<String, TextureAsset>,
+    /// The class the cache's texture requests have (ENG-067), set by the request site.
+    classes: RequestClasses,
+    /// The UI textures held, each raised to the most urgent class it was held with (ENG-067).
+    textures: HeldTextures,
 }
 
 impl FrontGraphics {
@@ -1306,40 +1330,50 @@ impl FrontGraphics {
         size: PixelSize,
         developer: bool,
         tasks: &TaskSender,
+        assets: &cs_engine::assets::manager::AssetManager,
     ) -> Result<Self> {
         let gpu = renderer.gpu().ok_or("front renderer has no GPU")?;
         let options = renderer.options();
+        // ENG-050, ENG-060: the UI's textures are `texture` entries of the asset manager, read through its release,
+        // charged their GPU bytes, kept for their keep time and freed when released. ENG-067: an opened window's
+        // textures are `high`; icons and other UI textures `normal`.
+        let reads = ReadFailures::default();
+        let texture_source: Arc<dyn AssetSource> = Arc::clone(&source) as Arc<dyn AssetSource>;
+        let mut cache = TextureCache::new(
+            gpu.clone(),
+            TextureCacheConfig {
+                color_pipeline: options.color_pipeline,
+                ..Default::default()
+            },
+            texture_reader(texture_source, reads.clone(), assets.read_limit()),
+        )?;
+        let ledger = ManagedTextures::new(assets.clone(), TaskClass::Normal, reads);
+        let classes = ledger.classes();
+        cache.set_ledger(Box::new(ledger));
         let mut graphics = Self {
             scene: Scene::new(Arc::clone(&source), gpu, options, size, |key| {
                 runtime.current_setting(key)
             })?,
             ui: UiRenderer::with_developer_placeholders(gpu, options, developer)?,
-            cache: TextureCache::new(
-                gpu.clone(),
-                TextureCacheConfig {
-                    color_pipeline: options.color_pipeline,
-                    ..Default::default()
-                },
-                move |id| {
-                    source
-                        .read(id.as_str(), 256 * 1024 * 1024)
-                        .map_err(|error| error.to_string())
-                },
-            )?,
-            textures: BTreeMap::new(),
+            cache,
+            classes,
+            textures: HeldTextures::default(),
         };
         graphics.scene.attach_tasks(tasks.clone());
+        // ENG-050: the hosted world's and character-selection scene's short sounds load through the asset manager.
+        graphics.scene.attach_assets(assets.clone());
         for id in runtime.content.loading_texture_requests() {
-            graphics.hold_texture(id)?;
+            // ENG-067: the loading windows' textures, held from start-up, are a window's: `high`.
+            graphics.hold_texture(id, TaskClass::High)?;
         }
         Ok(graphics)
     }
 
-    fn hold_texture(&mut self, id: &str) -> Result<()> {
-        if !self.textures.contains_key(id) {
-            self.textures
-                .insert(id.to_owned(), self.cache.load_asset(id.parse()?));
-        }
+    /// Holds the UI texture `id` as `class`: requested as `class` when it is not held yet, and requested again when
+    /// it was held with a less urgent class, so a window holding an icon the draw list held as `normal` raises its
+    /// entry to `high` (ENG-067).
+    fn hold_texture(&mut self, id: &str, class: TaskClass) -> Result<()> {
+        self.textures.hold(&mut self.cache, &self.classes, id, class)?;
         Ok(())
     }
 }
@@ -1383,17 +1417,26 @@ impl WindowFrame<'_, '_> {
                 self.ctx.size(),
                 self.front.developer,
                 &self.front.tasks,
+                &self.front.assets,
             )?),
         };
+        // ENG-121: this host uploads to a GPU, so F10 records the frame's upload bytes, 0 when it uploads nothing; a
+        // headless client never does, and shows none (Q-1653).
+        self.front.runtime.count_uploads();
         if self.front.runtime.stats_gauges_due() {
             let counts = graphics.cache.counts();
+            // One total across the UI texture cache and the world's texture and mesh caches (Q-1653).
+            let pending = graphics
+                .cache
+                .upload_pending_bytes()
+                .saturating_add(graphics.scene.upload_pending_bytes());
             self.front.runtime.record_stats_gauges(Gauges {
                 textures: Some(EntryCounts {
                     loading: counts.loading,
                     ready: counts.ready,
                     failed: counts.failed,
                 }),
-                upload_pending: Some(graphics.cache.upload_pending_bytes() as u64),
+                upload_pending: Some(u64::try_from(pending).unwrap_or(u64::MAX)),
                 gpu_memory: self
                     .gpu
                     .gpu()
@@ -1404,10 +1447,11 @@ impl WindowFrame<'_, '_> {
         // The front end's own cache draws, after F3's loop, from the frame's one upload budget, which the world's
         // caches then share at F6: REN-003's in play, `engine.upload_loading_mib` in a loading context (ENG-048,
         // Q-1650).
-        // F10's statistics read what the whole frame spent of that budget (ENG-121).
-        let uploaded = graphics
-            .cache
-            .upload_frame_within(self.front.runtime.frame_upload())?;
+        // F10's statistics read what the whole frame uploaded (ENG-121, Q-1653), including what the cache wrote
+        // outside the budget since the last frame.
+        let frame = self.front.runtime.frame_upload();
+        frame.count_outside(graphics.cache.take_unbudgeted_bytes());
+        let uploaded = graphics.cache.upload_frame_within(frame)?;
         if uploaded != 0 {
             // Texture writes are deferred by wgpu until a submission. F9 may be
             // suspended by the window system while this frame still applies uploads.
@@ -1439,15 +1483,20 @@ impl WindowFrame<'_, '_> {
         }
         let mut draw = UiDrawList::default();
         let backdrop = if let Some(end) = &self.front.end_screen {
-            let FrontGraphics { cache, textures, .. } = graphics;
+            let FrontGraphics {
+                cache,
+                classes,
+                textures,
+                ..
+            } = graphics;
             let prepared = end.draw(runtime, &mut draw, |asset| {
-                let Ok(id) = asset.parse() else {
+                // ENG-067: the end screen's backdrop is its window's texture: `high`.
+                if textures.hold(cache, classes, asset, TaskClass::High).is_err() {
                     return cs_render::texture::LoadState::Failed;
-                };
+                }
                 textures
-                    .entry(asset.to_owned())
-                    .or_insert_with(|| cache.load_asset(id))
-                    .state()
+                    .get(asset)
+                    .map_or(cs_render::texture::LoadState::Failed, TextureAsset::state)
             })?;
             if !prepared {
                 return Ok(());
@@ -1493,7 +1542,8 @@ impl WindowFrame<'_, '_> {
         };
         for id in draw.quads.iter().filter_map(|quad| quad.texture.asset_id()) {
             if id != cs_client::items::preview::TEXTURE && !Scene::is_dynamic_ui_texture(id) {
-                let _ = graphics.hold_texture(id);
+                // ENG-067: icons and other UI textures the draw list names are `normal`.
+                let _ = graphics.hold_texture(id, TaskClass::Normal);
             }
         }
         let size = self.ctx.size();
@@ -1623,8 +1673,9 @@ impl FrameHost for WindowFrame<'_, '_> {
                     && let Some(asset) = self.front.runtime.pending_story_backdrop()
                 {
                     let asset = asset.to_owned();
+                    // ENG-067: the story window's backdrop is its window's texture: `high`.
                     let texture = graphics
-                        .hold_texture(&asset)
+                        .hold_texture(&asset, TaskClass::High)
                         .ok()
                         .and_then(|()| graphics.textures.get(&asset));
                     let status = texture.map_or(LoadState::Failed, TextureAsset::state);
@@ -1828,6 +1879,21 @@ impl SessionPort for UnavailableSession {
     }
 }
 
+/// The role of SET-076's Yes/No box offering a crash report from an earlier run.
+const CRASH_OFFER: &str = "settings.crash_found";
+
+/// SET-076: either answer to the offer creates `<report>.seen`, so the player is asked once; Yes asks for the logs
+/// folder. The report itself is left as it is (SET-077). Returns whether to open the logs folder.
+fn answer_crash_offer(report: &mut Option<PathBuf>, answer: BoxAnswer) -> bool {
+    let Some(report) = report.take() else {
+        return false;
+    };
+    if let Err(error) = cs_platform::crash::mark_shown(&report) {
+        tracing::warn!(%error, "could not mark crash report as offered");
+    }
+    answer == BoxAnswer::Yes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1861,6 +1927,131 @@ mod tests {
 
         fn loading_context(self, audio: &'static str, threads: &&'static str) -> Result<Self::Loaded> {
             Ok((audio, threads))
+        }
+    }
+
+    struct NoPlatform;
+
+    impl UiPlatform for NoPlatform {
+        fn set_ime_allowed(&mut self, _allowed: bool) {}
+        fn set_ime_purpose(&mut self, _purpose: ImePurpose) {}
+        fn set_ime_cursor_area(&mut self, _rect: cs_formats::layout::Rect) {}
+        fn clipboard_text(&mut self) -> Option<String> {
+            None
+        }
+        fn set_clipboard_text(&mut self, _text: &str) {}
+        fn set_cursor_shape(&mut self, _shape: cs_ui::CursorShape) {}
+    }
+
+    /// A front end on its login screen, with the fixture's message box layout.
+    fn login_front() -> FrontRuntime {
+        use cs_testdata::front::login as fixture;
+        let source = fixture::source(false, false).unwrap();
+        let schema = profile_schema().unwrap();
+        let tables = engine_tables().unwrap();
+        let (profile, _) = cs_engine::assets::load_item_profile(&source, &schema, &tables).unwrap();
+        let content =
+            cs_client::front::roles::FrontContent::load(profile.profile().clone(), &source).unwrap();
+        let options = FrontOptions {
+            loading_wait: Duration::ZERO,
+            startup: cs_client::front::StartupChecks {
+                developer: true,
+                ..FrontOptions::default().startup
+            },
+            ..FrontOptions::default()
+        };
+        let port = StubConfig::default().into_port(3, "|").unwrap();
+        let mut front = FrontRuntime::new(
+            options,
+            Profile::defaults(&schema, &tables),
+            Ok(content),
+            Box::new(port),
+        )
+        .unwrap();
+        let mut clock = FrameLoop::new(
+            cs_engine::clock::FrameClock::new(Duration::from_millis(100), Some("0.05".parse().unwrap())),
+            true,
+        );
+        for _ in 0..200 {
+            if front.screen() == Screen::Login {
+                break;
+            }
+            clock.run(&mut front);
+        }
+        assert_eq!(front.screen(), Screen::Login);
+        front
+    }
+
+    /// T-SET-13 (SET-076, SET-077) in process: the offer is a Yes/No box naming the report; clicking an answer
+    /// reports it in the UI frame; either answer creates `<report>.seen` (asked once), Yes alone asks for the logs
+    /// folder, and the report itself is kept.
+    #[test]
+    fn t_set_13_offer_box_yes_opens_the_logs_folder_and_either_answer_marks_the_report_seen() {
+        const NAME: &str = "crash-20261208-101010.txt";
+        for answer in [BoxAnswer::Yes, BoxAnswer::No] {
+            let dir = tempfile::tempdir().unwrap();
+            let report = dir.path().join(NAME);
+            let text = "=== Crescent Siege Crash Report ===\nsynthetic report\n";
+            std::fs::write(&report, text).unwrap();
+            let mut offered = cs_platform::crash::newest_unoffered_report(dir.path()).unwrap();
+            assert_eq!(offered.as_deref(), Some(report.as_path()));
+
+            let mut front = login_front();
+            front.offer_crash_report(NAME);
+            let posted = front.ui.messages.focused().expect("the offer box");
+            assert_eq!(posted.request().role, CRASH_OFFER);
+            assert!(posted.request().text.contains(NAME), "{}", posted.request().text);
+            assert!(posted.has_answer(BoxAnswer::Yes) && posted.has_answer(BoxAnswer::No));
+            let button = if answer == BoxAnswer::Yes { "yes" } else { "no" };
+            let tree = &posted.tree;
+            let [l, t, r, b] = tree.node(tree.find([button]).unwrap()).unwrap().rect;
+            let position = cs_platform::input::CursorPosition {
+                x: f64::from(l + r) / 2.0,
+                y: f64::from(t + b) / 2.0,
+            };
+            let mut events = Vec::new();
+            for state in [ButtonState::Pressed, ButtonState::Released] {
+                front.queue_input(InputEvent::CursorMoved(position));
+                front.queue_input(InputEvent::MouseButton {
+                    button: cs_platform::input::MouseButton::Left,
+                    state,
+                    position,
+                    synthetic: false,
+                });
+                events.extend(front.run_ui(&mut NoPlatform).events);
+            }
+            let answered: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    UiEvent::BoxAnswered { role, answer, .. } if role == CRASH_OFFER => Some(*answer),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(answered, [answer]);
+            assert!(
+                !front
+                    .ui
+                    .messages
+                    .visible()
+                    .any(|message| message.request().role == CRASH_OFFER)
+            );
+
+            assert_eq!(answer_crash_offer(&mut offered, answer), answer == BoxAnswer::Yes);
+            assert!(offered.is_none());
+            let mut seen = report.clone().into_os_string();
+            seen.push(".seen");
+            assert!(
+                std::path::Path::new(&seen).exists(),
+                "{answer:?}: the report is marked seen"
+            );
+            assert!(report.exists(), "{answer:?}: SET-077 keeps the report");
+            assert_eq!(std::fs::read_to_string(&report).unwrap(), text);
+            assert_eq!(
+                cs_platform::crash::newest_unoffered_report(dir.path()).unwrap(),
+                None
+            );
+            // Asked once: a later answer does nothing.
+            assert!(!answer_crash_offer(&mut offered, BoxAnswer::Yes));
         }
     }
 

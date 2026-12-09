@@ -1183,6 +1183,68 @@ async fn ses_030_malformed_in_world_request_while_entering_is_dropped_and_counte
     server.shutdown().await;
 }
 
+/// T-MSG-33 (`SkillCast.power`): in the world a `SkillCast` with `power` 0 or 100 is a request
+/// the session keeps the connection open for (here refused as an unknown skill); one whose
+/// `power` byte is 101 is a protocol error that closes the connection.
+#[tokio::test]
+async fn t_msg_33_skill_cast_power_over_100_closes_the_connection() {
+    let _timed = Timed::start("t_msg_33");
+    let server = Server::start().await;
+    let (name, character) = server.seed(100, START).await;
+    let from = SocketAddr::from(([198, 51, 100, 33], 1000));
+    let mut login = server.harness.connect_from(from).unwrap();
+    login.hello(hello(Role::Login)).await.unwrap().unwrap();
+    login.login(&name, PASSWORD).await.unwrap().unwrap();
+    let ticket = login.select_server(WORLD).await.unwrap();
+
+    let stream = server.harness.raw_connection(Some(WORLD), from).unwrap();
+    let (tap, writer) = Tap::new(stream);
+    let peer = server.harness.server().world_addr(WORLD).unwrap();
+    let connection = cs_net::testing::client_over(tap, cs_net::ConnectionConfig::default(), peer).unwrap();
+    let mut bot = Bot::from_connection(connection);
+    bot.hello(hello(Role::World)).await.unwrap().unwrap();
+    bot.ticket(&ticket.ticket).await.unwrap();
+    let entered = bot.select_character(character.0).await.unwrap();
+    bot.zone_ready(entered.zone).await.unwrap();
+
+    let cast = |seq, power| {
+        ClientMessage::SkillCast(cs_bot::proto::SkillCast {
+            seq,
+            skill: 999,
+            target: None,
+            point: None,
+            power: Some(power),
+            status: None,
+            familiar: None,
+        })
+    };
+    for (seq, power) in [(1, 0), (2, 100)] {
+        bot.send(cast(seq, power)).unwrap();
+        let failed = timeout(WATCHDOG, async {
+            loop {
+                if let ServerMessage::SkillFailed(failed) = bot.recv().await.unwrap() {
+                    return failed;
+                }
+            }
+        })
+        .await
+        .expect("the cast was not answered");
+        assert_eq!(failed.seq, Some(seq));
+    }
+
+    // seq (2 bytes), skill (4), no target (1), no point (1), the power tag (1), then its value.
+    let message = cast(3, 100);
+    let mut body = message.encode(0).unwrap();
+    assert_eq!(body[9], 100);
+    body[9] = 101;
+    inject(&writer, &raw_frame(message.id(), &body)).await;
+    assert_eq!(
+        closed(&mut bot).await,
+        Outcome::Closed(DisconnectReason::ProtocolError)
+    );
+    server.shutdown().await;
+}
+
 #[tokio::test]
 async fn msg_003_sweep_entering() {
     let _timed = Timed::start("sweep_entering");

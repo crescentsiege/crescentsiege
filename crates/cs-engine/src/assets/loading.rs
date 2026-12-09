@@ -281,6 +281,24 @@ pub struct Assets {
     /// The host's shared worker pool (ENG-042), which the scenes made from these assets run their loads on. A host
     /// without one leaves it `None`, and each scene then starts a small pool of its own when it first needs one.
     pub tasks: Option<crate::tasks::TaskSender>,
+    /// The host's asset manager (ENG-050), which a hosted world's short sounds load through and whose entries its
+    /// textures and meshes are ([`Self::attach_manager`]). A host without one leaves it `None`: those sounds then
+    /// load as pool tasks of their own, and textures and meshes go when their last handle does.
+    pub manager: Option<crate::assets::manager::AssetManager>,
+    /// The reasons of texture reads that failed, which the texture cache's loader notes for the manager's entries.
+    texture_reads: super::textures::ReadFailures,
+    /// The reasons of mesh reads that failed, which the mesh cache's loader notes for the manager's entries.
+    mesh_reads: super::textures::ReadFailures,
+    /// The class the textures' and meshes' entries are requested with now, once a manager is attached (ENG-067).
+    request_classes: Option<super::classes::RequestClasses>,
+    /// PKG-073's largest asset, which the texture and mesh caches' loaders and the parts' reads share: the default
+    /// until a manager is attached, then the manager's (Q-1657).
+    read_limit: super::manager::ReadLimit,
+    /// The material textures of ready meshes, which their entries are to hold (ENG-053).
+    mesh_materials: super::meshes::MeshMaterials,
+    /// The parts whose entries are alive, by asset ID, so that a part taken back within its keep time is not read
+    /// again (ENG-062); the entry's keeper holds the part.
+    kept_parts: std::collections::HashMap<AssetId, std::sync::Weak<dyn std::any::Any + Send + Sync>>,
     pub(crate) visibility: std::cell::Cell<f64>,
     /// Set by [`Self::with_streamed_loads`]: loaders return without waiting for their textures and meshes.
     stream_loads: bool,
@@ -302,13 +320,17 @@ impl Assets {
         profile: RuntimeProfile,
         settings: &RenderSettings,
     ) -> Result<Self> {
-        let mesh_source = Arc::clone(&resolver);
-        let texture_source = Arc::clone(&resolver);
+        let texture_source: Arc<dyn super::manager::AssetSource> =
+            Arc::new(super::manager::ReleaseSource(Arc::clone(&resolver)));
+        let mesh_source = Arc::clone(&texture_source);
+        let texture_reads = super::textures::ReadFailures::default();
+        let mesh_reads = super::textures::ReadFailures::default();
+        let read_limit = super::manager::ReadLimit::default();
         let meshes = MeshCache::with_colour_pipeline(
             gpu.clone(),
             MeshCacheConfig::from_settings(settings),
             profile.render.color_pipeline,
-            move |id| read_kind(&mesh_source, id, AssetKind::Mesh).map_err(|error| error.to_string()),
+            super::meshes::mesh_reader(mesh_source, mesh_reads.clone(), read_limit.clone()),
         )?;
         let mut texture_config = TextureCacheConfig::from_settings(settings, profile.render.color_pipeline);
         texture_config.reduce_min_side = profile
@@ -316,9 +338,11 @@ impl Assets {
             .int(cs_profile::engine::render::REDUCE_MIN_SIDE)
             .and_then(|side| u16::try_from(side).ok())
             .unwrap_or(texture_config.reduce_min_side);
-        let textures = TextureCache::new(gpu.clone(), texture_config, move |id| {
-            read_kind(&texture_source, id, AssetKind::Texture).map_err(|error| error.to_string())
-        })?;
+        let textures = TextureCache::new(
+            gpu.clone(),
+            texture_config,
+            super::textures::texture_reader(texture_source, texture_reads.clone(), read_limit.clone()),
+        )?;
         let part_ids = resolver
             .assets_for(Role::Both)
             .filter(|asset| asset.entry().kind == AssetKind::Part)
@@ -335,12 +359,68 @@ impl Assets {
             part_ids,
             capture_effect_seed: None,
             tasks: None,
+            manager: None,
+            texture_reads,
+            mesh_reads,
+            request_classes: None,
+            read_limit,
+            mesh_materials: super::meshes::MeshMaterials::default(),
+            kept_parts: std::collections::HashMap::new(),
             visibility: std::cell::Cell::new(1.0),
             stream_loads: false,
             mesh_recording: None,
             upload_budget: settings.upload_budget,
             frame_upload: None,
         })
+    }
+
+    /// Attaches the host's asset manager (ENG-050): the hosted world's short sounds load through it, and every
+    /// texture, mesh and part requested from now on is an entry of it (ENG-060: a texture charged to `texture` the
+    /// GPU bytes it was allocated with, a mesh to `mesh` its vertex and index buffers' GPU bytes and the CPU data it
+    /// keeps, a part to `mesh` likewise; Q-1657), held by its handles, kept for its keep time once unreferenced and
+    /// freed when released (ENG-062, ENG-064); a ready mesh's entry holds its material textures (ENG-053). Textures
+    /// and meshes are requested `normal` (ENG-067: other entities' outfits, the bulk of play's requests) except within
+    /// [`Self::with_request_class`], which the loads that know their need use. From now on the caches' and the parts'
+    /// reads are bounded by the manager's largest asset (PKG-073, Q-1657).
+    pub fn attach_manager(&mut self, manager: crate::assets::manager::AssetManager) {
+        self.read_limit.set(manager.config().max_asset_bytes());
+        let ledger = super::textures::ManagedTextures::new(
+            manager.clone(),
+            crate::tasks::TaskClass::Normal,
+            self.texture_reads.clone(),
+        );
+        let classes = ledger.classes();
+        self.textures.set_ledger(Box::new(ledger));
+        self.meshes.set_ledger(Box::new(
+            super::meshes::ManagedMeshes::new(manager.clone(), classes.clone(), self.mesh_reads.clone())
+                .holding_materials(self.mesh_materials.clone()),
+        ));
+        self.request_classes = Some(classes);
+        self.manager = Some(manager);
+    }
+
+    /// Runs `load` with its texture and mesh requests made as `class` (ENG-067): `blocking` for zone entry, the
+    /// character-selection scene and the preloaded effects' meshes, which a loading context waits for; `high` for an
+    /// effect's first use and the own and selected entities' outfits. The class it had is restored afterwards.
+    /// Without a manager it changes nothing.
+    pub fn with_request_class<T>(
+        &mut self,
+        class: crate::tasks::TaskClass,
+        load: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let previous = self.request_classes.as_ref().map(|classes| classes.set(class));
+        let result = load(self);
+        if let (Some(classes), Some(previous)) = (&self.request_classes, previous) {
+            classes.set(previous);
+        }
+        result
+    }
+
+    /// The class texture and mesh requests are made with now; `None` without a manager (ENG-067).
+    pub fn request_class(&self) -> Option<crate::tasks::TaskClass> {
+        self.request_classes
+            .as_ref()
+            .map(super::classes::RequestClasses::get)
     }
 
     pub(crate) fn runtime_texture(&self, id: &str) -> Option<cs_render::material::MaterialTexture> {
@@ -441,9 +521,18 @@ impl Assets {
     }
 
     /// The frame's upload budget as these assets' uploads left it, to hand back to the host; `None` before the
-    /// first [`Self::begin_upload_frame`].
-    pub fn frame_upload(&self) -> Option<UploadBudget> {
-        self.frame_upload
+    /// first [`Self::begin_upload_frame`]. What blocking loads wrote since the last call, outside the budget
+    /// ([`Self::mesh`], `finish_pending`), is counted in it as written outside (UploadBudget::count_outside), so
+    /// that its [`UploadBudget::uploaded`] is every byte these assets uploaded in the frame, textures and meshes
+    /// (ENG-121, Q-1653).
+    pub fn frame_upload(&mut self) -> Option<UploadBudget> {
+        let outside = self
+            .textures
+            .take_unbudgeted_bytes()
+            .saturating_add(self.meshes.take_unbudgeted_bytes());
+        let frame = self.frame_upload.as_mut()?;
+        frame.count_outside(outside);
+        Some(*frame)
     }
 
     /// Uploads pending texture work, including textures being prepared again, within what the frame has left of
@@ -464,6 +553,8 @@ impl Assets {
         if self.meshes.has_pending_work() {
             uploaded += self.meshes.upload_frame_within(frame)?;
         }
+        self.hold_mesh_materials();
+        let frame = self.frame_upload.as_mut().unwrap_or(&mut call);
         if self.textures.has_pending_work() {
             uploaded += self.textures.upload_frame_within(frame)?;
         }
@@ -483,29 +574,125 @@ impl Assets {
         self.mesh_recording.take().unwrap_or_default()
     }
 
+    /// Reads `id` as `kind`, refusing an asset over PKG-073's largest asset before reading it (Q-1657).
     pub fn read(&self, id: &str, kind: AssetKind) -> Result<Vec<u8>> {
-        read_kind(&self.resolver, &id.parse()?, kind)
+        let id = id.parse()?;
+        check_kind(&self.resolver, &id, kind)?;
+        let max_bytes = self.read_limit.get();
+        if let Some(size) = self.resolver.get(&id).map(|asset| asset.entry().size)
+            && size > max_bytes
+        {
+            return Err(super::manager::too_large(&id, size, max_bytes).into());
+        }
+        Ok(self.resolver.read(&id)?)
     }
 
     pub(crate) fn request_mesh(&mut self, id: AssetId) -> Result<MeshHandle> {
         if self.resolver.get(&id).is_none() {
             return Err(PrerequisiteMissing(id.to_string()).into());
         }
+        if self.manager.is_some() {
+            self.mesh_materials.requested(&id, self.textures.request_group());
+        }
         let handle = self.meshes.load(id);
         if let Some(recording) = &mut self.mesh_recording {
             recording.push(handle.clone());
         }
+        self.hold_mesh_materials();
         Ok(handle)
     }
 
-    /// Requests a mesh a scene draws, which needs only its GPU copy: the caller reads what it needs on the CPU
-    /// (bounds, collision, picking) from the file it parsed itself. Waits for it unless loads are streamed
-    /// ([`Self::with_streamed_loads`]); a mesh that fails, or is still loading, draws nothing (ENG-056), so a
-    /// failure does not fail the caller. cs-render logs a failed load once.
+    /// ENG-053: requests the material textures of the meshes that became ready since the last call, each with its
+    /// mesh entry's class, and makes the mesh entries hold them ([`super::meshes::MeshMaterials::hold`]). Called
+    /// after every mesh request and upload of these assets; without a manager it does nothing.
+    fn hold_mesh_materials(&mut self) {
+        if let (Some(manager), Some(classes)) = (&self.manager, &self.request_classes) {
+            self.mesh_materials.hold(manager, &mut self.textures, classes);
+        }
+    }
+
+    /// The part `id` as an entry of the host's asset manager (Q-1657, ENG-050, ENG-060): kind `part`, charged to the
+    /// `mesh` budget `charge` of the prepared part (its GPU buffers and the CPU data it keeps), held by the returned
+    /// handle, kept for its keep time once unreferenced and released as any entry ([`Self::hold_part`]). A part that
+    /// is still alive (its entry's keeper, or a scene's cache, holds it) is shared and not read again (ENG-062);
+    /// otherwise its bytes are read as `part` within PKG-073's largest asset and `prepare`d. A failed read fails the
+    /// entry with its reason (ENG-055) and a part `prepare` refuses with `invalid`; both are returned as errors, an
+    /// ID the release lacks as [`PrerequisiteMissing`]. Without a manager the part is read and prepared with no
+    /// entry.
+    pub(crate) fn part<T: std::any::Any + Send + Sync>(
+        &mut self,
+        id: &AssetId,
+        prepare: impl FnOnce(&Self, Vec<u8>) -> Result<T>,
+        charge: impl Fn(&T) -> u64,
+    ) -> Result<(Arc<T>, Option<super::manager::Handle<()>>)> {
+        use super::manager::{Failure, Reason};
+
+        let kept = self
+            .kept_parts
+            .get(id)
+            .and_then(std::sync::Weak::upgrade)
+            .and_then(|part| part.downcast::<T>().ok());
+        let loaded = match kept {
+            Some(part) => Ok(part),
+            None => {
+                let source = super::manager::ReleaseSource(Arc::clone(&self.resolver));
+                super::textures::read_of_kind(&source, id, AssetKind::Part, self.read_limit.get()).and_then(
+                    |bytes| {
+                        prepare(self, bytes)
+                            .map(Arc::new)
+                            .map_err(|error| Failure::new(Reason::Invalid, format!("{id}: {error}")))
+                    },
+                )
+            }
+        };
+        let failure = match loaded {
+            Ok(part) => {
+                let handle = self.hold_part(id, &part, charge);
+                return Ok((part, handle));
+            }
+            Err(failure) => failure,
+        };
+        if let Some(manager) = &self.manager {
+            let class = self.request_class().unwrap_or(crate::tasks::TaskClass::Normal);
+            let request = super::manager::Request::new(id.clone(), AssetKind::Part, class);
+            let (_failed, new) = manager.request_external(request, Box::new(()));
+            if new {
+                manager.finish_external(id, AssetKind::Part, Err(failure.clone()));
+            }
+        }
+        if failure.reason == Reason::Missing {
+            return Err(PrerequisiteMissing(id.to_string()).into());
+        }
+        Err(failure.into())
+    }
+
+    /// The entry of `part`, a prepared part `id` (Q-1657): requested as `part` with the class requests have now
+    /// (ENG-067) and the part as its keeper, so the part stays while the entry does; a new entry is charged
+    /// `charge` of it at once. `None` without a manager.
+    pub(crate) fn hold_part<T: std::any::Any + Send + Sync>(
+        &mut self,
+        id: &AssetId,
+        part: &Arc<T>,
+        charge: impl Fn(&T) -> u64,
+    ) -> Option<super::manager::Handle<()>> {
+        self.kept_parts.retain(|_, kept| kept.strong_count() > 0);
+        let kept: Arc<dyn std::any::Any + Send + Sync> = part.clone();
+        self.kept_parts.insert(id.clone(), Arc::downgrade(&kept));
+        let manager = self.manager.as_ref()?;
+        let class = self.request_class().unwrap_or(crate::tasks::TaskClass::Normal);
+        let request = super::manager::Request::new(id.clone(), AssetKind::Part, class);
+        let (handle, new) = manager.request_external(request, Box::new(Arc::clone(part)));
+        if new {
+            manager.finish_external(id, AssetKind::Part, Ok(charge(part)));
+        }
+        Some(handle)
+    }
+
     pub fn load_mesh(&mut self, id: AssetId) -> Result<MeshHandle> {
         let handle = self.request_mesh(id)?;
         if !self.stream_loads {
             self.meshes.finish(&handle, LOAD_TIMEOUT)?;
+            self.hold_mesh_materials();
         }
         Ok(handle)
     }
@@ -513,6 +700,7 @@ impl Assets {
     pub fn mesh(&mut self, id: AssetId) -> Result<MeshHandle> {
         let handle = self.request_mesh(id)?;
         self.meshes.finish(&handle, LOAD_TIMEOUT)?;
+        self.hold_mesh_materials();
         if let Some(error) = handle.error() {
             return Err(format!("{}: {error}", handle.id()).into());
         }
@@ -527,8 +715,11 @@ impl Assets {
         self.textures.counts()
     }
 
-    pub fn texture_upload_pending_bytes(&self) -> usize {
-        self.textures.upload_pending_bytes()
+    /// Bytes waiting to be written to the GPU, textures and meshes together (ENG-121's pending upload bytes).
+    pub fn upload_pending_bytes(&self) -> usize {
+        self.textures
+            .upload_pending_bytes()
+            .saturating_add(self.meshes.upload_pending_bytes())
     }
 
     pub fn prune(&mut self) {

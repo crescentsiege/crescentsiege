@@ -61,8 +61,8 @@ pub const COLUMNS: &[&str] = &[
     "render_characters_lod1",
     "render_characters_lod2",
     "render_characters_lod3",
-    "render_texture_upload_frame_bytes",
-    "render_texture_upload_pending_bytes",
+    "render_upload_frame_bytes",
+    "render_upload_pending_bytes",
     "render_sorted_primitives_dropped",
     "render_gpu_sky_ms",
     "render_gpu_terrain_ms",
@@ -79,6 +79,18 @@ pub const COLUMNS: &[&str] = &[
     "memory_sound_referenced_bytes",
     "memory_sound_budget_bytes",
     "memory_sound_over_budget",
+    "memory_stream_charge_bytes",
+    "memory_stream_referenced_bytes",
+    "memory_stream_budget_bytes",
+    "memory_stream_over_budget",
+    "memory_texture_charge_bytes",
+    "memory_texture_referenced_bytes",
+    "memory_texture_budget_bytes",
+    "memory_texture_over_budget",
+    "memory_mesh_charge_bytes",
+    "memory_mesh_referenced_bytes",
+    "memory_mesh_budget_bytes",
+    "memory_mesh_over_budget",
     "memory_gpu_allocated_bytes",
     "assets_texture_loading",
     "assets_texture_ready",
@@ -87,6 +99,22 @@ pub const COLUMNS: &[&str] = &[
     "assets_sound_loading",
     "assets_sound_ready",
     "assets_sound_failed",
+    "assets_music_queued",
+    "assets_music_loading",
+    "assets_music_ready",
+    "assets_music_failed",
+    "assets_texture_entries_queued",
+    "assets_texture_entries_loading",
+    "assets_texture_entries_ready",
+    "assets_texture_entries_failed",
+    "assets_mesh_queued",
+    "assets_mesh_loading",
+    "assets_mesh_ready",
+    "assets_mesh_failed",
+    "assets_part_queued",
+    "assets_part_loading",
+    "assets_part_ready",
+    "assets_part_failed",
     "assets_failures_missing",
     "assets_failures_kind",
     "assets_failures_read",
@@ -113,6 +141,7 @@ pub const COLUMNS: &[&str] = &[
     "network_receive_queue",
     "network_receive_oldest_ms",
     "network_outbox_bytes",
+    "network_outbox_messages",
     "network_rtt_last_ms",
     "network_rtt_mean_ms",
     "entities_store_size",
@@ -185,7 +214,8 @@ pub fn line(second: u64, snapshot: &StatsSnapshot) -> String {
     cells.int(gauges.textures.map(|textures| textures.loading));
     cells.int(gauges.textures.map(|textures| textures.ready));
     cells.int(gauges.textures.map(|textures| textures.failed));
-    // ENG-051: the managed kinds' entries per state (MANAGED_KINDS).
+    // ENG-051: the managed kinds' entries per state (MANAGED_KINDS). Texture entries are `assets_texture_entries_*`:
+    // `assets_texture_*` are the UI texture cache's own counts, as in the viewer's stats file.
     for kind in MANAGED_KINDS {
         for state in AssetState::ALL {
             cells.int(assets.map(|assets| assets.entries(kind, state)));
@@ -215,6 +245,7 @@ pub fn line(second: u64, snapshot: &StatsSnapshot) -> String {
     let ms = |time: Option<std::time::Duration>| time.map(|time| time.as_secs_f64() * 1_000.0);
     cells.float(ms(transport.and_then(|transport| transport.oldest_age)));
     cells.int(transport.map(|transport| transport.send_bytes));
+    cells.int(Some(network.outbox));
     cells.float(ms(transport.and_then(|transport| transport.rtt_last)));
     cells.float(ms(transport.and_then(|transport| transport.rtt_mean)));
     let entities = snapshot.entities;
@@ -629,7 +660,8 @@ mod tests {
         assert_eq!(
             lines[1],
             "1,62.500000,16.000000,16.000000,17.000000,18.000000,0.250000,,,,,,,,,,,,,,,,3,1,0.500000,focused,\
-             60,300,1,2,3,4,4096,8192,5,,,,,,,,,,,,,,,,1048576,1,7,0,,,,,,,,,,,,,,,,2,1,2,3,4,2,5,65536,0,world,40,9,,,,,,12,2,\
+             60,300,1,2,3,4,4096,8192,5,,,,,,,,,,,,,,,,,,,,,,,,,,,,1048576,1,7,0,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,2,1,2,3,4,2,5,65536,0,world,40,9,,,,0,,,\
+             12,2,\
              0,14,3,6,1,7,1,0"
         );
         // An empty snapshot leaves every unmeasured figure empty.
@@ -704,9 +736,39 @@ mod tests {
         }
     }
 
-    /// ENG-121, ENG-122: the managed budgets' charge, referenced charge, size and over-budget flag come first in the
-    /// memory group, before GPU memory; the managed kinds' entries per state, the failures per reason and the
-    /// evictions follow the texture entries in the assets group, in `AssetState::ALL` and `Reason::ALL` order.
+    /// ENG-121, ENG-122, ENG-094: the network group's outbox size, the messages the last F8 handed over, follows the
+    /// outbound queue's bytes; the columns around it keep their names and order.
+    #[test]
+    fn eng_121_stats_file_has_the_outbox_size_in_the_network_group() {
+        let index = |name: &str| COLUMNS.iter().position(|column| *column == name).unwrap();
+        let start = index("network_connection");
+        assert_eq!(
+            COLUMNS[start..start + 9],
+            [
+                "network_connection",
+                "network_messages_in_per_s",
+                "network_messages_out_per_s",
+                "network_receive_queue",
+                "network_receive_oldest_ms",
+                "network_outbox_bytes",
+                "network_outbox_messages",
+                "network_rtt_last_ms",
+                "network_rtt_mean_ms",
+            ]
+        );
+        let mut snapshot = window(60, 16.0);
+        snapshot.network.outbox = 17;
+        let filled = line(1, &snapshot);
+        let cells: Vec<&str> = filled.split(',').collect();
+        assert_eq!(cells[index("network_outbox_messages")], "17");
+        assert_eq!(cells[index("network_outbox_bytes")], "");
+    }
+
+    /// ENG-121, ENG-122: the managed budgets' (`sound`, `stream`, `texture`, then `mesh`) charge, referenced charge,
+    /// size and over-budget flag come first in the memory group, before GPU memory; the managed kinds' (`sound`,
+    /// `music`, `texture` as `assets_texture_entries_*`, `mesh`, then `part`, Q-1657) entries per state, the failures
+    /// per reason and the evictions follow the UI texture cache's counts in the assets group, in `AssetState::ALL`
+    /// and `Reason::ALL` order.
     /// Without the asset manager they are empty.
     #[test]
     fn eng_121_stats_file_has_the_asset_managers_columns_in_the_memory_and_assets_groups() {
@@ -729,19 +791,37 @@ mod tests {
                 "memory_sound_referenced_bytes".into(),
                 "memory_sound_budget_bytes".into(),
                 "memory_sound_over_budget".into(),
+                "memory_stream_charge_bytes".into(),
+                "memory_stream_referenced_bytes".into(),
+                "memory_stream_budget_bytes".into(),
+                "memory_stream_over_budget".into(),
+                "memory_texture_charge_bytes".into(),
+                "memory_texture_referenced_bytes".into(),
+                "memory_texture_budget_bytes".into(),
+                "memory_texture_over_budget".into(),
+                "memory_mesh_charge_bytes".into(),
+                "memory_mesh_referenced_bytes".into(),
+                "memory_mesh_budget_bytes".into(),
+                "memory_mesh_over_budget".into(),
                 "memory_gpu_allocated_bytes".into(),
             ],
         );
-        let states: Vec<String> = AssetState::ALL
-            .iter()
-            .map(|state| format!("assets_sound_{}", state.name()))
-            .collect();
-        after("assets_texture_failed", &states);
+        let states = |kind: &str| -> Vec<String> {
+            AssetState::ALL
+                .iter()
+                .map(|state| format!("assets_{kind}_{}", state.name()))
+                .collect()
+        };
+        after("assets_texture_failed", &states("sound"));
+        after("assets_sound_failed", &states("music"));
+        after("assets_music_failed", &states("texture_entries"));
+        after("assets_texture_entries_failed", &states("mesh"));
+        after("assets_mesh_failed", &states("part"));
         let reasons: Vec<String> = Reason::ALL
             .iter()
             .map(|reason| format!("assets_failures_{}", reason.name()))
             .collect();
-        after("assets_sound_failed", &reasons);
+        after("assets_part_failed", &reasons);
         after("assets_failures_internal", &["assets_evictions".into()]);
 
         // Two sounds that fail `missing`: no release is mounted.

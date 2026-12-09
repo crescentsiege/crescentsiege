@@ -42,6 +42,7 @@ window = 2.5
 window_tolerance = 1.15
 window_jitter = 0.15
 speed_grace = 1.2
+stall_allowance = 1.5
 broadcast_rate = 12
 suspect_count = 8
 suspect_window = 12

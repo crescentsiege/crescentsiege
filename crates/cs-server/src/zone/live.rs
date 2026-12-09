@@ -38,6 +38,27 @@ impl Zone {
         }
     }
 
+    /// NQS-070 (Q-1667, Q-1669): a player holds each `entities.quest_state_bits` bit while its record of the row's
+    /// quest has the row's status, from entering the world (`Stats::project`) and after every record change. Only those
+    /// bits change here; the view gets `EntityState`, the player too for its own entity.
+    pub(super) fn refresh_quest_bits(&mut self) {
+        let bits = &self.simulation.data.quests.state_bits;
+        if bits.is_empty() {
+            return;
+        }
+        let mut changed = Vec::new();
+        for player in self.residents.values_mut() {
+            let state = bits.apply(player.spawn.state, &player.character.state.events.quests);
+            if state != player.spawn.state {
+                player.spawn.state = state;
+                changed.push((player.spawn.id, player.spawn.position));
+            }
+        }
+        for (entity, position) in changed {
+            self.publish_state_at(entity, position);
+        }
+    }
+
     pub(super) async fn step(&mut self) {
         let cap = self.simulation.input_cap;
         let batches: Vec<_> = self
@@ -379,7 +400,8 @@ impl Zone {
         let resident = self.residents.get_mut(&entity).ok_or(ZoneError::Missing)?;
         let before = resident.spawn.position;
         resident.move_to(position, heading);
-        resident.movement.place(self.tick, Instant::now());
+        // Q-1668: placements and applied moves read the same zone clock.
+        resident.movement.place(self.tick, self.tick_at);
         resident.inbox.discard();
         resident.output.send(
             Role::World,
@@ -846,7 +868,7 @@ impl Zone {
     }
 
     pub(super) fn set_gm_level(&mut self, character: CharId, level: GmLevel) -> Result<(), ZoneError> {
-        let tick = self.tick;
+        let (tick, now) = (self.tick, self.tick_at);
         let resident = self.resident_mut(character)?;
         let previous = std::mem::replace(&mut resident.gm_level, level);
         let demoted = previous >= GmLevel::GameMaster && level < GmLevel::GameMaster;
@@ -857,7 +879,7 @@ impl Zone {
         if demoted {
             resident.gm_speed = 1.0;
             let factor = resident.base_speed * super::skills::factor(resident, "move_speed") as f32;
-            resident.movement.revoke_speed(tick, Instant::now(), factor);
+            resident.movement.revoke_speed(tick, now, factor);
             resident.inbox.discard();
             resident.send_stats();
         }

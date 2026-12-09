@@ -1,0 +1,176 @@
+# Release builds: on a v* tag or by hand, run the ci gates and build every platform with tools/release/.
+# The draft GitHub release holds only the launcher downloads and their SHA256SUMS; the folder packages, cs-pack
+# and the server stay workflow artifacts. A maintainer reviews and publishes the draft.
+name: release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # The pinned appimagetool that makes the Linux AppImage, and the AppImage runtime it embeds. Both are
+  # checked against these SHA-256 values before anything runs them.
+  APPIMAGETOOL_URL: https://github.com/AppImage/appimagetool/releases/download/1.9.0/appimagetool-x86_64.AppImage
+  APPIMAGETOOL_SHA256: 46fdd785094c7f6e545b61afcfb0f3d98d8eab243f644b4b17698c01d06083d1
+  # A dated runtime release, not `continuous`: without --runtime-file, appimagetool would download an unpinned
+  # runtime.
+  APPIMAGE_RUNTIME_URL: https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
+  APPIMAGE_RUNTIME_SHA256: 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
+
+jobs:
+  gates:
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: gates
+    strategy:
+      # One platform's failure doesn't cancel the others; the draft job still needs every build.
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86-64
+            os: ubuntu-22.04
+          - platform: windows-x86-64
+            os: windows-2025
+          - platform: linux-aarch64
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    env:
+      # Repository variables. An unset variable arrives as an empty string, which the build scripts unset so
+      # that the launcher's option_env! does not see it.
+      CS_BUILD_URL: ${{ vars.CS_BUILD_URL }}
+      CS_BUILD_KEYS: ${{ vars.CS_BUILD_KEYS }}
+      # The official realm the launcher offers on its first start (LCH-002A).
+      CS_DEFAULT_REALM: ${{ vars.CS_DEFAULT_REALM }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: System packages
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config libasound2-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev xvfb mesa-vulkan-drivers libegl1 libgl1-mesa-dri
+      - name: AppImage tools
+        if: matrix.platform == 'linux-x86-64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends desktop-file-utils file
+          for value in "$APPIMAGETOOL_SHA256" "$APPIMAGE_RUNTIME_SHA256"; do
+            if ! [[ $value =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::APPIMAGETOOL_SHA256 and APPIMAGE_RUNTIME_SHA256 in release.yml must be filled in"
+              exit 1
+            fi
+          done
+          tools="$RUNNER_TEMP/appimage"
+          mkdir -p "$tools/bin"
+          cd "$tools"
+          curl -fsSL --retry 3 -o appimagetool.AppImage "$APPIMAGETOOL_URL"
+          curl -fsSL --retry 3 -o runtime-x86_64 "$APPIMAGE_RUNTIME_URL"
+          printf '%s  %s\n' "$APPIMAGETOOL_SHA256" appimagetool.AppImage "$APPIMAGE_RUNTIME_SHA256" runtime-x86_64 | sha256sum -c -
+          chmod +x appimagetool.AppImage
+          # Unpacked, so the runner needs no FUSE.
+          ./appimagetool.AppImage --appimage-extract > /dev/null
+          printf '#!/bin/sh\nexec "%s/squashfs-root/AppRun" --runtime-file "%s/runtime-x86_64" "$@"\n' "$tools" "$tools" > bin/appimagetool
+          chmod +x bin/appimagetool
+          echo "$tools/bin" >> "$GITHUB_PATH"
+      - name: Toolchain
+        shell: bash
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Build (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: tools/release/build.sh "${{ matrix.platform }}" --out dist
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./tools/release/build.ps1 "${{ matrix.platform }}" -Out dist
+      # Workflow artifacts. Only the launcher downloads become release assets (the draft job); the publish
+      # script fetches the rest with `gh run download`. The folder packages travel as their archives, which
+      # keep the executables' file modes.
+      - name: Upload the launcher download
+        if: matrix.platform != 'linux-aarch64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: launcher-download-${{ matrix.platform }}
+          path: dist/CrescentSiege-*
+          if-no-files-found: error
+      - name: Upload the folder packages
+        if: matrix.platform != 'linux-aarch64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: folders-${{ matrix.platform }}
+          path: |
+            dist/client.${{ matrix.platform }}-*
+            dist/launcher.${{ matrix.platform }}-*
+          if-no-files-found: error
+      - name: Upload cs-pack
+        if: matrix.platform == 'linux-x86-64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cs-pack-linux-x86-64
+          path: dist/cs-pack-*.tar.gz
+          if-no-files-found: error
+      - name: Upload the server
+        if: matrix.platform == 'linux-aarch64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: server-linux-aarch64
+          path: dist/cs-server-*.tar.gz
+          if-no-files-found: error
+
+  draft:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: launcher-download-*
+          path: dist
+          merge-multiple: true
+      - name: Check the release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(tools/release/version.sh)
+          expected=$(printf '%s\n' "CrescentSiege-$version-linux-x86-64.AppImage" "CrescentSiege-$version-windows-x86-64.zip")
+          found=$(cd dist && find . -type f -printf '%P\n' | LC_ALL=C sort)
+          if [[ $found != "$expected" ]]; then
+            printf '::error::expected exactly these release assets:\n%s\nfound:\n%s\n' "$expected" "$found"
+            exit 1
+          fi
+      - run: tools/release/sums.sh dist
+      - name: Draft the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(tools/release/version.sh)
+          target=()
+          if [[ $GITHUB_REF_TYPE == tag ]]; then
+            tag=$GITHUB_REF_NAME
+            if [[ $tag != "v$version" ]]; then
+              echo "::error::tag $tag does not match the crate version $version"
+              exit 1
+            fi
+          else
+            tag="v$version"
+            target=(--target "$GITHUB_SHA")
+          fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft "${target[@]}" \
+            --title "Crescent Siege $version" \
+            --notes "Built from $GITHUB_SHA. Check the downloads against SHA256SUMS." \
+            dist/*

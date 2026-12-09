@@ -157,32 +157,11 @@ fn main() -> ExitCode {
     };
     trace.record(StartupStep::Configuration);
 
-    // ARCH-120 / PLAT-060: initialize platform logging into the logs folder.
-    let log_guard = match cs_platform::log::init(settings.log_settings(paths.logs().to_path_buf())) {
-        Ok(guard) => guard,
-        Err(e) => {
-            eprintln!("{PROGRAM_NAME}: failed to initialize logging: {e}");
-            return ExitCode::FAILURE;
-        }
+    let Some((_log_guard, crash_report)) =
+        start_log_and_crash_handler(&paths, &settings, &setting_options, &mut trace)
+    else {
+        return ExitCode::FAILURE;
     };
-
-    log_guard.log_startup(
-        PROGRAM_NAME,
-        PROGRAM_VERSION,
-        setting_options.is_developer(),
-        setting_options.realm().map(|id| id.as_str()),
-    );
-    trace.record(StartupStep::Logging);
-
-    // ARCH-122 / PLAT-061: install crash handlers before loading content.
-    let mut crash_settings = CrashSettings::new(PROGRAM_NAME, PROGRAM_VERSION, paths.logs());
-    crash_settings.keep = settings.crash_keep;
-    crash::install_panic_hook(crash_settings);
-    // SET-075: what the crash report gives for this session; the frame loop and renderer add the rest.
-    crash::context().set_developer(setting_options.is_developer());
-    crash::context().set_realm(setting_options.realm().map(|id| id.as_str().to_owned()));
-    let crash_report = log_pending_crash_reports(&paths);
-    trace.record(StartupStep::CrashHandler);
 
     // ENG-081: a release build given a developer-only flag says so on standard error and in the log, and exits with
     // code 2 before opening a window.
@@ -228,7 +207,8 @@ fn main() -> ExitCode {
     // ENG-030, ENG-031: the frame loop's F10 holds every rate, `engine.hidden_hz` while minimised or hidden
     // included, so the window wakes the loop at once.
     window_config.background_tick = Duration::from_millis(1);
-    // SET-039: the stored display values or the schema defaults; the profile's defaults follow once it loads.
+    // SET-039: the stored display values or the schema defaults; the profile's defaults follow once it loads. With
+    // the monitors known before the window opens, `ClientApp::initial_mode` sizes a schema default for them (Q-1659).
     window_config.mode = cs_client::settings::display::initial_window(&player_settings.store);
     window_config.app_id = Some("cs-client".into());
     window_config.fixed_windowed_size = true;
@@ -474,20 +454,57 @@ fn audio_output_devices(_: DeviceDetail) -> Result<OutputDevices, String> {
     Err("this build has no audio device support".to_owned())
 }
 
+/// ENG-130 steps 2 and 3. ARCH-120, PLAT-060, SET-073: platform logging into the logs folder, opened by the start-up
+/// record. ARCH-122, PLAT-061, SET-075: the crash handlers, installed before content loads, keeping `crash.keep`
+/// reports. Returns the log's guard and the newest report a previous run has not offered yet (SET-076); `None` when
+/// logging cannot start, which it has said on standard error.
+fn start_log_and_crash_handler(
+    paths: &Paths,
+    settings: &ClientSettings,
+    setting_options: &SettingsOptions,
+    trace: &mut StartupTrace,
+) -> Option<(cs_platform::log::LogGuard, Option<PathBuf>)> {
+    let log_guard = match cs_platform::log::init(settings.log_settings(paths.logs().to_path_buf())) {
+        Ok(guard) => guard,
+        Err(e) => {
+            eprintln!("{PROGRAM_NAME}: failed to initialize logging: {e}");
+            return None;
+        }
+    };
+
+    log_guard.log_startup(
+        PROGRAM_NAME,
+        PROGRAM_VERSION,
+        setting_options.is_developer(),
+        setting_options.realm().map(|id| id.as_str()),
+    );
+    trace.record(StartupStep::Logging);
+
+    let mut crash_settings = CrashSettings::new(PROGRAM_NAME, PROGRAM_VERSION, paths.logs());
+    crash_settings.keep = settings.crash_keep;
+    crash::install_panic_hook(crash_settings);
+    // SET-075: what the crash report gives for this session; the frame loop and renderer add the rest.
+    crash::context().set_developer(setting_options.is_developer());
+    crash::context().set_realm(setting_options.realm().map(|id| id.as_str().to_owned()));
+    let crash_report = log_pending_crash_reports(paths);
+    trace.record(StartupStep::CrashHandler);
+    Some((log_guard, crash_report))
+}
+
+/// SET-076: the newest report a previous run wrote, unless it was offered already; older reports and files the
+/// client did not write are never offered (SET-077).
 fn log_pending_crash_reports(paths: &Paths) -> Option<PathBuf> {
     let logs_dir = paths.logs();
-    match crash::pending_reports(logs_dir) {
-        Ok(reports) if !reports.is_empty() => {
+    match crash::newest_unoffered_report(logs_dir) {
+        Ok(Some(report)) => {
             tracing::warn!(
-                count = reports.len(),
                 folder = %logs_dir.display(),
-                "found {} pending crash report(s); inspect them in {}",
-                reports.len(),
+                "found a pending crash report; inspect it in {}",
                 logs_dir.display(),
             );
-            reports.into_iter().last()
+            Some(report)
         }
-        Ok(_) => None,
+        Ok(None) => None,
         Err(e) => {
             tracing::warn!(
                 error = %e,
@@ -644,6 +661,230 @@ mod tests {
             "{report}"
         );
         assert!(!report.contains("48000 Hz"), "{report}");
+    }
+
+    /// The portable folder of the T-SET-13 child; unset in the parent run.
+    const CRASH_ROOT: &str = "CS_TEST_CLIENT_CRASH_ROOT";
+    /// Set when the T-SET-13 child is to panic after start-up.
+    const CRASH_PANIC: &str = "CS_TEST_CLIENT_CRASH_PANIC";
+    /// A launch token (64 lowercase hex digits) that must not reach a report.
+    const LAUNCH_SECRET: &str = "5e7a13c05e7a13c05e7a13c05e7a13c05e7a13c05e7a13c05e7a13c05e7a13c0";
+    /// A file named like a report that the client did not write.
+    const FOREIGN: &str = "crash-20190101-000000.txt";
+
+    /// Runs the T-SET-13 child once over `root`; returns its exit code and what it printed.
+    fn crash_child(root: &std::path::Path, panic: bool) -> (Option<i32>, String) {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "tests::crash_start_child", "--ignored", "--nocapture"])
+            .env(CRASH_ROOT, root)
+            .env_remove(CRASH_PANIC)
+            .env_remove("RUST_LOG");
+        if panic {
+            command.env(CRASH_PANIC, "1");
+        }
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        (
+            output.status.code(),
+            format!("{stdout}\n--- stderr ---\n{stderr}"),
+        )
+    }
+
+    /// The report the child said start-up found unoffered.
+    fn offered(stdout: &str) -> Option<String> {
+        let line = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("pending report: "))
+            .unwrap_or_else(|| panic!("no start-up line: {stdout}"));
+        (line != "none").then(|| line.to_owned())
+    }
+
+    fn reports(logs: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(logs)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with("crash-") && name.ends_with(".txt") && name != FOREIGN)
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// T-SET-13 (SET-075 to SET-077): a forced panic after the client's own start-up writes a report with every
+    /// listed part, under 1 MiB and free of the launch token, and exits with 101; the next start offers it once; a
+    /// `.seen` file the launcher created suppresses the offer; `crash.keep` reports are kept; foreign files (a
+    /// `test.dmp` in every folder, a report-named file the client did not write) survive.
+    #[test]
+    fn t_set_13_forced_panic_report_offer_once_seen_keep_and_foreign_files() {
+        use std::time::{Duration, SystemTime};
+
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        std::fs::write(root.join("portable.toml"), "").unwrap();
+        let folders = ["settings", "cache", "logs", "screenshots"].map(|name| root.join(name));
+        for folder in [root.to_path_buf()].iter().chain(&folders) {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join("test.dmp"), "foreign dump").unwrap();
+        }
+        let logs = root.join("logs");
+        // Three reports an earlier run wrote, oldest first, and a report-named file the client did not write.
+        let old = [
+            "crash-20200101-000001.txt",
+            "crash-20200101-000002.txt",
+            "crash-20200101-000003.txt",
+        ];
+        for (index, name) in old.iter().enumerate() {
+            let path = logs.join(name);
+            std::fs::write(&path, "=== Crescent Siege Crash Report ===\nprogram: cs-client\n").unwrap();
+            let age = Duration::from_secs(86_400 * (10 - index as u64));
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(SystemTime::now() - age)
+                .unwrap();
+        }
+        std::fs::write(logs.join(FOREIGN), "notes the player keeps here").unwrap();
+
+        // A forced panic: the report, exit code 101; start-up kept `crash.keep` = 2 of the old reports.
+        let (code, stdout) = crash_child(root, true);
+        assert_eq!(code, Some(101), "{stdout}");
+        assert_eq!(offered(&stdout).as_deref(), Some(old[2]), "{stdout}");
+        let found = reports(&logs);
+        let [_, kept, first] = found.as_slice() else {
+            panic!("{found:?}")
+        };
+        assert_eq!(kept, old[2]);
+        let stamp = first
+            .strip_prefix("crash-")
+            .unwrap()
+            .strip_suffix(".txt")
+            .unwrap();
+        assert!(
+            stamp.len() == 15
+                && stamp.bytes().enumerate().all(|(index, byte)| if index == 8 {
+                    byte == b'-'
+                } else {
+                    byte.is_ascii_digit()
+                }),
+            "{first}"
+        );
+        let bytes = std::fs::read(logs.join(first)).unwrap();
+        assert!(bytes.len() < 1024 * 1024);
+        let report = String::from_utf8(bytes).unwrap();
+        for part in [
+            "program: cs-client\n",
+            "\nversion: ",
+            "\nbuild: ",
+            "\ntarget: ",
+            "\ndeveloper: off\n",
+            "\nos: ",
+            "\ncpu: ",
+            "\nlogical_processors: ",
+            "\nmemory: ",
+            "\ngpu_adapter: ",
+            "\ngpu_backend: ",
+            "\ngpu_driver: ",
+            "\ndisplay: ",
+            "\nrealm: synthetic-realm\n",
+            "\nrelease: ",
+            "\nscreen: ",
+            "\nzone: ",
+            "\nframe: ",
+            "\nuptime: ",
+            "\nthread: ",
+            "\nlocation: ",
+            "main.rs",
+            "\npanic: forced panic for T-SET-13\n",
+            "--- Backtrace ---",
+            "--- Recent Log Lines (",
+            "session started",
+        ] {
+            assert!(report.contains(part), "{part:?} missing:\n{report}");
+        }
+        assert!(!report.contains(LAUNCH_SECRET), "{report}");
+
+        // The next start offers it, once: either answer creates its `.seen` file.
+        let (code, stdout) = crash_child(root, false);
+        assert_eq!(code, Some(0), "{stdout}");
+        assert_eq!(offered(&stdout).as_deref(), Some(first.as_str()));
+        crash::mark_shown(&logs.join(first)).unwrap();
+        let (_, stdout) = crash_child(root, false);
+        assert_eq!(offered(&stdout), None);
+
+        // A report the launcher offered (its `.seen` file) is not offered again.
+        let (code, _) = crash_child(root, true);
+        assert_eq!(code, Some(101));
+        let second = reports(&logs)
+            .into_iter()
+            .find(|name| name != first && name != old[2])
+            .unwrap();
+        std::fs::write(logs.join(format!("{second}.seen")), "").unwrap();
+        let (_, stdout) = crash_child(root, false);
+        assert_eq!(offered(&stdout), None);
+
+        // `crash.keep` = 2 holds; nothing the client did not write was deleted or changed.
+        assert_eq!(reports(&logs), {
+            let mut kept = vec![first.clone(), second];
+            kept.sort();
+            kept
+        });
+        assert_eq!(
+            std::fs::read_to_string(logs.join(FOREIGN)).unwrap(),
+            "notes the player keeps here"
+        );
+        for folder in [root.to_path_buf()].iter().chain(&folders) {
+            assert_eq!(
+                std::fs::read_to_string(folder.join("test.dmp")).unwrap(),
+                "foreign dump",
+                "{}",
+                folder.display()
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "runs as a subprocess of t_set_13_forced_panic_report_offer_once_seen_keep_and_foreign_files"]
+    fn crash_start_child() {
+        let Some(root) = std::env::var_os(CRASH_ROOT) else {
+            return;
+        };
+        // The client's own start-up: flags, folders, configuration, then the log and the crash handler.
+        let mut raw: Vec<OsString> = vec![
+            format!("--launch-token={LAUNCH_SECRET}").into(),
+            "--realm".into(),
+            "synthetic-realm".into(),
+            "--portable".into(),
+            root,
+            "--set".into(),
+            "crash.keep=2".into(),
+        ];
+        let token = args::extract_launch_token(&mut raw);
+        assert!(token.is_some());
+        let (setting_options, remaining) = SettingsOptions::extract_unchecked(&raw).unwrap();
+        let options = args::parse(&remaining).unwrap();
+        let paths = options.paths().unwrap();
+        assert!(paths.is_portable());
+        let overrides: Vec<&OsStr> = options.overrides.iter().map(OsString::as_os_str).collect();
+        let loaded = config::registry()
+            .unwrap()
+            .load_with_env(LoadOptions::default(), &Default::default(), &overrides)
+            .unwrap();
+        let settings = ClientSettings::from_config(&loaded).unwrap();
+        let mut trace = StartupTrace::default();
+        let (guard, pending) =
+            start_log_and_crash_handler(&paths, &settings, &setting_options, &mut trace).unwrap();
+        let pending = pending.map_or_else(
+            || "none".to_owned(),
+            |path| path.file_name().unwrap().to_string_lossy().into_owned(),
+        );
+        println!("pending report: {pending}");
+        tracing::info!("synthetic start-up done");
+        if std::env::var_os(CRASH_PANIC).is_some() {
+            panic!("forced panic for T-SET-13");
+        }
+        drop((guard, token));
     }
 
     /// Where the child test process writes its reports; unset in the parent run.

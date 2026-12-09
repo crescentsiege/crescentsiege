@@ -9,7 +9,7 @@ use toml::{Table, Value};
 
 use super::{Audience, Effect, Flow, Placement, Run, Window, Zone, args, boolean, integer, text, values};
 use crate::inventory::{ItemError, ItemOutcome, ItemPlayer, balance, check_weight, initial_item, log, take};
-use crate::zone::ZoneSession;
+use crate::zone::{ZoneSession, party_award::LevelGain};
 
 impl Run<'_> {
     pub(super) fn action(&mut self, op: &Table, depth: usize) -> Flow {
@@ -373,14 +373,20 @@ impl Run<'_> {
                 break;
             }
             self.derive();
+            let level = self.character.state.level;
             if !stats.grants_level_rewards(&self.character.state) {
+                self.level_gains.push(LevelGain {
+                    level,
+                    stat_points: false,
+                });
                 continue;
             }
             let character = self.character_rule_view();
             let call = super::super::rules::M6Call::LevelRewards {
                 character: &character,
-                new_level: self.character.state.level,
+                new_level: level,
             };
+            let mut stat_points = false;
             if let Ok(Some(rewards)) = self.zone.rules.call(call, &self.zone.npcs.rng) {
                 stats.add_level_rewards(
                     &mut self.character,
@@ -388,7 +394,9 @@ impl Run<'_> {
                     &mut self.stats,
                     &rewards,
                 );
+                stat_points = crate::zone::progression::awards_stat_points(&rewards);
             }
+            self.level_gains.push(LevelGain { level, stat_points });
             if stats.refill_on_level && self.player.alive() {
                 self.character.state.hp = self.rule_stats.hp_max;
                 self.character.state.mp = self.rule_stats.mp_max;

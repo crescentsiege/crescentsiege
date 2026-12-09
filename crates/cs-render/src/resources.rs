@@ -156,16 +156,23 @@ impl<T> UploadQueue<T> {
 /// (F3's apply loop, the UI texture cache, the world's texture and mesh caches), so together they stay within one
 /// budget (Q-1650). Each upload job is checked before it is written and is written whole or waits; the frame's first
 /// job, taken while nothing has been spent, goes even when it alone exceeds the budget, so uploads always progress.
+/// It also counts what the frame wrote outside the budget, so that [`Self::uploaded`] is the frame's one upload
+/// total (ENG-121, Q-1653).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UploadBudget {
     budget: usize,
     spent: usize,
+    outside: usize,
 }
 
 impl UploadBudget {
     /// A frame's budget of `budget` bytes, nothing spent yet.
     pub const fn new(budget: usize) -> Self {
-        Self { budget, spent: 0 }
+        Self {
+            budget,
+            spent: 0,
+            outside: 0,
+        }
     }
 
     /// The frame's budget in bytes.
@@ -192,6 +199,80 @@ impl UploadBudget {
     pub fn spend(&mut self, bytes: usize) {
         self.spent = self.spent.saturating_add(bytes);
     }
+
+    /// Counts `bytes` the frame wrote outside the budget: a blocking load's uploads, which a cache writes with its
+    /// own budget until the asset is resident ([`UploadQueue::upload_frame`]). They do not change what the frame may
+    /// still take, only [`Self::uploaded`].
+    pub fn count_outside(&mut self, bytes: usize) {
+        self.outside = self.outside.saturating_add(bytes);
+    }
+
+    /// Every byte the frame uploaded: what its jobs took from the budget and what it wrote outside it (ENG-121, the
+    /// statistics' upload bytes this frame, Q-1653).
+    pub fn uploaded(&self) -> usize {
+        self.spent.saturating_add(self.outside)
+    }
+}
+
+/// A texture or mesh cache's load work for one asset: reading its bytes, then transcoding a texture's levels or
+/// decoding a mesh's buffers, ending with the result sent to the cache that made it (ENG-042, ENG-060). A cache whose
+/// host schedules its loads hands the job over (the cache's ledger, [`Scheduled`]), and the host runs it on its own
+/// worker pool (ENG-040); a cache whose host does not runs it on worker threads of its own. A job dropped without
+/// being run (a held load released, a cancelled task, a pool that has quit) tells its cache so, as a failure of the
+/// load it was, so that nothing waits for it.
+pub struct LoadJob {
+    /// The work: given `true` it runs, given `false` it tells the cache that it was dropped unrun.
+    work: Option<Box<dyn FnOnce(bool) + Send>>,
+}
+
+impl LoadJob {
+    pub(crate) fn new(work: impl FnOnce(bool) + Send + 'static) -> Self {
+        Self {
+            work: Some(Box::new(work)),
+        }
+    }
+
+    /// Runs the job on the calling thread, a worker's. A panic inside it is caught and reported to the cache as the
+    /// load's failure.
+    pub fn run(mut self) {
+        if let Some(work) = self.work.take() {
+            work(true);
+        }
+    }
+
+    /// Drops the job without telling its cache: for a cache that fails the load itself.
+    pub(crate) fn forget(mut self) {
+        self.work = None;
+    }
+}
+
+impl Drop for LoadJob {
+    fn drop(&mut self) {
+        if let Some(work) = self.work.take() {
+            work(false);
+        }
+    }
+}
+
+impl std::fmt::Debug for LoadJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoadJob")
+            .field("pending", &self.work.is_some())
+            .finish()
+    }
+}
+
+/// What a cache's ledger did with the load of a new entry ([`LoadJob`]).
+#[derive(Debug)]
+pub enum Scheduled {
+    /// The host took the job: it runs it on its worker pool when its scheduling allows (ENG-044, ENG-065), or drops
+    /// it, which tells the cache.
+    Taken,
+    /// The request has no entry: the host refused it (ENG-065's `limit`). The cache fails the load without running
+    /// the job; the handles read failed.
+    Refused(LoadJob),
+    /// The host does not schedule loads: the cache runs the job on its own workers.
+    Own(LoadJob),
 }
 
 #[cfg(test)]
@@ -281,6 +362,18 @@ mod tests {
     }
 
     /// Uploads one queue's jobs within `frame` and returns them.
+    /// ENG-121, Q-1653: bytes written outside the budget (a blocking load's) count in the frame's upload total but
+    /// not against what the frame may still take.
+    #[test]
+    fn eng_121_bytes_written_outside_the_budget_count_in_the_total_only() {
+        let mut frame = UploadBudget::new(16);
+        frame.spend(10);
+        frame.count_outside(100);
+        assert_eq!((frame.spent(), frame.left(), frame.uploaded()), (10, 6, 110));
+        assert!(frame.admits(6));
+        assert!(!frame.admits(7));
+    }
+
     fn draw(queue: &mut UploadQueue<usize>, frame: &mut UploadBudget) -> Vec<usize> {
         let mut jobs = Vec::new();
         let spent = frame.spent();

@@ -264,7 +264,9 @@ impl Limits {
     ///   server-wide slot and a per-address slot.
     /// - `TcpPeer { trusted_proxy: true }`: a listed proxy. It takes only a server-wide
     ///   slot; it is checked against the block list file but never limited per address.
-    /// - `ForwardedClient`: the client behind a listed proxy. It takes a per-address slot.
+    /// - `ForwardedClient`: the client behind a listed proxy. It takes a per-address slot,
+    ///   unless the proxy names its own address (a connection of the proxy's own, such as a
+    ///   health check that carries its addresses), which takes nothing more.
     ///
     /// Refusals because of the block list, an automatic block, the server-wide limit
     /// or a full table do not create table entries; they are counted in one
@@ -295,6 +297,14 @@ impl Limits {
                     state
                         .admit_address(ip, key, true, now, &mut lines)
                         .map(|()| (true, Some(key)))
+                }
+                // The listed proxy names itself: a connection of its own, such as a health
+                // check that carries the check connection's addresses. It was admitted as the
+                // proxy at `TcpPeer`, and a listed proxy is never limited per address.
+                AdmissionStage::ForwardedClient
+                    if peer.client.ip().to_canonical() == peer.transport.ip().to_canonical() =>
+                {
+                    Ok((false, None))
                 }
                 AdmissionStage::ForwardedClient => {
                     let ip = peer.client.ip().to_canonical();

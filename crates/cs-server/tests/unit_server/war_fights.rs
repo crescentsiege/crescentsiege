@@ -241,6 +241,735 @@ async fn war_040_042_043_kills_count_once_and_apply_clamped_points_and_money() {
     world.end().await;
 }
 
+const PARTY_AWARD_RULES: &str = r#"
+return {
+    regen = function() return { hp = 0, mp = 0 } end,
+    hit_chance = function() return "normal" end,
+    damage = function() return {hp = 100, mp = 0, attacker_hp = 0, attacker_mp = 0, stun = 0} end,
+    kill_points = function(context)
+        local awards = {}
+        for _, member in ipairs(context.party.members) do
+            if not member.same_zone then
+                table.insert(awards, {player = member.id, amount = 3})
+            end
+        end
+        return awards
+    end,
+}
+"#;
+
+/// WAR-042: a kill award for a character that is changing zone (here the killer's party member,
+/// out of the killer's zone) is held with its session and applied once when it arrives on its new
+/// zone: national points raised, `SelfStats` after `ZoneEntered`, and stored.
+#[tokio::test]
+async fn war_042_kill_award_for_a_character_changing_zone_applies_on_arrival_once() {
+    let _timed = Timed::start("war_042_arrival");
+    let content = Content::new()
+        .part("war", KILL_WAR)
+        .rules(PARTY_AWARD_RULES)
+        .file("tables/zones.toml", &zone_rows("hostility = 2\n"))
+        .file(
+            "tables/hostility.toml",
+            "[[row]]\nid = 2\nplayers = 'other_nation'\n",
+        )
+        .file("tables/stats.toml", STANDING_STATS);
+    let world = World::start(content).await;
+    let killer = fighter(&world, "Killer", 1, 1, 0, GmLevel::Player).await;
+    let victim = fighter(&world, "Victim", 2, 1, 0, GmLevel::Player).await;
+    let mover = fighter(&world, "Mover", 1, 1, 0, GmLevel::GameMaster).await;
+    let (mut a, a_entity, _) = world.join("Killer", killer).await;
+    let (_b, b_entity, _) = world.join("Victim", victim).await;
+    let (mut m, _, _) = world.join("Mover", mover).await;
+    a.party_invite(p::PartyInvite { name: "Mover".into() }).unwrap();
+    next(&mut m, |message| matches!(message, S::PartyInvited(_))).await;
+    m.party_answer(p::PartyAnswer {
+        from: killer.0,
+        accept: true,
+        blocked: false,
+    })
+    .unwrap();
+    next(&mut a, |message| matches!(message, S::PartyInfo(_))).await;
+
+    // Mover leaves zone 1 and does not load zone 2 yet.
+    m.gm_command("zone 2").unwrap();
+    next(
+        &mut m,
+        |message| matches!(message, S::ZoneChange(change) if change.zone == 2),
+    )
+    .await;
+    a.attack_start(b_entity).unwrap();
+    tick_until(
+        &world,
+        &mut a,
+        a_entity,
+        |message| matches!(message, S::Death(death) if death.id == b_entity),
+    )
+    .await;
+    zone_barrier(&mut a, a_entity).await;
+
+    m.send(p::ClientMessage::ZoneReady(p::ZoneReady { zone: 2 }))
+        .unwrap();
+    let seen = until(
+        &mut m,
+        |message| matches!(message, S::SelfStats(stats) if points(stats).0 == Some(7)),
+    )
+    .await;
+    let entered = seen
+        .iter()
+        .position(|message| matches!(message, S::ZoneEntered(entered) if entered.zone == 2))
+        .unwrap_or_else(|| panic!("no ZoneEntered before the award: {seen:?}"));
+    // On arrival 4 national points, then 4 + 3.
+    let arrival = seen[..entered].iter().rev().find_map(|message| match message {
+        S::SelfStats(stats) => Some(points(stats)),
+        _ => None,
+    });
+    let month = i64::try_from(arrival.and_then(|(_, month)| month).unwrap_or(0)).unwrap();
+    assert_eq!(arrival.map(|(points, _)| points), Some(Some(4)), "{seen:?}");
+    let seen = session_barrier(&mut m).await;
+    assert!(
+        !seen.iter().any(|message| matches!(message, S::SelfStats(_))),
+        "{seen:?}"
+    );
+    assert!(matches!(
+        m.logout().await.unwrap(),
+        cs_bot::LeaveAnswer::Disconnected(_)
+    ));
+    let saved = world.saved(mover).await;
+    assert_eq!(
+        (saved.standing.points, saved.standing.points_month),
+        (7, month + 3)
+    );
+    drop(a);
+    world.end().await;
+}
+
+const BUSY_AWARD_RULES: &str = r#"
+return {
+    regen = function() return { hp = 0, mp = 0 } end,
+    hit_chance = function() return "normal" end,
+    damage = function() return {hp = 100, mp = 0, attacker_hp = 0, attacker_mp = 0, stun = 0} end,
+    kill_points = function(context)
+        return {{player = context.killer.character_id, amount = 3}}
+    end,
+}
+"#;
+
+/// What [`kill_during_pending_write`] leaves running.
+struct PendingKill {
+    killer: (Bot, EntityId, CharId),
+    /// Killer's monthly points on entry.
+    month: u64,
+    /// The bots of Victim and of the game master whose `event` command waits for the write.
+    others: (Bot, Bot),
+}
+
+/// Killer (4 national points) and Victim on zone 1, joined, with an event write of Killer's
+/// (event 74 gives it 5 money, run by a game master's `event 74 Killer`) held pending by the
+/// zone's test hook; then Killer kills Victim and the zone has answered since.
+async fn kill_during_pending_write(world: &World) -> PendingKill {
+    let admin = fighter(world, "Admin", 1, 1, 0, GmLevel::Administrator).await;
+    let killer = fighter(world, "Killer", 1, 1, 0, GmLevel::Player).await;
+    let victim = fighter(world, "Victim", 2, 1, 0, GmLevel::Player).await;
+    let (gm, _, _) = world.join("Admin", admin).await;
+    let (mut a, a_entity, entry) = world.join("Killer", killer).await;
+    let (b, b_entity, _) = world.join("Victim", victim).await;
+    let (points_on_entry, month) = points(entry.stats.as_ref().expect("SelfStats on entry"));
+    assert_eq!(points_on_entry, Some(4));
+
+    world.zone(CombatTestCommand::HoldEventWrites(true)).await;
+    gm.gm_command("event 74 Killer").unwrap();
+    let server = world.server();
+    timeout(WATCHDOG, async {
+        while server.test_item_transfers(WORLD, 1, killer, None).await != Some((true, false)) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the event write did not become pending");
+
+    a.attack_start(b_entity).unwrap();
+    let mut seen = tick_until(
+        world,
+        &mut a,
+        a_entity,
+        |message| matches!(message, S::Death(death) if death.id == b_entity),
+    )
+    .await;
+    world.tick(1).await.unwrap();
+    seen.extend(zone_barrier(&mut a, a_entity).await);
+    // The award waits for the write: nothing of it is applied or stored yet.
+    assert!(
+        !seen.iter().any(|message| matches!(message, S::SelfStats(_))),
+        "{seen:?}"
+    );
+    assert_eq!(
+        server.test_item_transfers(WORLD, 1, killer, None).await,
+        Some((true, false))
+    );
+    assert_eq!(world.saved(killer).await.standing.points, 4);
+    PendingKill {
+        killer: (a, a_entity, killer),
+        month: month.unwrap_or(0),
+        others: (b, gm),
+    }
+}
+
+/// The game master's `event` command answers once the event's write has finished.
+async fn event_answered(gm: &mut Bot) {
+    message(gm, |message| match message {
+        S::GmResult(result) => {
+            assert!(result.ok, "{result:?}");
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+}
+
+fn event_files(content: Content) -> Content {
+    content.file(
+        "events/global.csevt",
+        "format=1\n[[event]]\nid=74\ndo=[{op='give_money',amount=5}]\n",
+    )
+}
+
+/// WAR-042: a kill award for a character whose event write is pending is not dropped (as
+/// `InventoryBusy`) nor applied over the write: it waits with the character's world session and
+/// is applied once after the write has finished, with `SelfStats` and stored together with the
+/// event's money.
+#[tokio::test]
+async fn war_042_kill_award_during_a_pending_event_write_applies_once_after_it() {
+    let _timed = Timed::start("war_042_pending_write");
+    let content = event_files(
+        Content::new()
+            .part("war", KILL_WAR)
+            .rules(BUSY_AWARD_RULES)
+            .file("tables/zones.toml", &zone_rows("hostility = 2\n"))
+            .file(
+                "tables/hostility.toml",
+                "[[row]]\nid = 2\nplayers = 'other_nation'\n",
+            )
+            .file("tables/stats.toml", STANDING_STATS),
+    );
+    let world = World::start(content).await;
+    let PendingKill {
+        killer: (mut a, a_entity, killer),
+        month,
+        others: (b, mut gm),
+    } = kill_during_pending_write(&world).await;
+
+    world.zone(CombatTestCommand::HoldEventWrites(false)).await;
+    event_answered(&mut gm).await;
+    let mut seen = until(
+        &mut a,
+        |message| matches!(message, S::SelfStats(stats) if points(stats).0 == Some(7)),
+    )
+    .await;
+    // Applied once: nothing more follows, neither another `SelfStats` nor a second 3 points.
+    world.tick(1).await.unwrap();
+    seen.extend(zone_barrier(&mut a, a_entity).await);
+    seen.extend(session_barrier(&mut a).await);
+    let stats: Vec<_> = seen
+        .iter()
+        .filter_map(|message| match message {
+            S::SelfStats(stats) => Some(points(stats)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stats, [(Some(7), Some(month + 3))], "{seen:?}");
+
+    assert!(matches!(
+        a.logout().await.unwrap(),
+        cs_bot::LeaveAnswer::Disconnected(_)
+    ));
+    let saved = world.saved(killer).await;
+    assert_eq!(
+        (saved.standing.points, saved.standing.points_month, saved.money),
+        (7, i64::try_from(month).unwrap() + 3, 5)
+    );
+    drop((b, gm));
+    world.end().await;
+}
+
+/// WAR-042: a character that leaves the world while its kill award waits for its pending event
+/// write gets the award through storage: once the write has finished and the character is gone
+/// the stored character has the points (once), and they are there when it logs back in.
+#[tokio::test]
+async fn war_042_kill_award_waiting_on_a_write_reaches_a_character_that_left_through_storage() {
+    let _timed = Timed::start("war_042_pending_write_left");
+    let content = event_files(
+        Content::new()
+            .part("war", KILL_WAR)
+            .rules(BUSY_AWARD_RULES)
+            .file("tables/zones.toml", &zone_rows("hostility = 2\n"))
+            .file(
+                "tables/hostility.toml",
+                "[[row]]\nid = 2\nplayers = 'other_nation'\n",
+            )
+            .file("tables/stats.toml", STANDING_STATS),
+    );
+    let world = World::start(content).await;
+    let PendingKill {
+        killer: (a, _, killer),
+        month,
+        others: (b, mut gm),
+    } = kill_during_pending_write(&world).await;
+
+    // The departure waits for the write; the award stays held through it.
+    drop(a);
+    let server = world.server();
+    timeout(WATCHDOG, async {
+        while server.test_item_transfers(WORLD, 1, killer, None).await != Some((true, true)) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the character did not start leaving");
+    world.zone(CombatTestCommand::HoldEventWrites(false)).await;
+    event_answered(&mut gm).await;
+    let saved = timeout(WATCHDOG, async {
+        loop {
+            let saved = world.saved(killer).await;
+            if saved.standing.points != 4 {
+                return saved;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the award did not reach the stored character");
+    assert_eq!(
+        (saved.standing.points, saved.standing.points_month, saved.money),
+        (7, i64::try_from(month).unwrap() + 3, 5)
+    );
+
+    let (mut a, _, entry) = world.rejoin("Killer", killer).await;
+    assert_eq!(
+        points(entry.stats.as_ref().expect("SelfStats on entry")),
+        (Some(7), Some(month + 3))
+    );
+    let seen = session_barrier(&mut a).await;
+    assert!(
+        !seen.iter().any(|message| matches!(message, S::SelfStats(_))),
+        "{seen:?}"
+    );
+    assert!(matches!(
+        a.logout().await.unwrap(),
+        cs_bot::LeaveAnswer::Disconnected(_)
+    ));
+    assert_eq!(world.saved(killer).await.standing.points, 7);
+    drop((b, gm));
+    world.end().await;
+}
+
+const OFFLINE_AWARD_RULES: &str = r#"
+-- Absent is created right after Killer, so its id is Killer's plus one.
+local function absent(context)
+    return tostring(tonumber(context.killer.character_id) + 1)
+end
+return {
+    regen = function() return { hp = 0, mp = 0 } end,
+    hit_chance = function() return "normal" end,
+    damage = function() return {hp = 100, mp = 0, attacker_hp = 0, attacker_mp = 0, stun = 0} end,
+    kill_points = function(context)
+        return {{player = absent(context), amount = 5}, {player = context.killer.character_id, amount = 3}}
+    end,
+    kill_money = function(context)
+        return {{player = absent(context), amount = 7}, {player = context.killer.character_id, amount = 2}}
+    end,
+}
+"#;
+
+/// WAR-042 (Q-1671): a kill award for a character that is offline when the award is made is
+/// dropped and logged, its points and its money alike: nothing reaches the stored character, then
+/// or at its next login. The other recipients of the same kill are applied.
+#[tokio::test]
+async fn war_042_kill_award_for_a_character_offline_when_made_is_dropped() {
+    let _timed = Timed::start("war_042_offline_when_made");
+    let content = Content::new()
+        .part("war", KILL_WAR)
+        .rules(OFFLINE_AWARD_RULES)
+        .file("tables/zones.toml", &zone_rows("hostility = 2\n"))
+        .file(
+            "tables/hostility.toml",
+            "[[row]]\nid = 2\nplayers = 'other_nation'\n",
+        )
+        .file("tables/stats.toml", STANDING_STATS);
+    let world = World::start(content).await;
+    let killer = fighter(&world, "Killer", 1, 1, 0, GmLevel::Player).await;
+    let absent = fighter(&world, "Absent", 1, 1, 0, GmLevel::Player).await;
+    assert_eq!(absent.0, killer.0 + 1, "the rules name Absent by Killer's id");
+    let victim = fighter(&world, "Victim", 2, 1, 0, GmLevel::Player).await;
+    let absent_before = world.saved(absent).await;
+    let (mut a, a_entity, entry) = world.join("Killer", killer).await;
+    let month = points(entry.stats.as_ref().expect("SelfStats on entry"))
+        .1
+        .unwrap_or(0);
+    let (b, b_entity, _) = world.join("Victim", victim).await;
+
+    a.attack_start(b_entity).unwrap();
+    let mut seen = tick_until(
+        &world,
+        &mut a,
+        a_entity,
+        |message| matches!(message, S::SelfStats(stats) if points(stats).0 == Some(7)),
+    )
+    .await;
+    world.tick(1).await.unwrap();
+    seen.extend(zone_barrier(&mut a, a_entity).await);
+    assert!(
+        seen.iter()
+            .any(|message| matches!(message, S::Death(death) if death.id == b_entity)),
+        "{seen:?}"
+    );
+    assert!(matches!(
+        a.logout().await.unwrap(),
+        cs_bot::LeaveAnswer::Disconnected(_)
+    ));
+    let saved = world.saved(killer).await;
+    assert_eq!(
+        (saved.standing.points, saved.standing.points_month, saved.money),
+        (7, i64::try_from(month).unwrap() + 3, 2)
+    );
+
+    let saved = world.saved(absent).await;
+    assert_eq!(
+        (saved.standing, saved.money),
+        (absent_before.standing, absent_before.money)
+    );
+    let (mut c, _, entry) = world.join("Absent", absent).await;
+    assert_eq!(
+        points(entry.stats.as_ref().expect("SelfStats on entry")).0,
+        Some(4)
+    );
+    assert!(matches!(
+        c.logout().await.unwrap(),
+        cs_bot::LeaveAnswer::Disconnected(_)
+    ));
+    let saved = world.saved(absent).await;
+    assert_eq!((saved.standing.points, saved.money), (4, 0));
+    drop(b);
+    world.end().await;
+}
+
+/// Waits until `ready` accepts the race gates' state (offline writes waiting, offline writes
+/// finished, selections waiting).
+async fn award_race_until(world: &World, ready: impl Fn((usize, usize, usize)) -> bool) {
+    let server = world.server();
+    timeout(WATCHDOG, async {
+        while !ready(server.test_award_race(None, None).expect("a simulation")) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the award race gates did not reach the state");
+}
+
+/// [`kill_during_pending_write`] with the offline-write gate closed, then Killer leaves the world
+/// with the award held; once the write has finished, the award's offline write waits at the gate
+/// and nothing of it is stored. Killer's id, its monthly points on entry, and Victim's and the
+/// game master's bots.
+async fn award_waiting_offline(world: &World) -> (CharId, u64, (Bot, Bot)) {
+    let server = world.server();
+    server.test_award_race(Some(true), None).expect("a simulation");
+    let PendingKill {
+        killer: (a, _, killer),
+        month,
+        others: (b, mut gm),
+    } = kill_during_pending_write(world).await;
+    drop(a);
+    timeout(WATCHDOG, async {
+        while server.test_item_transfers(WORLD, 1, killer, None).await != Some((true, true)) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the character did not start leaving");
+    world.zone(CombatTestCommand::HoldEventWrites(false)).await;
+    event_answered(&mut gm).await;
+    award_race_until(world, |(waiting, _, _)| waiting == 1).await;
+    let saved = world.saved(killer).await;
+    assert_eq!((saved.standing.points, saved.money), (4, 5));
+    (killer, month, (b, gm))
+}
+
+/// After a re-login raced a held award's offline write: `bot` gets the award's `SelfStats`
+/// (7 national points, monthly points + 3) exactly once, and once it logs out the stored
+/// character has the award once, beside the event's 5 money.
+async fn award_applied_once(world: &World, killer: CharId, month: u64, (mut a, a_entity): (Bot, EntityId)) {
+    let mut seen = until(
+        &mut a,
+        |message| matches!(message, S::SelfStats(stats) if points(stats).0 == Some(7)),
+    )
+    .await;
+    award_race_until(world, |(_, finished, _)| finished == 1).await;
+    world.tick(1).await.unwrap();
+    seen.extend(zone_barrier(&mut a, a_entity).await);
+    seen.extend(session_barrier(&mut a).await);
+    let stats: Vec<_> = seen
+        .iter()
+        .filter_map(|message| match message {
+            S::SelfStats(stats) => Some(points(stats)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stats, [(Some(7), Some(month + 3))], "{seen:?}");
+    assert!(matches!(
+        a.logout().await.unwrap(),
+        cs_bot::LeaveAnswer::Disconnected(_)
+    ));
+    let saved = world.saved(killer).await;
+    assert_eq!(
+        (saved.standing.points, saved.standing.points_month, saved.money),
+        (7, i64::try_from(month).unwrap() + 3, 5)
+    );
+}
+
+/// WAR-042 (Q-1671): a held kill award whose character left the world, and is back in it before
+/// the award's offline write runs, is not dropped as busy: it goes to the new world session, whose
+/// zone applies it once, with `SelfStats` and stored.
+#[tokio::test]
+async fn war_042_held_award_for_a_character_back_in_the_world_applies_once() {
+    let _timed = Timed::start("war_042_back_in_world");
+    let content = event_files(
+        Content::new()
+            .part("war", KILL_WAR)
+            .rules(BUSY_AWARD_RULES)
+            .file("tables/zones.toml", &zone_rows("hostility = 2\n"))
+            .file(
+                "tables/hostility.toml",
+                "[[row]]\nid = 2\nplayers = 'other_nation'\n",
+            )
+            .file("tables/stats.toml", STANDING_STATS),
+    );
+    let world = World::start(content).await;
+    let (killer, month, others) = award_waiting_offline(&world).await;
+
+    let (a, a_entity, entry) = world.rejoin("Killer", killer).await;
+    assert_eq!(
+        points(entry.stats.as_ref().expect("SelfStats on entry")),
+        (Some(4), Some(month))
+    );
+    world.server().test_award_race(Some(false), None);
+    award_applied_once(&world, killer, month, (a, a_entity)).await;
+    drop(others);
+    world.end().await;
+}
+
+/// WAR-042 (Q-1671): a held kill award whose character left the world, and is being selected
+/// again when the award's offline write runs, is kept for the session that selection registers:
+/// the zone it enters applies it once, with `SelfStats` and stored.
+#[tokio::test]
+async fn war_042_held_award_for_a_character_selected_again_applies_once() {
+    let _timed = Timed::start("war_042_selected_again");
+    let content = event_files(
+        Content::new()
+            .part("war", KILL_WAR)
+            .rules(BUSY_AWARD_RULES)
+            .file("tables/zones.toml", &zone_rows("hostility = 2\n"))
+            .file(
+                "tables/hostility.toml",
+                "[[row]]\nid = 2\nplayers = 'other_nation'\n",
+            )
+            .file("tables/stats.toml", STANDING_STATS),
+    );
+    let world = World::start(content).await;
+    let (killer, month, others) = award_waiting_offline(&world).await;
+
+    let server = world.server();
+    server.test_award_race(None, Some(true));
+    let ((a, a_entity, entry), ()) = tokio::join!(world.rejoin("Killer", killer), async {
+        award_race_until(&world, |(_, _, selecting)| selecting == 1).await;
+        server.test_award_race(Some(false), None);
+        award_race_until(&world, |(_, finished, _)| finished == 1).await;
+        // Nothing was written while the character was being selected.
+        assert_eq!(world.saved(killer).await.standing.points, 4);
+        server.test_award_race(None, Some(false));
+    });
+    assert_eq!(
+        points(entry.stats.as_ref().expect("SelfStats on entry")),
+        (Some(4), Some(month))
+    );
+    award_applied_once(&world, killer, month, (a, a_entity)).await;
+    drop(others);
+    world.end().await;
+}
+
+/// The content of the held award tests: [`KILL_WAR`], [`BUSY_AWARD_RULES`] and event 74.
+fn busy_award_content() -> Content {
+    event_files(
+        Content::new()
+            .part("war", KILL_WAR)
+            .rules(BUSY_AWARD_RULES)
+            .file("tables/zones.toml", &zone_rows("hostility = 2\n"))
+            .file(
+                "tables/hostility.toml",
+                "[[row]]\nid = 2\nplayers = 'other_nation'\n",
+            )
+            .file("tables/stats.toml", STANDING_STATS),
+    )
+}
+
+/// Killer's own selection of `killer`, made to fail once it is listed as selecting and has
+/// loaded the character, as a selection that fails before entering the world does: it ends
+/// without registering a session, and the server closes the connection.
+async fn failing_selection(world: &World, killer: CharId) -> Bot {
+    assert!(world.server().test_fail_next_selection(killer));
+    world.selecting("Killer", killer).await
+}
+
+/// Waits until `ready` accepts the round gate's state (offline writes waiting to hand awards
+/// back, selections ended without registering).
+async fn hand_back_until(world: &World, ready: impl Fn((usize, usize)) -> bool) {
+    let server = world.server();
+    timeout(WATCHDOG, async {
+        while !ready(server.test_award_hand_back(None).expect("a simulation")) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the hand-back gate did not reach the state");
+}
+
+/// WAR-042 (Q-1671): a held kill award handed to a selection of its character that then fails
+/// before entering the world (here, the owner's own selection, failed by the test hook after it
+/// has loaded the character) goes back to an offline write, which stores it once; the next login
+/// finds it stored and applies nothing more.
+#[tokio::test]
+async fn war_042_held_award_handed_to_an_abandoned_selection_is_stored_once() {
+    let _timed = Timed::start("war_042_abandoned_selection");
+    let world = World::start(busy_award_content()).await;
+    let (killer, month, others) = award_waiting_offline(&world).await;
+
+    let server = world.server();
+    server.test_award_race(None, Some(true));
+    let mut failing = failing_selection(&world, killer).await;
+    award_race_until(&world, |(_, _, selecting)| selecting == 1).await;
+    // The offline write finds the character selected and hands the award to the selection.
+    server.test_award_race(Some(false), None);
+    award_race_until(&world, |(_, finished, _)| finished == 1).await;
+    server.test_award_race(Some(true), None);
+    assert_eq!(world.saved(killer).await.standing.points, 4);
+
+    // The selection fails: the award goes back to an offline write, which waits at the gate.
+    server.test_award_race(None, Some(false));
+    assert_eq!(closed(&mut failing).await, p::DisconnectReason::Other);
+    hand_back_until(&world, |(_, abandoned)| abandoned == 1).await;
+    award_race_until(&world, |(waiting, finished, _)| (waiting, finished) == (1, 1)).await;
+    assert_eq!(world.saved(killer).await.standing.points, 4);
+    server.test_award_race(Some(false), None);
+    award_race_until(&world, |(_, finished, _)| finished == 2).await;
+    let saved = world.saved(killer).await;
+    assert_eq!(
+        (saved.standing.points, saved.standing.points_month, saved.money),
+        (7, i64::try_from(month).unwrap() + 3, 5)
+    );
+
+    let (mut a, a_entity, entry) = world.rejoin("Killer", killer).await;
+    assert_eq!(
+        points(entry.stats.as_ref().expect("SelfStats on entry")),
+        (Some(7), Some(month + 3))
+    );
+    world.tick(1).await.unwrap();
+    let mut seen = zone_barrier(&mut a, a_entity).await;
+    seen.extend(session_barrier(&mut a).await);
+    assert!(
+        !seen.iter().any(|message| matches!(message, S::SelfStats(_))),
+        "{seen:?}"
+    );
+    assert!(matches!(
+        a.logout().await.unwrap(),
+        cs_bot::LeaveAnswer::Disconnected(_)
+    ));
+    let saved = world.saved(killer).await;
+    assert_eq!(
+        (saved.standing.points, saved.standing.points_month, saved.money),
+        (7, i64::try_from(month).unwrap() + 3, 5)
+    );
+    assert_eq!(server.test_award_race(None, None), Some((0, 2, 0)));
+    drop(others);
+    world.end().await;
+}
+
+/// The rounds an offline write writes again after the login it found had ended first (the
+/// server's cap, which this test does not change).
+const OFFLINE_AWARD_ROUNDS: usize = 16;
+
+/// WAR-042 (Q-1671): an offline write that finds its character selected each time it tries,
+/// and the selection ended each time before the award could be handed to it, writes again
+/// [`OFFLINE_AWARD_ROUNDS`] times; then the award is dropped with a warning, not applied:
+/// nothing is stored, then or at the next login.
+#[tokio::test]
+async fn war_042_held_award_dropped_after_the_offline_write_rounds_run_out() {
+    let _timed = Timed::start("war_042_rounds_run_out");
+    let audit = super::gm_commands::Audit::default();
+    let _log = tracing::subscriber::set_default(audit.subscriber("cs_server::zone::war_hooks::kills"));
+    let world = World::start(busy_award_content()).await;
+    let (killer, month, others) = award_waiting_offline(&world).await;
+
+    let server = world.server();
+    server.test_award_hand_back(Some(true));
+    server.test_award_race(None, Some(true));
+    for round in 1..=OFFLINE_AWARD_ROUNDS + 1 {
+        // The write finds the character being selected, and waits to hand the award back.
+        let mut failing = failing_selection(&world, killer).await;
+        award_race_until(&world, |(_, _, selecting)| selecting == 1).await;
+        server.test_award_race(Some(false), None);
+        hand_back_until(&world, |(waiting, _)| waiting == 1).await;
+        server.test_award_race(Some(true), None);
+        // The selection ends first: there is no login to hand the award to.
+        server.test_award_race(None, Some(false));
+        assert_eq!(closed(&mut failing).await, p::DisconnectReason::Other);
+        hand_back_until(&world, |(_, abandoned)| abandoned == round).await;
+        server.test_award_race(None, Some(true));
+        server.test_award_hand_back(Some(false));
+        if round <= OFFLINE_AWARD_ROUNDS {
+            // It writes again: the next round waits at the offline gate.
+            award_race_until(&world, |(waiting, finished, _)| (waiting, finished) == (1, 0)).await;
+        } else {
+            award_race_until(&world, |(_, finished, _)| finished == 1).await;
+        }
+        server.test_award_hand_back(Some(true));
+        assert_eq!(world.saved(killer).await.standing.points, 4, "round {round}");
+    }
+    server.test_award_hand_back(Some(false));
+    server.test_award_race(Some(false), Some(false));
+    let log = audit.text();
+    assert_eq!(
+        log.matches("offline war kill award dropped: the character kept logging in and out")
+            .count(),
+        1,
+        "{log}"
+    );
+    assert!(log.contains("WARN"), "{log}");
+    assert!(log.contains(&format!("character={killer}")), "{log}");
+
+    let saved = world.saved(killer).await;
+    assert_eq!(
+        (saved.standing.points, saved.standing.points_month, saved.money),
+        (4, i64::try_from(month).unwrap(), 5)
+    );
+    let (mut a, a_entity, entry) = world.rejoin("Killer", killer).await;
+    assert_eq!(
+        points(entry.stats.as_ref().expect("SelfStats on entry")),
+        (Some(4), Some(month))
+    );
+    world.tick(1).await.unwrap();
+    zone_barrier(&mut a, a_entity).await;
+    assert!(matches!(
+        a.logout().await.unwrap(),
+        cs_bot::LeaveAnswer::Disconnected(_)
+    ));
+    let saved = world.saved(killer).await;
+    assert_eq!(
+        (saved.standing.points, saved.standing.points_month, saved.money),
+        (4, i64::try_from(month).unwrap(), 5)
+    );
+    assert_eq!(server.test_award_race(None, None), Some((0, 1, 0)));
+    drop(others);
+    world.end().await;
+}
+
 /// WAR-045: a profile limits the skills allowed and waives the death penalty inside an open war
 /// through the `war` field of the `skill_check` caster and the `death_penalty` victim views.
 #[tokio::test]

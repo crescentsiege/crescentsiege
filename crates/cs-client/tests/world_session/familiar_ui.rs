@@ -613,7 +613,7 @@ familiar_kind=2
 "#;
 
 #[test]
-fn t_fam_09_hatch_rename_and_transform_through_service_window() {
+fn t_fam_01_t_fam_09_hatch_rename_and_transform_through_service_window() {
     const WINDOW: &str = "familiar_service";
     const NPC: u32 = 73;
     const SERVICE: u16 = 4;
@@ -796,6 +796,26 @@ fn t_fam_09_hatch_rename_and_transform_through_service_window() {
             ],
         );
     }
+    let open = ServerMessage::ServiceOpen {
+        npc: NPC,
+        service: SERVICE,
+    };
+    let script = replies(script, 94, [open.clone()]);
+    let script = replies(script, 95, [open.clone()]);
+    let script = replies(script, 96, [open]).on_send(
+        ClientMessage::Emote { action: 97 },
+        [
+            (
+                0,
+                ServerMessage::ZoneChange {
+                    zone: 15,
+                    position: [0.0; 3],
+                    heading: 0.0,
+                },
+            ),
+            (4, ServerMessage::ZoneEntered { zone: 15 }),
+        ],
+    );
     let (mut front, mut clock, log) = movement_session_from(script, &source, |_| {});
     super::run_until(&mut front, &mut clock, |front| {
         window(front, WINDOW).accepts_input()
@@ -878,6 +898,24 @@ fn t_fam_09_hatch_rename_and_transform_through_service_window() {
     }
     click(&mut front, &mut clock, "btn_cancel");
     result_visible(&front, false);
+
+    // FAM-002: Escape, `btn_close` and a zone change each close the service window.
+    let shown = |front: &FrontRuntime| window(front, WINDOW).accepts_input();
+    assert!(shown(&front));
+    tap(&mut front, &mut clock, KeyCode::Escape);
+    assert!(!shown(&front), "Escape closes the service window");
+    deliver(&mut front, &mut clock, 94);
+    assert!(shown(&front));
+    click(&mut front, &mut clock, "btn_close");
+    assert!(!shown(&front), "btn_close closes the service window");
+    deliver(&mut front, &mut clock, 95);
+    assert!(shown(&front));
+    deliver(&mut front, &mut clock, 96);
+    front.send_world(ClientMessage::Emote { action: 97 }).unwrap();
+    super::run_until(&mut front, &mut clock, |front| {
+        front.screen() == super::Screen::World && front.world_player().is_some_and(|player| player.zone == 15)
+    });
+    assert!(!shown(&front), "a zone change closes the service window");
 }
 
 #[test] // FAM-020, FMS-030.

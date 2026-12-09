@@ -15,6 +15,10 @@ use crate::{read_bounded, realms::https_url, strings};
 
 pub const MAX_SETTINGS_BYTES: usize = 256 * 1024;
 
+/// LCH-002A's marker: the built-in realm URLs this launcher has added once.
+/// An optional key, so `format = 1` files without it read as "none added".
+const DEFAULT_REALMS_ADDED: &str = "default_realms_added";
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum OnPlay {
     #[default]
@@ -231,6 +235,7 @@ pub struct RealmRecord {
 pub struct SettingsDocument {
     pub settings: Settings,
     pub(crate) realms: Vec<RealmRecord>,
+    pub(crate) default_realms_added: Vec<Url>,
     unknown: Table,
     unknown_download: Table,
 }
@@ -288,6 +293,11 @@ impl SettingsDocument {
         &self.realms
     }
 
+    /// The built-in realm URLs already added once (LCH-002A).
+    pub fn default_realms_added(&self) -> &[Url] {
+        &self.default_realms_added
+    }
+
     pub fn parse(bytes: &[u8]) -> Result<SettingsRead, SettingsReset> {
         if bytes.len() > MAX_SETTINGS_BYTES {
             return Err(SettingsReset::TooLarge);
@@ -299,6 +309,7 @@ impl SettingsDocument {
         }
         let mut warnings = Vec::new();
         let realms = read_realms(table.remove("realm"), &mut warnings);
+        let default_realms_added = read_default_realms(table.remove(DEFAULT_REALMS_ADDED), &mut warnings);
         let download = match table.remove("download") {
             Some(Value::Table(download)) => download,
             Some(_) => {
@@ -314,6 +325,7 @@ impl SettingsDocument {
             document: Self {
                 settings,
                 realms,
+                default_realms_added,
                 unknown,
                 unknown_download,
             },
@@ -348,6 +360,13 @@ impl SettingsDocument {
         let mut download_table = self.unknown_download.clone();
         download_table.extend(download);
         table.insert("download".into(), Value::Table(download_table));
+        if !self.default_realms_added.is_empty() {
+            let urls = self
+                .default_realms_added
+                .iter()
+                .map(|url| Value::from(url.as_str()));
+            table.insert(DEFAULT_REALMS_ADDED.into(), Value::Array(urls.collect()));
+        }
         if !self.realms.is_empty() {
             let rows = self.realms.iter().map(|realm| {
                 let mut row = realm.unknown.clone();
@@ -422,6 +441,33 @@ fn read_realms(value: Option<Value>, warnings: &mut Vec<SettingsWarning>) -> Vec
         });
     }
     realms
+}
+
+/// A wrong type reads as none added; an entry that is not an HTTPS URL is
+/// dropped. Either way the built-in realm is offered once more, which the
+/// realm list's IDs keep from duplicating.
+fn read_default_realms(value: Option<Value>, warnings: &mut Vec<SettingsWarning>) -> Vec<Url> {
+    let rows = match value {
+        Some(Value::Array(rows)) => rows,
+        Some(_) => {
+            warn(warnings, DEFAULT_REALMS_ADDED, WarningKind::Invalid);
+            return Vec::new();
+        }
+        None => return Vec::new(),
+    };
+    let mut urls = Vec::new();
+    for (index, row) in rows.into_iter().enumerate() {
+        match row.as_str().and_then(|url| https_url(url).ok()) {
+            Some(url) if !urls.contains(&url) => urls.push(url),
+            Some(_) => {}
+            None => warn(
+                warnings,
+                &format!("{DEFAULT_REALMS_ADDED}[{index}]"),
+                WarningKind::Invalid,
+            ),
+        }
+    }
+    urls
 }
 
 fn read_field<T>(
@@ -614,5 +660,60 @@ future_window = "wide"
         fs::write(&path, &largest).unwrap();
         let read = SettingsDocument::load(&path).unwrap();
         assert_eq!((read.reset, read.document.settings.connections), (None, 4));
+    }
+
+    /// LCH-002A, LCH-004: the built-in realm marker is an optional `format = 1` key. A file
+    /// without it reads as nothing added; it is written back, read again, and an older
+    /// launcher keeps it as an unknown key. A wrong type or a non-HTTPS entry reads leniently.
+    #[test]
+    fn lch_002a_default_realm_marker_is_optional_and_round_trips() {
+        let older = SettingsDocument::parse(b"format = 1\nconnections = 4\n").unwrap();
+        assert!(older.document.default_realms_added().is_empty());
+        assert!(older.warnings.is_empty());
+
+        let url = "https://content.crescentsiege.com/crescent.csrealm";
+        let mut document = older.document;
+        document.default_realms_added.push(https_url(url).unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launcher.toml");
+        document.write(&path).unwrap();
+        let written: Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written.get("format"), Some(&Value::from(1)));
+        assert_eq!(
+            written.get(DEFAULT_REALMS_ADDED),
+            Some(&Value::Array(vec![Value::from(url)]))
+        );
+        let again = SettingsDocument::load(&path).unwrap();
+        assert!(again.warnings.is_empty());
+        assert_eq!(
+            again
+                .document
+                .default_realms_added()
+                .iter()
+                .map(Url::as_str)
+                .collect::<Vec<_>>(),
+            [url]
+        );
+        assert_eq!(again.document.settings.connections, 4);
+
+        let lenient = SettingsDocument::parse(
+            format!("format = 1\ndefault_realms_added = [\"{url}\", 7, \"http://insecure.test/x.csrealm\", \"{url}\"]\n")
+                .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(lenient.document.default_realms_added().len(), 1);
+        assert_eq!(
+            lenient.warnings,
+            [
+                warning("default_realms_added[1]", WarningKind::Invalid),
+                warning("default_realms_added[2]", WarningKind::Invalid),
+            ]
+        );
+        let wrong_type = SettingsDocument::parse(b"format = 1\ndefault_realms_added = true\n").unwrap();
+        assert!(wrong_type.document.default_realms_added().is_empty());
+        assert_eq!(
+            wrong_type.warnings,
+            [warning("default_realms_added", WarningKind::Invalid)]
+        );
     }
 }

@@ -71,7 +71,9 @@ impl FakePlatform {
                         work_area: None,
                         primary: true,
                         current: true,
-                        scale_factor: 1.5,
+                        // At 100 % the default `video.resolution` is 1280 x 720 physical pixels; the scaled
+                        // default (Q-1659) has its own tests next to `Display`.
+                        scale_factor: 1.0,
                         refresh_millihertz: Some(144_000),
                         video_modes: vec![
                             mode(1920, 1080, 32, 144),

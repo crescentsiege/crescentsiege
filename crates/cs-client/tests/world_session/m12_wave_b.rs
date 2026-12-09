@@ -1242,6 +1242,8 @@ fn t_wkc_08_arena_lobby_buttons_bets_and_missing_count_confirm() {
         let mut walk = Walk::start(script.clone(), &fixture(missing));
         walk.inject(1);
         walk.click("arena_list", "btn_join");
+        // Opening the lobby sends `Enter` at F8 of that frame (ENG-094); its replies arrive in the next frame.
+        walk.step();
         assert!(walk.front.arena_lobby_active());
         assert!(walk.requests().contains(&C::LobbyAction { action: Enter }));
         assert!(

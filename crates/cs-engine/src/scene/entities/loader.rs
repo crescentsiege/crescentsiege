@@ -248,14 +248,14 @@ pub(in crate::scene) fn load_order<T>(
 }
 
 /// One asset per asset ID, shared by every character that uses it (ENT-022, REN-003).
-pub(in crate::scene) fn shared<K: Eq + Hash + Clone, T>(
+pub(in crate::scene) fn shared<K: Eq + Hash + Clone, T, L: Into<Arc<T>>>(
     cache: &mut HashMap<K, Arc<T>>,
     id: &K,
-    load: impl FnOnce(&K) -> Result<T>,
+    load: impl FnOnce(&K) -> Result<L>,
 ) -> Result<Arc<T>> {
     Ok(match cache.entry(id.clone()) {
         std::collections::hash_map::Entry::Occupied(entry) => Arc::clone(entry.get()),
-        std::collections::hash_map::Entry::Vacant(entry) => Arc::clone(entry.insert(Arc::new(load(id)?))),
+        std::collections::hash_map::Entry::Vacant(entry) => Arc::clone(entry.insert(load(id)?.into())),
     })
 }
 

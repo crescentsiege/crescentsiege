@@ -1387,10 +1387,22 @@ async fn t_wld_10_no_change_family_boss_retarget_and_reaction_distances() {
     for id in [3, 4, 6, 7] {
         assert_eq!(arena.brain(id).await.target, None, "NPC {id}");
     }
-    arena.advance(28).await;
-    assert_eq!(arena.brain(2).await.position, [12.0, 0.0, 10.0]);
-    arena.advance(2).await;
-    assert_ne!(arena.brain(2).await.position, [12.0, 0.0, 10.0]);
+    // The helper waits out its step time (30 ticks), then acts once. Close is 1 m away, inside
+    // its melee reach (3 m + 0.5 m body radius) and attack range (2 m): tracing tests reach
+    // before stepping (WLD-052, Q-1576), so it goes fighting where it stands, with no step.
+    arena.advance(29).await;
+    let waiting = arena.brain(2).await;
+    assert_eq!(
+        (waiting.position, waiting.state, waiting.last_action),
+        ([12.0, 0.0, 10.0], "tracing", ally.last_action)
+    );
+    arena.advance(1).await;
+    let acted = arena.brain(2).await;
+    assert_eq!(
+        (acted.position, acted.state, acted.target, acted.delay),
+        ([12.0, 0.0, 10.0], "fighting", Some(close), 0)
+    );
+    assert_eq!(acted.last_action, ally.last_action + 30);
 
     arena.command(Command::FaintNpc(arena.npcs[&2])).await;
     arena.strike(1, 1).await; // HP 98: keep the current target.

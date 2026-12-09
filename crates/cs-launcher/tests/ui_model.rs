@@ -7,6 +7,7 @@
 #[path = "unit_support/mod.rs"]
 mod support;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
 use std::io;
@@ -19,7 +20,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use cs_launcher::crash::{CrashPost, CrashTransport};
 use cs_launcher::instance::{OpenRequest, Start, start};
 use cs_launcher::play::{ClientProcess, ClientSpawner};
-use cs_launcher::realms::{FetchRequest, FetchResponse, HttpClient, Launcher};
+use cs_launcher::realms::{FetchRequest, FetchResponse, HttpClient, Launcher, RealmInput};
 use cs_launcher::settings::{OnPlay, Settings, SettingsDocument};
 use cs_launcher::ui::model::{
     Action, ButtonState, Dialog, Model, PlatformActions, Services, View, WindowAction, format_progress,
@@ -530,33 +531,42 @@ fn t_lch_02_refresh_wrong_id_rotated_content_and_changed_build_trust() {
         services.dispatch(&mut model, Action::PressButton);
         services.wait_for(&mut model, ButtonState::Play);
     }
-    services.transport.responses.insert(
-        url.into(),
-        realm("different-id", (&rotated_content, &rotated_build)),
-    );
     {
+        // A different ID is an invalid refresh: the accepted file stays, and the error shows when it fails.
         let mut launcher = Launcher::open(&mut instance, false).unwrap();
         fixture.attach(&mut launcher);
-        let mut model = Model::new(launcher, None, None);
+        let (host, client) = realm_host();
+        let mut model = Model::new(launcher, None, None).with_realm_refresh(client);
         services.initialize(&mut model);
-        assert!(model.view().dialog.is_none());
+        assert_eq!((model.view().dialog, model.view().notice), (None, None));
+        host.answer(url, Ok(realm("different-id", (&rotated_content, &rotated_build))));
+        services.finish_refresh(&mut model, &id);
+        let view = model.view();
+        assert!(view.dialog.is_none());
+        assert_eq!(
+            view.notice.as_deref(),
+            Some("Synthetic Realm not refreshed · The downloaded realm file has a different realm ID.")
+        );
         services.wait_for(&mut model, ButtonState::Play);
         assert_eq!(model.view().selected.as_ref(), Some(&id));
+        assert_eq!(model.view().realms[0].name, "Synthetic Realm");
     }
     for (content, build, expected_warning_count) in [
         (&rotated_content, &fixture.build_key, 1),
         (&rotated_content, &rotated_build, 2),
         (&fixture.content_key, &rotated_build, 1),
     ] {
-        services
-            .transport
-            .responses
-            .insert(url.into(), realm(id.as_str(), (content, build)));
         let mut launcher = Launcher::open(&mut instance, false).unwrap();
         fixture.attach(&mut launcher);
-        let mut model = Model::new(launcher, None, None);
+        let (host, client) = realm_host();
+        let mut model = Model::new(launcher, None, None).with_realm_refresh(client);
         let _ = fixture.builds.requests();
         services.initialize(&mut model);
+        // Until the refresh arrives the realm waits, and nothing asks yet.
+        assert!(model.view().dialog.is_none());
+        assert_eq!(model.view().button.unwrap().state, ButtonState::Checking);
+        host.answer(url, Ok(realm(id.as_str(), (content, build))));
+        services.finish_refresh(&mut model, &id);
         let Some(Dialog::Trust {
             title,
             previous: Some(previous),
@@ -601,6 +611,308 @@ fn t_lch_02_refresh_wrong_id_rotated_content_and_changed_build_trust() {
             services.dispatch(&mut model, Action::Dismiss);
             services.wait_for(&mut model, ButtonState::Play);
         }
+    }
+}
+
+/// A realm file URL the player added; LCH-011 refreshes it at each start.
+const LISTED: &str = "https://operator.example/listed.csrealm";
+
+/// Accept `bytes` as realm file `url`, as if the player had pasted the URL.
+fn accept_url(launcher: &mut Launcher<'_>, url: &str, bytes: Vec<u8>) {
+    let mut transport = Transport::default();
+    transport.responses.insert(url.into(), bytes);
+    let change = launcher
+        .propose_realm(RealmInput::Url(url), &mut transport)
+        .unwrap();
+    launcher.accept_realm(change).unwrap();
+}
+
+/// The fixture's own realm file.
+fn fixture_realm(fixture: &Fixture) -> Vec<u8> {
+    fs::read(fixture.realm_file(Some(&fixture.build_key.public_key()))).unwrap()
+}
+
+/// `bytes` with the realm's name changed: new content under the same ID and keys.
+fn renamed(bytes: Vec<u8>, from: &str, to: &str) -> Vec<u8> {
+    let text = String::from_utf8(bytes).unwrap();
+    assert!(text.contains(&format!("name = \"{from}\"")));
+    text.replace(&format!("name = \"{from}\""), &format!("name = \"{to}\""))
+        .into_bytes()
+}
+
+fn accepted_file(fixture: &Fixture, id: &RealmId) -> Vec<u8> {
+    fs::read(fixture.files.accepted_realm(id).unwrap()).unwrap()
+}
+
+/// The fixture's realm, sourced from [`LISTED`] and installed, ready to play.
+fn listed_and_installed(fixture: &Fixture, instance: &mut cs_launcher::instance::PrimaryInstance) {
+    let mut launcher = Launcher::open(instance, false).unwrap();
+    fixture.attach(&mut launcher);
+    accept_url(&mut launcher, LISTED, fixture_realm(fixture));
+    fixture.run(&mut launcher).unwrap();
+}
+
+#[test]
+fn t_lch_02_start_refresh_runs_in_the_background_and_its_realm_waits() {
+    let fixture = Fixture::new();
+    prepare(&fixture);
+    let crescent: RealmId = "crescent".parse().unwrap();
+    let mut instance = fixture.instance();
+    let mut launcher = fixture.open(&mut instance);
+    configure(&mut launcher, Settings::default());
+    accept_url(&mut launcher, LISTED, built_in_realm(&fixture));
+    let accepted = accepted_file(&fixture, &crescent);
+    let (host, client) = realm_host();
+    let mut model = Model::new(launcher, None, None).with_realm_refresh(client);
+    let mut services = TestServices::default();
+    services.initialize(&mut model);
+
+    // The model is usable before the refresh arrives, with the accepted files.
+    let view = model.view();
+    assert_eq!(listed(&view), ["test-realm", "crescent"]);
+    assert_eq!(view.selected.as_ref(), Some(&fixture.id));
+    assert_eq!((view.dialog, view.notice), (None, None));
+    services.dispatch(&mut model, Action::AddRealm);
+    assert!(matches!(model.view().dialog, Some(Dialog::Add { .. })));
+    services.dispatch(&mut model, Action::Dismiss);
+
+    // The refreshing realm waits: Checking, disabled, saying why; pressing does nothing,
+    // and neither its update check nor its file verification starts.
+    services.dispatch(&mut model, Action::Select(crescent.clone()));
+    let waiting = model.view().button.unwrap();
+    assert_eq!(waiting.state, ButtonState::Checking);
+    assert!(!waiting.state.enabled());
+    assert_eq!(waiting.detail.as_deref(), Some("Checking the realm file…"));
+    services.dispatch(&mut model, Action::PressButton);
+    model.poll(&mut services.services());
+    model.wait_for_update();
+    assert_eq!(model.view().button.unwrap(), waiting);
+    assert_eq!(model.take_window_action(), None);
+    services.dispatch(&mut model, Action::Settings);
+    assert!(matches!(
+        model.view().dialog,
+        Some(Dialog::Settings {
+            realm_idle: false,
+            ..
+        })
+    ));
+    services.dispatch(&mut model, Action::VerifyFiles);
+    services.dispatch(&mut model, Action::Dismiss);
+    assert_eq!(model.view().button.unwrap(), waiting);
+
+    // Another realm works meanwhile: it installs and plays.
+    services.dispatch(&mut model, Action::Select(fixture.id.clone()));
+    services.wait_for(&mut model, ButtonState::Install);
+    services.dispatch(&mut model, Action::PressButton);
+    services.wait_for(&mut model, ButtonState::Play);
+
+    // The refresh arrives with changed content under the same ID and keys: applied
+    // silently, the label kept; the other realm is untouched.
+    let changed = renamed(built_in_realm(&fixture), "Crescent", "Crescent Renamed");
+    host.answer(LISTED, Ok(changed.clone()));
+    services.finish_refresh(&mut model, &crescent);
+    host.wait_released();
+    assert_ne!(changed, accepted);
+    assert_eq!(accepted_file(&fixture, &crescent), changed);
+    let view = model.view();
+    assert_eq!((view.dialog, view.notice), (None, None));
+    assert_eq!(
+        view.realms
+            .iter()
+            .map(|row| row.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Synthetic Realm", "Crescent"]
+    );
+    assert_eq!(view.button.unwrap().state, ButtonState::Play);
+
+    // It no longer waits: selecting it runs its update check.
+    services.dispatch(&mut model, Action::Select(crescent.clone()));
+    let checking = model.view().button.unwrap();
+    assert_eq!(checking.state, ButtonState::Checking);
+    assert_eq!(
+        checking.detail.as_deref(),
+        Some("Checking the release and client build…")
+    );
+    model.wait_for_update();
+    assert_ne!(model.view().button.unwrap().state, ButtonState::Checking);
+    assert_eq!(host.requests(), [LISTED]);
+}
+
+#[test]
+fn t_lch_02_start_refresh_arriving_selected_runs_the_waiting_check_or_asks() {
+    let fixture = Fixture::new();
+    prepare(&fixture);
+    let mut instance = fixture.instance();
+    listed_and_installed(&fixture, &mut instance);
+    let accepted = accepted_file(&fixture, &fixture.id);
+    let rotated_build = SecretKey::generate().unwrap();
+    let mut services = TestServices::default();
+    {
+        // Unchanged: the selected realm's waiting update check runs when the refresh arrives.
+        let launcher = fixture.open(&mut instance);
+        let (host, client) = realm_host();
+        let mut model = Model::new(launcher, None, None).with_realm_refresh(client);
+        services.initialize(&mut model);
+        assert_eq!(
+            model.view().button.unwrap().detail.as_deref(),
+            Some("Checking the realm file…")
+        );
+        host.answer(LISTED, Ok(fixture_realm(&fixture)));
+        services.finish_refresh(&mut model, &fixture.id);
+        services.wait_for(&mut model, ButtonState::Play);
+        assert_eq!(model.view().notice, None);
+    }
+    {
+        // A changed build key asks, after the dialog the player has open; the realm waits for the answer.
+        let launcher = fixture.open(&mut instance);
+        let (host, client) = realm_host();
+        let mut model = Model::new(launcher, None, None).with_realm_refresh(client);
+        services.initialize(&mut model);
+        services.dispatch(&mut model, Action::Settings);
+        let changed = fs::read_to_string(fixture.realm_file(Some(&rotated_build.public_key())))
+            .unwrap()
+            .into_bytes();
+        host.answer(LISTED, Ok(changed));
+        services.finish_refresh(&mut model, &fixture.id);
+        assert!(matches!(model.view().dialog, Some(Dialog::Settings { .. })));
+        services.dispatch(&mut model, Action::Dismiss);
+        let Some(Dialog::Trust { title, warnings, .. }) = model.view().dialog else {
+            panic!("expected the refresh's confirmation");
+        };
+        assert_eq!(title, "Accept changes to this realm?");
+        assert_eq!(warnings.len(), 1);
+        model.wait_for_update();
+        assert_eq!(model.view().button.unwrap().state, ButtonState::Checking);
+        // Declining keeps the accepted file, and the realm plays.
+        services.dispatch(&mut model, Action::Dismiss);
+        services.wait_for(&mut model, ButtonState::Play);
+        assert_eq!(accepted_file(&fixture, &fixture.id), accepted);
+    }
+}
+
+#[test]
+fn t_lch_02_failed_start_refresh_shows_the_error_keeps_the_file_and_play_is_allowed() {
+    let fixture = Fixture::new();
+    prepare(&fixture);
+    let mut instance = fixture.instance();
+    listed_and_installed(&fixture, &mut instance);
+    let accepted = accepted_file(&fixture, &fixture.id);
+    let launcher = fixture.open(&mut instance);
+    let (host, client) = realm_host();
+    let mut model = Model::new(launcher, None, None).with_realm_refresh(client);
+    let mut services = TestServices::default();
+    services.initialize(&mut model);
+    // Play waits for the refresh, with no error line yet.
+    assert_eq!(model.view().notice, None);
+    services.dispatch(&mut model, Action::PressButton);
+    assert_eq!(model.take_window_action(), None);
+    assert_eq!(model.view().button.unwrap().state, ButtonState::Checking);
+
+    host.answer(LISTED, Err(io::ErrorKind::TimedOut.into()));
+    services.finish_refresh(&mut model, &fixture.id);
+    let view = model.view();
+    assert_eq!(
+        view.notice.as_deref(),
+        Some("Synthetic Realm not refreshed · timed out")
+    );
+    assert_eq!(view.dialog, None);
+    assert_eq!(accepted_file(&fixture, &fixture.id), accepted);
+    services.wait_for(&mut model, ButtonState::Play);
+    services.dispatch(&mut model, Action::PressButton);
+    assert_eq!(model.take_window_action(), Some(WindowAction::Minimise));
+    assert_eq!(model.view().button.unwrap().state, ButtonState::Running);
+    services.client.exit(exit_status(0));
+    services.wait_for(&mut model, ButtonState::Play);
+}
+
+#[test]
+fn t_lch_02_closing_the_window_drops_start_refreshes() {
+    let fixture = Fixture::new();
+    prepare(&fixture);
+    let mut instance = fixture.instance();
+    listed_and_installed(&fixture, &mut instance);
+    let accepted = accepted_file(&fixture, &fixture.id);
+    let settings = fs::read(fixture.files.settings()).unwrap();
+    let launcher = fixture.open(&mut instance);
+    let (host, client) = realm_host();
+    let mut model = Model::new(launcher, None, None).with_realm_refresh(client);
+    let mut services = TestServices::default();
+    services.initialize(&mut model);
+    services.dispatch(&mut model, Action::CloseWindow);
+    assert_eq!(model.take_window_action(), Some(WindowAction::Close));
+    assert!(model.should_exit());
+    // The refresh finishes after shutdown began; its result is never read.
+    let changed = renamed(fixture_realm(&fixture), "Synthetic Realm", "Changed");
+    host.answer(LISTED, Ok(changed));
+    host.wait_released();
+    model.poll(&mut services.services());
+    model.wait_for_refreshes(&mut services.services());
+    assert_eq!(model.view().notice, None);
+    assert_eq!(accepted_file(&fixture, &fixture.id), accepted);
+    assert_eq!(fs::read(fixture.files.settings()).unwrap(), settings);
+    assert_eq!(host.requests(), [LISTED]);
+}
+
+#[test]
+fn t_lch_02_built_in_fetch_and_start_refresh_both_finishing_write_one_consistent_launcher_toml() {
+    for refresh_first in [true, false] {
+        let fixture = Fixture::new();
+        prepare(&fixture);
+        let crescent: RealmId = "crescent".parse().unwrap();
+        let mut instance = fixture.instance();
+        listed_and_installed(&fixture, &mut instance);
+        let mut launcher = fixture.open(&mut instance);
+        launcher.rename(&fixture.id, "My label".into()).unwrap();
+        let (host, client) = realm_host();
+        let mut model = Model::new(launcher, None, None)
+            .with_realm_refresh(client.clone())
+            .with_default_realm(Some(BUILT_IN), client);
+        let mut services = TestServices::default();
+        services.initialize(&mut model);
+        let changed = renamed(fixture_realm(&fixture), "Synthetic Realm", "Changed");
+        host.answer(LISTED, Ok(changed.clone()));
+        host.answer(BUILT_IN, Ok(built_in_realm(&fixture)));
+        host.wait_released();
+        // Both fetches are done; the model's thread applies one finish step after the other.
+        if refresh_first {
+            services.finish_refresh(&mut model, &fixture.id);
+            services.finish_default_realm(&mut model);
+        } else {
+            services.finish_default_realm(&mut model);
+            services.finish_refresh(&mut model, &fixture.id);
+        }
+        let view = model.view();
+        assert_eq!(listed(&view), ["test-realm", "crescent"], "{refresh_first}");
+        assert_eq!((view.dialog, view.notice), (None, None));
+        drop(model);
+
+        let read = SettingsDocument::parse(&fs::read(fixture.files.settings()).unwrap()).unwrap();
+        let realms: Vec<_> = read
+            .document
+            .realms()
+            .iter()
+            .map(|record| {
+                (
+                    record.id.as_str().to_owned(),
+                    record.label.clone(),
+                    record.source.as_ref().map(ToString::to_string),
+                )
+            })
+            .collect();
+        assert_eq!(
+            realms,
+            [
+                ("test-realm".into(), "My label".into(), Some(LISTED.into())),
+                ("crescent".into(), "Crescent".into(), Some(BUILT_IN.into())),
+            ]
+        );
+        assert_eq!(added(&fixture), [BUILT_IN]);
+        assert_eq!(accepted_file(&fixture, &fixture.id), changed);
+        assert_eq!(accepted_file(&fixture, &crescent), built_in_realm(&fixture));
+        // A later start reads it back the same way.
+        let launcher = fixture.open(&mut instance);
+        assert_eq!(launcher.realms().len(), 2);
+        assert_eq!(launcher.accepted_realm(&fixture.id).unwrap().name(), "Changed");
     }
 }
 
@@ -926,4 +1238,507 @@ fn lch_021_progress_units_time_left_and_string_fallback() {
         ),
         "Client {reason} update stopped · HTTP 404"
     );
+}
+
+/// LCH-002A: the official build's `CS_DEFAULT_REALM`.
+const BUILT_IN: &str = "https://content.crescentsiege.com/crescent.csrealm";
+
+/// The fixture's realm file under another ID, so it sits beside the fixture's own realm.
+fn built_in_realm(fixture: &Fixture) -> Vec<u8> {
+    fs::read_to_string(fixture.realm_file(Some(&fixture.build_key.public_key())))
+        .unwrap()
+        .replace("id = \"test-realm\"", "id = \"crescent\"")
+        .replace("Synthetic Realm", "Crescent")
+        .into_bytes()
+}
+
+/// A realm file host for the model's background fetches: the built-in
+/// realm's (Q-1664) and LCH-011's start-up refreshes (Q-1665). Each GET waits
+/// until the test answers its URL, so a test sees the model before and after
+/// each fetch finishes without waiting on the clock. Requests may arrive in
+/// any order, one per fetch thread.
+struct RealmHost {
+    requests: mpsc::Receiver<Request>,
+    // Requests received but not answered yet.
+    waiting: RefCell<Vec<Request>>,
+    seen: RefCell<Vec<String>>,
+    released: mpsc::Receiver<()>,
+}
+
+type Request = (String, mpsc::Sender<io::Result<Vec<u8>>>);
+
+/// The fetch threads' end of [`RealmHost`]; each thread gets its own clone.
+#[derive(Clone)]
+struct RealmClient {
+    requests: mpsc::Sender<Request>,
+    // Dropped with the last clone, when the fetch threads end or the model drops them unused.
+    _released: mpsc::Sender<()>,
+}
+
+fn realm_host() -> (RealmHost, RealmClient) {
+    let (request, requests) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    (
+        RealmHost {
+            requests,
+            waiting: RefCell::default(),
+            seen: RefCell::default(),
+            released,
+        },
+        RealmClient {
+            requests: request,
+            _released: release,
+        },
+    )
+}
+
+impl HttpClient for RealmClient {
+    fn get(&mut self, request: FetchRequest<'_>) -> io::Result<FetchResponse> {
+        let (answer, answered) = mpsc::channel();
+        self.requests
+            .send((request.url.to_string(), answer))
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?;
+        answered
+            .recv()
+            .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+            .map(FetchResponse::Body)
+    }
+}
+
+impl RealmHost {
+    fn receive(&self, request: Request) {
+        self.seen.borrow_mut().push(request.0.clone());
+        self.waiting.borrow_mut().push(request);
+    }
+
+    /// Answer the first request for `url`, waiting for it to arrive.
+    #[track_caller]
+    fn answer(&self, url: &str, response: io::Result<Vec<u8>>) {
+        loop {
+            let found = {
+                let mut waiting = self.waiting.borrow_mut();
+                waiting
+                    .iter()
+                    .position(|(requested, _)| requested == url)
+                    .map(|index| waiting.remove(index))
+            };
+            if let Some((_, answer)) = found {
+                // The model may have dropped the fetch already.
+                let _ = answer.send(response);
+                return;
+            }
+            let request = self
+                .requests
+                .recv()
+                .unwrap_or_else(|_| panic!("nothing fetched {url}"));
+            self.receive(request);
+        }
+    }
+
+    /// The URLs fetched so far, in the order they arrived.
+    fn requests(&self) -> Vec<String> {
+        while let Ok(request) = self.requests.try_recv() {
+            self.receive(request);
+        }
+        self.seen.borrow().clone()
+    }
+
+    /// Wait until the model and its fetch threads have dropped every client.
+    #[track_caller]
+    fn wait_released(&self) {
+        assert_eq!(self.released.recv(), Err(mpsc::RecvError));
+    }
+}
+
+impl TestServices {
+    fn finish_default_realm(&mut self, model: &mut Model<'_>) {
+        model.wait_for_default_realm(&mut self.services());
+    }
+
+    fn finish_refresh(&mut self, model: &mut Model<'_>, id: &RealmId) {
+        model.wait_for_refresh(id, &mut self.services());
+    }
+}
+
+/// The built-in realm URLs `launcher.toml` records as added.
+fn added(fixture: &Fixture) -> Vec<String> {
+    let Ok(bytes) = fs::read(fixture.files.settings()) else {
+        return Vec::new();
+    };
+    let read = SettingsDocument::parse(&bytes).unwrap();
+    read.document
+        .default_realms_added()
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn listed(view: &View) -> Vec<&str> {
+    view.realms.iter().map(|row| row.id.as_str()).collect()
+}
+
+#[test]
+fn t_lch_01_first_start_lists_and_selects_the_built_in_realm_without_a_dialog() {
+    let fixture = Fixture::new();
+    prepare(&fixture);
+    let crescent: RealmId = "crescent".parse().unwrap();
+    let mut services = TestServices::default();
+    let mut instance = fixture.instance();
+    {
+        // The player already has a realm; the built-in one is still selected on this start.
+        let launcher = fixture.open(&mut instance);
+        let (host, fetch) = realm_host();
+        let mut model = Model::new(launcher, None, None)
+            .with_realm_refresh(fetch.clone())
+            .with_default_realm(Some(BUILT_IN), fetch);
+        services.initialize(&mut model);
+        // Q-1664: the start does not wait for the fetch.
+        let view = model.view();
+        assert_eq!(listed(&view), ["test-realm"]);
+        assert_eq!((view.dialog, view.notice), (None, None));
+        assert_eq!(view.selected.as_ref(), Some(&fixture.id));
+        assert!(added(&fixture).is_empty());
+        model.poll(&mut services.services());
+        assert_eq!(listed(&model.view()), ["test-realm"]);
+
+        host.answer(BUILT_IN, Ok(built_in_realm(&fixture)));
+        services.finish_default_realm(&mut model);
+        let view = model.view();
+        assert_eq!(view.dialog, None);
+        assert_eq!(view.notice, None);
+        assert_eq!(view.selected.as_ref(), Some(&crescent));
+        assert_eq!(view.name.as_deref(), Some("Crescent"));
+        assert_eq!(listed(&view), ["test-realm", "crescent"]);
+        // The selected realm is checked (the fixture's release is signed for its own ID).
+        assert_eq!(
+            view.button.map(|button| button.state),
+            Some(ButtonState::Checking)
+        );
+        assert_eq!(added(&fixture), [BUILT_IN]);
+        // The start that adds it does not refresh it (LCH-002A, LCH-011).
+        host.wait_released();
+        assert_eq!(host.requests(), [BUILT_IN]);
+    }
+    {
+        // Later starts keep the list and select as usual; only LCH-011's refresh reads the URL.
+        let launcher = fixture.open(&mut instance);
+        let (host, fetch) = realm_host();
+        let mut model = Model::new(launcher, None, None)
+            .with_realm_refresh(fetch.clone())
+            .with_default_realm(Some(BUILT_IN), fetch);
+        services.initialize(&mut model);
+        let view = model.view();
+        assert_eq!(view.dialog, None);
+        assert_eq!(view.selected.as_ref(), Some(&fixture.id));
+        assert_eq!(view.realms.len(), 2);
+        host.answer(BUILT_IN, Ok(built_in_realm(&fixture)));
+        services.finish_refresh(&mut model, &crescent);
+        host.wait_released();
+        assert_eq!(host.requests(), [BUILT_IN]);
+        assert_eq!(model.view().notice, None);
+        services.dispatch(&mut model, Action::Select(crescent.clone()));
+        services.dispatch(&mut model, Action::Remove);
+        services.dispatch(&mut model, Action::Confirm);
+        assert_eq!(model.view().realms.len(), 1);
+    }
+    {
+        // Removed, it stays removed: no fetch, no refresh, no dialog, no notice.
+        let launcher = fixture.open(&mut instance);
+        let (host, fetch) = realm_host();
+        let mut model = Model::new(launcher, None, None)
+            .with_realm_refresh(fetch.clone())
+            .with_default_realm(Some(BUILT_IN), fetch);
+        services.initialize(&mut model);
+        host.wait_released();
+        assert!(host.requests().is_empty());
+        let view = model.view();
+        assert_eq!(listed(&view), ["test-realm"]);
+        assert_eq!((view.dialog, view.notice), (None, None));
+    }
+}
+
+#[test]
+fn t_lch_01_the_window_is_usable_before_the_built_in_realm_arrives() {
+    let fixture = Fixture::new();
+    prepare(&fixture);
+    let mut instance = fixture.instance();
+    let mut launcher = Launcher::open(&mut instance, false).unwrap();
+    fixture.attach(&mut launcher);
+    let (host, fetch) = realm_host();
+    let mut model = Model::new(launcher, None, None).with_default_realm(Some(BUILT_IN), fetch);
+    let mut services = TestServices::default();
+    services.initialize(&mut model);
+    // A first start with the fetch outstanding: an empty list, no error line, and the window answers.
+    let view = model.view();
+    assert!(view.realms.is_empty());
+    assert_eq!(
+        (view.selected, view.button, view.dialog, view.notice),
+        (None, None, None, None)
+    );
+    services.dispatch(&mut model, Action::Settings);
+    assert!(matches!(model.view().dialog, Some(Dialog::Settings { .. })));
+    services.dispatch(&mut model, Action::Dismiss);
+    services.dispatch(&mut model, Action::AddRealm);
+    assert!(matches!(model.view().dialog, Some(Dialog::Add { .. })));
+    services.dispatch(&mut model, Action::Dismiss);
+    model.poll(&mut services.services());
+    assert!(model.view().realms.is_empty());
+    assert!(added(&fixture).is_empty());
+
+    // The player acted, but nothing was selected: the arriving realm is.
+    host.answer(BUILT_IN, Ok(built_in_realm(&fixture)));
+    services.finish_default_realm(&mut model);
+    let view = model.view();
+    assert_eq!(listed(&view), ["crescent"]);
+    assert_eq!(
+        view.selected.map(|id| id.to_string()).as_deref(),
+        Some("crescent")
+    );
+    assert_eq!((view.dialog, view.notice), (None, None));
+    assert_eq!(added(&fixture), [BUILT_IN]);
+}
+
+#[test]
+fn t_lch_01_failed_built_in_realm_fetch_shows_the_error_line_and_the_launcher_carries_on() {
+    let fixture = Fixture::new();
+    prepare(&fixture);
+    let mut services = TestServices::default();
+    let mut instance = fixture.instance();
+    let mut fetches = 0;
+    {
+        // Nothing answers the built-in URL: one error line, when the fetch fails, and the player's realm works.
+        let launcher = fixture.open(&mut instance);
+        let (host, fetch) = realm_host();
+        let mut model = Model::new(launcher, None, None).with_default_realm(Some(BUILT_IN), fetch);
+        services.initialize(&mut model);
+        assert_eq!(model.view().notice, None);
+        host.answer(BUILT_IN, Err(io::ErrorKind::TimedOut.into()));
+        services.finish_default_realm(&mut model);
+        let view = model.view();
+        assert_eq!(view.dialog, None);
+        assert_eq!(
+            view.notice.as_deref(),
+            Some("Built-in realm not added · timed out")
+        );
+        assert_eq!(view.selected.as_ref(), Some(&fixture.id));
+        assert_eq!(view.realms.len(), 1);
+        assert!(added(&fixture).is_empty());
+        services.wait_for(&mut model, ButtonState::Install);
+        fetches += host.requests().len();
+    }
+    {
+        // An invalid file is refused the same way and names the refusal.
+        let launcher = fixture.open(&mut instance);
+        let (host, fetch) = realm_host();
+        let mut model = Model::new(launcher, None, None).with_default_realm(Some(BUILT_IN), fetch);
+        services.initialize(&mut model);
+        assert_eq!(model.view().notice, None);
+        host.answer(BUILT_IN, Ok(b"id = \"crescent\"\n".to_vec()));
+        services.finish_default_realm(&mut model);
+        assert_eq!(
+            model.view().notice.as_deref(),
+            Some("Built-in realm not added · The realm file is invalid.")
+        );
+        assert_eq!(model.view().realms.len(), 1);
+        assert!(added(&fixture).is_empty());
+        fetches += host.requests().len();
+    }
+    {
+        // The next start retries and adds it.
+        let launcher = fixture.open(&mut instance);
+        let (host, fetch) = realm_host();
+        let mut model = Model::new(launcher, None, None).with_default_realm(Some(BUILT_IN), fetch);
+        services.initialize(&mut model);
+        host.answer(BUILT_IN, Ok(built_in_realm(&fixture)));
+        services.finish_default_realm(&mut model);
+        let view = model.view();
+        assert_eq!((view.dialog, view.notice), (None, None));
+        assert_eq!(
+            view.selected.map(|id| id.to_string()).as_deref(),
+            Some("crescent")
+        );
+        assert_eq!(view.realms.len(), 2);
+        assert_eq!(added(&fixture), [BUILT_IN]);
+        fetches += host.requests().len();
+    }
+    assert_eq!(fetches, 3);
+    assert!(!services.transport.gets.iter().any(|url| url == BUILT_IN));
+}
+
+#[test]
+fn t_lch_01_built_in_realm_arriving_after_the_player_acted_keeps_their_selection() {
+    // The player chose a realm.
+    {
+        let fixture = Fixture::new();
+        prepare(&fixture);
+        let mut instance = fixture.instance();
+        let launcher = fixture.open(&mut instance);
+        let (host, fetch) = realm_host();
+        let mut model = Model::new(launcher, None, None).with_default_realm(Some(BUILT_IN), fetch);
+        let mut services = TestServices::default();
+        services.initialize(&mut model);
+        services.dispatch(&mut model, Action::Select(fixture.id.clone()));
+        host.answer(BUILT_IN, Ok(built_in_realm(&fixture)));
+        services.finish_default_realm(&mut model);
+        let view = model.view();
+        assert_eq!(listed(&view), ["test-realm", "crescent"]);
+        assert_eq!(view.selected.as_ref(), Some(&fixture.id));
+        assert_eq!((view.dialog, view.notice), (None, None));
+        assert_eq!(added(&fixture), [BUILT_IN]);
+        services.wait_for(&mut model, ButtonState::Install);
+    }
+    // The selected realm is updating: the update carries on.
+    {
+        let fixture = Fixture::new();
+        prepare(&fixture);
+        let content = fixture.content(1, VERSIONS, &[texture("map.dds", b"map")]);
+        let blob = blob_path(content.assets["map.dds"]);
+        let mut instance = fixture.instance();
+        let launcher = fixture.open(&mut instance);
+        let (host, fetch) = realm_host();
+        let mut model = Model::new(launcher, None, None).with_default_realm(Some(BUILT_IN), fetch);
+        let mut services = TestServices::default();
+        services.initialize(&mut model);
+        services.wait_for(&mut model, ButtonState::Install);
+        let gate = Gate::default();
+        fixture.content.behavior(&blob, Behavior::Gate(gate.response()));
+        services.dispatch(&mut model, Action::PressButton);
+        assert_eq!(model.view().button.unwrap().state, ButtonState::Pause);
+        host.answer(BUILT_IN, Ok(built_in_realm(&fixture)));
+        services.finish_default_realm(&mut model);
+        let view = model.view();
+        assert_eq!(listed(&view), ["test-realm", "crescent"]);
+        assert_eq!(view.selected.as_ref(), Some(&fixture.id));
+        assert_eq!(view.button.unwrap().state, ButtonState::Pause);
+        assert_eq!(added(&fixture), [BUILT_IN]);
+        gate.open();
+        services.wait_for(&mut model, ButtonState::Play);
+    }
+    // The selected realm's client is running.
+    {
+        let fixture = Fixture::new();
+        prepare(&fixture);
+        let mut instance = fixture.instance();
+        let mut launcher = fixture.open(&mut instance);
+        fixture.run(&mut launcher).unwrap();
+        let (host, fetch) = realm_host();
+        let mut model = Model::new(launcher, None, None).with_default_realm(Some(BUILT_IN), fetch);
+        let mut services = TestServices::default();
+        services.initialize(&mut model);
+        services.wait_for(&mut model, ButtonState::Play);
+        services.dispatch(&mut model, Action::PressButton);
+        assert_eq!(model.take_window_action(), Some(WindowAction::Minimise));
+        host.answer(BUILT_IN, Ok(built_in_realm(&fixture)));
+        services.finish_default_realm(&mut model);
+        let view = model.view();
+        assert_eq!(listed(&view), ["test-realm", "crescent"]);
+        assert_eq!(view.selected.as_ref(), Some(&fixture.id));
+        assert_eq!(view.button.unwrap().state, ButtonState::Running);
+        assert_eq!(added(&fixture), [BUILT_IN]);
+        services.client.exit(exit_status(0));
+        services.wait_for(&mut model, ButtonState::Play);
+    }
+}
+
+#[test]
+fn t_lch_01_built_in_realm_added_by_its_link_first_is_recorded_as_added() {
+    let fixture = Fixture::new();
+    prepare(&fixture);
+    let crescent: RealmId = "crescent".parse().unwrap();
+    let mut services = TestServices::default();
+    services
+        .transport
+        .responses
+        .insert(BUILT_IN.into(), built_in_realm(&fixture));
+    let mut instance = fixture.instance();
+    let launcher = fixture.open(&mut instance);
+    let (host, fetch) = realm_host();
+    let mut model = Model::new(launcher, None, None).with_default_realm(Some(BUILT_IN), fetch);
+    services.initialize(&mut model);
+    services.dispatch(
+        &mut model,
+        Action::Open(OpenRequest::Link(
+            "csrealm://content.crescentsiege.com/crescent".into(),
+        )),
+    );
+    assert!(matches!(model.view().dialog, Some(Dialog::Trust { .. })));
+    services.dispatch(&mut model, Action::Confirm);
+    assert_eq!(listed(&model.view()), ["test-realm", "crescent"]);
+    assert!(added(&fixture).is_empty());
+
+    host.answer(BUILT_IN, Ok(built_in_realm(&fixture)));
+    services.finish_default_realm(&mut model);
+    let view = model.view();
+    assert_eq!(listed(&view), ["test-realm", "crescent"]);
+    assert_eq!(view.selected.as_ref(), Some(&crescent));
+    assert_eq!((view.dialog, view.notice), (None, None));
+    assert_eq!(added(&fixture), [BUILT_IN]);
+    drop(model);
+
+    // Recorded: the next start fetches nothing.
+    let launcher = fixture.open(&mut instance);
+    let (host, fetch) = realm_host();
+    let mut model = Model::new(launcher, None, None).with_default_realm(Some(BUILT_IN), fetch);
+    services.initialize(&mut model);
+    host.wait_released();
+    assert!(host.requests().is_empty());
+    assert_eq!(model.view().realms.len(), 2);
+}
+
+#[test]
+fn t_lch_01_closing_the_window_drops_the_built_in_realm_fetch() {
+    let fixture = Fixture::new();
+    prepare(&fixture);
+    let mut services = TestServices::default();
+    let mut instance = fixture.instance();
+    let settings = fixture.files.settings();
+    {
+        let launcher = fixture.open(&mut instance);
+        let (host, fetch) = realm_host();
+        let mut model = Model::new(launcher, None, None).with_default_realm(Some(BUILT_IN), fetch);
+        services.initialize(&mut model);
+        let before = fs::read(&settings).unwrap();
+        services.dispatch(&mut model, Action::CloseWindow);
+        assert_eq!(model.take_window_action(), Some(WindowAction::Close));
+        assert!(model.should_exit());
+        // The fetch finishes after shutdown began; its result is never read.
+        host.answer(BUILT_IN, Ok(built_in_realm(&fixture)));
+        host.wait_released();
+        model.poll(&mut services.services());
+        services.finish_default_realm(&mut model);
+        assert_eq!(listed(&model.view()), ["test-realm"]);
+        assert_eq!(fs::read(&settings).unwrap(), before);
+        assert_eq!(host.requests(), [BUILT_IN]);
+    }
+    {
+        // Nothing was recorded, so the next start fetches it again.
+        let launcher = fixture.open(&mut instance);
+        let (host, fetch) = realm_host();
+        let mut model = Model::new(launcher, None, None).with_default_realm(Some(BUILT_IN), fetch);
+        services.initialize(&mut model);
+        assert_eq!(listed(&model.view()), ["test-realm"]);
+        host.answer(BUILT_IN, Ok(built_in_realm(&fixture)));
+        services.finish_default_realm(&mut model);
+        assert_eq!(listed(&model.view()), ["test-realm", "crescent"]);
+        assert_eq!(added(&fixture), [BUILT_IN]);
+        assert_eq!(host.requests(), [BUILT_IN]);
+    }
+}
+
+#[test]
+fn t_lch_01_without_a_built_in_realm_the_first_start_lists_nothing() {
+    let fixture = Fixture::new();
+    let mut instance = fixture.instance();
+    let mut launcher = Launcher::open(&mut instance, false).unwrap();
+    fixture.attach(&mut launcher);
+    let (host, fetch) = realm_host();
+    let mut model = Model::new(launcher, None, None).with_default_realm(None, fetch);
+    let mut services = TestServices::default();
+    services.initialize(&mut model);
+    host.wait_released();
+    assert!(host.requests().is_empty());
+    let view = model.view();
+    assert!(view.realms.is_empty());
+    assert_eq!((view.selected, view.dialog, view.notice), (None, None, None));
+    assert!(services.transport.gets.is_empty());
 }

@@ -167,7 +167,9 @@ fn check_windows(
 }
 
 /// One binding of a window in one layout: the layout asset, the canonical path, the kind and the mark.
-type BindingKey = (String, String, Kind, Requirement);
+/// The asset, path, kind and requirement of a binding, and whether the lookup found a control of another kind
+/// (HUD-008, Q-1672).
+type BindingKey = (String, String, Kind, Requirement, bool);
 
 /// The classes a player of each nation can be (GST-110: `classes.nation`, null for any nation). A
 /// class-dependent window is checked only against the playing classes of the nation whose layout it shows.
@@ -234,6 +236,7 @@ impl Missing {
                     binding.path.clone(),
                     binding.kind,
                     binding.requirement,
+                    binding.wrong_kind,
                 ))
                 .or_default()
                 .entry(nation)
@@ -243,7 +246,7 @@ impl Missing {
     }
 
     fn report(self, window: &str, diagnostics: &mut ContentDiagnostics) {
-        for ((asset, path, kind, requirement), players) in self.bindings {
+        for ((asset, path, kind, requirement, wrong_kind), players) in self.bindings {
             let mark = match requirement {
                 Requirement::Required => "required control".to_owned(),
                 Requirement::Run => "first element of the run".to_owned(),
@@ -266,11 +269,15 @@ impl Missing {
                 })
                 .collect::<Vec<_>>()
                 .join("; ");
+            // Q-1672: a control found with another kind is reported as such, not as missing.
+            let outcome = if wrong_kind {
+                "has the wrong kind"
+            } else {
+                "did not resolve"
+            };
             let problem = ContentProblem::asset(
                 asset,
-                format!(
-                    "TST-041 HUD: window {window}: {mark} {path} ({kind:?}) did not resolve, for {players}"
-                ),
+                format!("TST-041 HUD: window {window}: {mark} {path} ({kind:?}) {outcome}, for {players}"),
             );
             if requirement.is_error() {
                 diagnostics.problems.push(problem);

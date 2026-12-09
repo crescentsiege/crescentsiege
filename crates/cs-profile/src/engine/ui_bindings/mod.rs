@@ -231,6 +231,13 @@ pub struct ExpandedBinding<Id> {
     pub kind: Kind,
     pub requirement: Requirement,
     pub node: Option<Id>,
+    /// HUD-007 rule 3: the profile setting under which a rule uses this control, worded to follow "when". Such a
+    /// binding is bound only while its setting selects it, so a binding carrying one is always selected; LAY-060
+    /// names the setting.
+    pub setting: Option<&'static str>,
+    /// HUD-008 and HLP-001: the lookup found a control but of another kind than `kind`, so `node` is `None` and the
+    /// report says `wrong kind` rather than `missing`.
+    pub wrong_kind: bool,
 }
 
 #[derive(Debug)]
@@ -251,6 +258,15 @@ impl<Id> Expanded<Id> {
     pub fn missing_required(&self) -> impl Iterator<Item = &str> {
         self.bindings.iter().filter_map(|entry| {
             (entry.requirement.is_error() && entry.node.is_none()).then_some(entry.path.as_str())
+        })
+    }
+
+    /// The unresolved `required` and `run` bindings, each with whether its control was found with the wrong kind
+    /// (HUD-008, HLP-001): reports say `wrong kind` for those and `missing` for the rest.
+    pub fn unresolved_required(&self) -> impl Iterator<Item = (&str, bool)> {
+        self.bindings.iter().filter_map(|entry| {
+            (entry.requirement.is_error() && entry.node.is_none())
+                .then_some((entry.path.as_str(), entry.wrong_kind))
         })
     }
 
@@ -284,7 +300,33 @@ impl<Id> Expanded<Id> {
             kind,
             requirement,
             node,
+            setting: None,
+            wrong_kind: false,
         });
+    }
+
+    /// Pushes a binding whose lookup found `found`, bound as `node`: a control found but not bound has the wrong
+    /// kind (HUD-008, HLP-001).
+    pub(in crate::engine) fn push_found(
+        &mut self,
+        path: impl Into<String>,
+        kind: Kind,
+        requirement: Requirement,
+        found: bool,
+        node: Option<Id>,
+    ) {
+        let wrong_kind = found && node.is_none();
+        self.push(path, kind, requirement, node);
+        if let Some(entry) = self.bindings.last_mut() {
+            entry.wrong_kind = wrong_kind;
+        }
+    }
+
+    /// Marks the bindings of `path` as used only under `setting` (HUD-007 rule 3).
+    pub(in crate::engine) fn gate(&mut self, path: &str, setting: &'static str) {
+        for entry in self.bindings.iter_mut().filter(|entry| entry.path == path) {
+            entry.setting = Some(setting);
+        }
     }
 
     pub(in crate::engine) fn apply_mappings<'a>(&mut self, mapped: impl Fn(&str) -> Option<&'a str>) {
@@ -342,6 +384,12 @@ pub(in crate::engine) fn id_mapping<'a>(
     ids.iter()
         .find(|(key, _)| key.eq_ignore_ascii_case(path))
         .and_then(|(_, value)| mapped_id(value, nation))
+}
+
+/// Whether `ids` has an entry for `path`, whatever its value: a per-nation table without the nation's entry still
+/// decides, giving the canonical ID (HUD-002).
+pub(in crate::engine) fn has_id_entry(ids: Option<&ProfileValue>, path: &str) -> bool {
+    matches!(ids, Some(ProfileValue::Record(ids)) if ids.keys().any(|key| key.eq_ignore_ascii_case(path)))
 }
 
 fn mapping_keys(ids: Option<&ProfileValue>, nation: u32) -> impl Iterator<Item = &str> {
@@ -640,6 +688,8 @@ impl<'a> WindowTable<'a> {
                                     kind,
                                     requirement,
                                     node,
+                                    setting: None,
+                                    wrong_kind: false,
                                 });
                             }
                         }
@@ -649,15 +699,18 @@ impl<'a> WindowTable<'a> {
                 }
             };
             bindings.extend(live.bindings.into_iter().map(|entry| {
+                let found = entry.node.is_some();
                 let node = entry.node.and_then(|id| {
                     let (node, _, path) = tree.nodes.get(id)?;
                     entry.kind.matches(&node.kind).then(|| path.clone())
                 });
                 ExpandedBinding {
                     path: entry.path,
+                    wrong_kind: entry.wrong_kind || found && node.is_none(),
                     node,
                     kind: entry.kind,
                     requirement: entry.requirement,
+                    setting: entry.setting,
                 }
             }));
         }
@@ -1128,6 +1181,66 @@ btn_cancel='fixture_cancel'
         }
     }
 
+    // HUD-007 rule 3, LAY-060: a control a rule uses only under a profile setting is bound only while the setting
+    // selects it, and then carries the setting; other controls carry none.
+    #[test]
+    fn hud_007_setting_gated_controls_carry_their_setting() {
+        fn setting<Id>(result: &Expanded<Id>, path: &str) -> BTreeSet<Option<&'static str>> {
+            let entries: BTreeSet<_> = result
+                .bindings
+                .iter()
+                .filter(|entry| entry.path == path)
+                .map(|entry| entry.setting)
+                .collect();
+            assert!(!entries.is_empty(), "{path} is not bound");
+            entries
+        }
+        let tables = BTreeMap::new();
+        let root = fixture("");
+
+        let helper = profile(
+            &[(
+                "profile/ui/quests_party.toml",
+                "[nqp.helper]\ntabs=[{tab='help',button='fixture_help_tab'}]\npage_view=[]\n",
+            )],
+            "'quests_party_ui'",
+        );
+        let result = expand(&helper, "helper", 1, &root, &tables);
+        assert_eq!(
+            setting(&result, "txt_help"),
+            [Some("nqp.helper.page_view does not cover the help lists")].into()
+        );
+        assert_eq!(setting(&result, "fixture_help_tab"), [None].into());
+        assert_eq!(setting(&result, "btn_close"), [None].into());
+
+        let strips = profile(
+            &[(
+                "profile/wkc.toml",
+                "[wkc.strip]\nstyles=['quest','notice']\nfoldable=[]\nfold_carriers=['quest']\n",
+            )],
+            "'wkc'",
+        );
+        let tree = LayoutTree::new(&root);
+        let quest = foundation::expand(&tree, &strips, "event_strip_quest", 1, None);
+        for path in ["btn_fold", "btn_unfold"] {
+            assert_eq!(
+                setting(&quest, path),
+                [Some(
+                    "wkc.strip.foldable or wkc.strip.fold_carriers lists the strip's style"
+                )]
+                .into()
+            );
+        }
+        assert_eq!(setting(&quest, "btn_item"), [None].into());
+
+        let seal = expand(&profile(&[], ""), "char_seal", 1, &root, &tables);
+        assert_eq!(
+            setting(&seal, "base_code/btn_cancel"),
+            [Some("ixc.seal.code_cancellable is true")].into()
+        );
+        assert_eq!(setting(&seal, "base_pick/btn_cancel"), [None].into());
+    }
+
     #[test]
     fn helper_binds_the_fallback_body_only_for_lists_without_a_page_view() {
         for (views, has_faq, needs_fallback) in [
@@ -1162,6 +1275,206 @@ btn_cancel='fixture_cancel'
                     .any(|entry| entry.path.starts_with("btn_tab_"))
             );
         }
+    }
+
+    // GST-012, NQP-001, HUD-007 rules 1 and 4: a journal role mapped only through `profile/ui/screens.toml` is bound
+    // at that path from the window's root, so it is neither missing nor found by its canonical ID elsewhere; a mapped
+    // path the layout lacks is missing and `required`; an empty path is unused; an `ids` entry decides first.
+    #[test]
+    fn gst_012_nqp_001_helper_roles_bind_their_screens_path_unless_ids_maps_them() {
+        let profile = profile(
+            &[
+                (
+                    "profile/ui/screens.toml",
+                    "[helper]\ntree_help='fixture_group/fixture_rows'\ntxt_back='fixture_group/fixture_gone'\n\
+                     txt_help=''\nedit_find='fixture_group/fixture_search'\n",
+                ),
+                (
+                    "profile/ui/quests_party.toml",
+                    "[nqp.windows.helper.ids]\nedit_find='fixture_find'\n",
+                ),
+            ],
+            "'quests_party_ui'",
+        );
+        let group = "[[root.children]]\nid='fixture_group'\nkind='window'\nrect=[0,0,50,50]\n\
+                     [[root.children.children]]\nid='fixture_rows'\nkind='tree'\nrect=[0,0,10,10]\n\
+                     [[root.children.children]]\nid='fixture_search'\nkind='entry'\nrect=[0,0,10,10]\n\
+                     font={role='ui',size=12}\n";
+        let root = fixture(&format!(
+            "{}{}{group}",
+            fixture_control("fixture_find", "entry"),
+            fixture_control("tree_help", "tree"),
+        ));
+        let result = expand(&profile, "helper", 1, &root, &BTreeMap::new());
+        let binding = |path: &str| {
+            let found: Vec<_> = result
+                .bindings
+                .iter()
+                .filter(|entry| entry.path == path)
+                .collect();
+            assert!(found.len() <= 1, "{path}: {found:#?}");
+            found.first().map(|entry| (entry.requirement, entry.node.clone()))
+        };
+        // The screens path wins over a canonical `tree_help` at the root (child 1).
+        assert_eq!(
+            binding("tree_help"),
+            Some((Requirement::Required, Some(vec![2, 0])))
+        );
+        assert_eq!(binding("edit_find"), Some((Requirement::Required, Some(vec![0]))));
+        assert_eq!(binding("txt_back"), Some((Requirement::Required, None)));
+        assert_eq!(binding("txt_help"), None);
+        let missing: BTreeSet<_> = result.missing_required().collect();
+        assert!(
+            !missing.contains("tree_help") && !missing.contains("edit_find"),
+            "{missing:?}"
+        );
+        assert!(
+            missing.contains("txt_back") && !missing.contains("txt_help"),
+            "{missing:?}"
+        );
+        assert!(missing.contains("txt_talk"), "{missing:?}");
+
+        // The run-time lookup is the same one.
+        let tree = LayoutTree::new(&root);
+        let resolve = |role| foundation::resolve_control_for_nation(&profile, &tree, "helper", role, 1);
+        assert_eq!(resolve("tree_help"), tree.find(["fixture_group", "fixture_rows"]));
+        assert_eq!(resolve("edit_find"), tree.find(["fixture_find"]));
+        assert_eq!(resolve("txt_back"), None);
+        assert_eq!(resolve("txt_help"), None);
+    }
+
+    // HLP-001 and HUD-008 (Q-1672): a journal control of another kind than its role is unresolved in the client's
+    // binding list and run-time lookup alike, found by its canonical ID, through `profile/ui/screens.toml` or at a
+    // profile path, and flagged as of the wrong kind rather than missing; a control of the right kind binds. The
+    // viewer's expansion flags the same controls.
+    #[test]
+    fn hlp_001_hud_008_a_wrong_kind_helper_control_is_unresolved_and_flagged() {
+        let profile = profile(
+            &[
+                (
+                    "profile/ui/screens.toml",
+                    "[helper]\ntxt_back='fixture_group/fixture_back'\n",
+                ),
+                (
+                    "profile/ui/quests_party.toml",
+                    "[nqp.helper]\ntabs=[{tab='help',button='fixture_tab'}]\n",
+                ),
+            ],
+            "'quests_party_ui'",
+        );
+        let root = fixture(&format!(
+            "{}{}{}{}[[root.children.children]]\nid='fixture_back'\nkind='button'\nrect=[0,0,10,10]\n",
+            fixture_control("txt_talk", "button"),
+            fixture_control("tree_list", "tree"),
+            fixture_control("fixture_tab", "text"),
+            fixture_control("fixture_group", "window"),
+        ));
+        let tree = LayoutTree::new(&root);
+        let client = foundation::expand(&tree, &profile, "helper", 1, None);
+        let viewer = expand(&profile, "helper", 1, &root, &BTreeMap::new());
+        let flags = |bindings: Vec<(String, bool, bool)>, path: &str| {
+            let found: Vec<_> = bindings
+                .into_iter()
+                .filter(|(entry, ..)| entry == path)
+                .map(|(_, bound, wrong_kind)| (bound, wrong_kind))
+                .collect();
+            assert_eq!(found.len(), 1, "{path}: {found:?}");
+            found[0]
+        };
+        for (path, expected) in [
+            ("txt_talk", (false, true)),
+            ("txt_back", (false, true)),
+            ("fixture_tab", (false, true)),
+            ("tree_list", (true, false)),
+            ("txt_default", (false, false)),
+        ] {
+            let client_flags = client
+                .bindings
+                .iter()
+                .map(|entry| (entry.path.clone(), entry.node.is_some(), entry.wrong_kind))
+                .collect();
+            let viewer_flags = viewer
+                .bindings
+                .iter()
+                .map(|entry| (entry.path.clone(), entry.node.is_some(), entry.wrong_kind))
+                .collect();
+            assert_eq!(flags(client_flags, path), expected, "client {path}");
+            assert_eq!(flags(viewer_flags, path), expected, "viewer {path}");
+        }
+        let unresolved: BTreeMap<_, _> = client.unresolved_required().collect();
+        assert_eq!(unresolved.get("txt_talk"), Some(&true));
+        assert_eq!(unresolved.get("txt_back"), Some(&true));
+        assert_eq!(unresolved.get("txt_default"), Some(&false));
+        assert_eq!(unresolved.get("tree_list"), None);
+
+        let resolve = |role| foundation::resolve_control_for_nation(&profile, &tree, "helper", role, 1);
+        assert_eq!(resolve("txt_talk"), None);
+        assert_eq!(resolve("txt_back"), None);
+        assert_eq!(resolve("tree_list"), tree.find(["tree_list"]));
+    }
+
+    // HUD-002 and HUD-008 (Q-1672): a HUD window control the search path has only with another kind than its
+    // binding, by its canonical ID or by a per-nation `ids` value, is unresolved and flagged as of the wrong kind;
+    // a control of the right kind later on the path still binds, and an absent one is not flagged. The client's
+    // expansion and the viewer's agree.
+    #[test]
+    fn hud_008_a_wrong_kind_hud_control_is_flagged_unless_the_path_has_the_right_kind() {
+        let profile = profile(
+            &[(
+                "profile/hud.toml",
+                "[windows.hp_bar.ids]\ntext_id={1='fixture_name'}\n",
+            )],
+            "'hud'",
+        );
+        let root = fixture(&format!(
+            "{}{}{}{}[[root.children.children]]\nid='Text_HP'\nkind='text'\nrect=[0,0,10,10]\n\
+             font={{role='ui',size=12}}\n",
+            fixture_control("Progress_HP", "text"),
+            fixture_control("Text_HP", "button"),
+            fixture_control("fixture_name", "button"),
+            fixture_control("group_minimap", "window"),
+        ));
+        let tree = LayoutTree::new(&root);
+        let client = hud::expand_for_nation(&tree, &profile, crate::engine::hud::WindowRole::HpBar, 1);
+        let viewer = expand(&profile, "hp_bar", 1, &root, &BTreeMap::new());
+        let flags = |bindings: Vec<(String, bool, bool)>, path: &str| {
+            let found: Vec<_> = bindings
+                .into_iter()
+                .filter(|(entry, ..)| entry == path)
+                .map(|(_, bound, wrong_kind)| (bound, wrong_kind))
+                .collect();
+            assert_eq!(found.len(), 1, "{path}: {found:?}");
+            found[0]
+        };
+        for (path, expected) in [
+            ("Progress_HP", (false, true)),
+            ("text_id", (false, true)),
+            ("Text_HP", (true, false)),
+            ("Text_MSP", (false, false)),
+        ] {
+            let client_flags = client
+                .bindings
+                .iter()
+                .map(|entry| (entry.path.clone(), entry.node.is_some(), entry.wrong_kind))
+                .collect();
+            let viewer_flags = viewer
+                .bindings
+                .iter()
+                .map(|entry| (entry.path.clone(), entry.node.is_some(), entry.wrong_kind))
+                .collect();
+            assert_eq!(flags(client_flags, path), expected, "client {path}");
+            assert_eq!(flags(viewer_flags, path), expected, "viewer {path}");
+        }
+        assert_eq!(
+            client.controls().get("Text_HP"),
+            tree.find(["group_minimap", "Text_HP"]).as_ref()
+        );
+        assert_eq!(resolved_path(&viewer, "Text_HP"), Some(&[3, 0][..]));
+        let unresolved: BTreeMap<_, _> = client.unresolved_required().collect();
+        assert_eq!(unresolved.get("Progress_HP"), Some(&true));
+        assert_eq!(unresolved.get("text_id"), Some(&true));
+        assert_eq!(unresolved.get("Text_MSP"), Some(&false));
+        assert_eq!(unresolved.get("Text_HP"), None);
     }
 
     #[test]

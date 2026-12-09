@@ -1447,3 +1447,245 @@ fn zon_094_select_scene_loads_the_zone_row_without_its_preloads() {
     assert!(assets.textures.is_cached(&id));
     drop(select);
 }
+
+/// An effect bundle of one particle part whose emitter emits one long-lived particle each time it is advanced, even
+/// by no time (an emit interval of 0).
+const EMITTER: &str = "fx/emitter.cseffect";
+/// The effects-table row showing [`EMITTER`].
+const EMITTER_ROW: u32 = 9;
+/// The effect plug item 1002 wears: one entry showing [`EMITTER`] on joint 0.
+const EMITTER_PLUG: &str = "fx/emitter.csfxplug";
+
+/// An item worn on the back that shows the fixture's cloth cloak.
+const CLOTH_CLOAK: u32 = 2003;
+
+/// The slot fixture with item 1002, a blade whose effect plug [`EMITTER_PLUG`] shows [`EMITTER`], also effect row
+/// [`EMITTER_ROW`], and item [`CLOTH_CLOAK`].
+fn emitter_assets() -> (tempfile::TempDir, Assets, cs_render::RenderOptions) {
+    use cs_formats::{
+        effect::{self, Effect, EffectPart, EmitKind, PartCommon, PartKind, ParticlePart},
+        mesh::BlendFactor,
+    };
+
+    armed_assets(|root| {
+        let part = EffectPart {
+            common: PartCommon {
+                state: 0b0001_0010,
+                src_factor: BlendFactor::SrcAlpha,
+                dst_factor: BlendFactor::InvSrcAlpha,
+                start_time: 0.0,
+                life: 0.0,
+                fade_in: 0.0,
+                fade_out: 0.0,
+                hide_time: 0.0,
+                show_time: 0.0,
+                offset: [0.0; 3],
+                velocity: [0.0; 3],
+                acceleration: [0.0; 3],
+                spin: [0.0; 3],
+                frame_rate: 0.0,
+                frame_flags: 0,
+                frames: Vec::new(),
+            },
+            kind: PartKind::Particle(ParticlePart {
+                max_particles: 64,
+                burst: 1,
+                emit_kind: EmitKind::Spread,
+                flags: 0,
+                size_min: 0.5,
+                size_max: 0.5,
+                life_min: 100.0,
+                life_max: 100.0,
+                box_min: [0.0; 3],
+                box_max: [0.0; 3],
+                emit_interval: 0.0,
+                spread: 0.0,
+                gather_point: [0.0; 3],
+                emit_direction: [0.0, 0.0, 1.0],
+                speed: 0.0,
+                particle_spin: 0.0,
+                gravity: 0.0,
+                texture_spin: 0.0,
+                grow: [0.0; 2],
+                keys: Vec::new(),
+                emitter_shape: None,
+                emitter_rate: 0.0,
+            }),
+        };
+        let bytes = effect::write(&Effect {
+            life: 0.0,
+            speed: 0.0,
+            shake_delay: 0.0,
+            forward: -1,
+            flags: 0,
+            parts: vec![part],
+        })
+        .unwrap();
+        fs::write(root.join(EMITTER), bytes).unwrap();
+        append(
+            root,
+            "tables/effects.toml",
+            &format!("[[row]]\nid = {EMITTER_ROW}\neffect = '{EMITTER}'\n"),
+        );
+        write(
+            root,
+            EMITTER_PLUG,
+            &format!("[[entry]]\neffect = '{EMITTER}'\njoint = 0\n"),
+        );
+        append(
+            root,
+            "tables/items.toml",
+            &format!(
+                "[[row]]\nid = {CLOTH_CLOAK}\nname = 'item.cloth_mantle'\ncategory = 'armour'\nmodel = 3\nslots = [1]\n"
+            ),
+        );
+        format!("effect_plug = '{EMITTER_PLUG}'")
+    })
+}
+
+/// What a frame of the selection scene advances: the zone's progress and its point effect's state (with a zone),
+/// and the slot character's attached effect clocks and random draws and its cloaks.
+#[derive(Debug, Clone, PartialEq)]
+struct SelectProgress {
+    zone: Option<(f64, u64)>,
+    point: Option<crate::scene::EffectState>,
+    plug_clocks: Vec<f32>,
+    plug_draws: Vec<u64>,
+    cloaks: Vec<Vec<[f32; 3]>>,
+}
+
+fn select_progress(scene: &mut SelectScene, point: Option<u64>) -> SelectProgress {
+    let (zone, point) = match &mut scene.background {
+        super::render::Background::Zone(world) => (
+            Some(world.zone_progress()),
+            point.and_then(|serial| {
+                world
+                    .effects_mut()
+                    .point_effect_states()
+                    .into_iter()
+                    .find(|state| state.serial == serial)
+            }),
+        ),
+        super::render::Background::Backdrop(_) => (None, None),
+    };
+    let character = scene.character(0).unwrap();
+    SelectProgress {
+        zone,
+        point,
+        plug_clocks: character.effect_plug_clocks(),
+        plug_draws: character.effect_plug_random_draws(),
+        cloaks: [0, 1]
+            .into_iter()
+            .flat_map(|slot| scene.character(slot).unwrap().cloak_positions())
+            .collect(),
+    }
+}
+
+// ENG-012 (Q-1655), ANI-050: the character-selection scene's F6 step is its update. Once per frame, by the frame's
+// step, it advances the zone, the zone's effects, the characters' attached effects and their cloaks; the draw (F9)
+// advances none of them, also before the first update. So an interval-0 emitter, in the zone or worn by a character,
+// emits once a frame, not again in the draw. For the zone scene and the flat backdrop.
+#[test]
+fn eng_012_the_select_scene_advances_once_per_frame_in_its_update_and_its_draw_only_draws() {
+    const STEP: Duration = Duration::from_millis(50);
+    let (_folder, mut assets, options) = emitter_assets();
+    let size = PixelSize::new(96, 72);
+    let video = SelectVideo {
+        shadows: false,
+        ..SelectVideo::default()
+    };
+    for id in [SCENE_ID, BACKDROP_ID] {
+        let descriptor = SelectDescriptor::load(&assets.profile.profile, id).unwrap();
+        let camera = SelectCamera::new(descriptor, &assets.profile.profile).unwrap();
+        let summary = |slot, equipment| SlotSummary {
+            slot,
+            race: 1,
+            class: 1,
+            appearance: &[0, 0],
+            equipment,
+            created: false,
+        };
+        // Slot 0 wears the blade with the emitter and the simple cloak, slot 1 the cloth cloak.
+        let summaries = [
+            summary(0, &[(0, 1002), (1, 2001)]),
+            summary(1, &[(1, CLOTH_CLOAK)]),
+        ];
+        let mut scene =
+            SelectScene::load(&mut assets, camera.clone(), &summaries, options, size, video).unwrap();
+        let point = match &mut scene.background {
+            super::render::Background::Zone(world) => {
+                let effects = world.effects_mut();
+                let asset = effects
+                    .load_point_effect(&mut assets, EMITTER_ROW)
+                    .unwrap()
+                    .unwrap();
+                Some(
+                    effects
+                        .place_point_effect(&asset, Vec3::new(13.0, 0.0, 11.0))
+                        .unwrap(),
+                )
+            }
+            super::render::Background::Backdrop(_) => None,
+        };
+        let initial = select_progress(&mut scene, point);
+        assert_eq!(initial.cloaks.len(), 2, "{id}: the characters wear a cloak each");
+        drop(scene.prepare(size, &assets, STEP, video).unwrap());
+        assert_eq!(
+            select_progress(&mut scene, point),
+            initial,
+            "{id}: a draw before the first update advanced the scene"
+        );
+        let step = STEP.as_secs_f32();
+        for frame in 1..=3 {
+            let before = select_progress(&mut scene, point);
+            scene.advance_with_camera(&camera, STEP).unwrap();
+            scene.update(size, &assets, STEP, video).unwrap();
+            let updated = select_progress(&mut scene, point);
+            if let (Some(before), Some(updated)) = (before.zone, updated.zone) {
+                assert!(
+                    (updated.0 - before.0 - STEP.as_secs_f64()).abs() < 1e-9,
+                    "{id} frame {frame}: the update advanced the zone by {}",
+                    updated.0 - before.0
+                );
+            }
+            if point.is_some() {
+                let (before, updated) = (before.point.unwrap(), updated.point.unwrap());
+                assert!(
+                    (updated.clock - before.clock - step).abs() < 1e-5,
+                    "{id} frame {frame}: the update advanced the zone's effect by {}",
+                    updated.clock - before.clock
+                );
+                assert!(
+                    updated.random_draws > before.random_draws,
+                    "{id} frame {frame}: the zone's effect did not emit"
+                );
+            }
+            assert_eq!(
+                updated.plug_clocks.len(),
+                1,
+                "{id} frame {frame}: the character wears the emitter"
+            );
+            let advanced = updated.plug_clocks[0] - before.plug_clocks.first().copied().unwrap_or(0.0);
+            assert!(
+                (advanced - step).abs() < 1e-5,
+                "{id} frame {frame}: the update advanced the worn effect by {advanced}"
+            );
+            assert!(
+                updated.plug_draws[0] > before.plug_draws.first().copied().unwrap_or(0),
+                "{id} frame {frame}: the worn effect did not emit"
+            );
+            for (index, (cloak, previous)) in updated.cloaks.iter().zip(&before.cloaks).enumerate() {
+                assert_ne!(
+                    cloak, previous,
+                    "{id} frame {frame}: the update did not simulate cloak {index}"
+                );
+            }
+            drop(scene.prepare(size, &assets, STEP, video).unwrap());
+            assert_eq!(
+                select_progress(&mut scene, point),
+                updated,
+                "{id} frame {frame}: the draw advanced the scene"
+            );
+        }
+    }
+}

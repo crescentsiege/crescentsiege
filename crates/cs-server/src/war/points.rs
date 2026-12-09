@@ -115,7 +115,7 @@ pub(crate) fn character_id(value: &Value) -> Option<CharId> {
     (parsed.to_string() == id).then_some(CharId(parsed))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum Adjustment {
     Points(i32),
     Money(i64),
@@ -431,7 +431,20 @@ impl Drop for QuestShare {
     }
 }
 
+/// What [`super::Wars::adjust_absent`] did with a character that is not in the world.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Absent {
+    /// The stored character was changed.
+    Applied,
+    /// No such character in the world.
+    Missing,
+    /// The character is being selected or is in the world: nothing was written.
+    Present,
+}
+
 impl super::Wars {
+    /// [`Self::adjust_absent`], with a character selected or present refused as busy; `false`
+    /// when there is no such character.
     pub(crate) async fn adjust_offline(
         &self,
         simulation: &crate::zone::Simulation,
@@ -440,10 +453,27 @@ impl super::Wars {
         war: Option<u16>,
         awards: &[Adjustment],
     ) -> Result<bool, super::Error> {
+        match self.adjust_absent(simulation, world, id, war, awards).await? {
+            Absent::Applied => Ok(true),
+            Absent::Missing => Ok(false),
+            Absent::Present => Err(super::Error::RewardBusy),
+        }
+    }
+
+    /// Applies `awards` to the stored character `id` while it is neither being selected nor in
+    /// the world, under its character entry, which a selection takes before it loads.
+    pub(crate) async fn adjust_absent(
+        &self,
+        simulation: &crate::zone::Simulation,
+        world: cs_storage::WorldId,
+        id: CharId,
+        war: Option<u16>,
+        awards: &[Adjustment],
+    ) -> Result<Absent, super::Error> {
         let entry = self.character_entry(id);
         let _guard = entry.lock().await;
         if simulation.selecting_or_present(world, id) {
-            return Err(super::Error::RewardBusy);
+            return Ok(Absent::Present);
         }
         let Some(mut character) = simulation
             .storage
@@ -451,7 +481,7 @@ impl super::Wars {
             .await?
             .filter(|character| character.world == world && character.deleted_at.is_none())
         else {
-            return Ok(false);
+            return Ok(Absent::Missing);
         };
         let view = if awards
             .iter()
@@ -474,7 +504,7 @@ impl super::Wars {
                 self.tally_points(world, war, id, character.nation, delta);
             }
         }
-        Ok(true)
+        Ok(Absent::Applied)
     }
 
     pub(crate) async fn gm_standing(

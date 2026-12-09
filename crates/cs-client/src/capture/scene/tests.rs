@@ -139,6 +139,8 @@ struct Session {
     scene: Scene,
     lose_world: Rc<Cell<bool>>,
     inject: Rc<RefCell<VecDeque<ServerMessage>>>,
+    /// The client's worker pool and asset manager, when attached as `App` attaches them.
+    tasks: Option<crate::tasks::ClientTasks>,
 }
 
 impl Session {
@@ -156,6 +158,25 @@ impl Session {
     fn in_world_from(
         fixture: impl FnOnce(&std::path::Path),
         profile: impl FnOnce(&mut cs_profile::MemorySource),
+    ) -> Self {
+        Self::start(fixture, profile, None)
+    }
+
+    /// [`Self::in_world_with`], with the client's worker pool and asset manager attached to the front and the scene,
+    /// as `App` attaches them; unreferenced entries are kept an hour (ENG-062).
+    fn in_world_managed(fixture: impl FnOnce(&std::path::Path)) -> Self {
+        let tasks = crate::tasks::ClientTasks::start(
+            &cs_engine::tasks::PoolConfig::new(2, 65_536, 512).unwrap(),
+            cs_engine::assets::manager::AssetConfig::default().with_keep(Duration::from_secs(3_600)),
+        )
+        .unwrap();
+        Self::start(fixture, |_| {}, Some(tasks))
+    }
+
+    fn start(
+        fixture: impl FnOnce(&std::path::Path),
+        profile: impl FnOnce(&mut cs_profile::MemorySource),
+        tasks: Option<crate::tasks::ClientTasks>,
     ) -> Self {
         let folder = tempfile::tempdir().unwrap();
         cs_testdata::generate_with_looks(folder.path()).unwrap();
@@ -199,13 +220,19 @@ impl Session {
             },
             ..FrontOptions::default()
         };
-        let front = FrontRuntime::new(
+        let mut front = FrontRuntime::new(
             options,
             Profile::defaults(&schema, &tables),
             Ok(content),
             Box::new(port),
         )
         .unwrap();
+        let mut scene = scene;
+        if let Some(tasks) = &tasks {
+            front.install_assets(tasks.assets());
+            scene.attach_tasks(tasks.sender());
+            scene.attach_assets(tasks.assets());
+        }
         // A windowed loop, so that F2 and F9 run; it never waits (no pacing).
         let clock = FrameLoop::new(
             FrameClock::new(Duration::from_millis(100), Some("0.05".parse().unwrap())),
@@ -218,6 +245,7 @@ impl Session {
             scene,
             lose_world,
             inject,
+            tasks,
         };
         session.until("login", |front, _| front.screen() == Screen::Login);
         session.front.queue_action(ScreenAction::LoginSubmit {
@@ -243,6 +271,9 @@ impl Session {
     /// One host frame: the front runtime, then the scene (`App::tick_scene`).
     fn frame(&mut self) {
         self.clock.run(&mut self.front);
+        if let Some(tasks) = &self.tasks {
+            tasks.drain();
+        }
         self.scene.tick(&mut self.front).unwrap();
     }
 
@@ -423,6 +454,235 @@ fn eng_076_a_lost_world_connection_clears_the_entity_store() {
             .boxes
             .iter()
             .any(|posted| posted.role == "connection.lost")
+    );
+}
+
+/// A texture of the synthetic package that the world does not use.
+const PROBE: &str = "textures/probe.ktx2";
+
+fn with_probe(root: &std::path::Path) {
+    std::fs::copy(root.join("textures/rgba8_nomips.ktx2"), root.join(PROBE)).unwrap();
+}
+
+fn texture_id(asset: &str) -> cs_pack_core::AssetId {
+    asset.parse().unwrap()
+}
+
+impl Session {
+    fn manager(&self) -> AssetManager {
+        self.tasks.as_ref().unwrap().assets()
+    }
+
+    fn texture_entries(&self, state: cs_engine::assets::manager::AssetState) -> usize {
+        self.manager()
+            .stats()
+            .entries(cs_pack_core::AssetKind::Texture, state)
+    }
+
+    /// Loads [`PROBE`] through the world's texture cache until its entry is ready, then drops it: an unreferenced
+    /// entry, kept for its keep time with its GPU texture.
+    fn unreferenced_probe(&mut self) {
+        let id = texture_id(PROBE);
+        let texture = self
+            .scene
+            .assets
+            .as_mut()
+            .unwrap()
+            .textures
+            .load_asset(id.clone());
+        for _ in 0..400 {
+            if texture.state() == cs_render::texture::LoadState::Ready
+                && self.texture_entries(cs_engine::assets::manager::AssetState::Queued) == 0
+            {
+                break;
+            }
+            self.frame();
+        }
+        assert_eq!(texture.state(), cs_render::texture::LoadState::Ready);
+        drop(texture);
+        self.frame();
+        let kind = cs_pack_core::AssetKind::Texture;
+        assert!(self.manager().is_unreferenced(&id, kind), "unreferenced");
+        assert!(self.probe_cached(), "kept for its keep time");
+    }
+
+    /// Whether [`PROBE`] still has its manager entry or its place in the texture cache, with its GPU texture.
+    fn probe_cached(&self) -> bool {
+        let id = texture_id(PROBE);
+        self.manager().contains(&id, cs_pack_core::AssetKind::Texture)
+            || self.scene.assets.as_ref().unwrap().textures.is_cached(&id)
+    }
+
+    /// Changes the zone to zone row 2, which uses zone row 1's zone and environment, and runs frames until the scene
+    /// has entered it; returns the texture entries queued or loading at that frame.
+    fn change_zone(&mut self) -> usize {
+        let position = self.front.world_player().unwrap().position;
+        self.inject.borrow_mut().push_back(ServerMessage::ZoneChange {
+            zone: 2,
+            position,
+            heading: 0.0,
+        });
+        self.until("the loading screen", |front, _| front.screen() == Screen::Loading);
+        self.until("zone 2 entered", |_, scene| {
+            scene.placeholder.as_ref().is_some_and(|world| world.zone() == 2)
+        });
+        use cs_engine::assets::manager::AssetState::{Loading, Queued};
+        self.texture_entries(Queued) + self.texture_entries(Loading)
+    }
+}
+
+// ENG-075 step 3: on a zone change, once the new zone set is requested, a texture no one holds is released at once,
+// well within its keep time, and its GPU texture freed.
+#[test]
+fn eng_075_a_zone_change_releases_an_unreferenced_texture_within_its_keep_time() {
+    let mut session = Session::in_world_managed(with_probe);
+    session.unreferenced_probe();
+    session.change_zone();
+    assert!(
+        !session.probe_cached(),
+        "the unreferenced texture and its GPU texture are released"
+    );
+    assert!(session.texture_entries(cs_engine::assets::manager::AssetState::Ready) > 0);
+}
+
+// ENG-075 step 3, ZON-011: the textures both zones use are referenced by the new zone set before the old one lets go,
+// so a zone change neither releases nor loads them again: at the frame the new zone is entered no texture entry is
+// queued or loading, and the zone's GPU textures are the same ones.
+#[test]
+fn eng_075_a_texture_both_zones_use_is_kept_through_a_zone_change() {
+    let mut session = Session::in_world_managed(|_| {});
+    for _ in 0..5 {
+        session.frame();
+    }
+    let ready = session.texture_entries(cs_engine::assets::manager::AssetState::Ready);
+    assert!(ready > 0, "the zone's textures are entries");
+    let reloading = session.change_zone();
+    assert_eq!(reloading, 0, "no shared texture is loaded again");
+    assert!(session.texture_entries(cs_engine::assets::manager::AssetState::Ready) > 0);
+}
+
+// ENG-076: returning to character select drops the world and zone sets; every texture no one holds, the world's and
+// one unreferenced well within its keep time, is released at once and its GPU texture freed.
+#[test]
+fn eng_076_returning_to_character_select_releases_unreferenced_textures_at_once() {
+    let mut session = Session::in_world_managed(with_probe);
+    session.unreferenced_probe();
+    assert!(session.front.dispatch(ScreenAction::ExitMenuOpen));
+    assert!(
+        session
+            .front
+            .dispatch(ScreenAction::ExitMenuReturnToCharacterSelect)
+    );
+    session.until("select", |front, _| front.screen() == Screen::CharacterSelect);
+    session.frame();
+    assert!(!session.probe_cached());
+    use cs_engine::assets::manager::AssetState;
+    let entries: usize = [
+        AssetState::Queued,
+        AssetState::Loading,
+        AssetState::Ready,
+        AssetState::Failed,
+    ]
+    .into_iter()
+    .map(|state| session.texture_entries(state))
+    .sum();
+    assert_eq!(entries, 0, "no texture entry is left");
+    assert_eq!(session.cached(), (0, 0, 0), "every GPU texture is freed");
+}
+
+// ENG-076, GST-170: a lost world connection clears the entity store and releases every texture no one holds at once;
+// the world scene, drawn behind the quit box, keeps its own.
+#[test]
+fn eng_076_a_lost_connection_releases_unreferenced_textures_at_once() {
+    let mut session = Session::in_world_managed(with_probe);
+    session.unreferenced_probe();
+    session.lose_world.set(true);
+    session.frame();
+    assert!(session.front.world_entities().is_none());
+    assert!(!session.probe_cached());
+    assert!(session.scene.placeholder.is_some());
+    assert!(session.texture_entries(cs_engine::assets::manager::AssetState::Ready) > 0);
+}
+
+/// A mesh of the synthetic package that the world does not use.
+const PROBE_MESH: &str = "meshes/probe.glb";
+
+fn with_probe_mesh(root: &std::path::Path) {
+    std::fs::copy(root.join("meshes/indices_u16.glb"), root.join(PROBE_MESH)).unwrap();
+}
+
+fn mesh_id(asset: &str) -> cs_pack_core::AssetId {
+    asset.parse().unwrap()
+}
+
+impl Session {
+    fn mesh_entries(&self, state: cs_engine::assets::manager::AssetState) -> usize {
+        self.manager()
+            .stats()
+            .entries(cs_pack_core::AssetKind::Mesh, state)
+    }
+
+    /// Loads [`PROBE_MESH`] through the world's mesh cache until its entry is ready, then drops it: an unreferenced
+    /// entry, kept for its keep time with its GPU buffers.
+    fn unreferenced_probe_mesh(&mut self) {
+        let id = mesh_id(PROBE_MESH);
+        let mesh = self.scene.assets.as_mut().unwrap().load_mesh(id.clone()).unwrap();
+        assert_eq!(mesh.state(), cs_render::MeshLoadState::Ready);
+        let kind = cs_pack_core::AssetKind::Mesh;
+        for _ in 0..400 {
+            if self.mesh_entries(cs_engine::assets::manager::AssetState::Queued) == 0 {
+                break;
+            }
+            self.frame();
+        }
+        assert!(self.manager().contains(&id, kind), "a mesh entry");
+        drop(mesh);
+        self.frame();
+        assert!(self.manager().is_unreferenced(&id, kind), "unreferenced");
+        assert!(self.probe_mesh_cached(), "kept for its keep time");
+    }
+
+    /// Whether [`PROBE_MESH`] still has its manager entry or its place in the mesh cache, with its GPU buffers.
+    fn probe_mesh_cached(&self) -> bool {
+        let id = mesh_id(PROBE_MESH);
+        self.manager().contains(&id, cs_pack_core::AssetKind::Mesh)
+            || self.scene.assets.as_ref().unwrap().meshes.is_cached(&id)
+    }
+}
+
+// ENG-075 step 3: on a zone change, once the new zone set is requested, a mesh no one holds is released at once, well
+// within its keep time, and its GPU buffers freed; the new zone's meshes are entries, ready.
+#[test]
+fn eng_075_a_zone_change_releases_an_unreferenced_mesh_within_its_keep_time() {
+    let mut session = Session::in_world_managed(with_probe_mesh);
+    session.unreferenced_probe_mesh();
+    session.change_zone();
+    assert!(
+        !session.probe_mesh_cached(),
+        "the unreferenced mesh and its GPU buffers are released"
+    );
+    assert!(session.mesh_entries(cs_engine::assets::manager::AssetState::Ready) > 0);
+}
+
+// ENG-067, ENG-075: zone entry requests the zone set's meshes `blocking`: the zone's shape mesh is a mesh entry of that
+// class, charged to the `mesh` budget.
+#[test]
+fn eng_067_a_zone_entry_requests_its_meshes_blocking() {
+    let session = Session::in_world_managed(|_| {});
+    let shape = mesh_id("meshes/shape_banner.glb");
+    assert_eq!(
+        session
+            .manager()
+            .entry_class(&shape, cs_pack_core::AssetKind::Mesh),
+        Some(cs_engine::tasks::TaskClass::Blocking)
+    );
+    assert!(
+        session
+            .manager()
+            .stats()
+            .charge(cs_engine::assets::manager::Budget::Mesh)
+            .referenced
+            > 0
     );
 }
 
@@ -974,4 +1234,138 @@ fn t_eng_01_a_cloak_simulates_at_f6_3_once_per_frame() {
         }
     }
     assert_eq!(simulated, 3);
+}
+
+/// What a frame of the options-screen world preview advances: the zone's progress, a point effect's state, and the
+/// previewed character's animation frame and cloaks.
+type PreviewProgress = ((f64, u64), cs_engine::scene::EffectState, f32, Vec<Vec<[f32; 3]>>);
+
+// ENG-012 (Q-1655), ANI-050: the options-screen world preview's F6 step is its update. Once per frame, by the frame's
+// time, it advances the zone, the zone's effects and the previewed character's controllers and cloaks; the draw (F9)
+// advances none of them, also before the first update. So the cloaks move over the frames with the frame's time
+// (not reset to rest by the draw), and an interval-0 emitter emits once a frame, not again in the draw.
+#[test]
+fn eng_012_the_options_preview_advances_by_the_frame_time_in_its_update_and_its_draw_only_draws() {
+    const STEP: Duration = Duration::from_millis(50);
+    let folder = tempfile::tempdir().unwrap();
+    cs_testdata::generate_with_looks(folder.path()).unwrap();
+    with_effects(folder.path());
+    {
+        // The hero keeps its finest LOD, whose cloaks simulate, at the preview camera's distance.
+        use cs_formats::character::descriptor::{self, LodThresholds};
+        let path = folder.path().join("characters/hero/hero.cschr");
+        let mut character = descriptor::parse(&std::fs::read(&path).unwrap()).unwrap();
+        character.lod = Some(LodThresholds::new(vec![vec![1_000.0, 2_000.0, 4_000.0, 8_000.0]]).unwrap());
+        std::fs::write(path, character.to_toml()).unwrap();
+    }
+    let gpu = GpuDevice::headless().unwrap();
+    let mut scene = Scene::new(
+        Content::open(folder.path()).unwrap(),
+        &gpu,
+        RenderOptions::default(),
+        PixelSize::new(128, 96),
+        |_| None,
+    )
+    .unwrap();
+    scene.zone = Some("zones/synthetic.cszone".into());
+    scene.options_player = Some("characters/hero/hero.cschr".into());
+    // The first tick enters the zone and places the previewed character.
+    scene.tick_world(STEP).unwrap();
+    let serial = {
+        // Within the particles' thinning distance of the camera.
+        let (eye, target) = (scene.view.position, scene.view.target);
+        let position = eye + (target - eye).normalize() * 5.0;
+        let (world, assets) = (scene.world.as_mut().unwrap(), scene.assets.as_mut().unwrap());
+        let effects = world.effects_mut();
+        let asset = effects.load_point_effect(assets, EMITTER).unwrap().unwrap();
+        effects.place_point_effect(&asset, position).unwrap()
+    };
+    let progress = |scene: &mut Scene| -> PreviewProgress {
+        let world = scene.world.as_mut().unwrap();
+        let point = world
+            .effects_mut()
+            .point_effect_states()
+            .into_iter()
+            .find(|state| state.serial == serial)
+            .unwrap();
+        let zone = world.zone_progress();
+        let Preview::Character(character) = &scene.options_objects[0].preview else {
+            unreachable!("a character preview")
+        };
+        (zone, point, character.frame(), character.cloak_positions())
+    };
+    let draw = |scene: &mut Scene| {
+        let Scene {
+            world,
+            assets,
+            view,
+            options_objects,
+            size,
+            ..
+        } = scene;
+        let frame = WorldFrame {
+            objects: options_objects,
+            ..WorldFrame::default()
+        };
+        drop(
+            draw_options_preview(
+                world.as_mut().unwrap(),
+                *size,
+                assets.as_ref().unwrap(),
+                view,
+                frame,
+            )
+            .unwrap(),
+        );
+    };
+    let initial = progress(&mut scene);
+    assert_eq!(initial.3.len(), 2, "the hero wears two cloaks");
+    draw(&mut scene);
+    assert_eq!(
+        progress(&mut scene),
+        initial,
+        "a draw before the first update advanced the preview"
+    );
+    // The emitter's part starts in its first update and emits from the next.
+    scene.tick_world(STEP).unwrap();
+    let step = STEP.as_secs_f32();
+    for frame in 1..=3 {
+        let before = progress(&mut scene);
+        scene.tick_world(STEP).unwrap();
+        let updated = progress(&mut scene);
+        assert!(
+            (updated.0.0 - before.0.0 - STEP.as_secs_f64()).abs() < 1e-9,
+            "frame {frame}: the update advanced the zone by {}",
+            updated.0.0 - before.0.0
+        );
+        assert!(
+            (updated.1.clock - before.1.clock - step).abs() < 1e-5,
+            "frame {frame}: the update advanced the effect by {}",
+            updated.1.clock - before.1.clock
+        );
+        assert!(
+            updated.1.random_draws > before.1.random_draws,
+            "frame {frame}: the effect did not emit"
+        );
+        assert_ne!(
+            updated.2, before.2,
+            "frame {frame}: the update did not advance the animation"
+        );
+        for (index, (cloak, previous)) in updated.3.iter().zip(&before.3).enumerate() {
+            assert_ne!(
+                cloak, previous,
+                "frame {frame}: the update did not move cloak {index}"
+            );
+            assert_ne!(
+                cloak, &initial.3[index],
+                "frame {frame}: cloak {index} is at rest"
+            );
+        }
+        draw(&mut scene);
+        assert_eq!(
+            progress(&mut scene),
+            updated,
+            "frame {frame}: the draw advanced the preview"
+        );
+    }
 }

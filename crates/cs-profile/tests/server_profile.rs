@@ -83,6 +83,7 @@ fn t_arch_04_server_scalar_key_defaults_types_and_bounds() {
         ("move.window_tolerance", 1.0, 2.0, 1.1),
         ("move.window_jitter", 0.0, 2.0, 0.25),
         ("move.speed_grace", 0.0, 10.0, 1.0),
+        ("move.stall_allowance", 0.0, 10.0, 2.0),
         ("move.suspect_window", 0.001, 60.0, 10.0),
         ("move.suspect_grace", 0.0, 10.0, 1.0),
         ("interest.region_size", 8.0, 512.0, 48.0),
@@ -864,4 +865,156 @@ fn audit_approach_profile_keys_validate_defaults_and_overrides() {
             .to_string()
             .contains("auto_attack_on_fail")
     );
+}
+
+/// NQS-070 (Q-1667, Q-1669): `entities.quest_state_bits` defaults to no rows; a row is `{ bit 16–31, quest u32,
+/// status }` with `status` a quest status name as `quests.offer_requires.status` takes it, at most 16 rows, and a
+/// bit used by two rows is refused. An unknown name and the old integer form are refused.
+#[test]
+fn nqs_070_quest_state_bits_parse_limits_and_duplicate_refusal() {
+    let schema = profile_schema().unwrap();
+    let tables = engine_tables().unwrap();
+    let defaults = load(&MemorySource::new().with(MANIFEST_ID, manifest("1.3", &[], &[]))).unwrap();
+    assert_eq!(defaults.list(server::QUEST_STATE_BITS), Some(&[][..]));
+    let file = cs_profile::value_file("entities");
+    let with = |rows: &str| {
+        MemorySource::new()
+            .with(MANIFEST_ID, manifest("1.3", &["entities"], &[]))
+            .with(&file, format!("quest_state_bits = {rows}"))
+    };
+    let profile = Profile::load(
+        &with(
+            "[{ bit = 16, quest = 50, status = 'active' }, { bit = 31, quest = 4294967295, status = 'available' }, \
+             { bit = 17, quest = 50, status = 'ready' }, { bit = 20, quest = 51, status = 'done' }]",
+        ),
+        &schema,
+        &tables,
+    )
+    .unwrap();
+    let rows: Vec<_> = profile
+        .list(server::QUEST_STATE_BITS)
+        .unwrap()
+        .iter()
+        .map(|row| {
+            let ProfileValue::Record(fields) = row else {
+                panic!("{row:?}")
+            };
+            let int = |name| match fields.get(name) {
+                Some(ProfileValue::Int(value)) => *value,
+                other => panic!("{name}: {other:?}"),
+            };
+            let status = match fields.get("status") {
+                Some(ProfileValue::Str(name)) => name.clone(),
+                other => panic!("status: {other:?}"),
+            };
+            (int("bit"), int("quest"), status)
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (16, 50, "active".to_owned()),
+            (31, 4_294_967_295, "available".to_owned()),
+            (17, 50, "ready".to_owned()),
+            (20, 51, "done".to_owned()),
+        ]
+    );
+
+    // Sixteen rows, one per profile bit, load; a seventeenth is refused.
+    let row = |bit: i64| format!("{{ bit = {bit}, quest = 1, status = 'active' }}");
+    let sixteen: Vec<_> = (16..=31).map(row).collect();
+    assert!(Profile::load(&with(&format!("[{}]", sixteen.join(", "))), &schema, &tables).is_ok());
+    let mut seventeen = sixteen.clone();
+    seventeen.push(row(16));
+    for (rows, expected) in [
+        (format!("[{}]", seventeen.join(", ")), "quest_state_bits"),
+        (
+            "[{ bit = 15, quest = 1, status = 'active' }]".to_owned(),
+            "quest_state_bits",
+        ),
+        (
+            "[{ bit = 32, quest = 1, status = 'active' }]".to_owned(),
+            "quest_state_bits",
+        ),
+        (
+            "[{ bit = 16, quest = -1, status = 'active' }]".to_owned(),
+            "quest_state_bits",
+        ),
+        (
+            "[{ bit = 16, quest = 4294967296, status = 'active' }]".to_owned(),
+            "quest_state_bits",
+        ),
+        // An unknown status name.
+        (
+            "[{ bit = 16, quest = 1, status = 'finished' }]".to_owned(),
+            "quest_state_bits",
+        ),
+        // The old integer form, under either key.
+        (
+            "[{ bit = 16, quest = 1, status = 1 }]".to_owned(),
+            "quest_state_bits",
+        ),
+        (
+            "[{ bit = 16, quest = 1, state = 1 }]".to_owned(),
+            "quest_state_bits",
+        ),
+        (
+            "[{ bit = 16, quest = 1, state = 'active' }]".to_owned(),
+            "quest_state_bits",
+        ),
+        ("[{ bit = 16, quest = 1 }]".to_owned(), "quest_state_bits"),
+        (
+            "[{ bit = 16, quest = 1, status = 'active' }, { bit = 20, quest = 2, status = 'active' }, \
+             { bit = 16, quest = 3, status = 'done' }]"
+                .to_owned(),
+            "entities.quest_state_bits uses bit 16 twice",
+        ),
+    ] {
+        let error = Profile::load(&with(&rows), &schema, &tables)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&file) && error.contains(expected),
+            "{rows}: {error}"
+        );
+    }
+    // The duplicate is named at its row.
+    let error = Profile::load(
+        &with("[{ bit = 18, quest = 1, status = 'active' }, { bit = 18, quest = 2, status = 'ready' }]"),
+        &schema,
+        &tables,
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .problems
+            .iter()
+            .any(|problem| problem.key.as_deref() == Some("quest_state_bits.1.bit")),
+        "{error}"
+    );
+
+    // An unknown name is refused with the same value problem as `quests.offer_requires.status` (Q-1669).
+    let only_problem = |source: MemorySource| {
+        let error = Profile::load(&source, &schema, &tables).unwrap_err();
+        let [problem] = &error.problems[..] else {
+            panic!("{error}")
+        };
+        (problem.key.clone(), problem.kind.to_string())
+    };
+    let (key, bits_problem) = only_problem(with("[{ bit = 16, quest = 1, status = 'finished' }]"));
+    assert_eq!(key.as_deref(), Some("quest_state_bits"));
+    let (key, offer_problem) = only_problem(
+        MemorySource::new()
+            .with(MANIFEST_ID, manifest("1.3", &["quests_party"], &[]))
+            .with(
+                "profile/world/quests_party.toml",
+                "[quests]\noffer_requires = { quest = 1, status = 'finished' }",
+            ),
+    );
+    assert_eq!(key.as_deref(), Some("quests.offer_requires"));
+    assert!(
+        offer_problem.contains("\"available\", \"active\", \"ready\", \"done\""),
+        "{offer_problem}"
+    );
+    assert_eq!(bits_problem, format!("item 0: {offer_problem}"));
 }

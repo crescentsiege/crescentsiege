@@ -1,4 +1,5 @@
-//! Bounded worker thread pool for asynchronous texture parsing and preparation (TEX-014).
+//! Texture parsing and preparation jobs (TEX-014), and the cache's own bounded worker threads that run them when its
+//! host does not (ENG-040).
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -11,7 +12,7 @@ use cs_formats::texture::sequence::Sequence;
 use cs_formats::texture::{ColorSpace, DeviceCaps, Quality as FormatQuality, TextureShape};
 
 use crate::ColourPipeline;
-use crate::resources::AssetId;
+use crate::resources::{AssetId, LoadJob};
 use crate::texture::TextureSlot;
 use crate::texture::format::{PreparedTexture, TextureError, build_prepared_texture};
 use crate::texture::sequence::SequenceSlot;
@@ -76,7 +77,7 @@ pub(crate) struct WorkerContext {
 }
 
 struct QueueState {
-    items: VecDeque<WorkItem>,
+    jobs: VecDeque<LoadJob>,
     shutdown: bool,
 }
 
@@ -85,6 +86,8 @@ struct PoolShared {
     wake: Condvar,
 }
 
+/// The cache's own worker threads, `cs-tex-worker-<n>`: started when its first job is not taken by a ledger, so a
+/// cache whose host runs its loads on the host's pool starts none (ENG-040).
 pub(crate) struct WorkerPool {
     shared: Arc<PoolShared>,
     workers: Vec<JoinHandle<()>>,
@@ -99,44 +102,42 @@ impl fmt::Debug for WorkerPool {
 }
 
 impl WorkerPool {
-    pub(crate) fn new(
-        worker_threads: usize,
-        loader: AssetLoader,
-        context: WorkerContext,
-        results: Sender<WorkerEvent>,
-    ) -> Result<Self, TextureError> {
+    pub(crate) fn new(worker_threads: usize) -> Result<Self, TextureError> {
         if worker_threads == 0 {
             return Err(TextureError::InvalidConfig("worker_threads must be at least 1"));
         }
         let shared = Arc::new(PoolShared {
             queue: Mutex::new(QueueState {
-                items: VecDeque::new(),
+                jobs: VecDeque::new(),
                 shutdown: false,
             }),
             wake: Condvar::new(),
         });
-        let mut workers = Vec::with_capacity(worker_threads);
+        let mut pool = Self {
+            shared,
+            workers: Vec::with_capacity(worker_threads),
+        };
         for index in 0..worker_threads {
-            let pool_shared = shared.clone();
-            let worker_loader = loader.clone();
-            let worker_results = results.clone();
+            let pool_shared = pool.shared.clone();
+            // A thread that cannot start leaves the pool's drop to stop the threads already started.
             let handle = thread::Builder::new()
                 .name(format!("cs-tex-worker-{index}"))
-                .spawn(move || {
-                    worker_loop(&pool_shared, &worker_loader, context, &worker_results);
-                })
+                .spawn(move || worker_loop(&pool_shared))
                 .map_err(TextureError::WorkerThread)?;
-            workers.push(handle);
+            pool.workers.push(handle);
         }
-        Ok(Self { shared, workers })
+        Ok(pool)
     }
 
-    pub(crate) fn submit(&self, item: WorkItem) {
+    pub(crate) fn submit(&self, job: LoadJob) {
         let mut state = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if !state.shutdown {
-            state.items.push_back(item);
-            self.shared.wake.notify_one();
+        if state.shutdown {
+            drop(state);
+            drop(job);
+            return;
         }
+        state.jobs.push_back(job);
+        self.shared.wake.notify_one();
     }
 
     pub(crate) fn worker_count(&self) -> usize {
@@ -146,12 +147,14 @@ impl WorkerPool {
 
 impl Drop for WorkerPool {
     fn drop(&mut self) {
-        {
+        let queued = {
             let mut state = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
             state.shutdown = true;
-            state.items.clear();
             self.shared.wake.notify_all();
-        }
+            std::mem::take(&mut state.jobs)
+        };
+        // Dropped unrun, each tells its cache, if it is still there.
+        drop(queued);
         for worker in self.workers.drain(..) {
             if worker.join().is_err() {
                 tracing::error!("texture worker thread panicked during shutdown");
@@ -160,83 +163,117 @@ impl Drop for WorkerPool {
     }
 }
 
-fn worker_loop(
-    shared: &PoolShared,
-    loader: &AssetLoader,
-    context: WorkerContext,
-    results: &Sender<WorkerEvent>,
-) {
+fn worker_loop(shared: &PoolShared) {
     loop {
-        let item = {
+        let job = {
             let mut state = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-            while state.items.is_empty() && !state.shutdown {
+            while state.jobs.is_empty() && !state.shutdown {
                 state = shared.wake.wait(state).unwrap_or_else(|e| e.into_inner());
             }
             if state.shutdown {
                 return;
             }
-            state.items.pop_front()
+            state.jobs.pop_front()
         };
-        let Some(item) = item else {
-            continue;
-        };
-        match item {
-            WorkItem::Texture {
-                id,
-                slot,
+        if let Some(job) = job {
+            job.run();
+        }
+    }
+}
+
+/// The error of a texture or sequence whose job was dropped before it ran: a held load released, a task cancelled, a
+/// pool that has quit (ENG-046, ENG-131).
+pub const DROPPED: &str = "the load was dropped before it ran";
+
+/// `item`'s work as a job that reports to `results`: run on whichever thread runs it, the host's pool or the cache's
+/// own workers (ENG-040); dropped unrun, it reports [`DROPPED`] so the cache waits for nothing.
+pub(crate) fn job(
+    item: WorkItem,
+    loader: AssetLoader,
+    context: WorkerContext,
+    results: Sender<WorkerEvent>,
+) -> LoadJob {
+    LoadJob::new(move |run| {
+        if run {
+            run_item(item, &loader, context, &results);
+        } else {
+            dropped(item, &results);
+        }
+    })
+}
+
+fn dropped(item: WorkItem, results: &Sender<WorkerEvent>) {
+    let event = match item {
+        WorkItem::Texture {
+            id, slot, generation, ..
+        } => WorkerEvent::TextureFailed {
+            id,
+            slot,
+            error: DROPPED.to_owned(),
+            generation,
+        },
+        WorkItem::Sequence { id, slot } => WorkerEvent::SequenceFailed {
+            id,
+            slot,
+            error: DROPPED.to_owned(),
+        },
+    };
+    let _ = results.send(event);
+}
+
+fn run_item(item: WorkItem, loader: &AssetLoader, context: WorkerContext, results: &Sender<WorkerEvent>) {
+    match item {
+        WorkItem::Texture {
+            id,
+            slot,
+            quality,
+            generation,
+        } => {
+            if slot.strong_count() == 0 {
+                // All user handles were already dropped before decoding began (ENG-046).
+                let _ = results.send(WorkerEvent::TextureFailed {
+                    id,
+                    slot,
+                    error: String::new(),
+                    generation,
+                });
+                return;
+            }
+            // A panicking loader or decoder must still report back, or the cache would
+            // count the job as in flight forever.
+            let job = TextureJob {
+                id: &id,
+                slot: &slot,
                 quality,
                 generation,
-            } => {
-                if slot.strong_count() == 0 {
-                    // All user handles were already dropped before decoding began.
-                    let _ = results.send(WorkerEvent::TextureFailed {
-                        id,
-                        slot,
-                        error: String::new(),
-                        generation,
-                    });
-                    continue;
-                }
-                // A panicking loader or decoder must still report back, or the cache would
-                // count the job as in flight forever.
-                let job = TextureJob {
-                    id: &id,
-                    slot: &slot,
-                    quality,
-                    generation,
-                };
-                let event = catch_unwind(AssertUnwindSafe(|| {
-                    process_texture(&job, loader, context, results)
-                }))
-                .unwrap_or_else(|panic| WorkerEvent::TextureFailed {
+            };
+            let event = catch_unwind(AssertUnwindSafe(|| {
+                process_texture(&job, loader, context, results)
+            }))
+            .unwrap_or_else(|panic| WorkerEvent::TextureFailed {
+                id: id.clone(),
+                slot: slot.clone(),
+                error: panic_message(panic.as_ref()),
+                generation,
+            });
+            let _ = results.send(event);
+        }
+        WorkItem::Sequence { id, slot } => {
+            if slot.strong_count() == 0 {
+                let _ = results.send(WorkerEvent::SequenceFailed {
+                    id,
+                    slot,
+                    error: String::new(),
+                });
+                return;
+            }
+            let event = catch_unwind(AssertUnwindSafe(|| process_sequence(&id, &slot, loader)))
+                .unwrap_or_else(|panic| WorkerEvent::SequenceFailed {
                     id: id.clone(),
                     slot: slot.clone(),
                     error: panic_message(panic.as_ref()),
-                    generation,
                 });
-                if results.send(event).is_err() {
-                    return;
-                }
-            }
-            WorkItem::Sequence { id, slot } => {
-                if slot.strong_count() == 0 {
-                    let _ = results.send(WorkerEvent::SequenceFailed {
-                        id,
-                        slot,
-                        error: String::new(),
-                    });
-                    continue;
-                }
-                let event = catch_unwind(AssertUnwindSafe(|| process_sequence(&id, &slot, loader)))
-                    .unwrap_or_else(|panic| WorkerEvent::SequenceFailed {
-                        id: id.clone(),
-                        slot: slot.clone(),
-                        error: panic_message(panic.as_ref()),
-                    });
-                if results.send(event).is_err() {
-                    return;
-                }
-            }
+            let _ = results.send(event);
         }
     }
 }

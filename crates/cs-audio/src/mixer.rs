@@ -20,7 +20,7 @@ pub(crate) mod tests;
 
 pub use feed::{REFILL_BELOW, Refill, STREAM_AHEAD, StreamFeed, StreamFill, StreamRefill};
 pub use gains::{Group, Settings};
-pub use pcm::{Clip, ClipLoad, LoadingClip};
+pub use pcm::{Clip, ClipLoad, Hold, LoadingClip};
 
 use gains::{GroupGains, Ramp, fade_frames, unit_gain};
 use pcm::Stream;
@@ -371,7 +371,9 @@ impl Mixer {
     /// [`Self::play_clip`]. Otherwise the play waits, under a voice ID that [`Self::is_playing`] and [`Self::stop`]
     /// know, and starts from its beginning as soon as the clip is ready if that is within
     /// [`Self::set_late_max`] of the request; past that it is dropped and counted ([`Self::late_dropped`]). A load
-    /// that fails drops its plays; the loader reports the failure.
+    /// that fails drops its plays; the loader reports the failure. The clip's or load's [`Hold`] stays with the play
+    /// while it waits and with its voice while it plays, and is dropped when the voice ends, is stopped or replaced,
+    /// or the play is dropped.
     pub fn play_load(&mut self, play: Play, clip: ClipLoad) -> io::Result<Option<VoiceId>> {
         let loading = match clip {
             ClipLoad::Ready(clip) => return self.play_clip(play, clip),

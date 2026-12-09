@@ -1,4 +1,5 @@
 use std::{
+    any::Any,
     io,
     ops::Range,
     sync::{Arc, OnceLock},
@@ -38,6 +39,12 @@ pub(super) fn stereo(samples: &[f32]) -> StereoFrame {
     .map(|value| if value.is_finite() { value } else { 0.0 })
 }
 
+/// What a voice keeps while it plays or waits for its clip or its stream's open, dropped when the voice ends (a
+/// fade-out's end included) or its play is dropped: an asset provider's hold on the clip's or stream's entry, so
+/// that the entry stays referenced while a voice has it (ENG-050, ENG-067: sounds asked to play, and music and
+/// ambience streams, are held by their voices).
+pub type Hold = Arc<dyn Any + Send + Sync>;
+
 /// Prepared PCM for a short sound. Prepare it once per asset and give its clones to voices.
 #[derive(Clone)]
 pub struct Clip {
@@ -45,6 +52,7 @@ pub struct Clip {
     channels: usize,
     frames: usize,
     points: Range<usize>,
+    hold: Option<Hold>,
 }
 
 impl std::fmt::Debug for Clip {
@@ -53,6 +61,7 @@ impl std::fmt::Debug for Clip {
             .field("channels", &self.channels)
             .field("frames", &self.frames)
             .field("loop_points", &self.points)
+            .field("held", &self.hold.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -74,7 +83,15 @@ impl Clip {
             channels,
             frames,
             points: points.start as usize..points.end as usize,
+            hold: None,
         })
+    }
+
+    /// The clip with `hold`, which the voice that plays it keeps until it ends ([`Hold`]).
+    #[must_use]
+    pub fn held(mut self, hold: Hold) -> Self {
+        self.hold = Some(hold);
+        self
     }
 
     pub(super) fn frame(&self, cursor: &mut usize, looping: bool) -> Option<(StereoFrame, bool)> {
@@ -94,28 +111,54 @@ impl Clip {
 
 /// A short sound that is being read and decoded off the frame thread (ENG-042, ENG-068). Clones share one
 /// result: the loader gives it once with [`Self::finish`], and the mixer starts the plays that wait for it.
-#[derive(Debug, Clone, Default)]
-pub struct LoadingClip(Arc<OnceLock<Result<Clip, String>>>);
+#[derive(Clone, Default)]
+pub struct LoadingClip {
+    result: Arc<OnceLock<Result<Clip, String>>>,
+    hold: Option<Hold>,
+}
+
+impl std::fmt::Debug for LoadingClip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoadingClip")
+            .field("result", &self.result)
+            .field("held", &self.hold.is_some())
+            .finish()
+    }
+}
 
 impl LoadingClip {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Gives the load's result. Only the first call counts.
-    pub fn finish(&self, result: io::Result<Clip>) {
-        let _ = self.0.set(result.map_err(|error| error.to_string()));
+    /// This load with `hold`, which a play waiting for it keeps, and then the voice it starts ([`Hold`]). Clones
+    /// made before share the result without the hold.
+    #[must_use]
+    pub fn held(mut self, hold: Hold) -> Self {
+        self.hold = Some(hold);
+        self
     }
 
-    /// The load's result, or `None` while it runs.
+    /// Gives the load's result. Only the first call counts.
+    pub fn finish(&self, result: io::Result<Clip>) {
+        let _ = self.result.set(result.map_err(|error| error.to_string()));
+    }
+
+    /// The load's result, or `None` while it runs. A clip read through a held load carries its hold.
     pub fn result(&self) -> Option<io::Result<Clip>> {
-        self.0
-            .get()
-            .map(|result| result.clone().map_err(io::Error::other))
+        self.result.get().map(|result| {
+            result
+                .clone()
+                .map(|clip| match &self.hold {
+                    Some(hold) => clip.held(Arc::clone(hold)),
+                    None => clip,
+                })
+                .map_err(io::Error::other)
+        })
     }
 
     pub fn is_finished(&self) -> bool {
-        self.0.get().is_some()
+        self.result.get().is_some()
     }
 }
 

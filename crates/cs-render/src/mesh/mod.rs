@@ -3,7 +3,9 @@
 mod cache;
 mod debug;
 mod layout;
+mod ledger;
 pub(crate) use layout::pack_vertices;
+mod memory;
 mod profile;
 mod progressive;
 
@@ -16,6 +18,8 @@ use cs_formats::mesh::{Bounds, Material, ProgressiveMesh};
 pub use cache::{MeshCache, MeshCacheConfig, MeshHandle, MeshLoadError, MeshLoadState};
 pub use debug::MeshDebugDraw;
 pub use layout::MeshVertexLayout;
+pub use ledger::{MeshEntry, MeshHold, MeshKeeper, MeshLedger};
+pub use memory::{document_bytes, material_bytes, materials_bytes, progressive_bytes};
 pub use profile::{MeshProfileSettings, register_profile};
 pub use progressive::ProgressiveInstance;
 
@@ -25,6 +29,38 @@ pub struct GpuMeshAsset {
     pub document: Document,
     pub meshes: Vec<GpuMesh>,
     pub materials: Vec<Material>,
+    /// [`Self::cpu_bytes`], counted on the worker that prepared it.
+    cpu_bytes: u64,
+}
+
+impl GpuMeshAsset {
+    /// The CPU memory it keeps once ready (ENG-060, Q-1657): its own value, its document, its materials, its meshes'
+    /// and primitives' records and their progressive records. The staging data its upload wrote and freed is not
+    /// counted, and it keeps no other CPU copy of its geometry.
+    pub fn cpu_bytes(&self) -> u64 {
+        self.cpu_bytes
+    }
+
+    /// What its asset entry is charged (ENG-060, Q-1657): the GPU memory its buffers were allocated with and the CPU
+    /// memory it keeps.
+    pub fn charge(&self) -> u64 {
+        self.gpu_bytes().saturating_add(self.cpu_bytes)
+    }
+
+    /// The GPU memory its vertex and index buffers were allocated with, padding included (ENG-060).
+    pub fn gpu_bytes(&self) -> u64 {
+        self.meshes
+            .iter()
+            .flat_map(|mesh| &mesh.primitives)
+            .map(|primitive| {
+                primitive.vertex_buffer.size()
+                    + primitive
+                        .indices
+                        .as_ref()
+                        .map_or(0, |indices| indices.buffer.size())
+            })
+            .sum()
+    }
 }
 
 /// One glTF mesh, with full-detail bounds in mesh-local coordinates (MESH-016).

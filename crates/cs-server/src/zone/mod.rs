@@ -38,6 +38,7 @@ mod npc;
 pub(crate) use npc::combat::{BasicStrikeResult, probe_basic_strike};
 pub(crate) use npc::spawned_npc_view;
 mod objects;
+mod party_award;
 mod progression;
 #[cfg(feature = "test-hooks")]
 pub(crate) mod replay;
@@ -442,6 +443,13 @@ enum Command {
     Recommend(CharId, EntityId),
     PartyRuleView(CharId, oneshot::Sender<Option<cs_script::Value>>),
     PartyCandidate(CharId, oneshot::Sender<Option<PartyCandidate>>),
+    PartyStateBits(Vec<CharId>, oneshot::Sender<Vec<(CharId, u32)>>),
+    PartyLevelAward(
+        Box<(party_award::AwardCall, BTreeMap<CharId, u32>)>,
+        oneshot::Sender<()>,
+    ),
+    /// NQS-071, WAR-042: award rows are held for a resident's world session.
+    HeldAwards(CharId),
     RefreshRules(Option<CharId>, oneshot::Sender<()>),
     SiegeStandings(u16, bool, oneshot::Sender<()>),
     InventoryRequest(CharId),
@@ -1404,6 +1412,7 @@ impl ZoneSupervisor {
             stall_settings: simulation.stall_settings(),
             clan_writes: Vec::new(),
             war_adjustments: Vec::new(),
+            award_retries: Vec::new(),
             commander_death_completions: Vec::new(),
             social_writes: Vec::new(),
             name_writes: Vec::new(),
@@ -1425,6 +1434,8 @@ impl ZoneSupervisor {
             npc_windows_to_close: Vec::new(),
             #[cfg(feature = "test-hooks")]
             hold_item_transfer_replies: false,
+            #[cfg(feature = "test-hooks")]
+            hold_event_writes: false,
             #[cfg(feature = "test-hooks")]
             shop_log: Vec::new(),
             ground: ground::Ground::default(),
@@ -1512,6 +1523,9 @@ struct Zone {
     stall_settings: stalls::Settings,
     clan_writes: Vec<crate::clans::Write>,
     war_adjustments: Vec<(CharId, Option<u16>, Vec<crate::war::Adjustment>)>,
+    /// NQS-071, WAR-042: characters whose held award rows wait for their pending event or item
+    /// write.
+    award_retries: Vec<CharId>,
     commander_death_completions: Vec<watch::Sender<bool>>,
     social_writes: Vec<social::Pending>,
     name_writes: Vec<names::Pending>,
@@ -1533,6 +1547,9 @@ struct Zone {
     npc_windows_to_close: Vec<(EntityId, cs_proto::ItemCode)>,
     #[cfg(feature = "test-hooks")]
     hold_item_transfer_replies: bool,
+    /// Event writes stay pending while set (`CombatTestCommand::HoldEventWrites`).
+    #[cfg(feature = "test-hooks")]
+    hold_event_writes: bool,
     /// The item-log rows of this zone's completed shop purchases, as handed to storage; the
     /// in-memory database has no reader for them (`CombatTestCommand::TakeShopLog`).
     #[cfg(feature = "test-hooks")]
@@ -1583,7 +1600,7 @@ impl Zone {
                     self.clock.record(&mut command_work, began.elapsed(), &mut pending_ticks);
                     continue;
                 }
-                _ = transfers.tick(), if !self.castle_warps.is_empty() || !self.pending_events.is_empty() || !self.event_queue.is_empty() || !self.item_transfers.is_empty() || !self.clan_writes.is_empty() || !self.social_writes.is_empty() || !self.name_writes.is_empty() || self.has_storage_reads() || !self.service_checks.is_empty() || self.mall_work.pending() || !self.pending_fortunes.is_empty() || !self.pending_seals.is_empty() => {
+                _ = transfers.tick(), if !self.castle_warps.is_empty() || !self.pending_events.is_empty() || !self.event_queue.is_empty() || !self.item_transfers.is_empty() || !self.clan_writes.is_empty() || !self.social_writes.is_empty() || !self.name_writes.is_empty() || self.has_storage_reads() || !self.service_checks.is_empty() || self.mall_work.pending() || !self.pending_fortunes.is_empty() || !self.pending_seals.is_empty() || !self.award_retries.is_empty() => {
                     self.complete_item_transfers().await;
                     self.complete_mall_reads();
                     self.release_mall_waiters();
@@ -1592,6 +1609,8 @@ impl Zone {
                     self.complete_names();
                     self.complete_quest_inventory_updates();
                     self.complete_events();
+                    self.retry_held_awards();
+                    self.finish_war_awards().await;
                     self.finish_event_placements().await;
                     self.complete_storage_reads().await;
                     self.complete_service_checks();
@@ -1599,6 +1618,8 @@ impl Zone {
                     self.complete_seal_requests();
                     self.flush_stall_changes();
                     self.flush_item_gains();
+                    // NQS-070: event runs and item transfers are where quest records change.
+                    self.refresh_quest_bits();
                     continue;
                 }
                 () = self.time_update.notified() => {
@@ -1663,6 +1684,15 @@ impl Zone {
                     });
                     let _ = reply.send(value);
                 }
+                Command::PartyStateBits(ids, reply) => {
+                    let _ = reply.send(self.party_state_bits(&ids));
+                }
+                Command::PartyLevelAward(call, done) => {
+                    let (call, elsewhere) = *call;
+                    self.call_party_level_award(call, &elsewhere);
+                    let _ = done.send(());
+                }
+                Command::HeldAwards(id) => self.take_held_awards(id),
                 Command::PartyCandidate(character, reply) => {
                     let candidate = self.resident_in_zone(character).map(|player| PartyCandidate {
                         alive: player.alive(),
@@ -2141,6 +2171,7 @@ impl Zone {
     async fn simulate_tick(&mut self) {
         self.clock.tick.store(self.tick, Ordering::Relaxed);
         self.refresh_party_flags();
+        self.refresh_quest_bits();
         self.tick_social().await;
         self.tick_clans();
         self.expire_protection();
@@ -2560,7 +2591,7 @@ impl Zone {
             warp_offer: None,
             npcless_class_offer: None,
             protected_until,
-            movement: Movement::new(self.tick, Instant::now(), speed),
+            movement: Movement::new(self.tick, self.tick_at, speed),
             locks,
             lock_started: None,
             pending_move: None,
@@ -2608,6 +2639,8 @@ impl Zone {
             serials.refill(&self.simulation.storage, self.world);
         }
         self.drain_quest_kills(character);
+        // NQS-071, WAR-042: awards held while the character was changing zone.
+        self.take_held_awards(character);
         self.event_login(entity);
         Ok((Admitted { slot, reports }, summon))
     }

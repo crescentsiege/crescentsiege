@@ -227,11 +227,8 @@ impl FrontRuntime {
         if !self.world_connected || self.screen != Screen::World || self.pending_screen.is_some() {
             return false;
         }
-        match self.port.send_m12(request) {
-            Ok(()) => {
-                self.count_sent();
-                true
-            }
+        match self.queue_message(crate::front::session::OutboxMessage::M12(request)) {
+            Ok(()) => true,
             Err(error) => {
                 tracing::warn!(%error, "war request failed");
                 let text = self.war_format("wkc.no_reply", &[]);

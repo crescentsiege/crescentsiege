@@ -19,12 +19,24 @@ use cs_render::timing::{GPU_PASSES, GpuPassTimes};
 
 use crate::net::NetStats;
 
-/// The kinds the client loads through the asset manager so far (ENG-050): UI sounds. The other kinds still load
-/// through their own caches, so their entries and charges have no source yet and show `n/a`.
-pub const MANAGED_KINDS: [cs_pack_core::AssetKind; 1] = [cs_pack_core::AssetKind::Sound];
+/// The kinds the client loads through the asset manager so far (ENG-050): sounds, short (UI sounds, the sounds loaded
+/// layouts name, and world sounds) and streamed (ambience, weather loops and the splash sound), music (the world's and
+/// the front end's), textures (the UI's and the hosted scenes', whose texture caches report to the manager), meshes
+/// (the hosted scenes': zone meshes, outfits' and effects' meshes, whose mesh caches report to the manager) and parts
+/// (the hosted scenes' characters' parts, Q-1657). The other kinds still load through their own caches, so their
+/// entries and charges have no source yet and show `n/a`.
+pub const MANAGED_KINDS: [cs_pack_core::AssetKind; 5] = [
+    cs_pack_core::AssetKind::Sound,
+    cs_pack_core::AssetKind::Music,
+    cs_pack_core::AssetKind::Texture,
+    cs_pack_core::AssetKind::Mesh,
+    cs_pack_core::AssetKind::Part,
+];
 
-/// The budgets the managed kinds count against (ENG-060).
-pub const MANAGED_BUDGETS: [Budget; 1] = [Budget::Sound];
+/// The budgets the managed entries count against (ENG-060): `sound` for short sounds' decoded samples, `stream` for
+/// the streams' encoded bytes, `texture` for the textures' GPU bytes, `mesh` for the meshes' and parts' GPU buffers
+/// and the CPU data they keep (Q-1657).
+pub const MANAGED_BUDGETS: [Budget; 4] = [Budget::Sound, Budget::Stream, Budget::Texture, Budget::Mesh];
 
 /// The render group's per-frame counts (ENG-121; cs-render's `FrameStats`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -56,7 +68,8 @@ pub struct EntryCounts {
 pub struct Gauges {
     /// Texture cache entries by state.
     pub textures: Option<EntryCounts>,
-    /// Texture bytes queued for upload.
+    /// Bytes waiting to upload, one total across the UI texture cache and the world's texture and mesh caches
+    /// (ENG-121, Q-1653).
     pub upload_pending: Option<u64>,
     /// GPU memory allocated, as the device reports it.
     pub gpu_memory: Option<u64>,
@@ -94,6 +107,8 @@ pub struct NetworkFigures {
     /// Messages received and handed to the transport over the last second.
     pub messages_in: u64,
     pub messages_out: u64,
+    /// The outbox size: the messages this frame's F8 handed over as one batch (ENG-094).
+    pub outbox: usize,
 }
 
 /// The entities group (ENG-121, ENT-011, ENT-012).
@@ -121,8 +136,9 @@ pub struct EffectFigures {
 pub struct StatsSnapshot {
     pub frame: FrameFigures,
     pub render: Option<RenderFigures>,
-    /// Bytes uploaded to the GPU this frame, textures and meshes: what the frame's one upload budget gave out to F3,
-    /// the UI texture cache and the world's caches together (ENG-048, ENG-121, REN-003).
+    /// Bytes uploaded to the GPU this frame, textures and meshes: one total across F3, the UI texture cache and the
+    /// world's caches (ENG-048, ENG-121, REN-003, Q-1653); 0 for a frame that uploads nothing, `None` in a headless
+    /// client, which has no GPU.
     pub upload_frame: Option<u64>,
     /// GPU milliseconds per pass, the mean over the 1 s window, in `cs_render::timing::GPU_PASS_NAMES` order
     /// (REN-051). `None` where the device has no timestamp queries; a pass not timed in the window is `None`.
@@ -229,9 +245,17 @@ impl ClientStats {
         self.render = Some(render);
     }
 
-    /// Bytes the frame's upload budget gave out this frame, recorded at F10 (ENG-121).
+    /// The host uploads to a GPU (ENG-121): from now on the snapshot carries the frame's upload bytes, 0 until a
+    /// frame records more. A headless client never calls it, so its figure stays absent (Q-1653).
+    pub fn count_uploads(&mut self) {
+        self.upload_frame.get_or_insert(0);
+    }
+
+    /// Bytes the frame uploaded, recorded at F10 (ENG-121); ignored until [`Self::count_uploads`].
     pub fn record_upload(&mut self, bytes: u64) {
-        self.upload_frame = Some(bytes);
+        if let Some(frame) = &mut self.upload_frame {
+            *frame = bytes;
+        }
     }
 
     /// The device times its passes (REN-051): the snapshot carries per-pass GPU times from now on.
@@ -361,7 +385,7 @@ mod tests {
             .with_budget(Budget::Sound, 8);
         let assets = AssetManager::with_config(pool.sender(), config);
         assets.set_source(Arc::new(Sounds));
-        let bytes = Reader::new(64, |_, bytes: Vec<u8>| {
+        let bytes = Reader::new(|_, bytes: Vec<u8>| {
             let charge = bytes.len() as u64;
             Ok(Prepared { value: bytes, charge })
         });
@@ -378,6 +402,250 @@ mod tests {
             assets.apply(std::time::Duration::ZERO, std::time::Duration::from_secs(1));
         }
         assets.stats()
+    }
+
+    /// ENG-060, ENG-061, ENG-121: the `stream` budget is a managed budget. A music stream's streamed entry, its
+    /// encoded 1.5 MiB held by a play, shows as the `stream` budget's charge and referenced charge, with its 32 MiB
+    /// size, on the overlay's memory page and in the stats file's memory group; its entry is counted under `music` on
+    /// the assets page and in the assets group.
+    #[test]
+    fn eng_121_the_stream_budget_shows_on_the_memory_page_and_in_the_stats_file() {
+        use std::sync::Arc;
+
+        use cs_engine::{
+            assets::manager::{
+                AssetManager, AssetSource, AssetState, Failure, Prepared, Reader, Reason, Request, Resolved,
+            },
+            tasks::{CompletionSource, PoolConfig, TaskClass, TaskPool},
+        };
+        use cs_pack_core::{AssetId, AssetKind};
+
+        const SIZE: usize = 3 << 19;
+        /// One synthetic 1.5 MiB music asset.
+        struct Music;
+        impl AssetSource for Music {
+            fn resolve(&self, id: &AssetId) -> Result<Resolved, Failure> {
+                (id.as_str() == "music/theme.flac")
+                    .then_some(Resolved {
+                        kind: Some(AssetKind::Music),
+                        size: Some(SIZE as u64),
+                    })
+                    .ok_or_else(|| Failure::new(Reason::Missing, id.as_str()))
+            }
+            fn read_asset(&self, _: &AssetId, _: u64) -> Result<Vec<u8>, Failure> {
+                Ok(vec![0; SIZE])
+            }
+        }
+        // Charged the bytes it keeps, as the streams' reader is (cs-engine sounds.rs stream_reader).
+        let encoded = Reader::new(|_, bytes: Vec<u8>| {
+            let charge = bytes.len() as u64;
+            Ok(Prepared { value: bytes, charge })
+        });
+
+        let pool = TaskPool::start(&PoolConfig::new(1, 1_024, 64).unwrap()).unwrap();
+        let assets = AssetManager::new(pool.sender());
+        assets.set_source(Arc::new(Music));
+        let request = Request::new(
+            "music/theme.flac".parse().unwrap(),
+            AssetKind::Music,
+            TaskClass::High,
+        )
+        .streamed();
+        let held = assets.request(request, &encoded);
+        let start = std::time::Instant::now();
+        while held.state() != AssetState::Ready {
+            assert!(
+                start.elapsed().as_secs() < 30,
+                "the stream never loaded: {held:?}"
+            );
+            std::thread::yield_now();
+            while let Some(completion) = pool.try_next() {
+                assert!(assets.accept(completion).is_none());
+            }
+            assets.apply(std::time::Duration::ZERO, std::time::Duration::from_secs(1));
+        }
+        let snapshot = StatsSnapshot {
+            assets: Some(assets.stats()),
+            ..StatsSnapshot::default()
+        };
+
+        let memory = overlay::format(overlay::Level::Full, 2, &snapshot, &[]);
+        assert_eq!(
+            memory[3..5],
+            [
+                "stream       1.5 ref      1.5 MiB",
+                "  budget     32.0 MiB over  no"
+            ]
+        );
+        let blank = overlay::format(overlay::Level::Full, 2, &StatsSnapshot::default(), &[]);
+        assert_eq!(
+            blank[3..5],
+            [
+                "stream       n/a ref      n/a MiB",
+                "  budget      n/a MiB over n/a"
+            ]
+        );
+        let page = overlay::format(overlay::Level::Full, 3, &snapshot, &[]);
+        assert_eq!(
+            page[3],
+            "music    queued     0 loading     0 ready     1 failed     0"
+        );
+
+        let line = file::line(1, &snapshot);
+        let cells: Vec<&str> = line.split(',').collect();
+        let cell = |name: &str| {
+            let index = file::COLUMNS.iter().position(|column| *column == name).unwrap();
+            cells[index]
+        };
+        assert_eq!(cell("memory_stream_charge_bytes"), SIZE.to_string());
+        assert_eq!(cell("memory_stream_referenced_bytes"), SIZE.to_string());
+        assert_eq!(cell("memory_stream_budget_bytes"), (32_u64 << 20).to_string());
+        assert_eq!(cell("memory_stream_over_budget"), "0");
+        assert_eq!(
+            cell("memory_sound_charge_bytes"),
+            "0",
+            "nothing charged to `sound`"
+        );
+        assert_eq!(cell("assets_music_ready"), "1");
+        drop(held);
+    }
+
+    /// ENG-060, ENG-061, ENG-121: `texture` is a managed kind and budget. A texture entry its cache reported resident
+    /// with 3 MiB of GPU memory, held by a handle, shows as the `texture` budget's charge and referenced charge, with
+    /// its 1,536 MiB size, on the overlay's memory page and in the stats file's memory group; the entry is counted
+    /// under `texture` on the assets page and as `assets_texture_entries_*` in the assets group, apart from the UI
+    /// texture cache's own counts (`assets_texture_*`).
+    #[test]
+    fn eng_121_the_texture_budget_and_entries_show_on_the_overlay_and_in_the_stats_file() {
+        use cs_engine::{
+            assets::manager::{AssetManager, Request},
+            tasks::{PoolConfig, TaskClass, TaskPool},
+        };
+        use cs_pack_core::AssetKind;
+
+        const SIZE: u64 = 3 << 20;
+        let pool = TaskPool::start(&PoolConfig::new(1, 1_024, 64).unwrap()).unwrap();
+        let assets = AssetManager::new(pool.sender());
+        let id: cs_pack_core::AssetId = "textures/a.ktx2".parse().unwrap();
+        let request = Request::new(id.clone(), AssetKind::Texture, TaskClass::Normal);
+        let (held, new) = assets.request_external(request, Box::new(()));
+        assert!(new);
+        assets.finish_external(&id, AssetKind::Texture, Ok(SIZE));
+        assets.apply(std::time::Duration::ZERO, std::time::Duration::from_secs(1));
+        let snapshot = StatsSnapshot {
+            assets: Some(assets.stats()),
+            gauges: Gauges {
+                textures: Some(EntryCounts {
+                    loading: 0,
+                    ready: 7,
+                    failed: 0,
+                }),
+                ..Gauges::default()
+            },
+            ..StatsSnapshot::default()
+        };
+
+        let memory = overlay::format(overlay::Level::Full, 2, &snapshot, &[]);
+        assert_eq!(
+            memory[5..7],
+            [
+                "texture      3.0 ref      3.0 MiB",
+                "  budget   1536.0 MiB over  no"
+            ]
+        );
+        let blank = overlay::format(overlay::Level::Full, 2, &StatsSnapshot::default(), &[]);
+        assert_eq!(
+            blank[5..7],
+            [
+                "texture      n/a ref      n/a MiB",
+                "  budget      n/a MiB over n/a"
+            ]
+        );
+        let page = overlay::format(overlay::Level::Full, 3, &snapshot, &[]);
+        assert_eq!(
+            page[4],
+            "texture  queued     0 loading     0 ready     1 failed     0"
+        );
+
+        let line = file::line(1, &snapshot);
+        let cells: Vec<&str> = line.split(',').collect();
+        let cell = |name: &str| {
+            let index = file::COLUMNS.iter().position(|column| *column == name).unwrap();
+            cells[index]
+        };
+        assert_eq!(cell("memory_texture_charge_bytes"), SIZE.to_string());
+        assert_eq!(cell("memory_texture_referenced_bytes"), SIZE.to_string());
+        assert_eq!(cell("memory_texture_budget_bytes"), (1_536_u64 << 20).to_string());
+        assert_eq!(cell("memory_texture_over_budget"), "0");
+        assert_eq!(cell("assets_texture_entries_ready"), "1");
+        assert_eq!(cell("assets_texture_entries_queued"), "0");
+        assert_eq!(cell("assets_texture_ready"), "7", "the UI cache's own count");
+        drop(held);
+    }
+
+    /// ENG-060, ENG-061, ENG-121: `mesh` is a managed kind and budget. A mesh entry its cache reported resident with
+    /// 2 MiB of GPU buffers, held by a handle, shows as the `mesh` budget's charge and referenced charge, with its
+    /// 512 MiB size, on the overlay's memory page and in the stats file's memory group, after the `texture` budget;
+    /// the entry is counted under `mesh` on the assets page and as `assets_mesh_*` in the assets group, after the
+    /// texture entries.
+    #[test]
+    fn eng_121_the_mesh_budget_and_entries_show_on_the_overlay_and_in_the_stats_file() {
+        use cs_engine::{
+            assets::manager::{AssetManager, Request},
+            tasks::{PoolConfig, TaskClass, TaskPool},
+        };
+        use cs_pack_core::AssetKind;
+
+        const SIZE: u64 = 2 << 20;
+        let pool = TaskPool::start(&PoolConfig::new(1, 1_024, 64).unwrap()).unwrap();
+        let assets = AssetManager::new(pool.sender());
+        let id: cs_pack_core::AssetId = "meshes/a.glb".parse().unwrap();
+        let request = Request::new(id.clone(), AssetKind::Mesh, TaskClass::Blocking);
+        let (held, new) = assets.request_external(request, Box::new(()));
+        assert!(new);
+        assets.finish_external(&id, AssetKind::Mesh, Ok(SIZE));
+        assets.apply(std::time::Duration::ZERO, std::time::Duration::from_secs(1));
+        let snapshot = StatsSnapshot {
+            assets: Some(assets.stats()),
+            ..StatsSnapshot::default()
+        };
+
+        let memory = overlay::format(overlay::Level::Full, 2, &snapshot, &[]);
+        assert_eq!(
+            memory[7..9],
+            [
+                "mesh         2.0 ref      2.0 MiB",
+                "  budget    512.0 MiB over  no"
+            ]
+        );
+        let blank = overlay::format(overlay::Level::Full, 2, &StatsSnapshot::default(), &[]);
+        assert_eq!(
+            blank[7..9],
+            [
+                "mesh         n/a ref      n/a MiB",
+                "  budget      n/a MiB over n/a"
+            ]
+        );
+        let page = overlay::format(overlay::Level::Full, 3, &snapshot, &[]);
+        assert_eq!(
+            page[5],
+            "mesh     queued     0 loading     0 ready     1 failed     0"
+        );
+
+        let line = file::line(1, &snapshot);
+        let cells: Vec<&str> = line.split(',').collect();
+        let cell = |name: &str| {
+            let index = file::COLUMNS.iter().position(|column| *column == name).unwrap();
+            cells[index]
+        };
+        assert_eq!(cell("memory_mesh_charge_bytes"), SIZE.to_string());
+        assert_eq!(cell("memory_mesh_referenced_bytes"), SIZE.to_string());
+        assert_eq!(cell("memory_mesh_budget_bytes"), (512_u64 << 20).to_string());
+        assert_eq!(cell("memory_mesh_over_budget"), "0");
+        assert_eq!(cell("assets_mesh_ready"), "1");
+        assert_eq!(cell("assets_mesh_queued"), "0");
+        assert_eq!(cell("memory_texture_charge_bytes"), "0");
+        drop(held);
     }
 
     fn time(number: u64, now: f64) -> FrameTime {
@@ -419,6 +687,7 @@ mod tests {
         };
         stats.publish(time(0, 1.0), Sources::default());
         stats.record_gauges(gauges);
+        stats.count_uploads();
         stats.record_upload(4096);
         stats.record_render(RenderFigures {
             draw_calls: 12,

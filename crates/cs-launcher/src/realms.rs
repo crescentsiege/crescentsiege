@@ -225,6 +225,75 @@ pub enum Refresh {
     Confirm(Box<RealmChange>),
 }
 
+/// One realm's start-up refresh (LCH-011). Its fetch needs no launcher
+/// state, so it can run on another thread while the launcher carries on
+/// (Q-1665); [`Launcher::finish_refresh`] applies the result.
+#[derive(Clone, Debug)]
+pub struct RealmRefresh {
+    id: RealmId,
+    source: Url,
+}
+
+impl RealmRefresh {
+    /// The realm this refresh is for.
+    pub fn id(&self) -> &RealmId {
+        &self.id
+    }
+
+    /// One LCH-010 fetch of the realm's source URL, with its byte limit,
+    /// timeouts and redirect checks.
+    pub fn fetch(&self, http: &mut dyn HttpClient) -> Result<Vec<u8>, RealmOperationError> {
+        fetch(http, &self.source)
+    }
+}
+
+fn log_refresh_error(id: &RealmId, error: RealmOperationError) -> RealmOperationError {
+    // URL strings and response/parser diagnostics may contain private input.
+    tracing::warn!(realm = %id, reason = error.string_id(), "realm refresh kept the accepted file");
+    error
+}
+
+/// What one start did with the built-in realm (LCH-002A).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DefaultRealm {
+    /// The build names no built-in realm.
+    NotConfigured,
+    /// An earlier start added this URL; the realm list stays as the player left it.
+    AlreadyAdded,
+    /// Added on this start, or found already listed under its ID. Select it.
+    Added(RealmId),
+}
+
+/// What a start does next for the built-in realm (LCH-002A).
+#[derive(Clone, Debug)]
+pub enum DefaultRealmStart {
+    /// Nothing to fetch on this start.
+    Done(DefaultRealm),
+    /// Fetch the realm file, then pass the result to [`Launcher::finish_default_realm`].
+    Fetch(DefaultRealmFetch),
+}
+
+/// The built-in realm's fetch. It needs no launcher state, so it can run on
+/// another thread while the launcher carries on (Q-1664).
+#[derive(Clone, Debug)]
+pub struct DefaultRealmFetch {
+    source: Url,
+}
+
+impl DefaultRealmFetch {
+    /// One LCH-010 fetch of the realm file, with its byte limit, timeouts
+    /// and redirect checks.
+    pub fn fetch(&self, http: &mut dyn HttpClient) -> Result<Vec<u8>, RealmOperationError> {
+        fetch(http, &self.source)
+    }
+}
+
+/// The build-time `CS_DEFAULT_REALM` (LCH-002A). Pass it to
+/// [`Launcher::add_default_realm`].
+pub fn compiled_default_realm() -> Option<&'static str> {
+    option_env!("CS_DEFAULT_REALM")
+}
+
 #[derive(Debug)]
 pub struct RealmRemoval {
     record: RealmRecord,
@@ -443,35 +512,82 @@ impl<'a> Launcher<'a> {
 
     /// Read each URL-sourced realm once at start, even if another refresh fails.
     /// A failed refresh leaves the accepted file in use and logs one diagnostic.
+    ///
+    /// This runs the three steps in order on the calling thread, one realm
+    /// after another; a window runs each fetch in the background instead
+    /// (Q-1665), with [`Self::start_refreshes`], [`RealmRefresh::fetch`] and
+    /// [`Self::finish_refresh`].
     pub fn refresh_at_start(
         &mut self,
         http: &mut dyn HttpClient,
     ) -> Vec<(RealmId, Result<Refresh, RealmOperationError>)> {
-        let sources: Vec<_> = self
-            .realms()
-            .iter()
-            .filter_map(|record| Some((record.id.clone(), record.source.clone()?)))
-            .collect();
-        sources.into_iter().map(|(id, source)| {
-            let outcome = self.refresh(&id, source, http);
-            if let Err(error) = &outcome {
-                // URL strings and response/parser diagnostics may contain private input.
-                tracing::warn!(realm = %id, reason = error.string_id(), "realm refresh kept the accepted file");
-            }
-            (id, outcome)
-        }).collect()
+        self.start_refreshes()
+            .into_iter()
+            .map(|(id, refresh)| {
+                let outcome = refresh.and_then(|refresh| {
+                    let bytes = refresh.fetch(http);
+                    self.finish_refresh(&refresh, bytes)
+                });
+                (id, outcome)
+            })
+            .collect()
     }
 
-    fn refresh(
+    /// The first step of [`Self::refresh_at_start`]: the realms this start
+    /// refreshes, in list order, each with what to fetch, or why it is not
+    /// refreshed (its client runs), which it logs. It touches no file or
+    /// network.
+    pub fn start_refreshes(&self) -> Vec<(RealmId, Result<RealmRefresh, RealmOperationError>)> {
+        self.realms()
+            .iter()
+            .filter_map(|record| {
+                let source = record.source.clone()?;
+                let id = record.id.clone();
+                let refresh = match self.ensure_idle(&id) {
+                    Ok(()) => Ok(RealmRefresh {
+                        id: id.clone(),
+                        source,
+                    }),
+                    Err(error) => Err(log_refresh_error(&id, error)),
+                };
+                Some((id, refresh))
+            })
+            .collect()
+    }
+
+    /// The last step of [`Self::refresh_at_start`]: apply LCH-011's rules to
+    /// the fetched `bytes` against the file accepted now, which may have
+    /// changed since the fetch began. The same ID with changed content and
+    /// unchanged trust is accepted; a different ID is an invalid refresh; a
+    /// changed build trust or a replaced content key set asks
+    /// ([`Refresh::Confirm`]); the label stays. A realm removed meanwhile, or
+    /// accepted again from another source, has nothing left to refresh
+    /// ([`Refresh::Unchanged`]). An error keeps the accepted file and logs one
+    /// line.
+    pub fn finish_refresh(
         &mut self,
-        id: &RealmId,
-        source: Url,
-        http: &mut dyn HttpClient,
+        refresh: &RealmRefresh,
+        bytes: Result<Vec<u8>, RealmOperationError>,
     ) -> Result<Refresh, RealmOperationError> {
+        self.apply_refresh(refresh, bytes)
+            .map_err(|error| log_refresh_error(&refresh.id, error))
+    }
+
+    fn apply_refresh(
+        &mut self,
+        refresh: &RealmRefresh,
+        bytes: Result<Vec<u8>, RealmOperationError>,
+    ) -> Result<Refresh, RealmOperationError> {
+        let RealmRefresh { id, source } = refresh;
+        let Some(record) = self.find(id) else {
+            return Ok(Refresh::Unchanged);
+        };
+        if record.source.as_ref() != Some(source) {
+            return Ok(Refresh::Unchanged);
+        }
         self.ensure_idle(id)?;
-        let previous = self.accepted(self.record(id)?)?;
-        let bytes = fetch(http, &source)?;
-        let candidate = self.parse_candidate(bytes, Some(source))?;
+        let previous = self.accepted(record)?;
+        let candidate = self.parse_candidate(bytes?, Some(source.clone()))?;
         check_id(id, candidate.realm.id())?;
         if candidate.bytes == previous.bytes {
             return Ok(Refresh::Unchanged);
@@ -485,6 +601,92 @@ impl<'a> Launcher<'a> {
         }
         self.accept_realm(change)?;
         Ok(Refresh::Updated)
+    }
+
+    /// LCH-002A: until this launcher has added the built-in realm `url`, fetch
+    /// it as LCH-010 does, with the same verification and refusals, and add it
+    /// without a confirmation. `None` or an empty value means the build names
+    /// none. The URL is recorded in `launcher.toml` only once the realm is in
+    /// the list, so a failed start leaves nothing and the next start tries
+    /// again; once recorded, later starts never add it again, even after the
+    /// player removed it. A realm whose ID is already listed is not replaced
+    /// (that would skip LCH-010's confirmation); it is recorded and selected.
+    ///
+    /// This runs the three steps in order on the calling thread; a window runs
+    /// the fetch in the background instead (Q-1664), with
+    /// [`Self::start_default_realm`], [`DefaultRealmFetch::fetch`] and
+    /// [`Self::finish_default_realm`].
+    pub fn add_default_realm(
+        &mut self,
+        url: Option<&str>,
+        http: &mut dyn HttpClient,
+    ) -> Result<DefaultRealm, RealmOperationError> {
+        match self.start_default_realm(url)? {
+            DefaultRealmStart::Done(outcome) => Ok(outcome),
+            DefaultRealmStart::Fetch(fetch) => {
+                let bytes = fetch.fetch(http);
+                self.finish_default_realm(&fetch, bytes)
+            }
+        }
+    }
+
+    /// The first step of [`Self::add_default_realm`]: whether this start
+    /// fetches the built-in realm `url`. It reads only `launcher.toml`'s
+    /// record and touches no file or network.
+    pub fn start_default_realm(&self, url: Option<&str>) -> Result<DefaultRealmStart, RealmOperationError> {
+        let Some(value) = url.filter(|value| !value.is_empty()) else {
+            return Ok(DefaultRealmStart::Done(DefaultRealm::NotConfigured));
+        };
+        let source = https_url(value).inspect_err(|_| {
+            tracing::error!(
+                value,
+                "CS_DEFAULT_REALM is not an HTTPS realm file URL; the built-in realm is not added"
+            );
+        })?;
+        if self.document.default_realms_added.contains(&source) {
+            return Ok(DefaultRealmStart::Done(DefaultRealm::AlreadyAdded));
+        }
+        Ok(DefaultRealmStart::Fetch(DefaultRealmFetch { source }))
+    }
+
+    /// The last step of [`Self::add_default_realm`]: verify the fetched
+    /// `bytes` and add the realm, or keep it if its ID is already listed by
+    /// then, and record the URL. An error adds and records nothing.
+    pub fn finish_default_realm(
+        &mut self,
+        fetch: &DefaultRealmFetch,
+        bytes: Result<Vec<u8>, RealmOperationError>,
+    ) -> Result<DefaultRealm, RealmOperationError> {
+        self.add_default_source(&fetch.source, bytes)
+            .inspect_err(|error| {
+                tracing::warn!(
+                    reason = error.string_id(),
+                    "could not add the built-in realm; the next start tries again"
+                );
+            })
+    }
+
+    fn add_default_source(
+        &mut self,
+        source: &Url,
+        bytes: Result<Vec<u8>, RealmOperationError>,
+    ) -> Result<DefaultRealm, RealmOperationError> {
+        if self.document.default_realms_added.contains(source) {
+            return Ok(DefaultRealm::AlreadyAdded);
+        }
+        let candidate = self.parse_candidate(bytes?, Some(source.clone()))?;
+        let id = candidate.realm.id().clone();
+        if self.find(&id).is_none() {
+            self.accept_realm(RealmChange {
+                candidate,
+                previous: None,
+            })?;
+        }
+        let mut next = self.document.clone();
+        next.default_realms_added.push(source.clone());
+        self.save_document(next)?;
+        tracing::info!(realm = %id, "added the built-in realm");
+        Ok(DefaultRealm::Added(id))
     }
 
     pub fn accept_realm(&mut self, change: RealmChange) -> Result<(), RealmOperationError> {

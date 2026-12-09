@@ -697,6 +697,121 @@ fn eng_068_waiting_plays_stop_follow_the_switches_and_drop_failed_loads() {
     );
 }
 
+/// ENG-050, ENG-067: a sound asked to play is held by its voice. A clip's or a load's hold stays with the play while
+/// it waits and with its voice while it plays, and goes when the voice ends, is stopped, or its play is dropped
+/// late.
+#[test]
+fn eng_067_a_voice_keeps_its_clips_hold_until_it_ends() {
+    let mut mixer = mixer();
+    let holders = |hold: &Arc<()>| Arc::strong_count(hold) - 1;
+
+    // A ready clip: held while its voice plays, released when it ends.
+    let ready = Arc::new(());
+    let clip = Pcm::new([0.25, 0.5]).clip().held(ready.clone());
+    mixer
+        .play_load(
+            Play::new(1, VoiceTarget::UiOneShot, Group::Effects),
+            ClipLoad::Ready(clip),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(holders(&ready), 1, "the playing voice holds it");
+    assert_eq!(render::<1>(&mut mixer), [[0.25; 2]]);
+    assert_eq!(holders(&ready), 1);
+    render::<2>(&mut mixer);
+    assert_eq!(holders(&ready), 0, "released when the voice ends");
+
+    // A load: held while its play waits and by the voice it starts, until that ends.
+    let waiting = Arc::new(());
+    let loading = LoadingClip::new();
+    mixer
+        .play_load(
+            Play::new(2, VoiceTarget::UiOneShot, Group::Effects),
+            ClipLoad::Loading(loading.clone().held(waiting.clone())),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(holders(&waiting), 1, "the waiting play holds it");
+    render::<1>(&mut mixer);
+    assert_eq!(holders(&waiting), 1);
+    loading.finish(Ok(Pcm::new([0.25, 0.5]).clip()));
+    assert_eq!(render::<1>(&mut mixer), [[0.25; 2]]);
+    assert_eq!(holders(&waiting), 1, "the started voice holds it");
+    render::<2>(&mut mixer);
+    assert_eq!(holders(&waiting), 0, "released when the voice ends");
+
+    // A stopped voice and a play dropped late release theirs at once.
+    let stopped = Arc::new(());
+    let looping = Pcm::new([0.25, 0.5]).clip().held(stopped.clone());
+    let mut play = positional(3, VoiceTarget::OneShot, L);
+    play.looping = Some(true);
+    let id = mixer.play_clip(play, looping).unwrap().unwrap();
+    render::<4>(&mut mixer);
+    assert_eq!(holders(&stopped), 1, "a looping voice holds it while it plays");
+    mixer.stop(id, Duration::ZERO);
+    assert_eq!(holders(&stopped), 0);
+    let dropped = Arc::new(());
+    mixer.set_late_max(Duration::ZERO);
+    mixer
+        .play_load(
+            Play::new(4, VoiceTarget::UiOneShot, Group::Effects),
+            ClipLoad::Loading(LoadingClip::new().held(dropped.clone())),
+        )
+        .unwrap();
+    render::<2>(&mut mixer);
+    assert_eq!(mixer.late_dropped(), 1);
+    assert_eq!(holders(&dropped), 0);
+}
+
+/// ENG-050, ENG-067: music and ambience streams are held by their voices. A feed's hold stays with the play while
+/// the feed opens and with its voice while it plays and while it fades out, and goes when the fade-out ends, when a
+/// stream that does not loop ends, or when a play still opening is replaced.
+#[test]
+fn eng_067_a_stream_voice_keeps_its_feeds_hold_until_its_fade_out_ends() {
+    let mut mixer = mixer();
+    let worker = Worker::new();
+    let holders = |hold: &Arc<()>| Arc::strong_count(hold) - 1;
+    let play = Play::new(1, VoiceTarget::Stream { slot: 6 }, Group::Music);
+
+    // Opening, playing, fading: held throughout; released when the fade-out ends.
+    let faded = Arc::new(());
+    let (feed, fill) = worker.feed(true);
+    let id = mixer.play_feed(play, feed.held(faded.clone())).unwrap().unwrap();
+    assert_eq!(holders(&faded), 1, "the play waiting for its open holds it");
+    render::<2>(&mut mixer);
+    fill.open(Ok(Box::new(Pcm::new([0.25; 8])))).unwrap();
+    render::<4>(&mut mixer);
+    assert_eq!(holders(&faded), 1, "the playing voice holds it");
+    mixer.stop(id, fade(4));
+    render::<2>(&mut mixer);
+    assert!(mixer.is_playing(id));
+    assert_eq!(holders(&faded), 1, "the fading voice holds it");
+    render::<4>(&mut mixer);
+    assert!(!mixer.is_playing(id));
+    assert_eq!(holders(&faded), 0, "released when the fade-out ends");
+
+    // A stream that does not loop: released at its end.
+    let ended = Arc::new(());
+    let mut once = play;
+    once.looping = Some(false);
+    let (feed, fill) = worker.feed(once.loops());
+    fill.open(Ok(Box::new(Pcm::new([0.25; 3])))).unwrap();
+    let id = mixer.play_feed(once, feed.held(ended.clone())).unwrap().unwrap();
+    render::<2>(&mut mixer);
+    assert_eq!(holders(&ended), 1);
+    render::<2>(&mut mixer);
+    assert!(!mixer.is_playing(id));
+    assert_eq!(holders(&ended), 0, "released when the stream ends");
+
+    // A play still opening, replaced by a newer one on its slot: released at once.
+    let replaced = Arc::new(());
+    let (feed, _fill) = worker.feed(true);
+    mixer.play_feed(play, feed.held(replaced.clone())).unwrap();
+    let (feed, _newer) = worker.feed(true);
+    mixer.play_feed(play, feed).unwrap();
+    assert_eq!(holders(&replaced), 0);
+}
+
 /// A source that counts its reads, to show which side of a feed decodes.
 struct CountedSource {
     pcm: Pcm,

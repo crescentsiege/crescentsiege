@@ -1210,6 +1210,104 @@ mod tests {
         assert_eq!(game_clock.time(), 14.0);
     }
 
+    /// T-ENG-02 (ENG-020 to ENG-023, PLAT-041): on a manual clock, the first frame's dt is 0; across a simulated
+    /// 2 s stall the walking own entity moves by at most `engine.max_step` of walking, while the game clock advances
+    /// by the 2 s of client time and the tick estimate by 2 × r; the clamped frame is counted.
+    #[test]
+    fn t_eng_02_a_2_s_stall_clamps_the_walk_but_not_the_game_clock_or_tick_estimate() {
+        use cs_engine::{clock::FrameClock, stats::FrameStats};
+        use cs_platform::clock::ManualClock;
+        use cs_world::environment::{Clock, ClockSettings, Date};
+        use std::time::Duration;
+
+        let max_step = Duration::from_millis(100);
+        let source = ManualClock::at(Duration::from_secs(4));
+        let mut frames = FrameClock::with_source(&source, max_step, None);
+        let mut stats = FrameStats::default();
+        let first = frames.begin();
+        assert_eq!(
+            (first.dt, first.clamped),
+            (0.0, false),
+            "the first frame has dt = 0"
+        );
+        stats.record(first);
+
+        let profile = Profile::defaults(&profile_schema().unwrap(), &engine_tables().unwrap());
+        let rate: u16 = 20;
+        let entry = Entry {
+            zone: 1,
+            position: [2.0, 4.70, 3.0],
+            heading: 0.75,
+            tick: 1_000,
+            tick_rate: rate,
+            nation: 1,
+        };
+        let mut controls = WorldControls::new(&profile, entry, first.now, None);
+        let mut game_clock = Clock::new(
+            ClockSettings {
+                scale: 1.0,
+                ..Default::default()
+            },
+            first.now,
+            600.0,
+            Date::default(),
+        )
+        .unwrap();
+        let world = Ground(Some(4.70));
+        assert!(controls.ground_placement(&world, first.now, true));
+        let walk = RoutedInput {
+            actions: vec!["move_forward".into()],
+            world_handlers: true,
+            ..Default::default()
+        };
+        let step = |controls: &mut WorldControls, time| {
+            let result = controls.step(&world, &profile, &walk, time, PixelSize::new(800, 600), false);
+            result
+                .messages
+                .iter()
+                .find_map(|message| match message {
+                    ClientMessage::MoveInput { speed, tick, .. } => Some(((*speed)?, *tick)),
+                    _ => None,
+                })
+                .unwrap()
+        };
+
+        // A normal frame of 50 ms, walking.
+        source.advance(Duration::from_millis(50));
+        let normal = frames.begin();
+        assert!(!normal.clamped);
+        stats.record(normal);
+        let (_, before_tick) = step(&mut controls, normal);
+        game_clock.advance(normal.now).unwrap();
+        let (before_position, before_time) = (controls.mover.position, game_clock.time());
+
+        // The 2 s stall.
+        source.advance(Duration::from_secs(2));
+        let stalled = frames.begin();
+        assert_eq!(stalled.dt, 0.1);
+        assert!(stalled.clamped);
+        stats.record(stalled);
+        let (speed, after_tick) = step(&mut controls, stalled);
+        assert!(speed > 0.0);
+        let walked = xz(controls.mover.position - before_position).length();
+        assert!(
+            walked <= speed * 0.1 + 0.0001 && walked > speed * 0.1 - 0.0001,
+            "walked {walked} m at {speed} m/s in the stalled frame"
+        );
+        game_clock.advance(stalled.now).unwrap();
+        assert!(
+            (game_clock.time() - before_time - 2.0).abs() < 1e-9,
+            "the game clock advanced {} s",
+            game_clock.time() - before_time
+        );
+        assert_eq!(
+            after_tick.wrapping_sub(before_tick),
+            2 * u32::from(rate),
+            "2 s of ticks at r = {rate}"
+        );
+        assert_eq!(stats.figures().clamped, 1, "the clamped frame is counted");
+    }
+
     #[test]
     fn eng_023_move_report_ticks_floor_wrap_and_use_the_entry_anchor() {
         let (_, controls) = setup();

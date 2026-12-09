@@ -1239,3 +1239,183 @@ async fn t_css_12_clan_places_reach_the_tags() {
     }
     f.world.harness.shutdown().await.unwrap();
 }
+
+/// A data request's name, a sender of it and a test for its answer.
+type DataRequest = (&'static str, Box<dyn Fn(&Bot)>, fn(&ServerMessage) -> bool);
+
+/// Send a data request twice at once and step until the first has been answered and the second
+/// counted: exactly one message `answer` accepts arrives, and the server counts one ignored
+/// request (the note "49, ClanMembers", CSS-175).
+async fn answered_once_then_ignored(
+    f: &Social,
+    name: &str,
+    bot: &mut Bot,
+    entity: EntityId,
+    request: impl Fn(&Bot),
+    answer: impl Fn(&ServerMessage) -> bool,
+) {
+    let before = f.server().stale_world_requests();
+    request(bot);
+    request(bot);
+    let mut seen = stepped(
+        async || {
+            f.tick(1).await.unwrap();
+            zone_barrier(bot, entity).await
+        },
+        |seen| seen.iter().any(&answer) && f.server().stale_world_requests() > before,
+    )
+    .await;
+    seen.extend(f.drain(bot, entity, 2).await);
+    assert_eq!(
+        seen.iter().filter(|message| answer(message)).count(),
+        1,
+        "{name}: {seen:#?}"
+    );
+    assert_eq!(f.server().stale_world_requests() - before, 1, "{name}");
+}
+
+/// T-MSG-45 (the note "49, ClanMembers", CSS-175, MSG-053): each data request inside its interval
+/// (`ClanMembersRequest`, `ClanPointsRequest`, `ClanDonationsRequest`, `AllianceListRequest`,
+/// `FriendListRequest`, `MailListRequest`, `RankingRequest`, a repeated `SymbolRequest`) gets no
+/// reply and is counted; each state-changing request inside its interval (`ClanDonate`,
+/// `ClanMethodSet`, `ClanTransfer`, `FriendAdd`, `FriendRemove`, `BlockAdd`, `BlockRemove`,
+/// `MailSend`, `SymbolUpload`) gets `SocialResult` with `too_soon`.
+#[tokio::test]
+async fn t_msg_45_requests_inside_their_intervals_are_ignored_or_too_soon() {
+    use cs_bot::proto::{BlockAdd, BlockRemove, ClanTransfer, FriendAdd, FriendRemove, MailSend};
+
+    let _timed = Timed::start("t_msg_45");
+    // Every interval at its default; the symbol small enough to upload.
+    let content = credit_content("[clans.symbol]\nsize=[8,8]\npixel_format='rgba8'\n", "return {}").file(
+        "tables/rankings.toml",
+        "[[row]]\nid=1\nsubject='character'\nscore='level'\nevery=0\n",
+    );
+    let f = Social::launch(
+        content,
+        &[("Alice", 1, 1), ("Bobby", 1, 1), ("Carol", 1, 1)],
+        |db, ids| {
+            seed_clan(db, &ids[..2], "Blue");
+            seed_credit(db, ids[1], 60);
+        },
+    )
+    .await;
+    let (mut a, _) = f.enter(0).await;
+    let (mut b, be) = f.enter(1).await;
+    let (mut c, _) = f.enter(2).await;
+    let clan = f.clans().membership(f.ids[0]).unwrap().clan;
+
+    // Data requests: the second of each pair is inside its interval.
+    let data: [DataRequest; 8] = [
+        (
+            "ClanMembersRequest",
+            Box::new(|bot| bot.clan_members_request().unwrap()),
+            |m| matches!(m, ServerMessage::ClanMembers(_)),
+        ),
+        (
+            "ClanPointsRequest",
+            Box::new(|bot| bot.clan_points_request().unwrap()),
+            |m| matches!(m, ServerMessage::ClanPoints(_)),
+        ),
+        (
+            "ClanDonationsRequest",
+            Box::new(|bot| bot.clan_donations_request().unwrap()),
+            |m| matches!(m, ServerMessage::ClanDonations(_)),
+        ),
+        (
+            "AllianceListRequest",
+            Box::new(|bot| bot.alliance_list_request().unwrap()),
+            |m| matches!(m, ServerMessage::AllianceList(_)),
+        ),
+        (
+            "FriendListRequest",
+            Box::new(|bot| bot.friend_list_request().unwrap()),
+            |m| matches!(m, ServerMessage::FriendList(_)),
+        ),
+        (
+            "MailListRequest",
+            Box::new(|bot| bot.mail_list_request().unwrap()),
+            |m| matches!(m, ServerMessage::MailList(_)),
+        ),
+        (
+            "RankingRequest",
+            Box::new(|bot| {
+                bot.ranking_request(RankingRequest {
+                    ranking: 1,
+                    nation: 0,
+                    page: 0,
+                })
+                .unwrap();
+            }),
+            |m| matches!(m, ServerMessage::RankingPage(_)),
+        ),
+        (
+            "SymbolRequest",
+            Box::new(move |bot| bot.symbol_request(SymbolRequest { clans: vec![clan] }).unwrap()),
+            |m| matches!(m, ServerMessage::ClanSymbol(_)),
+        ),
+    ];
+    for (name, request, answer) in data {
+        answered_once_then_ignored(&f, name, &mut b, be.entity, request, answer).await;
+    }
+
+    // State-changing requests: each accepted once, then refused `too_soon` inside its interval.
+    b.clan_donate(ClanDonate { amount: 10 }).unwrap();
+    f.result(&mut b, SocialAction::ClanDonate, SocialCode::Ok).await;
+    b.clan_donate(ClanDonate { amount: 10 }).unwrap();
+    f.result(&mut b, SocialAction::ClanDonate, SocialCode::TooSoon)
+        .await;
+
+    let method = |method| ClanMethodSet { method };
+    a.clan_method_set(method(ClanMethod::Auto)).unwrap();
+    f.result(&mut a, SocialAction::ClanMethod, SocialCode::Ok).await;
+    a.clan_method_set(method(ClanMethod::Free)).unwrap();
+    f.result(&mut a, SocialAction::ClanMethod, SocialCode::TooSoon)
+        .await;
+
+    let symbol = || SymbolUpload {
+        width: 8,
+        height: 8,
+        pixels: [1, 2, 3, 255].repeat(64),
+    };
+    a.symbol_upload(symbol()).unwrap();
+    f.result(&mut a, SocialAction::SymbolUpload, SocialCode::Ok).await;
+    a.symbol_upload(symbol()).unwrap();
+    f.result(&mut a, SocialAction::SymbolUpload, SocialCode::TooSoon)
+        .await;
+
+    a.clan_transfer(ClanTransfer { name: "Bobby".into() }).unwrap();
+    f.result(&mut a, SocialAction::ClanTransfer, SocialCode::Ok).await;
+    b.clan_transfer(ClanTransfer { name: "Alice".into() }).unwrap();
+    f.result(&mut b, SocialAction::ClanTransfer, SocialCode::TooSoon)
+        .await;
+
+    c.friend_add(FriendAdd { name: "Alice".into() }).unwrap();
+    f.result(&mut c, SocialAction::FriendAdd, SocialCode::Ok).await;
+    c.friend_add(FriendAdd { name: "Bobby".into() }).unwrap();
+    f.result(&mut c, SocialAction::FriendAdd, SocialCode::TooSoon)
+        .await;
+    c.friend_remove(FriendRemove { name: "Alice".into() }).unwrap();
+    f.result(&mut c, SocialAction::FriendRemove, SocialCode::TooSoon)
+        .await;
+
+    a.block_add(BlockAdd { name: "Carol".into() }).unwrap();
+    f.result(&mut a, SocialAction::BlockAdd, SocialCode::Ok).await;
+    a.block_remove(BlockRemove { name: "Carol".into() }).unwrap();
+    f.result(&mut a, SocialAction::BlockRemove, SocialCode::TooSoon)
+        .await;
+
+    let letter = || MailSend {
+        to: "Bobby".into(),
+        subject: "Hello".into(),
+        text: String::new(),
+        money: 0,
+        item: None,
+        postage: 0,
+    };
+    c.mail_send(letter()).unwrap();
+    f.result(&mut c, SocialAction::MailSend, SocialCode::Ok).await;
+    c.mail_send(letter()).unwrap();
+    f.result(&mut c, SocialAction::MailSend, SocialCode::TooSoon)
+        .await;
+    f.world.harness.shutdown().await.unwrap();
+}

@@ -14,7 +14,7 @@ use cs_render::{
     GpuDevice,
     settings::{RenderSettings, config_keys},
 };
-use cs_world::movement::Vec3;
+use cs_world::{entities::anim::Bindings, movement::Vec3};
 
 use super::*;
 
@@ -145,6 +145,29 @@ impl ModelWorld {
         }
     }
 
+    /// Ticks, with the simulation clock fixed, until the own entity's model with the clip `name` is attached. The
+    /// outfit's dimensions are published as soon as its plan is read, while its textures may still be loading; the
+    /// model attaches only once they are resident, so a height alone does not show it. A posture change asked for
+    /// before the model attaches plays no transition clip: the model attaches in the posture the entity already has.
+    fn wait_for_clip(&mut self, name: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let entity = store(&self.front).own_entity().unwrap();
+            if (0..)
+                .map_while(|clip| Bindings::loaded_clip_name(entity, clip))
+                .any(|clip| clip == name)
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the own model with clip {name} did not attach"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+            self.tick();
+        }
+    }
+
     fn receive_form(&mut self, form: Option<u32>) {
         self.front.send_world(FORM_TRIGGER).unwrap();
         run_until(&mut self.front, &mut self.clock, |front| {
@@ -209,6 +232,7 @@ fn t_inp_11_sitting_camera_uses_the_current_unscaled_root_until_stand() {
     let mut session = sitting_session();
     let height = 1.75 * BASE_SCALE.y;
     session.wait_for_height(height);
+    session.wait_for_clip("sit_down");
     let baseline =
         |session: &ModelWorld| session.front.world_controls().unwrap().mover.position.y + 0.8 * height;
     let target = |session: &ModelWorld| session.world.camera().target.y;
@@ -296,6 +320,7 @@ fn eng_011_sitting_camera_uses_the_pose_drawn_in_the_previous_frame() {
     let mut session = sitting_session();
     let height = 1.75 * BASE_SCALE.y;
     session.wait_for_height(height);
+    session.wait_for_clip("sit_down");
     let root = |session: &ModelWorld| {
         let baseline = session.front.world_controls().unwrap().mover.position.y + 0.8 * height;
         session.world.camera().target.y - baseline + 0.5 * height

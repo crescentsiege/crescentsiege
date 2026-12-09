@@ -226,11 +226,12 @@ impl EffectPreload {
                         tracing::warn!(%asset, %error, "preloaded effect bundle could not load");
                     }
                     for id in set.meshes.keys() {
-                        match id
-                            .parse()
-                            .map_err(Into::into)
-                            .and_then(|id| assets.request_mesh(id))
-                        {
+                        // ENG-067: the preloaded effects' meshes are the world set's, `blocking` on the loading screen.
+                        match id.parse().map_err(Into::into).and_then(|id| {
+                            assets.with_request_class(crate::tasks::TaskClass::Blocking, |assets| {
+                                assets.request_mesh(id)
+                            })
+                        }) {
                             Ok(mesh) => self.meshes.push(mesh),
                             Err(error) => {
                                 tracing::warn!(mesh = %id, %error, "preloaded effect mesh could not load")
@@ -566,7 +567,13 @@ impl WorldEffects {
         }
         for (asset, result) in finished {
             let installed = result.and_then(|loaded| match loaded {
-                Loaded::Bundle(bundle) => self.install(assets, &asset, bundle),
+                // ENG-067: an effect's textures and meshes are requested on its first use, `high`; a preloaded
+                // bundle's textures too, since the preload reads its bundles and meshes only (its meshes, requested
+                // `blocking` by the preload, keep that class).
+                Loaded::Bundle(bundle) => assets
+                    .with_request_class(crate::tasks::TaskClass::High, |assets| {
+                        self.install(assets, &asset, bundle)
+                    }),
                 Loaded::Plug(plug) => {
                     self.outfit_plugs.insert(asset.clone(), plug);
                     Ok(())

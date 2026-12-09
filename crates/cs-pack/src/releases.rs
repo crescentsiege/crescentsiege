@@ -29,7 +29,7 @@ use crate::{
     layout::{PackageSpec, release_path, signature_path},
     progress::{Phase, Progress},
     tables,
-    validate::{server_data, zone_server},
+    validate::{required_strings, server_data, zone_server},
 };
 
 fn frame_limit(limits: &Limits) -> u64 {
@@ -99,7 +99,9 @@ pub(crate) fn compose(
     progress.advance(resolved);
     let event_sets = read_events(&resolver, progress).at(&path)?;
     let (profile, event_exports) = load_profile(&resolver, &event_sets).at(&path)?;
-    validate_strings(&resolver, &profile, progress).at(&path)?;
+    for warning in validate_strings(&resolver, &profile, progress).at(&path)? {
+        progress.diagnostic(format_args!("warning: {warning}"));
+    }
     progress.phase(Phase::Tables);
     validate_tables(
         &resolver,
@@ -350,17 +352,24 @@ fn load_profile(resolver: &Resolver, events: &EventAssets) -> Result<(Profile, B
     Ok((profile, event_exports))
 }
 
-fn validate_strings(resolver: &Resolver, profile: &Profile, progress: &Progress) -> Result<()> {
+/// STR-004 and OPS-030A: checks every strings asset and returns a warning for each string a published package set
+/// must define that the default language lacks. A release without strings assets is not checked for them.
+fn validate_strings(resolver: &Resolver, profile: &Profile, progress: &Progress) -> Result<Vec<String>> {
     let default = strings::language_key(fonts::default_language(profile))?;
     let mut has_strings = false;
     let mut has_default = false;
+    let mut defined = BTreeSet::new();
     for asset in resolver.assets_for(Role::Both) {
         let entry = asset.entry();
         if entry.kind == AssetKind::Strings {
             has_strings = true;
             let bytes = resolver.read(&entry.id)?;
             let language = strings::validate(&bytes, entry.id.as_str()).context(&entry.id)?;
-            has_default |= language == default;
+            if language == default {
+                has_default = true;
+                let table = strings::read(bytes.as_slice(), entry.id.as_str()).context(&entry.id)?;
+                defined.extend(table.entries().map(|(id, _)| id.to_owned()));
+            }
             progress.advance(1);
         }
     }
@@ -369,7 +378,11 @@ fn validate_strings(resolver: &Resolver, profile: &Profile, progress: &Progress)
             format!("no strings assets for default language {default:?} (strings.default_language)").into(),
         );
     }
-    Ok(())
+    Ok(if has_default {
+        required_strings::release_warnings(&default, &defined)
+    } else {
+        Vec::new()
+    })
 }
 
 fn validate_tables(

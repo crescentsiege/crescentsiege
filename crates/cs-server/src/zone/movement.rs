@@ -26,6 +26,7 @@ pub(super) struct Settings {
     window_tolerance: f64,
     jitter: f64,
     speed_grace: f64,
+    stall_allowance: f64,
 }
 
 impl Settings {
@@ -52,6 +53,7 @@ impl Settings {
             window_tolerance: number("move.window_tolerance", 1.1),
             jitter: number("move.window_jitter", 0.25),
             speed_grace: number("move.speed_grace", 1.0),
+            stall_allowance: number("move.stall_allowance", 2.0).max(0.0),
         }
     }
 
@@ -261,7 +263,7 @@ impl Movement {
             settings.speed(input.mode).max(settings.speed(self.mode)) * if gm { settings.turbo } else { 1.0 };
         let speed = mode_speed * f64::from(self.speed.current);
         let sustained_speed = mode_speed * f64::from(self.speed.sustained_factor());
-        let elapsed = seconds(tick - self.last_tick, hz);
+        let elapsed = self.elapsed(tick, now, hz, settings);
         let base = speed * elapsed * settings.tolerance + self.carry.min(speed * settings.report);
         self.trim_entries(tick, settings, hz);
         let allowed = base + settings.slack;
@@ -310,6 +312,18 @@ impl Movement {
         self.carry = (base - distance).max(0.0);
         self.speed.earlier_peak = 0.0;
         Outcome::Accepted
+    }
+
+    /// WLD-010 (Q-1668): seconds since the last accepted input (or placement): the ticks between the
+    /// two applications ÷ the tick rate or, when larger, the zone clock's time between them, that part
+    /// capped at `move.stall_allowance`, so a stalled tick does not refuse the walking done meanwhile.
+    fn elapsed(&self, tick: u64, now: Instant, hz: u16, settings: &Settings) -> f64 {
+        let ticks = seconds(tick.saturating_sub(self.last_tick), hz);
+        let real = now
+            .saturating_duration_since(self.last_at)
+            .as_secs_f64()
+            .min(settings.stall_allowance);
+        ticks.max(real)
     }
 
     fn trim_entries(&mut self, tick: u64, settings: &Settings, hz: u16) {
@@ -383,12 +397,12 @@ mod tests {
     use super::*;
     use cs_profile::engine::{engine_tables, profile_schema};
 
-    fn at(tick: u64) -> Instant {
+    pub(super) fn at(tick: u64) -> Instant {
         static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
         *EPOCH.get_or_init(Instant::now) + Duration::from_millis(50 * tick)
     }
 
-    fn settings() -> Settings {
+    pub(super) fn settings() -> Settings {
         Settings::load(&Profile::defaults(
             &profile_schema().unwrap(),
             &engine_tables().unwrap(),
@@ -399,6 +413,22 @@ mod tests {
         movement: &mut Movement,
         settings: &Settings,
         tick: u64,
+        seq: u16,
+        mode: MoveMode,
+        metres: f64,
+        gm: bool,
+    ) -> Outcome {
+        report_at(movement, settings, tick, at(tick), seq, mode, metres, gm)
+    }
+
+    /// As [`report`], applied when the zone clock reads `now` (a stalled tick when it is later
+    /// than `at(tick)`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn report_at(
+        movement: &mut Movement,
+        settings: &Settings,
+        tick: u64,
+        now: Instant,
         seq: u16,
         mode: MoveMode,
         metres: f64,
@@ -416,7 +446,7 @@ mod tests {
             Step {
                 settings,
                 tick,
-                now: at(tick),
+                now,
                 hz: 20,
                 input: &input,
                 distance: metres,
@@ -688,5 +718,157 @@ mod tests {
         assert!(matches!(attempt(2, 0.76, effect.clone()), Outcome::Accepted));
         assert!(matches!(attempt(2, 0.9, effect.clone()), Outcome::Correct { .. }));
         assert!(matches!(attempt(40, 0.76, effect), Outcome::Correct { .. }));
+    }
+}
+
+#[cfg(test)]
+mod stall_tests {
+    //! WLD-010 (Q-1668): a move's elapsed time is the larger of the ticks between the two
+    //! applications ÷ the tick rate and the zone clock's time between them, that clock part capped
+    //! at `move.stall_allowance` (default 2 s).
+    use super::tests::{at, report_at, settings};
+    use super::*;
+
+    const WALK: f64 = 1.5;
+    const STEP: f64 = 0.15;
+
+    /// A walker placed at tick 0 who reported 0.15 m every second tick (walk speed) for 3 s; its
+    /// last report was applied at tick 60. Its carry is at its cap, walk speed × 0.1 s.
+    fn walked(settings: &Settings) -> Movement {
+        let mut movement = Movement::new(0, at(0), SpeedHistory::new(1.0));
+        for n in 1..=30u16 {
+            let tick = u64::from(n) * 2;
+            let outcome = report_at(
+                &mut movement,
+                settings,
+                tick,
+                at(tick),
+                n,
+                MoveMode::Walk,
+                STEP,
+                false,
+            );
+            assert!(matches!(outcome, Outcome::Accepted), "report {n}");
+        }
+        movement
+    }
+
+    /// The walker's next report, applied at `tick` with the zone clock `clock` past tick 60's.
+    fn next(settings: &Settings, tick: u64, clock: Duration, metres: f64) -> Result<(), Refusal> {
+        let mut movement = walked(settings);
+        match report_at(
+            &mut movement,
+            settings,
+            tick,
+            at(60) + clock,
+            31,
+            MoveMode::Walk,
+            metres,
+            false,
+        ) {
+            Outcome::Accepted => Ok(()),
+            Outcome::Correct { refusal, .. } => Err(refusal),
+            Outcome::Stale => panic!("sequence 31 is newer"),
+        }
+    }
+
+    /// WLD-010's allowed distance for a walk report after `elapsed` seconds, with a full carry.
+    fn allowed(settings: &Settings, elapsed: f64) -> f64 {
+        WALK * elapsed * settings.tolerance + WALK * settings.report + settings.slack
+    }
+
+    fn too_far(result: Result<(), Refusal>, expected: f64) {
+        let refusal = result.unwrap_err();
+        assert_eq!(refusal.reason, "too_far");
+        assert!(
+            (refusal.allowed - expected).abs() < 1e-9,
+            "{refusal:?}, expected {expected}"
+        );
+    }
+
+    /// The client's reproduction: the zone clock moves 1.5 s across one tick, and the 2.5 m walked
+    /// meanwhile is accepted (WLD-013 counts the same elapsed time, so its bound holds too). The
+    /// same report after a tick that took its usual 50 ms is still refused.
+    #[test]
+    fn wld_010_stalled_tick_accepts_the_walk_done_meanwhile() {
+        let settings = settings();
+        assert_eq!(settings.stall_allowance, 2.0);
+        assert_eq!(next(&settings, 61, Duration::from_millis(1500), 2.5), Ok(()));
+        too_far(
+            next(&settings, 61, Duration::from_millis(1500), 3.5),
+            allowed(&settings, 1.5),
+        );
+        too_far(
+            next(&settings, 61, Duration::from_millis(50), 2.5),
+            allowed(&settings, 0.05),
+        );
+    }
+
+    /// A stall longer than `move.stall_allowance` counts only the allowance: a 5 s stall allows
+    /// what a 2 s one does, and refuses beyond it as `too_far`.
+    #[test]
+    fn wld_010_stall_past_the_allowance_counts_only_the_allowance() {
+        let settings = settings();
+        let cap = allowed(&settings, settings.stall_allowance);
+        assert_eq!(next(&settings, 61, Duration::from_secs(5), cap - 0.05), Ok(()));
+        too_far(next(&settings, 61, Duration::from_secs(5), cap + 0.05), cap);
+        too_far(next(&settings, 61, Duration::from_secs(2), cap + 0.05), cap);
+    }
+
+    /// Normal ticks behave as before: the tick part decides, and it is never capped by the
+    /// allowance (a 3 s pause of 60 ticks allows 3 s of walking, more than the 2 s cap would; 5.5 m
+    /// also stays inside WLD-013's window bound). The clock running behind the ticks never shortens
+    /// the bound.
+    #[test]
+    fn wld_010_normal_ticks_keep_the_tick_bound() {
+        let settings = settings();
+        too_far(
+            next(&settings, 62, Duration::from_millis(100), 1.0),
+            allowed(&settings, 0.1),
+        );
+        too_far(next(&settings, 62, Duration::ZERO, 1.0), allowed(&settings, 0.1));
+        let three = allowed(&settings, 3.0);
+        assert!(5.5 > allowed(&settings, settings.stall_allowance));
+        assert_eq!(next(&settings, 120, Duration::from_secs(3), 5.5), Ok(()));
+        too_far(next(&settings, 120, Duration::from_secs(3), three + 0.05), three);
+    }
+
+    /// `move.stall_allowance = 0` restores the tick-only bound.
+    #[test]
+    fn wld_010_zero_stall_allowance_restores_the_tick_bound() {
+        let settings = Settings {
+            stall_allowance: 0.0,
+            ..settings()
+        };
+        too_far(
+            next(&settings, 61, Duration::from_millis(1500), 2.5),
+            allowed(&settings, 0.05),
+        );
+    }
+
+    /// A placement (`EnterWorld`, `ZoneChange`, `Teleport`, `Respawn`) restarts the clock part too:
+    /// a stall before it grants nothing after it.
+    #[test]
+    fn wld_010_placement_restarts_the_stall_clock() {
+        let settings = settings();
+        let mut movement = walked(&settings);
+        let placed = at(60) + Duration::from_millis(1500);
+        movement.place(61, placed);
+        let outcome = report_at(
+            &mut movement,
+            &settings,
+            62,
+            placed + Duration::from_millis(50),
+            7,
+            MoveMode::Walk,
+            1.0,
+            false,
+        );
+        let Outcome::Correct { refusal, .. } = outcome else {
+            panic!("1 m in one tick after a placement is too far");
+        };
+        assert_eq!(refusal.reason, "too_far");
+        let expected = WALK * 0.05 * settings.tolerance + settings.slack;
+        assert!((refusal.allowed - expected).abs() < 1e-9, "{refusal:?}");
     }
 }

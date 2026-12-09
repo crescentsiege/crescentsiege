@@ -378,11 +378,11 @@ impl FrontRuntime {
         } else {
             self.loading.fraction(phase)
         };
+        let mut ready = None;
         if phase == LoadingPhase::WorldData {
             if self.world_connected && !zone.ready_sent {
                 zone.ready_sent = true;
-                self.outbox
-                    .push((SessionRole::World, ClientMessage::ZoneReady { zone: zone.zone }));
+                ready = Some(zone.zone);
             }
         } else if self.loading.phase_done(phase) {
             let next = LoadingPhase::ALL.iter().copied().find(|next| *next > phase);
@@ -392,6 +392,9 @@ impl FrontRuntime {
         }
         let messages = zone.messages;
         let entered = zone.entered;
+        if let Some(zone) = ready {
+            let _ = self.queue_front(SessionRole::World, ClientMessage::ZoneReady { zone });
+        }
         self.update_loading(phase, fraction, messages);
         if entered && self.world_connected {
             self.request_screen(Screen::World);

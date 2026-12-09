@@ -1353,6 +1353,153 @@ rect=[110,55,200,80]
     );
 }
 
+// NQP-031: every other answer code to a query, a perform answered `ok`, and the local `unequipped_first` refusal.
+#[test]
+fn t_nqp_04_stat_reset_answer_codes_perform_ok_and_unequipped_first() {
+    use cs_client::session::messages::EquippedItem;
+    const COLOUR: u32 = 0xff345679;
+    let bill = r#"
+[[root.children]]
+kind='text'
+id='string_gold'
+rect=[10,5,200,25]
+font={role='ui',size=12}
+[[root.children]]
+kind='button'
+id='btn_ok'
+rect=[10,55,100,80]
+[[root.children]]
+kind='button'
+id='btn_cancel'
+rect=[110,55,200,80]
+"#;
+    let quote = ClientMessage::StatReset {
+        npc: 12,
+        query: true,
+        price: 0,
+    };
+    let pay = ClientMessage::StatReset {
+        npc: 12,
+        query: false,
+        price: 500,
+    };
+    let result = |query, code| ServerMessage::StatResetResult {
+        query,
+        code,
+        price: 500,
+        free_points: 0,
+        detail: None,
+    };
+    let looks = |equipment: Vec<EquippedItem>| ServerMessage::EntityLooks {
+        id: OWN,
+        appearance: vec![1, 2],
+        equipment,
+        form: 0,
+        wear: None,
+    };
+    let worn = || vec![EquippedItem { slot: 5, item: 123 }];
+    let codes = [
+        (
+            StatResetCode::NotEnoughMoney,
+            "You need 500 to reset your stat points.",
+        ),
+        (
+            StatResetCode::NothingToReset,
+            "There are no assigned stat points to reset.",
+        ),
+        (
+            StatResetCode::Equipped,
+            "Remove your equipment before resetting stat points.",
+        ),
+        (StatResetCode::Level, "Your level does not permit a stat reset."),
+        (StatResetCode::Class, "Your class does not permit a stat reset."),
+        (
+            StatResetCode::TooFar,
+            "Move closer to the NPC to reset your stat points.",
+        ),
+        (StatResetCode::Other, "The stat reset failed."),
+    ];
+    let mut script = WorldScript::new(OWN).on_send(ClientMessage::Emote { action: 90 }, [(0, looks(worn()))]);
+    for (code, _) in codes {
+        script = script.on_send(quote.clone(), [(0, result(true, code))]);
+    }
+    let script = script
+        .on_send(quote.clone(), [(0, result(true, StatResetCode::Ok))])
+        .on_send(pay.clone(), [(0, result(false, StatResetCode::Ok))]);
+    let source = audit::audit_source(&[("reset_bill", bill)], "[nqp.reset]\ncolour=0xff345679");
+    let (mut front, mut clock, recording) = super::movement_session_from(script, &source, |_| {});
+    let lines = |front: &cs_client::front::FrontRuntime, text: &str| {
+        front
+            .hud()
+            .unwrap()
+            .lines()
+            .iter()
+            .filter(|line| line.text == text && line.colour == COLOUR)
+            .count()
+    };
+    let sent = |message: &ClientMessage| {
+        recording
+            .messages()
+            .iter()
+            .filter(|entry| entry.message == *message)
+            .count()
+    };
+    // Worn items do not hold a query back while `unequipped_first` is off (its default).
+    front.send_world(ClientMessage::Emote { action: 90 }).unwrap();
+    clock.run(&mut front);
+    clock.run(&mut front);
+    for (index, (_, expected)) in codes.into_iter().enumerate() {
+        front.send_world(quote.clone()).unwrap();
+        clock.run(&mut front);
+        assert_eq!(sent(&quote), index + 1, "{expected}");
+        assert!(!visible(&front, "reset_bill"), "{expected}");
+        assert_eq!(lines(&front, expected), 1, "{expected}");
+    }
+    front.send_world(quote.clone()).unwrap();
+    clock.run(&mut front);
+    assert!(visible(&front, "reset_bill"));
+    assert_eq!(text_control(&front, "reset_bill", "string_gold"), "500");
+    ui_click(&mut front, &mut clock, "reset_bill", "btn_ok");
+    assert_eq!(sent(&pay), 1);
+    clock.run(&mut front);
+    assert!(!visible(&front, "reset_bill"), "an `ok` perform opens no bill");
+    assert_eq!(lines(&front, "Your stat points were reset."), 1);
+
+    // With `unequipped_first`, a worn item refuses the query locally; nothing worn lets it through.
+    let script = WorldScript::new(OWN)
+        .on_send(ClientMessage::Emote { action: 90 }, [(0, looks(worn()))])
+        .on_send(ClientMessage::Emote { action: 91 }, [(0, looks(Vec::new()))])
+        .on_send(quote.clone(), [(0, result(true, StatResetCode::NothingToReset))]);
+    let source = audit::audit_source(
+        &[("reset_bill", bill)],
+        "[nqp.reset]\ncolour=0xff345679\nunequipped_first=true",
+    );
+    let (mut front, mut clock, recording) = super::movement_session_from(script, &source, |_| {});
+    let sent = || {
+        recording
+            .messages()
+            .iter()
+            .filter(|entry| matches!(entry.message, ClientMessage::StatReset { .. }))
+            .count()
+    };
+    const REFUSED: &str = "Remove your equipment before resetting stat points.";
+    front.send_world(ClientMessage::Emote { action: 90 }).unwrap();
+    clock.run(&mut front);
+    clock.run(&mut front);
+    front.send_world(quote.clone()).unwrap();
+    clock.run(&mut front);
+    assert_eq!(sent(), 0, "the refusal is local");
+    assert_eq!(lines(&front, REFUSED), 1);
+    front.send_world(ClientMessage::Emote { action: 91 }).unwrap();
+    clock.run(&mut front);
+    clock.run(&mut front);
+    front.send_world(quote).unwrap();
+    clock.run(&mut front);
+    assert_eq!(sent(), 1);
+    assert_eq!(lines(&front, REFUSED), 1);
+    assert_eq!(lines(&front, "There are no assigned stat points to reset."), 1);
+}
+
 fn add_quest_table(content: &mut cs_client::front::roles::FrontContent, name: &str, rows: &str) {
     use cs_formats::table::{KeyRef, Lookup, Table, source};
     let engine = cs_profile::engine::engine_tables().unwrap();
@@ -1699,6 +1846,131 @@ rect=[90,100,160,125]
             .iter()
             .any(|line| line.text == "Travel to Practice field is closed." && line.colour == 0xff123456)
     );
+}
+
+/// T-NQP-04 (Q-1674): a warp list reopened with a missing notice after a populated one shows no stale text, rows or
+/// actions: the notice is empty, only the new rows are listed and OK chooses from the new list with its own token.
+#[test]
+fn t_nqp_04_warp_list_reopened_without_a_notice_shows_nothing_stale() {
+    let source = audit::audit_source(
+        &[(
+            "warp_list",
+            r#"
+[[root.children]]
+kind='list'
+id='list_warps'
+rect=[10,5,200,65]
+font={role='ui',size=12}
+[[root.children]]
+kind='text'
+id='txt_notice'
+rect=[10,70,310,95]
+font={role='ui',size=12}
+[[root.children]]
+kind='button'
+id='btn_ok'
+rect=[10,100,80,125]
+[[root.children]]
+kind='button'
+id='btn_cancel'
+rect=[90,100,160,125]
+"#,
+        )],
+        "",
+    );
+    let use_object = ClientMessage::ObjectUse { event_id: 19 };
+    let warp = |id: u32, notice: Option<&str>| WarpEntry {
+        id,
+        name: self::id("fixture.warp"),
+        notice: notice.map(self::id),
+        price: 8,
+        zone: 14,
+        min_level: 1,
+    };
+    let list = |token: u32, entries: Vec<WarpEntry>| ServerMessage::WarpList {
+        token,
+        source: WarpSource::Object,
+        source_id: 19,
+        entries,
+    };
+    let script = WorldScript::new(OWN)
+        .on_send(
+            use_object.clone(),
+            [
+                (
+                    0,
+                    ServerMessage::Inventory {
+                        money: 100,
+                        weight: 0,
+                        capacity: 100,
+                        areas: vec![],
+                        slots: vec![],
+                    },
+                ),
+                (
+                    0,
+                    list(
+                        33,
+                        vec![warp(3, Some("fixture.goal")), warp(4, Some("fixture.goal"))],
+                    ),
+                ),
+            ],
+        )
+        .on_send(use_object.clone(), [(0, list(34, vec![warp(5, None)]))])
+        .on_send(use_object.clone(), [(0, list(35, vec![]))]);
+    let (mut front, mut clock, recording) = super::movement_session_from(script, &source, |_| {});
+    let rows = |front: &cs_client::front::FrontRuntime| {
+        let id = front.ui.windows.named_window("warp_list").unwrap();
+        let node = front
+            .hud()
+            .unwrap()
+            .m10_control("warp_list", "list_warps")
+            .unwrap();
+        let node = front.ui.windows.window(id).unwrap().tree.node(node).unwrap();
+        let cs_ui::controls::ControlState::List(list) = &node.control else {
+            panic!("list_warps is a list");
+        };
+        (
+            list.rows().iter().map(|row| row.text.clone()).collect::<Vec<_>>(),
+            list.selected(),
+        )
+    };
+    let chosen = |recording: &crate::Recording| {
+        recording
+            .requests()
+            .iter()
+            .filter_map(|entry| match &entry.request {
+                WorldRequest::M10(M10::WarpChoose { token, id }) => Some((*token, *id)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    front.send_world(use_object.clone()).unwrap();
+    clock.run(&mut front);
+    assert_eq!(text_control(&front, "warp_list", "txt_notice"), "Bring supplies");
+    assert_eq!(rows(&front).0.len(), 2);
+    ui_click(&mut front, &mut clock, "warp_list", "btn_cancel");
+    assert!(!visible(&front, "warp_list"));
+
+    front.send_world(use_object.clone()).unwrap();
+    clock.run(&mut front);
+    assert!(visible(&front, "warp_list"));
+    assert_eq!(text_control(&front, "warp_list", "txt_notice"), "");
+    assert_eq!(rows(&front), (vec!["Practice field".to_owned()], Some(0)));
+    ui_click(&mut front, &mut clock, "warp_list", "btn_ok");
+    assert_eq!(chosen(&recording), [(34, 5)]);
+    for _ in 0..12 {
+        clock.run(&mut front);
+    }
+
+    // An empty list after that: no rows, no notice, and OK chooses nothing.
+    front.send_world(use_object).unwrap();
+    clock.run(&mut front);
+    assert!(visible(&front, "warp_list"));
+    assert_eq!(text_control(&front, "warp_list", "txt_notice"), "");
+    assert_eq!(rows(&front), (vec![], None));
+    ui_click(&mut front, &mut clock, "warp_list", "btn_ok");
+    assert_eq!(chosen(&recording), [(34, 5)]);
 }
 
 #[test]

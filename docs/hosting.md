@@ -65,7 +65,7 @@ When preparing an update, run `cs-pack diff ./release-1 ./release-2 --channel li
 
 ## Client and launcher builds
 
-Players' launchers download the game client from a build host: the one compiled into the launcher, or the one the realm file names. To serve your own builds, use a separate signing key. Generate it with `cs-pack keygen --out "$HOME/.config/crescent/build-signing.pem"`, put its public-key table in the realm file's `build_keys` and set `build_url` to your HTTPS build host. For a launcher you build yourself, set `CS_BUILD_URL` and `CS_BUILD_KEYS` as described in [Build the server and tools](#build-the-server-and-tools).
+Players' launchers download the game client from a build host: the one compiled into the launcher, or the one the realm file names. To serve your own builds, use a separate signing key. Generate it with `cs-pack keygen --out "$HOME/.config/crescent/build-signing.pem"`, put its public-key table in the realm file's `build_keys` and set `build_url` to your HTTPS build host. For a launcher you build yourself, set `CS_BUILD_URL` and `CS_BUILD_KEYS` as described in [Build the server and tools](#build-the-server-and-tools). To have it list your realm from the start, also set `CS_DEFAULT_REALM` to the HTTPS URL of your realm file, for example `https://<content host>/<realm-id>.csrealm`. On its first start the launcher fetches that file, adds the realm without asking and selects it; it adds it only once, so a player who removes it keeps it removed, and a failed fetch is tried again at the next start.
 
 Make one folder package per program and platform. Use `client.<platform>` and `launcher.<platform>`, where the platform is `windows-x86-64` or `linux-x86-64`. Set the package version to the program's version. For example, the Linux client folder has this `package.toml`.
 
@@ -83,6 +83,8 @@ client = ["**"]
 Place the client executable and its adjacent files under `bin/`, using `bin/cs-client.exe` on Windows and `bin/cs-client` elsewhere. From the client package root, run `./bin/cs-client --formats > formats.json` (use `bin/cs-client.exe` on Windows). The command exports the client's supported asset format versions and profile API and exits before starting the game.
 
 For launcher packages, put `cs-launcher.exe` at the package root on Windows, and `cs-launcher.appimage` and `cs-launcher` on Linux.
+
+`tools/release/build.sh linux-x86-64` on Linux and `tools/release/build.ps1 windows-x86-64` on Windows make these folders for you, with their `package.toml` and `formats.json`, and an archive of each. They also make the player download: the launcher as an AppImage on Linux (built only when `appimagetool` is on `PATH`) and as a zip on Windows. The usage notes are at the top of each script. `tools/release/sums.sh DIR` writes a `SHA256SUMS` file for the output. On Linux, `build.sh` removes debug information from the packaged client and launcher (`strip --strip-debug`), because a release client with it is larger than the 256 MiB asset limit; do the same when you make the folders by hand.
 
 Build every folder into the same output, then compose one release on the `builds` realm's `live` channel. Set both client version fields to the version you're shipping. This example publishes both Linux packages. Add the other platform packages to the same release when shipping them.
 
@@ -149,7 +151,8 @@ The keys most realms set:
 | `login.open_registration` | `false` | Let clients register accounts themselves, at most `login.registration_per_ip_per_day` (3) attempts per address per UTC day. |
 | `login.maintenance` | `false` | Refuse new connections and logins. |
 | `world.id`, `world.name` | `1`, `World 1` | World number and display name. One server process hosts one world. |
-| `world.address`, `world.port` | `127.0.0.1`, `15101` | World listener bind address and port. The server also sends this address and port to clients in their world ticket, so use a client-reachable IP address. |
+| `world.address`, `world.port` | `127.0.0.1`, `15101` | World listener bind address and port. Unless `world.public_host` or `world.public_port` is set, the server also sends this address and port to clients in their world ticket, so use a client-reachable IP address. |
+| `world.public_host`, `world.public_port` | unset (empty, `0`) | Host name or IP address, and port, that clients are sent in their world ticket instead of `world.address` and `world.port`. Set them when players reach the world through a TCP forwarder or NAT. |
 | `world.capacity`, `world.status` | `1000`, `open` | Online character limit, and `open`, `locked` or `maintenance`. |
 | `tls.cert`, `tls.key_file` | `server.crt`, `server.key` | PEM certificate chain and PEM private key files. |
 | `content.release_dir`, `content.realm_file` | unset | Signed release directory and the local realm file. See [Content modes](#content-modes). |
@@ -158,6 +161,7 @@ The keys most realms set:
 | `server.shutdown_countdown`, `server.shutdown_save_timeout` | `60s`, `120s` | Countdown announced before a graceful shutdown, and the limit on saving characters and closing connections. |
 | `server.status_interval` | `60s` | Interval of the status line in the log. |
 | `log.level`, `log.console`, `log.dir` | `info`, `true`, unset | Log level, logging to standard error, and an optional directory for rotated log files. |
+| `log.max_file_mib`, `log.max_files`, `log.file_prefix` | `10`, `5`, `cs-server` | Size of each log file in MiB, how many files the server keeps, and their name prefix. See [Log files](#log-files). |
 | `accounts.auto_register` | `false` | Playtest aid: logging in with an unknown name creates the account. Refused unless every listener is on a loopback address. |
 | `proxy.trusted_addresses` | `[]` | Addresses of a TCP proxy that sends PROXY v2 headers. |
 | `[limits]` keys | see [Abuse limits](#abuse-limits) | Connection, rate and frame limits. |
@@ -175,7 +179,7 @@ The server loads its release at startup and fails to start if authenticity, iden
 
 The server listens on two TCP ports: login (`login.port`, default 15100) and world (`world.port`, default 15101). Allow inbound TCP on those ports only. If the world uses the same address and port as login, one listener serves both. Keep SQLite, the status socket and the admin tools off public interfaces.
 
-Clients connect to the login host named in the realm file, then to the world address and port from their world ticket. Bind `world.address` to a client-reachable IP address assigned to a host interface. Binding `0.0.0.0` would hand clients an address they can't reach.
+Clients connect to the login host named in the realm file, then to the world address and port from their world ticket. The ticket carries `world.public_host` and `world.public_port` when they are set, and otherwise `world.address` and `world.port`. Without `world.public_host`, bind `world.address` to a client-reachable IP address assigned to a host interface: binding `0.0.0.0` would hand clients an address they can't reach.
 
 Both listeners use TLS 1.3 with the same certificate and key. The server reads them at startup, so restart it after renewing the certificate.
 
@@ -183,6 +187,52 @@ Both listeners use TLS 1.3 with the same certificate and key. The server reads t
 - **Pinned certificate.** For a self-signed certificate, set the realm file's top-level `tls_pins` array to the Base64-encoded SHA-256 hashes of the acceptable leaf public keys' DER SubjectPublicKeyInfo. Clients then accept only those keys. List both the old and the new key while you replace a pinned certificate.
 
 The content and build hosts always need trusted HTTPS certificates.
+
+### Behind a TCP forwarder
+
+Players can reach the server through a TCP forwarder, such as HAProxy on a public host that passes both ports over a private link (a VPN tunnel or a LAN) to the game host. The forwarder must pass TCP through unchanged: TLS ends at `cs-server`, not at the forwarder.
+
+- **Bind to the private link.** Set `login.address` and `world.address` to the game host's address on that link, and point the forwarder's login and world ports at them.
+- **Send players to the forwarder.** Set `world.public_host` to the forwarder's public host name or IP address, and `world.public_port` to its public world port if it differs from `world.port`. Clients get these in their world ticket. The realm file's login host names the forwarder too, and the TLS certificate covers both public names.
+- **Pass the player's address.** Have the forwarder send PROXY v2 on both ports, and list its exact source address on the private link in `proxy.trusted_addresses`. Abuse limits, blocks, logs and the world ticket's address binding then use each player's own address. A connection from a listed address without a PROXY header is refused, and so is a PROXY header from an address that isn't listed.
+- **Health checks.** The forwarder's checks can be plain TCP connects or carry a PROXY v2 header (`LOCAL`, or the forwarder's own address). They count against no abuse limit and are logged at `debug` only.
+
+With the game host at `10.77.0.2` and the forwarder at `10.77.0.1` on the private link:
+
+```toml
+[login]
+address = "10.77.0.2"
+port = 15100
+
+[world]
+address = "10.77.0.2"
+port = 15101
+public_host = "play.example.org"
+public_port = 15101
+
+[proxy]
+trusted_addresses = ["10.77.0.1"]
+```
+
+And on the forwarder, an HAProxy sketch:
+
+```
+defaults
+    mode tcp
+    timeout connect 5s
+    timeout client 10m
+    timeout server 10m
+
+listen cs_login
+    bind :15100
+    server realm 10.77.0.2:15100 send-proxy-v2 check inter 30s
+
+listen cs_world
+    bind :15101
+    server realm 10.77.0.2:15101 send-proxy-v2 check inter 30s
+```
+
+The server sends a ping on a connection that has been quiet for `limits.ping_interval` (10 s), so any forwarder timeout well above that keeps idle players connected.
 
 ## Run the game server
 
@@ -247,6 +297,7 @@ Build from the engine checkout. The runtime image runs as UID and GID 10001 by d
 ```sh
 docker build -f deploy/container/Containerfile -t cs-server:local .
 docker run -d --name cs-server --restart on-failure --stop-timeout 210 \
+  --log-opt max-size=10m --log-opt max-file=5 \
   --network host \
   --user "$(id -u cs-server):$(id -g cs-server)" \
   --mount type=bind,src=/etc/cs-server,dst=/etc/cs-server,readonly \
@@ -257,7 +308,7 @@ docker logs -f cs-server
 docker exec cs-server cs-server status --config /etc/cs-server/server.toml
 ```
 
-In the container, prefix the admin commands in this guide with `docker exec cs-server`.
+In the container, prefix the admin commands in this guide with `docker exec cs-server`, or `docker exec -i cs-server` for a command that reads a password on standard input. `--stop-timeout` gives the server time to save everyone when the container stops (see [Stop and restart](#stop-and-restart)), and the `--log-opt` options bound the log the runtime keeps of the server's standard error (see [Log files](#log-files)).
 
 ### Windows
 
@@ -272,11 +323,20 @@ Build with the MSVC toolchain (`cargo build --locked --release -p cs-server`) an
 
 The server logs a status line every minute by default, with connection states, characters per zone, tick timing and queue depths. `cs-server status --config <file>` prints the same numbers from the running server, and `--json` prints them as JSON. Container logs go to the runtime and systemd logs go to the journal. Set `[log].dir` to a writable state subdirectory if you also want rotated log files.
 
+#### Log files
+
+Every log the server writes has a size bound:
+
+- **Rotated files.** With `log.dir` set, the server writes `<file_prefix>-<yyyymmdd>-<hhmmss>.log` and starts a new numbered part when the next line would take the file past `log.max_file_mib` MiB. It keeps the newest `log.max_files` files, counting the one it is writing and the files of earlier runs, and deletes older ones as it starts and as it rotates. With the defaults the directory holds at most 5 files of 10 MiB, 50 MiB in all.
+- **Admin commands.** The `account`, `character`, `clan`, `mail`, `mall`, `migrate` and `check-content` commands log to the same directory under `<file_prefix>-admin`, with the same two limits counted separately, so running them never deletes the server's files. Allow twice the bound for the directory: 100 MiB with the defaults. A file still open in a running process is never deleted, so each process running at that moment can add one more.
+- **Standard error.** With `log.console = true` (the default) the same lines also go to standard error, and their size is up to whatever collects them. The journal applies its own limits (`SystemMaxUse` in `journald.conf`). Docker's default `json-file` driver keeps everything unless you pass `--log-opt max-size=` and `--log-opt max-file=`, as the container example does; with `max-size=10m` and `max-file=5` the runtime keeps at most 50 MiB. If you keep `log.dir` files in the container as well, set `log.console = false` or bound both.
+
 `status` and the commands below talk to the running server through its owner-only status socket, by default `run/cs-server.sock` next to the database. Run them as the server user with `--config <file>`, `--db <path>` for a default socket, or `--socket <path>`.
 
 | Command | Effect |
 | --- | --- |
 | `cs-server status [--json]` | Print the running server's status numbers. |
+| `cs-server shutdown [--countdown <duration>]` | Shut the server down as SIGTERM does, with this countdown (for example `30s` or `5m`, at most `1h`) or `server.shutdown_countdown`. See [Stop and restart](#stop-and-restart). |
 | `cs-server reload` | Validate the live release's profile and apply reloadable settings. The reply lists changed keys that need a restart. |
 | `cs-server notice "<text>"` | Broadcast a GM notice to players in all hosted worlds. |
 | `cs-server reload-notices` | Reload the two entry notice files together for future entrants. |
@@ -288,7 +348,18 @@ War commands use the first configured world by default and accept `--world <id>`
 
 ### Stop and restart
 
-A stop or restart sends SIGTERM. The server stops new logins, announces a countdown, saves characters and disconnects clients. A second signal skips the rest of the countdown, and a third exits at once without waiting for saves (exit status 3). The 210-second stop timeout in the systemd unit and the container example covers the default 60-second countdown and 120-second save timeout. Increase it if you increase those server settings. Ctrl-C in the server's terminal does the same as SIGTERM, and so does Ctrl-Break on Windows. Closing the console window or shutting Windows down skips the countdown and saves at once (see [Windows](#windows)).
+A stop or restart sends SIGTERM. The server drains itself:
+
+1. It refuses new connections and logins at once (`maintenance`), and marks itself as shutting down in `status`.
+2. It announces the countdown, `server.shutdown_countdown` (60 s by default), to every player in the world, and repeats it at 60, 30, 10 and 5 seconds left, each that falls within the countdown. A countdown of 0 shuts down at once without a notice. Players still at login or character select are not warned. The countdown ends early when nobody is left in the world. The notice is the string `server.shutdown_countdown` with the argument `{seconds}`, so every package set the realm publishes must define it.
+3. It saves every online character and disconnects each client with the reason `shutdown`. The saves may take up to `server.shutdown_save_timeout` (120 s by default).
+4. It closes the status socket, writes what is left in its storage queue, and exits with status 0. If the saves ran out of time it still writes what it can, logs the characters that were not confirmed saved, and exits with status 2.
+
+A second signal skips the rest of the countdown, and a third exits at once without waiting for saves (exit status 3). The next start on the same database finds every saved character where the stop saved it.
+
+The stop timeout of the service manager must cover the whole drain: at least `server.shutdown_countdown` + `server.shutdown_save_timeout` + 30 s for the last storage writes. The 210-second stop timeout in the systemd unit (`TimeoutStopSec`) and the container example (`--stop-timeout`) covers the default 60-second countdown and 120-second save timeout. Increase it if you increase those server settings. A shorter timeout kills the server in the middle of its saves; Docker's own default is 10 seconds, so always create the container with `--stop-timeout`. `docker stop` and `docker restart` use the value set at creation.
+
+To give players more warning than the countdown, send `cs-server notice "<text>"` first, then stop. To drain the server without a signal, run `cs-server shutdown --config <file>` as the server user. It goes through the status socket, prints `shutdown scheduled in <n>s` and starts the same drain, with the countdown from `--countdown <duration>` (for example `30s` or `5m`, at most `1h`) or else `server.shutdown_countdown`. It returns at once, so wait for the server to exit before you reuse its database. Running it again during the countdown skips the rest of it, as a second signal does, and prints how much was left. It never forces an exit. A GM of level 3 can also start a shutdown with its own countdown in game (`/shutdown <seconds>`), with the same notices. Ctrl-C in the server's terminal does the same as SIGTERM, and so does Ctrl-Break on Windows. Closing the console window or shutting Windows down skips the countdown and saves at once (see [Windows](#windows)).
 
 Two options of `cs-server run` help scripts and tools that start the server, on every platform:
 
@@ -301,19 +372,52 @@ Registration is closed by default, so you create accounts yourself. The `account
 
 | Command | Effect |
 | --- | --- |
-| `cs-server account create <name> [--password-file <file>]` | Create an account. |
+| `cs-server account create <name> [--password-file <file> \| --generate-password]` | Create an account. `--generate-password` makes up a random password and prints it once. |
 | `cs-server account set-password <name> [--password-file <file>]` | Change an account's password. |
 | `cs-server account list` | List accounts with their GM level, ban state, creation and last login times. |
 | `cs-server account ban <name> [--until <time>] [--reason <text>]` | Ban an account. `--until` takes an RFC 3339 UTC time, Unix seconds or a duration such as `24h` or `7d`. Without it the ban is permanent. |
 | `cs-server account unban <name>` | Remove any active ban. |
 | `cs-server account set-gm <name> <level>` | Set the account's GM level. |
 
-Passwords are never taken on the command line. Put the password in a temporary file readable only by the provisioning account, pass it with `--password-file` and remove the file after use, or omit the option and type the password on standard input.
+Passwords are never taken on the command line. Let `account create --generate-password` make one up, or put the password in a temporary file readable only by the provisioning account, pass it with `--password-file` and remove the file after use, or omit the option and give the password as the first line of standard input. The command reads standard input as it is and does not hide what you type, so prefer the file. The file's whole content is the password, without one trailing line break. The same name and password rules apply as for registration: by default the name is 3–20 ASCII letters, digits or `_`, and the password 8–128 bytes.
+
+### Invite a player
+
+1. Choose the account name with the player.
+2. Create the account with a generated first password:
+
+   ```sh
+   sudo -u cs-server cs-server account create ExamplePlayer --config /etc/cs-server/server.toml --generate-password
+   ```
+
+   The command prints `created account id=<id> name=ExamplePlayer`, then `password: <password>` on the next line. It comes from the operating system's secure random source and meets the configured password rules; with the default rules it is 20 letters and digits in four groups joined by `-`, leaving out characters that are easy to misread such as `0`, `O`, `1` and `l`. It is shown only this once and never written to a log, so copy it now. It works whether the server is running or not. In the container, run `docker exec cs-server cs-server account create ExamplePlayer --config /etc/cs-server/server.toml --generate-password`.
+3. Send the player the realm link, the account name and the password over a private channel. The player logs in with them in the launcher, then creates a character.
+
+To choose the password yourself, write it to a file that only the server user can read, pass it with `--password-file` instead of `--generate-password`, and remove the file:
 
 ```sh
+sudo install -m 0600 -o cs-server -g cs-server /dev/null /var/lib/cs-server/player-password
+sudo -u cs-server sh -c 'cat > /var/lib/cs-server/player-password'   # type or paste the password, then Ctrl-D
 sudo -u cs-server cs-server account create ExamplePlayer --config /etc/cs-server/server.toml \
   --password-file /var/lib/cs-server/player-password
+sudo rm /var/lib/cs-server/player-password
 ```
+
+In the container, pass a chosen password on standard input instead, from a file on the host: `docker exec -i cs-server cs-server account create ExamplePlayer --config /etc/cs-server/server.toml < player-password`.
+
+`cs-server account list` shows every account with its creation and last login time, so you can see whether an invitee has logged in.
+
+### Reset a forgotten password
+
+Players cannot change their own password, so a reset is the operator's job. Make up a new password, write it to a private file as above, and run:
+
+```sh
+sudo -u cs-server cs-server account set-password ExamplePlayer --config /etc/cs-server/server.toml \
+  --password-file /var/lib/cs-server/player-password
+sudo rm /var/lib/cs-server/player-password
+```
+
+The command prints `updated password for account id=<id> name=ExamplePlayer`. From then on the old password is refused and the new one works. A player who was locked out by failed attempts (`login.account_fail_limit`, 5 within 5 minutes by default) can log in at once with the new password; a lockout of their address (`login.ip_fail_*`) still runs its course. A session that is already logged in stays connected. In the container use `docker exec -i cs-server cs-server account set-password ExamplePlayer --config /etc/cs-server/server.toml < player-password`.
 
 GM levels are `0` player, `1` helper, `2` GM and `3` admin. Each in-game GM command has a minimum level. To make an account a GM:
 
@@ -357,7 +461,7 @@ Configuration changes take effect at the next restart. `cs-server reload` re-rea
 
 The realm's state is one SQLite file, `[storage].path`, plus its `-wal` and `-shm` files while the server runs. Don't copy those files while the server runs. Use `cs-server backup`, which takes a consistent snapshot through a separate read-only connection while the server keeps running and writing. The destination must not exist yet; the backup appears there only once it is complete.
 
-Schedule backups at the interval your realm requires. Give each backup a fresh filename in a private directory. Verify the copy before transferring it to separate storage with restricted access.
+Schedule backups at the interval your realm requires. Give each backup a fresh filename in a private directory. Verify the copy before transferring it to separate storage with restricted access. A backup holds everything the server had written when it started: accounts, characters, items and clans. A character who is online is in it as of their last save, which the server makes every `world.save_interval` (60 s by default), at a zone change and at logout.
 
 ```sh
 sudo -u cs-server cs-server backup --config /etc/cs-server/server.toml \
@@ -367,7 +471,14 @@ sudo -u cs-server sqlite3 /var/lib/cs-server/backups/realm-2026-12-03.sqlite 'PR
 
 Expect `ok` from the integrity check. In the container deployment use `docker exec cs-server cs-server backup --config /etc/cs-server/server.toml /var/lib/cs-server/backups/realm-2026-12-03.sqlite` and check the copy from the host.
 
-To restore, stop the server, preserve the existing database and any WAL/SHM files together, then restore the backup into an empty state location with service-user ownership and update `[storage].path`. Start the server and check status and logs.
+To restore:
+
+1. Stop the server and wait until it has exited.
+2. Move the existing database aside together with its `-wal` and `-shm` files, if any; they belong together.
+3. Copy the backup to the database path, or to a new path in an empty state directory that you set as `[storage].path`, owned by the service user and readable only by it (`install -m 0600 -o cs-server -g cs-server <backup> /var/lib/cs-server/realm.sqlite`). Never copy a backup next to another database's `-wal` file.
+4. Start the server, check `status` and the log, and log in with an account to check its characters.
+
+A backup made by an older server version is upgraded by the server's migrations at the start.
 
 ## Quick local realm
 

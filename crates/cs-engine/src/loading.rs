@@ -635,6 +635,112 @@ mod tests {
         Ok(())
     }
 
+    /// T-ENG-07 (ENG-048): a burst of 500 ready textures is applied over several frames, in completion order. In
+    /// each frame the results applied before the last one took less than `engine.apply_ms` (the result that crosses
+    /// it is applied), and F3 and a texture cache together upload no more than the frame's one budget, except a frame
+    /// whose first job alone is larger: that job, larger than the budget, is still applied, whole and alone.
+    #[test]
+    fn t_eng_07_a_burst_of_500_ready_textures_is_applied_over_frames_within_both_budgets()
+    -> Result<(), mpsc::SendError<u64>> {
+        const TEXTURES: u64 = 500;
+        const OVERSIZED: u64 = 250;
+        const KIB: usize = 1024;
+        let budget = ApplyBudget {
+            apply: Duration::from_millis(2),
+            wait: Duration::ZERO,
+        };
+        let frame_budget = 1024 * KIB;
+        // Texture `id` uploads 40 to 280 KiB; one of them is three times the frame's budget.
+        let bytes = |id: &u64| {
+            if *id == OVERSIZED {
+                3 * frame_budget
+            } else {
+                (usize::try_from(*id % 7).unwrap_or_default() + 1) * 40 * KIB
+            }
+        };
+        // Applying a texture spends about 0.5 ms of the frame thread, so the 2 ms budget ends a frame after a few.
+        let work = Duration::from_micros(500);
+
+        let (sender, completions) = mpsc::channel();
+        let mut loading = Loading::with_developer_checks(true);
+        for id in 0..TEXTURES {
+            loading.request(id, LoadClass::Normal, 1);
+            sender.send(id)?;
+        }
+        let mut held = None;
+        let mut applied = Vec::new();
+        let mut frames = 0;
+        let mut oversized_frame = None;
+        while !loading.all_loaded() {
+            assert!(frames < 10 * TEXTURES, "the burst never finished");
+            frames += 1;
+            let mut frame = UploadBudget::new(frame_budget);
+            // What this frame applied: each result's upload and the frame-thread time it took.
+            let mut this_frame: Vec<(u64, usize, Duration)> = Vec::new();
+            let uploads = ResultUploads {
+                frame: &mut frame,
+                held: &mut held,
+                bytes,
+            };
+            loading.apply_completions_within(
+                LoadingContext::Play,
+                budget,
+                &completions,
+                uploads,
+                |load, id| {
+                    let start = Instant::now();
+                    while start.elapsed() < work {
+                        std::hint::spin_loop();
+                    }
+                    assert!(load.set_state(id, LoadState::Ready));
+                    this_frame.push((id, bytes(&id), start.elapsed()));
+                },
+            );
+            // A texture cache's own uploads share the frame's budget with F3: it takes what F3 left.
+            let mut cache = cs_render::resources::UploadQueue::new(frame_budget);
+            assert!(cache.enqueue(64 * KIB, ()).is_ok());
+            let cache_bytes = cache.upload_within(&mut frame, |()| Ok::<_, ()>(()));
+            assert!(cache_bytes.is_ok());
+
+            assert!(!this_frame.is_empty(), "frame {frames} applied nothing");
+            let before_last: Duration = this_frame[..this_frame.len() - 1]
+                .iter()
+                .map(|&(_, _, spent)| spent)
+                .sum();
+            assert!(
+                before_last < budget.apply,
+                "frame {frames} spent {before_last:?} before its last result"
+            );
+            let f3_bytes: usize = this_frame.iter().map(|&(_, upload, _)| upload).sum();
+            if this_frame[0].1 > frame_budget {
+                assert_eq!(
+                    this_frame.len(),
+                    1,
+                    "frame {frames}: an oversized first job goes alone"
+                );
+                assert_eq!(
+                    frame.spent(),
+                    this_frame[0].1,
+                    "frame {frames}: and the cache waits"
+                );
+                oversized_frame = Some(frames);
+            } else {
+                assert!(
+                    frame.spent() <= frame_budget,
+                    "frame {frames} uploaded {} of {frame_budget}",
+                    frame.spent()
+                );
+                assert!(f3_bytes <= frame_budget);
+            }
+            applied.extend(this_frame.iter().map(|&(id, _, _)| id));
+        }
+        assert_eq!(applied, (0..TEXTURES).collect::<Vec<_>>(), "completion order");
+        assert!(oversized_frame.is_some(), "the oversized texture was applied");
+        // 70 MiB of uploads at 1 MiB a frame, and 50 ms of applying at 2 ms a frame: several frames, not one.
+        assert!(frames >= 25, "{frames} frames");
+        Ok(())
+    }
+
     #[test]
     fn eng_072_progress_weights_finished_bytes_and_never_recedes() {
         let phase = LoadingPhase::Zone;

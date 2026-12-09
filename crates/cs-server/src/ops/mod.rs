@@ -48,7 +48,7 @@ use tracing::instrument::WithSubscriber as _;
 use tracing::{info, warn};
 
 use crate::config::ServerConfig;
-use crate::login::{BanEvent, SessionRegistry};
+use crate::login::{AccountLockouts, BanEvent, SessionRegistry};
 use crate::net::HostedWorld;
 
 #[cfg(windows)]
@@ -100,6 +100,9 @@ pub(crate) struct Ops {
     status_line: Option<JoinHandle<()>>,
     #[cfg(any(unix, windows))]
     socket: Option<StatusServer>,
+    /// The live admin commands, for [`Self::admin_lines`].
+    #[cfg(feature = "test-hooks")]
+    live: Arc<live::LiveAdmin>,
 }
 
 impl std::fmt::Debug for Ops {
@@ -154,9 +157,53 @@ pub(crate) fn bind(config: &ServerConfig) -> Result<BoundOps, OpsError> {
 pub(crate) struct LoginHooks {
     pub(crate) sessions: Arc<SessionRegistry>,
     pub(crate) bans: broadcast::Sender<BanEvent>,
+    pub(crate) lockouts: AccountLockouts,
     pub(crate) simulation: Arc<crate::zone::Simulation>,
     pub(crate) maps: Arc<crate::zone::ZoneMaps>,
     pub(crate) reload: Arc<crate::server::ProfileReload>,
+    /// `cs-server shutdown` (SRV-002, SRV-003).
+    pub(crate) shutdown: crate::net::ShutdownControl,
+}
+
+/// A running server's status socket request lines, run without the socket (test hooks). It
+/// shares the server's storage queue: drop it before a shutdown drains storage to its end.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct AdminLines {
+    status: Arc<status::StatusSource>,
+    live: Arc<live::LiveAdmin>,
+}
+
+#[cfg(feature = "test-hooks")]
+impl std::fmt::Debug for AdminLines {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminLines").finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+impl AdminLines {
+    /// Runs one status socket request line as the socket's handler does once it has read the
+    /// line from an admitted caller (SRV-002, SRV-031): the same parser and the same live admin
+    /// commands, without the socket, the caller check or the time-out. The command's output,
+    /// or its error.
+    pub async fn run(&self, line: &str) -> Result<String, String> {
+        let request = protocol::Request::parse(line.as_bytes()).map_err(|error| error.to_string())?;
+        if matches!(request, protocol::Request::Status {}) {
+            return Ok(self.status.report().to_string());
+        }
+        let permit = Arc::new(tokio::sync::Semaphore::new(1))
+            .acquire_owned()
+            .await
+            .map_err(|error| error.to_string())?;
+        let response = self.live.run(request, permit).await;
+        if response.ok {
+            Ok(response.output)
+        } else {
+            Err(response.error.unwrap_or_default())
+        }
+    }
 }
 
 impl Ops {
@@ -182,18 +229,21 @@ impl Ops {
             status::log_every(status.clone(), config.server.status_interval, stopped.clone())
                 .with_current_subscriber(),
         );
+        let live = Arc::new(live::LiveAdmin::new(Arc::new(config.clone()), storage, login));
+        #[cfg(feature = "test-hooks")]
+        let kept = live.clone();
         #[cfg(any(unix, windows))]
         let socket = bound.socket.map(|bound| {
             let handler = Arc::new(serve::Handler {
                 status: status.clone(),
-                live: Arc::new(live::LiveAdmin::new(Arc::new(config.clone()), storage, login)),
+                live,
                 command_timeout: config.server.status_command_timeout,
                 io_timeout: config.server.status_socket_timeout,
             });
             StatusServer::spawn(bound, handler, stopped)
         });
         #[cfg(not(any(unix, windows)))]
-        let _ = (bound, storage, login, stopped);
+        let _ = (bound, live, stopped);
         Self {
             connections,
             status,
@@ -202,6 +252,17 @@ impl Ops {
             status_line: Some(status_line),
             #[cfg(any(unix, windows))]
             socket,
+            #[cfg(feature = "test-hooks")]
+            live: kept,
+        }
+    }
+
+    /// The status socket's request lines without the socket ([`AdminLines`]).
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn admin_lines(&self) -> AdminLines {
+        AdminLines {
+            status: self.status.clone(),
+            live: self.live.clone(),
         }
     }
 

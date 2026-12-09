@@ -41,6 +41,8 @@ mod gm_commands;
 mod ground;
 #[path = "unit_items/inventory.rs"]
 mod inventory;
+#[path = "unit_items/messages.rs"]
+mod messages;
 #[path = "unit_items/services.rs"]
 mod services;
 #[path = "unit_items/shops.rs"]

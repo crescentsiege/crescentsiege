@@ -290,7 +290,7 @@ columns=[{content='number',first=0},{content='kind',first=2},{content='name',fir
 zones=[{zone=14,text='party.fixture.field'}]
 zone_names=[{zone=14,text='party.fixture.field'}]
 level_texts=['party.board.all','party.fixture.low']
-class_icons=[{group=0,nations=[1],image='tex/fixture-board-class.ktx2'}]
+class_icons=[{group=0,nations=[1],image='tex/fixture-board-class.ktx2'},{group=1,nations=[1],image='tex/fixture-board-class-b.ktx2'}]
 off_zones=[16]
 "#)
 }
@@ -805,9 +805,13 @@ seek_message='party.fixture.open_board'",
 }
 
 #[test]
-fn t_nqp_party_08_board_pages_filters_named_invite_and_auto() {
+fn t_nqp_08_board_pages_filters_named_invite_and_auto() {
     let seeker = entry(SCOUT, "Outside View", BoardKind::Seeker);
-    let party = entry(72, "Ready Party", BoardKind::Party);
+    // The party wants both class groups; the seeker (class 9) fits group 0 only.
+    let party = BoardEntry {
+        wanted: 0b11,
+        ..entry(72, "Ready Party", BoardKind::Party)
+    };
     let any = list_query(0, BoardQueryKind::All, None, 0);
     let filtered = list_query(0, BoardQueryKind::All, None, 1);
     let next = list_query(1, BoardQueryKind::All, None, 1);
@@ -838,6 +842,31 @@ fn t_nqp_party_08_board_pages_filters_named_invite_and_auto() {
             .filter(|quad| quad.texture.asset_id() == Some("tex/fixture-board-class.ktx2"))
             .count(),
         2
+    );
+    // NQP-071 icon geometry: squares of the cell text's height - 6 px, the first 2 px right and 1 px down from
+    // the cell's corner, group i at i icon widths. Row 0 is the seeker (cell text_08), row 1 the party (text_09).
+    let icons: Vec<_> = draw
+        .quads
+        .iter()
+        .filter_map(|quad| match quad.texture.asset_id() {
+            Some("tex/fixture-board-class.ktx2") => Some((0, quad.rect)),
+            Some("tex/fixture-board-class-b.ktx2") => Some((1, quad.rect)),
+            _ => None,
+        })
+        .collect();
+    let expected = |cell: &str, group: u8| {
+        let [left, top, _, bottom] = node(&front, BOARD, cell).rect.map(|edge| edge as f32);
+        let size = bottom - top - 6.0;
+        let x = left + 2.0 + f32::from(group) * size;
+        (group, [x, top + 1.0, x + size, top + 1.0 + size])
+    };
+    assert_eq!(
+        icons,
+        [
+            expected("text_08", 0),
+            expected("text_09", 0),
+            expected("text_09", 1)
+        ]
     );
     ui_click(&mut front, &mut clock, BOARD, "btn_invite");
     assert!(m10_requests(&recording).contains(&M10::PartyInvite {
@@ -883,6 +912,123 @@ fn t_nqp_party_08_board_pages_filters_named_invite_and_auto() {
     assert!(requests.contains(&any) && requests.contains(&next));
 }
 
+// T-NQP-08 (NQP-070 to NQP-075): each filter button opens its own list; the kind and zone filters are sent by
+// Search; the kind, message and levels columns; Auto Entry asks again only once 5 s have passed and stops on a
+// second press and when the board closes.
+#[test]
+fn t_nqp_08_kind_and_zone_filters_columns_and_auto_entry_interval_and_stops() {
+    let mut seeker = entry(SCOUT, "Outside View", BoardKind::Seeker);
+    seeker.message = "Seeking work".into();
+    let party = entry(72, "Ready Party", BoardKind::Party);
+    let rows = listing(0, 1, vec![seeker, party]);
+    let any = list_query(0, BoardQueryKind::All, None, 0);
+    let parties_here = list_query(0, BoardQueryKind::Parties, Some(FIELD), 0);
+    let script = WorldScript::new(OWN)
+        .on_send(any.clone(), [(0, rows.clone())])
+        .on_send(parties_here.clone(), [(0, rows.clone())])
+        .on_send(any.clone(), [(0, rows)]);
+    // Joining a party (as a member of the asked party's leader) stops Auto Entry.
+    let script = push(
+        script,
+        90,
+        vec![
+            party_info(72, 3),
+            member(72, Some(12), "Ready Party", true),
+            member(OWN_ID, Some(OWN), "Local", false),
+        ],
+    );
+    let (mut front, mut clock, recording) = launch(script);
+    chat(&mut front, &mut clock, "/recruit");
+    crate::run_until(&mut front, &mut clock, |front| visible(front, BOARD));
+    assert_eq!(m10_requests(&recording), [any]);
+
+    // Columns: kind (2, 3), message (6, 7) and levels (12, 13) of the seeker and the party row.
+    for (control, expected) in [
+        ("text_02", "Seekers"),
+        ("text_03", "Parties"),
+        ("text_06", "Seeking work"),
+        ("text_07", "Field work"),
+        // Without a level-band rule a row's band runs from 1 to the level maximum.
+        ("text_12", "1–65535"),
+        ("text_13", "1–65535"),
+    ] {
+        assert_eq!(text_control(&front, BOARD, control), expected, "{control}");
+    }
+
+    // Each filter button shows its own list and hides the others.
+    let lists = |front: &FrontRuntime| {
+        ["list_kind", "list_zone", "list_level"].map(|role| !node(front, BOARD, role).hidden)
+    };
+    assert_eq!(lists(&front), [false; 3]);
+    ui_click(&mut front, &mut clock, BOARD, "btn_kind");
+    assert_eq!(lists(&front), [true, false, false]);
+    ui_click(&mut front, &mut clock, BOARD, "btn_zone");
+    assert_eq!(lists(&front), [false, true, false]);
+    ui_click(&mut front, &mut clock, BOARD, "btn_kind");
+    assert_eq!(lists(&front), [true, false, false]);
+    pick_list(&mut front, &mut clock, "list_kind", 2);
+    assert_eq!(lists(&front), [false; 3]);
+    assert_eq!(text_control(&front, BOARD, "text_kind"), "Parties");
+    ui_click(&mut front, &mut clock, BOARD, "btn_zone");
+    pick_list(&mut front, &mut clock, "list_zone", 1);
+    assert_eq!(text_control(&front, BOARD, "text_zone"), "Field");
+    assert_eq!(
+        m10_requests(&recording).len(),
+        1,
+        "choosing a filter sends nothing"
+    );
+    ui_click(&mut front, &mut clock, BOARD, "btn_search");
+    advance(&mut front, &mut clock, 2);
+    assert_eq!(m10_requests(&recording).last(), Some(&parties_here));
+
+    let ask = M10::BoardJoinAsk {
+        leader: "Ready Party".into(),
+    };
+    let asks = |recording: &crate::Recording| {
+        m10_requests(recording)
+            .iter()
+            .filter(|request| **request == ask)
+            .count()
+    };
+    // Every 5 s: not before (4.85 s after the press), then once after.
+    ui_click(&mut front, &mut clock, BOARD, "btn_auto");
+    assert_eq!(asks(&recording), 1);
+    advance(&mut front, &mut clock, 97);
+    assert_eq!(asks(&recording), 1, "Auto Entry asked again before 5 s");
+    advance(&mut front, &mut clock, 6);
+    assert_eq!(asks(&recording), 2);
+    // A second press stops it.
+    ui_click(&mut front, &mut clock, BOARD, "btn_auto");
+    advance(&mut front, &mut clock, 110);
+    assert_eq!(asks(&recording), 2, "a second press did not stop Auto Entry");
+    // Closing the board stops it.
+    ui_click(&mut front, &mut clock, BOARD, "btn_auto");
+    assert_eq!(asks(&recording), 3);
+    ui_click(&mut front, &mut clock, BOARD, "btn_close");
+    assert!(!visible(&front, BOARD));
+    advance(&mut front, &mut clock, 110);
+    assert_eq!(asks(&recording), 3, "closing the board did not stop Auto Entry");
+    // Joining a party stops it while the board stays shown.
+    chat(&mut front, &mut clock, "/recruit");
+    crate::run_until(&mut front, &mut clock, |front| visible(front, BOARD));
+    ui_click(&mut front, &mut clock, BOARD, "btn_auto");
+    assert_eq!(asks(&recording), 4);
+    trigger(&mut front, &mut clock, 90);
+    assert!(visible(&front, BOARD));
+    advance(&mut front, &mut clock, 110);
+    assert_eq!(asks(&recording), 4, "joining a party did not stop Auto Entry");
+    // Stopped, not merely refused: no further asks are attempted.
+    assert!(
+        !front
+            .hud()
+            .unwrap()
+            .lines()
+            .iter()
+            .any(|line| line.text == "You already belong to a party."),
+        "Auto Entry kept asking after the player joined a party"
+    );
+}
+
 fn set_entry(front: &mut FrontRuntime, window: &str, value: &str) {
     let id = front.ui.windows.named_window(window).unwrap();
     let edit = front.hud().unwrap().m10_control(window, "edit_message").unwrap();
@@ -898,7 +1044,7 @@ fn set_entry(front: &mut FrontRuntime, window: &str, value: &str) {
 }
 
 #[test]
-fn t_nqp_party_08_registration_withdrawal_and_join_request_identity() {
+fn t_nqp_08_registration_withdrawal_and_join_request_identity() {
     let seeker = entry(OWN_ID, "Local", BoardKind::Seeker);
     let decision = |action| ServerMessage::BoardResult {
         action,
@@ -1002,7 +1148,7 @@ fn t_nqp_party_08_registration_withdrawal_and_join_request_identity() {
 }
 
 #[test]
-fn t_nqp_party_10_both_party_clients_show_shared_credit_and_experience() {
+fn t_nqp_10_both_party_clients_show_shared_credit_and_experience() {
     let record = QuestRecord {
         quest: 1,
         status: QuestStatus::Active,
@@ -1210,7 +1356,7 @@ fn t_nqp_party_07_leader_kick_disband_and_refusal_messages() {
 }
 
 #[test]
-fn t_nqp_party_01_08_zone_handover_keeps_roster_and_closes_board_without_a_request() {
+fn t_nqp_01_08_zone_handover_keeps_roster_and_closes_board_without_a_request() {
     let script = push(
         WorldScript::new(OWN),
         90,

@@ -8,6 +8,8 @@
 //! - [`memory_pair`] makes one connected client and server end.
 //! - [`Listener::in_memory`] makes a [`Listener`] with no socket and the [`MemoryConnector`] that
 //!   dials it, admission check included. A server that serves a [`Listener`] runs unchanged.
+//!   [`MemoryConnector::connect_through_proxy`] dials it as a listed proxy (NET-005): the bound
+//!   listener's own PROXY v2 reader and admission stages run on the pipe before the connection.
 //! - [`client_over`] and [`incoming_over`] start an end on any byte stream.
 //!
 //! Every function here spawns the connection's tasks, so call them inside a Tokio runtime.
@@ -17,18 +19,18 @@
 //! Compiled with the `testing` feature, and in this crate's own tests.
 
 use std::io;
-use std::net::SocketAddr;
-use std::panic::AssertUnwindSafe;
+use std::net::{IpAddr, SocketAddr};
 
-use cs_platform::crash::catch_panic;
 use cs_proto::{ClientMessage, ServerMessage};
-use tokio::io::{AsyncRead, AsyncWrite, duplex};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, duplex};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
+use crate::listener::{is_listed, read_forwarded, run_check};
+use crate::proxy::ProxyError;
 use crate::{
-    AdmissionCheck, AdmissionPermit, AdmissionRejected, AdmissionStage, ClientConnection, ConnectError,
-    ConnectionConfig, Incoming, Listener, PeerAddresses, canonical_addr, connection, validate_capacity,
+    AdmissionCheck, AdmissionPermit, AdmissionStage, ClientConnection, ConnectError, ConnectionConfig,
+    Incoming, Listener, PeerAddresses, canonical_addr, connection, validate_capacity,
 };
 
 /// Bytes each direction of an in-memory pipe holds before the writer waits, as a socket buffer does.
@@ -102,14 +104,14 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     config.validate()?;
-    Ok(start_incoming(stream, config, peer, None))
+    Ok(start_incoming(stream, config, peer, [None, None]))
 }
 
 fn start_incoming<S>(
     stream: S,
     config: ConnectionConfig,
     peer: PeerAddresses,
-    admission: Option<AdmissionPermit>,
+    admission: [Option<AdmissionPermit>; 2],
 ) -> Incoming
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -122,7 +124,7 @@ where
             config,
             peer,
             login_deadline,
-            [admission, None],
+            admission,
             false,
         ),
         #[cfg(test)]
@@ -148,8 +150,13 @@ pub struct MemoryListenerConfig {
     /// Capacity of the accept queue. A connection that arrives while it is full is told
     /// `Disconnect` and closed, as a bound listener does under overload.
     pub accept_capacity: usize,
-    /// Checked for every connection at [`AdmissionStage::TcpPeer`], as a bound listener does.
+    /// Checked for every connection at [`AdmissionStage::TcpPeer`], and for the client a listed
+    /// proxy names at [`AdmissionStage::ForwardedClient`], as a bound listener does.
     pub admission: Option<AdmissionCheck>,
+    /// The addresses whose connections must start with a PROXY v2 header (NET-005), as
+    /// [`crate::ListenerConfig::trusted_proxies`]. Dial as one with
+    /// [`MemoryConnector::connect_through_proxy`].
+    pub trusted_proxies: Vec<IpAddr>,
     /// Capacity of each direction of each connection's pipe, in bytes.
     pub pipe_bytes: usize,
 }
@@ -161,6 +168,7 @@ impl MemoryListenerConfig {
             connection: ConnectionConfig::default(),
             accept_capacity: 200,
             admission: None,
+            trusted_proxies: Vec::new(),
             pipe_bytes: DEFAULT_PIPE_BYTES,
         }
     }
@@ -173,6 +181,7 @@ impl std::fmt::Debug for MemoryListenerConfig {
             .field("connection", &self.connection)
             .field("accept_capacity", &self.accept_capacity)
             .field("admission", &self.admission.is_some())
+            .field("trusted_proxies", &self.trusted_proxies)
             .field("pipe_bytes", &self.pipe_bytes)
             .finish()
     }
@@ -229,7 +238,9 @@ impl MemoryConnector {
 
     /// Connect as the peer `from`. The listener's admission check sees `from` first; a refusal
     /// returns [`ConnectError::Admission`] here and reaches the listener's `accept` as well.
-    /// If the listener is gone the result is a broken pipe.
+    /// If the listener is gone the result is a broken pipe. A listed proxy must send a PROXY
+    /// header ([`Self::connect_through_proxy`]): without one it is refused as a bound listener
+    /// refuses it, with [`ProxyError::Signature`].
     pub fn connect_with_config(
         &self,
         from: SocketAddr,
@@ -237,17 +248,102 @@ impl MemoryConnector {
     ) -> Result<ClientConnection, ConnectError> {
         client.validate()?;
         let peer = peer_of(from);
+        let trusted_proxy = self.open(peer)?;
+        let admission = self.admit(AdmissionStage::TcpPeer { trusted_proxy }, peer)?;
+        if trusted_proxy {
+            return Err(self.refuse(ProxyError::Signature.into()));
+        }
+        let (client_stream, server_stream) = duplex(self.config.pipe_bytes.max(1));
+        self.deliver_pair(client_stream, server_stream, client, peer, [admission, None])
+    }
+
+    /// Connect as the listed proxy `proxy`, which writes `preface` (a PROXY v2 header) before
+    /// anything else, as a forwarder with `send-proxy-v2` does (NET-005). The listener reads it
+    /// with the bound listener's own reader, within the handshake timeout (NET-031), then admits
+    /// the client it names; the connection's peer is that client, its transport the proxy.
+    /// `Ok(None)` is a LOCAL command, which a bound listener closes without a connection (a
+    /// health check). A refusal is returned here and reaches the listener's `accept`, as from
+    /// [`Self::connect_with_config`]. An address that is not listed gets its header read as the
+    /// start of a TLS hello by a bound listener, so it is refused with [`ConnectError::Tls`].
+    pub async fn connect_through_proxy(
+        &self,
+        proxy: SocketAddr,
+        preface: &[u8],
+        client: ConnectionConfig,
+    ) -> Result<Option<ClientConnection>, ConnectError> {
+        client.validate()?;
+        let peer = peer_of(proxy);
+        let trusted_proxy = self.open(peer)?;
+        let proxy_admission = self.admit(AdmissionStage::TcpPeer { trusted_proxy }, peer)?;
+        if !trusted_proxy {
+            let error = io::Error::new(
+                io::ErrorKind::InvalidData,
+                "PROXY header from an unlisted address",
+            );
+            return Err(self.refuse(ConnectError::Tls(error)));
+        }
+        // The pipe holds the whole preface, so the proxy's write never waits for the reader.
+        let (mut client_stream, mut server_stream) = duplex(self.config.pipe_bytes.max(preface.len()).max(1));
+        client_stream.write_all(preface).await?;
+        // A preface that stops short waits for the rest until the handshake timeout (NET-031).
+        let forwarded = tokio::time::timeout(
+            self.config.connection.handshake_timeout,
+            read_forwarded(&mut server_stream, peer, |peer| {
+                Ok(run_check(
+                    self.config.admission.as_ref(),
+                    AdmissionStage::ForwardedClient,
+                    peer,
+                )?)
+            }),
+        )
+        .await
+        .unwrap_or(Err(ConnectError::HandshakeTimeout));
+        let (peer, forwarded_admission) = match forwarded {
+            Ok(Some(forwarded)) => forwarded,
+            Ok(None) => return Ok(None),
+            Err(error) => return Err(self.refuse(error)),
+        };
+        self.deliver_pair(
+            client_stream,
+            server_stream,
+            client,
+            peer,
+            [proxy_admission, forwarded_admission],
+        )
+        .map(Some)
+    }
+
+    /// Whether the listener still accepts, and whether `peer` is a listed proxy.
+    fn open(&self, peer: PeerAddresses) -> Result<bool, ConnectError> {
         if self.deliver.is_closed() {
             return Err(io::Error::from(io::ErrorKind::BrokenPipe).into());
         }
-        let admission = match self.admit(peer) {
-            Ok(admission) => admission,
-            Err(rejected) => {
-                let _ = self.report.try_send(rejected.into());
-                return Err(rejected.into());
-            }
+        Ok(is_listed(&self.config.trusted_proxies, peer.transport))
+    }
+
+    /// Report a refusal to the listener's `accept`, as a bound listener reports it, and return it.
+    /// I/O errors are not reported: a broken pipe there means a closed listener.
+    fn refuse(&self, error: ConnectError) -> ConnectError {
+        let reported = match &error {
+            ConnectError::Admission(rejected) => ConnectError::Admission(*rejected),
+            ConnectError::Proxy(proxy) => ConnectError::Proxy(*proxy),
+            ConnectError::Tls(tls) => ConnectError::Tls(io::Error::new(tls.kind(), tls.to_string())),
+            _ => return error,
         };
-        let (client_stream, server_stream) = duplex(self.config.pipe_bytes.max(1));
+        let _ = self.report.try_send(reported);
+        error
+    }
+
+    /// Start both ends and hand the server end to the listener, or tell the client to go away
+    /// when the accept queue is full.
+    fn deliver_pair(
+        &self,
+        client_stream: tokio::io::DuplexStream,
+        server_stream: tokio::io::DuplexStream,
+        client: ConnectionConfig,
+        peer: PeerAddresses,
+        admission: [Option<AdmissionPermit>; 2],
+    ) -> Result<ClientConnection, ConnectError> {
         let connection = client_over(client_stream, client, self.config.addr)?;
         let server = self.config.connection.clone();
         match self.deliver.try_reserve() {
@@ -265,18 +361,13 @@ impl MemoryConnector {
         Ok(connection)
     }
 
-    fn admit(&self, peer: PeerAddresses) -> Result<Option<AdmissionPermit>, AdmissionRejected> {
-        let Some(check) = &self.config.admission else {
-            return Ok(None);
-        };
-        let stage = AdmissionStage::TcpPeer { trusted_proxy: false };
-        match catch_panic(AssertUnwindSafe(|| check(stage, peer))) {
-            Ok(result) => result,
-            Err(_) => {
-                tracing::error!(peer = %peer.client, "transport admission check panicked");
-                Err(AdmissionRejected)
-            }
-        }
+    fn admit(
+        &self,
+        stage: AdmissionStage,
+        peer: PeerAddresses,
+    ) -> Result<Option<AdmissionPermit>, ConnectError> {
+        run_check(self.config.admission.as_ref(), stage, peer)
+            .map_err(|rejected| self.refuse(rejected.into()))
     }
 }
 
@@ -294,7 +385,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::{Event, Inbound, PreDecodeDecision};
+    use crate::{AdmissionRejected, Event, Inbound, PreDecodeDecision};
 
     async fn message<M: std::fmt::Debug>(inbound: &mut Inbound<M>) -> M {
         match inbound.recv().await {
@@ -336,6 +427,7 @@ mod tests {
             release_hash: vec![7; 32],
             motd: None,
             extensions: Vec::new(),
+            registration: false,
         })
     }
 
@@ -536,6 +628,120 @@ mod tests {
             listener.accept().await,
             Err(ConnectError::Io(error)) if error.kind() == io::ErrorKind::BrokenPipe
         ));
+    }
+
+    /// A PROXY v2 PROXY command for the IPv4 TCP client `source`:`port`.
+    fn proxy_header(source: [u8; 4], port: u16) -> Vec<u8> {
+        let mut bytes = crate::proxy::SIGNATURE.to_vec();
+        bytes.extend_from_slice(&[0x21, 0x11, 0, 12]);
+        bytes.extend_from_slice(&source);
+        bytes.extend_from_slice(&[10, 77, 0, 2]);
+        bytes.extend_from_slice(&port.to_be_bytes());
+        bytes.extend_from_slice(&15100u16.to_be_bytes());
+        bytes
+    }
+
+    /// NET-005 on the in-memory listener: a listed proxy's header is read by the bound
+    /// listener's reader, and the connection's client is the address it names; a LOCAL command
+    /// makes no connection; a listed proxy without a header and an unlisted one with a header
+    /// are refused as a bound listener refuses them.
+    #[tokio::test(start_paused = true)]
+    async fn net_005_in_memory_listener_reads_a_listed_proxys_header() {
+        let proxy = SocketAddr::from(([10, 77, 0, 1], 41000));
+        let refused = SocketAddr::from(([203, 0, 113, 66], 1));
+        let stages = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = stages.clone();
+        let mut config = MemoryListenerConfig::new(SocketAddr::from(([10, 77, 0, 2], 15100)));
+        config.trusted_proxies = vec!["::ffff:10.77.0.1".parse().unwrap()];
+        config.admission = Some(Arc::new(move |stage, peer: PeerAddresses| {
+            seen.lock().unwrap().push((stage, peer.client));
+            if peer.client.ip() == refused.ip() {
+                Err(AdmissionRejected)
+            } else {
+                Ok(None)
+            }
+        }));
+        let (listener, connector) = Listener::in_memory(config).unwrap();
+        let take = || std::mem::take(&mut *stages.lock().unwrap());
+
+        let client = SocketAddr::from(([192, 0, 2, 1], 4660));
+        let connection = connector
+            .connect_through_proxy(
+                proxy,
+                &proxy_header([192, 0, 2, 1], 4660),
+                ConnectionConfig::default(),
+            )
+            .await
+            .unwrap()
+            .expect("a PROXY command makes a connection");
+        let incoming = listener.accept().await.unwrap();
+        assert_eq!(
+            incoming.peer,
+            PeerAddresses {
+                client,
+                transport: proxy
+            }
+        );
+        assert_eq!(
+            take(),
+            [
+                (AdmissionStage::TcpPeer { trusted_proxy: true }, proxy),
+                (AdmissionStage::ForwardedClient, client)
+            ]
+        );
+        let (to_server, _from_server) = connection.split();
+        let (_to_client, mut from_client) = incoming.split();
+        to_server.try_send(hello()).unwrap();
+        assert_eq!(message(&mut from_client).await, hello());
+
+        // LOCAL: the proxy's own connection, with no client and no connection.
+        let mut local = crate::proxy::SIGNATURE.to_vec();
+        local.extend_from_slice(&[0x20, 0x00, 0, 0]);
+        let health_check = connector
+            .connect_through_proxy(proxy, &local, ConnectionConfig::default())
+            .await;
+        assert!(matches!(health_check, Ok(None)));
+        assert_eq!(take(), [(AdmissionStage::TcpPeer { trusted_proxy: true }, proxy)]);
+
+        // A client the admission check refuses.
+        assert!(matches!(
+            connector
+                .connect_through_proxy(
+                    proxy,
+                    &proxy_header([203, 0, 113, 66], 1),
+                    ConnectionConfig::default()
+                )
+                .await,
+            Err(ConnectError::Admission(_))
+        ));
+        assert!(matches!(listener.accept().await, Err(ConnectError::Admission(_))));
+        // A listed proxy must send the header.
+        assert!(matches!(
+            connector.connect(proxy),
+            Err(ConnectError::Proxy(ProxyError::Signature))
+        ));
+        assert!(matches!(
+            listener.accept().await,
+            Err(ConnectError::Proxy(ProxyError::Signature))
+        ));
+        // Anyone else's header is never read as an address.
+        take();
+        let stranger = SocketAddr::from(([198, 51, 100, 9], 2));
+        assert!(matches!(
+            connector
+                .connect_through_proxy(
+                    stranger,
+                    &proxy_header([192, 0, 2, 1], 1),
+                    ConnectionConfig::default()
+                )
+                .await,
+            Err(ConnectError::Tls(_))
+        ));
+        assert!(matches!(listener.accept().await, Err(ConnectError::Tls(_))));
+        assert_eq!(
+            take(),
+            [(AdmissionStage::TcpPeer { trusted_proxy: false }, stranger)]
+        );
     }
 
     /// ENG-049, ARCH-121: a panicking pre-decode hook, extension hook or admission check is

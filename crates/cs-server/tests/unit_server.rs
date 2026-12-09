@@ -65,6 +65,8 @@ mod messages;
 mod notice_delivery;
 #[path = "unit_server/npc_events.rs"]
 mod npc_events;
+#[path = "unit_server/ops_realm.rs"]
+mod ops_realm;
 #[path = "unit_server/ops_stop.rs"]
 mod ops_stop;
 #[path = "unit_server/parties.rs"]
@@ -105,6 +107,8 @@ mod war_rulers;
 mod war_siege;
 #[path = "unit_server/war_waves.rs"]
 mod war_waves;
+#[path = "unit_server/wire.rs"]
+mod wire;
 #[path = "unit_server/zones.rs"]
 mod zones;
 
@@ -311,6 +315,54 @@ impl World {
         let entered = bot.select_character(character.0).await.unwrap();
         let entry = bot.zone_ready(entered.zone).await.unwrap();
         (bot, entered.entity, entry)
+    }
+
+    /// [`Self::join`] once the server has released the account. A test hears that a character
+    /// went offline (its party, or its stored state) before the departure has finished, so a
+    /// login straight after can still be refused as already online; it is retried until the
+    /// watchdog runs out.
+    async fn rejoin(&self, account: &str, character: CharId) -> (Bot, EntityId, ZoneEntry) {
+        let mut bot = self.relogged(account).await;
+        let entered = bot.select_character(character.0).await.unwrap();
+        let entry = bot.zone_ready(entered.zone).await.unwrap();
+        (bot, entered.entity, entry)
+    }
+
+    /// A world session of `account`, once the server has released the account (as
+    /// [`Self::rejoin`]), that has sent `SelectCharacter` for `character` and not yet read the
+    /// answer.
+    async fn selecting(&self, account: &str, character: CharId) -> Bot {
+        let bot = self.relogged(account).await;
+        bot.send(cs_bot::proto::ClientMessage::SelectCharacter(
+            cs_bot::proto::SelectCharacter { id: character.0 },
+        ))
+        .unwrap();
+        bot
+    }
+
+    /// The world connection of `account` after its `CharacterList`, the login retried while
+    /// the account is still refused as already online, until the watchdog runs out.
+    async fn relogged(&self, account: &str) -> Bot {
+        let deadline = Instant::now() + WATCHDOG;
+        let ticket = loop {
+            let mut login = self.connect().unwrap();
+            login.hello(hello(Role::Login)).await.unwrap().unwrap();
+            match login.login(account, PASSWORD).await.unwrap() {
+                Ok(_) => break login.select_server(WORLD).await.unwrap(),
+                Err(failure) if failure.reason == cs_bot::proto::LoginFailReason::AlreadyOnline => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "{account} stayed online after disconnecting"
+                    );
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(failure) => panic!("{account} could not log back in: {failure:?}"),
+            }
+        };
+        let mut bot = self.connect_world(WORLD).unwrap();
+        bot.hello(hello(Role::World)).await.unwrap().unwrap();
+        bot.ticket(&ticket.ticket).await.unwrap();
+        bot
     }
 
     /// A zone test command of world 1, zone 1.

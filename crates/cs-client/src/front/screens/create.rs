@@ -383,7 +383,7 @@ impl FrontRuntime {
         }
         self.create_pending = Some(draft.slot);
         self.ui_enabled = false;
-        self.outbox.push((
+        let _ = self.queue_front(
             SessionRole::World,
             ClientMessage::CreateCharacter {
                 slot: draft.slot,
@@ -402,7 +402,7 @@ impl FrontRuntime {
                     })
                     .collect(),
             },
-        ));
+        );
         true
     }
 

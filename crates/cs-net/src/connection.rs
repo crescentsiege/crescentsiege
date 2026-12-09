@@ -125,6 +125,63 @@ impl<M> fmt::Display for TrySendError<M> {
 
 impl<M> std::error::Error for TrySendError<M> {}
 
+/// A batch every message of which was taken (ENG-094): `queued` were queued and `dropped`
+/// unreliable ones were dropped above half the queue's capacity (NET-032).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchSent {
+    pub queued: usize,
+    pub dropped: usize,
+}
+
+/// The queue filled part-way through a batch (ENG-094). The `queued` and `dropped` messages came
+/// before the one that did not fit; `rest` holds that message and every later one, in order, none
+/// of them queued or dropped.
+pub struct BatchFull<M> {
+    pub rest: Vec<M>,
+    pub queued: usize,
+    pub dropped: usize,
+}
+
+impl<M> fmt::Debug for BatchFull<M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "BatchFull {{ rest: {} message(s), queued: {}, dropped: {} }}",
+            self.rest.len(),
+            self.queued,
+            self.dropped
+        )
+    }
+}
+
+/// A batch that could not be taken whole.
+pub enum BatchError<M> {
+    /// See [`BatchFull`].
+    Full(BatchFull<M>),
+    /// The connection is closing: nothing was queued, and this is the whole batch in order.
+    Closed(Vec<M>),
+}
+
+impl<M> fmt::Debug for BatchError<M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Full(full) => write!(f, "Full({full:?})"),
+            Self::Closed(all) => write!(f, "Closed({} message(s))", all.len()),
+        }
+    }
+}
+
+impl<M> fmt::Display for BatchError<M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Full(_) => "outbound queue is full",
+            Self::Closed(_) => "connection is closed",
+        })
+    }
+}
+
+impl<M> std::error::Error for BatchError<M> {}
+
 /// Point-in-time transport counters. Frame counts include internal control messages.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ConnectionStats {
@@ -273,20 +330,20 @@ macro_rules! typed_send {
             /// with as few socket writes as it can (normally one).
             ///
             /// - Each message keeps its own reliability (NET-032): above half the queue's capacity
-            ///   an unreliable message is dropped and counted in [`ConnectionStats::outbound_dropped`];
-            ///   a reliable one never is.
-            /// - `Ok(n)`: every message was taken; `n` were queued and the rest were dropped.
-            /// - `Err(TrySendError::Full(rest))`: the queue filled. The messages before the one
-            ///   that did not fit are queued (or dropped, as above); `rest` holds that message and
-            ///   every later one, in order, none of them queued or dropped.
-            /// - `Err(TrySendError::Closed(all))`: the connection is closing; nothing was queued
-            ///   and `all` holds the whole batch in order.
+            ///   an unreliable message is dropped and counted, here and in
+            ///   [`ConnectionStats::outbound_dropped`]; a reliable one never is.
+            /// - `Ok(BatchSent { queued, dropped })`: every message was taken.
+            /// - `Err(BatchError::Full(BatchFull { rest, queued, dropped }))`: the queue filled. The
+            ///   `queued` and `dropped` messages came before the one that did not fit; `rest` holds
+            ///   that message and every later one, in order, none of them queued or dropped.
+            /// - `Err(BatchError::Closed(all))`: the connection is closing; nothing was queued and
+            ///   `all` holds the whole batch in order.
             ///
-            /// An empty batch on an open connection returns `Ok(0)` and wakes nothing.
-            pub fn try_send_batch(
+            /// An empty batch on an open connection returns `Ok` with both counts 0 and wakes nothing.
+            pub fn try_send_batch_counted(
                 &self,
                 messages: impl IntoIterator<Item = $message>,
-            ) -> Result<usize, TrySendError<Vec<$message>>> {
+            ) -> Result<BatchSent, BatchError<$message>> {
                 self.outbox.try_send_batch_with(
                     messages,
                     Outgoing::Message,
@@ -487,18 +544,19 @@ impl<M> Outbox<M> {
         reliable: impl Fn(&T) -> bool,
         counters: &Counters,
         reserve: usize,
-    ) -> Result<usize, TrySendError<Vec<T>>> {
+    ) -> Result<BatchSent, BatchError<T>> {
         let mut messages = messages.into_iter();
         let mut queue = self.lock();
         if !self.accepts() {
             drop(queue);
-            return Err(TrySendError::Closed(Box::new(messages.collect())));
+            return Err(BatchError::Closed(messages.collect()));
         }
         let mut queued = 0usize;
+        let mut dropped = 0usize;
         let mut full = None;
         for message in messages.by_ref() {
             match self.admit(&queue, reliable(&message), counters, reserve) {
-                Admission::Drop => {}
+                Admission::Drop => dropped += 1,
                 Admission::Full => {
                     full = Some(message);
                     break;
@@ -514,10 +572,12 @@ impl<M> Outbox<M> {
             self.ready.notify_one();
         }
         match full {
-            None => Ok(queued),
-            Some(first) => Err(TrySendError::Full(Box::new(
-                std::iter::once(first).chain(messages).collect(),
-            ))),
+            None => Ok(BatchSent { queued, dropped }),
+            Some(first) => Err(BatchError::Full(BatchFull {
+                rest: std::iter::once(first).chain(messages).collect(),
+                queued,
+                dropped,
+            })),
         }
     }
 

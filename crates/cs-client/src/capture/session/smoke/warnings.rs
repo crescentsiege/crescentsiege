@@ -310,6 +310,59 @@ mod tests {
         assert_eq!(reading.measured, json!({"distance": 1}));
     }
 
+    // TST-042, GST-012, Q-1662: the step sees every front-end role that did not resolve, not only a window's
+    // first, and a conditional role whose condition does not hold is not reported.
+    #[test]
+    fn q1662_tst_042_every_unresolved_front_role_fails_the_step() {
+        // The front-end role warning is shared with other tests (crate::test_process).
+        if !crate::test_process::alone(concat!(
+            module_path!(),
+            "::q1662_tst_042_every_unresolved_front_role_fails_the_step"
+        )) {
+            return;
+        }
+        use cs_profile::{
+            Profile,
+            engine::{engine_tables, front::RoleCondition, profile_schema},
+        };
+        use cs_ui::{placement::UiScale, tree::UiTree};
+
+        use crate::front::roles::ControlRoles;
+
+        let layout = cs_formats::layout::read(
+            b"format=1\ndesign_size=[100,100]\n[root]\nkind='window'\nrect=[0,0,100,100]\n\
+              [[root.children]]\nkind='window'\nid='panel_account'\nrect=[0,0,50,50]\n\
+              [[root.children.children]]\nkind='button'\nid='submit'\nrect=[0,0,10,10]\n",
+        )
+        .unwrap();
+        let tree = UiTree::new(&layout.root, UiScale::default());
+        let profile = Profile::defaults(&profile_schema().unwrap(), &engine_tables().unwrap());
+        let mut roles = ControlRoles::default();
+        let dir = tempfile::tempdir().unwrap();
+        let warnings = Warnings::default();
+        let dispatch = warnings.dispatch(dir.path()).unwrap();
+        tracing::dispatcher::with_default(&dispatch, || {
+            for _ in 0..2 {
+                for role in ["submit", "quit", "options", "homepage", "register"] {
+                    roles.resolve(&profile, "login", &tree, role, |condition| {
+                        condition == RoleCondition::Registration
+                    });
+                }
+            }
+        });
+        let mut reading = Reading::new(true, json!(null));
+        warnings.finish_step(|| {}).apply(&mut reading);
+        assert!(!reading.passed);
+        assert_eq!(
+            reading.measured["unresolved_paths"],
+            json!([
+                {"window": "login", "role": "quit", "path": "panel_account/quit"},
+                {"window": "login", "role": "options", "path": "panel_account/options"},
+                {"window": "login", "role": "register", "path": "panel_account/register"},
+            ])
+        );
+    }
+
     // TST-042, Q-1534: only those warnings fail a step: not other levels, other fields, other targets, or an
     // event from another module that borrows the emitter's target.
     #[test]

@@ -1,7 +1,8 @@
 //! The login and character-select flow: the announced release (ARCH-020), writes before replies
 //! (ARCH-091), registration (SES-004, ACC-005A), password hashes (ACC-002), bans (ACC-006), the
-//! character list and creation checks (SES-011, SES-012, CHA-006), deletion (SES-013) and the load
-//! timeout (SES-021).
+//! character list and creation checks (SES-011, SES-012, CHA-006), starting equipment (ITM-033),
+//! deletion (SES-013), selection of another account's character (SES-014), the load timeout
+//! (SES-021), and the ticket address binding through a listed forwarder (SES-006, NET-005).
 
 use std::net::SocketAddr;
 
@@ -13,7 +14,8 @@ use cs_bot::{Bot, LeaveAnswer};
 use cs_storage::{CharId, GmLevel};
 
 use super::{
-    Content, PASSWORD, Seed, Timed, WATCHDOG, WORLD, World, closed, hello, session_barrier, zone_barrier,
+    Content, PASSWORD, Seed, Timed, WATCHDOG, WORLD, World, closed, hello, message, session_barrier,
+    zone_barrier,
 };
 
 /// Three nations, a race for each, two classes and the creation rows that pair them.
@@ -739,6 +741,58 @@ async fn ses_013_delete_character_checks_policy_listing_level_and_folded_name() 
     world.end().await;
 }
 
+/// SES-014 (WAR-042, Q-1671): `SelectCharacter` for another account's character is refused
+/// with `Disconnect { other }` before the character is marked as being selected. With the
+/// selection gate closed, the refused request never waits at it and never ends as an
+/// abandoned selection, and the owner's own selection, made meanwhile, is marked at once and
+/// enters the world.
+#[tokio::test]
+async fn ses_014_another_accounts_character_is_refused_before_it_is_marked_selecting() {
+    let _timed = Timed::start("ses_014_foreign_selection");
+    let world = World::start(Content::new()).await;
+    let owned = world.player(Seed::new("Owner")).await;
+    world.player(Seed::new("Stranger").at(8.0, 4.0)).await;
+    let server = world.server();
+    let gates = || {
+        let (offline_waiting, offline_finished, selecting) = server.test_award_race(None, None).unwrap();
+        let (_, abandoned) = server.test_award_hand_back(None).unwrap();
+        (offline_waiting, offline_finished, selecting, abandoned)
+    };
+    server.test_award_race(None, Some(true)).unwrap();
+
+    let mut stranger = world.selecting("Stranger", owned).await;
+    assert_eq!(closed(&mut stranger).await, DisconnectReason::Other);
+    assert_eq!(gates(), (0, 0, 0, 0));
+
+    // The owner's selection is marked and waits at the gate; a refused one meanwhile changes
+    // nothing there.
+    let mut owner = world.selecting("Owner", owned).await;
+    tokio::time::timeout(WATCHDOG, async {
+        while gates().2 != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the owner's selection was not marked");
+    let mut stranger = world.selecting("Stranger", owned).await;
+    assert_eq!(closed(&mut stranger).await, DisconnectReason::Other);
+    assert_eq!(gates(), (0, 0, 1, 0));
+
+    server.test_award_race(None, Some(false)).unwrap();
+    let entered = message(&mut owner, |message| match message {
+        ServerMessage::EnterWorld(entered) => Some(entered),
+        _ => None,
+    })
+    .await;
+    owner.zone_ready(entered.zone).await.unwrap();
+    assert_eq!(gates(), (0, 0, 0, 0));
+    assert!(matches!(
+        owner.logout().await.unwrap(),
+        LeaveAnswer::Disconnected(_)
+    ));
+    world.end().await;
+}
+
 /// CHA-006: with `characters.one_nation_per_account`, a second character of the account in the
 /// world must be of the first one's nation; without it (the default) any nation is allowed.
 #[tokio::test]
@@ -774,6 +828,119 @@ async fn cha_006_one_nation_per_account_refuses_creation_in_another_nation() {
             create(&mut other, request(0, "Free", (1, 1, 1))).await,
             CreateCharacterReason::Ok
         );
+        world.end().await;
+    }
+}
+
+/// The creation tables of [`creation`] with `characters` and `items` as profile parts, five part
+/// slots in an order unlike the package's (`lower`, `upper`, `head`), three body slots (none for
+/// `face` or `hands`) and the items they hold: row 1 (race 1) wears both hands and two parts and
+/// names an unknown item, part slots with no body slot and an index past the last part slot;
+/// row 2 (race 2) names a 0 and an unknown hand item, a 0 part and one worn part.
+fn start_equipment(characters: &str, items: &str) -> Content {
+    creation(characters)
+        .part("items", items)
+        .file(
+            "profile/looks.toml",
+            "part_slots = ['hands', 'upper', 'face', 'lower', 'feet']\n\
+             plug_slots = ['right_hand', 'back', 'mantle']\n",
+        )
+        .file(
+            "tables/equipment_slots.toml",
+            "[[row]]\nid = 0\nkey = 'right_hand'\nrole = 'right_hand'\n\
+             [[row]]\nid = 1\nkey = 'left_hand'\nrole = 'left_hand'\n\
+             [[row]]\nid = 2\nkey = 'chest'\nrole = 'body'\npart_slot = 'upper'\n\
+             [[row]]\nid = 3\nkey = 'legs'\nrole = 'body'\npart_slot = 'lower'\n\
+             [[row]]\nid = 4\nkey = 'boots'\nrole = 'body'\npart_slot = 'feet'\n",
+        )
+        .file(
+            "tables/items.toml",
+            "[[row]]\nid = 1001\nname = 'items.sword'\nslots = [0]\n\
+             [[row]]\nid = 1002\nname = 'items.shield'\nslots = [1]\n\
+             [[row]]\nid = 2001\nname = 'items.coat'\nslots = [2]\n\
+             [[row]]\nid = 2002\nname = 'items.trousers'\nslots = [3]\n\
+             [[row]]\nid = 2003\nname = 'items.mask'\n\
+             [[row]]\nid = 2004\nname = 'items.gloves'\n\
+             [[row]]\nid = 2005\nname = 'items.extra'\n",
+        )
+        .file(
+            "tables/creation.toml",
+            "[[row]]\nid = 1\nrace = 1\nclass = 1\nbase = [5, 8]\npoints = 3\nright_hand = 1001\n\
+             left_hand = 1002\nparts = [2004, 2001, 2003, 2002, 9999, 2005]\n\
+             [[row]]\nid = 2\nrace = 2\nclass = 1\nbase = [6, 8]\npoints = 3\nright_hand = 0\n\
+             left_hand = 9999\nparts = [0, 2001]\n\
+             [[row]]\nid = 3\nrace = 3\nclass = 2\nbase = [7, 8]\npoints = 3\nright_hand = 0\n\
+             left_hand = 0\nparts = []\n",
+        )
+}
+
+/// Creates a character of (nation, race, class) in `slot` and returns what it wears, as
+/// (slot, item) in slot order, checking that every worn item has its own serial.
+async fn created_wearing(
+    world: &World,
+    bot: &mut Bot,
+    slot: u8,
+    (nation, race, class): (u8, u16, u16),
+) -> Vec<(u16, u32)> {
+    let result = bot
+        .create_character(request(slot, &format!("Starter{slot}"), (nation, race, class)))
+        .await
+        .unwrap();
+    assert_eq!(result.result, CreateCharacterReason::Ok);
+    let saved = world.saved(CharId(result.summary.unwrap().id)).await;
+    let mut serials: Vec<_> = saved.inventory.iter().map(|slot| slot.item.serial).collect();
+    serials.sort_unstable();
+    serials.dedup();
+    assert_eq!(serials.len(), saved.inventory.iter().count());
+    assert!(serials.iter().all(|&serial| serial != 0));
+    let mut worn: Vec<_> = saved
+        .inventory
+        .iter()
+        .map(|slot| {
+            assert_eq!(slot.place.area, 0, "{slot:?}");
+            assert_eq!(slot.item.count, 1, "{slot:?}");
+            (slot.place.index, slot.item.item)
+        })
+        .collect();
+    worn.sort_unstable();
+    worn
+}
+
+/// ITM-033: a new character wears its creation row's `right_hand` and `left_hand` in the hand
+/// slots, and each `parts` entry i in the body slot whose `part_slot` is the i-th part slot of
+/// `looks.part_slots`; entries that are 0, unknown, or name a part slot with no body slot (or an
+/// index past the last part slot) are not worn, and creation still succeeds.
+#[tokio::test]
+async fn itm_033_new_character_wears_its_creation_row_by_part_slot_order() {
+    let _timed = Timed::start("itm_033_creation");
+    let world = World::start(start_equipment("slots = 2\n", "")).await;
+    world.account("Owner", GmLevel::Player).await;
+    let (mut bot, _) = world.world_session("Owner").await;
+    // Part slot 1 is `upper` (slot 2, `chest`), part slot 3 is `lower` (slot 3, `legs`); `hands`
+    // and `face` have no body slot, `feet` names an unknown item and 2005 has no part slot.
+    assert_eq!(
+        created_wearing(&world, &mut bot, 0, (1, 1, 1)).await,
+        [(0, 1001), (1, 1002), (2, 2001), (3, 2002)]
+    );
+    // A 0 right hand, an unknown left hand and a 0 first part: only the upper part is worn.
+    assert_eq!(created_wearing(&world, &mut bot, 1, (2, 2, 1)).await, [(2, 2001)]);
+    world.end().await;
+}
+
+/// ITM-033: `characters.start_equipment = "none"` turns starting equipment off, set in
+/// `profile/characters.toml` or as `[characters]` in `profile/items.toml` (ITM-100), and
+/// creation still succeeds.
+#[tokio::test]
+async fn itm_033_start_equipment_none_wears_nothing() {
+    let _timed = Timed::start("itm_033_none");
+    for (characters, items) in [
+        ("slots = 2\nstart_equipment = 'none'\n", ""),
+        ("slots = 2\n", "[characters]\nstart_equipment = 'none'\n"),
+    ] {
+        let world = World::start(start_equipment(characters, items)).await;
+        world.account("Owner", GmLevel::Player).await;
+        let (mut bot, _) = world.world_session("Owner").await;
+        assert_eq!(created_wearing(&world, &mut bot, 0, (1, 1, 1)).await, []);
         world.end().await;
     }
 }
@@ -853,5 +1020,74 @@ async fn ses_021_zone_load_times_out_after_120_seconds_with_no_entity_updates_qu
     let (mut again, _) = world.world_session("Loading").await;
     let entered = again.select_character(loading.0).await.unwrap();
     again.zone_ready(entered.zone).await.unwrap();
+    world.end().await;
+}
+
+/// The listed forwarder of the next test, as the server sees every connection's TCP peer.
+const FORWARDER: SocketAddr =
+    SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 77, 0, 1)), 41000);
+
+/// A connection through [`FORWARDER`] to the login listener (`to` is `None`) or to a world's,
+/// for the player at `source`:`port`: the forwarder's PROXY v2 header comes first (NET-005).
+async fn through_forwarder(world: &World, to: Option<u16>, source: [u8; 4], port: u16) -> Bot {
+    let mut header = b"\r\n\r\n\0\r\nQUIT\n".to_vec();
+    header.extend_from_slice(&[0x21, 0x11, 0, 12]);
+    header.extend_from_slice(&source);
+    header.extend_from_slice(&[10, 77, 0, 2]);
+    header.extend_from_slice(&port.to_be_bytes());
+    header.extend_from_slice(&15100u16.to_be_bytes());
+    let connection = world
+        .connect_through_proxy(to, FORWARDER, &header)
+        .await
+        .unwrap()
+        .expect("a PROXY command makes a connection");
+    Bot::from_connection(connection)
+}
+
+/// SES-006, SES-010, NET-005 (Q-1658): behind a TCP forwarder that every connection comes from,
+/// the login and the dedicated world listener both take the player's address from the listed
+/// forwarder's PROXY v2 header. The login session binds the ticket to it, the world session
+/// redeems it from it, and a ticket redeemed from another forwarded address is refused.
+#[tokio::test]
+async fn ses_006_the_ticket_address_binding_holds_through_a_listed_forwarder_on_both_roles() {
+    let _timed = Timed::start("ses_006_forwarder");
+    let world = World::start_with(Content::new(), |config| {
+        config.trusted_proxies = vec![FORWARDER.ip()];
+        config.worlds[0].address = "127.0.0.2".into();
+    })
+    .await;
+    assert_ne!(world.server().world_addr(WORLD), world.server().login_addr());
+    world.account("Forwarded", GmLevel::Player).await;
+    let player = [198, 51, 100, 7];
+
+    let mut login = through_forwarder(&world, None, player, 50000).await;
+    login.hello(hello(Role::Login)).await.unwrap().unwrap();
+    login.login("Forwarded", PASSWORD).await.unwrap().unwrap();
+    let ticket = login.select_server(WORLD).await.unwrap();
+
+    // Another player behind the same forwarder cannot redeem it.
+    let mut elsewhere = through_forwarder(&world, Some(WORLD), [198, 51, 100, 8], 50000).await;
+    elsewhere.hello(hello(Role::World)).await.unwrap().unwrap();
+    let refused = tokio::time::timeout(WATCHDOG, elsewhere.ticket(&ticket.ticket))
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            refused,
+            Err(cs_bot::BotError::Disconnected(DisconnectReason::Kicked))
+        ),
+        "{refused:?}"
+    );
+    // Nor can the forwarder itself without a header: a listed address must send one.
+    assert!(world.connect_world_from(WORLD, FORWARDER).is_err());
+
+    // The player, on a new connection (another source port) through the forwarder, enters.
+    let mut entering = through_forwarder(&world, Some(WORLD), player, 50001).await;
+    entering.hello(hello(Role::World)).await.unwrap().unwrap();
+    let list = tokio::time::timeout(WATCHDOG, entering.ticket(&ticket.ticket))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(list.slots.iter().all(Option::is_none));
     world.end().await;
 }

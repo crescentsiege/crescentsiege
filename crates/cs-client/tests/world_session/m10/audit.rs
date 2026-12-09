@@ -378,6 +378,16 @@ font={{role='ui',size=12}}
 kind='text'
 id='txt_needs_second_{index}'
 rect=[45,25,200,49]
+font={{role='ui',size=12}}
+[[root.children.children]]
+kind='text'
+id='txt_return_first_{index}'
+rect=[265,0,340,24]
+font={{role='ui',size=12}}
+[[root.children.children]]
+kind='text'
+id='txt_return_second_{index}'
+rect=[265,25,340,49]
 font={{role='ui',size=12}}",
             bottom = top + 65
         )
@@ -544,7 +554,45 @@ needs=[{kind='item',item=6001,count=2}]",
             .any(|quad| matches!(quad.texture, UiTexture::GlyphAtlas(_)) && quad.colour == 0xff345678)
     );
 
+    assert_eq!(
+        text_control(&front, "quest_viewer", "group_0/txt_return_second_0"),
+        "1"
+    );
+    assert!(!text_control(&front, "quest_viewer", "group_0/txt_return_first_0").is_empty());
+
+    // Q-1674: reopened with no rewards after a populated one, nothing of the old rewards stays: no text, icon,
+    // tag or reward button.
     deliver(&mut front, &mut clock, 105);
+    for role in ["group_0/txt_return_first_0", "group_0/txt_return_second_0"] {
+        assert_eq!(text_control(&front, "quest_viewer", role), "", "{role}");
+    }
+    let tree = &front.ui.windows.window(id).unwrap().tree;
+    for path in [
+        &["group_0", "btn_return_0"][..],
+        &["group_0", "txt_return_first_0"],
+        &["group_0", "txt_return_second_0"],
+        &["img_tag_1"],
+    ] {
+        assert!(
+            !tree.is_visible(tree.find(path.iter().copied()).unwrap()),
+            "{path:?}"
+        );
+    }
+    let mut draw = UiDrawList::default();
+    front.draw_ui(&mut draw);
+    for stale in [
+        "tex/fixture-reward.ktx2",
+        "tex/fixture-tag.ktx2",
+        "tex/fixture-reward-frame.ktx2",
+    ] {
+        assert!(
+            !draw
+                .quads
+                .iter()
+                .any(|quad| quad.texture.asset_id() == Some(stale)),
+            "{stale} is still drawn"
+        );
+    }
     let window = front.ui.windows.window(id).unwrap();
     let [l, t, r, b] = window.rect();
     let [width, height] = front.ui.windows.viewport().map(|side| side as i32);
@@ -778,6 +826,144 @@ variant=0",
     assert!(!visible(&front, "quest_viewer"));
     ui_click(&mut front, &mut clock, "helper", "btn_down");
     assert_eq!(text_control(&front, "helper", "text_page"), "1 / 2");
+}
+
+/// T-NQP-06 (Q-1674): a guide search with no hits after one with hits shows nothing of the earlier page: no page
+/// number, title, summary, level line or map button, and the paging and title controls do nothing.
+#[test]
+fn t_nqp_06_guide_search_without_hits_after_hits_shows_nothing_stale() {
+    let source = audit_source(
+        &[
+            (
+                "helper",
+                "
+[[root.children]]
+kind='window'
+id='guide'
+rect=[10,20,350,220]
+[[root.children.children]]
+kind='button'
+id='btn_up'
+rect=[0,0,40,20]
+[[root.children.children]]
+kind='button'
+id='btn_down'
+rect=[45,0,85,20]
+[[root.children.children]]
+kind='button'
+id='btn_title0'
+rect=[0,25,120,50]
+[[root.children.children]]
+kind='text'
+id='text_page'
+rect=[0,55,120,80]
+font={role='ui',size=12}
+[[root.children.children]]
+kind='text'
+id='text_guide0'
+rect=[0,85,200,105]
+font={role='ui',size=12}
+[[root.children.children]]
+kind='text'
+id='text_lvexp_0'
+rect=[0,110,200,130]
+font={role='ui',size=12}
+[[root.children.children]]
+kind='button'
+id='btn_select_0'
+rect=[205,25,245,50]
+[[root.children.children]]
+kind='entry'
+id='edit_level'
+rect=[0,135,60,155]
+font={role='ui',size=12}
+[[root.children.children]]
+kind='button'
+id='btn_check'
+rect=[65,135,120,155]
+",
+            ),
+            ("quest_viewer", ""),
+            ("quest_map", ""),
+        ],
+        "[nqp.helper]
+tabs=[{tab='guide',groups=['guide']}]
+[nqp.guide]
+per_page=1",
+    )
+    .with(
+        cs_profile::engine::controls::BINDINGS_FILE,
+        "bind=[{action='window:helper',keys=['F10']}]",
+    );
+    let (mut front, mut clock, _) = crate::movement_session_from(WorldScript::new(OWN), &source, |content| {
+        add_quest_table(
+            content,
+            "quest_locations",
+            "[[row]]\nid=1\nkind='npc'\nzone=14\nname='fixture.kill'\nshow_point=false",
+        );
+        add_quest_table(
+            content,
+            "quests",
+            "[[row]]
+id=1
+title='fixture.title'
+summary='fixture.goal'
+level_min=1
+level_max=2
+location=1
+[[row]]
+id=2
+title='fixture.goal'
+level_min=1
+level_max=2",
+        );
+        add_quest_table(
+            content,
+            "quest_steps",
+            "[[row]]\nquest=1\nstep=1\nvariant=0\n[[row]]\nquest=2\nstep=1\nvariant=0",
+        );
+    });
+    super::super::key(&mut front, cs_platform::input::KeyCode::F10, true);
+    clock.run(&mut front);
+    assert!(visible(&front, "helper"));
+    let search = |front: &mut cs_client::front::FrontRuntime, clock: &mut crate::FrameLoop, level: &str| {
+        let id = front.ui.windows.named_window("helper").unwrap();
+        let edit = front.hud().unwrap().m10_control("helper", "edit_level").unwrap();
+        front
+            .ui
+            .windows
+            .window_mut(id)
+            .unwrap()
+            .tree
+            .node_mut(edit)
+            .unwrap()
+            .text = Some(level.into());
+        ui_click(front, clock, "helper", "btn_check");
+    };
+    let shown = |front: &cs_client::front::FrontRuntime, role: &str| {
+        let id = front.ui.windows.named_window("helper").unwrap();
+        let node = front.hud().unwrap().m10_control("helper", role).unwrap();
+        front.ui.windows.window(id).unwrap().tree.is_visible(node)
+    };
+    search(&mut front, &mut clock, "1");
+    assert_eq!(text_control(&front, "helper", "text_page"), "1 / 2");
+    assert_eq!(text_control(&front, "helper", "btn_title0"), "Field work");
+    assert_eq!(text_control(&front, "helper", "text_guide0"), "Bring supplies");
+    assert!(!text_control(&front, "helper", "text_lvexp_0").is_empty());
+    assert!(shown(&front, "btn_title0") && shown(&front, "btn_select_0"));
+
+    search(&mut front, &mut clock, "3");
+    for role in ["text_page", "btn_title0", "text_guide0", "text_lvexp_0"] {
+        assert_eq!(text_control(&front, "helper", role), "", "{role}");
+    }
+    assert!(!shown(&front, "btn_title0"), "btn_title0");
+    assert!(!shown(&front, "btn_select_0"), "btn_select_0");
+    for role in ["btn_up", "btn_down", "btn_title0", "btn_select_0"] {
+        ui_click(&mut front, &mut clock, "helper", role);
+        assert_eq!(text_control(&front, "helper", "text_page"), "", "{role}");
+        assert!(!visible(&front, "quest_viewer"), "{role}");
+        assert!(!visible(&front, "quest_map"), "{role}");
+    }
 }
 
 fn self_stats(hp: u32, experience: u64) -> ServerMessage {

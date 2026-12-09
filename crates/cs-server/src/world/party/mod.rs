@@ -74,6 +74,9 @@ struct Player {
     zone_entity: Option<EntityId>,
     restoring: bool,
     vitals: Option<PartyVital>,
+    /// NQS-065 (Q-1675): a `PartyVitals` to this receiver was dropped under load (MSG-066), so the
+    /// next one it is sent lists every member.
+    vitals_resync: bool,
     info: Option<PartyMemberInfo>,
     layers: BTreeSet<u8>,
     invites: InviteRate,
@@ -136,6 +139,26 @@ impl Player {
     fn send(&self, message: ServerMessage) {
         if self.online() && !self.restoring {
             self.session.send_party(message);
+        }
+    }
+
+    /// NQS-065 (Q-1675): sends `vitals` when there are any, listing every member's in `all` instead
+    /// after an earlier drop. A drop (MSG-066) marks the next one to list every member; one that
+    /// is queued clears the mark.
+    fn send_vitals(&mut self, changed: Vec<PartyVital>, all: &[PartyVital]) {
+        if !self.online() || self.restoring {
+            return;
+        }
+        let own = self.session.char_id.0;
+        let vitals: Vec<_> = if self.vitals_resync {
+            all.iter().filter(|v| v.member != own).cloned().collect()
+        } else {
+            changed.into_iter().filter(|v| v.member != own).collect()
+        };
+        if !vitals.is_empty() {
+            self.vitals_resync = !self
+                .session
+                .send_party_unreliable(ServerMessage::PartyVitals(PartyVitals { vitals }));
         }
     }
 
@@ -212,6 +235,7 @@ impl Parties {
                 zone_entity: None,
                 restoring,
                 vitals: None,
+                vitals_resync: false,
                 info: None,
                 layers: BTreeSet::new(),
                 invites: InviteRate::default(),
@@ -817,16 +841,19 @@ impl State {
         }
         for party in self.parties.values_mut() {
             let mut vitals = Vec::new();
+            let mut all_vitals = Vec::new();
+            let vitals_due = party.next_vitals <= now;
             let mut positions = Vec::new();
-            if party.next_vitals <= now {
+            if vitals_due {
                 party.next_vitals = now + settings.vitals_interval;
                 for &id in &party.members {
                     if let Some(player) = self.players.get_mut(&id) {
                         let vital = player.vital();
                         if player.vitals.as_ref() != Some(&vital) {
                             player.vitals = Some(vital.clone());
-                            vitals.push(vital);
+                            vitals.push(vital.clone());
                         }
+                        all_vitals.push(vital);
                     }
                 }
             }
@@ -846,10 +873,9 @@ impl State {
                 }
             }
             for &id in &party.members {
-                if let Some(player) = self.players.get(&id).filter(|p| p.online()) {
-                    let vitals: Vec<_> = vitals.iter().filter(|v| v.member != id.0).cloned().collect();
-                    if !vitals.is_empty() {
-                        player.send(ServerMessage::PartyVitals(PartyVitals { vitals }));
+                if let Some(player) = self.players.get_mut(&id).filter(|p| p.online()) {
+                    if vitals_due {
+                        player.send_vitals(vitals.clone(), &all_vitals);
                     }
                     let positions: Vec<_> = positions.iter().filter(|p| p.member != id.0).cloned().collect();
                     if !positions.is_empty() {

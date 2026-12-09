@@ -470,11 +470,8 @@ impl FrontRuntime {
         if !self.world_connected || !matches!(self.screen, Screen::Loading | Screen::World) {
             return false;
         }
-        match self.port.send_m10(message) {
-            Ok(()) => {
-                self.count_sent();
-                true
-            }
+        match self.queue_message(crate::front::session::OutboxMessage::M10(message)) {
+            Ok(()) => true,
             Err(error) => {
                 tracing::warn!(%error, "NPC or quest request failed");
                 false

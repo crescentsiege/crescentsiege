@@ -810,7 +810,18 @@ impl<A: App> Runner<'_, A> {
         event_loop.exit();
     }
 
+    /// The mode the window opens in: [`App::initial_mode`] over the monitors the OS reports now, else the config's.
+    fn first_mode(&mut self, event_loop: &ActiveEventLoop) -> WindowMode {
+        let handles = monitor_handles(event_loop);
+        let mut monitors = monitor_infos(event_loop, None, &handles);
+        super::work_area::enrich(event_loop, &handles, &mut monitors);
+        self.app
+            .initial_mode(&monitors, display_capabilities(event_loop))
+            .unwrap_or_else(|| self.config.mode.clone())
+    }
+
     fn create_window(&mut self, event_loop: &ActiveEventLoop) -> Result<(), WindowError> {
+        let first_mode = self.first_mode(event_loop);
         let mut attributes = Window::default_attributes()
             .with_title(self.config.title.clone())
             .with_visible(true);
@@ -823,7 +834,7 @@ impl<A: App> Runner<'_, A> {
         if let Some(app_id) = &self.config.app_id {
             attributes = with_app_id(attributes, app_id);
         }
-        if let WindowMode::Windowed { size: Some(size) } = self.config.mode
+        if let WindowMode::Windowed { size: Some(size) } = first_mode
             && size.is_valid_request()
         {
             let size = PhysicalSize::new(size.width, size.height);
@@ -837,19 +848,14 @@ impl<A: App> Runner<'_, A> {
                 .create_window(attributes)
                 .map_err(|e| WindowError::CreateWindow(e.to_string()))?,
         );
-        let mode = match self.config.mode {
+        let mode = match first_mode {
             WindowMode::Windowed { size } => ModePlan::Windowed {
                 size: size.filter(|size| size.is_valid_request()),
             },
             _ => {
-                apply_mode(
-                    event_loop,
-                    &window,
-                    &self.config.mode,
-                    self.config.fixed_windowed_size,
-                )
-                .0
-                .plan
+                apply_mode(event_loop, &window, &first_mode, self.config.fixed_windowed_size)
+                    .0
+                    .plan
             }
         };
         let inner = window.inner_size();

@@ -39,9 +39,21 @@ pub(crate) struct LoginService {
     pub(crate) tickets: Arc<TicketStore>,
     maintenance: AtomicBool,
     pool: HashPool,
-    rates: Rates,
+    rates: Arc<Rates>,
     audit: LoginAudit,
     pub(crate) bans: broadcast::Sender<BanEvent>,
+}
+
+/// The failed-login counts of accounts (ACC-004) as the live `account set-password` clears
+/// them: a new password set by the operator ends the account's lockout, as a restart does
+/// after an offline reset. The address counts stay.
+#[derive(Clone)]
+pub(crate) struct AccountLockouts(Arc<Rates>);
+
+impl AccountLockouts {
+    pub(crate) fn clear(&self, name: &str) {
+        self.0.reset_account(&fold_name(name));
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -78,7 +90,7 @@ impl LoginService {
         let tickets = Arc::new(TicketStore::new(lifetime, config.ticket_capacity));
         Ok(Self {
             maintenance: AtomicBool::new(config.maintenance),
-            rates: Rates::new(&config),
+            rates: Arc::new(Rates::new(&config)),
             config,
             storage,
             sessions: Arc::default(),
@@ -227,6 +239,11 @@ impl LoginService {
         self.rates.reset_account(&fold_name(name));
     }
 
+    /// The account failure counts, for an operator's password reset (SRV-002, ACC-004).
+    pub(crate) fn lockouts(&self) -> AccountLockouts {
+        AccountLockouts(self.rates.clone())
+    }
+
     pub(crate) fn audit_failure(&self, ip: IpAddr, name: &str, failure: &LoginFail) {
         self.audit
             .failure(self.rates.ip_group(ip), ip, name, failure, now());
@@ -313,6 +330,12 @@ impl LoginService {
                 until: ban.until,
             })
             .filter(|event| event.active()))
+    }
+
+    /// Whether clients may register accounts themselves (`login.open_registration`), as
+    /// `HelloOk.registration` tells the login role (SES-004, GST-041, Q-1666).
+    pub(crate) fn open_registration(&self) -> bool {
+        self.config.open_registration
     }
 
     pub(crate) async fn register(

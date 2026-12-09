@@ -21,7 +21,7 @@ use super::{
 /// The log lines of one tracing target, as the server's log file would hold them. The file is
 /// the I/O this replaces; the formatter and the server's events are the real ones.
 #[derive(Clone, Default)]
-struct Audit(Arc<Mutex<Vec<u8>>>);
+pub(super) struct Audit(Arc<Mutex<Vec<u8>>>);
 
 impl Write for Audit {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
@@ -34,7 +34,7 @@ impl Write for Audit {
 }
 
 impl Audit {
-    fn subscriber(&self, target: &'static str) -> impl tracing::Subscriber + use<> {
+    pub(super) fn subscriber(&self, target: &'static str) -> impl tracing::Subscriber + use<> {
         // With a single registered dispatch, another test can register a callsite under its
         // no-op thread default and cache "never"; a second dispatch keeps the per-call check.
         static NOOP: OnceLock<tracing::Dispatch> = OnceLock::new();
@@ -48,7 +48,7 @@ impl Audit {
         )
     }
 
-    fn text(&self) -> String {
+    pub(super) fn text(&self) -> String {
         String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
     }
 }

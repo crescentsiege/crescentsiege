@@ -3133,11 +3133,11 @@ fn t_inp_06_npc_and_object_interaction_ranges() {
     assert!(lines.iter().any(|line| line.text == "Object is out of range"));
 }
 
-// HUD-058: an object target whose event kind has a `hud.target.objects` row (the first matching one) shows
+// T-HUD-23, HUD-058: an object target whose event kind has a `hud.target.objects` row (the first matching one) shows
 // the row's name in the target colour of `npc_ally` (nation 0 or the player's) or `npc_enemy`, a full bar set at
 // once, no level and no `TargetHpRequest`; an object without a row shows no bar, and clearing hides it.
 #[test]
-fn hud_058_object_targets_show_their_row_name_full_bar_and_no_hp_request() {
+fn t_hud_23_hud_058_object_targets_show_their_row_name_full_bar_and_no_hp_request() {
     use cs_formats::layout::NodeKind;
     let source = cs_testdata::hud::source_with_strings(
         "[target]\nobjects = [{ kind = 1, nation = 99, name = 'hud.fixture.enemy_gate' }, { kind = 1, name = 'hud.fixture.gate' }]",
@@ -3765,6 +3765,41 @@ fn item_timeline_rejects_wrong_direction_and_unknown_fields() {
     }
 }
 
+// SRV-003 (Q-1676): the shutdown countdown is a `system` Notice whose `{seconds}` argument fills the string
+// `server.shutdown_countdown`; the default `system` kind shows it as a banner (HUD-130), and each repeat replaces
+// it. A package without the string shows its ID in brackets (STR-004).
+#[cfg(feature = "dev")]
+#[test]
+fn srv_003_shutdown_countdown_notice_shows_seconds() {
+    let countdown = |seconds: u32| ServerMessage::Notice {
+        kind: "system".into(),
+        text: Some("server.shutdown_countdown".parse().unwrap()),
+        args: vec![seconds.to_string()],
+        literal: None,
+        from: None,
+    };
+    let banner = |front: &FrontRuntime| front.hud().and_then(|hud| hud.banner_text());
+    let shows =
+        |expected: &'static str| move |front: &FrontRuntime| banner(front).as_deref() == Some(expected);
+    // The 60 s notice three seconds in, the 5 s one two seconds later, while the first banner still stands.
+    let script = || WorldScript::new(OWN).at(90, countdown(60)).at(150, countdown(5));
+    let mut source = fixture::source(false, false).unwrap();
+    source.insert(
+        "strings/en/server.toml",
+        "'server.shutdown_countdown' = 'The realm closes in {seconds} s.'",
+    );
+    let (mut front, mut clock, _) = movement_session_from(script(), &source, |_| {});
+    run_until(&mut front, &mut clock, shows("The realm closes in 60 s."));
+    run_until(&mut front, &mut clock, |front| {
+        !shows("The realm closes in 60 s.")(front)
+    });
+    assert_eq!(banner(&front).as_deref(), Some("The realm closes in 5 s."));
+
+    let source = fixture::source(false, false).unwrap();
+    let (mut front, mut clock, _) = movement_session_from(script(), &source, |_| {});
+    run_until(&mut front, &mut clock, shows("[server.shutdown_countdown]"));
+}
+
 #[path = "world_session/item_windows.rs"]
 mod item_windows;
 
@@ -3789,6 +3824,9 @@ mod m13;
 
 #[path = "world_session/hostility.rs"]
 mod hostility;
+
+#[path = "world_session/session_log.rs"]
+mod session_log;
 
 #[path = "world_session/input_playtest.rs"]
 mod input_playtest;

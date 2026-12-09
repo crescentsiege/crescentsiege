@@ -1205,6 +1205,87 @@ clans.title_symbols=[{title=4,texture="ui/title_four.ktx2"}]
     assert_eq!(symbols(&f, 2), [at(&crate::m11::symbols::texture_id(9), 10.0)]);
 }
 
+fn title_symbols(f: &Fixture, id: u32) -> Vec<String> {
+    let entity = f.front.world_entities().unwrap().get(id).unwrap();
+    clan::plate_symbols(
+        &f.front.content.profile,
+        &f.front.content.tables,
+        entity,
+        1,
+        10.0,
+        false,
+        |clan, version| f.front.plate_symbol(clan, version),
+    )
+    .into_iter()
+    .map(|symbol| symbol.asset)
+    .collect()
+}
+
+fn set_state(f: &mut Fixture, id: u32, state: u32) {
+    f.reply(Reply::EntityState(p::EntityState {
+        id,
+        hp_pct: 100,
+        state,
+    }));
+}
+
+// CSC-012 (Q-1667): a `state_bit` row draws for a character whose entity state has that MSG-010 bit, and the
+// plate follows `EntityState` changes of the bit.
+#[test]
+fn t_csc_012_state_bit_title_symbol_follows_the_entity_state() {
+    let mut f = fixture(r#"clans.title_symbols=[{state_bit=16,texture="ui/bit_sixteen.ktx2"}]"#);
+    let none = tag(0, 0, 0, 0, 0, 0);
+    spawn_with(&mut f, 2, 1, 1 << 16, None, none.clone());
+    spawn_with(&mut f, 3, 1, 0, None, none.clone());
+    // Another bit does not match the row.
+    spawn_with(&mut f, 4, 1, 1 << 17, None, none);
+    assert_eq!(title_symbols(&f, 2), ["ui/bit_sixteen.ktx2"]);
+    assert!(title_symbols(&f, 3).is_empty());
+    assert!(title_symbols(&f, 4).is_empty());
+    set_state(&mut f, 3, 1 << 16 | 1 << 17);
+    assert_eq!(title_symbols(&f, 3), ["ui/bit_sixteen.ktx2"]);
+    set_state(&mut f, 3, 1 << 17);
+    assert!(title_symbols(&f, 3).is_empty());
+    set_state(&mut f, 2, 0);
+    assert!(title_symbols(&f, 2).is_empty());
+}
+
+// CSC-012 (Q-1667): of the title and state-bit rows that match, the first in list order draws; a rank mark still
+// takes the place first.
+#[test]
+fn t_csc_012_first_matching_title_symbol_row_draws() {
+    let mut f = fixture(
+        r#"
+rankings.mark_textures=[{mark=5,texture="ui/mark_five.ktx2"}]
+clans.title_symbols=[{state_bit=17,texture="ui/bit_seventeen.ktx2"},{title=4,texture="ui/title_four.ktx2"},{state_bit=16,texture="ui/bit_sixteen.ktx2"}]
+"#,
+    );
+    let standing = |f: &mut Fixture, id| {
+        f.reply(Reply::EntityStanding(p::EntityStanding {
+            id,
+            standing: p::Standing { title: 4, flags: 0 },
+        }));
+    };
+    let none = tag(0, 0, 0, 0, 0, 0);
+    // Title 4 and bit 16: the title row comes first.
+    spawn_with(&mut f, 2, 1, 1 << 16, None, none.clone());
+    standing(&mut f, 2);
+    // Bits 16 and 17: the bit 17 row comes first.
+    spawn_with(&mut f, 3, 1, 1 << 16 | 1 << 17, None, none.clone());
+    // Title 4 and bit 17: the bit 17 row comes first.
+    spawn_with(&mut f, 4, 1, 1 << 17, None, none.clone());
+    standing(&mut f, 4);
+    // Bit 16 only, without a standing.
+    spawn_with(&mut f, 5, 1, 1 << 16, None, none);
+    // A rank mark is drawn instead.
+    spawn_with(&mut f, 6, 1, 1 << 17, None, tag(0, 0, 0, 0, 0, 5));
+    assert_eq!(title_symbols(&f, 2), ["ui/title_four.ktx2"]);
+    assert_eq!(title_symbols(&f, 3), ["ui/bit_seventeen.ktx2"]);
+    assert_eq!(title_symbols(&f, 4), ["ui/bit_seventeen.ktx2"]);
+    assert_eq!(title_symbols(&f, 5), ["ui/bit_sixteen.ktx2"]);
+    assert_eq!(title_symbols(&f, 6), ["ui/mark_five.ktx2"]);
+}
+
 #[test]
 fn t_csc_014_cloak_emblem_form_title_hidden_zone_and_grade_line() {
     use crate::{m11::clan::cloak, session::messages::state_bits};

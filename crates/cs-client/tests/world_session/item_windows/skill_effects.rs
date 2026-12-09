@@ -436,7 +436,7 @@ fn skc_072_status_start_and_end_messages_use_the_state_colour() {
 }
 
 #[test]
-fn t_skc_11_status_pick_refuses_untimed_and_extended_sends_instance_and_updates() {
+fn t_skc_11_t_hud_23_status_pick_refuses_untimed_and_extended_sends_instance_and_updates() {
     let timed = entry(3, Some(15.0));
     let script = WorldScript::new(OWN)
         .at(0, snapshot(0, 0, 100, vec![(at(BAG, 0), stack(100, 3))]))

@@ -778,3 +778,86 @@ async fn wld_102_warp_allowed_rule_refuses_one_warp_and_lets_another_fire() {
     assert_eq!(teleported(&arena.messages(0).await), Some([14.0, 0.0, 10.0]));
     arena.stop().await;
 }
+
+/// Runs one tick of zone 1 whose clock moved on by `clock` (a stalled tick, Q-1668).
+async fn stall(arena: &Arena, clock: Duration) {
+    let reply = arena.command(Command::StallTick(clock)).await;
+    assert!(matches!(reply, Some(Reply::TickTimes { .. })), "{reply:?}");
+}
+
+fn move_corrections(messages: &[ServerMessage]) -> usize {
+    messages
+        .iter()
+        .filter(|message| matches!(message, ServerMessage::MoveCorrection(_)))
+        .count()
+}
+
+/// The line z = 30 the walker walks along, clear of the zone's warp triggers.
+const WALK_Z: f32 = 30.0;
+
+/// One second of walking (1.5 m/s): a 0.15 m report applied every second tick, from x = 10.
+/// Returns the last position's x and sequence number.
+async fn walk_one_second(arena: &mut Arena) -> (f32, u16) {
+    let mut x = 10.0;
+    for seq in 1..=10 {
+        x += 0.15;
+        let seen = arena.walk(0, [x, 0.0, WALK_Z], seq, MoveMode::Walk).await;
+        assert_eq!(move_corrections(&seen), 0, "{seen:?}");
+        arena.tick(2).await;
+    }
+    assert_eq!(move_corrections(&arena.messages(0).await), 0);
+    (x, 10)
+}
+
+/// WLD-010 (Q-1668) on the stepped zone: when the zone clock moves 1.5 s across one tick, the
+/// 2.5 m walked meanwhile is accepted. After a normal tick the bound is the tick's as before (2.5 m
+/// is corrected). A 5 s stall counts only `move.stall_allowance` (2 s): 4.4 m is corrected, while
+/// 4.0 m, inside walk speed × 2 s × tolerance + carry + slack (4.25 m), is accepted.
+#[tokio::test]
+async fn wld_010_stalled_tick_counts_the_clock_up_to_the_stall_allowance() {
+    let _timed = Timed::start("wld_010_stall");
+    let mut arena = Arena::start(Content::new(), &[player("Walker", 10.0, WALK_Z)]).await;
+    let (mut x, mut seq) = walk_one_second(&mut arena).await;
+
+    // The client's reproduction: a 1.5 s stall, and the walk done meanwhile arrives in it.
+    x += 2.5;
+    seq += 1;
+    let mut seen = arena.walk(0, [x, 0.0, WALK_Z], seq, MoveMode::Walk).await;
+    stall(&arena, Duration::from_millis(1500)).await;
+    seen.extend(arena.messages(0).await);
+    assert_eq!(move_corrections(&seen), 0, "{seen:?}");
+
+    // A normal tick: 2.5 m is far past one tick's walk.
+    seq += 1;
+    arena.walk(0, [x + 2.5, 0.0, WALK_Z], seq, MoveMode::Walk).await;
+    arena.tick(1).await;
+    assert_eq!(move_corrections(&arena.messages(0).await), 1);
+
+    // A 5 s stall counts 2 s.
+    seq += 1;
+    arena.walk(0, [x + 4.4, 0.0, WALK_Z], seq, MoveMode::Walk).await;
+    stall(&arena, Duration::from_secs(5)).await;
+    assert_eq!(move_corrections(&arena.messages(0).await), 1);
+    seq += 1;
+    let mut seen = arena.walk(0, [x + 4.0, 0.0, WALK_Z], seq, MoveMode::Walk).await;
+    stall(&arena, Duration::from_secs(5)).await;
+    seen.extend(arena.messages(0).await);
+    assert_eq!(move_corrections(&seen), 0, "{seen:?}");
+    arena.stop().await;
+}
+
+/// WLD-010 (Q-1668): `move.stall_allowance = 0` restores the tick-only bound, so the walk done
+/// during a 1.5 s stall is corrected.
+#[tokio::test]
+async fn wld_010_zero_stall_allowance_keeps_the_tick_bound() {
+    let _timed = Timed::start("wld_010_stall_zero");
+    let content = Content::new().part("move", "stall_allowance = 0.0\n");
+    let mut arena = Arena::start(content, &[player("Walker", 10.0, WALK_Z)]).await;
+    let (x, seq) = walk_one_second(&mut arena).await;
+    arena
+        .walk(0, [x + 2.5, 0.0, WALK_Z], seq + 1, MoveMode::Walk)
+        .await;
+    stall(&arena, Duration::from_millis(1500)).await;
+    assert_eq!(move_corrections(&arena.messages(0).await), 1);
+    arena.stop().await;
+}

@@ -48,7 +48,8 @@ pub struct Gauges {
     process_resident: Option<u64>,
     mesh: CacheCounts,
     texture: CacheCounts,
-    texture_upload_pending: usize,
+    /// Bytes waiting to upload, textures and meshes together (ENG-121, Q-1653).
+    upload_pending: usize,
     entities: usize,
     effects: Option<(usize, u64)>,
     audio: Option<(usize, u64)>,
@@ -77,7 +78,7 @@ impl Gauges {
             process_resident: process_resident_bytes(),
             mesh: assets.mesh_counts(),
             texture: assets.texture_counts(),
-            texture_upload_pending: assets.texture_upload_pending_bytes(),
+            upload_pending: assets.upload_pending_bytes(),
             entities,
             effects: world.map(WorldScene::effect_counts),
             audio: world.and_then(WorldScene::voice_counts),
@@ -321,8 +322,8 @@ fn fields(samples: &[Sample], gauges: &Gauges) -> BTreeMap<String, String> {
         );
     }
     values.insert(
-        "render_texture_upload_pending_bytes".into(),
-        gauges.texture_upload_pending.to_string(),
+        "render_upload_pending_bytes".into(),
+        gauges.upload_pending.to_string(),
     );
     if let Some(bytes) = gauges.gpu_allocated {
         values.insert("memory_gpu_allocated_bytes".into(), bytes.to_string());
@@ -365,7 +366,7 @@ mod tests {
                 failed: 0,
             },
             texture: CacheCounts::default(),
-            texture_upload_pending: 7,
+            upload_pending: 7,
             entities: 3,
             effects: None,
             audio: None,
@@ -435,7 +436,7 @@ mod tests {
         assert_eq!(column("memory_gpu_allocated_bytes"), ["4096"; 3]);
         assert_eq!(column("assets_mesh_ready"), ["2"; 3]);
         assert_eq!(column("entities_store_size"), ["3"; 3]);
-        assert_eq!(column("render_texture_upload_pending_bytes"), ["7"; 3]);
+        assert_eq!(column("render_upload_pending_bytes"), ["7"; 3]);
         assert!(!rows[0].contains_key("memory_process_resident_bytes"));
     }
 

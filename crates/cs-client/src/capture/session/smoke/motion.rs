@@ -22,6 +22,9 @@ const MAX_KILLS: usize = 5;
 const KILL_TIMEOUT: Duration = Duration::from_secs(60);
 const LOOT_TIMEOUT: Duration = Duration::from_secs(5);
 const MONSTER_RADIUS_METRES: f32 = 40.0;
+const MODEL_TIMEOUT: Duration = Duration::from_secs(20);
+/// Measurement windows per action, when the server corrects the movement during a window.
+const MEASURE_ATTEMPTS: usize = 3;
 
 #[derive(Default)]
 pub(super) struct Measurements {
@@ -39,6 +42,17 @@ struct Travel {
     mismatched_frames: usize,
     expected_clips: Vec<String>,
     measured_clips: std::collections::BTreeSet<String>,
+    move_corrections: usize,
+    /// Earlier windows the server's `MoveCorrection` cut short; the window above replaced them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    corrected_attempts: Vec<CorrectedAttempt>,
+}
+
+#[derive(Serialize)]
+struct CorrectedAttempt {
+    measured_metres: f32,
+    mismatched_frames: usize,
+    move_corrections: usize,
 }
 
 impl Travel {
@@ -72,13 +86,7 @@ pub(super) fn walk_and_run(live: &mut Live<'_>, measurements: &mut Measurements)
         paced_frame(live)?;
         story_frames += 1;
     }
-    let own_id = own(&live.front)?.id;
-    for _ in 0..90 {
-        if live.renderer.scene.entity_clips(own_id).is_some() {
-            break;
-        }
-        paced_frame(live)?;
-    }
+    await_own_model(live)?;
     let stat = move_speed_stat(&live.front);
     let initial = live.front.world_player().and_then(|player| {
         player
@@ -100,7 +108,44 @@ pub(super) fn walk_and_run(live: &mut Live<'_>, measurements: &mut Measurements)
     ))
 }
 
+/// The expected clips come from the own model, which loads off the frame and first shows a placeholder that binds
+/// none. The step waits for the loaded model rather than for a number of frames.
+fn await_own_model(live: &mut Live<'_>) -> Result<()> {
+    let own_id = own(&live.front)?.id;
+    let deadline = Instant::now() + MODEL_TIMEOUT;
+    while live.renderer.scene.entity_clips(own_id).is_none() {
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "the own character's model did not load within {} s of entry",
+                MODEL_TIMEOUT.as_secs()
+            )
+            .into());
+        }
+        paced_frame(live)?;
+    }
+    Ok(())
+}
+
+/// A server tick that runs late drops the move reports above its per-tick cap (ARCH-082) and corrects the next one
+/// as too far (WLD-010). The correction places the character back and stops it for a frame, so that window no longer
+/// measures the client's walk or run; it is measured again.
 fn travel(live: &mut Live<'_>, run: bool, seconds: u16, expected_mps: f32) -> Result<Travel> {
+    let mut corrected = Vec::new();
+    loop {
+        let mut sample = travel_window(live, run, seconds, expected_mps)?;
+        if sample.move_corrections == 0 || corrected.len() + 1 >= MEASURE_ATTEMPTS {
+            sample.corrected_attempts = corrected;
+            return Ok(sample);
+        }
+        corrected.push(CorrectedAttempt {
+            measured_metres: sample.measured_metres,
+            mismatched_frames: sample.mismatched_frames,
+            move_corrections: sample.move_corrections,
+        });
+    }
+}
+
+fn travel_window(live: &mut Live<'_>, run: bool, seconds: u16, expected_mps: f32) -> Result<Travel> {
     set_run(live, run)?;
     let action = if run { "run" } else { "walk" };
     let mut bindings = Bindings::new(Some(&live.front.content.profile), 0);
@@ -126,8 +171,11 @@ fn travel(live: &mut Live<'_>, run: bool, seconds: u16, expected_mps: f32) -> Re
         mismatched_frames: 0,
         expected_clips,
         measured_clips: Default::default(),
+        move_corrections: 0,
+        corrected_attempts: Vec::new(),
     };
     let chord = binding(&live.front.content.profile, "move_forward")?;
+    take_corrections(live);
     queue_chord(live, &chord, ButtonState::Pressed)?;
     let mut previous = own(&live.front)?.motion.displayed.position;
     for _ in 0..frames {
@@ -137,6 +185,7 @@ fn travel(live: &mut Live<'_>, run: bool, seconds: u16, expected_mps: f32) -> Re
         let delta = current - previous;
         sample.measured_metres += delta.x.hypot(delta.z);
         previous = current;
+        sample.move_corrections += take_corrections(live);
         let main = live.renderer.scene.entity_clips(own_id).map(|(main, _)| main);
         sample.mismatched_frames += usize::from(main.is_none_or(|clip| !expected.contains(&clip)));
         let name = main
@@ -150,17 +199,31 @@ fn travel(live: &mut Live<'_>, run: bool, seconds: u16, expected_mps: f32) -> Re
 }
 
 fn set_run(live: &mut Live<'_>, run: bool) -> Result<()> {
-    if live
-        .front
-        .world_controls()
-        .ok_or("world controls unavailable")?
-        .mover
-        .running
-        != run
-    {
+    let running = |live: &Live<'_>| -> Result<bool> {
+        Ok(live
+            .front
+            .world_controls()
+            .ok_or("world controls unavailable")?
+            .mover
+            .running)
+    };
+    if running(live)? != run {
         press_action(live, "toggle_run")?;
     }
+    if running(live)? != run {
+        return Err(format!("run mode stayed {} after toggle_run", !run).into());
+    }
     Ok(())
+}
+
+/// The `MoveCorrection`s received since the last world sample was taken.
+fn take_corrections(live: &Live<'_>) -> usize {
+    live.link
+        .borrow_mut()
+        .take_world_sample()
+        .iter()
+        .filter(|message| matches!(message, ServerMessage::MoveCorrection { .. }))
+        .count()
 }
 
 fn own(front: &FrontRuntime) -> Result<&Entity> {
@@ -751,6 +814,8 @@ fn measure_speed_skill(
     }
     let mut held_after_buff = Vec::new();
     let mut run_frames = Vec::new();
+    let mut run_corrections = 0;
+    let mut corrected_runs = Vec::new();
     let buff_seen =
         received.is_some_and(|value| value as f32 > baseline) && (clip_free || cast_clip.is_some());
     if buff_seen {
@@ -766,14 +831,27 @@ fn measure_speed_skill(
         if !movement_held(&live.front)? {
             set_run(live, true)?;
             let forward = binding(&live.front.content.profile, "move_forward")?;
-            queue_chord(live, &forward, ButtonState::Pressed)?;
-            previous = own(&live.front)?.motion.displayed.position;
-            for _ in 0..(RATE * 2.0) as usize {
+            // As in step 2, a window the server corrected is measured again.
+            for attempt in 1..=MEASURE_ATTEMPTS {
+                run_frames.clear();
+                run_corrections = 0;
+                take_corrections(live);
+                queue_chord(live, &forward, ButtonState::Pressed)?;
+                previous = own(&live.front)?.motion.displayed.position;
+                for _ in 0..(RATE * 2.0) as usize {
+                    paced_frame(live)?;
+                    run_frames.push(speed_frame(&live.front, &mut previous)?);
+                    run_corrections += take_corrections(live);
+                }
+                queue_chord(live, &forward, ButtonState::Released)?;
                 paced_frame(live)?;
-                run_frames.push(speed_frame(&live.front, &mut previous)?);
+                if run_corrections == 0 || attempt == MEASURE_ATTEMPTS {
+                    break;
+                }
+                let (metres, seconds) = distance_and_time(run_frames.iter());
+                corrected_runs
+                    .push(json!({"metres": metres, "seconds": seconds, "move_corrections": run_corrections}));
             }
-            queue_chord(live, &forward, ButtonState::Released)?;
-            paced_frame(live)?;
         }
     }
     let (metres, seconds) = distance_and_time(run_frames.iter());
@@ -795,7 +873,8 @@ fn measure_speed_skill(
         "expected_move_speed": expected_stat, "baseline_mps": baseline_mps, "expected_mps": expected_mps,
         "measured_mps": speed, "steady_mps": steady_speed, "still_frames": still,
         "held_after_buff_frames": held_after_buff.len(), "cast_frames": cast_frames,
-        "held_after_buff": held_after_buff, "run_frames": run_frames}),
+        "held_after_buff": held_after_buff, "run_frames": run_frames, "run_move_corrections": run_corrections,
+        "corrected_runs": corrected_runs}),
     ))
 }
 

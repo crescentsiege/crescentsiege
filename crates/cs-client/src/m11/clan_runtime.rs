@@ -1051,11 +1051,8 @@ impl FrontRuntime {
         if !self.world_connected || self.screen != Screen::World {
             return false;
         }
-        match self.port.send_m11(request) {
-            Ok(()) => {
-                self.count_sent();
-                true
-            }
+        match self.queue_message(crate::front::session::OutboxMessage::M11(request)) {
+            Ok(()) => true,
             Err(error) => {
                 tracing::warn!(%error, "clan request failed");
                 false

@@ -1021,6 +1021,8 @@ fn t_wkc_01_siege_missing_approval_wait_timeout_and_sparse_replies() {
         "btn_application_cancel",
     );
     click(&mut front, &mut clock, "confirm_box", "btn_ok");
+    // The cancel's reply asks for the list again, sent at F8 of that frame (ENG-094); the list arrives next frame.
+    clock.run(&mut front);
     assert_eq!(text(&front, "siege_applicants", "text_money"), "");
     assert_eq!(text(&front, "siege_applicants", "text_date"), "No schedule");
     let ControlState::List(list) = &node(window(&front, "siege_applicants"), "list_knights").control else {

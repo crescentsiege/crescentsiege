@@ -239,6 +239,8 @@ impl BenchmarkPlayback<'_> {
 struct Part {
     id: AssetId,
     asset: Arc<PartAsset>,
+    /// The hold on the part's `part` entry, with a host's asset manager (Q-1657): kept, never read.
+    _entry: Option<crate::assets::manager::Handle<()>>,
     textures: Vec<Textures>,
     views: Vec<MaterialViews>,
     /// The wear overlay (ITM-077), drawn as the second texture stage (CHR-022).
@@ -262,12 +264,9 @@ pub(super) struct PartAsset {
 }
 
 impl PartAsset {
-    fn load(assets: &Assets, id: &AssetId, skeleton: &Skeleton) -> Result<Self> {
-        let source = part::read(&assets.read(id.as_str(), AssetKind::Part)?)?;
-        let issues = source.check_skeleton(skeleton);
-        if !issues.is_empty() {
-            return Err(format!("{id} does not match the character skeleton: {issues:?}").into());
-        }
+    /// Parses a part's bytes and uploads its primitives (CHR-020).
+    fn prepare(assets: &Assets, bytes: Vec<u8>) -> Result<Self> {
+        let source = part::read(&bytes)?;
         let gpu = GpuCharacterPart::with_colour_pipeline(
             &assets.gpu,
             &source,
@@ -275,15 +274,100 @@ impl PartAsset {
         )?;
         Ok(Self { source, gpu })
     }
+
+    /// What its `part` entry is charged, to the `mesh` budget (ENG-060, Q-1657): the GPU memory its primitives'
+    /// buffers were allocated with, and the CPU data it keeps once ready: its value, its part data (kept whole for
+    /// picking and debug drawing) and the uploaded part's materials.
+    fn charge(&self) -> u64 {
+        [
+            self.gpu.gpu_bytes(),
+            size_of::<Self>() as u64,
+            part_data_bytes(&self.source),
+            cs_render::mesh::materials_bytes(self.gpu.materials()),
+        ]
+        .into_iter()
+        .fold(0, u64::saturating_add)
+    }
+
+    /// The part `id`, an entry of the host's asset manager when it has one (Q-1657), checked against `skeleton`. A
+    /// part still alive is shared, not read again.
+    fn load(
+        assets: &mut Assets,
+        id: &AssetId,
+        skeleton: &Skeleton,
+    ) -> Result<(Arc<Self>, Option<crate::assets::manager::Handle<()>>)> {
+        let (asset, entry) = assets.part(id, Self::prepare, Self::charge)?;
+        let issues = asset.source.check_skeleton(skeleton);
+        if !issues.is_empty() {
+            return Err(format!("{id} does not match the character skeleton: {issues:?}").into());
+        }
+        Ok((asset, entry))
+    }
+}
+
+/// What a part's data holds beyond its own size (ENG-060, Q-1657): its joints' names and records, its materials,
+/// and every LOD's primitives' attribute, influence and index arrays.
+fn part_data_bytes(part: &PartData) -> u64 {
+    fn list<T>(values: &[T]) -> u64 {
+        (values.len() as u64).saturating_mul(size_of::<T>() as u64)
+    }
+    fn optional<T>(values: Option<&Vec<T>>) -> u64 {
+        values.map_or(0, |values| list(values))
+    }
+    let joints = list(&part.joints)
+        + part
+            .joints
+            .iter()
+            .map(|joint| joint.name.as_ref().map_or(0, |name| name.len() as u64))
+            .sum::<u64>();
+    let primitives = part.lods.iter().flatten().map(|primitives| {
+        list(primitives)
+            + primitives
+                .iter()
+                .map(|primitive| {
+                    let indices = match &primitive.indices {
+                        cs_formats::mesh::Indices::None => 0,
+                        cs_formats::mesh::Indices::U16(indices) => list(indices),
+                        cs_formats::mesh::Indices::U32(indices) => list(indices),
+                    };
+                    list(&primitive.positions)
+                        + optional(primitive.normals.as_ref())
+                        + optional(primitive.normal_scales.as_ref())
+                        + optional(primitive.uv0.as_ref())
+                        + optional(primitive.uv1.as_ref())
+                        + optional(primitive.colors.as_ref())
+                        + list(&primitive.joints)
+                        + primitive.joints.iter().map(|set| list(set)).sum::<u64>()
+                        + list(&primitive.weights)
+                        + primitive.weights.iter().map(|set| list(set)).sum::<u64>()
+                        + indices
+                })
+                .sum::<u64>()
+    });
+    [joints, cs_render::mesh::materials_bytes(&part.materials)]
+        .into_iter()
+        .chain(primitives)
+        .fold(0, u64::saturating_add)
 }
 
 impl Part {
     fn load(assets: &mut Assets, id: AssetId, skeleton: &Skeleton) -> Result<Self> {
-        let asset = Arc::new(PartAsset::load(assets, &id, skeleton)?);
-        Self::with_asset(assets, id, asset)
+        let (asset, entry) = PartAsset::load(assets, &id, skeleton)?;
+        Self::with_asset(assets, id, asset, entry)
     }
 
-    fn with_asset(assets: &mut Assets, id: AssetId, asset: Arc<PartAsset>) -> Result<Self> {
+    /// A part of a scene's shared cache (ENT-026), whose `part` entry is requested again for this holder (Q-1657).
+    fn shared(assets: &mut Assets, id: AssetId, asset: Arc<PartAsset>) -> Result<Self> {
+        let entry = assets.hold_part(&id, &asset, PartAsset::charge);
+        Self::with_asset(assets, id, asset, entry)
+    }
+
+    fn with_asset(
+        assets: &mut Assets,
+        id: AssetId,
+        asset: Arc<PartAsset>,
+        entry: Option<crate::assets::manager::Handle<()>>,
+    ) -> Result<Self> {
         let textures = asset
             .gpu
             .materials()
@@ -293,6 +377,7 @@ impl Part {
         Ok(Self {
             id,
             asset,
+            _entry: entry,
             textures,
             views: Vec::new(),
             overlay: None,
@@ -678,6 +763,9 @@ pub struct Character {
     lod: LodOverride,
     /// ANI-050 (Q-1642): the update step simulates the cloak (`update_cloak`); the draw only draws it.
     cloak_in_update: bool,
+    /// ENG-012, ENG-013, ANI-050: a host's own update step advances this character's controllers and pulse clock
+    /// (`update_preview`, or `update_staged` beside the host's own clip steps); the draw only poses it.
+    preview_in_update: bool,
     pub cloaks: bool,
     pub trails: bool,
 }
@@ -782,8 +870,17 @@ impl Character {
             let Some(shared) = shared_parts.as_deref_mut() else {
                 return Part::load(assets, id, skeleton);
             };
-            let asset = loader::shared(shared, &id, |id| PartAsset::load(assets, id, skeleton))?;
-            Part::with_asset(assets, id, asset)
+            let mut loaded = None;
+            let asset = loader::shared(shared, &id, |id| {
+                PartAsset::load(assets, id, skeleton).map(|(asset, entry)| {
+                    loaded = Some(entry);
+                    asset
+                })
+            })?;
+            match loaded {
+                Some(entry) => Part::with_asset(assets, id, asset, entry),
+                None => Part::shared(assets, id, asset),
+            }
         };
         for (slot, part) in part_ids {
             parts.set(slot, || {
@@ -959,6 +1056,7 @@ impl Character {
             playback: PlaybackControls::new(seek_speed),
             lod: LodOverride::default(),
             cloak_in_update: false,
+            preview_in_update: false,
             cloaks: true,
             trails: true,
         })
@@ -1531,6 +1629,16 @@ impl Character {
         Ok(())
     }
 
+    /// How many random words each instance of the character's attached effect plugs has drawn, in attachment order.
+    #[cfg(test)]
+    pub(crate) fn effect_plug_random_draws(&self) -> Vec<u64> {
+        self.world_effect
+            .iter()
+            .flat_map(|effect| &effect.plugs)
+            .flat_map(|plug| plug.instances().map(|instance| instance.random_draws()))
+            .collect()
+    }
+
     /// Where the character's effect attachments follow it: the placement of the pose they last took, if it has any.
     pub fn effect_pose(&self) -> Option<Mat4> {
         self.world_effect.as_ref().map(|effect| effect.placement)
@@ -2014,6 +2122,57 @@ impl Character {
         self.cloak_in_update = true;
     }
 
+    /// ENG-013, ANI-050: the update step of a host that ticks a preview character itself (`cs-viewer` at F6), for a
+    /// character no entity update reaches. Advances the animation controllers and the pulse clock (ITM-087) by
+    /// `elapsed`, then simulates the cloak once at the update LOD (`update_cloak`). A preview character has no
+    /// movement state; its cloak moves as a walking character's. From then on the draw only poses and draws it.
+    /// Returns the update LOD; a culled character (None) simulates no cloak.
+    ///
+    /// # Errors
+    /// Returns an error when the controllers cannot advance or a cloak's step fails.
+    pub fn update_preview(
+        &mut self,
+        assets: &Assets,
+        view: &View,
+        placement: Placement,
+        elapsed: Duration,
+    ) -> Result<Option<usize>> {
+        let seconds = elapsed.as_secs_f32();
+        self.animation
+            .with_dependent_mut(|source, runtime| self.playback.advance(runtime, &source.clips, seconds))?;
+        self.update_staged(assets, view, placement, elapsed)
+    }
+
+    /// ENG-012 (Q-1655), ANI-050: the update step of a scene that places a character and steps its clips itself
+    /// (the character-selection scene, whose screen steps the slot and creation clips at F6): advances the pulse
+    /// clock (ITM-087) by `elapsed`, then simulates the cloak once at the update LOD (`update_cloak`), with the
+    /// character's facing. Such a character has no movement state; its cloak moves as a walking character's, as a
+    /// preview's does. From then on the draw only poses and draws it. Returns the update LOD; a culled character
+    /// (None) simulates no cloak.
+    ///
+    /// # Errors
+    /// Returns an error when a cloak's step fails.
+    pub fn update_staged(
+        &mut self,
+        assets: &Assets,
+        view: &View,
+        placement: Placement,
+        elapsed: Duration,
+    ) -> Result<Option<usize>> {
+        self.hold_preview();
+        self.pulse
+            .advance(elapsed.as_secs_f32(), assets.profile.items.emissive_timing());
+        self.update_cloak(assets, view, placement, Movement::Walk, elapsed)
+    }
+
+    /// Leaves the controllers, the pulse clock and the cloak to the host's update step (`update_preview` or
+    /// `update_staged`) from now on, so that a draw advances none of them, even before that step has first reached
+    /// the character.
+    pub fn hold_preview(&mut self) {
+        self.preview_in_update = true;
+        self.cloak_in_update = true;
+    }
+
     /// Each cloak's simulated vertex positions, in plug order.
     #[must_use]
     pub fn cloak_positions(&self) -> Vec<Vec<[f32; 3]>> {
@@ -2059,13 +2218,15 @@ impl Character {
         let cpu = bench.as_ref().map(|bench| bench.cpu);
         let span = CpuStage::CharacterLod.start(cpu);
         // ITM-087 (Q-1625): an entity's pulse clock runs in the entity update step, drawn or not
-        // (`advance_entity_pulse`); a preview character has no update step and runs it as it draws.
-        if !self.live_entity {
+        // (`advance_entity_pulse`), and a ticked preview's or scene character's in its host's (`update_preview`,
+        // `update_staged`); a preview character with no update step runs it as it draws.
+        if !self.live_entity && !self.preview_in_update {
             self.pulse
                 .advance(view.elapsed.as_secs_f32(), assets.profile.items.emissive_timing());
         }
         let mut placement = placement;
         placement.scale *= Vec3::from(self.descriptor.scale);
+        let advance_playback = !self.preview_in_update;
         let source = self.animation.borrow_owner();
         let draw_lod = self
             .draw_lod(assets, view, placement)
@@ -2189,8 +2350,11 @@ impl Character {
                 )
             }),
             None => self.animation.with_dependent_mut(|source, animation| {
-                self.playback
-                    .advance(animation, &source.clips, view.elapsed.as_secs_f32())?;
+                // ANI-050: a ticked preview's controllers advanced in its host's update (`update_preview`).
+                if advance_playback {
+                    self.playback
+                        .advance(animation, &source.clips, view.elapsed.as_secs_f32())?;
+                }
                 let clip = animation.upper().unwrap_or(animation.main()).clip;
                 let frame = self.playback.frame(animation);
                 let main_clip = animation.main().clip;

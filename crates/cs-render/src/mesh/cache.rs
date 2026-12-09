@@ -12,8 +12,11 @@ use cs_formats::mesh::{Bounds, Indices, Material, MeshAsset, MeshError, Progress
 
 use crate::ColourPipeline;
 
+use super::ledger::{MeshHold, MeshKeeper, MeshLedger};
 use super::{GpuIndices, GpuMesh, GpuMeshAsset, GpuPrimitive, MeshVertexLayout, layout::pack_vertices};
-use crate::resources::{AssetId, ResourceCache, UploadBudget, UploadQueue, UploadSizeError};
+use crate::resources::{
+    AssetId, LoadJob, ResourceCache, Scheduled, UploadBudget, UploadQueue, UploadSizeError,
+};
 use crate::settings::DEFAULT_UPLOAD_BUDGET;
 use crate::{GpuDevice, RenderError, RenderSettings};
 
@@ -49,6 +52,13 @@ pub enum MeshLoadError {
     Worker(#[source] std::io::Error),
     #[error("mesh worker disconnected")]
     Disconnected,
+    /// The mesh's job was dropped before it ran: a held load released, a cancelled task, a pool that has quit
+    /// (ENG-046, ENG-131).
+    #[error("the mesh's load was dropped before it ran")]
+    Dropped,
+    /// The host refused the mesh's request: it has no entry (ENG-065's `limit`), so it is never read.
+    #[error("the mesh's request was refused")]
+    Refused,
     #[error("mesh {0} is still loading but nothing is pending for it")]
     Stalled(AssetId),
     #[error("{operation} did not finish within {timeout:?}")]
@@ -76,69 +86,115 @@ pub enum MeshLoadState {
 }
 
 #[derive(Debug)]
-struct MeshSlot {
-    id: AssetId,
+pub(super) struct MeshSlot {
+    pub(super) id: AssetId,
     gpu: GpuDevice,
     pending: Mutex<Option<PendingUpload>>,
     result: OnceLock<Result<GpuMeshAsset, MeshLoadError>>,
 }
 
 impl MeshSlot {
-    fn fail(&self, error: MeshLoadError) {
-        tracing::error!(asset = %self.id, %error, "mesh load failed");
-        let _ = self.result.set(Err(error));
-    }
-}
-
-/// A live user of a mesh asset. Cache entries and queued work hold weak references.
-#[derive(Debug, Clone)]
-pub struct MeshHandle(Arc<MeshSlot>);
-
-impl MeshHandle {
-    pub(super) fn gpu(&self) -> &GpuDevice {
-        &self.0.gpu
-    }
-
-    pub fn id(&self) -> &AssetId {
-        &self.0.id
-    }
-
-    pub fn shares_resource(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-
-    pub fn state(&self) -> MeshLoadState {
-        match self.0.result.get() {
+    fn state(&self) -> MeshLoadState {
+        match self.result.get() {
             None => MeshLoadState::Loading,
             Some(Ok(_)) => MeshLoadState::Ready,
             Some(Err(_)) => MeshLoadState::Failed,
         }
     }
+}
+
+/// A live user of a mesh asset. Cache entries and queued work hold weak references; in a cache with a
+/// [`MeshLedger`], dropping the last handle makes the mesh's asset entry unreferenced, and the mesh stays for the
+/// entry's keep time (ENG-062).
+#[derive(Debug, Clone)]
+pub struct MeshHandle {
+    slot: Arc<MeshSlot>,
+    /// The request's hold on the mesh's asset entry, in a cache with a ledger: kept, never read.
+    _hold: Option<MeshHold>,
+}
+
+impl MeshHandle {
+    pub(super) fn gpu(&self) -> &GpuDevice {
+        &self.slot.gpu
+    }
+
+    pub fn id(&self) -> &AssetId {
+        &self.slot.id
+    }
+
+    pub fn shares_resource(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.slot, &other.slot)
+    }
+
+    pub fn state(&self) -> MeshLoadState {
+        self.slot.state()
+    }
 
     /// Borrows the shared geometry once all of its bytes have been uploaded.
     pub fn asset(&self) -> Option<&GpuMeshAsset> {
-        self.0.result.get()?.as_ref().ok()
+        self.slot.result.get()?.as_ref().ok()
     }
 
     pub fn error(&self) -> Option<&MeshLoadError> {
-        self.0.result.get()?.as_ref().err()
+        self.slot.result.get()?.as_ref().err()
     }
 }
 
-/// Asset-ID resource cache with worker-thread decoding and budgeted GPU uploads.
+/// The host's asset manager, whose entries a cache's meshes are (ENG-050).
+struct Ledger(Box<dyn MeshLedger>);
+
+impl fmt::Debug for Ledger {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MeshLedger")
+    }
+}
+
+/// A mesh's decoded asset or its failure, for its slot.
+type MeshResult = (Weak<MeshSlot>, Result<PreparedAsset, MeshLoadError>);
+
+type MeshLoader = Arc<dyn Fn(&AssetId) -> Result<Vec<u8>, String> + Send + Sync>;
+
+/// What a mesh job needs besides its slot: the byte loader, the device's buffer limit and the colour pipeline.
+#[derive(Clone)]
+struct Decoder {
+    loader: MeshLoader,
+    max_buffer_size: u64,
+    colour_pipeline: ColourPipeline,
+}
+
+impl fmt::Debug for Decoder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Decoder")
+            .field("max_buffer_size", &self.max_buffer_size)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Asset-ID resource cache with worker-thread decoding and budgeted GPU uploads. Its loads run on the host's pool
+/// when its ledger takes them (ENG-040), else on a worker thread of its own, `mesh-worker`, started by its first
+/// load.
 #[derive(Debug)]
 pub struct MeshCache {
     gpu: GpuDevice,
     config: MeshCacheConfig,
     slots: ResourceCache<MeshSlot>,
-    waiting: VecDeque<Weak<MeshSlot>>,
-    requests: Sender<AssetId>,
-    results: Receiver<Result<PreparedAsset, MeshLoadError>>,
+    decoder: Decoder,
+    /// The cache's own worker, which runs its jobs in request order; `None` until a job first needs it.
+    worker: Option<Sender<LoadJob>>,
+    /// Where every job reports, whichever thread runs it.
+    events: Sender<MeshResult>,
+    results: Receiver<MeshResult>,
     /// A worker result received by [`MeshCache::wait_for_worker`] and not yet applied.
-    received: Option<Result<PreparedAsset, MeshLoadError>>,
-    decoding: Option<Weak<MeshSlot>>,
+    received: Option<MeshResult>,
+    /// Jobs whose results the cache has not applied yet, the one in `received` included.
+    in_flight: usize,
     uploading: Option<Weak<MeshSlot>>,
-    worker_disconnected: bool,
+    /// Bytes written by [`Self::upload_frame`], with the cache's own budget rather than the frame's, since
+    /// [`Self::take_unbudgeted_bytes`] (ENG-121).
+    unbudgeted: usize,
+    /// The host's asset manager, whose entries the meshes are (ENG-050); `None` for a cache of its own, whose meshes
+    /// go when their last handle does.
+    ledger: Option<Ledger>,
 }
 
 impl MeshCache {
@@ -166,44 +222,72 @@ impl MeshCache {
         }
         gpu.check_health()?;
         let max_buffer_size = gpu.device().limits().max_buffer_size;
-        let (requests, work) = mpsc::channel();
-        let (result, results) = mpsc::channel();
-        // The worker exits when the cache drops. A blocked caller-supplied loader
-        // cannot hold up cache destruction or keep a mesh handle alive.
-        thread::Builder::new()
-            .name("mesh-worker".into())
-            .spawn(move || {
-                while let Ok(id) = work.recv() {
-                    // A panicking loader or decoder still reports back, so the cache never
-                    // waits on a job that cannot finish.
-                    let prepared = catch_unwind(AssertUnwindSafe(|| {
-                        loader(&id)
-                            .map_err(|error| MeshLoadError::Loader(error.to_string()))
-                            .and_then(|bytes| PreparedAsset::new(&bytes, max_buffer_size, colour_pipeline))
-                    }))
-                    .unwrap_or_else(|panic| {
-                        Err(MeshLoadError::Loader(crate::texture::panic_message(
-                            panic.as_ref(),
-                        )))
-                    });
-                    if result.send(prepared).is_err() {
-                        break;
-                    }
-                }
-            })
-            .map_err(MeshLoadError::Worker)?;
+        let (events, results) = mpsc::channel();
         Ok(Self {
             gpu,
             config,
             slots: ResourceCache::default(),
-            waiting: VecDeque::new(),
-            requests,
+            decoder: Decoder {
+                loader: Arc::new(move |id: &AssetId| loader(id).map_err(|error| error.to_string())),
+                max_buffer_size,
+                colour_pipeline,
+            },
+            worker: None,
+            events,
             results,
             received: None,
-            decoding: None,
+            in_flight: 0,
             uploading: None,
-            worker_disconnected: false,
+            unbudgeted: 0,
+            ledger: None,
         })
+    }
+
+    /// Makes every mesh requested from now on an entry of the host's asset manager (ENG-050): its handles hold the
+    /// entry, the entry keeps the mesh resident for its keep time once unreferenced (ENG-062) and frees its GPU
+    /// buffers when released, and each mesh's end is reported, resident with its GPU bytes (ENG-060) or failed. A
+    /// mesh requested before keeps going when its last handle does until it is requested again.
+    pub fn set_ledger(&mut self, ledger: Box<dyn MeshLedger>) {
+        self.ledger = Some(Ledger(ledger));
+    }
+
+    /// The cache's own worker threads, `mesh-worker`: 1 once a job has needed it, 0 until then, and for good in a cache
+    /// whose ledger runs its jobs on the host's pool (ENG-040).
+    pub fn worker_count(&self) -> usize {
+        usize::from(self.worker.is_some())
+    }
+
+    /// Whether the meshes are entries of the host's asset manager ([`Self::set_ledger`]).
+    pub fn is_managed(&self) -> bool {
+        self.ledger.is_some()
+    }
+
+    /// The request's hold on `slot`'s entry, in a cache with a ledger. A new entry for a slot that has already
+    /// finished (one requested before the ledger, or one whose entry was released while a handle kept it) is told at
+    /// once how it ended.
+    fn enter(&mut self, slot: &Arc<MeshSlot>) -> Option<MeshHold> {
+        let Ledger(ledger) = self.ledger.as_mut()?;
+        let entry = ledger.request(&slot.id, MeshKeeper::new(slot));
+        if entry.new {
+            match slot.result.get() {
+                Some(Ok(asset)) => ledger.resident(&slot.id, asset),
+                Some(Err(error)) => ledger.failed(&slot.id, error),
+                None => {}
+            }
+        }
+        Some(entry.hold)
+    }
+
+    /// `slot`'s load failed with `error`: its holders draw nothing (ENG-056). A managed mesh's failure is told to its
+    /// entry and logged by the asset manager, once per ID with its reason (ENG-055); a mesh of a cache of its own is
+    /// logged here.
+    fn fail(&mut self, slot: &MeshSlot, error: MeshLoadError) {
+        if let Some(Ledger(ledger)) = &mut self.ledger {
+            ledger.failed(&slot.id, &error);
+        } else {
+            tracing::error!(asset = %slot.id, %error, "mesh load failed");
+        }
+        let _ = slot.result.set(Err(error));
     }
 
     pub fn config(&self) -> MeshCacheConfig {
@@ -213,7 +297,7 @@ impl MeshCache {
     pub fn counts(&self) -> crate::resources::CacheCounts {
         let mut counts = crate::resources::CacheCounts::default();
         for slot in self.slots.live() {
-            match MeshHandle(slot).state() {
+            match slot.state() {
                 MeshLoadState::Loading => counts.loading += 1,
                 MeshLoadState::Ready => counts.ready += 1,
                 MeshLoadState::Failed => counts.failed += 1,
@@ -240,12 +324,12 @@ impl MeshCache {
 
     pub fn prune(&mut self) {
         self.slots.prune();
-        self.waiting.retain(|slot| slot.strong_count() > 0);
     }
 
     pub fn load(&mut self, id: AssetId) -> MeshHandle {
         if let Some(slot) = self.slots.get(&id) {
-            return MeshHandle(slot);
+            let hold = self.enter(&slot);
+            return MeshHandle { slot, _hold: hold };
         }
         let Ok(slot) = self.slots.get_or_try_insert_with(id.clone(), || {
             Ok::<_, Infallible>(MeshSlot {
@@ -255,20 +339,18 @@ impl MeshCache {
                 result: OnceLock::new(),
             })
         });
-        self.waiting.push_back(Arc::downgrade(&slot));
-        self.dispatch();
-        MeshHandle(slot)
+        let hold = self.enter(&slot);
+        self.schedule(&slot);
+        MeshHandle { slot, _hold: hold }
     }
 
-    /// True while a load is being decoded, waiting for the worker or uploading.
+    /// True while a load is waiting for a worker, being decoded, or uploading.
     pub fn has_pending_work(&self) -> bool {
-        self.decoding.is_some()
-            || self.received.is_some()
+        self.in_flight > 0
             || self
                 .uploading
                 .as_ref()
                 .is_some_and(|slot| slot.strong_count() > 0)
-            || self.waiting.iter().any(|slot| slot.strong_count() > 0)
     }
 
     /// Blocks the calling thread, without spinning, until the worker finishes the asset it is
@@ -286,7 +368,7 @@ impl MeshCache {
         {
             return Ok(true);
         }
-        if self.decoding.is_none() {
+        if self.in_flight == 0 {
             return Ok(false);
         }
         match self.results.recv_timeout(timeout) {
@@ -298,10 +380,8 @@ impl MeshCache {
                 operation: "waiting for the mesh worker",
                 timeout,
             }),
-            Err(RecvTimeoutError::Disconnected) => {
-                self.received = Some(Err(MeshLoadError::Disconnected));
-                Ok(true)
-            }
+            // The cache holds a sender, so this never happens.
+            Err(RecvTimeoutError::Disconnected) => Err(MeshLoadError::Disconnected),
         }
     }
 
@@ -346,13 +426,41 @@ impl MeshCache {
     /// recording the frame and submit the frame on the same queue. Never blocks; see
     /// [`Self::wait_for_worker`] for waiting between frames without spinning.
     pub fn upload_frame(&mut self) -> Result<usize, MeshLoadError> {
-        self.upload_frame_within(&mut UploadBudget::new(self.config.upload_budget))
+        let written = self.upload_frame_within(&mut UploadBudget::new(self.config.upload_budget))?;
+        self.unbudgeted = self.unbudgeted.saturating_add(written);
+        Ok(written)
+    }
+
+    /// The bytes [`Self::upload_frame`] wrote since the last call, outside any frame's shared budget: a blocking
+    /// load's uploads ([`Self::finish`]). A host that counts its frames' uploads adds them to the frame's figure
+    /// (ENG-121, Q-1653).
+    pub fn take_unbudgeted_bytes(&mut self) -> usize {
+        std::mem::take(&mut self.unbudgeted)
+    }
+
+    /// Bytes waiting to be written to the GPU: what is left of the mesh being uploaded and the whole of a decoded
+    /// mesh the cache has received from its worker and not yet started (ENG-121's pending upload bytes). A mesh the
+    /// worker has not handed over yet is not counted.
+    pub fn upload_pending_bytes(&self) -> usize {
+        let uploading = self.uploading.as_ref().and_then(Weak::upgrade).map_or(0, |slot| {
+            slot.pending
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .as_ref()
+                .map_or(0, PendingUpload::remaining_bytes)
+        });
+        let received = match &self.received {
+            Some((_, Ok(prepared))) => prepared.upload_bytes(),
+            _ => 0,
+        };
+        uploading.saturating_add(received)
     }
 
     /// As [`Self::upload_frame`], drawing from `frame`, the frame's one upload budget that the frame's other uploads
     /// share (REN-003, ENG-048, Q-1650). A mesh is written in aligned parts, each cut to what the frame has left, so
     /// every part fits whole and the rest of the mesh waits for the next frame; below one aligned write it collects
-    /// nothing, and the next frame does.
+    /// nothing, and the next frame does. A mesh whose write fails fails with [`MeshLoadError::Upload`], and the frame
+    /// goes on with the next mesh; only a lost device ends the frame with an error.
     pub fn upload_frame_within(&mut self, frame: &mut UploadBudget) -> Result<usize, MeshLoadError> {
         self.gpu.check_health()?;
         let limit = frame.left();
@@ -364,13 +472,31 @@ impl MeshCache {
             };
             let mut pending = slot.pending.lock().unwrap_or_else(|err| err.into_inner());
             if let Some(upload) = pending.as_mut() {
-                remaining -= upload.write_frame(self.gpu.queue(), remaining)?;
-                if !upload.buffers.is_empty() {
-                    break;
+                match upload.write_frame(self.gpu.queue(), remaining) {
+                    Ok(written) => {
+                        remaining -= written;
+                        if !upload.buffers.is_empty() {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        // A write the upload refuses fails the mesh, which writes nothing more: its buffers are
+                        // freed, its holders draw nothing and its entry is told (ENG-051, ENG-055, ENG-056). The
+                        // frame's other uploads go on.
+                        *pending = None;
+                        drop(pending);
+                        self.uploading = None;
+                        self.fail(&slot, MeshLoadError::Upload(error));
+                        continue;
+                    }
                 }
             }
             if let Some(upload) = pending.take() {
-                let _ = slot.result.set(Ok(upload.asset));
+                // ENG-060, Q-1657: the entry is charged its GPU buffers and the CPU data the asset keeps.
+                let ready = slot.result.get_or_init(|| Ok(upload.asset));
+                if let (Some(Ledger(ledger)), Ok(asset)) = (&mut self.ledger, ready) {
+                    ledger.resident(&slot.id, asset);
+                }
             }
             self.uploading = None;
         }
@@ -379,47 +505,111 @@ impl MeshCache {
         Ok(limit - remaining)
     }
 
-    fn dispatch(&mut self) {
-        while self.decoding.is_none()
-            && let Some(pending) = self.waiting.pop_front()
-        {
-            let Some(slot) = pending.upgrade() else { continue };
-            if self.worker_disconnected || self.requests.send(slot.id.clone()).is_err() {
-                self.worker_disconnected = true;
-                slot.fail(MeshLoadError::Disconnected);
-            } else {
-                self.decoding = Some(pending);
+    /// Runs `slot`'s load: on the host's pool when the ledger takes it (ENG-040, ENG-042), else on the cache's own
+    /// worker. A load the ledger refuses (a request without an entry, ENG-065's `limit`) fails at once, unread.
+    fn schedule(&mut self, slot: &Arc<MeshSlot>) {
+        let job = self.job(slot);
+        let job = match &mut self.ledger {
+            Some(Ledger(ledger)) => match ledger.load(&slot.id, job) {
+                Scheduled::Taken => {
+                    self.in_flight += 1;
+                    return;
+                }
+                Scheduled::Refused(job) => {
+                    job.forget();
+                    let _ = slot.result.set(Err(MeshLoadError::Refused));
+                    return;
+                }
+                Scheduled::Own(job) => job,
+            },
+            None => job,
+        };
+        self.in_flight += 1;
+        if self.worker.is_none() {
+            match Self::start_worker() {
+                Ok(worker) => self.worker = Some(worker),
+                Err(error) => {
+                    // Dropped unrun, the job fails its mesh.
+                    tracing::error!(%error, "the mesh worker could not start");
+                    return;
+                }
             }
+        }
+        if let Some(worker) = &self.worker
+            && let Err(mpsc::SendError(job)) = worker.send(job)
+        {
+            self.worker = None;
+            drop(job);
         }
     }
 
+    /// The cache's own worker, which runs its jobs in request order until the cache drops. A blocked caller-supplied
+    /// loader cannot hold up cache destruction or keep a mesh handle alive.
+    fn start_worker() -> std::io::Result<Sender<LoadJob>> {
+        let (jobs, work) = mpsc::channel::<LoadJob>();
+        thread::Builder::new().name("mesh-worker".into()).spawn(move || {
+            while let Ok(job) = work.recv() {
+                job.run();
+            }
+        })?;
+        Ok(jobs)
+    }
+
+    /// `slot`'s load as a job that reports to the cache: read and decode on whichever thread runs it, the host's pool
+    /// or the cache's own worker; never read when the slot's last handle is gone (ENG-046); a panic is caught and
+    /// fails the mesh; dropped unrun, it fails the mesh with [`MeshLoadError::Dropped`].
+    fn job(&self, slot: &Arc<MeshSlot>) -> LoadJob {
+        let weak = Arc::downgrade(slot);
+        let id = slot.id.clone();
+        let decoder = self.decoder.clone();
+        let events = self.events.clone();
+        LoadJob::new(move |run| {
+            // Dropped unrun, or every handle gone before it started: never read (ENG-046).
+            let result = if !run || weak.strong_count() == 0 {
+                Err(MeshLoadError::Dropped)
+            } else {
+                catch_unwind(AssertUnwindSafe(|| {
+                    (decoder.loader)(&id)
+                        .map_err(MeshLoadError::Loader)
+                        .and_then(|bytes| {
+                            PreparedAsset::new(&bytes, decoder.max_buffer_size, decoder.colour_pipeline)
+                        })
+                }))
+                .unwrap_or_else(|panic| {
+                    Err(MeshLoadError::Loader(crate::texture::panic_message(
+                        panic.as_ref(),
+                    )))
+                })
+            };
+            let _ = events.send((weak, result));
+        })
+    }
+
+    /// The next decoded mesh, its buffers allocated and its upload started; a failed one fails its slot.
     fn collect_result(&mut self) -> Option<Arc<MeshSlot>> {
         self.uploading = None;
-        while self.decoding.is_some() {
-            let received = self.received.take().map_or_else(|| self.results.try_recv(), Ok);
-            let result = match received {
-                Ok(prepared) => prepared,
-                Err(TryRecvError::Empty) => return None,
-                Err(TryRecvError::Disconnected) => {
-                    self.worker_disconnected = true;
-                    Err(MeshLoadError::Disconnected)
-                }
+        loop {
+            let (slot, result) = match self.received.take() {
+                Some(received) => received,
+                None => match self.results.try_recv() {
+                    Ok(received) => received,
+                    Err(TryRecvError::Empty | TryRecvError::Disconnected) => return None,
+                },
             };
-            let slot = self.decoding.take().and_then(|slot| slot.upgrade());
-            self.dispatch();
-            if let Some(slot) = slot {
-                match result {
-                    Ok(asset) => {
-                        let upload = asset.allocate(self.gpu.device());
-                        *slot.pending.lock().unwrap_or_else(|err| err.into_inner()) = Some(upload);
-                        self.uploading = Some(Arc::downgrade(&slot));
-                        return Some(slot);
-                    }
-                    Err(error) => slot.fail(error),
+            self.in_flight = self.in_flight.saturating_sub(1);
+            let Some(slot) = slot.upgrade() else {
+                continue;
+            };
+            match result {
+                Ok(asset) => {
+                    let upload = asset.allocate(self.gpu.device());
+                    *slot.pending.lock().unwrap_or_else(|err| err.into_inner()) = Some(upload);
+                    self.uploading = Some(Arc::downgrade(&slot));
+                    return Some(slot);
                 }
+                Err(error) => self.fail(&slot, error),
             }
         }
-        None
     }
 }
 
@@ -428,6 +618,8 @@ struct PreparedAsset {
     document: Document,
     materials: Vec<Material>,
     meshes: Vec<(Bounds, Vec<PreparedPrimitive>)>,
+    /// The CPU memory the ready asset keeps ([`GpuMeshAsset::cpu_bytes`]).
+    cpu_bytes: u64,
 }
 
 #[derive(Debug)]
@@ -483,11 +675,30 @@ impl PreparedAsset {
             }
             meshes.push((mesh.bounds, primitives));
         }
+        let document = asset.gltf().document().clone();
+        let materials = asset.materials().to_vec();
+        let cpu_bytes = kept_bytes(&document, &materials, &meshes);
         Ok(Self {
-            document: asset.gltf().document().clone(),
-            materials: asset.materials().to_vec(),
+            document,
+            materials,
             meshes,
+            cpu_bytes,
         })
+    }
+
+    /// The bytes its buffers will write: each primitive's vertices and padded indices.
+    fn upload_bytes(&self) -> usize {
+        self.meshes
+            .iter()
+            .flat_map(|(_, primitives)| primitives)
+            .map(|primitive| {
+                primitive.vertices.len()
+                    + primitive
+                        .indices
+                        .as_ref()
+                        .map_or(0, |indices| indices.bytes.len())
+            })
+            .sum()
     }
 
     fn allocate(self, device: &wgpu::Device) -> PendingUpload {
@@ -532,6 +743,7 @@ impl PreparedAsset {
             document: self.document,
             meshes,
             materials: self.materials,
+            cpu_bytes: self.cpu_bytes,
         };
         PendingUpload { asset, buffers }
     }
@@ -552,6 +764,34 @@ impl PreparedIndices {
         bytes.resize(size, 0);
         Ok(Self { format, count, bytes })
     }
+}
+
+/// The CPU memory a ready asset keeps (ENG-060, Q-1657): the asset's value, its document and materials, a record per
+/// mesh and primitive, and each primitive's progressive records. The packed vertices and encoded indices are staging
+/// data, freed once written, and not counted.
+fn kept_bytes(
+    document: &Document,
+    materials: &[Material],
+    meshes: &[(Bounds, Vec<PreparedPrimitive>)],
+) -> u64 {
+    let records = meshes.iter().map(|(_, primitives)| {
+        let primitives = primitives
+            .iter()
+            .map(|primitive| {
+                let progressive = primitive.progressive.as_ref().map_or(0, super::progressive_bytes);
+                (size_of::<GpuPrimitive>() as u64).saturating_add(progressive)
+            })
+            .fold(0, u64::saturating_add);
+        (size_of::<GpuMesh>() as u64).saturating_add(primitives)
+    });
+    [
+        size_of::<GpuMeshAsset>() as u64,
+        super::document_bytes(document),
+        super::materials_bytes(materials),
+    ]
+    .into_iter()
+    .chain(records)
+    .fold(0, u64::saturating_add)
 }
 
 fn check_buffer_size(bytes: u64, max: u64) -> Result<(), MeshLoadError> {
@@ -576,6 +816,14 @@ struct PendingUpload {
 }
 
 impl PendingUpload {
+    /// The bytes its buffers have still to write.
+    fn remaining_bytes(&self) -> usize {
+        self.buffers
+            .iter()
+            .map(|upload| upload.bytes.len() - upload.offset)
+            .sum()
+    }
+
     fn write_frame(&mut self, queue: &wgpu::Queue, budget: usize) -> Result<usize, UploadSizeError> {
         let mut remaining = budget - budget % ALIGNMENT;
         let mut uploads = UploadQueue::new(budget);
@@ -625,3 +873,6 @@ fn allocate_buffer(
     });
     buffer
 }
+
+#[cfg(test)]
+mod tests;

@@ -59,6 +59,10 @@ const SOCIAL_CODES: &[&str] = &[
     "unavailable",
     "other",
 ];
+/// NQS-060's largest party (`party.max_size` 64) less the subject.
+const PARTY_OTHERS_MAX: usize = 63;
+/// A `stats` table key (CHA-010).
+const STAT_KEY_MAX: usize = 32;
 const VICTORY: &[&str] = &[
     "keepers",
     "captures",
@@ -302,6 +306,47 @@ pub(super) fn signatures() -> Vec<RuleSignature> {
                 ),
                 ("free_points", u32_type(), computed(ZERO)),
             ],
+        ),
+        rule(
+            "party_level_award",
+            // NQS-071 (Q-1667): the member who gained a level and the other online members of its
+            // party; the distance is horizontal, in the subject's zone only.
+            vec![
+                field(
+                    "subject",
+                    record([
+                        field("level", integer(1, u16::MAX)),
+                        field("awards_stat_points", T::Bool),
+                        field("state_bits", u32_type()),
+                    ]),
+                ),
+                field(
+                    "members",
+                    list(
+                        record([
+                            field("id", character_id()),
+                            field("alive", T::Bool),
+                            field("level", integer(1, u16::MAX)),
+                            field("state_bits", u32_type()),
+                            field("distance", optional(world::number(0.0, f64::MAX))),
+                        ]),
+                        PARTY_OTHERS_MAX,
+                    ),
+                ),
+            ],
+            [(
+                "awards",
+                list(
+                    record([
+                        field("member", character_id()),
+                        field("stat", short_text(STAT_KEY_MAX)),
+                        field("amount", u32_type()),
+                        field("message", T::StringId),
+                    ]),
+                    8,
+                ),
+                D::EmptyList,
+            )],
         ),
         rule(
             "clan_create_allowed",
@@ -617,7 +662,7 @@ mod tests {
             assert_eq!(crate::rules::engine_rule(&signature.name), Some(&signature));
             assert_eq!(signature.outputs.len(), signature.default.len());
         }
-        assert_eq!(names.len(), 36);
+        assert_eq!(names.len(), 37);
         assert!(
             crate::rules::engine_rule("quest_reward_amount")
                 .unwrap()
@@ -625,5 +670,12 @@ mod tests {
         );
         assert!(crate::rules::engine_rule("party_level_ok").unwrap().client_side);
         assert!(!crate::rules::engine_rule("war_reward").unwrap().client_side);
+        let award = crate::rules::engine_rule("party_level_award").unwrap();
+        assert!(!award.client_side);
+        assert_eq!(award.default.get("awards"), Some(&D::EmptyList));
+        assert!(matches!(
+            &award.outputs.first().unwrap().ty,
+            T::List { max_items: 8, .. }
+        ));
     }
 }

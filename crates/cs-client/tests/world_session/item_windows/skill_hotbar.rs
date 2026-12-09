@@ -251,6 +251,18 @@ fn start_bar_with_store(
     source: &cs_profile::MemorySource,
     prepare: impl FnOnce(&mut cs_client::settings::store::SettingsStore),
 ) -> (FrontRuntime, FrameLoop, Recording, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let (front, clock, log) = start_bar_in(script, source, dir.path(), prepare);
+    (front, clock, log, dir)
+}
+
+/// A client started on the settings folder `dir`, in the world.
+fn start_bar_in(
+    script: WorldScript,
+    source: &cs_profile::MemorySource,
+    dir: &std::path::Path,
+    prepare: impl FnOnce(&mut cs_client::settings::store::SettingsStore),
+) -> (FrontRuntime, FrameLoop, Recording) {
     let schema = profile_schema().unwrap();
     let tables = engine_tables().unwrap();
     let (items, _) = cs_engine::assets::load_item_profile(source, &schema, &tables).unwrap();
@@ -273,8 +285,7 @@ fn start_bar_with_store(
         Box::new(port),
     )
     .unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let mut store = cs_client::settings::store::SettingsStore::open(dir.path(), &profile, true).unwrap();
+    let mut store = cs_client::settings::store::SettingsStore::open(dir, &profile, true).unwrap();
     prepare(&mut store);
     front.install_settings_store(store);
     let mut clock = FrameLoop::new(
@@ -284,7 +295,7 @@ fn start_bar_with_store(
     enter_stub_world(&mut front, &mut clock);
     front.settings_store().wait_for_worker().unwrap();
     clock.run(&mut front);
-    (front, clock, log, dir)
+    (front, clock, log)
 }
 
 fn open_skills(front: &mut FrontRuntime, clock: &mut FrameLoop) {
@@ -832,6 +843,146 @@ fn t_skc_11_layout_cycles_pages_stop_and_relog_restores_choice() {
 
 #[path = "skill_effects.rs"]
 mod skill_effects;
+
+/// T-INP-04 (INP-034 to INP-036): pages by key, with the bar's page limits; a slot used by its key and by a click,
+/// only on its own page; the mouse slot used by a right double-click in the world; a drag moving a slot's content and
+/// a drop outside the bar removing it; and the bar restored after the client restarts on the same settings.
+#[test]
+fn t_inp_04_pages_slot_use_mouse_slot_drag_removal_and_restart() {
+    let fire = |seq: u16| ServerMessage::SkillFire {
+        caster: OWN,
+        cast: u32::from(seq),
+        skill: SECOND,
+        target: None,
+        point: None,
+        item: None,
+        landing: 0.,
+        seq: Some(seq),
+        cooldown: None,
+    };
+    let script = || {
+        (1..=8).fold(WorldScript::new(OWN), |script, seq| {
+            script.on_send(cast(seq, SECOND), [(0, fire(seq))])
+        })
+    };
+    let press = |front: &mut FrontRuntime, clock: &mut FrameLoop, code: KeyCode| {
+        key(front, code, true);
+        clock.run(front);
+        key(front, code, false);
+        clock.run(front);
+    };
+    let page = |front: &FrontRuntime| bar_text(front, "layout_b", "page").to_owned();
+    let mut source = hotbar_source();
+    let bindings_id = cs_profile::engine::controls::BINDINGS_FILE;
+    let mut bindings = {
+        use cs_profile::ProfileSource;
+        String::from_utf8(source.read(bindings_id, 32768).unwrap()).unwrap()
+    };
+    for (action, key) in [
+        ("hotkey_page:1", "F1"),
+        ("hotkey_page:2", "F2"),
+        ("hotkey_page:3", "F3"),
+        ("hotkey_page:4", "F4"),
+        ("hotkey_page_prev", "KeyO"),
+        ("hotkey_page_next", "KeyP"),
+    ] {
+        bindings += &format!("\n[[bind]]\naction='{action}'\nkeys=['{key}']\n");
+    }
+    source.insert(bindings_id, bindings);
+    let dir = tempfile::tempdir().unwrap();
+    let (mut front, mut clock, log) = start_bar_in(script(), &source, dir.path(), |_| {});
+    open_skills(&mut front, &mut clock);
+    place_by_right_click(&mut front, &mut clock, 1);
+    assert_eq!(saved(&mut front), ["skill:31"]);
+    assert_eq!(page(&front), "1");
+
+    // Use by key and by click, on the current page.
+    press(&mut front, &mut clock, KeyCode::Digit1);
+    assert_eq!(skill_requests(&log), [cast(1, SECOND)]);
+    let slot_0 = group_point(&front, "layout_b", "slot_0");
+    left(&mut front, &mut clock, slot_0, slot_0);
+    assert_eq!(skill_requests(&log), [cast(1, SECOND), cast(2, SECOND)]);
+
+    // Pages by key: page 2's first slot is empty, so its key uses nothing; a page beyond the bar's 3 is ignored,
+    // and the previous and next keys stop at the first and last page. The skill window closes first, so that no
+    // focused window takes the keys.
+    open_skills(&mut front, &mut clock);
+    press(&mut front, &mut clock, KeyCode::F2);
+    assert_eq!(page(&front), "2");
+    press(&mut front, &mut clock, KeyCode::Digit1);
+    assert_eq!(skill_requests(&log).len(), 2, "page 2's slot is empty");
+    press(&mut front, &mut clock, KeyCode::F4);
+    assert_eq!(page(&front), "2", "the bar has 3 pages");
+    for expected in ["3", "3"] {
+        press(&mut front, &mut clock, KeyCode::KeyP);
+        assert_eq!(page(&front), expected);
+    }
+    press(&mut front, &mut clock, KeyCode::F1);
+    assert_eq!(page(&front), "1");
+    press(&mut front, &mut clock, KeyCode::KeyO);
+    assert_eq!(page(&front), "1");
+
+    // The mouse slot: a right click on the slot, then a right double-click in the world uses it.
+    right(&mut front, &mut clock, slot_0);
+    let world = CursorPosition { x: 500.0, y: 500.0 };
+    right(&mut front, &mut clock, world);
+    right(&mut front, &mut clock, world);
+    assert_eq!(skill_requests(&log).last(), Some(&cast(3, SECOND)));
+
+    // A drag moves the slot's content; a drop outside the bar removes it.
+    let slot_2 = group_point(&front, "layout_b", "slot_2");
+    left(&mut front, &mut clock, slot_0, slot_2);
+    let slots = |front: &mut FrontRuntime| {
+        front
+            .settings_store()
+            .effective("state.hotkeys")
+            .unwrap()
+            .value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|record| {
+                (
+                    record["page"].as_integer().unwrap(),
+                    record["slot"].as_integer().unwrap(),
+                    record["ref"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(slots(&mut front), [(0, 2, "skill:31".to_owned())]);
+    press(&mut front, &mut clock, KeyCode::Digit3);
+    assert_eq!(
+        skill_requests(&log).last(),
+        Some(&cast(4, SECOND)),
+        "used from its new slot"
+    );
+    left(&mut front, &mut clock, slot_2, world);
+    assert!(saved(&mut front).is_empty(), "dropped outside the bar");
+
+    // The bar survives a restart: a new client on the same settings folder restores it on entering the world.
+    open_skills(&mut front, &mut clock);
+    place_by_right_click(&mut front, &mut clock, 1);
+    press(&mut front, &mut clock, KeyCode::F2);
+    let page_2 = group_point(&front, "layout_b", "slot_1");
+    let skills = point(&front, SOURCE_WINDOW, "slot_1");
+    left(&mut front, &mut clock, skills, page_2);
+    let before = slots(&mut front);
+    assert_eq!(
+        before,
+        [(0, 0, "skill:31".to_owned()), (1, 1, "skill:31".to_owned())]
+    );
+    front.settings_store().wait_for_worker().unwrap();
+    drop(front);
+    let (mut front, mut clock, log) = start_bar_in(script(), &source, dir.path(), |_| {});
+    assert_eq!(slots(&mut front), before);
+    assert_eq!(page(&front), "1");
+    press(&mut front, &mut clock, KeyCode::Digit1);
+    assert_eq!(skill_requests(&log), [cast(1, SECOND)]);
+    press(&mut front, &mut clock, KeyCode::F2);
+    press(&mut front, &mut clock, KeyCode::Digit2);
+    assert_eq!(skill_requests(&log), [cast(1, SECOND), cast(2, SECOND)]);
+}
 
 #[test]
 fn t_inp_034_rotation_uses_the_configured_slot_set() {

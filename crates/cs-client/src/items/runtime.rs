@@ -621,23 +621,26 @@ impl FrontRuntime {
             &options,
         );
         let name = ui.window(window).map(|window| window.name()).unwrap_or_default();
+        let service = hud.items.service.window() == Some(window);
         let cells = match name {
             inventory::NAME => hud.items.inventory.cells(ui, windows, &data, core),
             trade::NAME => trade::Trade::cells(ui, windows, &data, core),
             "shop" | "storage" => hud.items.npc_windows.npc_cells(core, ui, windows, &data, name),
-            _ if hud.items.service.window() == Some(window) => {
-                hud.items.service.inspect_cells(core, ui, windows, &data)
-            }
+            _ if service => hud.items.service.inspect_cells(core, ui, windows, &data),
             _ => Vec::new(),
         };
         let cell = inventory::cell_at(ui, &cells, point)
             .or_else(|| hud.items.merchants.stall_item_at(ui, window, point));
         // IWN-024 (specs/2K §13): the profile's `right_click` rows decide. `holds_character` holds for an item
         // listed in `char_seal.sealed_items` with a seal record (IXC-049, IXC-050), and the seal is inspected
-        // only when the first matching row is `seal_info`.
+        // only when the first matching row is `seal_info`. The rows see the cell's IWN-050 context as `ctx`.
+        // Serial 0 never asks (IXC-050), even with a seal record for it: a shop listing has no serial.
         let Some(cell) = cell.filter(|cell| {
-            core.item(cell.source).is_some_and(|item| {
-                let mut context = data.context(&item, name);
+            let Some(context_name) = information_context(name, service, cell.role) else {
+                return false;
+            };
+            core.item(cell.source).filter(|item| item.serial != 0).is_some_and(|item| {
+                let mut context = data.context(&item, context_name);
                 context.worn = matches!(cell.source, Source::Place(at) | Source::TradeBag(at)
                     if core.copy.areas(&data).iter().any(|area| area.id == at.0 && area.kind == AreaKind::Worn));
                 context.area = match cell.source { Source::Place(at) | Source::TradeBag(at) => Some(at.0), _ => None };
@@ -1194,5 +1197,34 @@ impl FrontRuntime {
             return None;
         }
         Some(hotkey::item_skill(&data, item.item))
+    }
+}
+
+/// The IWN-050 context of a cell in the window `name` (`service` when it is the open service's window), if
+/// IXC-050 asks for a sealed item's information from that context: `inventory`, `trade`, `stall`, `shop_buy`,
+/// `shop_sell`, `storage` or `service`. A shop window's own cells are `shop_buy`; its bag cells are `shop_sell`.
+/// A stall's own cells are `stall`; its bag copy is `inventory`, as its tooltip is.
+fn information_context(
+    name: &str,
+    service: bool,
+    role: cs_profile::engine::items_ui::CellRole,
+) -> Option<&'static str> {
+    use cs_profile::engine::items_ui::CellRole;
+    match name {
+        inventory::NAME => Some("inventory"),
+        trade::NAME => Some("trade"),
+        "storage" => Some("storage"),
+        "shop" => Some(if role == CellRole::Shop {
+            "shop_buy"
+        } else {
+            "shop_sell"
+        }),
+        "stall_buy" => Some(if role == CellRole::Stall {
+            "stall"
+        } else {
+            "inventory"
+        }),
+        _ if service => Some("service"),
+        _ => None,
     }
 }

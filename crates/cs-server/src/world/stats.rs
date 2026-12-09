@@ -42,6 +42,8 @@ pub(crate) struct Stats {
     skip_pending_rewards: bool,
     can_lose: bool,
     lose_min: u16,
+    /// NQS-070: state bits held while a quest record has a status, carried by `CharState.flags` and the spawn.
+    quest_bits: crate::data::quests::QuestStateBits,
 }
 
 #[derive(Debug)]
@@ -179,6 +181,7 @@ impl Stats {
                 .int("level.lose_min")
                 .and_then(|n| u16::try_from(n).ok())
                 .unwrap_or(2),
+            quest_bits: content.server_data.quests.state_bits.clone(),
         })
     }
 
@@ -186,6 +189,13 @@ impl Stats {
         self.items
             .as_ref()
             .map_or_else(BTreeMap::new, |items| items.equipment(&character.state.inventory))
+    }
+
+    /// The stat a rule names by its key, as `stat_reset`'s base stats do (NQS-071).
+    pub(crate) fn stat_id(&self, name: &str) -> Option<u16> {
+        self.names
+            .iter()
+            .find_map(|(&id, key)| (key == name).then_some(id))
     }
 
     pub(crate) fn stat_point_spend(&self, stat: u16) -> Option<(&str, u16)> {
@@ -740,7 +750,7 @@ impl Stats {
                 cs_proto::entity_state_bits::DEAD
             } else {
                 0
-            },
+            } | self.quest_bits.bits(&source.events.quests),
             social: None,
         };
         let self_stats = SelfStats {
@@ -1067,6 +1077,7 @@ return {
             skip_pending_rewards: false,
             can_lose: false,
             lose_min: 2,
+            quest_bits: Default::default(),
         }
     }
 

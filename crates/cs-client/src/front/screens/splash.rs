@@ -3,7 +3,11 @@
 use std::{io, sync::Arc, time::Duration};
 
 use cs_audio::game::events::{DecodedAssets, SoundAssets};
-use cs_engine::{sounds::PooledSounds, tasks::TaskSender};
+use cs_engine::{
+    assets::manager::AssetManager,
+    sounds::{PooledSounds, ReadSound},
+    tasks::TaskSender,
+};
 use cs_profile::{
     ProfileSource, SourceError,
     engine::{audio, front::SPLASH_FILE},
@@ -68,6 +72,8 @@ fn number(row: &toml::Value, key: &str) -> f64 {
     row.get(key).and_then(seconds).unwrap_or_default()
 }
 
+/// Reads the splash sound and front-end music at start-up, for a host without the asset manager. A host that
+/// installs the manager and the pool drops these copies: its streams are the manager's entries (Q-1656).
 pub(in crate::front) fn load_front_audio(
     content: &mut FrontContent,
     source: &dyn ProfileSource,
@@ -88,9 +94,24 @@ pub(in crate::front) fn load_front_audio(
     Ok(())
 }
 
-/// The provider for a front-end stream, `id`, whose bytes were read at start-up: with the client's pool its decoder
+/// The provider for a front-end stream, `id`. With the client's pool and asset manager the stream is a `high`
+/// streamed entry of the manager, charged to `stream` and held by its voice, whose open runs from the F3 that readies
+/// it (ENG-050, ENG-060, ENG-067, Q-1656). Otherwise its bytes were read at start-up: with the pool alone its decoder
 /// is set up and decodes ahead there (ENG-041, ENG-042, AUD-003); without one the mixer decodes it as it renders.
-fn front_streams(content: &FrontContent, tasks: Option<&TaskSender>, id: &str) -> Box<dyn SoundAssets> {
+fn front_streams(
+    content: &FrontContent,
+    managed: Option<(&TaskSender, &AssetManager)>,
+    tasks: Option<&TaskSender>,
+    id: &str,
+) -> Box<dyn SoundAssets> {
+    if let Some((tasks, assets)) = managed {
+        let elsewhere: ReadSound = Arc::new(|asset: &str| {
+            Err(io::Error::other(format!(
+                "{asset}: a managed stream reads through the asset manager"
+            )))
+        });
+        return Box::new(PooledSounds::new(tasks.clone(), elsewhere).managed(assets.clone()));
+    }
     let bytes = content.front_audio.get(id).cloned();
     let id = id.to_owned();
     let read = move |asset: &str| {
@@ -246,7 +267,12 @@ impl FrontRuntime {
         if !self.splash.logo_started && elapsed >= self.splash.logo_delay {
             self.splash.logo_started = true;
             if let Some(id) = self.splash.logo.as_deref() {
-                let mut assets = front_streams(&self.content, self.sound_tasks.as_ref(), id);
+                let mut assets = front_streams(
+                    &self.content,
+                    self.managed_sounds(),
+                    self.sound_tasks.as_ref(),
+                    id,
+                );
                 if let Err(error) = self
                     .front_audio
                     .start_logo(&mut self.audio.mixer, assets.as_mut(), id)
@@ -282,9 +308,27 @@ impl FrontRuntime {
         self.audio.mixer.set_settings(settings);
     }
 
+    /// Starts the front-end music unless it plays. With the asset manager the front-end set holds its entry from
+    /// now until the front end is left, whether or not its voice plays (ENG-063, ENG-067, Q-1656).
     pub(in crate::front) fn start_front_music(&mut self) {
         if let Some(id) = audio::front_music(&self.content.profile) {
-            let mut assets = front_streams(&self.content, self.sound_tasks.as_ref(), id);
+            if let Some(assets) = self.managed_sounds().map(|(_, assets)| assets.clone())
+                && self
+                    .front_music_hold
+                    .as_ref()
+                    .is_none_or(|held| held.id().as_str() != id)
+            {
+                match cs_engine::sounds::hold_stream(&assets, id) {
+                    Ok(handle) => self.front_music_hold = Some(handle),
+                    Err(error) => tracing::warn!(asset = id, %error, "front-end music not held"),
+                }
+            }
+            let mut assets = front_streams(
+                &self.content,
+                self.managed_sounds(),
+                self.sound_tasks.as_ref(),
+                id,
+            );
             if let Err(error) = self
                 .front_audio
                 .start_music(&mut self.audio.mixer, assets.as_mut(), id)
@@ -396,5 +440,158 @@ mod tests {
         }
         assert_eq!(runtime.splash_display().unwrap().group, 3);
         assert_eq!(runtime.splash.logo_fade.unwrap().1, Duration::from_secs(4));
+    }
+
+    /// ENG-050, ENG-060, ENG-063, ENG-067, Q-1656: with the client's pool and asset manager installed, the splash
+    /// sound and the front-end music are `high` streamed entries charged to `stream`, each opened from the F3 that
+    /// readies it, and the copies read at start-up are dropped. The splash sound is held by its voice only; the
+    /// front-end set also holds the music, which stays referenced after its voice stops until the front end is left
+    /// for the loading screen.
+    #[test]
+    fn q1656_front_end_streams_are_high_entries_and_the_front_end_set_holds_the_music() {
+        use cs_engine::{
+            assets::manager::{AssetManager, AssetSource, AssetState, Budget, Failure, Reason, Resolved},
+            tasks::{CompletionSource, PoolConfig, TaskClass, TaskPool},
+        };
+        use cs_pack_core::{AssetId, AssetKind};
+
+        const LOGO: &str = "audio/logo.flac";
+        const MUSIC: &str = "audio/music.flac";
+        const TONE: &[u8] = include_bytes!("../../../../cs-audio/fuzz/corpus/decode/sine.flac");
+        /// A release with the splash sound as a `sound` and the front-end music as `music`.
+        struct Release;
+        impl AssetSource for Release {
+            fn resolve(&self, id: &AssetId) -> Result<Resolved, Failure> {
+                let kind = match id.as_str() {
+                    LOGO => AssetKind::Sound,
+                    MUSIC => AssetKind::Music,
+                    _ => return Err(Failure::new(Reason::Missing, id.as_str())),
+                };
+                Ok(Resolved {
+                    kind: Some(kind),
+                    size: Some(TONE.len() as u64),
+                })
+            }
+            fn read_asset(&self, _: &AssetId, _: u64) -> Result<Vec<u8>, Failure> {
+                Ok(TONE.to_vec())
+            }
+        }
+
+        let source = login::source(false, false)
+            .unwrap()
+            .with(SPLASH_FILE, login::SPLASH);
+        let schema = profile_schema().unwrap();
+        let tables = engine_tables().unwrap();
+        let profile = Profile::load(&source, &schema, &tables).unwrap();
+        let mut options = FrontOptions::default();
+        options.startup.developer = true;
+        let mut runtime = FrontRuntime::new(
+            options,
+            Profile::defaults(&schema, &tables),
+            FrontContent::load(profile, &source),
+            Box::new(StubConfig::default().into_port(3, "|").unwrap()),
+        )
+        .unwrap();
+        assert_eq!(runtime.content.front_audio.len(), 2, "read at start-up");
+        let pool = TaskPool::start(&PoolConfig::new(2, 65_536, 512).unwrap()).unwrap();
+        let assets = AssetManager::new(pool.sender());
+        assets.set_source(Arc::new(Release) as Arc<dyn AssetSource>);
+        runtime.install_sound_tasks(pool.sender());
+        runtime.install_assets(assets.clone());
+        assert!(
+            runtime.content.front_audio.is_empty(),
+            "the start-up copies are dropped"
+        );
+        let (logo, music): (AssetId, AssetId) = (LOGO.parse().unwrap(), MUSIC.parse().unwrap());
+        // What the host does between frames: waits for the task described as `description`, handing the manager
+        // its loads (refills and other tasks finishing meanwhile are passed over), and returns its class.
+        let finish = |description: String| {
+            loop {
+                let completion = pool
+                    .next_timeout(Duration::from_secs(30))
+                    .unwrap_or_else(|| panic!("{description} never finished"));
+                let found = (completion.description() == description).then(|| completion.class());
+                assets.accept(completion);
+                if let Some(class) = found {
+                    break class;
+                }
+            }
+        };
+        let mut frames = FrameLoop::new(
+            FrameClock::new(Duration::from_millis(100), Some("0.033333333".parse().unwrap())),
+            true,
+        );
+
+        // The splash sound: a `high` streamed `sound` entry, opened from the F3 that readies it.
+        while !runtime.splash.logo_started {
+            frames.run(&mut runtime);
+            assert!(runtime.front_time().now < 5.0, "the splash sound never started");
+        }
+        assert!(assets.contains_stream(&logo, AssetKind::Sound));
+        assert_eq!(
+            finish(format!("sound stream {LOGO}")),
+            TaskClass::High,
+            "ENG-067: `high`"
+        );
+        assert_eq!(
+            runtime.mixer().opening(),
+            1,
+            "the splash sound waits for its open"
+        );
+        frames.run(&mut runtime);
+        assert_eq!(finish(format!("stream {LOGO}")), TaskClass::High);
+        let stats = assets.stats();
+        assert_eq!(stats.entries(AssetKind::Sound, AssetState::Ready), 1);
+        assert_eq!(stats.charge(Budget::Stream).charge, TONE.len() as u64);
+        assert_eq!(
+            stats.charge(Budget::Sound).charge,
+            0,
+            "ENG-060: a stream is charged to `stream`"
+        );
+
+        // The front-end music: a `high` streamed `music` entry, held by the front-end set as well as its voice.
+        runtime.start_front_music();
+        assert!(assets.contains_stream(&music, AssetKind::Music));
+        assert_eq!(finish(format!("music stream {MUSIC}")), TaskClass::High);
+        frames.run(&mut runtime);
+        assert_eq!(finish(format!("stream {MUSIC}")), TaskClass::High);
+        assert!(runtime.front_audio.music_playing(&runtime.audio.mixer));
+        assert_eq!(
+            assets.stats().charge(Budget::Stream).charge,
+            2 * TONE.len() as u64
+        );
+
+        // Both voices stop: the splash sound's entry is let go; the music's stays with the front-end set.
+        runtime
+            .front_audio
+            .stop_logo(&mut runtime.audio.mixer, Duration::ZERO);
+        runtime.front_audio.stop_music(&mut runtime.audio.mixer);
+        frames.run(&mut runtime);
+        assert!(assets.is_stream_unreferenced(&logo, AssetKind::Sound));
+        assert!(
+            !assets.is_stream_unreferenced(&music, AssetKind::Music),
+            "held by the front-end set with no voice playing it"
+        );
+        runtime.start_front_music();
+        assert_eq!(
+            finish(format!("stream {MUSIC}")),
+            TaskClass::High,
+            "opened at once from the held entry"
+        );
+        assert!(runtime.front_audio.music_playing(&runtime.audio.mixer));
+        assert_eq!(
+            assets.stats().entries(AssetKind::Music, AssetState::Ready),
+            1,
+            "played again from the held entry"
+        );
+
+        // Leaving the front end releases the set's hold, and the loading screen stops the music.
+        runtime.request_screen(Screen::Loading);
+        frames.run(&mut runtime);
+        assert!(!runtime.front_audio.music_playing(&runtime.audio.mixer));
+        assert!(
+            assets.is_stream_unreferenced(&music, AssetKind::Music),
+            "the front-end set let it go"
+        );
     }
 }

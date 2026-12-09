@@ -136,11 +136,15 @@ pub(super) fn register(schema: &mut ProfileSchema) -> Result<(), RegisterError> 
     schema.register(binding(
         "clans.title_symbols",
         array(
-            record(&[("title", uint(65535)), ("texture", ValueType::AssetId)], &[]),
+            // CSC-012 (Q-1667): a row names either a title or an MSG-010 entity state bit.
+            ValueType::OneOf(vec![
+                record(&[("title", uint(65535)), ("texture", ValueType::AssetId)], &[]),
+                record(&[("state_bit", uint(31)), ("texture", ValueType::AssetId)], &[]),
+            ]),
             256,
         ),
         ProfileValue::List(vec![]),
-        "Title textures drawn in the rank mark position when no rank mark is drawn.",
+        "Title or state bit textures drawn in the rank mark position when no rank mark is drawn.",
     ))?;
     schema.register(binding(
         "clans.refresh_clears",
@@ -1015,5 +1019,49 @@ whisper.flash_period=60
             .collect::<Vec<_>>()
             .join(",");
         assert!(load(&format!("social.results=[{extra}]")).is_err());
+    }
+
+    // CSC-012 (Q-1667): a `clans.title_symbols` row names `title` or `state_bit` (an MSG-010 bit), not both or
+    // neither; other rows are refused like any bad profile value.
+    #[test]
+    fn t_csc_012_title_symbol_rows_name_a_title_or_a_state_bit() {
+        let schema = engine::profile_schema().unwrap();
+        let tables = engine::engine_tables().unwrap();
+        let load = |rows: &str| {
+            let source = MemorySource::new()
+                .with(
+                    MANIFEST_ID,
+                    "name='title-symbols'\nversion='1.0.0'\nprofile_api='1.18'\n[parts]\nvalues=['social']",
+                )
+                .with("profile/social.toml", format!("clans.title_symbols=[{rows}]"));
+            Profile::load(&source, &schema, &tables)
+        };
+        let profile =
+            load(r#"{title=4,texture="ui/title.png"},{state_bit=31,texture="ui/bit.png"}"#).unwrap();
+        let rows = profile.list("clans.title_symbols").unwrap();
+        let field = |row: &ProfileValue, name: &str| match row {
+            ProfileValue::Record(fields) => fields.get(name).cloned(),
+            _ => None,
+        };
+        assert_eq!(field(&rows[0], "title"), Some(ProfileValue::Int(4)));
+        assert_eq!(field(&rows[0], "state_bit"), None);
+        assert_eq!(field(&rows[1], "state_bit"), Some(ProfileValue::Int(31)));
+        assert_eq!(field(&rows[1], "title"), None);
+        for row in [
+            r#"{title=4,state_bit=16,texture="ui/both.png"}"#,
+            r#"{texture="ui/neither.png"}"#,
+            r#"{state_bit=32,texture="ui/wide.png"}"#,
+            r#"{state_bit=16}"#,
+        ] {
+            let error = load(row).unwrap_err();
+            assert!(
+                error
+                    .problems
+                    .iter()
+                    .any(|problem| problem.file == "profile/social.toml"
+                        && problem.key.as_deref() == Some("clans.title_symbols")),
+                "{row}: {error:?}"
+            );
+        }
     }
 }

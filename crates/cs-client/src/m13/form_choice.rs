@@ -675,7 +675,7 @@ skill = 505
     }
 
     #[test]
-    fn ixc_010_opening_builds_the_groups_selects_the_first_and_replaces_an_earlier_opening() {
+    fn t_ixc_02_ixc_010_opening_builds_the_groups_selects_the_first_and_replaces_an_earlier_opening() {
         let mut fixture = chooser("");
         let mut form = FormChoice::default();
         fixture.ui(0.0, |ui| {
@@ -747,7 +747,7 @@ skill = 505
     }
 
     #[test]
-    fn ixc_011_group_and_form_lines_take_their_text_colours_and_columns() {
+    fn t_ixc_02_ixc_011_group_and_form_lines_take_their_text_colours_and_columns() {
         let mut fixture = chooser(
             "[ixc.form]\nempty_groups=true\ngroup_colour=0xff112233\ngroup_colour_low=0xff445566\n\
              row_colour=0xff778899\n",
@@ -794,7 +794,7 @@ skill = 505
     }
 
     #[test]
-    fn ixc_012_focus_frame_tab_clicks_arrows_wheel_enter_escape_and_double_click() {
+    fn t_ixc_02_ixc_012_focus_frame_tab_clicks_arrows_wheel_enter_escape_and_double_click() {
         let mut fixture = chooser("[ixc.form]\nfocus_colour=0xff00ff00\nfocus_margin=-3\n");
         let mut form = FormChoice::default();
         fixture.ui(0.0, |ui| {

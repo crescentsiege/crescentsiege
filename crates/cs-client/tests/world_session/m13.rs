@@ -1029,7 +1029,7 @@ fn m13_toml_reports_invalid_catalogue_fields() {
 
 // Registration coverage for T-FAM-01, T-MCH-01, T-IXC-01 and T-BLC-01.
 #[test]
-fn m13_hud_registers_hidden_windows_and_diagnoses_controls() {
+fn t_ixc_01_m13_hud_registers_hidden_windows_and_diagnoses_controls() {
     use cs_formats::layout::{self, LayoutNode, NodeKind, registry};
     use cs_profile::ProfileSource;
 

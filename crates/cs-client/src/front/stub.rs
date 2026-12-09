@@ -766,6 +766,8 @@ impl SessionPort for StubPort {
                             content_release: self.content_release,
                             release_hash: self.release_hash,
                             motd: self.motd.clone(),
+                            // The stub answers `CreateAccount` (GST-048).
+                            registration: true,
                         },
                     })]
                 })

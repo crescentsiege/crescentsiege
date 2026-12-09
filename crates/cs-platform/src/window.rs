@@ -59,7 +59,7 @@ pub struct WindowConfig {
     /// The window icon (from content, PLAT-013). Ignored where the OS takes the icon from the
     /// application bundle (macOS).
     pub icon: Option<RgbaImage>,
-    /// The initial mode.
+    /// The initial mode, unless [`App::initial_mode`] picks one.
     pub mode: WindowMode,
     /// A stable application id: the Wayland `app_id` and the X11 `WM_CLASS`, which window-manager rules match
     /// (for example a tiling compositor's rule that floats the fixed-size window). Ignored on other platforms.
@@ -140,6 +140,18 @@ pub enum PlatformEvent {
 
 /// The application the window layer drives. All callbacks run on the main thread.
 pub trait App {
+    /// The mode the window opens in, chosen before it exists from the monitors the OS reports then (with their work
+    /// areas where the window system publishes them; none is `current` yet). `None`, the default, opens it in
+    /// [`WindowConfig::mode`]. A windowed size chosen here is in physical pixels, as everywhere else.
+    fn initial_mode(
+        &mut self,
+        monitors: &[MonitorInfo],
+        capabilities: DisplayCapabilities,
+    ) -> Option<WindowMode> {
+        let _ = (monitors, capabilities);
+        None
+    }
+
     /// The window exists. Create GPU resources here.
     fn started(&mut self, ctx: &mut WindowContext<'_>);
 

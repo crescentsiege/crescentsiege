@@ -66,6 +66,8 @@ struct Pair {
     asker: Side,
     owner: Side,
     phase: Phase,
+    /// The owner has been sent its ask (`TradeState { asked }` and `TradeAsked`).
+    owner_asked: bool,
 }
 
 struct Side {
@@ -141,8 +143,25 @@ impl Pair {
         let previous = std::mem::replace(&mut self.phase, Phase::Ended);
         if !matches!(previous, Phase::Ended | Phase::Reserving | Phase::Funding(_)) {
             self.state(true, Some(reason), detail.clone());
-            self.state(false, Some(reason), detail);
+            if self.owner_asked {
+                self.state(false, Some(reason), detail);
+            }
         }
+    }
+
+    /// Whether the ask is waiting for its owner to be told of it.
+    fn owner_unasked(&self) -> bool {
+        matches!(self.phase, Phase::Waiting(_)) && !self.owner_asked
+    }
+
+    /// MSG-165 (Q-1675): the owner's `TradeState { asked }`, then `TradeAsked`.
+    fn ask_owner(&mut self) {
+        self.owner_asked = true;
+        self.state(false, None, None);
+        self.owner.send(ServerMessage::TradeAsked(TradeAsked {
+            from: self.asker.peer.id,
+            name: self.asker.peer.name.clone(),
+        }));
     }
 
     fn publish_offer(&mut self, asker: bool, clears_decision: bool) {
@@ -218,6 +237,14 @@ impl Seat {
         }
     }
 
+    /// Tells the owner of its ask, unless the ask already ended or the owner was told.
+    fn ask_owner(&self) {
+        let mut pair = self.lock();
+        if pair.owner_unasked() {
+            pair.ask_owner();
+        }
+    }
+
     pub(super) fn expire(&self, now: Instant) {
         let mut pair = self.lock();
         if matches!(pair.phase, Phase::Waiting(deadline) if now >= deadline) {
@@ -272,6 +299,7 @@ pub(in crate::zone) async fn ask(simulation: &Simulation, world: WorldId, ask: A
                 asker: Side::new(&ask.asker),
                 owner: Side::new(&ask.target),
                 phase: Phase::Reserving,
+                owner_asked: false,
             })),
             asker: true,
         };
@@ -282,6 +310,7 @@ pub(in crate::zone) async fn ask(simulation: &Simulation, world: WorldId, ask: A
             .remote_call(move |zone| zone.reserve_asker(asker_id, ask_seat, view, npc))
             .await??;
         let target_seat = seat.other();
+        let owner_seat = seat.other();
         target
             .remote_call(move |zone| zone.reserve_target(target_id, target_seat, from, gm))
             .await??;
@@ -291,7 +320,24 @@ pub(in crate::zone) async fn ask(simulation: &Simulation, world: WorldId, ask: A
         asker
             .remote_call(move |zone| zone.fund_remote(asker_id, seat, npc, fee, post, done))
             .await??;
-        reply.await.map_err(|_| ItemCode::Other)?.map_err(ItemCode::from)
+        reply
+            .await
+            .map_err(|_| ItemCode::Other)?
+            .map_err(ItemCode::from)?;
+        // BLS-006 (Q-1675): the ask proceeds. The owner's zone ends its board session, then tells
+        // it of the ask; an owner between zones has no session to end.
+        let told = owner_seat.clone();
+        let asked = match zone(simulation, world, &ask.target) {
+            Ok(target) => target
+                .remote_call(move |zone| zone.ask_remote_owner(target_id, &told))
+                .await
+                .is_ok(),
+            Err(_) => false,
+        };
+        if !asked {
+            owner_seat.ask_owner();
+        }
+        Ok(())
     }
     start(simulation, world, ask)
         .await
@@ -332,14 +378,13 @@ impl Funding {
                     player.inventory.next_trade_ask = Some(Instant::now() + self.interval);
                 }
                 pair.phase = Phase::Waiting(Instant::now() + self.deadline);
-                pair.state(false, None, None);
-                pair.owner.send(ServerMessage::TradeAsked(TradeAsked {
-                    from: pair.asker.peer.id,
-                    name: pair.asker.peer.name.clone(),
-                }));
-                pair.state(true, None, None);
+                // Without a cancel the owner is told from its own zone (BLS-006, `ask`).
                 if let Some(reason) = cancelled {
+                    pair.ask_owner();
+                    pair.state(true, None, None);
                     pair.end(reason, None);
+                } else {
+                    pair.state(true, None, None);
                 }
             } else {
                 pair.end(TradeReason::Cancelled, None);
@@ -382,7 +427,8 @@ impl Zone {
         let player = self.remote_player(entity)?;
         Ok(TargetView {
             view: player.inventory_rule_view(),
-            busy: remote_busy(player, None),
+            // BLS-006 (Q-1675): the owner's own board session does not count.
+            busy: remote_busy(player, board::sale_window(player)),
             blocked: self.blocks_trade(player, asker, gm),
         })
     }
@@ -419,7 +465,7 @@ impl Zone {
         gm: cs_storage::GmLevel,
     ) -> Result<(), ItemCode> {
         let player = self.remote_player(entity)?;
-        if remote_busy(player, None) {
+        if remote_busy(player, board::sale_window(player)) {
             return Err(ItemCode::Busy);
         }
         if self.blocks_trade(player, asker, gm) {
@@ -430,6 +476,27 @@ impl Zone {
         }
         player.inventory.remote.set(seat);
         Ok(())
+    }
+
+    /// BLS-006 (Q-1675): the ask to the post's owner proceeds. An open board session of the owner
+    /// ends, its window closing (`NpcWindowClose { npc, sale_board }` without a code), before the
+    /// owner's `TradeState { asked }` and `TradeAsked`.
+    fn ask_remote_owner(&mut self, entity: EntityId, seat: &Seat) {
+        let matches = self
+            .residents
+            .get(&entity)
+            .is_some_and(|player| seat.matches(player));
+        let mut pair = seat.lock();
+        if !pair.owner_unasked() {
+            return;
+        }
+        if matches
+            && let Some(player) = self.residents.get_mut(&entity)
+            && board::sale_window(player).is_some()
+        {
+            player.close_npc_window(None);
+        }
+        pair.ask_owner();
     }
 
     fn fund_remote(

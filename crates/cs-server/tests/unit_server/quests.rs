@@ -1250,3 +1250,247 @@ async fn nqs_043_049_quest_times_and_repeats_follow_the_stepped_storage_clock() 
     assert_eq!(records(&world, id).await[&46].started_at, Some(reset + 7));
     world.end().await;
 }
+
+/// The `state` an `EntityState` about `id` carries, from the next one.
+#[track_caller]
+fn entity_state(bot: &mut Bot, id: EntityId) -> impl Future<Output = u32> + '_ {
+    recv(bot, move |message| match message {
+        ServerMessage::EntityState(state) if state.id == id => Some(state.state),
+        _ => None,
+    })
+}
+
+/// A GM command's reply text and the `state` of the `EntityState` about `id` it causes, in either order.
+async fn gm_state(bot: &mut Bot, line: &str, id: EntityId) -> (String, u32) {
+    bot.gm_command(line).unwrap();
+    let (mut reply, mut state) = (None, None);
+    let (result, state) = recv(bot, move |message| {
+        match message {
+            ServerMessage::GmResult(result) => reply = Some(result),
+            ServerMessage::EntityState(entity) if entity.id == id => state = Some(entity.state),
+            _ => {}
+        }
+        reply.clone().zip(state)
+    })
+    .await;
+    assert!(result.ok, "{line}: {result:?}");
+    (result.text, state)
+}
+
+/// NQS-070 (Q-1667, Q-1669, MSG-010): `entities.quest_state_bits` sets each row's bit while the player's record of
+/// its quest has the row's status name: on entering (`EnterWorld.self_state.flags` and the spawn the view gets)
+/// and on every record change (start, GM set, deletion), with `EntityState` to the viewer and to the player itself.
+/// Other bits (here `sitting`) stay; a quest that is not in the content never matches; each row keeps its own bit.
+#[tokio::test]
+async fn nqs_070_quest_state_bits_follow_the_record_on_entry_and_change() {
+    use cs_bot::proto::entity_state_bits::SITTING;
+    const ACTIVE_60: u32 = 1 << 16;
+    const DONE_61: u32 = 1 << 17;
+    const UNKNOWN: u32 = 1 << 18;
+    const DONE_60: u32 = 1 << 19;
+    const QUEST_BITS: u32 = ACTIVE_60 | DONE_61 | UNKNOWN | DONE_60;
+    let _timed = Timed::start("nqs_070");
+    let quests = "[[row]]\nid=60\ntitle='test.quest'\n[[row]]\nid=61\ntitle='test.quest'";
+    let steps =
+        "[[row]]\nquest=60\nstep=1\nvariant=0\nauto_ready=false\n[[row]]\nquest=61\nstep=1\nvariant=0";
+    let content = small_content("", "", quests, steps)
+        .file(
+            "profile/profile.toml",
+            "name='synthetic'\nversion='1.0.0'\nprofile_api='1.0'\n[parts]\nvalues=['looks','quests_party','entities']",
+        )
+        .file(
+            "profile/entities/entities.toml",
+            "quest_state_bits = [{ bit = 16, quest = 60, status = 'active' }, \
+             { bit = 17, quest = 61, status = 'done' }, { bit = 18, quest = 999, status = 'active' }, \
+             { bit = 19, quest = 60, status = 'done' }]",
+        );
+    let world = quest_world(content).await;
+    let id = seed_player(
+        &world,
+        "QuestBearer",
+        1,
+        BTreeMap::from([
+            (61, stored(StoredStatus::Done, 1, 1, Some(1))),
+            (999, stored(StoredStatus::Active, 1, 0, None)),
+        ]),
+    )
+    .await;
+    let viewer_id = seed_player(&world, "QuestViewer", 1, BTreeMap::new()).await;
+
+    // Entering: the player's own flags and its spawn carry the record's bit, and only that one.
+    let (mut world_bot, _) = world.world_session("QuestBearer").await;
+    let entered = world_bot.select_character(id.0).await.unwrap();
+    assert_eq!(entered.self_state.flags & QUEST_BITS, DONE_61);
+    let mut bearer = world_bot;
+    bearer.zone_ready(entered.zone).await.unwrap();
+    let entity = entered.entity;
+    let (mut viewer, _, entry) = world.join("QuestViewer", viewer_id).await;
+    let spawn = entry.entities.iter().find(|spawn| spawn.id == entity).unwrap();
+    assert_eq!(spawn.state & QUEST_BITS, DONE_61);
+    // The bits that are not quest bits (whatever entry gives) stay through every change.
+    let other = (spawn.state & !QUEST_BITS) | SITTING;
+
+    bearer
+        .send(ClientMessage::Posture(cs_bot::proto::Posture { sitting: true }))
+        .unwrap();
+    assert_eq!(entity_state(&mut viewer, entity).await, other | DONE_61);
+    assert_eq!(entity_state(&mut bearer, entity).await, other | DONE_61);
+
+    // Changing into the status sets the bit, for the view and the player.
+    request(&bearer, 1, 60, QuestAction::Start, None, None);
+    assert_eq!(update(&mut bearer, 60).await.record.status, QuestStatus::Active);
+    let expected = other | DONE_61 | ACTIVE_60;
+    assert_eq!(entity_state(&mut bearer, entity).await, expected);
+    assert_eq!(entity_state(&mut viewer, entity).await, expected);
+
+    // Changing away clears it; the row on the same quest's other status sets its own bit.
+    let expected = other | DONE_61 | DONE_60;
+    assert_eq!(
+        gm_state(&mut bearer, "quest 60 done 1", entity).await,
+        ("Quest updated".to_owned(), expected)
+    );
+    assert_eq!(entity_state(&mut viewer, entity).await, expected);
+
+    // Deleting the record clears its bits.
+    let expected = other | DONE_61;
+    assert_eq!(
+        gm_state(&mut bearer, "quest 60 none", entity).await,
+        ("Quest updated".to_owned(), expected)
+    );
+    assert_eq!(entity_state(&mut viewer, entity).await, expected);
+    world.end().await;
+}
+
+/// The quest replies among `seen`, in order: the completion's `InventoryUpdate { quest }`,
+/// `LevelChange`, `SelfStats`, each `QuestUpdate` and `QuestCounter`, `QuestReward` and every
+/// `QuestResult` with its seq and code.
+fn quest_replies(seen: &[ServerMessage]) -> Vec<String> {
+    seen.iter()
+        .filter_map(|message| match message {
+            ServerMessage::InventoryUpdate(update) if update.reason == InventoryReason::Quest => {
+                Some("inventory".to_owned())
+            }
+            ServerMessage::LevelChange(_) => Some("level".to_owned()),
+            ServerMessage::SelfStats(_) => Some("stats".to_owned()),
+            ServerMessage::QuestUpdate(update) => Some(format!(
+                "update {} {:?} {:?} {}",
+                update.record.quest, update.reason, update.record.status, update.deleted
+            )),
+            ServerMessage::QuestCounter(counter) => Some(format!("counter {}", counter.quest)),
+            ServerMessage::QuestReward(reward) => Some(format!("reward {}", reward.quest)),
+            ServerMessage::QuestResult(result) => Some(format!("result {:?} {:?}", result.seq, result.code)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Sends a `QuestRequest` once everything before it has been read; the quest replies through its
+/// `QuestResult` and up to a zone round trip after it.
+async fn quest_exchange(
+    bot: &mut Bot,
+    entity: EntityId,
+    seq: u16,
+    (quest, action): (u32, QuestAction),
+    npc: Option<EntityId>,
+    pick: Option<u8>,
+) -> Vec<String> {
+    zone_barrier(bot, entity).await;
+    request(bot, seq, quest, action, npc, pick);
+    let mut seen = until(
+        bot,
+        |message| matches!(message, ServerMessage::QuestResult(result) if result.seq == Some(seq)),
+    )
+    .await;
+    seen.extend(zone_barrier(bot, entity).await);
+    quest_replies(&seen)
+}
+
+/// T-MSG-52 (MSG-062, the note "48, order of replies"): each `QuestRequest` action (start,
+/// check, complete, abandon), accepted and refused, gets exactly one `QuestResult` carrying its
+/// `seq`, after the updates it caused: an accepted completion sends `InventoryUpdate { quest }`,
+/// `LevelChange`, `SelfStats`, `QuestUpdate`, `QuestReward`, then the result, after its storage
+/// commit; a refusal changes nothing and gets the result alone.
+#[tokio::test]
+async fn t_msg_52_each_quest_request_gets_one_result_with_its_seq_after_its_updates() {
+    use QuestAction::{Abandon, Check, Complete, Start};
+    let _timed = Timed::start("t_msg_52");
+    let world = quest_world(quest_content(false, "")).await;
+    let record = QuestRecord {
+        variant: 1,
+        counters: [2, 1, 0, 0],
+        ..stored(StoredStatus::Active, 1, 0, None)
+    };
+    let id = seed_player(&world, "QuestSage", 11, BTreeMap::from([(41, record)])).await;
+    let (mut sage, entity, entry) = world.join("QuestSage", id).await;
+    let giver = entry.npcs().find(|npc| npc.template == 4).unwrap().id;
+    let bot = &mut sage;
+
+    // Start: refused (level 3 needed), then accepted (a step with no needs is met at its start,
+    // NQS-043, NQS-046, so the started record is already `ready`).
+    assert_eq!(
+        quest_exchange(bot, entity, 1, (42, Start), None, None).await,
+        ["result Some(1) Level"]
+    );
+    assert_eq!(
+        quest_exchange(bot, entity, 2, (47, Start), None, None).await,
+        ["update 47 Start Ready false", "result Some(2) Ok"]
+    );
+    // Check: refused (41's items are missing), then accepted.
+    assert_eq!(
+        quest_exchange(bot, entity, 3, (41, Check), None, None).await,
+        ["result Some(3) Requirements"]
+    );
+    assert_eq!(
+        quest_exchange(bot, entity, 4, (47, Check), None, None).await,
+        ["result Some(4) Ok"]
+    );
+    // Complete: refused (41 is not ready), then 47 accepted (no rewards).
+    assert_eq!(
+        quest_exchange(bot, entity, 5, (41, Complete), Some(giver), Some(2)).await,
+        ["result Some(5) WrongState"]
+    );
+    assert_eq!(
+        quest_exchange(bot, entity, 6, (47, Complete), None, None).await,
+        ["update 47 Complete Done false", "reward 47", "result Some(6) Ok"]
+    );
+
+    // 41 made ready: a refused pick, then the completion with every update of the note.
+    gm(bot, "give 501 2").await;
+    settle(&world).await;
+    assert_eq!(update(bot, 41).await.reason, QuestUpdateReason::Ready);
+    let session = dialog(bot, Some(giver)).await;
+    assert_eq!(session.style, DialogStyle::ViewerPick);
+    let before = world.saved(id).await;
+    assert_eq!(
+        quest_exchange(bot, entity, 7, (41, Complete), Some(giver), Some(0)).await,
+        ["result Some(7) Choose"]
+    );
+    assert_eq!(world.saved(id).await, before);
+    assert_eq!(
+        quest_exchange(bot, entity, 8, (41, Complete), Some(giver), Some(2)).await,
+        [
+            "inventory",
+            "level",
+            "stats",
+            "update 41 Step Active false",
+            "reward 41",
+            "result Some(8) Ok"
+        ]
+    );
+    let committed = world.saved(id).await;
+    assert_eq!((committed.money, committed.events.quests[&41].step), (12, 2));
+
+    // Abandon: accepted (41 has no completions, so its record is deleted), then refused (no
+    // record any more).
+    assert_eq!(
+        quest_exchange(bot, entity, 9, (41, Abandon), None, None).await,
+        ["update 41 Abandon Active true", "result Some(9) Ok"]
+    );
+    assert_eq!(
+        quest_exchange(bot, entity, 10, (41, Abandon), None, None).await,
+        ["result Some(10) WrongState"]
+    );
+    assert!(!records(&world, id).await.contains_key(&41));
+    drop(sage);
+    world.end().await;
+}

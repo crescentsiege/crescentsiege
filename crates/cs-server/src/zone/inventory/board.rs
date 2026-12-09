@@ -287,7 +287,8 @@ impl Zone {
     }
 }
 
-fn sale_window(player: &Resident) -> Option<EntityId> {
+/// The NPC of the character's board session, if it has one.
+pub(in crate::zone::inventory) fn sale_window(player: &Resident) -> Option<EntityId> {
     player
         .inventory
         .window

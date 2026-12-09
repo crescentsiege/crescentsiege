@@ -5,7 +5,7 @@ use std::io::{BufRead, Write};
 use std::num::IntErrorKind;
 use std::path::Path;
 
-use cs_storage::{Account, GmLevel, StorageError, password};
+use cs_storage::{Account, GmLevel, PasswordRule, StorageError, password};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tracing::info;
 use zeroize::Zeroizing;
@@ -47,6 +47,102 @@ pub fn create_with_password(
     );
     writeln!(out, "created account id={} name={}", account.id, account.name)?;
     Ok(account)
+}
+
+/// Random characters in a generated password: four groups of this many, joined by `-`.
+const GENERATED_GROUP: usize = 5;
+/// Length of a generated password under the default rules: 20 random characters and three `-`.
+const GENERATED_LENGTH: usize = 4 * GENERATED_GROUP + 3;
+/// Letters and digits that read back unambiguously when a password is passed on by hand: no
+/// `0`, `O`, `o`, `1`, `l` or `I`. 56 characters, so 20 of them carry over 110 bits.
+const GENERATED_ALPHABET: &[u8; 56] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789";
+/// Generated candidates tried before the rules are reported as unsatisfiable.
+const GENERATED_ATTEMPTS: usize = 64;
+
+/// A random password from the operating system's CSPRNG for `account create
+/// --generate-password` (SRV-002, Q-1676): groups of five unambiguous letters and digits joined
+/// by `-` (so it has a symbol), with an uppercase letter, a lowercase letter and a digit, as
+/// long as the rule allows (23 bytes under the default rules). It meets `rule`, or the error
+/// says the rules leave no room for one.
+pub fn generate_password(rule: &PasswordRule) -> Result<Zeroizing<String>, AdminError> {
+    let length = GENERATED_LENGTH.max(rule.min_bytes).min(rule.max_bytes);
+    for _ in 0..GENERATED_ATTEMPTS {
+        let candidate = generated_candidate(length)?;
+        let random = candidate.bytes().filter(|&byte| byte != b'-');
+        let has = |class: fn(&u8) -> bool| random.clone().any(|byte| class(&byte));
+        let classes = has(u8::is_ascii_uppercase) && has(u8::is_ascii_lowercase) && has(u8::is_ascii_digit);
+        if (classes || length < 3) && rule.validate(&candidate).is_ok() {
+            return Ok(candidate);
+        }
+    }
+    Err(AdminError::InvalidArgument(
+        "the configured password rules leave no room for a generated password; choose one with --password-file"
+            .to_owned(),
+    ))
+}
+
+/// `length` characters: every sixth one `-` (never the last), the others drawn uniformly from
+/// [`GENERATED_ALPHABET`] by rejection sampling of random bytes.
+fn generated_candidate(length: usize) -> Result<Zeroizing<String>, AdminError> {
+    // The largest multiple of the alphabet's size that a byte holds; bytes above are redrawn.
+    const LIMIT: usize = 256 - 256 % GENERATED_ALPHABET.len();
+    let mut password = Zeroizing::new(String::with_capacity(length));
+    let mut random = Zeroizing::new([0u8; 64]);
+    let mut used = random.len();
+    while password.len() < length {
+        let at = password.len() + 1;
+        if at.is_multiple_of(GENERATED_GROUP + 1) && at != length {
+            password.push('-');
+            continue;
+        }
+        if used == random.len() {
+            getrandom::fill(&mut *random).map_err(|error| {
+                AdminError::Io(std::io::Error::other(format!("no random source: {error}")))
+            })?;
+            used = 0;
+        }
+        let byte = random.get(used).copied().unwrap_or(u8::MAX);
+        used += 1;
+        if usize::from(byte) < LIMIT
+            && let Some(&chosen) = GENERATED_ALPHABET.get(usize::from(byte) % GENERATED_ALPHABET.len())
+        {
+            password.push(char::from(chosen));
+        }
+    }
+    Ok(password)
+}
+
+/// Creates a new account with a password from [`generate_password`] and prints that password
+/// once, after the usual line, as `password: <password>` (SRV-002, Q-1676). The password is
+/// never logged: the create event names the account only.
+pub fn create_generated(ctx: &AdminContext, name: &str, out: &mut impl Write) -> Result<Account, AdminError> {
+    ctx.account_rules.validate_name(name)?;
+    let secret_pw = generate_password(&ctx.account_rules.password)?;
+    let account = create_with_password(ctx, name, secret_pw.clone(), out)?;
+    print_generated_password(&secret_pw, out)?;
+    Ok(account)
+}
+
+/// `account create <name> --generate-password` on a running server (SRV-002): the request the
+/// status socket runs and the password to show with [`print_generated_password`] once it has
+/// answered. The password is made up on the operator's side under `rule` (the configured
+/// rules, or the defaults without a configuration) and travels like a typed one, so the server
+/// never handles it differently.
+pub fn generated_create_request(
+    name: String,
+    rule: &PasswordRule,
+) -> Result<(crate::ops::protocol::Request, Zeroizing<String>), AdminError> {
+    let secret_pw = generate_password(rule)?;
+    let request = crate::ops::protocol::Request::AccountCreate {
+        name,
+        password: crate::ops::protocol::Password::new(secret_pw.clone()),
+    };
+    Ok((request, secret_pw))
+}
+
+/// The line that shows a generated password, the only place it ever appears (SRV-002).
+pub fn print_generated_password(secret_pw: &str, out: &mut impl Write) -> std::io::Result<()> {
+    writeln!(out, "password: {secret_pw}")
 }
 
 /// Lists all accounts ordered by ID (SRV-002, ARCH-123: never prints password hashes).

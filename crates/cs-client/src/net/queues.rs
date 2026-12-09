@@ -161,15 +161,22 @@ impl<T> RecvQueue<T> {
     }
 }
 
-/// What the transport did with a message handed to it.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Forward<T> {
+/// What the transport did with one message of a batch handed to it (ENG-094).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Forward {
     /// Queued for writing.
     Queued,
     /// Not queued and not to be retried: refused for its state, dropped, or the connection is closing.
     Discarded,
-    /// The transport's queue is full; the message is given back to be tried again.
-    Full(T),
+}
+
+/// The transport's answer to a batch (ENG-094): what became of each message it took, in order, and the messages
+/// its queue had no room for, from the first that did not fit to the end of the batch, in order. Those go back to
+/// the front of the outbound queue, to be handed over first next time.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Handed<T> {
+    pub taken: Vec<Forward>,
+    pub rest: Vec<T>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -224,18 +231,29 @@ impl<T> SendQueue<T> {
         Ok(())
     }
 
-    /// Hand waiting messages to the transport in order until it is full.
-    pub(crate) fn forward(&mut self, mut send: impl FnMut(T) -> Forward<T>) {
-        while let Some((item, bytes)) = self.waiting.pop_front() {
-            match send(item) {
+    /// Hand every waiting message to the transport in one batch, in order (ENG-094). The messages it took leave
+    /// the waiting line: a queued one still counts until written, a discarded one frees its bytes at once. The
+    /// rest it gives back stay at the front, in order, with their bytes still counted (ENG-095).
+    pub(crate) fn forward(&mut self, send: impl FnOnce(Vec<T>) -> Handed<T>) {
+        if self.waiting.is_empty() {
+            return;
+        }
+        let (batch, sizes): (Vec<T>, Vec<usize>) = self.waiting.drain(..).unzip();
+        let Handed { taken, rest } = send(batch);
+        debug_assert_eq!(taken.len().saturating_add(rest.len()), sizes.len());
+        let mut sizes = sizes.into_iter();
+        for (outcome, bytes) in taken.into_iter().zip(sizes.by_ref()) {
+            match outcome {
                 Forward::Queued => self.handed.push_back(bytes),
                 Forward::Discarded => self.bytes = self.bytes.saturating_sub(bytes),
-                Forward::Full(item) => {
-                    self.waiting.push_front((item, bytes));
-                    break;
-                }
             }
         }
+        // The rest are the batch's last messages; anything unaccounted for is gone.
+        let lost = sizes.len().saturating_sub(rest.len());
+        for bytes in sizes.by_ref().take(lost) {
+            self.bytes = self.bytes.saturating_sub(bytes);
+        }
+        self.waiting.extend(rest.into_iter().zip(sizes));
     }
 
     /// The network thread queued a message of its own (a round-trip `Ping`) in the transport.
@@ -536,12 +554,13 @@ mod tests {
         }
         assert_eq!(queue.offer(4, 20, start), Err(4));
         let mut sent = Vec::new();
-        queue.forward(|item| {
-            if item == 3 {
-                return Forward::Full(item);
+        queue.forward(|mut batch| {
+            let rest = batch.split_off(2);
+            sent.extend(batch);
+            Handed {
+                taken: vec![Forward::Queued; 2],
+                rest,
             }
-            sent.push(item);
-            Forward::Queued
         });
         assert_eq!(sent, [1, 2]);
         // Handed but not written: still counted.
@@ -549,9 +568,13 @@ mod tests {
         assert_eq!(queue.offer(4, 20, start), Err(4));
         queue.written(1);
         assert_eq!(queue.bytes(), 60);
-        queue.forward(|item| {
-            sent.push(item);
-            Forward::Discarded
+        queue.forward(|batch| {
+            let taken = vec![Forward::Discarded; batch.len()];
+            sent.extend(batch);
+            Handed {
+                taken,
+                rest: Vec::new(),
+            }
         });
         assert_eq!(sent, [1, 2, 3]);
         assert_eq!(queue.bytes(), 30);
@@ -574,7 +597,10 @@ mod tests {
         let mut queue = SendQueue::new(&config());
         queue.offer('a', 60, start).unwrap();
         queue.offer('b', 40, start).unwrap();
-        queue.forward(|_| Forward::Queued);
+        queue.forward(|batch| Handed {
+            taken: vec![Forward::Queued; batch.len()],
+            rest: Vec::new(),
+        });
         assert!(
             !queue.stalled(start + Duration::from_secs(60), stall),
             "not full yet"

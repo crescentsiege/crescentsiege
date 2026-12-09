@@ -1,7 +1,7 @@
 //! Resolved front-end layouts, control roles and message text (GST-010 to GST-015).
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::{Arc, Mutex},
 };
 
@@ -24,7 +24,7 @@ use cs_profile::{
 use cs_ui::{
     BoxAnswer, NodeId,
     message_box::{BoxRequest, BoxStyle},
-    tree::{MissingControls, UiTree},
+    tree::UiTree,
 };
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -449,17 +449,54 @@ impl FrontContent {
     }
 }
 
+/// Screen control roles (GST-012). A role whose path does not resolve is inert and logged once per role per
+/// window (Q-1662) unless its mark leaves it unreported (`front::screen_role_mark`, the marks LAY-060 lists).
 #[derive(Debug, Default)]
 pub struct ControlRoles {
-    missing: MissingControls,
+    warned: HashSet<(String, String)>,
 }
 
 impl ControlRoles {
-    pub fn resolve(&mut self, profile: &Profile, window: &str, tree: &UiTree, role: &str) -> Option<NodeId> {
-        let path = front::screen_path(profile, window, role)?;
-        self.missing.find(tree, window, &path, |window, path| {
+    /// `holds` answers a role's GST-041 condition: while it holds the role is required, otherwise it is treated
+    /// as *(optional)* and a missing control is not reported (Q-1662). A role marked *(optional)* is never
+    /// reported (GST-012, Q-1535).
+    pub fn resolve(
+        &mut self,
+        profile: &Profile,
+        window: &str,
+        tree: &UiTree,
+        role: &str,
+        holds: impl FnOnce(front::RoleCondition) -> bool,
+    ) -> Option<NodeId> {
+        self.resolve_reporting(profile, window, tree, role, holds, |window, role, path| {
             tracing::warn!(window, role, path, "front-end control path did not resolve");
         })
+    }
+
+    fn resolve_reporting(
+        &mut self,
+        profile: &Profile,
+        window: &str,
+        tree: &UiTree,
+        role: &str,
+        holds: impl FnOnce(front::RoleCondition) -> bool,
+        warn: impl FnOnce(&str, &str, &str),
+    ) -> Option<NodeId> {
+        // GST-010: a window with no registry entry or no layout is empty and its features are inert. LAY-030 warns
+        // per layout, so an empty window reports none of its roles.
+        let root = tree.root()?;
+        let path = front::screen_path(profile, window, role)?;
+        if path.is_empty() {
+            return None;
+        }
+        let node = tree.find_from(root, path.split('/'));
+        if node.is_none()
+            && front::screen_role_mark(window, role).reported(holds)
+            && self.warned.insert((window.to_owned(), role.to_owned()))
+        {
+            warn(window, role, &path);
+        }
+        node
     }
 }
 
@@ -735,5 +772,148 @@ variants=[
         assert_eq!(choose(1, (0, true)), "open");
         assert_eq!(choose(1, (0, false)), "unknown");
         assert_eq!(choose(1, (3, false)), "zone");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod control_role_tests {
+    use super::*;
+    use cs_profile::engine::{engine_tables, front::RoleCondition, profile_schema};
+    use cs_ui::placement::UiScale;
+
+    fn profile() -> Profile {
+        Profile::defaults(&profile_schema().unwrap(), &engine_tables().unwrap())
+    }
+
+    /// A login window whose account panel has only `submit`.
+    fn login_tree() -> UiTree {
+        let layout = layout::read(
+            b"format=1\ndesign_size=[100,100]\n[root]\nkind='window'\nrect=[0,0,100,100]\n\
+              [[root.children]]\nkind='window'\nid='panel_account'\nrect=[0,0,50,50]\n\
+              [[root.children.children]]\nkind='button'\nid='submit'\nrect=[0,0,10,10]\n",
+        )
+        .unwrap();
+        UiTree::new(&layout.root, UiScale::default())
+    }
+
+    fn resolve(
+        roles: &mut ControlRoles,
+        window: &str,
+        role: &str,
+        holds: bool,
+        warnings: &mut Vec<String>,
+    ) -> Option<NodeId> {
+        let tree = login_tree();
+        roles.resolve_reporting(
+            &profile(),
+            window,
+            &tree,
+            role,
+            |_| holds,
+            |window, role, path| warnings.push(format!("{window} {role} {path}")),
+        )
+    }
+
+    // GST-012, Q-1662: each unresolved role is logged once per window, not only the window's first one.
+    #[test]
+    fn q1662_gst_012_each_unresolved_role_is_logged_once_per_window() {
+        let mut roles = ControlRoles::default();
+        let mut warnings = Vec::new();
+        for _ in 0..3 {
+            for role in ["quit", "options", "submit"] {
+                resolve(&mut roles, "login", role, true, &mut warnings);
+            }
+        }
+        assert!(resolve(&mut roles, "login", "submit", true, &mut warnings).is_some());
+        assert_eq!(
+            warnings,
+            [
+                "login quit panel_account/quit",
+                "login options panel_account/options"
+            ]
+        );
+    }
+
+    // GST-012, Q-1535, Q-1670, LAY-060: the client reports by the marks the viewer lists. The group marks and the
+    // gauge scan are left out without a report; of the group-name run only an absent first element is reported,
+    // and the index where the scan stops is not.
+    #[test]
+    fn q1535_q1670_gst_012_roles_are_reported_by_their_screen_role_mark() {
+        let mut roles = ControlRoles::default();
+        let mut warnings = Vec::new();
+        for role in ["group_mark_left.1", "group_mark_right.2"] {
+            assert_eq!(resolve(&mut roles, "login", role, true, &mut warnings), None);
+        }
+        for role in ["gauge.1", "gauge.2"] {
+            assert_eq!(
+                resolve(&mut roles, "world_entry", role, true, &mut warnings),
+                None
+            );
+        }
+        assert!(warnings.is_empty(), "{warnings:?}");
+        for role in ["group_name.1", "group_name.2", "group_name.5"] {
+            resolve(&mut roles, "login", role, true, &mut warnings);
+        }
+        resolve(&mut roles, "world_entry", "name", true, &mut warnings);
+        assert_eq!(
+            warnings,
+            [
+                "login group_name.1 world_list/group_1",
+                "world_entry name entry/name",
+            ]
+        );
+    }
+
+    // GST-010, GST-012, LAY-030: a window without a layout is empty and inert; its roles are not reported.
+    #[test]
+    fn gst_010_an_empty_window_reports_none_of_its_roles() {
+        let mut roles = ControlRoles::default();
+        let mut warnings = Vec::new();
+        let empty = UiTree::empty(UiScale::default());
+        for role in ["info", "progress", "version"] {
+            let found = roles.resolve_reporting(
+                &profile(),
+                "loading",
+                &empty,
+                role,
+                |_| true,
+                |window, role, path| warnings.push(format!("{window} {role} {path}")),
+            );
+            assert_eq!(found, None);
+        }
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    // GST-012, GST-041, Q-1662: `homepage` and `register` are required only while their condition holds;
+    // otherwise a missing one is left out without a report.
+    #[test]
+    fn q1662_gst_041_conditional_login_roles_are_required_only_while_their_condition_holds() {
+        assert_eq!(
+            front::screen_role_condition("login", "homepage"),
+            Some(RoleCondition::Website)
+        );
+        assert_eq!(
+            front::screen_role_condition("login", "register"),
+            Some(RoleCondition::Registration)
+        );
+        assert_eq!(front::screen_role_condition("login", "quit"), None);
+
+        let mut roles = ControlRoles::default();
+        let mut warnings = Vec::new();
+        for role in ["homepage", "register"] {
+            assert_eq!(resolve(&mut roles, "login", role, false, &mut warnings), None);
+        }
+        assert!(warnings.is_empty(), "{warnings:?}");
+        for role in ["homepage", "register"] {
+            resolve(&mut roles, "login", role, true, &mut warnings);
+        }
+        assert_eq!(
+            warnings,
+            [
+                "login homepage panel_account/homepage",
+                "login register panel_account/register"
+            ]
+        );
     }
 }

@@ -525,6 +525,49 @@ mod tests {
         assert_eq!(compared, golden.len(), "every covered table is still registered");
     }
 
+    // NQS-070 (Q-1667, Q-1669): `cs-pack build` refuses a profile whose `entities.quest_state_bits` uses a bit twice.
+    #[test]
+    fn nqs_070_build_refuses_a_quest_state_bit_used_twice() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("input");
+        let entities = input.join(cs_profile::engine::entities::FILE);
+        fs::create_dir_all(entities.parent().unwrap()).unwrap();
+        fs::write(input.join("package.toml"), "name = 'test'\nversion = '1.0.0'").unwrap();
+        fs::write(
+            input.join(cs_profile::MANIFEST_ID),
+            format!(
+                "name = 'test'\nversion = '1.0.0'\nprofile_api = '{}'\n[parts]\nvalues = ['entities']",
+                cs_profile::PROFILE_API
+            ),
+        )
+        .unwrap();
+        let out = temp.path().join("store");
+        let store = BlobStore::new(&out, Limits::default());
+        let build =
+            || crate::build::package(&input, &out, None, &store, &crate::progress::Progress::default());
+
+        fs::write(
+            &entities,
+            "quest_state_bits = [{ bit = 16, quest = 3, status = 'active' }, { bit = 17, quest = 3, status = 'done' }]",
+        )
+        .unwrap();
+        build().unwrap();
+
+        fs::write(
+            &entities,
+            "quest_state_bits = [{ bit = 16, quest = 3, status = 'active' }, { bit = 16, quest = 4, status = 'done' }]",
+        )
+        .unwrap();
+        let error = build().unwrap_err().to_string();
+        for expected in [
+            cs_profile::engine::entities::FILE,
+            "quest_state_bits.1.bit",
+            "uses bit 16 twice",
+        ] {
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
     #[test]
     fn reordered_compound_key_is_not_an_extension() {
         let source = r#"

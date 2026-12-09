@@ -848,6 +848,89 @@ const SCREEN_ROLES: &[(&str, &[(&str, &str)])] = &[
     ),
 ];
 
+/// The condition under which a role is used (GST-041). While it holds the role is bound and required; otherwise
+/// it is treated as *(optional)* (GST-012, Q-1662).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RoleCondition {
+    /// The realm file has `website` (PKG-001).
+    Website,
+    /// The server allows registration (SES-004).
+    Registration,
+}
+
+/// The GST-041 condition of a screen role; `None` for a role that is always used.
+pub fn screen_role_condition(window: &str, role: &str) -> Option<RoleCondition> {
+    match (window, role) {
+        ("login", "homepage") => Some(RoleCondition::Website),
+        ("login", "register") => Some(RoleCondition::Registration),
+        _ => None,
+    }
+}
+
+/// Role families left out without a report when unresolved: the GST control tables mark them *(optional)*
+/// (GST-012, Q-1535), or their rule scans them without a report (GST-055's `gauge.{n}`, Q-1535).
+const OPTIONAL_SCREEN_ROLES: &[(&str, &str)] = &[
+    ("login", "group_mark_left.{n}"),
+    ("login", "group_mark_right.{n}"),
+    ("world_entry", "gauge.{n}"),
+];
+
+/// Role families that are numbered runs (HUD-007 `run`): scanned from `{n}` = 1 upwards, stopping at the first
+/// number that does not resolve (GST-040's `group_name.{n}`, which sizes the group slots).
+const RUN_SCREEN_ROLES: &[(&str, &str)] = &[("login", "group_name.{n}")];
+
+/// A screen role's binding mark (HUD-007) as the GST control tables give it, for listing absent controls (LAY-060)
+/// and for deciding which unresolved roles the client reports (GST-012). The order puts the strongest mark first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RoleMark {
+    /// Unresolved is reported. The first element of a run is required too (HUD-007).
+    Required,
+    /// Required while the condition holds and otherwise treated as *(optional)* (GST-012, Q-1662).
+    When(RoleCondition),
+    /// An element after the first of a numbered run (HUD-007): the scan ends at the first number that does not
+    /// resolve, without a report, so the elements after it are never looked up (GST-040, Q-1670).
+    Run,
+    /// Marked *(optional)* (GST-012).
+    Optional,
+}
+
+impl RoleMark {
+    /// Whether an unresolved role with this mark is logged (GST-012): every role except one a control table marks
+    /// *(optional)*, one whose GST-041 condition does not hold (`holds` answers it) and a run's element after the
+    /// first, where the scan stops without a report (HUD-007, GST-040, Q-1670). A run's first element is
+    /// [RoleMark::Required], so an absent one is logged.
+    pub fn reported(self, holds: impl FnOnce(RoleCondition) -> bool) -> bool {
+        match self {
+            Self::Required => true,
+            Self::When(condition) => holds(condition),
+            Self::Run | Self::Optional => false,
+        }
+    }
+}
+
+/// The mark of a concrete role of `window`; a family pattern takes the mark of its elements after the first.
+pub fn screen_role_mark(window: &str, role: &str) -> RoleMark {
+    let in_families = |families: &'static [(&'static str, &'static str)]| {
+        families
+            .iter()
+            .filter(|(name, _)| *name == window)
+            .find_map(|(_, pattern)| family(pattern, role))
+    };
+    if let Some(condition) = screen_role_condition(window, role) {
+        RoleMark::When(condition)
+    } else if in_families(OPTIONAL_SCREEN_ROLES).is_some() {
+        RoleMark::Optional
+    } else if let Some(indices) = in_families(RUN_SCREEN_ROLES) {
+        if indices.get("n") == Some(&"1") {
+            RoleMark::Required
+        } else {
+            RoleMark::Run
+        }
+    } else {
+        RoleMark::Required
+    }
+}
+
 type RoleArgs<'a> = BTreeMap<&'a str, &'a str>;
 
 fn family<'a>(pattern: &'a str, role: &'a str) -> Option<RoleArgs<'a>> {
@@ -924,6 +1007,18 @@ pub fn screen_path(profile: &Profile, window: &str, role: &str) -> Option<String
             (*value).to_owned()
         })
     })
+}
+
+/// The path `profile/ui/screens.toml` maps a role of `window` to (GST-012), or `None` when the profile does not map
+/// it and the role uses its default path. Only a role without indices has one fixed path, so a family role is
+/// `None` here and [screen_path] gives its path. An empty path is the role mapped to absent.
+pub fn screen_mapping<'a>(profile: &'a Profile, window: &str, role: &str) -> Option<&'a str> {
+    screen_roles(window, profile.structured_file(LOADING_FILE))?
+        .iter()
+        .any(|(name, _)| *name == role && !role.contains('{'))
+        .then_some(())?;
+    let overrides = profile.structured_file(SCREENS_FILE)?.get(window)?.as_table()?;
+    role_field(overrides, role)?.as_str()
 }
 
 fn role_field<'a>(doc: &'a Doc, key: &str) -> Option<&'a Field> {
@@ -2675,6 +2770,47 @@ mod tests {
                     .contains("cross_margin")
             );
         }
+    }
+
+    // HUD-007, GST-040: `group_name.{n}` is a run scanned from 1; its first element is required and the rest are
+    // `run`. GST-055, Q-1535: the `gauge.{n}` scan reports nothing, so each gauge is optional.
+    #[test]
+    fn hud_007_gst_040_group_names_are_a_run_and_gauges_are_scanned_without_a_report() {
+        assert_eq!(screen_role_mark("login", "group_name.1"), RoleMark::Required);
+        for role in ["group_name.2", "group_name.20", "group_name.{n}"] {
+            assert_eq!(screen_role_mark("login", role), RoleMark::Run, "{role}");
+        }
+        for role in ["gauge.1", "gauge.2", "gauge.12"] {
+            assert_eq!(
+                screen_role_mark("world_entry", role),
+                RoleMark::Optional,
+                "{role}"
+            );
+        }
+        for role in ["group_mark_left.1", "group_mark_right.3"] {
+            assert_eq!(screen_role_mark("login", role), RoleMark::Optional, "{role}");
+        }
+        // The families belong to their windows only.
+        assert_eq!(
+            screen_role_mark("world_entry", "group_name.2"),
+            RoleMark::Required
+        );
+        assert_eq!(screen_role_mark("login", "gauge.2"), RoleMark::Required);
+        assert_eq!(screen_role_mark("world_entry", "name"), RoleMark::Required);
+        assert_eq!(
+            screen_role_mark("login", "homepage"),
+            RoleMark::When(RoleCondition::Website)
+        );
+
+        // GST-012: the client logs every unresolved role but an optional one, one whose condition fails and a run's
+        // element after the first (Q-1670).
+        assert!(RoleMark::Required.reported(|_| false));
+        assert!(!RoleMark::Run.reported(|_| true));
+        assert!(screen_role_mark("login", "group_name.1").reported(|_| false));
+        assert!(!screen_role_mark("login", "group_name.5").reported(|_| true));
+        assert!(!RoleMark::Optional.reported(|_| true));
+        assert!(RoleMark::When(RoleCondition::Registration).reported(|c| c == RoleCondition::Registration));
+        assert!(!RoleMark::When(RoleCondition::Website).reported(|c| c == RoleCondition::Registration));
     }
 
     #[test]

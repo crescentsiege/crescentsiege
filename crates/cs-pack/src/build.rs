@@ -40,7 +40,7 @@ use crate::{
     meshes,
     progress::{Phase, Progress},
     tables, textures,
-    validate::{font, server_data, zone_server as server_validation},
+    validate::{font, required_strings, server_data, zone_server as server_validation},
 };
 
 mod characters;
@@ -546,6 +546,16 @@ fn compile(
         },
         (external_assets, progress),
     )?;
+    if !external_assets {
+        required_strings::warn_missing(
+            &profile,
+            inputs
+                .iter()
+                .filter(|(_, input)| input.kind.asset_kind == AssetKind::Strings)
+                .filter_map(|(id, _)| Some((id, bytes.get(id)?.as_slice()))),
+            progress,
+        )?;
+    }
     // FXF-013 and PKG-091: effect bundles, plugs and glows, with local targets checked and absent ones deferred
     // to release composition.
     for (id, input) in inputs

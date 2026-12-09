@@ -1,5 +1,5 @@
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
@@ -16,8 +16,8 @@ use tracing::instrument::WithSubscriber;
 use crate::proxy::ProxyCommand;
 use crate::tls::ServerMode;
 use crate::{
-    AdmissionPermit, AdmissionRejected, AdmissionStage, ConnectError, Incoming, ListenerConfig,
-    PeerAddresses, canonical_addr, connection, proxy, tune_socket, validate_capacity,
+    AdmissionCheck, AdmissionPermit, AdmissionRejected, AdmissionStage, ConnectError, Incoming,
+    ListenerConfig, PeerAddresses, canonical_addr, connection, proxy, tune_socket, validate_capacity,
 };
 
 /// A bound TCP listener with a shared connection establishment budget.
@@ -352,12 +352,21 @@ fn admit(
     if matches!(config.tls.0, ServerMode::Plaintext) {
         crate::require_loopback(peer.client)?;
     }
-    match &config.admission {
+    Ok(run_check(config.admission.as_ref(), stage, peer)?)
+}
+
+/// Run an admission check, if there is one. A panicking check refuses the peer.
+pub(crate) fn run_check(
+    check: Option<&AdmissionCheck>,
+    stage: AdmissionStage,
+    peer: PeerAddresses,
+) -> Result<Option<AdmissionPermit>, AdmissionRejected> {
+    match check {
         Some(check) => match catch_panic(AssertUnwindSafe(|| check(stage, peer))) {
-            Ok(result) => Ok(result?),
+            Ok(result) => result,
             Err(_) => {
                 tracing::error!(peer = %peer.client, "transport admission check panicked");
-                Err(AdmissionRejected.into())
+                Err(AdmissionRejected)
             }
         },
         None => Ok(None),
@@ -375,8 +384,12 @@ fn handshake_permits(config: &ListenerConfig) -> Arc<Semaphore> {
 /// Whether the immediate TCP peer is a listed proxy, whose connections start with a PROXY
 /// v2 header (NET-005).
 fn is_trusted_proxy(config: &ListenerConfig, transport: SocketAddr) -> bool {
-    config
-        .trusted_proxies
+    is_listed(&config.trusted_proxies, transport)
+}
+
+/// Whether `transport` (canonical) is one of the listed proxy addresses.
+pub(crate) fn is_listed(trusted_proxies: &[IpAddr], transport: SocketAddr) -> bool {
+    trusted_proxies
         .iter()
         .any(|ip| ip.to_canonical() == transport.ip())
 }
@@ -423,6 +436,25 @@ async fn establish_by<S: AsyncRead + AsyncWrite + Unpin>(
         .unwrap_or(Err(ConnectError::HandshakeTimeout))
 }
 
+/// Read a listed proxy's PROXY v2 preface and admit the client it names (NET-005), before any
+/// other byte of the stream is read. `None` is a LOCAL command: a connection of the proxy's own,
+/// such as a health check, that carries no client; it is closed without further reads, log
+/// lines or admission. The bound and the in-memory listeners share this.
+pub(crate) async fn read_forwarded<S: AsyncRead + Unpin>(
+    socket: &mut S,
+    mut peer: PeerAddresses,
+    admit: impl FnOnce(PeerAddresses) -> Result<Option<AdmissionPermit>, ConnectError>,
+) -> Result<Option<(PeerAddresses, Option<AdmissionPermit>)>, ConnectError> {
+    match proxy::read_v2(socket).await? {
+        ProxyCommand::Local => Ok(None),
+        ProxyCommand::Forwarded(client) => {
+            peer.client = client;
+            let admission = admit(peer)?;
+            Ok(Some((peer, admission)))
+        }
+    }
+}
+
 async fn establish<S: AsyncRead + AsyncWrite + Unpin>(
     mut socket: S,
     mut peer: PeerAddresses,
@@ -430,11 +462,15 @@ async fn establish<S: AsyncRead + AsyncWrite + Unpin>(
     trusted_proxy: bool,
 ) -> Result<Option<Established<S>>, ConnectError> {
     let forwarded_admission = if trusted_proxy {
-        match proxy::read_v2(&mut socket).await? {
-            ProxyCommand::Local => return Ok(None),
-            ProxyCommand::Forwarded(client) => peer.client = client,
-        }
-        admit(config, AdmissionStage::ForwardedClient, peer)?
+        let forwarded = read_forwarded(&mut socket, peer, |peer| {
+            admit(config, AdmissionStage::ForwardedClient, peer)
+        })
+        .await?;
+        let Some((forwarded, admission)) = forwarded else {
+            return Ok(None);
+        };
+        peer = forwarded;
+        admission
     } else {
         None
     };
@@ -593,6 +629,155 @@ mod tests {
             panic!("an unlisted address without a header is established");
         };
         assert_eq!(direct.peer, peer_at(stranger));
+    }
+
+    /// A log of everything at `warn` and above written while it is the thread's default.
+    #[derive(Clone, Default)]
+    struct Warnings(Arc<StdMutex<Vec<u8>>>);
+
+    impl io::Write for Warnings {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Warnings {
+        fn capture(&self) -> tracing::subscriber::DefaultGuard {
+            let writer = self.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            tracing::subscriber::set_default(subscriber)
+        }
+
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    /// One connection from `transport` as the accept loop runs it: the handshake budget and the
+    /// admission of the TCP peer, then the PROXY preface and TLS, from a peer that writes
+    /// `preface` and closes. Returns what reaches `accept`: nothing for a connection that ends
+    /// quietly, or the establishment error, after `refused` has counted it.
+    async fn probe(
+        config: &ListenerConfig,
+        permits: &Arc<Semaphore>,
+        refusals: &StdMutex<Refusals>,
+        transport: SocketAddr,
+        preface: &[u8],
+    ) -> Option<ConnectError> {
+        let (report, mut reported) = mpsc::channel(4);
+        let peer = peer_at(transport);
+        let trusted_proxy = is_trusted_proxy(config, transport);
+        let result = match reserve(permits, config, trusted_proxy, peer) {
+            Ok((_permit, _admission)) => {
+                let (mut client_end, server_end) = duplex(1024);
+                client_end.write_all(preface).await.unwrap();
+                drop(client_end);
+                let deadline = Instant::now() + config.connection.handshake_timeout;
+                establish_by(deadline, server_end, peer, config, trusted_proxy).await
+            }
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(None) => None,
+            Ok(Some(_)) => panic!("a connection that closed after its preface was established"),
+            Err(error) => {
+                refused(refusals, &report, error);
+                reported.try_recv().ok()
+            }
+        }
+    }
+
+    /// The forwarder's health checks (NET-005, LIM-001 to LIM-004, LIM-020): HAProxy's `check`
+    /// with `send-proxy-v2` connects from the listed proxy, sends a PROXY v2 header (LOCAL, or a
+    /// PROXY command with the check connection's own addresses) or nothing, and closes before
+    /// TLS. Two checks a minute on each of a login and five world listeners (twelve a minute
+    /// from the proxy, more than LIM-001's ten new connections an address), for two hours,
+    /// leave every limit counter where it was, refuse nothing and log nothing at `warn`.
+    #[tokio::test]
+    async fn net_005_forwarder_health_checks_count_against_no_limit_and_log_below_warn() {
+        let proxy = SocketAddr::from(([10, 77, 0, 1], 41000));
+        let clock = ManualClock::new();
+        let limits = Limits::with_clock(LimitsConfig::default(), Arc::new(clock.clone())).unwrap();
+        let listeners: Vec<ListenerConfig> = (15100..15106)
+            .map(|port| {
+                let (mut config, _stages, _pin) = listener_config(&[proxy.ip()]);
+                config.addr = SocketAddr::from(([10, 77, 0, 2], port));
+                limits.install(&mut config);
+                config
+            })
+            .collect();
+        let permits = Arc::new(Semaphore::new(200));
+        let refusals = StdMutex::new(Refusals::new(Instant::now()));
+        let mut local = SIGNATURE.to_vec();
+        local.extend_from_slice(&[0x20, 0x00, 0, 0]);
+        // LOCAL may carry addresses (and TLVs), which are skipped unread.
+        let mut local_with_addresses = SIGNATURE.to_vec();
+        local_with_addresses.extend_from_slice(&[
+            0x20, 0x11, 0, 12, 10, 77, 0, 1, 10, 77, 0, 2, 0xA0, 0x28, 0x3B, 0x1C,
+        ]);
+        // A PROXY command naming the check connection itself: the proxy's address and port.
+        let mut own = ipv4_header([10, 77, 0, 1], 41000);
+        own.truncate(own.len() - 6);
+        own.extend_from_slice(&[10, 77, 0, 2, 0xA0, 0x28, 0x3B, 0x1C]);
+
+        let warnings = Warnings::default();
+        let _capture = warnings.capture();
+        tracing::warn!("capture probe");
+        assert!(warnings.text().contains("capture probe"));
+        warnings.0.lock().unwrap().clear();
+
+        for _ in 0..240 {
+            for config in &listeners {
+                for preface in [&local[..], &local_with_addresses] {
+                    assert!(probe(config, &permits, &refusals, proxy, preface).await.is_none());
+                }
+                assert!(matches!(
+                    probe(config, &permits, &refusals, proxy, &own).await,
+                    Some(ConnectError::Tls(_))
+                ));
+                assert!(matches!(
+                    probe(config, &permits, &refusals, proxy, &[]).await,
+                    Some(ConnectError::Proxy(ProxyError::Truncated))
+                ));
+            }
+            clock.advance(Duration::from_secs(30));
+            limits.maintain();
+        }
+        let stats = limits.stats();
+        assert_eq!(
+            (
+                stats.connections,
+                stats.tracked_addresses,
+                stats.auto_blocks,
+                stats.logged_addresses
+            ),
+            (0, 0, 0, 0)
+        );
+        assert!(!limits.is_blocked(proxy.ip()));
+        assert_eq!(refusals.lock().unwrap().due(), None);
+        assert_eq!(permits.available_permits(), 200);
+        assert_eq!(warnings.text(), "");
+
+        // A PROXY command naming any other address is that client's connection, and counts as
+        // a new connection from it (LIM-001), whether or not anything follows the header.
+        let other = ipv4_header([192, 0, 2, 44], 50000);
+        assert!(
+            probe(&listeners[0], &permits, &refusals, proxy, &other)
+                .await
+                .is_some()
+        );
+        assert_eq!(limits.stats().tracked_addresses, 1);
+        assert_eq!(limits.stats().connections, 0);
+        assert_eq!(warnings.text(), "");
     }
 
     #[tokio::test(start_paused = true)]

@@ -5,7 +5,10 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 #[cfg(feature = "dev")]
 use cs_engine::capture::{model::Capture, world};
 use cs_engine::{
-    assets::{Assets, PrerequisiteMissing, Result, RuntimeProfile, TextureGroup, TextureGroups},
+    assets::{
+        Assets, PrerequisiteMissing, Result, RuntimeProfile, TextureGroup, TextureGroups,
+        manager::AssetManager,
+    },
     capture::model::Omit,
     clock::FrameTime,
     frame::{FrameHost, FrameStep},
@@ -15,7 +18,7 @@ use cs_engine::{
         CaptureWorld, Character, EffectPreload, Object, Preview, WorldEntry, WorldFrame, WorldScene,
         camera::Camera, zones_for_release,
     },
-    tasks::TaskSender,
+    tasks::{TaskClass, TaskSender},
 };
 use cs_platform::{
     config::{LoadOptions, Program, Registry},
@@ -53,10 +56,18 @@ pub struct Scene {
     frame_upload: UploadBudget,
     /// The client's worker pool, which the scenes' outfit loads run on (ENG-042).
     tasks: Option<TaskSender>,
+    /// The client's asset manager, which the hosted scenes' short sounds load through (ENG-050).
+    manager: Option<AssetManager>,
     select: Option<SelectScene>,
     create_preview: CreatePreview,
     world: Option<WorldScene>,
     placeholder: Option<PlaceholderWorld>,
+    /// On a zone change, the old zone's world scene: it holds the old zone set until the new one is requested, so that
+    /// what both zones use stays referenced (ENG-075 step 3). Not drawn.
+    old_zone: Option<PlaceholderWorld>,
+    /// Whether the front had an entity store at the previous tick: it is cleared when the world is left or its
+    /// connection lost (ENG-076).
+    world_store: bool,
     /// The world set's preloaded effects (FXR-100, ENG-067): loaded on the first loading screen after entering the
     /// world, held until the world is left.
     effect_preload: Option<EffectPreload>,
@@ -82,6 +93,9 @@ pub struct Scene {
     expect_scene: bool,
     options_player: Option<String>,
     options_objects: Vec<Object>,
+    /// The time the selection scene's updates have advanced it by since its last draw, which drives only the draw's
+    /// texture animation clocks (ENG-012).
+    select_undrawn: Duration,
 }
 
 impl Scene {
@@ -119,10 +133,13 @@ impl Scene {
             render,
             assets: None,
             tasks: None,
+            manager: None,
             select: None,
             create_preview: CreatePreview::default(),
             world: None,
             placeholder: None,
+            old_zone: None,
+            world_store: false,
             effect_preload: None,
             inventory_preview: Default::default(),
             symbol_preview: Default::default(),
@@ -146,6 +163,7 @@ impl Scene {
             expect_scene: false,
             options_player: None,
             options_objects: vec![],
+            select_undrawn: Duration::ZERO,
         })
     }
 
@@ -156,6 +174,17 @@ impl Scene {
             assets.tasks = Some(tasks.clone());
         }
         self.tasks = Some(tasks);
+    }
+
+    /// Loads the hosted scenes' short sounds through the client's asset manager from now on (ENG-050): the world's
+    /// and the character-selection scene's effect, character and ambient one-shot sounds, as UI sounds do; and makes
+    /// the scenes' textures its entries (Assets::attach_manager). A host that never attaches one (captures) leaves
+    /// the sounds to the scene's own loads and the textures to the texture cache alone.
+    pub fn attach_assets(&mut self, manager: AssetManager) {
+        if let Some(assets) = &mut self.assets {
+            assets.attach_manager(manager.clone());
+        }
+        self.manager = Some(manager);
     }
 
     #[cfg(feature = "dev")]
@@ -275,6 +304,12 @@ impl Scene {
         Ok(())
     }
 
+    /// Bytes the world's texture and mesh caches have waiting to upload; 0 before the world's assets exist (ENG-121's
+    /// pending upload bytes, which the window host adds to its UI texture cache's, Q-1653).
+    pub fn upload_pending_bytes(&self) -> usize {
+        self.assets.as_ref().map_or(0, Assets::upload_pending_bytes)
+    }
+
     /// The world's part of the frame (F6). Its uploads draw from the frame's one upload budget, what F3 and the
     /// UI texture cache left of it (ENG-048, REN-003, Q-1650), which is handed back afterwards.
     pub fn tick(&mut self, front: &mut FrontRuntime) -> Result<()> {
@@ -285,7 +320,7 @@ impl Scene {
             assets.begin_upload_frame_with(self.frame_upload);
         }
         let result = self.tick_frame(front);
-        if let Some(frame) = self.assets.as_ref().and_then(Assets::frame_upload) {
+        if let Some(frame) = self.assets.as_mut().and_then(Assets::frame_upload) {
             *front.frame_upload() = frame;
         }
         result
@@ -297,7 +332,11 @@ impl Scene {
         if self.screen != Screen::CharacterSelect {
             self.release_select(front);
         }
-        if (!matches!(self.screen, Screen::Loading | Screen::World)
+        // ENG-076: returning to character select, logging out or losing the connection clears the entity store.
+        let world_store = front.world_entities().is_some();
+        let store_cleared = std::mem::replace(&mut self.world_store, world_store) && !world_store;
+        let in_world = matches!(self.screen, Screen::Loading | Screen::World);
+        if (!in_world
             || self.screen == Screen::Loading
                 && self.placeholder.as_ref().is_some_and(|world| {
                     front
@@ -307,8 +346,21 @@ impl Scene {
             && let Some(mut world) = self.placeholder.take()
         {
             world.release_sounds(front.mixer());
+            if in_world {
+                // ENG-075 step 3: a zone change keeps the old zone set until the new one is requested.
+                self.old_zone = Some(world);
+            }
+        }
+        if !in_world {
+            self.old_zone = None;
         }
         self.tick_effect_preload(front)?;
+        if store_cleared {
+            // ENG-076: leaving the world dropped the world scene with its zone set and the world set above; a lost
+            // connection cleared the entity store, the scene staying drawn behind the quit box (GST-170). What no one
+            // holds now is released at once, ignoring keep times.
+            release_unreferenced(self.manager.as_ref());
+        }
         let active = self.screen == Screen::World;
         let phase = front.loading_phase();
         if active && front.changing_world_zone() {
@@ -337,6 +389,10 @@ impl Scene {
                     front.wait_for_zone_assets(world.take_zone_textures());
                     front.wait_for_zone_assets(world.take_zone_meshes());
                 }
+                // ENG-075 step 3: the new zone set is requested, so what both zones use is held by it; then the old
+                // zone set's handles are dropped and every entry no one holds is released at once, ignoring keep times.
+                self.old_zone = None;
+                release_unreferenced(self.manager.as_ref());
             }
             // The frame's budgeted uploads (REN-003): of the zone textures and meshes the loading screen waits for
             // (ENG-077), and in play of what effects first used there requested without waiting (ENG-071).
@@ -396,22 +452,21 @@ impl Scene {
                         && self.slots.get(usize::from(slot)).is_some_and(Option::is_none),
                 })
                 .collect();
-            let mut scene = SelectScene::load(
-                assets,
-                camera.clone(),
-                &summaries,
-                self.options,
-                self.size,
-                self.video,
-            )?;
+            // ENG-067: the character-selection scene, its textures and meshes, is `blocking` in its loading context.
+            let (options, size, video) = (self.options, self.size, self.video);
+            let mut scene = assets.with_request_class(TaskClass::Blocking, |assets| {
+                SelectScene::load(assets, camera.clone(), &summaries, options, size, video)
+            })?;
             self.slots = state.slots;
             self.nation = Some(nation);
             scene.phase_capture(self.loop_phase)?;
+            self.select_undrawn = Duration::ZERO;
             if !step.is_zero() {
                 let mut remaining = self.clock_offset;
                 while !remaining.is_zero() && !step.is_zero() {
                     let dt = remaining.min(step);
-                    scene.settle_capture(self.size, assets, dt, self.video)?;
+                    scene.update(self.size, assets, dt, self.video)?;
+                    self.select_undrawn += dt;
                     remaining -= dt;
                 }
             }
@@ -438,7 +493,9 @@ impl Scene {
         }
         self.create_preview
             .update(front, scene, assets, step, self.loop_phase)?;
-        scene.settle_capture(self.size, assets, step, self.video)?;
+        // ENG-012 (Q-1655): the scene's update (F6); the draw only draws.
+        scene.update(self.size, assets, step, self.video)?;
+        self.select_undrawn += step;
         front.report_chosen_clip(clip_ended);
         Ok(())
     }
@@ -491,6 +548,9 @@ impl Scene {
             assets.set_texture_quality(self.render.texture_quality, self.groups);
             assets.capture_effect_seed = self.seed;
             assets.tasks.clone_from(&self.tasks);
+            if let Some(manager) = &self.manager {
+                assets.attach_manager(manager.clone());
+            }
             assets.begin_upload_frame_with(self.frame_upload);
             self.assets = Some(assets);
         }
@@ -559,16 +619,17 @@ impl Scene {
                     self.options_objects.push(object);
                 }
                 world.apply_video(self.video);
+                let objects = &mut self.options_objects;
                 if let Some(input) = self.world_input {
                     let settle = Duration::try_from_secs_f64(input.settle.step)?;
                     for _ in 0..input.settle.frames {
-                        world.settle_frame(self.size, assets, &mut self.view, settle)?;
+                        update_options_preview(world, self.size, assets, &mut self.view, objects, settle)?;
                     }
                 }
                 let mut remaining = self.clock_offset;
                 while !remaining.is_zero() && !step.is_zero() {
                     let dt = remaining.min(step);
-                    world.settle_frame(self.size, assets, &mut self.view, dt)?;
+                    update_options_preview(world, self.size, assets, &mut self.view, objects, dt)?;
                     remaining -= dt;
                 }
             }
@@ -576,7 +637,14 @@ impl Scene {
         }
         if let Some(world) = &mut self.world {
             world.apply_video(self.video);
-            world.settle_frame(self.size, assets, &mut self.view, step)?;
+            update_options_preview(
+                world,
+                self.size,
+                assets,
+                &mut self.view,
+                &mut self.options_objects,
+                step,
+            )?;
         }
         Ok(())
     }
@@ -734,15 +802,14 @@ impl Scene {
             ));
         }
         if let (Some(world), Some(assets)) = (&mut self.world, &self.assets) {
-            return Ok(Some(world.prepare_with(
+            return Ok(Some(draw_options_preview(
+                world,
                 self.size,
                 assets,
                 &mut self.view,
-                Duration::ZERO,
                 WorldFrame {
                     objects: &mut self.options_objects,
                     flag_emblems: &emblems,
-                    fixed: true,
                     reduced_detail: self.video.reduced_character_detail,
                     omit: &self.omit,
                     world_categories,
@@ -754,7 +821,7 @@ impl Scene {
             (Some(scene), Some(assets)) => Ok(Some(scene.prepare(
                 self.size,
                 assets,
-                Duration::ZERO,
+                std::mem::take(&mut self.select_undrawn),
                 self.video,
             )?)),
             _ => Ok(None),
@@ -762,5 +829,64 @@ impl Scene {
     }
 }
 
+/// ENG-012 (Q-1655): the options-screen world preview's update (F6), once per frame by the frame's `step` (in a
+/// capture, the capture's fixed step or its settle step). As the world's ENG-011 steps 3 to 5: the previewed
+/// character's controllers, pulse clock and cloak (ANI-050, at the update LOD from this frame's camera), then the zone
+/// in ZON-092's order, then the zone's effects and the character's attached effects, at this frame's pose.
+fn update_options_preview(
+    world: &mut WorldScene,
+    size: PixelSize,
+    assets: &Assets,
+    camera: &mut Camera,
+    objects: &mut [Object],
+    step: Duration,
+) -> Result<()> {
+    let view = world.update_view(size, assets, camera)?;
+    for object in &mut *objects {
+        if let Preview::Character(character) = &mut object.preview {
+            character.update_preview(assets, &view, object.placement, step)?;
+        }
+    }
+    world.settle_with(size, assets, camera, (step, None), objects)
+}
+
+/// The options-screen world preview's draw (F9, ENG-012, Q-1655): it only prepares draw data from the state the update
+/// left, so no time passes and nothing emits, starts or simulates, also before the first update reaches a character.
+/// A capture's still keeps its recorded view, its texture animations at their start and full character detail
+/// (`fixed`).
+fn draw_options_preview(
+    world: &mut WorldScene,
+    size: PixelSize,
+    assets: &Assets,
+    camera: &mut Camera,
+    frame: WorldFrame<'_>,
+) -> Result<PreparedScene> {
+    for object in &mut *frame.objects {
+        if let Preview::Character(character) = &mut object.preview {
+            character.hold_preview();
+        }
+    }
+    world.prepare_with(
+        size,
+        assets,
+        camera,
+        Duration::ZERO,
+        WorldFrame {
+            fixed: true,
+            draw_only: true,
+            ..frame
+        },
+    )
+}
+
 #[cfg(all(test, feature = "dev"))]
 mod tests;
+
+/// Releases every unreferenced asset manager entry at once, ignoring keep times (ENG-075 step 3, ENG-076); a host
+/// without a manager has nothing to release.
+fn release_unreferenced(manager: Option<&AssetManager>) {
+    if let Some(manager) = manager {
+        let released = manager.release_unreferenced();
+        tracing::debug!(released, "unreferenced assets released");
+    }
+}

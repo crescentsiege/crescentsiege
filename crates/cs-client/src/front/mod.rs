@@ -15,6 +15,7 @@ pub(crate) mod item_runtime;
 pub mod messages;
 #[path = "../m10/runtime.rs"]
 mod nqp_runtime;
+mod outbox;
 #[path = "../m11/runtime.rs"]
 mod social_runtime;
 #[path = "../m12/runtime.rs"]
@@ -179,11 +180,11 @@ pub struct FrontOptions {
     pub allow_registration: bool,
     /// How long F3 may wait for `blocking` requests in a loading context: `engine.loading_wait_ms` (ENG-070).
     pub loading_wait: Duration,
-    /// F3's apply budgets and F4's dispatch limits (ENG-048, ENG-092).
+    /// F3's apply budgets, F4's dispatch limits and F8's outbox cap (ENG-048, ENG-092, ENG-094).
     pub limits: FrameLimits,
 }
 
-/// The frame thread's F3 and F4 limits and its late-sound limit (ENG-048, ENG-068, ENG-092, ENG-140).
+/// The frame thread's F3, F4 and F8 limits and its late-sound limit (ENG-048, ENG-068, ENG-092, ENG-094, ENG-140).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameLimits {
     /// Time F3 may spend applying results in play: `engine.apply_ms` (ENG-048).
@@ -204,6 +205,9 @@ pub struct FrameLimits {
     pub upload: usize,
     /// Bytes a frame may upload to the GPU in a loading context: `engine.upload_loading_mib` (ENG-048).
     pub upload_loading: usize,
+    /// Messages the frame's outbox holds at most; one beyond is refused to its sender: `engine.send_batch_max`
+    /// (ENG-094).
+    pub send_batch_max: u32,
 }
 
 impl FrameLimits {
@@ -217,6 +221,7 @@ impl FrameLimits {
         sound_late_max: cs_audio::mixer::DEFAULT_LATE_MAX,
         upload: cs_render::settings::DEFAULT_UPLOAD_BUDGET,
         upload_loading: Loading::DEFAULT_UPLOAD_LOADING,
+        send_batch_max: 256,
     };
 
     /// F3's budget in `context`, with `wait` (`engine.loading_wait_ms`) as the loading wait (ENG-048, ENG-070).
@@ -308,6 +313,8 @@ pub struct FrontRuntime {
     pub input: ClientInput,
     pub loading: Loading,
     roles: ControlRoles,
+    /// The last login-role `HelloOk`'s `registration` (Q-1666); `None` before the first one.
+    hello_registration: Option<bool>,
     pub(crate) options: FrontOptions,
     startup_failure: Option<(&'static str, Option<String>)>,
     port: Box<dyn SessionPort>,
@@ -316,8 +323,14 @@ pub struct FrontRuntime {
     /// The client's worker pool, on which the splash sound and front-end music open and decode (ENG-041, AUD-003).
     /// Without it (tests, captures) they open and decode as the mixer renders, as before.
     sound_tasks: Option<cs_engine::tasks::TaskSender>,
-    /// The client's asset manager (ENG-050): its finished loads are applied at F3, and the statistics read it.
+    /// The client's asset manager (ENG-050): its finished loads are applied at F3, and the statistics read it. With
+    /// the pool too, the front end's streams are its entries and the loaded layouts hold their sounds there.
     assets: Option<cs_engine::assets::manager::AssetManager>,
+    /// The sounds each loaded layout names, held by that layout while it is loaded (ENG-053, ENG-067, Q-1654).
+    layout_sounds: BTreeMap<String, Vec<cs_engine::assets::manager::Handle<cs_audio::mixer::Clip>>>,
+    /// The front-end music's streamed entry, held by the front-end set while a front-end screen is active (ENG-063,
+    /// ENG-067, Q-1656).
+    front_music_hold: Option<cs_engine::assets::manager::Handle<cs_engine::sounds::StreamBytes>>,
     /// The provider UI sounds play from ([`Self::play_ui_sound`]); without one they are not played.
     ui_sound_assets: Option<Box<dyn cs_audio::game::events::SoundAssets>>,
     /// Story scene and arena lobby tracks for the world's music player (AUD-053, WKC-075).
@@ -385,7 +398,10 @@ pub struct FrontRuntime {
     #[cfg(feature = "dev")]
     pub(crate) capture_window_refusal: Option<(String, &'static str)>,
     pub(crate) capture_create_slide_end: Option<u32>,
-    outbox: Vec<(SessionRole, ClientMessage)>,
+    /// The frame's outbox, handed over at F8 (ENG-094).
+    outbox: outbox::Outbox,
+    /// Between F1 and F10 of a frame: messages produced then wait for F8 (ENG-094).
+    frame_open: bool,
     commands: Vec<FrontCommand>,
     exit_code: Option<u8>,
     settings_scale: Option<toml::Value>,
@@ -508,6 +524,7 @@ impl FrontRuntime {
         let (completion_tx, completions) = mpsc::sync_channel(1024);
         let loading = options.startup.loading();
         let frame_upload = UploadBudget::new(options.limits.upload_budget(LoadingContext::Startup));
+        let outbox = outbox::Outbox::new(options.limits.send_batch_max);
         let mut runtime = Self {
             content,
             ui,
@@ -516,6 +533,7 @@ impl FrontRuntime {
             settings,
             input,
             roles: ControlRoles::default(),
+            hello_registration: None,
             options,
             startup_failure,
             port,
@@ -523,6 +541,8 @@ impl FrontRuntime {
             front_audio: Default::default(),
             sound_tasks: None,
             assets: None,
+            layout_sounds: BTreeMap::new(),
+            front_music_hold: None,
             ui_sound_assets: None,
             world_music: Vec::new(),
             ui_sounds: Default::default(),
@@ -590,7 +610,8 @@ impl FrontRuntime {
             capture_window_refusal: None,
             capture_create_slide_end: None,
             commands: Vec::new(),
-            outbox: Vec::new(),
+            outbox,
+            frame_open: false,
             exit_code: None,
             settings_scale,
             settings_cursor,
@@ -622,6 +643,7 @@ impl FrontRuntime {
         crate::m13::apply_window_layouts(&self.content.profile, &mut registry);
         self.ui.windows.reload_layouts(registry, layouts.clone());
         self.content.layouts = layouts;
+        self.hold_layout_sounds();
         self.roles = ControlRoles::default();
         self.content.strings = Arc::clone(&strings);
         self.controls
@@ -721,15 +743,70 @@ impl FrontRuntime {
     }
 
     /// Opens and decodes the splash sound and front-end music on the client's worker pool from now on (ENG-041,
-    /// ENG-042, AUD-003), as UI sounds load there.
+    /// ENG-042, AUD-003), as UI sounds load there; with the asset manager installed too, they and the loaded layouts'
+    /// sounds are its entries ([`Self::install_assets`], Q-1654, Q-1656).
     pub fn install_sound_tasks(&mut self, tasks: cs_engine::tasks::TaskSender) {
         self.sound_tasks = Some(tasks);
+        self.manage_front_sounds();
     }
 
     /// The client's asset manager (ENG-050): from the next F3 its finished loads are applied there (ENG-048,
-    /// ENG-051), and the statistics read its figures (ENG-121).
+    /// ENG-051), and the statistics read its figures (ENG-121). With the pool installed too, the front end's streams
+    /// and the loaded layouts' sounds go through it.
     pub fn install_assets(&mut self, assets: cs_engine::assets::manager::AssetManager) {
         self.assets = Some(assets);
+        self.manage_front_sounds();
+    }
+
+    /// The asset manager and pool the front end's sounds go through, once both are installed (ENG-050).
+    fn managed_sounds(
+        &self,
+    ) -> Option<(
+        &cs_engine::tasks::TaskSender,
+        &cs_engine::assets::manager::AssetManager,
+    )> {
+        self.sound_tasks.as_ref().zip(self.assets.as_ref())
+    }
+
+    /// With the pool and the asset manager both installed, the front end's sounds are the manager's entries: the
+    /// splash sound and front-end music are requested there when they start (Q-1656), so the copies read at start-up
+    /// are dropped, and the loaded layouts hold the sounds they name (ENG-053).
+    fn manage_front_sounds(&mut self) {
+        if self.managed_sounds().is_some() {
+            self.content.front_audio.clear();
+            self.hold_layout_sounds();
+        }
+    }
+
+    /// Holds the sounds each loaded layout names, as `high` entries of kind `sound`, for as long as the layout is
+    /// loaded (ENG-053, ENG-067, Q-1654): its sounds stay referenced while no voice plays them, and a layout no
+    /// longer loaded lets its sounds go, to their keep time (ENG-062). The new holds are taken before the old ones
+    /// are dropped, so a sound still named keeps its entry. Without the asset manager nothing is held.
+    pub(crate) fn hold_layout_sounds(&mut self) {
+        let Some((_, assets)) = self.managed_sounds() else {
+            self.layout_sounds.clear();
+            return;
+        };
+        let held = self
+            .content
+            .layouts
+            .iter()
+            .map(|(id, layout)| {
+                let sounds = layout_sound_ids(layout)
+                    .into_iter()
+                    .filter_map(|asset| match cs_engine::sounds::hold_sound(assets, asset) {
+                        Ok(handle) => Some(handle),
+                        Err(error) => {
+                            tracing::warn!(layout = %id, %asset, %error, "layout sound not held");
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                (id.clone(), sounds)
+            })
+            .filter(|(_, sounds)| !sounds.is_empty())
+            .collect();
+        self.layout_sounds = held;
     }
 
     /// The provider [`Self::play_ui_sound`] takes UI sounds' clips from: the window host's, which loads them through
@@ -905,9 +982,25 @@ impl FrontRuntime {
     }
 
     pub fn control(&mut self, window: WindowId, role: &str) -> Option<cs_ui::NodeId> {
+        let registration = self.registration_allowed();
         let window = self.ui.windows.window(window)?;
-        self.roles
-            .resolve(&self.content.profile, window.name(), &window.tree, role)
+        let options = &self.options;
+        self.roles.resolve(
+            &self.content.profile,
+            window.name(),
+            &window.tree,
+            role,
+            |condition| match condition {
+                config::RoleCondition::Website => options.website.is_some(),
+                config::RoleCondition::Registration => registration,
+            },
+        )
+    }
+
+    /// GST-041's registration condition (SES-004): what the login role's last `HelloOk` said, and
+    /// `FrontOptions::allow_registration` before the first one (Q-1666).
+    pub fn registration_allowed(&self) -> bool {
+        self.hello_registration.unwrap_or(self.options.allow_registration)
     }
 
     pub fn post_box<'a>(&mut self, role: &str, args: &[(&str, Value<'a>)]) -> bool {
@@ -1195,7 +1288,10 @@ impl FrontRuntime {
         self.select.has_list = has_list;
         self.rename = None;
         self.handover = None;
-        if !matches!(screen, Screen::Loading | Screen::World) {
+        if matches!(screen, Screen::Loading | Screen::World) {
+            // Leaving the front end releases the front-end set's hold on its music (ENG-063).
+            self.front_music_hold = None;
+        } else {
             self.leaving_world.clear_battle();
             self.player = None;
             if let Some(controls) = self.world_controls.take() {
@@ -1773,6 +1869,7 @@ impl FrontRuntime {
     ) {
         match step {
             FrameStep::Begin => {
+                self.frame_open = true;
                 self.begin(time, placement_world);
                 self.begin_upload_frame();
             }
@@ -1820,8 +1917,13 @@ impl FrontRuntime {
                 }
             }
             FrameStep::Audio => self.audio.advance(time),
-            FrameStep::Send => self.flush_outbox(),
-            FrameStep::End => self.publish_stats(time),
+            FrameStep::Send => {
+                self.flush_outbox();
+            }
+            FrameStep::End => {
+                self.publish_stats(time);
+                self.frame_open = false;
+            }
             FrameStep::Platform | FrameStep::Render => {}
         }
     }
@@ -1935,6 +2037,29 @@ impl UiSounds {
         play.max_instances = max_instances;
         Some((asset, play))
     }
+}
+
+/// The sound assets `layout` names (ENG-053): every node's open, close, hover, click and typing sounds, each once.
+fn layout_sound_ids(layout: &cs_formats::layout::Layout) -> std::collections::BTreeSet<&str> {
+    let mut ids = std::collections::BTreeSet::new();
+    let mut nodes = vec![&layout.root];
+    while let Some(node) = nodes.pop() {
+        nodes.extend(&node.children);
+        let sounds = &node.sounds;
+        ids.extend(
+            [
+                &sounds.open,
+                &sounds.close,
+                &sounds.hover,
+                &sounds.click,
+                &sounds.typing,
+            ]
+            .into_iter()
+            .flatten()
+            .map(String::as_str),
+        );
+    }
+    ids
 }
 
 /// LAY-002 (Q-1564): the lookup for layout text and tooltips, the same in every build. With any strings loaded it
@@ -2077,6 +2202,7 @@ mod tests {
     #[derive(Debug, Clone, PartialEq)]
     enum PortCall {
         Send(SessionRole, ClientMessage),
+        Batch(Vec<session::OutboxMessage>),
         Close(SessionRole),
     }
 
@@ -2094,6 +2220,18 @@ mod tests {
             Ok(())
         }
 
+        fn send_batch(
+            &mut self,
+            batch: Vec<session::OutboxMessage>,
+        ) -> Vec<(session::Destination, Result<(), SessionError>)> {
+            let results = batch
+                .iter()
+                .map(|message| (message.destination(), Ok(())))
+                .collect();
+            self.0.borrow_mut().push(PortCall::Batch(batch));
+            results
+        }
+
         fn close(&mut self, role: SessionRole) {
             self.0.borrow_mut().push(PortCall::Close(role));
         }
@@ -2104,12 +2242,23 @@ mod tests {
     }
 
     fn recording_front() -> (FrontRuntime, Rc<RefCell<Vec<PortCall>>>) {
+        recording_front_with(FrontOptions::default())
+    }
+
+    fn recording_front_with(options: FrontOptions) -> (FrontRuntime, Rc<RefCell<Vec<PortCall>>>) {
         let defaults = Profile::defaults(&profile_schema().unwrap(), &engine_tables().unwrap());
         let content = FrontContent::empty(defaults.clone()).unwrap();
         let port = RecordingPort::default();
         let calls = Rc::clone(&port.0);
-        let front =
-            FrontRuntime::new(FrontOptions::default(), defaults, Ok(content), Box::new(port)).unwrap();
+        let front = FrontRuntime::new(options, defaults, Ok(content), Box::new(port)).unwrap();
+        (front, calls)
+    }
+
+    /// A recording front end that has entered the world, so that in-world requests are accepted.
+    fn world_front(options: FrontOptions) -> (FrontRuntime, Rc<RefCell<Vec<PortCall>>>) {
+        let (mut front, calls) = recording_front_with(options);
+        front.world_connected = true;
+        front.screen = Screen::World;
         (front, calls)
     }
 
@@ -2456,6 +2605,175 @@ mod tests {
         tasks.quit();
     }
 
+    /// ENG-053, ENG-062, ENG-067, Q-1654: with the client's pool and asset manager installed, a loaded layout holds
+    /// the sounds it names as `high` entries of kind `sound`. They load and stay referenced with no voice playing
+    /// them: a UI sound played from one shares its entry, which stays referenced after the voice ends. Once the
+    /// layout is no longer loaded its sounds are unreferenced, kept for `assets.keep_s` and then released. Without
+    /// the pool nothing is held.
+    #[test]
+    fn eng_053_a_loaded_layouts_sounds_stay_held_until_the_layout_unloads() {
+        use cs_engine::{
+            assets::manager::{AssetManager, AssetSource, AssetState, Failure, Reason, Resolved},
+            sounds::{PooledSounds, ReadSound},
+            tasks::{CompletionSource, PoolConfig, TaskClass, TaskPool},
+        };
+        use cs_formats::layout::{self, Layout, LayoutNode, NodeKind, NodeSounds};
+        use cs_pack_core::{AssetId, AssetKind};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const CLICK: &str = "sound/click.flac";
+        const OPEN: &str = "sound/open.flac";
+        const TONE: &[u8] = include_bytes!("../../../cs-audio/fuzz/corpus/decode/sine.flac");
+        /// A release with two sounds, counting its reads.
+        #[derive(Default)]
+        struct Sounds(AtomicUsize);
+        impl AssetSource for Sounds {
+            fn resolve(&self, id: &AssetId) -> Result<Resolved, Failure> {
+                [CLICK, OPEN]
+                    .contains(&id.as_str())
+                    .then_some(Resolved {
+                        kind: Some(AssetKind::Sound),
+                        size: Some(TONE.len() as u64),
+                    })
+                    .ok_or_else(|| Failure::new(Reason::Missing, id.as_str()))
+            }
+            fn read_asset(&self, _: &AssetId, _: u64) -> Result<Vec<u8>, Failure> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(TONE.to_vec())
+            }
+        }
+        let node = |id: &str, kind, sounds, children| LayoutNode {
+            kind,
+            id: id.into(),
+            rect: [0, 0, 64, 32],
+            drag: None,
+            role: 0,
+            tooltip: None,
+            sounds,
+            resident: Default::default(),
+            hidden: false,
+            children,
+        };
+        let button = node(
+            "ok",
+            NodeKind::Button {
+                mode: Default::default(),
+                hit: None,
+            },
+            NodeSounds {
+                click: Some(CLICK.into()),
+                hover: Some(CLICK.into()),
+                ..NodeSounds::default()
+            },
+            Vec::new(),
+        );
+        let root = node(
+            "held",
+            NodeKind::Window { styles: vec![] },
+            NodeSounds {
+                open: Some(OPEN.into()),
+                ..NodeSounds::default()
+            },
+            vec![button],
+        );
+        let held = Layout {
+            format: layout::FORMAT_VERSION,
+            design_size: [1024, 768],
+            root,
+        };
+
+        let pool = TaskPool::start(&PoolConfig::new(2, 65_536, 512).unwrap()).unwrap();
+        let assets = AssetManager::new(pool.sender());
+        let source = Arc::new(Sounds::default());
+        assets.set_source(Arc::clone(&source) as Arc<dyn AssetSource>);
+        let (click, open): (AssetId, AssetId) = (CLICK.parse().unwrap(), OPEN.parse().unwrap());
+        let (mut front, _) = recording_front();
+        front.content.layouts.insert("ui/held.cslayout".into(), held);
+        front.install_assets(assets.clone());
+        assert!(
+            !assets.contains(&click, AssetKind::Sound),
+            "nothing is held without the pool"
+        );
+        front.install_sound_tasks(pool.sender());
+        assert!(assets.contains(&click, AssetKind::Sound));
+        assert!(assets.contains(&open, AssetKind::Sound));
+        let mut loads: Vec<_> = (0..2)
+            .map(|_| {
+                let completion = pool
+                    .next_timeout(Duration::from_secs(30))
+                    .expect("the layout's sounds never loaded");
+                let load = (completion.class(), completion.description().to_owned());
+                assert!(assets.accept(completion).is_none(), "{load:?}");
+                load
+            })
+            .collect();
+        loads.sort();
+        assert_eq!(
+            loads,
+            [
+                (TaskClass::High, format!("sound {CLICK}")),
+                (TaskClass::High, format!("sound {OPEN}")),
+            ],
+            "one `high` load per sound the layout names"
+        );
+        assets.apply(Duration::ZERO, Duration::from_secs(60));
+        assert_eq!(assets.stats().entries(AssetKind::Sound, AssetState::Ready), 2);
+        assert!(
+            !assets.is_unreferenced(&click, AssetKind::Sound),
+            "held with no voice"
+        );
+        assert!(
+            !assets.is_unreferenced(&open, AssetKind::Sound),
+            "held with no voice"
+        );
+
+        // A UI sound played from the layout shares its entry; its voice's end leaves it held by the layout.
+        let elsewhere: ReadSound =
+            Arc::new(|asset: &str| Err(std::io::Error::other(format!("{asset} read elsewhere"))));
+        front.install_ui_sounds(Box::new(
+            PooledSounds::new(pool.sender(), elsewhere).managed(assets.clone()),
+        ));
+        front.play_ui_sound(&UiEvent::PlaySound { asset: CLICK.into() });
+        assert_eq!(
+            front.mixer().voice_counts().0,
+            1,
+            "plays at once: the entry is ready"
+        );
+        let start = std::time::Instant::now();
+        while front.mixer().voice_counts().0 > 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "the UI sound never ended"
+            );
+            front.mixer().render(&mut [[0.0; 2]; 1024]);
+        }
+        assets.apply(Duration::from_secs(1), Duration::from_secs(60));
+        assert_eq!(source.0.load(Ordering::SeqCst), 2, "the play shared the entry");
+        assert!(
+            !assets.is_unreferenced(&click, AssetKind::Sound),
+            "still held by the layout after its voice ended"
+        );
+
+        // The layout unloads: its sounds go to their keep time, then are released.
+        front.content.layouts.clear();
+        front.hold_layout_sounds();
+        assert!(assets.is_unreferenced(&click, AssetKind::Sound));
+        assert!(assets.is_unreferenced(&open, AssetKind::Sound));
+        // Found unreferenced as of the last F3, at 1 s.
+        assets.apply(Duration::from_secs(2), Duration::from_secs(60));
+        assets.apply(Duration::from_millis(10_999), Duration::from_secs(60));
+        assert!(
+            assets.contains(&click, AssetKind::Sound),
+            "kept for its keep time"
+        );
+        assets.apply(Duration::from_secs(11), Duration::from_secs(60));
+        assert!(
+            !assets.contains(&click, AssetKind::Sound),
+            "released when it ends"
+        );
+        assert!(!assets.contains(&open, AssetKind::Sound));
+    }
+
     /// ENG-068, ENG-140: the front end's mixer, which plays every sound of the client (AUD-001), drops sounds later
     /// than `engine.sound_late_max`.
     #[test]
@@ -2475,36 +2793,146 @@ mod tests {
         }
     }
 
+    /// ENG-094, ENG-121: front-end messages and in-world requests produced during a frame wait in the outbox; none
+    /// reaches the port before F8, which hands them over as one batch in the order they were produced. F10's
+    /// statistics show the batch's size, and a frame that produced nothing hands nothing over.
     #[test]
     fn eng_094_frame_outbox_is_handed_over_whole_at_f8_in_order() {
+        use crate::session::messages::{ChatChannel, ClientMessage as WorldRequest};
         use FrameStep::*;
+        use session::OutboxMessage as Out;
 
-        let (mut front, calls) = recording_front();
+        let (mut front, calls) = world_front(FrontOptions::default());
         let mut clock = FrameClock::new(Duration::from_millis(100), Some("0.05".parse().unwrap()));
         let time = clock.begin();
-        let produced = [
-            (SessionRole::Login, ClientMessage::ServerListRequest),
-            (SessionRole::World, ClientMessage::SelectServer { world: 7 }),
-            (SessionRole::Login, ClientMessage::SelectServer { world: 3 }),
-        ];
-        // Handlers at F4, F5 and F6 each add one message; none reaches the port before F8.
+        let chat = WorldRequest::ChatSend {
+            channel: ChatChannel::Say,
+            to: None,
+            text: "hello".into(),
+        };
+        let answer = crate::session::m10::ClientMessage::NpcAnswer {
+            token: 4,
+            choice: 1,
+            pick: None,
+        };
         front.step(Begin, time);
-        for (step, message) in [Network, Ui, Screen].into_iter().zip(produced.iter().cloned()) {
-            front.outbox.push(message);
-            front.step(step, time);
-            assert!(calls.borrow().is_empty(), "{step:?} sent early");
-        }
+        front
+            .queue_front(SessionRole::Login, ClientMessage::ServerListRequest)
+            .unwrap();
+        front.step(Completions, time);
+        front
+            .send_world(WorldRequest::Target { target: Some(9) })
+            .unwrap();
+        front.step(Network, time);
+        front.queue_message(Out::M10(answer.clone())).unwrap();
+        front.step(Ui, time);
+        front.send_world(chat.clone()).unwrap();
+        front
+            .queue_front(SessionRole::World, ClientMessage::Logout)
+            .unwrap();
         front.step(Audio, time);
-        assert!(calls.borrow().is_empty());
+        assert!(calls.borrow().is_empty(), "sent before F8: {:?}", calls.borrow());
         front.step(Send, time);
-        let expected: Vec<_> = produced
-            .into_iter()
-            .map(|(role, message)| PortCall::Send(role, message))
-            .collect();
-        assert_eq!(*calls.borrow(), expected);
+        let produced = vec![
+            Out::Front(SessionRole::Login, ClientMessage::ServerListRequest),
+            Out::World(WorldRequest::Target { target: Some(9) }),
+            Out::M10(answer),
+            Out::World(chat),
+            Out::Front(SessionRole::World, ClientMessage::Logout),
+        ];
+        assert_eq!(*calls.borrow(), [PortCall::Batch(produced)]);
         assert!(front.outbox.is_empty());
-        front.step(Send, time);
-        assert_eq!(calls.borrow().len(), expected.len());
+        front.step(End, time);
+        assert_eq!(front.stats_snapshot().network.outbox, 5);
+        assert_eq!(front.stats_snapshot().network.messages_out, 5);
+
+        let time = clock.begin();
+        for step in [Begin, Completions, Network, Ui, Audio, Send, End] {
+            front.step(step, time);
+        }
+        assert_eq!(calls.borrow().len(), 1, "an empty outbox hands nothing over");
+        assert_eq!(front.stats_snapshot().network.outbox, 0);
+    }
+
+    /// ENG-094: a message produced between frames (a driver acting between F10 and the next F1) has no F8 to wait
+    /// for; it is handed over at once, after anything still waiting, and the port's answer returned.
+    #[test]
+    fn eng_094_a_request_made_between_frames_is_handed_over_at_once() {
+        use crate::session::messages::ClientMessage as WorldRequest;
+        use session::OutboxMessage as Out;
+
+        let (mut front, calls) = world_front(FrontOptions::default());
+        front.send_world(WorldRequest::RespawnRequest).unwrap();
+        assert_eq!(
+            *calls.borrow(),
+            [PortCall::Batch(vec![Out::World(WorldRequest::RespawnRequest)])]
+        );
+    }
+
+    /// ENG-094, ENG-140: an outbox holds at most `engine.send_batch_max` messages. A message beyond is refused to its
+    /// sender, counted and logged once per message type per minute of the frame clock; F8 hands over the ones held.
+    #[test]
+    fn eng_094_a_message_beyond_send_batch_max_is_refused_logged_and_counted() {
+        // The outbox's warning is shared with other tests (crate::test_process).
+        if !crate::test_process::alone(concat!(
+            module_path!(),
+            "::eng_094_a_message_beyond_send_batch_max_is_refused_logged_and_counted"
+        )) {
+            return;
+        }
+        use crate::session::messages::ClientMessage as WorldRequest;
+        use FrameStep::*;
+        use cs_platform::log::{LogSettings, build_subscriber};
+
+        let options = FrontOptions {
+            limits: FrameLimits {
+                send_batch_max: 16,
+                ..FrameLimits::DEFAULT
+            },
+            ..FrontOptions::default()
+        };
+        let (mut front, calls) = world_front(options);
+        let mut clock = FrameClock::new(Duration::from_millis(100), Some("0.05".parse().unwrap()));
+        let settings = LogSettings {
+            console: false,
+            ..LogSettings::default()
+        };
+        let (subscriber, guard) = build_subscriber(&settings).unwrap();
+        let target = |n| WorldRequest::Target { target: Some(n) };
+        // One frame at t, then one 30 s later and one 61 s later.
+        let mut refusals = Vec::new();
+        tracing::subscriber::with_default(subscriber, || {
+            for (frame, now) in [(0, 0.0), (1, 30.0), (2, 61.0)] {
+                let time = cs_engine::clock::FrameTime {
+                    number: frame,
+                    now,
+                    ..clock.begin()
+                };
+                front.step(Begin, time);
+                for n in 0..16 {
+                    front.send_world(target(n)).unwrap();
+                }
+                refusals.push([
+                    front.send_world(target(16)).is_err(),
+                    front.send_world(target(17)).is_err(),
+                    front.send_world(WorldRequest::RespawnRequest).is_err(),
+                ]);
+                front.step(Send, time);
+            }
+        });
+        assert_eq!(refusals, [[true; 3]; 3]);
+        assert_eq!(front.outbox.refused(), 9);
+        // `Target` and `RespawnRequest` each log at t = 0 and t = 61, not at t = 30.
+        assert_eq!(guard.counters().read().warnings, 4);
+        let batches: Vec<_> = calls
+            .borrow()
+            .iter()
+            .map(|call| match call {
+                PortCall::Batch(batch) => batch.len(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(batches, [16, 16, 16]);
     }
 
     #[test]

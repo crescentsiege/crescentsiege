@@ -629,7 +629,7 @@ fn t_mch_01_bindings_missing_cells_and_fallback_dialogs() {
 }
 
 #[test]
-fn t_mch_02_trade_commands_and_taskbar_switches() {
+fn t_mch_02_t_hud_23_trade_commands_and_taskbar_switches() {
     let script = on(
         WorldScript::new(OWN).at(1, target_spawn(OTHER, EntityKind::Player, 0.0, 1.0, 1, 0)),
         ClientMessage::Emote { action: 10 },

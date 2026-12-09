@@ -35,6 +35,8 @@ mod combat;
 mod death;
 #[path = "unit_world/fight.rs"]
 mod fight;
+#[path = "unit_world/messages.rs"]
+mod messages;
 #[path = "unit_world/npc.rs"]
 mod npc;
 #[path = "unit_world/skills.rs"]

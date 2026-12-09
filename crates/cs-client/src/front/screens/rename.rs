@@ -214,8 +214,7 @@ impl FrontRuntime {
                 window.tree.focus_entry(None);
             }
             self.ui_enabled = false;
-            self.outbox
-                .push((SessionRole::World, ClientMessage::RenameCharacter { id, name }));
+            let _ = self.queue_front(SessionRole::World, ClientMessage::RenameCharacter { id, name });
         }
     }
 

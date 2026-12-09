@@ -823,7 +823,7 @@ mod tests {
     // first and last post; Close and Escape hide it; a refreshed list shows the new selection's
     // memo; Escape hides the board without an NPC close when no NPC opened it.
     #[test]
-    fn blc_019_memo_follows_the_selection_and_closing_without_an_npc_sends_nothing() {
+    fn t_blc_03_blc_019_memo_follows_the_selection_and_closing_without_an_npc_sends_nothing() {
         use cs_platform::input::KeyCode;
         let mut fixture = fixture();
         let mut board = Board::default();
@@ -1125,7 +1125,7 @@ display='none'
     }
 
     #[test]
-    fn board_pages_refresh_selection_memo_and_close() {
+    fn t_blc_03_board_pages_refresh_selection_memo_and_close() {
         let mut fixture = fixture();
         let mut board = Board::default();
         let first = list(true, 0, (0..23).map(|id| post(id, 8, "Seller")).collect());

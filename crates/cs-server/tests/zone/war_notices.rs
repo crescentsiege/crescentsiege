@@ -315,7 +315,7 @@ async fn operator_war_commands_share_state_and_gm_list() {
     drop(db);
     let audit = Audit::default();
     let server = Server::start(config)
-        .with_subscriber(audit.subscriber("cs_server::ops::socket"))
+        .with_subscriber(audit.subscriber("cs_server::ops::serve"))
         .await
         .unwrap();
     let (mut gm, _) = enter(&server, tls.clone(), "Guide", guide).await;

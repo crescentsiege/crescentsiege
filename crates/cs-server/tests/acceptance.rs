@@ -1787,6 +1787,8 @@ fn t_arch_06_config_layers_validation_and_secret_redaction() {
     let schema_text = String::from_utf8_lossy(&schema_out.stdout);
     assert!(schema_text.contains("login.port (integer) default = 15100"));
     assert!(schema_text.contains("world.port (integer) default = 15101"));
+    assert!(schema_text.contains("world.public_host (string) default = \"\""));
+    assert!(schema_text.contains("world.public_port (integer) default = 0"));
     assert!(schema_text.contains("world.capacity (integer) default = 1000"));
     assert!(schema_text.contains("world.status (enum) default = \"open\""));
     assert!(schema_text.contains("tls.key_file (path)"));

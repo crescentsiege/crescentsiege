@@ -524,7 +524,8 @@ fn full(lines: &mut Vec<String>, page: usize, snapshot: &StatsSnapshot, log: &[S
                 num(ms(transport.and_then(|stats| stats.oldest_age)), 7, 1)
             ));
             lines.push(format!(
-                "outbox {} B",
+                "outbox {} msg {} B",
+                count(Some(network.outbox), 4),
                 count(transport.map(|stats| stats.send_bytes), 9)
             ));
         }
@@ -666,6 +667,7 @@ mod tests {
             gpu_memory: Some(512 << 20),
             ..Gauges::default()
         });
+        stats.count_uploads();
         stats.record_upload(3 << 19);
         stats.publish(
             FrameTime {
@@ -836,6 +838,22 @@ mod tests {
         );
     }
 
+    /// ENG-121, ENG-094: the network page shows the outbox size, the messages the last F8 handed over, beside the
+    /// outbound queue's bytes, at a fixed width.
+    #[test]
+    fn eng_121_network_page_shows_the_outbox_size() {
+        let mut filled = StatsSnapshot::default();
+        filled.network.outbox = 12;
+        let outbox = |snapshot: &StatsSnapshot| {
+            format(Level::Full, 5, snapshot, &[])
+                .into_iter()
+                .find(|line| line.starts_with("outbox"))
+                .unwrap()
+        };
+        assert_eq!(outbox(&filled), "outbox   12 msg       n/a B");
+        assert_eq!(outbox(&StatsSnapshot::default()), "outbox    0 msg       n/a B");
+    }
+
     /// ENG-121: the assets page shows late sounds dropped (ENG-068), the tasks page the pool's figures, the effects
     /// page live instances and refusals (FXR-122), and the log page the warning, error and dropped-line counts, each
     /// at the width of its `n/a`.
@@ -934,7 +952,15 @@ mod tests {
             "sound    queued     0 loading     0 ready     0 failed     2"
         );
         assert_eq!(
-            page[6..9],
+            page[3],
+            "music    queued     0 loading     0 ready     0 failed     0"
+        );
+        assert_eq!(
+            page[6], "part     queued     0 loading     0 ready     0 failed     0",
+            "Q-1657: parts are managed entries"
+        );
+        assert_eq!(
+            page[10..13],
             [
                 "failures         2",
                 "  missing     2 kind     0 read     0 size     0 hash     0",

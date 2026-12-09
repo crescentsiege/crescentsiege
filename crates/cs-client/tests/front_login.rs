@@ -258,6 +258,31 @@ fn fixture(two_nations: bool, confirmation: bool) -> MemorySource {
     data::source(two_nations, confirmation).unwrap()
 }
 
+/// Names the test a child process runs.
+const CHILD: &str = "CS_CLIENT_TEST_PROCESS";
+
+/// True in the child process that runs `test`; elsewhere runs that test alone in a child process, asserts that it ran
+/// and passed, and returns false. `tracing` caches whether a call site's events are wanted the first time any thread
+/// reaches it; a test thread without a subscriber that reaches a shared call site first, while another test's scoped
+/// subscriber is the only one registered, hides that call site's lines from that test. A test that reads lines from
+/// call sites other tests also reach therefore runs alone.
+fn alone(test: &str) -> bool {
+    if std::env::var(CHILD).is_ok_and(|child| child == test) {
+        return true;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .env(CHILD, test)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed"),
+        "{test} in its own process: {output:?}"
+    );
+    false
+}
+
 fn default_driver(source: &MemorySource, fields: &str, answers: &str) -> Driver {
     Driver::new(source, &data::stub(fields, answers), [1024, 768])
 }
@@ -915,6 +940,9 @@ fn t_gst_05_login_refusals_and_registration() {
 
 #[test]
 fn t_gst_05_login_entries_retry_timeout_and_credentials_stay_in_memory() {
+    if !alone("t_gst_05_login_entries_retry_timeout_and_credentials_stay_in_memory") {
+        return;
+    }
     let source = fixture(true, false);
     let temp = tempfile::tempdir().unwrap();
     let (subscriber, log) = build_subscriber(&LogSettings {
@@ -1212,8 +1240,188 @@ fn t_gst_06_world_entries_from_an_ordinary_registry_entry() {
     assert_eq!(driver.selected_world().as_deref(), Some("one"));
 }
 
+// GST-012, GST-041, Q-1662: `homepage` is required only with a realm website and `register` only while the server
+// allows registration; each missing required role is logged once.
+#[test]
+fn q1662_gst_041_conditional_login_roles_follow_their_conditions() {
+    if !alone("q1662_gst_041_conditional_login_roles_follow_their_conditions") {
+        return;
+    }
+    use cs_formats::layout;
+    use cs_profile::ProfileSource;
+
+    let mut source = fixture(false, false);
+    let mut login = layout::read(&source.read("ui/login.cslayout", 1 << 20).unwrap()).unwrap();
+    let panel = login
+        .root
+        .children
+        .iter_mut()
+        .find(|node| node.id == "panel_account")
+        .unwrap();
+    panel
+        .children
+        .retain(|node| !["options", "homepage", "register"].contains(&node.id.as_str()));
+    source.insert("ui/login.cslayout", layout::write(&login).unwrap());
+
+    for (website, allow_registration) in [(None, true), (Some("https://fixture.invalid/".to_owned()), false)]
+    {
+        let temp = tempfile::tempdir().unwrap();
+        let (subscriber, log) = build_subscriber(&LogSettings {
+            level: "warn".into(),
+            file_dir: Some(temp.path().into()),
+            console: false,
+            ..LogSettings::default()
+        })
+        .unwrap();
+        let expected = [
+            ("panel_account/options", 1),
+            ("panel_account/homepage", usize::from(website.is_some())),
+            ("panel_account/register", usize::from(allow_registration)),
+        ];
+        tracing::subscriber::with_default(subscriber, || {
+            let mut driver = Driver::with_options(
+                &source,
+                Box::new(stub_port(&data::stub("", ""))),
+                FrontOptions {
+                    website,
+                    allow_registration,
+                    ..FrontOptions::default()
+                },
+            );
+            driver.until(|front| front.screen() == Screen::Login);
+            for _ in 0..5 {
+                driver.frame();
+            }
+        });
+        log.flush().unwrap();
+        let lines = log.recent_lines();
+        for (path, count) in expected {
+            assert_eq!(
+                lines
+                    .iter()
+                    .filter(
+                        |line| line.contains("front-end control path did not resolve") && line.contains(path)
+                    )
+                    .count(),
+                count,
+                "{path}: {lines:#?}"
+            );
+        }
+    }
+}
+
+/// The stub with the login role's `HelloOk` reporting `registration` (Q-1666).
+struct RegistrationPort {
+    stub: StubPort,
+    registration: bool,
+}
+
+impl SessionPort for RegistrationPort {
+    fn advance(&mut self, now: f64) {
+        self.stub.advance(now);
+    }
+
+    fn connect(&mut self, role: SessionRole, host: &str, port: u16) -> Result<(), SessionError> {
+        self.stub.connect(role, host, port)
+    }
+
+    fn send(&mut self, role: SessionRole, message: ClientMessage) -> Result<(), SessionError> {
+        self.stub.send(role, message)
+    }
+
+    fn close(&mut self, role: SessionRole) {
+        self.stub.close(role);
+    }
+
+    fn poll(&mut self) -> Option<SessionEvent> {
+        let mut event = self.stub.poll()?;
+        if let SessionEvent::Message {
+            role: SessionRole::Login,
+            message: ServerMessage::HelloOk { registration, .. },
+        } = &mut event
+        {
+            *registration = self.registration;
+        }
+        Some(event)
+    }
+}
+
+// GST-041, Q-1666: after the login role's `HelloOk`, `register` is required when it reports registration and
+// silent when it does not; before it, `FrontOptions::allow_registration` decides.
+#[test]
+fn q1666_gst_041_register_follows_the_login_hello() {
+    if !alone("q1666_gst_041_register_follows_the_login_hello") {
+        return;
+    }
+    use cs_formats::layout;
+    use cs_profile::ProfileSource;
+
+    let mut source = fixture(false, false);
+    let mut login = layout::read(&source.read("ui/login.cslayout", 1 << 20).unwrap()).unwrap();
+    login
+        .root
+        .children
+        .iter_mut()
+        .find(|node| node.id == "panel_account")
+        .unwrap()
+        .children
+        .retain(|node| node.id != "register");
+    source.insert("ui/login.cslayout", layout::write(&login).unwrap());
+
+    for registration in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let (subscriber, log) = build_subscriber(&LogSettings {
+            level: "warn".into(),
+            file_dir: Some(temp.path().into()),
+            console: false,
+            ..LogSettings::default()
+        })
+        .unwrap();
+        let allowed = tracing::subscriber::with_default(subscriber, || {
+            let port = RegistrationPort {
+                stub: stub_port(&data::stub("", "[answers.login]\nresult='bad_credentials'")),
+                registration,
+            };
+            let mut driver = Driver::with_options(
+                &source,
+                Box::new(port),
+                FrontOptions {
+                    allow_registration: false,
+                    ..FrontOptions::default()
+                },
+            );
+            driver.until(|front| front.screen() == Screen::Login);
+            for _ in 0..3 {
+                driver.frame();
+            }
+            assert!(!driver.front.registration_allowed());
+            driver.submit();
+            driver.role("login.bad_credentials");
+            driver.answer("login.bad_credentials", BoxAnswer::Ok);
+            for _ in 0..3 {
+                driver.frame();
+            }
+            driver.front.registration_allowed()
+        });
+        assert_eq!(allowed, registration);
+        log.flush().unwrap();
+        let lines = log.recent_lines();
+        let warned = lines
+            .iter()
+            .filter(|line| {
+                line.contains("front-end control path did not resolve")
+                    && line.contains("panel_account/register")
+            })
+            .count();
+        assert_eq!(warned, usize::from(registration), "{lines:#?}");
+    }
+}
+
 #[test]
 fn q1535_world_entries_keep_authored_order_and_optional_roles_are_silent() {
+    if !alone("q1535_world_entries_keep_authored_order_and_optional_roles_are_silent") {
+        return;
+    }
     use cs_formats::layout;
     use cs_profile::ProfileSource;
 

@@ -72,6 +72,20 @@ impl GpuCharacterPart {
         &self.materials
     }
 
+    /// The GPU memory its primitives' source vertex, influence and index buffers were allocated with, every LOD's
+    /// (ENG-060). Each instance's skinned output buffers belong to the instance and are not counted.
+    pub fn gpu_bytes(&self) -> u64 {
+        self.lods
+            .iter()
+            .flatten()
+            .map(|primitive| {
+                primitive.source.size()
+                    + primitive.influences.size()
+                    + primitive.indices.as_ref().map_or(0, IndexBuffer::bytes)
+            })
+            .sum()
+    }
+
     pub(super) fn primitives(
         &self,
         lod: usize,

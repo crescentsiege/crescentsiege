@@ -177,10 +177,10 @@ impl Fortune {
             return;
         };
         let Some(id) = ui.id(NAME) else { return };
-        if ui.clicked(frame, NAME, "btn_close")
-            || (ui.windows.focused_target() == Some(id)
-                && key(frame, NamedKey::Escape)
-                && ui.data.profile.bool("ixc.fortune.escape").unwrap_or(true))
+        // IXC-066: the window has no close control; only Escape (when `ixc.fortune.escape`) closes it.
+        if ui.windows.focused_target() == Some(id)
+            && key(frame, NamedKey::Escape)
+            && ui.data.profile.bool("ixc.fortune.escape").unwrap_or(true)
         {
             self.close(ui, true);
             return;
@@ -637,6 +637,8 @@ mod tests {
                     "base_pick/btn_card_0",
                     "base_pick/btn_card_2",
                     "base_pick/btn_card_6",
+                    "base_pick/btn_card_13",
+                    "base_pick/btn_card_14",
                     "base_pick/str_hint",
                     "base_card",
                     "base_card/str_greeting",
@@ -653,6 +655,9 @@ mod tests {
                     "btn_ok",
                     "btn_close",
                     "img_light",
+                    "base_card/img_loop_a",
+                    "base_card/img_loop_b",
+                    "base_result/img_final",
                 ],
             )],
             move |source| {
@@ -680,8 +685,53 @@ mod tests {
         fixture
     }
 
+    // T-IXC-08 (IXC-060, IXC-066): with 14 cards the buttons 0 to 13 show and 14 does not; Escape on the focused
+    // window hides it and sends `FortuneClose { closed }`, and does nothing when `ixc.fortune.escape` is false.
     #[test]
-    fn fortune_pick_draw_result_accept_and_close_button() {
+    fn t_ixc_08_fourteen_cards_and_escape_both_ways() {
+        use crate::m13::tests::escape;
+        for (profile, closes) in [("", true), ("[ixc.fortune]\nescape = false\n", false)] {
+            let mut fixture = fixture_with(profile);
+            let mut fortune = Fortune::default();
+            fixture.ui(0.0, |ui| {
+                fortune.observe(
+                    ui,
+                    &ServerMessage::FortuneOpen {
+                        npc: None,
+                        token: 9,
+                        cards: 14,
+                    },
+                );
+                let id = ui.id(NAME).unwrap();
+                for (index, expected) in [(0, true), (2, true), (6, true), (13, true), (14, false)] {
+                    let node = ui.control(NAME, &card_button(index)).unwrap();
+                    assert_eq!(
+                        ui.windows.window(id).unwrap().tree.is_visible(node),
+                        expected,
+                        "card {index}"
+                    );
+                }
+                ui.windows.focus(id);
+                fortune.input(ui, &escape());
+                if closes {
+                    assert!(matches!(
+                        ui.effects.as_slice(),
+                        [Effect::Send(Request::FortuneClose {
+                            token: 9,
+                            reason: FortuneCloseReason::Closed
+                        })]
+                    ));
+                    assert!(!ui.visible(NAME) && fortune.session.is_none());
+                } else {
+                    assert!(ui.effects.is_empty());
+                    assert!(ui.visible(NAME) && fortune.session.is_some());
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn fortune_pick_draw_result_accept_and_no_close_control() {
         let mut fixture = fixture();
         let mut fortune = Fortune::default();
         fixture.ui(0.0, |ui| {
@@ -799,7 +849,12 @@ mod tests {
                 },
             );
             assert!(ui.visible(NAME));
+            // IXC-066: the window has no close control; a layout's `btn_close` does nothing, Escape closes.
+            ui.effects.clear();
             fortune.input(ui, &click(ui, NAME, "btn_close"));
+            assert!(ui.visible(NAME) && sent(ui).is_empty() && fortune.session.is_some());
+            ui.windows.focus(ui.id(NAME).unwrap());
+            fortune.input(ui, &crate::m13::tests::escape());
             assert!(matches!(
                 ui.effects.last(),
                 Some(Effect::Send(Request::FortuneClose {
@@ -820,6 +875,148 @@ mod tests {
             assert!(!ui.visible(NAME));
             assert!(ui.effects.is_empty());
         });
+    }
+
+    // T-IXC-08 (IXC-061, IXC-063, IXC-064): the drawn loop frames, each loop from its own `start`, wrapping or
+    // hiding per `repeat`; the final animation's frame and alpha at sampled times (`final_hold`); and with
+    // `ixc.fortune.rate` doubled every phase (OK gating, flight, loops, final, stars) takes half the time.
+    #[test]
+    fn t_ixc_08_drawn_loops_final_alpha_and_doubled_rate() -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+
+        use cs_formats::font::roles;
+        use cs_ui::text::TextEngine;
+
+        const PROFILE: &str = r#"
+[ixc.fortune]
+final_hold = 0.5
+loops = [
+    { control = 'img_loop_a', frames = ['textures/a0.ktx2', 'textures/a1.ktx2'], start = 1.0, rate = 2.0, repeat = true },
+    { control = 'img_loop_b', frames = ['textures/b0.ktx2', 'textures/b1.ktx2'], start = 2.0, rate = 2.0, repeat = false },
+]
+final = { control = 'img_final', frames = ['textures/f0.ktx2', 'textures/f1.ktx2'] }
+"#;
+        let font =
+            Arc::<[u8]>::from(&include_bytes!("../../../cs-testdata/fixtures/captures/regular.ttf")[..]);
+        let font_roles = roles::read(b"[roles.ui]\nregular='fonts/fixture.ttf'")?;
+        let mut controls = Controls::new(
+            TextEngine::new(font_roles, |_| Some(font.clone()))?,
+            Default::default(),
+        );
+        // Each drawn frame sequence quad: (texture, alpha).
+        let drawn = |fortune: &Fortune, ui: &mut Ui<'_, '_>, controls: &mut Controls| {
+            let tree = &ui.windows.window(ui.id(NAME).unwrap()).unwrap().tree;
+            let visuals = Visuals {
+                data: &ui.data,
+                bindings: ui.bindings,
+                now: ui.now,
+            };
+            let mut list = UiDrawList::default();
+            fortune
+                .draw(&visuals, controls, tree, &mut list)
+                .unwrap()
+                .unwrap();
+            list.quads
+                .iter()
+                .filter_map(|quad| {
+                    let id = quad.texture.asset_id()?;
+                    let name = id.strip_prefix("textures/")?.strip_suffix(".ktx2")?;
+                    (name.len() == 2).then(|| (name.to_owned(), quad.colour >> 24))
+                })
+                .collect::<Vec<_>>()
+        };
+        for rate in [1.0, 2.0] {
+            let mut fixture = fixture_with(&format!("{PROFILE}rate = {rate:.1}\n"));
+            tables(&mut fixture);
+            let mut fortune = Fortune::default();
+            // Time t of a page started at `start` is reached at `start + t / rate` seconds.
+            let at = |start: f64, time: f64| start + time / rate;
+            fixture.ui(0.0, |ui| open(&mut fortune, ui, 8));
+            fixture.ui(at(0.0, 0.9), |ui| {
+                fortune.reconcile(ui);
+                assert!(!shown(ui, "btn_ok"), "rate {rate}: OK hidden until time 1");
+            });
+            let card = at(0.0, 1.1);
+            fixture.ui(card, |ui| {
+                fortune.reconcile(ui);
+                assert!(shown(ui, "btn_ok"), "rate {rate}");
+                draw(&mut fortune, ui, 5);
+                fortune.reconcile(ui);
+                assert_eq!(fortune.session.as_ref().unwrap().page, Page::Card);
+            });
+            fixture.ui(at(card, 0.5), |ui| {
+                fortune.reconcile(ui);
+                let from = ui.layout_rect(NAME, &card_button(2)).unwrap();
+                let to = ui.layout_rect(NAME, "base_card/img_card_flying").unwrap();
+                let rect = ui.node_mut(NAME, "base_card/img_card_flying").unwrap().rect;
+                for ((got, a), b) in rect.into_iter().zip(from).zip(to) {
+                    assert_eq!(
+                        got,
+                        ((f64::from(a) + f64::from(b)) / 2.0).round() as i32,
+                        "rate {rate}"
+                    );
+                }
+                assert!(
+                    drawn(&fortune, ui, &mut controls).is_empty(),
+                    "rate {rate}: no loop before time 1"
+                );
+                assert!(!shown(ui, "btn_ok"));
+            });
+            // Loop a runs from time 1, loop b from its own start 2; a wraps, b hides after its last frame.
+            for (time, expected) in [
+                (1.2, vec!["a0"]),
+                (1.6, vec!["a1"]),
+                (2.2, vec!["a0", "b0"]),
+                (2.7, vec!["a1", "b1"]),
+                (3.2, vec!["a0"]),
+            ] {
+                fixture.ui(at(card, time), |ui| {
+                    fortune.reconcile(ui);
+                    let frames: Vec<_> = drawn(&fortune, ui, &mut controls)
+                        .into_iter()
+                        .map(|(name, alpha)| {
+                            assert_eq!(alpha, 255);
+                            name
+                        })
+                        .collect();
+                    assert_eq!(frames, expected, "rate {rate}, time {time}");
+                });
+            }
+            let result = at(card, 3.3);
+            fixture.ui(result, |ui| {
+                fortune.reconcile(ui);
+                fortune.input(ui, &click(ui, NAME, "btn_ok"));
+                assert_eq!(fortune.session.as_ref().unwrap().page, Page::Result);
+            });
+            // The final animation: frame by time x count, alpha 1 until the hold, then falling to 0 at time 1.
+            for (time, frame, alpha) in [
+                (0.25, "f0", 255),
+                (0.6, "f1", 204),
+                (0.75, "f1", 128),
+                (0.9, "f1", 51),
+            ] {
+                fixture.ui(at(result, time), |ui| {
+                    fortune.reconcile(ui);
+                    let quads = drawn(&fortune, ui, &mut controls);
+                    assert_eq!(quads.len(), 1, "rate {rate}, time {time}: {quads:?}");
+                    assert_eq!(quads[0].0, frame, "rate {rate}, time {time}");
+                    assert!(
+                        quads[0].1.abs_diff(alpha) <= 1,
+                        "rate {rate}, time {time}: {quads:?}"
+                    );
+                    assert!(!shown(ui, "base_result/img_star_0"));
+                });
+            }
+            fixture.ui(at(result, 1.1), |ui| {
+                fortune.reconcile(ui);
+                assert!(drawn(&fortune, ui, &mut controls).is_empty(), "rate {rate}");
+                assert!(
+                    shown(ui, "base_result/img_star_1"),
+                    "rate {rate}: stars after time 1"
+                );
+            });
+        }
+        Ok(())
     }
 
     #[test]

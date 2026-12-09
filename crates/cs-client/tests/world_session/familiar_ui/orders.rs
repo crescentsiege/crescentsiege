@@ -99,7 +99,7 @@ fn guard_info(id: EntityId, name: &str) -> ServerMessage {
 }
 
 #[test]
-fn t_fam_07_guard_window_entries_and_chat_command_routing() {
+fn t_fam_01_t_fam_07_guard_window_entries_and_chat_command_routing() {
     use cs_client::session::m13::CompanionStanceReason;
     let mut source = familiar_source(true);
     let hud_path = "profile/hud.toml";
@@ -201,7 +201,32 @@ cmd.list = [
             },
         ],
     );
-    let script = replies(script, 92, [gone(GUARD), gone(NEWEST_GUARD), gone(PET)]);
+    let script = replies(script, 92, [gone(GUARD), gone(NEWEST_GUARD), gone(PET)]).on_send(
+        ClientMessage::Emote { action: 93 },
+        [
+            (
+                0,
+                ServerMessage::ZoneChange {
+                    zone: 15,
+                    position: [0.0; 3],
+                    heading: 0.0,
+                },
+            ),
+            (
+                4,
+                spawn_companion(
+                    GUARD,
+                    OWN,
+                    CompanionRole::Guard,
+                    1,
+                    "Practice Guard",
+                    [0.0, 0.0, 4.0],
+                ),
+            ),
+            (4, ServerMessage::ZoneEntered { zone: 15 }),
+            (5, guard_info(GUARD, "Practice Guard")),
+        ],
+    );
     let (mut front, mut clock, log) = movement_session_from(script, &source, |_| {});
     chat(&mut front, &mut clock, "/dismiss");
     assert!(commands(&log).is_empty());
@@ -368,6 +393,18 @@ cmd.list = [
             "{input}"
         );
     }
+    select(&mut front, &mut clock, GUARD, MouseButton::Left);
+    toggle(&mut front, &mut clock);
+    assert!(window(&front, COMMANDS).visible());
+    // FAM-002: a zone change closes the command window.
+    front.send_world(ClientMessage::Emote { action: 93 }).unwrap();
+    super::super::run_until(&mut front, &mut clock, |front| {
+        front.screen() == crate::Screen::World && front.world_player().is_some_and(|player| player.zone == 15)
+    });
+    assert!(
+        !window(&front, COMMANDS).visible(),
+        "a zone change closes the command window"
+    );
     select(&mut front, &mut clock, GUARD, MouseButton::Left);
     toggle(&mut front, &mut clock);
     assert!(window(&front, COMMANDS).visible());

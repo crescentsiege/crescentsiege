@@ -815,6 +815,14 @@ impl Hud {
             .flatten()
     }
 
+    /// Text of the banner on screen (HUD-139), its spans joined.
+    #[cfg(feature = "dev")]
+    #[doc(hidden)]
+    pub fn banner_text(&self) -> Option<String> {
+        let banner = self.notices.banner.as_ref()?;
+        Some(banner.spans.iter().map(|span| span.text.as_str()).collect())
+    }
+
     fn draw_notice_window(
         &self,
         tree: &UiTree,

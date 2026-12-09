@@ -7,6 +7,7 @@ use cs_script::Rng;
 
 use super::{
     Resident, Rules, Zone,
+    party_award::LevelGain,
     rules::{CharacterRuleInput, M6Call},
 };
 
@@ -79,16 +80,23 @@ impl Zone {
         };
         let state = &mut player.character.state;
         state.experience = state.experience.saturating_add(amount);
+        let mut gains = Vec::new();
         for _ in stats.level_steps(previous_level) {
             if !stats.advance_level(&mut player.character.state) {
                 break;
             }
             player.rederive(stats, &self.rules);
+            let level = player.character.state.level;
             if skip_rewards {
+                gains.push(LevelGain {
+                    level,
+                    stat_points: false,
+                });
                 continue;
             }
             player.refill_after_level_change(stats);
-            player.award_level_rewards(stats, &self.rules, &self.npcs.rng);
+            let stat_points = player.award_level_rewards(stats, &self.rules, &self.npcs.rng);
+            gains.push(LevelGain { level, stat_points });
         }
         stats.cap_experience(&mut player.character.state, previous_level);
         player.publish_snapshot();
@@ -121,6 +129,7 @@ impl Zone {
         if let Some(player) = self.residents.get(&id) {
             let level = player.character.state.level;
             let experience = player.character.state.experience;
+            self.party_level_awards(id, gains);
             self.event_levels(id, previous_level, level);
             if self.simulation.data.quests.config.offer_on_experience
                 && (level > previous_level || experience > previous_experience)
@@ -158,8 +167,14 @@ impl Zone {
 impl Resident {
     /// WLD-094: the rule `level_rewards` for the level the character has just reached, its view
     /// taken after that level's derivation; the points go to the free pools. Real levelling and
-    /// GM `level` (GM-002, Q-1578) both award each level through this.
-    pub(super) fn award_level_rewards(&mut self, stats: &crate::world::Stats, rules: &Rules, rng: &Rng) {
+    /// GM `level` (GM-002, Q-1578) both award each level through this. True when the rule gave
+    /// stat points (NQS-071's `awards_stat_points`).
+    pub(super) fn award_level_rewards(
+        &mut self,
+        stats: &crate::world::Stats,
+        rules: &Rules,
+        rng: &Rng,
+    ) -> bool {
         let character = CharacterRuleInput::live(
             &self.character,
             &self.rule_stats.base,
@@ -174,14 +189,20 @@ impl Resident {
             new_level: self.character.state.level,
         };
         match rules.call(call, rng) {
-            Ok(Some(rewards)) => stats.add_level_rewards(
-                &mut self.character,
-                &mut self.rule_stats,
-                &mut self.stats,
-                &rewards,
-            ),
-            Ok(None) => {}
-            Err(error) => warn!(%error, "level_rewards failed"),
+            Ok(Some(rewards)) => {
+                stats.add_level_rewards(
+                    &mut self.character,
+                    &mut self.rule_stats,
+                    &mut self.stats,
+                    &rewards,
+                );
+                awards_stat_points(&rewards)
+            }
+            Ok(None) => false,
+            Err(error) => {
+                warn!(%error, "level_rewards failed");
+                false
+            }
         }
     }
 
@@ -197,4 +218,12 @@ impl Resident {
         self.character.state.mp = self.rule_stats.mp_max;
         self.spawn.hp_pct = 100;
     }
+}
+
+/// NQS-071: whether a `level_rewards` result gives stat points for its level.
+pub(super) fn awards_stat_points(rewards: &cs_script::Value) -> bool {
+    rewards
+        .field("stat_points")
+        .and_then(|points| points.as_int())
+        .is_some_and(|points| points > 0)
 }

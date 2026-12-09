@@ -4,8 +4,10 @@
 //! - A ban also tells the sessions, which disconnect an online account with `banned` (ACC-006).
 //! - Rename and move hold the character's account in the session registry while they write,
 //!   so they refuse an online character and a login waits for them (CHA-008).
+//! - `shutdown` starts SRV-003's shutdown, or skips the rest of a running one's countdown.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use cs_storage::{
     Account, AccountId, AccountWithHash, CharId, Character, CharacterState, CharacterSummary,
@@ -21,7 +23,9 @@ use super::protocol::{Request, Response};
 use super::{CLAIM_WAIT, LoginHooks};
 use crate::admin::{self, AdminCommand, AdminContext, AdminError, OnlineGuard};
 use crate::config::ServerConfig;
-use crate::login::{BanEvent, SessionRegistry};
+use crate::login::{AccountLockouts, BanEvent, SessionRegistry};
+use crate::net::{OperatorShutdown, ShutdownControl};
+use crate::ops::shutdown::MAX_COUNTDOWN;
 use crate::zone::{Simulation, ZoneMaps};
 
 /// Runs live admin commands for the status socket.
@@ -30,10 +34,12 @@ pub(crate) struct LiveAdmin {
     storage: StorageHandle,
     sessions: Arc<SessionRegistry>,
     bans: broadcast::Sender<BanEvent>,
+    lockouts: AccountLockouts,
     simulation: Arc<Simulation>,
     maps: Arc<ZoneMaps>,
     gm_writes: Arc<Mutex<()>>,
     reload: Arc<crate::server::ProfileReload>,
+    shutdown: ShutdownControl,
 }
 
 impl LiveAdmin {
@@ -43,10 +49,34 @@ impl LiveAdmin {
             storage,
             sessions: login.sessions,
             bans: login.bans,
+            lockouts: login.lockouts,
             simulation: login.simulation,
             maps: login.maps,
             gm_writes: Arc::default(),
             reload: login.reload,
+            shutdown: login.shutdown,
+        }
+    }
+
+    /// `cs-server shutdown [--countdown <duration>]` (SRV-002): starts SRV-003's shutdown with
+    /// the given countdown or the configured one. While a shutdown runs, a second request
+    /// skips the rest of its countdown, as a second signal or stop file does (Q-1651).
+    fn shutdown(&self, countdown_secs: Option<u64>) -> Response {
+        let countdown = countdown_secs.map_or(self.config.server.shutdown_countdown, Duration::from_secs);
+        if countdown > MAX_COUNTDOWN {
+            return Response::error(format!(
+                "a shutdown countdown is at most {}s",
+                MAX_COUNTDOWN.as_secs()
+            ));
+        }
+        match self.shutdown.request(countdown) {
+            OperatorShutdown::Scheduled(countdown) => Response::output(format!(
+                "shutdown scheduled in {}s\n",
+                countdown.as_secs() + u64::from(countdown.subsec_nanos() > 0)
+            )),
+            OperatorShutdown::Skipped(left) => Response::output(format!(
+                "shutdown already in progress ({left}s left); skipping the rest of the countdown\n"
+            )),
         }
     }
 
@@ -54,6 +84,10 @@ impl LiveAdmin {
     /// the client's slot on the status socket; it is released when the blocking work ends, not
     /// when the caller stops waiting, so at most `MAX_CLIENTS` commands ever run at once.
     pub(crate) async fn run(self: &Arc<Self>, request: Request, permit: OwnedSemaphorePermit) -> Response {
+        if let Request::Shutdown { countdown_secs } = request {
+            drop(permit);
+            return self.shutdown(countdown_secs);
+        }
         if matches!(request, Request::Reload {}) {
             let reload = self.reload.clone();
             // Preserve the operation and its socket slot if the caller times out.
@@ -105,6 +139,12 @@ impl LiveAdmin {
         };
         let simulation = self.simulation.clone();
         let bans = self.bans.clone();
+        // ACC-004: the operator's new password ends the account's failed-login lockout, which
+        // the old password's failures started.
+        let reset = match &request {
+            Request::AccountSetPassword { name, .. } => Some(name.clone()),
+            _ => None,
+        };
         let task = tokio::task::spawn_blocking(move || {
             // A panic fails this command only, handled (ENG-049).
             let _handled = cs_platform::crash::PanicsHandled::enter();
@@ -114,7 +154,12 @@ impl LiveAdmin {
             result
         });
         match task.await {
-            Ok(Ok(output)) => Response::output(output),
+            Ok(Ok(output)) => {
+                if let Some(name) = reset {
+                    self.lockouts.clear(&name);
+                }
+                Response::output(output)
+            }
             Ok(Err(error)) => Response::error(error),
             Err(error) => Response::error(format!("the command failed: {error}")),
         }
@@ -238,6 +283,7 @@ fn execute(
             return Ok(format!("processed {count} expired letters\n"));
         }
         Request::Status {}
+        | Request::Shutdown { .. }
         | Request::Reload {}
         | Request::ReloadNotices {}
         | Request::Notice { .. }

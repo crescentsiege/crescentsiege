@@ -25,6 +25,14 @@ pub const START_MONEY: &str = "characters.start_money";
 pub const DAMAGE_LEVEL_MAX: &str = "check.damage_level_max";
 /// NQS-110: the world clock's first date and hour.
 pub const TIME_START: &str = "time.start";
+/// NQS-070 (Q-1667, Q-1669): `[{ bit, quest, status }]`, a player's entity state bit held while the player's
+/// record of `quest` has `status`, a quest status name as `quests.offer_requires.status` takes it (`available`,
+/// `active`, `ready`, `done`).
+pub const QUEST_STATE_BITS: &str = "entities.quest_state_bits";
+/// NQS-070: at most this many `entities.quest_state_bits` rows.
+pub const MAX_QUEST_STATE_BITS: u32 = 16;
+/// MSG-010: the entity state bits free for profiles.
+pub const PROFILE_STATE_BITS: std::ops::RangeInclusive<i64> = 16..=31;
 
 pub fn register_profile(schema: &mut ProfileSchema) -> Result<(), RegisterError> {
     let u16_range = || ValueType::int(0, i64::from(u16::MAX));
@@ -45,7 +53,30 @@ pub fn register_profile(schema: &mut ProfileSchema) -> Result<(), RegisterError>
             optional: true,
         },
     ]);
+    let quest_state_bit = ValueType::Record(vec![
+        RecordField {
+            name: "bit".into(),
+            ty: ValueType::int(*PROFILE_STATE_BITS.start(), *PROFILE_STATE_BITS.end()),
+            optional: false,
+        },
+        RecordField {
+            name: "quest".into(),
+            ty: ValueType::int(0, i64::from(u32::MAX)),
+            optional: false,
+        },
+        RecordField {
+            name: "status".into(),
+            ty: super::c6::profile::quest_status(),
+            optional: false,
+        },
+    ]);
     for entry in [
+        Entry::binding(
+            QUEST_STATE_BITS,
+            ValueType::list(quest_state_bit, 0, MAX_QUEST_STATE_BITS),
+            Vec::<ProfileValue>::new(),
+            "Entity state bits (16 to 31) a player holds while a quest record has a status.",
+        ),
         Entry::constant(
             DAMAGE_LEVEL_MAX,
             ValueType::int(1, 1_000),
@@ -147,6 +178,12 @@ pub fn register_profile(schema: &mut ProfileSchema) -> Result<(), RegisterError>
             ValueType::float(0.0, 10.0),
             1.0,
             "Seconds of movement speed history to consider after a speed change.",
+        ),
+        Entry::constant(
+            "move.stall_allowance",
+            ValueType::float(0.0, 10.0),
+            2.0,
+            "Seconds of server time a stalled tick may count toward one move; zero counts ticks only.",
         ),
         Entry::constant(
             "move.broadcast_rate",
@@ -824,6 +861,30 @@ pub(crate) fn validate_world_values(profile: &Profile, problems: &mut Vec<Proble
                 .at("offset_max")
                 .error("wander.offset_max must be at least wander.offset_min"),
         );
+    }
+}
+
+/// NQS-070 (Q-1667): the build check refuses a state bit that two `entities.quest_state_bits` rows use.
+pub(crate) fn validate_quest_state_bits(profile: &Profile, problems: &mut Vec<Problem>) {
+    let (Some(Origin::File(file)), Some(rows)) =
+        (profile.origin(QUEST_STATE_BITS), profile.list(QUEST_STATE_BITS))
+    else {
+        return;
+    };
+    let check = Check::root(file).at("quest_state_bits");
+    let mut seen = BTreeSet::new();
+    for (index, row) in rows.iter().enumerate() {
+        if let ProfileValue::Record(fields) = row
+            && let Some(ProfileValue::Int(bit)) = fields.get("bit")
+            && !seen.insert(*bit)
+        {
+            problems.push(
+                *check
+                    .at(index)
+                    .at("bit")
+                    .error(format!("entities.quest_state_bits uses bit {bit} twice")),
+            );
+        }
     }
 }
 

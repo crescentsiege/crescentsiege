@@ -11,16 +11,21 @@
 //! completion queue, whose results the host passes to [`AssetManager::accept`], and through a channel that marks an
 //! entry `loading` when its read starts. Every state change is applied, and listed, at F3 (ENG-051).
 //!
-//! A load can also fail outside a completion: a request that fails at once, or a held load whose submission is
-//! refused at F3 or when a request raises it. Every entry that becomes `ready` or `failed`, however it does, is
-//! queued once in the order it finished, and the next F3 tells its [`Handle::on_finish`] waiters after the
-//! manager's lock is dropped, in that order. Waiters therefore run only on the frame thread, from F3 or from
-//! `on_finish` itself for an entry already finished, and never inside a request.
+//! A load can also fail outside a completion: a request that fails at once (`limit` included), or a held load whose
+//! submission is refused at F3 or when a request raises it. Every entry that becomes `ready` or `failed`, however it
+//! does, is queued once in the order it finished, and the next F3 lists it and tells its [`Handle::on_finish`] waiters
+//! after the manager's lock is dropped, in that order; a waiter registered before that F3 waits for it (Q-1653).
+//! Waiters therefore run only on the frame thread, from F3 or from `on_finish` itself for an entry an F3 has already
+//! told, and never inside a request.
 //!
 //! An entry whose last handle is dropped is unreferenced, and stays for its keep time: `assets.keep_s`, or longer
-//! when a holder asked for longer ([`Request::keep_for`]); a failed entry has none (ENG-057). A new request in that
-//! time takes it back without loading again; when the keep time ends the entry is released at F3 (ENG-062), and a
-//! load released before it is ready is cancelled (ENG-046).
+//! when a holder asked for longer ([`Request::keep_for`]); a failed entry has none, except a failed `sound` entry
+//! (ENG-057). A new request in that time takes it back without loading again; when the keep time ends the entry is
+//! released at F3 (ENG-062), and a load released before it is ready is cancelled (ENG-046).
+//!
+//! An entry's charge counts against its kind's budget, except an asset prepared for streaming ([`Request::streamed`]:
+//! music and ambience streams), which is an entry of its own, apart from the whole asset of the same ID and kind, and
+//! counts against `stream` whatever its kind (ENG-060).
 //!
 //! Each budget has a size ([`AssetConfig`], ENG-061). At F3, when a budget's charge exceeds it, its unreferenced
 //! entries are released, the longest unreferenced first, until it fits or none remain (ENG-064). When its referenced
@@ -31,6 +36,22 @@
 //! A later request for an entry whose load has not started, more urgent than that load, raises the load to the
 //! request's class and sort key; a load whose read has started keeps its own (Q-1648). A held load raised to
 //! `blocking` or `high` goes ahead at once (ENG-065, Q-1652).
+//!
+//! An **external** entry ([`AssetManager::request_external`]) is one whose result its holder applies: cs-render's
+//! texture and mesh caches upload textures and meshes within the frame's upload budget and report each one's end
+//! ([`AssetManager::finish_external`]), applied at the next F3. Such an entry is shared, held, kept, charged, evicted
+//! and counted as any other; what keeps its resources alive (a [`Keeper`]: the texture's slot, with its GPU texture,
+//! or the mesh's, with its GPU buffers) is dropped on the frame thread when the entry is released (ENG-062). Its
+//! load, the cache's job that reads and prepares it, is handed to the manager ([`AssetManager::load_external`]) and
+//! runs as a pool task of the entry's class and sort key like any other load (ENG-042): it marks the entry `loading`
+//! when its read starts (ENG-051), is held back over 1.5 × its budget and raised by a more urgent request (ENG-065,
+//! Q-1648, Q-1652), and is cancelled when its entry is released before it starts (ENG-046). A request refused with
+//! `limit` has no entry, so its load is never handed over: the cache fails it unread. A more urgent request records
+//! its class on the entry whether or not its load has started (ENG-067).
+//!
+//! [`AssetManager::release_unreferenced`] releases every unreferenced entry at once, whatever its keep time: the
+//! client calls it on entering a zone, once the new zone set is requested, and on leaving the world (ENG-075,
+//! ENG-076).
 
 use std::{
     any::Any,
@@ -39,7 +60,7 @@ use std::{
     marker::PhantomData,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -94,10 +115,6 @@ impl AssetState {
             _ => Self::Failed,
         }
     }
-
-    fn finished(self) -> bool {
-        matches!(self, Self::Ready | Self::Failed)
-    }
 }
 
 /// Why a load failed (ENG-055).
@@ -109,7 +126,7 @@ pub enum Reason {
     Kind,
     /// An I/O error.
     Read,
-    /// The stored or decompressed size is not the manifest's, or the stored size is over the limit.
+    /// The stored or decompressed size is not the manifest's.
     Size,
     /// The blob's hash is not the manifest's.
     Hash,
@@ -117,7 +134,8 @@ pub enum Reason {
     Invalid,
     /// A dependency cycle or a chain deeper than 16 (ENG-053).
     Dependency,
-    /// The manager holds `assets.max_entries` entries (ENG-065).
+    /// The manager holds `assets.max_entries` entries (ENG-065), or the asset is over PKG-073's largest-asset size
+    /// ([`AssetConfig::max_asset_bytes`]), whatever its kind (Q-1657).
     Limit,
     /// The task queue was full (ENG-047).
     QueueFull,
@@ -240,8 +258,8 @@ impl Budget {
         }
     }
 
-    /// The budget a kind's entries count against (ENG-060). `music` is a stream; the renderer's own memory has no
-    /// kind. `events` is a server kind the client never loads; as parsed data it would count as data.
+    /// The budget a kind's entries count against (ENG-060). `music` is a stream, and so is any asset requested
+    /// for streaming ([`Request::budget`]); the renderer's own memory has no kind. `events` is a server kind the client never loads; as parsed data it would count as data.
     pub fn for_kind(kind: AssetKind) -> Self {
         match kind {
             AssetKind::Texture => Self::Texture,
@@ -282,13 +300,14 @@ impl Budget {
 }
 
 /// The manager's limits (ENG-140): the keep time (`assets.keep_s`, ENG-062), the entry limit
-/// (`assets.max_entries`, ENG-065) and each budget's size (`memory.<budget>_mib`, ENG-061). The configuration's
-/// ranges are checked where the keys are read.
+/// (`assets.max_entries`, ENG-065), each budget's size (`memory.<budget>_mib`, ENG-061) and the largest asset read
+/// (`assets.max_asset_mib`, PKG-073, Q-1657). The configuration's ranges are checked where the keys are read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AssetConfig {
     keep: Duration,
     max_entries: usize,
     budgets: [u64; 11],
+    max_asset_bytes: u64,
 }
 
 impl Default for AssetConfig {
@@ -297,6 +316,7 @@ impl Default for AssetConfig {
             keep: Self::DEFAULT_KEEP,
             max_entries: Self::DEFAULT_MAX_ENTRIES,
             budgets: Budget::ALL.map(|budget| u64::from(budget.default_mib()) * MIB),
+            max_asset_bytes: Self::DEFAULT_MAX_ASSET_BYTES,
         }
     }
 }
@@ -306,6 +326,19 @@ impl AssetConfig {
     pub const DEFAULT_KEEP: Duration = Duration::from_secs(10);
     /// `assets.max_entries`'s default (ENG-065).
     pub const DEFAULT_MAX_ENTRIES: usize = 131_072;
+    /// PKG-073's default largest asset, 256 MiB uncompressed: the release's own limit (cs-pack-core's `Limits`).
+    pub const DEFAULT_MAX_ASSET_BYTES: u64 = 256 * MIB;
+
+    /// The largest asset any kind reads (PKG-073, Q-1657): a larger one fails with `limit` before it is read
+    /// (ENG-055).
+    pub fn max_asset_bytes(&self) -> u64 {
+        self.max_asset_bytes
+    }
+
+    pub fn with_max_asset_bytes(mut self, bytes: u64) -> Self {
+        self.max_asset_bytes = bytes;
+        self
+    }
 
     /// How long an unreferenced entry stays at least (ENG-062).
     pub fn keep(&self) -> Duration {
@@ -414,8 +447,38 @@ pub trait AssetSource: Send + Sync {
     fn resolve(&self, id: &AssetId) -> Result<Resolved, Failure>;
 
     /// Reads the stored blob, decompresses it into a buffer of exactly the manifest size and verifies its hash,
-    /// refusing an asset over `max_bytes` (the kind reader's limit) with [`Reason::Invalid`]. Runs on a worker.
+    /// refusing an asset over `max_bytes` (PKG-073's largest asset, [`ReadLimit`]) with [`Reason::Limit`] before
+    /// reading it. Runs on a worker.
     fn read_asset(&self, id: &AssetId, max_bytes: u64) -> Result<Vec<u8>, Failure>;
+}
+
+/// PKG-073's largest asset as the readers that run outside the manager's pool see it (Q-1657): the texture and mesh
+/// caches' byte loaders and the parts' reads, which share it with the manager's own reads. A host whose manager is
+/// attached later sets it then ([`AssetManager::read_limit`]); until then it is PKG-073's default. Read on workers
+/// without a lock.
+#[derive(Debug, Clone)]
+pub struct ReadLimit(Arc<AtomicU64>);
+
+impl Default for ReadLimit {
+    fn default() -> Self {
+        Self::new(AssetConfig::DEFAULT_MAX_ASSET_BYTES)
+    }
+}
+
+impl ReadLimit {
+    pub fn new(bytes: u64) -> Self {
+        Self(Arc::new(AtomicU64::new(bytes)))
+    }
+
+    /// The largest asset read now.
+    pub fn get(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    /// Makes `bytes` the largest asset read from now on, for every reader sharing this limit.
+    pub fn set(&self, bytes: u64) {
+        self.0.store(bytes, Ordering::Relaxed);
+    }
 }
 
 /// A mounted release as an [`AssetSource`]: client and shared assets, through the resolver's index and its blob
@@ -446,11 +509,11 @@ impl AssetSource for ReleaseSource {
     }
 }
 
-/// A kind reader's refusal of an asset over its limit (ENG-055 `invalid`).
+/// The refusal of an asset over PKG-073's largest-asset size, the same for every kind (ENG-055 `limit`, Q-1657).
 pub fn too_large(id: &AssetId, size: u64, max_bytes: u64) -> Failure {
     Failure::new(
-        Reason::Invalid,
-        format!("{id} is {size} bytes; the limit is {max_bytes}"),
+        Reason::Limit,
+        format!("{id} is {size} bytes; the largest asset read is {max_bytes}"),
     )
 }
 
@@ -463,6 +526,11 @@ fn read_failure(id: &AssetId, error: ReadAssetError) -> Failure {
         ReadAssetError::NotFound(_) => Reason::Missing,
         ReadAssetError::Blob { source, .. } => match source {
             Error::Io(_) => Reason::Read,
+            // PKG-073's largest asset, refused by the store before it is read (Q-1657).
+            Error::LimitExceeded {
+                limit: cs_pack_core::Limit::AssetSize,
+                ..
+            } => Reason::Limit,
             Error::LimitExceeded { .. } | Error::SizeMismatch { .. } | Error::StoredSizeMismatch { .. } => {
                 Reason::Size
             }
@@ -486,16 +554,16 @@ pub struct Prepared<T> {
 type Prepare<T> = dyn Fn(&AssetId, Vec<u8>) -> Result<Prepared<T>, String> + Send + Sync;
 
 /// A kind's reader: parses, validates and prepares an asset's bytes on a worker (ENG-052, ENG-060). Its error is the
-/// validator's message, which fails the load with `invalid`. Every request of one kind uses one reader type.
+/// validator's message, which fails the load with `invalid`. Every request of one kind uses one reader type. What it
+/// reads is bounded by the manager's largest asset ([`AssetConfig::max_asset_bytes`]), the same for every kind
+/// (Q-1657); a format's own limits are its validator's.
 pub struct Reader<T> {
-    max_bytes: u64,
     prepare: Arc<Prepare<T>>,
 }
 
 impl<T> Clone for Reader<T> {
     fn clone(&self) -> Self {
         Self {
-            max_bytes: self.max_bytes,
             prepare: Arc::clone(&self.prepare),
         }
     }
@@ -503,20 +571,16 @@ impl<T> Clone for Reader<T> {
 
 impl<T> fmt::Debug for Reader<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Reader")
-            .field("max_bytes", &self.max_bytes)
-            .finish_non_exhaustive()
+        f.debug_struct("Reader").finish_non_exhaustive()
     }
 }
 
 impl<T> Reader<T> {
-    /// A reader that refuses assets over `max_bytes` before reading them.
+    /// A reader that prepares an asset's bytes with `prepare`.
     pub fn new(
-        max_bytes: u64,
         prepare: impl Fn(&AssetId, Vec<u8>) -> Result<Prepared<T>, String> + Send + Sync + 'static,
     ) -> Self {
         Self {
-            max_bytes,
             prepare: Arc::new(prepare),
         }
     }
@@ -535,6 +599,9 @@ pub struct Request {
     pub group: Option<u32>,
     /// How long the entry should stay once unreferenced, when longer than `assets.keep_s` (ENG-062).
     pub keep: Duration,
+    /// The asset prepared for streaming (ENG-060: `music` and streamed ambience): an entry of its own, charged to
+    /// the `stream` budget whatever its kind ([`Self::budget`]).
+    pub streamed: bool,
 }
 
 impl Request {
@@ -547,6 +614,23 @@ impl Request {
             key: 0,
             group: None,
             keep: Duration::ZERO,
+            streamed: false,
+        }
+    }
+
+    /// Asks for the asset prepared for streaming (ENG-060): music and ambience streams. Its entry is not the one a
+    /// request for the whole asset of the same ID and kind shares, and its charge counts against `stream`.
+    pub fn streamed(mut self) -> Self {
+        self.streamed = true;
+        self
+    }
+
+    /// The budget the entry's charge counts against (ENG-060): `stream` for a streamed asset, else its kind's.
+    pub fn budget(&self) -> Budget {
+        if self.streamed {
+            Budget::Stream
+        } else {
+            Budget::for_kind(self.kind)
         }
     }
 
@@ -580,6 +664,10 @@ pub struct Change {
 type Value = Arc<dyn Any + Send + Sync>;
 type Waiter = Box<dyn FnOnce(Result<&Value, &Failure>) + Send>;
 
+/// What keeps an external entry's resources alive while the entry exists ([`AssetManager::request_external`]),
+/// dropped on the frame thread when the entry is released (ENG-062).
+pub type Keeper = Box<dyn Any + Send + Sync>;
+
 /// The part of an entry its handles read. Only the frame thread writes it, at F3 or when a request fails at once.
 struct Cell {
     entry: u64,
@@ -589,6 +677,9 @@ struct Cell {
     value: OnceLock<Value>,
     failure: OnceLock<Failure>,
     waiters: Mutex<Vec<Waiter>>,
+    /// Whether an F3 has told the entry's waiters that it finished (ENG-051); written and read under `waiters`' lock.
+    /// Only then does a waiter registered later run at once.
+    told: AtomicBool,
 }
 
 impl Cell {
@@ -604,9 +695,14 @@ impl Cell {
         self.waiters.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Calls the waiters of a finished entry. Called without the manager's lock, so a waiter may request.
+    /// Calls the waiters of a finished entry, at F3; later waiters run at once. Called without the manager's lock,
+    /// so a waiter may request.
     fn notify(&self) {
-        let waiters = std::mem::take(&mut *self.waiters());
+        let waiters = {
+            let mut waiters = self.waiters();
+            self.told.store(true, Ordering::Release);
+            std::mem::take(&mut *waiters)
+        };
         for waiter in waiters {
             self.call(waiter);
         }
@@ -685,8 +781,9 @@ impl<T: Any + Send + Sync> Handle<T> {
     }
 
     /// Calls `then` once, on the frame thread, when the entry becomes ready or fails: at the first F3 after it
-    /// does, including when a request or F3 fails it without a completion, or at once when it already has. Nothing
-    /// waits for it (ENG-051).
+    /// does, including when a request or F3 fails it without a completion, or at once when an F3 has already told
+    /// it. A handle a request failed at once is told at the next F3, like any other (ENG-051, Q-1653). Nothing waits
+    /// for it.
     pub fn on_finish(&self, then: impl FnOnce(Result<Arc<T>, Failure>) + Send + 'static) {
         let waiter: Waiter = Box::new(move |result| {
             then(match result {
@@ -698,7 +795,7 @@ impl<T: Any + Send + Sync> Handle<T> {
         });
         let cell = &self.holder.cell;
         let mut waiters = cell.waiters();
-        if cell.state().finished() {
+        if cell.told.load(Ordering::Acquire) {
             drop(waiters);
             cell.call(waiter);
         } else {
@@ -792,7 +889,8 @@ enum Outcome {
     Failed(Failure),
 }
 
-type Key = (AssetId, AssetKind);
+/// An entry's ID, kind, and whether it is the asset prepared for streaming ([`Request::streamed`]).
+type Key = (AssetId, AssetKind, bool);
 
 /// When an entry became unreferenced: the F3 that noticed it, and its place in the order of drops (ENG-062,
 /// ENG-064).
@@ -804,6 +902,8 @@ struct Unreferenced {
 
 struct Slot {
     cell: Arc<Cell>,
+    /// The budget its charge counts against ([`Request::budget`]).
+    budget: Budget,
     holder: Weak<Holder>,
     task: Option<TaskId>,
     charge: u64,
@@ -814,6 +914,13 @@ struct Slot {
     /// The class and sort key of the entry's load: its first request's, or a later request's that raised it.
     class: TaskClass,
     key: u64,
+    /// For an external entry, what keeps its resources alive until it is released; the first keeper given stays.
+    keeper: Option<Keeper>,
+    /// The handles of the entry's dependencies (ENG-053: a mesh's material textures), held for the entry's lifetime
+    /// and dropped when it is released ([`AssetManager::hold_dependencies`]).
+    dependencies: Vec<Keeper>,
+    /// Whether the entry's load is its holder's ([`AssetManager::request_external`]).
+    external: bool,
 }
 
 impl Slot {
@@ -822,11 +929,17 @@ impl Slot {
     }
 }
 
-/// A load held back while its budget's charge is above 1.5 × the budget (ENG-065): submitted at the first F3 that
+/// A task held back while its budget's charge is above 1.5 × the budget (ENG-065): submitted at the first F3 that
 /// finds the charge at or below it, or at once when a later request raises it to `blocking` or `high` (Q-1652).
 struct Held {
     entry: u64,
     budget: Budget,
+    /// The class and sort key the task has: those it was built with, or a later request's that raised it.
+    class: TaskClass,
+    key: u64,
+    /// Whether the task is the entry's load, or work of the entry's holder outside it
+    /// ([`AssetManager::run_external`]: a texture prepared again at another quality, ENG-066).
+    load: bool,
     task: Task,
 }
 
@@ -847,6 +960,8 @@ struct Inner {
     next_drop: u64,
     held: Vec<Held>,
     inbox: VecDeque<Completion>,
+    /// External loads' ends, as their holders reported them, to apply at the next F3 (ENG-051).
+    external: VecDeque<(Key, Result<u64, Failure>)>,
     /// The entries that became `ready` or `failed` since the last F3, in the order they did, whatever made them:
     /// a completion, a request that failed at once, or a held load whose submission was refused. F3 tells their
     /// waiters once the lock is dropped (ENG-051).
@@ -883,8 +998,8 @@ impl Inner {
         }
     }
 
-    fn charge_mut(&mut self, kind: AssetKind) -> Option<&mut Charge> {
-        self.stats.charges.get_mut(Budget::for_kind(kind).index())
+    fn charge_mut(&mut self, budget: Budget) -> Option<&mut Charge> {
+        self.stats.charges.get_mut(budget.index())
     }
 
     /// Moves `entry` to `state`, counting and listing the change.
@@ -941,7 +1056,7 @@ impl Inner {
 
     /// A request for a new entry beyond `assets.max_entries` (ENG-065): a failed handle with no entry, counted as a
     /// `limit` failure. Refusals are logged at most once per [`WARN_INTERVAL`], each line with the count since the
-    /// last.
+    /// last. Like any failure found in a request, the next F3 lists it and tells its waiters (ENG-051, Q-1653).
     fn refuse_over_limit(&mut self, request: &Request) -> Arc<Cell> {
         let entry = self.next_entry;
         self.next_entry += 1;
@@ -977,9 +1092,18 @@ impl Inner {
             value: OnceLock::new(),
             failure: OnceLock::new(),
             waiters: Mutex::new(Vec::new()),
+            told: AtomicBool::new(false),
         };
         let _ = cell.failure.set(failure);
-        Arc::new(cell)
+        let cell = Arc::new(cell);
+        // Listed, not counted among the entries: it has none.
+        self.pending.push(Change {
+            id: cell.id.clone(),
+            kind: cell.kind,
+            state: AssetState::Failed,
+        });
+        self.finished.push(Arc::clone(&cell));
+        cell
     }
 
     /// Marks the entries whose last handle was dropped as unreferenced (ENG-050), in the order of the drops.
@@ -1000,8 +1124,8 @@ impl Inner {
                 since: self.now,
                 order,
             });
-            let (kind, charge) = (slot.cell.kind, slot.charge);
-            if let Some(budget) = self.charge_mut(kind) {
+            let (budget, charge) = (slot.budget, slot.charge);
+            if let Some(budget) = self.charge_mut(budget) {
                 budget.referenced = budget.referenced.saturating_sub(charge);
             }
             self.unreferenced.insert(order, entry);
@@ -1009,9 +1133,10 @@ impl Inner {
     }
 
     /// An unreferenced entry's keep time (ENG-062): the longest of `assets.keep_s` and what its holders asked; a
-    /// failed entry has none (ENG-057).
+    /// failed entry has none, except a failed `sound` entry, which keeps `assets.keep_s` so that a broken sound is
+    /// tried again at most once per keep time (ENG-057, Q-1654).
     fn keep_time(&self, slot: &Slot) -> Duration {
-        if slot.cell.state() == AssetState::Failed {
+        if slot.cell.state() == AssetState::Failed && slot.cell.kind != AssetKind::Sound {
             Duration::ZERO
         } else {
             self.config.keep.max(slot.keep)
@@ -1059,9 +1184,8 @@ impl Inner {
             self.loads.remove(&task);
             self.tasks.cancel(task);
         }
-        let kind = slot.cell.kind;
-        self.count(kind, slot.cell.state(), false);
-        if let Some(budget) = self.charge_mut(kind) {
+        self.count(slot.cell.kind, slot.cell.state(), false);
+        if let Some(budget) = self.charge_mut(slot.budget) {
             budget.charge = budget.charge.saturating_sub(slot.charge);
         }
         true
@@ -1082,7 +1206,8 @@ impl Inner {
                 .filter(|entry| {
                     self.keys
                         .get(entry)
-                        .is_some_and(|(_, kind)| Budget::for_kind(*kind) == budget)
+                        .and_then(|key| self.entries.get(key))
+                        .is_some_and(|slot| slot.budget == budget)
                 })
                 .collect();
             for entry in candidates {
@@ -1102,68 +1227,196 @@ impl Inner {
         charge * 2 > u128::from(self.config.budget(budget)) * 3
     }
 
-    /// Submits the held loads whose budget no longer holds them, in the order they were requested.
+    /// Whether a task of `class` for `budget` stays queued now: a `normal` or `low` one while the budget holds its
+    /// loads (ENG-065).
+    fn held_back(&self, class: TaskClass, budget: Budget) -> bool {
+        matches!(class, TaskClass::Normal | TaskClass::Low) && self.holds(budget)
+    }
+
+    /// Submits `held` to the pool. An entry's load is recorded as its task, and a refused one fails the entry with the
+    /// refusal's reason, its waiters told at the next F3 (ENG-051). Other work for the entry, refused, is dropped with
+    /// its job, which tells the job's holder that it did not run: a texture prepared again keeps its current version
+    /// (ENG-066).
+    fn submit(&mut self, held: Held) {
+        let (entry, load) = (held.entry, held.load);
+        match self.tasks.submit(held.task) {
+            Ok(task) if load => self.started_load(entry, task),
+            Ok(_) => {}
+            Err(error) if load => {
+                if let Some(cell) = self.cell(entry) {
+                    self.fail(&cell, error.into());
+                }
+            }
+            Err(error) => {
+                let asset = self
+                    .keys
+                    .get(&entry)
+                    .map(|key| key.0.to_string())
+                    .unwrap_or_default();
+                tracing::warn!(asset, %error, "an asset job could not be submitted");
+            }
+        }
+    }
+
+    /// Submits the held tasks whose budget no longer holds them, in the order they were queued.
     fn submit_held(&mut self) {
         let mut kept = Vec::new();
         for held in std::mem::take(&mut self.held) {
             if self.holds(held.budget) {
                 kept.push(held);
-                continue;
-            }
-            match self.tasks.submit(held.task) {
-                Ok(task) => self.started_load(held.entry, task),
-                Err(error) => {
-                    if let Some(cell) = self.cell(held.entry) {
-                        self.fail(&cell, error.into());
-                    }
-                }
+            } else {
+                self.submit(held);
             }
         }
         self.held = kept;
     }
 
+    /// Q-1648, Q-1652: raises `entry`'s held tasks, its load when `load` and its other work otherwise, that are less
+    /// urgent than `class` and `key` to them; each raised to `blocking` or `high`, or whose budget no longer holds it,
+    /// is submitted at once, and the rest stay held in their places. Returns whether the entry had such a held task.
+    fn raise_held(&mut self, entry: u64, class: TaskClass, key: u64, load: bool) -> bool {
+        if !self
+            .held
+            .iter()
+            .any(|held| held.entry == entry && held.load == load)
+        {
+            return false;
+        }
+        let mut kept = Vec::new();
+        for mut held in std::mem::take(&mut self.held) {
+            if held.entry != entry || held.load != load || (class, key) >= (held.class, held.key) {
+                kept.push(held);
+                continue;
+            }
+            held.class = class;
+            held.key = key;
+            held.task = held.task.class(class).key(key);
+            if self.held_back(class, held.budget) {
+                kept.push(held);
+            } else {
+                self.submit(held);
+            }
+        }
+        // Submitting never queues a held task, so nothing was added meanwhile.
+        self.held = kept;
+        true
+    }
+
     /// Q-1648: a later request more urgent than `entry`'s load (a higher class, or the same class and a smaller sort
     /// key) raises a load that has not started to the request's class and key; a load whose read has started, and a
     /// finished entry, keep their own. A held load raised to `blocking` or `high` is submitted at once, since those
-    /// classes are not held (ENG-065, Q-1652); one raised to `normal` stays held, in its place, while its budget holds
-    /// it.
+    /// classes are not held (ENG-065, Q-1652); one raised to `normal` stays held, in its place, while its budget
+    /// holds it. An external entry's load is raised the same way, and the entry records the request's class and key
+    /// even when its load has started or finished (ENG-067). The entry's held work outside its load (a texture
+    /// prepared again at another quality, ENG-066) is raised the same way by a request more urgent than that work,
+    /// whatever the entry's own class.
     fn raise(&mut self, entry: u64, class: TaskClass, key: u64) {
         let Some(slot_key) = self.keys.get(&entry).cloned() else {
             return;
         };
-        let Some((current, task)) = self
+        let Some((current, task, external)) = self
             .entries
             .get(&slot_key)
-            .map(|slot| ((slot.class, slot.key), slot.task))
+            .map(|slot| ((slot.class, slot.key), slot.task, slot.external))
         else {
             return;
         };
+        self.raise_held(entry, class, key, false);
         if (class, key) >= current {
             return;
         }
-        let raised = if let Some(index) = self.held.iter().position(|held| held.entry == entry) {
-            let mut held = self.held.remove(index);
-            held.task = held.task.class(class).key(key);
-            if matches!(class, TaskClass::Normal | TaskClass::Low) && self.holds(held.budget) {
-                self.held.insert(index, held);
-            } else {
-                match self.tasks.submit(held.task) {
-                    Ok(task) => self.started_load(entry, task),
-                    Err(error) => {
-                        if let Some(cell) = self.cell(entry) {
-                            self.fail(&cell, error.into());
-                        }
-                    }
-                }
-            }
-            true
-        } else {
-            task.is_some_and(|task| self.tasks.raise(task, class, key))
-        };
+        // An external entry records the most urgent class asked for, whatever its load's state (ENG-067).
+        let raised = self.raise_held(entry, class, key, true)
+            || task.is_some_and(|task| self.tasks.raise(task, class, key))
+            || external;
         if raised && let Some(slot) = self.entries.get_mut(&slot_key) {
             slot.class = class;
             slot.key = key;
         }
+    }
+
+    /// A request for an entry that exists: a holder of it, referenced again when it was unreferenced (taken back within
+    /// its keep time without a load, ENG-062), its keep time raised to the request's, and its load raised when the
+    /// request is more urgent (Q-1648). `None` when there is no entry for `key`.
+    fn share(&mut self, key: &Key, request: &Request) -> Option<Arc<Holder>> {
+        let dropped = self.dropped.0.clone();
+        let slot = self.entries.get_mut(key)?;
+        let entry = slot.cell.entry;
+        let holder = slot.holder.upgrade().unwrap_or_else(|| {
+            let holder = Arc::new(Holder {
+                cell: Arc::clone(&slot.cell),
+                dropped,
+            });
+            slot.holder = Arc::downgrade(&holder);
+            holder
+        });
+        // Taken back within its keep time: referenced again, without a load (ENG-062).
+        let taken_back = slot.unreferenced.take().map(|unreferenced| {
+            slot.keep = request.keep;
+            (unreferenced.order, slot.budget, slot.charge)
+        });
+        if taken_back.is_none() {
+            slot.keep = slot.keep.max(request.keep);
+        }
+        if let Some((order, budget, charge)) = taken_back {
+            self.unreferenced.remove(&order);
+            if let Some(budget) = self.charge_mut(budget) {
+                budget.referenced = budget.referenced.saturating_add(charge);
+            }
+        }
+        self.raise(entry, request.class, request.key);
+        Some(holder)
+    }
+
+    /// A new `queued` entry for `key`, counted, with its first holder; or, beyond `assets.max_entries`, `Err` with
+    /// the holder of a failed handle that has no entry (ENG-065).
+    fn insert(
+        &mut self,
+        key: Key,
+        request: &Request,
+        keeper: Option<Keeper>,
+    ) -> Result<Arc<Holder>, Arc<Holder>> {
+        let dropped = self.dropped.0.clone();
+        if self.entries.len() >= self.config.max_entries {
+            let cell = self.refuse_over_limit(request);
+            return Err(Arc::new(Holder { cell, dropped }));
+        }
+        let entry = self.next_entry;
+        self.next_entry += 1;
+        let cell = Arc::new(Cell {
+            entry,
+            id: request.id.clone(),
+            kind: request.kind,
+            state: AtomicU8::new(AssetState::Queued as u8),
+            value: OnceLock::new(),
+            failure: OnceLock::new(),
+            waiters: Mutex::new(Vec::new()),
+            told: AtomicBool::new(false),
+        });
+        let holder = Arc::new(Holder {
+            cell: Arc::clone(&cell),
+            dropped,
+        });
+        self.entries.insert(
+            key.clone(),
+            Slot {
+                cell,
+                budget: request.budget(),
+                holder: Arc::downgrade(&holder),
+                task: None,
+                charge: 0,
+                unreferenced: None,
+                keep: request.keep,
+                class: request.class,
+                key: request.key,
+                external: keeper.is_some(),
+                keeper,
+                dependencies: Vec::new(),
+            },
+        );
+        self.keys.insert(entry, key);
+        self.count(request.kind, AssetState::Queued, true);
+        Ok(holder)
     }
 
     fn cell(&self, entry: u64) -> Option<Arc<Cell>> {
@@ -1173,15 +1426,20 @@ impl Inner {
             .map(|slot| Arc::clone(&slot.cell))
     }
 
-    /// Records `task` as `entry`'s load.
+    /// Records `task` as `entry`'s load. An external entry's task is detached and delivers no completion, so it is
+    /// not among the loads whose completions F3 applies.
     fn started_load(&mut self, entry: u64, task: TaskId) {
         let Some(key) = self.keys.get(&entry) else {
             return;
         };
+        let mut external = false;
         if let Some(slot) = self.entries.get_mut(key) {
             slot.task = Some(task);
+            external = slot.external;
         }
-        self.loads.insert(task, entry);
+        if !external {
+            self.loads.insert(task, entry);
+        }
     }
 
     /// ENG-065: sets each budget's over-budget flag while its referenced entries alone exceed it, and warns once per
@@ -1232,6 +1490,43 @@ impl Inner {
         }
     }
 
+    /// Applies an external load's end ([`AssetManager::finish_external`]). An entry that becomes ready is charged
+    /// `bytes`; a ready entry reported again (a texture replaced by a version at another quality, ENG-066) is charged
+    /// the new figure instead of the old. A failure of a ready entry, or a report for an entry released meanwhile,
+    /// changes nothing.
+    fn finish_external(&mut self, key: &Key, result: Result<u64, Failure>) {
+        let Some(slot) = self.entries.get_mut(key) else {
+            return;
+        };
+        let cell = Arc::clone(&slot.cell);
+        let (budget, referenced, before) = (slot.budget, slot.referenced(), slot.charge);
+        match (cell.state(), result) {
+            (AssetState::Ready, Ok(bytes)) => {
+                slot.charge = bytes;
+                if let Some(charge) = self.charge_mut(budget) {
+                    charge.charge = charge.charge.saturating_sub(before).saturating_add(bytes);
+                    if referenced {
+                        charge.referenced = charge.referenced.saturating_sub(before).saturating_add(bytes);
+                    }
+                }
+            }
+            (AssetState::Queued | AssetState::Loading, Ok(bytes)) => {
+                slot.charge = bytes;
+                if let Some(charge) = self.charge_mut(budget) {
+                    charge.charge = charge.charge.saturating_add(bytes);
+                    if referenced {
+                        charge.referenced = charge.referenced.saturating_add(bytes);
+                    }
+                }
+                let _ = cell.value.set(Arc::new(()));
+                self.set_state(&cell, AssetState::Ready);
+                self.finished.push(cell);
+            }
+            (AssetState::Queued | AssetState::Loading, Err(failure)) => self.fail(&cell, failure),
+            (AssetState::Ready | AssetState::Failed, _) => {}
+        }
+    }
+
     /// Applies one finished load, queueing its entry so that this F3 tells its waiters.
     fn finish(&mut self, completion: Completion) {
         let Some(entry) = self.loads.remove(&completion.id()) else {
@@ -1252,7 +1547,8 @@ impl Inner {
             Outcome::Ready { value, charge } => {
                 slot.charge = charge;
                 let referenced = slot.referenced();
-                if let Some(budget) = self.charge_mut(cell.kind) {
+                let budget = slot.budget;
+                if let Some(budget) = self.charge_mut(budget) {
                     budget.charge = budget.charge.saturating_add(charge);
                     if referenced {
                         budget.referenced = budget.referenced.saturating_add(charge);
@@ -1309,6 +1605,7 @@ impl AssetManager {
                 next_drop: 0,
                 held: Vec::new(),
                 inbox: VecDeque::new(),
+                external: VecDeque::new(),
                 finished: Vec::new(),
                 pending: Vec::new(),
                 changed: Vec::new(),
@@ -1334,6 +1631,12 @@ impl AssetManager {
         self.lock().config
     }
 
+    /// The manager's largest asset (PKG-073, Q-1657) for a reader outside its pool: a texture or mesh cache's byte
+    /// loader, which refuses a larger asset with `limit` as the manager's own reads do.
+    pub fn read_limit(&self) -> ReadLimit {
+        ReadLimit::new(self.config().max_asset_bytes)
+    }
+
     /// The release that new loads resolve and read through (ENG-052). Entries already loaded stay.
     pub fn set_source(&self, source: Arc<dyn AssetSource>) {
         self.lock().source = Some(source);
@@ -1341,88 +1644,45 @@ impl AssetManager {
 
     /// Requests an asset (ENG-050): the entry for the same ID and kind if there is one, else a new entry whose load
     /// is queued on the pool with the request's class, sort key and group. An ID the release lacks, a kind other
-    /// than the manifest's, an asset over the reader's limit, a refused submission and a new entry beyond
-    /// `assets.max_entries` fail at once. A `normal` or `low` load whose budget's charge is above 1.5 × the budget
-    /// stays queued until it is not (ENG-065). A later request for an entry whose load has not started raises the
-    /// load to its class and sort key when it is more urgent; a load that has started keeps its own (Q-1648), and a
-    /// held load raised to `blocking` or `high` goes ahead (Q-1652). A failure here is not told to waiters inside
-    /// the request: the waiters of the entry's other handles are told at the next F3 (ENG-051).
+    /// than the manifest's, an asset over the largest asset read (`limit`, Q-1657), a refused submission and a new
+    /// entry beyond `assets.max_entries` fail at once. A `normal` or `low` load whose budget's charge is above 1.5 ×
+    /// the budget stays queued until it is not (ENG-065). A later request for an entry whose load has not started
+    /// raises the load to its class and sort key when it is more urgent; a load that has started keeps its own
+    /// (Q-1648), and a held load raised to `blocking` or `high` goes ahead (Q-1652). A failure here is not told to
+    /// waiters inside the request: the next F3 lists it and tells the waiters of every handle of the entry, the
+    /// returned one's included (ENG-051, Q-1653).
     pub fn request<T: Any + Send + Sync>(&self, request: Request, reader: &Reader<T>) -> Handle<T> {
         let mut inner = self.lock();
-        let key = (request.id.clone(), request.kind);
-        let dropped = inner.dropped.0.clone();
-        if let Some(slot) = inner.entries.get_mut(&key) {
-            let entry = slot.cell.entry;
-            let holder = slot.holder.upgrade().unwrap_or_else(|| {
-                let holder = Arc::new(Holder {
-                    cell: Arc::clone(&slot.cell),
-                    dropped,
-                });
-                slot.holder = Arc::downgrade(&holder);
-                holder
-            });
-            // Taken back within its keep time: referenced again, without a load (ENG-062).
-            let taken_back = slot.unreferenced.take().map(|unreferenced| {
-                slot.keep = request.keep;
-                (unreferenced.order, slot.cell.kind, slot.charge)
-            });
-            if taken_back.is_none() {
-                slot.keep = slot.keep.max(request.keep);
-            }
-            if let Some((order, kind, charge)) = taken_back {
-                inner.unreferenced.remove(&order);
-                if let Some(budget) = inner.charge_mut(kind) {
-                    budget.referenced = budget.referenced.saturating_add(charge);
-                }
-            }
-            inner.raise(entry, request.class, request.key);
+        let key = (request.id.clone(), request.kind, request.streamed);
+        if let Some(holder) = inner.share(&key, &request) {
             return Handle {
                 holder,
                 _value: PhantomData,
             };
         }
-        if inner.entries.len() >= inner.config.max_entries {
-            let cell = inner.refuse_over_limit(&request);
-            return Handle {
-                holder: Arc::new(Holder { cell, dropped }),
-                _value: PhantomData,
-            };
-        }
-        let entry = inner.next_entry;
-        inner.next_entry += 1;
-        let cell = Arc::new(Cell {
-            entry,
-            id: request.id.clone(),
-            kind: request.kind,
-            state: AtomicU8::new(AssetState::Queued as u8),
-            value: OnceLock::new(),
-            failure: OnceLock::new(),
-            waiters: Mutex::new(Vec::new()),
-        });
-        let holder = Arc::new(Holder {
-            cell: Arc::clone(&cell),
-            dropped,
-        });
-        inner.entries.insert(
-            key.clone(),
-            Slot {
-                cell: Arc::clone(&cell),
-                holder: Arc::downgrade(&holder),
-                task: None,
-                charge: 0,
-                unreferenced: None,
-                keep: request.keep,
-                class: request.class,
-                key: request.key,
-            },
-        );
-        inner.keys.insert(entry, key);
-        inner.count(request.kind, AssetState::Queued, true);
-        let budget = Budget::for_kind(request.kind);
-        let held = matches!(request.class, TaskClass::Normal | TaskClass::Low) && inner.holds(budget);
+        let holder = match inner.insert(key, &request, None) {
+            Ok(holder) => holder,
+            Err(holder) => {
+                return Handle {
+                    holder,
+                    _value: PhantomData,
+                };
+            }
+        };
+        let cell = Arc::clone(&holder.cell);
+        let entry = cell.entry;
+        let budget = request.budget();
+        let held = inner.held_back(request.class, budget);
         let queued = Self::load(&inner, &request, entry, reader).and_then(|task| {
             if held {
-                inner.held.push(Held { entry, budget, task });
+                inner.held.push(Held {
+                    entry,
+                    budget,
+                    class: request.class,
+                    key: request.key,
+                    load: true,
+                    task,
+                });
                 return Ok(None);
             }
             inner.tasks.submit(task).map(Some).map_err(Failure::from)
@@ -1436,6 +1696,140 @@ impl AssetManager {
             holder,
             _value: PhantomData,
         }
+    }
+
+    /// Requests an asset whose result its holder applies (ENG-050): cs-render's texture and mesh caches, which upload
+    /// textures and meshes themselves. The entry is shared with every other request for the same ID and kind, held by
+    /// the handles, kept for its keep time once unreferenced and taken back within it (ENG-062), charged when it
+    /// becomes ready and evicted over budget (ENG-064) as any other; nothing is resolved or read here: the cache
+    /// hands its load over with [`Self::load_external`], which runs it as a pool task and holds it back as any other
+    /// load (ENG-065); a more urgent request raises it and records its class (ENG-067). `keeper`, when the entry has
+    /// none yet, stays with the entry until it is released and is then dropped on the frame thread: the texture's
+    /// slot, which frees its GPU texture, or the mesh's, which frees its GPU buffers. Returns the handle and whether
+    /// the request made a new entry, whose end the holder reports with [`Self::finish_external`]. A new entry beyond
+    /// `assets.max_entries` fails at once with `limit` (ENG-065) and is not new.
+    pub fn request_external(&self, request: Request, keeper: Keeper) -> (Handle<()>, bool) {
+        let mut inner = self.lock();
+        let key = (request.id.clone(), request.kind, request.streamed);
+        if let Some(holder) = inner.share(&key, &request) {
+            if let Some(slot) = inner.entries.get_mut(&key)
+                && slot.keeper.is_none()
+            {
+                slot.keeper = Some(keeper);
+            }
+            let handle = Handle {
+                holder,
+                _value: PhantomData,
+            };
+            return (handle, false);
+        }
+        let (holder, new) = match inner.insert(key, &request, Some(keeper)) {
+            Ok(holder) => (holder, true),
+            Err(holder) => (holder, false),
+        };
+        let handle = Handle {
+            holder,
+            _value: PhantomData,
+        };
+        (handle, new)
+    }
+
+    /// ENG-042, ENG-065: `job`, the load of the external entry for `id` as `kind` (its cache's read and preparation,
+    /// which sends its result to the cache), runs as a pool task of the entry's class and sort key: a read stage
+    /// reserving the manifest size (ENG-047) that marks the entry `loading` at the next F3 when it starts (ENG-051).
+    /// Like any load, a `normal` or `low` one whose budget's charge is above 1.5 × the budget stays queued until it
+    /// is not, or until a more urgent request raises it (Q-1648, Q-1652), and releasing the entry first cancels it
+    /// (ENG-046). The task is detached ([`Task::detached`]): the cache, not the completion queue, gets the result. A
+    /// refused submission fails the entry with its reason, at the next F3 (ENG-051). Returns false, dropping `job`,
+    /// when there is no such entry: a request refused with `limit` (ENG-065).
+    pub fn load_external(&self, id: &AssetId, kind: AssetKind, job: Box<dyn FnOnce() + Send>) -> bool {
+        let mut inner = self.lock();
+        let key = (id.clone(), kind, false);
+        let Some(slot) = inner.entries.get(&key) else {
+            return false;
+        };
+        let (entry, class, sort, budget) = (slot.cell.entry, slot.class, slot.key, slot.budget);
+        let size = inner
+            .source
+            .as_ref()
+            .and_then(|source| source.resolve(id).ok())
+            .and_then(|resolved| resolved.size)
+            .unwrap_or_default();
+        let started = inner.started.0.clone();
+        let stage = Stage::read(size, move || {
+            let _ = started.send(entry);
+            job();
+            Next::done(())
+        });
+        let task = Task::new(OWNER, class, format!("{kind} {id}"), stage)
+            .key(sort)
+            .detached();
+        let held = Held {
+            entry,
+            budget,
+            class,
+            key: sort,
+            load: true,
+            task,
+        };
+        if inner.held_back(class, budget) {
+            inner.held.push(held);
+        } else {
+            inner.submit(held);
+        }
+        true
+    }
+
+    /// ENG-042, ENG-065: `job`, work of the external entry for `id` as `kind` outside its load (a texture prepared
+    /// again at another quality, ENG-066), runs as a detached pool task of `class` and the entry's sort key, held back
+    /// as a load is: a `normal` or `low` one stays queued while its budget's charge is above 1.5 × the budget, and is
+    /// submitted at the first F3 that finds the charge at or below that, or at once when a later `blocking` or `high`
+    /// request for the entry raises it (Q-1648, Q-1652); releasing the entry first drops it. The entry's state does
+    /// not change. A refused submission drops `job`, which tells its holder that it did not run, as does a held task
+    /// dropped with its entry. Returns false, dropping `job`, when there is no such entry.
+    pub fn run_external(
+        &self,
+        id: &AssetId,
+        kind: AssetKind,
+        class: TaskClass,
+        what: &str,
+        job: Box<dyn FnOnce() + Send>,
+    ) -> bool {
+        let mut inner = self.lock();
+        let Some(slot) = inner.entries.get(&(id.clone(), kind, false)) else {
+            return false;
+        };
+        let (entry, key, budget) = (slot.cell.entry, slot.key, slot.budget);
+        let stage = Stage::new(move || {
+            job();
+            Next::done(())
+        });
+        let task = Task::new(OWNER, class, format!("{kind} {what} {id}"), stage)
+            .key(key)
+            .detached();
+        let held = Held {
+            entry,
+            budget,
+            class,
+            key,
+            load: false,
+            task,
+        };
+        if inner.held_back(class, budget) {
+            inner.held.push(held);
+        } else {
+            inner.submit(held);
+        }
+        true
+    }
+
+    /// An external load's end (ENG-051): `Ok` with the bytes the asset now holds, its charge (ENG-060), or `Err` with
+    /// why it failed (ENG-055). Applied at the next F3, which lists the change and tells the waiters; a ready entry
+    /// reported again is charged the new figure (ENG-066's new version); a failure of a ready entry changes nothing.
+    pub fn finish_external(&self, id: &AssetId, kind: AssetKind, result: Result<u64, Failure>) {
+        self.lock()
+            .external
+            .push_back(((id.clone(), kind, false), result));
     }
 
     /// Resolves `request` and builds its load: a read stage, then a prepare stage (ENG-043, ENG-052).
@@ -1459,17 +1853,19 @@ impl AssetManager {
                 format!("{id} is {kind}, expected {}", request.kind),
             ));
         }
+        // PKG-073's largest asset, the same for every kind (ENG-055 `limit`, Q-1657).
+        let max_bytes = inner.config.max_asset_bytes;
         if let Some(size) = resolved.size
-            && size > reader.max_bytes
+            && size > max_bytes
         {
-            return Err(too_large(id, size, reader.max_bytes));
+            return Err(too_large(id, size, max_bytes));
         }
         let started = inner.started.0.clone();
         let reader = reader.clone();
         let read_id = id.clone();
         let stage = Stage::read(resolved.size.unwrap_or_default(), move || {
             let _ = started.send(entry);
-            match source.read_asset(&read_id, reader.max_bytes) {
+            match source.read_asset(&read_id, max_bytes) {
                 Ok(bytes) => {
                     let held = bytes.len() as u64;
                     Next::then(Stage::new(move || prepare(&reader, &read_id, bytes))).holding(held)
@@ -1477,8 +1873,12 @@ impl AssetManager {
                 Err(failure) => Next::done(Outcome::Failed(failure)),
             }
         });
-        let mut task =
-            Task::new(OWNER, request.class, format!("{} {id}", request.kind), stage).key(request.key);
+        let description = if request.streamed {
+            format!("{} stream {id}", request.kind)
+        } else {
+            format!("{} {id}", request.kind)
+        };
+        let mut task = Task::new(OWNER, request.class, description, stage).key(request.key);
         if let Some(group) = request.group {
             task = task.group(group);
         }
@@ -1510,6 +1910,9 @@ impl AssetManager {
             inner.mark_started();
             inner.note_drops();
             inner.release_expired();
+            while let Some((key, result)) = inner.external.pop_front() {
+                inner.finish_external(&key, result);
+            }
             while let Some(completion) = inner.inbox.pop_front() {
                 inner.finish(completion);
                 if start.elapsed() >= budget {
@@ -1534,17 +1937,81 @@ impl AssetManager {
 
     /// Whether `id` as `kind` has an entry, referenced or unreferenced within its keep time.
     pub fn contains(&self, id: &AssetId, kind: AssetKind) -> bool {
-        self.lock().entries.contains_key(&(id.clone(), kind))
+        self.lock().entries.contains_key(&(id.clone(), kind, false))
+    }
+
+    /// Whether `id` as `kind` has a streamed entry ([`Request::streamed`]), referenced or unreferenced within its
+    /// keep time.
+    pub fn contains_stream(&self, id: &AssetId, kind: AssetKind) -> bool {
+        self.lock().entries.contains_key(&(id.clone(), kind, true))
     }
 
     /// Whether the entry for `id` as `kind` is unreferenced: it exists and no handle holds it (ENG-050).
     pub fn is_unreferenced(&self, id: &AssetId, kind: AssetKind) -> bool {
+        self.unreferenced((id.clone(), kind, false))
+    }
+
+    /// Whether the streamed entry for `id` as `kind` ([`Request::streamed`]) is unreferenced.
+    pub fn is_stream_unreferenced(&self, id: &AssetId, kind: AssetKind) -> bool {
+        self.unreferenced((id.clone(), kind, true))
+    }
+
+    fn unreferenced(&self, key: Key) -> bool {
         let mut inner = self.lock();
         inner.note_drops();
-        inner
+        inner.entries.get(&key).is_some_and(|slot| !slot.referenced())
+    }
+
+    /// The kind the current release's manifest gives `id`, from its in-memory index (ENG-052: no I/O); `None`
+    /// without a release, for an ID it lacks, or for loose content without a manifest. A caller that may take more
+    /// than one kind, as a stream takes `sound` or `music`, asks for the one the manifest has.
+    pub fn manifest_kind(&self, id: &AssetId) -> Option<AssetKind> {
+        let source = self.lock().source.clone()?;
+        source.resolve(id).ok()?.kind
+    }
+
+    /// ENG-075 step 3, ENG-076: releases every unreferenced entry at once, whatever its keep time, on the frame thread:
+    /// their loads are cancelled and their keepers dropped, so an unreferenced texture's GPU texture is freed now.
+    /// The dependencies only a released entry held ([`Self::hold_dependencies`]) are unreferenced then, and are
+    /// released in the same call. An entry whose last handle was dropped and which a later request took back is
+    /// referenced, and stays. Not counted as evictions. Returns how many entries were released.
+    pub fn release_unreferenced(&self) -> usize {
+        let mut inner = self.lock();
+        let mut released = 0;
+        loop {
+            inner.note_drops();
+            let unreferenced: Vec<u64> = inner.unreferenced.values().copied().collect();
+            let count = unreferenced
+                .into_iter()
+                .filter(|entry| inner.release(*entry))
+                .count();
+            if count == 0 {
+                return released;
+            }
+            released += count;
+        }
+    }
+
+    /// ENG-053: makes the entry for `id` as `kind` hold `dependencies` (the handles of the assets it names: a mesh's
+    /// material textures) for its lifetime: they are dropped when the entry is released, so they are referenced, and
+    /// never evicted, while it exists. Returns whether the entry exists; without one, `dependencies` are dropped at
+    /// once.
+    pub fn hold_dependencies(&self, id: &AssetId, kind: AssetKind, dependencies: Keeper) -> bool {
+        let mut inner = self.lock();
+        let Some(slot) = inner.entries.get_mut(&(id.clone(), kind, false)) else {
+            return false;
+        };
+        slot.dependencies.push(dependencies);
+        true
+    }
+
+    /// The class of the entry for `id` as `kind`: its load's, or for an external entry the most urgent asked for
+    /// (ENG-067).
+    pub fn entry_class(&self, id: &AssetId, kind: AssetKind) -> Option<TaskClass> {
+        self.lock()
             .entries
-            .get(&(id.clone(), kind))
-            .is_some_and(|slot| !slot.referenced())
+            .get(&(id.clone(), kind, false))
+            .map(|slot| slot.class)
     }
 
     /// The figures for the statistics (ENG-121). Never waits for a worker: no worker takes the manager's lock.

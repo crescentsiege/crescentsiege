@@ -205,6 +205,13 @@ pub fn expand_for_nation<T: Tree>(
             .iter()
             .find_map(|lookup| lookup.find_kind(tree, path, |node| kind.matches(node)))
     };
+    // HUD-008 (Q-1672): whether the same search, of any kind, finds a control by this path. When `resolve` finds
+    // none, every control found here has the wrong kind, so the binding is unresolved and reported `wrong kind`.
+    let found_by_name = |path: &str| {
+        lookups
+            .iter()
+            .any(|lookup| lookup.find_kind(tree, path, |_| true).is_some())
+    };
     let mut result = Expanded::default();
     if role == WindowRole::TaskBar {
         let run = Binding::new("btn_{00..8}", Kind::Button, Run);
@@ -215,13 +222,15 @@ pub fn expand_for_nation<T: Tree>(
         ) {
             if !entries.contains_key(&path) {
                 let node = resolve(&path, run.kind);
-                result.push(path, run.kind, run.requirement, node);
+                let found = node.is_some() || found_by_name(&path);
+                result.push_found(path, run.kind, run.requirement, found, node);
             }
         }
     }
     for (path, (kind, requirement)) in entries {
         let node = resolve(&path, kind);
-        result.push(path, kind, requirement, node);
+        let found = node.is_some() || found_by_name(&path);
+        result.push_found(path, kind, requirement, found, node);
     }
     result.apply_mappings(|path| role.control_override(profile, path, nation));
     result

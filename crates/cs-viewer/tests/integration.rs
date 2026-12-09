@@ -2842,6 +2842,8 @@ clip = "idle"
             assert!(count("assets_texture_ready") > 0);
             count("effects_live_instances");
             count("audio_playing_voices");
+            // ENG-121, Q-1653: one pending figure across the texture and mesh caches.
+            count("render_upload_pending_bytes");
         }
 
         let shot = env.root.path().join("scene.png");

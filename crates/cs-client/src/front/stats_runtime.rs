@@ -30,6 +30,12 @@ impl FrontRuntime {
         self.stats.record_world(times);
     }
 
+    /// A window host uploads to its GPU: from the next F10 the snapshot carries the frame's upload bytes, 0 for a
+    /// frame that uploads nothing (ENG-121). A headless client never calls it and shows no figure (Q-1653).
+    pub fn count_uploads(&mut self) {
+        self.stats.count_uploads();
+    }
+
     /// The scene's counts for the frame drawn at F9.
     pub fn record_render_stats(&mut self, render: RenderFigures) {
         self.stats.record_render(render);
@@ -169,14 +175,16 @@ impl FrontRuntime {
         if let Some(assets) = &self.assets {
             self.stats.record_assets(assets.stats());
         }
-        // ENG-121's upload bytes this frame: what the frame's one upload budget gave out since F1, to F3's loop, the
-        // UI texture cache and the world's caches together (ENG-048, REN-003, Q-1650).
+        // ENG-121's upload bytes this frame: one total of what F3's loop, the UI texture cache and the world's texture
+        // and mesh caches uploaded since F1, within the frame's one upload budget or, for a blocking load, outside it
+        // (ENG-048, REN-003, Q-1650, Q-1653). Only a host that uploads to a GPU shows it (Self::count_uploads).
         self.stats
-            .record_upload(u64::try_from(self.frame_upload.spent()).unwrap_or(u64::MAX));
+            .record_upload(u64::try_from(self.frame_upload.uploaded()).unwrap_or(u64::MAX));
         let sources = Sources {
             network: NetworkFigures {
                 connection,
                 transport,
+                outbox: self.outbox.handed(),
                 ..NetworkFigures::default()
             },
             entities,
@@ -290,23 +298,26 @@ mod tests {
         assert_eq!(front.stats_snapshot().late_sounds, Some(1));
     }
 
-    /// ENG-121, ENG-048, REN-003, Q-1650: F10's upload figure is the frame's total, what F3, the UI texture cache
-    /// and the world's caches together took from the frame's one upload budget, not one cache's part; the next
-    /// frame's F1 starts it again.
+    /// ENG-121, ENG-048, REN-003, Q-1650, Q-1653: in a host that uploads to a GPU, F10's upload figure is the frame's
+    /// one total: what F3, the UI texture cache and the world's caches together took from the frame's one upload
+    /// budget, and what a blocking load wrote outside it, not one cache's part. The next frame's F1 starts it again,
+    /// and a frame that uploads nothing shows 0.
     #[test]
-    fn eng_121_the_upload_figure_is_what_the_whole_frame_spent() {
+    fn eng_121_the_upload_figure_is_what_the_whole_frame_uploaded() {
         use cs_engine::frame::{FrameHost, FrameStep};
 
         let mut front = front();
+        front.count_uploads();
         let frame = time(1);
         front.step(FrameStep::Begin, frame);
         front.step(FrameStep::Completions, frame);
         // After F3, the UI texture cache draws from the frame's budget.
         front.frame_upload().spend(3 << 10);
-        // At F6 the world's caches take what is left and hand it back, as the scene's tick does.
+        // At F6 the world's caches take what is left and hand it back, as the scene's tick does; a blocking mesh load
+        // wrote outside the budget.
         let mut world = *front.frame_upload();
         world.spend(5 << 10);
-        world.spend(7 << 10);
+        world.count_outside(7 << 10);
         *front.frame_upload() = world;
         front.step(FrameStep::End, frame);
         assert_eq!(front.stats_snapshot().upload_frame, Some(15 << 10));
@@ -315,6 +326,35 @@ mod tests {
         front.step(FrameStep::Begin, next);
         front.step(FrameStep::End, next);
         assert_eq!(front.stats_snapshot().upload_frame, Some(0), "nothing uploaded");
+        let line = crate::stats::file::line(1, front.stats_snapshot());
+        assert_eq!(upload_cell(&line), "0");
+    }
+
+    /// The stats file's `render_upload_frame_bytes` cell of `line`.
+    fn upload_cell(line: &str) -> &str {
+        let column = crate::stats::file::COLUMNS
+            .iter()
+            .position(|column| *column == "render_upload_frame_bytes")
+            .unwrap();
+        line.split(',').nth(column).unwrap()
+    }
+
+    /// ENG-121, Q-1653: a headless client, which has no GPU and uploads nothing, shows no upload figure: absent from
+    /// the snapshot and an empty cell in the stats file, not 0.
+    #[test]
+    fn eng_121_a_headless_client_shows_no_upload_figure() {
+        use cs_engine::frame::{FrameHost, FrameStep};
+
+        let mut front = front();
+        for number in 1..=2 {
+            let frame = time(number);
+            front.step(FrameStep::Begin, frame);
+            front.step(FrameStep::Completions, frame);
+            front.step(FrameStep::End, frame);
+        }
+        assert_eq!(front.stats_snapshot().upload_frame, None);
+        let line = crate::stats::file::line(1, front.stats_snapshot());
+        assert_eq!(upload_cell(&line), "");
     }
 
     /// ENG-121, ENG-042 to ENG-047: with the pool installed, F10's snapshot shows its figures: a worker busy with a

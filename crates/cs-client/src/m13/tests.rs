@@ -459,7 +459,7 @@ btn_ok=''
 }
 
 #[test]
-fn ixc_002_missing_windows_answer_form_choice_and_fortune_and_ignore_the_other_openings() {
+fn t_ixc_01_ixc_002_missing_windows_answer_form_choice_and_fortune_and_ignore_the_other_openings() {
     use super::{
         form_choice::FormChoice, fortune::Fortune, item_extras::Preview, merchant_ui::Effect, seal::Seal,
         showcase::Showcase,

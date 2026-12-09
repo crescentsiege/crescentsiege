@@ -137,6 +137,11 @@ impl<'a> Live<'a> {
             realm,
             login_host: server.host.clone(),
             login_port: server.port,
+            // The login role's `HelloOk` reports registration (Q-1666); this covers the login screen before it.
+            // The embedded servers, the smoke run's included (an external target without a recording), start
+            // with registration closed, so `register` is optional there (GST-041, Q-1662). An external server's
+            // setting is taken as open until its `HelloOk`, as before.
+            allow_registration: recording.is_some() && !matches!(target, Target::Embedded(_)),
             ..FrontOptions::default()
         };
         options.startup.developer = true;

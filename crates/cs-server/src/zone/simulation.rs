@@ -76,13 +76,105 @@ pub(crate) struct Simulation {
     quest_test_clock: Option<cs_storage::ManualClock>,
     #[cfg(feature = "test-hooks")]
     pub(crate) drop_outcomes: tokio::sync::broadcast::Sender<crate::server::DropOutcome>,
+    #[cfg(feature = "test-hooks")]
+    pub(crate) award_race: AwardRaceGates,
 }
 
 #[derive(Debug, Default)]
 struct SessionDirectory {
     by_name: HashMap<(WorldId, String), ZoneSession>,
     selecting: HashMap<(WorldId, CharId), Vec<u32>>,
+    /// WAR-042 (Q-1671): war kill awards handed back to a character that was selected again
+    /// while their offline write waited; the session it registers holds them.
+    selecting_war_awards: HashMap<(WorldId, CharId), Vec<super::war_hooks::HeldWarAward>>,
     offline_kills: HashMap<(WorldId, CharId), Vec<u32>>,
+}
+
+/// Test gates that hold a war kill award's offline write and a character selection, to force the
+/// race of WAR-042's offline write against a login (Q-1671).
+#[cfg(feature = "test-hooks")]
+#[derive(Debug, Default)]
+pub(crate) struct AwardRaceGates {
+    /// Holds an offline write before it starts, and again before each round it writes again.
+    /// Its `finished` counts the offline writes that have ended.
+    pub(crate) offline: TestGate,
+    /// Holds a character selection once it is listed as selecting. Its `finished` counts the
+    /// selections that ended without registering a session.
+    pub(crate) selection: TestGate,
+    /// Holds an offline write that found its character selected or present, before it hands
+    /// the awards back to that login.
+    pub(crate) hand_back: TestGate,
+    /// The character whose next selection fails once it is listed as selecting and its stored
+    /// character is loaded: the connection is closed with `Disconnect { other }` and the
+    /// selection ends without registering a session.
+    pub(crate) failing_selection: Mutex<Option<CharId>>,
+}
+
+#[cfg(feature = "test-hooks")]
+impl AwardRaceGates {
+    /// Whether this selection of `id` is the one [`Self::failing_selection`] names; it is
+    /// cleared when it is.
+    pub(crate) fn fails_selection(&self, id: CharId) -> bool {
+        self.failing_selection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take_if(|failing| *failing == id)
+            .is_some()
+    }
+}
+
+/// A gate that holds whoever passes it while it is closed: whether it is closed, how many wait
+/// at it, and how many have finished the work behind it.
+#[cfg(feature = "test-hooks")]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct TestGateState {
+    pub(crate) held: bool,
+    pub(crate) waiting: usize,
+    pub(crate) finished: usize,
+}
+
+#[cfg(feature = "test-hooks")]
+#[derive(Debug)]
+pub(crate) struct TestGate(watch::Sender<TestGateState>);
+
+#[cfg(feature = "test-hooks")]
+impl Default for TestGate {
+    fn default() -> Self {
+        Self(watch::channel(TestGateState::default()).0)
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+impl TestGate {
+    /// Waits while the gate is closed.
+    pub(crate) async fn pass(&self) {
+        let mut held = false;
+        self.0.send_if_modified(|state| {
+            held = state.held;
+            if held {
+                state.waiting += 1;
+            }
+            held
+        });
+        if held {
+            let _ = self.0.subscribe().wait_for(|state| !state.held).await;
+            self.0
+                .send_modify(|state| state.waiting = state.waiting.saturating_sub(1));
+        }
+    }
+
+    /// Counts one finished piece of the work behind the gate.
+    pub(crate) fn finished(&self) {
+        self.0.send_modify(|state| state.finished += 1);
+    }
+
+    /// Closes or opens the gate when `held` says so; the state after.
+    pub(crate) fn set(&self, held: Option<bool>) -> TestGateState {
+        if let Some(held) = held {
+            self.0.send_modify(|state| state.held = held);
+        }
+        *self.0.borrow()
+    }
 }
 
 impl Simulation {
@@ -266,6 +358,8 @@ impl Simulation {
             quest_test_clock: config.quest_clock_for_test.0.clone(),
             #[cfg(feature = "test-hooks")]
             drop_outcomes: tokio::sync::broadcast::channel(256).0,
+            #[cfg(feature = "test-hooks")]
+            award_race: AwardRaceGates::default(),
         })
     }
 
@@ -443,12 +537,12 @@ impl Simulation {
         id: CharId,
     ) -> CharacterSelection<'_> {
         let key = (world, id);
-        loop {
+        let selection = loop {
             {
                 let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
                 if !sessions.offline_kills.contains_key(&key) && !sessions.selecting.contains_key(&key) {
                     sessions.selecting.insert(key, Vec::new());
-                    return CharacterSelection {
+                    break CharacterSelection {
                         simulation: self,
                         key,
                         registered: false,
@@ -456,7 +550,10 @@ impl Simulation {
                 }
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        };
+        #[cfg(feature = "test-hooks")]
+        self.award_race.selection.pass().await;
+        selection
     }
 
     pub(crate) fn selecting_or_present(&self, world: WorldId, id: CharId) -> bool {
@@ -563,6 +660,11 @@ impl Simulation {
                 summon: None,
                 transfer_skill_timers: None,
                 transfer_fortunes: Vec::new(),
+                party_awards: Vec::new(),
+                war_awards: sessions
+                    .selecting_war_awards
+                    .remove(&selection.key)
+                    .unwrap_or_default(),
                 last_death: super::respawn::LastDeath::from_saved(&character.state),
                 next_town_return: None,
                 next_recommend: None,
@@ -706,6 +808,71 @@ impl Simulation {
         self.zone(world, session.resident_zone()?)
     }
 
+    /// NQS-071, WAR-042: holds award rows with `id`'s world session, which follows the character
+    /// through a zone transfer. A zone takes them when the character is resident there and applies
+    /// them; on arrival after a zone change the new zone takes them, and on leaving the world the
+    /// departure does. `Ok` names the zone the character is resident in now, if any, to be told;
+    /// `Err` gives the rows back when the character has no world session.
+    pub(super) fn hold_awards<T>(
+        &self,
+        world: WorldId,
+        id: CharId,
+        rows: T,
+        hold: impl FnOnce(&mut LiveSession, T),
+    ) -> Result<Option<ZoneId>, T> {
+        // Under the directory lock: a departure takes the held rows under it too, after removing
+        // the session, so a row is held either before that or not at all.
+        let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(session) = sessions
+            .by_name
+            .iter()
+            .find(|((w, _), session)| *w == world && session.char_id == id)
+            .map(|(_, session)| session)
+        else {
+            return Err(rows);
+        };
+        let mut live = session.live();
+        hold(&mut live, rows);
+        Ok(live.resident())
+    }
+
+    /// WAR-042 (Q-1671): gives war kill awards, whose offline write found `id` selected or present
+    /// again, to that login. A world session holds them as [`Self::hold_awards`] does; a
+    /// selection keeps them for the session it registers, or hands them to the offline write
+    /// again when it ends unregistered. `Ok` names the zone to be told, as `hold_awards` does;
+    /// `Err` gives them back when the character is neither selecting nor present any more.
+    pub(super) fn hand_back_war_awards(
+        &self,
+        world: WorldId,
+        id: CharId,
+        awards: Vec<super::war_hooks::HeldWarAward>,
+        mut hold: impl FnMut(&mut Vec<super::war_hooks::HeldWarAward>, super::war_hooks::HeldWarAward),
+    ) -> Result<Option<ZoneId>, Vec<super::war_hooks::HeldWarAward>> {
+        // Under the directory lock, as registration moves the selection's rows into the session
+        // and a departure takes the session's rows.
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(session) = sessions
+            .by_name
+            .iter()
+            .find(|((w, _), session)| *w == world && session.char_id == id)
+            .map(|(_, session)| session)
+        {
+            let mut live = session.live();
+            for award in awards {
+                hold(&mut live.war_awards, award);
+            }
+            return Ok(live.resident());
+        }
+        if !sessions.selecting.contains_key(&(world, id)) {
+            return Err(awards);
+        }
+        let held = sessions.selecting_war_awards.entry((world, id)).or_default();
+        for award in awards {
+            hold(held, award);
+        }
+        Ok(None)
+    }
+
     pub(super) fn deliver_quest_kill(self: &Arc<Self>, world: WorldId, id: CharId, template: u32) {
         let zone = {
             // Queue before selection can begin its ordered load, or give the
@@ -788,6 +955,15 @@ impl Drop for CharacterSelection<'_> {
             self.simulation
                 .enqueue_offline_kills(&mut sessions, self.key, kills);
         }
+        // WAR-042 (Q-1671): rows handed to this selection go back to the offline write.
+        let war_awards = sessions
+            .selecting_war_awards
+            .remove(&self.key)
+            .unwrap_or_default();
+        drop(sessions);
+        super::war_hooks::award_offline(self.simulation, self.key.0, self.key.1, war_awards);
+        #[cfg(feature = "test-hooks")]
+        self.simulation.award_race.selection.finished();
     }
 }
 
@@ -837,11 +1013,22 @@ pub(super) struct LiveSession {
     pub(super) next_recommend: Option<tokio::time::Instant>,
     pub(super) transfer_fortunes: Vec<u16>,
     pub(super) transfer_skill_timers: Option<super::skills::persistence::LiveTimers>,
+    /// NQS-071 rows for this character, held until a zone it is resident in applies them.
+    pub(super) party_awards: Vec<super::party_award::Award>,
+    /// WAR-042 kill awards for this character, held as `party_awards`.
+    pub(super) war_awards: Vec<super::war_hooks::HeldWarAward>,
 }
 
 impl LiveSession {
     pub(super) fn is_loading(&self) -> bool {
         matches!(self.phase, Phase::Loading)
+    }
+
+    fn resident(&self) -> Option<ZoneId> {
+        match self.phase {
+            Phase::Resident(zone) => Some(zone),
+            Phase::Loading | Phase::Offline => None,
+        }
     }
 
     /// Call after sending ZoneEntered, while still holding the phase lock.
@@ -932,6 +1119,12 @@ impl ZoneSession {
         self.output.count_interaction_drop();
     }
 
+    /// See [`SessionOutput::set_full_for_test`].
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn set_outbound_full_for_test(&self, full: bool) {
+        self.output.set_full_for_test(full);
+    }
+
     pub(crate) fn send_clan(&self, message: ServerMessage) -> bool {
         self.output.send(Role::World, message)
     }
@@ -986,6 +1179,8 @@ impl ZoneSession {
     pub(crate) fn allow_clan_list(&self, now: Instant, interval: std::time::Duration) -> bool {
         let mut last = self.clan_list.lock().unwrap_or_else(PoisonError::into_inner);
         if last.is_some_and(|last| now.duration_since(last) < interval) {
+            // Ignored and counted (CSS-175, specs/32 note "49, ClanMembers").
+            self.count_interaction_drop();
             tracing::debug!(character = %self.char_id, "ignored clan members request inside interval");
             return false;
         }
@@ -1018,6 +1213,12 @@ impl ZoneSession {
 
     pub(crate) fn send_party(&self, message: ServerMessage) {
         self.output.send(Role::World, message);
+    }
+
+    /// Sends an unreliable party message (`PartyVitals`) and says whether it was queued: false when
+    /// the transport dropped it under load (MSG-066) or could not take it.
+    pub(crate) fn send_party_unreliable(&self, message: ServerMessage) -> bool {
+        self.output.send_outcome(Role::World, message) == Some(cs_net::SendOutcome::Queued)
     }
 
     pub(crate) fn send_war(&self, message: ServerMessage) -> bool {
@@ -1168,6 +1369,18 @@ impl Drop for WorldPresence {
                 let kills = std::mem::take(&mut self.session.live().quest_kills);
                 directory.enqueue_offline_kills(&mut sessions, (self.world, self.session.char_id), kills);
             }
+            // Taken under the directory lock, which `hold_awards` holds too. The final save is done:
+            // the rows still held were never applied to the resident.
+            let (party_awards, war_awards) = {
+                let mut live = self.session.live();
+                (
+                    std::mem::take(&mut live.party_awards),
+                    std::mem::take(&mut live.war_awards),
+                )
+            };
+            drop(sessions);
+            super::party_award::drop_held(self.session.char_id, party_awards);
+            super::war_hooks::award_offline(&directory, self.world, self.session.char_id, war_awards);
         }
     }
 }

@@ -314,6 +314,23 @@ pub fn registry() -> Result<Registry, config::Error> {
         ),
         Key::new(
             "world",
+            "public_host",
+            Kind::String,
+            "",
+            "Host name or IP address players connect to, sent in the world ticket instead of \
+             address, for a world reached through a TCP forwarder or NAT. Empty sends address \
+             (SRV-001, SES-006).",
+        ),
+        Key::new(
+            "world",
+            "public_port",
+            Kind::Integer(0..=65_535),
+            "0",
+            "TCP port players connect to, sent in the world ticket instead of port, for a world \
+             reached through a TCP forwarder or NAT. 0 sends port (SRV-001, SES-006).",
+        ),
+        Key::new(
+            "world",
             "capacity",
             Kind::Integer(1..=100_000),
             "1000",
@@ -1055,6 +1072,10 @@ pub struct WorldConfig {
     pub name: String,
     pub address: String,
     pub port: u16,
+    /// Host name or IP address sent in `WorldTicket` instead of `address` (Q-1658).
+    pub public_host: Option<String>,
+    /// Port sent in `WorldTicket` instead of `port` (Q-1658).
+    pub public_port: Option<u16>,
     pub capacity: u32,
     pub outbound_capacity: usize,
     pub save_retry: SaveRetryConfig,
@@ -1063,6 +1084,18 @@ pub struct WorldConfig {
     pub simulation_seed: Option<u64>,
     pub save_interval: Duration,
     pub load_timeout: Duration,
+}
+
+impl WorldConfig {
+    /// The host players are sent to in `WorldTicket`: `public_host` when set, else the bind address (SES-006).
+    pub fn ticket_host(&self) -> &str {
+        self.public_host.as_deref().unwrap_or(&self.address)
+    }
+
+    /// The port players are sent to in `WorldTicket`: `public_port` when set, else the bind port (SES-006).
+    pub fn ticket_port(&self) -> u16 {
+        self.public_port.unwrap_or(self.port)
+    }
 }
 
 /// Typed `[tls]` settings (ARCH-063).
@@ -1129,7 +1162,22 @@ impl LogConfig {
             ..LogSettings::default()
         }
     }
+
+    /// The settings of an administrative command's own process (`cs-server account`,
+    /// `character`, `clan`, `mail`, `mall`, `migrate`, `check-content`): the server's, with
+    /// `-admin` after the file prefix. Its files rotate and count against `max_files` on their
+    /// own, so a run of commands never deletes the server's log files (ARCH-120).
+    #[must_use]
+    pub fn to_platform_for_admin(&self) -> LogSettings {
+        LogSettings {
+            file_prefix: format!("{}{ADMIN_LOG_SUFFIX}", self.file_prefix),
+            ..self.to_platform()
+        }
+    }
 }
+
+/// What an administrative command's log file prefix adds to `[log] file_prefix` (ARCH-120).
+pub const ADMIN_LOG_SUFFIX: &str = "-admin";
 
 /// `[server]`: process operations (SRV-003, SRV-030, SRV-031).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1337,6 +1385,8 @@ impl ServerConfig {
             name: get_non_empty_string(cfg, "world.name")?,
             address: get_non_empty_string(cfg, "world.address")?,
             port: get_u16(cfg, "world.port")?,
+            public_host: get_public_host(cfg)?,
+            public_port: Some(get_u16(cfg, "world.public_port")?).filter(|&port| port != 0),
             capacity: get_u32(cfg, "world.capacity")?,
             outbound_capacity: get_usize(cfg, "world.outbound_capacity")?,
             save_retry: SaveRetryConfig {
@@ -1742,6 +1792,34 @@ fn get_non_empty_string(cfg: &Config, key: &str) -> Result<String, ConfigError> 
     Ok(value)
 }
 
+/// `world.public_host`: empty for none, else an IP address or a DNS host name (Q-1658).
+fn get_public_host(cfg: &Config) -> Result<Option<String>, ConfigError> {
+    let value = get_string(cfg, "world.public_host")?;
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if value.parse::<IpAddr>().is_ok() || is_host_name(&value) {
+        return Ok(Some(value));
+    }
+    Err(ConfigError::Validation(format!(
+        "world.public_host must be a host name or an IP address, got {value:?}"
+    )))
+}
+
+/// A DNS host name: at most 253 bytes of dot-separated labels, each 1 to 63 ASCII letters, digits
+/// and hyphens, not starting or ending with a hyphen. A trailing dot is not accepted.
+fn is_host_name(value: &str) -> bool {
+    value.len() <= 253
+        && value.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        })
+}
+
 fn get_strings<'a>(cfg: &'a Config, key: &str) -> Result<&'a [String], ConfigError> {
     match get_entry(cfg, key)?.value() {
         Value::Strings(values) => Ok(values),
@@ -2046,6 +2124,63 @@ start = { day = 0, time = "02:00" }
     /// SRV-001: the configuration file's sections become the typed configuration `run` starts
     /// from; a world has its ID, name, address, capacity (default 1,000) and status (default
     /// `open`).
+    /// Q-1658: `public_host` and `public_port` are unset by default, so the ticket carries the bind
+    /// address and port; set, they replace them; a value that is neither a host name nor an IP
+    /// address is refused.
+    #[test]
+    fn srv_001_ses_006_world_public_host_and_port_replace_the_ticket_address() {
+        let load = |sets: &[&str]| {
+            let sets: Vec<&OsStr> = sets.iter().map(OsStr::new).collect();
+            ServerConfig::load_with_env(None, &BTreeMap::new(), &sets)
+        };
+        let world = &load(&["world.address=10.77.0.2", "world.port=15101"])
+            .unwrap()
+            .worlds[0];
+        assert_eq!((world.public_host.as_deref(), world.public_port), (None, None));
+        assert_eq!((world.ticket_host(), world.ticket_port()), ("10.77.0.2", 15101));
+
+        for (host, port) in [
+            ("realm.example.org", "25101"),
+            ("203.0.113.9", "15101"),
+            ("2001:db8::9", "443"),
+        ] {
+            let cfg = load(&[
+                "world.address=10.77.0.2",
+                "world.port=15101",
+                &format!("world.public_host={host}"),
+                &format!("world.public_port={port}"),
+            ])
+            .unwrap();
+            let world = &cfg.worlds[0];
+            assert_eq!((world.address.as_str(), world.port), ("10.77.0.2", 15101));
+            assert_eq!(
+                (world.ticket_host(), world.ticket_port()),
+                (host, port.parse().unwrap())
+            );
+        }
+        // Each key stands alone: only the one that is set changes.
+        let world = &load(&["world.port=15101", "world.public_port=25101"])
+            .unwrap()
+            .worlds[0];
+        assert_eq!((world.ticket_host(), world.ticket_port()), ("127.0.0.1", 25101));
+
+        let long = format!("{}.example", "a".repeat(250));
+        for refused in [
+            "-realm.example.org",
+            "realm..example",
+            "realm.example.org.",
+            "realm_1.example",
+            "realm example",
+            "a.b:15101",
+            long.as_str(),
+        ] {
+            let set = format!("world.public_host={refused}");
+            let error = load(&[&set]).unwrap_err().to_string();
+            assert!(error.contains("world.public_host"), "{refused:?}: {error}");
+        }
+        assert!(load(&["world.public_port=65536"]).is_err());
+    }
+
     #[test]
     fn srv_001_configuration_sections_load_with_world_capacity_and_status_defaults() {
         let dir = tempfile::tempdir().unwrap();
@@ -2310,6 +2445,155 @@ level = "debug"
                 "limits.{key} is not a key"
             );
         }
+    }
+
+    /// The log files in `dir` whose names are `prefix`'s rotated log files, with their sizes.
+    fn log_files(dir: &Path, prefix: &str) -> Vec<(String, u64)> {
+        let mut files: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().unwrap();
+                cs_platform::log::parse_log_file_name(prefix, &name)
+                    .map(|_| (name, entry.metadata().unwrap().len()))
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// Writes `lines` log lines of about 200 bytes through the subscriber `settings` build, as
+    /// one process run (`cs-server run`, or an administrative command) logs.
+    fn log_session(settings: &LogSettings, lines: usize) {
+        let (subscriber, guard) = cs_platform::log::build_subscriber(settings).unwrap();
+        let filler = "x".repeat(160);
+        tracing::subscriber::with_default(subscriber, || {
+            for line in 0..lines {
+                tracing::info!(line, "{filler}");
+            }
+        });
+        drop(guard);
+    }
+
+    /// ARCH-120 on a realm: `[log] max_files` files of at most `[log] max_file_mib` each is the
+    /// most the server's log directory holds, whatever is written, across restarts. An
+    /// administrative command run on the same configuration logs under its own prefix, so a run
+    /// of commands neither deletes the server's files nor grows past its own `max_files`.
+    #[test]
+    fn ops_arch_120_log_files_stay_within_max_files_of_max_file_mib() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.toml");
+        fs::write(
+            &path,
+            "[log]\ndir = \"logs\"\nconsole = false\nmax_file_mib = 1\nmax_files = 3\n",
+        )
+        .unwrap();
+        let cfg = ServerConfig::load_with_env(Some(&path), &BTreeMap::new(), &[]).unwrap();
+        let logs = dir.path().join("logs");
+        assert_eq!(cfg.log.dir.as_deref(), Some(logs.as_path()));
+        let server = cfg.log.to_platform();
+        let admin = cfg.log.to_platform_for_admin();
+        assert_eq!(server.max_file_bytes, 1024 * 1024);
+        assert_eq!(server.max_files, 3);
+        assert_eq!(admin.file_prefix, "cs-server-admin");
+        assert_eq!(
+            (admin.file_dir.as_deref(), admin.max_file_bytes, admin.max_files),
+            (
+                server.file_dir.as_deref(),
+                server.max_file_bytes,
+                server.max_files
+            )
+        );
+
+        let within = |prefix: &str| {
+            let files = log_files(&logs, prefix);
+            assert!(files.len() <= 3, "{prefix}: {files:?}");
+            for (name, size) in &files {
+                assert!(*size <= 1024 * 1024, "{name} is {size} bytes");
+            }
+            files
+        };
+        // Two runs of the server, each writing about twice the whole bound, with operator
+        // commands before, between and after them.
+        for _ in 0..2 {
+            for _ in 0..4 {
+                log_session(&admin, 1);
+                within("cs-server-admin");
+            }
+            log_session(&server, 12_000);
+            let files = within("cs-server");
+            assert_eq!(
+                files.len(),
+                3,
+                "the server's newest files are all kept: {files:?}"
+            );
+        }
+        for _ in 0..4 {
+            log_session(&admin, 1);
+        }
+        assert_eq!(
+            within("cs-server").len(),
+            3,
+            "the commands deleted server log files"
+        );
+        assert_eq!(within("cs-server-admin").len(), 3);
+        let total: u64 = log_files(&logs, "cs-server").iter().map(|(_, size)| size).sum();
+        assert!(total > 2 * 1024 * 1024, "the test wrote past the bound: {total}");
+
+        // The hosting guide states the bound, the keys and the container runtime's own limit.
+        let guide = include_str!("../../../docs/hosting.md");
+        for statement in [
+            "`log.max_file_mib`",
+            "`log.max_files`",
+            "`<file_prefix>-admin`",
+            "--log-opt max-size=",
+            "SystemMaxUse",
+        ] {
+            assert!(
+                guide.contains(statement),
+                "the hosting guide does not say {statement}"
+            );
+        }
+    }
+
+    /// SRV-003 on a realm: the stop timeout of the shipped systemd unit and of the guide's
+    /// container command covers the default countdown and save timeout with room to spare for
+    /// closing the status socket and draining storage, and the guide says to raise it with them.
+    #[test]
+    fn ops_srv_003_the_stop_timeouts_cover_the_countdown_and_the_save_timeout() {
+        let cfg = ServerConfig::load_with_env(None, &BTreeMap::new(), &[]).unwrap();
+        let needed = cfg.server.shutdown_countdown + cfg.server.shutdown_save_timeout;
+        assert_eq!(needed, Duration::from_secs(180));
+
+        let unit = include_str!("../../../deploy/systemd/cs-server.service");
+        let unit_timeout = unit
+            .lines()
+            .find_map(|line| line.strip_prefix("TimeoutStopSec="))
+            .and_then(|value| value.strip_suffix('s'))
+            .and_then(|secs| secs.parse::<u64>().ok())
+            .expect("the unit sets TimeoutStopSec in seconds");
+        assert!(unit.contains("KillSignal=SIGTERM"));
+
+        let guide = include_str!("../../../docs/hosting.md");
+        let container_timeout = guide
+            .split("--stop-timeout ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|secs| secs.parse::<u64>().ok())
+            .expect("the guide's container command sets --stop-timeout");
+        let containerfile = include_str!("../../../deploy/container/Containerfile");
+        assert!(containerfile.contains("STOPSIGNAL SIGTERM"));
+        // The exec form: the server is the container's first process and gets the signal.
+        assert!(containerfile.contains("ENTRYPOINT [\"/usr/local/bin/cs-server\"]"));
+
+        for timeout in [unit_timeout, container_timeout] {
+            assert!(
+                Duration::from_secs(timeout) >= needed + Duration::from_secs(30),
+                "a stop timeout of {timeout}s cuts the shutdown short"
+            );
+        }
+        assert!(guide.contains(&format!("{unit_timeout}-second stop timeout")));
+        assert!(guide.contains("`server.shutdown_countdown` + `server.shutdown_save_timeout` + 30 s"));
     }
 
     #[test]

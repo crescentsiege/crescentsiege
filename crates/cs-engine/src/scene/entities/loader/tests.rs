@@ -121,7 +121,7 @@ fn ent_022_assets_are_shared_by_asset_id() {
         loaded.set(loaded.get() + 1);
         Ok(format!("mesh of {id}"))
     };
-    let mut cache = HashMap::new();
+    let mut cache: HashMap<String, Arc<String>> = HashMap::new();
     let first = shared(&mut cache, &"parts/a".to_owned(), load).unwrap();
     let second = shared(&mut cache, &"parts/a".to_owned(), load).unwrap();
     let other = shared(&mut cache, &"parts/b".to_owned(), load).unwrap();

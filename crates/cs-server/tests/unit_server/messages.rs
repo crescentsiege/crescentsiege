@@ -337,6 +337,131 @@ async fn msg_094_096_summon_and_dismissal_order_and_only_the_owner_gets_companio
     world.end().await;
 }
 
+/// The messages MSG-096 orders for a summon or a dismissal, as short names for `companion`:
+/// its spawn and despawn, and the owner's companion messages.
+fn companion_steps(seen: &[ServerMessage], companion: Option<EntityId>) -> Vec<String> {
+    use cs_bot::proto::InventoryReason;
+
+    seen.iter()
+        .filter_map(|message| match message {
+            ServerMessage::EntitySpawn(spawn)
+                if spawn.companion.is_some() && companion.is_none_or(|id| id == spawn.id) =>
+            {
+                Some("EntitySpawn".to_owned())
+            }
+            ServerMessage::EntityDespawn(despawn) if Some(despawn.id) == companion => {
+                Some(format!("EntityDespawn {:?}", despawn.reason))
+            }
+            ServerMessage::InventoryUpdate(update) if update.reason == InventoryReason::Companion => {
+                Some("InventoryUpdate companion".to_owned())
+            }
+            ServerMessage::CompanionInfo(_) => Some("CompanionInfo".to_owned()),
+            ServerMessage::CompanionGone(_) => Some("CompanionGone".to_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// T-MSG-66 (MSG-094, MSG-096): a summon and a dismissal seen by the owner and by a second player
+/// in view. The owner gets `EntitySpawn` (with `companion` naming it as owner), then
+/// `InventoryUpdate { companion }` opening the familiar places, then `CompanionInfo`; and at the
+/// dismissal `CompanionGone`, then `InventoryUpdate { companion }` closing the places, then
+/// `EntityDespawn { left }`. The second player gets exactly the spawn and the despawn, and never an
+/// owner-only message. (The wire half, the trailing `EntitySpawn.companion` and
+/// `SkillCast.familiar`, is cs-proto's `m5_messages.rs` and `skill_messages.rs`.)
+#[tokio::test]
+async fn t_msg_66_summon_and_dismissal_messages_for_the_owner_and_a_viewer() {
+    use cs_bot::proto::{EntityDespawnReason, InventoryReason, ItemMove, Pos};
+
+    let _timed = Timed::start("t_msg_66");
+    let world = World::start(familiar_content()).await;
+    let keeper = world
+        .player(Seed::new("Keeper").at(4.0, 4.0).gm(GmLevel::Administrator))
+        .await;
+    let viewer = world.player(Seed::new("Viewer").at(8.0, 4.0)).await;
+    let (mut owner, owner_entity, _) = world.join("Keeper", keeper).await;
+    let (mut watcher, watcher_entity, entry) = world.join("Viewer", viewer).await;
+    assert!(entry.entities.iter().any(|spawn| spawn.id == owner_entity));
+
+    gm(&mut owner, "familiarmake hare Swift").await;
+    owner.request_inventory().unwrap();
+    let inventory = owner.inventory().await.unwrap();
+    let item = inventory.slots.iter().find(|slot| slot.inst.item == 600).unwrap();
+    owner
+        .move_item(ItemMove {
+            seq: 1,
+            from: item.pos.clone(),
+            to: Pos { area: 0, index: 1 },
+            serial: item.inst.serial,
+            count: 0,
+        })
+        .unwrap();
+    let moved = message(&mut owner, |message| match message {
+        ServerMessage::ItemResult(result) if result.seq == 1 => Some(result.code),
+        _ => None,
+    })
+    .await;
+    assert_eq!(moved, cs_bot::proto::ItemCode::Ok);
+    let before = settle(&world, &mut watcher, watcher_entity).await;
+    assert!(companion_steps(&before, None).is_empty(), "{before:#?}");
+
+    // Summon.
+    cast(&owner, 2, 1);
+    let mut summon = until(&mut owner, |message| {
+        matches!(message, ServerMessage::CompanionInfo(_))
+    })
+    .await;
+    summon.extend(settle(&world, &mut owner, owner_entity).await);
+    let companion = summon
+        .iter()
+        .find_map(|message| match message {
+            ServerMessage::EntitySpawn(spawn) if spawn.companion.is_some() => Some(spawn.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(companion.companion.as_ref().unwrap().owner, owner_entity);
+    assert_eq!(
+        companion_steps(&summon, Some(companion.id)),
+        ["EntitySpawn", "InventoryUpdate companion", "CompanionInfo"],
+        "{summon:#?}"
+    );
+    let opened = summon.iter().any(|message| {
+        matches!(message, ServerMessage::InventoryUpdate(update)
+            if update.reason == InventoryReason::Companion
+                && update.areas.as_ref().is_some_and(|areas| areas.iter().any(|area| area.area == 5 && area.size == 3)))
+    });
+    assert!(opened, "{summon:#?}");
+    let seen = settle(&world, &mut watcher, watcher_entity).await;
+    assert!(!seen.iter().any(owner_only), "{seen:#?}");
+    assert_eq!(companion_steps(&seen, Some(companion.id)), ["EntitySpawn"]);
+
+    // Dismissal.
+    cast(&owner, 3, 2);
+    let mut dismissal = until(
+        &mut owner,
+        |message| matches!(message, ServerMessage::EntityDespawn(despawn) if despawn.id == companion.id),
+    )
+    .await;
+    dismissal.extend(settle(&world, &mut owner, owner_entity).await);
+    assert_eq!(
+        companion_steps(&dismissal, Some(companion.id)),
+        [
+            "CompanionGone".to_owned(),
+            "InventoryUpdate companion".to_owned(),
+            format!("EntityDespawn {:?}", EntityDespawnReason::Left),
+        ],
+        "{dismissal:#?}"
+    );
+    let seen = settle(&world, &mut watcher, watcher_entity).await;
+    assert!(!seen.iter().any(owner_only), "{seen:#?}");
+    assert_eq!(
+        companion_steps(&seen, Some(companion.id)),
+        [format!("EntityDespawn {:?}", EntityDespawnReason::Left)]
+    );
+    drop((owner, watcher));
+    world.end().await;
+}
+
 /// MSG-166: `StoryScene` comes only from the `story_scene` action, after the run has committed
 /// (its money change is stored), in the run's message order, to the scene's audience (`zone`:
 /// everyone in the zone; by default the character alone), and is not sent again when the

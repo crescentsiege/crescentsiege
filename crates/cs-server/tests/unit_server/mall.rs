@@ -1099,15 +1099,17 @@ async fn mcs_064_zone_transfer_and_disconnect_end_sessions_silently() {
     world.end().await;
 }
 
-/// MSG-084 (T-MSG-70): a dead character's `StallOpen`, `StallAdd`, `StallRemove`, `StallStart`,
+/// T-MSG-70 (MSG-084): a dead character's `StallOpen`, `StallAdd`, `StallRemove`, `StallStart`,
 /// `StallBrowse`, `StallBuy`, `MallRequest` and `MallBuy` are each answered once by
-/// `ItemResult { dead }` with their seq, in arrival order; `StallClose`, `StallLeave` and
-/// `MallClose` are handled as usual (no reply and no protocol error: the stall closed at the
-/// death); its `ChatSend { stall }` is handled as chat and refused by MCS-040, so it is not echoed.
+/// `ItemResult { dead }` with their seq, in arrival order, and nothing else; `StallClose`,
+/// `StallLeave` and `MallClose` are handled as usual (no reply and no protocol error: the stall
+/// closed at the death, and the `StallLeave` ends the browse the character died in, so the next
+/// session check sends no closing `StallContents`); its `ChatSend { stall }` is handled as chat
+/// and refused by MCS-040, so it is not echoed but counted: nothing is dropped silently.
 #[tokio::test]
-async fn msg_084_a_dead_characters_stall_and_mall_requests_are_answered_dead() {
+async fn t_msg_70_a_dead_characters_stall_and_mall_requests_are_answered_dead() {
     use cs_bot::proto::{ChatChannel, ChatSend, StallBuy, StallRemove};
-    let _timed = Timed::start("msg_084");
+    let _timed = Timed::start("t_msg_70");
     let world = World::start(mall_content(None, MENUS, "", OFFERS)).await;
     let id = customer(
         &world,
@@ -1152,6 +1154,16 @@ async fn msg_084_a_dead_characters_stall_and_mall_requests_are_answered_dead() {
         matches!(msg, ServerMessage::StallSign(sign) if sign.owner == entity && !sign.open).then_some(())
     })
     .await;
+    // Alive again, it browses the peer's stall and dies browsing: the browse lasts until the next
+    // session check (MCS-021).
+    bot.respawn_request().unwrap();
+    message(&mut bot, |msg| {
+        matches!(msg, ServerMessage::Respawn(_)).then_some(())
+    })
+    .await;
+    bot.stall_browse(StallBrowse { seq: 4, owner: other }).unwrap();
+    result(&mut bot, 4, ItemCode::Ok).await;
+    test(&world, CombatTestCommand::Kill(entity)).await;
 
     // A dead character's own zone round trips (`TargetHpRequest`) are dropped (WLD-032), so the
     // last request's reply marks the end: the zone handles the requests in arrival order.
@@ -1229,9 +1241,23 @@ async fn msg_084_a_dead_characters_stall_and_mall_requests_are_answered_dead() {
                 | ServerMessage::StallSign(_)
                 | ServerMessage::MallOpen(_)
                 | ServerMessage::MallClosed(_)
+                | ServerMessage::MallBalance(_)
+                | ServerMessage::InventoryUpdate(_)
                 | ServerMessage::ChatReceive(_)
+                | ServerMessage::ChatFail(_)
         )),
         "{seen:?}"
+    );
+    // The browse ended at `StallLeave`: a second of session checks sends no closing contents,
+    // and the connection is still open.
+    let hz = u64::from(world.server().config().worlds[0].tick_rate_hz);
+    world.tick_zone(WORLD, 1, hz + 1).await.unwrap();
+    let checked = session_barrier(&mut bot).await;
+    assert!(
+        !checked
+            .iter()
+            .any(|msg| matches!(msg, ServerMessage::StallContents(_))),
+        "{checked:?}"
     );
     // Nothing changed hands: the peer saw only the customer's stall close at the death.
     message(&mut peer, |msg| {
@@ -1343,5 +1369,212 @@ async fn msg_082_item_stall_and_mall_requests_share_one_seq_space_and_arrival_or
     };
     assert!(ok(65535) < opened && opened < ok(0), "{seen:#?}");
     drop(bot);
+    world.end().await;
+}
+
+/// Every message in `seen`, in order: the stall and mall messages and results with what MSG-086
+/// orders them by, anything else by its name, so that nothing slips between them unseen.
+fn market_kinds(seen: &[ServerMessage]) -> Vec<String> {
+    seen.iter()
+        .map(|msg| match msg {
+            ServerMessage::StallPlaces(places) => {
+                format!("places {:?} {}", places.state, places.places.len())
+            }
+            ServerMessage::StallSign(sign) => format!("sign {} {:?}", sign.open, sign.board),
+            ServerMessage::StallContents(contents) => format!(
+                "contents {} {:?} {}",
+                contents.open,
+                contents.code,
+                contents.places.len()
+            ),
+            ServerMessage::StallSold(sold) => format!("sold {} {}", sold.item, sold.count),
+            ServerMessage::InventoryUpdate(update) => format!("inventory {:?}", update.reason),
+            ServerMessage::MallOpen(_) => "mall open".to_owned(),
+            ServerMessage::MallBalance(balance) => format!("balance {}", balance.balance),
+            ServerMessage::MallClosed(closed) => format!("mall closed {:?}", closed.code),
+            ServerMessage::ItemResult(result) => format!("result {} {:?}", result.seq, result.code),
+            other => {
+                let text = format!("{other:?}");
+                text.split('(').next().unwrap_or_default().to_owned()
+            }
+        })
+        .collect()
+}
+
+/// The messages `bot` was sent up to the `ItemResult` of `seq`, and through a zone round trip
+/// after it.
+async fn through(bot: &mut Bot, entity: EntityId, seq: u16) -> Vec<String> {
+    let mut seen = until(
+        bot,
+        |msg| matches!(msg, ServerMessage::ItemResult(result) if result.seq == seq),
+    )
+    .await;
+    seen.extend(zone_barrier(bot, entity).await);
+    market_kinds(&seen)
+}
+
+/// The messages `bot` was sent up to a zone round trip.
+async fn quiet(bot: &mut Bot, entity: EntityId) -> Vec<String> {
+    market_kinds(&zone_barrier(bot, entity).await)
+}
+
+/// T-MSG-72 (MSG-086): the whole message order of each request, as MSG-086 words it, for every
+/// player concerned. `StallOpen`, `StallAdd`: `StallPlaces` then the result; `StallStart`:
+/// `StallPlaces`, `StallSign`, the result, the sign to the players near by. `StallBrowse`: the
+/// contents then `ok`; refused, only the result. `StallBuy`: the buyer `InventoryUpdate { stall
+/// }` and its result, the owner `InventoryUpdate { stall }`, `StallPlaces` and `StallSold`, then
+/// fresh contents to each browser (the buyer included) and the changed sign to everyone near by.
+/// A `price_changed` and a stale buy: fresh contents to the buyer, then its result, and nothing to
+/// anyone else. `MallRequest`: `MallOpen` then `ok`; `MallBuy`: `InventoryUpdate { mall }`,
+/// `MallBalance`, the result; a mall `price_changed`: the current `MallOpen` then the result.
+#[tokio::test]
+async fn t_msg_72_stall_and_mall_replies_match_the_message_orders() {
+    use cs_bot::proto::StallBuy;
+    let _timed = Timed::start("t_msg_72");
+    let world = World::start(mall_content(None, MENUS, "", OFFERS)).await;
+    let seller = customer(&world, "seller", "Seller", 0, vec![instance(1, 0, 101, 2001, 5)]).await;
+    let buyer = customer(&world, "buyer", "Buyer", 60, vec![]).await;
+    let second = customer(&world, "second", "Second", 60, vec![]).await;
+    let shopper = customer(&world, "shopper", "Shopper", 0, vec![]).await;
+    set_points(&world, "shopper", 20).await;
+    let (mut owner, owner_id, _) = arrive(&world, "seller", seller).await;
+    let (mut buying, buyer_id, _) = arrive(&world, "buyer", buyer).await;
+    let (mut browsing, second_id, _) = arrive(&world, "second", second).await;
+    let (mut mall, shopper_id, _) = arrive(&world, "shopper", shopper).await;
+    // The arrivals' spawns, before the orders are captured.
+    for (bot, entity) in [
+        (&mut owner, owner_id),
+        (&mut buying, buyer_id),
+        (&mut browsing, second_id),
+        (&mut mall, shopper_id),
+    ] {
+        zone_barrier(bot, entity).await;
+    }
+    let add = |seq, place, count| StallAdd {
+        seq,
+        place,
+        at: Pos { area: 1, index: 0 },
+        serial: 101,
+        count,
+        price: 10,
+    };
+
+    // Open and two adds: the owner's places, then the result; nobody else hears of them.
+    owner.stall_open(StallOpen { seq: 1 }).unwrap();
+    assert_eq!(
+        through(&mut owner, owner_id, 1).await,
+        ["places SettingUp 0", "result 1 Ok"]
+    );
+    owner.stall_add(add(2, 0, 1)).unwrap();
+    assert_eq!(
+        through(&mut owner, owner_id, 2).await,
+        ["places SettingUp 1", "result 2 Ok"]
+    );
+    owner.stall_add(add(3, 1, 2)).unwrap();
+    assert_eq!(
+        through(&mut owner, owner_id, 3).await,
+        ["places SettingUp 2", "result 3 Ok"]
+    );
+    assert_eq!(quiet(&mut buying, buyer_id).await, Vec::<String>::new());
+    // Start: places, the sign, the result; the sign to the others near by.
+    owner
+        .stall_start(StallStart {
+            seq: 4,
+            title: "Orders".into(),
+        })
+        .unwrap();
+    let open_sign = "sign true [2001, 2001, 0, 0]";
+    assert_eq!(
+        through(&mut owner, owner_id, 4).await,
+        ["places Open 2", open_sign, "result 4 Ok"]
+    );
+    for (bot, entity) in [
+        (&mut buying, buyer_id),
+        (&mut browsing, second_id),
+        (&mut mall, shopper_id),
+    ] {
+        assert_eq!(quiet(bot, entity).await, [open_sign]);
+    }
+
+    // Browse: the contents, then the result; a refused browse only its result.
+    browsing
+        .stall_browse(StallBrowse {
+            seq: 1,
+            owner: shopper_id,
+        })
+        .unwrap();
+    assert_eq!(
+        through(&mut browsing, second_id, 1).await,
+        ["result 1 WrongState"]
+    );
+    for (seq, bot, entity) in [(2, &mut browsing, second_id), (1, &mut buying, buyer_id)] {
+        bot.stall_browse(StallBrowse { seq, owner: owner_id }).unwrap();
+        assert_eq!(
+            through(bot, entity, seq).await,
+            ["contents true Ok 2", &format!("result {seq} Ok")]
+        );
+    }
+
+    // A buy emptying place 0: the buyer's update and result, then the contents and the changed
+    // sign; the owner's update, places and sale, then the sign; the second browser's contents,
+    // then the sign; the shopper only the sign.
+    let listing = |seq, place, price| StallBuy {
+        seq,
+        owner: owner_id,
+        place,
+        serial: 101,
+        count: 1,
+        price,
+        to: None,
+    };
+    buying.stall_buy(listing(2, 0, 10)).unwrap();
+    let sold_sign = "sign true [0, 2001, 0, 0]";
+    assert_eq!(
+        through(&mut buying, buyer_id, 2).await,
+        ["inventory Stall", "result 2 Ok", "contents true Ok 1", sold_sign]
+    );
+    assert_eq!(
+        quiet(&mut owner, owner_id).await,
+        ["inventory Stall", "places Open 1", "sold 2001 1", sold_sign]
+    );
+    assert_eq!(
+        quiet(&mut browsing, second_id).await,
+        ["contents true Ok 1", sold_sign]
+    );
+    assert_eq!(quiet(&mut mall, shopper_id).await, [sold_sign]);
+
+    // A changed unit price and a stale listing: fresh contents to the buyer, then its result;
+    // nothing to anyone else.
+    buying.stall_buy(listing(3, 1, 11)).unwrap();
+    assert_eq!(
+        through(&mut buying, buyer_id, 3).await,
+        ["contents true Ok 1", "result 3 PriceChanged"]
+    );
+    buying.stall_buy(listing(4, 0, 10)).unwrap();
+    assert_eq!(
+        through(&mut buying, buyer_id, 4).await,
+        ["contents true Ok 1", "result 4 Stale"]
+    );
+    assert_eq!(quiet(&mut owner, owner_id).await, Vec::<String>::new());
+    assert_eq!(quiet(&mut browsing, second_id).await, Vec::<String>::new());
+
+    // The mall: the open, then the result; a purchase's update, balance, then the result; a
+    // stale price the current open, then the result.
+    mall.mall_request(MallRequest { seq: 1 }).unwrap();
+    assert_eq!(
+        through(&mut mall, shopper_id, 1).await,
+        ["mall open", "result 1 Ok"]
+    );
+    buy(&mall, 2, 3, 1);
+    assert_eq!(
+        through(&mut mall, shopper_id, 2).await,
+        ["inventory Mall", "balance 19", "result 2 Ok"]
+    );
+    buy(&mall, 3, 3, 2);
+    assert_eq!(
+        through(&mut mall, shopper_id, 3).await,
+        ["mall open", "result 3 PriceChanged"]
+    );
+    drop((owner, buying, browsing, mall));
     world.end().await;
 }

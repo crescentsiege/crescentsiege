@@ -17,6 +17,7 @@ use cs_server::admin::{self, AdminCommand, AdminContext, character::ListCharacte
 use cs_server::config::{self, ContentConfig, ServerConfig, default_status_socket};
 use cs_server::ops::client;
 use cs_server::ops::protocol::{Password, Request};
+use cs_server::ops::shutdown;
 use cs_server::server::{Server, ServerError, StopFile};
 use cs_storage::{DEFAULT_BUSY_TIMEOUT, SqliteStorage, WorldId, ZoneId};
 
@@ -121,6 +122,14 @@ enum Command {
         #[command(subcommand)]
         action: WarAction,
     },
+    /// Shut a running server down gracefully through its status socket, as SIGTERM does
+    /// (SRV-002, SRV-003). Run again during the countdown to skip the rest of it.
+    Shutdown {
+        /// Countdown announced to players before the saves: seconds (`30`, `30s`) or minutes
+        /// (`2m`), at most 1h. Defaults to the configured `[server] shutdown_countdown`.
+        #[arg(long, value_name = "DURATION", value_parser = shutdown::parse_countdown)]
+        countdown: Option<Duration>,
+    },
     /// Print a running server's status numbers through its status socket (SRV-030, SRV-031).
     Status {
         /// Print the report as JSON instead of the status line.
@@ -159,6 +168,9 @@ enum AccountAction {
         name: String,
         #[arg(long)]
         password_file: Option<PathBuf>,
+        /// Make up a random password and print it once, instead of reading one.
+        #[arg(long, conflicts_with = "password_file")]
+        generate_password: bool,
     },
     /// List all accounts.
     List,
@@ -382,6 +394,13 @@ fn execute(cli: Cli) -> Result<(), String> {
         Command::Reload => run_live(&cli, "reload", &Request::Reload {}),
         Command::ReloadNotices => run_live(&cli, "reload-notices", &Request::ReloadNotices {}),
         Command::Notice { ref text } => run_live(&cli, "notice", &Request::Notice { text: text.clone() }),
+        Command::Shutdown { countdown } => run_live(
+            &cli,
+            "shutdown",
+            &Request::Shutdown {
+                countdown_secs: countdown.map(|countdown| countdown.as_secs()),
+            },
+        ),
         Command::War { world, ref action } => {
             let request = match *action {
                 WarAction::Open { war, minutes } => Request::WarOpen { war, minutes, world },
@@ -420,6 +439,14 @@ fn execute(cli: Cli) -> Result<(), String> {
                 match open_admin_context(cfg.as_ref(), cli.db.as_deref(), cli.socket.as_deref(), command)? {
                     Opened::Offline(ctx) => ctx,
                     Opened::Live(target) => {
+                        if let AccountAction::Create {
+                            name,
+                            generate_password: true,
+                            ..
+                        } = action
+                        {
+                            return create_generated_live(&target, cfg.as_ref(), name);
+                        }
                         let mut stdin = io::stdin().lock();
                         let request = account_request(action, &mut stdin)?;
                         return target.run(&request);
@@ -428,7 +455,19 @@ fn execute(cli: Cli) -> Result<(), String> {
             let mut stdout = io::stdout().lock();
             let mut stdin = io::stdin().lock();
             match action {
-                AccountAction::Create { name, password_file } => {
+                AccountAction::Create {
+                    name,
+                    generate_password: true,
+                    ..
+                } => {
+                    admin::account::create_generated(&ctx, &name, &mut stdout)
+                        .map_err(|err| err.to_string())?;
+                }
+                AccountAction::Create {
+                    name,
+                    password_file,
+                    generate_password: false,
+                } => {
                     admin::account::create(&ctx, &name, password_file.as_deref(), &mut stdin, &mut stdout)
                         .map_err(|err| err.to_string())?;
                 }
@@ -628,7 +667,7 @@ fn load_optional_config(
 }
 
 fn init_admin_logging(cfg: Option<&ServerConfig>) -> Result<cs_platform::log::LogGuard, String> {
-    let settings = cfg.map_or_else(LogSettings::default, |c| c.log.to_platform());
+    let settings = cfg.map_or_else(LogSettings::default, |c| c.log.to_platform_for_admin());
     cs_platform::log::init(settings).map_err(|err| err.to_string())
 }
 
@@ -743,7 +782,9 @@ fn account_request(action: AccountAction, stdin: &mut impl io::BufRead) -> Resul
             .map_err(|err| err.to_string())
     };
     Ok(match action {
-        AccountAction::Create { name, password_file } => Request::AccountCreate {
+        AccountAction::Create {
+            name, password_file, ..
+        } => Request::AccountCreate {
             password: password(password_file, stdin)?,
             name,
         },
@@ -756,6 +797,24 @@ fn account_request(action: AccountAction, stdin: &mut impl io::BufRead) -> Resul
         AccountAction::SetGm { name, level } => Request::AccountSetGm { name, level },
         AccountAction::List => return Err("account list reads the database directly".to_owned()),
     })
+}
+
+/// `account create <name> --generate-password` on a running server: the password is made up
+/// here, under the configured rules (the defaults without `--config`), sent like a typed one,
+/// and printed once after the server's answer. The server never sees that it was generated.
+fn create_generated_live(
+    target: &LiveTarget,
+    cfg: Option<&ServerConfig>,
+    name: String,
+) -> Result<(), String> {
+    let rule = cfg
+        .map(|cfg| cfg.login.account_rules.password.clone())
+        .unwrap_or_default();
+    let (request, password) =
+        admin::account::generated_create_request(name, &rule).map_err(|err| err.to_string())?;
+    target.run(&request)?;
+    admin::account::print_generated_password(&password, &mut io::stdout().lock())
+        .map_err(|err| err.to_string())
 }
 
 fn character_request(action: CharacterAction) -> Result<Request, String> {

@@ -1,7 +1,7 @@
 //! The status socket's protocol (SRV-031): the client writes one JSON object on one line, the
 //! server answers with one JSON object on one line and closes the connection.
 //!
-//! Requests are tagged by `command`, named like the command line: `status`,
+//! Requests are tagged by `command`, named like the command line: `status`, `shutdown`,
 //! `notice`, `reload-notices`, `war open|close|list`, `account create|set-password|ban|unban|set-gm`
 //! and `character rename|move|restore`, among others.
 //! Passwords travel only in the request body of `account create` and
@@ -132,6 +132,11 @@ pub enum Request {
     Status {},
     #[serde(rename = "reload")]
     Reload {},
+    /// `cs-server shutdown [--countdown <duration>]` (SRV-002): starts SRV-003's shutdown with
+    /// this countdown in whole seconds, or the configured one; during a running shutdown, skips
+    /// the rest of its countdown.
+    #[serde(rename = "shutdown")]
+    Shutdown { countdown_secs: Option<u64> },
     #[serde(rename = "reload-notices")]
     ReloadNotices {},
     #[serde(rename = "notice")]
@@ -258,6 +263,15 @@ mod body {
         #[serde(rename = "command")]
         pub(super) _command: IgnoredAny,
         pub(super) text: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct Shutdown {
+        #[serde(rename = "command")]
+        pub(super) _command: IgnoredAny,
+        #[serde(default)]
+        pub(super) countdown_secs: Option<u64>,
     }
 
     #[derive(Deserialize)]
@@ -462,6 +476,10 @@ impl Request {
                 let body::NoArguments { .. } = body(line, command)?;
                 Self::Reload {}
             }
+            "shutdown" => {
+                let body::Shutdown { countdown_secs, .. } = body(line, command)?;
+                Self::Shutdown { countdown_secs }
+            }
             "reload-notices" => {
                 let body::NoArguments { .. } = body(line, command)?;
                 Self::ReloadNotices {}
@@ -591,6 +609,7 @@ impl Request {
         match self {
             Self::Status {} => "status".to_owned(),
             Self::Reload {} => "reload".to_owned(),
+            Self::Shutdown { countdown_secs } => format!("shutdown countdown_secs={countdown_secs:?}"),
             Self::ReloadNotices {} => "reload-notices".to_owned(),
             Self::Notice { .. } => "notice".to_owned(),
             Self::WarOpen { war, minutes, world } => {
@@ -791,6 +810,13 @@ mod tests {
                 "notice",
             ),
             (Request::ReloadNotices {}, "reload-notices"),
+            (Request::Shutdown { countdown_secs: None }, "shutdown"),
+            (
+                Request::Shutdown {
+                    countdown_secs: Some(30),
+                },
+                "shutdown",
+            ),
             (
                 Request::WarOpen {
                     war: 3,
@@ -823,9 +849,24 @@ mod tests {
             assert_eq!(parsed.encode().unwrap(), line);
             lines.push(line);
         }
-        // The three mall adjustments are different requests.
+        // The three mall adjustments, and the two shutdowns, are different requests.
         lines.dedup();
-        assert_eq!(lines.len(), 9);
+        assert_eq!(lines.len(), 11);
+        assert!(matches!(
+            Request::parse(br#"{"command":"shutdown"}"#),
+            Ok(Request::Shutdown { countdown_secs: None })
+        ));
+        for line in [
+            &br#"{"command":"shutdown","countdown_secs":-1}"#[..],
+            br#"{"command":"shutdown","countdown_secs":"30s"}"#,
+            br#"{"command":"shutdown","now":true}"#,
+        ] {
+            assert!(
+                matches!(Request::parse(line), Err(ParseError::Invalid { .. })),
+                "{}",
+                String::from_utf8_lossy(line)
+            );
+        }
 
         let report = StatusReport {
             uptime_secs: 5,

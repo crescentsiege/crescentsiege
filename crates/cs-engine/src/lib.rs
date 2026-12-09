@@ -14,3 +14,5 @@ pub mod sets;
 pub mod sounds;
 pub mod stats;
 pub mod tasks;
+#[cfg(test)]
+mod test_process;

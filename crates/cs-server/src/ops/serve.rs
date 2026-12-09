@@ -95,9 +95,13 @@ impl Handler {
             }
         };
         let command = request.describe();
+        // Their first output line goes in the audit line too.
         let war_command = matches!(
             request,
-            Request::WarOpen { .. } | Request::WarClose { .. } | Request::WarList { .. }
+            Request::WarOpen { .. }
+                | Request::WarClose { .. }
+                | Request::WarList { .. }
+                | Request::Shutdown { .. }
         );
         let response = match request {
             Request::Status {} => Response::status(self.status.report()),

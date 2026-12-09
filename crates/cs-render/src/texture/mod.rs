@@ -2,6 +2,7 @@
 //! (TEX-010..014, TEX-020..021, REN-003).
 
 mod format;
+mod ledger;
 mod placeholder;
 mod pool;
 mod quality;
@@ -10,26 +11,28 @@ mod sequence;
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use cs_formats::texture::{ColorSpace, TextureShape};
 
-use crate::resources::{AssetId, ResourceCache, UploadBudget, UploadQueue};
+use crate::resources::{AssetId, LoadJob, ResourceCache, Scheduled, UploadBudget, UploadQueue};
 use crate::settings::{DEFAULT_UPLOAD_BUDGET, Quality, RenderSettings};
 use crate::{ColourPipeline, GpuDevice, RenderError};
 
 pub use format::{LoadedTextureInfo, TextureError, TextureViewKind, map_gpu_format};
+pub use ledger::{TextureEntry, TextureHold, TextureKeeper, TextureLedger};
 pub use placeholder::DEFAULT_PLACEHOLDER_RGBA;
 pub use quality::{GroupSet, TextureGroup, TextureGroups, TextureQualities};
 pub use sequence::{TextureAsset, TextureSequenceHandle};
 
 use format::{MipChunkData, PreparedTexture, device_caps, split_level_chunks, to_format_quality};
 use placeholder::{DefaultPlaceholders, create_solid_placeholder, placeholder_upload_bytes};
+pub use pool::DROPPED as LOAD_DROPPED;
 pub(crate) use pool::panic_message;
 use pool::{AssetLoader, WorkItem, WorkerContext, WorkerEvent, WorkerPool};
-use sequence::{SequenceSlot, SequenceState};
+use sequence::{SequenceSlot, SequenceState, held_bytes as sequence_bytes};
 
 const DEFAULT_MAX_WORKERS: usize = 4;
 const DEFAULT_MAX_IN_FLIGHT: usize = 32;
@@ -88,6 +91,8 @@ struct GpuTexture {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
     info: LoadedTextureInfo,
+    /// The GPU memory the texture was allocated with: every level it keeps (ENG-060).
+    bytes: u64,
     live_counter: Arc<AtomicUsize>,
 }
 
@@ -96,6 +101,7 @@ impl GpuTexture {
         texture: wgpu::Texture,
         view: wgpu::TextureView,
         info: LoadedTextureInfo,
+        bytes: u64,
         live_counter: Arc<AtomicUsize>,
     ) -> Self {
         live_counter.fetch_add(1, Ordering::AcqRel);
@@ -103,6 +109,7 @@ impl GpuTexture {
             texture,
             view,
             info,
+            bytes,
             live_counter,
         }
     }
@@ -160,11 +167,14 @@ impl TextureSlot {
 ///
 /// Serves a 1×1 placeholder view until every mip level has been uploaded within the frame budget,
 /// then switches atomically to the real GPU texture. Dropping the last handle releases the GPU
-/// texture.
+/// texture, or, in a cache with a [`TextureLedger`], makes its asset entry unreferenced: the texture
+/// stays for the entry's keep time (ENG-062).
 #[derive(Debug, Clone)]
 pub struct TextureHandle {
     slot: Arc<TextureSlot>,
     expected_kind: TextureViewKind,
+    /// The request's hold on the texture's asset entry, in a cache with a ledger: kept, never read.
+    _hold: Option<TextureHold>,
 }
 
 impl TextureHandle {
@@ -243,6 +253,35 @@ impl TextureHandle {
     }
 }
 
+/// The slot whose new entry's load a job is (ENG-052): a texture's, or a sequence's descriptor's (TEX-020).
+enum Load {
+    Texture(Weak<TextureSlot>),
+    Sequence(Weak<SequenceSlot>),
+}
+
+impl Load {
+    /// The load was refused (a request without an entry, ENG-065's `limit`): its slot fails at once, unread, a
+    /// texture keeping its placeholder.
+    fn fail_unread(self) {
+        match self {
+            Self::Texture(slot) => {
+                if let Some(slot) = slot.upgrade() {
+                    let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let SlotState::Loading { placeholder, .. } = &mut *state {
+                        let placeholder = placeholder.take();
+                        *state = SlotState::Failed { placeholder };
+                    }
+                }
+            }
+            Self::Sequence(slot) => {
+                if let Some(slot) = slot.upgrade() {
+                    *slot.state.lock().unwrap_or_else(|e| e.into_inner()) = SequenceState::Failed;
+                }
+            }
+        }
+    }
+}
+
 enum UploadJob {
     AveragePlaceholder {
         slot: Weak<TextureSlot>,
@@ -266,11 +305,18 @@ pub struct TextureCache {
     textures: ResourceCache<TextureSlot>,
     sequences: ResourceCache<SequenceSlot>,
     uploads: UploadQueue<UploadJob>,
-    pool: WorkerPool,
+    /// The cache's own workers, started when a job first needs them: never in a cache whose ledger takes its jobs
+    /// to the host's pool (ENG-040).
+    pool: Option<WorkerPool>,
+    loader: AssetLoader,
+    context: WorkerContext,
+    /// Where every job reports, whichever thread runs it.
+    events: Sender<WorkerEvent>,
     results: Receiver<WorkerEvent>,
-    pending_loads: VecDeque<WorkItem>,
+    /// Jobs for the cache's own workers beyond `max_in_flight`, in request order.
+    pending_loads: VecDeque<LoadJob>,
+    /// Jobs that have not reported yet, on the host's pool or the cache's own workers.
     in_flight: usize,
-    workers_disconnected: bool,
     logged_errors: HashSet<AssetId>,
     live_gpu_textures: Arc<AtomicUsize>,
     qualities: TextureQualities,
@@ -278,6 +324,12 @@ pub struct TextureCache {
     group: Option<TextureGroup>,
     /// Handles requested since [`Self::start_recording`], in request order (ENG-077).
     recording: Option<Vec<TextureAsset>>,
+    /// The host's asset manager, whose entries the textures are (ENG-050); `None` for a cache of its own, whose
+    /// textures go when their last handle does.
+    ledger: Option<Box<dyn TextureLedger>>,
+    /// Bytes written by [`Self::upload_frame`], with the cache's own budget rather than the frame's, since
+    /// [`Self::take_unbudgeted_bytes`] (ENG-121).
+    unbudgeted: usize,
 }
 
 impl fmt::Debug for TextureCache {
@@ -290,6 +342,7 @@ impl fmt::Debug for TextureCache {
             .field("pending_loads", &self.pending_loads.len())
             .field("pending_upload_jobs", &self.uploads.len())
             .field("live_gpu_textures", &self.live_gpu_textures())
+            .field("managed", &self.ledger.is_some())
             .finish()
     }
 }
@@ -323,8 +376,7 @@ impl TextureCache {
             max_array_layers: limits.max_texture_array_layers,
         };
         let loader: AssetLoader = Arc::new(move |id: &AssetId| loader(id).map_err(|err| err.to_string()));
-        let (tx, results) = mpsc::channel();
-        let pool = WorkerPool::new(config.worker_threads, loader, context, tx)?;
+        let (events, results) = mpsc::channel();
         let defaults = Arc::new(DefaultPlaceholders::new(&gpu, config.color_pipeline));
         gpu.check_health()?;
         Ok(Self {
@@ -334,17 +386,71 @@ impl TextureCache {
             textures: ResourceCache::default(),
             sequences: ResourceCache::default(),
             uploads: UploadQueue::new(config.upload_budget),
-            pool,
+            pool: None,
+            loader,
+            context,
+            events,
             results,
             pending_loads: VecDeque::new(),
             in_flight: 0,
-            workers_disconnected: false,
             logged_errors: HashSet::new(),
             live_gpu_textures: Arc::new(AtomicUsize::new(0)),
             qualities: TextureQualities::uniform(config.quality),
             group: None,
             recording: None,
+            ledger: None,
+            unbudgeted: 0,
         })
+    }
+
+    /// Makes every texture requested from now on an entry of the host's asset manager (ENG-050): its handles hold
+    /// the entry, the entry keeps the texture resident for its keep time once unreferenced (ENG-062) and frees it
+    /// when released, and each texture's end is reported, resident with its GPU bytes (ENG-060) or failed. A texture
+    /// requested before keeps going when its last handle does until it is requested again.
+    pub fn set_ledger(&mut self, ledger: Box<dyn TextureLedger>) {
+        self.ledger = Some(ledger);
+    }
+
+    /// Whether the textures are entries of the host's asset manager ([`Self::set_ledger`]).
+    pub fn is_managed(&self) -> bool {
+        self.ledger.is_some()
+    }
+
+    /// The request's hold on `slot`'s entry, in a cache with a ledger: a frame of texture sequence `sequence` is
+    /// requested as its dependency (ENG-053). A new entry for a slot that has already finished (one requested before
+    /// the ledger, or one whose entry was released while a handle kept it) is told at once how it ended.
+    fn enter(&mut self, slot: &Arc<TextureSlot>, sequence: Option<&AssetId>) -> Option<TextureHold> {
+        let ledger = self.ledger.as_mut()?;
+        let keeper = TextureKeeper::new(slot);
+        let entry = match sequence {
+            Some(sequence) => ledger.request_frame(sequence, &slot.id, keeper),
+            None => ledger.request(&slot.id, keeper),
+        };
+        if entry.new {
+            match &*slot.state.lock().unwrap_or_else(|e| e.into_inner()) {
+                SlotState::Ready(gpu, _) => ledger.resident(&slot.id, gpu.bytes),
+                SlotState::Failed { .. } => ledger.failed(&slot.id, "the texture failed to load earlier"),
+                SlotState::Loading { .. } => {}
+            }
+        }
+        Some(entry.hold)
+    }
+
+    /// The request's hold on sequence `slot`'s entry (TEX-020), in a cache with a ledger; a new entry for a sequence
+    /// that has already finished is told at once how it ended, as [`Self::enter`] does for a texture.
+    fn enter_sequence(&mut self, slot: &Arc<SequenceSlot>) -> Option<TextureHold> {
+        let ledger = self.ledger.as_mut()?;
+        let entry = ledger.request(&slot.id, TextureKeeper::sequence(slot));
+        if entry.new {
+            match &*slot.state.lock().unwrap_or_else(|e| e.into_inner()) {
+                SequenceState::Ready { sequence, frames } => {
+                    ledger.resident(&slot.id, sequence_bytes(sequence, frames));
+                }
+                SequenceState::Failed => ledger.failed(&slot.id, "the sequence failed to load earlier"),
+                SequenceState::Loading => {}
+            }
+        }
+        Some(entry.hold)
     }
 
     /// Starts recording every texture and sequence requested from now on, including requests that share a
@@ -377,6 +483,11 @@ impl TextureCache {
 
     pub fn qualities(&self) -> TextureQualities {
         self.qualities
+    }
+
+    /// The group that the following requests come from (SET-021).
+    pub fn request_group(&self) -> Option<TextureGroup> {
+        self.group
     }
 
     /// Sets the group that the following requests come from and returns the previous one.
@@ -427,8 +538,10 @@ impl TextureCache {
         true
     }
 
+    /// The cache's own worker threads (`cs-tex-worker-<n>`, `worker_threads` of them), started when a job first needs
+    /// them; 0 until then, and for good in a cache whose ledger runs its jobs on the host's pool (ENG-040).
     pub fn worker_count(&self) -> usize {
-        self.pool.worker_count()
+        self.pool.as_ref().map_or(0, WorkerPool::worker_count)
     }
 
     /// Number of live real GPU `wgpu::Texture` allocations currently owned by active handles
@@ -523,7 +636,7 @@ impl TextureCache {
                 operation: "waiting for a texture worker result",
                 timeout,
             }),
-            Err(RecvTimeoutError::Disconnected) => self.workers_lost().map(|()| false),
+            Err(RecvTimeoutError::Disconnected) => Err(TextureError::WorkersDisconnected),
         }
     }
 
@@ -561,16 +674,34 @@ impl TextureCache {
     /// Requests a texture by asset ID with an explicit placeholder view dimension
     /// (`D2`, `Cube`, or `D2Array`) so callers can bind the placeholder before the KTX2 header loads.
     pub fn load_with_kind(&mut self, id: AssetId, expected_kind: TextureViewKind) -> TextureHandle {
-        let handle = self.request_texture(id, expected_kind);
+        let handle = self.request_texture(id, expected_kind, None);
         self.record(|| TextureAsset::Static(handle.clone()));
         handle
     }
 
-    fn request_texture(&mut self, id: AssetId, expected_kind: TextureViewKind) -> TextureHandle {
+    /// Frame `id` of texture sequence `sequence`, requested as the sequence's dependency (ENG-053).
+    fn load_frame(&mut self, id: AssetId, sequence: &AssetId) -> TextureHandle {
+        let handle = self.request_texture(id, TextureViewKind::D2, Some(sequence));
+        self.record(|| TextureAsset::Static(handle.clone()));
+        handle
+    }
+
+    /// A request for texture `id`, for texture sequence `sequence` when it is one of its frames.
+    fn request_texture(
+        &mut self,
+        id: AssetId,
+        expected_kind: TextureViewKind,
+        sequence: Option<&AssetId>,
+    ) -> TextureHandle {
         if let Some(slot) = self.textures.get(&id) {
             // SET-021: a texture a further group requests rises to that group's quality.
             self.prepare_again(&slot, Some(self.group));
-            return TextureHandle { slot, expected_kind };
+            let hold = self.enter(&slot, sequence);
+            return TextureHandle {
+                slot,
+                expected_kind,
+                _hold: hold,
+            };
         }
         let defaults = self.defaults.clone();
         let slot_id = id.clone();
@@ -592,13 +723,18 @@ impl TextureCache {
                 }),
             })
         });
+        let hold = self.enter(&slot, sequence);
         self.schedule_work(WorkItem::Texture {
             id,
             slot: Arc::downgrade(&slot),
             quality: to_format_quality(prepared),
             generation: 0,
         });
-        TextureHandle { slot, expected_kind }
+        TextureHandle {
+            slot,
+            expected_kind,
+            _hold: hold,
+        }
     }
 
     /// Requests a `.cstexseq` texture sequence by asset ID, sharing any live cached entry
@@ -618,9 +754,13 @@ impl TextureCache {
         handle
     }
 
+    /// A request for sequence `id`: in a cache with a ledger the sequence is a `texture` entry (TEX-020), whose load is
+    /// its descriptor's read. A request for a sequence already requested shares its entry, raising it when more urgent
+    /// (Q-1648), and then requests its frames again as its dependencies, so they are raised with it (ENG-053).
     fn request_sequence(&mut self, id: AssetId, expected_kind: TextureViewKind) -> TextureSequenceHandle {
         if let Some(slot) = self.sequences.get(&id) {
-            let frames = match &*slot.state.lock().unwrap_or_else(|e| e.into_inner()) {
+            let hold = self.enter_sequence(&slot);
+            let frames: Vec<_> = match &*slot.state.lock().unwrap_or_else(|e| e.into_inner()) {
                 SequenceState::Ready { frames, .. } => {
                     frames.iter().map(|frame| frame.slot.clone()).collect()
                 }
@@ -628,8 +768,10 @@ impl TextureCache {
             };
             for frame in &frames {
                 self.prepare_again(frame, Some(self.group));
+                // The frame's handles in the sequence hold its entry; this request only raises it.
+                drop(self.enter(frame, Some(&id)));
             }
-            return TextureSequenceHandle::new(slot, expected_kind);
+            return TextureSequenceHandle::new(slot, expected_kind, hold);
         }
         let defaults = self.defaults.clone();
         let slot_id = id.clone();
@@ -642,11 +784,12 @@ impl TextureCache {
                 group,
             })
         });
+        let hold = self.enter_sequence(&slot);
         self.schedule_work(WorkItem::Sequence {
             id,
             slot: Arc::downgrade(&slot),
         });
-        TextureSequenceHandle::new(slot, expected_kind)
+        TextureSequenceHandle::new(slot, expected_kind, hold)
     }
 
     /// Loads either a `.cstexseq` sequence or a KTX2 texture based on its asset ID extension
@@ -669,7 +812,16 @@ impl TextureCache {
     /// frames as it has chunks. Use [`Self::wait_for_worker`] to sleep until a worker result
     /// arrives instead of calling this in a tight loop.
     pub fn upload_frame(&mut self) -> Result<usize, RenderError> {
-        self.upload_frame_within(&mut UploadBudget::new(self.config.upload_budget))
+        let written = self.upload_frame_within(&mut UploadBudget::new(self.config.upload_budget))?;
+        self.unbudgeted = self.unbudgeted.saturating_add(written);
+        Ok(written)
+    }
+
+    /// The bytes [`Self::upload_frame`] wrote since the last call, outside any frame's shared budget: a blocking
+    /// load's uploads ([`Self::finish_pending`]). A host that counts its frames' uploads adds them to the frame's
+    /// figure (ENG-121, Q-1653).
+    pub fn take_unbudgeted_bytes(&mut self) -> usize {
+        std::mem::take(&mut self.unbudgeted)
     }
 
     /// As [`Self::upload_frame`], drawing from `frame`, the frame's one upload budget that the frame's other uploads
@@ -686,6 +838,8 @@ impl TextureCache {
         let gpu = &self.gpu;
         let color_pipeline = self.config.color_pipeline;
         let mut uploaded_bytes = 0usize;
+        // The textures whose last level this frame uploaded, with their GPU bytes (ENG-060).
+        let mut resident = Vec::new();
 
         let write = |job| match job {
             UploadJob::AveragePlaceholder {
@@ -755,7 +909,10 @@ impl TextureCache {
                                 in_progress: Some(gpu_tex),
                                 ..
                             }
-                            | SlotState::Ready(_, Some(gpu_tex)) => SlotState::Ready(gpu_tex, None),
+                            | SlotState::Ready(_, Some(gpu_tex)) => {
+                                resident.push((slot.id.clone(), gpu_tex.bytes));
+                                SlotState::Ready(gpu_tex, None)
+                            }
                             previous => previous,
                         };
                     }
@@ -763,7 +920,13 @@ impl TextureCache {
                 Ok(())
             }
         };
-        self.uploads.upload_within(frame, write)?;
+        let written = self.uploads.upload_within(frame, write);
+        if let Some(ledger) = &mut self.ledger {
+            for (id, bytes) in resident {
+                ledger.resident(&id, bytes);
+            }
+        }
+        written?;
         self.gpu.check_health()?;
         Ok(uploaded_bytes)
     }
@@ -774,48 +937,67 @@ impl TextureCache {
         self.sequences.prune();
     }
 
+    /// Runs `item`'s work: on the host's pool when the ledger takes it (a new entry's load, a texture's or a
+    /// sequence's descriptor's, and a preparation at another quality; ENG-040, ENG-042), else on the cache's own
+    /// workers, at most `max_in_flight` at once. A load the ledger refuses (a request without an entry, ENG-065's
+    /// `limit`) fails at once, unread.
     fn schedule_work(&mut self, item: WorkItem) {
-        if self.workers_disconnected {
-            match item {
-                WorkItem::Texture { slot, .. } => {
-                    if let Some(slot) = slot.upgrade() {
-                        let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
-                        // A ready texture keeps its current version.
-                        if !matches!(*state, SlotState::Ready(..)) {
-                            *state = SlotState::Failed { placeholder: None };
-                        }
-                    }
+        let id = match &item {
+            WorkItem::Texture { id, .. } | WorkItem::Sequence { id, .. } => id.clone(),
+        };
+        let load = match &item {
+            WorkItem::Texture {
+                slot, generation: 0, ..
+            } => Some(Load::Texture(slot.clone())),
+            WorkItem::Sequence { slot, .. } => Some(Load::Sequence(slot.clone())),
+            WorkItem::Texture { .. } => None,
+        };
+        let job = pool::job(item, Arc::clone(&self.loader), self.context, self.events.clone());
+        let job = match (&mut self.ledger, load) {
+            (None, _) => Some(job),
+            (Some(ledger), Some(load)) => match ledger.load(&id, job) {
+                Scheduled::Taken => None,
+                Scheduled::Refused(job) => {
+                    job.forget();
+                    load.fail_unread();
+                    return;
                 }
-                WorkItem::Sequence { slot, .. } => {
-                    if let Some(slot) = slot.upgrade() {
-                        *slot.state.lock().unwrap_or_else(|e| e.into_inner()) = SequenceState::Failed;
-                    }
+                Scheduled::Own(job) => Some(job),
+            },
+            (Some(ledger), None) => ledger.prepare_again(&id, job),
+        };
+        match job {
+            Some(job) if self.in_flight >= self.config.max_in_flight => self.pending_loads.push_back(job),
+            Some(job) => self.submit_own(job),
+            // The host's pool runs it; it reports as the cache's own workers do.
+            None => self.in_flight += 1,
+        }
+    }
+
+    /// Runs `job` on the cache's own workers, starting them if they have not started (ENG-040: only a cache whose
+    /// host runs none of its jobs starts them). Workers that cannot start drop the job, which fails its load.
+    fn submit_own(&mut self, job: LoadJob) {
+        self.in_flight += 1;
+        if self.pool.is_none() {
+            match WorkerPool::new(self.config.worker_threads) {
+                Ok(pool) => self.pool = Some(pool),
+                Err(error) => {
+                    tracing::error!(%error, "the texture workers could not start");
+                    return;
                 }
             }
-            return;
         }
-        if self.in_flight < self.config.max_in_flight {
-            self.in_flight += 1;
-            self.pool.submit(item);
-        } else {
-            self.pending_loads.push_back(item);
+        if let Some(pool) = &self.pool {
+            pool.submit(job);
         }
     }
 
     fn dispatch_pending(&mut self) {
         while self.in_flight < self.config.max_in_flight {
-            let Some(item) = self.pending_loads.pop_front() else {
+            let Some(job) = self.pending_loads.pop_front() else {
                 break;
             };
-            let alive = match &item {
-                WorkItem::Texture { slot, .. } => slot.strong_count() > 0,
-                WorkItem::Sequence { slot, .. } => slot.strong_count() > 0,
-            };
-            if !alive {
-                continue;
-            }
-            self.in_flight += 1;
-            self.pool.submit(item);
+            self.submit_own(job);
         }
     }
 
@@ -829,43 +1011,9 @@ impl TextureCache {
                     applied += 1;
                 }
                 Err(TryRecvError::Empty) => return Ok(applied),
-                Err(TryRecvError::Disconnected) => return self.workers_lost().map(|()| applied),
+                // The cache holds a sender, so this never happens.
+                Err(TryRecvError::Disconnected) => return Err(TextureError::WorkersDisconnected),
             }
-        }
-    }
-
-    /// Every worker thread has exited, so queued and in-flight jobs will never report back.
-    /// Fails the loads that were waiting on them so that nothing waits forever.
-    fn workers_lost(&mut self) -> Result<(), TextureError> {
-        let had_work = self.in_flight > 0 || !self.pending_loads.is_empty();
-        if !self.workers_disconnected {
-            tracing::error!("all texture worker threads exited; failing outstanding loads");
-        }
-        self.workers_disconnected = true;
-        self.in_flight = 0;
-        self.pending_loads.clear();
-        for slot in self.textures.live() {
-            let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let SlotState::Loading {
-                placeholder,
-                in_progress: None,
-                ..
-            } = &mut *state
-            {
-                let placeholder = placeholder.take();
-                *state = SlotState::Failed { placeholder };
-            }
-        }
-        for slot in self.sequences.live() {
-            let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(*state, SequenceState::Loading) {
-                *state = SequenceState::Failed;
-            }
-        }
-        if had_work {
-            Err(TextureError::WorkersDisconnected)
-        } else {
-            Ok(())
         }
     }
 
@@ -896,18 +1044,7 @@ impl TextureCache {
             } => {
                 self.in_flight = self.in_flight.saturating_sub(1);
                 if let Some(slot) = slot.upgrade().filter(|slot| slot.is_current(generation)) {
-                    self.log_error_once(&id, &error);
-                    let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let placeholder = match &mut *state {
-                        SlotState::Loading { placeholder, .. } => placeholder.take(),
-                        SlotState::Failed { placeholder } => placeholder.take(),
-                        // A failed preparation leaves the current version bound.
-                        SlotState::Ready(_, next) => {
-                            *next = None;
-                            return;
-                        }
-                    };
-                    *state = SlotState::Failed { placeholder };
+                    self.fail_preparation(&id, &slot, &error);
                 }
             }
             WorkerEvent::SequenceReady {
@@ -919,23 +1056,33 @@ impl TextureCache {
                 self.in_flight = self.in_flight.saturating_sub(1);
                 self.logged_errors.remove(&id);
                 if let Some(slot) = slot.upgrade() {
-                    // Frames belong to the group that requested the sequence (SET-021).
+                    // Frames belong to the group that requested the sequence (SET-021), and are requested with its
+                    // class (ENG-053).
                     let previous = self.set_request_group(slot.group);
-                    let frames = frame_ids
+                    let frames: Vec<_> = frame_ids
                         .into_iter()
-                        .map(|frame_id| self.load(frame_id))
+                        .map(|frame_id| self.load_frame(frame_id, &id))
                         .collect();
                     self.set_request_group(previous);
-                    let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
-                    *state = SequenceState::Ready { sequence, frames };
+                    let bytes = sequence_bytes(&sequence, &frames);
+                    *slot.state.lock().unwrap_or_else(|e| e.into_inner()) =
+                        SequenceState::Ready { sequence, frames };
+                    if let Some(ledger) = &mut self.ledger {
+                        ledger.resident(&id, bytes);
+                    }
                 }
             }
             WorkerEvent::SequenceFailed { id, slot, error } => {
                 self.in_flight = self.in_flight.saturating_sub(1);
                 if let Some(slot) = slot.upgrade() {
-                    self.log_error_once(&id, &error);
-                    let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
-                    *state = SequenceState::Failed;
+                    *slot.state.lock().unwrap_or_else(|e| e.into_inner()) = SequenceState::Failed;
+                    // A managed sequence's failure is logged by the asset manager, once per ID with its reason
+                    // (ENG-055).
+                    if self.ledger.is_some() {
+                        self.report_failed(&id, &error);
+                    } else {
+                        self.log_error_once(&id, &error);
+                    }
                 }
             }
         }
@@ -957,18 +1104,7 @@ impl TextureCache {
             match split_level_chunks(level, self.config.upload_budget) {
                 Ok(mut level_chunks) => chunks.append(&mut level_chunks),
                 Err(error) => {
-                    self.log_error_once(&id, &error.to_string());
-                    let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let placeholder = match &mut *state {
-                        SlotState::Loading { placeholder, .. } => placeholder.take(),
-                        SlotState::Failed { placeholder } => placeholder.take(),
-                        // A failed preparation leaves the current version bound.
-                        SlotState::Ready(_, next) => {
-                            *next = None;
-                            return;
-                        }
-                    };
-                    *state = SlotState::Failed { placeholder };
+                    self.fail_preparation(&id, &slot, &error.to_string());
                     return;
                 }
             }
@@ -984,38 +1120,17 @@ impl TextureCache {
                 bytes: chunk.bytes.len(),
                 budget: self.config.upload_budget,
             };
-            self.log_error_once(&id, &error.to_string());
-            let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
-            let placeholder = match &mut *state {
-                SlotState::Loading { placeholder, .. } => placeholder.take(),
-                SlotState::Failed { placeholder } => placeholder.take(),
-                // A failed preparation leaves the current version bound.
-                SlotState::Ready(_, next) => {
-                    *next = None;
-                    return;
-                }
-            };
-            *state = SlotState::Failed { placeholder };
+            self.fail_preparation(&id, &slot, &error.to_string());
             return;
         }
 
         if chunks.is_empty() {
-            self.log_error_once(&id, &TextureError::EmptyMipChain.to_string());
-            let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
-            let placeholder = match &mut *state {
-                SlotState::Loading { placeholder, .. } => placeholder.take(),
-                SlotState::Failed { placeholder } => placeholder.take(),
-                // A failed preparation leaves the current version bound.
-                SlotState::Ready(_, next) => {
-                    *next = None;
-                    return;
-                }
-            };
-            *state = SlotState::Failed { placeholder };
+            self.fail_preparation(&id, &slot, &TextureError::EmptyMipChain.to_string());
             return;
         }
 
         let info = prepared.info;
+        let bytes = u64::try_from(prepared.total_bytes).unwrap_or(u64::MAX);
         let label = id.as_str();
         let texture = self.gpu.device().create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
@@ -1040,7 +1155,7 @@ impl TextureCache {
             array_layer_count: Some(info.array_layers),
             ..Default::default()
         });
-        let gpu_texture = GpuTexture::new(texture, view, info, self.live_gpu_textures.clone());
+        let gpu_texture = GpuTexture::new(texture, view, info, bytes, self.live_gpu_textures.clone());
 
         {
             let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1071,12 +1186,7 @@ impl TextureCache {
             };
             if let Err(error) = self.uploads.enqueue(cost, job) {
                 // Unreachable after the size check above; fail rather than wait forever.
-                self.log_error_once(&id, &error.to_string());
-                let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
-                match &mut *state {
-                    SlotState::Ready(_, next) => *next = None,
-                    state => *state = SlotState::Failed { placeholder: None },
-                }
+                self.fail_preparation(&id, &slot, &error.to_string());
                 return;
             }
         }
@@ -1121,6 +1231,39 @@ impl TextureCache {
                 shape,
             },
         );
+    }
+
+    /// A preparation of `slot` failed with `error`: a texture not yet resident fails, keeping its placeholder, and
+    /// its entry is told (ENG-055, ENG-056); a resident one keeps its current version and drops the new one (ENG-066).
+    /// Logged once per ID, by the cache or, for a managed texture that fails, by the asset manager.
+    fn fail_preparation(&mut self, id: &AssetId, slot: &TextureSlot, error: &str) {
+        {
+            let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            let placeholder = match &mut *state {
+                SlotState::Loading { placeholder, .. } | SlotState::Failed { placeholder } => {
+                    placeholder.take()
+                }
+                SlotState::Ready(_, next) => {
+                    *next = None;
+                    drop(state);
+                    self.log_error_once(id, error);
+                    return;
+                }
+            };
+            *state = SlotState::Failed { placeholder };
+        }
+        // A managed texture's failure is logged by the asset manager, once per ID with its reason (ENG-055).
+        if self.ledger.is_some() {
+            self.report_failed(id, error);
+        } else {
+            self.log_error_once(id, error);
+        }
+    }
+
+    fn report_failed(&mut self, id: &AssetId, error: &str) {
+        if let Some(ledger) = &mut self.ledger {
+            ledger.failed(id, error);
+        }
     }
 
     fn log_error_once(&mut self, id: &AssetId, error: &str) {

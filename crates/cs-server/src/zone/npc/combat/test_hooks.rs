@@ -24,10 +24,16 @@ pub enum CombatTestCommand {
     TakeShopLog,
     GroundPoint([f32; 3]),
     MallTime(i64),
+    /// While true the zone leaves its pending event writes pending (their storage replies are
+    /// not read), so the characters' event or item writes stay busy; false lets them complete.
+    HoldEventWrites(bool),
     /// Counts placeholder owners as open stalls until the zone holds this many (at most its cap,
     /// MCS-111); answers `Count` with the zone's open stalls.
     FillStalls(usize),
     AdvanceTicks(u64),
+    /// Runs one tick whose zone clock moved on by this much since the last tick: a stalled tick
+    /// (WLD-010, Q-1668). Answers `TickTimes`.
+    StallTick(Duration),
     AdvanceClock {
         elapsed: Duration,
         game: Duration,
@@ -145,6 +151,15 @@ pub enum CombatTestReply {
     },
 }
 
+/// One stepped tick whose zone clock moves on by `clock`; returns the tick's own run time.
+async fn manual_tick(ctx: &mut Zone, clock: Duration) -> Duration {
+    ctx.tick += 1;
+    ctx.tick_at += clock;
+    let began = Instant::now();
+    ctx.simulate_tick().await;
+    began.elapsed()
+}
+
 pub(in crate::zone) async fn run(ctx: &mut Zone, command: CombatTestCommand) -> Option<CombatTestReply> {
     match command {
         CombatTestCommand::Inspect(id) => {
@@ -230,6 +245,9 @@ pub(in crate::zone) async fn run(ctx: &mut Zone, command: CombatTestCommand) -> 
         CombatTestCommand::MallTime(time) => {
             ctx.mall_test_time = Some(time);
         }
+        CombatTestCommand::HoldEventWrites(hold) => {
+            ctx.hold_event_writes = hold;
+        }
         CombatTestCommand::FillStalls(total) => {
             return Some(CombatTestReply::Count(ctx.fill_stalls_for_test(total)));
         }
@@ -241,17 +259,23 @@ pub(in crate::zone) async fn run(ctx: &mut Zone, command: CombatTestCommand) -> 
             let mut worst = Duration::ZERO;
             let mut total = Duration::ZERO;
             for _ in 0..count {
-                ctx.tick += 1;
-                ctx.tick_at += period;
-                let began = Instant::now();
-                ctx.simulate_tick().await;
-                let elapsed = began.elapsed();
+                let elapsed = manual_tick(ctx, period).await;
                 worst = worst.max(elapsed);
                 total += elapsed;
             }
             return Some(CombatTestReply::TickTimes {
                 worst,
                 mean: total / count as u32,
+            });
+        }
+        CombatTestCommand::StallTick(clock) => {
+            if !ctx.simulation.manual_ticks() {
+                return None;
+            }
+            let elapsed = manual_tick(ctx, clock).await;
+            return Some(CombatTestReply::TickTimes {
+                worst: elapsed,
+                mean: elapsed,
             });
         }
         CombatTestCommand::FaintNpc(id) => {

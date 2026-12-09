@@ -1451,6 +1451,146 @@ ok = "OK"
     );
 }
 
+/// The `warning:` lines of a successful build that name a missing string.
+fn missing_string_warnings(command: &mut Command) -> Vec<String> {
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stderr)
+        .unwrap()
+        .lines()
+        .filter(|line| line.starts_with("warning: ") && line.contains(": missing string "))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The string ID a missing-string warning names.
+fn missing_string_id(warning: &str) -> &str {
+    let (_, rest) = warning.split_once(": missing string ").unwrap();
+    rest.split_once(' ').unwrap().0
+}
+
+// STR-004: each string the client can show that the default language lacks is named once, by the profile's mapping.
+#[test]
+fn str_004_build_warns_once_for_each_shown_string_the_default_language_lacks() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input");
+    let out = dir.path().join("out");
+    descriptor(&input, "base", "");
+    put(
+        &input,
+        "strings/en/settings.toml",
+        "settings.unsaved = 'Apply the changes?'",
+    );
+    put(
+        &input,
+        "profile/profile.toml",
+        "name = 'synthetic'\nversion = '1.0.0'\nprofile_api = '1.0'\n",
+    );
+    put(
+        &input,
+        "profile/ui/settings.toml",
+        "[messages]\n\"settings.display_failed\" = \"display.failed\"\n",
+    );
+
+    let warnings = missing_string_warnings(&mut build(&input, &out));
+    let named = |id: &str| {
+        warnings
+            .iter()
+            .filter(|line| missing_string_id(line) == id)
+            .count()
+    };
+    assert!(
+        warnings.iter().any(|line| line
+            == "warning: strings/en/settings.toml: missing string settings.display_recovered (SET-064): \
+                the client shows [settings.display_recovered]"),
+        "{warnings:#?}"
+    );
+    assert!(
+        warnings.iter().any(|line| line
+            .starts_with("warning: strings/en/display.toml: missing string display.failed (SET-064)")),
+        "{warnings:#?}"
+    );
+    for id in [
+        "settings.display_recovered",
+        "display.failed",
+        "front.login.bad_credentials",
+        "hud.vitals.value",
+        "controls.attack_start",
+        "items.cannot_equip",
+    ] {
+        assert_eq!(named(id), 1, "{id}: {warnings:#?}");
+    }
+    // Defined, mapped elsewhere, optional, or with built-in English text.
+    for id in [
+        "settings.unsaved",
+        "settings.display_failed",
+        "settings.save_failed",
+        "hud.cmd.unavailable",
+        "items.money_text",
+    ] {
+        assert_eq!(named(id), 0, "{id}: {warnings:#?}");
+    }
+    let mut ids: Vec<_> = warnings.iter().map(|line| missing_string_id(line)).collect();
+    ids.dedup();
+    assert_eq!(ids.len(), warnings.len(), "{warnings:#?}");
+
+    // No strings in the default language: nothing to compare against.
+    fs::remove_file(input.join("strings/en/settings.toml")).unwrap();
+    put(
+        &input,
+        "strings/pt-br/settings.toml",
+        "settings.unsaved = 'Aplicar?'",
+    );
+    assert_eq!(
+        missing_string_warnings(&mut build(&input, &out)),
+        Vec::<String>::new()
+    );
+}
+
+// STR-004: a package that defines every string the first build named builds without a missing-string warning.
+#[test]
+fn str_004_build_is_quiet_when_every_shown_string_is_defined() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input");
+    let out = dir.path().join("out");
+    descriptor(&input, "base", "");
+    put(
+        &input,
+        "strings/en/settings.toml",
+        "settings.unsaved = 'Apply the changes?'",
+    );
+
+    let warnings = missing_string_warnings(&mut build(&input, &out));
+    let mut files = BTreeMap::<String, String>::new();
+    files.insert(
+        "settings".into(),
+        "settings.unsaved = 'Apply the changes?'\n".into(),
+    );
+    for warning in &warnings {
+        let id = missing_string_id(warning);
+        let namespace = id.split_once('.').unwrap().0;
+        files
+            .entry(namespace.into())
+            .or_default()
+            .push_str(&format!("{id:?} = 'Synthetic text'\n"));
+    }
+    assert!(
+        files["settings"].contains("settings.display_recovered"),
+        "{warnings:#?}"
+    );
+    for (namespace, source) in files {
+        put(&input, &format!("strings/en/{namespace}.toml"), source);
+    }
+    assert_eq!(
+        missing_string_warnings(&mut build(&input, &out)),
+        Vec::<String>::new()
+    );
+}
+
 #[test]
 fn t_str_06_overlay_replaces_one_namespace() {
     use cs_formats::strings;

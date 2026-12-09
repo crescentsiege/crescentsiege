@@ -299,10 +299,13 @@ impl Draft {
 
     fn reset(&mut self, store: &SettingsStore, key: &str) {
         if store.can_change(key)
-            && let Some(default) = store
-                .schema()
-                .get(key)
-                .and_then(|setting| setting.default.clone())
+            && let Some(default) = store.default_value(
+                key,
+                self.values
+                    .get("video.monitor")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            )
         {
             if key == BINDINGS {
                 self.binding_slots.clear();
@@ -2620,6 +2623,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+    use cs_platform::window::PixelSize;
     use cs_profile::engine::{engine_tables, profile_schema};
     use cs_ui::placement::UiScale;
     use std::time::Instant;
@@ -2864,6 +2868,102 @@ mod tests {
                 background: true,
             }
         );
+    }
+
+    /// One 3840 x 2160 panel at 150 % scale whose window takes every mode it is asked for.
+    struct Hidpi;
+
+    impl crate::settings::display::DisplayPlatform for Hidpi {
+        fn snapshot(&self) -> crate::settings::display::DisplaySnapshot {
+            use cs_platform::window::{DisplayCapabilities, MonitorInfo};
+            crate::settings::display::DisplaySnapshot {
+                monitors: vec![MonitorInfo {
+                    name: Some("Panel".into()),
+                    position: (0, 0),
+                    size: PixelSize::new(3840, 2160),
+                    work_area: None,
+                    scale_factor: 1.5,
+                    refresh_millihertz: Some(60_000),
+                    video_modes: Vec::new(),
+                    primary: true,
+                    current: true,
+                }],
+                capabilities: DisplayCapabilities {
+                    exclusive_fullscreen: true,
+                },
+                window_size: self.window_size(),
+            }
+        }
+
+        fn apply(&mut self, _: &crate::settings::display::Target, _: Option<[i32; 2]>) -> bool {
+            true
+        }
+
+        fn ready(&mut self, _: &crate::settings::display::Target, _: PixelSize) -> bool {
+            true
+        }
+
+        fn position(&self) -> Option<[i32; 2]> {
+            None
+        }
+
+        fn window_size(&self) -> PixelSize {
+            PixelSize::new(1920, 1080)
+        }
+
+        fn window_visible(&self) -> bool {
+            true
+        }
+    }
+
+    // SET-054, SET-020's `video.resolution` row (Q-1659): "defaults" sets a schema-default `video.resolution` in the
+    // draft at the size a reset applies, 1280 x 720 logical pixels on the draft's monitor once the monitors are
+    // known (the schema's 1280 x 720 before); a profile's default stays as it is.
+    #[test]
+    fn set_054_defaults_show_the_scaled_default_resolution() {
+        use cs_profile::{MANIFEST_ID, MemorySource};
+        let size =
+            |width: i64, height: i64| Value::Array(vec![Value::Integer(width), Value::Integer(height)]);
+        let profile = |settings: &str| {
+            let source = MemorySource::new()
+                .with(
+                    MANIFEST_ID,
+                    "name = 'defaults-test'\nversion = '1.0.0'\nprofile_api = '1.0'",
+                )
+                .with("profile/ui/settings.toml", settings);
+            Profile::load(&source, &profile_schema().unwrap(), &engine_tables().unwrap()).unwrap()
+        };
+        for (settings, before, after) in [
+            ("", size(1280, 720), size(1920, 1080)),
+            (
+                "[defaults]\n'video.resolution' = [1366, 768]",
+                size(1366, 768),
+                size(1366, 768),
+            ),
+        ] {
+            let profile = profile(settings);
+            let root = tempfile::tempdir().unwrap();
+            let mut store = SettingsStore::open(root.path(), &profile, false).unwrap();
+            store.install_profile(&profile);
+            let reset = |store: &SettingsStore| {
+                let mut draft = Draft::default();
+                draft.update(store);
+                assert!(draft.change(store, "video.resolution", size(1600, 900)));
+                draft.reset(store, "video.resolution");
+                assert!(matches!(draft.edits.get("video.resolution"), Some(Edit::Reset)));
+                draft.values.get("video.resolution").cloned()
+            };
+            assert_eq!(reset(&store), Some(before.clone()), "{settings:?}: no monitors");
+            let (_display, _) = crate::settings::display::Display::start(
+                &mut store,
+                None,
+                &mut Hidpi,
+                std::time::Duration::ZERO,
+            )
+            .unwrap();
+            assert_eq!(reset(&store), Some(after), "{settings:?}: at 150 %");
+            assert!(store.quit());
+        }
     }
 }
 

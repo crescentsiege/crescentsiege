@@ -6,7 +6,8 @@ use std::sync::{
 
 use cs_net::limits::chain;
 use cs_net::{
-    ConnectionHandle, Event, Inbound, Incoming, LimitsPhase, PreDecodeDecision, PreDecodeHook, TrySendError,
+    ConnectionHandle, Event, Inbound, Incoming, LimitsPhase, PreDecodeDecision, PreDecodeHook, SendOutcome,
+    TrySendError,
 };
 use cs_proto::{
     ClientMessage, CreateAccountResult, DisconnectReason, EntityId, Hello, HelloReject, HelloRejectReason,
@@ -68,6 +69,9 @@ pub(crate) struct SessionOutput {
     whisper_block: Arc<AtomicBool>,
     last_target_hp: Arc<Mutex<Option<(EntityId, u32)>>>,
     seal_visibility: Arc<Mutex<crate::zone::item_extras::records::Visibility>>,
+    /// A simulated full outbound queue (TST-007): unreliable messages are dropped.
+    #[cfg(feature = "test-hooks")]
+    full_for_test: Arc<AtomicBool>,
 }
 
 tokio::task_local! {
@@ -105,6 +109,14 @@ impl SessionOutput {
 
     pub(crate) fn count_interaction_drop(&self) {
         self.drops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Simulates a full outbound queue (`full`) or a drained one: while full, every unreliable
+    /// message is dropped as NET-032 drops it above half the queue's capacity; reliable ones are
+    /// queued as before.
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn set_full_for_test(&self, full: bool) {
+        self.full_for_test.store(full, Ordering::Relaxed);
     }
 
     /// A multi-page reply waits for queue space. The transport closes stalled connections.
@@ -198,6 +210,13 @@ impl SessionOutput {
     }
 
     pub(crate) fn send(&self, role: Role, message: ServerMessage) -> bool {
+        self.send_outcome(role, message).is_some()
+    }
+
+    /// Sends as [`Self::send`] does and says what became of `message`: `None` when it could not be
+    /// queued, `Some(Dropped)` when the transport dropped it as unreliable under load (NET-032,
+    /// MSG-066). A reply held for a landing counts as queued.
+    pub(crate) fn send_outcome(&self, role: Role, message: ServerMessage) -> Option<SendOutcome> {
         let mut message = Some(message);
         if LANDING_REPLIES
             .try_with(|replies| {
@@ -207,9 +226,13 @@ impl SessionOutput {
             })
             .is_ok()
         {
-            return true;
+            return Some(SendOutcome::Queued);
         }
-        let Some(message) = message else { return false };
+        let message = message?;
+        #[cfg(feature = "test-hooks")]
+        if !message.reliable() && self.full_for_test.load(Ordering::Relaxed) {
+            return Some(SendOutcome::Dropped);
+        }
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(next) = state_after_server_message(message.id(), role) {
             if next == SessionState::InWorld {
@@ -226,11 +249,14 @@ impl SessionOutput {
             .observe(&message);
         let mut records = records.into_iter();
         if after {
-            self.handle.try_send_with_grace(message).is_ok()
-                && records.all(|record| self.handle.try_send_with_grace(record).is_ok())
+            let outcome = self.handle.try_send_with_grace(message).ok()?;
+            records
+                .all(|record| self.handle.try_send_with_grace(record).is_ok())
+                .then_some(outcome)
+        } else if records.all(|record| self.handle.try_send_with_grace(record).is_ok()) {
+            self.handle.try_send_with_grace(message).ok()
         } else {
-            records.all(|record| self.handle.try_send_with_grace(record).is_ok())
-                && self.handle.try_send_with_grace(message).is_ok()
+            None
         }
     }
 
@@ -341,6 +367,8 @@ pub(super) async fn run(
             whisper_block: Arc::default(),
             last_target_hp: Arc::default(),
             seal_visibility: Arc::default(),
+            #[cfg(feature = "test-hooks")]
+            full_for_test: Arc::default(),
         },
         handle,
         world: None,
@@ -670,6 +698,8 @@ impl Session {
         let listed = extensions.list().to_vec();
         let sent = self.send(ServerMessage::HelloOk(cs_proto::HelloOk {
             extensions: listed,
+            // Q-1666: the login role's open registration; the world role never registers.
+            registration: request.role == Role::Login && self.service.login.open_registration(),
             ..self.service.hello.clone()
         }));
         // Only once HelloOk is queued: an extension message read before then is a protocol
@@ -819,8 +849,8 @@ impl Session {
         };
         if !self.send(ServerMessage::WorldTicket(WorldTicket {
             ticket: ticket.to_vec(),
-            host: world.config.address.clone(),
-            port: world.config.port,
+            host: world.config.ticket_host().to_owned(),
+            port: world.config.ticket_port(),
             expires_in: tickets.lifetime_secs(),
         })) {
             tickets.revoke(&ticket);

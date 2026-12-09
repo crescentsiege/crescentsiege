@@ -54,6 +54,16 @@ pub trait SessionPort {
         ))
     }
 
+    /// F8: hands the frame's outbox to the network side as one batch, in order (ENG-094), and returns each message's
+    /// destination and result, in the same order. A port that can take the batch at once overrides this; the
+    /// default hands each message to its own call.
+    fn send_batch(&mut self, batch: Vec<OutboxMessage>) -> Vec<(Destination, Result<(), SessionError>)> {
+        batch
+            .into_iter()
+            .map(|message| (message.destination(), send_one(self, message)))
+            .collect()
+    }
+
     fn close(&mut self, role: SessionRole);
 
     /// Returns the next queued event, if any, without waiting.
@@ -63,6 +73,95 @@ pub trait SessionPort {
     fn stats(&self, _role: SessionRole) -> Option<crate::net::NetStats> {
         None
     }
+}
+
+/// Hands one outbox message to the port's call for its kind.
+pub fn send_one<P: SessionPort + ?Sized>(port: &mut P, message: OutboxMessage) -> Result<(), SessionError> {
+    match message {
+        OutboxMessage::Front(role, message) => port.send(role, message),
+        OutboxMessage::World(message) => port.send_world(message),
+        OutboxMessage::M10(message) => port.send_m10(message),
+        OutboxMessage::M11(message) => port.send_m11(message),
+        OutboxMessage::M12(message) => port.send_m12(message),
+        OutboxMessage::M13(message) => port.send_m13(message),
+    }
+}
+
+/// One message of the frame's outbox (ENG-094), by the session call that hands it over.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OutboxMessage {
+    /// A front-end message on the role's connection.
+    Front(SessionRole, ClientMessage),
+    /// The in-world requests, on the world connection.
+    World(WorldRequest),
+    M10(crate::session::m10::ClientMessage),
+    M11(crate::session::m11::ClientMessage),
+    M12(crate::session::war::ClientMessage),
+    M13(crate::session::m13::ClientMessage),
+}
+
+/// Where an outbox message goes: what F8 does when the port refuses it depends on it (ENG-094).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Destination {
+    /// A front-end message: a refusal means the connection is lost.
+    Front(SessionRole),
+    /// An in-world request on the world connection.
+    World,
+}
+
+impl Destination {
+    pub fn role(self) -> SessionRole {
+        match self {
+            Self::Front(role) => role,
+            Self::World => SessionRole::World,
+        }
+    }
+}
+
+impl OutboxMessage {
+    pub fn destination(&self) -> Destination {
+        match self {
+            Self::Front(role, _) => Destination::Front(*role),
+            _ => Destination::World,
+        }
+    }
+
+    pub fn role(&self) -> SessionRole {
+        self.destination().role()
+    }
+
+    /// The message's type, as its group and variant (`world.ChatSend`), for ENG-094's refusal log.
+    pub fn kind(&self) -> String {
+        let (group, name) = match self {
+            Self::Front(_, message) => ("front", variant(message)),
+            Self::World(message) => ("world", variant(message)),
+            Self::M10(message) => ("m10", variant(message)),
+            Self::M11(message) => ("m11", variant(message)),
+            Self::M12(message) => ("m12", variant(message)),
+            Self::M13(message) => ("m13", variant(message)),
+        };
+        format!("{group}.{name}")
+    }
+}
+
+/// The variant name a derived `Debug` writes first, without formatting the fields.
+fn variant(message: &impl std::fmt::Debug) -> String {
+    struct Name(String);
+    impl std::fmt::Write for Name {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            for c in text.chars() {
+                if !(c.is_alphanumeric() || c == '_') {
+                    // Stop at the end of the name: the fields are not needed.
+                    return Err(std::fmt::Error);
+                }
+                self.0.push(c);
+            }
+            Ok(())
+        }
+    }
+    let mut name = Name(String::new());
+    let _ = std::fmt::Write::write_fmt(&mut name, format_args!("{message:?}"));
+    name.0
 }
 
 /// Immediate failure to start a session operation (GST-043, GST-061, GST-197).
@@ -133,8 +232,7 @@ impl FrontRuntime {
     ) -> Result<(), SessionError> {
         if self.world_connected && self.screen == Screen::World && self.pending_screen.is_none() {
             let reply = ItemRequest::Feature(&message).reply_key();
-            self.port.send_m13(message)?;
-            self.count_sent();
+            self.queue_message(OutboxMessage::M13(message))?;
             self.track_item_reply(reply);
             Ok(())
         } else {
@@ -142,7 +240,8 @@ impl FrontRuntime {
         }
     }
 
-    /// Sends a world request after the loading screen has handed control to the player.
+    /// Queues a world request after the loading screen has handed control to the player; F8 sends it (ENG-094).
+    /// A full outbox refuses it.
     pub fn send_world(&mut self, message: WorldRequest) -> Result<(), SessionError> {
         if self.world_connected && self.screen == Screen::World && self.pending_screen.is_none() {
             if self.in_social_room()
@@ -190,8 +289,7 @@ impl FrontRuntime {
                 _ => None,
             };
             let reply = ItemRequest::World(&message).reply_key();
-            self.port.send_world(message)?;
-            self.count_sent();
+            self.queue_message(OutboxMessage::World(message))?;
             self.track_item_reply(reply);
             if let Some(text) = keyword {
                 self.nqp_chat_keyword(&text);
@@ -241,7 +339,7 @@ impl FrontRuntime {
 
     pub(super) fn close_session(&mut self, role: SessionRole) {
         self.port.close(role);
-        self.outbox.retain(|(destination, _)| *destination != role);
+        self.outbox.drop_role(role);
         match role {
             SessionRole::Login => self.login_connected = false,
             SessionRole::World => {
@@ -256,15 +354,50 @@ impl FrontRuntime {
         }
     }
 
-    pub(super) fn flush_outbox(&mut self) {
-        for (role, message) in std::mem::take(&mut self.outbox) {
-            if self.port.send(role, message).is_err() {
-                tracing::warn!(?role, "front-end send failed");
-                self.connection_closed(role);
-            } else {
-                self.count_sent();
-            }
+    /// Adds `message` to the frame's outbox after those produced before it (ENG-094), or refuses it when the outbox
+    /// holds `engine.send_batch_max` messages. Outside a frame (a driver acting between frames) there is no F8 to
+    /// wait for: the outbox is handed over at once and the port's answer to this message returned.
+    pub(crate) fn queue_message(&mut self, message: OutboxMessage) -> Result<(), SessionError> {
+        self.outbox.push(message, self.time.now)?;
+        if self.frame_open {
+            return Ok(());
         }
+        self.flush_outbox().unwrap_or(Ok(()))
+    }
+
+    /// A front-end message for `role`'s connection, through the frame's outbox. A screen whose message is refused
+    /// leaves that step to its own timeouts.
+    pub(super) fn queue_front(
+        &mut self,
+        role: SessionRole,
+        message: ClientMessage,
+    ) -> Result<(), SessionError> {
+        self.queue_message(OutboxMessage::Front(role, message))
+    }
+
+    /// F8: hands the whole outbox to the port as one batch, in order (ENG-094); returns the port's answer to the
+    /// last message, if there was one. A front-end message the port refuses means its connection is lost; an
+    /// in-world request it refuses is dropped (the transport's own queue reports a stall, ENG-095).
+    pub(super) fn flush_outbox(&mut self) -> Option<Result<(), SessionError>> {
+        let batch = self.outbox.take();
+        if batch.is_empty() {
+            return None;
+        }
+        let mut last = None;
+        for (destination, result) in self.port.send_batch(batch) {
+            match (&result, destination) {
+                (Ok(()), _) => self.count_sent(),
+                (Err(_), Destination::Front(role)) => {
+                    tracing::warn!(?role, "front-end send failed");
+                    self.connection_closed(role);
+                }
+                (Err(error), Destination::World) => {
+                    tracing::debug!(%error, "world request not sent");
+                }
+            }
+            last = Some(result);
+        }
+        last
     }
 
     /// Returns true if the port had no more events ready to process.
@@ -397,7 +530,7 @@ impl FrontRuntime {
             SessionRole::Login => self.login_connected = true,
             SessionRole::World => self.world_connected = true,
         }
-        self.outbox.push((
+        let _ = self.queue_front(
             role,
             ClientMessage::Hello {
                 protocol: [1, 0],
@@ -414,7 +547,7 @@ impl FrontRuntime {
                 realm: self.options.realm.clone(),
                 role,
             },
-        ));
+        );
     }
 
     fn connection_closed(&mut self, role: SessionRole) {
@@ -443,13 +576,19 @@ impl FrontRuntime {
                 content_release,
                 release_hash,
                 motd,
+                registration,
                 ..
-            } => self.login_hello(
-                role,
-                content_release,
-                release_hash,
-                motd.as_ref().map(|id| id.as_str()),
-            ),
+            } => {
+                if role == SessionRole::Login {
+                    self.hello_registration = Some(registration);
+                }
+                self.login_hello(
+                    role,
+                    content_release,
+                    release_hash,
+                    motd.as_ref().map(|id| id.as_str()),
+                );
+            }
             HelloReject { reason, .. } => self.hello_refused(role, reason),
             LoginOk { account_id, gm_level } => {
                 if let Err(error) = self.settings.store.login_ok(account_id) {

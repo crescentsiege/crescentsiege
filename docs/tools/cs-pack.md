@@ -293,6 +293,11 @@ original stored size. [Package manifest format](../formats/package-manifest.md)
   A package manifest hash or a hash used by any `client` or `both` asset
   stays public. Keep the file private and use it to exclude blobs from the
   public upload. Use a separate output directory for each release.
+  When the release has strings, it warns about each string every published
+  package set must define that the default language lacks, naming the
+  source file that would hold it: `server.shutdown_countdown` (argument
+  `{seconds}`), the text of the server's shutdown countdown notice
+  (OPS-030A). The warning does not stop the release.
 - `cs-pack sign <release-file> --key <secret.pem> [--key <secret.pem> ...]`
   signs the exact release-file bytes. It adds signatures to the sibling
   `.sig` file and replaces the entries for keys supplied again.

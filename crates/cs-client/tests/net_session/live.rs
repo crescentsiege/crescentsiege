@@ -894,6 +894,7 @@ async fn t_msg_04_30_43_53_55_62_63_world_loading_delivers_items_skills_m10_war_
                 release_hash: served_hash.to_vec(),
                 motd: None,
                 extensions: Vec::new(),
+                registration: true,
             }))
             .unwrap();
         assert!(matches!(

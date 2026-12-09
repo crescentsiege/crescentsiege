@@ -308,3 +308,94 @@ fn srv_002_character_commands_list_rename_and_move_and_migrate_reports_the_schem
     let state = ctx.storage.load_character(id).unwrap().unwrap().state;
     assert_eq!((state.position, state.heading), ([9.0, 0.0, 9.0], 0.5));
 }
+
+/// SRV-002 (Q-1676): `account create --generate-password` makes up a password from the CSPRNG
+/// that meets the configured rules, prints it once after the usual line, and stores it so that
+/// it verifies. Two passwords are never the same.
+#[test]
+fn srv_002_account_create_generates_a_password_that_meets_the_rules_and_prints_it_once() {
+    use cs_storage::PasswordRule;
+
+    let readable = |password: &str| {
+        password
+            .bytes()
+            .all(|byte| byte == b'-' || (byte.is_ascii_alphanumeric() && !b"0Oo1lI".contains(&byte)))
+    };
+    let default = account::generate_password(&PasswordRule::default()).unwrap();
+    assert_eq!(default.len(), 23);
+    assert_eq!(default.matches('-').count(), 3);
+    assert!(
+        default.split('-').all(|group| group.len() == 5),
+        "{}",
+        default.as_str()
+    );
+    assert!(readable(&default));
+    let strict = PasswordRule {
+        require_uppercase: true,
+        require_lowercase: true,
+        require_digit: true,
+        require_symbol: true,
+        ..PasswordRule::default()
+    };
+    for _ in 0..200 {
+        assert!(
+            strict
+                .validate(&account::generate_password(&strict).unwrap())
+                .is_ok()
+        );
+    }
+    for (min_bytes, max_bytes) in [(40, 128), (8, 12), (23, 23)] {
+        let rule = PasswordRule {
+            min_bytes,
+            max_bytes,
+            ..strict.clone()
+        };
+        let password = account::generate_password(&rule).unwrap();
+        assert!(rule.validate(&password).is_ok(), "{min_bytes}..={max_bytes}");
+        assert!(readable(&password));
+    }
+    // Rules no generated password can meet are refused, without a password in the message.
+    let impossible = PasswordRule {
+        min_bytes: 10,
+        max_bytes: 5,
+        ..PasswordRule::default()
+    };
+    assert!(account::generate_password(&impossible).is_err());
+    assert_ne!(
+        account::generate_password(&PasswordRule::default()).unwrap(),
+        account::generate_password(&PasswordRule::default()).unwrap()
+    );
+
+    let clock = ManualClock::new(NOW);
+    let storage = SqliteStorage::open_in_memory(StorageConfig::default(), Arc::new(clock.clone())).unwrap();
+    let ctx = context(storage, &clock, AdminCommand::AccountWrite);
+    let mut out = Vec::new();
+    let created = account::create_generated(&ctx, "Invitee", &mut out).unwrap();
+    let out = text(out);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 2, "{out}");
+    assert_eq!(
+        lines[0],
+        format!("created account id={} name=Invitee", created.id)
+    );
+    let printed = lines[1].strip_prefix("password: ").unwrap();
+    assert_eq!(printed.len(), 23);
+    let hash = ctx
+        .storage
+        .get_account_password_hash(created.id)
+        .unwrap()
+        .unwrap();
+    assert!(password::verify(printed, &hash).unwrap());
+    // A name the rules refuse creates nothing and makes up no password.
+    let mut out = Vec::new();
+    assert!(account::create_generated(&ctx, "no", &mut out).is_err());
+    assert!(out.is_empty());
+
+    // On a running server the password is made up on the operator's side and sent as typed.
+    let (request, password) = account::generated_create_request("Remote".into(), &strict).unwrap();
+    assert!(strict.validate(&password).is_ok());
+    assert!(!request.describe().contains(password.as_str()));
+    assert!(
+        matches!(&request, crate::ops::protocol::Request::AccountCreate { name, .. } if name == "Remote")
+    );
+}

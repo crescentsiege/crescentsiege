@@ -349,20 +349,50 @@ fn check_action(at: &Check<'_>, action: &str, windows: &WindowRegistry) -> Check
     Ok(())
 }
 
-const MESSAGE_ROLES: &[&str] = &[
-    "display_confirm",
-    "display_failed",
-    "display_recovered",
-    "restart_needed",
-    "unsaved",
-    "binding_conflict",
-    "binding_reserved",
-    "file_reset",
-    "crash_found",
-    "save_failed",
-    "screenshot_saved",
-    "screenshot_failed",
+/// One SET-064 message role, named without its `settings.` prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MessageRole {
+    pub name: &'static str,
+    /// An optional line prints nothing when its string is undefined (HUD-003).
+    pub optional: bool,
+}
+
+const fn role(name: &'static str, optional: bool) -> MessageRole {
+    MessageRole { name, optional }
+}
+
+/// SET-064's message roles.
+pub const MESSAGE_ROLES: &[MessageRole] = &[
+    role("display_confirm", false),
+    role("display_failed", false),
+    role("display_recovered", false),
+    role("restart_needed", false),
+    role("unsaved", false),
+    role("binding_conflict", false),
+    role("binding_reserved", false),
+    role("file_reset", false),
+    role("crash_found", false),
+    role("save_failed", true),
+    role("screenshot_saved", true),
+    role("screenshot_failed", true),
 ];
+
+/// SET-040: the string ID a settings message role shows. `messages` may name the role with or without its
+/// `settings.` prefix; an unmapped role uses `settings.<role>`.
+pub fn message_id(profile: &Profile, role: &str) -> String {
+    let full = format!("settings.{}", role.strip_prefix("settings.").unwrap_or(role));
+    profile
+        .settings()
+        .and_then(|settings| settings.document.get("messages"))
+        .and_then(Value::as_table)
+        .and_then(|messages| {
+            messages
+                .get(&full)
+                .or_else(|| messages.get(&full["settings.".len()..]))
+        })
+        .and_then(Value::as_str)
+        .map_or(full, str::to_owned)
+}
 
 fn validate_ui(root: &Check<'_>, doc: &Table, schema: &Schema, windows: &WindowRegistry) -> Checked<()> {
     if let Some(value) = doc.get("resolution_filter") {
@@ -409,7 +439,7 @@ fn validate_ui(root: &Check<'_>, doc: &Table, schema: &Schema, windows: &WindowR
         for (role, value) in at.table(value)? {
             let key = role.strip_prefix("settings.").unwrap_or(role);
             at.at(role).require(
-                MESSAGE_ROLES.contains(&key) && seen.insert(key),
+                MESSAGE_ROLES.iter().any(|known| known.name == key) && seen.insert(key),
                 "unknown or repeated settings message role",
             )?;
             at.at(role).text(value)?;

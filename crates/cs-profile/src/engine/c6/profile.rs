@@ -8,6 +8,15 @@ const U8: i64 = u8::MAX as i64;
 const U16: i64 = u16::MAX as i64;
 const U32: i64 = u32::MAX as i64;
 
+/// NQS-051 and NQS-070 (Q-1669): the quest record status names that `quests.offer_requires.status` and
+/// `entities.quest_state_bits.status` take.
+pub(crate) const QUEST_STATUS_NAMES: &[&str] = &["available", "active", "ready", "done"];
+
+/// The value type of a quest record status name ([`QUEST_STATUS_NAMES`]).
+pub(crate) fn quest_status() -> ValueType {
+    names(QUEST_STATUS_NAMES)
+}
+
 pub(crate) const QUESTS_PARTY_GROUP: &str = "quests_party";
 pub(crate) const QUESTS_PARTY_SHARED_FILE: &str = "profile/quests_party.toml";
 pub(crate) const QUESTS_PARTY_WORLD_FILE: &str = "profile/world/quests_party.toml";
@@ -192,10 +201,7 @@ pub fn register_profile(schema: &mut ProfileSchema) -> Result<(), RegisterError>
     bind(
         "quests.offer_requires",
         optional(record(
-            &[
-                ("quest", ValueType::int(1, U32)),
-                ("status", names(&["available", "active", "ready", "done"])),
-            ],
+            &[("quest", ValueType::int(1, U32)), ("status", quest_status())],
             &[],
         )),
         ProfileValue::Unset,

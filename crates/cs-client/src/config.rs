@@ -145,9 +145,9 @@ pub fn registry() -> Result<Registry, config::Error> {
     )
 }
 
-// ENG-048, ENG-068, ENG-070, ENG-092: the frame thread's F3 and F4 limits and its late-sound limit (ENG-140), read
-// by `frame_limits` and `ClientSettings::from_config`.
-fn frame_keys() -> [Key; 8] {
+// ENG-048, ENG-068, ENG-070, ENG-092, ENG-094: the frame thread's F3, F4 and F8 limits and its late-sound limit
+// (ENG-140), read by `frame_limits` and `ClientSettings::from_config`.
+fn frame_keys() -> [Key; 9] {
     [
         Key::new(
             "engine",
@@ -208,6 +208,13 @@ fn frame_keys() -> [Key; 8] {
             "Seconds after its request within which a sound whose asset was not ready still starts; later, it is \
              dropped and counted (ENG-068).",
         ),
+        Key::new(
+            "engine",
+            "send_batch_max",
+            Kind::Integer(16..=4_096),
+            "256",
+            "Messages a frame's outbox holds for F8's batch; one beyond is refused to its sender (ENG-094).",
+        ),
     ]
 }
 
@@ -230,6 +237,8 @@ fn frame_limits(cfg: &Config) -> Result<FrameLimits, String> {
         sound_late_max: seconds_to_duration(get_float(cfg, "engine.sound_late_max")?),
         upload: mib("render.upload_budget_mib")?,
         upload_loading: mib("engine.upload_loading_mib")?,
+        send_batch_max: u32::try_from(get_integer(cfg, "engine.send_batch_max")?)
+            .map_err(|_| "engine.send_batch_max out of range".to_owned())?,
     })
 }
 
@@ -295,8 +304,8 @@ fn net_config(cfg: &Config) -> Result<NetConfig, String> {
     })
 }
 
-// ENG-061, ENG-062, ENG-065: the asset manager's keep time, entry limit and memory budgets (ENG-140), read by
-// `asset_config`.
+// ENG-061, ENG-062, ENG-065: the asset manager's keep time, entry limit and memory budgets (ENG-140), and PKG-073's
+// largest asset (Q-1657), read by `asset_config`.
 fn asset_keys() -> impl Iterator<Item = Key> {
     [
         Key::new(
@@ -313,6 +322,14 @@ fn asset_keys() -> impl Iterator<Item = Key> {
             "131072",
             "Asset entries the asset manager holds at most; a request for a new one beyond it fails with `limit` \
              (ENG-065).",
+        ),
+        Key::new(
+            "assets",
+            "max_asset_mib",
+            Kind::Integer(1..=256),
+            "256",
+            "MiB the largest asset of any kind may hold uncompressed; a larger one fails with `limit` before it is \
+             read (PKG-073, ENG-055). At most the release's own limit, 256 MiB.",
         ),
     ]
     .into_iter()
@@ -391,9 +408,12 @@ fn asset_config(cfg: &Config) -> Result<AssetConfig, String> {
     let keep = seconds_to_duration(get_float(cfg, "assets.keep_s")?);
     let max_entries = usize::try_from(get_integer(cfg, "assets.max_entries")?)
         .map_err(|_| "assets.max_entries out of range".to_owned())?;
+    let max_asset_mib = u64::try_from(get_integer(cfg, "assets.max_asset_mib")?)
+        .map_err(|_| "assets.max_asset_mib out of range".to_owned())?;
     let mut config = AssetConfig::default()
         .with_keep(keep)
-        .with_max_entries(max_entries);
+        .with_max_entries(max_entries)
+        .with_max_asset_bytes(max_asset_mib.saturating_mul(cs_engine::assets::manager::MIB));
     for (name, _, _, budget) in MEMORY_KEYS {
         let key = format!("memory.{name}");
         let mib = u64::try_from(get_integer(cfg, &key)?).map_err(|_| format!("{key} out of range"))?;
@@ -441,7 +461,8 @@ pub struct ClientSettings {
     pub frame_limits: FrameLimits,
     /// How long F3 may wait in a loading context, `engine.loading_wait_ms` (ENG-070).
     pub loading_wait: Duration,
-    /// The asset manager's keep time, entry limit and budgets: `assets.*` and `memory.*_mib` (ENG-061 to ENG-065).
+    /// The asset manager's keep time, entry limit, budgets and largest asset: `assets.*` and `memory.*_mib` (ENG-061
+    /// to ENG-065, PKG-073).
     pub assets: AssetConfig,
 }
 
@@ -860,9 +881,10 @@ mod tests {
         }
     }
 
-    /// ENG-048, ENG-070, ENG-092, ENG-140: F3's apply budgets, its upload budgets (`engine.upload_loading_mib`, and
-    /// REN-003's `render.upload_budget_mib` in play) and loading wait and F4's dispatch limits load with their
-    /// defaults, accept their range ends, and refuse values outside them at start-up.
+    /// ENG-048, ENG-070, ENG-092, ENG-094, ENG-140: F3's apply budgets, its upload budgets
+    /// (`engine.upload_loading_mib`, and REN-003's `render.upload_budget_mib` in play) and loading wait, F4's dispatch
+    /// limits and F8's outbox cap (`engine.send_batch_max`) load with their defaults, accept their range ends, and
+    /// refuse values outside them at start-up.
     #[test]
     fn eng_140_frame_limit_keys_have_their_defaults_and_ranges() {
         let defaults = load(&[]).unwrap();
@@ -875,6 +897,7 @@ mod tests {
             sound_late_max: Duration::from_millis(500),
             upload: 32 * MIB,
             upload_loading: 256 * MIB,
+            send_batch_max: 256,
         };
         assert_eq!(defaults.frame_limits, expected);
         assert_eq!(defaults.frame_limits.upload, defaults.render.upload_budget);
@@ -892,6 +915,7 @@ mod tests {
                     "engine.dispatch_loading_ms=0.1",
                     "engine.upload_loading_mib=8",
                     "render.upload_budget_mib=1",
+                    "engine.send_batch_max=16",
                 ],
                 FrameLimits {
                     apply: Duration::from_micros(100),
@@ -902,6 +926,7 @@ mod tests {
                     sound_late_max: Duration::from_millis(500),
                     upload: MIB,
                     upload_loading: 8 * MIB,
+                    send_batch_max: 16,
                 },
                 Duration::from_millis(1),
             ),
@@ -915,6 +940,7 @@ mod tests {
                     "engine.dispatch_loading_ms=100",
                     "engine.upload_loading_mib=4096",
                     "render.upload_budget_mib=1024",
+                    "engine.send_batch_max=4096",
                 ],
                 FrameLimits {
                     apply: Duration::from_millis(50),
@@ -925,6 +951,7 @@ mod tests {
                     sound_late_max: Duration::from_millis(500),
                     upload: 1_024 * MIB,
                     upload_loading: 4_096 * MIB,
+                    send_batch_max: 4_096,
                 },
                 Duration::from_millis(100),
             ),
@@ -950,6 +977,9 @@ mod tests {
             "engine.upload_loading_mib=7",
             "engine.upload_loading_mib=4097",
             "engine.upload_loading_mib=16.5",
+            "engine.send_batch_max=15",
+            "engine.send_batch_max=4097",
+            "engine.send_batch_max=256.5",
         ] {
             let error = load(&[value]).unwrap_err();
             let key = value.split('=').next().unwrap_or_default();
@@ -1023,15 +1053,16 @@ mod tests {
         }
     }
 
-    /// ENG-061, ENG-062, ENG-065, ENG-140: `assets.keep_s`, `assets.max_entries` and the eleven `memory.*_mib`
-    /// keys load with their defaults into the asset manager's limits, accept their range ends, and refuse values
-    /// outside them at start-up.
+    /// ENG-061, ENG-062, ENG-065, ENG-140, PKG-073: `assets.keep_s`, `assets.max_entries`, `assets.max_asset_mib`
+    /// and the eleven `memory.*_mib` keys load with their defaults into the asset manager's limits, accept their range
+    /// ends, and refuse values outside them at start-up.
     #[test]
     fn eng_140_asset_and_memory_keys_have_their_defaults_and_ranges() {
         let defaults = load(&[]).unwrap().assets;
         assert_eq!(defaults, AssetConfig::default());
         assert_eq!(defaults.keep(), Duration::from_secs(10));
         assert_eq!(defaults.max_entries(), 131_072);
+        assert_eq!(defaults.max_asset_bytes(), 256 << 20);
         for budget in Budget::ALL {
             assert_eq!(
                 defaults.budget(budget),
@@ -1049,16 +1080,21 @@ mod tests {
             .collect();
         assert_eq!(names.len(), Budget::ALL.len());
 
-        let low: Vec<String> = ["assets.keep_s=0", "assets.max_entries=4096"]
-            .into_iter()
-            .map(str::to_owned)
-            .chain(names.iter().map(|key| format!("{key}=16")))
-            .collect();
+        let low: Vec<String> = [
+            "assets.keep_s=0",
+            "assets.max_entries=4096",
+            "assets.max_asset_mib=1",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .chain(names.iter().map(|key| format!("{key}=16")))
+        .collect();
         let low = load(&low.iter().map(String::as_str).collect::<Vec<_>>())
             .unwrap()
             .assets;
         assert_eq!(low.keep(), Duration::ZERO);
         assert_eq!(low.max_entries(), 4_096);
+        assert_eq!(low.max_asset_bytes(), 1 << 20);
         let high: Vec<String> = ["assets.keep_s=600", "assets.max_entries=1048576"]
             .into_iter()
             .map(str::to_owned)
@@ -1087,6 +1123,8 @@ mod tests {
             "assets.max_entries=4095".to_owned(),
             "assets.max_entries=1048577".to_owned(),
             "assets.max_entries=5000.5".to_owned(),
+            "assets.max_asset_mib=0".to_owned(),
+            "assets.max_asset_mib=257".to_owned(),
         ];
         for key in &names {
             refused.push(format!("{key}=15"));
@@ -1138,8 +1176,10 @@ mod tests {
             "engine.dispatch_max",
             "engine.dispatch_ms",
             "engine.dispatch_loading_ms",
+            "engine.send_batch_max",
             "assets.keep_s",
             "assets.max_entries",
+            "assets.max_asset_mib",
             "memory.texture_mib",
             "memory.mesh_mib",
             "memory.character_mib",

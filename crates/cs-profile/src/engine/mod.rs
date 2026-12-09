@@ -29,6 +29,7 @@ pub mod merchant_tables;
 pub mod npcs;
 mod profile_fields;
 pub mod render;
+pub mod required_strings;
 pub mod server;
 pub mod settings;
 pub mod skill_server;

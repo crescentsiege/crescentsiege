@@ -1620,3 +1620,542 @@ async fn msg_152_extras_and_item_requests_share_one_seq_space_and_arrival_order(
     );
     f.end().await;
 }
+
+/// Every message in `seen`, in order: the item extras messages, what a cast sends and the results
+/// with what MSG-157 orders them by, anything else by its name.
+fn extras_orders(seen: &[ServerMessage]) -> Vec<String> {
+    seen.iter()
+        .map(|message| match message {
+            ServerMessage::SkillFire(fire) => format!("fire {} {:?}", fire.skill, fire.seq),
+            ServerMessage::SkillEffect(effect) => format!("effect {}", effect.skill),
+            ServerMessage::SkillFailed(failed) => format!("failed {:?} {:?}", failed.seq, failed.code),
+            ServerMessage::FormChoiceOpen(open) => format!("form open {}", open.list),
+            ServerMessage::FormChoiceClose(close) => format!("form close {:?}", close.reason),
+            ServerMessage::FortuneOpen(open) => format!("fortune open {}", open.cards),
+            ServerMessage::FortuneCard(card) => format!("card {}", card.fortune),
+            ServerMessage::FortuneClose(close) => format!("fortune close {:?}", close.reason),
+            ServerMessage::InventoryUpdate(update) => format!("inventory {:?}", update.reason),
+            ServerMessage::SealCandidates(candidates) => format!("candidates {:?}", candidates.mode),
+            ServerMessage::SealRecords(records) => format!(
+                "records {} {:?} {:?}",
+                records.full,
+                records.records.iter().map(|row| row.serial).collect::<Vec<_>>(),
+                records.removed
+            ),
+            ServerMessage::SealInfo(info) => format!("info {}", info.serial),
+            ServerMessage::ItemResult(result) => format!("result {} {:?}", result.seq, result.code),
+            other => {
+                let text = format!("{other:?}");
+                text.split('(').next().unwrap_or_default().to_owned()
+            }
+        })
+        .collect()
+}
+
+/// The messages `bot` was sent up to the `ItemResult` of `seq` and through a zone round trip
+/// after it, by [`extras_orders`].
+async fn orders(bot: &mut Bot, entity: EntityId, seq: u16) -> Vec<String> {
+    let mut seen = until(
+        bot,
+        |message| matches!(message, ServerMessage::ItemResult(result) if result.seq == seq),
+    )
+    .await;
+    seen.extend(zone_barrier(bot, entity).await);
+    extras_orders(&seen)
+}
+
+/// T-MSG-75 (MSG-154, MSG-158): a dead character's six answered requests (`FormChoose`,
+/// `FortuneDraw`, `FortuneAccept`, `SealList`, `SealCharacter`, `UnsealCharacter`) each get
+/// exactly one `ItemResult { dead }` with their seq, in arrival order; `SealInfoRequest` is
+/// handled as usual (`SealInfo`, then `ok`), and both closes are handled without a reply. The
+/// death ended the form choice and the fortune (`dead`), so once alive again their tokens are
+/// `stale`; a zone change ends a second pair of sessions without a message on either side, and
+/// their tokens are `stale` after it too.
+#[tokio::test]
+async fn t_msg_75_dead_extras_requests_answer_dead_and_tokens_go_stale_after_death_and_zone_change() {
+    use cs_bot::proto::{SealCharacter, SealInfoRequest, SealList, SealMode, UnsealCharacter};
+    let _timed = Timed::start("t_msg_75");
+    let mut f = Fixture::new(true, false, false).await;
+    let (sealed_at, sealed) = seals::make_seal(&mut f).await;
+    let actor = f.actor;
+    f.menu(0).await;
+    let fortune = f.fortune_open().await;
+    let choice = f.form_open().await;
+    // The cast's own `GmResult` is still unread: the kill's is the one that names Kestrel.
+    f.a.gm_command("kill Kestrel").unwrap();
+    let mut seen = until(
+        &mut f.a,
+        |message| matches!(message, ServerMessage::GmResult(result) if result.text == "killed Kestrel"),
+    )
+    .await;
+    seen.extend(session_barrier(&mut f.a).await);
+    let seen = extras_orders(&seen);
+    let ends = extras_orders(&zone_barrier(&mut f.b, f.observer).await);
+    assert!(
+        !ends
+            .iter()
+            .any(|kind| kind.starts_with("form") || kind.starts_with("fortune"))
+    );
+    let closes: Vec<_> = seen
+        .iter()
+        .filter(|kind| kind.starts_with("form close") || kind.starts_with("fortune close"))
+        .collect();
+    assert_eq!(closes, ["form close Dead", "fortune close Dead"], "{seen:?}");
+
+    let (scroll_at, scroll) = scroll();
+    let requests = [
+        ClientMessage::FormChoose(FormChoose {
+            seq: 30,
+            token: choice.token,
+            row: 4,
+        }),
+        ClientMessage::FortuneDraw(FortuneDraw {
+            seq: 31,
+            token: fortune.token,
+            pick: 0,
+        }),
+        ClientMessage::FormChoiceClose(FormChoiceClose {
+            token: choice.token,
+            reason: FormChoiceCloseReason::Closed,
+        }),
+        ClientMessage::FortuneAccept(FortuneAccept {
+            seq: 32,
+            token: fortune.token,
+        }),
+        ClientMessage::SealList(SealList {
+            seq: 33,
+            mode: SealMode::Unseal,
+            at: sealed_at.clone(),
+            serial: sealed,
+        }),
+        ClientMessage::FortuneClose(FortuneClose {
+            token: fortune.token,
+            reason: FortuneCloseReason::Closed,
+        }),
+        ClientMessage::SealCharacter(SealCharacter {
+            seq: 34,
+            at: scroll_at,
+            serial: scroll,
+            character: f.other.0,
+            name: "Falcon".into(),
+            code: "secret123".into(),
+        }),
+        ClientMessage::UnsealCharacter(UnsealCharacter {
+            seq: 35,
+            at: sealed_at.clone(),
+            serial: sealed,
+            slot: 2,
+        }),
+        ClientMessage::SealInfoRequest(SealInfoRequest {
+            seq: 36,
+            serial: sealed,
+        }),
+    ];
+    for request in requests {
+        f.a.send(request).unwrap();
+    }
+    let mut seen = until(
+        &mut f.a,
+        |message| matches!(message, ServerMessage::ItemResult(result) if result.seq == 36),
+    )
+    .await;
+    seen.extend(session_barrier(&mut f.a).await);
+    assert_eq!(
+        extras_orders(&seen),
+        [
+            "result 30 Dead",
+            "result 31 Dead",
+            "result 32 Dead",
+            "result 33 Dead",
+            "result 34 Dead",
+            "result 35 Dead",
+            &format!("info {sealed}"),
+            "result 36 Ok",
+        ]
+    );
+
+    // Alive again, the ended sessions' tokens are stale.
+    f.a.respawn_request().unwrap();
+    receive(&mut f.a, |message| matches!(message, ServerMessage::Respawn(_))).await;
+    // The respawn's own updates, before the requests.
+    zone_barrier(&mut f.a, actor).await;
+    let stale = async |f: &mut Fixture, entity: EntityId, choice: u32, fortune: u32, seq: u16| {
+        f.a.form_choose(FormChoose {
+            seq,
+            token: choice,
+            row: 4,
+        })
+        .unwrap();
+        f.a.fortune_draw(FortuneDraw {
+            seq: seq + 1,
+            token: fortune,
+            pick: 0,
+        })
+        .unwrap();
+        f.a.fortune_accept(FortuneAccept {
+            seq: seq + 2,
+            token: fortune,
+        })
+        .unwrap();
+        assert_eq!(
+            orders(&mut f.a, entity, seq + 2).await,
+            [
+                format!("result {seq} Stale"),
+                format!("result {} Stale", seq + 1),
+                format!("result {} Stale", seq + 2),
+            ]
+        );
+    };
+    stale(&mut f, actor, choice.token, fortune.token, 40).await;
+
+    // A zone change ends a new form choice and fortune without a message on either side.
+    f.world.server().set_fortune_time_for_test(50_000 * SECS_PER_DAY);
+    gm_ok(&mut f.a, "goto 1 4 4").await;
+    f.menu(0).await;
+    let fortune = f.fortune_open().await;
+    let choice = f.form_open().await;
+    f.a.gm_command("zone 2").unwrap();
+    let ServerMessage::ZoneChange(change) = receive(&mut f.a, |message| {
+        matches!(
+            message,
+            ServerMessage::ZoneChange(_) | ServerMessage::FormChoiceClose(_) | ServerMessage::FortuneClose(_)
+        )
+    })
+    .await
+    else {
+        panic!("the zone change ended a session with a message")
+    };
+    f.a.send(ClientMessage::ZoneReady(cs_bot::proto::ZoneReady {
+        zone: change.zone,
+    }))
+    .unwrap();
+    let mut seen = until(&mut f.a, |message| {
+        matches!(message, ServerMessage::ZoneEntered(_))
+    })
+    .await;
+    seen.extend(session_barrier(&mut f.a).await);
+    assert!(
+        !extras_orders(&seen)
+            .iter()
+            .any(|kind| kind.starts_with("form") || kind.starts_with("fortune")),
+        "{seen:#?}"
+    );
+    // The client's closes naming the ended sessions are ignored; the requests are stale.
+    f.a.form_choice_close(FormChoiceClose {
+        token: choice.token,
+        reason: FormChoiceCloseReason::Closed,
+    })
+    .unwrap();
+    f.a.fortune_close(FortuneClose {
+        token: fortune.token,
+        reason: FortuneCloseReason::Closed,
+    })
+    .unwrap();
+    stale(&mut f, actor, choice.token, fortune.token, 50).await;
+    f.end().await;
+}
+
+/// T-MSG-76 (MSG-155 to MSG-157): the whole message order of each item extras request, as
+/// MSG-157 words it. A form choice: the cast's effect then `FormChoiceOpen`; a choice refused at
+/// the cast `SkillFailed` (no seq) then `failed`; a choice the skill messages (no seq), the cost's
+/// `InventoryUpdate { skill }`, then `ok`. A fortune opened from a menu: `FortuneOpen` in place of
+/// the menu's answer; the draw `FortuneCard` then `ok`; the accept the skill messages then `ok`.
+/// A seal: `SealCandidates` then `ok`; `InventoryUpdate { seal }`, the new record, then `ok`.
+/// Information: `SealInfo` then `ok`, refused only the result. A release: `InventoryUpdate {
+/// seal }`, `SealRecords { removed }`, then `ok`. MSG-156: a login's full records come before its
+/// first `Inventory`; a trade partner and a stall browser get the record before the offer and the
+/// contents that show the sealed item, and its removal when they no longer see it. MSG-155: the
+/// other player sees none of the actor's extras messages.
+#[tokio::test]
+async fn t_msg_76_item_extras_replies_and_seal_records_match_the_message_orders() {
+    use cs_bot::proto::{
+        SealCharacter, SealInfoRequest, SealList, SealMode, StallAdd, StallBrowse, StallOpen, StallStart,
+        TradeOffer, TradePhase, UnsealCharacter,
+    };
+    let _timed = Timed::start("t_msg_76");
+    let mut f = Fixture::new(true, false, false).await;
+    let actor = f.actor;
+
+    // Form choice: the cast's effect, then the choice opens (the GM command's reply aside).
+    f.a.gm_command("cast 601").unwrap();
+    let mut seen = until(&mut f.a, |message| matches!(message, ServerMessage::GmResult(_))).await;
+    seen.extend(zone_barrier(&mut f.a, actor).await);
+    let opened = seen.iter().find_map(|message| match message {
+        ServerMessage::FormChoiceOpen(open) => Some(open.token),
+        _ => None,
+    });
+    let kinds: Vec<_> = extras_orders(&seen)
+        .into_iter()
+        .filter(|kind| kind != "GmResult")
+        .collect();
+    assert_eq!(kinds, ["fire 601 None", "effect 601", "form open 4"], "{seen:#?}");
+    let token = opened.unwrap();
+    // Refused at the cast (three of item 501 needed): `SkillFailed` without a seq, then failed.
+    f.a.form_choose(FormChoose {
+        seq: 1,
+        token,
+        row: 1,
+    })
+    .unwrap();
+    assert_eq!(
+        orders(&mut f.a, actor, 1).await,
+        [
+            format!("failed None {:?}", SkillCode::NoItem),
+            "result 1 Failed".to_owned()
+        ]
+    );
+    // Chosen with the scroll: the skill messages, then the result. Within them the cost is
+    // taken before `SkillFire` (specs/47 SKS-036), so the scroll's debit comes first.
+    f.a.form_choose(FormChoose {
+        seq: 2,
+        token,
+        row: 4,
+    })
+    .unwrap();
+    assert_eq!(
+        orders(&mut f.a, actor, 2).await,
+        ["inventory Skill", "fire 602 None", "effect 602", "result 2 Ok"]
+    );
+
+    // Fortune: the menu choice is answered by `FortuneOpen` alone.
+    f.a.interact(f.npcs[&MENU]).unwrap();
+    receive(&mut f.a, |message| matches!(message, ServerMessage::NpcMenu(_))).await;
+    f.a.npc_menu_choice(f.npcs[&MENU], 1, 0).unwrap();
+    let mut seen = until(&mut f.a, |message| {
+        matches!(message, ServerMessage::FortuneOpen(_))
+    })
+    .await;
+    seen.extend(zone_barrier(&mut f.a, actor).await);
+    assert_eq!(extras_orders(&seen), ["fortune open 4"], "{seen:#?}");
+    let Some(ServerMessage::FortuneOpen(fortune)) = seen.first() else {
+        unreachable!()
+    };
+    let token = fortune.token;
+    f.a.fortune_draw(FortuneDraw {
+        seq: 3,
+        token,
+        pick: 0,
+    })
+    .unwrap();
+    assert_eq!(orders(&mut f.a, actor, 3).await, ["card 1", "result 3 Ok"]);
+    f.a.fortune_accept(FortuneAccept { seq: 4, token }).unwrap();
+    assert_eq!(
+        orders(&mut f.a, actor, 4).await,
+        ["fire 603 None", "effect 603", "result 4 Ok"]
+    );
+
+    // The seal: the candidates, then the result; the sealed item, its record, then the result.
+    let (at, scroll) = scroll();
+    f.a.seal_list(SealList {
+        seq: 5,
+        mode: SealMode::Seal,
+        at: at.clone(),
+        serial: scroll,
+    })
+    .unwrap();
+    assert_eq!(
+        orders(&mut f.a, actor, 5).await,
+        ["candidates Seal", "result 5 Ok"]
+    );
+    f.a.seal_character(SealCharacter {
+        seq: 6,
+        at,
+        serial: scroll,
+        character: f.target.0,
+        name: "Finch".into(),
+        code: "secret123".into(),
+    })
+    .unwrap();
+    let mut seen = until(
+        &mut f.a,
+        |message| matches!(message, ServerMessage::ItemResult(result) if result.seq == 6),
+    )
+    .await;
+    seen.extend(zone_barrier(&mut f.a, actor).await);
+    let (sealed_at, sealed) = seen
+        .iter()
+        .find_map(|message| match message {
+            ServerMessage::InventoryUpdate(update) => update.changes.iter().find_map(|change| {
+                change
+                    .inst
+                    .as_ref()
+                    .filter(|item| item.item == SEALED)
+                    .map(|item| (change.pos.clone(), item.serial))
+            }),
+            _ => None,
+        })
+        .expect("the sealed item arrives");
+    assert_eq!(
+        extras_orders(&seen),
+        [
+            "inventory Seal".to_owned(),
+            format!("records false [{sealed}] []"),
+            "result 6 Ok".to_owned()
+        ]
+    );
+    // Information: `SealInfo`, then the result; refused, only the result.
+    f.a.seal_info_request(SealInfoRequest {
+        seq: 7,
+        serial: sealed,
+    })
+    .unwrap();
+    assert_eq!(
+        orders(&mut f.a, actor, 7).await,
+        [format!("info {sealed}"), "result 7 Ok".to_owned()]
+    );
+    f.a.seal_info_request(SealInfoRequest { seq: 8, serial: 99 })
+        .unwrap();
+    assert_eq!(orders(&mut f.a, actor, 8).await, ["result 8 Stale"]);
+
+    // A login: the full records, holding the sealed item's, before the first `Inventory`.
+    f.a.send(ClientMessage::ReturnToCharacterSelect(
+        cs_bot::proto::ReturnToCharacterSelect {},
+    ))
+    .unwrap();
+    receive(&mut f.a, |message| {
+        matches!(message, ServerMessage::CharacterList(_))
+    })
+    .await;
+    let enter = f.a.select_character(f.first.0).await.unwrap();
+    let actor = enter.entity;
+    f.a.send(ClientMessage::ZoneReady(cs_bot::proto::ZoneReady {
+        zone: enter.zone,
+    }))
+    .unwrap();
+    let mut seen = until(&mut f.a, |message| {
+        matches!(message, ServerMessage::ZoneEntered(_))
+    })
+    .await;
+    seen.extend(zone_barrier(&mut f.a, actor).await);
+    let kinds = extras_orders(&seen);
+    let records: Vec<_> = kinds.iter().filter(|kind| kind.starts_with("records")).collect();
+    assert_eq!(records, [&format!("records true [{sealed}] []")], "{kinds:?}");
+    let full = kinds.iter().position(|kind| kind.starts_with("records true"));
+    let inventory = kinds.iter().position(|kind| kind == "Inventory");
+    assert!(
+        matches!((full, inventory), (Some(full), Some(inventory)) if full < inventory),
+        "{kinds:?}"
+    );
+
+    // A trade: the partner gets the record before the offer that shows the sealed item, and
+    // its removal once the trade ends.
+    let observer = f.observer;
+    zone_barrier(&mut f.b, observer).await;
+    f.a.ask_trade(observer).unwrap();
+    receive(&mut f.b, |message| {
+        matches!(message, ServerMessage::TradeAsked(_))
+    })
+    .await;
+    f.b.answer_trade(true).unwrap();
+    for bot in [&mut f.a, &mut f.b] {
+        receive(
+            bot,
+            |message| matches!(message, ServerMessage::TradeState(state) if state.state == TradePhase::Open),
+        )
+        .await;
+    }
+    f.a.offer_trade(TradeOffer {
+        seq: 9,
+        at: sealed_at.clone(),
+        serial: sealed,
+        count: 1,
+    })
+    .unwrap();
+    item_result(&mut f.a, 9, ItemCode::Ok).await;
+    let offered = |message: &ServerMessage| {
+        matches!(message, ServerMessage::TradeOffers(offer)
+            if offer.items.iter().any(|entry| entry.inst.serial == sealed))
+    };
+    let seen = until(&mut f.b, offered).await;
+    let kinds = extras_orders(&seen);
+    assert_eq!(
+        kinds[kinds.len() - 2..],
+        [format!("records false [{sealed}] []"), "TradeOffers".to_owned()],
+        "{kinds:?}"
+    );
+    f.a.cancel_trade().unwrap();
+    let mut seen = until(
+        &mut f.b,
+        |message| matches!(message, ServerMessage::TradeState(state) if state.state == TradePhase::None),
+    )
+    .await;
+    seen.extend(zone_barrier(&mut f.b, observer).await);
+    let records: Vec<_> = extras_orders(&seen)
+        .into_iter()
+        .filter(|kind| kind.starts_with("records"))
+        .collect();
+    assert_eq!(records, [format!("records false [] [{sealed}]")]);
+
+    // A stall: the browser gets the record before the contents that show the sealed item, and
+    // its removal when it leaves.
+    f.a.stall_open(StallOpen { seq: 10 }).unwrap();
+    item_result(&mut f.a, 10, ItemCode::Ok).await;
+    f.a.stall_add(StallAdd {
+        seq: 11,
+        place: 0,
+        at: sealed_at.clone(),
+        serial: sealed,
+        count: 1,
+        price: 10,
+    })
+    .unwrap();
+    item_result(&mut f.a, 11, ItemCode::Ok).await;
+    f.a.stall_start(StallStart {
+        seq: 12,
+        title: "Seals".into(),
+    })
+    .unwrap();
+    item_result(&mut f.a, 12, ItemCode::Ok).await;
+    zone_barrier(&mut f.b, observer).await;
+    f.b.stall_browse(StallBrowse { seq: 1, owner: actor }).unwrap();
+    let kinds: Vec<_> = orders(&mut f.b, observer, 1)
+        .await
+        .into_iter()
+        .filter(|kind| kind != "StallSign")
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            format!("records false [{sealed}] []"),
+            "StallContents".to_owned(),
+            "result 1 Ok".to_owned()
+        ]
+    );
+    f.b.stall_leave().unwrap();
+    assert_eq!(
+        extras_orders(&zone_barrier(&mut f.b, observer).await),
+        [format!("records false [] [{sealed}]")]
+    );
+    f.a.stall_close().unwrap();
+    zone_barrier(&mut f.a, actor).await;
+
+    // The release: the sealed item leaves, its record is removed, then the result.
+    f.a.unseal_character(UnsealCharacter {
+        seq: 13,
+        at: sealed_at,
+        serial: sealed,
+        slot: 2,
+    })
+    .unwrap();
+    assert_eq!(
+        orders(&mut f.a, actor, 13).await,
+        [
+            "inventory Seal".to_owned(),
+            format!("records false [] [{sealed}]"),
+            "result 13 Ok".to_owned()
+        ]
+    );
+
+    // The other player saw none of the actor's extras messages.
+    let seen = extras_orders(&zone_barrier(&mut f.b, observer).await);
+    assert!(
+        !seen.iter().any(|kind| kind.starts_with("form")
+            || kind.starts_with("fortune")
+            || kind.starts_with("card")
+            || kind.starts_with("candidates")
+            || kind.starts_with("info")
+            || kind.starts_with("result")),
+        "{seen:?}"
+    );
+    f.end().await;
+}

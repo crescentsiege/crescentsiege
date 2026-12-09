@@ -15,7 +15,7 @@ use cs_proto::{EntityId, HelloOk, PROTOCOL_VERSION, WorldPopulation};
 use cs_storage::{CharId, ZoneId};
 use cs_storage::{StorageHandle, WorldId};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 use tracing::instrument::WithSubscriber as _;
@@ -275,6 +275,7 @@ pub(crate) fn release_hello(
             release_hash: release_hash.as_bytes().to_vec(),
             motd: None,
             extensions: Vec::new(),
+            registration: false,
         },
         realm,
         min_client_build,
@@ -313,6 +314,44 @@ impl ShutdownState {
             Self::InProgress(deadline) => deadline.saturating_duration_since(Instant::now()),
         };
         Some(remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0))
+    }
+}
+
+/// What `cs-server shutdown` did (SRV-002, SRV-003).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OperatorShutdown {
+    /// No shutdown was running: one starts with this countdown.
+    Scheduled(Duration),
+    /// A shutdown was already running, with this many whole seconds of its countdown left: the
+    /// rest of the countdown is skipped, as a second signal or stop file skips it.
+    Skipped(u64),
+}
+
+/// The operator's way into the shared shutdown decision: the status socket's `shutdown`
+/// starts SRV-003's shutdown, or skips the countdown of one already running.
+#[derive(Clone)]
+pub(crate) struct ShutdownControl {
+    state: watch::Sender<ShutdownState>,
+    skip: Arc<Notify>,
+}
+
+impl ShutdownControl {
+    /// Starts a shutdown with `countdown`, or skips the rest of the running one's countdown.
+    pub(crate) fn request(&self, countdown: Duration) -> OperatorShutdown {
+        let mut outcome = OperatorShutdown::Scheduled(countdown);
+        self.state.send_if_modified(|state| {
+            if let Some(left) = state.remaining() {
+                outcome = OperatorShutdown::Skipped(left);
+                return false;
+            }
+            *state = ShutdownState::Requested(countdown);
+            true
+        });
+        if matches!(outcome, OperatorShutdown::Skipped(_)) {
+            // Stored when nothing waits yet, so a countdown that starts later skips at once.
+            self.skip.notify_one();
+        }
+        outcome
     }
 }
 
@@ -415,6 +454,8 @@ pub(crate) struct Network {
     local_addr: SocketAddr,
     shutdown: watch::Sender<bool>,
     gm_shutdown: watch::Sender<ShutdownState>,
+    /// An operator's second `cs-server shutdown`: skip the rest of the countdown.
+    operator_skip: Arc<Notify>,
     task: Option<JoinHandle<Result<(), NetworkError>>>,
 }
 
@@ -612,6 +653,7 @@ impl Network {
             local_addr,
             shutdown,
             gm_shutdown,
+            operator_skip: Arc::new(Notify::new()),
             task: Some(task),
         })
     }
@@ -711,6 +753,19 @@ impl Network {
         }
     }
 
+    /// The operator's handle on the shutdown decision, for the status socket.
+    pub(crate) fn shutdown_control(&self) -> ShutdownControl {
+        ShutdownControl {
+            state: self.gm_shutdown.clone(),
+            skip: self.operator_skip.clone(),
+        }
+    }
+
+    /// Resolves each time an operator asks to skip the countdown of a running shutdown.
+    pub(crate) fn operator_skip(&self) -> Arc<Notify> {
+        self.operator_skip.clone()
+    }
+
     pub(crate) fn begin_shutdown(&self, mut duration: Duration) -> Duration {
         self.gm_shutdown.send_modify(|request| {
             if let ShutdownState::Requested(requested) = *request {
@@ -777,8 +832,8 @@ impl Binder<'_> {
                 listener_config.connection.outbound_capacity = capacity;
                 Listener::bind(listener_config).await
             }
-            // The same connection settings and admission check, with no socket, PROXY preface
-            // or TLS handshake in front of them.
+            // The same connection settings, admission check and listed proxies, with no socket or
+            // TLS handshake in front of them.
             #[cfg(feature = "test-hooks")]
             Transport::Memory(hub) => {
                 let mut listener_config = cs_net::testing::MemoryListenerConfig::new(addr);
@@ -787,6 +842,7 @@ impl Binder<'_> {
                     .apply_to_connection(&mut listener_config.connection);
                 listener_config.accept_capacity = self.max_handshakes;
                 listener_config.admission = Some(self.check.clone());
+                listener_config.trusted_proxies = self.trusted_proxies.to_vec();
                 listener_config.connection.outbound_capacity = capacity;
                 let connection = listener_config.connection.clone();
                 let (listener, connector) = Listener::in_memory(listener_config)?;
@@ -948,10 +1004,9 @@ async fn serve(
                 Ok(incoming) => {
                     sessions.spawn(crate::panics::handled(session::run(incoming, route.clone(), service.clone(), shutdown.clone()).with_current_subscriber()));
                 }
-                Err(cs_net::ConnectError::Io(error)) if error.kind() == io::ErrorKind::BrokenPipe => {
-                    break Err(error.into());
-                }
-                Err(error) => debug!(%error, "transport rejected a connection"),
+                Err(error) => if let Some(closed) = rejected(error) {
+                    break Err(closed.into());
+                },
             },
             Some(incoming) = next_raw(&mut raw) => {
                 sessions.spawn(crate::panics::handled(session::run(incoming, route.clone(), service.clone(), shutdown.clone()).with_current_subscriber()));
@@ -968,6 +1023,20 @@ async fn serve(
     result
 }
 
+/// A connection that failed before it was established, as `accept` reports it: the listener's
+/// own end (a broken pipe) is returned. Anything else is logged at `debug` only: a forwarder's
+/// health check that closed at or before TLS (NET-005), a failed TLS handshake, or a refusal
+/// that the transport and the limits already counted and log at most once a minute (LIM-020).
+fn rejected(error: cs_net::ConnectError) -> Option<io::Error> {
+    match error {
+        cs_net::ConnectError::Io(error) if error.kind() == io::ErrorKind::BrokenPipe => Some(error),
+        error => {
+            debug!(%error, "transport rejected a connection");
+            None
+        }
+    }
+}
+
 fn log_session_exit(result: Result<(), tokio::task::JoinError>) {
     if let Err(error) = result
         && !error.is_cancelled()
@@ -982,6 +1051,69 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    /// NET-005, LIM-020: what reaches the accept loop from a forwarder's health checks (a
+    /// trusted peer that closes with no bytes, or after a PROXY header, at the TLS handshake) and
+    /// from the other failed handshakes and refusals is logged at `debug`, never at `warn`; only
+    /// the listener's own broken pipe ends the loop.
+    #[test]
+    fn net_005_rejected_connections_log_at_debug_and_only_a_closed_listener_ends_the_loop() {
+        use cs_net::ConnectError;
+        use cs_net::proxy::ProxyError;
+
+        #[derive(Clone, Default)]
+        struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let capture = |level| {
+            let log = Log::default();
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(level)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            (log, subscriber)
+        };
+        let errors = || {
+            [
+                ConnectError::Proxy(ProxyError::Truncated),
+                ConnectError::Io(io::ErrorKind::ConnectionReset.into()),
+                ConnectError::Tls(io::ErrorKind::UnexpectedEof.into()),
+                ConnectError::Tls(io::ErrorKind::ConnectionReset.into()),
+                ConnectError::Tls(io::Error::new(io::ErrorKind::InvalidData, "bad hello")),
+                ConnectError::HandshakeTimeout,
+                ConnectError::HandshakeLimit,
+                ConnectError::Admission(cs_net::AdmissionRejected),
+            ]
+        };
+        let (warnings, subscriber) = capture(tracing::Level::WARN);
+        tracing::subscriber::with_default(subscriber, || {
+            for error in errors() {
+                assert!(rejected(error).is_none());
+            }
+        });
+        assert_eq!(String::from_utf8_lossy(&warnings.0.lock().unwrap()), "");
+        let (debug, subscriber) = capture(tracing::Level::DEBUG);
+        tracing::subscriber::with_default(subscriber, || {
+            for error in errors() {
+                assert!(rejected(error).is_none());
+            }
+        });
+        let debug = String::from_utf8_lossy(&debug.0.lock().unwrap()).into_owned();
+        assert_eq!(debug.matches("DEBUG").count(), 8, "{debug}");
+        assert_eq!(debug.matches("transport rejected a connection").count(), 8);
+
+        let closed = rejected(ConnectError::Io(io::ErrorKind::BrokenPipe.into()));
+        assert_eq!(closed.map(|error| error.kind()), Some(io::ErrorKind::BrokenPipe));
+    }
 
     fn tls_config(dir: &std::path::Path) -> TlsConfig {
         TlsConfig {

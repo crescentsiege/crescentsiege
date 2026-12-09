@@ -272,8 +272,7 @@ pub(crate) fn plate_symbols(
         let rank_texture = (rank != 0)
             .then(|| plate_texture(profile, "rankings.mark_textures", "mark", rank))
             .flatten();
-        rank_texture
-            .or_else(|| plate_texture(profile, "clans.title_symbols", "title", entity.standing?.title))
+        rank_texture.or_else(|| title_texture(profile, entity))
     } else {
         None
     };
@@ -306,6 +305,19 @@ pub(crate) fn plate_symbols(
 fn plate_texture<'a>(profile: &'a Profile, key: &str, field: &str, value: u16) -> Option<&'a str> {
     records(profile, key)
         .find(|record| uint_field(Some(record), field) == Some(u32::from(value)))
+        .and_then(|record| string_field(Some(record), "texture"))
+        .filter(|asset| !asset.is_empty())
+}
+
+/// CSC-012 (Q-1667): the first `clans.title_symbols` row naming the character's title, or an MSG-010 bit its
+/// entity state has, in list order.
+fn title_texture<'a>(profile: &'a Profile, entity: &cs_world::entities::Entity) -> Option<&'a str> {
+    let title = entity.standing.map(|standing| u32::from(standing.title));
+    records(profile, "clans.title_symbols")
+        .find(|record| match uint_field(Some(record), "state_bit") {
+            Some(bit) => bit < u32::BITS && entity.state & (1 << bit) != 0,
+            None => title.is_some() && uint_field(Some(record), "title") == title,
+        })
         .and_then(|record| string_field(Some(record), "texture"))
         .filter(|asset| !asset.is_empty())
 }

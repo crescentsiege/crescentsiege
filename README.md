@@ -30,6 +30,20 @@ the engine: the game client, the game server, the launcher and updater, the cont
 shared crates they are built from. Game content (models, textures, sounds, tables and the profile) lives in a
 separate assets repository and is packed into signed releases with `cs-pack`.
 
+## Play
+
+1. Download the launcher from the [Releases](https://github.com/crescentsiege/crescentsiege/releases) page:
+   - **Windows:** `CrescentSiege-<version>-windows-x86-64.zip`. Unzip it and run `cs-launcher.exe`.
+   - **Linux:** `CrescentSiege-<version>-linux-x86-64.AppImage`. Make it executable
+     (`chmod +x CrescentSiege-*.AppImage`) and run it.
+2. In the launcher, press **Install**, then **Play**. The launcher downloads the game and keeps it up to date.
+
+If you remove the official realm, add it back with its link, `csrealm://content.crescentsiege.com/crescent`:
+click it, or choose **Add realm** in the launcher and paste it.
+
+The launcher isn't code-signed, so Windows SmartScreen may say "Windows protected your PC" and call it an
+unrecognized app. Choose **More info**, then **Run anyway**.
+
 ## Requirements
 
 - **OS:** Linux x86-64 or Windows x86-64 for the client and launcher (minimum Ubuntu 22.04 and Windows 10

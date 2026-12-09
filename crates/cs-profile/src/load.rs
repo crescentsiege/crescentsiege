@@ -346,6 +346,7 @@ impl Profile {
                 crate::engine::c6_client::profile::validate(&profile, source.is_complete(), &mut problems);
                 crate::engine::merchant_profile::validate(&profile, source, &mut problems);
                 server::validate_starts(&profile, &mut problems);
+                server::validate_quest_state_bits(&profile, &mut problems);
                 crate::engine::item_server::validate_values(&profile, source, &mut problems);
                 crate::engine::item_server::validate_compiled_shop_entries(&profile, source, &mut problems);
                 crate::engine::companion_tables::validate_compiled(&profile, source, &mut problems);

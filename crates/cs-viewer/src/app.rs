@@ -8,13 +8,15 @@ use std::time::Duration;
 use cs_engine::assets::{Assets, Result, RuntimeProfile};
 use cs_engine::scene::camera::{Aabb, Camera, CameraMode};
 use cs_engine::scene::{
-    CLEAR, DebugViews, Object, Preview, SceneRenderer, View, WorldEntry, WorldScene, zones_for_release,
+    CLEAR, DebugViews, Object, Preview, SceneRenderer, View, WorldEntry, WorldFrame, WorldScene,
+    zones_for_release,
 };
 use cs_platform::clock::{FrameTimer, monotonic_now};
 use cs_platform::input::{
     ButtonState, CursorPosition, InputEvent, KeyCode, Modifiers, MouseButton, PhysicalKey,
 };
 use cs_platform::window::{App, PixelSize, PlatformEvent, WindowContext, WindowEvent};
+use cs_render::passes::PreparedScene;
 use cs_render::{FrameResult, RenderOptions, RenderSettings, WindowRenderer};
 use cs_world::zone::Zones;
 use glam::Vec3;
@@ -478,6 +480,29 @@ impl App for ViewerApp {
         let step = self.frame_timer.tick();
         self.pending_dt = self.pending_dt.saturating_add(step.dt).min(self.max_step);
         self.last_dt_secs = step.dt.as_secs_f32();
+        let size = ctx.size();
+        if let Some(assets) = &self.assets
+            && !size.is_empty()
+        {
+            let tick = tick_scene(
+                assets,
+                &mut self.camera,
+                self.world.as_mut(),
+                self.current.as_mut_slice(),
+                (size, self.debug),
+                step.dt.min(self.max_step),
+            );
+            if let Err(error) = tick {
+                if let Some(id) = self.world.as_ref().map(WorldScene::id) {
+                    return self.fail(ctx, format!("zone {id}: {error}"));
+                }
+                if self.smoke_test.is_some() {
+                    return self.fail(ctx, error.to_string());
+                }
+                self.current = None;
+                self.status_message = Some(format!("Preview failed: {error}"));
+            }
+        }
 
         // Sync OS IME state with whether egui currently has a text widget focused.
         let want_ime = self.egui.as_ref().is_some_and(EguiBridge::wants_keyboard);
@@ -659,16 +684,18 @@ impl App for ViewerApp {
                 .map(|error| error.to_string());
         }
         let overlay = overlay.prepare(&gpu, size, full_output, egui.context());
+        // The time since the last draw, for the texture animation clocks; the tick advanced everything else.
         let dt = std::mem::take(&mut self.pending_dt);
         let prepared = if let Some(world) = self.world.as_mut() {
             let id = world.id();
-            match world.prepare(size, assets, &mut self.camera, dt) {
+            match draw_world(world, size, assets, &mut self.camera) {
                 Ok(prepared) => prepared,
                 Err(error) => return self.fail(ctx, format!("zone {id}: {error}")),
             }
         } else {
             let view = View::preview(&self.camera, size, dt, self.debug);
-            match renderer.prepare(
+            match draw_preview(
+                renderer,
                 size,
                 assets,
                 self.current.as_mut_slice(),
@@ -733,5 +760,148 @@ impl App for ViewerApp {
         self.overlay = None;
         self.window = None;
         self.egui = None;
+    }
+}
+
+/// ENG-013: the viewer's own tick at F6, once per loop turn by the clamped frame step `dt`. An entered zone advances
+/// its stages and effects here (ENG-011 steps 4 and 5); a previewed character advances its animation controllers and
+/// pulse clock and simulates its cloak at the update LOD from this turn's camera (ANI-050). The draw only draws them.
+fn tick_scene(
+    assets: &Assets,
+    camera: &mut Camera,
+    world: Option<&mut WorldScene>,
+    objects: &mut [Object],
+    (size, debug): (PixelSize, DebugViews),
+    dt: Duration,
+) -> Result<()> {
+    if let Some(world) = world {
+        return world.settle_frame(size, assets, camera, dt);
+    }
+    let view = View::preview(camera, size, dt, debug);
+    for object in objects {
+        if let Preview::Character(character) = &mut object.preview {
+            character.update_preview(assets, &view, object.placement, dt)?;
+        }
+    }
+    Ok(())
+}
+
+/// The viewer's draw of an entered zone (F9, ENG-012): it only prepares draw data from the state the tick left.
+fn draw_world(
+    world: &mut WorldScene,
+    size: PixelSize,
+    assets: &Assets,
+    camera: &mut Camera,
+) -> Result<PreparedScene> {
+    world.prepare_with(
+        size,
+        assets,
+        camera,
+        Duration::ZERO,
+        WorldFrame {
+            draw_only: true,
+            ..WorldFrame::default()
+        },
+    )
+}
+
+/// The viewer's draw of a previewed asset (F9). A character's controllers, pulse clock and cloak are left to the tick
+/// (ANI-050), also on a draw before the tick has first reached a newly loaded character; `view.elapsed` only drives
+/// the texture animation clocks.
+fn draw_preview(
+    renderer: &mut SceneRenderer,
+    size: PixelSize,
+    assets: &Assets,
+    objects: &mut [Object],
+    view: &View,
+    grid: i32,
+) -> Result<PreparedScene> {
+    for object in &mut *objects {
+        if let Preview::Character(character) = &mut object.preview {
+            character.hold_preview();
+        }
+    }
+    renderer.prepare(size, assets, objects, view, grid)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use cs_pack_core::{AssetKind, Limits};
+    use cs_platform::config::LoadOptions;
+    use cs_render::GpuDevice;
+
+    use super::*;
+
+    // ENG-013, ANI-050: the viewer's tick (F6) advances a previewed character's animation and simulates its cloak
+    // once per frame; its draw (F9), given the frame's elapsed time, advances neither, also before the first tick.
+    #[test]
+    fn ani_050_the_viewer_tick_simulates_the_cloak_and_its_draw_does_not() {
+        const DT: Duration = Duration::from_millis(50);
+        let size = PixelSize::new(128, 96);
+        let folder = tempfile::tempdir().unwrap();
+        cs_testdata::generate(folder.path()).unwrap();
+        let package = crate::package::open_folder(folder.path(), Limits::default()).unwrap();
+        let config = crate::config::registry()
+            .unwrap()
+            .load_with_env(LoadOptions::default(), &BTreeMap::new(), &[])
+            .unwrap();
+        let settings = crate::config::ViewerSettings::from_config(&config)
+            .unwrap()
+            .render_settings();
+        let profile = RuntimeProfile::load(&package.resolver, &[]).unwrap();
+        let gpu = GpuDevice::headless().unwrap();
+        let mut assets = Assets::new(gpu.clone(), Arc::clone(&package.resolver), profile, &settings).unwrap();
+        let mut renderer = SceneRenderer::new(&gpu, settings.render_options(assets.profile.render)).unwrap();
+        let id = "characters/hero/hero.cschr".parse().unwrap();
+        let preview = Preview::load(&mut assets, &id, AssetKind::Character).unwrap();
+        let mut camera = Camera::default();
+        camera.frame_bounds(preview.bounds());
+        let mut objects = vec![Object::from(preview)];
+        let state = |objects: &[Object]| match &objects[0].preview {
+            Preview::Character(character) => (character.cloak_positions(), character.frame()),
+            Preview::Geometry(_) => unreachable!("a character preview"),
+        };
+        let draw = |objects: &mut [Object], renderer: &mut SceneRenderer, camera: &Camera| {
+            let view = View::preview(camera, size, DT, DebugViews::default());
+            drop(draw_preview(renderer, size, &assets, objects, &view, 0).unwrap());
+        };
+        let initial = state(&objects);
+        assert!(!initial.0.is_empty(), "the fixture character wears a cloak");
+        draw(&mut objects, &mut renderer, &camera);
+        assert_eq!(
+            state(&objects),
+            initial,
+            "a draw before the first tick advanced the character"
+        );
+        for frame in 1..=3 {
+            let before = state(&objects);
+            tick_scene(
+                &assets,
+                &mut camera,
+                None,
+                &mut objects,
+                (size, DebugViews::default()),
+                DT,
+            )
+            .unwrap();
+            let ticked = state(&objects);
+            assert_ne!(
+                ticked.0[0], before.0[0],
+                "frame {frame}: the tick did not simulate the cloak"
+            );
+            assert_ne!(
+                ticked.1, before.1,
+                "frame {frame}: the tick did not advance the animation"
+            );
+            draw(&mut objects, &mut renderer, &camera);
+            assert_eq!(
+                state(&objects),
+                ticked,
+                "frame {frame}: the draw advanced the character"
+            );
+        }
     }
 }

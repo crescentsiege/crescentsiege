@@ -267,7 +267,7 @@ impl FrontRuntime {
                 if selected { selected_colour } else { colour },
             );
             for side in ["left", "right"] {
-                if let Some(node) = self.optional_world_control(window, &format!("group_mark_{side}.{n}")) {
+                if let Some(node) = self.role_node_mut(window, &format!("group_mark_{side}.{n}")) {
                     node.hidden = !selected;
                 }
             }
@@ -407,21 +407,11 @@ impl FrontRuntime {
         };
         self.set_role_text(window, "name", world.name.clone());
         for n in 1..=cs_formats::layout::MAX_NODES as i64 {
-            let Some(node) = self.optional_world_control(window, &format!("gauge.{n}")) else {
+            let Some(node) = self.role_node_mut(window, &format!("gauge.{n}")) else {
                 break;
             };
             node.hidden = n != gauge;
         }
-    }
-
-    fn optional_world_control(&mut self, window: WindowId, role: &str) -> Option<&mut cs_ui::tree::UiNode> {
-        let window = self.ui.windows.window_mut(window)?;
-        let path = cs_profile::engine::front::screen_path(&self.content.profile, window.name(), role)?;
-        if path.is_empty() {
-            return None;
-        }
-        let id = window.tree.find(path.split('/'))?;
-        window.tree.node_mut(id)
     }
 
     fn move_world_list(&mut self, direction: Direction, count: u32) {
@@ -553,8 +543,7 @@ impl FrontRuntime {
 
     pub(in crate::front) fn request_world_ticket(&mut self) {
         if let Some(world) = self.login.world_target {
-            self.outbox
-                .push((SessionRole::Login, ClientMessage::SelectServer { world }));
+            let _ = self.queue_front(SessionRole::Login, ClientMessage::SelectServer { world });
         }
     }
 

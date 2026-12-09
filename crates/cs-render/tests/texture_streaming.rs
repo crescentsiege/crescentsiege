@@ -912,9 +912,11 @@ fn tex_014_bounded_in_flight_queue_and_config_validation() {
             move |id| assets.get(id).cloned().ok_or("missing"),
         )
         .unwrap();
-        assert_eq!(cache.worker_count(), 1);
+        // ENG-040: the cache's own workers start with its first load, not before.
+        assert_eq!(cache.worker_count(), 0);
 
         let handles: Vec<_> = ids.into_iter().map(|id| cache.load(id)).collect();
+        assert_eq!(cache.worker_count(), 1);
         let deadline = Instant::now() + LOAD_TIMEOUT;
         while handles.iter().any(|h| !h.is_ready()) {
             assert!(

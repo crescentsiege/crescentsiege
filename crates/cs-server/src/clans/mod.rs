@@ -115,6 +115,10 @@ impl State {
             .get(&key)
             .is_some_and(|&last| now.duration_since(last) < interval)
         {
+            // Ignored and counted (CSS-175, specs/32 note "49, ClanMembers").
+            if let Some(peer) = self.online.get(&id) {
+                peer.count_interaction_drop();
+            }
             tracing::trace!(character = %id, ?action, "ignored social request inside interval");
             return false;
         }

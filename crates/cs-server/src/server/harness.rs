@@ -4,7 +4,7 @@
 //!
 //! | Replaced | By |
 //! |---|---|
-//! | TCP listeners and TLS | `cs_net::testing` in-memory listeners: real frames, connection code, limits |
+//! | TCP listeners and TLS | `cs_net::testing` in-memory listeners: real frames, connection code, limits, PROXY v2 reader |
 //! | the SQLite file | `SqliteStorage::open_in_memory` behind the real storage task |
 //! | the zone tick timer | manual ticks ([`Harness::tick`]) |
 //! | the world clock, limits clock and storage clock | stepped clocks ([`Harness::advance`]) |
@@ -365,6 +365,31 @@ impl Harness {
         };
         let connector = self.hub.connector(addr).ok_or(HarnessError::NoListener(addr))?;
         Ok(connector.connect(from).map_err(cs_bot::BotError::Connect)?)
+    }
+
+    /// The client end of a new in-memory connection to the login listener (`world` is `None`) or
+    /// to a world's listener from `proxy`, a listed proxy (`proxy.trusted_addresses`) that writes
+    /// `preface`, a PROXY v2 header, first (NET-005). The listener reads it as a bound listener
+    /// does and admits the client it names, which the server then sees as the connection's
+    /// address. `None` is a LOCAL command, which makes no connection.
+    pub async fn connect_through_proxy(
+        &self,
+        world: Option<WorldId>,
+        proxy: SocketAddr,
+        preface: &[u8],
+    ) -> Result<Option<cs_net::ClientConnection>, HarnessError> {
+        let addr = match world {
+            Some(world) => self
+                .server
+                .world_addr(world)
+                .ok_or(HarnessError::NoWorld(world))?,
+            None => self.server.login_addr().ok_or(HarnessError::NotServing)?,
+        };
+        let connector = self.hub.connector(addr).ok_or(HarnessError::NoListener(addr))?;
+        Ok(connector
+            .connect_through_proxy(proxy, preface, cs_net::ConnectionConfig::default())
+            .await
+            .map_err(cs_bot::BotError::Connect)?)
     }
 
     /// The client side of a new in-memory connection to the login listener (`world` is `None`)

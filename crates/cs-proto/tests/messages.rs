@@ -97,6 +97,7 @@ proptest! {
         ),
         offered in extensions(),
         selected in extensions(),
+        registration in any::<bool>(),
     ) {
         let protocol = ProtocolVersion { major, minor };
         let disconnect = Disconnect { reason: disconnect, detail };
@@ -107,7 +108,7 @@ proptest! {
             ClientMessage::Disconnect(disconnect.clone()),
         ];
         let server = [
-            ServerMessage::HelloOk(HelloOk { protocol, realm_name, content_release, release_hash, motd, extensions: selected }),
+            ServerMessage::HelloOk(HelloOk { protocol, realm_name, content_release, release_hash, motd, extensions: selected, registration }),
             ServerMessage::HelloReject(HelloReject { reason, min_client_build }),
             ServerMessage::Ping(Ping { value: ping }),
             ServerMessage::Pong(Pong { value: pong }),
@@ -273,8 +274,9 @@ fn t_ver_01_extensions_negotiate_same_major_and_lower_minor() {
     assert!(shared_extensions(&[], &duplicate).is_err());
 }
 
+/// Q-1666: `registration` is `HelloOk`'s last field, one `bool` byte after the extensions.
 #[test]
-fn msg_001_hello_ok_carries_extensions_after_motd() {
+fn msg_001_hello_ok_carries_extensions_after_motd_then_registration() {
     let hello = ServerMessage::HelloOk(HelloOk {
         protocol: PROTOCOL_VERSION,
         realm_name: "R".into(),
@@ -288,10 +290,11 @@ fn msg_001_hello_ok_carries_extensions_after_motd() {
                 minor: 0x5678,
             },
         }],
+        registration: true,
     });
     let base = [
         1, 0, 0, 0, 1, 0, b'R', 0x34, 0x12, 0, 0, 0, 0, 0, 0, 2, 0, 0xfe, 0xdc, 0, 1, 0, 1, 0, b'x', 0x34,
-        0x12, 0x78, 0x56,
+        0x12, 0x78, 0x56, 1,
     ];
     let minor = PROTOCOL_VERSION.minor;
     assert_eq!(hello.encode(minor).unwrap(), base);
@@ -324,6 +327,7 @@ fn ver_007_extension_wire_bounds_and_duplicate_names() {
             release_hash: Vec::new(),
             motd: None,
             extensions,
+            registration: false,
         });
         (hello, ok)
     };
@@ -369,29 +373,29 @@ fn ver_007_extension_wire_bounds_and_duplicate_names() {
                 ServerMessage::decode(id, body, 0).map(drop)
             }
         };
+        // `HelloOk` ends with its `registration` byte after the extensions (Q-1666); keep it
+        // aside and put it back after each crafted list.
+        let tail = body.split_off(body.len() - if id == ok.id() { 1 } else { 0 });
         let start = body.len() - 2;
         body.truncate(start);
         assert!(matches!(
             decode(&body).unwrap_err().reason,
             WireError::Truncated { .. }
         ));
-        let too_many = [body.as_slice(), &[33, 0]].concat();
+        let with = |list: &[u8]| [body.as_slice(), list, tail.as_slice()].concat();
+        let too_many = with(&[33, 0]);
         assert_eq!(
             decode(&too_many).unwrap_err().reason,
             WireError::Bound { actual: 33, max: 32 }
         );
-        let long_name = [body.as_slice(), &[1, 0, 33, 0, b'x', 0, 0, 0, 0]].concat();
+        let long_name = with(&[1, 0, 33, 0, b'x', 0, 0, 0, 0]);
         assert_eq!(
             decode(&long_name).unwrap_err().reason,
             WireError::Bound { actual: 33, max: 32 }
         );
-        let different_case = [
-            body.as_slice(),
-            &[2, 0, 1, 0, b'x', 1, 0, 2, 0, 1, 0, b'X', 3, 0, 4, 0],
-        ]
-        .concat();
+        let different_case = with(&[2, 0, 1, 0, b'x', 1, 0, 2, 0, 1, 0, b'X', 3, 0, 4, 0]);
         assert!(decode(&different_case).is_ok());
-        let non_ascii = [body.as_slice(), &[1, 0, 2, 0, 0xc3, 0xa9, 1, 0, 2, 0]].concat();
+        let non_ascii = with(&[1, 0, 2, 0, 0xc3, 0xa9, 1, 0, 2, 0]);
         assert!(matches!(
             decode(&non_ascii).unwrap_err().reason,
             WireError::InvalidField {
@@ -399,11 +403,7 @@ fn ver_007_extension_wire_bounds_and_duplicate_names() {
                 ..
             }
         ));
-        let duplicate = [
-            body.as_slice(),
-            &[2, 0, 1, 0, b'x', 1, 0, 2, 0, 1, 0, b'x', 3, 0, 4, 0],
-        ]
-        .concat();
+        let duplicate = with(&[2, 0, 1, 0, b'x', 1, 0, 2, 0, 1, 0, b'x', 3, 0, 4, 0]);
         let allocations = allocation_counter::measure(|| {
             assert_eq!(
                 decode(&duplicate).unwrap_err().reason,
@@ -494,5 +494,50 @@ fn net_020_encode_into_appends_and_rolls_back_on_error() {
     assert_eq!(
         ServerMessage::decode(reply.id(), &out[before.len()..], minor).unwrap(),
         reply
+    );
+}
+
+/// T-MSG-33 (`ServerList.rulers`): the list round-trips absent, empty and with its 512 entries
+/// (one per world and nation, each introduction at its 256-byte bound); 513 is refused on encode.
+#[test]
+fn t_msg_33_server_list_rulers_absent_empty_and_full_round_trip() {
+    let worlds = vec![WorldSummary {
+        id: 1,
+        name: "w".repeat(32),
+        population: WorldPopulation::Full,
+        status: WorldStatus::Open,
+        characters: u8::MAX,
+    }];
+    let full: Vec<RulerSummary> = (0..512_u16)
+        .map(|index| RulerSummary {
+            world: index / 2,
+            nation: (index % 2) as u8 + 1,
+            name: format!("Ruler{index}"),
+            introduction: "x".repeat(256),
+        })
+        .collect();
+    for rulers in [None, Some(Vec::new()), Some(full.clone())] {
+        let message = ServerMessage::ServerList(ServerList {
+            worlds: worlds.clone(),
+            rulers,
+        });
+        let body = message.encode(0).unwrap();
+        assert!(body.len() <= message.max_body_len());
+        assert_eq!(ServerMessage::decode(message.id(), &body, 0).unwrap(), message);
+    }
+    let mut over = full;
+    over.push(RulerSummary {
+        world: 999,
+        nation: 1,
+        name: "Ruler".to_owned(),
+        introduction: String::new(),
+    });
+    assert!(
+        ServerMessage::ServerList(ServerList {
+            worlds,
+            rulers: Some(over),
+        })
+        .encode(0)
+        .is_err()
     );
 }

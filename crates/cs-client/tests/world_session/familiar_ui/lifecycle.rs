@@ -27,7 +27,7 @@ fn familiar_progress(change: i64, progress: u16, level: u16, levelled: bool) -> 
 }
 
 #[test]
-fn t_fam_03_summon_replacement_notices_and_dismissal() {
+fn t_fam_03_t_fam_10_summon_replacement_notices_loot_filters_and_dismissal() {
     let mut source = item_source(true);
     familiar_settings(
         &mut source,
@@ -279,6 +279,16 @@ icon='ui/fixture-replacement-skill.png'
         text(&front, "quest_popup", "txt_talk"),
         "A familiar took its place."
     );
+    // T-FAM-10 (FAM-121): each `CompanionInfo` sends the filter, and so does a change of the minimum value.
+    assert_eq!(loot_filters().len(), 3);
+    assert_eq!(loot_filters().last(), Some(&(false, 0, true)));
+    front
+        .settings_store()
+        .commit("familiar.loot_min_value", toml::Value::Integer(500))
+        .unwrap();
+    clock.run(&mut front);
+    assert_eq!(loot_filters().last(), Some(&(false, 500, true)));
+    assert_eq!(loot_filters().len(), 4);
     assert_eq!(text(&front, "familiar_state", "txt_name"), "Wren");
     assert_eq!(text(&front, "familiar_state", "txt_progress"), "45.67");
     assert!(window(&front, SKILLS).visible());
@@ -302,6 +312,13 @@ icon='ui/fixture-replacement-skill.png'
     }
     assert_eq!(front.current_setting("state.familiar_bar").unwrap(), &saved);
     assert_eq!(chat_count(&front, "The familiar left.", 0xffffff00), 1);
+    // T-FAM-10 (FAM-121): with no familiar summoned a loot setting change sends nothing.
+    front
+        .settings_store()
+        .commit("familiar.loot_stackable", toml::Value::Boolean(true))
+        .unwrap();
+    clock.run(&mut front);
+    assert_eq!(loot_filters().len(), 4);
 }
 
 const STATE: &str = "familiar_state";
@@ -896,6 +913,136 @@ caster='self'
     tap(&mut front, &mut clock, KeyCode::Escape);
     assert!(!window(&front, "familiar").visible());
     assert!(!window(&front, SKILLS).visible());
+}
+
+// FAM-120: `state.familiar_bar` is written per character. A bar built and saved for one character is not
+// loaded for another, each keeps its own, and switching back finds the first one's bar.
+#[test]
+fn t_fam_10_familiar_bar_is_saved_per_character() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = item_source(true);
+    familiar_settings(&mut source, "[fam.skills]\nper_page=2");
+    add_tables(
+        &mut source,
+        &[(
+            "skills",
+            "[[row]]\nid=1\nname='fixture.skill.focus'\ncaster='familiar'\nicon='ui/fixture-first.png'\n\
+             [[row]]\nid=2\nname='fixture.skill.spark'\ncaster='familiar'\nicon='ui/fixture-second.png'\n",
+        )],
+    );
+    let script = replies(WorldScript::new(OWN), 90, [info(PET, "Tern", Some(1234))]);
+    let script = replies(script, 91, [gone(PET)]);
+    let script = replies(script, 92, [info(PET, "Tern", Some(1234))]);
+    let script = replies(script, 93, [gone(PET)]);
+    let (mut front, mut clock, _) = prepare_movement_session(stub(script, ""), &source, "0.05", |_| {});
+    let mut store =
+        cs_client::settings::store::SettingsStore::open(dir.path(), &front.content.profile, true).unwrap();
+    store.login_ok(1).unwrap();
+    store.select_character(1, 42).unwrap();
+    store.wait_for_worker().unwrap();
+    front.install_settings_store(store);
+    enter_stub_world(&mut front, &mut clock);
+    let switch = |front: &mut FrontRuntime, clock: &mut FrameLoop, character| {
+        let store = front.settings_store();
+        store.select_character(1, character).unwrap();
+        store.wait_for_worker().unwrap();
+        clock.run(front);
+    };
+    let bar = |front: &FrontRuntime| front.current_setting("state.familiar_bar").cloned();
+    let slots = |skill: i64| -> toml::Value {
+        let mut table: toml::Table = format!("slots=[{{slot=0,skill={skill}}}]").parse().unwrap();
+        table.remove("slots").unwrap()
+    };
+    let slot_icon =
+        |front: &mut FrontRuntime, icon| icon_at(front, "familiar_bar", "group_layout_0/area_slot_0", icon);
+    let empty =
+        |value: Option<toml::Value>| value.is_none_or(|value| value.as_array().is_some_and(Vec::is_empty));
+
+    // Character A builds a bar with skill 1; the dismissal saves it.
+    deliver(&mut front, &mut clock, 90);
+    assert!(!slot_icon(&mut front, "ui/fixture-first.png"));
+    tap(&mut front, &mut clock, KeyCode::KeyF);
+    click(&mut front, &mut clock, "familiar", "btn_skills");
+    control_mouse(&mut front, &mut clock, MouseButton::Right, SKILLS, "area_skill_0");
+    assert!(slot_icon(&mut front, "ui/fixture-first.png"));
+    deliver(&mut front, &mut clock, 91);
+    assert_eq!(bar(&front), Some(slots(1)));
+
+    // Character B starts without a bar: summoning loads nothing, and its own bar (skill 2) is saved apart.
+    switch(&mut front, &mut clock, 43);
+    assert!(empty(bar(&front)), "{:?}", bar(&front));
+    deliver(&mut front, &mut clock, 92);
+    assert!(!slot_icon(&mut front, "ui/fixture-first.png"));
+    if !window(&front, SKILLS).visible() {
+        tap(&mut front, &mut clock, KeyCode::KeyF);
+        click(&mut front, &mut clock, "familiar", "btn_skills");
+    }
+    control_mouse(&mut front, &mut clock, MouseButton::Right, SKILLS, "area_skill_1");
+    assert!(slot_icon(&mut front, "ui/fixture-second.png"));
+    deliver(&mut front, &mut clock, 93);
+    assert_eq!(bar(&front), Some(slots(2)));
+
+    // Each character reads back its own bar.
+    switch(&mut front, &mut clock, 42);
+    assert_eq!(bar(&front), Some(slots(1)));
+    switch(&mut front, &mut clock, 43);
+    assert_eq!(bar(&front), Some(slots(2)));
+}
+
+// FAM-001, FAM-002: the frame's `btn_close`, a zone change, and a frame tab the ID map points at a missing control.
+#[test]
+fn t_fam_01_frame_close_control_zone_change_and_missing_tab() {
+    let mut source = item_source(true);
+    familiar_settings(
+        &mut source,
+        "[fam.windows.familiar.ids]\nbtn_skills='fixture_absent_tab'",
+    );
+    let script = replies(WorldScript::new(OWN), 90, [info(PET, "Tern", Some(1234))]).on_send(
+        ClientMessage::Emote { action: 91 },
+        [
+            (
+                0,
+                ServerMessage::ZoneChange {
+                    zone: 15,
+                    position: [0.0; 3],
+                    heading: 0.0,
+                },
+            ),
+            (4, ServerMessage::ZoneEntered { zone: 15 }),
+        ],
+    );
+    let (mut front, mut clock, _) = movement_session_from(script, &source, |_| {});
+    deliver(&mut front, &mut clock, 90);
+    let shown =
+        |front: &FrontRuntime| ["familiar", STATE, ITEMS, SKILLS].map(|name| window(front, name).visible());
+    tap(&mut front, &mut clock, KeyCode::KeyF);
+    assert_eq!(shown(&front), [true, true, false, false]);
+    click(&mut front, &mut clock, "familiar", "btn_items");
+    assert_eq!(shown(&front), [true, false, true, false]);
+    // The layout still has a control named `btn_skills`, but the ID map sends the tab elsewhere: it is inert.
+    click(&mut front, &mut clock, "familiar", "btn_skills");
+    assert_eq!(
+        shown(&front),
+        [true, false, true, false],
+        "a missing tab does nothing"
+    );
+    assert!(node(&front, "familiar", "btn_skills_active").hidden);
+    assert!(node(&front, "familiar", "btn_items").hidden);
+
+    click(&mut front, &mut clock, "familiar", "btn_close");
+    assert_eq!(
+        shown(&front),
+        [false; 4],
+        "btn_close closes the frame and its pages"
+    );
+    tap(&mut front, &mut clock, KeyCode::KeyF);
+    assert_eq!(shown(&front), [true, false, true, false]);
+
+    front.send_world(ClientMessage::Emote { action: 91 }).unwrap();
+    super::super::run_until(&mut front, &mut clock, |front| {
+        front.screen() == crate::Screen::World && front.world_player().is_some_and(|player| player.zone == 15)
+    });
+    assert_eq!(shown(&front), [false; 4], "a zone change closes the frame");
 }
 
 #[test]

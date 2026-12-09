@@ -293,6 +293,7 @@ pub struct Task {
     group: Option<u32>,
     description: Arc<str>,
     stage: Stage,
+    detached: bool,
 }
 
 impl fmt::Debug for Task {
@@ -303,6 +304,7 @@ impl fmt::Debug for Task {
             .field("key", &self.key)
             .field("group", &self.group)
             .field("description", &self.description)
+            .field("detached", &self.detached)
             .finish_non_exhaustive()
     }
 }
@@ -317,6 +319,7 @@ impl Task {
             group: None,
             description: description.into(),
             stage,
+            detached: false,
         }
     }
 
@@ -335,6 +338,15 @@ impl Task {
     /// The owner's group, whose cap [`TaskPool::set_group_cap`] sets (ENG-045).
     pub fn group(mut self, group: u32) -> Self {
         self.group = Some(group);
+        self
+    }
+
+    /// A task whose stages hand their output over themselves, as a texture or mesh cache's job sends its result to
+    /// its cache (ENG-050): its last stage's value is dropped on the worker instead of waiting in the completion
+    /// queue, so it never fills that queue and nothing drains it. It is scheduled, raised, capped and cancelled as
+    /// any other.
+    pub fn detached(mut self) -> Self {
+        self.detached = true;
         self
     }
 }
@@ -489,6 +501,8 @@ struct Meta {
     group: Option<u32>,
     description: Arc<str>,
     cancel: Arc<AtomicBool>,
+    /// [`Task::detached`]: its result is not delivered.
+    detached: bool,
 }
 
 struct Pending {
@@ -798,6 +812,7 @@ impl Shared {
                 group: task.group,
                 description: task.description,
                 cancel: Arc::new(AtomicBool::new(false)),
+                detached: task.detached,
             },
             started: false,
             stage: task.stage,
@@ -919,6 +934,14 @@ impl Shared {
                         started: true,
                         stage,
                         charge,
+                    });
+                }
+                Step::Done(result) if meta.detached => {
+                    state.release_group(&meta, true);
+                    state.places.remove(&meta.id);
+                    discarded = Some(Next {
+                        step: Step::Done(result),
+                        holding: 0,
                     });
                 }
                 Step::Done(result) => {

@@ -262,44 +262,109 @@ fn aud_003_a_pooled_stream_stays_1_s_ahead_of_playback() {
     while pool.try_next().is_some() {}
 }
 
+/// The client's asset manager with one synthetic release holding `sound/tone.flac` as a sound and `music/tone.flac`
+/// as music, on a pool the test steps.
+struct ManagedFixture {
+    pool: TaskPool,
+    assets: crate::assets::manager::AssetManager,
+    source: Arc<crate::assets::manager::tests::Synthetic>,
+}
+
+impl ManagedFixture {
+    fn new(config: crate::assets::manager::AssetConfig) -> Self {
+        use crate::assets::manager::{AssetManager, AssetSource, tests::Synthetic};
+
+        let pool = TaskPool::stepped(2);
+        let assets = AssetManager::with_config(pool.sender(), config);
+        let source = Arc::new(
+            Synthetic::default()
+                .with("sound/tone.flac", AssetKind::Sound, TONE)
+                .with("music/tone.flac", AssetKind::Music, TONE),
+        );
+        assets.set_source(Arc::clone(&source) as Arc<dyn AssetSource>);
+        Self { pool, assets, source }
+    }
+
+    /// A provider that reads nothing itself: every clip comes from the manager.
+    fn sounds(&self) -> PooledSounds {
+        let unused: ReadSound =
+            Arc::new(|asset: &str| Err(io::Error::other(format!("{asset} read outside the manager"))));
+        PooledSounds::new(self.pool.sender(), unused).managed(self.assets.clone())
+    }
+
+    /// Runs the queued stages, then F3 at `seconds` of frame time. The provider's own tasks (stream opens and
+    /// refills) may finish alongside the manager's loads.
+    fn f3(&self, seconds: u64) {
+        self.run();
+        self.assets
+            .apply(Duration::from_secs(seconds), Duration::from_secs(60));
+    }
+
+    /// Runs the queued stages and hands the manager its loads; returns the class and description of the provider's
+    /// own tasks that finished.
+    fn run(&self) -> Vec<(TaskClass, String)> {
+        while self.pool.step() {}
+        let mut own = Vec::new();
+        while let Some(completion) = self.pool.try_next() {
+            if let Some(other) = self.assets.accept(completion) {
+                assert!(other.failure().is_none(), "{other:?}");
+                assert!(other.description().starts_with("stream "), "{other:?}");
+                own.push((other.class(), other.description().to_owned()));
+            }
+        }
+        own
+    }
+
+    fn music_stream_kept(&self) -> bool {
+        self.assets
+            .contains_stream(&"music/tone.flac".parse().unwrap(), AssetKind::Music)
+    }
+
+    fn tone_unreferenced(&self) -> bool {
+        self.assets
+            .is_unreferenced(&"sound/tone.flac".parse().unwrap(), AssetKind::Sound)
+    }
+
+    fn tone_kept(&self) -> bool {
+        self.assets
+            .contains(&"sound/tone.flac".parse().unwrap(), AssetKind::Sound)
+    }
+}
+
+/// Renders until `voice` has ended.
+fn play_out(mixer: &mut Mixer, voice: VoiceId) {
+    let start = Instant::now();
+    while mixer.is_playing(voice) {
+        assert!(start.elapsed() < PATIENCE, "the sound never ended");
+        audible(mixer);
+    }
+}
+
 /// ENG-050, ENG-051, ENG-060, ENG-068: with the asset manager, a clip is an entry of kind `sound` loaded on the pool:
 /// its play waits until the F3 that makes the entry ready, then plays; later requests share the entry, which is
-/// charged its decoded samples against the sound budget. A sound declared as another kind fails with `kind`, is
-/// reported to the next request and loads again after it.
+/// charged its decoded samples against the sound budget. A sound declared as another kind fails with `kind`; the
+/// failed entry is kept for `assets.keep_s`, so a request in that time fails at once without trying again, and the
+/// first request after it tries again (ENG-057, Q-1654). The voice holds the entry, not the provider: it stays
+/// referenced after its provider is gone until the voice ends.
 #[test]
 fn eng_050_a_managed_clip_is_a_sound_entry_that_plays_from_the_f3_that_readies_it() {
-    use crate::assets::manager::{AssetManager, AssetSource, Budget, Reason, tests::Synthetic};
+    use crate::assets::manager::{AssetConfig, Budget, Reason};
 
-    let pool = TaskPool::stepped(2);
-    let assets = AssetManager::new(pool.sender());
-    let source = Arc::new(
-        Synthetic::default()
-            .with("sound/tone.flac", AssetKind::Sound, TONE)
-            .with("music/tone.flac", AssetKind::Music, TONE),
-    );
-    assets.set_source(Arc::clone(&source) as Arc<dyn AssetSource>);
-    let unused: ReadSound =
-        Arc::new(|asset: &str| Err(io::Error::other(format!("{asset} read outside the manager"))));
-    let mut sounds = PooledSounds::new(pool.sender(), unused).managed(assets.clone());
+    let fixture = ManagedFixture::new(AssetConfig::default());
+    let (assets, source) = (&fixture.assets, &fixture.source);
+    let mut sounds = fixture.sounds();
     let mut mixer = Mixer::new(Config::default(), Settings::default()).unwrap();
-    // F3 at `seconds` of frame time.
-    let f3 = |seconds: u64| {
-        while let Some(completion) = pool.try_next() {
-            assert!(assets.accept(completion).is_none());
-        }
-        assets.apply(Duration::from_secs(seconds), Duration::from_secs(60));
-    };
 
     let load = sounds.clip("sound/tone.flac").unwrap();
     let pending = loading(&load);
-    mixer.play_load(ui(1), load).unwrap().unwrap();
-    while pool.step() {}
+    let voice = mixer.play_load(ui(1), load).unwrap().unwrap();
+    while fixture.pool.step() {}
     assert!(
         !pending.is_finished(),
         "the clip is ready at F3, not when its stages end"
     );
     assert!(!audible(&mut mixer));
-    f3(0);
+    fixture.f3(0);
     assert!(pending.is_finished());
     assert!(audible(&mut mixer), "the sound plays from the F3 that readies it");
     assert!(matches!(
@@ -314,25 +379,296 @@ fn eng_050_a_managed_clip_is_a_sound_entry_that_plays_from_the_f3_that_readies_i
         charge.charge > 0 && charge.charge.is_multiple_of(4),
         "decoded f32 samples: {charge:?}"
     );
-    assert_eq!(charge.referenced, charge.charge, "the provider holds it");
+    assert_eq!(charge.referenced, charge.charge, "the playing voice holds it");
 
-    // A music asset played as a clip: `kind`, reported to the next request, then tried again.
+    // A music asset played as a clip: `kind`; within the keep time the kept failure answers at once.
     assert!(sounds.clip("music/tone.flac").is_err());
-    f3(0);
+    fixture.f3(0);
     assert!(sounds.clip("music/tone.flac").is_err());
-    assert_eq!(assets.stats().failures(Reason::Kind), 2);
+    assert_eq!(
+        assets.stats().failures(Reason::Kind),
+        1,
+        "not tried again within its keep time"
+    );
     assert_eq!(source.reads(), 1);
-    drop(sounds);
-    f3(1);
+    drop((sounds, pending));
+    fixture.f3(1);
+    assert!(mixer.is_playing(voice));
+    assert_eq!(
+        assets.stats().charge(Budget::Sound).referenced,
+        charge.charge,
+        "still held by the voice after its provider is gone"
+    );
+    play_out(&mut mixer, voice);
+    fixture.f3(1);
     assert_eq!(
         assets.stats().charge(Budget::Sound).referenced,
         0,
-        "unreferenced with its provider"
+        "unreferenced once its voice ends"
     );
-    f3(11);
+    fixture.f3(12);
     assert_eq!(
         assets.stats().charge(Budget::Sound),
         Default::default(),
         "released when the keep time ends (ENG-062)"
     );
+    assert!(fixture.sounds().clip("music/tone.flac").is_err());
+    assert_eq!(
+        assets.stats().failures(Reason::Kind),
+        2,
+        "the failed sound is tried again after its keep time"
+    );
+}
+
+/// ENG-062, ENG-067: a sound asked to play is held by its voice. Its entry stays referenced while the play waits for
+/// it and while the voice plays, though the provider keeps no hold; once the voice ends the entry is unreferenced,
+/// stays for `assets.keep_s` and is released at the first F3 after it.
+#[test]
+fn eng_062_a_finished_sound_releases_its_entry_after_its_keep_time() {
+    use crate::assets::manager::AssetConfig;
+
+    let fixture = ManagedFixture::new(AssetConfig::default().with_keep(Duration::from_secs(10)));
+    let mut sounds = fixture.sounds();
+    let mut mixer = Mixer::new(Config::default(), Settings::default()).unwrap();
+
+    let voice = mixer
+        .play_load(ui(1), sounds.clip("sound/tone.flac").unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(!fixture.tone_unreferenced(), "the waiting play holds its entry");
+    fixture.f3(0);
+    assert!(audible(&mut mixer));
+    assert!(mixer.is_playing(voice));
+    fixture.f3(1);
+    assert!(!fixture.tone_unreferenced(), "the playing voice holds its entry");
+
+    // Found unreferenced as of the last F3, at 1 s.
+    play_out(&mut mixer, voice);
+    assert!(fixture.tone_unreferenced(), "the ended voice let it go");
+    fixture.f3(2);
+    fixture.f3(10);
+    assert!(fixture.tone_kept(), "kept for its keep time");
+    fixture.f3(11);
+    assert!(!fixture.tone_kept(), "released when its keep time ends");
+    assert_eq!(fixture.source.reads(), 1);
+    drop(sounds);
+}
+
+/// ENG-064, ENG-067: eviction never takes a playing sound's entry. With the `sound` budget smaller than one clip, the
+/// entry is over budget from the F3 that readies it, yet stays while its voice plays; the F3 after the voice ends
+/// evicts it at once, whatever its keep time.
+#[test]
+fn eng_064_a_playing_sounds_entry_is_not_evicted() {
+    use crate::assets::manager::{AssetConfig, Budget};
+
+    let fixture = ManagedFixture::new(
+        AssetConfig::default()
+            .with_keep(Duration::from_secs(10))
+            .with_budget(Budget::Sound, 1),
+    );
+    let mut sounds = fixture.sounds();
+    let mut mixer = Mixer::new(Config::default(), Settings::default()).unwrap();
+    let voice = mixer
+        .play_load(ui(1), sounds.clip("sound/tone.flac").unwrap())
+        .unwrap()
+        .unwrap();
+    fixture.f3(0);
+    assert!(audible(&mut mixer), "the voice starts");
+    fixture.f3(0);
+    assert!(fixture.tone_kept(), "the playing voice keeps its entry");
+    let stats = fixture.assets.stats();
+    assert_eq!(stats.evictions(), 0);
+    assert!(stats.charge(Budget::Sound).charge > 1, "over its budget");
+    assert!(audible(&mut mixer), "and still plays it");
+
+    play_out(&mut mixer, voice);
+    fixture.f3(1);
+    assert_eq!(fixture.assets.stats().evictions(), 1);
+    assert!(!fixture.tone_kept(), "evicted once its voice ended");
+    drop(sounds);
+}
+
+/// ENG-050, ENG-060, ENG-067: with the asset manager, a music stream is a `high` streamed entry of kind `music`,
+/// charged to the `stream` budget its encoded bytes and nothing to `sound`; its open runs from the F3 that readies
+/// the entry, as a `high` task. A second play shares the entry. Streamed ambience, a `sound` asset played as a
+/// stream, is a streamed entry of kind `sound`, also charged to `stream`, apart from that asset's clip entry.
+#[test]
+fn eng_060_a_managed_music_stream_is_a_streamed_entry_charged_to_stream() {
+    use crate::assets::manager::{AssetConfig, AssetState, Budget, Charge};
+
+    let fixture = ManagedFixture::new(AssetConfig::default());
+    let (assets, source) = (&fixture.assets, &fixture.source);
+    let mut sounds = fixture.sounds();
+    let mut mixer = Mixer::new(Config::default(), Settings::default()).unwrap();
+    let music_id = "music/tone.flac".parse().unwrap();
+
+    let play = music(1);
+    let stream = sounds.stream("music/tone.flac", play.loops()).unwrap();
+    let voice = mixer.play_stream_load(play, stream).unwrap().unwrap();
+    assert_eq!(assets.stats().entries(AssetKind::Music, AssetState::Queued), 1);
+    assert!(fixture.music_stream_kept());
+    assert!(
+        !assets.contains(&music_id, AssetKind::Music),
+        "not a whole-asset entry"
+    );
+    while fixture.pool.step() {}
+    let loads: Vec<_> = std::iter::from_fn(|| fixture.pool.try_next())
+        .map(|completion| {
+            let load = (completion.class(), completion.description().to_owned());
+            assert!(assets.accept(completion).is_none(), "{load:?}");
+            load
+        })
+        .collect();
+    assert_eq!(
+        loads,
+        [(TaskClass::High, "music stream music/tone.flac".to_owned())],
+        "ENG-067: a stream's opening is `high`"
+    );
+    assert!(
+        !audible(&mut mixer),
+        "the open waits for the F3 that readies the entry"
+    );
+    assert_eq!(mixer.opening(), 1);
+
+    fixture.f3(0);
+    let stats = assets.stats();
+    assert_eq!(stats.entries(AssetKind::Music, AssetState::Ready), 1);
+    let encoded = TONE.len() as u64;
+    assert_eq!(
+        stats.charge(Budget::Stream),
+        Charge {
+            charge: encoded,
+            referenced: encoded
+        },
+        "its encoded bytes, held by its play"
+    );
+    assert_eq!(stats.charge(Budget::Sound), Charge::default());
+    assert_eq!(
+        fixture.run(),
+        [(TaskClass::High, "stream music/tone.flac".to_owned())],
+        "the play's open, queued by that F3"
+    );
+    assert!(audible(&mut mixer), "the stream plays once opened");
+    assert!(mixer.is_playing(voice));
+
+    // A second play of the music shares the entry.
+    let again = sounds.stream("music/tone.flac", true).unwrap();
+    mixer.play_stream_load(music(2), again).unwrap().unwrap();
+    assert_eq!(
+        fixture.run().len(),
+        1,
+        "its open is queued at once: the entry is ready"
+    );
+    assert_eq!(source.reads(), 1);
+
+    // Streamed ambience: a `sound` asset played as a stream, apart from its clip.
+    let ambience = sounds.stream("sound/tone.flac", true).unwrap();
+    mixer
+        .play_stream_load(
+            Play::new(3, VoiceTarget::Stream { slot: 3 }, Group::Ambience),
+            ambience,
+        )
+        .unwrap()
+        .unwrap();
+    mixer
+        .play_load(ui(4), sounds.clip("sound/tone.flac").unwrap())
+        .unwrap();
+    fixture.f3(0);
+    let sound_id = "sound/tone.flac".parse().unwrap();
+    assert!(assets.contains_stream(&sound_id, AssetKind::Sound));
+    assert!(assets.contains(&sound_id, AssetKind::Sound));
+    let stats = assets.stats();
+    assert_eq!(stats.entries(AssetKind::Sound, AssetState::Ready), 2);
+    assert_eq!(
+        stats.charge(Budget::Stream).charge,
+        2 * encoded,
+        "the ambience's bytes too"
+    );
+    assert!(
+        stats.charge(Budget::Sound).charge > 0,
+        "the clip's decoded samples"
+    );
+    assert_eq!(source.reads(), 3);
+}
+
+/// ENG-062, ENG-067: a stream is held by its voice. A stream that does not loop holds its entry while it opens and
+/// plays; once it has ended the entry is unreferenced, stays for `assets.keep_s` and is released at the first F3
+/// after it.
+#[test]
+fn eng_062_an_ended_streams_entry_is_released_after_its_keep_time() {
+    use crate::assets::manager::AssetConfig;
+
+    let fixture = ManagedFixture::new(AssetConfig::default().with_keep(Duration::from_secs(10)));
+    let mut sounds = fixture.sounds();
+    let mut mixer = Mixer::new(Config::default(), Settings::default()).unwrap();
+    let music_id = "music/tone.flac".parse().unwrap();
+    let unreferenced = |assets: &crate::assets::manager::AssetManager| {
+        assets.is_stream_unreferenced(&music_id, AssetKind::Music)
+    };
+
+    let mut once = music(1);
+    once.looping = Some(false);
+    let stream = sounds.stream("music/tone.flac", once.loops()).unwrap();
+    let voice = mixer.play_stream_load(once, stream).unwrap().unwrap();
+    fixture.f3(0);
+    assert!(
+        !unreferenced(&fixture.assets),
+        "the play waiting for its open holds it"
+    );
+    fixture.run();
+    assert!(audible(&mut mixer), "the stream plays");
+    fixture.f3(1);
+    assert!(!unreferenced(&fixture.assets), "the playing voice holds it");
+
+    // Found unreferenced as of the last F3, at 1 s.
+    play_out(&mut mixer, voice);
+    assert!(unreferenced(&fixture.assets), "the ended voice let it go");
+    fixture.f3(2);
+    fixture.f3(10);
+    assert!(fixture.music_stream_kept(), "kept for its keep time");
+    fixture.f3(11);
+    assert!(!fixture.music_stream_kept(), "released when its keep time ends");
+    assert_eq!(fixture.source.reads(), 1);
+    drop(sounds);
+}
+
+/// ENG-064, ENG-067: eviction never takes a playing or fading stream's entry. With the `stream` budget smaller than
+/// one stream, the entry is over budget from the F3 that readies it, yet stays while its voice plays and while it
+/// fades out; the F3 after the fade-out ends evicts it at once, whatever its keep time.
+#[test]
+fn eng_064_a_playing_or_fading_streams_entry_is_not_evicted() {
+    use crate::assets::manager::{AssetConfig, Budget};
+
+    let fixture = ManagedFixture::new(
+        AssetConfig::default()
+            .with_keep(Duration::from_secs(10))
+            .with_budget(Budget::Stream, 1),
+    );
+    let mut sounds = fixture.sounds();
+    let mut mixer = Mixer::new(Config::default(), Settings::default()).unwrap();
+    let play = music(1);
+    let stream = sounds.stream("music/tone.flac", play.loops()).unwrap();
+    let voice = mixer.play_stream_load(play, stream).unwrap().unwrap();
+    fixture.f3(0);
+    fixture.run();
+    assert!(audible(&mut mixer), "the stream plays");
+    fixture.f3(0);
+    let stats = fixture.assets.stats();
+    assert!(fixture.music_stream_kept(), "the playing voice keeps its entry");
+    assert_eq!(stats.evictions(), 0);
+    assert!(stats.charge(Budget::Stream).charge > 1, "over its budget");
+    assert!(stats.over_budget(Budget::Stream));
+
+    mixer.stop(voice, Duration::from_millis(500));
+    assert!(audible(&mut mixer), "fading out");
+    fixture.f3(1);
+    assert!(mixer.is_playing(voice));
+    assert!(fixture.music_stream_kept(), "the fading voice keeps its entry");
+    assert_eq!(fixture.assets.stats().evictions(), 0);
+
+    play_out(&mut mixer, voice);
+    fixture.f3(1);
+    assert_eq!(fixture.assets.stats().evictions(), 1);
+    assert!(!fixture.music_stream_kept(), "evicted once its fade-out ended");
+    drop(sounds);
 }

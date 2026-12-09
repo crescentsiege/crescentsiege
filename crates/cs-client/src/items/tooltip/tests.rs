@@ -700,7 +700,7 @@ rows=[{text='{sealed_name} {sealed_level}'},{text='At {sealed_progress}'}]
 // progress and satiety ÷ 100 by `fam.percent_format`); records follow a full list, a partial update and a removal;
 // without a record, or for an item that is not a familiar, nothing is added.
 #[test]
-fn fam_011_familiar_items_with_a_record_get_the_tooltip_rows() {
+fn t_fam_02_fam_011_familiar_items_with_a_record_get_the_tooltip_rows() {
     use crate::session::m13::FamiliarRecord;
     const FAMILIAR: u32 = 92;
     let mut fixture = Fixture::new("");
@@ -820,10 +820,10 @@ fn fam_011_familiar_items_with_a_record_get_the_tooltip_rows() {
     assert!(rows(&records, &second).is_empty(), "no record, no rows");
 }
 
-// ITM-028: the shown name is a replacing variant's name, else the base name, with `selfname` filled in; a
+// T-ITM-04, ITM-028: the shown name is a replacing variant's name, else the base name, with `selfname` filled in; a
 // combined upgrade above 0 is formatted with `items.name_upgrade`, by default `{name} +{upgrade}`.
 #[test]
-fn itm_028_shown_name_takes_replacing_variant_names_upgrades_and_selfname() {
+fn t_itm_04_itm_028_shown_name_takes_replacing_variant_names_upgrades_and_selfname() {
     use cs_world::items::{ItemAudience, ItemCatalog};
 
     let definitions = engine_tables().unwrap();

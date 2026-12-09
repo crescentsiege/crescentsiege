@@ -6,7 +6,7 @@ use crate::inventory::{ItemError, column};
 use cs_proto::SkillPointsReason;
 use cs_storage::{CharId, GmLevel, ItemPlace};
 
-use super::{Zone, ZoneError, kills::KillCause, npc::death};
+use super::{Zone, ZoneError, kills::KillCause, npc::death, party_award::LevelGain};
 
 #[derive(Clone, Copy)]
 pub(crate) enum GmVitals {
@@ -329,6 +329,8 @@ impl Zone {
         let previous_hp_pct = player.spawn.hp_pct;
         let previous_skill_points = self.simulation.stats.free_skill_points(&player.character.state);
         let player = self.residents.get_mut(&id).ok_or(ZoneError::GmPlayer)?;
+        // NQS-071: the levels a raise passed, each with whether its award added stat points.
+        let mut gains = Vec::new();
         match action {
             GmVitals::Heal => {
                 if !player.alive() {
@@ -372,8 +374,18 @@ impl Zone {
                     }
                     if rewarded {
                         player.refill_after_level_change(stats);
-                        player.award_level_rewards(stats, &self.rules, &self.npcs.rng);
+                        let stat_points = player.award_level_rewards(stats, &self.rules, &self.npcs.rng);
+                        gains.push(LevelGain {
+                            level: step,
+                            stat_points,
+                        });
                     }
+                }
+                if !rewarded {
+                    gains.extend((previous_level + 1..=level).map(|level| LevelGain {
+                        level,
+                        stat_points: false,
+                    }));
                 }
                 player.refill_after_level_change(stats);
             }
@@ -427,6 +439,7 @@ impl Zone {
         if hp_pct_changed {
             self.publish_state_at(id, position);
         }
+        self.party_level_awards(id, gains);
         self.event_levels(id, previous_level, new_level);
         Ok(())
     }

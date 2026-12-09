@@ -1,7 +1,8 @@
 //! Stall signs and the order of stall replies (specs/32 MSG-085, MSG-086) on the running server.
 
 use cs_bot::proto::{
-    ClientMessage, InventoryReason, Pos, StallAdd, StallBrowse, StallBuy, StallOpen, StallStart, ZoneReady,
+    ClientMessage, InventoryReason, MoveInput, MoveMode, Pos, StallAdd, StallBrowse, StallBuy, StallOpen,
+    StallStart, ZoneReady,
 };
 
 use super::*;
@@ -271,4 +272,159 @@ async fn settle(world: &World, bot: &mut Bot, entity: EntityId) -> Vec<ServerMes
     world.tick_zone(WORLD, 1, 1).await.unwrap();
     seen.extend(zone_barrier(bot, entity).await);
     seen
+}
+
+/// The kind of every message in `seen`, in order: a stall sign or the owner's spawn and
+/// despawn with what tells them apart, anything else by its name.
+fn sign_kinds(seen: &[ServerMessage], owner: EntityId) -> Vec<String> {
+    seen.iter()
+        .filter_map(|message| match message {
+            ServerMessage::StallSign(sign) if sign.owner == owner => {
+                Some(format!("sign {} {:?} {:?}", sign.open, sign.title, sign.board))
+            }
+            ServerMessage::EntitySpawn(spawn) if spawn.id == owner => Some("spawn".to_owned()),
+            ServerMessage::EntityDespawn(despawn) if despawn.id == owner => Some("despawn".to_owned()),
+            ServerMessage::MoveCorrection(_) => Some("correction".to_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Walk `bot` along `steps`, each step applied by the zone's next ticks; every message it was
+/// sent on the way and after the last step's zone round trip.
+async fn walk(
+    world: &World,
+    bot: &mut Bot,
+    entity: EntityId,
+    first_seq: u16,
+    steps: &[f32],
+) -> Vec<ServerMessage> {
+    let mut seen = Vec::new();
+    for (seq, &x) in (first_seq..).zip(steps) {
+        world.tick_zone(WORLD, 1, 3).await.unwrap();
+        bot.move_input(MoveInput {
+            seq,
+            tick: u32::MAX,
+            position: [x, 0.0, 4.0],
+            heading: 0.0,
+            mode: MoveMode::Walk,
+            speed: None,
+        })
+        .unwrap();
+        world.tick_zone(WORLD, 1, 1).await.unwrap();
+        seen.extend(zone_barrier(bot, entity).await);
+    }
+    seen.extend(settle(world, bot, entity).await);
+    seen
+}
+
+/// T-MSG-71 (MSG-085): a player who walks into range of an open stall gets the owner's
+/// `EntitySpawn` then its `StallSign`; one who walks out gets `EntityDespawn` and no `StallSign`;
+/// the open, a board change and the close reach every interested player exactly once, the owner
+/// included, and nobody out of range.
+#[tokio::test]
+async fn t_msg_71_stall_signs_follow_range_entry_and_reach_each_interested_player_once() {
+    let _timed = Timed::start("t_msg_71");
+    let world = World::start(stall_content()).await;
+    let seller = world
+        .player(
+            Seed::new("Seller")
+                .at(6.0, 4.0)
+                .items(vec![instance(1, 0, 101, 2001, 5)]),
+        )
+        .await;
+    let buyer = world.player(Seed::new("Buyer").at(6.5, 4.0).money(100)).await;
+    // Interest regions are 8 m with a radius of one: x 16.4 is two regions from the owner.
+    let walker = world.player(Seed::new("Walker").at(16.4, 4.0)).await;
+    let (mut owner, owner_entity, _) = world.join("Seller", seller).await;
+    let (mut shopper, shopper_entity, _) = world.join("Buyer", buyer).await;
+    let (mut walking, walker_entity, entry) = world.join("Walker", walker).await;
+    assert!(!entry.entities.iter().any(|spawn| spawn.id == owner_entity));
+    let open_sign = r#"sign true "Signs" [2001, 3]"#;
+    let sold_sign = r#"sign true "Signs" [2001, 2]"#;
+    let closed_sign = r#"sign false "" [0, 0]"#;
+    // Each interested player's signs for one change: up to the expected one, then a settled zone
+    // round trip, so a second copy would show.
+    let once = async |world: &World, bot: &mut Bot, entity: EntityId, expected: &str| {
+        let mut seen = until(bot, |message| {
+            sign_kinds(std::slice::from_ref(message), owner_entity)
+                .first()
+                .map(String::as_str)
+                == Some(expected)
+        })
+        .await;
+        seen.extend(settle(world, bot, entity).await);
+        let signs: Vec<_> = sign_kinds(&seen, owner_entity)
+            .into_iter()
+            .filter(|kind| kind.starts_with("sign"))
+            .collect();
+        assert_eq!(signs, [expected], "{seen:#?}");
+    };
+    let none = async |world: &World, bot: &mut Bot, entity: EntityId| {
+        let seen = settle(world, bot, entity).await;
+        assert!(sign_kinds(&seen, owner_entity).is_empty(), "{seen:#?}");
+    };
+
+    // Open: the owner and the buyer near by, once each; the distant walker nothing.
+    owner.stall_open(StallOpen { seq: 1 }).unwrap();
+    through_result(&mut owner, 1).await;
+    owner
+        .stall_add(StallAdd {
+            seq: 2,
+            place: 0,
+            at: Pos { area: 1, index: 0 },
+            serial: 101,
+            count: 3,
+            price: 10,
+        })
+        .unwrap();
+    through_result(&mut owner, 2).await;
+    owner
+        .stall_start(StallStart {
+            seq: 3,
+            title: "Signs".to_owned(),
+        })
+        .unwrap();
+    once(&world, &mut owner, owner_entity, open_sign).await;
+    once(&world, &mut shopper, shopper_entity, open_sign).await;
+    none(&world, &mut walking, walker_entity).await;
+
+    // Walking into range: the owner's spawn, then its open sign, once.
+    let seen = walk(&world, &mut walking, walker_entity, 1, &[16.0, 15.6]).await;
+    assert_eq!(sign_kinds(&seen, owner_entity), ["spawn", open_sign], "{seen:#?}");
+
+    // A board change reaches all three once.
+    shopper
+        .stall_browse(StallBrowse {
+            seq: 1,
+            owner: owner_entity,
+        })
+        .unwrap();
+    through_result(&mut shopper, 1).await;
+    shopper
+        .stall_buy(StallBuy {
+            seq: 2,
+            owner: owner_entity,
+            place: 0,
+            serial: 101,
+            count: 1,
+            price: 10,
+            to: None,
+        })
+        .unwrap();
+    once(&world, &mut owner, owner_entity, sold_sign).await;
+    once(&world, &mut shopper, shopper_entity, sold_sign).await;
+    once(&world, &mut walking, walker_entity, sold_sign).await;
+
+    // Walking out of range: the owner's despawn and no sign.
+    let seen = walk(&world, &mut walking, walker_entity, 3, &[16.0, 16.4]).await;
+    assert_eq!(sign_kinds(&seen, owner_entity), ["despawn"], "{seen:#?}");
+
+    // The close reaches the owner and the buyer once; the walker, out of range, nothing.
+    owner.stall_close().unwrap();
+    once(&world, &mut owner, owner_entity, closed_sign).await;
+    once(&world, &mut shopper, shopper_entity, closed_sign).await;
+    none(&world, &mut walking, walker_entity).await;
+    drop((owner, shopper, walking));
+    world.end().await;
 }

@@ -1107,5 +1107,7 @@ fn t_skc_03_reset_without_a_confirmation_string_uses_the_quote() {
     clock.run(&mut front);
     assert!(front.ui.messages.focused().is_none());
     assert_eq!(skill_requests(&recording), [reset(true, 0), reset(false, 20)]);
+    // The reset is sent at F8 of the frame that read the quote (ENG-094); its result arrives in the next frame.
+    clock.run(&mut front);
     notice(&front, "Reset done 20", u32::MAX);
 }

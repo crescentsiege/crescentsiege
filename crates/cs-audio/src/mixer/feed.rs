@@ -22,7 +22,7 @@ use crate::PcmSource;
 
 use super::{
     SAMPLE_RATE, StereoFrame,
-    pcm::{channels, invalid, loop_points, stereo},
+    pcm::{Hold, channels, invalid, loop_points, stereo},
 };
 
 /// How much a fed stream keeps decoded ahead of playback once it plays (AUD-003, ENG-042: at least 1 s).
@@ -65,6 +65,7 @@ pub struct StreamFeed {
     shared: Arc<Shared>,
     consumer: Consumer<StereoFrame>,
     refill: Refill,
+    hold: Option<Hold>,
 }
 
 impl std::fmt::Debug for StreamFeed {
@@ -73,6 +74,7 @@ impl std::fmt::Debug for StreamFeed {
             .field("opened", &self.shared.opened.get())
             .field("ahead", &self.consumer.slots())
             .field("ended", &self.shared.ended.load(Ordering::Relaxed))
+            .field("held", &self.hold.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -100,9 +102,19 @@ impl StreamFeed {
                 shared,
                 consumer,
                 refill,
+                hold: None,
             },
             fill,
         )
+    }
+
+    /// The feed with `hold`, which the play keeps while its feed opens and its voice keeps until it ends, a fade-out
+    /// included ([`Hold`]): an asset provider's hold on the stream's entry (ENG-050, ENG-067: music and ambience
+    /// streams are held by their voices).
+    #[must_use]
+    pub fn held(mut self, hold: Hold) -> Self {
+        self.hold = Some(hold);
+        self
     }
 
     /// The open's result, or `None` while it runs.

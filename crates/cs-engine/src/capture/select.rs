@@ -1,15 +1,12 @@
 //! REF-019 clock controls for a staged select scene.
 
-use std::time::Duration;
-
 use cs_formats::character::{Clip, LoopMode};
-use cs_platform::window::PixelSize;
 use cs_world::animation::StartOptions;
 
-use crate::front_scene::{SelectScene, SelectVideo, render::Background};
+use crate::front_scene::SelectScene;
 use crate::{
-    assets::{Assets, Result},
-    scene::{Character, Preview, camera::Camera},
+    assets::Result,
+    scene::{Character, Preview},
 };
 
 impl SelectScene {
@@ -21,33 +18,6 @@ impl SelectScene {
             {
                 character.phase_capture_loop(fraction)?;
             }
-        }
-        Ok(())
-    }
-
-    /// Step the background without filling a render target for an unsampled frame.
-    pub fn settle_capture(
-        &mut self,
-        size: PixelSize,
-        assets: &Assets,
-        step: Duration,
-        video: SelectVideo,
-    ) -> Result<()> {
-        if let Background::Zone(world) = &mut self.background {
-            if let Some(zone) = &mut world.select {
-                zone.update(&self.camera, video.view_distance);
-            }
-            world.set_weapon_effects(video.weapon_effects);
-            world.settle_with(
-                size,
-                assets,
-                &mut Camera::default(),
-                (step, Some(step.as_secs_f32())),
-                &mut self.objects,
-            )?;
-        } else {
-            // The flat backdrop also runs character attachment effects.
-            drop(self.prepare(size, assets, step, video)?);
         }
         Ok(())
     }

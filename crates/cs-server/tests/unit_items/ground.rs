@@ -929,3 +929,69 @@ async fn hls_021_default_and_invalid_money_bonus_credit_the_amount_without_a_bon
     )
     .await;
 }
+
+/// T-MSG-63 (`MoneyBonus`, the note "4B, money bonus"): with a test `money_bonus` rule, the
+/// receiver gets `MoneyBonus` before the `InventoryUpdate { reason: pick_up }` that reports the
+/// money, and a viewer gets the same `MoneyBonus` and no `InventoryUpdate`. The credited amount
+/// arrives only in the update (the receiver's balance is not raised by `MoneyBonus` itself).
+#[tokio::test]
+async fn t_msg_63_money_bonus_precedes_the_receivers_update_and_reaches_a_viewer() {
+    use cs_bot::proto::MoneyBonus;
+
+    let _timed = Timed::start("t_msg_63");
+    let rules = RULES.replacen("return {", &format!("return {{{BONUS_RULE}"), 1);
+    let world = Ground {
+        rules: &rules,
+        ..Ground::new("")
+    }
+    .start()
+    .await;
+    let hunter_id = world.player(seed("Hunter", &[], 11)).await;
+    let watcher_id = world.player(seed("Watcher", &[], 0)).await;
+    let (mut hunter, hunter_entity, entry) = world.join("Hunter", hunter_id).await;
+    let (mut watcher, watcher_entity, _) = world.join("Watcher", watcher_id).await;
+    let npc = entry.npcs().next().unwrap().id;
+    kill(&world, &mut hunter, npc).await;
+    let bundle = bundle_spawn(&mut hunter, Some(npc)).await;
+    // Whatever the viewer was sent for the kill and the bundle comes before the take.
+    zone_barrier(&mut watcher, watcher_entity, |message| {
+        matches!(message, ServerMessage::MoneyBonus(_))
+    })
+    .await;
+    hunter.take_loot(1, bundle.id, None).unwrap();
+    let bonus = MoneyBonus {
+        id: hunter_entity,
+        times: 5,
+    };
+    let money = |messages: &[ServerMessage]| -> Vec<ServerMessage> {
+        messages
+            .iter()
+            .filter(|message| {
+                matches!(
+                    message,
+                    ServerMessage::MoneyBonus(_) | ServerMessage::InventoryUpdate(_)
+                )
+            })
+            .cloned()
+            .collect()
+    };
+    let received = money(&results(&mut hunter, 1, ItemCode::Ok).await);
+    assert!(
+        matches!(received.as_slice(), [ServerMessage::MoneyBonus(first), ServerMessage::InventoryUpdate(update)]
+            if *first == bonus && update.reason == InventoryReason::PickUp && update.money == Some(11 + 35)),
+        "{received:?}"
+    );
+    let mut observed = Vec::new();
+    watcher.target_hp(watcher_entity).unwrap();
+    message(&mut watcher, |message| match message {
+        ServerMessage::TargetHp(reply) if reply.id == watcher_entity => Some(()),
+        other => {
+            observed.push(other);
+            None
+        }
+    })
+    .await;
+    assert_eq!(money(&observed), [ServerMessage::MoneyBonus(bonus)]);
+    drop((hunter, watcher));
+    world.end().await;
+}

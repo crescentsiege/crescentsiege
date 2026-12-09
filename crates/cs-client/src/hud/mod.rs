@@ -355,9 +355,15 @@ impl Hud {
         self.chat.lines(information)
     }
 
-    /// Layout assets or registry roles and controls that did not bind (LAY-060).
+    /// Layout assets or registry roles and controls that did not bind because the layout lacks them (LAY-060).
     pub fn missing_bindings(&self) -> impl Iterator<Item = (&str, &str)> {
         self.windows.missing().chain(self.item_windows.missing())
+    }
+
+    /// Layout assets and controls that did not bind because they have the wrong kind (HUD-008, HLP-001); they are
+    /// reported `wrong kind`, not `missing`.
+    pub fn wrong_kind_bindings(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.windows.wrong_kind()
     }
 
     /// Finds an M10 control in the currently bound layout.

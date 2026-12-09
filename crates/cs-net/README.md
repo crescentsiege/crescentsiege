@@ -66,5 +66,10 @@ preface with a forwarded source address. The 528-byte ceiling includes the
 fixed prefix, addresses, and any TLVs. The parser checks TLV framing and ignores
 their contents. A listed proxy can send a PROXY v2 LOCAL health check.
 The listener consumes its bounded payload and closes it quietly.
+A PROXY command whose source is the proxy's own address (a health check that
+carries the check connection's addresses) is the proxy's own connection:
+`Limits` admits it with no per-address slot, as it admits the proxy itself.
+`MemoryConnector::connect_through_proxy` runs the same reader and admission
+stages on an in-memory listener.
 The preface shares the TLS establishment deadline.
 [PROXY protocol specification](https://www.haproxy.org/download/2.9/doc/proxy-protocol.txt)

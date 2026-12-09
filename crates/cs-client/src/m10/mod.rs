@@ -29,7 +29,7 @@ pub(crate) use npc::world_clock::WorldClock;
 use crate::hud::windows::BindingTree;
 use cs_profile::engine::ui_bindings::foundation;
 
-pub(crate) use foundation::{STRIP_PREFIX, control_binding, field, profile_str, window_names};
+pub(crate) use foundation::{STRIP_PREFIX, field, profile_str, window_names};
 
 pub(crate) fn apply_window_styles(registry: &mut WindowRegistry, layouts: &mut BTreeMap<String, Layout>) {
     for (name, window) in registry {
@@ -148,22 +148,23 @@ impl Windows {
         ui: &WindowManager,
         profile: &Profile,
         map_pages: Option<&cs_formats::table::Table>,
-        mut missing: impl FnMut(&str, &str, &str),
+        // The window, its layout, the control, and whether the control was found with the wrong kind (HLP-001).
+        mut missing: impl FnMut(&str, &str, &str, bool),
     ) {
         self.controls.clear();
         for name in window_names(&profile.front_data().windows) {
             let Some(window) = self.ids.get(name).and_then(|&id| ui.window(id)) else {
-                missing(name, name, "");
+                missing(name, name, "", false);
                 continue;
             };
             if window.tree.root().is_none() {
-                missing(name, name, "");
+                missing(name, name, "", false);
                 continue;
             }
             let bindings =
                 foundation::expand(&BindingTree(&window.tree), profile, name, self.nation, map_pages);
-            for path in bindings.missing_required() {
-                missing(name, window.layout_asset().unwrap_or(name), path);
+            for (path, wrong_kind) in bindings.unresolved_required() {
+                missing(name, window.layout_asset().unwrap_or(name), path, wrong_kind);
             }
             self.controls.insert(name.to_owned(), bindings.controls());
         }

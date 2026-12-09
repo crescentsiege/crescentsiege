@@ -253,6 +253,8 @@ impl ZoneHandle {
 #[path = "kills.rs"]
 mod kills;
 
+pub(super) use kills::{HeldWarAward, award_offline};
+
 impl Zone {
     pub(in crate::zone) fn interact_war_switch(&mut self, player: EntityId, target: EntityId) -> bool {
         self.npc_zone_object(target)

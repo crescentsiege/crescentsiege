@@ -36,6 +36,9 @@ pub(super) struct Trigger {
     pub next_check: usize,
     /// Skips `known`, as the server skips it for a form chooser's skill (IXC-013, IXS-003).
     pub skip_known: bool,
+    /// Aims at the own player without ground aiming or status picking, as a form chooser's skill is (IXC-013),
+    /// which the server casts on the character itself (IXS-003).
+    pub at_player: bool,
 }
 
 impl Trigger {
@@ -49,6 +52,7 @@ impl Trigger {
             item: None,
             next_check: 0,
             skip_known: false,
+            at_player: false,
         }
     }
 }
@@ -190,13 +194,16 @@ impl FrontRuntime {
         let own = self.world_entities.as_ref().and_then(|world| world.store.own());
         let mut trigger = Trigger::new(skill, own);
         trigger.skip_known = true;
+        trigger.at_player = true;
         match self.run_skill_checks(&mut trigger, None) {
             Ok(()) => true,
             Err(CheckResult::Refused(refusal)) => {
                 self.skill_refusal(skill, refusal);
                 false
             }
-            Err(_) => false,
+            // Aimed at the player there is no ground aiming or status picking, and no aim point or other target
+            // that needs the world geometry (SKC-043), so these cannot happen.
+            Err(CheckResult::Geometry | CheckResult::Ground { .. } | CheckResult::Status) => false,
         }
     }
 
@@ -422,14 +429,17 @@ impl FrontRuntime {
                     }
                 }
                 Check::Target => {
-                    if skill.name("aim") == Some("ground") && trigger.point.is_none() {
+                    if skill.name("aim") == Some("ground") && trigger.point.is_none() && !trigger.at_player {
                         trigger.next_check = i;
                         return Err(CheckResult::Ground {
                             effect: skill.number("target_effect"),
                             radius: skill.float("aim_radius", 0.0),
                         });
                     }
-                    if skill.name("aim") == Some("own_status") && trigger.status.is_none() {
+                    if skill.name("aim") == Some("own_status")
+                        && trigger.status.is_none()
+                        && !trigger.at_player
+                    {
                         trigger.next_check = i;
                         return Err(CheckResult::Status);
                     }
@@ -456,8 +466,9 @@ impl FrontRuntime {
                     }
                 }
                 Check::Repeat => {
+                    // SKC-046: `skills.messages.repeat` prints only when it is defined.
                     if target().is_ok_and(|id| id == Some(ctx.own.id)) && ctx.repeat_refused() {
-                        return Err(CheckResult::Refused(Refusal::Silent));
+                        return Err(SkillString::Repeat.into());
                     }
                 }
                 Check::Rule(stage) => ctx.client_rule(target().ok().flatten(), trigger.point, stage)?,
@@ -466,7 +477,7 @@ impl FrontRuntime {
             }
         }
         // The request always needs a resolved aim, even when a profile leaves the target check out.
-        if !rows.check_order.contains(&Check::Target) {
+        if !rows.check_order.contains(&Check::Target) && !trigger.at_player {
             match skill.name("aim") {
                 Some("ground") if trigger.point.is_none() => {
                     return Err(CheckResult::Ground {

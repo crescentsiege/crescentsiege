@@ -817,6 +817,8 @@ impl Bindings {
             kind,
             requirement,
             node,
+            setting: None,
+            wrong_kind: false,
         });
     }
 }

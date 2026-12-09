@@ -3,9 +3,12 @@
 //! Load a [`RuntimeProfile`] from a mounted release before building the GPU
 //! caches in [`Assets`].
 
+pub mod classes;
 mod loading;
 pub mod manager;
+pub mod meshes;
 mod profile_overrides;
+pub mod textures;
 
 pub use loading::{
     Assets, LOAD_TIMEOUT, PrerequisiteMissing, ReleaseProfile, Result, RuntimeProfile, TextureGroup,

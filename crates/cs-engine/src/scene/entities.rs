@@ -300,6 +300,17 @@ pub struct EntityScene {
     bundle_offset: f32,
     events: EventTable,
     random: Pcg32,
+    /// The selected entity at the last presentation, whose outfit is `high` (ENG-067).
+    selected: Option<EntityId>,
+}
+
+/// ENG-067: the own and the selected entity's outfits are `high`, the rest `normal`.
+fn outfit_class(own: Option<EntityId>, selected: Option<EntityId>, id: EntityId) -> TaskClass {
+    if own == Some(id) || selected == Some(id) {
+        TaskClass::High
+    } else {
+        TaskClass::Normal
+    }
 }
 
 impl EntityScene {
@@ -343,6 +354,7 @@ impl EntityScene {
             bundle_scale: profile.float(GROUND_MODEL_SCALE).unwrap_or(1.0) as f32,
             bundle_offset: profile.float(GROUND_MODEL_OFFSET).unwrap_or(0.0) as f32,
             events: EventTable::from_profile(profile),
+            selected: None,
             random: Pcg32::new(assets.capture_effect_seed.unwrap_or(0), 7),
         }
     }
@@ -602,7 +614,8 @@ impl EntityScene {
             match value {
                 Ok(Some(plan)) => {
                     let dimensions = plan.outfit.as_ref().map(|outfit| outfit.dimensions);
-                    match self.build(assets, &plan, now) {
+                    let class = outfit_class(store.own(), self.selected, id);
+                    match self.build(assets, &plan, now, class) {
                         Ok(character) => {
                             if let Some(dimensions) = dimensions {
                                 store.set_loaded_dimensions(id, dimensions, now);
@@ -661,6 +674,7 @@ impl EntityScene {
             eye,
             selected,
         } = frame;
+        self.selected = selected;
         self.bodies
             .retain(|&(id, generation), _| store.body(id, generation).is_some());
         let detached: Vec<_> = self
@@ -715,7 +729,8 @@ impl EntityScene {
                         .character
                         .entity_asset_fallbacks(&mut plan, &mut self.failures)
                     {
-                        let character = self.build(assets, &plan, now)?;
+                        let class = outfit_class(store.own(), selected, id);
+                        let character = self.build(assets, &plan, now, class)?;
                         self.install(
                             store,
                             scene,
@@ -736,7 +751,8 @@ impl EntityScene {
                 .character
                 .entity_asset_fallbacks(&mut staged.plan, &mut self.failures)
             {
-                staged.character = self.build(assets, &staged.plan, now)?;
+                let class = outfit_class(store.own(), selected, id);
+                staged.character = self.build(assets, &staged.plan, now, class)?;
                 if staged.character.entity_assets_loading() {
                     self.staged.insert(id, staged);
                     continue;
@@ -786,11 +802,7 @@ impl EntityScene {
                 } else {
                     // ENG-067: the own and the selected entity's outfits are `high`, the rest `normal` by
                     // distance from the camera, in centimetres.
-                    let class = if own == Some(entity.id) || selected == Some(entity.id) {
-                        TaskClass::High
-                    } else {
-                        TaskClass::Normal
-                    };
+                    let class = outfit_class(own, selected, entity.id);
                     let key = (entity.motion.displayed.position.distance(eye) * 100.0) as u64;
                     let concurrency = store.settings().load_concurrency;
                     self.schedule(
@@ -818,7 +830,8 @@ impl EntityScene {
                 .collect();
             let plan = self.placeholder.take().ok_or("missing entity placeholder plan")?;
             for (id, revision) in placeholders.into_iter().take(load_slots) {
-                if let Ok(character) = self.build(assets, &plan, now) {
+                // ENG-067: the entity placeholder is the world set's, `blocking` as at zone entry.
+                if let Ok(character) = self.build(assets, &plan, now, TaskClass::Blocking) {
                     self.install(store, scene, assets, id, revision, &plan, character, now, true);
                 }
             }
@@ -1230,11 +1243,20 @@ impl EntityScene {
         }
     }
 
-    fn build(&mut self, assets: &mut Assets, plan: &LoadPlan, now: f64) -> Result<Character> {
+    /// Builds `plan`'s character, its textures and meshes requested as `class` (ENG-067).
+    fn build(
+        &mut self,
+        assets: &mut Assets,
+        plan: &LoadPlan,
+        now: f64,
+        class: TaskClass,
+    ) -> Result<Character> {
         let cache = self.parts.entry(plan.descriptor.skeleton.clone()).or_default();
         cache.used = now;
-        assets.with_texture_quality(assets.texture_groups.characters, |assets| {
-            Character::build_entity(assets, plan, &mut self.failures, &mut cache.parts)
+        assets.with_request_class(class, |assets| {
+            assets.with_texture_quality(assets.texture_groups.characters, |assets| {
+                Character::build_entity(assets, plan, &mut self.failures, &mut cache.parts)
+            })
         })
     }
 

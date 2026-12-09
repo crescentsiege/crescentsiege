@@ -189,6 +189,7 @@ seconds unless the key name specifies days.
 | `move.window_tolerance` | float, 1–2 | `1.1` | WLD-013 |
 | `move.window_jitter` | float, 0–2 s | `0.25` | WLD-013 |
 | `move.speed_grace` | float, 0–10 s | `1.0` | WLD-013 |
+| `move.stall_allowance` | float, 0–10 s. The most server time across a stalled tick that one move may count; zero counts ticks only | `2.0` | WLD-010 (Q-1668) |
 | `move.broadcast_rate` | integer, 1–120 broadcasts per entity per second | `10` | WLD-011 |
 | `move.suspect_count` | integer, 1–65,535 corrections | `5` | WLD-012 (Q-369) |
 | `move.suspect_window` | float, 0.001–60 s | `10.0` | WLD-012 |

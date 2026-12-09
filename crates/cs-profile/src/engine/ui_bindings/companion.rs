@@ -388,8 +388,12 @@ fn item_extras_authored<T: Tree>(name: &str, profile: &Profile, bindings: &mut B
         }
         "char_seal" => {
             // IXC-044: candidate slot numbers can be sparse.
+            // HUD-007 rule 3: the code panel's cancel is used only while the setting allows cancelling.
             if profile.bool("ixc.seal.code_cancellable").unwrap_or(true) {
                 bindings.optional("base_code/btn_cancel", Kind::Button, "IXC-044");
+                bindings
+                    .result
+                    .gate("base_code/btn_cancel", "ixc.seal.code_cancellable is true");
             }
             bindings.sparse("base_pick/btn_slot_", 16, "IXC-044");
             bindings.sparse("base_release/btn_slot_", 16, "IXC-044");
@@ -730,10 +734,12 @@ pub fn expand_for<T: Tree>(
             }
         }
         for path in fixed.split_ascii_whitespace() {
-            // MCH-001: the mall balance and stall buyer title and close button are optional.
+            // MCH-001: the mall balance, the shop's money button and weight in the mall (Q-1662), and the
+            // stall buyer title and close button are optional.
             if matches!(
                 (name, path),
-                ("mall", "text_balance" | "btn_close") | ("stall_buy", "text_title" | "btn_close")
+                ("mall", "text_balance" | "btn_close" | "btn_gold" | "text_weight")
+                    | ("stall_buy", "text_title" | "btn_close")
             ) {
                 bindings.optional(path, expected_kind(path), "MCH-001");
             } else {
@@ -751,4 +757,37 @@ pub fn expand_for<T: Tree>(
         result.bindings.extend(expanded.bindings);
     }
     result
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::engine::ui_bindings::LayoutTree;
+
+    // MCH-001, Q-1662: the mall takes the shop's controls, but its money button and weight are optional there.
+    #[test]
+    fn q1662_mch_001_mall_money_button_and_weight_are_optional() {
+        let layout = cs_formats::layout::read(
+            b"format=1\ndesign_size=[100,100]\n[root]\nkind='window'\nrect=[0,0,100,100]\n\
+              [[root.children]]\nkind='button'\nid='btn_page_up'\nrect=[0,0,10,10]\n",
+        )
+        .unwrap();
+        let tree = LayoutTree::new(&layout.root);
+        let schema = crate::engine::profile_schema().unwrap();
+        let tables = crate::engine::engine_tables().unwrap();
+        let profile = Profile::defaults(&schema, &tables);
+        let mall = expand(&tree, &profile, "mall");
+        let required: Vec<_> = mall.missing_required().collect();
+        for path in ["btn_gold", "text_weight"] {
+            assert!(!required.contains(&path), "{path} is required: {required:?}");
+            assert!(
+                mall.missing_optional().any(|entry| entry == (path, "MCH-001")),
+                "{path} is not an optional MCH-001 control"
+            );
+        }
+        // The other shop controls the mall shares stay required.
+        assert!(required.contains(&"btn_page_down"), "{required:?}");
+        assert!(!required.contains(&"btn_page_up"), "{required:?}");
+    }
 }

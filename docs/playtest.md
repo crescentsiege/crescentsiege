@@ -71,7 +71,21 @@ Prerequisites:
 - Git for Windows with Git LFS (included in the standard installer);
 - a GPU driver with DX12.
 
-In PowerShell:
+In PowerShell, the build tools, Rust and CMake install with:
+
+```powershell
+winget install Microsoft.VisualStudio.2022.BuildTools --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+winget install Rustlang.Rustup
+winget install Kitware.CMake
+```
+
+Open a new PowerShell window afterwards, so that `cargo` and `cmake` are on the path.
+
+On Windows 11, Smart App Control blocks the unsigned programs a Cargo build runs (each crate's build script),
+so the build fails while it is on. Its setting is in Windows Security → App & browser control → Smart App
+Control. Before you turn it off, note that Windows may not let you turn it back on without resetting Windows.
+
+Then, in PowerShell:
 
 ```powershell
 git clone https://github.com/crescentsiege/crescentsiege.git

@@ -8,9 +8,116 @@ use cs_storage::CharId;
 
 use crate::war::points::{self, Adjustment};
 use crate::zone::{
-    Command, Zone, ZoneError, ZoneHandle,
+    Command, Simulation, Zone, ZoneError, ZoneHandle,
     kills::{KillEvent, Killer, Victim},
 };
+
+/// One kill's awards for a character, held with its world session: the war and the adjustments.
+pub(in crate::zone) type HeldWarAward = (Option<u16>, Vec<Adjustment>);
+
+/// Kills whose awards a world session holds at once. Each kill holds one entry per character.
+const MAX_HELD_WAR_AWARDS: usize = 64;
+
+/// Rounds of an offline write meeting a new login of the character, then that login ending
+/// before it could take the awards; past them the awards are dropped with a warning.
+const MAX_OFFLINE_AWARD_ROUNDS: usize = 16;
+
+fn hold_capped(held: &mut Vec<HeldWarAward>, id: CharId, award: HeldWarAward) {
+    if held.len() >= MAX_HELD_WAR_AWARDS {
+        tracing::warn!(
+            character = %id,
+            held = held.len(),
+            war = ?award.0,
+            "war kill award dropped: too many held for the character"
+        );
+        return;
+    }
+    held.push(award);
+}
+
+/// WAR-042 (Q-1671): the awards of a character that was online when they were made and has left
+/// the world before they were applied: applied to its stored character. When the character is
+/// selected or present again before the write (it logged back in), the awards are handed to that
+/// login instead, whose zone applies them, so each applies once; a storage error drops them with
+/// a warning.
+pub(in crate::zone) fn award_offline(
+    simulation: &std::sync::Arc<Simulation>,
+    world: cs_storage::WorldId,
+    id: CharId,
+    awards: Vec<HeldWarAward>,
+) {
+    if awards.is_empty() {
+        return;
+    }
+    let simulation = simulation.clone();
+    tokio::spawn(async move {
+        #[cfg(feature = "test-hooks")]
+        simulation.award_race.offline.pass().await;
+        apply_offline(&simulation, world, id, awards).await;
+        #[cfg(feature = "test-hooks")]
+        simulation.award_race.offline.finished();
+    });
+}
+
+async fn apply_offline(
+    simulation: &std::sync::Arc<Simulation>,
+    world: cs_storage::WorldId,
+    id: CharId,
+    awards: Vec<HeldWarAward>,
+) {
+    let mut awards = std::collections::VecDeque::from(awards);
+    let mut rounds = 0;
+    while let Some((war, adjustments)) = awards.pop_front() {
+        match simulation
+            .wars
+            .adjust_absent(simulation, world, id, war, &adjustments)
+            .await
+        {
+            Ok(points::Absent::Applied | points::Absent::Missing) => {}
+            Ok(points::Absent::Present) => {
+                // Logged back in before the write: nothing of this award was written. It and
+                // the rest go to the new login, or are written again once it has ended.
+                awards.push_front((war, adjustments));
+                #[cfg(feature = "test-hooks")]
+                simulation.award_race.hand_back.pass().await;
+                let handed = simulation.hand_back_war_awards(world, id, awards.into(), |held, award| {
+                    hold_capped(held, id, award);
+                });
+                match handed {
+                    Ok(zone) => {
+                        if let Some(handle) = zone.and_then(|zone| simulation.zone(world, zone)) {
+                            handle.held_awards(id);
+                        }
+                        return;
+                    }
+                    Err(back) if rounds < MAX_OFFLINE_AWARD_ROUNDS => {
+                        rounds += 1;
+                        awards = back.into();
+                        #[cfg(feature = "test-hooks")]
+                        simulation.award_race.offline.pass().await;
+                    }
+                    Err(back) => {
+                        tracing::warn!(
+                            character = %id,
+                            awards = ?back,
+                            "offline war kill award dropped: the character kept logging in and out"
+                        );
+                        return;
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    character = %id,
+                    %error,
+                    ?war,
+                    awards = ?adjustments,
+                    "offline war kill award did not complete"
+                );
+            }
+        }
+    }
+}
 
 impl Zone {
     pub(in crate::zone) fn war_kill_event(&mut self, event: &KillEvent) {
@@ -267,36 +374,59 @@ impl Zone {
         }
     }
 
+    /// A member resident here is awarded after this command. The award of a member elsewhere is held
+    /// with its world session and applied by the zone it is resident in, or by the zone it arrives
+    /// in when it is changing zone; a member that leaves the world before then is awarded on its
+    /// stored character. An entry for a character with no world session when the award is made
+    /// (offline or unknown) is dropped and logged, points and money alike (Q-1671).
     fn war_awards(&mut self, war: Option<u16>, awards: BTreeMap<CharId, Vec<Adjustment>>) {
         for (id, awards) in awards {
             if self.resident_in_zone(id).is_some() {
                 self.war_adjustments.push((id, war, awards));
-                continue;
+            } else if let Err((war, awards)) = self.hold_war_award(id, (war, awards)) {
+                tracing::warn!(
+                    character = %id,
+                    ?war,
+                    awards = ?awards,
+                    "war award dropped: the character is not online (Q-1671)"
+                );
             }
-            let simulation = self.simulation.clone();
-            let world = self.world;
-            tokio::spawn(async move {
-                if let Some(session) = simulation.session_by_character(world, id) {
-                    if let Some(zone) = session
-                        .resident_zone()
-                        .and_then(|zone| simulation.zone(world, zone))
-                        && let Err(error) = zone.war_adjust(id, war, awards).await
-                    {
-                        tracing::warn!(character = %id, %error, "war kill award did not complete");
-                    }
-                } else if let Err(error) = simulation
-                    .wars
-                    .adjust_offline(&simulation, world, id, war, &awards)
-                    .await
-                {
-                    tracing::warn!(character = %id, %error, "offline war kill award did not complete");
-                }
-            });
         }
     }
 
+    /// The war awards held for `character`, once it is resident here. While an event or item
+    /// write of the character is pending they stay held and are taken again after it, as party
+    /// level awards are; a character that is leaving (frozen) or gone keeps them for its arrival
+    /// or its departure, which awards them to the stored character.
+    pub(in crate::zone) fn take_held_war_awards(&mut self, character: CharId) {
+        let Some(player) = self.resident_in_zone(character) else {
+            return;
+        };
+        if player.inventory.transfer_pending {
+            self.retry_after_write(character);
+            return;
+        }
+        let held = std::mem::take(&mut player.session.live().war_awards);
+        self.war_adjustments
+            .extend(held.into_iter().map(|(war, awards)| (character, war, awards)));
+    }
+
+    /// Applies the queued awards of the residents here. The award of a character whose event or
+    /// item write is pending is not applied over it: it is held with the world session and
+    /// applied once the write has finished (each award applies once, from wherever it is held).
     pub(in crate::zone) async fn finish_war_awards(&mut self) {
         for (id, war, awards) in std::mem::take(&mut self.war_adjustments) {
+            if self
+                .resident_in_zone(id)
+                .is_some_and(|player| player.inventory.transfer_pending)
+            {
+                // A resident has a world session. Should it have left the world since, the
+                // award was made while it was online: its stored character gets it.
+                if let Err(award) = self.hold_war_award(id, (war, awards)) {
+                    award_offline(&self.simulation, self.world, id, vec![award]);
+                }
+                continue;
+            }
             if let Err(error) = self.finish_war_adjustment(id, war, &awards).await {
                 tracing::warn!(character = %id, %error, "war kill award did not complete");
             }
@@ -304,6 +434,29 @@ impl Zone {
         for awards_done in self.commander_death_completions.drain(..) {
             awards_done.send_replace(true);
         }
+    }
+
+    /// Holds the award of `id` with its world session. The zone it is resident in takes it: this
+    /// zone once the character's pending write has finished, another zone when told; a character
+    /// changing zone has it taken on arrival, and one that leaves the world while it is held is
+    /// awarded on its stored character. `Err` gives the award back when `id` has no world
+    /// session.
+    fn hold_war_award(&mut self, id: CharId, award: HeldWarAward) -> Result<(), HeldWarAward> {
+        let held = self
+            .simulation
+            .hold_awards(self.world, id, award, |live, award| {
+                hold_capped(&mut live.war_awards, id, award);
+            })?;
+        match held {
+            Some(zone) if zone == self.map.server.id => self.retry_after_write(id),
+            Some(zone) => {
+                if let Some(handle) = self.simulation.zone(self.world, zone) {
+                    handle.held_awards(id);
+                }
+            }
+            None => {}
+        }
+        Ok(())
     }
 
     pub(in crate::zone) async fn finish_war_adjustment(

@@ -17,7 +17,7 @@ use cs_proto::{EntityId, InventoryReason, Notice, Role, ServerMessage, SkillPoin
 use cs_storage::{Character, EventCommit, EventLog, ItemLogEntry, ReplyError, StorageReply};
 use toml::{Table, Value};
 
-use super::{Placement, Resident, Zone, rules::PlayerRuleStats};
+use super::{Placement, Resident, Zone, party_award::LevelGain, rules::PlayerRuleStats};
 use crate::inventory::{Places, from_slots, into_slots};
 
 pub(super) use dialogue::{Answer, Dialogue};
@@ -90,6 +90,8 @@ struct Run<'a> {
     quest_offers: usize,
     /// NQS-042 `national_points` deltas already applied to `character` as WAR-042 (NQS-047, Q-1498).
     national_points: Vec<i32>,
+    /// The levels the run's experience reached, for NQS-071 once installed.
+    level_gains: Vec<LevelGain>,
 }
 
 pub(super) enum Effect {
@@ -149,6 +151,7 @@ pub(super) struct Pending {
     quest_offers: usize,
     /// The committed `national_points` deltas, for WAR-042's war tally.
     national_points: Vec<i32>,
+    level_gains: Vec<LevelGain>,
     world_changes: BTreeMap<String, (Option<i64>, i64)>,
     effects: Vec<Effect>,
     write: Write,
@@ -341,6 +344,7 @@ impl Zone {
             quest_inventory: false,
             quest_offers: 0,
             national_points: Vec::new(),
+            level_gains: Vec::new(),
         };
         let flow = match &invocation.program {
             Program::Event { id, .. } => run.event(*id, 1),
@@ -450,6 +454,7 @@ impl Zone {
             quest_inventory,
             quest_offers,
             national_points,
+            level_gains,
             ..
         } = run;
         let mut durable_state = state.clone();
@@ -481,6 +486,7 @@ impl Zone {
                     quest_inventory,
                     quest_offers,
                     national_points,
+                    level_gains,
                     world_changes,
                     effects,
                     write,
@@ -495,6 +501,10 @@ impl Zone {
     }
 
     pub(super) fn complete_events(&mut self) {
+        #[cfg(feature = "test-hooks")]
+        if self.hold_event_writes {
+            return;
+        }
         for (entity, mut pending) in std::mem::take(&mut self.pending_events) {
             match pending.write.try_recv() {
                 Ok(None) => {
@@ -550,6 +560,7 @@ impl Zone {
             quest_inventory,
             quest_offers,
             national_points,
+            level_gains,
             invocation,
             outcome,
             world_changes,
@@ -701,6 +712,7 @@ impl Zone {
         let mut invocation = invocation;
         finish_quest_gm(invocation.gm_reply.take(), Ok(vec!["Quest updated".to_owned()]));
         invocation.finish(Ok(outcome));
+        self.party_level_awards(entity, level_gains);
         self.event_levels(entity, old_level, new_level);
         if gained_experience && self.simulation.data.quests.config.offer_on_experience {
             self.automatic_quest(entity);

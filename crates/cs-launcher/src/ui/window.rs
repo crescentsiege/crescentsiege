@@ -15,19 +15,19 @@ use std::time::{Duration, Instant};
 use egui::{Context, ViewportId};
 use egui_wgpu::ScreenDescriptor;
 use winit::application::ApplicationHandler;
+#[cfg(test)]
+use winit::dpi::Size;
 use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::window::{Window, WindowId};
+use winit::window::{Window, WindowAttributes, WindowButtons, WindowId};
 
 use self::gpu::{Frame, GpuSurface};
 use crate::SystemClock;
 use crate::http::HttpsClient;
 use crate::instance::OpenRequest;
 use crate::play::SystemClientSpawner;
-use crate::ui::model::{
-    Action, INITIAL_SIZE, MINIMUM_SIZE, Model, PlatformActions, Services, View, WindowAction,
-};
+use crate::ui::model::{Action, Model, PlatformActions, Services, View, WINDOW_SIZE, WindowAction};
 
 const ROOT: ViewportId = ViewportId::ROOT;
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -327,6 +327,20 @@ impl RepaintSchedule {
     }
 }
 
+/// The launcher window: a fixed [`WINDOW_SIZE`] in logical pixels, not resizable or maximizable,
+/// only minimizable (LCH-044, Q-1660). The minimum and maximum sizes are pinned to it too, for
+/// window systems that don't honour the resizable flag alone.
+fn window_attributes(title: impl Into<String>) -> WindowAttributes {
+    let size = LogicalSize::new(WINDOW_SIZE.0, WINDOW_SIZE.1);
+    Window::default_attributes()
+        .with_title(title)
+        .with_inner_size(size)
+        .with_min_inner_size(size)
+        .with_max_inner_size(size)
+        .with_resizable(false)
+        .with_enabled_buttons(WindowButtons::MINIMIZE | WindowButtons::CLOSE)
+}
+
 struct Surface {
     window: Arc<Window>,
     ctx: Context,
@@ -336,10 +350,7 @@ struct Surface {
 
 impl Surface {
     fn open(event_loop: &ActiveEventLoop, view: &View, repaint: EventLoopProxy<Event>) -> io::Result<Self> {
-        let attrs = Window::default_attributes()
-            .with_title(view.text("launcher.title"))
-            .with_inner_size(LogicalSize::new(INITIAL_SIZE.0, INITIAL_SIZE.1))
-            .with_min_inner_size(LogicalSize::new(MINIMUM_SIZE.0, MINIMUM_SIZE.1));
+        let attrs = window_attributes(view.text("launcher.title"));
         tracing::info!("creating launcher window");
         let window = Arc::new(event_loop.create_window(attrs).map_err(io::Error::other)?);
         let size = window.inner_size();
@@ -448,6 +459,25 @@ impl Surface {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// LCH-044, Q-1660: the window is 960 x 600 logical pixels, its minimum and maximum are the
+    /// same size, it can't be resized, and only minimize and close are offered.
+    #[test]
+    fn lch_044_the_window_is_a_fixed_960_by_600_and_only_minimizable() {
+        let attrs = window_attributes("Crescent Siege");
+        let fixed = Some(Size::Logical(LogicalSize::new(960.0, 600.0)));
+        assert_eq!(
+            (attrs.inner_size, attrs.min_inner_size, attrs.max_inner_size),
+            (fixed, fixed, fixed)
+        );
+        assert!(!attrs.resizable);
+        assert_eq!(
+            attrs.enabled_buttons,
+            WindowButtons::MINIMIZE | WindowButtons::CLOSE
+        );
+        assert!(!attrs.enabled_buttons.contains(WindowButtons::MAXIMIZE));
+        assert_eq!(attrs.title, "Crescent Siege");
+    }
 
     #[test]
     fn lch_044_redraw_event_does_not_rearm_itself() {

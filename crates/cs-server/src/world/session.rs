@@ -880,6 +880,19 @@ impl WorldSession {
         if account.is_banned_at(now()) {
             return Ok(ctx.close(DisconnectReason::Banned));
         }
+        // SES-014: a character that is not one of the account's listed ones is refused before it
+        // is marked as being selected, so that the request neither holds up its owner's own
+        // selection nor is handed the character's waiting war awards (WAR-042, Q-1671). The load
+        // under the entry lock below is still the authoritative read.
+        if ctx
+            .data
+            .characters
+            .listed(ctx.storage, ctx.account, ctx.world.config.id, id)
+            .await?
+            .is_none()
+        {
+            return Ok(ctx.close(DisconnectReason::Other));
+        }
         let simulation = &ctx.data.simulation;
         let selection = simulation
             .begin_character_selection(ctx.world.config.id, id)
@@ -895,6 +908,10 @@ impl WorldSession {
             else {
                 return Ok(ctx.close(DisconnectReason::Other));
             };
+            #[cfg(feature = "test-hooks")]
+            if simulation.award_race.fails_selection(id) {
+                return Ok(ctx.close(DisconnectReason::Other));
+            }
             simulation
                 .wars
                 .normalise_month(ctx.world.config.id, &mut character.state.standing);

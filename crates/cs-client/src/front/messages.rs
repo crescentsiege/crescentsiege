@@ -70,6 +70,8 @@ pub enum ServerMessage {
         content_release: u64,
         release_hash: [u8; 32],
         motd: Option<StringId>,
+        /// Whether the server allows open registration (SES-004); false on the world role (Q-1666).
+        registration: bool,
     },
     HelloReject {
         reason: HelloRejectReason,

@@ -7,7 +7,7 @@ use cs_formats::texture::sequence::{LoopMode, Sequence, frame_at as sequence_fra
 use crate::resources::AssetId;
 use crate::texture::format::TextureViewKind;
 use crate::texture::placeholder::DefaultPlaceholders;
-use crate::texture::{LoadState, TextureHandle};
+use crate::texture::{LoadState, TextureHandle, TextureHold};
 
 #[derive(Debug)]
 pub(crate) enum SequenceState {
@@ -28,6 +28,17 @@ pub(crate) struct SequenceSlot {
     pub group: Option<crate::texture::TextureGroup>,
 }
 
+/// The bytes a read sequence holds: its parsed descriptor and its frames' handles; the frames' textures are charged
+/// to their own entries (ENG-060).
+pub(crate) fn held_bytes(sequence: &Sequence, frames: &[TextureHandle]) -> u64 {
+    let names: usize = sequence.frames().iter().map(String::capacity).sum();
+    let bytes = std::mem::size_of::<Sequence>()
+        + names
+        + std::mem::size_of_val(sequence.frames())
+        + std::mem::size_of_val(frames);
+    u64::try_from(bytes).unwrap_or(u64::MAX)
+}
+
 /// Shared handle to a `.cstexseq` texture sequence (TEX-020, TEX-021).
 ///
 /// Releasing the last clone drops the sequence and releases its references to all frame textures
@@ -36,11 +47,21 @@ pub(crate) struct SequenceSlot {
 pub struct TextureSequenceHandle {
     slot: Arc<SequenceSlot>,
     expected_kind: TextureViewKind,
+    /// The request's hold on the sequence's asset entry, in a cache with a ledger: kept, never read.
+    _hold: Option<TextureHold>,
 }
 
 impl TextureSequenceHandle {
-    pub(crate) fn new(slot: Arc<SequenceSlot>, expected_kind: TextureViewKind) -> Self {
-        Self { slot, expected_kind }
+    pub(crate) fn new(
+        slot: Arc<SequenceSlot>,
+        expected_kind: TextureViewKind,
+        hold: Option<TextureHold>,
+    ) -> Self {
+        Self {
+            slot,
+            expected_kind,
+            _hold: hold,
+        }
     }
 
     pub fn id(&self) -> &AssetId {

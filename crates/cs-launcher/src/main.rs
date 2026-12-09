@@ -13,7 +13,7 @@ use cs_launcher::files::LauncherFiles;
 use cs_launcher::http::HttpsClient;
 use cs_launcher::instance::{OpenRequest, Start, is_replacement};
 use cs_launcher::play::{ClientEvent, SystemClientSpawner};
-use cs_launcher::realms::{Launcher, TrustDetails};
+use cs_launcher::realms::{DefaultRealm, Launcher, TrustDetails, compiled_default_realm};
 use cs_launcher::startup::{self, Startup};
 use cs_launcher::update::launcher::{BuildHost, Installation};
 use cs_launcher::update::{UpdateAction, UpdateError};
@@ -65,6 +65,8 @@ fn run(files: LauncherFiles) -> io::Result<()> {
     }
     // The update tool runs on by itself; the start never waits for it.
     drop(started.registration);
+    // Shown by the window only; a build without it logs the failure above.
+    #[cfg_attr(not(feature = "window"), allow(unused_variables))]
     let outcome = match &host {
         Ok(_) => started.self_update,
         Err(error) => {
@@ -84,7 +86,9 @@ fn run(files: LauncherFiles) -> io::Result<()> {
             launcher,
             os_language,
             host.ok().flatten().map(|host| host.url().clone()),
-        );
+        )
+        .with_realm_refresh(HttpsClient::default())
+        .with_default_realm(compiled_default_realm(), HttpsClient::default());
         model.record_launcher_update(&outcome);
         return window::run(model, initial).map_err(|error| {
             io::Error::other(cs_launcher::strings::message(
@@ -106,6 +110,11 @@ fn run_headless(
     let clock = SystemClock::new();
     let mut http = HttpsClient::default();
     let _refresh = launcher.refresh_at_start(&mut http);
+    // LCH-002A; the call logs a failure, and the next start tries again.
+    let default = match launcher.add_default_realm(compiled_default_realm(), &mut http) {
+        Ok(DefaultRealm::Added(id)) => Some(id),
+        _ => None,
+    };
     if let Some(request) = initial {
         handle_open(launcher, request, &mut http, io::stdin().is_terminal());
     }
@@ -113,7 +122,7 @@ fn run_headless(
         Ok(request) => handle_open(launcher, request, &mut http, false),
         Err(error) => tracing::warn!(%error, "could not handle launcher request"),
     })?;
-    if let Some(realm) = launcher.realms().first().map(|entry| entry.id.clone()) {
+    if let Some(realm) = default.or_else(|| launcher.realms().first().map(|entry| entry.id.clone())) {
         let limits = launcher.settings().limits;
         let ready = launcher
             .start_update(&realm, UpdateAction::Start, limits)

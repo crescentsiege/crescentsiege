@@ -4,6 +4,9 @@ Format and public-interface changes (ARCH-012).
 
 ## Unreleased
 
+- Declare `entities.quest_state_bits = [{ bit, quest, status }]` (default `[]`, at most 16 rows, `bit` 16–31, `quest` u32, `status` a quest status name as `quests.offer_requires.status` takes it: `available`, `active`, `ready`, `done`): a player's entity state bit held while the player's record of `quest` has `status`. Loading refuses a bit used by two rows (NQS-070, MSG-010, Q-1667, Q-1669).
+- `clans.title_symbols` rows may name `state_bit` (0–31, an MSG-010 entity state bit) in place of `title`; a row names exactly one of them (CSC-012, Q-1667).
+- Declare `move.stall_allowance` (seconds, 0 to 10, default 2): the most server time a stalled tick may count toward one move (WLD-010, Q-1668).
 - `mch.stall.browse_failures` rows take `text = ""` like `mch.stall.refusals` and `.add_failures`; in all three lists a non-empty `text` must be a string ID (2J, Q-1620).
 - Declare `iwn.trade.asking_colour` (u32, default 0xFFFFFFFF) and the optional string `items.trade.asking` (`{self}`, `{other}`), printed on sending `TradeAsk` (IWN-081, Q-1621).
 

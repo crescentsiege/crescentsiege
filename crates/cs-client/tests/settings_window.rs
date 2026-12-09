@@ -443,8 +443,9 @@ rect = [0, 160, 95, 180]
 font = {{ role = 'ui', size = 10 }}
 [[root.children.children]]
 id = 'back'
-kind = 'button'
+kind = 'text'
 rect = [0, 190, 40, 210]
+font = {{ role = 'ui', size = 10 }}
 "#
     );
     let mut source = template_source(&settings)

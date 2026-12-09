@@ -14,8 +14,8 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use cs_launcher::files::LauncherFiles;
 use cs_launcher::instance::{OpenRequest, PrimaryInstance, Start, start};
 use cs_launcher::realms::{
-    FetchRequest, FetchResponse, HttpClient, Launcher, RealmInput, RealmOperationError, Refresh, parse_realm,
-    realm_link_url,
+    DefaultRealm, FetchRequest, FetchResponse, HttpClient, Launcher, RealmInput, RealmOperationError,
+    Refresh, parse_realm, realm_link_url,
 };
 use cs_launcher::settings::{
     MAX_SETTINGS_BYTES, OnPlay, Settings, SettingsDocument, SettingsReset, WarningKind,
@@ -63,6 +63,10 @@ impl HttpDouble {
 
     fn body(&mut self, url: &str, body: &[u8]) {
         self.answer(url, FetchResponse::Body(body.to_vec()));
+    }
+
+    fn fail(&mut self, url: &str, error: io::Error) {
+        self.responses.push_back((url.into(), Err(error)));
     }
 }
 
@@ -783,4 +787,257 @@ fn lch_031_launcher_settings_and_realm_records_have_no_password_field() {
                 || line.starts_with("pub fn password(")
         }));
     }
+}
+
+/// LCH-002A: the official build's `CS_DEFAULT_REALM`.
+const BUILT_IN: &str = "https://content.crescentsiege.com/crescent.csrealm";
+
+fn settings_text(files: &LauncherFiles) -> String {
+    fs::read_to_string(files.settings()).unwrap_or_default()
+}
+
+fn marker(launcher: &Launcher<'_>, files: &LauncherFiles) -> Vec<String> {
+    let read = SettingsDocument::parse(&fs::read(files.settings()).unwrap()).unwrap();
+    let saved: Vec<_> = read
+        .document
+        .default_realms_added()
+        .iter()
+        .map(|url| url.to_string())
+        .collect();
+    assert!(read.warnings.is_empty(), "{:?}", read.warnings);
+    // The session holds what it wrote: a reopened launcher sees the same list.
+    assert_eq!(launcher.realms().len(), read.document.realms().len());
+    saved
+}
+
+#[test]
+fn t_lch_01_built_in_realm_is_added_once_without_confirmation() {
+    let temp = TempDir::new().unwrap();
+    let files = files(temp.path());
+    let mut instance = primary(files.clone());
+    let key = SecretKey::generate().unwrap().public_key();
+    let bytes = realm("crescent", "Crescent", &[&key], &[&key]);
+    let mut http = HttpDouble::default();
+
+    // First start: fetched as LCH-010 fetches a URL, added with no proposal to confirm.
+    let mut launcher = Launcher::open(&mut instance, false).unwrap();
+    assert!(launcher.realms().is_empty());
+    http.body(BUILT_IN, &bytes);
+    let id = match launcher.add_default_realm(Some(BUILT_IN), &mut http).unwrap() {
+        DefaultRealm::Added(id) => id,
+        other => panic!("expected the built-in realm to be added: {other:?}"),
+    };
+    assert_eq!(id.as_str(), "crescent");
+    assert_eq!(http.requests, [BUILT_IN]);
+    let records = launcher.realms();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].id, id);
+    assert_eq!(records[0].label, "Crescent");
+    assert_eq!(records[0].source.as_ref().map(Url::as_str), Some(BUILT_IN));
+    assert_eq!(launcher.accepted_realm(&id).unwrap().name(), "Crescent");
+    assert_eq!(marker(&launcher, &files), [BUILT_IN]);
+    assert!(settings_text(&files).contains(&format!("default_realms_added = [\"{BUILT_IN}\"]")));
+
+    // A second start neither fetches nor adds it again; LCH-011 refreshes it as any URL realm.
+    drop(launcher);
+    let mut launcher = Launcher::open(&mut instance, false).unwrap();
+    assert_eq!(
+        launcher.add_default_realm(Some(BUILT_IN), &mut http).unwrap(),
+        DefaultRealm::AlreadyAdded
+    );
+    assert_eq!(http.requests.len(), 1);
+    assert_eq!(launcher.realms().len(), 1);
+
+    // A build with a different built-in URL adds that one once too. A file whose ID is
+    // already listed is not replaced without LCH-010's confirmation, only recorded.
+    const OTHER: &str = "https://mirror.example.test/crescent.csrealm";
+    let changed = realm("crescent", "Crescent Mirror", &[&key], &[&key]);
+    http.body(OTHER, &changed);
+    assert_eq!(
+        launcher.add_default_realm(Some(OTHER), &mut http).unwrap(),
+        DefaultRealm::Added(id.clone())
+    );
+    assert_eq!(launcher.realms().len(), 1);
+    assert_eq!(launcher.accepted_realm(&id).unwrap().name(), "Crescent");
+    assert_eq!(marker(&launcher, &files), [BUILT_IN, OTHER]);
+    assert_eq!(
+        launcher.add_default_realm(Some(OTHER), &mut http).unwrap(),
+        DefaultRealm::AlreadyAdded
+    );
+    assert_eq!(http.requests.len(), 2);
+}
+
+#[test]
+fn t_lch_01_removed_built_in_realm_stays_removed_until_added_by_its_link() {
+    let temp = TempDir::new().unwrap();
+    let files = files(temp.path());
+    let mut instance = primary(files.clone());
+    let key = SecretKey::generate().unwrap().public_key();
+    let bytes = realm("crescent", "Crescent", &[&key], &[&key]);
+    let mut http = HttpDouble::default();
+    let mut launcher = Launcher::open(&mut instance, false).unwrap();
+    http.body(BUILT_IN, &bytes);
+    let DefaultRealm::Added(id) = launcher.add_default_realm(Some(BUILT_IN), &mut http).unwrap() else {
+        panic!("expected the built-in realm to be added");
+    };
+    let removal = launcher.propose_removal(&id).unwrap();
+    launcher.accept_removal(removal).unwrap();
+    assert!(launcher.realms().is_empty());
+
+    for _ in 0..2 {
+        drop(launcher);
+        launcher = Launcher::open(&mut instance, false).unwrap();
+        assert_eq!(
+            launcher.add_default_realm(Some(BUILT_IN), &mut http).unwrap(),
+            DefaultRealm::AlreadyAdded
+        );
+        assert!(launcher.realms().is_empty());
+    }
+    assert_eq!(http.requests.len(), 1);
+    assert_eq!(marker(&launcher, &files), [BUILT_IN]);
+
+    // The player adds it again by its link, with LCH-010's confirmation.
+    http.body(BUILT_IN, &bytes);
+    let change = launcher
+        .propose_realm(
+            RealmInput::Link("csrealm://content.crescentsiege.com/crescent"),
+            &mut http,
+        )
+        .unwrap();
+    assert_eq!(change.string_id(), "launcher.realm.add");
+    launcher.accept_realm(change).unwrap();
+    assert_eq!(launcher.realms().len(), 1);
+    drop(launcher);
+    let mut launcher = Launcher::open(&mut instance, false).unwrap();
+    assert_eq!(
+        launcher.add_default_realm(Some(BUILT_IN), &mut http).unwrap(),
+        DefaultRealm::AlreadyAdded
+    );
+    assert_eq!(launcher.realms().len(), 1);
+}
+
+type Respond = Box<dyn Fn(&mut HttpDouble)>;
+
+#[test]
+fn t_lch_01_failed_built_in_realm_fetch_adds_nothing_and_the_next_start_adds_it() {
+    let temp = TempDir::new().unwrap();
+    let files = files(temp.path());
+    let mut instance = primary(files.clone());
+    let key = SecretKey::generate().unwrap().public_key();
+    let other = SecretKey::generate().unwrap().public_key();
+    let bytes = realm("crescent", "Crescent", &[&key], &[&key]);
+    let mut http = HttpDouble::default();
+    let mut launcher = Launcher::open(&mut instance, false).unwrap();
+    // Another realm the player already has keeps working whatever the built-in fetch does.
+    let mine = accept_url(
+        &mut launcher,
+        &mut http,
+        SOURCE,
+        &realm("mine", "Mine", &[&other], &[&other]),
+    );
+    let invalid_key = String::from_utf8(bytes.clone()).unwrap().replacen(
+        &STANDARD.encode(key.as_bytes()),
+        &STANDARD.encode([0; 32]),
+        1,
+    );
+    let failures: [(&str, Respond); 5] = [
+        (
+            "launcher.realm.fetch_failed",
+            Box::new(|http| http.fail(BUILT_IN, io::Error::other("HTTP 404"))),
+        ),
+        (
+            "launcher.realm.fetch_failed",
+            Box::new(|http| http.fail(BUILT_IN, io::ErrorKind::TimedOut.into())),
+        ),
+        (
+            "launcher.realm.invalid_url",
+            Box::new(|http| {
+                http.answer(
+                    BUILT_IN,
+                    FetchResponse::Redirect("http://content.crescentsiege.com/crescent.csrealm".into()),
+                );
+            }),
+        ),
+        (
+            "launcher.realm.invalid_file",
+            Box::new(|http| http.body(BUILT_IN, b"id = \"crescent\"\n")),
+        ),
+        (
+            "launcher.realm.invalid_key",
+            Box::new(move |http| http.body(BUILT_IN, invalid_key.as_bytes())),
+        ),
+    ];
+    for (reason, respond) in failures {
+        drop(launcher);
+        launcher = Launcher::open(&mut instance, false).unwrap();
+        respond(&mut http);
+        let error = launcher.add_default_realm(Some(BUILT_IN), &mut http).unwrap_err();
+        assert_eq!(error.string_id(), reason, "{error:?}");
+        assert_eq!(launcher.realms().len(), 1);
+        assert_eq!(launcher.realms()[0].id, mine);
+        assert!(marker(&launcher, &files).is_empty());
+        assert!(!settings_text(&files).contains("default_realms_added"));
+    }
+
+    drop(launcher);
+    let mut launcher = Launcher::open(&mut instance, false).unwrap();
+    http.body(BUILT_IN, &bytes);
+    let DefaultRealm::Added(id) = launcher.add_default_realm(Some(BUILT_IN), &mut http).unwrap() else {
+        panic!("expected the retry to add the built-in realm");
+    };
+    assert_eq!(
+        launcher
+            .realms()
+            .iter()
+            .map(|record| record.id.clone())
+            .collect::<Vec<_>>(),
+        [mine, id]
+    );
+    assert_eq!(marker(&launcher, &files), [BUILT_IN]);
+}
+
+#[test]
+fn t_lch_01_without_a_built_in_realm_the_list_starts_empty() {
+    let temp = TempDir::new().unwrap();
+    let files = files(temp.path());
+    let mut instance = primary(files.clone());
+    let mut launcher = Launcher::open(&mut instance, false).unwrap();
+    let mut http = HttpDouble::default();
+    for value in [None, Some("")] {
+        assert_eq!(
+            launcher.add_default_realm(value, &mut http).unwrap(),
+            DefaultRealm::NotConfigured
+        );
+    }
+    assert!(launcher.realms().is_empty());
+    assert!(http.requests.is_empty());
+    assert!(!files.settings().exists());
+}
+
+#[test]
+fn t_lch_01_a_non_https_built_in_realm_is_refused_at_each_start() {
+    let temp = TempDir::new().unwrap();
+    let files = files(temp.path());
+    let mut instance = primary(files.clone());
+    let mut http = HttpDouble::default();
+    for value in [
+        "http://content.crescentsiege.com/crescent.csrealm",
+        "ftp://content.crescentsiege.com/crescent.csrealm",
+        "csrealm://content.crescentsiege.com/crescent",
+        "https://user:secret@content.crescentsiege.com/crescent.csrealm",
+        "content.crescentsiege.com/crescent.csrealm",
+    ] {
+        for _ in 0..2 {
+            let mut launcher = Launcher::open(&mut instance, false).unwrap();
+            let error = launcher.add_default_realm(Some(value), &mut http).unwrap_err();
+            assert!(
+                matches!(error, RealmOperationError::InvalidUrl),
+                "{value}: {error:?}"
+            );
+            assert_eq!(error.string_id(), "launcher.realm.invalid_url");
+            assert!(launcher.realms().is_empty());
+        }
+    }
+    assert!(http.requests.is_empty());
+    assert!(!files.settings().exists());
 }

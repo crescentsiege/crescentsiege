@@ -216,6 +216,34 @@ fn t_tst_041_hud_required_optional_and_mapped_bindings_follow_their_marks() {
 }
 
 #[test]
+fn t_tst_041_hud_a_control_of_the_wrong_kind_is_reported_as_such() {
+    // Q-1672 (HLP-001, HUD-008): the journal's `txt_talk` exists but is a button, so it is reported as of the
+    // wrong kind rather than as missing; `tree_list`, of the right kind, is not reported.
+    let found = check(Case {
+        parts: &["hud"],
+        files: vec![("profile/hud.toml", "")],
+        windows: "[helper]\nlayout = 'ui/helper.cslayout'\n",
+        layouts: vec![(
+            "ui/helper.cslayout",
+            layout(&[C("txt_talk", "button"), C("tree_list", "tree")]),
+        )],
+        ..Case::default()
+    });
+    let talk: Vec<_> = found
+        .errors
+        .iter()
+        .filter(|line| line.contains(" txt_talk "))
+        .collect();
+    assert_eq!(talk.len(), 1, "{found:?}");
+    assert!(
+        talk[0].contains("TST-041 HUD: window helper: required control txt_talk (")
+            && talk[0].ends_with(") has the wrong kind, for nation 1"),
+        "{found:?}"
+    );
+    assert!(!found.mentions("tree_list"), "{found:?}");
+}
+
+#[test]
 fn t_tst_041_hud_complete_window_has_no_problem_and_paths_compose_with_ids() {
     // HUD-008: `text_level` maps to a path from the window root.
     let found = check(Case {

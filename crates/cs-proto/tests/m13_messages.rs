@@ -807,3 +807,352 @@ fn m13_fuzz_seeds_decode_and_cover_each_id() {
     expected.dedup();
     assert_eq!(ids, expected);
 }
+
+/// Every message of `ids` in `client` and `server` (each id once), encoded at the bounds the
+/// builders chose, decodes to itself, and fails to decode without its last byte or with one more.
+#[allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    reason = "a test helper: a failure is the test's failure"
+)]
+fn round_trip_range(ids: std::ops::RangeInclusive<u16>, client: &[ClientMessage], server: &[ServerMessage]) {
+    let mut covered: Vec<u16> = client
+        .iter()
+        .map(ClientMessage::id)
+        .chain(server.iter().map(ServerMessage::id))
+        .collect();
+    covered.sort_unstable();
+    covered.dedup();
+    let mut expected: Vec<u16> = ClientMessage::IDS
+        .iter()
+        .chain(ServerMessage::IDS)
+        .copied()
+        .filter(|id| ids.contains(id))
+        .collect();
+    expected.sort_unstable();
+    expected.dedup();
+    assert_eq!(covered, expected);
+    for message in client {
+        let id = message.id();
+        let mut body = message.encode(0).unwrap();
+        assert!(body.len() <= message.max_body_len(), "{id:#06x}");
+        assert_eq!(&ClientMessage::decode(id, &body, 0).unwrap(), message);
+        if let Some((_, truncated)) = body.split_last() {
+            assert!(ClientMessage::decode(id, truncated, 0).is_err(), "{id:#06x}");
+        }
+        body.push(0);
+        assert!(ClientMessage::decode(id, &body, 0).is_err(), "{id:#06x}");
+    }
+    for message in server {
+        let id = message.id();
+        let mut body = message.encode(0).unwrap();
+        assert!(body.len() <= message.max_body_len(), "{id:#06x}");
+        assert_eq!(&ServerMessage::decode(id, &body, 0).unwrap(), message);
+        assert!(
+            ServerMessage::decode(id, &body[..body.len() - 1], 0).is_err(),
+            "{id:#06x}"
+        );
+        body.push(0);
+        assert!(ServerMessage::decode(id, &body, 0).is_err(), "{id:#06x}");
+    }
+}
+
+/// `message`'s encoding with `bytes` written at `offset`.
+#[allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    reason = "a test helper: a failure is the test's failure"
+)]
+fn patched_client(message: &ClientMessage, offset: usize, bytes: &[u8]) -> Vec<u8> {
+    let mut body = message.encode(0).unwrap();
+    body[offset..offset + bytes.len()].copy_from_slice(bytes);
+    body
+}
+
+#[allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    reason = "a test helper: a failure is the test's failure"
+)]
+fn patched_server(message: &ServerMessage, offset: usize, bytes: &[u8]) -> Vec<u8> {
+    let mut body = message.encode(0).unwrap();
+    body[offset..offset + bytes.len()].copy_from_slice(bytes);
+    body
+}
+
+/// A check of a decode error's reason.
+type Expected = Box<dyn Fn(&WireError) -> bool>;
+
+/// T-MSG-73 (MSG-150, MSG-153), the wire half: every message of the item extras range
+/// (0x1001 – 0x10FF) round-trips at the minimum and the maximum of each field; client messages
+/// are valid only in `in_world` (MSG-150; the server's closes are
+/// `cs-server/tests/unit_server/item_extras/seals.rs::t_msg_73_…`); each protocol error of
+/// MSG-153 fails to decode, while the values it answers by code decode.
+#[test]
+fn t_msg_73_item_extras_range_round_trips_at_each_bound_and_rejects_its_protocol_errors() {
+    let range = 0x1001..=0x10ff;
+    for full in [false, true] {
+        let client: Vec<_> = client_messages(full)
+            .into_iter()
+            .filter(|message| range.contains(&message.id()))
+            .collect();
+        let mut server: Vec<_> = server_messages(full)
+            .into_iter()
+            .filter(|message| range.contains(&message.id()))
+            .collect();
+        server.push(ServerMessage::FeatureOpen(FeatureOpen {
+            window: if full {
+                FeatureWindow::CharSeal
+            } else {
+                FeatureWindow::Preview
+            },
+            npc: full.then_some(u32::MAX),
+            arg: bound(u8::MAX, full),
+        }));
+        round_trip_range(range.clone(), &client, &server);
+        for message in &client {
+            assert_eq!(message.states(), &[SessionState::InWorld]);
+            for state in [
+                SessionState::Hello,
+                SessionState::Login,
+                SessionState::ServerSelect,
+                SessionState::Ticket,
+                SessionState::CharacterSelect,
+            ] {
+                assert_eq!(
+                    check_client_state(message.id(), state, false),
+                    StateCheck::ProtocolError
+                );
+            }
+        }
+    }
+
+    use WireError::{InvalidField, UnknownEnum};
+    let draw = ClientMessage::FortuneDraw(FortuneDraw {
+        seq: 1,
+        token: 2,
+        pick: 31,
+    });
+    let unseal = ClientMessage::UnsealCharacter(UnsealCharacter {
+        seq: 1,
+        at: Pos { area: 1, index: 0 },
+        serial: 5,
+        slot: 15,
+    });
+    let list = ClientMessage::SealList(SealList {
+        seq: 1,
+        mode: SealMode::Seal,
+        at: Pos { area: 1, index: 0 },
+        serial: 5,
+    });
+    let form_close = ClientMessage::FormChoiceClose(FormChoiceClose {
+        token: 2,
+        reason: FormChoiceCloseReason::Closed,
+    });
+    let fortune_close = ClientMessage::FortuneClose(FortuneClose {
+        token: 2,
+        reason: FortuneCloseReason::Closed,
+    });
+    let field = |field: &'static str| move |reason: &WireError| matches!(reason, InvalidField { field: actual, .. } if *actual == field);
+    let unknown = |name: &'static str| move |reason: &WireError| matches!(reason, UnknownEnum { name: actual, .. } if *actual == name);
+    let client_errors: Vec<(&ClientMessage, usize, &[u8], Expected)> = vec![
+        (&draw, 6, &[32], Box::new(field("pick"))),
+        (&draw, 6, &[255], Box::new(field("pick"))),
+        (&unseal, 13, &[16], Box::new(field("slot"))),
+        (&unseal, 13, &[255], Box::new(field("slot"))),
+        (&list, 2, &[2], Box::new(unknown("SealMode"))),
+        (&form_close, 4, &[1], Box::new(field("reason"))),
+        (&form_close, 4, &[2], Box::new(field("reason"))),
+        (&form_close, 4, &[3], Box::new(field("reason"))),
+        (&form_close, 4, &[4], Box::new(unknown("FormChoiceCloseReason"))),
+        (&fortune_close, 4, &[1], Box::new(field("reason"))),
+        (&fortune_close, 4, &[4], Box::new(field("reason"))),
+        (&fortune_close, 4, &[5], Box::new(unknown("FortuneCloseReason"))),
+    ];
+    for (message, offset, bytes, expected) in client_errors {
+        let error =
+            ClientMessage::decode(message.id(), &patched_client(message, offset, bytes), 0).unwrap_err();
+        assert!(
+            expected(&error.reason),
+            "{:#06x} {bytes:?}: {error}",
+            message.id()
+        );
+    }
+    let showcase = ServerMessage::ItemShowcase(ItemShowcase {
+        item: 1,
+        durability: None,
+        delay: 60.0,
+        text: None,
+    });
+    let open = ServerMessage::FortuneOpen(FortuneOpen {
+        npc: None,
+        token: 2,
+        cards: 32,
+    });
+    let feature = ServerMessage::FeatureOpen(FeatureOpen {
+        window: FeatureWindow::Preview,
+        npc: None,
+        arg: 0,
+    });
+    for (message, offset, bytes) in [
+        (&showcase, 5, (-0.1f32).to_le_bytes().as_slice()),
+        (&showcase, 5, &60.1f32.to_le_bytes()),
+        (&showcase, 5, &f32::NAN.to_le_bytes()),
+        (&open, 5, &[0]),
+        (&open, 5, &[33]),
+        (&feature, 0, &[2]),
+    ] {
+        assert!(
+            ServerMessage::decode(message.id(), &patched_server(message, offset, bytes), 0).is_err(),
+            "{:#06x} {bytes:?}",
+            message.id()
+        );
+    }
+    // Answered by code, not protocol errors: a pick at a session's `cards`, a slot at
+    // `characters.slots`, any token, row or serial.
+    for message in [
+        ClientMessage::FortuneDraw(FortuneDraw {
+            seq: 1,
+            token: u32::MAX,
+            pick: 4,
+        }),
+        ClientMessage::UnsealCharacter(UnsealCharacter {
+            seq: 1,
+            at: Pos {
+                area: u8::MAX,
+                index: u16::MAX,
+            },
+            serial: u64::MAX,
+            slot: 3,
+        }),
+        ClientMessage::FormChoose(FormChoose {
+            seq: 1,
+            token: 77,
+            row: u32::MAX,
+        }),
+        ClientMessage::SealInfoRequest(SealInfoRequest { seq: 1, serial: 99 }),
+    ] {
+        let body = message.encode(0).unwrap();
+        assert_eq!(ClientMessage::decode(message.id(), &body, 0).unwrap(), message);
+    }
+}
+
+/// T-MSG-77 (MSG-160, MSG-163), the wire half: every message of the boards and scenes range
+/// (0x1101 – 0x11FF) round-trips at each bound (empty and 32-post lists, 64-byte titles,
+/// 128-byte memos, `u64` maxima); client messages are valid only in `in_world`; an unknown
+/// `SaleKind` fails to decode in each request; a `SaleBoardList` with `pages` 0, `page` ≥
+/// `pages` or 33 posts fails to decode (the client closes, MSG-163); a price above any
+/// maximum, a page beyond the last, any post number and fee decode (answered by code; the
+/// server's half is `cs-server/tests/unit_server/boards.rs::t_msg_77_…`).
+#[test]
+fn t_msg_77_board_and_scene_range_round_trips_at_each_bound_and_rejects_its_protocol_errors() {
+    let range = 0x1101..=0x11ff;
+    for full in [false, true] {
+        let client: Vec<_> = client_messages(full)
+            .into_iter()
+            .filter(|message| range.contains(&message.id()))
+            .collect();
+        let mut server: Vec<_> = server_messages(full)
+            .into_iter()
+            .filter(|message| range.contains(&message.id()))
+            .collect();
+        server.push(ServerMessage::StoryScene(StoryScene {
+            scene: bound(u32::MAX, full),
+        }));
+        let Some(ServerMessage::SaleBoardList(list)) = server.first() else {
+            panic!("{server:?}")
+        };
+        assert_eq!(list.posts.len(), len(32, full));
+        assert!(
+            list.posts
+                .iter()
+                .all(|post| post.title.len() == 64 && post.memo.len() == 128 && post.price == u64::MAX)
+        );
+        round_trip_range(range.clone(), &client, &server);
+        for message in &client {
+            assert_eq!(message.states(), &[SessionState::InWorld]);
+            for state in [
+                SessionState::Hello,
+                SessionState::Login,
+                SessionState::ServerSelect,
+                SessionState::Ticket,
+                SessionState::CharacterSelect,
+            ] {
+                assert_eq!(
+                    check_client_state(message.id(), state, false),
+                    StateCheck::ProtocolError
+                );
+            }
+            // Byte 2 is the kind of every request of the range.
+            for kind in [2, u8::MAX] {
+                assert_eq!(
+                    ClientMessage::decode(message.id(), &patched_client(message, 2, &[kind]), 0)
+                        .unwrap_err()
+                        .reason,
+                    WireError::UnknownEnum {
+                        name: "SaleKind",
+                        value: u16::from(kind)
+                    }
+                );
+            }
+        }
+    }
+
+    let list = ServerMessage::SaleBoardList(SaleBoardList {
+        kind: SaleKind::Sell,
+        page: 0,
+        pages: 2,
+        total: 0,
+        posts: Vec::new(),
+        open: true,
+        npc: None,
+    });
+    for (offset, bytes) in [(3, [0, 0]), (1, [2, 0]), (1, [3, 0])] {
+        assert!(
+            ServerMessage::decode(0x1102, &patched_server(&list, offset, &bytes), 0).is_err(),
+            "{offset} {bytes:?}"
+        );
+    }
+    let mut overfull = ServerMessage::SaleBoardList(SaleBoardList {
+        posts: vec![sale_post(false); 32],
+        ..match &list {
+            ServerMessage::SaleBoardList(list) => list.clone(),
+            _ => unreachable!(),
+        }
+    })
+    .encode(0)
+    .unwrap();
+    // The post count follows kind, page, pages and total.
+    overfull[7..9].copy_from_slice(&33u16.to_le_bytes());
+    assert!(ServerMessage::decode(0x1102, &overfull, 0).is_err());
+
+    for message in [
+        ClientMessage::SaleBoardRegister(SaleBoardRegister {
+            seq: 1,
+            kind: SaleKind::Buy,
+            title: "t".repeat(64),
+            memo: "m".repeat(128),
+            price: u64::MAX,
+        }),
+        ClientMessage::SaleBoardQuery(SaleBoardQuery {
+            seq: 1,
+            kind: SaleKind::Sell,
+            page: u16::MAX,
+            open: false,
+        }),
+        ClientMessage::SaleBoardRemove(SaleBoardRemove {
+            seq: 1,
+            kind: SaleKind::Sell,
+            post: u32::MAX,
+        }),
+        ClientMessage::SaleBoardTrade(SaleBoardTrade {
+            seq: 1,
+            kind: SaleKind::Sell,
+            post: u32::MAX,
+            fee: u64::MAX,
+        }),
+    ] {
+        let body = message.encode(0).unwrap();
+        assert_eq!(ClientMessage::decode(message.id(), &body, 0).unwrap(), message);
+    }
+}

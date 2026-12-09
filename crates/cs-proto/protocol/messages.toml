@@ -2057,6 +2057,7 @@ fields = [
     { name = "release_hash", type = "bytes<32>", since = 0 },
     { name = "motd", type = "option<StrId>", since = 0 },
     { name = "extensions", type = "list<Extension, 32>", since = 0, check = "extension_names" },
+    { name = "registration", type = "bool", since = 0 },
 ]
 
 [[messages]]

@@ -554,6 +554,40 @@ impl WorldScene {
         Ok(view)
     }
 
+    /// ENG-012 (Q-1655), ANI-050: the character view of a scene's update step (F6) for the characters it places
+    /// itself (the character-selection scene's, the options preview's): this frame's render camera (the selection
+    /// scene's, a capture's or the live one, as the zone's update sees it) and field of view, with the far plane at
+    /// the zone's current visibility. The characters' update LODs and culling come from it.
+    ///
+    /// # Errors
+    /// Returns an error when the frame's camera cannot be built.
+    pub fn update_view(&mut self, size: PixelSize, assets: &Assets, camera: &Camera) -> Result<View> {
+        if let Some(select) = &self.select {
+            self.controls.set_distance(select.view_distance);
+        }
+        let visibility = self.capture.as_ref().map_or_else(
+            || self.environment.runtime.visibility(),
+            |_| capture_visibility(&self.environment),
+        );
+        let mut camera = camera.clone();
+        camera.fov_y_deg = self.lens.fov_y.to_degrees();
+        camera.near = self.lens.near;
+        camera.far = (self.controls.unscaled_far(self.view_factor) * visibility) as f32;
+        let profile = &assets.profile.profile;
+        let (render, _) = self.frame_cameras(&camera, size, profile, false)?;
+        let mut view = View::preview(&camera, size, Duration::ZERO, PreviewDebug::default());
+        view.camera = render;
+        view.fov = self.lens.fov_y;
+        Ok(view)
+    }
+
+    /// ENG-011 step 4's progress, which a draw that only prepares draw data (ENG-012) leaves as it is: the zone's
+    /// clock (the time its updates have advanced it by) and how many random words its environment has drawn.
+    #[must_use]
+    pub fn zone_progress(&self) -> (f64, u64) {
+        (self.elapsed, self.environment.random_draws())
+    }
+
     pub fn reset_camera(&self, camera: &mut Camera) -> Result<()> {
         let mut reset = camera_at(self.terrain(), 0.0, false)?;
         reset.fov_y_deg = self.lens.fov_y.to_degrees();
@@ -975,12 +1009,12 @@ impl WorldScene {
         } else {
             for object in &mut *draws.objects {
                 if let Preview::Character(character) = &mut object.preview {
-                    if !character.is_live_entity() {
-                        character.attach_world_effect(effects)?;
-                    }
-                    // ENG-012 (Q-1642): a draw that only prepares draw data leaves the cloak to the update.
+                    // ENG-012 (Q-1642, Q-1655): a draw that only prepares draw data leaves the cloak to the update,
+                    // and the attached effects to the update's effect step, which attaches them first.
                     if draws.draw_only {
                         character.hold_cloak();
+                    } else if !character.is_live_entity() {
+                        character.attach_world_effect(effects)?;
                     }
                 }
             }
@@ -2592,6 +2626,129 @@ mod tests {
             "a loading frame wrote {written} mesh bytes, REN-003's budget {MESH_BUDGET}, its own {LOADING}"
         );
         drop(mesh);
+    }
+
+    /// A front end's UI texture cache and a world's assets, each with work waiting to upload: a UI texture, a world
+    /// texture and a decoded world mesh (ENG-121, Q-1653). Returns the fixture folder, the assets, the UI cache, the
+    /// handles that keep the loads alive, and a second mesh, not yet requested.
+    #[allow(clippy::type_complexity)]
+    fn caches_with_pending_uploads() -> (
+        tempfile::TempDir,
+        Assets,
+        cs_render::TextureCache,
+        (
+            cs_render::TextureAsset,
+            cs_render::TextureAsset,
+            cs_render::MeshHandle,
+        ),
+        cs_pack_core::AssetId,
+    ) {
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        use cs_pack_core::{AssetId, AssetKind, Role};
+        use cs_render::TextureCache;
+
+        use crate::assets::read_kind;
+
+        let (folder, mut assets, _options) = fixture_assets(|path| {
+            cs_testdata::generate(path).unwrap();
+        });
+        let ids = |kind| -> Vec<AssetId> {
+            assets
+                .resolver
+                .assets_for(Role::Client)
+                .filter(|asset| asset.entry().kind == kind)
+                .map(|asset| asset.entry().id.clone())
+                .collect()
+        };
+        let (texture_ids, mesh_ids) = (ids(AssetKind::Texture), ids(AssetKind::Mesh));
+        assert!(!texture_ids.is_empty() && mesh_ids.len() >= 2);
+        let source = Arc::clone(&assets.resolver);
+        let mut ui = TextureCache::new(
+            assets.gpu.clone(),
+            assets.textures.config(),
+            move |id: &AssetId| read_kind(&source, id, AssetKind::Texture).map_err(|error| error.to_string()),
+        )
+        .unwrap();
+        let ui_texture = ui.load_asset(texture_ids[0].clone());
+        let world_texture = assets.textures.load_asset(texture_ids[0].clone());
+        let mesh = assets.request_mesh(mesh_ids[0].clone()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while ui.upload_pending_bytes() == 0 {
+            assert!(Instant::now() < deadline, "the UI texture queued no uploads");
+            ui.wait_for_worker(Duration::from_millis(50)).ok();
+        }
+        while assets.textures.upload_pending_bytes() == 0 {
+            assert!(Instant::now() < deadline, "the world texture queued no uploads");
+            assets.textures.wait_for_worker(Duration::from_millis(50)).ok();
+        }
+        while !assets
+            .meshes
+            .wait_for_worker(Duration::from_millis(50))
+            .unwrap_or(false)
+        {
+            assert!(Instant::now() < deadline, "the mesh was not decoded");
+        }
+        (
+            folder,
+            assets,
+            ui,
+            (ui_texture, world_texture, mesh),
+            mesh_ids[1].clone(),
+        )
+    }
+
+    /// ENG-121, Q-1653: the world's pending upload bytes are one total across its caches, a decoded mesh's bytes
+    /// included, and the window host's figure adds the UI texture cache's to it.
+    #[test]
+    fn eng_121_pending_upload_bytes_are_the_sum_across_the_caches() {
+        let (_folder, assets, ui, held, _) = caches_with_pending_uploads();
+        let textures = assets.textures.upload_pending_bytes();
+        let meshes = assets.meshes.upload_pending_bytes();
+        assert!(textures > 0 && meshes > 0, "textures {textures}, meshes {meshes}");
+        assert_eq!(assets.upload_pending_bytes(), textures + meshes);
+        assert!(ui.upload_pending_bytes() > 0);
+        drop(held);
+    }
+
+    /// ENG-121, ENG-048, Q-1653: the budget a frame's uploads hand back (Assets::frame_upload) counts every byte the
+    /// frame uploaded, one total: the UI texture cache's uploads, the world's texture and mesh uploads within the
+    /// frame's budget, and a blocking mesh load's uploads outside it. Only the budgeted part is spent of the budget.
+    #[test]
+    fn eng_121_the_frames_upload_total_counts_both_caches_and_the_meshes() {
+        use cs_render::resources::UploadBudget;
+
+        let (_folder, mut assets, mut ui, held, blocking_mesh) = caches_with_pending_uploads();
+        let mesh_pending = assets.meshes.upload_pending_bytes();
+        assert!(mesh_pending > 0);
+
+        let mut frame = UploadBudget::new(64 << 20);
+        let ui_bytes = ui.upload_frame_within(&mut frame).unwrap();
+        assets.begin_upload_frame_with(frame);
+        let streamed = assets.upload_pending().unwrap();
+        // A loader that waits for its mesh: the mesh cache writes it with its own budget, outside the frame's.
+        let handle = assets.request_mesh(blocking_mesh).unwrap();
+        let blocking = assets.meshes.finish(&handle, Duration::from_secs(30)).unwrap();
+        let frame = assets.frame_upload().unwrap();
+
+        assert!(ui_bytes > 0, "the UI cache uploaded nothing");
+        assert!(
+            streamed > mesh_pending,
+            "the world's {streamed} bytes hold the mesh's {mesh_pending} and the texture's"
+        );
+        assert_eq!(
+            assets.meshes.upload_pending_bytes(),
+            0,
+            "the streamed mesh went whole"
+        );
+        assert!(blocking > 0, "the blocking mesh uploaded nothing");
+        assert_eq!(frame.spent(), ui_bytes + streamed);
+        assert_eq!(frame.uploaded(), ui_bytes + streamed + blocking);
+        // Counted once: the next frame starts from nothing.
+        assets.begin_upload_frame_with(UploadBudget::new(64 << 20));
+        assert_eq!(assets.frame_upload().unwrap().uploaded(), 0);
+        drop((held, handle));
     }
 
     /// ENG-041 with FXR-100 (each asset once): the scene keeps the effect library it read on first use. Starting the

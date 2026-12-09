@@ -8,17 +8,22 @@ use std::sync::Arc;
 use cs_engine::assets::{LOAD_TIMEOUT, ReleaseProfile, Result, RuntimeProfile, read_kind};
 use cs_formats::{
     layout::{
-        self, Layout, Rect,
+        self, Layout, LayoutNode, NodeKind, NodeSounds, Rect, Residency,
         registry::{self, Placement, Window, WindowLayout},
     },
     strings::{Catalog, language_key},
-    table::Value as TableValue,
+    table::{Table as DataTable, Value as TableValue},
 };
 use cs_pack_core::{AssetKind, Resolver, Role};
 use cs_platform::window::PixelSize;
 use cs_profile::{
-    Profile,
-    engine::{fonts, front, items_ui, skills_ui},
+    Profile, ProfileSource,
+    engine::{
+        fonts,
+        front::{self, RoleCondition, RoleMark},
+        items_ui, skills_ui,
+        ui_bindings::{ExpandedBinding, Requirement, WindowTable},
+    },
 };
 use cs_render::ui::UiRenderer;
 use cs_render::wgpu::{TextureView, TextureViewDimension};
@@ -30,7 +35,6 @@ use cs_ui::{
     controls::{ControlSettings, Controls},
     cursor::CursorState,
     draw::{UiDrawList, UiTexture},
-    message_box::BoxControls,
     placement::UiScale,
     text::{AtlasConfig, TextEngine, WrapMode},
     tree::UiTree,
@@ -64,12 +68,9 @@ pub(crate) fn render(
             }
         }
     }
-    let source = ReleaseProfile(&resolver);
-    let item_tables: BTreeMap<_, _> = ["item_services", "npc_menus", "inventory_areas", "currencies"]
-        .into_iter()
-        .filter_map(|name| Some((name, profile.profile.tables().open_from(&source, name).ok()?)))
-        .collect();
-    let item_layouts = items_ui::layouts::Layouts::new(&profile.profile, |name| item_tables.get(name));
+    let tables = release_tables(&profile.profile, &ReleaseProfile(&resolver));
+    let bindings = WindowTable::new(&profile.profile, &tables);
+    let item_layouts = items_ui::layouts::Layouts::new(&profile.profile, |name| tables.get(name));
     let item_windows = item_layouts.windows();
     if profile.profile.structured_file(items_ui::FILE).is_some() {
         for name in item_windows.iter().filter(|name| !registry.contains_key(**name)) {
@@ -83,45 +84,33 @@ pub(crate) fn render(
             println!("missing skill window: {}", skill_window.name());
         }
     }
-    for (name, window) in &registry {
-        let skill_window = skills_ui::Window::SKILL_WINDOWS
-            .iter()
-            .copied()
-            .find(|role| role.name() == name);
-        let expected = expected_paths(&profile.profile, name);
-        let assets: BTreeSet<_> = layout_ids(window).collect();
-        if assets.is_empty() {
-            report_missing(name, "(no layout)", None, &expected);
-            if skill_window.is_some() {
-                println!("missing skill window: {name} / (no layout)");
-            }
-            if item_windows.contains(name.as_str()) {
-                println!("missing item window: {name} / (no layout)");
-            }
-        }
-        for id in assets {
-            if let Some(layout) = windows.layout(id) {
-                report_missing(name, id, Some(layout), &expected);
-                if let Some(role) = skill_window {
-                    for control in skills_ui::layouts::resolve(role, &profile.profile, &layout.root).missing {
-                        println!("missing control ID: {name} / {id} / {control}");
-                    }
-                }
-                if item_windows.contains(name.as_str()) {
-                    for control in item_layouts.resolve(name, &layout.root).missing {
-                        println!("missing control ID: {name} / {id} / {control}");
-                    }
-                }
-            }
-        }
-    }
-
     let default_nation = profile
         .profile
         .front_data()
         .creation
         .default_nation(&profile.profile)
         .unwrap_or(front::DEFAULT_NATION);
+    let nations = profile.profile.front_data().creation.nation_ids();
+    for (name, window) in &registry {
+        let skill_window = skills_ui::Window::SKILL_WINDOWS
+            .iter()
+            .any(|role| role.name() == name);
+        let assets = asset_nations(window, &nations);
+        for line in window_lines(&profile.profile, &bindings, name, &assets, &nations, |id| {
+            windows.layout(id)
+        }) {
+            println!("{line}");
+        }
+        if assets.is_empty() {
+            if skill_window {
+                println!("missing skill window: {name} / (no layout)");
+            }
+            if item_windows.contains(name.as_str()) {
+                println!("missing item window: {name} / (no layout)");
+            }
+        }
+    }
+
     let mut renderer = Renderer::new(
         resolver,
         settings.render_options(profile.render),
@@ -179,6 +168,105 @@ pub(crate) fn render(
     Ok(())
 }
 
+/// Every compiled table of the release, as the client loads them; one that does not open is left out, and the
+/// bindings that read it bind what they bind without it.
+fn release_tables(profile: &Profile, source: &dyn ProfileSource) -> BTreeMap<String, DataTable> {
+    source
+        .list("tables/")
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|id| id.strip_prefix("tables/")?.strip_suffix(".cstbl"))
+        .filter_map(|name| Some((name.to_owned(), profile.tables().open_from(source, name).ok()?)))
+        .collect()
+}
+
+/// Each layout asset of a registry window with the nations that show it: a per-nation layout its nation, a shared
+/// layout and each width variant every nation (HUD-002 per-nation `ids` and `{nation}` paths differ by nation).
+fn asset_nations<'a>(window: &'a Window, nations: &[u32]) -> BTreeMap<&'a str, BTreeSet<u32>> {
+    let mut assets: BTreeMap<&str, BTreeSet<u32>> = BTreeMap::new();
+    match &window.layout {
+        Some(WindowLayout::Shared(id)) => assets.entry(id).or_default().extend(nations),
+        Some(WindowLayout::ByNation(by_nation)) => {
+            for (nation, id) in by_nation {
+                let entry = assets.entry(id).or_default();
+                match nation.parse() {
+                    Ok(nation) => {
+                        entry.insert(nation);
+                    }
+                    Err(_) => entry.extend(nations),
+                }
+            }
+        }
+        None => {}
+    }
+    if let Placement::ByWidth(variants) = &window.place {
+        for variant in variants {
+            assets.entry(&variant.layout).or_default().extend(nations);
+        }
+    }
+    assets
+}
+
+/// A window root with no controls, for listing every binding of a window that has no layout.
+fn empty_root() -> LayoutNode {
+    LayoutNode {
+        kind: NodeKind::Window { styles: Vec::new() },
+        id: String::new(),
+        rect: [0; 4],
+        drag: None,
+        role: 0,
+        tooltip: None,
+        sounds: NodeSounds::default(),
+        resident: Residency::default(),
+        hidden: false,
+        children: Vec::new(),
+    }
+}
+
+/// The listing lines of one registry window's missing controls (LAY-060), per layout asset (`assets`, each with the
+/// nations that show it; `layout` loads one) or under `(no layout)` when it has none, where every control it expects
+/// is missing. A window of the binding list (HUD-007: the HUD, the windows of specs/2B to 2L and the front-end
+/// windows they share) is checked against the bindings the client resolves for each of those nations; any other
+/// front-end screen against its GST control roles.
+fn window_lines<'a>(
+    profile: &Profile,
+    bindings: &WindowTable<'_>,
+    name: &str,
+    assets: &BTreeMap<&str, BTreeSet<u32>>,
+    nations: &[u32],
+    layout: impl Fn(&str) -> Option<&'a Layout>,
+) -> Vec<String> {
+    let bound = bindings.names().any(|window| window == name);
+    let expected = if bound {
+        ExpectedPaths::new()
+    } else {
+        expected_paths(profile, name)
+    };
+    let missing_bindings = |id: &str, root: &LayoutNode, nations: &[u32]| {
+        let expanded = nations
+            .iter()
+            .flat_map(|&nation| bindings.expand(name, nation, root).bindings);
+        binding_lines(name, id, expanded)
+    };
+    let mut lines = Vec::new();
+    if assets.is_empty() {
+        lines.extend(missing_lines(name, "(no layout)", None, &expected));
+        if bound {
+            lines.extend(missing_bindings("(no layout)", &empty_root(), nations));
+        }
+    }
+    for (&id, asset_nations) in assets {
+        if let Some(layout) = layout(id) {
+            lines.extend(missing_lines(name, id, Some(layout), &expected));
+            if bound {
+                let asset_nations: Vec<_> = asset_nations.iter().copied().collect();
+                lines.extend(missing_bindings(id, &layout.root, &asset_nations));
+            }
+        }
+    }
+    lines
+}
+
 fn layout_ids(window: &Window) -> impl Iterator<Item = &str> {
     let base = match &window.layout {
         Some(WindowLayout::Shared(id)) => vec![id.as_str()],
@@ -217,23 +305,99 @@ fn preview_scale(profile: &Profile, scale: Option<LayoutScale>) -> UiScale {
     UiScale::resolve(explicit, 1.0)
 }
 
-fn report_missing(name: &str, id: &str, layout: Option<&Layout>, paths: &BTreeSet<Vec<String>>) {
-    for path in missing_paths(layout, paths) {
-        println!("missing control ID: {name} / {id} / {}", path.join("/"));
-    }
+/// One listing line per expected control `layout` lacks, each with its mark (LAY-060, HUD-007).
+fn missing_lines(name: &str, id: &str, layout: Option<&Layout>, paths: &ExpectedPaths) -> Vec<String> {
+    missing_paths(layout, paths)
+        .map(|(path, mark)| missing_line(name, id, &path.join("/"), mark))
+        .collect()
 }
+
+/// A missing binding's mark as LAY-060 lists it (HUD-007). The order puts the strongest mark first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum BindingMark {
+    /// `required`, or the missing first element of a `run` (only an absent first element is an error).
+    Required,
+    /// `required` for a control a rule uses only under a profile setting, which the profile selects.
+    RequiredWhen(&'static str),
+    /// `optional`.
+    Optional,
+}
+
+/// The listing lines of the missing controls of a window of the binding list (LAY-060), from the bindings the client
+/// resolves (`cs_profile::engine::ui_bindings`, HUD-007): `required` ones first, then `required when` a setting,
+/// then `optional` ones, each path once with its strongest mark. A run lists only its missing first element; an
+/// unused binding (an empty `ids` value) or one a setting does not select is not bound, and a hide-only control is
+/// never listed. A control the layout has with another kind than the binding needs is unresolved too, and listed as
+/// `wrong kind` rather than `missing` (HUD-008, HLP-001); a path missing for one nation and of the wrong kind for
+/// another is listed in both forms.
+fn binding_lines<Id>(
+    name: &str,
+    id: &str,
+    bindings: impl IntoIterator<Item = ExpandedBinding<Id>>,
+) -> Vec<String> {
+    let mut marks: BTreeMap<(String, bool), BindingMark> = BTreeMap::new();
+    for binding in bindings {
+        if binding.node.is_some() {
+            continue;
+        }
+        let mark = match (binding.requirement, binding.setting) {
+            (Requirement::HideOnly, _) => continue,
+            (Requirement::Optional { .. }, _) => BindingMark::Optional,
+            (Requirement::Required | Requirement::Run, None) => BindingMark::Required,
+            (Requirement::Required | Requirement::Run, Some(setting)) => BindingMark::RequiredWhen(setting),
+        };
+        marks
+            .entry((binding.path, binding.wrong_kind))
+            .and_modify(|current| *current = (*current).min(mark))
+            .or_insert(mark);
+    }
+    let mut lines: Vec<_> = marks
+        .into_iter()
+        .map(|((path, wrong_kind), mark)| (mark, path, wrong_kind))
+        .collect();
+    lines.sort();
+    lines
+        .into_iter()
+        .map(|(mark, path, wrong_kind)| {
+            let mark = match mark {
+                BindingMark::Required => "required".into(),
+                BindingMark::RequiredWhen(setting) => format!("required when {setting}"),
+                BindingMark::Optional => "optional".into(),
+            };
+            let problem = if wrong_kind { "wrong kind" } else { "missing" };
+            format!("{problem} control ID: {name} / {id} / {path} ({mark})")
+        })
+        .collect()
+}
+
+fn missing_line(name: &str, id: &str, path: &str, mark: RoleMark) -> String {
+    let mark = match mark {
+        RoleMark::Required => "required",
+        RoleMark::Run => "run",
+        RoleMark::Optional => "optional",
+        RoleMark::When(RoleCondition::Website) => "required when the realm has a website",
+        RoleMark::When(RoleCondition::Registration) => "required when registration is open",
+    };
+    format!("missing control ID: {name} / {id} / {path} ({mark})")
+}
+
+/// Expected control paths with the mark of the role that binds each; a path two roles share keeps the stronger.
+type ExpectedPaths = BTreeMap<Vec<String>, RoleMark>;
 
 /// The expected control paths that `layout` lacks; all of them when there is no layout.
 fn missing_paths<'a>(
     layout: Option<&'a Layout>,
-    paths: &'a BTreeSet<Vec<String>>,
-) -> impl Iterator<Item = &'a Vec<String>> {
-    paths.iter().filter(move |path| {
-        layout.is_none_or(|layout| layout.root.find_path(path.iter().map(String::as_str)).is_none())
-    })
+    paths: &'a ExpectedPaths,
+) -> impl Iterator<Item = (&'a Vec<String>, RoleMark)> {
+    paths
+        .iter()
+        .filter(move |(path, _)| {
+            layout.is_none_or(|layout| layout.root.find_path(path.iter().map(String::as_str)).is_none())
+        })
+        .map(|(path, mark)| (path, *mark))
 }
 
-fn expected_paths(profile: &Profile, window: &str) -> BTreeSet<Vec<String>> {
+fn expected_paths(profile: &Profile, window: &str) -> ExpectedPaths {
     let mut roles = BTreeSet::new();
     for pattern in front::screen_role_patterns(profile, window) {
         roles.extend(expand_role(profile, window, pattern));
@@ -245,11 +409,24 @@ fn expected_paths(profile: &Profile, window: &str) -> BTreeSet<Vec<String>> {
     {
         explicit_roles(overrides, "", &mut roles);
     }
-    let mut paths: BTreeSet<_> = roles
-        .into_iter()
-        .filter_map(|role| front::screen_path(profile, window, &role))
-        .collect();
+    let mut marked = ExpectedPaths::new();
+    let mut mark = |path: String, role_mark: RoleMark| {
+        if path.is_empty() {
+            return;
+        }
+        let path = path.split('/').map(str::to_owned).collect();
+        marked
+            .entry(path)
+            .and_modify(|current: &mut RoleMark| *current = (*current).min(role_mark))
+            .or_insert(role_mark);
+    };
+    for role in roles {
+        if let Some(path) = front::screen_path(profile, window, &role) {
+            mark(path, front::screen_role_mark(window, &role));
+        }
+    }
 
+    let mut paths = BTreeSet::new();
     if let Some(splash) = profile.structured_file(front::SPLASH_FILE)
         && splash.get("window").and_then(Value::as_str).unwrap_or("splash") == window
     {
@@ -264,39 +441,13 @@ fn expected_paths(profile: &Profile, window: &str) -> BTreeSet<Vec<String>> {
             }
         }
     }
-    let mut direct_ids = Vec::new();
-    match window {
-        "message_box" => {
-            let BoxControls {
-                message,
-                title,
-                entry,
-                ok,
-                yes,
-                no,
-                cancel,
-            } = BoxControls::default();
-            paths.extend([message, title, entry, ok, yes, no, cancel].map(str::to_owned));
-        }
-        "exit_menu" => {
-            let [character, logout, cancel, options] = cs_profile::engine::ui::exit_menu_paths(profile);
-            direct_ids.extend([character, logout, cancel]);
-            paths.insert(options.to_owned());
-        }
-        "cursor" => paths.extend(CursorState::FRONT_LAYOUT_IDS.map(|(id, _)| id.to_owned())),
-        _ => {}
+    if window == "cursor" {
+        paths.extend(CursorState::FRONT_LAYOUT_IDS.map(|(id, _)| id.to_owned()));
     }
-    paths
-        .into_iter()
-        .filter(|path| !path.is_empty())
-        .map(|path| path.split('/').map(str::to_owned).collect())
-        .chain(
-            direct_ids
-                .into_iter()
-                .filter(|id| !id.is_empty())
-                .map(|id| vec![id.to_owned()]),
-        )
-        .collect()
+    for path in paths {
+        mark(path, RoleMark::Required);
+    }
+    marked
 }
 
 fn rows<'a>(table: &'a toml::Table, key: &str) -> impl Iterator<Item = &'a Value> + use<'a> {
@@ -615,8 +766,10 @@ fn matches_pattern(pattern: &str, id: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use cs_formats::layout::{LayoutNode, NodeKind, NodeSounds, Residency};
-    use cs_profile::engine::{engine_tables, profile_schema};
+    use cs_profile::{
+        MemorySource,
+        engine::{engine_tables, profile_schema},
+    };
 
     use super::*;
 
@@ -719,7 +872,10 @@ mod tests {
 
         let expected = expected_paths(&profile, "message_box");
         let names = ["cancel", "entry", "message", "no", "ok", "title", "yes"];
-        assert_eq!(expected, names.into_iter().map(path).collect());
+        assert_eq!(
+            expected.keys().cloned().collect::<BTreeSet<_>>(),
+            names.into_iter().map(path).collect()
+        );
         let partial = layout(node(
             "",
             [0, 0, 100, 60],
@@ -728,7 +884,9 @@ mod tests {
                 .map(|id| node(id, [0, 0, 10, 10], Vec::new()))
                 .collect(),
         ));
-        let missing: Vec<_> = missing_paths(Some(&partial), &expected).collect();
+        let missing: Vec<_> = missing_paths(Some(&partial), &expected)
+            .map(|(path, _)| path)
+            .collect();
         assert_eq!(
             missing,
             ["entry", "no", "title", "yes"]
@@ -745,7 +903,7 @@ mod tests {
             "panel_account/password",
             "world_list/connect",
         ] {
-            assert!(login.contains(&path(wanted)), "{wanted}");
+            assert!(login.contains_key(&path(wanted)), "{wanted}");
         }
         let panel = layout(node(
             "",
@@ -759,11 +917,478 @@ mod tests {
                     .collect(),
             )],
         ));
-        let missing: BTreeSet<_> = missing_paths(Some(&panel), &login).collect();
+        let missing: BTreeSet<_> = missing_paths(Some(&panel), &login)
+            .map(|(path, _)| path)
+            .collect();
         assert!(missing.contains(&path("panel_account/quit")));
         assert!(missing.contains(&path("world_list/connect")));
         for present in ["panel_account", "panel_account/account", "panel_account/submit"] {
             assert!(!missing.contains(&path(present)), "{present}");
         }
+    }
+
+    /// The listing lines of the login window's expected controls that `layout` lacks.
+    fn login_lines(profile: &Profile, layout: &Layout) -> Vec<String> {
+        missing_lines(
+            "login",
+            "ui/login",
+            Some(layout),
+            &expected_paths(profile, "login"),
+        )
+    }
+
+    fn line_for<'a>(lines: &'a [String], path: &str) -> &'a str {
+        let prefix = format!("missing control ID: login / ui/login / {path} (");
+        lines
+            .iter()
+            .find(|line| line.starts_with(&prefix))
+            .unwrap_or_else(|| panic!("no line for {path}: {lines:#?}"))
+    }
+
+    /// A login layout with an empty account panel and world list.
+    fn bare_login() -> Layout {
+        layout(node(
+            "",
+            [0, 0, 100, 60],
+            ["panel_account", "world_list"]
+                .into_iter()
+                .map(|id| node(id, [0, 0, 10, 10], Vec::new()))
+                .collect(),
+        ))
+    }
+
+    #[test]
+    fn lay_060_marks_a_missing_required_role_as_required() {
+        let profile = Profile::defaults(&profile_schema().unwrap(), &engine_tables().unwrap());
+        let lines = login_lines(&profile, &bare_login());
+        for path in ["panel_account/quit", "panel_account/submit", "world_list/connect"] {
+            assert!(
+                line_for(&lines, path).ends_with(" (required)"),
+                "{path}: {lines:#?}"
+            );
+        }
+        // The other lists of a window keep the same format.
+        assert_eq!(
+            missing_line("skill_tree", "ui/skills", "tab_1", RoleMark::Required),
+            "missing control ID: skill_tree / ui/skills / tab_1 (required)"
+        );
+    }
+
+    #[test]
+    fn lay_060_gst_012_marks_a_missing_optional_role_as_optional() {
+        let profile = Profile::defaults(&profile_schema().unwrap(), &engine_tables().unwrap());
+        let lines = login_lines(&profile, &bare_login());
+        for path in ["world_list/group_1_left", "world_list/group_2_right"] {
+            assert_eq!(
+                line_for(&lines, path),
+                format!("missing control ID: login / ui/login / {path} (optional)")
+            );
+        }
+        // A group's name in the same family of slots stays required.
+        assert!(line_for(&lines, "world_list/group_1").ends_with(" (required)"));
+    }
+
+    #[test]
+    fn lay_060_gst_041_marks_a_missing_conditional_role_with_its_condition() {
+        let profile = Profile::defaults(&profile_schema().unwrap(), &engine_tables().unwrap());
+        let lines = login_lines(&profile, &bare_login());
+        assert_eq!(
+            line_for(&lines, "panel_account/homepage"),
+            "missing control ID: login / ui/login / panel_account/homepage (required when the realm has a website)"
+        );
+        assert_eq!(
+            line_for(&lines, "panel_account/register"),
+            "missing control ID: login / ui/login / panel_account/register (required when registration is open)"
+        );
+
+        // The mark follows the role through a profile override; a path shared with a required role is required.
+        let mut source = MemorySource::new().with(
+            cs_profile::MANIFEST_ID,
+            "name = 'marks'\nversion = '1.0.0'\nprofile_api = '1.0'\n",
+        );
+        source.insert(
+            front::SCREENS_FILE,
+            "[login]\nhomepage = 'links/site'\nregister = 'panel_account/quit'\n\
+             'group_mark_left.{n}' = 'marks/left_{n}'",
+        );
+        let profile = Profile::load(&source, &profile_schema().unwrap(), &engine_tables().unwrap()).unwrap();
+        let lines = login_lines(&profile, &bare_login());
+        assert!(line_for(&lines, "links/site").ends_with(" (required when the realm has a website)"));
+        assert!(line_for(&lines, "marks/left_1").ends_with(" (optional)"));
+        assert!(line_for(&lines, "panel_account/quit").ends_with(" (required)"));
+        assert!(
+            !lines.iter().any(|line| line.contains("panel_account/register")),
+            "{lines:#?}"
+        );
+    }
+
+    #[test]
+    fn lay_060_hud_007_marks_the_elements_of_a_group_name_run_after_the_first_as_run() {
+        let profile = Profile::defaults(&profile_schema().unwrap(), &engine_tables().unwrap());
+        let lines = login_lines(&profile, &bare_login());
+        assert_eq!(
+            line_for(&lines, "world_list/group_1"),
+            "missing control ID: login / ui/login / world_list/group_1 (required)"
+        );
+        // GST-040: the scan runs from 1 to `front.world_list.max_groups` (20) and stops at the first miss.
+        for path in ["world_list/group_2", "world_list/group_20"] {
+            assert_eq!(
+                line_for(&lines, path),
+                format!("missing control ID: login / ui/login / {path} (run)")
+            );
+        }
+        assert!(
+            !lines.iter().any(|line| line.contains("world_list/group_21 ")),
+            "{lines:#?}"
+        );
+
+        // GST-055, Q-1535: the gauge scan reports nothing, so each gauge the bands use is optional.
+        let entry = layout(node(
+            "",
+            [0, 0, 100, 20],
+            vec![node("entry", [0, 0, 100, 20], Vec::new())],
+        ));
+        let lines = missing_lines(
+            "world_entry",
+            "ui/entry",
+            Some(&entry),
+            &expected_paths(&profile, "world_entry"),
+        );
+        assert_eq!(
+            lines,
+            [
+                "missing control ID: world_entry / ui/entry / entry/gauge_1 (optional)",
+                "missing control ID: world_entry / ui/entry / entry/gauge_12 (optional)",
+                "missing control ID: world_entry / ui/entry / entry/gauge_4 (optional)",
+                "missing control ID: world_entry / ui/entry / entry/gauge_8 (optional)",
+                "missing control ID: world_entry / ui/entry / entry/name (required)",
+            ]
+        );
+    }
+
+    /// A profile with `files` and the profile parts `parts` (quoted, comma-separated).
+    fn profile_with(files: &[(&str, &str)], parts: &str) -> Profile {
+        let mut source = MemorySource::new().with(
+            cs_profile::MANIFEST_ID,
+            format!("name='bindings'\nversion='1.0.0'\nprofile_api='1.18'\n[parts]\nvalues=[{parts}]"),
+        );
+        for &(file, text) in files {
+            source.insert(file, text);
+        }
+        Profile::load(&source, &profile_schema().unwrap(), &engine_tables().unwrap()).unwrap()
+    }
+
+    /// A layout whose root holds `children`, written as layout TOML tables.
+    fn authored(children: &str) -> Layout {
+        layout::read(
+            format!("format=1\ndesign_size=[100,100]\n[root]\nkind='window'\nrect=[0,0,100,100]\n{children}")
+                .as_bytes(),
+        )
+        .unwrap()
+    }
+
+    /// The listing lines of `window` shown by one layout asset, `ui/<window>`, for nation 1.
+    fn bound_lines(profile: &Profile, window: &str, layout: &Layout) -> Vec<String> {
+        let tables = BTreeMap::new();
+        let bindings = WindowTable::new(profile, &tables);
+        let asset = format!("ui/{window}");
+        let assets = BTreeMap::from([(asset.as_str(), BTreeSet::from([1]))]);
+        window_lines(profile, &bindings, window, &assets, &[1], |id| {
+            (id == asset).then_some(layout)
+        })
+    }
+
+    fn has_line(lines: &[String], window: &str, path: &str) -> bool {
+        let prefix = format!("missing control ID: {window} / ui/{window} / {path} (");
+        lines.iter().any(|line| line.starts_with(&prefix))
+    }
+
+    // LAY-060, HUD-007, Q-1670: a HUD window lists its missing `required` controls, a run's missing first element
+    // as `required`, then its `optional` ones, from the bindings the client resolves; a run's later elements are
+    // never listed, since its scan stops at the first absent one without a report.
+    #[test]
+    fn lay_060_hud_007_lists_a_hud_window_s_required_run_and_optional_controls() {
+        let profile = Profile::defaults(&profile_schema().unwrap(), &engine_tables().unwrap());
+        let line =
+            |path: &str, mark: &str| format!("missing control ID: task_bar / ui/task_bar / {path} ({mark})");
+
+        let first = authored(
+            "[[root.children]]\nid='base_task00'\nkind='window'\nrect=[0,0,100,20]\n\
+             [[root.children.children]]\nid='btn_00'\nkind='button'\nrect=[0,0,10,10]\n",
+        );
+        let lines = bound_lines(&profile, "task_bar", &first);
+        for path in ["btn_change", "base_right", "img_bg"] {
+            assert!(lines.contains(&line(path, "required")), "{path}: {lines:#?}");
+        }
+        for path in ["base_menu", "btn_menu", "btn_powerup"] {
+            assert!(lines.contains(&line(path, "optional")), "{path}: {lines:#?}");
+        }
+        for path in ["base_task00", "btn_00", "btn_01", "btn_07"] {
+            assert!(!has_line(&lines, "task_bar", path), "{path}: {lines:#?}");
+        }
+        let required = lines
+            .iter()
+            .rposition(|line| line.ends_with(" (required)"))
+            .unwrap();
+        let optional = lines
+            .iter()
+            .position(|line| line.ends_with(" (optional)"))
+            .unwrap();
+        assert!(required < optional, "{lines:#?}");
+
+        // Without the run's first element, that element alone is listed, as `required`.
+        let none = authored("[[root.children]]\nid='base_task00'\nkind='window'\nrect=[0,0,100,20]\n");
+        let lines = bound_lines(&profile, "task_bar", &none);
+        assert!(lines.contains(&line("btn_00", "required")), "{lines:#?}");
+        assert!(!has_line(&lines, "task_bar", "btn_01"), "{lines:#?}");
+    }
+
+    // LAY-060, HUD-007 rule 3: a control a rule uses only under a profile setting is listed `required when` that
+    // setting while the profile selects it (an optional one stays `optional`), and not at all otherwise.
+    #[test]
+    fn lay_060_hud_007_a_setting_gated_control_names_its_setting_or_is_left_out() {
+        let empty = authored("");
+        let helper = |views: &str| {
+            profile_with(
+                &[(
+                    "profile/ui/quests_party.toml",
+                    &format!(
+                        "[nqp.helper]\ntabs=[{{tab='help',button='fixture_help_tab'}}]\npage_view={views}\n"
+                    ),
+                )],
+                "'quests_party_ui'",
+            )
+        };
+        let lines = bound_lines(&helper("[]"), "helper", &empty);
+        assert!(
+            lines.contains(
+                &"missing control ID: helper / ui/helper / txt_help (required when nqp.helper.page_view does not \
+                  cover the help lists)"
+                    .to_owned()
+            ),
+            "{lines:#?}"
+        );
+        assert!(
+            lines.contains(&"missing control ID: helper / ui/helper / txt_talk (required)".to_owned()),
+            "{lines:#?}"
+        );
+        let lines = bound_lines(&helper("[{text='fixture_body'}]"), "helper", &empty);
+        assert!(!has_line(&lines, "helper", "txt_help"), "{lines:#?}");
+        assert!(has_line(&lines, "helper", "txt_talk"), "{lines:#?}");
+
+        let lines = bound_lines(&profile_with(&[], ""), "char_seal", &empty);
+        assert!(
+            lines.contains(
+                &"missing control ID: char_seal / ui/char_seal / base_code/btn_cancel (optional)".to_owned()
+            ),
+            "{lines:#?}"
+        );
+        let locked = profile_with(
+            &[(
+                "profile/ui/item_extras.toml",
+                "[ixc.seal]\ncode_cancellable=false\n",
+            )],
+            "'item_extras_ui'",
+        );
+        let lines = bound_lines(&locked, "char_seal", &empty);
+        assert!(
+            !has_line(&lines, "char_seal", "base_code/btn_cancel"),
+            "{lines:#?}"
+        );
+        assert!(
+            has_line(&lines, "char_seal", "base_pick/btn_cancel"),
+            "{lines:#?}"
+        );
+    }
+
+    // LAY-060, GST-012, HUD-007: a journal role mapped only through `profile/ui/screens.toml` is listed by the path
+    // the client resolves it through, so a layout that has that path does not list it; a mapped path the layout
+    // lacks is listed `required`, and an unmapped absent role still is.
+    #[test]
+    fn lay_060_gst_012_a_helper_role_mapped_in_screens_is_not_listed() {
+        let profile = profile_with(
+            &[(
+                front::SCREENS_FILE,
+                "[helper]\ntree_help='fixture_group/fixture_rows'\ntxt_back='fixture_group/fixture_gone'\n",
+            )],
+            "",
+        );
+        let journal = authored(
+            "[[root.children]]\nid='fixture_group'\nkind='window'\nrect=[0,0,50,50]\n\
+             [[root.children.children]]\nid='fixture_rows'\nkind='tree'\nrect=[0,0,10,10]\n",
+        );
+        let lines = bound_lines(&profile, "helper", &journal);
+        assert!(!has_line(&lines, "helper", "tree_help"), "{lines:#?}");
+        for path in ["txt_back", "edit_find", "txt_talk"] {
+            assert!(
+                lines.contains(&format!(
+                    "missing control ID: helper / ui/helper / {path} (required)"
+                )),
+                "{path}: {lines:#?}"
+            );
+        }
+    }
+
+    // LAY-060, HLP-001 and HUD-008 (Q-1672): a journal control the layout has with another kind than its role, by
+    // its canonical ID or at its `profile/ui/screens.toml` path, is listed as `wrong kind` with its mark, not as
+    // `missing`; a control of the right kind is not listed and an absent one is still `missing`.
+    #[test]
+    fn lay_060_hlp_001_a_wrong_kind_helper_control_is_listed_as_wrong_kind() {
+        let profile = profile_with(
+            &[(front::SCREENS_FILE, "[helper]\ntxt_back='fixture_back'\n")],
+            "",
+        );
+        let journal = authored(
+            "[[root.children]]\nid='txt_talk'\nkind='button'\nrect=[0,0,10,10]\n\
+             [[root.children]]\nid='fixture_back'\nkind='button'\nrect=[0,10,10,20]\n\
+             [[root.children]]\nid='tree_list'\nkind='tree'\nrect=[0,20,10,30]\n",
+        );
+        let lines = bound_lines(&profile, "helper", &journal);
+        for path in ["txt_talk", "txt_back"] {
+            assert!(
+                lines.contains(&format!(
+                    "wrong kind control ID: helper / ui/helper / {path} (required)"
+                )),
+                "{path}: {lines:#?}"
+            );
+            assert!(!has_line(&lines, "helper", path), "{path}: {lines:#?}");
+        }
+        assert!(
+            !lines.iter().any(|line| line.contains(" / tree_list (")),
+            "{lines:#?}"
+        );
+        assert!(
+            lines.contains(&"missing control ID: helper / ui/helper / txt_default (required)".to_owned()),
+            "{lines:#?}"
+        );
+    }
+
+    // LAY-060, HUD-002 and HUD-008 (Q-1672): a HUD window control the search path has only with another kind than
+    // its binding is listed as `wrong kind` with its mark, not as `missing`; a control of the right kind later on
+    // the path is not listed and an absent one is still `missing`.
+    #[test]
+    fn lay_060_hud_008_a_wrong_kind_hud_control_is_listed_as_wrong_kind() {
+        let profile = Profile::defaults(&profile_schema().unwrap(), &engine_tables().unwrap());
+        let vitals = authored(
+            "[[root.children]]\nid='Progress_HP'\nkind='text'\nrect=[0,0,10,10]\nfont={role='ui',size=12}\n\
+             [[root.children]]\nid='Text_HP'\nkind='button'\nrect=[0,10,10,20]\n\
+             [[root.children]]\nid='group_minimap'\nkind='window'\nrect=[0,20,90,90]\n\
+             [[root.children.children]]\nid='Text_HP'\nkind='text'\nrect=[0,0,10,10]\n\
+             font={role='ui',size=12}\n",
+        );
+        let lines = bound_lines(&profile, "hp_bar", &vitals);
+        assert!(
+            lines.contains(&"wrong kind control ID: hp_bar / ui/hp_bar / Progress_HP (required)".to_owned()),
+            "{lines:#?}"
+        );
+        assert!(!has_line(&lines, "hp_bar", "Progress_HP"), "{lines:#?}");
+        assert!(
+            !lines.iter().any(|line| line.contains(" / Text_HP (")),
+            "{lines:#?}"
+        );
+        assert!(
+            lines.contains(&"missing control ID: hp_bar / ui/hp_bar / Text_MSP (required)".to_owned()),
+            "{lines:#?}"
+        );
+    }
+
+    // LAY-060, HUD-007 rules 1 and 2: an unused binding (an empty `ids` value) and a control the window only hides
+    // are never listed; a control the profile maps explicitly is `required`.
+    #[test]
+    fn lay_060_hud_007_unused_and_hide_only_controls_are_not_listed() {
+        let profile = profile_with(
+            &[(
+                "profile/ui/item_extras.toml",
+                "[ixc.windows.preview.ids]\nbtn_close = 'fixture_missing'\nbtn_prev = ''\n\
+                 btn_subtab_7 = 'fixture_hidden'\n",
+            )],
+            "'item_extras_ui'",
+        );
+        let lines = bound_lines(&profile, "preview", &authored(""));
+        for path in ["btn_close", "btn_subtab_0", "area_model"] {
+            assert!(
+                lines.contains(&format!(
+                    "missing control ID: preview / ui/preview / {path} (required)"
+                )),
+                "{path}: {lines:#?}"
+            );
+        }
+        for path in ["btn_prev", "btn_subtab_7", "btn_store"] {
+            assert!(!has_line(&lines, "preview", path), "{path}: {lines:#?}");
+        }
+    }
+
+    // LAY-060, HUD-007: front-end windows of the binding list (the message box, the exit menu, the journal) take
+    // their marks from it, as the client does; the other front-end screens keep their GST control roles.
+    #[test]
+    fn lay_060_hud_007_front_end_windows_of_the_binding_list_use_its_marks() {
+        let profile = Profile::defaults(&profile_schema().unwrap(), &engine_tables().unwrap());
+        let lines = bound_lines(&profile, "message_box", &authored(""));
+        assert_eq!(
+            lines,
+            [
+                "cancel (required)",
+                "message (required)",
+                "no (required)",
+                "ok (required)",
+                "yes (required)",
+                "entry (optional)",
+                "title (optional)",
+            ]
+            .map(|tail| format!("missing control ID: message_box / ui/message_box / {tail}"))
+        );
+        let lines = bound_lines(&profile, "exit_menu", &authored(""));
+        assert_eq!(
+            lines,
+            [
+                "btn_cancel (required)",
+                "btn_chr (required)",
+                "btn_exit (required)",
+                "btn_option (optional)",
+            ]
+            .map(|tail| format!("missing control ID: exit_menu / ui/exit_menu / {tail}"))
+        );
+        let lines = bound_lines(&profile, "login", &bare_login());
+        assert_eq!(lines, login_lines(&profile, &bare_login()));
+        assert!(has_line(&lines, "login", "world_list/group_1"), "{lines:#?}");
+    }
+
+    // LAY-060: each missing path is listed once with its strongest mark: `required`, then `required when` a setting,
+    // then `optional`; a found control, a hide-only one and a run's first element are handled as HUD-007 says.
+    #[test]
+    fn lay_060_binding_lines_list_each_path_once_with_its_strongest_mark() {
+        let binding = |path: &str, requirement, setting, found: bool| ExpandedBinding {
+            path: path.to_owned(),
+            kind: cs_profile::engine::ui_bindings::Kind::Any,
+            requirement,
+            node: found.then_some(()),
+            setting,
+            wrong_kind: false,
+        };
+        let optional = Requirement::Optional { rule: "HUD-007" };
+        let lines = binding_lines(
+            "w",
+            "ui/w",
+            [
+                binding("both", optional, None, false),
+                binding("both", Requirement::Required, None, false),
+                binding("gated", Requirement::Required, Some("x is on"), false),
+                binding("gated", optional, None, false),
+                binding("run_0", Requirement::Run, None, false),
+                binding("found", Requirement::Required, None, true),
+                binding("hidden", Requirement::HideOnly, None, false),
+                binding("spare", optional, Some("x is on"), false),
+            ],
+        );
+        assert_eq!(
+            lines,
+            [
+                "both (required)",
+                "run_0 (required)",
+                "gated (required when x is on)",
+                "spare (optional)",
+            ]
+            .map(|tail| format!("missing control ID: w / ui/w / {tail}"))
+        );
     }
 }

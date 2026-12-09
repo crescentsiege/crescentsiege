@@ -222,11 +222,8 @@ impl FrontRuntime {
         if !self.world_connected || self.screen != Screen::World {
             return false;
         }
-        match self.port.send_m11(message) {
-            Ok(()) => {
-                self.count_sent();
-                true
-            }
+        match self.queue_message(crate::front::session::OutboxMessage::M11(message)) {
+            Ok(()) => true,
             Err(error) => {
                 tracing::debug!(%error, "social request unavailable");
                 false

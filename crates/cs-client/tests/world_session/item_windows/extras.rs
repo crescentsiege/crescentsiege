@@ -8,7 +8,7 @@ use cs_client::{
             FeatureWindow, FortuneCloseReason, SaleKind, SalePost, SealCandidate, SealMode, SealPlace,
             SealRecord, SealSkillPage,
         },
-        messages::{ChatChannel, StatValue, TradePartner, TradePhase},
+        messages::{ChatChannel, StatValue, TradeEntry, TradePartner, TradePhase, TradeSide},
     },
 };
 
@@ -105,6 +105,8 @@ page_labels=[
 "ixc.seal.slot"="{name} / {level} / {class}"
 "ixc.seal.empty"="Vacant"
 "ixc.seal.text.sealed"="Seal bound"
+"ixc.seal.confirm_unseal_text"="Release this seal?"
+"ixc.seal.text.release_failed"="Release refused"
 "ixc.fixture.character"="{name} / {level} / {race} / {class} / {money}"
 "ixc.fixture.points"="{free_stat_points} / {free_skill_points} / {stat:focus} / {page:2} / [{page:3}] / [{stat:tempo}]"
 "ixc.fixture.race"="Fixture Race"
@@ -326,7 +328,14 @@ page_labels=[
                     ("btn_confirm", "[135,70,200,97]", button),
                 ],
             );
-            group("base_release", &[("btn_ok", "[135,70,200,97]", button)]);
+            group(
+                "base_release",
+                &[
+                    ("btn_slot_0", "[10,20,115,44]", button),
+                    ("btn_slot_6", "[10,50,115,74]", button),
+                    ("btn_ok", "[135,70,200,97]", button),
+                ],
+            );
         }
         source.insert(
             asset,
@@ -956,7 +965,7 @@ fn t_ixc_025_preview_model_keeps_its_area_and_place_in_the_drawing_order() {
 }
 
 #[test]
-fn sale_board_npc_menu_renders_posted_rows_and_outline() {
+fn t_blc_03_sale_board_npc_menu_renders_posted_rows_and_outline() {
     let script = on(
         WorldScript::new(OWN),
         choose(21),
@@ -1588,7 +1597,14 @@ fn t_ixc_09_fortune_hint_and_greeting_follow_their_child_pages() {
             .iter()
             .any(|quad| quad.texture.asset_id() == Some("textures/synthetic_card.ktx2"))
     );
+    // IXC-066: the fortune window has no close control; a layout's `btn_close` does nothing, Escape closes.
     ui_click(&mut front, &mut clock, FORTUNE, "btn_close");
+    assert!(shown(&front, FORTUNE));
+    assert!(matches!(
+        sent(&recording).as_slice(),
+        [M::FortuneDraw { pick: 2, .. }]
+    ));
+    named_key(&mut front, &mut clock, KeyCode::Escape, NamedKey::Escape);
     assert!(!shown(&front, FORTUNE));
     assert!(matches!(
         sent(&recording).as_slice(),
@@ -1730,6 +1746,119 @@ fn t_ixc_09_seal_candidates_use_sparse_slot_ids_and_select_the_clicked_character
     ));
 }
 
+// IXC-042, IXC-046, IXC-047: unseal mode places a sealed item dropped onto `area_input`; a refused release prints
+// `ixc.seal.release_failed` (or the reply's detail) and leaves the release panel shown.
+#[test]
+fn t_ixc_06_unseal_by_drop_onto_area_input_and_a_refused_release() {
+    let at = at(BAG, 0);
+    let sealed = || ItemInst {
+        serial: 300,
+        ..stack(SEALED_ITEM, 1)
+    };
+    let script = WorldScript::new(OWN).at(1, snapshot(15, 0, 100, vec![(at, sealed())]));
+    let script = on(
+        script,
+        M::SealList {
+            seq: 0,
+            mode: SealMode::Unseal,
+            at,
+            serial: 300,
+        },
+        vec![
+            ServerMessage::SealCandidates {
+                mode: SealMode::Unseal,
+                serial: 300,
+                slots: vec![
+                    SealCandidate {
+                        slot: 0,
+                        selectable: false,
+                        character: None,
+                    },
+                    SealCandidate {
+                        slot: 6,
+                        selectable: true,
+                        character: None,
+                    },
+                ],
+            },
+            ack(0, ItemCode::Ok),
+        ],
+    );
+    let release = |seq| M::UnsealCharacter {
+        seq,
+        at,
+        serial: 300,
+        slot: 6,
+    };
+    let script = on(script, release(1), vec![ack(1, ItemCode::NotAllowed)]);
+    let script = on(
+        script,
+        release(2),
+        vec![ServerMessage::ItemResult {
+            seq: 2,
+            code: ItemCode::NotAllowed,
+            detail: Some(cs_client::session::messages::ItemDetail {
+                text: "items.fortune.used".parse().unwrap(),
+                args: vec![],
+            }),
+        }],
+    );
+    let (mut front, mut clock, recording) = setup(script, 23);
+    ui_click(&mut front, &mut clock, "npc_menu", "choose");
+    panel_click(&mut front, &mut clock, SEAL, "base_start/btn_unseal");
+    assert!(shown(&front, STAGING));
+    // Drag the sealed copy onto `area_input`.
+    let from = point(&front, STAGING, "area_copy");
+    let to = point(&front, STAGING, "area_input");
+    front.queue_input(InputEvent::CursorMoved(from));
+    clock.run(&mut front);
+    mouse(
+        &mut front,
+        &mut clock,
+        MouseButton::Left,
+        ButtonState::Pressed,
+        from,
+    );
+    front.queue_input(InputEvent::CursorMoved(to));
+    clock.run(&mut front);
+    mouse(
+        &mut front,
+        &mut clock,
+        MouseButton::Left,
+        ButtonState::Released,
+        to,
+    );
+    frames(&mut front, &mut clock, 3);
+    ui_click(&mut front, &mut clock, STAGING, "btn_ok");
+    assert_eq!(box_text(&front), "Release this seal?");
+    answer(&mut front, &mut clock, BoxAnswer::Yes);
+    assert!(shown(&front, SEAL));
+    assert!(panel_shown(&front, SEAL, &["base_release"]));
+    assert!(panel_shown(&front, SEAL, &["base_release", "btn_slot_6"]));
+    for (seq, expected) in [(1, "Release refused"), (2, "Already drawn today")] {
+        panel_click(&mut front, &mut clock, SEAL, "base_release/btn_slot_6");
+        panel_click(&mut front, &mut clock, SEAL, "base_release/btn_ok");
+        frames(&mut front, &mut clock, 3);
+        assert_eq!(sent(&recording).last(), Some(&release(seq)));
+        assert_eq!(notices(&front, expected), 1, "{expected}");
+        assert!(shown(&front, SEAL), "a refused release leaves the panel shown");
+        assert!(panel_shown(&front, SEAL, &["base_release"]));
+    }
+    assert_eq!(notices(&front, "Release refused"), 1);
+    assert!(matches!(
+        sent(&recording).as_slice(),
+        [
+            M::SealList {
+                mode: SealMode::Unseal,
+                serial: 300,
+                ..
+            },
+            M::UnsealCharacter { .. },
+            M::UnsealCharacter { .. }
+        ]
+    ));
+}
+
 fn sealed_item() -> ItemInst {
     ItemInst {
         serial: SEALED_SERIAL,
@@ -1783,7 +1912,14 @@ fn seal_info() -> ServerMessage {
 }
 
 fn seal_click_session(script: WorldScript, right_click_rows: &str) -> (FrontRuntime, FrameLoop, Recording) {
-    let mut source = extras_source();
+    seal_click_session_from(extras_source(), script, right_click_rows)
+}
+
+fn seal_click_session_from(
+    mut source: MemorySource,
+    script: WorldScript,
+    right_click_rows: &str,
+) -> (FrontRuntime, FrameLoop, Recording) {
     let items = "profile/ui/items.toml";
     let settings = String::from_utf8(source.read(items, 32768).unwrap()).unwrap();
     source.insert(items, format!("{settings}\n{right_click_rows}"));
@@ -2138,4 +2274,527 @@ fn sealed_storage_item_right_click_requests_information() {
     click_at(&mut front, &mut clock, cell, MouseButton::Right);
     assert_eq!(item_requests(&recording), [request]);
     assert!(shown(&front, INFO));
+}
+
+// T-IXC-07 (IXC-050): the seal harness with a trade window, a service window and bag cells in the shop
+// window, whose right click rows ask for information only in the IWN-050 contexts listed.
+fn seal_context_session(script: WorldScript, contexts: &[&str]) -> (FrontRuntime, FrameLoop, Recording) {
+    let mut source = extras_source();
+    let items = "profile/ui/items.toml";
+    let settings = String::from_utf8(source.read(items, 32768).unwrap()).unwrap();
+    source.insert(
+        items,
+        settings.replace(
+            "{kind='items_shop',role='shop'},",
+            "{kind='items_shop',role='shop'},\n    {kind='items_own',role='trade_own'},\n    {kind='items_partner',role='trade_partner'},\n    {kind='service_copy',role='copy',area='bag',window='item_service'},",
+        ),
+    );
+    let area = |kind: &str| format!("kind='area'\narea_kind='{kind}'");
+    let (own, partner, bag, copy) = (
+        area("items_own"),
+        area("items_partner"),
+        area("items_bag"),
+        area("service_copy"),
+    );
+    let registry_id = layout::registry::ASSET_ID;
+    let mut registry = String::from_utf8(source.read(registry_id, 32768).unwrap()).unwrap();
+    register(
+        &mut source,
+        &mut registry,
+        "trade",
+        "[]",
+        "[0,0,180,100]",
+        &[
+            ("own0", "[5,10,25,30]", &own),
+            ("partner0", "[35,10,55,30]", &partner),
+            ("bag0", "[5,40,25,60]", &bag),
+        ],
+    );
+    register(
+        &mut source,
+        &mut registry,
+        "item_service",
+        "[]",
+        "[0,0,180,100]",
+        &[("copy0", "[5,40,25,60]", &copy)],
+    );
+    source.insert(registry_id, registry);
+    let shop = [
+        node(
+            "root.children",
+            "shop0",
+            "[5,30,25,50]",
+            "kind='area'\narea_kind='items_shop'",
+        ),
+        node("root.children", "bag0", "[35,30,55,50]", &bag),
+        node("root.children", "btn_close", "[105,5,170,25]", "kind='button'"),
+    ]
+    .concat();
+    source.insert(
+        "ui/merchant/shop.cslayout",
+        layout::write(&layout_source("[0,0,175,75]", &shop)).unwrap(),
+    );
+    companion_table(&mut source, "item_services", "[[row]]\nid=4\nkey='seal_fixture'");
+    let rows: String = contexts
+        .iter()
+        .map(|context| {
+            format!("[[iwn.inventory.right_click]]\nwhen='holds_character & ctx = {context}'\naction='seal_info'\n")
+        })
+        .collect();
+    seal_click_session_from(source, script, &rows)
+}
+
+// Right clicks `cell` of `window` and checks IXC-050: one `SealInfoRequest` for the serial, the window locked
+// until the reply, and `SealInfo` shown in `char_seal_info`.
+fn information_from(
+    (front, clock, recording): (&mut FrontRuntime, &mut FrameLoop, &Recording),
+    window: &str,
+    cell: &str,
+    request: &ClientMessage,
+) {
+    assert!(shown(front, window), "{window}");
+    let id = front.ui.windows.named_window(window).unwrap();
+    let at = point(front, window, cell);
+    click_at(front, clock, at, MouseButton::Right);
+    let asked: Vec<_> = recording
+        .messages()
+        .into_iter()
+        .map(|entry| entry.message)
+        .filter(|message| matches!(message, ClientMessage::SealInfoRequest { .. }))
+        .collect();
+    assert_eq!(asked, std::slice::from_ref(request), "{window}.{cell}");
+    assert!(item_core(front).locked(id), "{window}");
+    run_until(front, clock, |front| shown(front, INFO));
+    assert_eq!(
+        value(front, INFO, "text_character"),
+        "Fixture Sealed Character / 13 / Fixture Race / Fixture Class / 12,345"
+    );
+    run_until(front, clock, |front| !item_core(front).locked(id));
+}
+
+#[test]
+fn t_ixc_07_information_from_the_trade_context() {
+    let request = ClientMessage::SealInfoRequest {
+        seq: 0,
+        serial: SEALED_SERIAL,
+    };
+    const OPEN_TRADE: u16 = 33;
+    let script = on(
+        WorldScript::new(OWN)
+            .at(1, target_spawn(OTHER, EntityKind::Player, 0.0, 2.0, 2, 0))
+            .at(1, snapshot(0, 0, 100, vec![]))
+            .at(1, seal_records()),
+        ClientMessage::Emote { action: OPEN_TRADE },
+        vec![
+            ServerMessage::TradeState {
+                state: TradePhase::Open,
+                partner: Some(TradePartner {
+                    id: OTHER,
+                    name: "Fixture partner".into(),
+                }),
+                decided_self: false,
+                decided_partner: false,
+                reason: None,
+                detail: None,
+            },
+            ServerMessage::TradeOffers {
+                side: TradeSide::Partner,
+                items: vec![TradeEntry {
+                    index: 0,
+                    inst: sealed_item(),
+                }],
+                money: 0,
+            },
+        ],
+    )
+    .on_send(request.clone(), [(12, seal_info()), (13, ack(0, ItemCode::Ok))]);
+    let (mut front, mut clock, recording) = seal_context_session(script, &["trade"]);
+    send_signal(&mut front, &mut clock, OPEN_TRADE);
+    information_from(
+        (&mut front, &mut clock, &recording),
+        "trade",
+        "partner0",
+        &request,
+    );
+}
+
+#[test]
+fn t_ixc_07_information_from_the_stall_context() {
+    let request = ClientMessage::SealInfoRequest {
+        seq: 1,
+        serial: SEALED_SERIAL,
+    };
+    let contents = ServerMessage::StallContents {
+        owner: OTHER,
+        open: true,
+        code: ItemCode::Ok,
+        title: "Fixture seller".into(),
+        places: vec![StallPlace {
+            place: 0,
+            inst: sealed_item(),
+            price: 20,
+        }],
+    };
+    let script = on(
+        WorldScript::new(OWN)
+            .at(1, target_spawn(OTHER, EntityKind::Player, 0.0, 1.0, 1, 0))
+            .at(1, sign(OTHER, true, 0))
+            .at(1, snapshot(55, 0, 100, vec![]))
+            .at(1, seal_records()),
+        M::StallBrowse { seq: 0, owner: OTHER },
+        vec![contents, ack(0, ItemCode::Ok)],
+    )
+    .on_send(request.clone(), [(12, seal_info()), (13, ack(1, ItemCode::Ok))]);
+    let (mut front, mut clock, recording) = seal_context_session(script, &["stall"]);
+    browse(&mut front, &mut clock);
+    information_from((&mut front, &mut clock, &recording), BUY, "stall0", &request);
+}
+
+const OPEN_SHOP: u16 = 31;
+
+// A shop with one listing of the sealed item's kind, opened by the emote `OPEN_SHOP`, with `bag` in the bag.
+fn shop_script(bag: Vec<(Pos, ItemInst)>, records: ServerMessage) -> WorldScript {
+    on(
+        WorldScript::new(OWN)
+            .at(1, snapshot(0, 0, 100, bag))
+            .at(1, records),
+        ClientMessage::Emote { action: OPEN_SHOP },
+        vec![ServerMessage::ShopOpen {
+            npc: OTHER,
+            shop: 1,
+            currency: 0,
+            tax_percent: 0,
+            entries: vec![ShopEntry {
+                item: SEALED_ITEM,
+                page: 0,
+                place: 0,
+                price: 25,
+                stock: None,
+            }],
+            grant: None,
+            pages: 1,
+            page_size: 1,
+        }],
+    )
+}
+
+// The shop window's bag cells have context `shop_sell` (IXC-050, IWN-024): a right click on a sealed item there
+// asks for its serial, locked for the shop window.
+#[test]
+fn t_ixc_07_information_from_the_shop_sell_context() {
+    let request = ClientMessage::SealInfoRequest {
+        seq: 0,
+        serial: SEALED_SERIAL,
+    };
+    let script = shop_script(vec![(at(BAG, 0), sealed_item())], seal_records())
+        .on_send(request.clone(), [(12, seal_info()), (13, ack(0, ItemCode::Ok))]);
+    let (mut front, mut clock, recording) = seal_context_session(script, &["shop_sell"]);
+    send_signal(&mut front, &mut clock, OPEN_SHOP);
+    assert_eq!(asset_count(&mut front), 2);
+    information_from((&mut front, &mut clock, &recording), "shop", "bag0", &request);
+}
+
+// A shop listing has serial 0, and serial 0 never asks (IXC-050, Q-1677): a right click on the shop's own cell
+// sends nothing and locks nothing, even with a seal record for serial 0 and a `shop_buy` row that matches.
+#[test]
+fn t_ixc_07_shop_buy_listing_of_serial_0_never_asks() {
+    let mut records = seal_records();
+    if let ServerMessage::SealRecords { records, .. } = &mut records {
+        let mut listed = records[0].clone();
+        listed.serial = 0;
+        records.push(listed);
+    }
+    let (mut front, mut clock, recording) =
+        seal_context_session(shop_script(vec![], records), &["shop_buy", "shop_sell"]);
+    send_signal(&mut front, &mut clock, OPEN_SHOP);
+    assert!(shown(&front, "shop"));
+    assert_eq!(asset_count(&mut front), 1);
+    let id = front.ui.windows.named_window("shop").unwrap();
+    let listing = point(&front, "shop", "shop0");
+    click_at(&mut front, &mut clock, listing, MouseButton::Right);
+    frames(&mut front, &mut clock, 4);
+    assert!(item_requests(&recording).is_empty());
+    assert!(!item_core(&front).locked(id));
+    assert!(!shown(&front, INFO));
+}
+
+#[test]
+fn t_ixc_07_information_from_the_service_context() {
+    const OPEN_SERVICE: u16 = 32;
+    let request = ClientMessage::SealInfoRequest {
+        seq: 0,
+        serial: SEALED_SERIAL,
+    };
+    let script = on(
+        WorldScript::new(OWN)
+            .at(1, snapshot(0, 0, 100, vec![(at(BAG, 0), sealed_item())]))
+            .at(1, seal_records()),
+        ClientMessage::Emote { action: OPEN_SERVICE },
+        vec![ServerMessage::ServiceOpen {
+            npc: OTHER,
+            service: 4,
+        }],
+    )
+    .on_send(request.clone(), [(12, seal_info()), (13, ack(0, ItemCode::Ok))]);
+    let (mut front, mut clock, recording) = seal_context_session(script, &["service"]);
+    send_signal(&mut front, &mut clock, OPEN_SERVICE);
+    information_from(
+        (&mut front, &mut clock, &recording),
+        "item_service",
+        "copy0",
+        &request,
+    );
+}
+
+const FORM: &str = "form_choice";
+
+// The form chooser of IXC-013 with the companion rows `form_rows` and `skill_rows`, and `skill_strings`.
+fn form_source(form_rows: &str, skill_rows: &str, skill_strings: &str) -> MemorySource {
+    let mut source = extras_source();
+    let manifest = cs_profile::MANIFEST_ID;
+    let text = String::from_utf8(source.read(manifest, 32768).unwrap()).unwrap();
+    source.insert(
+        manifest,
+        text.replace("'item_extras_ui'", "'item_extras_ui','skills'"),
+    );
+    source.insert("profile/skills.toml", "");
+    let mut strings = String::from_utf8(source.read("strings/en/ixc.toml", 32768).unwrap()).unwrap();
+    strings.push_str(
+        "\"ixc.form.group\"='Level {level}'\n\"ixc.form.confirm_text\"='Take this form?'\n\
+         \"ixc.fixture.form_a\"='Form A'\n\"ixc.fixture.form_b\"='Form B'\n",
+    );
+    source.insert("strings/en/ixc.toml", strings);
+    source.insert(
+        "strings/en/skills.toml",
+        format!("\"skills.class.offer\"='Offer'\n\"skills.fixture\"='Fixture'\n{skill_strings}"),
+    );
+    let mut registry = String::from_utf8(source.read(layout::registry::ASSET_ID, 32768).unwrap()).unwrap();
+    let list = "kind='list'\nfont={role='ui',size=12}";
+    register(
+        &mut source,
+        &mut registry,
+        FORM,
+        "[]",
+        "[0,0,220,160]",
+        &[
+            ("list_group", "[5,5,105,120]", list),
+            ("list_form", "[110,5,215,120]", list),
+            ("btn_ok", "[10,125,70,150]", "kind='button'"),
+            ("btn_close", "[150,125,210,150]", "kind='button'"),
+        ],
+    );
+    source.insert(layout::registry::ASSET_ID, registry);
+    companion_table(&mut source, "form_choices", form_rows);
+    companion_table(&mut source, "skills", skill_rows);
+    source
+}
+
+fn form_selected(front: &FrontRuntime) -> Option<usize> {
+    let tree = window_tree(front, FORM);
+    let ControlState::List(list) = &tree.node(control(front, FORM, "list_form")).unwrap().control else {
+        unreachable!("list_form is a list");
+    };
+    list.selected()
+}
+
+// A press below the rows of `list_form` moves the keyboard to the form list, where Down selects the next row.
+fn focus_form_list(front: &mut FrontRuntime, clock: &mut FrameLoop) {
+    let [left, _, _, bottom] = window_tree(front, FORM)
+        .node(control(front, FORM, "list_form"))
+        .unwrap()
+        .rect;
+    let below_rows = CursorPosition {
+        x: f64::from(left + 12),
+        y: f64::from(bottom - 4),
+    };
+    click_at(front, clock, below_rows, MouseButton::Left);
+    assert_eq!(form_selected(front), None);
+}
+
+// Selects form row `row` with Down, presses `btn_ok` and answers Yes.
+fn confirm_form(front: &mut FrontRuntime, clock: &mut FrameLoop, row: usize) {
+    named_key(front, clock, KeyCode::ArrowDown, NamedKey::ArrowDown);
+    assert_eq!(form_selected(front), Some(row));
+    ui_click(front, clock, FORM, "btn_ok");
+    assert_eq!(box_text(front), "Take this form?");
+    answer(front, clock, BoxAnswer::Yes);
+}
+
+fn hud_lines(front: &FrontRuntime, text: &str) -> usize {
+    front
+        .hud()
+        .unwrap()
+        .lines()
+        .iter()
+        .filter(|line| line.text == text)
+        .count()
+}
+
+fn form_chosen(recording: &Recording) -> Vec<M> {
+    sent(recording)
+        .into_iter()
+        .filter(|message| matches!(message, M::FormChoose { .. }))
+        .collect()
+}
+
+// IXC-013 through the front end: Yes runs SKC-040's checks for the row's skill aimed at the own player. A refused
+// check prints the skill refusal and sends no `FormChoose`; `known` is skipped, so a skill the player could not
+// learn yet still sends the choice.
+#[test]
+fn t_ixc_03_yes_runs_the_skill_checks_with_known_skipped() {
+    use cs_client::session::m13::FormChoiceCloseReason;
+
+    let source = form_source(
+        "[[row]]\nid=1\nlist=3\nname='ixc.fixture.form_a'\ngroup=1\nskill=501\n\
+         [[row]]\nid=2\nlist=3\nname='ixc.fixture.form_b'\ngroup=1\nskill=502\n",
+        "[[row]]\nid=501\nname='skills.fixture'\naim='self'\nmp_cost=10000\n\
+         [[row]]\nid=502\nname='skills.fixture'\naim='self'\nrequired=90\n",
+        "\"skills.messages.mp\"='MP {name}'\n\"skills.messages.known\"='Known {name}'\n",
+    );
+    let open = ServerMessage::FormChoiceOpen {
+        token: 6,
+        list: 3,
+        skill: 9,
+        rows: vec![1, 2],
+    };
+    let script = on(
+        WorldScript::new(OWN),
+        ClientMessage::Emote { action: 90 },
+        vec![open],
+    );
+    let (mut front, mut clock, recording) = movement_session_from(script, &source, fixture_tables);
+    frames(&mut front, &mut clock, 4);
+    send_signal(&mut front, &mut clock, 90);
+    assert!(shown(&front, FORM));
+
+    // Form A's skill needs more mana than the player has: the refusal prints and nothing is sent.
+    focus_form_list(&mut front, &mut clock);
+    confirm_form(&mut front, &mut clock, 0);
+    assert_eq!(hud_lines(&front, "MP Fixture"), 1);
+    assert!(form_chosen(&recording).is_empty());
+    assert!(shown(&front, FORM), "a refused check leaves the window open");
+    // Form B's skill is above the player's level: `known` is skipped, so the choice goes out.
+    confirm_form(&mut front, &mut clock, 1);
+    assert_eq!(hud_lines(&front, "Known Fixture"), 0);
+    assert!(matches!(
+        form_chosen(&recording).as_slice(),
+        [M::FormChoose { token: 6, row: 2, .. }]
+    ));
+    assert!(!sent(&recording).iter().any(|message| matches!(
+        message,
+        M::FormChoiceClose {
+            reason: FormChoiceCloseReason::Closed,
+            ..
+        }
+    )));
+}
+
+// IXC-013, SKC-040, SKC-046: at Yes every refusal prints its `skills.messages.<check>` text. A skill whose
+// `affects` leaves out the player prints the target refusal; a status the player already holds prints the
+// repeat refusal now that `skills.messages.repeat` is defined. Aimed at the player, a ground or own-status skill
+// neither aims nor picks: its choice goes out.
+#[test]
+fn t_ixc_03_yes_prints_each_refusal_and_aims_every_skill_at_the_player() {
+    use cs_client::session::skills::StatusEntry;
+    use cs_formats::table::{NoResolver, Table, TableBuilder};
+
+    let form_rows: String = [(1, 503), (2, 504), (3, 505), (4, 506)]
+        .into_iter()
+        .map(|(id, skill)| {
+            format!("[[row]]\nid={id}\nlist=3\nname='ixc.fixture.form_a'\ngroup=1\nskill={skill}\n")
+        })
+        .collect();
+    let mut source = form_source(
+        &form_rows,
+        "[[row]]\nid=503\nname='skills.fixture'\naim='target'\naffects='enemies'\n\
+         [[row]]\nid=504\nname='skills.fixture'\naim='self'\n\
+         [[row]]\nid=505\nname='skills.fixture'\naim='ground'\nrange_mode='unlimited'\n\
+         [[row]]\nid=506\nname='skills.fixture'\naim='own_status'\n",
+        "\"skills.messages.bad_target\"='Wrong target {name}'\n\"skills.messages.repeat\"='Repeat {name}'\n",
+    );
+    companion_table(
+        &mut source,
+        "skill_effects",
+        "[[row]]\nskill=504\norder=0\nkind='status'\nstatus=7\n",
+    );
+    let open = ServerMessage::FormChoiceOpen {
+        token: 6,
+        list: 3,
+        skill: 9,
+        rows: vec![1, 2, 3, 4],
+    };
+    let held = ServerMessage::StatusUpdate {
+        full: true,
+        set: vec![StatusEntry {
+            instance: 81,
+            status: 7,
+            skill: Some(504),
+            item: None,
+            beneficial: true,
+            remaining: Some(30.0),
+            total: Some(30.0),
+            cancellable: true,
+            form: None,
+            extended: false,
+        }],
+        removed: vec![],
+    };
+    let ground = M::FormChoose {
+        seq: 0,
+        token: 6,
+        row: 3,
+    };
+    let status = M::FormChoose {
+        seq: 1,
+        token: 6,
+        row: 4,
+    };
+    let script = on(
+        WorldScript::new(OWN).at(1, held),
+        ClientMessage::Emote { action: 90 },
+        vec![open],
+    );
+    let script = on(script, ground.clone(), vec![ack(0, ItemCode::Failed)]);
+    let script = on(script, status.clone(), vec![ack(1, ItemCode::Failed)]);
+    let (mut front, mut clock, recording) = movement_session_from(script, &source, |content| {
+        fixture_tables(content);
+        let engine = engine_tables().unwrap();
+        let mut builder = TableBuilder::new(engine.get("statuses").unwrap());
+        assert!(
+            builder.push_row(
+                RowInput::new(())
+                    .with("id", 7_u16)
+                    .with("key", "fixture")
+                    .with("repeat_friendly", "refuse"),
+            )
+        );
+        content.tables.insert(
+            "statuses".into(),
+            Table::from_bytes(builder.finish(&NoResolver).unwrap().bytes()).unwrap(),
+        );
+    });
+    frames(&mut front, &mut clock, 4);
+    send_signal(&mut front, &mut clock, 90);
+    assert!(shown(&front, FORM));
+    focus_form_list(&mut front, &mut clock);
+
+    confirm_form(&mut front, &mut clock, 0);
+    assert_eq!(hud_lines(&front, "Wrong target Fixture"), 1);
+    confirm_form(&mut front, &mut clock, 1);
+    assert_eq!(hud_lines(&front, "Repeat Fixture"), 1);
+    assert!(form_chosen(&recording).is_empty());
+
+    confirm_form(&mut front, &mut clock, 2);
+    assert_eq!(form_chosen(&recording), std::slice::from_ref(&ground));
+    assert!(front.ground_aim().is_none());
+    run_until(&mut front, &mut clock, |front| {
+        front
+            .ui
+            .windows
+            .named_window(FORM)
+            .is_some_and(|id| !item_core(front).locked(id))
+    });
+    confirm_form(&mut front, &mut clock, 3);
+    assert_eq!(form_chosen(&recording), [ground, status]);
+    assert!(shown(&front, FORM));
 }

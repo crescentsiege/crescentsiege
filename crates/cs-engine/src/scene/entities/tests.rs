@@ -518,7 +518,9 @@ fn ent_113_world_presentation_benchmark() {
         let (record, traits) = spawn(id, Kind::Npc, position);
         store.spawn(record, traits, 0.0).unwrap();
         let revision = Revision::from(store.get(id).unwrap());
-        let character = entities.build(&mut assets, &plan, 0.0).unwrap();
+        let character = entities
+            .build(&mut assets, &plan, 0.0, TaskClass::Normal)
+            .unwrap();
         entities.install(
             &mut store,
             &mut scene,
@@ -548,7 +550,9 @@ fn ent_113_world_presentation_benchmark() {
     }
     let revision = Revision::from(store.own_entity().unwrap());
     entities.loads.mark(1, revision);
-    let character = entities.build(&mut assets, &plan, 0.0).unwrap();
+    let character = entities
+        .build(&mut assets, &plan, 0.0, TaskClass::Normal)
+        .unwrap();
     entities.install(
         &mut store,
         &mut scene,
@@ -676,7 +680,7 @@ fn t_ent_08_left_behind_body_and_replacement_spawn_draw_together() {
     .unwrap();
     let stage = |entities: &mut EntityScene, store: &EntityStore, assets: &mut Assets, now| {
         let revision = Revision::from(store.get(2).unwrap());
-        let character = entities.build(assets, &plan, now).unwrap();
+        let character = entities.build(assets, &plan, now, TaskClass::Normal).unwrap();
         entities.loads.mark(2, revision);
         entities.staged.insert(
             2,
@@ -1066,7 +1070,9 @@ fn itm_087_a_redress_keeps_the_pulse_clock_across_skeleton_and_clip_changes() {
         };
         store.set_social_tag(2, tag, now);
         let revision = Revision::from(store.get(2).unwrap());
-        let character = entities.build(&mut assets, &plan, now).unwrap();
+        let character = entities
+            .build(&mut assets, &plan, now, TaskClass::Normal)
+            .unwrap();
         assert_eq!(
             character.pulse(),
             Default::default(),
@@ -1097,7 +1103,9 @@ fn itm_087_a_redress_keeps_the_pulse_clock_across_skeleton_and_clip_changes() {
     let (npc, traits) = spawn(2, Kind::Npc, position);
     store.spawn(npc, traits, now).unwrap();
     let revision = Revision::from(store.get(2).unwrap());
-    let character = entities.build(&mut assets, &plan, now).unwrap();
+    let character = entities
+        .build(&mut assets, &plan, now, TaskClass::Normal)
+        .unwrap();
     entities.install(
         &mut store,
         &mut scene,
@@ -1533,4 +1541,68 @@ fn ani_050_the_cloak_update_uses_row_0_while_the_draw_uses_the_crowding_row() {
         before[0],
         "the cloak simulated at the update's LOD"
     );
+}
+
+/// Q-1657, ENG-050, ENG-060: with a host's asset manager, every part a character wears is a `part` entry, `ready`
+/// from the next F3 and charged to the `mesh` budget (its GPU buffers and the CPU data it keeps), referenced while
+/// the character lives; a second character wearing the same parts shares their entries. Once both are gone the
+/// entries are unreferenced and released, and the charge goes with them.
+#[test]
+fn q_1657_a_characters_parts_are_part_entries_charged_to_the_mesh_budget() {
+    use crate::assets::manager::{AssetConfig, AssetManager, AssetState, Budget};
+    use crate::tasks::TaskPool;
+    use cs_pack_core::AssetKind;
+
+    let folder = tempfile::tempdir().unwrap();
+    cs_testdata::generate_with_looks(folder.path()).unwrap();
+    let resolver = Arc::new(
+        cs_pack::load_folder(folder.path(), None, &Limits::default(), &supported_formats()).unwrap(),
+    );
+    let profile = RuntimeProfile::load(&resolver, &[]).unwrap();
+    let registry = Registry::<SettingsPlayer>::new(config_keys()).unwrap();
+    let config = registry
+        .load_with_env(Default::default(), &Default::default(), &[])
+        .unwrap();
+    let settings = RenderSettings::from_config(&config).unwrap();
+    let mut assets = Assets::new(GpuDevice::headless().unwrap(), resolver, profile, &settings).unwrap();
+    // The manager's loads, the parts' textures included, run on worker threads, as in the client (ENG-042).
+    let pool = TaskPool::start(&crate::tasks::PoolConfig::new(2, 1_024, 64).unwrap()).unwrap();
+    let manager = AssetManager::with_config(pool.sender(), AssetConfig::default());
+    assets.attach_manager(manager.clone());
+    let parts: Vec<AssetId> = ["upper", "lower", "head"]
+        .map(|part| format!("characters/hero/{part}.part.glb").parse().unwrap())
+        .into();
+
+    let id = "characters/hero/hero.cschr".parse().unwrap();
+    let character = Character::load(&mut assets, &id).unwrap();
+    manager.apply(Duration::ZERO, Duration::from_secs(60));
+    let stats = manager.stats();
+    for part in &parts {
+        assert!(manager.contains(part, AssetKind::Part), "{part} is no part entry");
+        assert!(!manager.is_unreferenced(part, AssetKind::Part), "{part}");
+    }
+    let ready = stats.entries(AssetKind::Part, AssetState::Ready);
+    assert!(ready >= parts.len(), "{ready} part entries");
+    assert_eq!(stats.entries(AssetKind::Part, AssetState::Failed), 0);
+    let mesh = stats.charge(Budget::Mesh);
+    assert!(mesh.charge > 0, "the parts are charged to `mesh`");
+    assert_eq!(mesh.referenced, mesh.charge);
+    assert_eq!(stats.charge(Budget::Character).charge, 0, "not to `character`");
+
+    let again = Character::load(&mut assets, &id).unwrap();
+    manager.apply(Duration::ZERO, Duration::from_secs(60));
+    assert_eq!(manager.stats().entries(AssetKind::Part, AssetState::Ready), ready);
+    assert_eq!(manager.stats().charge(Budget::Mesh), mesh, "shared, charged once");
+
+    drop((character, again));
+    manager.apply(Duration::from_secs(1), Duration::from_secs(60));
+    for part in &parts {
+        assert!(manager.is_unreferenced(part, AssetKind::Part), "{part}");
+    }
+    assert!(manager.release_unreferenced() >= parts.len());
+    let stats = manager.stats();
+    for state in AssetState::ALL {
+        assert_eq!(stats.entries(AssetKind::Part, state), 0);
+    }
+    assert_eq!(stats.charge(Budget::Mesh).charge, 0);
 }

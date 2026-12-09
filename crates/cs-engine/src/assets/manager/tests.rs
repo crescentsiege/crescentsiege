@@ -55,7 +55,7 @@ impl AssetSource for Synthetic {
 
 /// Text assets, charged their length; `bad` is refused and `panic` panics.
 fn text() -> Reader<String> {
-    Reader::new(1 << 20, |_, bytes| {
+    Reader::new(|_, bytes| {
         if bytes == b"panic" {
             panic!("the reader panicked");
         }
@@ -427,7 +427,7 @@ fn resolve_package(store: &BlobStore, builder: PackageBuilder<'_>) -> Resolver {
 
 /// ENG-052, ENG-055: through a mounted release, a load reads and verifies the stored blob on a worker; a blob that
 /// is gone fails `read`, one whose bytes are not the manifest's fails `hash`, a server-only asset is `missing`, and
-/// an asset over the reader's limit fails `invalid` without a read.
+/// an asset over the largest asset read fails `limit` without a read (Q-1657).
 #[test]
 fn eng_052_055_a_release_load_reads_and_verifies_the_stored_blob() {
     let directory = tempfile::tempdir().unwrap();
@@ -459,9 +459,9 @@ fn eng_052_055_a_release_load_reads_and_verifies_the_stored_blob() {
     std::fs::copy(blob("raw/kept.txt"), blob("raw/damaged.txt")).unwrap();
 
     let pool = TaskPool::stepped(1);
-    let assets = AssetManager::new(pool.sender());
+    let assets = AssetManager::with_config(pool.sender(), AssetConfig::default().with_max_asset_bytes(64));
     assets.set_source(Arc::new(ReleaseSource(Arc::clone(&resolver))));
-    let bytes = Reader::new(64, |_, bytes: Vec<u8>| {
+    let bytes = Reader::new(|_, bytes: Vec<u8>| {
         let charge = bytes.len() as u64;
         Ok(Prepared { value: bytes, charge })
     });
@@ -489,7 +489,7 @@ fn eng_052_055_a_release_load_reads_and_verifies_the_stored_blob() {
             Some(Reason::Read),
             Some(Reason::Hash),
             Some(Reason::Missing),
-            Some(Reason::Invalid)
+            Some(Reason::Limit)
         ]
     );
 }
@@ -515,7 +515,7 @@ fn eng_055_release_read_errors_map_to_their_reasons() {
                 actual: 2,
                 maximum: 1,
             }),
-            Reason::Size,
+            Reason::Limit,
         ),
         (
             blob(Error::SizeMismatch {
@@ -626,6 +626,79 @@ fn eng_062_an_unreferenced_entry_stays_for_its_keep_time_then_is_released() {
     drop(assets.request(request("raw/a.txt", AssetKind::Raw), &text()));
     settle(&pool, &assets);
     assert!(!assets.contains(&a, AssetKind::Raw));
+}
+
+/// ENG-057, Q-1654: a failed `sound` entry keeps `assets.keep_s` like a ready one. A request in that time takes the
+/// failed entry back, failed at once and without loading again; only a request after the keep time tries again, so a
+/// broken sound is tried at most once per keep time. A failed entry of another kind has no keep time. Releasing every
+/// unreferenced entry (ENG-075, ENG-076) releases a kept failed sound too.
+#[test]
+fn eng_057_a_failed_sound_entry_is_tried_again_only_after_its_keep_time() {
+    let (pool, assets, source) = manager_with(
+        Synthetic::default()
+            .with("sound/bad.flac", AssetKind::Sound, b"bad")
+            .with("raw/bad.txt", AssetKind::Raw, b"bad"),
+        AssetConfig::default().with_keep(Duration::from_secs(10)),
+    );
+    let sound_id = id("sound/bad.flac");
+    let sound = || Request::new(id("sound/bad.flac"), AssetKind::Sound, TaskClass::High);
+    let bad = assets.request(sound(), &text());
+    let raw = assets.request(request("raw/bad.txt", AssetKind::Raw), &text());
+    settle(&pool, &assets);
+    assert_eq!(bad.state(), AssetState::Failed);
+    assert_eq!(raw.state(), AssetState::Failed);
+    assert_eq!(source.reads(), 2);
+    drop((bad, raw));
+    f3(&assets, secs(1.0));
+    assert!(
+        !assets.contains(&id("raw/bad.txt"), AssetKind::Raw),
+        "a failed entry of another kind goes at the F3 that finds it unreferenced"
+    );
+    assert!(
+        assets.contains(&sound_id, AssetKind::Sound),
+        "a failed sound is kept"
+    );
+
+    // Within the keep time: failed at once, from the kept entry, with no new load and no new failure.
+    let again = assets.request(sound(), &text());
+    assert_eq!(again.state(), AssetState::Failed);
+    assert_eq!(
+        again.failure().map(|failure| failure.reason),
+        Some(Reason::Invalid)
+    );
+    drop(again);
+    settle_at(&pool, &assets, secs(5.0));
+    assert_eq!(source.reads(), 2, "not tried again within its keep time");
+    assert_eq!(assets.stats().failures(Reason::Invalid), 2);
+
+    // Unreferenced again as of the F3 at 5 s: kept until 15 s.
+    f3(&assets, secs(14.999));
+    assert!(assets.contains(&sound_id, AssetKind::Sound));
+    f3(&assets, secs(15.0));
+    assert!(
+        !assets.contains(&sound_id, AssetKind::Sound),
+        "released when its keep time ends"
+    );
+    let retry = assets.request(sound(), &text());
+    assert_eq!(
+        retry.state(),
+        AssetState::Queued,
+        "tried again after its keep time"
+    );
+    settle_at(&pool, &assets, secs(16.0));
+    assert_eq!(retry.state(), AssetState::Failed);
+    assert_eq!(source.reads(), 3);
+    assert_eq!(assets.stats().failures(Reason::Invalid), 3);
+
+    // ENG-075, ENG-076: a zone change releases every unreferenced entry at once, a kept failed sound included, so the
+    // next request tries again whatever is left of the keep time.
+    drop(retry);
+    f3(&assets, secs(17.0));
+    assert!(assets.contains(&sound_id, AssetKind::Sound));
+    assert_eq!(assets.release_unreferenced(), 1);
+    assert!(!assets.contains(&sound_id, AssetKind::Sound));
+    let after = assets.request(sound(), &text());
+    assert_eq!(after.state(), AssetState::Queued, "tried again after the release");
 }
 
 /// ENG-062: a request within the keep time takes the entry back without reloading, and its keep time starts again
@@ -1168,8 +1241,9 @@ fn eng_051_a_held_load_refused_when_raised_tells_its_waiters_once() {
     drop((big, raised));
 }
 
-/// ENG-051, ENG-047: a new entry whose submission is refused fails at its request; a waiter on its handle is told
-/// at once, and not again at F3.
+/// ENG-051, ENG-047, Q-1653: a new entry whose submission is refused fails at its request; a waiter registered on its
+/// handle after the request is told at the next F3, like any other failure, and once. A waiter registered after
+/// that F3 is told at once.
 #[test]
 fn eng_051_a_new_entry_refused_at_its_request_tells_its_waiter_once() {
     let (pool, assets, _) = manager(Synthetic::default().with("raw/a.txt", AssetKind::Raw, b"a"));
@@ -1177,8 +1251,568 @@ fn eng_051_a_new_entry_refused_at_its_request_tells_its_waiter_once() {
     let a = raw(&assets, "raw/a.txt", TaskClass::Normal, 0);
     assert_eq!(a.state(), AssetState::Failed);
     let a_told = told(&a);
-    assert_eq!(told_now(&a_told), [Err(Reason::Internal)], "told at once");
+    assert!(told_now(&a_told).is_empty(), "not told before the next F3");
     f3(&assets, Duration::ZERO);
+    assert_eq!(told_now(&a_told), [Err(Reason::Internal)]);
     f3(&assets, Duration::ZERO);
     assert_eq!(told_now(&a_told), [Err(Reason::Internal)], "told once");
+    let late = told(&a);
+    assert_eq!(
+        told_now(&late),
+        [Err(Reason::Internal)],
+        "told at once after that F3"
+    );
+}
+
+/// ENG-051, ENG-065, Q-1653: a request refused with `limit` fails at the request, and is listed and told at the next
+/// F3, never inside the request call: the waiter registered after the request hears nothing until that F3, which
+/// lists the failure and tells it once. The refusal has no entry, so it is not counted among the failed entries.
+#[test]
+fn eng_051_a_request_refused_with_limit_is_listed_and_told_at_the_next_f3() {
+    let (pool, assets, _) = manager_with(
+        Synthetic::default()
+            .with("raw/a.txt", AssetKind::Raw, b"a")
+            .with("raw/b.txt", AssetKind::Raw, b"b"),
+        AssetConfig::default().with_max_entries(1),
+    );
+    let a = raw(&assets, "raw/a.txt", TaskClass::Normal, 0);
+    settle(&pool, &assets);
+    assert_eq!(a.state(), AssetState::Ready);
+
+    let b = raw(&assets, "raw/b.txt", TaskClass::Normal, 0);
+    assert_eq!(b.failure().map(|failure| failure.reason), Some(Reason::Limit));
+    let b_told = told(&b);
+    assert!(told_now(&b_told).is_empty(), "not told inside the request");
+    let refused = Change {
+        id: id("raw/b.txt"),
+        kind: AssetKind::Raw,
+        state: AssetState::Failed,
+    };
+    assert!(
+        !assets.changed().contains(&refused),
+        "not listed before the next F3"
+    );
+    f3(&assets, Duration::ZERO);
+    assert!(assets.changed().contains(&refused), "listed at the next F3");
+    assert_eq!(told_now(&b_told), [Err(Reason::Limit)]);
+    f3(&assets, Duration::ZERO);
+    assert!(!assets.changed().contains(&refused), "listed once");
+    assert_eq!(told_now(&b_told), [Err(Reason::Limit)], "told once");
+    let stats = assets.stats();
+    assert_eq!(stats.failures(Reason::Limit), 1);
+    assert_eq!(stats.entries(AssetKind::Raw, AssetState::Failed), 0, "no entry");
+    drop((a, b));
+}
+
+/// ENG-051, Q-1652, Q-1653: a held load raised by a later request and refused there fails at that request; neither
+/// the earlier handle's waiter nor a waiter on the raising handle, registered after the request, is told inside the
+/// call. The next F3 tells both, once each.
+#[test]
+fn eng_051_a_held_load_refused_when_raised_tells_every_handles_waiters_at_the_next_f3() {
+    let (pool, assets, big) = holding_manager();
+    let normal = raw(&assets, "raw/normal.txt", TaskClass::Normal, 0);
+    let normal_told = told(&normal);
+    settle(&pool, &assets);
+    assert_eq!(normal.state(), AssetState::Queued, "held");
+
+    drop(pool);
+    let raised = raw(&assets, "raw/normal.txt", TaskClass::High, 0);
+    assert_eq!(raised.state(), AssetState::Failed);
+    let raised_told = told(&raised);
+    assert!(told_now(&normal_told).is_empty(), "not told inside the request");
+    assert!(told_now(&raised_told).is_empty(), "not told before the next F3");
+    f3(&assets, Duration::ZERO);
+    assert_eq!(told_now(&normal_told), [Err(Reason::Internal)]);
+    assert_eq!(told_now(&raised_told), [Err(Reason::Internal)]);
+    f3(&assets, Duration::ZERO);
+    assert_eq!(told_now(&normal_told), [Err(Reason::Internal)], "told once");
+    assert_eq!(told_now(&raised_told), [Err(Reason::Internal)], "told once");
+    drop((big, raised));
+}
+
+/// ENG-051, Q-1653: once an F3 has told an entry, a waiter registered later runs at once, however the entry
+/// finished and through whichever handle: a new handle shared to a ready entry, and both handles of an external
+/// entry its holder reported. Two entries told at one F3, each waiter registering one on the other, are both heard
+/// at that F3, whichever is told first.
+#[test]
+fn eng_051_a_waiter_on_an_entry_an_f3_has_told_runs_at_once() {
+    let source =
+        Synthetic::default()
+            .with("raw/a.txt", AssetKind::Raw, b"a")
+            .with("raw/b.txt", AssetKind::Raw, b"b");
+    let (pool, assets, _) = manager(source);
+    let a = raw(&assets, "raw/a.txt", TaskClass::Normal, 0);
+    let b = raw(&assets, "raw/b.txt", TaskClass::Normal, 0);
+    let chained = Told::default();
+    for (first, second) in [(&a, &b), (&b, &a)] {
+        let (second, chained) = (second.clone(), Arc::clone(&chained));
+        first.on_finish(move |_| {
+            second.on_finish(move |result| {
+                chained.lock().unwrap().push(
+                    result
+                        .map(|text| (*text).clone())
+                        .map_err(|failure| failure.reason),
+                );
+            });
+        });
+    }
+    settle(&pool, &assets);
+    let heard = told_now(&chained);
+    assert!(
+        heard.len() == 2
+            && ["a", "b"]
+                .iter()
+                .all(|text| heard.contains(&Ok((*text).to_owned()))),
+        "both at the F3 that told them: {heard:?}"
+    );
+
+    let shared = raw(&assets, "raw/a.txt", TaskClass::High, 0);
+    assert_eq!(
+        told_now(&told(&shared)),
+        [Ok("a".to_owned())],
+        "a shared handle at once"
+    );
+
+    let texture = request("textures/a.ktx2", AssetKind::Texture);
+    let keeper = || Box::new(Kept(Arc::default()));
+    let (external, new) = assets.request_external(texture.clone(), keeper());
+    assert!(new);
+    assets.finish_external(&id("textures/a.ktx2"), AssetKind::Texture, Ok(4));
+    f3(&assets, Duration::ZERO);
+    let (again, new) = assets.request_external(texture, keeper());
+    assert!(!new);
+    for handle in [&external, &again] {
+        let heard = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&heard);
+        handle.on_finish(move |result| {
+            assert!(result.is_ok());
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(
+            heard.load(Ordering::SeqCst),
+            1,
+            "an external entry's handle at once"
+        );
+    }
+    drop((a, b, shared, external, again));
+}
+
+/// Sets its flag when dropped: an external entry's keeper.
+struct Kept(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// ENG-050, ENG-060, ENG-062, ENG-066: an external entry (a texture its cache loads) is shared like any other, stays
+/// `queued` until its holder reports it, and is charged at the next F3 what was reported; a later report (a version
+/// at another quality) replaces the charge, and a failure reported for a ready entry changes nothing. Its keeper, the
+/// first one given, stays until the entry is released at the end of its keep time.
+#[test]
+fn eng_060_an_external_entry_is_charged_what_its_holder_reports_and_keeps_its_keeper_until_released() {
+    let (_pool, assets, _source) = manager(Synthetic::default());
+    let first = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let second = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let texture = request("textures/a.ktx2", AssetKind::Texture);
+    let (handle, new) = assets.request_external(texture.clone(), Box::new(Kept(Arc::clone(&first))));
+    assert!(new);
+    let (again, new) = assets.request_external(texture, Box::new(Kept(Arc::clone(&second))));
+    assert!(!new);
+    assert!(second.load(Ordering::SeqCst), "only the first keeper stays");
+
+    assets.finish_external(&id("textures/a.ktx2"), AssetKind::Texture, Ok(100));
+    assert_eq!(handle.state(), AssetState::Queued, "applied at F3 only");
+    f3(&assets, Duration::ZERO);
+    assert_eq!(again.state(), AssetState::Ready);
+    let charge = |assets: &AssetManager| assets.stats().charge(Budget::Texture);
+    assert_eq!(
+        charge(&assets),
+        Charge {
+            charge: 100,
+            referenced: 100
+        }
+    );
+
+    assets.finish_external(&id("textures/a.ktx2"), AssetKind::Texture, Ok(40));
+    f3(&assets, Duration::ZERO);
+    assert_eq!(
+        charge(&assets),
+        Charge {
+            charge: 40,
+            referenced: 40
+        }
+    );
+    assets.finish_external(
+        &id("textures/a.ktx2"),
+        AssetKind::Texture,
+        Err(Failure::new(Reason::Invalid, "a new version failed")),
+    );
+    f3(&assets, Duration::ZERO);
+    assert_eq!(handle.state(), AssetState::Ready);
+    assert_eq!(assets.stats().failures(Reason::Invalid), 0);
+    assert_eq!(assets.stats().entries(AssetKind::Texture, AssetState::Ready), 1);
+
+    drop((handle, again));
+    f3(&assets, secs(1.0));
+    assert_eq!(
+        charge(&assets),
+        Charge {
+            charge: 40,
+            referenced: 0
+        }
+    );
+    assert!(
+        !first.load(Ordering::SeqCst),
+        "the keeper went before the keep time ended"
+    );
+    f3(&assets, secs(1.0) + AssetConfig::DEFAULT_KEEP);
+    assert!(!assets.contains(&id("textures/a.ktx2"), AssetKind::Texture));
+    assert!(first.load(Ordering::SeqCst), "the keeper outlived its entry");
+    assert_eq!(charge(&assets), Charge::default());
+}
+
+/// ENG-075 step 3, ENG-076: releasing the unreferenced entries releases each entry no handle holds at once, within its
+/// keep time and without an F3 noting its drop first, and drops its keeper; it counts no eviction. An entry still held
+/// stays, as does one whose last handle was dropped but which a new request took back first: what the new zone set
+/// requests before the old one lets go is not released.
+#[test]
+fn eng_075_076_releasing_unreferenced_entries_ignores_keep_times_and_keeps_what_is_held() {
+    let (_pool, assets, _source) = manager(Synthetic::default());
+    let assets_ids = [
+        "textures/held.ktx2",
+        "textures/dropped.ktx2",
+        "textures/shared.ktx2",
+    ];
+    let kept: Vec<_> = assets_ids
+        .iter()
+        .map(|_| Arc::new(std::sync::atomic::AtomicBool::new(false)))
+        .collect();
+    let mut handles: Vec<_> = assets_ids
+        .iter()
+        .zip(&kept)
+        .map(|(asset, flag)| {
+            let request = request(asset, AssetKind::Texture);
+            assets
+                .request_external(request, Box::new(Kept(Arc::clone(flag))))
+                .0
+        })
+        .collect();
+    for asset in assets_ids {
+        assets.finish_external(&id(asset), AssetKind::Texture, Ok(100));
+    }
+    f3(&assets, Duration::ZERO);
+    let shared = handles.pop().unwrap();
+    let dropped = handles.pop().unwrap();
+    drop((dropped, shared));
+    let taken_back = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (shared, new) = assets.request_external(
+        request(assets_ids[2], AssetKind::Texture),
+        Box::new(Kept(Arc::clone(&taken_back))),
+    );
+    assert!(!new, "taken back, not loaded again");
+
+    assert_eq!(assets.release_unreferenced(), 1);
+    assert!(!assets.contains(&id(assets_ids[1]), AssetKind::Texture));
+    assert!(
+        kept[1].load(Ordering::SeqCst),
+        "the released entry's keeper is dropped"
+    );
+    for index in [0, 2] {
+        assert!(assets.contains(&id(assets_ids[index]), AssetKind::Texture));
+        assert!(!kept[index].load(Ordering::SeqCst), "{}", assets_ids[index]);
+    }
+    assert_eq!(shared.state(), AssetState::Ready);
+    let stats = assets.stats();
+    assert_eq!(stats.evictions(), 0);
+    assert_eq!(
+        stats.charge(Budget::Texture),
+        Charge {
+            charge: 200,
+            referenced: 200
+        }
+    );
+    assert_eq!(assets.release_unreferenced(), 0);
+    drop(handles);
+}
+
+/// ENG-067: an external entry records its request's class, and a later, more urgent request raises it; a less urgent
+/// one leaves it.
+#[test]
+fn eng_067_an_external_entry_records_the_most_urgent_class_asked_for() {
+    let (_pool, assets, _source) = manager(Synthetic::default());
+    let texture = id("textures/a.ktx2");
+    let class_request = |class| Request::new(texture.clone(), AssetKind::Texture, class);
+    let (first, _) = assets.request_external(class_request(TaskClass::Normal), Box::new(()));
+    assert_eq!(
+        assets.entry_class(&texture, AssetKind::Texture),
+        Some(TaskClass::Normal)
+    );
+    let (second, _) = assets.request_external(class_request(TaskClass::Blocking), Box::new(()));
+    let (third, _) = assets.request_external(class_request(TaskClass::High), Box::new(()));
+    assert_eq!(
+        assets.entry_class(&texture, AssetKind::Texture),
+        Some(TaskClass::Blocking)
+    );
+    drop((first, second, third));
+}
+
+/// PKG-073, ENG-055, Q-1657: the manager's largest asset bounds every kind's reads, with reason `limit`: a sound over
+/// the configured size fails at its request without a read, and raising the setting loads it.
+#[test]
+fn q_1657_a_sound_over_the_configured_largest_asset_fails_with_limit() {
+    let release = || Synthetic::default().with("sound/a.flac", AssetKind::Sound, &[0; 100]);
+    let (pool, assets, source) = manager_with(release(), AssetConfig::default().with_max_asset_bytes(99));
+    assert_eq!(assets.config().max_asset_bytes(), 99);
+    let sound = assets.request(request("sound/a.flac", AssetKind::Sound), &text());
+    settle(&pool, &assets);
+    assert_eq!(sound.failure().map(|failure| failure.reason), Some(Reason::Limit));
+    assert_eq!(source.reads(), 0, "refused before it was read");
+    assert_eq!(assets.stats().failures(Reason::Limit), 1);
+
+    let (pool, assets, source) = manager_with(release(), AssetConfig::default().with_max_asset_bytes(100));
+    let sound = assets.request(request("sound/a.flac", AssetKind::Sound), &text());
+    settle(&pool, &assets);
+    assert_eq!(sound.state(), AssetState::Ready);
+    assert_eq!(source.reads(), 1);
+    assert_eq!(
+        AssetConfig::default().max_asset_bytes(),
+        256 << 20,
+        "PKG-073's default"
+    );
+}
+
+/// T-ENG-08 (ENG-050 to ENG-054, ENG-062 to ENG-065): two requests share an entry and its one load; dropping both
+/// keeps it for its keep time, a request within it reloads nothing, and after it the entry is released; a longer
+/// keep asked by a holder wins; over budget, unreferenced entries go oldest first and referenced ones stay; above
+/// 1.5 x the budget `normal` loads wait and `blocking` ones go ahead; the entry limit refuses with `limit`.
+#[test]
+fn t_eng_08_entries_are_shared_kept_released_evicted_held_and_limited() {
+    let (pool, assets, source) = manager_with(
+        Synthetic::default()
+            .with("raw/a.txt", AssetKind::Raw, b"aaaa")
+            .with("raw/b.txt", AssetKind::Raw, b"bbbb")
+            .with("raw/c.txt", AssetKind::Raw, b"cccc")
+            .with("raw/d.txt", AssetKind::Raw, b"dddd")
+            .with("raw/big.txt", AssetKind::Raw, b"eight by")
+            .with("raw/normal.txt", AssetKind::Raw, b"n")
+            .with("raw/blocking.txt", AssetKind::Raw, b"b")
+            .with("raw/over.txt", AssetKind::Raw, b"o"),
+        AssetConfig::default()
+            .with_keep(Duration::from_secs(10))
+            .with_budget(Budget::Data, 10)
+            .with_max_entries(5),
+    );
+    let load = |asset: &str, class| assets.request(Request::new(id(asset), AssetKind::Raw, class), &text());
+    let present = |asset: &str| assets.contains(&id(asset), AssetKind::Raw);
+
+    // Two requests, one entry, one load.
+    let first = load("raw/a.txt", TaskClass::Normal);
+    let second = load("raw/a.txt", TaskClass::Normal);
+    settle_at(&pool, &assets, secs(1.0));
+    assert_eq!(source.reads(), 1);
+    assert!(Arc::ptr_eq(&first.get().unwrap(), &second.get().unwrap()));
+    assert_eq!(assets.stats().entries(AssetKind::Raw, AssetState::Ready), 1);
+
+    // Both dropped: kept for its keep time; taken back within it without a reload.
+    drop((first, second));
+    f3(&assets, secs(2.0));
+    assert!(assets.is_unreferenced(&id("raw/a.txt"), AssetKind::Raw));
+    f3(&assets, secs(11.9));
+    let back = load("raw/a.txt", TaskClass::Normal);
+    assert_eq!(back.state(), AssetState::Ready);
+    settle_at(&pool, &assets, secs(12.0));
+    assert_eq!(source.reads(), 1, "nothing reloaded within the keep time");
+    // Dropped again: released when the keep time ends, and the next request loads it again.
+    drop(back);
+    f3(&assets, secs(13.0));
+    f3(&assets, secs(22.9));
+    assert!(present("raw/a.txt"));
+    f3(&assets, secs(23.0));
+    assert!(!present("raw/a.txt"), "released after its keep time");
+
+    // A holder asking for 30 s outlasts `assets.keep_s`.
+    let short = load("raw/b.txt", TaskClass::Normal);
+    let long = assets.request(
+        Request::new(id("raw/b.txt"), AssetKind::Raw, TaskClass::Normal).keep_for(Duration::from_secs(30)),
+        &text(),
+    );
+    settle_at(&pool, &assets, secs(24.0));
+    drop((short, long));
+    f3(&assets, secs(25.0));
+    f3(&assets, secs(54.9));
+    assert!(present("raw/b.txt"), "the longer keep wins");
+    f3(&assets, secs(55.0));
+    assert!(!present("raw/b.txt"));
+    let reads = source.reads();
+
+    // Over the 10-byte budget: the longest unreferenced entry goes first, referenced ones stay.
+    let a = load("raw/a.txt", TaskClass::Normal);
+    let b = load("raw/b.txt", TaskClass::Normal);
+    settle_at(&pool, &assets, secs(60.0));
+    drop(a);
+    f3(&assets, secs(61.0));
+    drop(b);
+    f3(&assets, secs(62.0));
+    let c = load("raw/c.txt", TaskClass::Normal);
+    settle_at(&pool, &assets, secs(63.0));
+    assert!(
+        !present("raw/a.txt") && present("raw/b.txt"),
+        "a, unreferenced longest, went"
+    );
+    let d = load("raw/d.txt", TaskClass::Normal);
+    settle_at(&pool, &assets, secs(64.0));
+    assert!(!present("raw/b.txt") && present("raw/c.txt") && present("raw/d.txt"));
+    assert_eq!(assets.stats().evictions(), 2);
+    assert_eq!(source.reads(), reads + 4);
+
+    // Above 1.5 x the budget (8 + 8 = 16 bytes): a `normal` load waits, a `blocking` one goes ahead.
+    let big = load("raw/big.txt", TaskClass::High);
+    settle_at(&pool, &assets, secs(65.0));
+    assert_eq!(
+        assets.stats().charge(Budget::Data),
+        Charge {
+            charge: 16,
+            referenced: 16
+        },
+        "referenced entries stay over budget"
+    );
+    let normal = load("raw/normal.txt", TaskClass::Normal);
+    let blocking = load("raw/blocking.txt", TaskClass::Blocking);
+    settle_at(&pool, &assets, secs(66.0));
+    settle_at(&pool, &assets, secs(66.0));
+    assert_eq!(
+        (normal.state(), blocking.state()),
+        (AssetState::Queued, AssetState::Ready)
+    );
+    // Five entries now; a sixth is refused with `limit`, while a held entry is still shared.
+    let over = load("raw/over.txt", TaskClass::Normal);
+    assert_eq!(over.failure().map(|failure| failure.reason), Some(Reason::Limit));
+    assert!(!present("raw/over.txt"));
+    assert_eq!(load("raw/c.txt", TaskClass::Normal).state(), AssetState::Ready);
+    // The big entry goes, and the waiting `normal` load starts.
+    drop(big);
+    settle_at(&pool, &assets, secs(67.0));
+    settle_at(&pool, &assets, secs(67.0));
+    assert_eq!(normal.state(), AssetState::Ready);
+    drop((c, d, normal, blocking, over));
+}
+
+/// T-ENG-09 (ENG-055 to ENG-057): through a mounted release, a missing ID, a wrong kind, a truncated blob, a flipped
+/// byte, a file the reader refuses and a panicking reader each fail with their reason and leave their holders
+/// without a value (their kind's stand-in is the holder's: ENG-056), and log exactly one line per asset ID however
+/// often they are requested; once unreferenced, the next request tries again.
+#[test]
+fn t_eng_09_each_failure_has_its_reason_one_log_line_per_id_and_is_tried_again_once_unreferenced() {
+    // The failure warning is a call site other tests reach (crate::test_process).
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::t_eng_09_each_failure_has_its_reason_one_log_line_per_id_and_is_tried_again_once_unreferenced"
+    )) {
+        return;
+    }
+    use cs_platform::log::{LogSettings, build_subscriber};
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = BlobStore::new(directory.path(), Limits::default());
+    let mut builder = PackageBuilder::new(&store, "test.failures".parse().unwrap(), Version::new(1, 0, 0));
+    let bodies: [(&str, Vec<u8>); 5] = [
+        ("raw/kind.txt", b"fine".to_vec()),
+        ("raw/truncated.txt", (0..=255).collect()),
+        ("raw/flipped.txt", (0..=255).rev().collect()),
+        ("raw/invalid.txt", b"bad".to_vec()),
+        ("raw/panics.txt", b"panic".to_vec()),
+    ];
+    for (asset, bytes) in &bodies {
+        builder
+            .add_asset(PackageAsset {
+                id: id(asset),
+                kind: AssetKind::Raw,
+                role: Role::Client,
+                bytes,
+                format: 1,
+                already_compressed: false,
+            })
+            .unwrap();
+    }
+    let resolver = Arc::new(resolve_package(&store, builder));
+    let blob = |asset: &str| store.blob_path(resolver.get(&id(asset)).unwrap().entry().hash);
+    let stored = std::fs::read(blob("raw/truncated.txt")).unwrap();
+    std::fs::write(blob("raw/truncated.txt"), &stored[..stored.len() / 2]).unwrap();
+    let mut stored = std::fs::read(blob("raw/flipped.txt")).unwrap();
+    let middle = stored.len() / 2;
+    stored[middle] ^= 0x01;
+    std::fs::write(blob("raw/flipped.txt"), &stored).unwrap();
+
+    let pool = TaskPool::stepped(1);
+    let assets = AssetManager::with_config(pool.sender(), AssetConfig::default());
+    assets.set_source(Arc::new(ReleaseSource(Arc::clone(&resolver))));
+    let cases = [
+        ("raw/missing.txt", AssetKind::Raw, Reason::Missing),
+        ("raw/kind.txt", AssetKind::Table, Reason::Kind),
+        ("raw/truncated.txt", AssetKind::Raw, Reason::Size),
+        ("raw/flipped.txt", AssetKind::Raw, Reason::Hash),
+        ("raw/invalid.txt", AssetKind::Raw, Reason::Invalid),
+        ("raw/panics.txt", AssetKind::Raw, Reason::Internal),
+    ];
+
+    let settings = LogSettings {
+        console: false,
+        ..LogSettings::default()
+    };
+    let (subscriber, guard) = build_subscriber(&settings).unwrap();
+    const ROUNDS: u64 = 3;
+    tracing::subscriber::with_default(subscriber, || {
+        for round in 0..ROUNDS {
+            // Three holders of each asset at once.
+            let handles: Vec<_> = cases
+                .iter()
+                .flat_map(|&(asset, kind, _)| {
+                    (0..3).map(move |_| Request::new(id(asset), kind, TaskClass::Normal))
+                })
+                .map(|request| assets.request(request, &text()))
+                .collect();
+            settle_at(&pool, &assets, secs(round as f64));
+            for (handle, &(asset, kind, reason)) in handles.chunks(3).zip(&cases) {
+                for holder in handle {
+                    assert_eq!(holder.state(), AssetState::Failed, "{asset} as {kind}");
+                    assert!(holder.get().is_none(), "{asset}: no value");
+                    assert_eq!(
+                        holder.failure().map(|failure| failure.reason),
+                        Some(reason),
+                        "{asset} as {kind}: {:?}",
+                        holder.failure()
+                    );
+                }
+            }
+            // Unreferenced, each failed entry goes at the next F3 (it has no keep time), so the next round
+            // tries again.
+            drop(handles);
+            f3(&assets, secs(round as f64 + 0.5));
+            for &(asset, kind, _) in &cases {
+                assert!(!assets.contains(&id(asset), kind), "{asset} released");
+            }
+        }
+    });
+    // Each round tried each asset once more: one failure per asset and round, whatever the holders.
+    let stats = assets.stats();
+    for &(asset, _, reason) in &cases {
+        assert_eq!(stats.failures(reason), ROUNDS, "{asset}");
+    }
+    // One warning line per asset ID, naming it and its reason, in all three rounds.
+    let lines: Vec<String> = guard
+        .recent_lines()
+        .into_iter()
+        .filter(|line| line.contains("asset could not load"))
+        .collect();
+    assert_eq!(lines.len(), cases.len(), "{lines:#?}");
+    for &(asset, _, reason) in &cases {
+        let named: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains(&format!("asset={asset} ")))
+            .collect();
+        assert_eq!(named.len(), 1, "{asset}: {lines:#?}");
+        assert!(named[0].contains(&format!("reason={reason}")), "{}", named[0]);
+    }
 }

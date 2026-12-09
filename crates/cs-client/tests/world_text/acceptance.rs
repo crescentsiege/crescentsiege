@@ -424,6 +424,28 @@ fn t_hud_07_plate_bands_camera_limits_rules_and_gm_information() {
     }
 }
 
+/// T-HUD-23 (HUD-070 line 7): an NPC whose template has a `title` shows the title line, in its name's colour, only
+/// when the template's type is in `hud.plate.npc_title_types` (empty: every type).
+#[test]
+fn t_hud_23_npc_title_line_shows_only_for_listed_types_in_the_name_colour() {
+    for (types, shown) in [
+        ("", true),
+        ("plate.npc_title_types = [5]\n", true),
+        ("plate.npc_title_types = [4, 6]\n", false),
+    ] {
+        let script = WorldScript::new(OWN).at(0, actor(NPC, EntityKind::Npc, "", 3.0));
+        let mut session = Session::new(&source(types, false), script);
+        let visible = labels(&mut session, 0.0);
+        let name = line(&visible, "Guide");
+        assert!(name.is_some(), "{types:?}: no name line");
+        assert_eq!(
+            line(&visible, "[Quartermaster]"),
+            if shown { name } else { None },
+            "{types:?}"
+        );
+    }
+}
+
 fn chat(from_id: impl Into<Option<u32>>, from: &str, text: &str) -> ServerMessage {
     ServerMessage::ChatReceive {
         channel: ChatChannel::Say,

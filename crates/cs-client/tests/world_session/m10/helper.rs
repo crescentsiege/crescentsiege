@@ -534,6 +534,148 @@ show_point=false
     }
 }
 
+/// T-NQP-05 (Q-1674): the quest map's pin and player arrow are projected into the `img_map` rectangle only. Moving
+/// the window or changing the minimap zoom leaves them where they were over the picture; moving the picture's
+/// rectangle moves them with it.
+#[test]
+fn t_nqp_05_quest_map_pin_and_arrow_follow_only_the_map_image() {
+    const ARROW: u32 = 0xff12_3321;
+    let quest_map = children(&[
+        ("img_map", "image", [20, 20, 340, 220]),
+        ("img_point", "image", [0, 0, 8, 8]),
+    ]);
+    let minimap = children(&[
+        ("Img_MiniMap", "image", [0, 0, 160, 130]),
+        ("Btn_ZoomIn", "button", [0, 132, 30, 154]),
+    ]);
+    let mut source = guide_source(
+        &[
+            ("world_map", MAP),
+            ("quest_map", &quest_map),
+            ("minimap", &minimap),
+        ],
+        MAP_PROFILE,
+        &format!("[nqp.map]\narrow_colour={ARROW}"),
+        "bind=[]",
+    );
+    use cs_profile::ProfileSource;
+    let path = cs_profile::engine::hud::FILE;
+    let bytes = source.read(path, cs_profile::MAX_FILE_BYTES).unwrap();
+    let mut hud: toml::Table = std::str::from_utf8(&bytes).unwrap().parse().unwrap();
+    hud.insert(
+        "minimap".into(),
+        toml::Value::Table("zoom=1.0\nzoom_step=2.0".parse().unwrap()),
+    );
+    source.insert(path, toml::to_string(&hud).unwrap());
+    let script = WorldScript::new(OWN).on_send(
+        ClientMessage::Emote { action: 2 },
+        [(0, ServerMessage::QuestMapOpen { location: 2 })],
+    );
+    let (mut front, mut clock, _) = movement_session_from(script, &source, |content| {
+        map_with_minimap(content);
+        add_quest_table(
+            content,
+            "quest_locations",
+            "[[row]]\nid=2\ntemplate=7\nkind='npc'\nzone=14\npoints=[{nation=0,x=90.0,z=-25.0}]\nshow_point=true",
+        );
+        add_quest_table(
+            content,
+            "quest_maps",
+            "[[row]]\nid=14\nimage='tex/field-map.ktx2'\narea=[-60.0,-50.0,140.0,50.0]\nzones=[14]",
+        );
+    });
+    front.send_world(ClientMessage::Emote { action: 2 }).unwrap();
+    clock.run(&mut front);
+    assert!(visible(&front, "quest_map"));
+    assert!(visible_control(&front, "quest_map", "img_point"));
+    // The pin's centre and the arrow's corners, each relative to the picture's top-left, and the picture's rect.
+    let measure = |front: &mut FrontRuntime| {
+        let image = kind_node(front, "quest_map", "img_map").rect;
+        let [l, t, r, b] = kind_node(front, "quest_map", "img_point").rect;
+        let pin = [(l + r) / 2 - image[0], (t + b) / 2 - image[1]];
+        let mut draw = UiDrawList::default();
+        front.draw_ui(&mut draw);
+        let origin = image.map(|edge| edge as f32);
+        let arrow: Vec<[f32; 6]> = draw
+            .quads
+            .iter()
+            .filter(|quad| quad.texture == UiTexture::SolidTriangle && quad.colour == ARROW)
+            .map(|quad| {
+                let [x, y, a, c] = quad.rect;
+                let [d, e, ..] = quad.uv;
+                [
+                    x - origin[0],
+                    y - origin[1],
+                    a - origin[0],
+                    c - origin[1],
+                    d - origin[0],
+                    e - origin[1],
+                ]
+            })
+            .collect();
+        (image, pin, arrow)
+    };
+    let close = |a: &[[f32; 6]], b: &[[f32; 6]]| {
+        a.len() == b.len()
+            && a.iter()
+                .zip(b)
+                .all(|(a, b)| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3))
+    };
+    let (image, pin, arrow) = measure(&mut front);
+    // x 90 is 0.75 across [-60, 140]; z -25 is 0.25 down [-50, 50].
+    assert_eq!(pin, [240, 50]);
+    assert_eq!(arrow.len(), 2, "the player arrow is drawn");
+
+    // Moving the window: same place over the picture.
+    let map = front.ui.windows.named_window("quest_map").unwrap();
+    let [left, top, ..] = front.ui.windows.window(map).unwrap().rect();
+    front.ui.windows.move_to(map, [left + 37, top + 23]);
+    clock.run(&mut front);
+    let (moved, moved_pin, moved_arrow) = measure(&mut front);
+    assert_eq!(moved[0..2], [image[0] + 37, image[1] + 23]);
+    assert_eq!(moved_pin, pin);
+    assert!(close(&moved_arrow, &arrow), "{moved_arrow:?} != {arrow:?}");
+
+    // Changing the minimap zoom: unchanged.
+    let mut zone = crate::linked_zone("fixture");
+    zone.header.map_min = [-100.0, -50.0];
+    zone.header.map_max = [100.0, 50.0];
+    front.update_hud_zone(14, &zone, [0.0; 3]);
+    front.ui.windows.move_to(map, [500, 380]);
+    show(&mut front, &mut clock, "minimap");
+    let region = |front: &mut FrontRuntime| {
+        let mut draw = UiDrawList::default();
+        front.draw_ui(&mut draw);
+        draw.quads
+            .iter()
+            .filter(|quad| quad.texture.asset_id() == Some("tex/region.ktx2"))
+            .map(|quad| (quad.rect, quad.uv))
+            .collect::<Vec<_>>()
+    };
+    let before = region(&mut front);
+    assert!(!before.is_empty());
+    let (_, pin, arrow) = measure(&mut front);
+    ui_click_dynamic(&mut front, &mut clock, "minimap", "Btn_ZoomIn");
+    assert_ne!(region(&mut front), before, "the minimap zoom changed");
+    let (_, zoomed_pin, zoomed_arrow) = measure(&mut front);
+    assert_eq!(zoomed_pin, pin);
+    assert!(close(&zoomed_arrow, &arrow), "{zoomed_arrow:?} != {arrow:?}");
+
+    // Moving and shrinking the picture's rectangle inside the window: the projection follows it.
+    let (image, ..) = measure(&mut front);
+    let [l, t, ..] = image;
+    let smaller = [l + 15, t + 10, l + 15 + 160, t + 10 + 100];
+    let window = front.ui.windows.window_mut(map).unwrap();
+    let node = window.tree.find(["img_map"]).unwrap();
+    cs_ui::controls::image::set_rect(&mut window.tree, node, smaller);
+    clock.run(&mut front);
+    let (image, pin, arrow) = measure(&mut front);
+    assert_eq!(image, smaller);
+    assert_eq!(pin, [120, 25]);
+    assert_eq!(arrow.len(), 2);
+    assert!(!close(&arrow, &zoomed_arrow), "the arrow follows the picture");
+}
+
 #[test]
 fn hlp_062_centres_a_tall_world_map_at_the_top_edge_each_time_it_opens() {
     let source = guide_source(
@@ -746,7 +888,7 @@ fn journal_layout() -> String {
         ("topic", "button", [0, 0, 105, 20]),
         ("tree_help", "tree", [108, 0, 290, 120]),
         ("txt_help", "text", [108, 120, 290, 160]),
-        ("txt_back", "button", [0, 130, 100, 160]),
+        ("txt_back", "text", [0, 130, 100, 160]),
     ] {
         layout.push_str(&node("root.children.children", id, kind, rect));
         if id == "topic" {
@@ -1653,8 +1795,10 @@ min_hp_percent=50
     );
 }
 
+// T-MSG-63 (client half): `MoneyBonus` changes neither the receiver's balance nor the money the inventory shows; it
+// only prints, plays its effect and raises its helper event (HLP-092, HLP-093).
 #[test]
-fn t_hlp_10_money_bonus_preserves_balance_and_plays_configured_effect() {
+fn t_hlp_10_t_msg_63_money_bonus_preserves_balance_and_plays_configured_effect() {
     let profile = r#"
 [hlp.money_bonus]
 colour=4281234567
@@ -1664,10 +1808,26 @@ money_bonus=[{times=3,event='money_bonus',key=4}]
 experience_bonus=[{times=4,event='experience_bonus',key=6}]
 "#;
     let popup = children(&[("txt_talk", "text", [8, 5, 320, 35])]);
-    let source = guide_source(&[("quest_popup", &popup)], profile, "", "bind=[]");
+    let inventory = children(&[("text_gold", "text", [8, 5, 160, 25])]);
+    let source = guide_source(
+        &[("quest_popup", &popup), ("inventory", &inventory)],
+        profile,
+        "",
+        "bind=[]",
+    );
     let script = WorldScript::new(OWN)
-        .at(7, ServerMessage::MoneyBonus { id: OWN, times: 3 })
-        .at(40, ServerMessage::ExperienceBonus { id: OWN, times: 4 });
+        .at(
+            2,
+            ServerMessage::Inventory {
+                money: 1250,
+                weight: 0,
+                capacity: 100,
+                areas: vec![],
+                slots: vec![],
+            },
+        )
+        .at(30, ServerMessage::MoneyBonus { id: OWN, times: 3 })
+        .at(63, ServerMessage::ExperienceBonus { id: OWN, times: 4 });
     let (mut front, mut clock, _) = movement_session_from(script, &source, |content| {
         add_quest_table(
             content,
@@ -1675,18 +1835,32 @@ experience_bonus=[{times=4,event='experience_bonus',key=6}]
             "[[row]]\nid=1\nevent='money_bonus'\nkey=4\nspeaker='popup'\ntext='fixture.title'\ntime=1.0\npriority=1\n[[row]]\nid=2\nevent='experience_bonus'\nkey=6\nspeaker='popup'\ntext='fixture.warp'\ntime=1.0\npriority=1",
         );
     });
-    for _ in 0..9 {
-        clock.run(&mut front);
-    }
-    assert_eq!(text_control(&front, "quest_popup", "txt_talk"), "Field work");
-    assert!(
+    let balance = |front: &FrontRuntime| front.hud().unwrap().item_core().copy.money;
+    let shown = |front: &FrontRuntime| {
+        let id = front.ui.windows.named_window("inventory").unwrap();
+        let tree = &front.ui.windows.window(id).unwrap().tree;
+        tree.node(tree.find(["text_gold"]).unwrap()).unwrap().text.clone()
+    };
+    let bonus_line = |front: &FrontRuntime| {
         front
             .hud()
             .unwrap()
             .lines()
             .iter()
             .any(|row| row.text == "Coin multiplier 3" && row.colour == 4281234567)
-    );
+    };
+    crate::run_until(&mut front, &mut clock, |front| balance(front) == 1250);
+    show(&mut front, &mut clock, "inventory");
+    // Before `MoneyBonus`: the balance and the money the inventory shows.
+    assert!(!bonus_line(&front));
+    assert_eq!(balance(&front), 1250);
+    assert_eq!(shown(&front).as_deref(), Some("1,250"));
+    crate::run_until(&mut front, &mut clock, bonus_line);
+    clock.run(&mut front);
+    assert_eq!(text_control(&front, "quest_popup", "txt_talk"), "Field work");
+    // After it: both unchanged.
+    assert_eq!(balance(&front), 1250);
+    assert_eq!(shown(&front).as_deref(), Some("1,250"));
     assert!(
         front
             .take_hud_events()

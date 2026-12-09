@@ -736,3 +736,32 @@ fn eng_121_a_sender_reads_the_pools_figures_without_waiting_for_its_lock() {
     drop(pool);
     assert_eq!(sender.try_stats(), None);
 }
+
+/// ENG-042, ENG-047: a detached task, whose stages hand their output over themselves (a texture or mesh cache's job),
+/// runs as any other but delivers no completion: its result never waits for F3, so it never fills the completion
+/// queue; the other tasks' results are delivered as before, and the detached task is forgotten once done.
+#[test]
+fn eng_042_a_detached_task_runs_and_delivers_no_completion() {
+    let pool = manual(2);
+    let (ran, done) = mpsc::channel();
+    let detached = pool
+        .submit(
+            Task::new(
+                OWNER,
+                TaskClass::High,
+                "detached",
+                Stage::new(move || {
+                    ran.send("ran").unwrap();
+                    Next::done("detached")
+                }),
+            )
+            .detached(),
+        )
+        .unwrap();
+    pool.submit(task(TaskClass::Normal, 0, "delivered")).unwrap();
+    assert_eq!(starts(&pool), ["detached", "delivered"]);
+    assert_eq!(done.try_recv(), Ok("ran"));
+    assert_eq!(pool.stats().results, 1);
+    assert_eq!(drain(&pool), ["delivered"]);
+    assert!(!pool.cancel(detached), "forgotten once done");
+}

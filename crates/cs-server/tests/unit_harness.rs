@@ -236,6 +236,49 @@ async fn tst_004_login_world_list_ticket_and_enter_world() {
     harness.shutdown().await.unwrap();
 }
 
+/// SES-006, Q-1658: a world with `public_host` and `public_port` sends them in its ticket instead
+/// of its bind address and port, and the ticket still enters the world.
+#[tokio::test]
+async fn ses_006_a_world_ticket_carries_the_public_host_and_port_when_set() {
+    let release = synthetic_release::build(&[]);
+    let mut config = config(&release);
+    config.worlds[0].public_host = Some("realm.example.org".into());
+    config.worlds[0].public_port = Some(25101);
+    let harness = Harness::start(config).await.unwrap();
+    let id = seed(&harness, Seed::at("Player", 1, [20.0, 0.0, 4.0])).await;
+
+    let mut login = harness.connect().unwrap();
+    login.hello(hello(Role::Login)).await.unwrap().unwrap();
+    login.login("Player", PASSWORD).await.unwrap().unwrap();
+    let ticket = login.select_server(WORLD).await.unwrap();
+    assert_eq!((ticket.host.as_str(), ticket.port), ("realm.example.org", 25101));
+
+    let mut bot = harness.connect_world(WORLD).unwrap();
+    bot.hello(hello(Role::World)).await.unwrap().unwrap();
+    let characters = bot.ticket(&ticket.ticket).await.unwrap();
+    assert_eq!(characters.slots[0].as_ref().unwrap().id, id.0);
+    harness.shutdown().await.unwrap();
+}
+
+/// SES-004, Q-1666: `HelloOk.registration` is `login.open_registration` on the login role, and
+/// always false on the world role.
+#[tokio::test]
+async fn ses_004_hello_ok_says_whether_open_registration_is_allowed() {
+    let release = synthetic_release::build(&[]);
+    for open in [false, true] {
+        let mut config = config(&release);
+        config.login.open_registration = open;
+        let harness = Harness::start(config).await.unwrap();
+        let mut login = harness.connect().unwrap();
+        let ok = login.hello(hello(Role::Login)).await.unwrap().unwrap();
+        assert_eq!(ok.registration, open, "login role, open_registration = {open}");
+        let mut world = harness.connect_world(WORLD).unwrap();
+        let ok = world.hello(hello(Role::World)).await.unwrap().unwrap();
+        assert!(!ok.registration, "world role, open_registration = {open}");
+        harness.shutdown().await.unwrap();
+    }
+}
+
 /// Port of the movement relay of `t_wld_11_t_msg_05_and_08_relay_latest_movement_and_gate_emotes`.
 #[tokio::test]
 async fn tst_004_movement_is_relayed_to_an_observer_on_stepped_ticks() {

@@ -6,6 +6,7 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use cs_pack_core::{RealmId, ReleaseIdentity};
@@ -18,7 +19,8 @@ use crate::instance::OpenRequest;
 use crate::news::{self, NewsItem};
 use crate::play::{ClientEvent, ClientSpawner};
 use crate::realms::{
-    HttpClient, Launcher, RealmChange, RealmInput, RealmOperationError, RealmRemoval, Refresh, TrustDetails,
+    DefaultRealm, DefaultRealmFetch, DefaultRealmStart, HttpClient, Launcher, RealmChange, RealmInput,
+    RealmOperationError, RealmRefresh, RealmRemoval, Refresh, TrustDetails,
 };
 use crate::settings::{OnPlay, Settings};
 use crate::strings;
@@ -28,8 +30,8 @@ use crate::update::{
     UpdateStep, Worker,
 };
 
-pub const INITIAL_SIZE: (u32, u32) = (960, 600);
-pub const MINIMUM_SIZE: (u32, u32) = (720, 450);
+/// The launcher window's fixed size in logical pixels: it can't be resized or maximized (LCH-044, Q-1660).
+pub const WINDOW_SIZE: (u32, u32) = (960, 600);
 
 pub trait Transport: HttpClient + CrashTransport {}
 impl<T: HttpClient + CrashTransport> Transport for T {}
@@ -253,12 +255,46 @@ enum Pending {
     Settings,
 }
 
+/// The built-in realm's fetch on its own thread (Q-1664). The thread only
+/// reads the network; [`Model::poll`] applies its result on the model's
+/// thread, as it does for an update's [`Job`].
+struct DefaultFetch {
+    fetch: DefaultRealmFetch,
+    // Dropping the handle detaches the thread: it touches no launcher state,
+    // so closing the window never waits for the fetch's timeouts.
+    worker: JoinHandle<Result<Vec<u8>, RealmOperationError>>,
+}
+
+/// The built-in realm this start adds once (LCH-002A) and the client that fetches it.
+struct DefaultRealmSource {
+    url: String,
+    http: Box<dyn HttpClient + Send>,
+}
+
+/// One realm's start-up refresh on its own thread (LCH-011, Q-1665). As with
+/// [`DefaultFetch`], the thread only reads the network and [`Model::poll`]
+/// applies its result. Until then the realm's Play and Update wait.
+struct RefreshFetch {
+    refresh: RealmRefresh,
+    // Dropping the handle detaches the thread (see `DefaultFetch`).
+    worker: JoinHandle<Result<Vec<u8>, RealmOperationError>>,
+}
+
+/// Makes the client for each refresh thread.
+type RefreshClients = Box<dyn Fn() -> Box<dyn HttpClient + Send> + Send>;
+
 pub struct Model<'a> {
     // Drop the update and join its worker before releasing the launcher lock.
     job: Option<Job>,
     launcher: Launcher<'a>,
     system_language: Option<String>,
     build_host: Option<Url>,
+    default_realm: Option<DefaultRealmSource>,
+    default_fetch: Option<DefaultFetch>,
+    refresh_clients: Option<RefreshClients>,
+    // In list order; one thread per realm, so one slow host holds back only its own realm.
+    refreshes: Vec<RefreshFetch>,
+    player_acted: bool,
     selected: Option<RealmId>,
     news: Arc<[NewsItem]>,
     status: Option<Status>,
@@ -286,6 +322,11 @@ impl<'a> Model<'a> {
             launcher,
             system_language,
             build_host,
+            default_realm: None,
+            default_fetch: None,
+            refresh_clients: None,
+            refreshes: Vec::new(),
+            player_acted: false,
             selected: None,
             news: Arc::from([]),
             status: None,
@@ -299,16 +340,33 @@ impl<'a> Model<'a> {
         }
     }
 
+    /// The built-in realm URL this start adds once (LCH-002A) and the client
+    /// that fetches it off the model's thread (Q-1664); the binary passes
+    /// [`crate::realms::compiled_default_realm`] and an [`crate::http::HttpsClient`].
+    pub fn with_default_realm(mut self, url: Option<&str>, http: impl HttpClient + Send + 'static) -> Self {
+        self.default_realm = url.map(|url| DefaultRealmSource {
+            url: url.to_owned(),
+            http: Box::new(http),
+        });
+        self
+    }
+
+    /// The client for LCH-011's start-up refreshes, which run off the model's
+    /// thread (Q-1665); each realm's refresh gets its own clone. The binary
+    /// passes an [`crate::http::HttpsClient`]. Without one, this start
+    /// refreshes no realm.
+    pub fn with_realm_refresh(mut self, http: impl HttpClient + Clone + Send + 'static) -> Self {
+        self.refresh_clients = Some(Box::new(move || Box::new(http.clone())));
+        self
+    }
+
+    /// The realm refreshes and the built-in realm's fetch start here and
+    /// finish in [`Self::poll`], so the window never waits for them (Q-1664,
+    /// Q-1665). Per realm the order stays: its refresh, then its news and
+    /// update check.
     pub fn initialize(&mut self, initial: Option<OpenRequest>, services: &mut Services<'_>) {
-        self.pending.extend(
-            self.launcher
-                .refresh_at_start(services.transport)
-                .into_iter()
-                .filter_map(|(_, outcome)| match outcome {
-                    Ok(Refresh::Confirm(change)) => Some(Pending::Trust(change)),
-                    _ => None,
-                }),
-        );
+        self.start_refreshes(services);
+        self.start_default_realm();
         if let Some(request) = initial {
             self.handle_open(request, services);
         }
@@ -316,6 +374,167 @@ impl<'a> Model<'a> {
             self.launcher.realms().first().map(|realm| realm.id.clone()),
             services,
         );
+    }
+
+    /// LCH-011: start each URL realm's refresh on its own thread. The
+    /// realms listed now are the ones refreshed, so a built-in realm that
+    /// this start adds is not refreshed on it (LCH-002A).
+    fn start_refreshes(&mut self, services: &mut Services<'_>) {
+        let Some(clients) = self.refresh_clients.take() else {
+            return;
+        };
+        for (_, refresh) in self.launcher.start_refreshes() {
+            // A realm whose client runs is not refreshed; the launcher logged it.
+            let Ok(refresh) = refresh else { continue };
+            let request = refresh.clone();
+            let mut http = clients();
+            match thread::Builder::new()
+                .name("launcher-realm-refresh".into())
+                .spawn(move || request.fetch(http.as_mut()))
+            {
+                Ok(worker) => self.refreshes.push(RefreshFetch { refresh, worker }),
+                Err(error) => self.apply_refresh(&refresh, Err(RealmOperationError::Fetch(error)), services),
+            }
+        }
+    }
+
+    /// Wait for every realm's refresh and apply them in list order, for a
+    /// caller without a window; [`Self::poll`] applies each once it has finished.
+    pub fn wait_for_refreshes(&mut self, services: &mut Services<'_>) {
+        for fetch in std::mem::take(&mut self.refreshes) {
+            self.finish_refresh(fetch, services);
+        }
+    }
+
+    /// Wait for realm `id`'s refresh, if it has one outstanding, and apply it.
+    pub fn wait_for_refresh(&mut self, id: &RealmId, services: &mut Services<'_>) {
+        if let Some(index) = self.refreshes.iter().position(|fetch| fetch.refresh.id() == id) {
+            let fetch = self.refreshes.remove(index);
+            self.finish_refresh(fetch, services);
+        }
+    }
+
+    fn finish_refresh(&mut self, fetch: RefreshFetch, services: &mut Services<'_>) {
+        let bytes = fetch
+            .worker
+            .join()
+            .unwrap_or_else(|_| Err(RealmOperationError::Fetch(io::Error::other("the fetch stopped"))));
+        self.apply_refresh(&fetch.refresh, bytes, services);
+    }
+
+    /// LCH-011, Q-1665: a refresh's result arrives while the window is in
+    /// use, and the launcher applies it to the file accepted now: changed
+    /// content is accepted, a change that needs confirmation asks (after any
+    /// dialog already open), and a failure keeps the accepted file and shows
+    /// LCH-044's error line now. The realm's Play and Update then stop
+    /// waiting: if it is selected, its news and update check run, unless its
+    /// confirmation is open.
+    fn apply_refresh(
+        &mut self,
+        refresh: &RealmRefresh,
+        bytes: Result<Vec<u8>, RealmOperationError>,
+        services: &mut Services<'_>,
+    ) {
+        let id = refresh.id();
+        match self.launcher.finish_refresh(refresh, bytes) {
+            Ok(Refresh::Confirm(change)) => self.pending.push_back(Pending::Trust(change)),
+            Ok(Refresh::Updated | Refresh::Unchanged) => {}
+            Err(error) => {
+                let label = self
+                    .launcher
+                    .realms()
+                    .iter()
+                    .find(|record| &record.id == id)
+                    .map_or_else(|| id.to_string(), |record| record.label.clone());
+                let reason = self.realm_error_reason(&error);
+                self.notice = Some(strings::message(
+                    self.language(),
+                    "launcher.realm.refresh_error",
+                    &[("realm", &label), ("reason", &reason)],
+                ));
+            }
+        }
+        if self.selected.as_ref() == Some(id) {
+            self.selected_ready(services);
+        }
+    }
+
+    fn refreshing(&self, id: &RealmId) -> bool {
+        self.refreshes.iter().any(|fetch| fetch.refresh.id() == id)
+    }
+
+    /// LCH-002A: start the built-in realm's fetch on its own thread.
+    fn start_default_realm(&mut self) {
+        let Some(DefaultRealmSource { url, mut http }) = self.default_realm.take() else {
+            return;
+        };
+        let fetch = match self.launcher.start_default_realm(Some(&url)) {
+            Ok(DefaultRealmStart::Fetch(fetch)) => fetch,
+            Ok(DefaultRealmStart::Done(_)) => return,
+            Err(error) => {
+                self.default_realm_failed(&error);
+                return;
+            }
+        };
+        let request = fetch.clone();
+        match thread::Builder::new()
+            .name("launcher-default-realm".into())
+            .spawn(move || request.fetch(http.as_mut()))
+        {
+            Ok(worker) => self.default_fetch = Some(DefaultFetch { fetch, worker }),
+            Err(error) => self.default_realm_failed(&RealmOperationError::Fetch(error)),
+        }
+    }
+
+    /// Wait for the built-in realm's fetch and apply it, for a caller without
+    /// a window; [`Self::poll`] applies it once the fetch has finished.
+    pub fn wait_for_default_realm(&mut self, services: &mut Services<'_>) {
+        if let Some(fetch) = self.default_fetch.take() {
+            self.finish_default_realm(fetch, services);
+        }
+    }
+
+    /// LCH-002A, Q-1664: the fetch's result arrives while the window is in
+    /// use. Success adds the realm through [`Launcher::accept_realm`] and
+    /// records it, or records an ID the player already listed, by its link
+    /// or otherwise. The realm is then selected only if nothing is selected
+    /// or the player has not acted in the window yet on this start. Once they
+    /// have (chosen a realm, started an update or play, opened a dialog), the
+    /// selection is theirs and stays: the realm joins the end of the list,
+    /// and the selection never moves away from a realm that is updating or
+    /// running. A failure shows LCH-044's error line now, for this start
+    /// only; the other realms and the UI carry on.
+    fn finish_default_realm(&mut self, fetch: DefaultFetch, services: &mut Services<'_>) {
+        let bytes = fetch
+            .worker
+            .join()
+            .unwrap_or_else(|_| Err(RealmOperationError::Fetch(io::Error::other("the fetch stopped"))));
+        match self.launcher.finish_default_realm(&fetch.fetch, bytes) {
+            Ok(DefaultRealm::Added(id)) => {
+                if self.selected.is_none() || !self.player_acted {
+                    self.select(Some(id), services);
+                }
+            }
+            Ok(DefaultRealm::NotConfigured | DefaultRealm::AlreadyAdded) => {}
+            Err(error) => self.default_realm_failed(&error),
+        }
+    }
+
+    fn realm_error_reason(&self, error: &RealmOperationError) -> String {
+        match error {
+            RealmOperationError::Fetch(error) => error.to_string(),
+            RealmOperationError::File(error) => error.to_string(),
+            _ => self.text(error.string_id()).to_owned(),
+        }
+    }
+
+    fn default_realm_failed(&mut self, error: &RealmOperationError) {
+        let reason = self.realm_error_reason(error);
+        self.notice = Some(strings::message(
+            self.language(),
+            "launcher.realm.default_error",
+            &[("reason", &reason)],
+        ));
     }
 
     pub fn record_launcher_update(&mut self, result: &Result<SelfUpdate, UpdateError>) {
@@ -397,6 +616,18 @@ impl<'a> Model<'a> {
         {
             self.finish_update(job);
         }
+        if self
+            .default_fetch
+            .as_ref()
+            .is_some_and(|fetch| fetch.worker.is_finished())
+            && let Some(fetch) = self.default_fetch.take()
+        {
+            self.finish_default_realm(fetch, services);
+        }
+        while let Some(index) = self.refreshes.iter().position(|fetch| fetch.worker.is_finished()) {
+            let fetch = self.refreshes.remove(index);
+            self.finish_refresh(fetch, services);
+        }
         for event in self.launcher.poll_clients() {
             match event {
                 ClientEvent::Exited { realm, crash, .. } => {
@@ -453,6 +684,7 @@ impl<'a> Model<'a> {
     }
 
     pub fn dispatch(&mut self, action: Action, services: &mut Services<'_>) {
+        self.player_acted = true;
         match action {
             Action::Open(request) => {
                 self.show();
@@ -461,8 +693,7 @@ impl<'a> Model<'a> {
             }
             Action::CloseWindow => {
                 self.cancel_update();
-                self.window_open = false;
-                self.window_action = Some(WindowAction::Close);
+                self.close_window();
                 return;
             }
             _ => {}
@@ -626,6 +857,7 @@ impl<'a> Model<'a> {
         if let Some(Pending::Trust(change)) = self.pending.pop_front()
             && self.selected.as_ref() == Some(change.id())
             && !self.trust_pending()
+            && !self.refreshing(change.id())
             && self.status.is_none()
         {
             self.refresh_news(services);
@@ -682,7 +914,13 @@ impl<'a> Model<'a> {
         self.status = None;
         self.news = Arc::from([]);
         self.selected = id;
-        if !self.trust_pending() {
+        self.selected_ready(services);
+    }
+
+    /// The selected realm's news and update check, once nothing it waits for
+    /// is left: its confirmation or its start-up refresh (Q-1665).
+    fn selected_ready(&mut self, services: &mut Services<'_>) {
+        if !self.trust_pending() && self.selected.as_ref().is_none_or(|id| !self.refreshing(id)) {
             self.refresh_news(services);
             self.ensure_check();
         }
@@ -711,10 +949,11 @@ impl<'a> Model<'a> {
         }
     }
 
+    /// Neither running nor waiting for its start-up refresh (Q-1665).
     fn realm_idle(&self) -> bool {
         self.selected
             .as_ref()
-            .is_some_and(|id| !self.launcher.is_running(id))
+            .is_some_and(|id| !self.launcher.is_running(id) && !self.refreshing(id))
     }
 
     fn begin(&mut self, operation: Operation) {
@@ -800,13 +1039,10 @@ impl<'a> Model<'a> {
                 if let Some(Status::Ready(ready)) = self.status.take() {
                     self.status = Some(Status::Running(ready));
                 }
-                self.window_action = Some(match window {
-                    OnPlay::Minimise => WindowAction::Minimise,
-                    OnPlay::Close => {
-                        self.window_open = false;
-                        WindowAction::Close
-                    }
-                });
+                match window {
+                    OnPlay::Minimise => self.window_action = Some(WindowAction::Minimise),
+                    OnPlay::Close => self.close_window(),
+                }
             }
             Err(error) => self.failed(error, Operation::Check, UpdateStep::Client),
         }
@@ -856,10 +1092,7 @@ impl<'a> Model<'a> {
         })();
         self.record_launcher_update(&result);
         match result {
-            Ok(SelfUpdate::Restarted(_)) => {
-                self.window_open = false;
-                self.window_action = Some(WindowAction::Close);
-            }
+            Ok(SelfUpdate::Restarted(_)) => self.close_window(),
             Err(error) => tracing::warn!(%error, "launcher update retry failed"),
             _ => {}
         }
@@ -873,6 +1106,18 @@ impl<'a> Model<'a> {
         if let Some(Pending::Crash { error, .. }) = self.pending.front_mut() {
             *error = Some(message);
         }
+    }
+
+    /// Closing the window ends this start's built-in realm fetch and realm
+    /// refreshes: their results are dropped unread, so nothing is written
+    /// after shutdown begins, and with no record written the next start
+    /// fetches the built-in realm again (LCH-002A). The realms keep their
+    /// accepted files and stop waiting (Q-1665).
+    fn close_window(&mut self) {
+        self.default_fetch = None;
+        self.refreshes.clear();
+        self.window_open = false;
+        self.window_action = Some(WindowAction::Close);
     }
 
     fn show(&mut self) {
@@ -1010,7 +1255,12 @@ impl Model<'_> {
                     retry = operation.is_some();
                     ButtonState::Unavailable
                 }
-                _ => ButtonState::Checking,
+                _ => {
+                    if self.refreshing(id) {
+                        detail = Some(self.text("launcher.realm.refreshing").into());
+                    }
+                    ButtonState::Checking
+                }
             }
         };
         Some(ButtonView {

@@ -234,6 +234,7 @@ fn gst_195_login_world_handoff_and_quit_use_encoded_messages() {
             release_hash: vec![0x1a; 32],
             motd: None,
             extensions: vec![],
+            registration: true,
         })
     };
     use SessionRole::{Login, World};
@@ -437,4 +438,86 @@ fn gst_195_login_world_handoff_and_quit_use_encoded_messages() {
         ]
     );
     assert_eq!(front.state().exit_code, Some(0));
+}
+
+/// ENG-094: F8's batch reaches each connection's outbound queue for the network thread in one piece and in the order
+/// it was produced; the part for a role without a connection is refused message by message.
+#[test]
+fn eng_094_a_batch_reaches_the_outbound_queue_whole_and_in_order() {
+    use std::sync::Arc;
+
+    use super::{
+        Shared,
+        mapping::{DroppedMessages, front_request, m10_request, world_request},
+        queues::{Forward, Handed, NetConfig},
+    };
+    use crate::{
+        front::{
+            messages::{ClientMessage, SessionRole},
+            session::{Destination, OutboxMessage, SessionPort as _},
+        },
+        session::{
+            m10,
+            messages::{ChatChannel, ClientMessage as WorldRequest},
+        },
+    };
+
+    let mut port = super::NetSessionPort::new(realm_tls(&[[7; 32]], false, "127.0.0.1").unwrap()).unwrap();
+    // A world connection's queues, never handed to the network thread, so that the test reads what was queued.
+    let shared = Arc::new(Shared::new(&NetConfig::default()));
+    let (cancel, _cancelled) = tokio::sync::oneshot::channel();
+    port.world = Some(super::RolePort {
+        shared: Arc::clone(&shared),
+        _cancel: cancel,
+    });
+    let chat = WorldRequest::ChatSend {
+        channel: ChatChannel::Say,
+        to: None,
+        text: "hello".into(),
+    };
+    let answer = m10::ClientMessage::NpcAnswer {
+        token: 4,
+        choice: 1,
+        pick: None,
+    };
+    let batch = vec![
+        OutboxMessage::World(WorldRequest::Target { target: Some(9) }),
+        OutboxMessage::M10(answer.clone()),
+        OutboxMessage::Front(SessionRole::Login, ClientMessage::ServerListRequest),
+        OutboxMessage::World(chat.clone()),
+        OutboxMessage::Front(SessionRole::World, ClientMessage::Logout),
+    ];
+    let results = port.send_batch(batch);
+    let answers: Vec<_> = results
+        .iter()
+        .map(|(destination, result)| (*destination, result.is_ok()))
+        .collect();
+    assert_eq!(
+        answers,
+        [
+            (Destination::World, true),
+            (Destination::World, true),
+            (Destination::Front(SessionRole::Login), false),
+            (Destination::World, true),
+            (Destination::Front(SessionRole::World), true),
+        ]
+    );
+    let mut queued = Vec::new();
+    shared.send().forward(|batch| {
+        let taken = vec![Forward::Queued; batch.len()];
+        queued.extend(batch);
+        Handed {
+            taken,
+            rest: Vec::new(),
+        }
+    });
+    let dropped = &mut DroppedMessages::default();
+    let expected = vec![
+        world_request(WorldRequest::Target { target: Some(9) }, dropped).unwrap(),
+        m10_request(answer),
+        world_request(chat, dropped).unwrap(),
+        front_request(ClientMessage::Logout, dropped).unwrap(),
+    ];
+    assert_eq!(queued, expected);
+    port.shutdown();
 }

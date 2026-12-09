@@ -12,10 +12,7 @@ use cs_formats::{
     layout::{ButtonMode, LayoutNode, NodeKind},
     table::{KeyRef, Table, Value},
 };
-use cs_profile::engine::{
-    front::screen_path,
-    helper::{HelpMenu, TOPICS},
-};
+use cs_profile::engine::helper::{HelpMenu, TOPICS};
 use cs_ui::{NodeId, UiEvent, UiFrame, controls::ControlState, tree::UiTree, windows::WindowId};
 
 use crate::front::{FrontContent, FrontRuntime, Screen};
@@ -89,22 +86,14 @@ struct Controls {
 }
 
 impl Controls {
+    /// The roles resolve as the window's binding list binds them, so a control is found exactly when the missing
+    /// control report and LAY-060 leave it out: the `ids` entry, else the `profile/ui/screens.toml` path (GST-012),
+    /// else the canonical ID.
     fn find(content: &FrontContent, tree: &UiTree, hud: Option<&crate::hud::Hud>, nation: u32) -> Self {
         let resolve = |role| {
-            hud.and_then(|hud| hud.m10_control(WINDOW, role))
-                .or_else(|| {
-                    crate::m10::resolve_control_for_nation(&content.profile, tree, WINDOW, role, nation)
-                })
-                .or_else(|| {
-                    let remap = crate::m10::control_binding(&content.profile, WINDOW)
-                        .and_then(|binding| crate::m10::field(binding, "ids"))
-                        .and_then(|ids| crate::m10::field(ids, role));
-                    if matches!(remap, Some(cs_profile::ProfileValue::Record(_))) {
-                        return None;
-                    }
-                    let path = screen_path(&content.profile, WINDOW, role)?;
-                    tree.find(path.split('/'))
-                })
+            hud.and_then(|hud| hud.m10_control(WINDOW, role)).or_else(|| {
+                crate::m10::resolve_control_for_nation(&content.profile, tree, WINDOW, role, nation)
+            })
         };
         Self {
             tree: resolve("tree_help"),
