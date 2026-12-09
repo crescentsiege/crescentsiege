@@ -336,6 +336,9 @@ struct State<'a> {
     phase: SessionState,
     advertised: Option<ProtocolVersion>,
     wrong_state_requests: &'a AtomicU64,
+    /// Whether `ReturnToCharacterSelect` went out in `entering` (a first zone that failed to load, ZON-091), so the
+    /// `CharacterList` answering it is accepted there. Cleared once the connection leaves `entering`.
+    entering_return: bool,
 }
 
 impl<'a> State<'a> {
@@ -345,6 +348,7 @@ impl<'a> State<'a> {
             phase: SessionState::Hello,
             advertised: None,
             wrong_state_requests,
+            entering_return: false,
         }
     }
 
@@ -388,6 +392,11 @@ impl<'a> State<'a> {
             }
             if let ClientMessage::Hello(message) = &message {
                 hello = Some((batch.len(), message.protocol));
+            }
+            if matches!(message, ClientMessage::ReturnToCharacterSelect(_))
+                && self.phase == SessionState::Entering
+            {
+                self.entering_return = true;
             }
             reliable.push(transport.is_reliable(&message));
             batch.push(message);
@@ -448,11 +457,7 @@ impl<'a> State<'a> {
         handle: &ConnectionHandle<ClientMessage>,
         message: ServerMessage,
     ) -> Result<Option<SessionEvent>, DisconnectReason> {
-        let previous = self.phase;
-        if let Some(next) = state_after_server_message(message.id(), self.role) {
-            self.phase = next;
-        }
-        if !self.valid_message(&message, previous) {
+        if !self.advance(&message) {
             tracing::debug!(message_id = message.id(), state = ?self.phase, "server message in wrong state");
             return Err(DisconnectReason::ProtocolError);
         }
@@ -475,6 +480,20 @@ impl<'a> State<'a> {
         })
     }
 
+    /// Moves the connection to the state `message` starts (SES-030), then checks the message against it: whether it
+    /// is valid there and after the state it left (MSG-003).
+    fn advance(&mut self, message: &ServerMessage) -> bool {
+        let previous = self.phase;
+        if let Some(next) = state_after_server_message(message.id(), self.role) {
+            self.phase = next;
+        }
+        let valid = self.valid_message(message, previous);
+        if self.phase != SessionState::Entering {
+            self.entering_return = false;
+        }
+        valid
+    }
+
     fn valid_message(&self, message: &ServerMessage, previous: SessionState) -> bool {
         use SessionState::*;
         if !cs_proto::server_message_info(message.id()).is_some_and(|info| info.states.contains(&self.phase))
@@ -484,8 +503,11 @@ impl<'a> State<'a> {
         match message {
             ServerMessage::HelloOk(_) => previous == Hello,
             ServerMessage::LoginOk(_) => previous == Login,
+            // A return from `zone_loading` or `entering` answers a zone that failed to load (ZON-091, MSG-003, Q-1684,
+            // Q-1686); from `entering` only once the client sent it there.
             ServerMessage::CharacterList(_) => {
-                matches!(previous, Ticket | CharacterSelect | InWorld)
+                matches!(previous, Ticket | CharacterSelect | InWorld | ZoneLoading)
+                    || previous == Entering && self.entering_return
             }
             ServerMessage::EnterWorld(_) => previous == CharacterSelect,
             ServerMessage::ZoneEntered(_) => matches!(previous, Entering | ZoneLoading),

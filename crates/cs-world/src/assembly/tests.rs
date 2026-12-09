@@ -330,3 +330,45 @@ fn t_eng_03_zone_stars_are_the_same_whatever_was_drawn_before_entering() {
     assert_eq!(stars(&entered), stars(&fresh));
     assert_ne!(stars(&load(None, 78)), stars(&fresh), "the stars follow the seed");
 }
+
+// T-ENG-03 (ENG-100): the environment's draws follow `effects.seed`: two loads with the same seed give the same
+// stars and weather particles, and another seed gives others.
+#[test]
+fn t_eng_03_environment_draws_follow_the_seed() {
+    let profile = Profile::defaults(
+        &engine::profile_schema().unwrap(),
+        &engine::engine_tables().unwrap(),
+    );
+    let zones = held_zones(&profile);
+    let row = zones.get(1u32).unwrap();
+    let camera = environment::Camera::default();
+    let run = |seed| {
+        let asset = EnvironmentAsset::load(&row, &profile, |_, _| {
+            Ok(include_bytes!("../../../cs-testdata/fixtures/world/synthetic.csenv").to_vec())
+        })
+        .unwrap();
+        let mut state = WorldEnvironment::load(asset, &row, camera, None, seed).unwrap();
+        state
+            .set_weather(WeatherState {
+                preset: 3,
+                intensity: 70.0,
+            })
+            .unwrap();
+        let mut now = 0.0;
+        for _ in 0..20 {
+            now += 0.1;
+            state.advance(now, camera).unwrap();
+        }
+        let frame = state.runtime.frame(512.0);
+        (frame.stars.to_vec(), frame.particle_origins().collect::<Vec<_>>())
+    };
+    let (stars, particles) = run(77);
+    assert!(!particles.is_empty(), "the weather drew particles");
+    assert_eq!(run(77), (stars.clone(), particles.clone()));
+    let (other_stars, other_particles) = run(78);
+    assert_ne!(other_stars, stars, "the stars follow the seed");
+    assert_ne!(
+        other_particles, particles,
+        "the weather particles follow the seed"
+    );
+}

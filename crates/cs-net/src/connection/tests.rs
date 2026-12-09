@@ -849,3 +849,83 @@ async fn net_031_first_message_within_5_s_and_login_within_30_s_of_connecting() 
         }
     }
 }
+
+/// LIM-004, LIM-010 (Q-1685): a frame over the limit, a frame that does not decode and an unknown
+/// message ID each tell the malformed frame hook once, with the connection's addresses, so the
+/// forwarded client takes the strike. A frame cut short by the peer closing and a pre-decode
+/// hook's own protocol error (the session's state check) do not.
+#[tokio::test(start_paused = true)]
+async fn lim_004_oversized_and_undecodable_frames_call_the_malformed_frame_hook_and_nothing_else_does() {
+    let forwarded = PeerAddresses {
+        client: std::net::SocketAddr::from(([198, 51, 100, 7], 40000)),
+        transport: std::net::SocketAddr::from(([127, 0, 0, 2], 50000)),
+    };
+    let login = ClientMessage::Login(Login {
+        account: String::new(),
+        password: String::new(),
+    })
+    .id();
+    let refused = ClientMessage::ServerListRequest(ServerListRequest {});
+    let refused_id = refused.id();
+    let unknown = (1..=u16::MAX)
+        .find(|id| !ClientMessage::IDS.contains(id) && !crate::is_extension_id(*id))
+        .unwrap();
+    let mut oversized = 1_000_000_u32.to_le_bytes().to_vec();
+    oversized.extend_from_slice(&[0, 1, 2, 3]);
+    let whole = encode_client(&hello()).unwrap();
+    let cut_short = whole[..whole.len() - 2].to_vec();
+    let cases = [
+        ("oversized", oversized, false, 1),
+        (
+            "undecodable",
+            client_frame(login, b"\x00\x00\xff\x00short"),
+            false,
+            1,
+        ),
+        ("unknown message ID", client_frame(unknown, &[]), false, 1),
+        (
+            "refused by the pre-decode hook",
+            encode_client(&refused).unwrap(),
+            false,
+            0,
+        ),
+        ("cut short by the peer", cut_short, true, 0),
+    ];
+    for (name, bytes, then_close, calls) in cases {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = seen.clone();
+        let config = ConnectionConfig {
+            on_malformed_frame: Some(Arc::new(move |peer| record.lock().unwrap().push(peer))),
+            ..ConnectionConfig::default()
+        };
+        let (stream, peer) = duplex(4096);
+        let mut peer = Some(peer);
+        let (_handle, mut inbound) =
+            start::<_, ClientMessage, ServerMessage>(stream, config, forwarded, None, [None, None], false)
+                .split_hooks(
+                    Some(Box::new(move |id, _| {
+                        if id == refused_id {
+                            crate::PreDecodeDecision::ProtocolError
+                        } else {
+                            crate::PreDecodeDecision::Accept
+                        }
+                    })),
+                    None,
+                );
+        peer.as_mut().unwrap().write_all(&bytes).await.unwrap();
+        if then_close {
+            peer = None;
+        }
+        assert!(
+            matches!(
+                inbound.recv().await,
+                Some(Event::Closed {
+                    reason: DisconnectReason::ProtocolError
+                })
+            ),
+            "{name}"
+        );
+        assert_eq!(*seen.lock().unwrap(), vec![forwarded; calls], "{name}");
+        drop(peer);
+    }
+}

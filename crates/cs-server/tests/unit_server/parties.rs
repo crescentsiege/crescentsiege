@@ -499,6 +499,229 @@ async fn nqs_062_064_declines_zone_change_grace_and_expiry() {
     world.end().await;
 }
 
+/// MSG-003, ZON-091, NQS-064 (Q-1684): with the default `zone_change` a member changing zone
+/// stays in its party while the next zone loads, shown online in that zone. A member whose
+/// zone fails to load sends `ReturnToCharacterSelect` in `zone_loading`: it gets `CharacterList`
+/// with no `ZoneEntered` first, and the party sees it go offline (`PartyMemberInfo` offline, no
+/// entity) as after a return from the world. It is saved in the zone it was loading, can select
+/// the character again at once, enters that zone and gets its party back, shown online again.
+#[tokio::test]
+async fn zon_091_party_member_released_while_loading_a_zone_goes_offline_and_returns() {
+    let _timed = Timed::start("zon_091_party");
+    let world = party_world(party_content("", "[party]\ninvite_interval=0.0")).await;
+    let players = [
+        Player::at("Chief", 1),
+        Player {
+            gm: true,
+            ..Player::at("Traveller", 1)
+        },
+    ];
+    let ids = seed(&world, &players).await;
+    let (mut chief, _, _) = world.join("Chief", ids[0]).await;
+    let (mut traveller, _, _) = world.join("Traveller", ids[1]).await;
+    form(&mut chief, &mut traveller, [ids[0], ids[1]], "Traveller").await;
+
+    zone_change(&mut traveller, 2).await;
+    let loading = message(&mut chief, |message| match message {
+        ServerMessage::PartyMemberInfo(info) if info.member == ids[1].0 && info.entity.is_none() => {
+            Some(info)
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!((loading.online, loading.zone), (true, 2), "{loading:?}");
+
+    traveller
+        .send(ClientMessage::ReturnToCharacterSelect(ReturnToCharacterSelect {}))
+        .unwrap();
+    let before = until(&mut traveller, |message| {
+        matches!(message, ServerMessage::CharacterList(_))
+    })
+    .await;
+    assert!(
+        !before
+            .iter()
+            .any(|message| matches!(message, ServerMessage::ZoneEntered(_))),
+        "{before:?}"
+    );
+    assert_eq!(member_online(&mut chief, ids[1], false).await.entity, None);
+    assert_eq!(world.saved(ids[1]).await.zone, 2);
+
+    let entry = traveller.select_character(ids[1].0).await.unwrap();
+    assert_eq!(entry.zone, 2);
+    traveller.zone_ready(2).await.unwrap();
+    party_copy(&mut traveller, &[ids[0], ids[1]]).await;
+    // Back online in zone 2; the chief, in zone 1, is shown no entity for it (NQS-064).
+    let online = member_online(&mut chief, ids[1], true).await;
+    assert_eq!((online.zone, online.entity), (2, None));
+    world.end().await;
+}
+
+/// MSG-003, ZON-091, NQS-064 (Q-1686): a member that returned to character selection and
+/// selects its character again is shown online to its party while it enters, before its first
+/// zone is ready. Its first zone fails to load and it sends `ReturnToCharacterSelect` in
+/// `entering`: it gets `CharacterList` at once, with no `ZoneEntered` or party copy first, and
+/// the party sees it go offline again (`PartyMemberInfo` offline, no entity). It is saved
+/// unmoved, can select the character again at once, enters normally and gets its party back,
+/// shown online in the chief's zone with its entity.
+#[tokio::test]
+async fn zon_091_party_member_released_while_entering_goes_offline_and_returns() {
+    let _timed = Timed::start("zon_091_party_entering");
+    let world = party_world(party_content("", "[party]\ninvite_interval=0.0")).await;
+    let players = [Player::at("Chief", 1), Player::at("Returner", 1)];
+    let ids = seed(&world, &players).await;
+    let (mut chief, _, _) = world.join("Chief", ids[0]).await;
+    let (mut returner, _, _) = world.join("Returner", ids[1]).await;
+    form(&mut chief, &mut returner, [ids[0], ids[1]], "Returner").await;
+
+    // Back at character selection, still a member while offline.
+    let leave = ClientMessage::ReturnToCharacterSelect(ReturnToCharacterSelect {});
+    returner.send(leave.clone()).unwrap();
+    until(&mut returner, |message| {
+        matches!(message, ServerMessage::CharacterList(_))
+    })
+    .await;
+    member_online(&mut chief, ids[1], false).await;
+
+    // Selected again: shown online while it enters, with no entity yet.
+    let entering = returner.select_character(ids[1].0).await.unwrap();
+    assert_eq!((entering.zone, entering.position), (1, players[1].position));
+    let shown = member_online(&mut chief, ids[1], true).await;
+    assert_eq!((shown.zone, shown.entity), (1, None));
+
+    returner.send(leave).unwrap();
+    let before = until(&mut returner, |message| {
+        matches!(message, ServerMessage::CharacterList(_))
+    })
+    .await;
+    assert!(
+        !before.iter().any(|message| matches!(
+            message,
+            ServerMessage::ZoneEntered(_) | ServerMessage::PartyInfo(_) | ServerMessage::LogoutCountdown(_)
+        )),
+        "{before:?}"
+    );
+    assert_eq!(member_online(&mut chief, ids[1], false).await.entity, None);
+    let saved = world.saved(ids[1]).await;
+    assert_eq!((saved.zone, saved.position), (1, players[1].position));
+
+    let entry = returner.select_character(ids[1].0).await.unwrap();
+    assert_eq!((entry.zone, entry.position), (1, players[1].position));
+    returner.zone_ready(1).await.unwrap();
+    party_copy(&mut returner, &[ids[0], ids[1]]).await;
+    // Shown online while it enters again, then with its entity once it is in the zone.
+    let online = message(&mut chief, |message| match message {
+        ServerMessage::PartyMemberInfo(info)
+            if info.member == ids[1].0 && info.online && info.entity.is_some() =>
+        {
+            Some(info)
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(online.zone, 1, "{online:?}");
+    world.end().await;
+}
+
+/// `bot`'s `ZoneChange` to `zone` after the GM command, read; the zone is left loading.
+async fn zone_change(bot: &mut Bot, zone: u16) {
+    bot.gm_command(&format!("zone {zone}")).unwrap();
+    let change = message(bot, |message| match message {
+        ServerMessage::ZoneChange(change) => Some(change),
+        _ => None,
+    })
+    .await;
+    assert_eq!(change.zone, zone);
+}
+
+/// The next `PartyMemberInfo` about `member` that `bot` is sent with `online`.
+async fn member_online(bot: &mut Bot, member: CharId, online: bool) -> cs_bot::proto::PartyMemberInfo {
+    message(bot, |message| match message {
+        ServerMessage::PartyMemberInfo(info) if info.member == member.0 && info.online == online => {
+            Some(info)
+        }
+        _ => None,
+    })
+    .await
+}
+
+/// SRV-011, SES-015, ZON-091 (Q-1684), on a database file: two members change zone while
+/// storage is busy, so each transfer's own save cannot complete, and each returns to character
+/// selection from `zone_loading`. Each is released at once (its party sees it go offline) while
+/// its save waits for storage. One waits for its `CharacterList`, which comes once storage is
+/// free; the other disconnects before storage is free, and its account is released only once its
+/// save is done. Both are saved in the zone they were loading and can be selected again.
+#[tokio::test]
+async fn zon_091_release_while_loading_saves_through_busy_storage_and_a_disconnect() {
+    let _timed = Timed::start("zon_091_busy_storage");
+    let work = tempfile::tempdir().unwrap();
+    let db = work.path().join("cs.db");
+    let world = World::start_on_file(
+        party_content("", "[party]\ninvite_interval=0.0"),
+        |config| {
+            config.worlds[0].simulation_seed = Some(20);
+            config.worlds[0].save_retry.initial = Duration::from_millis(30);
+            config.storage.busy_timeout = Duration::from_millis(30);
+            // A busy write fails back to the session at once, which retries it (SRV-011).
+            config.storage.task.max_write_retries = 0;
+        },
+        &db,
+    )
+    .await;
+    let players = [
+        Player::at("Chief", 1),
+        Player {
+            gm: true,
+            ..Player::at("Returner", 1)
+        },
+        Player {
+            gm: true,
+            ..Player::at("Leaver", 1)
+        },
+    ];
+    let ids = seed(&world, &players).await;
+    let (mut chief, _, _) = world.join("Chief", ids[0]).await;
+    let (mut returner, _, _) = world.join("Returner", ids[1]).await;
+    let (mut leaver, _, _) = world.join("Leaver", ids[2]).await;
+    form(&mut chief, &mut returner, [ids[0], ids[1]], "Returner").await;
+    join(&mut chief, &mut leaver, ids[0], &ids, "Leaver").await;
+
+    let busy = rusqlite::Connection::open(&db).unwrap();
+    busy.execute_batch("BEGIN IMMEDIATE").unwrap();
+    zone_change(&mut returner, 2).await;
+    zone_change(&mut leaver, 2).await;
+    let leave = ClientMessage::ReturnToCharacterSelect(ReturnToCharacterSelect {});
+    returner.send(leave.clone()).unwrap();
+    member_online(&mut chief, ids[1], false).await;
+    leaver.send(leave).unwrap();
+    member_online(&mut chief, ids[2], false).await;
+    drop(leaver);
+    busy.execute_batch("ROLLBACK").unwrap();
+
+    let before = until(&mut returner, |message| {
+        matches!(message, ServerMessage::CharacterList(_))
+    })
+    .await;
+    assert!(
+        !before
+            .iter()
+            .any(|message| matches!(message, ServerMessage::ZoneEntered(_))),
+        "{before:?}"
+    );
+    assert_eq!(world.saved(ids[1]).await.zone, 2);
+    let entry = returner.select_character(ids[1].0).await.unwrap();
+    assert_eq!(entry.zone, 2);
+    returner.zone_ready(2).await.unwrap();
+
+    // The account is released only once the save is done.
+    let mut leaver = world.relogged("Leaver").await;
+    assert_eq!(world.saved(ids[2]).await.zone, 2);
+    let entry = leaver.select_character(ids[2].0).await.unwrap();
+    assert_eq!(entry.zone, 2);
+    leaver.zone_ready(2).await.unwrap();
+    world.end().await;
+}
+
 fn chat(bot: &Bot, text: &str) {
     bot.send_chat(ChatSend {
         channel: ChatChannel::Party,

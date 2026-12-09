@@ -109,6 +109,9 @@ impl Wars {
     }
 
     pub(crate) async fn tick(&self, ctx: &Context<'_>) {
+        if self.stopping() {
+            return;
+        }
         let Some(world) = self.worlds.get(&ctx.world) else {
             return;
         };

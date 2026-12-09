@@ -11,11 +11,14 @@ use std::{
 };
 
 use cs_net::{BatchError, BatchFull, BatchSent, ConnectionConfig, Event, PeerAddresses, testing};
-use cs_proto::{ClientMessage, Logout, Role, ServerListRequest, SessionState, Target};
+use cs_proto::{
+    CharacterList, ClientMessage, Logout, ReturnToCharacterSelect, Role, ServerListRequest, ServerMessage,
+    SessionState, Target,
+};
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 
 use super::{BatchTransport, State, transport_config};
-use crate::net::queues::{NetConfig, SendQueue};
+use crate::net::queues::{Forward, NetConfig, SendQueue};
 
 /// The frame bytes the tests give every message.
 const BYTES: usize = 16;
@@ -110,6 +113,57 @@ fn offer_all(queue: &mut SendQueue<ClientMessage>, messages: impl IntoIterator<I
 
 fn wrong_state_count(counter: &AtomicU64) -> u64 {
     counter.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// ZON-091, MSG-003 (Q-1684, Q-1686): a zone that failed to load is left from `zone_loading`, or from `entering` when
+/// it is the first zone after `EnterWorld`. `ReturnToCharacterSelect` goes out in both, as in play, and the
+/// `CharacterList` answering it is accepted; after `entering` only once the request went out there. `Logout` stays a
+/// request of play only.
+#[test]
+fn zon_091_return_to_character_select_goes_out_in_zone_loading_and_its_list_is_accepted() {
+    let wrong_state = AtomicU64::new(0);
+    let back = ClientMessage::ReturnToCharacterSelect(ReturnToCharacterSelect {});
+    let mut state = State::new(Role::World, &wrong_state);
+    for (phase, admitted) in [
+        (SessionState::InWorld, true),
+        (SessionState::ZoneLoading, true),
+        (SessionState::Entering, true),
+        (SessionState::CharacterSelect, false),
+    ] {
+        state.phase = phase;
+        assert_eq!(state.admits(&back, false), admitted, "{phase:?}");
+    }
+    for phase in [SessionState::ZoneLoading, SessionState::Entering] {
+        state.phase = phase;
+        assert!(!state.admits(&logout(), false), "{phase:?}");
+    }
+
+    let list = ServerMessage::CharacterList(CharacterList { slots: Vec::new() });
+    // The list moves the connection to `character_select` before it is checked (SES-030).
+    state.phase = SessionState::CharacterSelect;
+    for (previous, valid) in [
+        (SessionState::InWorld, true),
+        (SessionState::ZoneLoading, true),
+        (SessionState::Entering, false),
+    ] {
+        assert_eq!(state.valid_message(&list, previous), valid, "{previous:?}");
+    }
+
+    // In `entering`, the list is accepted once the request went out there, and only for that request.
+    let transport = FakeTransport::new(8);
+    state.phase = SessionState::Entering;
+    assert!(!state.advance(&list), "a list nothing asked for in entering");
+    state.phase = SessionState::Entering;
+    let handed = state.send_batch(&transport, vec![back.clone()]);
+    assert_eq!(handed.taken, [Forward::Queued]);
+    assert!(
+        state.advance(&list),
+        "the list answering the return from entering"
+    );
+    assert_eq!(state.phase, SessionState::CharacterSelect);
+    state.phase = SessionState::Entering;
+    assert!(!state.advance(&list), "a second list after the answered return");
+    assert_eq!(wrong_state_count(&wrong_state), 0);
 }
 
 /// ENG-094: everything waiting for a connection goes to the transport in one call, in the order it was produced;

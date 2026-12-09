@@ -25,7 +25,7 @@ use cs_world::{
         glow::melee_hit_request,
         hit::{EffectEntity, EntityKind},
         motion::{Motion, centre_strike_point, weapon_strike_point},
-        random::Pcg32,
+        random::{Pcg32, streams},
         request::{Destination, EntityJoint, HighestJoint},
     },
     entities::{
@@ -299,6 +299,8 @@ pub struct EntityScene {
     bundle_scale: f32,
     bundle_offset: f32,
     events: EventTable,
+    /// FXR-004's client generator (stream 0, ENG-100), which the event effects' `random` choices draw from
+    /// (FXR-087, FXR-098).
     random: Pcg32,
     /// The selected entity at the last presentation, whose outfit is `high` (ENG-067).
     selected: Option<EntityId>,
@@ -355,7 +357,7 @@ impl EntityScene {
             bundle_offset: profile.float(GROUND_MODEL_OFFSET).unwrap_or(0.0) as f32,
             events: EventTable::from_profile(profile),
             selected: None,
-            random: Pcg32::new(assets.capture_effect_seed.unwrap_or(0), 7),
+            random: Pcg32::new(assets.presentation_seed, streams::CLIENT),
         }
     }
 

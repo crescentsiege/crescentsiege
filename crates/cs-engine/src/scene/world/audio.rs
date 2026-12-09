@@ -49,7 +49,7 @@ use crate::{
     tasks::TaskSender,
 };
 
-const BIRD_STREAM: u64 = (1 << 63) + 5;
+const BIRD_STREAM: u64 = cs_world::effects::random::streams::BIRDS;
 const NANOS_PER_SECOND: u128 = 1_000_000_000;
 /// The upper 16 bits of the world's stream slots. On the client's one mixer, the front-end music
 /// uses a top slot, so the world's music, areas and weather stay clear of it. Story scene and arena
@@ -372,7 +372,9 @@ impl WorldAudio {
         }
     }
 
-    pub fn change_environment(&mut self, seed: u64) {
+    /// Stops the outgoing environment's weather loops. The bird stream carries on: ENG-100 seeds only the stars
+    /// again at an environment load.
+    pub fn change_environment(&mut self) {
         self.weather_events.clear();
         // The next update stops the outgoing weather loops before any new environment's start.
         self.weather_events.extend(
@@ -381,7 +383,6 @@ impl WorldAudio {
                 fade_seconds: WEATHER_FADE.as_secs_f32(),
             }),
         );
-        self.random = Pcg32::new(seed, BIRD_STREAM);
     }
 
     /// Releases the world's voices from `mixer` when its host leaves the scene: the entity sound

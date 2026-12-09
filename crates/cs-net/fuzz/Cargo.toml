@@ -10,7 +10,9 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4.10"
-cs-net = { path = ".." }
+cs-net = { path = "..", features = ["testing"] }
+cs-proto = { path = "../../cs-proto" }
+tokio = { version = "1.54.1", features = ["io-util", "rt", "test-util", "time"] }
 
 [workspace]
 
@@ -24,6 +26,13 @@ bench = false
 [[bin]]
 name = "proxy_v2"
 path = "fuzz_targets/proxy_v2.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "connection_reader"
+path = "fuzz_targets/connection_reader.rs"
 test = false
 doc = false
 bench = false

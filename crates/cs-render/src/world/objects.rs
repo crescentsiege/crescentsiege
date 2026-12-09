@@ -160,7 +160,7 @@ impl<'a> ZoneObjects<'a> {
                     rotation: Quat::from_array(object.rotation).normalize().to_array(),
                     scale: object.scale,
                 };
-                Ok((ShapeInstance::new(asset, index as u64), transform))
+                Ok((ShapeInstance::new(asset), transform))
             })
             .collect::<Result<_, ObjectError>>()?;
         Ok(Self {
@@ -203,7 +203,8 @@ impl<'a> ZoneObjects<'a> {
         self.placements.drain_effect_starts()
     }
 
-    /// Advance visible candidates and prepare the shapes that pass culling.
+    /// Advance visible candidates and prepare the shapes that pass culling. Sway (MESH-042) draws its words from
+    /// `sway_random`, ENG-100's sway stream, in the candidates' order (WRN-050).
     pub fn prepare(
         &mut self,
         gpu: &GpuDevice,
@@ -211,6 +212,7 @@ impl<'a> ZoneObjects<'a> {
         elapsed: Duration,
         cell_range: [CellRange; 2],
         settings: ShapeRenderSettings,
+        sway_random: &mut impl FnMut() -> u64,
     ) -> Result<(), ZoneObjectError> {
         self.active.clear();
         self.object_pass.clear();
@@ -238,7 +240,14 @@ impl<'a> ZoneObjects<'a> {
             else {
                 continue;
             };
-            let visibility = instance.prepare(gpu, &view, settings, elapsed, *transform, Some(object))?;
+            let visibility = instance.prepare(
+                gpu,
+                &view,
+                settings,
+                elapsed,
+                (*transform, Some(object)),
+                sway_random,
+            )?;
             match visibility {
                 ShapeVisibility::Drawable => {
                     self.active.push(index);

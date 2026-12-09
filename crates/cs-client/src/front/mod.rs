@@ -328,6 +328,9 @@ pub struct FrontRuntime {
     assets: Option<cs_engine::assets::manager::AssetManager>,
     /// The sounds each loaded layout names, held by that layout while it is loaded (ENG-053, ENG-067, Q-1654).
     layout_sounds: BTreeMap<String, Vec<cs_engine::assets::manager::Handle<cs_audio::mixer::Clip>>>,
+    /// The presentation random source's seed (ENG-100): `effects.seed` as the host resolved it at start-up. The HUD
+    /// and the entity store seed their generators with it.
+    presentation_seed: u64,
     /// The front-end music's streamed entry, held by the front-end set while a front-end screen is active (ENG-063,
     /// ENG-067, Q-1656).
     front_music_hold: Option<cs_engine::assets::manager::Handle<cs_engine::sounds::StreamBytes>>,
@@ -542,6 +545,7 @@ impl FrontRuntime {
             sound_tasks: None,
             assets: None,
             layout_sounds: BTreeMap::new(),
+            presentation_seed: 0,
             front_music_hold: None,
             ui_sound_assets: None,
             world_music: Vec::new(),
@@ -756,6 +760,18 @@ impl FrontRuntime {
     pub fn install_assets(&mut self, assets: cs_engine::assets::manager::AssetManager) {
         self.assets = Some(assets);
         self.manage_front_sounds();
+    }
+
+    /// Seeds the presentation random source (ENG-100) with `seed`, `effects.seed` as the host resolved it once at
+    /// start-up (FXR-120: 0 replaced by a clock seed). The HUD and the world's entities made from now on use it; a
+    /// runtime never given one uses 0.
+    pub fn set_presentation_seed(&mut self, seed: u64) {
+        self.presentation_seed = seed;
+    }
+
+    /// The presentation random source's seed ([`Self::set_presentation_seed`]).
+    pub fn presentation_seed(&self) -> u64 {
+        self.presentation_seed
     }
 
     /// The asset manager and pool the front end's sounds go through, once both are installed (ENG-050).
@@ -2465,12 +2481,41 @@ mod tests {
     /// captures) it starts at once, decoded as the mixer renders.
     #[test]
     fn eng_041_the_splash_sound_opens_on_the_clients_pool() {
-        use cs_engine::tasks::{CompletionSource, PoolConfig, TaskPool};
+        use cs_engine::tasks::{CompletionSource, Next, Owner, PoolConfig, Stage, Task, TaskClass, TaskPool};
+        use std::sync::{Mutex, mpsc};
 
         const LOGO: &str = "sound/logo.flac";
+        const PATIENCE: Duration = Duration::from_secs(30);
         let tone: Arc<[u8]> =
             Arc::from(&include_bytes!("../../../cs-audio/fuzz/corpus/decode/sine.flac")[..]);
         let pool = TaskPool::start(&PoolConfig::new(2, 65_536, 512).unwrap()).unwrap();
+        // Holds both workers until the returned sender drops, so a pooled open cannot finish before the test has
+        // seen its play wait; an open on the calling thread still plays at once.
+        let hold_workers = || {
+            let (started, running) = mpsc::channel();
+            let (release, held) = mpsc::channel::<()>();
+            let held = Arc::new(Mutex::new(held));
+            for _ in 0..2 {
+                let started = started.clone();
+                let held = Arc::clone(&held);
+                let stage = Stage::new(move || {
+                    let _ = started.send(());
+                    let _ = held.lock().unwrap().recv_timeout(PATIENCE);
+                    Next::done(())
+                });
+                pool.submit(Task::new(
+                    Owner("splash-test"),
+                    TaskClass::Blocking,
+                    "hold",
+                    stage,
+                ))
+                .unwrap();
+            }
+            for _ in 0..2 {
+                running.recv_timeout(PATIENCE).unwrap();
+            }
+            release
+        };
         for pooled in [false, true] {
             let (mut front, _) = recording_front();
             front
@@ -2481,6 +2526,7 @@ mod tests {
                 front.install_sound_tasks(pool.sender());
             }
             front.splash.logo = Some(LOGO.to_owned());
+            let release = pooled.then(hold_workers);
             front.tick_splash();
             let mixer = front.mixer();
             if !pooled {
@@ -2492,6 +2538,7 @@ mod tests {
                 (1, 0),
                 "the splash sound waits for its open"
             );
+            drop(release);
             let start = std::time::Instant::now();
             let mut frames = [[0.0; 2]; 256];
             loop {

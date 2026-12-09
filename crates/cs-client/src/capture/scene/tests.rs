@@ -54,11 +54,16 @@ zone = 1
 "#;
 
 /// The stub session, with a switch that closes the world connection unasked at the next poll (GST-170), and world
-/// messages a test queues, delivered first at the next poll.
+/// messages a test queues, delivered first at the next poll. It records the front-end requests the session sends;
+/// while `hold_returns` is set it keeps `ReturnToCharacterSelect` from the stub, so the stub's scripted
+/// `CharacterList` answers only once the test lets it through.
 struct Port {
     stub: StubPort,
     lose_world: Rc<Cell<bool>>,
     inject: Rc<RefCell<VecDeque<ServerMessage>>>,
+    sent: Rc<RefCell<Vec<FrontRequest>>>,
+    hold_returns: Rc<Cell<bool>>,
+    held: Vec<FrontRequest>,
 }
 
 impl SessionPort for Port {
@@ -75,6 +80,11 @@ impl SessionPort for Port {
     }
 
     fn send(&mut self, role: SessionRole, message: FrontRequest) -> std::result::Result<(), SessionError> {
+        self.sent.borrow_mut().push(message.clone());
+        if self.hold_returns.get() && matches!(message, FrontRequest::ReturnToCharacterSelect) {
+            self.held.push(message);
+            return Ok(());
+        }
         SessionPort::send(&mut self.stub, role, message)
     }
 
@@ -93,6 +103,11 @@ impl SessionPort for Port {
         }
         if let Some(message) = self.inject.borrow_mut().pop_front() {
             return Some(SessionEvent::WorldMessage(message));
+        }
+        if !self.hold_returns.get() {
+            for message in std::mem::take(&mut self.held) {
+                SessionPort::send(&mut self.stub, SessionRole::World, message).unwrap();
+            }
         }
         SessionPort::poll(&mut self.stub)
     }
@@ -134,11 +149,15 @@ fn player(id: u32, position: [f32; 3]) -> ServerMessage {
 
 struct Session {
     _folder: tempfile::TempDir,
+    /// The release store the scene reads its content from, when built from the folder ([`Self::in_world_released`]).
+    store: Option<tempfile::TempDir>,
     front: FrontRuntime,
     clock: FrameLoop,
     scene: Scene,
     lose_world: Rc<Cell<bool>>,
     inject: Rc<RefCell<VecDeque<ServerMessage>>>,
+    sent: Rc<RefCell<Vec<FrontRequest>>>,
+    hold_returns: Rc<Cell<bool>>,
     /// The client's worker pool and asset manager, when attached as `App` attaches them.
     tasks: Option<crate::tasks::ClientTasks>,
 }
@@ -159,7 +178,25 @@ impl Session {
         fixture: impl FnOnce(&std::path::Path),
         profile: impl FnOnce(&mut cs_profile::MemorySource),
     ) -> Self {
-        Self::start(fixture, profile, None)
+        Self::start(fixture, profile, None, false)
+    }
+
+    /// [`Self::in_world`], with the scene's content a release built from the synthetic package, whose blobs it reads
+    /// from the store as it needs them.
+    fn in_world_released() -> Self {
+        Self::start(|_| {}, |_| {}, None, true)
+    }
+
+    /// [`Self::in_world_released`], stopped at character selection before the character enters the world, with the
+    /// client's worker pool and asset manager attached as in [`Self::in_world_managed`], so that the loading screen
+    /// preloads the world set's effects (ENG-067) and only ENG-076's release at leaving frees what it held.
+    fn at_select_released() -> Self {
+        let tasks = crate::tasks::ClientTasks::start(
+            &cs_engine::tasks::PoolConfig::new(2, 65_536, 512).unwrap(),
+            cs_engine::assets::manager::AssetConfig::default().with_keep(Duration::from_secs(3_600)),
+        )
+        .unwrap();
+        Self::start_at_select(|_| {}, |_| {}, Some(tasks), true)
     }
 
     /// [`Self::in_world_with`], with the client's worker pool and asset manager attached to the front and the scene,
@@ -170,20 +207,44 @@ impl Session {
             cs_engine::assets::manager::AssetConfig::default().with_keep(Duration::from_secs(3_600)),
         )
         .unwrap();
-        Self::start(fixture, |_| {}, Some(tasks))
+        Self::start(fixture, |_| {}, Some(tasks), false)
     }
 
     fn start(
         fixture: impl FnOnce(&std::path::Path),
         profile: impl FnOnce(&mut cs_profile::MemorySource),
         tasks: Option<crate::tasks::ClientTasks>,
+        released: bool,
+    ) -> Self {
+        let mut session = Self::start_at_select(fixture, profile, tasks, released);
+        session.front.queue_action(ScreenAction::SelectStart);
+        session.until("the other player in the world", |front, scene| {
+            front.screen() == Screen::World
+                && scene.placeholder.is_some()
+                && front
+                    .world_entities()
+                    .is_some_and(|store| store.get(OTHER).is_some())
+        });
+        session
+    }
+
+    fn start_at_select(
+        fixture: impl FnOnce(&std::path::Path),
+        profile: impl FnOnce(&mut cs_profile::MemorySource),
+        tasks: Option<crate::tasks::ClientTasks>,
+        released: bool,
     ) -> Self {
         let folder = tempfile::tempdir().unwrap();
         cs_testdata::generate_with_looks(folder.path()).unwrap();
         fixture(folder.path());
+        let store = released.then(|| tempfile::tempdir().unwrap());
+        let content = match &store {
+            Some(store) => Content::open(&build_release(folder.path(), store.path())).unwrap(),
+            None => Content::open(folder.path()).unwrap(),
+        };
         let gpu = GpuDevice::headless().unwrap();
         let scene = Scene::new(
-            Content::open(folder.path()).unwrap(),
+            content,
             &gpu,
             RenderOptions::default(),
             PixelSize::new(128, 96),
@@ -199,10 +260,15 @@ impl Session {
             .with_world_script(script);
         let lose_world = Rc::new(Cell::new(false));
         let inject = Rc::default();
+        let sent = Rc::default();
+        let hold_returns = Rc::default();
         let port = Port {
             stub,
             lose_world: Rc::clone(&lose_world),
             inject: Rc::clone(&inject),
+            sent: Rc::clone(&sent),
+            hold_returns: Rc::clone(&hold_returns),
+            held: Vec::new(),
         };
         let mut source = fixture::source(false, false).unwrap();
         // HUD-118: with an exit_menu window, the exit action opens the menu instead of logging out.
@@ -240,11 +306,14 @@ impl Session {
         );
         let mut session = Self {
             _folder: folder,
+            store,
             front,
             clock,
             scene,
             lose_world,
             inject,
+            sent,
+            hold_returns,
             tasks,
         };
         session.until("login", |front, _| front.screen() == Screen::Login);
@@ -257,14 +326,6 @@ impl Session {
             .front
             .queue_action(ScreenAction::WorldListConnect { world: 1 });
         session.until("select", |front, _| front.screen() == Screen::CharacterSelect);
-        session.front.queue_action(ScreenAction::SelectStart);
-        session.until("the other player in the world", |front, scene| {
-            front.screen() == Screen::World
-                && scene.placeholder.is_some()
-                && front
-                    .world_entities()
-                    .is_some_and(|store| store.get(OTHER).is_some())
-        });
         session
     }
 
@@ -1534,4 +1595,293 @@ fn t_eng_11_twenty_zone_changes_between_two_zones_reload_nothing_and_keep_charge
     );
     assert_eq!(session.cached(), cached);
     assert_eq!(reloading, [0; 20], "entries loaded again at each change");
+}
+
+/// Builds the folder package at `folder` into a release in `store` and returns the release file's path.
+fn build_release(folder: &std::path::Path, store: &std::path::Path) -> std::path::PathBuf {
+    use cs_pack_core::{ClientVersions, Limits, ReleaseIdentity, ReleaseManifest, ReleasePackage};
+
+    let limits = Limits::default();
+    let hash = cs_pack::build_folder(folder, store, limits).unwrap();
+    let release = ReleaseManifest::new(
+        ReleaseIdentity {
+            realm: "synthetic".parse().unwrap(),
+            channel: "live".parse().unwrap(),
+            release: std::num::NonZeroU64::MIN,
+        },
+        time::OffsetDateTime::UNIX_EPOCH,
+        vec![ReleasePackage {
+            name: cs_testdata::PACKAGE_NAME.parse().unwrap(),
+            version: semver::Version::new(1, 0, 0),
+            manifest_hash: hash,
+        }],
+        ClientVersions {
+            minimum: semver::Version::new(0, 1, 0),
+            recommended: semver::Version::new(0, 1, 0),
+        },
+    )
+    .unwrap();
+    let path = store.join("channels/live.release");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, release.encode_zstd(&limits).unwrap()).unwrap();
+    path
+}
+
+impl Session {
+    /// Deletes the blob of `asset` from the release store, so that the next read of it fails.
+    fn remove_blob(&self, asset: &str) {
+        use cs_pack_core::{BlobStore, Limits, PackageManifest};
+
+        let store = self.store.as_ref().unwrap().path();
+        let blobs = BlobStore::new(store, Limits::default());
+        let manifest = store.join(format!("packages/{}/1.0.0.manifest", cs_testdata::PACKAGE_NAME));
+        let hash = std::fs::read_to_string(manifest).unwrap().trim().parse().unwrap();
+        let manifest = PackageManifest::read(&blobs, hash).unwrap();
+        let entry = manifest
+            .assets()
+            .iter()
+            .find(|entry| entry.id.as_str() == asset)
+            .unwrap();
+        std::fs::remove_file(blobs.blob_path(entry.hash)).unwrap();
+    }
+
+    /// How many requests the session sent that `matches` picks.
+    fn sent_count(&self, matches: impl Fn(&FrontRequest) -> bool) -> usize {
+        self.sent
+            .borrow()
+            .iter()
+            .filter(|message| matches(message))
+            .count()
+    }
+
+    fn zone_box_posted(&self) -> bool {
+        self.front
+            .state()
+            .boxes
+            .iter()
+            .any(|posted| posted.role == crate::front::screens::loading::ZONE_LOAD_FAILED)
+    }
+}
+
+/// The terrain zone rows 1 and 2 both use.
+const TERRAIN: &str = "terrain/synthetic.csterrain";
+
+// T-ZON-11, T-ENG-11 (ZON-091, ENG-075, ENG-076, MSG-003, Q-1684): a zone change to a row whose terrain fails to load
+// never enters the zone. The loading screen stands still with the error box and sends no `ZoneReady`; closing the
+// box sends `ReturnToCharacterSelect` (the server holds the character in `zone_loading`) and shows character
+// selection, which waits for `CharacterList`. Once the scripted list arrives the select screen takes input, and the
+// world and both zone sets are released: no texture or mesh is left in the caches.
+#[test]
+fn t_zon_11_a_zone_whose_terrain_fails_to_load_returns_to_character_select_with_the_message() {
+    use crate::front::screens::loading::ZONE_LOAD_FAILED;
+
+    let mut session = Session::in_world_released();
+    for _ in 0..5 {
+        session.frame();
+    }
+    session.hold_returns.set(true);
+    session.remove_blob(TERRAIN);
+    let ready_before = session.sent_count(|message| matches!(message, FrontRequest::ZoneReady { .. }));
+    let position = session.front.world_player().unwrap().position;
+    session.inject.borrow_mut().push_back(ServerMessage::ZoneChange {
+        zone: 2,
+        position,
+        heading: 0.0,
+    });
+    session.until("the loading screen", |front, _| front.screen() == Screen::Loading);
+    session.until("the zone error box", |front, _| {
+        front
+            .state()
+            .boxes
+            .iter()
+            .any(|posted| posted.role == ZONE_LOAD_FAILED)
+    });
+    assert!(session.front.zone_load_failed());
+
+    // The box stays up; the zone is not entered: the loading screen goes no further and sends no `ZoneReady`.
+    for _ in 0..60 {
+        session.frame();
+    }
+    assert!(session.zone_box_posted(), "the error box is still shown");
+    assert_eq!(session.front.screen(), Screen::Loading);
+    assert_eq!(
+        session.sent_count(|message| matches!(message, FrontRequest::ZoneReady { .. })),
+        ready_before,
+        "no ZoneReady for the failed zone"
+    );
+    let returns = |message: &FrontRequest| matches!(message, FrontRequest::ReturnToCharacterSelect);
+    assert_eq!(
+        session.sent_count(returns),
+        0,
+        "nothing is sent before the box is closed"
+    );
+
+    assert!(session.front.dispatch(ScreenAction::BoxAnswer {
+        role: ZONE_LOAD_FAILED.into(),
+        answer: cs_ui::BoxAnswer::Ok,
+        text: None,
+    }));
+    session.until("character selection", |front, _| {
+        front.screen() == Screen::CharacterSelect
+    });
+    assert_eq!(
+        session.sent_count(returns),
+        1,
+        "ReturnToCharacterSelect is sent once"
+    );
+
+    // Character selection waits for the list.
+    for _ in 0..20 {
+        session.frame();
+    }
+    let state = session.front.state();
+    assert!(
+        state.slots.iter().all(Option::is_none) && !state.ui_input_enabled,
+        "selection waits for CharacterList"
+    );
+
+    session.hold_returns.set(false);
+    session.until("the character list", |front, _| {
+        let state = front.state();
+        state.screen == Screen::CharacterSelect
+            && state.ui_input_enabled
+            && state.slots.first().is_some_and(Option::is_some)
+    });
+    session.frame();
+    assert!(
+        session.scene.placeholder.is_none() && session.scene.old_zone.is_none(),
+        "the old zone set is dropped"
+    );
+    assert_eq!(
+        session.cached(),
+        (0, 0, 0),
+        "every texture and mesh of the world and zone sets is released"
+    );
+    assert!(
+        session.front.world_entities().is_none(),
+        "the entity store is cleared"
+    );
+}
+
+// T-ZON-11 (ZON-091, GST-190, ENG-076, MSG-003, Q-1686): the first zone after `EnterWorld`, whose terrain fails to
+// load, is left the same way while the server holds the character in `entering`. The catalogue's
+// `zone.load_failed` box shows the zone row; closing it sends `ReturnToCharacterSelect` once and shows character
+// selection, which waits for `CharacterList` without the list shown before `EnterWorld`; the client does not quit.
+// Once the list arrives the world set's effect preload and the zone set are gone, nothing is left in the caches, and
+// the entity store is cleared.
+#[test]
+fn t_zon_11_a_first_zone_whose_terrain_fails_to_load_returns_from_entering_to_character_select() {
+    use crate::front::screens::loading::ZONE_LOAD_FAILED;
+
+    let mut session = Session::at_select_released();
+    session.until("the character list", |front, _| {
+        front.state().slots.first().is_some_and(Option::is_some)
+    });
+    session.hold_returns.set(true);
+    session.remove_blob(TERRAIN);
+    session.front.queue_action(ScreenAction::SelectStart);
+    session.until("the loading screen", |front, _| front.screen() == Screen::Loading);
+    session.until("the zone error box", |front, _| {
+        front
+            .state()
+            .boxes
+            .iter()
+            .any(|posted| posted.role == ZONE_LOAD_FAILED)
+    });
+    assert!(session.front.zone_load_failed());
+    let posted = session
+        .front
+        .state()
+        .boxes
+        .iter()
+        .find(|posted| posted.role == ZONE_LOAD_FAILED)
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        (
+            posted.text_id.as_str(),
+            posted.text.as_str(),
+            posted.style,
+            posted.behaviour
+        ),
+        (
+            "front.zone.load_failed",
+            "Zone 1 could not be loaded",
+            cs_profile::engine::front::MessageStyle::Ok,
+            cs_profile::engine::front::MessageBehaviour::None,
+        ),
+        "the catalogue's box, given the zone row"
+    );
+
+    for _ in 0..60 {
+        session.frame();
+    }
+    assert!(session.zone_box_posted(), "the error box is still shown");
+    assert_eq!(session.front.screen(), Screen::Loading);
+    assert_eq!(
+        session.sent_count(|message| matches!(message, FrontRequest::ZoneReady { .. })),
+        0,
+        "no ZoneReady for the failed zone"
+    );
+    let returns = |message: &FrontRequest| matches!(message, FrontRequest::ReturnToCharacterSelect);
+    assert_eq!(
+        session.sent_count(returns),
+        0,
+        "nothing is sent before the box is closed"
+    );
+
+    assert!(
+        session.scene.effect_preload.is_some(),
+        "the world set's effect preload is held behind the box"
+    );
+    assert!(session.front.dispatch(ScreenAction::BoxAnswer {
+        role: ZONE_LOAD_FAILED.into(),
+        answer: cs_ui::BoxAnswer::Ok,
+        text: None,
+    }));
+    session.until("character selection", |front, _| {
+        front.screen() == Screen::CharacterSelect
+    });
+    for _ in 0..20 {
+        session.frame();
+    }
+    let state = session.front.state();
+    assert_eq!(state.exit_code, None, "the client does not quit");
+    assert!(
+        state.slots.iter().all(Option::is_none) && !state.ui_input_enabled,
+        "selection waits for CharacterList"
+    );
+    assert_eq!(
+        session.sent_count(returns),
+        1,
+        "ReturnToCharacterSelect is sent once"
+    );
+
+    session.hold_returns.set(false);
+    session.until("the character list", |front, _| {
+        let state = front.state();
+        state.screen == Screen::CharacterSelect
+            && state.ui_input_enabled
+            && state.slots.first().is_some_and(Option::is_some)
+    });
+    session.frame();
+    assert_eq!(session.front.state().exit_code, None, "the client does not quit");
+    assert_eq!(session.sent_count(returns), 1, "and is not sent again");
+    assert!(
+        session.scene.placeholder.is_none() && session.scene.old_zone.is_none(),
+        "no zone set is held"
+    );
+    assert!(
+        session.scene.effect_preload.is_none(),
+        "the world set's effect preload is dropped"
+    );
+    assert_eq!(
+        session.cached(),
+        (0, 0, 0),
+        "every texture and mesh of the world and zone sets is released"
+    );
+    assert!(
+        session.front.world_entities().is_none(),
+        "the entity store is cleared"
+    );
 }

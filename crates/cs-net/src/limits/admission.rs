@@ -17,6 +17,7 @@ use super::messages::MessageLimiter;
 use super::{nanos, ticks};
 use crate::{
     AdmissionCheck, AdmissionPermit, AdmissionRejected, AdmissionStage, ListenerConfig, PeerAddresses,
+    PeerHook,
 };
 
 /// LIM-001's window for new connections.
@@ -54,6 +55,14 @@ pub enum Violation {
     FloodDisconnect,
     /// Messages were dropped by a token bucket (LIM-011). Logged, but not a strike.
     MessagesDropped(u64),
+    /// A connection from the address ran past a NET-031 timeout (LIM-003) before its login
+    /// completed: the TLS handshake, the first message or the login deadline. A slow or stalled
+    /// client (slowloris) is cut at the timeout and this counts it as a strike towards an
+    /// automatic block (LIM-004).
+    Timeout,
+    /// The address sent a frame over the frame limit or one that does not decode (NET-011,
+    /// LIM-010), before or after login. Clients never send one, so it is a strike (LIM-004).
+    MalformedFrame,
 }
 
 /// A snapshot of the shared limits state.
@@ -243,10 +252,29 @@ impl Limits {
         &self.shared.config
     }
 
-    /// Apply the transport settings to `listener` and install the admission check.
+    /// Apply the transport settings to `listener` and install the admission check and the
+    /// handshake timeout report.
     pub fn install(&self, listener: &mut ListenerConfig) {
         self.shared.config.apply_to(listener);
         listener.admission = Some(self.admission_check());
+        listener.on_handshake_timeout = Some(self.timeout_hook());
+        listener.connection.on_malformed_frame = Some(self.malformed_frame_hook());
+    }
+
+    /// The listener's handshake timeout hook: a connection whose PROXY preface and TLS handshake
+    /// ran past the handshake timeout counts as a [`Violation::Timeout`] for its client address,
+    /// the forwarded client behind a listed proxy (LIM-003, LIM-004, LIM-020).
+    pub fn timeout_hook(&self) -> PeerHook {
+        let limits = self.clone();
+        Arc::new(move |peer: PeerAddresses| limits.report(peer.client.ip(), Violation::Timeout))
+    }
+
+    /// The connections' malformed frame hook: an oversized or undecodable frame counts as a
+    /// [`Violation::MalformedFrame`] for the connection's client address, the forwarded client
+    /// behind a listed proxy (LIM-004, LIM-010, LIM-020).
+    pub fn malformed_frame_hook(&self) -> PeerHook {
+        let limits = self.clone();
+        Arc::new(move |peer: PeerAddresses| limits.report(peer.client.ip(), Violation::MalformedFrame))
     }
 
     /// The listener's admission hook. It returns an [`AdmissionGuard`] as the permit.
@@ -343,6 +371,8 @@ impl Limits {
     pub fn report(&self, ip: IpAddr, violation: Violation) {
         let kind = match violation {
             Violation::FloodDisconnect => Kind::Flood,
+            Violation::Timeout => Kind::Timeout,
+            Violation::MalformedFrame => Kind::Malformed,
             Violation::MessagesDropped(0) => return,
             Violation::MessagesDropped(count) => Kind::Dropped(count),
         };
@@ -544,6 +574,8 @@ struct Counts {
     refused_rate: u64,
     flood_disconnects: u64,
     messages_dropped: u64,
+    timeouts: u64,
+    malformed_frames: u64,
     auto_blocks: u64,
 }
 
@@ -580,11 +612,16 @@ enum Kind {
     Rate,
     Flood,
     Dropped(u64),
+    Timeout,
+    Malformed,
 }
 
 impl Kind {
     fn is_strike(self) -> bool {
-        matches!(self, Self::Concurrent | Self::Rate | Self::Flood)
+        matches!(
+            self,
+            Self::Concurrent | Self::Rate | Self::Flood | Self::Timeout | Self::Malformed
+        )
     }
 }
 
@@ -602,6 +639,8 @@ fn emit(lines: &[Line]) {
                 refused_rate = counts.refused_rate,
                 flood_disconnects = counts.flood_disconnects,
                 messages_dropped = counts.messages_dropped,
+                timeouts = counts.timeouts,
+                malformed_frames = counts.malformed_frames,
                 auto_blocks = counts.auto_blocks,
                 "limit violations"
             ),
@@ -678,6 +717,8 @@ impl Logger {
             Kind::Rate => counts.refused_rate += 1,
             Kind::Flood => counts.flood_disconnects += 1,
             Kind::Dropped(count) => counts.messages_dropped = counts.messages_dropped.saturating_add(count),
+            Kind::Timeout => counts.timeouts += 1,
+            Kind::Malformed => counts.malformed_frames += 1,
         }
         if auto_block {
             counts.auto_blocks += 1;

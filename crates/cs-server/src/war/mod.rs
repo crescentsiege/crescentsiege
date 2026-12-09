@@ -66,6 +66,9 @@ pub(crate) struct Wars {
     rules: Option<Arc<tokio::sync::Mutex<cs_script::ScriptHost>>>,
     worlds: BTreeMap<WorldId, World>,
     character_entries: Arc<CharacterEntries>,
+    /// Set when the server's shutdown starts saving and disconnecting (SRV-003): from then on no
+    /// war outcome is decided, since members leave because the server stops, not by choice.
+    stopping: std::sync::atomic::AtomicBool,
 }
 
 /// Configuration for the world war clock.
@@ -390,6 +393,17 @@ impl Wars {
         Instant::now()
     }
 
+    /// The server is saving and disconnecting everyone (SRV-003): war ticks stop, so that the
+    /// departures it causes decide nothing. A battle the shutdown interrupts stays stored and
+    /// ends as a draw at the next start (WAR-082).
+    pub(crate) fn begin_stop(&self) {
+        self.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn stopping(&self) -> bool {
+        self.stopping.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub(crate) fn new(content: &ContentBundle, config: &ServerConfig) -> Result<Self, ContentError> {
         let data = Data::load(content)?;
         let settings = config.war.clone();
@@ -413,6 +427,7 @@ impl Wars {
             notices: Default::default(),
             rules: None,
             character_entries: Arc::default(),
+            stopping: std::sync::atomic::AtomicBool::new(false),
             worlds: worlds
                 .into_iter()
                 .map(|id| {

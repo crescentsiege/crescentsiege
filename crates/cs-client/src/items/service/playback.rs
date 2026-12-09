@@ -76,22 +76,22 @@ pub(super) struct Roulette {
     pub step: Option<u64>,
     pub items: Vec<u32>,
     pub shown: Option<(NodeId, u32)>,
-    pub random: Pcg32,
 }
 
 impl Roulette {
-    pub fn advance(&mut self, timings: Timings, now: f64, cells: &[NodeId]) {
+    /// Steps the spin, drawing from the HUD presentation stream (ENG-100).
+    pub fn advance(&mut self, timings: Timings, now: f64, cells: &[NodeId], random: &mut Pcg32) {
         let step = nanos(now - self.start) / timings.roulette;
         if self.step == Some(step) || cells.is_empty() || self.items.is_empty() {
             return;
         }
         self.step = Some(step);
         self.shown = cells
-            .get(self.random.integer(cells.len() as u32) as usize)
+            .get(random.integer(cells.len() as u32) as usize)
             .copied()
             .zip(
                 self.items
-                    .get(self.random.integer(self.items.len() as u32) as usize)
+                    .get(random.integer(self.items.len() as u32) as usize)
                     .copied(),
             );
     }

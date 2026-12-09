@@ -541,3 +541,48 @@ fn t_msg_33_server_list_rulers_absent_empty_and_full_round_trip() {
         .is_err()
     );
 }
+
+/// TST-003: the `prelogin_decode` fuzz target's named seeds are real encoded pre-world client
+/// messages (`id: u16`, minor, body) that decode and re-encode unchanged, and together they cover
+/// every client message a stranger may send before entering a world.
+#[test]
+fn tst_003_prelogin_fuzz_seeds_are_encoded_pre_world_messages() {
+    let pre_world = [
+        SessionState::Hello,
+        SessionState::Login,
+        SessionState::ServerSelect,
+        SessionState::Ticket,
+    ];
+    let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/corpus/prelogin_decode");
+    let mut ids = Vec::new();
+    for file in std::fs::read_dir(corpus).unwrap() {
+        let file = file.unwrap();
+        if !file.file_name().to_string_lossy().starts_with("prelogin_") {
+            continue;
+        }
+        let bytes = std::fs::read(file.path()).unwrap();
+        let [id_lo, id_hi, 0, body @ ..] = bytes.as_slice() else {
+            panic!("invalid seed header: {:?}", file.file_name());
+        };
+        let id = u16::from_le_bytes([*id_lo, *id_hi]);
+        assert_eq!(
+            ClientMessage::decode(id, body, 0).unwrap().encode(0).unwrap(),
+            body,
+            "{:?}",
+            file.file_name()
+        );
+        ids.push(id);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    let mut expected: Vec<u16> = ClientMessage::IDS
+        .iter()
+        .copied()
+        .filter(|&id| {
+            client_message_info(id)
+                .is_some_and(|info| info.states.iter().any(|state| pre_world.contains(state)))
+        })
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(ids, expected);
+}

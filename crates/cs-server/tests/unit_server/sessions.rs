@@ -2,7 +2,9 @@
 //! (ARCH-091), registration (SES-004, ACC-005A), password hashes (ACC-002), bans (ACC-006), the
 //! character list and creation checks (SES-011, SES-012, CHA-006), starting equipment (ITM-033),
 //! deletion (SES-013), selection of another account's character (SES-014), the load timeout
-//! (SES-021), and the ticket address binding through a listed forwarder (SES-006, NET-005).
+//! (SES-021), the ticket address binding through a listed forwarder (SES-006, NET-005), and the
+//! strikes of pre-login timeouts against the forwarded source (LIM-003, LIM-004), and the strikes
+//! of oversized and undecodable frames (LIM-004, LIM-010).
 
 use std::net::SocketAddr;
 
@@ -1089,5 +1091,190 @@ async fn ses_006_the_ticket_address_binding_holds_through_a_listed_forwarder_on_
         .unwrap()
         .unwrap();
     assert!(list.slots.iter().all(Option::is_none));
+    world.end().await;
+}
+
+/// Wait for `bot`'s connection to end, skipping anything it is sent first; the reason.
+async fn disconnected(bot: &mut Bot) -> DisconnectReason {
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(600), bot.recv())
+            .await
+            .expect("the connection never ended")
+        {
+            Ok(_) => {}
+            Err(cs_bot::BotError::Disconnected(reason)) => break reason,
+            Err(error) => panic!("{error}"),
+        }
+    }
+}
+
+/// LIM-003, LIM-004, NET-005: a connection through the listed forwarder that the transport cuts at
+/// a NET-031 timeout before its login completes (no first message; a `Hello` and then nothing until
+/// the login deadline) is a strike against the PROXY source, never the forwarder. A peer's own
+/// `Disconnect { timeout }` is not. At the second strike the source is blocked; the forwarder and
+/// another source behind it still connect.
+#[tokio::test]
+async fn lim_003_pre_login_timeouts_strike_the_forwarded_source_and_never_the_forwarder() {
+    let _timed = Timed::start("lim_003_pre_login_timeouts");
+    let world = World::start_with(Content::new(), |config| {
+        config.trusted_proxies = vec![FORWARDER.ip()];
+        config.limits.auto_block_violations = 2;
+    })
+    .await;
+    let limits = world.server().limits_for_test().unwrap();
+    let slow = [198, 51, 100, 30];
+    let slow_ip = std::net::IpAddr::from(slow);
+    // Only the transport timers are left to wait for: the paused Tokio clock jumps to them, and a
+    // second of it lets every task finish what a close started.
+    tokio::time::pause();
+    let settle = || tokio::time::sleep(std::time::Duration::from_secs(1));
+
+    // The peer says it timed out: its own close, not a strike.
+    let leaving = through_forwarder(&world, None, slow, 50001).await;
+    leaving.close(DisconnectReason::Timeout);
+    drop(leaving);
+    settle().await;
+    assert_eq!(limits.stats().logged_addresses, 0);
+
+    // No first message: cut at the first-message timeout (5 s). One strike, logged for the source.
+    let mut silent = through_forwarder(&world, None, slow, 50000).await;
+    assert_eq!(disconnected(&mut silent).await, DisconnectReason::Timeout);
+    settle().await;
+    assert_eq!(limits.stats().logged_addresses, 1);
+    assert!(!limits.is_blocked(slow_ip));
+
+    // A `Hello`, then nothing: cut at the login deadline (30 s). The second strike blocks.
+    let mut idle = through_forwarder(&world, None, slow, 50002).await;
+    idle.hello(hello(Role::Login)).await.unwrap().unwrap();
+    assert_eq!(disconnected(&mut idle).await, DisconnectReason::Timeout);
+    settle().await;
+    tokio::time::resume();
+    assert!(limits.is_blocked(slow_ip));
+    assert!(!limits.is_blocked(FORWARDER.ip()));
+    assert_eq!(limits.stats().logged_addresses, 1);
+
+    let mut header = b"\r\n\r\n\0\r\nQUIT\n".to_vec();
+    header.extend_from_slice(&[0x21, 0x11, 0, 12]);
+    header.extend_from_slice(&slow);
+    header.extend_from_slice(&[10, 77, 0, 2, 0xC3, 0x53, 0x3B, 0x1C]);
+    assert!(
+        world
+            .connect_through_proxy(None, FORWARDER, &header)
+            .await
+            .is_err()
+    );
+    let mut other = through_forwarder(&world, None, [198, 51, 100, 31], 50000).await;
+    other.hello(hello(Role::Login)).await.unwrap().unwrap();
+    world.end().await;
+}
+
+/// The server's frames on a raw connection until it closes: the reason of its `Disconnect`, if
+/// one was sent. With `until_hello_ok`, returns `None` as soon as `HelloOk` arrives instead.
+async fn raw_frames(stream: &mut tokio::io::DuplexStream, until_hello_ok: bool) -> Option<DisconnectReason> {
+    use cs_bot::proto::{Direction, FrameReader};
+    use tokio::io::AsyncReadExt;
+    let mut reader = FrameReader::new(Direction::ServerToClient, 1 << 20);
+    let mut buffer = [0; 4096];
+    let mut reason = None;
+    tokio::time::timeout(WATCHDOG, async {
+        loop {
+            let read = stream.read(&mut buffer).await.unwrap_or(0);
+            if read == 0 {
+                return;
+            }
+            let mut input = &buffer[..read];
+            while let Some(frame) = reader.read(&mut input).unwrap() {
+                match ServerMessage::decode(frame.id, &frame.body, 0) {
+                    Ok(ServerMessage::HelloOk(_)) if until_hello_ok => return,
+                    Ok(ServerMessage::Disconnect(disconnect)) => reason = Some(disconnect.reason),
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await
+    .expect("the server neither answered nor closed");
+    reason
+}
+
+/// Wait until `condition` holds.
+async fn until(what: &str, condition: impl Fn() -> bool) {
+    tokio::time::timeout(WATCHDOG, async {
+        while !condition() {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what} never happened"));
+}
+
+/// LIM-004, LIM-010, NET-022 (Q-1685): clients never send a frame over the limit or one that does
+/// not decode, so each is a strike against its sender, before login and in the world. A frame
+/// declared over the 4 KiB pre-login limit is the first strike; a `Login` whose password claims
+/// more bytes than follow, after `Hello`, is the second and blocks the address. A character in the
+/// world that sends an unknown message ID takes a strike for its own address.
+#[tokio::test]
+async fn lim_004_oversized_and_undecodable_frames_each_strike_their_sender() {
+    use cs_bot::proto::{ClientMessage, Direction, FrameWriter, Login};
+    use tokio::io::AsyncWriteExt;
+
+    let _timed = Timed::start("lim_004_malformed_frames");
+    let world = World::start_with(Content::new(), |config| {
+        config.limits.auto_block_violations = 2;
+    })
+    .await;
+    let limits = world.server().limits_for_test().unwrap();
+    let sender = std::net::IpAddr::from([192, 0, 2, 40]);
+    let client_frame = |id: u16, body: &[u8]| {
+        FrameWriter::new(Direction::ClientToServer, 1 << 20)
+            .write(id, body)
+            .unwrap()
+    };
+
+    // Before login, a frame declared over the limit: refused from its length alone.
+    let mut oversized = world.raw_connection(None, SocketAddr::new(sender, 1000)).unwrap();
+    let mut header = 5000u32.to_le_bytes().to_vec();
+    header.extend_from_slice(&[0, 1, 1]);
+    oversized.write_all(&header).await.unwrap();
+    assert_eq!(
+        raw_frames(&mut oversized, false).await,
+        Some(DisconnectReason::ProtocolError)
+    );
+    until("the first strike", || limits.stats().logged_addresses == 1).await;
+    assert!(!limits.is_blocked(sender));
+
+    // After `Hello`, a `Login` that does not decode: the second strike blocks the address.
+    let mut undecodable = world.raw_connection(None, SocketAddr::new(sender, 1001)).unwrap();
+    let greeting = ClientMessage::Hello(hello(Role::Login));
+    undecodable
+        .write_all(&client_frame(greeting.id(), &greeting.encode(0).unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(raw_frames(&mut undecodable, true).await, None);
+    let login = ClientMessage::Login(Login {
+        account: String::new(),
+        password: String::new(),
+    })
+    .id();
+    undecodable
+        .write_all(&client_frame(login, b"\x00\x00\xff\x00short"))
+        .await
+        .unwrap();
+    assert_eq!(
+        raw_frames(&mut undecodable, false).await,
+        Some(DisconnectReason::ProtocolError)
+    );
+    until("the automatic block", || limits.is_blocked(sender)).await;
+    assert_eq!(limits.stats().logged_addresses, 1);
+
+    // In the world, an unknown message ID: a strike for the character's own address.
+    let character = world.player(Seed::new("Struck")).await;
+    let mut tapped = crate::wire::Tapped::join(&world, "Struck", character).await;
+    let unknown = (1..=u16::MAX)
+        .find(|id| !ClientMessage::IDS.contains(id) && !(0x7000..=0x7fff).contains(id))
+        .unwrap();
+    tapped.inject(unknown, &[]).await;
+    assert_eq!(closed(&mut tapped.bot).await, DisconnectReason::ProtocolError);
+    until("the strike in the world", || limits.stats().logged_addresses == 2).await;
     world.end().await;
 }

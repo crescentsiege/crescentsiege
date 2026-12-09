@@ -2,6 +2,7 @@
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cs_formats::effect::{Effect, PartKind};
@@ -356,12 +357,40 @@ pub(super) fn valid_delta(dt: f32) -> bool {
     dt.is_finite() && dt >= 0.0
 }
 
+/// The client run's one instance-serial counter (FXR-004, Q-1688): serials count from 1 for every instance created
+/// in the run, attachments and glows included. Clones share the counter, so every effect runtime given a clone (the
+/// zone and gameplay runtimes, and those of later zones) draws from the same count, which a zone load never resets.
+#[derive(Debug, Clone)]
+pub struct EffectSerials(Arc<AtomicU64>);
+
+impl EffectSerials {
+    /// A counter whose first serial is 1.
+    #[must_use]
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicU64::new(1)))
+    }
+
+    fn reserve(&self) -> Result<u64, CreateError> {
+        self.0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |serial| {
+                serial.checked_add(1)
+            })
+            .map_err(|_| CreateError::SerialLimit)
+    }
+}
+
+impl Default for EffectSerials {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Client-session serials, presentation random stream, and gameplay request instances.
 /// Owners retain attachments and glows created with `create_persistent`.
 #[derive(Debug)]
 pub struct EffectRuntime<R = ()> {
     seed: u64,
-    next_serial: u64,
+    serials: EffectSerials,
     presentation: Pcg32,
     steps: NonZeroU32,
     max_instances: usize,
@@ -376,7 +405,7 @@ impl<R> EffectRuntime<R> {
     pub fn new(seed: u64) -> Self {
         Self {
             seed,
-            next_serial: 1,
+            serials: EffectSerials::new(),
             presentation: Pcg32::new(seed, 0),
             steps: NonZeroU32::new(profile_keys::DEFAULT_RANDOM_STEPS).unwrap_or(NonZeroU32::MIN),
             max_instances: profile_keys::DEFAULT_MAX_INSTANCES as usize,
@@ -408,6 +437,13 @@ impl<R> EffectRuntime<R> {
             runtime.dying_timeout = timeout as f32;
         }
         Ok(runtime)
+    }
+
+    /// Takes its serials from `serials`, the run's shared counter (FXR-004), instead of a counter of its own.
+    #[must_use]
+    pub fn with_serials(mut self, serials: EffectSerials) -> Self {
+        self.serials = serials;
+        self
     }
 
     pub fn with_factories(mut self, factories: PartFactories) -> Self {
@@ -442,9 +478,7 @@ impl<R> EffectRuntime<R> {
     /// Takes the next instance serial now for an instance created later, whose bundle is still loading (ENG-067):
     /// the serial seeds its random stream (FXR-004), so the order of the calls, not of the loads, decides it.
     pub fn reserve_serial(&mut self) -> Result<u64, CreateError> {
-        let serial = self.next_serial;
-        self.next_serial = serial.checked_add(1).ok_or(CreateError::SerialLimit)?;
-        Ok(serial)
+        self.serials.reserve()
     }
 
     /// The random stream of a reserved serial ([`Self::reserve_serial`]).

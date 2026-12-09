@@ -356,7 +356,7 @@ impl Backdrop {
         let effects = WorldEffects::load(
             assets,
             Default::default(),
-            assets.capture_effect_seed.unwrap_or(0),
+            assets.presentation_seed,
             objects,
             false,
         )?;

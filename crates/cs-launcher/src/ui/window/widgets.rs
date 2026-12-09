@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use egui::{
     Align, Button, Color32, ComboBox, Context, DragValue, Frame, Id, Layout, Modal, Panel, ProgressBar,
-    RichText, ScrollArea, Stroke, TextEdit, TextStyle, Ui, Vec2,
+    RichText, ScrollArea, Stroke, TextEdit, TextStyle, Theme, ThemePreference, Ui, Vec2,
 };
 
 use crate::realms::TrustDetails;
@@ -20,8 +20,18 @@ const MUTED: Color32 = Color32::from_rgb(168, 180, 198);
 const ACCENT: Color32 = Color32::from_rgb(235, 189, 114);
 const ERROR: Color32 = Color32::from_rgb(255, 168, 156);
 
+/// The launcher's one look, the same on every platform: egui is pinned to its dark theme, so
+/// the system's light theme can't switch it to egui's light style, and both theme slots hold
+/// the launcher style in case anything reads the light one.
 pub(super) fn style(ctx: &Context) {
-    let mut style = (*ctx.global_style()).clone();
+    ctx.set_theme(ThemePreference::Dark);
+    let style = launcher_style(&ctx.style_of(Theme::Dark));
+    ctx.set_style_of(Theme::Dark, style.clone());
+    ctx.set_style_of(Theme::Light, style);
+}
+
+fn launcher_style(base: &egui::Style) -> egui::Style {
+    let mut style = base.clone();
     style.spacing.item_spacing = Vec2::new(10.0, 8.0);
     style.spacing.button_padding = Vec2::new(10.0, 5.0);
     if let Some(body) = style.text_styles.get_mut(&TextStyle::Body) {
@@ -41,7 +51,7 @@ pub(super) fn style(ctx: &Context) {
     visuals.widgets.hovered.bg_fill = BORDER;
     visuals.widgets.hovered.weak_bg_fill = BORDER;
     style.visuals = visuals;
-    ctx.set_global_style(style);
+    style
 }
 
 pub(super) fn preserve_edits(view: &mut View, previous: &View) {
@@ -508,4 +518,54 @@ fn settings(
         .inner;
     let save = dialog_buttons(ui, t("launcher.save"), Action::SaveSettings(draft.clone()), t);
     chosen.or(save)
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::{Color32, Context, RawInput, Theme};
+
+    use super::{RAISED, TEXT, style};
+
+    /// What the launcher looks like after a frame in which the system reports `system`.
+    fn look(system: Option<Theme>) -> (Theme, Color32, Color32, Color32, Color32, Option<Color32>) {
+        let ctx = Context::default();
+        style(&ctx);
+        let input = RawInput {
+            system_theme: system,
+            ..RawInput::default()
+        };
+        // No renderer here: drop the frame's font texture uploads deliberately.
+        ctx.run_ui(input, |_| {}).textures_delta.clear();
+        let visuals = &ctx.global_style().visuals;
+        (
+            ctx.theme(),
+            visuals.strong_text_color(),
+            visuals.widgets.inactive.bg_fill,
+            visuals.widgets.inactive.weak_bg_fill,
+            visuals.selection.bg_fill,
+            visuals.override_text_color,
+        )
+    }
+
+    #[test]
+    fn lch_launcher_look_ignores_the_system_theme() {
+        let dark = look(Some(Theme::Dark));
+        assert_eq!(dark.0, Theme::Dark);
+        assert_eq!(dark.2, RAISED);
+        assert_eq!(dark.3, RAISED);
+        assert_eq!(dark.4, Color32::from_rgb(77, 64, 51));
+        assert_eq!(dark.5, Some(TEXT));
+        assert_eq!(look(Some(Theme::Light)), dark, "system light theme");
+        assert_eq!(look(None), dark, "no system theme");
+    }
+
+    /// The strong text (headings) stays light on the dark panels.
+    #[test]
+    fn lch_launcher_strong_text_is_light_under_a_light_system_theme() {
+        let (_, strong, ..) = look(Some(Theme::Light));
+        assert!(
+            strong.r() > 200 && strong.g() > 200 && strong.b() > 200,
+            "{strong:?}"
+        );
+    }
 }

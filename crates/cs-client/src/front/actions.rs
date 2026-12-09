@@ -287,6 +287,10 @@ impl FrontRuntime {
             self.answer_interact(answer);
             return true;
         }
+        if role == super::screens::loading::ZONE_LOAD_FAILED {
+            self.leave_failed_zone();
+            return true;
+        }
         if self.hud_answer(role, answer) {
             return true;
         }

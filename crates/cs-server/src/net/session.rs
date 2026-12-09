@@ -4,7 +4,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
-use cs_net::limits::chain;
+use cs_net::limits::{Violation, chain};
 use cs_net::{
     ConnectionHandle, Event, Inbound, Incoming, LimitsPhase, PreDecodeDecision, PreDecodeHook, SendOutcome,
     TrySendError,
@@ -425,14 +425,18 @@ pub(super) async fn run(
                     break;
                 }
             }
-            event = inbound.recv() => {
+            event = inbound.recv_with_close_info() => {
                 match event {
                     Some(Event::Message(message)) => {
                         if !session.dispatch(message).await {
                             break;
                         }
                     }
-                    _ => break,
+                    Some(Event::Closed { reason }) => {
+                        session.closed_by_transport(&reason);
+                        break;
+                    }
+                    None => break,
                 }
             }
         }
@@ -481,6 +485,20 @@ struct Session {
 }
 
 impl Session {
+    /// LIM-003, LIM-004, LIM-020: a connection that the transport cut at a NET-031 timeout
+    /// before its login completed (first message, login deadline, a frame left unfinished, a
+    /// client that stops reading) counts against its client address, the PROXY source behind a
+    /// listed forwarder (NET-005), as a strike. A peer's own `Disconnect` and a player's idle
+    /// timeout after login do not.
+    fn closed_by_transport(&self, close: &cs_net::CloseInfo) {
+        if close.reason == DisconnectReason::Timeout
+            && close.peer_disconnect.is_none()
+            && self.authenticated.is_none()
+        {
+            self.service.limits.report(self.ip, Violation::Timeout);
+        }
+    }
+
     async fn finish_world(&mut self) {
         if let Some(world) = &self.world
             && self.world_state.has_resident()

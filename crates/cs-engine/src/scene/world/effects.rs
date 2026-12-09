@@ -442,8 +442,13 @@ impl WorldEffects {
             })
         };
         let mut effects = Self {
-            runtime: EffectRuntime::from_profile(seed, profile)?.with_factories(factories()?),
-            gameplay: EffectRuntime::from_profile(seed, profile)?.with_factories(factories()?),
+            // FXR-004: both runtimes, and those of every later zone, count serials on the run's one counter.
+            runtime: EffectRuntime::from_profile(seed, profile)?
+                .with_factories(factories()?)
+                .with_serials(assets.effect_serials.clone()),
+            gameplay: EffectRuntime::from_profile(seed, profile)?
+                .with_factories(factories()?)
+                .with_serials(assets.effect_serials.clone()),
             gameplay_motion: MotionSettings::from_profile(profile),
             pending_gameplay_effects: Vec::new(),
             gameplay_projectiles: ProjectileSettings::from_profile(profile),
@@ -976,6 +981,25 @@ impl WorldEffects {
         self.bundles.extend(bundles);
         self.plug_effect_bundles.extend(plug_effect_bundles);
         Ok(())
+    }
+
+    /// The next words of the zone runtime's and the gameplay runtime's client generators (FXR-004's stream 0),
+    /// drawn from copies so that the runtimes are left as they were.
+    #[cfg(test)]
+    pub(crate) fn client_words(&mut self) -> [u32; 2] {
+        [
+            self.runtime.presentation_random().clone().next(),
+            self.gameplay.presentation_random().clone().next(),
+        ]
+    }
+
+    /// Reserves the next instance serial of the zone runtime, then of the gameplay runtime (FXR-004).
+    #[cfg(test)]
+    pub(crate) fn reserve_serials(&mut self) -> [u64; 2] {
+        [
+            self.runtime.reserve_serial().unwrap(),
+            self.gameplay.reserve_serial().unwrap(),
+        ]
     }
 
     /// Every asset the effect library and the pooled loads have read, in order.

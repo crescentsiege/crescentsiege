@@ -58,10 +58,18 @@ pub(crate) struct WorldEntities {
 }
 
 impl WorldEntities {
-    pub fn new(profile: &Profile, zone: u16) -> Self {
+    /// [`Self::with_seed`] with the presentation seed 0.
+    #[cfg(test)]
+    pub(crate) fn new(profile: &Profile, zone: u16) -> Self {
+        Self::with_seed(profile, zone, 0)
+    }
+
+    /// The entities of `zone`, whose presentation choices (specs/2A) draw from ENG-100's entity stream seeded with
+    /// `seed`, the presentation random source's seed.
+    pub fn with_seed(profile: &Profile, zone: u16, seed: u64) -> Self {
         let movement = MovementSettings::from_profile(profile);
         Self {
-            store: EntityStore::with_profile(profile, 0),
+            store: EntityStore::with_profile(profile, seed),
             selected: None,
             skills: Default::default(),
             hide_other_characters: false,

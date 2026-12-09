@@ -17,6 +17,10 @@ use crate::front::{
 /// Load request IDs of zone assets in the loading tracker, apart from other requests' IDs.
 const ZONE_ASSET_IDS: u64 = 1 << 63;
 
+/// The role of the error box a zone set that failed to load posts (ZON-091, GST-190): OK style, behaviour none,
+/// given the zone row's ID as `zone`. Its text is the role's string ID (GST-013).
+pub const ZONE_LOAD_FAILED: &str = "zone.load_failed";
+
 /// A texture or mesh zone entry requested (ENG-077), or the world set's effect preload (ENG-067), whose state the
 /// loading screen reads each frame.
 pub trait ZoneAsset: Send {
@@ -62,6 +66,9 @@ pub(in crate::front) struct ZoneLoading {
     /// Zone textures and meshes still loading, by their request ID in the tracker.
     assets: Vec<(u64, Box<dyn ZoneAsset>)>,
     asset_requests: u64,
+    /// Whether the zone set failed to load (ZON-091): the loading screen then stands still and never sends
+    /// `ZoneReady`.
+    failed: bool,
 }
 
 impl FrontRuntime {
@@ -114,6 +121,7 @@ impl FrontRuntime {
             window_root: id.and_then(|id| self.ui.windows.window(id)?.tree.root()),
             assets: Vec::new(),
             asset_requests: 0,
+            failed: false,
             display: LoadingDisplay {
                 window,
                 phase: LoadingPhase::Start,
@@ -125,6 +133,33 @@ impl FrontRuntime {
             },
         });
         self.update_loading(LoadingPhase::Start, 0.0, 0);
+    }
+
+    /// Whether the zone set of this loading screen failed to load (ZON-091); the host then stops loading the zone.
+    pub fn zone_load_failed(&self) -> bool {
+        self.zone_loading.as_ref().is_some_and(|zone| zone.failed)
+    }
+
+    /// ZON-091, ENG-075: the zone, terrain or environment of the zone set failed to load. The zone is not entered:
+    /// the loading screen stands still without sending `ZoneReady`, and the error box shows. Closing it returns to
+    /// character selection (see [`Self::leave_failed_zone`]). Does nothing outside a loading screen or a second time.
+    pub fn fail_zone_load(&mut self, error: &dyn std::fmt::Display) {
+        let Some(zone) = self.zone_loading.as_mut().filter(|zone| !zone.failed) else {
+            return;
+        };
+        zone.failed = true;
+        let row = zone.zone;
+        tracing::error!(zone = row, %error, "the zone could not be loaded");
+        self.post_box(ZONE_LOAD_FAILED, &[("zone", Value::UInt(u64::from(row)))]);
+    }
+
+    /// ZON-091: the zone error box was closed. Whether the server holds the character in `zone_loading` (a
+    /// `ZoneChange`) or in `entering` (the first zone after `EnterWorld`), the client asks to return to character
+    /// selection (MSG-003, Q-1684, Q-1686) and waits there for `CharacterList`, as the exit menu's return does.
+    pub(in crate::front) fn leave_failed_zone(&mut self) {
+        if self.zone_load_failed() {
+            self.return_to_character_select();
+        }
     }
 
     /// Makes `ZoneReady` wait for the textures and meshes zone entry requested (ENG-077, ENG-053's complete
@@ -369,7 +404,7 @@ impl FrontRuntime {
             return;
         }
         self.poll_zone_assets();
-        let Some(zone) = &mut self.zone_loading else {
+        let Some(zone) = self.zone_loading.as_mut().filter(|zone| !zone.failed) else {
             return;
         };
         let phase = zone.next_phase;

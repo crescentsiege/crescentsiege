@@ -68,6 +68,8 @@ mod messages;
 mod notice_delivery;
 #[path = "unit_server/npc_events.rs"]
 mod npc_events;
+#[path = "unit_server/ops_log.rs"]
+mod ops_log;
 #[path = "unit_server/ops_realm.rs"]
 mod ops_realm;
 #[path = "unit_server/ops_stop.rs"]

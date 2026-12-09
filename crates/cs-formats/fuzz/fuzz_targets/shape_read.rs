@@ -33,7 +33,7 @@ fn exercise(bytes: &[u8], script: &[u8]) {
         .iter()
         .filter_map(|part| part.behavior.sway)
         .map(|sway| {
-            sway.advance(SwayState::new(0), elapsed)
+            sway.advance(SwayState::new(), elapsed, &mut || 0x9e37_79b9_7f4a_7c15)
                 .ok()
                 .map_or(0.0, SwayState::factor)
         });

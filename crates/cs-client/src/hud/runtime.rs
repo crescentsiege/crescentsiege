@@ -71,7 +71,7 @@ impl FrontRuntime {
                 &self.content.profile,
                 &character,
                 player.zone,
-                self.time.number,
+                self.presentation_seed(),
             )));
             if let Some(hud) = &mut self.hud {
                 hud.chat.load_filter(self.content.tables.get(hud::CHAT_FILTER));
@@ -130,18 +130,12 @@ impl FrontRuntime {
     }
 
     pub(in crate::front) fn observe_hud(&mut self, message: &ServerMessage, previous_level: Option<u16>) {
-        if let ServerMessage::EnterWorld {
-            character,
-            zone,
-            tick,
-            ..
-        } = message
-        {
+        if let ServerMessage::EnterWorld { character, zone, .. } = message {
             self.hud = Some(Box::new(Hud::new(
                 &self.content.profile,
                 character,
                 *zone,
-                u64::from(*tick),
+                self.presentation_seed(),
             )));
             self.load_chat();
             if let Some(hud) = &mut self.hud {
@@ -1202,5 +1196,74 @@ impl HudEffects {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod presentation_tests {
+    use cs_profile::{
+        Profile,
+        engine::{engine_tables, profile_schema},
+    };
+    use cs_world::effects::random::Pcg32;
+
+    use super::*;
+    use crate::front::{FrontOptions, roles::FrontContent, stub::StubConfig};
+
+    fn character() -> CharState {
+        CharState {
+            id: 1,
+            name: "Fixture".into(),
+            race: 1,
+            class: 1,
+            nation: 1,
+            level: 1,
+            zone: 14,
+            appearance: vec![],
+            equipment: vec![],
+            hp: 1,
+            hp_max: 1,
+            mp: 0,
+            mp_max: 0,
+            stats: vec![],
+            experience: 0,
+            experience_next: 1,
+            flags: 0,
+            social: None,
+        }
+    }
+
+    /// The HUD's first choices after the world is entered (`EnterWorld`) on a front end seeded with `seed`.
+    fn hud_words(seed: u64, tick: u32) -> [u32; 3] {
+        let profile = Profile::defaults(&profile_schema().unwrap(), &engine_tables().unwrap());
+        let content = FrontContent::empty(profile.clone()).unwrap();
+        let port = StubConfig::default().into_port(3, "|").unwrap();
+        let mut front =
+            FrontRuntime::new(FrontOptions::default(), profile, Ok(content), Box::new(port)).unwrap();
+        front.set_presentation_seed(seed);
+        let enter = ServerMessage::EnterWorld {
+            zone: 14,
+            position: [0.0; 3],
+            heading: 0.0,
+            character: Box::new(character()),
+            tick,
+            tick_rate: 20,
+            time_of_day: 12.0,
+            entity: 1,
+        };
+        front.observe_hud(&enter, None);
+        let hud = front.hud.as_mut().unwrap();
+        [hud.random.next(), hud.random.next(), hud.random.next()]
+    }
+
+    /// T-ENG-03 (ENG-100): the HUD made at `EnterWorld` draws its choices from the HUD stream (2⁶³ + 2) seeded with
+    /// the front end's presentation seed, not from the server's tick: the same seed gives the same choices.
+    #[test]
+    fn t_eng_03_the_hud_draws_from_the_presentation_seed() {
+        let mut stream = Pcg32::new(31, (1 << 63) + 2);
+        let expected = [stream.next(), stream.next(), stream.next()];
+        assert_eq!(hud_words(31, 100), expected);
+        assert_eq!(hud_words(31, 900), expected, "the tick does not seed the HUD");
+        assert_ne!(hud_words(32, 100), expected, "the choices follow the seed");
     }
 }

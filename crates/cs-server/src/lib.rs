@@ -18,6 +18,7 @@ pub mod data;
 mod database;
 pub mod extensions;
 mod gm;
+pub mod logging;
 pub mod login;
 pub mod mall;
 mod net;

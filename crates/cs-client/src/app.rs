@@ -116,6 +116,8 @@ pub struct Startup {
     pub loading_wait: Duration,
     /// `--stats-file` (ENG-122); `main` sets it only in developer mode.
     pub stats_file: Option<PathBuf>,
+    /// The presentation random source's seed (ENG-100): `effects.seed` as `main` resolved it once.
+    pub presentation_seed: u64,
     /// PLAT-062's `Effective Configuration` for `write_diagnostics` (SET-074): the configuration loaded at
     /// start-up.
     pub effective_config: String,
@@ -788,6 +790,7 @@ impl WindowFront {
             frame_limits,
             loading_wait,
             stats_file,
+            presentation_seed,
             effective_config,
             trace: _,
         } = startup;
@@ -858,6 +861,7 @@ impl WindowFront {
             tasks,
         );
         let mut runtime = FrontRuntime::new(options, fallback, content, port)?;
+        runtime.set_presentation_seed(presentation_seed);
         runtime.install_settings_store(settings.store);
         // ENG-041, AUD-003: the splash sound and front-end music open and decode on the pool.
         runtime.install_sound_tasks(tasks.clone());
@@ -1360,6 +1364,8 @@ impl FrontGraphics {
             textures: HeldTextures::default(),
         };
         graphics.scene.attach_tasks(tasks.clone());
+        // ENG-100: the scenes' generators take the seed the HUD and the entities do.
+        graphics.scene.set_presentation_seed(runtime.presentation_seed());
         // ENG-050: the hosted world's and character-selection scene's short sounds load through the asset manager.
         graphics.scene.attach_assets(assets.clone());
         for id in runtime.content.loading_texture_requests() {

@@ -43,6 +43,13 @@ mod replay;
 pub use harness::{Harness, HarnessError};
 #[cfg(feature = "test-hooks")]
 pub use replay::ReplayHookError;
+#[cfg(feature = "test-hooks")]
+mod wire_script;
+#[cfg(feature = "test-hooks")]
+pub use wire_script::{
+    WIRE_SCRIPT_ACCOUNT, WIRE_SCRIPT_EXTENSION, WIRE_SCRIPT_EXTENSION_ID, WIRE_SCRIPT_PASSWORD,
+    WIRE_SCRIPT_WORLD, WireTranscript,
+};
 
 use cs_net::AdmissionCheck;
 
@@ -56,7 +63,6 @@ use cs_storage::{
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::oneshot;
-use tokio::time::timeout;
 use tracing::instrument::WithSubscriber as _;
 use tracing::{error, info, warn};
 
@@ -580,6 +586,32 @@ impl Server {
     #[must_use]
     pub fn stale_world_requests(&self) -> u64 {
         self.network.as_ref().map_or(0, Network::world_drops)
+    }
+
+    /// The shared connection limits of the running listeners (spec 45), for tests that check
+    /// which address a limit counted: `is_blocked` and `stats`.
+    #[cfg(feature = "test-hooks")]
+    #[must_use]
+    pub fn limits_for_test(&self) -> Option<cs_net::limits::Limits> {
+        self.network.as_ref().map(|network| network.limits().clone())
+    }
+
+    /// Hold or release the password hashing threads: while held, admitted logins wait in their
+    /// hash slots, so a test can fill the queue (ACC-003). Release before shutting down.
+    #[cfg(feature = "test-hooks")]
+    pub fn hold_password_hashing_for_test(&self, held: bool) {
+        if let Some(network) = &self.network {
+            network.login().hold_hashing_for_test(held);
+        }
+    }
+
+    /// Password jobs admitted to the hashing pool and not yet finished (ACC-003).
+    #[cfg(feature = "test-hooks")]
+    #[must_use]
+    pub fn password_jobs_for_test(&self) -> usize {
+        self.network
+            .as_ref()
+            .map_or(0, |network| network.login().hash_jobs_for_test())
     }
 
     /// Update the combat flag of a resident for the M5 test hook and future combat simulation.
@@ -1205,9 +1237,14 @@ impl Server {
                 );
                 let stop = network.stop();
                 tokio::pin!(stop);
-                match timeout(bound, &mut stop).await {
-                    Ok(result) => result.map_err(ServerError::from),
-                    Err(_) => {
+                let mut deadline = RealTimeDeadline::start(bound);
+                let finished = tokio::select! {
+                    result = &mut stop => Some(result),
+                    () = deadline.elapsed() => None,
+                };
+                match finished {
+                    Some(result) => result.map_err(ServerError::from),
+                    None => {
                         // Read who is still saving before dropping the network aborts those
                         // sessions; their storage requests already queued still drain below.
                         let unsaved = self
@@ -1238,6 +1275,60 @@ impl Server {
         network_result?;
         info!("cs-server stopped cleanly");
         Ok(())
+    }
+}
+
+/// The bound on the shutdown saves, in real time (SRV-003, OPS-030): it must fit inside the
+/// service manager's stop timeout, which counts real seconds. Tokio's clock is not used for
+/// it: a paused or auto-advancing test clock would otherwise end the wait while the storage
+/// thread, which that clock does not wait for, is still writing the saves. The timer thread
+/// ends as soon as the deadline is dropped.
+struct RealTimeDeadline {
+    expired: Option<oneshot::Receiver<()>>,
+    /// Dropping it wakes the timer thread, which then exits without firing.
+    _cancel: Option<std::sync::mpsc::Sender<()>>,
+    bound: Duration,
+}
+
+impl RealTimeDeadline {
+    fn start(bound: Duration) -> Self {
+        let (cancel, cancelled) = std::sync::mpsc::channel::<()>();
+        let (expire, expired) = oneshot::channel();
+        let spawned = std::thread::Builder::new()
+            .name("cs-shutdown-bound".into())
+            .spawn(move || {
+                if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = cancelled.recv_timeout(bound) {
+                    let _ = expire.send(());
+                }
+            });
+        match spawned {
+            Ok(_) => Self {
+                expired: Some(expired),
+                _cancel: Some(cancel),
+                bound,
+            },
+            Err(error) => {
+                warn!(event = "shutdown", %error, "no timer thread for the shutdown save bound; using the runtime clock");
+                Self {
+                    expired: None,
+                    _cancel: None,
+                    bound,
+                }
+            }
+        }
+    }
+
+    /// Resolves once the bound has passed.
+    async fn elapsed(&mut self) {
+        match self.expired.as_mut() {
+            // An error means the timer thread ended without firing, so it never will.
+            Some(expired) => {
+                if expired.await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+            None => tokio::time::sleep(self.bound).await,
+        }
     }
 }
 
@@ -1533,6 +1624,7 @@ async fn wait_for_ctrl_c(signal: impl Future<Output = io::Result<()>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::time::timeout;
 
     #[tokio::test]
     async fn ctrl_c_listener_failure_does_not_trigger_shutdown() {
@@ -1545,6 +1637,29 @@ mod tests {
             () = std::future::ready(()) => {}
         }
         wait_for_ctrl_c(std::future::ready(Ok(()))).await;
+    }
+
+    /// SRV-003, OPS-030: Tokio's clock, paused and auto-advancing whenever the runtime is idle
+    /// (as while the storage thread writes the saves), does not end the save bound.
+    #[tokio::test(start_paused = true)]
+    async fn srv_003_the_save_bound_is_real_time_that_a_paused_clock_cannot_skip() {
+        let mut deadline = RealTimeDeadline::start(Duration::from_secs(120));
+        let started = tokio::time::Instant::now();
+        assert!(
+            timeout(Duration::from_secs(600), deadline.elapsed())
+                .await
+                .is_err()
+        );
+        assert!(started.elapsed() >= Duration::from_secs(600));
+    }
+
+    /// SRV-003: the bound still ends the wait once it has passed.
+    #[tokio::test]
+    async fn srv_003_the_save_bound_ends_the_wait_once_it_has_passed() {
+        let mut deadline = RealTimeDeadline::start(Duration::ZERO);
+        timeout(Duration::from_secs(60), deadline.elapsed())
+            .await
+            .expect("an elapsed bound ended the wait");
     }
 }
 

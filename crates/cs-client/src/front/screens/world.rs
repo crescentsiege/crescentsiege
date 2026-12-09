@@ -211,7 +211,8 @@ impl FrontRuntime {
                     controls.apply_stat(id, value);
                 }
             }
-            let mut entities = WorldEntities::new(&self.content.profile, player.zone);
+            let mut entities =
+                WorldEntities::with_seed(&self.content.profile, player.zone, self.presentation_seed());
             // ENT-080 (Q-1584): a GM at `entities.hidden_gm_level` sees hidden enemies.
             entities.store.set_viewer(None, self.input.world.gm_level);
             self.world_entities = Some(entities);
@@ -537,16 +538,23 @@ impl FrontRuntime {
         self.exit_menu = false;
         self.close_window("exit_menu");
         match action {
-            ExitMenuReturnToCharacterSelect => {
-                let _ = self.queue_front(SessionRole::World, ClientMessage::ReturnToCharacterSelect);
-                self.select.has_list = false;
-                self.request_screen(Screen::CharacterSelect);
-            }
+            ExitMenuReturnToCharacterSelect => self.return_to_character_select(),
             ExitMenuLogout => self.request_logout(),
             ExitMenuOptions => self.open_exit_menu_options(),
             _ => {}
         }
         true
+    }
+
+    /// Asks the world server to return to character selection and shows it, waiting there for `CharacterList`
+    /// (GST-195). Leaving the world drops the world and zone sets (ENG-076). The exit menu's return and a zone that
+    /// failed to load (ZON-091) both take this path. A first zone that failed in `entering` was never entered, so the
+    /// list shown before `EnterWorld` is dropped here too: selection shows only the list that answers.
+    pub(in crate::front) fn return_to_character_select(&mut self) {
+        let _ = self.queue_front(SessionRole::World, ClientMessage::ReturnToCharacterSelect);
+        self.slots.fill(None);
+        self.select.has_list = false;
+        self.request_screen(Screen::CharacterSelect);
     }
 
     pub(crate) fn request_logout(&mut self) {

@@ -197,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "cs-formats"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "basisu",
  "blake3",
@@ -222,7 +222,7 @@ dependencies = [
 
 [[package]]
 name = "cs-launcher"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64",
  "blake3",
@@ -259,7 +259,7 @@ dependencies = [
 
 [[package]]
 name = "cs-pack-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64",
  "blake3",
@@ -280,7 +280,7 @@ dependencies = [
 
 [[package]]
 name = "cs-platform"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "directories",
  "libc",
@@ -296,7 +296,7 @@ dependencies = [
 
 [[package]]
 name = "cs-profile"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cs-formats",
  "cs-pack-core",

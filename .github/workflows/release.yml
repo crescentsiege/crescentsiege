@@ -1,5 +1,7 @@
-# Release builds: on a v* tag or by hand, build every platform with tools/release/. No tests run here: the gates in
-# ci.yml run on the exact tree before a release is published, as docs/hosting.md describes.
+# Release builds: on a v* tag or by hand, build every platform with tools/release/. The only tests here are the
+# windows-tests job: the workspace's tests on Windows without the GPU tests (tools/release/windows-tests.sh). The
+# Windows build waits for it, so a Windows test failure stops that build; the Linux builds don't wait. The full gates
+# in ci.yml still run on the exact tree before a release is published, as docs/hosting.md describes.
 # The draft GitHub release holds only the launcher downloads and their SHA256SUMS; the folder packages, cs-pack
 # and the server stay workflow artifacts. A maintainer reviews and publishes the draft.
 name: release
@@ -23,16 +25,47 @@ env:
   APPIMAGE_RUNTIME_SHA256: 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
 
 jobs:
+  # The workspace's tests with default features on Windows, except the tests that need a GPU: the runner's DX12
+  # backend would run them on its software adapter. No clippy or fmt; ci.yml has those.
+  windows-tests:
+    runs-on: windows-2025
+    env:
+      # As in ci.yml: full debug info for every test target outgrows the disk; line tables keep panic lines.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      CARGO_INCREMENTAL: 0
+    steps:
+      # Git on the Windows runners checks text out with CRLF line endings. Tests compare committed text fixtures
+      # byte for byte, and bash can't run a script with CRLF line endings.
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Toolchain
+        shell: bash
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Tests
+        shell: bash
+        run: |
+          df -h .
+          tools/release/windows-tests.sh
+      - name: Disk space after the tests
+        if: always()
+        shell: bash
+        run: df -h .
+
+  # The Linux builds. The Windows build is its own job below, because only it waits for windows-tests and a matrix
+  # leg can't have its own `needs`.
   build:
     strategy:
-      # One platform's failure doesn't cancel the others; the draft job still needs every build.
+      # One platform's failure doesn't cancel the other; the draft job still needs every build.
       fail-fast: false
       matrix:
         include:
           - platform: linux-x86-64
             os: ubuntu-22.04
-          - platform: windows-x86-64
-            os: windows-2025
           - platform: linux-aarch64
             os: ubuntu-24.04-arm
     runs-on: ${{ matrix.os }}
@@ -49,7 +82,6 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
       - name: System packages
-        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config libasound2-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev xvfb mesa-vulkan-drivers libegl1 libgl1-mesa-dri
       - name: AppImage tools
         if: matrix.platform == 'linux-x86-64'
@@ -78,14 +110,9 @@ jobs:
       - name: Toolchain
         shell: bash
         run: rustup show active-toolchain || rustup toolchain install
-      - name: Build (Linux)
-        if: runner.os == 'Linux'
+      - name: Build
         shell: bash
         run: tools/release/build.sh "${{ matrix.platform }}" --out dist
-      - name: Build (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: ./tools/release/build.ps1 "${{ matrix.platform }}" -Out dist
       # Workflow artifacts. Only the launcher downloads become release assets (the draft job); the publish
       # script fetches the rest with `gh run download`. The folder packages travel as their archives, which
       # keep the executables' file modes.
@@ -120,8 +147,43 @@ jobs:
           path: dist/cs-server-*.tar.gz
           if-no-files-found: error
 
+  build-windows:
+    needs: windows-tests
+    runs-on: windows-2025
+    env:
+      # The same repository variables as the build job.
+      CS_BUILD_URL: ${{ vars.CS_BUILD_URL }}
+      CS_BUILD_KEYS: ${{ vars.CS_BUILD_KEYS }}
+      CS_DEFAULT_REALM: ${{ vars.CS_DEFAULT_REALM }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Toolchain
+        shell: bash
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Build
+        shell: pwsh
+        run: ./tools/release/build.ps1 windows-x86-64 -Out dist
+      # The same artifacts as the build job's linux-x86-64 leg.
+      - name: Upload the launcher download
+        uses: actions/upload-artifact@v4
+        with:
+          name: launcher-download-windows-x86-64
+          path: dist/CrescentSiege-*
+          if-no-files-found: error
+      - name: Upload the folder packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: folders-windows-x86-64
+          path: |
+            dist/client.windows-x86-64-*
+            dist/launcher.windows-x86-64-*
+          if-no-files-found: error
+
   draft:
-    needs: build
+    needs: [build, build-windows]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

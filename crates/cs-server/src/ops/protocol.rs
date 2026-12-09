@@ -888,6 +888,7 @@ mod tests {
                 capacity: 1024,
                 retries: 0,
             },
+            log_dropped_lines: 0,
         };
         let response = Response::status(report.clone());
         assert!(response.ok);

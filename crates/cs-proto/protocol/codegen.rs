@@ -623,16 +623,28 @@ fn session_rules(out: &mut String, messages: &[Message]) -> fmt::Result {
         "/// Classify a client request by ID before decoding its body (MSG-003, SES-030).
 /// A request valid only in `in_world` is dropped and counted in `entering` (Q-1559), in
 /// `zone_loading`, and in `character_select` after the world was left; any other request
-/// outside its states is a protocol error.
+/// outside its states is a protocol error. `ReturnToCharacterSelect`, valid in `in_world`,
+/// `entering` and `zone_loading` (Q-1684, Q-1686), is dropped and counted the same way in
+/// `character_select` after the world was left.
 /// `left_world` identifies character selection after the player left the world.
 pub fn check_client_state(id: u16, state: crate::SessionState, left_world: bool) -> crate::StateCheck {{
     use crate::{{SessionState, StateCheck}};
     let Some(info) = client_message_info(id) else {{
         return StateCheck::ProtocolError;
     }};
+    let world_request = info.states.contains(&SessionState::InWorld)
+        && info
+            .states
+            .iter()
+            .all(|valid| {{
+                matches!(
+                    valid,
+                    SessionState::InWorld | SessionState::Entering | SessionState::ZoneLoading
+                )
+            }});
     if info.states.contains(&state) {{
         StateCheck::Accept
-    }} else if info.states == [SessionState::InWorld]
+    }} else if world_request
         && (matches!(state, SessionState::Entering | SessionState::ZoneLoading)
             || (state == SessionState::CharacterSelect && left_world))
     {{

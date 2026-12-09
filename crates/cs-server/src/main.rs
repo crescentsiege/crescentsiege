@@ -304,9 +304,26 @@ fn run(cli: &Cli, ready_file: Option<&Path>, stop_file: Option<&Path>) -> ExitCo
     if let Some(db) = cli.db.clone() {
         cfg.set_storage_path(db);
     }
-    let _log_guard = match cs_platform::log::init(cfg.log.to_platform()) {
+    let log = match cs_server::logging::init(&cfg.log.to_platform(), cfg.log.audit_queue_lines) {
         Ok(guard) => guard,
         Err(err) => return fail(&err.to_string()),
+    };
+    let code = serve(cfg, ready_file, stop_file);
+    // SRV-010, ARCH-120: every line goes through the log queues, so before the process exits
+    // (0, 2, 3 or 1) the writer thread writes what is still queued, waiting at most
+    // `SHUTDOWN_FLUSH_TIMEOUT`. The runtime is gone by now, so no task adds lines. A panic on
+    // this thread unwinds through `log`, whose drop does the same.
+    if let Err(err) = log.flush() {
+        eprintln!("{PROGRAM_NAME}: the log may miss its last lines: {err}");
+    }
+    code
+}
+
+/// `cs-server run` after logging has started: the server, until it stops.
+fn serve(cfg: ServerConfig, ready_file: Option<&Path>, stop_file: Option<&Path>) -> ExitCode {
+    let fail = |message: &str| {
+        eprintln!("{PROGRAM_NAME}: {message}");
+        ExitCode::FAILURE
     };
     // Before anything is opened: a stale stop file must not stop the new server at once.
     let stop_file = match stop_file.map(StopFile::prepare).transpose() {
@@ -649,7 +666,7 @@ fn run_social_admin(
         .map_err(|error| error.to_string())?;
         writeln!(io::stdout().lock(), "{output}").map_err(|error| error.to_string())
     })();
-    tracing::info!(actor = "local operator", %command, ok = result.is_ok(), error = ?result.as_ref().err(), "social admin command");
+    tracing::info!(event = cs_server::logging::ADMIN_COMMAND_EVENT, actor = "local operator", %command, ok = result.is_ok(), error = ?result.as_ref().err(), "social admin command");
     result
 }
 
@@ -666,9 +683,21 @@ fn load_optional_config(
         .map_err(|err| err.to_string())
 }
 
-fn init_admin_logging(cfg: Option<&ServerConfig>) -> Result<cs_platform::log::LogGuard, String> {
-    let settings = cfg.map_or_else(LogSettings::default, |c| c.log.to_platform_for_admin());
-    cs_platform::log::init(settings).map_err(|err| err.to_string())
+/// Starts an administrative command's log. Its lines go through the log queues too; the guard
+/// writes out what is queued when the command's arm drops it, before the process exits, also
+/// when the command fails or panics (ARCH-120).
+fn init_admin_logging(cfg: Option<&ServerConfig>) -> Result<cs_server::logging::ServerLog, String> {
+    let (settings, audit_lines) = cfg.map_or_else(
+        || {
+            let settings = LogSettings {
+                queue_lines: config::DEFAULT_LOG_QUEUE_LINES,
+                ..LogSettings::default()
+            };
+            (settings, config::DEFAULT_AUDIT_QUEUE_LINES)
+        },
+        |c| (c.log.to_platform_for_admin(), c.log.audit_queue_lines),
+    );
+    cs_server::logging::init(&settings, audit_lines).map_err(|err| err.to_string())
 }
 
 fn resolve_db_path(db_flag: Option<&std::path::Path>, cfg: Option<&ServerConfig>) -> Result<PathBuf, String> {

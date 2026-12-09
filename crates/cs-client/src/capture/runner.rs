@@ -664,6 +664,21 @@ pub(super) fn settings(profile: &Profile, manifest: &BTreeMap<String, Value>) ->
     out
 }
 
+/// Run `run`'s `effects.seed` (ENG-100, FXR-120): k + 1 for `vary`'s run k (REF-019), else the capture's
+/// `effects.seed` setting, else 0. A capture never takes a clock seed, so that it repeats.
+fn capture_seed(capture: &Capture, settings: &BTreeMap<String, Value>, run: u32) -> u64 {
+    capture.vary.as_ref().map_or_else(
+        || {
+            settings
+                .get("effects.seed")
+                .and_then(Value::as_integer)
+                .and_then(|n| u64::try_from(n).ok())
+                .unwrap_or(0)
+        },
+        |_| u64::from(run) + 1,
+    )
+}
+
 fn setup_capture(root: &Path, relative: &Path) -> bool {
     let categories = ["hud", "windows", "war", "entities"];
     root.file_name()
@@ -996,6 +1011,9 @@ impl Trial {
             .map(|sample| &sample.event)
             .collect();
         let mut probe = setup.session(appearance, 0.0)?;
+        // The probe aligns with run 0, so it draws as run 0 does.
+        let probe_seed = capture_seed(capture, &setup.settings, 0);
+        probe.front.set_presentation_seed(probe_seed);
         let mut probe_scene = None;
         let mut wait_until = None;
         while probe.now < u64::from(MAX_TICKS) {
@@ -1013,7 +1031,7 @@ impl Trial {
                     setup.size,
                     |key| setup.settings.get(key),
                 )?;
-                renderer.scene.configure(0.0, None, capture)?;
+                renderer.scene.configure(0.0, probe_seed, capture)?;
                 probe.front.follow_chosen_clip(true);
                 probe_scene = Some(renderer.scene);
             }
@@ -1065,13 +1083,8 @@ impl Trial {
                     setup.size,
                     |key| setup.settings.get(key),
                 )?;
-                let seed = capture.vary.as_ref().map(|_| u64::from(index) + 1).or_else(|| {
-                    setup
-                        .settings
-                        .get("effects.seed")
-                        .and_then(Value::as_integer)
-                        .and_then(|n| u64::try_from(n).ok())
-                });
+                let seed = capture_seed(capture, &setup.settings, index);
+                session.front.set_presentation_seed(seed);
                 renderer.scene.configure(phase, seed, capture)?;
                 if let (Some(route), Some(assets)) = (setup.route, &setup.options_assets) {
                     renderer.scene.set_options_player(options::placeholder_asset(

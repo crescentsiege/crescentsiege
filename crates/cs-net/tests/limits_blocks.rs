@@ -288,6 +288,38 @@ fn t_lim_03_flood_logs_one_line_per_address_per_minute() {
     assert_eq!(log.lines("limit refusals").len(), totals.len());
 }
 
+/// LIM-003, LIM-004, LIM-020: a connection cut at a NET-031 timeout before login (a slowloris)
+/// is counted for its address as `timeouts` in the address's one line a minute, and is a strike:
+/// the fifth within ten minutes blocks the address. Other addresses are untouched.
+#[test]
+fn lim_003_timeouts_are_counted_per_address_and_strike_towards_a_block() {
+    let (log, _guard) = capture();
+    let (limits, clock) = limits(LimitsConfig::default());
+    let slow = ip("198.51.100.40");
+    for count in 1..=4 {
+        limits.report(slow, Violation::Timeout);
+        assert!(!limits.is_blocked(slow), "blocked after {count}");
+        clock.advance(Duration::from_secs(1));
+    }
+    let lines = log.violations(slow);
+    assert_eq!(lines.len(), 1, "{lines:#?}");
+    assert_eq!(field(&lines[0], "timeouts"), 1);
+    limits.report(slow, Violation::Timeout);
+    assert!(limits.is_blocked(slow));
+    assert_eq!(
+        limits.admit(DIRECT, peer(slow)).unwrap_err(),
+        Refusal::AutoBlocked
+    );
+    drop(limits.admit(DIRECT, peer(ip("198.51.100.41"))).unwrap());
+    clock.advance(Duration::from_secs(60));
+    limits.maintain();
+    let lines = log.violations(slow);
+    assert_eq!(lines.len(), 2, "{lines:#?}");
+    assert_eq!(field(&lines[1], "timeouts"), 4);
+    assert_eq!(field(&lines[1], "auto_blocks"), 1);
+    assert!(log.violations(ip("198.51.100.41")).is_empty());
+}
+
 #[test]
 fn server_wide_refusals_are_logged_once_per_interval() {
     let (log, _guard) = capture();
@@ -637,4 +669,34 @@ fn config_validation_bounds_rates_costs_and_prefix() {
 fn maintenance_outside_a_runtime_is_an_error() {
     let (limits, _clock) = limits(LimitsConfig::default());
     assert_eq!(limits.spawn_maintenance().unwrap_err(), NoRuntime);
+}
+
+/// LIM-004, LIM-010, LIM-020 (Q-1685): an oversized or undecodable frame is counted for its
+/// address as `malformed_frames` and is a strike: the fifth within ten minutes blocks the address.
+#[test]
+fn lim_004_malformed_frames_are_counted_per_address_and_strike_towards_a_block() {
+    let (log, _guard) = capture();
+    let (limits, clock) = limits(LimitsConfig::default());
+    let sender = ip("198.51.100.42");
+    for count in 1..=4 {
+        limits.report(sender, Violation::MalformedFrame);
+        assert!(!limits.is_blocked(sender), "blocked after {count}");
+        clock.advance(Duration::from_secs(1));
+    }
+    let lines = log.violations(sender);
+    assert_eq!(lines.len(), 1, "{lines:#?}");
+    assert_eq!(field(&lines[0], "malformed_frames"), 1);
+    assert_eq!(field(&lines[0], "timeouts"), 0);
+    limits.report(sender, Violation::MalformedFrame);
+    assert!(limits.is_blocked(sender));
+    assert_eq!(
+        limits.admit(DIRECT, peer(sender)).unwrap_err(),
+        Refusal::AutoBlocked
+    );
+    clock.advance(Duration::from_secs(60));
+    limits.maintain();
+    let lines = log.violations(sender);
+    assert_eq!(lines.len(), 2, "{lines:#?}");
+    assert_eq!(field(&lines[1], "malformed_frames"), 4);
+    assert_eq!(field(&lines[1], "auto_blocks"), 1);
 }

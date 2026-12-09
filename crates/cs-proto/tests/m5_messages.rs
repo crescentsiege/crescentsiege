@@ -487,7 +487,9 @@ fn t_msg_04_all_ids_and_states_and_ses_030_transitions() {
             0x0201 | 0x0203 | 0x0205 | 0x0207 => Some(character_select),
             0x0209 => Some(loading),
             0x0501..=0x0503 | 0x0506 | 0x0508 => Some(in_world),
-            0x020a | 0x020b | 0x0301 | 0x030b | 0x030c | 0x030f | 0x0401 | 0x0405 | 0x0601 => Some(in_world),
+            // MSG-003 (Q-1684, Q-1686): also valid while the first or a later zone loads.
+            0x020a => Some(&[InWorld, Entering, ZoneLoading][..]),
+            0x020b | 0x0301 | 0x030b | 0x030c | 0x030f | 0x0401 | 0x0405 | 0x0601 => Some(in_world),
             0x0703..=0x0706
             | 0x0708
             | 0x0709
@@ -668,7 +670,7 @@ fn t_msg_04_all_ids_and_states_and_ses_030_transitions() {
             for left_world in [false, true] {
                 let expected = match client_states {
                     Some(allowed) if allowed.contains(&state) => StateCheck::Accept,
-                    Some([InWorld])
+                    Some([InWorld] | [InWorld, Entering, ZoneLoading])
                         if matches!(state, Entering | ZoneLoading)
                             || (state == CharacterSelect && left_world) =>
                     {

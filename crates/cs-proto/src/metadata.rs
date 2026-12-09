@@ -119,6 +119,8 @@ mod tests {
 
     /// SES-030 (Q-1559), MSG-003: in `entering`, every client request valid only in `in_world` is
     /// dropped and counted exactly where `zone_loading` drops it, whatever `left_world` says.
+    /// `ReturnToCharacterSelect`, valid in `entering` and `zone_loading` too (Q-1684, Q-1686), is
+    /// accepted there; `Logout` is still dropped in `entering`.
     #[test]
     fn ses_030_entering_drops_in_world_only_requests_like_zone_loading() {
         let mut dropped = 0;
@@ -143,10 +145,9 @@ mod tests {
                 );
             }
         }
-        // Requests from every in-world range, ReturnToCharacterSelect and Logout included.
+        // Requests from every in-world range, Logout included.
         assert!(dropped >= 150, "{dropped}");
         for name in [
-            "ReturnToCharacterSelect",
             "Logout",
             "NpcAnswer",
             "ClanCreate",
@@ -160,6 +161,10 @@ mod tests {
                 "{name}"
             );
         }
+        assert_eq!(
+            check_client_state(id_of("ReturnToCharacterSelect"), Entering, false),
+            StateCheck::Accept
+        );
     }
 
     /// SES-030, MSG-003: the `entering` drop covers only in-world requests. A request of another
@@ -170,7 +175,7 @@ mod tests {
         let mut other_phases = 0;
         for &id in ClientMessage::IDS {
             let info = client_message_info(id).unwrap();
-            if info.states.contains(&Entering) || info.states == [InWorld] {
+            if info.states.contains(&Entering) || info.states.contains(&InWorld) {
                 continue;
             }
             other_phases += 1;
@@ -204,7 +209,14 @@ mod tests {
                 );
             }
         }
-        for name in ["Hello", "Ping", "Pong", "Disconnect", "ZoneReady"] {
+        for name in [
+            "Hello",
+            "Ping",
+            "Pong",
+            "Disconnect",
+            "ZoneReady",
+            "ReturnToCharacterSelect",
+        ] {
             assert_eq!(
                 check_client_state(id_of(name), Entering, false),
                 StateCheck::Accept,
@@ -218,6 +230,59 @@ mod tests {
             check_client_state(unknown, Entering, false),
             StateCheck::ProtocolError
         );
+    }
+
+    /// MSG-003, ZON-091 (Q-1684, Q-1686): `ReturnToCharacterSelect` is accepted in `in_world`, in
+    /// `entering` (a first zone that failed to load) and in `zone_loading` (a zone change that
+    /// failed to load); in `character_select` after the world was left it is dropped and counted as
+    /// an in-world request is, and elsewhere it is a protocol error. `Logout` is still valid only in
+    /// `in_world`, and dropped and counted in `entering` and `zone_loading`.
+    #[test]
+    fn msg_003_zon_091_return_to_character_select_is_valid_while_a_zone_loads() {
+        let id = id_of("ReturnToCharacterSelect");
+        assert_eq!(
+            client_message_info(id).unwrap().states,
+            [InWorld, Entering, ZoneLoading]
+        );
+        for left_world in [false, true] {
+            for (state, expected) in [
+                (InWorld, StateCheck::Accept),
+                (Entering, StateCheck::Accept),
+                (ZoneLoading, StateCheck::Accept),
+                (Hello, StateCheck::ProtocolError),
+                (Login, StateCheck::ProtocolError),
+                (ServerSelect, StateCheck::ProtocolError),
+                (Ticket, StateCheck::ProtocolError),
+            ] {
+                assert_eq!(
+                    check_client_state(id, state, left_world),
+                    expected,
+                    "{state:?}, left_world {left_world}"
+                );
+            }
+        }
+        assert_eq!(
+            check_client_state(id, CharacterSelect, true),
+            StateCheck::DropAndCount
+        );
+        assert_eq!(
+            check_client_state(id, CharacterSelect, false),
+            StateCheck::ProtocolError
+        );
+        let logout = id_of("Logout");
+        assert_eq!(client_message_info(logout).unwrap().states, [InWorld]);
+        for (state, left_world) in [
+            (Entering, false),
+            (Entering, true),
+            (ZoneLoading, false),
+            (CharacterSelect, true),
+        ] {
+            assert_eq!(
+                check_client_state(logout, state, left_world),
+                StateCheck::DropAndCount,
+                "{state:?}, left_world {left_world}"
+            );
+        }
     }
 
     #[test]

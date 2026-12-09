@@ -101,7 +101,7 @@ tested = ["cs-profile/tests/t_arch_04.rs::t_arch_04_wrong_api_version_names_file
 [id."ARCH-050"]
 file = "02-architecture.md"
 implemented = ["crates/cs-script/src/host.rs"]
-tested = ["cs-script/tests/t_arch_05.rs::t_arch_05_file_network_os_clock_debug_and_module_access_are_contained", "cs-script/tests/t_arch_05.rs::t_arch_05_sandbox_has_none_of_the_removed_globals"]
+tested = ["cs-script/tests/t_arch_05.rs::t_arch_05_file_network_os_clock_debug_and_module_access_are_contained", "cs-script/tests/t_arch_05.rs::t_arch_05_sandbox_has_none_of_the_removed_globals", "cs-script::host::tests::arch_050_dropped_and_reloaded_hosts_release_everything_their_callbacks_held"]
 
 [id."ARCH-051"]
 file = "02-architecture.md"
@@ -288,8 +288,8 @@ tested = ["cs-storage::clock::tests::arch_112_persistence_timestamps_are_utc_sec
 
 [id."ARCH-120"]
 file = "02-architecture.md"
-implemented = ["crates/cs-platform/src/log.rs", "crates/cs-client/src/main.rs", "crates/cs-launcher/src/logging.rs", "crates/cs-server/src/config.rs::to_platform_for_admin", "crates/cs-server/src/main.rs"]
-tested = ["cs-platform/tests/log_tests.rs::log_rotation_via_tracing_subscriber_and_ring_buffer", "cs-server::config::tests::ops_arch_120_log_files_stay_within_max_files_of_max_file_mib"]
+implemented = ["crates/cs-platform/src/log.rs", "crates/cs-client/src/main.rs", "crates/cs-launcher/src/logging.rs", "crates/cs-server/src/config.rs::to_platform_for_admin", "crates/cs-server/src/main.rs", "crates/cs-server/src/logging.rs"]
+tested = ["cs-platform/tests/log_tests.rs::log_rotation_via_tracing_subscriber_and_ring_buffer", "cs-server::config::tests::ops_arch_120_log_files_stay_within_max_files_of_max_file_mib", "cs-server::config::tests::ops_srv_010_q_1682_log_queue_keys_have_their_defaults_and_ranges", "cs-server::config::tests::ops_srv_003_the_last_lines_before_exit_are_in_the_log_file", "cs-server/tests/unit_server/ops_log.rs::ops_srv_010_a_stalled_log_file_never_stalls_a_zone_tick", "cs-server::logging::tests::arch_120_lines_keep_the_platform_format", "cs-server::logging::tests::q_1682_a_full_audit_queue_waits_and_drops_nothing_while_ordinary_lines_drop", "cs-server::logging::tests::arch_120_dropping_the_log_closes_its_file_first"]
 
 [id."ARCH-121"]
 file = "02-architecture.md"
@@ -308,12 +308,15 @@ tested = [
 
 [id."ARCH-123"]
 file = "02-architecture.md"
-implemented = ["crates/cs-platform/src/log.rs", "crates/cs-platform/src/crash.rs", "crates/cs-server/src/ops/protocol.rs"]
+implemented = ["crates/cs-platform/src/log.rs", "crates/cs-platform/src/crash.rs", "crates/cs-server/src/ops/protocol.rs", "crates/cs-server/src/logging.rs"]
 tested = [
     "cs-platform/tests/config_layers.rs::t_arch_06_secret_file_and_debug_are_redacted",
     "cs-storage/tests/storage_tests.rs::logs_never_contain_passwords_or_hashes",
     "cs-platform/tests/log_tests.rs::secret_redacts_debug_and_display",
     "cs-platform/tests/config_sections.rs::t_arch_06_repeatable_secret_errors_use_the_entry_index_and_redact",
+    "cs-server::logging::tests::q_1682_audit_lines_are_the_command_events",
+    "cs-server::logging::tests::q_1682_command_events_go_to_the_audit_queue",
+    "cs-server::logging::tests::q_1682_a_full_audit_queue_waits_and_drops_nothing_while_ordinary_lines_drop",
 ]
 
 [file."03-platform.md"]
@@ -1926,14 +1929,41 @@ source = "auto"
 
 [id."ZON-091"]
 file = "17-zones.md"
-# Gap: in the windowed client a zone, terrain or environment that fails to load ends the client with the error (the
-# scene's tick fails and the frame loop stops) rather than showing a message box and returning to character selection;
-# the protocol has no return while the server holds the character in zone loading (MSG-003 drops
-# `ReturnToCharacterSelect` there) (T-ZON-11, T-ENG-11).
-implemented = ["crates/cs-engine/src/scene/world.rs"]
-tested = ["cs-viewer/tests/integration.rs::t_m2_synthetic_world_fly_through"]
-unit = "none"
-reason = "Entering a zone stages its GPU-backed assets (cs-engine's Assets owns the GPU device) before committing; the failure path and its message box run only with the renderer, end to end."
+# A zone, terrain or environment that fails to load behind the loading screen (capture/scene.rs Scene::tick) is never
+# entered: the loading screen stands still without sending `ZoneReady` and shows the GST-190 catalogue's box, role
+# `zone.load_failed` (OK style, behaviour none, argument `zone`; its text the role's GST-013 string ID,
+# `front.zone.load_failed` unless the profile maps it, Q-1687). Closing the box, in `zone_loading` or in `entering` for
+# the first zone after `EnterWorld` (Q-1686), sends `ReturnToCharacterSelect` (MSG-003, Q-1684) and shows character
+# selection without the list shown before, waiting for `CharacterList`: the exit menu's return path, after which
+# ENG-076 drops the world and zone sets (T-ZON-11, T-ENG-11). The client accepts the list answering a return from
+# `entering` only once it sent one there. The server takes the request in both states and releases the character at
+# once: saved at the transfer's destination from `zone_loading`, unmoved from `entering`.
+implemented = [
+    "crates/cs-engine/src/scene/world.rs",
+    "crates/cs-client/src/capture/scene.rs::tick_frame",
+    "crates/cs-client/src/front/screens/loading.rs::fail_zone_load",
+    "crates/cs-client/src/front/screens/loading.rs::leave_failed_zone",
+    "crates/cs-client/src/front/screens/world.rs::return_to_character_select",
+    "crates/cs-client/src/net/runtime.rs::admits",
+    "crates/cs-client/src/net/runtime.rs::valid_message",
+    "crates/cs-profile/src/engine/front.rs::MESSAGE_ROLES",
+    "crates/cs-proto/protocol/messages.toml",
+    "crates/cs-server/src/world/session.rs::request_leave",
+    "crates/cs-server/src/world/session.rs::retry_leave",
+    "crates/cs-server/src/world/session.rs::finish",
+]
+tested = [
+    "cs-viewer/tests/integration.rs::t_m2_synthetic_world_fly_through",
+    "cs-client::capture::scene::tests::t_zon_11_a_zone_whose_terrain_fails_to_load_returns_to_character_select_with_the_message",
+    "cs-client::capture::scene::tests::t_zon_11_a_first_zone_whose_terrain_fails_to_load_returns_from_entering_to_character_select",
+    "cs-client::net::runtime::tests::zon_091_return_to_character_select_goes_out_in_zone_loading_and_its_list_is_accepted",
+    "cs-proto::metadata::tests::msg_003_zon_091_return_to_character_select_is_valid_while_a_zone_loads",
+    "cs-server/tests/unit_session.rs::msg_003_zon_091_return_to_character_select_while_a_zone_loads_releases_the_character",
+    "cs-server/tests/unit_server/parties.rs::zon_091_party_member_released_while_loading_a_zone_goes_offline_and_returns",
+    "cs-server/tests/unit_server/parties.rs::zon_091_release_while_loading_saves_through_busy_storage_and_a_disconnect",
+    "cs-server/tests/unit_session.rs::msg_003_zon_091_ses_015_return_to_character_select_while_entering_releases_the_character_unmoved",
+    "cs-server/tests/unit_server/parties.rs::zon_091_party_member_released_while_entering_goes_offline_and_returns",
+]
 
 [id."ZON-092"]
 file = "17-zones.md"
@@ -4824,6 +4854,7 @@ tested = [
     "cs-client::capture::scene::tests::eng_076_returning_to_character_select_releases_unreferenced_textures_at_once",
     "cs-client::capture::scene::tests::eng_076_a_lost_connection_releases_unreferenced_textures_at_once",
     "cs-engine::assets::meshes::tests::eng_075_076_an_unused_mesh_is_released_at_once_and_its_gpu_buffers_freed",
+    "cs-client::capture::scene::tests::t_zon_11_a_zone_whose_terrain_fails_to_load_returns_to_character_select_with_the_message",
 ]
 
 [id."ENG-077"]
@@ -4868,8 +4899,10 @@ implemented = [
     "crates/cs-client/src/settings/flags.rs::enable_developer_mode",
     "crates/cs-client/src/settings/flags.rs::prepare_for_launch",
     "crates/cs-client/src/main.rs",
+    "crates/cs-client/src/config.rs",
 ]
 tested = [
+    "cs-client::config::tests::eng_100_a_release_build_ignores_a_configured_seed",
     "cs-client::settings::flags::tests::eng_081_142_developer_flags_imply_developer_mode_and_a_release_build_refuses_them",
     "cs-client::settings::flags::tests::launch::eng_081_developer_mode_skips_token_and_content_checks",
     "cs-client/tests/launcher_startup.rs::t_eng_12_developer_mode_starts_without_token_or_content_checks",
@@ -5055,7 +5088,23 @@ file = "20-engine-core.md"
 implemented = [
     "crates/cs-audio/src/game/characters.rs",
     "crates/cs-audio/src/game/world.rs",
+    "crates/cs-client/src/capture/runner.rs::capture_seed",
+    "crates/cs-client/src/config.rs",
+    "crates/cs-client/src/hud/mod.rs",
+    "crates/cs-client/src/items/service.rs",
+    "crates/cs-client/src/items/service/playback.rs",
+    "crates/cs-client/src/main.rs",
+    "crates/cs-engine/src/assets/loading.rs",
+    "crates/cs-engine/src/scene/character.rs",
+    "crates/cs-engine/src/scene/entities.rs",
+    "crates/cs-engine/src/scene/geometry.rs",
+    "crates/cs-engine/src/scene/world.rs",
+    "crates/cs-formats/src/shape/sway.rs",
+    "crates/cs-render/src/world/birds.rs",
+    "crates/cs-render/src/world/objects.rs",
+    "crates/cs-world/src/entities/anim.rs",
     "crates/cs-world/src/environment/random.rs",
+    "crates/cs-world/src/random.rs::resolve_seed",
 ]
 tested = [
     "cs-audio::game::characters::tests::t_aud_04_armour_fallback_keeps_the_order_for_each_branch",
@@ -5065,9 +5114,20 @@ tested = [
     "cs-audio::game::world::tests::aud_040_uses_camera_for_admission_and_restarts_aliased_effect_assets",
     "cs-audio::game::world::tests::aud_041_weather_streams_loop_and_crossfade_on_environment_events",
     "cs-audio::game::world::tests::aud_042_birds_reset_individual_timers_after_strict_threshold",
+    "cs-client::config::tests::eng_100_a_release_build_ignores_a_configured_seed",
+    "cs-client::front::hud_runtime::presentation_tests::t_eng_03_the_hud_draws_from_the_presentation_seed",
+    "cs-client::hud::tests::eng_100_hud_generators_use_their_streams",
+    "cs-client/tests/world_session/item_windows/service_hotkey.rs::t_iwn_10_service_at_sixty_frames",
+    "cs-engine::scene::entities::tests::eng_100_cloak_simulation_draws_from_the_cloak_stream",
+    "cs-engine::scene::entities::tests::eng_100_event_choices_draw_from_the_client_generator",
+    "cs-engine::scene::world::tests::eng_100_shape_sway_draws_from_the_sway_stream",
+    "cs-engine::scene::world::tests::t_eng_03_the_world_scene_draws_from_the_presentation_seed",
+    "cs-world::assembly::tests::t_eng_03_environment_draws_follow_the_seed",
     "cs-world::assembly::tests::t_eng_03_zone_stars_are_the_same_whatever_was_drawn_before_entering",
+    "cs-world::effects::random::tests::eng_100_seed_zero_takes_the_clock_once",
+    "cs-world::effects::random::tests::eng_100_streams_are_the_tables",
+    "cs-world::entities::anim::tests::eng_100_random_clip_choices_draw_from_the_entity_stream",
 ]
-source = "auto"
 
 [id."ENG-110"]
 file = "20-engine-core.md"
@@ -6070,7 +6130,9 @@ source = "auto"
 file = "24-effects-runtime.md"
 implemented = [
     "crates/cs-audio/src/game/characters.rs",
-    "crates/cs-world/src/effects/instance.rs",
+    "crates/cs-engine/src/assets/loading.rs",
+    "crates/cs-engine/src/scene/world/effects.rs",
+    "crates/cs-world/src/effects/instance.rs::EffectSerials",
     "crates/cs-world/src/environment/random.rs",
     "crates/cs-world/src/random.rs",
 ]
@@ -6079,6 +6141,7 @@ tested = [
     "cs-audio::game::characters::tests::t_aud_04_guarded_strikes_use_two_thirds_rule_over_10000_seeded_draws",
     "cs-audio::game::characters::tests::t_aud_04_scripted_fight",
     "cs-audio::game::characters::tests::t_aud_04_slots_use_3d_hysteresis_and_release_voices_but_death_is_a_one_shot",
+    "cs-engine::scene::world::tests::fxr_004_effect_serials_never_repeat_across_runtimes_and_zones",
     "cs-world::random::tests::t_fxr_02_pcg_words_integer_mapping_and_pick",
 ]
 source = "auto"
@@ -6793,8 +6856,17 @@ source = "auto"
 
 [id."FXR-120"]
 file = "24-effects-runtime.md"
-implemented = ["crates/cs-world/src/effects/instance.rs", "crates/cs-world/src/effects/mod.rs"]
-tested = ["cs-world::effects::tests::flat_ground_exposes_lifted_and_standing_heights"]
+implemented = [
+    "crates/cs-client/src/config.rs",
+    "crates/cs-client/src/main.rs",
+    "crates/cs-world/src/effects/instance.rs",
+    "crates/cs-world/src/effects/mod.rs",
+]
+tested = [
+    "cs-client::config::tests::eng_100_a_release_build_ignores_a_configured_seed",
+    "cs-client::config::tests::fxr_120_effects_seed_is_configuration",
+    "cs-world::effects::tests::flat_ground_exposes_lifted_and_standing_heights",
+]
 source = "auto"
 
 [id."FXR-121"]
@@ -9145,10 +9217,12 @@ file = "28-game-states.md"
 implemented = [
     "crates/cs-profile/src/engine/front.rs",
     "crates/cs-client/src/front/roles.rs",
+    "crates/cs-client/src/front/screens/loading.rs::fail_zone_load",
 ]
 tested = [
     "cs-client/tests/front_login.rs::gst_013_014_messages_use_named_arguments_and_optional_titles",
     "cs-profile::engine::front::tests::gst_190_message_catalogue_pins_styles_actions_and_arguments",
+    "cs-client::capture::scene::tests::t_zon_11_a_first_zone_whose_terrain_fails_to_load_returns_from_entering_to_character_select",
 ]
 
 [id."GST-195"]
@@ -15647,15 +15721,17 @@ tested = ["cs-net::tests::net_004_connected_and_accepted_tcp_sockets_use_nodelay
 
 [id."NET-005"]
 file = "30-transport.md"
-implemented = ["crates/cs-net/src/proxy.rs::read_v2", "crates/cs-net/src/listener.rs", "crates/cs-net/src/listener.rs::read_forwarded", "crates/cs-net/src/limits/admission.rs::admit", "crates/cs-net/src/testing.rs::connect_through_proxy", "crates/cs-server/src/net/mod.rs::rejected"]
+implemented = ["crates/cs-net/src/proxy.rs::read_v2", "crates/cs-net/src/listener.rs", "crates/cs-net/src/listener.rs::read_forwarded", "crates/cs-net/src/limits/admission.rs::admit", "crates/cs-net/src/testing.rs::connect_through_proxy", "crates/cs-net/src/testing.rs::incoming_through_proxy", "crates/cs-server/src/net/mod.rs::rejected"]
 tested = [
     "cs-net/tests/transport.rs::t_net_05_honors_listed_proxy_and_refuses_unlisted_proxy",
     "cs-net/tests/transport.rs::t_net_05_refuses_missing_malformed_and_oversized_prefaces",
     "cs-net::listener::tests::net_005_proxy_headers_are_honoured_from_listed_proxies_and_refused_from_others",
     "cs-net::listener::tests::net_005_forwarder_health_checks_count_against_no_limit_and_log_below_warn",
     "cs-net::testing::tests::net_005_in_memory_listener_reads_a_listed_proxys_header",
+    "cs-net::testing::tests::net_005_incoming_through_proxy_reads_the_preface_then_frames",
     "cs-server::net::tests::net_005_rejected_connections_log_at_debug_and_only_a_closed_listener_ends_the_loop",
     "cs-server/tests/unit_server/sessions.rs::ses_006_the_ticket_address_binding_holds_through_a_listed_forwarder_on_both_roles",
+    "cs-server/tests/limits/forwarder.rs::t_lim_03_every_limit_keys_on_the_proxy_source_and_a_stranger_cannot_spoof_one",
 ]
 
 [id."NET-010"]
@@ -15666,7 +15742,13 @@ tested = ["cs-proto/tests/bounds.rs::t_net_02_frame_limits_without_oversize_allo
 [id."NET-011"]
 file = "30-transport.md"
 implemented = ["crates/cs-proto/src/frame.rs::FrameReader", "crates/cs-net/src/connection/read.rs", "crates/cs-server/src/config.rs"]
-tested = ["cs-proto/tests/bounds.rs::t_net_02_frame_limits_without_oversize_allocations", "cs-net/tests/transport.rs::round_trip_typed_messages_with_phase_switch_and_peer_disconnect", "cs-net/tests/transport.rs::net_022_protocol_errors_log_id_and_hide_body", "cs-net::testing::tests::tst_007_memory_pair_runs_the_pre_decode_hook_and_the_frame_limits"]
+tested = [
+    "cs-proto/tests/bounds.rs::t_net_02_frame_limits_without_oversize_allocations",
+    "cs-net/tests/transport.rs::round_trip_typed_messages_with_phase_switch_and_peer_disconnect",
+    "cs-net/tests/transport.rs::net_022_protocol_errors_log_id_and_hide_body",
+    "cs-net::testing::tests::tst_007_memory_pair_runs_the_pre_decode_hook_and_the_frame_limits",
+    "cs-server/tests/limits/forwarder.rs::t_lim_02_forwarded_oversized_and_fragmented_frames_are_refused_or_bounded",
+]
 
 [id."NET-012"]
 file = "30-transport.md"
@@ -15712,6 +15794,7 @@ tested = [
     "cs-net::listener::tests::net_031_tls_and_proxy_prefaces_share_the_5_s_handshake_timeout",
     "cs-net::connection::tests::net_031_first_message_within_5_s_and_login_within_30_s_of_connecting",
     "cs-net::testing::tests::tst_007_memory_pair_keeps_the_transport_timers",
+    "cs-server/tests/limits/forwarder.rs::t_lim_03_forwarded_slowloris_is_cut_at_each_timeout_and_counts_against_its_source",
 ]
 
 [id."NET-032"]
@@ -15833,7 +15916,7 @@ tested = ["cs-server/tests/world/network.rs::t_cha_01_and_03_creation_tables_sta
 [id."SES-015"]
 file = "31-session-flow.md"
 implemented = ["crates/cs-server/src/world/session.rs::request_leave", "crates/cs-server/src/world/session.rs::leave", "crates/cs-server/src/world/session.rs::on_hit"]
-tested = ["cs-server/tests/world/network.rs::t_ses_03_ordered_character_checks_delete_policy_and_combat_logout", "cs-server/tests/unit_harness.rs::tst_004_logout_despawns_saves_and_allows_reentry", "cs-server/tests/unit_session.rs::msg_003_sweep_departing"]
+tested = ["cs-server/tests/world/network.rs::t_ses_03_ordered_character_checks_delete_policy_and_combat_logout", "cs-server/tests/unit_harness.rs::tst_004_logout_despawns_saves_and_allows_reentry", "cs-server/tests/unit_session.rs::msg_003_sweep_departing", "cs-server/tests/unit_session.rs::msg_003_zon_091_return_to_character_select_while_a_zone_loads_releases_the_character", "cs-server/tests/unit_server/parties.rs::zon_091_release_while_loading_saves_through_busy_storage_and_a_disconnect", "cs-server/tests/unit_session.rs::msg_003_zon_091_ses_015_return_to_character_select_while_entering_releases_the_character_unmoved"]
 
 [id."SES-020"]
 file = "31-session-flow.md"
@@ -15915,6 +15998,12 @@ tested = [
     "cs-server/tests/unit_session.rs::msg_003_sweep_left_world",
     "cs-proto/tests/m5_messages.rs::t_msg_04_all_ids_and_states_and_ses_030_transitions",
     "cs-server/tests/world/network.rs::t_ses_05_world_states_reject_and_drop_stale_movement",
+    "cs-client::net::runtime::tests::zon_091_return_to_character_select_goes_out_in_zone_loading_and_its_list_is_accepted",
+    "cs-proto::metadata::tests::msg_003_zon_091_return_to_character_select_is_valid_while_a_zone_loads",
+    "cs-server/tests/unit_session.rs::msg_003_zon_091_return_to_character_select_while_a_zone_loads_releases_the_character",
+    "cs-server/tests/unit_server/parties.rs::zon_091_party_member_released_while_loading_a_zone_goes_offline_and_returns",
+    "cs-server/tests/unit_session.rs::msg_003_zon_091_ses_015_return_to_character_select_while_entering_releases_the_character_unmoved",
+    "cs-server/tests/unit_server/parties.rs::zon_091_party_member_released_while_entering_goes_offline_and_returns",
 ]
 
 [id."MSG-004"]
@@ -16366,8 +16455,8 @@ tested = ["cs-server/tests/ops/network.rs::t_srv_02_every_admin_command_live_and
 
 [id."SRV-003"]
 file = "40-server.md"
-implemented = ["crates/cs-server/src/ops/shutdown.rs", "crates/cs-server/src/world/session.rs::finish", "crates/cs-server/src/server.rs::run_until_signal", "crates/cs-server/src/ops/stop_file.rs"]
-tested = ["cs-server/tests/ops/network.rs::t_srv_03_ten_clients_get_the_notice_are_saved_and_the_server_exits_zero", "cs-server/tests/ops/network.rs::srv_003_countdown_refuses_new_logins", "cs-server/tests/unit_harness.rs::tst_007_harness_steps_ticks_and_clocks_and_admits_by_peer", "cs-server/tests/unit_server/ops_stop.rs::ops_tst_046_srv_003_a_stop_file_shuts_the_server_down_and_the_ready_file_goes_last", "cs-server/tests/unit_server/ops_stop.rs::ops_srv_003_a_console_close_saves_every_character_at_once_without_the_countdown", "cs-server/tests/unit_server/ops_stop.rs::ops_srv_003_a_signal_after_a_console_close_forces_exit_3", "cs-server/tests/unit_server/ops_stop.rs::ops_srv_003_a_sigterm_still_waits_out_the_countdown", "cs-server::ops::stop_file::tests::tst_046_a_stop_file_left_at_start_up_is_removed", "cs-server::ops::stop_file::tests::tst_046_a_stop_file_that_cannot_be_removed_refuses_start_up", "cs-server::ops::stop_file::tests::tst_046_each_new_stop_file_is_one_request", "cs-server::ops::stop_file::tests::tst_046_a_stop_file_that_cannot_be_removed_counts_once", "cs-server/tests/unit_server/ops_realm.rs::ops_srv_003_a_stop_with_two_players_online_warns_and_saves_both_and_a_restart_restores_them", "cs-server::config::tests::ops_srv_003_the_stop_timeouts_cover_the_countdown_and_the_save_timeout", "cs-server::ops::shutdown::tests::srv_003_the_countdown_announces_its_start_and_the_marks_that_fit", "cs-server/tests/unit_server/ops_realm.rs::ops_srv_002_srv_003_cs_server_shutdown_warns_a_player_saves_and_exits_zero", "cs-server/tests/unit_server/ops_realm.rs::ops_srv_002_srv_003_a_second_cs_server_shutdown_skips_the_rest_of_the_countdown"]
+implemented = ["crates/cs-server/src/ops/shutdown.rs", "crates/cs-server/src/world/session.rs::finish", "crates/cs-server/src/server.rs::run_until_signal", "crates/cs-server/src/ops/stop_file.rs", "crates/cs-server/src/server.rs::RealTimeDeadline"]
+tested = ["cs-server/tests/ops/network.rs::t_srv_03_ten_clients_get_the_notice_are_saved_and_the_server_exits_zero", "cs-server/tests/ops/network.rs::srv_003_countdown_refuses_new_logins", "cs-server/tests/unit_harness.rs::tst_007_harness_steps_ticks_and_clocks_and_admits_by_peer", "cs-server/tests/unit_server/ops_stop.rs::ops_tst_046_srv_003_a_stop_file_shuts_the_server_down_and_the_ready_file_goes_last", "cs-server/tests/unit_server/ops_stop.rs::ops_srv_003_a_console_close_saves_every_character_at_once_without_the_countdown", "cs-server/tests/unit_server/ops_stop.rs::ops_srv_003_a_signal_after_a_console_close_forces_exit_3", "cs-server/tests/unit_server/ops_stop.rs::ops_srv_003_a_sigterm_still_waits_out_the_countdown", "cs-server::ops::stop_file::tests::tst_046_a_stop_file_left_at_start_up_is_removed", "cs-server::ops::stop_file::tests::tst_046_a_stop_file_that_cannot_be_removed_refuses_start_up", "cs-server::ops::stop_file::tests::tst_046_each_new_stop_file_is_one_request", "cs-server::ops::stop_file::tests::tst_046_a_stop_file_that_cannot_be_removed_counts_once", "cs-server/tests/unit_server/ops_realm.rs::ops_srv_003_a_stop_with_two_players_online_warns_and_saves_both_and_a_restart_restores_them", "cs-server::config::tests::ops_srv_003_the_stop_timeouts_cover_the_countdown_and_the_save_timeout", "cs-server::ops::shutdown::tests::srv_003_the_countdown_announces_its_start_and_the_marks_that_fit", "cs-server/tests/unit_server/ops_realm.rs::ops_srv_002_srv_003_cs_server_shutdown_warns_a_player_saves_and_exits_zero", "cs-server/tests/unit_server/ops_realm.rs::ops_srv_002_srv_003_a_second_cs_server_shutdown_skips_the_rest_of_the_countdown", "cs-server::config::tests::ops_srv_003_the_last_lines_before_exit_are_in_the_log_file", "cs-server::server::tests::srv_003_the_save_bound_is_real_time_that_a_paused_clock_cannot_skip", "cs-server::server::tests::srv_003_the_save_bound_ends_the_wait_once_it_has_passed"]
 
 [id."SRV-004"]
 file = "40-server.md"
@@ -16376,8 +16465,8 @@ tested = ["cs-server/tests/acceptance.rs::t_srv_01_refuses_missing_profile_decla
 
 [id."SRV-010"]
 file = "40-server.md"
-implemented = ["crates/cs-server/src/net/mod.rs::serve_all", "crates/cs-server/src/zone/simulation.rs", "crates/cs-server/src/zone/simulation.rs::log_tick", "crates/cs-bot/src/load.rs", "crates/cs-bot/examples/load.rs"]
-tested = ["cs-server/tests/zone/network.rs::t_arch_07_t_srv_04_slow_storage_and_per_tick_input_cap", "cs-server/tests/unit_server/runtime.rs::srv_010_arch_080_each_zone_ticks_on_its_own_and_never_waits_for_a_connection", "cs-server::zone::simulation::tests::srv_010_tick_event_is_opt_in_at_debug_and_carries_duration_and_budget", "cs-bot::load::tests::srv_010_load_args_require_an_explicit_address_and_default_to_fifty_bots_for_five_minutes", "cs-bot::load::tests::srv_010_durations_take_units", "cs-bot::load::tests::srv_010_bots_step_at_their_speed_inside_the_area_and_pick_the_nearest_target", "cs-bot::load::tests::srv_010_tick_lines_give_per_zone_percentiles_and_warnings_are_grouped", "cs-bot::load::tests::srv_010_percentiles_use_the_nearest_rank", "cs-bot::load::tests::srv_010_proc_readings_give_memory_and_cpu_use", "cs-bot::load::tests::srv_010_spread_sources_are_distinct_loopback_addresses"]
+implemented = ["crates/cs-server/src/net/mod.rs::serve_all", "crates/cs-server/src/zone/simulation.rs", "crates/cs-server/src/config.rs::to_platform", "crates/cs-server/src/logging.rs", "crates/cs-server/src/zone/simulation.rs::log_tick", "crates/cs-bot/src/load.rs", "crates/cs-bot/examples/load.rs"]
+tested = ["cs-server/tests/zone/network.rs::t_arch_07_t_srv_04_slow_storage_and_per_tick_input_cap", "cs-server/tests/unit_server/runtime.rs::srv_010_arch_080_each_zone_ticks_on_its_own_and_never_waits_for_a_connection", "cs-server/tests/unit_server/ops_log.rs::ops_srv_010_a_stalled_log_file_never_stalls_a_zone_tick", "cs-server::config::tests::ops_srv_010_q_1682_log_queue_keys_have_their_defaults_and_ranges", "cs-server::logging::tests::q_1682_a_full_audit_queue_waits_and_drops_nothing_while_ordinary_lines_drop", "cs-server::zone::simulation::tests::srv_010_tick_event_is_opt_in_at_debug_and_carries_duration_and_budget", "cs-bot::load::tests::srv_010_load_args_require_an_explicit_address_and_default_to_fifty_bots_for_five_minutes", "cs-bot::load::tests::srv_010_durations_take_units", "cs-bot::load::tests::srv_010_bots_step_at_their_speed_inside_the_area_and_pick_the_nearest_target", "cs-bot::load::tests::srv_010_tick_lines_give_per_zone_percentiles_and_warnings_are_grouped", "cs-bot::load::tests::srv_010_percentiles_use_the_nearest_rank", "cs-bot::load::tests::srv_010_proc_readings_give_memory_and_cpu_use", "cs-bot::load::tests::srv_010_spread_sources_are_distinct_loopback_addresses"]
 
 [id."SRV-011"]
 file = "40-server.md"
@@ -16402,7 +16491,7 @@ tested = ["cs-server/tests/ops/network.rs::srv_022_startup_logs_broken_seal_link
 [id."SRV-030"]
 file = "40-server.md"
 implemented = ["crates/cs-server/src/ops/status.rs", "crates/cs-server/src/zone/simulation.rs"]
-tested = ["cs-server/tests/ops/network.rs::srv_030_and_srv_031_report_live_metrics_for_two_zones", "cs-server::status_line_prints_every_number_and_dashes_for_unmeasured_ones"]
+tested = ["cs-server/tests/ops/network.rs::srv_030_and_srv_031_report_live_metrics_for_two_zones", "cs-server::status_line_prints_every_number_and_dashes_for_unmeasured_ones", "cs-server/tests/unit_server/ops_log.rs::ops_srv_010_a_stalled_log_file_never_stalls_a_zone_tick"]
 
 [id."SRV-031"]
 file = "40-server.md"
@@ -16436,13 +16525,34 @@ tested = [
 
 [id."ACC-003"]
 file = "41-accounts.md"
-implemented = ["crates/cs-server/src/login/hash_pool.rs", "crates/cs-server/src/login/mod.rs::hash_failure"]
-tested = ["cs-server::refuses_work_after_the_worker_and_queue_are_full", "cs-server/tests/login/network.rs::t_acc_02_thousand_logins_from_one_address_do_not_starve_another"]
+implemented = [
+    "crates/cs-server/src/login/hash_pool.rs",
+    "crates/cs-server/src/login/mod.rs::hash_failure",
+    "crates/cs-server/src/login/mod.rs::hash_source",
+    "crates/cs-server/src/login/returning.rs::ReturningSources",
+    "crates/cs-server/src/config.rs::hash_reserved",
+]
+tested = [
+    "cs-server::refuses_work_after_the_worker_and_queue_are_full",
+    "cs-server::login::hash_pool::tests::acc_003_new_sources_cannot_take_the_slots_reserved_for_returning_sources",
+    "cs-server::login::returning::tests::acc_003_a_successful_login_keeps_its_source_returning_for_24_hours",
+    "cs-server::login::returning::tests::acc_003_returning_sources_are_bounded_and_drop_the_oldest",
+    "cs-server::config::tests::acc_003_hash_reserved_defaults_to_16_of_64_and_may_not_exceed_the_queue",
+    "cs-server/tests/limits/forwarder.rs::t_lim_03_forwarded_login_flood_from_new_sources_leaves_the_reserved_hash_slots_to_returning_players",
+    "cs-server/tests/login/network.rs::t_acc_02_thousand_logins_from_one_address_do_not_starve_another",
+    "cs-server/tests/limits/forwarder.rs::t_lim_03_forwarded_login_floods_lock_out_by_account_and_proxy_source",
+]
 
 [id."ACC-004"]
 file = "41-accounts.md"
 implemented = ["crates/cs-server/src/login/rates.rs", "crates/cs-server/src/net/session.rs::login", "crates/cs-server/src/ops/live.rs", "crates/cs-server/src/login/mod.rs::AccountLockouts"]
-tested = ["cs-server/tests/login/network.rs::t_acc_02_thousand_logins_from_one_address_do_not_starve_another", "cs-server/tests/login/network.rs::t_acc_01_upgrade_hash_and_reset_account_failure_count", "cs-server::login::rates::tests::acc_004_default_limits_lock_account_and_address_with_time_left_and_success_resets", "cs-server/tests/unit_server/ops_realm.rs::ops_srv_002_an_invitee_is_created_and_a_forgotten_password_reset_with_the_server_tools"]
+tested = [
+    "cs-server/tests/login/network.rs::t_acc_02_thousand_logins_from_one_address_do_not_starve_another",
+    "cs-server/tests/login/network.rs::t_acc_01_upgrade_hash_and_reset_account_failure_count",
+    "cs-server::login::rates::tests::acc_004_default_limits_lock_account_and_address_with_time_left_and_success_resets",
+    "cs-server/tests/unit_server/ops_realm.rs::ops_srv_002_an_invitee_is_created_and_a_forgotten_password_reset_with_the_server_tools",
+    "cs-server/tests/limits/forwarder.rs::t_lim_03_forwarded_login_floods_lock_out_by_account_and_proxy_source",
+]
 
 [id."ACC-005"]
 file = "41-accounts.md"
@@ -17051,8 +17161,8 @@ tested = ["cs-server/tests/chat_gm/network.rs::t_gm_01_every_command_level_parse
 
 [id."GM-003"]
 file = "44-gm-commands.md"
-implemented = ["crates/cs-server/src/zone/gm.rs", "crates/cs-server/src/ops/live.rs"]
-tested = ["cs-server/tests/chat_gm/network.rs::t_gm_01_and_t_ses_04_command_levels_effects_and_audit", "cs-server/tests/zone/skill_requests.rs::t_gm_01_skill_commands_apply_and_audit_over_tls", "cs-server/tests/unit_server/gm.rs::gm_001_gm_003_acc_007_commands_need_their_level_answer_gm_result_and_are_logged"]
+implemented = ["crates/cs-server/src/zone/gm.rs", "crates/cs-server/src/ops/live.rs", "crates/cs-server/src/gm/mod.rs::audit"]
+tested = ["cs-server/tests/chat_gm/network.rs::t_gm_01_and_t_ses_04_command_levels_effects_and_audit", "cs-server/tests/zone/skill_requests.rs::t_gm_01_skill_commands_apply_and_audit_over_tls", "cs-server/tests/unit_server/gm.rs::gm_001_gm_003_acc_007_commands_need_their_level_answer_gm_result_and_are_logged", "cs-server::logging::tests::q_1682_command_events_go_to_the_audit_queue"]
 
 [file."45-abuse-limits.md"]
 side = "server"
@@ -17060,7 +17170,16 @@ side = "server"
 [id."LIM-001"]
 file = "45-abuse-limits.md"
 implemented = ["crates/cs-net/src/limits/admission.rs", "crates/cs-net/src/listener.rs"]
-tested = ["cs-net/tests/limits.rs::t_lim_01_flood_from_one_address_is_cut_while_another_address_plays", "cs-net/tests/limits.rs::t_lim_01_flood_from_many_addresses_is_cut_per_address_and_server_wide", "cs-server/tests/limits.rs::t_lim_01_admission_caps_span_login_and_world", "cs-server/tests/unit_harness.rs::tst_007_harness_steps_ticks_and_clocks_and_admits_by_peer", "cs-net::testing::tests::tst_007_in_memory_listener_accepts_admits_and_refuses", "cs-net::listener::tests::net_005_forwarder_health_checks_count_against_no_limit_and_log_below_warn"]
+tested = [
+    "cs-net/tests/limits.rs::t_lim_01_flood_from_one_address_is_cut_while_another_address_plays",
+    "cs-net/tests/limits.rs::t_lim_01_flood_from_many_addresses_is_cut_per_address_and_server_wide",
+    "cs-server/tests/limits.rs::t_lim_01_admission_caps_span_login_and_world",
+    "cs-server/tests/unit_harness.rs::tst_007_harness_steps_ticks_and_clocks_and_admits_by_peer",
+    "cs-net::testing::tests::tst_007_in_memory_listener_accepts_admits_and_refuses",
+    "cs-net::listener::tests::net_005_forwarder_health_checks_count_against_no_limit_and_log_below_warn",
+    "cs-server/tests/limits/forwarder.rs::t_lim_01_forwarded_flood_from_one_source_is_cut_while_another_source_plays",
+    "cs-server/tests/limits/forwarder.rs::t_lim_03_every_limit_keys_on_the_proxy_source_and_a_stranger_cannot_spoof_one",
+]
 
 [id."LIM-002"]
 file = "45-abuse-limits.md"
@@ -17070,28 +17189,82 @@ tested = [
     "cs-server/tests/limits.rs::t_lim_01_handshake_budget_spans_login_and_world",
     "cs-net::listener::tests::lim_002_server_wide_connection_and_handshake_budgets",
     "cs-net::listener::tests::net_005_forwarder_health_checks_count_against_no_limit_and_log_below_warn",
+    "cs-server/tests/limits/forwarder.rs::t_lim_01_forwarded_floods_from_many_sources_hold_the_server_wide_caps",
 ]
 
 [id."LIM-003"]
 file = "45-abuse-limits.md"
-implemented = ["crates/cs-net/src/listener.rs", "crates/cs-net/src/connection/read.rs", "crates/cs-net/src/connection.rs::wait_for_login"]
-tested = ["cs-net/tests/transport.rs::t_net_04_slow_tls_hits_handshake_timeout", "cs-net/tests/transport.rs::t_net_04_missing_first_message_hits_first_message_timeout", "cs-server/tests/login/network.rs::net_031_login_deadline_and_ticket_expiry", "cs-net::testing::tests::tst_007_memory_pair_keeps_the_transport_timers"]
+implemented = [
+    "crates/cs-net/src/listener.rs",
+    "crates/cs-net/src/connection/read.rs",
+    "crates/cs-net/src/connection.rs::wait_for_login",
+    "crates/cs-net/src/limits/admission.rs::timeout_hook",
+    "crates/cs-server/src/net/session.rs::closed_by_transport",
+]
+tested = [
+    "cs-net/tests/transport.rs::t_net_04_slow_tls_hits_handshake_timeout",
+    "cs-net/tests/transport.rs::t_net_04_missing_first_message_hits_first_message_timeout",
+    "cs-server/tests/login/network.rs::net_031_login_deadline_and_ticket_expiry",
+    "cs-net::testing::tests::tst_007_memory_pair_keeps_the_transport_timers",
+    "cs-server/tests/limits/forwarder.rs::t_lim_03_forwarded_slowloris_is_cut_at_each_timeout_and_counts_against_its_source",
+    "cs-server/tests/limits/forwarder.rs::t_lim_02_forwarded_oversized_and_fragmented_frames_are_refused_or_bounded",
+    "cs-net::listener::tests::lim_003_a_stalled_handshake_strikes_its_forwarded_client_and_never_the_proxy",
+    "cs-net/tests/limits_blocks.rs::lim_003_timeouts_are_counted_per_address_and_strike_towards_a_block",
+    "cs-server/tests/unit_server/sessions.rs::lim_003_pre_login_timeouts_strike_the_forwarded_source_and_never_the_forwarder",
+]
 
 [id."LIM-004"]
 file = "45-abuse-limits.md"
-implemented = ["crates/cs-net/src/limits/admission.rs", "crates/cs-net/src/limits/blocklist.rs"]
-tested = ["cs-net/tests/limits_blocks.rs::t_lim_03_block_list_file_changes_are_picked_up", "cs-net/tests/limits_blocks.rs::t_lim_03_automatic_block_starts_at_the_threshold_and_expires", "cs-server/tests/limits.rs::t_lim_03_auto_blocks_expire_blocklist_reloads_and_violation_logs_coalesce", "cs-net::listener::tests::net_005_forwarder_health_checks_count_against_no_limit_and_log_below_warn"]
+implemented = [
+    "crates/cs-net/src/limits/admission.rs",
+    "crates/cs-net/src/limits/blocklist.rs",
+    "crates/cs-net/src/listener.rs::establish_by",
+    "crates/cs-server/src/net/session.rs::closed_by_transport",
+    "crates/cs-net/src/connection/read.rs::malformed",
+    "crates/cs-server/src/net/mod.rs::malformed_frame_hook",
+]
+tested = [
+    "cs-net/tests/limits_blocks.rs::t_lim_03_block_list_file_changes_are_picked_up",
+    "cs-net::connection::tests::lim_004_oversized_and_undecodable_frames_call_the_malformed_frame_hook_and_nothing_else_does",
+    "cs-net/tests/limits_blocks.rs::lim_004_malformed_frames_are_counted_per_address_and_strike_towards_a_block",
+    "cs-server/tests/unit_server/sessions.rs::lim_004_oversized_and_undecodable_frames_each_strike_their_sender",
+    "cs-server/tests/limits/forwarder.rs::t_lim_02_forwarded_oversized_and_fragmented_frames_are_refused_or_bounded",
+    "cs-net/tests/limits_blocks.rs::t_lim_03_automatic_block_starts_at_the_threshold_and_expires",
+    "cs-server/tests/limits.rs::t_lim_03_auto_blocks_expire_blocklist_reloads_and_violation_logs_coalesce",
+    "cs-net::listener::tests::net_005_forwarder_health_checks_count_against_no_limit_and_log_below_warn",
+    "cs-server/tests/limits/forwarder.rs::t_lim_03_every_limit_keys_on_the_proxy_source_and_a_stranger_cannot_spoof_one",
+    "cs-server/tests/limits/forwarder.rs::t_lim_03_forwarded_slowloris_is_cut_at_each_timeout_and_counts_against_its_source",
+    "cs-net::listener::tests::lim_003_a_stalled_handshake_strikes_its_forwarded_client_and_never_the_proxy",
+    "cs-net/tests/limits_blocks.rs::lim_003_timeouts_are_counted_per_address_and_strike_towards_a_block",
+    "cs-server/tests/unit_server/sessions.rs::lim_003_pre_login_timeouts_strike_the_forwarded_source_and_never_the_forwarder",
+]
 
 [id."LIM-010"]
 file = "45-abuse-limits.md"
 implemented = ["crates/cs-proto/src/frame.rs::FrameReader", "crates/cs-net/src/connection/read.rs"]
-tested = ["cs-proto/tests/bounds.rs::t_net_02_frame_limits_without_oversize_allocations"]
+tested = [
+    "cs-proto/tests/bounds.rs::t_net_02_frame_limits_without_oversize_allocations",
+    "cs-server/tests/limits/forwarder.rs::t_lim_02_forwarded_oversized_and_fragmented_frames_are_refused_or_bounded",
+    "cs-net::connection::tests::lim_004_oversized_and_undecodable_frames_call_the_malformed_frame_hook_and_nothing_else_does",
+    "cs-server/tests/unit_server/sessions.rs::lim_004_oversized_and_undecodable_frames_each_strike_their_sender",
+]
 
 # Q-1528 (spec a0a8c3b): operator-extension messages (MSG-002, VER-007) count as everything else; they share the connection's everything-else bucket, drops and flood threshold.
 [id."LIM-011"]
 file = "45-abuse-limits.md"
 implemented = ["crates/cs-proto/protocol/messages.toml", "crates/cs-net/src/limits/messages.rs", "crates/cs-net/src/limits/messages.rs::check_extension", "crates/cs-server/src/net/session.rs", "crates/cs-server/src/extensions.rs::hook", "crates/cs-server/src/config.rs::chat_bucket"]
-tested = ["cs-net/tests/limits_messages.rs::t_lim_02_each_class_drops_excess_over_burst_and_counts_it", "cs-net/tests/limits_messages.rs::t_lim_02_each_class_refills_at_its_rate_up_to_its_burst", "cs-net/tests/limits_messages.rs::t_lim_02_each_class_disconnects_beyond_its_10_s_threshold", "cs-net/tests/limits_messages.rs::t_lim_02_extension_messages_are_limited_exactly_as_everything_else", "cs-server/tests/limits.rs::t_lim_02_each_m5_class_drops_before_state_check_and_disconnects_at_threshold", "cs-server/tests/limits.rs::t_lim_02_extension_messages_spend_the_everything_else_bucket", "cs-proto/tests/m13_messages.rs::t_msg_04_65_68_69_73_74_77_78_m13_states_and_classes", "cs-server/tests/chat_gm/network.rs::lim_011_lim_013_q_1402_chat_keys_set_the_limits_and_zero_turns_them_off", "cs-server::lim_011_q_1402_chat_keys_are_named_and_zero_turns_the_bucket_off"]
+tested = [
+    "cs-net/tests/limits_messages.rs::t_lim_02_each_class_drops_excess_over_burst_and_counts_it",
+    "cs-net/tests/limits_messages.rs::t_lim_02_each_class_refills_at_its_rate_up_to_its_burst",
+    "cs-net/tests/limits_messages.rs::t_lim_02_each_class_disconnects_beyond_its_10_s_threshold",
+    "cs-net/tests/limits_messages.rs::t_lim_02_extension_messages_are_limited_exactly_as_everything_else",
+    "cs-server/tests/limits.rs::t_lim_02_each_m5_class_drops_before_state_check_and_disconnects_at_threshold",
+    "cs-server/tests/limits.rs::t_lim_02_extension_messages_spend_the_everything_else_bucket",
+    "cs-proto/tests/m13_messages.rs::t_msg_04_65_68_69_73_74_77_78_m13_states_and_classes",
+    "cs-server/tests/chat_gm/network.rs::lim_011_lim_013_q_1402_chat_keys_set_the_limits_and_zero_turns_them_off",
+    "cs-server::lim_011_q_1402_chat_keys_are_named_and_zero_turns_the_bucket_off",
+    "cs-server/tests/limits/forwarder.rs::t_lim_03_every_limit_keys_on_the_proxy_source_and_a_stranger_cannot_spoof_one",
+]
 
 [id."LIM-012"]
 file = "45-abuse-limits.md"
@@ -17105,8 +17278,17 @@ tested = ["cs-server/tests/chat_gm/network.rs::t_lim_02_chat_duplicate_bucket_an
 
 [id."LIM-020"]
 file = "45-abuse-limits.md"
-implemented = ["crates/cs-net/src/limits/admission.rs"]
-tested = ["cs-net/tests/limits_blocks.rs::t_lim_03_flood_logs_one_line_per_address_per_minute", "cs-server/tests/limits.rs::t_lim_03_auto_blocks_expire_blocklist_reloads_and_violation_logs_coalesce", "cs-net::listener::tests::net_005_forwarder_health_checks_count_against_no_limit_and_log_below_warn", "cs-server::net::tests::net_005_rejected_connections_log_at_debug_and_only_a_closed_listener_ends_the_loop"]
+implemented = ["crates/cs-net/src/limits/admission.rs", "crates/cs-net/src/listener.rs::establish_by"]
+tested = [
+    "cs-net/tests/limits_blocks.rs::t_lim_03_flood_logs_one_line_per_address_per_minute",
+    "cs-server/tests/limits.rs::t_lim_03_auto_blocks_expire_blocklist_reloads_and_violation_logs_coalesce",
+    "cs-net::listener::tests::net_005_forwarder_health_checks_count_against_no_limit_and_log_below_warn",
+    "cs-server::net::tests::net_005_rejected_connections_log_at_debug_and_only_a_closed_listener_ends_the_loop",
+    "cs-server/tests/limits/forwarder.rs::t_lim_03_every_limit_keys_on_the_proxy_source_and_a_stranger_cannot_spoof_one",
+    "cs-server/tests/limits/forwarder.rs::t_lim_03_forwarded_slowloris_is_cut_at_each_timeout_and_counts_against_its_source",
+    "cs-net/tests/limits_blocks.rs::lim_003_timeouts_are_counted_per_address_and_strike_towards_a_block",
+    "cs-net/tests/limits_blocks.rs::lim_004_malformed_frames_are_counted_per_address_and_strike_towards_a_block",
+]
 
 [file."46-items-server.md"]
 side = "server"
@@ -18874,8 +19056,8 @@ tested = ["cs-server::t_war_10_duel_refusals_fight_and_timeouts", "cs-server::wa
 
 [id."WAR-082"]
 file = "4A-war-server.md"
-implemented = ["crates/cs-server/src/war/battles.rs", "crates/cs-server/src/war/clan_hooks.rs::reserve_battle", "crates/cs-server/src/war/clan_hooks.rs::war_conflict_started", "crates/cs-storage/src/migrations/015_battle_returns.sql"]
-tested = ["cs-server::war_082_battle_rechecks_reservation_and_returns_living_and_dead_rosters", "cs-server::war_082_interrupted_battle_draw_returns_online_and_offline_members", "cs-server::war_082_zones_without_areas_gather_clans_at_start_points", "cs-server::war_082_chief_departure_and_timeout_choose_the_result", "cs-storage/tests/storage_tests.rs::war_082_battle_returns_round_trip_and_acknowledgement", "cs-server::war_082_battle_start_time_follows_the_war_clock"]
+implemented = ["crates/cs-server/src/war/battles.rs", "crates/cs-server/src/war/clan_hooks.rs::reserve_battle", "crates/cs-server/src/war/clan_hooks.rs::war_conflict_started", "crates/cs-storage/src/migrations/015_battle_returns.sql", "crates/cs-server/src/war/mod.rs::begin_stop"]
+tested = ["cs-server::war_082_battle_rechecks_reservation_and_returns_living_and_dead_rosters", "cs-server::war_082_interrupted_battle_draw_returns_online_and_offline_members", "cs-server::war_082_zones_without_areas_gather_clans_at_start_points", "cs-server::war_082_chief_departure_and_timeout_choose_the_result", "cs-storage/tests/storage_tests.rs::war_082_battle_returns_round_trip_and_acknowledgement", "cs-server::war_082_battle_start_time_follows_the_war_clock", "cs-server::war::battles::tests::war_082_departures_during_a_shutdown_decide_nothing"]
 
 [id."WAR-083"]
 file = "4A-war-server.md"
@@ -19923,9 +20105,8 @@ tested = ["cs-formats/tests/layout_format.rs::t_lay_01_layout_kinds_and_round_tr
 
 [id."TST-003"]
 file = "60-testing.md"
-implemented = [".github/workflows/nightly.yml", "crates/cs-formats/fuzz/Cargo.toml"]
-unit = "n/a"
-reason = "A process rule for fuzz targets, their run times and the committed corpus; no engine behaviour."
+implemented = [".github/workflows/nightly.yml", "crates/cs-formats/fuzz/Cargo.toml", "crates/cs-proto/fuzz/Cargo.toml", "crates/cs-net/fuzz/Cargo.toml", "crates/cs-server/fuzz/Cargo.toml", "crates/cs-server/src/server/wire_script.rs::Harness::play_wire_script", "crates/cs-net/src/testing.rs::incoming_through_proxy"]
+tested = ["cs-proto/tests/messages.rs::tst_003_prelogin_fuzz_seeds_are_encoded_pre_world_messages", "cs-server/tests/unit_session/wire_scripts.rs::tst_003_hello_login_seeds_replay_with_their_answers"]
 
 [id."TST-004"]
 file = "60-testing.md"

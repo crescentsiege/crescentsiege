@@ -347,7 +347,8 @@ word_filter = true
     trigger(&mut session, 0);
     assert_eq!(log(&session, false)[0].text, "Stranger *** **_******* end");
     trigger(&mut session, 1);
-    let mut random = cs_world::effects::random::Pcg32::new(0, 0);
+    // HUD-103: the HUD's choices draw from ENG-100's HUD stream, seeded with the presentation seed (0 here).
+    let mut random = cs_world::effects::random::Pcg32::new(0, cs_world::effects::random::streams::HUD);
     let expected = (0..3)
         .map(|_| char::from(b'!' + random.integer(10) as u8))
         .collect::<String>();

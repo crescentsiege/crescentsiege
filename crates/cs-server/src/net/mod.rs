@@ -683,6 +683,12 @@ impl Network {
         self.service.world_drops.load(Ordering::Relaxed)
     }
 
+    /// The shared connection limits every listener admits through (spec 45).
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn limits(&self) -> &Limits {
+        &self.service.limits
+    }
+
     /// One war tick in every hosted world, as the background interval runs it.
     #[cfg(feature = "test-hooks")]
     pub(crate) async fn war_tick_for_test(&self) {
@@ -777,6 +783,8 @@ impl Network {
     }
 
     pub(crate) async fn stop(mut self) -> Result<(), NetworkError> {
+        // Before any session is told to save and leave, so no war tick reads those departures.
+        self.service.world_data.simulation.wars.begin_stop();
         self.gm_shutdown
             .send_replace(ShutdownState::InProgress(Instant::now()));
         self.shutdown.send_replace(true);
@@ -828,6 +836,10 @@ impl Binder<'_> {
                 self.limits.config().apply_to(&mut listener_config);
                 listener_config.shared_handshake_permits = Some(self.handshake_permits.clone());
                 listener_config.admission = Some(self.check.clone());
+                // LIM-003: a handshake cut at its timeout strikes its client, the PROXY source.
+                listener_config.on_handshake_timeout = Some(self.limits.timeout_hook());
+                // LIM-004 (Q-1685): an oversized or undecodable frame strikes its client too.
+                listener_config.connection.on_malformed_frame = Some(self.limits.malformed_frame_hook());
                 listener_config.trusted_proxies = self.trusted_proxies.to_vec();
                 listener_config.connection.outbound_capacity = capacity;
                 Listener::bind(listener_config).await
@@ -844,6 +856,7 @@ impl Binder<'_> {
                 listener_config.admission = Some(self.check.clone());
                 listener_config.trusted_proxies = self.trusted_proxies.to_vec();
                 listener_config.connection.outbound_capacity = capacity;
+                listener_config.connection.on_malformed_frame = Some(self.limits.malformed_frame_hook());
                 let connection = listener_config.connection.clone();
                 let (listener, connector) = Listener::in_memory(listener_config)?;
                 hub.register(connector, connection);

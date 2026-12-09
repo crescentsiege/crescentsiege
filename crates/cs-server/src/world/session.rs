@@ -1312,9 +1312,11 @@ impl WorldSession {
     pub(crate) fn has_resident(&self) -> bool {
         self.online.is_some()
             || self.loading.as_ref().is_some_and(|load| {
-                load.transfer
-                    .as_ref()
-                    .is_some_and(|transfer| transfer.save.is_some())
+                matches!(self.departure, DepartureState::Saving { .. })
+                    || load
+                        .transfer
+                        .as_ref()
+                        .is_some_and(|transfer| transfer.save.is_some())
             })
     }
 
@@ -1334,6 +1336,15 @@ impl WorldSession {
 
     pub(crate) async fn timer(&mut self, ctx: WorldContext<'_>) -> bool {
         let now = Instant::now();
+        // A departure from `zone_loading` (Q-1684) saves while the load is still recorded; its
+        // retries come before the load's own deadline, which no longer applies.
+        match self.departure {
+            DepartureState::Countdown { action, deadline } if deadline <= now => {
+                return self.leave(&ctx, action).await;
+            }
+            DepartureState::Saving { .. } => return self.retry_leave(&ctx).await,
+            _ => {}
+        }
         if let Some(loading) = &mut self.loading {
             if loading.deadline <= now {
                 info!(character = %loading.character.id, "zone load timed out");
@@ -1351,13 +1362,6 @@ impl WorldSession {
                 transfer.save = None;
             }
             return true;
-        }
-        match self.departure {
-            DepartureState::Countdown { action, deadline } if deadline <= now => {
-                return self.leave(&ctx, action).await;
-            }
-            DepartureState::Saving { .. } => return self.retry_leave(&ctx).await,
-            _ => {}
         }
         if let Some(online) = &mut self.online {
             let interval = match online.save(ctx.storage).await {
@@ -1456,6 +1460,15 @@ impl WorldSession {
 
     async fn request_leave(&mut self, ctx: &WorldContext<'_>, action: Departure) -> bool {
         let Some(online) = &self.online else {
+            // MSG-003, ZON-091 (Q-1684, Q-1686): while a zone loads, the character is released as
+            // from the world. It is in no zone and leaves no combat behind (SES-015 sends no
+            // countdown during `entering` or `zone_loading`), so it leaves at once. In `entering`
+            // (the first zone, no transfer) the load holds no population slot or war place yet:
+            // the zone admits the character only on `ZoneReady`. The final save writes the state
+            // `select` prepared, so the character is saved unmoved.
+            if self.loading.is_some() && matches!(self.departure, DepartureState::None) {
+                return self.leave(ctx, action).await;
+            }
             debug!(account = %ctx.account, "ignored departure request without a resident");
             return true;
         };
@@ -1501,6 +1514,16 @@ impl WorldSession {
         if let Some(presence) = &mut self.presence {
             presence.departing();
         }
+        // A character still loading a zone has no resident to remove: the old zone detached it
+        // and the new one has not admitted it. The departure's save writes the state the
+        // transfer's pending save would have written, and replaces it.
+        if let Some(transfer) = self
+            .loading
+            .as_mut()
+            .and_then(|loading| loading.transfer.as_mut())
+        {
+            transfer.save = None;
+        }
         self.departure = DepartureState::Saving {
             action,
             retry: FinalSave::new(ctx.world.config.save_retry),
@@ -1508,19 +1531,35 @@ impl WorldSession {
         self.retry_leave(ctx).await
     }
 
+    /// The departing character and the state its final save writes: the resident's live
+    /// snapshot, or, while a zone loads, the state the character is to enter it with (Q-1684): the
+    /// transfer's destination in `zone_loading`, or where it was in `entering` (Q-1686).
+    fn departing_state(&self) -> Option<(CharId, CharacterState)> {
+        match (&self.online, &self.loading) {
+            (Some(online), _) => Some((online.id, online.state())),
+            (None, Some(loading)) => Some((loading.character.id, loading.character.state.clone())),
+            (None, None) => None,
+        }
+    }
+
     async fn retry_leave(&mut self, ctx: &WorldContext<'_>) -> bool {
-        let (Some(online), DepartureState::Saving { action, retry }) = (&self.online, &mut self.departure)
+        let (Some((id, state)), DepartureState::Saving { action, retry }) =
+            (self.departing_state(), &mut self.departure)
         else {
             error!("departure save has no resident");
             return ctx.close(DisconnectReason::Other);
         };
-        if !retry.attempt(online.id, online.state(), ctx.storage).await {
+        if !retry.attempt(id, state, ctx.storage).await {
             return true;
         }
-        online.remove().await;
-        self.presence.take();
         let action = *action;
-        self.online = None;
+        if let Some(online) = self.online.take() {
+            online.remove().await;
+        }
+        // Dropping the load releases what the transfer held: the destination's population slot
+        // and any war place.
+        self.loading = None;
+        self.presence.take();
         self.departure = DepartureState::None;
         match action {
             Departure::CharacterSelect => ctx.list().await.unwrap_or_else(|error| {
@@ -1550,16 +1589,21 @@ impl WorldSession {
             if online.combat.borrow().transfer.is_none() {
                 online.remove().await;
             }
-        } else if let Some(loading) = self.loading.take()
-            && let Some(mut retry) = loading.transfer.and_then(|transfer| transfer.save)
-        {
-            finish_save(
-                &mut retry,
-                storage,
-                loading.character.id,
-                &loading.character.state,
-            )
-            .await;
+        } else if let Some(loading) = self.loading.take() {
+            // A departure from `zone_loading` (Q-1684) has replaced the transfer's own save.
+            let retry = match std::mem::take(&mut self.departure) {
+                DepartureState::Saving { retry, .. } => Some(retry),
+                _ => loading.transfer.and_then(|transfer| transfer.save),
+            };
+            if let Some(mut retry) = retry {
+                finish_save(
+                    &mut retry,
+                    storage,
+                    loading.character.id,
+                    &loading.character.state,
+                )
+                .await;
+            }
         }
     }
 }

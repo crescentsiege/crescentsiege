@@ -134,6 +134,14 @@ pub fn registry() -> Result<Registry, config::Error> {
             "8192",
             "Log lines the cs-log thread's queue holds; when it is full new lines are dropped and counted (ENG-041).",
         ),
+        Key::new(
+            "effects",
+            "seed",
+            Kind::Integer(0..=i64::MAX),
+            "0",
+            "Seed of the presentation random source; 0 takes one from the clock at start-up. Outside developer \
+             mode another value is ignored with a warning (FXR-120, ENG-100, ENG-081).",
+        ),
     ];
     Registry::new(
         client_keys
@@ -464,9 +472,24 @@ pub struct ClientSettings {
     /// The asset manager's keep time, entry limit, budgets and largest asset: `assets.*` and `memory.*_mib` (ENG-061
     /// to ENG-065, PKG-073).
     pub assets: AssetConfig,
+    /// `effects.seed` as configured (FXR-120): 0 asks for a clock seed at start-up (ENG-100).
+    pub effects_seed: u64,
 }
 
 impl ClientSettings {
+    /// ENG-100, FXR-120 (Q-1688): the presentation random source's seed, resolved once at start-up; `effects.seed`
+    /// 0 takes it from `clock`. `effects.seed` is available in developer mode only (ENG-081), and a release build
+    /// never has it: outside developer mode a configured seed is ignored and the seed comes from the clock as for 0.
+    /// The second value is true when a configured seed was ignored, for the caller's one warning.
+    pub fn presentation_seed(&self, developer_mode: bool, clock: impl FnOnce() -> u64) -> (u64, bool) {
+        let ignored = self.effects_seed != 0 && !developer_mode;
+        let configured = if ignored { 0 } else { self.effects_seed };
+        (
+            cs_world::effects::random::resolve_seed(configured, clock),
+            ignored,
+        )
+    }
+
     /// Extracts typed client settings from a validated platform [`Config`].
     pub fn from_config(cfg: &Config) -> Result<Self, String> {
         let Some(Value::Enum(level)) = cfg.get("log.level").map(config::Entry::value) else {
@@ -528,6 +551,8 @@ impl ClientSettings {
             frame_limits: frame_limits(cfg)?,
             loading_wait: millis_to_duration(get_float(cfg, "engine.loading_wait_ms")?),
             assets: asset_config(cfg)?,
+            effects_seed: u64::try_from(get_integer(cfg, "effects.seed")?)
+                .map_err(|_| "effects.seed out of range".to_owned())?,
         })
     }
 
@@ -661,6 +686,44 @@ mod tests {
             .load_with_env(LoadOptions::default(), &BTreeMap::new(), &overrides)
             .map_err(|error| error.to_string())?;
         ClientSettings::from_config(&cfg)
+    }
+
+    /// FXR-120, ENG-100: `effects.seed` is configuration: 0 by default (a clock seed at start-up), any non-negative
+    /// value otherwise; a negative one is refused at start-up (ARCH-062).
+    #[test]
+    fn fxr_120_effects_seed_is_configuration() {
+        assert_eq!(load(&[]).unwrap().effects_seed, 0);
+        assert_eq!(load(&["effects.seed=77"]).unwrap().effects_seed, 77);
+        let error = load(&["effects.seed=-1"]).unwrap_err();
+        assert!(error.contains("effects.seed"), "{error}");
+    }
+
+    /// ENG-100, FXR-120, ENG-081 (Q-1688): developer mode takes a configured `effects.seed` as it is; outside it (a
+    /// release build always) a configured seed is ignored, reported once, and the clock seeds instead. Seed 0 reads
+    /// the clock in both, and only then.
+    #[test]
+    fn eng_100_a_release_build_ignores_a_configured_seed() {
+        let seeded = load(&["effects.seed=77"]).unwrap();
+        let unseeded = load(&[]).unwrap();
+        for (settings, developer_mode, expected, ignored, clock_reads) in [
+            (&seeded, true, 77, false, 0),
+            (&seeded, false, 9_001, true, 1),
+            (&unseeded, true, 9_001, false, 1),
+            (&unseeded, false, 9_001, false, 1),
+        ] {
+            let reads = std::cell::Cell::new(0);
+            let clock = || {
+                reads.set(reads.get() + 1);
+                9_001
+            };
+            assert_eq!(
+                settings.presentation_seed(developer_mode, clock),
+                (expected, ignored),
+                "seed {} in developer mode {developer_mode}",
+                settings.effects_seed
+            );
+            assert_eq!(reads.get(), clock_reads, "seed {}", settings.effects_seed);
+        }
     }
 
     /// T-ENG-04: `hidden_hz` 10 with a 0.05 s maximum step is refused at start-up; 20 is accepted, and the

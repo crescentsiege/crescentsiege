@@ -10,6 +10,7 @@ use cs_pack_core::{AssetId, AssetKind};
 use cs_render::material::MaterialViews;
 use cs_render::mesh::{MeshDraw, MeshHandle, ProgressiveInstance};
 use cs_render::passes::{ClassicFrame, Draw, DrawKind, DrawRange, IndexDraw};
+use cs_world::effects::random::{Pcg32, streams};
 use glam::{Mat4, Quat, Vec3, Vec4};
 
 use crate::assets::{Assets, Result, Textures};
@@ -48,6 +49,8 @@ pub struct Geometry {
     collision_colours: Vec<[f32; 3]>,
     bounds: Aabb,
     sway: Vec<SwayState>,
+    /// The sway draws (MESH-042): ENG-100's sway stream, seeded with the assets' presentation seed.
+    sway_random: Pcg32,
     time: Duration,
     opacity: f32,
 }
@@ -90,7 +93,7 @@ impl Geometry {
         let nodes = match &source {
             MeshSource::Mesh(mesh) => mesh_nodes(mesh)?,
             MeshSource::Shape(shape) => {
-                sway.extend((0..shape.parts().len()).map(|i| SwayState::new(i as u64)));
+                sway.resize(shape.parts().len(), SwayState::new());
                 shape
                     .parts()
                     .iter()
@@ -136,6 +139,7 @@ impl Geometry {
             collision_colours,
             bounds,
             sway,
+            sway_random: Pcg32::new(assets.presentation_seed, streams::SWAY),
             time: Duration::ZERO,
             opacity: 1.0,
         })
@@ -215,6 +219,12 @@ impl Geometry {
         self.bounds
     }
 
+    /// The sway generator (ENG-100's sway stream) as it stands.
+    #[cfg(test)]
+    pub(crate) fn sway_random(&self) -> &Pcg32 {
+        &self.sway_random
+    }
+
     pub fn prepare(
         &mut self,
         assets: &Assets,
@@ -241,12 +251,15 @@ impl Geometry {
         let placement_matrix = placement.matrix();
         let mut shape_parts = Vec::new();
         if let MeshSource::Shape(shape) = &self.source {
-            for (i, (state, part)) in self.sway.iter_mut().zip(shape.parts()).enumerate() {
+            // A fixed view draws every frame from the start: the sway at rest and the stream unadvanced.
+            let mut fixed_random = view.fixed.then(|| self.sway_random.clone());
+            let random = fixed_random.as_mut().unwrap_or(&mut self.sway_random);
+            for (state, part) in self.sway.iter_mut().zip(shape.parts()) {
                 if let Some(sway) = part.behavior.sway {
                     if view.fixed {
-                        *state = SwayState::new(i as u64);
+                        *state = SwayState::new();
                     }
-                    *state = sway.advance(*state, dt.as_secs_f64())?;
+                    *state = sway.advance(*state, dt.as_secs_f64(), &mut || random.word64())?;
                 }
             }
             let pose = shape.evaluate(

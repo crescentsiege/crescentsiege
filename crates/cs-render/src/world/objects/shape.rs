@@ -207,7 +207,6 @@ struct Part {
 #[derive(Debug)]
 pub(in crate::world) struct ShapeInstance<'a> {
     asset: &'a ShapeResources,
-    seed: u64,
     // The evaluator needs the root phase for billboard scale and the swaying part pose.
     // ZoneObjects advances and resets it at the same boundaries as PlacedObjects.
     time: f64,
@@ -226,10 +225,9 @@ pub(in crate::world) enum ShapeVisibility {
 }
 
 impl<'a> ShapeInstance<'a> {
-    pub(in crate::world) fn new(asset: &'a ShapeResources, seed: u64) -> Self {
+    pub(in crate::world) fn new(asset: &'a ShapeResources) -> Self {
         let mut instance = Self {
             asset,
-            seed,
             time: 0.0,
             sway: Vec::new(),
             clocks: vec![MaterialClock::default(); asset.textures.len()],
@@ -243,9 +241,7 @@ impl<'a> ShapeInstance<'a> {
 
     pub(in crate::world) fn reset(&mut self) {
         self.time = 0.0;
-        self.sway = (0..self.asset.shape.parts().len())
-            .map(|index| SwayState::new(self.seed.rotate_left(32) ^ index as u64))
-            .collect();
+        self.sway = vec![SwayState::new(); self.asset.shape.parts().len()];
         self.clocks.fill(MaterialClock::default());
         for part in &mut self.parts {
             part.model = None;
@@ -258,8 +254,8 @@ impl<'a> ShapeInstance<'a> {
         render: &ShapeRenderView,
         settings: ShapeRenderSettings,
         elapsed: Duration,
-        transform: Transform,
-        object: Option<&PlacedObject<'_>>,
+        (transform, object): (Transform, Option<&PlacedObject<'_>>),
+        sway_random: &mut impl FnMut() -> u64,
     ) -> Result<ShapeVisibility, EvaluationError> {
         for part in &mut self.parts {
             part.model = None;
@@ -271,7 +267,7 @@ impl<'a> ShapeInstance<'a> {
         }
         for (state, part) in self.sway.iter_mut().zip(shape.parts()) {
             if let Some(sway) = part.behavior.sway {
-                *state = sway.advance(*state, elapsed.as_secs_f64())?;
+                *state = sway.advance(*state, elapsed.as_secs_f64(), sway_random)?;
             }
         }
         for (clock, textures) in self.clocks.iter_mut().zip(&self.asset.textures) {

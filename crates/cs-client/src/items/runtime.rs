@@ -386,7 +386,7 @@ impl FrontRuntime {
             &mut self.ui.windows,
             &hud.item_windows,
             &data,
-            self.time.now,
+            (self.time.now, &mut hud.random),
         ));
         hud.items
             .service
@@ -507,7 +507,7 @@ impl FrontRuntime {
                             &hud.item_windows,
                             &data,
                             frame,
-                            (self.time.now, self.controls.text_metrics()),
+                            (self.time.now, self.controls.text_metrics(), &mut hud.random),
                         )
                     })
                     .flatten();

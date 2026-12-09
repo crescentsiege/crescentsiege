@@ -58,6 +58,13 @@ pub const MAX_RULE_DEPTH: u32 = 32;
 /// `print` output is cut to this many bytes.
 pub const PRINT_LIMIT: usize = 512;
 
+/// The registry key of the host's rule-name → function table, which `rules.<name>(…)` reads on each call.
+///
+/// The callbacks fetch the table from the registry instead of each holding a handle on it: an mlua handle
+/// that is cloned shares a separately allocated reference count, which a long-lived clone inside a Lua
+/// callback would keep allocated for the life of the host, out of sight of leak checkers.
+const FUNCTIONS_KEY: &str = "cs_script.functions";
+
 /// The watchdog reads the clock once every this many interrupts.
 const TIME_CHECK_EVERY: u64 = 64;
 
@@ -616,12 +623,13 @@ impl ScriptHost {
         t.set_readonly(true);
         globals.raw_set("tables", t)?;
 
+        lua.set_named_registry_value(FUNCTIONS_KEY, functions)?;
         let rules = lua.create_table()?;
         for (i, r) in shared.rules.iter().enumerate() {
             if shared.side.runs(&r.sig) {
                 rules.raw_set(
                     r.sig.name.as_str(),
-                    Self::nested_rule(lua, Arc::clone(shared), functions.clone(), i)?,
+                    Self::nested_rule(lua, Arc::clone(shared), i)?,
                 )?;
             }
         }
@@ -721,7 +729,10 @@ impl ScriptHost {
     /// values. A failure of the inner script falls back to its default like a direct call, except a limit of
     /// the whole call (budget, time, memory, nesting deeper than [`MAX_RULE_DEPTH`]), which fails the outer
     /// call too.
-    fn nested_rule(lua: &Lua, shared: Arc<Shared>, functions: Table, index: usize) -> LuaResult<Function> {
+    ///
+    /// The callback reads the rule table from the registry ([`FUNCTIONS_KEY`]) on each call rather than
+    /// holding a handle on it.
+    fn nested_rule(lua: &Lua, shared: Arc<Shared>, index: usize) -> LuaResult<Function> {
         lua.create_function(move |lua, args: MultiValue| {
             let Some(rule) = shared.rules.get(index) else {
                 return Err(LuaError::runtime("unknown rule"));
@@ -758,6 +769,7 @@ impl ScriptHost {
             if rule.disabled.load(Ordering::Relaxed) {
                 return default(&inputs);
             }
+            let functions: Table = lua.named_registry_value(FUNCTIONS_KEY)?;
             let Some(f) = functions.raw_get::<Option<Function>>(sig.name.as_str())? else {
                 return default(&inputs);
             };
@@ -1086,5 +1098,153 @@ impl ScriptHost {
         if let Err(e) = self.lua.gc_collect() {
             tracing::debug!("garbage collection failed: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ops::Range;
+    use std::sync::Weak;
+
+    use super::*;
+    use crate::signature::DefaultRule;
+    use crate::tables::ScriptTable;
+    use crate::value::ValueType;
+
+    /// A table of three rows and no columns: enough for `tables.items:count()`.
+    #[derive(Debug)]
+    struct Rows;
+
+    impl ScriptTable for Rows {
+        fn len(&self) -> usize {
+            3
+        }
+        fn key_parts(&self) -> usize {
+            1
+        }
+        fn columns(&self) -> &[String] {
+            &[]
+        }
+        fn get(&self, _key: &[Value]) -> Option<usize> {
+            None
+        }
+        fn find(&self, _prefix: &[Value]) -> Range<usize> {
+            0..0
+        }
+        fn cell(&self, _row: usize, _column: &str) -> Result<Option<Value>, String> {
+            Ok(None)
+        }
+    }
+
+    #[derive(Debug)]
+    struct OneTable(Arc<dyn ScriptTable>);
+
+    impl TableSource for OneTable {
+        fn names(&self) -> Vec<String> {
+            vec!["items".to_owned()]
+        }
+        fn table(&self, name: &str) -> Option<Arc<dyn ScriptTable>> {
+            (name == "items").then(|| Arc::clone(&self.0))
+        }
+    }
+
+    const CHUNK: &str = r#"
+        return {
+            inner = function(x) return x + 1 end,
+            outer = function(x) return rules.inner(x) * 2 end,
+            broken = function(x) error("boom") end,
+            caller = function(x) return rules.broken(x) end,
+            counted = function(x)
+                local _ = string.find(string.rep("ab", 4), "ba", 1, true)
+                return tables.items:count() + x
+            end,
+        }
+    "#;
+
+    fn load(source: &Arc<OneTable>) -> ScriptHost {
+        let int = || ValueType::int_range(-1_000_000, 1_000_000);
+        let sigs = ["inner", "outer", "broken", "caller", "counted"]
+            .into_iter()
+            .map(|name| {
+                RuleSignature::new(
+                    name,
+                    &[("x", int())],
+                    int(),
+                    DefaultRule::constant(Value::Int(-1)),
+                )
+            })
+            .collect();
+        let tables: Arc<dyn TableSource> = Arc::clone(source) as Arc<dyn TableSource>;
+        let options = HostOptions::default()
+            .with_config(ScriptConfig {
+                time_limit_ms: 10_000,
+                ..ScriptConfig::default()
+            })
+            .with_tables(tables);
+        match ScriptHost::load(&[("rules.luau", CHUNK)], sigs, options) {
+            Ok(host) => host,
+            Err(e) => panic!("load failed:\n{e}"),
+        }
+    }
+
+    /// Runs every callback kind the sandbox installs: nested rule calls, a nested rule that fails until it
+    /// is disabled and dropped, two guarded builtins, a table read, and the interrupt on every call.
+    fn exercise(host: &mut ScriptHost) {
+        assert_eq!(host.call("outer", &[Value::Int(4)]).ok(), Some(Value::Int(10)));
+        assert_eq!(host.call("counted", &[Value::Int(1)]).ok(), Some(Value::Int(4)));
+        for _ in 0..=host.config().disable_after {
+            assert_eq!(host.call("caller", &[Value::Int(0)]).ok(), Some(Value::Int(-1)));
+        }
+        assert!(host.is_disabled("broken"));
+        assert!(!host.is_scripted("broken"));
+    }
+
+    /// A dropped host, and the host a reload replaces, releases everything its Lua callbacks held: the
+    /// shared state the nested-rule callbacks, the builtin guards and the interrupt captured, and the
+    /// tables the `tables` userdata held. Within one host, nested calls take no lasting references and
+    /// leave the sandbox's memory where it was.
+    #[test]
+    fn arch_050_dropped_and_reloaded_hosts_release_everything_their_callbacks_held() {
+        let rows: Arc<dyn ScriptTable> = Arc::new(Rows);
+        let source = Arc::new(OneTable(Arc::clone(&rows)));
+        let baseline = Arc::strong_count(&rows);
+
+        let mut host = load(&source);
+        let held = Arc::strong_count(&host.shared);
+        exercise(&mut host);
+        host.collect_garbage();
+        let memory = host.used_memory();
+        for _ in 0..200 {
+            assert_eq!(host.call("outer", &[Value::Int(1)]).ok(), Some(Value::Int(4)));
+        }
+        host.collect_garbage();
+        assert_eq!(Arc::strong_count(&host.shared), held);
+        assert!(
+            host.used_memory() <= memory,
+            "nested calls left {} bytes behind",
+            host.used_memory().saturating_sub(memory)
+        );
+
+        // Reloads: each new host replaces the last, as a profile reload's validation and a restart do.
+        for _ in 0..50 {
+            let previous: Weak<Shared> = Arc::downgrade(&host.shared);
+            host = load(&source);
+            assert_eq!(
+                previous.strong_count(),
+                0,
+                "a replaced host's state is still referenced"
+            );
+            assert_eq!(Arc::strong_count(&rows), baseline + 1);
+            assert_eq!(Arc::strong_count(&host.shared), held);
+            exercise(&mut host);
+        }
+        let last: Weak<Shared> = Arc::downgrade(&host.shared);
+        drop(host);
+        assert_eq!(
+            last.strong_count(),
+            0,
+            "a dropped host's state is still referenced"
+        );
+        assert_eq!(Arc::strong_count(&rows), baseline);
     }
 }

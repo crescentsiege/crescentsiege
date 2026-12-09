@@ -1,6 +1,44 @@
-//! Shared PCG32 random generator (FXR-004).
+//! Shared PCG32 random generator (FXR-004) and the streams of the presentation random source (ENG-100).
 
 use std::num::NonZeroU32;
+
+/// ENG-100's streams: every generator of the presentation random source is seeded with the one resolved
+/// `effects.seed` ([`resolve_seed`]) and its own stream, so that one user's draws never shift another's. FXR-004's
+/// effect instances use streams 1, 2, … by serial number.
+pub mod streams {
+    const HIGH: u64 = 1 << 63;
+    /// FXR-004's client generator: presentation choices that are not part of one instance (FXR-098).
+    pub const CLIENT: u64 = 0;
+    /// Audio choices (AUD-031, AUD-032).
+    pub const AUDIO: u64 = HIGH + 1;
+    /// HUD choices (specs/29).
+    pub const HUD: u64 = HIGH + 2;
+    /// Stars (ENV-042), seeded again at every environment load.
+    pub const STARS: u64 = HIGH + 3;
+    /// Weather particles (specs/18).
+    pub const WEATHER: u64 = HIGH + 4;
+    /// Birds (ZON-080).
+    pub const BIRDS: u64 = HIGH + 5;
+    /// Entity presentation choices (specs/2A).
+    pub const ENTITIES: u64 = HIGH + 6;
+    /// Cloak simulation draws (CHR-040 to CHR-043).
+    pub const CLOAK: u64 = HIGH + 7;
+    /// Placed-object sway phases and draws (MESH-042, WRN-051).
+    pub const SWAY: u64 = HIGH + 8;
+}
+
+/// FXR-120's `effects.seed` as the presentation random source uses it (ENG-100): a configured seed as it is, and 0
+/// replaced by a seed taken from `clock`. Call it once at start-up and hand the result to every generator.
+pub fn resolve_seed(configured: u64, clock: impl FnOnce() -> u64) -> u64 {
+    if configured == 0 { clock() } else { configured }
+}
+
+/// A seed from the system clock, for [`resolve_seed`]: the nanoseconds since the Unix epoch.
+pub fn clock_seed() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos() as u64)
+}
 
 /// A PCG-XSH-RR generator with a 64-bit state and stream selector.
 #[derive(Clone, Debug)]
@@ -40,6 +78,12 @@ impl Pcg32 {
             .wrapping_add(self.increment);
         let x = (((old >> 18) ^ old) >> 27) as u32;
         x.rotate_right((old >> 59) as u32)
+    }
+
+    /// A 64-bit word made of the next two words, the first the high half.
+    pub fn word64(&mut self) -> u64 {
+        let high = u64::from(self.next());
+        (high << 32) | u64::from(self.next())
     }
 
     /// Maps one word into the integer range 0..count.
@@ -85,5 +129,55 @@ mod tests {
         assert_eq!(ints, [63, 48, 72, 51, 74, 79, 74, 50, 89, 97]);
         let picks = ints.map(|i| stepped_pick(-50.0, 50.0, i, steps));
         assert_eq!(picks, [13.0, -2.0, 22.0, 1.0, 24.0, 29.0, 24.0, 0.0, 39.0, 47.0]);
+    }
+
+    /// ENG-100: the streams are the table's, each user's distinct.
+    #[test]
+    fn eng_100_streams_are_the_tables() {
+        let high = 2u64.pow(63);
+        let table = [
+            (streams::CLIENT, 0),
+            (streams::AUDIO, high + 1),
+            (streams::HUD, high + 2),
+            (streams::STARS, high + 3),
+            (streams::WEATHER, high + 4),
+            (streams::BIRDS, high + 5),
+            (streams::ENTITIES, high + 6),
+            (streams::CLOAK, high + 7),
+            (streams::SWAY, high + 8),
+        ];
+        for (stream, expected) in table {
+            assert_eq!(stream, expected);
+        }
+        let mut words: Vec<_> = table
+            .iter()
+            .map(|&(stream, _)| Pcg32::new(5, stream).next())
+            .collect();
+        words.sort_unstable();
+        words.dedup();
+        assert_eq!(words.len(), table.len(), "the streams give different words");
+    }
+
+    /// ENG-100, FXR-120: a configured `effects.seed` is used as it is and the clock is not read; 0 reads the clock
+    /// exactly once.
+    #[test]
+    fn eng_100_seed_zero_takes_the_clock_once() {
+        let mut reads = 0;
+        assert_eq!(
+            resolve_seed(17, || {
+                reads += 1;
+                99
+            }),
+            17
+        );
+        assert_eq!(reads, 0);
+        assert_eq!(
+            resolve_seed(0, || {
+                reads += 1;
+                99
+            }),
+            99
+        );
+        assert_eq!(reads, 1);
     }
 }

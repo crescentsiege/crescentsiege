@@ -224,7 +224,8 @@ pub(crate) fn absent(
 }
 
 fn audit(caller: &ZoneSession, command: &str, result: &GmResult, reason: Option<&str>) {
-    info!(character_id = %caller.char_id, character = %caller.name(), command = ?command, ok = result.ok, result = %result.text, audit_reason = reason, "GM command");
+    // Q-1682: an audit line, never dropped.
+    info!(event = crate::logging::GM_COMMAND_EVENT, character_id = %caller.char_id, character = %caller.name(), command = ?command, ok = result.ok, result = %result.text, audit_reason = reason, "GM command");
 }
 
 pub(crate) fn broadcast_notice(

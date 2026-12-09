@@ -169,6 +169,18 @@ fn main() -> ExitCode {
         return settings_error(error, options.headless);
     }
     trace.record(StartupStep::DeveloperMode);
+    // ENG-100: the presentation random source's one seed, resolved once; 0 takes it from the clock. Outside developer
+    // mode a configured `effects.seed` is ignored with one warning (Q-1688); ENG-081's exit is for flags only.
+    let (presentation_seed, seed_ignored) = settings.presentation_seed(
+        setting_options.is_developer(),
+        cs_world::effects::random::clock_seed,
+    );
+    if seed_ignored {
+        tracing::warn!(
+            configured = settings.effects_seed,
+            "effects.seed needs developer mode; ignored, the presentation random source is seeded from the clock"
+        );
+    }
 
     tracing::info!(
         portable = paths.is_portable(),
@@ -196,6 +208,7 @@ fn main() -> ExitCode {
             settings.assets,
             settings.frame_limits,
             settings.loading_wait,
+            presentation_seed,
             trace,
         ) {
             Ok(code) => ExitCode::from(code),
@@ -258,6 +271,7 @@ fn main() -> ExitCode {
             frame_limits: settings.frame_limits,
             loading_wait: settings.loading_wait,
             stats_file: options.stats_file.clone(),
+            presentation_seed,
             effective_config: configuration_dump(&loaded),
             trace,
         },

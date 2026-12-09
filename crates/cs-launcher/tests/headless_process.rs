@@ -6,7 +6,8 @@ use std::ffi::OsStr;
 use std::fs;
 use std::num::NonZeroUsize;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use cs_launcher::ManualClock;
@@ -29,6 +30,34 @@ fn files(root: &Path) -> LauncherFiles {
     LauncherFiles::new(paths)
 }
 
+/// Held while this multi-threaded test process forks. Until a child execs, it holds a copy of
+/// every descriptor open here, another test's launcher.lock included, so that file's OS lock
+/// outlives the other test's `drop`. Every spawn below holds this until the child has exec'd
+/// (`spawn` returns then), and a test that drops its lock and takes it again holds it across
+/// both, so no child of this process can still hold the lock between the two.
+static FORKING: Mutex<()> = Mutex::new(());
+
+fn forking() -> MutexGuard<'static, ()> {
+    FORKING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn spawn(command: &mut Command) -> Child {
+    let _forking = forking();
+    command.spawn().unwrap()
+}
+
+/// As `Command::output`, through [`spawn`].
+fn output(command: &mut Command) -> Output {
+    spawn(
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .wait_with_output()
+    .unwrap()
+}
+
 fn primary(files: LauncherFiles) -> PrimaryInstance {
     match start(files, &OpenRequest::Focus).unwrap() {
         Start::Primary {
@@ -48,14 +77,14 @@ fn lch_004_headless_launcher_creates_a_timestamped_log() {
         return;
     }
     let temp = TempDir::new().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_cs-launcher"))
-        .arg("--headless")
-        .env("XDG_CONFIG_HOME", temp.path().join("config"))
-        .env("XDG_CACHE_HOME", temp.path().join("cache"))
-        .env("XDG_STATE_HOME", temp.path().join("state"))
-        .env("XDG_DATA_HOME", temp.path().join("data"))
-        .output()
-        .unwrap();
+    let output = output(
+        Command::new(env!("CARGO_BIN_EXE_cs-launcher"))
+            .arg("--headless")
+            .env("XDG_CONFIG_HOME", temp.path().join("config"))
+            .env("XDG_CACHE_HOME", temp.path().join("cache"))
+            .env("XDG_STATE_HOME", temp.path().join("state"))
+            .env("XDG_DATA_HOME", temp.path().join("data")),
+    );
     assert!(output.status.success(), "{output:?}");
     let logs = fs::read_dir(files(temp.path()).platform().logs())
         .unwrap()
@@ -71,7 +100,6 @@ fn lch_004_headless_launcher_creates_a_timestamped_log() {
 #[cfg(target_os = "linux")]
 #[test]
 fn lch_004_launcher_flushes_startup_before_window_and_survives_kill() {
-    use std::process::Stdio;
     use std::time::Instant;
 
     let temp = TempDir::new().unwrap();
@@ -79,19 +107,19 @@ fn lch_004_launcher_flushes_startup_before_window_and_survives_kill() {
     // A replacement waits for the old process's launcher.lock. Holding it
     // keeps the real binary at a known pre-window, pre-network startup step.
     let _primary = primary(files.clone());
-    let mut child = Command::new(env!("CARGO_BIN_EXE_cs-launcher"))
-        .arg("--headless")
-        .env("CS_LAUNCHER_REPLACEMENT", "1")
-        .env("XDG_CONFIG_HOME", temp.path().join("config"))
-        .env("XDG_CACHE_HOME", temp.path().join("cache"))
-        .env("XDG_STATE_HOME", temp.path().join("state"))
-        .env("XDG_DATA_HOME", temp.path().join("data"))
-        .env_remove("DISPLAY")
-        .env_remove("WAYLAND_DISPLAY")
-        .env_remove("WAYLAND_SOCKET")
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = spawn(
+        Command::new(env!("CARGO_BIN_EXE_cs-launcher"))
+            .arg("--headless")
+            .env("CS_LAUNCHER_REPLACEMENT", "1")
+            .env("XDG_CONFIG_HOME", temp.path().join("config"))
+            .env("XDG_CACHE_HOME", temp.path().join("cache"))
+            .env("XDG_STATE_HOME", temp.path().join("state"))
+            .env("XDG_DATA_HOME", temp.path().join("data"))
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("WAYLAND_SOCKET")
+            .stderr(Stdio::piped()),
+    );
     let deadline = Instant::now() + Duration::from_secs(60);
     let live_log = loop {
         let found = fs::read_dir(files.platform().logs())
@@ -152,11 +180,11 @@ fn os_lock_hands_off_link_file_and_focus_on_the_next_poll() {
     launcher
         .poll_open(&clock, |_, _| panic!("queue should be empty"))
         .unwrap();
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "handoff_child"])
-        .env(CHILD_ROOT, temp.path())
-        .output()
-        .unwrap();
+    let output = output(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "handoff_child"])
+            .env(CHILD_ROOT, temp.path()),
+    );
     assert!(
         output.status.success(),
         "{}",
@@ -187,6 +215,7 @@ fn os_lock_hands_off_link_file_and_focus_on_the_next_poll() {
         .poll_open(&clock, |_, _| panic!("request delivered twice"))
         .unwrap();
     drop(launcher);
+    let _forking = forking();
     drop(instance);
     primary(files);
 }

@@ -1,233 +1,10 @@
 //! Spec 45 acceptance with real TLS listeners and source-bound loopback bots.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
-mod fixture {
-    //! Synthetic release and accounts for the loopback limits tests.
-
-    use std::collections::BTreeMap;
-    use std::ffi::OsStr;
-    use std::fs;
-    use std::num::NonZeroU64;
-    use std::path::Path;
-
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
-    use cs_bot::BotTls;
-    use cs_formats::table::NoResolver;
-    use cs_formats::table::source::{SourceFormat, SourceOptions, compile_format};
-    use cs_formats::{admitted, terrain, zone};
-    use cs_pack_core::{
-        AssetKind, BlobStore, Channel, ClientVersions, Limits, PackageAsset, PackageBuilder, ReleaseIdentity,
-        ReleaseManifest, ReleasePackage, Role,
-    };
-    use cs_profile::engine::{engine_tables, profile_schema};
-    use cs_profile::{PROFILE_API, Profile, compiled_table_id};
-    use cs_server::config::ServerConfig;
-    use cs_storage::{CharacterState, NewCharacter, SqliteStorage, Storage, password};
-    use rcgen::PublicKeyData;
-    use semver::Version;
-    use tempfile::TempDir;
-    use time::OffsetDateTime;
-
-    pub const HOST: &str = "limits.synthetic.test";
-    pub const REALM: &str = "limits-test";
-    pub const PASSWORD: &str = "synthetic account password";
-
-    pub fn fixture(settings: &[&str], extra_toml: &str) -> (TempDir, ServerConfig, BotTls) {
-        let temp = TempDir::new().unwrap();
-        let root = temp.path();
-        write_release(root);
-        let identity = rcgen::generate_simple_self_signed(vec![HOST.into()]).unwrap();
-        fs::write(root.join("server.crt"), identity.cert.pem()).unwrap();
-        fs::write(root.join("server.key"), identity.signing_key.serialize_pem()).unwrap();
-        let public_key = identity.signing_key.subject_public_key_info();
-        let hash = ring::digest::digest(&ring::digest::SHA256, &public_key);
-        let pin = STANDARD.encode(hash.as_ref());
-        let config_path = root.join("server.toml");
-        fs::write(
-            &config_path,
-            format!(
-                "[login]\nport = 0\nargon2_iterations = 1\n\
-             [world]\nport = 0\n\
-             [tls]\ncert = 'server.crt'\nkey_file = 'server.key'\n\
-             [storage]\npath = 'limits.sqlite'\n\
-             [content]\npath = '.'\nrealm = '{REALM}'\n{extra_toml}"
-            ),
-        )
-        .unwrap();
-        let overrides: Vec<_> = settings.iter().map(OsStr::new).collect();
-        let config = ServerConfig::load_with_env(Some(&config_path), &BTreeMap::new(), &overrides).unwrap();
-        (temp, config, BotTls::pinned(&[&pin]).unwrap())
-    }
-
-    pub fn seed(config: &ServerConfig, accounts: &[&str]) {
-        let db = SqliteStorage::open_default(&config.storage.path).unwrap();
-        let hash = password::hash(PASSWORD, &config.login.password_hash).unwrap();
-        for name in accounts {
-            let account = db.create_account(name, &hash).unwrap();
-            db.create_character(&NewCharacter {
-                account_id: account.id,
-                world: 1,
-                slot: 0,
-                name: format!("{name}Hero"),
-                nation: 1,
-                race: 1,
-                class: 1,
-                appearance: vec![],
-                // Alive: a character saved at hp 0 enters dead and is sent `Death` (WLD-096, Q-1474).
-                state: CharacterState {
-                    hp: 100,
-                    mp: 50,
-                    ..CharacterState::default()
-                },
-            })
-            .unwrap();
-        }
-    }
-
-    fn write_release(root: &Path) {
-        let (zone, floor) = flat_map();
-        let limits = Limits::default();
-        let store = BlobStore::new(root, limits);
-        let mut package = PackageBuilder::new(&store, "test.limits".parse().unwrap(), Version::new(1, 0, 0));
-        package.set_profile_api(Some(PROFILE_API.major));
-        let profile = Profile::defaults(&profile_schema().unwrap(), &engine_tables().unwrap());
-        let zones = compile_format(
-            profile.tables().schema("zones").unwrap(),
-            "zones.toml",
-            include_bytes!("../../cs-testdata/fixtures/world/zones.toml"),
-            SourceFormat::Toml,
-            &NoResolver,
-            &SourceOptions::default(),
-        )
-        .unwrap();
-        add(
-            &mut package,
-            &compiled_table_id("zones"),
-            AssetKind::Table,
-            Role::Both,
-            &zones.bytes,
-        );
-        for (path, bytes) in [
-            (
-                "zones/synthetic.cszsrv",
-                include_bytes!("../../cs-testdata/fixtures/world/synthetic.cszsrv").as_slice(),
-            ),
-            (
-                "zones/synthetic-second.cszsrv",
-                include_bytes!("../../cs-testdata/fixtures/world/synthetic-second.cszsrv").as_slice(),
-            ),
-        ] {
-            add(&mut package, path, AssetKind::Zone, Role::Server, bytes);
-        }
-        add(
-            &mut package,
-            "zones/synthetic.cszone",
-            AssetKind::Zone,
-            Role::Both,
-            &zone,
-        );
-        add(
-            &mut package,
-            "terrain/synthetic.csterrain",
-            AssetKind::Terrain,
-            Role::Both,
-            &floor,
-        );
-        let (manifest, manifest_hash) = package.build().unwrap();
-        let release = ReleaseManifest::new(
-            ReleaseIdentity {
-                realm: REALM.parse().unwrap(),
-                channel: Channel::default(),
-                release: NonZeroU64::MIN,
-            },
-            OffsetDateTime::UNIX_EPOCH,
-            vec![ReleasePackage {
-                name: manifest.name().clone(),
-                version: manifest.version().clone(),
-                manifest_hash,
-            }],
-            ClientVersions {
-                minimum: Version::new(0, 1, 0),
-                recommended: Version::new(0, 1, 0),
-            },
-        )
-        .unwrap();
-        let channels = root.join("channels");
-        fs::create_dir(&channels).unwrap();
-        fs::write(
-            channels.join("live.release"),
-            release.encode_zstd(&limits).unwrap(),
-        )
-        .unwrap();
-    }
-
-    fn add<'a>(package: &mut PackageBuilder<'a>, path: &str, kind: AssetKind, role: Role, bytes: &'a [u8]) {
-        package
-            .add_asset(PackageAsset {
-                id: path.parse().unwrap(),
-                kind,
-                format: admitted::current(kind.as_str()).unwrap(),
-                role,
-                bytes,
-                already_compressed: false,
-            })
-            .unwrap();
-    }
-
-    fn flat_map() -> (Vec<u8>, Vec<u8>) {
-        let cell_types = vec![zone::CellType::Normal];
-        let lists = zone::GridLists::from_lists(&cell_types, 1, [Vec::<u32>::new()]).unwrap();
-        let zone = zone::Zone {
-            header: zone::Header {
-                grid_origin: [0.0, 0.0],
-                sub_cell_size: 4.0,
-                sub_cells_per_cell: 1,
-                cells_x: 1,
-                cells_z: 1,
-                map_min: [0.0, 0.0],
-                map_max: [128.0, 128.0],
-                ray_top: 256.0,
-                terrain: "terrain/synthetic.csterrain".into(),
-            },
-            grid: zone::Grid { cell_types, lists },
-            shapes: vec![],
-            objects: vec![],
-            object_effects: vec![],
-            faces: vec![],
-            arrival: None,
-            areas: vec![],
-            sound_sets: vec![],
-            sound_areas: vec![],
-            lights: vec![],
-            flags: vec![],
-            birds: vec![],
-        };
-        let floor = terrain::Terrain {
-            header: terrain::Header {
-                samples_per_side: 33,
-                cell_size: 4.0,
-                origin: [-32.0, 0.0],
-                layer_blend: terrain::LayerBlend::Add,
-                colour_map_double_inset: false,
-            },
-            heights: vec![0.0; 33 * 33],
-            normals: None,
-            cells: vec![
-                terrain::Cell {
-                    tiles: [terrain::NO_TILE; 2],
-                    orientations: [0; 2],
-                    colour_map_cell: false,
-                };
-                32 * 32
-            ],
-            tiles: None,
-            colour_map: None,
-            light_map: None,
-            water: None,
-        };
-        (zone.to_bytes().unwrap(), terrain::write(&floor).unwrap())
-    }
-}
+// Shared with the forwarder tests of the acceptance target, which use the rest of it.
+#[allow(dead_code)]
+#[path = "support/limits_fixture.rs"]
+mod fixture;
 
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -248,6 +25,8 @@ use tokio::time::{sleep, timeout};
 
 use fixture::{HOST, PASSWORD, REALM, fixture, seed};
 
+#[path = "support/test_process.rs"]
+mod test_process;
 #[path = "support/waits.rs"]
 mod waits;
 use waits::{QUIET, WAIT};
@@ -472,6 +251,15 @@ async fn t_lim_02_each_m5_class_drops_before_state_check_and_disconnects_at_thre
     ];
     seed(&config, &cases.each_ref().map(|(_, account, _)| *account));
     let limits = config.limits.clone();
+    // With the harness hooks, the limits read a clock this test steps: the 10 s flood window
+    // must not slide while a loaded machine works through the flood (TST-007).
+    #[cfg(feature = "test-hooks")]
+    let (config, clock) = {
+        let mut config = config;
+        let clock = cs_net::limits::ManualClock::new();
+        config.limits_clock_for_test = cs_server::config::LimitsClockForTest(Some(clock.clone()));
+        (config, clock)
+    };
     let server = Server::start(config).await.unwrap();
 
     for (from, account, message) in cases {
@@ -488,6 +276,9 @@ async fn t_lim_02_each_m5_class_drops_before_state_check_and_disconnects_at_thre
         let already_sent = if info.class == cs_proto::MessageClass::Other {
             // Hello, Ticket, SelectCharacter, ZoneReady, and ReturnToCharacterSelect
             // spent five tokens. Refill the bucket while those frames remain in the window.
+            #[cfg(feature = "test-hooks")]
+            clock.advance(Duration::from_secs(5));
+            #[cfg(not(feature = "test-hooks"))]
             sleep(Duration::from_secs(5)).await;
             5
         } else {
@@ -496,6 +287,7 @@ async fn t_lim_02_each_m5_class_drops_before_state_check_and_disconnects_at_thre
         // After leaving the world, SES-030 discards these InWorld frames. Its
         // counter witnesses which frames passed the rate stage.
         let before = server.stale_world_requests();
+        #[cfg(not(feature = "test-hooks"))]
         let start = Instant::now();
         for _ in already_sent..rate.flood_limit() {
             bot.send(message.clone()).unwrap();
@@ -515,6 +307,8 @@ async fn t_lim_02_each_m5_class_drops_before_state_check_and_disconnects_at_thre
             "{} must disconnect one message over the threshold",
             info.name,
         );
+        // In real time the whole flood must have fit in one window.
+        #[cfg(not(feature = "test-hooks"))]
         assert!(start.elapsed() < cs_net::limits::FLOOD_WINDOW);
         assert_eq!(
             server.stale_world_requests() - before,
@@ -912,6 +706,14 @@ fn log() -> &'static LogGuard {
 
 #[tokio::test]
 async fn t_lim_03_auto_blocks_expire_blocklist_reloads_and_violation_logs_coalesce() {
+    // Reads lines from the global subscriber, so it runs alone (crate::test_process): a server
+    // started by another test before `log()` caches the violation line's call site as unwanted.
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::t_lim_03_auto_blocks_expire_blocklist_reloads_and_violation_logs_coalesce"
+    )) {
+        return;
+    }
     let logs = log().ring_buffer();
     let (temp, config, tls) = fixture(
         &[

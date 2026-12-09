@@ -12,6 +12,18 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4.10"
 serde = { version = "1", features = ["derive"] }
 toml = "1.2.3"
+# `hello_login`: the server on the in-process harness, and the synthetic release of
+# `tests/support/synthetic_release.rs`, built through the real writers.
+cs-server = { path = "..", features = ["test-hooks"] }
+tokio = { version = "1.54.1", features = ["rt"] }
+cs-formats = { path = "../../cs-formats" }
+cs-pack-core = { path = "../../cs-pack-core" }
+cs-profile = { path = "../../cs-profile" }
+cs-server-data = { path = "../../cs-server-data" }
+cs-testdata = { path = "../../cs-testdata" }
+semver = "1.0.28"
+tempfile = "3.27.0"
+time = "0.3.55"
 
 [workspace]
 
@@ -32,6 +44,13 @@ bench = false
 [[bin]]
 name = "entry_notices"
 path = "fuzz_targets/entry_notices.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hello_login"
+path = "fuzz_targets/hello_login.rs"
 test = false
 doc = false
 bench = false

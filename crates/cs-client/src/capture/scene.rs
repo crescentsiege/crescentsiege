@@ -89,7 +89,8 @@ pub struct Scene {
     nation: Option<u8>,
     loop_phase: f64,
     clock_offset: Duration,
-    seed: Option<u64>,
+    /// The presentation random source's seed (ENG-100), which the scenes' assets carry.
+    presentation_seed: u64,
     expect_scene: bool,
     options_player: Option<String>,
     options_objects: Vec<Object>,
@@ -159,7 +160,7 @@ impl Scene {
             nation: None,
             loop_phase: 0.0,
             clock_offset: Duration::ZERO,
-            seed: None,
+            presentation_seed: 0,
             expect_scene: false,
             options_player: None,
             options_objects: vec![],
@@ -187,11 +188,20 @@ impl Scene {
         self.manager = Some(manager);
     }
 
+    /// Seeds the presentation random source of the scenes made from now on with `seed`, `effects.seed` as the host
+    /// resolved it at start-up (ENG-100, FXR-120).
+    pub fn set_presentation_seed(&mut self, seed: u64) {
+        self.presentation_seed = seed;
+        if let Some(assets) = &mut self.assets {
+            assets.presentation_seed = seed;
+        }
+    }
+
     #[cfg(feature = "dev")]
-    pub(super) fn configure(&mut self, loop_phase: f64, seed: Option<u64>, capture: &Capture) -> Result<()> {
+    pub(super) fn configure(&mut self, loop_phase: f64, seed: u64, capture: &Capture) -> Result<()> {
         self.loop_phase = loop_phase;
         self.clock_offset = Duration::from_secs_f64(loop_phase * 10.0);
-        self.seed = seed;
+        self.set_presentation_seed(seed);
         self.expect_scene = capture.zone.is_some();
         self.world_input = world::setup(capture, self.video.view_distance)?;
         self.zone.clone_from(&capture.zone);
@@ -366,8 +376,10 @@ impl Scene {
         if active && front.changing_world_zone() {
             return Ok(());
         }
+        let loading_zone = matches!(phase, Some(LoadingPhase::Zone | LoadingPhase::Characters));
         if self.world_input.is_none()
-            && (active || matches!(phase, Some(LoadingPhase::Zone | LoadingPhase::Characters)))
+            && (active || loading_zone)
+            && !front.zone_load_failed()
             && let Some(player) = front.world_player().filter(|player| player.zone != 0)
         {
             self.load_assets()?;
@@ -378,12 +390,23 @@ impl Scene {
                 let load = |assets: &mut Assets| {
                     PlaceholderWorld::load_zone_with(player, assets, options, size, video, preload)
                 };
-                self.placeholder = if matches!(phase, Some(LoadingPhase::Zone | LoadingPhase::Characters)) {
+                let loaded = if loading_zone {
                     // ENG-070: behind the loading screen the zone's loaders do not wait for their textures and
                     // meshes, so it keeps animating; it holds `ZoneReady` until they are ready or failed (ENG-077).
-                    assets.with_streamed_loads(load)?
+                    assets.with_streamed_loads(load)
                 } else {
-                    load(assets)?
+                    load(assets)
+                };
+                self.placeholder = match loaded {
+                    Ok(world) => world,
+                    // ZON-091: a zone, terrain or environment that fails to load (the other assets draw their
+                    // stand-ins, ENG-056) is never entered. The loading screen shows the error box and stops; closing
+                    // it returns to character selection, which drops the old zone set the scene still holds.
+                    Err(error) if loading_zone => {
+                        front.fail_zone_load(&error);
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error),
                 };
                 if let Some(world) = &mut self.placeholder {
                     front.wait_for_zone_assets(world.take_zone_textures());
@@ -546,7 +569,7 @@ impl Scene {
             let profile = RuntimeProfile::load(&resolver, &[])?;
             let mut assets = Assets::new(self.gpu.clone(), resolver, profile, &self.render)?;
             assets.set_texture_quality(self.render.texture_quality, self.groups);
-            assets.capture_effect_seed = self.seed;
+            assets.presentation_seed = self.presentation_seed;
             assets.tasks.clone_from(&self.tasks);
             if let Some(manager) = &self.manager {
                 assets.attach_manager(manager.clone());

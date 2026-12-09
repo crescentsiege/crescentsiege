@@ -424,6 +424,11 @@ struct Established<S> {
 }
 
 /// [`establish`] within the handshake deadline (NET-031): the PROXY preface and TLS together.
+/// A connection that runs past it is reported to the listener's timeout hook for its client
+/// (LIM-003): the forwarded client once a listed proxy's header has named it, or the TCP peer of
+/// a connection without a header. A listed proxy whose own header stalls names no client, and a
+/// listed proxy is never limited per address, so neither that nor a header naming the proxy
+/// itself is reported.
 async fn establish_by<S: AsyncRead + AsyncWrite + Unpin>(
     deadline: Instant,
     socket: S,
@@ -431,9 +436,21 @@ async fn establish_by<S: AsyncRead + AsyncWrite + Unpin>(
     config: &ListenerConfig,
     trusted_proxy: bool,
 ) -> Result<Option<Established<S>>, ConnectError> {
-    timeout_at(deadline, establish(socket, peer, config, trusted_proxy))
-        .await
-        .unwrap_or(Err(ConnectError::HandshakeTimeout))
+    let mut client = (!trusted_proxy).then_some(peer);
+    match timeout_at(
+        deadline,
+        establish(socket, peer, &mut client, config, trusted_proxy),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            if let (Some(client), Some(hook)) = (client, &config.on_handshake_timeout) {
+                hook(client);
+            }
+            Err(ConnectError::HandshakeTimeout)
+        }
+    }
 }
 
 /// Read a listed proxy's PROXY v2 preface and admit the client it names (NET-005), before any
@@ -455,9 +472,12 @@ pub(crate) async fn read_forwarded<S: AsyncRead + Unpin>(
     }
 }
 
+/// Read a listed proxy's preface, then complete TLS. `client` is set to the connection's
+/// addresses as soon as its client is known, so that a timeout can name it.
 async fn establish<S: AsyncRead + AsyncWrite + Unpin>(
     mut socket: S,
     mut peer: PeerAddresses,
+    client: &mut Option<PeerAddresses>,
     config: &ListenerConfig,
     trusted_proxy: bool,
 ) -> Result<Option<Established<S>>, ConnectError> {
@@ -470,6 +490,11 @@ async fn establish<S: AsyncRead + AsyncWrite + Unpin>(
             return Ok(None);
         };
         peer = forwarded;
+        // A header naming the proxy itself is a connection of the proxy's own (a health check),
+        // which is never limited per address (`Limits::admit`).
+        if peer.client.ip() != peer.transport.ip() {
+            *client = Some(peer);
+        }
         admission
     } else {
         None
@@ -819,6 +844,70 @@ mod tests {
             assert!(matches!(result, Err(ConnectError::HandshakeTimeout)));
             assert_eq!(started.elapsed(), Duration::from_secs(5));
         }
+    }
+
+    /// LIM-003, LIM-004, NET-005: a handshake that runs past the timeout is a strike against its
+    /// client. Behind a listed proxy that is the client the PROXY header names, never the proxy:
+    /// a proxy whose own header stalls, or whose header names itself, strikes no one. A direct
+    /// peer that stalls its TLS hello strikes itself.
+    #[tokio::test(start_paused = true)]
+    async fn lim_003_a_stalled_handshake_strikes_its_forwarded_client_and_never_the_proxy() {
+        let proxy = SocketAddr::from(([10, 0, 0, 7], 40000));
+        let direct = SocketAddr::from(([203, 0, 113, 30], 40001));
+        let forwarded = SocketAddr::from(([198, 51, 100, 20], 50000));
+        let limits = Limits::with_clock(
+            LimitsConfig {
+                auto_block_violations: 2,
+                ..LimitsConfig::default()
+            },
+            Arc::new(ManualClock::new()),
+        )
+        .unwrap();
+        let (mut config, _stages, _pin) = listener_config(&[proxy.ip()]);
+        limits.install(&mut config);
+        assert!(config.on_handshake_timeout.is_some());
+        let stall = |from: SocketAddr, preface: Vec<u8>| {
+            let config = config.clone();
+            async move {
+                let (mut client_end, server_end) = duplex(1024);
+                client_end.write_all(&preface).await.unwrap();
+                let started = Instant::now();
+                let result = establish_by(
+                    started + config.connection.handshake_timeout,
+                    server_end,
+                    peer_at(from),
+                    &config,
+                    is_trusted_proxy(&config, from),
+                )
+                .await;
+                assert!(matches!(result, Err(ConnectError::HandshakeTimeout)));
+                assert_eq!(started.elapsed(), Duration::from_secs(5));
+                drop(client_end);
+            }
+        };
+        let mut through_proxy = ipv4_header([198, 51, 100, 20], 50000);
+        // The header, then the first bytes of a TLS hello, and nothing more.
+        through_proxy.extend_from_slice(&[22, 3, 1]);
+        let mut naming_itself = ipv4_header([10, 0, 0, 7], 40000);
+        naming_itself.extend_from_slice(&[22, 3, 1]);
+
+        for _ in 0..3 {
+            stall(proxy, SIGNATURE.to_vec()).await;
+            stall(proxy, naming_itself.clone()).await;
+        }
+        assert!(!limits.is_blocked(proxy.ip()));
+        assert_eq!(limits.stats().logged_addresses, 0);
+
+        stall(proxy, through_proxy.clone()).await;
+        assert!(!limits.is_blocked(forwarded.ip()));
+        stall(proxy, through_proxy).await;
+        assert!(limits.is_blocked(forwarded.ip()));
+        assert!(!limits.is_blocked(proxy.ip()));
+
+        stall(direct, vec![22, 3, 1]).await;
+        stall(direct, vec![22, 3, 1]).await;
+        assert!(limits.is_blocked(direct.ip()));
+        assert_eq!(limits.stats().auto_blocks, 2);
     }
 
     /// The only unencrypted mode is the developer build's loopback plaintext: every peer, a

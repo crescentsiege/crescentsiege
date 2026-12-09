@@ -67,6 +67,7 @@ pub fn run_headless(
     assets: cs_engine::assets::manager::AssetConfig,
     limits: front::FrameLimits,
     loading_wait: Duration,
+    presentation_seed: u64,
     mut trace: startup::StartupTrace,
 ) -> Result<u8, CliError> {
     let error = |error: &dyn std::fmt::Display| CliError::Startup(error.to_string());
@@ -112,6 +113,7 @@ pub fn run_headless(
         .map_err(|e| error(&e))?;
     let mut front = FrontRuntime::new(options, fallback, content, Box::new(port)).map_err(|e| error(&e))?;
     let developer = prepared.startup.developer;
+    front.set_presentation_seed(presentation_seed);
     front.install_settings_store(prepared.store);
     // ENG-121: the statistics read the pool's figures.
     front.install_task_stats(tasks.sender());

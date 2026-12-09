@@ -667,7 +667,12 @@ impl Battle {
         let present = self.chiefs.map_or([false; 2], |chiefs| {
             chiefs.map(|id| self.entrants.contains_key(&id) && in_arena(id).is_some())
         });
-        self.result = outcome(present, living, self.timed_out(places));
+        self.result = decided(
+            ctx.simulation.wars.stopping(),
+            present,
+            living,
+            self.timed_out(places),
+        );
     }
 
     async fn restore(&mut self, ctx: &Context<'_>, places: &Battles<'_>) -> bool {
@@ -699,6 +704,16 @@ impl Battle {
         }
         self.entrants.is_empty()
     }
+}
+
+/// The result a tick decides. None once the server is stopping, even for a tick under way when
+/// the shutdown began: members then leave because the server stops, which decides nothing, and
+/// the stored battle ends as a draw at the next start (WAR-082, SRV-003).
+fn decided(stopping: bool, chiefs: [bool; 2], living: [usize; 2], timed_out: bool) -> Option<ConflictResult> {
+    if stopping {
+        return None;
+    }
+    outcome(chiefs, living, timed_out)
 }
 
 fn outcome(chiefs: [bool; 2], living: [usize; 2], timed_out: bool) -> Option<ConflictResult> {
@@ -794,6 +809,22 @@ mod tests {
         assert_eq!(outcome([true, true], [1, 1], true), Some(ConflictResult::Draw));
         assert_eq!(outcome([false, true], [3, 1], false), Some(ConflictResult::WinB));
         assert_eq!(outcome([true, true], [0, 1], false), Some(ConflictResult::WinB));
+    }
+
+    /// WAR-082, SRV-003: members leaving because the server stops decide nothing; the battle
+    /// stays stored, to end as a draw at the next start.
+    #[test]
+    fn war_082_departures_during_a_shutdown_decide_nothing() {
+        assert_eq!(
+            decided(false, [true, false], [1, 0], false),
+            Some(ConflictResult::WinA)
+        );
+        assert_eq!(decided(true, [true, false], [1, 0], false), None);
+        assert_eq!(decided(true, [false, false], [0, 0], true), None);
+        let wars = Wars::with_worlds(super::super::data::Data::default(), Default::default(), [1]);
+        assert!(!wars.stopping());
+        wars.begin_stop();
+        assert!(wars.stopping());
     }
 
     /// WAR-082, WAR-013, TST-007: a battle's start time and `clan_battle.max_seconds` are on the

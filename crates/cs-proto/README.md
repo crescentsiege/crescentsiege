@@ -20,7 +20,10 @@ message's states and rate-limit class before decoding its body. On the server,
 `left_world`. Set it when the server sends `CharacterList` after
 `ReturnToCharacterSelect`, and clear it when the connection enters the world again.
 While it is set in character selection, stale in-world requests are dropped and counted,
-as they are in `zone_loading` and in `entering` (Q-1559).
+as they are in `zone_loading` and in `entering` (Q-1559). `ReturnToCharacterSelect` is valid
+in `entering` and `zone_loading` as well as `in_world` (Q-1684, Q-1686); after leaving the world
+it is dropped and counted like the other in-world requests. `Logout` stays valid only in
+`in_world`.
 For a state-starting server message, first apply the state from
 `state_after_server_message`, then check the message against that state and send it
 (MSG-003, SES-030). For example, the server moves to `character_select` before checking and

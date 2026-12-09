@@ -315,12 +315,12 @@ fn mesh_045_zone_shapes_use_the_configured_sphere_scale() {
                 ..ShapeRenderSettings::default()
             };
             objects
-                .prepare(&gpu, camera, Duration::ZERO, modes, settings)
+                .prepare(&gpu, camera, Duration::ZERO, modes, settings, &mut sway())
                 .unwrap();
             assert_eq!(objects.drawable_indices(), [0]);
             settings.visibility.shape_sphere_scale = shape::ShapeSphereScale::Y;
             objects
-                .prepare(&gpu, camera, Duration::ZERO, modes, settings)
+                .prepare(&gpu, camera, Duration::ZERO, modes, settings, &mut sway())
                 .unwrap();
             assert!(objects.drawable_indices().is_empty());
         }
@@ -362,7 +362,9 @@ fn wrn_051_culled_candidates_advance_root_motion_sway_and_collision() {
             let modes = [CellRange::Inclusive; 2];
             let settings = ShapeRenderSettings::default();
             let mut culled = make_objects();
-            culled.prepare(&gpu, rear, elapsed, modes, settings).unwrap();
+            culled
+                .prepare(&gpu, rear, elapsed, modes, settings, &mut sway())
+                .unwrap();
             assert!(culled.drawable_indices().is_empty());
             let placement = &culled.placements().objects()[0];
             assert_eq!(placement.root_matrix().w_axis.y, 0.0625);
@@ -375,9 +377,11 @@ fn wrn_051_culled_candidates_advance_root_motion_sway_and_collision() {
             assert!(collision[0].abs_diff_eq(collision_model.transform_point3(POSITIONS[0].into()), 1e-6));
 
             let mut visible = make_objects();
-            visible.prepare(&gpu, front, elapsed, modes, settings).unwrap();
+            visible
+                .prepare(&gpu, front, elapsed, modes, settings, &mut sway())
+                .unwrap();
             culled
-                .prepare(&gpu, front, Duration::ZERO, modes, settings)
+                .prepare(&gpu, front, Duration::ZERO, modes, settings, &mut sway())
                 .unwrap();
             let triangles = |objects: &ZoneObjects<'_>| {
                 let mut triangles = Vec::new();
@@ -393,6 +397,12 @@ fn wrn_051_culled_candidates_advance_root_motion_sway_and_collision() {
             assert_eq!(triangles(&culled), visible);
         },
     );
+}
+
+/// A fresh source of sway words on ENG-100's sway stream.
+fn sway() -> impl FnMut() -> u64 {
+    let mut random = cs_world::effects::random::Pcg32::new(0, cs_world::effects::random::streams::SWAY);
+    move || random.word64()
 }
 
 fn camera(far: f32) -> Camera {
@@ -463,7 +473,9 @@ fn t_wrn_05_hidden_candidates_and_never_culled_scope() {
         let camera = camera(10.0);
         let elapsed = Duration::from_millis(250);
         let modes = [CellRange::Inclusive; 2];
-        objects.prepare(&gpu, camera, elapsed, modes, settings).unwrap();
+        objects
+            .prepare(&gpu, camera, elapsed, modes, settings, &mut sway())
+            .unwrap();
         assert_eq!(objects.drawable_indices(), [2]);
         let root_y =
             |i: usize, state: &ZoneObjects<'_>| state.placements().objects()[i].root_matrix().w_axis.y;
@@ -486,7 +498,9 @@ fn t_wrn_05_hidden_candidates_and_never_culled_scope() {
                 })
             })
             .unwrap();
-        objects.prepare(&gpu, camera, elapsed, modes, settings).unwrap();
+        objects
+            .prepare(&gpu, camera, elapsed, modes, settings, &mut sway())
+            .unwrap();
         assert_eq!(objects.drawable_indices(), [0, 2]);
         assert_eq!(root_y(0, &objects), 0.0625);
         assert_eq!(
@@ -511,7 +525,9 @@ fn t_wrn_05_hidden_candidates_and_never_culled_scope() {
         );
 
         objects.unlink(7, 42);
-        objects.prepare(&gpu, camera, elapsed, modes, settings).unwrap();
+        objects
+            .prepare(&gpu, camera, elapsed, modes, settings, &mut sway())
+            .unwrap();
         assert_eq!(objects.drawable_indices(), [2]);
         assert_eq!(root_y(0, &objects), 0.0);
     });
@@ -938,7 +954,9 @@ fn t_zon_081_birds_ignore_root_motion_and_align_their_noses_with_velocity() {
                 vertical_fov: FRAC_PI_2,
                 ..ShapeRenderSettings::default()
             };
-            birds.prepare(&gpu, camera, elapsed, settings).unwrap();
+            birds
+                .prepare(&gpu, camera, elapsed, settings, &mut sway())
+                .unwrap();
 
             let dt = elapsed.as_secs_f64();
             let bird = &zone.birds[0];

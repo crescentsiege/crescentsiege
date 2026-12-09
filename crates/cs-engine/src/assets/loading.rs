@@ -276,8 +276,13 @@ pub struct Assets {
     pub texture_groups: TextureGroups,
     pub profile: RuntimeProfile,
     pub part_ids: Vec<AssetId>,
-    /// Seed override for a capture host. Live scenes use their regular seed.
-    pub capture_effect_seed: Option<u64>,
+    /// The presentation random source's seed (ENG-100): `effects.seed` as the host resolved it once at start-up
+    /// (FXR-120; 0 replaced by a clock seed), which every scene made from these assets seeds its generators with.
+    /// 0 until the host sets it.
+    pub presentation_seed: u64,
+    /// The client run's one effect-instance serial counter (FXR-004): every scene made from these assets gives it to
+    /// its effect runtimes, so zone and gameplay effects, and later zones, never repeat a serial.
+    pub effect_serials: cs_world::effects::instance::EffectSerials,
     /// The host's shared worker pool (ENG-042), which the scenes made from these assets run their loads on. A host
     /// without one leaves it `None`, and each scene then starts a small pool of its own when it first needs one.
     pub tasks: Option<crate::tasks::TaskSender>,
@@ -357,7 +362,8 @@ impl Assets {
             texture_groups: TextureGroups::default(),
             profile,
             part_ids,
-            capture_effect_seed: None,
+            presentation_seed: 0,
+            effect_serials: cs_world::effects::instance::EffectSerials::new(),
             tasks: None,
             manager: None,
             texture_reads,

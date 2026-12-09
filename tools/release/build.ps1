@@ -8,6 +8,9 @@ The Windows counterpart of tools/release/build.sh. On Windows x86-64 it writes t
   CrescentSiege-<version>-windows-x86-64.zip, the player download, with cs-launcher.exe.
 
 The version is the crate version shared by cs-client, cs-launcher, cs-pack and cs-server (cargo metadata).
+Before building anything, the script fails unless that version is newer than the last published one in
+tools/release/published-version, because installed launchers update only to a newer version (LCH-024). To
+rebuild the published version anyway, set CS_RELEASE_SAME_VERSION=1; an empty value counts as unset.
 DIR defaults to <cargo target dir>\dist\windows-x86-64. The script replaces only the outputs it writes.
 Run tools/release/sums.sh DIR afterwards for SHA256SUMS.
 
@@ -60,6 +63,47 @@ if ($versions.Count -ne 4) { throw 'build.ps1: cargo metadata lacks one of cs-cl
 $distinct = @($versions.Values | Sort-Object -Unique)
 if ($distinct.Count -ne 1) { throw "build.ps1: the programs have different versions: $($versions | Out-String)" }
 $version = $distinct[0]
+
+# The same check as tools/release/check-version.sh: the version must be newer than the one line of
+# published-version that is neither blank nor a # comment, compared as MAJOR.MINOR.PATCH numbers.
+$sameVersion = [Environment]::GetEnvironmentVariable('CS_RELEASE_SAME_VERSION')
+if (-not [string]::IsNullOrEmpty($sameVersion) -and $sameVersion -ne '1') {
+    throw "build.ps1: CS_RELEASE_SAME_VERSION must be 1 or empty, not '$sameVersion'"
+}
+$record = Join-Path $PSScriptRoot 'published-version'
+if (-not (Test-Path -LiteralPath $record -PathType Leaf)) { throw "build.ps1: $record is missing" }
+$recordLines = @(Get-Content -LiteralPath $record | ForEach-Object { $_.Trim() } |
+        Where-Object { $_ -ne '' -and -not $_.StartsWith('#') })
+if ($recordLines.Count -ne 1) {
+    throw "build.ps1: $record must hold exactly one version line, found $($recordLines.Count)"
+}
+$published = $recordLines[0]
+function Get-VersionParts([string] $Value) {
+    if (-not ($Value -cmatch '\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z')) {
+        throw "build.ps1: '$Value' is not a MAJOR.MINOR.PATCH version"
+    }
+    return @(1..3 | ForEach-Object { [System.Numerics.BigInteger]::Parse($Matches[$_]) })
+}
+$versionParts = @(Get-VersionParts $version)
+$publishedParts = @(Get-VersionParts $published)
+$order = 0
+for ($i = 0; $i -lt 3 -and $order -eq 0; $i++) { $order = $versionParts[$i].CompareTo($publishedParts[$i]) }
+if ($order -lt 0) {
+    throw ("build.ps1: release version $version is older than the published $published ($record). " +
+        "Bump [workspace.package] version in Cargo.toml above $published.")
+}
+if ($order -eq 0) {
+    if ($sameVersion -ne '1') {
+        throw ("build.ps1: release version $version equals the published $published ($record). " +
+            "Bump [workspace.package] version in Cargo.toml above $published, or set CS_RELEASE_SAME_VERSION=1 " +
+            "to rebuild $published (installed launchers will not update to it).")
+    }
+    Write-Warning "CS_RELEASE_SAME_VERSION=1: building $version, which is already published."
+    Write-Warning 'Installed launchers will NOT update themselves to this build (LCH-024); only a newer version reaches them.'
+    Write-Warning 'Bump the workspace version unless that is intended.'
+} else {
+    Write-Host "build.ps1: release version $version is newer than the published $published"
+}
 $targetDir = $metadata.target_directory
 $bin = Join-Path $targetDir 'release'
 if (-not $Out) { $Out = Join-Path $targetDir "dist\$Platform" }

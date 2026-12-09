@@ -141,7 +141,7 @@ impl<'a, R: AsyncRead + Unpin> Reader<'a, R> {
             .map(|[_, low, high]| u16::from_le_bytes([*low, *high]));
         codec
             .read(&mut length.as_slice())
-            .map_err(|error| self.invalid(buffered_id, error))?;
+            .map_err(|error| self.malformed(buffered_id, error))?;
 
         let mut metadata = [0; 3];
         if self.read_bytes(&mut metadata).await? != metadata.len() {
@@ -160,14 +160,14 @@ impl<'a, R: AsyncRead + Unpin> Reader<'a, R> {
                 return Err(self.invalid(Some(id), "truncated frame body"));
             }
             if crate::proxy::SIGNATURE.ends_with(&lookahead) {
-                return Err(self.invalid(Some(id), "PROXY v2 preface from an unlisted peer"));
+                return Err(self.malformed(Some(id), "PROXY v2 preface from an unlisted peer"));
             }
             prefix = &lookahead;
         }
 
         let frame = codec
             .read(&mut metadata.as_slice())
-            .map_err(|error| self.invalid(Some(id), error))?;
+            .map_err(|error| self.malformed(Some(id), error))?;
         let info = match (I::info(id), extension.as_mut()) {
             (Some(info), _) => info,
             (None, Some(extension)) if crate::is_extension_id(id) => {
@@ -177,7 +177,7 @@ impl<'a, R: AsyncRead + Unpin> Reader<'a, R> {
                 };
                 return self.extension_frame(extension, frame);
             }
-            (None, _) => return Err(self.invalid(Some(id), WireError::UnknownMessage)),
+            (None, _) => return Err(self.malformed(Some(id), WireError::UnknownMessage)),
         };
         let minor = self.settings.minor.load(Ordering::Acquire);
         if let Some(hook) = hook {
@@ -207,14 +207,14 @@ impl<'a, R: AsyncRead + Unpin> Reader<'a, R> {
         };
         I::decode(frame.id, &frame.body, minor)
             .map(Some)
-            .map_err(|error| self.invalid(Some(error.id), error.reason))
+            .map_err(|error| self.malformed(Some(error.id), error.reason))
     }
 
     /// Offer an operator extension frame (VER-007) to the session's hook.
     fn extension_frame<I>(&mut self, hook: &mut ExtensionHook, frame: Frame) -> Result<Option<I>, End> {
         let id = frame.id;
         let Some(extension) = ExtensionFrame::new(id, frame.body) else {
-            return Err(self.invalid(Some(id), WireError::UnknownMessage));
+            return Err(self.malformed(Some(id), WireError::UnknownMessage));
         };
         match catch_panic(AssertUnwindSafe(|| hook(extension))) {
             Ok(PreDecodeDecision::Accept) => {
@@ -242,7 +242,7 @@ impl<'a, R: AsyncRead + Unpin> Reader<'a, R> {
         if !prefix.is_empty()
             && let Some(frame) = codec
                 .read(&mut prefix)
-                .map_err(|error| self.invalid(Some(id), error))?
+                .map_err(|error| self.malformed(Some(id), error))?
         {
             return Ok(frame);
         }
@@ -254,7 +254,7 @@ impl<'a, R: AsyncRead + Unpin> Reader<'a, R> {
             let available = bytes.len();
             let frame = codec
                 .read(&mut bytes)
-                .map_err(|error| self.invalid(Some(id), error))?;
+                .map_err(|error| self.malformed(Some(id), error))?;
             self.io.consume(available - bytes.len());
             if let Some(frame) = frame {
                 return Ok(frame);
@@ -307,6 +307,17 @@ impl<'a, R: AsyncRead + Unpin> Reader<'a, R> {
     fn deadline(&self) -> Instant {
         let idle = self.last_received + self.config.idle_timeout;
         self.first_deadline.map_or(idle, |first| first.min(idle))
+    }
+
+    /// A frame over the limit or one that does not decode: clients never send one, so the peer's
+    /// client address takes a strike (LIM-004) before the connection closes as [`Self::invalid`].
+    fn malformed(&self, id: Option<u16>, reason: impl fmt::Display) -> End {
+        if let Some(hook) = &self.config.on_malformed_frame
+            && catch_panic(AssertUnwindSafe(|| hook(self.peer))).is_err()
+        {
+            tracing::error!(peer = %self.peer.client, "malformed frame hook panicked");
+        }
+        self.invalid(id, reason)
     }
 
     fn invalid(&self, id: Option<u16>, reason: impl fmt::Display) -> End {

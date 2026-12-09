@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -263,7 +264,7 @@ impl Downloads {
     fn promote(&self, job: &Job) -> io::Result<()> {
         let part = job.cache.blob_part(job.blob.hash);
         job.blob.verify(&part, self.limits)?;
-        File::open(&part)?.sync_all()?;
+        flush_to_disk(&part)?;
         fs::rename(part, job.cache.blob(job.blob.hash))
     }
 
@@ -542,4 +543,46 @@ pub(crate) fn parse_content_range(value: &str) -> Option<ContentRange> {
         total: decimal(total)?,
     };
     (range.start <= range.end && range.end < range.total).then_some(range)
+}
+
+/// Flushes a finished file to disk before it is renamed into place.
+///
+/// The handle is opened for writing: Windows' `FlushFileBuffers` refuses a
+/// read-only handle with `ERROR_ACCESS_DENIED` (os error 5), while Linux allows
+/// `fsync` on one, so a read-only open works on one platform only.
+fn flush_to_disk(path: &Path) -> io::Result<()> {
+    OpenOptions::new().write(true).open(path)?.sync_all()
+}
+
+#[cfg(test)]
+mod flush_tests {
+    use super::flush_to_disk;
+
+    #[test]
+    fn lch_flush_before_promote_keeps_the_file_and_succeeds() {
+        let folder = tempfile::tempdir().unwrap();
+        let part = folder.path().join("blob.part");
+        std::fs::write(&part, b"verified bytes").unwrap();
+        flush_to_disk(&part).unwrap();
+        assert_eq!(std::fs::read(&part).unwrap(), b"verified bytes");
+    }
+
+    /// The flush asks for write access, as Windows requires. A read-only
+    /// handle would flush this file on Linux without complaint.
+    #[cfg(unix)]
+    #[test]
+    fn lch_flush_before_promote_opens_the_file_for_writing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let folder = tempfile::tempdir().unwrap();
+        let part = folder.path().join("blob.part");
+        std::fs::write(&part, b"verified bytes").unwrap();
+        std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o444)).unwrap();
+        if std::fs::OpenOptions::new().write(true).open(&part).is_ok() {
+            return; // running with privileges that ignore file modes
+        }
+        assert!(std::fs::File::open(&part).unwrap().sync_all().is_ok());
+        let error = flush_to_disk(&part).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    }
 }

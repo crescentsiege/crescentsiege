@@ -20,7 +20,7 @@ use winit::dpi::Size;
 use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::window::{Window, WindowAttributes, WindowButtons, WindowId};
+use winit::window::{Theme, Window, WindowAttributes, WindowButtons, WindowId};
 
 use self::gpu::{Frame, GpuSurface};
 use crate::SystemClock;
@@ -329,7 +329,8 @@ impl RepaintSchedule {
 
 /// The launcher window: a fixed [`WINDOW_SIZE`] in logical pixels, not resizable or maximizable,
 /// only minimizable (LCH-044, Q-1660). The minimum and maximum sizes are pinned to it too, for
-/// window systems that don't honour the resizable flag alone.
+/// window systems that don't honour the resizable flag alone. The title bar is dark, like the
+/// launcher, whatever the system theme.
 fn window_attributes(title: impl Into<String>) -> WindowAttributes {
     let size = LogicalSize::new(WINDOW_SIZE.0, WINDOW_SIZE.1);
     Window::default_attributes()
@@ -339,6 +340,7 @@ fn window_attributes(title: impl Into<String>) -> WindowAttributes {
         .with_max_inner_size(size)
         .with_resizable(false)
         .with_enabled_buttons(WindowButtons::MINIMIZE | WindowButtons::CLOSE)
+        .with_theme(Some(Theme::Dark))
 }
 
 struct Surface {
@@ -383,7 +385,7 @@ impl Surface {
             ROOT,
             window.as_ref(),
             Some(window.scale_factor() as f32),
-            window.theme(),
+            Some(Theme::Dark),
             Some(gpu.max_texture_side()),
         );
         Ok(Self {
@@ -477,6 +479,15 @@ mod tests {
         );
         assert!(!attrs.enabled_buttons.contains(WindowButtons::MAXIMIZE));
         assert_eq!(attrs.title, "Crescent Siege");
+    }
+
+    /// The native title bar is dark on every platform, whatever the system theme.
+    #[test]
+    fn lch_launcher_window_asks_for_a_dark_title_bar() {
+        assert_eq!(
+            window_attributes("Crescent Siege").preferred_theme,
+            Some(winit::window::Theme::Dark)
+        );
     }
 
     #[test]

@@ -978,7 +978,8 @@ fn t_ent_051_weighted_idle_draws_after_the_clip_ends_and_retries_the_same_clip()
                 weights: Some(vec![7, 3, 0]),
                 ..binding(npc, "idle", "none", &[0, 1, 4])
             }],
-            6,
+            // A seed whose entity-stream draws (ENG-100) choose clip 0, 0, 1, 0, … by the weights.
+            51_325,
         );
         store.attach_model(2, fixture.model(1, "none"), None, false, 0.0);
         let mut runtime = fixture.runtime();

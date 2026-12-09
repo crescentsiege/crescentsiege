@@ -264,31 +264,43 @@ fn t_mesh_05_world_transforms() {
     assert_eq!(climb.world_matrix(&pose), pose.root_matrix());
 }
 
+/// A seeded source of random words for sway (SplitMix64 from `seed`).
+fn words(mut seed: u64) -> impl FnMut() -> u64 {
+    move || {
+        seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+}
+
 #[test] // T-MESH-05: seeded retargets and frame-dependent motion.
 fn t_mesh_05_sway_clock() {
     let shape = shape();
     let sway = shape.parts()[2].behavior.sway.unwrap();
     assert_eq!(sway.retarget_max, 3.0);
-    let initial = SwayState::new(0);
+    let initial = SwayState::new();
+    let mut random = words(0);
     let first_interval = 3. * 0.8833108082136426;
     let first_target = 0.43152799704850997;
     let second_interval = 3. * 0.026433771592597743;
     let second_target = 0.9708819781538285;
-    let before = sway.advance(initial, first_interval - 0.5).unwrap();
+    let before = sway.advance(initial, first_interval - 0.5, &mut random).unwrap();
     assert_eq!(before.factor(), 0.0);
-    let at = sway.advance(before, 0.5).unwrap();
+    let at = sway.advance(before, 0.5, &mut random).unwrap();
     close(at.target(), first_target);
     close(at.factor(), 0.0);
-    let after = sway.advance(at, 0.025).unwrap();
+    let after = sway.advance(at, 0.025, &mut random).unwrap();
     close(after.factor(), first_target * 0.025);
-    let next = sway.advance(after, 0.025).unwrap();
+    let next = sway.advance(after, 0.025, &mut random).unwrap();
     close(
         next.factor(),
         after.factor() + (first_target - after.factor()) * 0.025,
     );
 
     let across = sway
-        .advance(initial, first_interval + second_interval + 0.1)
+        .advance(initial, first_interval + second_interval + 0.1, &mut words(0))
         .unwrap();
     let at_boundary = second_interval * first_target;
     close(across.target(), second_target);
@@ -306,12 +318,17 @@ fn t_mesh_05_sway_clock() {
         retarget_max: 0.0,
         ..sway
     };
-    let snapped = zero.advance(initial, 1.25).unwrap();
+    let snapped = zero.advance(initial, 1.25, &mut words(0)).unwrap();
     assert_eq!(snapped.factor(), snapped.target());
-    assert_eq!(zero.advance(initial, 0.).unwrap(), initial);
-    assert_eq!(sway.advance(initial, -1.0), Err(EvaluationError::Sway));
+    let mut untouched = words(0);
+    assert_eq!(zero.advance(initial, 0., &mut untouched).unwrap(), initial);
+    assert_eq!(untouched(), words(0)(), "no elapsed time draws nothing");
     assert_eq!(
-        sway.advance(initial, f64::MAX),
+        sway.advance(initial, -1.0, &mut words(0)),
+        Err(EvaluationError::Sway)
+    );
+    assert_eq!(
+        sway.advance(initial, f64::MAX, &mut words(0)),
         Err(EvaluationError::SwayIntervals)
     );
 }

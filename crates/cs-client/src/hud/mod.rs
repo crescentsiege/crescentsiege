@@ -47,7 +47,7 @@ use cs_world::{
     effects::{
         events::EventTable,
         motion::Motion,
-        random::Pcg32,
+        random::{Pcg32, streams},
         request::{Destination, EffectRequest, EntityJoint},
     },
     entities::{Entity, EntityStore, Kind},
@@ -253,7 +253,10 @@ pub struct Hud {
     experience: Experience,
     mp_set: Option<MpSet>,
     bindings: EventTable,
+    /// The HUD's choices (specs/29): ENG-100's HUD stream.
     pub(crate) random: Pcg32,
+    /// The `random` choices of the event effects the HUD requests (FXR-098): FXR-004's client generator, stream 0.
+    effect_random: Pcg32,
     lines: VecDeque<Line>,
     line_routes: VecDeque<LineRoute>,
     system_route: ChatRoute,
@@ -298,6 +301,7 @@ impl Hud {
         self.chat.parse(text, &line, player)
     }
 
+    /// `seed` is the presentation random source's seed (ENG-100, [`crate::front::FrontRuntime::presentation_seed`]).
     pub(crate) fn new(profile: &Profile, initial: &CharState, zone: u16, seed: u64) -> Self {
         let settings = HudSettings::from_profile(profile);
         Self {
@@ -325,7 +329,8 @@ impl Hud {
                 .into_iter()
                 .find(|set| set.classes.contains(&initial.class)),
             bindings: EventTable::from_profile(profile),
-            random: Pcg32::new(seed, 0),
+            random: Pcg32::new(seed, streams::HUD),
+            effect_random: Pcg32::new(seed, streams::CLIENT),
             lines: VecDeque::new(),
             line_routes: VecDeque::new(),
             system_route: hud::chat_channels(profile)
@@ -1029,7 +1034,7 @@ impl Hud {
                 joint: -1,
             }),
             Some(nation),
-            &mut self.random,
+            &mut self.effect_random,
         )
     }
 
@@ -1041,10 +1046,11 @@ impl Hud {
         });
         let request = self
             .bindings
-            .request(event, endpoint, Some(index), &mut self.random);
-        if let Some(request) =
-            request.or_else(|| self.bindings.request(event, endpoint, Some(0), &mut self.random))
-        {
+            .request(event, endpoint, Some(index), &mut self.effect_random);
+        if let Some(request) = request.or_else(|| {
+            self.bindings
+                .request(event, endpoint, Some(0), &mut self.effect_random)
+        }) {
             self.events.push(Event::Effect(request));
         }
     }
@@ -1496,6 +1502,40 @@ mod tests {
     use cs_profile::engine::{engine_tables, profile_schema};
 
     use super::*;
+
+    /// ENG-100: the HUD's choices draw from the HUD stream (2⁶³ + 2) and its event effects' choices from FXR-004's
+    /// client generator (stream 0), both seeded with the presentation seed.
+    #[test]
+    fn eng_100_hud_generators_use_their_streams() {
+        let profile = Profile::defaults(&profile_schema().unwrap(), &engine_tables().unwrap());
+        let initial = CharState {
+            id: 1,
+            name: "Fixture".into(),
+            race: 1,
+            class: 1,
+            nation: 1,
+            level: 1,
+            zone: 14,
+            appearance: vec![],
+            equipment: vec![],
+            hp: 1,
+            hp_max: 1,
+            mp: 0,
+            mp_max: 0,
+            stats: vec![],
+            experience: 0,
+            experience_next: 1,
+            flags: 0,
+            social: None,
+        };
+        let mut hud = Hud::new(&profile, &initial, 14, 57);
+        let mut choices = Pcg32::new(57, (1 << 63) + 2);
+        let mut effects = Pcg32::new(57, 0);
+        for _ in 0..3 {
+            assert_eq!(hud.random.next(), choices.next(), "HUD choices");
+            assert_eq!(hud.effect_random.next(), effects.next(), "event effect choices");
+        }
+    }
 
     #[test]
     fn hud_131_template_and_literal_fill_text_or_follow_on_their_own_line() {

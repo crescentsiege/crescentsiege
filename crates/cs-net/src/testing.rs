@@ -11,6 +11,11 @@
 //!   [`MemoryConnector::connect_through_proxy`] dials it as a listed proxy (NET-005): the bound
 //!   listener's own PROXY v2 reader and admission stages run on the pipe before the connection.
 //! - [`client_over`] and [`incoming_over`] start an end on any byte stream.
+//! - [`connect_with_preface`] and [`tls_stream_with_preface`] stand in for a TCP forwarder in
+//!   front of a bound listener (NET-005): a real socket from a chosen source address, the
+//!   forwarder's PROXY v2 header, then the client's TLS handshake. The first is a client
+//!   connection; the second is the raw TLS stream, for bytes no client codec would write (slow,
+//!   partial or oversized frames).
 //!
 //! Every function here spawns the connection's tasks, so call them inside a Tokio runtime.
 //! The connection's timers read Tokio's clock: a test that pauses it (`start_paused`,
@@ -29,8 +34,8 @@ use tokio::time::Instant;
 use crate::listener::{is_listed, read_forwarded, run_check};
 use crate::proxy::ProxyError;
 use crate::{
-    AdmissionCheck, AdmissionPermit, AdmissionStage, ClientConnection, ConnectError, ConnectionConfig,
-    Incoming, Listener, PeerAddresses, canonical_addr, connection, validate_capacity,
+    AdmissionCheck, AdmissionPermit, AdmissionStage, ClientConnection, ClientTls, ConnectError,
+    ConnectionConfig, Incoming, Listener, PeerAddresses, canonical_addr, connection, validate_capacity,
 };
 
 /// Bytes each direction of an in-memory pipe holds before the writer waits, as a socket buffer does.
@@ -107,6 +112,30 @@ where
     Ok(start_incoming(stream, config, peer, [None, None]))
 }
 
+/// Start the server end of a connection that a listed proxy at `proxy` opened on `stream`, as a
+/// bound listener does after accepting it: the listener's own PROXY v2 reader (NET-005) reads the
+/// preface within the handshake timeout (NET-031), and the connection's client is the address it
+/// names. `Ok(None)` is a LOCAL command, which a listener closes without a connection. Only TLS
+/// and the admission check are left out, so a test or fuzz target can write any preface and any
+/// bytes after it on the other end of `stream`.
+pub async fn incoming_through_proxy<S>(
+    mut stream: S,
+    config: ConnectionConfig,
+    proxy: SocketAddr,
+) -> Result<Option<Incoming>, ConnectError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    config.validate()?;
+    let forwarded = tokio::time::timeout(
+        config.handshake_timeout,
+        read_forwarded(&mut stream, peer_of(proxy), |_| Ok(None)),
+    )
+    .await
+    .unwrap_or(Err(ConnectError::HandshakeTimeout))?;
+    Ok(forwarded.map(|(peer, _)| start_incoming(stream, config, peer, [None, None])))
+}
+
 fn start_incoming<S>(
     stream: S,
     config: ConnectionConfig,
@@ -138,6 +167,53 @@ fn peer_of(addr: SocketAddr) -> PeerAddresses {
         client: addr,
         transport: addr,
     }
+}
+
+/// Connect to the bound listener at `addr` over TCP and TLS as [`crate::connect_with_config`]
+/// does, writing `preface` first: a forwarder's PROXY v2 header (NET-005) when the source
+/// (`config.local_bind`) is one of the listener's listed proxies. The connection is the real
+/// client connection; its peer is `addr`.
+pub async fn connect_with_preface(
+    addr: SocketAddr,
+    host: &str,
+    tls: ClientTls,
+    config: ConnectionConfig,
+    preface: &[u8],
+) -> Result<ClientConnection, ConnectError> {
+    crate::connect_with_preface(addr, host, tls, config, preface).await
+}
+
+/// A raw client stream to the bound listener at `addr`: TCP from `local` (any source when
+/// `None`), `preface` (a forwarder's PROXY v2 header, or nothing), then the client's TLS 1.3
+/// handshake for `host`, all within `handshake_timeout`. Nothing else is written: the test writes
+/// and reads the frames itself. The developer build's plaintext policy has no TLS stream to give,
+/// so it is refused as [`ConnectError::InvalidConfig`].
+pub async fn tls_stream_with_preface(
+    addr: SocketAddr,
+    host: &str,
+    tls: ClientTls,
+    local: Option<SocketAddr>,
+    preface: &[u8],
+    handshake_timeout: std::time::Duration,
+) -> Result<impl AsyncRead + AsyncWrite + Unpin + Send + use<>, ConnectError> {
+    let deadline = Instant::now() + handshake_timeout;
+    let (tls, server_name) = match tls.into_config(host).await? {
+        crate::ClientMode::Tls(tls, server_name) => (tls, server_name),
+        #[cfg(feature = "dev-plaintext")]
+        crate::ClientMode::Plaintext => return Err(ConnectError::InvalidConfig("tls")),
+    };
+    let mut socket = tokio::time::timeout_at(deadline, crate::connect_socket(addr, local))
+        .await
+        .map_err(|_| ConnectError::HandshakeTimeout)??;
+    crate::tune_socket(&socket)?;
+    crate::write_preface(&mut socket, preface, deadline).await?;
+    tokio::time::timeout_at(
+        deadline,
+        tokio_rustls::TlsConnector::from(tls).connect(server_name, socket),
+    )
+    .await
+    .map_err(|_| ConnectError::HandshakeTimeout)?
+    .map_err(ConnectError::Tls)
 }
 
 /// Configuration of a listener without a socket ([`Listener::in_memory`]).
@@ -742,6 +818,61 @@ mod tests {
             take(),
             [(AdmissionStage::TcpPeer { trusted_proxy: false }, stranger)]
         );
+    }
+
+    /// NET-005, NET-031 through `incoming_through_proxy`: the listener's PROXY v2 reader takes
+    /// the preface, the connection's client is the address it names and the bytes after it are
+    /// the connection's first frame; a LOCAL command makes no connection; a preface cut short
+    /// is refused, and one that never ends times out with the handshake.
+    #[tokio::test(start_paused = true)]
+    async fn net_005_incoming_through_proxy_reads_the_preface_then_frames() {
+        let proxy = SocketAddr::from(([10, 77, 0, 1], 41000));
+        let hello_frame = cs_proto::FrameWriter::new(cs_proto::Direction::ClientToServer, 4096)
+            .write(hello().id(), &hello().encode(0).unwrap())
+            .unwrap();
+
+        let (mut client, server) = duplex(DEFAULT_PIPE_BYTES);
+        let mut bytes = proxy_header([192, 0, 2, 1], 4660);
+        bytes.extend_from_slice(&hello_frame);
+        client.write_all(&bytes).await.unwrap();
+        let incoming = incoming_through_proxy(server, ConnectionConfig::default(), proxy)
+            .await
+            .unwrap()
+            .expect("a PROXY command makes a connection");
+        assert_eq!(
+            incoming.peer,
+            PeerAddresses {
+                client: SocketAddr::from(([192, 0, 2, 1], 4660)),
+                transport: proxy,
+            }
+        );
+        let (_to_client, mut from_client) = incoming.split();
+        assert_eq!(message(&mut from_client).await, hello());
+
+        let (mut client, server) = duplex(DEFAULT_PIPE_BYTES);
+        let mut local = crate::proxy::SIGNATURE.to_vec();
+        local.extend_from_slice(&[0x20, 0x00, 0, 0]);
+        client.write_all(&local).await.unwrap();
+        let local = incoming_through_proxy(server, ConnectionConfig::default(), proxy).await;
+        assert!(matches!(local, Ok(None)));
+
+        let (mut client, server) = duplex(DEFAULT_PIPE_BYTES);
+        client
+            .write_all(&proxy_header([192, 0, 2, 1], 4660)[..20])
+            .await
+            .unwrap();
+        drop(client);
+        let cut = incoming_through_proxy(server, ConnectionConfig::default(), proxy).await;
+        assert!(matches!(cut, Err(ConnectError::Proxy(ProxyError::Truncated))));
+
+        let (mut client, server) = duplex(DEFAULT_PIPE_BYTES);
+        client
+            .write_all(&proxy_header([192, 0, 2, 1], 4660)[..20])
+            .await
+            .unwrap();
+        let stalled = incoming_through_proxy(server, ConnectionConfig::default(), proxy).await;
+        assert!(matches!(stalled, Err(ConnectError::HandshakeTimeout)));
+        drop(client);
     }
 
     /// ENG-049, ARCH-121: a panicking pre-decode hook, extension hook or admission check is

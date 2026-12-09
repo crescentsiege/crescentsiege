@@ -265,10 +265,14 @@ async fn nqs_071_award_raises_and_stores_the_stat_with_the_amount_message() {
     // Stored: Near's saved stats after it leaves the world.
     near.send(ClientMessage::Logout(cs_bot::proto::Logout {}))
         .unwrap();
-    assert!(matches!(
-        near.leave_answer().await.unwrap(),
-        cs_bot::LeaveAnswer::Disconnected(_)
-    ));
+    // World updates already under way (an entity leaving view) may come before the answer.
+    let answer = loop {
+        match near.leave_answer().await {
+            Err(cs_bot::BotError::UnexpectedMessage(_)) => {}
+            answer => break answer.unwrap(),
+        }
+    };
+    assert!(matches!(answer, cs_bot::LeaveAnswer::Disconnected(_)));
     assert_eq!(stored_stat(&world.saved(ids[1]).await, MANNER), Some(41));
     world.end().await;
 }

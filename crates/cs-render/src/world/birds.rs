@@ -43,13 +43,12 @@ impl<'a> ZoneBirds<'a> {
         let birds = zone
             .birds
             .iter()
-            .enumerate()
-            .map(|(index, bird)| {
+            .map(|bird| {
                 let shape =
                     resolve(&bird.shape).ok_or_else(|| BirdError::MissingShape(bird.shape.clone()))?;
                 Ok((
                     BirdFlight::new(bird, rates, &mut random),
-                    ShapeInstance::new(shape, index as u64),
+                    ShapeInstance::new(shape),
                 ))
             })
             .collect::<Result<_, BirdError>>()?;
@@ -60,12 +59,14 @@ impl<'a> ZoneBirds<'a> {
         self.birds.iter().map(|(flight, _)| flight.world_matrix())
     }
 
+    /// Advances the birds and prepares their shapes, whose sway (MESH-042) draws its words from `sway_random`.
     pub fn prepare(
         &mut self,
         gpu: &GpuDevice,
         camera: Camera,
         elapsed: Duration,
         settings: ShapeRenderSettings,
+        sway_random: &mut impl FnMut() -> u64,
     ) -> Result<(), BirdError> {
         let view = ShapeRenderView::new(camera);
         for (flight, shape) in &mut self.birds {
@@ -75,7 +76,7 @@ impl<'a> ZoneBirds<'a> {
                 rotation: DQuat::from_rotation_y(flight.heading()).as_quat().to_array(),
                 ..Transform::default()
             };
-            shape.prepare(gpu, &view, settings, elapsed, transform, None)?;
+            shape.prepare(gpu, &view, settings, elapsed, (transform, None), sway_random)?;
         }
         Ok(())
     }

@@ -53,6 +53,15 @@ mod server_data;
 #[path = "login/network.rs"]
 mod login_network;
 
+// Spec 45 through a TCP forwarder's PROXY v2 headers (T-LIM-01, LIM-003, LIM-010, ACC-004).
+#[cfg(feature = "test-hooks")]
+#[allow(dead_code)]
+#[path = "support/limits_fixture.rs"]
+mod limits_fixture;
+#[cfg(feature = "test-hooks")]
+#[path = "limits/forwarder.rs"]
+mod limits_forwarder;
+
 #[cfg(feature = "test-hooks")]
 #[path = "zone/m6_exit.rs"]
 mod m6_exit;

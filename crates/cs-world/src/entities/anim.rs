@@ -17,7 +17,7 @@ use cs_profile::{
 use super::{Entity, Kind, Life};
 use crate::{
     animation::{Animation, AnimationError, ControllerId, Playback, SpeedLimits, StartOptions},
-    effects::random::Pcg32,
+    effects::random::{Pcg32, streams},
     movement::Mode,
 };
 
@@ -51,7 +51,7 @@ impl Bindings {
             invalid: BTreeSet::new(),
             fell_back: BTreeSet::new(),
             unmapped: BTreeSet::new(),
-            random: Pcg32::new(seed, 7),
+            random: Pcg32::new(seed, streams::ENTITIES),
         }
     }
 
@@ -1216,6 +1216,31 @@ mod tests {
             }
             assert!(!bindings.logged_missing("synthetic look"));
         }
+    }
+
+    /// ENG-100: entity presentation choices draw from the entity stream (2⁶³ + 6) seeded with the presentation
+    /// seed, so the same seed gives the same clips and another seed others.
+    #[test]
+    fn eng_100_random_clip_choices_draw_from_the_entity_stream() {
+        let names: Vec<String> = (0..8).map(|index| format!("clip {index}")).collect();
+        let present = model(
+            "synthetic look",
+            &names.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        let drawn = |seed| {
+            let mut bindings = Bindings::for_test_seed(
+                vec![row("idle", &[0, 1, 2, 3, 4, 5, 6, 7], ClipChoice::Random, None)],
+                seed,
+            );
+            (0..40)
+                .map(|_| lookup(&mut bindings, &present, "idle", Fallback::Base).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let mut stream = Pcg32::new(11, (1 << 63) + 6);
+        let expected: Vec<_> = (0..40).map(|_| stream.integer(8) as usize).collect();
+        assert_eq!(drawn(11), expected);
+        assert_eq!(drawn(11), drawn(11));
+        assert_ne!(drawn(12), expected, "the clips follow the seed");
     }
 
     #[test]

@@ -304,7 +304,7 @@ impl Service {
         ui: &mut WindowManager,
         windows: &Windows,
         data: &Data<'_>,
-        now: f64,
+        (now, random): (f64, &mut Pcg32),
     ) -> Vec<Effect> {
         if let Some((npc, id)) = self.pending_open.take() {
             self.open(core, ui, windows, data, npc, id);
@@ -337,7 +337,7 @@ impl Service {
                 session.playback = None;
             }
         }
-        session.advance_roulette(ui, windows, timings, now);
+        session.advance_roulette(ui, windows, timings, (now, random));
         Vec::new()
     }
 
@@ -384,7 +384,7 @@ impl Service {
         windows: &Windows,
         data: &Data<'_>,
         frame: &UiFrame,
-        (now, metrics): (f64, &mut impl cs_ui::text::TextMetrics),
+        (now, metrics, random): (f64, &mut impl cs_ui::text::TextMetrics, &mut Pcg32),
     ) -> Option<Vec<Effect>> {
         let session = self.session.as_mut()?;
         if core.count.is_some() {
@@ -469,7 +469,7 @@ impl Service {
         }
         if clicked("btn_start") {
             session.start_roulette(core, ui, windows, now);
-            session.advance_roulette(ui, windows, Timings::new(data.profile), now);
+            session.advance_roulette(ui, windows, Timings::new(data.profile), (now, random));
             return Some(Vec::new());
         }
         if clicked("btn_stop") && session.roulette.is_some() {
@@ -1052,13 +1052,19 @@ impl Session {
             .map(Vec::as_slice)
     }
 
-    fn advance_roulette(&mut self, ui: &WindowManager, windows: &Windows, timings: Timings, now: f64) {
+    fn advance_roulette(
+        &mut self,
+        ui: &WindowManager,
+        windows: &Windows,
+        timings: Timings,
+        (now, random): (f64, &mut Pcg32),
+    ) {
         if self.roulette.is_none() {
             return;
         }
         let cells = self.result_cells(ui, windows);
         if let Some(roulette) = &mut self.roulette {
-            roulette.advance(timings, now, &cells);
+            roulette.advance(timings, now, &cells, random);
         }
     }
 
@@ -1072,7 +1078,6 @@ impl Session {
                 step: None,
                 items: items.to_vec(),
                 shown: None,
-                random: Pcg32::new(now.to_bits(), u64::from(self.id)),
             });
             // A stale preview must not compete with the roulette for the result cell.
             self.result = None;

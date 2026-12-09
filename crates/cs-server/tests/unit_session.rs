@@ -48,6 +48,8 @@ use synthetic_release::{REALM, SyntheticRelease};
 
 #[path = "unit_session/requests.rs"]
 mod requests;
+#[path = "unit_session/wire_scripts.rs"]
+mod wire_scripts;
 use requests::Ids;
 
 const WORLD: u16 = 1;
@@ -744,8 +746,11 @@ const EXPECTED: &[(&str, &str, &str, &str)] = &[
 
 fn expected(name: &str, phase: Phase) -> String {
     match phase {
+        // MSG-003, ZON-091 (Q-1686): taken in `entering` and answered at once, with no countdown.
+        Phase::Entering if name == "ReturnToCharacterSelect" => "CharacterList".to_owned(),
         // SES-030 (Q-1559), MSG-003: dropped and counted in `entering`, in `zone_loading` and after
-        // leaving the world.
+        // leaving the world, `Logout` included. `ReturnToCharacterSelect`, valid in `zone_loading`
+        // (Q-1684), is not swept there: `msg_003_zon_091_return_to_character_select_while_a_zone_loads_releases_the_character`.
         Phase::Entering | Phase::ZoneLoading | Phase::Left => Outcome::Dropped.to_string(),
         Phase::InWorld | Phase::Dead | Phase::Departing => {
             let Some(&(_, world, dead, departing)) = EXPECTED.iter().find(|row| row.0 == name) else {
@@ -855,7 +860,14 @@ async fn sweep(phase: Phase) {
                 let mut session = server.entering(100, START).await;
                 let message = all_requests(session.ids()).swap_remove(index);
                 let name = request_name(&message);
-                table.push((name, entering_outcome(&server, &mut session, message).await));
+                let outcome = if matches!(message, ClientMessage::ReturnToCharacterSelect(_)) {
+                    // Valid in `entering` (MSG-003, Q-1686): it ends the phase, so no `ZoneReady`
+                    // follows it. Answered rather than counted.
+                    drop_outcome(&server, &mut session.bot, message).await
+                } else {
+                    entering_outcome(&server, &mut session, message).await
+                };
+                table.push((name, outcome));
             }
         }
         Phase::ZoneLoading | Phase::Left => {
@@ -872,8 +884,12 @@ async fn sweep(phase: Phase) {
                     LeaveAnswer::CharacterList(_)
                 ));
             }
-            let requests = all_requests(ids);
+            let mut requests = all_requests(ids);
             assert_complete(&requests);
+            if phase == Phase::ZoneLoading {
+                // Valid while a zone loads (MSG-003, Q-1684): it would end the phase.
+                requests.retain(|message| !matches!(message, ClientMessage::ReturnToCharacterSelect(_)));
+            }
             for message in requests {
                 let name = request_name(&message);
                 table.push((name, drop_outcome(&server, &mut session.bot, message).await));
@@ -1068,6 +1084,225 @@ async fn engine_36_interact_while_entering_is_dropped_and_the_merchant_answers_a
     };
     assert_eq!((shop.npc, shop.shop), (target, 1));
     assert_eq!(server.stale(), before + 1);
+    server.shutdown().await;
+}
+
+/// Every message the session sends up to its barrier's `GmResult`, after a tick of `zone`, so
+/// what the zone sent on that tick is in too.
+async fn zone_round(server: &Server, session: &mut Session, zone: u16) -> Vec<ServerMessage> {
+    server.harness.tick_zone(WORLD, zone, 1).await.unwrap();
+    let inspect = CombatTestCommand::PlayerVitals(session.entered.entity);
+    let _ = server.harness.server().test_combat(WORLD, zone, inspect).await;
+    session.bot.gm_command("unit-session-barrier").unwrap();
+    let mut seen = Vec::new();
+    loop {
+        match timeout(WATCHDOG, session.bot.recv()).await.unwrap().unwrap() {
+            ServerMessage::GmResult(_) => return seen,
+            message => seen.push(message),
+        }
+    }
+}
+
+/// MSG-003, ZON-091, SES-015 (Q-1684): a client whose next zone fails to load sends
+/// `ReturnToCharacterSelect` in `zone_loading`, after `ZoneChange` and before `ZoneReady`. The
+/// server takes it (it is not counted as a stale request) and releases the character as from the
+/// world: it saves it where the zone change put it and answers `CharacterList`, with no
+/// `ZoneEntered` first. The zone it left saw it go at the change; the zone it was loading never
+/// sees it appear. The character can be selected again at once and enters that zone, where the
+/// player waiting there now sees it.
+#[tokio::test]
+async fn msg_003_zon_091_return_to_character_select_while_a_zone_loads_releases_the_character() {
+    let _timed = Timed::start("zon_091_return_while_loading");
+    let server = Server::start().await;
+    // One player stays beside the warp in zone 1; another waits at the arrival point in zone 2.
+    let (mut behind, _) = server.in_world(100, START).await;
+    let (mut ahead, _) = server.in_world(100, START).await;
+    walk_into_warp(&server, &mut ahead).await;
+    ahead.bot.zone_ready(2).await.unwrap();
+    ahead.entered.zone = 2;
+
+    let (mut session, _) = server.in_world(100, START).await;
+    let first = session.entered.entity;
+    walk_into_warp(&server, &mut session).await;
+    timeout(WATCHDOG, async {
+        loop {
+            if let ServerMessage::EntityDespawn(gone) = behind.bot.recv().await.unwrap()
+                && gone.id == first
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the zone left behind never saw the character go");
+
+    let stale = server.stale();
+    session
+        .bot
+        .send(ClientMessage::ReturnToCharacterSelect(ReturnToCharacterSelect {}))
+        .unwrap();
+    let list = timeout(WATCHDOG, async {
+        loop {
+            match session.bot.recv().await.unwrap() {
+                ServerMessage::CharacterList(list) => return list,
+                message => assert!(
+                    !matches!(
+                        message,
+                        ServerMessage::ZoneEntered(_) | ServerMessage::EntitySpawn(_)
+                    ),
+                    "{message:?}"
+                ),
+            }
+        }
+    })
+    .await
+    .expect("no CharacterList");
+    // The list already shows the character in the zone it was loading.
+    let summary = list
+        .slots
+        .iter()
+        .flatten()
+        .find(|summary| summary.id == session.character.0)
+        .unwrap();
+    assert_eq!(summary.zone, 2);
+    assert_eq!(server.stale(), stale, "the request was taken, not dropped");
+
+    // Saved where the zone change put it, before the reply.
+    let saved = server
+        .harness
+        .storage()
+        .load_character(session.character)
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap()
+        .state;
+    assert_eq!((saved.zone, saved.position), (2, START));
+
+    // Zone 2 never saw the character, on any tick.
+    let seen = zone_round(&server, &mut ahead, 2).await;
+    assert!(
+        !seen
+            .iter()
+            .any(|message| matches!(message, ServerMessage::EntitySpawn(spawn) if spawn.id == first)),
+        "{seen:?}"
+    );
+
+    // Released: selected again at once, it enters zone 2, and the player there sees it now.
+    let again = session.bot.select_character(session.character.0).await.unwrap();
+    assert_eq!((again.zone, again.position), (2, START));
+    let arrived = session.bot.zone_ready(2).await.unwrap();
+    assert_eq!(arrived.entered.zone, 2);
+    let seen = zone_round(&server, &mut ahead, 2).await;
+    assert!(
+        seen.iter()
+            .any(|message| matches!(message, ServerMessage::EntitySpawn(spawn) if spawn.id == again.entity)),
+        "{seen:?}"
+    );
+    server.shutdown().await;
+}
+
+/// The messages `bot` is sent up to its `CharacterList`, which is returned last. None of them may
+/// be `ZoneEntered`, an `EntitySpawn` or a `LogoutCountdown`.
+async fn until_character_list(bot: &mut Bot) -> cs_bot::proto::CharacterList {
+    timeout(WATCHDOG, async {
+        loop {
+            match bot.recv().await.unwrap() {
+                ServerMessage::CharacterList(list) => return list,
+                message => assert!(
+                    !matches!(
+                        message,
+                        ServerMessage::ZoneEntered(_)
+                            | ServerMessage::EntitySpawn(_)
+                            | ServerMessage::LogoutCountdown(_)
+                    ),
+                    "{message:?}"
+                ),
+            }
+        }
+    })
+    .await
+    .expect("no CharacterList")
+}
+
+/// MSG-003, ZON-091, SES-015 (Q-1686): a client whose first zone fails to load sends
+/// `ReturnToCharacterSelect` in `entering`, after `EnterWorld` and before any `ZoneReady`. The
+/// server takes it (it is not counted as a stale request) and releases the character at once,
+/// with no SES-015 countdown: it saves it unmoved, where it was stored, and answers
+/// `CharacterList`, with no `ZoneEntered` first. A player in that zone never sees it spawn. The
+/// character can be selected again at once and enters normally, and that player sees it then.
+#[tokio::test]
+async fn msg_003_zon_091_ses_015_return_to_character_select_while_entering_releases_the_character_unmoved() {
+    let _timed = Timed::start("zon_091_return_while_entering");
+    let server = Server::start().await;
+    // A player in zone 1 within sight of where the returning character is stored.
+    let (mut observer, _) = server.in_world(100, START).await;
+    let stored = [12.0, 0.0, 9.0];
+    let mut session = server.entering(100, stored).await;
+    let first = session.entered.entity;
+    assert_eq!((session.entered.zone, session.entered.position), (1, stored));
+    let before = server
+        .harness
+        .storage()
+        .load_character(session.character)
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap()
+        .state;
+
+    let stale = server.stale();
+    session
+        .bot
+        .send(ClientMessage::ReturnToCharacterSelect(ReturnToCharacterSelect {}))
+        .unwrap();
+    let list = until_character_list(&mut session.bot).await;
+    let summary = list
+        .slots
+        .iter()
+        .flatten()
+        .find(|summary| summary.id == session.character.0)
+        .unwrap();
+    assert_eq!(summary.zone, 1);
+    assert_eq!(server.stale(), stale, "the request was taken, not dropped");
+
+    // Saved unmoved before the reply.
+    let saved = server
+        .harness
+        .storage()
+        .load_character(session.character)
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap()
+        .state;
+    assert_eq!(
+        (saved.zone, saved.position, saved.heading, saved.hp),
+        (before.zone, before.position, before.heading, before.hp)
+    );
+    assert_eq!((saved.zone, saved.position), (1, stored));
+
+    // Zone 1 never saw the character, on any tick.
+    let seen = zone_round(&server, &mut observer, 1).await;
+    assert!(
+        !seen
+            .iter()
+            .any(|message| matches!(message, ServerMessage::EntitySpawn(spawn) if spawn.id == first)),
+        "{seen:?}"
+    );
+
+    // Released: selected again at once (nothing holds it as online), it enters where it was,
+    // and the player there sees it now.
+    let again = session.bot.select_character(session.character.0).await.unwrap();
+    assert_eq!((again.zone, again.position), (1, stored));
+    let arrived = session.bot.zone_ready(1).await.unwrap();
+    assert_eq!(arrived.entered.zone, 1);
+    let seen = zone_round(&server, &mut observer, 1).await;
+    assert!(
+        seen.iter()
+            .any(|message| matches!(message, ServerMessage::EntitySpawn(spawn) if spawn.id == again.entity)),
+        "{seen:?}"
+    );
     server.shutdown().await;
 }
 

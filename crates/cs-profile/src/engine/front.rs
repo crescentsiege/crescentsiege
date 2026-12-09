@@ -718,6 +718,7 @@ pub const MESSAGE_ROLES: &[MessageRole] = message_catalogue![
     (Wait, None, &["seconds"]) => ["logout.countdown"],
     (Ok, Disconnect, &["detail"]) => ["disconnect.shutdown", "disconnect.kicked", "disconnect.banned", "disconnect.duplicate_login",
         "disconnect.protocol_error", "disconnect.timeout", "disconnect.version", "disconnect.maintenance", "disconnect.other"],
+    (Ok, None, &["zone"]) => ["zone.load_failed"],
 ];
 
 pub fn message_role(name: &str) -> Option<&'static MessageRole> {
@@ -3273,6 +3274,7 @@ mod tests {
                 &["detail"],
                 "disconnect.shutdown disconnect.kicked disconnect.banned disconnect.duplicate_login disconnect.protocol_error disconnect.timeout disconnect.version disconnect.maintenance disconnect.other",
             ),
+            (Ok, None, &["zone"], "zone.load_failed"),
         ];
         let mut names = BTreeSet::new();
         for &(style, behaviour, args, roles) in rows {

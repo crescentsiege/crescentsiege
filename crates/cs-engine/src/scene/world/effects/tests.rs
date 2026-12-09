@@ -478,6 +478,7 @@ fn t_wrn_11_blended_effect_draws_after_opaque_shapes_at_its_offset() {
             Duration::ZERO,
             [CellRange::Inclusive; 2],
             ShapeRenderSettings::default(),
+            &mut || 0,
         )
         .unwrap();
     assert_eq!(objects.drawable_indices(), [0, 1]);
@@ -690,6 +691,7 @@ fn f11_t_wrn_11_visible_placement_keeps_effect_when_its_mesh_lod_is_suppressed()
                 },
                 ..ShapeRenderSettings::default()
             },
+            &mut || 0,
         )
         .unwrap();
     assert!(objects.drawable_indices().is_empty());

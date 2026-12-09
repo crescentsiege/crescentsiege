@@ -8,9 +8,11 @@
 #   linux-aarch64  cs-server-<version>-linux-aarch64.tar.gz with cs-server and cs-pack.
 # windows-x86-64 is built by tools/release/build.ps1.
 #
-# The version is the programs' crate version (tools/release/version.sh). DIR defaults to
-# <cargo target dir>/dist/<platform>. The script replaces only the outputs it writes. Run
-# tools/release/sums.sh DIR afterwards for SHA256SUMS.
+# The version is the programs' crate version (tools/release/version.sh). Before building anything, the script
+# fails unless that version is newer than the last published one in tools/release/published-version
+# (tools/release/check-version.sh), because installed launchers update only to a newer version. To rebuild the
+# published version anyway, set CS_RELEASE_SAME_VERSION=1. DIR defaults to <cargo target dir>/dist/<platform>.
+# The script replaces only the outputs it writes. Run tools/release/sums.sh DIR afterwards for SHA256SUMS.
 #
 # The launcher compiles in CS_BUILD_URL and CS_BUILD_KEYS when they are set (docs/hosting.md). Set both or
 # neither. An empty value counts as unset.
@@ -72,6 +74,7 @@ root=$(cd -- "$here/../.." && pwd -P)
 cd "$root"
 
 version=$("$here/version.sh")
+"$here/check-version.sh" "$version"
 target_dir=$(cargo metadata --no-deps --format-version 1 |
   python3 -I -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
 bin="$target_dir/release"

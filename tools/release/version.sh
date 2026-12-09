@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Prints the release version: the crate version shared by cs-client, cs-launcher, cs-pack and cs-server, read
-# with `cargo metadata`. Fails when they differ. Run from anywhere in the checkout.
+# with `cargo metadata`. Fails when they differ. Run from anywhere in the checkout. tools/release/check-version.sh
+# compares it with the last published version.
 set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
 cd "$root"

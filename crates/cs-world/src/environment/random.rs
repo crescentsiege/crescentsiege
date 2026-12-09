@@ -1,9 +1,10 @@
 //! Independent FXR-004 PCG32 streams for environment presentation (ENG-100).
 
 pub(super) use crate::effects::random::Pcg32;
+use crate::effects::random::streams;
 
-pub const STAR_STREAM: u64 = (1 << 63) + 3;
-pub const WEATHER_STREAM: u64 = (1 << 63) + 4;
+pub const STAR_STREAM: u64 = streams::STARS;
+pub const WEATHER_STREAM: u64 = streams::WEATHER;
 
 #[derive(Clone, Debug)]
 pub struct PresentationRandom {

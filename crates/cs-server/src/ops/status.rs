@@ -81,6 +81,9 @@ pub struct StatusReport {
     pub tick: TickReport,
     pub queues: QueueReport,
     pub storage: StorageReport,
+    /// Log lines dropped since start because the log queue was full (SRV-010, ARCH-120).
+    #[serde(default)]
+    pub log_dropped_lines: u64,
 }
 
 struct Opt<T>(Option<T>);
@@ -144,7 +147,8 @@ impl fmt::Display for StatusReport {
         }
         write!(
             f,
-            "; tick mean {} worst {}; queues outbound {} (max {}) zone {}; storage queue {}/{} retries {}",
+            "; tick mean {} worst {}; queues outbound {} (max {}) zone {}; storage queue {}/{} retries {}; \
+             log lines dropped {}",
             Ms(self.tick.mean_ms),
             Ms(self.tick.worst_ms),
             self.queues.outbound_total,
@@ -153,6 +157,7 @@ impl fmt::Display for StatusReport {
             self.storage.queued,
             self.storage.capacity,
             self.storage.retries,
+            self.log_dropped_lines,
         )?;
         if self.shutting_down {
             f.write_str("; shutting down")?;
@@ -251,6 +256,8 @@ impl StatusSource {
                 capacity: self.storage.queue_capacity(),
                 retries: self.storage.pending_retries_len(),
             },
+            // One atomic load: the count the process's log keeps (0 without one).
+            log_dropped_lines: crate::logging::dropped_log_lines(),
         }
     }
 }
@@ -337,6 +344,7 @@ mod tests {
                 capacity: 1024,
                 retries: 1,
             },
+            log_dropped_lines: 12,
         };
         assert_eq!(
             report.to_string(),
@@ -344,9 +352,14 @@ mod tests {
              (zone 1 characters 2 tick 1.50ms/4.25ms queue 3 dropped inputs 8 (overflow 1), \
              zone 2 characters - tick -/- queue - dropped inputs - (overflow -) down); \
              tick mean 1.50ms worst 4.25ms; queues outbound 5 (max 4) zone 3; storage queue 7/1024 retries 1; \
-             shutting down"
+             log lines dropped 12; shutting down"
         );
         let json = serde_json::to_string(&report).unwrap();
         assert_eq!(serde_json::from_str::<StatusReport>(&json).unwrap(), report);
+        // A report from a server that does not count dropped log lines reads as none dropped.
+        let older = json.replace(",\"log_dropped_lines\":12", "");
+        assert_ne!(older, json);
+        let older = serde_json::from_str::<StatusReport>(&older).unwrap();
+        assert_eq!(older.log_dropped_lines, 0);
     }
 }

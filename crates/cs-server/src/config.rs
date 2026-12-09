@@ -81,6 +81,13 @@ pub fn registry() -> Result<Registry, config::Error> {
             "Playtest aid: a login with an unknown account name creates the account (ACC-005A). Refused unless every listener is loopback.",
         ),
         Key::new(
+            "accounts",
+            "hash_reserved",
+            Kind::Integer(0..=10_000),
+            "16",
+            "Password hashing queue slots kept for sources with a successful login in the last 24 h, so a flood from new sources cannot lock out returning players (ACC-003). At most login.hash_queue_capacity.",
+        ),
+        Key::new(
             "login",
             "registration_per_ip_per_day",
             Kind::Integer(1..=10_000),
@@ -981,6 +988,22 @@ pub fn registry() -> Result<Registry, config::Error> {
             "5",
             "Maximum number of log files to retain across sessions (ARCH-120).",
         ),
+        Key::new(
+            "log",
+            "queue_lines",
+            Kind::Integer(256..=1_048_576),
+            "65536",
+            "Log lines waiting for the log writer thread; when it is full new lines are dropped and counted, so no \
+             zone or connection task ever waits for the log file (SRV-010, ARCH-120).",
+        ),
+        Key::new(
+            "log",
+            "audit_queue_lines",
+            Kind::Integer(256..=1_048_576),
+            "4096",
+            "Audit lines (GM, account, character and operator commands) waiting for the log writer thread; when \
+             it is full the logging task waits, so none is dropped (SRV-010, ARCH-123, Q-1682).",
+        ),
     ].into_iter().chain(script_config_keys()))
 }
 
@@ -1047,6 +1070,8 @@ pub struct LoginConfig {
     pub password_hash: PasswordHashConfig,
     pub hash_threads: usize,
     pub hash_queue_capacity: usize,
+    /// ACC-003: queue slots only sources with a successful login in the last 24 h may take.
+    pub hash_reserved: usize,
     pub hash_jobs_per_ip: usize,
     pub ipv6_prefix_len: u16,
     pub account_fail_limit: u32,
@@ -1145,6 +1170,13 @@ pub struct LogConfig {
     pub file_prefix: String,
     pub max_file_mib: u64,
     pub max_files: usize,
+    /// Lines the log writer thread's queue holds ([`DEFAULT_LOG_QUEUE_LINES`] by default). Every
+    /// thread hands its lines to the queue and none waits for the file or the console; a full
+    /// queue drops lines and counts them (SRV-010, ARCH-120).
+    pub queue_lines: usize,
+    /// Lines the audit queue holds ([`DEFAULT_AUDIT_QUEUE_LINES`] by default): a full one makes
+    /// the logging thread wait, so audit lines are never dropped (Q-1682, ARCH-123).
+    pub audit_queue_lines: usize,
 }
 
 impl LogConfig {
@@ -1159,6 +1191,7 @@ impl LogConfig {
             file_prefix: self.file_prefix.clone(),
             max_file_bytes: self.max_file_mib.saturating_mul(1024 * 1024),
             max_files: self.max_files,
+            queue_lines: self.queue_lines,
             ..LogSettings::default()
         }
     }
@@ -1178,6 +1211,18 @@ impl LogConfig {
 
 /// What an administrative command's log file prefix adds to `[log] file_prefix` (ARCH-120).
 pub const ADMIN_LOG_SUFFIX: &str = "-admin";
+
+/// The default `[log] queue_lines`: eight times the client's queue
+/// ([`cs_platform::log::DEFAULT_LOG_QUEUE_LINES`]). A server logs for many players at once: a
+/// mass disconnect or a burst of refused logins writes a few lines per connection, and the queue
+/// should ride out a log disk that stalls for seconds (3.3 s was seen) without dropping them.
+/// At a typical 200 bytes a line a full queue holds about 13 MiB.
+pub const DEFAULT_LOG_QUEUE_LINES: usize = 65_536;
+const _: () = assert!(DEFAULT_LOG_QUEUE_LINES >= cs_platform::log::DEFAULT_LOG_QUEUE_LINES);
+
+/// The default `[log] audit_queue_lines` (Q-1682). Audit lines come one per operator or GM
+/// command, so 4,096 rides out a long stall of the log disk before a command waits.
+pub const DEFAULT_AUDIT_QUEUE_LINES: usize = 4_096;
 
 /// `[server]`: process operations (SRV-003, SRV-030, SRV-031).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1360,6 +1405,7 @@ impl ServerConfig {
             },
             hash_threads: get_usize(cfg, "login.hash_threads")?,
             hash_queue_capacity: get_usize(cfg, "login.hash_queue_capacity")?,
+            hash_reserved: get_usize(cfg, "accounts.hash_reserved")?,
             hash_jobs_per_ip: get_usize(cfg, "login.hash_jobs_per_ip")?,
             ipv6_prefix_len: get_u16(cfg, "login.ipv6_prefix_len")?,
             account_fail_limit: get_u32(cfg, "login.account_fail_limit")?,
@@ -1513,6 +1559,8 @@ impl ServerConfig {
             file_prefix: get_non_empty_string(cfg, "log.file_prefix")?,
             max_file_mib: get_u64(cfg, "log.max_file_mib")?,
             max_files: get_usize(cfg, "log.max_files")?,
+            queue_lines: get_usize(cfg, "log.queue_lines")?,
+            audit_queue_lines: get_usize(cfg, "log.audit_queue_lines")?,
         };
 
         // The default socket belongs to this server's database, so servers with different
@@ -1575,6 +1623,12 @@ impl ServerConfig {
             return Err(ConfigError::Validation(format!(
                 "login.password_min_bytes ({}) exceeds login.password_max_bytes ({})",
                 password.min_bytes, password.max_bytes,
+            )));
+        }
+        if self.login.hash_reserved > self.login.hash_queue_capacity {
+            return Err(ConfigError::Validation(format!(
+                "accounts.hash_reserved ({}) exceeds login.hash_queue_capacity ({})",
+                self.login.hash_reserved, self.login.hash_queue_capacity,
             )));
         }
         let task = &self.storage.task;
@@ -2012,6 +2066,7 @@ start = { day = 0, time = "02:00" }
         assert_eq!(cfg.login.port, 15100);
         assert!(!cfg.login.open_registration);
         assert_eq!(cfg.login.hash_jobs_per_ip, 2);
+        assert_eq!((cfg.login.hash_reserved, cfg.login.hash_queue_capacity), (16, 64));
         assert_eq!(cfg.login.ipv6_prefix_len, 64);
         assert_eq!(cfg.login.ticket_capacity, 10_000);
         assert_eq!(cfg.login.account_rules, AccountRules::default());
@@ -2283,6 +2338,34 @@ level = "debug"
         }
     }
 
+    /// ACC-003 (Q-1685): `accounts.hash_reserved` defaults to a quarter of the hashing queue and
+    /// may not exceed it.
+    #[test]
+    fn acc_003_hash_reserved_defaults_to_16_of_64_and_may_not_exceed_the_queue() {
+        let load = |sets: &[&str]| {
+            let sets: Vec<&OsStr> = sets.iter().map(OsStr::new).collect();
+            ServerConfig::load_with_env(None, &BTreeMap::new(), &sets)
+        };
+        let defaults = load(&[]).unwrap();
+        assert_eq!(
+            defaults.login.hash_reserved * 4,
+            defaults.login.hash_queue_capacity
+        );
+        let cfg = load(&["accounts.hash_reserved=8", "login.hash_queue_capacity=8"]).unwrap();
+        assert_eq!(cfg.login.hash_reserved, 8);
+        assert_eq!(
+            load(&["accounts.hash_reserved=0"]).unwrap().login.hash_reserved,
+            0
+        );
+        let error = load(&["accounts.hash_reserved=9", "login.hash_queue_capacity=8"])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("accounts.hash_reserved (9) exceeds login.hash_queue_capacity (8)"),
+            "{error}"
+        );
+    }
+
     /// ACC-005A: `accounts.auto_register` is off by default and refused unless every listener
     /// is bound to a loopback address.
     #[test]
@@ -2465,7 +2548,7 @@ level = "debug"
     /// Writes `lines` log lines of about 200 bytes through the subscriber `settings` build, as
     /// one process run (`cs-server run`, or an administrative command) logs.
     fn log_session(settings: &LogSettings, lines: usize) {
-        let (subscriber, guard) = cs_platform::log::build_subscriber(settings).unwrap();
+        let (subscriber, guard) = crate::logging::build(settings, DEFAULT_AUDIT_QUEUE_LINES).unwrap();
         let filler = "x".repeat(160);
         tracing::subscriber::with_default(subscriber, || {
             for line in 0..lines {
@@ -2554,6 +2637,157 @@ level = "debug"
                 "the hosting guide does not say {statement}"
             );
         }
+    }
+
+    /// SRV-010, ARCH-120, Q-1682: `[log] queue_lines` is 256 to 1,048,576 lines, by default
+    /// 65,536 (at least the client's queue), and sizes the ordinary log queue of the server and of
+    /// each administrative command; `[log] audit_queue_lines` sizes the audit queue the same way,
+    /// by default 4,096. Out of range either is refused at start-up (ARCH-062).
+    #[test]
+    fn ops_srv_010_q_1682_log_queue_keys_have_their_defaults_and_ranges() {
+        let load = |set: &str| {
+            let overrides: Vec<&OsStr> = [set]
+                .into_iter()
+                .filter(|set| !set.is_empty())
+                .map(OsStr::new)
+                .collect();
+            ServerConfig::load_with_env(None, &BTreeMap::new(), &overrides)
+        };
+        let cfg = load("").unwrap();
+        assert_eq!(cfg.log.queue_lines, DEFAULT_LOG_QUEUE_LINES);
+        assert_eq!(cfg.log.to_platform().queue_lines, DEFAULT_LOG_QUEUE_LINES);
+        assert_eq!(
+            cfg.log.to_platform_for_admin().queue_lines,
+            DEFAULT_LOG_QUEUE_LINES
+        );
+        for (value, lines) in [("256", 256), ("1048576", 1_048_576)] {
+            let cfg = load(&format!("log.queue_lines={value}")).unwrap();
+            assert_eq!(cfg.log.to_platform().queue_lines, lines, "{value}");
+            assert_eq!(cfg.log.to_platform_for_admin().queue_lines, lines, "{value}");
+        }
+        for value in ["255", "1048577", "0", "-1", "8192.5", "\"many\""] {
+            let error = load(&format!("log.queue_lines={value}")).unwrap_err().to_string();
+            assert!(error.contains("log.queue_lines"), "{value}: {error}");
+        }
+        // Q-1682: the audit queue has its own key, 256 to 1,048,576 lines, by default 4,096.
+        assert_eq!(cfg.log.audit_queue_lines, DEFAULT_AUDIT_QUEUE_LINES);
+        assert_eq!(DEFAULT_AUDIT_QUEUE_LINES, 4_096);
+        for value in ["256", "1048576"] {
+            let cfg = load(&format!("log.audit_queue_lines={value}")).unwrap();
+            assert_eq!(cfg.log.audit_queue_lines.to_string(), value);
+        }
+        for value in ["255", "1048577", "0", "-1", "4096.5", "\"many\""] {
+            let error = load(&format!("log.audit_queue_lines={value}"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("log.audit_queue_lines"), "{value}: {error}");
+        }
+        let guide = include_str!("../../../docs/hosting.md");
+        for key in ["`log.queue_lines`", "`log.audit_queue_lines`"] {
+            assert!(guide.contains(key), "the hosting guide does not name {key}");
+        }
+        assert!(
+            guide.contains("`log.queue_lines`"),
+            "the hosting guide does not name log.queue_lines"
+        );
+    }
+
+    /// The text of every `prefix` log file in `dir`, oldest part first.
+    fn log_text(dir: &Path, prefix: &str) -> String {
+        let mut parts: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter_map(|path| {
+                let name = path.file_name()?.to_str()?;
+                cs_platform::log::parse_log_file_name(prefix, name).map(|key| (key, path.clone()))
+            })
+            .collect();
+        parts.sort();
+        parts
+            .into_iter()
+            .map(|(_, path)| fs::read_to_string(path).unwrap())
+            .collect()
+    }
+
+    /// An administrative command that logs its audit line and fails, as `cs-server account ban`
+    /// on an unknown account does: its guard lives until the command returns.
+    fn failing_command(settings: &LogSettings) -> Result<(), String> {
+        let (subscriber, _log_guard) = crate::logging::build(settings, DEFAULT_AUDIT_QUEUE_LINES).unwrap();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(
+                event = "account_ban",
+                actor = "local operator",
+                ok = false,
+                "account banned"
+            );
+        });
+        Err("no such account".to_owned())
+    }
+
+    /// SRV-003, SRV-010, ARCH-120: the server and each administrative command log through the
+    /// queue, and the last lines logged before the process exits are in the file: `cs-server
+    /// run` flushes its guard once the runtime is gone, whatever its exit status (0, 2, 3 or 1),
+    /// a command's guard is dropped when its arm returns, failed or not, and a panic unwinds
+    /// through the guard, whose drop writes the queue out too.
+    #[test]
+    fn ops_srv_003_the_last_lines_before_exit_are_in_the_log_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.toml");
+        fs::write(&path, "[log]\ndir = \"logs\"\nconsole = false\n").unwrap();
+        let cfg = ServerConfig::load_with_env(Some(&path), &BTreeMap::new(), &[]).unwrap();
+        let logs = dir.path().join("logs");
+
+        // `cs-server run`: the last line is the one logged just before the exit; the guard's
+        // flush returns once it is written.
+        let server = cfg.log.to_platform();
+        assert!(server.queue_lines > 0);
+        let (subscriber, guard) = crate::logging::build(&server, cfg.log.audit_queue_lines).unwrap();
+        tracing::subscriber::with_default(subscriber, || {
+            for line in 0..2_000 {
+                tracing::info!(line, "running");
+            }
+            tracing::warn!(code = 2, "the shutdown saves timed out");
+        });
+        guard.flush().unwrap();
+        let text = log_text(&logs, "cs-server");
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.contains(" running line="))
+                .count(),
+            2_000
+        );
+        assert!(
+            text.lines()
+                .last()
+                .unwrap()
+                .ends_with("the shutdown saves timed out code=2"),
+            "{:?}",
+            text.lines().last()
+        );
+        assert_eq!(guard.dropped_lines(), 0);
+        drop(guard);
+
+        // An administrative command that fails: its audit line is written as the guard drops.
+        let admin = cfg.log.to_platform_for_admin();
+        assert!(admin.queue_lines > 0);
+        let failed = failing_command(&admin);
+        assert!(failed.is_err());
+        assert!(
+            log_text(&logs, "cs-server-admin")
+                .contains(" account banned event=\"account_ban\" actor=\"local operator\" ok=false")
+        );
+
+        // A panic on the thread that holds the guard (`cs-server run`'s main thread, or a
+        // command's): the line before it is written as the panic unwinds.
+        let panicked = std::panic::catch_unwind(|| {
+            let (subscriber, _log_guard) = crate::logging::build(&admin, cfg.log.audit_queue_lines).unwrap();
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::error!("the last line before the panic");
+                std::panic::resume_unwind(Box::new("a deliberate panic"));
+            });
+        });
+        assert!(panicked.is_err());
+        assert!(log_text(&logs, "cs-server-admin").contains(" the last line before the panic"));
     }
 
     /// SRV-003 on a realm: the stop timeout of the shipped systemd unit and of the guide's

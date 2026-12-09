@@ -26,6 +26,7 @@ use std::time::Duration;
 
 use cs_proto::{ClientMessage, DEFAULT_COMPRESSION_THRESHOLD, FrameLimits, MessageInfo, ServerMessage};
 use socket2::SockRef;
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::Semaphore;
 use tokio::time::{Instant, timeout_at};
@@ -68,6 +69,10 @@ pub struct ConnectionConfig {
     pub outbound_capacity: usize,
     /// Number of decoded application messages buffered for the receiver.
     pub inbound_capacity: usize,
+    /// Server-only: told when the peer sends a frame over the frame limit or one that does not
+    /// decode, before the connection closes with `ProtocolError` (LIM-004, LIM-010). Not called
+    /// for a frame cut short by the peer closing, nor for a hook's own `ProtocolError` decision.
+    pub on_malformed_frame: Option<PeerHook>,
 }
 
 impl Default for ConnectionConfig {
@@ -86,6 +91,7 @@ impl Default for ConnectionConfig {
             disconnect_timeout: Duration::from_millis(250),
             outbound_capacity: 128,
             inbound_capacity: 128,
+            on_malformed_frame: None,
         }
     }
 }
@@ -106,6 +112,7 @@ impl fmt::Debug for ConnectionConfig {
             .field("disconnect_timeout", &self.disconnect_timeout)
             .field("outbound_capacity", &self.outbound_capacity)
             .field("inbound_capacity", &self.inbound_capacity)
+            .field("on_malformed_frame", &self.on_malformed_frame.is_some())
             .finish()
     }
 }
@@ -245,6 +252,17 @@ pub type AdmissionCheck = Arc<
     dyn Fn(AdmissionStage, PeerAddresses) -> Result<Option<AdmissionPermit>, AdmissionRejected> + Send + Sync,
 >;
 
+/// Told about one connection's misbehaviour (LIM-004 strikes), with the connection's addresses:
+/// the client is the forwarded client once a listed proxy's PROXY header has named it, or the
+/// TCP peer of a connection without one. Keep it short and nonblocking.
+///
+/// [`ListenerConfig::on_handshake_timeout`] is called when establishment (the PROXY preface and
+/// the TLS handshake) runs past the handshake timeout (NET-031, LIM-003). It is not called when a
+/// listed proxy's own PROXY header stalls, since no client is known then.
+/// [`ConnectionConfig::on_malformed_frame`] is called when an inbound frame is oversized or does
+/// not decode (NET-011, LIM-010).
+pub type PeerHook = Arc<dyn Fn(PeerAddresses) + Send + Sync>;
+
 /// Configuration of one listener. A listener can serve any number of session roles.
 #[derive(Clone)]
 pub struct ListenerConfig {
@@ -260,6 +278,8 @@ pub struct ListenerConfig {
     /// establishment, including the PROXY preface and TLS handshake.
     pub shared_handshake_permits: Option<Arc<Semaphore>>,
     pub admission: Option<AdmissionCheck>,
+    /// Told about each establishment that times out, with the client it was for (LIM-003).
+    pub on_handshake_timeout: Option<PeerHook>,
 }
 
 impl ListenerConfig {
@@ -272,6 +292,7 @@ impl ListenerConfig {
             max_concurrent_handshakes: 200,
             shared_handshake_permits: None,
             admission: None,
+            on_handshake_timeout: None,
         }
     }
 }
@@ -289,6 +310,7 @@ impl fmt::Debug for ListenerConfig {
                 &self.shared_handshake_permits.is_some(),
             )
             .field("admission", &self.admission.is_some())
+            .field("on_handshake_timeout", &self.on_handshake_timeout.is_some())
             .finish()
     }
 }
@@ -403,6 +425,19 @@ pub async fn connect_with_config(
     tls: ClientTls,
     config: ConnectionConfig,
 ) -> Result<ClientConnection, ConnectError> {
+    connect_with_preface(addr, host, tls, config, &[]).await
+}
+
+/// As [`connect_with_config`], writing `preface` on the TCP stream before the TLS handshake
+/// (within the handshake timeout): a forwarder's PROXY v2 header (NET-005), for tests that stand
+/// in for one ([`testing::connect_with_preface`]).
+async fn connect_with_preface(
+    addr: SocketAddr,
+    host: &str,
+    tls: ClientTls,
+    config: ConnectionConfig,
+    preface: &[u8],
+) -> Result<ClientConnection, ConnectError> {
     config.validate()?;
     let tls = tls.into_config(host).await?;
     #[cfg(feature = "dev-plaintext")]
@@ -419,6 +454,8 @@ pub async fn connect_with_config(
     tune_socket(&socket)?;
     #[cfg(test)]
     let socket_options = socket_options(&socket);
+    let mut socket = socket;
+    write_preface(&mut socket, preface, deadline).await?;
     let peer = PeerAddresses {
         client: canonical_addr(addr),
         transport: canonical_addr(addr),
@@ -440,6 +477,21 @@ pub async fn connect_with_config(
         #[cfg(test)]
         socket_options,
     })
+}
+
+/// Write the bytes a forwarder sends before the client's own (nothing, for a direct client).
+async fn write_preface(
+    socket: &mut TcpStream,
+    preface: &[u8],
+    deadline: Instant,
+) -> Result<(), ConnectError> {
+    if preface.is_empty() {
+        return Ok(());
+    }
+    timeout_at(deadline, socket.write_all(preface))
+        .await
+        .map_err(|_| ConnectError::HandshakeTimeout)??;
+    Ok(())
 }
 
 async fn connect_socket(addr: SocketAddr, local_bind: Option<SocketAddr>) -> io::Result<TcpStream> {

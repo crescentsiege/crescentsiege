@@ -73,6 +73,8 @@ pub enum HarnessError {
     Clock(WorldId),
     #[error("the harness was not started with `start_restartable`")]
     NotRestartable,
+    #[error("could not seed the storage: {0}")]
+    Seed(String),
 }
 
 /// A running in-process server and the doubles that drive it. See the module documentation.

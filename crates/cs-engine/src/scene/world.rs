@@ -28,7 +28,13 @@ use cs_render::world::{
 };
 use cs_world::assembly::{self, Areas, WorldEnvironment, ZoneAssets};
 use cs_world::collision::{CollisionSettings, ZoneCollision};
-use cs_world::effects::{EffectCamera, ground::TerrainGround, part::EffectFrame, request::EffectSound};
+use cs_world::effects::{
+    EffectCamera,
+    ground::TerrainGround,
+    part::EffectFrame,
+    random::{Pcg32, streams},
+    request::EffectSound,
+};
 use cs_world::environment::{
     Camera as EnvironmentCamera, Date, FogCurve, Frame as EnvironmentFrame, PresentationRandom, ServerTime,
     WeatherState,
@@ -52,8 +58,6 @@ pub use effects::{EffectPreload, EffectState, PreloadProgress, PreparedEffects, 
 use resources::{EnvironmentTextures, Preloads, ZoneResources, read};
 
 pub use resources::load_zones as zones_for_release;
-
-const SEED: u64 = 0;
 
 /// Inputs for staging a zone entry.
 #[derive(Debug)]
@@ -177,6 +181,10 @@ struct DrawZone {
     collision_settings: CollisionSettings,
     areas: Areas,
     debug: Option<(DebugViews, ZoneDebugGeometry)>,
+    /// ENG-100's bird stream (ZON-080), which the next zone's birds carry on drawing from.
+    bird_random: Pcg32,
+    /// ENG-100's sway stream: the placed objects' and birds' sway draws (MESH-042), carried on by the next zone.
+    sway_random: Pcg32,
 }
 
 #[derive(Debug)]
@@ -309,7 +317,7 @@ impl WorldScene {
                     |capture| capture.environment_camera,
                 ),
                 current.as_ref().map(|old| &old.environment),
-                SEED,
+                assets.presentation_seed,
             )?;
             if current.is_none() {
                 state.runtime.carry_visibility(assets.visibility.get());
@@ -355,12 +363,19 @@ impl WorldScene {
         } else {
             render_camera(&next_camera, lens, entry.size, pixels)?
         };
-        let seed = random_word(&mut u64::from(id));
+        // ENG-100: every generator is seeded with the resolved `effects.seed`; the bird and sway streams carry on
+        // from the zone before.
+        let seed = assets.presentation_seed;
+        let carried = current.as_ref().map_or_else(
+            || (Pcg32::new(seed, streams::BIRDS), Pcg32::new(seed, streams::SWAY)),
+            |old| (old.zone.bird_random.clone(), old.zone.sway_random.clone()),
+        );
         let zone = DrawZone::load(
             zone,
             assets,
             WorldView::new(initial),
-            assets.capture_effect_seed.unwrap_or(seed),
+            seed,
+            carried,
             entry.objects,
             select.is_none(),
         )?;
@@ -375,7 +390,7 @@ impl WorldScene {
             let mut audio = if capture.is_some() {
                 None
             } else if let Some(mut audio) = current.as_mut().and_then(|scene| scene.audio.take()) {
-                audio.change_environment(seed);
+                audio.change_environment();
                 Some(audio)
             } else {
                 Some(WorldAudio::load(assets, seed)?)
@@ -452,7 +467,7 @@ impl WorldScene {
         row: &ZoneRow<'_>,
         effects: Option<bool>,
     ) -> Result<()> {
-        let mut audio = WorldAudio::load(assets, assets.capture_effect_seed.unwrap_or(SEED))?;
+        let mut audio = WorldAudio::load(assets, assets.presentation_seed)?;
         if let Some(enabled) = effects {
             audio.set_effects_enabled(enabled);
         }
@@ -833,12 +848,19 @@ impl WorldScene {
         };
         let environment = &mut self.environment;
         let audio = &mut self.audio;
+        let sway_random = &mut self.zone.sway_random;
+        let mut sway = || sway_random.word64();
         self.zone
             .resources
             .with_dependent_mut(|resources, stages| -> Result<()> {
-                stages
-                    .objects
-                    .prepare(gpu, render, dt, CellRange::from_profile(profile), shapes)?;
+                stages.objects.prepare(
+                    gpu,
+                    render,
+                    dt,
+                    CellRange::from_profile(profile),
+                    shapes,
+                    &mut sway,
+                )?;
                 if !draw_only {
                     effects.start_objects(stages.objects.drain_effect_starts())?;
                     effects.sync_object_positions(stages.objects.placements());
@@ -848,7 +870,7 @@ impl WorldScene {
                         }
                     })?;
                 }
-                stages.birds.prepare(gpu, render, dt, shapes)?;
+                stages.birds.prepare(gpu, render, dt, shapes, &mut sway)?;
                 if let Some(draws) = &draws {
                     let mut emblems = cs_world::zone::EmblemSlots::default();
                     for (slot, emblem) in draws.flag_emblems {
@@ -1434,7 +1456,8 @@ impl CaptureWorld {
                 },
                 weather: environment.base,
             },
-            &mut PresentationRandom::new(SEED),
+            // A throwaway generator: the world's weather stream is not drawn from.
+            &mut PresentationRandom::new(0),
         )?;
         if row.weather_lock.is_some() {
             environment.runtime.change_zone(row.environment_holds())?;
@@ -1526,6 +1549,7 @@ impl DrawZone {
         assets: &mut Assets,
         view: WorldView,
         seed: u64,
+        (mut bird_random, sway_random): (Pcg32, Pcg32),
         scene_objects: &[Object],
         world_looks: bool,
     ) -> Result<Self> {
@@ -1553,7 +1577,6 @@ impl DrawZone {
         let resources = ZoneRuntime::try_new(dependencies, |resources| -> Result<_> {
             let zone = &resources.zone;
             let resolve = |id: &str| resources.shapes.get(id);
-            let mut seed = SEED;
             let mut objects = ZoneObjects::new(zone, resolve)?;
             effects.start_objects(objects.drain_effect_starts())?;
             Ok(ZoneStages {
@@ -1561,7 +1584,7 @@ impl DrawZone {
                 birds: ZoneBirds::new(
                     zone,
                     BirdRates::from_profile(profile)?,
-                    || random_word(&mut seed),
+                    || bird_word(&mut bird_random),
                     resolve,
                 )?,
                 flags: ZoneFlags::new(gpu, zone),
@@ -1577,17 +1600,16 @@ impl DrawZone {
             collision_settings,
             areas: Areas::new(AreaSettings::from_profile(profile, 0xffff_ffff)),
             debug: None,
+            bird_random,
+            sway_random,
         })
     }
 }
 
-fn random_word(state: &mut u64) -> u64 {
-    // SplitMix64 supplies independent seeded words for the four zone bird rates.
-    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    let mut word = *state;
-    word = (word ^ (word >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    word = (word ^ (word >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    word ^ (word >> 31)
+/// ZON-080's rate draws take 64-bit words: two words of ENG-100's bird stream, high first.
+fn bird_word(random: &mut Pcg32) -> u64 {
+    let high = u64::from(random.next());
+    (high << 32) | u64::from(random.next())
 }
 
 /// FXR-072: advances the zone's effects and the attached effects of the settling characters by one step: effect
@@ -1822,7 +1844,7 @@ mod tests {
                 weather_lock: None,
                 ..row
             };
-            WorldEnvironment::load(asset, &initial_row, EnvironmentCamera::default(), None, SEED).unwrap()
+            WorldEnvironment::load(asset, &initial_row, EnvironmentCamera::default(), None, 0).unwrap()
         };
         let lens = CameraSettings::default();
         let view = lens
@@ -2153,6 +2175,166 @@ mod tests {
         let (updated, drawn) = update_then_draw(OUTSIDE, OUTSIDE, Duration::from_millis(500), birds);
         assert!(!updated.is_empty(), "the zone has birds");
         assert_eq!(drawn, updated, "the draw moved the birds");
+    }
+
+    /// T-ENG-03 (ENG-100): the world scene seeds every generator with the assets' presentation seed: the
+    /// environment's stars and weather particles, the zone's effect runtimes (FXR-004's client generator, stream 0),
+    /// the birds (stream 2⁶³ + 5, two words for each of a bird's four rates) and the placed objects' sway (stream
+    /// 2⁶³ + 8). The same seed draws the same; another seed draws otherwise.
+    #[test]
+    fn t_eng_03_the_world_scene_draws_from_the_presentation_seed() {
+        let draws = |seed| {
+            let (_folder, mut assets, options) = fixture_assets(|root| {
+                cs_testdata::generate(root).unwrap();
+            });
+            assets.presentation_seed = seed;
+            let (mut scene, mut camera) = enter_zone_one(&mut assets, options);
+            let birds = bird_positions(&scene.zone.resources.borrow_dependent().birds).count();
+            assert!(birds > 0, "the zone has birds");
+            let mut stream = Pcg32::new(seed, (1 << 63) + 5);
+            for _ in 0..birds * 8 {
+                stream.next();
+            }
+            assert_eq!(scene.zone.bird_random.draws(), stream.draws());
+            assert_eq!(
+                scene.zone.bird_random.clone().next(),
+                stream.next(),
+                "the bird stream"
+            );
+            let client = Pcg32::new(seed, 0).next();
+            assert_eq!(
+                scene.zone.effects.client_words(),
+                [client; 2],
+                "the client generator"
+            );
+            scene.choose_fly_through_weather().unwrap();
+            for _ in 0..10 {
+                scene
+                    .settle_zone(ENTRY_SIZE, &assets, &mut camera, Duration::from_millis(100))
+                    .unwrap();
+            }
+            let sway = scene.zone.sway_random.clone();
+            assert!(sway.draws() > 0, "the placed objects swayed");
+            let mut stream = Pcg32::new(seed, (1 << 63) + 8);
+            for _ in 0..sway.draws() {
+                stream.next();
+            }
+            assert_eq!(sway.clone().next(), stream.next(), "the sway stream");
+            let frame = scene.environment.runtime.frame(1.0);
+            let particles: Vec<_> = frame.particle_origins().collect();
+            assert!(!particles.is_empty(), "the weather drew particles");
+            let birds: Vec<_> = bird_positions(&scene.zone.resources.borrow_dependent().birds).collect();
+            (frame.stars.to_vec(), particles, birds)
+        };
+        let (stars, particles, birds) = draws(41);
+        assert_eq!(draws(41), (stars.clone(), particles.clone(), birds.clone()));
+        let (other_stars, other_particles, other_birds) = draws(42);
+        assert_ne!(other_stars, stars, "the stars follow the seed");
+        assert_ne!(other_particles, particles, "the weather follows the seed");
+        assert_ne!(other_birds, birds, "the birds follow the seed");
+    }
+
+    /// ENG-100 (Q-1688): a shape shown outside a zone's placed objects (an entity object or a preview) sways on
+    /// the sway stream (2⁶³ + 8) seeded with the assets' presentation seed; a fixed view draws every frame from the
+    /// stream's start and leaves it unadvanced.
+    #[test]
+    fn eng_100_shape_sway_draws_from_the_sway_stream() {
+        use crate::scene::{
+            debug_draw::Lines,
+            draw::{Placement, View},
+            geometry::Geometry,
+        };
+
+        let sway = |seed, fixed| {
+            let (_folder, mut assets, _options) = fixture_assets(|root| {
+                cs_testdata::generate(root).unwrap();
+            });
+            assets.presentation_seed = seed;
+            let id = "meshes/shape_banner.glb".parse().unwrap();
+            let mut geometry = Geometry::load(&mut assets, &id).unwrap();
+            let mut view = View::preview(
+                &Camera::default(),
+                ENTRY_SIZE,
+                Duration::from_secs(7),
+                Default::default(),
+            );
+            view.fixed = fixed;
+            let mut lines = Lines::new(view.clip(), 1 << 20);
+            for _ in 0..3 {
+                geometry
+                    .prepare(&assets, &view, Placement::default(), None, &mut lines)
+                    .unwrap();
+            }
+            geometry.sway_random().clone()
+        };
+        let random = sway(77, false);
+        assert!(random.draws() > 0, "the shape swayed");
+        let mut stream = Pcg32::new(77, (1 << 63) + 8);
+        for _ in 0..random.draws() {
+            stream.next();
+        }
+        assert_eq!(random.clone().next(), stream.next(), "the sway stream");
+        assert_eq!(
+            sway(77, true).draws(),
+            0,
+            "a fixed view leaves the stream as it was"
+        );
+    }
+
+    /// FXR-004 (Q-1688): the zone and gameplay effect runtimes count instance serials on the run's one counter,
+    /// which a zone load never resets: across both runtimes, a change of zone that loads a new zone and a return
+    /// to the first zone, no serial repeats.
+    #[test]
+    fn fxr_004_effect_serials_never_repeat_across_runtimes_and_zones() {
+        let (_folder, mut assets, options) = fixture_assets(|root| {
+            cs_testdata::generate(root).unwrap();
+            // Zone 2 gets an environment of its own, so that it does not share zone 1's world and entering it
+            // loads a new zone with new effect runtimes.
+            std::fs::copy(
+                root.join("environment/synthetic.csenv"),
+                root.join("environment/second.csenv"),
+            )
+            .unwrap();
+            let path = root.join("tables/zones.toml");
+            let zones = std::fs::read_to_string(&path).unwrap();
+            let at = zones.rfind("environment/synthetic.csenv").unwrap();
+            let zones = format!(
+                "{}environment/second.csenv{}",
+                &zones[..at],
+                &zones[at + "environment/synthetic.csenv".len()..]
+            );
+            std::fs::write(&path, zones).unwrap();
+        });
+        let zones = zones_for_release(&assets.resolver, &assets.profile)
+            .unwrap()
+            .unwrap();
+        let (scene, mut camera) = enter_zone_one(&mut assets, options);
+        let mut scene = Some(scene);
+        let mut serials = Vec::new();
+        for id in [1, 2, 1] {
+            WorldScene::enter(
+                &mut scene,
+                &zones,
+                id,
+                &mut assets,
+                &mut camera,
+                WorldEntry {
+                    options,
+                    size: ENTRY_SIZE,
+                    preserve_camera: false,
+                    capture: None,
+                    objects: &[],
+                },
+            )
+            .unwrap();
+            let scene = scene.as_mut().unwrap();
+            assert_eq!(scene.id, id);
+            for _ in 0..2 {
+                serials.extend(scene.zone.effects.reserve_serials());
+            }
+        }
+        let distinct = serials.iter().collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(distinct.len(), serials.len(), "a serial repeated: {serials:?}");
     }
 
     /// A mesh cache with the release's colour pipeline that reads through `loader`.

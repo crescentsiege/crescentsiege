@@ -1543,6 +1543,62 @@ fn ani_050_the_cloak_update_uses_row_0_while_the_draw_uses_the_crowding_row() {
     );
 }
 
+/// ENG-100 (Q-1688): a cloak's simulation draws from the cloak stream (2⁶³ + 7) seeded with the assets'
+/// presentation seed: the same seed simulates the same, another seed otherwise.
+#[test]
+fn eng_100_cloak_simulation_draws_from_the_cloak_stream() {
+    let simulate = |seed| {
+        let (_folder, mut assets, _scene, _camera, _output) = world();
+        assets.presentation_seed = seed;
+        let id = "looks/1.cschr".parse().unwrap();
+        let mut character = Character::load(&mut assets, &id).unwrap();
+        let radius = character.motion_dimensions().1 / 1.1;
+        let fov: f32 = 0.8;
+        let camera = Camera {
+            mode: CameraMode::Orbit,
+            target: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            distance: radius / fov,
+            fov_y_deg: fov.to_degrees(),
+            near: 0.1,
+            far: 10_000.0,
+            ..Camera::default()
+        };
+        let view = View::preview(
+            &camera,
+            PixelSize::new(128, 96),
+            Duration::ZERO,
+            Default::default(),
+        );
+        for _ in 0..20 {
+            character
+                .update_cloak(
+                    &assets,
+                    &view,
+                    Placement::default(),
+                    Movement::Walk,
+                    Duration::from_secs_f32(0.05),
+                )
+                .unwrap();
+        }
+        let randoms = character.cloak_randoms();
+        assert!(!randoms.is_empty(), "the character wears a cloak");
+        for random in randoms {
+            assert!(random.draws() > 0, "the cloak drew");
+            let mut stream = Pcg32::new(seed, (1 << 63) + 7);
+            for _ in 0..random.draws() {
+                stream.next();
+            }
+            assert_eq!(random.clone().next(), stream.next(), "the cloak stream");
+        }
+        character.cloak_positions()
+    };
+    let positions = simulate(5);
+    assert_eq!(simulate(5), positions);
+    assert_ne!(simulate(6), positions, "the cloak follows the seed");
+}
+
 /// Q-1657, ENG-050, ENG-060: with a host's asset manager, every part a character wears is a `part` entry, `ready`
 /// from the next F3 and charged to the `mesh` budget (its GPU buffers and the CPU data it keeps), referenced while
 /// the character lives; a second character wearing the same parts shares their entries. Once both are gone the
@@ -1605,4 +1661,23 @@ fn q_1657_a_characters_parts_are_part_entries_charged_to_the_mesh_budget() {
         assert_eq!(stats.entries(AssetKind::Part, state), 0);
     }
     assert_eq!(stats.charge(Budget::Mesh).charge, 0);
+}
+
+/// ENG-100, FXR-098: the entity scene's event effects choose on FXR-004's client generator (stream 0), seeded with
+/// the assets' presentation seed.
+#[test]
+fn eng_100_event_choices_draw_from_the_client_generator() {
+    let (_folder, mut assets, _scene, _camera, _output) = world();
+    let words = |assets: &mut Assets, seed| {
+        assets.presentation_seed = seed;
+        let mut entities = EntityScene::new(assets);
+        [entities.random.next(), entities.random.next()]
+    };
+    let mut client = Pcg32::new(23, 0);
+    assert_eq!(words(&mut assets, 23), [client.next(), client.next()]);
+    assert_ne!(
+        words(&mut assets, 24),
+        words(&mut assets, 23),
+        "the choices follow the seed"
+    );
 }

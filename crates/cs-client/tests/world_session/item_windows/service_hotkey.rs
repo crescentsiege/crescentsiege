@@ -443,8 +443,9 @@ fn t_iwn_10_service_at_sixty_frames() {
 
     click_at(&mut front, &mut clock, SERVICE, "btn_start", MouseButton::Left);
     assert_eq!(count_text(&front, SERVICE, &["text_prompt"]), "Rolling");
-    let mut random =
-        cs_world::effects::random::Pcg32::new(front.front_time().now.to_bits(), u64::from(SERVICE_ID));
+    // The spin draws from the HUD presentation stream (ENG-100); the session's seed is 0 and nothing
+    // else has drawn from that stream yet.
+    let mut random = cs_world::effects::random::Pcg32::new(0, cs_world::effects::random::streams::HUD);
     let result_rect = window_tree(&front, SERVICE)
         .node(control(&front, SERVICE, "result"))
         .unwrap()

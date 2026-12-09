@@ -71,10 +71,10 @@ async fn ops_tst_046_srv_003_a_stop_file_shuts_the_server_down_and_the_ready_fil
 
     fs::write(&stop_path, "any content").unwrap();
     // Watch the ready file: the moment it is gone, the database must already be closed.
-    let mut checks = 0u32;
+    // A real-time watchdog: the paused clock jumps while the storage thread writes the saves.
+    let watchdog = Instant::now();
     while ready.exists() {
-        checks += 1;
-        assert!(checks < 100_000, "the server did not stop");
+        assert!(watchdog.elapsed() < WATCHDOG, "the server did not stop");
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
     assert!(
@@ -265,10 +265,10 @@ async fn ops_srv_003_a_sigterm_still_waits_out_the_countdown() {
         !run.is_finished() && ready.exists(),
         "the server stopped before its countdown ended"
     );
-    let mut checks = 0u32;
+    // A real-time watchdog: the paused clock jumps while the storage thread writes the saves.
+    let watchdog = Instant::now();
     while ready.exists() {
-        checks += 1;
-        assert!(checks < 100_000, "the server did not stop");
+        assert!(watchdog.elapsed() < WATCHDOG, "the server did not stop");
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
     assert!(

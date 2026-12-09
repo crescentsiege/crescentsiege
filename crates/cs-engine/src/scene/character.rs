@@ -27,6 +27,7 @@ use cs_world::animation::{
 use cs_world::character_runtime::cloak::{CloakFrame, CloakSimulation, Movement};
 use cs_world::character_runtime::lod::{self, LodInput, LodPass, LodSelection};
 use cs_world::character_runtime::plug::{self, TrailSettings};
+use cs_world::effects::random::{Pcg32, streams};
 use cs_world::effects::{
     EffectSettings, Primitive,
     attach::EffectPlugInstance,
@@ -554,7 +555,8 @@ struct AttachmentSlot {
     cloak_dressed: bool,
     cloak_colour: [f32; 3],
     attachment: Attachment,
-    seed: u64,
+    /// The cloak simulation's draws (ENG-100's cloak stream, CHR-040 to CHR-043).
+    cloak_random: Pcg32,
     visuals: WeaponVisuals,
     glow_mesh: Option<GlowMesh>,
     glow: Option<GlowInstance>,
@@ -593,7 +595,6 @@ impl AttachmentSlot {
         assets: &mut Assets,
         entry: &OutfitPlug,
         skeleton: &Skeleton,
-        seed: u64,
         dressed: bool,
         live: bool,
     ) -> Result<Option<Self>> {
@@ -717,7 +718,7 @@ impl AttachmentSlot {
             cloak_dressed: entry.cloak.is_some(),
             cloak_colour,
             attachment,
-            seed,
+            cloak_random: Pcg32::new(assets.presentation_seed, streams::CLOAK),
             visuals: entry.visuals,
             glow_mesh,
             glow: None,
@@ -968,10 +969,9 @@ impl Character {
         }
         let plugs = order
             .into_iter()
-            .enumerate()
-            .map(|(i, slot)| {
+            .map(|slot| {
                 let load = |assets: &mut Assets, entry| {
-                    AttachmentSlot::load(assets, entry, skeleton, i as u64 + 1, outfit.is_some(), asynchronous)
+                    AttachmentSlot::load(assets, entry, skeleton, outfit.is_some(), asynchronous)
                 };
                 let Some(entry) = plug_ids.get(&slot) else {
                     return Ok((slot, None));
@@ -2106,9 +2106,9 @@ impl Character {
                 && plug.enabled
                 && let Attachment::Cloak(cloak) = &mut plug.attachment
             {
-                let seed = &mut plug.seed;
+                let random = &mut plug.cloak_random;
                 cloak.with_dependent_mut(|_, simulation| -> Result<()> {
-                    simulation.advance(frame, &mut || random_word(seed))?;
+                    simulation.advance(frame, &mut || random.word64())?;
                     Ok(())
                 })?;
             }
@@ -2181,6 +2181,18 @@ impl Character {
             .filter_map(|(_, plug)| match &plug.as_ref()?.attachment {
                 Attachment::Cloak(cloak) => Some(cloak.borrow_dependent().positions().to_vec()),
                 _ => None,
+            })
+            .collect()
+    }
+
+    /// Each cloak's simulation generator (ENG-100's cloak stream), in plug order.
+    #[cfg(test)]
+    pub(crate) fn cloak_randoms(&self) -> Vec<Pcg32> {
+        self.plugs
+            .iter()
+            .filter_map(|(_, plug)| {
+                let plug = plug.as_ref()?;
+                matches!(plug.attachment, Attachment::Cloak(_)).then(|| plug.cloak_random.clone())
             })
             .collect()
     }
@@ -2617,10 +2629,10 @@ impl CharacterFrame<'_, '_> {
                         if view.elapsed.is_zero() || bind_joints.is_some() {
                             return Ok(());
                         }
-                        let mut seed = plug.seed;
-                        simulation.advance(frame, &mut || random_word(&mut seed))?;
+                        let mut random = plug.cloak_random.clone();
+                        simulation.advance(frame, &mut || random.word64())?;
                     } else {
-                        simulation.advance(frame, &mut || random_word(&mut plug.seed))?;
+                        simulation.advance(frame, &mut || plug.cloak_random.word64())?;
                     }
                     Ok(())
                 })?;
@@ -3001,11 +3013,6 @@ fn character_bounds(skeleton: &Skeleton, parts: &Slots<Part>, scale: [f32; 3]) -
         }
     }
     transformed_bounds(bounds, Mat4::from_scale(scale.into()))
-}
-
-fn random_word(seed: &mut u64) -> u64 {
-    *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-    *seed
 }
 
 /// The previous draw's detail level and current displayed skin pose.

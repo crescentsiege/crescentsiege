@@ -3,6 +3,7 @@
 mod audit;
 mod hash_pool;
 mod rates;
+mod returning;
 mod sessions;
 mod tickets;
 
@@ -10,7 +11,7 @@ use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cs_proto::{CreateAccountReason, LoginFail, LoginFailReason};
 use cs_storage::{
@@ -22,8 +23,9 @@ use tracing::{info, warn};
 use zeroize::Zeroizing;
 
 use self::audit::LoginAudit;
-use self::hash_pool::{HashError, HashPool};
+use self::hash_pool::{HashError, HashPool, Source};
 use self::rates::Rates;
+use self::returning::{RETURNING_CAPACITY, RETURNING_WINDOW, ReturningSources};
 use crate::config::LoginConfig;
 
 pub use self::sessions::{ExistingSession, SessionLease, SessionRegistry};
@@ -39,6 +41,8 @@ pub(crate) struct LoginService {
     pub(crate) tickets: Arc<TicketStore>,
     maintenance: AtomicBool,
     pool: HashPool,
+    /// Sources with a successful login in the last 24 h, which may take the reserved hash slots.
+    returning: ReturningSources,
     rates: Arc<Rates>,
     audit: LoginAudit,
     pub(crate) bans: broadcast::Sender<BanEvent>,
@@ -85,6 +89,7 @@ impl LoginService {
         let pool = HashPool::new(
             config.hash_threads,
             config.hash_queue_capacity,
+            config.hash_reserved,
             config.hash_jobs_per_ip,
         )?;
         let tickets = Arc::new(TicketStore::new(lifetime, config.ticket_capacity));
@@ -98,7 +103,26 @@ impl LoginService {
             audit: LoginAudit::default(),
             bans: broadcast::channel(BAN_EVENT_CAPACITY).0,
             pool,
+            returning: ReturningSources::new(RETURNING_WINDOW, RETURNING_CAPACITY),
         })
+    }
+
+    /// The IP group that `ip` hashes under, and whether it may take a reserved slot (ACC-003).
+    fn hash_source(&self, ip: IpAddr) -> (IpAddr, Source) {
+        let group = self.rates.ip_group(ip);
+        (group, self.returning.source(group, Instant::now()))
+    }
+
+    /// Hold or release the password hashing threads (ACC-003 tests).
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn hold_hashing_for_test(&self, held: bool) {
+        self.pool.hold_for_test(held);
+    }
+
+    /// Password jobs admitted and not yet finished (ACC-003 tests).
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn hash_jobs_for_test(&self) -> usize {
+        self.pool.jobs_for_test()
     }
 
     pub(crate) fn set_maintenance(&self, active: bool) {
@@ -136,10 +160,12 @@ impl LoginService {
             return result;
         }
         let config = self.config.password_hash;
-        let group = self.rates.ip_group(ip);
+        let (group, source) = self.hash_source(ip);
         let (verified, password) = self
             .pool
-            .submit(group, move || Ok((verify(stored, &password, &config)?, password)))
+            .submit(group, source, move || {
+                Ok((verify(stored, &password, &config)?, password))
+            })
             .map_err(hash_failure)?
             .await
             .map_err(hash_failure)?;
@@ -167,7 +193,7 @@ impl LoginService {
                     .map_err(storage_read_failure)?;
                 let still_valid = self
                     .pool
-                    .submit(group, move || {
+                    .submit(group, source, move || {
                         latest
                             .as_ref()
                             .map_or(Ok(false), |hash| password::verify(&password, hash))
@@ -209,11 +235,10 @@ impl LoginService {
             return Err(login_failure(LoginFailReason::BadCredentials));
         }
         let config = self.config.password_hash;
+        let (group, source) = self.hash_source(ip);
         let hash = self
             .pool
-            .submit(self.rates.ip_group(ip), move || {
-                password::hash(&password, &config)
-            })
+            .submit(group, source, move || password::hash(&password, &config))
             .map_err(hash_failure)?
             .await
             .map_err(hash_failure)?;
@@ -271,6 +296,8 @@ impl LoginService {
             .map_err(storage_enqueue_failure)?
             .await
             .map_err(storage_read_failure)?;
+        // ACC-003 (Q-1685): the source may now take the reserved hash slots for 24 h.
+        self.returning.record(self.rates.ip_group(ip), Instant::now());
         Ok((current, time))
     }
 
@@ -370,9 +397,11 @@ impl LoginService {
             return Reason::RateLimited;
         };
         let config = self.config.password_hash;
-        let result = match self.pool.submit(self.rates.ip_group(ip), move || {
-            password::hash(&password, &config)
-        }) {
+        let (group, source) = self.hash_source(ip);
+        let result = match self
+            .pool
+            .submit(group, source, move || password::hash(&password, &config))
+        {
             Ok(result) => result,
             Err(error) => {
                 if !matches!(error, HashError::Busy) {
