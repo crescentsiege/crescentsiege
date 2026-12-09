@@ -49,13 +49,21 @@
 //! `limit` has no entry, so its load is never handed over: the cache fails it unread. A more urgent request records
 //! its class on the entry whether or not its load has started (ENG-067).
 //!
+//! An asset that names other assets requests them as its dependencies ([`Request::dependency_of`], ENG-053): each
+//! such request has the parent entry's class, and the manager records which entry names which until either is
+//! released. A request that would close a dependency cycle (an asset naming itself, directly or through its
+//! dependencies) or put an asset deeper than [`MAX_DEPENDENCY_DEPTH`] below a root is refused: its handle fails with
+//! `dependency` and has no entry, so no entry ever holds itself. Every entry on such a cycle that has not finished
+//! fails with `dependency` too; a chain too deep fails only the refused request. Any other failure of a dependency
+//! does not fail its parent: the parent's holder shows the dependency's stand-in (ENG-056).
+//!
 //! [`AssetManager::release_unreferenced`] releases every unreferenced entry at once, whatever its keep time: the
 //! client calls it on entering a zone, once the new zone set is requested, and on leaving the world (ENG-075,
 //! ENG-076).
 
 use std::{
     any::Any,
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fmt,
     marker::PhantomData,
     sync::{
@@ -81,6 +89,10 @@ pub const MIB: u64 = 1 << 20;
 
 /// The shortest gap between two over-budget warnings of one budget, and between two `limit` lines (ENG-065).
 pub const WARN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The deepest chain of dependencies an asset may have (ENG-053): a root asset, its dependencies at depth 1, theirs
+/// at depth 2, and so on to depth 16. A request that would put a dependency at depth 17 is refused with `dependency`.
+pub const MAX_DEPENDENCY_DEPTH: usize = 16;
 
 /// An entry's state (ENG-051).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -602,6 +614,9 @@ pub struct Request {
     /// The asset prepared for streaming (ENG-060: `music` and streamed ambience): an entry of its own, charged to
     /// the `stream` budget whatever its kind ([`Self::budget`]).
     pub streamed: bool,
+    /// The asset that names this one, when it is requested as that asset's dependency ([`Self::dependency_of`],
+    /// ENG-053).
+    pub parent: Option<(AssetId, AssetKind)>,
 }
 
 impl Request {
@@ -615,7 +630,18 @@ impl Request {
             group: None,
             keep: Duration::ZERO,
             streamed: false,
+            parent: None,
         }
+    }
+
+    /// Asks for the asset as a dependency of `parent` as `parent_kind`, the asset that names it (ENG-053): while the
+    /// parent has an entry, the request has the parent entry's class, and the manager records that the parent names
+    /// it. A request that would close a dependency cycle (an asset naming itself, directly or through its
+    /// dependencies) or put the asset deeper than [`MAX_DEPENDENCY_DEPTH`] below a root is refused with
+    /// `dependency` ([`AssetManager::request`]).
+    pub fn dependency_of(mut self, parent: AssetId, parent_kind: AssetKind) -> Self {
+        self.parent = Some((parent, parent_kind));
+        self
     }
 
     /// Asks for the asset prepared for streaming (ENG-060): music and ambience streams. Its entry is not the one a
@@ -980,6 +1006,10 @@ struct Inner {
     /// Requests refused with `limit` since the last `limit` line, and when that line was.
     limit_refused: u64,
     last_limit_line: Option<Duration>,
+    /// ENG-053: the entries each entry names, as its dependencies' requests said ([`Request::dependency_of`]), and
+    /// the entries that name each entry. Never a cycle: a request that would close one is refused.
+    depends: HashMap<u64, BTreeSet<u64>>,
+    dependents: HashMap<u64, BTreeSet<u64>>,
 }
 
 impl Inner {
@@ -1035,31 +1065,243 @@ impl Inner {
     /// this session (ENG-055), and queued so that the next F3 tells its waiters (ENG-051).
     fn fail(&mut self, cell: &Arc<Cell>, failure: Failure) {
         self.note_failure(&cell.id, failure.reason);
-        if self.logged.insert(cell.id.clone()) {
-            let Failure { reason, detail } = &failure;
-            if *reason == Reason::Hash {
-                tracing::warn!(
-                    asset = %cell.id,
-                    kind = %cell.kind,
-                    %reason,
-                    %detail,
-                    "asset could not load; the launcher's verify files can repair damaged content"
-                );
-            } else {
-                tracing::warn!(asset = %cell.id, kind = %cell.kind, %reason, %detail, "asset could not load");
-            }
-        }
+        self.log_failure(&cell.id, cell.kind, &failure);
         let _ = cell.failure.set(failure);
         self.set_state(cell, AssetState::Failed);
         self.finished.push(Arc::clone(cell));
+    }
+
+    /// Logs `failure` of `id` as `kind` if it is the first failure of `id` this session (ENG-055).
+    fn log_failure(&mut self, id: &AssetId, kind: AssetKind, failure: &Failure) {
+        if !self.logged.insert(id.clone()) {
+            return;
+        }
+        let Failure { reason, detail } = failure;
+        if *reason == Reason::Hash {
+            tracing::warn!(
+                asset = %id,
+                %kind,
+                %reason,
+                %detail,
+                "asset could not load; the launcher's verify files can repair damaged content"
+            );
+        } else {
+            tracing::warn!(asset = %id, %kind, %reason, %detail, "asset could not load");
+        }
+    }
+
+    /// A failed cell for `request` that has no entry: told to its waiters at the next F3, like any failure found in a
+    /// request (ENG-051, Q-1653), but not counted among the entries. It is listed at that F3 too, unless the request's
+    /// ID and kind have an entry (a dependency refused for closing a cycle or a chain too deep, ENG-053): the change
+    /// list names entries, and that entry did not change by this refusal.
+    fn refused(&mut self, request: &Request, failure: Failure) -> Arc<Cell> {
+        let entry = self.next_entry;
+        self.next_entry += 1;
+        let cell = Cell {
+            entry,
+            id: request.id.clone(),
+            kind: request.kind,
+            state: AtomicU8::new(AssetState::Failed as u8),
+            value: OnceLock::new(),
+            failure: OnceLock::new(),
+            waiters: Mutex::new(Vec::new()),
+            told: AtomicBool::new(false),
+        };
+        let _ = cell.failure.set(failure);
+        let cell = Arc::new(cell);
+        let key = (request.id.clone(), request.kind, request.streamed);
+        if !self.entries.contains_key(&key) {
+            self.pending.push(Change {
+                id: cell.id.clone(),
+                kind: cell.kind,
+                state: AssetState::Failed,
+            });
+        }
+        self.finished.push(Arc::clone(&cell));
+        cell
+    }
+
+    /// The holder of a failed cell that has no entry ([`Self::refused`]).
+    fn holder_of(&self, cell: Arc<Cell>) -> Arc<Holder> {
+        Arc::new(Holder {
+            cell,
+            dropped: self.dropped.0.clone(),
+        })
+    }
+
+    /// ENG-053: checks a request made as a dependency of another asset ([`Request::dependency_of`]) before it shares
+    /// or makes an entry. While the parent has an entry, the request takes the parent entry's class. `Ok` with the
+    /// parent's entry, whose naming of the requested entry [`Self::depend`] records once the request has its entry;
+    /// `Ok(None)` for a request with no parent, or whose parent has no entry (nothing to record). `Err` with a failed
+    /// cell that has no entry, reason `dependency`, when the request would close a dependency cycle (the asset is the
+    /// parent, or names the parent directly or through its dependencies) or make a chain deeper than
+    /// [`MAX_DEPENDENCY_DEPTH`]. For a cycle, every entry on it that has not finished fails with `dependency` as
+    /// well; an entry already `ready` stays ready (its holders have it), and the refused request makes no handle on
+    /// the cycle, so no entry ends up holding itself. A chain too deep fails only the refused request, counted and
+    /// logged under the requested ID: the parent keeps a failed dependency (ENG-056) and does not fail.
+    fn check_dependency(&mut self, request: &mut Request) -> Result<Option<u64>, Arc<Cell>> {
+        let Some((parent_id, parent_kind)) = request.parent.clone() else {
+            return Ok(None);
+        };
+        let parent_key = (parent_id.clone(), parent_kind, false);
+        let child_key = (request.id.clone(), request.kind, request.streamed);
+        let parent = self
+            .entries
+            .get(&parent_key)
+            .map(|slot| (slot.cell.entry, slot.class));
+        let child = self.entries.get(&child_key).map(|slot| slot.cell.entry);
+        let cycle = |detail: String| Failure::new(Reason::Dependency, detail);
+        if parent_key == child_key {
+            let failure = cycle(format!("{parent_id} names itself as a dependency"));
+            if let Some((parent, _)) = parent {
+                self.fail_unfinished(parent, failure.clone());
+            }
+            return Err(self.refused(request, failure));
+        }
+        let Some((parent, class)) = parent else {
+            return Ok(None);
+        };
+        request.class = class;
+        if let Some(child) = child {
+            if self
+                .depends
+                .get(&parent)
+                .is_some_and(|named| named.contains(&child))
+            {
+                return Ok(Some(parent));
+            }
+            let on_cycle = self.between(child, parent);
+            if !on_cycle.is_empty() {
+                let failure = cycle(format!(
+                    "{parent_id} and {} name each other through a dependency cycle of {} assets",
+                    request.id,
+                    on_cycle.len()
+                ));
+                for entry in on_cycle {
+                    self.fail_unfinished(entry, failure.clone());
+                }
+                return Err(self.refused(request, failure));
+            }
+        }
+        let depth = self.depth(parent) + 1 + child.map_or(0, |child| self.height(child));
+        if depth > MAX_DEPENDENCY_DEPTH {
+            let failure = Failure::new(
+                Reason::Dependency,
+                format!(
+                    "{}: requested by {parent_id}, a chain of dependencies {depth} deep, deeper than \
+                     {MAX_DEPENDENCY_DEPTH}",
+                    request.id
+                ),
+            );
+            self.note_failure(&request.id, Reason::Dependency);
+            self.log_failure(&request.id, request.kind, &failure);
+            return Err(self.refused(request, failure));
+        }
+        Ok(Some(parent))
+    }
+
+    /// ENG-053: records that `parent`'s entry names `child`'s, once the request made as its dependency has its
+    /// entry. A request that has none (refused with `limit`) records nothing.
+    fn depend(&mut self, parent: u64, child: u64) {
+        if !self.keys.contains_key(&parent) || !self.keys.contains_key(&child) {
+            return;
+        }
+        self.depends.entry(parent).or_default().insert(child);
+        self.dependents.entry(child).or_default().insert(parent);
+    }
+
+    /// The entries on every chain of recorded dependencies from `from` down to `to`, both included; empty when `from`
+    /// does not lead to `to`. With `to` naming `from`, they are the entries of the cycle that naming would close.
+    fn between(&self, from: u64, to: u64) -> BTreeSet<u64> {
+        let below = Self::closure(&self.depends, from);
+        let above = Self::closure(&self.dependents, to);
+        below.intersection(&above).copied().collect()
+    }
+
+    /// `start` and every entry `links` lead to from it.
+    fn closure(links: &HashMap<u64, BTreeSet<u64>>, start: u64) -> BTreeSet<u64> {
+        let mut seen = BTreeSet::from([start]);
+        let mut next = vec![start];
+        while let Some(entry) = next.pop() {
+            for &linked in links.get(&entry).into_iter().flatten() {
+                if seen.insert(linked) {
+                    next.push(linked);
+                }
+            }
+        }
+        seen
+    }
+
+    /// How deep `entry` is: the longest chain of recorded dependencies from an entry nothing names down to it.
+    fn depth(&self, entry: u64) -> usize {
+        Self::longest(&self.dependents, entry, &mut HashMap::new())
+    }
+
+    /// How deep `entry`'s own dependencies go: the longest chain of recorded dependencies below it.
+    fn height(&self, entry: u64) -> usize {
+        Self::longest(&self.depends, entry, &mut HashMap::new())
+    }
+
+    /// The longest chain of `links` from `entry`, in links. The recorded dependencies have no cycle, so this ends.
+    fn longest(links: &HashMap<u64, BTreeSet<u64>>, entry: u64, known: &mut HashMap<u64, usize>) -> usize {
+        if let Some(&length) = known.get(&entry) {
+            return length;
+        }
+        let length = links
+            .get(&entry)
+            .into_iter()
+            .flatten()
+            .map(|&linked| Self::longest(links, linked, known) + 1)
+            .max()
+            .unwrap_or(0);
+        known.insert(entry, length);
+        length
+    }
+
+    /// Fails `entry` with `failure` if it has not finished (ENG-053: an entry on a dependency cycle), cancelling its
+    /// load. An external entry's load is its holder's and goes on; its end, reported later, changes nothing.
+    fn fail_unfinished(&mut self, entry: u64, failure: Failure) {
+        let Some(slot) = self.keys.get(&entry).and_then(|key| self.entries.get_mut(key)) else {
+            return;
+        };
+        if !matches!(slot.cell.state(), AssetState::Queued | AssetState::Loading) {
+            return;
+        }
+        let cell = Arc::clone(&slot.cell);
+        if !slot.external {
+            if let Some(task) = slot.task.take() {
+                self.loads.remove(&task);
+                self.tasks.cancel(task);
+            }
+            self.held.retain(|held| held.entry != entry);
+        }
+        self.fail(&cell, failure);
+    }
+
+    /// Forgets the dependencies `entry` names and is named by, when it is released.
+    fn forget_dependencies(&mut self, entry: u64) {
+        for child in self.depends.remove(&entry).into_iter().flatten() {
+            if let Some(parents) = self.dependents.get_mut(&child) {
+                parents.remove(&entry);
+                if parents.is_empty() {
+                    self.dependents.remove(&child);
+                }
+            }
+        }
+        for parent in self.dependents.remove(&entry).into_iter().flatten() {
+            if let Some(children) = self.depends.get_mut(&parent) {
+                children.remove(&entry);
+                if children.is_empty() {
+                    self.depends.remove(&parent);
+                }
+            }
+        }
     }
 
     /// A request for a new entry beyond `assets.max_entries` (ENG-065): a failed handle with no entry, counted as a
     /// `limit` failure. Refusals are logged at most once per [`WARN_INTERVAL`], each line with the count since the
     /// last. Like any failure found in a request, the next F3 lists it and tells its waiters (ENG-051, Q-1653).
     fn refuse_over_limit(&mut self, request: &Request) -> Arc<Cell> {
-        let entry = self.next_entry;
-        self.next_entry += 1;
         let max_entries = self.config.max_entries;
         let failure = Failure::new(
             Reason::Limit,
@@ -1084,26 +1326,8 @@ impl Inner {
             self.last_limit_line = Some(self.now);
             self.limit_lines += 1;
         }
-        let cell = Cell {
-            entry,
-            id: request.id.clone(),
-            kind: request.kind,
-            state: AtomicU8::new(AssetState::Failed as u8),
-            value: OnceLock::new(),
-            failure: OnceLock::new(),
-            waiters: Mutex::new(Vec::new()),
-            told: AtomicBool::new(false),
-        };
-        let _ = cell.failure.set(failure);
-        let cell = Arc::new(cell);
         // Listed, not counted among the entries: it has none.
-        self.pending.push(Change {
-            id: cell.id.clone(),
-            kind: cell.kind,
-            state: AssetState::Failed,
-        });
-        self.finished.push(Arc::clone(&cell));
-        cell
+        self.refused(request, failure)
     }
 
     /// Marks the entries whose last handle was dropped as unreferenced (ENG-050), in the order of the drops.
@@ -1178,6 +1402,7 @@ impl Inner {
             return false;
         };
         self.keys.remove(&entry);
+        self.forget_dependencies(entry);
         self.unreferenced.remove(&unreferenced.order);
         self.held.retain(|held| held.entry != entry);
         if let Some(task) = slot.task {
@@ -1618,6 +1843,8 @@ impl AssetManager {
                 limit_lines: 0,
                 limit_refused: 0,
                 last_limit_line: None,
+                depends: HashMap::new(),
+                dependents: HashMap::new(),
             })),
         }
     }
@@ -1650,11 +1877,26 @@ impl AssetManager {
     /// raises the load to its class and sort key when it is more urgent; a load that has started keeps its own
     /// (Q-1648), and a held load raised to `blocking` or `high` goes ahead (Q-1652). A failure here is not told to
     /// waiters inside the request: the next F3 lists it and tells the waiters of every handle of the entry, the
-    /// returned one's included (ENG-051, Q-1653).
-    pub fn request<T: Any + Send + Sync>(&self, request: Request, reader: &Reader<T>) -> Handle<T> {
+    /// returned one's included (ENG-051, Q-1653). A request made as another asset's dependency
+    /// ([`Request::dependency_of`]) has the parent entry's class, and one that would close a dependency cycle or make
+    /// a chain deeper than [`MAX_DEPENDENCY_DEPTH`] is refused with `dependency`, the entries on such a cycle that
+    /// have not finished failing with it too (ENG-053).
+    pub fn request<T: Any + Send + Sync>(&self, mut request: Request, reader: &Reader<T>) -> Handle<T> {
         let mut inner = self.lock();
+        let parent = match inner.check_dependency(&mut request) {
+            Ok(parent) => parent,
+            Err(cell) => {
+                return Handle {
+                    holder: inner.holder_of(cell),
+                    _value: PhantomData,
+                };
+            }
+        };
         let key = (request.id.clone(), request.kind, request.streamed);
         if let Some(holder) = inner.share(&key, &request) {
+            if let Some(parent) = parent {
+                inner.depend(parent, holder.cell.entry);
+            }
             return Handle {
                 holder,
                 _value: PhantomData,
@@ -1669,6 +1911,9 @@ impl AssetManager {
                 };
             }
         };
+        if let Some(parent) = parent {
+            inner.depend(parent, holder.cell.entry);
+        }
         let cell = Arc::clone(&holder.cell);
         let entry = cell.entry;
         let budget = request.budget();
@@ -1707,11 +1952,27 @@ impl AssetManager {
     /// none yet, stays with the entry until it is released and is then dropped on the frame thread: the texture's
     /// slot, which frees its GPU texture, or the mesh's, which frees its GPU buffers. Returns the handle and whether
     /// the request made a new entry, whose end the holder reports with [`Self::finish_external`]. A new entry beyond
-    /// `assets.max_entries` fails at once with `limit` (ENG-065) and is not new.
-    pub fn request_external(&self, request: Request, keeper: Keeper) -> (Handle<()>, bool) {
+    /// `assets.max_entries` fails at once with `limit` (ENG-065) and is not new. A request made as another asset's
+    /// dependency is checked as [`Self::request`] checks it (ENG-053); a refused one drops `keeper` and is not new.
+    pub fn request_external(&self, mut request: Request, keeper: Keeper) -> (Handle<()>, bool) {
         let mut inner = self.lock();
+        let parent = match inner.check_dependency(&mut request) {
+            Ok(parent) => parent,
+            Err(cell) => {
+                let handle = Handle {
+                    holder: inner.holder_of(cell),
+                    _value: PhantomData,
+                };
+                drop(inner);
+                drop(keeper);
+                return (handle, false);
+            }
+        };
         let key = (request.id.clone(), request.kind, request.streamed);
         if let Some(holder) = inner.share(&key, &request) {
+            if let Some(parent) = parent {
+                inner.depend(parent, holder.cell.entry);
+            }
             if let Some(slot) = inner.entries.get_mut(&key)
                 && slot.keeper.is_none()
             {
@@ -1727,6 +1988,9 @@ impl AssetManager {
             Ok(holder) => (holder, true),
             Err(holder) => (holder, false),
         };
+        if let Some(parent) = parent {
+            inner.depend(parent, holder.cell.entry);
+        }
         let handle = Handle {
             holder,
             _value: PhantomData,

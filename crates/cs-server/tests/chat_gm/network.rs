@@ -563,6 +563,13 @@ async fn gm_and_update<T>(
 
 #[tokio::test]
 async fn t_gm_01_and_t_ses_04_command_levels_effects_and_audit() {
+    // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::t_gm_01_and_t_ses_04_command_levels_effects_and_audit"
+    )) {
+        return;
+    }
     let audit = Audit::default();
     let commands = async {
         use GmLevel::{Administrator, GameMaster, Helper, Player as Regular};
@@ -1385,6 +1392,13 @@ async fn gm_002_acc_007_demotion_clears_overrides_before_and_during_transfer() {
 
 #[tokio::test]
 async fn nqs_110_clock_checkpoint_retries_after_busy_storage() {
+    // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::nqs_110_clock_checkpoint_retries_after_busy_storage"
+    )) {
+        return;
+    }
     let release = release(None);
     let (_work, _, mut config, tls) = fixture_with_toml(&release, "");
     config.storage.busy_timeout = Duration::from_millis(25);
@@ -1433,6 +1447,13 @@ async fn t_css_18_social_gm_levels_effects_and_audit() {
     };
     use cs_server::clans::api::ClanRelation;
 
+    // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::t_css_18_social_gm_levels_effects_and_audit"
+    )) {
+        return;
+    }
     let audit = Audit::default();
     let release = build_synthetic_release(ReleaseOverrides {
         profile_values: Some(("social", "[clans.symbol]\nsize=[8,8]")),
@@ -1849,6 +1870,13 @@ const GM_TABLE: &[GmRow] = &[
 #[tokio::test]
 async fn t_gm_01_every_command_level_parse_failure_and_higher_target() {
     use GmLevel::{Administrator, GameMaster, Helper, Player as Regular};
+    // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::t_gm_01_every_command_level_parse_failure_and_higher_target"
+    )) {
+        return;
+    }
     const UNKNOWN: &str = "unknown command";
     let audit = Audit::default();
     let expected = async {

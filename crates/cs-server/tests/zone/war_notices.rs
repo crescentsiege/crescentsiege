@@ -303,6 +303,13 @@ async fn operator_notice_reaches_two_residents() {
 
 #[tokio::test]
 async fn operator_war_commands_share_state_and_gm_list() {
+    // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::operator_war_commands_share_state_and_gm_list"
+    )) {
+        return;
+    }
     let release = war_release();
     let (_work, config_file, config, tls) = fixture(&release);
     seed(&config, &["Guide", "Visitor", "Scout"]);

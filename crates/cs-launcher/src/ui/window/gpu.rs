@@ -379,6 +379,13 @@ mod tests {
 
     #[test]
     fn lch_044_surface_acquisition_reports_each_failure_and_selects_recovery() {
+        // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+        if !crate::test_process::alone(concat!(
+            module_path!(),
+            "::lch_044_surface_acquisition_reports_each_failure_and_selects_recovery"
+        )) {
+            return;
+        }
         let (subscriber, log) = build_subscriber(&LogSettings {
             console: false,
             ..Default::default()
@@ -403,6 +410,13 @@ mod tests {
 
     #[test]
     fn lch_044_uncaptured_gpu_error_is_logged_and_marks_device_failed() {
+        // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+        if !crate::test_process::alone(concat!(
+            module_path!(),
+            "::lch_044_uncaptured_gpu_error_is_logged_and_marks_device_failed"
+        )) {
+            return;
+        }
         let failed = AtomicBool::new(false);
         let (subscriber, log) = build_subscriber(&LogSettings {
             console: false,

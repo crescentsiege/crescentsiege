@@ -193,6 +193,57 @@ pub struct Traits {
     pub platform: bool,
 }
 
+/// The clock of the entity fades and scale transitions (ENG-022, Q-1678): the frame time less the time lost to
+/// clamped frames, so that it advances by each frame's clamped dt. Frame times are mapped onto it: a stamp at or
+/// after the current frame keeps its distance from it; one inside the current frame advances by at most the
+/// frame's clamped dt from the previous frame; an earlier one keeps the previous frame's offset. Until a clamped
+/// frame it is the frame time itself.
+#[derive(Debug, Clone, Copy, Default)]
+struct FadeClock {
+    /// The current frame's time, once a frame has begun.
+    frame: Option<f64>,
+    previous: f64,
+    /// The time lost to clamped frames up to the current frame and up to the previous one.
+    lost: f64,
+    previous_lost: f64,
+}
+
+impl FadeClock {
+    fn begin_frame(&mut self, now: f64, dt: f32, clamped: bool) {
+        match self.frame {
+            Some(frame) if now == frame => return,
+            Some(frame) if now > frame => {
+                self.previous = frame;
+                self.previous_lost = self.lost;
+                if clamped && dt.is_finite() {
+                    self.lost += (now - frame - f64::from(dt)).max(0.0);
+                }
+            }
+            _ => {
+                self.previous = now;
+                self.previous_lost = self.lost;
+            }
+        }
+        self.frame = Some(now);
+    }
+
+    /// Maps a frame-time stamp onto the clock.
+    fn at(&self, now: f64) -> f64 {
+        let Some(frame) = self.frame else {
+            return now;
+        };
+        if now >= frame || self.lost == self.previous_lost {
+            now - self.lost
+        } else if now >= self.previous {
+            let previous = self.previous - self.previous_lost;
+            (previous + (now - self.previous)).min(frame - self.lost)
+        } else {
+            now - self.previous_lost
+        }
+    }
+}
+
+/// A linear fade or scale transition, timed on the [`FadeClock`].
 #[derive(Debug, Clone, Copy)]
 struct Fade {
     from: f32,
@@ -202,29 +253,39 @@ struct Fade {
 }
 
 impl Fade {
-    fn new(from: f32, to: f32, start: f64, duration: f32) -> Self {
+    fn new(from: f32, to: f32, clock: &FadeClock, now: f64, duration: f32) -> Self {
         Self {
             from,
             to,
-            start,
+            start: clock.at(now),
             duration,
         }
     }
 
     fn fixed(value: f32) -> Self {
-        Self::new(value, value, 0.0, 0.0)
+        Self {
+            from: value,
+            to: value,
+            start: 0.0,
+            duration: 0.0,
+        }
     }
 
-    fn at(self, now: f64) -> f32 {
-        if self.done(now) {
+    fn at(self, clock: &FadeClock, now: f64) -> f32 {
+        let time = clock.at(now);
+        if self.done_at(time) {
             return self.to;
         }
-        let progress = ((now - self.start) / f64::from(self.duration)).max(0.0) as f32;
+        let progress = ((time - self.start) / f64::from(self.duration)).max(0.0) as f32;
         self.from + (self.to - self.from) * progress
     }
 
-    fn done(self, now: f64) -> bool {
-        now >= self.start + f64::from(self.duration)
+    fn done(self, clock: &FadeClock, now: f64) -> bool {
+        self.done_at(clock.at(now))
+    }
+
+    fn done_at(self, time: f64) -> bool {
+        time >= self.start + f64::from(self.duration)
     }
 }
 
@@ -257,9 +318,9 @@ pub struct StatusEffect {
     pub joint: Option<usize>,
 }
 
-fn transition(from: f32, to: f32, rate: f32, now: f64) -> Fade {
+fn transition(from: f32, to: f32, rate: f32, clock: &FadeClock, now: f64) -> Fade {
     if rate > 0.0 {
-        Fade::new(from, to, now, (from - to).abs() / rate)
+        Fade::new(from, to, clock, now, (from - to).abs() / rate)
     } else {
         Fade::fixed(to)
     }
@@ -318,6 +379,8 @@ pub struct Entity {
     status_stunned: bool,
     attack_rate: f32,
     npc_attack_while_moving: NpcAttackWhileMoving,
+    /// The store's fade clock as of the current frame.
+    clock: FadeClock,
 }
 
 #[derive(Debug)]
@@ -405,19 +468,19 @@ impl Entity {
     }
 
     fn hidden_term(&self, now: f64) -> f32 {
-        1.0 + (self.hidden_value() - 1.0) * self.hidden.at(now)
+        1.0 + (self.hidden_value() - 1.0) * self.hidden.at(&self.clock, now)
     }
 
     pub fn draw_scale(&self, now: f64) -> f32 {
-        self.traits.scale * self.form_scale.at(now) * self.status_scale(now)
+        self.traits.scale * self.form_scale.at(&self.clock, now) * self.status_scale(now)
     }
 
     pub fn status_scale(&self, now: f64) -> f32 {
-        self.status_scale.at(now)
+        self.status_scale.at(&self.clock, now)
     }
 
     pub fn form_scale(&self, now: f64) -> f32 {
-        self.form_scale.at(now)
+        self.form_scale.at(&self.clock, now)
     }
 
     fn set_loaded_dimensions(&mut self, dimensions: LookDimensions, now: f64) {
@@ -433,7 +496,7 @@ impl Entity {
 
     fn refresh_dimensions(&mut self, now: f64) {
         if let Some((dimensions, form_scale)) = self.loaded_dimensions {
-            let scale = self.form_scale.at(now) / form_scale * self.status_scale(now);
+            let scale = self.form_scale.at(&self.clock, now) / form_scale * self.status_scale(now);
             self.traits.height = dimensions.height * scale;
             self.traits.radius = dimensions.radius * scale;
         } else if self.traits.model.is_some() {
@@ -482,10 +545,10 @@ impl Entity {
         };
         let looks = if looks { self.traits.look_opacity } else { 1.0 };
         looks
-            * self.fade.at(now)
+            * self.fade.at(&self.clock, now)
             * self.hidden_term(now)
             * flicker
-            * self.load_fade.at(now)
+            * self.load_fade.at(&self.clock, now)
             * self.corpse_opacity(now)
     }
 
@@ -592,6 +655,7 @@ pub struct EntityStore {
     detect_range: Option<f32>,
     /// `LoginOk.gm_level`.
     viewer_gm_level: u8,
+    clock: FadeClock,
 }
 
 impl EntityStore {
@@ -624,6 +688,18 @@ impl EntityStore {
             wear_bands: None,
             detect_range: None,
             viewer_gm_level: 0,
+            clock: FadeClock::default(),
+        }
+    }
+
+    /// Begins a frame for the entity fades and scale transitions (ENG-022, Q-1678): they integrate the frame's
+    /// clamped dt, so a stall advances them by at most `engine.max_step`. Call once a frame, before anything
+    /// else in the frame reaches the store, with the frame's unclamped time, its clamped dt and whether it was
+    /// clamped. A store whose frames are never begun times its fades on the frame time.
+    pub fn begin_frame(&mut self, now: f64, dt: f32, clamped: bool) {
+        self.clock.begin_frame(now, dt, clamped);
+        for entity in self.records.values_mut().chain(self.bodies.values_mut()) {
+            entity.clock = self.clock;
         }
     }
 
@@ -685,9 +761,9 @@ impl EntityStore {
         if let Some(entity) = self.records.get_mut(&id) {
             if !model.placeholder
                 && entity.anim.model.as_ref().is_none_or(|model| model.placeholder)
-                && entity.fade.done(now)
+                && entity.fade.done(&entity.clock, now)
             {
-                entity.load_fade = Fade::new(0.0, 1.0, now, self.settings.load_fade);
+                entity.load_fade = Fade::new(0.0, 1.0, &entity.clock, now, self.settings.load_fade);
             }
             if let Some(outfit) = outfit {
                 entity.traits.look = Some(outfit.looks_id);
@@ -971,7 +1047,7 @@ impl EntityStore {
             fade: if immediate {
                 Fade::fixed(1.0)
             } else {
-                Fade::new(0.0, 1.0, now, self.settings.fade_in)
+                Fade::new(0.0, 1.0, &self.clock, now, self.settings.fade_in)
             },
             hidden: Fade::fixed(hidden),
             hidden_opacity: self.settings.hidden_opacity,
@@ -986,6 +1062,7 @@ impl EntityStore {
             status_stunned: false,
             attack_rate: 1.0,
             npc_attack_while_moving: self.settings.npc_attack_while_moving,
+            clock: self.clock,
         };
         entity.refresh_flicker(self.settings.protected_flicker, now);
         entity.sight = self.sight_of(&entity);
@@ -1065,7 +1142,14 @@ impl EntityStore {
             validate_percent(hp)?;
             if (record.state ^ bits) & state::HIDDEN != 0 {
                 record.revealed_from = record.hidden_value();
-                record.hidden = Fade::new(record.hidden.at(now), hidden_target(bits), now, duration);
+                let clock = record.clock;
+                record.hidden = Fade::new(
+                    record.hidden.at(&clock, now),
+                    hidden_target(bits),
+                    &clock,
+                    now,
+                    duration,
+                );
             }
             record.state = bits;
             record.refresh_flicker(protected, now);
@@ -1090,7 +1174,14 @@ impl EntityStore {
                 } else {
                     entity.status_visuals.scale_rate
                 };
-                entity.status_scale = transition(entity.status_scale.at(now), visuals.scale, rate, now);
+                let clock = entity.clock;
+                entity.status_scale = transition(
+                    entity.status_scale.at(&clock, now),
+                    visuals.scale,
+                    rate,
+                    &clock,
+                    now,
+                );
             }
             entity.status_visuals = visuals;
             entity.refresh_flicker(self.settings.protected_flicker, now);
@@ -1102,7 +1193,7 @@ impl EntityStore {
             && entity.scaled_form != entity.outfit.form
         {
             entity.scaled_form = entity.outfit.form;
-            entity.form_scale = transition(from, to, rate, now);
+            entity.form_scale = transition(from, to, rate, &entity.clock, now);
         }
     }
 
@@ -1223,11 +1314,13 @@ impl EntityStore {
                         body.anim.reset_for_corpse();
                     }
                     body.corpse(now);
-                    body.fade = Fade::fixed(body.fade.at(now));
-                    body.load_fade = Fade::fixed(body.load_fade.at(now));
-                    body.hidden = Fade::fixed(body.hidden.at(now));
+                    let clock = body.clock;
+                    body.fade = Fade::fixed(body.fade.at(&clock, now));
+                    body.load_fade = Fade::fixed(body.load_fade.at(&clock, now));
+                    body.hidden = Fade::fixed(body.hidden.at(&clock, now));
                     body.death.started.get_or_insert(now);
-                    body.death.fade = Some(Fade::new(body.corpse_opacity(now), 0.0, now, corpse_fade));
+                    body.death.fade =
+                        Some(Fade::new(body.corpse_opacity(now), 0.0, &clock, now, corpse_fade));
                     self.bodies.insert((id, body.generation), body);
                     if self.bodies.len() > self.settings.max as usize
                         && let Some(oldest) = self
@@ -1249,13 +1342,21 @@ impl EntityStore {
                 record.mark_dead(now);
                 record.death.despawn = true;
                 if record.life == Life::Corpse && record.death.fade.is_some() {
-                    record.death.fade = Some(Fade::new(record.corpse_opacity(now), 0.0, now, corpse_fade));
+                    let clock = record.clock;
+                    record.death.fade = Some(Fade::new(
+                        record.corpse_opacity(now),
+                        0.0,
+                        &clock,
+                        now,
+                        corpse_fade,
+                    ));
                 }
                 self.advance_death(now);
                 return;
             }
             record.life = Life::Removing;
-            record.fade = Fade::new(record.fade.at(now), 0.0, now, duration);
+            let clock = record.clock;
+            record.fade = Fade::new(record.fade.at(&clock, now), 0.0, &clock, now, duration);
             if duration == 0.0 {
                 self.records.remove(&id);
             }

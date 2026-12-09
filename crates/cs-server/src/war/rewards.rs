@@ -38,7 +38,7 @@ impl Wars {
                 .or_default()
                 .entry(character)
                 .or_insert(Presence {
-                    since: Instant::now(),
+                    since: self.instant(),
                     nation,
                 });
         }
@@ -57,7 +57,7 @@ impl Wars {
             .get_mut(&war.id)
             .and_then(|players| players.remove(&character))
             && let Some(row) = state.active(war.id)
-            && credit_time(row, character, presence, Instant::now())
+            && credit_time(row, character, presence, self.instant())
         {
             state.dirty.insert(war.id);
         }

@@ -128,15 +128,18 @@ impl TextureLedger for ManagedTextures {
         }
     }
 
-    /// ENG-053: a sequence's frame is requested with the sequence entry's class, its most urgent asked for (ENG-067),
-    /// so a frame requested again when the sequence is raised is raised with it (Q-1648).
+    /// ENG-053: a sequence's frame is requested as the sequence's dependency, with the sequence entry's class, its
+    /// most urgent asked for (ENG-067), so a frame requested again when the sequence is raised is raised with it
+    /// (Q-1648). A sequence that names itself as a frame, or that a frame's sequence names back, closes a dependency
+    /// cycle: the frame's request is refused with `dependency` and the sequence, unless already ready, fails with it.
     fn request_frame(&mut self, sequence: &AssetId, id: &AssetId, keeper: TextureKeeper) -> TextureEntry {
-        let classes = self.classes.clone();
-        let class = self
-            .manager
-            .entry_class(sequence, AssetKind::Texture)
-            .unwrap_or_else(|| classes.get());
-        classes.with(class, || self.request(id, keeper))
+        let request = Request::new(id.clone(), AssetKind::Texture, self.classes.get())
+            .dependency_of(sequence.clone(), AssetKind::Texture);
+        let (handle, new) = self.manager.request_external(request, Box::new(keeper));
+        TextureEntry {
+            hold: TextureHold::new(handle),
+            new,
+        }
     }
 
     fn resident(&mut self, id: &AssetId, bytes: u64) {

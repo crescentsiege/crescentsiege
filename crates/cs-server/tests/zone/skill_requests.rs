@@ -331,6 +331,10 @@ async fn t_sks_02_skill_requests_over_tls() {
     use ClassChangeResultCode as Change;
     use SkillPointsReason as Points;
     use SkillResetCode as Reset;
+    // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+    if !crate::test_process::alone(concat!(module_path!(), "::t_sks_02_skill_requests_over_tls")) {
+        return;
+    }
 
     let release = release();
     let (_dir, _, config, tls) = fixture_with_toml(&release, "[limits]\nrate_gm_burst = 20\n");
@@ -790,6 +794,13 @@ async fn t_sks_11_enter_restores_status_cooldown_and_point_snapshots_over_tls() 
 
 #[tokio::test]
 async fn t_gm_01_skill_commands_apply_and_audit_over_tls() {
+    // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::t_gm_01_skill_commands_apply_and_audit_over_tls"
+    )) {
+        return;
+    }
     let release = release();
     let (_dir, _, config, tls) = fixture_with_toml(&release, "[limits]\nrate_gm_burst = 30\n");
     let database = config.storage.path.clone();

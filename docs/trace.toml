@@ -3440,11 +3440,18 @@ implemented = [
     "crates/cs-engine/src/clock.rs::FrameClock",
     "crates/cs-client/src/world/controls.rs::WorldControls",
     "crates/cs-world/src/environment/clock.rs::Clock",
+    "crates/cs-world/src/entities/mod.rs::FadeClock",
+    "crates/cs-world/src/entities/mod.rs::begin_frame",
+    "crates/cs-client/src/world/entities.rs::begin_frame",
+    "crates/cs-client/src/front/mod.rs::begin",
 ]
 tested = [
     "cs-client::world::controls::tests::eng_022_stall_clamps_movement_but_not_the_anchored_clocks",
     "cs-client::world::controls::tests::eng_023_move_report_ticks_floor_wrap_and_use_the_entry_anchor",
     "cs-client::world::controls::tests::t_eng_02_a_2_s_stall_clamps_the_walk_but_not_the_game_clock_or_tick_estimate",
+    "cs-client::world::controls::tests::t_eng_02_a_2_s_stall_advances_an_entity_fade_by_at_most_the_clamp",
+    "cs-world::entities::tests::eng_022_a_fade_in_across_a_2_s_stall_advances_by_the_clamp_only",
+    "cs-world::entities::tests::eng_022_fade_out_load_hidden_and_corpse_fades_advance_by_the_clamp_only",
 ]
 
 [id."ENG-023"]
@@ -4104,9 +4111,22 @@ file = "20-engine-core.md"
 # sequence's frames are requested with the sequence entry's class once its descriptor is read, and requested again
 # whenever the sequence is, so they are raised with it (texture/mod.rs request_sequence, TextureLedger::request_frame,
 # ManagedTextures::request_frame; Q-1648); the sequence's slot, its entry's keeper, holds their handles until the entry
-# is released. Gap: no other asset with dependencies (characters, effects) holds them through its entry; a part's
-# materials' textures are requested by the part's own load; and nothing checks for dependency cycles or chains deeper
-# than 16, so `dependency` is never raised.
+# is released. A request made as another asset's dependency (manager.rs Request::dependency_of: a sequence's frames,
+# ManagedTextures::request_frame) has the parent entry's class while the parent has an entry, and the manager
+# records which entry names which until either is released (check_dependency, depend, forget_dependencies). A request
+# that would close a dependency cycle (an asset naming itself, directly or through its dependencies) or put an asset
+# deeper than 16 below a root (MAX_DEPENDENCY_DEPTH; a root's dependencies are at depth 1) is refused: its handle
+# fails with `dependency` and has no entry, so no entry holds itself and the cycle's entries are released once
+# unreferenced. Every entry on such a cycle that has not finished fails with `dependency` too, its own load cancelled
+# (an external entry's load is its cache's, and its later end changes nothing); an entry on it already `ready` stays
+# ready. A chain too deep fails only the refused request, counted and logged under the requested ID. Any other failed
+# dependency does not fail its parent (ENG-056): the parent loads and keeps the failed handle. Gap: no other asset
+# with dependencies (characters, effects) is an entry of the manager, so they do not hold their dependencies through
+# an entry, request them at their own class or reach these checks; a part's materials' textures are requested by the
+# part's own load; and a mesh's material textures are requested through the texture cache at the mesh entry's class
+# but not recorded as its dependencies (a texture names no mesh, so they can close no cycle). Default readiness, an
+# entry ready only once its non-texture dependencies are, has no case yet: no managed entry has a non-texture
+# dependency.
 status = "todo"
 implemented = [
     "crates/cs-client/src/front/roles.rs::loading_texture_requests",
@@ -4119,12 +4139,24 @@ implemented = [
     "crates/cs-engine/src/assets/manager.rs::hold_dependencies",
     "crates/cs-engine/src/assets/manager.rs::release_unreferenced",
     "crates/cs-engine/src/assets/loading.rs::hold_mesh_materials",
+    "crates/cs-engine/src/assets/manager.rs::dependency_of",
+    "crates/cs-engine/src/assets/manager.rs::check_dependency",
+    "crates/cs-engine/src/assets/manager.rs::depend",
+    "crates/cs-engine/src/assets/manager.rs::forget_dependencies",
+    "crates/cs-engine/src/assets/manager.rs::MAX_DEPENDENCY_DEPTH",
+    "crates/cs-engine/src/assets/textures.rs::request_frame",
 ]
 tested = [
     "cs-client/tests/front_states.rs::q1536_loading_window_stays_black_while_textures_are_pending",
     "cs-client::front::tests::eng_053_a_loaded_layouts_sounds_stay_held_until_the_layout_unloads",
     "cs-engine::assets::meshes::tests::q_1657_a_ready_mesh_entry_holds_its_material_textures_for_its_lifetime",
     "cs-engine::assets::meshes::tests::eng_053_a_mesh_without_an_entry_or_textures_requests_none",
+    "cs-engine::assets::manager::tests::eng_053_a_two_entry_cycle_fails_both_entries_with_dependency",
+    "cs-engine::assets::manager::tests::eng_053_an_asset_naming_itself_fails_with_dependency_and_is_released_once_unreferenced",
+    "cs-engine::assets::manager::tests::eng_053_a_chain_16_deep_is_accepted_and_one_deeper_is_refused",
+    "cs-engine::assets::manager::tests::eng_053_a_dependency_has_its_parents_class_and_its_failure_does_not_fail_the_parent",
+    "cs-engine::assets::textures::tests::eng_053_a_sequence_naming_itself_as_a_frame_fails_with_dependency_and_is_released",
+    "cs-engine::assets::manager::tests::t_eng_09_each_failure_has_its_reason_one_log_line_per_id_and_is_tried_again_once_unreferenced",
 ]
 
 [id."ENG-054"]
@@ -4139,8 +4171,9 @@ file = "20-engine-core.md"
 # (the reader's message), `queue_full` and `internal` from the pool, `limit` for a new entry beyond
 # `assets.max_entries` (ENG-065) and for an asset over the largest asset read, PKG-073's limit (`assets.max_asset_mib`,
 # one for every kind: sounds, streams, textures, meshes and parts; a store refusing an asset's size maps to it too,
-# manager.rs too_large, read_failure; Q-1657), and `dependency`, which nothing raises yet (nothing checks a
-# dependency chain, ENG-053). A texture of a managed cache fails with its read's reason (assets/textures.rs
+# manager.rs too_large, read_failure; Q-1657), and `dependency` for a request that would close a dependency cycle or
+# make a chain deeper than 16, and for the unfinished entries of such a cycle (manager.rs check_dependency, ENG-053).
+# A texture of a managed cache fails with its read's reason (assets/textures.rs
 # texture_reader), `invalid` when the format or the device refuses it, or `internal` when a texture worker panicked or
 # the workers stopped
 # (ManagedTextures::failed); a mesh of a managed cache likewise with its read's reason (assets/meshes.rs mesh_reader),
@@ -10072,6 +10105,7 @@ tested = [
     "cs-client/tests/world_session.rs::t_ent_01_scripted_spawns_state_interest_limit_and_zone_lifetime",
     "cs-client::net::mapping::tests::t_ent_08_maps_both_wire_arrivals",
     "cs-client/tests/world_session.rs::t_ent_08_remote_arrival_plays_the_nation_respawn_effect",
+    "cs-world::entities::tests::eng_022_a_fade_in_across_a_2_s_stall_advances_by_the_clamp_only",
 ]
 
 [id."ENT-014"]
@@ -10082,7 +10116,7 @@ tested = ["cs-client/tests/world_session.rs::t_ent_01_scripted_spawns_state_inte
 [id."ENT-015"]
 file = "2A-entities.md"
 implemented = ["crates/cs-world/src/entities/mod.rs::despawn", "crates/cs-engine/src/scene/entities.rs::present"]
-tested = ["cs-client/tests/world_session.rs::t_ent_01_scripted_spawns_state_interest_limit_and_zone_lifetime", "cs-world::entities::tests::t_ent_08_player_bodies_fade_and_leave_a_body_beside_a_new_spawn", "cs-engine::scene::entities::tests::t_ent_08_left_behind_body_and_replacement_spawn_draw_together"]
+tested = ["cs-client/tests/world_session.rs::t_ent_01_scripted_spawns_state_interest_limit_and_zone_lifetime", "cs-world::entities::tests::t_ent_08_player_bodies_fade_and_leave_a_body_beside_a_new_spawn", "cs-engine::scene::entities::tests::t_ent_08_left_behind_body_and_replacement_spawn_draw_together", "cs-world::entities::tests::eng_022_fade_out_load_hidden_and_corpse_fades_advance_by_the_clamp_only"]
 
 [id."ENT-016"]
 file = "2A-entities.md"
@@ -10143,7 +10177,7 @@ tested = [
 [id."ENT-024"]
 file = "2A-entities.md"
 implemented = ["crates/cs-engine/src/scene/entities.rs::install", "crates/cs-world/src/entities/mod.rs::attach_model"]
-tested = ["cs-world::entities::tests::t_ent_02_unloaded_bounds_contact_and_load_fade"]
+tested = ["cs-world::entities::tests::t_ent_02_unloaded_bounds_contact_and_load_fade", "cs-world::entities::tests::eng_022_fade_out_load_hidden_and_corpse_fades_advance_by_the_clamp_only"]
 
 [id."ENT-025"]
 file = "2A-entities.md"
@@ -10383,7 +10417,7 @@ tested = ["cs-world::entities::tests::t_ent_08_death_waits_holds_revives_and_fad
 [id."ENT-073"]
 file = "2A-entities.md"
 implemented = ["crates/cs-world/src/entities/death.rs::update_corpse", "crates/cs-world/src/entities/mod.rs::despawn", "crates/cs-engine/src/scene/entities.rs::present"]
-tested = ["cs-world::entities::tests::t_ent_08_death_waits_holds_revives_and_fades", "cs-world::entities::tests::t_ent_08_player_bodies_fade_and_leave_a_body_beside_a_new_spawn"]
+tested = ["cs-world::entities::tests::t_ent_08_death_waits_holds_revives_and_fades", "cs-world::entities::tests::t_ent_08_player_bodies_fade_and_leave_a_body_beside_a_new_spawn", "cs-world::entities::tests::eng_022_fade_out_load_hidden_and_corpse_fades_advance_by_the_clamp_only"]
 
 [id."ENT-074"]
 file = "2A-entities.md"
@@ -10415,6 +10449,7 @@ implemented = [
 tested = [
     "cs-world::entities::tests::t_ent_09_hidden_enemy_fades_but_exits_interaction_and_sound_immediately",
     "cs-world::entities::tests::ent_080_detect_in_range_and_gm_level_see_hidden_enemies",
+    "cs-world::entities::tests::eng_022_fade_out_load_hidden_and_corpse_fades_advance_by_the_clamp_only",
 ]
 
 [id."ENT-081"]
@@ -18729,8 +18764,8 @@ tested = ["cs-server::t_war_08_gm_and_rewards_at_the_minimum_online_and_offline"
 
 [id."WAR-062"]
 file = "4A-war-server.md"
-implemented = ["crates/cs-server/src/war/rewards.rs::rewards", "crates/cs-server/src/war/rewards.rs::snapshot_rewards", "crates/cs-server/src/war/kills.rs::war_reward", "crates/cs-storage/src/sqlite/war.rs"]
-tested = ["cs-server::t_war_08_gm_and_rewards_at_the_minimum_online_and_offline", "cs-server::t_war_08_offline_payout_racing_entry_applies_once", "cs-server::t_war_08_restart_uses_the_original_reward_snapshot_and_cursor", "cs-server/tests/unit_server/war_fights.rs::war_062_rewards_reach_tallies_at_the_minimum_online_and_offline"]
+implemented = ["crates/cs-server/src/war/rewards.rs::rewards", "crates/cs-server/src/war/rewards.rs::snapshot_rewards", "crates/cs-server/src/war/rewards.rs::war_present", "crates/cs-server/src/war/kills.rs::war_reward", "crates/cs-storage/src/sqlite/war.rs"]
+tested = ["cs-server::t_war_08_gm_and_rewards_at_the_minimum_online_and_offline", "cs-server::t_war_08_offline_payout_racing_entry_applies_once", "cs-server::t_war_08_restart_uses_the_original_reward_snapshot_and_cursor", "cs-server/tests/unit_server/war_fights.rs::war_062_rewards_reach_tallies_at_the_minimum_online_and_offline", "cs-server::war_062_participation_seconds_follow_the_war_clock"]
 
 [id."WAR-063"]
 file = "4A-war-server.md"
@@ -20320,10 +20355,11 @@ reason = "Needs a service and container smoke test confirming the server runs un
 
 [id."OPS-030A"]
 file = "70-hosting.md"
-# The `cs-pack release` warning for a package set without `server.shutdown_countdown` belongs to the pack tool.
-# The server sends the string with its `{seconds}` argument (SRV-003, crates/cs-server/src/ops/shutdown.rs), and
-# docs/hosting.md says every package set must define it.
-status = "todo"
+# `cs-pack release` warns when the default language doesn't define `server.shutdown_countdown`; the release still
+# completes. The server sends the string with its `{seconds}` argument (SRV-003, crates/cs-server/src/ops/shutdown.rs),
+# and docs/hosting.md says every package set must define it.
+implemented = ["crates/cs-pack/src/releases.rs::validate_strings", "crates/cs-pack/src/validate/required_strings.rs::release_warnings", "docs/tools/cs-pack.md"]
+tested = ["cs-pack::releases::tests::ops_030a_release_warns_when_the_shutdown_countdown_string_is_missing"]
 
 [id."OPS-031"]
 file = "70-hosting.md"

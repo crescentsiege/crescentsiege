@@ -1105,6 +1105,13 @@ async fn dev_plaintext_is_explicit_and_loopback_only() {
 
 #[tokio::test]
 async fn acc_005a_auto_register_logs_in_unknown_names_on_loopback_only() {
+    // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::acc_005a_auto_register_logs_in_unknown_names_on_loopback_only"
+    )) {
+        return;
+    }
     let release = build_synthetic_release(ReleaseOverrides::default());
     let (_work, _, mut config, tls) = fixture(&release);
     seed(&config, &["Player"]);

@@ -1943,3 +1943,122 @@ fn ent_057_mapped_action_starts_the_first_matching_overlay_and_logs_unmapped_onc
         "row 8 starts `wave`"
     );
 }
+
+/// Runs a frame as the client does: the fade clock first, then the store's advance.
+fn frame(store: &mut EntityStore, now: f64, dt: f32, clamped: bool) {
+    store.begin_frame(now, dt, clamped);
+    store.advance(now, dt, |_| None);
+}
+
+/// ENG-022 (Q-1678): a fade-in integrates the clamped dt. Without a stall it completes `entities.fade_in` after
+/// the spawn; across a 2 s stall, clamped to 0.1 s, it advances by 0.1 s only.
+#[test]
+fn eng_022_a_fade_in_across_a_2_s_stall_advances_by_the_clamp_only() {
+    let settings = || EntitySettings {
+        fade_in: 0.25,
+        ..Default::default()
+    };
+    let fade = |store: &EntityStore, now| store.get(4).unwrap().plug_opacity(now, false);
+
+    let mut steady = store(settings());
+    frame(&mut steady, 0.0, 0.0, false);
+    steady.spawn(spawn(4, Kind::Npc, 0), traits(false), 0.0).unwrap();
+    for (now, expected) in [(0.05, 0.2), (0.1, 0.4), (0.15, 0.6), (0.2, 0.8), (0.25, 1.0)] {
+        frame(&mut steady, now, 0.05, false);
+        assert!(
+            (fade(&steady, now) - expected).abs() < 1e-5,
+            "{now}: {}",
+            fade(&steady, now)
+        );
+    }
+
+    let mut stalled = store(settings());
+    frame(&mut stalled, 0.0, 0.0, false);
+    stalled.spawn(spawn(4, Kind::Npc, 0), traits(false), 0.0).unwrap();
+    frame(&mut stalled, 0.05, 0.05, false);
+    assert!((fade(&stalled, 0.05) - 0.2).abs() < 1e-5);
+    // The 2 s stall: the frame's dt is clamped to 0.1 s.
+    frame(&mut stalled, 2.05, 0.1, true);
+    assert!(
+        (fade(&stalled, 2.05) - 0.6).abs() < 1e-5,
+        "{}",
+        fade(&stalled, 2.05)
+    );
+    frame(&mut stalled, 2.1, 0.05, false);
+    assert!((fade(&stalled, 2.1) - 0.8).abs() < 1e-5);
+    frame(&mut stalled, 2.15, 0.05, false);
+    assert_eq!(fade(&stalled, 2.15), 1.0);
+}
+
+/// ENG-022 (Q-1678): the fade-out, load, hidden and corpse fades also integrate the clamped dt; across a 2 s stall
+/// each advances by 0.1 s, and a removal that follows its fade waits for it.
+#[test]
+fn eng_022_fade_out_load_hidden_and_corpse_fades_advance_by_the_clamp_only() {
+    let fixture = Fixture::new();
+    let mut store = store(EntitySettings {
+        fade_out: 0.5,
+        load_fade: 0.5,
+        hidden_fade: 0.5,
+        corpse_remain: 1.0,
+        corpse_fade: 0.5,
+        ..Default::default()
+    });
+    frame(&mut store, 0.0, 0.0, false);
+    // Monster 4 is spawned dead: a corpse whose timed removal fades from 0.5 s to 1 s.
+    store
+        .spawn(spawn(4, Kind::Monster, state::DEAD), traits(true), 0.0)
+        .unwrap();
+    store.spawn(spawn(5, Kind::Npc, 0), traits(false), 0.0).unwrap();
+    frame(&mut store, 0.45, 0.45, false);
+    store.despawn(3, Despawn::OutOfRange, 0.45);
+    store.attach_model(2, fixture.model(1, "none"), None, false, 0.45);
+    store.update_state(5, state::HIDDEN, 100, 0.45).unwrap();
+    let term = |store: &EntityStore, id, now| store.get(id).map(|entity| entity.plug_opacity(now, false));
+    assert_eq!(term(&store, 3, 0.45), Some(1.0));
+    assert_eq!(term(&store, 2, 0.45), Some(0.0));
+    assert_eq!(term(&store, 5, 0.45), Some(1.0));
+    assert_eq!(term(&store, 4, 0.45), Some(1.0));
+
+    // The 2 s stall, clamped to 0.1 s. The corpse fade starts at 0.5 s, inside the stalled frame, so it has run
+    // 0.05 s of it.
+    frame(&mut store, 2.45, 0.1, true);
+    let near = |value: Option<f32>, expected: f32| value.is_some_and(|value| (value - expected).abs() < 1e-5);
+    assert!(
+        near(term(&store, 3, 2.45), 0.8),
+        "fade-out {:?}",
+        term(&store, 3, 2.45)
+    );
+    assert!(
+        near(term(&store, 2, 2.45), 0.2),
+        "load {:?}",
+        term(&store, 2, 2.45)
+    );
+    assert!(
+        near(term(&store, 5, 2.45), 0.9),
+        "hidden {:?}",
+        term(&store, 5, 2.45)
+    );
+    assert!(
+        near(term(&store, 4, 2.45), 0.9),
+        "corpse {:?}",
+        term(&store, 4, 2.45)
+    );
+
+    // Steady frames finish each fade on the clamped timeline.
+    frame(&mut store, 2.75, 0.3, false);
+    assert!(near(term(&store, 3, 2.75), 0.2));
+    assert!(near(term(&store, 2, 2.75), 0.8));
+    assert!(near(term(&store, 5, 2.75), 0.6));
+    assert!(near(term(&store, 4, 2.75), 0.3));
+    frame(&mut store, 2.88, 0.13, false);
+    assert!(store.get(3).is_none(), "removed once its fade-out ends");
+    assert_eq!(term(&store, 2, 2.88), Some(1.0));
+    assert_eq!(term(&store, 5, 2.88), Some(0.5));
+    assert!(
+        near(term(&store, 4, 2.88), 0.04),
+        "corpse {:?}",
+        term(&store, 4, 2.88)
+    );
+    frame(&mut store, 2.95, 0.07, false);
+    assert!(store.get(4).is_none(), "removed once its corpse fade ends");
+}

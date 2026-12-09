@@ -476,6 +476,13 @@ async fn item_result(bot: &mut Bot, seq: u16, expected: ItemCode) -> cs_proto::I
 
 #[tokio::test]
 async fn t_ixs_01_choice_rows_are_filtered_ordered_truncated_and_replaced() {
+    // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::t_ixs_01_choice_rows_are_filtered_ordered_truncated_and_replaced"
+    )) {
+        return;
+    }
     let audit = Audit::default();
     let mut f = Fixture::new(true, true, false)
         .with_subscriber(audit.subscriber("cs_server::zone::item_extras"))

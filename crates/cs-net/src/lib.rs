@@ -12,6 +12,8 @@ mod listener;
 mod message;
 mod panics;
 pub mod proxy;
+#[cfg(test)]
+mod test_process;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 mod tls;

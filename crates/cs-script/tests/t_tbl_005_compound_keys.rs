@@ -428,10 +428,25 @@ fn t_tbl_005_rule_reading_a_two_part_table_does_not_fall_back() {
         ("cast_time", ValueType::real_range(0.0, 60.0)),
         ("fire_at", ValueType::real_range(0.0, 1.0)),
     ]);
-    let mut h = host(src, vec![sig], tables);
+    let mut h = host(src, vec![sig.clone()], tables.clone());
     let disable_after = common::config().disable_after;
 
     with_logs(|logs| {
+        // A timing rule that fails is logged here, so the silence below is the table reads'.
+        let failing = "return { timing = function(look, clip) error('probe failure') end }";
+        let mut failing = host(failing, vec![sig], tables);
+        failing
+            .call("timing", &[Value::Int(7), Value::str("cast")])
+            .unwrap();
+        assert_eq!(
+            logs.lines_with(&["rule script failed", "timing", "probe failure"])
+                .len(),
+            1,
+            "{}",
+            logs.text()
+        );
+        logs.clear();
+
         for i in 0..=disable_after * 2 {
             for (look, clip, cast_time, fire_at) in TIMING_ROWS {
                 let out = h

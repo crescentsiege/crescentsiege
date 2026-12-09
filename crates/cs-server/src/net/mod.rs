@@ -1061,6 +1061,14 @@ mod tests {
         use cs_net::ConnectError;
         use cs_net::proxy::ProxyError;
 
+        // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+        if !crate::test_process::alone(concat!(
+            module_path!(),
+            "::net_005_rejected_connections_log_at_debug_and_only_a_closed_listener_ends_the_loop"
+        )) {
+            return;
+        }
+
         #[derive(Clone, Default)]
         struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
         impl io::Write for Log {
@@ -1094,13 +1102,7 @@ mod tests {
                 ConnectError::Admission(cs_net::AdmissionRejected),
             ]
         };
-        let (warnings, subscriber) = capture(tracing::Level::WARN);
-        tracing::subscriber::with_default(subscriber, || {
-            for error in errors() {
-                assert!(rejected(error).is_none());
-            }
-        });
-        assert_eq!(String::from_utf8_lossy(&warnings.0.lock().unwrap()), "");
+        // Every captured line is one of the eight rejections, at `debug`: none is at `warn` or above.
         let (debug, subscriber) = capture(tracing::Level::DEBUG);
         tracing::subscriber::with_default(subscriber, || {
             for error in errors() {
@@ -1108,8 +1110,13 @@ mod tests {
             }
         });
         let debug = String::from_utf8_lossy(&debug.0.lock().unwrap()).into_owned();
-        assert_eq!(debug.matches("DEBUG").count(), 8, "{debug}");
-        assert_eq!(debug.matches("transport rejected a connection").count(), 8);
+        assert_eq!(debug.lines().count(), 8, "{debug}");
+        assert!(
+            debug
+                .lines()
+                .all(|line| line.contains(" DEBUG ") && line.contains("transport rejected a connection")),
+            "{debug}"
+        );
 
         let closed = rejected(ConnectError::Io(io::ErrorKind::BrokenPipe.into()));
         assert_eq!(closed.map(|error| error.kind()), Some(io::ErrorKind::BrokenPipe));

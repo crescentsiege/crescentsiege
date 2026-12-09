@@ -144,7 +144,7 @@ impl Wars {
         self.sweep_reports(ctx, world, clock, time).await?;
         self.reset_month(ctx, world, clock, time).await?;
         for war in self.data.definitions.values() {
-            self.accrue_time(world, war.id, Instant::now(), false);
+            self.accrue_time(world, war.id, self.instant(), false);
         }
         self.resolve_monuments(ctx, world).await?;
         self.update_open_wars(ctx, world, time).await?;
@@ -673,7 +673,7 @@ impl Wars {
         mode: StepMode,
     ) -> Result<(), Error> {
         self.commander_deaths(ctx, world).await?;
-        self.accrue_time(world, war.id, Instant::now(), true);
+        self.accrue_time(world, war.id, self.instant(), true);
         {
             let mut state = world.state();
             state.sealed.insert(war.id);

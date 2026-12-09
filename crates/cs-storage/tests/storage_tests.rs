@@ -24,6 +24,9 @@ use rusqlite::Connection;
 use tempfile::tempdir;
 use tracing_subscriber::fmt::MakeWriter;
 
+#[path = "support/test_process.rs"]
+mod test_process;
+
 fn fast_hash_config() -> PasswordHashConfig {
     PasswordHashConfig {
         memory_kib: 1024,
@@ -1715,59 +1718,84 @@ impl<'a> MakeWriter<'a> for LogBuffer {
 /// ARCH-123: storage operations and retry logs never leak passwords or hashes.
 #[test]
 fn logs_never_contain_passwords_or_hashes() {
+    // The storage task writes its lines on its own thread, so the capture is the process's global default, in a
+    // process that runs this test alone (test_process).
+    if !test_process::alone(concat!(
+        module_path!(),
+        "::logs_never_contain_passwords_or_hashes"
+    )) {
+        return;
+    }
     let buffer = LogBuffer::default();
     let subscriber = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::TRACE)
         .with_ansi(false)
         .with_writer(buffer.clone())
         .finish();
+    tracing::subscriber::set_global_default(subscriber).expect("the only global subscriber in this process");
 
     let secret_pw = "UltraSecretPassword_ARCH123_Sentinel!";
     let secret_pw2 = "SecondUltraSecret_ARCH123_Sentinel!";
     let hash1 = fast_hash(secret_pw);
     let hash2 = fast_hash(secret_pw2);
 
-    tracing::subscriber::with_default(subscriber, || {
-        let clock = Arc::new(ManualClock::new(1_700_000_000));
-        let sqlite = SqliteStorage::open_in_memory(StorageConfig::default(), clock).expect("open");
-        let (flaky, _) = FaultyStorage::new(sqlite, 1, true);
-        let (handle, worker) = spawn_storage_task(
-            flaky,
-            StorageTaskConfig {
-                queue_capacity: 8,
-                max_pending_retries: DEFAULT_MAX_PENDING_RETRIES,
-                max_write_retries: 2,
-                initial_retry_backoff: Duration::from_millis(1),
-                max_retry_backoff: Duration::from_millis(5),
-            },
-        )
-        .expect("spawn");
+    let clock = Arc::new(ManualClock::new(1_700_000_000));
+    let sqlite = SqliteStorage::open_in_memory(StorageConfig::default(), clock).expect("open");
+    let (flaky, _) = FaultyStorage::new(sqlite, 1, true);
+    let (handle, worker) = spawn_storage_task(
+        flaky,
+        StorageTaskConfig {
+            queue_capacity: 8,
+            max_pending_retries: DEFAULT_MAX_PENDING_RETRIES,
+            max_write_retries: 2,
+            initial_retry_backoff: Duration::from_millis(1),
+            max_retry_backoff: Duration::from_millis(5),
+        },
+    )
+    .expect("spawn");
 
-        let acc = handle
-            .create_account("LogAuditUser", hash1.clone())
-            .expect("enqueue")
-            .recv_blocking()
-            .expect("create");
-        let _ = handle
-            .get_account_with_hash_by_name("LogAuditUser")
-            .expect("enqueue")
-            .recv_blocking()
-            .expect("lookup");
-        let _ = handle
-            .compare_and_set_password_hash(acc.id, hash1, hash2.clone())
-            .expect("enqueue")
-            .recv_blocking()
-            .expect("cas");
-        handle
-            .set_password_hash(acc.id, hash2)
-            .expect("enqueue")
-            .recv_blocking()
-            .expect("set_password_hash");
-        drop(handle);
-        worker.join().expect("join");
-    });
+    let acc = handle
+        .create_account("LogAuditUser", hash1.clone())
+        .expect("enqueue")
+        .recv_blocking()
+        .expect("create");
+    // The lookup a login makes writes no line of its own; it finds the account and its hash.
+    let found = handle
+        .get_account_with_hash_by_name("LogAuditUser")
+        .expect("enqueue")
+        .recv_blocking()
+        .expect("lookup")
+        .expect("the account exists");
+    assert_eq!((found.account.id, &found.password_hash), (acc.id, &hash1));
+    let swapped = handle
+        .compare_and_set_password_hash(acc.id, hash1, hash2.clone())
+        .expect("enqueue")
+        .recv_blocking()
+        .expect("cas");
+    assert!(swapped, "the stored hash was the old one");
+    handle
+        .set_password_hash(acc.id, hash2)
+        .expect("enqueue")
+        .recv_blocking()
+        .expect("set_password_hash");
+    drop(handle);
+    worker.join().expect("join");
 
     let logs = String::from_utf8(buffer.0.lock().expect("lock").clone()).expect("utf8");
+    // The lines a leak would sit in were written and captured: the account's creation (after one retry),
+    // and both password-hash changes.
+    for expected in [
+        "storage write failed; scheduling delayed retry",
+        "storage write succeeded after retry",
+        "created account",
+        "compare-and-set upgraded password hash",
+        "updated account password hash",
+    ] {
+        assert!(
+            logs.contains(expected),
+            "{expected:?} missing from the logs: {logs}"
+        );
+    }
     assert!(!logs.contains(secret_pw), "password leaked into logs: {logs}");
     assert!(
         !logs.contains(secret_pw2),

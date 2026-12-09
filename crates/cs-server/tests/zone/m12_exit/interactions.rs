@@ -513,6 +513,11 @@ pub(super) async fn siege(realm: &Realm, guide: &mut Bot, bots: &mut [Bot], clan
     );
     realm.clear_siege_zones(guide, bots, war_def).await;
     realm.clock.set(1800);
+    let closing: Vec<_> = bots
+        .iter()
+        .chain(std::iter::once(&*guide))
+        .map(|bot| bot.peer.trace.len())
+        .collect();
     guide.peer.gm(&format!("war open {}", war_def.id)).await;
     let opened = war::wait_war(realm, war_def.id, |row| row.state == cs_storage::WarPhase::Open).await;
     assert_eq!(
@@ -579,6 +584,18 @@ pub(super) async fn siege(realm: &Realm, guide: &mut Bot, bots: &mut [Bot], clan
             }
         }
         war::wait_war(realm, war_def.id, |row| usize::from(row.next_step) > index).await;
+    }
+    // WAR-013 `end` stores the closed row and then sends `WarState`. The next scripted GM
+    // command (a placement `Teleport`) waits for that message, not for the stored row, so the
+    // replay's order follows the script rather than the war task's timing (T-WAR-16).
+    for (bot, since) in bots.iter_mut().chain(std::iter::once(&mut *guide)).zip(closing) {
+        let closed = |msg: &S| {
+            matches!(msg, S::WarState(state)
+            if state.war == war_def.id && state.state == p::WarPhase::Closed)
+        };
+        if !bot.peer.trace[since..].iter().any(closed) {
+            bot.peer.until("siege closed", closed).await;
+        }
     }
     assert_eq!(castle_state(realm, castle.id).await.owner, Some(clan));
     println!(

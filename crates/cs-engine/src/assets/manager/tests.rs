@@ -1699,10 +1699,11 @@ fn t_eng_08_entries_are_shared_kept_released_evicted_held_and_limited() {
     drop((c, d, normal, blocking, over));
 }
 
-/// T-ENG-09 (ENG-055 to ENG-057): through a mounted release, a missing ID, a wrong kind, a truncated blob, a flipped
-/// byte, a file the reader refuses and a panicking reader each fail with their reason and leave their holders
-/// without a value (their kind's stand-in is the holder's: ENG-056), and log exactly one line per asset ID however
-/// often they are requested; once unreferenced, the next request tries again.
+/// T-ENG-09 (ENG-053, ENG-055 to ENG-057): through a mounted release, a missing ID, a wrong kind, a truncated blob, a
+/// flipped byte, a file the reader refuses, a dependency cycle (two assets naming each other) and a panicking reader
+/// each fail with their reason and leave their holders without a value (their kind's stand-in is the holder's:
+/// ENG-056), and log exactly one line per asset ID however often they are requested; once unreferenced, the next
+/// request tries again.
 #[test]
 fn t_eng_09_each_failure_has_its_reason_one_log_line_per_id_and_is_tried_again_once_unreferenced() {
     // The failure warning is a call site other tests reach (crate::test_process).
@@ -1717,7 +1718,11 @@ fn t_eng_09_each_failure_has_its_reason_one_log_line_per_id_and_is_tried_again_o
     let directory = tempfile::tempdir().unwrap();
     let store = BlobStore::new(directory.path(), Limits::default());
     let mut builder = PackageBuilder::new(&store, "test.failures".parse().unwrap(), Version::new(1, 0, 0));
-    let bodies: [(&str, Vec<u8>); 5] = [
+    // Two valid assets that name each other as dependencies (ENG-053).
+    const CYCLE: [&str; 2] = ["raw/cycle-a.txt", "raw/cycle-b.txt"];
+    let bodies: [(&str, Vec<u8>); 7] = [
+        (CYCLE[0], b"names b".to_vec()),
+        (CYCLE[1], b"names a".to_vec()),
         ("raw/kind.txt", b"fine".to_vec()),
         ("raw/truncated.txt", (0..=255).collect()),
         ("raw/flipped.txt", (0..=255).rev().collect()),
@@ -1773,7 +1778,29 @@ fn t_eng_09_each_failure_has_its_reason_one_log_line_per_id_and_is_tried_again_o
                 })
                 .map(|request| assets.request(request, &text()))
                 .collect();
+            // Three holders of the cycle's first asset, which names the second, which names the first back.
+            let cycle: Vec<_> = (0..3)
+                .map(|_| Request::new(id(CYCLE[0]), AssetKind::Raw, TaskClass::Normal))
+                .chain([
+                    Request::new(id(CYCLE[1]), AssetKind::Raw, TaskClass::Normal)
+                        .dependency_of(id(CYCLE[0]), AssetKind::Raw),
+                    Request::new(id(CYCLE[0]), AssetKind::Raw, TaskClass::Normal)
+                        .dependency_of(id(CYCLE[1]), AssetKind::Raw),
+                ])
+                .map(|request| assets.request(request, &text()))
+                .collect();
             settle_at(&pool, &assets, secs(round as f64));
+            for holder in &cycle {
+                assert_eq!(holder.state(), AssetState::Failed, "{}", holder.id());
+                assert!(holder.get().is_none(), "{}: no value", holder.id());
+                assert_eq!(
+                    holder.failure().map(|failure| failure.reason),
+                    Some(Reason::Dependency),
+                    "{}: {:?}",
+                    holder.id(),
+                    holder.failure()
+                );
+            }
             for (handle, &(asset, kind, reason)) in handles.chunks(3).zip(&cases) {
                 for holder in handle {
                     assert_eq!(holder.state(), AssetState::Failed, "{asset} as {kind}");
@@ -1788,10 +1815,13 @@ fn t_eng_09_each_failure_has_its_reason_one_log_line_per_id_and_is_tried_again_o
             }
             // Unreferenced, each failed entry goes at the next F3 (it has no keep time), so the next round
             // tries again.
-            drop(handles);
+            drop((handles, cycle));
             f3(&assets, secs(round as f64 + 0.5));
             for &(asset, kind, _) in &cases {
                 assert!(!assets.contains(&id(asset), kind), "{asset} released");
+            }
+            for asset in CYCLE {
+                assert!(!assets.contains(&id(asset), AssetKind::Raw), "{asset} released");
             }
         }
     });
@@ -1800,14 +1830,20 @@ fn t_eng_09_each_failure_has_its_reason_one_log_line_per_id_and_is_tried_again_o
     for &(asset, _, reason) in &cases {
         assert_eq!(stats.failures(reason), ROUNDS, "{asset}");
     }
+    assert_eq!(
+        stats.failures(Reason::Dependency),
+        2 * ROUNDS,
+        "both assets of the cycle"
+    );
     // One warning line per asset ID, naming it and its reason, in all three rounds.
     let lines: Vec<String> = guard
         .recent_lines()
         .into_iter()
         .filter(|line| line.contains("asset could not load"))
         .collect();
-    assert_eq!(lines.len(), cases.len(), "{lines:#?}");
-    for &(asset, _, reason) in &cases {
+    assert_eq!(lines.len(), cases.len() + CYCLE.len(), "{lines:#?}");
+    let cycle = CYCLE.map(|asset| (asset, AssetKind::Raw, Reason::Dependency));
+    for &(asset, _, reason) in cases.iter().chain(&cycle) {
         let named: Vec<_> = lines
             .iter()
             .filter(|line| line.contains(&format!("asset={asset} ")))
@@ -1815,4 +1851,199 @@ fn t_eng_09_each_failure_has_its_reason_one_log_line_per_id_and_is_tried_again_o
         assert_eq!(named.len(), 1, "{asset}: {lines:#?}");
         assert!(named[0].contains(&format!("reason={reason}")), "{}", named[0]);
     }
+}
+
+/// A request for `asset` as a dependency of `parent` (ENG-053), both `raw`.
+fn dependency(asset: &str, parent: &str) -> Request {
+    request(asset, AssetKind::Raw).dependency_of(id(parent), AssetKind::Raw)
+}
+
+/// ENG-053, ENG-055: two assets naming each other close a dependency cycle. The request that closes it is refused
+/// with `dependency` and makes no handle on the cycle; both entries, not finished yet, fail with `dependency` and
+/// their loads never run. The asset that names the cycle from outside it is not on it: it loads, keeping a failed
+/// dependency (ENG-056). Released once unreferenced, the cycle is forgotten, and the next requests try again.
+#[test]
+fn eng_053_a_two_entry_cycle_fails_both_entries_with_dependency() {
+    let (pool, assets, source) = manager(
+        Synthetic::default()
+            .with("raw/root.txt", AssetKind::Raw, b"root")
+            .with("raw/a.txt", AssetKind::Raw, b"alpha")
+            .with("raw/b.txt", AssetKind::Raw, b"beta"),
+    );
+    for round in 0..2 {
+        let root = assets.request(request("raw/root.txt", AssetKind::Raw), &text());
+        let a = assets.request(dependency("raw/a.txt", "raw/root.txt"), &text());
+        let b = assets.request(dependency("raw/b.txt", "raw/a.txt"), &text());
+        assert_eq!((a.state(), b.state()), (AssetState::Queued, AssetState::Queued));
+        let closing = assets.request(dependency("raw/a.txt", "raw/b.txt"), &text());
+        assert_eq!(closing.state(), AssetState::Failed);
+        assert_eq!(
+            closing.failure().map(|failure| failure.reason),
+            Some(Reason::Dependency)
+        );
+        for (handle, asset) in [(&a, "raw/a.txt"), (&b, "raw/b.txt")] {
+            assert_eq!(handle.state(), AssetState::Failed, "{asset}");
+            let failure = handle.failure().unwrap();
+            assert_eq!(failure.reason, Reason::Dependency, "{asset}");
+            assert!(failure.detail.contains("dependency cycle"), "{failure}");
+        }
+        settle(&pool, &assets);
+        assert_eq!(root.get().as_deref().map(String::as_str), Some("root"));
+        assert!(a.get().is_none() && b.get().is_none());
+        assert_eq!(source.reads(), round + 1, "only the root is read");
+        let stats = assets.stats();
+        assert_eq!(stats.failures(Reason::Dependency), 2 * (round as u64 + 1));
+        assert_eq!(stats.entries(AssetKind::Raw, AssetState::Failed), 2);
+
+        // The refused request held nothing: dropping the cycle's handles releases both at the next F3.
+        drop((a, b, closing));
+        f3(&assets, Duration::ZERO);
+        assert!(!assets.contains(&id("raw/a.txt"), AssetKind::Raw));
+        assert!(!assets.contains(&id("raw/b.txt"), AssetKind::Raw));
+        drop(root);
+        assets.release_unreferenced();
+        assert!(!assets.contains(&id("raw/root.txt"), AssetKind::Raw));
+    }
+    // Forgotten with their entries: the same assets named without the cycle load.
+    let a = assets.request(request("raw/a.txt", AssetKind::Raw), &text());
+    let b = assets.request(dependency("raw/b.txt", "raw/a.txt"), &text());
+    settle(&pool, &assets);
+    assert_eq!(a.get().as_deref().map(String::as_str), Some("alpha"));
+    assert_eq!(b.get().as_deref().map(String::as_str), Some("beta"));
+}
+
+/// ENG-053: an asset naming itself is a cycle of one: the request is refused with `dependency` without a handle on
+/// the entry, and the entry, not finished yet, fails with `dependency`. Nothing holds it but its holders, so once
+/// unreferenced it is released, and the next request tries again.
+#[test]
+fn eng_053_an_asset_naming_itself_fails_with_dependency_and_is_released_once_unreferenced() {
+    let (pool, assets, source) = manager(Synthetic::default().with("raw/a.txt", AssetKind::Raw, b"alpha"));
+    let a = assets.request(request("raw/a.txt", AssetKind::Raw), &text());
+    let itself = assets.request(dependency("raw/a.txt", "raw/a.txt"), &text());
+    for handle in [&a, &itself] {
+        assert_eq!(handle.state(), AssetState::Failed);
+        let failure = handle.failure().unwrap();
+        assert_eq!(failure.reason, Reason::Dependency);
+        assert!(failure.detail.contains("names itself"), "{failure}");
+    }
+    settle(&pool, &assets);
+    assert_eq!(source.reads(), 0, "its load was cancelled");
+    assert!(a.get().is_none());
+    assert_eq!(assets.stats().failures(Reason::Dependency), 1);
+    drop(a);
+    f3(&assets, Duration::ZERO);
+    assert!(
+        !assets.contains(&id("raw/a.txt"), AssetKind::Raw),
+        "released while the refused handle lives"
+    );
+    let again = assets.request(request("raw/a.txt", AssetKind::Raw), &text());
+    settle(&pool, &assets);
+    assert_eq!(again.get().as_deref().map(String::as_str), Some("alpha"));
+    drop(itself);
+}
+
+/// ENG-053: a chain of dependencies 16 deep below its root loads; a request that would put an asset at depth 17 is
+/// refused with `dependency` and has no entry, its parent keeping a failed dependency and loading (ENG-056); the next
+/// F3 lists the refusal (ENG-051). A request that joins two chains counts both: the depth above the parent and the
+/// chain below the requested asset; refused, it leaves the requested asset's entry as it was, and no F3 lists that
+/// entry as failed.
+#[test]
+fn eng_053_a_chain_16_deep_is_accepted_and_one_deeper_is_refused() {
+    let name = |chain: &str, depth: usize| format!("raw/{chain}{depth}.txt");
+    let mut source = Synthetic::default();
+    for depth in 0..=17 {
+        source = source.with(&name("d", depth), AssetKind::Raw, b"link");
+    }
+    for depth in 0..=8 {
+        source = source.with(&name("e", depth), AssetKind::Raw, b"link");
+    }
+    let (pool, assets, _) = manager(source);
+    let mut chain = vec![assets.request(request(&name("d", 0), AssetKind::Raw), &text())];
+    for depth in 1..=MAX_DEPENDENCY_DEPTH {
+        chain.push(assets.request(dependency(&name("d", depth), &name("d", depth - 1)), &text()));
+    }
+    let deeper = assets.request(dependency(&name("d", 17), &name("d", 16)), &text());
+    assert_eq!(deeper.state(), AssetState::Failed);
+    let failure = deeper.failure().unwrap();
+    assert_eq!(failure.reason, Reason::Dependency);
+    assert!(failure.detail.contains("17 deep"), "{failure}");
+    assert!(!assets.contains(&id(&name("d", 17)), AssetKind::Raw), "no entry");
+    settle(&pool, &assets);
+    for (depth, link) in chain.iter().enumerate() {
+        assert_eq!(link.state(), AssetState::Ready, "depth {depth}");
+    }
+    let failed = |asset: &str| Change {
+        id: id(asset),
+        kind: AssetKind::Raw,
+        state: AssetState::Failed,
+    };
+    assert!(assets.changed().contains(&failed(&name("d", 17))));
+    assert_eq!(assets.stats().failures(Reason::Dependency), 1);
+
+    // A chain of 8 below e0: named from depth 7 it ends at depth 16; from depth 8 it would end at 17.
+    let mut other = vec![assets.request(request(&name("e", 0), AssetKind::Raw), &text())];
+    for depth in 1..=8 {
+        other.push(assets.request(dependency(&name("e", depth), &name("e", depth - 1)), &text()));
+    }
+    let refused = assets.request(dependency(&name("e", 0), &name("d", 8)), &text());
+    assert_eq!(
+        refused.failure().map(|failure| failure.reason),
+        Some(Reason::Dependency)
+    );
+    let joined = assets.request(dependency(&name("e", 0), &name("d", 7)), &text());
+    assert!(joined.failure().is_none());
+    settle(&pool, &assets);
+    assert_eq!(joined.state(), AssetState::Ready);
+    assert!(
+        !assets.changed().contains(&failed(&name("e", 0))),
+        "{:?}",
+        assets.changed()
+    );
+    assert_eq!(assets.stats().failures(Reason::Dependency), 2);
+}
+
+/// ENG-053, ENG-056: a dependency is requested with its parent entry's class, whatever the class its request
+/// names; a dependency that fails (here `missing`) does not fail its parent, which loads and keeps the failed
+/// dependency's handle; a parent with no entry leaves the request's own class.
+#[test]
+fn eng_053_a_dependency_has_its_parents_class_and_its_failure_does_not_fail_the_parent() {
+    let (pool, assets, _) = manager(
+        Synthetic::default()
+            .with("raw/parent.txt", AssetKind::Raw, b"parent")
+            .with("raw/child.txt", AssetKind::Raw, b"child")
+            .with("raw/orphan.txt", AssetKind::Raw, b"orphan"),
+    );
+    let parent = assets.request(
+        Request::new(id("raw/parent.txt"), AssetKind::Raw, TaskClass::High),
+        &text(),
+    );
+    let child = assets.request(
+        Request::new(id("raw/child.txt"), AssetKind::Raw, TaskClass::Low)
+            .dependency_of(id("raw/parent.txt"), AssetKind::Raw),
+        &text(),
+    );
+    let missing = assets.request(dependency("raw/missing.txt", "raw/parent.txt"), &text());
+    let orphan = assets.request(
+        Request::new(id("raw/orphan.txt"), AssetKind::Raw, TaskClass::Low)
+            .dependency_of(id("raw/gone.txt"), AssetKind::Raw),
+        &text(),
+    );
+    assert_eq!(
+        assets.entry_class(&id("raw/child.txt"), AssetKind::Raw),
+        Some(TaskClass::High)
+    );
+    assert_eq!(
+        assets.entry_class(&id("raw/orphan.txt"), AssetKind::Raw),
+        Some(TaskClass::Low)
+    );
+    settle(&pool, &assets);
+    assert_eq!(
+        missing.failure().map(|failure| failure.reason),
+        Some(Reason::Missing)
+    );
+    assert_eq!(parent.state(), AssetState::Ready);
+    assert_eq!(parent.get().as_deref().map(String::as_str), Some("parent"));
+    assert_eq!(child.state(), AssetState::Ready);
+    assert_eq!(orphan.state(), AssetState::Ready);
+    assert_eq!(assets.stats().failures(Reason::Dependency), 0);
 }

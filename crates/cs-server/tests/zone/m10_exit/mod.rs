@@ -1311,16 +1311,31 @@ async fn exercise(exit: Exit) {
 
 #[tokio::test]
 async fn t_nqs_17_m10_exit_bot_session() {
+    // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+    if !crate::test_process::alone(concat!(module_path!(), "::t_nqs_17_m10_exit_bot_session")) {
+        return;
+    }
     exercise(Exit::Kill).await;
 }
 
 #[tokio::test]
 async fn t_nqs_18_m10_exit_bot_session() {
+    // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+    if !crate::test_process::alone(concat!(module_path!(), "::t_nqs_18_m10_exit_bot_session")) {
+        return;
+    }
     exercise(Exit::Milestone).await;
 }
 
 #[tokio::test]
 async fn m10_exit_replays_with_an_optional_weapon() {
+    // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::m10_exit_replays_with_an_optional_weapon"
+    )) {
+        return;
+    }
     let release = fixture::release_with_weapons();
     let mut scenario = Scenario::synthetic();
     scenario.weapon = Some(502);
@@ -1340,6 +1355,14 @@ async fn m10_exit_replays_with_an_optional_weapon() {
 #[tokio::test]
 #[should_panic(expected = "cannot equip CS_M10_EXIT_WEAPON=503 in slot 0 for class")]
 async fn m10_exit_refuses_a_weapon_above_the_bots_level() {
+    // Reads lines from a scoped subscriber, so it runs alone (crate::test_process). Its own process
+    // panicked as expected, so this one does too.
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::m10_exit_refuses_a_weapon_above_the_bots_level"
+    )) {
+        panic!("cannot equip CS_M10_EXIT_WEAPON=503 in slot 0 for class: checked in its own process");
+    }
     let release = fixture::release_with_weapons();
     let mut scenario = Scenario::synthetic();
     scenario.weapon = Some(503);

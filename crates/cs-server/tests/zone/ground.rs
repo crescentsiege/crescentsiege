@@ -528,6 +528,13 @@ async fn t_ent_13_q1476_corpse_linked_bundle_goes_with_its_corpse() {
 
 #[tokio::test]
 async fn t_isv_07_bot_kills_loots_and_audits_corpse_bundle() {
+    // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::t_isv_07_bot_kills_loots_and_audits_corpse_bundle"
+    )) {
+        return;
+    }
     let release = release(
         "
 [ground]
@@ -544,7 +551,6 @@ money_max = 10
     let occupied = [inventory_slot(0, 2001, 1, 0, 0), inventory_slot(1, 2002, 1, 0, 0)];
     let log = SeedLog::default();
     let writer = log.clone();
-    crate::network_support::keep_multi_dispatch();
     let subscriber = tracing_subscriber::fmt()
         .with_ansi(false)
         .with_writer(move || writer.clone())

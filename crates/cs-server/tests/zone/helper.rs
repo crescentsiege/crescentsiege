@@ -318,11 +318,17 @@ whole_metres = true
 #[tokio::test]
 async fn hls_004_accepted_town_return_is_logged_at_debug_with_zone_from_and_to() {
     use tracing::instrument::WithSubscriber as _;
+    // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::hls_004_accepted_town_return_is_logged_at_debug_with_zone_from_and_to"
+    )) {
+        return;
+    }
 
     let release = release("[town]\ncooldown = 30\n", NO_REGEN, ReleaseOverrides::default());
     let log = SeedLog::default();
     let writer = log.clone();
-    crate::network_support::keep_multi_dispatch();
     let subscriber = tracing_subscriber::fmt()
         .with_ansi(false)
         .with_max_level(tracing::Level::DEBUG)
@@ -366,6 +372,13 @@ async fn t_hls_03_recommend_visible_player_once_per_cooldown_without_reply() {
     use cs_bot::proto::{EntityKind, Recommend};
     use cs_pack_core::AssetKind;
     use cs_server::server::{CombatTestCommand as Command, CombatTestReply as Reply};
+    // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::t_hls_03_recommend_visible_player_once_per_cooldown_without_reply"
+    )) {
+        return;
+    }
 
     let audit = super::super::network_support::Audit::default();
     let _audit_guard = tracing::subscriber::set_default(audit.subscriber("cs_server::zone::events"));

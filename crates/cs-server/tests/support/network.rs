@@ -1,6 +1,6 @@
 use std::future::Future;
 use std::io::{self, Write};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cs_bot::{
@@ -126,15 +126,6 @@ pub async fn item_storage_barrier(server: &Server) {
         .unwrap();
 }
 
-/// Keep tracing on its multi-dispatch registration path. With a single registered dispatch, another
-/// test can register a callsite under its no-op thread default and cache "never", so a subscriber
-/// scoped to one test (`with_subscriber`, `set_default`) would miss the event. Call this before
-/// building such a subscriber.
-pub fn keep_multi_dispatch() {
-    static NOOP: OnceLock<tracing::Dispatch> = OnceLock::new();
-    NOOP.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new()));
-}
-
 #[derive(Clone, Default)]
 pub struct Audit(pub Arc<Mutex<Vec<u8>>>);
 
@@ -150,7 +141,6 @@ impl Write for Audit {
 
 impl Audit {
     pub fn subscriber(&self, target: &'static str) -> impl tracing::Subscriber + use<> {
-        keep_multi_dispatch();
         let writer = self.clone();
         tracing_subscriber::registry().with(
             tracing_subscriber::fmt::layer()

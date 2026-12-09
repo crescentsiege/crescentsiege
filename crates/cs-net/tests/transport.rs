@@ -934,8 +934,17 @@ async fn trusted_proxy_local_closes_quietly_without_an_accept_result() {
             .await
             .is_err()
     );
+    // The only line naming the peer is one a task of this runtime writes for it now: the needle matches this
+    // capture's lines, and the quiet close wrote none.
+    let client = peer.local_addr().unwrap();
+    tokio::spawn(async move { tracing::warn!(peer = %client, "capture probe") })
+        .await
+        .unwrap();
     let bytes = log.bytes();
-    assert!(!std::str::from_utf8(&bytes).unwrap().contains(&peer_field));
+    let text = std::str::from_utf8(&bytes).unwrap();
+    let lines: Vec<_> = text.lines().filter(|line| line.contains(&peer_field)).collect();
+    assert_eq!(lines.len(), 1, "{text}");
+    assert!(lines[0].contains("capture probe"), "{text}");
 }
 
 #[cfg(feature = "dev-plaintext")]

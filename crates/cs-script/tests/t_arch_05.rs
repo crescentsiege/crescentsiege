@@ -413,6 +413,13 @@ fn t_arch_05_a_rule_that_keeps_failing_is_disabled_until_restart() {
         assert!(h.is_disabled("flaky"));
         let alerts = logs.lines_with(&["ALERT", "flaky", "disabled until restart", "ERROR"]);
         assert_eq!(alerts.len(), 1, "{}", logs.text());
+        // Every failure so far was logged, so the silence below is the disabled rule's.
+        assert_eq!(
+            logs.lines_with(&["rule script failed", "flaky"]).len(),
+            19,
+            "{}",
+            logs.text()
+        );
 
         // Disabled: the script no longer runs, even for inputs it would handle.
         logs.clear();

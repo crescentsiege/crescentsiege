@@ -27,6 +27,9 @@ use cs_storage::{
 };
 use tokio::time::timeout;
 
+#[path = "support/test_process.rs"]
+mod test_process;
+
 // Shared with `unit_world`, which uses the builder's NPC and walk-grid parts.
 #[path = "unit_world/release.rs"]
 #[allow(dead_code)]

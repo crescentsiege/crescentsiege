@@ -101,6 +101,11 @@ impl WorldEntities {
         self.zone
     }
 
+    /// Begins the frame on the store's fade clock: entity fades integrate the clamped dt (ENG-022, Q-1678).
+    pub fn begin_frame(&mut self, time: cs_engine::clock::FrameTime) {
+        self.store.begin_frame(time.now, time.dt, time.clamped);
+    }
+
     pub fn zone_rules(&self, content: &FrontContent) -> ZoneRules {
         self.server_zone_rules
             .unwrap_or_else(|| ZoneRules::from_zone(content, self.zone))

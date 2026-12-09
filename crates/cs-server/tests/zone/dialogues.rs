@@ -728,6 +728,13 @@ do=[{op='log',tag='verified',values=[-1,0,1]}, {op='say',text='test.answer'}]
 
 #[tokio::test]
 async fn t_nqs_05_depth_steps_partial_success_and_commit_failure() {
+    // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::t_nqs_05_depth_steps_partial_success_and_commit_failure"
+    )) {
+        return;
+    }
     let audit = super::super::network_support::Audit::default();
     let _audit_guard = tracing::subscriber::set_default(audit.subscriber("cs_server::zone::events"));
     let mut events = String::from(

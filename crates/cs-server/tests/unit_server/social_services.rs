@@ -1371,10 +1371,6 @@ impl std::io::Write for Captured {
 
 impl Captured {
     fn run<T>(&self, work: impl FnOnce() -> T) -> T {
-        // A process-wide dispatcher keeps callsites from caching "never" under the no-op
-        // default, so this thread's scoped subscriber sees every event.
-        static KEEP: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
-        KEEP.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new()));
         let writer = self.clone();
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
@@ -1397,6 +1393,13 @@ fn t_css_18_stopped_server_clan_commands_and_mail_purge_are_logged() {
     use cs_server::admin::social::{ClanCommand, stopped_clan, stopped_mail_purge};
     use cs_server::admin::{AdminCommand, AdminContext};
     let _timed = Timed::start("t_css_18_admin");
+    // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::t_css_18_stopped_server_clan_commands_and_mail_purge_are_logged"
+    )) {
+        return;
+    }
     let release = social("[clans]\nname_hold_days=1\n").build();
     let config = Harness::config(&release.root, REALM).unwrap();
     let dir = tempfile::tempdir().unwrap();

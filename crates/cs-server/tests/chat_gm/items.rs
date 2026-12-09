@@ -125,6 +125,13 @@ fn inventory_update(message: ServerMessage) -> Option<InventoryUpdate> {
 #[tokio::test]
 async fn t_isv_14_item_commands_levels_effects_and_audit() {
     use GmLevel::{Administrator, GameMaster, Helper, Player as Regular};
+    // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::t_isv_14_item_commands_levels_effects_and_audit"
+    )) {
+        return;
+    }
 
     let audit = Audit::default();
     let release = item_release(false);

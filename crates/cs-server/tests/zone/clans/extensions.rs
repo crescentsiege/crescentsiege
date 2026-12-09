@@ -1469,6 +1469,13 @@ async fn t_css_09_zone_combat_and_targeting_rules_follow_clan_relation() {
 /// symbol change and disband are logged with their actor and a timestamp.
 #[tokio::test]
 async fn t_css_18_player_clan_changes_are_logged_with_actor_and_time() {
+    // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::t_css_18_player_clan_changes_are_logged_with_actor_and_time"
+    )) {
+        return;
+    }
     let log = crate::network_support::Audit::default();
     let _subscriber = tracing::subscriber::set_default(log.subscriber("cs_server::clans::requests"));
     let f = Fixture::launch(

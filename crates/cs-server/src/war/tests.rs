@@ -110,6 +110,44 @@ fn war_034_war_121_closing_commander_view_stays_set_until_demotion() {
     assert!(!marked());
 }
 
+/// WAR-062, TST-007: under a stepped war clock, the seconds a character spends in the war's
+/// zones follow that clock's steps, never the time the process takes between them.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(start_paused = true)]
+async fn war_062_participation_seconds_follow_the_war_clock() {
+    let mut settings = Settings::default();
+    let clock = settings.set_clock_for_test(1_000);
+    let wars = Wars::with_worlds(
+        Data {
+            definitions: BTreeMap::from([(7, definition())]),
+            ..Data::default()
+        },
+        settings,
+        [1],
+    );
+    let world = &wars.worlds[&1];
+    world.state().set_instance(instance(WarPhase::Open));
+    let (visitor, fighter) = (CharId(5), CharId(6));
+    let seconds = |id| {
+        world
+            .state()
+            .instance(7)
+            .and_then(|row| row.tallies.get(&id))
+            .map(|tally| tally.seconds)
+    };
+
+    wars.war_present(1, 2, visitor, 1);
+    wars.war_present(1, 3, fighter, 2);
+    tokio::time::advance(std::time::Duration::from_secs(30)).await;
+    wars.war_departed(1, 2, visitor);
+    assert_eq!(seconds(visitor), None, "process time alone is no participation");
+
+    clock.set(1_004);
+    tokio::time::advance(std::time::Duration::from_secs(30)).await;
+    wars.accrue_time(world, 7, wars.instant(), true);
+    assert_eq!(seconds(fighter), Some(4));
+}
+
 #[test]
 fn q_977_closed_wars_replay_only_with_a_last_winner() {
     let wars = wars(Data {

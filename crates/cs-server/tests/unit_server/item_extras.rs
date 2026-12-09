@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{self, Write};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use cs_bot::proto::{
     ClientMessage, FeatureWindow, FormChoiceClose, FormChoiceCloseReason, FormChoiceOpen, FormChoose,
@@ -543,10 +543,6 @@ impl Write for Audit {
 
 impl Audit {
     fn subscriber(&self, target: &'static str) -> impl tracing::Subscriber + use<> {
-        // With a single registered dispatch, another test can register a callsite under its
-        // no-op thread default and cache "never"; a second dispatch keeps the per-call check.
-        static NOOP: OnceLock<tracing::Dispatch> = OnceLock::new();
-        NOOP.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new()));
         let writer = self.clone();
         tracing_subscriber::registry().with(
             tracing_subscriber::fmt::layer()
@@ -567,6 +563,13 @@ impl Audit {
 #[tokio::test]
 async fn ixs_001_002_choice_rows_are_filtered_ordered_truncated_and_replaced() {
     let _timed = Timed::start("ixs_001_002");
+    // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::ixs_001_002_choice_rows_are_filtered_ordered_truncated_and_replaced"
+    )) {
+        return;
+    }
     let audit = Audit::default();
     let mut f = Fixture::new(true, true, false)
         .with_subscriber(audit.subscriber("cs_server::zone::item_extras"))

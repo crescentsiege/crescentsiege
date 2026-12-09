@@ -316,10 +316,13 @@ async fn hls_004_accepted_town_return_is_logged_at_debug_with_zone_from_and_to()
     use tracing::instrument::WithSubscriber as _;
 
     let _timed = Timed::start("hls_004");
-    // A second, idle dispatcher keeps tracing from caching a callsite's interest from another
-    // test's (absent) subscriber.
-    static IDLE: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
-    IDLE.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new()));
+    // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::hls_004_accepted_town_return_is_logged_at_debug_with_zone_from_and_to"
+    )) {
+        return;
+    }
     let log = Log::default();
     let writer = log.clone();
     let subscriber = tracing_subscriber::fmt()

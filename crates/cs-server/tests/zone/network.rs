@@ -1674,7 +1674,6 @@ async fn startup_npc_snapshot(
     drop(db);
     let log = SeedLog::default();
     let writer = log.clone();
-    crate::network_support::keep_multi_dispatch();
     let subscriber = tracing_subscriber::fmt()
         .with_ansi(false)
         .with_max_level(tracing::Level::INFO)
@@ -1707,6 +1706,13 @@ async fn startup_npc_snapshot(
 
 #[tokio::test]
 async fn t_svd_03_t_wld_03_spawns_all_non_war_copies_in_file_order() {
+    // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::t_svd_03_t_wld_03_spawns_all_non_war_copies_in_file_order"
+    )) {
+        return;
+    }
     let (entry, spawns, _) = startup_npc_snapshot(&npc_release(), Some(8128)).await;
     let expected = std::iter::repeat_n(7, 2)
         .chain(std::iter::repeat_n(8, 16))
@@ -1749,6 +1755,13 @@ async fn t_svd_03_t_wld_03_spawns_all_non_war_copies_in_file_order() {
 
 #[tokio::test]
 async fn t_wld_13_startup_rect_circle_path_and_fallback_placement() {
+    // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::t_wld_13_startup_rect_circle_path_and_fallback_placement"
+    )) {
+        return;
+    }
     let (_, spawns, _) = startup_npc_snapshot(&npc_release(), Some(8128)).await;
     let grid = npc_grid();
     for spawn in &spawns[2..10] {
@@ -1777,6 +1790,13 @@ async fn t_wld_13_startup_rect_circle_path_and_fallback_placement() {
 
 #[tokio::test]
 async fn t_wld_18_npc_startup_replays_with_configured_seed() {
+    // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::t_wld_18_npc_startup_replays_with_configured_seed"
+    )) {
+        return;
+    }
     let release = npc_release();
     let (_, first, drawn_seed) = startup_npc_snapshot(&release, None).await;
     let (_, replay, replay_seed) = startup_npc_snapshot(&release, Some(drawn_seed)).await;

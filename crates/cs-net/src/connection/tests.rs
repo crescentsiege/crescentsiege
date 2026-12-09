@@ -661,6 +661,13 @@ impl std::io::Write for LogBuffer {
 
 #[tokio::test(start_paused = true)]
 async fn net_022_an_undecodable_message_closes_logs_its_id_and_reason_and_tells_only_protocol_error() {
+    // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::net_022_an_undecodable_message_closes_logs_its_id_and_reason_and_tells_only_protocol_error"
+    )) {
+        return;
+    }
     let output = LogBuffer::default();
     let writer = output.clone();
     let subscriber = tracing_subscriber::fmt()

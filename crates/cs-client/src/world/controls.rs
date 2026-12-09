@@ -1308,6 +1308,95 @@ mod tests {
         assert_eq!(stats.figures().clamped, 1, "the clamped frame is counted");
     }
 
+    /// T-ENG-02 (ENG-021, ENG-022, Q-1678): across a simulated 2 s stall an entity's fade-in, begun by the frame's
+    /// first step, advances by at most `engine.max_step`; without the stall it runs on the frame time.
+    #[test]
+    fn t_eng_02_a_2_s_stall_advances_an_entity_fade_by_at_most_the_clamp() {
+        use crate::{
+            front::{FrontOptions, FrontRuntime, roles::FrontContent, stub::StubConfig},
+            session::messages::{EntityKind, ServerMessage},
+            world::entities::WorldEntities,
+        };
+        use cs_engine::{
+            clock::FrameClock,
+            frame::{FrameHost, FrameStep},
+        };
+        use cs_platform::clock::ManualClock;
+        use std::time::Duration;
+
+        let source = ManualClock::at(Duration::from_secs(4));
+        let mut frames = FrameClock::with_source(&source, Duration::from_millis(100), None);
+        let profile = Profile::defaults(&profile_schema().unwrap(), &engine_tables().unwrap());
+        let content = FrontContent::empty(profile.clone()).unwrap();
+        let port = StubConfig::default().into_port(3, "|").unwrap();
+        let mut front =
+            FrontRuntime::new(FrontOptions::default(), profile, Ok(content), Box::new(port)).unwrap();
+        let first = frames.begin();
+        front.step(FrameStep::Begin, first);
+
+        let mut entities = WorldEntities::new(&front.content.profile, 1);
+        entities.store.entered();
+        let spawn = ServerMessage::EntitySpawn {
+            id: 7,
+            kind: EntityKind::Npc,
+            template: 1,
+            name: String::new(),
+            position: [0.0; 3],
+            heading: 0.0,
+            nation: 1,
+            level: 1,
+            hp_pct: 100,
+            state: 0,
+            appearance: vec![],
+            equipment: vec![],
+            zone_object: None,
+            form: None,
+            player: None,
+            wear: None,
+            social: None,
+            standing: None,
+            companion: None,
+            reach_radius: None,
+            arrival: None,
+        };
+        assert!(entities.observe(&spawn, &front.content, first.now));
+        front.world_entities = Some(entities);
+        let fade = |front: &FrontRuntime, now: f64| {
+            front
+                .world_entities
+                .as_ref()
+                .and_then(|entities| entities.store.get(7))
+                .map(|entity| entity.plug_opacity(now, false))
+                .unwrap()
+        };
+        // `entities.fade_in` is 0.25 s.
+        assert_eq!(fade(&front, first.now), 0.0);
+
+        source.advance(Duration::from_millis(50));
+        let normal = frames.begin();
+        front.step(FrameStep::Begin, normal);
+        assert!(
+            (fade(&front, normal.now) - 0.2).abs() < 1e-5,
+            "{}",
+            fade(&front, normal.now)
+        );
+
+        source.advance(Duration::from_secs(2));
+        let stalled = frames.begin();
+        assert!(stalled.clamped);
+        front.step(FrameStep::Begin, stalled);
+        assert!(
+            (fade(&front, stalled.now) - 0.6).abs() < 1e-5,
+            "the fade ran 0.05 s and the clamped 0.1 s: {}",
+            fade(&front, stalled.now)
+        );
+
+        source.advance(Duration::from_millis(100));
+        let after = frames.begin();
+        front.step(FrameStep::Begin, after);
+        assert_eq!(fade(&front, after.now), 1.0);
+    }
+
     #[test]
     fn eng_023_move_report_ticks_floor_wrap_and_use_the_entry_anchor() {
         let (_, controls) = setup();

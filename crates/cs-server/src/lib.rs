@@ -26,6 +26,8 @@ pub mod ops;
 mod panics;
 pub mod server;
 mod social;
+#[cfg(test)]
+mod test_process;
 mod war;
 mod world;
 mod zone;

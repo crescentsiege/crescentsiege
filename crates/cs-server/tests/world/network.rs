@@ -1178,6 +1178,13 @@ async fn ses_014_rejects_foreign_sealed_deleted_and_banned_selections() {
 
 #[tokio::test]
 async fn srv_011_save_retry_keeps_the_character_online_until_storage_recovers() {
+    // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::srv_011_save_retry_keeps_the_character_online_until_storage_recovers"
+    )) {
+        return;
+    }
     let release = build_synthetic_release(ReleaseOverrides::default());
     let (_work, _, mut config, tls) = fixture(&release);
     config.worlds[0].capacity = 1;
@@ -1389,6 +1396,13 @@ async fn ses_030_stale_input_is_counted_during_logout_and_return_save() {
 
 #[tokio::test]
 async fn srv_011_deterministic_final_save_error_releases_the_lease() {
+    // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::srv_011_deterministic_final_save_error_releases_the_lease"
+    )) {
+        return;
+    }
     let release = build_synthetic_release(ReleaseOverrides::default());
     let (_work, _, mut config, tls) = fixture(&release);
     config.worlds[0].capacity = 1;
@@ -1499,6 +1513,13 @@ async fn srv_010_zone_panic_saves_residents_disconnects_and_rehomes_new_entries(
 #[cfg(feature = "test-hooks")]
 #[tokio::test]
 async fn srv_011_return_after_zone_failure_completes_the_requested_reply() {
+    // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::srv_011_return_after_zone_failure_completes_the_requested_reply"
+    )) {
+        return;
+    }
     let release = build_synthetic_release(ReleaseOverrides::default());
     let (_work, _, mut config, tls) = fixture(&release);
     config.storage.busy_timeout = Duration::from_millis(25);

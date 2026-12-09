@@ -23,6 +23,11 @@ const SEQUENCE: &str = "textures/seq.cstexseq";
 const SEQUENCE_TOML: &[u8] =
     b"frames = [\"textures/f0.ktx2\", \"textures/f1.ktx2\"]\nframe_rate = 2\nloop_mode = \"loop\"\n";
 const FRAMES: [&str; 2] = ["textures/f0.ktx2", "textures/f1.ktx2"];
+/// A texture sequence of the fixture's release that names itself as its first frame (ENG-053).
+const SELF_SEQUENCE: &str = "textures/self.cstexseq";
+const SELF_SEQUENCE_TOML: &[u8] =
+    b"frames = [\"textures/self.cstexseq\", \"textures/f0.ktx2\"]\nframe_rate = 2\n\
+                                    loop_mode = \"loop\"\n";
 
 fn id(text: &str) -> AssetId {
     text.parse().unwrap()
@@ -152,6 +157,7 @@ fn fixture_on(config: AssetConfig, pool: TaskPool, stepped: bool) -> Fixture {
                 &solid_ktx2([20, 20, 20, 255]),
             )
             .with(SEQUENCE, AssetKind::Texture, SEQUENCE_TOML)
+            .with(SELF_SEQUENCE, AssetKind::Texture, SELF_SEQUENCE_TOML)
             .with("sounds/a.flac", AssetKind::Sound, b"not a texture"),
         gate: Arc::clone(&gate),
         reads: Arc::clone(&reads),
@@ -953,4 +959,44 @@ fn eng_051_held_texture_work_refused_when_raised_fails_as_a_held_load_does() {
     assert_eq!(window.state(), LoadState::Ready);
     assert_eq!(entries(&fixture.manager, AssetState::Ready), 2);
     drop((raised, a));
+}
+
+/// ENG-053, TEX-020: a sequence's frames are requested as its dependencies, so a sequence that names itself as a frame
+/// closes a dependency cycle: its entry fails with `dependency` at the next F3, logged under its ID, while its other
+/// frame loads. The frame's refused request holds nothing, so the sequence's entry, not holding itself, is released
+/// once its last handle goes.
+#[test]
+fn eng_053_a_sequence_naming_itself_as_a_frame_fails_with_dependency_and_is_released() {
+    let mut fixture = fixture_on(AssetConfig::default(), TaskPool::stepped(1), true);
+    let sequence = fixture.cache.load_sequence(id(SELF_SEQUENCE));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while sequence.frames().is_none() {
+        assert!(Instant::now() < deadline, "the descriptor was never read");
+        while fixture.pool.step() {}
+        fixture.cache.upload_frame().unwrap();
+    }
+    fixture.manager.apply(Duration::ZERO, Duration::from_secs(60));
+    assert!(
+        fixture
+            .manager
+            .changed()
+            .contains(&crate::assets::manager::Change {
+                id: id(SELF_SEQUENCE),
+                kind: AssetKind::Texture,
+                state: AssetState::Failed,
+            }),
+        "{:?}",
+        fixture.manager.changed()
+    );
+    assert_eq!(fixture.manager.stats().failures(Reason::Dependency), 1);
+    assert!(fixture.manager.contains(&id(FRAMES[0]), AssetKind::Texture));
+
+    drop(sequence);
+    fixture
+        .manager
+        .apply(Duration::from_millis(16), Duration::from_secs(60));
+    assert!(
+        !fixture.manager.contains(&id(SELF_SEQUENCE), AssetKind::Texture),
+        "released: nothing but its handle held it"
+    );
 }

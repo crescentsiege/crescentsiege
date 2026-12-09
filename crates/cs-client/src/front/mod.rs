@@ -1233,6 +1233,9 @@ impl FrontRuntime {
 
     fn begin(&mut self, time: FrameTime, placement_world: Option<PlacementWorld<'_>>) {
         self.time = time;
+        if let Some(entities) = &mut self.world_entities {
+            entities.begin_frame(time);
+        }
         let zone = self
             .world_entities
             .as_ref()

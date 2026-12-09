@@ -14,6 +14,10 @@ pub mod realms;
 pub mod settings;
 pub mod startup;
 pub mod strings;
+// Only the window's tests read captured log lines.
+#[cfg(test)]
+#[cfg(feature = "window")]
+mod test_process;
 pub mod ui;
 pub mod update;
 

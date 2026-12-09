@@ -1196,6 +1196,13 @@ return {
 #[cfg(feature = "test-hooks")]
 #[tokio::test]
 async fn npc_strike_gate_runs_before_hit_chance() {
+    // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::npc_strike_gate_runs_before_hit_chance"
+    )) {
+        return;
+    }
     let log = crate::network_support::Audit::default();
     let _subscriber = tracing::subscriber::set_default(log.subscriber("cs_server::zone::npc::combat"));
     let release = combat_release(
@@ -1265,6 +1272,13 @@ return {
 #[cfg(feature = "test-hooks")]
 #[tokio::test]
 async fn basic_strikes_require_centre_distance_strictly_inside_the_limit() {
+    // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::basic_strikes_require_centre_distance_strictly_inside_the_limit"
+    )) {
+        return;
+    }
     let log = crate::network_support::Audit::default();
     let _subscriber = tracing::subscriber::set_default(log.subscriber("cs_server::zone::npc::combat"));
     let release = combat_release(

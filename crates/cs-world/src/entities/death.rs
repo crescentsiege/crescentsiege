@@ -172,7 +172,7 @@ impl Entity {
             return;
         }
         if self.death.despawn {
-            self.death.fade = Some(Fade::new(1.0, 0.0, now, settings.corpse_fade));
+            self.death.fade = Some(Fade::new(1.0, 0.0, &self.clock, now, settings.corpse_fade));
         } else if settings.corpse_remain > 0.0 && (self.kind != Kind::Player || player_fade) {
             let timer = if settings.corpse_from_death {
                 self.death.reported.unwrap_or(start)
@@ -187,13 +187,21 @@ impl Entity {
                 fade_start.max(self.death.corpse_at.unwrap_or(now))
             };
             if now >= from {
-                self.death.fade = Some(Fade::new(1.0, 0.0, from, (expires - from).max(0.0) as f32));
+                // The fade's start is a client-clock stamp mapped onto the fade clock, so a clamped frame
+                // advances the fade by at most its dt (ENG-022, Q-1678).
+                self.death.fade = Some(Fade::new(
+                    1.0,
+                    0.0,
+                    &self.clock,
+                    from,
+                    (expires - from).max(0.0) as f32,
+                ));
             }
         }
     }
 
     pub fn corpse_opacity(&self, now: f64) -> f32 {
-        self.death.fade.map_or(1.0, |fade| fade.at(now))
+        self.death.fade.map_or(1.0, |fade| fade.at(&self.clock, now))
     }
 
     /// A despawn can leave a visual in the scene while a death animation or fade finishes.
@@ -237,8 +245,12 @@ impl EntityStore {
             entity.update_corpse(now, settings, Some(id) == own);
             let retained_player =
                 entity.kind == Kind::Player && settings.corpse_players && !entity.death.despawn;
-            (retained_player || entity.death.fade.is_none_or(|fade| !fade.done(now)))
-                && (entity.life != Life::Removing || !entity.fade.done(now))
+            (retained_player
+                || entity
+                    .death
+                    .fade
+                    .is_none_or(|fade| !fade.done(&entity.clock, now)))
+                && (entity.life != Life::Removing || !entity.fade.done(&entity.clock, now))
         });
         self.pending.retain(|_, strike| {
             self.records
@@ -246,7 +258,7 @@ impl EntityStore {
                 .is_some_and(|target| matches!(target.life, Life::Alive | Life::Doomed))
         });
         self.bodies
-            .retain(|_, body| !body.death.fade.is_some_and(|fade| fade.done(now)));
+            .retain(|_, body| !body.death.fade.is_some_and(|fade| fade.done(&body.clock, now)));
     }
 
     pub fn drain_death_effects(&mut self) -> impl Iterator<Item = DeathEffect> + '_ {

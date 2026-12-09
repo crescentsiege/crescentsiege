@@ -529,6 +529,13 @@ mod tests {
 
     #[test]
     fn native_root_load_logs_partial_errors_and_retains_valid_roots() {
+        // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+        if !crate::test_process::alone(concat!(
+            module_path!(),
+            "::native_root_load_logs_partial_errors_and_retains_valid_roots"
+        )) {
+            return;
+        }
         let output = Log::default();
         let writer = output.clone();
         let subscriber = tracing_subscriber::fmt()

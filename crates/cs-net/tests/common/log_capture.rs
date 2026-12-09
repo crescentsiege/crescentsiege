@@ -11,7 +11,8 @@ thread_local! {
     static ACTIVE_LOG: RefCell<Option<Log>> = const { RefCell::new(None) };
 }
 
-static SUBSCRIBER: OnceLock<()> = OnceLock::new();
+/// The idle dispatcher kept registered beside the global default, once that is installed.
+static IDLE: OnceLock<tracing::Dispatch> = OnceLock::new();
 
 #[derive(Clone, Default)]
 pub(super) struct Log(Arc<Mutex<Vec<u8>>>);
@@ -50,8 +51,12 @@ impl Drop for CaptureGuard {
 }
 
 pub(super) fn capture() -> (Log, CaptureGuard) {
-    SUBSCRIBER.get_or_init(|| {
-        // Callsite interest is process-wide. Select the test buffer at write time.
+    IDLE.get_or_init(|| {
+        // Callsite interest is process-wide. Select the test buffer at write time. An idle second dispatcher,
+        // registered first and kept, makes every call site's interest the union of all registered subscribers', so
+        // a call site another thread reaches while the global default is being installed is not cached as
+        // unwanted.
+        let idle = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(Level::TRACE)
             .with_ansi(false)
@@ -61,6 +66,7 @@ pub(super) fn capture() -> (Log, CaptureGuard) {
             })
             .finish();
         tracing::subscriber::set_global_default(subscriber).unwrap();
+        idle
     });
     let log = Log::default();
     log.attach_to_thread();

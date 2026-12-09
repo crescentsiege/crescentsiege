@@ -134,9 +134,15 @@ return {
 
 #[tokio::test]
 async fn t_wld_14_t_wld_16_cumulative_shares_rewards_and_rule_inputs() {
+    // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::t_wld_14_t_wld_16_cumulative_shares_rewards_and_rule_inputs"
+    )) {
+        return;
+    }
     let log = SeedLog::default();
     let writer = log.clone();
-    crate::network_support::keep_multi_dispatch();
     let _subscriber = tracing::subscriber::set_default(
         tracing_subscriber::fmt()
             .with_ansi(false)

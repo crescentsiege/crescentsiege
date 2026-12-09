@@ -902,6 +902,13 @@ const OFFLINE_AWARD_ROUNDS: usize = 16;
 #[tokio::test]
 async fn war_042_held_award_dropped_after_the_offline_write_rounds_run_out() {
     let _timed = Timed::start("war_042_rounds_run_out");
+    // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::war_042_held_award_dropped_after_the_offline_write_rounds_run_out"
+    )) {
+        return;
+    }
     let audit = super::gm_commands::Audit::default();
     let _log = tracing::subscriber::set_default(audit.subscriber("cs_server::zone::war_hooks::kills"));
     let world = World::start(busy_award_content()).await;

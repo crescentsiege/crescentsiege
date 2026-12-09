@@ -1,7 +1,7 @@
 //! GM commands and their audit log (GM-001, GM-003, ACC-007) and the chat limits (LIM-013).
 
 use std::io::{self, Write};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cs_bot::proto::{
@@ -35,10 +35,6 @@ impl Write for Audit {
 
 impl Audit {
     pub(super) fn subscriber(&self, target: &'static str) -> impl tracing::Subscriber + use<> {
-        // With a single registered dispatch, another test can register a callsite under its
-        // no-op thread default and cache "never"; a second dispatch keeps the per-call check.
-        static NOOP: OnceLock<tracing::Dispatch> = OnceLock::new();
-        NOOP.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new()));
         let writer = self.clone();
         tracing_subscriber::registry().with(
             tracing_subscriber::fmt::layer()
@@ -61,6 +57,13 @@ const UNKNOWN: &str = "unknown command";
 #[tokio::test]
 async fn gm_001_gm_003_acc_007_commands_need_their_level_answer_gm_result_and_are_logged() {
     let _timed = Timed::start("gm_001");
+    // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::gm_001_gm_003_acc_007_commands_need_their_level_answer_gm_result_and_are_logged"
+    )) {
+        return;
+    }
     let audit = Audit::default();
     let release = Content::new().build();
     let mut config = Harness::config(&release.root, REALM).unwrap();

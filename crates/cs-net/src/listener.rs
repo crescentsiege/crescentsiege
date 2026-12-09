@@ -704,6 +704,13 @@ mod tests {
     /// leave every limit counter where it was, refuse nothing and log nothing at `warn`.
     #[tokio::test]
     async fn net_005_forwarder_health_checks_count_against_no_limit_and_log_below_warn() {
+        // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+        if !crate::test_process::alone(concat!(
+            module_path!(),
+            "::net_005_forwarder_health_checks_count_against_no_limit_and_log_below_warn"
+        )) {
+            return;
+        }
         let proxy = SocketAddr::from(([10, 77, 0, 1], 41000));
         let clock = ManualClock::new();
         let limits = Limits::with_clock(LimitsConfig::default(), Arc::new(clock.clone())).unwrap();
@@ -778,6 +785,14 @@ mod tests {
         assert_eq!(limits.stats().tracked_addresses, 1);
         assert_eq!(limits.stats().connections, 0);
         assert_eq!(warnings.text(), "");
+
+        // The refusal line the checks never wrote reaches this capture when there is one to write.
+        log_refusals(Some([1, 0]));
+        assert!(
+            warnings.text().contains("transport refused connections"),
+            "{}",
+            warnings.text()
+        );
     }
 
     #[tokio::test(start_paused = true)]

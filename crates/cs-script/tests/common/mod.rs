@@ -3,7 +3,7 @@
 
 use std::cell::RefCell;
 use std::io;
-use std::sync::Once;
+use std::sync::OnceLock;
 
 use cs_script::{HostOptions, LoadError, RuleSignature, ScriptConfig, ScriptHost};
 
@@ -52,14 +52,19 @@ impl Logs {
 /// subscriber serves every test: scoped subscribers race on `tracing`'s callsite cache when tests run in
 /// parallel.
 pub fn with_logs<R>(f: impl FnOnce(&Logs) -> R) -> R {
-    static INIT: Once = Once::new();
-    INIT.call_once(|| {
+    // An idle second dispatcher, registered first and kept, makes every call site's interest the union of all
+    // registered subscribers', so a call site another thread reaches while the global default is being installed
+    // is not cached as unwanted.
+    static IDLE: OnceLock<tracing::Dispatch> = OnceLock::new();
+    IDLE.get_or_init(|| {
+        let idle = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
         let subscriber = tracing_subscriber::fmt()
             .with_writer(|| ThreadWriter)
             .with_ansi(false)
             .with_max_level(tracing::Level::DEBUG)
             .finish();
         tracing::subscriber::set_global_default(subscriber).unwrap();
+        idle
     });
     Logs.clear();
     f(&Logs)

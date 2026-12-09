@@ -35,6 +35,8 @@ use time::OffsetDateTime;
 
 #[path = "support/network.rs"]
 mod network_support;
+#[path = "support/test_process.rs"]
+mod test_process;
 #[path = "support/waits.rs"]
 mod waits;
 use waits::{QUIET, WAIT};
@@ -2113,13 +2115,14 @@ fn t_srv_02_and_t_acc_03_all_m5_admin_commands_and_gm_audit_logging() {
     }
 
     // Verify rotated log file also captured audit entries and contains NO passwords or hashes (ARCH-123).
+    // Admin commands log under the server's prefix plus `-admin` (OPS-030, Q-1676).
     let log_file_contents: String = fs::read_dir(log_dir)
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .filter(|path| {
             path.file_name()
                 .and_then(|name| name.to_str())
-                .and_then(|name| cs_platform::log::parse_log_file_name("cs-server", name))
+                .and_then(|name| cs_platform::log::parse_log_file_name("cs-server-admin", name))
                 .is_some()
         })
         .map(|path| fs::read_to_string(path).unwrap())

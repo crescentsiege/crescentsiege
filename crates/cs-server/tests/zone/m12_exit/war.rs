@@ -725,21 +725,8 @@ pub(super) async fn run(realm: &Realm, guide: &mut Bot, bots: &mut [Bot], clans:
         }
         assert_eq!(duty(&bots[0]), realm.scenario.duty, "surviving commander duty");
     }
-    if war.reward_min_seconds > 0 {
-        // Participation runs on Tokio's monotonic clock. Refresh the bot transports between
-        // advances so their normal idle deadlines also work during the simulated interval.
-        let mut remaining = u64::from(war.reward_min_seconds) + 1;
-        while remaining > 0 {
-            let interval = remaining.min(10);
-            tokio::time::pause();
-            tokio::time::advance(Duration::from_secs(interval)).await;
-            tokio::time::resume();
-            for bot in bots.iter_mut().chain(std::iter::once(&mut *guide)) {
-                bot.peer.finish_stream().await;
-            }
-            remaining -= interval;
-        }
-    }
+    // WAR-062 participation runs on the war clock, so stepping it to `close` gives every bot
+    // in the war's zones `close` seconds. The guide only passes through at the opening time.
     let close = i64::from(war.reward_min_seconds).saturating_add(2).min(590);
     realm.clock.set(close);
     let mut rewards = RewardOracle {
