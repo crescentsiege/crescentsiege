@@ -1,6 +1,7 @@
 //! A headless client for scripting sessions against a real Crescent Siege server.
 
 mod chat;
+pub mod load;
 mod m13;
 mod social;
 mod world;

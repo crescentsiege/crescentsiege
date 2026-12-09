@@ -1597,7 +1597,8 @@ impl Zone {
                     let elapsed = began.duration_since(start).as_nanos() / period.as_nanos();
                     self.tick = self.tick.saturating_add(1).max(u64::try_from(elapsed).unwrap_or(u64::MAX));
                     self.simulate_tick().await;
-                    self.clock.record(&mut command_work, began.elapsed(), &mut pending_ticks);
+                    let duration = self.clock.record(&mut command_work, began.elapsed(), &mut pending_ticks);
+                    simulation::log_tick(self.world, self.map.server.id, self.tick, duration, period);
                     continue;
                 }
                 _ = transfers.tick(), if !self.castle_warps.is_empty() || !self.pending_events.is_empty() || !self.event_queue.is_empty() || !self.item_transfers.is_empty() || !self.clan_writes.is_empty() || !self.social_writes.is_empty() || !self.name_writes.is_empty() || self.has_storage_reads() || !self.service_checks.is_empty() || self.mall_work.pending() || !self.pending_fortunes.is_empty() || !self.pending_seals.is_empty() || !self.award_retries.is_empty() => {

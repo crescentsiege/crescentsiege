@@ -83,7 +83,10 @@ tested = ["cs-engine::assets::loading::tests::t_arch_04_complete_schema_matches_
 [id."ARCH-041"]
 file = "02-architecture.md"
 implemented = ["crates/cs-profile/src/engine/mod.rs::profile_schema", "crates/cs-profile/src/load.rs"]
-tested = ["cs-profile/tests/t_arch_04.rs::t_arch_04_empty_profile_loads_with_defaults"]
+tested = [
+    "cs-profile/tests/t_arch_04.rs::t_arch_04_empty_profile_loads_with_defaults",
+    "cs-client/tests/world_session/item_windows/equip_checks.rs::t_itm_09_an_empty_profile_reaches_the_world_with_two_hands_no_items_and_nothing_drawn",
+]
 
 [id."ARCH-042"]
 file = "02-architecture.md"
@@ -2936,6 +2939,7 @@ tested = [
     "cs-client/tests/world_session/item_windows/equip_checks.rs::t_iwn_04_q1580_a_scripted_can_equip_refusal_prints_the_catch_all",
     "cs-client/tests/world_session/item_windows/equip_checks.rs::t_iwn_04_q1580_a_scripted_can_equip_allowance_sends_the_move",
     "cs-client/tests/world_session/item_windows/equip_checks.rs::t_iwn_04_q1580_a_weapon_above_the_level_equips_when_the_shared_rule_allows",
+    "cs-client::items::moves::tests::t_itm_05_default_can_equip_checks_each_requirement_and_blocking_both_ways",
 ]
 
 [id."ITM-041"]
@@ -2950,6 +2954,7 @@ implemented = ["crates/cs-profile/src/engine/items.rs::requirements"]
 tested = [
     "cs-world::items::tests::t_itm_03_combines_engine_and_profile_columns",
     "cs-world::items::tests::itm_042_requirements_name_at_most_16_numeric_columns",
+    "cs-client::items::moves::tests::t_itm_05_default_can_equip_checks_each_requirement_and_blocking_both_ways",
 ]
 
 [id."ITM-050"]
@@ -3255,8 +3260,8 @@ implemented = ["crates/cs-profile/src/engine/items.rs", "crates/cs-world/src/ite
 tested = [
     "cs-profile::engine::items::tests::loads_rule_assets_with_an_export_reader",
     "cs-profile::engine::items::tests::m3_registrars_preserve_existing_schema_and_tables",
+    "cs-client/tests/world_session/item_windows/equip_checks.rs::t_itm_09_an_empty_profile_reaches_the_world_with_two_hands_no_items_and_nothing_drawn",
 ]
-source = "auto"
 
 [file."20-engine-core.md"]
 side = "client"
@@ -9342,6 +9347,8 @@ file = "29-hud.md"
 implemented = ["crates/cs-profile/src/engine/ui_bindings/hud.rs", "crates/cs-client/src/hud/mod.rs::refresh_buff_layers", "crates/cs-profile/src/engine/hud/rows.rs"]
 tested = [
     "cs-profile::engine::ui_bindings::tests::vitals_bars_skip_effect_only_layers",
+    "cs-client/tests/hud_core/status_acceptance.rs::t_hud_03_harmful_layered_statuses_choose_the_shown_hp_bar_and_start_effects",
+    "cs-client::capture::scene::tests::t_hud_03_a_layer_effect_starts_once_while_it_plays",
 ]
 
 [id."HUD-024"]
@@ -9355,6 +9362,7 @@ implemented = ["crates/cs-client/src/hud/mod.rs::init_mail_icons", "crates/cs-cl
 tested = [
     "cs-client::m11::letters_runtime::tests::t_csc_131_unread_indicator_tracks_count_and_alarm_appears_once",
     "cs-client::m11::letters_runtime::tests::t_csc_130_mail_toggle_respects_visible_blocker_and_list_gate",
+    "cs-client::m11::letters_runtime::tests::t_hud_22_mail_icon_tooltip_and_click_open_the_mail_window",
 ]
 
 [id."HUD-026"]
@@ -9410,7 +9418,10 @@ tested = [
 [id."HUD-040"]
 file = "29-hud.md"
 implemented = ["crates/cs-client/src/skills/buffs/runtime.rs::observe_buffs", "crates/cs-client/src/skills/buffs.rs::update"]
-tested = ["cs-client/tests/world_session/item_windows/skill_effects.rs::t_skc_08_buff_icons_cancel_locks_tint_and_character_visuals"]
+tested = [
+    "cs-client/tests/world_session/item_windows/skill_effects.rs::t_skc_08_buff_icons_cancel_locks_tint_and_character_visuals",
+    "cs-client/tests/hud_core/status_acceptance.rs::t_hud_22_buff_list_icons_rows_tooltips_blink_and_cancel",
+]
 
 [id."HUD-041"]
 file = "29-hud.md"
@@ -9418,12 +9429,16 @@ implemented = ["crates/cs-client/src/skills/buffs/runtime.rs::prepare_buffs", "c
 tested = [
     "cs-client/tests/world_session/item_windows/skill_effects.rs::t_skc_08_buff_icons_cancel_locks_tint_and_character_visuals",
     "cs-client::front::buff_runtime::tests::hud_041_img_bar_keeps_its_layout_size_as_a_cap_left_of_the_icons",
+    "cs-client/tests/hud_core/status_acceptance.rs::t_hud_22_buff_list_icons_rows_tooltips_blink_and_cancel",
 ]
 
 [id."HUD-042"]
 file = "29-hud.md"
 implemented = ["crates/cs-client/src/skills/buffs/runtime.rs::prepare_buffs"]
-tested = ["cs-client/tests/world_session/item_windows/skill_effects.rs::t_skc_08_buff_icons_cancel_locks_tint_and_character_visuals"]
+tested = [
+    "cs-client/tests/world_session/item_windows/skill_effects.rs::t_skc_08_buff_icons_cancel_locks_tint_and_character_visuals",
+    "cs-client/tests/hud_core/status_acceptance.rs::t_hud_22_buff_list_icons_rows_tooltips_blink_and_cancel",
+]
 
 [id."HUD-043"]
 file = "29-hud.md"
@@ -9436,17 +9451,24 @@ implemented = [
 tested = [
     "cs-client::skills::buffs::tests::hud_043_tooltip_uses_minutes_from_60_s_seconds_below_and_the_name_when_untimed",
     "cs-client::skills::buffs::tests::hud_043_tooltip_colour_is_good_for_beneficial_and_bad_otherwise",
+    "cs-client/tests/hud_core/status_acceptance.rs::t_hud_22_buff_list_icons_rows_tooltips_blink_and_cancel",
 ]
 
 [id."HUD-044"]
 file = "29-hud.md"
 implemented = ["crates/cs-client/src/skills/buffs.rs::blink_alpha", "crates/cs-client/src/skills/buffs.rs::draw"]
-tested = ["cs-client::skills::buffs::tests::hud_044_blink_alpha_is_a_triangle_wave_below_the_threshold"]
+tested = [
+    "cs-client::skills::buffs::tests::hud_044_blink_alpha_is_a_triangle_wave_below_the_threshold",
+    "cs-client/tests/hud_core/status_acceptance.rs::t_hud_22_buff_list_icons_rows_tooltips_blink_and_cancel",
+]
 
 [id."HUD-045"]
 file = "29-hud.md"
 implemented = ["crates/cs-client/src/skills/buffs/runtime.rs::buff_input"]
-tested = ["cs-client/tests/world_session/item_windows/skill_effects.rs::t_skc_08_buff_icons_cancel_locks_tint_and_character_visuals"]
+tested = [
+    "cs-client/tests/world_session/item_windows/skill_effects.rs::t_skc_08_buff_icons_cancel_locks_tint_and_character_visuals",
+    "cs-client/tests/hud_core/status_acceptance.rs::t_hud_22_buff_list_icons_rows_tooltips_blink_and_cancel",
+]
 
 [id."HUD-050"]
 file = "29-hud.md"
@@ -9600,6 +9622,7 @@ file = "29-hud.md"
 implemented = ["crates/cs-client/src/hud/plates.rs::name_line", "crates/cs-client/src/hud/plates.rs::observe_social"]
 tested = [
     "cs-client/tests/world_session/m11_clans.rs::t_hud_077_clan_line_follows_the_symbol_requirement_and_minimum_tier",
+    "cs-client/tests/world_session/m11_clans.rs::t_hud_22_duty_marks_decorate_the_name_and_own_clan_lines_are_green",
 ]
 
 [id."HUD-078"]
@@ -9608,6 +9631,7 @@ implemented = ["crates/cs-client/src/hud/plates.rs::labels", "crates/cs-client/s
 tested = [
     "cs-client/tests/world_session/m11_clans.rs::t_hud_078_other_nation_in_hidden_social_zone_keeps_name_and_balloon",
     "cs-client/tests/world_session/m11_clans.rs::t_hud_078_party_leader_symbol_comes_from_the_profile",
+    "cs-client/tests/world_session/m11_clans.rs::t_hud_22_duty_marks_decorate_the_name_and_own_clan_lines_are_green",
 ]
 
 [id."HUD-079"]
@@ -9829,7 +9853,10 @@ tested = [
 [id."HUD-119"]
 file = "29-hud.md"
 implemented = ["crates/cs-client/src/hud/chat/command_list.rs"]
-tested = ["cs-client/tests/hud_core/chat_acceptance.rs::t_hud_12_command_categories_filter_rows_without_filtering_typed_commands"]
+tested = [
+    "cs-client/tests/hud_core/chat_acceptance.rs::t_hud_12_command_categories_filter_rows_without_filtering_typed_commands",
+    "cs-client/tests/hud_core/chat_acceptance.rs::t_hud_22_command_list_rows_take_their_colours_and_tooltips",
+]
 
 [id."HUD-120"]
 file = "29-hud.md"
@@ -9846,6 +9873,10 @@ file = "29-hud.md"
 implemented = ["crates/cs-client/src/m11/whispers.rs::whisper_pair", "crates/cs-client/src/m11/whispers.rs::receive_social_whisper"]
 tested = [
     "cs-client/tests/world_session/m11/social_ui.rs::t_csc_11_m11_incoming_whisper_unfolds_sends_and_closes",
+    "cs-client::m11::whispers::tests::t_csc_121_pair_limit_preserves_expanded_and_evicts_oldest_folded",
+    "cs-client::m11::whispers::tests::t_csc_122_lines_retain_configured_history_and_use_friend_colour",
+    "cs-client::m11::whispers::tests::t_csc_123_partner_name_uses_full_and_folded_colours",
+    "cs-client::m11::whispers::tests::t_csc_125_bar_flashes_on_period_boundaries_and_open_stops_flash",
 ]
 
 [id."HUD-130"]
@@ -9922,7 +9953,10 @@ tested = ["cs-client/tests/hud_core.rs::t_hud_14_notice_routes_and_zone_banners_
 [id."HUD-141"]
 file = "29-hud.md"
 implemented = ["crates/cs-client/src/hud/server_notice.rs::server_notice"]
-tested = ["cs-client/tests/hud_core/chat_acceptance.rs::t_hud_14_server_notice_replaces_event_and_clears_on_empty_reply"]
+tested = [
+    "cs-client/tests/hud_core/chat_acceptance.rs::t_hud_14_server_notice_replaces_event_and_clears_on_empty_reply",
+    "cs-client/tests/hud_core/chat_acceptance.rs::t_hud_22_server_notice_sits_top_right_heads_its_tip_and_escape_or_enter_closes_it",
+]
 
 [id."HUD-150"]
 file = "29-hud.md"
@@ -9983,7 +10017,10 @@ tested = ["cs-client/tests/world_session/item_windows/death.rs::t_hud_16_scroll_
 [id."HUD-172"]
 file = "29-hud.md"
 implemented = ["crates/cs-client/src/hud/death.rs::set_scroll_list", "crates/cs-client/src/hud/death.rs::respawn_choice_input", "crates/cs-client/src/hud/runtime.rs::hud_answer"]
-tested = ["cs-client/tests/world_session/item_windows/death.rs::t_hud_16_refused_scroll_ok_works_before_or_after_the_item_answer"]
+tested = [
+    "cs-client/tests/world_session/item_windows/death.rs::t_hud_16_refused_scroll_ok_works_before_or_after_the_item_answer",
+    "cs-client/tests/world_session/item_windows/death.rs::t_hud_22_resurrection_rows_sort_by_item_and_row_0_returns_to_the_field",
+]
 
 
 [id."HUD-173"]
@@ -16316,8 +16353,8 @@ tested = ["cs-server/tests/acceptance.rs::t_srv_01_refuses_missing_profile_decla
 
 [id."SRV-010"]
 file = "40-server.md"
-implemented = ["crates/cs-server/src/net/mod.rs::serve_all", "crates/cs-server/src/zone/simulation.rs"]
-tested = ["cs-server/tests/zone/network.rs::t_arch_07_t_srv_04_slow_storage_and_per_tick_input_cap", "cs-server/tests/unit_server/runtime.rs::srv_010_arch_080_each_zone_ticks_on_its_own_and_never_waits_for_a_connection"]
+implemented = ["crates/cs-server/src/net/mod.rs::serve_all", "crates/cs-server/src/zone/simulation.rs", "crates/cs-server/src/zone/simulation.rs::log_tick", "crates/cs-bot/src/load.rs", "crates/cs-bot/examples/load.rs"]
+tested = ["cs-server/tests/zone/network.rs::t_arch_07_t_srv_04_slow_storage_and_per_tick_input_cap", "cs-server/tests/unit_server/runtime.rs::srv_010_arch_080_each_zone_ticks_on_its_own_and_never_waits_for_a_connection", "cs-server::zone::simulation::tests::srv_010_tick_event_is_opt_in_at_debug_and_carries_duration_and_budget", "cs-bot::load::tests::srv_010_load_args_require_an_explicit_address_and_default_to_fifty_bots_for_five_minutes", "cs-bot::load::tests::srv_010_durations_take_units", "cs-bot::load::tests::srv_010_bots_step_at_their_speed_inside_the_area_and_pick_the_nearest_target", "cs-bot::load::tests::srv_010_tick_lines_give_per_zone_percentiles_and_warnings_are_grouped", "cs-bot::load::tests::srv_010_percentiles_use_the_nearest_rank", "cs-bot::load::tests::srv_010_proc_readings_give_memory_and_cpu_use", "cs-bot::load::tests::srv_010_spread_sources_are_distinct_loopback_addresses"]
 
 [id."SRV-011"]
 file = "40-server.md"

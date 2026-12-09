@@ -1207,19 +1207,8 @@ fn t_hud_10_npc_shouts_follow_spawn_and_life() {
     assert_eq!(log(&session, false).len(), count);
 }
 
-#[test]
-fn t_hud_12_command_categories_filter_rows_without_filtering_typed_commands() {
-    let mut source = source(
-        r#"
-        cmd.categories = [{text='hud.fixture.say'}, {text='hud.fixture.hidden'}]
-        cmd.list = [
-            {word='hud.fixture.local', action='emote', arg=71},
-            {word='hud.fixture.camera', action='emote', arg=74, prompt='always'},
-            {word='hud.fixture.multi', action='emote', arg=72, category=1, listed=false},
-            {word='hud.fixture.unlisted', action='emote', arg=73, category=15},
-        ]
-    "#,
-    );
+/// Binds F12 to the command list and gives it category and command lists and an argument prompt.
+fn command_list_layouts(source: &mut MemorySource) {
     let mut bindings = source.read(BINDINGS_FILE, 32 * 1024).unwrap();
     bindings.extend_from_slice(b"\n[[bind]]\naction='window:command_list'\nkeys=['F12']\n");
     source.insert(BINDINGS_FILE, bindings);
@@ -1255,6 +1244,22 @@ fn t_hud_12_command_categories_filter_rows_without_filtering_typed_commands() {
     prompt.root.children = vec![label, entry];
     source.insert(asset, layout::write(&layout).unwrap());
     source.insert(prompt_asset, layout::write(&prompt).unwrap());
+}
+
+#[test]
+fn t_hud_12_command_categories_filter_rows_without_filtering_typed_commands() {
+    let mut source = source(
+        r#"
+        cmd.categories = [{text='hud.fixture.say'}, {text='hud.fixture.hidden'}]
+        cmd.list = [
+            {word='hud.fixture.local', action='emote', arg=71},
+            {word='hud.fixture.camera', action='emote', arg=74, prompt='always'},
+            {word='hud.fixture.multi', action='emote', arg=72, category=1, listed=false},
+            {word='hud.fixture.unlisted', action='emote', arg=73, category=15},
+        ]
+    "#,
+    );
+    command_list_layouts(&mut source);
 
     let mut session = Session::new(&source, WorldScript::new(OWN));
     session.key(KeyCode::F12);
@@ -1359,6 +1364,74 @@ fn t_hud_14_server_notice_replaces_event_and_clears_on_empty_reply() {
     trigger(&mut session, 2);
     assert!(!session.window("notice").visible());
     assert_eq!(session.node("notice", &["txt_tip"]).text.as_deref(), Some(""));
+}
+
+// T-HUD-22 (HUD-141): the notice window sits at the top right (x = viewport width - window width, y
+// `hud.notice.y`); without event lines it shows `hud.notice.tip_heading` and a tip; Escape slides it out.
+#[test]
+fn t_hud_22_server_notice_sits_top_right_heads_its_tip_and_escape_or_enter_closes_it() {
+    let mut source = source("notice.tips=['hud.fixture.say']\nnotice.y=10");
+    let read = |name: &str| layout::read(&source.read(name, 128 * 1024).unwrap()).unwrap();
+    let hud = read("ui/hud/hp_bar.cslayout");
+    let asset = "ui/hud/notice.cslayout";
+    let mut notice = read(asset);
+    notice.root.rect = [200, 100, 450, 320];
+    let label = hud.root.find_child("Text_MSP").unwrap();
+    notice.root.children = ["txt_notice", "txt_event_heading", "txt_event", "txt_tip"]
+        .into_iter()
+        .enumerate()
+        .map(|(index, id)| {
+            let mut node = label.clone();
+            node.id = id.into();
+            let top = 100 + index as i32 * 50;
+            node.rect = [200, top, 440, top + 48];
+            node
+        })
+        .collect();
+    source.insert(asset, layout::write(&notice).unwrap());
+    let strings = String::from_utf8(source.read("strings/en/hud.toml", 128 * 1024).unwrap()).unwrap();
+    let heading = "\"hud.notice.tip_heading\" = \"\"";
+    assert!(strings.contains(heading));
+    source.insert(
+        "strings/en/hud.toml",
+        strings.replace(heading, "\"hud.notice.tip_heading\" = \"Tips\""),
+    );
+    let mut session = Session::new(
+        &source,
+        script([
+            ServerMessage::NoticeLines {
+                lines: vec!["Line".into()],
+            },
+            ServerMessage::NoticeLines {
+                lines: vec!["Again".into()],
+            },
+        ]),
+    );
+    trigger(&mut session, 0);
+    assert!(session.window("notice").visible());
+    let [left, top, right, _] = session.window("notice").rect();
+    let width = session.front().ui.windows.viewport()[0] as i32;
+    let scale = session.front().ui.windows.scale().factor();
+    assert_eq!(
+        [left, top],
+        [width - (right - left), (10.0 * scale).round() as i32]
+    );
+    assert_eq!(
+        session.node("notice", &["txt_event_heading"]).text.as_deref(),
+        Some("Tips")
+    );
+    assert_eq!(session.node("notice", &["txt_tip"]).text.as_deref(), Some("Say"));
+    assert!(session.node("notice", &["txt_event"]).hidden);
+    session.advance(20);
+    session.key(KeyCode::Escape);
+    session.advance(20);
+    assert!(!session.window("notice").visible(), "Escape");
+    trigger(&mut session, 1);
+    assert!(session.window("notice").visible());
+    session.advance(20);
+    session.key(KeyCode::Enter);
+    session.advance(20);
+    assert!(!session.window("notice").visible(), "Enter");
 }
 
 #[test]
@@ -1637,5 +1710,68 @@ fn set_026_block_setting_and_whisper_filter_are_one_value() {
     assert_eq!(
         session.host.front.current_setting("social.block_whispers"),
         Some(&Value::Boolean(false))
+    );
+}
+
+// T-HUD-22 (HUD-119): the command list shows the categories and the `listed` entries of the chosen category in
+// `hud.cmd.category_colour` and `hud.cmd.entry_colour`, each row with its formatted `tooltip`, and both lists show
+// tooltips in `hud.cmd.tooltip_colour`.
+#[test]
+fn t_hud_22_command_list_rows_take_their_colours_and_tooltips() {
+    let mut source = source(
+        r#"
+        cmd.categories = [{text='hud.fixture.say', tooltip='hud.fixture.alias'}, {text='hud.fixture.hidden'}]
+        cmd.list = [
+            {word='hud.fixture.local', action='emote', arg=71, tooltip='hud.fixture.command_tip'},
+            {word='hud.fixture.camera', action='emote', arg=74},
+            {word='hud.fixture.multi', action='emote', arg=72, listed=false},
+        ]
+    "#,
+    );
+    let strings = String::from_utf8(source.read("strings/en/hud.toml", 128 * 1024).unwrap()).unwrap();
+    let heading = "\"hud.notice.tip_heading\" = \"\"";
+    assert!(strings.contains(heading));
+    source.insert(
+        "strings/en/hud.toml",
+        strings.replace(
+            heading,
+            &format!("{heading}\n\"hud.fixture.command_tip\" = \"Runs {{word}}\""),
+        ),
+    );
+    command_list_layouts(&mut source);
+    let mut session = Session::new(&source, WorldScript::new(OWN));
+    session.key(KeyCode::F12);
+    let rows = |session: &Session, id| {
+        let node = session.node("command_list", &[id]);
+        let ControlState::List(list) = &node.control else {
+            panic!("fixture command control is a list")
+        };
+        let rows = list
+            .rows()
+            .iter()
+            .map(|row| (row.text.clone(), row.colour, row.tooltip.clone()))
+            .collect::<Vec<_>>();
+        (rows, node.tooltip_colour)
+    };
+    let tip = |value: &str| Some(layout::TextValue::Literal(value.into()));
+    assert_eq!(
+        rows(&session, "list_categories"),
+        (
+            vec![
+                ("Say".into(), 0xffff_ff00, tip("Stranger")),
+                ("Hidden channel".into(), 0xffff_ff00, None),
+            ],
+            Some(0xff80_ff80)
+        )
+    );
+    assert_eq!(
+        rows(&session, "list_commands"),
+        (
+            vec![
+                ("first".into(), 0xffc6_c6fb, tip("Runs first")),
+                ("camera".into(), 0xffc6_c6fb, None),
+            ],
+            Some(0xff80_ff80)
+        )
     );
 }

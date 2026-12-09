@@ -1466,6 +1466,44 @@ chat.channels=[{{ name='say', receive=['say'], send='say', balloon=true }}]
     assert!(gm.lines.iter().any(|line| line.text == "Beacon"));
 }
 
+// T-HUD-22 (HUD-077, HUD-078): `clan_duty:100` boxes the name and `clan_duty:1` underlines it; other duties do
+// neither. A member of the player's own clan has its clan line in 0xff00ff00.
+#[test]
+fn t_hud_22_duty_marks_decorate_the_name_and_own_clan_lines_are_green() {
+    use cs_render::hud::world_text::NameDecoration;
+
+    for (duty, decoration) in [
+        (100, Some(NameDecoration::Box)),
+        (1, Some(NameDecoration::Underline)),
+        (2, None),
+    ] {
+        let script = WorldScript::new(OWN).at(0, player(1, tag(duty, 2, 0, 0), None));
+        let (mut front, _, _) = movement_session_from(script, &layout_source(SOCIAL), tables);
+        let plate = other_plate(&mut front).unwrap();
+        let name = plate.lines.iter().position(|line| line.text == "Scout").unwrap();
+        assert_eq!(
+            plate.name_decoration,
+            decoration.map(|decoration| (name, decoration)),
+            "duty {duty}"
+        );
+    }
+    let mut member = tag(2, 2, 0, 0);
+    member.clan.as_mut().unwrap().id = 7;
+    let script = WorldScript::new(OWN)
+        .at(0, clan(2, 2, 0, false, ""))
+        .at(0, player(1, member, None));
+    let (mut front, _, _) = movement_session_from(script, &layout_source(SOCIAL), tables);
+    let plate = other_plate(&mut front).unwrap();
+    assert_eq!(
+        plate
+            .lines
+            .iter()
+            .find(|line| line.text == "Beacon")
+            .map(|line| line.colour),
+        Some(0xff00_ff00)
+    );
+}
+
 #[test]
 fn t_csc_012_title_symbol_fills_only_the_available_rank_mark_position() {
     let profile = SOCIAL.replace(

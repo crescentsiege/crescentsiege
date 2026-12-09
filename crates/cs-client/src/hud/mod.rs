@@ -553,6 +553,18 @@ impl Hud {
                     tree.set_hidden(icon, true);
                 }
             }
+            // HUD-025: the unread icon's tooltip, in its own colour.
+            if let Some(node) = lookup
+                .find(tree, "img_mail_on")
+                .and_then(|icon| tree.node_mut(icon))
+            {
+                node.tooltip = HudString::MailTooltip
+                    .id()
+                    .parse()
+                    .ok()
+                    .map(cs_formats::layout::TextValue::Id);
+                node.tooltip_colour = Some(self.settings.mail_tooltip_colour);
+            }
         }
     }
 
@@ -1105,6 +1117,12 @@ impl Hud {
     /// Harmful status layers for the local player's vitals and party row.
     pub fn status_layers(&self) -> &[u8] {
         &self.buffs.layers
+    }
+
+    /// HUD-023 layer effects requested and not yet taken by the scene host, oldest first.
+    #[doc(hidden)]
+    pub fn pending_layer_effects(&self) -> &[u32] {
+        &self.buffs.layer_effects
     }
 
     pub(crate) fn refresh_buff_layers(&mut self, ui: &mut WindowManager, profile: &Profile, now: f64) {

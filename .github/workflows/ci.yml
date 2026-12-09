@@ -13,11 +13,23 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
+  # Full debug info for every test target outgrows the runner's disk; line tables keep panic and backtrace lines.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+  CARGO_INCREMENTAL: 0
 
 jobs:
   linux:
     runs-on: ubuntu-24.04
     steps:
+      # The workspace's test targets need more than the runner's free disk; drop preinstalled SDKs this job never uses.
+      - name: Free runner disk
+        shell: bash
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker image prune -af > /dev/null
+          df -h /
       - uses: actions/checkout@v4
       - name: System packages
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev xvfb mesa-vulkan-drivers libegl1 libgl1-mesa-dri

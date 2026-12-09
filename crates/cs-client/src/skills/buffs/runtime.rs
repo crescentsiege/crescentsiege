@@ -77,6 +77,28 @@ impl FrontRuntime {
         }
     }
 
+    /// The hovered buff entry's tooltip text and colour as drawn once the pointer has rested (HUD-043).
+    #[doc(hidden)]
+    pub fn buff_tooltip(&self) -> Option<(String, u32)> {
+        let hud = self.hud.as_deref()?;
+        let profile = &self.content.profile;
+        let options = items_ui::Options::from_profile(profile);
+        let data = super::item_runtime::data(
+            &self.content,
+            &self.options.language,
+            &hud.items.player,
+            &hud.items.rows,
+            &options,
+        );
+        let text = Text {
+            profile,
+            catalog: &self.content.strings,
+            language: &self.options.language,
+        };
+        let (_, value, colour) = hud.buffs.tooltip(&data, text, self.time.now, 0.0)?;
+        Some((value, colour))
+    }
+
     pub(super) fn prepare_buffs(&mut self) {
         if self.screen != Screen::World {
             return;

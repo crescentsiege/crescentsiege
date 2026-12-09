@@ -612,3 +612,169 @@ pub(super) fn plan_move_count(
     }
     Ok(Some(MovePlan { to, changes }))
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use cs_formats::{
+        strings::Catalog,
+        table::{NoResolver, RowInput, Table, TableBuilder},
+    };
+    use cs_profile::{
+        MANIFEST_ID, MemorySource,
+        engine::{
+            engine_tables,
+            items::ItemProfile,
+            items_ui::{Options, Rows},
+            profile_schema,
+        },
+    };
+
+    use super::*;
+    use crate::items::core::Player;
+
+    const WORN: u8 = 0;
+    const RIGHT: u16 = 0;
+    const LEFT: u16 = 1;
+    const STR: u16 = 1;
+
+    /// (id, slots, blocks, races, classes, level_min, level_max, strength need)
+    type ItemRow = (
+        u32,
+        &'static [u8],
+        &'static [u8],
+        &'static [u16],
+        &'static [u16],
+        u16,
+        u16,
+        u8,
+    );
+
+    const ITEMS: &[ItemRow] = &[
+        (1, &[0], &[], &[], &[], 0, 0, 0),
+        (2, &[0], &[], &[2], &[], 0, 0, 0),
+        (3, &[0], &[], &[1, 2], &[], 0, 0, 0),
+        (4, &[0], &[], &[], &[5], 0, 0, 0),
+        (5, &[0], &[], &[], &[1], 0, 0, 0),
+        (6, &[0], &[], &[], &[], 11, 0, 0),
+        (7, &[0], &[], &[], &[], 10, 0, 0),
+        (8, &[0], &[], &[], &[], 0, 9, 0),
+        (9, &[0], &[], &[], &[], 0, 10, 0),
+        (10, &[0], &[], &[], &[], 0, 0, 26),
+        (11, &[0], &[], &[], &[], 0, 0, 25),
+        // A shield, a two-handed weapon whose `blocks` holds the left hand, and a left-hand bow blocking the right.
+        (12, &[1], &[], &[], &[], 0, 0, 0),
+        (13, &[0], &[1], &[], &[], 0, 0, 0),
+        (14, &[1], &[0], &[], &[], 0, 0, 0),
+    ];
+
+    fn inst(item: u32) -> ItemInst {
+        ItemInst {
+            serial: u64::from(item),
+            item,
+            count: 1,
+            durability: 0,
+            state: 0,
+            expires: None,
+            props: Vec::new(),
+        }
+    }
+
+    // T-ITM-05, client part (ITM-040, ITM-042): the client's default `can_equip` accepts and refuses for each
+    // requirement (race, class, level_min, level_max, the `items.requirements` stats, an unknown item) and for
+    // blocking in both directions: a worn item blocking the destination, and the item blocking a worn slot.
+    #[test]
+    fn t_itm_05_default_can_equip_checks_each_requirement_and_blocking_both_ways() {
+        let definitions = engine_tables().unwrap();
+        let mut items = TableBuilder::new(definitions.get("items").unwrap());
+        for &(id, slots, blocks, races, classes, level_min, level_max, strength) in ITEMS {
+            assert!(
+                items.push_row(
+                    RowInput::new(())
+                        .with("id", id)
+                        .with("name", "fixture.item")
+                        .with("slots", slots.to_vec())
+                        .with("blocks", blocks.to_vec())
+                        .with("races", races.to_vec())
+                        .with("classes", classes.to_vec())
+                        .with("level_min", level_min)
+                        .with("level_max", level_max)
+                        .with("grade", strength)
+                )
+            );
+        }
+        let items = items.finish(&NoResolver).unwrap();
+        let mut stats = TableBuilder::new(definitions.get("stats").unwrap());
+        assert!(stats.push_row(RowInput::new(()).with("id", u32::from(STR)).with("key", "str")));
+        let stats = stats.finish(&NoResolver).unwrap();
+        let source = MemorySource::new()
+            .with(
+                MANIFEST_ID,
+                "name='equip-test'\nversion='1.0.0'\nprofile_api='1.7'\n[parts]\nvalues=['items']",
+            )
+            .with("profile/items.toml", "requirements = { str = 'grade' }")
+            .with("tables/items.cstbl", items.bytes())
+            .with("tables/stats.cstbl", stats.bytes());
+        let profile = ItemProfile::load(&source, &profile_schema().unwrap(), &definitions).unwrap();
+        let tables = BTreeMap::from([
+            (
+                "items".to_owned(),
+                profile.profile().tables().open("items", items.bytes()).unwrap(),
+            ),
+            ("stats".to_owned(), Table::from_bytes(stats.bytes()).unwrap()),
+        ]);
+        let player = Player {
+            level: 10,
+            race: 1,
+            class: 1,
+            hp: 1,
+            stats: BTreeMap::from([(STR, 25)]),
+            ..Player::default()
+        };
+        let rows = Rows::from_profile(profile.profile());
+        let options = Options::from_profile(profile.profile());
+        let catalog = Catalog::new("en").unwrap();
+        let data = Data {
+            profile: profile.profile(),
+            item_profile: Some(&profile),
+            tables: &tables,
+            catalog: &catalog,
+            language: "en",
+            player: &player,
+            rows: &rows,
+            options: &options,
+        };
+        // The candidate equipment holds the item at its destination and `worn` at their places (ITM-040).
+        let check = |item: u32, slot: u16, worn: &[(u16, u32)]| {
+            let mut places: Places = worn.iter().map(|&(at, item)| ((WORN, at), inst(item))).collect();
+            places.insert((WORN, slot), inst(item));
+            can_equip(&data, &places, (WORN, slot), &inst(item))
+        };
+        for (item, allowed, why) in [
+            (1, true, "no requirements"),
+            (2, false, "race not listed"),
+            (3, true, "race listed"),
+            (4, false, "class not listed"),
+            (5, true, "class listed"),
+            (6, false, "below level_min"),
+            (7, true, "at level_min"),
+            (8, false, "above level_max"),
+            (9, true, "at level_max"),
+            (10, false, "strength below the need"),
+            (11, true, "strength at the need"),
+            (99, false, "unknown item"),
+        ] {
+            assert_eq!(check(item, RIGHT, &[]), allowed, "item {item}: {why}");
+        }
+        // Blocking from the worn side: the left-hand bow blocks the right hand.
+        assert!(!check(1, RIGHT, &[(LEFT, 14)]));
+        assert!(check(1, RIGHT, &[(LEFT, 12)]));
+        // Blocking from the item's side: the two-handed weapon blocks a worn left hand.
+        assert!(!check(13, RIGHT, &[(LEFT, 12)]));
+        assert!(check(13, RIGHT, &[]));
+        // A worn two-handed weapon keeps a shield out of the left hand.
+        assert!(!check(12, LEFT, &[(RIGHT, 13)]));
+    }
+}

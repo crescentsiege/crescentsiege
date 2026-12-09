@@ -1352,6 +1352,15 @@ pub(super) fn hands(front: &FrontRuntime, entity: &Entity) -> [Option<u32>; 2] {
     })
 }
 
+impl FrontRuntime {
+    /// The equipment slots of the right and left hands: the `equipment_slots` rows with those roles, else ITM-102's
+    /// slots 0 and 1.
+    #[doc(hidden)]
+    pub fn hand_slots(&self) -> [Option<u8>; 2] {
+        hand_slots(self)
+    }
+}
+
 fn hand_slots(front: &FrontRuntime) -> [Option<u8>; 2] {
     let slots = front.content.tables.get(items::EQUIPMENT_SLOTS);
     [

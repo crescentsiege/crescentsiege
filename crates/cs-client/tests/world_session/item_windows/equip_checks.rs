@@ -497,3 +497,19 @@ fn t_iwn_04_q1580_a_helmet_on_a_ring_cell_returns_silently_after_the_rows() {
         Some(HEAVY_HELM)
     );
 }
+
+// T-ITM-09 (ITM-102, ARCH-041): a session whose profile has no `equipment_slots`, `items` or `looks` table reaches
+// the world with the two hand slots 0 and 1, no item rows, and no character model for the player to draw.
+#[test]
+fn t_itm_09_an_empty_profile_reaches_the_world_with_two_hands_no_items_and_nothing_drawn() {
+    let (front, _, _) = movement_session(WorldScript::new(OWN));
+    for table in ["equipment_slots", "items", "item_variants", "looks", "item_looks"] {
+        assert!(!front.content.tables.contains_key(table), "{table}");
+    }
+    assert_eq!(front.screen(), Screen::World);
+    assert_eq!(front.hand_slots(), [Some(0), Some(1)]);
+    let own = front.world_entities().unwrap().own_entity().unwrap();
+    assert!(own.outfit.equipment.is_empty());
+    // The creation profile may still name a look, but with no `looks` row there is no character model to draw.
+    assert_eq!(own.traits.model, None);
+}

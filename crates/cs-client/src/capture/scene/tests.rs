@@ -1369,3 +1369,102 @@ fn eng_012_the_options_preview_advances_by_the_frame_time_in_its_update_and_its_
         );
     }
 }
+
+/// A status row of the given HUD-023 `layer`, harmful when the instance says so.
+fn layered_status(instance: u32, layer_status: u16, full: bool) -> ServerMessage {
+    ServerMessage::StatusUpdate {
+        full,
+        set: vec![crate::session::messages::StatusEntry {
+            instance,
+            status: layer_status,
+            skill: None,
+            item: None,
+            beneficial: false,
+            remaining: None,
+            total: None,
+            cancellable: false,
+            form: None,
+            extended: false,
+        }],
+        removed: Vec::new(),
+    }
+}
+
+// T-HUD-03 (HUD-023): a `hud.vitals.layers` entry with only an `effect` starts it in front of the camera, through
+// the scene host, when its layer turns on; it does not start again while it plays, neither for a list that keeps
+// the layer on nor for a full list that recomputes every entry.
+#[test]
+fn t_hud_03_a_layer_effect_starts_once_while_it_plays() {
+    let mut session = Session::in_world_from(with_effect, |source| {
+        use cs_formats::table::{NoResolver, RowInput, TableBuilder};
+        source.insert(
+            cs_profile::MANIFEST_ID,
+            "name = 'test-front'\nversion = '1.0.0'\nprofile_api = '1.2'\n[parts]\nvalues = ['hud']\n",
+        );
+        source.insert(
+            "profile/hud.toml",
+            format!("vitals.layers = [{{ control = '', layer = 4, effect = {EFFECT} }}]\n"),
+        );
+        let declarations = engine_tables().unwrap();
+        let mut statuses = TableBuilder::new(declarations.get("statuses").unwrap());
+        for (id, layer) in [(1u32, 4u8), (2, 0)] {
+            assert!(
+                statuses.push_row(
+                    RowInput::new(())
+                        .with("id", id)
+                        .with("key", format!("fixture_{id}"))
+                        .with("layer", layer)
+                )
+            );
+        }
+        source.insert(
+            "tables/statuses.cstbl",
+            statuses.finish(&NoResolver).unwrap().bytes().to_vec(),
+        );
+        let mut effects = TableBuilder::new(declarations.get("effects").unwrap());
+        assert!(effects.push_row(RowInput::new(()).with("id", EFFECT)));
+        source.insert(
+            "tables/effects.cstbl",
+            effects.finish(&NoResolver).unwrap().bytes().to_vec(),
+        );
+    });
+    let playing = |session: &mut Session| {
+        session
+            .scene
+            .placeholder
+            .as_mut()
+            .unwrap()
+            .world_effects()
+            .point_effect_states()
+            .len()
+    };
+    for _ in 0..3 {
+        session.frame();
+    }
+    let before = playing(&mut session);
+    // A harmful status without a layer starts nothing.
+    session.inject.borrow_mut().push_back(layered_status(7, 2, false));
+    for _ in 0..3 {
+        session.frame();
+    }
+    assert_eq!(playing(&mut session), before);
+    session.inject.borrow_mut().push_back(layered_status(8, 1, false));
+    for _ in 0..3 {
+        session.frame();
+    }
+    assert_eq!(playing(&mut session), before + 1, "the layer turned on");
+    session.inject.borrow_mut().push_back(layered_status(8, 1, false));
+    for _ in 0..3 {
+        session.frame();
+    }
+    assert_eq!(playing(&mut session), before + 1, "the layer stayed on");
+    session.inject.borrow_mut().push_back(layered_status(8, 1, true));
+    for _ in 0..3 {
+        session.frame();
+    }
+    assert_eq!(
+        playing(&mut session),
+        before + 1,
+        "a full list while it plays starts no second one"
+    );
+}

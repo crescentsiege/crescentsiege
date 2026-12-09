@@ -11,7 +11,7 @@ fn fixture(config: &str) -> Fixture {
     Fixture::new(
         config,
         &[
-            ("hp_bar", &["img_mail_on"]),
+            ("hp_bar", &["img_mail_normal", "img_mail_on"]),
             ("status", &["btn_close"]),
             (
                 MAIL,
@@ -211,6 +211,44 @@ fn t_csc_131_unread_indicator_tracks_count_and_alarm_appears_once() {
     click(&mut f, ALARM, "btn_ok");
     notify(&mut f, 3, true);
     assert!(!f.visible(ALARM));
+    notify(&mut f, 0, false);
+    assert!(f.node("hp_bar", "img_mail_on").hidden);
+}
+
+// T-HUD-22 (HUD-025): both mail icons start hidden; the unread icon carries `hud.mail.tooltip` in
+// `hud.mail.tooltip_colour`, shows while unread letters are above 0, and a click on it opens the mail window and
+// hides it.
+#[test]
+fn t_hud_22_mail_icon_tooltip_and_click_open_the_mail_window() {
+    let mut f = fixture("");
+    for icon in ["img_mail_normal", "img_mail_on"] {
+        assert!(f.node("hp_bar", icon).hidden, "{icon} starts hidden");
+    }
+    let icon = f.node("hp_bar", "img_mail_on");
+    assert_eq!(
+        icon.tooltip,
+        Some(cs_formats::layout::TextValue::Id(
+            "hud.mail.tooltip".parse().unwrap()
+        ))
+    );
+    assert_eq!(icon.tooltip_colour, Some(0xff80_80ff));
+    notify(&mut f, 1, false);
+    assert!(!f.node("hp_bar", "img_mail_on").hidden);
+    assert!(f.node("hp_bar", "img_mail_normal").hidden);
+    assert!(!f.visible(MAIL));
+    let [l, t, r, b] = f.node("hp_bar", "img_mail_on").rect;
+    let mut frame = UiFrame::default();
+    frame.input.left.release = true;
+    frame.input.cursor = Some(CursorPosition {
+        x: f64::from((l + r) / 2),
+        y: f64::from((t + b) / 2),
+    });
+    f.front.letters_input(&frame);
+    assert!(f.visible(MAIL));
+    assert!(f.node("hp_bar", "img_mail_on").hidden);
+    assert_eq!(f.requests(), [Request::MailListRequest(p::MailListRequest {})]);
+    notify(&mut f, 2, false);
+    assert!(!f.node("hp_bar", "img_mail_on").hidden);
     notify(&mut f, 0, false);
     assert!(f.node("hp_bar", "img_mail_on").hidden);
 }

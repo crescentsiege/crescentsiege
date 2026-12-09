@@ -1461,6 +1461,25 @@ pub struct ZoneTickStats {
     pub town_refusals: Vec<(TownCode, u64)>,
 }
 
+/// Logs one zone tick's duration under the `cs_server::zone::tick` target at `debug`, for load
+/// checks that need percentiles beyond SRV-030's mean and worst. Off unless a log filter enables
+/// that target at `debug` or finer, and then free apart from the level check.
+pub(super) fn log_tick(world: WorldId, zone: ZoneId, tick: u64, duration: Duration, budget: Duration) {
+    if tracing::enabled!(target: "cs_server::zone::tick", tracing::Level::DEBUG) {
+        let micros = u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
+        let budget_micros = u64::try_from(budget.as_micros()).unwrap_or(u64::MAX);
+        tracing::debug!(
+            target: "cs_server::zone::tick",
+            world,
+            zone,
+            tick,
+            micros,
+            budget_micros,
+            "zone tick"
+        );
+    }
+}
+
 #[derive(Default, Debug)]
 pub(super) struct TickClock {
     pub(super) tick: AtomicU64,
@@ -1504,7 +1523,13 @@ impl TickClock {
         }
     }
 
-    pub(super) fn record(&self, command_work: &mut Duration, step_work: Duration, pending: &mut TickWindow) {
+    /// Adds one tick's work (the commands handled since the last tick and the step) and returns it.
+    pub(super) fn record(
+        &self,
+        command_work: &mut Duration,
+        step_work: Duration,
+        pending: &mut TickWindow,
+    ) -> Duration {
         let duration = std::mem::take(command_work).saturating_add(step_work);
         let nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
         self.total_nanos.fetch_add(nanos, Ordering::Relaxed);
@@ -1520,9 +1545,10 @@ impl TickClock {
         let mut window = match self.status_window.try_lock() {
             Ok(window) => window,
             Err(TryLockError::Poisoned(error)) => error.into_inner(),
-            Err(TryLockError::WouldBlock) => return,
+            Err(TryLockError::WouldBlock) => return duration,
         };
         window.merge(std::mem::take(pending));
+        duration
     }
 
     pub(super) fn status_tick_times(&self, reset: bool) -> Option<(Duration, Duration)> {
@@ -1584,6 +1610,55 @@ mod tests {
             (stats.ticks, stats.mean, stats.worst),
             (2, Duration::from_millis(6), Duration::from_millis(10))
         );
+    }
+
+    /// The per-tick event: absent at the default `info`, one line per tick with the duration and
+    /// budget once the `cs_server::zone::tick` target is enabled at `debug`.
+    #[test]
+    fn srv_010_tick_event_is_opt_in_at_debug_and_carries_duration_and_budget() {
+        #[derive(Clone, Default)]
+        struct Log(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let run = |filter: &str| {
+            let log = Log::default();
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                let clock = TickClock::default();
+                let mut pending = TickWindow::default();
+                let mut commands = Duration::from_micros(250);
+                let duration = clock.record(&mut commands, Duration::from_micros(1_000), &mut pending);
+                assert_eq!(duration, Duration::from_micros(1_250));
+                log_tick(1, 7, 42, duration, Duration::from_millis(50));
+            });
+            String::from_utf8(log.0.lock().unwrap().clone()).unwrap()
+        };
+        assert_eq!(run("info"), "");
+        assert_eq!(run("debug,cs_server::zone::tick=info"), "");
+        let line = run("info,cs_server::zone::tick=debug");
+        assert_eq!(line.lines().count(), 1, "{line}");
+        assert!(line.contains("DEBUG cs_server::zone::tick: zone tick"), "{line}");
+        for field in [
+            "world=1",
+            "zone=7",
+            "tick=42",
+            "micros=1250",
+            "budget_micros=50000",
+        ] {
+            assert!(line.contains(field), "{field} missing from {line}");
+        }
     }
 
     #[test]

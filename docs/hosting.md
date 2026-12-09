@@ -4,7 +4,7 @@ A realm is one game world that players reach through the launcher.
 
 A realm needs a Linux game host running `cs-server` with a SQLite database and a TLS certificate and key for the public game hostname, a static HTTPS content host (a web server, object store or CDN) for the signed content release, a realm file that tells players' launchers where the game server and content host are, and a content signing key. Keep the content signing secret on the publishing machine and the game TLS key on the game host.
 
-This guide covers each part in order. [Run the game server](#run-the-game-server), [Accounts and GMs](#accounts-and-gms), [Update a realm](#update-a-realm) and [Back up and restore](#back-up-and-restore) are the day-to-day sections. For a throwaway realm on one machine, see [Quick local realm](#quick-local-realm).
+This guide covers each part in order. [Run the game server](#run-the-game-server), [Accounts and GMs](#accounts-and-gms), [Update a realm](#update-a-realm) and [Back up and restore](#back-up-and-restore) are the day-to-day sections. For a throwaway realm on one machine, see [Quick local realm](#quick-local-realm). To measure a host's headroom with scripted players, see [Load check](#load-check).
 
 ## Requirements
 
@@ -487,6 +487,33 @@ For a playtest on one Linux machine, `tools/playtest.sh` builds the server, clie
 ```sh
 tools/playtest.sh --crescent /path/to/assets
 ```
+
+## Load check
+
+The `load` example of `cs-bot` drives scripted players against a running server. Use it to see how much tick-time headroom a realm host has. Each bot logs in, enters the world and loops: it runs to random points of a bounded area, reporting its position every 0.1 s as the client does, then strikes the nearest monster with the basic attack and, with `--skill`, casts a skill at it. A bot that dies asks to respawn and carries on. Run the check on the realm host against the loopback listener, on a test realm if you can, while no builds or other heavy jobs run. The tool connects only to the `--addr` you give, which has no default, and reaches the world at the same IP address.
+
+1. **Turn on the per-tick event.** Start the server with `--set log.filter=cs_server::zone::tick=debug`, or set `CS_LOG_FILTER` to that, and write its standard error to a file or set `log.dir`. Each zone then logs one `debug` line per tick: `zone tick world=1 zone=1 tick=… micros=… budget_micros=…`. `micros` is the tick's work, which is the commands handled since the previous tick plus the step. `budget_micros` is the tick period, 50 ms at the default 20 Hz. The status line and `cs-server status` are unchanged. Restart without the filter afterwards.
+2. **Accounts.** Bots log in as `<prefix>001`, `<prefix>002` and so on, with one password from `--password-env` (default `CS_LOAD_PASSWORD`) or `--password-file`. On a realm with `login.open_registration`, bots register missing accounts themselves. Otherwise create the accounts beforehand with `cs-server account create`. On a loopback `--addr` each bot connects from its own address in 127.1.0.0/16, so the per-address connection and registration limits apply to each bot separately. `--no-spread` turns this off. A bot with no character creates one named like its account, using `--nation`, `--race`, `--class`, `--appearance` and `--stats id:points,…`, and plays the account's first character.
+3. **Run it.**
+
+```sh
+cargo build --release -p cs-server
+cargo build --release -p cs-bot --example load
+CS_LOAD_PASSWORD='<password>' target/release/examples/load \
+  --addr 127.0.0.1:15100 --realm <realm id> --pin <base64 SPKI pin> \
+  --zone 1 --area <x1,z1,x2,z2> --speed <run speed> --bots 50 --duration 5m \
+  --server-pid "$(pgrep -x cs-server)" --server-log <server log file>
+```
+
+`--pin` is the certificate's pin, as in the realm file's `tls_pins`. `--area` should hold monsters, and `--zone` makes a bot that enters another zone count as an error. Set `--speed` to the realm's `move.run_speed` (default 4.5 m/s), otherwise the server corrects the bots. With `--server-pid` the tool samples `VmRSS`, `VmHWM` and CPU time from `/proc` every `--sample-interval` (2 s). It first samples the idle server for `--idle` (20 s), then starts one bot every `--ramp` (100 ms). The measured span of `--duration` starts once every bot is in the world or has failed. The report gives:
+
+- bots entered, failed and disconnected, the errors by kind, and the moves, corrections, strikes, kills, deaths, respawns and casts;
+- the idle and steady RSS (mean over the second half of the span), the RSS per bot over idle, the peak `VmHWM`, and the server's CPU use in percent of one core;
+- per zone, the tick count, budget, p50, p95, p99, maximum and mean tick time over the idle and measured spans;
+- the server's `WARN` and `ERROR` lines in the span, grouped with counts;
+- `/proc/loadavg` before and after.
+
+`load ticks <log file>` prints the same tick and warning summary for a whole log. The tool exits 1 when more bots failed to enter or disconnected early than `--max-failures` (default 0), and 2 on bad arguments. `--help` lists every option. Results depend on the host, so measure on the realm host itself. A good first check is 50 bots for 5 minutes. If p99 stays well under the budget, try 100 and 200 bots for 2 minutes each to see where p99 crosses it.
 
 ## Abuse limits
 

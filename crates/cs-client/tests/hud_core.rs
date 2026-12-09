@@ -2149,6 +2149,8 @@ fn skc_001_lay_060_hud_registers_and_resolves_skill_windows() {
 mod fidelity;
 #[path = "hud_core/items_acceptance.rs"]
 mod items_acceptance;
+#[path = "hud_core/status_acceptance.rs"]
+mod status_acceptance;
 
 #[test]
 fn t_hud_15_cached_party_position_reprojects_on_zoom_and_clears_on_removal() {

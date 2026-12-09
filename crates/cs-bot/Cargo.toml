@@ -24,4 +24,5 @@ tokio = { version = "1.54.1", default-features = false, features = ["io-util"], 
 
 [dev-dependencies]
 cs-net = { path = "../cs-net", features = ["testing"] }
-tokio = { version = "1.54.1", default-features = false, features = ["io-util", "macros", "rt", "test-util"] }
+# `rt-multi-thread` for the load check example (`examples/load.rs`).
+tokio = { version = "1.54.1", default-features = false, features = ["io-util", "macros", "rt", "rt-multi-thread", "test-util"] }

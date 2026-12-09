@@ -381,6 +381,85 @@ fn t_hud_16_refused_scroll_ok_works_before_or_after_the_item_answer() {
     }
 }
 
+// T-HUD-22 (HUD-172): row 0 is `hud.death.res_town`, one `hud.death.res_item` row per usable item follows,
+// sorted by item, and `btn_ok` on row 0 sends `RespawnRequest`.
+#[test]
+fn t_hud_22_resurrection_rows_sort_by_item_and_row_0_returns_to_the_field() {
+    const SECOND: u32 = SCROLL - 1;
+    let mut source = source("", None);
+    source.insert(
+        "strings/en/items.toml",
+        "\"items.scroll_a\" = \"Scroll A\"\n\"items.scroll_b\" = \"Scroll B\"\n",
+    );
+    let script = WorldScript::new(OWN)
+        .at(
+            0,
+            snapshot(
+                0,
+                0,
+                100,
+                vec![(at(BAG, 0), stack(SCROLL, 1)), (at(BAG, 1), stack(SECOND, 1))],
+            ),
+        )
+        .at(30, death())
+        .on_send(ClientMessage::RespawnRequest, [(0, respawn())]);
+    let (mut front, mut clock, log) = movement_session_from(script, &source, |content| {
+        configure(content);
+        let schemas = engine_tables().unwrap();
+        let mut builder = cs_formats::table::TableBuilder::new(schemas.get("items").unwrap());
+        for (id, name) in [(SCROLL, "items.scroll_a"), (SECOND, "items.scroll_b")] {
+            assert!(
+                builder.push_row(
+                    RowInput::new(())
+                        .with("id", id)
+                        .with("name", name)
+                        .with("category", "other")
+                        .with("use_dead", true)
+                        .with("use_skill", SKILL)
+                )
+            );
+        }
+        let compiled = builder.finish(&cs_formats::table::NoResolver).unwrap();
+        content.tables.insert(
+            "items".into(),
+            cs_formats::table::Table::from_bytes(compiled.bytes()).unwrap(),
+        );
+    });
+    wait_for_choice(&mut front, &mut clock, true);
+    let list = control(&front, WINDOW, "List_item");
+    let id = front.ui.windows.named_window(WINDOW).unwrap();
+    let node = front.ui.windows.window(id).unwrap().tree.node(list).unwrap();
+    let cs_ui::controls::ControlState::List(rows) = &node.control else {
+        panic!("fixture list")
+    };
+    assert_eq!(
+        rows.rows()
+            .iter()
+            .map(|row| row.text.as_str())
+            .collect::<Vec<_>>(),
+        ["Return to the field", "Use Scroll B", "Use Scroll A"]
+    );
+    assert_eq!(rows.selected(), Some(0));
+    front.ui.windows.move_to(id, [450, 280]);
+    let button = point(&front, WINDOW, "btn_ok");
+    for state in [ButtonState::Pressed, ButtonState::Released] {
+        mouse(&mut front, &mut clock, MouseButton::Left, state, button);
+    }
+    let sent: Vec<_> = log
+        .messages()
+        .iter()
+        .map(|entry| entry.message.clone())
+        .filter(|message| {
+            matches!(
+                message,
+                ClientMessage::RespawnRequest | ClientMessage::ItemUse { .. }
+            )
+        })
+        .collect();
+    assert_eq!(sent, [ClientMessage::RespawnRequest]);
+    assert!(!shown(&front, REFUSED));
+}
+
 #[test]
 fn t_hud_16_killer_line_uses_the_last_killing_strike_and_the_interval() {
     let hit = |kind| ServerMessage::AttackResult {
