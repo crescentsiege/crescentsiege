@@ -7,9 +7,7 @@ use cs_proto::{
     EntityId, InventoryReason, ItemCode, ItemDetail, Role, ServerMessage, TradeAsked, TradeEntry,
     TradeOffers, TradePartner, TradePhase, TradeReason, TradeSide, TradeState,
 };
-use cs_storage::{
-    CharId, ItemInstance, ItemLogEntry, ItemLogKind, ItemParty, ItemPlace, ItemTransfer, WorldId,
-};
+use cs_storage::{CharId, ItemInstance, ItemLogEntry, ItemParty, ItemPlace, ItemTransfer, WorldId};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
@@ -686,18 +684,7 @@ impl Zone {
         let (side, other) = pair.sides(seat.asker);
         let (places, items) = self.take_trade_offer(player, &side.offer)?;
         let money = side.offer.money;
-        let log = trade_log(
-            player,
-            other.party(),
-            items.clone(),
-            money,
-            if seat.asker {
-                ItemLogKind::TradeOut
-            } else {
-                ItemLogKind::TradeIn
-            },
-            crate::login::now(),
-        );
+        let log = trade_log(player, other.party(), items.clone(), money, crate::login::now());
         if let Some(player) = self.residents.get_mut(&entity) {
             player.inventory.transfer_pending = true;
         }

@@ -252,6 +252,7 @@ clear_on_zone = false
 boxes_take_keys = true
 
 [social]
+pending_days = 21
 windows = {}
 results = []
 fail_colour = 4294916923

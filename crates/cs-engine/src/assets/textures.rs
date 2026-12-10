@@ -244,4 +244,5 @@ impl HeldTextures {
 }
 
 #[cfg(test)]
+#[cfg(feature = "gpu")]
 mod tests;

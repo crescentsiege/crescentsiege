@@ -550,7 +550,7 @@ detain = {zone = 2, area = [4,4,4,4]}
         ..Default::default()
     });
     let (_directory, _, mut config, tls) = fixture(&release);
-    config.limits.rate_chat_burst = 16;
+    config.limits.rate_gm_burst = 16;
     seed(&config, &["Admin", "Alice", "Offline"]);
     let db = SqliteStorage::open_default(&config.storage.path).unwrap();
     let gm = db.get_account_by_name("Admin").unwrap().unwrap();

@@ -1291,4 +1291,204 @@ mod cursor_tests {
             .to_string();
         assert!(error.contains("column item: unknown item number 21"), "{error}");
     }
+
+    fn write_files(dir: &Path, files: &[(&str, &str)]) {
+        for (file, contents) in files {
+            let path = dir.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        }
+    }
+
+    fn compile_error(dir: &Path, profile: Option<&Path>) -> String {
+        compile(dir, profile, &Limits::default(), &Progress::default())
+            .err()
+            .unwrap()
+            .to_string()
+    }
+
+    fn assert_refused(dir: &Path, profile: Option<&Path>, expected: &str) {
+        let error = compile_error(dir, profile);
+        assert!(error.contains(expected), "{expected:?} not in {error}");
+    }
+
+    const DEMO_PROFILE: &str = "name='demo'\nversion='1.0.0'\nprofile_api='1.0'";
+
+    // PKG-082, PKG-091: every source maps to one asset of a kind with a validator, under the right folder and role.
+    #[test]
+    fn pkg_082_build_refuses_sources_without_one_valid_asset() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let descriptor = |rules: &str| {
+            fs::write(
+                dir.join("package.toml"),
+                format!("name='demo'\nversion='1.0.0'\n{rules}"),
+            )
+            .unwrap();
+        };
+        descriptor("");
+        write_files(dir, &[("notes.unknown", "text")]);
+        assert_refused(
+            dir,
+            None,
+            "notes.unknown\": unknown asset kind, add a matching [kinds] rule",
+        );
+        fs::remove_file(dir.join("notes.unknown")).unwrap();
+
+        write_files(dir, &[("misc/model.bin", "bytes")]);
+        descriptor("[kinds]\nmesh=['misc/*.bin']");
+        assert_refused(
+            dir,
+            None,
+            "misc/model.bin\": no validator for kind mesh in this build",
+        );
+        descriptor("[kinds]\nprofile=['misc/*.bin']");
+        assert_refused(
+            dir,
+            None,
+            "misc/model.bin\": a profile asset must be under profile/",
+        );
+        descriptor("[kinds]\nzone=['misc/*.bin']\n[roles]\nserver=['misc/**']");
+        assert_refused(dir, None, "misc/model.bin\": unsupported zone asset extension");
+        fs::remove_file(dir.join("misc/model.bin")).unwrap();
+
+        descriptor("");
+        write_files(
+            dir,
+            &[
+                ("profile/profile.toml", DEMO_PROFILE),
+                ("tables/nations.toml", "[[row]]\nid=2\nname='ui.nation'"),
+                ("tables/nations.csv", "id,name\n2,ui.nation\n"),
+            ],
+        );
+        let error = compile_error(dir, None);
+        assert!(
+            error.contains("tables/nations.toml")
+                && error.contains("both produce asset tables/nations.cstbl"),
+            "{error}"
+        );
+        fs::remove_file(dir.join("tables/nations.csv")).unwrap();
+        compile(dir, None, &Limits::default(), &Progress::default()).unwrap();
+    }
+
+    // AUF-010: a sound table row names a sound or music asset of the package, or none.
+    #[test]
+    fn auf_010_sound_table_rows_name_sound_assets() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        write_files(
+            dir,
+            &[
+                (
+                    "package.toml",
+                    "name='demo'\nversion='1.0.0'\n[kinds]\nraw=['tools/**']",
+                ),
+                ("profile/profile.toml", DEMO_PROFILE),
+                ("tools/click.bin", "raw"),
+            ],
+        );
+        let sound = dir.join("tables/sound.toml");
+        fs::create_dir_all(dir.join("tables")).unwrap();
+        let row = |asset: &str| format!("[[row]]\nid=1\nkind='ui'\nmax_instances=1\n{asset}");
+        fs::write(&sound, row("")).unwrap();
+        compile(dir, None, &Limits::default(), &Progress::default()).unwrap();
+        for (asset, expected) in [
+            (
+                "asset='sound/click.ogg'",
+                "row 1 column \"asset\": missing sound or music asset sound/click.ogg",
+            ),
+            (
+                "asset='tools/click.bin'",
+                "row 1 column \"asset\": expected sound or music at tools/click.bin, found raw",
+            ),
+        ] {
+            fs::write(&sound, row(asset)).unwrap();
+            let error = compile_error(dir, None);
+            assert!(error.contains(expected), "{expected:?} not in {error}");
+        }
+    }
+
+    // PKG-033: a package with tables and no profile of its own builds against `--profile <folder>`, which must be
+    // one of its dependencies and hold a profile directory.
+    #[test]
+    fn pkg_033_tables_without_a_profile_use_a_dependency_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().join("base");
+        let patch = root.path().join("patch");
+        write_files(
+            &base,
+            &[
+                ("package.toml", "name='base'\nversion='1.2.0'"),
+                ("profile/profile.toml", DEMO_PROFILE),
+            ],
+        );
+        write_files(
+            &patch,
+            &[
+                (
+                    "package.toml",
+                    "name='patch'\nversion='1.0.0'\n[depends]\nbase='^1.0'",
+                ),
+                ("tables/nations.toml", "[[row]]\nid=2\nname='ui.nation'"),
+            ],
+        );
+        assert_refused(
+            &patch,
+            None,
+            "a package with tables without a profile requires --profile <folder>",
+        );
+        let built = compile(&patch, Some(&base), &Limits::default(), &Progress::default()).unwrap();
+        assert_eq!(built.depends.len(), 1);
+        assert_eq!(built.depends[0].name.as_str(), "base");
+        assert!(
+            built
+                .assets
+                .contains_key(&"tables/nations.cstbl".parse::<AssetId>().unwrap())
+        );
+        // The built manifest records the dependency.
+        let store_dir = root.path().join("store");
+        let store = cs_pack_core::BlobStore::new(&store_dir, Limits::default());
+        let hash = package(&patch, &store_dir, Some(&base), &store, &Progress::default()).unwrap();
+        let manifest = cs_pack_core::PackageManifest::read(&store, hash).unwrap();
+        assert_eq!(manifest.depends().len(), 1);
+
+        fs::write(base.join("package.toml"), "name='base'\nversion='2.0.0'").unwrap();
+        assert_refused(
+            &patch,
+            Some(&base),
+            "--profile package base@2.0.0 must match a dependency",
+        );
+        fs::write(base.join("package.toml"), "name='base'\nversion='1.2.0'").unwrap();
+        fs::remove_dir_all(base.join("profile")).unwrap();
+        fs::write(base.join("profile"), "not a folder").unwrap();
+        assert_refused(&patch, Some(&base), "expected a profile directory");
+    }
+
+    // PKG-080: `load_folder` compiles a folder into an in-memory resolver with the build's own validation.
+    #[test]
+    fn pkg_080_load_folder_resolves_compiled_assets_in_memory() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        write_files(
+            dir,
+            &[
+                (
+                    "package.toml",
+                    "name='demo'\nversion='1.0.0'\n[kinds]\nraw=['tools/**']\n[roles]\nserver=['tools/secret.bin']",
+                ),
+                ("profile/profile.toml", DEMO_PROFILE),
+                ("tables/nations.toml", "[[row]]\nid=2\nname='ui.nation'"),
+                ("tools/secret.bin", "secret"),
+            ],
+        );
+        let supported = kinds::supported();
+        let resolver = load_folder(dir, None, &Limits::default(), &supported).unwrap();
+        let secret = "tools/secret.bin".parse().unwrap();
+        assert_eq!(resolver.read(&secret).unwrap(), b"secret");
+        assert_eq!(resolver.get(&secret).unwrap().entry().role, Role::Server);
+        let nations = resolver.read(&"tables/nations.cstbl".parse().unwrap()).unwrap();
+        assert_eq!(Table::from_bytes(&nations).unwrap().len(), 1);
+        fs::write(dir.join("tables/nations.toml"), "[[row]]\nid='x'").unwrap();
+        assert!(load_folder(dir, None, &Limits::default(), &supported).is_err());
+    }
 }

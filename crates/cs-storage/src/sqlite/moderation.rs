@@ -1,4 +1,7 @@
-use crate::moderation::{Action, Detention, ReportRow, Request, Response, Vote};
+use crate::moderation::{
+    Action, BanRecord, DetainedRow, Detention, MAX_REASON_BYTES, MuteRow, ReportRow, Request, Response,
+    Stamp, Vote,
+};
 use rusqlite::OptionalExtension;
 
 use super::*;
@@ -10,11 +13,30 @@ fn character(row: &Row<'_>, column: usize) -> rusqlite::Result<CharId> {
         .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(column, value))
 }
 
-pub(super) fn operation(conn: &mut Connection, request: &Request) -> Result<Response, StorageError> {
+/// Runs one moderation request; a ban's reason is held to `ban_reason_limit` bytes (the
+/// storage's `max_ban_reason_bytes`, as for `ban_account`), other reasons to [`MAX_REASON_BYTES`].
+pub(super) fn operation(
+    conn: &mut Connection,
+    request: &Request,
+    ban_reason_limit: usize,
+) -> Result<Response, StorageError> {
     let world = request.world;
-    match request.action {
-        Action::List { page, newer_than } => return list(conn, world, page, newer_than),
+    match &request.action {
+        Action::List { page, newer_than } => return list(conn, world, *page, *newer_than),
         Action::Detentions => return detentions(conn, world),
+        Action::Detained => return detained(conn, world),
+        Action::Mutes { now } => return mutes(conn, world, *now),
+        Action::BanHistory { limit } => return ban_history(conn, *limit),
+        Action::Mute { reason, .. } | Action::Close { reason, .. } => {
+            if let Some(reason) = reason {
+                check_max_len("reason", reason.len(), MAX_REASON_BYTES)?;
+            }
+        }
+        Action::Ban {
+            reason: Some(reason), ..
+        } => {
+            check_max_len("ban_reason", reason.len(), ban_reason_limit)?;
+        }
         _ => {}
     }
     let tx = conn
@@ -48,17 +70,90 @@ pub(super) fn operation(conn: &mut Connection, request: &Request) -> Result<Resp
             newer_than,
             repeat_after,
         } => sweep(&tx, world, *now, *newer_than, *repeat_after)?,
-        Action::Detain(record) => {
+        Action::Detain(record, stamp) => {
             let id = i64_from_u64(record.character.0, "character")?;
             let [x, y, z] = record.position;
             tx.execute(
-                "INSERT INTO detentions(character, world, zone, x, y, z, heading)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                "INSERT INTO detentions(character, world, zone, x, y, z, heading, since, author)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(character) DO UPDATE SET zone = excluded.zone, x = excluded.x,
-                     y = excluded.y, z = excluded.z, heading = excluded.heading",
-                params![id, world, record.zone, x, y, z, record.heading],
+                     y = excluded.y, z = excluded.z, heading = excluded.heading,
+                     since = excluded.since, author = excluded.author",
+                params![
+                    id,
+                    world,
+                    record.zone,
+                    x,
+                    y,
+                    z,
+                    record.heading,
+                    stamp.since,
+                    stamp.author
+                ],
             )
             .map_err(map_sqlite_err)?;
+            Response::Ok
+        }
+        Action::Mute {
+            character,
+            stamp,
+            until,
+            reason,
+        } => {
+            let id = i64_from_u64(character.0, "character")?;
+            let stored = tx
+                .execute(
+                    "INSERT INTO mutes(character, world, since, until, author, reason)
+                     SELECT id, world, ?3, ?4, ?5, ?6 FROM characters WHERE id = ?1 AND world = ?2
+                     ON CONFLICT(character) DO UPDATE SET since = excluded.since,
+                         until = excluded.until, author = excluded.author, reason = excluded.reason",
+                    params![id, world, stamp.since, until, stamp.author, reason],
+                )
+                .map_err(map_sqlite_err)?;
+            if stored == 0 {
+                Response::NotFound
+            } else {
+                Response::Ok
+            }
+        }
+        Action::Unmute(character) => {
+            let id = i64_from_u64(character.0, "character")?;
+            let deleted = tx
+                .execute(
+                    "DELETE FROM mutes WHERE world = ? AND character = ?",
+                    params![world, id],
+                )
+                .map_err(map_sqlite_err)?;
+            if deleted == 0 {
+                Response::NotFound
+            } else {
+                Response::Ok
+            }
+        }
+        Action::Close {
+            report,
+            stamp,
+            reason,
+            newer_than,
+        } => close(&tx, world, *report, stamp, reason.as_deref(), *newer_than)?,
+        Action::Ban {
+            account,
+            stamp,
+            until,
+            reason,
+        } => {
+            let id = i64_from_u64(account.0, "account_id")?;
+            let ban = Some((*until, reason.as_deref()));
+            if !write_ban(&tx, id, ban, (stamp.since, Some(&stamp.author)))? {
+                return Err(StorageError::AccountNotFound);
+            }
+            Response::Ok
+        }
+        Action::Unban { account, stamp } => {
+            let id = i64_from_u64(account.0, "account_id")?;
+            if !write_ban(&tx, id, None, (stamp.since, Some(&stamp.author)))? {
+                return Err(StorageError::AccountNotFound);
+            }
             Response::Ok
         }
         Action::Release(character) => {
@@ -75,7 +170,11 @@ pub(super) fn operation(conn: &mut Connection, request: &Request) -> Result<Resp
                 Response::Ok
             }
         }
-        Action::List { .. } | Action::Detentions => {
+        Action::List { .. }
+        | Action::Detentions
+        | Action::Detained
+        | Action::Mutes { .. }
+        | Action::BanHistory { .. } => {
             return Err(StorageError::CorruptData("unexpected moderation write".into()));
         }
     };
@@ -115,24 +214,27 @@ fn file(
     if repeated {
         return Ok(Response::Already);
     }
-    conn.execute(
-        "INSERT INTO reports(world, reporter, target, charge, filed) VALUES (?, ?, ?, ?, ?)",
-        params![world, reporter, target, charge, now],
-    )
-    .map_err(map_sqlite_err)?;
+    let id: u32 = conn
+        .query_row(
+            "INSERT INTO reports(world, reporter, target, charge, filed) VALUES (?, ?, ?, ?, ?) RETURNING id",
+            params![world, reporter, target, charge, now],
+            |row| row.get(0),
+        )
+        .map_err(map_sqlite_err)?;
     conn.execute(
         "INSERT INTO report_cooldowns(world, reporter, target, filed) VALUES (?, ?, ?, ?)
          ON CONFLICT(world, reporter, target) DO UPDATE SET filed = excluded.filed",
         params![world, reporter, target, now],
     )
     .map_err(map_sqlite_err)?;
-    Ok(Response::Ok)
+    Ok(Response::Filed(id))
 }
 
 fn list(conn: &Connection, world: WorldId, page: u16, newer_than: i64) -> Result<Response, StorageError> {
     let count: u32 = conn
         .query_row(
-            "SELECT count(*) FROM reports WHERE world = ? AND cancelled = 0 AND filed >= ?",
+            "SELECT count(*) FROM reports
+             WHERE world = ? AND cancelled = 0 AND closed IS NULL AND filed >= ?",
             params![world, newer_than],
             |row| row.get(0),
         )
@@ -144,7 +246,7 @@ fn list(conn: &Connection, world: WorldId, page: u16, newer_than: i64) -> Result
                 (SELECT count(*) FROM report_votes v WHERE v.report = r.id AND consent = 1),
                 (SELECT count(*) FROM report_votes v WHERE v.report = r.id AND consent = 0)
          FROM reports r JOIN characters t ON t.id = r.target JOIN characters p ON p.id = r.reporter
-         WHERE r.world = ? AND r.cancelled = 0 AND r.filed >= ?
+         WHERE r.world = ? AND r.cancelled = 0 AND r.closed IS NULL AND r.filed >= ?
          ORDER BY r.filed DESC, r.id DESC LIMIT 8 OFFSET ?",
         )
         .map_err(map_sqlite_err)?;
@@ -184,7 +286,7 @@ fn tally(
     let report_row = conn
         .query_row(
             "SELECT reporter, target, flag_until FROM reports
-         WHERE world = ? AND id = ? AND cancelled = 0 AND filed >= ?",
+         WHERE world = ? AND id = ? AND cancelled = 0 AND closed IS NULL AND filed >= ?",
             params![world, report, newer_than],
             |row| {
                 Ok((
@@ -297,4 +399,160 @@ fn detentions(conn: &Connection, world: WorldId) -> Result<Response, StorageErro
         .collect::<Result<_, _>>()
         .map_err(map_sqlite_err)?;
     Ok(Response::Detentions(rows))
+}
+
+/// Writes a ban (`Some((until, reason))`) or an unban (`None`) of account `id` and its history
+/// row at `time`, by `author` when known (GM-012). False when the account does not exist.
+pub(super) fn write_ban(
+    conn: &Connection,
+    id: i64,
+    ban: Option<(Option<i64>, Option<&str>)>,
+    (time, author): (i64, Option<&str>),
+) -> Result<bool, StorageError> {
+    let updated = match ban {
+        Some((until, reason)) => conn.execute(
+            "UPDATE accounts SET banned = 1, ban_until = ?1, ban_reason = ?2 WHERE id = ?3",
+            params![until, reason, id],
+        ),
+        None => conn.execute(
+            "UPDATE accounts SET banned = 0, ban_until = NULL, ban_reason = NULL WHERE id = ?1",
+            params![id],
+        ),
+    }
+    .map_err(map_sqlite_err)?;
+    if updated == 0 {
+        return Ok(false);
+    }
+    let (action, until, reason) = match ban {
+        Some((until, reason)) => ("ban", until, reason),
+        None => ("unban", None, None),
+    };
+    conn.execute(
+        "INSERT INTO ban_history(account, action, time, until, author, reason)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![id, action, time, until, author, reason],
+    )
+    .map_err(map_sqlite_err)?;
+    Ok(true)
+}
+
+fn close(
+    conn: &Connection,
+    world: WorldId,
+    report: u32,
+    stamp: &Stamp,
+    reason: Option<&str>,
+    newer_than: i64,
+) -> Result<Response, StorageError> {
+    let closed = conn
+        .execute(
+            "UPDATE reports SET closed = ?3, closed_by = ?4, close_reason = ?5
+             WHERE world = ?1 AND id = ?2 AND cancelled = 0 AND closed IS NULL AND filed >= ?6",
+            params![world, report, stamp.since, stamp.author, reason, newer_than],
+        )
+        .map_err(map_sqlite_err)?;
+    if closed == 0 {
+        return Ok(Response::NotFound);
+    }
+    let row = conn
+        .query_row(
+            "SELECT r.id, t.name, p.name, p.id, r.filed, r.charge,
+                (SELECT count(*) FROM report_votes v WHERE v.report = r.id AND consent = 1),
+                (SELECT count(*) FROM report_votes v WHERE v.report = r.id AND consent = 0)
+             FROM reports r JOIN characters t ON t.id = r.target JOIN characters p ON p.id = r.reporter
+             WHERE r.id = ?",
+            [report],
+            |row| {
+                Ok(ReportRow {
+                    id: row.get(0)?,
+                    target: row.get(1)?,
+                    reporter: row.get(2)?,
+                    reporter_id: character(row, 3)?,
+                    filed: row.get(4)?,
+                    charge: row.get(5)?,
+                    consents: row.get::<_, u32>(6)?.min(u32::from(u16::MAX)) as u16,
+                    objections: row.get::<_, u32>(7)?.min(u32::from(u16::MAX)) as u16,
+                })
+            },
+        )
+        .map_err(map_sqlite_err)?;
+    Ok(Response::Closed(row))
+}
+
+fn detained(conn: &Connection, world: WorldId) -> Result<Response, StorageError> {
+    let mut query = conn
+        .prepare(
+            "SELECT d.character, c.name, d.since, d.author FROM detentions d
+             JOIN characters c ON c.id = d.character
+             WHERE d.world = ? ORDER BY d.since IS NULL, d.since, c.name_folded",
+        )
+        .map_err(map_sqlite_err)?;
+    let rows = query
+        .query_map([world], |row| {
+            Ok(DetainedRow {
+                character: character(row, 0)?,
+                name: row.get(1)?,
+                since: row.get(2)?,
+                author: row.get(3)?,
+            })
+        })
+        .map_err(map_sqlite_err)?
+        .collect::<Result<_, _>>()
+        .map_err(map_sqlite_err)?;
+    Ok(Response::Detained(rows))
+}
+
+fn mutes(conn: &Connection, world: WorldId, now: i64) -> Result<Response, StorageError> {
+    let mut query = conn
+        .prepare(
+            "SELECT m.character, c.name, m.since, m.until, m.author, m.reason FROM mutes m
+             JOIN characters c ON c.id = m.character
+             WHERE m.world = ? AND m.until > ? ORDER BY m.until, c.name_folded",
+        )
+        .map_err(map_sqlite_err)?;
+    let rows = query
+        .query_map(params![world, now], |row| {
+            Ok(MuteRow {
+                character: character(row, 0)?,
+                name: row.get(1)?,
+                since: row.get(2)?,
+                until: row.get(3)?,
+                author: row.get(4)?,
+                reason: row.get(5)?,
+            })
+        })
+        .map_err(map_sqlite_err)?
+        .collect::<Result<_, _>>()
+        .map_err(map_sqlite_err)?;
+    Ok(Response::Mutes(rows))
+}
+
+fn ban_history(conn: &Connection, limit: u32) -> Result<Response, StorageError> {
+    let mut query = conn
+        .prepare(
+            "SELECT h.account, a.name, h.action, h.time, h.until, h.author, h.reason
+             FROM ban_history h JOIN accounts a ON a.id = h.account
+             ORDER BY h.id DESC LIMIT ?",
+        )
+        .map_err(map_sqlite_err)?;
+    let rows = query
+        .query_map([limit], |row| {
+            let account: i64 = row.get(0)?;
+            Ok(BanRecord {
+                account: crate::AccountId(
+                    u64::try_from(account)
+                        .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, account))?,
+                ),
+                name: row.get(1)?,
+                banned: row.get::<_, String>(2)? == "ban",
+                time: row.get(3)?,
+                until: row.get(4)?,
+                author: row.get(5)?,
+                reason: row.get(6)?,
+            })
+        })
+        .map_err(map_sqlite_err)?
+        .collect::<Result<_, _>>()
+        .map_err(map_sqlite_err)?;
+    Ok(Response::BanHistory(rows))
 }

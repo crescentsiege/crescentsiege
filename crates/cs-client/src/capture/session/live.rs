@@ -13,7 +13,10 @@ use cs_engine::{
     clock::{FrameClock, FrameTime},
     frame::{FrameHost, FrameLoop, FrameStep},
 };
-use cs_platform::window::PixelSize;
+use cs_platform::{
+    clock::{SystemClock, TimeSource},
+    window::PixelSize,
+};
 use cs_profile::{
     engine::{fonts, hud::HudSettings},
     settings_schema::Schema,
@@ -48,6 +51,12 @@ use super::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The longest a timed server event holds the session's timeline for the world it needs.
+const WORLD_HOLD: Duration = Duration::from_secs(60);
+
+/// The pause between front-end steps while the timeline is held, as in [`Live::until`].
+const HOLD_PAUSE: Duration = Duration::from_millis(3);
 
 pub(super) struct Live<'a> {
     pub front: FrontRuntime,
@@ -835,12 +844,24 @@ impl<'a> Live<'a> {
                 server_events.next_if(|(_, event)| model::tick(event.t, self.rate) == Some(tick))
             {
                 if setup_on_arrival || !world_ready(&mut self.front) {
-                    return Err(format!(
-                        "server_events entry {} at t={} needs an active world",
-                        index + 1,
-                        event.t
-                    )
-                    .into());
+                    // The session time is the replay's own: while the character is still entering the world
+                    // or a zone, the timeline holds at this tick, as it does for the traffic a step waits for.
+                    let initial = self.arrival(setup_on_arrival);
+                    hold_for_world(
+                        &SystemClock::new(),
+                        WORLD_HOLD,
+                        (index + 1, event.t),
+                        initial,
+                        || {
+                            self.step()?;
+                            Ok(self.arrival(setup_on_arrival))
+                        },
+                    )?;
+                    if setup_on_arrival {
+                        entry_scene_deadline = self.arrive(recording, t)?;
+                        setup_on_arrival = false;
+                        self.apply_environment(tick)?;
+                    }
                 }
                 self.fire(event).map_err(|error| {
                     format!("server_events entry {} at t={}: {error}", index + 1, event.t)
@@ -905,12 +926,8 @@ impl<'a> Live<'a> {
             self.link.borrow().check_connection()?;
             let arrived = setup_on_arrival && world_ready(&mut self.front);
             if arrived {
-                self.setup(recording)?;
+                entry_scene_deadline = self.arrive(recording, t)?;
                 setup_on_arrival = false;
-                entry_scene_deadline = first_world_checkpoint(&recording.checkpoints, t);
-                if entry_scene_deadline.is_some_and(|deadline| t < deadline) {
-                    self.skip_entry_scene(t);
-                }
             }
             self.renderer.scene.tick(&mut self.front)?;
             if arrived {
@@ -963,6 +980,37 @@ impl<'a> Live<'a> {
             std::thread::sleep(next_frame.saturating_duration_since(Instant::now()));
         }
         Err("session exceeded the fixed frame limit".into())
+    }
+
+    /// A character-select recording's character has arrived in the world at `t`: apply the start state and
+    /// return the deadline for closing entry scenes (Q-1005).
+    fn arrive(&mut self, recording: &Recording, t: f64) -> Result<Option<f64>> {
+        self.setup(recording)?;
+        let deadline = first_world_checkpoint(&recording.checkpoints, t);
+        if deadline.is_some_and(|deadline| t < deadline) {
+            self.skip_entry_scene(t);
+        }
+        Ok(deadline)
+    }
+
+    /// Whether the world a timed server event needs is ready, still on its way, or out of reach.
+    fn arrival(&mut self, setup_on_arrival: bool) -> Arrival {
+        if world_ready(&mut self.front) {
+            return Arrival::Ready;
+        }
+        let state = self.front.state();
+        if state.exit_code.is_some() {
+            return Arrival::Lost;
+        }
+        match state.screen {
+            // A first zone or a zone change still loading its entities.
+            Screen::World => Arrival::Entering,
+            // A failed zone set never sends `ZoneReady` (ZON-091).
+            Screen::Loading if !self.front.zone_load_failed() => Arrival::Entering,
+            // A character-select recording's selection is on its way to the server.
+            Screen::CharacterSelect if setup_on_arrival && !state.ui_input_enabled => Arrival::Entering,
+            _ => Arrival::Lost,
+        }
     }
 
     fn image(&mut self, tick: u64, world_categories: bool) -> Result<super::super::render::Rendered> {
@@ -1053,6 +1101,38 @@ pub(super) fn world_ready(front: &mut FrontRuntime) -> bool {
         && front.world_entities().is_some_and(|store| !store.loading())
 }
 
+/// Where the session stands relative to the world a timed server event needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Arrival {
+    Ready,
+    /// Entering the world or a zone; the world can still arrive.
+    Entering,
+    /// Out of the world with nothing on its way, so the world cannot arrive without more input.
+    Lost,
+}
+
+/// Holds the session's timeline for the world `server_events` entry `entry` at `t` needs: while the world is
+/// `Entering`, `advance` steps the front end once and reports the session's state again. Fails once the world can
+/// no longer arrive or `bound` has passed on `clock`.
+fn hold_for_world(
+    clock: &impl TimeSource,
+    bound: Duration,
+    (entry, t): (usize, f64),
+    mut arrival: Arrival,
+    mut advance: impl FnMut() -> Result<Arrival>,
+) -> Result<()> {
+    let deadline = clock.elapsed() + bound;
+    while arrival == Arrival::Entering && clock.elapsed() < deadline {
+        clock.sleep(HOLD_PAUSE);
+        arrival = advance()?;
+    }
+    if arrival == Arrival::Ready {
+        Ok(())
+    } else {
+        Err(format!("server_events entry {entry} at t={t} needs an active world").into())
+    }
+}
+
 fn first_world_checkpoint(checkpoints: &[model::Checkpoint], arrival: f64) -> Option<f64> {
     checkpoints
         .iter()
@@ -1104,5 +1184,80 @@ mod tests {
         assert_eq!(first_world_checkpoint(&checkpoints, 2.0), Some(4.0));
         assert_eq!(first_world_checkpoint(&checkpoints, 4.0), Some(4.0));
         assert_eq!(first_world_checkpoint(&checkpoints, 7.0), None);
+    }
+
+    #[test]
+    fn t_ref_02_timed_event_holds_the_timeline_for_a_late_world() {
+        use cs_platform::clock::ManualClock;
+
+        // The world arrives after 500 front-end steps, long after the event's recorded time.
+        let clock = ManualClock::new();
+        let mut steps = 0_u32;
+        hold_for_world(&clock, WORLD_HOLD, (7, 1.4), Arrival::Entering, || {
+            steps += 1;
+            Ok(if steps < 500 {
+                Arrival::Entering
+            } else {
+                Arrival::Ready
+            })
+        })
+        .unwrap();
+        assert_eq!(steps, 500);
+        assert_eq!(clock.now(), HOLD_PAUSE * 500);
+
+        // A world that is already there holds nothing.
+        hold_for_world(&clock, WORLD_HOLD, (1, 0.05), Arrival::Ready, || {
+            panic!("a ready world needs no step")
+        })
+        .unwrap();
+        assert_eq!(clock.now(), HOLD_PAUSE * 500);
+
+        // A step's own failure, such as a dropped connection, ends the hold with that error.
+        let error = hold_for_world(&clock, WORLD_HOLD, (7, 1.4), Arrival::Entering, || {
+            Err("session connection failed (closed)".into())
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "session connection failed (closed)");
+    }
+
+    #[test]
+    fn t_ref_02_timed_event_fails_once_the_world_cannot_arrive() {
+        use cs_platform::clock::ManualClock;
+
+        const MESSAGE: &str = "server_events entry 7 at t=1.4 needs an active world";
+        // A world that never arrives fails once the bound has passed.
+        let clock = ManualClock::new();
+        let mut steps = 0_u32;
+        let error = hold_for_world(&clock, WORLD_HOLD, (7, 1.4), Arrival::Entering, || {
+            steps += 1;
+            Ok(Arrival::Entering)
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), MESSAGE);
+        assert_eq!(clock.now(), WORLD_HOLD);
+        assert_eq!(steps, 20_000);
+
+        // A session out of the world with nothing on its way fails at once.
+        let clock = ManualClock::new();
+        let error = hold_for_world(&clock, WORLD_HOLD, (7, 1.4), Arrival::Lost, || {
+            panic!("a lost world is not waited for")
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), MESSAGE);
+        assert_eq!(clock.now(), Duration::ZERO);
+
+        // Losing the way in, such as a failed zone set, ends the hold early.
+        let mut steps = 0_u32;
+        let error = hold_for_world(&clock, WORLD_HOLD, (7, 1.4), Arrival::Entering, || {
+            steps += 1;
+            Ok(if steps < 3 {
+                Arrival::Entering
+            } else {
+                Arrival::Lost
+            })
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), MESSAGE);
+        assert_eq!(clock.now(), HOLD_PAUSE * 3);
     }
 }

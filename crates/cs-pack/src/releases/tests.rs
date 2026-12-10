@@ -177,3 +177,137 @@ fn ops_030a_release_warns_when_the_shutdown_countdown_string_is_missing() {
     );
     assert_eq!(warnings(&[]), Vec::<String>::new());
 }
+
+fn compose_error(out: &Path, packages: &[&str], created: &str, limits: Limits) -> String {
+    let store = BlobStore::new(out, limits);
+    let packages: Vec<PackageSpec> = packages.iter().map(|spec| spec.parse().unwrap()).collect();
+    let version = "0.0.0".parse::<semver::Version>().unwrap();
+    compose(
+        &store,
+        out,
+        ReleaseIdentity {
+            realm: "test-realm".parse().unwrap(),
+            channel: "live".parse().unwrap(),
+            release: 1.try_into().unwrap(),
+        },
+        Some(created),
+        &packages,
+        ClientVersions {
+            minimum: version.clone(),
+            recommended: version,
+        },
+        &Progress::default(),
+    )
+    .unwrap_err()
+    .to_string()
+}
+
+// SVD-011, SVD-022, TER-033 at release: the composed stack's server zones, event sets, tables and terrain are
+// read back from the store and checked again, so an overlay that removes a target fails the release.
+#[test]
+fn svd_011_release_rechecks_server_zones_against_the_composed_stack() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let base = dir.path().join("base");
+    crate::validate::zone_server::tests::dock(&base);
+    crate::build_folder(&base, &out, Limits::default()).unwrap();
+    release(&out, 1, &["base@1.0.0"]);
+    let server_only = fs::read_to_string(out.join("server-only.txt")).unwrap();
+    for (file, server) in [
+        ("zones/dock.cszsrv", true),
+        ("events/dock.csevt", true),
+        ("zones/dock.cszone", false),
+        ("terrain/dock.csterrain", false),
+    ] {
+        let hash = BlobHash::digest(&fs::read(base.join(file)).unwrap()).to_string();
+        assert_eq!(server_only.lines().any(|line| line == hash), server, "{file}");
+    }
+
+    let overlay = dir.path().join("overlay");
+    for (removed, expected) in [
+        (
+            "tables/npc_templates.cstbl\", \"tables/npc_combat.cstbl",
+            "zones/dock.cszsrv: spawn[0].template: missing key 1 in tables/npc_templates.cstbl",
+        ),
+        (
+            "terrain/dock.csterrain",
+            "zones/dock.cszone: missing terrain terrain/dock.csterrain",
+        ),
+        (
+            "events/dock.csevt",
+            "zones/dock.cszsrv: events: missing asset events/dock.csevt",
+        ),
+        (
+            "tables/zones.cstbl",
+            "zones/dock.cszsrv: warp[0].to_zone: missing key 10 in tables/zones.cstbl",
+        ),
+    ] {
+        descriptor(
+            &overlay,
+            "overlay",
+            &format!("overlays = [\"base\"]\nremove = [\"{removed}\"]\n{RULES}"),
+        );
+        put(&overlay, "marker.bin", removed);
+        crate::build_folder(&overlay, &out, Limits::default()).unwrap();
+        let error = compose_error(
+            &out,
+            &["base@1.0.0", "overlay@1.0.0"],
+            "2026-01-01T00:00:00Z",
+            Limits::default(),
+        );
+        assert!(error.contains(expected), "{expected:?} not in {error}");
+    }
+}
+
+// OPS-010: a release names at most the configured number of packages and a valid RFC 3339 time, and a local
+// release file must declare the channel it is filed under.
+#[test]
+fn ops_010_release_refuses_bad_stacks_times_and_misfiled_channels() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let base = dir.path().join("base");
+    descriptor(&base, "base", RULES);
+    put(&base, "both.bin", "both");
+    crate::build_folder(&base, &out, Limits::default()).unwrap();
+    let limits = Limits {
+        max_packages_per_release: 1,
+        ..Limits::default()
+    };
+    let error = compose_error(
+        &out,
+        &["base@1.0.0", "base@1.0.0"],
+        "2026-01-01T00:00:00Z",
+        limits,
+    );
+    assert!(error.contains("packages per release"), "{error}");
+    let error = compose_error(&out, &["base@1.0.0"], "yesterday", Limits::default());
+    assert!(error.contains("--created"), "{error}");
+    let error = compose_error(
+        &out,
+        &["missing@1.0.0"],
+        "2026-01-01T00:00:00Z",
+        Limits::default(),
+    );
+    assert!(error.contains("missing"), "{error}");
+    let channel = "live".parse().unwrap();
+    assert!(!release_path(&out, &channel).exists());
+
+    release(&out, 1, &["base@1.0.0"]);
+    let store = BlobStore::new(&out, Limits::default());
+    let beta = "beta".parse().unwrap();
+    fs::copy(release_path(&out, &channel), release_path(&out, &beta)).unwrap();
+    let error = super::local_resolver(&out, &store, &beta)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        error.ends_with("manifest declares channel live, expected beta"),
+        "{error}"
+    );
+    let resolver = super::local_resolver(&out, &store, &channel).unwrap();
+    assert_eq!(resolver.read(&"both.bin".parse().unwrap()).unwrap(), b"both");
+    // An explicit created time converts to UTC.
+    let created = super::created(Some("2026-01-01T05:00:00+05:00")).unwrap();
+    assert_eq!(created, time::macros::datetime!(2026-01-01 00:00:00 UTC));
+    assert!(created.offset().is_utc());
+}

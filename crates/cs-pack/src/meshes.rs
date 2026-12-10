@@ -329,3 +329,347 @@ fn accessor_views(acc: &Accessor) -> impl Iterator<Item = u32> {
             .flat_map(|s| [s.indices.buffer_view, s.values.buffer_view]),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    //! MESH-004 in process: GLB packing without the cs-pack binary (`tests/cli/meshes.rs` runs the same
+    //! rules through the CLI).
+
+    use cs_formats::{
+        gltf::{
+            Animation, AnimationSampler, CS_MATERIAL, Channel, ComponentType, ElementType, Material, Mesh,
+            Node, Primitive, Scene, json::Value,
+        },
+        mesh::CS_NORMAL_SCALE,
+    };
+
+    use super::*;
+
+    const ON: Settings = Settings {
+        quantize: true,
+        compress: true,
+    };
+
+    fn vertex(writer: &mut GlbBuilder, values: Vec<f32>, ty: ElementType) -> u32 {
+        writer
+            .add_accessor(AccessorSpec::new(AccessorData::F32(values), ty).vertex())
+            .unwrap()
+    }
+
+    /// A 5 x 5 vertex sheet `extent` wide, offset from the origin, with in-range and out-of-range UVs.
+    fn geometry(writer: &mut GlbBuilder, extent: f32) -> u32 {
+        let side = 5u16;
+        let uv: Vec<[f32; 2]> = (0..side)
+            .flat_map(|y| (0..side).map(move |x| [f32::from(x) / 4.0, f32::from(y) / 4.0]))
+            .collect();
+        let positions = uv
+            .iter()
+            .flat_map(|&[x, y]| {
+                [
+                    (x - 0.47) * extent,
+                    (y - 0.2) * extent,
+                    (x * y - 0.24) * extent * 0.05,
+                ]
+            })
+            .collect();
+        let position = writer
+            .add_accessor(
+                AccessorSpec::new(AccessorData::F32(positions), ElementType::Vec3)
+                    .vertex()
+                    .bounds(),
+            )
+            .unwrap();
+        let normals = uv
+            .iter()
+            .flat_map(|&[x, _]| [x * 0.3, -0.3, (0.91 - x * x * 0.09).sqrt()])
+            .collect();
+        let normals = vertex(writer, normals, ElementType::Vec3);
+        let uv0 = vertex(writer, uv.as_flattened().to_vec(), ElementType::Vec2);
+        let uv1 = vertex(
+            writer,
+            uv.iter().flat_map(|&[x, y]| [x + 1.0, y - 1.0]).collect(),
+            ElementType::Vec2,
+        );
+        let scales = vertex(writer, vec![0.57; uv.len()], ElementType::Scalar);
+        let indices: Vec<u16> = (0..side - 1)
+            .flat_map(|y| {
+                (0..side - 1).flat_map(move |x| {
+                    let n = y * side + x;
+                    [n, n + 1, n + side, n + 1, n + side + 1, n + side]
+                })
+            })
+            .collect();
+        let indices = writer
+            .add_accessor(AccessorSpec::new(AccessorData::U16(indices), ElementType::Scalar).index())
+            .unwrap();
+        let mut primitive = Primitive::default();
+        primitive.attributes.extend([
+            ("POSITION".into(), position),
+            ("NORMAL".into(), normals),
+            ("TEXCOORD_0".into(), uv0),
+            ("TEXCOORD_1".into(), uv1),
+            (CS_NORMAL_SCALE.into(), scales),
+        ]);
+        primitive.indices = Some(indices);
+        primitive.material = Some(0);
+        let doc = writer.document_mut();
+        if doc.materials.is_empty() {
+            let mut material = Material::default();
+            material
+                .extensions
+                .insert(CS_MATERIAL.into(), Value::Object(Default::default()));
+            doc.materials.push(material);
+        }
+        let mut mesh = Mesh::default();
+        mesh.primitives.push(primitive);
+        doc.meshes.push(mesh);
+        position
+    }
+
+    fn finish(mut writer: GlbBuilder, nodes: Vec<Node>) -> Vec<u8> {
+        let doc = writer.document_mut();
+        doc.nodes = nodes;
+        let mut scene = Scene::default();
+        scene.nodes = vec![0];
+        doc.scenes.push(scene);
+        doc.scene = Some(0);
+        writer.finish().unwrap()
+    }
+
+    fn mesh_node(mesh: u32) -> Node {
+        let mut node = Node::default();
+        node.mesh = Some(mesh);
+        node
+    }
+
+    fn model(extent: f32) -> Vec<u8> {
+        let mut writer = GlbBuilder::new();
+        geometry(&mut writer, extent);
+        finish(writer, vec![mesh_node(0)])
+    }
+
+    fn pack(bytes: &[u8], settings: Settings) -> Result<Vec<u8>> {
+        build(
+            bytes.to_vec(),
+            &"models/sample.glb".parse().unwrap(),
+            AssetKind::Mesh,
+            settings,
+            1 << 20,
+            &Progress::default(),
+        )
+    }
+
+    fn component(gltf: &Gltf, semantic: &str) -> ComponentType {
+        let index = gltf.document().meshes[0].primitives[0].attributes[semantic];
+        gltf.document().accessors[index as usize].component_type
+    }
+
+    fn has_meshopt(gltf: &Gltf) -> bool {
+        gltf.document()
+            .extensions_used
+            .iter()
+            .any(|e| e == EXT_MESHOPT_COMPRESSION)
+    }
+
+    /// Every packed vertex, placed by `node`, lies within the 0.5 mm tolerance of its source vertex.
+    fn assert_same_positions(source: &Gltf, packed: &Gltf, node: usize) {
+        let accessor = packed.document().meshes[0].primitives[0].attributes["POSITION"] as usize;
+        let node = &packed.document().nodes[node];
+        let [translation, scale] = [
+            node.translation.unwrap_or_default(),
+            node.scale.unwrap_or([1.0; 3]),
+        ];
+        let before = source.read_vec::<3>(0).unwrap();
+        let after = packed.read_vec::<3>(accessor).unwrap();
+        assert_eq!(before.len(), after.len());
+        for (before, after) in before.into_iter().zip(after) {
+            let distance: f32 = (0..3)
+                .map(|i| (after[i] * scale[i] + translation[i] - before[i]).powi(2))
+                .sum::<f32>()
+                .sqrt();
+            assert!(distance <= 0.0005, "{before:?} vs {after:?}");
+        }
+    }
+
+    // MESH-004: positions move onto a unorm16 grid whose offset and extent go into the node; unit normals become
+    // snorm8, UVs in 0..=1 unorm16, and other attributes keep f32. Compression wraps the result in meshopt.
+    #[test]
+    fn t_mesh_004_quantises_a_static_mesh_onto_an_offset_grid() {
+        let source = model(3.0);
+        let original = Gltf::from_slice(&source).unwrap();
+        for compress in [true, false] {
+            let packed = pack(
+                &source,
+                Settings {
+                    quantize: true,
+                    compress,
+                },
+            )
+            .unwrap();
+            let packed = Gltf::from_slice(&packed).unwrap();
+            assert_eq!(has_meshopt(&packed), compress);
+            assert_eq!(component(&packed, "POSITION"), ComponentType::U16);
+            assert_eq!(component(&packed, "NORMAL"), ComponentType::I8);
+            assert_eq!(component(&packed, "TEXCOORD_0"), ComponentType::U16);
+            assert_eq!(component(&packed, "TEXCOORD_1"), ComponentType::F32);
+            assert_eq!(component(&packed, CS_NORMAL_SCALE), ComponentType::F32);
+            let node = &packed.document().nodes[0];
+            assert_eq!(
+                node.translation,
+                Some([-0.47 * 3.0, -0.2 * 3.0, -0.24 * 3.0 * 0.05])
+            );
+            assert_eq!(node.scale, Some([3.0; 3]));
+            assert_eq!(packed.document().nodes.len(), 1);
+            assert_same_positions(&original, &packed, 0);
+            let primitive = &packed.document().meshes[0].primitives[0];
+            assert_eq!(
+                packed.read_u32(primitive.indices.unwrap() as usize).unwrap(),
+                original.read_u32(5).unwrap()
+            );
+            let normals = packed.read_f32(primitive.attributes["NORMAL"] as usize).unwrap();
+            for (before, after) in original.read_f32(1).unwrap().into_iter().zip(normals) {
+                assert!((before - after).abs() <= 1.0 / 127.0, "{before} vs {after}");
+            }
+        }
+        // Compression alone keeps f32 data; with neither step the source bytes pass through unchanged.
+        let packed = Gltf::from_slice(
+            &pack(
+                &source,
+                Settings {
+                    quantize: false,
+                    compress: true,
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(has_meshopt(&packed));
+        assert_eq!(component(&packed, "POSITION"), ComponentType::F32);
+        assert_eq!(
+            packed.read_vec::<3>(0).unwrap(),
+            original.read_vec::<3>(0).unwrap()
+        );
+        assert_eq!(
+            pack(
+                &source,
+                Settings {
+                    quantize: false,
+                    compress: false
+                }
+            )
+            .unwrap(),
+            source
+        );
+        // A packed file over the configured asset size is refused.
+        let error = build(
+            source.clone(),
+            &"models/sample.glb".parse().unwrap(),
+            AssetKind::Mesh,
+            ON,
+            64,
+            &Progress::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("exceeding the configured limit of 64 bytes"),
+            "{error}"
+        );
+    }
+
+    // MESH-004: a node with children or animation keeps its authored transform; the mesh moves to a new leaf
+    // child that carries the grid transform. Meshes too large for the tolerance, or sharing positions, keep f32.
+    #[test]
+    fn t_mesh_004_quantisation_keeps_authored_nodes_and_unsafe_positions() {
+        let mut writer = GlbBuilder::new();
+        geometry(&mut writer, 3.0);
+        let times = writer
+            .add_accessor(AccessorSpec::new(AccessorData::F32(vec![0.0, 1.0]), ElementType::Scalar).bounds())
+            .unwrap();
+        let moves = vertex(&mut writer, vec![0.0, 0.0, 0.0, 1.0, 0.0, 1.0], ElementType::Vec3);
+        let mut sampler = AnimationSampler::default();
+        sampler.input = times;
+        sampler.output = moves;
+        let mut channel = Channel::default();
+        channel.target.node = Some(0);
+        let mut animation = Animation::default();
+        animation.samplers.push(sampler);
+        animation.channels.push(channel);
+        writer.document_mut().animations.push(animation);
+        let source = finish(writer, vec![mesh_node(0)]);
+        let original = Gltf::from_slice(&source).unwrap();
+        let packed = Gltf::from_slice(&pack(&source, ON).unwrap()).unwrap();
+        let nodes = &packed.document().nodes;
+        assert_eq!(nodes.len(), 2);
+        assert_eq!((nodes[0].mesh, nodes[0].children.as_slice()), (None, &[1][..]));
+        assert_eq!(nodes[0].translation, None);
+        assert_eq!(nodes[1].mesh, Some(0));
+        assert_eq!(nodes[1].scale, Some([3.0; 3]));
+        assert_eq!(packed.document().animations, original.document().animations);
+        assert_same_positions(&original, &packed, 1);
+
+        // 1 km does not fit the 0.5 mm grid: positions stay f32 and so does the node, but normals still pack.
+        let large = model(1000.0);
+        let packed = Gltf::from_slice(&pack(&large, ON).unwrap()).unwrap();
+        assert_eq!(component(&packed, "POSITION"), ComponentType::F32);
+        assert_eq!(component(&packed, "NORMAL"), ComponentType::I8);
+        assert_eq!(packed.document().nodes[0].scale, None);
+        assert_eq!(
+            packed.read_vec::<3>(0).unwrap(),
+            Gltf::from_slice(&large).unwrap().read_vec::<3>(0).unwrap()
+        );
+
+        // Two meshes reading one position accessor keep it f32 and both nodes unscaled.
+        let mut writer = GlbBuilder::new();
+        let position = geometry(&mut writer, 3.0);
+        geometry(&mut writer, 3.0);
+        writer.document_mut().meshes[1].primitives[0]
+            .attributes
+            .insert("POSITION".into(), position);
+        let mut root = mesh_node(0);
+        root.children.push(1);
+        let shared = finish(writer, vec![root, mesh_node(1)]);
+        let packed = Gltf::from_slice(&pack(&shared, ON).unwrap()).unwrap();
+        assert_eq!(component(&packed, "POSITION"), ComponentType::F32);
+        assert!(packed.document().nodes.iter().all(|node| node.scale.is_none()));
+    }
+
+    // MESH-004: [meshes] rules match source paths, the last declared matching rule wins, and an invalid glob
+    // or a kind without a GLB validator is refused.
+    #[test]
+    fn t_mesh_004_rules_pick_the_last_declared_match() {
+        let table: RuleTable = toml::from_str(
+            "\"zz/**\" = { compress = false }\n\"**\" = { quantize = false }\n\"models/*.glb\" = { compress = false }\n",
+        )
+        .unwrap();
+        let rules = Rules::new(table).unwrap();
+        let settings = |path: &str| {
+            let settings = rules.for_source(&path.parse().unwrap());
+            (settings.quantize, settings.compress)
+        };
+        assert_eq!(settings("models/a.glb"), (true, false));
+        assert_eq!(settings("models/deep/a.glb"), (false, true));
+        assert_eq!(settings("zz/a.glb"), (false, true));
+        assert_eq!(settings("other.glb"), (false, true));
+        let default = Rules::new(BTreeMap::new())
+            .unwrap()
+            .for_source(&"a.glb".parse().unwrap());
+        assert!(default.quantize && default.compress);
+        let invalid: RuleTable = toml::from_str("\"models/[\" = {}\n").unwrap();
+        let error = Rules::new(invalid).err().unwrap().to_string();
+        assert!(error.contains("[meshes] glob \"models/[\""), "{error}");
+        assert!(toml::from_str::<RuleTable>("\"a\" = { quantise = false }\n").is_err());
+
+        let error = build(
+            model(1.0),
+            &"textures/a.glb".parse().unwrap(),
+            AssetKind::Texture,
+            ON,
+            1 << 20,
+            &Progress::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(error, "no GLB validator for kind texture");
+    }
+}

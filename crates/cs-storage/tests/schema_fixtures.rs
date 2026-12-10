@@ -18,6 +18,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use cs_storage::moderation::{self, Action};
 use cs_storage::world::{WorldRequest, WorldResponse};
 use cs_storage::{
     LATEST_SCHEMA_VERSION, ManualClock, SqliteStorage, Storage, StorageConfig, StorageOwner, clans,
@@ -28,7 +29,23 @@ use rusqlite::types::Value;
 /// Columns that a migration newer than some fixture adds to a table the fixture already has, with
 /// how the migration fills them for existing rows. A column missing here fails the test: whoever
 /// adds a column to an existing table decides what the rows written before it hold.
-const ADDED_COLUMNS: &[(&str, &str, &str)] = &[];
+const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
+    // GM-010 (Q-1700): who detained a character and when; unknown for older detentions.
+    (
+        "detentions",
+        "since",
+        "NULL: detained before the time was recorded",
+    ),
+    (
+        "detentions",
+        "author",
+        "NULL: detained before the author was recorded",
+    ),
+    // GM-010, GM-012 (Q-1700): a report closed by a GM or the operator; older reports are open.
+    ("reports", "closed", "NULL: open"),
+    ("reports", "closed_by", "NULL: open"),
+    ("reports", "close_reason", "NULL: open"),
+];
 
 /// Tables whose rows the release wrote must stay as they were, but that a migration may add
 /// rows to: `schema_migrations` gains one row for each migration applied.
@@ -214,9 +231,57 @@ fn read_through_storage(name: &str, storage: &SqliteStorage, before: &Snapshot) 
             "{name}"
         );
         storage.stored_wars(world).unwrap();
+        // GM-010: the moderation lists read every stored detention and mute.
+        for action in [Action::Detained, Action::Mutes { now: 0 }] {
+            let response = storage
+                .world_request(&WorldRequest::Moderation(moderation::Request { world, action }))
+                .unwrap();
+            assert!(matches!(response, WorldResponse::Moderation(_)), "{name}");
+        }
         storage.castles(world).unwrap();
         storage.load_battle_returns(world).unwrap();
     }
+}
+
+/// GM-012 (Q-1700): every account the release stored as banned is in the ban history after the
+/// upgrade, with its end and reason (its time and author were not recorded then).
+fn bans_are_in_the_history(name: &str, storage: &SqliteStorage, before: &Snapshot) {
+    let (columns, rows) = &before.tables["accounts"];
+    let at = |column: &str| columns.iter().position(|c| c == column).unwrap();
+    let banned: BTreeSet<(String, Option<i64>, Option<String>)> = rows
+        .iter()
+        .filter(|row| row[at("banned")] == Value::Integer(1))
+        .map(|row| {
+            let text = |value: &Value| match value {
+                Value::Text(text) => Some(text.clone()),
+                _ => None,
+            };
+            let until = match row[at("ban_until")] {
+                Value::Integer(until) => Some(until),
+                _ => None,
+            };
+            (
+                text(&row[at("name")]).unwrap(),
+                until,
+                text(&row[at("ban_reason")]),
+            )
+        })
+        .collect();
+    let response = storage
+        .world_request(&WorldRequest::Moderation(moderation::Request {
+            world: 1,
+            action: Action::BanHistory { limit: 10_000 },
+        }))
+        .unwrap();
+    let WorldResponse::Moderation(moderation::Response::BanHistory(history)) = response else {
+        panic!("{name}: {response:?}")
+    };
+    let kept: BTreeSet<_> = history
+        .into_iter()
+        .filter(|record| record.banned && record.time.is_none() && record.author.is_none())
+        .map(|record| (record.name, record.until, record.reason))
+        .collect();
+    assert_eq!(kept, banned, "{name}");
 }
 
 #[test]
@@ -252,6 +317,7 @@ fn ops_srv_021_every_released_schema_upgrades_in_place_without_losing_a_value() 
         assert_eq!(storage.schema_version().unwrap(), LATEST_SCHEMA_VERSION, "{name}");
         assert!(storage.migrate().unwrap().applied.is_empty(), "{name}");
         read_through_storage(&name, &storage, &before);
+        bans_are_in_the_history(&name, &storage, &before);
         drop(storage);
 
         let conn = Connection::open(&db).unwrap();

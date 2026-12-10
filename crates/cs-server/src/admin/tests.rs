@@ -42,6 +42,7 @@ fn context(storage: SqliteStorage, clock: &ManualClock, command: AdminCommand) -
         character_content,
         storage: Box::new(storage),
         clock: Arc::new(clock.clone()),
+        path: CommandPath::Offline,
         online: None,
         _database_lock: None,
     }
@@ -398,4 +399,92 @@ fn srv_002_account_create_generates_a_password_that_meets_the_rules_and_prints_i
     assert!(
         matches!(&request, crate::ops::protocol::Request::AccountCreate { name, .. } if name == "Remote")
     );
+}
+
+/// The log lines a scoped subscriber captured, as the server's log file would hold them.
+#[derive(Clone, Default)]
+struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl Write for Captured {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().write(data)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// SRV-031, ACC-008: a ban, an unban and every other account or character change names the way
+/// its command came: the status socket, with the operator's uid and pid where the transport
+/// reports them, or an offline admin command, with neither.
+#[test]
+fn srv_031_acc_008_admin_lines_name_the_status_socket_or_offline_path() {
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::srv_031_acc_008_admin_lines_name_the_status_socket_or_offline_path"
+    )) {
+        return;
+    }
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let clock = ManualClock::new(NOW);
+    let storage = SqliteStorage::open_in_memory(StorageConfig::default(), Arc::new(clock.clone())).unwrap();
+    let mut ctx = context(storage, &clock, AdminCommand::AccountWrite);
+    let captured = Captured::default();
+    let writer = captured.clone();
+    let subscriber = tracing_subscriber::registry().with(
+        tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(move || writer.clone()),
+    );
+    let mut out = Vec::new();
+    tracing::subscriber::with_default(subscriber, || {
+        account::create(&ctx, "Target", None, &mut PASSWORD.as_bytes(), &mut out).unwrap();
+        ctx.path = CommandPath::StatusSocket {
+            uid: Some(1000),
+            pid: Some(4321),
+        };
+        account::ban(&ctx, "Target", Some("1h"), Some("drill"), &mut out).unwrap();
+        account::unban(&ctx, "Target", &mut out).unwrap();
+        account::set_gm(&ctx, "Target", 1, &mut out).unwrap();
+        // A named pipe reports neither id.
+        ctx.path = CommandPath::StatusSocket { uid: None, pid: None };
+        account::ban(&ctx, "Target", None, None, &mut out).unwrap();
+        ctx.path = CommandPath::Offline;
+        account::unban(&ctx, "Target", &mut out).unwrap();
+    });
+    let text = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    // The one line of `message` and `event`, with the socket's ids or with none.
+    let line = |message: &str, event: &str, ids: bool| {
+        let found: Vec<_> = lines
+            .iter()
+            .copied()
+            .filter(|line| {
+                line.contains(&format!(": {message} "))
+                    && line.contains(&format!("event=\"{event}\""))
+                    && line.contains(" uid=1000 pid=4321") == ids
+            })
+            .collect();
+        assert_eq!(found.len(), 1, "{message} (ids: {ids}):\n{text}");
+        found[0]
+    };
+    for (message, event) in [
+        ("banned account via status socket", "account_ban"),
+        ("unbanned account via status socket", "account_unban"),
+        ("changed account GM level via status socket", "account_set_gm"),
+    ] {
+        assert!(line(message, event, true).contains("account=Target "));
+    }
+    // The named pipe's ban and the offline lines carry no ids at all.
+    for (message, event) in [
+        ("banned account via status socket", "account_ban"),
+        ("unbanned account via offline admin command", "account_unban"),
+        ("created account via offline admin command", "account_create"),
+    ] {
+        let quiet = line(message, event, false);
+        assert!(!quiet.contains("uid=") && !quiet.contains("pid="), "{quiet}");
+    }
+    assert!(!text.contains("admin CLI"), "{text}");
 }

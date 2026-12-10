@@ -112,7 +112,10 @@ pub fn rename(
         old_name = %old_name,
         new_name = %updated.name,
         time = %ctx.now_rfc3339(),
-        "renamed character via admin CLI"
+        uid = ctx.path.uid(),
+        pid = ctx.path.pid(),
+        "renamed character via {}",
+        ctx.path
     );
     writeln!(
         out,
@@ -184,7 +187,10 @@ pub fn move_character(
         z = position[2],
         heading = effective_heading,
         time = %ctx.now_rfc3339(),
-        "moved character via admin CLI"
+        uid = ctx.path.uid(),
+        pid = ctx.path.pid(),
+        "moved character via {}",
+        ctx.path
     );
     writeln!(
         out,
@@ -215,7 +221,10 @@ pub fn restore(
         name = %restored.name,
         slot = ?restored.slot,
         time = %ctx.now_rfc3339(),
-        "restored deleted character via admin CLI"
+        uid = ctx.path.uid(),
+        pid = ctx.path.pid(),
+        "restored deleted character via {}",
+        ctx.path
     );
     writeln!(
         out,

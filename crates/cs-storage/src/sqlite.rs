@@ -17,6 +17,8 @@ mod item_tests;
 mod mall;
 mod moderation;
 mod names;
+#[cfg(test)]
+mod ranking_tests;
 mod rankings;
 mod rulers;
 mod seals;
@@ -25,7 +27,7 @@ mod social;
 mod war;
 mod world;
 
-pub use integrity::{DatabaseDamage, QUICK_CHECK_PROBLEMS};
+pub use integrity::{BackupError, DatabaseDamage, QUICK_CHECK_PROBLEMS};
 
 use std::{
     fmt,
@@ -181,18 +183,21 @@ impl SqliteStorage {
     /// Copies a consistent snapshot of an existing database to a new file (OPS-031).
     ///
     /// The source uses a separate read-only connection, so the server can still commit WAL
-    /// writes. Neither the live server lock nor a migration is needed. The destination is
-    /// published only after the backup completes and never replaces an existing file.
-    pub fn backup(source: &Path, destination: &Path, busy_timeout: Duration) -> Result<(), StorageError> {
+    /// writes. Neither the live server lock nor a migration is needed. The copy is written under
+    /// a temporary name in the destination's directory and checked with the full
+    /// `PRAGMA integrity_check`; only a copy that passes is renamed to `destination`, which it
+    /// never replaces. A copy that fails is deleted and the error is
+    /// [`BackupError::Damaged`], so a published backup is always a checked one (Q-1698).
+    pub fn backup(source: &Path, destination: &Path, busy_timeout: Duration) -> Result<(), BackupError> {
         let mut source = Connection::open_with_flags(
             source,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
-        .map_err(map_sqlite_err)?;
+        .map_err(BackupError::sqlite)?;
         configure_connection(&source, false, busy_timeout)?;
 
         // Keep the schema check and backup on the same read snapshot.
-        let snapshot = source.transaction().map_err(map_sqlite_err)?;
+        let snapshot = source.transaction().map_err(BackupError::sqlite)?;
         migrations::verify_schema_compatible(&snapshot)?;
         let directory = destination
             .parent()
@@ -200,7 +205,12 @@ impl SqliteStorage {
             .unwrap_or_else(|| Path::new("."));
         let io_error =
             |err| StorageError::non_retryable(format!("backup to {}: {err}", destination.display()));
-        let output = tempfile::NamedTempFile::new_in(directory).map_err(io_error)?;
+        // Deleted when dropped: on every early return below, a failed check among them.
+        let output = tempfile::Builder::new()
+            .prefix(".cs-backup-")
+            .suffix(".tmp")
+            .tempfile_in(directory)
+            .map_err(io_error)?;
         let mut target = Connection::open_with_flags(
             output.path(),
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -208,14 +218,17 @@ impl SqliteStorage {
         .map_err(map_sqlite_err)?;
         configure_connection(&target, false, busy_timeout)?;
         {
-            let backup = Backup::new(&snapshot, &mut target).map_err(map_sqlite_err)?;
-            if backup.step(-1).map_err(map_sqlite_err)? != StepResult::Done {
-                return Err(StorageError::retryable(
-                    "SQLite backup could not complete the snapshot",
-                ));
+            let backup = Backup::new(&snapshot, &mut target).map_err(BackupError::sqlite)?;
+            if backup.step(-1).map_err(BackupError::sqlite)? != StepResult::Done {
+                return Err(StorageError::retryable("SQLite backup could not complete the snapshot").into());
             }
         }
         snapshot.commit().map_err(map_sqlite_err)?;
+        if let Some(damage) =
+            integrity::run_check(&target, integrity::Check::Full).map_err(BackupError::sqlite)?
+        {
+            return Err(BackupError::Damaged(damage));
+        }
         target.close().map_err(|(_, err)| map_sqlite_err(err))?;
         output.as_file().sync_all().map_err(io_error)?;
         output
@@ -723,13 +736,10 @@ impl Storage for SqliteStorage {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sqlite_err)?;
-        let updated = tx
-            .execute(
-                "UPDATE accounts SET banned = 1, ban_until = ?1, ban_reason = ?2 WHERE id = ?3",
-                params![until, reason, raw_id],
-            )
-            .map_err(map_sqlite_err)?;
-        if updated == 0 {
+        // GM-012: the history row names no author; the operator's command and the GM's go
+        // through `moderation::Action::Ban`, which does.
+        let stamp = (self.clock.now_unix_secs(), None);
+        if !moderation::write_ban(&tx, raw_id, Some((until, reason)), stamp)? {
             return Err(StorageError::AccountNotFound);
         }
         tx.commit().map_err(map_sqlite_err)?;
@@ -743,13 +753,8 @@ impl Storage for SqliteStorage {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sqlite_err)?;
-        let updated = tx
-            .execute(
-                "UPDATE accounts SET banned = 0, ban_until = NULL, ban_reason = NULL WHERE id = ?1",
-                params![raw_id],
-            )
-            .map_err(map_sqlite_err)?;
-        if updated == 0 {
+        let stamp = (self.clock.now_unix_secs(), None);
+        if !moderation::write_ban(&tx, raw_id, None, stamp)? {
             return Err(StorageError::AccountNotFound);
         }
         tx.commit().map_err(map_sqlite_err)?;
@@ -1296,7 +1301,7 @@ impl Storage for SqliteStorage {
         Ok(character)
     }
 
-    fn purge_expired(&self) -> Result<PurgeReport, StorageError> {
+    fn purge_expired(&self, limit: u32) -> Result<PurgeReport, StorageError> {
         let now = self.clock.now_unix_secs();
         let purge_secs = i64::from(self.config.retention.purge_days).saturating_mul(SECS_PER_DAY);
         let cutoff = now.saturating_sub(purge_secs);
@@ -1306,16 +1311,70 @@ impl Storage for SqliteStorage {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sqlite_err)?;
 
-        let purged_characters = tx
-            .execute(
-                "DELETE FROM characters WHERE deleted_at IS NOT NULL AND deleted_at <= ?1",
-                params![cutoff],
+        // The oldest deletions first, through the partial index on `deleted_at`.
+        let ids: Vec<i64> = tx
+            .prepare(
+                "SELECT id FROM characters
+                 WHERE deleted_at IS NOT NULL AND deleted_at <= ?1
+                 ORDER BY deleted_at, id LIMIT ?2",
+            )
+            .and_then(|mut select| {
+                select
+                    .query_map(params![cutoff, limit], |row| row.get(0))?
+                    .collect::<Result<_, _>>()
+            })
+            .map_err(map_sqlite_err)?;
+        let mut purged_characters = 0_usize;
+        // A sealed character (CHA-009) held by an item that goes with a purged character goes
+        // too, and so on for what it holds; one held by an item that survives (account storage,
+        // or a letter to someone else) stays (Q-1702). They count as purged characters.
+        let mut pending: Vec<i64> = ids;
+        while let Some(id) = pending.pop() {
+            let held: Vec<i64> = tx
+                .prepare(
+                    "SELECT id FROM characters WHERE sealed_in IN (
+                         SELECT serial FROM inventory WHERE character = ?1
+                         UNION SELECT serial FROM storage
+                             WHERE owner_kind = 1 AND world = 0 AND owner = ?1
+                         UNION SELECT serial FROM letters
+                             WHERE receiver = ?1 AND serial IS NOT NULL
+                     ) ORDER BY id",
+                )
+                .and_then(|mut select| {
+                    select
+                        .query_map([id], |row| row.get(0))?
+                        .collect::<Result<_, _>>()
+                })
+                .map_err(map_sqlite_err)?;
+            pending.extend(held);
+            // CHA-004: the character's items go with it. Inventory, familiars, letters to it and
+            // every other per-character table follow the row's `ON DELETE CASCADE`; storage of
+            // `storage.scope = "character"` (ISV-070) is keyed by owner, not by reference, and
+            // the seal link (`sealed_items`, ON DELETE RESTRICT) goes first.
+            // `item_log`, `mall_log`, `name_changes` and `cloak_purchases` stay (OPS-033).
+            tx.execute(
+                "DELETE FROM storage WHERE owner_kind = 1 AND world = 0 AND owner = ?1",
+                [id],
             )
             .map_err(map_sqlite_err)?;
+            tx.execute(
+                "DELETE FROM storage_money WHERE owner_kind = 1 AND world = 0 AND owner = ?1",
+                [id],
+            )
+            .map_err(map_sqlite_err)?;
+            tx.execute("DELETE FROM sealed_items WHERE character = ?1", [id])
+                .map_err(map_sqlite_err)?;
+            purged_characters += tx
+                .execute("DELETE FROM characters WHERE id = ?1", [id])
+                .map_err(map_sqlite_err)?;
+        }
         let purged_name_holds = tx
             .execute(
-                "DELETE FROM character_name_holds WHERE held_until <= ?1",
-                params![now],
+                "DELETE FROM character_name_holds WHERE rowid IN (
+                     SELECT rowid FROM character_name_holds WHERE held_until <= ?1
+                     ORDER BY held_until LIMIT ?2
+                 )",
+                params![now, limit],
             )
             .map_err(map_sqlite_err)?;
         tx.commit().map_err(map_sqlite_err)?;
@@ -1594,6 +1653,19 @@ impl Storage for SqliteStorage {
 
     fn prune_item_log(&self, before: i64, limit: u32) -> Result<u64, StorageError> {
         self.prune_log(before, limit)
+    }
+
+    fn prune_social_pending(&self, before: i64, limit: u32) -> Result<u64, StorageError> {
+        let deleted = self
+            .lock_conn()?
+            .execute(
+                "DELETE FROM social_pending WHERE id IN (
+                     SELECT id FROM social_pending WHERE time < ?1 ORDER BY id LIMIT ?2
+                 )",
+                params![before, limit],
+            )
+            .map_err(map_sqlite_err)?;
+        Ok(u64::try_from(deleted).unwrap_or(u64::MAX))
     }
 
     fn world_request(

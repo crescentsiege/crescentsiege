@@ -12,18 +12,27 @@
 //!   full the thread that logs waits for a place, so an audit line is never dropped. An audit
 //!   line is an event whose `event` field names a GM, account, character or operator command
 //!   ([`is_audit_event`]).
+//! - **Audit files** (OPS-033). Audit lines are also written to files of their own,
+//!   `<file_prefix>-audit-<start>.log`, shared by the server and the administrative commands.
+//!   Each part ends at the same `max_file_mib` as the ordinary log's, but no count bounds them:
+//!   a file goes only when it has had no line for `[log] audit_days` ([`prune_audit_files`], at
+//!   start-up and in the daily maintenance). Ordinary rotation never reaches them, since their
+//!   prefix is not the ordinary log's (`parse_log_file_name`), so however much ordinary logging
+//!   there is, an audit line stays for at least `audit_days`.
 //!
 //! `cs_platform::log` has one queue that only drops, so the server builds its own subscriber on
 //! the platform's [`RotatingFileWriter`].
 
 use std::collections::VecDeque;
 use std::fmt::{self, Write as _};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, ThreadId};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use cs_platform::log::{LogError, LogSettings, RotatingFileWriter, SHUTDOWN_FLUSH_TIMEOUT};
 use time::OffsetDateTime;
@@ -43,12 +52,14 @@ pub const ADMIN_COMMAND_EVENT: &str = "admin_command";
 /// Whether an event whose `event` field is `event` is an audit line: a GM command
 /// (`gm_command`, GM-003), an account change (`account_…`, ACC-006 to ACC-008), an
 /// administrative character change (`character_…`, SRV-002), a status socket command
-/// (`ops_command`, SRV-031) or an offline clan or mail command (`admin_command`).
+/// (`ops_command`, SRV-031), an offline clan or mail command (`admin_command`) or a report's
+/// filing, vote, cancel or close (`report_…`, GM-011).
 #[must_use]
 pub fn is_audit_event(event: &str) -> bool {
     matches!(event, GM_COMMAND_EVENT | ADMIN_COMMAND_EVENT | "ops_command")
         || event.starts_with("account_")
         || event.starts_with("character_")
+        || event.starts_with("report_")
 }
 
 /// The process's log, as [`init`] installed it; for the status line.
@@ -63,20 +74,159 @@ pub fn dropped_log_lines() -> u64 {
         .map_or(0, |shared| shared.dropped.load(Ordering::Relaxed))
 }
 
+/// The audit log of a process (OPS-033, Q-1682): its queue and, with a log directory, its files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditSettings {
+    /// Audit lines waiting for the writer (`[log] audit_queue_lines`); a full queue makes the
+    /// logging thread wait.
+    pub queue_lines: usize,
+    /// Where audit lines are also written; `None` without `[log] dir`.
+    pub files: Option<AuditFiles>,
+}
+
+impl AuditSettings {
+    /// An audit queue of `queue_lines` lines and no audit files.
+    #[must_use]
+    pub const fn queue_only(queue_lines: usize) -> Self {
+        Self {
+            queue_lines,
+            files: None,
+        }
+    }
+}
+
+/// The audit files of OPS-033: `<prefix>-<start>.log` parts in `dir`, each at most
+/// `max_file_bytes`, kept until they have had no line for `days` days, whatever their number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditFiles {
+    pub dir: PathBuf,
+    /// `[log] file_prefix` and `-audit`.
+    pub prefix: String,
+    /// `[log] max_file_mib` in bytes: where a part ends.
+    pub max_file_bytes: u64,
+    /// `[log] audit_days`.
+    pub days: u32,
+}
+
+/// Deletes the audit files of `files` that have had no line for more than `files.days` days
+/// at `now`, judged by their modification time (OPS-033), and returns how many it deleted. A
+/// file still open in a process (its lock held) is never deleted, and neither is any other
+/// file in the directory: only names of the form `<prefix>-<yyyymmdd>-<hhmmss>[-<part>].log`.
+/// It holds the prefix's retention lock meanwhile, as the writers do while they rotate.
+pub fn prune_audit_files(files: &AuditFiles, now: SystemTime) -> io::Result<usize> {
+    let keep = Duration::from_secs(u64::from(files.days).saturating_mul(86_400));
+    let Some(cutoff) = now.checked_sub(keep) else {
+        return Ok(0);
+    };
+    let retention = match lock_file(
+        &files.dir.join(format!(".{}.log-retention.lock", files.prefix)),
+        true,
+    ) {
+        Ok(lock) => lock,
+        // No directory yet: nothing to prune.
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err),
+    };
+    retention.lock()?;
+    let mut deleted = 0;
+    for entry in fs::read_dir(&files.dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if cs_platform::log::parse_log_file_name(&files.prefix, name).is_none() {
+            continue;
+        }
+        let meta = entry.metadata()?;
+        if !meta.is_file() || meta.modified()? >= cutoff {
+            continue;
+        }
+        let lock_path = files.dir.join(format!(".{name}.lock"));
+        match lock_file(&lock_path, false) {
+            Ok(lock) => match lock.try_lock() {
+                // A process still writes it.
+                Err(fs::TryLockError::WouldBlock) => continue,
+                Err(fs::TryLockError::Error(err)) => return Err(err),
+                Ok(()) => drop(lock),
+            },
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        for path in [entry.path(), lock_path] {
+            match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
+        deleted += 1;
+    }
+    retention.unlock()?;
+    Ok(deleted)
+}
+
+fn lock_file(path: &Path, create: bool) -> io::Result<fs::File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(create)
+        .truncate(false)
+        .open(path)
+}
+
 /// Where the `cs-log` thread writes.
 trait Output: Send + 'static {
-    fn write_line(&mut self, line: &[u8]);
+    fn write_line(&mut self, line: &[u8], audit: bool);
     fn flush(&mut self) -> io::Result<()>;
 }
 
-/// The session's log file and standard error.
+/// The audit files of a session, opened at its first audit line, so a process that logs none
+/// (most administrative commands) leaves no empty file behind.
+struct AuditOutput {
+    files: AuditFiles,
+    writer: Option<RotatingFileWriter>,
+    /// The error of the last failed open, reported once in the ordinary log.
+    failed: bool,
+}
+
+impl AuditOutput {
+    /// Writes an audit line to the audit files; an error to report in the ordinary log, once.
+    fn write(&mut self, line: &[u8]) -> Option<String> {
+        if self.writer.is_none() {
+            // The count bound never applies: only `prune_audit_files` deletes audit files.
+            match RotatingFileWriter::new(
+                &self.files.dir,
+                &self.files.prefix,
+                self.files.max_file_bytes,
+                usize::MAX,
+            ) {
+                Ok(writer) => {
+                    self.writer = Some(writer);
+                    self.failed = false;
+                }
+                Err(error) => {
+                    let first = !self.failed;
+                    self.failed = true;
+                    return first.then(|| format!("the audit file could not be opened: {error}"));
+                }
+            }
+        }
+        let writer = self.writer.as_mut()?;
+        writer
+            .write_record(line)
+            .err()
+            .map(|error| format!("an audit line could not be written to its file: {error}"))
+    }
+}
+
+/// The session's log file, its audit files and standard error.
 struct SessionOutput {
     file: Option<RotatingFileWriter>,
+    audit: Option<AuditOutput>,
     console: bool,
 }
 
-impl Output for SessionOutput {
-    fn write_line(&mut self, line: &[u8]) {
+impl SessionOutput {
+    fn write_ordinary(&mut self, line: &[u8]) {
         // A failed write loses this line only; the writer keeps going (ARCH-120).
         if let Some(file) = &mut self.file {
             let _ = file.write_record(line);
@@ -85,10 +235,22 @@ impl Output for SessionOutput {
             let _ = io::stderr().write_all(line);
         }
     }
+}
+
+impl Output for SessionOutput {
+    fn write_line(&mut self, line: &[u8], audit: bool) {
+        self.write_ordinary(line);
+        if audit && let Some(problem) = self.audit.as_mut().and_then(|files| files.write(line)) {
+            self.write_ordinary(warning_line(&problem).as_bytes());
+        }
+    }
 
     fn flush(&mut self) -> io::Result<()> {
         if let Some(file) = &mut self.file {
             file.flush()?;
+        }
+        if let Some(writer) = self.audit.as_mut().and_then(|audit| audit.writer.as_mut()) {
+            writer.flush()?;
         }
         if self.console {
             io::stderr().flush()?;
@@ -133,6 +295,9 @@ struct Shared {
     /// Ordinary lines dropped since start (SRV-030).
     dropped: AtomicU64,
     writer: OnceLock<ThreadId>,
+    /// GM-003 (Q-1700): the fields naming the OS user that every audit line of an
+    /// administrative command process ends with.
+    operator: OnceLock<String>,
 }
 
 impl Shared {
@@ -145,6 +310,7 @@ impl Shared {
             audit_lines: audit_lines.max(1),
             dropped: AtomicU64::new(0),
             writer: OnceLock::new(),
+            operator: OnceLock::new(),
         }
     }
 
@@ -221,12 +387,12 @@ impl Shared {
             drop(state);
             match job {
                 Job::Line { line, audit } => {
-                    output.write_line(&line);
+                    output.write_line(&line, audit);
                     if audit {
                         self.space.notify_all();
                     }
                 }
-                Job::Dropped(count) => output.write_line(dropped_line(count).as_bytes()),
+                Job::Dropped(count) => output.write_line(dropped_line(count).as_bytes(), false),
                 Job::Flush(done) => {
                     let _ = done.send(output.flush());
                 }
@@ -271,11 +437,12 @@ fn utc_stamp() -> String {
 
 /// The warning that takes the place of dropped lines, in the SET-073 line format.
 fn dropped_line(count: u64) -> String {
-    format!(
-        "{} WARN {} the log queue was full: {count} lines dropped\n",
-        utc_stamp(),
-        module_path!()
-    )
+    warning_line(&format!("the log queue was full: {count} lines dropped"))
+}
+
+/// A warning of the writer itself, in the SET-073 line format.
+fn warning_line(text: &str) -> String {
+    format!("{} WARN {} {text}\n", utc_stamp(), module_path!())
 }
 
 /// An event's fields as `tracing-subscriber`'s default formatter writes them: the message, then
@@ -343,8 +510,13 @@ impl<S: Subscriber> Layer<S> for QueueLayer {
     fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
         let mut fields = Fields::default();
         event.record(&mut fields);
+        let audit = fields.event.as_deref().is_some_and(is_audit_event);
+        if audit && let Some(operator) = self.0.operator.get() {
+            fields.text.push(' ');
+            fields.text.push_str(operator);
+        }
         let line = format_event(event.metadata(), &fields.text);
-        if fields.event.as_deref().is_some_and(is_audit_event) {
+        if audit {
             self.0.push_audit(line);
         } else {
             self.0.push_ordinary(line);
@@ -375,6 +547,15 @@ impl ServerLog {
     /// Waits (at most [`SHUTDOWN_FLUSH_TIMEOUT`]) until every line logged so far is written.
     pub fn flush(&self) -> io::Result<()> {
         self.shared.flush(SHUTDOWN_FLUSH_TIMEOUT)
+    }
+
+    /// GM-003 (Q-1700): every audit line logged from now on ends with `fields`, which name the
+    /// OS user an administrative command runs as (`uid=… user="…"`). Set once; later calls
+    /// change nothing.
+    pub fn name_operator(&self, fields: String) {
+        if !fields.is_empty() {
+            let _ = self.shared.operator.set(fields);
+        }
     }
 
     /// Ordinary lines dropped since start because their queue was full.
@@ -425,10 +606,11 @@ fn start(shared: Arc<Shared>, output: impl Output) -> Result<ServerLog, LogError
 }
 
 /// Builds the server's subscriber from `settings` (`queue_lines` for ordinary lines) and
-/// `audit_lines`, without installing it, and starts its writer.
+/// `audit`, without installing it, and starts its writer. With audit files, those older than
+/// `audit_days` are deleted first (OPS-033).
 pub fn build(
     settings: &LogSettings,
-    audit_lines: usize,
+    audit: &AuditSettings,
 ) -> Result<(impl Subscriber + Send + Sync + use<>, ServerLog), LogError> {
     let filter = env_filter(&settings.level, settings.filter.as_deref())?;
     let file = settings
@@ -443,11 +625,25 @@ pub fn build(
             )
         })
         .transpose()?;
-    let shared = Arc::new(Shared::new(settings.queue_lines, audit_lines));
+    let pruned = audit
+        .files
+        .as_ref()
+        .map(|files| prune_audit_files(files, SystemTime::now()));
+    let shared = Arc::new(Shared::new(settings.queue_lines, audit.queue_lines));
+    if let Some(Err(error)) = pruned {
+        shared.push_ordinary(
+            warning_line(&format!("old audit files could not be pruned: {error}")).into_bytes(),
+        );
+    }
     let log = start(
         Arc::clone(&shared),
         SessionOutput {
             file,
+            audit: audit.files.clone().map(|files| AuditOutput {
+                files,
+                writer: None,
+                failed: false,
+            }),
             console: settings.console,
         },
     )?;
@@ -459,8 +655,8 @@ pub fn build(
 
 /// Builds the server's log ([`build`]) and installs it for the whole process, before anything
 /// else starts: the server's tasks keep the subscriber that was current when they were spawned.
-pub fn init(settings: &LogSettings, audit_lines: usize) -> Result<ServerLog, LogError> {
-    let (subscriber, log) = build(settings, audit_lines)?;
+pub fn init(settings: &LogSettings, audit: &AuditSettings) -> Result<ServerLog, LogError> {
+    let (subscriber, log) = build(settings, audit)?;
     tracing::subscriber::set_global_default(subscriber).map_err(|_| LogError::AlreadyInitialized)?;
     let _ = GLOBAL.set(Arc::clone(&log.shared));
     Ok(log)
@@ -484,7 +680,7 @@ mod tests {
     }
 
     impl Output for Recorder {
-        fn write_line(&mut self, line: &[u8]) {
+        fn write_line(&mut self, line: &[u8], _: bool) {
             if let Some(gate) = &self.gate {
                 let _ = gate.recv();
             }
@@ -528,7 +724,7 @@ mod tests {
     fn arch_120_dropping_the_log_closes_its_file_first() {
         struct Closing(Arc<AtomicBool>);
         impl Output for Closing {
-            fn write_line(&mut self, _: &[u8]) {}
+            fn write_line(&mut self, _: &[u8], _: bool) {}
 
             fn flush(&mut self) -> io::Result<()> {
                 Ok(())
@@ -563,6 +759,12 @@ mod tests {
             "character_rename",
             "character_move",
             "character_restore",
+            "character_mute",
+            "character_release",
+            "report_file",
+            "report_vote",
+            "report_cancel",
+            "report_close",
         ] {
             assert!(is_audit_event(event), "{event}");
         }
@@ -605,6 +807,41 @@ mod tests {
         for _ in 0..8 {
             tokens.send(()).unwrap();
         }
+    }
+
+    /// GM-003 (Q-1700): once an administrative command's log names its operator, each audit
+    /// line ends with the OS user's fields, and ordinary lines do not.
+    #[test]
+    fn gm_003_q_1700_admin_audit_lines_name_the_os_user() {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let log = start(
+            Arc::new(Shared::new(16, 16)),
+            Recorder {
+                lines: Arc::clone(&lines),
+                gate: None,
+            },
+        )
+        .unwrap();
+        log.name_operator("uid=1001 user=\"ops\"".into());
+        log.name_operator("uid=0 user=\"root\"".into());
+        let subscriber = tracing_subscriber::registry().with(QueueLayer(Arc::clone(&log.shared)));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(event = "account_ban", account = "Alice", "banned account");
+            tracing::info!(event = "login", account = "Alice", "login");
+        });
+        log.flush().unwrap();
+        let lines = lines.lock().unwrap().clone();
+        let [ban, login] = lines.as_slice() else {
+            panic!("two lines expected: {lines:?}");
+        };
+        assert!(
+            ban.ends_with(" banned account event=\"account_ban\" account=\"Alice\" uid=1001 user=\"ops\""),
+            "{ban}"
+        );
+        assert!(
+            login.ends_with(" login event=\"login\" account=\"Alice\""),
+            "{login}"
+        );
     }
 
     /// Q-1682, SRV-010: while the writer is stalled, a full ordinary queue drops new lines
@@ -717,7 +954,7 @@ mod tests {
         let (subscriber, platform) = cs_platform::log::build_subscriber(&settings("platform")).unwrap();
         tracing::subscriber::with_default(subscriber, events);
         drop(platform);
-        let (subscriber, server) = build(&settings("server"), 8).unwrap();
+        let (subscriber, server) = build(&settings("server"), &AuditSettings::queue_only(8)).unwrap();
         tracing::subscriber::with_default(subscriber, events);
         drop(server);
 
@@ -738,5 +975,184 @@ mod tests {
         let platform = read("platform");
         assert_eq!(platform.len(), 6, "{platform:?}");
         assert_eq!(read("server"), platform);
+    }
+
+    const DAY: Duration = Duration::from_secs(86_400);
+
+    /// The names in `dir` that are log files of `prefix`, sorted.
+    fn logs(dir: &std::path::Path, prefix: &str) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| cs_platform::log::parse_log_file_name(prefix, name).is_some())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The text of every `prefix` log file in `dir`.
+    fn text(dir: &std::path::Path, prefix: &str) -> String {
+        logs(dir, prefix)
+            .iter()
+            .map(|name| fs::read_to_string(dir.join(name)).unwrap())
+            .collect()
+    }
+
+    fn audit_files(dir: &std::path::Path, days: u32) -> AuditFiles {
+        AuditFiles {
+            dir: dir.to_path_buf(),
+            prefix: "srv-audit".to_owned(),
+            max_file_bytes: 200,
+            days,
+        }
+    }
+
+    /// OPS-033 (Q-1698): audit lines go to the ordinary log and also to the `<prefix>-audit`
+    /// files, whose parts end at the same size but are never counted: while ordinary logging
+    /// rotates through 2 files many times over, every audit line is still in the audit files,
+    /// over more parts than `max_files`. An administrative command's process (its ordinary log
+    /// under `-admin`) writes its audit lines to the same audit files. A process that logs no
+    /// audit line leaves no audit file.
+    #[test]
+    fn ops_033_audit_lines_get_files_that_ordinary_rotation_never_deletes() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = |prefix: &str| LogSettings {
+            console: false,
+            file_dir: Some(dir.path().to_path_buf()),
+            file_prefix: prefix.to_owned(),
+            max_file_bytes: 300,
+            max_files: 2,
+            queue_lines: 4_096,
+            ..LogSettings::default()
+        };
+        let audit = AuditSettings {
+            queue_lines: 256,
+            files: Some(audit_files(dir.path(), 365)),
+        };
+
+        // A process with no audit line: no audit file.
+        let (_, quiet) = build(&settings("srv"), &audit).unwrap();
+        quiet.shared.push_ordinary(b"nothing to audit\n".to_vec());
+        drop(quiet);
+        assert!(logs(dir.path(), "srv-audit").is_empty());
+
+        let (_, server) = build(&settings("srv"), &audit).unwrap();
+        for round in 0..20 {
+            server
+                .shared
+                .push_audit(format!("event=\"gm_command\" round={round}\n").into_bytes());
+            for line in 0..10 {
+                server.shared.push_ordinary(
+                    format!("ordinary round={round} line={line} {}\n", "x".repeat(40)).into_bytes(),
+                );
+            }
+        }
+        server.flush().unwrap();
+        let (_, admin) = build(&settings("srv-admin"), &audit).unwrap();
+        admin
+            .shared
+            .push_audit(b"event=\"account_ban\" by the admin command\n".to_vec());
+        drop(admin);
+        drop(server);
+
+        // Ordinary rotation kept its two files; the audit files are all there.
+        assert!(
+            logs(dir.path(), "srv").len() <= 2,
+            "{:?}",
+            logs(dir.path(), "srv")
+        );
+        let parts = logs(dir.path(), "srv-audit");
+        assert!(parts.len() > 2, "{parts:?}");
+        let audit_text = text(dir.path(), "srv-audit");
+        for round in 0..20 {
+            assert!(
+                audit_text.contains(&format!("event=\"gm_command\" round={round}\n")),
+                "{round}"
+            );
+        }
+        assert!(audit_text.contains("event=\"account_ban\" by the admin command"));
+        assert!(!audit_text.contains("ordinary"), "{audit_text}");
+        // Each part stays within the size bound.
+        for part in &parts {
+            assert!(
+                fs::metadata(dir.path().join(part)).unwrap().len() <= 200,
+                "{part}"
+            );
+        }
+        // The ordinary log still has the latest audit line among its own.
+        assert!(text(dir.path(), "srv").contains("round=19"));
+    }
+
+    /// OPS-033 (Q-1698): at start-up (as the log is built) and in the daily pass, audit files
+    /// whose last line is older than `audit_days` are deleted with their lock files. Younger
+    /// ones stay, and so do a file another process still has open, the ordinary and admin logs
+    /// however old, and anything else in the directory.
+    #[test]
+    fn ops_033_audit_files_older_than_audit_days_are_pruned() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = SystemTime::now();
+        let aged = |name: &str, days: u64| {
+            let path = dir.path().join(name);
+            let file = fs::File::create(&path).unwrap();
+            file.set_modified(now - DAY * u32::try_from(days).unwrap())
+                .unwrap();
+            fs::write(dir.path().join(format!(".{name}.lock")), b"").unwrap();
+        };
+        aged("srv-audit-20250101-000000.log", 400);
+        aged("srv-audit-20250101-000000-2.log", 366);
+        aged("srv-audit-20250601-000000.log", 364);
+        aged("srv-audit-20250701-000000.log", 30);
+        aged("srv-audit-20240101-000000.log", 700);
+        aged("srv-20240101-000000.log", 700);
+        aged("srv-admin-20240101-000000.log", 700);
+        aged("notes.txt", 700);
+        // A process still writes the 700-day-old file's session.
+        let open = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.path().join(".srv-audit-20240101-000000.log.lock"))
+            .unwrap();
+        open.lock().unwrap();
+
+        let files = audit_files(dir.path(), 365);
+        assert_eq!(prune_audit_files(&files, now).unwrap(), 2);
+        assert_eq!(
+            logs(dir.path(), "srv-audit"),
+            [
+                "srv-audit-20240101-000000.log",
+                "srv-audit-20250601-000000.log",
+                "srv-audit-20250701-000000.log",
+            ]
+        );
+        for kept in [
+            "srv-20240101-000000.log",
+            "srv-admin-20240101-000000.log",
+            "notes.txt",
+        ] {
+            assert!(dir.path().join(kept).exists(), "{kept}");
+        }
+        assert!(!dir.path().join(".srv-audit-20250101-000000.log.lock").exists());
+
+        // Thirty days on the 364-day-old file goes too; the open one stays while it is open.
+        assert_eq!(prune_audit_files(&files, now + DAY * 30).unwrap(), 1);
+        drop(open);
+        // Building a log prunes at start-up: with `audit_days` 10 the 30-day-old file goes, and
+        // the 700-day-old one, now closed, with it.
+        let settings = LogSettings {
+            console: false,
+            file_dir: None,
+            ..LogSettings::default()
+        };
+        let audit = AuditSettings {
+            queue_lines: 16,
+            files: Some(audit_files(dir.path(), 10)),
+        };
+        drop(build(&settings, &audit).unwrap().1);
+        assert!(logs(dir.path(), "srv-audit").is_empty());
+        // A missing directory has nothing to prune.
+        assert_eq!(
+            prune_audit_files(&audit_files(&dir.path().join("none"), 1), now).unwrap(),
+            0
+        );
     }
 }

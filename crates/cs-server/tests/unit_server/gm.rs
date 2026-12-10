@@ -10,12 +10,15 @@ use cs_bot::proto::{
 };
 use cs_bot::{Bot, LeaveAnswer};
 use cs_server::server::Harness;
-use cs_storage::{GmLevel, StatValue as StoredStat};
+use cs_storage::moderation::{self, Action, Response};
+use cs_storage::world::{WorldRequest, WorldResponse};
+use cs_storage::{CharId, GmLevel, StatValue as StoredStat};
 use tracing::instrument::WithSubscriber;
 use tracing_subscriber::{Layer, filter::filter_fn, layer::SubscriberExt};
 
 use super::{
-    Content, REALM, Seed, Timed, World, gm, gm_reply, message, session_barrier, until, zone_barrier,
+    Content, REALM, Seed, Timed, WORLD, World, closed, gm, gm_reply, message, session_barrier, until,
+    zone_barrier,
 };
 
 /// The log lines of one tracing target, as the server's log file would hold them. The file is
@@ -42,6 +45,31 @@ impl Audit {
                 .with_writer(move || writer.clone())
                 .with_filter(filter_fn(move |metadata| metadata.target() == target)),
         )
+    }
+
+    /// As [`Self::subscriber`], for `target` and every module below it.
+    pub(super) fn subscriber_under(&self, target: &'static str) -> impl tracing::Subscriber + use<> {
+        let writer = self.clone();
+        tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .with_filter(filter_fn(move |metadata| {
+                    metadata
+                        .target()
+                        .strip_prefix(target)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+                })),
+        )
+    }
+
+    /// The fields of the captured lines whose message is `message`, in order.
+    pub(super) fn lines(&self, message: &str) -> Vec<String> {
+        let marker = format!(": {message} ");
+        self.text()
+            .lines()
+            .filter_map(|line| line.split_once(&marker).map(|(_, fields)| fields.to_owned()))
+            .collect()
     }
 
     pub(super) fn text(&self) -> String {
@@ -193,6 +221,80 @@ async fn gm_001_gm_003_acc_007_commands_need_their_level_answer_gm_result_and_ar
             "missing audit record for {caller} {command:?}: {text}"
         );
     }
+}
+
+/// The field names of a formatted log line, in order (`name=value`; values here hold no `=`).
+fn field_names(line: &str) -> Vec<&str> {
+    line.split_whitespace()
+        .filter_map(|token| token.split_once('=').map(|(name, _)| name))
+        .filter(|name| !name.is_empty() && name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric()))
+        .collect()
+}
+
+/// GM-003, Q-1682: a GM command that arrives while its caller is between zones (the old zone
+/// has detached the character, and the session has not yet sent `ZoneChange`) is answered
+/// "character is changing zones" and logged as every other GM command is: an audit line with
+/// `event="gm_command"` and the same fields as the line of a command run in a zone.
+#[tokio::test]
+async fn gm_003_a_command_between_zones_is_logged_as_an_audit_line_with_the_same_fields() {
+    let _timed = Timed::start("gm_003_between_zones");
+    // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::gm_003_a_command_between_zones_is_logged_as_an_audit_line_with_the_same_fields"
+    )) {
+        return;
+    }
+    let audit = Audit::default();
+    let _log = tracing::subscriber::set_default(audit.subscriber("cs_server::gm"));
+    let world = World::start(Content::new()).await;
+    let keeper = world
+        .player(Seed::new("Keeper").at(4.0, 4.0).gm(GmLevel::GameMaster))
+        .await;
+    let (mut bot, entity, _) = world.join("Keeper", keeper).await;
+    assert!(gm(&mut bot, "where").await.contains("Keeper: zone 1"));
+
+    // The zone change is made, and its announcement held: the character is between zones.
+    assert!(!world.server().test_hold_zone_changes(true));
+    assert_eq!(gm(&mut bot, "zone 2").await, "entered zone 2");
+    let result = gm_reply(&mut bot, "where").await;
+    assert_eq!(
+        (result.ok, result.text.as_str()),
+        (false, "character is changing zones")
+    );
+
+    // Released, the next request announces the change, and the character enters zone 2.
+    assert!(world.server().test_hold_zone_changes(false));
+    bot.target_hp(entity).unwrap();
+    let change = message(&mut bot, |message| match message {
+        ServerMessage::ZoneChange(change) => Some(change),
+        _ => None,
+    })
+    .await;
+    assert_eq!(change.zone, 2);
+    bot.zone_ready(2).await.unwrap();
+    assert!(gm(&mut bot, "where").await.contains("Keeper: zone 2"));
+    world.end().await;
+
+    let text = audit.text();
+    let lines: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains("GM command") && line.contains("command=\"where\""))
+        .collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    let between = lines[1];
+    for field in [
+        "event=\"gm_command\" ".to_owned(),
+        format!("character_id={keeper} "),
+        "character=Keeper ".to_owned(),
+        "ok=false ".to_owned(),
+        "result=character is changing zones".to_owned(),
+    ] {
+        assert!(between.contains(&field), "{field:?} missing: {between}");
+    }
+    // The same fields, in the same order, as the lines of the commands run in a zone.
+    assert_eq!(field_names(between), field_names(lines[0]), "{text}");
+    assert_eq!(field_names(between), field_names(lines[2]), "{text}");
 }
 
 fn say(bot: &Bot, text: &str) {
@@ -871,4 +973,431 @@ async fn gm_002_q_1585_without_start_invisible_an_entering_gm_is_visible() {
     let guide_seen = zone_barrier(&mut guide_bot, guide_entity).await;
     assert!(spawned(&guide_seen, gm_entity), "{guide_seen:?}");
     world.end().await;
+}
+
+/// A world whose GM bucket (LIM-011) holds `burst` commands and refills one a second on the
+/// limits clock, with `names` entering at their GM levels; its audit lines are captured.
+async fn audited_world(
+    audit: &Audit,
+    burst: u32,
+    names: &[(&str, GmLevel)],
+) -> (World, Vec<(Bot, EntityId, CharId)>) {
+    let release = Content::new().build();
+    let mut config = Harness::config(&release.root, REALM).unwrap();
+    config.limits.rate_gm_per_sec = 1;
+    config.limits.rate_gm_burst = burst;
+    config.limits.max_connections_per_ip = 64;
+    config.limits.new_connections_per_ip_per_minute = 600;
+    let harness = Harness::start(config)
+        .with_subscriber(audit.subscriber_under("cs_server::gm"))
+        .await
+        .unwrap();
+    let world = World {
+        harness,
+        _release: release,
+    };
+    let mut joined = Vec::new();
+    for (index, &(name, level)) in names.iter().enumerate() {
+        let id = world
+            .player(Seed::new(name).at(4.0 + index as f32, 4.0).gm(level))
+            .await;
+        let (bot, entity, _) = world.join(name, id).await;
+        joined.push((bot, entity, id));
+    }
+    (world, joined)
+}
+
+/// The GM results among `messages`, as (ok, text).
+fn results(messages: &[ServerMessage]) -> Vec<(bool, String)> {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            ServerMessage::GmResult(result) => Some((result.ok, result.text.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// GM-013 (Q-1700): a GM command over GM-002's rate limit (LIM-011's GM bucket) is not dropped
+/// silently: it does not run, it gets its audit line, and the caller is answered `rate limited`
+/// at most once a second. Within the bucket commands run as before.
+#[tokio::test]
+async fn gm_013_q_1700_commands_over_the_rate_limit_answer_rate_limited_once_a_second_and_are_audited() {
+    let _timed = Timed::start("gm_013");
+    // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::gm_013_q_1700_commands_over_the_rate_limit_answer_rate_limited_once_a_second_and_are_audited"
+    )) {
+        return;
+    }
+    let audit = Audit::default();
+    let (world, mut joined) = audited_world(&audit, 2, &[("Keeper", GmLevel::GameMaster)]).await;
+    let (mut bot, entity, id) = joined.pop().unwrap();
+    let (bot, entity) = (&mut bot, &entity);
+    // The reply interval runs on Tokio's clock; the bucket on the limits clock, which only
+    // `advance` moves.
+    tokio::time::pause();
+    let limited = (false, "rate limited".to_owned());
+    let burst = ["where", "/where", "help", "where Keeper", "/help"];
+    for line in burst {
+        bot.gm_command(line).unwrap();
+    }
+    let answers = results(&zone_barrier(bot, *entity).await);
+    assert_eq!(answers.len(), 3, "{answers:?}");
+    assert!(
+        answers[0].0 && answers[0].1.starts_with("Keeper: zone 1"),
+        "{answers:?}"
+    );
+    assert!(
+        answers[1].0 && answers[1].1.starts_with("Keeper: zone 1"),
+        "{answers:?}"
+    );
+    assert_eq!(answers[2], limited);
+    // Within the same second a further one is audited but not answered again.
+    bot.gm_command("where").unwrap();
+    assert_eq!(results(&zone_barrier(bot, *entity).await), []);
+    // A second later the answer comes again; the bucket is still empty.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    bot.gm_command("help").unwrap();
+    assert_eq!(
+        results(&zone_barrier(bot, *entity).await),
+        std::slice::from_ref(&limited)
+    );
+    // Refilled by a second on the limits clock, the bucket lets one through.
+    world.advance(Duration::from_secs(1)).await.unwrap();
+    bot.gm_command("where").unwrap();
+    let answers = results(&zone_barrier(bot, *entity).await);
+    assert!(
+        answers.len() == 1 && answers[0].0 && answers[0].1.starts_with("Keeper: zone 1"),
+        "{answers:?}"
+    );
+    tokio::time::resume();
+    world.end().await;
+
+    // Every command has its line, in order: the two within the bucket with their results, the
+    // five over it `rate limited`, answered or not, and the one after the refill.
+    let lines = audit.lines("GM command");
+    let commands = burst.into_iter().chain(["where", "help", "where"]);
+    assert_eq!(lines.len(), 8, "{lines:#?}");
+    for (index, (command, fields)) in commands.zip(&lines).enumerate() {
+        let head = format!("event=\"gm_command\" character_id={id} character=Keeper command={command:?} ");
+        let tail = if (2..7).contains(&index) {
+            "ok=false result=rate limited".to_owned()
+        } else {
+            "ok=true result=Keeper: zone 1 at ".to_owned()
+        };
+        assert!(
+            fields.starts_with(&format!("{head}{tail}")),
+            "line {index}: {fields}"
+        );
+    }
+}
+
+/// GM-010, GM-003 (Q-1700): at level 3, `ban <name> [duration] [reason]` bans the character's
+/// account as the operator's ban does (stored with its end and reason; the online session is
+/// disconnected `banned`; the next login is refused `banned`), also for a character that is
+/// offline, and `unban` lifts it; below level 3 both are unknown. `kick` and `mute` take a
+/// reason. Each command's audit line carries its reason, and a ban or unban also writes its
+/// ACC-008 line (account, address, end, reason, time) naming the GM.
+#[tokio::test]
+async fn gm_010_gm_003_q_1700_ban_unban_and_reasons_are_audited() {
+    let _timed = Timed::start("gm_010");
+    // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::gm_010_gm_003_q_1700_ban_unban_and_reasons_are_audited"
+    )) {
+        return;
+    }
+    let audit = Audit::default();
+    let (world, mut joined) = audited_world(
+        &audit,
+        100,
+        &[
+            ("Director", GmLevel::Administrator),
+            ("Keeper", GmLevel::GameMaster),
+            ("Rowdy", GmLevel::Player),
+            ("Other", GmLevel::Player),
+        ],
+    )
+    .await;
+    let mut other = joined.pop().unwrap().0;
+    let (mut rowdy, _, rowdy_id) = joined.pop().unwrap();
+    let (mut keeper, _, keeper_id) = joined.pop().unwrap();
+    let (mut director, _, director_id) = joined.pop().unwrap();
+    let account = |name: &'static str| {
+        let storage = world.storage();
+        async move { storage.get_account_by_name(name).unwrap().await.unwrap().unwrap() }
+    };
+
+    for line in ["ban Rowdy", "unban Rowdy"] {
+        let result = gm_reply(&mut keeper, line).await;
+        assert_eq!((result.ok, result.text.as_str()), (false, UNKNOWN), "{line}");
+    }
+    for (line, error) in [
+        ("ban Rowdy 2x spam", "invalid ban duration (use 30m, 12h or 7d)"),
+        ("ban Rowdy 0d", "invalid ban duration (use 30m, 12h or 7d)"),
+        ("ban Rowdy 2h \"spam", "unterminated quoted argument"),
+        ("ban", "usage: ban <name> [duration] [reason]"),
+        ("ban Nobody 1d", "no such character"),
+    ] {
+        let result = gm_reply(&mut director, line).await;
+        assert_eq!((result.ok, result.text.as_str()), (false, error), "{line}");
+    }
+    assert!(account("Rowdy").await.ban.is_none());
+
+    // A timed ban of an online character, with a quoted reason.
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let banned = gm(&mut director, "ban Rowdy 2h \"market spam\"").await;
+    assert_eq!(closed(&mut rowdy).await, cs_bot::proto::DisconnectReason::Banned);
+    let ban = account("Rowdy").await.ban.unwrap();
+    let until = ban.until.unwrap();
+    assert!((before + 7_200..=before + 7_260).contains(&until), "{until}");
+    assert_eq!(ban.reason.as_deref(), Some("market spam"));
+    assert_eq!(
+        banned,
+        format!("banned Rowdy until {}", cs_server::admin::format_unix_utc(until))
+    );
+    let mut login = world.connect().unwrap();
+    login
+        .hello(super::hello(cs_bot::proto::Role::Login))
+        .await
+        .unwrap()
+        .unwrap();
+    let refused = login.login("Rowdy", super::PASSWORD).await.unwrap().unwrap_err();
+    assert_eq!(
+        (refused.reason, refused.until),
+        (cs_bot::proto::LoginFailReason::Banned, u64::try_from(until).ok())
+    );
+    drop(login);
+    assert_eq!(gm(&mut director, "unban Rowdy").await, "unbanned Rowdy");
+    assert!(account("Rowdy").await.ban.is_none());
+    // The character is offline now: a ban without a duration, until unbanned.
+    assert_eq!(
+        gm(&mut director, "ban Rowdy repeat offence").await,
+        "banned Rowdy until unbanned"
+    );
+    let ban = account("Rowdy").await.ban.unwrap();
+    assert_eq!((ban.until, ban.reason.as_deref()), (None, Some("repeat offence")));
+    assert_eq!(gm(&mut director, "unban Rowdy").await, "unbanned Rowdy");
+    let (_rowdy, _, _) = world.rejoin("Rowdy", rowdy_id).await;
+
+    // Reasons on mute and kick.
+    assert_eq!(
+        gm(&mut keeper, "mute Other 5 flooding the market").await,
+        "muted Other for 5 minutes"
+    );
+    assert_eq!(gm(&mut keeper, "kick Other \"being rude\"").await, "kicked Other");
+    assert_eq!(closed(&mut other).await, cs_bot::proto::DisconnectReason::Kicked);
+    let rowdy_account = account("Rowdy").await;
+    // GM-012 (Q-1700): the GM's bans and unbans share the operator's ban history, with the GM's
+    // character name as author; newest first.
+    let request = WorldRequest::Moderation(moderation::Request {
+        world: WORLD,
+        action: Action::BanHistory { limit: 10 },
+    });
+    let WorldResponse::Moderation(Response::BanHistory(history)) =
+        world.storage().world_request(request).unwrap().await.unwrap()
+    else {
+        panic!("not a ban history")
+    };
+    let history: Vec<_> = history
+        .into_iter()
+        .map(|row| (row.name, row.banned, row.author, row.reason, row.until.is_some()))
+        .collect();
+    let director_ban = |reason: &str, timed: bool| {
+        (
+            "Rowdy".to_owned(),
+            true,
+            Some("Director".to_owned()),
+            Some(reason.to_owned()),
+            timed,
+        )
+    };
+    let director_unban = (
+        "Rowdy".to_owned(),
+        false,
+        Some("Director".to_owned()),
+        None,
+        false,
+    );
+    assert_eq!(
+        history,
+        [
+            director_unban.clone(),
+            director_ban("repeat offence", false),
+            director_unban,
+            director_ban("market spam", true),
+        ]
+    );
+    // GM-010 (Q-1700): the mute is stored, by the GM, with its reason.
+    let request = WorldRequest::Moderation(moderation::Request {
+        world: WORLD,
+        action: Action::Mutes { now: 0 },
+    });
+    let WorldResponse::Moderation(Response::Mutes(mutes)) =
+        world.storage().world_request(request).unwrap().await.unwrap()
+    else {
+        panic!("not a mute list")
+    };
+    let mutes: Vec<_> = mutes
+        .into_iter()
+        .map(|row| (row.name, row.author, row.reason))
+        .collect();
+    assert_eq!(
+        mutes,
+        [(
+            "Other".to_owned(),
+            "Keeper".to_owned(),
+            Some("flooding the market".to_owned())
+        )]
+    );
+    drop((director, keeper, _rowdy));
+    world.end().await;
+
+    let command = |caller: &str, id: CharId, line: &str, ok: bool, result: &str, reason: Option<&str>| {
+        let reason = reason.map_or_else(String::new, |reason| format!(" reason={reason:?}"));
+        format!(
+            "event=\"gm_command\" character_id={id} character={caller} command={line:?} ok={ok} result={result}{reason}"
+        )
+    };
+    let lines: Vec<_> = audit
+        .lines("GM command")
+        .into_iter()
+        .filter(|line| !line.contains("unit-test-barrier"))
+        .collect();
+    let expected = vec![
+        command("Keeper", keeper_id, "ban Rowdy", false, UNKNOWN, None),
+        command("Keeper", keeper_id, "unban Rowdy", false, UNKNOWN, None),
+        command(
+            "Director",
+            director_id,
+            "ban Rowdy 2x spam",
+            false,
+            "invalid ban duration (use 30m, 12h or 7d)",
+            None,
+        ),
+        command(
+            "Director",
+            director_id,
+            "ban Rowdy 0d",
+            false,
+            "invalid ban duration (use 30m, 12h or 7d)",
+            None,
+        ),
+        command(
+            "Director",
+            director_id,
+            "ban Rowdy 2h \"spam",
+            false,
+            "unterminated quoted argument",
+            None,
+        ),
+        command(
+            "Director",
+            director_id,
+            "ban",
+            false,
+            "usage: ban <name> [duration] [reason]",
+            None,
+        ),
+        command(
+            "Director",
+            director_id,
+            "ban Nobody 1d",
+            false,
+            "no such character",
+            None,
+        ),
+        command(
+            "Director",
+            director_id,
+            "ban Rowdy 2h \"market spam\"",
+            true,
+            &banned,
+            Some("market spam"),
+        ),
+        command(
+            "Director",
+            director_id,
+            "unban Rowdy",
+            true,
+            "unbanned Rowdy",
+            None,
+        ),
+        command(
+            "Director",
+            director_id,
+            "ban Rowdy repeat offence",
+            true,
+            "banned Rowdy until unbanned",
+            Some("repeat offence"),
+        ),
+        command(
+            "Director",
+            director_id,
+            "unban Rowdy",
+            true,
+            "unbanned Rowdy",
+            None,
+        ),
+        command(
+            "Keeper",
+            keeper_id,
+            "mute Other 5 flooding the market",
+            true,
+            "muted Other for 5 minutes",
+            Some("flooding the market"),
+        ),
+        command(
+            "Keeper",
+            keeper_id,
+            "kick Other \"being rude\"",
+            true,
+            "kicked Other",
+            Some("being rude"),
+        ),
+    ];
+    assert_eq!(lines, expected);
+    // ACC-008: the account's ban and unban lines, naming the GM.
+    let bans = audit.lines("banned account by GM command");
+    let unbans = audit.lines("unbanned account by GM command");
+    assert_eq!((bans.len(), unbans.len()), (2, 2), "{}", audit.text());
+    let time = bans[0]
+        .rsplit_once(" time=")
+        .unwrap()
+        .1
+        .split(' ')
+        .next()
+        .unwrap()
+        .to_owned();
+    let ip = rowdy_account
+        .last_login_ip
+        .map_or_else(|| "none".to_owned(), |ip| ip.to_string());
+    assert_eq!(
+        bans[0],
+        format!(
+            "event=\"account_ban\" account_id={} account=Rowdy ip={ip} until={} reason=\"market spam\" time={time} by_character_id={director_id} by_character=Director",
+            rowdy_account.id.as_u64(),
+            cs_server::admin::format_unix_utc(until),
+        )
+    );
+    assert!(
+        bans[1].contains(" until=permanent reason=\"repeat offence\" ")
+            && bans[1].ends_with(&format!(" by_character_id={director_id} by_character=Director")),
+        "{}",
+        bans[1]
+    );
+    assert!(
+        unbans[0].starts_with(&format!(
+            "event=\"account_unban\" account_id={} account=Rowdy ",
+            rowdy_account.id.as_u64()
+        )) && unbans[0].ends_with(&format!(" by_character_id={director_id} by_character=Director")),
+        "{}",
+        unbans[0]
+    );
 }

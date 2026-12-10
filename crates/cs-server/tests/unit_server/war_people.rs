@@ -358,7 +358,7 @@ async fn war_087_questions_answers_and_durable_detention() {
     use p::{QuestionOp as Op, WkcCode as Code};
     let _timed = Timed::start("war_087");
     let content = Content::new().part("war", "[question]\ndetain = {zone = 2, area = [4, 4, 4, 4]}\n");
-    let world = World::start_restartable(content, |config| config.limits.rate_chat_burst = 64).await;
+    let world = World::start_restartable(content, |config| config.limits.rate_gm_burst = 64).await;
     let gm = person(&world, "Admin", 1, 1, 1, 100, GmLevel::GameMaster).await;
     let a = person(&world, "Alice", 1, 1, 1, 100, GmLevel::Player).await;
     person(&world, "Offline", 1, 1, 1, 100, GmLevel::Player).await;
@@ -426,9 +426,11 @@ async fn war_087_questions_answers_and_durable_detention() {
     world.end().await;
 }
 
-/// GM-003, WAR-087: every question request a GM (or a player) makes is an audit line as a GM
-/// command is: the caller, the request as the command line it stands for, and its reply code.
-/// A detention leaves its line next to the `release` command's.
+/// GM-003, WAR-087 (Q-1700): every question request a GM (or a player) makes is an audit line
+/// as a GM command is: the caller, the request as the command line it stands for, any reason (a
+/// detention's text, GM-010) and its reply code. GM-010, GM-002: a target of a higher GM level
+/// answers exactly as a character that is offline, and only the audit line says why; a target
+/// of the same level is asked.
 #[tokio::test]
 async fn gm_003_war_087_question_requests_and_detentions_are_audited() {
     use p::{QuestionOp as Op, WkcCode as Code};
@@ -445,7 +447,7 @@ async fn gm_003_war_087_question_requests_and_detentions_are_audited() {
     let release = Content::new()
         .part("war", "[question]\ndetain = {zone = 2, area = [4, 4, 4, 4]}\n")
         .build();
-    let config = World::config(&release, |config| config.limits.rate_chat_burst = 64);
+    let config = World::config(&release, |config| config.limits.rate_gm_burst = 64);
     let harness = Harness::start(config)
         .with_subscriber(audit.subscriber("cs_server::war::questions"))
         .await
@@ -456,8 +458,26 @@ async fn gm_003_war_087_question_requests_and_detentions_are_audited() {
     };
     let gm = person(&world, "Admin", 1, 1, 1, 100, GmLevel::GameMaster).await;
     let a = person(&world, "Alice", 1, 1, 1, 100, GmLevel::Player).await;
+    let chief = person(&world, "Chief", 1, 1, 1, 100, GmLevel::Administrator).await;
+    let peer = person(&world, "Peer", 1, 1, 1, 100, GmLevel::GameMaster).await;
     let (mut admin, _, _) = world.join("Admin", gm).await;
     let (mut alice, _, _) = world.join("Alice", a).await;
+    let (_chief, _, _) = world.join("Chief", chief).await;
+    let (mut peer_bot, _, _) = world.join("Peer", peer).await;
+    // A higher level answers as an offline character; the same level is asked.
+    question(&admin, Op::Ask, Some("Chief"), Some("are you there?"));
+    assert_eq!(
+        question_reply(&mut admin, Op::Status).await.code,
+        Some(Code::Offline)
+    );
+    question(&admin, Op::Detain, Some("Chief"), None);
+    assert_eq!(
+        question_reply(&mut admin, Op::Status).await.code,
+        Some(Code::Offline)
+    );
+    question(&admin, Op::Ask, Some("Peer"), Some("are you there?"));
+    assert_eq!(question_reply(&mut admin, Op::Status).await.code, Some(Code::Ok));
+    question_reply(&mut peer_bot, Op::Asked).await;
 
     question(&alice, Op::Status, None, None);
     question_reply(&mut alice, Op::Status).await;
@@ -471,9 +491,9 @@ async fn gm_003_war_087_question_requests_and_detentions_are_audited() {
     question_reply(&mut alice, Op::Asked).await;
     question(&alice, Op::Answer, None, Some("sorry"));
     question_reply(&mut admin, Op::Answered).await;
-    question(&admin, Op::Detain, Some("Alice"), None);
+    question(&admin, Op::Detain, Some("Alice"), Some(" spamming the market "));
     assert_eq!(question_reply(&mut admin, Op::Status).await.code, Some(Code::Ok));
-    drop((admin, alice));
+    drop((admin, alice, _chief, peer_bot));
     world.end().await;
 
     let text = audit.text();
@@ -482,9 +502,19 @@ async fn gm_003_war_087_question_requests_and_detentions_are_audited() {
         .filter_map(|line| line.split_once("GM question ").map(|(_, fields)| fields))
         .collect();
     let (admin_id, alice_id) = (gm.0, a.0);
+    let above = "audit_reason=\"target GM level 3 exceeds caller GM level 2\"";
     assert_eq!(
         lines,
         [
+            format!(
+                "event=\"gm_command\" character_id={admin_id} character=Admin command=\"question ask Chief are you there?\" ok=false result=offline {above}"
+            ),
+            format!(
+                "event=\"gm_command\" character_id={admin_id} character=Admin command=\"question detain Chief\" ok=false result=offline {above}"
+            ),
+            format!(
+                "event=\"gm_command\" character_id={admin_id} character=Admin command=\"question ask Peer are you there?\" ok=true result=ok"
+            ),
             format!(
                 "event=\"gm_command\" character_id={alice_id} character=Alice command=\"question status\" ok=false result=not_allowed"
             ),
@@ -495,7 +525,7 @@ async fn gm_003_war_087_question_requests_and_detentions_are_audited() {
                 "event=\"gm_command\" character_id={admin_id} character=Admin command=\"question ask Alice why the spam?\" ok=true result=ok"
             ),
             format!(
-                "event=\"gm_command\" character_id={admin_id} character=Admin command=\"question detain Alice\" ok=true result=ok"
+                "event=\"gm_command\" character_id={admin_id} character=Admin command=\"question detain Alice spamming the market\" ok=true result=ok reason=\"spamming the market\""
             ),
         ],
         "{text}"
@@ -510,7 +540,7 @@ async fn war_087_an_unanswered_question_times_out_on_the_war_clock() {
     use p::{QuestionOp as Op, WkcCode as Code};
     let _timed = Timed::start("war_087_timeout");
     let content = Content::new().part("war", "[question]\ndetain = {zone = 2, area = [4, 4, 4, 4]}\n");
-    let world = World::start_with(content, |config| config.limits.rate_chat_burst = 64).await;
+    let world = World::start_with(content, |config| config.limits.rate_gm_burst = 64).await;
     let gm = person(&world, "Admin", 1, 1, 1, 100, GmLevel::GameMaster).await;
     let a = person(&world, "Alice", 1, 1, 1, 100, GmLevel::Player).await;
     let (mut admin, admin_entity, _) = world.join("Admin", gm).await;
@@ -538,4 +568,214 @@ async fn war_087_an_unanswered_question_times_out_on_the_war_clock() {
     );
     drop((admin, alice));
     world.end().await;
+}
+
+/// The `Question` replies among `messages`: each one's code and count.
+fn question_codes(messages: &[S]) -> Vec<(Option<p::WkcCode>, Option<u16>)> {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            S::Question(reply) => Some((reply.code, reply.count)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// What a speaker's lines came to: the accepted texts and the refusals, in order.
+fn chat_lines(messages: &[S]) -> Vec<Result<String, p::ChatFailReason>> {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            S::ChatReceive(line) => Some(Ok(line.text.clone())),
+            S::ChatFail(fail) => Some(Err(fail.reason)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn say(bot: &Bot, text: &str) {
+    bot.send_chat(p::ChatSend {
+        channel: p::ChatChannel::Say,
+        to: None,
+        text: text.to_owned(),
+    })
+    .unwrap();
+}
+
+/// A world with questions on and the default chat bucket (2 a second, burst 5; LIM-011).
+async fn question_world(gm_burst: u32) -> World {
+    let content = Content::new().part("war", "[question]\ndetain = {zone = 2, area = [4, 4, 4, 4]}\n");
+    World::start_with(content, |config| config.limits.rate_gm_burst = gm_burst).await
+}
+
+/// MSG-031, LIM-011, MSG-032 (Q-1705): a player's `Question` stays class chat. It spends the
+/// chat bucket that `ChatSend` spends; past the bucket it is dropped with no reply, and a line
+/// said then is answered `rate_limited`. Refilled on the limits clock, the bucket answers again.
+#[tokio::test]
+async fn msg_031_lim_011_q_1705_a_players_question_spends_the_chat_bucket_and_is_dropped_without_a_reply() {
+    use p::{QuestionOp as Op, WkcCode as Code};
+    let _timed = Timed::start("msg_031_player");
+    let world = question_world(400).await;
+    let burst = world.server().config().limits.rate_chat_burst;
+    assert_eq!(burst, 5);
+    let a = person(&world, "Alice", 1, 1, 1, 100, GmLevel::Player).await;
+    let (mut alice, entity, _) = world.join("Alice", a).await;
+    // The chat reply interval runs on Tokio's clock; the bucket on the limits clock.
+    tokio::time::pause();
+    for _ in 0..burst + 2 {
+        question(&alice, Op::Status, None, None);
+    }
+    let answered = question_codes(&zone_barrier(&mut alice, entity).await);
+    assert_eq!(
+        answered,
+        vec![(Some(Code::NotAllowed), None); burst as usize],
+        "the two past the burst get no reply"
+    );
+    say(&alice, "after the questions");
+    assert_eq!(
+        chat_lines(&zone_barrier(&mut alice, entity).await),
+        [Err(p::ChatFailReason::RateLimited)],
+        "the questions spent the chat bucket"
+    );
+    world.advance(Duration::from_secs(1)).await.unwrap();
+    question(&alice, Op::Status, None, None);
+    assert_eq!(
+        question_codes(&zone_barrier(&mut alice, entity).await),
+        [(Some(Code::NotAllowed), None)]
+    );
+    tokio::time::resume();
+    drop(alice);
+    world.end().await;
+}
+
+/// MSG-031, LIM-011 (Q-1705): a GM's `Question` counts as class gm. More questions than the chat
+/// burst are all answered and leave the GM's chat tokens whole; with the chat bucket spent, its
+/// questions are still answered.
+#[tokio::test]
+async fn msg_031_lim_011_q_1705_a_gms_question_spends_the_gm_bucket_not_the_chat_tokens() {
+    use p::{QuestionOp as Op, WkcCode as Code};
+    let _timed = Timed::start("msg_031_gm");
+    let world = question_world(400).await;
+    let burst = world.server().config().limits.rate_chat_burst;
+    let gm = person(&world, "Admin", 1, 1, 1, 100, GmLevel::GameMaster).await;
+    let (mut admin, entity, _) = world.join("Admin", gm).await;
+    tokio::time::pause();
+    for _ in 0..2 * burst {
+        question(&admin, Op::Status, None, None);
+    }
+    assert_eq!(
+        question_codes(&zone_barrier(&mut admin, entity).await),
+        vec![(Some(Code::Ok), Some(0)); 2 * burst as usize]
+    );
+    // The chat bucket is whole: the burst of lines is said, and only the one past it refused.
+    for line in 0..=burst {
+        say(&admin, &format!("line {line}"));
+    }
+    let lines = chat_lines(&zone_barrier(&mut admin, entity).await);
+    let said: Vec<_> = lines.iter().filter(|line| line.is_ok()).cloned().collect();
+    let expected: Vec<_> = (0..burst).map(|line| Ok(format!("line {line}"))).collect();
+    assert_eq!(said, expected, "{lines:?}");
+    assert_eq!(lines.len(), expected.len() + 1, "{lines:?}");
+    assert!(lines.contains(&Err(p::ChatFailReason::RateLimited)), "{lines:?}");
+    // With the chat bucket spent, questions are still answered.
+    question(&admin, Op::Status, None, None);
+    assert_eq!(
+        question_codes(&zone_barrier(&mut admin, entity).await),
+        [(Some(Code::Ok), Some(0))]
+    );
+    tokio::time::resume();
+    drop(admin);
+    world.end().await;
+}
+
+/// GM-013, MSG-031, MSG-032 (Q-1705): a GM's `Question` over the GM bucket is not dropped
+/// silently. It does not run; a request gets GM-013's audit line and the answer `Question {
+/// status }` with `too_soon` (the code standing for `rate limited`), at most once a second, an
+/// interval it shares with GM commands over the bucket. A GM's `answer` over it gets neither.
+/// Refilled on the limits clock, the bucket lets a question run again.
+#[tokio::test]
+async fn gm_013_msg_031_q_1705_a_gms_question_over_the_gm_bucket_answers_rate_limited_and_is_audited() {
+    use p::{QuestionOp as Op, WkcCode as Code};
+    let _timed = Timed::start("gm_013_question");
+    // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::gm_013_msg_031_q_1705_a_gms_question_over_the_gm_bucket_answers_rate_limited_and_is_audited"
+    )) {
+        return;
+    }
+    use tracing::instrument::WithSubscriber as _;
+    let audit = super::gm_commands::Audit::default();
+    let release = Content::new()
+        .part("war", "[question]\ndetain = {zone = 2, area = [4, 4, 4, 4]}\n")
+        .build();
+    let config = World::config(&release, |config| {
+        config.limits.rate_gm_per_sec = 1;
+        config.limits.rate_gm_burst = 5;
+    });
+    let harness = Harness::start(config)
+        .with_subscriber(audit.subscriber_under("cs_server"))
+        .await
+        .unwrap();
+    let world = World {
+        harness,
+        _release: release,
+    };
+    let gm = person(&world, "Admin", 1, 1, 1, 100, GmLevel::GameMaster).await;
+    let (mut admin, entity, _) = world.join("Admin", gm).await;
+    // The answer interval runs on Tokio's clock; the bucket on the limits clock.
+    tokio::time::pause();
+    let limited = (Some(Code::TooSoon), None);
+    for _ in 0..6 {
+        question(&admin, Op::Status, None, None);
+    }
+    question(&admin, Op::Ask, Some("Nobody"), Some("where"));
+    let mut expected = vec![(Some(Code::Ok), Some(0)); 5];
+    expected.push(limited);
+    assert_eq!(
+        question_codes(&zone_barrier(&mut admin, entity).await),
+        expected,
+        "the burst runs, the first over it is answered, the next within the second is not"
+    );
+    // A GM command over the bucket within that second is audited but not answered either, and
+    // a GM's `answer` over it gets no reply.
+    admin.gm_command("where").unwrap();
+    question(&admin, Op::Answer, None, Some("late"));
+    let quiet = zone_barrier(&mut admin, entity).await;
+    assert!(
+        !quiet.iter().any(|m| matches!(m, S::Question(_) | S::GmResult(_))),
+        "{quiet:?}"
+    );
+    // A second later the answer comes again; the bucket is still empty.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    question(&admin, Op::Ask, Some("Nobody"), Some("where"));
+    assert_eq!(question_codes(&zone_barrier(&mut admin, entity).await), [limited]);
+    // Refilled by a second on the limits clock, the bucket lets one question run.
+    world.advance(Duration::from_secs(1)).await.unwrap();
+    question(&admin, Op::Ask, Some("Nobody"), Some("where"));
+    assert_eq!(
+        question_codes(&zone_barrier(&mut admin, entity).await),
+        [(Some(Code::NotFound), None)]
+    );
+    tokio::time::resume();
+    drop(admin);
+    world.end().await;
+
+    let id = gm.0;
+    let line = |command: &str, ok: bool, result: &str| {
+        format!(
+            "event=\"gm_command\" character_id={id} character=Admin command={command:?} ok={ok} result={result}"
+        )
+    };
+    let mut expected = vec![line("question status", true, "ok"); 5];
+    expected.push(line("question status", false, "rate limited"));
+    expected.push(line("question ask Nobody where", false, "rate limited"));
+    expected.push(line("question ask Nobody where", false, "rate limited"));
+    expected.push(line("question ask Nobody where", false, "not_found"));
+    assert_eq!(audit.lines("GM question"), expected, "{}", audit.text());
+    let commands = audit.lines("GM command");
+    assert!(
+        commands.len() == 1 && commands[0].starts_with(&line("where", false, "rate limited")),
+        "{commands:?}"
+    );
 }

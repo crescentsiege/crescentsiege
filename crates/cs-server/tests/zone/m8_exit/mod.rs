@@ -1110,12 +1110,12 @@ impl Session<'_> {
             .0;
         self.a_balance.money = self.a_balance.money - a_money + b_money;
         self.b_balance.money = self.b_balance.money - b_money + a_money;
-        for (kind, from, to, item, amount) in [
-            ("trade_out", A, B, a_item, a_money),
-            ("trade_in", B, A, b_item, b_money),
-        ] {
-            self.audit.transfer(kind, from, to, Some(item), 0);
-            self.audit.transfer(kind, from, to, None, amount);
+        // ISV-110 (Q-1700): `trade_out` for the giver and `trade_in` for the receiver of each.
+        for (from, to, item, amount) in [(A, B, a_item, a_money), (B, A, b_item, b_money)] {
+            for kind in ["trade_out", "trade_in"] {
+                self.audit.transfer(kind, from, to, Some(item), 0);
+                self.audit.transfer(kind, from, to, None, amount);
+            }
         }
         self.check("trade commit").await;
     }

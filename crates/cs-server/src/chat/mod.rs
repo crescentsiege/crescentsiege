@@ -1,7 +1,7 @@
 //! World chat and its character- and connection-scoped limits (WLD-040, LIM-013).
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use cs_formats::strings::player::TextLimits;
@@ -40,20 +40,22 @@ pub(crate) struct WorldChat {
     limits: Mutex<CharacterLimits>,
     /// LIM-013: `[limits] chat_duplicate_window`; zero turns the duplicate check off (Q-1402).
     repeat_window: Duration,
+    /// GM-002, GM-010: the world's stored mutes as they run.
+    mutes: Arc<crate::war::moderation::MuteBook>,
 }
 
 #[derive(Default)]
 struct CharacterLimits {
-    mutes: HashMap<CharId, (Instant, Duration)>,
     recent: HashMap<CharId, VecDeque<ChatSend>>,
     expirations: VecDeque<(Instant, CharId)>,
 }
 
 impl WorldChat {
-    pub(crate) fn new(repeat_window: Duration) -> Self {
+    pub(crate) fn new(repeat_window: Duration, mutes: Arc<crate::war::moderation::MuteBook>) -> Self {
         Self {
             limits: Mutex::default(),
             repeat_window,
+            mutes,
         }
     }
 
@@ -61,26 +63,8 @@ impl WorldChat {
         self.limits.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn mute(&self, id: CharId, minutes: u32) {
-        let mut state = self.limits();
-        let now = Instant::now();
-        state
-            .mutes
-            .retain(|_, (start, length)| now.duration_since(*start) < *length);
-        if minutes == 0 {
-            state.mutes.remove(&id);
-        } else {
-            state
-                .mutes
-                .insert(id, (now, Duration::from_secs(u64::from(minutes) * 60)));
-        }
-    }
-
     pub(crate) fn muted(&self, id: CharId) -> bool {
-        self.limits()
-            .mutes
-            .get(&id)
-            .is_some_and(|&(start, length)| start.elapsed() < length)
+        self.mutes.muted(id)
     }
 
     fn repeated(&self, id: CharId, line: &ChatSend) -> bool {
@@ -125,15 +109,24 @@ pub(crate) struct RateReply(Option<Instant>);
 
 impl RateReply {
     pub(crate) fn limited(&mut self, ctx: &WorldContext<'_>) -> bool {
+        if !self.due() {
+            return true;
+        }
+        fail(ctx, ChatFailReason::RateLimited)
+    }
+
+    /// Whether a rate-limit reply may go now (at most one a second, on Tokio's clock); taking it
+    /// starts the next second.
+    pub(crate) fn due(&mut self) -> bool {
         let now = Instant::now();
         if self
             .0
             .is_some_and(|last| now.duration_since(last) < REPLY_INTERVAL)
         {
-            return true;
+            return false;
         }
         self.0 = Some(now);
-        fail(ctx, ChatFailReason::RateLimited)
+        true
     }
 
     pub(crate) async fn send(

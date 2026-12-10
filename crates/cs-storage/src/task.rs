@@ -429,8 +429,11 @@ impl StorageHandle {
         )
     }
 
-    pub fn purge_expired(&self) -> Result<StorageReply<PurgeReport>, EnqueueError> {
-        self.enqueue(StorageOp::PurgeExpired, StorageReplySender::PurgeReport)
+    /// One bounded batch of CHA-004's purge: at most `limit` characters and `limit` name holds
+    /// (OPS-033). Send the next batch after the reply, so the writes queued meanwhile run
+    /// between batches.
+    pub fn purge_expired(&self, limit: u32) -> Result<StorageReply<PurgeReport>, EnqueueError> {
+        self.enqueue(StorageOp::PurgeExpired { limit }, StorageReplySender::PurgeReport)
     }
 
     pub fn rename_character(
@@ -737,6 +740,15 @@ impl StorageHandle {
     /// writes queued meanwhile run between batches.
     pub fn prune_item_log(&self, before: i64, limit: u32) -> Result<StorageReply<i64>, EnqueueError> {
         self.enqueue(StorageOp::PruneItemLog { before, limit }, StorageReplySender::I64)
+    }
+
+    /// Deletes at most `limit` `social_pending` rows older than `before` in one storage
+    /// operation; the reply is how many went (`social.pending_days`, OPS-033).
+    pub fn prune_social_pending(&self, before: i64, limit: u32) -> Result<StorageReply<i64>, EnqueueError> {
+        self.enqueue(
+            StorageOp::PruneSocialPending { before, limit },
+            StorageReplySender::I64,
+        )
     }
 
     pub fn world_request(
@@ -1389,7 +1401,7 @@ fn execute_op<S: Storage>(storage: &S, op: &StorageOp) -> Result<StorageOutput, 
         StorageOp::RestoreCharacter { id, target_slot } => storage
             .restore_character(*id, *target_slot)
             .map(StorageOutput::Character),
-        StorageOp::PurgeExpired => storage.purge_expired().map(StorageOutput::PurgeReport),
+        StorageOp::PurgeExpired { limit } => storage.purge_expired(*limit).map(StorageOutput::PurgeReport),
         StorageOp::RenameCharacter { id, new_name } => storage
             .rename_character(*id, new_name)
             .map(StorageOutput::Character),
@@ -1474,6 +1486,9 @@ fn execute_op<S: Storage>(storage: &S, op: &StorageOp) -> Result<StorageOutput, 
         }
         StorageOp::PruneItemLog { before, limit } => storage
             .prune_item_log(*before, *limit)
+            .map(|deleted| StorageOutput::I64(i64::try_from(deleted).unwrap_or(i64::MAX))),
+        StorageOp::PruneSocialPending { before, limit } => storage
+            .prune_social_pending(*before, *limit)
             .map(|deleted| StorageOutput::I64(i64::try_from(deleted).unwrap_or(i64::MAX))),
         StorageOp::World(request) => storage.world_request(request).map(StorageOutput::World),
         StorageOp::KvGet { key } => storage.kv_get(key).map(StorageOutput::OptString),
@@ -1562,7 +1577,9 @@ enum StorageOp {
         id: CharId,
         target_slot: Option<u8>,
     },
-    PurgeExpired,
+    PurgeExpired {
+        limit: u32,
+    },
     RenameCharacter {
         id: CharId,
         new_name: String,
@@ -1620,6 +1637,10 @@ enum StorageOp {
         entries: Vec<ItemLogEntry>,
     },
     PruneItemLog {
+        before: i64,
+        limit: u32,
+    },
+    PruneSocialPending {
         before: i64,
         limit: u32,
     },
@@ -1696,7 +1717,7 @@ impl StorageOp {
             Self::CommitItemTransfer { .. } => OrderKey::ItemTransfer,
             Self::WorldVariables(_) => OrderKey::Global,
             Self::AppendItemLog { .. } => OrderKey::Global,
-            Self::PruneItemLog { .. } => OrderKey::Global,
+            Self::PruneItemLog { .. } | Self::PruneSocialPending { .. } => OrderKey::Global,
             Self::World(request) => match request {
                 crate::world::WorldRequest::Rename(rename) => rename
                     .payment
@@ -1726,7 +1747,9 @@ impl StorageOp {
                 OrderKey::Kv(key.clone())
             }
 
-            Self::ListAccounts | Self::ListAllCharacters { .. } | Self::PurgeExpired => OrderKey::Global,
+            Self::ListAccounts | Self::ListAllCharacters { .. } | Self::PurgeExpired { .. } => {
+                OrderKey::Global
+            }
         }
     }
 
@@ -1752,7 +1775,7 @@ impl StorageOp {
             Self::NameAvailable { .. } => "name_available",
             Self::DeleteCharacter { .. } => "delete_character",
             Self::RestoreCharacter { .. } => "restore_character",
-            Self::PurgeExpired => "purge_expired",
+            Self::PurgeExpired { .. } => "purge_expired",
             Self::RenameCharacter { .. } => "rename_character",
             Self::MoveCharacter { .. } => "move_character",
             Self::SaveCharacterState { .. } => "save_character_state",
@@ -1780,6 +1803,7 @@ impl StorageOp {
             Self::CommitItemTransfer { .. } => "commit_item_transfer",
             Self::AppendItemLog { .. } => "append_item_log",
             Self::PruneItemLog { .. } => "prune_item_log",
+            Self::PruneSocialPending { .. } => "prune_social_pending",
             Self::World(_) => "world_request",
             Self::KvGet { .. } => "kv_get",
             Self::KvSet { .. } => "kv_set",
@@ -1811,7 +1835,7 @@ impl StorageOp {
             | Self::CommitItemTransfer { .. }
             | Self::LoadServiceSecret { .. } => false,
             Self::AppendItemLog { .. } => true,
-            Self::PruneItemLog { .. } => true,
+            Self::PruneItemLog { .. } | Self::PruneSocialPending { .. } => true,
             Self::World(request) => request.is_write(),
             Self::GetAccountByName { .. }
             | Self::GetAccountWithHashByName { .. }
@@ -1834,7 +1858,7 @@ impl StorageOp {
             | Self::CreateCharacter { .. }
             | Self::DeleteCharacter { .. }
             | Self::RestoreCharacter { .. }
-            | Self::PurgeExpired
+            | Self::PurgeExpired { .. }
             | Self::RenameCharacter { .. }
             | Self::MoveCharacter { .. }
             | Self::SaveCharacterState { .. }
@@ -1932,7 +1956,7 @@ impl fmt::Debug for StorageOp {
                 .field("id", id)
                 .field("target_slot", target_slot)
                 .finish(),
-            Self::PurgeExpired => f.write_str("PurgeExpired"),
+            Self::PurgeExpired { .. } => f.write_str("PurgeExpired"),
             Self::RenameCharacter { id, new_name } => f
                 .debug_struct("RenameCharacter")
                 .field("id", id)
@@ -1965,6 +1989,7 @@ impl fmt::Debug for StorageOp {
             Self::CommitItemTransfer { .. } => f.write_str("CommitItemTransfer"),
             Self::AppendItemLog { .. } => f.write_str("AppendItemLog"),
             Self::PruneItemLog { .. } => f.write_str("PruneItemLog"),
+            Self::PruneSocialPending { .. } => f.write_str("PruneSocialPending"),
             Self::World(_) => f.write_str("World"),
             Self::KvGet { key } => f.debug_struct("KvGet").field("key", key).finish(),
             Self::KvSet { key, .. } => f.debug_struct("KvSet").field("key", key).finish(),

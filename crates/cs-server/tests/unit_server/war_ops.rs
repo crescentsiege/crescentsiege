@@ -64,12 +64,18 @@ async fn war_115_every_war_command_at_and_below_its_level() {
         .storage()
         .world_request(WorldRequest::Moderation(m::Request {
             world: WORLD,
-            action: m::Action::Detain(m::Detention {
-                character: ids[0],
-                zone: 1,
-                position: [4.0, 0.0, 4.0],
-                heading: 0.0,
-            }),
+            action: m::Action::Detain(
+                m::Detention {
+                    character: ids[0],
+                    zone: 1,
+                    position: [4.0, 0.0, 4.0],
+                    heading: 0.0,
+                },
+                m::Stamp {
+                    since: 0,
+                    author: "Warden".into(),
+                },
+            ),
         }))
         .unwrap()
         .await

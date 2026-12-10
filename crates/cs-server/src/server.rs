@@ -865,6 +865,20 @@ impl Server {
             .await
     }
 
+    /// Holds (`true`) or releases (`false`) the announcement of zone changes: while held, a
+    /// world session leaves a zone change its zone has made unannounced, so the character stays
+    /// between zones (no `ZoneChange` sent) until the next request after the release. Gives
+    /// the previous setting; false without a simulation.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn test_hold_zone_changes(&self, held: bool) -> bool {
+        self.simulation.as_ref().is_some_and(|simulation| {
+            simulation
+                .hold_zone_changes
+                .swap(held, std::sync::atomic::Ordering::SeqCst)
+        })
+    }
+
     /// WAR-042 (Q-1671) race gates: closes or opens (`Some`) the gate that holds war kill
     /// awards' offline writes and the gate that holds character selections, then gives the
     /// offline writes waiting, the offline writes finished and the selections waiting.

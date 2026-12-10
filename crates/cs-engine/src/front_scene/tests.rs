@@ -1,17 +1,21 @@
-use std::{collections::BTreeMap, fs, path::Path, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, time::Duration};
+#[cfg(feature = "gpu")]
+use std::{fs, path::Path, sync::Arc};
 
+#[cfg(feature = "gpu")]
 use cs_pack_core::Limits;
+#[cfg(feature = "gpu")]
 use cs_platform::{config::Registry, window::PixelSize};
 use cs_profile::engine::front::CameraPath;
-use cs_render::{
-    GpuDevice, OffscreenTarget, RenderSettings,
-    shading::{Light, LightKind},
-};
+use cs_render::shading::{Light, LightKind};
+#[cfg(feature = "gpu")]
+use cs_render::{GpuDevice, OffscreenTarget, RenderSettings};
 use glam::Vec3;
 
-use super::{
-    SelectCamera, SelectDescriptor, SelectScene, SelectVideo, SlotSummary, presentation::SelectZone,
-};
+use super::{SelectCamera, SelectDescriptor, presentation::SelectZone};
+#[cfg(feature = "gpu")]
+use super::{SelectScene, SelectVideo, SlotSummary};
+#[cfg(feature = "gpu")]
 use crate::assets::{Assets, RuntimeProfile, supported_formats};
 
 const SLOTS: &str = "
@@ -301,6 +305,7 @@ fn t_gst_09_spot_at_30_and_144_fps_and_renderer_light_order() {
     assert!(matches!(lights[2].kind, LightKind::Spot { .. }));
 }
 
+#[cfg(feature = "gpu")]
 #[test] // Q-304: the authored directional lights contribute their summed ambient.
 fn t_gst_09_select_scene_uses_both_authored_ambient_lights() {
     use cs_render::{
@@ -393,21 +398,27 @@ fn t_gst_09_select_scene_uses_both_authored_ambient_lights() {
     assert_eq!(center[3], 255);
 }
 
+#[cfg(feature = "gpu")]
 const SCENE_ID: &str = "profile/front/scenes/select.toml";
+#[cfg(feature = "gpu")]
 const BACKDROP_ID: &str = "profile/front/scenes/backdrop.toml";
+#[cfg(feature = "gpu")]
 const OPENING_ID: &str = "profile/front/camera/opening.toml";
 
+#[cfg(feature = "gpu")]
 fn write(root: &Path, id: &str, text: &str) {
     let path = root.join(id);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, text).unwrap();
 }
 
+#[cfg(feature = "gpu")]
 fn append(root: &Path, id: &str, text: &str) {
     let prefix = fs::read_to_string(root.join(id)).unwrap();
     write(root, id, &format!("{prefix}\n{text}"));
 }
 
+#[cfg(feature = "gpu")]
 fn fixture(root: &Path) {
     cs_testdata::generate_with_looks(root).unwrap();
     let hero_id = "characters/hero/hero.cschr";
@@ -583,6 +594,7 @@ fn fixture(root: &Path) {
     );
 }
 
+#[cfg(feature = "gpu")]
 #[test]
 fn t_aud_063_select_camera_runs_sound_areas_on_the_host_mixer() {
     use cs_audio::{
@@ -688,6 +700,7 @@ set = 0
 }
 
 // T-GST-10 model/clip half and T-ENT-17 select-scene images via the production entry point.
+#[cfg(feature = "gpu")]
 #[test]
 fn t_gst_088_only_in_view_slot_characters_cast_shadows() {
     let folder = tempfile::tempdir().unwrap();
@@ -880,11 +893,14 @@ fn t_gst_088_only_in_view_slot_characters_cast_shadows() {
 }
 
 /// The capture assets' board bundle, whose mesh part draws [`BOARDS_MESH`].
+#[cfg(feature = "gpu")]
 const BOARDS: &str = "fx/boards.cseffect";
+#[cfg(feature = "gpu")]
 const BOARDS_MESH: &str = "meshes/shape_banner.glb";
 
 /// The slot fixture with item 1002, a blade whose weapon glow (effect row 2, with `row` added to it) shows
 /// [`BOARDS`].
+#[cfg(feature = "gpu")]
 fn weapon_glow_assets(row: &str) -> (tempfile::TempDir, Assets, cs_render::RenderOptions) {
     armed_assets(|root| {
         write(
@@ -903,6 +919,7 @@ fn weapon_glow_assets(row: &str) -> (tempfile::TempDir, Assets, cs_render::Rende
 
 /// The slot fixture with [`BOARDS`] and item 1002, a blade with the item columns `setup` writes its assets for and
 /// returns.
+#[cfg(feature = "gpu")]
 fn armed_assets(
     setup: impl FnOnce(&Path) -> String,
 ) -> (tempfile::TempDir, Assets, cs_render::RenderOptions) {
@@ -939,6 +956,7 @@ fn armed_assets(
 }
 
 /// The select scene with one created slot wearing `equipment`.
+#[cfg(feature = "gpu")]
 fn armed_scene(
     assets: &mut Assets,
     options: cs_render::RenderOptions,
@@ -960,6 +978,7 @@ fn armed_scene(
 }
 
 // GST-120: a create preview placed after the scene was loaded gets its weapon glow loaded into the scene's effects.
+#[cfg(feature = "gpu")]
 #[test]
 fn t_gst_120_create_preview_with_weapon_glow_loads_its_effects() {
     let (_folder, mut assets, options) = weapon_glow_assets("");
@@ -987,6 +1006,7 @@ fn t_gst_120_create_preview_with_weapon_glow_loads_its_effects() {
 /// no `preload` loads on the pool, and the character attaches it once the glow, the bundle it shows and that
 /// bundle's mesh are ready. Before, `add_characters` read and parsed them on the frame thread; with the glow's load
 /// still running the attachment now waits instead of failing.
+#[cfg(feature = "gpu")]
 #[test]
 fn eng_067_a_hosted_scene_attaches_a_weapon_glow_once_its_assets_are_ready() {
     use std::sync::RwLock;
@@ -1083,9 +1103,11 @@ fn eng_067_a_hosted_scene_attaches_a_weapon_glow_once_its_assets_are_ready() {
 }
 
 /// The effect plug item 1002 wears: one entry showing [`BOARDS`] on joint 0.
+#[cfg(feature = "gpu")]
 const EFFECT_PLUG: &str = "fx/aura.csfxplug";
 
 /// The slot fixture with item 1002, a blade whose effect plug [`EFFECT_PLUG`] shows [`BOARDS`].
+#[cfg(feature = "gpu")]
 fn effect_plug_assets() -> (tempfile::TempDir, Assets, cs_render::RenderOptions) {
     armed_assets(|root| {
         write(
@@ -1098,6 +1120,7 @@ fn effect_plug_assets() -> (tempfile::TempDir, Assets, cs_render::RenderOptions)
 }
 
 /// The created slot character of `assets` wearing item 1002.
+#[cfg(feature = "gpu")]
 fn armed_preview(assets: &mut Assets, options: cs_render::RenderOptions) -> crate::scene::Object {
     let size = PixelSize::new(96, 72);
     let video = SelectVideo {
@@ -1110,6 +1133,7 @@ fn armed_preview(assets: &mut Assets, options: cs_render::RenderOptions) -> crat
 }
 
 /// Zone 1 of the fixture, its effects able to load on `pool` once hosted (ENG-067).
+#[cfg(feature = "gpu")]
 fn pooled_world(
     assets: &mut Assets,
     pool: &crate::tasks::TaskPool,
@@ -1141,6 +1165,7 @@ fn pooled_world(
 }
 
 /// Makes `assets` read the mesh `id` only while nobody holds the returned lock for writing.
+#[cfg(feature = "gpu")]
 fn gate_mesh(assets: &mut Assets, id: &'static str) -> Arc<std::sync::RwLock<()>> {
     use cs_pack_core::AssetKind;
 
@@ -1161,6 +1186,7 @@ fn gate_mesh(assets: &mut Assets, id: &'static str) -> Arc<std::sync::RwLock<()>
     gate
 }
 
+#[cfg(feature = "gpu")]
 fn character(object: &mut crate::scene::Object) -> &mut crate::scene::Character {
     match &mut object.preview {
         crate::scene::Preview::Character(character) => character,
@@ -1171,6 +1197,7 @@ fn character(object: &mut crate::scene::Object) -> &mut crate::scene::Character 
 /// ENG-067 (FXR-100) for a character's effect plug: in a hosted world scene the plug a worn item names is read and
 /// parsed on the pool, and the character attaches it only once the plug and the bundle it shows are loaded, with
 /// that bundle's mesh resident. While the plug's load runs the attachment waits instead of failing.
+#[cfg(feature = "gpu")]
 #[test]
 fn eng_067_a_hosted_scene_attaches_an_effect_plug_once_its_assets_are_ready() {
     use crate::tasks::{PoolConfig, TaskPool};
@@ -1216,6 +1243,7 @@ fn eng_067_a_hosted_scene_attaches_an_effect_plug_once_its_assets_are_ready() {
 /// ENG-067 (Q-1641) for the effect an effect plug shows: once the plug is loaded, its bundle loads on the pool and
 /// the effect starts, with its clock at 0, only once the bundle's mesh is resident; while the mesh loads the
 /// character attaches nothing.
+#[cfg(feature = "gpu")]
 #[test]
 fn eng_067_a_plug_effect_starts_once_its_meshes_are_resident() {
     use cs_render::MeshLoadState;
@@ -1261,6 +1289,7 @@ fn eng_067_a_plug_effect_starts_once_its_meshes_are_resident() {
 
 /// `resolver` with `id` declared as a character plug instead of its own kind, as a package whose manifest names
 /// the asset wrongly would.
+#[cfg(feature = "gpu")]
 fn redeclared_as_plug(resolver: &cs_pack_core::Resolver, id: &str) -> cs_pack_core::Resolver {
     use cs_pack_core::{AssetKind, PackageAsset, PackageBuilder, Resolver, Role};
 
@@ -1303,6 +1332,7 @@ fn redeclared_as_plug(resolver: &cs_pack_core::Resolver, id: &str) -> cs_pack_co
 /// kind fails on the pool as it does when read on the frame thread, with the same error and before its bytes are
 /// read, so it never parses as an effect asset. The character attaches none of its effect plugs, the failure is
 /// reported once, and a failed plug's bundle is never loaded.
+#[cfg(feature = "gpu")]
 #[test]
 fn eng_056_a_wrong_kind_effect_plug_fails_on_the_pool_as_on_the_frame_thread() {
     use crate::tasks::{PoolConfig, TaskPool};
@@ -1354,6 +1384,7 @@ fn eng_056_a_wrong_kind_effect_plug_fails_on_the_pool_as_on_the_frame_thread() {
 // ZON-094: the character-selection scene loads its zone row without the row's `preload` list,
 // which a world entry of the same row loads and holds. (It posts no arrival notice either: the
 // select screen has no HUD, which is where the notice lives.)
+#[cfg(feature = "gpu")]
 #[test]
 fn zon_094_select_scene_loads_the_zone_row_without_its_preloads() {
     use cs_formats::texture::{
@@ -1450,17 +1481,22 @@ fn zon_094_select_scene_loads_the_zone_row_without_its_preloads() {
 
 /// An effect bundle of one particle part whose emitter emits one long-lived particle each time it is advanced, even
 /// by no time (an emit interval of 0).
+#[cfg(feature = "gpu")]
 const EMITTER: &str = "fx/emitter.cseffect";
 /// The effects-table row showing [`EMITTER`].
+#[cfg(feature = "gpu")]
 const EMITTER_ROW: u32 = 9;
 /// The effect plug item 1002 wears: one entry showing [`EMITTER`] on joint 0.
+#[cfg(feature = "gpu")]
 const EMITTER_PLUG: &str = "fx/emitter.csfxplug";
 
 /// An item worn on the back that shows the fixture's cloth cloak.
+#[cfg(feature = "gpu")]
 const CLOTH_CLOAK: u32 = 2003;
 
 /// The slot fixture with item 1002, a blade whose effect plug [`EMITTER_PLUG`] shows [`EMITTER`], also effect row
 /// [`EMITTER_ROW`], and item [`CLOTH_CLOAK`].
+#[cfg(feature = "gpu")]
 fn emitter_assets() -> (tempfile::TempDir, Assets, cs_render::RenderOptions) {
     use cs_formats::{
         effect::{self, Effect, EffectPart, EmitKind, PartCommon, PartKind, ParticlePart},
@@ -1545,6 +1581,7 @@ fn emitter_assets() -> (tempfile::TempDir, Assets, cs_render::RenderOptions) {
 
 /// What a frame of the selection scene advances: the zone's progress and its point effect's state (with a zone),
 /// and the slot character's attached effect clocks and random draws and its cloaks.
+#[cfg(feature = "gpu")]
 #[derive(Debug, Clone, PartialEq)]
 struct SelectProgress {
     zone: Option<(f64, u64)>,
@@ -1554,6 +1591,7 @@ struct SelectProgress {
     cloaks: Vec<Vec<[f32; 3]>>,
 }
 
+#[cfg(feature = "gpu")]
 fn select_progress(scene: &mut SelectScene, point: Option<u64>) -> SelectProgress {
     let (zone, point) = match &mut scene.background {
         super::render::Background::Zone(world) => (
@@ -1585,6 +1623,7 @@ fn select_progress(scene: &mut SelectScene, point: Option<u64>) -> SelectProgres
 // step, it advances the zone, the zone's effects, the characters' attached effects and their cloaks; the draw (F9)
 // advances none of them, also before the first update. So an interval-0 emitter, in the zone or worn by a character,
 // emits once a frame, not again in the draw. For the zone scene and the flat backdrop.
+#[cfg(feature = "gpu")]
 #[test]
 fn eng_012_the_select_scene_advances_once_per_frame_in_its_update_and_its_draw_only_draws() {
     const STEP: Duration = Duration::from_millis(50);

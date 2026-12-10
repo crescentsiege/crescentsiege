@@ -150,3 +150,140 @@ fn proxy_io(error: std::io::Error) -> crate::ConnectError {
         error.into()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A v2 header: the signature, `command`, `protocol`, the payload length, then `payload`.
+    fn header(command: u8, protocol: u8, payload: &[u8]) -> Vec<u8> {
+        let mut bytes = SIGNATURE.to_vec();
+        bytes.extend_from_slice(&[command, protocol]);
+        bytes.extend_from_slice(&u16::try_from(payload.len()).unwrap().to_be_bytes());
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    /// An IPv4 TCP payload from 203.0.113.9:4242 to 198.51.100.1:443, then `tlvs`.
+    fn ipv4(tlvs: &[u8]) -> Vec<u8> {
+        let mut payload = vec![203, 0, 113, 9, 198, 51, 100, 1, 0x10, 0x92, 0x01, 0xBB];
+        payload.extend_from_slice(tlvs);
+        payload
+    }
+
+    /// NET-005: a listed proxy's PROXY v2 header gives the client's IPv4 or IPv6 TCP source
+    /// address (an IPv4-mapped IPv6 one as IPv4); the bytes after the header belong to the stream.
+    #[test]
+    fn net_005_proxy_v2_gives_the_forwarded_source_and_leaves_the_stream() {
+        let mut bytes = header(0x21, 0x11, &ipv4(&[]));
+        let consumed = bytes.len();
+        bytes.extend_from_slice(b"frame");
+        assert_eq!(
+            parse_v2(&bytes),
+            Ok(("203.0.113.9:4242".parse().unwrap(), consumed))
+        );
+
+        let mut v6 = "2001:db8::7".parse::<Ipv6Addr>().unwrap().octets().to_vec();
+        v6.extend_from_slice(&[0; 16]);
+        v6.extend_from_slice(&[0x1F, 0x90, 0x01, 0xBB]);
+        let bytes = header(0x21, 0x21, &v6);
+        assert_eq!(parse_v2(&bytes), Ok(("[2001:db8::7]:8080".parse().unwrap(), 52)));
+
+        let mut mapped = "::ffff:192.0.2.5".parse::<Ipv6Addr>().unwrap().octets().to_vec();
+        mapped.extend_from_slice(&[0; 16]);
+        mapped.extend_from_slice(&[0x00, 0x50, 0x01, 0xBB]);
+        assert_eq!(
+            parse_v2(&header(0x21, 0x21, &mapped)).map(|(source, _)| source),
+            Ok("192.0.2.5:80".parse().unwrap())
+        );
+    }
+
+    /// NET-005: optional TLVs after the addresses are checked for framing and ignored; a TLV whose
+    /// length runs past the header, or a partial TLV header, is refused.
+    #[test]
+    fn net_005_proxy_v2_tlvs_are_framed_and_ignored() {
+        let tlvs = [0x04, 0x00, 0x02, 0xAA, 0xBB, 0x05, 0x00, 0x00];
+        let bytes = header(0x21, 0x11, &ipv4(&tlvs));
+        assert_eq!(
+            parse_v2(&bytes),
+            Ok(("203.0.113.9:4242".parse().unwrap(), bytes.len()))
+        );
+        for bad in [
+            &[0x04, 0x00, 0x03, 0xAA, 0xBB][..],
+            &[0x04, 0x00][..],
+            &[0x04][..],
+        ] {
+            assert_eq!(
+                parse_v2(&header(0x21, 0x11, &ipv4(bad))),
+                Err(ProxyError::Tlv),
+                "{bad:?}"
+            );
+        }
+    }
+
+    /// NET-005: a LOCAL command (a proxy's health check) is consumed whole without an address,
+    /// and is not a forwarded connection.
+    #[test]
+    fn net_005_proxy_v2_local_commands_are_consumed_without_an_address() {
+        let bytes = header(0x20, 0x00, &[1, 2, 3]);
+        assert_eq!(parse_v2_command(&bytes), Ok((ProxyCommand::Local, 19)));
+        assert_eq!(parse_v2(&bytes), Err(ProxyError::Command));
+        assert_eq!(
+            parse_v2_command(&header(0x21, 0x11, &ipv4(&[]))),
+            Ok((ProxyCommand::Forwarded("203.0.113.9:4242".parse().unwrap()), 28))
+        );
+    }
+
+    /// NET-005: the header is bounded (at most 512 payload bytes) and refused, in this order, for
+    /// a missing signature, an oversized payload, an unknown command, a non-TCP family, a payload
+    /// too short for its addresses and a header cut short.
+    #[test]
+    fn net_005_proxy_v2_headers_are_bounded_and_refused_when_malformed() {
+        assert_eq!(MAX_HEADER_LEN, 528);
+        let largest = header(
+            0x21,
+            0x11,
+            &ipv4(&[0x04, 0x01, 0xF1])
+                .into_iter()
+                .chain([0; 497])
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(largest.len(), MAX_HEADER_LEN);
+        assert!(parse_v2(&largest).is_ok());
+        let mut oversized = header(0x21, 0x11, &ipv4(&[]));
+        oversized[14..16].copy_from_slice(&513_u16.to_be_bytes());
+        oversized.resize(PREFIX_LEN + 513, 0);
+        assert_eq!(parse_v2(&oversized), Err(ProxyError::TooLarge));
+
+        let mut unsigned = header(0x21, 0x11, &ipv4(&[]));
+        unsigned[0] = b'X';
+        assert_eq!(parse_v2(&unsigned), Err(ProxyError::Signature));
+        for command in [0x00, 0x22, 0x11] {
+            assert_eq!(
+                parse_v2(&header(command, 0x11, &ipv4(&[]))),
+                Err(ProxyError::Command),
+                "{command:#x}"
+            );
+        }
+        // UDP over IPv4, UDP over IPv6 and UNIX stream carry no TCP source.
+        for protocol in [0x12, 0x22, 0x31] {
+            assert_eq!(
+                parse_v2(&header(0x21, protocol, &[0; 216])),
+                Err(ProxyError::Family),
+                "{protocol:#x}"
+            );
+        }
+        assert_eq!(
+            parse_v2(&header(0x21, 0x11, &[0; 11])),
+            Err(ProxyError::Truncated)
+        );
+        assert_eq!(
+            parse_v2(&header(0x21, 0x21, &[0; 35])),
+            Err(ProxyError::Truncated)
+        );
+        let whole = header(0x21, 0x11, &ipv4(&[]));
+        for cut in 0..whole.len() {
+            assert_eq!(parse_v2(&whole[..cut]), Err(ProxyError::Truncated), "{cut}");
+        }
+    }
+}

@@ -358,6 +358,7 @@ impl PreparedScene {
 }
 
 #[cfg(test)]
+#[cfg(feature = "gpu")]
 mod tests {
     use super::*;
     use crate::material::MaterialDefaults;

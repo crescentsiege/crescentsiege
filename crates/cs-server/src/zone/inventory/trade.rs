@@ -439,22 +439,8 @@ impl Zone {
             .receive_trade(b, b_places, &a_items, b_money)
             .map_err(|error| (asked, error))?;
         let time = now();
-        let mut audit = trade_log(
-            a,
-            trade_party(b),
-            a_items,
-            a_offer.offer.money,
-            ItemLogKind::TradeOut,
-            time,
-        );
-        audit.extend(trade_log(
-            b,
-            trade_party(a),
-            b_items,
-            b_offer.offer.money,
-            ItemLogKind::TradeIn,
-            time,
-        ));
+        let mut audit = trade_log(a, trade_party(b), a_items, a_offer.offer.money, time);
+        audit.extend(trade_log(b, trade_party(a), b_items, b_offer.offer.money, time));
         Ok(ItemTransfer {
             quests: Default::default(),
             characters: vec![(a.character.id, a_holdings), (b.character.id, b_holdings)],
@@ -742,28 +728,101 @@ pub(super) fn check_trade_item(
     allowed.then_some(()).ok_or(ItemError::NotAllowed)
 }
 
+/// ISV-110 (Q-1700): what `from` gives `to` in a trade, each item and the money as two rows of
+/// the same shape (time, serial, item, count, durability, state, from, to, zone, amount):
+/// `trade_out` for the giver and `trade_in` for the receiver.
 fn trade_log(
     from: &Resident,
     to: ItemParty,
     items: Vec<ItemInstance>,
     money: u64,
-    kind: ItemLogKind,
     time: i64,
 ) -> Vec<ItemLogEntry> {
     let item_rows = items.into_iter().map(|item| (Some(item), 0));
     item_rows
         .chain((money != 0).then_some((None, money)))
-        .map(|(item, amount)| {
-            let mut row = log(&from.character, kind, item, amount, false, time);
-            row.to = Some(to.clone());
-            row
+        .flat_map(|(item, amount)| {
+            let mut given = log(&from.character, ItemLogKind::TradeOut, item, amount, false, time);
+            given.to = Some(to.clone());
+            given_and_received(given)
         })
         .collect()
+}
+
+/// ISV-110 (Q-1700): the giver's `trade_out` row and the receiver's `trade_in` row of one
+/// thing a trade moves; they differ only in their kind.
+fn given_and_received(given: ItemLogEntry) -> [ItemLogEntry; 2] {
+    let received = ItemLogEntry {
+        kind: ItemLogKind::TradeIn,
+        ..given.clone()
+    };
+    [
+        ItemLogEntry {
+            kind: ItemLogKind::TradeOut,
+            ..given
+        },
+        received,
+    ]
 }
 
 fn trade_party(player: &Resident) -> ItemParty {
     ItemParty::Character {
         id: player.character.id,
         name: player.character.name.clone(),
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    use cs_storage::{ItemInstance, ItemLogEntry, ItemLogKind, ItemParty};
+
+    use super::given_and_received;
+
+    /// ISV-110 (Q-1700): a trade writes both rows for each item and each amount of money it
+    /// moves: `trade_out` for the giver and `trade_in` for the receiver, with the same time,
+    /// serial, item, count, from, to, zone and money.
+    #[test]
+    fn isv_110_q_1700_a_trade_writes_trade_out_for_the_giver_and_trade_in_for_the_receiver() {
+        let party = |id, name: &str| ItemParty::Character {
+            id: cs_storage::CharId(id),
+            name: name.into(),
+        };
+        let given = ItemLogEntry {
+            time: 1_700,
+            kind: ItemLogKind::Gm,
+            item: Some(ItemInstance {
+                serial: 77,
+                item: 2001,
+                count: 3,
+                durability: 90,
+                state: 0,
+                expires: None,
+                props: Vec::new(),
+            }),
+            related_serial: None,
+            from: Some(party(1, "Giver")),
+            to: Some(party(2, "Receiver")),
+            zone: 4,
+            money: 0,
+        };
+        let [out, received] = given_and_received(given.clone());
+        assert_eq!(
+            out,
+            ItemLogEntry {
+                kind: ItemLogKind::TradeOut,
+                ..given.clone()
+            }
+        );
+        assert_eq!(
+            received,
+            ItemLogEntry {
+                kind: ItemLogKind::TradeIn,
+                ..given
+            }
+        );
+        assert_eq!(
+            (out.kind.as_str(), received.kind.as_str()),
+            ("trade_out", "trade_in")
+        );
     }
 }

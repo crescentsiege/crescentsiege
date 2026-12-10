@@ -12,6 +12,7 @@ mod election;
 mod entry;
 mod events;
 mod map_vote;
+pub(crate) mod moderation;
 mod notices;
 mod objectives;
 pub(crate) mod points;
@@ -53,6 +54,7 @@ pub use election::ElectionSchedule;
 pub(crate) use entry::{EntryRefusal, Traveller};
 pub(crate) use objectives::ObjectiveCredit;
 pub(crate) use points::{Adjustment, insert_stats, standing, standing_message};
+pub(crate) use questions::rate_limited as question_rate_limited;
 pub(crate) use ruler_commands::CommandCaller;
 pub(crate) use rules::{Fighter, standing_view};
 pub use schedule::Schedule;
@@ -252,6 +254,8 @@ struct World {
     battles: battles::Places,
     places: Mutex<BTreeMap<CharId, Weak<Place>>>,
     placement_rng: Option<cs_script::Rng>,
+    /// GM-010: the running mutes, which the world's chat reads.
+    mutes: Arc<moderation::MuteBook>,
 }
 
 type CharacterEntries = Mutex<BTreeMap<CharId, Weak<CharacterEntry>>>;
@@ -444,6 +448,7 @@ impl Wars {
                             battles: Default::default(),
                             places: Default::default(),
                             placement_rng: None,
+                            mutes: Arc::default(),
                         },
                     )
                 })

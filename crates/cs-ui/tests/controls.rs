@@ -1700,3 +1700,1067 @@ rect = [10, 15, 120, 60]
     fixture.step([20.0, 22.0], 0.02, MouseButtonState::default());
     assert!(visible(&mut fixture));
 }
+
+use cs_platform::input::KeyLocation;
+use cs_ui::{
+    UiFrame,
+    input::{ButtonState, KeyEvent, KeyboardEvent, LogicalKey, Modifiers, NamedKey, PhysicalKey, TextEvent},
+    text::TextMetrics as _,
+};
+
+/// A platform double that records input-method calls and holds a clipboard (UIS-034, UIS-061).
+#[derive(Default)]
+struct Ime {
+    allowed: Vec<bool>,
+    purposes: Vec<ImePurpose>,
+    areas: Vec<Rect>,
+    clipboard: Option<String>,
+    system_window: bool,
+}
+
+impl UiPlatform for Ime {
+    fn set_ime_allowed(&mut self, allowed: bool) {
+        self.allowed.push(allowed);
+    }
+    fn set_ime_purpose(&mut self, purpose: ImePurpose) {
+        self.purposes.push(purpose);
+    }
+    fn set_ime_cursor_area(&mut self, rect: Rect) {
+        self.areas.push(rect);
+    }
+    fn clipboard_text(&mut self) -> Option<String> {
+        self.clipboard.clone()
+    }
+    fn set_clipboard_text(&mut self, text: &str) {
+        self.clipboard = Some(text.into());
+    }
+    fn has_system_composition_window(&self) -> bool {
+        self.system_window
+    }
+    fn set_cursor_shape(&mut self, _: CursorShape) {}
+}
+
+fn logical(logical: LogicalKey) -> KeyboardEvent {
+    KeyboardEvent::Key(KeyEvent {
+        physical: PhysicalKey::Unidentified(None),
+        logical,
+        location: KeyLocation::Standard,
+        state: ButtonState::Pressed,
+        repeat: false,
+        synthetic: false,
+    })
+}
+
+fn named(key: NamedKey) -> KeyboardEvent {
+    logical(LogicalKey::Named(key))
+}
+
+fn typed(text: &str) -> KeyboardEvent {
+    KeyboardEvent::Text(TextEvent::Chars(text.into()))
+}
+
+fn modifiers(shift: bool, shortcut: bool) -> KeyboardEvent {
+    // The shortcut modifier is Control, or Command on macOS.
+    KeyboardEvent::Modifiers(Modifiers {
+        shift,
+        control: shortcut,
+        logo: shortcut,
+        alt: false,
+    })
+}
+
+fn shortcut(key: &str) -> [KeyboardEvent; 3] {
+    [
+        modifiers(false, true),
+        logical(LogicalKey::Character(key.into())),
+        modifiers(false, false),
+    ]
+}
+
+const UI_FONT: cs_formats::layout::Font = cs_formats::layout::Font {
+    role: String::new(),
+    size: 10.0,
+    bold: false,
+    italic: false,
+};
+
+impl Fixture {
+    fn keys(&mut self, platform: &mut Ime, keyboard: impl IntoIterator<Item = KeyboardEvent>) -> UiFrame {
+        self.ui.frame_sampled(
+            UiInput {
+                keyboard: keyboard.into_iter().collect(),
+                ..UiInput::default()
+            },
+            Duration::ZERO,
+            platform,
+            &mut self.controls,
+        )
+    }
+
+    fn pointer(&mut self, platform: &mut Ime, [x, y]: [f64; 2], left: MouseButtonState, shift: bool) {
+        self.ui.frame_sampled(
+            UiInput {
+                cursor: Some(CursorPosition { x, y }),
+                left,
+                modifiers: Modifiers {
+                    shift,
+                    ..Modifiers::default()
+                },
+                ..UiInput::default()
+            },
+            Duration::ZERO,
+            platform,
+            &mut self.controls,
+        );
+    }
+
+    /// The committed value, which is the authored text until the entry is edited.
+    fn value(&mut self, id: NodeId) -> String {
+        let node = self.tree().node(id).unwrap();
+        match (&node.text, &node.kind) {
+            (Some(text), _) => text.clone(),
+            (None, layout::NodeKind::Entry(spec)) => match &spec.text.text {
+                Some(TextValue::Literal(text)) => text.clone(),
+                _ => String::new(),
+            },
+            _ => String::new(),
+        }
+    }
+
+    /// The advance of one square glyph and of a space, and the line height, at the entry font size.
+    fn metrics(&mut self) -> [f32; 3] {
+        let font = cs_formats::layout::Font {
+            role: "ui".into(),
+            ..UI_FONT
+        };
+        let glyph = self.controls.text.measure(&font, 1.0, "A");
+        let space = self.controls.text.measure(&font, 1.0, " ").width;
+        assert!(glyph.width > space && space > 0.0);
+        [glyph.width, space, glyph.line_height]
+    }
+
+    fn click(&mut self, platform: &mut Ime, point: [f64; 2]) {
+        self.pointer(platform, point, press(), false);
+        self.pointer(platform, point, release(), false);
+    }
+
+    /// Recorded text lines whose pen bounds start inside `rect` vertically.
+    fn drawn_lines(&mut self, [_, top, _, bottom]: Rect) -> Vec<[f32; 4]> {
+        self.draw();
+        self.controls
+            .drawn_text()
+            .iter()
+            .map(|line| line.bounds)
+            .filter(|&[_, y, _, _]| y >= top as f32 && y < bottom as f32)
+            .collect()
+    }
+}
+
+fn changed(frame: &UiFrame, id: NodeId) -> usize {
+    frame
+        .events
+        .iter()
+        .filter(|event| **event == UiEvent::TextChanged { node: id })
+        .count()
+}
+
+#[test] // T-UIS-04 (UIS-034): typing, grapheme-wise movement and deletion, selection, byte limit, Enter and Tab.
+fn t_uis_04_entry_edits_by_grapheme_within_its_byte_limit() {
+    let mut fixture = Fixture::new(
+        r#"
+[[root.children]]
+id = "entry"
+kind = "entry"
+font = { role = "ui", size = 10 }
+rect = [10, 10, 190, 30]
+max_bytes = 8
+"#,
+    );
+    let id = fixture.find("entry");
+    let mut ime = Ime::default();
+    fixture.click(&mut ime, [12.0, 20.0]);
+    assert_eq!(fixture.tree().focused_entry(), Some(id));
+
+    let frame = fixture.keys(&mut ime, [typed("ab"), typed("e\u{301}")]);
+    assert_eq!(changed(&frame, id), 2);
+    // Typed text is stored composed (NFC).
+    assert_eq!(fixture.value(id), "ab\u{e9}");
+    fixture.keys(&mut ime, [named(NamedKey::ArrowLeft), named(NamedKey::Backspace)]);
+    assert_eq!(fixture.value(id), "a\u{e9}");
+    fixture.keys(&mut ime, [named(NamedKey::Delete)]);
+    assert_eq!(fixture.value(id), "a");
+    fixture.keys(
+        &mut ime,
+        [
+            named(NamedKey::Home),
+            typed("x"),
+            named(NamedKey::End),
+            typed("y"),
+        ],
+    );
+    assert_eq!(fixture.value(id), "xay");
+    // Only whole graphemes that fit in eight bytes are inserted; the rest is dropped.
+    fixture.keys(&mut ime, [typed("\u{65e5}\u{672c}")]);
+    assert_eq!(fixture.value(id), "xay\u{65e5}");
+    let frame = fixture.keys(&mut ime, [typed("\u{672c}")]);
+    assert_eq!(changed(&frame, id), 0);
+    assert_eq!(fixture.value(id), "xay\u{65e5}");
+
+    // Shift extends a selection by graphemes; typing replaces it.
+    fixture.keys(
+        &mut ime,
+        [
+            modifiers(true, false),
+            named(NamedKey::ArrowLeft),
+            named(NamedKey::ArrowLeft),
+            modifiers(false, false),
+            typed("Z"),
+        ],
+    );
+    assert_eq!(fixture.value(id), "xaZ");
+    // Without Shift, an arrow collapses a selection to its own edge instead of moving on.
+    fixture.keys(
+        &mut ime,
+        [
+            named(NamedKey::Home),
+            modifiers(true, false),
+            named(NamedKey::ArrowRight),
+            modifiers(false, false),
+            named(NamedKey::ArrowRight),
+            typed("-"),
+        ],
+    );
+    assert_eq!(fixture.value(id), "x-aZ");
+    fixture.keys(
+        &mut ime,
+        [
+            modifiers(true, false),
+            named(NamedKey::ArrowLeft),
+            modifiers(false, false),
+            named(NamedKey::ArrowLeft),
+            typed("+"),
+        ],
+    );
+    assert_eq!(fixture.value(id), "x+-aZ");
+    // Backspace and Delete remove a selection as a whole.
+    fixture.keys(
+        &mut ime,
+        [
+            modifiers(true, false),
+            named(NamedKey::End),
+            modifiers(false, false),
+            named(NamedKey::Delete),
+        ],
+    );
+    assert_eq!(fixture.value(id), "x+");
+    fixture.keys(
+        &mut ime,
+        [
+            modifiers(true, false),
+            named(NamedKey::Home),
+            modifiers(false, false),
+            named(NamedKey::Backspace),
+        ],
+    );
+    assert_eq!(fixture.value(id), "");
+    fixture.keys(&mut ime, [typed("ok")]);
+
+    // Enter submits a single-line entry; Tab and character keys are taken without editing; Escape is not.
+    let frame = fixture.keys(
+        &mut ime,
+        [
+            named(NamedKey::Enter),
+            named(NamedKey::Tab),
+            logical(LogicalKey::Character("q".into())),
+            named(NamedKey::Escape),
+        ],
+    );
+    assert_eq!(frame.events, [UiEvent::Submit { node: id }]);
+    assert_eq!(frame.unhandled_keyboard, [named(NamedKey::Escape)]);
+    assert_eq!(fixture.value(id), "ok");
+    // Released and synthetic keys do nothing.
+    let mut release = named(NamedKey::Backspace);
+    if let KeyboardEvent::Key(key) = &mut release {
+        key.state = ButtonState::Released;
+    }
+    let mut synthetic = named(NamedKey::Backspace);
+    if let KeyboardEvent::Key(key) = &mut synthetic {
+        key.synthetic = true;
+    }
+    fixture.keys(&mut ime, [release, synthetic]);
+    assert_eq!(fixture.value(id), "ok");
+}
+
+#[test] // T-UIS-04 (UIS-034): select-all, copy, cut and paste through the platform clipboard; password and digits.
+fn t_uis_04_entry_clipboard_password_and_digits() {
+    let mut fixture = Fixture::new(
+        r#"
+[[root.children]]
+id = "plain"
+kind = "entry"
+font = { role = "ui", size = 10 }
+rect = [10, 10, 190, 30]
+text = { literal = "hello" }
+[[root.children]]
+id = "secret"
+kind = "entry"
+font = { role = "ui", size = 10 }
+rect = [10, 40, 190, 60]
+password = true
+[[root.children]]
+id = "number"
+kind = "entry"
+font = { role = "ui", size = 10 }
+rect = [10, 70, 190, 90]
+digits = true
+max_bytes = 4
+"#,
+    );
+    let [plain, secret, number] = ["plain", "secret", "number"].map(|id| fixture.find(id));
+    let mut ime = Ime::default();
+    fixture.click(&mut ime, [12.0, 20.0]);
+    assert_eq!(ime.allowed, [true]);
+    assert_eq!(fixture.value(plain), "hello");
+
+    // Copy with nothing selected leaves the clipboard alone.
+    fixture.keys(&mut ime, shortcut("c"));
+    assert_eq!(ime.clipboard, None);
+    fixture.keys(&mut ime, shortcut("a").into_iter().chain(shortcut("C")));
+    assert_eq!(ime.clipboard.as_deref(), Some("hello"));
+    assert_eq!(fixture.value(plain), "hello");
+    let frame = fixture.keys(&mut ime, shortcut("x"));
+    assert_eq!(changed(&frame, plain), 1);
+    assert_eq!(fixture.value(plain), "");
+    // Line breaks are not pasted into a single-line entry.
+    ime.clipboard = Some("one\r\ntwo".into());
+    fixture.keys(&mut ime, shortcut("v"));
+    assert_eq!(fixture.value(plain), "onetwo");
+    // A field may substitute line breaks; the named Paste key works as the shortcut does.
+    if let ControlState::Entry(entry) = &mut fixture.tree().node_mut(plain).unwrap().control {
+        entry.newline = Some(" ".into());
+    }
+    ime.clipboard = Some("a\rb".into());
+    fixture.keys(&mut ime, [named(NamedKey::Paste)]);
+    assert_eq!(fixture.value(plain), "onetwoa b");
+    fixture.keys(
+        &mut ime,
+        [
+            named(NamedKey::Home),
+            modifiers(true, false),
+            named(NamedKey::ArrowRight),
+        ],
+    );
+    fixture.keys(&mut ime, [modifiers(false, false), named(NamedKey::Copy)]);
+    assert_eq!(ime.clipboard.as_deref(), Some("o"));
+    fixture.keys(&mut ime, [named(NamedKey::Cut)]);
+    assert_eq!(ime.clipboard.as_deref(), Some("o"));
+    assert_eq!(fixture.value(plain), "netwoa b");
+    // An unbound shortcut letter is taken without editing; modifier changes pass on.
+    let frame = fixture.keys(&mut ime, shortcut("q"));
+    assert_eq!(
+        frame.unhandled_keyboard,
+        [modifiers(false, true), modifiers(false, false)]
+    );
+    assert_eq!(fixture.value(plain), "netwoa b");
+
+    // A password entry turns the input method off, declares its purpose and never copies or cuts.
+    fixture.click(&mut ime, [12.0, 50.0]);
+    assert_eq!(ime.allowed, [true, false]);
+    assert_eq!(ime.purposes, [ImePurpose::Password]);
+    fixture.keys(&mut ime, [typed("pw")]);
+    fixture.keys(
+        &mut ime,
+        shortcut("a")
+            .into_iter()
+            .chain(shortcut("c"))
+            .chain(shortcut("x")),
+    );
+    assert_eq!(fixture.value(secret), "pw");
+    assert_eq!(ime.clipboard.as_deref(), Some("o"));
+    // A composition cannot start in it.
+    fixture.keys(
+        &mut ime,
+        [KeyboardEvent::Text(TextEvent::CompositionStart), typed("q")],
+    );
+    assert_eq!(fixture.value(secret), "q");
+
+    // A digits entry keeps only 0-9, up to its byte limit, and has no input method either.
+    fixture.click(&mut ime, [12.0, 80.0]);
+    assert_eq!(ime.purposes, [ImePurpose::Password, ImePurpose::Normal]);
+    assert_eq!(ime.allowed, [true, false]);
+    fixture.keys(&mut ime, [typed("1a2b3"), typed("x"), typed("456")]);
+    assert_eq!(fixture.value(number), "1234");
+}
+
+/// A fixture with one entry whose rectangle is given in glyph advances and line heights.
+fn sized_entry(options: &str, glyphs: f32, lines: f32) -> (Fixture, NodeId, [f32; 3]) {
+    let [glyph, space, height] = Fixture::new("").metrics();
+    let right = 10 + (glyphs * glyph).ceil() as i32;
+    let bottom = 10 + (lines * height).round() as i32;
+    let mut fixture = Fixture::new(&format!(
+        "[[root.children]]\nid = 'entry'\nkind = 'entry'\nfont = {{ role = 'ui', size = 10 }}\n\
+         rect = [10, 10, {right}, {bottom}]\n{options}"
+    ));
+    let id = fixture.find("entry");
+    (fixture, id, [glyph, space, height])
+}
+
+#[test] // T-UIS-04 (UIS-034, UIS-033): Enter breaks a multi-line entry; Home and End stay on the line; text wraps
+// at spaces or whole graphemes; the view follows the caret down and back up.
+fn t_uis_04_multi_line_entry_breaks_wraps_and_follows_the_caret() {
+    let (mut fixture, id, [glyph, space, height]) =
+        sized_entry("multi_line = true\nauto_scroll = true", 3.3, 2.0);
+    let rect = fixture.tree().node(id).unwrap().rect;
+    let mut ime = Ime::default();
+    fixture.click(&mut ime, [12.0, 12.0]);
+    let frame = fixture.keys(&mut ime, [typed("ab"), named(NamedKey::Enter), typed("cd")]);
+    assert!(!frame.events.contains(&UiEvent::Submit { node: id }));
+    assert_eq!(fixture.value(id), "ab\ncd");
+    fixture.keys(
+        &mut ime,
+        [
+            named(NamedKey::Home),
+            typed("X"),
+            named(NamedKey::End),
+            typed("Y"),
+        ],
+    );
+    assert_eq!(fixture.value(id), "ab\nXcdY");
+    fixture.keys(
+        &mut ime,
+        [
+            named(NamedKey::Home),
+            named(NamedKey::ArrowLeft),
+            named(NamedKey::Home),
+            named(NamedKey::End),
+            typed("Z"),
+        ],
+    );
+    assert_eq!(fixture.value(id), "abZ\nXcdY");
+
+    // "XcdY" wraps after three glyphs. Two of the three lines fit, from the top.
+    let top = rect[1] as f32;
+    let lines = fixture.drawn_lines(rect);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!([lines[0][1], lines[1][1]], [top, top + height]);
+    assert_eq!(lines[1][2] - lines[1][0], 3.0 * glyph);
+    // With the caret on the last line, the view scrolls down by one line.
+    fixture.keys(&mut ime, [named(NamedKey::ArrowRight), named(NamedKey::End)]);
+    let lines = fixture.drawn_lines([rect[0], rect[1] - 100, rect[2], rect[3]]);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!([lines[0][1], lines[1][1]], [top, top + height]);
+    assert_eq!(
+        lines[0][2] - lines[0][0],
+        3.0 * glyph,
+        "the wrapped line is now first"
+    );
+    assert_eq!(lines[1][2] - lines[1][0], glyph);
+
+    // A line breaks after its last space that fits; Home scrolls back to the start.
+    fixture.keys(
+        &mut ime,
+        shortcut("a")
+            .into_iter()
+            .chain([typed("a bcdef"), named(NamedKey::Home)]),
+    );
+    let lines = fixture.drawn_lines(rect);
+    assert_eq!(
+        lines.iter().map(|[l, _, r, _]| r - l).collect::<Vec<_>>(),
+        [glyph + space, 3.0 * glyph]
+    );
+}
+
+#[test] // T-UIS-04 (UIS-034, UIS-061): an inline composition is drawn underlined at the caret and does not count
+// as text; Escape cancels it and drops its commit; ime_inline = false leaves it to a system window.
+fn t_uis_04_composition_is_inline_until_committed_and_escape_drops_it() {
+    let (mut fixture, id, [glyph, _, height]) = sized_entry("", 20.0, 1.5);
+    let mut ime = Ime::default();
+    fixture.click(&mut ime, [12.0, 12.0]);
+    fixture.keys(&mut ime, [typed("a")]);
+    let composing = |text: &str, cursor| {
+        KeyboardEvent::Text(TextEvent::CompositionUpdate {
+            text: text.into(),
+            cursor,
+        })
+    };
+    let frame = fixture.keys(
+        &mut ime,
+        [
+            KeyboardEvent::Text(TextEvent::CompositionStart),
+            composing("kb", Some((1, 2))),
+            // Typed characters and keys are swallowed while composing.
+            typed("z"),
+            named(NamedKey::Backspace),
+        ],
+    );
+    assert_eq!(changed(&frame, id), 0);
+    assert_eq!(fixture.value(id), "a");
+    let underlines = |fixture: &mut Fixture| {
+        let mut bars: Vec<_> = fixture
+            .draw()
+            .quads
+            .iter()
+            .filter(|quad| quad.texture == UiTexture::Solid && quad.rect[3] - quad.rect[1] <= 2.0)
+            .map(|quad| {
+                (
+                    quad.rect[3] - quad.rect[1],
+                    quad.rect[0],
+                    quad.rect[2] - quad.rect[0],
+                )
+            })
+            .collect();
+        bars.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        bars
+    };
+    // The composition underline, then the IME selection's thicker one under its second glyph.
+    let left = 10.0 + glyph;
+    assert_eq!(
+        underlines(&mut fixture),
+        [(1.0, left, 2.0 * glyph), (2.0, left + glyph, glyph)]
+    );
+    let bottom = fixture
+        .draw()
+        .quads
+        .iter()
+        .find(|quad| quad.texture == UiTexture::Solid && quad.rect[3] - quad.rect[1] == 1.0)
+        .unwrap()
+        .rect[3];
+    assert_eq!(bottom, 10.0 + height);
+
+    // With ime_inline off and a system window, nothing is drawn inline.
+    ime.system_window = true;
+    fixture.controls.settings.ime_inline = false;
+    fixture.keys(&mut ime, []);
+    assert!(underlines(&mut fixture).is_empty());
+    ime.system_window = false;
+    fixture.controls.settings.ime_inline = true;
+
+    let frame = fixture.keys(
+        &mut ime,
+        [KeyboardEvent::Text(TextEvent::CompositionCommit("kb".into()))],
+    );
+    assert_eq!(changed(&frame, id), 1);
+    assert_eq!(fixture.value(id), "akb");
+
+    // Escape cancels: the input method is reset and the commit that follows is dropped.
+    let before = ime.allowed.len();
+    let frame = fixture.keys(
+        &mut ime,
+        [
+            KeyboardEvent::Text(TextEvent::CompositionStart),
+            composing("q", None),
+            named(NamedKey::Escape),
+            composing("qq", None),
+            KeyboardEvent::Text(TextEvent::CompositionCommit("qq".into())),
+        ],
+    );
+    assert!(frame.unhandled_keyboard.is_empty());
+    assert_eq!(ime.allowed[before..], [false, true]);
+    assert_eq!(fixture.value(id), "akb");
+    // A cancelled composition leaves the value, and typing resumes at the caret.
+    fixture.keys(
+        &mut ime,
+        [
+            KeyboardEvent::Text(TextEvent::CompositionStart),
+            composing("r", Some((0, 1))),
+            KeyboardEvent::Text(TextEvent::CompositionCancel),
+            typed("c"),
+        ],
+    );
+    assert_eq!(fixture.value(id), "akbc");
+    assert!(underlines(&mut fixture).is_empty());
+}
+
+#[test] // T-UIS-04 (UIS-034): replace_on_first_key, the selection band with black selected glyphs, and a placeholder.
+fn t_uis_04_first_key_replaces_and_selection_draws_a_band() {
+    let mut fixture = Fixture::new(
+        r#"
+[[root.children]]
+id = "named"
+kind = "entry"
+font = { role = "ui", size = 10 }
+rect = [10, 10, 190, 30]
+text = { literal = "old" }
+replace_on_first_key = true
+[[root.children]]
+id = "empty"
+kind = "entry"
+font = { role = "ui", size = 10 }
+rect = [10, 40, 190, 60]
+"#,
+    );
+    let [named_id, empty] = ["named", "empty"].map(|id| fixture.find(id));
+    let [glyph, _, _] = fixture.metrics();
+    let empty_rect = fixture.tree().node(empty).unwrap().rect;
+    assert!(fixture.drawn_lines(empty_rect).is_empty());
+    if let ControlState::Entry(entry) = &mut fixture.tree().node_mut(empty).unwrap().control {
+        entry.placeholder = Some("hint".into());
+    }
+    let lines = fixture.drawn_lines(empty_rect);
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0][2] - lines[0][0], 4.0 * glyph);
+
+    let mut ime = Ime::default();
+    fixture.click(&mut ime, [12.0, 20.0]);
+    fixture.keys(&mut ime, [typed("n"), typed("ew")]);
+    assert_eq!(fixture.value(named_id), "new");
+
+    let glyphs = |fixture: &mut Fixture| {
+        let list = fixture.draw();
+        let band: Vec<_> = list
+            .quads
+            .iter()
+            .filter(|quad| quad.texture == UiTexture::Solid && quad.colour == 0xafff_ffff)
+            .map(|quad| quad.rect)
+            .collect();
+        let colours: Vec<_> = list
+            .quads
+            .iter()
+            .filter(|quad| matches!(quad.texture, UiTexture::GlyphAtlas(_)) && quad.rect[1] < 30.0)
+            .map(|quad| quad.colour)
+            .collect();
+        (band, colours)
+    };
+    assert_eq!(glyphs(&mut fixture), (vec![], vec![u32::MAX; 3]));
+    fixture.keys(&mut ime, shortcut("a"));
+    let (band, colours) = glyphs(&mut fixture);
+    assert_eq!(band.len(), 1);
+    assert_eq!(band[0][2] - band[0][0], 3.0 * glyph);
+    assert_eq!(colours, [0xff00_0000; 3]);
+    // Only the selected glyph turns black.
+    fixture.keys(
+        &mut ime,
+        [
+            named(NamedKey::End),
+            modifiers(true, false),
+            named(NamedKey::ArrowLeft),
+            modifiers(false, false),
+        ],
+    );
+    let (band, colours) = glyphs(&mut fixture);
+    assert_eq!(band, [[10.0 + 2.0 * glyph, 10.0, 10.0 + 3.0 * glyph, band[0][3]]]);
+    assert_eq!(colours, [u32::MAX, u32::MAX, 0xff00_0000]);
+    // An unfocused entry draws no selection.
+    fixture.click(&mut ime, [12.0, 50.0]);
+    assert_eq!(glyphs(&mut fixture), (vec![], vec![u32::MAX; 3]));
+}
+
+#[test] // T-UIS-04 (UIS-034): a press places the caret at the nearest stop, a drag selects, Shift extends.
+fn t_uis_04_pointer_places_the_caret_and_drags_a_selection() {
+    let (mut fixture, id, [glyph, _, _]) = sized_entry("text = { literal = 'abcd' }", 20.0, 1.5);
+    let mut ime = Ime::default();
+    let at = |stop: f32| [10.0 + f64::from(stop * glyph) + 1.0, 15.0];
+    fixture.pointer(&mut ime, at(1.0), press(), false);
+    fixture.pointer(&mut ime, at(3.0), hold(), false);
+    fixture.pointer(&mut ime, at(3.0), release(), false);
+    // After the release, moving does not change the selection.
+    fixture.pointer(&mut ime, at(4.0), MouseButtonState::default(), false);
+    fixture.keys(&mut ime, [typed("Z")]);
+    assert_eq!(fixture.value(id), "aZd");
+    fixture.pointer(&mut ime, at(0.0), press(), true);
+    fixture.pointer(&mut ime, at(0.0), release(), true);
+    fixture.keys(&mut ime, [typed("Q")]);
+    assert_eq!(fixture.value(id), "Qd");
+    // A press past the end puts the caret at the end.
+    fixture.click(&mut ime, at(15.0));
+    fixture.keys(&mut ime, [typed("!")]);
+    assert_eq!(fixture.value(id), "Qd!");
+}
+
+#[test] // T-UIS-04 (UIS-034, LAY-002, LAY-012): alignment, a text child's style and inset, and horizontal scrolling
+// place the caret, whose rectangle goes to the input method.
+fn t_uis_04_single_line_alignment_and_scroll_place_the_caret() {
+    let mut fixture = Fixture::new(
+        r#"
+[[root.children]]
+id = "centre"
+kind = "entry"
+font = { role = "ui", size = 10 }
+rect = [10, 10, 110, 40]
+text = { literal = "ab" }
+align = "centre"
+valign = "middle"
+[[root.children]]
+id = "right"
+kind = "entry"
+font = { role = "ui", size = 10 }
+rect = [10, 50, 110, 80]
+text = { literal = "ab" }
+align = "right"
+valign = "bottom"
+[[root.children]]
+id = "styled"
+kind = "entry"
+font = { role = "ui", size = 10 }
+rect = [120, 10, 190, 40]
+text = { literal = "ab" }
+[[root.children.children]]
+kind = "text"
+font = { role = "ui", size = 10 }
+rect = [10, 0, 50, 30]
+align = "right"
+[[root.children]]
+id = "narrow"
+kind = "entry"
+font = { role = "ui", size = 10 }
+rect = [120, 50, 150, 70]
+"#,
+    );
+    let [glyph, _, height] = fixture.metrics();
+    let mut ime = Ime::default();
+    let mut caret = |fixture: &mut Fixture, point| {
+        fixture.click(&mut ime, point);
+        fixture.keys(&mut ime, [named(NamedKey::End)]);
+        *ime.areas.last().unwrap()
+    };
+    let (g, h) = (glyph as i32, height as i32);
+    let spare = 30 - h;
+    let x = 10 + (100 - 2 * g) / 2 + 2 * g;
+    assert_eq!(
+        caret(&mut fixture, [12.0, 12.0]),
+        [x, 10 + spare / 2, x + 1, 10 + spare / 2 + h]
+    );
+    // A caret at the right edge stays one pixel inside it.
+    assert_eq!(caret(&mut fixture, [12.0, 52.0]), [109, 50 + spare, 110, 80]);
+    assert_eq!(caret(&mut fixture, [125.0, 12.0]), [169, 10, 170, 10 + h]);
+    // Typing past the right edge scrolls the line left and keeps the caret inside.
+    caret(&mut fixture, [125.0, 52.0]);
+    fixture.keys(&mut ime, [typed("abcdefgh")]);
+    assert_eq!(ime.areas.last().unwrap()[0], 149);
+    let mut lines = fixture.drawn_lines([120, 50, 150, 70]);
+    lines.retain(|&[_, _, right, _]| right > 120.0);
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0][2], 149.0, "the line ends at the caret");
+    assert!(lines[0][0] < 120.0);
+}
+
+#[test] // STR-021: a right-to-left run is laid out in visual order with its caret stops mirrored, a grapheme no face
+// covers whole still draws each character in one cluster, and mixed runs keep logical stops at their edges.
+fn str_021_right_to_left_runs_and_uncovered_graphemes_keep_caret_stops() {
+    let fixture = Fixture::new("");
+    let font = cs_formats::layout::Font {
+        role: "ui".into(),
+        ..UI_FONT
+    };
+    let shape = |text: &str| fixture.controls.text.shape_line(&font, 1.0, text).unwrap();
+    let stops = |text: &str| {
+        shape(text)
+            .measurement
+            .carets
+            .iter()
+            .map(|caret| (caret.byte_offset, caret.x))
+            .collect::<Vec<_>>()
+    };
+    let w = shape("A").measurement.width;
+
+    // Two Hebrew letters (2 bytes each), uncovered by the face: the first is drawn on the right.
+    let rtl = shape("\u{5d0}\u{5d1}");
+    assert_eq!(rtl.measurement.width, 2.0 * w);
+    assert_eq!(
+        rtl.glyphs.iter().map(|glyph| glyph.cluster).collect::<Vec<_>>(),
+        [2, 0]
+    );
+    assert_eq!(
+        rtl.glyphs
+            .iter()
+            .map(|glyph| glyph.position[0])
+            .collect::<Vec<_>>(),
+        [0.0, w]
+    );
+    assert_eq!(stops("\u{5d0}\u{5d1}"), [(4, 0.0), (2, w), (0, 2.0 * w)]);
+
+    // A left-to-right paragraph with a right-to-left run after "A": the run's logical start sits at its left
+    // edge only as the end of "A"; inside the run, stops run right to left.
+    assert_eq!(
+        stops("A\u{5d0}\u{5d1}"),
+        [(0, 0.0), (1, w), (5, w), (3, 2.0 * w), (1, 3.0 * w)]
+    );
+
+    // "A" with a combining acute that no face covers: both glyphs share one cluster and one grapheme, so the
+    // only stops are its two edges.
+    let marked = shape("A\u{301}");
+    assert_eq!(marked.glyphs.len(), 2);
+    assert!(marked.glyphs.iter().all(|glyph| glyph.cluster == 0));
+    assert_eq!(stops("A\u{301}"), [(0, 0.0), (3, marked.measurement.width)]);
+    assert!(marked.measurement.width >= w);
+}
+
+#[test] // T-UIS-02 (UIS-030 to UIS-038): right clicks, press-reporting controls, disabled and hidden captured
+// buttons, and a horizontal scroll bar's wheel axis.
+fn t_uis_02_press_reports_disabled_captures_and_horizontal_wheel() {
+    let mut source = r#"
+[[root.children]]
+kind = "static"
+id = "label"
+rect = [40, 10, 60, 30]
+[[root.children]]
+kind = "button"
+id = "push"
+rect = [70, 10, 90, 30]
+[[root.children]]
+kind = "list"
+id = "rows"
+rect = [100, 10, 140, 40]
+font = { role = "ui", size = 9 }
+[[root.children]]
+kind = "slider"
+id = "level"
+rect = [10, 50, 50, 58]
+"#
+    .to_owned();
+    source.push_str(&image_node(
+        "root.children.children",
+        "track",
+        [0, 0, 40, 8],
+        0,
+        "grey",
+    ));
+    source.push_str(&image_node(
+        "root.children.children",
+        "thumb",
+        [0, 0, 8, 8],
+        1,
+        "green",
+    ));
+    source.push_str(
+        "[[root.children]]\nkind = 'scrollbar'\nid = 'hbar'\nrect = [10, 70, 90, 78]\nvertical = false\n\
+         [[root.children.children]]\nkind = 'slider'\nid = 'hslider'\nrect = [0, 0, 80, 8]\n",
+    );
+    source.push_str(&image_node(
+        "root.children.children.children",
+        "htrack",
+        [0, 0, 80, 8],
+        0,
+        "grey",
+    ));
+    source.push_str(&image_node(
+        "root.children.children.children",
+        "hthumb",
+        [0, 0, 8, 8],
+        1,
+        "green",
+    ));
+    source.push_str(&image_node(
+        "root.children",
+        "picture",
+        [10, 10, 30, 30],
+        0,
+        "red",
+    ));
+    let mut ui = Fixture::new(&source);
+    let [label, push, rows, level, hbar, hslider, picture] = [
+        "label",
+        "push",
+        "rows",
+        "level",
+        "hbar",
+        "hbar/hslider",
+        "picture",
+    ]
+    .map(|id| ui.find(id));
+    for id in [picture, rows, level] {
+        ui.tree().node_mut(id).unwrap().click_on_press = true;
+    }
+    ui.tree().node_mut(label).unwrap().right_click = true;
+    list_state(ui.tree(), rows).set_rows(vec![Row::new("A"), Row::new("B")]);
+    // The first frame takes the layout's texture holds.
+    ui.step([190.0, 110.0], 0.0, MouseButtonState::default());
+
+    let right = UiInput {
+        cursor: Some(CursorPosition { x: 50.0, y: 20.0 }),
+        right: press(),
+        ..UiInput::default()
+    };
+    assert_eq!(ui.input(right, 0.0), [UiEvent::RightClick { node: label }]);
+    // Without the flag, a right press on the label does nothing.
+    ui.tree().node_mut(label).unwrap().right_click = false;
+    let right = UiInput {
+        cursor: Some(CursorPosition { x: 50.0, y: 20.0 }),
+        right: press(),
+        ..UiInput::default()
+    };
+    assert!(ui.input(right, 0.0).is_empty());
+    assert_eq!(
+        ui.step([20.0, 20.0], 0.0, press()),
+        [UiEvent::Down { node: picture }]
+    );
+    ui.step([20.0, 20.0], 0.0, release());
+    let events = ui.step([110.0, 12.0], 0.0, press());
+    assert_eq!(events.last(), Some(&UiEvent::Click { node: rows }));
+    assert!(events.contains(&UiEvent::SelectionChanged {
+        node: rows,
+        selected: Some(0)
+    }));
+    ui.step([110.0, 12.0], 0.0, release());
+    let ControlState::Slider(state) = &mut ui.tree().node_mut(level).unwrap().control else {
+        unreachable!()
+    };
+    state.set(0, 10, 0);
+    let events = ui.step([45.0, 54.0], 0.0, press());
+    assert_eq!(events.last(), Some(&UiEvent::Click { node: level }), "{events:?}");
+    ui.step([45.0, 54.0], 0.0, release());
+
+    // A button disabled while held drops its press: no click on release.
+    assert_eq!(
+        ui.step([80.0, 20.0], 0.0, press()),
+        [UiEvent::Down { node: push }]
+    );
+    assert_eq!(ui.tree().node(push).unwrap().button_visual, ButtonVisual::Pressed);
+    ui.tree().node_mut(push).unwrap().disabled = true;
+    assert!(ui.step([80.0, 20.0], 0.0, hold()).is_empty());
+    assert_eq!(ui.tree().node(push).unwrap().button_visual, ButtonVisual::Normal);
+    ui.tree().node_mut(push).unwrap().disabled = false;
+    assert!(ui.step([80.0, 20.0], 0.0, release()).is_empty());
+    // So does a button hidden while held, whose capture ends at the next tick.
+    ui.step([80.0, 20.0], 0.0, press());
+    ui.tree().set_hidden(push, true);
+    ui.step([80.0, 20.0], 0.0, hold());
+    ui.tree().set_hidden(push, false);
+    assert!(
+        !ui.step([80.0, 20.0], 0.0, release())
+            .contains(&UiEvent::Click { node: push })
+    );
+    // A press, hold and release left untouched clicks.
+    ui.step([80.0, 20.0], 0.0, press());
+    ui.step([80.0, 20.0], 0.0, hold());
+    assert!(
+        ui.step([80.0, 20.0], 0.0, release())
+            .contains(&UiEvent::Click { node: push })
+    );
+
+    // A horizontal bar scrolls by the horizontal wheel when there is one, else by the vertical wheel.
+    let ControlState::Slider(state) = &mut ui.tree().node_mut(hslider).unwrap().control else {
+        unreachable!()
+    };
+    state.set(0, 10, 5);
+    let wheel = |ui: &mut Fixture, wheel| {
+        ui.input(
+            UiInput {
+                cursor: Some(CursorPosition { x: 50.0, y: 74.0 }),
+                wheel,
+                ..UiInput::default()
+            },
+            0.0,
+        )
+    };
+    assert_eq!(
+        wheel(&mut ui, [2.0, -1.0]),
+        [
+            UiEvent::ValueChanged {
+                node: hslider,
+                value: 3
+            },
+            UiEvent::ValueChanged { node: hbar, value: 3 }
+        ]
+    );
+    assert_eq!(
+        wheel(&mut ui, [0.0, 1.0]),
+        [
+            UiEvent::ValueChanged {
+                node: hslider,
+                value: 2
+            },
+            UiEvent::ValueChanged { node: hbar, value: 2 }
+        ]
+    );
+}
+
+#[test] // REF-019, UIS-034: a loop phase offsets the caret blink; host text draws in the UI font, clipped on request.
+fn ref_019_loop_phase_shifts_the_caret_and_host_text_is_clipped() {
+    let (mut fixture, _, [glyph, _, _]) = sized_entry("", 20.0, 1.5);
+    let mut ime = Ime::default();
+    fixture.click(&mut ime, [12.0, 12.0]);
+    let caret = |fixture: &mut Fixture| {
+        fixture
+            .draw()
+            .quads
+            .iter()
+            .any(|quad| quad.texture == UiTexture::Solid && quad.rect[2] - quad.rect[0] == 1.0)
+    };
+    assert!(caret(&mut fixture));
+    // Half a period on: hidden. An out-of-range phase is treated as none.
+    fixture.controls.set_loop_phase(0.5);
+    assert!(!caret(&mut fixture));
+    fixture.controls.set_loop_phase(1.5);
+    assert!(caret(&mut fixture));
+    fixture.controls.set_loop_phase(0.25);
+    assert!(caret(&mut fixture));
+
+    let font = cs_formats::layout::Font {
+        role: "ui".into(),
+        ..UI_FONT
+    };
+    let glyphs = |list: &UiDrawList| -> Vec<[f32; 4]> {
+        list.quads
+            .iter()
+            .filter(|quad| matches!(quad.texture, UiTexture::GlyphAtlas(_)))
+            .map(|quad| quad.rect)
+            .collect()
+    };
+    let mut list = UiDrawList::default();
+    let options = cs_ui::text::TextDraw {
+        origin: [0.0, 0.0],
+        ..Default::default()
+    };
+    fixture
+        .controls
+        .draw_overlay_text(&mut list, &font, 1.0, "AAA", (options, None))
+        .unwrap();
+    let whole = glyphs(&list);
+    assert_eq!(whole.len(), 3);
+    let mut list = UiDrawList::default();
+    let clip = [0.0, 0.0, 1.5 * glyph, 100.0];
+    fixture
+        .controls
+        .draw_overlay_text(&mut list, &font, 1.0, "AAA", (options, Some(clip)))
+        .unwrap();
+    let clipped = glyphs(&list);
+    assert_eq!(clipped.len(), 2);
+    assert!(clipped.iter().all(|rect| rect[2] <= clip[2]));
+    assert_eq!(clipped[0], whole[0]);
+
+    // An information line is drawn with the two black shadow copies.
+    let mut list = UiDrawList::default();
+    fixture
+        .controls
+        .draw_information(&mut list, "A", [5.0, 5.0], 1.0)
+        .unwrap();
+    let colours: Vec<_> = list
+        .quads
+        .iter()
+        .filter(|quad| matches!(quad.texture, UiTexture::GlyphAtlas(_)))
+        .map(|quad| quad.colour)
+        .collect();
+    assert_eq!(colours.len(), 3);
+    assert_eq!(colours.iter().filter(|&&colour| colour == u32::MAX).count(), 1);
+
+    // The installed string lookup answers for the controls and the host alike.
+    assert_eq!(
+        fixture.controls.string(&"ui.sample".parse().unwrap()).as_deref(),
+        Some("AB")
+    );
+    assert_eq!(fixture.controls.string(&"ui.other".parse().unwrap()), None);
+}
+
+#[test] // STR-030, UIS-034: a field's grapheme limit applies with its byte limit; a dialog can open fully selected.
+fn str_030_grapheme_limit_and_select_all_on_open() {
+    let (mut fixture, id, _) = sized_entry("text = { literal = 'ab' }", 20.0, 1.5);
+    let mut ime = Ime::default();
+    fixture.click(&mut ime, [12.0, 12.0]);
+    if let ControlState::Entry(entry) = &mut fixture.tree().node_mut(id).unwrap().control {
+        entry.set_max_graphemes(Some(4));
+    }
+    // "e" with two combining marks is one grapheme, stored composed (NFC).
+    fixture.keys(&mut ime, [named(NamedKey::End), typed("e\u{304}\u{301}xyz")]);
+    assert_eq!(fixture.value(id), "ab\u{1e17}x");
+    let frame = fixture.keys(&mut ime, [typed("y")]);
+    assert_eq!(changed(&frame, id), 0);
+    // Opening selects the whole value, so the next character replaces it.
+    let value = fixture.value(id);
+    if let ControlState::Entry(entry) = &mut fixture.tree().node_mut(id).unwrap().control {
+        entry.select_all(&value);
+        entry.set_max_graphemes(None);
+    }
+    fixture.keys(&mut ime, [typed("new")]);
+    assert_eq!(fixture.value(id), "new");
+}

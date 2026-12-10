@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 use cs_formats::table::{
-    KeyPart, Lookup, NoResolver, ReadOptions, Schema, SourceOptions, Table, Value, compile_with_schema,
+    KeyPart, KeyRef, Lookup, NoResolver, ReadOptions, Schema, SourceOptions, Table, Value,
+    compile_with_schema,
 };
 
 const SCHEMA: &str = r#"
@@ -150,6 +151,38 @@ fn t_tbl_05_order_lookup_records_and_csv() {
         "only the scalar references to groups are deferred"
     );
     assert_eq!(table.find(table.row(1).unwrap().key()), Some(1));
+}
+
+#[test] // TBL-005: a multi-column reference reads its tuple in the target key order, or none if a part is null.
+fn t_tbl_05_reference_keys_follow_the_target_key() {
+    let schema = Schema::from_toml(SCHEMA).unwrap();
+    let compiled = compile_with_schema(
+        &schema,
+        "tables/entries.toml",
+        SOURCE.as_bytes(),
+        &NoResolver,
+        &SourceOptions::default(),
+    )
+    .unwrap();
+    let table = Table::from_bytes_expecting(&compiled.bytes, &schema).unwrap();
+    let [reference] = schema.references() else {
+        panic!("one compound reference");
+    };
+    let parent = table
+        .reference_key(2, reference)
+        .expect("row `ten` names its parent");
+    assert_eq!(
+        parent.parts(),
+        [KeyPart::Str("a"), KeyPart::U32(2), KeyPart::Bool(true)]
+    );
+    assert_eq!(table.find(KeyRef::Tuple(parent)), Some(1));
+    assert_eq!(table.reference_key(0, reference), None, "a null part");
+    assert_eq!(table.reference_key(1, reference), None, "no parent");
+    assert_eq!(
+        table.reference_key(table.len(), reference),
+        None,
+        "past the last row"
+    );
 }
 
 #[test]

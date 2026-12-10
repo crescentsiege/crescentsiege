@@ -2,11 +2,11 @@
 
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
-use cs_formats::layout::{self, Rect, TextValue, registry};
+use cs_formats::layout::{self, Rect, TextValue, WindowStyle, registry};
 use cs_platform::input::{KeyCode, KeyLocation, PhysicalKey, WheelSource, WheelSteps};
 use cs_ui::{
-    BoxAnswer, CursorShape, ImePurpose, NodeId, UiBehaviour, UiEvent, UiFrame, UiFrameTime, UiOverlay,
-    UiPlatform, UiRuntime,
+    BoxAnswer, CursorShape, ImePurpose, KeyRoute, NodeId, UiBehaviour, UiEvent, UiFrame, UiFrameTime,
+    UiOverlay, UiPlatform, UiRuntime,
     cursor::{CursorMode, CursorState},
     draw::{UiBlendFactor, UiDrawList, UiFilter, UiQuad, UiTexture},
     input::{
@@ -1304,4 +1304,724 @@ fn eng_012_a_window_opened_mid_frame_first_ticks_at_the_next_ui_step() {
     );
     ticks.0.sort();
     assert_eq!(ticks.0, ["by key", "by key", "later"]);
+}
+
+fn answered(role: &str, answer: BoxAnswer, text: Option<&str>) -> UiEvent {
+    UiEvent::BoxAnswered {
+        role: role.into(),
+        answer,
+        text: text.map(str::to_owned),
+    }
+}
+
+fn typed(text: &str) -> KeyboardEvent {
+    KeyboardEvent::Text(TextEvent::Chars(text.into()))
+}
+
+fn keys(ui: &mut UiRuntime, controls: &mut Controls, keyboard: Vec<KeyboardEvent>) -> UiFrame {
+    run(
+        ui,
+        controls,
+        UiInput {
+            keyboard,
+            ..UiInput::default()
+        },
+    )
+}
+
+#[test] // T-UIS-03 (UIS-051): ok-cancel answers by key, enabled answers, and a prompt edited without entry controls.
+fn t_uis_03_ok_cancel_keys_and_a_minimal_prompt() {
+    let mut ui = runtime(BOX_REGISTRY);
+    let mut controls = Controls::default();
+    post(&mut ui, "pair", "ok or cancel", BoxStyle::OkCancel, false, false);
+    let message = ui.messages.focused().unwrap();
+    let shown: Vec<_> = ["ok", "yes", "no", "cancel"]
+        .into_iter()
+        .filter(|name| message.tree.is_visible(message.tree.find([*name]).unwrap()))
+        .collect();
+    assert_eq!(shown, ["ok", "cancel"]);
+    assert!(message.has_answer(BoxAnswer::Ok) && message.has_answer(BoxAnswer::Cancel));
+    assert!(!message.has_answer(BoxAnswer::Yes) && !message.has_answer(BoxAnswer::No));
+    // A disabled button is not an available answer.
+    let message = ui.messages.focused_mut().unwrap();
+    let cancel = message.tree.find(["cancel"]).unwrap();
+    message.tree.node_mut(cancel).unwrap().disabled = true;
+    assert!(!message.has_answer(BoxAnswer::Cancel));
+    assert_eq!(
+        keys(&mut ui, &mut controls, vec![key(NamedKey::Escape)]).events,
+        [answered("pair", BoxAnswer::Cancel, None)]
+    );
+    post(&mut ui, "pair", "ok or cancel", BoxStyle::OkCancel, false, false);
+    assert_eq!(
+        keys(&mut ui, &mut controls, vec![key(NamedKey::Enter)]).events,
+        [answered("pair", BoxAnswer::Ok, None)]
+    );
+
+    // A box posted without a prompt ignores prompt text until a prompt is configured.
+    post(&mut ui, "name", "enter a name", BoxStyle::Ok, false, false);
+    let message = ui.messages.focused_mut().unwrap();
+    message.set_prompt_text("ignored");
+    assert_eq!(message.prompt_text(), None);
+    assert!(message.configure_prompt(4));
+    assert_eq!(message.prompt_text(), Some(""));
+    let entry = message.tree.find(["entry"]).unwrap();
+    assert_eq!(message.tree.focused_entry(), Some(entry));
+    assert!(!message.tree.node(entry).unwrap().hidden);
+    let layout::NodeKind::Entry(options) = &message.tree.node(entry).unwrap().kind else {
+        unreachable!()
+    };
+    assert_eq!(options.max_bytes, 4);
+    // Typing stops at the prompt's byte limit; Backspace removes one grapheme.
+    keys(&mut ui, &mut controls, vec![typed("abcdef")]);
+    assert_eq!(ui.messages.focused().unwrap().prompt_text(), Some("abcd"));
+    keys(
+        &mut ui,
+        &mut controls,
+        vec![
+            key(NamedKey::Backspace),
+            KeyboardEvent::Text(TextEvent::CompositionCommit("e\u{301}".into())),
+        ],
+    );
+    assert_eq!(ui.messages.focused().unwrap().prompt_text(), Some("abc"));
+    keys(&mut ui, &mut controls, vec![typed("\u{e9}")]);
+    assert_eq!(ui.messages.focused().unwrap().prompt_text(), Some("abc"));
+    keys(
+        &mut ui,
+        &mut controls,
+        vec![typed("d"), key(NamedKey::Backspace), key(NamedKey::Backspace)],
+    );
+    assert_eq!(ui.messages.focused().unwrap().prompt_text(), Some("ab"));
+    // A released key and an empty prompt's Backspace change nothing.
+    let mut released = key(NamedKey::Backspace);
+    if let KeyboardEvent::Key(event) = &mut released {
+        event.state = ButtonState::Released;
+    }
+    keys(&mut ui, &mut controls, vec![released]);
+    assert_eq!(ui.messages.focused().unwrap().prompt_text(), Some("ab"));
+    assert_eq!(
+        keys(&mut ui, &mut controls, vec![key(NamedKey::Enter)]).events,
+        [answered("name", BoxAnswer::Ok, Some("ab"))]
+    );
+
+    // Without a bound entry there is nothing to configure.
+    ui.messages.post(
+        &ui.windows,
+        0,
+        BoxRequest {
+            text: "no entry".into(),
+            style: BoxStyle::Ok,
+            ..BoxRequest::default()
+        },
+        BoxControls {
+            entry: "",
+            ..BoxControls::default()
+        },
+    );
+    assert!(!ui.messages.focused_mut().unwrap().configure_prompt(8));
+    assert_eq!(ui.messages.focused().unwrap().prompt_text(), None);
+}
+
+#[test] // T-UIS-03 (UIS-051): a press shows the button pressed and plays its click; only a release over it answers.
+fn t_uis_03_box_buttons_answer_only_on_release_over_them() {
+    let mut ui = runtime(BOX_REGISTRY);
+    post(&mut ui, "choice", "yes or no", BoxStyle::YesNo, true, false);
+    let message = ui.messages.focused_mut().unwrap();
+    let yes = message.tree.find(["yes"]).unwrap();
+    let entry = message.tree.find(["entry"]).unwrap();
+    message.tree.node_mut(yes).unwrap().sounds.click = Some("sound/click.ogg".into());
+    let visual = |ui: &UiRuntime| {
+        ui.messages
+            .focused()
+            .unwrap()
+            .tree
+            .node(yes)
+            .unwrap()
+            .button_visual
+    };
+    let frame = |ui: &mut UiRuntime, input| {
+        ui.frame_sampled(
+            input,
+            Duration::from_millis(16),
+            &mut Platform::default(),
+            &mut (),
+        )
+    };
+
+    // The yes button is at [462, 389, 482, 414] in the centred box.
+    let first = frame(&mut ui, pressed(470, 400));
+    assert_eq!(
+        first.events,
+        [UiEvent::PlaySound {
+            asset: "sound/click.ogg".into()
+        }]
+    );
+    assert_eq!(visual(&ui), ButtonVisual::Pressed);
+    // Held outside the button, the box still owns the pointer; releasing there answers nothing.
+    assert!(frame(&mut ui, held(700, 700)).mouse_used);
+    assert_eq!(visual(&ui), ButtonVisual::Pressed);
+    let release = frame(&mut ui, released(700, 700));
+    assert!(release.events.is_empty());
+    assert_eq!(visual(&ui), ButtonVisual::Normal);
+    assert_eq!(ui.messages.visible().count(), 1);
+
+    // A press on the entry gives it text focus back.
+    ui.messages.focused_mut().unwrap().tree.focus_entry(None);
+    assert!(frame(&mut ui, pressed(420, 370)).mouse_used);
+    assert_eq!(ui.messages.focused().unwrap().tree.focused_entry(), Some(entry));
+    frame(&mut ui, released(420, 370));
+
+    frame(&mut ui, pressed(470, 400));
+    let release = frame(&mut ui, released(470, 400));
+    assert_eq!(release.events, [answered("choice", BoxAnswer::Yes, Some(""))]);
+    assert!(ui.messages.focused().is_none());
+}
+
+#[test] // INP-025 (UIS-023): passes_escape refocuses and the new focus gets the Escape once; ignores_escape keeps it;
+// a focused chat-style entry with ignores_escape keeps it from any window.
+fn inp_025_escape_passes_to_the_refocused_window_or_stops() {
+    let mut ui = runtime(
+        r#"
+[base]
+layout = "ui/panel.cslayout"
+[passer]
+layout = "ui/panel.cslayout"
+styles = ["passes_escape", "keep_on_hide_all"]
+[lone]
+layout = "ui/panel.cslayout"
+styles = ["passes_escape"]
+[stubborn]
+layout = "ui/panel.cslayout"
+styles = ["ignores_escape"]
+[chat]
+layout = "ui/panel.cslayout"
+styles = ["never_focus", "ignores_escape"]
+"#,
+    );
+    let [base, passer, lone, stubborn, chat] =
+        ["base", "passer", "lone", "stubborn", "chat"].map(|name| ui.windows.create(name, 0).unwrap());
+    let root = |ui: &UiRuntime, id| ui.windows.window(id).unwrap().tree.root().unwrap();
+    let mut controls = Controls {
+        take_key: true,
+        ..Controls::default()
+    };
+    ui.windows.show(base, true);
+    ui.windows.show(passer, true);
+    // A keep_on_hide_all window takes focus only when asked directly.
+    assert_eq!(ui.windows.focused(), Some(base));
+    ui.windows.focus(passer);
+    assert_eq!(ui.windows.focused(), Some(base));
+    ui.windows.focus_overlay(passer);
+    assert_eq!(ui.windows.focused(), Some(passer));
+    let frame = keys(&mut ui, &mut controls, vec![key(NamedKey::Escape)]);
+    assert_eq!(frame.key_routes, [KeyRoute::Ui]);
+    assert_eq!(controls.keys, [root(&ui, base)]);
+    assert_eq!(ui.windows.focused(), Some(base));
+    assert_eq!(visible(&ui), [base, passer]);
+
+    // A passes_escape window that is itself the refocus target keeps the key from everyone.
+    ui.windows.show(lone, true);
+    let frame = keys(&mut ui, &mut controls, vec![key(NamedKey::Escape)]);
+    assert_eq!(frame.key_routes, [KeyRoute::Suppressed]);
+    ui.windows.show(stubborn, true);
+    let frame = keys(&mut ui, &mut controls, vec![key(NamedKey::Escape)]);
+    assert_eq!(frame.key_routes, [KeyRoute::Suppressed]);
+    assert_eq!(ui.windows.focused(), Some(stubborn));
+    assert_eq!(controls.keys.len(), 1);
+
+    // A prioritised entry gets keys while another window has focus; its ignores_escape stops Escape.
+    ui.windows.hide(stubborn);
+    ui.windows.hide(lone);
+    ui.windows.show(chat, true);
+    let edit = node(&ui, chat, "edit");
+    ui.windows.prioritise_entry(chat);
+    assert_eq!(ui.windows.priority_entry_window(), None);
+    ui.windows.window_mut(chat).unwrap().tree.focus_entry(Some(edit));
+    assert_eq!(ui.windows.priority_entry_window(), Some(chat));
+    assert_eq!(ui.windows.keyboard_target(), Some(chat));
+    assert!(ui.typing_chat_or_command());
+    let frame = keys(
+        &mut ui,
+        &mut controls,
+        vec![key(NamedKey::Escape), key(NamedKey::Enter)],
+    );
+    assert_eq!(frame.key_routes, [KeyRoute::Suppressed, KeyRoute::Ui]);
+    assert_eq!(controls.keys[1..], [root(&ui, chat)]);
+    // Focusing another window clears the prioritised entry's text focus.
+    ui.windows.focus(base);
+    assert_eq!(ui.windows.priority_entry_window(), None);
+    assert_eq!(ui.windows.keyboard_target(), Some(base));
+}
+
+#[test] // UIS-022, UIS-023: a window stacked below another stays behind it; hide-all can keep one window; a window
+// hidden by hide-all is not reopened by a managed show; a passive window shows without focus or input.
+fn t_uis_023_stacking_hide_all_except_and_passive_windows() {
+    let mut ui = runtime(
+        r#"
+[a]
+layout = "ui/panel.cslayout"
+[b]
+layout = "ui/panel.cslayout"
+[c]
+layout = "ui/panel.cslayout"
+[d]
+layout = "ui/panel.cslayout"
+"#,
+    );
+    let [a, b, c, d] = ["a", "b", "c", "d"].map(|name| ui.windows.create(name, 0).unwrap());
+    ui.windows.stack_below(a, a);
+    ui.windows.stack_below(a, b);
+    ui.windows.show(b, true);
+    ui.windows.show(a, true);
+    // Opening raises the lower window only as far as the window it is stacked below, which keeps focus.
+    assert_eq!(visible(&ui), [b, a]);
+    assert_eq!(ui.windows.focused(), Some(b));
+    ui.windows.focus(a);
+    assert_eq!(visible(&ui), [b, a]);
+    assert_eq!(ui.windows.focused(), Some(a));
+    // Dropping the upper window releases the stacking.
+    assert!(ui.windows.drop_window(b));
+    assert!(!ui.windows.drop_window(b));
+    assert_eq!(ui.windows.named_window("b"), None);
+    let b = ui.windows.create("b", 0).unwrap();
+    ui.windows.show(b, true);
+    ui.windows.focus(a);
+    assert_eq!(visible(&ui), [a, b]);
+
+    // Layout styles can be added at run time and cleared again.
+    ui.windows.add_layout_style(b, WindowStyle::AlwaysOnTop);
+    ui.windows.add_layout_style(b, WindowStyle::AlwaysOnTop);
+    ui.windows.focus(a);
+    assert_eq!(visible(&ui), [b, a]);
+    ui.windows.clear_layout_styles(b);
+    assert!(!ui.windows.window(b).unwrap().has_style(WindowStyle::AlwaysOnTop));
+    ui.windows.focus(a);
+    assert_eq!(visible(&ui), [a, b]);
+
+    ui.windows.show(c, true);
+    ui.windows.hide_all_except(Some(c), &[d]);
+    assert_eq!(visible(&ui), [c]);
+    assert_eq!(ui.windows.focused(), Some(c));
+    for id in [a, b, d] {
+        assert!(ui.windows.window(id).unwrap().hidden_by_hide_all());
+    }
+    assert!(!ui.windows.window(c).unwrap().hidden_by_hide_all());
+    assert!(!ui.windows.show_managed(a));
+    assert!(!ui.windows.window(a).unwrap().visible());
+    assert!(ui.windows.show(a, true));
+    assert!(!ui.windows.window(a).unwrap().hidden_by_hide_all());
+    assert!(!ui.windows.show_managed(a), "already showing");
+
+    // Hiding an overlay without refocus leaves nothing focused.
+    ui.windows.focus(c);
+    ui.windows.hide_without_refocus(c);
+    assert_eq!(ui.windows.focused(), None);
+    assert_eq!(visible(&ui), [a]);
+
+    ui.windows.show_passive(d);
+    assert_eq!(visible(&ui), [d, a]);
+    let window = ui.windows.window(d).unwrap();
+    assert!(!window.accepts_input() && !window.allows_hover());
+    ui.windows.focus(d);
+    ui.windows.focus_overlay(d);
+    assert_ne!(ui.windows.focused(), Some(d));
+    // The press goes through the passive window to the one below it.
+    let a_front = node(&ui, a, "front");
+    ui.windows.drain_events().for_each(drop);
+    let mut controls = Controls::default();
+    assert_eq!(
+        run(&mut ui, &mut controls, pressed(30, 50)).events,
+        [UiEvent::Click { node: a_front }]
+    );
+}
+
+#[test] // UIS-027: live instances of an entry, restore eligibility, and copies of ordinary entries.
+fn t_uis_027_instances_named_follow_restore_eligibility() {
+    let mut ui = runtime(
+        r#"
+[copy]
+layout = "ui/panel.cslayout"
+template = true
+[plain]
+layout = "ui/panel.cslayout"
+"#,
+    );
+    assert!(ui.windows.instantiate("plain", 0).is_none());
+    assert!(ui.windows.instantiate_copy("missing", 0).is_none());
+    assert!(ui.windows.instantiate_layout("missing", 0).is_none());
+    let first = ui.windows.instantiate("copy", 0).unwrap();
+    let second = ui.windows.instantiate("copy", 0).unwrap();
+    assert_eq!(ui.windows.instances_named("copy"), [first, second]);
+    ui.windows.set_restore_eligible(first, false);
+    assert!(!ui.windows.window(first).unwrap().restore_eligible());
+    assert_eq!(ui.windows.instances_named("copy"), [second]);
+
+    let plain = ui.windows.create("plain", 0).unwrap();
+    let copy = ui.windows.instantiate_copy("plain", 0).unwrap();
+    let layout = ui.windows.instantiate_layout("plain", 0).unwrap();
+    assert_eq!(ui.windows.instances_named("plain"), [plain, copy, layout]);
+    assert_eq!(ui.windows.named_window("plain"), Some(plain));
+    // Each is independent: moving one leaves the others in place.
+    ui.windows.move_to(copy, [300, 300]);
+    assert_eq!(ui.windows.window(plain).unwrap().rect(), [10, 10, 130, 110]);
+    assert_eq!(ui.windows.window(layout).unwrap().rect(), [10, 10, 130, 110]);
+    assert_eq!(ui.windows.window(copy).unwrap().rect(), [300, 300, 420, 400]);
+}
+
+#[test] // UIS-021, UIS-020: a locked window does not drag; a suspended pointer reaches nothing; a capturing
+// window takes presses anywhere; exclusive mouse can be set and cleared at run time.
+fn t_uis_021_locks_suspension_capture_and_exclusive_mouse() {
+    let mut ui = runtime(
+        r#"
+[a]
+layout = "ui/panel.cslayout"
+[b]
+layout = "ui/panel.cslayout"
+"#,
+    );
+    let [a, b] = ["a", "b"].map(|name| ui.windows.create(name, 0).unwrap());
+    ui.windows.move_to(b, [300, 300]);
+    ui.windows.show(a, true);
+    ui.windows.show(b, true);
+    let mut controls = Controls::default();
+    let front = node(&ui, a, "front");
+
+    ui.windows.set_locked(a, true);
+    run(&mut ui, &mut controls, pressed(20, 15));
+    run(&mut ui, &mut controls, held(60, 55));
+    run(&mut ui, &mut controls, released(60, 55));
+    assert_eq!(ui.windows.window(a).unwrap().rect(), [10, 10, 130, 110]);
+    // Locking during a drag ends it.
+    ui.windows.set_locked(a, false);
+    run(&mut ui, &mut controls, pressed(20, 15));
+    run(&mut ui, &mut controls, held(30, 15));
+    assert_eq!(ui.windows.dragged_window(), Some(a));
+    ui.windows.set_locked(a, true);
+    assert_eq!(ui.windows.dragged_window(), None);
+    run(&mut ui, &mut controls, held(60, 15));
+    run(&mut ui, &mut controls, released(60, 15));
+    assert_eq!(ui.windows.window(a).unwrap().rect(), [20, 10, 140, 110]);
+    ui.windows.set_locked(a, false);
+
+    // Suspending a window's pointer stops its clicks and its drag, and reports the previous state.
+    run(&mut ui, &mut controls, pressed(30, 15));
+    assert_eq!(ui.windows.dragged_window(), Some(a));
+    assert!(!ui.windows.suspend_pointer(a, true));
+    assert_eq!(ui.windows.dragged_window(), None);
+    run(&mut ui, &mut controls, released(30, 15));
+    let frame = run(&mut ui, &mut controls, pressed(40, 50));
+    assert!(!frame.events.contains(&UiEvent::Click { node: front }));
+    assert!(ui.windows.suspend_pointer(a, false));
+    run(&mut ui, &mut controls, released(40, 50));
+    assert_eq!(
+        run(&mut ui, &mut controls, pressed(40, 50)).events,
+        [UiEvent::Click { node: front }]
+    );
+    run(&mut ui, &mut controls, released(40, 50));
+
+    // A capturing window claims a press anywhere in the viewport.
+    let away = UiInput {
+        cursor: Some(point(900, 700)),
+        ..UiInput::default()
+    };
+    run(&mut ui, &mut controls, away.clone());
+    assert!(!run(&mut ui, &mut controls, pressed(900, 700)).mouse_used);
+    ui.windows.set_capturing(a, true);
+    assert!(run(&mut ui, &mut controls, pressed(900, 700)).mouse_used);
+    ui.windows.set_capturing(a, false);
+    run(&mut ui, &mut controls, released(900, 700));
+    run(&mut ui, &mut controls, away);
+    assert!(!run(&mut ui, &mut controls, pressed(900, 700)).mouse_used);
+
+    // An exclusive window takes every press while focused, until cleared.
+    ui.windows.focus(a);
+    ui.windows.set_exclusive_mouse(a, true);
+    ui.windows.set_exclusive_mouse(a, true);
+    let b_front = node(&ui, b, "front");
+    let frame = run(&mut ui, &mut controls, pressed(330, 350));
+    assert!(frame.mouse_used && frame.events.is_empty());
+    ui.windows.set_exclusive_mouse(a, false);
+    assert_eq!(
+        run(&mut ui, &mut controls, pressed(330, 350)).events,
+        [UiEvent::Click { node: b_front }]
+    );
+}
+
+#[test] // UIS-026: restored coordinates are clamped to the viewport; only a saving window keeps them on resize.
+fn t_uis_026_restore_position_clamps_and_marks_saved_axes() {
+    let mut ui = runtime(
+        r#"
+[saved]
+layout = "ui/panel.cslayout"
+save_position = true
+[unsaved]
+layout = "ui/panel.cslayout"
+"#,
+    );
+    let [saved, unsaved] = ["saved", "unsaved"].map(|name| ui.windows.create(name, 0).unwrap());
+    for id in [saved, unsaved] {
+        ui.windows.restore_position(id, [None, None]);
+        assert_eq!(ui.windows.window(id).unwrap().rect(), [10, 10, 130, 110]);
+        ui.windows.restore_position(id, [Some(5_000), None]);
+        assert_eq!(ui.windows.window(id).unwrap().rect(), [904, 10, 1024, 110]);
+    }
+    ui.windows.restore_position(saved, [None, Some(-20)]);
+    assert_eq!(ui.windows.window(saved).unwrap().rect(), [904, 0, 1024, 100]);
+    ui.resize([2048, 768], UiScale::default());
+    assert_eq!(ui.windows.window(saved).unwrap().rect(), [904, 0, 1024, 100]);
+    assert_eq!(ui.windows.window(unsaved).unwrap().rect(), [10, 10, 130, 110]);
+    // A window that does not save its position cannot be restored from saved fields.
+    assert!(!ui.windows.restore_fields(unsaved, Default::default()));
+}
+
+#[test] // LAY-040, LAY-041: an anchored window follows its live reference; a preview is placed like the window.
+fn lay_041_anchor_follows_its_reference_and_preview_matches_placement() {
+    let mut ui = runtime(
+        r#"
+[reference]
+layout = "ui/panel.cslayout"
+[other]
+layout = "ui/panel.cslayout"
+[panel]
+layout = "ui/panel.cslayout"
+place = { anchor = { edge = "bottom-left", after = "reference" } }
+"#,
+    );
+    let (asset, preview) = ui.windows.preview_tree("panel", 0).unwrap();
+    assert_eq!(asset, "ui/panel.cslayout");
+    assert_eq!(
+        preview.node(preview.root().unwrap()).unwrap().rect,
+        ui.windows.placement_for("panel", 0, false)
+    );
+    assert_eq!(ui.windows.placement_for("panel", 0, false), [10, 110, 130, 210]);
+    assert!(ui.windows.preview_tree("missing", 0).is_none());
+
+    let reference = ui.windows.create("reference", 0).unwrap();
+    let other = ui.windows.create("other", 0).unwrap();
+    let panel = ui.windows.create("panel", 0).unwrap();
+    assert_eq!(ui.windows.window(panel).unwrap().rect(), [10, 110, 130, 210]);
+    ui.windows.move_to(reference, [200, 300]);
+    ui.windows.move_to(other, [500, 500]);
+    // Only the anchor's own reference moves it, and only an anchored window follows.
+    ui.windows.follow_anchor(panel, other);
+    assert_eq!(ui.windows.window(panel).unwrap().rect(), [10, 110, 130, 210]);
+    ui.windows.follow_anchor(other, reference);
+    assert_eq!(ui.windows.window(other).unwrap().rect(), [500, 500, 620, 600]);
+    ui.windows.follow_anchor(panel, reference);
+    assert_eq!(ui.windows.window(panel).unwrap().rect(), [200, 400, 320, 500]);
+    let front = node(&ui, panel, "front");
+    assert_eq!(
+        ui.windows.window(panel).unwrap().tree.node(front).unwrap().rect,
+        [210, 430, 240, 460]
+    );
+}
+
+#[test] // UIS-021: a popup has one owner, attachments cannot cycle, and dropping a popup detaches it.
+fn t_uis_021_popup_has_one_owner_and_detaches_when_dropped() {
+    let mut ui = runtime(
+        r#"
+[owner]
+layout = "ui/panel.cslayout"
+[second]
+layout = "ui/panel.cslayout"
+[popup]
+layout = "ui/panel.cslayout"
+"#,
+    );
+    let [owner, second, popup] = ["owner", "second", "popup"].map(|name| ui.windows.create(name, 0).unwrap());
+    for id in [owner, popup] {
+        ui.windows.show(id, true);
+    }
+    ui.windows.focus(owner);
+    assert!(ui.windows.attach_popup(owner, Some(popup)));
+    assert_eq!(ui.windows.focused_target(), Some(popup));
+    assert!(!ui.windows.attach_popup(second, Some(popup)));
+    assert!(!ui.windows.attach_popup(owner, Some(owner)));
+    assert!(ui.windows.drop_window(popup));
+    assert_eq!(ui.windows.focused_target(), Some(owner));
+    // The dropped popup no longer counts as attached, so the owner can itself become a popup.
+    assert!(ui.windows.attach_popup(second, Some(owner)));
+    assert!(ui.windows.attach_popup(second, None));
+    let popup = ui.windows.create("popup", 0).unwrap();
+    assert!(ui.windows.attach_popup(second, Some(popup)));
+    // Detaching frees the popup for another owner.
+    assert!(ui.windows.attach_popup(second, None));
+    assert!(ui.windows.attach_popup(owner, Some(popup)));
+}
+
+#[test] // UIS-025, UIS-026: slides from the top, bottom and right edges; an offset during a slide moves its target;
+// a saved hidden row hides a sliding window at once.
+fn t_uis_025_slides_from_each_edge_and_stop_when_restored_hidden() {
+    let mut ui = runtime(
+        r#"
+[top]
+layout = "ui/panel.cslayout"
+slide = { from = "top", speed = 100000, min_step = 1 }
+[bottom]
+layout = "ui/panel.cslayout"
+slide = { from = "bottom", speed = 100000, min_step = 1 }
+[right]
+layout = "ui/panel.cslayout"
+slide = { from = "right", speed = 1, min_step = 10 }
+save_position = true
+"#,
+    );
+    let [top, bottom, right] = ["top", "bottom", "right"].map(|name| ui.windows.create(name, 0).unwrap());
+    let rect = |ui: &UiRuntime, id| ui.windows.window(id).unwrap().rect();
+    let step = |ui: &mut UiRuntime| {
+        ui.frame_sampled(
+            UiInput::default(),
+            Duration::from_millis(100),
+            &mut Platform::default(),
+            &mut (),
+        );
+    };
+    for id in [top, bottom, right] {
+        ui.windows.show(id, true);
+    }
+    assert_eq!(rect(&ui, top), [10, -100, 130, 0]);
+    assert_eq!(rect(&ui, bottom), [10, 768, 130, 868]);
+    assert_eq!(rect(&ui, right), [1024, 10, 1144, 110]);
+    assert!(ui.windows.window(right).unwrap().sliding());
+    step(&mut ui);
+    assert_eq!(rect(&ui, top), [10, 10, 130, 110]);
+    assert_eq!(rect(&ui, bottom), [10, 10, 130, 110]);
+    assert!(!ui.windows.window(top).unwrap().sliding());
+    // The slow slide moves by its minimum step; an offset moves both it and its target.
+    assert_eq!(rect(&ui, right), [1014, 10, 1134, 110]);
+    ui.windows.offset_window(right, [0, 5]);
+    assert_eq!(rect(&ui, right), [1014, 15, 1134, 115]);
+    step(&mut ui);
+    assert_eq!(rect(&ui, right), [1004, 15, 1124, 115]);
+    assert_eq!(
+        ui.windows.saved_windows().collect::<Vec<_>>(),
+        [(
+            "right",
+            SavedWindow {
+                x: 10,
+                y: 15,
+                w: 120,
+                h: 100,
+                visible: true,
+                locked: false
+            }
+        )]
+    );
+    // A restored row that hides the window ends the slide at its resting place.
+    assert!(ui.windows.restore_fields(
+        right,
+        cs_ui::windows::SavedWindowFields {
+            visible: Some(false),
+            ..Default::default()
+        }
+    ));
+    let window = ui.windows.window(right).unwrap();
+    assert!(!window.visible() && !window.sliding());
+    assert_eq!(window.rect(), [10, 15, 130, 115]);
+    assert_eq!(visible(&ui), [bottom, top]);
+}
+
+#[test] // UIS-020: a window's live hit region limits the presses it takes, and pass-through regions let the
+// pointer through to whatever is below.
+fn t_uis_020_hit_regions_and_pass_through_regions() {
+    let mut ui = runtime(
+        r#"
+[lower]
+layout = "ui/panel.cslayout"
+[upper]
+layout = "ui/panel.cslayout"
+"#,
+    );
+    let [lower, upper] = ["lower", "upper"].map(|name| ui.windows.create(name, 0).unwrap());
+    ui.windows.show(lower, true);
+    ui.windows.show(upper, true);
+    let mut controls = Controls::default();
+    let (lower_front, upper_front) = (node(&ui, lower, "front"), node(&ui, upper, "front"));
+    assert_eq!(
+        run(&mut ui, &mut controls, pressed(30, 50)).events,
+        [UiEvent::Click { node: upper_front }]
+    );
+    run(&mut ui, &mut controls, released(30, 50));
+    // Only the edit control is the upper window's live region now.
+    let edit = node(&ui, upper, "edit");
+    ui.windows.set_window_pointer(
+        upper,
+        cs_ui::windows::WindowPointer {
+            hit: Some(edit),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        run(&mut ui, &mut controls, pressed(30, 50)).events,
+        [UiEvent::Click { node: lower_front }]
+    );
+    run(&mut ui, &mut controls, released(30, 50));
+    assert_eq!(visible(&ui), [lower, upper]);
+
+    // Over a pass-through region a resting pointer is not used by the window.
+    ui.windows.hide(lower);
+    ui.windows
+        .set_window_pointer(upper, cs_ui::windows::WindowPointer::default());
+    let still = |x, y| UiInput {
+        cursor: Some(point(x, y)),
+        ..UiInput::default()
+    };
+    run(&mut ui, &mut controls, still(600, 600));
+    assert!(run(&mut ui, &mut controls, still(30, 50)).mouse_used);
+    run(&mut ui, &mut controls, still(600, 600));
+    let back = node(&ui, upper, "back");
+    ui.windows.set_window_pointer(
+        upper,
+        cs_ui::windows::WindowPointer {
+            pass_through: vec![back],
+            ..Default::default()
+        },
+    );
+    assert!(!run(&mut ui, &mut controls, still(30, 50)).mouse_used);
+    assert!(run(&mut ui, &mut controls, still(100, 20)).mouse_used);
+    // Narrowing the region leaves the controls where they are.
+    ui.windows.set_region(upper, [10, 10, 60, 60]);
+    assert_eq!(ui.windows.window(upper).unwrap().rect(), [10, 10, 60, 60]);
+    assert_eq!(
+        ui.windows.window(upper).unwrap().tree.node(edit).unwrap().rect,
+        [20, 75, 80, 95]
+    );
+}
+
+#[test] // LAY-040, UIS-027: a nation variant replaces the layout under the same id; templates restore nothing.
+fn lay_040_nation_variant_relayouts_under_the_same_window() {
+    let mut ui = runtime(
+        r#"
+[varied]
+layout = { 1 = "ui/panel.cslayout", 2 = "ui/box.cslayout" }
+[copy]
+layout = "ui/panel.cslayout"
+template = true
+save_position = true
+"#,
+    );
+    let id = ui.windows.create("varied", 1).unwrap();
+    assert_eq!(
+        ui.windows.window(id).unwrap().layout_asset(),
+        Some("ui/panel.cslayout")
+    );
+    assert!(ui.windows.window(id).unwrap().tree.find(["front"]).is_some());
+    assert_eq!(ui.windows.create("varied", 2), Some(id));
+    let window = ui.windows.window(id).unwrap();
+    assert_eq!(window.layout_asset(), Some("ui/box.cslayout"));
+    assert!(window.tree.find(["front"]).is_none());
+    assert!(window.tree.find(["message"]).is_some());
+    assert_eq!(window.rect(), [30, 50, 230, 150]);
+    let copy = ui.windows.instantiate("copy", 0).unwrap();
+    assert!(!ui.windows.restore(
+        copy,
+        SavedWindow {
+            x: 1,
+            y: 1,
+            w: 1,
+            h: 1,
+            visible: true,
+            locked: false
+        }
+    ));
+    assert!(!ui.windows.window(copy).unwrap().visible());
 }

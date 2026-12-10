@@ -290,9 +290,19 @@ async fn t_isv_14_item_commands_levels_effects_and_audit() {
         "{history}"
     );
     use cs_storage::{ItemLogEntry, ItemLogKind, ItemParty};
+    // `itemlog` lists the newest rows by time (ISV-110), so the batch is dated after the GM
+    // commands above, which were logged at the current time.
+    let batch_time = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+    .unwrap()
+        + 3_600;
     let batch = (1..=201)
         .map(|amount| ItemLogEntry {
-            time: 100,
+            time: batch_time,
             kind: ItemLogKind::Script,
             item: None,
             related_serial: None,

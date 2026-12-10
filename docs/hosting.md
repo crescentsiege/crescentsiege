@@ -12,7 +12,7 @@ This guide covers each part in order. [Run the game server](#run-the-game-server
 - **Build machine:** the Rust toolchain pinned in [`rust-toolchain.toml`](../rust-toolchain.toml). `rustup` installs it on the first `cargo` command in the checkout. A C and C++ compiler is also needed, for the bundled SQLite, the Luau script runtime and zstd.
 - **Content:** a package folder to build with `cs-pack`, or a finished signed release. If your content comes from a Git checkout that stores large files with Git LFS, install Git LFS and fetch the files there before packing (`git lfs install --local && git lfs pull`).
 - **Network:** a DNS name or IP address for the login host, a client-reachable IP address for the world listener, and an HTTPS host for content.
-- **Optional:** the `sqlite3` command-line tool to check backups.
+- **Optional:** the `sqlite3` command-line tool, only to shrink the database file (see [Database growth](#database-growth)). Backups are checked by `cs-server` itself.
 
 ## Build the server and tools
 
@@ -31,6 +31,70 @@ cargo build --locked --release -p cs-client -p cs-launcher
 ```
 
 The launcher reads two optional build-time variables, `CS_BUILD_URL` and `CS_BUILD_KEYS`. Set both or neither. `CS_BUILD_URL` is the HTTPS base URL of your client build host. `CS_BUILD_KEYS` is the build signing public-key table that `cs-pack keygen` prints, for example `[{ id = "<build key ID>", key = "<build public key>" }]`. Those settings supply the launcher's self-update source and its default client build source. A launcher built without them needs each realm file to name a build host (see [Realm file and news](#realm-file-and-news)).
+
+## Run your own realm from release binaries
+
+Every [release](https://github.com/crescentsiege/crescentsiege/releases) carries the programs a realm needs, so you can run one with your own content without the Rust toolchain. Take all the files from the same release:
+
+| Download | Platforms | Use |
+| --- | --- | --- |
+| `CrescentSiege-<version>-cs-server-<platform>` | `linux-x86-64`, `linux-aarch64` (`.tar.gz`), `windows-x86-64` (`.zip`) | The game server, for the game host. |
+| `CrescentSiege-<version>-cs-pack-<platform>` | `linux-x86-64`, `linux-aarch64` (`.tar.gz`), `windows-x86-64` (`.zip`) | The packer, for the publishing machine. |
+| `CrescentSiege-<version>-client-<platform>` | `linux-x86-64` (`.tar.gz`), `windows-x86-64` (`.zip`) | The game client as a folder package, for your build host. |
+| `SHA256SUMS` | | The SHA-256 of every download. |
+
+Each archive holds one folder named like the archive, with the program, the licence files and a `README.txt`. The client archive holds the `client.<platform>` folder package instead of a program. The steps below link to the sections with the details.
+
+1. **Download and verify.** Put the downloads and `SHA256SUMS` in one folder and check them, then unpack them. On Linux, run `sha256sum --ignore-missing -c SHA256SUMS` and unpack each archive with `tar xzf`. On Windows, compare the output of `Get-FileHash <file> -Algorithm SHA256` in PowerShell with the file's line in `SHA256SUMS`, then choose **Extract All** on each zip. Put the folders with `cs-pack` and `cs-server` on your `PATH`, or run the programs by their path.
+2. **Make the signing keys.** A realm that publishes its own client needs two keys: one for content and one for client builds.
+
+   ```sh
+   cs-pack keygen --out "$HOME/.config/crescent/realm-signing.pem"
+   cs-pack keygen --out "$HOME/.config/crescent/build-signing.pem"
+   ```
+
+   Each command prints the public-key table of its key. Save both tables for the realm file, and keep the `.pem` files private, outside the web root ([Build and sign a release](#build-and-sign-a-release)).
+3. **Build, sign and publish your own content.** Build your content package folder into a signed release with `cs-pack build`, `cs-pack release` and `cs-pack sign`, as in [Build and sign a release](#build-and-sign-a-release); the [cs-pack guide](tools/cs-pack.md) describes package folders. Upload it to your static HTTPS content host in the order that [Upload to the content host](#upload-to-the-content-host) gives, with the [static host settings](#static-host-settings). Keep a complete copy of the output, with its server-only blobs, for the game server.
+4. **Publish the client.** Build the unpacked client packages into one release of the `builds` realm, signed with the build key. Use the release's version for `<version>`, and raise `--number` with every new build release.
+
+   ```sh
+   cs-pack build ./CrescentSiege-<version>-client-linux-x86-64/client.linux-x86-64 --out ./build-release-1
+   cs-pack build ./CrescentSiege-<version>-client-windows-x86-64/client.windows-x86-64 --out ./build-release-1
+   cs-pack release --out ./build-release-1 --realm builds --channel live \
+     --number 1 --created 2026-12-09T12:00:00Z \
+     --client-minimum <version> --client-recommended <version> \
+     --package client.linux-x86-64@<version> --package client.windows-x86-64@<version>
+   cs-pack sign ./build-release-1/channels/live.release --key "$HOME/.config/crescent/build-signing.pem"
+   ```
+
+   Upload `./build-release-1` to your build host, an HTTPS location of its own such as `https://builds.example.net/realm`, in the same order as content. The launcher updates itself only from the build host compiled into it, so the build release needs no launcher packages. [Client and launcher builds](#client-and-launcher-builds) has the details. If you leave this step out, players' launchers install the client from their compiled-in build host, which may serve a different client version from your `cs-server`'s.
+5. **Write the realm file.** Write it as in [Realm file and news](#realm-file-and-news), with the content key's table in `content_keys`, and set `build_url` to your build host and `build_keys` to the build key's table:
+
+   ```toml
+   id = "example-realm"
+   name = "Example Realm"
+   channel = "live"
+   content_url = "https://content.example.net/realm"
+   content_keys = [{ id = "<content key ID>", key = "<content public key>" }]
+   build_url = "https://builds.example.net/realm"
+   build_keys = [{ id = "<build key ID>", key = "<build public key>" }]
+
+   [login]
+   host = "game.example.net"
+   port = 15100
+   ```
+
+   Check your content release against it with `cs-pack verify ./release-1 --realm-file ./example-realm.csrealm`, then upload it to `<content_url>/<realm-id>.csrealm`.
+6. **Configure and run `cs-server`.** On the game host, install the complete signed content output, the realm file, and a TLS certificate and key ([Ports and TLS](#ports-and-tls)). Copy the archive's `server.example.toml` to `server.toml` and set the values as in [Configure the game server](#configure-the-game-server) and [Run the game server](#run-the-game-server), then check the content, set up the database and start the server:
+
+   ```sh
+   cs-server check-content --config server.toml
+   cs-server migrate --config server.toml
+   cs-server run --config server.toml
+   ```
+
+   To run it as a service, install the unpacked `cs-server` as `/usr/local/bin/cs-server` and follow [systemd](#systemd) with the units in the Linux archive's `systemd/` folder. The archive's `backup-rotate.sh` and `cs-server-backup` units take the nightly backups ([Back up and restore](#back-up-and-restore)). On Windows, read [Windows](#windows) first. Create the players' accounts as [Accounts and GMs](#accounts-and-gms) shows.
+7. **Add the realm in the launcher.** Players download the launcher from the same release, as the [README](../README.md#how-to-play) describes. They click your realm link, `csrealm://content.example.net/realm/example-realm` for this example, or choose **Add realm** in the launcher and paste it, then press **Install** and **Play**.
 
 ## Game content
 
@@ -142,6 +206,8 @@ Put `news.json` at `<content_url>/news.json`. Use UTF-8 JSON, at most 64 KiB. Th
 
 `cs-server` reads one TOML file, given with `--config <file>`. Every key has a default, so the file only needs the values you change. Unknown keys are errors.
 
+`deploy/server.example.toml` is a commented starter file with the keys most realms set; copy it beside the realm's files and change the names, addresses and paths.
+
 - `cs-server config schema` prints every key with its type, default, allowed range and description. It is the complete key reference.
 - `cs-server config dump --config <file>` prints the effective value of every key and where it came from.
 - Environment variables named `CS_<SECTION>_<KEY>`, such as `CS_LOGIN_PORT`, override the file. `--set section.key=value`, repeatable, overrides both.
@@ -157,7 +223,7 @@ The keys most realms set:
 | `world.id`, `world.name` | `1`, `World 1` | World number and display name. One server process hosts one world. |
 | `world.address`, `world.port` | `127.0.0.1`, `15101` | World listener bind address and port. Unless `world.public_host` or `world.public_port` is set, the server also sends this address and port to clients in their world ticket, so use a client-reachable IP address. |
 | `world.public_host`, `world.public_port` | unset (empty, `0`) | Host name or IP address, and port, that clients are sent in their world ticket instead of `world.address` and `world.port`. Set them when players reach the world through a TCP forwarder or NAT. |
-| `world.capacity`, `world.status` | `1000`, `open` | Online character limit, and `open`, `locked` or `maintenance`. |
+| `world.capacity`, `world.status` | `1000`, `open` | Online character limit, and `open`, `locked` or `maintenance` at start (`cs-server world status` changes it live). |
 | `tls.cert`, `tls.key_file` | `server.crt`, `server.key` | PEM certificate chain and PEM private key files. |
 | `content.release_dir`, `content.realm_file` | unset | Signed release directory and the local realm file. See [Content modes](#content-modes). |
 | `storage.path` | `server.sqlite` | SQLite database file. |
@@ -167,6 +233,7 @@ The keys most realms set:
 | `log.level`, `log.console`, `log.dir` | `info`, `true`, unset | Log level, logging to standard error, and an optional directory for rotated log files. |
 | `log.max_file_mib`, `log.max_files`, `log.file_prefix` | `10`, `5`, `cs-server` | Size of each log file in MiB, how many files the server keeps, and their name prefix. See [Log files](#log-files). |
 | `log.queue_lines`, `log.audit_queue_lines` | `65536`, `4096` | Log lines and audit lines waiting to be written (each 256 to 1,048,576). See [Log files](#log-files). |
+| `log.audit_days` | `365` | Days the audit files keep GM, account and operator command lines, whatever their size (1 to 36,500). See [Log files](#log-files). |
 | `accounts.auto_register` | `false` | Playtest aid: logging in with an unknown name creates the account. Refused unless every listener is on a loopback address. |
 | `accounts.hash_reserved` | `16` | Password hashing queue slots (of `login.hash_queue_capacity`, `64`) kept for source addresses with a successful login in the last 24 hours, so a login flood from new addresses cannot lock out returning players. The list is kept in memory; a restart clears it. |
 | `proxy.trusted_addresses` | `[]` | Addresses of a TCP proxy that sends PROXY v2 headers. |
@@ -324,6 +391,10 @@ Before players use a new image or container, check it:
 4. `docker exec cs-server cs-server status --config /etc/cs-server/server.toml` prints the status numbers, and `docker exec cs-server ls -ln /var/lib/cs-server/run` shows the socket as `srw-------`, owned by the number that `docker exec cs-server id -u` prints. `docker exec` runs as the container's user, the one that owns the socket.
 5. With a test character online, `docker stop cs-server` takes about the countdown plus a second or two, `docker logs cs-server` ends with `cs-server stopped cleanly`, and `docker inspect --format '{{.State.ExitCode}}' cs-server` prints `0`. After `docker start cs-server`, the character logs in where it stopped.
 
+#### Memory
+
+A server's peak memory is its steady resident size plus `login.hash_threads` × `login.argon2_memory_kib`: by default 2 × 64 MiB = 128 MiB. Each Argon2id password hash allocates its whole memory cost for as long as the hash runs and returns it afterwards, so a burst of logins or account creations raises memory by up to that amount on top of the steady figure. Set a container memory limit (`docker run --memory`, or `MemoryMax=` in a systemd unit) from that sum plus headroom, not from the steady figure alone. If you raise either key, raise the limit with it. As a measured example, a 60-minute soak with 50 bots on an arm64 host had a steady resident size of about 89 MiB and a peak `VmHWM` of 215 MiB, so a limit of 320 MiB or more is sensible at that load.
+
 ### Windows
 
 Build with the MSVC toolchain (`cargo build --locked --release -p cs-server`) and run `target\release\cs-server.exe run --config <file>` from a console as the user who owns the realm's files. Use the same commands as on Linux with Windows paths. What differs:
@@ -343,6 +414,7 @@ Every log the server writes has a size bound:
 
 - **Rotated files.** With `log.dir` set, the server writes `<file_prefix>-<yyyymmdd>-<hhmmss>.log` and starts a new numbered part when the next line would take the file past `log.max_file_mib` MiB. It keeps the newest `log.max_files` files, counting the one it is writing and the files of earlier runs, and deletes older ones as it starts and as it rotates. With the defaults the directory holds at most 5 files of 10 MiB, 50 MiB in all. The bound counts log bytes only. Each kept file has an empty lock file beside it, `.<file name>.lock`, that is deleted with it, and each prefix has one more, `.<file_prefix>.log-retention.lock`, that stays. Leave them in place: they keep a process from deleting a file another process is still writing, and two processes from pruning at once.
 - **Admin commands.** The `account`, `character`, `clan`, `mail`, `mall`, `migrate` and `check-content` commands log to the same directory under `<file_prefix>-admin`, with the same two limits counted separately, so running them never deletes the server's files. Allow twice the bound for the directory: 100 MiB with the defaults. A file still open in a running process is never deleted, so each process running at that moment can add one more.
+- **Audit files.** Audit lines (GM commands, account and character changes, status socket commands, and offline clan and mail commands) also go to their own files, `<file_prefix>-audit-<yyyymmdd>-<hhmmss>.log`, from the server and from the admin commands alike. A part ends at `log.max_file_mib` MiB as the other files do, but no count applies: the server deletes an audit file only once its last line is more than `log.audit_days` days old (365 by default), when it or an admin command starts and then daily. Ordinary logging never rotates them out, however much the server logs, so the audit trail of a year stays even when the ordinary log keeps only hours. They are not in the size bound above: they grow with the number of commands, typically a few hundred bytes each. A file still open in a running process is never deleted. Without `log.dir` there are no audit files.
 - **Queues.** No server task writes the log itself. Each line goes into a queue, and one writer thread writes the file and standard error in order. A log disk that stalls for seconds doesn't stall zone ticks or connections.
   - Ordinary lines use a queue of `log.queue_lines` lines (default 65,536). If it fills, new lines are dropped. The writer then logs a `the log queue was full: <n> lines dropped` warning, and the status line shows the total as `log lines dropped <n>`. A full queue of typical 200-byte lines takes about 13 MiB of memory. Raise the key if drops show up during bursts, and check the log disk.
   - Audit lines use their own queue of `log.audit_queue_lines` lines (default 4,096) and are never dropped. These are GM commands, account and character changes, status socket commands, and offline clan and mail commands. If that queue fills, the command that logs waits until the writer catches up.
@@ -361,6 +433,9 @@ Every log the server writes has a size bound:
 | `cs-server war open <id> [minutes]` | Open a war with an optional duration override. |
 | `cs-server war close <id>` | Start the war's configured closing steps. |
 | `cs-server war list` | Show war definitions, phases, resident counts by nation, and winners. |
+| `cs-server world status <id> open \| locked \| maintenance` | Set a world's status until the next restart. It prints `world <id> status <new> (was <old>)`. |
+
+`world status` changes only new server selections and world entries. `locked` and `maintenance` refuse accounts with GM level 0 when they select the world and again when they enter it with a ticket, both with `Disconnect { maintenance }`, which the client shows as `world.maintenance`. GM accounts still get a ticket and enter. Characters already in the world stay, and a ticket issued before the change still works once the world is open again. The server list shows the new status at once. A restart reads `world.status` from the configuration again, so change the file too if the status should last. Each change is logged as an audit line (`event="ops_command"`) with the caller's uid and pid, the world, `old_status` and `new_status`. An unknown world ID fails with exit status 1 and names the worlds the server hosts; a status other than the three fails with exit status 2, as other mistyped arguments do. Like the other commands in this table, it fails with exit status 1 when no server answers on the status socket.
 
 War commands use the first configured world by default and accept `--world <id>`. File formats and reload behavior are in [Server wars](server/war.md#notices). The `character`, `clan`, `mail` and `mall` subcommands manage stored characters, clans, mail and mall balances; see their `--help`.
 
@@ -480,7 +555,7 @@ For the container, run `check-content` through `docker exec` and restart with `d
 
 `cs-server run` also migrates on its own: at startup it applies every pending migration before it opens the listeners. Running `migrate` first is still the safer order, because a migration that fails stops there with the realm still down and the server never half-started. Each migration runs in its own transaction, so a failed one leaves the database at the version before it.
 
-The admin commands that open a stopped realm's database (`account`, `character`, `clan`, `mail`, `mall`) never migrate. Given a database that the new binary would migrate, they change nothing, print ``run `cs-server migrate` first`` and exit with status 2, so upgrading stays the one deliberate step above. Run `migrate` (step 3), then the command again. `backup` still copies an older database, so step 1 works with either binary, and the commands that talk to a running server through its status socket (`status`, `notice`, `shutdown`, `reload`) are unaffected.
+The admin commands that open a stopped realm's database (`account`, `character`, `clan`, `mail`, `mall`) never migrate. Given a database that the new binary would migrate, they change nothing, print ``run `cs-server migrate` first`` and exit with status 2, so upgrading stays the one deliberate step above. Run `migrate` (step 3), then the command again. `backup` still copies an older database, so step 1 works with either binary, and the commands that talk to a running server through its status socket (`status`, `notice`, `shutdown`, `reload`, `world status`) are unaffected.
 
 Migrations only move forward. A `cs-server` refuses a database whose schema is newer than the binary knows, such as one a newer version has already migrated: `migrate`, `run` and every admin command stop with `database schema version N is newer than supported version M` and change nothing. They also refuse a database whose two version records disagree. To go back to an older version, restore the backup taken before the upgrade. Anything players did after the upgrade is lost.
 
@@ -499,23 +574,30 @@ Schedule backups at the interval your realm requires. Give each backup a fresh f
 ```sh
 sudo -u cs-server cs-server backup --config /etc/cs-server/server.toml \
   /var/lib/cs-server/backups/realm-2026-12-03.sqlite
-sudo -u cs-server sqlite3 /var/lib/cs-server/backups/realm-2026-12-03.sqlite 'PRAGMA integrity_check;'
 ```
 
-Expect `ok` from the integrity check. In the container deployment use `docker exec cs-server cs-server backup --config /etc/cs-server/server.toml /var/lib/cs-server/backups/realm-2026-12-03.sqlite` and check the copy from the host.
+`cs-server backup` writes the copy under a temporary name in the destination's directory, runs SQLite's full `PRAGMA integrity_check` on it, and only then renames it to the file you named, so a backup that exists is always a checked one. If the check fails, it deletes the copy, prints the first problems and exits with status 4: the realm's database itself is probably damaged (see [A damaged database](#a-damaged-database)). Any other failure exits with status 1 and also leaves nothing behind.
+
+`cs-server check-database <file>` runs the same check on any database file: a backup you are about to restore or have copied elsewhere, or a stopped realm's database. It needs no configuration and no `sqlite3` on the host. It prints `ok` and exits with status 0, or prints the first problems (one per line, at most five and `and more`) and exits with status 4; a file it can't read exits with status 1. It opens the file read-only and never changes it: a file without a `-wal` file beside it is read as it is, creating no journal, WAL or `-shm` file; with a `-wal` (a running realm's database), the WAL's frames are checked too, and SQLite may create the `-shm` file if it is missing.
+
+```sh
+sudo -u cs-server cs-server check-database /var/lib/cs-server/backups/realm-2026-12-03.sqlite
+```
+
+In the container deployment use `docker exec cs-server cs-server backup --config /etc/cs-server/server.toml /var/lib/cs-server/backups/realm-2026-12-03.sqlite`, and `docker exec cs-server cs-server check-database <file>` for the check.
 
 ### Scheduled backups
 
 `deploy/backup-rotate.sh` is a small POSIX `sh` script for a timer or cron. Each run:
 
-1. runs `cs-server backup` to `<dir>/realm-<UTC timestamp>.sqlite`;
-2. checks the copy with `sqlite3 <copy> 'PRAGMA integrity_check;'`, which must print `ok` (`cs-server backup` does not check its copy itself);
+1. runs `cs-server backup` to `<dir>/realm-<UTC timestamp>.sqlite`, which checks its copy before it publishes it;
+2. checks the published copy again, as it lies in the directory, with `cs-server check-database <copy>`, which must print `ok`;
 3. keeps the first good copy of each ISO week as `<dir>/weekly-<year>-W<week>.sqlite`, a hard link to the day's copy;
 4. deletes all but the newest `KEEP_DAILY` (default 7) `realm-*.sqlite` and the newest `KEEP_WEEKLY` (default 4) `weekly-*.sqlite`.
 
-If the check fails, the script renames the copy to `<copy>.damaged`, prints the first problems, deletes nothing and exits with status 3. If `cs-server backup` fails, it exits with status 2 and writes nothing. It exits with status 1 when its setup is wrong (no directory, no `sqlite3`). A timer or cron job that fails shows in `systemctl --failed` or in cron's mail, so watch for it. A `.damaged` copy usually means the realm's database itself is damaged: see [A damaged database](#a-damaged-database).
+If the backup's own check fails, `cs-server backup` has already deleted the copy: the script prints the problems, rotates nothing and exits with status 3. If `check-database` then finds problems in the published copy, the script renames it to `<copy>.damaged`, prints the first problems, deletes nothing and exits with status 3; if it can't read the copy at all, it renames it to `<copy>.unchecked` and exits with status 2. If `cs-server backup` fails for another reason, the script exits with status 2 and writes nothing. It exits with status 1 when its setup is wrong (no directory, a bad `KEEP_DAILY`). A timer or cron job that fails shows in `systemctl --failed` or in cron's mail, so watch for it. Status 3 usually means the realm's database itself is damaged: see [A damaged database](#a-damaged-database).
 
-The script reads `CS_BACKUP_COMMAND` (the command that runs `cs-server`, default `cs-server`), `CS_BACKUP_CONFIG` (default `/etc/cs-server/server.toml`), `CS_BACKUP_TARGET` (the backup directory as `cs-server` sees it, if it differs), `KEEP_DAILY`, `KEEP_WEEKLY` and `SQLITE3` (default `sqlite3`) from the environment. Its names don't start with `CS_SERVER_`, because `cs-server` reads those as configuration overrides. It needs the `sqlite3` tool on the host. The copies are complete databases: copy them to separate storage with restricted access as well, since a disk that fails takes the backups next to the database with it.
+The script reads `CS_BACKUP_COMMAND` (the command that runs `cs-server`, default `cs-server`), `CS_BACKUP_CONFIG` (default `/etc/cs-server/server.toml`), `CS_BACKUP_TARGET` (the backup directory as `cs-server` sees it, if it differs), `KEEP_DAILY` and `KEEP_WEEKLY` from the environment. Its names don't start with `CS_SERVER_`, because `cs-server` reads those as configuration overrides. Both checks run through `CS_BACKUP_COMMAND`, so the host needs no `sqlite3`, and in the container deployment nothing but `docker`. The copies are complete databases: copy them to separate storage with restricted access as well, since a disk that fails takes the backups next to the database with it.
 
 With the systemd unit, install the script and the timer, which runs it daily at 04:30 UTC as the service account:
 
@@ -561,7 +643,7 @@ A restore takes the whole realm back to the moment of the backup. Everything aft
 
 Before `cs-server run` and `cs-server migrate` write anything, they run SQLite's `PRAGMA quick_check` on the database. It reads every page and checks the structure of every table and index; it doesn't compare each index with its table, which the full `integrity_check` adds at many times the cost. On a 640 MiB database with 10,000 characters and 5 million item log rows it takes about a second with the file in the page cache, and longer from a cold disk. A start logs `database passed PRAGMA quick_check` with the time it took.
 
-If the check fails, the command changes nothing, prints the first problems SQLite found and `restore from backup`, and exits with status 4. The systemd unit doesn't restart the server after status 4 (`RestartPreventExitStatus=4`). Docker's `--restart on-failure` restarts it, and each start refuses again until you act; stop the container first. Damage comes from the disk or the file system (or from copying a database while it runs), not from the game: check the disk, then restore the newest backup that passes `integrity_check` as above. Keep the damaged file and its `-wal` and `-shm` files aside, outside the state directory, in case they are needed later.
+If the check fails, the command changes nothing, prints the first problems SQLite found and `restore from backup`, and exits with status 4. The systemd unit doesn't restart the server after status 4 (`RestartPreventExitStatus=4`). Docker's `--restart on-failure` restarts it, and each start refuses again until you act; stop the container first. Damage comes from the disk or the file system (or from copying a database while it runs), not from the game: check the disk, then restore the newest backup that `cs-server check-database` answers `ok` for, as above. Keep the damaged file and its `-wal` and `-shm` files aside, outside the state directory, in case they are needed later.
 
 ### Database growth
 
@@ -570,6 +652,8 @@ Most of the database grows with the number of players and stays that size. These
 - `item_log`, the record of every item and money movement, keeps `items.log_days` days (90 by default). The server deletes older rows a minute after it starts and then daily, in batches of 1,000 rows. Each batch is its own storage operation of about a tenth of a second, so saves and trades queued behind a large backlog run between batches instead of waiting for all of it. The first pass after you lower `items.log_days` can take a while; it logs `item_log_pruned` with the rows and batches when it's done. With its indexes a row takes about 120 bytes, and an active realm writes millions of rows over 90 days.
 - `script_log` keeps `events.log_days` days (90), and `mall_log` keeps `mall.log_days` days (0, the default, keeps it forever).
 - Mail expires as the `mail.*` keys set, reports go after `report.keep_days`, disbanded clans after `clans.purge_days`, and war results beyond `war.results_kept` per war.
+- Characters deleted more than `characters.purge_days` days ago (30 by default; until then an administrator can restore them) are purged with their items: inventory, familiars, letters sent to them, and their own storage when `storage.scope` is `character`. A sealed character held by one of those items is purged with it; one sealed in an item that survives, such as an item in the account's storage, stays. Expired name holds go with them. Pending clan entries waiting for an offline character (removed, disbanded, made chief) go after `social.pending_days` (30; set in `profile/social.toml` under `[social]`). With `social.pending_days = 0` they are kept forever and the pass skips them. Both run in the same daily pass as `item_log`, a minute after the start and then daily, in batches of 100 characters and 1,000 entries, and log `characters_purged` and `social_pending_pruned`.
+- Kept whatever their age: accounts, `mall_log` (unless `mall.log_days` is set), the rename history `name_changes`, and the cloak purchase log. A purged character's `item_log` rows stay until `items.log_days` removes them.
 
 SQLite reuses the space of deleted rows but doesn't give it back to the file system. To shrink the file after a large prune, stop the server and run `sqlite3 <database> 'VACUUM;'` as the service user, with free disk space of the database's size.
 

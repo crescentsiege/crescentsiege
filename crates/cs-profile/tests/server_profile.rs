@@ -43,6 +43,7 @@ fn t_arch_04_server_scalar_key_defaults_types_and_bounds() {
         ("characters.delete_max_level", 0, 65_535, 0),
         ("characters.name_hold_days", 0, 65_535, 7),
         ("characters.purge_days", 0, 65_535, 30),
+        ("social.pending_days", 0, 65_535, 30),
         ("logout.combat_delay", 0, 65_535, 0),
         ("move.broadcast_rate", 1, 120, 10),
         ("move.suspect_count", 1, 65_535, 5),
@@ -1017,4 +1018,29 @@ fn nqs_070_quest_state_bits_parse_limits_and_duplicate_refusal() {
         "{offer_problem}"
     );
     assert_eq!(bits_problem, format!("item 0: {offer_problem}"));
+}
+
+/// OPS-033 (Q-1698): `social.pending_days` is written as `pending_days` under `[social]` in
+/// `profile/social.toml`, and loads as that key; out of range it is refused.
+#[test]
+fn ops_033_social_pending_days_loads_from_the_social_file() {
+    let with = |value: &str| {
+        MemorySource::new()
+            .with(MANIFEST_ID, manifest("1.1", &["social"], &[]))
+            .with(
+                "profile/social.toml",
+                format!("[social]\npending_days = {value}\n"),
+            )
+    };
+    assert_eq!(load(&with("12")).unwrap().int("social.pending_days"), Some(12));
+    assert!(load(&with("65536")).is_err());
+    assert_eq!(
+        schema_file("social.pending_days"),
+        "profile/social.toml",
+        "the key's value file"
+    );
+}
+
+fn schema_file(key: &str) -> String {
+    profile_schema().unwrap().entry(key).unwrap().file()
 }

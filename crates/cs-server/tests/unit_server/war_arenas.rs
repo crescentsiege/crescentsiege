@@ -296,7 +296,7 @@ async fn ticks(world: &World, bot: &mut Bot, entity: EntityId, ticks: u32) -> Ve
 /// The next message `bot` is sent that `matches`; while none is waiting, the clocks move 100 ms
 /// and a zone tick and a war tick run.
 #[track_caller]
-fn ticking<'a>(
+pub(super) fn ticking<'a>(
     world: &'a World,
     bot: &'a mut Bot,
     matches: impl Fn(&S) -> bool + 'a,

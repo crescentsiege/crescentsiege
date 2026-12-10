@@ -8,6 +8,8 @@
 # process, release, reference capture or other external data, and no wall-clock wait: the doubles
 # in docs/testing.md replace I/O and time. Temporary folders written by the real writers are fine.
 # A target with one test that breaks this is not listed; move that test to its own target.
+# Tests that need a GPU may stay in a listed target behind the crate's `gpu` feature (Q-1703):
+# without the feature, the target still needs no GPU.
 
 cs-audio/tests/m4_interfaces.rs
 
@@ -139,6 +141,7 @@ cs-server/tests/unit_world.rs
 
 cs-storage/tests/mall.rs
 cs-storage/tests/migrations.rs
+cs-storage/tests/storage_tests.rs
 
 cs-testdata/tests/m4_interfaces.rs
 cs-testdata/tests/trace_rules.rs

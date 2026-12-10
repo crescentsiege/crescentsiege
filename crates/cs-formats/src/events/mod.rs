@@ -210,4 +210,20 @@ mod tests {
             assert!(validate(event(bad).as_bytes()).is_err(), "{bad}");
         }
     }
+
+    /// specs/48: `give_money`, `take_money` and `give_experience` each take one `amount` (u64).
+    #[test]
+    fn money_and_experience_actions_take_a_u64_amount() {
+        let event = |action: &str| format!("format = 1\n[[event]]\nid = 1\ndo = [{action}]");
+        for op in ["give_money", "take_money", "give_experience"] {
+            for good in [0, 1, i64::MAX] {
+                let action = format!("{{op = '{op}', amount = {good}}}");
+                validate(event(&action).as_bytes()).unwrap_or_else(|e| panic!("{action}: {e:?}"));
+            }
+            for bad in ["amount = -1", "amount = 'ten'", "amount = 1.5", "count = 1"] {
+                let action = format!("{{op = '{op}', {bad}}}");
+                assert!(validate(event(&action).as_bytes()).is_err(), "{action}");
+            }
+        }
+    }
 }

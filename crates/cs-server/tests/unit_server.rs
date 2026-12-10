@@ -36,6 +36,8 @@ mod test_process;
 mod release;
 use release::{Content, REALM, Release};
 
+#[path = "unit_server/audit_files.rs"]
+mod audit_files;
 #[path = "unit_server/board_life.rs"]
 mod board_life;
 #[path = "unit_server/boards.rs"]
@@ -66,6 +68,8 @@ mod mall;
 mod market;
 #[path = "unit_server/messages.rs"]
 mod messages;
+#[path = "unit_server/moderation_lists.rs"]
+mod moderation_lists;
 #[path = "unit_server/notice_delivery.rs"]
 mod notice_delivery;
 #[path = "unit_server/npc_events.rs"]
@@ -102,8 +106,12 @@ mod upgrade_content;
 mod war;
 #[path = "unit_server/war_arenas.rs"]
 mod war_arenas;
+#[path = "unit_server/war_battles.rs"]
+mod war_battles;
 #[path = "unit_server/war_command.rs"]
 mod war_command;
+#[path = "unit_server/war_duels.rs"]
+mod war_duels;
 #[path = "unit_server/war_fights.rs"]
 mod war_fights;
 #[path = "unit_server/war_life.rs"]

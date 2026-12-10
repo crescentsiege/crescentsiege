@@ -331,6 +331,22 @@ fn t_mesh_05_sway_clock() {
         sway.advance(initial, f64::MAX, &mut words(0)),
         Err(EvaluationError::SwayIntervals)
     );
+    for retarget_max in [-1.0, f32::INFINITY, f32::NAN] {
+        let bad = Sway { retarget_max, ..sway };
+        assert_eq!(
+            bad.advance(initial, 1.0, &mut words(0)),
+            Err(EvaluationError::Sway),
+            "retarget_max {retarget_max}"
+        );
+    }
+    let bad = Sway {
+        angles: [0.0, f32::NAN, 0.0],
+        ..sway
+    };
+    assert_eq!(
+        bad.advance(initial, 1.0, &mut words(0)),
+        Err(EvaluationError::Sway)
+    );
 }
 
 #[test] // T-MESH-05: culling, progressive detail and material texture frames.

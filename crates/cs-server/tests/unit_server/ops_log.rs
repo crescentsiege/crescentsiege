@@ -72,7 +72,7 @@ async fn ops_srv_010_a_stalled_log_file_never_stalls_a_zone_tick() {
     // Parts of 4,000 bytes: two of the test's 3.8 KB lines never fit in one.
     settings.max_file_bytes = 4_000;
     let prefix = settings.file_prefix.clone();
-    let log = cs_server::logging::init(&settings, log_config.audit_queue_lines).unwrap();
+    let log = cs_server::logging::init(&settings, &log_config.audit()).unwrap();
     let world = World::start_with(Content::new(), |config| {
         config.log = log_config;
         config.limits.rate_combat_burst = 10_000;

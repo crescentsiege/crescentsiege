@@ -419,4 +419,94 @@ mod tests {
         assert_eq!(limiter.check(mixed[2].id, mixed[2]), PreDecodeDecision::Drop);
         assert_eq!(drops(), 6);
     }
+
+    type Reports = Arc<std::sync::Mutex<Vec<Violation>>>;
+
+    /// A chat limiter on a manual clock whose reports `seen` collects, as an address's limits do.
+    fn reporting(seen: &Reports) -> (MessageLimiter, ManualClock) {
+        let clock = ManualClock::new();
+        let record = seen.clone();
+        let limiter = MessageLimiter::build(
+            &LimitsConfig::default(),
+            Arc::new(clock.clone()),
+            Arc::from([]),
+            Some(Box::new(move |violation| record.lock().unwrap().push(violation))),
+        );
+        (limiter, clock)
+    }
+
+    /// The number of `count` chat messages the limiter drops.
+    fn chat_drops(limiter: &mut MessageLimiter, count: usize) -> usize {
+        (0..count)
+            .filter(|_| limiter.check_class(0x7FF0, MessageClass::Chat) == PreDecodeDecision::Drop)
+            .count()
+    }
+
+    /// LIM-011 with LIM-020: dropped messages are reported for the connection's address with
+    /// their count, at most once a second; the drops not yet reported are reported when the
+    /// limiter ends, and a limiter that dropped nothing reports nothing.
+    #[test]
+    fn lim_020_drops_are_reported_with_their_count_at_most_once_a_second_and_at_the_end() {
+        let seen = Reports::default();
+        let (mut limiter, clock) = reporting(&seen);
+        // The burst of 5 passes; the 3 after it are dropped and wait for the next report.
+        assert_eq!(chat_drops(&mut limiter, 8), 3);
+        assert!(seen.lock().unwrap().is_empty());
+        // A second on, 2 tokens are back; the drop after them reports all 4.
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(chat_drops(&mut limiter, 3), 1);
+        assert_eq!(*seen.lock().unwrap(), [Violation::MessagesDropped(4)]);
+        // Within the second the next drops wait again, and the limiter's end reports them.
+        clock.advance(Duration::from_millis(400));
+        assert_eq!(chat_drops(&mut limiter, 2), 2);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        let debug = format!("{limiter:?}");
+        assert!(debug.starts_with("MessageLimiter {"), "{debug}");
+        assert!(debug.contains("flooded: false"), "{debug}");
+        drop(limiter);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [Violation::MessagesDropped(4), Violation::MessagesDropped(2)]
+        );
+
+        let quiet = Reports::default();
+        let (mut limiter, _clock) = reporting(&quiet);
+        assert_eq!(chat_drops(&mut limiter, 5), 0);
+        drop(limiter);
+        assert!(quiet.lock().unwrap().is_empty());
+    }
+
+    /// LIM-011 with LIM-020: past the 10 s threshold the connection is refused; the flood is
+    /// reported, then the drops not yet reported, and nothing more when the limiter ends.
+    #[test]
+    fn lim_020_a_flood_reports_the_disconnect_then_the_unreported_drops() {
+        let seen = Reports::default();
+        let (mut limiter, _clock) = reporting(&seen);
+        let threshold = LimitsConfig::default().rate(MessageClass::Chat).flood_limit();
+        let mut dropped: u64 = 0;
+        let refused = loop {
+            match limiter.check_class(0x7FF0, MessageClass::Chat) {
+                PreDecodeDecision::Drop => dropped += 1,
+                PreDecodeDecision::Accept => {}
+                PreDecodeDecision::ProtocolError => break dropped,
+            }
+            assert!(dropped <= threshold, "no flood after {dropped} drops");
+        };
+        assert_eq!(
+            refused,
+            threshold - 5,
+            "everything after the burst of 5 was dropped"
+        );
+        assert!(format!("{limiter:?}").contains("flooded: true"));
+        assert_eq!(
+            limiter.check_class(0x7FF0, MessageClass::Movement),
+            PreDecodeDecision::ProtocolError,
+            "a flooded connection refuses every class"
+        );
+        drop(limiter);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [Violation::FloodDisconnect, Violation::MessagesDropped(refused)]
+        );
+    }
 }

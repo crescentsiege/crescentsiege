@@ -55,3 +55,38 @@ fn uint(row: &RowRef<'_>, field: &str) -> Option<u64> {
         _ => None,
     }
 }
+
+/// Compiles a table from TOML rows against a TOML schema, for the unit tests' content.
+#[cfg(test)]
+pub(crate) fn test_table(schema: &str, rows: &str) -> cs_formats::table::Table {
+    use cs_formats::table::{KeyRef, Lookup, Schema, Table, source};
+
+    let schema = Schema::from_toml(schema).unwrap();
+    let compiled = source::compile_with_schema(
+        &schema,
+        "tables/test.toml",
+        rows.as_bytes(),
+        &|_: &str, _: KeyRef<'_>| Lookup::Found,
+        &Default::default(),
+    )
+    .unwrap();
+    Table::from_bytes_expecting(&compiled.bytes, &schema).unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn svd_004_problems_name_their_asset_when_they_have_one() {
+        let asset = ContentProblem::asset("tables/npc_combat.cstbl", "row key 1, column menu: missing 4");
+        assert_eq!(asset.asset.as_deref(), Some("tables/npc_combat.cstbl"));
+        assert_eq!(
+            asset.to_string(),
+            "tables/npc_combat.cstbl: row key 1, column menu: missing 4"
+        );
+        let release = ContentProblem::release("missing global event set");
+        assert_eq!(release.asset, None);
+        assert_eq!(release.to_string(), "missing global event set");
+    }
+}

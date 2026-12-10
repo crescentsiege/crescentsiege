@@ -197,7 +197,9 @@ impl AdminLines {
             .acquire_owned()
             .await
             .map_err(|error| error.to_string())?;
-        let response = self.live.run(request, permit).await;
+        // An admitted caller whose transport reported no ids, as on a named pipe.
+        let caller = live::Caller { uid: None, pid: None };
+        let response = self.live.run(request, caller, permit).await;
         if response.ok {
             Ok(response.output)
         } else {
@@ -220,7 +222,7 @@ impl Ops {
         let status = Arc::new(status::StatusSource {
             started: Instant::now(),
             connections: connections.clone(),
-            worlds,
+            worlds: worlds.clone(),
             storage: storage.clone(),
             shutting_down: shutting_down.clone(),
         });
@@ -229,7 +231,12 @@ impl Ops {
             status::log_every(status.clone(), config.server.status_interval, stopped.clone())
                 .with_current_subscriber(),
         );
-        let live = Arc::new(live::LiveAdmin::new(Arc::new(config.clone()), storage, login));
+        let live = Arc::new(live::LiveAdmin::new(
+            Arc::new(config.clone()),
+            storage,
+            login,
+            worlds,
+        ));
         #[cfg(feature = "test-hooks")]
         let kept = live.clone();
         #[cfg(any(unix, windows))]

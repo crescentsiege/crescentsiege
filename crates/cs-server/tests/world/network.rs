@@ -957,16 +957,18 @@ async fn zone_admission_publishes_population_snapshots_and_periodic_saves() {
     config.worlds.push(maintenance);
     seed(&config, &["First", "Second", "Observer", "Third"]);
     let server = Server::start(config).await.unwrap();
+    // SES-001 (Q-1695): a world in maintenance accepts the world `Hello` and decides after
+    // `Ticket`.
     let mut unavailable = connect(server.world_addr(2).unwrap(), tls.clone()).await;
-    let rejected = unavailable
+    unavailable
         .hello(Hello {
             role: Role::World,
             ..hello()
         })
         .await
         .unwrap()
-        .unwrap_err();
-    assert_eq!(rejected.reason, HelloRejectReason::Maintenance);
+        .unwrap();
+    drop(unavailable);
     let mut first = world_session(&server, tls.clone(), "First").await;
     let first_id = create(&mut first, "FirstHero").await;
     let enter = first.select_character(first_id).await.unwrap();

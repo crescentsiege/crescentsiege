@@ -1,5 +1,5 @@
-//! Character names, deletion, restore and purge (specs/42 CHA-003, CHA-004) on an in-memory
-//! database and a manual clock (TST-007).
+//! Character names, deletion, restore and purge (specs/42 CHA-003, CHA-004), and the daily
+//! retention of OPS-033, on an in-memory database and a manual clock (TST-007).
 
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
@@ -199,7 +199,7 @@ fn cha_004_delete_frees_the_slot_keeps_the_row_and_restores_until_the_purge() {
         db.restore_character(leaving.id, None),
         Err(StorageError::CharacterPurgeExpired)
     );
-    db.purge_expired().unwrap();
+    db.purge_expired(u32::MAX).unwrap();
     assert!(db.load_character(leaving.id).unwrap().is_none());
     assert_eq!(
         db.restore_character(leaving.id, None),
@@ -293,4 +293,390 @@ fn cha_008_rename_checks_names_holds_the_old_one_and_is_logged() {
             row("Strider2", "Walker", NOW + SECS_PER_DAY),
         ]
     );
+}
+
+/// CHA-004, OPS-033 (Q-1698): the purge removes a character deleted more than
+/// `characters.purge_days` ago together with its items: its inventory and its own storage
+/// (`storage.scope = "character"`) and storage money. A character deleted more recently stays
+/// with its items, and so does the account's storage. What OPS-033 keeps stays: the purged
+/// character's `item_log` rows (ISV-110 prunes those by age), its `mall_log` rows (with the
+/// character cleared), its `name_changes` and the account.
+#[test]
+fn ops_033_purge_takes_an_expired_character_with_its_items_and_keeps_the_logs() {
+    let clock = ManualClock::new(NOW);
+    let db = storage(&clock);
+    let owner = account(&db, "Owner");
+    let old = db.create_character(&character(owner, 1, 0, "Elder")).unwrap();
+    let young = db.create_character(&character(owner, 1, 1, "Younger")).unwrap();
+    for (id, serial) in [(old.id, 100), (young.id, 200)] {
+        let mut state = db.load_character(id).unwrap().unwrap().state;
+        state.inventory = vec![slot(1, 0, serial, 5), slot(1, 1, serial + 1, 6)].into();
+        db.save_character_state(id, &state).unwrap();
+        let conn = db.lock_conn().unwrap();
+        conn.execute(
+            "INSERT INTO storage (owner_kind, world, owner, \"index\", serial, item, count, durability,
+                                  state, expires, props)
+             VALUES (1, 0, ?1, 0, ?2, 9, 1, 0, 0, NULL, x'5b5d')",
+            params![id.0 as i64, (serial + 50) as i64],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO storage_money (owner_kind, world, owner, money, revision) VALUES (1, 0, ?1, 77, 1)",
+            params![id.0 as i64],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO item_log (time, kind, serial, from_character, zone, money)
+             VALUES (?1, 'gm', ?2, ?3, 1, 0)",
+            params![NOW, serial as i64, id.0 as i64],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO mall_log (time, account, character, kind, amount, balance, serials, \"by\", reason)
+             VALUES (?1, ?2, ?3, 'grant', 5, 5, '[]', 'test', 'test')",
+            params![NOW, owner.0 as i64, id.0 as i64],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO name_changes (world, kind, subject_id, old_name, new_name, time, source)
+             VALUES (1, 'character', ?1, 'Before', 'After', ?2, 'administrator')",
+            params![id.0 as i64, NOW],
+        )
+        .unwrap();
+    }
+    // The account's own storage, which no character purge touches.
+    db.lock_conn()
+        .unwrap()
+        .execute(
+            "INSERT INTO storage (owner_kind, world, owner, \"index\", serial, item, count, durability,
+                                  state, expires, props)
+             VALUES (0, 1, ?1, 0, 999, 9, 1, 0, 0, NULL, x'5b5d')",
+            params![owner.0 as i64],
+        )
+        .unwrap();
+    let count = |sql: &str, id: i64| -> i64 {
+        db.lock_conn()
+            .unwrap()
+            .query_row(sql, [id], |row| row.get(0))
+            .unwrap()
+    };
+    let held = |id: crate::CharId| {
+        let id = id.0 as i64;
+        [
+            count("SELECT count(*) FROM inventory WHERE character = ?1", id),
+            count(
+                "SELECT count(*) FROM storage WHERE owner_kind = 1 AND owner = ?1",
+                id,
+            ),
+            count(
+                "SELECT count(*) FROM storage_money WHERE owner_kind = 1 AND owner = ?1",
+                id,
+            ),
+        ]
+    };
+
+    db.delete_character(old.id).unwrap();
+    clock.advance_days(10);
+    db.delete_character(young.id).unwrap();
+    clock.advance_days(21);
+    // Elder was deleted 31 days ago, Younger 21: only Elder goes.
+    let report = db.purge_expired(1_000).unwrap();
+    assert_eq!(report.purged_characters, 1);
+    assert!(db.load_character(old.id).unwrap().is_none());
+    assert_eq!(held(old.id), [0, 0, 0]);
+    assert!(db.load_character(young.id).unwrap().unwrap().is_deleted());
+    assert_eq!(held(young.id), [2, 1, 1]);
+    // Kept: the logs, the name history, the account and its storage.
+    for id in [old.id, young.id] {
+        let id = id.0 as i64;
+        assert_eq!(
+            count("SELECT count(*) FROM item_log WHERE from_character = ?1", id),
+            1
+        );
+        assert_eq!(
+            count("SELECT count(*) FROM name_changes WHERE subject_id = ?1", id),
+            1
+        );
+    }
+    assert_eq!(
+        count("SELECT count(*) FROM mall_log WHERE account = ?1", owner.0 as i64),
+        2
+    );
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM mall_log WHERE character IS NULL AND account = ?1",
+            owner.0 as i64
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM storage WHERE owner_kind = 0 AND owner = ?1",
+            owner.0 as i64
+        ),
+        1
+    );
+    assert!(db.get_account_by_id(owner).unwrap().is_some());
+}
+
+/// OPS-033 (Q-1698): one purge call deletes at most `limit` expired characters and `limit`
+/// expired name holds, the oldest deletions first, so a backlog of 25 goes in batches of 10, 10
+/// OPS-033, CHA-009 (Q-1702): a sealed character held by an item the purge deletes goes with
+/// it: Held, sealed in the expired character's inventory item, and Nested, sealed in an item of
+/// Held's inventory. Kept, sealed in an item of the account's storage, which survives, stays,
+/// sealed in it. The sealed characters count as purged, beyond the call's limit of one.
+#[test]
+fn ops_033_q_1702_purge_takes_the_sealed_characters_its_items_hold_and_keeps_the_others() {
+    let clock = ManualClock::new(NOW);
+    let db = storage(&clock);
+    let owner = account(&db, "Owner");
+    let elder = db.create_character(&character(owner, 1, 0, "Elder")).unwrap();
+    let held = db.create_character(&character(owner, 1, 1, "Held")).unwrap();
+    let nested = db.create_character(&character(owner, 1, 2, "Nested")).unwrap();
+    let kept = db.create_character(&character(owner, 1, 3, "Kept")).unwrap();
+    for (id, serial) in [(elder.id, 100), (held.id, 300)] {
+        let mut state = db.load_character(id).unwrap().unwrap().state;
+        state.inventory = vec![slot(1, 0, serial, 5)].into();
+        db.save_character_state(id, &state).unwrap();
+    }
+    {
+        let conn = db.lock_conn().unwrap();
+        conn.execute(
+            "INSERT INTO storage (owner_kind, world, owner, \"index\", serial, item, count, durability,
+                                  state, expires, props)
+             VALUES (0, 1, ?1, 0, 999, 9, 1, 0, 0, NULL, x'5b5d')",
+            params![owner.0 as i64],
+        )
+        .unwrap();
+        for (id, serial) in [(held.id, 100_i64), (nested.id, 300), (kept.id, 999)] {
+            conn.execute(
+                "UPDATE characters SET account_id = NULL, slot = NULL, sealed_in = ?2 WHERE id = ?1",
+                params![id.0 as i64, serial],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sealed_items (serial, character) VALUES (?1, ?2)",
+                params![serial, id.0 as i64],
+            )
+            .unwrap();
+        }
+    }
+    db.delete_character(elder.id).unwrap();
+    clock.advance_days(31);
+
+    let report = db.purge_expired(1).unwrap();
+    assert_eq!(report.purged_characters, 3, "Elder, Held and Nested");
+    for gone in [elder.id, held.id, nested.id] {
+        assert!(db.load_character(gone).unwrap().is_none(), "{gone:?}");
+    }
+    assert!(db.load_character(kept.id).unwrap().is_some());
+    let conn = db.lock_conn().unwrap();
+    let seals: Vec<(i64, i64)> = conn
+        .prepare("SELECT serial, character FROM sealed_items ORDER BY serial")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(seals, [(999, kept.id.0 as i64)]);
+    let sealed_in: Option<i64> = conn
+        .query_row(
+            "SELECT sealed_in FROM characters WHERE id = ?1",
+            [kept.id.0 as i64],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(sealed_in, Some(999));
+    drop(conn);
+    assert_eq!(db.purge_expired(1).unwrap().purged_characters, 0);
+}
+
+/// and 5, and a fourth call finds nothing.
+#[test]
+fn ops_033_purge_deletes_at_most_limit_characters_and_holds_per_call() {
+    let clock = ManualClock::new(NOW);
+    let db = storage(&clock);
+    let mut deleted = Vec::new();
+    for index in 0..25_u8 {
+        let owner = account(&db, &format!("Owner{index}"));
+        let made = db
+            .create_character(&character(owner, 1, 0, &format!("Gone{index}")))
+            .unwrap();
+        db.delete_character(made.id).unwrap();
+        deleted.push(made.id);
+        clock.advance_secs(60);
+    }
+    clock.advance_days(31);
+    let mut reports = Vec::new();
+    let mut remaining = Vec::new();
+    for _ in 0..4 {
+        let report = db.purge_expired(10).unwrap();
+        reports.push((report.purged_characters, report.purged_name_holds));
+        // Which of the 25, in deletion order, are still there.
+        remaining.push(
+            deleted
+                .iter()
+                .map(|id| db.load_character(*id).unwrap().is_some())
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert_eq!(reports, [(10, 10), (10, 10), (5, 5), (0, 0)]);
+    // The oldest deletions go first.
+    for (batch, left) in remaining.iter().enumerate() {
+        let gone = (10 * (batch + 1)).min(25);
+        let expected: Vec<bool> = (0..25).map(|index| index >= gone).collect();
+        assert_eq!(left, &expected, "after batch {batch}");
+    }
+}
+
+/// OPS-033 (Q-1698): `social.pending_days` drops `social_pending` rows (CSS-045) older than the
+/// cut-off, at most `limit` a call and the oldest first; younger rows stay for delivery.
+#[test]
+fn ops_033_social_pending_rows_older_than_the_cutoff_go_in_bounded_batches() {
+    let clock = ManualClock::new(NOW);
+    let db = storage(&clock);
+    let owner = account(&db, "Owner");
+    let member = db.create_character(&character(owner, 1, 0, "Member")).unwrap();
+    {
+        let conn = db.lock_conn().unwrap();
+        for age in 0..7_i64 {
+            conn.execute(
+                "INSERT INTO social_pending (character, kind, clan_name, time)
+                 VALUES (?1, 'clan_removed', 'Old', ?2)",
+                params![member.id.0 as i64, NOW - 40 * SECS_PER_DAY - age],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO social_pending (character, kind, clan_name, time)
+             VALUES (?1, 'clan_chief', 'New', ?2)",
+            params![member.id.0 as i64, NOW - SECS_PER_DAY],
+        )
+        .unwrap();
+    }
+    let cutoff = NOW - 30 * SECS_PER_DAY;
+    let batches: Vec<u64> = (0..4)
+        .map(|_| db.prune_social_pending(cutoff, 3).unwrap())
+        .collect();
+    assert_eq!(batches, [3, 3, 1, 0]);
+    let left: Vec<String> = db
+        .lock_conn()
+        .unwrap()
+        .prepare("SELECT clan_name FROM social_pending")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(left, ["New"]);
+}
+
+fn create(db: &SqliteStorage, account_id: AccountId, world: WorldId, slot: u8, name: &str) -> crate::CharId {
+    db.create_character(&character(account_id, world, slot, name))
+        .unwrap()
+        .id
+}
+
+/// SRV-002 `character list`: characters in id order, a page at a time after the last id seen,
+/// of one world or all, with or without the deleted ones.
+#[test]
+fn srv_002_character_list_pages_in_id_order_by_world_with_or_without_the_deleted() {
+    let clock = ManualClock::new(NOW);
+    let db = storage(&clock);
+    let first = account(&db, "First");
+    let second = account(&db, "Second");
+    let alda = create(&db, first, 1, 0, "Alda");
+    let brin = create(&db, first, 2, 0, "Brin");
+    let cato = create(&db, second, 1, 0, "Cato");
+    let dara = create(&db, second, 1, 1, "Dara");
+    db.delete_character(cato).unwrap();
+    let ids = |world: Option<WorldId>,
+               deleted: bool,
+               after: Option<crate::CharId>,
+               limit: u32|
+     -> Vec<crate::CharId> {
+        db.list_all_characters(world, deleted, after, limit)
+            .unwrap()
+            .iter()
+            .map(|character| character.id)
+            .collect()
+    };
+    assert_eq!(ids(None, true, None, 10), [alda, brin, cato, dara]);
+    assert_eq!(ids(None, false, None, 10), [alda, brin, dara]);
+    assert_eq!(ids(Some(1), true, None, 10), [alda, cato, dara]);
+    assert_eq!(ids(Some(1), false, None, 10), [alda, dara]);
+    assert_eq!(ids(Some(3), true, None, 10), []);
+    // Pages: at most `limit` rows after the last id seen.
+    assert_eq!(ids(None, true, None, 2), [alda, brin]);
+    assert_eq!(ids(None, true, Some(brin), 2), [cato, dara]);
+    assert_eq!(ids(None, false, Some(brin), 1), [dara]);
+    assert_eq!(ids(Some(1), true, Some(alda), 1), [cato]);
+    assert_eq!(ids(Some(1), false, Some(alda), 5), [dara]);
+    assert_eq!(ids(None, true, Some(dara), 2), []);
+    assert_eq!(ids(None, true, None, 0), []);
+
+    let listed: Vec<_> = db
+        .list_all_characters(Some(1), true, None, 10)
+        .unwrap()
+        .into_iter()
+        .map(|character| {
+            (
+                character.name,
+                character.world,
+                character.account_id,
+                character.deleted_at,
+                character.state.zone,
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("Alda".to_owned(), 1, Some(first), None, 1),
+            ("Cato".to_owned(), 1, Some(second), Some(NOW), 1),
+            ("Dara".to_owned(), 1, Some(second), None, 1),
+        ]
+    );
+}
+
+/// SRV-002 `character move`: a character's zone, position and heading are written with its save
+/// time; an unknown or deleted character is not found, and a position or heading that is not
+/// finite is refused, leaving the character as it was.
+#[test]
+fn srv_002_character_move_writes_zone_position_and_heading() {
+    let clock = ManualClock::new(NOW);
+    let db = storage(&clock);
+    let owner = account(&db, "Owner");
+    let mover = create(&db, owner, 1, 0, "Mover");
+    let gone = create(&db, owner, 1, 1, "Gone");
+    db.delete_character(gone).unwrap();
+
+    clock.advance_secs(30);
+    db.move_character(mover, 3, [10.5, 2.0, -4.25], 1.5).unwrap();
+    let moved = db.load_character(mover).unwrap().unwrap();
+    assert_eq!(
+        (moved.state.zone, moved.state.position, moved.state.heading),
+        (3, [10.5, 2.0, -4.25], 1.5)
+    );
+    assert_eq!(moved.last_saved_at, NOW + 30);
+
+    assert!(matches!(
+        db.move_character(crate::CharId(999_999), 3, [0.0; 3], 0.0),
+        Err(StorageError::CharacterNotFound)
+    ));
+    assert!(matches!(
+        db.move_character(gone, 3, [0.0; 3], 0.0),
+        Err(StorageError::CharacterNotFound)
+    ));
+    for (position, heading) in [
+        ([f32::NAN, 0.0, 0.0], 0.0),
+        ([0.0, f32::INFINITY, 0.0], 0.0),
+        ([0.0, 0.0, 0.0], f32::NEG_INFINITY),
+    ] {
+        assert!(matches!(
+            db.move_character(mover, 4, position, heading),
+            Err(StorageError::InvalidInput(_))
+        ));
+    }
+    assert_eq!(db.load_character(mover).unwrap().unwrap().state, moved.state);
 }

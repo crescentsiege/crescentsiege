@@ -76,6 +76,7 @@ impl Wars {
         self.restore_castles(ctx, world).await?;
         self.restore_rulers(ctx, world).await?;
         Self::restore_detentions(ctx, world).await?;
+        Self::restore_mutes(ctx, world).await?;
         if self.data.definitions.is_empty() {
             return self.advance(ctx, world, &mut clock, self.wall_time()).await;
         }

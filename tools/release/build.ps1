@@ -5,7 +5,14 @@ Builds the Windows release files: tools/release/build.ps1 windows-x86-64 [-Out D
 .DESCRIPTION
 The Windows counterpart of tools/release/build.sh. On Windows x86-64 it writes to DIR:
   client.windows-x86-64\ and launcher.windows-x86-64\, the OPS-013 folder packages, and a .zip of each;
-  CrescentSiege-<version>-windows-x86-64.zip, the player download, with cs-launcher.exe.
+  CrescentSiege-<version>-windows-x86-64.zip, the player download, with cs-launcher.exe;
+  CrescentSiege-<version>-cs-pack-windows-x86-64.zip, -cs-server-windows-x86-64.zip and
+  -client-windows-x86-64.zip, the realm downloads.
+
+The realm downloads are for people who run their own realm from the release (docs/hosting.md, "Run your own
+realm from release binaries"), as in build.sh. Each one has a folder of the archive's own name at its root,
+holding the program (or, for -client-, the client.windows-x86-64 folder package unchanged), LICENSE-APACHE,
+LICENSE-MIT and a README.txt made from tools/release/README.<tool>.txt.
 
 The version is the crate version shared by cs-client, cs-launcher, cs-pack and cs-server (cargo metadata).
 Before building anything, the script fails unless that version is newer than the last published one in
@@ -117,12 +124,15 @@ if ($hasUrl) {
     Write-Host 'build.ps1: CS_BUILD_URL and CS_BUILD_KEYS are not set; the launcher has no built-in build host'
 }
 
-Invoke-Native cargo @('build', '--release', '--locked', '-p', 'cs-client', '-p', 'cs-launcher')
+Invoke-Native cargo @('build', '--release', '--locked', '-p', 'cs-client', '-p', 'cs-launcher', '-p', 'cs-pack',
+    '-p', 'cs-server')
 
 $client = "client.$Platform"
 $launcher = "launcher.$Platform"
 $download = "CrescentSiege-$version-$Platform.zip"
-foreach ($item in $client, $launcher, "$client-$version.zip", "$launcher-$version.zip", $download, 'SHA256SUMS') {
+$realmDownloads = @('cs-pack', 'cs-server', 'client' | ForEach-Object { "CrescentSiege-$version-$_-$Platform.zip" })
+$outputs = @($client, $launcher, "$client-$version.zip", "$launcher-$version.zip", $download, 'SHA256SUMS') + $realmDownloads
+foreach ($item in $outputs) {
     $path = Join-Path $Out $item
     if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
 }
@@ -163,5 +173,31 @@ New-Zip $launcherDir (Join-Path $Out "$launcher-$version.zip")
 
 # The player download: the launcher alone.
 New-Zip (Join-Path $launcherDir 'cs-launcher.exe') (Join-Path $Out $download)
+
+# New-RealmDownload <tool> <paths>: CrescentSiege-<version>-<tool>-<platform>.zip with the paths, the licences
+# and README.txt from README.<tool>.txt in a folder of the same name. Directories are copied whole.
+# The folders are put together under the target directory, as build.sh does, and removed afterwards.
+$work = Join-Path $targetDir "release-work.$([guid]::NewGuid().ToString('N'))"
+function New-RealmDownload([string] $Tool, [string[]] $Paths) {
+    $name = "CrescentSiege-$version-$Tool-$Platform"
+    $dir = Join-Path $work $name
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    foreach ($path in $Paths) { Copy-Item -LiteralPath $path -Destination $dir -Recurse }
+    foreach ($licence in 'LICENSE-APACHE', 'LICENSE-MIT') {
+        Copy-Item -LiteralPath (Join-Path $root $licence) -Destination $dir
+    }
+    $readme = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot "README.$Tool.txt"))
+    $readme = $readme.Replace('@VERSION@', $version).Replace('@PLATFORM@', $Platform).Replace('@PACKAGE@', $client)
+    [System.IO.File]::WriteAllText((Join-Path $dir 'README.txt'), $readme, [System.Text.UTF8Encoding]::new($false))
+    New-Zip $dir (Join-Path $Out "$name.zip")
+}
+try {
+    New-RealmDownload 'cs-pack' @(Join-Path $bin 'cs-pack.exe')
+    New-RealmDownload 'cs-server' @((Join-Path $bin 'cs-server.exe'), (Join-Path $root 'deploy/server.example.toml'))
+    # The same client package as client.<platform>-<version>.zip, for a realm's own build host.
+    New-RealmDownload 'client' @($clientDir)
+} finally {
+    Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+}
 
 Write-Host 'build.ps1: done'

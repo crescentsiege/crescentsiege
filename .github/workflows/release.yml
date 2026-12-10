@@ -2,8 +2,9 @@
 # windows-tests job: the workspace's tests on Windows without the GPU tests (tools/release/windows-tests.sh). The
 # Windows build waits for it, so a Windows test failure stops that build; the Linux builds don't wait. The full gates
 # in ci.yml still run on the exact tree before a release is published, as docs/hosting.md describes.
-# The draft GitHub release holds only the launcher downloads and their SHA256SUMS; the folder packages, cs-pack
-# and the server stay workflow artifacts. A maintainer reviews and publishes the draft.
+# The draft GitHub release holds the launcher downloads, the realm downloads (cs-pack, cs-server and the client
+# package, for people who run their own realm; see docs/hosting.md) and their SHA256SUMS. The folder packages stay
+# workflow artifacts. A maintainer reviews and publishes the draft.
 name: release
 on:
   push:
@@ -119,15 +120,15 @@ jobs:
       - name: Build
         shell: bash
         run: tools/release/build.sh "${{ matrix.platform }}" --out dist
-      # Workflow artifacts. Only the launcher downloads become release assets (the draft job); the publish
-      # script fetches the rest with `gh run download`. The folder packages travel as their archives, which
-      # keep the executables' file modes.
+      # Workflow artifacts. The launcher downloads and the realm downloads become release assets (the draft
+      # job); the publish script fetches the folder packages with `gh run download`. The folder packages travel
+      # as their archives, which keep the executables' file modes.
       - name: Upload the launcher download
         if: matrix.platform != 'linux-aarch64'
         uses: actions/upload-artifact@v4
         with:
           name: launcher-download-${{ matrix.platform }}
-          path: dist/CrescentSiege-*
+          path: dist/CrescentSiege-*.AppImage
           if-no-files-found: error
       - name: Upload the folder packages
         if: matrix.platform != 'linux-aarch64'
@@ -138,19 +139,15 @@ jobs:
             dist/client.${{ matrix.platform }}-*
             dist/launcher.${{ matrix.platform }}-*
           if-no-files-found: error
-      - name: Upload cs-pack
-        if: matrix.platform == 'linux-x86-64'
+      # cs-pack, cs-server and the client package on linux-x86-64; cs-pack and cs-server on linux-aarch64.
+      - name: Upload the realm downloads
         uses: actions/upload-artifact@v4
         with:
-          name: cs-pack-linux-x86-64
-          path: dist/cs-pack-*.tar.gz
-          if-no-files-found: error
-      - name: Upload the server
-        if: matrix.platform == 'linux-aarch64'
-        uses: actions/upload-artifact@v4
-        with:
-          name: server-linux-aarch64
-          path: dist/cs-server-*.tar.gz
+          name: realm-downloads-${{ matrix.platform }}
+          path: |
+            dist/CrescentSiege-*-cs-pack-*
+            dist/CrescentSiege-*-cs-server-*
+            dist/CrescentSiege-*-client-*
           if-no-files-found: error
 
   build-windows:
@@ -172,12 +169,17 @@ jobs:
       - name: Build
         shell: pwsh
         run: ./tools/release/build.ps1 windows-x86-64 -Out dist
-      # The same artifacts as the build job's linux-x86-64 leg.
+      # The same artifacts as the build job's linux-x86-64 leg. The realm downloads share the launcher
+      # download's name pattern, so its upload leaves them out.
       - name: Upload the launcher download
         uses: actions/upload-artifact@v4
         with:
           name: launcher-download-windows-x86-64
-          path: dist/CrescentSiege-*
+          path: |
+            dist/CrescentSiege-*
+            !dist/CrescentSiege-*-cs-pack-*
+            !dist/CrescentSiege-*-cs-server-*
+            !dist/CrescentSiege-*-client-*
           if-no-files-found: error
       - name: Upload the folder packages
         uses: actions/upload-artifact@v4
@@ -186,6 +188,15 @@ jobs:
           path: |
             dist/client.windows-x86-64-*
             dist/launcher.windows-x86-64-*
+          if-no-files-found: error
+      - name: Upload the realm downloads
+        uses: actions/upload-artifact@v4
+        with:
+          name: realm-downloads-windows-x86-64
+          path: |
+            dist/CrescentSiege-*-cs-pack-*
+            dist/CrescentSiege-*-cs-server-*
+            dist/CrescentSiege-*-client-*
           if-no-files-found: error
 
   draft:
@@ -205,12 +216,22 @@ jobs:
           pattern: launcher-download-*
           path: dist
           merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: realm-downloads-*
+          path: dist
+          merge-multiple: true
       - name: Check the release assets
         shell: bash
         run: |
           set -euo pipefail
           version=$(tools/release/version.sh)
-          expected=$(printf '%s\n' "CrescentSiege-$version-linux-x86-64.AppImage" "CrescentSiege-$version-windows-x86-64.zip")
+          # The launcher downloads, then the realm downloads.
+          names=(linux-x86-64.AppImage windows-x86-64.zip
+            cs-pack-linux-x86-64.tar.gz cs-pack-linux-aarch64.tar.gz cs-pack-windows-x86-64.zip
+            cs-server-linux-x86-64.tar.gz cs-server-linux-aarch64.tar.gz cs-server-windows-x86-64.zip
+            client-linux-x86-64.tar.gz client-windows-x86-64.zip)
+          expected=$(printf '%s\n' "${names[@]/#/CrescentSiege-$version-}" | LC_ALL=C sort)
           found=$(cd dist && find . -type f -printf '%P\n' | LC_ALL=C sort)
           if [[ $found != "$expected" ]]; then
             printf '::error::expected exactly these release assets:\n%s\nfound:\n%s\n' "$expected" "$found"

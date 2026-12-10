@@ -345,6 +345,7 @@ impl StallModels {
 
     /// The clocks of the effects each visible counter's attached effect plugs show (T-ENG-01).
     #[cfg(all(test, feature = "dev"))]
+    #[cfg(feature = "gpu")]
     pub(crate) fn effect_plug_clocks(&self) -> Vec<Vec<f32>> {
         self.visible
             .iter()

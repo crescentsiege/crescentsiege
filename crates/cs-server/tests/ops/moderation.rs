@@ -3,30 +3,41 @@
 //! operator does with `cs-server` against a running or a stopped realm, and the audit trail both
 //! leave in the log files an operator reads afterwards (`[log] dir`).
 //!
-//! - WAR-086: a player reports another; a GM lists the report as the spec gives it.
-//! - GM-002, LIM-013: `mute` refuses the player's chat (`ChatFail { muted }`) across a kick and a
-//!   new session, and ends at its time; a restart ends it too.
+//! - WAR-086, GM-011: a player reports another; the online GMs get `Notice { "report.new" }`, a
+//!   GM lists the report as the spec gives it, an operator lists it through the status socket,
+//!   and a GM closes it (`report close`), audited.
+//! - GM-002, GM-010, LIM-013: `mute` refuses the player's chat (`ChatFail { muted }`) across a
+//!   kick and a new session, and ends at its time. A mute is stored: it outlives a restart, may
+//!   target an offline character, and is listed by `mutes` and `cs-server moderation list`;
+//!   `cs-server character mute <name> 0` ends one on the running server.
 //! - WAR-087: a GM asks, the player answers, the GM detains: the player is moved to
 //!   `question.detain` and held there (a warp out is refused) until `release`; a detention outlives
 //!   a restart and an operator's move, and applies at the next login.
 //! - GM-002, SES-010: `kick` disconnects with `kicked`, and the player logs back in.
 //! - ACC-006, SRV-002, SRV-031: `cs-server account ban` / `unban` live through the status socket
-//!   (the player is disconnected with `banned`, its trade ends `left` with nothing moved and its
-//!   party shows it offline; its login gets `LoginFail { banned }` with the ban's end) and on a
-//!   stopped realm (applied at the next start).
+//!   (the player is disconnected with `banned`, its trade ends `left` with nothing moved and it
+//!   leaves its party at once, `PartyRemoved { offline }` with no disconnect grace; its login gets
+//!   `LoginFail { banned }` with the ban's end) and on a stopped realm (applied at the next start).
+//! - GM-010 (Q-1700): an administrator's in-game `ban <name> 2h <reason>` mid-trade and
+//!   mid-party does the same, and `unban` lifts it.
 //! - GM-002: a helper's level has none of these commands, and a GM's command naming a character
 //!   of a higher level, or one that is offline, answers as for a name nobody has.
-//! - GM-003, ACC-008, SRV-010, ARCH-123: every action leaves its audit line (who, whom, what,
-//!   why where there is one, when) in the server's or the admin commands' log file, and with both
-//!   log queues at their smallest none is dropped.
-//! - ISV-110, GM-002 `itemlog`: an item's journey (loot, trade, destruction) and a character's
-//!   item and money rows, as a GM answers "my item vanished".
+//! - GM-003, ACC-008, SRV-010, ARCH-123, OPS-033: every action leaves its audit line (who, whom,
+//!   what, why where there is one, when) in the audit files, `cs-server-audit-<time>.log`, which
+//!   the server and the admin commands share and no ordinary rotation deletes, the offline ones
+//!   naming the OS user (uid and name, Q-1700); and with both log queues at their smallest none
+//!   is dropped.
+//! - GM-013 (Q-1700): a burst of GM commands over the rate limit is answered `rate limited` and
+//!   audited, never dropped silently.
+//! - ISV-110, GM-002, GM-010, GM-012 `itemlog` and `cs-server character history`: an item's
+//!   journey (loot, trade, destruction) and a character's item and money rows, online or
+//!   offline, as a GM or an operator answers "my item vanished".
 //!
 //! Waits are on conditions; the only timed waits are the mute's own minute.
 
 use cs_bot::proto::{
-    ChatChannel, ChatFailReason, ChatSend, GmResult, LoginFail, PartyAnswer, PartyInvite, Question,
-    QuestionOp, Report, ReportListRequest, WkcCode,
+    ChatChannel, ChatFailReason, ChatSend, GmResult, LoginFail, PartyAnswer, PartyInvite, PartyRemovedReason,
+    Question, QuestionOp, Report, ReportListRequest, WkcCode,
 };
 use cs_server::admin::format_unix_utc;
 use time::OffsetDateTime;
@@ -67,15 +78,13 @@ fn moderation_seats() -> [Seat; 6] {
     ]
 }
 
-/// A realm whose server and admin commands write log files under `<state>/logs`, keeping every
-/// file of the drill (`max_files` 100: with the default 5, each admin command starts a new
-/// file and the sixth deletes the first). `extra` adds `[log]` keys and later sections.
+/// A realm whose server and admin commands write log files under `<state>/logs`, with the
+/// default bounds: each admin command starts a new `cs-server-admin` file and the sixth deletes
+/// the first, but their audit lines stay in the audit files (OPS-033). `extra` adds `[log]` keys
+/// and later sections.
 async fn logged_realm(release: &Release, server: &str, extra: &str) -> Realm {
     let mut realm = Realm::new(release, "", server).await;
-    realm.log = format!(
-        "dir = \"{}\"\nmax_files = 100\n{extra}",
-        realm.state.join("logs").display()
-    );
+    realm.log = format!("dir = \"{}\"\n{extra}", realm.state.join("logs").display());
     realm.write_config(0);
     realm
 }
@@ -138,10 +147,14 @@ fn question(player: &InWorld, op: QuestionOp, name: Option<&str>, text: Option<&
 
 /// The next `Question` with `op`.
 async fn questioned(player: &mut InWorld, op: QuestionOp) -> Question {
-    receive(&mut player.bot, "the question message", |message| match message {
-        ServerMessage::Question(question) if question.op == op => Some(question),
-        _ => None,
-    })
+    receive(
+        &mut player.bot,
+        &format!("the question message {op:?}"),
+        |message| match message {
+            ServerMessage::Question(question) if question.op == op => Some(question),
+            _ => None,
+        },
+    )
     .await
 }
 
@@ -192,6 +205,82 @@ async fn ask_and_detain(warden: &mut InWorld, rowdy: &mut InWorld, name: &str, a
         (2, 24.0, 24.0)
     );
     arrive(&mut rowdy.bot, 2).await;
+}
+
+/// `plaintiff` invites `rowdy` to a party, opens a trade with it and offers its rations.
+async fn party_and_trade(plaintiff: &mut InWorld, rowdy: &mut InWorld) {
+    // NQS-061: an inviter asks the same name at most once per `party.invite_interval` (1 s by
+    // default) and is otherwise ignored, so the invitation is repeated until it arrives.
+    let deadline = Instant::now() + WAIT;
+    let invited = loop {
+        plaintiff
+            .bot
+            .party_invite(PartyInvite {
+                name: "Brawler".into(),
+            })
+            .unwrap();
+        let invitation = receive(&mut rowdy.bot, "the party invitation", |message| match message {
+            ServerMessage::PartyInvited(invited) => Some(invited),
+            _ => None,
+        });
+        match timeout(Duration::from_secs(2), invitation).await {
+            Ok(invited) => break invited,
+            Err(_) => assert!(Instant::now() < deadline, "no party invitation reached Brawler"),
+        }
+    };
+    rowdy
+        .bot
+        .party_answer(PartyAnswer {
+            from: invited.from,
+            accept: true,
+            blocked: false,
+        })
+        .unwrap();
+    for player in [&mut *plaintiff, &mut *rowdy] {
+        receive(&mut player.bot, "the party", |message| match message {
+            ServerMessage::PartyInfo(_) => Some(()),
+            _ => None,
+        })
+        .await;
+    }
+    open_trade(plaintiff, rowdy).await;
+    let rations = plaintiff
+        .inventory
+        .slots
+        .iter()
+        .find(|slot| slot.inst.item == RATIONS)
+        .unwrap()
+        .clone();
+    offer(plaintiff, rowdy, rations.pos.clone(), &rations.inst).await;
+}
+
+/// ISV-077, NQS-064, GM-010 (Q-1700): once `rowdy_id` is banned, its partner's trade ends `left`
+/// and its party removes it at once, `PartyRemoved { offline }`, never showing it offline in a
+/// disconnect grace first.
+async fn removed_at_once(plaintiff: &mut InWorld, rowdy_id: u64) {
+    let (mut trade_ended, mut removed) = (None, None);
+    receive(
+        &mut plaintiff.bot,
+        "the trade's end and the party's removal",
+        |message| {
+            match message {
+                ServerMessage::TradeState(state) if state.state == TradePhase::None => {
+                    trade_ended = Some(state.reason);
+                }
+                ServerMessage::PartyRemoved(removal) if removal.member == rowdy_id => {
+                    removed = Some(removal.reason);
+                }
+                ServerMessage::PartyMemberInfo(info) if info.member == rowdy_id && !info.online => {
+                    panic!("the banned member was kept in the party's grace: {info:?}");
+                }
+                _ => {}
+            }
+            (trade_ended.is_some() && removed.is_some()).then_some(())
+        },
+    )
+    .await;
+    assert_eq!(trade_ended, Some(Some(TradeReason::Left)));
+    assert_eq!(removed, Some(PartyRemovedReason::Offline));
 }
 
 /// The reason the server disconnected `player`.
@@ -263,17 +352,21 @@ fn stamp() -> String {
         .unwrap()
 }
 
-/// The lines of the log files in `dir` of the server (`cs-server-<time>.log`) or of the admin
-/// commands (`cs-server-admin-<time>.log`), in the order of their stamps (each process writes
-/// its own file, and a file's name does not order processes started in the same second).
-fn log_lines(dir: &Path, admin: bool) -> Vec<String> {
+/// The server's own log files: `cs-server-<time>.log`.
+const SERVER_LOG: &str = "cs-server";
+/// The audit files of the server and the admin commands (OPS-033): `cs-server-audit-<time>.log`.
+const AUDIT_LOG: &str = "cs-server-audit";
+
+/// The lines of the log files in `dir` named `<prefix>-<time>.log` (and their parts), in the
+/// order of their stamps (each process writes its own file, and a file's name does not order
+/// processes started in the same second).
+fn log_lines(dir: &Path, prefix: &str) -> Vec<String> {
     let files: Vec<PathBuf> = fs::read_dir(dir)
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .filter(|path| {
             let name = path.file_name().unwrap().to_str().unwrap();
-            let is_admin = name.starts_with("cs-server-admin-");
-            name.starts_with("cs-server-") && name.ends_with(".log") && is_admin == admin
+            cs_platform::log::parse_log_file_name(prefix, name).is_some()
         })
         .collect();
     let mut lines: Vec<String> = files
@@ -398,7 +491,9 @@ fn question_line(caller: &Player, name: &str, line: &str, ok: bool, result: &str
 async fn moderation_drill_report_mute_kick_detain_ban_live_and_offline_leave_their_audit_trail() {
     let built = drill_release_with(Some(("war", DETAIN)));
     let release = Release::of(&built);
-    // A GM types faster than the default 5 commands a second here.
+    // A GM types faster than the default 5 commands a second here. A GM's question requests
+    // count as class gm too (MSG-031, Q-1705), so they share this raised GM bucket and the
+    // players' default chat bucket stays as it is.
     let mut realm = logged_realm(
         &release,
         "shutdown_countdown = \"0s\"",
@@ -417,11 +512,11 @@ async fn moderation_drill_report_mute_kick_detain_ban_live_and_offline_leave_the
     let mut plaintiff = realm.enter(&players[PLAINTIFF]).await;
     let mut rowdy = realm.enter(&players[ROWDY]).await;
     let mut warden = realm.enter(&players[WARDEN]).await;
-    let _overseer = realm.enter(&players[OVERSEER]).await;
+    let mut overseer = realm.enter(&players[OVERSEER]).await;
     let mut aide = realm.enter(&players[AIDE]).await;
 
-    // WAR-086: the report, the reported player's notice, and the GM's list (the only place a
-    // GM sees reports: no notice reaches GMs, and no operator command lists them).
+    // WAR-086: the report, the reported player's notice, the GMs' notice (GM-011), and the GM's
+    // list.
     let filed = unix_now();
     plaintiff
         .bot
@@ -442,6 +537,20 @@ async fn moderation_drill_report_mute_kick_detain_ban_live_and_offline_leave_the
     })
     .await;
     assert_eq!(notice, "spams the market");
+    // GM-011: each online GM is told of the new report, with whom it names and who filed it.
+    let told = receive(
+        &mut warden.bot,
+        "the GM's report notice",
+        |message| match message {
+            ServerMessage::Notice(notice) if notice.text.as_deref() == Some("report.new") => Some(notice),
+            _ => None,
+        },
+    )
+    .await;
+    assert_eq!(
+        (told.kind.as_str(), told.args.as_slice()),
+        ("gm", ["Brawler".to_owned(), "Petitioner".to_owned()].as_slice())
+    );
     let list = |player: &mut InWorld| {
         player
             .bot
@@ -480,6 +589,37 @@ async fn moderation_drill_report_mute_kick_detain_ban_live_and_offline_leave_the
         ("Brawler", "Petitioner", "spams the market", 0, 0, false)
     );
     assert!((filed..=unix_now()).contains(&row.date), "{row:?}");
+    // GM-010, GM-012: the GM's `reports` and the operator's `report list` through the status
+    // socket name it; the GM closes it with a reason, and neither lists it any more.
+    let reports = done(&mut warden, "reports").await;
+    assert!(reports.starts_with("open reports, page 1 of 1\n#"), "{reports}");
+    assert!(
+        reports.contains(" Brawler by Petitioner at ")
+            && reports.ends_with(": spams the market (consents 0, objections 0)"),
+        "{reports}"
+    );
+    let report_id: u32 = reports.lines().nth(1).unwrap()[1..]
+        .split(' ')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let listed = succeeded(&realm.cli(&["report", "list"]));
+    assert!(
+        listed.contains(&format!("#{report_id} Brawler by Petitioner at ")),
+        "{listed}"
+    );
+    let close = format!("report close {report_id} warned in game");
+    assert_eq!(
+        done(&mut warden, &close).await,
+        format!("closed report #{report_id} against Brawler")
+    );
+    assert_eq!(
+        done(&mut warden, "reports").await,
+        "no open reports on page 1 of 1"
+    );
+    let listed = succeeded(&realm.cli(&["report", "list"]));
+    assert!(listed.contains("no open reports in world 1"), "{listed}");
 
     // GM-002: a helper has none of the moderation commands; a GM's command naming a higher level
     // or an offline character answers exactly as one naming nobody.
@@ -496,7 +636,13 @@ async fn moderation_drill_report_mute_kick_detain_ban_live_and_offline_leave_the
     for verb in ["kick {}", "mute {} 1", "where {}"] {
         let nobody = gm(&mut warden, &verb.replace("{}", "Nobody")).await;
         assert!(!nobody.ok, "{nobody:?}");
-        for name in ["Steward", "Wanderer"] {
+        // GM-010: a mute is stored, so an offline character may be muted (below).
+        let names: &[&str] = if verb.starts_with("mute") {
+            &["Steward"]
+        } else {
+            &["Steward", "Wanderer"]
+        };
+        for name in names {
             assert_eq!(
                 gm(&mut warden, &verb.replace("{}", name)).await,
                 nobody,
@@ -504,6 +650,10 @@ async fn moderation_drill_report_mute_kick_detain_ban_live_and_offline_leave_the
             );
         }
     }
+    assert_eq!(
+        done(&mut warden, "mute Wanderer 30").await,
+        "muted Wanderer for 30 minutes"
+    );
     // WAR-087: a question needs an online player; an offline one is told apart from nobody.
     for (name, code) in [("Nobody", WkcCode::NotFound), ("Wanderer", WkcCode::Offline)] {
         question(&warden, QuestionOp::Ask, Some(name), Some("where are you?"));
@@ -518,6 +668,18 @@ async fn moderation_drill_report_mute_kick_detain_ban_live_and_offline_leave_the
     );
     let muted_at = Instant::now();
     assert_eq!(says(&mut rowdy, "buy my wares").await, Err(ChatFailReason::Muted));
+    // GM-010 `mutes`: both running mutes, with their ends and their author.
+    let mutes = done(&mut warden, "mutes").await;
+    let mut listed = mutes.lines();
+    assert_eq!(listed.next(), Some("active mutes (2)"), "{mutes}");
+    let mut names: Vec<_> = listed
+        .map(|line| {
+            assert!(line.ends_with(" by Marshal"), "{mutes}");
+            line.split(' ').next().unwrap()
+        })
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["Brawler", "Wanderer"], "{mutes}");
     assert_eq!(done(&mut warden, "kick Brawler").await, "kicked Brawler");
     assert_eq!(disconnected(rowdy).await, DisconnectReason::Kicked);
     let mut rowdy = reenter(&realm, &players[ROWDY]).await;
@@ -529,41 +691,7 @@ async fn moderation_drill_report_mute_kick_detain_ban_live_and_offline_leave_the
     }
 
     // ACC-006 live, through the status socket, during a party and a trade.
-    plaintiff
-        .bot
-        .party_invite(PartyInvite {
-            name: "Brawler".into(),
-        })
-        .unwrap();
-    let invited = receive(&mut rowdy.bot, "the party invitation", |message| match message {
-        ServerMessage::PartyInvited(invited) => Some(invited),
-        _ => None,
-    })
-    .await;
-    rowdy
-        .bot
-        .party_answer(PartyAnswer {
-            from: invited.from,
-            accept: true,
-            blocked: false,
-        })
-        .unwrap();
-    for player in [&mut plaintiff, &mut rowdy] {
-        receive(&mut player.bot, "the party", |message| match message {
-            ServerMessage::PartyInfo(_) => Some(()),
-            _ => None,
-        })
-        .await;
-    }
-    open_trade(&mut plaintiff, &mut rowdy).await;
-    let rations = plaintiff
-        .inventory
-        .slots
-        .iter()
-        .find(|slot| slot.inst.item == RATIONS)
-        .unwrap()
-        .clone();
-    offer(&mut plaintiff, &mut rowdy, rations.pos.clone(), &rations.inst).await;
+    party_and_trade(&mut plaintiff, &mut rowdy).await;
     let banned = succeeded(&realm.cli(&[
         "account",
         "ban",
@@ -579,28 +707,10 @@ async fn moderation_drill_report_mute_kick_detain_ban_live_and_offline_leave_the
         "{banned}"
     );
     assert_eq!(disconnected(rowdy).await, DisconnectReason::Banned);
-    // ISV-077, NQS-064: the trade ends `left` with nothing moved; the party shows the banned
-    // member offline for `party.disconnect_grace`.
+    // ISV-077, NQS-064, GM-010: the trade ends `left` with nothing moved; the party removes the
+    // banned member at once, with no disconnect grace.
     let rowdy_id = players[ROWDY].id.as_u64();
-    let (mut trade_ended, mut shown_offline) = (None, false);
-    receive(
-        &mut plaintiff.bot,
-        "the trade's end and the party's update",
-        |message| {
-            match message {
-                ServerMessage::TradeState(state) if state.state == TradePhase::None => {
-                    trade_ended = Some(state.reason);
-                }
-                ServerMessage::PartyMemberInfo(info) if info.member == rowdy_id && !info.online => {
-                    shown_offline = true;
-                }
-                _ => {}
-            }
-            (trade_ended.is_some() && shown_offline).then_some(())
-        },
-    )
-    .await;
-    assert_eq!(trade_ended, Some(Some(TradeReason::Left)));
+    removed_at_once(&mut plaintiff, rowdy_id).await;
     let fail = refused(&realm, &players[ROWDY]).await;
     assert_eq!(fail.reason, LoginFailReason::Banned);
     let until = fail.until.unwrap();
@@ -610,6 +720,37 @@ async fn moderation_drill_report_mute_kick_detain_ban_live_and_offline_leave_the
     );
     let unbanned = succeeded(&realm.cli(&["account", "unban", "Rowdy"]));
     assert!(unbanned.starts_with("unbanned account id="), "{unbanned}");
+    let mut rowdy = reenter(&realm, &players[ROWDY]).await;
+
+    // GM-010 (Q-1700): the administrator's in-game ban, mid-party and mid-trade, does the same;
+    // a GM of level 2 has neither `ban` nor `unban`.
+    for line in ["ban Brawler 2h", "unban Brawler"] {
+        assert_eq!(
+            gm(&mut warden, line).await,
+            GmResult {
+                ok: false,
+                text: "unknown command".into()
+            },
+            "{line}"
+        );
+    }
+    party_and_trade(&mut plaintiff, &mut rowdy).await;
+    let gm_banned = done(&mut overseer, "ban Brawler 2h market spam again").await;
+    let ban_ends = unix_now() + 7_200;
+    assert_eq!(disconnected(rowdy).await, DisconnectReason::Banned);
+    removed_at_once(&mut plaintiff, rowdy_id).await;
+    let fail = refused(&realm, &players[ROWDY]).await;
+    assert_eq!(fail.reason, LoginFailReason::Banned);
+    let until = fail.until.unwrap();
+    assert!(
+        until.abs_diff(ban_ends) <= 60,
+        "the ban ends at {until}, not {ban_ends}"
+    );
+    assert_eq!(
+        gm_banned,
+        format!("banned Brawler until {}", format_unix_utc(until.cast_signed()))
+    );
+    assert_eq!(done(&mut overseer, "unban Brawler").await, "unbanned Brawler");
     let mut rowdy = reenter(&realm, &players[ROWDY]).await;
 
     // WAR-087: the detention moves the player and holds it until `release`.
@@ -636,14 +777,14 @@ async fn moderation_drill_report_mute_kick_detain_ban_live_and_offline_leave_the
     let (zone, _) = rowdy.hop(2).await;
     assert_eq!(zone, 1, "the released player warps out");
 
-    // GM-002: a mute is kept "across sessions but not a restart"; WAR-087's detention is stored.
+    // GM-010: a mute is stored, as is WAR-087's detention.
     assert_eq!(
         done(&mut warden, "mute Brawler 10").await,
         "muted Brawler for 10 minutes"
     );
     assert_eq!(says(&mut rowdy, "again?").await, Err(ChatFailReason::Muted));
     ask_and_detain(&mut warden, &mut rowdy, "Brawler", "and now?").await;
-    drop((plaintiff, rowdy, warden, aide, _overseer));
+    drop((plaintiff, rowdy, warden, aide, overseer));
     server.terminate();
     server.exits_cleanly().await;
 
@@ -663,6 +804,20 @@ async fn moderation_drill_report_mute_kick_detain_ban_live_and_offline_leave_the
     ]));
     let banned = succeeded(&realm.cli(&["account", "ban", "Rowdy", "--reason", "repeat offence"]));
     assert!(banned.contains(" name=Rowdy until=permanent"), "{banned}");
+    // GM-012 on the stopped realm: the running mutes and the detention with their authors, and
+    // with --history the stored ban with its time, author and reason.
+    let moderation = succeeded(&realm.cli(&["moderation", "list", "--history"]));
+    for wanted in [
+        "mutes in world 1 (2)\n",
+        "\n  Brawler until ",
+        "\n  Wanderer until ",
+        "detentions in world 1 (1)\n  Brawler since ",
+        "bans (1)\n  Rowdy until permanent: repeat offence\n",
+        " ban Rowdy until permanent by operator: repeat offence\n",
+    ] {
+        assert!(moderation.contains(wanted), "{wanted:?} in\n{moderation}");
+    }
+    assert!(moderation.contains(" by Marshal\nbans"), "{moderation}");
     let accounts = succeeded(&realm.cli(&["account", "list"]));
     let listed = accounts
         .lines()
@@ -676,11 +831,17 @@ async fn moderation_drill_report_mute_kick_detain_ban_live_and_offline_leave_the
     server.exits_cleanly().await;
     succeeded(&realm.cli(&["account", "unban", "Rowdy"]));
 
-    // The next start: the detention outlived the restart and the operator's move, and applies
-    // at the login; the restart ended the mute.
+    // The next start: the detention and the mute outlived the restarts and the operator's move,
+    // and apply at the login; an operator ends the mute on the running server (GM-012).
     let mut server = realm.start(&[]).await;
     let mut rowdy = realm.enter(&players[ROWDY]).await;
     assert_eq!(rowdy.enter.zone, 2, "the detention applies at the next login");
+    assert_eq!(
+        says(&mut rowdy, "after the restart").await,
+        Err(ChatFailReason::Muted)
+    );
+    let unmuted = succeeded(&realm.cli(&["character", "mute", "Brawler", "0"]));
+    assert!(unmuted.contains("unmuted Brawler"), "{unmuted}");
     assert_eq!(says(&mut rowdy, "after the restart").await, Ok(()));
     let mut warden = realm.enter(&players[WARDEN]).await;
     assert_eq!(detained_count(&mut warden).await, 1);
@@ -700,26 +861,46 @@ async fn moderation_drill_report_mute_kick_detain_ban_live_and_offline_leave_the
         );
     }
 
-    // The audit trail. The server's log: every GM command and question with its caller, its
-    // line and its result, and the live ban and unban with the operator's user (`ops_command`)
-    // and the account, address, end and reason (`account_ban`).
-    let server_lines = log_lines(&logs, false);
-    let (warden_p, aide_p) = (&players[WARDEN], &players[AIDE]);
+    // The audit trail, in the audit files the server and the admin commands share (OPS-033).
+    // From the server: every GM command and question with its caller, its line and its result,
+    // and the live ban and unban with the operator's user (`ops_command`) and the account,
+    // address, end and reason (`account_ban`).
+    let audit = log_lines(&logs, AUDIT_LOG);
+    let (warden_p, aide_p, overseer_p) = (&players[WARDEN], &players[AIDE], &players[OVERSEER]);
     let unknown = |line: &str| gm_line(aide_p, "Helper", line, false, "unknown command");
     let command = |line: &str, ok: bool, result: &str| gm_line(warden_p, "Marshal", line, ok, result);
     let asked = |line: &str, ok: bool, result: &str| question_line(warden_p, "Marshal", line, ok, result);
     let expected = vec![
+        command("reports", true, "open reports, page 1 of 1 (1 rows, 1 pages)"),
+        command(
+            &close,
+            true,
+            &format!("closed report #{report_id} against Brawler"),
+        ),
         unknown("mute Brawler 1"),
         unknown("kick Brawler"),
         unknown("release Brawler"),
         command("kick Steward", false, &format!("no such player {ABOVE}")),
         command("kick Wanderer", false, "no such player"),
         command("mute Steward 1", false, &format!("no such player {ABOVE}")),
-        command("mute Wanderer 1", false, "no such player"),
+        command("mute Wanderer 30", true, "muted Wanderer for 30 minutes"),
         asked("question ask Nobody where are you?", false, "not_found"),
         asked("question ask Wanderer where are you?", false, "offline"),
         command("mute Brawler 1", true, "muted Brawler for 1 minutes"),
         command("kick Brawler", true, "kicked Brawler"),
+        command("ban Brawler 2h", false, "unknown command"),
+        command("unban Brawler", false, "unknown command"),
+        format!(
+            "{} reason=\"market spam again\"",
+            gm_line(
+                overseer_p,
+                "Steward",
+                "ban Brawler 2h market spam again",
+                true,
+                &gm_banned
+            )
+        ),
+        gm_line(overseer_p, "Steward", "unban Brawler", true, "unbanned Brawler"),
         asked("question ask Brawler why the market spam?", true, "ok"),
         asked("question detain Brawler", true, "ok"),
         asked("question status", true, "ok"),
@@ -729,33 +910,66 @@ async fn moderation_drill_report_mute_kick_detain_ban_live_and_offline_leave_the
         asked("question detain Brawler", true, "ok"),
         command("release Brawler", true, "released Brawler"),
     ];
-    audited(&events(&server_lines, "gm_command"), &expected, &from, &to);
+    audited(&events(&audit, "gm_command"), &expected, &from, &to);
     // The live ban and unban, run by the server for the status socket: the operator's user and
-    // process (`ops_command`), and the account, its last address, the end, the reason and the
-    // time (`account_ban`, ACC-008).
+    // process (`ops_command`), and the account, its last address, the end, the reason, the time
+    // and the way the command came, with the same user and process (`account_ban`, ACC-008,
+    // SRV-031).
     let ip = players[ROWDY].source;
     let account = account_id(&realm.db, "Rowdy");
-    let [ban] = only(events(&server_lines, "account_ban"));
+    let uid = String::from_utf8(Command::new("id").arg("-u").output().unwrap().stdout).unwrap();
+    let uid = uid.trim();
+    // The operator's process differs each time; it is the last field of a live account line.
+    let any_pid = |fields: &str| {
+        let (head, pid) = fields.rsplit_once(" pid=").unwrap();
+        assert!(pid.parse::<i32>().is_ok(), "{fields}");
+        format!("{head} pid=_")
+    };
+    // The live ban comes first, then the GM's in-game one, the offline one (below) last.
+    let [ban, gm_ban, offline_ban]: [Logged; 3] = events(&audit, "account_ban")
+        .try_into()
+        .unwrap_or_else(|logged| panic!("three bans expected: {logged:#?}"));
     let banned_at = logged_time(&ban.fields, &from, &to);
     assert_eq!(
-        ban.fields,
+        any_pid(&ban.fields),
         format!(
-            "banned account via admin CLI event=\"account_ban\" account_id={account} account=Rowdy ip={ip} until={} reason=\"market spam\" time={}",
+            "banned account via status socket event=\"account_ban\" account_id={account} account=Rowdy ip={ip} until={} reason=\"market spam\" time={} uid={uid} pid=_",
             format_unix_utc(banned_at + 7_200),
             format_unix_utc(banned_at)
         )
     );
-    let [unban] = only(events(&server_lines, "account_unban"));
+    let [unban, gm_unban, offline_unban]: [Logged; 3] = events(&audit, "account_unban")
+        .try_into()
+        .unwrap_or_else(|logged| panic!("three unbans expected: {logged:#?}"));
     let unbanned_at = logged_time(&unban.fields, &from, &to);
     assert_eq!(
-        unban.fields,
+        any_pid(&unban.fields),
         format!(
-            "unbanned account via admin CLI event=\"account_unban\" account_id={account} account=Rowdy ip={ip} time={}",
+            "unbanned account via status socket event=\"account_unban\" account_id={account} account=Rowdy ip={ip} time={} uid={uid} pid=_",
             format_unix_utc(unbanned_at)
         )
     );
-    let uid = String::from_utf8(Command::new("id").arg("-u").output().unwrap().stdout).unwrap();
-    let ops: Vec<String> = events(&server_lines, "ops_command")
+    // GM-010, ACC-008: the in-game ban and unban, with the account, address, end, reason and
+    // time, and the GM who gave them.
+    let at = logged_time(&gm_ban.fields, &from, &to);
+    let overseer_id = overseer_p.id;
+    assert_eq!(
+        gm_ban.fields,
+        format!(
+            "banned account by GM command event=\"account_ban\" account_id={account} account=Rowdy ip={ip} until={} reason=\"market spam again\" time={} by_character_id={overseer_id} by_character=Steward",
+            gm_banned.strip_prefix("banned Brawler until ").unwrap(),
+            format_unix_utc(at)
+        )
+    );
+    let at = logged_time(&gm_unban.fields, &from, &to);
+    assert_eq!(
+        gm_unban.fields,
+        format!(
+            "unbanned account by GM command event=\"account_unban\" account_id={account} account=Rowdy ip={ip} time={} by_character_id={overseer_id} by_character=Steward",
+            format_unix_utc(at)
+        )
+    );
+    let ops: Vec<String> = events(&audit, "ops_command")
         .into_iter()
         .map(|logged| {
             // The operator's process differs each time; the user is the one running the drill.
@@ -765,23 +979,55 @@ async fn moderation_drill_report_mute_kick_detain_ban_live_and_offline_leave_the
         })
         .collect();
     let socket = |command: &str| {
-        format!(
-            "status socket command event=\"ops_command\" uid={} pid=_ command={command} ok=true",
-            uid.trim()
-        )
+        format!("status socket command event=\"ops_command\" uid={uid} pid=_ command={command} ok=true")
     };
     assert_eq!(
         ops,
         [
+            socket("report list world=None"),
+            socket("report list world=None"),
             socket("account ban \"Rowdy\" until=Some(\"2h\") reason=Some(\"market spam\")"),
             socket("account unban \"Rowdy\""),
+            socket("character mute \"Brawler\" 0 reason=None world=None"),
         ]
     );
+    // GM-011: the report's filing and close; GM-012: the operator's unmute.
+    let [filing] = only(events(&audit, "report_file"));
+    assert!(
+        [
+            format!(" report={report_id} "),
+            " reporter=Petitioner ".into(),
+            " target=Brawler ".into(),
+            " ok=true ".into()
+        ]
+        .iter()
+        .all(|field| filing.fields.contains(field.as_str())),
+        "{}",
+        filing.fields
+    );
+    let [closing] = only(events(&audit, "report_close"));
+    assert!(
+        closing.fields.contains(&format!(
+            " report={report_id} by=Marshal target=\"Brawler\" reporter=\"Petitioner\" audit_reason=\"warned in game\" ok=true"
+        )),
+        "{}",
+        closing.fields
+    );
+    let [unmuted] = only(events(&audit, "character_mute"));
+    assert!(
+        unmuted.fields.contains(" name=Brawler minutes=0 until=none ")
+            && unmuted.fields.contains(" by=\"operator\" "),
+        "{}",
+        unmuted.fields
+    );
 
-    // The admin commands' log (a file per command): the GM levels, and on the stopped realm the
-    // operator's move, the ban with its reason and the unban. No line names who ran them.
-    let admin_lines = log_lines(&logs, true);
-    let set_gm = events(&admin_lines, "account_set_gm");
+    // From the admin commands (a process each, whose own log files rotate out at the default
+    // `max_files`): the GM levels, and on the stopped realm the operator's move, the ban with its
+    // reason and the unban, each an offline admin command naming the OS user who ran it, its uid
+    // and name (GM-003, Q-1700).
+    let user = String::from_utf8(Command::new("id").arg("-un").output().unwrap().stdout).unwrap();
+    let operator = format!(" uid={} user={:?}", uid.trim(), user.trim());
+    let set_gm = events(&audit, "account_set_gm");
     for ((name, old, new), logged) in [("Warden", 0, 2), ("Overseer", 0, 3), ("Aide", 0, 1)]
         .into_iter()
         .zip(&set_gm)
@@ -790,38 +1036,38 @@ async fn moderation_drill_report_mute_kick_detain_ban_live_and_offline_leave_the
         assert_eq!(
             logged.fields,
             format!(
-                "changed account GM level via admin CLI event=\"account_set_gm\" account_id={} account={name} ip=none old_level={old} new_level={new} time={}",
+                "changed account GM level via offline admin command event=\"account_set_gm\" account_id={} account={name} ip=none old_level={old} new_level={new} time={}{operator}",
                 account_id(&realm.db, name),
                 format_unix_utc(at)
             )
         );
     }
     assert_eq!(set_gm.len(), 3);
-    let [moved] = only(events(&admin_lines, "character_move"));
+    let [moved] = only(events(&audit, "character_move"));
     let at = logged_time(&moved.fields, &from, &to);
     assert_eq!(
         moved.fields,
         format!(
-            "moved character via admin CLI event=\"character_move\" char_id={} world=1 name=Brawler zone=1 x=7.0 y=0.0 z=6.0 heading=0.0 time={}",
+            "moved character via offline admin command event=\"character_move\" char_id={} world=1 name=Brawler zone=1 x=7.0 y=0.0 z=6.0 heading=0.0 time={}{operator}",
             players[ROWDY].id,
             format_unix_utc(at)
         )
     );
-    let [ban] = only(events(&admin_lines, "account_ban"));
+    let ban = offline_ban;
     let at = logged_time(&ban.fields, &from, &to);
     assert_eq!(
         ban.fields,
         format!(
-            "banned account via admin CLI event=\"account_ban\" account_id={account} account=Rowdy ip={ip} until=permanent reason=\"repeat offence\" time={}",
+            "banned account via offline admin command event=\"account_ban\" account_id={account} account=Rowdy ip={ip} until=permanent reason=\"repeat offence\" time={}{operator}",
             format_unix_utc(at)
         )
     );
-    let [unban] = only(events(&admin_lines, "account_unban"));
+    let unban = offline_unban;
     let at = logged_time(&unban.fields, &from, &to);
     assert_eq!(
         unban.fields,
         format!(
-            "unbanned account via admin CLI event=\"account_unban\" account_id={account} account=Rowdy ip={ip} time={}",
+            "unbanned account via offline admin command event=\"account_unban\" account_id={account} account=Rowdy ip={ip} time={}{operator}",
             format_unix_utc(at)
         )
     );
@@ -860,7 +1106,7 @@ impl StalledServer {
         let mut server = Self { stderr: None, child };
         server.stderr = server.child.stderr.take();
         let deadline = Instant::now() + WAIT;
-        while !log_lines(logs, false)
+        while !log_lines(logs, SERVER_LOG)
             .iter()
             .any(|line| line.contains("cs-server ready"))
         {
@@ -962,9 +1208,11 @@ async fn moderation_audit_lines_are_never_dropped_from_full_log_queues() {
     };
     assert!(status.success(), "{status:?}");
 
-    let lines = log_lines(&logs, false);
+    // Every audit line is in the audit files (OPS-033); the drops are counted in the server's log.
+    let lines = log_lines(&logs, SERVER_LOG);
+    let audit = log_lines(&logs, AUDIT_LOG);
     let warden_id = players[WARDEN].id;
-    let mutes: Vec<Logged> = events(&lines, "gm_command")
+    let mutes: Vec<Logged> = events(&audit, "gm_command")
         .into_iter()
         .filter(|logged| logged.fields.contains(&format!("character_id={warden_id} ")))
         .collect();
@@ -1012,6 +1260,16 @@ fn item_log(answer: &str, heading: &str, from: u64, to: u64) -> Vec<String> {
         .collect()
 }
 
+/// The one JSON object of a `character history --json` answer.
+#[track_caller]
+fn history_json(output: &str) -> serde_json::Value {
+    let line = output
+        .lines()
+        .find(|line| line.starts_with('{'))
+        .unwrap_or_else(|| panic!("no JSON in {output}"));
+    serde_json::from_str(line).unwrap()
+}
+
 /// Where the dispute drill's players stand: by the monsters, the partner beside, the GM near.
 fn dispute_seats() -> [Seat; 3] {
     [
@@ -1036,10 +1294,12 @@ fn dispute_seats() -> [Seat; 3] {
     ]
 }
 
-/// ISV-110, GM-002 `itemlog`: "my item vanished". A blade is looted, traded and destroyed, and
-/// a GM grants money; `itemlog <serial>` gives the blade's journey across owners, newest first,
-/// and `itemlog <name>` the character's item and money rows. A character offline is found by
-/// serial only.
+/// ISV-110, GM-002, GM-010, GM-012 `itemlog` and `cs-server character history`: "my item
+/// vanished". A blade is looted, traded and destroyed, and a GM grants money; `itemlog <serial>`
+/// gives the blade's journey across owners, newest first, and `itemlog <name> [--since]` the
+/// character's item and money rows, for an offline character too. An operator's
+/// `character history --json` gives the same rows, oldest first, through the status socket while
+/// the realm runs and on its database once it has stopped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn moderation_item_dispute_the_item_log_traces_an_item_across_owners() {
     let built = drill_release();
@@ -1086,17 +1346,20 @@ async fn moderation_item_dispute_the_item_log_traces_an_item_across_owners() {
 
     let to = unix_now();
 
-    // The blade's journey, newest first: destroyed by the partner, traded to it, looted.
+    // The blade's journey, newest first: destroyed by the partner, received by it and given by
+    // the plaintiff in the trade (ISV-110, Q-1700: `trade_in` for the receiver, `trade_out` for
+    // the giver), looted.
     let serial = blade.serial;
     let blade_row = |kind: &str, from: &str, to: &str| {
         format!("{kind} item {BLADE} x1 serial {serial} durability 100 state 0 {from} -> {to} zone 1 money 0")
     };
     let journey = done(&mut warden, &format!("itemlog {serial}")).await;
     let rows = item_log(&journey, &format!("item log for serial {serial}"), from, to);
-    let [destroyed, traded, looted] = rows.as_slice() else {
-        panic!("three rows expected:\n{journey}")
+    let [destroyed, received, traded, looted] = rows.as_slice() else {
+        panic!("four rows expected:\n{journey}")
     };
     assert_eq!(*destroyed, blade_row("destroy", "Brawler", "-"));
+    assert_eq!(*received, blade_row("trade_in", "Petitioner", "Brawler"));
     assert_eq!(*traded, blade_row("trade_out", "Petitioner", "Brawler"));
     let (looted_from, rest) = looted.split_once(" -> ").unwrap();
     assert!(
@@ -1109,10 +1372,62 @@ async fn moderation_item_dispute_the_item_log_traces_an_item_across_owners() {
     let history = done(&mut warden, "itemlog Petitioner").await;
     let rows = item_log(&history, "item log for Petitioner", from, to);
     assert_eq!(rows[0], "gm - -> Petitioner zone 1 money 250", "{history}");
-    assert_eq!(rows[1], *traded, "{history}");
-    assert_eq!(rows[2], *looted, "{history}");
+    assert_eq!(rows[1], *received, "{history}");
+    assert_eq!(rows[2], *traded, "{history}");
+    assert_eq!(rows[3], *looted, "{history}");
+    // GM-010 `--since`: nothing after the drill's last action.
+    assert_eq!(
+        done(&mut warden, &format!("itemlog Petitioner 10 --since {}", to + 1)).await,
+        "item log for Petitioner\nno log rows"
+    );
+    assert_eq!(
+        done(&mut warden, &format!("itemlog Petitioner 10 --since {from}")).await,
+        history
+    );
 
-    // Once the partner is offline, its name finds nothing; the serial still does.
+    // GM-012 live: the operator's history, oldest first, as JSON.
+    let live = history_json(&succeeded(&realm.cli(&[
+        "character",
+        "history",
+        "Petitioner",
+        "--json",
+    ])));
+    assert_eq!(live["character"]["name"], "Petitioner");
+    assert_eq!(live["character"]["id"], players[0].id.0);
+    assert_eq!(live["more"], false);
+    let kinds = |document: &serde_json::Value| -> Vec<String> {
+        document["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                let time = row["time"].as_u64().unwrap();
+                assert!((from..=to).contains(&time), "{row}");
+                row["kind"].as_str().unwrap().to_owned()
+            })
+            .collect()
+    };
+    // The seeded starting item, the loot, the trade (given and received, ISV-110), the GM's
+    // grant.
+    assert_eq!(
+        kinds(&live),
+        ["script", "pick_up", "trade_out", "trade_in", "gm"],
+        "{live}"
+    );
+    let rows = live["rows"].as_array().unwrap();
+    assert_eq!(rows[1]["serial"], serial);
+    for row in &rows[2..4] {
+        assert_eq!(row["serial"], serial);
+        assert_eq!(row["item"], BLADE);
+        assert_eq!(row["from"]["name"], "Petitioner");
+        assert_eq!(row["to"]["name"], "Brawler");
+    }
+    assert_eq!(
+        (rows[4]["money"].as_i64(), rows[4]["item"].is_null()),
+        (Some(250), true)
+    );
+
+    // Once the partner is offline, its name still finds its rows (GM-010), as does the serial.
     drop(rowdy);
     let deadline = Instant::now() + WAIT;
     while gm(&mut warden, "where Brawler").await.ok {
@@ -1120,16 +1435,143 @@ async fn moderation_item_dispute_the_item_log_traces_an_item_across_owners() {
         // Within the default 5 GM commands a second.
         sleep(Duration::from_millis(250)).await;
     }
+    // Newest first: the destruction, the trade (received, given), then its own seeded starting
+    // item.
+    let partner = done(&mut warden, "itemlog Brawler").await;
+    let partner_rows = item_log(&partner, "item log for Brawler", from, to);
+    assert_eq!(partner_rows.len(), 4, "{partner}");
     assert_eq!(
-        gm(&mut warden, "itemlog Brawler").await,
-        GmResult {
-            ok: false,
-            text: "no such player".into()
-        }
+        partner_rows[..3],
+        [destroyed.clone(), received.clone(), traded.clone()],
+        "{partner}"
     );
+    assert!(partner_rows[3].starts_with("script "), "{partner}");
     assert_eq!(done(&mut warden, &format!("itemlog {serial}")).await, journey);
     drop((plaintiff, warden));
     server.terminate();
     server.exits_cleanly().await;
+
+    // GM-012 offline: the partner's rows of one kind on the stopped realm's database, and the
+    // text form of the plaintiff's within a time range.
+    let stopped = history_json(&succeeded(&realm.cli(&[
+        "character",
+        "history",
+        "Brawler",
+        "--kind",
+        "destroy",
+        "--json",
+    ])));
+    assert_eq!(kinds(&stopped), ["destroy"], "{stopped}");
+    assert_eq!(stopped["rows"][0]["serial"], serial);
+    let text = succeeded(&realm.cli(&[
+        "character",
+        "history",
+        "Petitioner",
+        "--since",
+        &from.to_string(),
+        "--until",
+        &to.to_string(),
+    ]));
+    let mut lines = text.lines().skip_while(|line| !line.starts_with("item log of "));
+    assert_eq!(
+        lines.next(),
+        Some(
+            format!(
+                "item log of Petitioner (#{}) in world 1: 5 rows, oldest first",
+                players[0].id
+            )
+            .as_str()
+        ),
+        "{text}"
+    );
+    let printed: Vec<&str> = lines.collect();
+    assert_eq!(printed.len(), 5, "{text}");
+    assert!(
+        printed[4].ends_with(&format!(" gm - -> Petitioner#{} zone 1 money 250", players[0].id)),
+        "{text}"
+    );
+    drop(built);
+}
+
+/// GM-013 (Q-1700): a GM types a burst of commands over GM-002's rate limit (the default GM
+/// bucket, 5 a second with a burst of 5). None is dropped silently: each over the limit is
+/// answered `rate limited` (at most once a second) and audited, and those within it run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn moderation_a_gm_command_burst_over_the_rate_limit_is_answered_and_audited() {
+    const BURST: usize = 40;
+    let built = drill_release();
+    let release = Release::of(&built);
+    let mut realm = logged_realm(&release, "shutdown_countdown = \"0s\"", "").await;
+    let players = realm.seed(&dispute_seats());
+    let logs = realm.state.join("logs");
+    succeeded(&realm.cli(&["account", "set-gm", "Warden", "2"]));
+    let from = stamp();
+    let mut server = realm.start(&[]).await;
+    let mut warden = realm.enter(&players[2]).await;
+
+    // The burst, then a request of another class: its answer comes after every GM answer.
+    let started = Instant::now();
+    for index in 0..BURST {
+        warden.bot.gm_command(&format!("burst {index}")).unwrap();
+    }
+    warden.bot.request_inventory().unwrap();
+    let mut answers = Vec::new();
+    receive(&mut warden.bot, "the burst's answers", |message| match message {
+        ServerMessage::GmResult(result) => {
+            answers.push(result);
+            None
+        }
+        ServerMessage::Inventory(_) => Some(()),
+        _ => None,
+    })
+    .await;
+    let elapsed = started.elapsed();
+    let ran = answers
+        .iter()
+        .filter(|answer| answer.text == "unknown command")
+        .count();
+    let limited = answers
+        .iter()
+        .filter(|answer| answer.text == "rate limited")
+        .count();
+    assert_eq!(ran + limited, answers.len(), "{answers:?}");
+    assert!(answers.iter().all(|answer| !answer.ok), "{answers:?}");
+    // The bucket's burst runs; the rest is over the limit, answered once per second at most.
+    assert!((5..BURST).contains(&ran), "{ran} of {BURST} ran");
+    assert!(
+        limited >= 1 && limited as u64 <= 1 + elapsed.as_secs(),
+        "{limited} `rate limited` answers in {elapsed:?}"
+    );
+    drop(warden);
+    server.terminate();
+    server.exits_cleanly().await;
+    let to = stamp();
+
+    // Every command of the burst has its audit line, in order: the ones that ran with their
+    // result, the others `rate limited`.
+    let audit = log_lines(&logs, AUDIT_LOG);
+    let warden_p = &players[2];
+    let lines: Vec<Logged> = events(&audit, "gm_command")
+        .into_iter()
+        .filter(|logged| logged.fields.contains(" command=\"burst "))
+        .collect();
+    assert_eq!(lines.len(), BURST, "{lines:#?}");
+    let mut over = 0;
+    for (index, logged) in lines.iter().enumerate() {
+        let command = format!("burst {index}");
+        let result = if logged.fields.ends_with("result=rate limited") {
+            over += 1;
+            "rate limited"
+        } else {
+            "unknown command"
+        };
+        audited(
+            std::slice::from_ref(logged),
+            &[gm_line(warden_p, "Marshal", &command, false, result)],
+            &from,
+            &to,
+        );
+    }
+    assert_eq!(over, BURST - ran);
     drop(built);
 }

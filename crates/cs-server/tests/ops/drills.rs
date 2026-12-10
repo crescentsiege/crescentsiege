@@ -2115,6 +2115,10 @@ async fn create_and_enter(
     }
 }
 
+// SRV-031, SES-001 (Q-1695): `cs-server world status`, in a file of its own.
+#[path = "world_status.rs"]
+mod world_status;
+
 // Moderation drills: reports, mutes, detentions, kicks and bans, offline and live, with the audit
 // trail an operator reads, and the item log a dispute needs.
 #[path = "moderation.rs"]

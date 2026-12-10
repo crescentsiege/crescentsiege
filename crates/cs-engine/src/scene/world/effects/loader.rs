@@ -95,6 +95,7 @@ impl EffectTasks {
     }
 
     #[cfg(test)]
+    #[cfg(feature = "gpu")]
     pub(super) fn is_loading_any(&self) -> bool {
         !self.loads.is_empty()
     }

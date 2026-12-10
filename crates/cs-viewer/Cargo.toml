@@ -13,6 +13,8 @@ workspace = true
 
 [features]
 dev = ["cs-pack/dev"]
+# Runs the unit tests that need a GPU adapter (TST-007, T-TST-05); the default run needs none.
+gpu = []
 
 [dependencies]
 cs-engine = { path = "../cs-engine" }

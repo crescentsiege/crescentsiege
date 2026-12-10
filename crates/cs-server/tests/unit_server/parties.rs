@@ -4,9 +4,9 @@
 
 use cs_bot::proto::{
     BoardAction, BoardJoinAnswer, BoardJoinAsk, BoardKind, BoardList, BoardQuery, BoardQueryKind,
-    BoardRegister, ChatChannel, ChatFailReason, ChatSend, ClientMessage, PartyAnswer, PartyCode,
-    PartyDisbandedReason, PartyInfo, PartyInvite, PartyInvited, PartyKick, PartyLoot, PartyLootMode,
-    PartyPromote, PartyRemovedReason, ReturnToCharacterSelect,
+    BoardRegister, ChatChannel, ChatFailReason, ChatSend, ClientMessage, DisconnectReason, PartyAnswer,
+    PartyCode, PartyDisbandedReason, PartyInfo, PartyInvite, PartyInvited, PartyKick, PartyLoot,
+    PartyLootMode, PartyPromote, PartyRemovedReason, ReturnToCharacterSelect,
     entity_state_bits::{IN_PARTY, PARTY_LEADER, RECRUIT_MASK, RECRUIT_RECRUITING, RECRUIT_SEEKING},
 };
 
@@ -1670,5 +1670,73 @@ async fn nqs_122_a_restart_discards_parties_invites_board_entries_and_dialogue_t
         board_result(bot, Register, Seeker, PartyCode::Ok).await;
     }
     drop((chief, buddy, seeker, guest));
+    world.end().await;
+}
+
+/// GM-010, NQS-064 (Q-1700): a member whose account is banned leaves its party at once, with no
+/// disconnect grace: the others get `PartyRemoved { offline }` and never see it shown offline.
+/// A kicked member keeps `party.disconnect_grace` (120 s): the others see it offline, still a
+/// member.
+#[tokio::test]
+async fn gm_010_q_1700_a_ban_leaves_the_party_at_once_and_a_kick_keeps_the_grace() {
+    let _timed = Timed::start("gm_010_party");
+    let world = party_world(party_content("", "[party]\ninvite_interval=0.0")).await;
+    let players = [
+        Player::at("Chief", 1),
+        Player::at("Banned", 1),
+        Player::at("Third", 1),
+        Player::at("Kicked", 1),
+    ];
+    let ids = seed(&world, &players).await;
+    let judge_account = world.account("Judge", GmLevel::Administrator).await;
+    let judge_id = world.character(judge_account, Seed::new("Judge")).await;
+    let (mut chief, _, _) = world.join("Chief", ids[0]).await;
+    let (mut banned, _, _) = world.join("Banned", ids[1]).await;
+    let (mut third, _, _) = world.join("Third", ids[2]).await;
+    let (mut kicked, _, _) = world.join("Kicked", ids[3]).await;
+    let (mut judge, _, _) = world.join("Judge", judge_id).await;
+    form(&mut chief, &mut banned, [ids[0], ids[1]], "Banned").await;
+    join(&mut chief, &mut third, ids[0], &ids[..3], "Third").await;
+    join(&mut chief, &mut kicked, ids[0], &ids, "Kicked").await;
+
+    // A kick: the member stays, shown offline, within its grace.
+    assert_eq!(gm(&mut judge, "kick Kicked afk farming").await, "kicked Kicked");
+    assert_eq!(closed(&mut kicked).await, DisconnectReason::Kicked);
+    let offline = message(&mut chief, |message| match message {
+        ServerMessage::PartyMemberInfo(info) if info.member == ids[3].0 && !info.online => Some(info),
+        ServerMessage::PartyRemoved(removal) => panic!("removed within the grace: {removal:?}"),
+        _ => None,
+    })
+    .await;
+    assert_eq!(offline.entity, None);
+
+    // A ban: removed at once, `offline`, with no grace shown first.
+    let reply = gm(&mut judge, "ban Banned 1d cheating").await;
+    assert!(reply.starts_with("banned Banned until "), "{reply}");
+    assert_eq!(closed(&mut banned).await, DisconnectReason::Banned);
+    for bot in [&mut chief, &mut third] {
+        let removal = message(bot, |message| match message {
+            ServerMessage::PartyRemoved(removal) => Some(removal),
+            ServerMessage::PartyMemberInfo(info) if info.member == ids[1].0 && !info.online => {
+                panic!("the banned member was kept in grace: {info:?}")
+            }
+            _ => None,
+        })
+        .await;
+        assert_eq!(
+            (removal.member, removal.reason),
+            (ids[1].0, PartyRemovedReason::Offline)
+        );
+    }
+    // The kicked member is still a member: nothing removed it.
+    let seen = session_barrier(&mut chief).await;
+    assert!(
+        !seen.iter().any(|message| matches!(
+            message,
+            ServerMessage::PartyRemoved(_) | ServerMessage::PartyDisbanded(_)
+        )),
+        "{seen:?}"
+    );
+    drop((chief, third, judge));
     world.end().await;
 }

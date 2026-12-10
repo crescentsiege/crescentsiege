@@ -78,6 +78,11 @@ pub(crate) struct Simulation {
     pub(crate) drop_outcomes: tokio::sync::broadcast::Sender<crate::server::DropOutcome>,
     #[cfg(feature = "test-hooks")]
     pub(crate) award_race: AwardRaceGates,
+    /// While set, world sessions leave a zone change the zone has already made unannounced:
+    /// the character stays between zones, detached from the old zone with no `ZoneChange`
+    /// sent, as when the session task has not yet woken for it.
+    #[cfg(feature = "test-hooks")]
+    pub(crate) hold_zone_changes: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Debug, Default)]
@@ -360,6 +365,8 @@ impl Simulation {
             drop_outcomes: tokio::sync::broadcast::channel(256).0,
             #[cfg(feature = "test-hooks")]
             award_race: AwardRaceGates::default(),
+            #[cfg(feature = "test-hooks")]
+            hold_zone_changes: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -613,6 +620,7 @@ impl Simulation {
             }
         }
         let (snapshot, state) = watch::channel(character.state.clone());
+        output.set_gm_level(level);
         let session = ZoneSession {
             char_id: character.id,
             account: character.account_id,
@@ -677,6 +685,7 @@ impl Simulation {
             session,
             directory: Arc::downgrade(self),
             departing: false,
+            grace: true,
         }
     }
 
@@ -766,6 +775,7 @@ impl Simulation {
                 match live.phase {
                     Phase::Loading => {
                         live.gm.set_level(level);
+                        session.output.set_gm_level(level);
                         return true;
                     }
                     Phase::Resident(zone) => zone,
@@ -776,7 +786,10 @@ impl Simulation {
                 return false;
             };
             match handle.set_gm_level(session.char_id, level).await {
-                Ok(()) => return true,
+                Ok(()) => {
+                    session.output.set_gm_level(level);
+                    return true;
+                }
                 Err(ZoneError::Missing) if session.resident_zone() != Some(zone) => {}
                 Err(_) => return false,
             }
@@ -1352,6 +1365,9 @@ pub(crate) struct WorldPresence {
     pub(crate) session: ZoneSession,
     directory: Weak<Simulation>,
     departing: bool,
+    /// Whether the party keeps the departing member for `party.disconnect_grace` (NQS-064); a
+    /// ban takes it out at once (GM-010, Q-1700).
+    grace: bool,
 }
 
 impl Drop for WorldPresence {
@@ -1386,6 +1402,12 @@ impl Drop for WorldPresence {
 }
 
 impl WorldPresence {
+    /// GM-010 (Q-1700): the character was banned; its departure leaves the party at once, with
+    /// no disconnect grace (a kick keeps it).
+    pub(crate) fn without_grace(&mut self) {
+        self.grace = false;
+    }
+
     pub(crate) fn departing(&mut self) {
         if std::mem::replace(&mut self.departing, true) {
             return;
@@ -1401,7 +1423,7 @@ impl WorldPresence {
                 clans.social().departed(&self.session);
             }
             if let Some(parties) = directory.parties(self.world) {
-                parties.disconnected(&self.session);
+                parties.disconnected(&self.session, self.grace);
             }
         }
     }

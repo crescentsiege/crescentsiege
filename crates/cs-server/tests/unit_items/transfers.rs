@@ -665,6 +665,34 @@ async fn isv_077_zone_change_and_logout_end_an_open_trade_as_left() {
     pair.world.end().await;
 }
 
+/// ISV-077, GM-010 (Q-1700): a participant banned in game with offers on the table is
+/// disconnected `banned` at once, and the trade ends `left` for the other with nothing moved.
+#[tokio::test]
+async fn isv_077_gm_010_a_ban_ends_an_open_trade_as_left_with_nothing_moved() {
+    let _timed = Timed::start("trade_ban");
+    let mut pair = Pair::start(TRADE, None, 1, false).await;
+    let judge = pair
+        .world
+        .player(Seed::new("Judge", Vec::new()).gm(GmLevel::Administrator))
+        .await;
+    let (mut judge, _, _) = pair.world.join("Judge", judge).await;
+    pair.endpoints().await;
+    let reply = gm(&mut judge, "ban Receiver 30m").await;
+    assert!(reply.starts_with("banned Receiver until "), "{reply}");
+    state(&mut pair.a, TradePhase::None, Some(TradeReason::Left)).await;
+    let ended = loop {
+        match pair.b.recv().await {
+            Ok(_) => {}
+            Err(BotError::Disconnected(reason)) => break reason,
+            Err(error) => panic!("{error}"),
+        }
+    };
+    assert_eq!(ended, DisconnectReason::Banned);
+    assert_eq!(pair.holdings().await, [(80, 5), (95, 7)]);
+    drop(judge);
+    pair.world.end().await;
+}
+
 async fn cross_nation(zone_exception: bool, rule: Option<&str>, allowed: bool) {
     let values = format!("{TRADE}\ncross_nation = false");
     let mut pair = Pair::start(&values, rule, 2, zone_exception).await;

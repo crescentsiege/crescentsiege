@@ -95,6 +95,32 @@ fn t_chr_01_inverse_bind_scale_skins_as_stored() {
     ));
 }
 
+#[test] // CHR-004: bind-pose positions invert the inverse bind matrices, so the inverse must be exact.
+fn t_chr_01_inverse_undoes_general_matrices() {
+    let (s, c) = 0.6f32.sin_cos();
+    let axis = [1.0f32, 2.0, 3.0].map(|v| v / 14.0f32.sqrt());
+    let m = local_matrix(
+        &JointTransform {
+            translation: [1.0, -2.0, 3.0],
+            rotation: [axis[0] * s, axis[1] * s, axis[2] * s, c],
+            scale: [2.0, 0.5, 1.5],
+        },
+        false,
+    );
+    let inverse = mat4_inverse(&m).unwrap();
+    assert!(close16(&mat4_mul(&m, &inverse), &IDENTITY));
+    assert!(close16(&mat4_mul(&inverse, &m), &IDENTITY));
+    // A stored matrix need not be affine: the inverse is general.
+    let mut projective = m;
+    projective[3] = 0.1;
+    projective[7] = 0.2;
+    projective[11] = -0.1;
+    let inverse = mat4_inverse(&projective).unwrap();
+    assert!(close16(&mat4_mul(&projective, &inverse), &IDENTITY));
+    assert_eq!(mat4_inverse(&scaling(0.0)), None, "singular");
+    assert_eq!(mat4_inverse(&scaling(f32::NAN)), None, "not finite");
+}
+
 #[test]
 fn t_chr_01_all_zero_rotation_acts_as_none() {
     let t = |rotation| JointTransform {

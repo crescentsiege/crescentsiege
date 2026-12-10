@@ -17,22 +17,15 @@ use tokio::time::timeout;
 use tracing::{debug, info, warn};
 use zeroize::Zeroizing;
 
-use super::live::LiveAdmin;
+pub(crate) use super::live::Caller;
+use super::live::{LiveAdmin, WorldStatusChange};
 use super::protocol::{MAX_REQUEST_BYTES, Request, Response};
 use super::status::StatusSource;
+use crate::config::WorldStatus;
 
 /// Commands served at once. A client's slot is held until its command has finished, including
 /// blocking admin work that outlives a timed-out client; further connections are closed.
 pub(crate) const MAX_CLIENTS: usize = 8;
-
-/// Who sent a request, as far as the transport tells. A Unix socket reports the peer's uid and
-/// (on Linux) pid; a named pipe reports neither without `unsafe` system calls, so both are
-/// `None` there and the log line has no `uid` field.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Caller {
-    pub(crate) uid: Option<u32>,
-    pub(crate) pid: Option<i32>,
-}
 
 /// Answers requests: status reports and live admin commands.
 pub(crate) struct Handler {
@@ -95,6 +88,11 @@ impl Handler {
             }
         };
         let command = request.describe();
+        if let Request::WorldStatus { world, status } = request {
+            drop(permit);
+            let result = self.live.world_status(world, status);
+            return world_status_answer(caller, &command, world, status, result);
+        }
         // Their first output line goes in the audit line too.
         let war_command = matches!(
             request,
@@ -107,7 +105,7 @@ impl Handler {
             Request::Status {} => Response::status(self.status.report()),
             // The permit moves into the blocking work, so a command that outlives its time-out
             // still counts against MAX_CLIENTS until it has finished.
-            admin => match timeout(self.command_timeout, self.live.run(admin, permit)).await {
+            admin => match timeout(self.command_timeout, self.live.run(admin, caller, permit)).await {
                 Ok(response) => response,
                 Err(_) => Response::error(format!(
                     "the command did not finish within {:?}; it may still complete",
@@ -174,6 +172,32 @@ impl Handler {
     }
 }
 
+/// The answer to `world status` and its audit line (ARCH-123, SRV-031, Q-1695): who sent it
+/// (uid and pid where the transport reports them), the command, the world, and the status
+/// before and after as fields of their own.
+fn world_status_answer(
+    caller: Caller,
+    command: &str,
+    world: u16,
+    status: WorldStatus,
+    result: Result<WorldStatusChange, String>,
+) -> Response {
+    let Caller { uid, pid } = caller;
+    match result {
+        Ok(change) => {
+            info!(event = "ops_command", uid, ?pid, %command, ok = true, world,
+                old_status = change.old.as_str(), new_status = change.new.as_str(),
+                "status socket command");
+            Response::output(format!("{change}\n"))
+        }
+        Err(error) => {
+            warn!(event = "ops_command", uid, ?pid, %command, ok = false, world,
+                new_status = status.as_str(), error = error.as_str(), "status socket command failed");
+            Response::error(error)
+        }
+    }
+}
+
 /// After the listener has closed, gives requests in flight a short while to answer. A live
 /// command whose client is dropped here still completes its storage work before storage drains.
 pub(crate) async fn drain(mut clients: JoinSet<()>, io_timeout: Duration) {
@@ -185,9 +209,92 @@ pub(crate) async fn drain(mut clients: JoinSet<()>, io_timeout: Duration) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex, PoisonError};
+
     use tokio::io::duplex;
 
     use super::*;
+
+    /// What a test subscriber wrote.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Captured {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// ARCH-123, SRV-031 (Q-1695): `world status` answers with the change, and its audit line
+    /// names the caller, the command, the world and the old and new status; a refusal is logged
+    /// with its error and changes nothing.
+    #[test]
+    fn srv_031_world_status_is_audited_with_the_caller_world_and_both_statuses() {
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_target(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let caller = Caller {
+            uid: Some(1000),
+            pid: Some(4242),
+        };
+        let (ok, refused) = tracing::subscriber::with_default(subscriber, || {
+            let change = WorldStatusChange {
+                world: 1,
+                old: WorldStatus::Open,
+                new: WorldStatus::Maintenance,
+            };
+            (
+                world_status_answer(
+                    caller,
+                    "world status 1 maintenance",
+                    1,
+                    WorldStatus::Maintenance,
+                    Ok(change),
+                ),
+                world_status_answer(
+                    Caller { uid: None, pid: None },
+                    "world status 9 locked",
+                    9,
+                    WorldStatus::Locked,
+                    Err("unknown world 9; this server hosts world 1".to_owned()),
+                ),
+            )
+        });
+        assert_eq!(
+            (ok.ok, ok.output.as_str()),
+            (true, "world 1 status maintenance (was open)\n")
+        );
+        assert_eq!(
+            (refused.ok, refused.error.as_deref()),
+            (false, Some("unknown world 9; this server hosts world 1"))
+        );
+        let text = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                " INFO status socket command event=\"ops_command\" uid=1000 pid=Some(4242) \
+                 command=world status 1 maintenance ok=true world=1 old_status=\"open\" \
+                 new_status=\"maintenance\"",
+                " WARN status socket command failed event=\"ops_command\" pid=None \
+                 command=world status 9 locked ok=false world=9 new_status=\"locked\" \
+                 error=\"unknown world 9; this server hosts world 1\"",
+            ]
+        );
+    }
 
     #[tokio::test]
     async fn requests_are_read_into_one_buffer_up_to_the_bound() {

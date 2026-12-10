@@ -1,37 +1,51 @@
+#[cfg(feature = "gpu")]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "gpu")]
 use std::sync::{Arc, Mutex};
+#[cfg(feature = "gpu")]
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "gpu")]
 use cs_formats::gltf::{
     AccessorData, AccessorSpec, CS_MATERIAL, ElementType, GlbBuilder, Mesh, Node, Primitive, Scene,
 };
+#[cfg(feature = "gpu")]
 use cs_formats::texture::{
     ColorSpace, Metadata, Payload, PixelFormat, Supercompression, TextureInfo, TextureShape, WriteTexture,
     write,
 };
+#[cfg(feature = "gpu")]
 use cs_render::{
     GpuDevice, MeshCache, MeshCacheConfig, MeshHandle, MeshLoadState, MeshVertexLayout, TextureCacheConfig,
 };
 
 use super::*;
+#[cfg(feature = "gpu")]
 use crate::assets::manager::tests::Synthetic;
+#[cfg(feature = "gpu")]
 use crate::assets::manager::{AssetConfig, AssetState, Budget, Charge, Resolved};
+#[cfg(feature = "gpu")]
 use crate::assets::textures::{ManagedTextures, texture_reader};
+#[cfg(feature = "gpu")]
 use crate::tasks::{PoolConfig, TaskClass, TaskPool};
 
 /// The GPU bytes of [`triangle_glb`]: three vertices and three 16-bit indices, padded to the copy alignment.
+#[cfg(feature = "gpu")]
 const BYTES: u64 = 3 * MeshVertexLayout::STRIDE as u64 + 8;
 
+#[cfg(feature = "gpu")]
 fn id(text: &str) -> AssetId {
     text.parse().unwrap()
 }
 
 /// What `mesh`'s entry is charged: its GPU buffers and the CPU data it keeps (ENG-060, Q-1657).
+#[cfg(feature = "gpu")]
 fn charge(mesh: &MeshHandle) -> u64 {
     mesh.asset().unwrap().charge()
 }
 
 /// A 4 × 4 RGBA8 texture of one colour, without mips.
+#[cfg(feature = "gpu")]
 fn texture_ktx2() -> Vec<u8> {
     let pixels = [200_u8, 30, 30, 255].repeat(16);
     write(&WriteTexture {
@@ -53,12 +67,14 @@ fn texture_ktx2() -> Vec<u8> {
 }
 
 /// One indexed triangle with positions only.
+#[cfg(feature = "gpu")]
 fn triangle_glb() -> Vec<u8> {
     triangle_with(&[])
 }
 
 /// [`triangle_glb`] whose primitive's material names `textures` as its first stage's frames (MESH-020, MESH-022),
 /// when there are any.
+#[cfg(feature = "gpu")]
 fn triangle_with(textures: &[&str]) -> Vec<u8> {
     let mut builder = GlbBuilder::new();
     let position = builder
@@ -104,12 +120,14 @@ fn triangle_with(textures: &[&str]) -> Vec<u8> {
 
 /// [`Synthetic`], whose reads of `meshes/slow.glb` wait until `gate` opens, recording the name of the thread that
 /// makes each read.
+#[cfg(feature = "gpu")]
 struct Watched {
     inner: Arc<Synthetic>,
     gate: Arc<AtomicBool>,
     threads: Arc<Mutex<Vec<String>>>,
 }
 
+#[cfg(feature = "gpu")]
 impl AssetSource for Watched {
     fn resolve(&self, id: &AssetId) -> Result<Resolved, Failure> {
         self.inner.resolve(id)
@@ -128,6 +146,7 @@ impl AssetSource for Watched {
     }
 }
 
+#[cfg(feature = "gpu")]
 struct Fixture {
     _pool: TaskPool,
     manager: AssetManager,
@@ -148,6 +167,7 @@ struct Fixture {
 /// manager's largest asset. A texture cache over the same release and manager shares the request classes. The
 /// manager's loads, the caches' included, run on a pool of two worker threads, as in the client; reads of
 /// `meshes/slow.glb` wait while the fixture's gate is shut.
+#[cfg(feature = "gpu")]
 fn fixture(config: AssetConfig) -> Fixture {
     let pool = TaskPool::start(&PoolConfig::new(2, 1_024, 64).unwrap()).unwrap();
     let manager = AssetManager::with_config(pool.sender(), config);
@@ -217,11 +237,13 @@ fn fixture(config: AssetConfig) -> Fixture {
 }
 
 /// Uploads until `mesh` is resident or failed, then runs F3 at `now`.
+#[cfg(feature = "gpu")]
 fn settle(fixture: &mut Fixture, mesh: &MeshHandle, now: Duration) {
     fixture.cache.finish(mesh, Duration::from_secs(30)).unwrap();
     fixture.manager.apply(now, Duration::from_secs(60));
 }
 
+#[cfg(feature = "gpu")]
 fn entries(manager: &AssetManager, state: AssetState) -> usize {
     manager.stats().entries(AssetKind::Mesh, state)
 }
@@ -231,6 +253,7 @@ fn entries(manager: &AssetManager, state: AssetState) -> usize {
 /// allocated with and the CPU data it keeps (Q-1657), all referenced while its handle lives; a second request shares
 /// the entry. A read the release refuses fails the entry with its reason, and a mesh that does not parse with
 /// `invalid` (ENG-055); each draws nothing (ENG-056).
+#[cfg(feature = "gpu")]
 #[test]
 fn eng_050_060_a_mesh_request_is_a_mesh_entry_charged_to_the_mesh_budget() {
     let mut fixture = fixture(AssetConfig::default());
@@ -280,6 +303,7 @@ fn eng_050_060_a_mesh_request_is_a_mesh_entry_charged_to_the_mesh_budget() {
 /// ENG-060, Q-1657: a mesh entry is charged its GPU buffers plus the CPU data the ready mesh keeps: its own record,
 /// its glTF document and its materials, which grow with what they hold (a material's texture IDs). The staging data
 /// the upload wrote is not charged: the CPU part is far below the packed vertices' size for a large mesh too.
+#[cfg(feature = "gpu")]
 #[test]
 fn q_1657_a_mesh_entry_is_charged_its_gpu_buffers_and_the_cpu_data_it_keeps() {
     let mut fixture = fixture(AssetConfig::default());
@@ -314,6 +338,7 @@ fn q_1657_a_mesh_entry_is_charged_its_gpu_buffers_and_the_cpu_data_it_keeps() {
 
 /// ENG-064: a mesh whose handle lives is never evicted, even with its budget below it: it stays resident and charged,
 /// and the budget is flagged over (ENG-065).
+#[cfg(feature = "gpu")]
 #[test]
 fn eng_064_a_mesh_in_use_is_not_evicted() {
     let mut fixture = fixture(AssetConfig::default().with_budget(Budget::Mesh, BYTES / 2));
@@ -336,6 +361,7 @@ fn eng_064_a_mesh_in_use_is_not_evicted() {
 /// ENG-062: a mesh whose last handle is dropped stays resident for the keep time, and a request within it takes it
 /// back without reading it again; once the keep time ends, the next F3 releases its entry and frees its GPU buffers
 /// (the cache's slot, which owns them, is gone).
+#[cfg(feature = "gpu")]
 #[test]
 fn eng_062_an_unused_mesh_is_released_after_its_keep_time_and_its_gpu_buffers_freed() {
     let keep = AssetConfig::DEFAULT_KEEP;
@@ -382,6 +408,7 @@ fn eng_062_an_unused_mesh_is_released_after_its_keep_time_and_its_gpu_buffers_fr
 
 /// ENG-064: over its budget, an unused mesh is evicted at the next F3, whatever its keep time, and its GPU buffers
 /// are freed.
+#[cfg(feature = "gpu")]
 #[test]
 fn eng_064_an_unused_mesh_over_budget_is_evicted_and_its_gpu_buffers_freed() {
     let mut fixture = fixture(AssetConfig::default().with_budget(Budget::Mesh, BYTES / 2));
@@ -398,6 +425,7 @@ fn eng_064_an_unused_mesh_over_budget_is_evicted_and_its_gpu_buffers_freed() {
 
 /// ENG-075 step 3, ENG-076: releasing the unreferenced entries releases a mesh whose last handle was dropped at once,
 /// well within its keep time, and frees its GPU buffers; a mesh still held stays resident and charged.
+#[cfg(feature = "gpu")]
 #[test]
 fn eng_075_076_an_unused_mesh_is_released_at_once_and_its_gpu_buffers_freed() {
     let mut fixture = fixture(AssetConfig::default().with_keep(Duration::from_secs(3_600)));
@@ -432,6 +460,7 @@ fn eng_075_076_an_unused_mesh_is_released_at_once_and_its_gpu_buffers_freed() {
 
 /// ENG-067: a mesh is requested with the class its request site set on the ledger's classes, `normal` by default; the
 /// class is restored afterwards, and a more urgent request of a mesh already requested raises its entry.
+#[cfg(feature = "gpu")]
 #[test]
 fn eng_067_a_mesh_entry_has_the_class_its_request_site_set() {
     let mut fixture = fixture(AssetConfig::default());
@@ -449,6 +478,7 @@ fn eng_067_a_mesh_entry_has_the_class_its_request_site_set() {
 
 /// PKG-073, ENG-055, Q-1657: a mesh over the manager's largest asset fails with `limit` before it is read, and draws
 /// nothing; the limit is the configured one: a manager whose largest asset is the mesh's size or more loads it.
+#[cfg(feature = "gpu")]
 #[test]
 fn q_1657_a_mesh_over_the_configured_largest_asset_fails_with_limit() {
     let size = triangle_glb().len() as u64;
@@ -471,6 +501,7 @@ fn q_1657_a_mesh_over_the_configured_largest_asset_fails_with_limit() {
 }
 
 /// Uploads textures until none is pending, then runs F3.
+#[cfg(feature = "gpu")]
 fn settle_textures(fixture: &mut Fixture) {
     let deadline = Instant::now() + Duration::from_secs(30);
     while fixture.textures.has_pending_work() {
@@ -485,6 +516,7 @@ fn settle_textures(fixture: &mut Fixture) {
 /// class, through the texture cache (the same `texture` entries the scenes share), and holds them for its lifetime:
 /// they are referenced, and not evicted over their budget or released while the mesh entry lives, even with no other
 /// holder; when the mesh entry is released they are unreferenced, and released with it.
+#[cfg(feature = "gpu")]
 #[test]
 fn q_1657_a_ready_mesh_entry_holds_its_material_textures_for_its_lifetime() {
     let config = AssetConfig::default()
@@ -569,6 +601,7 @@ fn q_1657_a_ready_mesh_entry_holds_its_material_textures_for_its_lifetime() {
 
 /// ENG-053: a mesh whose entry was released before its textures were requested requests none, and a mesh whose
 /// materials name no texture holds nothing.
+#[cfg(feature = "gpu")]
 #[test]
 fn eng_053_a_mesh_without_an_entry_or_textures_requests_none() {
     let mut fixture = fixture(AssetConfig::default());
@@ -615,6 +648,7 @@ fn eng_055_a_mesh_upload_failure_is_invalid() {
 /// ENG-051, ENG-042: a mesh's load is a task of the manager's pool, and its entry is `loading` from the F3 after the
 /// task starts reading, while the read and the decoding run, its handle drawing nothing yet; once the cache has
 /// uploaded the mesh the entry is `ready` from the next F3.
+#[cfg(feature = "gpu")]
 #[test]
 fn eng_051_a_mesh_entry_is_loading_while_its_task_runs() {
     let mut fixture = fixture(AssetConfig::default());
@@ -642,6 +676,7 @@ fn eng_051_a_mesh_entry_is_loading_while_its_task_runs() {
 /// ENG-065, ENG-051: a mesh request refused with `limit` (the manager holds `assets.max_entries` entries) has no entry
 /// and is never loaded: its handle reads `failed` at once and draws nothing, the file is never read, and nothing stays
 /// pending in the cache, so no uncharged buffers reach the GPU.
+#[cfg(feature = "gpu")]
 #[test]
 fn eng_065_a_mesh_refused_with_limit_never_loads_and_its_handles_fail() {
     let mut fixture = fixture(AssetConfig::default().with_max_entries(1));
@@ -671,6 +706,7 @@ fn eng_065_a_mesh_refused_with_limit_never_loads_and_its_handles_fail() {
 /// ENG-040, ENG-042: with the manager's ledgers, as the client attaches them, a mesh's and a texture's reads and
 /// preparation run on the manager's pool, `cs-worker-<n>` threads, and neither cache starts worker threads of its own
 /// (no `mesh-worker`, no `cs-tex-worker-<n>`).
+#[cfg(feature = "gpu")]
 #[test]
 fn eng_040_managed_meshes_and_textures_load_on_the_pool_and_the_caches_start_no_threads() {
     let mut fixture = fixture(AssetConfig::default());

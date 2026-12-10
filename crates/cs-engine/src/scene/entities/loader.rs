@@ -196,6 +196,7 @@ impl<T> Loads<T> {
 
     /// The loads still running.
     #[cfg(test)]
+    #[cfg(feature = "gpu")]
     pub(in crate::scene) fn running(&self) -> usize {
         self.jobs.len()
     }

@@ -52,12 +52,18 @@ towns = [[1], [2]]
             use cs_storage::{moderation as m, world::WorldRequest};
             db.world_request(&WorldRequest::Moderation(m::Request {
                 world: WORLD,
-                action: m::Action::Detain(m::Detention {
-                    character: ids[0],
-                    zone: 1,
-                    position: [4.0, 0.0, 4.0],
-                    heading: 0.0,
-                }),
+                action: m::Action::Detain(
+                    m::Detention {
+                        character: ids[0],
+                        zone: 1,
+                        position: [4.0, 0.0, 4.0],
+                        heading: 0.0,
+                    },
+                    m::Stamp {
+                        since: 0,
+                        author: "Warden".into(),
+                    },
+                ),
             }))
             .unwrap();
         },

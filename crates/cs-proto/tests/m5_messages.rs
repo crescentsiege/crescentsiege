@@ -1043,21 +1043,34 @@ fn t_msg_09_equipment_and_spawn_presence_validation() {
                         .reason,
                     WireError::Bound { actual: 33, max: 32 },
                 );
-                let repeated = [
+                // A slot repeated in either half of the slot range, the range's ends included.
+                for slot in [0, 3, 127, 128, 200, 255] {
+                    let repeated = [
+                        &encoded[..count_at],
+                        &[2, 0, slot, 0, 0, 0, 0, slot, 1, 0, 0, 0],
+                        &encoded[count_at + 2..],
+                    ]
+                    .concat();
+                    let stats = allocation_counter::measure(|| {
+                        assert_eq!(
+                            ServerMessage::decode(message.id(), &repeated, 0)
+                                .unwrap_err()
+                                .reason,
+                            WireError::DuplicateSlot(slot),
+                        );
+                    });
+                    assert_eq!(stats.count_total, 0);
+                }
+                // Distinct slots in both halves are accepted.
+                let distinct = [
                     &encoded[..count_at],
-                    &[2, 0, 255, 0, 0, 0, 0, 255, 1, 0, 0, 0],
+                    &[
+                        4, 0, 0, 0, 0, 0, 0, 127, 0, 0, 0, 0, 128, 0, 0, 0, 0, 255, 0, 0, 0, 0,
+                    ],
                     &encoded[count_at + 2..],
                 ]
                 .concat();
-                let stats = allocation_counter::measure(|| {
-                    assert_eq!(
-                        ServerMessage::decode(message.id(), &repeated, 0)
-                            .unwrap_err()
-                            .reason,
-                        WireError::DuplicateSlot(255),
-                    );
-                });
-                assert_eq!(stats.count_total, 0);
+                assert!(ServerMessage::decode(message.id(), &distinct, 0).is_ok());
             }
         }
     }

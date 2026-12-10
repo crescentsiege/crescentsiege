@@ -26,7 +26,9 @@ pub const REALM: &str = "synthetic-test";
 pub const WORLD: u16 = 1;
 pub const FIRST_ZONE: u16 = 1;
 pub const PASSWORD: &str = "SyntheticTest9!";
-pub const WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+/// The longest a live stage may take in real time. It only bounds a hang: a stage normally ends in
+/// well under a second, but builds and coverage runs on the same machine can slow it many times over.
+pub const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub async fn server() -> (TempDir, Server) {
     server_with_files(|_| {}).await

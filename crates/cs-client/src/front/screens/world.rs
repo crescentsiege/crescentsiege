@@ -1164,18 +1164,21 @@ impl PlaceholderWorld {
 
     /// The serial and elapsed time of each started gameplay effect (T-ENG-01).
     #[cfg(all(test, feature = "dev"))]
+    #[cfg(feature = "gpu")]
     pub(crate) fn gameplay_effect_clocks(&mut self) -> Vec<(u64, f32)> {
         self.scene.effects_mut().gameplay_clocks()
     }
 
     /// The clocks of the effects each visible stall counter's attached effect plugs show (T-ENG-01).
     #[cfg(all(test, feature = "dev"))]
+    #[cfg(feature = "gpu")]
     pub(crate) fn stall_effect_clocks(&self) -> Vec<Vec<f32>> {
         self.stall_models.effect_plug_clocks()
     }
 
     /// Each cloak's simulated vertex positions on entity `id`'s character (T-ENG-01).
     #[cfg(all(test, feature = "dev"))]
+    #[cfg(feature = "gpu")]
     pub(crate) fn entity_cloaks(&self, id: cs_world::entities::EntityId) -> Vec<Vec<[f32; 3]>> {
         self.entities
             .character(id)
@@ -1185,6 +1188,7 @@ impl PlaceholderWorld {
 
     /// The world's effects (T-ENG-01).
     #[cfg(all(test, feature = "dev"))]
+    #[cfg(feature = "gpu")]
     pub(crate) fn world_effects(&mut self) -> &mut cs_engine::scene::WorldEffects {
         self.scene.effects_mut()
     }

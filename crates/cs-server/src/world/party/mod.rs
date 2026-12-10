@@ -299,7 +299,10 @@ impl Parties {
         state.member_info(id);
     }
 
-    pub(crate) fn disconnected(&self, session: &ZoneSession) {
+    /// NQS-064: a disconnected member stays for `party.disconnect_grace`, shown offline, unless
+    /// `grace` is false (a ban, GM-010) or the grace is 0: then it is removed at once,
+    /// `PartyRemoved { offline }`.
+    pub(crate) fn disconnected(&self, session: &ZoneSession, grace: bool) {
         let id = session.char_id;
         let mut state = self.state();
         let Some(player) = state
@@ -315,7 +318,7 @@ impl Parties {
         state.names.remove(&fold_name(&session.name()));
         state.remove_entry(id, Some(session));
         state.cancel_pending(id);
-        if state.party(id).is_some() && !self.settings.disconnect_grace.is_zero() {
+        if grace && state.party(id).is_some() && !self.settings.disconnect_grace.is_zero() {
             state.set_layers(id, BTreeSet::new());
             state.member_info(id);
         } else {

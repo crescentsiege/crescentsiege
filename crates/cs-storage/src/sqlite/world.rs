@@ -117,7 +117,8 @@ impl SqliteStorage {
                 super::social::operation(&mut conn, request).map(WorldResponse::Social)
             }
             WorldRequest::Moderation(request) => {
-                super::moderation::operation(&mut conn, request).map(WorldResponse::Moderation)
+                super::moderation::operation(&mut conn, request, self.config.limits.max_ban_reason_bytes)
+                    .map(WorldResponse::Moderation)
             }
             WorldRequest::Clan(request) => {
                 super::clans::operation(&mut conn, request).map(WorldResponse::Clan)

@@ -1004,11 +1004,21 @@ pub fn registry() -> Result<Registry, config::Error> {
             "Audit lines (GM, account, character and operator commands) waiting for the log writer thread; when \
              it is full the logging task waits, so none is dropped (SRV-010, ARCH-123, Q-1682).",
         ),
+        Key::new(
+            "log",
+            "audit_days",
+            Kind::Integer(1..=36_500),
+            "365",
+            "Days the <file_prefix>-audit files keep audit lines, whatever their size; older files are deleted at \
+             start-up and daily (OPS-033).",
+        ),
     ].into_iter().chain(script_config_keys()))
 }
 
-/// World availability status (SRV-001).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// World availability status (SRV-001): the configured one at start, changed live by
+/// `cs-server world status` (SRV-031) until the next restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
 pub enum WorldStatus {
     Open,
     Locked,
@@ -1177,6 +1187,8 @@ pub struct LogConfig {
     /// Lines the audit queue holds ([`DEFAULT_AUDIT_QUEUE_LINES`] by default): a full one makes
     /// the logging thread wait, so audit lines are never dropped (Q-1682, ARCH-123).
     pub audit_queue_lines: usize,
+    /// Days the `<file_prefix>-audit` files are kept, whatever their size (OPS-033).
+    pub audit_days: u32,
 }
 
 impl LogConfig {
@@ -1196,6 +1208,21 @@ impl LogConfig {
         }
     }
 
+    /// The audit log of this configuration (OPS-033): its queue, and with `dir` set its files,
+    /// `<file_prefix>-audit`, shared by the server and the administrative commands.
+    #[must_use]
+    pub fn audit(&self) -> crate::logging::AuditSettings {
+        crate::logging::AuditSettings {
+            queue_lines: self.audit_queue_lines,
+            files: self.dir.clone().map(|dir| crate::logging::AuditFiles {
+                dir,
+                prefix: format!("{}{AUDIT_LOG_SUFFIX}", self.file_prefix),
+                max_file_bytes: self.max_file_mib.saturating_mul(1024 * 1024),
+                days: self.audit_days,
+            }),
+        }
+    }
+
     /// The settings of an administrative command's own process (`cs-server account`,
     /// `character`, `clan`, `mail`, `mall`, `migrate`, `check-content`): the server's, with
     /// `-admin` after the file prefix. Its files rotate and count against `max_files` on their
@@ -1211,6 +1238,12 @@ impl LogConfig {
 
 /// What an administrative command's log file prefix adds to `[log] file_prefix` (ARCH-120).
 pub const ADMIN_LOG_SUFFIX: &str = "-admin";
+
+/// What the audit files' prefix adds to `[log] file_prefix` (OPS-033).
+pub const AUDIT_LOG_SUFFIX: &str = "-audit";
+
+/// The default `[log] audit_days` (OPS-033).
+pub const DEFAULT_AUDIT_DAYS: u32 = 365;
 
 /// The default `[log] queue_lines`: eight times the client's queue
 /// ([`cs_platform::log::DEFAULT_LOG_QUEUE_LINES`]). A server logs for many players at once: a
@@ -1561,6 +1594,7 @@ impl ServerConfig {
             max_files: get_usize(cfg, "log.max_files")?,
             queue_lines: get_usize(cfg, "log.queue_lines")?,
             audit_queue_lines: get_usize(cfg, "log.audit_queue_lines")?,
+            audit_days: get_u32(cfg, "log.audit_days")?,
         };
 
         // The default socket belongs to this server's database, so servers with different
@@ -2003,6 +2037,24 @@ fn get_optional_resolved_path(cfg: &Config, key: &str) -> Result<Option<PathBuf>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn srv_001_the_shipped_example_configuration_loads_and_resolves_beside_itself() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/server.example.toml");
+        let dir = file.parent().unwrap().to_path_buf();
+        let cfg = ServerConfig::load_with_env(Some(&file), &BTreeMap::new(), &[]).unwrap();
+        assert_eq!((cfg.login.address.as_str(), cfg.login.port), ("0.0.0.0", 15100));
+        assert!(!cfg.login.open_registration);
+        let world = &cfg.worlds[0];
+        assert_eq!((world.name.as_str(), world.port), ("My Realm", 15101));
+        assert_eq!(world.public_host.as_deref(), Some("play.example.org"));
+        assert_eq!(
+            cfg.content.release_dir.as_deref(),
+            Some(dir.join("release").as_path())
+        );
+        assert_eq!(cfg.storage.path, dir.join("state/realm.sqlite"));
+        assert_eq!(cfg.log.dir.as_deref(), Some(dir.join("state/logs").as_path()));
+    }
 
     #[test]
     fn schema_declares_server_sections() {
@@ -2548,7 +2600,11 @@ level = "debug"
     /// Writes `lines` log lines of about 200 bytes through the subscriber `settings` build, as
     /// one process run (`cs-server run`, or an administrative command) logs.
     fn log_session(settings: &LogSettings, lines: usize) {
-        let (subscriber, guard) = crate::logging::build(settings, DEFAULT_AUDIT_QUEUE_LINES).unwrap();
+        let (subscriber, guard) = crate::logging::build(
+            settings,
+            &crate::logging::AuditSettings::queue_only(DEFAULT_AUDIT_QUEUE_LINES),
+        )
+        .unwrap();
         let filler = "x".repeat(160);
         tracing::subscriber::with_default(subscriber, || {
             for line in 0..lines {
@@ -2721,6 +2777,61 @@ level = "debug"
         );
     }
 
+    /// OPS-033 (Q-1698): `[log] audit_days` is 1 to 36,500 days, by default 365, and out of range
+    /// is refused at start-up. With `log.dir` set, the server's and the administrative commands'
+    /// audit lines share the `<file_prefix>-audit` files, whose parts end at `max_file_mib`; without
+    /// it there are none.
+    #[test]
+    fn ops_033_audit_days_and_the_shared_audit_files() {
+        let load = |sets: &[&str]| {
+            let overrides: Vec<&OsStr> = sets.iter().map(OsStr::new).collect();
+            ServerConfig::load_with_env(None, &BTreeMap::new(), &overrides)
+        };
+        let cfg = load(&[]).unwrap();
+        assert_eq!(cfg.log.audit_days, DEFAULT_AUDIT_DAYS);
+        assert_eq!(DEFAULT_AUDIT_DAYS, 365);
+        assert_eq!(cfg.log.audit().files, None);
+        assert_eq!(cfg.log.audit().queue_lines, DEFAULT_AUDIT_QUEUE_LINES);
+        for (value, days) in [("1", 1), ("36500", 36_500)] {
+            assert_eq!(
+                load(&[&format!("log.audit_days={value}")])
+                    .unwrap()
+                    .log
+                    .audit_days,
+                days
+            );
+        }
+        for value in ["0", "36501", "-1", "\"year\""] {
+            let error = load(&[&format!("log.audit_days={value}")])
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("log.audit_days"), "{value}: {error}");
+        }
+        let cfg = load(&[
+            "log.dir=/var/log/cs",
+            "log.file_prefix=realm",
+            "log.max_file_mib=3",
+            "log.audit_days=400",
+        ])
+        .unwrap();
+        let files = cfg.log.audit().files.unwrap();
+        assert_eq!(
+            (
+                files.dir.as_path(),
+                files.prefix.as_str(),
+                files.max_file_bytes,
+                files.days
+            ),
+            (Path::new("/var/log/cs"), "realm-audit", 3 * 1024 * 1024, 400)
+        );
+        assert_eq!(cfg.log.to_platform_for_admin().file_prefix, "realm-admin");
+        let guide = include_str!("../../../docs/hosting.md");
+        assert!(
+            guide.contains("`log.audit_days`"),
+            "the hosting guide does not name log.audit_days"
+        );
+    }
+
     /// The text of every `prefix` log file in `dir`, oldest part first.
     fn log_text(dir: &Path, prefix: &str) -> String {
         let mut parts: Vec<_> = fs::read_dir(dir)
@@ -2741,7 +2852,11 @@ level = "debug"
     /// An administrative command that logs its audit line and fails, as `cs-server account ban`
     /// on an unknown account does: its guard lives until the command returns.
     fn failing_command(settings: &LogSettings) -> Result<(), String> {
-        let (subscriber, _log_guard) = crate::logging::build(settings, DEFAULT_AUDIT_QUEUE_LINES).unwrap();
+        let (subscriber, _log_guard) = crate::logging::build(
+            settings,
+            &crate::logging::AuditSettings::queue_only(DEFAULT_AUDIT_QUEUE_LINES),
+        )
+        .unwrap();
         tracing::subscriber::with_default(subscriber, || {
             tracing::info!(
                 event = "account_ban",
@@ -2770,7 +2885,7 @@ level = "debug"
         // flush returns once it is written.
         let server = cfg.log.to_platform();
         assert!(server.queue_lines > 0);
-        let (subscriber, guard) = crate::logging::build(&server, cfg.log.audit_queue_lines).unwrap();
+        let (subscriber, guard) = crate::logging::build(&server, &cfg.log.audit()).unwrap();
         tracing::subscriber::with_default(subscriber, || {
             for line in 0..2_000 {
                 tracing::info!(line, "running");
@@ -2809,7 +2924,7 @@ level = "debug"
         // A panic on the thread that holds the guard (`cs-server run`'s main thread, or a
         // command's): the line before it is written as the panic unwinds.
         let panicked = std::panic::catch_unwind(|| {
-            let (subscriber, _log_guard) = crate::logging::build(&admin, cfg.log.audit_queue_lines).unwrap();
+            let (subscriber, _log_guard) = crate::logging::build(&admin, &cfg.log.audit()).unwrap();
             tracing::subscriber::with_default(subscriber, || {
                 tracing::error!("the last line before the panic");
                 std::panic::resume_unwind(Box::new("a deliberate panic"));

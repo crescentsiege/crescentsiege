@@ -441,6 +441,7 @@ impl FrontRuntime {
 
     /// Test builds only: applies a world message outside F4, as one created later in the frame would be (T-ENG-01).
     #[cfg(all(test, feature = "dev"))]
+    #[cfg(feature = "gpu")]
     pub(crate) fn receive_world_message(&mut self, message: WorldMessage) {
         self.world_message(message);
     }

@@ -730,6 +730,43 @@ async fn net_022_an_undecodable_message_closes_logs_its_id_and_reason_and_tells_
     assert!(line.contains(&format!("message_id=Some({id})")), "{line}");
     assert!(line.contains("length or count"), "{line}");
     assert!(!logged.contains("hidden-marker"));
+
+    // A frame over the limit is refused from its length alone; the line still names the message
+    // when its ID arrived with the length.
+    let oversized_from = std::net::SocketAddr::from(([192, 0, 2, 223], 10000));
+    let (stream, mut peer) = duplex(4096);
+    let (_handle, mut inbound) = start::<_, ClientMessage, ServerMessage>(
+        stream,
+        ConnectionConfig::default(),
+        PeerAddresses {
+            client: oversized_from,
+            transport: oversized_from,
+        },
+        None,
+        [None, None],
+        false,
+    )
+    .split(None);
+    let mut oversized = 1_000_000_u32.to_le_bytes().to_vec();
+    oversized.extend_from_slice(&[0]);
+    oversized.extend_from_slice(&id.to_le_bytes());
+    peer.write_all(&oversized).await.unwrap();
+    assert!(matches!(
+        inbound.recv().await,
+        Some(Event::Closed {
+            reason: DisconnectReason::ProtocolError
+        })
+    ));
+    let bytes = output.0.lock().unwrap().clone();
+    let logged = String::from_utf8(bytes).unwrap();
+    let line = logged
+        .lines()
+        .find(|line| {
+            line.contains("inbound frame rejected") && line.contains(&format!("peer={oversized_from}"))
+        })
+        .unwrap_or_else(|| panic!("no rejection line for the oversized frame in {logged}"));
+    assert!(line.contains(&format!("message_id=Some({id})")), "{line}");
+    assert!(line.contains("exceeds"), "{line}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -928,5 +965,105 @@ async fn lim_004_oversized_and_undecodable_frames_call_the_malformed_frame_hook_
         );
         assert_eq!(*seen.lock().unwrap(), vec![forwarded; calls], "{name}");
         drop(peer);
+    }
+}
+
+/// LIM-011 and NET-010: a message the pre-decode hook drops is skipped to the end of its frame,
+/// however its body arrives, and the next frame is read from its own length prefix.
+#[tokio::test(start_paused = true)]
+async fn lim_011_a_dropped_message_is_skipped_to_its_frame_end_and_the_next_is_delivered() {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 10000));
+    let addresses = PeerAddresses {
+        client: addr,
+        transport: addr,
+    };
+    let dropped = ClientMessage::Login(Login {
+        account: "dropped".into(),
+        password: "p".repeat(40),
+    });
+    let dropped_id = dropped.id();
+    let kept = ClientMessage::ServerListRequest(ServerListRequest {});
+    // A pipe far smaller than the dropped body, so the body is skipped across several reads.
+    let (transport, mut peer) = duplex(16);
+    let (handle, mut inbound) = start::<_, ClientMessage, ServerMessage>(
+        transport,
+        ConnectionConfig::default(),
+        addresses,
+        None,
+        [None, None],
+        false,
+    )
+    .split(Some(Box::new(move |id, _| {
+        if id == dropped_id {
+            crate::PreDecodeDecision::Drop
+        } else {
+            crate::PreDecodeDecision::Accept
+        }
+    })));
+    let bytes = [
+        encode_client(&dropped).unwrap(),
+        encode_client(&kept).unwrap(),
+        encode_client(&dropped).unwrap(),
+        encode_client(&kept).unwrap(),
+    ]
+    .concat();
+    let writer = tokio::spawn(async move {
+        peer.write_all(&bytes).await.unwrap();
+        peer
+    });
+    for _ in 0..2 {
+        assert!(matches!(inbound.recv().await, Some(Event::Message(message)) if message == kept));
+    }
+    assert_eq!(handle.stats().pre_decode_dropped, 2);
+    drop(writer.await.unwrap());
+}
+
+/// NET-033 and NET-022: a peer that closes between frames ends the connection quietly, as a
+/// disconnection and not as a protocol error; one that closes inside a frame's length prefix is a
+/// protocol error.
+#[tokio::test(start_paused = true)]
+async fn net_022_a_close_between_frames_is_a_disconnection_and_inside_a_length_a_protocol_error() {
+    for (cut, reason) in [(0, DisconnectReason::Other), (2, DisconnectReason::ProtocolError)] {
+        let (_handle, mut inbound, mut peer) = local_transport(ConnectionConfig::default(), 4096);
+        let hello = encode_client(&hello()).unwrap();
+        let next = encode_client(&ClientMessage::ServerListRequest(ServerListRequest {})).unwrap();
+        peer.write_all(&[&hello[..], &next[..cut]].concat())
+            .await
+            .unwrap();
+        drop(peer);
+        assert!(matches!(
+            inbound.recv().await,
+            Some(Event::Message(ClientMessage::Hello(_)))
+        ));
+        assert!(
+            matches!(inbound.recv().await, Some(Event::Closed { reason: closed }) if closed == reason),
+            "cut {cut}"
+        );
+    }
+}
+
+/// NET-010: a frame is read whatever the socket reads cut it into, its length prefix included,
+/// and the bytes after it stay for the next frame.
+#[tokio::test(start_paused = true)]
+async fn net_010_frames_cut_anywhere_by_the_socket_are_read_whole() {
+    let first = ClientMessage::Login(Login {
+        account: "split".into(),
+        password: "p".repeat(40),
+    });
+    let second = ClientMessage::ServerListRequest(ServerListRequest {});
+    let bytes = [encode_client(&first).unwrap(), encode_client(&second).unwrap()].concat();
+    for cut in 1..bytes.len() {
+        let (_handle, mut inbound, mut peer) = local_transport(ConnectionConfig::default(), 4096);
+        peer.write_all(&bytes[..cut]).await.unwrap();
+        yield_now().await;
+        peer.write_all(&bytes[cut..]).await.unwrap();
+        assert!(
+            matches!(inbound.recv().await, Some(Event::Message(message)) if message == first),
+            "cut {cut}"
+        );
+        assert!(
+            matches!(inbound.recv().await, Some(Event::Message(message)) if message == second),
+            "cut {cut}"
+        );
     }
 }

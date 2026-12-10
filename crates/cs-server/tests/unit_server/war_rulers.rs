@@ -1,13 +1,14 @@
-//! Rulers, impeachment and the treasury on the running server (specs/4A WAR-090, WAR-092,
-//! WAR-094): ports of `tests/zone/war_rulers.rs`. Storage is seeded through the storage's own
-//! writers; the war clock is a stepped test clock and the war tick runs when a test calls it.
+//! Rulers, the election, impeachment, ruler commands, the treasury and the map vote on the running
+//! server (specs/4A WAR-090 to WAR-095): ports of `tests/zone/war_rulers.rs`. Storage is seeded
+//! through the storage's own writers; the war clock is a stepped test clock and the war tick runs
+//! when a test calls it.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use cs_bot::proto::{
-    self as p, ClientMessage as C, ImpeachRequestOp as Impeach, ServerMessage as S, TreasuryOp as Treasury,
-    WkcCode as Code,
+    self as p, ClientMessage as C, ElectionOp as Election, ImpeachRequestOp as Impeach, ServerMessage as S,
+    TreasuryOp as Treasury, WkcCode as Code,
 };
 use cs_storage::{InventorySlot, ItemInstance, ItemPlace, Storage};
 
@@ -26,11 +27,15 @@ nominate_hours = 1
 election_hours = 1
 senators = 3
 nominees = 2
+plan_max = 16
 vote_min_level = 3
 impeach_cost = 5
 senate_hours = 1
 public_hours = 1
 reelect_after_hours = 1
+event_minutes = 1
+weather_minutes = 1
+weathers = [7]
 item = 2002
 [[war]]
 id = 7
@@ -38,6 +43,7 @@ name = "war.test"
 nations = [1, 2]
 zones = [2]
 closing = [{ at = 0, action = "end" }]
+notices = { ruler_elected = "war.elected", prize = "war.prize", royal_order = "war.order" }
 "#;
 
 const ITEMS: &str = r#"
@@ -59,8 +65,8 @@ slots=[2]
 durability_max=200
 "#;
 
-/// The election NPC (template 7, feature `election`), the treasury NPC (8, `treasury`) and a shop
-/// (10) next to the start of zone 1, which is nation 1's home and taxed by nation 1.
+/// The election NPC (template 7, feature `election`), the treasury NPC (8, `treasury`), the map
+/// vote NPC (9, a menu with `map_vote`) and a shop (10) next to the start of zone 1, which is nation 1's home and taxed by nation 1.
 fn content() -> Content {
     let zones = String::from_utf8(
         cs_testdata::build_files()
@@ -83,11 +89,19 @@ fn content() -> Content {
             "tables/inventory_areas.toml",
             "[[row]]\nid=0\nkey='worn'\nkind='worn'\n[[row]]\nid=1\nkey='bag'\nkind='bag'\nsize=4",
         )
-        .templates("[[row]]\nid=7\nkind='npc'\n[[row]]\nid=8\nkind='npc'\n[[row]]\nid=10\nkind='npc'\n")
+        .templates(
+            "[[row]]\nid=7\nkind='npc'\n[[row]]\nid=8\nkind='npc'\n[[row]]\nid=9\nkind='npc'\n\
+             [[row]]\nid=10\nkind='npc'\n",
+        )
         .combat(
             "[[row]]\nid=7\nhp_max=20\nfeature='election'\ntalk='auto'\n\
              [[row]]\nid=8\nhp_max=20\nfeature='treasury'\ntalk='auto'\n\
+             [[row]]\nid=9\nhp_max=20\nmenu=1\ntalk='auto'\n\
              [[row]]\nid=10\nhp_max=20\nshop=1\ntalk='auto'\n",
+        )
+        .file(
+            "tables/npc_menus.toml",
+            "[[row]]\nid=1\nchoices=[{control='vote',action='map_vote'}]",
         )
         .file("tables/shops.toml", "[[row]]\nid=1\n")
         .file(
@@ -97,6 +111,7 @@ fn content() -> Content {
         .zone(
             "[[spawn]]\ntemplate=7\nposition=[4,0,5]\n\
              [[spawn]]\ntemplate=8\nposition=[4,0,6]\n\
+             [[spawn]]\ntemplate=9\nposition=[4,0,7]\n\
              [[spawn]]\ntemplate=10\nposition=[5,0,4]\n",
         )
 }
@@ -108,9 +123,19 @@ async fn launch(
     players: &[Player],
     prepare: impl Fn(usize, &mut CharacterState) + Send + 'static,
 ) -> (Social, Arc<cs_storage::ManualClock>) {
+    launch_content(content(), players, prepare, |_, _| ()).await
+}
+
+/// As [`launch`], from `content`, with `seed` writing more through the storage after the players.
+async fn launch_content(
+    content: Content,
+    players: &[Player],
+    prepare: impl Fn(usize, &mut CharacterState) + Send + 'static,
+    seed: impl FnOnce(&cs_storage::SqliteStorage, &[CharId]) + Send + 'static,
+) -> (Social, Arc<cs_storage::ManualClock>) {
     let mut clock = None;
     let social = Social::launch_with(
-        content(),
+        content,
         players,
         move |db, ids| {
             for (index, &id) in ids.iter().enumerate() {
@@ -127,6 +152,7 @@ async fn launch(
                     clan.ranking = u16::try_from(index + 1).unwrap();
                 });
             }
+            seed(db, ids);
         },
         |config| {
             clock = Some(config.war.set_clock_for_test(NOW));
@@ -561,4 +587,522 @@ async fn war_092_impeachment_senate_public_vote_removal_and_blackout() {
     impeach(&mut cedar, Some(election), Impeach::Propose, None, Code::TooSoon).await;
     drop((gm, alice, bobby, cedar, daisy, elias, liam));
     social.world.end().await;
+}
+
+async fn elect(
+    bot: &mut Bot,
+    npc: u32,
+    op: Election,
+    name: Option<&str>,
+    text: Option<&str>,
+    code: Code,
+) -> p::ElectionReply {
+    let S::ElectionReply(reply) = send(
+        bot,
+        C::ElectionRequest(p::ElectionRequest {
+            npc,
+            op,
+            name: name.map(str::to_owned),
+            text: text.map(str::to_owned),
+        }),
+        |m| matches!(m, S::ElectionReply(row) if row.op == op),
+    )
+    .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(reply.code, code, "{op:?} {name:?}: {reply:?}");
+    reply
+}
+
+/// WAR-091: the election window must be open (`not_allowed`); its schedule is the next
+/// configured start. Before the election opens a nomination is `not_open`. Only a senator (a
+/// chief of the top `senators` ranked clans) nominates (`not_allowed`), once (`already`), a
+/// character of the nation (`not_found`, `other_nation`) not yet nominated (`already`), up to
+/// `nominees` (`full`); a nominee may turn the nomination down (`not_nominee` after). A nominee
+/// posts a plan of at most `plan_max` bytes (`too_long`), the last one kept, which anyone reads.
+/// In the vote a voter of at least `vote_min_level` (`level`) votes once (`already`) for a
+/// nominee (`not_nominee`); at the end the nominee with the most votes is ruler, told by notice.
+#[tokio::test]
+async fn war_091_nomination_plans_vote_and_the_elected_ruler() {
+    let _timed = Timed::start("war_091");
+    let players: [Player; 8] = [
+        ("Alice", 1, 1),
+        ("Bobby", 1, 1),
+        ("Cedar", 1, 1),
+        ("Daisy", 1, 1),
+        ("Elias", 1, 1),
+        ("Liam", 1, 1),
+        ("Enemy", 2, 1),
+        ("Admin", 1, 1),
+    ];
+    let (social, _clock) = launch(&players, |index, state| {
+        state.level = if index == 5 { 2 } else { 3 };
+    })
+    .await;
+    let [alice, bobby, cedar, daisy, elias, liam] = [0, 1, 2, 3, 4, 5];
+    let (mut gm, _, _) = enter(&social, 7).await;
+    let (first, _, npcs) = enter(&social, alice).await;
+    let mut bots = vec![first];
+    for index in bobby..=liam {
+        bots.push(enter(&social, index).await.0);
+    }
+    let (election, funds) = (npcs[&7], npcs[&8]);
+
+    elect(
+        &mut bots[alice],
+        election,
+        Election::Nominees,
+        None,
+        None,
+        Code::NotAllowed,
+    )
+    .await;
+    for bot in &mut bots {
+        open(bot, election, p::RulerWindow::Election).await;
+    }
+    let schedule = elect(
+        &mut bots[alice],
+        election,
+        Election::Schedule,
+        None,
+        None,
+        Code::Ok,
+    )
+    .await;
+    assert_eq!(schedule.starts, Some((NOW + 7 * 24 * HOUR) as u64));
+    elect(
+        &mut bots[alice],
+        election,
+        Election::Nominate,
+        Some("Alice"),
+        None,
+        Code::NotOpen,
+    )
+    .await;
+    assert!(gm_reply(&mut gm, "election start 1").await.ok);
+
+    for (who, name, code) in [
+        (daisy, "Daisy", Code::NotAllowed),
+        (alice, "Nobody", Code::NotFound),
+        (alice, "Enemy", Code::OtherNation),
+        (alice, "Alice", Code::Ok),
+        (alice, "Cedar", Code::Already),
+        (bobby, "Alice", Code::Already),
+        (bobby, "Daisy", Code::Ok),
+        (cedar, "Cedar", Code::Full),
+    ] {
+        elect(
+            &mut bots[who],
+            election,
+            Election::Nominate,
+            Some(name),
+            None,
+            code,
+        )
+        .await;
+    }
+    elect(
+        &mut bots[daisy],
+        election,
+        Election::TurnDown,
+        None,
+        None,
+        Code::Ok,
+    )
+    .await;
+    elect(
+        &mut bots[daisy],
+        election,
+        Election::TurnDown,
+        None,
+        None,
+        Code::NotNominee,
+    )
+    .await;
+    elect(
+        &mut bots[cedar],
+        election,
+        Election::Nominate,
+        Some("Cedar"),
+        None,
+        Code::Ok,
+    )
+    .await;
+
+    for (text, code) in [
+        ("An oversized plan", Code::TooLong),
+        ("First plan", Code::Ok),
+        ("Better plan", Code::Ok),
+    ] {
+        elect(
+            &mut bots[alice],
+            election,
+            Election::PostPlan,
+            None,
+            Some(text),
+            code,
+        )
+        .await;
+    }
+    let plan = elect(
+        &mut bots[bobby],
+        election,
+        Election::Plan,
+        Some("Alice"),
+        None,
+        Code::Ok,
+    )
+    .await;
+    assert_eq!(plan.text.as_deref(), Some("Better plan"));
+    let plans = elect(&mut bots[elias], election, Election::Plans, None, None, Code::Ok).await;
+    assert_eq!(
+        plans.nominees.into_iter().map(|row| row.name).collect::<Vec<_>>(),
+        ["Alice", "Cedar"]
+    );
+
+    assert!(gm_reply(&mut gm, "election end 1").await.ok);
+    elect(
+        &mut bots[alice],
+        election,
+        Election::Vote,
+        Some("Daisy"),
+        None,
+        Code::NotNominee,
+    )
+    .await;
+    for (who, choice, code) in [
+        (alice, "Alice", Code::Ok),
+        (bobby, "Alice", Code::Ok),
+        (daisy, "Alice", Code::Ok),
+        (cedar, "Cedar", Code::Ok),
+        (elias, "Cedar", Code::Ok),
+        (liam, "Cedar", Code::Level),
+        (alice, "Cedar", Code::Already),
+    ] {
+        elect(&mut bots[who], election, Election::Vote, Some(choice), None, code).await;
+    }
+    assert!(gm_reply(&mut gm, "election end 1").await.ok);
+    next(
+        &mut bots[alice],
+        |m| matches!(m, S::Notice(row) if row.text.as_deref() == Some("war.elected")),
+    )
+    .await;
+    let state = open(&mut bots[alice], funds, p::RulerWindow::Treasury).await;
+    assert_eq!((state.is_ruler, state.ruler.as_deref()), (true, Some("Alice")));
+    let other = open(&mut bots[cedar], funds, p::RulerWindow::Treasury).await;
+    assert!(!other.is_ruler);
+    social.world.harness.shutdown().await.unwrap();
+}
+
+fn order(command: p::RulerCommandKind) -> p::RulerCommand {
+    p::RulerCommand {
+        command,
+        rate: None,
+        amount: None,
+        weather: None,
+        name: None,
+        text: None,
+    }
+}
+
+async fn king(bot: &mut Bot, request: p::RulerCommand, code: Code) {
+    let command = request.command;
+    let S::RulerCommandResult(reply) = send(
+        bot,
+        C::RulerCommand(request),
+        |m| matches!(m, S::RulerCommandResult(reply) if reply.command == command),
+    )
+    .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(reply.code, code, "{command:?}: {reply:?}");
+}
+
+/// WAR-093: only the ruler commands (`not_ruler`). Each command's own fields must be given and in
+/// range (`invalid`; a prize of nothing is `limit`); a prize goes to a character of the nation
+/// (`not_found`) and, with the rule's cost, must fit in the treasury (`not_enough_treasury`).
+/// Weather already set is `already`; a royal order longer than its bound is `invalid`. Each
+/// command pays `ruler_command_cost` from the treasury, a prize pays its amount to the winner's
+/// money, and a royal order reaches the nation as a notice with its text.
+#[tokio::test]
+async fn war_093_ruler_commands_check_fields_pay_costs_and_take_effect() {
+    use p::RulerCommandKind as King;
+    let _timed = Timed::start("war_093");
+    let players: [Player; 4] = [("Alice", 1, 1), ("Bobby", 1, 1), ("Cedar", 1, 1), ("Admin", 1, 1)];
+    let rules = r#"return {
+        ruler_command_cost = function(command, rate, amount)
+            if command == "coin_event" then assert(rate == 2); return 2 end
+            if command == "exp_event" then assert(rate == 10); return 3 end
+            if command == "prize" then assert(amount > 0); return 4 end
+            if command == "weather" then return 5 end
+            if command == "royal_order" then return 6 end
+            return 0
+        end,
+    }"#;
+    let (social, _clock) = launch_content(
+        content().rules(rules),
+        &players,
+        |_, _| (),
+        |db, ids| {
+            use cs_storage::rulers::{Change, Nation, NationRows, Request};
+            use cs_storage::world::WorldRequest;
+            let nation = Nation {
+                ruler: Some(ids[0]),
+                treasury: 900,
+                term_started: NOW,
+                ..Nation::default()
+            };
+            db.world_request(&WorldRequest::Rulers(Request::Commit(
+                WORLD,
+                Box::new(Change {
+                    nation: Some((
+                        1,
+                        NationRows {
+                            nation,
+                            ..NationRows::default()
+                        },
+                    )),
+                    ..Change::default()
+                }),
+            )))
+            .unwrap();
+        },
+    )
+    .await;
+    let (mut alice, _, npcs) = enter(&social, 0).await;
+    let (mut bobby, _, _) = enter(&social, 1).await;
+    let (mut cedar, _, _) = enter(&social, 2).await;
+    let funds = npcs[&8];
+
+    king(
+        &mut bobby,
+        p::RulerCommand {
+            rate: Some(2),
+            ..order(King::CoinEvent)
+        },
+        Code::NotRuler,
+    )
+    .await;
+    for (request, code) in [
+        (
+            p::RulerCommand {
+                rate: Some(99),
+                ..order(King::CoinEvent)
+            },
+            Code::Invalid,
+        ),
+        (
+            p::RulerCommand {
+                rate: Some(2),
+                name: Some("Bobby".into()),
+                ..order(King::CoinEvent)
+            },
+            Code::Invalid,
+        ),
+        (
+            p::RulerCommand {
+                rate: Some(2),
+                ..order(King::CoinEvent)
+            },
+            Code::Ok,
+        ),
+        (
+            p::RulerCommand {
+                rate: Some(10),
+                ..order(King::ExpEvent)
+            },
+            Code::Ok,
+        ),
+        (
+            p::RulerCommand {
+                amount: Some(10),
+                name: Some("Nobody".into()),
+                ..order(King::Prize)
+            },
+            Code::NotFound,
+        ),
+        (
+            p::RulerCommand {
+                amount: Some(0),
+                name: Some("Bobby".into()),
+                ..order(King::Prize)
+            },
+            Code::Limit,
+        ),
+        (
+            p::RulerCommand {
+                amount: Some(1_000),
+                name: Some("Bobby".into()),
+                ..order(King::Prize)
+            },
+            Code::NotEnoughTreasury,
+        ),
+        (
+            p::RulerCommand {
+                amount: Some(10),
+                name: Some("Bobby".into()),
+                ..order(King::Prize)
+            },
+            Code::Ok,
+        ),
+        (
+            p::RulerCommand {
+                weather: Some(8),
+                ..order(King::Weather)
+            },
+            Code::Invalid,
+        ),
+        (
+            p::RulerCommand {
+                weather: Some(7),
+                ..order(King::Weather)
+            },
+            Code::Ok,
+        ),
+        (
+            p::RulerCommand {
+                weather: Some(7),
+                ..order(King::Weather)
+            },
+            Code::Already,
+        ),
+        (
+            p::RulerCommand {
+                text: Some("x".repeat(101)),
+                ..order(King::RoyalOrder)
+            },
+            Code::Invalid,
+        ),
+    ] {
+        king(&mut alice, request, code).await;
+    }
+    let broadcast = "Hold your ground. ".repeat(5) + "Stay here.";
+    king(
+        &mut alice,
+        p::RulerCommand {
+            text: Some(broadcast.clone()),
+            ..order(King::RoyalOrder)
+        },
+        Code::Ok,
+    )
+    .await;
+    let S::Notice(notice) = next(
+        &mut cedar,
+        |m| matches!(m, S::Notice(row) if row.text.as_deref() == Some("war.order")),
+    )
+    .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(notice.literal.as_deref(), Some(broadcast.as_str()));
+    assert!(notice.args.iter().any(|arg| arg == "@nation.one"), "{notice:?}");
+    // 900 less the costs 2 + 3 + 4 + 5 + 6 and the prize of 10.
+    open(&mut alice, funds, p::RulerWindow::Treasury).await;
+    assert_eq!(
+        treasury(&mut alice, funds, Treasury::Check, None, None, Code::Ok)
+            .await
+            .amount,
+        Some(870)
+    );
+    let bobby_money = social
+        .harness
+        .storage()
+        .load_character(social.ids[1])
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap()
+        .state
+        .money;
+    assert_eq!(bobby_money, 110);
+    social.world.harness.shutdown().await.unwrap();
+}
+
+async fn map(
+    bot: &mut Bot,
+    npc: u32,
+    op: p::MapVoteRequestOp,
+    zone: Option<u16>,
+    code: Code,
+) -> p::MapVoteReply {
+    let expected = match op {
+        p::MapVoteRequestOp::Time => p::MapVoteReplyOp::Time,
+        p::MapVoteRequestOp::Maps => p::MapVoteReplyOp::Maps,
+        p::MapVoteRequestOp::Vote => p::MapVoteReplyOp::Vote,
+    };
+    let S::MapVoteReply(reply) = send(
+        bot,
+        C::MapVoteRequest(p::MapVoteRequest { npc, op, zone }),
+        |m| matches!(m, S::MapVoteReply(row) if row.op == expected),
+    )
+    .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(reply.code, code, "{op:?} {zone:?}: {reply:?}");
+    reply
+}
+
+/// WAR-095: the map vote window opens from an NPC menu. In the daily period a voter of the war's
+/// nations whom `map_voter` admits votes once (`already`) for one of the vote's zones
+/// (`not_allowed` otherwise); the tally counts each zone's votes. After the period closes a vote
+/// is `not_open`, and the next period starts with no votes.
+#[tokio::test]
+async fn war_095_map_vote_period_voters_tally_and_reset() {
+    use p::MapVoteRequestOp as Map;
+    let _timed = Timed::start("war_095");
+    let players: [Player; 4] = [("Alice", 1, 1), ("Liam", 1, 1), ("Enemy", 2, 1), ("Admin", 1, 1)];
+    let profile = PROFILE.replacen(
+        "item = 2002\n",
+        "item = 2002\nmap_vote = { war = 7, zones = [1, 2], opens = 0, closes = 43200 }\n",
+        1,
+    );
+    let content = content()
+        .part("war", &profile)
+        .rules("return { map_voter = function(character, place) return character.name ~= \"Liam\" end }");
+    let (social, clock) = launch_content(content, &players, |_, _| (), |_, _| ()).await;
+    let (mut alice, _, npcs) = enter(&social, 0).await;
+    let (mut liam, _, _) = enter(&social, 1).await;
+    let (mut enemy, _, _) = enter(&social, 2).await;
+    let vote = npcs[&9];
+
+    for bot in [&mut alice, &mut liam, &mut enemy] {
+        bot.interact(vote).unwrap();
+        next(bot, |m| matches!(m, S::NpcMenu(row) if row.npc == vote)).await;
+        bot.npc_menu_choice(vote, 1, 0).unwrap();
+        next(
+            bot,
+            |m| matches!(m, S::MapVoteReply(row) if row.op == p::MapVoteReplyOp::Open && row.code == Code::Ok),
+        )
+        .await;
+    }
+    let time = map(&mut alice, vote, Map::Time, None, Code::Ok).await;
+    assert_eq!(time.closes_in, Some(12 * 3600));
+    map(&mut alice, vote, Map::Vote, Some(3), Code::NotAllowed).await;
+    map(&mut liam, vote, Map::Vote, Some(1), Code::NotAllowed).await;
+    let mine = map(&mut alice, vote, Map::Vote, Some(1), Code::Ok).await;
+    assert_eq!(mine.voted, Some(1));
+    map(&mut enemy, vote, Map::Vote, Some(2), Code::Ok).await;
+    map(&mut alice, vote, Map::Vote, Some(2), Code::Already).await;
+    let tally = map(&mut alice, vote, Map::Maps, None, Code::Ok).await;
+    assert_eq!(
+        tally
+            .zones
+            .iter()
+            .map(|row| (row.zone, row.votes))
+            .collect::<Vec<_>>(),
+        [(1, 1), (2, 1)]
+    );
+    assert_eq!(tally.voted, Some(1));
+
+    clock.set(NOW + 12 * HOUR);
+    map(&mut enemy, vote, Map::Vote, Some(1), Code::NotOpen).await;
+    clock.set(NOW + 25 * HOUR);
+    let empty = map(&mut alice, vote, Map::Maps, None, Code::Ok).await;
+    assert_eq!(empty.voted, None);
+    assert!(empty.zones.iter().all(|row| row.votes == 0), "{empty:?}");
+    map(&mut alice, vote, Map::Vote, Some(2), Code::Ok).await;
+    social.world.harness.shutdown().await.unwrap();
 }

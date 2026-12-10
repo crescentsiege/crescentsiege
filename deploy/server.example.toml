@@ -1,0 +1,53 @@
+# Starter configuration for cs-server. Copy it next to the realm's files, change what you need and
+# run `cs-server check-content --config <file>` before the first start.
+#
+# Every key has a default, so this file only lists the values most realms change.
+# `cs-server config schema` prints every key with its default, range and meaning, and
+# `cs-server config dump --config <file>` prints the effective values. Relative paths are resolved
+# from this file's directory. See docs/hosting.md, "Configure the game server".
+
+[world]
+id = 1
+name = "My Realm"
+# Bind the world listener to an address players can reach. If they come through a TCP forwarder or
+# NAT, keep the bind address private and set the address and port clients are sent instead.
+address = "0.0.0.0"
+port = 15101
+public_host = "play.example.org"
+public_port = 15101
+capacity = 1000
+# open, locked or maintenance; `cs-server world status` changes it until the next restart.
+status = "open"
+
+[login]
+address = "0.0.0.0"
+port = 15100
+# Accounts are created by the operator (`cs-server account create`); players cannot register.
+open_registration = false
+
+[tls]
+# PEM certificate chain and private key, used by both listeners. Restart after renewing them.
+cert = "tls/server.crt"
+key_file = "tls/server.key"
+
+[content]
+# The complete signed release output, and the realm file that names the realm and its keys.
+release_dir = "release"
+realm_file = "release/realm.csrealm"
+
+[storage]
+path = "state/realm.sqlite"
+
+[server]
+# Owner-only socket for `status`, live admin commands, `shutdown` and `world status`.
+status_socket = "state/run/cs-server.sock"
+shutdown_countdown = "60s"
+
+[log]
+level = "info"
+# Also write rotated log files here (and the audit files beside them).
+dir = "state/logs"
+
+# Only if players reach the server through a TCP proxy that sends PROXY v2 headers:
+# [proxy]
+# trusted_addresses = ["10.0.0.1"]

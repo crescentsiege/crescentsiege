@@ -168,6 +168,23 @@ async fn ops_srv_021_a_released_realm_upgrades_in_place_and_its_players_play_on(
                 let stdin = format!("{OPERATOR_PASSWORD}\n");
                 account::set_password(&ctx, player.account, None, &mut stdin.as_bytes(), &mut out).unwrap();
             }
+            // GM-012, ARCH-093: the release's stored bans are in the ban history, with the time
+            // and author it did not record shown as unknown.
+            let mut listed = Vec::new();
+            let request = admin::moderation::Request::ModerationList {
+                history: true,
+                world: None,
+            };
+            admin::moderation::run(&ctx, &db, &request, None, &mut listed).unwrap();
+            let listed = String::from_utf8(listed).unwrap();
+            if name == "release-1.sql" {
+                for wanted in [
+                    "\nbans (1)\n  Exile until permanent: fixture ban\n",
+                    "\nban history (1), newest first\n  unknown ban Exile until permanent by unknown: fixture ban\n",
+                ] {
+                    assert!(listed.contains(wanted), "{wanted:?} in\n{listed}");
+                }
+            }
         }
         let world = World::start_on_file(fixture_content(), |_| (), &db).await;
 

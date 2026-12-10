@@ -8,7 +8,11 @@
 
 pub mod account;
 pub mod character;
+pub mod moderation;
+mod operator;
 pub mod social;
+
+pub use operator::OsUser;
 
 use std::fs::{self, File};
 use std::io::{self, BufRead, Read, Write};
@@ -137,6 +141,47 @@ struct TerrainBounds {
     max: [f64; 2],
 }
 
+/// The way an administrative command came, which its audit line names (SRV-002, SRV-031,
+/// ACC-008): `cs-server` on a stopped server's database, or a running server's status socket
+/// with the operator's uid and pid where the transport reports them (as its `ops_command`
+/// line has them).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandPath {
+    /// An offline admin command: `cs-server` holding the database's run lock.
+    Offline,
+    /// A running server's status socket. A named pipe reports neither id.
+    StatusSocket { uid: Option<u32>, pid: Option<i32> },
+}
+
+impl CommandPath {
+    /// The operator's uid, on the status socket where the transport reports it.
+    #[must_use]
+    pub const fn uid(self) -> Option<u32> {
+        match self {
+            Self::StatusSocket { uid, .. } => uid,
+            Self::Offline => None,
+        }
+    }
+
+    /// The operator's process id, on the status socket where the transport reports it.
+    #[must_use]
+    pub const fn pid(self) -> Option<i32> {
+        match self {
+            Self::StatusSocket { pid, .. } => pid,
+            Self::Offline => None,
+        }
+    }
+}
+
+impl std::fmt::Display for CommandPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Offline => "offline admin command",
+            Self::StatusSocket { .. } => "status socket",
+        })
+    }
+}
+
 /// Shared context for administrative commands operating on server storage.
 pub struct AdminContext {
     /// The database itself (offline) or a blocking adapter over the running server's storage
@@ -147,6 +192,8 @@ pub struct AdminContext {
     pub default_world: WorldId,
     character_content: Option<CharacterContent>,
     pub clock: Arc<dyn Clock>,
+    /// The way the command came, for its audit line.
+    pub path: CommandPath,
     online: Option<Box<dyn OnlineGuard>>,
     _database_lock: Option<File>,
 }
@@ -157,7 +204,7 @@ impl std::fmt::Debug for AdminContext {
             .field("account_rules", &self.account_rules)
             .field("default_world", &self.default_world)
             .field("character_content", &self.character_content)
-            .field("live", &self.online.is_some())
+            .field("path", &self.path)
             .finish_non_exhaustive()
     }
 }
@@ -209,20 +256,23 @@ impl AdminContext {
             character_content,
             storage: Box::new(storage),
             clock,
+            path: CommandPath::Offline,
             online: None,
             _database_lock: database_lock,
         })
     }
 
     /// Builds a context for a command a running server received on its status socket
-    /// (SRV-002, SRV-031). `storage` must reach the server's own storage, and `online` keeps
-    /// online characters out of renames and moves. Loads the content the command uses from
-    /// the server's configured release.
+    /// (SRV-002, SRV-031) from the operator `uid` and `pid` where the transport reports them.
+    /// `storage` must reach the server's own storage, and `online` keeps online characters
+    /// out of renames and moves. Loads the content the command uses from the server's
+    /// configured release.
     pub fn live(
         storage: Box<dyn Storage>,
         config: &ServerConfig,
         command: AdminCommand,
         online: Box<dyn OnlineGuard>,
+        (uid, pid): (Option<u32>, Option<i32>),
     ) -> Result<Self, AdminError> {
         let character_content = match command {
             AdminCommand::ReadOnly | AdminCommand::AccountWrite => None,
@@ -239,6 +289,7 @@ impl AdminContext {
             default_world: config.default_world_id(),
             character_content,
             clock: Arc::new(SystemClock),
+            path: CommandPath::StatusSocket { uid, pid },
             online: Some(online),
             _database_lock: None,
         })
@@ -351,6 +402,34 @@ fn terrain_bounds(
         min: origin.map(|v| v + margin),
         max: origin.map(|v| v + side - margin),
     }))
+}
+
+/// `cs-server backup <file>`: the checked online backup of OPS-031 (Q-1698). The exit status of
+/// a copy that failed its check is 4 ([`AdminError::exit_code`]).
+pub fn backup(
+    db_path: &Path,
+    destination: &Path,
+    busy_timeout: Duration,
+    out: &mut impl Write,
+) -> Result<(), AdminError> {
+    crate::database::backup(db_path, destination, busy_timeout)?;
+    writeln!(
+        out,
+        "backed up and checked {} to {}",
+        db_path.display(),
+        destination.display()
+    )?;
+    Ok(())
+}
+
+/// `cs-server check-database <file>`: SQLite's full `integrity_check`, read-only (OPS-031,
+/// Q-1698). Prints `ok`, or the first problems with exit status 4; an unreadable file exits 1.
+pub fn check_database_file(
+    path: &Path,
+    busy_timeout: Duration,
+    out: &mut impl Write,
+) -> Result<(), AdminError> {
+    Ok(crate::database::check_database_file(path, busy_timeout, out)?)
 }
 
 /// Runs numbered SQLite migrations on `db_path` (SRV-002, SRV-021, ARCH-093).

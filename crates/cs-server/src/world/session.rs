@@ -230,6 +230,8 @@ pub(crate) struct WorldSession {
     online: Option<Online>,
     departure: DepartureState,
     chat_rate: RateReply,
+    /// GM-013: when the last `rate limited` answer to a GM command went.
+    gm_rate: RateReply,
     next_inventory_request: Option<Instant>,
     next_war_info: Option<Instant>,
     presence: Option<WorldPresence>,
@@ -1285,6 +1287,47 @@ impl WorldSession {
         true
     }
 
+    /// GM-010 (Q-1700): the account was banned; the departure that follows takes the character
+    /// out of its party at once, with no disconnect grace.
+    pub(crate) fn banned(&mut self) {
+        if let Some(presence) = &mut self.presence {
+            presence.without_grace();
+        }
+    }
+
+    /// GM-013 (Q-1700): a GM command over the GM bucket is audited, and answered `rate limited`
+    /// at most once a second; a session with no character in the world has no caller to name.
+    pub(crate) fn gm_rate_limited(&mut self, ctx: &WorldContext<'_>, line: &str) -> bool {
+        let Some(online) = &self.online else {
+            return true;
+        };
+        let name = self.presence.as_ref().map_or_else(
+            || online.character.name.clone(),
+            |presence| presence.session.name(),
+        );
+        gm::rate_limited(ctx, online.id, &name, line, self.gm_rate.due())
+    }
+
+    /// GM-013, MSG-031 (Q-1705): a GM's `Question` over the GM bucket does not run; a request
+    /// is audited and answered as a GM command over it is, sharing its once-a-second answer.
+    pub(crate) fn question_rate_limited(
+        &mut self,
+        ctx: &WorldContext<'_>,
+        request: &proto::Question,
+    ) -> bool {
+        let Some(online) = &self.online else {
+            return true;
+        };
+        let name = self.presence.as_ref().map_or_else(
+            || online.character.name.clone(),
+            |presence| presence.session.name(),
+        );
+        match crate::war::question_rate_limited(online.id, &name, request) {
+            Some(reply) if self.gm_rate.due() => ctx.send(reply),
+            _ => true,
+        }
+    }
+
     pub(crate) fn chat_bucket_drop(&mut self, ctx: WorldContext<'_>) -> bool {
         self.online.is_none() || self.chat_rate.limited(&ctx)
     }
@@ -1401,6 +1444,15 @@ impl WorldSession {
     // Actor notifications and combat use the same session wake-up. The actor publishes the
     // destination only after detaching the character, so no old-zone messages follow ZoneChange.
     fn receive_transfer(&mut self, ctx: &WorldContext<'_>) -> bool {
+        #[cfg(feature = "test-hooks")]
+        if ctx
+            .data
+            .simulation
+            .hold_zone_changes
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return true;
+        }
         let Some(movement) = self
             .online
             .as_ref()

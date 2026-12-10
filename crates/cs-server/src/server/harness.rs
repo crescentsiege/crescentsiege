@@ -166,7 +166,10 @@ impl Harness {
     /// with its run lock held, as `cs-server run` opens it: for tests of how a run ends with
     /// its database (a temporary file is local I/O, which TST-007 allows).
     pub async fn start_on_file(config: ServerConfig, db: &Path) -> Result<Self, HarnessError> {
-        let (config, limits_clock, storage_clock) = Self::doubles(config);
+        let (mut config, limits_clock, storage_clock) = Self::doubles(config);
+        // As `cs-server run` has it: the configured database is the one opened, which the item
+        // log readers (GM-010, GM-012) and a profile reload open by its path.
+        config.storage.path = db.to_path_buf();
         let hub = MemoryHub::default();
         let server = Server::start_in_process(
             config,

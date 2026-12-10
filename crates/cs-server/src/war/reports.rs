@@ -46,6 +46,10 @@ impl Settings {
         }
     }
 
+    pub(super) const fn keep_seconds(&self) -> i64 {
+        self.keep_seconds
+    }
+
     fn charge(&self, raw: &str) -> Result<String, WkcCode> {
         let text = clean(raw);
         if text.len() > self.charge_max {
@@ -115,14 +119,34 @@ impl Wars {
             now,
             repeat_after: now.saturating_sub(settings.repeat_seconds),
         };
-        let code = code(store(ctx, action).await);
+        let stored = store(ctx, action).await;
+        let report = match &stored {
+            Ok(Response::Filed(id)) => Some(*id),
+            _ => None,
+        };
+        let code = code(stored);
+        // GM-011: filing is an audit line.
+        tracing::info!(
+            event = "report_file",
+            world = ctx.world,
+            report,
+            reporter_id = %player.char_id,
+            reporter = %player.name(),
+            target_id = %target.char_id,
+            target = %target.name(),
+            charge = %charge,
+            ok = code == WkcCode::Ok,
+            result = ?code,
+            "report filed"
+        );
         if code == WkcCode::Ok {
             target.send_war(ServerMessage::Reported(proto::Reported { charge }));
+            self.notify_report(ctx, &target.name(), &player.name()).await;
         }
         code
     }
 
-    async fn report_authority(&self, ctx: &Context<'_>, player: &ZoneSession) -> bool {
+    pub(super) async fn report_authority(&self, ctx: &Context<'_>, player: &ZoneSession) -> bool {
         let gm = player.gm_level() >= GmLevel::GameMaster;
         let Some(zone) = player
             .resident_zone()
@@ -224,6 +248,23 @@ impl Wars {
         } else {
             WkcCode::Failed
         };
+        // GM-011: votes and cancels are audit lines.
+        let (event, vote) = match request.vote {
+            proto::ReportVoteKind::Consent => ("report_vote", "consent"),
+            proto::ReportVoteKind::Object => ("report_vote", "object"),
+            proto::ReportVoteKind::Cancel => ("report_cancel", "cancel"),
+        };
+        tracing::info!(
+            event,
+            world = ctx.world,
+            report = request.report,
+            character_id = %player.char_id,
+            character = %player.name(),
+            vote,
+            ok = code == WkcCode::Ok,
+            result = ?code,
+            "report vote"
+        );
         ServerMessage::ReportVoteResult(proto::ReportVoteResult {
             report: request.report,
             code,
@@ -287,7 +328,7 @@ impl Wars {
 
 pub(super) fn code(response: Result<Response, Error>) -> WkcCode {
     match response {
-        Ok(Response::Ok) => WkcCode::Ok,
+        Ok(Response::Ok | Response::Filed(_)) => WkcCode::Ok,
         Ok(Response::Already) => WkcCode::Already,
         Ok(Response::NotFound) => WkcCode::NotFound,
         Ok(Response::NotAllowed) => WkcCode::NotAllowed,

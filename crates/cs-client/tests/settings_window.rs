@@ -900,7 +900,7 @@ fn t_set_11_statistics_line_uses_version_and_fixed_frames() {
     );
 }
 
-#[cfg(feature = "dev")]
+#[cfg(all(feature = "dev", feature = "gpu"))]
 #[test]
 fn map_451_developer_options_capture_compares_zero_difference() {
     use cs_engine::capture::images;

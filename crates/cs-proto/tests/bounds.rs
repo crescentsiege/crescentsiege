@@ -370,6 +370,68 @@ fn net_022_debug_redacts_passwords_and_tickets() {
         body: vec![51, 52, 53],
     };
     assert!(!format!("{frame:?}").contains("51, 52, 53"));
+    // The log line still names the message and its size.
+    assert_eq!(format!("{frame:?}"), "Frame { id: 1, body_len: 3 }");
+
+    // A reader holding part of a body logs its state, never the bytes it buffered.
+    let mut reader = FrameReader::new(Direction::ClientToServer, DEFAULT_PRE_LOGIN_FRAME_LIMIT);
+    let wire = FrameWriter::new(Direction::ClientToServer, DEFAULT_PRE_LOGIN_FRAME_LIMIT)
+        .write(1, &[51, 52, 53, 54])
+        .unwrap();
+    assert_eq!(reader.read(&mut &wire[..FRAME_HEADER_LEN + 3]).unwrap(), None);
+    let debug = format!("{reader:?}");
+    assert!(debug.contains("limit: 4096"), "{debug}");
+    assert!(debug.contains("body_len: 3"), "{debug}");
+    assert!(debug.contains("failed: false"), "{debug}");
+    assert!(!debug.contains("51, 52, 53"), "{debug}");
+}
+
+#[test]
+fn net_011_default_frame_limits_and_compression_threshold_are_the_specified_sizes() {
+    // NET-011: 4 KiB before login, 64 KiB client to server and 1 MiB server to client after it.
+    assert_eq!(DEFAULT_PRE_LOGIN_FRAME_LIMIT, 4 * 1024);
+    assert_eq!(DEFAULT_CLIENT_FRAME_LIMIT, 64 * 1024);
+    assert_eq!(DEFAULT_SERVER_FRAME_LIMIT, 1024 * 1024);
+    assert_eq!(
+        FrameLimits::default(),
+        FrameLimits {
+            before_login: 4096,
+            client_to_server: 65536,
+            server_to_client: 1_048_576,
+        }
+    );
+    // NET-012: bodies over 1 KiB are compression candidates.
+    assert_eq!(DEFAULT_COMPRESSION_THRESHOLD, 1024);
+}
+
+#[test]
+fn net_011_body_buffer_never_grows_past_the_declared_length() {
+    // A peer that trickles a frame in small pieces must not make the reader reserve more than the
+    // frame's length prefix declared (NET-011, T-NET-02), however the pieces fall.
+    let direction = Direction::ClientToServer;
+    let writer = FrameWriter::new(direction, DEFAULT_CLIENT_FRAME_LIMIT);
+    for len in [1, 5, 13, 100, 1000, 4093] {
+        let body: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        let wire = writer.write(0x0107, &body).unwrap();
+        for piece in [1, 3, 7, 64] {
+            let mut reader = FrameReader::new(direction, DEFAULT_CLIENT_FRAME_LIMIT);
+            let mut frame = None;
+            for chunk in wire.chunks(piece) {
+                let mut input = chunk;
+                if let Some(read) = reader.read(&mut input).unwrap() {
+                    frame = Some(read);
+                }
+                assert!(input.is_empty());
+            }
+            let frame = frame.unwrap();
+            assert_eq!(frame.body, body);
+            assert!(
+                frame.body.capacity() <= len,
+                "body of {len} read in pieces of {piece} reserved {}",
+                frame.body.capacity()
+            );
+        }
+    }
 }
 
 #[test]

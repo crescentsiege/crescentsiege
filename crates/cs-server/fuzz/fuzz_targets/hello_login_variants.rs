@@ -6,7 +6,8 @@
 //! script (`WireVariantInput`; `Harness::play_wire_script` gives the script format). It reaches
 //! the branches `hello_login` leaves out: closed registration (the realm's setting), the
 //! ACC-004 lockouts by account and by source, login maintenance before and after `Hello`, world 1
-//! in maintenance, full or locked, and the hashing slots reserved for returning sources
+//! in maintenance, full or locked, or put in maintenance during the script as `cs-server world
+//! status` does (SRV-031, Q-1695), and the hashing slots reserved for returning sources
 //! (ACC-003, Q-1685). The server must never panic, must always send frames a client can read,
 //! and must finish every connection the client closes.
 //!

@@ -875,4 +875,5 @@ fn allocate_buffer(
 }
 
 #[cfg(test)]
+#[cfg(feature = "gpu")]
 mod tests;

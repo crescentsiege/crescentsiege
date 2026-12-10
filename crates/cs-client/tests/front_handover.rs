@@ -623,6 +623,7 @@ fn gst_156_loading_waits_without_a_client_deadline() {
 }
 
 /// A 4 × 4 texture file.
+#[cfg(feature = "gpu")]
 fn zone_texture_bytes() -> Vec<u8> {
     use cs_formats::texture::{
         ColorSpace, Payload, PixelFormat, Supercompression, TextureInfo, TextureShape, WriteTexture, write,
@@ -648,6 +649,7 @@ fn zone_texture_bytes() -> Vec<u8> {
 
 /// A headless texture cache for ENG-077: `zone/held.ktx2` waits for the returned gate, `zone/fails.ktx2` fails to
 /// read, and any other ID is a 4 × 4 texture.
+#[cfg(feature = "gpu")]
 fn zone_texture_cache() -> (cs_render::TextureCache, std::sync::mpsc::Sender<()>) {
     let bytes = zone_texture_bytes();
     let (open, gate) = std::sync::mpsc::channel::<()>();
@@ -671,6 +673,7 @@ fn zone_texture_cache() -> (cs_render::TextureCache, std::sync::mpsc::Sender<()>
 }
 
 /// Runs the cache until `texture` is no longer loading, as the scene's per-frame uploads do.
+#[cfg(feature = "gpu")]
 fn settle_texture(cache: &mut cs_render::TextureCache, texture: &cs_render::TextureAsset) {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while texture.state() == cs_render::LoadState::Loading {
@@ -687,11 +690,13 @@ fn settle_texture(cache: &mut cs_render::TextureCache, texture: &cs_render::Text
 }
 
 /// The front's frame steps, with F3's time and whether a loading window is shown at the end of each frame.
+#[cfg(feature = "gpu")]
 struct Timed<'a> {
     front: &'a mut FrontRuntime,
     frames: Vec<(Duration, bool)>,
 }
 
+#[cfg(feature = "gpu")]
 impl cs_engine::frame::FrameHost for Timed<'_> {
     fn step(&mut self, step: cs_engine::frame::FrameStep, time: cs_engine::clock::FrameTime) {
         use cs_engine::frame::FrameStep;
@@ -725,6 +730,7 @@ impl cs_engine::frame::FrameHost for Timed<'_> {
 /// its end with the loading window shown, so the window is drawn again at least every `loading_wait_ms` plus one
 /// frame. Answering `Ping` meanwhile is the network thread's
 /// (`t_eng_14_liveness_holds_through_60_s_minimised_and_a_60_s_loading_wait`).
+#[cfg(feature = "gpu")]
 #[test]
 fn t_eng_11_loads_slowed_to_1_s_per_asset_keep_the_loading_screen_drawn() {
     const WAIT: Duration = Duration::from_millis(200);
@@ -787,6 +793,7 @@ fn loading_driver() -> Driver {
 
 /// ENG-077 (ENG-053's complete readiness for the zone set): `ZoneReady` waits while a texture zone entry asked
 /// for is still queued, and follows once it is resident.
+#[cfg(feature = "gpu")]
 #[test]
 fn eng_077_zone_ready_waits_for_a_queued_zone_texture() {
     let (mut cache, open) = zone_texture_cache();
@@ -820,6 +827,7 @@ fn eng_077_zone_ready_waits_for_a_queued_zone_texture() {
 
 /// ENG-077 with ENG-056: a zone texture that fails counts as done (it draws its stand-in), so it does not hold
 /// the loading screen.
+#[cfg(feature = "gpu")]
 #[test]
 fn eng_077_a_failed_zone_texture_does_not_hold_the_loading_screen() {
     let (mut cache, _open) = zone_texture_cache();
@@ -845,6 +853,7 @@ fn eng_077_a_failed_zone_texture_does_not_hold_the_loading_screen() {
 
 /// ENG-077 for meshes, with ENG-056: `ZoneReady` waits while a mesh zone entry asked for is still queued, and a
 /// mesh that failed counts as done (it draws nothing). Both weigh by size in phase `zone` (ENG-072).
+#[cfg(feature = "gpu")]
 #[test]
 fn eng_077_zone_ready_waits_for_a_queued_zone_mesh_but_not_a_failed_one() {
     use cs_render::{GpuDevice, MeshCache, MeshCacheConfig, MeshLoadState};

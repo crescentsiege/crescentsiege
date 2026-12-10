@@ -600,4 +600,142 @@ mod tests {
         let bad_near = text.replace("near = 0.05", "near = 0.0");
         assert!(Camera::from_toml_str(&bad_near).is_err());
     }
+
+    /// ARCH-121: a camera file round-trips through `save_file` and `load_file`; a file over the size bound, a
+    /// missing file and each invalid field are refused with their own error, and a loaded heading is wrapped into
+    /// (-π, π].
+    #[test]
+    fn arch_121_camera_files_round_trip_and_bad_files_are_refused() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("camera.toml");
+        let camera = Camera {
+            target: Vec3::new(2.0, 1.0, -3.0),
+            distance: 7.5,
+            yaw: 0.5,
+            pitch: 0.25,
+            fov_y_deg: 60.0,
+            ..Default::default()
+        };
+        camera.save_file(&path).unwrap();
+        let loaded = Camera::load_file(&path).unwrap();
+        assert_eq!(loaded.mode, CameraMode::Orbit);
+        assert!((loaded.eye() - camera.eye()).length() < 1e-4);
+        assert!((loaded.target - camera.target).length() < 1e-6);
+        assert_eq!(loaded.distance, camera.distance);
+        assert_eq!(loaded.fov_y_deg, camera.fov_y_deg);
+
+        let missing = folder.path().join("missing.toml");
+        assert!(matches!(Camera::load_file(&missing), Err(CameraError::Io { .. })));
+        assert!(matches!(
+            camera.save_file(&folder.path().join("no-folder").join("camera.toml")),
+            Err(CameraError::Io { .. })
+        ));
+
+        // One byte over the bound is refused before it is read; the bound itself is not.
+        let text = camera.to_toml_string().unwrap();
+        let padded = |bytes: u64| format!("{text}{}", "#".repeat(bytes as usize - text.len() - 1) + "\n");
+        fs::write(&path, padded(MAX_CAMERA_FILE_BYTES)).unwrap();
+        assert!(Camera::load_file(&path).is_ok());
+        fs::write(&path, padded(MAX_CAMERA_FILE_BYTES + 1)).unwrap();
+        match Camera::load_file(&path) {
+            Err(CameraError::Validation(message)) => assert!(message.contains("exceeds"), "{message}"),
+            other => panic!("an oversized file was not refused: {other:?}"),
+        }
+
+        let valid = "mode = \"orbit\"\nposition = [0.0, 1.0, -5.0]\ntarget = [0.0, 1.0, 0.0]\nup = [0.0, 1.0, 0.0]\n\
+                     distance = 5.0\nyaw = 0.0\npitch = 0.0\nfov_y_deg = 45.0\nnear = 0.05\nfar = 100.0\n";
+        assert!(Camera::from_toml_str(valid).is_ok());
+        let with = |key: &str, value: &str| {
+            let mut found = false;
+            let edited: Vec<_> = valid
+                .lines()
+                .map(|line| {
+                    if line.starts_with(&format!("{key} = ")) {
+                        found = true;
+                        format!("{key} = {value}")
+                    } else {
+                        line.to_owned()
+                    }
+                })
+                .collect();
+            assert!(found, "{key} is in the file");
+            Camera::from_toml_str(&edited.join("\n"))
+        };
+        for (key, value, message) in [
+            ("position", "[nan, 0.0, 0.0]", "must be finite vectors"),
+            ("target", "[0.0, inf, 0.0]", "must be finite vectors"),
+            ("up", "[0.0, 0.0, 0.0]", "up vector must be non-zero"),
+            ("distance", "1001.0", "distance must be in"),
+            ("yaw", "nan", "yaw and pitch must be finite"),
+            ("pitch", "inf", "yaw and pitch must be finite"),
+            ("fov_y_deg", "0.5", "fov_y_deg must be in"),
+            ("fov_y_deg", "176.0", "fov_y_deg must be in"),
+            ("near", "-1.0", "near must be positive"),
+            ("far", "0.01", "far must be greater than near"),
+        ] {
+            match with(key, value) {
+                Err(CameraError::Validation(error)) => {
+                    assert!(error.contains(message), "{key} = {value}: {error}")
+                }
+                other => panic!("{key} = {value} was not refused: {other:?}"),
+            }
+        }
+        // The bounds themselves are valid.
+        assert!(with("fov_y_deg", "175.0").is_ok());
+        assert!(with("distance", "1000.0").is_ok());
+
+        // A heading of -π wraps to π; one past a full turn wraps back into range.
+        let wrapped = with("yaw", &format!("{}", -PI)).unwrap();
+        assert_eq!(wrapped.yaw, PI);
+        let wrapped = with("yaw", &format!("{}", 0.5 + 2.0 * PI)).unwrap();
+        assert!((wrapped.yaw - 0.5).abs() < 1e-5, "{}", wrapped.yaw);
+        // A pitch past the limit is clamped.
+        assert_eq!(with("pitch", "3.0").unwrap().pitch, MAX_PITCH);
+    }
+
+    /// The effect runtime's camera is the viewer camera's eye, look-at point and orthonormal camera basis, with the
+    /// view direction as camera -z; applying it to another camera restores the same view.
+    #[test]
+    fn effect_camera_round_trips_the_view() {
+        let camera = Camera {
+            target: Vec3::new(4.0, 1.5, -2.0),
+            distance: 9.0,
+            yaw: -2.2,
+            pitch: 0.4,
+            ..Default::default()
+        };
+        let effect = camera.effect_camera();
+        assert!((effect.eye - camera.eye()).length() < 1e-5);
+        assert!((effect.look_at - camera.target).length() < 1e-5);
+        assert!((effect.direction - camera.forward()).length() < 1e-6);
+        assert!((effect.rotation.z_axis + camera.forward()).length() < 1e-5);
+        assert!((effect.rotation.x_axis - camera.right()).length() < 1e-5);
+        assert!((effect.rotation.y_axis - camera.up()).length() < 1e-5);
+        assert!((effect.rotation.determinant() - 1.0).abs() < 1e-5);
+        assert_eq!(effect.near, camera.near);
+        assert_eq!(effect.far, camera.far);
+        assert!((effect.vertical_fov - camera.fov_y_deg.to_radians()).abs() < 1e-6);
+
+        let mut applied = Camera::default();
+        applied.apply_effect_camera(effect);
+        assert!((applied.yaw - camera.yaw).abs() < 1e-5, "{}", applied.yaw);
+        assert!((applied.pitch - camera.pitch).abs() < 1e-5, "{}", applied.pitch);
+        assert!((applied.distance - camera.distance).abs() < 1e-4);
+        assert!((applied.target - camera.target).length() < 1e-5);
+        assert!((applied.eye() - camera.eye()).length() < 1e-4);
+
+        // An effect camera whose eye is its look-at point keeps the heading and moves the camera there.
+        let mut still = camera.clone();
+        let point = Vec3::new(1.0, 2.0, 3.0);
+        still.apply_effect_camera(cs_world::effects::EffectCamera {
+            eye: point,
+            look_at: point,
+            ..effect
+        });
+        assert_eq!(
+            (still.yaw, still.pitch, still.distance),
+            (camera.yaw, camera.pitch, camera.distance)
+        );
+        assert_eq!((still.position, still.target), (point, point));
+    }
 }

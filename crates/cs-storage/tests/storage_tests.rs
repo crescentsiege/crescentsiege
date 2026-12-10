@@ -1,71 +1,33 @@
 #![allow(clippy::expect_used, clippy::panic)]
 
 use std::{
-    io::Write,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, Ordering},
-    },
-    time::{Duration, Instant},
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
 };
 
 use cs_storage::{
-    Account, AccountId, AccountNameRule, AccountRuleError, AccountRules, AccountWithHash, CharId, Character,
-    CharacterRetentionConfig, CharacterState, CharacterSummary, DEFAULT_BUSY_TIMEOUT, DEFAULT_ITERATIONS,
-    DEFAULT_MAX_KV_VALUE_BYTES, DEFAULT_MAX_PENDING_RETRIES, DEFAULT_MEMORY_KIB, DEFAULT_OUTPUT_LEN,
-    DEFAULT_PARALLELISM, DEFAULT_SALT_LEN, DelayedStorage, DeleteCharacterOutcome, EncodedPasswordHash,
-    EnqueueError, GmLevel, LATEST_SCHEMA_VERSION, MIGRATIONS, ManualClock, NewCharacter, PasswordHashConfig,
-    PasswordHashParams, PasswordHasher, PasswordRule, PasswordVerifyOutcome, PurgeReport, ReplyError,
-    SECS_PER_DAY, SqliteStorage, StatValue, Storage, StorageConfig, StorageError, StorageLimits,
-    StorageTaskConfig, WorldId, WriteDelayHandle, ZoneId, fold_name, names_match, password,
-    spawn_storage_task,
+    AccountId, AccountNameRule, AccountRuleError, AccountRules, CharId, CharacterRetentionConfig,
+    CharacterState, DEFAULT_ITERATIONS, DEFAULT_MAX_KV_VALUE_BYTES, DEFAULT_MAX_PENDING_RETRIES,
+    DEFAULT_MEMORY_KIB, DEFAULT_OUTPUT_LEN, DEFAULT_PARALLELISM, DEFAULT_SALT_LEN, EncodedPasswordHash,
+    EnqueueError, GmLevel, LATEST_SCHEMA_VERSION, MIGRATIONS, ManualClock, PasswordHashConfig,
+    PasswordHashParams, PasswordHasher, PasswordRule, PasswordVerifyOutcome, ReplyError, SECS_PER_DAY,
+    SqliteStorage, StatValue, Storage, StorageConfig, StorageError, StorageLimits, StorageTaskConfig,
+    fold_name, names_match, password, spawn_storage_task,
 };
 use rusqlite::Connection;
-use tempfile::tempdir;
-use tracing_subscriber::fmt::MakeWriter;
 
-#[path = "support/test_process.rs"]
-mod test_process;
+#[path = "support/storage_common.rs"]
+#[allow(dead_code)]
+mod common;
+use common::{FaultyStorage, fast_hash, fast_hash_config, item_slot, sample_character, test_dir};
 
-fn fast_hash_config() -> PasswordHashConfig {
-    PasswordHashConfig {
-        memory_kib: 1024,
-        iterations: 1,
-        parallelism: 1,
-        salt_len: 16,
-        output_len: 32,
-    }
-}
-
-fn fast_hash(pw: &str) -> EncodedPasswordHash {
-    password::hash(pw, &fast_hash_config()).expect("fast hash")
-}
-
-fn sample_character(account_id: AccountId, world: WorldId, slot: u8, name: &str) -> NewCharacter {
-    NewCharacter {
-        account_id,
-        world,
-        slot,
-        name: name.to_owned(),
-        nation: 1,
-        race: 2,
-        class: 3,
-        appearance: vec![10, 20, 30],
-        state: CharacterState {
-            zone: 101,
-            position: [12.5, 1.0, -45.25],
-            heading: 1.5,
-            level: 1,
-            experience: 0,
-            hp: 100,
-            mp: 50,
-            stats: vec![StatValue { id: 1, value: 60 }, StatValue { id: 2, value: 55 }],
-            money: 250,
-            inventory: Default::default(),
-            item_revision: 0,
-            ..Default::default()
-        },
-    }
+/// A direct SQLite connection for setting up or inspecting a test database. Its writes skip
+/// fsync (`synchronous = OFF`): the setup needs no durability, and per-statement syncs made
+/// building an old schema take seconds. The storage under test keeps its own WAL settings.
+fn raw_open(path: impl AsRef<std::path::Path>) -> rusqlite::Result<Connection> {
+    let conn = Connection::open(path)?;
+    conn.pragma_update(None, "synchronous", "OFF")?;
+    Ok(conn)
 }
 
 /// T-ACC-01 (ACC-001, ACC-002, ACC-003, ARCH-092):
@@ -187,20 +149,8 @@ fn t_acc_01_rules_hashing_and_parameter_upgrade() {
     assert_eq!(default_cfg.output_len, DEFAULT_OUTPUT_LEN);
     assert_eq!(default_cfg.output_len, 32);
 
-    let phc = password::hash("correct horse battery staple", &default_cfg).expect("default Argon2id hash");
-    assert!(phc.as_phc().starts_with("$argon2id$v=19$m=65536,t=3,p=1$"));
-    assert_eq!(format!("{phc:?}"), "EncodedPasswordHash([REDACTED])");
-    let inspected = phc.params().expect("inspect PHC");
-    assert_eq!(inspected.algorithm, "argon2id");
-    assert_eq!(inspected.version, Some(19));
-    assert_eq!(inspected.memory_kib, 65_536);
-    assert_eq!(inspected.iterations, 3);
-    assert_eq!(inspected.parallelism, 1);
-    assert_eq!(inspected.salt_len, 16);
-    assert_eq!(inspected.output_len, 32);
-    assert!(password::verify("correct horse battery staple", &phc).expect("verify"));
-    assert!(!password::verify("wrong password", &phc).expect("verify"));
-    assert!(!password::needs_rehash(&phc, &default_cfg).expect("needs_rehash"));
+    // A hash, and two verifications, at these full-cost defaults are in `storage_heavy`
+    // (`acc_002_default_argon2id_hash_verifies_and_needs_no_rehash`).
 
     // verify_dummy executes full Argon2id work with the same params for unknown accounts (Defect 1 & 3).
     password::verify_dummy("any-password", &fast_hash_config()).expect("dummy ok");
@@ -216,7 +166,7 @@ fn t_acc_01_rules_hashing_and_parameter_upgrade() {
     );
 
     // 4. End-to-end storage + off-thread pool upgrade flow (Defect 1 & 4).
-    let dir = tempdir().expect("tempdir");
+    let dir = test_dir();
     let db_path = dir.path().join("acc01.sqlite");
     let clock = Arc::new(ManualClock::new(1_700_000_000));
 
@@ -764,7 +714,7 @@ fn t_cha_02_case_folding_name_holds_and_soft_delete_purge() {
     storage.delete_character(doomed.id).expect("delete doomed");
 
     clock.advance_days(29);
-    let early_purge = storage.purge_expired().expect("early purge");
+    let early_purge = storage.purge_expired(u32::MAX).expect("early purge");
     assert!(
         storage
             .load_character(doomed.id)
@@ -779,7 +729,7 @@ fn t_cha_02_case_folding_name_holds_and_soft_delete_purge() {
         storage.restore_character(doomed.id, None),
         Err(StorageError::CharacterPurgeExpired)
     );
-    let final_purge = storage.purge_expired().expect("final purge");
+    let final_purge = storage.purge_expired(u32::MAX).expect("final purge");
     assert_eq!(final_purge.purged_characters, 1);
     assert!(storage.load_character(doomed.id).expect("load").is_none());
     assert_eq!(
@@ -939,14 +889,14 @@ fn characters_slots_move_save_load_and_kv() {
 /// `CharacterNameTaken`; every other constraint violation maps to a backend error with detail.
 #[test]
 fn constraint_mapping_distinguishes_name_unique_from_other_constraints() {
-    let dir = tempdir().expect("tempdir");
+    let dir = test_dir();
     let db_path = dir.path().join("constraints.sqlite");
     let clock = Arc::new(ManualClock::new(1_700_000_000));
     let storage = SqliteStorage::open(&db_path, StorageConfig::default(), clock).expect("open");
 
     // Add a non-name constraint (UNIQUE on password_hash via index) and a CHECK trigger on characters.
     {
-        let raw = Connection::open(&db_path).expect("raw open");
+        let raw = raw_open(&db_path).expect("raw open");
         raw.execute_batch(
             "CREATE UNIQUE INDEX idx_test_unique_pw ON accounts(password_hash);
              CREATE TRIGGER trg_test_char_check BEFORE INSERT ON characters
@@ -1007,458 +957,6 @@ fn constraint_mapping_distinguishes_name_unique_from_other_constraints() {
         }
         other => panic!("expected non-retryable Backend error with detail, got: {other:?}"),
     }
-}
-
-/// Storage task acceptance test (ARCH-081, ARCH-091, SRV-011, T-ARCH-07 hook):
-/// Full queue is reported without blocking; write-delay hook works dynamically; default busy_timeout is 250 ms.
-#[test]
-fn storage_task_reports_full_queue_without_blocking() {
-    assert_eq!(StorageConfig::default().busy_timeout, DEFAULT_BUSY_TIMEOUT);
-    assert_eq!(DEFAULT_BUSY_TIMEOUT, Duration::from_millis(250));
-
-    let clock = Arc::new(ManualClock::new(1_700_000_000));
-    let sqlite = SqliteStorage::open_in_memory(StorageConfig::default(), clock).expect("open");
-    let delay_handle = WriteDelayHandle::new(Duration::from_millis(120));
-    let delayed = DelayedStorage::with_handle(sqlite, delay_handle.clone());
-
-    let (handle, worker) = spawn_storage_task(
-        delayed,
-        StorageTaskConfig {
-            queue_capacity: 2,
-            max_pending_retries: DEFAULT_MAX_PENDING_RETRIES,
-            max_write_retries: 0,
-            initial_retry_backoff: Duration::ZERO,
-            max_retry_backoff: Duration::ZERO,
-        },
-    )
-    .expect("spawn");
-
-    let mut replies = Vec::new();
-    let mut saw_full = false;
-    let start = Instant::now();
-    for i in 0..8 {
-        let call_start = Instant::now();
-        match handle.kv_set(format!("k{i}"), format!("v{i}")) {
-            Ok(reply) => replies.push(reply),
-            Err(EnqueueError::QueueFull) => {
-                assert!(call_start.elapsed() < Duration::from_millis(30));
-                saw_full = true;
-                break;
-            }
-            Err(other) => panic!("unexpected enqueue error: {other}"),
-        }
-    }
-    assert!(saw_full, "expected bounded queue to report QueueFull");
-    assert!(start.elapsed() < Duration::from_millis(80));
-    assert!(handle.queue_len() <= handle.queue_capacity());
-
-    delay_handle.set_delay(Duration::ZERO);
-    for reply in replies {
-        reply.recv_blocking().expect("queued write succeeds");
-    }
-    drop(handle);
-    worker.join().expect("worker joins cleanly");
-}
-
-/// Configurable fault/panic-injecting Storage test double for verifying Defect 2 & Nit 2.
-struct FaultyStorage {
-    inner: SqliteStorage,
-    fail_key: Option<String>,
-    fail_write_remaining: AtomicU32,
-    write_attempts: Arc<AtomicU32>,
-    retryable: bool,
-    fail_reads: AtomicBool,
-    read_attempts: Arc<AtomicU32>,
-    panic_on_key: Option<String>,
-}
-
-impl FaultyStorage {
-    fn new(inner: SqliteStorage, fail_times: u32, retryable: bool) -> (Self, Arc<AtomicU32>) {
-        let write_attempts = Arc::new(AtomicU32::new(0));
-        let read_attempts = Arc::new(AtomicU32::new(0));
-        (
-            Self {
-                inner,
-                fail_key: None,
-                fail_write_remaining: AtomicU32::new(fail_times),
-                write_attempts: write_attempts.clone(),
-                retryable,
-                fail_reads: AtomicBool::new(false),
-                read_attempts,
-                panic_on_key: None,
-            },
-            write_attempts,
-        )
-    }
-
-    fn maybe_fail_write(&self, key: Option<&str>) -> Result<(), StorageError> {
-        if let (Some(panic_key), Some(k)) = (&self.panic_on_key, key)
-            && panic_key == k
-        {
-            panic!("simulated backend panic");
-        }
-        if let Some(target_key) = &self.fail_key
-            && key != Some(target_key.as_str())
-        {
-            return Ok(());
-        }
-        self.write_attempts.fetch_add(1, Ordering::SeqCst);
-        let prev = self.fail_write_remaining.load(Ordering::SeqCst);
-        if prev > 0 {
-            self.fail_write_remaining.fetch_sub(1, Ordering::SeqCst);
-            if self.retryable {
-                return Err(StorageError::retryable("simulated transient sqlite busy"));
-            }
-            return Err(StorageError::non_retryable("simulated permanent error"));
-        }
-        Ok(())
-    }
-
-    fn maybe_fail_read(&self) -> Result<(), StorageError> {
-        self.read_attempts.fetch_add(1, Ordering::SeqCst);
-        if self.fail_reads.load(Ordering::SeqCst) {
-            return Err(StorageError::retryable("simulated transient read error"));
-        }
-        Ok(())
-    }
-}
-
-impl Storage for FaultyStorage {
-    fn create_account(
-        &self,
-        name: &str,
-        password_hash: &EncodedPasswordHash,
-    ) -> Result<Account, StorageError> {
-        self.maybe_fail_write(None)?;
-        self.inner.create_account(name, password_hash)
-    }
-    fn get_account_by_name(&self, name: &str) -> Result<Option<Account>, StorageError> {
-        self.maybe_fail_read()?;
-        self.inner.get_account_by_name(name)
-    }
-    fn get_account_with_hash_by_name(&self, name: &str) -> Result<Option<AccountWithHash>, StorageError> {
-        self.maybe_fail_read()?;
-        self.inner.get_account_with_hash_by_name(name)
-    }
-    fn get_account_by_id(&self, id: AccountId) -> Result<Option<Account>, StorageError> {
-        self.maybe_fail_read()?;
-        self.inner.get_account_by_id(id)
-    }
-    fn get_account_password_hash(&self, id: AccountId) -> Result<Option<EncodedPasswordHash>, StorageError> {
-        self.maybe_fail_read()?;
-        self.inner.get_account_password_hash(id)
-    }
-    fn set_password_hash(&self, id: AccountId, new_hash: &EncodedPasswordHash) -> Result<(), StorageError> {
-        self.maybe_fail_write(None)?;
-        self.inner.set_password_hash(id, new_hash)
-    }
-    fn compare_and_set_password_hash(
-        &self,
-        id: AccountId,
-        old_hash: &EncodedPasswordHash,
-        new_hash: &EncodedPasswordHash,
-    ) -> Result<bool, StorageError> {
-        self.maybe_fail_write(None)?;
-        self.inner.compare_and_set_password_hash(id, old_hash, new_hash)
-    }
-    fn ban_account(
-        &self,
-        id: AccountId,
-        until: Option<i64>,
-        reason: Option<&str>,
-    ) -> Result<(), StorageError> {
-        self.maybe_fail_write(None)?;
-        self.inner.ban_account(id, until, reason)
-    }
-    fn unban_account(&self, id: AccountId) -> Result<(), StorageError> {
-        self.maybe_fail_write(None)?;
-        self.inner.unban_account(id)
-    }
-    fn set_gm_level(&self, id: AccountId, level: GmLevel) -> Result<(), StorageError> {
-        self.maybe_fail_write(None)?;
-        self.inner.set_gm_level(id, level)
-    }
-    fn list_accounts(&self) -> Result<Vec<Account>, StorageError> {
-        self.maybe_fail_read()?;
-        self.inner.list_accounts()
-    }
-    fn record_last_login(&self, id: AccountId, ip: std::net::IpAddr) -> Result<i64, StorageError> {
-        self.maybe_fail_write(None)?;
-        self.inner.record_last_login(id, ip)
-    }
-    fn create_character(&self, character: &NewCharacter) -> Result<Character, StorageError> {
-        self.maybe_fail_write(None)?;
-        self.inner.create_character(character)
-    }
-    fn list_characters(
-        &self,
-        account_id: AccountId,
-        world: WorldId,
-    ) -> Result<Vec<CharacterSummary>, StorageError> {
-        self.maybe_fail_read()?;
-        self.inner.list_characters(account_id, world)
-    }
-    fn list_all_characters(
-        &self,
-        world: Option<WorldId>,
-        include_deleted: bool,
-        after_id: Option<CharId>,
-        limit: u32,
-    ) -> Result<Vec<Character>, StorageError> {
-        self.maybe_fail_read()?;
-        self.inner
-            .list_all_characters(world, include_deleted, after_id, limit)
-    }
-    fn load_character(&self, id: CharId) -> Result<Option<Character>, StorageError> {
-        self.maybe_fail_read()?;
-        self.inner.load_character(id)
-    }
-    fn get_character_by_name(&self, world: WorldId, name: &str) -> Result<Option<Character>, StorageError> {
-        self.maybe_fail_read()?;
-        self.inner.get_character_by_name(world, name)
-    }
-    fn name_available(&self, world: WorldId, name: &str, now: i64) -> Result<bool, StorageError> {
-        self.maybe_fail_read()?;
-        self.inner.name_available(world, name, now)
-    }
-    fn delete_character(&self, id: CharId) -> Result<DeleteCharacterOutcome, StorageError> {
-        self.maybe_fail_write(None)?;
-        self.inner.delete_character(id)
-    }
-    fn restore_character(&self, id: CharId, target_slot: Option<u8>) -> Result<Character, StorageError> {
-        self.maybe_fail_write(None)?;
-        self.inner.restore_character(id, target_slot)
-    }
-    fn purge_expired(&self) -> Result<PurgeReport, StorageError> {
-        self.maybe_fail_write(None)?;
-        self.inner.purge_expired()
-    }
-    fn rename_character(&self, id: CharId, new_name: &str) -> Result<Character, StorageError> {
-        self.maybe_fail_write(None)?;
-        self.inner.rename_character(id, new_name)
-    }
-    fn move_character(
-        &self,
-        id: CharId,
-        zone: ZoneId,
-        position: [f32; 3],
-        heading: f32,
-    ) -> Result<(), StorageError> {
-        self.maybe_fail_write(None)?;
-        self.inner.move_character(id, zone, position, heading)
-    }
-    fn save_character_state(&self, id: CharId, state: &CharacterState) -> Result<(), StorageError> {
-        self.maybe_fail_write(None)?;
-        self.inner.save_character_state(id, state)
-    }
-    fn kv_get(&self, key: &str) -> Result<Option<String>, StorageError> {
-        self.maybe_fail_read()?;
-        self.inner.kv_get(key)
-    }
-    fn kv_set(&self, key: &str, value: &str) -> Result<(), StorageError> {
-        self.maybe_fail_write(Some(key))?;
-        self.inner.kv_set(key, value)
-    }
-    fn kv_delete(&self, key: &str) -> Result<bool, StorageError> {
-        self.maybe_fail_write(Some(key))?;
-        self.inner.kv_delete(key)
-    }
-}
-
-/// Defect 2: Delayed retries must NOT sleep on the worker thread; other requests keep being
-/// served immediately while a failed write waits in the delayed-retry heap, and reads are never retried.
-#[test]
-fn storage_task_delayed_retries_do_not_block_other_requests() {
-    let clock = Arc::new(ManualClock::new(1_700_000_000));
-    let sqlite = SqliteStorage::open_in_memory(StorageConfig::default(), clock).expect("open");
-    let (mut faulty, write_attempts) = FaultyStorage::new(sqlite, 1, true);
-    faulty.fail_key = Some("slow_retry".to_owned());
-    let read_attempts = faulty.read_attempts.clone();
-
-    let (handle, worker) = spawn_storage_task(
-        faulty,
-        StorageTaskConfig {
-            queue_capacity: 16,
-            max_pending_retries: DEFAULT_MAX_PENDING_RETRIES,
-            max_write_retries: 2,
-            initial_retry_backoff: Duration::from_millis(200),
-            max_retry_backoff: Duration::from_millis(400),
-        },
-    )
-    .expect("spawn");
-
-    // Seed a key to read quickly.
-    handle
-        .kv_set("fast_key", "initial")
-        .expect("enqueue")
-        .recv_blocking()
-        .expect("seed");
-
-    // Enqueue a failing write whose first retry is scheduled 200 ms from now.
-    let retry_start = Instant::now();
-    let slow_reply = handle
-        .kv_set("slow_retry", "eventually_ok")
-        .expect("enqueue slow");
-
-    // Immediately serve an unrelated write and read while `slow_retry` is waiting for backoff.
-    let fast_start = Instant::now();
-    handle
-        .kv_set("other_key", "fast_write")
-        .expect("enqueue other")
-        .recv_blocking()
-        .expect("other write");
-    let got = handle
-        .kv_get("other_key")
-        .expect("enqueue read")
-        .recv_blocking()
-        .expect("other read");
-    assert_eq!(got, Some("fast_write".to_owned()));
-    // Must complete well under the 200 ms retry backoff (worker did NOT sleep!).
-    assert!(
-        fast_start.elapsed() < Duration::from_millis(80),
-        "worker was blocked during retry backoff: {:?}",
-        fast_start.elapsed()
-    );
-
-    // Wait for `slow_retry` to complete on its delayed retry.
-    slow_reply.recv_blocking().expect("slow retry succeeds");
-    assert!(retry_start.elapsed() >= Duration::from_millis(180));
-    assert_eq!(write_attempts.load(Ordering::SeqCst), 2);
-    assert_eq!(read_attempts.load(Ordering::SeqCst), 1);
-
-    drop(handle);
-    worker.join().expect("join");
-
-    // Verify reads returning a retryable error are NOT retried.
-    let clock2 = Arc::new(ManualClock::new(1_700_000_000));
-    let sqlite2 = SqliteStorage::open_in_memory(StorageConfig::default(), clock2).expect("open");
-    let (faulty_read, _) = FaultyStorage::new(sqlite2, 0, true);
-    faulty_read.fail_reads.store(true, Ordering::SeqCst);
-    let read_attempts2 = faulty_read.read_attempts.clone();
-
-    let (handle2, worker2) = spawn_storage_task(
-        faulty_read,
-        StorageTaskConfig {
-            queue_capacity: 8,
-            max_pending_retries: DEFAULT_MAX_PENDING_RETRIES,
-            max_write_retries: 3,
-            initial_retry_backoff: Duration::from_millis(50),
-            max_retry_backoff: Duration::from_millis(200),
-        },
-    )
-    .expect("spawn");
-
-    let err = handle2
-        .kv_get("any")
-        .expect("enqueue")
-        .recv_blocking()
-        .expect_err("read fails");
-    assert!(matches!(
-        err,
-        ReplyError::Storage(StorageError::Backend { retryable: true, .. })
-    ));
-    assert_eq!(read_attempts2.load(Ordering::SeqCst), 1);
-    drop(handle2);
-    worker2.join().expect("join");
-}
-
-/// Storage task retries transient write failures with backoff and reports exhaustion (SRV-011).
-#[test]
-fn storage_task_retries_failing_write_and_reports_error() {
-    let clock = Arc::new(ManualClock::new(1_700_000_000));
-
-    // Case 1: fails twice, succeeds on third attempt.
-    let sqlite_ok = SqliteStorage::open_in_memory(StorageConfig::default(), clock.clone()).expect("open");
-    let (flaky_ok, attempts_ok) = FaultyStorage::new(sqlite_ok, 2, true);
-    let (handle_ok, worker_ok) = spawn_storage_task(
-        flaky_ok,
-        StorageTaskConfig {
-            queue_capacity: 8,
-            max_pending_retries: DEFAULT_MAX_PENDING_RETRIES,
-            max_write_retries: 3,
-            initial_retry_backoff: Duration::from_millis(10),
-            max_retry_backoff: Duration::from_millis(40),
-        },
-    )
-    .expect("spawn");
-
-    let start_ok = Instant::now();
-    handle_ok
-        .kv_set("retry_key", "recovered")
-        .expect("enqueue")
-        .recv_blocking()
-        .expect("should succeed on attempt 3");
-    assert!(start_ok.elapsed() >= Duration::from_millis(25));
-    assert_eq!(attempts_ok.load(Ordering::SeqCst), 3);
-    assert_eq!(
-        handle_ok
-            .kv_get("retry_key")
-            .expect("enqueue")
-            .recv_blocking()
-            .expect("read"),
-        Some("recovered".to_owned())
-    );
-    drop(handle_ok);
-    worker_ok.join().expect("join");
-
-    // Case 2: fails more times than max_write_retries -> exhausted and reported to caller.
-    let sqlite_err = SqliteStorage::open_in_memory(StorageConfig::default(), clock.clone()).expect("open");
-    let (flaky_err, attempts_err) = FaultyStorage::new(sqlite_err, 10, true);
-    let (handle_err, worker_err) = spawn_storage_task(
-        flaky_err,
-        StorageTaskConfig {
-            queue_capacity: 8,
-            max_pending_retries: DEFAULT_MAX_PENDING_RETRIES,
-            max_write_retries: 2,
-            initial_retry_backoff: Duration::from_millis(10),
-            max_retry_backoff: Duration::from_millis(40),
-        },
-    )
-    .expect("spawn");
-
-    let start_err = Instant::now();
-    let res = handle_err
-        .kv_set("failing_key", "nope")
-        .expect("enqueue")
-        .recv_blocking();
-    assert!(start_err.elapsed() >= Duration::from_millis(25));
-    assert_eq!(attempts_err.load(Ordering::SeqCst), 3);
-    assert!(matches!(
-        res,
-        Err(ReplyError::Storage(StorageError::Backend { retryable: true, .. }))
-    ));
-    drop(handle_err);
-    worker_err.join().expect("join");
-
-    // Case 3: non-retryable error is NOT retried.
-    let sqlite_perm = SqliteStorage::open_in_memory(StorageConfig::default(), clock).expect("open");
-    let (flaky_perm, attempts_perm) = FaultyStorage::new(sqlite_perm, 5, false);
-    let (handle_perm, worker_perm) = spawn_storage_task(
-        flaky_perm,
-        StorageTaskConfig {
-            queue_capacity: 8,
-            max_pending_retries: DEFAULT_MAX_PENDING_RETRIES,
-            max_write_retries: 3,
-            initial_retry_backoff: Duration::from_millis(50),
-            max_retry_backoff: Duration::from_millis(200),
-        },
-    )
-    .expect("spawn");
-
-    let perm_res = handle_perm
-        .kv_set("perm_key", "nope")
-        .expect("enqueue")
-        .recv_blocking();
-    assert_eq!(attempts_perm.load(Ordering::SeqCst), 1);
-    assert!(matches!(
-        perm_res,
-        Err(ReplyError::Storage(StorageError::Backend {
-            retryable: false,
-            ..
-        }))
-    ));
-    drop(handle_perm);
-    worker_perm.join().expect("join");
 }
 
 /// Nit 2: Catch a panic in the worker per request (`catch_unwind`), reply with an error, and
@@ -1620,7 +1118,7 @@ fn pre_queue_size_caps_and_paginated_list_all_characters() {
 /// ARCH-091 durability test: an acknowledged write through the storage task survives reopening the database.
 #[test]
 fn storage_task_acknowledged_write_survives_reopen() {
-    let dir = tempdir().expect("tempdir");
+    let dir = test_dir();
     let db_path = dir.path().join("durable.sqlite");
     let clock = Arc::new(ManualClock::new(1_700_000_000));
 
@@ -1689,124 +1187,6 @@ fn storage_task_acknowledged_write_survives_reopen() {
     );
 }
 
-#[derive(Clone, Default)]
-struct LogBuffer(Arc<Mutex<Vec<u8>>>);
-
-struct LogBufferWriter(Arc<Mutex<Vec<u8>>>);
-
-impl Write for LogBufferWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if let Ok(mut guard) = self.0.lock() {
-            guard.extend_from_slice(buf);
-        }
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> MakeWriter<'a> for LogBuffer {
-    type Writer = LogBufferWriter;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        LogBufferWriter(self.0.clone())
-    }
-}
-
-/// ARCH-123: storage operations and retry logs never leak passwords or hashes.
-#[test]
-fn logs_never_contain_passwords_or_hashes() {
-    // The storage task writes its lines on its own thread, so the capture is the process's global default, in a
-    // process that runs this test alone (test_process).
-    if !test_process::alone(concat!(
-        module_path!(),
-        "::logs_never_contain_passwords_or_hashes"
-    )) {
-        return;
-    }
-    let buffer = LogBuffer::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::TRACE)
-        .with_ansi(false)
-        .with_writer(buffer.clone())
-        .finish();
-    tracing::subscriber::set_global_default(subscriber).expect("the only global subscriber in this process");
-
-    let secret_pw = "UltraSecretPassword_ARCH123_Sentinel!";
-    let secret_pw2 = "SecondUltraSecret_ARCH123_Sentinel!";
-    let hash1 = fast_hash(secret_pw);
-    let hash2 = fast_hash(secret_pw2);
-
-    let clock = Arc::new(ManualClock::new(1_700_000_000));
-    let sqlite = SqliteStorage::open_in_memory(StorageConfig::default(), clock).expect("open");
-    let (flaky, _) = FaultyStorage::new(sqlite, 1, true);
-    let (handle, worker) = spawn_storage_task(
-        flaky,
-        StorageTaskConfig {
-            queue_capacity: 8,
-            max_pending_retries: DEFAULT_MAX_PENDING_RETRIES,
-            max_write_retries: 2,
-            initial_retry_backoff: Duration::from_millis(1),
-            max_retry_backoff: Duration::from_millis(5),
-        },
-    )
-    .expect("spawn");
-
-    let acc = handle
-        .create_account("LogAuditUser", hash1.clone())
-        .expect("enqueue")
-        .recv_blocking()
-        .expect("create");
-    // The lookup a login makes writes no line of its own; it finds the account and its hash.
-    let found = handle
-        .get_account_with_hash_by_name("LogAuditUser")
-        .expect("enqueue")
-        .recv_blocking()
-        .expect("lookup")
-        .expect("the account exists");
-    assert_eq!((found.account.id, &found.password_hash), (acc.id, &hash1));
-    let swapped = handle
-        .compare_and_set_password_hash(acc.id, hash1, hash2.clone())
-        .expect("enqueue")
-        .recv_blocking()
-        .expect("cas");
-    assert!(swapped, "the stored hash was the old one");
-    handle
-        .set_password_hash(acc.id, hash2)
-        .expect("enqueue")
-        .recv_blocking()
-        .expect("set_password_hash");
-    drop(handle);
-    worker.join().expect("join");
-
-    let logs = String::from_utf8(buffer.0.lock().expect("lock").clone()).expect("utf8");
-    // The lines a leak would sit in were written and captured: the account's creation (after one retry),
-    // and both password-hash changes.
-    for expected in [
-        "storage write failed; scheduling delayed retry",
-        "storage write succeeded after retry",
-        "created account",
-        "compare-and-set upgraded password hash",
-        "updated account password hash",
-    ] {
-        assert!(
-            logs.contains(expected),
-            "{expected:?} missing from the logs: {logs}"
-        );
-    }
-    assert!(!logs.contains(secret_pw), "password leaked into logs: {logs}");
-    assert!(
-        !logs.contains(secret_pw2),
-        "new password leaked into logs: {logs}"
-    );
-    assert!(
-        !logs.contains("$argon2id$"),
-        "password hash leaked into logs: {logs}"
-    );
-}
-
 /// Nit 1: `StorageReply` works seamlessly inside a Tokio runtime via both `.wait().await` and `.await`.
 #[tokio::test]
 async fn storage_task_async_await_works() {
@@ -1836,7 +1216,7 @@ async fn storage_task_async_await_works() {
 /// and untrusted input bounds (ARCH-121).
 #[test]
 fn edge_cases_sealed_hook_fire_and_forget_and_bounds() {
-    let dir = tempdir().expect("tempdir");
+    let dir = test_dir();
     let db_path = dir.path().join("edge.sqlite");
     let clock = Arc::new(ManualClock::new(1_700_000_000));
     let storage = SqliteStorage::open(&db_path, StorageConfig::default(), clock.clone()).expect("open");
@@ -1912,7 +1292,7 @@ fn edge_cases_sealed_hook_fire_and_forget_and_bounds() {
         .create_character(&sample_character(acc1.id, 1, 0, "SealedHero"))
         .expect("create");
     {
-        let raw = Connection::open(&db_path).expect("raw open");
+        let raw = raw_open(&db_path).expect("raw open");
         raw.execute(
             "UPDATE characters SET account_id = NULL, slot = NULL WHERE id = ?1",
             [i64::try_from(sealed_char.id.0).expect("id")],
@@ -1958,17 +1338,8 @@ fn edge_cases_sealed_hook_fire_and_forget_and_bounds() {
         .expect("all w1");
     assert_eq!(all_w1.len(), 3);
 
-    // DelayedStorage slows writes by the configured delay while reads stay fast (T-ARCH-07).
-    let delayed = storage.with_write_delay(Duration::from_millis(50));
-    let write_start = Instant::now();
-    delayed.kv_set("delay_test", "1").expect("delayed write");
-    assert!(write_start.elapsed() >= Duration::from_millis(45));
-    let read_start = Instant::now();
-    assert_eq!(
-        delayed.kv_get("delay_test").expect("fast read"),
-        Some("1".to_owned())
-    );
-    assert!(read_start.elapsed() < Duration::from_millis(30));
+    // The DelayedStorage hook (T-ARCH-07) is timed in `storage_task_timing`
+    // (`delayed_storage_slows_writes_while_reads_stay_fast`).
 
     // StorageTask rejects queue_capacity == 0, and executes fire-and-forget saves even if reply dropped.
     let zero_mem = SqliteStorage::open_in_memory(StorageConfig::default(), clock.clone()).expect("mem");
@@ -1991,8 +1362,9 @@ fn edge_cases_sealed_hook_fire_and_forget_and_bounds() {
             queue_capacity: 8,
             max_pending_retries: DEFAULT_MAX_PENDING_RETRIES,
             max_write_retries: 2,
-            initial_retry_backoff: Duration::from_millis(5),
-            max_retry_backoff: Duration::from_millis(20),
+            // A retry due at once: the read below waits on the key's order, not on a clock.
+            initial_retry_backoff: Duration::ZERO,
+            max_retry_backoff: Duration::ZERO,
         },
     )
     .expect("spawn");
@@ -2011,621 +1383,11 @@ fn edge_cases_sealed_hook_fire_and_forget_and_bounds() {
     worker.join().expect("join");
 }
 
-/// Review round 2, Defect 1 (SRV-011, ARCH-091):
-/// Per-key FIFO ordering prevents a retried write s1 from overwriting a newer write s2,
-/// and prevents a load issued after a failed save from reading stale pre-save state,
-/// while requests for other keys keep flowing immediately.
-#[test]
-fn storage_task_per_key_fifo_prevents_stale_overwrite_and_stale_read() {
-    struct CharSaveFaultStorage {
-        inner: SqliteStorage,
-        target_char: Mutex<Option<CharId>>,
-        fail_save_remaining: AtomicU32,
-    }
-
-    impl Storage for CharSaveFaultStorage {
-        fn create_account(
-            &self,
-            name: &str,
-            password_hash: &EncodedPasswordHash,
-        ) -> Result<Account, StorageError> {
-            self.inner.create_account(name, password_hash)
-        }
-        fn get_account_by_name(&self, name: &str) -> Result<Option<Account>, StorageError> {
-            self.inner.get_account_by_name(name)
-        }
-        fn get_account_with_hash_by_name(&self, name: &str) -> Result<Option<AccountWithHash>, StorageError> {
-            self.inner.get_account_with_hash_by_name(name)
-        }
-        fn get_account_by_id(&self, id: AccountId) -> Result<Option<Account>, StorageError> {
-            self.inner.get_account_by_id(id)
-        }
-        fn get_account_password_hash(
-            &self,
-            id: AccountId,
-        ) -> Result<Option<EncodedPasswordHash>, StorageError> {
-            self.inner.get_account_password_hash(id)
-        }
-        fn set_password_hash(
-            &self,
-            id: AccountId,
-            new_hash: &EncodedPasswordHash,
-        ) -> Result<(), StorageError> {
-            self.inner.set_password_hash(id, new_hash)
-        }
-        fn compare_and_set_password_hash(
-            &self,
-            id: AccountId,
-            old_hash: &EncodedPasswordHash,
-            new_hash: &EncodedPasswordHash,
-        ) -> Result<bool, StorageError> {
-            self.inner.compare_and_set_password_hash(id, old_hash, new_hash)
-        }
-        fn ban_account(
-            &self,
-            id: AccountId,
-            until: Option<i64>,
-            reason: Option<&str>,
-        ) -> Result<(), StorageError> {
-            self.inner.ban_account(id, until, reason)
-        }
-        fn unban_account(&self, id: AccountId) -> Result<(), StorageError> {
-            self.inner.unban_account(id)
-        }
-        fn set_gm_level(&self, id: AccountId, level: GmLevel) -> Result<(), StorageError> {
-            self.inner.set_gm_level(id, level)
-        }
-        fn list_accounts(&self) -> Result<Vec<Account>, StorageError> {
-            self.inner.list_accounts()
-        }
-        fn record_last_login(&self, id: AccountId, ip: std::net::IpAddr) -> Result<i64, StorageError> {
-            self.inner.record_last_login(id, ip)
-        }
-        fn create_character(&self, character: &NewCharacter) -> Result<Character, StorageError> {
-            self.inner.create_character(character)
-        }
-        fn list_characters(
-            &self,
-            account_id: AccountId,
-            world: WorldId,
-        ) -> Result<Vec<CharacterSummary>, StorageError> {
-            self.inner.list_characters(account_id, world)
-        }
-        fn list_all_characters(
-            &self,
-            world: Option<WorldId>,
-            include_deleted: bool,
-            after_id: Option<CharId>,
-            limit: u32,
-        ) -> Result<Vec<Character>, StorageError> {
-            self.inner
-                .list_all_characters(world, include_deleted, after_id, limit)
-        }
-        fn load_character(&self, id: CharId) -> Result<Option<Character>, StorageError> {
-            self.inner.load_character(id)
-        }
-        fn get_character_by_name(
-            &self,
-            world: WorldId,
-            name: &str,
-        ) -> Result<Option<Character>, StorageError> {
-            self.inner.get_character_by_name(world, name)
-        }
-
-        fn name_available(&self, world: WorldId, name: &str, now: i64) -> Result<bool, StorageError> {
-            self.inner.name_available(world, name, now)
-        }
-        fn delete_character(&self, id: CharId) -> Result<DeleteCharacterOutcome, StorageError> {
-            self.inner.delete_character(id)
-        }
-        fn restore_character(&self, id: CharId, target_slot: Option<u8>) -> Result<Character, StorageError> {
-            self.inner.restore_character(id, target_slot)
-        }
-        fn purge_expired(&self) -> Result<PurgeReport, StorageError> {
-            self.inner.purge_expired()
-        }
-        fn rename_character(&self, id: CharId, new_name: &str) -> Result<Character, StorageError> {
-            self.inner.rename_character(id, new_name)
-        }
-        fn move_character(
-            &self,
-            id: CharId,
-            zone: ZoneId,
-            position: [f32; 3],
-            heading: f32,
-        ) -> Result<(), StorageError> {
-            self.inner.move_character(id, zone, position, heading)
-        }
-        fn save_character_state(&self, id: CharId, state: &CharacterState) -> Result<(), StorageError> {
-            let is_target = self.target_char.lock().expect("lock").is_some_and(|t| t == id);
-            if is_target && self.fail_save_remaining.load(Ordering::SeqCst) > 0 {
-                self.fail_save_remaining.fetch_sub(1, Ordering::SeqCst);
-                return Err(StorageError::retryable("simulated SQLITE_BUSY on save"));
-            }
-            self.inner.save_character_state(id, state)
-        }
-        fn kv_get(&self, key: &str) -> Result<Option<String>, StorageError> {
-            self.inner.kv_get(key)
-        }
-        fn kv_set(&self, key: &str, value: &str) -> Result<(), StorageError> {
-            self.inner.kv_set(key, value)
-        }
-        fn kv_delete(&self, key: &str) -> Result<bool, StorageError> {
-            self.inner.kv_delete(key)
-        }
-    }
-
-    let clock = Arc::new(ManualClock::new(1_700_000_000));
-    let sqlite = SqliteStorage::open_in_memory(StorageConfig::default(), clock).expect("open");
-    let acc = sqlite
-        .create_account("OrderUser", &fast_hash("password123"))
-        .expect("acc");
-    let char_a = sqlite
-        .create_character(&sample_character(acc.id, 1, 0, "CharA"))
-        .expect("char_a");
-    let char_b = sqlite
-        .create_character(&sample_character(acc.id, 1, 1, "CharB"))
-        .expect("char_b");
-
-    let backend = CharSaveFaultStorage {
-        inner: sqlite,
-        target_char: Mutex::new(Some(char_a.id)),
-        fail_save_remaining: AtomicU32::new(1),
-    };
-
-    let (handle, worker) = spawn_storage_task(
-        backend,
-        StorageTaskConfig {
-            queue_capacity: 32,
-            max_pending_retries: DEFAULT_MAX_PENDING_RETRIES,
-            max_write_retries: 3,
-            initial_retry_backoff: Duration::from_millis(120),
-            max_retry_backoff: Duration::from_millis(240),
-        },
-    )
-    .expect("spawn");
-
-    let s1 = CharacterState {
-        level: 10,
-        money: 1_000,
-        ..CharacterState::default()
-    };
-    let s2 = CharacterState {
-        level: 20,
-        money: 2_000,
-        ..CharacterState::default()
-    };
-    let sb = CharacterState {
-        level: 30,
-        money: 3_000,
-        ..CharacterState::default()
-    };
-
-    // 1. s1 fails with BUSY and enters delayed retry; s2 and load(A) wait behind s1 in A's FIFO.
-    let r_s1 = handle.save_character_state(char_a.id, s1).expect("enqueue s1");
-    let r_s2 = handle
-        .save_character_state(char_a.id, s2.clone())
-        .expect("enqueue s2");
-    let r_load_a = handle.load_character(char_a.id).expect("enqueue load A");
-
-    // 2. Requests for another character (char_b) keep flowing immediately without waiting 120 ms!
-    let other_start = Instant::now();
-    handle
-        .save_character_state(char_b.id, sb.clone())
-        .expect("enqueue sb")
-        .recv_blocking()
-        .expect("save B");
-    let loaded_b = handle
-        .load_character(char_b.id)
-        .expect("enqueue load B")
-        .recv_blocking()
-        .expect("load B")
-        .expect("B exists");
-    assert_eq!(loaded_b.state, sb);
-    assert!(
-        other_start.elapsed() < Duration::from_millis(60),
-        "other character was blocked by char_a retry: {:?}",
-        other_start.elapsed()
-    );
-
-    // 3. s1 retries and succeeds, then s2 runs and overwrites s1, then load(A) sees s2!
-    r_s1.recv_blocking().expect("s1 retry ok");
-    r_s2.recv_blocking().expect("s2 ok");
-    let loaded_a = r_load_a.recv_blocking().expect("load A ok").expect("A exists");
-    assert_eq!(loaded_a.state, s2);
-
-    // Final DB state is s2 (s1 did NOT overwrite s2!).
-    let final_a = handle
-        .load_character(char_a.id)
-        .expect("enqueue final load")
-        .recv_blocking()
-        .expect("final load")
-        .expect("exists");
-    assert_eq!(final_a.state, s2);
-
-    drop(handle);
-    worker.join().expect("join");
-
-    // 4. Separate logout-save -> load sequence: load issued right after a failed save waits for
-    //    the retry and returns the newly saved state (never stale state).
-    let clock2 = Arc::new(ManualClock::new(1_700_000_000));
-    let sqlite2 = SqliteStorage::open_in_memory(StorageConfig::default(), clock2).expect("open");
-    let acc2 = sqlite2
-        .create_account("LogoutUser", &fast_hash("password123"))
-        .expect("acc");
-    let c = sqlite2
-        .create_character(&sample_character(acc2.id, 1, 0, "LogoutHero"))
-        .expect("c");
-    let backend2 = CharSaveFaultStorage {
-        inner: sqlite2,
-        target_char: Mutex::new(Some(c.id)),
-        fail_save_remaining: AtomicU32::new(1),
-    };
-    let (h2, w2) = spawn_storage_task(
-        backend2,
-        StorageTaskConfig {
-            queue_capacity: 16,
-            max_pending_retries: DEFAULT_MAX_PENDING_RETRIES,
-            max_write_retries: 3,
-            initial_retry_backoff: Duration::from_millis(40),
-            max_retry_backoff: Duration::from_millis(80),
-        },
-    )
-    .expect("spawn");
-
-    let logout_state = CharacterState {
-        zone: 404,
-        level: 55,
-        money: 99_999,
-        ..CharacterState::default()
-    };
-    let r_logout = h2
-        .save_character_state(c.id, logout_state.clone())
-        .expect("enqueue logout save");
-    let r_reload = h2.load_character(c.id).expect("enqueue reload");
-
-    r_logout.recv_blocking().expect("logout save retried ok");
-    let reloaded = r_reload.recv_blocking().expect("reload ok").expect("exists");
-    assert_eq!(reloaded.state, logout_state);
-
-    drop(h2);
-    w2.join().expect("join");
-}
-
-/// Review round 2, Defect 3:
-/// Retry list + per-key waiters are capped by `max_pending_retries` (default 256).
-/// When full, new write requests receive `EnqueueError::QueueFull` at enqueue time while
-/// requests already retrying keep their place and complete.
-#[test]
-fn storage_task_retry_cap_applies_backpressure_and_preserves_retrying_writes() {
-    assert_eq!(
-        StorageTaskConfig::default().max_pending_retries,
-        DEFAULT_MAX_PENDING_RETRIES
-    );
-    assert_eq!(DEFAULT_MAX_PENDING_RETRIES, 256);
-
-    let clock = Arc::new(ManualClock::new(1_700_000_000));
-    let sqlite = SqliteStorage::open_in_memory(StorageConfig::default(), clock).expect("open");
-    // Fail the first 2 writes (k1#1 and k2#1); k1#2 parks behind k1#1 so total backlog reaches 3.
-    let (faulty, _) = FaultyStorage::new(sqlite, 2, true);
-
-    let (handle, worker) = spawn_storage_task(
-        faulty,
-        StorageTaskConfig {
-            queue_capacity: 32,
-            max_pending_retries: 3,
-            max_write_retries: 2,
-            initial_retry_backoff: Duration::from_millis(120),
-            max_retry_backoff: Duration::from_millis(240),
-        },
-    )
-    .expect("spawn");
-
-    let r_k1_a = handle.kv_set("k1", "v1a").expect("k1#1");
-    let r_k1_b = handle.kv_set("k1", "v1b").expect("k1#2");
-    let r_k2 = handle.kv_set("k2", "v2").expect("k2");
-
-    let deadline = Instant::now() + Duration::from_millis(100);
-    while handle.pending_retries_len() < 3 && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    assert_eq!(handle.pending_retries_len(), 3);
-
-    // At cap: new write is immediately refused with QueueFull at enqueue time.
-    assert_eq!(
-        handle.kv_set("k3", "rejected").expect_err("must be full"),
-        EnqueueError::QueueFull
-    );
-
-    // Already-retrying writes (and k1's waiter) keep their place and complete in order.
-    r_k1_a.recv_blocking().expect("k1#1 ok");
-    r_k1_b.recv_blocking().expect("k1#2 ok");
-    r_k2.recv_blocking().expect("k2 ok");
-    assert_eq!(
-        handle.kv_get("k1").expect("get k1").recv_blocking().expect("ok"),
-        Some("v1b".to_owned())
-    );
-    assert_eq!(handle.pending_retries_len(), 0);
-
-    // Backpressure cleared: new writes succeed again.
-    handle
-        .kv_set("k3", "accepted")
-        .expect("k3 ok")
-        .recv_blocking()
-        .expect("stored");
-
-    drop(handle);
-    worker.join().expect("join");
-}
-
-/// Review round 2, Defect 4:
-/// Due retries are interleaved with waiting new requests (at most one due retry per incoming
-/// request) so a burst of due retries cannot starve new requests.
-#[test]
-fn storage_task_interleaves_due_retries_with_new_requests() {
-    struct InterleaveStorage {
-        inner: SqliteStorage,
-        failed_once: Mutex<std::collections::HashSet<String>>,
-        events: Arc<Mutex<Vec<String>>>,
-        retry_work_delay: Duration,
-    }
-
-    impl Storage for InterleaveStorage {
-        fn create_account(
-            &self,
-            name: &str,
-            password_hash: &EncodedPasswordHash,
-        ) -> Result<Account, StorageError> {
-            self.inner.create_account(name, password_hash)
-        }
-        fn get_account_by_name(&self, name: &str) -> Result<Option<Account>, StorageError> {
-            self.inner.get_account_by_name(name)
-        }
-        fn get_account_with_hash_by_name(&self, name: &str) -> Result<Option<AccountWithHash>, StorageError> {
-            self.inner.get_account_with_hash_by_name(name)
-        }
-        fn get_account_by_id(&self, id: AccountId) -> Result<Option<Account>, StorageError> {
-            self.inner.get_account_by_id(id)
-        }
-        fn get_account_password_hash(
-            &self,
-            id: AccountId,
-        ) -> Result<Option<EncodedPasswordHash>, StorageError> {
-            self.inner.get_account_password_hash(id)
-        }
-        fn set_password_hash(
-            &self,
-            id: AccountId,
-            new_hash: &EncodedPasswordHash,
-        ) -> Result<(), StorageError> {
-            self.inner.set_password_hash(id, new_hash)
-        }
-        fn compare_and_set_password_hash(
-            &self,
-            id: AccountId,
-            old_hash: &EncodedPasswordHash,
-            new_hash: &EncodedPasswordHash,
-        ) -> Result<bool, StorageError> {
-            self.inner.compare_and_set_password_hash(id, old_hash, new_hash)
-        }
-        fn ban_account(
-            &self,
-            id: AccountId,
-            until: Option<i64>,
-            reason: Option<&str>,
-        ) -> Result<(), StorageError> {
-            self.inner.ban_account(id, until, reason)
-        }
-        fn unban_account(&self, id: AccountId) -> Result<(), StorageError> {
-            self.inner.unban_account(id)
-        }
-        fn set_gm_level(&self, id: AccountId, level: GmLevel) -> Result<(), StorageError> {
-            self.inner.set_gm_level(id, level)
-        }
-        fn list_accounts(&self) -> Result<Vec<Account>, StorageError> {
-            self.inner.list_accounts()
-        }
-        fn record_last_login(&self, id: AccountId, ip: std::net::IpAddr) -> Result<i64, StorageError> {
-            self.inner.record_last_login(id, ip)
-        }
-        fn create_character(&self, character: &NewCharacter) -> Result<Character, StorageError> {
-            self.inner.create_character(character)
-        }
-        fn list_characters(
-            &self,
-            account_id: AccountId,
-            world: WorldId,
-        ) -> Result<Vec<CharacterSummary>, StorageError> {
-            self.inner.list_characters(account_id, world)
-        }
-        fn list_all_characters(
-            &self,
-            world: Option<WorldId>,
-            include_deleted: bool,
-            after_id: Option<CharId>,
-            limit: u32,
-        ) -> Result<Vec<Character>, StorageError> {
-            self.inner
-                .list_all_characters(world, include_deleted, after_id, limit)
-        }
-        fn load_character(&self, id: CharId) -> Result<Option<Character>, StorageError> {
-            self.inner.load_character(id)
-        }
-        fn get_character_by_name(
-            &self,
-            world: WorldId,
-            name: &str,
-        ) -> Result<Option<Character>, StorageError> {
-            self.inner.get_character_by_name(world, name)
-        }
-
-        fn name_available(&self, world: WorldId, name: &str, now: i64) -> Result<bool, StorageError> {
-            self.inner.name_available(world, name, now)
-        }
-        fn delete_character(&self, id: CharId) -> Result<DeleteCharacterOutcome, StorageError> {
-            self.inner.delete_character(id)
-        }
-        fn restore_character(&self, id: CharId, target_slot: Option<u8>) -> Result<Character, StorageError> {
-            self.inner.restore_character(id, target_slot)
-        }
-        fn purge_expired(&self) -> Result<PurgeReport, StorageError> {
-            self.inner.purge_expired()
-        }
-        fn rename_character(&self, id: CharId, new_name: &str) -> Result<Character, StorageError> {
-            self.inner.rename_character(id, new_name)
-        }
-        fn move_character(
-            &self,
-            id: CharId,
-            zone: ZoneId,
-            position: [f32; 3],
-            heading: f32,
-        ) -> Result<(), StorageError> {
-            self.inner.move_character(id, zone, position, heading)
-        }
-        fn save_character_state(&self, id: CharId, state: &CharacterState) -> Result<(), StorageError> {
-            self.inner.save_character_state(id, state)
-        }
-        fn kv_get(&self, key: &str) -> Result<Option<String>, StorageError> {
-            self.events.lock().expect("events").push(format!("new:{key}"));
-            self.inner.kv_get(key)
-        }
-        fn kv_set(&self, key: &str, value: &str) -> Result<(), StorageError> {
-            let mut set = self.failed_once.lock().expect("set");
-            if key.starts_with("r") && set.insert(key.to_owned()) {
-                return Err(StorageError::retryable("busy once"));
-            }
-            drop(set);
-            if key.starts_with("r") {
-                std::thread::sleep(self.retry_work_delay);
-                self.events.lock().expect("events").push(format!("retry:{key}"));
-            }
-            self.inner.kv_set(key, value)
-        }
-        fn kv_delete(&self, key: &str) -> Result<bool, StorageError> {
-            self.inner.kv_delete(key)
-        }
-    }
-
-    let clock = Arc::new(ManualClock::new(1_700_000_000));
-    let sqlite = SqliteStorage::open_in_memory(StorageConfig::default(), clock).expect("open");
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let storage = InterleaveStorage {
-        inner: sqlite,
-        failed_once: Mutex::new(std::collections::HashSet::new()),
-        events: events.clone(),
-        retry_work_delay: Duration::from_millis(20),
-    };
-
-    let (handle, worker) = spawn_storage_task(
-        storage,
-        StorageTaskConfig {
-            queue_capacity: 32,
-            max_pending_retries: 32,
-            max_write_retries: 2,
-            initial_retry_backoff: Duration::from_millis(40),
-            max_retry_backoff: Duration::from_millis(80),
-        },
-    )
-    .expect("spawn");
-
-    let mut retry_replies = Vec::new();
-    for i in 0..6 {
-        retry_replies.push(handle.kv_set(format!("r{i}"), "v").expect("enqueue retry"));
-    }
-
-    std::thread::sleep(Duration::from_millis(48));
-    let fresh_reply = handle.kv_get("fresh").expect("enqueue fresh");
-    let _ = fresh_reply.recv_blocking().expect("fresh ok");
-
-    for r in retry_replies {
-        r.recv_blocking().expect("retry ok");
-    }
-    drop(handle);
-    worker.join().expect("join");
-
-    let recorded = events.lock().expect("events").clone();
-    let fresh_idx = recorded
-        .iter()
-        .position(|e| e == "new:fresh")
-        .expect("fresh event recorded");
-    assert!(
-        fresh_idx < 5,
-        "new request starved behind due retries; order = {recorded:?}"
-    );
-}
-
-/// Review round 2, Defect 5 (real SQLITE_BUSY contention):
-/// A real SQLITE_BUSY error on a file-backed database is retried and succeeds once the competing
-/// lock is released.
-#[test]
-fn sqlite_busy_contention_is_retried_and_succeeds() {
-    let dir = tempdir().expect("tempdir");
-    let db_path = dir.path().join("busy.sqlite");
-    let clock = Arc::new(ManualClock::new(1_700_000_000));
-
-    let sqlite = SqliteStorage::open(
-        &db_path,
-        StorageConfig {
-            busy_timeout: Duration::from_millis(15),
-            ..StorageConfig::default()
-        },
-        clock,
-    )
-    .expect("open");
-
-    let (handle, worker) = spawn_storage_task(
-        sqlite,
-        StorageTaskConfig {
-            queue_capacity: 16,
-            max_pending_retries: 16,
-            max_write_retries: 8,
-            initial_retry_backoff: Duration::from_millis(20),
-            max_retry_backoff: Duration::from_millis(40),
-        },
-    )
-    .expect("spawn");
-
-    let locker_path = db_path.clone();
-    let lock_acquired = Arc::new(AtomicBool::new(false));
-    let lock_acquired_bg = lock_acquired.clone();
-    let locker = std::thread::spawn(move || {
-        let conn = Connection::open(&locker_path).expect("locker open");
-        conn.execute_batch("BEGIN EXCLUSIVE;").expect("begin exclusive");
-        lock_acquired_bg.store(true, Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(70));
-        conn.execute_batch("COMMIT;").expect("commit");
-    });
-
-    while !lock_acquired.load(Ordering::SeqCst) {
-        std::thread::sleep(Duration::from_millis(2));
-    }
-
-    handle
-        .kv_set("contended", "saved_after_busy")
-        .expect("enqueue")
-        .recv_blocking()
-        .expect("write succeeds after SQLITE_BUSY retry");
-
-    locker.join().expect("locker join");
-    assert_eq!(
-        handle
-            .kv_get("contended")
-            .expect("enqueue")
-            .recv_blocking()
-            .expect("read"),
-        Some("saved_after_busy".to_owned())
-    );
-
-    drop(handle);
-    worker.join().expect("join");
-}
-
 /// CHA-003: `get_character_by_name(world, name)` finds live (not deleted, not sealed) characters
 /// by Unicode case-folded name per world through both `SqliteStorage` and `StorageHandle`.
 #[test]
 fn get_character_by_name_finds_live_folded_and_excludes_deleted_sealed_and_other_worlds() {
-    let dir = tempdir().expect("tempdir");
+    let dir = test_dir();
     let db_path = dir.path().join("lookup.sqlite");
     let clock = Arc::new(ManualClock::new(1_700_000_000));
     let sqlite = SqliteStorage::open(&db_path, StorageConfig::default(), clock).expect("open");
@@ -2655,7 +1417,7 @@ fn get_character_by_name_finds_live_folded_and_excludes_deleted_sealed_and_other
 
     // Simulate CHA-009 seal (account_id = NULL, slot = NULL).
     {
-        let raw = Connection::open(&db_path).expect("raw open");
+        let raw = raw_open(&db_path).expect("raw open");
         raw.execute(
             "UPDATE characters SET account_id = NULL, slot = NULL WHERE id = ?1",
             [i64::try_from(c_sealed.id.0).expect("id")],
@@ -2752,352 +1514,9 @@ fn get_character_by_name_finds_live_folded_and_excludes_deleted_sealed_and_other
     worker.join().expect("join");
 }
 
-/// SRV-011, ARCH-091: `ListCharacters { account_id }` waits behind pending character retries
-/// belonging to that account (including per-key waiters s2 behind s1, multiple retrying characters,
-/// and exhausted retries), while `ListCharacters` for other accounts flows immediately.
-#[test]
-fn list_characters_waits_behind_pending_character_retry_for_same_account() {
-    struct PerCharSaveFaultStorage {
-        inner: SqliteStorage,
-        fail_counts: Mutex<std::collections::HashMap<CharId, u32>>,
-    }
-
-    impl Storage for PerCharSaveFaultStorage {
-        fn create_account(
-            &self,
-            name: &str,
-            password_hash: &EncodedPasswordHash,
-        ) -> Result<Account, StorageError> {
-            self.inner.create_account(name, password_hash)
-        }
-        fn get_account_by_name(&self, name: &str) -> Result<Option<Account>, StorageError> {
-            self.inner.get_account_by_name(name)
-        }
-        fn get_account_with_hash_by_name(&self, name: &str) -> Result<Option<AccountWithHash>, StorageError> {
-            self.inner.get_account_with_hash_by_name(name)
-        }
-        fn get_account_by_id(&self, id: AccountId) -> Result<Option<Account>, StorageError> {
-            self.inner.get_account_by_id(id)
-        }
-        fn get_account_password_hash(
-            &self,
-            id: AccountId,
-        ) -> Result<Option<EncodedPasswordHash>, StorageError> {
-            self.inner.get_account_password_hash(id)
-        }
-        fn set_password_hash(
-            &self,
-            id: AccountId,
-            new_hash: &EncodedPasswordHash,
-        ) -> Result<(), StorageError> {
-            self.inner.set_password_hash(id, new_hash)
-        }
-        fn compare_and_set_password_hash(
-            &self,
-            id: AccountId,
-            old_hash: &EncodedPasswordHash,
-            new_hash: &EncodedPasswordHash,
-        ) -> Result<bool, StorageError> {
-            self.inner.compare_and_set_password_hash(id, old_hash, new_hash)
-        }
-        fn ban_account(
-            &self,
-            id: AccountId,
-            until: Option<i64>,
-            reason: Option<&str>,
-        ) -> Result<(), StorageError> {
-            self.inner.ban_account(id, until, reason)
-        }
-        fn unban_account(&self, id: AccountId) -> Result<(), StorageError> {
-            self.inner.unban_account(id)
-        }
-        fn set_gm_level(&self, id: AccountId, level: GmLevel) -> Result<(), StorageError> {
-            self.inner.set_gm_level(id, level)
-        }
-        fn list_accounts(&self) -> Result<Vec<Account>, StorageError> {
-            self.inner.list_accounts()
-        }
-        fn record_last_login(&self, id: AccountId, ip: std::net::IpAddr) -> Result<i64, StorageError> {
-            self.inner.record_last_login(id, ip)
-        }
-        fn create_character(&self, character: &NewCharacter) -> Result<Character, StorageError> {
-            self.inner.create_character(character)
-        }
-        fn list_characters(
-            &self,
-            account_id: AccountId,
-            world: WorldId,
-        ) -> Result<Vec<CharacterSummary>, StorageError> {
-            self.inner.list_characters(account_id, world)
-        }
-        fn list_all_characters(
-            &self,
-            world: Option<WorldId>,
-            include_deleted: bool,
-            after_id: Option<CharId>,
-            limit: u32,
-        ) -> Result<Vec<Character>, StorageError> {
-            self.inner
-                .list_all_characters(world, include_deleted, after_id, limit)
-        }
-        fn load_character(&self, id: CharId) -> Result<Option<Character>, StorageError> {
-            self.inner.load_character(id)
-        }
-        fn get_character_by_name(
-            &self,
-            world: WorldId,
-            name: &str,
-        ) -> Result<Option<Character>, StorageError> {
-            self.inner.get_character_by_name(world, name)
-        }
-
-        fn name_available(&self, world: WorldId, name: &str, now: i64) -> Result<bool, StorageError> {
-            self.inner.name_available(world, name, now)
-        }
-        fn delete_character(&self, id: CharId) -> Result<DeleteCharacterOutcome, StorageError> {
-            self.inner.delete_character(id)
-        }
-        fn restore_character(&self, id: CharId, target_slot: Option<u8>) -> Result<Character, StorageError> {
-            self.inner.restore_character(id, target_slot)
-        }
-        fn purge_expired(&self) -> Result<PurgeReport, StorageError> {
-            self.inner.purge_expired()
-        }
-        fn rename_character(&self, id: CharId, new_name: &str) -> Result<Character, StorageError> {
-            self.inner.rename_character(id, new_name)
-        }
-        fn move_character(
-            &self,
-            id: CharId,
-            zone: ZoneId,
-            position: [f32; 3],
-            heading: f32,
-        ) -> Result<(), StorageError> {
-            self.inner.move_character(id, zone, position, heading)
-        }
-        fn save_character_state(&self, id: CharId, state: &CharacterState) -> Result<(), StorageError> {
-            let mut map = self.fail_counts.lock().expect("lock");
-            if let Some(rem) = map.get_mut(&id)
-                && *rem > 0
-            {
-                *rem -= 1;
-                return Err(StorageError::retryable("simulated SQLITE_BUSY on save"));
-            }
-            drop(map);
-            self.inner.save_character_state(id, state)
-        }
-        fn kv_get(&self, key: &str) -> Result<Option<String>, StorageError> {
-            self.inner.kv_get(key)
-        }
-        fn kv_set(&self, key: &str, value: &str) -> Result<(), StorageError> {
-            self.inner.kv_set(key, value)
-        }
-        fn kv_delete(&self, key: &str) -> Result<bool, StorageError> {
-            self.inner.kv_delete(key)
-        }
-    }
-
-    // 1. s1/s2 shape: s1 fails with BUSY, s2 queues behind s1, ListCharacters(acc_a) waits behind
-    //    BOTH s1 and s2 and observes s2; meanwhile ListCharacters(acc_b) returns immediately!
-    let clock = Arc::new(ManualClock::new(1_700_000_000));
-    let sqlite = SqliteStorage::open_in_memory(StorageConfig::default(), clock).expect("open");
-    let acc_a = sqlite
-        .create_account("ListOrderA", &fast_hash("password123"))
-        .expect("acc_a");
-    let acc_b = sqlite
-        .create_account("ListOrderB", &fast_hash("password123"))
-        .expect("acc_b");
-    let char_a1 = sqlite
-        .create_character(&sample_character(acc_a.id, 1, 0, "HeroA1"))
-        .expect("char_a1");
-    let char_a2 = sqlite
-        .create_character(&sample_character(acc_a.id, 1, 1, "HeroA2"))
-        .expect("char_a2");
-    let _char_b = sqlite
-        .create_character(&sample_character(acc_b.id, 1, 0, "HeroB"))
-        .expect("char_b");
-
-    let mut fails = std::collections::HashMap::new();
-    fails.insert(char_a1.id, 1);
-    let backend = PerCharSaveFaultStorage {
-        inner: sqlite,
-        fail_counts: Mutex::new(fails),
-    };
-
-    let (handle, worker) = spawn_storage_task(
-        backend,
-        StorageTaskConfig {
-            queue_capacity: 32,
-            max_pending_retries: DEFAULT_MAX_PENDING_RETRIES,
-            max_write_retries: 3,
-            initial_retry_backoff: Duration::from_millis(120),
-            max_retry_backoff: Duration::from_millis(240),
-        },
-    )
-    .expect("spawn");
-
-    let s1 = CharacterState {
-        zone: 201,
-        level: 10,
-        ..CharacterState::default()
-    };
-    let s2 = CharacterState {
-        zone: 202,
-        level: 20,
-        ..CharacterState::default()
-    };
-
-    let r_s1 = handle.save_character_state(char_a1.id, s1).expect("enqueue s1");
-    let r_s2 = handle.save_character_state(char_a1.id, s2).expect("enqueue s2");
-    let r_list_a = handle.list_characters(acc_a.id, 1).expect("enqueue list A");
-
-    // Unrelated account B's ListCharacters completes immediately without waiting 120 ms.
-    let other_start = Instant::now();
-    let list_b = handle
-        .list_characters(acc_b.id, 1)
-        .expect("enqueue list B")
-        .recv_blocking()
-        .expect("list B ok");
-    assert_eq!(list_b.len(), 1);
-    assert_eq!(list_b[0].name, "HeroB");
-    assert!(
-        other_start.elapsed() < Duration::from_millis(60),
-        "other account ListCharacters was blocked by acc_a retry: {:?}",
-        other_start.elapsed()
-    );
-
-    r_s1.recv_blocking().expect("s1 retried ok");
-    r_s2.recv_blocking().expect("s2 ok");
-    let list_a = r_list_a.recv_blocking().expect("list A ok");
-    assert_eq!(list_a.len(), 2);
-    assert_eq!(list_a[0].id, char_a1.id);
-    assert_eq!(list_a[0].level, 20);
-    assert_eq!(list_a[0].zone, 202);
-    assert_eq!(list_a[1].id, char_a2.id);
-
-    drop(handle);
-    worker.join().expect("join");
-
-    // 2. Multiple characters of the same account retrying simultaneously: ListCharacters waits
-    //    until ALL of that account's retrying characters finish, then returns all updated summaries.
-    let clock2 = Arc::new(ManualClock::new(1_700_000_000));
-    let sqlite2 = SqliteStorage::open_in_memory(StorageConfig::default(), clock2).expect("open");
-    let acc2 = sqlite2
-        .create_account("MultiCharAcc", &fast_hash("password123"))
-        .expect("acc2");
-    let c1 = sqlite2
-        .create_character(&sample_character(acc2.id, 1, 0, "MultiOne"))
-        .expect("c1");
-    let c2 = sqlite2
-        .create_character(&sample_character(acc2.id, 1, 1, "MultiTwo"))
-        .expect("c2");
-
-    let mut fails2 = std::collections::HashMap::new();
-    fails2.insert(c1.id, 1);
-    fails2.insert(c2.id, 2);
-    let backend2 = PerCharSaveFaultStorage {
-        inner: sqlite2,
-        fail_counts: Mutex::new(fails2),
-    };
-    let (h2, w2) = spawn_storage_task(
-        backend2,
-        StorageTaskConfig {
-            queue_capacity: 32,
-            max_pending_retries: DEFAULT_MAX_PENDING_RETRIES,
-            max_write_retries: 3,
-            initial_retry_backoff: Duration::from_millis(25),
-            max_retry_backoff: Duration::from_millis(60),
-        },
-    )
-    .expect("spawn");
-
-    let r1 = h2
-        .save_character_state(
-            c1.id,
-            CharacterState {
-                zone: 301,
-                level: 31,
-                ..CharacterState::default()
-            },
-        )
-        .expect("enqueue c1");
-    let r2 = h2
-        .save_character_state(
-            c2.id,
-            CharacterState {
-                zone: 302,
-                level: 42,
-                ..CharacterState::default()
-            },
-        )
-        .expect("enqueue c2");
-    let r_list2 = h2.list_characters(acc2.id, 1).expect("enqueue list2");
-
-    r1.recv_blocking().expect("c1 ok");
-    r2.recv_blocking().expect("c2 ok");
-    let list2 = r_list2.recv_blocking().expect("list2 ok");
-    assert_eq!(list2.len(), 2);
-    assert_eq!(list2[0].level, 31);
-    assert_eq!(list2[0].zone, 301);
-    assert_eq!(list2[1].level, 42);
-    assert_eq!(list2[1].zone, 302);
-
-    drop(h2);
-    w2.join().expect("join");
-
-    // 3. Exhausted character retry still releases waiting ListCharacters cleanly (never hangs).
-    let clock3 = Arc::new(ManualClock::new(1_700_000_000));
-    let sqlite3 = SqliteStorage::open_in_memory(StorageConfig::default(), clock3).expect("open");
-    let acc3 = sqlite3
-        .create_account("ExhaustAcc", &fast_hash("password123"))
-        .expect("acc3");
-    let c3 = sqlite3
-        .create_character(&sample_character(acc3.id, 1, 0, "ExhaustHero"))
-        .expect("c3");
-
-    let mut fails3 = std::collections::HashMap::new();
-    fails3.insert(c3.id, 10);
-    let backend3 = PerCharSaveFaultStorage {
-        inner: sqlite3,
-        fail_counts: Mutex::new(fails3),
-    };
-    let (h3, w3) = spawn_storage_task(
-        backend3,
-        StorageTaskConfig {
-            queue_capacity: 16,
-            max_pending_retries: DEFAULT_MAX_PENDING_RETRIES,
-            max_write_retries: 1,
-            initial_retry_backoff: Duration::from_millis(10),
-            max_retry_backoff: Duration::from_millis(20),
-        },
-    )
-    .expect("spawn");
-
-    let r_fail = h3
-        .save_character_state(
-            c3.id,
-            CharacterState {
-                level: 99,
-                ..CharacterState::default()
-            },
-        )
-        .expect("enqueue fail");
-    let r_list3 = h3.list_characters(acc3.id, 1).expect("enqueue list3");
-
-    assert!(r_fail.recv_blocking().is_err());
-    let list3 = r_list3
-        .recv_blocking()
-        .expect("list3 still completes after exhausted retry");
-    assert_eq!(list3.len(), 1);
-    assert_eq!(list3[0].level, 1);
-
-    drop(h3);
-    w3.join().expect("join");
-}
-
 #[tokio::test]
 async fn name_available_uses_world_folded_live_and_sealed_names_and_clocked_holds() {
-    let dir = tempdir().unwrap();
+    let dir = test_dir();
     let path = dir.path().join("availability.sqlite");
     let clock = Arc::new(ManualClock::new(1_700_000_000));
     let storage = SqliteStorage::open(&path, StorageConfig::default(), clock.clone()).unwrap();
@@ -3111,7 +1530,7 @@ async fn name_available_uses_world_folded_live_and_sealed_names_and_clocked_hold
     let sealed = storage
         .create_character(&sample_character(id, 1, 1, "Sealed"))
         .unwrap();
-    Connection::open(&path)
+    raw_open(&path)
         .unwrap()
         .execute(
             "UPDATE characters SET account_id = NULL, slot = NULL WHERE id = ?1",
@@ -3155,123 +1574,11 @@ async fn name_available_uses_world_folded_live_and_sealed_names_and_clocked_hold
     worker.join().unwrap();
 }
 
-fn item_slot(serial: u64, index: u16) -> cs_storage::InventorySlot {
-    use cs_storage::{InventorySlot, ItemInstance, ItemPlace, ItemProperty};
-    InventorySlot {
-        place: ItemPlace { area: 1, index },
-        item: ItemInstance {
-            serial,
-            item: 70_021,
-            count: 3,
-            durability: 0,
-            state: 3,
-            expires: Some(u64::MAX - 5),
-            props: vec![ItemProperty {
-                id: 152,
-                value: i32::MIN,
-            }],
-        },
-    }
-}
-
-#[test]
-fn t_isv_02_serials_and_inventory_survive_restarts_and_crash() {
-    use std::collections::BTreeSet;
-
-    const WORLD: u16 = u16::MAX;
-    const CHILD_PATH: &str = "CS_TEST_INVENTORY_CRASH_DB";
-    if let Some(path) = std::env::var_os(CHILD_PATH) {
-        let storage = SqliteStorage::open_default(path).unwrap();
-        let lost = storage.reserve_item_serials(WORLD).unwrap();
-        std::fs::write(
-            std::path::PathBuf::from(std::env::var_os(CHILD_PATH).unwrap()).with_extension("lost"),
-            format!("{} {}", lost.start, lost.end),
-        )
-        .unwrap();
-        // Leave the database open to exercise WAL recovery after reserving and before saving.
-        std::process::exit(97);
-    }
-
-    let temp = tempfile::tempdir().unwrap();
-    let file = temp.path().join("serial.sqlite");
-    let mut seen = BTreeSet::new();
-    let mut expected = CharacterState::default();
-    let mut character_id = None;
-    for (stage, count) in [3072_u64, 4000, 2928].into_iter().enumerate() {
-        let storage = SqliteStorage::open_default(&file).unwrap();
-        let id = if let Some(id) = character_id {
-            assert_eq!(storage.load_character(id).unwrap().unwrap().state, expected);
-            id
-        } else {
-            let account = storage
-                .create_account("inventor", &fast_hash("a-password"))
-                .unwrap();
-            let character = storage
-                .create_character(&sample_character(account.id, WORLD, 0, "Inventor"))
-                .unwrap();
-            expected = character.state;
-            character_id = Some(character.id);
-            character.id
-        };
-        let mut remaining = count;
-        while remaining > 0 {
-            let block = storage.reserve_item_serials(WORLD).unwrap();
-            for batch in block
-                .take(usize::try_from(remaining).unwrap())
-                .collect::<Vec<_>>()
-                .chunks(1024)
-            {
-                let slots: Vec<_> = batch
-                    .iter()
-                    .enumerate()
-                    .map(|(index, &num)| {
-                        let serial = (u64::from(WORLD) << 48) | num;
-                        assert!(seen.insert(serial));
-                        item_slot(serial, index as u16)
-                    })
-                    .collect();
-                remaining -= slots.len() as u64;
-                expected.inventory = slots.into();
-                storage.save_character_state(id, &expected).unwrap();
-            }
-        }
-        drop(storage);
-        if stage == 1 {
-            let crash = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "t_isv_02_serials_and_inventory_survive_restarts_and_crash",
-                ])
-                .env(CHILD_PATH, &file)
-                .status()
-                .unwrap();
-            assert_eq!(crash.code(), Some(97));
-        }
-    }
-    assert_eq!(seen.len(), 10_000);
-    let lost = std::fs::read_to_string(file.with_extension("lost")).unwrap();
-    let (start, end) = lost.split_once(' ').unwrap();
-    let lost = start.parse::<u64>().unwrap()..end.parse::<u64>().unwrap();
-    assert!(
-        seen.iter()
-            .all(|serial| !lost.contains(&(serial & ((1 << 48) - 1))))
-    );
-    let storage = SqliteStorage::open_default(&file).unwrap();
-    assert_eq!(
-        storage
-            .load_character(character_id.unwrap())
-            .unwrap()
-            .unwrap()
-            .state,
-        expected
-    );
-}
-
 #[tokio::test]
 async fn t_isv_13_audit_kinds_and_atomic_transfer_rollback() {
     use cs_storage::{ItemHoldings, ItemLogEntry, ItemLogKind, ItemParty, ItemTransfer, StorageOwner};
 
-    let temp = tempfile::tempdir().unwrap();
+    let temp = test_dir();
     let file = temp.path().join("transfers.sqlite");
     let sqlite = SqliteStorage::open_default(&file).unwrap();
     let account = sqlite.create_account("trader", &fast_hash("a-password")).unwrap();
@@ -3343,7 +1650,7 @@ async fn t_isv_13_audit_kinds_and_atomic_transfer_rollback() {
         store.load_character(b.id).unwrap().await.unwrap().unwrap().state,
         b.state
     );
-    let query = rusqlite::Connection::open(&file).unwrap();
+    let query = raw_open(&file).unwrap();
     let logs = |query: &rusqlite::Connection| -> i64 {
         query
             .query_row("SELECT count(*) FROM item_log", [], |row| row.get(0))
@@ -3439,7 +1746,7 @@ async fn t_isv_13_audit_kinds_and_atomic_transfer_rollback() {
 fn t_sks_11_skill_state_round_trips_and_replaces_in_character_save() {
     use cs_storage::{Cooldown, CooldownKey, SkillTimers, StatusInstance, StatusTime};
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_dir();
     let path = dir.path().join("skills.sqlite");
     let clock = Arc::new(ManualClock::new(1_700_000_000));
     let config = StorageConfig::default();
@@ -3533,9 +1840,9 @@ fn t_sks_11_skill_state_round_trips_and_replaces_in_character_save() {
 #[test]
 #[allow(clippy::unwrap_used)]
 fn t_sks_11_migrates_m8_character_and_preserves_existing_state() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_dir();
     let path = dir.path().join("m8.sqlite");
-    let conn = rusqlite::Connection::open(&path).unwrap();
+    let conn = raw_open(&path).unwrap();
     conn.execute_batch(
         "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL);",
     ).unwrap();
@@ -3575,7 +1882,7 @@ fn t_sks_11_migrates_m8_character_and_preserves_existing_state() {
 fn t_nqs_15_m10_durable_state_survives_database_reopen() {
     use cs_storage::world::{QuestRecord, SavedBind, VariableScope, WorldRequest, WorldResponse};
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_dir();
     let database = dir.path().join("world.sqlite");
     let store = SqliteStorage::open_default(&database).unwrap();
     let account = store.create_account("Owner", &fast_hash("password123")).unwrap();
@@ -3612,7 +1919,7 @@ fn t_nqs_15_m10_durable_state_survives_database_reopen() {
         store.world_request(&request).unwrap();
     }
     drop(store);
-    let raw = rusqlite::Connection::open(&database).unwrap();
+    let raw = raw_open(&database).unwrap();
     raw.execute(
         "INSERT INTO script_log(time, character, event, tag, \"values\") VALUES (12, ?1, 2, 'old', '[4]'), (40, ?1, 3, 'keep', '[5]');",
         [i64::try_from(id.0).unwrap()],
@@ -3641,7 +1948,7 @@ fn t_nqs_15_m10_durable_state_survives_database_reopen() {
         WorldResponse::State(Some(value)) if value == "saved clock and weather")
     );
     store.world_request(&WorldRequest::PruneScriptLog(20)).unwrap();
-    let raw = rusqlite::Connection::open(&database).unwrap();
+    let raw = raw_open(&database).unwrap();
     let log: (String, String) = raw
         .query_row("SELECT tag, \"values\" FROM script_log", [], |row| {
             Ok((row.get(0)?, row.get(1)?))
@@ -3659,15 +1966,12 @@ fn t_nqs_15_m10_durable_state_survives_database_reopen() {
 async fn t_war_13_war_commit_ack_retention_and_world_isolation() {
     use cs_storage::{WarCommit, WarCount, WarInstance, WarPhase, WarResult};
 
-    let dir = tempdir().unwrap();
+    let dir = test_dir();
     let path = dir.path().join("war.sqlite");
     let db = SqliteStorage::open_default(&path).unwrap();
-    let delay = WriteDelayHandle::new(Duration::from_millis(40));
-    let (storage, worker) = spawn_storage_task(
-        DelayedStorage::with_handle(db, delay.clone()),
-        StorageTaskConfig::default(),
-    )
-    .unwrap();
+    // That a commit is not acknowledged before its write is timed in `storage_task_timing`
+    // (`t_war_13_war_commit_is_not_acknowledged_before_its_write`).
+    let (storage, worker) = spawn_storage_task(db, StorageTaskConfig::default()).unwrap();
     let instance = WarInstance {
         war: 4,
         state: WarPhase::Open,
@@ -3689,14 +1993,11 @@ async fn t_war_13_war_commit_ack_retention_and_world_isolation() {
         results_kept: 1,
         payout: None,
     };
-    let mut pending = storage.commit_war(commit.clone()).unwrap();
-    assert!(pending.try_recv().unwrap().is_none());
-    pending.await.unwrap();
+    storage.commit_war(commit.clone()).unwrap().await.unwrap();
     assert_eq!(
         storage.stored_wars(1).unwrap().await.unwrap().instances,
         [instance]
     );
-    delay.set_delay(Duration::ZERO);
 
     // Two consecutive instances in the same UTC second are separate results.
     for winner in [1, 2] {
@@ -3731,7 +2032,7 @@ async fn t_war_13_war_commit_ack_retention_and_world_isolation() {
     drop(storage);
     worker.join().unwrap();
 
-    let conn = Connection::open(path).unwrap();
+    let conn = raw_open(path).unwrap();
     let (winner, kept) = conn
         .query_row("SELECT winner, count(*) FROM war_results", [], |row| {
             Ok((row.get::<_, u8>(0)?, row.get::<_, u32>(1)?))
@@ -3751,7 +2052,7 @@ fn css_091_ranking_snapshots_replace_atomically_and_stay_scoped() {
     use cs_storage::rankings::{Entry, Snapshot};
     use cs_storage::world::{WorldRequest, WorldResponse};
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_dir();
     let path = dir.path().join("rankings.sqlite");
     let store = SqliteStorage::open_default(&path).unwrap();
     assert_eq!(store.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
@@ -3814,9 +2115,9 @@ fn css_155_migration_010_upgrades_existing_schema_9_data() {
     use cs_storage::clans::{Request, Response};
     use cs_storage::world::{WorldRequest, WorldResponse};
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = test_dir();
     let path = dir.path().join("v9.sqlite");
-    let conn = rusqlite::Connection::open(&path).unwrap();
+    let conn = raw_open(&path).unwrap();
     conn.execute_batch(
         "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL);",
     ).unwrap();
@@ -3873,7 +2174,7 @@ fn css_142_css_155_fresh_011_records_each_rename_source() {
     use cs_storage::clans::{Clan, Member, Request, Response};
     use cs_storage::world::{NameChangeRecord, NameSource, NameSubject, Rename, WorldRequest, WorldResponse};
 
-    let dir = tempdir().expect("tempdir");
+    let dir = test_dir();
     let path = dir.path().join("fresh-011.sqlite");
     let clock = Arc::new(ManualClock::new(1_700_000_000));
     let db = SqliteStorage::open_unmigrated(&path, StorageConfig::default(), clock.clone()).expect("open");
@@ -3975,7 +2276,7 @@ fn css_142_css_155_fresh_011_records_each_rename_source() {
     );
     assert!(history(2, character, 20).is_empty());
 
-    let conn = Connection::open(&path).expect("inspect schema");
+    let conn = raw_open(&path).expect("inspect schema");
     let name: String = conn
         .query_row(
             "SELECT name FROM schema_migrations WHERE version = 11",
@@ -4005,9 +2306,9 @@ fn css_142_css_155_fresh_011_records_each_rename_source() {
 fn css_155_upgrades_010_and_preserves_existing_rankings_and_characters() {
     use cs_storage::world::{NameSource, NameSubject, WorldRequest, WorldResponse};
 
-    let dir = tempdir().expect("tempdir");
+    let dir = test_dir();
     let path = dir.path().join("upgrade-010.sqlite");
-    let conn = Connection::open(&path).expect("open 010");
+    let conn = raw_open(&path).expect("open 010");
     conn.execute_batch(
         "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL);",
     ).expect("migration metadata");
@@ -4077,7 +2378,7 @@ fn t_fms_02_serial_record_moves_between_trade_storage_and_mail_and_survives_reop
         ItemServiceEffects, ItemTransfer, StorageOwner,
     };
 
-    let dir = tempdir().unwrap();
+    let dir = test_dir();
     let path = dir.path().join("familiars.sqlite");
     let clock = Arc::new(ManualClock::new(10));
     let db = SqliteStorage::open(&path, StorageConfig::default(), clock.clone()).unwrap();
@@ -4255,9 +2556,9 @@ fn t_fms_02_serial_record_moves_between_trade_storage_and_mail_and_survives_reop
 #[test]
 #[allow(clippy::unwrap_used)]
 fn migration_016_familiars_upgrades_schema_015() {
-    let dir = tempdir().unwrap();
+    let dir = test_dir();
     let path = dir.path().join("before-familiars.sqlite");
-    let conn = Connection::open(&path).unwrap();
+    let conn = raw_open(&path).unwrap();
     conn.execute_batch("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL);").unwrap();
     for migration in MIGRATIONS.iter().filter(|m| m.version < 16) {
         conn.execute_batch(migration.sql).unwrap();
@@ -4298,9 +2599,9 @@ fn migration_016_familiars_upgrades_schema_015() {
 
 #[test]
 fn war_130_migrations_upgrade_moderation_with_rulers_and_castles() {
-    let dir = tempdir().unwrap();
+    let dir = test_dir();
     let path = dir.path().join("before-rulers.sqlite");
-    let conn = Connection::open(&path).unwrap();
+    let conn = raw_open(&path).unwrap();
     conn.execute_batch(
         "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL);",
     )
@@ -4358,97 +2659,6 @@ fn war_130_migrations_upgrade_moderation_with_rulers_and_castles() {
     );
 }
 
-#[test]
-fn t_ixs_03_04_fortune_draw_commit_and_utc_days() {
-    use cs_storage::world::{WorldRequest as Request, WorldResponse as Response};
-
-    const CHILD_PATH: &str = "CS_TEST_FORTUNE_CRASH_DB";
-    const TICK: i64 = 40_000 * SECS_PER_DAY - 1;
-    if let Some(path) = std::env::var_os(CHILD_PATH) {
-        let db = SqliteStorage::open_default(path).unwrap();
-        let character = db.get_character_by_name(1, "Drawing").unwrap().unwrap().id;
-        let (storage, _worker) = cs_storage::spawn_storage_task(db, Default::default()).unwrap();
-        assert!(matches!(
-            storage
-                .world_request(Request::RecordFortune {
-                    character,
-                    time: TICK,
-                    fortune: 3,
-                    limit: 1,
-                })
-                .unwrap()
-                .recv_blocking(),
-            Ok(Response::FortuneCount(1))
-        ));
-        // Exit after the worker acknowledges the write, with the WAL still open.
-        std::process::exit(98);
-    }
-
-    let dir = tempdir().unwrap();
-    let path = dir.path().join("fortunes.sqlite");
-    let db = SqliteStorage::open_default(&path).unwrap();
-    let account = db.create_account("Fortune", &fast_hash("password123")).unwrap();
-    let character = db
-        .create_character(&sample_character(account.id, 1, 0, "Drawing"))
-        .unwrap()
-        .id;
-    let time = TICK;
-    let draw = |time, fortune, limit| Request::RecordFortune {
-        character,
-        time,
-        fortune,
-        limit,
-    };
-    drop(db);
-    let crashed = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "t_ixs_03_04_fortune_draw_commit_and_utc_days"])
-        .env(CHILD_PATH, &path)
-        .status()
-        .unwrap();
-    assert_eq!(crashed.code(), Some(98));
-
-    let db = SqliteStorage::open_default(&path).unwrap();
-    assert!(matches!(
-        db.world_request(&draw(time, 4, 1)),
-        Ok(Response::FortuneLimit)
-    ));
-    let conn = Connection::open(&path).unwrap();
-    let record = conn
-        .query_row(
-            "SELECT count, last_fortune, last_draw FROM fortune_draws",
-            [],
-            |row| {
-                Ok((
-                    row.get::<_, u32>(0)?,
-                    row.get::<_, u16>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
-            },
-        )
-        .unwrap();
-    assert_eq!(record, (1, 3, time));
-    assert!(matches!(
-        db.world_request(&draw(time + 1, 4, 1)),
-        Ok(Response::FortuneCount(1))
-    ));
-    assert!(matches!(
-        db.world_request(&Request::PruneFortunes(40_000)),
-        Ok(Response::Done)
-    ));
-    assert!(matches!(
-        db.world_request(&Request::FortuneCount(character, 39_999)),
-        Ok(Response::FortuneCount(0))
-    ));
-    assert!(matches!(
-        db.world_request(&Request::ResetFortune(character, 40_000)),
-        Ok(Response::Done)
-    ));
-    assert!(matches!(
-        db.world_request(&draw(time + 1, 4, 1)),
-        Ok(Response::FortuneCount(1))
-    ));
-}
-
 /// CSS-157 and IXS-045: a sealed chief's clan departure commits in the seal's transaction, or not
 /// at all, and storage never commits a sealed character as a chief or member.
 #[test]
@@ -4460,7 +2670,7 @@ fn css_157_seal_commits_the_chief_departure_atomically() {
         world::{WorldRequest, WorldResponse},
     };
 
-    let dir = tempdir().unwrap();
+    let dir = test_dir();
     let path = dir.path().join("chief-seal.sqlite");
     let db = SqliteStorage::open_default(&path).unwrap();
     let account = db.create_account("Sealer", &fast_hash("password123")).unwrap().id;
@@ -4525,7 +2735,7 @@ fn css_157_seal_commits_the_chief_departure_atomically() {
     };
     let blue = found(chief, "Blue", &[member]);
     let gold = found(second, "Gold", &[]);
-    let conn = Connection::open(&path).unwrap();
+    let conn = raw_open(&path).unwrap();
     let clan_state = |clan: u32| -> (i64, i64, Option<i64>) {
         conn.query_row(
             "SELECT chief, (SELECT count(*) FROM clan_members WHERE clan = ?1), disbanded
@@ -4654,124 +2864,13 @@ fn css_157_seal_commits_the_chief_departure_atomically() {
     assert_eq!(clan_state(gold.clan.id), (raw(second), 0, Some(9)));
 }
 
-/// T-CSS-01 (CSS-013, CSS-045): a world holds at most 1,000,000 active clans, refused as `Limit`
-/// (disbanded clans and other worlds do not count), and a character keeps at most 32 pending
-/// entries, the oldest evicted.
-#[test]
-fn css_013_clan_count_and_pending_entry_limits() {
-    use cs_storage::clans::{Change, Clan, Member, Pending, PendingKind, Request, Response};
-    use cs_storage::world::{WorldRequest, WorldResponse};
-
-    let dir = tempdir().unwrap();
-    let path = dir.path().join("clan-limits.sqlite");
-    let db = SqliteStorage::open_default(&path).unwrap();
-    let account = db.create_account("Limits", &fast_hash("password123")).unwrap().id;
-    let ids: Vec<CharId> = ["First", "Second", "Third"]
-        .iter()
-        .enumerate()
-        .map(|(slot, name)| {
-            db.create_character(&sample_character(account, 1, slot as u8, name))
-                .unwrap()
-                .id
-        })
-        .collect();
-    let conn = Connection::open(&path).unwrap();
-    conn.execute_batch(
-        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 999999)
-         INSERT INTO clans (world, nation, name, name_folded, chief, tier, grade, created)
-         SELECT 1, 1, 'c' || i, 'c' || i, 0, 1, 1, 1 FROM n;
-         INSERT INTO clans (world, nation, name, name_folded, chief, tier, grade, created)
-         VALUES (2, 1, 'other', 'other', 0, 1, 1, 1);",
-    )
-    .unwrap();
-    let create = |chief: CharId, name: &str| {
-        let WorldResponse::Clan(response) = db
-            .world_request(&WorldRequest::Clan(Box::new(Request::Create {
-                world: 1,
-                clan: Clan::new(1, name.into(), chief, 1, 5, 1),
-                chief: Member {
-                    character: chief,
-                    clan: 0,
-                    name: String::new(),
-                    level: 1,
-                    class: 3,
-                    duty: 1,
-                    joined: 1,
-                    donated: 0,
-                    last_online: 1,
-                },
-                payment: None,
-            })))
-            .unwrap()
-        else {
-            unreachable!("not a clan response")
-        };
-        response
-    };
-    let Response::Created(last) = create(ids[0], "Last") else {
-        panic!("the one-millionth clan is refused")
-    };
-    assert!(matches!(create(ids[1], "Over"), Response::Limit));
-    conn.execute("UPDATE clans SET disbanded = 1 WHERE name = 'c1'", [])
-        .unwrap();
-    assert!(matches!(create(ids[1], "Over"), Response::Created(_)));
-    assert!(matches!(create(ids[2], "Again"), Response::Limit));
-
-    let clan: Clan = {
-        let mut clan = Clan::new(1, "Last".into(), ids[0], 1, 5, 1);
-        clan.id = last;
-        clan
-    };
-    let entry = |character, time| Pending {
-        id: 0,
-        character,
-        kind: PendingKind::Removed,
-        clan_name: format!("t{time}"),
-        time,
-    };
-    let mut pending: Vec<_> = (1..=34).map(|time| entry(ids[1], time)).collect();
-    pending.push(entry(ids[2], 1));
-    let WorldResponse::Clan(response) = db
-        .world_request(&WorldRequest::Clan(Box::new(Request::Change {
-            actor: None,
-            change: Change {
-                clan,
-                upsert: Vec::new(),
-                remove: Vec::new(),
-                pending,
-                disband: None,
-                conflict_end: None,
-                alliances: Vec::new(),
-            },
-        })))
-        .unwrap()
-    else {
-        unreachable!("not a clan response")
-    };
-    assert!(matches!(response, Response::Changed(_)));
-    let stored = |character: CharId| {
-        let WorldResponse::Clan(response) = db
-            .world_request(&WorldRequest::Clan(Box::new(Request::Pending(character))))
-            .unwrap()
-        else {
-            unreachable!("not a clan response")
-        };
-        let Response::Pending(entries) = response else {
-            panic!("pending entries not read")
-        };
-        entries.iter().map(|entry| entry.time).collect::<Vec<_>>()
-    };
-    assert_eq!(stored(ids[1]), (3..=34).collect::<Vec<_>>());
-    assert_eq!(stored(ids[2]), [1]);
-}
-
 // WAR-062 and ARCH-093: 012 upgrades a schema-11 database, keeping characters and their war standing,
 // and starts every character's points month unset.
 #[test]
 fn war_062_migration_012_upgrades_existing_schema_11_data() {
-    let dir = tempdir().expect("tempdir");
+    let dir = test_dir();
     let path = dir.path().join("upgrade-011.sqlite");
-    let conn = Connection::open(&path).expect("open 011");
+    let conn = raw_open(&path).expect("open 011");
     conn.execute_batch(
         "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL);",
     )
@@ -4902,9 +3001,9 @@ async fn war_082_battle_returns_round_trip_and_acknowledgement() {
 
 #[test]
 fn war_082_migration_015_upgrades_existing_schema_13_data() {
-    let dir = tempdir().expect("tempdir");
+    let dir = test_dir();
     let path = dir.path().join("upgrade-013.sqlite");
-    let conn = Connection::open(&path).expect("open 013");
+    let conn = raw_open(&path).expect("open 013");
     conn.execute_batch(
         "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL);",
     )
@@ -5039,7 +3138,7 @@ fn q_1498_event_commit_stores_standing_and_clan_share_in_one_transaction() {
         world::{WorldRequest, WorldResponse},
     };
 
-    let dir = tempdir().unwrap();
+    let dir = test_dir();
     let path = dir.path().join("event-standing.sqlite");
     let db = SqliteStorage::open_default(&path).unwrap();
     let account = db
@@ -5102,7 +3201,7 @@ fn q_1498_event_commit_stores_standing_and_clan_share_in_one_transaction() {
         log_days: 90,
         clan_change,
     };
-    let conn = Connection::open(&path).unwrap();
+    let conn = raw_open(&path).unwrap();
     let stored = || -> (i64, i64, i32, u64, u64, i64) {
         conn.query_row(
             "SELECT c.points, c.points_month, c.points_month_period, g.points, m.donated, c.item_revision
@@ -5165,9 +3264,9 @@ fn q_1498_event_commit_stores_standing_and_clan_share_in_one_transaction() {
 #[test]
 #[allow(clippy::unwrap_used)]
 fn acc_008_upgrade_019_keeps_accounts_and_records_the_login_address() {
-    let dir = tempdir().unwrap();
+    let dir = test_dir();
     let path = dir.path().join("upgrade-019.sqlite");
-    let conn = Connection::open(&path).unwrap();
+    let conn = raw_open(&path).unwrap();
     conn.execute_batch(
         "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL);",
     )
@@ -5203,4 +3302,240 @@ fn acc_008_upgrade_019_keeps_accounts_and_records_the_login_address() {
     );
     let listed = storage.list_accounts().unwrap();
     assert_eq!(listed[0].last_login_ip, Some(address));
+}
+
+/// CSS-045: a character keeps at most 32 pending clan entries, the oldest evicted, and another
+/// character's entries are kept apart. (The million-clan count limit of CSS-013 fills a world in
+/// `storage_heavy::css_013_clan_count_and_pending_entry_limits`.)
+#[test]
+fn css_045_a_character_keeps_its_newest_32_pending_entries() {
+    use cs_storage::clans::{Change, Clan, Member, Pending, PendingKind, Request, Response};
+    use cs_storage::world::{WorldRequest, WorldResponse};
+
+    let db = SqliteStorage::open_in_memory(StorageConfig::default(), Arc::new(ManualClock::new(1))).unwrap();
+    let account = db
+        .create_account("Pending", &fast_hash("password123"))
+        .unwrap()
+        .id;
+    let ids: Vec<CharId> = ["Chief", "Second", "Third"]
+        .iter()
+        .enumerate()
+        .map(|(slot, name)| {
+            db.create_character(&sample_character(account, 1, slot as u8, name))
+                .unwrap()
+                .id
+        })
+        .collect();
+    let WorldResponse::Clan(Response::Created(id)) = db
+        .world_request(&WorldRequest::Clan(Box::new(Request::Create {
+            world: 1,
+            clan: Clan::new(1, "Keepers".into(), ids[0], 1, 5, 1),
+            chief: Member {
+                character: ids[0],
+                clan: 0,
+                name: String::new(),
+                level: 1,
+                class: 3,
+                duty: 1,
+                joined: 1,
+                donated: 0,
+                last_online: 1,
+            },
+            payment: None,
+        })))
+        .unwrap()
+    else {
+        panic!("the clan is created")
+    };
+    let mut clan = Clan::new(1, "Keepers".into(), ids[0], 1, 5, 1);
+    clan.id = id;
+    let entry = |character, time| Pending {
+        id: 0,
+        character,
+        kind: PendingKind::Removed,
+        clan_name: format!("t{time}"),
+        time,
+    };
+    let mut pending: Vec<_> = (1..=34).map(|time| entry(ids[1], time)).collect();
+    pending.push(entry(ids[2], 1));
+    let WorldResponse::Clan(response) = db
+        .world_request(&WorldRequest::Clan(Box::new(Request::Change {
+            actor: None,
+            change: Change {
+                clan,
+                upsert: Vec::new(),
+                remove: Vec::new(),
+                pending,
+                disband: None,
+                conflict_end: None,
+                alliances: Vec::new(),
+            },
+        })))
+        .unwrap()
+    else {
+        unreachable!("not a clan response")
+    };
+    assert!(matches!(response, Response::Changed(_)));
+    let stored = |character: CharId| {
+        let WorldResponse::Clan(Response::Pending(entries)) = db
+            .world_request(&WorldRequest::Clan(Box::new(Request::Pending(character))))
+            .unwrap()
+        else {
+            panic!("pending entries not read")
+        };
+        entries.iter().map(|entry| entry.time).collect::<Vec<_>>()
+    };
+    assert_eq!(stored(ids[1]), (3..=34).collect::<Vec<_>>());
+    assert_eq!(stored(ids[2]), [1]);
+    assert!(stored(ids[0]).is_empty());
+}
+
+/// A storage task config whose failed writes are retried at once, so a test waits on the order
+/// of requests, never on a clock.
+fn immediate_retries(max_write_retries: u32) -> StorageTaskConfig {
+    StorageTaskConfig {
+        queue_capacity: 32,
+        max_pending_retries: DEFAULT_MAX_PENDING_RETRIES,
+        max_write_retries,
+        initial_retry_backoff: Duration::ZERO,
+        max_retry_backoff: Duration::ZERO,
+    }
+}
+
+/// SRV-011 and ARCH-091, on the request order alone (the backoff timing is in
+/// `storage_task_timing`): a write that fails and is retried keeps its place ahead of later
+/// writes and reads of its key, and a character list waits behind the account's retrying
+/// character saves, so neither an older write nor a stale read wins.
+#[test]
+fn srv_011_a_retried_write_keeps_its_place_ahead_of_its_keys_later_requests() {
+    let clock = Arc::new(ManualClock::new(1_700_000_000));
+
+    // One key: v1 fails once and is retried; v2 and the read wait behind it.
+    let sqlite = SqliteStorage::open_in_memory(StorageConfig::default(), clock.clone()).expect("open");
+    let (mut faulty, attempts) = FaultyStorage::new(sqlite, 1, true);
+    faulty.fail_key = Some("k".to_owned());
+    let (handle, worker) = spawn_storage_task(faulty, immediate_retries(3)).expect("spawn");
+    let first = handle.kv_set("k", "v1").expect("enqueue v1");
+    let second = handle.kv_set("k", "v2").expect("enqueue v2");
+    let read = handle.kv_get("k").expect("enqueue read");
+    handle
+        .kv_set("other", "o")
+        .expect("enqueue other")
+        .recv_blocking()
+        .expect("other key written");
+    first.recv_blocking().expect("v1 retried");
+    second.recv_blocking().expect("v2 written");
+    assert_eq!(read.recv_blocking().expect("read"), Some("v2".to_owned()));
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    drop(handle);
+    worker.join().expect("join");
+
+    // One account: its first save fails once; its list waits for both saves, another account's
+    // list does not need to.
+    let sqlite = SqliteStorage::open_in_memory(StorageConfig::default(), clock.clone()).expect("open");
+    let account = sqlite
+        .create_account("Lister", &fast_hash("password123"))
+        .expect("account");
+    let other = sqlite
+        .create_account("Bystander", &fast_hash("password123"))
+        .expect("other");
+    let hero = sqlite
+        .create_character(&sample_character(account.id, 1, 0, "Saver"))
+        .expect("hero");
+    let second_hero = sqlite
+        .create_character(&sample_character(account.id, 1, 1, "Second"))
+        .expect("second hero");
+    sqlite
+        .create_character(&sample_character(other.id, 1, 0, "Watcher"))
+        .expect("watcher");
+    let (faulty, attempts) = FaultyStorage::new(sqlite, 1, true);
+    let (handle, worker) = spawn_storage_task(faulty, immediate_retries(3)).expect("spawn");
+    let state = |zone, level| CharacterState {
+        zone,
+        level,
+        ..CharacterState::default()
+    };
+    let saves = [
+        handle.save_character_state(hero.id, state(201, 10)).expect("s1"),
+        handle.save_character_state(hero.id, state(202, 20)).expect("s2"),
+        handle
+            .save_character_state(second_hero.id, state(203, 30))
+            .expect("s3"),
+    ];
+    let listed = handle.list_characters(account.id, 1).expect("enqueue list");
+    let bystander = handle
+        .list_characters(other.id, 1)
+        .expect("enqueue other list")
+        .recv_blocking()
+        .expect("other list");
+    assert_eq!(bystander.len(), 1);
+    for save in saves {
+        save.recv_blocking().expect("saved");
+    }
+    let listed = listed.recv_blocking().expect("list");
+    assert_eq!(
+        listed.iter().map(|c| (c.id, c.zone, c.level)).collect::<Vec<_>>(),
+        [(hero.id, 202, 20), (second_hero.id, 203, 30)]
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 4);
+    drop(handle);
+    worker.join().expect("join");
+}
+
+/// SRV-011: a write still failing after `max_write_retries` retries is reported to its caller
+/// with the last error, after exactly that many attempts, and a list waiting behind it is
+/// answered; a non-retryable failure and a failed read are never retried.
+#[test]
+fn srv_011_an_exhausted_or_permanent_failure_is_reported_after_its_attempts() {
+    let clock = Arc::new(ManualClock::new(1_700_000_000));
+    let sqlite = SqliteStorage::open_in_memory(StorageConfig::default(), clock.clone()).expect("open");
+    let account = sqlite
+        .create_account("Exhausted", &fast_hash("password123"))
+        .expect("account");
+    let hero = sqlite
+        .create_character(&sample_character(account.id, 1, 0, "Unlucky"))
+        .expect("hero");
+    let (faulty, attempts) = FaultyStorage::new(sqlite, 10, true);
+    let (handle, worker) = spawn_storage_task(faulty, immediate_retries(2)).expect("spawn");
+    let save = handle
+        .save_character_state(
+            hero.id,
+            CharacterState {
+                zone: 9,
+                level: 9,
+                ..CharacterState::default()
+            },
+        )
+        .expect("enqueue save");
+    let listed = handle.list_characters(account.id, 1).expect("enqueue list");
+    assert!(matches!(
+        save.recv_blocking(),
+        Err(ReplyError::Storage(StorageError::Backend { retryable: true, .. }))
+    ));
+    let listed = listed.recv_blocking().expect("list answered");
+    assert_eq!((listed[0].zone, listed[0].level), (101, 1));
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    drop(handle);
+    worker.join().expect("join");
+
+    let sqlite = SqliteStorage::open_in_memory(StorageConfig::default(), clock).expect("open");
+    let (faulty, attempts) = FaultyStorage::new(sqlite, 5, false);
+    faulty.fail_reads.store(true, Ordering::SeqCst);
+    let reads = faulty.read_attempts.clone();
+    let (handle, worker) = spawn_storage_task(faulty, immediate_retries(3)).expect("spawn");
+    assert!(matches!(
+        handle.kv_set("k", "v").expect("enqueue").recv_blocking(),
+        Err(ReplyError::Storage(StorageError::Backend {
+            retryable: false,
+            ..
+        }))
+    ));
+    assert!(matches!(
+        handle.kv_get("k").expect("enqueue").recv_blocking(),
+        Err(ReplyError::Storage(StorageError::Backend { retryable: true, .. }))
+    ));
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    drop(handle);
+    worker.join().expect("join");
 }

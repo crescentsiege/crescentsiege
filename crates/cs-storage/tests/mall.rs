@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use cs_storage::mall::{Adjustment, Change, Charge, Delivery, Request, Response};
+use cs_storage::mall::{Adjustment, Change, Charge, Delivery, Play, Request, Response};
 use cs_storage::{
     AccountId, CharId, InventorySlot, ItemHoldings, ItemInstance, ItemLogEntry, ItemLogKind, ItemParty,
     ItemPlace, ItemTransfer, LATEST_SCHEMA_VERSION, MIGRATIONS, ManualClock, SqliteStorage, Storage,
@@ -211,4 +211,75 @@ fn mcs_090_missing_012_refuses_to_stamp_013() {
             .contains("missing migration 12")
     );
     assert_eq!(db.schema_version().unwrap(), 0);
+}
+
+/// MCS-063 (play time): every `interval` minutes in the world grant `points` to the account, at
+/// most `daily_maximum` per account per UTC day (0 = no cap) and never above `maximum`; each
+/// character keeps its unfinished minutes for the next report, and a new day starts a new cap.
+/// Each grant is its own logged change; a report of more than a day, or with no interval, is
+/// refused.
+#[test]
+fn mcs_063_play_time_grants_points_by_interval_with_the_daily_and_balance_caps() {
+    let name = format!("mcs_063_play_{}", std::process::id());
+    let db = SqliteStorage::open_shared_in_memory(
+        &name,
+        StorageConfig::default(),
+        Arc::new(ManualClock::new(100)),
+    )
+    .unwrap();
+    let raw = Connection::open_with_flags(
+        format!("file:{name}?mode=memory&cache=shared"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )
+    .unwrap();
+    seed(&raw).unwrap();
+    drop(raw);
+    let (account, character) = (AccountId(4), CharId(12));
+    let play = |day, minutes, daily_maximum, maximum| match db
+        .mall_request(&Request::Play(Play {
+            account,
+            character,
+            day,
+            minutes,
+            interval: 10,
+            points: 3,
+            daily_maximum,
+            maximum,
+        }))
+        .unwrap()
+    {
+        Response::Played(changes) => changes
+            .into_iter()
+            .map(|balance| balance.points)
+            .collect::<Vec<_>>(),
+        other => panic!("unexpected response: {other:?}"),
+    };
+    // 25 minutes: two grants, 5 minutes kept; 5 more finish a third interval.
+    assert_eq!(play(1, 25, 0, 100), [3, 6]);
+    assert_eq!(play(1, 5, 0, 100), [9]);
+    // Day 2 with a cap of 4: one full grant, then one unit, then nothing more that day.
+    assert_eq!(play(2, 30, 4, 100), [12, 13]);
+    assert_eq!(play(2, 10, 4, 100), Vec::<u64>::new());
+    // Day 3: the cap starts again; the balance stops at its maximum.
+    assert_eq!(play(3, 30, 0, 17), [16, 17]);
+    assert_eq!(play(3, 10, 0, 17), Vec::<u64>::new());
+    let snapshot = match db.mall_request(&Request::Snapshot(account)).unwrap() {
+        Response::Snapshot(snapshot) => snapshot,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    assert_eq!(snapshot.balance.points, 17);
+
+    for (minutes, interval) in [(1441, 10), (10, 0)] {
+        let refused = db.mall_request(&Request::Play(Play {
+            account,
+            character,
+            day: 3,
+            minutes,
+            interval,
+            points: 3,
+            daily_maximum: 0,
+            maximum: 100,
+        }));
+        assert!(refused.is_err(), "{minutes} min every {interval}: {refused:?}");
+    }
 }

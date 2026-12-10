@@ -4,7 +4,8 @@ specs/60 TST-007 asks for unit tests that run in process with no socket, GPU, wi
 external data or wall-clock wait, and for each crate to offer the doubles its users need. This page lists
 the doubles of the server crates (sections 1 to 5) and of the client crates (section 6), and how to use
 them from any crate, including content tools. Section 7 says which tests count as TST-007 unit
-tests for the TST-040 trace check, and names its temporary ratchet.
+tests for the TST-040 trace check, how unit tests that need a GPU run, and names its temporary ratchet.
+Section 8 lists the modules TST-045's coverage measure leaves out.
 
 The rule for every double here: it replaces **only I/O and time**. Frames, encoders, tables, the profile
 loader, the rule host, storage SQL and the session code are the real ones, so a test cannot pass against a
@@ -235,11 +236,32 @@ temporary folders written by the real writers are allowed. Not listed today, amo
 `smoke_session`, `cli`, `fidelity_ui`, `front_handover_capture` and `front_runtime` (each runs the client
 binary once; their in-process tests moved to `front_handover` and `front_states`), the GPU targets of `cs-render` and `cs-viewer`, `cs-pack`'s CLI targets, `cs-server`'s `acceptance`
 and `limits` (loopback TLS; this includes `tests/zone`, `tests/world`, `tests/chat_gm`, `tests/login`),
-`cs-net`'s `transport` and `limits`, `cs-storage`'s `storage_tests` (sleeping tests; its migration test moved
-to `migrations`), and `cs-launcher`'s `play`, `startup`, `headless_process` and `transport` (child processes and
+`cs-net`'s `transport` and `limits`, `cs-storage`'s `storage_task_timing` (retry backoff, the write-delay
+hook and lock contention, timed on the wall clock), `storage_process` (crash recovery and log capture in a child
+process) and `storage_heavy` (a full-cost password hash and a world filled to its clan limit; `storage_tests`,
+`migrations` and `mall` are listed), and `cs-launcher`'s `play`, `startup`, `headless_process` and `transport` (child processes and
 loopback HTTPS; `updater`, `ui_model` and `headless` use in-memory doubles and are listed). Moving
 the one out-of-process test of a target into its own target lets the rest
 be listed.
+
+**Unit tests that need a GPU (T-TST-05, Q-1703).** A library test, or a test in a listed unit target, that
+opens a GPU device (`cs_render::GpuDevice::headless()`, an off-screen target, a capture run) is still a
+TST-007 unit test, but it compiles only with its crate's `gpu` feature. `cs-render`, `cs-engine`, `cs-client` and
+`cs-viewer` have the feature, off by default, so the default run (`cargo test -p <crate> --lib` and the
+listed targets) needs no GPU. On a GPU host, run them with the feature:
+
+```
+cargo test -p cs-render --lib --features gpu
+cargo test -p cs-engine --lib --features gpu
+cargo test -p cs-client --lib --features dev,gpu
+cargo test -p cs-client --features dev,gpu --test front_handover
+```
+
+Gate such a test with `#[cfg(feature = "gpu")]`, or its whole test module with `#[cfg(test)]` followed by
+`#[cfg(feature = "gpu")]` (two attributes, so clippy still treats it as test code). Helpers that only those
+tests use get the same gate, so `cargo clippy --all-targets -- -D warnings` passes with and without `gpu`.
+A test that needs a window, a display server or the client binary is not a unit test; it stays in an
+unlisted target.
 
 **A row states behaviour** unless it has a `status` (`todo`, `deferred`, `n/a`) or a `unit` mark:
 
@@ -274,3 +296,38 @@ prints the current count per side (the `side` of each `[file."…"]` table: `cli
 cargo test -p cs-testdata --test trace_rules    # the checker's own unit tests
 cargo test -p cs-testdata --test trace          # the live check (needs ../spec or CS_SPEC_DIR)
 ```
+
+## 8. What TST-045 coverage measures (Q-1703)
+
+A crate's coverage is measured over its library tests (`--lib`) plus its unit targets in
+`docs/trace-unit-targets.txt`; other test targets do not count. `cs-testdata` is not measured. The figures
+are line % and region % (region coverage stands in for branch coverage on the stable toolchain).
+
+Modules that only glue a window, the GPU or the operating system are left out of their crate's figure and
+reported on their own:
+
+| Crate | Modules left out | What they glue |
+|---|---|---|
+| `cs-client` | `ui_test.rs` | the developer entry and IME test window (`--dev --ui-test`, T-UIS-04): its renderer, clipboard, IME and cursor calls and the system font lookup; it runs only with a display server (`ime_x11`) |
+| `cs-client` | `test_process.rs` | a test helper that re-runs a library test in a child process |
+| `cs-engine` | `test_process.rs` | the same, for `cs-engine`'s library tests |
+| `cs-launcher` | `ui/window.rs`, `ui/window/` (`display`, `fonts`, `gpu`, `widgets`) | the winit window, the wgpu surface and egui drawing |
+| `cs-launcher` | `desktop.rs`, `instance.rs`, `spawn.rs`, `play.rs`, `startup.rs`, `files.rs` | desktop link registration, the OS file lock, child processes and install paths |
+| `cs-launcher` | `http.rs` | the HTTPS socket transport (the updater's logic is tested through an in-memory double) |
+| `cs-launcher` | `test_process.rs` | a test helper that re-runs a test in a child process |
+
+For `cs-client` and `cs-engine`, `cargo llvm-cov` applies the list with:
+
+```
+--ignore-filename-regex 'crates[/\\]cs-client[/\\]src[/\\](test_process|ui_test)\.rs$|crates[/\\]cs-engine[/\\]src[/\\]test_process\.rs$'
+```
+
+Modules that mix glue with logic count until the glue is split into a module of its own: in `cs-client`,
+`src/capture/render.rs` (the off-screen draw beside `texture_phase` and `text_rect`),
+`src/m11/symbols_preview.rs` (symbol texture uploads beside the preview overlay), `src/items/preview.rs`
+(render targets beside the preview rules) and `src/settings/diagnostics.rs` (`open_in_file_manager` beside
+the folder services); in `cs-engine`, `src/scene/debug_draw.rs` (`LineDrawer` and `Lines::upload` beside the
+line geometry), `src/scene/draw.rs` (`SceneRenderer` beside `Placement` and `View`) and
+`src/front_scene/render.rs` (GPU staging beside slot movement and clip playback). The client binary's
+`src/main.rs` and `src/app.rs` (the process entry and the window host) mix glue with tested logic too; they
+are not part of the library.

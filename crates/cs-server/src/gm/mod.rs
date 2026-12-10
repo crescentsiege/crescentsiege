@@ -1,8 +1,9 @@
 //! GM command execution and audit (GM-001 to GM-003).
 
 mod item_extras;
-mod item_log;
+pub(crate) mod item_log;
 mod line;
+mod moderation;
 pub(crate) mod ruler_line;
 mod social;
 mod war_line;
@@ -11,7 +12,7 @@ use std::time::Duration;
 
 use cs_formats::strings::player::TextLimits;
 use cs_proto::{GmResult, Notice, ServerMessage};
-use cs_storage::{Character, ItemPlace, WorldId, ZoneId};
+use cs_storage::{CharId, Character, ItemPlace, WorldId, ZoneId};
 use tracing::info;
 
 use self::line::{COMMANDS, Command};
@@ -20,6 +21,7 @@ use crate::world::WorldContext;
 use crate::zone::{GmItems, GmQuests, GmSkills, GmVitals, Placement, ZoneError, ZoneHandle, ZoneSession};
 pub(crate) use item_log::ItemLogReader;
 pub(crate) use line::Money;
+pub(crate) use moderation::report_row as moderation_report_row;
 
 pub(crate) async fn dispatch(
     ctx: &WorldContext<'_>,
@@ -101,15 +103,29 @@ pub(crate) async fn dispatch(
         };
         return reply(ctx, caller, line, ok, text);
     }
-    let result = match line::parse(line, level) {
+    if let Some(parsed) = moderation::parse(line, level) {
+        return match parsed {
+            Ok(command) => moderation::run(ctx, caller, line, command).await,
+            Err(reason) => reply(ctx, caller, line, false, reason.into()),
+        };
+    }
+    let parsed = line::parse(line, level);
+    // GM-003, GM-010 (Q-1700): the reason a moderation command gives goes into its audit line.
+    let given = parsed.as_ref().ok().and_then(Command::reason);
+    let result = match parsed {
         Ok(command) => execute(ctx, caller, zone, level, command).await,
         Err(reason) => Err(reason.into()),
     };
+    let answer = |ok, text| {
+        let result = GmResult { ok, text };
+        audit(caller, line, &result, given, None);
+        ctx.send(ServerMessage::GmResult(result))
+    };
     match result {
-        Ok(Outcome::Reply(text)) => reply(ctx, caller, line, true, text),
+        Ok(Outcome::Reply(text)) => answer(true, text),
         Ok(Outcome::Report(lines)) => reply_report(ctx, caller, line, lines).await,
         Ok(Outcome::KickSelf(text, target)) => {
-            let sent = reply(ctx, caller, line, true, text);
+            let sent = answer(true, text);
             target.kick();
             sent
         }
@@ -119,11 +135,32 @@ pub(crate) async fn dispatch(
                 ok: false,
                 text: failure.text,
             };
-            audit(caller, line, &result, failure.reason.as_deref());
+            audit(caller, line, &result, given, failure.reason.as_deref());
             ctx.send(ServerMessage::GmResult(result))
         }
     }
 }
+
+/// GM-013 (Q-1700): the answer to a GM command over GM-002's rate limit (LIM-011's GM bucket).
+/// Every such command is audited; `answer` (at most once a second per caller) sends `rate
+/// limited`. The command does not run.
+pub(crate) fn rate_limited(
+    ctx: &WorldContext<'_>,
+    caller: CharId,
+    name: &str,
+    line: &str,
+    answer: bool,
+) -> bool {
+    let result = GmResult {
+        ok: false,
+        text: RATE_LIMITED.into(),
+    };
+    audit_line(caller, name, line, &result, None, None);
+    !answer || ctx.send(ServerMessage::GmResult(result))
+}
+
+/// GM-013: the answer to a command over the rate limit.
+pub(crate) const RATE_LIMITED: &str = "rate limited";
 
 fn request_shutdown(ctx: &WorldContext<'_>, caller: &ZoneSession, line: &str, seconds: u32) -> bool {
     let mut sent = false;
@@ -154,7 +191,7 @@ fn request_shutdown(ctx: &WorldContext<'_>, caller: &ZoneSession, line: &str, se
 
 fn reply(ctx: &WorldContext<'_>, caller: &ZoneSession, line: &str, ok: bool, text: String) -> bool {
     let result = GmResult { ok, text };
-    audit(caller, line, &result, None);
+    audit(caller, line, &result, None, None);
     ctx.send(ServerMessage::GmResult(result))
 }
 
@@ -187,6 +224,7 @@ async fn reply_report(ctx: &WorldContext<'_>, caller: &ZoneSession, line: &str, 
             text: format!("{heading} ({rows} rows, {total} pages)"),
         },
         None,
+        None,
     );
     for (index, page) in pages.into_iter().enumerate() {
         let text = if total == 1 {
@@ -215,17 +253,30 @@ pub(crate) fn absent(
             .unwrap_or("character is changing zones")
             .into(),
     };
-    if let Some(session) = session {
-        audit(session, line, &result, None);
-    } else {
-        info!(character_id = %character.id, character = %character.name, command = ?line, ok = result.ok, result = %result.text, "GM command");
-    }
+    // GM-003: the same audit line as a command run in a zone, with the session's current name
+    // where there is one.
+    let name = session.map_or_else(|| character.name.clone(), ZoneSession::name);
+    audit_line(character.id, &name, line, &result, None, None);
     ctx.send(ServerMessage::GmResult(result))
 }
 
-fn audit(caller: &ZoneSession, command: &str, result: &GmResult, reason: Option<&str>) {
-    // Q-1682: an audit line, never dropped.
-    info!(event = crate::logging::GM_COMMAND_EVENT, character_id = %caller.char_id, character = %caller.name(), command = ?command, ok = result.ok, result = %result.text, audit_reason = reason, "GM command");
+/// `given` is the reason the command line gives (GM-010); `refusal` says why a target was
+/// treated as not online.
+fn audit(caller: &ZoneSession, command: &str, result: &GmResult, given: Option<&str>, refusal: Option<&str>) {
+    audit_line(caller.char_id, &caller.name(), command, result, given, refusal);
+}
+
+/// The one GM command line (GM-003): the caller, the command line, any reason and the result.
+/// Its `event` makes it an audit line, never dropped from a full log queue (Q-1682).
+fn audit_line(
+    character_id: CharId,
+    character: &str,
+    command: &str,
+    result: &GmResult,
+    given: Option<&str>,
+    refusal: Option<&str>,
+) {
+    info!(event = crate::logging::GM_COMMAND_EVENT, character_id = %character_id, character = %character, command = ?command, ok = result.ok, result = %result.text, reason = given, audit_reason = refusal, "GM command");
 }
 
 pub(crate) fn broadcast_notice(
@@ -428,6 +479,7 @@ async fn execute(
             .filter(|(_, minimum, _)| *minimum <= level)
             .map(|&(name, _, _)| name.to_owned())
             .chain(line::social_help(level))
+            .chain(moderation::help(level).map(str::to_owned))
             .chain(ctx.data.simulation.wars.wave_help(level).map(str::to_owned))
             .collect::<Vec<_>>()
             .join(", "),
@@ -720,7 +772,11 @@ async fn execute(
         Command::SealedRestore(character, account, slot) => {
             return item_extras::restore(ctx, cs_storage::CharId(character), account, slot).await;
         }
-        Command::ItemLog(query, count) => {
+        Command::ItemLog(query, count, since) => {
+            // GM-010: from a time (an RFC 3339 time, Unix seconds, or a duration ago such as `2h`).
+            let since = since
+                .map(|text| crate::admin::moderation::parse_time(text, crate::login::now()))
+                .transpose()?;
             let (search, heading) = if line::integer_token(query) {
                 let serial: u64 = query.parse().map_err(|_| "invalid item serial")?;
                 if serial == 0 || serial >> 48 != u64::from(world) {
@@ -731,11 +787,9 @@ async fn execute(
                     format!("item log for serial {serial}"),
                 )
             } else {
-                let player = find(query)?;
-                (
-                    item_log::Search::Character(player.char_id),
-                    format!("item log for {}", player.name()),
-                )
+                // GM-010: an offline character too.
+                let (id, name) = moderation::target(ctx, level, query).await?;
+                (item_log::Search::Character(id), format!("item log for {name}"))
             };
             // Serialize behind any writes already queued by commands completed in this session.
             ctx.storage
@@ -743,7 +797,7 @@ async fn execute(
                 .map_err(|_| "storage is busy")?
                 .await
                 .map_err(|_| "could not read item log")?;
-            let rows = ctx.data.item_log.read(search, count).await?;
+            let rows = ctx.data.item_log.read(search, count, since).await?;
             let mut report = vec![heading];
             if rows.is_empty() {
                 report.push("no log rows".into());
@@ -908,7 +962,9 @@ async fn execute(
             broadcast_notice(&ctx.data.simulation, [world], text, Some(caller.name()))?;
             "notice sent".into()
         }
-        Command::Kick(name) => {
+        Command::Ban(name, seconds, reason) => moderation::ban(ctx, caller, name, seconds, reason).await?,
+        Command::Unban(name) => moderation::unban(ctx, caller, name).await?,
+        Command::Kick(name, _) => {
             let target = find(name)?;
             let text = format!("kicked {}", target.name());
             if caller.char_id == target.char_id {
@@ -919,14 +975,8 @@ async fn execute(
             }
             text
         }
-        Command::Mute(name, minutes) => {
-            let target = find(name)?;
-            ctx.world.chat.mute(target.char_id, minutes);
-            if minutes == 0 {
-                format!("unmuted {}", target.name())
-            } else {
-                format!("muted {} for {minutes} minutes", target.name())
-            }
+        Command::Mute(name, minutes, reason) => {
+            moderation::mute(ctx, caller, level, name, minutes, reason).await?
         }
         Command::Invisible(invisible) => {
             zone.set_invisible(caller.char_id, invisible)

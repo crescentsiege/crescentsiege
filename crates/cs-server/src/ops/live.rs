@@ -5,6 +5,8 @@
 //! - Rename and move hold the character's account in the session registry while they write,
 //!   so they refuse an online character and a login waits for them (CHA-008).
 //! - `shutdown` starts SRV-003's shutdown, or skips the rest of a running one's countdown.
+//! - `world status` sets a hosted world's status in memory until the next restart; only new
+//!   selections and entries read it (SRV-031, Q-1695).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,9 +24,9 @@ use tracing::instrument::WithSubscriber as _;
 use super::protocol::{Request, Response};
 use super::{CLAIM_WAIT, LoginHooks};
 use crate::admin::{self, AdminCommand, AdminContext, AdminError, OnlineGuard};
-use crate::config::ServerConfig;
+use crate::config::{ServerConfig, WorldStatus};
 use crate::login::{AccountLockouts, BanEvent, SessionRegistry};
-use crate::net::{OperatorShutdown, ShutdownControl};
+use crate::net::{HostedWorld, OperatorShutdown, ShutdownControl};
 use crate::ops::shutdown::MAX_COUNTDOWN;
 use crate::zone::{Simulation, ZoneMaps};
 
@@ -40,13 +42,20 @@ pub(crate) struct LiveAdmin {
     gm_writes: Arc<Mutex<()>>,
     reload: Arc<crate::server::ProfileReload>,
     shutdown: ShutdownControl,
+    worlds: Vec<Arc<HostedWorld>>,
 }
 
 impl LiveAdmin {
-    pub(crate) fn new(config: Arc<ServerConfig>, storage: StorageHandle, login: LoginHooks) -> Self {
+    pub(crate) fn new(
+        config: Arc<ServerConfig>,
+        storage: StorageHandle,
+        login: LoginHooks,
+        worlds: Vec<Arc<HostedWorld>>,
+    ) -> Self {
         Self {
             config,
             storage,
+            worlds,
             sessions: login.sessions,
             bans: login.bans,
             lockouts: login.lockouts,
@@ -80,13 +89,35 @@ impl LiveAdmin {
         }
     }
 
-    /// Runs one admin request (never `status`) and answers with what it printed. `permit` is
-    /// the client's slot on the status socket; it is released when the blocking work ends, not
-    /// when the caller stops waiting, so at most `MAX_CLIENTS` commands ever run at once.
-    pub(crate) async fn run(self: &Arc<Self>, request: Request, permit: OwnedSemaphorePermit) -> Response {
+    /// `cs-server world status <id> open | locked | maintenance` (SRV-031, Q-1695).
+    pub(crate) fn world_status(
+        &self,
+        world: WorldId,
+        status: WorldStatus,
+    ) -> Result<WorldStatusChange, String> {
+        set_world_status(&self.worlds, world, status)
+    }
+
+    /// Runs one admin request (never `status`) from `caller` and answers with what it printed.
+    /// `permit` is the client's slot on the status socket; it is released when the blocking
+    /// work ends, not when the caller stops waiting, so at most `MAX_CLIENTS` commands ever run
+    /// at once.
+    pub(crate) async fn run(
+        self: &Arc<Self>,
+        request: Request,
+        caller: Caller,
+        permit: OwnedSemaphorePermit,
+    ) -> Response {
         if let Request::Shutdown { countdown_secs } = request {
             drop(permit);
             return self.shutdown(countdown_secs);
+        }
+        if let Request::WorldStatus { world, status } = request {
+            drop(permit);
+            return match self.world_status(world, status) {
+                Ok(change) => Response::output(format!("{change}\n")),
+                Err(error) => Response::error(error),
+            };
         }
         if matches!(request, Request::Reload {}) {
             let reload = self.reload.clone();
@@ -148,7 +179,7 @@ impl LiveAdmin {
         let task = tokio::task::spawn_blocking(move || {
             // A panic fails this command only, handled (ENG-049).
             let _handled = cs_platform::crash::PanicsHandled::enter();
-            let result = execute(&config, storage, guard, &bans, simulation, request);
+            let result = execute(&config, storage, guard, &bans, simulation, request, caller);
             drop(gm_write);
             drop(permit);
             result
@@ -169,6 +200,59 @@ impl LiveAdmin {
         let worlds: Vec<_> = self.config.worlds.iter().map(|world| world.id).collect();
         run_world(&worlds, &self.storage, &self.simulation, &self.maps, request).await
     }
+}
+
+/// Who sent a request, as far as the transport tells. A Unix socket reports the peer's uid and
+/// (on Linux) pid; a named pipe reports neither without `unsafe` system calls, so both are
+/// `None` there and the log line has no `uid` field.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Caller {
+    pub(crate) uid: Option<u32>,
+    pub(crate) pid: Option<i32>,
+}
+
+/// A world's status change by `cs-server world status` (SRV-031): what the audit line carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WorldStatusChange {
+    pub(crate) world: WorldId,
+    pub(crate) old: WorldStatus,
+    pub(crate) new: WorldStatus,
+}
+
+impl std::fmt::Display for WorldStatusChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "world {} status {} (was {})",
+            self.world,
+            self.new.as_str(),
+            self.old.as_str()
+        )
+    }
+}
+
+/// Sets the status of hosted world `world` until the next restart, which reads the configured
+/// one again (SRV-031, Q-1695). New selections (SES-006) and world entries (SES-001) follow it;
+/// characters already in the world stay. An unknown world changes nothing.
+pub(crate) fn set_world_status(
+    worlds: &[Arc<HostedWorld>],
+    world: WorldId,
+    status: WorldStatus,
+) -> Result<WorldStatusChange, String> {
+    let Some(hosted) = worlds.iter().find(|hosted| hosted.config.id == world) else {
+        let ids: Vec<String> = worlds.iter().map(|hosted| hosted.config.id.to_string()).collect();
+        let plural = if ids.len() == 1 { "" } else { "s" };
+        return Err(format!(
+            "unknown world {world}; this server hosts world{plural} {}",
+            ids.join(", ")
+        ));
+    };
+    let old = hosted.set_status(status);
+    Ok(WorldStatusChange {
+        world,
+        old,
+        new: status,
+    })
 }
 
 /// Runs a world-path operator command (`reload-notices`, `notice`, `war list|open|close`) on
@@ -239,6 +323,7 @@ fn execute(
     bans: &broadcast::Sender<BanEvent>,
     simulation: Arc<Simulation>,
     request: Request,
+    caller: Caller,
 ) -> Result<String, AdminError> {
     let runtime = guard.runtime.clone();
     let ctx = AdminContext::live(
@@ -246,6 +331,7 @@ fn execute(
         config,
         command_kind(&request),
         Box::new(guard),
+        (caller.uid, caller.pid),
     )?;
     let mut out = Vec::new();
     match request {
@@ -289,10 +375,15 @@ fn execute(
         | Request::Notice { .. }
         | Request::WarOpen { .. }
         | Request::WarClose { .. }
-        | Request::WarList { .. } => {
+        | Request::WarList { .. }
+        | Request::WorldStatus { .. } => {
             return Err(AdminError::InvalidArgument(
                 "request does not use the database admin path".to_owned(),
             ));
+        }
+        Request::Moderation(request) => {
+            let worlds = LiveWorlds(simulation);
+            admin::moderation::run(&ctx, &config.storage.path, &request, Some(&worlds), &mut out)?;
         }
         Request::AccountCreate { name, password } => {
             admin::account::create_with_password(&ctx, &name, password.into_inner(), &mut out)?;
@@ -342,6 +433,19 @@ fn execute(
         }
     }
     Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Tells the running worlds of an operator's mute or release (GM-012), after its write.
+struct LiveWorlds(Arc<Simulation>);
+
+impl admin::moderation::Live for LiveWorlds {
+    fn muted(&self, world: WorldId, character: CharId, until: Option<i64>) {
+        self.0.wars.noted_mute(world, character, until);
+    }
+
+    fn released(&self, world: WorldId, character: CharId) {
+        self.0.wars.forget_detention(world, character);
+    }
 }
 
 /// Reserves an account in the session registry so that it cannot log in while a live rename
@@ -513,8 +617,8 @@ impl Storage for LiveStorage {
         wait(self.0.restore_character(id, target_slot))
     }
 
-    fn purge_expired(&self) -> Result<PurgeReport, StorageError> {
-        wait(self.0.purge_expired())
+    fn purge_expired(&self, limit: u32) -> Result<PurgeReport, StorageError> {
+        wait(self.0.purge_expired(limit))
     }
 
     fn rename_character(&self, id: CharId, new_name: &str) -> Result<Character, StorageError> {

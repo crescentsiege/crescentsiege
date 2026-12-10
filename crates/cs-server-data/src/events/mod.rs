@@ -179,3 +179,198 @@ impl ReferenceAssets {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SCHEDULES: &str = r#"column = [
+        { name = "id", type = "u32", key = true },
+        { name = "action", type = "enum", values = ["notice", "event"] },
+        { name = "event", type = "u32", nullable = true },
+    ]"#;
+
+    fn sets(global: Option<&str>) -> EventAssets {
+        let mut sets = EventAssets::new();
+        sets.insert(
+            "events/dock.csevt".parse().unwrap(),
+            EventSet::from_slice(b"format=1\n[[event]]\nid=99\n").unwrap(),
+        );
+        if let Some(text) = global {
+            sets.insert(
+                GLOBAL_ID.parse().unwrap(),
+                EventSet::from_slice(text.as_bytes()).unwrap(),
+            );
+        }
+        sets
+    }
+
+    fn schedules(sets: &EventAssets, rows: &str, external_assets: bool) -> Vec<String> {
+        let table = crate::test_table(SCHEDULES, rows);
+        let mut diagnostics = ContentDiagnostics::default();
+        check_schedules(sets, &table, external_assets, &mut diagnostics);
+        assert!(diagnostics.warnings.is_empty());
+        diagnostics.problems.iter().map(ToString::to_string).collect()
+    }
+
+    const ROWS: &str = "[[row]]\nid=1\naction='event'\nevent=10\n\
+                        [[row]]\nid=2\naction='event'\nevent=99\n\
+                        [[row]]\nid=3\naction='notice'\nevent=99\n\
+                        [[row]]\nid=4\naction='event'\n";
+
+    /// NQS-113: a schedule's `event` names an event of the global set, which must run in world
+    /// context; only `event` schedules name one, and the local sets do not count.
+    #[test]
+    fn nqs_113_scheduled_events_must_be_global_world_events() {
+        let global = sets(Some("format=1\n[[event]]\nid=10\n"));
+        assert_eq!(
+            schedules(&global, ROWS, false),
+            ["tables/schedules.cstbl: row key 2, column event: missing global event 99"]
+        );
+        assert_eq!(
+            schedules(&global, ROWS, true),
+            ["tables/schedules.cstbl: row key 2, column event: missing global event 99"]
+        );
+    }
+
+    /// NQS-113 with SVD-004's milestone rule: without the global set a package that may take it
+    /// from another asset defers the check; otherwise each event schedule is a problem.
+    #[test]
+    fn nqs_113_scheduled_events_without_a_global_set_fail_unless_it_may_be_external() {
+        let local_only = sets(None);
+        assert!(schedules(&local_only, ROWS, true).is_empty());
+        assert_eq!(
+            schedules(&local_only, ROWS, false),
+            [
+                format!(
+                    "tables/schedules.cstbl: row key 1, column event: missing global event set {GLOBAL_ID}"
+                ),
+                format!(
+                    "tables/schedules.cstbl: row key 2, column event: missing global event set {GLOBAL_ID}"
+                ),
+            ]
+        );
+    }
+
+    /// The rules an event calls: conditions (including a menu choice's `when`) are condition rules,
+    /// actions are action rules; each undefined rule is warned once per event, naming file and event.
+    #[test]
+    fn nqs_027_events_name_their_rules_and_undefined_rules_warn_once_per_event() {
+        let set = EventSet::from_slice(
+            b"format=1
+[[event]]
+id=20
+when=[{op='rule',name='dock_open',args=[1]}]
+do=[{op='rule',name='dock_pay'},{op='rule',name='dock_pay'},{op='menu',text='dock.menu',choices=[{label='dock.go',event=21,when=[{op='rule',name='dock_can_go',args=[]}]}]}]
+[[event]]
+id=21
+do=[{op='rule',name='dock_pay'},{op='rule',name='dock_known'}]
+",
+        )
+        .unwrap();
+        let mut seen = Vec::new();
+        for event in &set.events {
+            event_rules(event, &mut |name, kind| {
+                seen.push((event.id, name.to_owned(), kind))
+            });
+        }
+        let rule = |id, name: &str, kind| (id, name.to_owned(), kind);
+        assert_eq!(
+            seen,
+            [
+                rule(20, "dock_open", RuleKind::Condition),
+                rule(20, "dock_pay", RuleKind::Actions),
+                rule(20, "dock_pay", RuleKind::Actions),
+                rule(20, "dock_can_go", RuleKind::Condition),
+                rule(21, "dock_pay", RuleKind::Actions),
+                rule(21, "dock_known", RuleKind::Actions),
+            ]
+        );
+
+        let sets = EventAssets::from([("events/dock.csevt".parse().unwrap(), set)]);
+        let exports = BTreeSet::from(["dock_known".to_owned()]);
+        let mut warnings = Vec::new();
+        warn_missing_rules(&sets, &exports, &mut warnings);
+        let warnings: Vec<_> = warnings.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            warnings,
+            [
+                "events/dock.csevt: event 20: undefined rule dock_open",
+                "events/dock.csevt: event 20: undefined rule dock_pay",
+                "events/dock.csevt: event 20: undefined rule dock_can_go",
+                "events/dock.csevt: event 21: undefined rule dock_pay",
+            ]
+        );
+    }
+
+    const ITEMS: &str = r#"column = [{ name = "id", type = "u32", key = true }]"#;
+
+    /// Runs the set checks on `sets` with item 100 defined, over a zone that uses the dock set and
+    /// one that names a set nobody wrote.
+    fn references(sets: &EventAssets, scope: Scope) -> Vec<String> {
+        let items = crate::test_table(ITEMS, "[[row]]\nid = 100\n");
+        let zone = |events: &str| {
+            Arc::new(
+                ZoneServer::from_slice(
+                    format!(
+                        "format = 1\nevents = '{events}'\nstart = {{ position = [2.0, 0.0, 2.0], heading = 0.0 }}\n\
+                         [[warp]]\nid = 5\ngroup = 8\nto_zone = 10\nto_position = [2.0, 0.0, 2.0]\n"
+                    )
+                    .as_bytes(),
+                )
+                .unwrap(),
+            )
+        };
+        let zones = BTreeMap::from([
+            ("zones/dock.cszone".parse().unwrap(), zone("events/dock.csevt")),
+            ("zones/moor.cszone".parse().unwrap(), zone("events/moor.csevt")),
+        ]);
+        let table = |name: &str| (name == "items").then_some(&items);
+        let assets = ReferenceAssets::load(table, &Arc::default());
+        let mut diagnostics = ContentDiagnostics::default();
+        check(sets, &zones, table, &assets, [1, 1], scope, &mut diagnostics);
+        diagnostics.problems.iter().map(ToString::to_string).collect()
+    }
+
+    /// NQS-027 with SVD-004: an event set's items, warps and events must exist where the set is
+    /// used (items in the item table, warps in a zone that uses the set), and a zone may not name a
+    /// set that does not exist.
+    #[test]
+    fn nqs_027_event_references_must_resolve_in_the_zones_that_use_the_set() {
+        let set = |ops: &str| {
+            let mut sets = EventAssets::new();
+            sets.insert(
+                "events/dock.csevt".parse().unwrap(),
+                EventSet::from_slice(format!("format=1\n[[event]]\nid=1\ndo=[{ops}]\n").as_bytes()).unwrap(),
+            );
+            sets
+        };
+        let moor = [
+            "zones/moor.cszone: events: missing events/moor.csevt",
+            "zones/moor.cszone: events.on_login: missing event 1",
+            "zones/moor.cszone: events.on_level: missing event 1",
+        ];
+        let resolved = set("{op='give_item', item=100}, {op='teleport', warp=5}");
+        assert_eq!(references(&resolved, Scope::Server), moor);
+        for (ops, missing) in [
+            ("{op='give_item', item=7}", "Item(7)"),
+            ("{op='teleport', warp=6}", "Warp(6)"),
+            ("{op='run', event=40}", "Event(40)"),
+        ] {
+            let mut expected = vec![format!("events/dock.csevt: event 1: missing {missing}")];
+            expected.extend(moor.map(str::to_owned));
+            assert_eq!(references(&set(ops), Scope::Server), expected, "{ops}");
+        }
+        // A package that may use outside assets still checks items against the table it has;
+        // warps and the sets its zones name may be outside it.
+        assert_eq!(
+            references(
+                &set("{op='give_item', item=7}, {op='teleport', warp=6}"),
+                Scope::Package {
+                    external_assets: true
+                }
+            ),
+            ["events/dock.csevt: event 1: missing Item(7)"]
+        );
+    }
+}

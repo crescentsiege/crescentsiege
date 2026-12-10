@@ -16,6 +16,8 @@ default = ["audio-device"]
 audio-device = ["cs-audio/device"]
 dev = ["dep:cs-bot", "dep:cs-pack", "cs-pack/dev", "cs-ui/dev", "dep:cs-testdata", "dep:cs-server", "dep:cs-storage", "dep:rcgen", "dep:ring", "dep:tempfile", "dep:tracing-subscriber", "tokio/rt-multi-thread"]
 dev-plaintext = ["cs-net/dev-plaintext", "cs-server/dev-plaintext", "cs-bot/dev-plaintext"]
+# Runs the unit tests that need a GPU adapter (TST-007, T-TST-05); the default run needs none.
+gpu = []
 
 [dependencies]
 cs-bot = { path = "../cs-bot", version = "0.1.0", optional = true }

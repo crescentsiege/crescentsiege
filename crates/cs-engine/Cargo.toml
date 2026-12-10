@@ -11,6 +11,10 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+# Runs the unit tests that need a GPU adapter (TST-007, T-TST-05); the default run needs none.
+gpu = []
+
 [dependencies]
 cs-audio = { path = "../cs-audio", version = "0.1.0" }
 cs-formats.workspace = true

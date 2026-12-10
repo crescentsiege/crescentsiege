@@ -11,11 +11,11 @@ use cs_net::{
 };
 use cs_proto::{
     ClientMessage, CreateAccountResult, DisconnectReason, EntityId, Hello, HelloReject, HelloRejectReason,
-    Login, LoginFail, LoginFailReason, LoginOk, MessageClass, Role, ServerList, ServerMessage, SessionState,
-    StateCheck, TargetHp, WorldPopulation, WorldSummary, WorldTicket, check_client_state,
+    Login, LoginFail, LoginFailReason, LoginOk, MessageClass, MessageInfo, Role, ServerList, ServerMessage,
+    SessionState, StateCheck, TargetHp, WorldPopulation, WorldSummary, WorldTicket, check_client_state,
     state_after_server_message,
 };
-use cs_storage::{Account, WorldId};
+use cs_storage::{Account, GmLevel, WorldId};
 use tokio::sync::{Notify, broadcast, watch};
 use tokio::time::{Instant, sleep_until, timeout};
 use tracing::{debug, info, warn};
@@ -50,6 +50,70 @@ impl DecodeState {
 
 type SessionHandle = ConnectionHandle<ServerMessage>;
 
+/// MSG-031, LIM-011 (Q-1705): the metadata a client message is limited by. A `Question` from a
+/// sender with a GM level counts as class `gm` (GM-013) instead of the schema's `chat`; every
+/// other message, and a player's `Question`, keeps its schema class.
+fn effective_info(info: MessageInfo, gm_sender: bool) -> MessageInfo {
+    if gm_sender && info.name == "Question" {
+        MessageInfo {
+            class: MessageClass::Gm,
+            ..info
+        }
+    } else {
+        info
+    }
+}
+
+/// Runs `stages` on each message with the class [`effective_info`] gives it, so the class
+/// buckets and every later stage see the same class.
+fn classify(gm_sender: Arc<AtomicBool>, mut stages: PreDecodeHook) -> PreDecodeHook {
+    Box::new(move |id, info| stages(id, effective_info(info, gm_sender.load(Ordering::Relaxed))))
+}
+
+/// GM-013 (Q-1700): the GM bucket's verdicts (LIM-011) on the `GmCommand`s, and a GM's
+/// `Question`s (MSG-031, Q-1705), that reach the session, in arrival order, each with its
+/// message ID: `true` for one over the limit. The bucket does not drop a
+/// command; the session answers it `rate limited` and audits it. Both hooks run on the reader
+/// task: the limits stage notes the verdict and the last stage queues it, so a command a later
+/// stage drops leaves none behind.
+#[derive(Default)]
+struct GmVerdicts {
+    checked: Option<bool>,
+    queued: std::collections::VecDeque<(u16, bool)>,
+}
+
+impl GmVerdicts {
+    /// Whether the message with `id` that reached the session was over the GM bucket. Only a
+    /// message the bucket judged has a verdict: a `Question` classed chat (a player's) has none.
+    fn over(&mut self, id: u16) -> bool {
+        if self.queued.front().is_some_and(|&(queued, _)| queued == id) {
+            self.queued.pop_front().is_some_and(|(_, over)| over)
+        } else {
+            false
+        }
+    }
+}
+
+type SharedGmVerdicts = Arc<Mutex<GmVerdicts>>;
+
+fn lock_verdicts(verdicts: &SharedGmVerdicts) -> std::sync::MutexGuard<'_, GmVerdicts> {
+    verdicts.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The last pre-decode stage: a class-gm message every stage accepted is decoded and
+/// dispatched, so its verdict joins the queue.
+fn gm_verdict_stage(verdicts: SharedGmVerdicts) -> PreDecodeHook {
+    Box::new(move |id, info| {
+        if info.class == MessageClass::Gm {
+            let mut verdicts = lock_verdicts(&verdicts);
+            if let Some(over) = verdicts.checked.take() {
+                verdicts.queued.push_back((id, over));
+            }
+        }
+        PreDecodeDecision::Accept
+    })
+}
+
 fn state_check(state: Arc<Mutex<DecodeState>>, drops: Arc<AtomicU64>) -> PreDecodeHook {
     Box::new(move |id, _| {
         let state = state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -67,6 +131,9 @@ pub(crate) struct SessionOutput {
     state: Arc<Mutex<DecodeState>>,
     drops: Arc<AtomicU64>,
     whisper_block: Arc<AtomicBool>,
+    /// MSG-031 (Q-1705): whether the session's character has a GM level, so its `Question`
+    /// requests count as class `gm`.
+    gm_sender: Arc<AtomicBool>,
     last_target_hp: Arc<Mutex<Option<(EntityId, u32)>>>,
     seal_visibility: Arc<Mutex<crate::zone::item_extras::records::Visibility>>,
     /// A simulated full outbound queue (TST-007): unreliable messages are dropped.
@@ -163,6 +230,12 @@ impl SessionOutput {
 
     pub(crate) fn set_whisper_block(&self, blocked: bool) {
         self.whisper_block.store(blocked, Ordering::Relaxed);
+    }
+
+    /// MSG-031 (Q-1705): the session's character has `level`; from the next message on, its
+    /// `Question` requests count as class `gm` when the level is above player.
+    pub(crate) fn set_gm_level(&self, level: GmLevel) {
+        self.gm_sender.store(level > GmLevel::Player, Ordering::Relaxed);
     }
 
     pub(crate) fn blocks_whispers(&self) -> bool {
@@ -328,12 +401,30 @@ pub(super) async fn run(
     let notify = chat_dropped.clone();
     let decode_state = state.clone();
     let chat_bucket = service.chat_bucket;
+    let gm_verdicts = SharedGmVerdicts::default();
+    let gm_checked = gm_verdicts.clone();
     let limits: PreDecodeHook = Box::new(move |id, info| {
         // Q-1402: `chat_rate` 0 turns the chat bucket off, so chat skips it and its flood count.
         if !chat_bucket && info.class == MessageClass::Chat {
             return PreDecodeDecision::Accept;
         }
+        // GM-013 answers a command in the world. Outside it there is nothing to answer, and
+        // the bucket drops as for every class, before the state check (LIM-011, T-LIM-02).
+        let gm_in_world = info.class == MessageClass::Gm
+            && decode_state.lock().unwrap_or_else(PoisonError::into_inner).state == SessionState::InWorld;
         let mut limiter = limiter.lock().unwrap_or_else(PoisonError::into_inner);
+        if gm_in_world {
+            // GM-013: a command over the bucket still counts as dropped (and towards the flood
+            // threshold), but reaches the session to be answered and audited.
+            let over = match limiter.check(id, info) {
+                PreDecodeDecision::Accept => false,
+                PreDecodeDecision::Drop => true,
+                PreDecodeDecision::ProtocolError => return PreDecodeDecision::ProtocolError,
+            };
+            drop(limiter);
+            lock_verdicts(&gm_checked).checked = Some(over);
+            return PreDecodeDecision::Accept;
+        }
         if info.name != "ChatSend" {
             return limiter.check(id, info);
         }
@@ -348,11 +439,16 @@ pub(super) async fn run(
         decision
     });
     let extension_peer = PeerSlot::new(OnceLock::new());
+    let gm_sender = Arc::<AtomicBool>::default();
     let (handle, mut inbound) = incoming.split_with_extensions(
-        Some(chain([
-            limits,
-            state_check(state.clone(), service.world_drops.clone()),
-        ])),
+        Some(classify(
+            gm_sender.clone(),
+            chain([
+                limits,
+                state_check(state.clone(), service.world_drops.clone()),
+                gm_verdict_stage(gm_verdicts.clone()),
+            ]),
+        )),
         crate::extensions::hook(extension_peer.clone(), extension_limiter),
     );
     let mut bans = service.login.bans.subscribe();
@@ -365,6 +461,7 @@ pub(super) async fn run(
             state,
             drops,
             whisper_block: Arc::default(),
+            gm_sender,
             last_target_hp: Arc::default(),
             seal_visibility: Arc::default(),
             #[cfg(feature = "test-hooks")]
@@ -377,6 +474,7 @@ pub(super) async fn run(
         ip,
         authenticated: None,
         extension_peer,
+        gm_verdicts,
     };
     // SRV-003 and SRV-030 hook: listed until the transport teardown below has finished.
     let _registered = session.service.connections.register(session.output.clone());
@@ -482,6 +580,8 @@ struct Session {
     authenticated: Option<Authenticated>,
     /// The negotiated operator extensions, set when `HelloOk` is sent (VER-007).
     extension_peer: PeerSlot,
+    /// GM-013: which `GmCommand`s on their way here were over the GM bucket.
+    gm_verdicts: SharedGmVerdicts,
 }
 
 impl Session {
@@ -511,6 +611,15 @@ impl Session {
     }
 
     async fn dispatch(&mut self, message: ClientMessage) -> bool {
+        match &message {
+            ClientMessage::GmCommand(command) if lock_verdicts(&self.gm_verdicts).over(message.id()) => {
+                return self.gm_rate_limited(&command.line);
+            }
+            ClientMessage::Question(request) if lock_verdicts(&self.gm_verdicts).over(message.id()) => {
+                return self.question_rate_limited(request);
+            }
+            _ => {}
+        }
         match message {
             ClientMessage::Hello(hello) if self.role.is_none() => return self.hello(hello),
             ClientMessage::Hello(_) => return self.close(DisconnectReason::ProtocolError),
@@ -590,6 +699,41 @@ impl Session {
         })
     }
 
+    /// GM-013: a GM command over the GM bucket, answered and audited by the world session.
+    fn gm_rate_limited(&mut self, line: &str) -> bool {
+        let (Some(world), Some(authenticated)) = (&self.world, &self.authenticated) else {
+            return true;
+        };
+        self.world_state.gm_rate_limited(
+            &WorldContext {
+                data: &self.service.world_data,
+                world,
+                output: &self.output,
+                storage: &self.service.storage,
+                account: authenticated.account.id,
+            },
+            line,
+        )
+    }
+
+    /// GM-013, MSG-031 (Q-1705): a GM's `Question` over the GM bucket, audited and answered by
+    /// the world session.
+    fn question_rate_limited(&mut self, request: &cs_proto::Question) -> bool {
+        let (Some(world), Some(authenticated)) = (&self.world, &self.authenticated) else {
+            return true;
+        };
+        self.world_state.question_rate_limited(
+            &WorldContext {
+                data: &self.service.world_data,
+                world,
+                output: &self.output,
+                storage: &self.service.storage,
+                account: authenticated.account.id,
+            },
+            request,
+        )
+    }
+
     fn world_hit(&mut self, hit: bool) -> bool {
         let (Some(world), Some(authenticated)) = (&self.world, &self.authenticated) else {
             return self.close(DisconnectReason::Other);
@@ -612,6 +756,12 @@ impl Session {
         };
         let login = &self.service.login;
         let storage = &self.service.storage;
+        if world.status() != WorldStatus::Open && self.closed_to_ticket_holder(world, ticket).await {
+            // SES-001 (Q-1695): no entry, and the ticket stays valid for when the world opens
+            // (SES-006). The reason is flushed before the close, as at selection.
+            self.handle.close_after_flush(DisconnectReason::Maintenance);
+            return false;
+        }
         let id = match login.tickets.consume_in_world(ticket, self.ip, world.config.id) {
             Ok(id) => id,
             Err(reason) => {
@@ -682,6 +832,33 @@ impl Session {
         false
     }
 
+    /// SES-001 (Q-1695): whether a world in `locked` or `maintenance` refuses the holder of
+    /// `ticket`, an account with GM level 0, without using the ticket. A ticket the world would
+    /// refuse anyway, or an account that cannot be read now, is left to redemption, which
+    /// answers it as for an open world.
+    async fn closed_to_ticket_holder(&self, world: &HostedWorld, ticket: &[u8]) -> bool {
+        let Ok(id) = self
+            .service
+            .login
+            .tickets
+            .peek_in_world(ticket, self.ip, world.config.id)
+        else {
+            return false;
+        };
+        let Ok(reply) = self.service.storage.get_account_by_id(id) else {
+            return false;
+        };
+        let Ok(Some(account)) = reply.await else {
+            return false;
+        };
+        if account.gm_level.as_u8() != 0 || account.is_banned_at(now()) {
+            return false;
+        }
+        debug!(account = %account.id, world = world.config.id, status = world.status().as_str(),
+            "world closed to the account at entry; its ticket stays valid");
+        true
+    }
+
     fn hello(&mut self, request: Hello) -> bool {
         // VER-007: a name listed twice is a protocol error.
         let Ok(extensions) = self.service.extensions.negotiate(&request.extensions) else {
@@ -703,11 +880,8 @@ impl Session {
             _ => return self.close(DisconnectReason::ProtocolError),
         };
         if let Some(world) = world {
-            // SES-001: on the world role, `maintenance` answers a world whose status is
-            // `maintenance`, whoever asks; a ticket stays valid for when it opens (SES-006).
-            if world.status() == WorldStatus::Maintenance {
-                return self.reject_hello(HelloRejectReason::Maintenance, DisconnectReason::Maintenance);
-            }
+            // SES-001 (Q-1695): a world in `maintenance` or `locked` accepts the world `Hello`
+            // and decides after `Ticket` (`redeem`); only `full` is refused here.
             if world.population() == WorldPopulation::Full {
                 return self.reject_hello(HelloRejectReason::Full, DisconnectReason::Other);
             }
@@ -790,7 +964,7 @@ impl Session {
         self.send(ServerMessage::LoginFail(failure))
     }
 
-    async fn apply_ban_event(&self, event: Result<BanEvent, broadcast::error::RecvError>) -> bool {
+    async fn apply_ban_event(&mut self, event: Result<BanEvent, broadcast::error::RecvError>) -> bool {
         let Some(authenticated) = &self.authenticated else {
             return false;
         };
@@ -800,6 +974,8 @@ impl Session {
                 info!(event = "login_ban", account = ?account.name, account_id = %account.id, ip = %self.ip,
                     time = now(), until = ?ban.until, "banned account disconnected");
                 self.handle.close(DisconnectReason::Banned);
+                // GM-010 (Q-1700): out of party, trade and any group at once, with no grace.
+                self.world_state.banned();
                 true
             }
             Ok(None) => false,
@@ -886,5 +1062,113 @@ impl Session {
         }
         self.handle.close_after_flush(DisconnectReason::Other);
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cs_proto::client_message_info;
+
+    use super::*;
+
+    fn info(name: &str) -> MessageInfo {
+        ClientMessage::IDS
+            .iter()
+            .filter_map(|&id| client_message_info(id))
+            .find(|info| info.name == name)
+            .unwrap()
+    }
+
+    /// GM-013, MSG-031 (Q-1705): the GM bucket's verdicts reach the session with the messages
+    /// they judged, `GmCommand`s and a GM's `Question`s alike, in arrival order; a message the
+    /// GM bucket did not judge (a player's `Question`) takes none of them.
+    #[test]
+    fn gm_013_msg_031_q_1705_gm_verdicts_follow_their_commands_and_questions() {
+        let (question, command) = (info("Question"), info("GmCommand"));
+        let verdicts = SharedGmVerdicts::default();
+        let mut last = gm_verdict_stage(verdicts.clone());
+        let judged = |last: &mut PreDecodeHook, info: MessageInfo, over: bool| {
+            lock_verdicts(&verdicts).checked = Some(over);
+            last(info.id, info);
+        };
+        let gm_question = effective_info(question, true);
+        judged(&mut last, command, false);
+        judged(&mut last, gm_question, true);
+        judged(&mut last, command, true);
+        // A player's question is not judged by the GM bucket: no verdict is queued.
+        last(question.id, question);
+        {
+            let mut verdicts = lock_verdicts(&verdicts);
+            assert!(!verdicts.over(command.id));
+            assert!(verdicts.over(question.id));
+            assert!(verdicts.over(command.id));
+            assert!(
+                !verdicts.over(question.id),
+                "the player's question has no verdict"
+            );
+            assert!(verdicts.queued.is_empty());
+        }
+        // An unjudged question does not take the verdict of the command after it.
+        judged(&mut last, command, true);
+        let mut verdicts = lock_verdicts(&verdicts);
+        assert!(!verdicts.over(question.id));
+        assert!(verdicts.over(command.id));
+        assert!(verdicts.queued.is_empty());
+    }
+
+    /// MSG-031, LIM-011 (Q-1705): a `Question` from a sender with a GM level counts as class
+    /// `gm`; a player's stays class `chat`, as the schema says, and no other message changes
+    /// class for either sender. The hook hands every later stage the class it decided, and
+    /// follows the sender's level from the next message on.
+    #[test]
+    fn msg_031_lim_011_q_1705_a_gm_senders_question_counts_as_class_gm_and_nothing_else_changes() {
+        let question = info("Question");
+        assert_eq!(question.class, MessageClass::Chat);
+        assert_eq!(effective_info(question, false), question);
+        assert_eq!(
+            effective_info(question, true),
+            MessageInfo {
+                class: MessageClass::Gm,
+                ..question
+            }
+        );
+        for info in ClientMessage::IDS
+            .iter()
+            .filter_map(|&id| client_message_info(id))
+            .filter(|info| info.name != "Question")
+        {
+            assert_eq!(effective_info(info, true), info, "{}", info.name);
+            assert_eq!(effective_info(info, false), info, "{}", info.name);
+        }
+
+        let gm_sender = Arc::new(AtomicBool::new(false));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = seen.clone();
+        let mut hook = classify(
+            gm_sender.clone(),
+            Box::new(move |id, info| {
+                record.lock().unwrap().push((id, info.class));
+                PreDecodeDecision::Accept
+            }),
+        );
+        let (chat, report, command) = (info("ChatSend"), info("Report"), info("GmCommand"));
+        assert_eq!(hook(question.id, question), PreDecodeDecision::Accept);
+        gm_sender.store(true, Ordering::Relaxed);
+        for message in [question, chat, report, command] {
+            hook(message.id, message);
+        }
+        gm_sender.store(false, Ordering::Relaxed);
+        hook(question.id, question);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                (question.id, MessageClass::Chat),
+                (question.id, MessageClass::Gm),
+                (chat.id, MessageClass::Chat),
+                (report.id, MessageClass::Chat),
+                (command.id, MessageClass::Gm),
+                (question.id, MessageClass::Chat),
+            ]
+        );
     }
 }

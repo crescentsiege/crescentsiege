@@ -128,6 +128,7 @@ pub struct EffectPreload {
     resolver: Arc<Resolver>,
     /// Each asset ID the preload read and the thread that read it.
     #[cfg(test)]
+    #[cfg(feature = "gpu")]
     reads: Arc<Mutex<Vec<(String, String)>>>,
     load: Option<std::sync::mpsc::Receiver<Result<PreloadedSet>>>,
     set: Option<Arc<PreloadedSet>>,
@@ -182,6 +183,7 @@ impl EffectPreload {
         Ok(Some(Self {
             resolver: Arc::clone(&assets.resolver),
             #[cfg(test)]
+            #[cfg(feature = "gpu")]
             reads,
             load: Some(load),
             set: None,
@@ -265,6 +267,7 @@ impl EffectPreload {
 
     /// Each asset ID the preload read, with the name of the thread that read it.
     #[cfg(test)]
+    #[cfg(feature = "gpu")]
     pub(crate) fn read_threads(&self) -> Vec<(String, String)> {
         lock(&self.reads).clone()
     }
@@ -986,6 +989,7 @@ impl WorldEffects {
     /// The next words of the zone runtime's and the gameplay runtime's client generators (FXR-004's stream 0),
     /// drawn from copies so that the runtimes are left as they were.
     #[cfg(test)]
+    #[cfg(feature = "gpu")]
     pub(crate) fn client_words(&mut self) -> [u32; 2] {
         [
             self.runtime.presentation_random().clone().next(),
@@ -995,6 +999,7 @@ impl WorldEffects {
 
     /// Reserves the next instance serial of the zone runtime, then of the gameplay runtime (FXR-004).
     #[cfg(test)]
+    #[cfg(feature = "gpu")]
     pub(crate) fn reserve_serials(&mut self) -> [u64; 2] {
         [
             self.runtime.reserve_serial().unwrap(),
@@ -1004,6 +1009,7 @@ impl WorldEffects {
 
     /// Every asset the effect library and the pooled loads have read, in order.
     #[cfg(test)]
+    #[cfg(feature = "gpu")]
     pub(crate) fn library_reads(&self) -> Vec<String> {
         lock(&self.library.reads)
             .iter()
@@ -1013,18 +1019,21 @@ impl WorldEffects {
 
     /// The name of the thread that read each asset, in read order.
     #[cfg(test)]
+    #[cfg(feature = "gpu")]
     pub(crate) fn library_read_threads(&self) -> Vec<(String, String)> {
         lock(&self.library.reads).clone()
     }
 
     /// Each pooled load that failed and its error, in the order they were taken.
     #[cfg(test)]
+    #[cfg(feature = "gpu")]
     pub(crate) fn load_errors(&self) -> &[(String, String)] {
         &self.library.load_errors
     }
 
     /// Takes the pool's loads as they finish until none is left, for tests: a host never waits for them.
     #[cfg(test)]
+    #[cfg(feature = "gpu")]
     pub(crate) fn wait_for_loads(&mut self, assets: &mut Assets) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while self.loader.as_ref().is_some_and(|loader| loader.is_loading_any()) {
@@ -1039,6 +1048,7 @@ impl WorldEffects {
 
     /// The elapsed time of a started gameplay effect; `None` while it waits, or once it ended.
     #[cfg(test)]
+    #[cfg(feature = "gpu")]
     pub(in crate::scene) fn gameplay_clock(&mut self, handle: EffectHandle) -> Option<f32> {
         self.gameplay
             .request_mut(handle.serial())
@@ -1048,6 +1058,7 @@ impl WorldEffects {
 
     /// The elapsed time and position of a started point effect; `None` while it waits, or once it ended.
     #[cfg(test)]
+    #[cfg(feature = "gpu")]
     pub(in crate::scene) fn point_state(&mut self, serial: u64) -> Option<(f32, glam::Vec3)> {
         self.runtime
             .request_mut(serial)
@@ -1057,6 +1068,7 @@ impl WorldEffects {
 
     /// The serial and elapsed time of a started status attachment.
     #[cfg(test)]
+    #[cfg(feature = "gpu")]
     pub(in crate::scene) fn status_state(&self, key: (u32, u64, Option<u32>)) -> Option<(u64, f32)> {
         self.status_effects
             .get(&key)
@@ -1066,6 +1078,7 @@ impl WorldEffects {
     /// How many mesh draws the gameplay effects prepare this frame: a mesh part draws only once its mesh is
     /// resident.
     #[cfg(test)]
+    #[cfg(feature = "gpu")]
     pub(in crate::scene) fn gameplay_mesh_draws(&mut self, gpu: &GpuDevice, frame: EffectFrame<'_>) -> usize {
         self.character_batch.primitives.clear();
         self.gameplay

@@ -4,9 +4,16 @@
 # Builds the release files for one platform on a machine of that platform. <platform> is one of:
 #   linux-x86-64   client.linux-x86-64/ and launcher.linux-x86-64/ (the OPS-013 folder packages) and a
 #                  .tar.gz of each, CrescentSiege-<version>-linux-x86-64.AppImage (the launcher, when
-#                  appimagetool is on PATH) and cs-pack-<version>-linux-x86-64.tar.gz.
-#   linux-aarch64  cs-server-<version>-linux-aarch64.tar.gz with cs-server and cs-pack.
+#                  appimagetool is on PATH), and the realm downloads CrescentSiege-<version>-cs-pack-linux-x86-64,
+#                  -cs-server-linux-x86-64 and -client-linux-x86-64 (.tar.gz).
+#   linux-aarch64  the realm downloads CrescentSiege-<version>-cs-pack-linux-aarch64 and
+#                  -cs-server-linux-aarch64 (.tar.gz).
 # windows-x86-64 is built by tools/release/build.ps1.
+#
+# The realm downloads are for people who run their own realm from the release (docs/hosting.md, "Run your own
+# realm from release binaries"). Each one has a folder of the archive's own name at its root, holding the program
+# (or, for -client-, the client.<platform> folder package unchanged), LICENSE-APACHE, LICENSE-MIT and a README.txt
+# made from tools/release/README.<tool>.txt.
 #
 # The version is the programs' crate version (tools/release/version.sh). Before building anything, the script
 # fails unless that version is newer than the last published one in tools/release/published-version
@@ -105,6 +112,20 @@ ship() {
   strip --strip-debug "$2"
 }
 
+# realm_download <tool> <files...>: CrescentSiege-<version>-<tool>-<platform>.tar.gz with the files, the
+# licences and README.txt from README.<tool>.txt in a folder of the same name. Directories are copied whole.
+realm_download() {
+  local tool=$1 name="CrescentSiege-$version-$1-$platform"
+  shift
+  rm -rf -- "${work:?}/$name"
+  mkdir -p -- "$work/$name"
+  cp -R -- "$@" "$work/$name/"
+  cp -- LICENSE-APACHE LICENSE-MIT "$work/$name/"
+  sed -e "s/@VERSION@/$version/g" -e "s/@PLATFORM@/$platform/g" -e "s/@PACKAGE@/client.$platform/g" \
+    "$here/README.$tool.txt" > "$work/$name/README.txt"
+  archive "$work" "$name" "$out/$name.tar.gz"
+}
+
 # package_toml <folder> <name>: the OPS-013 descriptor, every file a raw client asset.
 package_toml() {
   cat > "$1/package.toml" <<EOF
@@ -146,13 +167,16 @@ EOF
 }
 
 build_linux_x86_64() {
-  cargo build --release --locked -p cs-client -p cs-launcher -p cs-pack
+  cargo build --release --locked -p cs-client -p cs-launcher -p cs-pack -p cs-server
 
   local client="client.$platform" launcher="launcher.$platform"
   local appimage="CrescentSiege-$version-$platform.AppImage"
-  local pack="cs-pack-$version-$platform"
+  local tool
   rm -rf -- "${out:?}/$client" "${out:?}/$launcher" "$out/$client-$version.tar.gz" \
-    "$out/$launcher-$version.tar.gz" "$out/$appimage" "$out/$pack.tar.gz" "$out/SHA256SUMS"
+    "$out/$launcher-$version.tar.gz" "$out/$appimage" "$out/SHA256SUMS"
+  for tool in cs-pack cs-server client; do
+    rm -f -- "$out/CrescentSiege-$version-$tool-$platform.tar.gz"
+  done
 
   # client.<platform>: bin/cs-client, the formats it prints, and package.toml (PKG-062, OPS-013). The client
   # loads nothing else beside its executable; portable.toml is the player's own choice.
@@ -203,22 +227,24 @@ EOF
   package_toml "$out/$launcher" "$launcher"
   archive "$out" "$launcher" "$out/$launcher-$version.tar.gz"
 
-  mkdir -p -- "$work/$pack"
-  install -m 0755 "$bin/cs-pack" "$work/$pack/cs-pack"
-  cp -- LICENSE-APACHE LICENSE-MIT "$work/$pack/"
-  archive "$work" "$pack" "$out/$pack.tar.gz"
+  realm_download cs-pack "$bin/cs-pack"
+  # The starter configuration, and the systemd units and backup rotation of the hosting guide.
+  realm_download cs-server "$bin/cs-server" deploy/server.example.toml deploy/systemd deploy/backup-rotate.sh
+  # The same client package as client.<platform>-<version>.tar.gz, for a realm's own build host.
+  realm_download client "$out/$client"
 }
 
 build_linux_aarch64() {
   cargo build --release --locked -p cs-server -p cs-pack
 
-  local server="cs-server-$version-$platform"
-  rm -f -- "$out/$server.tar.gz" "$out/SHA256SUMS"
-  mkdir -p -- "$work/$server"
-  install -m 0755 "$bin/cs-server" "$work/$server/cs-server"
-  install -m 0755 "$bin/cs-pack" "$work/$server/cs-pack"
-  cp -- LICENSE-APACHE LICENSE-MIT "$work/$server/"
-  archive "$work" "$server" "$out/$server.tar.gz"
+  local tool
+  rm -f -- "$out/SHA256SUMS"
+  for tool in cs-pack cs-server; do
+    rm -f -- "$out/CrescentSiege-$version-$tool-$platform.tar.gz"
+  done
+  realm_download cs-pack "$bin/cs-pack"
+  # The starter configuration, and the systemd units and backup rotation of the hosting guide.
+  realm_download cs-server "$bin/cs-server" deploy/server.example.toml deploy/systemd deploy/backup-rotate.sh
 }
 
 case $platform in

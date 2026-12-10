@@ -1136,6 +1136,7 @@ impl Character {
 
     /// The entity's pulse clock (ITM-087).
     #[cfg(test)]
+    #[cfg(feature = "gpu")]
     pub(super) fn pulse(&self) -> PulseClock {
         self.pulse
     }
@@ -1468,6 +1469,7 @@ impl Character {
 
     /// Whether a weapon glow is attached to one of the character's plugs.
     #[cfg(test)]
+    #[cfg(feature = "gpu")]
     pub(crate) fn has_attached_glow(&self) -> bool {
         self.plugs
             .iter()
@@ -1631,6 +1633,7 @@ impl Character {
 
     /// How many random words each instance of the character's attached effect plugs has drawn, in attachment order.
     #[cfg(test)]
+    #[cfg(feature = "gpu")]
     pub(crate) fn effect_plug_random_draws(&self) -> Vec<u64> {
         self.world_effect
             .iter()
@@ -2014,6 +2017,7 @@ impl Character {
     }
 
     #[cfg(test)]
+    #[cfg(feature = "gpu")]
     pub(crate) fn scene_plug_joint(&self, slot: &str) -> Option<usize> {
         self.plugs
             .iter()
@@ -2187,6 +2191,7 @@ impl Character {
 
     /// Each cloak's simulation generator (ENG-100's cloak stream), in plug order.
     #[cfg(test)]
+    #[cfg(feature = "gpu")]
     pub(crate) fn cloak_randoms(&self) -> Vec<Pcg32> {
         self.plugs
             .iter()

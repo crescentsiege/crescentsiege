@@ -624,7 +624,7 @@ groups = [
 ]
 "#;
 
-#[cfg(feature = "dev")]
+#[cfg(all(feature = "dev", feature = "gpu"))]
 #[test]
 fn t_ref_01_t_gst_16_create_screenshot_replays_actions_and_sequence_holds_state() {
     use std::{ffi::OsString, fs, process::ExitCode};
@@ -1136,7 +1136,7 @@ fn t_gst_12_request_and_each_stub_result() {
     }
 }
 
-#[cfg(feature = "dev")]
+#[cfg(all(feature = "dev", feature = "gpu"))]
 #[test]
 fn t_gst_11_preview_and_synthetic_dressing() {
     use std::fs;

@@ -150,6 +150,7 @@ impl Geometry {
     }
 
     #[cfg(test)]
+    #[cfg(feature = "gpu")]
     pub(super) fn opacity(&self) -> f32 {
         self.opacity
     }
@@ -221,6 +222,7 @@ impl Geometry {
 
     /// The sway generator (ENG-100's sway stream) as it stands.
     #[cfg(test)]
+    #[cfg(feature = "gpu")]
     pub(crate) fn sway_random(&self) -> &Pcg32 {
         &self.sway_random
     }

@@ -929,6 +929,7 @@ fn draw_options_preview(
 }
 
 #[cfg(all(test, feature = "dev"))]
+#[cfg(feature = "gpu")]
 mod tests;
 
 /// Releases every unreferenced asset manager entry at once, ignoring keep times (ENG-075 step 3, ENG-076); a host

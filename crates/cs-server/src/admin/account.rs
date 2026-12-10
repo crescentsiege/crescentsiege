@@ -43,7 +43,10 @@ pub fn create_with_password(
         account_id = account.id.as_u64(),
         account = %account.name,
         time = %ctx.now_rfc3339(),
-        "created account via admin CLI"
+        uid = ctx.path.uid(),
+        pid = ctx.path.pid(),
+        "created account via {}",
+        ctx.path
     );
     writeln!(out, "created account id={} name={}", account.id, account.name)?;
     Ok(account)
@@ -216,7 +219,10 @@ pub fn set_password_to(
         account_id = account.id.as_u64(),
         account = %account.name,
         time = %ctx.now_rfc3339(),
-        "updated account password via admin CLI"
+        uid = ctx.path.uid(),
+        pid = ctx.path.pid(),
+        "updated account password via {}",
+        ctx.path
     );
     writeln!(
         out,
@@ -243,7 +249,8 @@ pub fn ban(
         None => None,
     };
 
-    ctx.storage.ban_account(account.id, until, reason)?;
+    // GM-012: the ban is kept in the ban history with the operator as its author.
+    super::moderation::ban(ctx, account.id, Some((until, reason)))?;
     let until_display = until.map_or_else(|| "permanent".to_owned(), format_unix_utc);
     info!(
         event = "account_ban",
@@ -253,7 +260,10 @@ pub fn ban(
         until = %until_display,
         reason = reason.unwrap_or(""),
         time = %format_unix_utc(now),
-        "banned account via admin CLI"
+        uid = ctx.path.uid(),
+        pid = ctx.path.pid(),
+        "banned account via {}",
+        ctx.path
     );
     writeln!(
         out,
@@ -267,14 +277,17 @@ pub fn ban(
 pub fn unban(ctx: &AdminContext, name: &str, out: &mut impl Write) -> Result<(), AdminError> {
     let account = find_account(ctx, name)?;
     let now = ctx.clock.now_unix_secs();
-    ctx.storage.unban_account(account.id)?;
+    super::moderation::ban(ctx, account.id, None)?;
     info!(
         event = "account_unban",
         account_id = account.id.as_u64(),
         account = %account.name,
         ip = %last_ip(&account),
         time = %format_unix_utc(now),
-        "unbanned account via admin CLI"
+        uid = ctx.path.uid(),
+        pid = ctx.path.pid(),
+        "unbanned account via {}",
+        ctx.path
     );
     writeln!(out, "unbanned account id={} name={}", account.id, account.name)?;
     Ok(())
@@ -296,7 +309,10 @@ pub fn set_gm(ctx: &AdminContext, name: &str, level: u8, out: &mut impl Write) -
         old_level,
         new_level = gm_level.as_u8(),
         time = %format_unix_utc(now),
-        "changed account GM level via admin CLI"
+        uid = ctx.path.uid(),
+        pid = ctx.path.pid(),
+        "changed account GM level via {}",
+        ctx.path
     );
     writeln!(
         out,

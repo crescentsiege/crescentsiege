@@ -371,8 +371,9 @@ pub(crate) struct HostedWorld {
     pub(crate) gm_shutdown: watch::Sender<ShutdownState>,
     address: SocketAddr,
     population: Arc<Population>,
-    /// The world's status (SRV-001): the configured one, which a test may change while the
-    /// server runs, so that a ticket issued before the change can be redeemed after it (SES-006).
+    /// The world's status (SRV-001): the configured one at start, which `cs-server world status`
+    /// changes while the server runs, until the next restart (SRV-031, Q-1695). Only new
+    /// selections (SES-006) and entries (SES-001) read it; characters already in stay.
     status: StdMutex<WorldStatus>,
 }
 
@@ -388,10 +389,12 @@ impl HostedWorld {
         *self.status.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Changes the world's status while the server runs.
-    #[cfg(feature = "test-hooks")]
-    pub(crate) fn set_status_for_test(&self, status: WorldStatus) {
-        *self.status.lock().unwrap_or_else(PoisonError::into_inner) = status;
+    /// Changes the world's status while the server runs (SRV-031) and returns the one before.
+    pub(crate) fn set_status(&self, status: WorldStatus) -> WorldStatus {
+        std::mem::replace(
+            &mut *self.status.lock().unwrap_or_else(PoisonError::into_inner),
+            status,
+        )
     }
 
     /// Characters admitted to this world's zones (SRV-030 status hook).
@@ -435,6 +438,8 @@ struct Service {
     extensions: crate::extensions::ExtensionRegistry,
     /// LIM-011 (Q-1402): false when `[limits] chat_rate` is 0.
     chat_bucket: bool,
+    /// OPS-033: the audit files the daily pass prunes, with `[log] dir` set.
+    audit_files: Option<crate::logging::AuditFiles>,
     /// The war tick runs only from [`Network::war_tick_for_test`].
     #[cfg(feature = "test-hooks")]
     manual_war_ticks: bool,
@@ -625,6 +630,7 @@ impl Network {
                     reason: error.to_string(),
                 })?;
             info!(world = world.id, seed, "world simulation seed");
+            let mutes = world_data.simulation.wars.mute_book(world.id);
             let world = Arc::new(HostedWorld {
                 status: StdMutex::new(world.status),
                 config: world,
@@ -634,7 +640,7 @@ impl Network {
                     &clock,
                 ),
                 clock,
-                chat: chat::WorldChat::new(settings.limits.config().chat_duplicate_window),
+                chat: chat::WorldChat::new(settings.limits.config().chat_duplicate_window, mutes),
                 gm_shutdown: gm_shutdown.clone(),
                 address,
                 population,
@@ -652,6 +658,8 @@ impl Network {
             binder.raw_accepts(local_addr),
         ));
         let maintenance = settings.limits.spawn_maintenance()?;
+        let mut world_data = world_data;
+        world_data.bans = Some(login.bans.clone());
         let service = Arc::new(Service {
             login,
             hello: settings.hello,
@@ -666,6 +674,7 @@ impl Network {
             limits: settings.limits,
             extensions: config.extensions.clone(),
             chat_bucket: settings.chat_bucket,
+            audit_files: config.log.audit().files,
             #[cfg(feature = "test-hooks")]
             manual_war_ticks: config.manual_war_ticks_for_test,
         });
@@ -717,15 +726,11 @@ impl Network {
             .map(|world| world.population.fill_for_test())
     }
 
-    /// Changes the status of world `id` while the server runs; `false` when it is not hosted.
+    /// Changes the status of world `id` while the server runs, as `cs-server world status` does
+    /// (SRV-031); `false` when it is not hosted.
     #[cfg(feature = "test-hooks")]
     pub(crate) fn set_world_status_for_test(&self, id: WorldId, status: WorldStatus) -> bool {
-        self.service
-            .worlds
-            .iter()
-            .find(|world| world.config.id == id)
-            .map(|world| world.set_status_for_test(status))
-            .is_some()
+        crate::ops::live::set_world_status(&self.service.worlds, id, status).is_ok()
     }
 
     /// Hosted worlds, for the status line (SRV-030 hook).
@@ -982,8 +987,8 @@ async fn serve_all(
     let mut boards = interval_at(Instant::now() + board_settings.sweep, board_settings.sweep);
     boards.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut next_prune = Instant::now();
-    // ISV-110: the item log's daily pass, in bounded batches on a task of its own.
-    let mut item_log_prune: Option<JoinHandle<()>> = None;
+    // ISV-110, CHA-004, OPS-033: the daily pass, in bounded batches on a task of its own.
+    let mut daily_pass: Option<JoinHandle<()>> = None;
     while !workers.is_empty() {
         tokio::select! {
             _ = audit.tick() => {
@@ -997,10 +1002,17 @@ async fn serve_all(
                         crate::login::now() - i64::from(mall_days) * cs_storage::SECS_PER_DAY,
                     )).is_ok();
                     // A pass still deleting a large backlog goes on; the next starts after it.
-                    if item_log_prune.as_ref().is_none_or(JoinHandle::is_finished) {
-                        item_log_prune = Some(tokio::spawn(
-                            crate::retention::daily_item_log_pass(service.storage.clone(), cutoff)
-                                .with_current_subscriber(),
+                    if daily_pass.as_ref().is_none_or(JoinHandle::is_finished) {
+                        let pass = crate::retention::DailyPass {
+                            item_log_before: cutoff,
+                            social_pending_before: crate::retention::social_pending_cutoff(
+                                crate::login::now(),
+                                service.world_data.social_pending_days,
+                            ),
+                            audit: service.audit_files.clone(),
+                        };
+                        daily_pass = Some(tokio::spawn(
+                            crate::retention::daily_pass(service.storage.clone(), pass).with_current_subscriber(),
                         ));
                     }
                     if mall_prune
@@ -1047,8 +1059,8 @@ async fn serve_all(
         }
     }
     // The pass holds a storage handle; stop it so storage can drain and close.
-    if let Some(prune) = item_log_prune {
-        prune.abort();
+    if let Some(pass) = daily_pass {
+        pass.abort();
     }
     supervisor.shutdown().await;
     finish_checkpoints.send_replace(true);

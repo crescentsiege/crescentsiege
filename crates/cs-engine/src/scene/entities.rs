@@ -1611,4 +1611,5 @@ pub(super) fn character_culling(
 }
 
 #[cfg(test)]
+#[cfg(feature = "gpu")]
 mod tests;

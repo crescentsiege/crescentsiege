@@ -175,7 +175,7 @@ impl TicketStore {
     /// The world role can then claim the account from the session registry.
     /// Recent used and expired records are retained for diagnostics within capacity.
     pub fn consume(&self, ticket: impl AsRef<[u8]>, ip: IpAddr) -> Result<AccountId, TicketError> {
-        self.consume_checked(ticket.as_ref(), ip, None)
+        self.consume_checked(ticket.as_ref(), ip, None, true)
     }
 
     pub(crate) fn consume_in_world(
@@ -184,7 +184,19 @@ impl TicketStore {
         ip: IpAddr,
         world: WorldId,
     ) -> Result<AccountId, TicketError> {
-        self.consume_checked(ticket, ip, Some(world))
+        self.consume_checked(ticket, ip, Some(world), true)
+    }
+
+    /// The account a ticket for `world` from `ip` belongs to, as [`Self::consume_in_world`]
+    /// checks it, leaving the ticket unused: a world closed to the account refuses it, and the
+    /// ticket stays valid for when the world opens (SES-001, SES-006, Q-1695).
+    pub(crate) fn peek_in_world(
+        &self,
+        ticket: &[u8],
+        ip: IpAddr,
+        world: WorldId,
+    ) -> Result<AccountId, TicketError> {
+        self.consume_checked(ticket, ip, Some(world), false)
     }
 
     fn consume_checked(
@@ -192,6 +204,7 @@ impl TicketStore {
         ticket: &[u8],
         ip: IpAddr,
         world: Option<WorldId>,
+        consume: bool,
     ) -> Result<AccountId, TicketError> {
         let key = <&Token>::try_from(ticket).map_err(|_| TicketError::Forged)?;
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
@@ -206,6 +219,9 @@ impl TicketStore {
         }
         if world.is_some_and(|world| world != live.world) {
             return Err(TicketError::WrongWorld);
+        }
+        if !consume {
+            return Ok(live.handoff.account);
         }
         let ticket = entries.remove_live(key).ok_or(TicketError::Forged)?;
         entries.retire(*key, TicketError::Used, now);
@@ -285,5 +301,41 @@ mod tests {
             tickets.consume_in_world(&late, client, 2),
             Err(TicketError::Expired)
         );
+    }
+
+    /// SES-001, SES-006 (Q-1695): a closed world looks at a ticket without using it. The check
+    /// refuses what redemption refuses, leaves the ticket and the account's reservation as they
+    /// were, and the ticket is still redeemed once afterwards.
+    #[tokio::test(start_paused = true)]
+    async fn ses_001_a_closed_world_checks_a_ticket_without_using_it() {
+        let registry = Arc::new(SessionRegistry::default());
+        let tickets = TicketStore::new(30, 8);
+        let client: IpAddr = "203.0.113.30".parse().unwrap();
+        let account = AccountId(90);
+        let Ok(lease) = registry.claim(account).await else {
+            panic!("the account has no other session");
+        };
+        lease.activate();
+        let ticket = tickets.issue(&lease, client, 1).unwrap();
+
+        assert_eq!(
+            tickets.peek_in_world(&ticket, client, 2),
+            Err(TicketError::WrongWorld)
+        );
+        assert_eq!(
+            tickets.peek_in_world(&ticket, "203.0.113.31".parse().unwrap(), 1),
+            Err(TicketError::WrongIp)
+        );
+        assert_eq!(
+            tickets.peek_in_world(&[3; 32], client, 1),
+            Err(TicketError::Forged)
+        );
+        for _ in 0..2 {
+            assert_eq!(tickets.peek_in_world(&ticket, client, 1), Ok(account));
+        }
+        // Still out: the account stays reserved for the world.
+        assert!(registry.claim(account).await.is_err());
+        assert_eq!(tickets.consume_in_world(&ticket, client, 1), Ok(account));
+        assert_eq!(tickets.peek_in_world(&ticket, client, 1), Err(TicketError::Used));
     }
 }

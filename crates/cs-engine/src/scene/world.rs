@@ -1917,6 +1917,7 @@ mod tests {
     // T-SET-06 (SET-022, WRN-001): a view-distance change in the current zone sets the far plane
     // of the next prepared frame to the new value × the zone's view factor, truncated to whole
     // metres, × the weather visibility; the frame prepared before the change keeps the old one.
+    #[cfg(feature = "gpu")]
     #[test]
     fn t_set_06_view_distance_change_sets_the_far_plane_of_the_next_frame() {
         use std::sync::Arc;
@@ -1993,10 +1994,12 @@ mod tests {
     /// ENG-056, ENG-075: zone textures that cannot load do not stop the zone entry, which fails only for its
     /// zone, terrain and environment assets (ZON-091). Each draws its stand-in: REN-024's pass-through, as
     /// cs-render's materials draw a failed texture.
+    #[cfg(feature = "gpu")]
     const ENTRY_SIZE: PixelSize = PixelSize::new(64, 48);
 
     /// The synthetic release `generate` writes, mounted with headless caches. The folder lives as long as the
     /// returned guard.
+    #[cfg(feature = "gpu")]
     fn fixture_assets(
         generate: impl FnOnce(&std::path::Path),
     ) -> (tempfile::TempDir, Assets, cs_render::RenderOptions) {
@@ -2028,6 +2031,7 @@ mod tests {
     }
 
     /// Enters the release's zone row 1 as the world does.
+    #[cfg(feature = "gpu")]
     fn enter_zone_one(assets: &mut Assets, options: cs_render::RenderOptions) -> (WorldScene, Camera) {
         let zones = zones_for_release(&assets.resolver, &assets.profile)
             .unwrap()
@@ -2053,6 +2057,7 @@ mod tests {
     }
 
     /// A draw of `scene` that only prepares draw data, as the world's F9 does (ENG-012), from `camera`.
+    #[cfg(feature = "gpu")]
     fn draw_only(scene: &mut WorldScene, assets: &Assets, camera: &mut Camera) {
         let frame = WorldFrame {
             draw_only: true,
@@ -2067,6 +2072,7 @@ mod tests {
 
     /// ENG-012 (Q-1642): the environment draws its random numbers in the zone's update (F6.4) only. The draw (F9)
     /// draws none, even from a camera the update did not see, where the weather's particles would respawn.
+    #[cfg(feature = "gpu")]
     #[test]
     fn eng_012_the_draw_draws_no_environment_random_numbers() {
         let (_folder, mut assets, options) = fixture_assets(|root| {
@@ -2096,6 +2102,7 @@ mod tests {
 
     /// What `read` gives of zone row 1's state after its update (F6.4) with the camera at `updated`, and after a
     /// draw that only prepares draw data (F9) from a camera at `drawn`, handed `elapsed` (ENG-012).
+    #[cfg(feature = "gpu")]
     fn update_then_draw<T>(
         updated: Vec3,
         drawn: Vec3,
@@ -2129,11 +2136,14 @@ mod tests {
     }
 
     // Away from the synthetic zone's lights and areas; and inside area 1 and light 1's range.
+    #[cfg(feature = "gpu")]
     const OUTSIDE: Vec3 = Vec3::new(28.0, 5.0, 4.0);
+    #[cfg(feature = "gpu")]
     const INSIDE: Vec3 = Vec3::new(5.9, 3.0, 5.9);
 
     /// ENG-012 (Q-1642), WRN-060: the zone's light slots follow the update's camera (F6.4); the draw (F9) leaves them,
     /// even from a camera in the lights' range.
+    #[cfg(feature = "gpu")]
     #[test]
     fn eng_012_the_draw_updates_no_light_slots() {
         let slots = |scene: &WorldScene| {
@@ -2158,6 +2168,7 @@ mod tests {
 
     /// ENG-012 (Q-1642): area membership follows the update's camera (F6.4); the draw (F9) leaves it, even from a
     /// camera inside an area.
+    #[cfg(feature = "gpu")]
     #[test]
     fn eng_012_the_draw_updates_no_areas() {
         let areas = |scene: &WorldScene| format!("{:?}", scene.zone.areas);
@@ -2167,6 +2178,7 @@ mod tests {
 
     /// ENG-012 (Q-1642): the birds fly in the update (F6.4); a draw (F9) advances them by no time, even when handed
     /// an elapsed time.
+    #[cfg(feature = "gpu")]
     #[test]
     fn eng_012_the_draw_advances_no_birds() {
         let birds = |scene: &WorldScene| {
@@ -2181,6 +2193,7 @@ mod tests {
     /// environment's stars and weather particles, the zone's effect runtimes (FXR-004's client generator, stream 0),
     /// the birds (stream 2⁶³ + 5, two words for each of a bird's four rates) and the placed objects' sway (stream
     /// 2⁶³ + 8). The same seed draws the same; another seed draws otherwise.
+    #[cfg(feature = "gpu")]
     #[test]
     fn t_eng_03_the_world_scene_draws_from_the_presentation_seed() {
         let draws = |seed| {
@@ -2237,6 +2250,7 @@ mod tests {
     /// ENG-100 (Q-1688): a shape shown outside a zone's placed objects (an entity object or a preview) sways on
     /// the sway stream (2⁶³ + 8) seeded with the assets' presentation seed; a fixed view draws every frame from the
     /// stream's start and leaves it unadvanced.
+    #[cfg(feature = "gpu")]
     #[test]
     fn eng_100_shape_sway_draws_from_the_sway_stream() {
         use crate::scene::{
@@ -2284,6 +2298,7 @@ mod tests {
     /// FXR-004 (Q-1688): the zone and gameplay effect runtimes count instance serials on the run's one counter,
     /// which a zone load never resets: across both runtimes, a change of zone that loads a new zone and a return
     /// to the first zone, no serial repeats.
+    #[cfg(feature = "gpu")]
     #[test]
     fn fxr_004_effect_serials_never_repeat_across_runtimes_and_zones() {
         let (_folder, mut assets, options) = fixture_assets(|root| {
@@ -2338,6 +2353,7 @@ mod tests {
     }
 
     /// A mesh cache with the release's colour pipeline that reads through `loader`.
+    #[cfg(feature = "gpu")]
     fn mesh_cache(
         assets: &Assets,
         loader: impl Fn(&cs_pack_core::AssetId) -> std::result::Result<Vec<u8>, String> + Send + Sync + 'static,
@@ -2351,6 +2367,7 @@ mod tests {
         .unwrap()
     }
 
+    #[cfg(feature = "gpu")]
     #[test]
     fn eng_056_zone_entry_with_textures_that_cannot_load_draws_their_stand_ins() {
         use cs_render::{LoadState, TextureAsset, TextureCache, material::MaterialTexture};
@@ -2393,6 +2410,7 @@ mod tests {
     /// ENG-056, ENG-075: zone meshes that cannot load (the objects' shapes, the row's preloads, the object
     /// effects' parts) do not stop the zone entry, which fails only for its zone, terrain and environment assets
     /// (ZON-091). Each draws nothing, the mesh stand-in.
+    #[cfg(feature = "gpu")]
     #[test]
     fn eng_056_zone_entry_with_meshes_that_cannot_load_draws_nothing_for_them() {
         use cs_render::MeshLoadState;
@@ -2422,6 +2440,7 @@ mod tests {
     /// mesh and frame texture are still queued starts without the frame thread waiting for them; the old path
     /// waited for each, up to `LOAD_TIMEOUT` (30 s). Meanwhile its mesh part draws nothing and its frames show
     /// TEX-014's placeholder; the per-frame uploads (REN-003) make them resident once read.
+    #[cfg(feature = "gpu")]
     #[test]
     fn eng_071_an_effect_first_used_in_play_does_not_wait_for_its_queued_assets() {
         use std::sync::{Arc, RwLock};
@@ -2553,6 +2572,7 @@ mod tests {
     /// (ENG-066: `apply_video_settings`' `upload_textures`), the scene's streamed meshes and textures
     /// (`upload_pending`) and the entities' uploads all pending, one frame writes no more than the budget; before,
     /// each path and each cache had the whole budget. Every load still finishes over later frames.
+    #[cfg(feature = "gpu")]
     #[test]
     fn ren_003_one_frame_with_a_quality_reload_and_streamed_loads_uploads_at_most_the_budget() {
         use std::sync::Arc;
@@ -2661,6 +2681,7 @@ mod tests {
     /// budget, so it may write more than REN-003's budget and never more than its own; and its first job is written
     /// even when it alone exceeds that budget. A frame in play keeps REN-003's budget. The front end's UI cache and
     /// the world's caches uploading in one frame draw from that one budget together (Q-1650).
+    #[cfg(feature = "gpu")]
     #[test]
     fn eng_048_a_loading_frame_uploads_within_its_own_budget_and_always_its_first_job() {
         use std::sync::Arc;
@@ -2813,6 +2834,7 @@ mod tests {
     /// A front end's UI texture cache and a world's assets, each with work waiting to upload: a UI texture, a world
     /// texture and a decoded world mesh (ENG-121, Q-1653). Returns the fixture folder, the assets, the UI cache, the
     /// handles that keep the loads alive, and a second mesh, not yet requested.
+    #[cfg(feature = "gpu")]
     #[allow(clippy::type_complexity)]
     fn caches_with_pending_uploads() -> (
         tempfile::TempDir,
@@ -2883,6 +2905,7 @@ mod tests {
 
     /// ENG-121, Q-1653: the world's pending upload bytes are one total across its caches, a decoded mesh's bytes
     /// included, and the window host's figure adds the UI texture cache's to it.
+    #[cfg(feature = "gpu")]
     #[test]
     fn eng_121_pending_upload_bytes_are_the_sum_across_the_caches() {
         let (_folder, assets, ui, held, _) = caches_with_pending_uploads();
@@ -2897,6 +2920,7 @@ mod tests {
     /// ENG-121, ENG-048, Q-1653: the budget a frame's uploads hand back (Assets::frame_upload) counts every byte the
     /// frame uploaded, one total: the UI texture cache's uploads, the world's texture and mesh uploads within the
     /// frame's budget, and a blocking mesh load's uploads outside it. Only the budgeted part is spent of the budget.
+    #[cfg(feature = "gpu")]
     #[test]
     fn eng_121_the_frames_upload_total_counts_both_caches_and_the_meshes() {
         use cs_render::resources::UploadBudget;
@@ -2936,6 +2960,7 @@ mod tests {
     /// ENG-041 with FXR-100 (each asset once): the scene keeps the effect library it read on first use. Starting the
     /// same effect again, a point effect and the shake's asset lookup read neither the effect table nor a bundle
     /// again; before, each start read the table and every `preload` row's asset once more on the frame thread.
+    #[cfg(feature = "gpu")]
     #[test]
     fn eng_041_starting_an_effect_again_reads_the_effect_library_once() {
         use cs_world::effects::{
@@ -3002,19 +3027,27 @@ mod tests {
     }
 
     /// Row 1 of the capture assets' effect table: its bundle and its mesh part's mesh, and its sound.
+    #[cfg(feature = "gpu")]
     const FIRST_USE: u32 = 1;
+    #[cfg(feature = "gpu")]
     const FIRST_USE_BUNDLE: &str = "fx/boards.cseffect";
+    #[cfg(feature = "gpu")]
     const FIRST_USE_MESH: &str = "meshes/shape_banner.glb";
+    #[cfg(feature = "gpu")]
     const FIRST_USE_FRAME: &str = "textures/seq_frame_0.ktx2";
+    #[cfg(feature = "gpu")]
     const FIRST_USE_SOUND: u32 = 11;
 
+    #[cfg(feature = "gpu")]
     struct NoEntities;
+    #[cfg(feature = "gpu")]
     impl cs_world::effects::hit::EffectWorld for NoEntities {
         fn entity(&self, _id: u32) -> Option<cs_world::effects::hit::EffectEntity> {
             None
         }
     }
 
+    #[cfg(feature = "gpu")]
     fn hosted_camera() -> EffectCamera {
         EffectCamera {
             eye: glam::Vec3::new(0.0, 2.0, 6.0),
@@ -3028,6 +3061,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "gpu")]
     fn hosted_frame(camera: &EffectCamera) -> EffectFrame<'_> {
         EffectFrame {
             camera,
@@ -3041,6 +3075,7 @@ mod tests {
 
     /// The capture assets with effect rows 1 and 2 loaded on first use (`preload = false`, FXR-100), mounted for a
     /// host with a worker pool, and zone 1 entered and hosted (ENG-067). The pool lives as long as the returned one.
+    #[cfg(feature = "gpu")]
     fn hosted_effects() -> (
         tempfile::TempDir,
         Assets,
@@ -3052,6 +3087,7 @@ mod tests {
     }
 
     /// [`hosted_effects`] where only the effect rows `first_use` lack `preload`.
+    #[cfg(feature = "gpu")]
     fn hosted_effects_without_preload(
         first_use: &[u32],
     ) -> (
@@ -3080,6 +3116,7 @@ mod tests {
     }
 
     /// Replaces the mesh cache with one whose reads of `mesh` wait until the returned gate's guard is dropped.
+    #[cfg(feature = "gpu")]
     fn gate_mesh(assets: &mut Assets, mesh: &'static str) -> std::sync::Arc<std::sync::RwLock<()>> {
         use std::sync::{Arc, RwLock};
 
@@ -3100,6 +3137,7 @@ mod tests {
 
     /// One world frame of a host, in its order (ENG-011): the frame's uploads, the gameplay effects (F6.5) and then
     /// the zone's effects. Returns the sounds of the gameplay effects that started.
+    #[cfg(feature = "gpu")]
     fn hosted_step(
         scene: &mut WorldScene,
         assets: &mut Assets,
@@ -3125,6 +3163,7 @@ mod tests {
     }
 
     /// Waits until the mesh cache has decoded what it was reading, so that the next frame's uploads make it resident.
+    #[cfg(feature = "gpu")]
     fn wait_for_decode(assets: &mut Assets) {
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while !assets
@@ -3136,6 +3175,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "gpu")]
     fn first_use_request() -> cs_world::effects::request::EffectRequest {
         use cs_world::effects::{
             motion::Motion,
@@ -3155,6 +3195,7 @@ mod tests {
     /// for its mesh. With the mesh resident 3 frames after the call, the call returns its handle at once and with no
     /// sound; frames 1 and 2 neither start nor draw it; on frame 3 it starts, its sound plays (FXR-099), it draws
     /// its mesh part, and its elapsed time is frame 3's step alone.
+    #[cfg(feature = "gpu")]
     #[test]
     fn eng_067_an_effect_first_used_in_play_starts_on_the_frame_its_mesh_is_resident() {
         use cs_render::MeshLoadState;
@@ -3235,6 +3276,7 @@ mod tests {
 
     /// ENG-041, ENG-042 with ENG-067: in a hosted scene the first use of an effect row without `preload` reads its
     /// bundle on a pool worker (`cs-worker-<n>`), never on the calling thread, and the call does not wait for it.
+    #[cfg(feature = "gpu")]
     #[test]
     fn eng_041_a_first_used_effect_bundle_is_read_on_the_pool() {
         use cs_world::effects::request::RequestTuning;
@@ -3277,6 +3319,7 @@ mod tests {
     /// one pool task: it reads the effect table and the bundle on a worker thread, and is ready only once the
     /// bundle's mesh is resident. A scene given it then starts a `preload` row on the call, clock 0 and sound
     /// playing, with no read at all, while a row without `preload` still loads on first use.
+    #[cfg(feature = "gpu")]
     #[test]
     fn eng_067_preload_rows_are_loaded_by_the_end_of_the_zone_entry_loading_screen() {
         use cs_world::effects::request::RequestTuning;
@@ -3354,6 +3397,7 @@ mod tests {
 
     /// ENG-067: a waiting gameplay effect that is stopped never starts, even once its mesh is resident; nor does a
     /// waiting point effect that is stopped, and neither plays a sound.
+    #[cfg(feature = "gpu")]
     #[test]
     fn eng_067_a_waiting_effect_that_is_stopped_never_starts() {
         use cs_render::MeshLoadState;
@@ -3408,6 +3452,7 @@ mod tests {
     /// texture still loading, an effect first used starts on the first frame its mesh is resident, and so do a point
     /// effect, at the position it was moved to while waiting, and a status attachment, each with the serial taken at
     /// its call.
+    #[cfg(feature = "gpu")]
     #[test]
     fn eng_067_textures_not_ready_do_not_delay_the_start() {
         use std::sync::{Arc, RwLock};
@@ -3499,5 +3544,845 @@ mod tests {
         );
         assert_eq!(status_clock, 0.0);
         drop(held);
+    }
+
+    /// The vertex count of the lines `lines` would upload: two per segment.
+    #[cfg(feature = "gpu")]
+    fn line_vertices(lines: &Lines, gpu: &cs_render::GpuDevice) -> Option<u32> {
+        lines.upload(gpu).map(|(_, vertices)| vertices)
+    }
+
+    /// REN-060: the viewer's debug lines are two vertices per segment: twelve edges for a box, a line each way per
+    /// grid step, three edges for each whole triangle of a wire (indexed or not, or only the active indices) and
+    /// one segment for each normal up to the active count. Segments past the byte limit are dropped whole.
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn ren_060_debug_lines_draw_two_vertices_per_segment_within_their_limit() {
+        use cs_formats::mesh::Indices;
+        use glam::Mat4;
+
+        use crate::scene::camera::Aabb;
+
+        let gpu = cs_render::GpuDevice::headless().unwrap();
+        let fresh = || Lines::new(Mat4::IDENTITY, 1 << 20);
+        let drawn = |draw: &dyn Fn(&mut Lines)| {
+            let mut lines = fresh();
+            draw(&mut lines);
+            line_vertices(&lines, &gpu)
+        };
+        assert_eq!(line_vertices(&fresh(), &gpu), None, "no lines, nothing to upload");
+        let unit = Aabb::new(Vec3::ZERO, Vec3::ONE);
+        assert_eq!(
+            drawn(&|lines| lines.bounds(unit)),
+            Some(24),
+            "a box has twelve edges"
+        );
+        assert_eq!(
+            drawn(&|lines| lines.grid(3)),
+            Some(2 * 2 * 7),
+            "a line each way for -3..=3"
+        );
+        assert_eq!(drawn(&|lines| lines.grid(0)), Some(4), "the two axes");
+        assert_eq!(
+            drawn(&|lines| lines.triangle([Vec3::ZERO, Vec3::X, Vec3::Y])),
+            Some(6)
+        );
+
+        let positions: Vec<[f32; 3]> = (0..7).map(|i| [i as f32, (i * i) as f32, 1.0]).collect();
+        let wire = |indices: Indices, active: Option<&[u32]>| {
+            let mut lines = fresh();
+            lines.wire(&positions, &indices, active, Mat4::IDENTITY, None);
+            line_vertices(&lines, &gpu)
+        };
+        assert_eq!(
+            wire(Indices::None, None),
+            Some(12),
+            "seven unindexed vertices are two triangles"
+        );
+        assert_eq!(
+            wire(Indices::U16(vec![0, 1, 2, 3, 4, 9, 4, 5]), None),
+            Some(6),
+            "a triangle with an index out of range and a trailing pair draw nothing"
+        );
+        assert_eq!(wire(Indices::U32(vec![0, 1, 2, 2, 3, 4]), None), Some(12));
+        assert_eq!(
+            wire(Indices::U32(vec![0, 1, 2, 2, 3, 4]), Some(&[4, 5, 6])),
+            Some(6),
+            "the active indices replace the primitive's"
+        );
+        assert_eq!(wire(Indices::U16(Vec::new()), None), None);
+
+        let normals = vec![[0.0, 1.0, 0.0]; 3];
+        let normal_lines = |active| {
+            let mut lines = fresh();
+            lines.normals(&positions[..3], &normals, Mat4::IDENTITY, active, 0.1);
+            line_vertices(&lines, &gpu)
+        };
+        assert_eq!(normal_lines(2), Some(4), "the active vertices only");
+        assert_eq!(normal_lines(10), Some(6), "at most one per vertex");
+        assert_eq!(normal_lines(0), None);
+
+        // 28 bytes a vertex: room for exactly five segments, then one byte short of five.
+        let mut lines = Lines::new(Mat4::IDENTITY, 28 * 2 * 5);
+        lines.bounds(unit);
+        assert_eq!(line_vertices(&lines, &gpu), Some(10));
+        let mut lines = Lines::new(Mat4::IDENTITY, 28 * 2 * 5 - 1);
+        lines.bounds(unit);
+        assert_eq!(line_vertices(&lines, &gpu), Some(8));
+    }
+
+    /// The triangle and vertex counts of every primitive of a mesh asset, as its single-node scene draws them.
+    #[cfg(feature = "gpu")]
+    fn mesh_counts(assets: &Assets, id: &str) -> (usize, usize) {
+        let bytes = assets.read(id, cs_pack_core::AssetKind::Mesh).unwrap();
+        let mesh = cs_formats::mesh::MeshAsset::from_slice(&bytes).unwrap();
+        mesh.meshes().iter().flat_map(|mesh| &mesh.primitives).fold(
+            (0, 0),
+            |(triangles, vertices), primitive| {
+                let indices = match &primitive.indices {
+                    cs_formats::mesh::Indices::None => primitive.positions.len(),
+                    indices => indices.to_u32().len(),
+                };
+                (triangles + indices / 3, vertices + primitive.positions.len())
+            },
+        )
+    }
+
+    /// REN-060: a previewed mesh's debug views each add their own lines: the wireframe three edges per triangle,
+    /// the normals one segment per vertex where the mesh has normals, the bounds one box, and the collision view
+    /// the wire of the collision meshes only, in place of (not as well as) their wireframe.
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn ren_060_mesh_debug_views_draw_their_own_lines() {
+        use crate::scene::{draw::Placement, geometry::Geometry};
+
+        let (_folder, mut assets, _options) = fixture_assets(|root| {
+            cs_testdata::generate(root).unwrap();
+        });
+        let gpu = assets.gpu.clone();
+        let lines = |assets: &Assets, geometry: &mut Geometry, debug: PreviewDebug| {
+            let mut view = View::preview(&Camera::default(), ENTRY_SIZE, Duration::ZERO, debug);
+            view.fixed = true;
+            view.full_detail = true;
+            let mut lines = Lines::new(view.clip(), 1 << 24);
+            geometry
+                .prepare(assets, &view, Placement::default(), None, &mut lines)
+                .unwrap();
+            line_vertices(&lines, &gpu)
+        };
+        let wireframe = PreviewDebug {
+            wireframe: true,
+            ..PreviewDebug::default()
+        };
+        let normals = PreviewDebug {
+            normals: true,
+            ..PreviewDebug::default()
+        };
+        let bounds = PreviewDebug {
+            bounds: true,
+            ..PreviewDebug::default()
+        };
+        let collision = PreviewDebug {
+            collision: true,
+            ..PreviewDebug::default()
+        };
+        let all = PreviewDebug {
+            grid: true,
+            wireframe: true,
+            bounds: true,
+            collision: true,
+            normals: true,
+        };
+
+        let id = "meshes/attrs_pos_norm_uv0.glb";
+        let (triangles, vertices) = mesh_counts(&assets, id);
+        assert!(triangles > 0 && vertices > 0);
+        let mut mesh = Geometry::load(&mut assets, &id.parse().unwrap()).unwrap();
+        assert!(!mesh.is_shape());
+        assert_eq!(lines(&assets, &mut mesh, PreviewDebug::default()), None);
+        let wire = 6 * triangles as u32;
+        assert_eq!(lines(&assets, &mut mesh, wireframe), Some(wire));
+        assert_eq!(lines(&assets, &mut mesh, normals), Some(2 * vertices as u32));
+        assert_eq!(lines(&assets, &mut mesh, bounds), Some(24));
+        assert_eq!(lines(&assets, &mut mesh, collision), None, "no collision meshes");
+        assert_eq!(
+            lines(&assets, &mut mesh, all),
+            Some(wire + 2 * vertices as u32 + 24)
+        );
+
+        let id = "meshes/attrs_pos_only.glb";
+        let (triangles, _) = mesh_counts(&assets, id);
+        let mut unindexed = Geometry::load(&mut assets, &id.parse().unwrap()).unwrap();
+        assert_eq!(lines(&assets, &mut unindexed, normals), None, "no normals");
+        assert_eq!(
+            lines(&assets, &mut unindexed, wireframe),
+            Some(6 * triangles as u32)
+        );
+
+        let id = "meshes/collision_standalone.glb";
+        let (triangles, _) = mesh_counts(&assets, id);
+        let mut solid = Geometry::load(&mut assets, &id.parse().unwrap()).unwrap();
+        let collision_wire = Some(6 * triangles as u32);
+        assert_eq!(lines(&assets, &mut solid, collision), collision_wire);
+        assert_eq!(
+            lines(
+                &assets,
+                &mut solid,
+                PreviewDebug {
+                    wireframe: true,
+                    collision: true,
+                    ..PreviewDebug::default()
+                }
+            ),
+            collision_wire,
+            "drawn once"
+        );
+    }
+
+    /// REN-060: a previewed character's debug views each add their own lines: its parts' wireframe and normals,
+    /// its collision part's wire, and one box around it all, whatever the pose request.
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn ren_060_character_debug_views_draw_their_own_lines() {
+        use crate::scene::{Character, character::PoseRequest};
+
+        let (_folder, mut assets, options) = fixture_assets(|root| {
+            cs_testdata::generate(root).unwrap();
+        });
+        let drawer = CharacterDrawer::with_colour_pipeline(&assets.gpu, options.color_pipeline).unwrap();
+        let id = "characters/hero/hero.cschr".parse().unwrap();
+        let character = Character::load(&mut assets, &id).unwrap();
+        let mut camera = Camera::default();
+        camera.frame_bounds(character.bounds());
+        let mut objects = vec![Object::from(Preview::Character(Box::new(character)))];
+        let lines = |objects: &mut [Object], debug| {
+            let mut view = View::preview(&camera, ENTRY_SIZE, Duration::ZERO, debug);
+            view.fixed = true;
+            view.full_detail = true;
+            let mut lines = Lines::new(view.clip(), 1 << 24);
+            ObjectDraws::prepare(&assets, &drawer, objects, &view, &mut lines, None).unwrap();
+            line_vertices(&lines, &assets.gpu).unwrap_or(0)
+        };
+        let view = |wireframe, normals, bounds, collision| PreviewDebug {
+            grid: false,
+            wireframe,
+            normals,
+            bounds,
+            collision,
+        };
+        assert_eq!(lines(&mut objects, view(false, false, false, false)), 0);
+        assert_eq!(
+            lines(&mut objects, view(false, false, true, false)),
+            24,
+            "one box"
+        );
+        let wire = lines(&mut objects, view(true, false, false, false));
+        let normals = lines(&mut objects, view(false, true, false, false));
+        let collision = lines(&mut objects, view(false, false, false, true));
+        assert!(wire > 0 && wire % 6 == 0, "{wire}");
+        assert!(normals > 0 && normals % 2 == 0, "{normals}");
+        assert!(collision > 0 && collision % 6 == 0, "{collision}");
+        assert_eq!(
+            lines(&mut objects, view(true, true, true, true)),
+            wire + normals + collision + 24
+        );
+        for pose in [PoseRequest::Bind, PoseRequest::Frame { clip: 2, frame: 70.0 }] {
+            objects[0].pose = Some(pose);
+            assert_eq!(
+                lines(&mut objects, view(true, false, true, false)),
+                wire + 24,
+                "{pose:?}"
+            );
+        }
+    }
+
+    /// The viewer's previews: a mesh, a shape or a character, each labelled as such with the bounds of the asset
+    /// it shows; other kinds are refused. The scene renderer draws them over the clear colour, and the debug grid
+    /// with its red x and blue z axes.
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn scene_renderer_draws_previews_and_the_debug_grid() {
+        use cs_pack_core::AssetKind;
+        use cs_render::OffscreenTarget;
+
+        use crate::scene::{Character, SceneRenderer, geometry::Geometry};
+
+        let (_folder, mut assets, options) = fixture_assets(|root| {
+            cs_testdata::generate(root).unwrap();
+        });
+        let mesh = "meshes/indices_u16.glb".parse().unwrap();
+        let shape = "meshes/shape_banner.glb".parse().unwrap();
+        let hero = "characters/hero/hero.cschr".parse().unwrap();
+        let mesh_preview = Preview::load(&mut assets, &mesh, AssetKind::Mesh).unwrap();
+        let shape_preview = Preview::load(&mut assets, &shape, AssetKind::Mesh).unwrap();
+        let hero_preview = Preview::load(&mut assets, &hero, AssetKind::Character).unwrap();
+        assert_eq!(mesh_preview.label(), "mesh");
+        assert_eq!(shape_preview.label(), "shape");
+        assert_eq!(hero_preview.label(), "character");
+        assert_eq!(
+            mesh_preview.bounds(),
+            Geometry::load(&mut assets, &mesh).unwrap().bounds()
+        );
+        assert_eq!(
+            shape_preview.bounds(),
+            Geometry::load(&mut assets, &shape).unwrap().bounds()
+        );
+        assert_eq!(
+            hero_preview.bounds(),
+            Character::load(&mut assets, &hero).unwrap().bounds()
+        );
+        let error = Preview::load(&mut assets, &mesh, AssetKind::Texture).unwrap_err();
+        assert!(error.to_string().contains("cannot be previewed"), "{error}");
+
+        let size = ENTRY_SIZE;
+        let mut renderer = SceneRenderer::new(&assets.gpu, options).unwrap();
+        let mut output = OffscreenTarget::with_device(&assets.gpu, size, options).unwrap();
+        let mut render = |objects: &mut [Object], view: &View, grid: Option<i32>| {
+            let prepared = match grid {
+                Some(grid) => renderer.prepare(size, &assets, objects, view, grid),
+                None => renderer.prepare_lit(size, &assets, objects, view),
+            }
+            .unwrap();
+            output.render(view.clear, |pass| prepared.present(pass)).unwrap();
+            output.read_back().unwrap()
+        };
+        let pixels = |image: &cs_platform::window::RgbaImage| -> Vec<[u8; 4]> {
+            image.rgba.as_chunks::<4>().0.to_vec()
+        };
+        let centre = |image: &cs_platform::window::RgbaImage| {
+            let at = (image.height / 2 * image.width + image.width / 2) as usize;
+            pixels(image)[at]
+        };
+
+        let mut view = View::preview(&Camera::default(), size, Duration::ZERO, PreviewDebug::default());
+        view.fixed = true;
+        view.full_detail = true;
+        let empty = render(&mut [], &view, Some(20));
+        let background = centre(&empty);
+        assert!(
+            pixels(&empty).iter().all(|&pixel| pixel == background),
+            "the clear colour only"
+        );
+        view.debug.grid = true;
+        let grid = pixels(&render(&mut [], &view, Some(20)));
+        let tinted = |pixel: &[u8; 4], channel: usize| {
+            (0..3)
+                .filter(|&other| other != channel)
+                .all(|other| i32::from(pixel[channel]) > i32::from(pixel[other]) + 40)
+        };
+        assert!(grid.iter().any(|pixel| tinted(pixel, 0)), "the red x axis");
+        assert!(grid.iter().any(|pixel| tinted(pixel, 2)), "the blue z axis");
+        assert!(
+            !pixels(&empty)
+                .iter()
+                .any(|pixel| tinted(pixel, 0) || tinted(pixel, 2))
+        );
+        view.debug.grid = false;
+
+        for preview in [mesh_preview, shape_preview, hero_preview] {
+            let label = preview.label();
+            let mut camera = Camera::default();
+            camera.frame_bounds(preview.bounds());
+            let view = View {
+                fixed: true,
+                full_detail: true,
+                ..View::preview(&camera, size, Duration::ZERO, PreviewDebug::default())
+            };
+            let mut objects = [Object::from(preview)];
+            for grid in [Some(0), None] {
+                let image = render(&mut objects, &view, grid);
+                assert_ne!(centre(&image), background, "{label} {grid:?}");
+            }
+        }
+    }
+
+    /// The synthetic hero as a viewer previews it, with its own fixture assets.
+    #[cfg(feature = "gpu")]
+    fn hero_preview() -> (tempfile::TempDir, Assets, crate::scene::Character) {
+        let (folder, mut assets, _options) = fixture_assets(|root| {
+            cs_testdata::generate(root).unwrap();
+        });
+        let id = "characters/hero/hero.cschr".parse().unwrap();
+        let character = crate::scene::Character::load(&mut assets, &id).unwrap();
+        (folder, assets, character)
+    }
+
+    /// The viewer's character controls: play and pause, speed, the main and upper-body clips, scrubbing (held
+    /// inside the clip, and kept when the loop mode changes), parts and plugs by slot and an explicit LOD. A
+    /// scrubbed frame is where playback resumes.
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn character_preview_controls_change_the_playback_and_the_outfit() {
+        use crate::scene::{
+            character::{CharacterAction, LoopMode},
+            draw::Placement,
+        };
+
+        let (_folder, mut assets, mut character) = hero_preview();
+        assert!(character.playing());
+        assert_eq!(character.speed(), 1.0);
+        assert_eq!(character.loop_mode(), LoopMode::Authored);
+        assert_eq!(character.lod_override(), None);
+        assert_eq!((character.main(), character.upper()), (0, None));
+        assert!(character.has_upper());
+        assert!((character.seconds_per_frame() - 1.0 / 30.0).abs() < 1e-6);
+
+        character.apply(&mut assets, CharacterAction::PlayPause).unwrap();
+        assert!(!character.playing());
+        character.apply(&mut assets, CharacterAction::Speed(2.5)).unwrap();
+        assert_eq!(character.speed(), 2.5);
+        character.apply(&mut assets, CharacterAction::Clip(1)).unwrap();
+        assert_eq!(character.main(), 1);
+        assert_eq!(
+            character.main_frame(),
+            (30.0, 0),
+            "the walk starts at its first frame"
+        );
+
+        character
+            .apply(&mut assets, CharacterAction::Scrub(45.0))
+            .unwrap();
+        assert_eq!(character.frame(), 45.0);
+        character
+            .apply(&mut assets, CharacterAction::Scrub(f32::NAN))
+            .unwrap();
+        assert_eq!(character.frame(), 45.0, "a non-finite frame is ignored");
+        character
+            .apply(&mut assets, CharacterAction::Scrub(1_000.0))
+            .unwrap();
+        assert_eq!(character.frame(), 60.0, "held at the clip's end");
+        character
+            .apply(&mut assets, CharacterAction::Scrub(44.0))
+            .unwrap();
+        character
+            .apply(&mut assets, CharacterAction::Loop(LoopMode::Once))
+            .unwrap();
+        assert_eq!(character.loop_mode(), LoopMode::Once);
+        assert_eq!(character.frame(), 44.0, "the loop mode keeps the frame");
+
+        // Resuming plays on from the scrubbed frame.
+        character.apply(&mut assets, CharacterAction::PlayPause).unwrap();
+        let view = View::preview(
+            &Camera::default(),
+            ENTRY_SIZE,
+            Duration::ZERO,
+            PreviewDebug::default(),
+        );
+        character
+            .update_preview(&assets, &view, Placement::default(), Duration::ZERO)
+            .unwrap();
+        let (frame, loops) = character.main_frame();
+        assert!((frame - 44.0).abs() < 0.01 && loops == 0, "{frame} {loops}");
+
+        character.apply(&mut assets, CharacterAction::Upper(3)).unwrap();
+        assert_eq!(character.upper(), Some(3));
+        assert_eq!(character.main(), 1, "the main clip plays on below");
+
+        character
+            .apply(&mut assets, CharacterAction::Lod(Some(3)))
+            .unwrap();
+        assert_eq!(character.lod_override(), Some(3));
+        assert!(
+            character
+                .apply(&mut assets, CharacterAction::Lod(Some(4)))
+                .is_err()
+        );
+        assert_eq!(character.lod_override(), Some(3), "a refused LOD changes nothing");
+        character.apply(&mut assets, CharacterAction::Lod(None)).unwrap();
+        assert_eq!(character.lod_override(), None);
+
+        let plug = |character: &crate::scene::Character| {
+            character
+                .plug_slots()
+                .find(|(slot, _)| *slot == "right_hand")
+                .and_then(|(_, plug)| plug)
+                .map(|(_, enabled)| enabled)
+        };
+        assert_eq!(plug(&character), Some(true));
+        let disable = CharacterAction::Plug {
+            slot: "right_hand".into(),
+            enabled: false,
+        };
+        character.apply(&mut assets, disable).unwrap();
+        assert_eq!(plug(&character), Some(false));
+        let error = character
+            .apply(
+                &mut assets,
+                CharacterAction::Plug {
+                    slot: "nowhere".into(),
+                    enabled: true,
+                },
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("no plug in nowhere"), "{error}");
+
+        let head: cs_pack_core::AssetId = "characters/hero/head.part.glb".parse().unwrap();
+        let part = |character: &crate::scene::Character| {
+            character
+                .part_slots()
+                .find(|(slot, _)| *slot == "head")
+                .and_then(|(_, id)| id.cloned())
+        };
+        assert_eq!(part(&character), Some(head.clone()));
+        let dressed = character.bounds();
+        character
+            .apply(
+                &mut assets,
+                CharacterAction::Part {
+                    slot: "head".into(),
+                    id: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(part(&character), None);
+        assert_ne!(character.bounds(), dressed, "the bounds follow the parts worn");
+        character
+            .apply(
+                &mut assets,
+                CharacterAction::Part {
+                    slot: "head".into(),
+                    id: Some(head.clone()),
+                },
+            )
+            .unwrap();
+        assert_eq!(part(&character), Some(head.clone()));
+        assert_eq!(character.bounds(), dressed);
+        let error = character
+            .apply(
+                &mut assets,
+                CharacterAction::Part {
+                    slot: "tail".into(),
+                    id: Some(head),
+                },
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("unknown part slot tail"), "{error}");
+    }
+
+    /// A clip started for locomotion once holds at its end, where it is finished; the same clip looping never is. The
+    /// motion height is the look's height scaled with the descriptor, or the skeleton's own.
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn character_locomotion_and_motion_dimensions() {
+        let (_folder, assets, mut character) = hero_preview();
+        // Ticks of a 30 Hz update; the first one of a clip blends in.
+        let tick = |character: &mut crate::scene::Character, ticks, speed| {
+            for _ in 0..ticks {
+                character.advance_locomotion(1.0 / 30.0, speed).unwrap();
+            }
+        };
+        character.locomotion(1, true).unwrap();
+        assert_eq!(character.main(), 1);
+        assert!(!character.locomotion_finished());
+        tick(&mut character, 15, 1.0);
+        assert!(!character.locomotion_finished(), "half way through the walk");
+        tick(&mut character, 60, 1.0);
+        assert!(character.locomotion_finished());
+        assert_eq!(character.main_frame().0, 60.0, "held at the walk's end");
+        assert_eq!(character.speed(), 1.0);
+
+        character.locomotion(1, false).unwrap();
+        tick(&mut character, 90, 2.0);
+        assert_eq!(character.speed(), 2.0);
+        assert!(
+            !character.locomotion_finished(),
+            "the same walk looping never finishes"
+        );
+        let (frame, loops) = character.main_frame();
+        assert!((30.0..60.0).contains(&frame) && loops > 0, "{frame} {loops}");
+
+        // The synthetic hero's descriptor scales y by 1.1.
+        let (height, radius) = character.motion_dimensions();
+        assert!(height > 0.0 && radius > 0.0);
+        assert_eq!(character.motion_height(None), height);
+        assert!((character.motion_height(Some(2.0)) - 2.2).abs() < 1e-6);
+        let model = character.model_root_height().unwrap();
+        assert!((character.root_height().unwrap() - model * 1.1).abs() < 1e-6);
+
+        // CHR-051: the benchmark draws to the farthest LOD threshold of row 0 that any worn part has geometry
+        // for (all four, through the lower part), at the hero's widest horizontal scale.
+        let fov = 0.8;
+        let expected = 16.0 * 1.05 * (radius / 1.1) / fov;
+        let distance = character.benchmark_draw_distance(&assets, fov);
+        assert!(
+            (distance - expected).abs() < 1e-4 * expected,
+            "{distance} {expected}"
+        );
+    }
+
+    /// A capture pose names its clip by index or name (the first clip by default) and its frame, or the frame
+    /// `seconds` into the clip held at its end; a clip or frame outside the table is refused. With playback it
+    /// starts the clip at exactly that frame, except a clip with no rate, which holds the frame as a still pose.
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn character_capture_poses_select_and_start_their_frames() {
+        use crate::capture::model::{ClipRef, Play};
+        use crate::scene::character::{AnimationSource, PoseRequest};
+
+        let (_folder, assets, mut character) = hero_preview();
+        let pose = |character: &mut crate::scene::Character, clip: Option<ClipRef>, frame, seconds, play| {
+            character
+                .capture_pose(clip.as_ref(), frame, seconds, play)
+                .map_err(|error| error.to_string())
+        };
+        let frame = |request| match request {
+            Ok(PoseRequest::Frame { clip, frame }) => (clip, frame),
+            other => panic!("not a frame pose: {other:?}"),
+        };
+        assert_eq!(frame(pose(&mut character, None, None, 0.0, None)), (0, 0.0));
+        assert_eq!(
+            frame(pose(
+                &mut character,
+                Some(ClipRef::Name("walk".into())),
+                None,
+                0.5,
+                None
+            )),
+            (1, 45.0)
+        );
+        assert_eq!(
+            frame(pose(&mut character, Some(ClipRef::Index(1)), None, 100.0, None)),
+            (1, 60.0),
+            "held at the clip's end"
+        );
+        assert_eq!(
+            frame(pose(
+                &mut character,
+                Some(ClipRef::Index(2)),
+                Some(70.0),
+                9.0,
+                None
+            )),
+            (2, 70.0),
+            "an explicit frame wins"
+        );
+        for (clip, at, message) in [
+            (Some(ClipRef::Name("swim".into())), None, "unknown clip swim"),
+            (Some(ClipRef::Index(6)), None, "clip index 6 is out of range"),
+            (Some(ClipRef::Index(1)), Some(61.0), "frame 61 is outside clip 1"),
+            (Some(ClipRef::Index(1)), Some(f32::NAN), "is outside clip 1"),
+        ] {
+            let error = pose(&mut character, clip, at, 0.0, None).unwrap_err();
+            assert!(error.contains(message), "{error}");
+        }
+
+        let started = pose(
+            &mut character,
+            Some(ClipRef::Index(2)),
+            Some(70.0),
+            0.0,
+            Some(Play::Once),
+        );
+        assert!(matches!(started, Ok(PoseRequest::CapturePlayback)), "{started:?}");
+        assert_eq!((character.main(), character.main_frame()), (2, (70.0, 0)));
+        // A clip with no rate stays a still frame pose.
+        let still = pose(
+            &mut character,
+            Some(ClipRef::Name("pose_rest".into())),
+            None,
+            0.0,
+            Some(Play::Loop),
+        );
+        assert!(
+            matches!(still, Ok(PoseRequest::Frame { clip: 5, frame: 0.0 })),
+            "{still:?}"
+        );
+
+        let id = "characters/hero/hero.cschr".parse().unwrap();
+        let descriptor = crate::scene::Character::read_descriptor(&assets, &id).unwrap();
+        let source = AnimationSource::load(&assets.resolver, &assets.profile, &descriptor).unwrap();
+        let runtime = source
+            .capture_playback(Some(&ClipRef::Name("walk".into())), Some(52.5), Play::Loop)
+            .unwrap()
+            .unwrap();
+        assert_eq!((runtime.main().clip, runtime.main().frame), (1, 52.5));
+        assert!(
+            source
+                .capture_playback(Some(&ClipRef::Index(5)), None, Play::Once)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            source
+                .capture_playback(Some(&ClipRef::Index(9)), None, Play::Once)
+                .is_err()
+        );
+    }
+
+    /// T-MESH-06 (CHR-031): a capture's plug positions are every enabled mesh plug's vertices posed at the
+    /// requested clip and frame, through the character's placement.
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn t_mesh_06_plug_positions_follow_the_pose_and_the_placement() {
+        use crate::capture::model::ClipRef;
+        use crate::scene::{character::CharacterAction, draw::Placement};
+
+        let (_folder, mut assets, mut character) = hero_preview();
+        let attack = ClipRef::Name("attack".into());
+        let blade = |character: &crate::scene::Character, placement, clip: &ClipRef, frame| {
+            character
+                .plug_positions(placement, Some(clip), Some(frame))
+                .unwrap()
+                .into_iter()
+                .find(|(slot, _)| slot == "right_hand")
+                .map(|(_, positions)| positions)
+        };
+        let at_rest = blade(&character, Placement::default(), &attack, 60.0).unwrap();
+        assert!(!at_rest.is_empty());
+        let struck = blade(&character, Placement::default(), &attack, 74.0).unwrap();
+        assert_ne!(struck, at_rest, "the blade follows the pose");
+
+        let offset = Vec3::new(10.0, -2.0, 4.0);
+        let moved = blade(
+            &character,
+            Placement {
+                position: offset,
+                ..Placement::default()
+            },
+            &attack,
+            74.0,
+        )
+        .unwrap();
+        for (moved, struck) in moved.iter().zip(&struck) {
+            assert!((*moved - (*struck + offset)).length() < 1e-4);
+        }
+        let turned = blade(
+            &character,
+            Placement {
+                heading: std::f32::consts::FRAC_PI_2,
+                ..Placement::default()
+            },
+            &attack,
+            74.0,
+        )
+        .unwrap();
+        let rotation = glam::Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        for (turned, struck) in turned.iter().zip(&struck) {
+            assert!((*turned - rotation * *struck).length() < 1e-4);
+        }
+
+        assert!(
+            character
+                .plug_positions(Placement::default(), Some(&attack), Some(91.0))
+                .is_err()
+        );
+        character
+            .apply(
+                &mut assets,
+                CharacterAction::Plug {
+                    slot: "right_hand".into(),
+                    enabled: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            blade(&character, Placement::default(), &attack, 74.0),
+            None,
+            "disabled"
+        );
+    }
+
+    /// An identical benchmark crowd shares one animation source and draws from one shared pose; the benchmark's
+    /// CPU timings count each skinned character and report every stage by name, without GPU times.
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn benchmark_crowds_share_one_animation_source() {
+        use cs_render::timing::FrameTimer;
+
+        use crate::scene::{Character, CpuTimings};
+
+        let (_folder, mut assets, options) = fixture_assets(|root| {
+            cs_testdata::generate(root).unwrap();
+        });
+        let id = "characters/hero/hero.cschr".parse().unwrap();
+        let (one, source) = Character::load_benchmark_crowd(&mut assets, &id, 1).unwrap();
+        assert_eq!(one.len(), 1);
+        let each = std::sync::Arc::strong_count(&source) - 1;
+        assert!(each >= 1, "each character holds the source");
+        drop(one);
+        assert_eq!(std::sync::Arc::strong_count(&source), 1);
+        let (mut crowd, source) = Character::load_benchmark_crowd(&mut assets, &id, 3).unwrap();
+        assert_eq!(crowd.len(), 3);
+        assert_eq!(
+            std::sync::Arc::strong_count(&source),
+            1 + 3 * each,
+            "one source for all"
+        );
+        assert!(crowd.iter().all(|object| object.preview.label() == "character"));
+
+        let drawer = CharacterDrawer::with_colour_pipeline(&assets.gpu, options.color_pipeline).unwrap();
+        let mut camera = Camera::default();
+        camera.frame_bounds(crowd[0].preview.bounds());
+        let view = View {
+            fixed: true,
+            full_detail: true,
+            ..View::preview(&camera, ENTRY_SIZE, Duration::ZERO, PreviewDebug::default())
+        };
+        let mut playback = source.benchmark_playback().unwrap();
+        let mut timer = FrameTimer::new(&assets.gpu);
+        let cpu = CpuTimings::new(true);
+        let mut lines = Lines::new(view.clip(), 1 << 20);
+        ObjectDraws::prepare(
+            &assets,
+            &drawer,
+            &mut crowd,
+            &view,
+            &mut lines,
+            Some(&mut BenchFrame {
+                timer: &mut timer,
+                cpu: &cpu,
+                pose: Some(playback.advance(Duration::from_millis(100)).unwrap()),
+            }),
+        )
+        .unwrap();
+        assert_eq!(cpu.skinned(), 3, "one skinned body each");
+        let passes: Vec<_> = cpu.passes().collect();
+        let names: Vec<_> = passes.iter().map(|pass| pass.name).collect();
+        assert_eq!(
+            names,
+            [
+                "CameraCrowd",
+                "WorldPrepare",
+                "CharacterLod",
+                "Animation",
+                "CloakUpdate",
+                "SkinPrepare",
+                "SkinSubmit",
+                "AttachmentPrep",
+                "PlugPrep",
+                "TrailSample",
+                "CloakGeometry",
+                "DrawSubmit",
+                "ScenePrepare",
+                "FrameSubmit",
+            ]
+        );
+        assert!(
+            passes
+                .iter()
+                .all(|pass| pass.gpu_ms.is_none() && pass.cpu_ms >= 0.0)
+        );
+    }
+
+    /// T-REF-01 (REF-019): a captured character's current clip restarts at its loop phase, the fraction of its
+    /// period; a fraction outside (0, 1) leaves the clip where it is.
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn t_ref_01_a_characters_clip_starts_at_its_loop_phase() {
+        let (_folder, _assets, mut character) = hero_preview();
+        character.phase_capture_loop(0.5).unwrap();
+        let (frame, loops) = character.main_frame();
+        assert!((frame - 15.0).abs() < 1e-3 && loops == 0, "{frame} {loops}");
+        character.phase_capture_loop(0.25).unwrap();
+        let (frame, loops) = character.main_frame();
+        assert!((frame - 7.5).abs() < 1e-3 && loops == 0, "{frame} {loops}");
+        for fraction in [0.0, 1.0, f64::NAN] {
+            character.phase_capture_loop(fraction).unwrap();
+            assert_eq!(character.main_frame().0, frame, "{fraction}");
+        }
+        character.locomotion(1, false).unwrap();
+        character.phase_capture_loop(0.5).unwrap();
+        assert_eq!(character.main(), 1);
+        assert!((character.main_frame().0 - 45.0).abs() < 1e-3);
     }
 }

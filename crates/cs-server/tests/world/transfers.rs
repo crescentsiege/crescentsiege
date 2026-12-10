@@ -805,6 +805,8 @@ async fn t_isv_10_t_isv_13_trade_rolls_back_then_commits_while_zone_keeps_tickin
         audit(&pair.path),
         [
             ("trade_out".into(), 0, pair.a_id.0 as i64, pair.b_id.0 as i64),
+            ("trade_in".into(), 0, pair.a_id.0 as i64, pair.b_id.0 as i64),
+            ("trade_out".into(), 10, pair.b_id.0 as i64, pair.a_id.0 as i64),
             ("trade_in".into(), 10, pair.b_id.0 as i64, pair.a_id.0 as i64),
         ]
     );
@@ -849,7 +851,9 @@ async fn t_isv_10_trade_disconnect_before_commit_and_crash_after_commit() {
     pair.server.shutdown().await.unwrap();
 
     assert_holdings(&db, ids, (90, 85), (2, 8));
-    assert_eq!(audit(&pair.path).len(), 2);
+    // ISV-110 (Q-1700): the committed trade's two transfers, each a `trade_out` and a `trade_in`.
+    let kinds: Vec<String> = audit(&pair.path).into_iter().map(|row| row.0).collect();
+    assert_eq!(kinds, ["trade_out", "trade_in", "trade_out", "trade_in"]);
 }
 
 #[tokio::test]

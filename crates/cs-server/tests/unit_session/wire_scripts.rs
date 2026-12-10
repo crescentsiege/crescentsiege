@@ -388,20 +388,37 @@ fn variant_seeds() -> Vec<VariantSeed> {
             frames: vec![vec!["HelloReject", BYE], vec![OK, "LoginOk"]],
             answers: vec!["HelloReject(Maintenance)", "Disconnect(Maintenance)"],
         },
-        // SES-005, SES-006, SES-001 (Q-1693): a world in maintenance is listed so, refuses the
-        // selection of an account with GM level 0 with `Disconnect { maintenance }` and no ticket,
-        // and refuses the world role.
+        // SES-005, SES-006 (Q-1693), SES-001 (Q-1695): a world in maintenance is listed so and
+        // refuses the selection of an account with GM level 0 with `Disconnect { maintenance }`
+        // and no ticket. Its world role accepts `Hello` and decides after `Ticket`, and the
+        // ticket the client never got is no ticket.
         VariantSeed {
-            frames: vec![vec![OK, "LoginOk", "ServerList", BYE], vec!["HelloReject", BYE]],
+            frames: vec![vec![OK, "LoginOk", "ServerList", BYE], vec![OK, BYE]],
             ..ticket_then_world(
                 WireFlags::WORLD_MAINTENANCE,
                 "variant_world_maintenance",
                 0,
-                vec!["HelloReject", BYE],
+                vec![OK, BYE],
                 vec![
                     "ServerList(1 Maintenance Low)",
                     "Disconnect(Maintenance)",
-                    "HelloReject(Maintenance)",
+                    "Disconnect(Kicked)",
+                ],
+            )
+        },
+        // SES-001, SES-006, SRV-031 (Q-1695): a world put in maintenance after its ticket was
+        // issued accepts the world `Hello`, then answers the ticket of an account with GM level
+        // 0 with `Disconnect { maintenance }`.
+        VariantSeed {
+            switch_at: 4,
+            ..ticket_then_world(
+                WireFlags::SWITCH_WORLD_MAINTENANCE,
+                "variant_world_maintenance_after_ticket",
+                0,
+                vec![OK, BYE],
+                vec![
+                    "ServerList(1 Open Low)",
+                    "Disconnect(Other)",
                     "Disconnect(Maintenance)",
                 ],
             )
@@ -430,9 +447,9 @@ fn variant_seeds() -> Vec<VariantSeed> {
             answers: vec!["ServerList(1 Locked Low)"],
         },
         // SES-006 (Q-1693): a locked world refuses the selection of an account with GM level 0
-        // with `Disconnect { maintenance }` and no ticket; its world role still says `HelloOk`
-        // (SES-001 refuses only `maintenance` and `full` there), and the ticket the client never
-        // got is no ticket.
+        // with `Disconnect { maintenance }` and no ticket; its world role says `HelloOk` and
+        // decides after `Ticket` (SES-001, Q-1695), and the ticket the client never got is no
+        // ticket.
         VariantSeed {
             frames: vec![vec![OK, "LoginOk", "ServerList", BYE], vec![OK, BYE]],
             ..ticket_then_world(

@@ -1,36 +1,50 @@
-use std::{
-    f64::consts::{FRAC_PI_2, FRAC_PI_4, TAU},
-    sync::mpsc,
-    time::Duration,
-};
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, TAU};
+#[cfg(feature = "gpu")]
+use std::{sync::mpsc, time::Duration};
 
+#[cfg(feature = "gpu")]
 use cs_formats::character::{
     Channel, ChannelKeys, Clip, ClipTable, Joint, JointTransform, Skeleton, Timeline,
     descriptor::Layers,
     part::{PartData, PartJoint, PartPrimitive},
     plug::{JointRef, Plug},
 };
+#[cfg(feature = "gpu")]
 use cs_formats::gltf::{AccessorData, AccessorSpec, ElementType, GlbBuilder, Mesh, Node, Primitive, Scene};
+#[cfg(feature = "gpu")]
 use cs_formats::mesh::Indices;
+#[cfg(feature = "gpu")]
 use cs_platform::window::PixelSize;
+#[cfg(feature = "gpu")]
 use cs_world::{
     animation::{Animation, Playback, Pose},
     character_runtime::lod::LodSelection,
 };
+#[cfg(feature = "gpu")]
 use glam::{Vec2, Vec4};
 
 use super::*;
+#[cfg(feature = "gpu")]
 use crate::character::{CharacterState, GpuCharacterPart, PartDraw, PlugDraw, PlugMesh};
+#[cfg(feature = "gpu")]
 use crate::material::MaterialDefaults;
+#[cfg(feature = "gpu")]
 use crate::passes::{ClassicRenderer, PassSettings};
+#[cfg(feature = "gpu")]
 use crate::shading::{Camera, Fog, FogMeasure, FogMode, LightingSettings, Scene as RenderScene};
+#[cfg(feature = "gpu")]
 use crate::testing::{assert_matches, cpu_reference as cpu};
+#[cfg(feature = "gpu")]
 use crate::{ColourPipeline, MeshCache, OffscreenTarget, RenderOptions, RgbaImage};
 
+#[cfg(feature = "gpu")]
 const WAIT: Duration = Duration::from_secs(20);
 const POSITION: Vec3 = Vec3::new(5.0, 2.0, -4.0);
+#[cfg(feature = "gpu")]
 const LOD0: [[f32; 3]; 3] = [[-1.4, 0.8, -1.2], [-0.6, 0.8, -1.19], [-1.1, 1.15, -0.65]];
+#[cfg(feature = "gpu")]
 const LOD2: [[f32; 3]; 3] = [[-0.91, 0.86, 0.21], [0.6, 0.77, 0.24], [-0.11, 1.27, 1.31]];
+#[cfg(feature = "gpu")]
 const PLUG: [[f32; 3]; 3] = [[-0.4, 0.8, -1.09], [0.39, 0.77, -1.11], [0.08, 1.07, -0.43]];
 
 fn caster() -> ShadowCaster {
@@ -134,6 +148,7 @@ fn t_ent_17_sun_angle_folds_before_clamping() {
     }
 }
 
+#[cfg(feature = "gpu")]
 fn read_mask(gpu: &GpuDevice, shadow: &ShadowDraw) -> RgbaImage {
     let texture = shadow.textures.first.as_ref().unwrap().view.texture();
     let size = texture.size();
@@ -182,6 +197,7 @@ fn read_mask(gpu: &GpuDevice, shadow: &ShadowDraw) -> RgbaImage {
     }
 }
 
+#[cfg(feature = "gpu")]
 fn part(gpu: &GpuDevice) -> GpuCharacterPart {
     let mut part = PartData::new(vec![PartJoint {
         name: None,
@@ -202,6 +218,7 @@ fn part(gpu: &GpuDevice) -> GpuCharacterPart {
     GpuCharacterPart::new(gpu, &part).unwrap()
 }
 
+#[cfg(feature = "gpu")]
 fn plug(gpu: &GpuDevice) -> (Plug, PlugMesh) {
     let mut builder = GlbBuilder::new();
     let position = builder
@@ -244,6 +261,7 @@ fn plug(gpu: &GpuDevice) -> (Plug, PlugMesh) {
     (plug, PlugMesh::new(handle, 0))
 }
 
+#[cfg(feature = "gpu")]
 struct Fixture<'a> {
     drawer: &'a CharacterDrawer,
     part: GpuCharacterPart,
@@ -251,6 +269,7 @@ struct Fixture<'a> {
     plug_mesh: PlugMesh,
 }
 
+#[cfg(feature = "gpu")]
 impl Fixture<'_> {
     fn prepare(&mut self, caster: ShadowCaster, settings: ShadowSettings, pose: &Pose) -> Option<ShadowDraw> {
         let projection = ShadowProjection::new(settings, caster)?;
@@ -293,6 +312,7 @@ impl Fixture<'_> {
     }
 }
 
+#[cfg(feature = "gpu")]
 fn with_fixture(run: impl FnOnce(&GpuDevice, &mut Fixture<'_>, &mut Animation<'_>)) {
     let gpu = GpuDevice::headless().unwrap();
     let drawer = CharacterDrawer::new(&gpu).unwrap();
@@ -335,6 +355,7 @@ fn with_fixture(run: impl FnOnce(&GpuDevice, &mut Fixture<'_>, &mut Animation<'_
     run(&gpu, &mut fixture, &mut animation);
 }
 
+#[cfg(feature = "gpu")]
 // Reference for mask coverage, using explicitly projected texel positions and a scalar edge test.
 fn reference_mask(
     size: u16,
@@ -381,6 +402,7 @@ fn reference_mask(
     }
 }
 
+#[cfg(feature = "gpu")]
 #[test]
 fn t_ent_17_lod_cutoff_pose_and_plug() {
     with_fixture(|gpu, fixture, animation| {
@@ -433,6 +455,7 @@ fn t_ent_17_lod_cutoff_pose_and_plug() {
     });
 }
 
+#[cfg(feature = "gpu")]
 #[test]
 fn t_ent_17_large_split_triangle_mask_uses_unscaled_geometry() {
     with_fixture(|gpu, fixture, animation| {
@@ -458,6 +481,7 @@ fn t_ent_17_large_split_triangle_mask_uses_unscaled_geometry() {
     });
 }
 
+#[cfg(feature = "gpu")]
 #[test]
 fn t_ent_17_vertex_mask_uses_leading_corners_and_excludes_edges() {
     with_fixture(|gpu, fixture, animation| {
@@ -514,6 +538,7 @@ fn t_ent_17_vertex_mask_uses_leading_corners_and_excludes_edges() {
     });
 }
 
+#[cfg(feature = "gpu")]
 #[test]
 fn t_ent_17_point_only_attachment_can_populate_the_mask() {
     use crate::character::PrimitiveDraw;
@@ -571,6 +596,7 @@ fn t_ent_17_point_only_attachment_can_populate_the_mask() {
     });
 }
 
+#[cfg(feature = "gpu")]
 #[test]
 fn t_ent_17_clamped_sun_and_mask_scale() {
     with_fixture(|gpu, fixture, animation| {
@@ -602,6 +628,7 @@ fn t_ent_17_clamped_sun_and_mask_scale() {
     });
 }
 
+#[cfg(feature = "gpu")]
 #[test]
 fn t_ent_17_quad_on_flat_and_sloped_ground_opacity_fog_and_filter() {
     with_fixture(|gpu, fixture, animation| {
@@ -739,6 +766,7 @@ fn t_ent_17_quad_on_flat_and_sloped_ground_opacity_fog_and_filter() {
     });
 }
 
+#[cfg(feature = "gpu")]
 #[test]
 fn t_ent_17_sorted_at_the_caster_and_depth_test_without_writes() {
     with_fixture(|gpu, fixture, animation| {

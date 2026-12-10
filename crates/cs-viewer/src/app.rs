@@ -825,6 +825,7 @@ fn draw_preview(
 }
 
 #[cfg(test)]
+#[cfg(feature = "gpu")]
 mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;

@@ -1348,3 +1348,64 @@ async fn t_css_10_one_social_update_per_tick() {
     }
     f.world.harness.shutdown().await.unwrap();
 }
+
+/// CSS-160 (T-CSS-18): `clan disband` and `clan restore` need level 3. A restore brings back a
+/// disbanded clan with its chief alone, refused while the chief is in another clan
+/// (`AlreadyInClan`) and for a name with no disbanded clan (`NotFound`); the chief is told.
+#[tokio::test]
+async fn css_160_gm_restore_brings_back_a_disbanded_clan_with_its_chief_alone() {
+    let _timed = Timed::start("css_160_restore");
+    let f = Social::launch(
+        social(""),
+        &[
+            ("Alice", 1, 1),
+            ("Bobby", 1, 1),
+            ("Carol", 1, 1),
+            ("Gamer", 1, 1),
+            ("Admin", 1, 1),
+        ],
+        |db, ids| {
+            seed_clan(db, &ids[..2], "Red");
+            seed_clan(db, &ids[2..3], "Green");
+            seed_gm(db, "Gamer", GmLevel::GameMaster);
+            seed_gm(db, "Admin", GmLevel::Administrator);
+        },
+    )
+    .await;
+    let (mut alice, _) = f.enter(0).await;
+    let (mut gamer, _) = f.enter(3).await;
+    let (mut admin, _) = f.enter(4).await;
+    let api = f.clans();
+
+    assert!(!gm_reply(&mut gamer, "clan disband Red").await.ok);
+    gm(&mut admin, "clan disband Red").await;
+    assert!(api.membership(f.ids[0]).is_none());
+    assert!(!gm_reply(&mut gamer, "clan restore Red").await.ok);
+    for (line, refusal) in [
+        ("clan restore Nobody", "NotFound"),
+        ("clan restore Green", "NotFound"),
+    ] {
+        let reply = gm_reply(&mut admin, line).await;
+        assert!(!reply.ok && reply.text.contains(refusal), "{line}: {reply:?}");
+    }
+    gm(&mut admin, "clan add Green Alice").await;
+    let reply = gm_reply(&mut admin, "clan restore Red").await;
+    assert!(!reply.ok && reply.text.contains("AlreadyInClan"), "{reply:?}");
+    gm(&mut admin, "clan remove Alice").await;
+    assert!(api.membership(f.ids[0]).is_none());
+
+    let text = gm(&mut admin, "clan restore Red").await;
+    let chief = api.membership(f.ids[0]).expect("chief restored");
+    assert_eq!(text, format!("restored clan {}", chief.clan));
+    assert!(api.membership(f.ids[1]).is_none());
+    f.receive(&mut alice, |message| match message {
+        ServerMessage::ClanInfo(info) if info.clan.as_ref().is_some_and(|clan| clan.name == "Red") => {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    let reply = gm_reply(&mut admin, "clan restore Red").await;
+    assert!(!reply.ok && reply.text.contains("NotFound"), "{reply:?}");
+    f.world.harness.shutdown().await.unwrap();
+}

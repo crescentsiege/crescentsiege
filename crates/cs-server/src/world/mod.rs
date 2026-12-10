@@ -32,10 +32,15 @@ pub(crate) struct WorldData {
     pub(crate) clock: clock::Settings,
     pub(crate) schedule_rows: Option<Arc<cs_formats::table::Table>>,
     pub(crate) script_log_days: i64,
+    /// OPS-033: `social.pending_days`, how long a `social_pending` row waits for its character.
+    pub(crate) social_pending_days: i64,
     pub(crate) maps: Arc<ZoneMaps>,
     pub(crate) simulation: Arc<Simulation>,
     /// GM-002 (Q-1350): `hud.coords.z_sign`, the sign of z as the HUD shows it (specs/29 HUD-013).
     pub(crate) z_sign: f32,
+    /// ACC-006, GM-010: where a GM's ban tells the account's sessions to check it; set when the
+    /// network starts.
+    pub(crate) bans: Option<tokio::sync::broadcast::Sender<crate::login::BanEvent>>,
     starts: BTreeMap<u8, Start>,
 }
 
@@ -108,9 +113,11 @@ impl WorldData {
             clock: clock::Settings::load(content)?,
             schedule_rows: content.tables.get("schedules").cloned(),
             script_log_days: content.profile.int("events.log_days").unwrap_or(90),
+            social_pending_days: content.profile.int("social.pending_days").unwrap_or(30),
             maps: Arc::new(zone::load(content)?),
             simulation: Arc::new(Simulation::new(content, config, stats, wars, storage)?),
             z_sign: z_sign(&content.profile),
+            bans: None,
             starts,
         })
     }

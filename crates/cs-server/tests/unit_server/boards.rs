@@ -1016,3 +1016,130 @@ async fn t_msg_80_board_and_scene_message_orders_match_the_notes() {
     drop((owner, buyer, pauper, barred));
     world.end().await;
 }
+
+/// BLS-006 with ISV-075, ISV-076 and ISV-121 (the in-process port of the exchange in the
+/// acceptance suite's `t_bls_04`): a board trade between characters in different zones opens on
+/// the owner's answer; each zone keeps authority over its own side, the asker's money and the
+/// owner's split stack are exchanged when both have decided, both are sent the trade's
+/// `InventoryUpdate` and `TradeState { none, done }`, and both sides are saved.
+#[tokio::test]
+async fn bls_006_a_remote_board_trade_across_zones_exchanges_items_and_money() {
+    use cs_bot::proto::{ItemCode, MoneyMove, MoneyPlace, Pos, TradeOffer, TradeReason};
+
+    let _timed = Timed::start("bls_006_remote_exchange");
+    let content = board_content().file(
+        "tables/items.toml",
+        "[[row]]\nid = 2001\nname = 'items.ration'\nstack_max = 8\n",
+    );
+    let world = World::start(content).await;
+    let owner_id = world
+        .player(
+            Seed::new("Owner")
+                .money(100)
+                .items(vec![instance(1, 0, 351, 2001, 3)]),
+        )
+        .await;
+    let buyer_id = world
+        .player(Seed {
+            zone: 2,
+            ..Seed::new("Buyer").money(50)
+        })
+        .await;
+    let (mut owner, owner_entity, _) = world.join("Owner", owner_id).await;
+    let (mut buyer, buyer_entity, _) = world.join("Buyer", buyer_id).await;
+    let state = |reason: Option<TradeReason>| {
+        move |message: ServerMessage| match message {
+            ServerMessage::TradeState(state) if state.reason == reason => Some(state.state),
+            _ => None,
+        }
+    };
+
+    assert_eq!(
+        exchange(&mut owner, owner_entity, register(1, "Ration", "", 20), 1).await,
+        [
+            "update Fee Some(93)",
+            "list open=false page=0/1 npc=false",
+            "result 1 Ok"
+        ]
+    );
+    let post = first_page(&mut buyer, buyer_entity, 1).await[0].post;
+    assert_eq!(
+        exchange(&mut buyer, buyer_entity, trade(2, post, 9), 2).await,
+        ["update Fee Some(41)", "trade Waiting", "result 2 Ok"]
+    );
+    let asked = message(&mut owner, |message| match message {
+        ServerMessage::TradeAsked(asked) => Some(asked),
+        _ => None,
+    })
+    .await;
+    assert_eq!((asked.from, asked.name.as_str()), (buyer_entity, "Buyer"));
+    owner.answer_trade(true).unwrap();
+    assert_eq!(message(&mut owner, state(None)).await, TradePhase::Open);
+    assert_eq!(message(&mut buyer, state(None)).await, TradePhase::Open);
+
+    // The owner offers 2 of its 3, the buyer 12 of its 41.
+    owner
+        .offer_trade(TradeOffer {
+            seq: 2,
+            at: Pos { area: 1, index: 0 },
+            serial: 351,
+            count: 2,
+        })
+        .unwrap();
+    let offered = message(&mut owner, |message| match message {
+        ServerMessage::ItemResult(result) if result.seq == 2 => Some(result.code),
+        _ => None,
+    })
+    .await;
+    assert_eq!(offered, ItemCode::Ok);
+    buyer
+        .move_money(MoneyMove {
+            seq: 3,
+            from: MoneyPlace::Carried,
+            to: MoneyPlace::Trade,
+            amount: 12,
+        })
+        .unwrap();
+    let moved = message(&mut buyer, |message| match message {
+        ServerMessage::ItemResult(result) if result.seq == 3 => Some(result.code),
+        _ => None,
+    })
+    .await;
+    assert_eq!(moved, ItemCode::Ok);
+    owner.decide_trade().unwrap();
+    buyer.decide_trade().unwrap();
+    for (bot, money) in [(&mut owner, 93 + 12), (&mut buyer, 41 - 12)] {
+        let update = message(bot, |message| match message {
+            ServerMessage::InventoryUpdate(update) if update.reason == InventoryReason::Trade => Some(update),
+            _ => None,
+        })
+        .await;
+        assert_eq!(update.money, Some(money));
+        assert_eq!(
+            message(bot, state(Some(TradeReason::Done))).await,
+            TradePhase::None
+        );
+    }
+
+    // Both zones' sides are saved: the owner keeps 1 of serial 351 and the money; the buyer has
+    // the 2 under a new serial.
+    let saved_owner = world.saved(owner_id).await;
+    assert_eq!(saved_owner.money, 105);
+    let kept: Vec<_> = saved_owner
+        .inventory
+        .iter()
+        .map(|slot| (slot.item.serial, slot.item.item, slot.item.count))
+        .collect();
+    assert_eq!(kept, [(351, 2001, 1)]);
+    let saved_buyer = world.saved(buyer_id).await;
+    assert_eq!(saved_buyer.money, 29);
+    let received: Vec<_> = saved_buyer
+        .inventory
+        .iter()
+        .map(|slot| (slot.item.item, slot.item.count))
+        .collect();
+    assert_eq!(received, [(2001, 2)]);
+    assert!(saved_buyer.inventory.iter().all(|slot| slot.item.serial != 351));
+    drop((owner, buyer));
+    world.end().await;
+}

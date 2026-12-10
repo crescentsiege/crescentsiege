@@ -247,4 +247,63 @@ mod tests {
         existing.wait_finished().await;
         assert!(registry.claim(account).await.is_ok());
     }
+
+    /// SES-003: a login whose claim is still pending (its password being checked) is let finish
+    /// before a contender is answered: once it is online the contender finds it already online,
+    /// and once it fails the contender takes the account.
+    #[tokio::test]
+    async fn ses_003_a_contender_waits_for_a_pending_claim_to_resolve() {
+        let registry = Arc::new(SessionRegistry::default());
+        let account = AccountId(2);
+        for succeeds in [true, false] {
+            let first = registry.claim(account).await.unwrap();
+            let contender = tokio::spawn({
+                let registry = registry.clone();
+                async move { registry.claim(account).await }
+            });
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!contender.is_finished(), "succeeds {succeeds}");
+            if succeeds {
+                first.activate();
+                let existing = contender.await.unwrap().unwrap_err();
+                existing.disconnect_duplicate();
+                drop(first);
+                existing.wait_finished().await;
+            } else {
+                drop(first);
+                drop(contender.await.unwrap().unwrap());
+            }
+        }
+        assert!(registry.claim(account).await.is_ok());
+    }
+
+    /// SES-006 with SES-010: a world ticket keeps the account reserved after the login
+    /// connection closes, until the ticket is redeemed or expires: another login finds it already
+    /// online, while the redeeming world claim takes it at once.
+    #[tokio::test(start_paused = true)]
+    async fn ses_006_an_issued_ticket_keeps_the_account_until_redeemed_or_expired() {
+        let registry = Arc::new(SessionRegistry::default());
+        let account = AccountId(3);
+        for redeemed in [true, false] {
+            let login = registry.claim(account).await.unwrap();
+            login.activate();
+            let ticket = login.handoff(Instant::now() + Duration::from_secs(30)).unwrap();
+            assert_eq!(ticket.account, account);
+            drop(login);
+            let held = registry.claim(account).await.unwrap_err();
+            held.wait_finished().await;
+            let world = if redeemed {
+                registry.claim_world(account).await.unwrap()
+            } else {
+                tokio::time::advance(Duration::from_secs(30)).await;
+                registry.claim(account).await.unwrap()
+            };
+            drop(ticket);
+            world.activate();
+            assert!(registry.claim(account).await.is_err(), "redeemed {redeemed}");
+            drop(world);
+        }
+    }
 }

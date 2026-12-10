@@ -1,18 +1,24 @@
+#[cfg(feature = "gpu")]
 use std::{convert::Infallible, time::Duration};
 
+#[cfg(feature = "gpu")]
+use cs_formats::gltf::Gltf;
 use cs_formats::{
     effect::{BillboardMode, BillboardPart, EffectPart, PartCommon},
-    gltf::{AccessorData, AccessorSpec, CS_MATERIAL, CS_SHAPE, ElementType, GlbBuilder, Gltf, Mesh, Node},
+    gltf::{AccessorData, AccessorSpec, CS_MATERIAL, CS_SHAPE, ElementType, GlbBuilder, Mesh, Node},
     mesh::BlendFactor,
     shape::{self, ShapeRoot},
     zone::{CellType, Grid, GridLists, Header, Object, ObjectEffect as PlacementEffect, ObjectFlags, Zone},
 };
+#[cfg(feature = "gpu")]
 use cs_platform::window::PixelSize;
 use cs_profile::{MemorySource, Profile, engine};
+use cs_render::material::Material;
+#[cfg(feature = "gpu")]
 use cs_render::{
     MeshCache, MeshCacheConfig, MeshVertexLayout, OffscreenTarget, RenderOptions, RgbaImage, TextureCache,
     TextureCacheConfig,
-    material::{Material, MaterialDefaults},
+    material::MaterialDefaults,
     passes::{ClassicRenderer, PassSettings, ScenePass},
     shading::{Camera, LightingSettings, Scene},
     world::objects::{CellRange, ShapeRenderSettings},
@@ -24,8 +30,10 @@ use cs_world::{
 use glam::{Mat3, Quat, Vec3};
 
 use super::*;
+#[cfg(feature = "gpu")]
 use crate::assets::LOAD_TIMEOUT;
 
+#[cfg(feature = "gpu")]
 const SIZE: PixelSize = PixelSize::new(96, 96);
 const SHAPE: &str = "meshes/triangle.glb";
 const FX: &str = "effects/board.cseffect";
@@ -302,6 +310,7 @@ fn frame(camera: &EffectCamera) -> EffectFrame<'_> {
     }
 }
 
+#[cfg(feature = "gpu")]
 fn untextured_passes() -> PassSettings {
     let source = MemorySource::new()
         .with(
@@ -436,6 +445,7 @@ fn zon_035_effect_tracks_placed_root_and_keeps_world_offset() {
     assert!(effect.placement.direction().abs_diff_eq(Vec3::X, 1e-6));
 }
 
+#[cfg(feature = "gpu")]
 #[test]
 fn t_wrn_11_blended_effect_draws_after_opaque_shapes_at_its_offset() {
     let gpu = GpuDevice::headless().unwrap();
@@ -556,6 +566,7 @@ fn t_wrn_11_blended_effect_draws_after_opaque_shapes_at_its_offset() {
     );
 }
 
+#[cfg(feature = "gpu")]
 #[test]
 fn f05_t_fxr_05_beam_renders_its_width_and_height_at_both_times() {
     let gpu = GpuDevice::headless().unwrap();
@@ -636,6 +647,7 @@ fn f05_t_fxr_05_beam_renders_its_width_and_height_at_both_times() {
     }
 }
 
+#[cfg(feature = "gpu")]
 #[test]
 fn f11_t_wrn_11_visible_placement_keeps_effect_when_its_mesh_lod_is_suppressed() {
     let gpu = GpuDevice::headless().unwrap();

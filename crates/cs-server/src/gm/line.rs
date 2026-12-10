@@ -65,6 +65,8 @@ pub(super) enum Kind {
     Notice,
     Kick,
     Mute,
+    Ban,
+    Unban,
     Invisible,
     Shutdown,
 }
@@ -131,6 +133,8 @@ pub(super) const COMMANDS: &[(&str, u8, Kind)] = &[
     ("notice", 2, Kind::Notice),
     ("kick", 2, Kind::Kick),
     ("mute", 2, Kind::Mute),
+    ("ban", 3, Kind::Ban),
+    ("unban", 3, Kind::Unban),
     ("invisible", 2, Kind::Invisible),
     ("shutdown", 3, Kind::Shutdown),
 ];
@@ -148,7 +152,11 @@ pub(super) enum Command<'a> {
     StallClose(&'a str),
     Where(Option<&'a str>),
     GotoName(&'a str),
-    GotoPoint { zone: u16, x: f32, z: f32 },
+    GotoPoint {
+        zone: u16,
+        x: f32,
+        z: f32,
+    },
     Summon(&'a str),
     Zone(u16),
     Spawn(u32, u16),
@@ -177,7 +185,8 @@ pub(super) enum Command<'a> {
     State(u8, u16, &'a str, Option<&'a str>),
     DropTest(u32, u32),
     Drop(u32),
-    ItemLog(&'a str, u16),
+    /// GM-010: a name or serial, the row count, and `--since <time>` as typed.
+    ItemLog(&'a str, u16, Option<&'a str>),
     Showcase(u32, Option<&'a str>),
     FortuneReset(Option<&'a str>),
     SealedList,
@@ -199,8 +208,11 @@ pub(super) enum Command<'a> {
     PartyDisband(&'a str),
     Weather(u8, u8),
     Notice(&'a str),
-    Kick(&'a str),
-    Mute(&'a str, u32),
+    Kick(&'a str, Option<&'a str>),
+    Mute(&'a str, u32, Option<&'a str>),
+    /// GM-010: the character, the ban's length in seconds (none: until unbanned), the reason.
+    Ban(&'a str, Option<u64>, Option<&'a str>),
+    Unban(&'a str),
     Invisible(bool),
     Shutdown(u32),
     Social(Social<'a>),
@@ -457,6 +469,10 @@ pub(super) fn parse(line: &str, level: u8) -> Result<Command<'_>, &'static str> 
         };
     }
 
+    if matches!(kind, Kind::Kick | Kind::Mute | Kind::Ban) {
+        return moderation(*kind, args);
+    }
+
     if matches!(kind, Kind::Clock) {
         let fields: Vec<_> = args.split_whitespace().take(6).collect();
         return match fields.as_slice() {
@@ -656,12 +672,22 @@ pub(super) fn parse(line: &str, level: u8) -> Result<Command<'_>, &'static str> 
             Ok(Command::DropTest(number(table, "invalid drop table")?, rolls))
         }
         (Kind::Drop, Some(table), None, None, _) => Ok(Command::Drop(number(table, "invalid drop table")?)),
-        (Kind::ItemLog, Some(query), count, None, _) => {
+        (Kind::ItemLog, Some(query), second, third, fourth) => {
+            let since = |flag: &str| flag.eq_ignore_ascii_case("--since");
+            let (count, from) = match (second, third, fourth) {
+                (Some(flag), None, None) if since(flag) => {
+                    return Err("usage: itemlog <name|serial> [n] [--since <time>]");
+                }
+                (count, None, None) => (count, None),
+                (Some(flag), Some(time), None) if since(flag) => (None, Some(time)),
+                (Some(count), Some(flag), Some(time)) if since(flag) => (Some(count), Some(time)),
+                _ => return Err("usage: itemlog <name|serial> [n] [--since <time>]"),
+            };
             let count = count.map_or(Ok(20), |value| number(value, "invalid row count"))?;
             if !(1..=200).contains(&count) {
                 return Err("row count must be in 1–200");
             }
-            Ok(Command::ItemLog(query, count))
+            Ok(Command::ItemLog(query, count, from))
         }
         (Kind::Showcase, Some(item), name, None, _) => {
             Ok(Command::Showcase(number(item, "invalid item number")?, name))
@@ -782,11 +808,7 @@ pub(super) fn parse(line: &str, level: u8) -> Result<Command<'_>, &'static str> 
             }
             Ok(Command::Weather(preset, intensity))
         }
-        (Kind::Kick, Some(name), None, None, _) => Ok(Command::Kick(name)),
-        (Kind::Mute, Some(name), Some(minutes), None, _) => Ok(Command::Mute(
-            name,
-            number(minutes, "invalid mute duration in minutes")?,
-        )),
+        (Kind::Unban, Some(name), None, None, _) => Ok(Command::Unban(name)),
         (Kind::Invisible, Some("on"), None, None, _) => Ok(Command::Invisible(true)),
         (Kind::Invisible, Some("off"), None, None, _) => Ok(Command::Invisible(false)),
         (Kind::Shutdown, Some(seconds), None, None, _) => Ok(Command::Shutdown(number(
@@ -795,6 +817,98 @@ pub(super) fn parse(line: &str, level: u8) -> Result<Command<'_>, &'static str> 
         )?)),
         _ => Err("invalid command arguments"),
     }
+}
+
+impl<'a> Command<'a> {
+    /// The reason a moderation command's line gives (GM-010), for its audit line (GM-003).
+    pub(super) const fn reason(&self) -> Option<&'a str> {
+        match *self {
+            Self::Kick(_, reason) | Self::Mute(_, _, reason) | Self::Ban(_, _, reason) => reason,
+            _ => None,
+        }
+    }
+}
+
+/// GM-010 (Q-1700): `kick <name> [reason]`, `mute <name> <minutes> [reason]` and `ban <name>
+/// [duration] [reason]`. The reason is the rest of the line, or one argument in double quotes.
+/// A word after the name that starts with a digit is the ban's duration, a whole number with
+/// `m`, `h` or `d` (`30m`, `12h`, `7d`); without one the ban lasts until `unban`.
+fn moderation(kind: Kind, args: &str) -> Result<Command<'_>, &'static str> {
+    let usage = match kind {
+        Kind::Kick => "usage: kick <name> [reason]",
+        Kind::Mute => "usage: mute <name> <minutes> [reason]",
+        _ => "usage: ban <name> [duration] [reason]",
+    };
+    let (name, rest) = next_word(args).ok_or(usage)?;
+    match kind {
+        Kind::Kick => Ok(Command::Kick(name, reason(rest)?)),
+        Kind::Mute => {
+            let (minutes, rest) = next_word(rest).ok_or(usage)?;
+            let minutes = number(minutes, "invalid mute duration in minutes")?;
+            Ok(Command::Mute(name, minutes, reason(rest)?))
+        }
+        _ => {
+            let (seconds, rest) = match next_word(rest) {
+                Some((word, after)) if word.starts_with(|c: char| c.is_ascii_digit()) => {
+                    (Some(ban_seconds(word)?), after)
+                }
+                _ => (None, rest),
+            };
+            Ok(Command::Ban(name, seconds, reason(rest)?))
+        }
+    }
+}
+
+/// The first word of `args` and what follows it.
+fn next_word(args: &str) -> Option<(&str, &str)> {
+    let args = args.trim_start();
+    if args.is_empty() {
+        return None;
+    }
+    Some(args.split_once(char::is_whitespace).unwrap_or((args, "")))
+}
+
+/// A moderation reason: the rest of the line, trimmed, or the text of one double-quoted
+/// argument; none when empty.
+fn reason(rest: &str) -> Result<Option<&str>, &'static str> {
+    let rest = rest.trim();
+    let text = match rest.strip_prefix('"') {
+        Some(quoted) => {
+            let inner = quoted.strip_suffix('"').ok_or("unterminated quoted argument")?;
+            if inner.contains('"') {
+                return Err("invalid command arguments");
+            }
+            inner.trim()
+        }
+        None => rest,
+    };
+    Ok((!text.is_empty()).then_some(text))
+}
+
+/// GM-010: a ban's duration, `<n>m`, `<n>h` or `<n>d` with n at least 1, in seconds.
+fn ban_seconds(word: &str) -> Result<u64, &'static str> {
+    const INVALID: &str = "invalid ban duration (use 30m, 12h or 7d)";
+    let split = word.len().checked_sub(1).ok_or(INVALID)?;
+    let (count, unit) = (
+        word.get(..split).ok_or(INVALID)?,
+        word.get(split..).ok_or(INVALID)?,
+    );
+    let unit: u64 = match unit {
+        "m" => 60,
+        "h" => 3_600,
+        "d" => 86_400,
+        _ => return Err(INVALID),
+    };
+    if !count.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(INVALID);
+    }
+    count
+        .parse::<u64>()
+        .ok()
+        .filter(|&count| count > 0)
+        .and_then(|count| count.checked_mul(unit))
+        .filter(|&seconds| i64::try_from(seconds).is_ok())
+        .ok_or(INVALID)
 }
 
 pub(super) fn integer_token(value: &str) -> bool {
@@ -1013,6 +1127,90 @@ mod tests {
     /// GM-001, T-GM-01: a level-3 form of a lower-level word is unknown below level 3, also
     /// when its arguments do not parse.
     #[test]
+    fn gm_010_q_1700_ban_unban_and_moderation_reasons_follow_their_grammar() {
+        // `ban` and `unban` are level 3; below it they are unknown whatever the arguments.
+        for line in ["ban Rowdy", "ban Rowdy 7d spam", "unban Rowdy", "ban"] {
+            for level in 0..3 {
+                assert_eq!(parse(line, level), Err("unknown command"), "{line} at {level}");
+            }
+        }
+        // The duration is a whole number of minutes, hours or days; none bans until `unban`.
+        for (line, seconds) in [
+            ("ban Rowdy", None),
+            ("ban Rowdy 30m", Some(1_800)),
+            ("ban Rowdy 12h", Some(43_200)),
+            ("BAN Rowdy 7d", Some(604_800)),
+        ] {
+            assert_eq!(parse(line, 3), Ok(Command::Ban("Rowdy", seconds, None)), "{line}");
+        }
+        let invalid = Err("invalid ban duration (use 30m, 12h or 7d)");
+        for line in [
+            "ban Rowdy 0m",
+            "ban Rowdy 7",
+            "ban Rowdy 7w",
+            "ban Rowdy 1.5h",
+            "ban Rowdy 7dd",
+            "ban Rowdy 99999999999999999999d",
+            "ban Rowdy 999999999999999d",
+        ] {
+            assert_eq!(parse(line, 3), invalid, "{line}");
+        }
+        assert_eq!(parse("ban", 3), Err("usage: ban <name> [duration] [reason]"));
+        // The reason is the rest of the line, or one argument in double quotes.
+        assert_eq!(
+            parse("ban Rowdy 2h market spam  ", 3),
+            Ok(Command::Ban("Rowdy", Some(7_200), Some("market spam")))
+        );
+        assert_eq!(
+            parse("ban Rowdy \"7d of spam\"", 3),
+            Ok(Command::Ban("Rowdy", None, Some("7d of spam")))
+        );
+        assert_eq!(
+            parse("ban Rowdy spam for 7d", 3),
+            Ok(Command::Ban("Rowdy", None, Some("spam for 7d")))
+        );
+        assert_eq!(
+            parse("ban Rowdy 2h \"\"", 3),
+            Ok(Command::Ban("Rowdy", Some(7_200), None))
+        );
+        assert_eq!(parse("ban Rowdy \"spam", 3), Err("unterminated quoted argument"));
+        assert_eq!(
+            parse("ban Rowdy \"a\" \"b\"", 3),
+            Err("invalid command arguments")
+        );
+        assert_eq!(parse("unban Rowdy", 3), Ok(Command::Unban("Rowdy")));
+        assert_eq!(parse("unban Rowdy now", 3), Err("invalid command arguments"));
+        // `kick` and `mute` take an optional reason after their arguments.
+        assert_eq!(parse("kick Rowdy", 2), Ok(Command::Kick("Rowdy", None)));
+        assert_eq!(
+            parse("kick Rowdy \"being rude\"", 2),
+            Ok(Command::Kick("Rowdy", Some("being rude")))
+        );
+        assert_eq!(parse("mute Rowdy 5", 2), Ok(Command::Mute("Rowdy", 5, None)));
+        assert_eq!(
+            parse("mute Rowdy 5 flooding the market", 2),
+            Ok(Command::Mute("Rowdy", 5, Some("flooding the market")))
+        );
+        assert_eq!(
+            parse("mute Rowdy", 2),
+            Err("usage: mute <name> <minutes> [reason]")
+        );
+        assert_eq!(parse("mute Rowdy x", 2), Err("invalid mute duration in minutes"));
+        assert_eq!(parse("kick", 2), Err("usage: kick <name> [reason]"));
+        // The reason is what the audit line records.
+        for (line, level, reason) in [
+            ("ban Rowdy 1d cheating", 3, Some("cheating")),
+            ("kick Rowdy afk", 2, Some("afk")),
+            ("mute Rowdy 1 \"spam\"", 2, Some("spam")),
+            ("mute Rowdy 1", 2, None),
+            ("unban Rowdy", 3, None),
+            ("where Rowdy", 1, None),
+        ] {
+            assert_eq!(parse(line, level).unwrap().reason(), reason, "{line}");
+        }
+    }
+
+    #[test]
     fn gm_001_level_three_forms_are_unknown_below_level_three_whatever_the_arguments() {
         for line in [
             "sealed restore 1 Account 0",
@@ -1047,8 +1245,31 @@ mod tests {
             parse("money -12", 2),
             Ok(Command::Money(Money::Subtract(12), None))
         );
-        assert_eq!(parse("itemlog Amity", 2), Ok(Command::ItemLog("Amity", 20)));
-        assert_eq!(parse("itemlog 123 200", 2), Ok(Command::ItemLog("123", 200)));
+        assert_eq!(parse("itemlog Amity", 2), Ok(Command::ItemLog("Amity", 20, None)));
+        assert_eq!(
+            parse("itemlog 123 200", 2),
+            Ok(Command::ItemLog("123", 200, None))
+        );
+        // GM-010: from a time.
+        assert_eq!(
+            parse("itemlog Amity --since 2h", 2),
+            Ok(Command::ItemLog("Amity", 20, Some("2h")))
+        );
+        assert_eq!(
+            parse("itemlog Amity 5 --SINCE 2026-12-01T00:00:00Z", 2),
+            Ok(Command::ItemLog("Amity", 5, Some("2026-12-01T00:00:00Z")))
+        );
+        for line in [
+            "itemlog Amity --since",
+            "itemlog Amity 5 --until 2h",
+            "itemlog Amity 5 6",
+        ] {
+            assert_eq!(
+                parse(line, 2),
+                Err("usage: itemlog <name|serial> [n] [--since <time>]"),
+                "{line}"
+            );
+        }
         assert_eq!(
             parse("state 1 0 locked Amity", 2),
             Ok(Command::State(1, 0, "locked", Some("Amity")))

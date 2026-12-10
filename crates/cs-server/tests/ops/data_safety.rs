@@ -7,9 +7,10 @@
 //!   character, a trade, a clan), then the backup goes into a fresh server. The characters are as
 //!   the backup holds them, what came later does not exist, nothing points at a missing row, a
 //!   player created later gets `bad_credentials`, and a ticket the old server issued is refused;
-//! - `deploy/backup-rotate.sh`, the hosting guide's scheduled backup, against a running server:
-//!   daily and weekly copies rotated over seventeen simulated days, and a damaged copy left
-//!   aside with exit status 3 and nothing rotated.
+//! - `deploy/backup-rotate.sh`, the hosting guide's scheduled backup, against a running server
+//!   and with no `sqlite3` on the host: daily and weekly copies rotated over seventeen simulated
+//!   days; a damaged realm whose checked backup is refused (exit status 3, no copy, nothing
+//!   rotated); and a copy that fails `cs-server check-database`, left aside as `.damaged`.
 //!
 //! Waits are on conditions (log lines, files, messages, process exit), never on the clock.
 
@@ -387,20 +388,26 @@ fn on_path(name: &str) -> Option<PathBuf> {
 
 /// A `date` that answers for the time in `now_file` (UTC seconds), so the script's runs fall on
 /// the days the test chooses; and an `sh` run of the script with that `date` first on `PATH`.
+/// `PATH` holds only that folder and the folders of the few programs the script runs, so a
+/// `sqlite3` installed on the machine is out of its reach (OPS-031: the host needs none).
 struct Rotation {
     bin: PathBuf,
     now_file: PathBuf,
-    sqlite3: PathBuf,
     backups: PathBuf,
     config: PathBuf,
 }
 
 impl Rotation {
-    fn new(state: &Path, config: &Path, sqlite3: PathBuf) -> Self {
+    fn new(state: &Path, config: &Path) -> Self {
         let bin = state.join("bin");
         fs::create_dir(&bin).unwrap();
         let now_file = state.join("now");
         let date = on_path("date").expect("date on PATH");
+        // The script's other programs, each by itself in `bin`.
+        for program in ["cat", "mv", "rm", "ln", "cp", "head"] {
+            let path = on_path(program).unwrap_or_else(|| panic!("{program} on PATH"));
+            std::os::unix::fs::symlink(path, bin.join(program)).unwrap();
+        }
         let shim = bin.join("date");
         fs::write(
             &shim,
@@ -418,7 +425,6 @@ impl Rotation {
         Self {
             bin,
             now_file,
-            sqlite3,
             backups,
             config: config.to_path_buf(),
         }
@@ -426,20 +432,20 @@ impl Rotation {
 
     /// One scheduled run at `unix` seconds.
     fn run_at(&self, unix: i64, keep_daily: u32, keep_weekly: u32) -> Output {
+        self.run_with(Path::new(crate::BIN), unix, keep_daily, keep_weekly)
+    }
+
+    /// One scheduled run at `unix` seconds, with `command` as `CS_BACKUP_COMMAND`.
+    fn run_with(&self, command: &Path, unix: i64, keep_daily: u32, keep_weekly: u32) -> Output {
         fs::write(&self.now_file, unix.to_string()).unwrap();
-        let path = std::env::join_paths(
-            std::iter::once(self.bin.clone())
-                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
-        )
-        .unwrap();
-        Command::new("sh")
+        assert!(!self.bin.join("sqlite3").exists());
+        Command::new(on_path("sh").expect("sh on PATH"))
             .arg(ROTATE)
             .arg(&self.backups)
             .env_clear()
-            .env("PATH", path)
-            .env("CS_BACKUP_COMMAND", crate::BIN)
+            .env("PATH", &self.bin)
+            .env("CS_BACKUP_COMMAND", command)
             .env("CS_BACKUP_CONFIG", &self.config)
-            .env("SQLITE3", &self.sqlite3)
             .env("KEEP_DAILY", keep_daily.to_string())
             .env("KEEP_WEEKLY", keep_weekly.to_string())
             .stdin(Stdio::null())
@@ -458,25 +464,24 @@ impl Rotation {
     }
 }
 
-/// OPS-031: `deploy/backup-rotate.sh` against a running server, once a day for seventeen days
-/// from Monday 2 November 2026, keeping 3 daily and 2 weekly copies. Each run backs up through
-/// `cs-server backup` and checks the copy with `sqlite3`; the first copy of each ISO week is kept
-/// as `weekly-<year>-W<week>.sqlite`; at the end the three newest daily and the two newest
+/// OPS-031 (Q-1698): `deploy/backup-rotate.sh` against a running server, with no `sqlite3` the
+/// script could run, once a day for seventeen days from Monday 2 November 2026, keeping 3 daily
+/// and 2 weekly copies. Each run backs up through `cs-server backup`, which checks its copy, and
+/// checks the published copy with `cs-server check-database`; the first copy of each ISO week is
+/// kept as `weekly-<year>-W<week>.sqlite`; at the end the three newest daily and the two newest
 /// weekly copies are left, each a sound database with the realm's characters. Then, with the
-/// server stopped and a page of its database damaged, a run exits 3, leaves its copy aside as
-/// `.damaged` and rotates nothing; and a run whose `cs-server backup` fails exits 2 and writes
-/// nothing.
+/// server stopped and a page of its database damaged, `cs-server backup` refuses with status 4
+/// and deletes its copy: the run exits 3, writes nothing (no copy, no temporary file) and
+/// rotates nothing. A copy that is damaged once published fails `check-database`: the run
+/// exits 3, leaves it aside as `.damaged` with the problems on standard error, and rotates
+/// nothing. A run whose `cs-server backup` fails otherwise exits 2 and writes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ops_031_backup_rotate_keeps_daily_and_weekly_copies_and_sets_a_damaged_one_aside() {
-    let Some(sqlite3) = on_path("sqlite3") else {
-        eprintln!("SKIPPED: the sqlite3 program is not on PATH; the backup script needs it");
-        return;
-    };
     let built = drill_release();
     let release = Release::of(&built);
     let mut realm = Realm::new(&release, "", "shutdown_countdown = \"0s\"").await;
     let players = realm.seed(&drill_seats()[..1]);
-    let rotation = Rotation::new(&realm.state, &realm.config, sqlite3);
+    let rotation = Rotation::new(&realm.state, &realm.config);
     let mut server = realm.start(&[]).await;
 
     const MONDAY: i64 = 1_793_588_400; // 2026-11-02T03:00:00Z
@@ -508,10 +513,35 @@ async fn ops_031_backup_rotate_keeps_daily_and_weekly_copies_and_sets_a_damaged_
     server.terminate();
     server.exits_cleanly().await;
 
-    // A damaged realm gives a damaged copy: set aside, exit 3, nothing rotated.
+    // A damaged realm: the backup's own check refuses the copy and deletes it. Exit 3, nothing
+    // written, nothing rotated.
     damage_table_root(&realm.db, "characters");
     let before = rotation.files();
     let output = rotation.run_at(MONDAY + 17 * cs_storage::SECS_PER_DAY, 1, 1);
+    let stderr = failed(&output);
+    assert_eq!(output.status.code(), Some(3), "{stderr}");
+    assert!(
+        stderr.contains("failed PRAGMA integrity_check") && stderr.contains("was deleted"),
+        "{stderr}"
+    );
+    assert_eq!(rotation.files(), before);
+
+    // A copy damaged after it was published (a `CS_BACKUP_COMMAND` whose `backup` puts a damaged
+    // file in place, and runs the real `check-database`): set aside, exit 3, nothing rotated.
+    let damaged = realm.state.join("damaged.sqlite");
+    fs::copy(&realm.db, &damaged).unwrap();
+    let command = rotation.bin.join("cs-server-shim");
+    fs::write(
+        &command,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = backup ]; then exec cp {} \"$4\"; fi\nexec {} \"$@\"\n",
+            damaged.display(),
+            crate::BIN
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&command, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = rotation.run_with(&command, MONDAY + 17 * cs_storage::SECS_PER_DAY + 60, 1, 1);
     let stderr = failed(&output);
     assert_eq!(output.status.code(), Some(3), "{stderr}");
     assert!(
@@ -519,7 +549,7 @@ async fn ops_031_backup_rotate_keeps_daily_and_weekly_copies_and_sets_a_damaged_
         "{stderr}"
     );
     let mut expected = before.clone();
-    expected.push("realm-20261119T030000Z.sqlite.damaged".to_owned());
+    expected.push("realm-20261119T030100Z.sqlite.damaged".to_owned());
     expected.sort();
     assert_eq!(rotation.files(), expected);
 

@@ -281,11 +281,13 @@ async fn present(harness: &Harness, ticket: &[u8]) -> Result<(), String> {
     }
 }
 
+/// What [`present`] answers when a closed world refuses the ticket's account (SES-001, Q-1695).
+const CLOSED_AT_ENTRY: &str = "the connection closed with Maintenance";
+
 /// SES-006 (Q-1693): a `locked` or `maintenance` world is closed to accounts with GM level 0:
 /// their `SelectServer` gets `Disconnect { maintenance }` on the login connection and no ticket.
 /// Accounts with a GM level, the lowest included, get a ticket as usual. The world's `Hello`
-/// then decides as SES-001 says: `HelloOk` for a locked world, whose ticket enters it, and
-/// `HelloReject { maintenance }` for a world in maintenance, whoever asks.
+/// then accepts both, and the GM's ticket enters the world (SES-001, Q-1695).
 #[tokio::test]
 async fn ses_006_locked_and_maintenance_worlds_refuse_gm_level_0_without_a_ticket() {
     use cs_server::config::WorldStatus as Status;
@@ -321,20 +323,16 @@ async fn ses_006_locked_and_maintenance_worlds_refuse_gm_level_0_without_a_ticke
         );
 
         let ticket = select(&harness, "Helper").await.unwrap();
-        let entry = present(&harness, &ticket.ticket).await;
-        match status {
-            Status::Locked => assert_eq!(entry, Ok(())),
-            _ => assert_eq!(entry, Err("HelloReject(Maintenance)".to_owned())),
-        }
+        assert_eq!(present(&harness, &ticket.ticket).await, Ok(()), "{status:?}");
         harness.shutdown().await.unwrap();
     }
 }
 
-/// SES-006 (Q-1693): a ticket already issued stays valid if the world's status changes before it
-/// is used. Closed to `locked`, its holder still enters. Closed to `maintenance`, the world's
-/// `Hello` refuses everyone (SES-001), the ticket untouched, and once the world opens again
-/// within the ticket's life the same ticket enters it. Meanwhile new selections by accounts with
-/// GM level 0 are refused.
+/// SES-006 (Q-1693), SES-001 (Q-1695): a ticket already issued stays valid if the world's status
+/// changes before it is used. Closed to `maintenance` or `locked`, the world accepts the world
+/// `Hello` and answers the ticket of an account with GM level 0 with `Disconnect { maintenance }`,
+/// the ticket untouched, and once the world opens again within the ticket's life the same
+/// ticket enters it. Meanwhile new selections by accounts with GM level 0 are refused.
 #[tokio::test]
 async fn ses_006_a_ticket_issued_before_the_world_closes_stays_valid() {
     use cs_server::config::WorldStatus as Status;
@@ -350,7 +348,7 @@ async fn ses_006_a_ticket_issued_before_the_world_closes_stays_valid() {
     harness.set_world_status(WORLD, Status::Maintenance).unwrap();
     assert_eq!(
         present(&harness, &early.ticket).await,
-        Err("HelloReject(Maintenance)".to_owned())
+        Err(CLOSED_AT_ENTRY.to_owned())
     );
     assert!(matches!(
         select(&harness, "Late").await,
@@ -361,12 +359,152 @@ async fn ses_006_a_ticket_issued_before_the_world_closes_stays_valid() {
     assert_eq!(present(&harness, &early.ticket).await, Ok(()));
 
     harness.set_world_status(WORLD, Status::Locked).unwrap();
-    assert_eq!(present(&harness, &locked.ticket).await, Ok(()));
+    assert_eq!(
+        present(&harness, &locked.ticket).await,
+        Err(CLOSED_AT_ENTRY.to_owned())
+    );
     assert!(matches!(
         select(&harness, "Late").await,
         Err(BotError::Disconnected(DisconnectReason::Maintenance))
     ));
+    harness.set_world_status(WORLD, Status::Open).unwrap();
+    assert_eq!(present(&harness, &locked.ticket).await, Ok(()));
     harness.shutdown().await.unwrap();
+}
+
+/// The request line `cs-server world status <world> <status>` sends (SRV-031).
+fn world_status_line(world: u16, status: &str) -> String {
+    format!(r#"{{"command":"world status","world":{world},"status":"{status}"}}"#)
+}
+
+/// SES-001, SRV-031 (Q-1695): with world 1 put in `maintenance` or `locked` by `cs-server world
+/// status` (its request line, run as the status socket runs it), a player whose ticket was issued
+/// before gets `HelloOk` on the world role and `Disconnect { maintenance }` after `Ticket`, and
+/// a GM enters through a ticket taken after the change, character select and zone included.
+#[tokio::test]
+async fn ses_001_a_closed_world_admits_a_gm_through_its_ticket_and_refuses_a_player_after_ticket() {
+    let _timed = Timed::start("closed_world_entry");
+    let release = synthetic_release::build(&[]);
+    for (status, listed) in [
+        ("maintenance", WorldStatus::Maintenance),
+        ("locked", WorldStatus::Locked),
+    ] {
+        let harness = Harness::start(config(&release)).await.unwrap();
+        seed(&harness, Seed::at("Player", 1, [20.0, 0.0, 4.0])).await;
+        let gm = seed(
+            &harness,
+            Seed {
+                gm: GmLevel::GameMaster,
+                ..Seed::at("Keeper", 1, [21.0, 0.0, 4.0])
+            },
+        )
+        .await;
+        let early = select(&harness, "Player").await.unwrap();
+
+        let changed = harness
+            .server()
+            .admin_for_test(&world_status_line(WORLD, status))
+            .await;
+        assert_eq!(changed, Ok(format!("world 1 status {status} (was open)\n")));
+
+        // The player: `HelloOk`, then the refusal after `Ticket`.
+        let mut player = harness.connect_world(WORLD).unwrap();
+        player.hello(hello(Role::World)).await.unwrap().unwrap();
+        assert!(
+            matches!(
+                player.ticket(&early.ticket).await,
+                Err(BotError::Disconnected(DisconnectReason::Maintenance))
+            ),
+            "{status}"
+        );
+
+        // The GM: listed closed, a ticket all the same, and in.
+        let mut login = harness.connect().unwrap();
+        login.hello(hello(Role::Login)).await.unwrap().unwrap();
+        login.login("Keeper", PASSWORD).await.unwrap().unwrap();
+        assert_eq!(login.server_list().await.unwrap().worlds[0].status, listed);
+        let ticket = login.select_server(WORLD).await.unwrap();
+        let mut bot = harness.connect_world(WORLD).unwrap();
+        bot.hello(hello(Role::World)).await.unwrap().unwrap();
+        let characters = bot.ticket(&ticket.ticket).await.unwrap();
+        assert_eq!(characters.slots[0].as_ref().unwrap().id, gm.0);
+        let entered = bot.select_character(gm.0).await.unwrap();
+        assert_eq!(bot.zone_ready(entered.zone).await.unwrap().entered.zone, 1);
+        harness.shutdown().await.unwrap();
+    }
+}
+
+/// SRV-031 (Q-1695): a status change affects only new selections and entries. A character
+/// already in the world, and a session already past `Ticket`, stay through `maintenance` and
+/// back to `open`: the first keeps playing, the second still enters with its character.
+#[tokio::test]
+async fn srv_031_characters_already_in_the_world_stay_when_its_status_flips() {
+    let _timed = Timed::start("status_flip_keeps_residents");
+    let release = synthetic_release::build(&[]);
+    let harness = Harness::start(config(&release)).await.unwrap();
+    let resident = seed(&harness, Seed::at("Resident", 1, [20.0, 0.0, 4.0])).await;
+    let chooser = seed(&harness, Seed::at("Chooser", 1, [22.0, 0.0, 4.0])).await;
+    let (mut bot, _, _) = enter(&harness, "Resident", resident).await;
+    let mut choosing = world_session(&harness, "Chooser").await;
+
+    let admin = harness.server();
+    assert_eq!(
+        admin
+            .admin_for_test(&world_status_line(WORLD, "maintenance"))
+            .await,
+        Ok("world 1 status maintenance (was open)\n".to_owned())
+    );
+    // Still served: a round trip through its session and zone.
+    barrier(&mut bot).await;
+    let entered = choosing.select_character(chooser.0).await.unwrap();
+    choosing.zone_ready(entered.zone).await.unwrap();
+    barrier(&mut bot).await;
+
+    assert_eq!(
+        admin.admin_for_test(&world_status_line(WORLD, "open")).await,
+        Ok("world 1 status open (was maintenance)\n".to_owned())
+    );
+    barrier(&mut bot).await;
+    barrier(&mut choosing).await;
+    harness.shutdown().await.unwrap();
+}
+
+/// SRV-031 (Q-1695): `world status` for a world the server does not host, or with a status
+/// other than `open`, `locked` and `maintenance`, is refused with a clear error and changes
+/// nothing; a change lasts until the next start, which reads the configured status again.
+#[tokio::test]
+async fn srv_031_world_status_refuses_an_unknown_world_or_status_and_a_restart_reads_the_config() {
+    let release = synthetic_release::build(&[]);
+    let mut config = config(&release);
+    config.worlds[0].status = cs_server::config::WorldStatus::Locked;
+    let listed = async |harness: &Harness| {
+        seed(harness, Seed::at("Lister", 1, [20.0, 0.0, 4.0])).await;
+        let mut login = harness.connect().unwrap();
+        login.hello(hello(Role::Login)).await.unwrap().unwrap();
+        login.login("Lister", PASSWORD).await.unwrap().unwrap();
+        login.server_list().await.unwrap().worlds[0].status
+    };
+
+    let harness = Harness::start(config.clone()).await.unwrap();
+    let server = harness.server();
+    assert_eq!(
+        server.admin_for_test(&world_status_line(9, "open")).await,
+        Err("unknown world 9; this server hosts world 1".to_owned())
+    );
+    assert_eq!(
+        server.admin_for_test(&world_status_line(WORLD, "closed")).await,
+        Err("invalid arguments for \"world status\"".to_owned())
+    );
+    assert_eq!(
+        server.admin_for_test(&world_status_line(WORLD, "open")).await,
+        Ok("world 1 status open (was locked)\n".to_owned())
+    );
+    assert_eq!(listed(&harness).await, WorldStatus::Open);
+    harness.shutdown().await.unwrap();
+
+    let restarted = Harness::start(config).await.unwrap();
+    assert_eq!(listed(&restarted).await, WorldStatus::Locked);
+    restarted.shutdown().await.unwrap();
 }
 
 /// SES-006, SES-001 (Q-1693): `full` is not refused at selection. A full world still gives a

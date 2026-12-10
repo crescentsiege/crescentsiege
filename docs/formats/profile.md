@@ -179,6 +179,7 @@ seconds unless the key name specifies days.
 | `characters.delete_max_level` | integer, 0–65,535. Zero means any level | `0` | SES-013 |
 | `characters.name_hold_days` | integer, 0–65,535 days | `7` | CHA-003 |
 | `characters.purge_days` | integer, 0–65,535 days | `30` | CHA-004 |
+| `social.pending_days` (in `profile/social.toml`, `[social]`; server) | integer, 0–65,535 days. The daily maintenance drops pending clan entries older than this; `0` keeps them forever | `30` | OPS-033, CSS-170 |
 | `characters.start` | list of 0–8 placement records | `[]` | CHA-011 |
 | `logout.combat_delay` | integer, 0–65,535 s | `0` | SES-015 |
 | `move.tolerance` | float, 1–2 | `1.2` | WLD-010 |

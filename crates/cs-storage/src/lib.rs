@@ -53,7 +53,7 @@ pub use password::{
     DEFAULT_ITERATIONS, DEFAULT_MEMORY_KIB, DEFAULT_OUTPUT_LEN, DEFAULT_PARALLELISM, DEFAULT_SALT_LEN,
     EncodedPasswordHash, PasswordHashConfig, PasswordHashParams, PasswordHasher, PasswordVerifyOutcome,
 };
-pub use sqlite::{DatabaseDamage, QUICK_CHECK_PROBLEMS, SqliteStorage};
+pub use sqlite::{BackupError, DatabaseDamage, QUICK_CHECK_PROBLEMS, SqliteStorage};
 pub use storage::{DelayedStorage, Storage, WriteDelayHandle};
 pub use task::{
     DEFAULT_MAX_PENDING_RETRIES, StorageHandle, StorageReply, StorageTaskConfig, StorageWorker,

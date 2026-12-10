@@ -2,8 +2,9 @@
 //! server answers with one JSON object on one line and closes the connection.
 //!
 //! Requests are tagged by `command`, named like the command line: `status`, `shutdown`,
-//! `notice`, `reload-notices`, `war open|close|list`, `account create|set-password|ban|unban|set-gm`
-//! and `character rename|move|restore`, among others.
+//! `notice`, `reload-notices`, `war open|close|list`, `world status`,
+//! `account create|set-password|ban|unban|set-gm`, `character rename|move|restore` and the
+//! moderation commands of GM-012, among others.
 //! Passwords travel only in the request body of `account create` and
 //! `account set-password`; they are zeroed when dropped and never logged (ARCH-123).
 //!
@@ -151,6 +152,13 @@ pub enum Request {
     WarClose { war: u16, world: Option<u16> },
     #[serde(rename = "war list")]
     WarList { world: Option<u16> },
+    /// `cs-server world status <id> open | locked | maintenance` (SRV-031, Q-1695): sets the
+    /// world's status live, until the next restart.
+    #[serde(rename = "world status")]
+    WorldStatus {
+        world: u16,
+        status: crate::config::WorldStatus,
+    },
     #[serde(rename = "mall")]
     Mall {
         account: String,
@@ -211,6 +219,10 @@ pub enum Request {
     },
     #[serde(rename = "mail purge")]
     MailPurge { world: u16 },
+    /// GM-012 (Q-1700): `report list|close`, `moderation list` and `character
+    /// mute|release|history`, each tagged by its own `command`.
+    #[serde(untagged)]
+    Moderation(crate::admin::moderation::Request),
 }
 
 /// Why a request line was refused before it ran.
@@ -299,6 +311,15 @@ mod body {
         #[serde(rename = "command")]
         pub(super) _command: IgnoredAny,
         pub(super) world: Option<u16>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct WorldStatus {
+        #[serde(rename = "command")]
+        pub(super) _command: IgnoredAny,
+        pub(super) world: u16,
+        pub(super) status: crate::config::WorldStatus,
     }
 
     #[derive(Deserialize)]
@@ -502,6 +523,10 @@ impl Request {
                 let body::WarList { world, .. } = body(line, command)?;
                 Self::WarList { world }
             }
+            "world status" => {
+                let body::WorldStatus { world, status, .. } = body(line, command)?;
+                Self::WorldStatus { world, status }
+            }
             "account create" => {
                 let body::WithPassword { name, password, .. } = body(line, command)?;
                 Self::AccountCreate { name, password }
@@ -582,6 +607,11 @@ impl Request {
                 Self::MailPurge { world }
             }
             unknown => {
+                if let Some(parsed) = crate::admin::moderation::Request::parse(line, unknown) {
+                    return parsed.map(Self::Moderation).map_err(|()| ParseError::Invalid {
+                        command: unknown.to_owned(),
+                    });
+                }
                 let shown: String = unknown
                     .chars()
                     .filter(|c| !c.is_control())
@@ -617,11 +647,13 @@ impl Request {
             }
             Self::WarClose { war, world } => format!("war close {war} world={world:?}"),
             Self::WarList { world } => format!("war list world={world:?}"),
+            Self::WorldStatus { world, status } => format!("world status {world} {}", status.as_str()),
             Self::Mall {
                 account, adjustment, ..
             } => format!("mall {account:?} {adjustment:?}"),
             Self::Clan { action, world } => format!("clan {action:?} world={world}"),
             Self::MailPurge { world } => format!("mail purge world={world}"),
+            Self::Moderation(request) => request.describe(),
             Self::AccountCreate { name, .. } => format!("account create {name:?}"),
             Self::AccountSetPassword { name, .. } => format!("account set-password {name:?}"),
             Self::AccountBan { name, until, reason } => {
@@ -903,6 +935,47 @@ mod tests {
             (refused.ok, refused.error.as_deref()),
             (false, Some("no such war"))
         );
+    }
+
+    /// SRV-031 (Q-1695): `world status` carries a world ID and one of `open`, `locked` and
+    /// `maintenance`, round trips as one line, and describes itself for the audit line; another
+    /// status, a world ID out of range or a missing or extra field is refused.
+    #[test]
+    fn srv_031_world_status_requests_carry_a_world_and_one_of_three_statuses() {
+        use crate::config::WorldStatus;
+
+        for (status, name) in [
+            (WorldStatus::Open, "open"),
+            (WorldStatus::Locked, "locked"),
+            (WorldStatus::Maintenance, "maintenance"),
+        ] {
+            let request = Request::WorldStatus { world: 1, status };
+            let line = request.encode().unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&line),
+                format!("{{\"command\":\"world status\",\"world\":1,\"status\":\"{name}\"}}\n")
+            );
+            let parsed = Request::parse(line.strip_suffix(b"\n").unwrap()).unwrap();
+            assert!(matches!(parsed, Request::WorldStatus { world: 1, status: parsed } if parsed == status));
+            assert_eq!(parsed.describe(), format!("world status 1 {name}"));
+        }
+        for line in [
+            r#"{"command":"world status","world":1,"status":"closed"}"#,
+            r#"{"command":"world status","world":1,"status":"Maintenance"}"#,
+            r#"{"command":"world status","world":65536,"status":"open"}"#,
+            r#"{"command":"world status","world":-1,"status":"open"}"#,
+            r#"{"command":"world status","status":"open"}"#,
+            r#"{"command":"world status","world":1}"#,
+            r#"{"command":"world status","world":1,"status":"open","reason":"x"}"#,
+        ] {
+            assert_eq!(
+                Request::parse(line.as_bytes()).unwrap_err(),
+                ParseError::Invalid {
+                    command: "world status".into()
+                },
+                "{line}"
+            );
+        }
     }
 
     #[test]

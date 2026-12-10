@@ -27,8 +27,9 @@
 //! the first chooses the server ([`WireVariant`]: the realm's closed registration or open
 //! registration, ACC-004 limits a script reaches, and world 1 open, in maintenance, full or
 //! locked) and what changes during the script (login maintenance from the start, and at the
-//! record the second byte names, maintenance switched and the hashing slots of new sources
-//! filled, ACC-003 and Q-1685). Its scripts connect from four sources, two IPv4 addresses and
+//! record the second byte names, maintenance switched, the hashing slots of new sources
+//! filled, ACC-003 and Q-1685, and world 1 put in maintenance as `cs-server world status`
+//! does, SRV-031 and Q-1695). Its scripts connect from four sources, two IPv4 addresses and
 //! two IPv6 addresses of one /64, and each leaves the login limits as a restart would.
 
 use std::net::{Ipv6Addr, SocketAddr};
@@ -72,8 +73,7 @@ const MAX_CONNECTIONS: usize = 4;
 pub const WIRE_VARIANT_ACCOUNT_FAIL_LIMIT: u32 = 3;
 pub const WIRE_VARIANT_IP_FAIL_LIMIT: u32 = 5;
 
-/// The bits of a `hello_login_variants` input's first byte ([`WireVariantInput`]). Bit 7 is
-/// ignored.
+/// The bits of a `hello_login_variants` input's first byte ([`WireVariantInput`]).
 #[derive(Debug)]
 pub struct WireFlags;
 
@@ -93,6 +93,9 @@ impl WireFlags {
     pub const SWITCH_MAINTENANCE: u8 = 0x20;
     /// From the switch record, the hashing slots new sources may take are full (ACC-003).
     pub const SWITCH_FILL_HASH: u8 = 0x40;
+    /// From the switch record, world 1 is in maintenance, set live as `cs-server world status`
+    /// sets it, and back to its configured status after the script (SRV-031, Q-1695).
+    pub const SWITCH_WORLD_MAINTENANCE: u8 = 0x80;
 }
 
 /// World 1's state on a `hello_login_variants` server.
@@ -173,6 +176,7 @@ impl<'a> WireVariantInput<'a> {
                 switch_at: usize::from(switch),
                 switch_maintenance: flags & WireFlags::SWITCH_MAINTENANCE != 0,
                 switch_fill_hash: flags & WireFlags::SWITCH_FILL_HASH != 0,
+                switch_world_maintenance: flags & WireFlags::SWITCH_WORLD_MAINTENANCE != 0,
                 forget_login_limits: true,
             },
             script,
@@ -210,6 +214,9 @@ pub struct WireScriptOptions {
     pub switch_maintenance: bool,
     /// Fill the hashing slots new sources may take from the switch record on.
     pub switch_fill_hash: bool,
+    /// Put [`WIRE_SCRIPT_WORLD`] in maintenance at the switch record; its configured status
+    /// comes back at the end.
+    pub switch_world_maintenance: bool,
     /// At the end, wait for the hashing pool to empty and forget the ACC-003 to ACC-005 counts,
     /// lockouts and returning sources, so the next script on the server starts alike.
     pub forget_login_limits: bool,
@@ -332,9 +339,10 @@ impl Harness {
         })
     }
 
-    /// Changes the status of `world` while the server runs, as an operator closing or opening it
-    /// would: the server list shows it, the world's `Hello` checks it and `SelectServer` follows
-    /// it from then on, while tickets already issued stay valid (SES-005, SES-006, SES-001).
+    /// Changes the status of `world` while the server runs, through the function `cs-server world
+    /// status` runs (SRV-031, Q-1695): the server list shows it, and new selections and world
+    /// entries follow it from then on, while tickets already issued stay valid and characters
+    /// already in the world stay (SES-005, SES-006, SES-001).
     pub fn set_world_status(&self, world: WorldId, status: WorldStatus) -> Result<(), HarnessError> {
         if self.server().set_world_status_for_test(world, status) {
             Ok(())
@@ -404,8 +412,8 @@ impl Harness {
     }
 
     /// Plays `script` as [`Self::play_wire_script`] does, from the sources and with the changes
-    /// `options` gives. Login maintenance ends with the script, and filled hashing slots are
-    /// given back.
+    /// `options` gives. Login maintenance ends with the script, filled hashing slots are given
+    /// back, and a switched world gets its configured status back.
     pub async fn play_wire_script_with(
         &self,
         script: &[u8],
@@ -429,6 +437,9 @@ impl Harness {
                 }
                 if options.switch_fill_hash {
                     filled = server.fill_new_source_hash_slots_for_test();
+                }
+                if options.switch_world_maintenance {
+                    server.set_world_status_for_test(WIRE_SCRIPT_WORLD, WorldStatus::Maintenance);
                 }
             }
             let Some((&tag, after_tag)) = rest.split_first() else {
@@ -515,6 +526,15 @@ impl Harness {
         drop(filled);
         if options.maintenance || options.switch_maintenance {
             server.set_login_maintenance(false);
+        }
+        if options.switch_world_maintenance
+            && let Some(world) = server
+                .config()
+                .worlds
+                .iter()
+                .find(|world| world.id == WIRE_SCRIPT_WORLD)
+        {
+            server.set_world_status_for_test(world.id, world.status);
         }
         if options.forget_login_limits {
             // A hash a closed connection left running still holds its slot.

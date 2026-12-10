@@ -166,6 +166,94 @@ war = 5
         problems.iter().map(ToString::to_string).collect()
     }
 
+    const COMBAT: &str = r#"column = [
+        { name = "id", type = "u32", key = true },
+        { name = "talk", type = "enum", values = ["auto", "event", "warp_list"], default = "auto" },
+        { name = "talk_arg", type = "u32", default = 0 },
+    ]"#;
+
+    /// Template 1 and 3 spawn in the dock, whose warps have group 8; template 2 spawns nowhere.
+    fn dock() -> ZoneServer {
+        ZoneServer::from_slice(
+            b"format = 1
+start = { position = [2.0, 0.0, 2.0], heading = 0.0 }
+
+[[warp]]
+id = 5
+group = 8
+to_zone = 10
+to_position = [2.0, 0.0, 2.0]
+
+[[spawn]]
+template = 1
+position = [2.0, 0.0, 2.0]
+
+[[spawn]]
+template = 3
+position = [2.0, 0.0, 2.0]
+",
+        )
+        .unwrap()
+    }
+
+    fn warp_groups(rows: &str, zones: &[ZoneServer], deferred: bool) -> ContentDiagnostics {
+        let combat = crate::test_table(COMBAT, rows);
+        let mut diagnostics = ContentDiagnostics::default();
+        check_warp_groups(&combat, zones, deferred, &mut diagnostics);
+        diagnostics
+    }
+
+    /// SVD-004: `talk = warp_list` names a warp group that a zone where the template spawns has.
+    /// Other talk kinds are not warp references, and a template that spawns nowhere reaches no group.
+    #[test]
+    fn svd_004_warp_lists_need_their_group_in_a_zone_where_the_template_spawns() {
+        let rows = "[[row]]\nid=1\ntalk='warp_list'\ntalk_arg=8\n\
+                    [[row]]\nid=2\ntalk='warp_list'\ntalk_arg=8\n\
+                    [[row]]\nid=3\ntalk='warp_list'\ntalk_arg=9\n\
+                    [[row]]\nid=4\ntalk='event'\ntalk_arg=9\n";
+        let checked = warp_groups(rows, &[dock()], false);
+        assert_eq!(
+            messages(&checked.problems),
+            [
+                "tables/npc_combat.cstbl: row key 2, column talk_arg: no warp group 8 in a zone where the template spawns",
+                "tables/npc_combat.cstbl: row key 3, column talk_arg: no warp group 9 in a zone where the template spawns",
+            ]
+        );
+        assert!(checked.warnings.is_empty());
+
+        let reachable = warp_groups("[[row]]\nid=1\ntalk='warp_list'\ntalk_arg=8\n", &[dock()], false);
+        assert!(reachable.problems.is_empty() && reachable.warnings.is_empty());
+
+        // No zone in view: every list is unreachable.
+        let no_zones = warp_groups("[[row]]\nid=1\ntalk='warp_list'\ntalk_arg=8\n", &[], false);
+        assert_eq!(no_zones.problems.len(), 1);
+    }
+
+    /// SVD-004: a reference into warp groups the package does not have is not checked; the build
+    /// warns once for the column.
+    #[test]
+    fn svd_004_warp_lists_without_zone_data_warn_once_for_the_column() {
+        let rows = "[[row]]\nid=2\ntalk='warp_list'\ntalk_arg=8\n\
+                    [[row]]\nid=3\ntalk='warp_list'\ntalk_arg=9\n";
+        let deferred = warp_groups(rows, &[], true);
+        assert!(deferred.problems.is_empty());
+        assert_eq!(
+            messages(&deferred.warnings),
+            [
+                "tables/npc_combat.cstbl: column talk_arg: reference check deferred, warp groups unavailable (SVD-004)"
+            ]
+        );
+
+        // Lists that are all reachable need no warning, and a table without warp lists is not checked.
+        assert!(
+            warp_groups("[[row]]\nid=1\ntalk='warp_list'\ntalk_arg=8\n", &[dock()], true)
+                .warnings
+                .is_empty()
+        );
+        let none = warp_groups("[[row]]\nid=4\ntalk='event'\ntalk_arg=9\n", &[], true);
+        assert!(none.problems.is_empty() && none.warnings.is_empty());
+    }
+
     /// SVD-011: a spawn's `war` must name a war of the profile and its `objective` a keeper or
     /// monument link; each problem names the file, the spawn and the field. Where the war data is
     /// not available (the server's load) both checks are deferred with one warning each.

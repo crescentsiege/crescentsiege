@@ -13,6 +13,7 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand};
 use cs_pack_core::{Channel, Limits as ContentLimits, RealmId};
 use cs_platform::log::LogSettings;
+use cs_server::admin::moderation::Request as ModerationRequest;
 use cs_server::admin::{self, AdminCommand, AdminContext, character::ListCharactersOptions};
 use cs_server::config::{self, ContentConfig, ServerConfig, default_status_socket};
 use cs_server::ops::client;
@@ -20,7 +21,7 @@ use cs_server::ops::protocol::{Password, Request};
 use cs_server::ops::shutdown;
 use cs_server::report::chain;
 use cs_server::server::{Server, ServerError, StopFile};
-use cs_storage::{DEFAULT_BUSY_TIMEOUT, SqliteStorage, WorldId, ZoneId};
+use cs_storage::{DEFAULT_BUSY_TIMEOUT, WorldId, ZoneId};
 
 const PROGRAM_NAME: &str = "cs-server";
 /// Status socket time-outs when no configuration names them.
@@ -93,6 +94,22 @@ enum Command {
         #[command(subcommand)]
         action: admin::social::ClanCommand,
     },
+    /// List or close players' reports, live or on a stopped realm (GM-012, WAR-086).
+    Report {
+        /// World ID. The server's default world is used if omitted.
+        #[arg(long, global = true)]
+        world: Option<WorldId>,
+        #[command(subcommand)]
+        action: ReportAction,
+    },
+    /// List running mutes, detentions and bans, and the ban history (GM-012).
+    Moderation {
+        /// World ID. The server's default world is used if omitted.
+        #[arg(long, global = true)]
+        world: Option<WorldId>,
+        #[command(subcommand)]
+        action: ModerationAction,
+    },
     /// Manage mail in server storage (CSS-161).
     Mail {
         #[arg(long, global = true)]
@@ -102,9 +119,17 @@ enum Command {
     },
     /// Apply pending numbered SQLite schema migrations (SRV-002, ARCH-093).
     Migrate,
-    /// Back up SQLite to a new file, including while the realm is running (OPS-031).
+    /// Back up SQLite to a new file, including while the realm is running (OPS-031). The copy
+    /// is checked with PRAGMA integrity_check before it is published; one that fails is deleted
+    /// and the command exits with status 4.
     Backup {
         /// Destination file, which must not already exist.
+        file: PathBuf,
+    },
+    /// Run PRAGMA integrity_check on any database file, read-only (OPS-031). Prints `ok`, or the
+    /// first problems and exits with status 4; exits with status 1 when the file can't be read.
+    CheckDatabase {
+        /// The database file to check, which is never changed.
         file: PathBuf,
     },
     /// Load and validate every server-side asset of a content release (SRV-002, SRV-004).
@@ -122,6 +147,11 @@ enum Command {
         world: Option<WorldId>,
         #[command(subcommand)]
         action: WarAction,
+    },
+    /// Change a hosted world on the running server through its status socket (SRV-031).
+    World {
+        #[command(subcommand)]
+        action: WorldAction,
     },
     /// Shut a running server down gracefully through its status socket, as SIGTERM does
     /// (SRV-002, SRV-003). Run again during the countdown to skip the rest of it.
@@ -145,6 +175,24 @@ enum MailAction {
 }
 
 #[derive(Debug, Subcommand)]
+enum ReportAction {
+    /// List the open reports, newest first.
+    List,
+    /// Close an open report, with an optional reason.
+    Close { id: u32, reason: Option<String> },
+}
+
+#[derive(Debug, Subcommand)]
+enum ModerationAction {
+    /// List running mutes, detentions and bans.
+    List {
+        /// Also print every ban and unban with its time, author and reason.
+        #[arg(long)]
+        history: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum WarAction {
     /// Open a war, optionally overriding its configured duration.
     Open { war: u16, minutes: Option<u32> },
@@ -152,6 +200,20 @@ enum WarAction {
     Close { war: u16 },
     /// List war definitions and their current state.
     List,
+}
+
+#[derive(Debug, Subcommand)]
+enum WorldAction {
+    /// Set a world's status until the next restart, which reads `world.status` again. `locked`
+    /// and `maintenance` close the world to accounts with GM level 0 at server selection and
+    /// at world entry; GM accounts still enter. Characters already in the world stay.
+    Status {
+        /// World ID.
+        id: WorldId,
+        /// The new status.
+        #[arg(value_enum)]
+        status: config::WorldStatus,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -238,6 +300,41 @@ enum CharacterAction {
         #[arg(long, conflicts_with = "world")]
         by_id: bool,
     },
+    /// Mute a character, online or offline, for some minutes (0 ends its mute; GM-012).
+    Mute {
+        /// Character name (in --world).
+        character: String,
+        minutes: u32,
+        reason: Option<String>,
+        #[arg(long)]
+        world: Option<WorldId>,
+    },
+    /// End a character's detention (GM-012, WAR-087).
+    Release {
+        /// Character name (in --world).
+        character: String,
+        #[arg(long)]
+        world: Option<WorldId>,
+    },
+    /// Print a character's item and money rows of the item log, for disputes (GM-012, ISV-110).
+    History {
+        /// Character name (in --world).
+        character: String,
+        /// From this time: RFC 3339, Unix seconds, or a duration ago (e.g. 2h, 7d).
+        #[arg(long)]
+        since: Option<String>,
+        /// Up to this time, in the same forms.
+        #[arg(long)]
+        until: Option<String>,
+        /// Only rows of these kinds (e.g. trade_in trade_out); repeatable.
+        #[arg(long = "kind", num_args = 1.., value_name = "KIND")]
+        kinds: Vec<String>,
+        /// Print one JSON object instead of lines.
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        world: Option<WorldId>,
+    },
     /// Restore a soft-deleted character within purge_days (CHA-004).
     Restore {
         /// Character name (in --world) or numeric ID with --by-id.
@@ -287,7 +384,8 @@ fn main() -> ExitCode {
 
 /// A command that failed: the message `main` prints and the exit status. Every failure exits
 /// 1, except an offline admin command given a database that needs `migrate` first, which exits
-/// 2 (ARCH-093, Q-1690), and `migrate` given a damaged database, which exits 4 (OPS-031).
+/// 2 (ARCH-093, Q-1690), and a damaged database, which exits 4 (OPS-030): `migrate` refusing
+/// one, `backup` whose copy fails its check, and `check-database` finding problems (OPS-031).
 #[derive(Debug)]
 struct Failure {
     message: String,
@@ -330,7 +428,7 @@ fn run(cli: &Cli, ready_file: Option<&Path>, stop_file: Option<&Path>) -> ExitCo
     if let Some(db) = cli.db.clone() {
         cfg.set_storage_path(db);
     }
-    let log = match cs_server::logging::init(&cfg.log.to_platform(), cfg.log.audit_queue_lines) {
+    let log = match cs_server::logging::init(&cfg.log.to_platform(), &cfg.log.audit()) {
         Ok(guard) => guard,
         Err(err) => return fail(&chain(&err)),
     };
@@ -407,15 +505,15 @@ fn execute(cli: Cli) -> Result<(), Failure> {
             let cfg = load_optional_config(cli.config.as_deref(), &cli.overrides)?;
             let db_path = resolve_db_path(cli.db.as_deref(), cfg.as_ref())?;
             let timeout = cfg.map_or(DEFAULT_BUSY_TIMEOUT, |cfg| cfg.storage.busy_timeout);
-            SqliteStorage::backup(&db_path, &file, timeout).map_err(|err| {
-                format!(
-                    "could not back up {} to {}: {}",
-                    db_path.display(),
-                    file.display(),
-                    chain(&err)
-                )
-            })?;
-            println!("backed up {} to {}", db_path.display(), file.display());
+            // Exit status 4 when the copy failed its check (OPS-031).
+            admin::backup(&db_path, &file, timeout, &mut io::stdout().lock()).map_err(Failure::from)?;
+            Ok(())
+        }
+        Command::CheckDatabase { file } => {
+            let cfg = load_optional_config(cli.config.as_deref(), &cli.overrides)?;
+            let timeout = cfg.map_or(DEFAULT_BUSY_TIMEOUT, |cfg| cfg.storage.busy_timeout);
+            // Exit status 4 for a damaged file, 1 for one that can't be read (OPS-031).
+            admin::check_database_file(&file, timeout, &mut io::stdout().lock()).map_err(Failure::from)?;
             Ok(())
         }
         Command::CheckContent(args) => {
@@ -457,6 +555,13 @@ fn execute(cli: Cli) -> Result<(), Failure> {
             };
             Ok(run_live(&cli, "war", &request)?)
         }
+        Command::World {
+            action: WorldAction::Status { id, status },
+        } => Ok(run_live(
+            &cli,
+            "world status",
+            &Request::WorldStatus { world: id, status },
+        )?),
         Command::Status { json } => {
             let cfg = load_optional_config(cli.config.as_deref(), &cli.overrides)?;
             let target = LiveTarget::resolve(cfg.as_ref(), cli.db.as_deref(), cli.socket.as_deref())
@@ -584,7 +689,27 @@ fn execute(cli: Cli) -> Result<(), Failure> {
             world,
             action: MailAction::Purge,
         } => run_social_admin(&cli.config, &cli.overrides, &cli.db, &cli.socket, world, None),
+        Command::Report { world, action } => {
+            let request = match action {
+                ReportAction::List => ModerationRequest::ReportList { world },
+                ReportAction::Close { id, reason } => ModerationRequest::ReportClose { id, reason, world },
+            };
+            run_moderation(&cli.config, &cli.overrides, &cli.db, &cli.socket, request)
+        }
+        Command::Moderation {
+            world,
+            action: ModerationAction::List { history },
+        } => run_moderation(
+            &cli.config,
+            &cli.overrides,
+            &cli.db,
+            &cli.socket,
+            ModerationRequest::ModerationList { history, world },
+        ),
         Command::Character { action } => {
+            if let Some(request) = character_moderation(&action) {
+                return run_moderation(&cli.config, &cli.overrides, &cli.db, &cli.socket, request);
+            }
             let cfg = load_optional_config(cli.config.as_deref(), &cli.overrides)?;
             let _log_guard = init_admin_logging(cfg.as_ref())?;
             let command = match action {
@@ -592,6 +717,13 @@ fn execute(cli: Cli) -> Result<(), Failure> {
                 CharacterAction::Rename { .. } => AdminCommand::Rename,
                 CharacterAction::Move { zone, .. } => AdminCommand::Move(zone),
                 CharacterAction::Restore { .. } => AdminCommand::Restore,
+                CharacterAction::Mute { .. }
+                | CharacterAction::Release { .. }
+                | CharacterAction::History { .. } => {
+                    return Err("internal error: moderation commands are handled separately"
+                        .to_owned()
+                        .into());
+                }
             };
             let ctx =
                 match open_admin_context(cfg.as_ref(), cli.db.as_deref(), cli.socket.as_deref(), command)? {
@@ -654,10 +786,79 @@ fn execute(cli: Cli) -> Result<(), Failure> {
                     admin::character::restore(&ctx, &character, slot, world, by_id, &mut stdout)
                         .map_err(|err| chain(&err))?;
                 }
+                CharacterAction::Mute { .. }
+                | CharacterAction::Release { .. }
+                | CharacterAction::History { .. } => {}
             }
             Ok(())
         }
     }
+}
+
+/// The GM-012 request of a `character mute|release|history` command.
+fn character_moderation(action: &CharacterAction) -> Option<ModerationRequest> {
+    Some(match action {
+        CharacterAction::Mute {
+            character,
+            minutes,
+            reason,
+            world,
+        } => ModerationRequest::CharacterMute {
+            character: character.clone(),
+            minutes: *minutes,
+            reason: reason.clone(),
+            world: *world,
+        },
+        CharacterAction::Release { character, world } => ModerationRequest::CharacterRelease {
+            character: character.clone(),
+            world: *world,
+        },
+        CharacterAction::History {
+            character,
+            since,
+            until,
+            kinds,
+            json,
+            world,
+        } => ModerationRequest::CharacterHistory {
+            character: character.clone(),
+            since: since.clone(),
+            until: until.clone(),
+            kinds: kinds.clone(),
+            json: *json,
+            world: *world,
+        },
+        _ => return None,
+    })
+}
+
+/// A GM-012 moderation command: through the running server's status socket while it holds the
+/// database, on the database otherwise; audited either way.
+fn run_moderation(
+    config: &Option<PathBuf>,
+    overrides: &[OsString],
+    db: &Option<PathBuf>,
+    socket: &Option<PathBuf>,
+    request: ModerationRequest,
+) -> Result<(), Failure> {
+    let cfg = load_optional_config(config.as_deref(), overrides)?;
+    let _log_guard = init_admin_logging(cfg.as_ref())?;
+    let command = request.describe();
+    let result: Result<(), Failure> = (|| match open_admin_context(
+        cfg.as_ref(),
+        db.as_deref(),
+        socket.as_deref(),
+        AdminCommand::AccountWrite,
+    )? {
+        Opened::Live(target) => Ok(target.run(&Request::Moderation(request))?),
+        Opened::Offline(ctx) => {
+            let path = resolve_db_path(db.as_deref(), cfg.as_ref())?;
+            let mut stdout = io::stdout().lock();
+            Ok(admin::moderation::run(&ctx, &path, &request, None, &mut stdout)?)
+        }
+    })();
+    tracing::info!(event = cs_server::logging::ADMIN_COMMAND_EVENT, actor = "local operator", %command, ok = result.is_ok(), error = ?result.as_ref().err().map(|failure| &failure.message), "moderation admin command");
+    result
 }
 
 fn run_social_admin(
@@ -717,17 +918,25 @@ fn load_optional_config(
 /// writes out what is queued when the command's arm drops it, before the process exits, also
 /// when the command fails or panics (ARCH-120).
 fn init_admin_logging(cfg: Option<&ServerConfig>) -> Result<cs_server::logging::ServerLog, String> {
-    let (settings, audit_lines) = cfg.map_or_else(
+    // OPS-033: the audit lines of an admin command go to the server's `<file_prefix>-audit` files.
+    let (settings, audit) = cfg.map_or_else(
         || {
             let settings = LogSettings {
                 queue_lines: config::DEFAULT_LOG_QUEUE_LINES,
                 ..LogSettings::default()
             };
-            (settings, config::DEFAULT_AUDIT_QUEUE_LINES)
+            (
+                settings,
+                cs_server::logging::AuditSettings::queue_only(config::DEFAULT_AUDIT_QUEUE_LINES),
+            )
         },
-        |c| (c.log.to_platform_for_admin(), c.log.audit_queue_lines),
+        |c| (c.log.to_platform_for_admin(), c.log.audit()),
     );
-    cs_server::logging::init(&settings, audit_lines).map_err(|err| chain(&err))
+    let log = cs_server::logging::init(&settings, &audit).map_err(|err| chain(&err))?;
+    // GM-003 (Q-1700): an offline command's audit lines name the OS user, as a status socket
+    // command's line names the caller's uid and process.
+    log.name_operator(cs_server::admin::OsUser::current().audit_fields());
+    Ok(log)
 }
 
 fn resolve_db_path(db_flag: Option<&std::path::Path>, cfg: Option<&ServerConfig>) -> Result<PathBuf, String> {
@@ -920,6 +1129,9 @@ fn character_request(action: CharacterAction) -> Result<Request, String> {
         },
         CharacterAction::List { .. } => {
             return Err("character list reads the database directly".to_owned());
+        }
+        CharacterAction::Mute { .. } | CharacterAction::Release { .. } | CharacterAction::History { .. } => {
+            return Err("moderation commands are sent as their own requests".to_owned());
         }
     })
 }

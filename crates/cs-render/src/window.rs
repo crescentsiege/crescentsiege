@@ -518,7 +518,9 @@ fn encode_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "gpu")]
     use crate::{Brightness, Multisampling, ui::UiRenderer};
+    #[cfg(feature = "gpu")]
     use cs_ui::draw::{UiDrawList, UiFilter, UiQuad, UiTexture};
 
     /// ENG-032, REN-002: the renderer owns the present mode, which follows vertical sync: FIFO with it, and a mode
@@ -529,6 +531,7 @@ mod tests {
         assert_eq!(present_mode(false), wgpu::PresentMode::AutoNoVsync);
     }
 
+    #[cfg(feature = "gpu")]
     #[test]
     fn t_set_14_and_t_inp_14_bgra_readback_after_brightness_with_and_without_ui() {
         let gpu = GpuDevice::headless().unwrap();

@@ -648,6 +648,14 @@ const INTEGERS: &[(&str, i64, i64, i64, &str)] = &[
     ("clans.create_cost", 0, i64::MAX, 0, "Create cost."),
     ("clans.transfer_rows", 1, 8, 3, "Transfer rows."),
     ("clans.purge_days", 0, U16, 30, "Purge days."),
+    // CSS-170 (server; Q-1698, Q-1702): `pending_days` under `[social]` in profile/social.toml.
+    (
+        "social.pending_days",
+        0,
+        U16,
+        30,
+        "Days a pending clan entry waits for its offline character before daily maintenance drops it; 0 keeps it forever (OPS-033).",
+    ),
     ("clans.donate_min_counter", 0, i64::MAX, 0, "Donate min counter."),
     ("clans.donate_max", 1, i64::MAX, 1000000000, "Donate max."),
     ("alliances.max_clans", 1, 16, 4, "Max clans."),

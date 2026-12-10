@@ -641,7 +641,7 @@ async fn t_gm_01_and_t_ses_04_command_levels_effects_and_audit() {
         expected.extend([("Guide", "/help", true), ("Guide", "where", true), ("Guide", "where aUdItOr", false), ("Guide", "where oRdInArY", true)]);
 
         let list = ok(gm(&mut director, "help").await);
-        assert_eq!(list, "help, where, goto, summon, zone, spawn, kill, heal, level, exp, skillpoints, statpoints, skillreset, statreset, status, unstatus, cooldowns, cast, class, speed, equip, give, take, money, mallpoints, mallgive, inventory, durability, state, droptest, drop, itemlog, familiar, familiarlevel, familiarfeed, familiarmake, castle, companiondismiss, showcase, fortune, sealed, stalls, stall, time, clock, bind, schedule, var, worldvar, event, release, quests, quest, questcount, party, partykick, partydisband, weather, notice, kick, mute, invisible, shutdown, clan info, clan rename, clan chief, clan duty, clan add, clan remove, clan tier, clan points, clan notice, clan symbol, clan disband, clan restore, alliance dissolve, clanwar end, ranking compute, ranking show, rename, mail send, mail list, room close, namehistory");
+        assert_eq!(list, "help, where, goto, summon, zone, spawn, kill, heal, level, exp, skillpoints, statpoints, skillreset, statreset, status, unstatus, cooldowns, cast, class, speed, equip, give, take, money, mallpoints, mallgive, inventory, durability, state, droptest, drop, itemlog, familiar, familiarlevel, familiarfeed, familiarmake, castle, companiondismiss, showcase, fortune, sealed, stalls, stall, time, clock, bind, schedule, var, worldvar, event, release, quests, quest, questcount, party, partykick, partydisband, weather, notice, kick, mute, ban, unban, invisible, shutdown, clan info, clan rename, clan chief, clan duty, clan add, clan remove, clan tier, clan points, clan notice, clan symbol, clan disband, clan restore, alliance dissolve, clanwar end, ranking compute, ranking show, rename, mail send, mail list, room close, namehistory, mutes, detained, reports, report close");
         expected.push(("Director", "help", true));
 
         let (_, teleport) = gm_and_update(&mut operator, "goto 1 17 19", |message| match message {
@@ -1833,6 +1833,10 @@ const GM_TABLE: &[GmRow] = &[
     row(2, "mail list", Some("mail list {}")),
     row(2, "room close", Some("room close {}")),
     row(2, "namehistory", Some("namehistory character {}")),
+    row(2, "mutes extra", None),
+    row(2, "detained extra", None),
+    row(2, "reports x", None),
+    row(2, "report close x", None),
     row(2, "war waves x", None),
     row(2, "war counts x", None),
     row(3, "cast x", Some("cast 1 {}")),

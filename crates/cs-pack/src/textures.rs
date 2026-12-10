@@ -335,4 +335,126 @@ mod tests {
         }
         Ok(())
     }
+
+    /// An uncompressed 32-bit TGA with a top-left origin.
+    fn tga(image: &RgbaImage) -> Vec<u8> {
+        let mut bytes = vec![0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        for side in [image.width(), image.height()] {
+            bytes.extend((side as u16).to_le_bytes());
+        }
+        bytes.extend([32, 0x28]);
+        for Rgba([r, g, b, a]) in image.pixels() {
+            bytes.extend([*b, *g, *r, *a]);
+        }
+        bytes
+    }
+
+    // TEX-030: native encodings store their block format and a full box-filtered mip chain; BC1 keeps alpha
+    // only when a texel needs it, and `rgba8` stores the decoded source texels.
+    #[test]
+    fn tex_030_native_encodings_store_their_format_and_mip_chain() -> Result<()> {
+        let id = "art/sample.tga".parse()?;
+        let image = RgbaImage::from_fn(6, 5, |x, y| {
+            Rgba([
+                40 * x as u8,
+                50 * y as u8,
+                200,
+                if (x, y) == (0, 0) { 0 } else { 255 },
+            ])
+        });
+        let source = tga(&image);
+        for (encode, format) in [
+            (Encoding::Bc1, PixelFormat::Bc1Rgba),
+            (Encoding::Bc3, PixelFormat::Bc3),
+            (Encoding::Bc4, PixelFormat::Bc4Unorm),
+            (Encoding::Bc5, PixelFormat::Bc5Unorm),
+            (Encoding::Bc7, PixelFormat::Bc7),
+            (Encoding::Rgba8, PixelFormat::Rgba8),
+        ] {
+            let settings = Settings {
+                encode,
+                mips: true,
+                color_space: Transfer::Linear,
+            };
+            let bytes = super::encode(&source, &id, TextureSource::Tga, settings)?;
+            let texture = texture::read(&bytes)?;
+            let info = texture.info();
+            assert_eq!(info.payload, Payload::Native(format));
+            assert_eq!((info.color_space, info.color_primaries), (ColorSpace::Linear, 0));
+            let (block_width, block_height, block_bytes) = format.block_layout();
+            let levels: Vec<_> = texture
+                .levels()
+                .iter()
+                .map(|level| (level.width, level.height, level.stored_bytes.len()))
+                .collect();
+            let expected: Vec<_> = [(6, 5), (3, 2), (1, 1)]
+                .into_iter()
+                .map(|(width, height)| {
+                    let blocks = u32::div_ceil(width, block_width) * u32::div_ceil(height, block_height);
+                    (width, height, (blocks * block_bytes) as usize)
+                })
+                .collect();
+            assert_eq!(levels, expected, "{encode:?}");
+        }
+        let rgba8 = Settings {
+            encode: Encoding::Rgba8,
+            mips: false,
+            color_space: Transfer::Srgb,
+        };
+        let bytes = super::encode(&source, &id, TextureSource::Tga, rgba8)?;
+        let texture = texture::read(&bytes)?;
+        assert_eq!(texture.info().color_space, ColorSpace::Srgb);
+        assert_eq!(texture.levels().len(), 1);
+        assert_eq!(texture.levels()[0].stored_bytes, image.as_raw().as_slice());
+
+        let opaque = RgbaImage::from_fn(4, 4, |x, _| Rgba([60 * x as u8, 9, 9, 200]));
+        let bc1 = Settings {
+            encode: Encoding::Bc1,
+            ..Settings::default()
+        };
+        let bytes = super::encode(&tga(&opaque), &id, TextureSource::Tga, bc1)?;
+        assert_eq!(
+            texture::read(&bytes)?.info().payload,
+            Payload::Native(PixelFormat::Bc1Rgb)
+        );
+        // A truncated TGA is refused before decoding.
+        let error = super::encode(&source[..20], &id, TextureSource::Tga, rgba8)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "truncated TGA pixels");
+        Ok(())
+    }
+
+    // TEX-030, TEX-004: sRGB mips average in linear light, linear mips average the stored values.
+    #[test]
+    fn tex_030_tex_004_mips_average_srgb_in_linear_light() {
+        let pair = RgbaImage::from_fn(2, 1, |x, _| Rgba([255 * x as u8; 4]));
+        let linear = mipmaps(&pair, true, ColorSpace::Linear);
+        assert_eq!(linear.len(), 1);
+        assert_eq!(linear[0].get_pixel(0, 0).0, [128; 4]);
+        let srgb = mipmaps(&pair, true, ColorSpace::Srgb);
+        assert_eq!(srgb[0].get_pixel(0, 0).0, [188, 188, 188, 128]);
+        assert!(mipmaps(&pair, false, ColorSpace::Srgb).is_empty());
+    }
+
+    // TEX-030: [textures] rules match source paths and the last declared matching rule wins.
+    #[test]
+    fn tex_030_rules_pick_the_last_declared_match() {
+        let table: RuleTable = toml::from_str(
+            "\"zz/**\" = { encode = \"bc4\" }\n\"**\" = { encode = \"bc7\" }\n\"ui/*.png\" = { encode = \"rgba8\", mips = false }\n",
+        )
+        .unwrap();
+        let rules = Rules::new(table).unwrap();
+        let settings = |path: &str| {
+            let settings = rules.for_source(&path.parse().unwrap());
+            (format!("{:?}", settings.encode), settings.mips)
+        };
+        assert_eq!(settings("ui/a.png"), ("Rgba8".to_owned(), false));
+        assert_eq!(settings("ui/deep/a.png"), ("Bc7".to_owned(), true));
+        // Declaration order decides, not key order: `**` comes after `zz/**`.
+        assert_eq!(settings("zz/a.png"), ("Bc7".to_owned(), true));
+        let invalid: RuleTable = toml::from_str("\"ui/[\" = {}\n").unwrap();
+        let error = Rules::new(invalid).err().unwrap().to_string();
+        assert!(error.contains("[textures] glob \"ui/[\""), "{error}");
+    }
 }

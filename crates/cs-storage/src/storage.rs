@@ -123,8 +123,12 @@ pub trait Storage: Send + Sync {
     /// original slot if `target_slot` is `None` (CHA-004).
     fn restore_character(&self, id: CharId, target_slot: Option<u8>) -> Result<Character, StorageError>;
 
-    /// Permanently deletes soft-deleted characters past `purge_days` and expired name holds (CHA-004).
-    fn purge_expired(&self) -> Result<PurgeReport, StorageError>;
+    /// Permanently deletes soft-deleted characters past `purge_days` and expired name holds
+    /// (CHA-004, OPS-033): at most `limit` of each, oldest first, in one short transaction. A
+    /// purged character's items go with it; `item_log` rows stay for ISV-110's own retention.
+    /// A sealed character held by one of those items is purged with it and counted, beyond
+    /// `limit` (Q-1702). A backlog goes in several calls, so other writes run between them.
+    fn purge_expired(&self, limit: u32) -> Result<PurgeReport, StorageError>;
 
     /// Renames an active character, enforcing CHA-003 and holding the old name (owned by this
     /// character) for `name_hold_days` (CHA-008).
@@ -302,6 +306,15 @@ pub trait Storage: Send + Sync {
     fn prune_item_log(&self, before: i64, limit: u32) -> Result<u64, StorageError> {
         let _ = (before, limit);
         Err(StorageError::non_retryable("item storage operation unavailable"))
+    }
+
+    /// Deletes at most `limit` `social_pending` rows (CSS-045) older than `before`, oldest
+    /// first, and returns how many it deleted (`social.pending_days`, OPS-033).
+    fn prune_social_pending(&self, before: i64, limit: u32) -> Result<u64, StorageError> {
+        let _ = (before, limit);
+        Err(StorageError::non_retryable(
+            "social storage operation unavailable",
+        ))
     }
 
     fn kv_get(&self, key: &str) -> Result<Option<String>, StorageError>;
@@ -530,9 +543,9 @@ impl<S: Storage> Storage for DelayedStorage<S> {
         self.inner.restore_character(id, target_slot)
     }
 
-    fn purge_expired(&self) -> Result<PurgeReport, StorageError> {
+    fn purge_expired(&self, limit: u32) -> Result<PurgeReport, StorageError> {
         self.delay.sleep_if_needed();
-        self.inner.purge_expired()
+        self.inner.purge_expired(limit)
     }
 
     fn rename_character(&self, id: CharId, new_name: &str) -> Result<Character, StorageError> {
@@ -705,6 +718,11 @@ impl<S: Storage> Storage for DelayedStorage<S> {
     fn prune_item_log(&self, before: i64, limit: u32) -> Result<u64, StorageError> {
         self.delay.sleep_if_needed();
         self.inner.prune_item_log(before, limit)
+    }
+
+    fn prune_social_pending(&self, before: i64, limit: u32) -> Result<u64, StorageError> {
+        self.delay.sleep_if_needed();
+        self.inner.prune_social_pending(before, limit)
     }
 
     fn world_request(

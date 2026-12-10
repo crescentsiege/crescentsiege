@@ -3839,7 +3839,7 @@ mod object_npcs;
 #[path = "world_session/familiar_ui.rs"]
 mod familiar_ui;
 
-#[cfg(feature = "dev")]
+#[cfg(all(feature = "dev", feature = "gpu"))]
 #[path = "world_session/model_dimensions.rs"]
 mod model_dimensions;
 

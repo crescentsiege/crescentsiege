@@ -248,6 +248,7 @@ fn resolve_pipeline(device: &wgpu::Device) -> wgpu::RenderPipeline {
 }
 
 #[cfg(test)]
+#[cfg(feature = "gpu")]
 mod tests {
     use cs_formats::mesh::{AlphaSource, AlphaTest, ColourOp, Comparison, Filter, Texture2Mode};
     use wgpu::util::DeviceExt as _;

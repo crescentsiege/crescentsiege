@@ -163,6 +163,7 @@ impl EffectDraw {
 }
 
 #[cfg(test)]
+#[cfg(feature = "gpu")]
 mod tests {
     use std::convert::Infallible;
     use std::time::Duration;
