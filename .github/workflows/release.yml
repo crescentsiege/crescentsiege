@@ -46,6 +46,12 @@ jobs:
       - name: Toolchain
         shell: bash
         run: rustup show active-toolchain || rustup toolchain install
+      # Most of this job is compiling the dependencies. The cache keeps their build (not the workspace's own crates)
+      # between runs. A run on a tag can read the cache that a run on main saved but its own would only serve that
+      # tag, so only runs on main save it; the first run dispatched on main after a dependency change fills it.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Tests
         shell: bash
         run: |

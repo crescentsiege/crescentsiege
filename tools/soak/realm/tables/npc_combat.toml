@@ -1,0 +1,12 @@
+# Soak realm: the smoke fixture's monster fights back and has more health, so bots trade blows
+# with it instead of one-shotting it.
+[[row]]
+id=1
+aggression='aggressive'
+hp_max=60
+search_range=5
+chase_range=20
+attack_interval=1.5
+attack_range=2
+money_min=2
+money_max=2

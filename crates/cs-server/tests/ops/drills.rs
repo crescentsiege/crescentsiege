@@ -132,8 +132,14 @@ stack_max = 8
 /// A signed release with blades, rations, four one-hit-point monsters that drop a blade, and a
 /// warp each way between the two zones.
 fn drill_release() -> BuiltRelease {
+    drill_release_with(None)
+}
+
+/// [`drill_release`] with a profile values file (`profile/<file>.toml`) added.
+fn drill_release_with(profile_values: Option<(&'static str, &str)>) -> BuiltRelease {
     build_synthetic_release(ReleaseOverrides {
         sign_with_realm_file: true,
+        profile_values,
         extra_files: BTreeMap::from([
             ("tables/items.toml", ITEMS),
             ("tables/drop_tables.toml", "[[row]]\nid = 11\n"),
@@ -369,7 +375,8 @@ impl Release {
 }
 
 /// The game server's configuration file, in the shape of the hosting guide's `server.toml`,
-/// on loopback behind the forwarder. `world` and `server` add keys to their sections.
+/// on loopback behind the forwarder. `world`, `server` and `log` add keys to their sections
+/// (`log` comes last, so it may also add sections of its own).
 fn realm_toml(
     port: u16,
     public_port: u16,
@@ -377,6 +384,7 @@ fn realm_toml(
     db: &Path,
     world: &str,
     server: &str,
+    log: &str,
 ) -> String {
     format!(
         r#"[login]
@@ -415,6 +423,7 @@ trusted_addresses = ["{FORWARDER}"]
 [log]
 level = "info"
 console = true
+{log}
 "#,
         release_dir = release.dir.display(),
         realm_file = release.realm_file.display(),
@@ -438,6 +447,8 @@ struct Realm {
     release: Release,
     world: String,
     server: String,
+    /// Keys of `[log]`, and sections after it.
+    log: String,
     tls: BotTls,
     forwarder: Forwarder,
     starts: usize,
@@ -474,6 +485,7 @@ impl Realm {
             release: release.clone(),
             world: world.to_owned(),
             server: server.to_owned(),
+            log: String::new(),
             forwarder: Forwarder::start().await,
             starts: 0,
         };
@@ -489,6 +501,7 @@ impl Realm {
             &self.db,
             &self.world,
             &self.server,
+            &self.log,
         );
         fs::write(&self.config, toml).unwrap();
     }
@@ -801,8 +814,13 @@ async fn login(
 }
 
 async fn enter_through(forwarder: SocketAddr, tls: &BotTls, player: &Player, password: &str) -> InWorld {
-    let (mut login, answer) = login(forwarder, tls, player.source, player.account, password).await;
+    let (login, answer) = login(forwarder, tls, player.source, player.account, password).await;
     answer.unwrap_or_else(|fail| panic!("{} could not log in: {fail:?}", player.account));
+    enter_after_login(login, forwarder, tls, player).await
+}
+
+/// The rest of [`enter_through`] once `login` is logged in: the ticket, the world, the entry.
+async fn enter_after_login(mut login: Bot, forwarder: SocketAddr, tls: &BotTls, player: &Player) -> InWorld {
     let ticket = timeout(WAIT, login.select_server(1)).await.unwrap().unwrap();
     // `world.public_port`: the world ticket sends the player back through the forwarder.
     assert_eq!(ticket.port, forwarder.port());
@@ -826,6 +844,24 @@ async fn enter_through(forwarder: SocketAddr, tls: &BotTls, player: &Player, pas
 
 /// `giver` hands `item` at `at` to `taker` in a two-sided trade.
 async fn trade(giver: &mut InWorld, taker: &mut InWorld, at: Pos, item: &ItemInst) {
+    open_trade(giver, taker).await;
+    offer(giver, taker, at, item).await;
+    giver.bot.decide_trade().unwrap();
+    taker.bot.decide_trade().unwrap();
+    for peer in [&mut *giver, &mut *taker] {
+        receive(&mut peer.bot, "the finished trade", |message| match message {
+            ServerMessage::TradeState(state) if state.state == TradePhase::None => {
+                assert_eq!(state.reason, Some(TradeReason::Done));
+                Some(())
+            }
+            _ => None,
+        })
+        .await;
+    }
+}
+
+/// `giver` asks `taker` to trade, `taker` accepts, and both see the trade open.
+async fn open_trade(giver: &mut InWorld, taker: &mut InWorld) {
     let (from, to) = (giver.me(), taker.me());
     // A player asks at most once per `trade.ask_interval` (3 s by default): `busy` until then.
     loop {
@@ -858,6 +894,10 @@ async fn trade(giver: &mut InWorld, taker: &mut InWorld, at: Pos, item: &ItemIns
         })
         .await;
     }
+}
+
+/// `giver` offers `item` at `at` in the open trade, and `taker` sees the offer.
+async fn offer(giver: &mut InWorld, taker: &mut InWorld, at: Pos, item: &ItemInst) {
     let seq = giver.next_item_seq();
     giver
         .bot
@@ -878,18 +918,6 @@ async fn trade(giver: &mut InWorld, taker: &mut InWorld, at: Pos, item: &ItemIns
         _ => None,
     })
     .await;
-    giver.bot.decide_trade().unwrap();
-    taker.bot.decide_trade().unwrap();
-    for peer in [&mut *giver, &mut *taker] {
-        receive(&mut peer.bot, "the finished trade", |message| match message {
-            ServerMessage::TradeState(state) if state.state == TradePhase::None => {
-                assert_eq!(state.reason, Some(TradeReason::Done));
-                Some(())
-            }
-            _ => None,
-        })
-        .await;
-    }
 }
 
 /// An inventory as comparable rows: place, serial, item and count.
@@ -1351,6 +1379,10 @@ async fn ops_031_backups_while_players_play_restore_into_fresh_servers() {
     }
     drop(built);
 }
+
+// OPS-031 over months: the start-up check, a restore from an older backup, scheduled backups.
+#[path = "data_safety.rs"]
+mod data_safety;
 
 // ---------------------------------------------------------------------------------------------
 // SRV-003, OPS-030: drain and restart
@@ -1877,6 +1909,7 @@ async fn ops_030_the_container_command_line_and_docker_exec_operator_commands() 
             &database,
             "",
             "shutdown_countdown = \"3s\"",
+            "",
         );
         fs::write(&config, toml).unwrap();
     };
@@ -2081,3 +2114,8 @@ async fn create_and_enter(
         character: CharId(id),
     }
 }
+
+// Moderation drills: reports, mutes, detentions, kicks and bans, offline and live, with the audit
+// trail an operator reads, and the item log a dispute needs.
+#[path = "moderation.rs"]
+mod moderation;

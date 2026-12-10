@@ -3425,7 +3425,10 @@ async fn t_isv_13_audit_kinds_and_atomic_transfer_rollback() {
         opened
     );
     assert_eq!(logs(&query), ItemLogKind::ALL.len() as i64 + 1);
-    store.prune_item_log(i64::MAX).unwrap().await.unwrap();
+    assert_eq!(
+        store.prune_item_log(i64::MAX, u32::MAX).unwrap().await.unwrap(),
+        ItemLogKind::ALL.len() as i64 + 1
+    );
     assert_eq!(logs(&query), 0);
     drop(store);
     worker.join().unwrap();

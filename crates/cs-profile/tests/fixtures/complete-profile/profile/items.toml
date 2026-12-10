@@ -25,6 +25,7 @@ model_scale = 1.25
 model_offset = 0.5
 bundle_max = 4
 lifetime = 120
+max_bundles = 500
 with_corpse = true
 owner_time = 30
 party_sees = false

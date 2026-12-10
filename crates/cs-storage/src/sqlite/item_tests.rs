@@ -215,10 +215,89 @@ async fn isv_110_every_kind_is_logged_through_the_queue_with_its_columns_and_old
     }
 
     // Rows older than the cut-off go; the rest stay.
-    store.prune_item_log(NOW - 90).unwrap().await.unwrap();
+    assert_eq!(store.prune_item_log(NOW - 90, 1000).unwrap().await.unwrap(), 10);
     let kept = rows();
     assert_eq!(kept.len(), kinds.len() - 10);
     assert!(kept.iter().all(|row| row.0 >= NOW - 90));
+    drop(store);
+    worker.join().unwrap();
+}
+
+/// ISV-110: a large backlog of rows past `items.log_days` goes in bounded batches, each one
+/// storage operation of at most `limit` rows, oldest first; rows younger than the cut-off stay;
+/// a write queued behind one batch is done before the next batch is sent, not after the last.
+#[tokio::test]
+async fn isv_110_a_large_item_log_backlog_is_pruned_in_bounded_batches_oldest_first() {
+    const OLD: i64 = 25_000;
+    const YOUNG: i64 = 50;
+    const BATCH: u32 = 4_000;
+    let clock = ManualClock::new(NOW);
+    let open = shared(&clock);
+    let reader = open();
+    let cutoff = NOW - 90 * crate::SECS_PER_DAY;
+    // The backlog: one row a second before the cut-off, then the young rows after it.
+    reader
+        .lock_conn()
+        .unwrap()
+        .execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1 + ?2)
+             INSERT INTO item_log (time, kind, serial, zone, money)
+             SELECT CASE WHEN i <= ?1 THEN ?3 - i ELSE ?3 + i END, 'gm', i, 1, 0 FROM n",
+            rusqlite::params![OLD, YOUNG, cutoff],
+        )
+        .unwrap();
+    let count = |sql: &str| -> i64 {
+        reader
+            .lock_conn()
+            .unwrap()
+            .query_row(sql, [], |row| row.get(0))
+            .unwrap()
+    };
+    assert_eq!(count("SELECT count(*) FROM item_log"), OLD + YOUNG);
+
+    let (store, worker) = spawn_storage_task(open(), StorageTaskConfig::default()).unwrap();
+    // The first batch: the 4,000 oldest rows, and nothing younger than them.
+    assert_eq!(
+        store.prune_item_log(cutoff, BATCH).unwrap().await.unwrap(),
+        i64::from(BATCH)
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM item_log"),
+        OLD + YOUNG - i64::from(BATCH)
+    );
+    assert_eq!(
+        count("SELECT min(time) FROM item_log"),
+        cutoff - OLD + i64::from(BATCH)
+    );
+    // A write queued behind a batch is done before the next batch is sent.
+    let batch = store.prune_item_log(cutoff, BATCH).unwrap();
+    let write = store.kv_set("between_batches", "1").unwrap();
+    assert_eq!(batch.await.unwrap(), i64::from(BATCH));
+    write.await.unwrap();
+    assert_eq!(reader.kv_get("between_batches").unwrap().as_deref(), Some("1"));
+    assert_eq!(
+        count("SELECT count(*) FROM item_log"),
+        OLD + YOUNG - 2 * i64::from(BATCH)
+    );
+    // The rest, batch by batch, until one comes back short.
+    let mut batches = vec![i64::from(BATCH); 2];
+    loop {
+        let deleted = store.prune_item_log(cutoff, BATCH).unwrap().await.unwrap();
+        assert!(deleted <= i64::from(BATCH));
+        batches.push(deleted);
+        if deleted < i64::from(BATCH) {
+            break;
+        }
+    }
+    assert_eq!(batches, [4_000, 4_000, 4_000, 4_000, 4_000, 4_000, 1_000]);
+    assert_eq!(batches.iter().sum::<i64>(), OLD);
+    // Only the rows at or after the cut-off are left, and another pass finds nothing.
+    assert_eq!(count("SELECT count(*) FROM item_log"), YOUNG);
+    assert_eq!(
+        count(&format!("SELECT count(*) FROM item_log WHERE time < {cutoff}")),
+        0
+    );
+    assert_eq!(store.prune_item_log(cutoff, BATCH).unwrap().await.unwrap(), 0);
     drop(store);
     worker.join().unwrap();
 }

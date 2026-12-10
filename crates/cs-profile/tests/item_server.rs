@@ -482,3 +482,30 @@ fn isv_053_q_1440_party_range_from_defaults_to_bundle_and_accepts_taker() {
     let error = load("'victim'").unwrap_err().to_string();
     assert!(error.contains("party_range_from"), "{error}");
 }
+
+#[test]
+fn isv_051_q_1694_max_bundles_defaults_to_1000_and_is_bounded_by_the_zone_limit() {
+    let schema = profile_schema().unwrap();
+    let tables = engine_tables().unwrap();
+    let defaults = Profile::defaults(&schema, &tables);
+    assert_eq!(defaults.int("ground.max_bundles"), Some(1_000));
+    let load = |value: &str| {
+        let source = MemorySource::new()
+            .with(MANIFEST_ID, common::manifest("1.4", &["items"], &[]))
+            .with(ITEMS_FILE, format!("[ground]\nmax_bundles = {value}\n"));
+        Profile::load(&source, &schema, &tables)
+    };
+    for value in [1, 3, 20_000] {
+        let profile = load(&value.to_string()).unwrap();
+        assert_eq!(profile.int("ground.max_bundles"), Some(value));
+        assert_eq!(
+            profile.origin("ground.max_bundles"),
+            Some(&Origin::File(ITEMS_FILE.into()))
+        );
+    }
+    // ISV-151 holds a zone to 20,000 bundles; zero would leave no room for any bundle.
+    for value in ["0", "20001", "'many'"] {
+        let error = load(value).unwrap_err().to_string();
+        assert!(error.contains("max_bundles"), "{value}: {error}");
+    }
+}

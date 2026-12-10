@@ -197,3 +197,74 @@ whole_metres = true
     );
     world.end().await;
 }
+
+/// A warp to zone 2 whose rectangle holds [`WALKED`] but not [`START`]: x from 6.25 to 7.
+const WARP_EAST: &str = r#"
+[[warp]]
+id = 9
+trigger = { rects = [[6.25, 3.75, 7.0, 4.25]] }
+to_zone = 2
+to_position = [24.0, 0.0, 24.0]
+"#;
+
+/// Sends one report, waits until the zone holds it, runs one tick and returns what the tick
+/// sent (as far as a zone round trip after it). The tick must accept the report.
+async fn step(world: &World, bot: &mut Bot, entity: EntityId, input: MoveInput) -> Vec<ServerMessage> {
+    send_waiting(bot, entity, &[input]).await;
+    world.tick_zone(WORLD, 1, 1).await.unwrap();
+    let seen = zone_barrier(bot, entity).await;
+    assert!(
+        !seen
+            .iter()
+            .any(|message| matches!(message, ServerMessage::MoveCorrection(_))),
+        "{seen:?}"
+    );
+    seen
+}
+
+fn zone_changed(seen: &[ServerMessage]) -> bool {
+    seen.iter()
+        .any(|message| matches!(message, ServerMessage::ZoneChange(_)))
+}
+
+/// ZON-103 (Q-1694), SRV-003: a walk into a warp that still waits when the player logs out is
+/// applied before the save but fires no warp: the character is saved inside the trigger, in its
+/// own zone. Back in the world, a walk within the trigger fires nothing either; stepping out and
+/// back in fires the warp.
+#[tokio::test]
+async fn zon_103_q1694_a_waiting_move_into_a_warp_at_logout_saves_inside_without_firing() {
+    let _timed = Timed::start("zon_103_leave_warp");
+    let world = World::start(Content::new().zone(WARP_EAST)).await;
+    let (mut bot, id, entity) = walker(&world, "Lingerer").await;
+    send_waiting(&mut bot, entity, &[report(WALKED, 1)]).await;
+    bot.send(ClientMessage::Logout(Logout {})).unwrap();
+    let (seen, _) = until_closed(&mut bot).await;
+    assert!(!zone_changed(&seen), "{seen:?}");
+    let saved = world.saved(id).await;
+    assert_eq!(saved.zone, 1);
+    assert!(same_place(&saved, WALKED), "saved at {:?}", saved.position);
+
+    let (mut bot, entity, entry) = world.rejoin("Lingerer", id).await;
+    assert_eq!(entry.entered.zone, 1);
+    world.tick_zone(WORLD, 1, 20).await.unwrap();
+    // Within the trigger: no warp.
+    let seen = step(&world, &mut bot, entity, report([6.6, 0.0, 4.0], 1)).await;
+    assert!(!zone_changed(&seen), "{seen:?}");
+    world.tick_zone(WORLD, 1, 20).await.unwrap();
+    // Out of it: none either.
+    let seen = step(&world, &mut bot, entity, report([6.2, 0.0, 4.0], 2)).await;
+    assert!(!zone_changed(&seen), "{seen:?}");
+    world.tick_zone(WORLD, 1, 20).await.unwrap();
+    // Back in: the warp fires.
+    send_waiting(&mut bot, entity, &[report(WALKED, 3)]).await;
+    world.tick_zone(WORLD, 1, 1).await.unwrap();
+    let seen = until(&mut bot, |message| {
+        matches!(message, ServerMessage::ZoneChange(_))
+    })
+    .await;
+    let Some(ServerMessage::ZoneChange(change)) = seen.last() else {
+        unreachable!()
+    };
+    assert_eq!(change.zone, 2, "{seen:?}");
+    world.end().await;
+}

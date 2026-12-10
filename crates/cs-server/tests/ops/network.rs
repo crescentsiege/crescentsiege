@@ -901,6 +901,16 @@ fn srv_031_a_failed_start_removes_the_socket_and_an_unsafe_directory_is_refused(
     // The socket is bound before the listeners; when a listener then fails, it is removed.
     let taken = TcpListener::bind("127.0.0.1:0").unwrap();
     let stderr = failed(&run(taken.local_addr().unwrap().port()));
+    // SRV-001: the failure names the listener and the reason, which is also what the tests'
+    // own starts look for when a parallel test took their port first.
+    assert!(
+        stderr.contains(&format!("could not listen on {}", taken.local_addr().unwrap())),
+        "{stderr}"
+    );
+    assert!(
+        stderr.to_ascii_lowercase().contains("address already in use"),
+        "{stderr}"
+    );
     assert!(
         socket.parent().unwrap().is_dir(),
         "the socket directory was created: {stderr}"

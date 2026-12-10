@@ -34,6 +34,7 @@ pub(crate) fn value_in_items_file(name: &str) -> bool {
             | "ground.drop_owner_time"
             | "ground.lifetime"
             | "ground.look"
+            | "ground.max_bundles"
             | "ground.model"
             | "ground.model_offset"
             | "ground.model_scale"
@@ -135,6 +136,12 @@ pub fn register_profile(schema: &mut ProfileSchema) -> Result<(), RegisterError>
             T::int(10, 86400),
             180,
             "Ground bundle lifetime in seconds.",
+        ),
+        Entry::constant(
+            "ground.max_bundles",
+            T::int(1, 20_000),
+            1_000,
+            "Ground bundles a zone holds; a new one beyond it expires the oldest (ISV-051, Q-1694).",
         ),
         Entry::switch(
             "ground.with_corpse",

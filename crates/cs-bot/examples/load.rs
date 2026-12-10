@@ -108,6 +108,9 @@ struct Counters {
     chats: AtomicU64,
     trade_asks: AtomicU64,
     errors: Mutex<BTreeMap<String, u64>>,
+    /// The round trip of each accepted `Login`, in microseconds: mostly the server's password
+    /// hash check (Argon2id), plus its hashing queue.
+    logins: Mutex<Vec<u64>>,
     /// How trades ended, by `TradeState` reason.
     trades: Mutex<BTreeMap<String, u64>>,
 }
@@ -122,6 +125,13 @@ impl Counters {
             .unwrap_or_else(PoisonError::into_inner)
             .entry(kind.into())
             .or_default() += 1;
+    }
+
+    fn login(&self, took: Duration) {
+        self.logins
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(u64::try_from(took.as_micros()).unwrap_or(u64::MAX));
     }
 
     fn add(counter: &AtomicU64) {
@@ -377,6 +387,8 @@ fn report(
             println!("  {count:>6}  {kind}");
         }
     }
+    let mut logins = counters.logins.lock().unwrap_or_else(PoisonError::into_inner);
+    println!("{}", load::latency_line("logins", &mut logins));
     let errors = counters.errors.lock().unwrap_or_else(PoisonError::into_inner);
     println!("errors: {}", errors.values().sum::<u64>());
     for (kind, count) in errors.iter() {
@@ -677,16 +689,19 @@ async fn enter(index: usize, shared: &Shared) -> Result<(Bot, EnterWorld, ZoneEn
     let hello_ok = step("login hello", login.hello(hello(shared, Role::Login)))
         .await?
         .map_err(|reject| format!("login hello refused: {:?}", reject.reason))?;
+    let asked = Instant::now();
     match step("login", login.login(&name, password)).await? {
-        Ok(_) => {}
+        Ok(_) => shared.counters.login(asked.elapsed()),
         Err(fail) if fail.reason == LoginFailReason::BadCredentials && hello_ok.registration => {
             let created = step("register", login.create_account(&name, password)).await?;
             if created.result != CreateAccountReason::Ok {
                 return Err(format!("register refused: {:?}", created.result));
             }
+            let asked = Instant::now();
             step("login after register", login.login(&name, password))
                 .await?
                 .map_err(|fail| format!("login refused after register: {:?}", fail.reason))?;
+            shared.counters.login(asked.elapsed());
         }
         Err(fail) => return Err(format!("login refused: {:?}", fail.reason)),
     }

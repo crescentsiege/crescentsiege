@@ -56,6 +56,19 @@ impl Default for Settings {
     }
 }
 
+#[cfg(feature = "dev")]
+impl Settings {
+    /// The developer preview of a texture source with these settings, for hot reload (ENG-087): `rgba8` with mips,
+    /// in the same colour space, so it encodes in a fraction of the time the package's own encoding takes.
+    pub(crate) fn preview(self) -> Self {
+        Self {
+            encode: Encoding::Rgba8,
+            mips: true,
+            ..self
+        }
+    }
+}
+
 pub(crate) type RuleTable = BTreeMap<String, toml::Spanned<Settings>>;
 
 pub(crate) struct Rules(Vec<(GlobMatcher, Settings)>);

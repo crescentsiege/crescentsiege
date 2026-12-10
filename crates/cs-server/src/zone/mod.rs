@@ -1448,6 +1448,8 @@ impl ZoneSupervisor {
             hold_event_writes: false,
             #[cfg(feature = "test-hooks")]
             shop_log: Vec::new(),
+            #[cfg(feature = "test-hooks")]
+            ground_log: std::sync::Mutex::default(),
             ground: ground::Ground::default(),
             characters: HashMap::new(),
         };
@@ -1564,6 +1566,10 @@ struct Zone {
     /// in-memory database has no reader for them (`CombatTestCommand::TakeShopLog`).
     #[cfg(feature = "test-hooks")]
     shop_log: Vec<cs_storage::ItemLogEntry>,
+    /// The item-log rows this zone's ground bundles handed to storage (drops by NPCs and GMs,
+    /// expiries), for the same reason (`CombatTestCommand::TakeGroundLog`).
+    #[cfg(feature = "test-hooks")]
+    ground_log: std::sync::Mutex<Vec<cs_storage::ItemLogEntry>>,
     ground: ground::Ground,
     npcs: npc::Npcs,
     companions: familiars::State,

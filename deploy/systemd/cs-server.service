@@ -13,6 +13,8 @@ WorkingDirectory=/var/lib/cs-server
 ExecStart=/usr/local/bin/cs-server run --config /etc/cs-server/server.toml
 Restart=on-failure
 RestartSec=5s
+# 4: the database failed its start-up check; restarting cannot help (docs/hosting.md).
+RestartPreventExitStatus=4
 KillSignal=SIGTERM
 # The default 60s countdown and 120s save timeout both fit.
 TimeoutStopSec=210s

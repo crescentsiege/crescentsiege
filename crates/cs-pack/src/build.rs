@@ -194,7 +194,34 @@ pub fn load_folder(
     limits: &Limits,
     supported: &SupportedFormats,
 ) -> Result<Resolver> {
-    let compiled = compile(folder, external_profile, limits, &Progress::default())?;
+    load(folder, external_profile, limits, supported, &package_settings)
+}
+
+/// How a build encodes each texture source: given its asset ID and its package settings, the settings it is encoded
+/// with. A package's own settings ([`package_settings`]) everywhere but a developer client's start-up, whose build
+/// encodes developer previews (`dev_file::load_preview`, ENG-087).
+type TextureSettings<'a> = &'a dyn Fn(&AssetId, textures::Settings) -> textures::Settings;
+
+/// A texture source's package settings, as `cs-pack build` and a release encode it.
+fn package_settings(_: &AssetId, settings: textures::Settings) -> textures::Settings {
+    settings
+}
+
+/// [`load_folder`], with each texture source encoded with `texture_settings`.
+fn load(
+    folder: &Path,
+    external_profile: Option<&Path>,
+    limits: &Limits,
+    supported: &SupportedFormats,
+    texture_settings: TextureSettings<'_>,
+) -> Result<Resolver> {
+    let compiled = compile_with(
+        folder,
+        external_profile,
+        limits,
+        &Progress::default(),
+        texture_settings,
+    )?;
     let mut builder =
         PackageBuilder::in_memory(limits, compiled.spec.name.clone(), compiled.spec.version.clone());
     compiled.add_to(&mut builder)?;
@@ -212,6 +239,17 @@ fn compile(
     external_profile: Option<&Path>,
     limits: &Limits,
     progress: &Progress,
+) -> Result<CompiledPackage> {
+    compile_with(folder, external_profile, limits, progress, &package_settings)
+}
+
+/// [`compile`], with each texture source encoded with `texture_settings`.
+fn compile_with(
+    folder: &Path,
+    external_profile: Option<&Path>,
+    limits: &Limits,
+    progress: &Progress,
+    texture_settings: TextureSettings<'_>,
 ) -> Result<CompiledPackage> {
     let descriptor = folder.join("package.toml");
     let PackageToml {
@@ -340,7 +378,7 @@ fn compile(
             Validator::Texture => {
                 let data = files::read(&input.path, limits.max_asset_size)?;
                 if let Some(format) = input.texture_source {
-                    let settings = texture_rules.for_source(&input.source);
+                    let settings = texture_settings(&input.source, texture_rules.for_source(&input.source));
                     // The KTX2 writer runs the full texture validator before returning.
                     textures::encode(&data, &input.source, format, settings).at(&input.path)?
                 } else {

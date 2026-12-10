@@ -332,6 +332,17 @@ impl Harness {
         })
     }
 
+    /// Changes the status of `world` while the server runs, as an operator closing or opening it
+    /// would: the server list shows it, the world's `Hello` checks it and `SelectServer` follows
+    /// it from then on, while tickets already issued stay valid (SES-005, SES-006, SES-001).
+    pub fn set_world_status(&self, world: WorldId, status: WorldStatus) -> Result<(), HarnessError> {
+        if self.server().set_world_status_for_test(world, status) {
+            Ok(())
+        } else {
+            Err(HarnessError::NoWorld(world))
+        }
+    }
+
     /// Takes every free place in `world`, as characters admitted to its zones would, until the
     /// returned occupants drop: the world is full (SES-001 `HelloReject { full }`, SES-005).
     pub fn fill_world_for_test(&self, world: WorldId) -> Result<WorldOccupants, HarnessError> {
@@ -551,6 +562,10 @@ impl Harness {
         }
         connection.reader.abort();
         transcript.connections.push(connection.ids);
+        // After its goodbye the server drains until the client's side closes (NET-033): let its
+        // connection task see the close and let go before the script goes on, so no input
+        // leaves a connection behind for the next one or for the end of a fuzzing run.
+        tokio::task::yield_now().await;
     }
 }
 

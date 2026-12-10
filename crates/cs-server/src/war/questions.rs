@@ -114,12 +114,20 @@ impl Wars {
             reply.count = Some(world.state().detentions.len().min(usize::from(u16::MAX)) as u16);
             WkcCode::Ok
         } else {
-            let result = self.question_target(ctx, world, player, &request).await;
-            if request.op == Detain && result == WkcCode::Ok {
-                reply.name = request.name;
-            }
-            result
+            self.question_target(ctx, world, player, &request).await
         };
+        tracing::info!(
+            event = crate::logging::GM_COMMAND_EVENT,
+            character_id = %player.char_id,
+            character = %player.name(),
+            command = ?audit_line(&request),
+            ok = operation == WkcCode::Ok,
+            result = %code_name(operation),
+            "GM question"
+        );
+        if request.op == Detain && operation == WkcCode::Ok {
+            reply.name = request.name;
+        }
         reply.code = Some(operation);
         Some(ServerMessage::Question(reply))
     }
@@ -318,6 +326,41 @@ impl Wars {
     }
 }
 
+/// A GM's `ask`, `detain` or `status` request as the GM-003 audit line names it, as if it had
+/// been typed: `question detain <name>`, `question ask <name> <text>`, `question status`. Each
+/// request moderates a player, so it is audited as a GM command is (GM-003, ARCH-123).
+fn audit_line(request: &Question) -> String {
+    let op = match request.op {
+        QuestionOp::Ask => "ask",
+        QuestionOp::Detain => "detain",
+        QuestionOp::Status => "status",
+        QuestionOp::Asked => "asked",
+        QuestionOp::Answer => "answer",
+        QuestionOp::Answered => "answered",
+    };
+    let mut line = format!("question {op}");
+    for part in [request.name.as_deref(), request.text.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        line.push(' ');
+        line.push_str(&clean(part));
+    }
+    line
+}
+
+/// The reply code as the protocol names it (`ok`, `not_found`, `nothing`, ...).
+fn code_name(code: WkcCode) -> String {
+    let mut name = String::new();
+    for character in format!("{code:?}").chars() {
+        if character.is_ascii_uppercase() && !name.is_empty() {
+            name.push('_');
+        }
+        name.push(character.to_ascii_lowercase());
+    }
+    name
+}
+
 fn question_text(raw: Option<&str>) -> Result<Option<String>, WkcCode> {
     let text = raw.map(clean);
     if text.as_ref().is_some_and(|text| text.len() > 128) {
@@ -338,4 +381,47 @@ fn answered(name: String, text: Option<String>) -> ServerMessage {
         count: None,
         code: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(op: QuestionOp, name: Option<&str>, text: Option<&str>) -> Question {
+        Question {
+            op,
+            name: name.map(str::to_owned),
+            text: text.map(str::to_owned),
+            count: None,
+            code: None,
+        }
+    }
+
+    /// GM-003, WAR-087: a GM's question request is audited as the command line it stands for,
+    /// with the name and the cleaned text, and its reply code as the protocol names it.
+    #[test]
+    fn gm_003_war_087_question_requests_read_as_command_lines_with_protocol_codes() {
+        assert_eq!(
+            audit_line(&request(QuestionOp::Detain, Some("Rowdy"), None)),
+            "question detain Rowdy"
+        );
+        assert_eq!(
+            audit_line(&request(QuestionOp::Ask, Some("Rowdy"), Some(" why the spam? "))),
+            "question ask Rowdy why the spam?"
+        );
+        assert_eq!(
+            audit_line(&request(QuestionOp::Status, None, None)),
+            "question status"
+        );
+        for (code, name) in [
+            (WkcCode::Ok, "ok"),
+            (WkcCode::NotAllowed, "not_allowed"),
+            (WkcCode::NotFound, "not_found"),
+            (WkcCode::Offline, "offline"),
+            (WkcCode::Nothing, "nothing"),
+            (WkcCode::Invalid, "invalid"),
+        ] {
+            assert_eq!(code_name(code), name);
+        }
+    }
 }

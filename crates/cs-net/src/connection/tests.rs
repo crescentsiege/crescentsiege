@@ -11,6 +11,7 @@ use tokio::time::advance;
 use super::*;
 
 mod batch;
+mod drain;
 
 #[test]
 fn outbound_pressure_drops_only_unreliable_and_counts_drops() {

@@ -703,7 +703,9 @@ impl Session {
             _ => return self.close(DisconnectReason::ProtocolError),
         };
         if let Some(world) = world {
-            if world.config.status == WorldStatus::Maintenance {
+            // SES-001: on the world role, `maintenance` answers a world whose status is
+            // `maintenance`, whoever asks; a ticket stays valid for when it opens (SES-006).
+            if world.status() == WorldStatus::Maintenance {
                 return self.reject_hello(HelloRejectReason::Maintenance, DisconnectReason::Maintenance);
             }
             if world.population() == WorldPopulation::Full {
@@ -827,7 +829,7 @@ impl Session {
                 id: config.id,
                 name: config.name.clone(),
                 population: world.population(),
-                status: match config.status {
+                status: match world.status() {
                     WorldStatus::Open => cs_proto::WorldStatus::Open,
                     WorldStatus::Locked => cs_proto::WorldStatus::Locked,
                     WorldStatus::Maintenance => cs_proto::WorldStatus::Maintenance,
@@ -855,6 +857,14 @@ impl Session {
         ) else {
             return self.close(DisconnectReason::ProtocolError);
         };
+        // SES-006 (Q-1693): a locked or maintenance world is closed to accounts with GM level 0:
+        // no ticket, and `Disconnect { maintenance }` on this connection. GM accounts get one.
+        if world.status() != WorldStatus::Open && authenticated.account.gm_level.as_u8() == 0 {
+            debug!(account = %authenticated.account.id, world = id, status = world.status().as_str(),
+                "world closed to the account");
+            self.handle.close_after_flush(DisconnectReason::Maintenance);
+            return false;
+        }
         let tickets = &self.service.login.tickets;
         let ticket = match tickets.issue(&authenticated.lease, self.ip, id) {
             Ok(ticket) => ticket,

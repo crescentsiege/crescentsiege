@@ -1604,6 +1604,12 @@ fn t_gst_07_world_checks_refusals_and_reentry() {
             Some("World one (1)"),
         ),
         (
+            "[answers.ticket]\ndisconnect='maintenance'",
+            "world.maintenance",
+            false,
+            None,
+        ),
+        (
             "[answers.ticket]\ndisconnect='banned'",
             "world.banned",
             true,

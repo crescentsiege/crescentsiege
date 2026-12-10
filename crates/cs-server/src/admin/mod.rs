@@ -32,7 +32,7 @@ use zeroize::Zeroizing;
 
 use crate::config::ServerConfig;
 use crate::content::{self, ContentCheckReport, ContentError};
-use crate::database::{DatabaseError, database_path, existing_database_uri, lock_database};
+use crate::database::{DatabaseError, check_database, database_path, existing_database_uri, lock_database};
 
 /// Maximum bytes read from stdin or a password file for a single password (ARCH-121).
 const MAX_PASSWORD_INPUT_BYTES: usize = 4096;
@@ -87,11 +87,13 @@ impl AdminError {
     }
 
     /// The exit status of `cs-server` for this error: 2 for a database that needs `migrate`
-    /// first (ARCH-093, Q-1690), 1 for any other.
+    /// first (ARCH-093, Q-1690), 4 for one that failed `migrate`'s start-up check
+    /// ([`crate::database::DAMAGED_DATABASE_EXIT`]), 1 for any other.
     #[must_use]
     pub const fn exit_code(&self) -> u8 {
         match self {
             Self::NeedsMigration { .. } => 2,
+            Self::Database(error) => error.exit_code(),
             _ => 1,
         }
     }
@@ -362,6 +364,8 @@ pub fn migrate(
     let storage_cfg = config.map_or_else(StorageConfig::default, |cfg| {
         cfg.storage_config(CharacterRetentionConfig::default())
     });
+    // OPS-031: never migrate a damaged file; the way back is a backup.
+    check_database(&db_path, storage_cfg.busy_timeout)?;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let storage = SqliteStorage::open_unmigrated(db_path, storage_cfg, clock)?;
     let report = storage.migrate()?;

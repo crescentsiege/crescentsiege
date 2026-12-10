@@ -2622,6 +2622,34 @@ level = "debug"
         assert_eq!(within("cs-server-admin").len(), 3);
         let total: u64 = log_files(&logs, "cs-server").iter().map(|(_, size)| size).sum();
         assert!(total > 2 * 1024 * 1024, "the test wrote past the bound: {total}");
+        // Q-1694: the bound counts log bytes. Beside them the directory keeps only empty lock
+        // files: one per retained part, pruned with it, and one retention lock per prefix.
+        let retained: std::collections::BTreeSet<String> = ["cs-server", "cs-server-admin"]
+            .into_iter()
+            .flat_map(|prefix| log_files(&logs, prefix))
+            .map(|(name, _)| name)
+            .collect();
+        for entry in fs::read_dir(&logs).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            if retained.contains(&name) {
+                assert!(
+                    logs.join(format!(".{name}.lock")).is_file(),
+                    "{name} has no lock file"
+                );
+                continue;
+            }
+            let locked = name
+                .strip_prefix('.')
+                .and_then(|name| name.strip_suffix(".lock"))
+                .is_some_and(|log| {
+                    retained.contains(log)
+                        || log == "cs-server.log-retention"
+                        || log == "cs-server-admin.log-retention"
+                });
+            assert!(locked, "{name} is neither a retained part nor its lock");
+            assert_eq!(entry.metadata().unwrap().len(), 0, "{name} is not empty");
+        }
 
         // The hosting guide states the bound, the keys and the container runtime's own limit.
         let guide = include_str!("../../../docs/hosting.md");
@@ -2631,6 +2659,7 @@ level = "debug"
             "`<file_prefix>-admin`",
             "--log-opt max-size=",
             "SystemMaxUse",
+            "empty lock file",
         ] {
             assert!(
                 guide.contains(statement),

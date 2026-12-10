@@ -10,7 +10,7 @@
 //! save. `cs-storage`'s `schema_fixtures` test checks every stored value of the same files.
 //!
 //! Also here: a database newer than the server knows is refused by `cs-server migrate` and by
-//! `cs-server run`, unchanged (ARCH-093).
+//! `cs-server run`, unchanged (ARCH-093), and so is a damaged one (OPS-031).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -318,6 +318,75 @@ async fn arch_093_a_newer_schema_is_refused_by_migrate_and_by_run_and_left_uncha
         .to_string();
     assert!(error.contains(&future.to_string()), "{error}");
     assert_eq!(stamp(), before);
+}
+
+/// Garbage over the root page of `table`'s b-tree in the database file at `db`, as a failing
+/// disk or a torn copy leaves it.
+fn damage_table_root(db: &Path, table: &str) {
+    use std::io::{Seek, SeekFrom, Write};
+    let (page_size, root): (i64, i64) = {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        // Everything in the main file first, so no WAL frame hides the damage.
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .unwrap();
+        let size = conn.query_row("PRAGMA page_size", [], |row| row.get(0)).unwrap();
+        let root = conn
+            .query_row(
+                "SELECT rootpage FROM sqlite_schema WHERE type = 'table' AND name = ?1",
+                [table],
+                |row| row.get(0),
+            )
+            .unwrap();
+        (size, root)
+    };
+    let mut file = fs::OpenOptions::new().write(true).open(db).unwrap();
+    file.seek(SeekFrom::Start(u64::try_from((root - 1) * page_size).unwrap()))
+        .unwrap();
+    file.write_all(&vec![0x5A; usize::try_from(page_size).unwrap()])
+        .unwrap();
+    file.sync_all().unwrap();
+}
+
+/// OPS-031: `cs-server migrate` and the server's start run `PRAGMA quick_check` before they
+/// write to the database. A file with a damaged page is refused with the check's name, its
+/// first problems and "restore from backup", exit status 4, and left byte for byte as it was; the
+/// same realm before the damage starts.
+#[tokio::test]
+async fn ops_031_a_damaged_database_is_refused_by_migrate_and_by_run_and_left_unchanged() {
+    let _timed = Timed::start("ops_031_damaged");
+    let work = tempfile::tempdir().unwrap();
+    let db = fs::canonicalize(work.path()).unwrap().join("realm.sqlite");
+    let mut out = Vec::new();
+    admin::migrate(&db, None, &mut out).unwrap();
+    let release = fixture_content().build();
+    let config = World::config(&release, |_| ());
+    // Healthy: migrate checks it and finds nothing to do, and the server starts on it.
+    out.clear();
+    admin::migrate(&db, None, &mut out).unwrap();
+    let healthy = cs_server::server::Harness::start_on_file(config.clone(), &db)
+        .await
+        .expect("a healthy database starts");
+    healthy.shutdown().await.unwrap();
+
+    damage_table_root(&db, "characters");
+    let before = fs::read(&db).unwrap();
+    let refused = admin::migrate(&db, None, &mut out).unwrap_err();
+    assert_eq!(refused.exit_code(), 4, "{refused:?}");
+    let message = refused.to_string();
+    for part in [db.to_str().unwrap(), "PRAGMA quick_check", "restore from backup"] {
+        assert!(message.contains(part), "{part:?} missing from: {message}");
+    }
+    let start = cs_server::server::Harness::start_on_file(config, &db).await;
+    let Err(cs_server::server::HarnessError::Server(error)) = start else {
+        panic!("the server must refuse a damaged database");
+    };
+    assert_eq!(error.exit_code(), 4, "{error:?}");
+    let message = error.to_string();
+    assert!(
+        message.contains("PRAGMA quick_check") && message.contains("restore from backup"),
+        "{message}"
+    );
+    assert_eq!(fs::read(&db).unwrap(), before, "the damaged file was written to");
 }
 
 /// ARCH-093 (Q-1690): the offline admin commands never migrate. Given a realm database whose

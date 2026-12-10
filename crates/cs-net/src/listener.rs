@@ -16,8 +16,9 @@ use tracing::instrument::WithSubscriber;
 use crate::proxy::ProxyCommand;
 use crate::tls::ServerMode;
 use crate::{
-    AdmissionCheck, AdmissionPermit, AdmissionRejected, AdmissionStage, ConnectError, Incoming,
-    ListenerConfig, PeerAddresses, canonical_addr, connection, proxy, tune_socket, validate_capacity,
+    AdmissionCheck, AdmissionPermit, AdmissionRejected, AdmissionStage, ConnectError, ConnectionConfig,
+    Incoming, ListenerConfig, PeerAddresses, canonical_addr, connection, proxy, tune_socket,
+    validate_capacity,
 };
 
 /// A bound TCP listener with a shared connection establishment budget.
@@ -196,12 +197,12 @@ async fn run(
                     Err(mpsc::error::TrySendError::Full(())) => {
                         warn_overload(&next_overload_warning, peer);
                         match stream {
-                            Stream::Tls(stream) => {
-                                connection::reject_server(*stream, &config.connection, peer).await
+                            Stream::Tls(mut stream) => {
+                                reject(&mut *stream, &config.connection, peer, permit).await;
                             }
                             #[cfg(feature = "dev-plaintext")]
-                            Stream::Plaintext(socket) => {
-                                connection::reject_server(socket, &config.connection, peer).await
+                            Stream::Plaintext(mut socket) => {
+                                reject(&mut socket, &config.connection, peer, permit).await;
                             }
                         }
                         return;
@@ -236,6 +237,23 @@ async fn run(
             }
             .with_current_subscriber(),
         ));
+    }
+}
+
+/// Refuse an established connection the server cannot take (`Disconnect { other }`), then drain
+/// it (NET-033). The handshake permit goes back before the drain, which is no handshake; the
+/// caller still holds the admission permits, so the drain counts against the connection caps
+/// (LIM-001, LIM-002) until it ends.
+async fn reject<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    config: &ConnectionConfig,
+    peer: PeerAddresses,
+    handshake: OwnedSemaphorePermit,
+) {
+    let said_goodbye = connection::reject_server(stream, config, peer).await;
+    drop(handshake);
+    if said_goodbye {
+        connection::drain_after_goodbye(stream, 0).await;
     }
 }
 

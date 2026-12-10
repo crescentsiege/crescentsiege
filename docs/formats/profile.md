@@ -261,6 +261,7 @@ window_range = 8.0
 |---|---|
 | `inventory.capacity`, `ground.look`, `ground.owner_time`, `ground.drop_owner_time` | 0–4,294,967,295, the u32 domain. |
 | `inventory.duplicate_state` | 0–255, the u8 domain. |
+| `ground.max_bundles` (ISV-051, Q-1694) | 1–20,000, default 1,000: ISV-151's bundles per zone. A new bundle beyond it first expires the zone's oldest, claimed or not. |
 | `items.durability_look_bands` | 0–100 for each percentage. |
 | `repair.cannot_when` | At most 4,096 UTF-8 bytes. |
 | `storage.open_fee` | 0–9,007,199,254,740,991, matching the exact Luau integer range and `inventory.money_max`. |

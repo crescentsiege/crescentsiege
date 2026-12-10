@@ -4,7 +4,7 @@ A realm is one game world that players reach through the launcher.
 
 A realm needs a Linux game host running `cs-server` with a SQLite database and a TLS certificate and key for the public game hostname, a static HTTPS content host (a web server, object store or CDN) for the signed content release, a realm file that tells players' launchers where the game server and content host are, and a content signing key. Keep the content signing secret on the publishing machine and the game TLS key on the game host.
 
-This guide covers each part in order. [Run the game server](#run-the-game-server), [Accounts and GMs](#accounts-and-gms), [Update a realm](#update-a-realm) and [Back up and restore](#back-up-and-restore) are the day-to-day sections. For a throwaway realm on one machine, see [Quick local realm](#quick-local-realm). To measure a host's headroom with scripted players, see [Load check](#load-check), and to check that a realm running for hours stays within bounds, see [Soak](#soak).
+This guide covers each part in order. [Run the game server](#run-the-game-server), [Accounts and GMs](#accounts-and-gms), [Update a realm](#update-a-realm) and [Back up and restore](#back-up-and-restore) are the day-to-day sections. For a throwaway realm on one machine, see [Quick local realm](#quick-local-realm). To measure a host's headroom with scripted players, see [Load check](#load-check), and to check that a realm running for hours stays within bounds, see [Soak](#soak) and, for the realm host itself, [Soak on another host](#soak-on-another-host).
 
 ## Requirements
 
@@ -341,7 +341,7 @@ The server logs a status line every minute by default, with connection states, c
 
 Every log the server writes has a size bound:
 
-- **Rotated files.** With `log.dir` set, the server writes `<file_prefix>-<yyyymmdd>-<hhmmss>.log` and starts a new numbered part when the next line would take the file past `log.max_file_mib` MiB. It keeps the newest `log.max_files` files, counting the one it is writing and the files of earlier runs, and deletes older ones as it starts and as it rotates. With the defaults the directory holds at most 5 files of 10 MiB, 50 MiB in all.
+- **Rotated files.** With `log.dir` set, the server writes `<file_prefix>-<yyyymmdd>-<hhmmss>.log` and starts a new numbered part when the next line would take the file past `log.max_file_mib` MiB. It keeps the newest `log.max_files` files, counting the one it is writing and the files of earlier runs, and deletes older ones as it starts and as it rotates. With the defaults the directory holds at most 5 files of 10 MiB, 50 MiB in all. The bound counts log bytes only. Each kept file has an empty lock file beside it, `.<file name>.lock`, that is deleted with it, and each prefix has one more, `.<file_prefix>.log-retention.lock`, that stays. Leave them in place: they keep a process from deleting a file another process is still writing, and two processes from pruning at once.
 - **Admin commands.** The `account`, `character`, `clan`, `mail`, `mall`, `migrate` and `check-content` commands log to the same directory under `<file_prefix>-admin`, with the same two limits counted separately, so running them never deletes the server's files. Allow twice the bound for the directory: 100 MiB with the defaults. A file still open in a running process is never deleted, so each process running at that moment can add one more.
 - **Queues.** No server task writes the log itself. Each line goes into a queue, and one writer thread writes the file and standard error in order. A log disk that stalls for seconds doesn't stall zone ticks or connections.
   - Ordinary lines use a queue of `log.queue_lines` lines (default 65,536). If it fills, new lines are dropped. The writer then logs a `the log queue was full: <n> lines dropped` warning, and the status line shows the total as `log lines dropped <n>`. A full queue of typical 200-byte lines takes about 13 MiB of memory. Raise the key if drops show up during bursts, and check the log disk.
@@ -504,6 +504,48 @@ sudo -u cs-server sqlite3 /var/lib/cs-server/backups/realm-2026-12-03.sqlite 'PR
 
 Expect `ok` from the integrity check. In the container deployment use `docker exec cs-server cs-server backup --config /etc/cs-server/server.toml /var/lib/cs-server/backups/realm-2026-12-03.sqlite` and check the copy from the host.
 
+### Scheduled backups
+
+`deploy/backup-rotate.sh` is a small POSIX `sh` script for a timer or cron. Each run:
+
+1. runs `cs-server backup` to `<dir>/realm-<UTC timestamp>.sqlite`;
+2. checks the copy with `sqlite3 <copy> 'PRAGMA integrity_check;'`, which must print `ok` (`cs-server backup` does not check its copy itself);
+3. keeps the first good copy of each ISO week as `<dir>/weekly-<year>-W<week>.sqlite`, a hard link to the day's copy;
+4. deletes all but the newest `KEEP_DAILY` (default 7) `realm-*.sqlite` and the newest `KEEP_WEEKLY` (default 4) `weekly-*.sqlite`.
+
+If the check fails, the script renames the copy to `<copy>.damaged`, prints the first problems, deletes nothing and exits with status 3. If `cs-server backup` fails, it exits with status 2 and writes nothing. It exits with status 1 when its setup is wrong (no directory, no `sqlite3`). A timer or cron job that fails shows in `systemctl --failed` or in cron's mail, so watch for it. A `.damaged` copy usually means the realm's database itself is damaged: see [A damaged database](#a-damaged-database).
+
+The script reads `CS_BACKUP_COMMAND` (the command that runs `cs-server`, default `cs-server`), `CS_BACKUP_CONFIG` (default `/etc/cs-server/server.toml`), `CS_BACKUP_TARGET` (the backup directory as `cs-server` sees it, if it differs), `KEEP_DAILY`, `KEEP_WEEKLY` and `SQLITE3` (default `sqlite3`) from the environment. Its names don't start with `CS_SERVER_`, because `cs-server` reads those as configuration overrides. It needs the `sqlite3` tool on the host. The copies are complete databases: copy them to separate storage with restricted access as well, since a disk that fails takes the backups next to the database with it.
+
+With the systemd unit, install the script and the timer, which runs it daily at 04:30 UTC as the service account:
+
+```sh
+sudo install -m 0755 deploy/backup-rotate.sh /usr/local/bin/cs-server-backup-rotate
+sudo install -m 0644 deploy/systemd/cs-server-backup.service deploy/systemd/cs-server-backup.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now cs-server-backup.timer
+sudo systemctl start cs-server-backup.service   # one run now, to check it
+sudo journalctl -u cs-server-backup.service
+```
+
+Set `KEEP_DAILY` and `KEEP_WEEKLY` in the service (`sudo systemctl edit cs-server-backup.service`). Without systemd, a cron line in `/etc/cron.d/cs-server-backup` does the same:
+
+```cron
+PATH=/usr/local/bin:/usr/bin:/bin
+30 4 * * * cs-server KEEP_DAILY=7 KEEP_WEEKLY=4 /usr/local/bin/cs-server-backup-rotate /var/lib/cs-server/backups
+```
+
+For the container, run the script on the host as root, with `docker exec` as the command. The container example mounts `/var/lib/cs-server` at the same path, so the backup directory has the same name on both sides:
+
+```cron
+PATH=/usr/local/bin:/usr/bin:/bin
+30 4 * * * root CS_BACKUP_COMMAND="docker exec cs-server cs-server" /usr/local/bin/cs-server-backup-rotate /var/lib/cs-server/backups
+```
+
+If you mount the state directory somewhere else in the container, set `CS_BACKUP_TARGET` to the backup directory's path inside the container.
+
+### Restore
+
 To restore:
 
 1. Stop the server and wait until it has exited.
@@ -512,6 +554,24 @@ To restore:
 4. Start the server, check `status` and the log, and log in with an account to check its characters.
 
 A backup made by an older server version is upgraded by `cs-server migrate` or by the server's migrations at the start. Until then the offline admin commands refuse it with ``run `cs-server migrate` first``.
+
+A restore takes the whole realm back to the moment of the backup. Everything after it is gone: characters and accounts created later don't exist (their players get the usual wrong name or password answer, `bad_credentials`), items, trades, clans and mail go back to where they were, and characters are where their last save before the backup put them. Tell players what was lost. Nothing of a login session is stored in the database, so world tickets the old server issued are refused by the restored one. A backup is always consistent in itself: no row in it points at one that is missing.
+
+### A damaged database
+
+Before `cs-server run` and `cs-server migrate` write anything, they run SQLite's `PRAGMA quick_check` on the database. It reads every page and checks the structure of every table and index; it doesn't compare each index with its table, which the full `integrity_check` adds at many times the cost. On a 640 MiB database with 10,000 characters and 5 million item log rows it takes about a second with the file in the page cache, and longer from a cold disk. A start logs `database passed PRAGMA quick_check` with the time it took.
+
+If the check fails, the command changes nothing, prints the first problems SQLite found and `restore from backup`, and exits with status 4. The systemd unit doesn't restart the server after status 4 (`RestartPreventExitStatus=4`). Docker's `--restart on-failure` restarts it, and each start refuses again until you act; stop the container first. Damage comes from the disk or the file system (or from copying a database while it runs), not from the game: check the disk, then restore the newest backup that passes `integrity_check` as above. Keep the damaged file and its `-wal` and `-shm` files aside, outside the state directory, in case they are needed later.
+
+### Database growth
+
+Most of the database grows with the number of players and stays that size. These parts are pruned:
+
+- `item_log`, the record of every item and money movement, keeps `items.log_days` days (90 by default). The server deletes older rows a minute after it starts and then daily, in batches of 1,000 rows. Each batch is its own storage operation of about a tenth of a second, so saves and trades queued behind a large backlog run between batches instead of waiting for all of it. The first pass after you lower `items.log_days` can take a while; it logs `item_log_pruned` with the rows and batches when it's done. With its indexes a row takes about 120 bytes, and an active realm writes millions of rows over 90 days.
+- `script_log` keeps `events.log_days` days (90), and `mall_log` keeps `mall.log_days` days (0, the default, keeps it forever).
+- Mail expires as the `mail.*` keys set, reports go after `report.keep_days`, disbanded clans after `clans.purge_days`, and war results beyond `war.results_kept` per war.
+
+SQLite reuses the space of deleted rows but doesn't give it back to the file system. To shrink the file after a large prune, stop the server and run `sqlite3 <database> 'VACUUM;'` as the service user, with free disk space of the database's size.
 
 ## Quick local realm
 
@@ -541,6 +601,7 @@ CS_LOAD_PASSWORD='<password>' target/release/examples/load \
 `--pin` is the certificate's pin, as in the realm file's `tls_pins`. `--area` should hold monsters, and `--zone` makes a bot that enters another zone count as an error. Set `--speed` to the realm's `move.run_speed` (default 4.5 m/s), otherwise the server corrects the bots. With `--server-pid` the tool samples `VmRSS`, `VmHWM` and CPU time from `/proc` every `--sample-interval` (2 s). It first samples the idle server for `--idle` (20 s), then starts one bot every `--ramp` (100 ms). The measured span of `--duration` starts once every bot is in the world or has failed. The report gives:
 
 - bots entered, failed and disconnected, the errors by kind, and the moves, corrections, strikes, kills, deaths, respawns and casts;
+- the login latency: the count, p50, p95, p99, maximum and mean time from `Login` to its acceptance, which is mostly the server's Argon2id password check and its hashing queue;
 - the idle and steady RSS (mean over the second half of the span), the RSS per bot over idle, the peak `VmHWM`, and the server's CPU use in percent of one core;
 - per zone, the tick count, budget, p50, p95, p99, maximum and mean tick time over the idle and measured spans;
 - the server's `WARN` and `ERROR` lines in the span, grouped with counts;
@@ -568,6 +629,32 @@ CS_LOAD_PASSWORD='<password>' nice -n 19 target/release/examples/load \
 ```
 
 Run the server as its own release process, with the default `world.save_interval` and a small `[log]` `max_file_mib` and `max_files`, so that the log rotates during the run. Every 30 s or so, record the server's `VmRSS`, `VmHWM` and thread count from `/proc/<pid>/status`, its open descriptors (`ls /proc/<pid>/fd`), the sizes of the database file and its `-wal` file, the log directory's size and file count, and `cs-server status --json`. Judge the samples after a warm-up of about 20 minutes. Memory and descriptors should stay level, with no upward trend. The `-wal` file should stop growing once SQLite's automatic checkpoints reuse it. The log directory should hold at most `max_files` files of `max_file_mib` per prefix, plus the open file. The database should grow only with the characters and items the bots create. Once every bot has logged out, `cs-server status` should show 0 characters in every zone.
+
+### Soak on another host
+
+To soak the realm host itself without disturbing its live realm, make a soak bundle on a build machine and run it there. The bundle holds a scratch realm and `run-soak.sh`, which does all of the above with one command: it starts its own `cs-server` on loopback scratch ports with a new database, runs the soak bots, samples the server every 30 s, shuts everything down and writes `results/summary.md`.
+
+```sh
+tools/soak/make-bundle.sh --arch aarch64 --out ./soak
+```
+
+This writes `soak/cs-soak-aarch64.tar.gz` and its `.sha256`. `--arch` is `aarch64` (the default) or `x86_64`. When the build machine has the target's architecture, the bundle carries release builds of `cs-server` and the `load` example, with the server's default features. Otherwise it carries the engine source of the checked-out commit, and the first run builds the two programs on the soak host with that host's own `cargo`, niced, into the bundle's `build/` folder. The host then needs Rust installed with `rustup` (it fetches the pinned toolchain), a C and C++ compiler, and access to the crate registry unless the crates are already cached. `--prebuilt` forces a cross build instead, which needs `aarch64-linux-gnu-gcc` and `-g++` on the build machine; `--source` forces a source bundle. The build machine needs `cargo`, `git`, `openssl` and `base64`.
+
+The scratch realm is the synthetic smoke fixture (`cs-testdata smoke`) with the overlay in `tools/soak/realm/`: two zones with monsters and a gate each way, monsters that fight back, and a second skill. It is released unsigned, so the scratch server logs one warning at startup, as in local testing. The bundle has its own self-signed certificate for `127.0.0.1`, its pin and a random password for the bots. `tools/soak/realm/load.args` holds the load tool's arguments for that realm.
+
+On the soak host, unpack the bundle and run it as an ordinary user, in a terminal that stays open:
+
+```sh
+tar -xzf cs-soak-aarch64.tar.gz && cd cs-soak-aarch64 && ./run-soak.sh
+```
+
+- **Options:** `--minutes N` sets the measured span (default 60), `--bots N` the bots (default 50), `--port N` the login port (default 47100; the world uses N+1), `--interval S` the sampling interval (default 30 s), and `--jobs N` the compile jobs for a source build (default 2). `--build-only` only builds.
+- **What it checks first:** that the host has the bundle's architecture, that both ports are free, that no other soak of the bundle runs, and that the data directory (`data/`, or `--data DIR`) lies inside the bundle. It refuses to run otherwise.
+- **What it runs:** `cs-server` under `nice -n 19` (and `ionice -c3` if present), bound to `127.0.0.1` only, with its database, logs and status socket in the data directory, which each run empties first. The server and the bots get a minimal environment, so `CS_*` variables meant for the live realm can't reach them. The sampler is `tools/soak/sample.sh`; the summary comes from `tools/soak/analyse.py` (Python 3, standard library only).
+- **Stopping:** Ctrl-C, or `./run-soak.sh --stop` from another terminal, ends the run early. On every exit path the script stops the bots and the sampler, shuts its server down with `cs-server shutdown` and waits for it, and still writes a summary, marked incomplete.
+- **Results:** `results/summary.md` has the slopes over the last 40 minutes of the measured span, the tick mean, p99 and worst per zone, the login latency (p50 and p99, mostly the Argon2id check), RSS, the final status after the bots logged out, the warning and error counts of the whole run, a 5-minute timeline and the raw samples. `results/` also keeps the raw `samples.tsv`, `status.jsonl`, the load tool's report and the server's console log.
+
+The bundle's `README.txt` says the same for whoever runs it.
 
 ## Abuse limits
 

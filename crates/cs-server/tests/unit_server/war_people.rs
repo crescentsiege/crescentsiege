@@ -426,6 +426,82 @@ async fn war_087_questions_answers_and_durable_detention() {
     world.end().await;
 }
 
+/// GM-003, WAR-087: every question request a GM (or a player) makes is an audit line as a GM
+/// command is: the caller, the request as the command line it stands for, and its reply code.
+/// A detention leaves its line next to the `release` command's.
+#[tokio::test]
+async fn gm_003_war_087_question_requests_and_detentions_are_audited() {
+    use p::{QuestionOp as Op, WkcCode as Code};
+    let _timed = Timed::start("war_087_audit");
+    // Reads lines from a scoped subscriber, so it runs alone (crate::test_process).
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::gm_003_war_087_question_requests_and_detentions_are_audited"
+    )) {
+        return;
+    }
+    use tracing::instrument::WithSubscriber as _;
+    let audit = super::gm_commands::Audit::default();
+    let release = Content::new()
+        .part("war", "[question]\ndetain = {zone = 2, area = [4, 4, 4, 4]}\n")
+        .build();
+    let config = World::config(&release, |config| config.limits.rate_chat_burst = 64);
+    let harness = Harness::start(config)
+        .with_subscriber(audit.subscriber("cs_server::war::questions"))
+        .await
+        .unwrap();
+    let world = World {
+        harness,
+        _release: release,
+    };
+    let gm = person(&world, "Admin", 1, 1, 1, 100, GmLevel::GameMaster).await;
+    let a = person(&world, "Alice", 1, 1, 1, 100, GmLevel::Player).await;
+    let (mut admin, _, _) = world.join("Admin", gm).await;
+    let (mut alice, _, _) = world.join("Alice", a).await;
+
+    question(&alice, Op::Status, None, None);
+    question_reply(&mut alice, Op::Status).await;
+    question(&admin, Op::Detain, Some("Alice"), None);
+    assert_eq!(
+        question_reply(&mut admin, Op::Status).await.code,
+        Some(Code::Nothing)
+    );
+    question(&admin, Op::Ask, Some("Alice"), Some("why the spam?"));
+    assert_eq!(question_reply(&mut admin, Op::Status).await.code, Some(Code::Ok));
+    question_reply(&mut alice, Op::Asked).await;
+    question(&alice, Op::Answer, None, Some("sorry"));
+    question_reply(&mut admin, Op::Answered).await;
+    question(&admin, Op::Detain, Some("Alice"), None);
+    assert_eq!(question_reply(&mut admin, Op::Status).await.code, Some(Code::Ok));
+    drop((admin, alice));
+    world.end().await;
+
+    let text = audit.text();
+    let lines: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.split_once("GM question ").map(|(_, fields)| fields))
+        .collect();
+    let (admin_id, alice_id) = (gm.0, a.0);
+    assert_eq!(
+        lines,
+        [
+            format!(
+                "event=\"gm_command\" character_id={alice_id} character=Alice command=\"question status\" ok=false result=not_allowed"
+            ),
+            format!(
+                "event=\"gm_command\" character_id={admin_id} character=Admin command=\"question detain Alice\" ok=false result=nothing"
+            ),
+            format!(
+                "event=\"gm_command\" character_id={admin_id} character=Admin command=\"question ask Alice why the spam?\" ok=true result=ok"
+            ),
+            format!(
+                "event=\"gm_command\" character_id={admin_id} character=Admin command=\"question detain Alice\" ok=true result=ok"
+            ),
+        ],
+        "{text}"
+    );
+}
+
 /// WAR-087: with no answer after `question.answer_seconds` (60) of the war clock, the GM gets
 /// `answered` with no text at the war tick that sees the deadline (none a second before); the
 /// player's late answer is then ignored, and the GM may `detain`.

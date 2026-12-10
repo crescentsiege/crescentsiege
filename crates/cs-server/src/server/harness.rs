@@ -50,7 +50,7 @@ use thiserror::Error;
 use super::{CombatTestCommand, CombatTestReply, Server, ServerError};
 use crate::config::{ConfigError, LimitsClockForTest, QuestClockForTest, ServerConfig};
 use crate::content;
-use crate::database::{database_path, lock_database};
+use crate::database::{check_database, database_path, lock_database};
 use crate::net::{MemoryHub, NetworkSettings};
 use crate::world;
 
@@ -543,6 +543,8 @@ impl Server {
                 Store::File(path) => {
                     let db = database_path(&path, true)?;
                     let lock = lock_database(&db)?;
+                    // As `cs-server run` (OPS-031).
+                    check_database(&db, config.storage.busy_timeout)?;
                     (
                         SqliteStorage::open(&db, storage_cfg, clock)?,
                         Some(lock),

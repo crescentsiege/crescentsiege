@@ -427,7 +427,10 @@ impl MemoryConnector {
             Err(mpsc::error::TrySendError::Full(())) => {
                 tokio::spawn(async move {
                     let _admission = admission;
-                    connection::reject_server(server_stream, &server, peer).await;
+                    let mut server_stream = server_stream;
+                    if connection::reject_server(&mut server_stream, &server, peer).await {
+                        connection::drain_after_goodbye(&mut server_stream, 0).await;
+                    }
                 });
             }
             Err(mpsc::error::TrySendError::Closed(())) => {

@@ -251,6 +251,11 @@ impl FrontRuntime {
                 self.refuse_world("world.login_failed", reason as u64, false);
                 true
             }
+            // GST-062, SES-001 (Q-1695): a locked or maintenance world admits GMs and refuses others after `Ticket`.
+            (_, DisconnectReason::Maintenance) if sent_ticket => {
+                self.refuse_world("world.maintenance", reason as u64, false);
+                true
+            }
             (_, DisconnectReason::Banned) => {
                 self.refuse_world("world.banned", reason as u64, true);
                 true

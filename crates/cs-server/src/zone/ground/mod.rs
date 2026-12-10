@@ -23,12 +23,17 @@ pub(crate) use requests::Request;
 pub(crate) use roll::DropTables;
 pub(super) use roll::GrantContext;
 
+/// ISV-151: the most bundles a zone holds, and so the upper bound of `ground.max_bundles`.
 const MAX_BUNDLES_PER_ZONE: usize = 20_000;
+/// ISV-051 (Q-1694): `ground.max_bundles` when the profile leaves it out.
+const DEFAULT_MAX_BUNDLES: usize = 1_000;
 
 #[derive(Debug)]
 pub(super) struct Settings {
     look: u32,
     bundle_max: usize,
+    /// ISV-051 (Q-1694): `ground.max_bundles`, 1 to [`MAX_BUNDLES_PER_ZONE`].
+    max_bundles: usize,
     lifetime: u32,
     with_corpse: bool,
     owner_time: u32,
@@ -52,6 +57,11 @@ impl Settings {
         Self {
             look: integer("ground.look", 0),
             bundle_max: integer("ground.bundle_max", 8) as usize,
+            max_bundles: profile
+                .int("ground.max_bundles")
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(DEFAULT_MAX_BUNDLES)
+                .clamp(1, MAX_BUNDLES_PER_ZONE),
             lifetime: integer("ground.lifetime", 180),
             with_corpse: profile.bool("ground.with_corpse").unwrap_or(false),
             owner_time: integer("ground.owner_time", 60),
@@ -67,9 +77,9 @@ impl Settings {
 
 #[derive(Default)]
 pub(super) struct Ground {
+    /// Keyed by entity ID, which a zone allocates in increasing order and never reuses: the
+    /// first bundle is the oldest, whatever the lifetimes (ISV-051, Q-1694).
     bundles: BTreeMap<EntityId, Bundle>,
-    // Entity IDs are allocated in creation order, even when lifetimes differ.
-    unclaimed: BTreeSet<EntityId>,
     claims: BTreeSet<(u64, EntityId)>,
     expiries: BTreeSet<(u64, EntityId)>,
     corpses: BTreeMap<EntityId, EntityId>,
@@ -79,12 +89,12 @@ pub(super) struct Ground {
 }
 
 impl Ground {
-    fn room_for_bundle(&self) -> ItemOutcome<Option<EntityId>> {
-        if self.bundles.len() < MAX_BUNDLES_PER_ZONE {
-            return Ok(None);
-        }
-        // With every bundle claimed, refuse the new drop.
-        self.unclaimed.first().copied().map(Some).ok_or(ItemError::Other)
+    /// ISV-051 (Q-1694): the bundles to expire, oldest first, before one more is created in a
+    /// zone that holds at most `cap`, whatever their claims. Usually none or one; more only when
+    /// the zone holds more than `cap` already. O(log n) per bundle named.
+    fn over_cap(&self, cap: usize) -> Vec<EntityId> {
+        let excess = (self.bundles.len() + 1).saturating_sub(cap.max(1));
+        self.bundles.keys().take(excess).copied().collect()
     }
 
     fn insert(&mut self, bundle: Bundle) {
@@ -94,9 +104,6 @@ impl Ground {
         }
         if let Some(until) = bundle.claim_until {
             self.claims.insert((until, id));
-        }
-        if bundle.owner.is_none() {
-            self.unclaimed.insert(id);
         }
         self.expiries.insert((bundle.expires, id));
         self.bundles.insert(id, bundle);
@@ -110,7 +117,6 @@ impl Ground {
         if let Some(until) = bundle.claim_until {
             self.claims.remove(&(until, id));
         }
-        self.unclaimed.remove(&id);
         self.expiries.remove(&(bundle.expires, id));
         Some(bundle)
     }
@@ -119,7 +125,6 @@ impl Ground {
         if let Some(bundle) = self.bundles.get_mut(&id) {
             bundle.owner = None;
             bundle.claim_until = None;
-            self.unclaimed.insert(id);
         }
     }
 
@@ -368,22 +373,38 @@ impl Zone {
             .is_some_and(|bundle| self.bundle_visible(bundle, player.character.id))
     }
 
-    fn add_bundle(&mut self, bundle: Bundle, evict: Option<EntityId>) {
-        if let Some(id) = evict {
-            if let Some(old) = self.ground.bundles.get(&id).filter(|old| old.familiar.is_some()) {
-                let _ = self.log_ground(
-                    old,
-                    ItemLogKind::Expire,
-                    ItemParty::Bundle(id),
-                    ItemParty::Discarded,
-                );
-            }
-            self.remove_bundle(id, LootCloseReason::Gone);
+    /// Every bundle enters its zone here, whatever made it: an NPC's death, a player's drop or
+    /// split, a GM's roll. A zone at `ground.max_bundles` first expires its oldest bundle, as if
+    /// its lifetime had ended (ISV-051, Q-1694).
+    fn add_bundle(&mut self, bundle: Bundle) {
+        for oldest in self.ground.over_cap(self.simulation.ground.max_bundles) {
+            info!(
+                zone = self.map.server.id,
+                bundle = oldest,
+                "ground bundle limit reached: the oldest bundle expires"
+            );
+            self.expire_bundle(oldest, false);
         }
         let id = bundle.id;
         let position = bundle.position;
         self.ground.insert(bundle);
         self.add_interest(id, position);
+    }
+
+    /// ISV-051: a bundle's lifetime ends, at its time or (Q-1694) to make room under
+    /// `ground.max_bundles`. Open viewers get `LootClosed { gone }`, viewers the despawn, and the
+    /// item log an `expire` row for what it held. A familiar's bundle logs that row here unless
+    /// the caller has already written it (`audited`); [`Self::remove_bundle`] logs the others.
+    fn expire_bundle(&mut self, id: EntityId, audited: bool) {
+        if !audited && let Some(old) = self.ground.bundles.get(&id).filter(|old| old.familiar.is_some()) {
+            let _ = self.log_ground(
+                old,
+                ItemLogKind::Expire,
+                ItemParty::Bundle(id),
+                ItemParty::Discarded,
+            );
+        }
+        self.remove_bundle(id, LootCloseReason::Gone);
     }
 
     fn remove_bundle(&mut self, id: EntityId, reason: LootCloseReason) {
@@ -451,16 +472,25 @@ impl Zone {
                     ItemParty::Bundle(id),
                     ItemParty::Discarded,
                 );
+                #[cfg(feature = "test-hooks")]
+                let logged = audit.clone();
                 let saved = match self.simulation.storage.append_item_log(audit) {
                     Ok(write) => write.await.is_ok(),
                     Err(_) => false,
                 };
+                #[cfg(feature = "test-hooks")]
+                if saved {
+                    self.ground_log
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .extend(logged);
+                }
                 if !saved {
                     self.ground.expiries.insert((self.tick.saturating_add(1), id));
                     continue;
                 }
             }
-            self.remove_bundle(id, LootCloseReason::Gone);
+            self.expire_bundle(id, true);
         }
         while let Some(&(due, id)) = self.ground.claims.first().filter(|(due, _)| *due <= self.tick) {
             self.ground.claims.remove(&(due, id));
@@ -580,10 +610,6 @@ impl Zone {
         if entries.is_empty() && money == 0 {
             return None;
         }
-        let Ok(evict) = self.ground.room_for_bundle() else {
-            warn!(victim, "ground bundle limit reached with every bundle claimed");
-            return None;
-        };
         let Some(id) = self
             .population
             .allocate_entities(1)
@@ -610,7 +636,7 @@ impl Zone {
             ItemParty::Npc(template),
             ItemParty::Bundle(id),
         );
-        self.add_bundle(bundle, evict);
+        self.add_bundle(bundle);
         Some(id)
     }
 
@@ -701,7 +727,6 @@ impl Zone {
         if entries.is_empty() {
             return Ok(vec![format!("table {table} rolled no items")]);
         }
-        let evict = self.ground.room_for_bundle()?;
         let settings = &self.simulation.ground;
         let serials = self.reserve_ground_serials(entries.len())?;
         for (item, serial) in entries.values_mut().zip(serials) {
@@ -733,7 +758,7 @@ impl Zone {
             },
             ItemParty::Bundle(id),
         )?;
-        self.add_bundle(bundle, evict);
+        self.add_bundle(bundle);
         Ok(vec![format!("dropped table {table} in bundle {id}")])
     }
 
@@ -782,12 +807,19 @@ impl Zone {
         to: ItemParty,
     ) -> ItemOutcome<()> {
         let audit = self.ground_audit(bundle, kind, from, to);
+        #[cfg(feature = "test-hooks")]
+        let logged = audit.clone();
         if !audit.is_empty()
             && let Err(error) = self.simulation.storage.append_item_log(audit)
         {
             warn!(bundle = bundle.id, %error, "could not enqueue ground item log");
             return Err(ItemError::Other);
         }
+        #[cfg(feature = "test-hooks")]
+        self.ground_log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(logged);
         Ok(())
     }
 
@@ -866,31 +898,43 @@ mod tests {
         }
     }
 
+    /// ISV-051 (Q-1694), ISV-151: below the cap nothing expires; at it, the oldest bundle by
+    /// creation goes first, claimed or not and whatever its expiry time, and removing it clears
+    /// every index. A zone already above a lowered cap names the oldest down to it.
     #[test]
-    fn isv_151_bundle_cap_evicts_oldest_unclaimed_and_preserves_claims() {
+    fn isv_051_q_1694_bundle_cap_expires_the_oldest_whatever_its_claim() {
         let mut ground = Ground::default();
-        for id in 1..=20_000 {
-            assert_eq!(ground.room_for_bundle().unwrap(), None);
+        for id in 1..=3 {
+            assert!(ground.over_cap(3).is_empty());
             ground.insert(bundle(id, Some(Owner::Character(CharId(1)))));
         }
-        assert_eq!(ground.bundles.len(), 20_000);
-        assert!(ground.room_for_bundle().is_err());
-
-        // Claim expiry order differs from creation order.
-        for id in [3, 2] {
-            assert!(ground.claims.remove(&(200, id)));
-            ground.release_claim(id);
-        }
-        let evict = ground.room_for_bundle().unwrap().unwrap();
-        assert_eq!(evict, 2);
-        let removed = ground.remove(evict).unwrap();
-        assert!(!ground.expiries.contains(&(removed.expires, evict)));
+        assert_eq!(ground.over_cap(3), [1]);
+        let removed = ground.remove(1).unwrap();
+        assert!(!ground.expiries.contains(&(removed.expires, 1)));
+        assert!(!ground.claims.contains(&(200, 1)));
         assert!(!ground.corpses.contains_key(&removed.corpse.unwrap()));
-        ground.insert(bundle(20_001, None));
+        ground.insert(bundle(4, None));
+        assert_eq!(ground.bundles.keys().copied().collect::<Vec<_>>(), [2, 3, 4]);
+        // An unclaimed newer bundle does not jump the queue.
+        assert_eq!(ground.over_cap(3), [2]);
+        assert_eq!(ground.over_cap(2), [2, 3]);
+        assert!(ground.over_cap(4).is_empty());
 
-        assert_eq!(ground.bundles.len(), 20_000);
-        assert!(ground.bundles[&1].owner.is_some());
-        assert!(!ground.bundles.contains_key(&2));
-        assert_eq!(ground.room_for_bundle().unwrap(), Some(3));
+        // The ISV-151 limit is the most the key allows.
+        let mut ground = Ground::default();
+        for id in 1..=20_000 {
+            ground.insert(bundle(id, Some(Owner::Character(CharId(1)))));
+        }
+        assert_eq!(ground.over_cap(MAX_BUNDLES_PER_ZONE), [1]);
+    }
+
+    /// ISV-051 (Q-1694): `ground.max_bundles` is 1,000 when the profile leaves it out.
+    #[test]
+    fn isv_051_q_1694_max_bundles_defaults_to_1000() {
+        let schema = cs_profile::engine::profile_schema().unwrap();
+        let tables = cs_profile::engine::engine_tables().unwrap();
+        let settings = Settings::load(&Profile::defaults(&schema, &tables));
+        assert_eq!(settings.max_bundles, 1_000);
+        assert_eq!(settings.max_bundles, DEFAULT_MAX_BUNDLES);
     }
 }

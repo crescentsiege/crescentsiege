@@ -1,0 +1,9 @@
+# Arguments of the load tool for the soak realm, one or more per line; run-soak.sh adds --addr,
+# --realm, --pin, --password-file, --bots, --duration, --server-pid and --server-log. Values must
+# not contain spaces. Zone 1 has 40 monsters in 24..72 and a gate at 76,46..80,50 to zone 2; zone 2
+# has 15 monsters in 6,20..16,29 and a gate at 2,2..5,5 back. The realm's run speed is 3 m/s.
+--prefix soak --speed 3 --skill 2 --area 24,24,72,72
+--cycle --session 5m --pause 20s --drop-chance 0.2
+--chat 1m --trade 3m --travel 3m
+--gate 1:76,46,80,50 --gate 2:2,2,5,5 --zone-area 2:6,20,16,29
+--census --idle 60s --sample-interval 10s --max-failures 0

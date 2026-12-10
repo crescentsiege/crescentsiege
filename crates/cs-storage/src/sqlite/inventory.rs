@@ -445,11 +445,19 @@ impl SqliteStorage {
         tx.commit().map_err(map_sqlite_err)
     }
 
-    pub(super) fn prune_log(&self, before: i64) -> Result<(), StorageError> {
-        self.lock_conn()?
-            .execute("DELETE FROM item_log WHERE time < ?1", [before])
+    /// One bounded batch of ISV-110's retention: the oldest rows first, through the time index,
+    /// at most `limit` of them in one short transaction.
+    pub(super) fn prune_log(&self, before: i64, limit: u32) -> Result<u64, StorageError> {
+        let deleted = self
+            .lock_conn()?
+            .execute(
+                "DELETE FROM item_log WHERE id IN (
+                     SELECT id FROM item_log WHERE time < ?1 ORDER BY time LIMIT ?2
+                 )",
+                params![before, limit],
+            )
             .map_err(map_sqlite_err)?;
-        Ok(())
+        Ok(u64::try_from(deleted).unwrap_or(u64::MAX))
     }
 }
 

@@ -7,10 +7,21 @@
 //! the folder holds. The others need the whole package (tables against the profile's schemas, the profile itself,
 //! terrain and zone recipes, effects, environments, events): they are checked as far as the file alone allows and
 //! give no bytes.
+//!
+//! [`compile_preview`] is the same compile with one difference, for a texture source (a PNG or TGA the build encodes):
+//! it encodes a developer preview, `rgba8` with mips, instead of the package's own texture settings, so that a saved
+//! source appears within ENG-087's budget; hot reload then encodes the file again with [`compile_file`] in the
+//! background.
+//!
+//! [`load_preview`] builds the whole folder package as [`crate::load_folder`] does, with every texture source encoded
+//! as such a preview, for a developer client's start-up; the client then encodes each one again with
+//! [`compile_file`] in the background, as for a saved file (ENG-087).
 
-use std::path::Path;
+use std::{cell::RefCell, path::Path};
 
-use cs_pack_core::{AssetEntry, AssetId, AssetKind, BlobHash, FolderRules, Limits};
+use cs_pack_core::{
+    AssetEntry, AssetId, AssetKind, BlobHash, FolderRules, Limits, Resolver, SupportedFormats,
+};
 
 use super::{
     Context, Input, PackageToml, Result, Validator, inputs, kinds, meshes, strings, terrain, textures,
@@ -27,6 +38,9 @@ pub struct CompiledFile {
     /// to the file. `None` bytes for a kind that needs the whole package: only checked.
     pub entry: AssetEntry,
     pub bytes: Option<Vec<u8>>,
+    /// The bytes are a texture source's developer preview ([`compile_preview`]), not the build's encode: a compile
+    /// with the package's settings ([`compile_file`]) is still due.
+    pub preview: bool,
 }
 
 /// The asset ID and kind the file at `source` in `folder` becomes, by the folder's `package.toml` rules (PKG-082),
@@ -70,6 +84,41 @@ fn compiled_id(source: &AssetId, kind: AssetKind, audio: &crate::config::AudioSe
 /// Compiles and validates the file at `source` in `folder` alone (ENG-085). The error names the file and what is
 /// wrong in it, as the build's does.
 pub fn compile_file(folder: &Path, source: &AssetId, limits: &Limits) -> Result<CompiledFile> {
+    compile(folder, source, limits, false)
+}
+
+/// As [`compile_file`], except that a texture source is encoded as a developer preview, `rgba8` with mips in the
+/// colour space of its package settings, and marked as one (ENG-087). Other files compile as [`compile_file`] does.
+pub fn compile_preview(folder: &Path, source: &AssetId, limits: &Limits) -> Result<CompiledFile> {
+    compile(folder, source, limits, true)
+}
+
+/// As [`crate::load_folder`], except that every texture source (a PNG or TGA the build encodes) is encoded as a
+/// developer preview, `rgba8` with mips in the colour space of its package settings, as [`compile_preview`] encodes
+/// it: a developer client's start-up build (ENG-087). Returns the packed view and the texture sources previewed, by
+/// their own asset IDs (their paths in the folder), whose encodes with the package's settings ([`compile_file`]) are
+/// still due. Other assets are built as [`crate::load_folder`] builds them.
+pub fn load_preview(
+    folder: &Path,
+    external_profile: Option<&Path>,
+    limits: &Limits,
+    supported: &SupportedFormats,
+) -> Result<(Resolver, Vec<AssetId>)> {
+    let previewed = RefCell::new(Vec::new());
+    let resolver = super::load(
+        folder,
+        external_profile,
+        limits,
+        supported,
+        &|source, settings: textures::Settings| {
+            previewed.borrow_mut().push(source.clone());
+            settings.preview()
+        },
+    )?;
+    Ok((resolver, previewed.into_inner()))
+}
+
+fn compile(folder: &Path, source: &AssetId, limits: &Limits, preview: bool) -> Result<CompiledFile> {
     let descriptor = folder.join("package.toml");
     let toml = PackageToml::read(&descriptor, limits)?;
     let declared_both = FolderRules::new(
@@ -97,7 +146,12 @@ pub fn compile_file(folder: &Path, source: &AssetId, limits: &Limits) -> Result<
         .iter()
         .find(|(_, input)| input.source == *source)
         .ok_or_else(|| format!("{source}: not an asset of the folder package"))?;
-    let bytes = compile_input(id, input, &texture_rules, &mesh_rules, &toml.audio, limits)?;
+    let preview = preview && input.texture_source.is_some();
+    let texture_settings = |source: &AssetId| {
+        let settings = texture_rules.for_source(source);
+        if preview { settings.preview() } else { settings }
+    };
+    let bytes = compile_input(id, input, &texture_settings, &mesh_rules, &toml.audio, limits)?;
     let entry_bytes = match &bytes {
         Some(bytes) => bytes.as_slice(),
         None => &[],
@@ -116,6 +170,7 @@ pub fn compile_file(folder: &Path, source: &AssetId, limits: &Limits) -> Result<
             licence: None,
         },
         bytes,
+        preview,
     })
 }
 
@@ -124,7 +179,7 @@ pub fn compile_file(folder: &Path, source: &AssetId, limits: &Limits) -> Result<
 fn compile_input(
     id: &AssetId,
     input: &Input,
-    texture_rules: &textures::Rules,
+    texture_settings: &dyn Fn(&AssetId) -> textures::Settings,
     mesh_rules: &meshes::Rules,
     audio_settings: &crate::config::AudioSettings,
     limits: &Limits,
@@ -135,7 +190,7 @@ fn compile_input(
         Validator::Texture => {
             let data = read(limits.max_asset_size)?;
             if let Some(format) = input.texture_source {
-                let settings = texture_rules.for_source(&input.source);
+                let settings = texture_settings(&input.source);
                 textures::encode(&data, &input.source, format, settings).at(&input.path)?
             } else {
                 if source.ends_with(".cstexseq") {
@@ -301,5 +356,136 @@ mod tests {
             file_kind(folder.path(), &id("textures/gone.png"), &limits),
             Some((id("textures/gone.ktx2"), AssetKind::Texture))
         );
+    }
+
+    /// ENG-087: a texture source's preview is the same asset, encoded `rgba8` with mips in the colour space of its
+    /// package settings and marked as a preview; the full compile encodes it with those settings. Any other file
+    /// compiles for a preview as it does in full.
+    #[test]
+    fn eng_087_a_texture_source_previews_as_rgba8_with_mips_and_compiles_in_full_with_its_settings() {
+        use cs_formats::texture::{ColorSpace, Payload, PixelFormat};
+        use image::{ImageEncoder, codecs::png::PngEncoder};
+
+        let folder = tempfile::tempdir().unwrap();
+        fs::write(
+            folder.path().join("package.toml"),
+            "name = 'test.folder'\nversion = '1.0.0'\n\n[textures]\n\
+             \"textures/*.png\" = { encode = \"bc7\", mips = false, color_space = \"linear\" }\n",
+        )
+        .unwrap();
+        fs::create_dir_all(folder.path().join("textures")).unwrap();
+        fs::create_dir_all(folder.path().join("strings/en")).unwrap();
+        let texels: Vec<u8> = (0..12 * 9 * 4).map(|index| (index * 7 % 251) as u8).collect();
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(&texels, 12, 9, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        fs::write(folder.path().join("textures/wall.png"), png).unwrap();
+        let limits = Limits::default();
+        let source = id("textures/wall.png");
+
+        let preview = compile_preview(folder.path(), &source, &limits).unwrap();
+        assert!(preview.preview);
+        assert_eq!(preview.entry.id, id("textures/wall.ktx2"));
+        assert_eq!(preview.entry.kind, AssetKind::Texture);
+        let bytes = preview.bytes.expect("a texture compiles alone");
+        assert_eq!(preview.entry.hash, BlobHash::digest(&bytes));
+        let texture = cs_formats::texture::read(&bytes).unwrap();
+        assert_eq!(texture.info().payload, Payload::Native(PixelFormat::Rgba8));
+        assert_eq!(texture.info().color_space, ColorSpace::Linear);
+        assert_eq!(texture.levels().len(), 4, "12 × 9 down to 1 × 1");
+
+        let full = compile_file(folder.path(), &source, &limits).unwrap();
+        assert!(!full.preview);
+        assert_eq!(full.entry.id, preview.entry.id);
+        let texture = cs_formats::texture::read(full.bytes.as_deref().unwrap()).unwrap();
+        assert_eq!(texture.info().payload, Payload::Native(PixelFormat::Bc7));
+        assert_eq!(texture.levels().len(), 1);
+
+        let strings = id("strings/en/ui.toml");
+        fs::write(folder.path().join("strings/en/ui.toml"), "[ui]\nok = \"OK\"\n").unwrap();
+        let preview = compile_preview(folder.path(), &strings, &limits).unwrap();
+        assert!(!preview.preview);
+        assert_eq!(
+            preview.bytes,
+            compile_file(folder.path(), &strings, &limits).unwrap().bytes
+        );
+    }
+
+    /// ENG-087, Q-1699: a developer client's start-up build of a folder package encodes every texture source as its
+    /// developer preview, `rgba8` with mips in the colour space of its package settings, and lists the sources it
+    /// previewed; a texture already in the texture format and every other asset are built as the package build builds
+    /// them, which still encodes the sources with their settings.
+    #[test]
+    fn eng_087_a_start_up_build_previews_every_texture_source_and_lists_them() {
+        use cs_formats::texture::{ColorSpace, Payload, PixelFormat};
+        use image::{ImageEncoder, codecs::png::PngEncoder};
+
+        let folder = tempfile::tempdir().unwrap();
+        fs::write(
+            folder.path().join("package.toml"),
+            "name = 'test.folder'\nversion = '1.0.0'\n\n[textures]\n\
+             \"textures/*.png\" = { encode = \"bc7\", mips = false, color_space = \"linear\" }\n",
+        )
+        .unwrap();
+        fs::create_dir_all(folder.path().join("textures")).unwrap();
+        fs::create_dir_all(folder.path().join("strings/en")).unwrap();
+        for (name, seed) in [("wall", 7), ("floor", 11)] {
+            let texels: Vec<u8> = (0..12 * 9 * 4).map(|index| (index * seed % 251) as u8).collect();
+            let mut png = Vec::new();
+            PngEncoder::new(&mut png)
+                .write_image(&texels, 12, 9, image::ExtendedColorType::Rgba8)
+                .unwrap();
+            fs::write(folder.path().join(format!("textures/{name}.png")), png).unwrap();
+        }
+        fs::write(folder.path().join("strings/en/ui.toml"), "[ui]\nok = \"OK\"\n").unwrap();
+        let limits = Limits::default();
+        let supported = crate::kinds::supported();
+        // A texture saved in the texture format: the wall's encode with its settings, BC7.
+        let ktx2 = compile_file(folder.path(), &id("textures/wall.png"), &limits)
+            .unwrap()
+            .bytes
+            .unwrap();
+        fs::write(folder.path().join("textures/done.ktx2"), &ktx2).unwrap();
+
+        let (preview, mut previewed) = load_preview(folder.path(), None, &limits, &supported).unwrap();
+        previewed.sort();
+        assert_eq!(previewed, [id("textures/floor.png"), id("textures/wall.png")]);
+        let full = crate::load_folder(folder.path(), None, &limits, &supported).unwrap();
+        for name in ["wall", "floor"] {
+            let asset = id(&format!("textures/{name}.ktx2"));
+            let bytes = preview.read(&asset).unwrap();
+            let texture = cs_formats::texture::read(&bytes).unwrap();
+            assert_eq!(
+                texture.info().payload,
+                Payload::Native(PixelFormat::Rgba8),
+                "{name}"
+            );
+            assert_eq!(texture.info().color_space, ColorSpace::Linear, "{name}");
+            assert_eq!(texture.levels().len(), 4, "{name}: 12 × 9 down to 1 × 1");
+            let encoded = full.read(&asset).unwrap();
+            let texture = cs_formats::texture::read(&encoded).unwrap();
+            assert_eq!(
+                texture.info().payload,
+                Payload::Native(PixelFormat::Bc7),
+                "{name}"
+            );
+            assert_eq!(texture.levels().len(), 1, "{name}");
+            assert_eq!(
+                Some(encoded),
+                compile_file(folder.path(), &id(&format!("textures/{name}.png")), &limits)
+                    .unwrap()
+                    .bytes,
+                "{name}: the full encode is the package build's"
+            );
+        }
+        for asset in ["textures/done.ktx2", "strings/en/ui.csstr"] {
+            assert_eq!(
+                preview.read(&id(asset)).unwrap(),
+                full.read(&id(asset)).unwrap(),
+                "{asset}"
+            );
+        }
+        assert_eq!(preview.read(&id("textures/done.ktx2")).unwrap(), ktx2);
     }
 }

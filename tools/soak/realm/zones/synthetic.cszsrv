@@ -1,0 +1,15 @@
+format=1
+start={position=[48,0,30],heading=0}
+[[spawn]]
+template=1
+area={rect=[24,24,72,72]}
+count=40
+respawn=10
+move='wander'
+# Gate to zone 2, east of the hunting area.
+[[warp]]
+id=1
+trigger={rects=[[76,46,80,50]]}
+to_zone=2
+to_position=[16,0.875,16]
+spread=2

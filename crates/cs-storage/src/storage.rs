@@ -297,8 +297,10 @@ pub trait Storage: Send + Sync {
         Err(StorageError::non_retryable("item storage operation unavailable"))
     }
 
-    fn prune_item_log(&self, before: i64) -> Result<(), StorageError> {
-        let _ = (before,);
+    /// Deletes at most `limit` `item_log` rows older than `before` (ISV-110) and returns how
+    /// many it deleted. A backlog goes in several calls, so other writes run between them.
+    fn prune_item_log(&self, before: i64, limit: u32) -> Result<u64, StorageError> {
+        let _ = (before, limit);
         Err(StorageError::non_retryable("item storage operation unavailable"))
     }
 
@@ -700,9 +702,9 @@ impl<S: Storage> Storage for DelayedStorage<S> {
         self.inner.append_item_log(entries)
     }
 
-    fn prune_item_log(&self, before: i64) -> Result<(), StorageError> {
+    fn prune_item_log(&self, before: i64, limit: u32) -> Result<u64, StorageError> {
         self.delay.sleep_if_needed();
-        self.inner.prune_item_log(before)
+        self.inner.prune_item_log(before, limit)
     }
 
     fn world_request(

@@ -1,11 +1,21 @@
-//! SQLite path handling and the advisory lock shared by run and offline writers (SRV-002).
+//! SQLite path handling, the advisory lock shared by run and offline writers (SRV-002), and the
+//! start-up check of the database file (OPS-031).
 
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
+use cs_storage::{DatabaseDamage, SqliteStorage, StorageError};
 use thiserror::Error;
+use tracing::info;
+
+/// The exit status of `cs-server run` and `migrate` for a database that fails its start-up
+/// check. Q: the spec gives no status for it; 4 is distinct from SRV-003's 1, 2 and 3 and from
+/// ARCH-093's 2, so a supervisor can stop restarting (the systemd unit's
+/// `RestartPreventExitStatus`).
+pub const DAMAGED_DATABASE_EXIT: u8 = 4;
 
 #[derive(Debug, Error)]
 pub enum DatabaseError {
@@ -15,6 +25,56 @@ pub enum DatabaseError {
     Locked(PathBuf),
     #[error("database path or lock {}: {source}", path.display())]
     Io { path: PathBuf, source: io::Error },
+    #[error("could not check database {}: {source}", path.display())]
+    Unreadable { path: PathBuf, source: StorageError },
+    #[error(
+        "database {} failed SQLite's PRAGMA quick_check, so it is damaged: {damage}. Nothing was \
+         changed and the server will not start on it: restore from backup (docs/hosting.md, \
+         \"Back up and restore\")",
+        path.display()
+    )]
+    Damaged { path: PathBuf, damage: DatabaseDamage },
+}
+
+impl DatabaseError {
+    /// The process exit status for this error: [`DAMAGED_DATABASE_EXIT`] for a damaged
+    /// database, else 1.
+    #[must_use]
+    pub const fn exit_code(&self) -> u8 {
+        match self {
+            Self::Damaged { .. } => DAMAGED_DATABASE_EXIT,
+            _ => 1,
+        }
+    }
+}
+
+/// Runs SQLite's `PRAGMA quick_check` on the database at `db` before anything writes to it
+/// (`run` and `migrate`): every page is read and every b-tree's structure checked. A new or
+/// empty file has nothing to check. The caller holds the database lock.
+pub(crate) fn check_database(db: &Path, busy_timeout: Duration) -> Result<(), DatabaseError> {
+    if fs::metadata(db).map_or(true, |meta| meta.len() == 0) {
+        return Ok(());
+    }
+    let started = Instant::now();
+    match SqliteStorage::quick_check(db, busy_timeout) {
+        Ok(None) => {
+            info!(
+                event = "database_check",
+                path = %db.display(),
+                elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "database passed PRAGMA quick_check"
+            );
+            Ok(())
+        }
+        Ok(Some(damage)) => Err(DatabaseError::Damaged {
+            path: db.to_owned(),
+            damage,
+        }),
+        Err(source) => Err(DatabaseError::Unreadable {
+            path: db.to_owned(),
+            source,
+        }),
+    }
 }
 
 pub(crate) fn database_path(path: &Path, create: bool) -> Result<PathBuf, DatabaseError> {

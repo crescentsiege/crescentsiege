@@ -251,6 +251,25 @@ pub fn summarize(values: &mut [u64]) -> Option<Summary> {
     })
 }
 
+/// The report line for a set of latencies in microseconds: how many there are and their nearest-rank
+/// percentiles in milliseconds, as `<label>: <count> timed, p50 … ms p95 … ms p99 … ms max … ms
+/// mean … ms`, or `<label>: none timed`.
+pub fn latency_line(label: &str, micros: &mut [u64]) -> String {
+    let ms = |micros: u64| micros as f64 / 1000.0;
+    match summarize(micros) {
+        None => format!("{label}: none timed"),
+        Some(summary) => format!(
+            "{label}: {} timed, p50 {:.1} ms p95 {:.1} ms p99 {:.1} ms max {:.1} ms mean {:.1} ms",
+            summary.count,
+            ms(summary.p50),
+            ms(summary.p95),
+            ms(summary.p99),
+            ms(summary.max),
+            ms(summary.mean)
+        ),
+    }
+}
+
 /// Per-zone tick summaries of the tick lines in `log`, with each zone's budget as logged.
 pub fn tick_summaries(log: &str) -> BTreeMap<u16, (Summary, Option<u64>)> {
     let mut zones: BTreeMap<u16, (Vec<u64>, Option<u64>)> = BTreeMap::new();
@@ -1005,6 +1024,20 @@ mod tests {
         let two = summarize(&mut two).unwrap();
         assert_eq!((two.p50, two.p95), (10, 20));
         assert_eq!(summarize(&mut []), None);
+    }
+
+    #[test]
+    fn srv_010_login_latencies_report_count_and_percentiles_in_milliseconds() {
+        let mut micros: Vec<u64> = (1..=100).map(|value| value * 1000).collect();
+        assert_eq!(
+            latency_line("logins", &mut micros),
+            "logins: 100 timed, p50 50.0 ms p95 95.0 ms p99 99.0 ms max 100.0 ms mean 50.5 ms"
+        );
+        assert_eq!(
+            latency_line("logins", &mut [1800, 200]),
+            "logins: 2 timed, p50 0.2 ms p95 1.8 ms p99 1.8 ms max 1.8 ms mean 1.0 ms"
+        );
+        assert_eq!(latency_line("logins", &mut []), "logins: none timed");
     }
 
     #[test]

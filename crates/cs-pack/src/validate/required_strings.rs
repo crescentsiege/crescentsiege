@@ -49,8 +49,12 @@ pub(crate) fn warn_missing<'a>(
 }
 
 /// OPS-030A: string IDs that every published package set defines, because the server sends them in its own
-/// notices (`server.shutdown_countdown`, argument `{seconds}`, in SRV-003's countdown).
-pub(crate) const RELEASE_STRINGS: [(&str, &str); 1] = [("server.shutdown_countdown", "OPS-030A")];
+/// notices (`server.shutdown_countdown`, argument `{seconds}`, in SRV-003's countdown; `report.new`, arguments
+/// `{name}` and `{reporter}`, in GM-011's notice to GMs, Q-1701).
+pub(crate) const RELEASE_STRINGS: [(&str, &str); 2] = [
+    ("server.shutdown_countdown", "OPS-030A"),
+    ("report.new", "OPS-030A"),
+];
 
 /// The warnings `cs-pack release` prints for each of `RELEASE_STRINGS` that the release's default `language` does
 /// not define. `defined` holds the IDs of that language's strings assets. Only the ID is checked: a definition

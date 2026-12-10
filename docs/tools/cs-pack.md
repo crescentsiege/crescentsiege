@@ -296,8 +296,10 @@ original stored size. [Package manifest format](../formats/package-manifest.md)
   When the release has strings, it warns about each string every published
   package set must define that the default language lacks, naming the
   source file that would hold it: `server.shutdown_countdown` (argument
-  `{seconds}`), the text of the server's shutdown countdown notice
-  (OPS-030A). The warning does not stop the release.
+  `{seconds}`), the text of the server's shutdown countdown notice, and
+  `report.new` (arguments `{name}` and `{reporter}`), the notice GMs get
+  when a player is reported (OPS-030A, GM-011). The warning does not stop
+  the release.
 - `cs-pack sign <release-file> --key <secret.pem> [--key <secret.pem> ...]`
   signs the exact release-file bytes. It adds signatures to the sibling
   `.sig` file and replaces the entries for keys supplied again.

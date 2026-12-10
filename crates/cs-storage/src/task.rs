@@ -732,8 +732,11 @@ impl StorageHandle {
         self.enqueue(StorageOp::AppendItemLog { entries }, StorageReplySender::Unit)
     }
 
-    pub fn prune_item_log(&self, before: i64) -> Result<StorageReply<()>, EnqueueError> {
-        self.enqueue(StorageOp::PruneItemLog { before }, StorageReplySender::Unit)
+    /// Deletes at most `limit` `item_log` rows older than `before` in one storage operation;
+    /// the reply is how many went (ISV-110). Send the next batch after the reply, so the
+    /// writes queued meanwhile run between batches.
+    pub fn prune_item_log(&self, before: i64, limit: u32) -> Result<StorageReply<i64>, EnqueueError> {
+        self.enqueue(StorageOp::PruneItemLog { before, limit }, StorageReplySender::I64)
     }
 
     pub fn world_request(
@@ -1469,7 +1472,9 @@ fn execute_op<S: Storage>(storage: &S, op: &StorageOp) -> Result<StorageOutput, 
         StorageOp::AppendItemLog { entries } => {
             storage.append_item_log(entries).map(|()| StorageOutput::Unit)
         }
-        StorageOp::PruneItemLog { before } => storage.prune_item_log(*before).map(|()| StorageOutput::Unit),
+        StorageOp::PruneItemLog { before, limit } => storage
+            .prune_item_log(*before, *limit)
+            .map(|deleted| StorageOutput::I64(i64::try_from(deleted).unwrap_or(i64::MAX))),
         StorageOp::World(request) => storage.world_request(request).map(StorageOutput::World),
         StorageOp::KvGet { key } => storage.kv_get(key).map(StorageOutput::OptString),
         StorageOp::KvSet { key, value } => storage.kv_set(key, value).map(|()| StorageOutput::Unit),
@@ -1616,6 +1621,7 @@ enum StorageOp {
     },
     PruneItemLog {
         before: i64,
+        limit: u32,
     },
     World(crate::world::WorldRequest),
     KvGet {

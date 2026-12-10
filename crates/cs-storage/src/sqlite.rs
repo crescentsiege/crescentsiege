@@ -10,6 +10,7 @@ mod character_tests;
 mod clans;
 mod events;
 mod familiars;
+mod integrity;
 mod inventory;
 #[cfg(test)]
 mod item_tests;
@@ -23,6 +24,8 @@ mod skills;
 mod social;
 mod war;
 mod world;
+
+pub use integrity::{DatabaseDamage, QUICK_CHECK_PROBLEMS};
 
 use std::{
     fmt,
@@ -1589,8 +1592,8 @@ impl Storage for SqliteStorage {
         self.write_item_log(entries)
     }
 
-    fn prune_item_log(&self, before: i64) -> Result<(), StorageError> {
-        self.prune_log(before)
+    fn prune_item_log(&self, before: i64, limit: u32) -> Result<u64, StorageError> {
+        self.prune_log(before, limit)
     }
 
     fn world_request(

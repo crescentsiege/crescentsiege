@@ -15,13 +15,14 @@ use std::time::Duration;
 use base64::Engine;
 use cs_net::proxy::{MAX_HEADER_LEN, ProxyCommand, ProxyError, parse_v2, parse_v2_command};
 use cs_net::{
-    AdmissionRejected, AdmissionStage, ClientTls, CloseInfo, ConnectError, ConnectionConfig,
-    DisconnectReason, Event, Inbound, Incoming, LimitsPhase, Listener, ListenerConfig, PreDecodeDecision,
-    PreDecodeHook, SendOutcome, ServerTls, TrySendError, connect, connect_with_config,
+    AdmissionRejected, AdmissionStage, CLOSE_DRAIN_TIME, ClientTls, CloseInfo, ConnectError,
+    ConnectionConfig, DisconnectReason, Event, Inbound, Incoming, LimitsPhase, Listener, ListenerConfig,
+    PreDecodeDecision, PreDecodeHook, SendOutcome, ServerTls, TrySendError, connect, connect_with_config,
 };
 use cs_proto::{
-    ClientMessage, Direction, Disconnect, FrameReader, FrameWriter, Hello, Login, LoginFail, LoginFailReason,
-    PROTOCOL_VERSION, Ping, Platform, Pong, Role, RulerSummary, ServerList, ServerListRequest, ServerMessage,
+    ClientMessage, Direction, Disconnect, FrameReader, FrameWriter, Hello, HelloReject, HelloRejectReason,
+    Login, LoginFail, LoginFailReason, PROTOCOL_VERSION, Ping, Platform, Pong, Role, RulerSummary,
+    ServerList, ServerListRequest, ServerMessage,
 };
 use rcgen::{CertifiedKey, PublicKeyData, generate_simple_self_signed};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
@@ -995,4 +996,160 @@ async fn dev_plaintext_enforces_loopback_and_refuses_forwarded_nonloopback() {
     let (client, _client_in) = client.unwrap().split();
     client.try_send(hello()).unwrap();
     assert!(matches!(within(server_in.recv()).await, Some(Event::Message(message)) if message == hello()));
+}
+
+/// What a client that does not wait for answers sends after its `Hello`.
+fn pipelined_login() -> Vec<u8> {
+    let message = ClientMessage::Login(Login {
+        account: "Pipelined".into(),
+        password: "pipelined password".into(),
+    });
+    FrameWriter::new(Direction::ClientToServer, 4096)
+        .write(message.id(), &message.encode(0).unwrap())
+        .unwrap()
+}
+
+/// The server's side of a refused `Hello`: `HelloReject { maintenance }`, then the close.
+async fn refuse_hello(incoming: Incoming) -> Inbound<ClientMessage> {
+    let (server, mut inbound) = incoming.split();
+    assert!(matches!(
+        within(inbound.recv()).await,
+        Some(Event::Message(ClientMessage::Hello(_)))
+    ));
+    server
+        .try_send(ServerMessage::HelloReject(HelloReject {
+            reason: HelloRejectReason::Maintenance,
+            min_client_build: None,
+        }))
+        .unwrap();
+    assert!(server.close_after_flush(DisconnectReason::Maintenance));
+    inbound
+}
+
+/// The three ways a round of the test below meets the server.
+#[derive(Debug, Clone, Copy)]
+enum Round {
+    /// A direct connection.
+    Direct,
+    /// Through a listed PROXY v2 forwarder (NET-005).
+    Forwarded,
+    /// Direct, with a small receive buffer, behind replies the client has not read yet: when the
+    /// server lets go, the end of what it sent, the reason with it, is still in its send queue.
+    BehindReplies,
+}
+
+/// NET-033 (Q-1693), over loopback TLS: a client that keeps sending after the server's
+/// `HelloReject` still reads the reject and the `Disconnect` reason, because the server drains
+/// what it sends instead of closing a connection with unread bytes, which resets it and drops
+/// what the server had not sent yet. Fifty rounds of each kind, as this was intermittent before
+/// the drain.
+#[tokio::test]
+async fn net_033_a_client_that_sends_after_hello_reject_still_reads_the_reject_and_the_reason() {
+    let identity = certificate();
+    // The reason is written within the close's own time limit, generous here for loaded runs.
+    let settings = || {
+        let mut settings = config(&identity);
+        settings.connection.disconnect_timeout = Duration::from_secs(5);
+        settings
+    };
+    let direct = Listener::bind(settings()).await.unwrap();
+    let mut forwarding = settings();
+    forwarding.trusted_proxies.push(IP);
+    let forwarded = Listener::bind(forwarding).await.unwrap();
+    let mut uncompressed = settings();
+    uncompressed.connection.compression_threshold = usize::MAX;
+    let replies = Listener::bind(uncompressed).await.unwrap();
+    let header = ipv4_header();
+    let reject = ServerMessage::HelloReject(HelloReject {
+        reason: HelloRejectReason::Maintenance,
+        min_client_build: None,
+    });
+    let more = pipelined_login().repeat(16);
+    for round in 0..150 {
+        let kind = [Round::Direct, Round::Forwarded, Round::BehindReplies][round % 3];
+        let (incoming, mut peer) = match kind {
+            Round::Direct => raw_peer(&direct, &identity, &[], None).await,
+            Round::Forwarded => raw_peer(&forwarded, &identity, &header, None).await,
+            Round::BehindReplies => raw_peer(&replies, &identity, &[], Some(4096)).await,
+        };
+        send_raw(&mut peer, hello()).await;
+        let (server, mut inbound) = incoming.split();
+        assert!(matches!(
+            within(inbound.recv()).await,
+            Some(Event::Message(ClientMessage::Hello(_)))
+        ));
+        let mut expected = Vec::new();
+        if let Round::BehindReplies = kind {
+            expected.resize(6, server_list(10));
+        }
+        expected.push(reject.clone());
+        for message in &expected {
+            server.try_send(message.clone()).unwrap();
+        }
+        assert!(server.close_after_flush(DisconnectReason::Maintenance));
+        if let Round::BehindReplies = kind {
+            // The server has written everything and let go before the client sends more.
+            assert_eq!(closed(&mut inbound).await, DisconnectReason::Maintenance);
+        }
+        // More frames, written while the reject is on its way or after the server let go.
+        let _ = peer.write_all(&more).await;
+        let _ = peer.flush().await;
+        for message in &expected {
+            assert_eq!(&read_raw(&mut peer).await.1, message, "round {round} ({kind:?})");
+        }
+        let _ = peer.write_all(&more).await;
+        let _ = peer.flush().await;
+        raw_disconnect(&mut peer, DisconnectReason::Maintenance).await;
+        if !matches!(kind, Round::BehindReplies) {
+            assert_eq!(closed(&mut inbound).await, DisconnectReason::Maintenance);
+        }
+    }
+}
+
+/// How long a peer that keeps sending may take to see the server close, beyond the drain's own
+/// bound: generous, as the suite runs on loaded machines. The exact bounds are checked on Tokio's
+/// paused clock (`cs-net` unit tests `net_033_*`).
+const DRAIN_MARGIN: Duration = Duration::from_secs(10);
+
+/// Writes `chunk` every `every` until the server's close refuses a write; returns how long that
+/// took.
+async fn send_until_refused(peer: &mut TlsStream<TcpStream>, chunk: &[u8], every: Duration) -> Duration {
+    let started = Instant::now();
+    timeout(CLOSE_DRAIN_TIME + DRAIN_MARGIN, async {
+        loop {
+            if peer.write_all(chunk).await.is_err() || peer.flush().await.is_err() {
+                return;
+            }
+            if !every.is_zero() {
+                sleep(every).await;
+            }
+        }
+    })
+    .await
+    .expect("the server kept a draining connection open past its bound");
+    started.elapsed()
+}
+
+/// NET-033 (Q-1693): a peer that keeps sending after the reason is closed within the drain's
+/// bound: at 64 KiB when it sends fast, at 1 s when it trickles.
+#[tokio::test]
+async fn net_033_a_peer_that_keeps_sending_is_closed_at_64_kib_or_1_s() {
+    let identity = certificate();
+    let mut settings = config(&identity);
+    settings.connection.disconnect_timeout = Duration::from_secs(5);
+    let listener = Listener::bind(settings).await.unwrap();
+    for (chunk, every) in [
+        (vec![0x5a; 4096], Duration::ZERO),
+        (pipelined_login(), Duration::from_millis(50)),
+    ] {
+        let (incoming, mut peer) = raw_peer(&listener, &identity, &[], None).await;
+        send_raw(&mut peer, hello()).await;
+        let mut inbound = refuse_hello(incoming).await;
+        let _ = read_raw(&mut peer).await;
+        raw_disconnect(&mut peer, DisconnectReason::Maintenance).await;
+        assert_eq!(within(peer.read(&mut [0])).await.unwrap(), 0);
+        assert_eq!(closed(&mut inbound).await, DisconnectReason::Maintenance);
+        let took = send_until_refused(&mut peer, &chunk, every).await;
+        assert!(took <= CLOSE_DRAIN_TIME + DRAIN_MARGIN, "{took:?}");
+    }
 }

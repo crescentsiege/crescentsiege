@@ -22,6 +22,9 @@ pub enum CombatTestCommand {
     TakeRuleInputs,
     /// Answers `ItemLog` with the item-log rows of the zone's shop purchases since the last take.
     TakeShopLog,
+    /// Answers `ItemLog` with the item-log rows the zone's ground bundles wrote since the last
+    /// take (NPC and GM drops, expiries).
+    TakeGroundLog,
     GroundPoint([f32; 3]),
     MallTime(i64),
     /// While true the zone leaves its pending event writes pending (their storage replies are
@@ -205,6 +208,13 @@ pub(in crate::zone) async fn run(ctx: &mut Zone, command: CombatTestCommand) -> 
         }
         CombatTestCommand::TakeShopLog => {
             return Some(CombatTestReply::ItemLog(std::mem::take(&mut ctx.shop_log)));
+        }
+        CombatTestCommand::TakeGroundLog => {
+            let rows = ctx
+                .ground_log
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            return Some(CombatTestReply::ItemLog(std::mem::take(rows)));
         }
         CombatTestCommand::GroundPoint(position) => {
             return ctx.map.ground_point(position).map(CombatTestReply::GroundPoint);

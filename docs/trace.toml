@@ -292,6 +292,8 @@ tested = ["cs-storage::clock::tests::arch_112_persistence_timestamps_are_utc_sec
 
 [id."ARCH-120"]
 file = "02-architecture.md"
+# Q-1694: the size bound (`log.max_files` parts of `log.max_file_mib`) counts log bytes. The empty lock files kept beside
+# retained parts, pruned with them, and the per-prefix retention lock are not counted (docs/hosting.md, Log files).
 implemented = ["crates/cs-platform/src/log.rs", "crates/cs-client/src/main.rs", "crates/cs-launcher/src/logging.rs", "crates/cs-server/src/config.rs::to_platform_for_admin", "crates/cs-server/src/main.rs", "crates/cs-server/src/logging.rs"]
 tested = ["cs-platform/tests/log_tests.rs::log_rotation_via_tracing_subscriber_and_ring_buffer", "cs-server::config::tests::ops_arch_120_log_files_stay_within_max_files_of_max_file_mib", "cs-server::config::tests::ops_srv_010_q_1682_log_queue_keys_have_their_defaults_and_ranges", "cs-server::config::tests::ops_srv_003_the_last_lines_before_exit_are_in_the_log_file", "cs-server/tests/unit_server/ops_log.rs::ops_srv_010_a_stalled_log_file_never_stalls_a_zone_tick", "cs-server::logging::tests::arch_120_lines_keep_the_platform_format", "cs-server::logging::tests::q_1682_a_full_audit_queue_waits_and_drops_nothing_while_ordinary_lines_drop", "cs-server::logging::tests::arch_120_dropping_the_log_closes_its_file_first"]
 
@@ -384,6 +386,7 @@ tested = [
     "cs-profile::engine::window::tests::plat_013_load_icon_decodes_the_named_texture_and_refuses_bad_ones",
     "cs-client::front::window_icon::tests::plat_013_client_sets_the_profile_icon_on_the_window",
     "cs-client::front::window_icon::tests::plat_013_no_icon_when_unset_or_invalid",
+    "cs-client::capture::content::tests::plat_013_a_folder_packages_window_icon_is_read_under_its_compiled_id",
 ]
 
 [id."PLAT-020"]
@@ -773,6 +776,7 @@ implemented = [
 ]
 tested = [
     "cs-client::capture::content::tests::t_pkg_06_client_replaces_cached_folder_resolver",
+    "cs-client::capture::content::tests::pkg_081_a_folder_package_serves_its_assets_under_their_compiled_ids",
     "cs-ui/tests/core_windows.rs::t_pkg_06_reload_updates_an_open_layout",
     "cs-viewer::reload::tests::t_pkg_06_reloads_a_changed_folder_texture",
 ]
@@ -2018,8 +2022,11 @@ source = "auto"
 [id."ZON-103"]
 file = "17-zones.md"
 # Server behaviour in a client spec file: the evidence is cs-server's (warps fire in zone/live.rs and zone/warp.rs).
+# Q-1694: the waiting moves applied before a leave save (SRV-003, Q-1690; `MoveSource::Leave`) fire no warp or event
+# area; the character is saved where it stopped, and a trigger fires again only after it steps out and back in.
 implemented = [
     "crates/cs-server/src/zone/live.rs",
+    "crates/cs-server/src/zone/live.rs::apply_move",
     "crates/cs-server/src/zone/warp.rs::contains",
     "crates/cs-server/src/zone/warp.rs::offer_warps",
     "crates/cs-server/src/zone/warp.rs::warp_choose",
@@ -2031,6 +2038,7 @@ tested = [
     "cs-server/tests/unit_server/services.rs::nqs_104_warp_modes_stale_choices_and_reply_order",
     "cs-server/tests/unit_server/services.rs::nqs_104_list_all_checks_warp_level_at_choice",
     "cs-server/tests/zone/network.rs::t_zon_12_and_ses_04_circle_teleport_then_rect_zone_change",
+    "cs-server/tests/unit_server/leave_moves.rs::zon_103_q1694_a_waiting_move_into_a_warp_at_logout_saves_inside_without_firing",
 ]
 
 [id."ZON-104"]
@@ -4108,8 +4116,12 @@ tested = [
 [id."ENG-052"]
 file = "20-engine-core.md"
 # An asset manager load resolves the ID on the frame thread through the current release's in-memory index
-# (AssetSource::resolve: ReleaseSource for a mounted release, the client's Content for its release or loose developer
-# folders), failing `missing`, `kind` or, over the largest asset (PKG-073, `assets.max_asset_mib`, one limit for every
+# (AssetSource::resolve: ReleaseSource for a mounted release, the client's Content for its release or, in a developer
+# build, a folder package's packed view, the scenes' view built by cs-pack in the start-up loading context and only
+# looked up here (not built: `missing`; refused: `invalid`): its assets under their compiled IDs, kinds and sizes, with
+# hot reload running its texture sources as developer previews until hot reload's background encodes replace them
+# (ENG-087, Q-1699); other
+# loose folders by file name), failing `missing`, `kind` or, over the largest asset (PKG-073, `assets.max_asset_mib`, one limit for every
 # kind, Q-1657), `limit` without a read; then one pool task with a read stage (read the stored blob, refusing a stored
 # size over the limit, decompress to exactly the manifest
 # size and verify the hash: BlobStore::read_asset) and a prepare stage (the kind's Reader); then F3 makes it ready. A
@@ -4143,6 +4155,9 @@ tested = [
     "cs-engine::assets::meshes::tests::q_1657_a_mesh_over_the_configured_largest_asset_fails_with_limit",
     "cs-engine::assets::textures::tests::q_1657_a_texture_over_the_configured_largest_asset_fails_with_limit",
     "cs-engine::assets::manager::tests::q_1657_a_sound_over_the_configured_largest_asset_fails_with_limit",
+    "cs-client::capture::content::tests::pkg_081_a_folder_package_serves_its_assets_under_their_compiled_ids",
+    "cs-client::capture::content::tests::eng_081_a_folder_package_that_does_not_build_fails_loads_until_a_change",
+    "cs-client::capture::content::tests::eng_052_resolving_a_folder_package_does_not_build_it",
 ]
 
 [id."ENG-053"]
@@ -5000,7 +5015,8 @@ file = "20-engine-core.md"
 # `dev.reload_debounce_ms` (cs-engine hot_reload.rs Debouncer, spawn_watch); a release build or a start outside
 # developer mode starts neither (HotReload::start). Each settled file is checked by a `high` task that builds that one
 # file as the folder package would (cs-pack dev_file.rs compile_file). At F3 a valid file's asset replaces the one in
-# the packed view the scenes read (Resolver::with_asset, Assets::replace_resolver) and the asset manager prepares its
+# the packed view the scenes and the asset manager read (Resolver::with_asset, Assets::replace_resolver; a PNG or WAV
+# source's under its compiled ID) and the asset manager prepares its
 # entry again in a `high` task, its value replaced at the F3 that applies it with handles kept (AssetManager::reload);
 # an invalid file keeps the old data and logs one error line naming the file and the validator's message. An added
 # file adds its ID (kind by PKG-082), a deleted file removes it (Resolver::without_asset, AssetManager::remove): loaded
@@ -5033,6 +5049,7 @@ tested = [
     "cs-pack-core::resolver::tests::eng_085_a_folder_view_adds_replaces_and_removes_one_asset",
     "cs-pack::build::dev_file::tests::eng_085_one_file_compiles_alone_or_names_the_file_and_key_it_refuses",
     "cs-client::hot_reload::tests::eng_085_a_valid_texture_change_replaces_its_asset_and_entry",
+    "cs-client::hot_reload::tests::eng_085_a_changed_png_source_is_served_under_its_compiled_id",
     "cs-client::hot_reload::tests::eng_085_an_invalid_change_keeps_the_old_data_and_logs_one_line_naming_the_file",
     "cs-client::hot_reload::tests::eng_085_an_added_file_adds_its_id_and_a_deleted_one_fails_later_requests_with_missing",
     "cs-client::hot_reload::tests::eng_085_hot_reload_does_not_start_outside_developer_mode",
@@ -5071,8 +5088,61 @@ tested = [
 
 [id."ENG-087"]
 file = "20-engine-core.md"
-# Gap: not measured. Needs ENG-085's per-file texture reload, then a T-PKG-06 timing on the reference hardware.
-status = "todo"
+# Timed end to end with the real file watch, the default 250 ms debounce and frames at 60 Hz (cs-client hot_reload.rs
+# time_a_saved_texture), from the end of the write to the F3 at which the texture's entry, held before the save, has
+# the new version's levels read from the packed view and prepared for upload; the GPU upload in the next frame's
+# budget is not in it. A KTX2 save just under 4 MiB takes about 283 ms on a loaded 32-thread development machine
+# (provisional, TST-021): the debounce, then one frame each for the check and for the read and prepare. The always-run
+# test bounds it at 10 s for loaded machines; the 1 s budget is checked on the reference hardware by the ignored
+# T-ENG-13 tests. Q-1696 (spec 83da1f6): a texture source (PNG or TGA) is first compiled as a developer preview,
+# `rgba8` with mips in its settings' colour space (dev_file.rs compile_preview, textures.rs Settings::preview), which
+# the 1 s applies to; a PNG source of about 3.8 MiB is served in about 300 ms on the same machine (provisional). Its
+# full encode with the package's settings then runs as a `low` task (ENG-044: work nothing waits for; it never holds
+# the last worker, so the next save's `high` check is not delayed) and replaces the preview at an F3 with handles
+# kept: about 22 s for that texture with the default Basis ETC1S. Each change of a file is numbered: a full encode of
+# an older change is skipped if still queued and dropped at apply if it ran, so it never replaces a newer preview; a
+# failed full encode keeps the preview and logs ENG-085's invalid-change line. Q-1699: with hot reload running (developer
+# mode and a folder package), the start-up build (and the rebuild after a refused build) encodes every texture source
+# as that preview (dev_file.rs load_preview, through build.rs compile_with; content.rs build_packed(true)), and hot
+# reload takes the sources previewed at its next F3 and encodes each in full by the same numbered `low` task as a saved
+# file's, applied the same way with handles kept; a save before it is applied supersedes it (skipped if queued, dropped
+# if it ran, never submitted if still waiting). At most STARTUP_ENCODES (2) start-up encodes are out at once, the next
+# submitted when one is applied or superseded, so a large package neither fills the pool's queue nor takes every
+# `low` worker. Without hot reload (no developer mode, or the watch could not start) the start-up build uses the
+# package's settings, as nothing would replace a preview; so do `cs-pack build`, release builds, the first-use build
+# of captures and tests (content.rs resolver) and the whole reload after lost watch events. A start-up build with one
+# 1024 × 1024 PNG source takes about 0.4 s in a debug build on the development machine, against about 24 s with the
+# package's encode (Basis ETC1S) before (provisional, TST-021).
+implemented = [
+    "crates/cs-pack/src/dev.rs::FileWatch",
+    "crates/cs-engine/src/hot_reload.rs::spawn_watch",
+    "crates/cs-engine/src/hot_reload.rs::DEFAULT_DEBOUNCE",
+    "crates/cs-pack/src/build/dev_file.rs::compile_file",
+    "crates/cs-pack/src/build/dev_file.rs::compile_preview",
+    "crates/cs-pack/src/textures.rs::preview",
+    "crates/cs-pack/src/build/dev_file.rs::load_preview",
+    "crates/cs-pack/src/build.rs::compile_with",
+    "crates/cs-client/src/capture/content.rs::build_packed",
+    "crates/cs-client/src/capture/content.rs::take_previewed",
+    "crates/cs-client/src/hot_reload.rs::submit_upgrades",
+    "crates/cs-client/src/hot_reload.rs::HotReload",
+    "crates/cs-client/src/app.rs::hot_reload",
+    "crates/cs-engine/src/assets/manager.rs::reload",
+    "crates/cs-render/src/texture/mod.rs::reload",
+]
+tested = [
+    "cs-client::hot_reload::tests::eng_087_a_saved_4_mib_texture_is_served_and_timed",
+    "cs-client::hot_reload::tests::t_eng_13_a_saved_4_mib_ktx2_texture_appears_within_1_s",
+    "cs-client::hot_reload::tests::t_eng_13_a_saved_4_mib_png_source_appears_within_1_s",
+    "cs-client::hot_reload::tests::eng_087_a_texture_source_shows_its_preview_then_its_full_encode_with_the_handle_kept",
+    "cs-client::hot_reload::tests::eng_087_a_superseded_full_encode_never_replaces_a_newer_preview",
+    "cs-client::hot_reload::tests::eng_087_a_failed_full_encode_keeps_the_preview_and_logs_one_line_naming_the_file",
+    "cs-pack::build::dev_file::tests::eng_087_a_texture_source_previews_as_rgba8_with_mips_and_compiles_in_full_with_its_settings",
+    "cs-pack::build::dev_file::tests::eng_087_a_start_up_build_previews_every_texture_source_and_lists_them",
+    "cs-client::hot_reload::tests::eng_087_a_start_up_preview_is_encoded_in_full_in_the_background_with_the_handle_kept",
+    "cs-client::hot_reload::tests::eng_087_a_save_supersedes_a_start_up_previews_pending_full_encode",
+    "cs-client::hot_reload::tests::eng_087_start_up_with_a_1024_png_source_builds_its_preview_and_is_timed",
+]
 
 [id."ENG-090"]
 file = "20-engine-core.md"
@@ -15971,12 +16041,19 @@ tested = [
 
 [id."NET-033"]
 file = "30-transport.md"
-implemented = ["crates/cs-net/src/connection.rs::shutdown", "crates/cs-proto/protocol/messages.toml"]
+implemented = ["crates/cs-net/src/connection.rs::shutdown", "crates/cs-net/src/connection.rs::drain_after_goodbye", "crates/cs-net/src/connection/read.rs::drain", "crates/cs-net/src/listener.rs::reject", "crates/cs-proto/protocol/messages.toml"]
 tested = [
     "cs-net/tests/transport.rs::t_net_033_peer_disconnect_preserves_detail_after_queued_messages",
     "cs-net/tests/transport.rs::wire_compression_ping_pong_and_disconnect",
     "cs-net::testing::tests::net_033_either_side_sends_disconnect_with_its_reason_before_closing",
     "cs-net::connection::tests::batch::eng_094_a_disconnect_inside_a_batch_ends_the_coalesced_write",
+    "cs-net::connection::tests::drain::net_033_after_every_goodbye_the_server_half_closes_and_drains_a_trickling_peer_for_1_s",
+    "cs-net::connection::tests::drain::net_033_the_drain_ends_at_64_kib_from_a_peer_that_keeps_sending",
+    "cs-net::connection::tests::drain::net_033_the_drain_reads_at_most_64_kib_and_stops_at_the_peers_close",
+    "cs-net::connection::tests::drain::net_033_a_peer_that_closes_after_the_goodbye_is_let_go_at_once",
+    "cs-net::connection::tests::drain::net_033_without_a_goodbye_of_its_own_the_server_does_not_linger",
+    "cs-net/tests/transport.rs::net_033_a_client_that_sends_after_hello_reject_still_reads_the_reject_and_the_reason",
+    "cs-net/tests/transport.rs::net_033_a_peer_that_keeps_sending_is_closed_at_64_kib_or_1_s",
 ]
 
 [file."31-session-flow.md"]
@@ -15985,7 +16062,7 @@ side = "server"
 [id."SES-001"]
 file = "31-session-flow.md"
 implemented = ["crates/cs-server/src/net/session.rs::hello", "crates/cs-server/src/net/mod.rs::release_hello", "crates/cs-client/src/front/screens/login.rs"]
-tested = ["cs-server/tests/login/network.rs::t_ses_01_hello_and_login_rejection_reasons", "cs-server/tests/login/network.rs::t_ses_01_login_world_list_and_ticket_over_pinned_tls", "cs-server/tests/unit_harness.rs::tst_004_login_world_list_ticket_and_enter_world", "cs-server/tests/unit_session/wire_scripts.rs::tst_003_hello_login_variant_seeds_replay_with_their_answers"]
+tested = ["cs-server/tests/login/network.rs::t_ses_01_hello_and_login_rejection_reasons", "cs-server/tests/login/network.rs::t_ses_01_login_world_list_and_ticket_over_pinned_tls", "cs-server/tests/unit_harness.rs::tst_004_login_world_list_ticket_and_enter_world", "cs-server/tests/unit_session/wire_scripts.rs::tst_003_hello_login_variant_seeds_replay_with_their_answers", "cs-server/tests/unit_harness.rs::ses_006_a_ticket_issued_before_the_world_closes_stays_valid", "cs-server/tests/unit_harness.rs::ses_006_a_full_world_gives_a_ticket_and_its_hello_decides"]
 
 [id."SES-002"]
 file = "31-session-flow.md"
@@ -16026,8 +16103,8 @@ tested = ["cs-server/tests/login/network.rs::t_ses_01_login_world_list_and_ticke
 
 [id."SES-006"]
 file = "31-session-flow.md"
-implemented = ["crates/cs-server/src/net/session.rs::select_world", "crates/cs-server/src/login/tickets.rs::issue"]
-tested = ["cs-server/tests/login/network.rs::t_ses_01_login_world_list_and_ticket_over_pinned_tls", "cs-server/tests/login/network.rs::ses_006_handoff_reserves_account_until_redemption_or_expiry", "cs-server/tests/login/network.rs::net_031_login_deadline_and_ticket_expiry", "cs-server/tests/unit_harness.rs::tst_004_login_world_list_ticket_and_enter_world", "cs-server/tests/unit_server/sessions.rs::ses_006_the_ticket_address_binding_holds_through_a_listed_forwarder_on_both_roles", "cs-server/tests/unit_harness.rs::ses_006_a_world_ticket_carries_the_public_host_and_port_when_set", "cs-server/tests/unit_session/wire_scripts.rs::tst_003_hello_login_variant_seeds_replay_with_their_answers"]
+implemented = ["crates/cs-server/src/net/session.rs::select_world", "crates/cs-server/src/login/tickets.rs::issue", "crates/cs-server/src/net/mod.rs::status"]
+tested = ["cs-server/tests/unit_harness.rs::ses_006_locked_and_maintenance_worlds_refuse_gm_level_0_without_a_ticket", "cs-server/tests/unit_harness.rs::ses_006_a_ticket_issued_before_the_world_closes_stays_valid", "cs-server/tests/unit_harness.rs::ses_006_a_full_world_gives_a_ticket_and_its_hello_decides", "cs-server/tests/login/network.rs::t_ses_01_login_world_list_and_ticket_over_pinned_tls", "cs-server/tests/login/network.rs::ses_006_handoff_reserves_account_until_redemption_or_expiry", "cs-server/tests/login/network.rs::net_031_login_deadline_and_ticket_expiry", "cs-server/tests/unit_harness.rs::tst_004_login_world_list_ticket_and_enter_world", "cs-server/tests/unit_server/sessions.rs::ses_006_the_ticket_address_binding_holds_through_a_listed_forwarder_on_both_roles", "cs-server/tests/unit_harness.rs::ses_006_a_world_ticket_carries_the_public_host_and_port_when_set", "cs-server/tests/unit_session/wire_scripts.rs::tst_003_hello_login_variant_seeds_replay_with_their_answers"]
 
 [id."SES-010"]
 file = "31-session-flow.md"
@@ -16591,12 +16668,12 @@ side = "server"
 [id."SRV-001"]
 file = "40-server.md"
 implemented = ["crates/cs-server/src/main.rs", "crates/cs-server/src/config.rs", "crates/cs-server/src/server.rs::start_file_backed", "crates/cs-server/src/report.rs::chain", "crates/cs-net/src/listener.rs::bind_named"]
-tested = ["cs-server/tests/acceptance.rs::t_srv_01_valid_synthetic_release_starts_and_exits_on_sigterm", "cs-server::report::tests::srv_001_the_printed_error_carries_every_cause_once", "cs-net::listener::tests::srv_001_a_bind_failure_names_the_address_and_keeps_the_os_reason", "cs-server/tests/login/network.rs::t_ses_01_login_world_list_and_ticket_over_pinned_tls", "cs-server/tests/acceptance.rs::t_srv_01_reads_the_election_schedule_inline_table", "cs-server::config::tests::srv_001_configuration_sections_load_with_world_capacity_and_status_defaults", "cs-server::config::tests::srv_001_ses_006_world_public_host_and_port_replace_the_ticket_address"]
+tested = ["cs-server/tests/acceptance.rs::t_srv_01_valid_synthetic_release_starts_and_exits_on_sigterm", "cs-server::report::tests::srv_001_the_printed_error_carries_every_cause_once", "cs-net::listener::tests::srv_001_a_bind_failure_names_the_address_and_keeps_the_os_reason", "cs-server/tests/login/network.rs::t_ses_01_login_world_list_and_ticket_over_pinned_tls", "cs-server/tests/acceptance.rs::t_srv_01_reads_the_election_schedule_inline_table", "cs-server::config::tests::srv_001_configuration_sections_load_with_world_capacity_and_status_defaults", "cs-server::config::tests::srv_001_ses_006_world_public_host_and_port_replace_the_ticket_address", "cs-server/tests/ops/network.rs::srv_031_a_failed_start_removes_the_socket_and_an_unsafe_directory_is_refused"]
 
 [id."SRV-002"]
 file = "40-server.md"
 implemented = ["crates/cs-server/src/main.rs", "crates/cs-server/src/admin/mod.rs", "crates/cs-server/src/admin/account.rs", "crates/cs-server/src/admin/character.rs", "crates/cs-server/src/admin/social.rs", "crates/cs-server/src/ops/live.rs", "crates/cs-server/src/mall/admin.rs", "crates/cs-server/src/ops/mod.rs", "crates/cs-server/src/ops/protocol.rs", "crates/cs-server/src/net/mod.rs::ShutdownControl"]
-tested = ["cs-server/tests/ops/network.rs::t_srv_02_every_admin_command_live_and_stopped", "cs-server/tests/acceptance.rs::t_srv_02_and_t_acc_03_all_m5_admin_commands_and_gm_audit_logging", "cs-server/tests/acceptance.rs::t_srv_01_check_content_passes_valid_and_reports_all_problems", "cs-server/tests/ops/network.rs::t_css_18_clan_and_mail_cli_live_and_stopped", "cs-server/tests/ops/network.rs::srv_031_live_admin_commands_go_through_the_status_socket", "cs-server::admin::tests::srv_002_acc_006_acc_007_account_commands_create_list_set_password_ban_unban_and_set_gm", "cs-server::admin::tests::srv_002_character_commands_list_rename_and_move_and_migrate_reports_the_schema", "cs-server/tests/unit_server/content.rs::srv_002_check_content_reports_a_valid_release_and_every_problem_of_a_broken_one", "cs-server/tests/unit_server/ops_realm.rs::ops_srv_002_an_invitee_is_created_and_a_forgotten_password_reset_with_the_server_tools", "cs-server::admin::tests::srv_002_account_create_generates_a_password_that_meets_the_rules_and_prints_it_once", "cs-server::ops::shutdown::tests::srv_002_shutdown_countdown_argument_parses_seconds_minutes_and_hours", "cs-server/tests/unit_server/ops_realm.rs::ops_srv_002_a_generated_password_is_printed_once_and_logs_the_invitee_in", "cs-server/tests/unit_server/ops_realm.rs::ops_srv_002_a_generated_password_never_reaches_the_log", "cs-server/tests/unit_server/ops_realm.rs::ops_srv_002_srv_003_cs_server_shutdown_warns_a_player_saves_and_exits_zero", "cs-server/tests/unit_server/ops_realm.rs::ops_srv_002_srv_003_a_second_cs_server_shutdown_skips_the_rest_of_the_countdown", "cs-server/tests/ops/drills.rs::srv_003_ops_030_an_operator_drain_saves_everyone_and_a_restart_finds_them_there", "cs-server/tests/ops/drills.rs::ops_030_the_container_command_line_and_docker_exec_operator_commands"]
+tested = ["cs-server/tests/ops/network.rs::t_srv_02_every_admin_command_live_and_stopped", "cs-server/tests/acceptance.rs::t_srv_02_and_t_acc_03_all_m5_admin_commands_and_gm_audit_logging", "cs-server/tests/acceptance.rs::t_srv_01_check_content_passes_valid_and_reports_all_problems", "cs-server/tests/ops/network.rs::t_css_18_clan_and_mail_cli_live_and_stopped", "cs-server/tests/ops/network.rs::srv_031_live_admin_commands_go_through_the_status_socket", "cs-server::admin::tests::srv_002_acc_006_acc_007_account_commands_create_list_set_password_ban_unban_and_set_gm", "cs-server::admin::tests::srv_002_character_commands_list_rename_and_move_and_migrate_reports_the_schema", "cs-server/tests/unit_server/content.rs::srv_002_check_content_reports_a_valid_release_and_every_problem_of_a_broken_one", "cs-server/tests/unit_server/ops_realm.rs::ops_srv_002_an_invitee_is_created_and_a_forgotten_password_reset_with_the_server_tools", "cs-server::admin::tests::srv_002_account_create_generates_a_password_that_meets_the_rules_and_prints_it_once", "cs-server::ops::shutdown::tests::srv_002_shutdown_countdown_argument_parses_seconds_minutes_and_hours", "cs-server/tests/unit_server/ops_realm.rs::ops_srv_002_a_generated_password_is_printed_once_and_logs_the_invitee_in", "cs-server/tests/unit_server/ops_realm.rs::ops_srv_002_a_generated_password_never_reaches_the_log", "cs-server/tests/unit_server/ops_realm.rs::ops_srv_002_srv_003_cs_server_shutdown_warns_a_player_saves_and_exits_zero", "cs-server/tests/unit_server/ops_realm.rs::ops_srv_002_srv_003_a_second_cs_server_shutdown_skips_the_rest_of_the_countdown", "cs-server/tests/ops/drills.rs::srv_003_ops_030_an_operator_drain_saves_everyone_and_a_restart_finds_them_there", "cs-server/tests/ops/drills.rs::ops_030_the_container_command_line_and_docker_exec_operator_commands", "cs-server/tests/ops/moderation.rs::moderation_drill_report_mute_kick_detain_ban_live_and_offline_leave_their_audit_trail"]
 
 [id."SRV-003"]
 file = "40-server.md"
@@ -16614,8 +16691,8 @@ tested = ["cs-server/tests/acceptance.rs::t_srv_01_refuses_missing_profile_decla
 
 [id."SRV-010"]
 file = "40-server.md"
-implemented = ["crates/cs-server/src/net/mod.rs::serve_all", "crates/cs-server/src/zone/simulation.rs", "crates/cs-server/src/config.rs::to_platform", "crates/cs-server/src/logging.rs", "crates/cs-server/src/zone/simulation.rs::log_tick", "crates/cs-bot/src/load.rs", "crates/cs-bot/examples/load.rs"]
-tested = ["cs-server/tests/zone/network.rs::t_arch_07_t_srv_04_slow_storage_and_per_tick_input_cap", "cs-server/tests/unit_server/runtime.rs::srv_010_arch_080_each_zone_ticks_on_its_own_and_never_waits_for_a_connection", "cs-server/tests/unit_server/ops_log.rs::ops_srv_010_a_stalled_log_file_never_stalls_a_zone_tick", "cs-server::config::tests::ops_srv_010_q_1682_log_queue_keys_have_their_defaults_and_ranges", "cs-server::logging::tests::q_1682_a_full_audit_queue_waits_and_drops_nothing_while_ordinary_lines_drop", "cs-server::zone::simulation::tests::srv_010_tick_event_is_opt_in_at_debug_and_carries_duration_and_budget", "cs-bot::load::tests::srv_010_load_args_require_an_explicit_address_and_default_to_fifty_bots_for_five_minutes", "cs-bot::load::tests::srv_010_durations_take_units", "cs-bot::load::tests::srv_010_bots_step_at_their_speed_inside_the_area_and_pick_the_nearest_target", "cs-bot::load::tests::srv_010_tick_lines_give_per_zone_percentiles_and_warnings_are_grouped", "cs-bot::load::tests::srv_010_percentiles_use_the_nearest_rank", "cs-bot::load::tests::srv_010_proc_readings_give_memory_and_cpu_use", "cs-bot::load::tests::srv_010_spread_sources_are_distinct_loopback_addresses", "cs-bot::load::tests::srv_010_soak_args_set_the_cycle_gates_and_per_zone_areas", "cs-bot::load::tests::srv_010_soak_sessions_jitter_around_their_means_and_some_drop"]
+implemented = ["crates/cs-server/src/net/mod.rs::serve_all", "crates/cs-server/src/zone/simulation.rs", "crates/cs-server/src/config.rs::to_platform", "crates/cs-server/src/logging.rs", "crates/cs-server/src/zone/simulation.rs::log_tick", "crates/cs-bot/src/load.rs", "crates/cs-bot/examples/load.rs", "crates/cs-testdata/src/main.rs", "tools/soak/make-bundle.sh", "tools/soak/run-soak.sh", "tools/soak/sample.sh", "tools/soak/analyse.py"]
+tested = ["cs-server/tests/zone/network.rs::t_arch_07_t_srv_04_slow_storage_and_per_tick_input_cap", "cs-server/tests/unit_server/runtime.rs::srv_010_arch_080_each_zone_ticks_on_its_own_and_never_waits_for_a_connection", "cs-server/tests/unit_server/ops_log.rs::ops_srv_010_a_stalled_log_file_never_stalls_a_zone_tick", "cs-server::config::tests::ops_srv_010_q_1682_log_queue_keys_have_their_defaults_and_ranges", "cs-server::logging::tests::q_1682_a_full_audit_queue_waits_and_drops_nothing_while_ordinary_lines_drop", "cs-server::zone::simulation::tests::srv_010_tick_event_is_opt_in_at_debug_and_carries_duration_and_budget", "cs-bot::load::tests::srv_010_load_args_require_an_explicit_address_and_default_to_fifty_bots_for_five_minutes", "cs-bot::load::tests::srv_010_durations_take_units", "cs-bot::load::tests::srv_010_bots_step_at_their_speed_inside_the_area_and_pick_the_nearest_target", "cs-bot::load::tests::srv_010_tick_lines_give_per_zone_percentiles_and_warnings_are_grouped", "cs-bot::load::tests::srv_010_percentiles_use_the_nearest_rank", "cs-bot::load::tests::srv_010_proc_readings_give_memory_and_cpu_use", "cs-bot::load::tests::srv_010_spread_sources_are_distinct_loopback_addresses", "cs-bot::load::tests::srv_010_soak_args_set_the_cycle_gates_and_per_zone_areas", "cs-bot::load::tests::srv_010_soak_sessions_jitter_around_their_means_and_some_drop", "cs-server/tests/ops/moderation.rs::moderation_audit_lines_are_never_dropped_from_full_log_queues", "cs-bot::load::tests::srv_010_login_latencies_report_count_and_percentiles_in_milliseconds", "cs-testdata::main::tests::srv_010_smoke_writes_the_playable_fixture_to_the_given_folder"]
 
 [id."SRV-011"]
 file = "40-server.md"
@@ -16645,7 +16722,7 @@ tested = ["cs-server/tests/ops/network.rs::srv_030_and_srv_031_report_live_metri
 [id."SRV-031"]
 file = "40-server.md"
 implemented = ["crates/cs-server/src/ops/socket.rs", "crates/cs-server/src/ops/pipe.rs", "crates/cs-server/src/ops/endpoint.rs", "crates/cs-server/src/ops/serve.rs", "crates/cs-server/src/ops/live.rs", "crates/cs-server/src/main.rs"]
-tested = ["cs-server::ops::endpoint::tests::srv_031_pipe_names_follow_the_socket_path", "cs-server::ops::endpoint::tests::srv_031_a_relative_socket_path_is_taken_from_the_current_directory", "cs-server/tests/ops/network.rs::srv_031_live_admin_commands_go_through_the_status_socket", "cs-server/tests/ops/network.rs::srv_030_and_srv_031_report_live_metrics_for_two_zones", "cs-server/tests/ops/network.rs::srv_031_a_failed_start_removes_the_socket_and_an_unsafe_directory_is_refused", "cs-server::ops::protocol::tests::srv_031_status_socket_requests_cover_status_notice_war_and_mall_and_status_answers_the_numbers", "cs-server/tests/unit_server/runtime.rs::srv_031_status_reports_the_running_servers_connections_worlds_zones_and_queues", "cs-server/tests/ops/drills.rs::ops_030_the_container_command_line_and_docker_exec_operator_commands", "cs-server/tests/ops/drills.rs::ops_030_docker_exec_reaches_the_status_socket_as_the_image_user"]
+tested = ["cs-server::ops::endpoint::tests::srv_031_pipe_names_follow_the_socket_path", "cs-server::ops::endpoint::tests::srv_031_a_relative_socket_path_is_taken_from_the_current_directory", "cs-server/tests/ops/network.rs::srv_031_live_admin_commands_go_through_the_status_socket", "cs-server/tests/ops/network.rs::srv_030_and_srv_031_report_live_metrics_for_two_zones", "cs-server/tests/ops/network.rs::srv_031_a_failed_start_removes_the_socket_and_an_unsafe_directory_is_refused", "cs-server::ops::protocol::tests::srv_031_status_socket_requests_cover_status_notice_war_and_mall_and_status_answers_the_numbers", "cs-server/tests/unit_server/runtime.rs::srv_031_status_reports_the_running_servers_connections_worlds_zones_and_queues", "cs-server/tests/ops/drills.rs::ops_030_the_container_command_line_and_docker_exec_operator_commands", "cs-server/tests/ops/drills.rs::ops_030_docker_exec_reaches_the_status_socket_as_the_image_user", "cs-server/tests/ops/moderation.rs::moderation_drill_report_mute_kick_detain_ban_live_and_offline_leave_their_audit_trail"]
 
 [id."SRV-032"]
 file = "40-server.md"
@@ -16718,7 +16795,7 @@ tested = ["cs-server/tests/login/network.rs::acc_005a_auto_register_logs_in_unkn
 [id."ACC-006"]
 file = "41-accounts.md"
 implemented = ["crates/cs-server/src/login/mod.rs::active_ban", "crates/cs-server/src/net/session.rs::apply_ban_event", "crates/cs-server/src/admin/account.rs"]
-tested = ["cs-server/tests/login/network.rs::t_acc_03_registration_quota_bans_and_cli_only_gm", "cs-server/tests/login/network.rs::acc_006_live_ban_broadcast_disconnects_only_the_target", "cs-server::admin::tests::srv_002_acc_006_acc_007_account_commands_create_list_set_password_ban_unban_and_set_gm", "cs-server/tests/unit_server/sessions.rs::acc_006_ban_disconnects_the_online_account_and_refuses_its_login"]
+tested = ["cs-server/tests/login/network.rs::t_acc_03_registration_quota_bans_and_cli_only_gm", "cs-server/tests/login/network.rs::acc_006_live_ban_broadcast_disconnects_only_the_target", "cs-server::admin::tests::srv_002_acc_006_acc_007_account_commands_create_list_set_password_ban_unban_and_set_gm", "cs-server/tests/unit_server/sessions.rs::acc_006_ban_disconnects_the_online_account_and_refuses_its_login", "cs-server/tests/ops/moderation.rs::moderation_drill_report_mute_kick_detain_ban_live_and_offline_leave_their_audit_trail"]
 
 [id."ACC-007"]
 file = "41-accounts.md"
@@ -16728,7 +16805,7 @@ tested = ["cs-server/tests/login/network.rs::t_acc_03_registration_quota_bans_an
 [id."ACC-008"]
 file = "41-accounts.md"
 implemented = ["crates/cs-server/src/net/session.rs", "crates/cs-server/src/login/audit.rs", "crates/cs-server/src/admin/account.rs", "crates/cs-storage/src/migrations/020_account_address.sql", "crates/cs-storage/src/sqlite.rs"]
-tested = ["cs-server/tests/ops/network.rs::acc_008_login_logout_failures_bans_and_gm_changes_are_attributed", "cs-server::acc_008_failed_logins_keep_each_account_and_address_up_to_the_bound", "cs-storage/tests/storage_tests.rs::acc_008_upgrade_019_keeps_accounts_and_records_the_login_address", "cs-server/tests/acceptance.rs::t_srv_02_and_t_acc_03_validation_and_redaction_edge_cases", "cs-server::failed_login_summary_counts_every_failure_per_ip_group"]
+tested = ["cs-server/tests/ops/network.rs::acc_008_login_logout_failures_bans_and_gm_changes_are_attributed", "cs-server::acc_008_failed_logins_keep_each_account_and_address_up_to_the_bound", "cs-storage/tests/storage_tests.rs::acc_008_upgrade_019_keeps_accounts_and_records_the_login_address", "cs-server/tests/acceptance.rs::t_srv_02_and_t_acc_03_validation_and_redaction_edge_cases", "cs-server::failed_login_summary_counts_every_failure_per_ip_group", "cs-server/tests/ops/moderation.rs::moderation_drill_report_mute_kick_detain_ban_live_and_offline_leave_their_audit_trail"]
 
 [file."42-characters.md"]
 side = "server"
@@ -17308,12 +17385,12 @@ tested = ["cs-server/tests/chat_gm/network.rs::t_gm_01_and_t_ses_04_command_leve
 [id."GM-002"]
 file = "44-gm-commands.md"
 implemented = ["crates/cs-server/src/gm/mod.rs", "crates/cs-server/src/gm/line.rs", "crates/cs-server/src/zone/gm.rs", "crates/cs-server/src/ops/live.rs", "crates/cs-server/src/zone/familiars/gm.rs", "crates/cs-server/src/world/mod.rs::z_sign", "crates/cs-client/src/capture/session/smoke/prepare.rs::monster", "crates/cs-client/src/capture/session/live.rs::setup_external", "crates/cs-client/src/m10/helper/world_map/notes.rs::map_gm_move", "crates/cs-server/src/zone/inventory/stat_reset.rs::gm_stat_reset", "crates/cs-server/src/zone/simulation.rs::register_session"]
-tested = ["cs-server/tests/chat_gm/network.rs::t_gm_01_every_command_level_parse_failure_and_higher_target", "cs-server::gm_001_level_three_forms_are_unknown_below_level_three_whatever_the_arguments", "cs-server::gm_002_q_1578_statpoints_takes_a_pool_and_an_optional_name_at_level_two", "cs-server/tests/unit_server/gm.rs::gm_002_wld_094_q_1578_level_raising_applies_level_rewards_as_levelling_does", "cs-server/tests/unit_server/gm.rs::gm_002_q_1578_statpoints_sets_the_free_stat_point_pool_from_gm_level_two", "cs-server/tests/chat_gm/network.rs::t_gm_01_and_t_ses_04_command_levels_effects_and_audit", "cs-server/tests/zone/skill_requests.rs::t_gm_01_skill_commands_apply_and_audit_over_tls", "cs-server/tests/ops/network.rs::gm_002_shutdown_refuses_a_signal_started_countdown", "cs-server/tests/chat_gm/network.rs::gm_002_q_1350_where_and_goto_use_the_displayed_z", "cs-client/tests/smoke_session.rs::t_tst_03_smoke_session", "cs-client/tests/net_session/reference.rs::gm_002_external_capture_sends_displayed_z_at_full_precision", "cs-client/tests/world_session/m10/helper.rs::hlp_069_world_map_gm_move_sends_displayed_z_truncated_to_tenths", "cs-server::gm_002_q_1603_exp_and_statreset_arguments_at_level_two", "cs-server/tests/unit_server/gm.rs::gm_002_wld_094_wld_095_q_1603_exp_drives_the_level_up_path_as_a_kill_does", "cs-server/tests/unit_server/gm.rs::gm_002_nqs_091_q_1603_statreset_resets_at_price_zero_with_no_npc", "cs-server/tests/unit_server/gm.rs::gm_002_q_1585_start_invisible_hides_an_entering_gm_from_players_only", "cs-server/tests/unit_server/gm.rs::gm_002_q_1585_without_start_invisible_an_entering_gm_is_visible", "cs-server/tests/unit_server/gm.rs::gm_002_q_1632_start_invisible_leaves_a_level_one_gm_visible"]
+tested = ["cs-server/tests/chat_gm/network.rs::t_gm_01_every_command_level_parse_failure_and_higher_target", "cs-server::gm_001_level_three_forms_are_unknown_below_level_three_whatever_the_arguments", "cs-server::gm_002_q_1578_statpoints_takes_a_pool_and_an_optional_name_at_level_two", "cs-server/tests/unit_server/gm.rs::gm_002_wld_094_q_1578_level_raising_applies_level_rewards_as_levelling_does", "cs-server/tests/unit_server/gm.rs::gm_002_q_1578_statpoints_sets_the_free_stat_point_pool_from_gm_level_two", "cs-server/tests/chat_gm/network.rs::t_gm_01_and_t_ses_04_command_levels_effects_and_audit", "cs-server/tests/zone/skill_requests.rs::t_gm_01_skill_commands_apply_and_audit_over_tls", "cs-server/tests/ops/network.rs::gm_002_shutdown_refuses_a_signal_started_countdown", "cs-server/tests/chat_gm/network.rs::gm_002_q_1350_where_and_goto_use_the_displayed_z", "cs-client/tests/smoke_session.rs::t_tst_03_smoke_session", "cs-client/tests/net_session/reference.rs::gm_002_external_capture_sends_displayed_z_at_full_precision", "cs-client/tests/world_session/m10/helper.rs::hlp_069_world_map_gm_move_sends_displayed_z_truncated_to_tenths", "cs-server::gm_002_q_1603_exp_and_statreset_arguments_at_level_two", "cs-server/tests/unit_server/gm.rs::gm_002_wld_094_wld_095_q_1603_exp_drives_the_level_up_path_as_a_kill_does", "cs-server/tests/unit_server/gm.rs::gm_002_nqs_091_q_1603_statreset_resets_at_price_zero_with_no_npc", "cs-server/tests/unit_server/gm.rs::gm_002_q_1585_start_invisible_hides_an_entering_gm_from_players_only", "cs-server/tests/unit_server/gm.rs::gm_002_q_1585_without_start_invisible_an_entering_gm_is_visible", "cs-server/tests/unit_server/gm.rs::gm_002_q_1632_start_invisible_leaves_a_level_one_gm_visible", "cs-server/tests/ops/moderation.rs::moderation_drill_report_mute_kick_detain_ban_live_and_offline_leave_their_audit_trail", "cs-server/tests/ops/moderation.rs::moderation_item_dispute_the_item_log_traces_an_item_across_owners"]
 
 [id."GM-003"]
 file = "44-gm-commands.md"
-implemented = ["crates/cs-server/src/zone/gm.rs", "crates/cs-server/src/ops/live.rs", "crates/cs-server/src/gm/mod.rs::audit"]
-tested = ["cs-server/tests/chat_gm/network.rs::t_gm_01_and_t_ses_04_command_levels_effects_and_audit", "cs-server/tests/zone/skill_requests.rs::t_gm_01_skill_commands_apply_and_audit_over_tls", "cs-server/tests/unit_server/gm.rs::gm_001_gm_003_acc_007_commands_need_their_level_answer_gm_result_and_are_logged", "cs-server::logging::tests::q_1682_command_events_go_to_the_audit_queue"]
+implemented = ["crates/cs-server/src/zone/gm.rs", "crates/cs-server/src/ops/live.rs", "crates/cs-server/src/gm/mod.rs::audit", "crates/cs-server/src/war/questions.rs::question"]
+tested = ["cs-server/tests/chat_gm/network.rs::t_gm_01_and_t_ses_04_command_levels_effects_and_audit", "cs-server/tests/zone/skill_requests.rs::t_gm_01_skill_commands_apply_and_audit_over_tls", "cs-server/tests/unit_server/gm.rs::gm_001_gm_003_acc_007_commands_need_their_level_answer_gm_result_and_are_logged", "cs-server::logging::tests::q_1682_command_events_go_to_the_audit_queue", "cs-server::war::questions::tests::gm_003_war_087_question_requests_read_as_command_lines_with_protocol_codes", "cs-server/tests/unit_server/war_people.rs::gm_003_war_087_question_requests_and_detentions_are_audited", "cs-server/tests/ops/moderation.rs::moderation_drill_report_mute_kick_detain_ban_live_and_offline_leave_their_audit_trail", "cs-server/tests/ops/moderation.rs::moderation_audit_lines_are_never_dropped_from_full_log_queues"]
 
 [file."45-abuse-limits.md"]
 side = "server"
@@ -17588,8 +17665,11 @@ tested = ["cs-server/tests/zone/ground.rs::t_isv_07_bot_kills_loots_and_audits_c
 
 [id."ISV-051"]
 file = "46-items-server.md"
-implemented = ["crates/cs-server/src/zone/ground/mod.rs", "crates/cs-server/src/zone/npc/death.rs"]
-tested = ["cs-server/tests/zone/ground.rs::t_isv_07_bot_kills_loots_and_audits_corpse_bundle", "cs-server/tests/zone/ground.rs::t_isv_07_party_sees_solo_claims_when_enabled", "cs-server/tests/zone/ground.rs::isv_051_corpse_time_zero_keeps_with_corpse_bundle_for_its_lifetime", "cs-server/tests/zone/ground.rs::t_ent_13_q1476_corpse_linked_bundle_goes_with_its_corpse", "cs-server/tests/unit_items/ground.rs::isv_050_051_052_101_npc_death_makes_an_owned_bundle_that_opens_empties_and_expires", "cs-server/tests/unit_items/ground.rs::isv_101_051_default_drop_rules_truncate_to_bundle_max_and_nothing_makes_no_bundle", "cs-server/tests/unit_items/ground.rs::isv_051_without_a_corpse_the_bundle_lasts_its_lifetime", "cs-server/tests/unit_items/ground.rs::isv_051_party_of_an_owner_sees_the_bundle_when_party_sees_is_on", "cs-server/tests/unit_items/ground.rs::isv_051_party_of_an_owner_does_not_see_the_bundle_when_party_sees_is_off"]
+# Q-1694: a zone holds at most `ground.max_bundles` bundles (default 1,000, at most ISV-151's 20,000). Every bundle
+# enters through `add_bundle` (NPC deaths, player drops and splits, GM drops), which first expires the zone's oldest
+# bundle by creation, claimed or not, through the expiry path: `LootClosed { gone }`, the despawn, the `expire` row.
+implemented = ["crates/cs-server/src/zone/ground/mod.rs", "crates/cs-server/src/zone/ground/mod.rs::add_bundle", "crates/cs-server/src/zone/ground/mod.rs::expire_bundle", "crates/cs-server/src/zone/npc/death.rs", "crates/cs-profile/src/engine/item_server.rs::register_profile"]
+tested = ["cs-server/tests/unit_items/ground.rs::isv_051_q1694_a_drop_beyond_max_bundles_expires_the_zones_oldest_bundle", "cs-server::zone::ground::tests::isv_051_q_1694_bundle_cap_expires_the_oldest_whatever_its_claim", "cs-server::zone::ground::tests::isv_051_q_1694_max_bundles_defaults_to_1000", "cs-profile/tests/item_server.rs::isv_051_q_1694_max_bundles_defaults_to_1000_and_is_bounded_by_the_zone_limit", "cs-server/tests/zone/ground.rs::t_isv_07_bot_kills_loots_and_audits_corpse_bundle", "cs-server/tests/zone/ground.rs::t_isv_07_party_sees_solo_claims_when_enabled", "cs-server/tests/zone/ground.rs::isv_051_corpse_time_zero_keeps_with_corpse_bundle_for_its_lifetime", "cs-server/tests/zone/ground.rs::t_ent_13_q1476_corpse_linked_bundle_goes_with_its_corpse", "cs-server/tests/unit_items/ground.rs::isv_050_051_052_101_npc_death_makes_an_owned_bundle_that_opens_empties_and_expires", "cs-server/tests/unit_items/ground.rs::isv_101_051_default_drop_rules_truncate_to_bundle_max_and_nothing_makes_no_bundle", "cs-server/tests/unit_items/ground.rs::isv_051_without_a_corpse_the_bundle_lasts_its_lifetime", "cs-server/tests/unit_items/ground.rs::isv_051_party_of_an_owner_sees_the_bundle_when_party_sees_is_on", "cs-server/tests/unit_items/ground.rs::isv_051_party_of_an_owner_does_not_see_the_bundle_when_party_sees_is_off"]
 
 [id."ISV-052"]
 file = "46-items-server.md"
@@ -17728,7 +17808,9 @@ tested = ["cs-server::t_isv_12_production_filters_level_and_nation_before_weight
 
 [id."ISV-110"]
 file = "46-items-server.md"
-implemented = ["crates/cs-storage/src/sqlite/inventory.rs", "crates/cs-storage/src/inventory.rs", "crates/cs-server/src/net/mod.rs::serve_all", "crates/cs-server/src/zone/inventory.rs"]
+# The daily deletion runs in bounded batches (retention.rs::ITEM_LOG_PRUNE_BATCH rows per storage operation) on a
+# task of its own, so a large backlog never holds the storage thread in one statement.
+implemented = ["crates/cs-storage/src/sqlite/inventory.rs", "crates/cs-storage/src/inventory.rs", "crates/cs-server/src/net/mod.rs::serve_all", "crates/cs-server/src/zone/inventory.rs", "crates/cs-server/src/retention.rs::prune_item_log"]
 tested = [
     "cs-storage/tests/storage_tests.rs::t_isv_13_audit_kinds_and_atomic_transfer_rollback",
     "cs-server/tests/zone/m8_exit/mod.rs::t_isv_16_m8_exit_bot_session",
@@ -17746,6 +17828,10 @@ tested = [
     "cs-server/tests/world/stalls.rs::t_mcs_03_browse_checks_limits_and_session_end",
     "cs-server/tests/world/sale_board.rs::t_bls_02_register_refusal_order_and_fees",
     "cs-storage::sqlite::item_tests::isv_110_every_kind_is_logged_through_the_queue_with_its_columns_and_old_rows_pruned",
+    "cs-server/tests/ops/moderation.rs::moderation_item_dispute_the_item_log_traces_an_item_across_owners",
+    "cs-storage::sqlite::item_tests::isv_110_a_large_item_log_backlog_is_pruned_in_bounded_batches_oldest_first",
+    "cs-server::retention::tests::isv_110_a_prune_pass_sends_bounded_batches_until_one_comes_back_short",
+    "cs-server::retention::tests::isv_110_a_backlog_of_whole_batches_ends_with_an_empty_one",
 ]
 
 [id."ISV-120"]
@@ -17788,7 +17874,7 @@ implemented = [
 ]
 tested = [
     "cs-server::inventory::tests::t_isv_01_area_kinds_and_free_place_order",
-    "cs-server::zone::ground::tests::isv_151_bundle_cap_evicts_oldest_unclaimed_and_preserves_claims",
+    "cs-server::zone::ground::tests::isv_051_q_1694_bundle_cap_expires_the_oldest_whatever_its_claim",
     "cs-server::inventory::tests::isv_151_drop_entry_indices_allow_256_entries_per_table",
     "cs-server::inventory::tests::isv_151_service_recipe_limit_applies_per_service",
     "cs-server::inventory::tests::isv_151_production_limit_applies_to_the_whole_table",
@@ -19229,12 +19315,12 @@ tested = ["cs-server::t_war_10_arena_chief_positions_stakes_bets_and_team_flags"
 [id."WAR-086"]
 file = "4A-war-server.md"
 implemented = ["crates/cs-server/src/war/reports.rs::report", "crates/cs-server/src/war/reports.rs::report_vote", "crates/cs-server/src/war/reports.rs::sweep_reports"]
-tested = ["cs-server::t_war_10_report_votes_set_durable_standing", "cs-server::t_war_13_slow_report_write_blocks_only_its_session_and_preserves_reply_order", "cs-server/tests/unit_server/war_people.rs::war_086_reports_list_votes_flag_durably_and_expire"]
+tested = ["cs-server::t_war_10_report_votes_set_durable_standing", "cs-server::t_war_13_slow_report_write_blocks_only_its_session_and_preserves_reply_order", "cs-server/tests/unit_server/war_people.rs::war_086_reports_list_votes_flag_durably_and_expire", "cs-server/tests/ops/moderation.rs::moderation_drill_report_mute_kick_detain_ban_live_and_offline_leave_their_audit_trail"]
 
 [id."WAR-087"]
 file = "4A-war-server.md"
 implemented = ["crates/cs-server/src/war/questions.rs::question", "crates/cs-server/src/war/questions.rs::question_timeouts"]
-tested = ["cs-server::t_war_10_questions_answers_timeout_and_durable_detention", "cs-server/tests/unit_server/war_people.rs::war_087_questions_answers_and_durable_detention", "cs-server/tests/unit_server/war_people.rs::war_087_an_unanswered_question_times_out_on_the_war_clock"]
+tested = ["cs-server::t_war_10_questions_answers_timeout_and_durable_detention", "cs-server/tests/unit_server/war_people.rs::war_087_questions_answers_and_durable_detention", "cs-server/tests/unit_server/war_people.rs::war_087_an_unanswered_question_times_out_on_the_war_clock", "cs-server::war::questions::tests::gm_003_war_087_question_requests_read_as_command_lines_with_protocol_codes", "cs-server/tests/unit_server/war_people.rs::gm_003_war_087_question_requests_and_detentions_are_audited", "cs-server/tests/ops/moderation.rs::moderation_drill_report_mute_kick_detain_ban_live_and_offline_leave_their_audit_trail"]
 
 [id."WAR-090"]
 file = "4A-war-server.md"
@@ -20749,16 +20835,31 @@ tested = ["cs-server::config::tests::ops_srv_003_the_stop_timeouts_cover_the_cou
 
 [id."OPS-030A"]
 file = "70-hosting.md"
-# `cs-pack release` warns when the default language doesn't define `server.shutdown_countdown`; the release still
-# completes. The server sends the string with its `{seconds}` argument (SRV-003, crates/cs-server/src/ops/shutdown.rs),
-# and docs/hosting.md says every package set must define it.
+# `cs-pack release` warns when the default language doesn't define `server.shutdown_countdown` or `report.new`
+# (Q-1701); the release still completes. The server sends the first with its `{seconds}` argument (SRV-003,
+# crates/cs-server/src/ops/shutdown.rs), and docs/hosting.md says every package set must define it; the second is
+# GM-011's notice to GMs, with `{name}` and `{reporter}`.
 implemented = ["crates/cs-pack/src/releases.rs::validate_strings", "crates/cs-pack/src/validate/required_strings.rs::release_warnings", "docs/tools/cs-pack.md"]
 tested = ["cs-pack::releases::tests::ops_030a_release_warns_when_the_shutdown_countdown_string_is_missing"]
 
 [id."OPS-031"]
 file = "70-hosting.md"
-implemented = ["crates/cs-server/src/main.rs", "crates/cs-storage/src/sqlite.rs::backup", "docs/hosting.md"]
-tested = ["cs-server/tests/ops/network.rs::ops_031_online_backup_is_a_valid_snapshot_during_wal_writes", "cs-storage::sqlite::tests::ops_031_online_backup_snapshots_a_database_that_is_open_and_being_written", "cs-server/tests/unit_server/ops_realm.rs::ops_031_a_backup_taken_during_writes_starts_a_server_with_the_same_characters", "cs-server/tests/ops/drills.rs::ops_031_backups_while_players_play_restore_into_fresh_servers"]
+# Beyond the spec's text (questions raised): `run` and `migrate` refuse a database that fails PRAGMA quick_check
+# with exit status 4 (database.rs::DAMAGED_DATABASE_EXIT, `// Q:`); scheduled backups are a documented recipe,
+# deploy/backup-rotate.sh with a systemd timer or cron, not a scheduler in the server.
+implemented = ["crates/cs-server/src/main.rs", "crates/cs-storage/src/sqlite.rs::backup", "docs/hosting.md", "crates/cs-storage/src/sqlite/integrity.rs::quick_check", "crates/cs-server/src/database.rs::check_database", "deploy/backup-rotate.sh", "deploy/systemd/cs-server-backup.timer"]
+tested = [
+    "cs-server/tests/ops/network.rs::ops_031_online_backup_is_a_valid_snapshot_during_wal_writes",
+    "cs-storage::sqlite::tests::ops_031_online_backup_snapshots_a_database_that_is_open_and_being_written",
+    "cs-server/tests/unit_server/ops_realm.rs::ops_031_a_backup_taken_during_writes_starts_a_server_with_the_same_characters",
+    "cs-server/tests/ops/drills.rs::ops_031_backups_while_players_play_restore_into_fresh_servers",
+    "cs-storage::sqlite::integrity::tests::ops_031_quick_check_passes_a_healthy_database_and_reports_a_damaged_page",
+    "cs-storage::sqlite::integrity::tests::ops_031_damage_lists_the_first_five_problems_and_says_there_are_more",
+    "cs-server/tests/unit_server/upgrade.rs::ops_031_a_damaged_database_is_refused_by_migrate_and_by_run_and_left_unchanged",
+    "cs-server/tests/ops/data_safety.rs::ops_031_run_and_migrate_refuse_a_damaged_database_with_exit_4_and_a_backup_starts",
+    "cs-server/tests/ops/data_safety.rs::ops_031_a_restore_from_an_older_backup_forgets_what_came_after_it",
+    "cs-server/tests/ops/data_safety.rs::ops_031_backup_rotate_keeps_daily_and_weekly_copies_and_sets_a_damaged_one_aside",
+]
 
 [id."OPS-032"]
 file = "70-hosting.md"

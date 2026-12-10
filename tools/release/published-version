@@ -1,3 +1,3 @@
 # The last version published to the builds realm's live channel. A new release needs a higher crate version
 # (tools/release/check-version.sh). Update this line after publishing.
-0.1.0
+0.1.1

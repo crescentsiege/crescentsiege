@@ -738,6 +738,172 @@ async fn isv_035_player_drop_switched_off_refuses_every_drop() {
     player_drop(false).await;
 }
 
+/// The bundle of a successful drop: its `LootAvailable` among the messages before the result.
+fn dropped_bundle(messages: &[ServerMessage]) -> EntityId {
+    messages
+        .iter()
+        .find_map(|message| match message {
+            ServerMessage::LootAvailable(value) => Some(value.bundle),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("the drop made no bundle: {messages:?}"))
+}
+
+/// The ground item-log rows of `zone` since the last take.
+async fn ground_log(world: &World, zone: u16) -> Vec<cs_storage::ItemLogEntry> {
+    let reply = timeout(
+        WATCHDOG,
+        world
+            .server()
+            .test_combat(WORLD, zone, CombatTestCommand::TakeGroundLog),
+    )
+    .await
+    .expect("the zone did not process the test command")
+    .expect("the zone refused the test command");
+    let CombatTestReply::ItemLog(rows) = reply else {
+        panic!("expected the ground log, got {reply:?}");
+    };
+    rows
+}
+
+fn expired(rows: &[cs_storage::ItemLogEntry]) -> Vec<&cs_storage::ItemLogEntry> {
+    rows.iter()
+        .filter(|row| row.kind == cs_storage::ItemLogKind::Expire)
+        .collect()
+}
+
+/// ISV-051 (Q-1694): a zone holds at most `ground.max_bundles` bundles. With the cap at 3, a
+/// fourth drop first expires the zone's oldest bundle as if its lifetime had ended: the player
+/// who had it open gets `LootClosed { gone }` before the new bundle appears, a nearby player sees
+/// it despawn, and the item log gets its `expire` row. Splits and whole drops count alike. The
+/// cap is per zone: a drop in another zone expires nothing in either.
+#[tokio::test]
+async fn isv_051_q1694_a_drop_beyond_max_bundles_expires_the_zones_oldest_bundle() {
+    let _timed = Timed::start("max_bundles");
+    let world =
+        Ground::new("[ground]\nplayer_drop = true\ndrop_owner_time = 0\nlifetime = 600\nmax_bundles = 3\n")
+            .start()
+            .await;
+    let items = [slot(0, 1001, 3, 43, 0), slot(1, 2001, 1, 0, 0)];
+    let away_items = [slot(0, 2001, 1, 0, 0)];
+    let dropper_id = world.player(seed("Dropper", &items, 0)).await;
+    let watcher_id = world.player(seed("Watcher", &[], 0)).await;
+    let away_id = world.player(seed("Faraway", &away_items, 0)).await;
+
+    // Faraway goes to zone 2 before anything is dropped.
+    let (mut away, _, _) = world.join("Faraway", away_id).await;
+    away.gm_command("goto 2 6 4").unwrap();
+    let (mut moved, mut answered) = (None, false);
+    while moved.is_none() || !answered {
+        match message(&mut away, Some).await {
+            ServerMessage::ZoneChange(change) => moved = Some(change.zone),
+            ServerMessage::GmResult(result) => {
+                assert!(result.ok, "{result:?}");
+                answered = true;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(moved, Some(2));
+    away.zone_ready(2).await.unwrap();
+
+    let (mut dropper, _, _) = world.join("Dropper", dropper_id).await;
+    let (mut watcher, watcher_entity, _) = world.join("Watcher", watcher_id).await;
+    world.storage_barrier().await;
+
+    // Three bundles in zone 1: two splits and the rest of the stack.
+    let mut bundles = Vec::new();
+    for (seq, count) in [(1, 1), (2, 1), (3, 0)] {
+        dropper.drop_item(drop_request(seq, &items[0], count)).unwrap();
+        bundles.push(dropped_bundle(&results(&mut dropper, seq, ItemCode::Ok).await));
+    }
+    assert!(bundles.is_sorted(), "{bundles:?}");
+    let oldest = bundles[0];
+    watcher.open_loot(oldest).unwrap();
+    assert_eq!(
+        contents(&mut watcher, oldest).await.entries,
+        [LootEntry {
+            index: 0,
+            item: 1001,
+            count: 1
+        }]
+    );
+    assert!(expired(&ground_log(&world, 1).await).is_empty());
+
+    // Zone 1 is full, zone 2 is not: a drop there expires nothing anywhere.
+    away.drop_item(drop_request(1, &away_items[0], 0)).unwrap();
+    let elsewhere = dropped_bundle(&results(&mut away, 1, ItemCode::Ok).await);
+    assert!(!bundles.contains(&elsewhere));
+    assert!(expired(&ground_log(&world, 2).await).is_empty());
+    assert!(expired(&ground_log(&world, 1).await).is_empty());
+    zone_barrier(&mut watcher, watcher_entity, |message| {
+        matches!(
+            message,
+            ServerMessage::LootClosed(_) | ServerMessage::EntityDespawn(_)
+        )
+    })
+    .await;
+
+    // A fourth bundle in zone 1: the oldest expires first.
+    dropper.drop_item(drop_request(4, &items[1], 0)).unwrap();
+    let seen = results(&mut dropper, 4, ItemCode::Ok).await;
+    let newest = dropped_bundle(&seen);
+    let despawned = |message: &ServerMessage| {
+        matches!(message, ServerMessage::EntityDespawn(gone)
+            if gone.id == oldest && gone.reason == EntityDespawnReason::Left)
+    };
+    if !seen.iter().any(despawned) {
+        // A despawn the interest update defers arrives with the next tick.
+        world.tick_zone(WORLD, 1, 1).await.unwrap();
+        message(&mut dropper, |message| despawned(&message).then_some(())).await;
+    }
+    let mut closed_first = None;
+    message(&mut watcher, |message| match message {
+        ServerMessage::LootClosed(closed) => {
+            assert_eq!((closed.bundle, closed.reason), (oldest, LootCloseReason::Gone));
+            closed_first.get_or_insert(true);
+            None
+        }
+        ServerMessage::LootAvailable(value) if value.bundle == newest => {
+            closed_first.get_or_insert(false);
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        closed_first,
+        Some(true),
+        "the oldest closes before the new bundle appears"
+    );
+    let rows = ground_log(&world, 1).await;
+    let rows = expired(&rows);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let row = rows[0];
+    assert_eq!(
+        (row.from.clone(), row.to.clone(), row.zone, row.money),
+        (
+            Some(cs_storage::ItemParty::Bundle(oldest)),
+            Some(cs_storage::ItemParty::Discarded),
+            1,
+            0
+        )
+    );
+    let item = row.item.as_ref().unwrap();
+    assert_eq!((item.item, item.count, item.durability), (1001, 1, 43));
+    assert_ne!(item.serial, items[0].item.serial, "a split gets a new serial");
+    assert!(expired(&ground_log(&world, 2).await).is_empty());
+
+    // The expired bundle is gone; the other two and the new one stay.
+    dropper.take_loot(5, oldest, Some(0)).unwrap();
+    results(&mut dropper, 5, ItemCode::Stale).await;
+    for (seq, bundle) in [(6, bundles[1]), (7, bundles[2]), (8, newest)] {
+        dropper.open_loot(bundle).unwrap();
+        assert_eq!(contents(&mut dropper, bundle).await.entries.len(), 1, "{seq}");
+    }
+    world.end().await;
+}
+
 async fn party_sees(enabled: bool) {
     let world = Ground::new(&format!(
         "[ground]\nplayer_drop = true\nparty_sees = {enabled}\ndrop_owner_time = 10\n"

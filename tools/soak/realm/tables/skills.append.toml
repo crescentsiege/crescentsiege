@@ -1,0 +1,10 @@
+# Soak realm: a second, instant skill for the bots' --skill.
+[[row]]
+id=2
+classes=[1]
+required=1
+name='playtest.speed'
+aim='target'
+affects='enemies'
+range_mode='reach'
+cooldown=3

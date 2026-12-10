@@ -2,6 +2,27 @@
 
 # Crescent Siege
 
+## How to play
+
+1. Download the launcher from the [latest release](https://github.com/crescentsiege/crescentsiege/releases/latest):
+   - **Windows 10/11 (x86-64):** `CrescentSiege-<version>-windows-x86-64.zip`. Unzip it anywhere and run
+     `cs-launcher.exe`. The launcher isn't code-signed yet, so Windows SmartScreen may say "Windows protected your
+     PC"; choose **More info**, then **Run anyway**.
+   - **Linux (x86-64):** `CrescentSiege-<version>-linux-x86-64.AppImage`. Make it executable
+     (`chmod +x CrescentSiege-*.AppImage`), then run it.
+2. The launcher opens on the official realm, **Crescent**. Press **Install**; the launcher downloads the game and
+   keeps it up to date.
+3. Press **Play** and log in. The official realm is invite-only for now, so you need an account from the realm's
+   operator; registration in the game is off.
+
+If you remove the official realm, add it back with its link, `csrealm://content.crescentsiege.com/crescent`:
+click it, or choose **Add realm** in the launcher and paste it.
+
+The client needs Windows 10 22H2 or later, or Linux (Ubuntu 22.04 or later), and a GPU with Vulkan or DX12; see
+[Requirements](#requirements).
+
+## About
+
 Crescent Siege is an open-source online RPG about a river at war. The Lunar Accord and the Solar Dominion share one
 waterway, and whoever holds its weirs, gates and crossings holds the valley. Take contracts from the towns that
 work the river, grow your character from Bellwater Reach to Siltglass Weir, and fight with your clan for the
@@ -29,20 +50,6 @@ Crescent Siege is an open-source, cross-platform client/server MMORPG written in
 the engine: the game client, the game server, the launcher and updater, the content packer and viewer, and the
 shared crates they are built from. Game content (models, textures, sounds, tables and the profile) lives in a
 separate assets repository and is packed into signed releases with `cs-pack`.
-
-## Play
-
-1. Download the launcher from the [Releases](https://github.com/crescentsiege/crescentsiege/releases) page:
-   - **Windows:** `CrescentSiege-<version>-windows-x86-64.zip`. Unzip it and run `cs-launcher.exe`.
-   - **Linux:** `CrescentSiege-<version>-linux-x86-64.AppImage`. Make it executable
-     (`chmod +x CrescentSiege-*.AppImage`) and run it.
-2. In the launcher, press **Install**, then **Play**. The launcher downloads the game and keeps it up to date.
-
-If you remove the official realm, add it back with its link, `csrealm://content.crescentsiege.com/crescent`:
-click it, or choose **Add realm** in the launcher and paste it.
-
-The launcher isn't code-signed, so Windows SmartScreen may say "Windows protected your PC" and call it an
-unrecognized app. Choose **More info**, then **Run anyway**.
 
 ## Requirements
 

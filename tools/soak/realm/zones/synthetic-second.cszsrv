@@ -1,0 +1,15 @@
+format = 1
+start = { position = [16.0, 0.875, 16.0], heading = 0.0 }
+[[spawn]]
+template=1
+area={rect=[6,20,16,29]}
+count=15
+respawn=10
+move='wander'
+# Gate back to zone 1, in the corner.
+[[warp]]
+id=1
+trigger={rects=[[2,2,5,5]]}
+to_zone=1
+to_position=[48,0,30]
+spread=2

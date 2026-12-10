@@ -863,6 +863,12 @@ impl WindowFront {
         runtime.install_sound_tasks(tasks.clone());
         // ENG-121: the statistics read the pool's figures.
         runtime.install_task_stats(tasks.clone());
+        // ENG-130, PKG-081: a developer folder package's packed view is built here, in the loading context before the
+        // first frame, so that the asset manager's resolves only look it up (ENG-052). With hot reload running, its
+        // texture sources are built as developer previews, which hot reload then encodes in full in the background
+        // (ENG-087, Q-1699); without, there is nothing to replace a preview, so they get the package's encode.
+        #[cfg(feature = "dev")]
+        source.build_packed(hot_reload.is_some());
         // ENG-050, ENG-052: the asset manager loads from this content; its results are applied at F3. With the pool,
         // the splash sound and front-end music become its streamed entries and the loaded layouts hold their sounds
         // there (ENG-053, Q-1654, Q-1656).
@@ -878,9 +884,10 @@ impl WindowFront {
             runtime.install_symbol_directories(&paths.settings().join("_dev"), &paths.cache().join("_dev"));
         }
         tracing::debug!(viewport = ?runtime.ui.windows.viewport(), "front viewport initialized");
+        // The cursors' and the icon's textures are compiled assets: a folder package's are read from its packed view.
         let (cursor_map, hardware_cursors) = load_system_cursors(
             &runtime.content.profile.front_data().cursors,
-            source.as_ref(),
+            &source.compiled_assets(),
             |pixels, [hotspot_x, hotspot_y]| {
                 ctx.create_cursor(&CursorImage {
                     image: RgbaImage {
@@ -896,7 +903,7 @@ impl WindowFront {
         )?;
         runtime.cursor = cursor_map;
         // PLAT-013: the icon is set once the profile loads; a headless client has no window.
-        apply_window_icon(&runtime.content.profile, source.as_ref(), |image| {
+        apply_window_icon(&runtime.content.profile, &source.compiled_assets(), |image| {
             ctx.set_icon(Some(image))
         });
         let sound_source = Arc::clone(&source);
@@ -957,6 +964,26 @@ impl WindowFront {
         let rescan = reload.poll();
         let mut applied = reload.apply(&self.assets, &self.source);
         applied.rescan |= rescan;
+        // A change or a whole reload let a refused build of the folder package go: it is built again on a worker, not
+        // on this thread, and the asset manager's loads fail with `missing` until it is.
+        if self.source.start_packed_rebuild() {
+            let source = Arc::clone(&self.source);
+            // Hot reload runs here: the texture sources are previews it then encodes in full (Q-1699).
+            let stage = cs_engine::tasks::Stage::read(0, move || {
+                source.build_packed(true);
+                cs_engine::tasks::Next::done(())
+            });
+            let task = cs_engine::tasks::Task::new(
+                cs_client::hot_reload::OWNER,
+                cs_engine::tasks::TaskClass::High,
+                "build the folder package".to_owned(),
+                stage,
+            )
+            .detached();
+            if let Err(error) = self.tasks.submit(task) {
+                tracing::warn!(%error, "could not build the folder package again; restart to load it");
+            }
+        }
         if applied.is_empty() {
             return Ok(());
         }

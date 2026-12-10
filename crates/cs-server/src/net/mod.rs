@@ -3,8 +3,8 @@ mod session;
 use std::fs::File;
 use std::io::{self, Read};
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
 use cs_net::limits::{Limits, MaintenanceTask};
@@ -21,7 +21,7 @@ use tokio::time::{Instant, MissedTickBehavior, interval_at};
 use tracing::instrument::WithSubscriber as _;
 use tracing::{debug, error, info};
 
-use crate::config::{ContentConfig, RedactedBytes, ServerConfig, TlsConfig, WorldConfig};
+use crate::config::{ContentConfig, RedactedBytes, ServerConfig, TlsConfig, WorldConfig, WorldStatus};
 use crate::content::ContentBundle;
 use crate::login::LoginService;
 use crate::ops::Connections;
@@ -371,6 +371,9 @@ pub(crate) struct HostedWorld {
     pub(crate) gm_shutdown: watch::Sender<ShutdownState>,
     address: SocketAddr,
     population: Arc<Population>,
+    /// The world's status (SRV-001): the configured one, which a test may change while the
+    /// server runs, so that a ticket issued before the change can be redeemed after it (SES-006).
+    status: StdMutex<WorldStatus>,
 }
 
 #[derive(Clone)]
@@ -380,6 +383,17 @@ enum Route {
 }
 
 impl HostedWorld {
+    /// The world's status now (SRV-001, SES-005, SES-006).
+    pub(crate) fn status(&self) -> WorldStatus {
+        *self.status.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Changes the world's status while the server runs.
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn set_status_for_test(&self, status: WorldStatus) {
+        *self.status.lock().unwrap_or_else(PoisonError::into_inner) = status;
+    }
+
     /// Characters admitted to this world's zones (SRV-030 status hook).
     pub(crate) fn characters(&self) -> u32 {
         self.population.count()
@@ -612,6 +626,7 @@ impl Network {
                 })?;
             info!(world = world.id, seed, "world simulation seed");
             let world = Arc::new(HostedWorld {
+                status: StdMutex::new(world.status),
                 config: world,
                 zones,
                 schedules: crate::world::schedules::Schedules::new(
@@ -700,6 +715,17 @@ impl Network {
             .iter()
             .find(|world| world.config.id == id)
             .map(|world| world.population.fill_for_test())
+    }
+
+    /// Changes the status of world `id` while the server runs; `false` when it is not hosted.
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn set_world_status_for_test(&self, id: WorldId, status: WorldStatus) -> bool {
+        self.service
+            .worlds
+            .iter()
+            .find(|world| world.config.id == id)
+            .map(|world| world.set_status_for_test(status))
+            .is_some()
     }
 
     /// Hosted worlds, for the status line (SRV-030 hook).
@@ -956,6 +982,8 @@ async fn serve_all(
     let mut boards = interval_at(Instant::now() + board_settings.sweep, board_settings.sweep);
     boards.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut next_prune = Instant::now();
+    // ISV-110: the item log's daily pass, in bounded batches on a task of its own.
+    let mut item_log_prune: Option<JoinHandle<()>> = None;
     while !workers.is_empty() {
         tokio::select! {
             _ = audit.tick() => {
@@ -968,7 +996,14 @@ async fn serve_all(
                     let mall_prune = mall_days == 0 || service.storage.mall_request(cs_storage::mall::Request::Prune(
                         crate::login::now() - i64::from(mall_days) * cs_storage::SECS_PER_DAY,
                     )).is_ok();
-                    if mall_prune && service.storage.prune_item_log(cutoff).is_ok()
+                    // A pass still deleting a large backlog goes on; the next starts after it.
+                    if item_log_prune.as_ref().is_none_or(JoinHandle::is_finished) {
+                        item_log_prune = Some(tokio::spawn(
+                            crate::retention::daily_item_log_pass(service.storage.clone(), cutoff)
+                                .with_current_subscriber(),
+                        ));
+                    }
+                    if mall_prune
                         && service.storage.world_request(cs_storage::world::WorldRequest::PruneScriptLog(script_cutoff)).is_ok()
                         && service.storage.world_request(cs_storage::world::WorldRequest::PruneFortunes(
                             crate::login::now().div_euclid(cs_storage::SECS_PER_DAY) - 7,
@@ -1010,6 +1045,10 @@ async fn serve_all(
                 }
             }
         }
+    }
+    // The pass holds a storage handle; stop it so storage can drain and close.
+    if let Some(prune) = item_log_prune {
+        prune.abort();
     }
     supervisor.shutdown().await;
     finish_checkpoints.send_replace(true);

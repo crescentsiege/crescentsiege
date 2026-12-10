@@ -70,7 +70,7 @@ use tracing::{error, info, warn};
 
 use crate::config::{RedactedBytes, ServerConfig};
 use crate::content::{self, ContentBundle, ContentError};
-use crate::database::{DatabaseError, database_path, lock_database};
+use crate::database::{DatabaseError, check_database, database_path, lock_database};
 use crate::login::{BanEvent, LoginService, SessionRegistry, TicketStore, now};
 use crate::net::{Network, NetworkSettings};
 use crate::ops::shutdown::{CountdownEnd, countdown};
@@ -147,12 +147,15 @@ impl ServerError {
     /// - 2: the shutdown saves timed out; storage still drained what was queued, but some
     ///   characters were not confirmed saved.
     /// - 3: a third signal forced an immediate exit; saves may be lost.
+    /// - 4: the database failed its start-up check
+    ///   ([`crate::database::DAMAGED_DATABASE_EXIT`]); nothing was started or written.
     /// - 1: any other failure.
     #[must_use]
     pub const fn exit_code(&self) -> u8 {
         match self {
             Self::SavesTimedOut { .. } => 2,
             Self::Forced => 3,
+            Self::Database(error) => error.exit_code(),
             _ => 1,
         }
     }
@@ -252,6 +255,8 @@ impl Server {
             let settings = NetworkSettings::load(&config, &content)?;
             let db = database_path(&config.storage.path, true)?;
             let lock = lock_database(&db)?;
+            // OPS-031: a damaged file is refused before migrations or the server write to it.
+            check_database(&db, config.storage.busy_timeout)?;
             let storage_cfg = config.storage_config(content.retention_config());
             let sqlite = SqliteStorage::open(&db, storage_cfg, Arc::new(SystemClock))?;
             sqlite.discard_ground_familiars()?;
@@ -621,6 +626,19 @@ impl Server {
     #[cfg(feature = "test-hooks")]
     pub(crate) fn fill_world_for_test(&self, world: WorldId) -> Option<Vec<crate::zone::PopulationSlot>> {
         self.network.as_ref()?.fill_world_for_test(world)
+    }
+
+    /// Changes the status of world `world` while the server runs (SES-005, SES-006); `false`
+    /// when the server does not host it.
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn set_world_status_for_test(
+        &self,
+        world: WorldId,
+        status: crate::config::WorldStatus,
+    ) -> bool {
+        self.network
+            .as_ref()
+            .is_some_and(|network| network.set_world_status_for_test(world, status))
     }
 
     /// Takes the password hashing slots new sources may take until the guard drops, so only

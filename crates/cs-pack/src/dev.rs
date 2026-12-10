@@ -2,7 +2,8 @@
 //!
 //! [`FolderWatch`] settles a burst of changes anywhere in the mount into one batch. [`FileWatch`] passes each raw event
 //! on, for a consumer that debounces per file (ENG-085). [`compile_file`] compiles and validates one changed file
-//! alone, as the build would.
+//! alone, as the build would; [`compile_preview`] does the same with a developer preview of a texture source (ENG-087),
+//! and [`load_preview`] builds the whole package with every texture source previewed, for a client's start-up.
 
 use std::{
     collections::BTreeSet,
@@ -14,7 +15,7 @@ use std::{
 
 use notify::{Config, Event, EventKind, PollWatcher, RecommendedWatcher, RecursiveMode, Watcher};
 
-pub use crate::build::dev_file::{CompiledFile, compile_file, file_kind};
+pub use crate::build::dev_file::{CompiledFile, compile_file, compile_preview, file_kind, load_preview};
 
 const SETTLE: Duration = Duration::from_millis(150);
 const MAX_CHANGED_PATHS: usize = 4096;

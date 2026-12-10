@@ -12,6 +12,10 @@ Generate the folder package from the workspace:
 cargo run -p cs-testdata -- generate --out <folder>
 ```
 
+`smoke --out <folder>` writes the playable smoke fixture instead: the same package with two zones, a
+monster, a character creation table, skills and a HUD. Scratch realms for load checks and soaks
+start from it (see `tools/soak/` and [the hosting guide](../hosting.md#soak-on-another-host)).
+
 From Rust tests in other crates, call the library entry point directly:
 
 ```rust

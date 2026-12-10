@@ -287,7 +287,7 @@ fn main() -> ExitCode {
 
 /// A command that failed: the message `main` prints and the exit status. Every failure exits
 /// 1, except an offline admin command given a database that needs `migrate` first, which exits
-/// 2 (ARCH-093, Q-1690).
+/// 2 (ARCH-093, Q-1690), and `migrate` given a damaged database, which exits 4 (OPS-031).
 #[derive(Debug)]
 struct Failure {
     message: String,
@@ -312,7 +312,8 @@ impl From<admin::AdminError> for Failure {
 /// `cs-server run`. Exit status (SRV-003): 0 after a clean shutdown (every save confirmed,
 /// storage drained); 2 when the shutdown saves timed out (`[server] shutdown_save_timeout`;
 /// the log names the characters not confirmed saved); 3 when a third signal forced an
-/// immediate exit; 1 for any other failure.
+/// immediate exit; 4 when the database failed its start-up check (OPS-031); 1 for any other
+/// failure.
 fn run(cli: &Cli, ready_file: Option<&Path>, stop_file: Option<&Path>) -> ExitCode {
     let fail = |message: &str| {
         eprintln!("{PROGRAM_NAME}: {message}");
@@ -398,7 +399,8 @@ fn execute(cli: Cli) -> Result<(), Failure> {
             let _log_guard = init_admin_logging(cfg.as_ref())?;
             let db_path = resolve_db_path(cli.db.as_deref(), cfg.as_ref())?;
             let mut stdout = io::stdout().lock();
-            admin::migrate(&db_path, cfg.as_ref(), &mut stdout).map_err(|err| chain(&err))?;
+            // Keeps the error's exit status: 4 for a damaged database (OPS-031).
+            admin::migrate(&db_path, cfg.as_ref(), &mut stdout).map_err(Failure::from)?;
             Ok(())
         }
         Command::Backup { file } => {

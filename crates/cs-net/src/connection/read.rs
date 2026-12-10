@@ -51,7 +51,7 @@ impl<'a, R: AsyncRead + Unpin> Reader<'a, R> {
     }
 
     pub(super) async fn run<I: Message>(
-        mut self,
+        &mut self,
         inbound: &mpsc::Sender<I>,
         pongs: mpsc::Sender<u32>,
         install: oneshot::Receiver<Hooks>,
@@ -91,6 +91,14 @@ impl<'a, R: AsyncRead + Unpin> Reader<'a, R> {
                 }
             }
         }
+    }
+
+    /// NET-033: after the server's goodbye, discard what the peer still sends, the bytes already
+    /// read ahead of the frame reader included ([`super::drain_after_goodbye`]).
+    pub(super) async fn drain(&mut self) -> usize {
+        let buffered = self.io.buffer().len();
+        self.io.consume(buffered);
+        super::drain_after_goodbye(&mut self.io, buffered).await
     }
 
     async fn deliver<I>(&mut self, inbound: &mpsc::Sender<I>, message: I) -> Result<(), End> {

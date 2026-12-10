@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use cs_proto::{ClientMessage, Disconnect, FRAME_HEADER_LEN, FrameWriter, ProtocolVersion, ServerMessage};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
-use tokio::time::{Instant, sleep_until, timeout};
+use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 use tracing::instrument::WithSubscriber;
 
 use crate::message::{Control, Message};
@@ -726,24 +726,53 @@ impl<I, O> Unsplit<I, O> {
     }
 }
 
+/// The most a server reads and discards after its `HelloReject` or `Disconnect` before it closes
+/// (NET-033, Q-1693), counted from the end of its own half-close: [`CLOSE_DRAIN_TIME`] or
+/// [`CLOSE_DRAIN_BYTES`], whichever comes first.
+pub const CLOSE_DRAIN_TIME: Duration = Duration::from_secs(1);
+/// See [`CLOSE_DRAIN_TIME`]. On TLS the bytes are the decrypted ones the peer's records carried.
+pub const CLOSE_DRAIN_BYTES: usize = 64 * 1024;
+
+/// Tell a connection the listener cannot take that it is refused: `Disconnect { other }`, then a
+/// half-close. Returns whether the `Disconnect` was written, so the caller drains the peer
+/// ([`drain_after_goodbye`]) once it has let go of what the drain must not hold.
 pub(crate) async fn reject_server<S: AsyncWrite + Unpin>(
-    mut stream: S,
+    stream: &mut S,
     config: &ConnectionConfig,
     peer: PeerAddresses,
-) {
+) -> bool {
     let settings = Settings::default();
     let mut writer = Writer::new(config, &settings, ServerMessage::DIRECTION, peer);
     let disconnect = ServerMessage::from_control(Control::Disconnect(DisconnectReason::Other));
-    let _ = timeout(config.disconnect_timeout, async {
-        if writer
-            .send(&mut stream, &Outgoing::Message(disconnect))
-            .await
-            .is_ok()
-        {
+    let sent = timeout(config.disconnect_timeout, async {
+        let sent = writer.send(stream, &Outgoing::Message(disconnect)).await.is_ok();
+        if sent {
             let _ = stream.shutdown().await;
         }
+        sent
     })
     .await;
+    sent == Ok(true)
+}
+
+/// NET-033, Q-1693: after the server's `HelloReject` or `Disconnect` and its half-close, read and
+/// discard what the peer still sends until it closes its side, a read fails, [`CLOSE_DRAIN_BYTES`]
+/// were read (`already` of them before the call) or [`CLOSE_DRAIN_TIME`] has passed, so that
+/// closing does not reset a connection whose unread bytes would make the peer's stack drop the
+/// reason before its client reads it. Returns the bytes read, `already` included. The deadline
+/// is fixed when the drain starts: what the peer sends can end the drain sooner, never later.
+pub(crate) async fn drain_after_goodbye<R: AsyncRead + Unpin>(io: &mut R, already: usize) -> usize {
+    let deadline = Instant::now() + CLOSE_DRAIN_TIME;
+    let mut read = already;
+    let mut scratch = Vec::new();
+    while let Some(want) = CLOSE_DRAIN_BYTES.checked_sub(read).filter(|&left| left > 0) {
+        scratch.resize(want.min(8 * 1024), 0);
+        match timeout_at(deadline, io.read(&mut scratch)).await {
+            Ok(Ok(0) | Err(_)) | Err(_) => break,
+            Ok(Ok(count)) => read = read.saturating_add(count),
+        }
+    }
+    read
 }
 
 pub(crate) trait IncomingMessage: Message {
@@ -842,7 +871,7 @@ where
     // A panic in the task closes this connection only (ARCH-121): `Completion` ends it.
     tokio::spawn(crate::panics::handled(async move {
         let (read, mut write) = tokio::io::split(stream);
-        let reader = read::Reader::new(read, &config, &settings, peer, established, reject_proxy);
+        let mut reader = read::Reader::new(read, &config, &settings, peer, established, reject_proxy);
         let mut writer = Writer::new(&config, &settings, O::DIRECTION, peer);
         let (send_pong, mut pongs) = mpsc::channel(1);
         let receive = PEER_DISCONNECT.scope(Cell::default(), async {
@@ -867,9 +896,18 @@ where
             writer.shutdown(&mut write, &completion.outbox, end),
         )
         .await;
+        // NET-033: only the server drains, and only after a goodbye it wrote.
+        let drain = writer.said_goodbye && O::DIRECTION == cs_proto::Direction::ServerToClient;
         drop(write);
-        drop(admission);
+        // The application learns of the close now; the drain holds only the socket and the
+        // admission permits, so a lingering connection still counts against the connection caps
+        // (LIM-001, LIM-002) until it is gone.
         completion.finish(end.reason, peer_disconnect);
+        if drain {
+            reader.drain().await;
+        }
+        drop(reader);
+        drop(admission);
     }.with_current_subscriber()));
 
     Unsplit {
@@ -991,6 +1029,8 @@ struct Writer<'a> {
     config: &'a ConnectionConfig,
     settings: &'a Settings,
     peer: PeerAddresses,
+    /// A `Disconnect` was written in full: the peer has the reason (NET-033).
+    said_goodbye: bool,
 }
 
 impl<'a> Writer<'a> {
@@ -1011,6 +1051,7 @@ impl<'a> Writer<'a> {
             config,
             settings,
             peer,
+            said_goodbye: false,
         }
     }
 
@@ -1078,6 +1119,7 @@ impl<'a> Writer<'a> {
                     return;
                 }
                 if matches!(message.control(), Some(Control::Disconnect(_))) {
+                    self.said_goodbye = true;
                     let _ = io.shutdown().await;
                     return;
                 }
@@ -1085,6 +1127,7 @@ impl<'a> Writer<'a> {
         }
         let disconnect = Outgoing::Message(O::from_control(Control::Disconnect(end.reason)));
         if self.send(io, &disconnect).await.is_ok() {
+            self.said_goodbye = true;
             let _ = io.shutdown().await;
         }
     }
@@ -1125,6 +1168,9 @@ impl<'a> Writer<'a> {
                 .map_err(|_| End::silent(DisconnectReason::Other))?;
         }
         outbox.release(borrowed);
+        if matches!(outcome, Ok(Some(_))) {
+            self.said_goodbye = true;
+        }
         outcome
     }
 

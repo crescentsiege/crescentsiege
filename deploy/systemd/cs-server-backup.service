@@ -1,0 +1,19 @@
+[Unit]
+Description=Crescent Siege realm backup (deploy/backup-rotate.sh)
+# The backup works on a running or a stopped server; it only needs the database.
+After=cs-server.service
+
+[Service]
+Type=oneshot
+User=cs-server
+Group=cs-server
+UMask=0077
+Environment=CS_BACKUP_CONFIG=/etc/cs-server/server.toml
+Environment=KEEP_DAILY=7
+Environment=KEEP_WEEKLY=4
+ExecStart=/usr/local/bin/cs-server-backup-rotate /var/lib/cs-server/backups
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/cs-server

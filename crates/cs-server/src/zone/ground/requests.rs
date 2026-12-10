@@ -99,7 +99,6 @@ impl Zone {
             return Err(ItemCode::NotAllowed);
         }
 
-        let evict = self.ground.room_for_bundle()?;
         let mut item = take(&mut places, place, request.serial, count)?;
         if split {
             item.serial = self
@@ -178,7 +177,7 @@ impl Zone {
             return Err(ItemCode::Other);
         }
         self.apply_ground_inventory(entity, Some(places), None, InventoryReason::Drop);
-        self.add_bundle(bundle, evict);
+        self.add_bundle(bundle);
         Ok(())
     }
 
