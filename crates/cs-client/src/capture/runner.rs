@@ -1257,6 +1257,92 @@ fn require_layout(front: &FrontRuntime) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// REF-020, REF-033: capture mode is developer-only and takes exactly one mode with the paths it needs; a
+    /// session run needs a server, recording is a session option, and a realm only names a server's realm.
+    #[test]
+    fn ref_020_capture_options_pick_one_mode_and_refuse_incomplete_or_mixed_sets() {
+        let parse = |args: &str| Command::parse(&args.split(' ').map(OsString::from).collect::<Vec<_>>());
+        let ok = |args: &str| parse(args).unwrap_or_else(|error| panic!("{args}: {error}"));
+
+        let one = ok("--dev --capture cap/capture.toml --content pkg --report out");
+        assert!(one.mode == Mode::Capture && !one.record && one.server.is_none());
+        assert_eq!(one.input.as_deref(), Some(Path::new("cap/capture.toml")));
+        assert_eq!(one.source.as_deref(), Some(Path::new("pkg")));
+        assert_eq!(one.report, Path::new("out"));
+        // `--run-captures` takes its root only when one follows.
+        let all = ok("--dev --run-captures --report out");
+        assert!(all.mode == Mode::Captures && all.input.is_none() && all.source.is_none());
+        let rooted = ok("--dev --run-captures root --content store --report out");
+        assert_eq!(rooted.input.as_deref(), Some(Path::new("root")));
+        let smoke = ok("--dev --smoke --content release --report out");
+        assert!(smoke.mode == Mode::Smoke && smoke.input.is_none());
+        let session = ok(
+            "--dev --run-session dir --content pkg --report out --server host.invalid:15000 --realm r --record",
+        );
+        assert!(session.mode == Mode::Session && session.record && session.server.is_some());
+
+        for (args, error) in [
+            (
+                "--capture cap --content pkg --report out",
+                "capture mode requires --dev",
+            ),
+            (
+                "--dev --capture cap --smoke --report out",
+                "choose one capture mode",
+            ),
+            (
+                "--dev --report out",
+                "capture mode requires --capture, --run-captures or --run-session",
+            ),
+            (
+                "--dev --capture cap --bogus x",
+                "unknown or repeated capture option --bogus",
+            ),
+            (
+                "--dev --capture cap --content a --content b",
+                "repeated capture option --content",
+            ),
+            (
+                "--dev --capture cap --content --report out",
+                "--content needs a value",
+            ),
+            (
+                "--dev --capture cap --report out",
+                "capture mode requires a capture path and --content <dir>|<release>",
+            ),
+            (
+                "--dev --smoke --report out",
+                "--smoke requires --content <release>",
+            ),
+            (
+                "--dev --capture cap --content pkg --report out --record",
+                "incompatible session options",
+            ),
+            (
+                "--dev --capture cap --content pkg --report out --server h:1",
+                "incompatible session options",
+            ),
+            (
+                "--dev --run-captures root --report out --realm r",
+                "incompatible session options",
+            ),
+            (
+                "--dev --run-session dir --content pkg --report out",
+                "--run-session requires --server <host:port>",
+            ),
+            (
+                "--dev --run-session dir --content pkg --report out --server nohost",
+                "--server needs host:port",
+            ),
+            (
+                "--dev --capture cap --content pkg",
+                "capture mode requires --report <dir>",
+            ),
+        ] {
+            assert_eq!(parse(args).err().as_deref(), Some(error), "{args}");
+        }
+    }
+
     #[test]
     fn t_ref_01_entities_folder_defaults_to_m6() {
         let file = Path::new("reference/entities/remote-turn/capture.toml");

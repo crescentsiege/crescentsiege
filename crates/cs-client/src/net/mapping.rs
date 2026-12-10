@@ -3708,4 +3708,414 @@ mod tests {
         );
         Ok(())
     }
+
+    /// MSG-001: every server message of the schema, as the protocol's fuzz corpus holds it, reaches the client as
+    /// the local event of the same name: a login-side message for the role it arrived on, a world event otherwise.
+    /// Only `Ping` and `Pong` stay in the session layer, and only the fixed-length fields the fuzzer shortens are
+    /// refused.
+    #[test]
+    fn msg_001_every_corpus_server_message_maps_to_the_local_event_of_its_name() {
+        let corpus =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../cs-proto/fuzz/corpus/message_decode");
+        let schema: std::collections::BTreeSet<_> = (0..=u16::MAX)
+            .filter_map(p::server_message_info)
+            .map(|info| info.name)
+            .collect();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut refused = std::collections::BTreeSet::new();
+        for file in std::fs::read_dir(corpus).unwrap() {
+            let bytes = std::fs::read(file.unwrap().path()).unwrap();
+            let [lo, hi, minor_lo, minor_hi, body @ ..] = bytes.as_slice() else {
+                continue;
+            };
+            let Some(info) = p::server_message_info(u16::from_le_bytes([*lo, *hi])) else {
+                continue;
+            };
+            let minor = u16::from_le_bytes([*minor_lo, *minor_hi]);
+            let Ok(wire) = p::ServerMessage::decode(info.id, body, minor) else {
+                continue;
+            };
+            for role in [f::SessionRole::Login, f::SessionRole::World] {
+                let text = match received(role, wire.clone()) {
+                    Ok(Some(event)) => format!("{event:?}"),
+                    Ok(None) => {
+                        assert!(matches!(info.name, "Ping" | "Pong"), "{} was dropped", info.name);
+                        seen.insert(info.name);
+                        continue;
+                    }
+                    Err(field) => {
+                        refused.insert((info.name, field));
+                        continue;
+                    }
+                };
+                let front = format!("Message {{ role: {role:?}, message: ");
+                let local = text
+                    .strip_prefix("WorldMessage(")
+                    .or_else(|| text.strip_prefix(front.as_str()))
+                    .unwrap_or_else(|| panic!("{} maps to {text}", info.name));
+                let rest = local
+                    .strip_prefix(info.name)
+                    .unwrap_or_else(|| panic!("{} maps to {local}", info.name));
+                assert!(
+                    !rest.starts_with(char::is_alphanumeric),
+                    "{} maps to {local}",
+                    info.name
+                );
+                seen.insert(info.name);
+            }
+        }
+        // The corpus only holds shortened hashes and tickets; full-length ones map field by field.
+        let login = f::SessionRole::Login;
+        let hello = p::HelloOk {
+            protocol: p::ProtocolVersion { major: 1, minor: 2 },
+            realm_name: "Realm".into(),
+            content_release: 9,
+            release_hash: vec![7; 32],
+            motd: Some("realm.motd".into()),
+            extensions: Vec::new(),
+            registration: true,
+        };
+        assert_eq!(
+            received(login, p::ServerMessage::HelloOk(hello)),
+            Ok(Some(SessionEvent::Message {
+                role: login,
+                message: f::ServerMessage::HelloOk {
+                    protocol: [1, 2],
+                    realm_name: "Realm".into(),
+                    content_release: 9,
+                    release_hash: [7; 32],
+                    motd: Some(StringId("realm.motd".into())),
+                    registration: true,
+                },
+            }))
+        );
+        let ticket = p::WorldTicket {
+            ticket: (0..32).collect(),
+            host: "world.invalid".into(),
+            port: 15_100,
+            expires_in: 30,
+        };
+        assert_eq!(
+            received(login, p::ServerMessage::WorldTicket(ticket)),
+            Ok(Some(SessionEvent::Message {
+                role: login,
+                message: f::ServerMessage::WorldTicket {
+                    ticket: f::Ticket(std::array::from_fn(|index| index as u8)),
+                    host: "world.invalid".into(),
+                    port: 15_100,
+                    expires_in: 30,
+                },
+            }))
+        );
+        seen.extend(["HelloOk", "WorldTicket"]);
+        assert_eq!(seen, schema, "the corpus holds every server message");
+        assert_eq!(
+            refused,
+            [("HelloOk", "release_hash"), ("WorldTicket", "ticket")].into(),
+        );
+    }
+
+    /// MSG-001: each local request reaches the wire as the message of the same name, with every field carried
+    /// over under its schema name and value.
+    #[test]
+    fn msg_001_client_requests_map_to_the_wire_message_of_the_same_name_and_fields() {
+        #[derive(serde::Deserialize)]
+        struct Row<T> {
+            m: T,
+        }
+        fn parse<T: serde::de::DeserializeOwned>(row: &str) -> T {
+            toml::from_str::<Row<T>>(&format!("m = {{ {row} }}"))
+                .unwrap_or_else(|error| panic!("{row}: {error}"))
+                .m
+        }
+        let mut differences = Vec::new();
+        let mut same = |local: &dyn std::fmt::Debug, wire: Option<p::ClientMessage>| {
+            let local = format!("{local:?}");
+            let text = format!("{wire:?}");
+            let fields = wire.and_then(|wire| {
+                let name = p::client_message_info(wire.id())?.name;
+                text.strip_prefix(&format!("Some({name}("))?
+                    .strip_suffix("))")
+                    .map(str::to_owned)
+            });
+            if fields.as_deref() != Some(local.as_str()) {
+                differences.push(format!("{local}\n  became {text}"));
+            }
+        };
+
+        let mut dropped = DroppedMessages::default();
+        let mut world: Vec<w::ClientMessage> = [
+            "type = 'interact', target = 7",
+            "type = 'chat_send', channel = 'whisper', to = 'Friend', text = 'hello'",
+            "type = 'item_move', seq = 3, from = { area = 1, index = 2 }, to = { area = 4, index = 5 }, serial = 66, count = 7",
+            "type = 'item_destroy', seq = 3, at = { area = 1, index = 2 }, serial = 66, count = 7",
+            "type = 'item_use', seq = 3, at = { area = 1, index = 2 }, serial = 66, target = 8, point = [1.5, 2.5, 3.5], status = 9",
+            "type = 'item_drop', seq = 3, at = { area = 1, index = 2 }, serial = 66, count = 7",
+            "type = 'money_move', seq = 3, from = 'carried', to = 'storage', amount = 900",
+            "type = 'inventory_request'",
+            "type = 'seal_info_request', seq = 3, serial = 66",
+            "type = 'loot_open', bundle = 12",
+            "type = 'loot_take', seq = 3, bundle = 12, index = 4",
+            "type = 'npc_menu_choice', npc = 13, menu = 14, choice = 2",
+            "type = 'mall_request', seq = 5",
+            "type = 'stat_reset', npc = 13, query = true, price = 900",
+            "type = 'shop_buy', seq = 3, npc = 13, shop = 20, item = 21, count = 7, to = { area = 1, index = 2 }, price = 900, page = 1, place = 6",
+            "type = 'shop_sell', seq = 3, npc = 13, at = { area = 1, index = 2 }, serial = 66, count = 7, price = 900",
+            "type = 'repair', seq = 3, npc = 13, at = { area = 1, index = 2 }, serial = 66, price = 900",
+            "type = 'trade_ask', target = 14",
+            "type = 'trade_answer', accept = true",
+            "type = 'trade_offer', seq = 3, at = { area = 1, index = 2 }, serial = 66, count = 7",
+            "type = 'trade_decide'",
+            "type = 'trade_cancel'",
+            "type = 'skill_cancel'",
+            "type = 'projectile_hit', cast = 23, target = 8, point = [1.5, 2.5, 3.5]",
+            "type = 'status_cancel', instance = 15",
+            "type = 'skill_point_spend', page = 2, points = 3",
+            "type = 'skill_reset', npc = 13, query = false, price = 900",
+            "type = 'class_change_query', npc = 16",
+            "type = 'class_change', npc = 17, class = 106",
+            "type = 'spend_stat_point', seq = 3, stat = 2, points = 4",
+        ]
+        .map(parse)
+        .into();
+        // Requests the developer fixtures cannot hold.
+        world.extend([
+            w::ClientMessage::MoveInput {
+                seq: 3,
+                tick: 40,
+                position: [1.5, 2.5, 3.5],
+                heading: 0.25,
+                mode: w::MoveMode::Back,
+                speed: Some(4.5),
+            },
+            w::ClientMessage::Emote { action: 12 },
+            w::ClientMessage::Posture { sitting: true },
+            w::ClientMessage::WhisperBlock { blocked: true },
+            w::ClientMessage::AttackStart { target: 8 },
+            w::ClientMessage::AttackStop,
+            w::ClientMessage::ObjectUse { event_id: 9 },
+            w::ClientMessage::RespawnRequest,
+            w::ClientMessage::TargetHpRequest { target: 10 },
+            w::ClientMessage::GmCommand {
+                line: "/notice hello".into(),
+            },
+        ]);
+        for window in [
+            "shop",
+            "repair",
+            "storage",
+            "service",
+            "quests",
+            "stat_reset",
+            "warp",
+            "war",
+            "sale_board",
+        ] {
+            world.push(parse(&format!(
+                "type = 'npc_window_close', npc = 7, window = '{window}'"
+            )));
+        }
+        for message in world {
+            same(&message, world_request(message.clone(), &mut dropped));
+        }
+
+        for row in [
+            "type = 'npc_answer', token = 30, choice = 2, pick = 1",
+            "type = 'npc_prompt_answer', token = 30, number = -4, text = 'yes'",
+            "type = 'npc_dialog_close', token = 30, reason = 'too_far'",
+            "type = 'npc_quest_choose', npc = 13, quest = 31",
+            "type = 'warp_choose', token = 30, id = 32",
+            "type = 'quest_request', seq = 3, action = 'abandon', quest = 31, npc = 13, pick = 1",
+            "type = 'party_invite', name = 'Friend'",
+            "type = 'party_answer', from = 70, accept = true, blocked = false",
+            "type = 'party_leave'",
+            "type = 'party_kick', member = 70",
+            "type = 'party_disband'",
+            "type = 'party_promote', member = 71",
+            "type = 'party_loot', mode = 'round_robin'",
+            "type = 'board_query', page = 2, kind = 'seekers', zone = 21, level_band = 3",
+            "type = 'board_register', kind = 'party', wanted = 5, message = 'join'",
+            "type = 'board_remove'",
+            "type = 'board_join_ask', leader = 'Leader'",
+            "type = 'board_join_answer', seeker = 72, accept = true",
+            "type = 'town_return', seq = 3",
+            "type = 'recommend', target = 14",
+            "type = 'war_info_request', war = 33",
+            "type = 'event_join', war = 33, join = true",
+        ] {
+            let message: m10::ClientMessage = parse(row);
+            same(&message, Some(m10_request(message.clone())));
+        }
+
+        for row in [
+            "type = 'clan_invite', target = 14",
+            "type = 'alliance_invite', target = 14",
+            "type = 'symbol_request', clans = [40, 41]",
+            "type = 'clan_war_declare', kind = 'battle', target = 14, name = 'Rivals'",
+            "type = 'clan_war_answer', challenge = 42, accept = true",
+            "type = 'clan_war_withdraw'",
+            "type = 'clan_war_surrender'",
+            "type = 'clan_transfer_candidates_request'",
+            "type = 'block_remove', name = 'Friend'",
+            "type = 'room_kick', name = 'Friend'",
+        ] {
+            let message: m11::ClientMessage = parse(row);
+            same(&message, Some(m11_request(message.clone())));
+        }
+
+        for row in [
+            "type = 'duel_challenge', target = 'Rival'",
+            "type = 'duel_answer', accept = true",
+            "type = 'arena_list_request', npc = 13, page = 2",
+            "type = 'lobby_action', action = 'stake_down'",
+            "type = 'lobby_chat', text = 'ready'",
+            "type = 'lobby_bet', slot = 2, op = 'remove', at = { area = 1, index = 2 }, serial = 66, count = 7",
+            "type = 'report', name = 'Rival', charge = 'spam'",
+            "type = 'report_list_request', page = 2",
+            "type = 'report_vote', report = 51, vote = 'object'",
+            "type = 'question', op = 'detain', name = 'Rival', text = 'why', count = 3",
+            "type = 'election_request', npc = 13, op = 'post_plan', name = 'Ruler', text = 'plan'",
+            "type = 'impeach_request', npc = 13, op = 'public_vote', in_favour = false",
+            "type = 'ruler_command', command = 'weather', rate = 4, name = 'Ruler', amount = 900, weather = 2, text = 'rain'",
+            "type = 'treasury_request', npc = 13, op = 'set_rate', rate = 4, text = 'tax'",
+            "type = 'map_vote_request', npc = 13, op = 'vote', zone = 21",
+            "type = 'siege_request', npc = 13, castle = 1, op = 'set_fee', town = 2, rate = 4, fee = 900",
+            "type = 'cloak_buy', npc = 13, cloak = 52, colour = 53",
+        ] {
+            let message: war::ClientMessage = parse(row);
+            same(&message, Some(war_request(message.clone())));
+        }
+
+        let mut m13_rows: Vec<String> = [
+            "type = 'familiar_feed', seq = 3, at = { area = 1, index = 2 }, serial = 66",
+            "type = 'familiar_speak', message = 60",
+            "type = 'familiar_loot_filter', stackable = true, min_value = 900, enabled = false",
+            "type = 'stall_open', seq = 3",
+            "type = 'stall_add', seq = 3, place = 6, at = { area = 1, index = 2 }, serial = 66, count = 7, price = 900",
+            "type = 'stall_remove', seq = 3, place = 6",
+            "type = 'stall_start', seq = 3, title = 'Wares'",
+            "type = 'stall_close'",
+            "type = 'stall_browse', seq = 3, owner = 14",
+            "type = 'stall_buy', seq = 3, owner = 14, place = 6, serial = 66, count = 7, price = 900, to = { area = 1, index = 2 }",
+            "type = 'stall_leave'",
+            "type = 'mall_buy', seq = 3, offer = 61, price = 900",
+            "type = 'mall_close'",
+            "type = 'form_choose', seq = 3, token = 30, row = 62",
+            "type = 'fortune_draw', seq = 3, token = 30, pick = 2",
+            "type = 'fortune_accept', seq = 3, token = 30",
+            "type = 'seal_list', seq = 3, mode = 'unseal', at = { area = 1, index = 2 }, serial = 66",
+            "type = 'unseal_character', seq = 3, at = { area = 1, index = 2 }, serial = 66, slot = 1",
+            "type = 'sale_board_query', seq = 3, kind = 'sell', page = 2, open = true",
+            "type = 'sale_board_register', seq = 3, kind = 'buy', title = 'Wanted', memo = 'memo', price = 900",
+            "type = 'sale_board_remove', seq = 3, kind = 'sell', post = 63",
+            "type = 'sale_board_trade', seq = 3, kind = 'buy', post = 63, fee = 900",
+        ]
+        .map(String::from)
+        .into();
+        for stance in [
+            "assist",
+            "protect",
+            "loot",
+            "hide",
+            "guard",
+            "hold",
+            "watch",
+            "formation",
+            "rest",
+        ] {
+            m13_rows.push(format!(
+                "type = 'companion_command', seq = 3, companion = 14, command = 'stance', stance = '{stance}', target = 8, status = 9"
+            ));
+        }
+        for row in &m13_rows {
+            let message: m13::ClientMessage = parse(row);
+            same(&message, m13_request(message.clone(), &mut dropped));
+        }
+
+        for message in [
+            f::ClientMessage::SelectCharacter { id: 70 },
+            f::ClientMessage::ZoneReady { zone: 21 },
+            f::ClientMessage::ReturnToCharacterSelect,
+        ] {
+            same(&message, front_request(message.clone(), &mut dropped));
+        }
+        assert_eq!(differences, Vec::<String>::new());
+        assert!(dropped.0.is_empty(), "{dropped:?}");
+        // Secrets are kept out of `Debug`, so these are compared by value.
+        let pos = p::Pos { area: 1, index: 2 };
+        let service: w::ClientMessage = parse(
+            "type = 'service_request', seq = 3, npc = 13, service = 22, action = 'preview', inputs = [{ role = 1, pos = { area = 1, index = 2 }, serial = 66, count = 7 }], text = 'note'",
+        );
+        assert_eq!(
+            world_request(service, &mut dropped),
+            Some(p::ClientMessage::ServiceRequest(p::ServiceRequest {
+                seq: 3,
+                npc: 13,
+                service: 22,
+                action: p::ServiceAction::Preview,
+                inputs: vec![p::ServiceInput {
+                    role: 1,
+                    pos: pos.clone(),
+                    serial: 66,
+                    count: 7,
+                }],
+                text: Some("note".into()),
+            }))
+        );
+        let create: war::ClientMessage =
+            parse("type = 'arena_create', npc = 13, kind = 'single', name = 'Ring', password = 'pw'");
+        assert_eq!(
+            war_request(create),
+            p::ClientMessage::ArenaCreate(p::ArenaCreate {
+                npc: 13,
+                kind: p::ArenaKind::Single,
+                name: "Ring".into(),
+                password: Some("pw".into()),
+            })
+        );
+        let join: war::ClientMessage =
+            parse("type = 'arena_join', npc = 13, room = 50, spectate = true, password = 'pw'");
+        assert_eq!(
+            war_request(join),
+            p::ClientMessage::ArenaJoin(p::ArenaJoin {
+                npc: 13,
+                room: 50,
+                spectate: true,
+                password: Some("pw".into()),
+            })
+        );
+        let seal: m13::ClientMessage = parse(
+            "type = 'seal_character', seq = 3, at = { area = 1, index = 2 }, serial = 66, character = 70, name = 'Hero', code = 'abc'",
+        );
+        assert_eq!(
+            m13_request(seal, &mut dropped),
+            Some(p::ClientMessage::SealCharacter(p::SealCharacter {
+                seq: 3,
+                at: pos,
+                serial: 66,
+                character: 70,
+                name: "Hero".into(),
+                code: "abc".into(),
+            }))
+        );
+        assert_eq!(
+            front_request(
+                f::ClientMessage::CreateAccount {
+                    account: f::Credential("account".into()),
+                    password: f::Credential("secret".into()),
+                },
+                &mut dropped,
+            ),
+            Some(p::ClientMessage::CreateAccount(p::CreateAccount {
+                account: "account".into(),
+                password: "secret".into(),
+            }))
+        );
+        let rename = f::ClientMessage::RenameCharacter {
+            id: 70,
+            name: "Hero".into(),
+        };
+        assert_eq!(front_request(rename, &mut dropped), None);
+        assert_eq!(dropped.0.get("RenameCharacter"), Some(&1));
+    }
 }

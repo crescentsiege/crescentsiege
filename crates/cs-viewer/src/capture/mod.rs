@@ -536,6 +536,490 @@ mod tests {
         };
         assert_eq!(skip_reason(&error), Some(format!("prerequisite missing: {id}")));
     }
+
+    /// The viewer's default render settings.
+    fn render_settings() -> RenderSettings {
+        let config = crate::config::registry()
+            .unwrap()
+            .load_with_env(Default::default(), &BTreeMap::new(), &[])
+            .unwrap();
+        crate::config::ViewerSettings::from_config(&config)
+            .unwrap()
+            .render_settings()
+    }
+
+    fn capture_settings(text: &str, world: bool) -> Result<Settings> {
+        let values: BTreeMap<String, toml::Value> = toml::from_str(text).unwrap();
+        Settings::from_values(render_settings(), &values, world)
+    }
+
+    // AUF-010, T-ANI-06: the synthetic character and effect sound recordings match what the capture runtime plays,
+    // and a recording whose event moved past its tolerance fails with the reason.
+    #[test]
+    fn auf_010_sound_timing_captures_match_their_recordings_and_report_a_moved_event() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        cs_testdata::generate_with_capture_assets(&source).unwrap();
+        let package = crate::package::open_folder(&source, cs_pack_core::Limits::default()).unwrap();
+        let suite = root.path().join("captures");
+        cs_testdata::generate_capture_recordings(&suite).unwrap();
+        let run_sounds = |report: &Path| {
+            let result = run(
+                &suite,
+                report,
+                Some("sound/"),
+                Arc::clone(&package.resolver),
+                RuntimeProfile::load(&package.resolver, &[]).unwrap(),
+                render_settings(),
+            );
+            let json: serde_json::Value =
+                serde_json::from_slice(&fs::read(report.join("report.json")).unwrap()).unwrap();
+            (result, json)
+        };
+        let entry = |json: &serde_json::Value, id: &str| {
+            json["captures"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["id"] == id)
+                .cloned()
+                .unwrap()
+        };
+
+        let (result, json) = run_sounds(&root.path().join("first"));
+        result.unwrap();
+        assert_eq!(
+            (json["pass"].as_u64(), json["fail"].as_u64()),
+            (Some(5), Some(0)),
+            "{json}"
+        );
+        let walk = entry(&json, "sound/walk");
+        assert_eq!(walk["timing"]["expected_markers"], 2, "{walk}");
+        assert_eq!(walk["timing"]["actual_markers"], 2, "{walk}");
+        assert_eq!(
+            entry(&json, "sound/effect-trigger")["timing"]["observed"][0]["sound_file"],
+            "snd/capture-tone.flac"
+        );
+
+        let events = suite.join("sound/attack/events.csv");
+        let moved = fs::read_to_string(&events)
+            .unwrap()
+            .replace("0.333333333333333,", "0.433333333333333,");
+        fs::write(&events, moved).unwrap();
+        let (result, json) = run_sounds(&root.path().join("second"));
+        assert!(result.unwrap_err().to_string().starts_with("1 capture(s) failed"));
+        let attack = entry(&json, "sound/attack");
+        assert_eq!(attack["status"], "fail", "{attack}");
+        assert!(
+            attack["reason"].as_str().is_some_and(|reason| !reason.is_empty()),
+            "{attack}"
+        );
+        assert!(
+            attack["timing"]["max_time_error"].as_f64().unwrap() > 0.09,
+            "{attack}"
+        );
+    }
+
+    // REF-010, T-REF-01: the synthetic effect sequences render each listed frame and compare it with its reference;
+    // a frame that differs leaves its rendering as an artifact, and that rendering reproduces exactly.
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn t_ref_01_effect_sequences_render_every_listed_frame_and_reproduce_their_own_output() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        cs_testdata::generate_with_capture_assets(&source).unwrap();
+        let package = crate::package::open_folder(&source, cs_pack_core::Limits::default()).unwrap();
+        let suite = root.path().join("captures");
+        cs_testdata::generate_capture_recordings(&suite).unwrap();
+        let run_effects = |report: &Path| {
+            let result = run(
+                &suite,
+                report,
+                Some("fx/"),
+                Arc::clone(&package.resolver),
+                RuntimeProfile::load(&package.resolver, &[]).unwrap(),
+                render_settings(),
+            );
+            let json: serde_json::Value =
+                serde_json::from_slice(&fs::read(report.join("report.json")).unwrap()).unwrap();
+            (result, json)
+        };
+        // The synthetic sequences render at 96×72; start from black references.
+        let black = cs_render::RgbaImage {
+            width: 96,
+            height: 72,
+            rgba: [0, 0, 0, 255].repeat(96 * 72),
+        };
+        let files = [
+            ("fixed/frame-00.png", "capture-0000/frame-0000"),
+            ("fixed/frame-01.png", "capture-0000/frame-0001"),
+            ("uneven/first.png", "capture-0001/frame-0000"),
+            ("uneven/particle.png", "capture-0001/frame-0001"),
+            ("uneven/last.png", "capture-0001/frame-0002"),
+        ];
+        for (file, _) in files {
+            images::write_png(&suite.join("fx").join(file), &black).unwrap();
+        }
+        let first = root.path().join("first");
+        let (result, json) = run_effects(&first);
+        assert!(result.unwrap_err().to_string().starts_with("2 capture(s) failed"));
+        assert_eq!(json["captures"][0]["reason"], "2 of 2 image(s) differ", "{json}");
+        assert_eq!(json["captures"][1]["reason"], "3 of 3 image(s) differ", "{json}");
+        let times: Vec<f64> = json["captures"][1]["frames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|frame| frame["t"].as_f64().unwrap())
+            .collect();
+        assert_eq!(times, [0.0, 0.2, 0.8]);
+
+        for (file, artifact) in files {
+            let actual = first.join("failures").join(artifact).join("actual.png");
+            let (image, _) = images::read_png(&actual).unwrap();
+            assert!(image.rgba != black.rgba, "{file} drew nothing");
+            fs::copy(&actual, suite.join("fx").join(file)).unwrap();
+        }
+        let (result, json) = run_effects(&root.path().join("second"));
+        result.unwrap();
+        assert_eq!(
+            (json["pass"].as_u64(), json["fail"].as_u64()),
+            (Some(2), Some(0)),
+            "{json}"
+        );
+    }
+
+    // REF-021, T-REF-01: a world screenshot of a folder package's zone reproduces exactly when its defaults are
+    // written out, and the zone row, date, weather and settings it names change the image.
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn t_ref_01_world_screenshots_reproduce_their_defaults_and_follow_the_world_state() {
+        let root = tempfile::tempdir().unwrap();
+        let content = root.path().join("content");
+        cs_testdata::generate(&content).unwrap();
+        // The second row of the zone gets its own view factor, sun hour and clock and weather locks.
+        let table = content.join("tables/zones.toml");
+        let rows = fs::read_to_string(&table).unwrap();
+        fs::write(
+            &table,
+            format!("{rows}\nview_factor = 0.5\nsun_hour = 16\nclock_lock = 50000\nclock_lock_date = [0, 0, 12]\nweather_lock = 3\n"),
+        )
+        .unwrap();
+        let package = crate::package::open_folder(&content, cs_pack_core::Limits::default()).unwrap();
+        let shot = |name: &str, state: &str, settle: &str, settings: &str| {
+            let manifest = root.path().join(format!("{name}.toml"));
+            fs::write(
+                &manifest,
+                format!(
+                    r#"
+id = "world/{name}"
+kind = "screenshot"
+zone = "zones/synthetic.cszone"
+{state}
+[camera]
+position = [16.0, 6.0, 24.0]
+look_at = [13.0, 1.0, 11.0]
+up = [0.1, 1.0, 0.0]
+vertical_fov_deg = 48.0
+near = 0.1
+far = 60.0
+[viewport]
+width = 64
+height = 48
+{settle}
+[settings]
+{settings}
+"#
+                ),
+            )
+            .unwrap();
+            let out = root.path().join(format!("{name}.png"));
+            screenshot(
+                &manifest,
+                &out,
+                Arc::clone(&package.resolver),
+                RuntimeProfile::load(&package.resolver, &[]).unwrap(),
+                render_settings(),
+            )
+            .unwrap();
+            images::read_png(&out).unwrap().0
+        };
+        let base = "time_of_day = 120\nweather = { preset = 1, percent = 0 }";
+        let default = shot("default", base, "", "");
+        assert_eq!((default.width, default.height), (64, 48));
+        let explicit = shot(
+            "explicit",
+            &format!("{base}\nzone_row = 1\ndate = '2026-01-15'"),
+            "[settle]\nlead = 120\nframes = 360\nstep = 0.03333333333333333\ntime_scale = 10",
+            "",
+        );
+        assert!(
+            default.rgba == explicit.rgba,
+            "writing out the defaults changed the image"
+        );
+        let second = shot("second", &format!("{base}\nzone_row = 2"), "", "");
+        assert!(
+            default.rgba != second.rgba,
+            "the second zone row drew the first row's image"
+        );
+        let wet = shot(
+            "wet",
+            "zone_row = 2\ndate = '2031-04-26'\ntime_of_day = 100\nweather = { preset = 2, percent = 100 }",
+            "[settle]\nlead = 25\nframes = 20\nstep = 0.125\ntime_scale = 10",
+            "\"video.view_distance\" = 60\n\"video.texture_quality_terrain\" = \"low\"\n\"video.shadows\" = false",
+        );
+        assert!(
+            default.rgba != wet.rgba,
+            "the world state did not change the image"
+        );
+    }
+
+    /// A screenshot of the synthetic character and banner.
+    #[cfg(feature = "gpu")]
+    fn screenshot_manifest(id: &str) -> String {
+        format!(
+            r##"
+id = "{id}"
+kind = "screenshot"
+
+[camera]
+position = [2.0, 1.5, 5.0]
+target = [0.0, 0.7, 0.0]
+up = [0.0, 1.0, 0.0]
+fov_y_deg = 45.0
+near = 0.05
+far = 100.0
+
+[viewport]
+width = 64
+height = 48
+
+[settings.video]
+brightness = 1.1
+unknown_key = 1
+
+[settings.debug]
+bounds = true
+wireframe = true
+
+[scene]
+clear_colour = "#223344"
+global_ambient = [0.5, 0.5, 0.5]
+fog = false
+
+[[scene.lights]]
+type = "directional"
+direction = [0.5, -1.0, -1.0]
+diffuse = [0.7, 0.6, 0.5]
+
+[[scene.objects]]
+asset = "characters/hero/hero.cschr"
+clip = "attack"
+frame = 81.0
+time = 0.3
+
+[[scene.objects]]
+asset = "meshes/shape_banner.glb"
+position = [-1.5, 0.0, 0.0]
+time = 0.5
+"##
+        )
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn t_ref_01_a_screenshot_capture_reproduces_and_the_runner_reports_each_capture() {
+        let root = tempfile::tempdir().unwrap();
+        let content = root.path().join("content");
+        cs_testdata::generate(&content).unwrap();
+        let package = crate::package::open_folder(&content, cs_pack_core::Limits::default()).unwrap();
+        let resolver = || Arc::clone(&package.resolver);
+        let profile = || RuntimeProfile::load(&package.resolver, &[]).unwrap();
+        let captures = root.path().join("captures");
+        let write = |name: &str, text: &str| {
+            let folder = captures.join(name);
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("capture.toml"), text).unwrap();
+            folder
+        };
+
+        let passing = write("a", &screenshot_manifest("viewer/a"));
+        let shot = root.path().join("a.png");
+        screenshot(
+            &passing.join("capture.toml"),
+            &shot,
+            resolver(),
+            profile(),
+            render_settings(),
+        )
+        .unwrap();
+        let (image, _) = images::read_png(&shot).unwrap();
+        assert_eq!((image.width, image.height), (64, 48));
+        let colours: std::collections::BTreeSet<&[u8; 4]> = image.rgba.as_chunks::<4>().0.iter().collect();
+        assert!(colours.len() > 8, "{} colours", colours.len());
+        fs::copy(&shot, passing.join("expected.png")).unwrap();
+        // A capture without a reference image fails; one that does not parse fails under its file name; one
+        // outside the filter is not run.
+        write("b", &screenshot_manifest("viewer/b"));
+        write("c", "id = \"viewer/c\"\nkind = ");
+        write("d", &screenshot_manifest("other/d"));
+        write("e", "kind = \"screenshot\"\n");
+
+        let report = root.path().join("report");
+        let error = run(
+            &captures,
+            &report,
+            Some("viewer/"),
+            resolver(),
+            profile(),
+            render_settings(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().starts_with("3 capture(s) failed"), "{error}");
+        let json: serde_json::Value =
+            serde_json::from_slice(&fs::read(report.join("report.json")).unwrap()).unwrap();
+        assert_eq!(
+            (json["pass"].as_u64(), json["fail"].as_u64()),
+            (Some(1), Some(3)),
+            "{json}"
+        );
+        let entries: Vec<(&str, &str)> = json["captures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| (entry["id"].as_str().unwrap(), entry["status"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                ("viewer/a", "pass"),
+                ("viewer/b", "fail"),
+                ("c/capture.toml", "fail"),
+                ("e/capture.toml", "fail")
+            ]
+        );
+        let markdown = fs::read_to_string(report.join("report.md")).unwrap();
+        assert!(markdown.contains("no reference PNG"), "{markdown}");
+    }
+
+    #[test]
+    fn ref_021_capture_settings_apply_known_keys_and_list_the_rest() {
+        use cs_render::Multisampling;
+        use cs_render::settings::Quality;
+        use cs_world::effects::EffectDetail;
+
+        let world = capture_settings(
+            r#"
+            unknown = 1
+            "video.grid" = true
+            [video]
+            brightness = 2
+            msaa = "4x"
+            texture_quality = "low"
+            texture_quality_characters = "medium"
+            texture_quality_objects = "same"
+            texture_quality_terrain = "high"
+            view_distance = 512
+            character_limit = 0
+            character_detail = "reduced"
+            shadows = false
+            grid = true
+            [effects]
+            weapon_effects = false
+            detail = "reduced"
+            primitive_limit = 300
+            [audio]
+            effects = true
+            effect_distance = 20
+            [debug]
+            wireframe = true
+            collision = true
+            grid = true
+            bounds = true
+            normals = true
+            "#,
+            true,
+        )
+        .unwrap();
+        assert_eq!(world.render.brightness.exponent(), 2.0);
+        assert_eq!(world.render.multisampling, Some(Multisampling::X4));
+        assert_eq!(world.render.texture_quality, Quality::Low);
+        assert_eq!(world.texture_groups.characters, Some(Quality::Medium));
+        assert_eq!(world.texture_groups.objects, None);
+        assert_eq!(world.texture_groups.terrain, Some(Quality::High));
+        assert_eq!(world.view_distance, Some(512));
+        assert_eq!(world.character_limit, None);
+        assert!(world.reduced_detail);
+        assert_eq!(world.shadows, Some(false));
+        assert!(!world.weapon_effects);
+        assert_eq!(world.effect_detail, EffectDetail::Reduced);
+        assert_eq!(world.effect_primitive_limit, Some(300));
+        assert_eq!(world.audio_effects, Some(true));
+        assert_eq!(world.effect_distance, Some(20));
+        assert!(world.debug.wireframe && world.debug.collision);
+        // The object-preview views are left to object captures, and unknown keys are listed once, sorted.
+        assert!(!world.debug.grid && !world.debug.bounds && !world.debug.normals);
+        assert_eq!(
+            world.ignored,
+            [
+                "debug.bounds",
+                "debug.grid",
+                "debug.normals",
+                "unknown",
+                "video.grid"
+            ]
+        );
+
+        // An object capture takes the preview views and ignores the world-only keys.
+        let object = capture_settings(
+            r#"
+            video.msaa = "off"
+            video.view_distance = 512
+            video.character_limit = 64
+            video.shadows = true
+            debug.grid = true
+            debug.bounds = true
+            debug.normals = true
+            "#,
+            false,
+        )
+        .unwrap();
+        assert_eq!(object.render.multisampling, Some(Multisampling::Off));
+        assert!(object.debug.grid && object.debug.bounds && object.debug.normals);
+        assert_eq!(object.view_distance, None);
+        assert_eq!(object.character_limit, None);
+        assert_eq!(object.shadows, None);
+        assert_eq!(
+            object.ignored,
+            ["video.character_limit", "video.shadows", "video.view_distance"]
+        );
+        assert_eq!(
+            capture_settings("video.character_limit = 64", true)
+                .unwrap()
+                .character_limit,
+            Some(64)
+        );
+
+        for bad in [
+            "video.brightness = 0.4",
+            "video.brightness = \"bright\"",
+            "video.msaa = \"8x\"",
+            "video.texture_quality = \"ultra\"",
+            "video.texture_quality_terrain = 3",
+            "video.view_distance = -1",
+            "video.character_limit = 9",
+            "video.character_limit = 4097",
+            "video.character_detail = \"low\"",
+            "video.shadows = 1",
+            "effects.detail = \"none\"",
+            "effects.primitive_limit = -5",
+            "audio.effect_distance = 19",
+            "audio.effect_distance = 49",
+            "debug.wireframe = \"yes\"",
+        ] {
+            let error = capture_settings(bad, true).unwrap_err().to_string();
+            assert!(error.contains("invalid capture setting"), "{bad}: {error}");
+        }
+    }
 }
 
 #[derive(Debug, Default, Serialize)]

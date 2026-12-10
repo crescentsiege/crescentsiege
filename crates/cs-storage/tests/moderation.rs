@@ -12,7 +12,10 @@ use cs_storage::{
     PasswordHashConfig, SqliteStorage, Storage, StorageConfig, StorageError, password,
 };
 use rusqlite::Connection;
-use tempfile::tempdir;
+
+#[path = "support/storage_common.rs"]
+#[allow(dead_code)]
+mod common;
 
 const WORLD: u16 = 1;
 
@@ -377,10 +380,12 @@ fn gm_012_bans_and_unbans_are_kept_in_the_ban_history() {
 /// log's per-character indexes replaced by per-character time indexes (ISV-120).
 #[test]
 fn gm_012_arch_093_an_upgrade_keeps_stored_bans_in_the_history_and_indexes_the_item_log_by_time() {
-    let dir = tempdir().unwrap();
+    let dir = common::test_dir();
     let path = dir.path().join("previous.sqlite");
     let previous = LATEST_SCHEMA_VERSION - 1;
+    // Building the old schema needs no durability: per-statement syncs made it take seconds.
     let conn = Connection::open(&path).unwrap();
+    conn.pragma_update(None, "synchronous", "OFF").unwrap();
     conn.execute_batch(
         "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL);",
     )
@@ -450,4 +455,138 @@ fn gm_012_arch_093_an_upgrade_keeps_stored_bans_in_the_history_and_indexes_the_i
             "item_log_to_time"
         ]
     );
+}
+
+/// WAR-086: a report is filed only against a live character of the reporter's world and not again
+/// within the repeat time; only a GM or senator (`authority`) votes, once each; the reporter alone
+/// may cancel it; when the consents reach the number needed and outnumber the objections, the
+/// target is flagged until the given time; the sweep drops old reports and cooldowns and ends
+/// expired flags.
+#[test]
+fn war_086_report_votes_flag_the_target_and_the_sweep_ends_the_flag() {
+    let store = storage(1_000);
+    let mut people = Vec::new();
+    for name in ["Accuser", "Accused", "Judge", "Senator", "Elder"] {
+        let id = account(&store, &format!("{name}s"));
+        people.push(character(&store, id, WORLD, name));
+    }
+    let far = character(&store, account(&store, "Faraway"), 2, "Faraway");
+    let [accuser, accused, judge, senator, elder] = people.try_into().unwrap();
+    let file = |target, now| Action::File {
+        reporter: accuser,
+        target,
+        charge: "abuse".into(),
+        now,
+        repeat_after: now - 100,
+    };
+    assert!(matches!(run(&store, WORLD, file(far, 1_000)), Response::NotFound));
+    let Response::Filed(report) = run(&store, WORLD, file(accused, 1_000)) else {
+        panic!("not filed")
+    };
+    assert!(matches!(
+        run(&store, WORLD, file(accused, 1_050)),
+        Response::Already
+    ));
+    let vote = |voter, authority, vote| Action::Vote {
+        report,
+        voter,
+        authority,
+        vote,
+        needed: 2,
+        flag_until: 5_000,
+        newer_than: 500,
+    };
+    let flags = |store: &SqliteStorage| {
+        store
+            .load_character(accused)
+            .unwrap()
+            .unwrap()
+            .state
+            .standing
+            .standing_flags
+            & 1
+    };
+    assert!(matches!(
+        run(&store, WORLD, vote(judge, false, Vote::Consent)),
+        Response::NotAllowed
+    ));
+    assert!(matches!(
+        run(&store, WORLD, vote(judge, false, Vote::Cancel)),
+        Response::NotAllowed
+    ));
+    assert!(matches!(
+        run(&store, WORLD, vote(elder, true, Vote::Object)),
+        Response::Ok
+    ));
+    assert!(matches!(
+        run(&store, WORLD, vote(judge, true, Vote::Consent)),
+        Response::Ok
+    ));
+    assert!(matches!(
+        run(&store, WORLD, vote(judge, true, Vote::Consent)),
+        Response::Already
+    ));
+    assert_eq!(flags(&store), 0);
+    let Response::Flagged(flagged) = run(&store, WORLD, vote(senator, true, Vote::Consent)) else {
+        panic!("not flagged")
+    };
+    assert_eq!(flagged, accused);
+    assert_eq!(flags(&store), 1);
+    // Too old for the vote's window.
+    let mut late = vote(accuser, true, Vote::Consent);
+    if let Action::Vote { newer_than, .. } = &mut late {
+        *newer_than = 1_001;
+    }
+    assert!(matches!(run(&store, WORLD, late), Response::NotFound));
+
+    // A second report, cancelled by its reporter: no more votes.
+    let Response::Filed(second) = run(&store, WORLD, file(judge, 1_200)) else {
+        panic!("not filed")
+    };
+    let on_second = |voter, vote| Action::Vote {
+        report: second,
+        voter,
+        authority: true,
+        vote,
+        needed: 1,
+        flag_until: 5_000,
+        newer_than: 0,
+    };
+    assert!(matches!(
+        run(&store, WORLD, on_second(judge, Vote::Cancel)),
+        Response::NotAllowed
+    ));
+    assert!(matches!(
+        run(&store, WORLD, on_second(accuser, Vote::Cancel)),
+        Response::Ok
+    ));
+    assert!(matches!(
+        run(&store, WORLD, on_second(senator, Vote::Consent)),
+        Response::NotFound
+    ));
+
+    let sweep = |now| Action::Sweep {
+        now,
+        newer_than: 1_100,
+        repeat_after: 1_100,
+    };
+    let Response::Expired(none) = run(&store, WORLD, sweep(4_999)) else {
+        panic!("no sweep")
+    };
+    assert!(none.is_empty());
+    assert_eq!(flags(&store), 1);
+    let Response::Expired(ended) = run(&store, WORLD, sweep(5_000)) else {
+        panic!("no sweep")
+    };
+    assert_eq!(ended, [accused]);
+    assert_eq!(flags(&store), 0);
+    // The first report is gone; its cooldown too, so it can be filed again.
+    assert!(matches!(
+        run(&store, WORLD, vote(elder, true, Vote::Consent)),
+        Response::NotFound
+    ));
+    assert!(matches!(
+        run(&store, WORLD, file(accused, 1_060)),
+        Response::Filed(_)
+    ));
 }

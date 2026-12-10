@@ -33,6 +33,8 @@ use crate::{
 };
 
 #[cfg(test)]
+mod handle_tests;
+#[cfg(test)]
 mod tests;
 
 /// Default cap on pending retries plus per-key waiting requests before write backpressure triggers.

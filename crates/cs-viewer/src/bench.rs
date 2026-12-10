@@ -514,4 +514,54 @@ mod tests {
             assert_eq!(sampled.into_iter().collect::<HashSet<_>>().len(), 100);
         }
     }
+
+    // REN-050, ZON-091: a fixed-count benchmark of a folder package's zone, with a crowd, the scripted fly-through
+    // and the sound log all run without a window; an unknown zone is refused.
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn ren_050_fixed_count_benchmark_fly_through_and_sound_log_run_a_synthetic_zone() {
+        use std::collections::BTreeMap;
+
+        use cs_pack_core::Limits;
+        use cs_platform::config::LoadOptions;
+
+        use crate::args::FlyThrough;
+
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("content");
+        cs_testdata::generate(&folder).unwrap();
+        let package = crate::package::open_folder(&folder, Limits::default()).unwrap();
+        let config = crate::config::registry()
+            .unwrap()
+            .load_with_env(LoadOptions::default(), &BTreeMap::new(), &[])
+            .unwrap();
+        let settings = crate::config::ViewerSettings::from_config(&config)
+            .unwrap()
+            .render_settings();
+        let profile = || RuntimeProfile::load(&package.resolver, &[]).unwrap();
+        let resolver = || Arc::clone(&package.resolver);
+        let bench = |zone, crowd| Bench {
+            zone,
+            size: PixelSize::new(64, 48),
+            frames: Some(3),
+            crowd,
+            crowd_mode: CrowdMode::Identical,
+        };
+
+        // A fixed-count run measures without the clock (the CLI allows the statistics file only on a timed run).
+        run(bench(1, None), None, resolver(), profile(), settings.clone()).unwrap();
+        let crowd = Some((3, "characters/hero/hero.cschr".parse().unwrap()));
+        run(bench(1, crowd), None, resolver(), profile(), settings.clone()).unwrap();
+        let error = run(bench(65_535, None), None, resolver(), profile(), settings.clone()).unwrap_err();
+        assert_eq!(error.to_string(), "unknown zone ID 65535");
+
+        crate::fly_through::run(FlyThrough::Zone(1), 2, resolver(), profile(), settings.clone()).unwrap();
+        let log = root.path().join("sounds.csv");
+        crate::fly_through::sound_log(1, 3, Some(&log), resolver(), profile(), settings.clone()).unwrap();
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(text.lines().next(), Some("t,sound_id,voice_kind,x,y,z,gain,pan"));
+        let error =
+            crate::fly_through::sound_log(65_535, 1, None, resolver(), profile(), settings).unwrap_err();
+        assert_eq!(error.to_string(), "unknown zone ID 65535");
+    }
 }

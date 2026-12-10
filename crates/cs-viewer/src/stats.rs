@@ -483,4 +483,52 @@ mod tests {
         }
         assert!(!row.contains_key("render_gpu_display_ms"));
     }
+
+    #[test]
+    fn eng_122_overlay_summarises_the_last_second_and_the_last_ten_seconds() {
+        let mut window = Window::default();
+        let frame = |ms: f64| Sample::windowed(ms, FrameStats::default());
+        // Ten frames a second for twelve seconds, 10 ms each, then one slow 100 ms frame.
+        for tick in 0..120u64 {
+            window.push(ms(tick * 100), frame(10.0));
+        }
+        window.push(ms(12_000), frame(100.0));
+        // The summaries were refreshed with the slow frame: the last second holds 11 frames
+        // (11 s to 12 s), the last ten seconds 101 (2 s to 12 s); older frames are dropped.
+        assert_eq!(window.short.frames, 11);
+        assert_eq!(window.long.frames, 101);
+        assert_eq!(window.samples.len(), 101);
+        assert_eq!(window.short.last, 100.0);
+        assert_eq!(window.short.max, 100.0);
+        assert!(
+            (window.short.mean - 200.0 / 11.0).abs() < 1e-9,
+            "{}",
+            window.short.mean
+        );
+        assert_eq!(window.long.p99, 10.0);
+        // Within the same second the summaries are not recomputed.
+        window.push(ms(12_500), frame(500.0));
+        assert_eq!(window.short.max, 100.0);
+        window.push(ms(13_000), frame(1.0));
+        assert_eq!(window.short.max, 500.0);
+        assert_eq!(window.short.frames, 3);
+
+        let mut gauges = Gauges {
+            process_resident: process_resident_bytes(),
+            ..gauges()
+        };
+        // Character effects count only once the world's effects are being counted.
+        gauges.add_character_effects(4);
+        assert_eq!(gauges.effects, None);
+        let mut gauges = gauges.windowed();
+        gauges.add_character_effects(4);
+        let values = fields(&[frame(16.0)], &gauges);
+        assert_eq!(values["effects_live_instances"], "4");
+        assert_eq!(values["effects_refused"], "0");
+        assert_eq!(values["audio_playing_voices"], "0");
+        if cfg!(target_os = "linux") {
+            let resident: u64 = values["memory_process_resident_bytes"].parse().unwrap();
+            assert!(resident > 0);
+        }
+    }
 }

@@ -129,4 +129,185 @@ mod tests {
         assert!(!view.visible(&sphere([-60.0, 0.0, -10.0], 5.0)));
         assert!(view.visible(&sphere([-60.0, 0.0, -10.0], 50.0)));
     }
+
+    #[cfg(feature = "gpu")]
+    mod gpu {
+        use std::time::Duration;
+
+        use cs_formats::terrain::{Cell, ColourMap, Header, LayerBlend, LightMap, NO_TILE, Terrain};
+        use cs_formats::texture::{
+            ColorSpace, Metadata, Payload, PixelFormat, Supercompression, TextureInfo, TextureShape,
+            WriteTexture, write,
+        };
+        use cs_platform::window::PixelSize;
+        use glam::Vec3;
+
+        use super::*;
+        use crate::material::MaterialDefaults;
+        use crate::passes::{ClassicRenderer, PassSettings};
+        use crate::resources::AssetId;
+        use crate::shading::Scene;
+        use crate::{GpuDevice, OffscreenTarget, RenderOptions, TextureCache, TextureCacheConfig, wgpu};
+
+        const SIDE: u32 = 41;
+
+        fn solid_ktx2(rgba: [u8; 4]) -> Vec<u8> {
+            let pixels = rgba.repeat(16);
+            write(&WriteTexture {
+                info: TextureInfo {
+                    width: 4,
+                    height: 4,
+                    shape: TextureShape::D2,
+                    payload: Payload::Native(PixelFormat::Rgba8),
+                    color_space: ColorSpace::Srgb,
+                    color_primaries: 1,
+                    premultiplied_alpha: false,
+                    metadata: Metadata::default(),
+                },
+                supercompression: Supercompression::None,
+                levels: &[&pixels],
+                global_data: &[],
+            })
+            .unwrap()
+        }
+
+        /// A 40×40-cell terrain (5×5 patches) of gentle hills with two tile layers, a colour map
+        /// and a light map.
+        fn asset(tile: &str) -> Terrain {
+            let heights = (0..SIDE * SIDE)
+                .map(|i| ((i % SIDE) as f32 * 0.4).sin() * 2.0 + ((i / SIDE) as f32 * 0.3).cos() * 1.5)
+                .collect();
+            let cells = (0..(SIDE - 1) * (SIDE - 1))
+                .map(|i| Cell {
+                    tiles: match i % 4 {
+                        0 => [0, 1],
+                        1 => [1, NO_TILE],
+                        2 => [NO_TILE, NO_TILE],
+                        _ => [0, NO_TILE],
+                    },
+                    orientations: [(i % 8) as u8, ((i + 3) % 8) as u8],
+                    colour_map_cell: i % 3 == 0,
+                })
+                .collect();
+            Terrain {
+                header: Header {
+                    samples_per_side: SIDE,
+                    cell_size: 1.0,
+                    origin: [0.0; 2],
+                    layer_blend: LayerBlend::Over,
+                    colour_map_double_inset: false,
+                },
+                heights,
+                normals: None,
+                cells,
+                tiles: Some(vec![tile.into(), "terrain/rock.ktx2".into()]),
+                colour_map: Some(ColourMap {
+                    patches_per_record: 5,
+                    records_per_side: 1,
+                    records: vec!["terrain/map.ktx2".into()],
+                }),
+                light_map: Some(LightMap {
+                    texture: "terrain/light.ktx2".into(),
+                    texels_per_cell: 2,
+                    used_texels: 2,
+                    darkness: 0.5,
+                }),
+                water: None,
+            }
+        }
+
+        #[test]
+        fn wrn_010_t_wrn_02_terrain_streams_visible_patches_and_draws_them_with_every_layer() {
+            let gpu = GpuDevice::headless().unwrap();
+            let mut textures = TextureCache::new(
+                gpu.clone(),
+                TextureCacheConfig::default(),
+                |id: &AssetId| -> Result<Vec<u8>, String> {
+                    Ok(match id.as_str() {
+                        "terrain/grass.ktx2" => solid_ktx2([40, 160, 60, 255]),
+                        "terrain/rock.ktx2" => solid_ktx2([120, 110, 100, 128]),
+                        "terrain/map.ktx2" => solid_ktx2([200, 180, 160, 255]),
+                        "terrain/light.ktx2" => solid_ktx2([0, 0, 0, 96]),
+                        other => return Err(format!("missing {other}")),
+                    })
+                },
+            )
+            .unwrap();
+            let world =
+                |tile: &str| cs_world::terrain::Terrain::new(asset(tile), Default::default()).unwrap();
+            let mut draw = TerrainDraw::new(world("terrain/grass.ktx2"), &mut textures).unwrap();
+            textures.finish_pending(Duration::from_secs(60)).unwrap();
+            assert_eq!(draw.terrain().asset().header.samples_per_side, SIDE);
+
+            let size = PixelSize::new(64, 64);
+            let options = RenderOptions::default();
+            let mut renderer = ClassicRenderer::new(&gpu, options).unwrap();
+            let target = renderer.create_target(size).unwrap();
+            let mut offscreen = OffscreenTarget::with_device(&gpu, size, options).unwrap();
+            let settings = TerrainRenderSettings {
+                window: 3,
+                ..TerrainRenderSettings::default()
+            };
+            let mut render = |draw: &mut TerrainDraw, eye: Vec3, look: Vec3| {
+                let camera = Camera::perspective(eye, look, Vec3::Y, 1.2, 1.0, 0.1, 200.0).unwrap();
+                draw.prepare(&gpu, WorldView::new(camera), settings).unwrap();
+                let mut frame = renderer.begin_frame(
+                    Scene {
+                        camera,
+                        lighting: Default::default(),
+                        ambient: [2.0; 3],
+                        fog: None,
+                    },
+                    MaterialDefaults::default(),
+                    PassSettings::default(),
+                );
+                draw.submit(&mut frame, &[]).unwrap();
+                let prepared = target
+                    .prepare(frame, wgpu::Color::TRANSPARENT, |_, _| {})
+                    .unwrap();
+                offscreen
+                    .render(wgpu::Color::TRANSPARENT, |pass| prepared.present(pass))
+                    .unwrap();
+                let image = offscreen.read_back().unwrap();
+                image
+                    .rgba
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter(|pixel| pixel[3] > 0)
+                    .count()
+            };
+
+            // Above the middle, looking down at the terrain: the centre patches are drawn and cover the view.
+            let covered = render(&mut draw, Vec3::new(20.0, 30.0, 20.5), Vec3::new(20.0, 0.0, 20.0));
+            assert!(covered > 64 * 64 * 9 / 10, "{covered} pixels covered");
+            let visible = draw.visible_patches().len();
+            assert!(visible > 0 && visible <= 25, "{visible} of the 25 patches");
+            assert!(
+                draw.visible_patches()
+                    .iter()
+                    .any(|patch| patch.level == DetailLevel::One)
+            );
+            let mut triangles = 0;
+            draw.for_each_triangle(|_| triangles += 1);
+            assert!(triangles >= 2 * 8 * 8, "{triangles} triangles");
+
+            // Looking away from the terrain, nothing of it is visible or drawn.
+            let covered = render(
+                &mut draw,
+                Vec3::new(20.0, 30.0, 20.0),
+                Vec3::new(20.0, 60.0, 20.5),
+            );
+            assert_eq!(covered, 0);
+            assert!(draw.visible_patches().is_empty());
+            let mut triangles = 0;
+            draw.for_each_triangle(|_| triangles += 1);
+            assert_eq!(triangles, 0);
+
+            // Low over a corner, looking across: the near patches are drawn at full detail.
+            let covered = render(&mut draw, Vec3::new(2.0, 12.0, 2.0), Vec3::new(30.0, 0.0, 30.0));
+            assert!(covered > 0);
+            assert!(!draw.visible_patches().is_empty());
+        }
+    }
 }

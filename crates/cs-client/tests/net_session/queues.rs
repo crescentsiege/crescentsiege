@@ -66,17 +66,28 @@ async fn eng_090_091_full_receive_queue_pauses_reading_and_pings_measure_the_rou
     .await
     .expect("the server's messages fit in the socket buffers");
 
-    // The receive queue fills to its bound, the Connected event included, and goes no further.
+    // The receive queue fills to its bound, the Connected event included, and goes no further. Waiting on the
+    // condition rather than a fixed window keeps a slow reader thread on a loaded machine from failing the test.
+    timeout(WAIT, async {
+        loop {
+            let stats = port.stats(LOGIN).unwrap();
+            assert!(stats.recv_depth <= 4, "{stats:?}");
+            if stats.recv_depth == 4 {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the receive queue fills to its bound");
+    // Once full, it stays at the bound for as long as the frame thread takes nothing.
     let deadline = Instant::now() + Duration::from_millis(500);
-    let mut deepest = 0;
     while Instant::now() < deadline {
         let stats = port.stats(LOGIN).unwrap();
-        assert!(stats.recv_depth <= 4, "{stats:?}");
+        assert_eq!(stats.recv_depth, 4, "{stats:?}");
         assert!(stats.recv_bytes > 0, "{stats:?}");
-        deepest = deepest.max(stats.recv_depth);
         sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(deepest, 4);
     let stats = port.stats(LOGIN).unwrap();
     assert!(
         stats.oldest_age.unwrap() >= Duration::from_millis(500),

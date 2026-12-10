@@ -434,4 +434,61 @@ mod tests {
         assert!(server.join().unwrap(), "no stop file was written");
         assert!(!dir.path().join(READY_FILE).exists());
     }
+
+    #[test]
+    fn tst_046_a_missing_server_binary_is_reported_with_its_logs_in_the_run_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server {
+            binary: dir.path().join("no-such-server"),
+            run: dir.path().to_owned(),
+        };
+        assert_eq!(server.command().get_current_dir(), Some(dir.path()));
+        assert_eq!(server.run_help(), "");
+        let error = server.admin(&["account", "create"], Some("secret")).unwrap_err();
+        assert!(error.to_string().starts_with("could not run "), "{error}");
+        assert!(error.to_string().contains("no-such-server"), "{error}");
+        assert!(dir.path().join("admin.log").exists());
+        for method in [StopMethod::StopFile, StopMethod::choose("")] {
+            let error = server.start(method).unwrap_err();
+            assert!(error.to_string().starts_with("could not start "), "{error}");
+            assert!(dir.path().join("server.log").exists());
+        }
+        let elsewhere = Server {
+            binary: dir.path().join("no-such-server"),
+            run: dir.path().join("absent"),
+        };
+        assert!(
+            elsewhere
+                .admin(&["migrate"], None)
+                .unwrap_err()
+                .to_string()
+                .contains("admin.log")
+        );
+        assert!(
+            elsewhere
+                .start(StopMethod::StopFile)
+                .unwrap_err()
+                .to_string()
+                .contains("server.log")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tst_046_remote_signal_skips_a_gone_server_and_refuses_another_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join(READY_FILE);
+        // Not a PID: nothing to signal.
+        fs::write(&ready, "starting\n").unwrap();
+        assert!(!stop_remote(dir.path(), StopMethod::Signal).unwrap());
+        // A PID no process has: the server is already gone.
+        fs::write(&ready, format!("{}\n", i32::MAX)).unwrap();
+        assert!(!stop_remote(dir.path(), StopMethod::Signal).unwrap());
+        // A live process whose command line does not name this ready file (the test itself) is
+        // never signalled.
+        fs::write(&ready, format!("{}\n", std::process::id())).unwrap();
+        let error = stop_remote(dir.path(), StopMethod::Signal).unwrap_err();
+        assert_eq!(error.to_string(), "the saved PID does not belong to this realm");
+        assert!(!dir.path().join(STOP_FILE).exists());
+    }
 }

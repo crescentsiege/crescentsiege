@@ -412,4 +412,71 @@ mod tests {
 
         assert!(open_verified(dir.path(), &realm_file, None, &history, Limits::default()).is_err());
     }
+
+    #[test]
+    fn arch_030_open_errors_name_the_failing_file_and_origins_show_their_trust() {
+        let (dir, realm_file) = build_test_store(true);
+        let realm_file = realm_file.unwrap();
+        let history = dir.path().join("state/history.json");
+        let channels = dir.path().join("channels");
+
+        let verified = open_verified(dir.path(), &realm_file, None, &history, Limits::default()).unwrap();
+        assert_eq!(verified.origin.trust_label(), "verified");
+        assert_eq!(verified.origin.to_string(), "test-realm/live #1");
+        // The history folder is created on first use.
+        assert!(dir.path().join("state").is_dir());
+        let unsigned = open_unsigned(dir.path(), Channel::default(), Limits::default()).unwrap();
+        assert_eq!(unsigned.origin.trust_label(), "UNSIGNED");
+        let folder = PackageOrigin::Folder(PathBuf::from("source"));
+        assert_eq!(folder.trust_label(), "DEVELOPMENT");
+        assert_eq!(folder.to_string(), "Folder source");
+
+        // A channel override reads that channel's release; a release of another channel is refused.
+        let beta: Channel = "beta".parse().unwrap();
+        let error = open_verified(
+            dir.path(),
+            &realm_file,
+            Some(beta.clone()),
+            &history,
+            Limits::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&error, OpenError::Io { path, .. } if path.ends_with("channels/beta.release")),
+            "{error}"
+        );
+        fs::copy(channels.join("live.release"), channels.join("beta.release")).unwrap();
+        let error = open_unsigned(dir.path(), beta, Limits::default()).unwrap_err();
+        assert!(
+            matches!(&error, OpenError::ChannelMismatch { actual, .. } if actual.as_str() == "live"),
+            "{error}"
+        );
+
+        // A release larger than the manifest limit allows is not read.
+        let tight = Limits {
+            max_manifest_size: 1,
+            ..Limits::default()
+        };
+        let error = open_unsigned(dir.path(), Channel::default(), tight).unwrap_err();
+        assert!(matches!(error, OpenError::FileTooLarge { .. }), "{error}");
+
+        let fake = dir.path().join("fake.csrealm");
+        fs::write(&fake, "not a realm").unwrap();
+        let error = open_verified(dir.path(), &fake, None, &history, Limits::default()).unwrap_err();
+        assert!(matches!(error, OpenError::Realm { .. }), "{error}");
+
+        fs::remove_file(channels.join("live.release.sig")).unwrap();
+        let error = open_verified(dir.path(), &realm_file, None, &history, Limits::default()).unwrap_err();
+        assert!(
+            matches!(&error, OpenError::Io { path, .. } if path.ends_with("channels/live.release.sig")),
+            "{error}"
+        );
+
+        fs::write(channels.join("live.release"), b"not a release").unwrap();
+        let error = open_unsigned(dir.path(), Channel::default(), Limits::default()).unwrap_err();
+        assert!(matches!(error, OpenError::ReleaseDecode { .. }), "{error}");
+
+        let error = open_folder(&dir.path().join("missing"), Limits::default()).unwrap_err();
+        assert!(matches!(error, OpenError::Folder { .. }), "{error}");
+    }
 }

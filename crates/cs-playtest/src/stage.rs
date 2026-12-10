@@ -212,4 +212,66 @@ mod tests {
         assert!(!prepare(&checkout, &dir.path().join("again")).unwrap());
         assert!(!dir.path().join("again").exists());
     }
+
+    #[test]
+    fn tst_046_staging_leaves_unusable_inputs_to_the_packer_and_refuses_unsafe_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkout = dir.path().join("assets");
+        let package = checkout.join("package");
+        let combat = package.join("tables/npc_combat.toml");
+        write(&checkout.join("src/tables/npc_menus.toml"), "[[row]]\nid = 4\n");
+        let staged = |name: &str| dir.path().join(name);
+
+        // Combat rows without menus, or a table without rows, need no staged copy.
+        write(&combat, "[[row]]\nid = 1\n");
+        assert!(!prepare(&checkout, &staged("a")).unwrap());
+        write(&combat, "title = \"none\"\n");
+        assert!(!prepare(&checkout, &staged("b")).unwrap());
+        // A table the packer would reject is reported with its path.
+        write(&combat, "[[row]\n");
+        let error = prepare(&checkout, &staged("c")).unwrap_err();
+        assert!(error.to_string().contains("npc_combat.toml"), "{error}");
+        // A menu reference written so that dropping its lines changes other data is refused.
+        write(
+            &combat,
+            "[[row]]\nid = 1\nmenu = 4\nnote = \"\"\"\nmenu = 2\n\"\"\"\n",
+        );
+        let error = prepare(&checkout, &staged("d")).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "could not isolate the unpublished npc_menus references"
+        );
+        fs::remove_file(&combat).unwrap();
+
+        // Zone files are read through folders; a broken one names itself, and event names that are
+        // not plain references are left alone.
+        write(
+            &package.join("zones/east/a.cszsrv"),
+            "events = \"events/Bad Name.csevt\"\n",
+        );
+        write(
+            &package.join("zones/east/b.cszsrv"),
+            "events = \"../events/x.csevt\"\n",
+        );
+        assert!(!prepare(&checkout, &staged("e")).unwrap());
+        write(&package.join("zones/east/c.cszsrv"), "events = [\n");
+        let error = prepare(&checkout, &staged("f")).unwrap_err();
+        assert!(error.to_string().contains("c.cszsrv"), "{error}");
+        fs::remove_file(package.join("zones/east/c.cszsrv")).unwrap();
+
+        // A draft event cannot be written through a linked events folder.
+        write(
+            &package.join("zones/d.cszsrv"),
+            "events = \"events/draft.csevt\"\n",
+        );
+        write(&checkout.join("src/events/draft.csevt"), "format = 1\n");
+        #[cfg(unix)]
+        {
+            let elsewhere = dir.path().join("elsewhere");
+            fs::create_dir(&elsewhere).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, package.join("events")).unwrap();
+            let error = prepare(&checkout, &staged("g")).unwrap_err();
+            assert_eq!(error.to_string(), "package/events must be a directory");
+        }
+    }
 }

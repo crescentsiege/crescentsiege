@@ -141,6 +141,7 @@ cs-server/tests/unit_world.rs
 
 cs-storage/tests/mall.rs
 cs-storage/tests/migrations.rs
+cs-storage/tests/moderation.rs
 cs-storage/tests/storage_tests.rs
 
 cs-testdata/tests/m4_interfaces.rs

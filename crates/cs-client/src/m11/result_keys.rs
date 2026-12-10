@@ -94,3 +94,51 @@ pub(crate) fn code_key(value: crate::session::social::SocialCode) -> &'static st
         Unknown(_) => "unknown",
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use crate::session::social::{SocialAction, SocialCode};
+
+    /// CSC-002: `social.results` rows name a result's action and code by the names the session messages use
+    /// (`self` for the self-target code); the clan windows and the other social windows read the same key for
+    /// every code, and the same action key wherever the clan windows show the action.
+    #[test]
+    fn csc_002_result_keys_are_the_schema_names_in_every_social_window() {
+        let codes = "ok not_found offline dead other_nation already_in_clan already_allied not_in_clan not_member \
+                     no_permission clan_full self declined wrong_zone wrong_place level_too_low \
+                     not_enough_money money_limit name_taken name_invalid too_long name_too_long too_soon limit \
+                     duplicate too_far busy not_allowed tier_too_low points_too_low amount_too_high amount_too_low \
+                     no_target in_progress not_in_progress password full mailbox_full item_not_allowed no_space \
+                     too_heavy stale price_changed expired unavailable other";
+        let mut keys = std::collections::BTreeSet::new();
+        for name in codes.split_whitespace() {
+            let code: SocialCode = serde::Deserialize::deserialize(toml::Value::from(name)).unwrap();
+            let key = super::code_key(code);
+            assert_eq!(key, name);
+            assert_eq!(super::super::clan::code_key(code), key, "{name}");
+            keys.insert(key);
+        }
+        assert_eq!(keys.len(), 46, "every code has its own key");
+        assert_eq!(super::code_key(SocialCode::Unknown(200)), "unknown");
+        assert_eq!(super::super::clan::code_key(SocialCode::Unknown(200)), "unknown");
+
+        let actions = "clan_create clan_invite clan_join clan_leave clan_remove clan_duty clan_disband clan_notice \
+                       clan_transfer clan_donate clan_method alliance_invite alliance_join alliance_remove \
+                       alliance_leave symbol_check symbol_upload clan_war clan_battle friend_add friend_remove \
+                       block_add block_remove mail_send mail_take mail_delete mail_read room_create room_enter \
+                       room_leave room_password room_kick room_say name_change ranking";
+        let mut clan_actions = 0;
+        for name in actions.split_whitespace() {
+            let action: SocialAction = serde::Deserialize::deserialize(toml::Value::from(name)).unwrap();
+            assert_eq!(super::action_key(action), name);
+            if let Some(key) = super::super::clan::action_key(action) {
+                assert_eq!(key, name);
+                clan_actions += 1;
+            }
+        }
+        assert_eq!(clan_actions, 20);
+        assert_eq!(super::action_key(SocialAction::Unknown(200)), "unknown");
+    }
+}

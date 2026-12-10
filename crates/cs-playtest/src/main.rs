@@ -972,4 +972,199 @@ mod tests {
             assert_eq!(line, r"/opt/cs/cs-client --realm 'my realm' 'it'\''s'");
         }
     }
+
+    #[test]
+    fn tst_046_run_folders_are_private_and_one_playtest_holds_the_state_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("logs/playtest");
+        private_dir(&state).unwrap();
+        let first = folders::new_run(&state).unwrap();
+        let second = folders::new_run(&state).unwrap();
+        assert_ne!(first, second);
+        for run in [&first, &second] {
+            let name = run.file_name().unwrap().to_str().unwrap();
+            let hex = name.strip_prefix("run.").unwrap();
+            assert!(
+                hex.len() == 8 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                "{name}"
+            );
+            assert!(run.is_dir());
+        }
+        #[cfg(unix)]
+        for folder in [&state, &first] {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(folder).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "{}", folder.display());
+        }
+        let missing = folders::new_run(&dir.path().join("absent")).unwrap_err();
+        assert!(missing.to_string().contains("absent"), "{missing}");
+
+        let lock = folders::lock(&state).unwrap();
+        let busy = folders::lock(&state).unwrap_err();
+        assert!(busy.to_string().contains("another playtest is running"), "{busy}");
+        drop(lock);
+        drop(folders::lock(&state).unwrap());
+
+        let file = state.join("current.toml");
+        write_atomic(&file, b"first").unwrap();
+        write_atomic(&file, b"second").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "second");
+        assert!(!state.join("current.tmp").exists());
+        assert!(write_atomic(&dir.path().join("absent/current.toml"), b"x").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tst_046_links_replace_what_was_there_and_copies_keep_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let source = root.join("source");
+        fs::create_dir_all(source.join("nested")).unwrap();
+        fs::write(source.join("nested/a.txt"), "a").unwrap();
+        fs::write(source.join("b.txt"), "b").unwrap();
+        std::os::unix::fs::symlink("b.txt", source.join("link")).unwrap();
+
+        let copy = root.join("copy");
+        folders::copy_tree(&source, &copy).unwrap();
+        assert_eq!(fs::read_to_string(copy.join("nested/a.txt")).unwrap(), "a");
+        assert_eq!(fs::read_link(copy.join("link")).unwrap(), Path::new("b.txt"));
+        assert!(folders::copy_tree(&root.join("absent"), &root.join("copy2")).is_err());
+
+        // A folder link replaces a folder tree; a file link replaces a file.
+        let shown = root.join("shown");
+        fs::create_dir_all(shown.join("old")).unwrap();
+        link_dir(&source, &shown).unwrap();
+        assert_eq!(fs::read_link(&shown).unwrap(), source);
+        assert_eq!(fs::read_to_string(shown.join("b.txt")).unwrap(), "b");
+        let file = root.join("file");
+        fs::write(&file, "old").unwrap();
+        link_file(&source.join("b.txt"), &file).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "b");
+        assert!(fs::symlink_metadata(&file).unwrap().is_symlink());
+
+        // Removing a link leaves its target; a missing path is fine.
+        remove_any(&shown).unwrap();
+        assert!(fs::symlink_metadata(&shown).is_err());
+        assert!(source.join("b.txt").exists());
+        remove_any(&copy).unwrap();
+        assert!(!copy.exists());
+        remove_any(&root.join("absent")).unwrap();
+    }
+
+    #[test]
+    fn tst_046_the_realm_record_is_read_back_and_removed_only_by_its_own_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let folders = Folders {
+            state: dir.path().join("state"),
+            cache: dir.path().join("cache"),
+        };
+        assert!(read_current(&folders).is_none());
+        // With no record, --stop finds nothing to stop.
+        stop(&folders).unwrap();
+        private_dir(&folders.state).unwrap();
+        let run = folders.state.join("run.00ff00ff");
+        fs::create_dir(&run).unwrap();
+        write_current(&folders, &run, StopMethod::StopFile).unwrap();
+        assert_eq!(read_current(&folders), Some((run.clone(), StopMethod::StopFile)));
+        // The realm has no ready file (it is not running): nothing is stopped and no stop file is written.
+        stop(&folders).unwrap();
+        assert!(!run.join(server::STOP_FILE).exists());
+        fs::write(folders.current(), "run = \"x\"\nstop = \"telepathy\"\n").unwrap();
+        assert!(read_current(&folders).is_none());
+
+        // Another run's record survives this run's cleanup; the cache's temporary folder does not.
+        let other = folders.state.join("run.11111111");
+        write_current(&folders, &other, StopMethod::StopFile).unwrap();
+        let tmp = folders.cache.join("key.tmp.1");
+        fs::create_dir_all(tmp.join("blobs")).unwrap();
+        drop(Session {
+            run: run.clone(),
+            current: folders.current(),
+            cache_tmp: Some(tmp.clone()),
+            realm: None,
+        });
+        assert!(!tmp.exists());
+        assert_eq!(read_current(&folders).map(|(run, _)| run), Some(other));
+        write_current(&folders, &run, StopMethod::StopFile).unwrap();
+        drop(Session {
+            run,
+            current: folders.current(),
+            cache_tmp: None,
+            realm: None,
+        });
+        assert!(!folders.current().exists());
+    }
+
+    #[test]
+    fn tst_046_store_copy_commands_need_a_plain_release_name() {
+        if !cfg!(unix) {
+            assert!(print_copy(Path::new("release")).is_err());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["release-1.2_a", "9"] {
+            print_copy(&dir.path().join(name)).unwrap();
+            print_copy(&dir.path().join(name).join("store")).unwrap();
+        }
+        for name in ["-release", ".hidden", "two words", "quote'd", "_x"] {
+            let error = print_copy(&dir.path().join(name)).unwrap_err();
+            assert_eq!(error.to_string(), "invalid release directory name", "{name}");
+        }
+        assert!(print_copy(Path::new("/")).is_err());
+    }
+
+    #[test]
+    fn tst_046_helper_programs_and_signals_report_their_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("no-such-tool");
+        let error = tool(
+            &missing,
+            &[os("keygen"), os("--out")],
+            dir.path(),
+            Output::Capture,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("could not run no-such-tool keygen:"),
+            "{error}"
+        );
+        let log = dir.path().join("tool.log");
+        assert!(tool(&missing, &[], dir.path(), Output::Log(&log)).is_err());
+        assert!(log.exists(), "the log is opened before the program starts");
+        let error = keygen(&missing, dir.path(), "content-signing.pem").unwrap_err();
+        assert!(
+            error.to_string().contains("could not run no-such-tool keygen"),
+            "{error}"
+        );
+        assert!(
+            tool(
+                &missing,
+                &[],
+                &dir.path().join("absent"),
+                Output::Log(&dir.path().join("absent/x.log"))
+            )
+            .is_err()
+        );
+
+        let (send, signals) = std::sync::mpsc::channel();
+        interrupted(&signals).unwrap();
+        send.send(()).unwrap();
+        assert_eq!(interrupted(&signals).unwrap_err().to_string(), "interrupted");
+        interrupted(&signals).unwrap();
+
+        let hex = random_hex(6).unwrap();
+        assert!(hex.len() == 12 && hex.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')));
+        assert_ne!(random_hex(16).unwrap(), random_hex(16).unwrap());
+        let stamp = created().unwrap();
+        let bytes = stamp.as_bytes();
+        assert_eq!(bytes.len(), 20, "{stamp}");
+        assert_eq!((bytes[4], bytes[10], bytes[19]), (b'-', b'T', b'Z'), "{stamp}");
+        assert!(exe("cs-server").starts_with("cs-server"));
+        assert!(engine_root().join("crates/cs-playtest/Cargo.toml").is_file());
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            assert_eq!(client_platform(), Some(("linux-x86-64", "bin/cs-client")));
+        }
+    }
 }

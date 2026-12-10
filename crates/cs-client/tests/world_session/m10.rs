@@ -1197,6 +1197,127 @@ rect=[250,5,280,25]
     );
 }
 
+/// NQP-026: `NpcPrompt` opens `npc_prompt` with the personalised text, an empty title and a cleared value; OK
+/// sends a number within [min, max] and closes, other input does nothing, and Cancel closes with `NpcDialogClose`.
+#[test]
+fn nqp_026_number_prompt_answers_in_range_and_cancel_gives_up_the_token() {
+    let source = npc_source(&[(
+        "npc_prompt",
+        r#"
+[[root.children]]
+kind='text'
+id='txt_title'
+rect=[10,5,200,25]
+font={role='ui',size=12}
+[[root.children]]
+kind='text'
+id='txt_message'
+rect=[10,28,200,48]
+font={role='ui',size=12}
+[[root.children]]
+kind='entry'
+id='edit_value'
+rect=[10,55,200,75]
+font={role='ui',size=12}
+[[root.children]]
+kind='button'
+id='btn_ok'
+rect=[10,80,60,100]
+[[root.children]]
+kind='button'
+id='btn_cancel'
+rect=[70,80,120,100]
+"#,
+    )])
+    .with(
+        cs_profile::MANIFEST_ID,
+        "name='npc-fixture'\nversion='1.0.0'\nprofile_api='1.11'\n[parts]\nvalues=['hud','effects','quests_party_ui']",
+    )
+    .with("profile/ui/quests_party.toml", "[nqp.dialogue]\nfit=false");
+    let interact = ClientMessage::Interact { target: 12 };
+    let prompt = |token| ServerMessage::NpcPrompt {
+        npc: Some(12),
+        token,
+        text: id("fixture.greeting"),
+        args: vec!["traveler".into()],
+        kind: PromptKind::Number,
+        min: -10,
+        max: 10,
+        max_len: 8,
+    };
+    let script = WorldScript::new(OWN)
+        .on_send(interact.clone(), [(0, prompt(41))])
+        .on_send(interact.clone(), [(0, prompt(42))]);
+    let (mut front, mut clock, recording) = super::movement_session_from(script, &source, |_| {});
+    let answers = || -> Vec<M10> {
+        recording
+            .requests()
+            .into_iter()
+            .filter_map(|entry| match entry.request {
+                WorldRequest::M10(request) => Some(request),
+                _ => None,
+            })
+            .collect()
+    };
+    let enter = |front: &mut cs_client::front::FrontRuntime, value: &str| {
+        let window = front.ui.windows.named_window("npc_prompt").unwrap();
+        let node = front
+            .hud()
+            .unwrap()
+            .m10_control("npc_prompt", "edit_value")
+            .unwrap();
+        let tree = &mut front.ui.windows.window_mut(window).unwrap().tree;
+        tree.node_mut(node).unwrap().text = Some(value.into());
+    };
+
+    front.send_world(interact.clone()).unwrap();
+    clock.run(&mut front);
+    assert!(visible(&front, "npc_prompt"));
+    assert_eq!(
+        text_control(&front, "npc_prompt", "txt_message"),
+        "Hello, traveler"
+    );
+    assert_eq!(text_control(&front, "npc_prompt", "txt_title"), "");
+    assert_eq!(text_control(&front, "npc_prompt", "edit_value"), "");
+    // Out of range, then not a number: nothing is sent and the prompt stays.
+    for value in ["11", "four"] {
+        enter(&mut front, value);
+        ui_click(&mut front, &mut clock, "npc_prompt", "btn_ok");
+        assert!(visible(&front, "npc_prompt"), "{value}");
+        assert_eq!(answers(), [], "{value}");
+    }
+    enter(&mut front, "-10");
+    ui_click(&mut front, &mut clock, "npc_prompt", "btn_ok");
+    assert!(!visible(&front, "npc_prompt"));
+    let answered = || M10::NpcPromptAnswer {
+        token: 41,
+        number: Some(-10),
+        text: None,
+    };
+    assert_eq!(answers(), [answered()]);
+
+    front.send_world(interact).unwrap();
+    clock.run(&mut front);
+    assert!(visible(&front, "npc_prompt"));
+    assert_eq!(
+        text_control(&front, "npc_prompt", "edit_value"),
+        "",
+        "the value was not cleared"
+    );
+    ui_click(&mut front, &mut clock, "npc_prompt", "btn_cancel");
+    assert!(!visible(&front, "npc_prompt"));
+    assert_eq!(
+        answers(),
+        [
+            answered(),
+            M10::NpcDialogClose {
+                token: 42,
+                reason: DialogCloseReason::Closed,
+            },
+        ]
+    );
+}
+
 #[test]
 fn nqp_002_escape_and_close_send_the_live_token() {
     let source = npc_source(&[(

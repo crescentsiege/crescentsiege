@@ -905,4 +905,89 @@ mod tests {
             );
         }
     }
+
+    // REN-061: every mesh and character of a folder package renders to PNGs without a window, one per mesh and one
+    // per sampled clip frame of a character; a zone mode without the zone fails without rendering.
+    #[test]
+    fn ren_061_render_all_writes_a_png_per_mesh_and_per_character_clip_sample() {
+        use cs_pack_core::Role;
+
+        use crate::args::{Bench, CrowdMode, FlyThrough, Headless};
+
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("content");
+        cs_testdata::generate(&folder).unwrap();
+        let package = crate::package::open_folder(&folder, Limits::default()).unwrap();
+        let config = crate::config::registry()
+            .unwrap()
+            .load_with_env(LoadOptions::default(), &BTreeMap::new(), &[])
+            .unwrap();
+        let mut settings = crate::config::ViewerSettings::from_config(&config)
+            .unwrap()
+            .render_settings();
+        settings.resolution = PixelSize::new(48, 36);
+        let profile = || RuntimeProfile::load(&package.resolver, &[]).unwrap();
+        let out = root.path().join("shots");
+        crate::headless::run(
+            Headless::RenderAll { out_dir: out.clone() },
+            None,
+            Arc::clone(&package.resolver),
+            profile(),
+            settings.clone(),
+        )
+        .unwrap();
+        let mut meshes = 0;
+        let mut characters = 0;
+        for asset in package.resolver.assets_for(Role::Both) {
+            let entry = asset.entry();
+            let png = match entry.kind {
+                AssetKind::Mesh => {
+                    meshes += 1;
+                    out.join(format!("{}.png", entry.id))
+                }
+                AssetKind::Character => {
+                    characters += 1;
+                    out.join(format!("{}/clip-0000-start.png", entry.id))
+                }
+                _ => continue,
+            };
+            let (image, _) = cs_engine::capture::images::read_png(&png).unwrap();
+            assert_eq!((image.width, image.height), (48, 36), "{}", png.display());
+            let (pixels, _) = image.rgba.as_chunks::<4>();
+            assert!(
+                pixels.iter().any(|pixel| *pixel != pixels[0]),
+                "{} is flat",
+                png.display()
+            );
+        }
+        assert!(
+            meshes > 0 && characters > 0,
+            "{meshes} meshes, {characters} characters"
+        );
+
+        for mode in [
+            Headless::FlyThrough {
+                selection: FlyThrough::Zone(65_535),
+                frames: 1,
+            },
+            Headless::Bench(Bench {
+                zone: 65_535,
+                size: PixelSize::new(48, 36),
+                frames: Some(1),
+                crowd: None,
+                crowd_mode: CrowdMode::Representative,
+            }),
+        ] {
+            let error = crate::headless::run(
+                mode,
+                None,
+                Arc::clone(&package.resolver),
+                profile(),
+                settings.clone(),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("zone"), "{error}");
+        }
+    }
 }

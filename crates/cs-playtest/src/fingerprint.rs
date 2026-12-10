@@ -223,4 +223,36 @@ mod tests {
         assert!(error.contains("Git LFS pointer"), "{error}");
         assert!(error.contains("git lfs pull"), "{error}");
     }
+
+    #[test]
+    fn tst_046_cache_key_follows_link_targets_and_needs_a_named_package() {
+        let dir = checkout();
+        let engine = tempfile::tempdir().unwrap();
+        let first = fingerprint(dir.path(), engine.path()).unwrap();
+        // The draft events and the unpublished menu table shape the staged package, so they count.
+        fs::create_dir_all(dir.path().join("src/tables")).unwrap();
+        fs::write(dir.path().join("src/tables/npc_menus.toml"), "[[row]]\nid = 1\n").unwrap();
+        let with_menus = fingerprint(dir.path(), engine.path()).unwrap();
+        assert_ne!(with_menus.key, first.key);
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("package/tables/link.toml");
+            std::os::unix::fs::symlink("a.toml", &link).unwrap();
+            let linked = fingerprint(dir.path(), engine.path()).unwrap();
+            assert_ne!(linked.key, with_menus.key);
+            // A link is hashed by its target name, not followed.
+            fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink("b.toml", &link).unwrap();
+            assert_ne!(fingerprint(dir.path(), engine.path()).unwrap().key, linked.key);
+        }
+
+        fs::write(dir.path().join("package/package.toml"), "name = \"demo\"\n").unwrap();
+        let error = fingerprint(dir.path(), engine.path()).unwrap_err().to_string();
+        assert!(error.ends_with("missing version"), "{error}");
+        fs::write(dir.path().join("package/package.toml"), "name = [").unwrap();
+        let error = fingerprint(dir.path(), engine.path()).unwrap_err().to_string();
+        assert!(error.contains("package.toml"), "{error}");
+        fs::remove_file(dir.path().join("package/package.toml")).unwrap();
+        assert!(fingerprint(dir.path(), engine.path()).is_err());
+    }
 }

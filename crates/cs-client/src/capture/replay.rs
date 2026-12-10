@@ -257,3 +257,167 @@ fn input(script: &str) -> Result<Vec<Vec<InputEvent>>> {
     }
     Ok(frames)
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic)]
+
+    use super::*;
+
+    fn entries(actions: &str) -> Result<Vec<Entry>> {
+        #[derive(serde::Deserialize)]
+        struct File {
+            actions: Vec<Action>,
+        }
+        script(&toml::from_str::<File>(actions).unwrap().actions)
+    }
+
+    fn action(entry: &Entry) -> &ScreenAction {
+        match &entry.action {
+            Some(Named::Action(action)) => action,
+            _ => panic!("not a screen action"),
+        }
+    }
+
+    /// GST-196: capture scripts name screen actions, with the legacy aliases renamed; `create.set` edits one
+    /// creation draft (a new race clears class, looks and points, a new class clears the points) and
+    /// `world_list.connect` names a world by its list index.
+    #[test]
+    fn gst_196_capture_actions_rename_aliases_and_edit_one_creation_draft() {
+        let script = entries(
+            r#"
+actions = [
+    { action = "login.notice_ok" },
+    { action = "world_list.group", args = { group = 2 } },
+    { action = "nation.confirm", wait = 1.5 },
+    { action = "world_list.connect", args = { world = 3 } },
+    { action = "select.create" },
+    { action = "create.set", args = { race = 2, class = 5, face = 1, hair = 4, points = { 7 = 3 }, name = "Hero" } },
+    { action = "create.set", args = { race = 3, face = 2 } },
+    { action = "create.set", args = { class = 6, points = [{ id = 8, points = 1 }] } },
+    { action = "create.set", args = { points = { 9 = 2 } } },
+    { action = "select.create" },
+    { action = "create.set", args = { hair = 1 } },
+]
+"#,
+        )
+        .unwrap();
+        assert_eq!(action(&script[0]), &ScreenAction::NoticeClose);
+        assert_eq!(
+            action(&script[1]),
+            &ScreenAction::WorldListSelectGroup { group: 2 }
+        );
+        assert_eq!(
+            action(&script[2]),
+            &ScreenAction::NationConfirm {
+                answer: cs_ui::BoxAnswer::Yes
+            }
+        );
+        assert_eq!(script[2].wait, 1.5);
+        assert!(matches!(script[3].action, Some(Named::Connect(3))));
+        let set = |race, class, face, hair, points: &[(u16, u16)], name: &str| ScreenAction::CreateSet {
+            race,
+            class,
+            face,
+            hair,
+            points: points
+                .iter()
+                .map(|&(id, points)| StatPoints { id, points })
+                .collect(),
+            name: name.into(),
+        };
+        assert_eq!(action(&script[5]), &set(2, 5, 1, 4, &[(7, 3)], "Hero"));
+        assert_eq!(action(&script[6]), &set(3, 0, 2, 0, &[], "Hero"));
+        assert_eq!(action(&script[7]), &set(3, 6, 2, 0, &[(8, 1)], "Hero"));
+        assert_eq!(action(&script[8]), &set(3, 6, 2, 0, &[(9, 2)], "Hero"));
+        assert_eq!(
+            action(&script[10]),
+            &set(0, 0, 0, 1, &[], ""),
+            "select.create starts a new draft"
+        );
+
+        for (actions, error) in [
+            (
+                r#"actions = [{ action = "login.notice_ok" }, { action = "world_list.connect", args = { world = "a" } }]"#,
+                "front.actions entry 2: invalid GST-196 action",
+            ),
+            (
+                r#"actions = [{ action = "create.set", args = { points = { x = 1 } } }]"#,
+                "front.actions entry 1: invalid digit",
+            ),
+            (
+                r#"actions = [{ action = "no.such_action" }]"#,
+                "front.actions entry 1: invalid GST-196 action",
+            ),
+        ] {
+            let message = entries(actions).err().unwrap().to_string();
+            assert!(message.starts_with(error), "{message}");
+        }
+    }
+
+    /// REF-018: capture input becomes the platform events the client reads: `N x click` repeats a press and a
+    /// release, `type` sends characters, `key` sends a press and a release (with `Return` and `Esc` as aliases);
+    /// control characters, unknown keys and verbs, bad positions and too many events are refused.
+    #[test]
+    fn ref_018_capture_input_expands_to_platform_events_and_refuses_bad_entries() {
+        use ButtonState::{Pressed, Released};
+        let position = CursorPosition { x: 10.0, y: 20.0 };
+        let button = |state| InputEvent::MouseButton {
+            button: MouseButton::Left,
+            state,
+            position,
+            synthetic: false,
+        };
+        let key = |physical, logical: LogicalKey| {
+            [Pressed, Released].map(|state| {
+                InputEvent::Key(KeyEvent {
+                    physical,
+                    logical: logical.clone(),
+                    location: KeyLocation::Standard,
+                    state,
+                    repeat: false,
+                    synthetic: false,
+                })
+            })
+        };
+        let frames = input("2 x click 10, 20; move 5,6; type ab; key Return; key Esc; key q").unwrap();
+        let mut expected = Vec::new();
+        for _ in 0..2 {
+            expected.push(vec![InputEvent::CursorMoved(position), button(Pressed)]);
+            expected.push(vec![button(Released)]);
+        }
+        expected.push(vec![InputEvent::CursorMoved(CursorPosition { x: 5.0, y: 6.0 })]);
+        expected.push(vec![InputEvent::Text(TextEvent::Chars("ab".into()))]);
+        expected.push(
+            key(
+                PhysicalKey::Code(KeyCode::Enter),
+                LogicalKey::Named(NamedKey::Enter),
+            )
+            .into(),
+        );
+        expected.push(
+            key(
+                PhysicalKey::Code(KeyCode::Escape),
+                LogicalKey::Named(NamedKey::Escape),
+            )
+            .into(),
+        );
+        // A single character is a logical key only: it names no physical key.
+        expected.push(key(PhysicalKey::Unidentified(None), LogicalKey::Character("q".into())).into());
+        assert_eq!(frames, expected);
+
+        for (script, error) in [
+            ("type a\u{7}", "typed input contains control characters"),
+            ("key NoSuchKey", "unknown capture input key"),
+            ("jump 1,2", "expected click, move, type or key"),
+            ("click", "expected click, move, type or key"),
+            ("click 10", "input position needs x,y"),
+            ("1001 x click 1,1", "too many input events in a capture entry"),
+            ("0 x click 1,1", "too many input events in a capture entry"),
+        ] {
+            assert_eq!(input(script).err().unwrap().to_string(), error, "{script}");
+        }
+        let many = ["1000 x click 1,1"; 3].join("; ");
+        assert!(input(&many).is_err(), "4096 events are the limit");
+    }
+}

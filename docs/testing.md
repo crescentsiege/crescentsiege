@@ -299,8 +299,8 @@ cargo test -p cs-testdata --test trace          # the live check (needs ../spec 
 
 ## 8. What TST-045 coverage measures (Q-1703)
 
-A crate's coverage is measured over its library tests (`--lib`) plus its unit targets in
-`docs/trace-unit-targets.txt`; other test targets do not count. `cs-testdata` is not measured. The figures
+A crate's coverage is measured over its library tests (`--lib`), its binaries' own unit tests (`--bins`,
+Q-1707) and its unit targets in `docs/trace-unit-targets.txt`; other test targets do not count. `cs-testdata` is not measured. The figures
 are line % and region % (region coverage stands in for branch coverage on the stable toolchain).
 
 Modules that only glue a window, the GPU or the operating system are left out of their crate's figure and
@@ -310,6 +310,7 @@ reported on their own:
 |---|---|---|
 | `cs-client` | `ui_test.rs` | the developer entry and IME test window (`--dev --ui-test`, T-UIS-04): its renderer, clipboard, IME and cursor calls and the system font lookup; it runs only with a display server (`ime_x11`) |
 | `cs-client` | `test_process.rs` | a test helper that re-runs a library test in a child process |
+| `cs-client` | `capture/session/` (all its modules) | a whole capture or smoke session driven against a real local server, its traffic and its reports; the integration run's live and smoke suites cover it instead (Q-1707) |
 | `cs-engine` | `test_process.rs` | the same, for `cs-engine`'s library tests |
 | `cs-launcher` | `ui/window.rs`, `ui/window/` (`display`, `fonts`, `gpu`, `widgets`) | the winit window, the wgpu surface and egui drawing |
 | `cs-launcher` | `desktop.rs`, `instance.rs`, `spawn.rs`, `play.rs`, `startup.rs`, `files.rs` | desktop link registration, the OS file lock, child processes and install paths |
@@ -319,7 +320,7 @@ reported on their own:
 For `cs-client` and `cs-engine`, `cargo llvm-cov` applies the list with:
 
 ```
---ignore-filename-regex 'crates[/\\]cs-client[/\\]src[/\\](test_process|ui_test)\.rs$|crates[/\\]cs-engine[/\\]src[/\\]test_process\.rs$'
+--ignore-filename-regex 'crates[/\\]cs-client[/\\]src[/\\]((test_process|ui_test)\.rs$|capture[/\\]session[/\\])|crates[/\\]cs-engine[/\\]src[/\\]test_process\.rs$'
 ```
 
 Modules that mix glue with logic count until the glue is split into a module of its own: in `cs-client`,
@@ -329,5 +330,5 @@ Modules that mix glue with logic count until the glue is split into a module of 
 the folder services); in `cs-engine`, `src/scene/debug_draw.rs` (`LineDrawer` and `Lines::upload` beside the
 line geometry), `src/scene/draw.rs` (`SceneRenderer` beside `Placement` and `View`) and
 `src/front_scene/render.rs` (GPU staging beside slot movement and clip playback). The client binary's
-`src/main.rs` and `src/app.rs` (the process entry and the window host) mix glue with tested logic too; they
-are not part of the library.
+`src/main.rs`, `src/app.rs`, `src/args.rs` and `src/config.rs` are not part of the library; their own unit
+tests count (`--bins`), and what stays uncovered in `src/app.rs`'s window event loop is glue (Q-1707).

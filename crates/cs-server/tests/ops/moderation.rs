@@ -494,10 +494,17 @@ async fn moderation_drill_report_mute_kick_detain_ban_live_and_offline_leave_the
     // A GM types faster than the default 5 commands a second here. A GM's question requests
     // count as class gm too (MSG-031, Q-1705), so they share this raised GM bucket and the
     // players' default chat bucket stays as it is.
+    // LIM-001 counts new connections per player address, and the reported player keeps one
+    // address throughout (the audit lines name it). Within the first minute it opens ten: a
+    // login and a world connection on entry and after the kick and each unban, and a login for
+    // each ban's refusal. That is exactly the default `new_connections_per_ip_per_minute`, and
+    // each login tried again because the last session is still online (SES-003, slower under
+    // load) adds one, which the server refuses before TLS. This drill is not about LIM-001.
     let mut realm = logged_realm(
         &release,
         "shutdown_countdown = \"0s\"",
-        "\n[limits]\nrate_gm_burst = 100\n",
+        "\n[limits]\nrate_gm_burst = 100\nmax_connections_per_ip = 100\n\
+         new_connections_per_ip_per_minute = 1000\n",
     )
     .await;
     let players = realm.seed(&moderation_seats());

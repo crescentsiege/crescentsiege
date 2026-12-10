@@ -7,9 +7,13 @@ mod arena;
 mod castles;
 #[cfg(test)]
 mod character_tests;
+#[cfg(test)]
+mod clan_tests;
 mod clans;
 mod events;
 mod familiars;
+#[cfg(test)]
+mod fixture_tests;
 mod integrity;
 mod inventory;
 #[cfg(test)]
@@ -20,12 +24,20 @@ mod names;
 #[cfg(test)]
 mod ranking_tests;
 mod rankings;
+#[cfg(test)]
+mod realm_tests;
 mod rulers;
 mod seals;
 mod skills;
 mod social;
+#[cfg(test)]
+mod social_tests;
 mod war;
+#[cfg(test)]
+mod war_tests;
 mod world;
+#[cfg(test)]
+mod world_tests;
 
 pub use integrity::{BackupError, DatabaseDamage, QUICK_CHECK_PROBLEMS};
 

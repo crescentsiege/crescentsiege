@@ -674,6 +674,36 @@ mod tests {
         args.iter().map(OsString::from).collect()
     }
 
+    /// T-SET-01: `cs-client settings schema` prints one row per key of the schema, with its type, default, scope,
+    /// applies and preview; extra arguments and other commands are usage errors (exit code 2).
+    #[test]
+    fn t_set_01_settings_schema_lists_every_key_and_other_commands_are_usage_errors() {
+        let profile = Profile::defaults(&profile_schema().unwrap(), &engine_tables().unwrap());
+        let schema = settings_schema::schema(&profile);
+        let mut out = Vec::new();
+        run_command(&os(&["schema"]), &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let keys: Vec<_> = text
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .map(|(key, _)| key)
+            .collect();
+        assert_eq!(keys, schema.keys().map(String::as_str).collect::<Vec<_>>());
+        let lines: Vec<_> = text.lines().collect();
+        for row in [
+            "video.brightness\ttype=Float { min: 0.5, max: 2.0, step: 0.05, auto: false }\tdefault=1.0\tscope=Realm\tapplies=Frame\tpreview=true",
+            "video.resolution\ttype=Pair { repr: U16, min: 640, max: 16384 }\tdefault=[1280, 720]\tscope=Realm\tapplies=Confirm\tpreview=false",
+            "audio.effects\ttype=Bool\tdefault=true\tscope=Realm\tapplies=Frame\tpreview=false inherited=audio.defaults.effects",
+        ] {
+            assert!(lines.contains(&row), "{row}");
+        }
+
+        for args in [&["schema", "extra"][..], &["dump", "--unknown"], &["list"], &[]] {
+            let error = run_command(&os(args), Vec::new()).unwrap_err();
+            assert_eq!(error.code(), 2, "{args:?}: {error}");
+        }
+    }
+
     // SET-038: at most 64 flags, TOML values, unknown and `state.*` keys and bad values refused,
     // out-of-range values clamped.
     #[test]
@@ -1128,6 +1158,49 @@ mod tests {
                     assert_eq!(prepared.source.release_number(), 1, "{flag}");
                 }
             }
+        }
+
+        /// ENG-130, GST-021, ENG-122: the headless client opens its threads and the loading context after the
+        /// settings, runs start-up on the virtual clock and stops at Login with code 0. In developer mode it
+        /// writes the statistics file it was given; otherwise it never creates one.
+        #[test]
+        fn eng_130_headless_boot_stops_at_login_and_writes_statistics_only_in_developer_mode() {
+            if !cfg!(feature = "dev") {
+                return;
+            }
+            let install = Install::new(true);
+            let token = install.write_token();
+            let run = |args: &[&str], stats: &std::path::Path| {
+                let prepared = options(args)
+                    .prepare_for_launch(&install.paths, Some(&token), SystemTime::now)
+                    .unwrap();
+                crate::run_headless(
+                    prepared,
+                    None,
+                    Some("0.05".parse().unwrap()),
+                    Some(stats.to_owned()),
+                    Duration::from_millis(100),
+                    cs_engine::pacing::PacingConfig::default(),
+                    &cs_engine::tasks::PoolConfig::new(1, 1_024, 64).unwrap(),
+                    cs_engine::assets::manager::AssetConfig::default(),
+                    crate::front::FrameLimits::default(),
+                    Duration::ZERO,
+                    1,
+                    crate::startup::StartupTrace::default(),
+                )
+            };
+
+            let player = install.root.path().join("player-stats.txt");
+            assert_eq!(run(&["--realm", REALM], &player).unwrap(), 0);
+            assert!(!player.exists(), "a player run wrote statistics");
+
+            let developer = install.root.path().join("developer-stats.txt");
+            assert_eq!(run(&["--dev", "--realm", REALM], &developer).unwrap(), 0);
+            let written = fs::read_to_string(&developer).unwrap();
+            assert_eq!(
+                written.lines().next(),
+                Some(crate::stats::file::header().as_str())
+            );
         }
     }
 }

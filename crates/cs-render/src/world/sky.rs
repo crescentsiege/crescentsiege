@@ -405,4 +405,226 @@ mod tests {
         }
         assert!(square(at(80.0, 169.25, 0.5, 1.0), size, fraction, true).is_none());
     }
+
+    #[cfg(feature = "gpu")]
+    mod gpu {
+        use std::collections::BTreeSet;
+
+        use cs_formats::environment::{self as format, DEFAULT_DAY_LENGTH};
+        use cs_world::environment::{
+            self as env, Environment, PresentationRandom, Settings, WeatherState, ZoneHolds,
+        };
+        use wgpu::util::DeviceExt as _;
+
+        use super::*;
+        use crate::OffscreenTarget;
+        use crate::passes::{ClassicRenderer, PassSettings};
+        use crate::shading::Scene;
+
+        const ENVIRONMENT: &str = r##"
+format = 1
+
+[sky]
+sun_disc = "art/disc.ktx2"
+sun_glow = "art/glow.ktx2"
+sun_flare = "art/flare.ktx2"
+moon = "art/moon.ktx2"
+moon_size = 0.21
+moon_grid = [2, 2]
+clouds = ["art/cloud-0.ktx2", "art/cloud-1.ktx2"]
+cloud_rotation = 0.41
+cloud_scroll = [[0.019, -0.012], [0.057, 0.031]]
+stars_max = 70
+
+[initial]
+sky_colour = "#38486BCD"
+fog_colour = "#A9988542"
+sun_disc = {colour = "#DF823AE0", size = 0.16}
+sun_glow = {colour = "#95765890", size = 0.31}
+sun_flare = {colour = "#826D7090", size = 0.069}
+cloud_colour_1 = "#C59572BA"
+cloud_colour_2 = "#B3D7E49D"
+cloud_textures = [0, 1]
+stars = 53
+
+[fog]
+mode = "exp2"
+measure = "range"
+density = 0.017
+
+[weather]
+box = 20
+fade_in = 0
+rain_colours = ["#ADC0D523", "#D0DAEDC8"]
+snow_texture = "art/snow.ktx2"
+snow_border = "#E63578C4"
+petal_textures = ["art/petal-0.ktx2"]
+
+[[weather.preset]]
+id = 1
+role = "base"
+
+[[weather.preset]]
+id = 2
+role = "clear"
+snow = { density = [0.002, 0], fall = [1, 0], drift = [0.6, 0], drift_random = [0.1, 0], size = [3.2, 0] }
+petals = { density = [0.0025, 0], size = [4.3, 0], fall = [0.8, 0] }
+"##;
+
+        fn world_camera(eye: Vec3) -> env::Camera {
+            env::Camera {
+                eye: eye.as_dvec3().to_array(),
+                look_at: (eye + Vec3::NEG_Z).as_dvec3().to_array(),
+                player: None,
+            }
+        }
+
+        fn texture(gpu: &GpuDevice, rgba: [u8; 4]) -> MaterialTexture {
+            let texture = gpu.device().create_texture_with_data(
+                gpu.queue(),
+                &wgpu::TextureDescriptor {
+                    label: Some("synthetic sky texture"),
+                    size: wgpu::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::LayerMajor,
+                &rgba,
+            );
+            MaterialTexture {
+                view: texture.create_view(&Default::default()),
+                uv_scale: [1.0; 2],
+            }
+        }
+
+        #[test]
+        fn t_wrn_07_t_wrn_09_sky_and_weather_request_and_draw_every_layer() {
+            let size = PixelSize::new(48, 32);
+            let mut offscreen = OffscreenTarget::new(size).unwrap();
+            let gpu = offscreen.gpu().clone();
+            let options = offscreen.options();
+            let mut renderer = ClassicRenderer::new(&gpu, options).unwrap();
+            let target = renderer.create_target(size).unwrap();
+            let settings = SkySettings {
+                panel_axis_quirk: true,
+                sun_cull_square: true,
+                star_size: 2.0,
+            };
+            let mut sky = EnvironmentRenderer::new(&gpu, options, settings).unwrap();
+            let art = texture(&gpu, [200, 150, 90, 220]);
+
+            let eye = Vec3::new(4.0, 2.0, 9.0);
+            let mut random = PresentationRandom::new(7);
+            let asset = format::parse("synthetic.csenv", ENVIRONMENT.as_bytes(), DEFAULT_DAY_LENGTH).unwrap();
+            let mut environment = Environment::load(
+                asset,
+                Settings::default(),
+                0.0,
+                ZoneHolds::default(),
+                None,
+                world_camera(eye),
+                &mut random,
+            )
+            .unwrap();
+            environment
+                .receive_weather(
+                    WeatherState {
+                        preset: 2,
+                        intensity: 80.0,
+                    },
+                    &mut random,
+                )
+                .unwrap();
+            environment.advance(0.5, world_camera(eye), &mut random).unwrap();
+            let frame = environment.frame(60.0);
+            // Looking along the horizon toward the sky's lower half, where every layer can show.
+            let camera =
+                Camera::perspective(eye, eye + Vec3::new(0.3, 0.2, -1.0), Vec3::Y, 1.4, 1.5, 0.5, 60.0)
+                    .unwrap();
+
+            let mut render = |categories: bool, requested: &mut BTreeSet<String>| {
+                let frame_scene = renderer.begin_frame(
+                    Scene {
+                        camera,
+                        lighting: Default::default(),
+                        ambient: [0.0; 3],
+                        fog: None,
+                    },
+                    MaterialDefaults::default(),
+                    PassSettings::default().with_world_categories(categories),
+                );
+                let prepared = target
+                    .prepare_environment(
+                        frame_scene,
+                        &mut sky,
+                        &frame,
+                        |id| {
+                            requested.insert(id.to_owned());
+                            Some(art.clone())
+                        },
+                        |_, _| {},
+                    )
+                    .unwrap();
+                offscreen
+                    .render(wgpu::Color::TRANSPARENT, |pass| prepared.present(pass))
+                    .unwrap();
+                offscreen.read_back().unwrap()
+            };
+            let mut requested = BTreeSet::new();
+            let image = render(false, &mut requested);
+            for id in [
+                "art/cloud-0.ktx2",
+                "art/cloud-1.ktx2",
+                "art/snow.ktx2",
+                "art/petal-0.ktx2",
+            ] {
+                assert!(requested.contains(id), "{id} was not requested: {requested:?}");
+            }
+            // The categories output leaves the image as it was.
+            assert_eq!(render(true, &mut BTreeSet::new()).rgba, image.rgba);
+            let colours: BTreeSet<&[u8; 4]> = image.rgba.as_chunks::<4>().0.iter().collect();
+            assert!(colours.len() > 4, "{} colours", colours.len());
+
+            let mut prepare = |camera: Camera, size: PixelSize| {
+                sky.prepare(camera, size, &frame, &MaterialDefaults::default(), |_| None)
+                    .unwrap()
+            };
+            let prepared = prepare(camera, size);
+            let (batches, triangles) = prepared.geometry_counts();
+            assert!(
+                batches >= 4 && triangles > batches,
+                "{batches} batches, {triangles} triangles"
+            );
+            let [r, g, b, a] = frame.sky_colour.0.map(|value| f64::from(value) / 255.0);
+            assert_eq!(
+                prepared.clear_colour(),
+                options.color_pipeline.decode_clear(wgpu::Color { r, g, b, a })
+            );
+            // An empty viewport draws nothing but still clears.
+            assert_eq!(prepare(camera, PixelSize::new(0, 32)).geometry_counts(), (0, 0));
+
+            // Straight up, the horizon keeps its last direction; with the panel axis quirk it turns to -Z.
+            let up = Camera::perspective(eye, eye + Vec3::Y, Vec3::NEG_Z, 1.4, 1.5, 0.5, 60.0).unwrap();
+            sky.settings.panel_axis_quirk = false;
+            sky.prepare(camera, size, &frame, &MaterialDefaults::default(), |_| None)
+                .unwrap();
+            let forward = sky.panel_forward;
+            assert!(forward.x > 0.0 && forward.y == 0.0, "{forward}");
+            sky.prepare(up, size, &frame, &MaterialDefaults::default(), |_| None)
+                .unwrap();
+            assert_eq!(sky.panel_forward, forward);
+            sky.settings.panel_axis_quirk = true;
+            sky.prepare(up, size, &frame, &MaterialDefaults::default(), |_| None)
+                .unwrap();
+            assert_eq!(sky.panel_forward, Vec3::NEG_Z);
+        }
+    }
 }

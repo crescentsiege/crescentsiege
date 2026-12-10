@@ -928,6 +928,127 @@ mod tests {
     }
 
     #[test]
+    fn ren_050_bench_fly_through_and_sound_log_modes_parse_and_exclude_each_other() {
+        let bench = parse([
+            "store",
+            "--unsigned",
+            "--bench",
+            "7",
+            "--resolution",
+            "800x600",
+            "--characters",
+            "12",
+            "--character",
+            "characters/crowd.cschar",
+            "--crowd",
+            "identical",
+            "--frames",
+            "30",
+        ])
+        .unwrap();
+        assert_eq!(
+            bench.headless,
+            Some(Headless::Bench(Bench {
+                zone: 7,
+                size: PixelSize::new(800, 600),
+                frames: Some(30),
+                crowd: Some((12, "characters/crowd.cschar".parse().unwrap())),
+                crowd_mode: CrowdMode::Identical,
+            }))
+        );
+        let bench = parse([
+            "store",
+            "--unsigned",
+            "--bench=7",
+            "--resolution=640x480",
+            "--characters=3",
+            "--character=characters/crowd.cschar",
+            "--crowd=representative",
+            "--stats-file",
+            "stats.csv",
+        ])
+        .unwrap();
+        let Some(Headless::Bench(run)) = &bench.headless else {
+            panic!("{bench:?}");
+        };
+        assert_eq!(run.size, PixelSize::new(640, 480));
+        assert_eq!(run.frames, None);
+        assert_eq!(run.crowd_mode, CrowdMode::Representative);
+        assert_eq!(bench.stats_file, Some("stats.csv".into()));
+
+        let fly = parse(["store", "--unsigned", "--fly-through", "all"]).unwrap();
+        assert_eq!(
+            fly.headless,
+            Some(Headless::FlyThrough {
+                selection: FlyThrough::All,
+                frames: 120
+            })
+        );
+        let fly = parse(["store", "--unsigned", "--fly-through=9", "--frames=5"]).unwrap();
+        assert_eq!(
+            fly.headless,
+            Some(Headless::FlyThrough {
+                selection: FlyThrough::Zone(9),
+                frames: 5
+            })
+        );
+        let log = parse(["store", "--unsigned", "--sound-log", "4", "--out", "log.csv"]).unwrap();
+        assert_eq!(
+            log.headless,
+            Some(Headless::SoundLog {
+                zone: 4,
+                frames: 120,
+                out: Some("log.csv".into())
+            })
+        );
+        let log = parse(["store", "--unsigned", "--sound-log=4", "--frames", "8"]).unwrap();
+        assert_eq!(
+            log.headless,
+            Some(Headless::SoundLog {
+                zone: 4,
+                frames: 8,
+                out: None
+            })
+        );
+
+        for flags in [
+            &["--bench", "0"][..],
+            &["--bench=70000"],
+            &["--fly-through", "none"],
+            &["--sound-log=x"],
+            &["--bench", "1", "--resolution", "800"],
+            &["--bench", "1", "--resolution=0x600"],
+            &["--bench", "1", "--characters", "-1"],
+            &["--bench", "1", "--character", "Not An Id"],
+            &["--bench", "1", "--crowd", "mixed"],
+            &["--bench", "1", "--frames", "0"],
+            &["--bench", "1", "--characters", "4"],
+            &["--bench", "1", "--character", "characters/crowd.cschar"],
+            &["--bench", "1", "--fly-through", "2"],
+            &["--bench", "1", "--frames", "10", "--stats-file", "s.csv"],
+            &["--resolution", "800x600"],
+            &["--crowd=identical"],
+            &["--frames", "10"],
+            &["--sound-log", "1", "--fly-through", "2"],
+            &["--fly-through", "2", "--render-all", "--out-dir", "shots"],
+            &["--sound-log", "1", "--render-all", "--out-dir", "shots"],
+            &["--fly-through", "2", "--zone", "3"],
+            &["--bench-scene=", "x"],
+            &["--stats-file="],
+            &["--camera="],
+            &["--realm-file="],
+            &["--render-layouts="],
+            &["--config="],
+            &["--zone"],
+            &["--set"],
+        ] {
+            let mut list = vec!["store", "--unsigned"];
+            list.extend_from_slice(flags);
+            assert!(parse(list).is_err(), "{flags:?}");
+        }
+    }
+
+    #[test]
     fn help_succeeds_without_store_dir() {
         let parsed = parse(args(&["--help"])).unwrap();
         assert!(parsed.help);
