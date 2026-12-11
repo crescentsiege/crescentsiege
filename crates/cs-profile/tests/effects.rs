@@ -161,3 +161,100 @@ fn fxr_121_motion_bindings_are_bounded_and_typed() {
     assert!(load("motion = { '7' =", "", "").is_err());
     assert!(load(&" ".repeat(cs_profile::MAX_FILE_BYTES + 1), "", "").is_err());
 }
+
+#[test]
+fn fxr_098_q_1714_profile_event_binds_with_engine_fields_and_defaults() {
+    let profile = load(
+        "events.lantern.ids = [5]
+[events.parade]
+ids = [901, 902]
+choice = 'nation'
+joint = 'highest'
+[events.hit]
+ids = [7]",
+        "",
+        "",
+    )
+    .unwrap();
+    assert_eq!(
+        profile.list("effects.events.parade.ids"),
+        Some([ProfileValue::Int(901), ProfileValue::Int(902)].as_slice())
+    );
+    assert_eq!(profile.str("effects.events.parade.choice"), Some("nation"));
+    assert_eq!(profile.str("effects.events.parade.joint"), Some("highest"));
+    assert_eq!(
+        profile.list("effects.events.lantern.ids"),
+        Some([ProfileValue::Int(5)].as_slice())
+    );
+    assert_eq!(profile.str("effects.events.lantern.choice"), Some("first"));
+    assert_eq!(profile.int("effects.events.lantern.joint"), Some(-1));
+    assert_eq!(
+        profile.origin("effects.events.lantern.joint"),
+        Some(&cs_profile::Origin::Default)
+    );
+    assert_eq!(
+        effects::profile_events(&profile).collect::<Vec<_>>(),
+        ["lantern", "parade"]
+    );
+    assert_eq!(effects::profile_events(&load("", "", "").unwrap()).count(), 0);
+}
+
+#[test]
+fn fxr_098_q_1714_profile_event_values_follow_engine_rules() {
+    for bad in [
+        format!("[events.parade]\nids = [{}]", "1,".repeat(17)),
+        "[events.parade]\nids = [-1]".to_owned(),
+        "[events.parade]\nids = [4294967296]".to_owned(),
+        "[events.parade]\nchoice = 'unknown'".to_owned(),
+        "[events.parade]\njoint = 32768".to_owned(),
+        "[events.parade]\njoint = 'lowest'".to_owned(),
+        "[events.parade]\nsound = 1".to_owned(),
+        "events.parade = [1]".to_owned(),
+    ] {
+        assert!(load(&bad, "", "").is_err(), "{bad}");
+    }
+    let edge = load(
+        &format!(
+            "[events.parade]\nids = [0, {}]\njoint = -32768\nchoice = 'random'",
+            u32::MAX
+        ),
+        "",
+        "",
+    )
+    .unwrap();
+    assert_eq!(edge.int("effects.events.parade.joint"), Some(-32768));
+    assert_eq!(edge.str("effects.events.parade.choice"), Some("random"));
+}
+
+#[test]
+fn fxr_098_q_1714_profile_event_names_are_lowercase_and_not_engine_events() {
+    for name in ["parade", "a", "lantern_2", &"x".repeat(64)] {
+        assert!(effects::is_profile_event_name(name), "{name}");
+    }
+    for name in effects::EVENTS {
+        assert!(!effects::is_profile_event_name(name), "{name}");
+    }
+    for name in [
+        "",
+        "Parade",
+        "PARADE",
+        "2nd",
+        "_parade",
+        "bad-name",
+        "a.b",
+        &"x".repeat(65),
+    ] {
+        assert!(!effects::is_profile_event_name(name), "{name}");
+    }
+    for bad in [
+        "[events.Parade]\nids = [1]",
+        "[events.bad-name]\nids = [1]",
+        "[events.2nd]\nids = [1]",
+    ] {
+        assert!(load(bad, "", "").is_err(), "{bad}");
+    }
+    // An engine event's name keeps its fixed entries and is not a profile event.
+    let engine = load("[events.hit]\nids = [7]", "", "").unwrap();
+    assert_eq!(effects::profile_events(&engine).count(), 0);
+    assert!(load("[events.hit]\nsound = 1", "", "").is_err());
+}

@@ -268,6 +268,27 @@ fn assert_reported(problems: &[String], expected: &[&str]) {
     }
 }
 
+/// WAR-087: `question.detain` names a zone and a rectangle whose corners are in order; an
+/// unordered one is a content problem, and an ordered one with a heading is not.
+#[test]
+fn war_087_question_detain_needs_a_zone_and_an_ordered_rectangle() {
+    let _timed = Timed::start("war_087_content");
+    let detain = |value: &str| Content::new().part("war", &format!("[question]\ndetain = {value}\n"));
+    assert_eq!(
+        problems(&detain("{zone = 2, area = [4, 4, 6, 8], heading = 0.5}")),
+        Vec::<String>::new()
+    );
+    for value in [
+        "{zone = 2, area = [6, 4, 4, 8]}",
+        "{zone = 2, area = [4, 8, 6, 4]}",
+    ] {
+        assert_reported(
+            &problems(&detain(value)),
+            &["question.detain requires a zone and an ordered rectangle"],
+        );
+    }
+}
+
 /// SVD-006: event sets are server data: the server loads one of kind `events` and role `server`,
 /// and its content check refuses an event set asset of another kind. (The package builder
 /// refuses an event set of any other role: `cs-pack-core`'s own test.)
@@ -292,6 +313,35 @@ fn svd_006_event_sets_load_as_server_events_assets_and_another_kind_is_refused()
         &problems(&raw),
         &["events/global.csevt: expected kind events, found raw"],
     );
+}
+
+/// NQS-022, FXR-098 (Q-1714, Q-1718): the server's content check refuses an `effect` action that names no
+/// event the profile binds of its own in `effects.events` (an engine event's name included), naming the
+/// file, the event and the name; a bound profile event passes.
+#[test]
+fn fxr_098_an_effect_action_naming_no_profile_event_is_refused_at_load() {
+    let _timed = Timed::start("fxr_098_effect_names");
+    let content = |name: &str| {
+        Content::new()
+            .part("effects", "[events.procession]\nids = [7001]")
+            .asset(
+                "events/global.csevt",
+                AssetKind::Events,
+                Role::Server,
+                format!("format = 1\n[[event]]\nid = 9\ndo = [{{ op = 'effect', event = '{name}', on = 'self' }}]\n")
+                    .into_bytes(),
+            )
+    };
+    assert_eq!(problems(&content("procession")), Vec::<String>::new());
+    for name in ["level_up", "procesison"] {
+        assert_reported(
+            &problems(&content(name)),
+            &[&format!(
+                "events/global.csevt: event 9: effect event \"{name}\" is not an event the profile binds of its \
+                 own in effects.events"
+            )],
+        );
+    }
 }
 
 /// SVD-011, as the server's content check applies it: every spawn's template exists, a path

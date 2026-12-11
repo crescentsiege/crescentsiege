@@ -42,7 +42,8 @@ Usage: cs-client [OPTIONS]
 
 Options:
   --smoke-test <frames>         render <frames> frames, close the window and exit 0
-  --headless                    run without a window or GPU
+  --headless                    run without a window or GPU to login (exit 0), or exit 3
+                                when the start-up check stops it
   --front-stub <file>            load an offline session TOML (developer builds)
   --fixed-dt <seconds>           use a virtual frame clock (developer builds)
   --stats-file <path>           write one CSV line of statistics per second (developer builds)

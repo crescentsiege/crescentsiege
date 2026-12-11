@@ -1015,6 +1015,13 @@ mod tests {
     /// audit line leaves no audit file.
     #[test]
     fn ops_033_audit_lines_get_files_that_ordinary_rotation_never_deletes() {
+        // Counts what retention deletes, so it runs alone (crate::test_process).
+        if !crate::test_process::alone(concat!(
+            module_path!(),
+            "::ops_033_audit_lines_get_files_that_ordinary_rotation_never_deletes"
+        )) {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let settings = |prefix: &str| LogSettings {
             console: false,
@@ -1089,6 +1096,13 @@ mod tests {
     /// however old, and anything else in the directory.
     #[test]
     fn ops_033_audit_files_older_than_audit_days_are_pruned() {
+        // Counts what retention deletes, so it runs alone (crate::test_process).
+        if !crate::test_process::alone(concat!(
+            module_path!(),
+            "::ops_033_audit_files_older_than_audit_days_are_pruned"
+        )) {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let now = SystemTime::now();
         let aged = |name: &str, days: u64| {

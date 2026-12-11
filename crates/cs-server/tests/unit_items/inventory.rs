@@ -846,6 +846,65 @@ async fn isv_040_default_wear_rule_wears_nothing() {
     world.end().await;
 }
 
+/// ISV-040, ISV-041: only a landed strike wears the attacker's `attack` items and only a strike
+/// that takes hp wears the target's `defence` items; a strike graded `miss` for 0 hp wears
+/// nothing either way although the rule would wear 8 per call.
+#[tokio::test]
+async fn isv_040_a_missed_strike_wears_nothing() {
+    let _timed = Timed::start("wear_miss");
+    let manifest = manifest(&["looks"]);
+    let world = World::start(&[
+        ("profile/profile.toml", &manifest),
+        ("tables/equipment_slots.toml", SLOTS),
+        ("tables/items.toml", WEAR_ITEMS),
+        (
+            "tables/npc_templates.toml",
+            include_str!("../zone/combat_npcs.toml"),
+        ),
+        ("tables/npc_combat.toml", include_str!("../zone/combat_rows.toml")),
+        (
+            "zones/synthetic.cszsrv",
+            include_str!("../zone/combat_spawns.toml"),
+        ),
+        (
+            "profile/rules/wear.luau",
+            "return { hit_chance = function() return 'miss' end,
+                damage = function() return {hp=0, mp=0, attacker_hp=0, attacker_mp=0, stun=0} end,
+                wear_amount = function() return 8 end }",
+        ),
+    ])
+    .await;
+    let wearer = world
+        .player(Seed::new(
+            "Wearer",
+            vec![
+                with_durability(instance(0, 0, 51, 1001, 1), 63),
+                with_durability(instance(0, 1, 52, 1002, 1), 54),
+            ],
+        ))
+        .await;
+    let (mut bot, player, entry) = world.join("Wearer", wearer).await;
+    let npc = entry.npcs().find(|npc| npc.template == 1).unwrap().id;
+    for (attacker, target) in [(player, npc), (npc, player)] {
+        world
+            .applied(CombatTestCommand::Strike { attacker, target })
+            .await;
+    }
+    zone_barrier(&mut bot, player, |message| {
+        matches!(message, ServerMessage::InventoryUpdate(_))
+    })
+    .await;
+    bot.request_inventory().unwrap();
+    let snapshot = message(&mut bot, |message| match message {
+        ServerMessage::Inventory(snapshot) => Some(snapshot),
+        _ => None,
+    })
+    .await;
+    let durabilities: Vec<_> = snapshot.slots.iter().map(|slot| slot.inst.durability).collect();
+    assert_eq!(durabilities, [63, 54]);
+    world.end().await;
+}
+
 /// ISV-018: an instance whose expiry has passed is removed when the character enters the
 /// world, by the check that runs every 60 s while online, and from storage when storage is
 /// opened; each carried removal sends `InventoryUpdate { reason: expire }` with the notice

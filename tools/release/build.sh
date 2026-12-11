@@ -5,15 +5,16 @@
 #   linux-x86-64   client.linux-x86-64/ and launcher.linux-x86-64/ (the OPS-013 folder packages) and a
 #                  .tar.gz of each, CrescentSiege-<version>-linux-x86-64.AppImage (the launcher, when
 #                  appimagetool is on PATH), and the realm downloads CrescentSiege-<version>-cs-pack-linux-x86-64,
-#                  -cs-server-linux-x86-64 and -client-linux-x86-64 (.tar.gz).
+#                  -cs-server-linux-x86-64, -client-linux-x86-64 and -cs-playtest-linux-x86-64 (.tar.gz).
 #   linux-aarch64  the realm downloads CrescentSiege-<version>-cs-pack-linux-aarch64 and
 #                  -cs-server-linux-aarch64 (.tar.gz).
 # windows-x86-64 is built by tools/release/build.ps1.
 #
 # The realm downloads are for people who run their own realm from the release (docs/hosting.md, "Run your own
 # realm from release binaries"). Each one has a folder of the archive's own name at its root, holding the program
-# (or, for -client-, the client.<platform> folder package unchanged), LICENSE-APACHE, LICENSE-MIT and a README.txt
-# made from tools/release/README.<tool>.txt.
+# (or, for -client-, the client.<platform> folder package unchanged; for -cs-playtest-, cs-playtest with the
+# cs-server, cs-pack, cs-client and cs-launcher it runs, docs/playtest.md), LICENSE-APACHE, LICENSE-MIT and a
+# README.txt made from tools/release/README.<tool>.txt.
 #
 # The version is the programs' crate version (tools/release/version.sh). Before building anything, the script
 # fails unless that version is newer than the last published one in tools/release/published-version
@@ -167,14 +168,14 @@ EOF
 }
 
 build_linux_x86_64() {
-  cargo build --release --locked -p cs-client -p cs-launcher -p cs-pack -p cs-server
+  cargo build --release --locked -p cs-client -p cs-launcher -p cs-pack -p cs-server -p cs-playtest
 
   local client="client.$platform" launcher="launcher.$platform"
   local appimage="CrescentSiege-$version-$platform.AppImage"
   local tool
   rm -rf -- "${out:?}/$client" "${out:?}/$launcher" "$out/$client-$version.tar.gz" \
     "$out/$launcher-$version.tar.gz" "$out/$appimage" "$out/SHA256SUMS"
-  for tool in cs-pack cs-server client; do
+  for tool in cs-pack cs-server client cs-playtest; do
     rm -f -- "$out/CrescentSiege-$version-$tool-$platform.tar.gz"
   done
 
@@ -232,6 +233,11 @@ EOF
   realm_download cs-server "$bin/cs-server" deploy/server.example.toml deploy/systemd deploy/backup-rotate.sh
   # The same client package as client.<platform>-<version>.tar.gz, for a realm's own build host.
   realm_download client "$out/$client"
+  # The local playtest from a release (docs/playtest.md): cs-playtest uses the four programs beside it as they
+  # are. The client and launcher are the packaged copies, without debug information. The tool reads nothing else
+  # from the engine tree: its server configuration is built in.
+  realm_download cs-playtest "$bin/cs-playtest" "$bin/cs-server" "$bin/cs-pack" "$out/$client/bin/cs-client" \
+    "$out/$launcher/cs-launcher"
 }
 
 build_linux_aarch64() {

@@ -41,9 +41,10 @@ Every [release](https://github.com/crescentsiege/crescentsiege/releases) carries
 | `CrescentSiege-<version>-cs-server-<platform>` | `linux-x86-64`, `linux-aarch64` (`.tar.gz`), `windows-x86-64` (`.zip`) | The game server, for the game host. |
 | `CrescentSiege-<version>-cs-pack-<platform>` | `linux-x86-64`, `linux-aarch64` (`.tar.gz`), `windows-x86-64` (`.zip`) | The packer, for the publishing machine. |
 | `CrescentSiege-<version>-client-<platform>` | `linux-x86-64` (`.tar.gz`), `windows-x86-64` (`.zip`) | The game client as a folder package, for your build host. |
+| `CrescentSiege-<version>-cs-playtest-<platform>` | `linux-x86-64` (`.tar.gz`), `windows-x86-64` (`.zip`) | A whole realm on one machine for testing your content: `cs-playtest` with the server, packer, client and launcher ([local playtest](playtest.md#from-a-release-download)). |
 | `SHA256SUMS` | | The SHA-256 of every download. |
 
-Each archive holds one folder named like the archive, with the program, the licence files and a `README.txt`. The client archive holds the `client.<platform>` folder package instead of a program. The steps below link to the sections with the details.
+Each archive holds one folder named like the archive, with the program, the licence files and a `README.txt`. The client archive holds the `client.<platform>` folder package instead of a program, and the playtest archive holds `cs-playtest` with the four programs it runs. The steps below link to the sections with the details.
 
 1. **Download and verify.** Put the downloads and `SHA256SUMS` in one folder and check them, then unpack them. On Linux, run `sha256sum --ignore-missing -c SHA256SUMS` and unpack each archive with `tar xzf`. On Windows, compare the output of `Get-FileHash <file> -Algorithm SHA256` in PowerShell with the file's line in `SHA256SUMS`, then choose **Extract All** on each zip. Put the folders with `cs-pack` and `cs-server` on your `PATH`, or run the programs by their path.
 2. **Make the signing keys.** A realm that publishes its own client needs two keys: one for content and one for client builds.

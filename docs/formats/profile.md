@@ -132,7 +132,9 @@ lag = "120ms"
 Loading checks every key (ARCH-040) and reports, each with the file's asset ID and the key as written in the file:
 
 - **unknown key**: a key that is not an entry or a group of entries of the schema, including quoted keys that
-  are not valid segments (`"follow.lag" = ...` is one unknown key, not a nested one);
+  are not valid segments (`"follow.lag" = ...` is one unknown key, not a nested one). The one open table is
+  `effects.events`: besides the engine events it takes a profile's own event names, each with the engine
+  events' `ids`, `choice` and `joint` fields (FXR-098, `docs/world/effects.md`);
 - **wrong type**: a value of another TOML type than the entry takes, or a group written as a value;
 - **out of range**: a number or duration outside `min..=max`, a string longer than `max_len`, a name not in the
   enum, an invalid asset ID or duration, a list with too few or too many items or a bad item (named by index).

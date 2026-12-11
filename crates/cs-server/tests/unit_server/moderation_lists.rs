@@ -263,10 +263,10 @@ async fn file(bot: &mut Bot, name: &str, charge: &str) {
 }
 
 /// GM-011, GM-010, GM-012: a filed report reaches each online authority as `Notice { kind: "gm",
-/// text: "report.new", args: [name, reporter] }` and no one else; a GM lists the open reports
-/// (`reports`) and closes one with a reason (`report close`); an operator lists them and closes
-/// another through the status socket. A closed report leaves every list, WAR-086's too, and
-/// cannot be closed again.
+/// text: "report.new", args: [name, reporter] }` (Q-1721: in that declared order) and no one
+/// else; a GM lists the open reports (`reports`) and closes one with a reason (`report close`); an
+/// operator lists them and closes another through the status socket. A closed report leaves
+/// every list, WAR-086's too, and cannot be closed again.
 #[tokio::test]
 async fn gm_011_a_report_reaches_the_online_gms_and_a_gm_or_an_operator_closes_it() {
     let _timed = Timed::start("gm_011_reports");
@@ -281,14 +281,27 @@ async fn gm_011_a_report_reaches_the_online_gms_and_a_gm_or_an_operator_closes_i
     let (mut talker_bot, _, _) = world.join("Talker", talker).await;
 
     file(&mut plaintiff_bot, "Talker", "spams the market").await;
+    // Q-1721: `Args` in the order `report.new` declares (OPS-030A), whoever is named first.
     let (kind, args) = report_notice(&mut gm_bot).await;
     assert_eq!(
-        (kind.as_str(), args.as_slice()),
-        ("gm", ["Talker".to_owned(), "Plaintiff".to_owned()].as_slice())
+        (kind.as_str(), args),
+        (
+            "gm",
+            declared_args::args(
+                declared_args::REPORT_NEW,
+                &[("reporter", "Plaintiff"), ("name", "Talker")]
+            )
+        )
     );
     file(&mut talker_bot, "Plaintiff", "rude in chat").await;
     let (_, args) = report_notice(&mut gm_bot).await;
-    assert_eq!(args, ["Plaintiff", "Talker"]);
+    assert_eq!(
+        args,
+        declared_args::args(
+            declared_args::REPORT_NEW,
+            &[("reporter", "Talker"), ("name", "Plaintiff")]
+        )
+    );
     // Players are not authorities: no notice reached them.
     for bot in [&mut plaintiff_bot, &mut talker_bot] {
         let seen = session_barrier(bot).await;
@@ -510,4 +523,33 @@ async fn gm_012_character_history_reads_the_item_log_live_and_offline_as_json() 
         lines[1].ends_with(&format!(" gm - -> Target#{} zone 1 money 250", target.0)),
         "{text}"
     );
+}
+
+/// GM-002, GM-010: `mute` reaches an online character of the caller's own GM level, and answers
+/// one of a higher level exactly as a name nobody has ("no such player").
+#[tokio::test]
+async fn gm_002_gm_010_mute_reaches_an_online_peer_of_the_same_level_but_not_a_higher_one() {
+    let _timed = Timed::start("gm_010_levels");
+    let world = World::start(Content::new()).await;
+    let keeper = world
+        .player(Seed::new("Keeper").at(5.0, 4.0).gm(GmLevel::GameMaster))
+        .await;
+    let peer = world
+        .player(Seed::new("Peer").at(6.0, 4.0).gm(GmLevel::GameMaster))
+        .await;
+    let director = world
+        .player(Seed::new("Director").at(7.0, 4.0).gm(GmLevel::Administrator))
+        .await;
+    let (mut gm_bot, _, _) = world.join("Keeper", keeper).await;
+    let (_peer_bot, _, _) = world.join("Peer", peer).await;
+    let (_director_bot, _, _) = world.join("Director", director).await;
+    assert_eq!(gm(&mut gm_bot, "mute Peer 5").await, "muted Peer for 5 minutes");
+    let higher = gm_reply(&mut gm_bot, "mute Director 5").await;
+    let nobody = gm_reply(&mut gm_bot, "mute Nobody 5").await;
+    assert_eq!((higher.ok, higher.text.as_str()), (false, "no such player"));
+    assert_eq!(higher, nobody);
+    let mutes = gm(&mut gm_bot, "mutes").await;
+    assert!(mutes.starts_with("active mutes (1)\nPeer until "), "{mutes}");
+    drop(gm_bot);
+    world.end().await;
 }

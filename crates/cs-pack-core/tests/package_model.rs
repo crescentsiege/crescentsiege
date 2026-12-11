@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, fs, path::Path};
 
 use cs_pack_core::{
     AssetId, AssetIdError, AssetKind, BlobHash, BlobStore, Error, Limit, Limits, PackageAsset,
-    PackageBuilder, PackageDependency, PackageManifest, Role,
+    PackageBuilder, PackageDependency, PackageManifest, PackageName, Role, package::Licence,
 };
 use proptest::prelude::*;
 
@@ -447,6 +447,103 @@ fn builder_rejects_duplicate_ids_before_writing_blobs() {
     assert!(!directory.path().join("blobs").exists());
 }
 
+#[test]
+fn pkg_010_asset_id_displays_its_text() {
+    let id: AssetId = "zones/plains/terrain.cster".parse().unwrap();
+    assert_eq!(id.to_string(), "zones/plains/terrain.cster");
+}
+
+#[test]
+fn pkg_030_package_name_displays_its_text() {
+    let name: PackageName = "example.add-on".parse().unwrap();
+    assert_eq!(name.to_string(), "example.add-on");
+}
+
+#[test]
+fn pkg_084_licence_keeps_its_identifier() {
+    let licence: Licence = "OFL-1.1".parse().unwrap();
+    assert_eq!(licence.as_str(), "OFL-1.1");
+}
+
+#[test]
+fn pkg_073_limits_name_themselves_in_errors() {
+    for (limit, text) in [
+        (Limit::AssetSize, "asset byte size"),
+        (Limit::ManifestSize, "manifest byte size"),
+        (Limit::AssetsPerPackage, "assets per package"),
+        (Limit::PackagesPerRelease, "packages per release"),
+    ] {
+        assert_eq!(limit.to_string(), text);
+    }
+    let limits = Limits {
+        max_asset_size: 4,
+        ..Limits::default()
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let error = BlobStore::new(directory.path(), limits)
+        .write(b"12345", false)
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "asset byte size is 5, exceeding the configured limit of 4"
+    );
+}
+
+#[test]
+fn pkg_032_manifest_errors_name_the_expected_shape() {
+    let limits = Limits::default();
+    for (manifest, expected) in [
+        ("[]".to_owned(), "expected a manifest object or entries array"),
+        (
+            EMPTY_MANIFEST.replace(r#""depends":[]"#, r#""depends":{}"#),
+            "expected an array of JSON objects",
+        ),
+        (
+            EMPTY_MANIFEST.replace(r#""depends":[]"#, r#""depends":[["other","*"]]"#),
+            "expected a JSON object",
+        ),
+        (
+            EMPTY_MANIFEST.replace(r#""name":"example""#, r#""name":1"#),
+            "expected a valid package name",
+        ),
+    ] {
+        let error = PackageManifest::decode_json(manifest.as_bytes(), &limits).unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+}
+
+#[test]
+fn pkg_021_frames_announcing_a_window_beyond_their_size_are_refused() {
+    // 16 KiB, more than one 8 KiB output chunk, so zstd decodes it as a stream and checks the window.
+    let content: Vec<u8> = (0..16_384_u32).map(|n| (n * 7 % 251) as u8).collect();
+    let directory = tempfile::tempdir().unwrap();
+    let store = BlobStore::new(directory.path(), Limits::default());
+    let hash = BlobHash::digest(&content);
+    let path = store.blob_path(hash);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    // Window descriptor 0x20 announces 2^14 bytes, the content size; 0x28 announces 2^15.
+    fs::write(&path, raw_frame(&content, 0x20)).unwrap();
+    assert_eq!(store.read(hash, 16_384).unwrap(), content);
+    fs::write(&path, raw_frame(&content, 0x28)).unwrap();
+    assert!(matches!(store.read(hash, 16_384), Err(Error::Io(_))));
+}
+
+#[test]
+fn pkg_073_blob_reads_reserve_no_more_than_the_declared_size() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = BlobStore::new(directory.path(), Limits::default())
+        .with_compression_level(1)
+        .unwrap();
+    // Two full 8 KiB decoder chunks and a partial third.
+    let bytes: Vec<u8> = (0..20_000_u32)
+        .map(|n| (n.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
+    let info = store.write(&bytes, false).unwrap();
+    let read = store.read(info.hash, info.size).unwrap();
+    assert_eq!(read, bytes);
+    assert_eq!(read.capacity(), bytes.len());
+}
+
 proptest! {
     #[test]
     fn asset_id_validation_matches_the_grammar(
@@ -521,6 +618,17 @@ fn build(store: &BlobStore, name: &str, assets: &[(&str, &[u8], bool)]) -> (Pack
         builder.add_asset(source(id, bytes, *flag)).unwrap();
     }
     builder.build().unwrap()
+}
+
+/// One zstd frame with a window descriptor, a 4-byte content size and a single raw last block.
+#[allow(clippy::unwrap_used, reason = "test fixture content fits in a block")]
+fn raw_frame(content: &[u8], window_descriptor: u8) -> Vec<u8> {
+    let size = u32::try_from(content.len()).unwrap();
+    let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0x80, window_descriptor];
+    frame.extend_from_slice(&size.to_le_bytes());
+    frame.extend_from_slice(&((size << 3) | 1).to_le_bytes()[..3]);
+    frame.extend_from_slice(content);
+    frame
 }
 
 #[allow(clippy::unwrap_used, reason = "test fixture files must be readable")]

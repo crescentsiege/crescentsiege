@@ -99,7 +99,8 @@ There is no on-screen text field yet (specs/26); the console log stands in for i
   click point is its centre (click with it and compare the logged `position`).
 - **Clipboard (PLAT-050):** copy some text in another app, press F9: `[clipboard] pasted "..."`.
   Then paste in another app: `Crescent Siege clipboard test`.
-- **Headless (ARCH-002):** `cs-client --headless` exits 0 without opening a window.
+- **Headless (ARCH-002):** `cs-client --headless` exits 0 without opening a window when it reaches
+  login, or 3 when the start-up check stops it with its box (GST-006).
 
 ## Results
 

@@ -3,7 +3,8 @@
 # Windows build waits for it, so a Windows test failure stops that build; the Linux builds don't wait. The full gates
 # in ci.yml still run on the exact tree before a release is published, as docs/hosting.md describes.
 # The draft GitHub release holds the launcher downloads, the realm downloads (cs-pack, cs-server and the client
-# package, for people who run their own realm; see docs/hosting.md) and their SHA256SUMS. The folder packages stay
+# package, for people who run their own realm; see docs/hosting.md, and cs-playtest with the programs it runs; see
+# docs/playtest.md) and their SHA256SUMS. The folder packages stay
 # workflow artifacts. A maintainer reviews and publishes the draft.
 name: release
 on:
@@ -139,7 +140,8 @@ jobs:
             dist/client.${{ matrix.platform }}-*
             dist/launcher.${{ matrix.platform }}-*
           if-no-files-found: error
-      # cs-pack, cs-server and the client package on linux-x86-64; cs-pack and cs-server on linux-aarch64.
+      # cs-pack, cs-server, the client package and cs-playtest on linux-x86-64; cs-pack and cs-server on
+      # linux-aarch64.
       - name: Upload the realm downloads
         uses: actions/upload-artifact@v4
         with:
@@ -148,6 +150,7 @@ jobs:
             dist/CrescentSiege-*-cs-pack-*
             dist/CrescentSiege-*-cs-server-*
             dist/CrescentSiege-*-client-*
+            dist/CrescentSiege-*-cs-playtest-*
           if-no-files-found: error
 
   build-windows:
@@ -180,6 +183,7 @@ jobs:
             !dist/CrescentSiege-*-cs-pack-*
             !dist/CrescentSiege-*-cs-server-*
             !dist/CrescentSiege-*-client-*
+            !dist/CrescentSiege-*-cs-playtest-*
           if-no-files-found: error
       - name: Upload the folder packages
         uses: actions/upload-artifact@v4
@@ -197,6 +201,7 @@ jobs:
             dist/CrescentSiege-*-cs-pack-*
             dist/CrescentSiege-*-cs-server-*
             dist/CrescentSiege-*-client-*
+            dist/CrescentSiege-*-cs-playtest-*
           if-no-files-found: error
 
   draft:
@@ -230,7 +235,8 @@ jobs:
           names=(linux-x86-64.AppImage windows-x86-64.zip
             cs-pack-linux-x86-64.tar.gz cs-pack-linux-aarch64.tar.gz cs-pack-windows-x86-64.zip
             cs-server-linux-x86-64.tar.gz cs-server-linux-aarch64.tar.gz cs-server-windows-x86-64.zip
-            client-linux-x86-64.tar.gz client-windows-x86-64.zip)
+            client-linux-x86-64.tar.gz client-windows-x86-64.zip
+            cs-playtest-linux-x86-64.tar.gz cs-playtest-windows-x86-64.zip)
           expected=$(printf '%s\n' "${names[@]/#/CrescentSiege-$version-}" | LC_ALL=C sort)
           found=$(cd dist && find . -type f -printf '%P\n' | LC_ALL=C sort)
           if [[ $found != "$expected" ]]; then

@@ -729,3 +729,118 @@ fn q1556_iwn_008_profile_string_ids_resolve_through_the_catalog() {
         "[items.purse]"
     );
 }
+
+/// A context with numbers, booleans and lists of every kind ISV-081 compares.
+struct Mixed;
+
+impl Context for Mixed {
+    fn value(&self, key: &str) -> Option<Value<'_>> {
+        Some(match key {
+            "count" => Value::Int(5),
+            "neg" => Value::Int(-5),
+            "speed" => Value::Float(2.0),
+            "huge" => Value::Float(-1e39),
+            "edge" => Value::Float(-(2f64.powi(127))),
+            "off" => Value::Bool(false),
+            "on" => Value::Bool(true),
+            "short" => Value::List(vec![Value::Int(1)]),
+            "long" => Value::List(vec![Value::Int(2)]),
+            "flags" => Value::List(vec![Value::Name("no_trade")]),
+            "worn" => Value::Bool(true),
+            _ => return None,
+        })
+    }
+}
+
+fn mixed_fields(key: &str) -> Option<FieldKind> {
+    Some(match key {
+        "worn" => FieldKind::Bool,
+        "flags" => FieldKind::Flags,
+        "count" | "neg" | "speed" | "huge" | "edge" | "off" | "on" | "short" | "long" => FieldKind::Value,
+        _ => return None,
+    })
+}
+
+fn mixed(text: &str) -> bool {
+    Condition::parse(text, mixed_fields).unwrap().evaluate(&Mixed)
+}
+
+#[test]
+fn isv_081_flag_tests_need_the_named_flag_and_a_valid_name() {
+    assert!(mixed("flags has no_trade"));
+    assert!(!mixed("flags has no_service"));
+    assert!(!mixed("flags has _hidden"));
+    for invalid in ["flags has 9a", "flags has -a"] {
+        assert!(Condition::parse(invalid, mixed_fields).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn isv_081_comparisons_must_fit_the_field_type() {
+    for valid in [
+        "count overlaps 3",
+        "count overlaps speed",
+        "flags = [no_trade]",
+        "off = true",
+    ] {
+        assert!(Condition::parse(valid, mixed_fields).is_ok(), "{valid}");
+    }
+    for invalid in [
+        "worn < 1",
+        "count < true",
+        "count >= [1]",
+        "worn overlaps 3",
+        "count overlaps -1",
+        "worn = [true]",
+        "flags = no_trade",
+    ] {
+        assert!(Condition::parse(invalid, mixed_fields).is_err(), "{invalid}");
+    }
+    assert!(mixed("count overlaps 3"));
+    assert!(!mixed("count overlaps 2"));
+}
+
+#[test]
+fn isv_081_integers_and_floats_compare_by_exact_value() {
+    for (text, expected) in [
+        ("speed > 1.5", true),
+        ("speed < 1.5", false),
+        ("speed > 1", true),
+        ("speed < 3", true),
+        ("speed = 2", true),
+        ("count < 5.5", true),
+        ("count > 4.5", true),
+        ("count = 5.0", true),
+        ("count < 5.0", false),
+        ("count > 5.5", false),
+        ("neg > -5.5", true),
+        ("neg < -4.5", true),
+        ("neg = -5.0", true),
+        ("neg > -5.0", false),
+        ("count < 1e39", true),
+        ("huge < -170141183460469231731687303715884105728", true),
+        ("edge = -170141183460469231731687303715884105728", true),
+        ("edge < -170141183460469231731687303715884105727", true),
+    ] {
+        assert_eq!(mixed(text), expected, "{text}");
+    }
+}
+
+#[test]
+fn isv_081_booleans_and_lists_only_test_equality() {
+    for (text, expected) in [
+        ("off != on", true),
+        ("off = on", false),
+        ("off = false", true),
+        ("off < on", false),
+        ("on > off", false),
+        ("short != long", true),
+        ("short = long", false),
+        ("short < long", false),
+        ("long > short", false),
+        ("count != 4", true),
+        ("count != 5", false),
+    ] {
+        assert_eq!(mixed(text), expected, "{text}");
+    }
+}

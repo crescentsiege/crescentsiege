@@ -4,6 +4,12 @@ Format and public-interface changes (ARCH-012).
 
 ## Unreleased
 
+- Strings (STR-005A): sources may declare a key's arguments as `{ text = "…", args = ["name", …] }` (1 to 8
+  distinct placeholder names). `StringTable` gains `args`; compiled strings gain an optional trailing `ARGS`
+  section, written only when a key declares, so tables without declarations keep their bytes and format
+  version 1. New `CompiledTable::args`, `Catalog::args` (a key's declaration, which is the default language's
+  in every language, Q-1723), `format::is_placeholder_name` and `format::placeholders`; new `TableError::Args` and `ArgsError`.
+
 - Accept the viewport-scaled placement rule in window registries (LAY-041, Q-1537).
 
 - `zone_server::Weather::interval` is now `Option<[f32; 2]>`: `parse_world_weather` accepts a world weather

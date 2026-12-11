@@ -368,6 +368,40 @@ mod tests {
         assert!(joined.contains("item_log_to_time"), "{joined}");
     }
 
+    /// GM-012: a history prints at most `HISTORY_MAX_ROWS` rows and says when there were more: a
+    /// history of exactly that many is whole, one row more is cut.
+    #[test]
+    fn gm_012_a_history_is_cut_after_its_row_limit_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("realm.sqlite");
+        drop(SqliteStorage::open(&path, StorageConfig::default(), Arc::new(ManualClock::new(1))).unwrap());
+        let mut db = Connection::open(&path).unwrap();
+        let insert = |db: &mut Connection, from: i64, count: i64| {
+            let tx = db.transaction().unwrap();
+            {
+                let mut statement = tx
+                    .prepare(
+                        "INSERT INTO item_log (time, kind, to_character, to_name, zone, money)
+                         VALUES (?1, 'gm', 5, 'Ashen', 1, 1)",
+                    )
+                    .unwrap();
+                for time in from..from + count {
+                    statement.execute([time]).unwrap();
+                }
+            }
+            tx.commit().unwrap();
+        };
+        let limit = i64::from(HISTORY_MAX_ROWS);
+        insert(&mut db, 0, limit);
+        let (rows, more) = history_from(&db, CharId(5), &HistoryFilter::default()).unwrap();
+        assert_eq!((rows.len(), more), (HISTORY_MAX_ROWS as usize, false));
+        insert(&mut db, limit, 1);
+        let (rows, more) = history_from(&db, CharId(5), &HistoryFilter::default()).unwrap();
+        assert_eq!((rows.len(), more), (HISTORY_MAX_ROWS as usize, true));
+        // Oldest first: the row past the limit is the one left out.
+        assert_eq!(rows.last().map(|row| row.time), Some(limit - 1));
+    }
+
     /// GM-012: the history keeps both sides of a character's rows, oldest first, within the
     /// range and kinds asked, and prints item rows and money rows as ISV-110 records them.
     #[test]

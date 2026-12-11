@@ -41,7 +41,10 @@ use cs_ui::{
     placement::UiScale,
     tree::{ButtonVisual, UiNode},
 };
-use cs_world::effects::motion::Motion;
+use cs_world::effects::{
+    motion::Motion,
+    request::{Destination, EntityJoint},
+};
 
 const OWN: u32 = 17;
 const OTHER: u32 = 21;
@@ -1043,6 +1046,129 @@ fn isv_083_service_effect_skips_npcs_out_of_view_and_while_the_zone_loads() {
         .map(|(_, _, npc, id, _)| (npc, id))
         .collect();
     assert_eq!(ids, [(Some(arrived), 4245)]);
+}
+
+/// The HUD fixture with the profile's own events `parade` (by nation, joint 3) and `lantern` (at `highest`) beside
+/// the engine event `level_up`.
+fn event_effect_source() -> MemorySource {
+    fixture::source(fixture::HUD, false).unwrap().with(
+        "profile/effects.toml",
+        "[events.level_up]\nids = [70, 71]\nchoice = 'nation'\n\
+         [events.parade]\nids = [70, 71]\nchoice = 'nation'\njoint = 3\n\
+         [events.lantern]\nids = [72]\njoint = 'highest'\n",
+    )
+}
+
+/// The HUD effect requests taken from the session, as (source, destination, effect ID, motion).
+fn event_effects(session: &mut Session) -> Vec<(Option<EntityJoint>, Destination, u32, Motion)> {
+    session
+        .front()
+        .take_hud_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::Effect(effect) => {
+                Some((effect.source, effect.destination, effect.effect_id, effect.motion))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn event_effect(id: u32, event: &str) -> ServerMessage {
+    ServerMessage::EventEffect {
+        id,
+        event: event.to_owned(),
+    }
+}
+
+#[test]
+fn fxr_098_q_1718_event_effect_starts_a_bound_profile_event_on_the_entity() {
+    // OTHER is of nation 2, the own player of nation 1.
+    let script = reply(
+        WorldScript::new(OWN).at(0, spawn()),
+        34,
+        vec![
+            event_effect(OTHER, "parade"),
+            event_effect(OWN, "parade"),
+            event_effect(OTHER, "lantern"),
+        ],
+    );
+    let mut session = Session::new(&event_effect_source(), script);
+    session.trigger(34);
+    let at = |entity| EntityJoint { entity, joint: 3 };
+    assert_eq!(
+        event_effects(&mut session),
+        [
+            // The nation choice (nation − 1) and the event's joint, the entity as source and destination.
+            (
+                Some(at(OTHER)),
+                Destination::Entity(at(OTHER)),
+                71,
+                Motion::Unspecified
+            ),
+            (
+                Some(at(OWN)),
+                Destination::Entity(at(OWN)),
+                70,
+                Motion::Unspecified
+            ),
+            // `highest` is left for the effect runtime to resolve once the pose is loaded.
+            (None, Destination::HighestJoint(OTHER), 72, Motion::Unspecified),
+        ]
+    );
+}
+
+#[test]
+fn fxr_098_q_1718_event_effect_engine_unbound_unknown_and_loading_start_nothing() {
+    let script = reply(
+        WorldScript::new(OWN).at(0, spawn()),
+        35,
+        vec![
+            event_effect(OTHER, "level_up"),
+            event_effect(OTHER, "missing"),
+            event_effect(OTHER, "Parade"),
+            event_effect(999, "parade"),
+        ],
+    );
+    let arrived = OTHER + 1;
+    let mut arrival = spawn();
+    if let ServerMessage::EntitySpawn { id, .. } = &mut arrival {
+        *id = arrived;
+    }
+    let script = reply(
+        script,
+        36,
+        vec![
+            ServerMessage::ZoneChange {
+                zone: 15,
+                position: [6.0, 0.0, 1.0],
+                heading: 0.0,
+            },
+            arrival,
+            event_effect(arrived, "parade"),
+        ],
+    );
+    let script = reply(script, 37, vec![event_effect(arrived, "parade")]);
+    let mut session = Session::new(&event_effect_source(), script);
+    session.trigger(35);
+    // An engine event's name, an unbound name and an entity the client does not know start nothing.
+    assert!(event_effects(&mut session).is_empty());
+    session.trigger(36);
+    assert!(session.front().world_entities().unwrap().get(arrived).is_some());
+    // While the zone loads the event is dropped, not queued.
+    session.until(|front| {
+        front.screen() == Screen::World && front.world_entities().is_some_and(|store| !store.loading())
+    });
+    assert!(event_effects(&mut session).is_empty());
+    session.trigger(37);
+    let at = EntityJoint {
+        entity: arrived,
+        joint: 3,
+    };
+    assert_eq!(
+        event_effects(&mut session),
+        [(Some(at), Destination::Entity(at), 71, Motion::Unspecified)]
+    );
 }
 
 #[test]

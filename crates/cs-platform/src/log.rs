@@ -443,6 +443,9 @@ pub struct RotatingFileWriter {
     file: File,
     active_lock: File,
     retention_lock: File,
+    /// Parts this writer created and has not pruned yet. Nothing else writes them: another holder of one's lock is a
+    /// child process started while it was active, which keeps a copy of the lock until it execs.
+    owned: Vec<PathBuf>,
 }
 
 impl RotatingFileWriter {
@@ -489,7 +492,8 @@ impl RotatingFileWriter {
         retention_lock.lock()?;
         let logs = existing_logs(&dir, &prefix)?;
         let (file, active_lock, part) = Self::open_next(&dir, &stem, last_part(&logs, started))?;
-        let writer = Self {
+        let owned = vec![dir.join(part_file_name(&stem, part))];
+        let mut writer = Self {
             dir,
             prefix,
             started,
@@ -501,6 +505,7 @@ impl RotatingFileWriter {
             file,
             active_lock,
             retention_lock,
+            owned,
         };
         writer.prune(logs)?;
         writer.retention_lock.unlock()?;
@@ -559,7 +564,9 @@ impl RotatingFileWriter {
         }
     }
 
-    fn prune(&self, mut logs: Vec<LogFile>) -> io::Result<()> {
+    /// Removes the oldest files beyond `max_files`. A part whose lock another holder keeps is skipped, as another
+    /// process may still be writing it, unless this writer created it (see `owned`).
+    fn prune(&mut self, mut logs: Vec<LogFile>) -> io::Result<()> {
         // The directory was read before creating the part, which always gets a slot.
         logs.sort_unstable();
         for old in logs.into_iter().rev().skip(self.max_files - 1) {
@@ -567,7 +574,12 @@ impl RotatingFileWriter {
                 continue;
             };
             let lock_path = self.dir.join(format!(".{name}.lock"));
-            match OpenOptions::new().read(true).write(true).open(&lock_path) {
+            let owned = self.owned.iter().position(|path| *path == old.path);
+            let lock = match owned {
+                Some(_) => Err(io::Error::from(io::ErrorKind::NotFound)),
+                None => OpenOptions::new().read(true).write(true).open(&lock_path),
+            };
+            match lock {
                 Ok(lock) => match lock.try_lock() {
                     // Another process may still be writing an earlier session.
                     Err(std::fs::TryLockError::WouldBlock) => continue,
@@ -584,6 +596,9 @@ impl RotatingFileWriter {
                     Err(err) => return Err(err),
                 }
             }
+            if let Some(index) = owned {
+                self.owned.swap_remove(index);
+            }
         }
         Ok(())
     }
@@ -599,6 +614,7 @@ impl RotatingFileWriter {
             self.file = file;
             self.active_lock = active_lock;
             self.part = part;
+            self.owned.push(self.active_path());
             self.current_size = 0;
             self.prune(logs)
         })();
@@ -1535,5 +1551,44 @@ mod tests {
         );
         assert_eq!(guard.recent_lines().len(), 51);
         assert_eq!(guard.dropped_lines(), 0);
+    }
+
+    /// PLAT-060: a child process started while a part is active keeps a copy of the part's lock until it execs.
+    /// Rotation still prunes the parts this writer created, so retention never keeps an extra file; a part locked
+    /// by another writer is still kept.
+    #[test]
+    fn plat_060_rotation_prunes_its_own_parts_while_copies_of_their_locks_are_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = || -> Vec<String> {
+            let mut names: Vec<String> = existing_logs(dir.path(), "child")
+                .unwrap()
+                .into_iter()
+                .map(|log| log.path.file_name().unwrap().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        let started = OffsetDateTime::from_unix_timestamp(1_796_000_000).unwrap();
+        let mut writer = RotatingFileWriter::new_at(dir.path(), "child", 4, 2, started).unwrap();
+        let stem = writer.stem.clone();
+        writer.write_record(b"abcd").unwrap();
+        // Copies of every part's lock, as children started while each part was active and not yet exec'd hold.
+        let mut inherited = Vec::new();
+        for part in 2..=5 {
+            inherited.push(writer.active_lock.try_clone().unwrap());
+            // The part is full: the next record rotates.
+            writer.write_record(b"efgh").unwrap();
+            assert_eq!(writer.part, part);
+            assert!(names().len() <= 2, "part {part}: {:?}", names());
+        }
+        assert_eq!(names(), [format!("{stem}-4.log"), format!("{stem}-5.log")]);
+        assert_eq!(writer.owned.len(), 2);
+
+        // An earlier writer's live part, its lock held by that writer, is still kept.
+        let earlier = OffsetDateTime::from_unix_timestamp(1_795_000_000).unwrap();
+        let other = RotatingFileWriter::new_at(dir.path(), "child", 4, 2, earlier).unwrap();
+        writer.write_record(b"ijkl").unwrap();
+        assert!(other.active_path().exists(), "{:?}", names());
+        drop((other, inherited));
     }
 }

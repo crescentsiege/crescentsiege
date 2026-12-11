@@ -19,5 +19,13 @@ fuzz_target!(|bytes: &[u8]| {
                 .iter()
                 .map(|(id, text)| (id.as_str(), text.as_str())))
         );
+        for (id, _) in decoded.entries() {
+            assert_eq!(
+                decoded.args(id),
+                table
+                    .args(id)
+                    .map(|names| names.iter().map(String::as_str).collect())
+            );
+        }
     }
 });

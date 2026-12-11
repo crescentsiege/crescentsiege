@@ -375,6 +375,43 @@ fn gm_012_bans_and_unbans_are_kept_in_the_ban_history() {
     assert!(matches!(missing, StorageError::AccountNotFound), "{missing:?}");
 }
 
+/// GM-012, ACC-006: a moderation ban's reason is held to the storage's `max_ban_reason_bytes`, as
+/// `ban_account` holds it; a longer one is refused and leaves no ban and no history row.
+#[test]
+fn gm_012_a_ban_reason_is_held_to_the_storages_ban_reason_limit() {
+    let mut config = StorageConfig::default();
+    config.limits.max_ban_reason_bytes = 8;
+    let store = SqliteStorage::open_in_memory(config, Arc::new(ManualClock::new(5_000))).unwrap();
+    let rowdy = account(&store, "Rowdy");
+    let ban = |reason: &str| Action::Ban {
+        account: rowdy,
+        stamp: stamp(4_000, "operator"),
+        until: None,
+        reason: Some(reason.to_owned()),
+    };
+    let refused = store
+        .world_request(&WorldRequest::Moderation(Request {
+            world: WORLD,
+            action: ban("123456789"),
+        }))
+        .unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            StorageError::InputTooLarge {
+                field: "ban_reason",
+                actual: 9,
+                max: 8
+            }
+        ),
+        "{refused:?}"
+    );
+    assert!(store.get_account_by_id(rowdy).unwrap().unwrap().ban.is_none());
+    assert!(history(&store).is_empty());
+    assert!(matches!(run(&store, WORLD, ban("12345678")), Response::Ok));
+    assert_eq!(history(&store).len(), 1);
+}
+
 /// ARCH-093, GM-012: a database of the previous schema upgrades with its banned accounts in
 /// the ban history (time and author unknown), its detentions and reports kept, and the item
 /// log's per-character indexes replaced by per-character time indexes (ISV-120).

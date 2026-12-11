@@ -9,6 +9,7 @@
 //! client never calls [`run`].
 
 mod cursor;
+mod hold;
 mod mode;
 mod relative_cursor;
 mod runner;
@@ -25,7 +26,7 @@ use crate::input::{InputEvent, InputSettings};
 
 pub use cursor::{
     CursorGrab, CursorHandle, CursorImage, CursorMode, CursorShape, DragMotion, MAX_CURSOR_SIZE,
-    MAX_ICON_SIZE, RgbaImage, grab_fallbacks,
+    MAX_ICON_SIZE, RgbaImage, grab_fallbacks, raw_drag_motion,
 };
 pub use mode::{
     DisplayCapabilities, ModePlan, ModeWarning, MonitorChoice, MonitorInfo, PixelRect, PixelSize,

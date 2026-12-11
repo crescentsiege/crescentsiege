@@ -523,6 +523,13 @@ mod tests {
 
     /// A compiled folder view with `raw/a.txt`.
     fn folder_view() -> Resolver {
+        let (manifest, hash) = folder_manifest();
+        let bytes = BTreeMap::from([(id("raw/a.txt"), b"first".to_vec())]);
+        Resolver::from_memory(manifest, hash, bytes, &supported()).unwrap()
+    }
+
+    /// The manifest of a compiled folder package with `raw/a.txt` (`first`).
+    fn folder_manifest() -> (PackageManifest, BlobHash) {
         let limits = Limits::default();
         let mut builder =
             PackageBuilder::in_memory(&limits, "test.folder".parse().unwrap(), Version::new(1, 0, 0));
@@ -536,9 +543,7 @@ mod tests {
                 already_compressed: false,
             })
             .unwrap();
-        let (manifest, hash) = builder.build_manifest().unwrap();
-        let bytes = BTreeMap::from([(id("raw/a.txt"), b"first".to_vec())]);
-        Resolver::from_memory(manifest, hash, bytes, &supported()).unwrap()
+        builder.build_manifest().unwrap()
     }
 
     fn entry(asset: &str, bytes: &[u8]) -> AssetEntry {
@@ -596,5 +601,29 @@ mod tests {
             mismatched,
             Some(Err(VerifyReleaseError::FolderAssetBytes(_)))
         ));
+    }
+
+    /// PKG-080: a compiled folder package's bytes must match each entry's size and hash. Bytes of the right length
+    /// with another hash, of another length, or missing are refused.
+    #[test]
+    fn pkg_080_from_memory_refuses_bytes_that_disagree_with_their_entry() {
+        for bytes in [
+            Some(b"fir5t".as_slice()),
+            Some(b"first!".as_slice()),
+            Some(b"firs".as_slice()),
+            None,
+        ] {
+            let (manifest, hash) = folder_manifest();
+            let map = bytes.map_or_else(BTreeMap::new, |bytes| {
+                BTreeMap::from([(id("raw/a.txt"), bytes.to_vec())])
+            });
+            assert!(
+                matches!(
+                    Resolver::from_memory(manifest, hash, map, &supported()),
+                    Err(VerifyReleaseError::FolderAssetBytes(asset)) if asset == id("raw/a.txt")
+                ),
+                "{bytes:?}"
+            );
+        }
     }
 }

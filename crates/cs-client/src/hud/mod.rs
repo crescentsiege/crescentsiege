@@ -1,5 +1,6 @@
 //! Profile-driven world HUD built on the M4 window manager and controls.
 
+pub(crate) mod arguments;
 mod balloons;
 mod bars;
 pub(crate) mod chat;
@@ -171,34 +172,32 @@ impl<'a> Text<'a> {
         )
     }
 
+    /// STR-012 with specs/32 `Args` (Q-1721): the i-th value fills the i-th argument name the key declares
+    /// ([`arguments::Positional`]).
     pub(crate) fn positional(self, id: &StringId, args: &[String]) -> String {
         let resolved = self.catalog.resolve(self.language, id.as_str());
-        let mut names = BTreeMap::new();
-        let mut next = args.iter();
+        let mut values = arguments::Positional::new(self.profile, self.catalog, id.as_str(), args);
         Formatter::new(resolved.language).format(&resolved.text, |name| {
-            names
-                .entry(name.to_owned())
-                .or_insert_with(|| next.next())
+            values
+                .get(name)
                 .map(|value| Value::Text(self.catalog.argument(self.language, value)))
         })
     }
 
     /// HUD-131 (Q-1019): a notice with both a template and literal text fills the template's `{text}` from the
     /// literal (which is never parsed); a template without `{text}` is followed by the literal on its own line.
-    /// The other placeholders take the positional arguments in order, as `positional` does.
+    /// The other placeholders take the positional arguments as `positional` does.
     pub(crate) fn with_literal(self, id: &StringId, args: &[String], literal: &str) -> String {
         let resolved = self.catalog.resolve(self.language, id.as_str());
-        let mut names = BTreeMap::new();
-        let mut next = args.iter();
+        let mut values = arguments::Positional::new(self.profile, self.catalog, id.as_str(), args);
         let mut used = false;
         let text = Formatter::new(resolved.language).format(&resolved.text, |name| {
             if name == "text" {
                 used = true;
                 return Some(Value::Text(literal));
             }
-            names
-                .entry(name.to_owned())
-                .or_insert_with(|| next.next())
+            values
+                .get(name)
                 .map(|value| Value::Text(self.catalog.argument(self.language, value)))
         });
         if used { text } else { format!("{text}\n{literal}") }
@@ -799,6 +798,7 @@ impl Hud {
                     }));
                 }
             }
+            ServerMessage::EventEffect { id, event } => self.event_effect(entities, *id, event),
             ServerMessage::MoneyBonus { id, times } => {
                 use crate::m10::town::row_int;
                 if Some(*id) == entities.own() {
@@ -1052,6 +1052,30 @@ impl Hud {
                 .request(event, endpoint, Some(0), &mut self.effect_random)
         }) {
             self.events.push(Event::Effect(request));
+        }
+    }
+
+    /// FXR-098 (Q-1714, Q-1718): `EventEffect` plays a profile's own event on the entity, with the event's choice
+    /// (the entity's nation − 1 for `nation`, the client generator for `random`) and joint, the entity as source
+    /// and destination. The request starts as the engine events' do, so one at `highest` waits for the entity's
+    /// pose. An entity not in view, a zone still loading (`entering`, `zone_loading`, as for ISV-083), or an
+    /// engine event's name or an unbound one starts nothing.
+    fn event_effect(&mut self, entities: &EntityStore, id: EntityId, event: &str) {
+        if entities.loading() {
+            tracing::debug!(id, event, "event effect while the zone loads; not started");
+            return;
+        }
+        let Some(entity) = entities.get(id).filter(|entity| subject_visible(entity)) else {
+            tracing::debug!(id, event, "event effect for an entity not in view; not started");
+            return;
+        };
+        let index = usize::from(entity.nation.saturating_sub(1));
+        match self
+            .bindings
+            .action_request(event, id, Some(index), &mut self.effect_random)
+        {
+            Some(request) => self.events.push(Event::Effect(request)),
+            None => tracing::debug!(id, event, "event effect names no profile event; not started"),
         }
     }
 

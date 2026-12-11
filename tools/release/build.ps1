@@ -6,13 +6,14 @@ Builds the Windows release files: tools/release/build.ps1 windows-x86-64 [-Out D
 The Windows counterpart of tools/release/build.sh. On Windows x86-64 it writes to DIR:
   client.windows-x86-64\ and launcher.windows-x86-64\, the OPS-013 folder packages, and a .zip of each;
   CrescentSiege-<version>-windows-x86-64.zip, the player download, with cs-launcher.exe;
-  CrescentSiege-<version>-cs-pack-windows-x86-64.zip, -cs-server-windows-x86-64.zip and
-  -client-windows-x86-64.zip, the realm downloads.
+  CrescentSiege-<version>-cs-pack-windows-x86-64.zip, -cs-server-windows-x86-64.zip,
+  -client-windows-x86-64.zip and -cs-playtest-windows-x86-64.zip, the realm downloads.
 
 The realm downloads are for people who run their own realm from the release (docs/hosting.md, "Run your own
 realm from release binaries"), as in build.sh. Each one has a folder of the archive's own name at its root,
-holding the program (or, for -client-, the client.windows-x86-64 folder package unchanged), LICENSE-APACHE,
-LICENSE-MIT and a README.txt made from tools/release/README.<tool>.txt.
+holding the program (or, for -client-, the client.windows-x86-64 folder package unchanged; for -cs-playtest-,
+cs-playtest.exe with the cs-server.exe, cs-pack.exe, cs-client.exe and cs-launcher.exe it runs,
+docs/playtest.md), LICENSE-APACHE, LICENSE-MIT and a README.txt made from tools/release/README.<tool>.txt.
 
 The version is the crate version shared by cs-client, cs-launcher, cs-pack and cs-server (cargo metadata).
 Before building anything, the script fails unless that version is newer than the last published one in
@@ -125,12 +126,13 @@ if ($hasUrl) {
 }
 
 Invoke-Native cargo @('build', '--release', '--locked', '-p', 'cs-client', '-p', 'cs-launcher', '-p', 'cs-pack',
-    '-p', 'cs-server')
+    '-p', 'cs-server', '-p', 'cs-playtest')
 
 $client = "client.$Platform"
 $launcher = "launcher.$Platform"
 $download = "CrescentSiege-$version-$Platform.zip"
-$realmDownloads = @('cs-pack', 'cs-server', 'client' | ForEach-Object { "CrescentSiege-$version-$_-$Platform.zip" })
+$realmDownloads = @('cs-pack', 'cs-server', 'client', 'cs-playtest' |
+        ForEach-Object { "CrescentSiege-$version-$_-$Platform.zip" })
 $outputs = @($client, $launcher, "$client-$version.zip", "$launcher-$version.zip", $download, 'SHA256SUMS') + $realmDownloads
 foreach ($item in $outputs) {
     $path = Join-Path $Out $item
@@ -196,6 +198,11 @@ try {
     New-RealmDownload 'cs-server' @((Join-Path $bin 'cs-server.exe'), (Join-Path $root 'deploy/server.example.toml'))
     # The same client package as client.<platform>-<version>.zip, for a realm's own build host.
     New-RealmDownload 'client' @($clientDir)
+    # The local playtest from a release (docs/playtest.md): cs-playtest.exe uses the four programs beside it as
+    # they are. It reads nothing else from the engine tree: its server configuration is built in.
+    New-RealmDownload 'cs-playtest' @((Join-Path $bin 'cs-playtest.exe'), (Join-Path $bin 'cs-server.exe'),
+        (Join-Path $bin 'cs-pack.exe'), (Join-Path $clientDir 'bin\cs-client.exe'),
+        (Join-Path $launcherDir 'cs-launcher.exe'))
 } finally {
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 }

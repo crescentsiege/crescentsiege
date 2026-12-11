@@ -434,14 +434,16 @@ impl FrontRuntime {
             return;
         }
         let resolved = self.content.strings.resolve(&self.options.language, id.as_str());
-        // The wire carries positional values. Assign each distinct placeholder its first
-        // occurrence in the resolved template, so repeated names reuse the same value.
-        let mut names = BTreeMap::new();
-        let mut next = args.iter();
+        // The wire carries positional values, bound to the names the key declares (Q-1721).
+        let mut values = crate::hud::arguments::Positional::new(
+            &self.content.profile,
+            &self.content.strings,
+            id.as_str(),
+            args,
+        );
         let text = Formatter::new(resolved.language).format(&resolved.text, |name| {
-            names
-                .entry(name.to_owned())
-                .or_insert_with(|| next.next())
+            values
+                .get(name)
                 .map(|value| Value::Text(self.content.strings.argument(&self.options.language, value)))
         });
         if style == SystemMessageStyle::Box {

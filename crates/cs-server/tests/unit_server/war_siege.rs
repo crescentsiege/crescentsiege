@@ -565,6 +565,29 @@ async fn war_100_to_104_106_registration_siege_ownership_and_administration() {
         monument_flags(m, monument, MONUMENT_MASK)
     })
     .await;
+    // WAR-102, Q-1721: the siege's `capture` notice ends with the holder's `{clan}`, in the
+    // announcement's declared order (the objective row has no name).
+    let S::Notice(capture) = next(
+        &mut gm,
+        |m| matches!(m, S::Notice(notice) if notice.text.as_deref() == Some("war.castle_capture")),
+    )
+    .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        capture.args,
+        declared_args::args(
+            declared_args::war("capture"),
+            &[
+                ("clan", "Falcons"),
+                ("count", "1"),
+                ("objective", ""),
+                ("nation", "1"),
+                ("war", "@war.siege"),
+            ]
+        )
+    );
     assert!(gm_reply(&mut gm, "war close 7").await.ok);
     for bot in [&mut winner, &mut owner, &mut guardmate] {
         ticking(&social, bot, |m| monument_flags(m, monument, 0)).await;

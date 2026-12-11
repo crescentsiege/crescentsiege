@@ -121,6 +121,36 @@ pub fn validate(template: &str) -> Result<(), SyntaxError> {
     Ok(())
 }
 
+/// The rule for a placeholder's name: it starts with an ASCII letter or `_`, and its dot-separated segments are
+/// nonempty runs of ASCII letters, digits and `_`. STR-005A argument declarations use the same rule.
+pub fn is_placeholder_name(name: &str) -> bool {
+    name.bytes()
+        .next()
+        .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+        && name.split('.').all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        })
+}
+
+/// The names of a template's well-formed placeholders, in order of appearance and with repeats. Malformed
+/// fragments, which render as text, name nothing.
+pub fn placeholders(template: &str) -> impl Iterator<Item = &str> {
+    let mut remaining = template;
+    std::iter::from_fn(move || {
+        while !remaining.is_empty() {
+            let (token, rest) = next(remaining);
+            remaining = rest;
+            if let Token::Slot(_, slot) = token {
+                return Some(slot.name);
+            }
+        }
+        None
+    })
+}
+
 fn next(input: &str) -> (Token<'_>, &str) {
     if let Some(rest) = input.strip_prefix("{{") {
         return (Token::Brace("{"), rest);
@@ -167,17 +197,7 @@ fn parse_slot(inner: &str) -> Option<Slot<'_>> {
     let (name, format) = inner
         .split_once(':')
         .map_or((inner, None), |(name, format)| (name, Some(format)));
-    if !name
-        .bytes()
-        .next()
-        .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
-        || !name.split('.').all(|segment| {
-            !segment.is_empty()
-                && segment
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-        })
-    {
+    if !is_placeholder_name(name) {
         return None;
     }
     let spec = match format {
@@ -691,6 +711,24 @@ mod tests {
     }
 
     // STR-010's `int:0N` (Q-1570): at least N digits, in the language's digits, never grouped.
+    #[test] // STR-005A: declarations and templates share one name rule; placeholders come in order of appearance.
+    fn str_005a_placeholder_names_follow_the_formatter_rule() {
+        for name in ["a", "_", "Name", "war_2", "item.name", "_a.b9"] {
+            assert!(is_placeholder_name(name), "{name}");
+            let template = format!("{{{name}}}");
+            assert_eq!(placeholders(&template).collect::<Vec<_>>(), [name]);
+        }
+        for name in ["", "1st", "a b", "a..b", "a.", ".a", "a-b", "é", "a:int", "{a}"] {
+            assert!(!is_placeholder_name(name), "{name}");
+        }
+        let template = "{{x}} {b:int} {a} {b} {c:plural:one=# {{d}}|other=#} {bad {e:time} {1x} }";
+        assert_eq!(
+            placeholders(template).collect::<Vec<_>>(),
+            ["b", "a", "b", "c", "e"]
+        );
+        assert_eq!(placeholders("no slots {{here}}").count(), 0);
+    }
+
     #[test]
     fn t_str_02_padded_int() {
         let en = Formatter::new("en");

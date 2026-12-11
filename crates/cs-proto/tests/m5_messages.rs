@@ -395,6 +395,10 @@ fn server_messages(sample: Sample, character: char, number: f32) -> Vec<ServerMe
             id,
             times: sample.number(2, 10_000) as u16,
         }),
+        ServerMessage::EventEffect(EventEffect {
+            id,
+            event: sample.text(64, character),
+        }),
         ServerMessage::ChatReceive(ChatReceive {
             channel: channel(sample),
             from_id: sample.present().then_some(id),
@@ -580,7 +584,7 @@ fn t_msg_04_all_ids_and_states_and_ses_030_transitions() {
             0x020c => Some(in_world),
             0x020d => Some(in_world),
             0x0504 | 0x0505 | 0x0507 | 0x0509 => Some(server_world),
-            0x0302..=0x030a | 0x030d | 0x030e | 0x0310 | 0x0311 | 0x0402..=0x0404 | 0x0602 => {
+            0x0302..=0x030a | 0x030d | 0x030e | 0x0310 | 0x0311 | 0x0312 | 0x0402..=0x0404 | 0x0602 => {
                 Some(server_world)
             }
             0x0701 | 0x0702 | 0x0707 | 0x0710 | 0x0712 | 0x0714 | 0x0715 | 0x0720 | 0x0722 | 0x0725
@@ -1428,4 +1432,61 @@ fn msg_001_create_character_summary_is_present_exactly_on_success() {
             value: 5
         },
     );
+}
+
+/// MSG-001, NQS-022, FXR-098 (Q-1718): `EventEffect` is 0x0312, server to client, reliable, in the world
+/// states (`in_world`, `entering`, `zone_loading`) and refused in every other state; its body is the
+/// entity's `EntityId` (u32 LE) then the event name as a `string<64>` (u16 LE length, then the bytes). The
+/// named fuzz seed decodes to it and re-encodes byte for byte; a cut body, a trailing byte and a 65-byte
+/// name fail.
+#[test]
+fn q_1718_event_effect_wire_shape_states_seed_and_bounds() {
+    use SessionState::*;
+    let message = ServerMessage::EventEffect(EventEffect {
+        id: 7,
+        event: "procession".to_owned(),
+    });
+    assert_eq!(message.id(), 0x0312);
+    let body = message.encode(0).unwrap();
+    assert_eq!(body, [&[7, 0, 0, 0, 10, 0][..], b"procession"].concat());
+    assert_eq!(message.max_body_len(), 4 + 2 + 64);
+    let info = server_message_info(0x0312).unwrap();
+    assert_eq!(info.name, "EventEffect");
+    assert!(info.reliable);
+    assert_eq!(info.states, &[InWorld, Entering, ZoneLoading]);
+    assert!(client_message_info(0x0312).is_none());
+
+    let seed = include_bytes!("../fuzz/corpus/message_decode/q1718_0312_event_effect");
+    let [id_lo, id_hi, 0, 0, seed_body @ ..] = seed.as_slice() else {
+        panic!("invalid seed header");
+    };
+    assert_eq!(u16::from_le_bytes([*id_lo, *id_hi]), 0x0312);
+    assert_eq!(seed_body, body.as_slice());
+    assert_eq!(ServerMessage::decode(0x0312, seed_body, 0).unwrap(), message);
+
+    for end in 0..body.len() {
+        assert!(ServerMessage::decode(0x0312, &body[..end], 0).is_err());
+    }
+    let mut oversized = body;
+    oversized.push(0);
+    assert!(matches!(
+        ServerMessage::decode(0x0312, &oversized, 0).unwrap_err().reason,
+        WireError::TrailingBytes { .. }
+    ));
+    let longest = ServerMessage::EventEffect(EventEffect {
+        id: 7,
+        event: "e".repeat(64),
+    });
+    assert_eq!(
+        ServerMessage::decode(0x0312, &longest.encode(0).unwrap(), 0).unwrap(),
+        longest
+    );
+    let too_long = ServerMessage::EventEffect(EventEffect {
+        id: 7,
+        event: "e".repeat(65),
+    });
+    assert!(too_long.encode(0).is_err());
+    let mut wire = vec![7, 0, 0, 0, 65, 0];
+    wire.extend(b"e".repeat(65));
+    assert!(ServerMessage::decode(0x0312, &wire, 0).is_err());
 }

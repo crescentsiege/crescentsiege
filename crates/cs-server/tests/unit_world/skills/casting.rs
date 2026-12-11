@@ -404,6 +404,63 @@ async fn sks_035_036_interruptions_and_fire_recheck() {
     a.server.shutdown().await.unwrap();
 }
 
+/// SKS-035: a strike that kills the caster ends its main cast as `died`, not `hit`; the hit roll
+/// is only made for a target the strike leaves alive.
+#[tokio::test]
+async fn sks_035_a_killing_strike_interrupts_the_cast_as_died() {
+    let _timed = Timed::start("sks_035_killing_strike");
+    let mut a = Arena::with_rules(
+        1,
+        false,
+        false,
+        false,
+        "rules.damage = function() return {hp = 100, mp = 0, attacker_hp = 0, attacker_mp = 0, stun = 0} end",
+        "",
+    )
+    .await;
+    a.caster.skill_cast(request(9, Some(a.npc), None)).unwrap();
+    let dying = start(&mut a.caster, 9).await;
+    a.command(Command::Strike {
+        attacker: a.npc,
+        target: a.owner,
+    })
+    .await;
+    interrupted(&mut a.caster, dying.cast, SkillInterruptedReason::Died).await;
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-035 `hit` under the default `skills.interrupt_on` (Q-1605): a monster strike that takes
+/// no hp does not roll the hit interruption, even on a cast with `cast_keep` 0.
+#[tokio::test]
+async fn sks_035_q_1605_a_strike_for_no_hp_does_not_interrupt_by_default() {
+    let _timed = Timed::start("sks_035_no_hp");
+    let mut a = Arena::with_rules(
+        1,
+        false,
+        false,
+        false,
+        r#"
+rules.hit_chance = function() return "miss" end
+rules.damage = function() return {hp = 0, mp = 0, attacker_hp = 0, attacker_mp = 0, stun = 0} end
+"#,
+        "",
+    )
+    .await;
+    let cast = own_start(&mut a, 9).await;
+    a.command(Command::Strike {
+        attacker: a.npc,
+        target: a.owner,
+    })
+    .await;
+    assert_eq!(interruptions(&mut a, cast).await, []);
+    a.caster.skill_cancel().unwrap();
+    assert_eq!(
+        interruptions(&mut a, cast).await,
+        [SkillInterruptedReason::Cancelled]
+    );
+    a.server.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn sks_035_silence_status_interrupts_without_cost_or_cooldown() {
     let _timed = Timed::start("sks_035_silence");

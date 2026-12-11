@@ -11,6 +11,7 @@ fn t_lay_01_and_t_str_01_format_modules_compile() {
         language: "en".into(),
         namespace: "ui".into(),
         entries: [(id.clone(), "Test".into())].into(),
+        args: Default::default(),
     };
     let root = layout::LayoutNode {
         kind: layout::NodeKind::Static,

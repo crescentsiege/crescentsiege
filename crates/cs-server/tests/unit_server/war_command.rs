@@ -175,9 +175,17 @@ async fn war_030_031_034_ranked_chiefs_command_chat_audiences_and_demotion() {
         let S::Notice(notice) = next(&mut first, |m| is_notice(m, "war.appointed")).await else {
             unreachable!()
         };
+        // Q-1721: `commanders`' declared order (WAR-110).
         assert_eq!(
             notice.args,
-            ["@war.example", "@nation.one", "Amber First, Birch Second"]
+            declared_args::args(
+                declared_args::war("commanders"),
+                &[
+                    ("list", "Amber First, Birch Second"),
+                    ("nation", "@nation.one"),
+                    ("war", "@war.example"),
+                ]
+            )
         );
 
         // WAR-031: only commanders speak on the channel; the audience decides who hears.
@@ -259,7 +267,19 @@ async fn war_030_032_034_timed_appointment_death_transfer_and_restart() {
     let S::Notice(notice) = next(&mut chief, |m| is_notice(m, "war.commander_killed")).await else {
         unreachable!()
     };
-    assert_eq!(notice.args, ["@war.example", "@nation.one", "Amber", "First"]);
+    // Q-1721: `commander_killed`'s declared order (WAR-110).
+    assert_eq!(
+        notice.args,
+        declared_args::args(
+            declared_args::war("commander_killed"),
+            &[
+                ("name", "First"),
+                ("clan", "Amber"),
+                ("nation", "@nation.one"),
+                ("war", "@war.example"),
+            ]
+        )
+    );
     let clans = world.server().clans(WORLD).unwrap();
     assert_eq!(clans.membership(first).unwrap().duty, 1);
 

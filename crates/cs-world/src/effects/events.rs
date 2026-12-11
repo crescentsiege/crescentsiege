@@ -2,7 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use cs_profile::{Profile, ProfileValue, engine::effects::EVENTS};
+use cs_profile::{
+    Profile, ProfileValue,
+    engine::effects::{EVENTS, profile_events},
+};
 
 use super::motion::Motion;
 use super::random::Pcg32;
@@ -38,50 +41,35 @@ impl EventJoint {
     }
 }
 
-/// Presentation-event bindings for the engine events registered in the profile.
+/// Presentation-event bindings (FXR-098): the engine events registered in the profile, which only the engine
+/// starts, and the profile's own events (Q-1714), which only the server's `effect` event action starts.
 #[derive(Debug, Default)]
-pub struct EventTable(BTreeMap<&'static str, Binding>);
+pub struct EventTable {
+    engine: BTreeMap<&'static str, Binding>,
+    profile: BTreeMap<String, Binding>,
+}
 
 impl EventTable {
     pub fn from_profile(profile: &Profile) -> Self {
-        let mut bindings = BTreeMap::new();
-        for name in EVENTS {
-            let Some(values) = profile.list(&format!("effects.events.{name}.ids")) else {
-                continue;
-            };
-            let ids: Vec<_> = values.iter().filter_map(as_u32).collect();
-            if ids.is_empty() {
-                continue;
-            }
-            let choice = match profile.str(&format!("effects.events.{name}.choice")) {
-                Some("nation") => Choice::Nation,
-                Some("random") => Choice::Random,
-                _ => Choice::First,
-            };
-            let key = format!("effects.events.{name}.joint");
-            let joint = if profile.str(&key) == Some("highest") {
-                EventJoint::Highest
-            } else {
-                EventJoint::Index(profile.int(&key).unwrap_or(-1) as i16)
-            };
-            bindings.insert(name, Binding { ids, choice, joint });
+        Self {
+            engine: EVENTS
+                .into_iter()
+                .filter_map(|name| Some((name, Binding::from_profile(profile, name)?)))
+                .collect(),
+            profile: profile_events(profile)
+                .filter_map(|name| Some((name.to_owned(), Binding::from_profile(profile, name)?)))
+                .collect(),
         }
-        Self(bindings)
     }
 
-    /// Selects an effect ID. Pass the zero-based nation index, using the owner's index for
+    /// Selects an effect ID for an engine event. Pass the zero-based nation index, using the owner's index for
     /// `familiar_level_up`. Use the client runtime's presentation stream for random choices.
     pub fn choose(&self, event: &str, nation_index: Option<usize>, random: &mut Pcg32) -> Option<u32> {
-        let binding = self.0.get(event)?;
-        let index = match binding.choice {
-            Choice::First => 0,
-            Choice::Nation => nation_index.unwrap_or(0),
-            Choice::Random => random.integer(binding.ids.len() as u32) as usize,
-        };
-        binding.ids.get(index).or_else(|| binding.ids.first()).copied()
+        self.engine.get(event)?.choose(nation_index, random)
     }
 
-    /// Builds a request with profile-selected motion at an entity or point. Pass the strike point for hit and critical events.
+    /// Builds a request for an engine event with profile-selected motion at an entity or point. Pass the strike
+    /// point for hit and critical events.
     pub fn request(
         &self,
         event: &str,
@@ -89,8 +77,75 @@ impl EventTable {
         nation_index: Option<usize>,
         random: &mut Pcg32,
     ) -> Option<EffectRequest> {
+        let motion = if matches!(event, "level_up" | "respawn" | "familiar_level_up") {
+            Motion::Fixed
+        } else {
+            Motion::Unspecified
+        };
+        self.engine
+            .get(event)?
+            .request(destination, motion, nation_index, random)
+    }
+
+    /// Builds the request for an event the server's `effect` event action names on an entity (FXR-098,
+    /// Q-1714): only a profile's own event starts, with the entity as source and destination at the event's
+    /// joint and the profile's motion binding for the chosen effect. An engine event's name or an unbound
+    /// name starts nothing. Pass the entity's zero-based nation index for the `nation` choice.
+    pub fn action_request(
+        &self,
+        event: &str,
+        entity: u32,
+        nation_index: Option<usize>,
+        random: &mut Pcg32,
+    ) -> Option<EffectRequest> {
+        self.profile.get(event)?.request(
+            Destination::Entity(EntityJoint { entity, joint: -1 }),
+            Motion::Unspecified,
+            nation_index,
+            random,
+        )
+    }
+}
+
+impl Binding {
+    fn from_profile(profile: &Profile, name: &str) -> Option<Self> {
+        let values = profile.list(&format!("effects.events.{name}.ids"))?;
+        let ids: Vec<_> = values.iter().filter_map(as_u32).collect();
+        if ids.is_empty() {
+            return None;
+        }
+        let choice = match profile.str(&format!("effects.events.{name}.choice")) {
+            Some("nation") => Choice::Nation,
+            Some("random") => Choice::Random,
+            _ => Choice::First,
+        };
+        let key = format!("effects.events.{name}.joint");
+        let joint = if profile.str(&key) == Some("highest") {
+            EventJoint::Highest
+        } else {
+            EventJoint::Index(profile.int(&key).unwrap_or(-1) as i16)
+        };
+        Some(Self { ids, choice, joint })
+    }
+
+    fn choose(&self, nation_index: Option<usize>, random: &mut Pcg32) -> Option<u32> {
+        let index = match self.choice {
+            Choice::First => 0,
+            Choice::Nation => nation_index.unwrap_or(0),
+            Choice::Random => random.integer(self.ids.len() as u32) as usize,
+        };
+        self.ids.get(index).or_else(|| self.ids.first()).copied()
+    }
+
+    fn request(
+        &self,
+        destination: Destination,
+        motion: Motion,
+        nation_index: Option<usize>,
+        random: &mut Pcg32,
+    ) -> Option<EffectRequest> {
         let destination = if let Destination::Entity(joint) = destination {
-            self.0.get(event)?.joint.destination(joint.entity)
+            self.joint.destination(joint.entity)
         } else {
             destination
         };
@@ -99,14 +154,10 @@ impl EventTable {
             Destination::Point(_) | Destination::HighestJoint(_) => None,
         };
         Some(EffectRequest {
-            effect_id: self.choose(event, nation_index, random)?,
+            effect_id: self.choose(nation_index, random)?,
             source,
             destination,
-            motion: if matches!(event, "level_up" | "respawn" | "familiar_level_up") {
-                Motion::Fixed
-            } else {
-                Motion::Unspecified
-            },
+            motion,
             tag: None,
         })
     }
@@ -319,5 +370,82 @@ ids=[1]
         ] {
             assert_eq!(explicit.resolve(&profile, 1), explicit);
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod profile_event_tests {
+    use super::*;
+    use cs_profile::{
+        MemorySource,
+        engine::{engine_tables, profile_schema},
+    };
+
+    fn table(effects: &str) -> EventTable {
+        let source = MemorySource::new()
+            .with(
+                cs_profile::MANIFEST_ID,
+                "name='test'\nversion='1.0.0'\nprofile_api='1.0'\n[parts]\nvalues=['effects']",
+            )
+            .with("profile/effects.toml", effects);
+        let profile = Profile::load(&source, &profile_schema().unwrap(), &engine_tables().unwrap()).unwrap();
+        EventTable::from_profile(&profile)
+    }
+
+    #[test]
+    fn fxr_098_q_1714_the_effect_action_starts_a_bound_profile_event() {
+        let events = table(
+            "
+[events.parade]
+ids = [41, 42]
+choice = 'nation'
+joint = 3
+[events.lantern]
+ids = [51]
+joint = 'highest'
+[events.hit]
+ids = [11]
+",
+        );
+        let mut random = Pcg32::new(5, 0);
+        let request = events.action_request("parade", 7, Some(1), &mut random).unwrap();
+        let at = EntityJoint { entity: 7, joint: 3 };
+        assert_eq!(request.effect_id, 42);
+        assert_eq!(request.source, Some(at));
+        assert_eq!(request.destination, Destination::Entity(at));
+        assert_eq!(request.motion, Motion::Unspecified);
+        let request = events.action_request("parade", 7, Some(9), &mut random).unwrap();
+        assert_eq!(request.effect_id, 41);
+        let request = events.action_request("lantern", 8, None, &mut random).unwrap();
+        assert_eq!(
+            (request.effect_id, request.source, request.destination),
+            (51, None, Destination::HighestJoint(8))
+        );
+        // Engine events stay with the engine; profile events stay with the action.
+        assert!(events.action_request("hit", 7, None, &mut random).is_none());
+        assert_eq!(events.choose("hit", None, &mut random), Some(11));
+        assert!(events.choose("parade", Some(1), &mut random).is_none());
+        let point = Destination::Point(glam::Vec3::ZERO);
+        assert!(events.request("parade", point, None, &mut random).is_none());
+    }
+
+    #[test]
+    fn fxr_098_q_1714_an_unbound_action_event_starts_nothing() {
+        let events = table(
+            "
+[events.parade]
+ids = [41]
+[events.lantern]
+choice = 'random'
+",
+        );
+        let mut random = Pcg32::new(5, 0);
+        let reference = random.clone();
+        assert!(events.action_request("missing", 7, None, &mut random).is_none());
+        assert!(events.action_request("lantern", 7, None, &mut random).is_none());
+        assert!(events.action_request("Parade", 7, None, &mut random).is_none());
+        assert_eq!(random.next(), reference.clone().next());
+        assert!(table("").action_request("parade", 7, None, &mut random).is_none());
     }
 }

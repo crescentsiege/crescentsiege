@@ -501,6 +501,21 @@ impl<'a> Report<'a> {
         !self.due.is_empty() || !self.active.is_empty()
     }
 
+    /// Whether a frame compared at this tick (after [`Self::observe`]) is a `still` sampled on the session's own
+    /// clock: the UI and world at rest (REF-030). A frame with its own `align` follows its event instead (REF-014).
+    pub fn compares_timed_still(&self) -> bool {
+        self.active.iter().any(|&id| {
+            self.samples.get(id).is_some_and(|sample| {
+                sample.align.is_none()
+                    && self
+                        .recording
+                        .checkpoints
+                        .get(sample.checkpoint)
+                        .is_some_and(|checkpoint| checkpoint.kind == Kind::Still)
+            })
+        })
+    }
+
     pub fn wants_categories(&self) -> bool {
         !self.active.is_empty() && self.recording.manifest.session.start.compare.is_none()
     }
@@ -829,5 +844,85 @@ mod tests {
             alignment(&checkpoint, &frame, None, 59, 1.95, 30.0).unwrap(),
             91..=91
         );
+    }
+
+    #[test]
+    fn t_ref_02_only_timed_stills_ask_for_a_world_at_rest() {
+        // One synthetic session per checkpoint, at 20 frames per second.
+        let session = |row: &str, align: &str| {
+            let folder = tempfile::tempdir().unwrap();
+            let dir = folder.path();
+            let name = row.split(',').next().unwrap();
+            let t = row.split(',').nth(1).unwrap();
+            fs::write(
+                dir.join("capture.toml"),
+                format!(
+                    "id = \"synthetic\"\nkind = \"session\"\n{align}\n[session]\nrate = 20\nsteps = \"steps.toml\"\n\
+                     video = \"frames/frame-%05d.png\"\n[session.start]\n\
+                     character = {{ race = 1, class = 1, level = 1, zone = 1, position = [5, 0, 5], heading = 0 }}\n"
+                ),
+            )
+            .unwrap();
+            fs::write(
+                dir.join("checkpoints.csv"),
+                format!("name,t,frame,kind,settle,draw_rate\n{row}\n"),
+            )
+            .unwrap();
+            fs::write(
+                dir.join("steps.toml"),
+                format!("[[step]]\nt = {t}\naction = 'mark'\nname = '{name}'\n"),
+            )
+            .unwrap();
+            fs::write(
+                dir.join("frames.csv"),
+                "file,t\nframes/frame-00010.png,0.5\nframes/frame-00020.png,1.0\nframes/frame-00022.png,1.1\n\
+                 frames/frame-00030.png,1.5\n",
+            )
+            .unwrap();
+            fs::write(dir.join("traffic.csv"), "t,direction,message,fields,bundled\n").unwrap();
+            let recording = Recording::read(dir, false).unwrap();
+            (folder, recording)
+        };
+        // Each tick's (compared, timed still); the loading screen first shows at tick 30.
+        let run = |recording: &Recording| {
+            let out = tempfile::tempdir().unwrap();
+            let mut report = Report::new(recording, out.path()).unwrap();
+            (0..40)
+                .map(|tick| {
+                    let screen = if tick < 30 { "world" } else { "loading" };
+                    let compared = report.observe(screen, &[], tick).unwrap();
+                    (compared, report.compares_timed_still())
+                })
+                .collect::<Vec<_>>()
+        };
+        let ticks = |states: &[(bool, bool)], wanted: (bool, bool)| {
+            states
+                .iter()
+                .enumerate()
+                .filter(|&(_, &state)| state == wanted)
+                .map(|(tick, _)| tick)
+                .collect::<Vec<_>>()
+        };
+
+        // A still on the session clock is compared at its mark (tick 10) and asks for the world at rest.
+        let (_folder, still) = session("rest,0.5,10,still,0,20", "");
+        let states = run(&still);
+        assert_eq!(ticks(&states, (true, true)), (10..40).collect::<Vec<_>>());
+        assert_eq!(ticks(&states, (false, false)), (0..10).collect::<Vec<_>>());
+
+        // A motion checkpoint is compared from its mark (tick 20) but keeps the session's time.
+        let (_folder, motion) = session("walk,1.0,20,motion,0.2,20", "");
+        let states = run(&motion);
+        assert_eq!(ticks(&states, (true, false)), (20..40).collect::<Vec<_>>());
+        assert!(ticks(&states, (true, true)).is_empty());
+
+        // A still with its own alignment follows its event (here the loading screen), never the world.
+        let (_folder, aligned) = session(
+            "door,1.5,30,still,0,20",
+            "[[checkpoint]]\nname = \"door\"\nmask = []\nalign = { event = \"screen:loading\", dt = 0.0 }",
+        );
+        let states = run(&aligned);
+        assert_eq!(ticks(&states, (true, false)), (30..40).collect::<Vec<_>>());
+        assert!(ticks(&states, (true, true)).is_empty());
     }
 }

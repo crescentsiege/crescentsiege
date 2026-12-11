@@ -1035,8 +1035,7 @@ pub(super) type BannerTemplate<'a> = (&'a StringId, &'a [String], Option<&'a str
 
 fn banner_spans(text: Text<'_>, (id, args, literal): BannerTemplate<'_>) -> Vec<Span> {
     let resolved = text.catalog.resolve(text.language, id.as_str());
-    let mut names = std::collections::BTreeMap::new();
-    let mut next = args.iter();
+    let mut values = super::arguments::Positional::new(text.profile, text.catalog, id.as_str(), args);
     let mut used_literal = false;
     let mut spans = Formatter::new(resolved.language)
         .with_unknown_tags(cs_profile::engine::ui::unknown_markup(text.profile))
@@ -1045,9 +1044,8 @@ fn banner_spans(text: Text<'_>, (id, args, literal): BannerTemplate<'_>) -> Vec<
                 used_literal = true;
                 return Some(Value::Text(literal));
             }
-            names
-                .entry(name.to_owned())
-                .or_insert_with(|| next.next())
+            values
+                .get(name)
                 .map(|value| Value::Text(text.catalog.argument(text.language, value)))
         });
     if let Some(literal) = literal.filter(|_| !used_literal) {
@@ -1202,6 +1200,68 @@ mod tests {
         let schema = cs_profile::engine::profile_schema().unwrap();
         let tables = cs_profile::engine::engine_tables().unwrap();
         HudSettings::from_profile(&Profile::defaults(&schema, &tables))
+    }
+
+    // GM-011, Q-1721: a banner's template takes the declared names too; `{text}` stays the literal.
+    #[test]
+    fn gm_011_q1721_banner_template_values_take_declared_names() {
+        let schema = cs_profile::engine::profile_schema().unwrap();
+        let tables = cs_profile::engine::engine_tables().unwrap();
+        let profile = Profile::defaults(&schema, &tables);
+        let table = cs_formats::strings::parse_source(
+            "en",
+            "report",
+            b"report.new = '{reporter} reported {name}: {text}'",
+        )
+        .unwrap();
+        let mut catalog = cs_formats::strings::Catalog::new("en").unwrap();
+        catalog
+            .insert(
+                "strings/en/report.csstr",
+                cs_formats::strings::write(&table).unwrap(),
+            )
+            .unwrap();
+        let text = Text {
+            profile: &profile,
+            catalog: &catalog,
+            language: "en",
+        };
+        let id: StringId = "report.new".parse().unwrap();
+        let args = ["A".to_owned(), "B".to_owned()];
+        let spans = banner_spans(text, (&id, &args, Some("spam")));
+        let actual: String = spans.iter().map(|span| span.text.as_str()).collect();
+        assert_eq!(actual, "B reported A: spam");
+    }
+
+    // STR-005A, Q-1722: a banner's template takes its package key's declared order, `[b, a]` here.
+    #[test]
+    fn str_005a_q1722_banner_template_values_take_package_declaration() {
+        let schema = cs_profile::engine::profile_schema().unwrap();
+        let tables = cs_profile::engine::engine_tables().unwrap();
+        let profile = Profile::defaults(&schema, &tables);
+        let table = cs_formats::strings::parse_source(
+            "en",
+            "notice",
+            b"notice.pair = { text = '{a} after {b}: {text}', args = ['b', 'a'] }",
+        )
+        .unwrap();
+        let mut catalog = cs_formats::strings::Catalog::new("en").unwrap();
+        catalog
+            .insert(
+                "strings/en/notice.csstr",
+                cs_formats::strings::write(&table).unwrap(),
+            )
+            .unwrap();
+        let text = Text {
+            profile: &profile,
+            catalog: &catalog,
+            language: "en",
+        };
+        let id: StringId = "notice.pair".parse().unwrap();
+        let args = ["X".to_owned(), "Y".to_owned()];
+        let spans = banner_spans(text, (&id, &args, Some("spam")));
+        let actual: String = spans.iter().map(|span| span.text.as_str()).collect();
+        assert_eq!(actual, "Y after X: spam");
     }
 
     #[test]

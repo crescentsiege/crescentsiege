@@ -6,6 +6,9 @@
 //! accounts, starts the client against it and keeps the realm running until Ctrl-C (Ctrl-Break on
 //! Windows) or `--stop` from another terminal. It needs only the Rust toolchain, and Git LFS for
 //! the assets checkout. Its state and logs go in the PLAT-030 folders (see `folders`).
+//!
+//! From a release download (Q-1711), the server, packer, client and launcher beside this tool are
+//! used as they are, and nothing is built (see `programs` for the rule).
 
 mod args;
 mod build;
@@ -13,6 +16,7 @@ mod config;
 mod fingerprint;
 mod folders;
 mod http;
+mod programs;
 mod server;
 mod signals;
 mod stage;
@@ -31,6 +35,7 @@ use std::time::{Duration, Instant};
 use args::{Mode, Options, USAGE};
 use config::{Content, RealmFile};
 use folders::{Folders, link_dir, link_file, private_dir, remove_any, write_atomic};
+use programs::Programs;
 use server::{Realm, STOP_TIMEOUT, Server, StopMethod};
 
 /// A failure, reported as `playtest: <message>`.
@@ -163,8 +168,12 @@ fn print_copy(release: &Path) -> Result<(), Error> {
         quote(target.as_os_str())
     );
     println!("sudo chmod -R a+rX {}", quote(target.as_os_str()));
+    let runner = match std::env::current_exe() {
+        Ok(tool) if Programs::for_this_tool().is_prebuilt() => command_line(&tool, &[]),
+        _ => "tools/playtest.sh".to_owned(),
+    };
     println!(
-        "# Then run: tools/playtest.sh --package-store {}",
+        "# Then run: {runner} --package-store {}",
         quote(target.as_os_str())
     );
     Ok(())
@@ -208,6 +217,40 @@ fn client_platform() -> Option<(&'static str, &'static str)> {
         ("linux", "x86_64") => Some(("linux-x86-64", "bin/cs-client")),
         _ => None,
     }
+}
+
+/// The release build whose client and launcher go into the launcher's build package.
+const LAUNCHER_BUILD: &[&str] = &["-p", "cs-client", "-p", "cs-launcher", "-p", "cs-pack"];
+/// The developer client for the direct client command, with the packer when the run packs assets.
+const DEV_BUILD: &[&str] = &[
+    "-p",
+    "cs-client",
+    "-p",
+    "cs-launcher",
+    "--features",
+    "cs-client/dev",
+];
+const DEV_BUILD_WITH_PACK: &[&str] = &[
+    "-p",
+    "cs-client",
+    "-p",
+    "cs-launcher",
+    "--features",
+    "cs-client/dev",
+    "-p",
+    "cs-pack",
+];
+const SERVER_BUILD: &[&str] = &["-p", "cs-server"];
+
+/// A checkout run's Cargo builds, in order. Prebuilt programs answer each with their own folder.
+fn build_plan(launcher: bool, crescent: bool) -> Vec<&'static [&'static str]> {
+    let mut plan = Vec::new();
+    if launcher {
+        plan.push(LAUNCHER_BUILD);
+    }
+    plan.push(if crescent { DEV_BUILD_WITH_PACK } else { DEV_BUILD });
+    plan.push(SERVER_BUILD);
+    plan
 }
 
 fn engine_root() -> PathBuf {
@@ -266,6 +309,17 @@ struct Step {
 }
 
 impl Step {
+    /// A step that only a checkout run takes (a build).
+    fn start_unless(skip: bool, name: &'static str) -> Option<Self> {
+        (!skip).then(|| Self::start(name))
+    }
+
+    fn finish_some(step: Option<Self>) {
+        if let Some(step) = step {
+            step.finish();
+        }
+    }
+
     fn start(name: &'static str) -> Self {
         eprintln!("playtest: {name}...");
         Self {
@@ -434,6 +488,31 @@ fn prune_packs(cache: &Path, current: &str) -> Result<(), Error> {
     Ok(())
 }
 
+/// Sign a release for a release-build client with a new key of this run (written to `signature`). Returns the
+/// key's realm-file inline table, as `cs-pack keygen` prints it.
+fn sign_for_client(release: &[u8], signature: &Path) -> Result<String, Error> {
+    use base64::Engine as _;
+    let key =
+        cs_pack_core::SecretKey::generate().map_err(|error| Error::msg(format!("signing key: {error}")))?;
+    let signed = cs_pack_core::sign_release(release, &[&key])
+        .map_err(|error| Error::msg(format!("signing the client's release: {error}")))?;
+    fs::write(signature, signed).map_err(|error| Error::io(signature, error))?;
+    let public = key.public_key();
+    Ok(format!(
+        "{{ id = \"{}\", key = \"{}\" }}",
+        public.id(),
+        base64::engine::general_purpose::STANDARD.encode(public.as_bytes())
+    ))
+}
+
+/// A launch token for a release-build client (LCH-030), as the launcher gives one: 32 random bytes as hex,
+/// stored in the realm's client cache folder, where the client takes it for 60 s.
+fn launch_token(cache: &Path) -> Result<String, Error> {
+    let token = random_hex(32)?;
+    write_atomic(&cache.join("launch-token"), token.as_bytes())?;
+    Ok(token)
+}
+
 /// Copy the client into the launcher's build package, without debug information where `strip`
 /// is available (it is not needed: Windows keeps debug information in a separate file).
 fn copy_client(source: &Path, destination: &Path) -> Result<(), Error> {
@@ -461,7 +540,11 @@ fn playtest(options: &Options) -> Result<(), Error> {
         _ => return Err(Error::msg("internal error: not a playtest mode")),
     };
     let input = std::path::absolute(input).map_err(|error| Error::io(input, error))?;
-    let engine = engine_root();
+    let programs = Programs::for_this_tool();
+    let engine = programs.fingerprint_input();
+    // A checkout's direct client is a developer build started with `--dev`. A prebuilt client is the
+    // release build, which checks its release and wants a launch token as the launcher gives it.
+    let developer = !programs.is_prebuilt();
     let folders = discover()?;
     let signals = signals::install();
 
@@ -500,7 +583,14 @@ fn playtest(options: &Options) -> Result<(), Error> {
         cache_tmp: None,
         realm: None,
     };
-    println!("Building release binaries. Run directory {}", run.display());
+    match &programs {
+        Programs::Prebuilt(folder) => println!(
+            "Using the programs in {}. Run directory {}",
+            folder.display(),
+            run.display()
+        ),
+        Programs::Checkout(_) => println!("Building release binaries. Run directory {}", run.display()),
+    }
 
     let fingerprint = if crescent {
         Some(fingerprint::fingerprint(&input, &engine)?)
@@ -508,12 +598,19 @@ fn playtest(options: &Options) -> Result<(), Error> {
         None
     };
 
-    let step = Step::start("building client");
+    let mut cargo = build::release;
+    // The plan's builds in order, one per call. Prebuilt programs answer each with their folder.
+    let mut builds = build_plan(launcher, crescent)
+        .into_iter()
+        .map(|args| programs.bin(args, &mut cargo));
+    let mut next_bin = || {
+        builds
+            .next()
+            .unwrap_or_else(|| Err(Error::msg("internal error: no build left")))
+    };
+    let step = Step::start_unless(programs.is_prebuilt(), "building client");
     if launcher {
-        let bin = build::release(
-            &engine,
-            &["-p", "cs-client", "-p", "cs-launcher", "-p", "cs-pack"],
-        )?;
+        let bin = next_bin()?;
         let package_bin = run.join("build-package/bin");
         let launcher_dir = run.join("launcher");
         for folder in [&package_bin, &launcher_dir] {
@@ -539,23 +636,12 @@ fn playtest(options: &Options) -> Result<(), Error> {
         let path = run.join("build-package/formats.json");
         fs::write(&path, kept.to_string()).map_err(|error| Error::io(&path, error))?;
     }
-    let mut dev = vec![
-        "-p",
-        "cs-client",
-        "-p",
-        "cs-launcher",
-        "--features",
-        "cs-client/dev",
-    ];
-    if crescent {
-        dev.extend(["-p", "cs-pack"]);
-    }
-    let bin = build::release(&engine, &dev)?;
-    step.finish();
+    let bin = next_bin()?;
+    Step::finish_some(step);
     interrupted(&signals)?;
-    let step = Step::start("building server");
-    let server_bin = build::release(&engine, &["-p", "cs-server"])?;
-    step.finish();
+    let step = Step::start_unless(programs.is_prebuilt(), "building server");
+    let server_bin = next_bin()?;
+    Step::finish_some(step);
     interrupted(&signals)?;
 
     let identity = tls::loopback().map_err(|error| Error::msg(format!("certificate: {error}")))?;
@@ -808,15 +894,26 @@ fn playtest(options: &Options) -> Result<(), Error> {
     }
     let portable = client_dir.join("portable.toml");
     fs::write(&portable, "").map_err(|error| Error::io(&portable, error))?;
-    let client_realm = settings.join("realm.csrealm");
-    fs::write(&client_realm, realm_file.text(port)).map_err(|error| Error::io(&client_realm, error))?;
     link_dir(&store.join("blobs"), &cache.join("blobs"))?;
     let release = cache.join(format!("releases/live-{number}.release"));
     link_file(&store.join("channels/live.release"), &release)?;
-    let signature = store.join("channels/live.release.sig");
-    if signature.is_file() {
-        link_file(&signature, &release.with_extension("release.sig"))?;
+    let client_key;
+    let mut client_realm_file = realm_file;
+    if !developer && !crescent {
+        // A release client checks the release's signature against its realm file, and a store supplied as-is
+        // was signed with a key this run does not know: sign the client's copy with a key of the run.
+        let bytes = fs::read(&release).map_err(|error| Error::io(&release, error))?;
+        client_key = sign_for_client(&bytes, &release.with_extension("release.sig"))?;
+        client_realm_file.content_key = Some(&client_key);
+    } else {
+        let signature = store.join("channels/live.release.sig");
+        if signature.is_file() {
+            link_file(&signature, &release.with_extension("release.sig"))?;
+        }
     }
+    let client_realm = settings.join("realm.csrealm");
+    fs::write(&client_realm, client_realm_file.text(port))
+        .map_err(|error| Error::io(&client_realm, error))?;
     let marker = cache.join("current");
     fs::write(&marker, format!("live {number}\n")).map_err(|error| Error::io(&marker, error))?;
     write_current(&folders, &run, method)?;
@@ -830,13 +927,19 @@ fn playtest(options: &Options) -> Result<(), Error> {
     println!("Or log in with any new account name and password: the playtest server creates it (ACC-005A).");
     println!("New accounts: names are 3 to 20 letters, digits or _; passwords are at least 8 characters.");
     let client = bin.join(exe("cs-client"));
+    let token;
     let mut client_args: Vec<&OsStr> = vec![
-        os("--dev"),
         os("--realm"),
         os(&realm_name),
         os("--portable"),
         client_dir.as_os_str(),
     ];
+    if developer {
+        client_args.insert(0, os("--dev"));
+    } else {
+        token = launch_token(&cache)?;
+        client_args.extend([os("--launch-token"), os(&token)]);
+    }
     if options.trace_anim {
         client_args.extend([os("--set"), os("log.filter=cs_client::own_animation=debug")]);
     }
@@ -849,6 +952,9 @@ fn playtest(options: &Options) -> Result<(), Error> {
         "\nDirect client command{trace}:\n  {}",
         command_line(&client, &client_args)
     );
+    if !developer {
+        println!("Its launch token is valid for 60 s. Run cs-playtest again for a new one.");
+    }
     if launcher {
         let published = run.join("http/content").join(&realm_path);
         private_dir(&run.join("http/content")).map_err(|error| Error::io(&run, error))?;
@@ -958,6 +1064,50 @@ mod tests {
             .collect();
         left.sort();
         assert_eq!(left, vec![key('1'), key('4'), key('5'), "other".to_owned()]);
+    }
+
+    #[test]
+    fn tst_046_prebuilt_client_trusts_its_release_and_gets_a_launch_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let release = b"release bytes as the store holds them";
+        let signature = dir.path().join("live-7.release.sig");
+        let key = sign_for_client(release, &signature).unwrap();
+        let realm = RealmFile {
+            id: "store-realm",
+            content_url: "http://127.0.0.1",
+            content_key: Some(&key),
+            pin: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+            builds: None,
+        };
+        // What a release client does with its installed realm file and release.
+        let realm = cs_pack_core::Realm::parse(realm.text(4000).as_bytes(), true).unwrap();
+        let signed = cs_pack_core::SignatureFile::parse(&fs::read(&signature).unwrap()).unwrap();
+        signed.verify(release, realm.content_keys()).unwrap();
+        assert!(signed.verify(b"other bytes", realm.content_keys()).is_err());
+        // Each run signs with a key of its own.
+        assert_ne!(sign_for_client(release, &signature).unwrap(), key);
+
+        let token = launch_token(dir.path()).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("launch-token")).unwrap(),
+            token
+        );
+        assert!(
+            token.len() == 64
+                && token
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        );
+        assert_ne!(launch_token(dir.path()).unwrap(), token);
+        assert!(launch_token(&dir.path().join("absent")).is_err());
+
+        // The direct client of a checkout run is the developer build; a prebuilt run builds nothing.
+        assert_eq!(
+            build_plan(true, true),
+            [LAUNCHER_BUILD, DEV_BUILD_WITH_PACK, SERVER_BUILD]
+        );
+        assert_eq!(build_plan(false, false), [DEV_BUILD, SERVER_BUILD]);
+        assert!(DEV_BUILD.contains(&"cs-client/dev") && !LAUNCHER_BUILD.contains(&"--features"));
     }
 
     #[test]

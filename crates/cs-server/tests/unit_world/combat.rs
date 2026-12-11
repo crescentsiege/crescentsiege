@@ -122,6 +122,61 @@ async fn wld_031_swings_call_the_rules_with_the_seeded_source_and_report_to_inte
     arena.stop().await;
 }
 
+/// Each strike takes 10 hp; its grade and the result `attack_result` reports for it follow the
+/// target's hp before the strike.
+const REPORTED_RULES: &str = r#"
+local plan = {
+    [100] = {"critical", "miss"},
+    [90] = {"normal", "critical"},
+    [80] = {"normal", "block"},
+    [70] = {"critical", "hit"},
+}
+return {
+    hit_chance = function(attacker, target) return plan[target.hp][1] end,
+    damage = function() return {hp = 10, mp = 0, attacker_hp = 0, attacker_mp = 0, stun = 0} end,
+    attack_result = function(attacker, target, action, grade, hp_lost)
+        assert(grade == plan[target.hp][1] and hp_lost == 10)
+        return plan[target.hp][2]
+    end,
+    regen = function() return {hp = 0, mp = 0} end,
+}
+"#;
+
+/// WLD-031, WLD-081: `AttackResult` carries the result `attack_result` names, whatever the grade:
+/// `miss` for a critical strike that took 10 hp, `critical` and `block` for normal ones, `hit`
+/// for a critical one; the hp taken stays applied.
+#[tokio::test]
+async fn wld_081_attack_result_names_the_reported_result_whatever_the_grade() {
+    let _timed = Timed::start("wld_081_reported");
+    let mut arena = Arena::start(combat(REPORTED_RULES), &[player("Duellist", 6.375, 4.0)]).await;
+    let target = arena.npcs[&1];
+    arena.bots[0].attack_start(target).unwrap();
+    arena.messages(0).await;
+    let mut seen = Vec::new();
+    for _ in 0..400 {
+        arena.tick(1).await;
+        seen.extend(hits(&arena.messages(0).await));
+        if seen.len() == 4 {
+            break;
+        }
+    }
+    let seen: Vec<_> = seen
+        .iter()
+        .map(|hit| (hit.target, hit.result, hit.damage))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (target, AttackOutcome::Miss, 10),
+            (target, AttackOutcome::Critical, 10),
+            (target, AttackOutcome::Block, 10),
+            (target, AttackOutcome::Hit, 10),
+        ]
+    );
+    assert_eq!(arena.vitals(1).await.hp, 60);
+    arena.stop().await;
+}
+
 const REGEN_RULES: &str = r#"
 return {
     hit_chance = function() return "normal" end,
@@ -168,6 +223,23 @@ async fn wld_033_regen_rule_runs_every_interval_with_the_combat_flag_and_adds_hp
     arena.strike(0, 1).await;
     arena.tick(1).await;
     assert_eq!(arena.player_vitals(0).await, (63, 16, 0));
+    arena.stop().await;
+}
+
+/// WLD-033, WLD-078: player regen keeps its own `regen.interval` when NPC regen runs on a
+/// longer `regen.npc_interval`.
+#[tokio::test]
+async fn wld_033_player_regen_runs_on_its_interval_when_npc_regen_is_not_due() {
+    let _timed = Timed::start("wld_033_own_interval");
+    let arena = Arena::start(
+        regen_content("interval = 0.5\nnpc_interval = 60.0\n"),
+        &[hurt("Mender", 50, 10)],
+    )
+    .await;
+    arena.tick(10).await;
+    assert_eq!(arena.player_vitals(0).await, (51, 12, 0));
+    arena.tick(10).await;
+    assert_eq!(arena.player_vitals(0).await, (52, 14, 0));
     arena.stop().await;
 }
 
@@ -277,6 +349,39 @@ async fn t_wld_sit_01_q_1609_a_missed_strike_stands_a_sitting_player() {
         assert_eq!(arena.player_vitals(0).await, expected);
         arena.stop().await;
     }
+}
+
+/// WLD-081 step 6 (Q-1609): a missed strike on a player who is already standing changes no
+/// posture and no hp, so the player is sent no `EntityState` for itself or the striker.
+#[tokio::test]
+async fn wld_081_a_missed_strike_on_a_standing_player_sends_no_state() {
+    let _timed = Timed::start("wld_081_standing");
+    let content = Content::new()
+        .part("combat", "stand_on_miss = true\n")
+        .rules(MISS_RULES)
+        .templates(&rows(&[(1, "nation = 2")]))
+        .combat(&rows(&[(1, "aggression = 'peaceful'")]))
+        .zone(&spawns(&[(1, 5.0, 4.0)]));
+    let mut arena = Arena::start(content, &[hurt("Stander", 50, 10)]).await;
+    let (me, monster) = (arena.ids[0], arena.npcs[&1]);
+    arena.messages(0).await;
+    arena.npc_strike(monster, me).await;
+    let seen = arena.messages(0).await;
+    assert!(
+        seen.iter()
+            .any(|message| matches!(message, ServerMessage::AttackResult(hit)
+            if hit.attacker == monster && hit.target == me && hit.result == AttackOutcome::Miss)),
+        "{seen:?}"
+    );
+    assert!(
+        !seen
+            .iter()
+            .any(|message| matches!(message, ServerMessage::EntityState(state)
+                if state.id == me || state.id == monster)),
+        "{seen:?}"
+    );
+    assert_eq!(arena.player_vitals(0).await, (50, 10, 0));
+    arena.stop().await;
 }
 
 /// Strikes for 10 hp; `strike_allowed` refuses an attacker or a target on a 411 area, and a

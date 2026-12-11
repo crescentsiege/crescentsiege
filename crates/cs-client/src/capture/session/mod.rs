@@ -1,7 +1,7 @@
 //! REF-030–034 live play session recording, replay, and comparison.
 
 mod bots;
-mod input;
+pub(super) mod input;
 mod live;
 mod model;
 mod rankings;

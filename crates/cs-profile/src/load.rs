@@ -807,6 +807,10 @@ pub(crate) fn walk(
                     ProblemKind::ExpectedTable(toml_kind(other)),
                 )),
             }
+        } else if group == crate::engine::effects::EVENTS_GROUP
+            && crate::engine::effects::is_profile_event_name(k)
+        {
+            profile_event(file, &key, &name, v, values, problems);
         } else {
             problems.push(Problem::key(
                 file,
@@ -814,5 +818,60 @@ pub(crate) fn walk(
                 ProblemKind::UnknownKey(format!("the engine defines no profile entry `{name}`")),
             ));
         }
+    }
+}
+
+/// Reads an event the profile binds of its own, `effects.events.<name>` (FXR-098, Q-1714): the engine events'
+/// fields and value rules, each field the profile omits at its neutral default.
+fn profile_event(
+    file: &str,
+    key: &str,
+    name: &str,
+    value: &toml::Value,
+    values: &mut BTreeMap<String, Resolved>,
+    problems: &mut Vec<Problem>,
+) {
+    use crate::engine::effects::{EVENT_FIELDS, event_field};
+    let Some(table) = value.as_table() else {
+        problems.push(Problem::key(
+            file,
+            key,
+            ProblemKind::ExpectedTable(toml_kind(value)),
+        ));
+        return;
+    };
+    for field in table
+        .keys()
+        .filter(|field| !EVENT_FIELDS.contains(&field.as_str()))
+    {
+        problems.push(Problem::key(
+            file,
+            &format!("{key}.{field}"),
+            ProblemKind::UnknownKey(format!("the engine defines no profile entry `{name}.{field}`")),
+        ));
+    }
+    for field in EVENT_FIELDS {
+        let Some((ty, default)) = event_field(field) else {
+            continue;
+        };
+        let resolved = match table.get(field).map(|value| ty.from_toml(value)) {
+            None => Resolved {
+                value: default,
+                origin: Origin::Default,
+            },
+            Some(Ok(value)) => Resolved {
+                value,
+                origin: Origin::File(file.to_owned()),
+            },
+            Some(Err(problem)) => {
+                problems.push(Problem::key(
+                    file,
+                    &format!("{key}.{field}"),
+                    ProblemKind::Value(problem),
+                ));
+                continue;
+            }
+        };
+        values.insert(format!("{name}.{field}"), resolved);
     }
 }

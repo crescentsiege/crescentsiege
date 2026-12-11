@@ -697,14 +697,12 @@ fn t_inp_12_right_drag_uses_the_configured_motion_and_cursor_hold() {
         assert_eq!(front.input.cursor_hold(), hold.then_some(press));
         assert_eq!(front.input.frame.mouse.drag_delta, [0.0; 2]);
 
+        // A frame without raw motion reads the cursor in either mode (PLAT-022): devices such as touchpads send
+        // none, and some backends stop it during the hold.
         let next = CursorPosition { x: 690.0, y: 390.0 };
         front.queue_input(InputEvent::CursorMoved(next));
         step_player(&mut front, &mut clock);
-        let expected = match (hold, raw) {
-            (_, true) => [0.0; 2],
-            (true, false) => [40.0, -10.0],
-            (false, false) => [5.0, 1.0],
-        };
+        let expected = if hold { [40.0, -10.0] } else { [5.0, 1.0] };
         assert_eq!(front.input.frame.mouse.drag_delta, expected);
 
         front.queue_input(button(ButtonState::Released, moved));

@@ -5,7 +5,7 @@ use std::time::Duration;
 use cs_formats::layout::WindowStyle;
 use cs_platform::{
     input::{ButtonState, CursorPosition, InputEvent, KeyCode, MouseButton, PhysicalKey},
-    window::{CursorGrab, WindowEvent},
+    window::{CursorGrab, WindowEvent, raw_drag_motion},
 };
 use cs_profile::{Profile, ProfileValue};
 use cs_ui::{
@@ -195,6 +195,8 @@ pub struct ClientInput {
     focused: bool,
     hidden_hud: Option<Vec<WindowId>>,
     drag_motion: [f64; 2],
+    /// The frame's raw motion during a right drag, `None` when it brought none.
+    drag_raw: Option<[f64; 2]>,
     drag_cursor: Option<CursorPosition>,
     right_press: Option<CursorPosition>,
     middle_released: bool,
@@ -268,6 +270,7 @@ impl ClientInput {
             focused: true,
             hidden_hud: None,
             drag_motion: [0.0; 2],
+            drag_raw: None,
             drag_cursor: None,
             right_press: None,
             middle_released: false,
@@ -324,16 +327,19 @@ impl ClientInput {
         }
     }
 
+    /// Reads the frame's right-drag motion. With `raw` drag motion a frame without raw motion reads the cursor's
+    /// movement instead, never both (PLAT-022, INP-111).
     pub(crate) fn collect_motion(&mut self, events: &[InputEvent]) {
-        let mut raw = [0.0; 2];
+        let mut raw: Option<[f64; 2]> = None;
         let mut cursor_delta = [0.0; 2];
         let mut cursor = self.cursor_hold.or(self.drag_cursor);
         self.middle_released = false;
         for event in events {
             match *event {
                 InputEvent::RawMotion { dx, dy } if self.right_press.is_some() => {
-                    raw[0] += dx;
-                    raw[1] += dy;
+                    let sum = raw.get_or_insert([0.0; 2]);
+                    sum[0] += dx;
+                    sum[1] += dy;
                 }
                 InputEvent::MouseButton {
                     button: MouseButton::Right,
@@ -344,7 +350,7 @@ impl ClientInput {
                     self.right_press = (state == ButtonState::Pressed).then_some(position);
                     self.cursor_hold = None;
                     cursor = self.right_press;
-                    raw = [0.0; 2];
+                    raw = None;
                     cursor_delta = [0.0; 2];
                 }
                 InputEvent::CursorMoved(position) if self.right_press.is_some() => {
@@ -363,9 +369,10 @@ impl ClientInput {
             }
         }
         self.drag_cursor = cursor;
+        self.drag_raw = raw;
         self.drag_motion = match self.settings.drag_motion {
             DragMotion::Cursor => cursor_delta,
-            DragMotion::Raw => raw,
+            DragMotion::Raw => raw_drag_motion(raw, cursor_delta),
         };
     }
 
@@ -374,13 +381,15 @@ impl ClientInput {
         self.cursor_hold
     }
 
+    /// Takes the cursor movement the platform measured during the hold, which the input events no longer carry.
+    /// With `raw` drag motion it replaces only a frame without raw motion.
     pub(crate) fn apply_held_cursor_motion(&mut self, delta: [f64; 2]) {
         let mouse = &mut self.frame.mouse;
-        if self.settings.drag_motion == DragMotion::Cursor
-            && self.cursor_hold.is_some()
-            && mouse.right.held
-            && !mouse.right.press
-        {
+        if self.cursor_hold.is_some() && mouse.right.held && !mouse.right.press {
+            let delta = match self.settings.drag_motion {
+                DragMotion::Cursor => delta,
+                DragMotion::Raw => raw_drag_motion(self.drag_raw, delta),
+            };
             mouse.drag_delta = self.settings.scale_drag(delta);
         }
     }
@@ -764,9 +773,10 @@ mod tests {
         input.update_cursor_hold(true);
         assert_eq!(input.cursor_hold(), Some(anchor));
 
+        // Raw drag motion reads the held cursor's movement in a frame without raw motion (PLAT-022).
         assert_eq!(input.settings.drag_motion, DragMotion::Raw);
         input.apply_held_cursor_motion([5.0, 4.0]);
-        assert_eq!(input.frame.mouse.drag_delta, [1.0, 3.0]);
+        assert_eq!(input.frame.mouse.drag_delta, [10.0, -8.0]);
 
         input.settings.drag_motion = DragMotion::Cursor;
         input.apply_held_cursor_motion([5.0, 4.0]);
@@ -777,6 +787,130 @@ mod tests {
         input.frame.mouse.right.press = true;
         input.apply_held_cursor_motion([5.0, 4.0]);
         assert_eq!(input.frame.mouse.drag_delta, [0.0, 0.0]);
+    }
+
+    fn drag_input() -> ClientInput {
+        let source = MemorySource::new().with(
+            MANIFEST_ID,
+            "name = 'drag-test'\nversion = '1.0.0'\nprofile_api = '1.0'",
+        );
+        let profile = Profile::load(
+            &source,
+            &engine::profile_schema().unwrap(),
+            &engine::engine_tables().unwrap(),
+        )
+        .unwrap();
+        let input = ClientInput::new(&profile, false);
+        assert_eq!(input.settings.drag_motion, DragMotion::Raw);
+        input
+    }
+
+    const PRESS: CursorPosition = CursorPosition { x: 300.0, y: 200.0 };
+
+    fn at(x: f64, y: f64) -> InputEvent {
+        InputEvent::CursorMoved(CursorPosition { x, y })
+    }
+
+    fn raw(dx: f64, dy: f64) -> InputEvent {
+        InputEvent::RawMotion { dx, dy }
+    }
+
+    /// One world frame of a right drag in the order the front runtime runs it: the frame's events, the sampled
+    /// mouse, the cursor movement the platform measured during the hold (`None` while the cursor is free), then
+    /// the hold. Returns the drag motion the camera reads.
+    fn drag_frame(input: &mut ClientInput, events: &[InputEvent], held: Option<[f64; 2]>) -> [f64; 2] {
+        input.collect_motion(events);
+        let right = &mut input.frame.mouse.right;
+        right.press = events.iter().any(|event| {
+            matches!(
+                event,
+                InputEvent::MouseButton {
+                    state: ButtonState::Pressed,
+                    ..
+                }
+            )
+        });
+        right.held = true;
+        input.frame.mouse.drag_delta = input.settings.scale_drag(input.drag_motion);
+        if let Some(delta) = held {
+            input.apply_held_cursor_motion(delta);
+        }
+        input.update_cursor_hold(true);
+        input.frame.mouse.drag_delta
+    }
+
+    fn press(input: &mut ClientInput) {
+        let event = InputEvent::MouseButton {
+            button: MouseButton::Right,
+            state: ButtonState::Pressed,
+            position: PRESS,
+            synthetic: false,
+        };
+        assert_eq!(drag_frame(input, &[event], None), [0.0; 2]);
+        assert_eq!(input.cursor_hold(), None);
+    }
+
+    /// Issue: a right drag stopped turning once the cursor hold began. A frame with raw motion reads only the raw
+    /// motion, before and during the hold, whatever the cursor did.
+    #[test]
+    fn plat_022_inp_111_right_drag_with_raw_motion_reads_raw_only() {
+        let mut input = drag_input();
+        press(&mut input);
+        assert_eq!(
+            drag_frame(&mut input, &[at(335.0, 189.0), raw(12.0, -7.0)], None),
+            [12.0, -7.0]
+        );
+        assert_eq!(input.cursor_hold(), Some(PRESS));
+        assert_eq!(
+            drag_frame(&mut input, &[raw(3.0, 1.0)], Some([9.0, 9.0])),
+            [3.0, 1.0]
+        );
+        // Raw motion that sums to nothing is still the frame's motion.
+        assert_eq!(
+            drag_frame(&mut input, &[raw(4.0, 0.0), raw(-4.0, 0.0)], Some([9.0, 9.0])),
+            [0.0, 0.0]
+        );
+    }
+
+    /// Issue: a touchpad sent no raw motion and nothing turned. Without raw motion the drag reads the cursor:
+    /// its positions while it is free, then the movement the platform measured during the hold.
+    #[test]
+    fn plat_022_inp_111_right_drag_without_raw_motion_reads_cursor_motion() {
+        let mut input = drag_input();
+        input.settings.mouse_scale = 2.0;
+        input.settings.invert_pitch = true;
+        press(&mut input);
+        assert_eq!(drag_frame(&mut input, &[at(305.0, 198.0)], None), [10.0, 4.0]);
+        assert_eq!(input.cursor_hold(), Some(PRESS));
+        // The platform reports the press position to the app as the hold begins, which moves nothing.
+        for _ in 0..5 {
+            assert_eq!(
+                drag_frame(&mut input, &[at(300.0, 200.0)], Some([5.0, -4.0])),
+                [10.0, 8.0]
+            );
+            assert_eq!(input.cursor_hold(), Some(PRESS));
+        }
+        assert_eq!(drag_frame(&mut input, &[], Some([0.0, 0.0])), [0.0, 0.0]);
+    }
+
+    /// No frame adds the cursor's movement to raw motion, and one frame's raw motion never decides the next.
+    #[test]
+    fn plat_022_inp_111_right_drag_frame_never_adds_cursor_to_raw() {
+        let mut input = drag_input();
+        press(&mut input);
+        // Each frame's events, the held cursor's movement and the drag motion read.
+        type Frame<'a> = (&'a [InputEvent], Option<[f64; 2]>, [f64; 2]);
+        let frames: [Frame; 6] = [
+            (&[at(306.0, 200.0), raw(6.0, 0.0)], None, [6.0, 0.0]),
+            (&[raw(2.0, 1.0)], Some([7.0, 7.0]), [2.0, 1.0]),
+            (&[], Some([4.0, -1.0]), [4.0, -1.0]),
+            (&[raw(1.0, 1.0), raw(1.0, 2.0)], Some([3.0, 3.0]), [2.0, 3.0]),
+            (&[], Some([-2.0, 5.0]), [-2.0, 5.0]),
+            (&[at(320.0, 220.0), raw(-1.0, 0.0)], Some([6.0, 6.0]), [-1.0, 0.0]),
+        ];
+        for (index, (events, held, expected)) in frames.into_iter().enumerate() {
+            assert_eq!(drag_frame(&mut input, events, held), expected, "frame {index}");
+        }
     }
 
     #[test]

@@ -118,12 +118,23 @@ impl Events {
             Scope::Server,
             diagnostics,
         );
+        // NQS-022, FXR-098 (Q-1714): an `effect` action names an engine event or one the profile binds.
+        let effect_events = effect_event_names(profile);
+        cs_server_data::events::check_effect_events(sets, |name| effect_events.contains(name), diagnostics);
         // NQS-027 (Q-1532): a schedule's event must exist, checked at load as `cs-pack build` checks it.
         if let Some(schedules) = tables.get("schedules") {
             cs_server_data::events::check_schedules(sets, schedules, false, diagnostics);
         }
         result
     }
+}
+
+/// FXR-098 (Q-1714, Q-1718): the names an `effect` action may start: the events the profile binds of its own.
+/// Engine events stay the engine's and are not among them.
+pub(crate) fn effect_event_names(profile: &Profile) -> BTreeSet<String> {
+    cs_profile::engine::effects::profile_events(profile)
+        .map(str::to_owned)
+        .collect()
 }
 
 pub(crate) fn rule_names(sets: &EventAssets, problems: &mut Vec<ContentProblem>) -> RuleNames {
@@ -211,4 +222,37 @@ pub(crate) enum QuestFirst {
     Always,
     Pending,
     Never,
+}
+
+#[cfg(test)]
+mod tests {
+    use cs_profile::{MANIFEST_ID, MemorySource, engine};
+
+    use super::*;
+
+    /// FXR-098 (Q-1714, Q-1718): the names an `effect` action may start are the events the profile binds of
+    /// its own, read through the engine schema; engine events, bound or not, are not among them.
+    #[test]
+    fn fxr_098_only_the_profiles_own_events_start_from_the_effect_action() {
+        let source = MemorySource::new()
+            .with(
+                MANIFEST_ID,
+                "name='effects_test'\nversion='1.0.0'\nprofile_api='1.0'\n[parts]\nvalues=['effects']",
+            )
+            .with(
+                "profile/effects.toml",
+                "[events.procession]\nids=[7001]\n[events.parade]\nids=[901, 902]\nchoice='nation'\n\
+                 [events.hit]\nids=[5]",
+            );
+        let profile = Profile::load(
+            &source,
+            &engine::profile_schema().unwrap(),
+            &engine::engine_tables().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            effect_event_names(&profile),
+            BTreeSet::from(["procession".to_owned(), "parade".to_owned()])
+        );
+    }
 }

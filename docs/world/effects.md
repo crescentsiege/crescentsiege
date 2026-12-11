@@ -103,8 +103,29 @@ particles and consumes their random draws in normal order. Fixed sequences can n
 ## Profiles and settings
 
 The engine schema supplies FXR-121 defaults. `render.transparent_max` defaults to 16,384. Event bindings use
-`[events.<event>]` in `profile/effects.toml`, with an `ids` array and a `choice` of `first`, `nation` or
-`random`. An empty list leaves an event unbound.
+`[events.<event>]` in `profile/effects.toml`, with an `ids` array (at most 16 effect IDs), a `choice` of `first`,
+`nation` or `random`, and a `joint` (an i16, default −1, or `highest`). An empty list leaves an event unbound.
+
+The engine events are `level_up`, `respawn`, `hit`, `critical`, `move_marker`, `quest_available`, `quest_active`,
+`quest_ready` and `familiar_level_up`; only the engine starts them. A profile may also bind events of its own
+under any other name, with the same fields and value rules (FXR-098):
+
+```toml
+# profile/effects.toml
+[events.parade]
+ids = [901, 902]
+choice = "nation"
+joint = "highest"
+# or, at the top level: events.parade.ids = [901, 902]
+```
+
+A profile event name is one lowercase key segment, `[a-z][a-z0-9_]*` of at most 64 bytes, that is not an
+engine event's name; writing an engine event's name sets that engine event's binding. Omitted fields take the
+defaults above. Only the server's `effect` event action starts a profile event, on its entity with the entity as
+source and destination; the effect's motion comes from `effects.motion` (FXR-090). The engine never starts a
+profile event, the action never starts an engine event, and a name with no binding starts nothing.
+`cs_profile::engine::effects::profile_events` lists a loaded profile's own events, and
+`EventTable::action_request` builds the request for one.
 
 `EffectRuntime::from_profile` checks the shared-pass ordering, increasing thinning distances, and the ordered
 shake bands with one rate per band plus a final rate. The common `Profile::load` can call the same

@@ -226,8 +226,10 @@ fn t_plat_06_diagnostics_exits_zero_and_prints_os_section() {
     );
 }
 
+/// ARCH-002, PLAT-061: the headless client runs without a window, writes its log and reports a pending crash. With no
+/// realm installed the start-up check stops it with its box, so it exits 3 (GST-006, Q-1709).
 #[test]
-fn t_arch_02_plat_061_headless_exits_zero_writes_log_and_reports_pending_crash() {
+fn t_arch_02_plat_061_gst_006_headless_writes_log_reports_pending_crash_and_exits_3_when_stopped() {
     let env = TestEnv::new().unwrap();
     fs::create_dir_all(env.logs_dir()).unwrap();
     fs::write(
@@ -240,10 +242,11 @@ fn t_arch_02_plat_061_headless_exits_zero_writes_log_and_reports_pending_crash()
 
     assert_eq!(
         output.status.code(),
-        Some(0),
+        Some(3),
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("role=startup.use_launcher"));
     let log_file = fs::read_dir(env.logs_dir())
         .unwrap()
         .map(|entry| entry.unwrap().path())

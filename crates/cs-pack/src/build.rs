@@ -602,6 +602,16 @@ fn compile_with(
             progress,
         )?;
     }
+    // STR-005A (Q-1723), for source tables and compiled ones alike: a translation only repeats the default
+    // language's declarations.
+    crate::validate::strings::check_declarations(
+        &cs_formats::strings::language_key(cs_profile::engine::fonts::default_language(&profile))?,
+        inputs
+            .iter()
+            .filter(|(_, input)| input.kind.asset_kind == AssetKind::Strings)
+            .filter_map(|(id, input)| Some((&input.source, id, bytes.get(id)?.as_slice()))),
+        !external_assets,
+    )?;
     // FXF-013 and PKG-091: effect bundles, plugs and glows, with local targets checked and absent ones deferred
     // to release composition.
     for (id, input) in inputs

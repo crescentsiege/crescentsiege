@@ -50,8 +50,17 @@ fn finish_stats_file(front: &mut FrontRuntime) {
     }
 }
 
+/// GST-006 (Q-1709): the exit code of a headless boot that the start-up check stops with GST-020's box, so scripts
+/// can tell it from a boot that reaches Login (code 0). It is PLAT-063's start-up error code as well.
+pub const HEADLESS_STARTUP_STOPPED: u8 = 3;
+
+/// GST-020's start-up check boxes: a build or content the launcher did not verify, no launch token, content that does
+/// not load.
+const STARTUP_CHECK_ROLES: [&str; 3] = ["startup.outdated", "startup.use_launcher", "startup.invalid_data"];
+
 /// Runs the startup and splash flow with no platform, GPU or output device. This boot
-/// smoke path stops at Login, where an interactive host or a script would take over.
+/// smoke path stops at Login, where an interactive host or a script would take over. It returns 0 at Login and
+/// [`HEADLESS_STARTUP_STOPPED`] when the start-up check stops the boot (GST-006).
 ///
 /// `trace` holds ENG-130's steps up to the settings file; this adds the threads and the loading context.
 #[allow(
@@ -129,6 +138,7 @@ pub fn run_headless(
     trace.record(startup::StartupStep::LoadingContext);
     // ENG-030: `engine.headless_hz`, unless the virtual clock runs.
     let mut frames = FrameLoop::new(FrameClock::new(max_step, fixed), true).with_pacing(pacing);
+    let mut stopped_by_check = false;
     loop {
         frames.run(&mut front);
         tasks.drain();
@@ -152,12 +162,17 @@ pub fn run_headless(
         }
         if let Some(code) = state.exit_code {
             finish_stats_file(&mut front);
-            return Ok(code);
+            return Ok(if stopped_by_check {
+                HEADLESS_STARTUP_STOPPED
+            } else {
+                code
+            });
         }
         match state.screen {
             Screen::Startup => {
                 if let Some(posted) = state.boxes.last() {
                     tracing::info!(role = %posted.role, message = %posted.text, "headless startup box");
+                    stopped_by_check |= STARTUP_CHECK_ROLES.contains(&posted.role.as_str());
                     front.queue_action(ScreenAction::BoxAnswer {
                         role: posted.role.clone(),
                         answer: cs_ui::BoxAnswer::Ok,

@@ -3,7 +3,8 @@
 `cs-playtest` runs a complete realm on one machine, on Windows and Linux alike. From source checkouts of the
 engine and an assets repository it:
 
-- builds the server, client and launcher with Cargo's release profile;
+- builds the server, client and launcher with Cargo's release profile (from a
+  [release download](#from-a-release-download), it uses the programs that come with it instead);
 - packs `assets/package/` and signs it into a `playtest` release on `live` (or uses a composed release store);
 - makes a self-signed TLS certificate for `127.0.0.1` and puts its public-key pin in the realm file;
 - starts a fresh loopback realm with a new SQLite database, `accounts.auto_register` and two printed test
@@ -13,7 +14,7 @@ engine and an assets repository it:
   terminal.
 
 It needs the engine's build requirements (see the [README](../README.md#requirements)) and Git LFS for the
-assets checkout. It does not use Bash, Python or OpenSSL.
+assets checkout. It does not use Bash, Python or OpenSSL. The release download needs no build requirements.
 
 ```text
 cs-playtest --crescent <assets-checkout> [--repack] [--trace-anim] [--no-client]
@@ -28,6 +29,57 @@ Run it from the engine checkout with `cargo run --release -p cs-playtest -- <opt
 - `--trace-anim` adds the client's own-animation trace (`cs_client::own_animation=debug`, developer mode) to
   the client command.
 - `--no-client` prints the client command without starting the client.
+
+## From a release download
+
+Each release has a playtest download for Windows and Linux on x86-64:
+`CrescentSiege-<version>-cs-playtest-windows-x86-64.zip` and
+`CrescentSiege-<version>-cs-playtest-linux-x86-64.tar.gz`. Each holds one folder named like the archive, with
+`cs-playtest` and the `cs-server`, `cs-pack`, `cs-client` and `cs-launcher` of the same release (`.exe` names on
+Windows), the licence files and a `README.txt`. It needs no Rust toolchain or C compiler. An assets checkout still
+needs Git LFS. Check the download against the release's `SHA256SUMS` (see
+[Run your own realm from release binaries](hosting.md#run-your-own-realm-from-release-binaries)), then unpack it
+and run the tool from its folder. On Linux:
+
+```sh
+tar xzf CrescentSiege-<version>-cs-playtest-linux-x86-64.tar.gz
+cd CrescentSiege-<version>-cs-playtest-linux-x86-64
+./cs-playtest --package-store /path/to/release/store
+./cs-playtest --crescent ../assets
+./cs-playtest --stop
+```
+
+On Windows, in PowerShell:
+
+```powershell
+Expand-Archive CrescentSiege-<version>-cs-playtest-windows-x86-64.zip -DestinationPath .
+cd CrescentSiege-<version>-cs-playtest-windows-x86-64
+.\cs-playtest.exe --package-store C:\path\to\release\store
+.\cs-playtest.exe --stop
+```
+
+**Which programs a run uses.** `cs-playtest` uses the programs beside it, as they are, when all four of
+`cs-server`, `cs-pack`, `cs-client` and `cs-launcher` (`.exe` on Windows) are files in the folder of its own
+executable (on Linux after following links to it), and that folder is not one of Cargo's build-output folders
+such as `target/release/`. Those hold Cargo's lock files (`.cargo-lock`, `.cargo-artifact-lock` or
+`.cargo-build-lock`), `deps/` or `.fingerprint/`, or a `cs-playtest.d` file beside the tool. It then builds
+nothing, and runs neither Cargo nor Git. Otherwise it builds the programs from the engine checkout it was built from, as described
+above, even when `target/release/` already holds programs from earlier builds, so a checkout run never uses stale
+ones. Keep the programs of one release together: the launcher refuses a client of another version.
+
+A run from a release download differs from a checkout run in these ways:
+
+- The direct client is the release client, not a developer build, so its command has no `--dev`. Like the
+  launcher, `cs-playtest` gives it a launch token (LCH-030). The token is in the printed client command and is
+  valid for 60 s, so start the client again by running `cs-playtest` again (or, for an assets run, with the
+  launcher command).
+- The release client checks the release's signature against its realm file. With `--package-store`, the tool
+  signs the client's copy of the release with a key made for the run and puts that key in the client's realm file.
+  The store itself is not changed.
+- The [assets pack cache](#assets-pack-cache) key takes this version and the contents of the four programs in
+  place of the engine commit and local engine edits. The assets checkout's commit is not read either: the
+  hashed files decide.
+- To make a new account a GM, run the `cs-server` beside `cs-playtest` ([Accounts](#accounts)).
 
 ## Linux
 
@@ -135,7 +187,8 @@ You don't have to use the printed passwords. The playtest server runs with `acco
 name and password rules apply. A wrong password for an existing account still fails. The option is refused
 unless every listener is on a loopback address, so it can't be turned on for a public realm. To make a new
 account a GM while the realm runs, go to the run folder (the printed `Server log` path's folder) and run the
-server binary the tool built, from your engine checkout. On Linux:
+server binary the tool built, from your engine checkout (from a release download, the `cs-server` beside
+`cs-playtest`). On Linux:
 
 ```sh
 <checkout>/target/release/cs-server account set-gm <name> 2 --config server.toml
@@ -151,8 +204,8 @@ On Windows, in PowerShell:
 
 Each start creates a private `run.*` folder with a fresh SQLite database and a self-signed TLS key and
 certificate for `127.0.0.1`. The game uses one free loopback port for both login and world traffic. The
-client command uses `--dev` and a portable client folder in the run folder, with the realm file (with the TLS
-public-key pin) and the release cache already in place.
+client command uses `--dev` (from a release download, a launch token instead) and a portable client folder in
+the run folder, with the realm file (with the TLS public-key pin) and the release cache already in place.
 
 On x86-64, an assets playtest also prints a launcher command that opens a local `.csrealm` file. Accept the
 realm and choose **Play**. A small HTTP server on loopback serves the signed content and a signed client build
@@ -165,7 +218,8 @@ there. If the package references event sets or an NPC menu table that exist only
 ## Assets pack cache
 
 The packed assets are kept in the cache folder above, one entry per key. Both checkout commits, the package
-contents (including untracked files), local engine edits and `CS_PACK_*` settings affect the key. The tool
+contents (including untracked files), local engine edits and `CS_PACK_*` settings affect the key. From a release
+download, the programs' version and contents take the place of the commits and the engine edits. The tool
 prints the key and whether it reused or rebuilt the pack. It checks the release and its blobs before serving
 them and rebuilds a broken entry.
 

@@ -97,6 +97,35 @@ pub fn check<'a>(
     graph::diagnose(sets, zones, table, login_and_level, scope, diagnostics);
 }
 
+/// NQS-022, FXR-098 (Q-1714, Q-1718): the `event` of every `effect` action is a name `known` accepts, an event
+/// the profile binds of its own in `effects.events`; engine events are not started by an event action. Any other
+/// name is a problem naming the file, the event and the name. Actions that rules return are not seen here.
+pub fn check_effect_events(
+    sets: &EventAssets,
+    known: impl Fn(&str) -> bool,
+    diagnostics: &mut ContentDiagnostics,
+) {
+    for (file, set) in sets {
+        for event in &set.events {
+            let names = event
+                .actions
+                .iter()
+                .filter(|action| action.get("op").and_then(toml::Value::as_str) == Some("effect"))
+                .filter_map(|action| action.get("event").and_then(toml::Value::as_str));
+            for name in names.filter(|name| !known(name)) {
+                diagnostics.problems.push(ContentProblem::asset(
+                    file.to_string(),
+                    format!(
+                        "event {}: effect event {name:?} is not an event the profile binds of its own in \
+                         effects.events",
+                        event.id
+                    ),
+                ));
+            }
+        }
+    }
+}
+
 fn global(sets: &EventAssets) -> Option<&EventSet> {
     sets.iter()
         .find(|(id, _)| id.as_str() == GLOBAL_ID)
@@ -301,6 +330,47 @@ do=[{op='rule',name='dock_pay'},{op='rule',name='dock_known'}]
                 "events/dock.csevt: event 21: undefined rule dock_pay",
             ]
         );
+    }
+
+    /// FXR-098 (Q-1714, Q-1718): an `effect` action names an event the profile binds of its own; any
+    /// other name, an engine event's included, is a load problem naming the file, the event and the name.
+    #[test]
+    fn fxr_098_effect_actions_name_a_profile_event() {
+        let set = EventSet::from_slice(
+            b"format=1
+[[event]]
+id=30
+do=[{op='effect',event='level_up'},{op='effect',event='procession',on='self'},{op='say',text='dock.hi'}]
+[[event]]
+id=31
+do=[{op='effect',event='procesison',on='npc'},{op='action',action=3}]
+",
+        )
+        .unwrap();
+        let sets = EventAssets::from([("events/dock.csevt".parse().unwrap(), set)]);
+        let check = |known: &[&str]| {
+            let mut diagnostics = ContentDiagnostics::default();
+            check_effect_events(&sets, |name| known.contains(&name), &mut diagnostics);
+            assert!(diagnostics.warnings.is_empty());
+            diagnostics
+                .problems
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        };
+        let unknown = |name: &str, id| {
+            format!(
+                "events/dock.csevt: event {id}: effect event \"{name}\" is not an event the profile binds of its \
+                 own in effects.events"
+            )
+        };
+        // The server's `known` holds only the profile's own events, so an engine event's name fails.
+        assert_eq!(
+            check(&["procession"]),
+            [unknown("level_up", 30), unknown("procesison", 31)]
+        );
+        assert_eq!(check(&["procession", "procesison"]), [unknown("level_up", 30)]);
+        assert!(check(&["level_up", "procession", "procesison"]).is_empty());
     }
 
     const ITEMS: &str = r#"column = [{ name = "id", type = "u32", key = true }]"#;

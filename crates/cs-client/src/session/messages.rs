@@ -375,6 +375,11 @@ pub enum ServerMessage {
         action: u16,
         target: Option<EntityId>,
     },
+    /// FXR-098 (Q-1718): the server's `effect` event action names a profile's own event to play on the entity.
+    EventEffect {
+        id: EntityId,
+        event: String,
+    },
     #[serde(skip_deserializing)]
     LevelChange {
         id: EntityId,

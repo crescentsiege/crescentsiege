@@ -700,3 +700,373 @@ fn lim_004_malformed_frames_are_counted_per_address_and_strike_towards_a_block()
     assert_eq!(field(&lines[1], "malformed_frames"), 4);
     assert_eq!(field(&lines[1], "auto_blocks"), 1);
 }
+
+const PROXY: AdmissionStage = AdmissionStage::TcpPeer { trusted_proxy: true };
+
+/// LIM-002, LIM-004, LIM-020: a listed proxy takes a server-wide slot, which its guard gives
+/// back; it is refused when the server is full or when the block list names it, and both
+/// refusals are counted in the aggregate line. It is never limited per address.
+#[test]
+fn lim_002_lim_004_a_listed_proxy_takes_a_server_slot_and_is_refused_when_full_or_listed() {
+    let (log, _guard) = capture();
+    let path = temp_file("blocklist-proxy");
+    std::fs::write(&path, "203.0.113.9\n").unwrap();
+    let config = LimitsConfig {
+        max_connections: 2,
+        max_tracked_addresses: 10,
+        blocklist_file: Some(path.clone()),
+        ..LimitsConfig::default()
+    };
+    let (limits, clock) = limits(config);
+    let proxy = ip("10.77.0.1");
+    let first = limits.admit(PROXY, peer(proxy)).unwrap();
+    assert_eq!(limits.stats().connections, 1);
+    // A proxy is not limited per address and leaves no table entry.
+    assert_eq!(limits.stats().tracked_addresses, 0);
+    let second = limits.admit(PROXY, peer(proxy)).unwrap();
+    assert_eq!(limits.stats().connections, 2);
+    assert_eq!(limits.admit(PROXY, peer(proxy)).unwrap_err(), Refusal::ServerFull);
+    assert_eq!(
+        limits.admit(DIRECT, peer(ip("192.0.2.1"))).unwrap_err(),
+        Refusal::ServerFull
+    );
+    drop(first);
+    assert_eq!(limits.stats().connections, 1);
+    assert_eq!(
+        limits.admit(PROXY, peer(ip("203.0.113.9"))).unwrap_err(),
+        Refusal::Blocked
+    );
+    drop(second);
+    assert_eq!(limits.stats().connections, 0);
+    clock.advance(Duration::from_secs(60));
+    limits.maintain();
+    let lines = log.lines("limit refusals");
+    let sum = |name| lines.iter().map(|line| field(line, name)).sum::<u64>();
+    assert_eq!(sum("refused_server_full"), 2, "{lines:#?}");
+    assert_eq!(sum("refused_blocklist"), 1, "{lines:#?}");
+    assert_eq!(limits.config().max_connections, 2);
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// LIM-004: a block list file of exactly 16 MiB is read whole, its last line included; one byte
+/// more and it is refused, and the list already in force stays.
+#[test]
+fn lim_004_a_block_list_of_16_mib_loads_and_a_larger_one_keeps_the_previous_list() {
+    const LIMIT: usize = 16 * 1024 * 1024;
+    let path = temp_file("blocklist-size");
+    // The last line has no newline, so a read one byte short would name another address.
+    let last = "192.0.2.77";
+    let mut text = Vec::with_capacity(LIMIT + 1);
+    text.push(b'#');
+    text.resize(LIMIT - last.len() - 1, b'x');
+    text.push(b'\n');
+    text.extend_from_slice(last.as_bytes());
+    assert_eq!(text.len(), LIMIT);
+    std::fs::write(&path, &text).unwrap();
+    let config = LimitsConfig {
+        blocklist_file: Some(path.clone()),
+        ..LimitsConfig::default()
+    };
+    let (limits, _clock) = limits(config);
+    assert_eq!(limits.stats().blocklist_entries, 1);
+    assert!(limits.is_blocked(ip("192.0.2.77")));
+    assert!(!limits.is_blocked(ip("192.0.2.7")));
+    assert!(!cs_net::limits::Blocklist::parse(last.as_bytes()).list.is_empty());
+    // One byte over: refused, and the previous list stays in force.
+    text.push(b'\n');
+    std::fs::write(&path, &text).unwrap();
+    assert_eq!(limits.reload_blocklist(), BlocklistReload::Failed);
+    assert!(limits.is_blocked(ip("192.0.2.77")));
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// LIM-004: a block list path that cannot be read for a reason other than its absence (here a
+/// path under a regular file) is a failed check, retried later; it does not read as a missing
+/// file, which would empty the list.
+#[test]
+fn lim_004_an_unreadable_block_list_path_fails_and_is_not_taken_as_missing() {
+    let (log, _guard) = capture();
+    let parent = temp_file("blocklist-not-a-directory");
+    std::fs::write(&parent, "").unwrap();
+    let config = LimitsConfig {
+        blocklist_file: Some(parent.join("blocklist.txt")),
+        ..LimitsConfig::default()
+    };
+    let (limits, _clock) = limits(config);
+    assert_eq!(limits.reload_blocklist(), BlocklistReload::Failed);
+    assert_eq!(log.lines("block list file cannot be read").len(), 1);
+    assert!(log.lines("block list file not found").is_empty());
+    std::fs::remove_file(&parent).unwrap();
+}
+
+/// LIM-004: the first 32 malformed lines are logged one by one, and the rest in one line that
+/// counts them; a file with fewer has no such line.
+#[test]
+fn lim_004_malformed_lines_past_the_first_32_are_logged_as_one_count() {
+    let (log, _guard) = capture();
+    let path = temp_file("blocklist-issues");
+    std::fs::write(&path, "x\n".repeat(40)).unwrap();
+    let config = LimitsConfig {
+        blocklist_file: Some(path.clone()),
+        ..LimitsConfig::default()
+    };
+    let (limits, _clock) = limits(config);
+    assert_eq!(log.lines("block list line skipped").len(), 32);
+    let further = log.lines("further malformed block list lines skipped");
+    assert_eq!(further.len(), 1, "{further:#?}");
+    assert_eq!(field(&further[0], "more"), 8);
+    // One malformed line is reported alone.
+    std::fs::write(&path, "x\n192.0.2.1\n").unwrap();
+    assert_eq!(
+        limits.reload_blocklist(),
+        BlocklistReload::Loaded {
+            entries: 1,
+            skipped: 1
+        }
+    );
+    assert_eq!(log.lines("further malformed block list lines skipped").len(), 1);
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// LIM-020: an address's violation line counts each kind: new connections refused over the
+/// per-minute limit, flood disconnects, and an IPv6 address counted per /128 is named without a
+/// prefix.
+#[test]
+fn lim_020_violation_lines_count_rate_refusals_and_floods_and_name_a_whole_address_plainly() {
+    let (log, _guard) = capture();
+    let config = LimitsConfig {
+        ipv6_prefix_len: 128,
+        ..LimitsConfig::default()
+    };
+    let (limits, clock) = limits(config);
+    let address = ip("2001:db8::5");
+    for _ in 0..10 {
+        admit_and_leave(&limits, address);
+    }
+    assert_eq!(
+        limits.admit(DIRECT, peer(address)).unwrap_err(),
+        Refusal::TooManyNewConnections
+    );
+    assert_eq!(
+        limits.admit(DIRECT, peer(address)).unwrap_err(),
+        Refusal::TooManyNewConnections
+    );
+    limits.report(address, Violation::FloodDisconnect);
+    limits.report(address, Violation::FloodDisconnect);
+    clock.advance(Duration::from_secs(60));
+    limits.maintain();
+    let lines: Vec<String> = log
+        .lines("limit violations")
+        .into_iter()
+        .filter(|line| line.contains("address=2001:db8::5 "))
+        .collect();
+    assert_eq!(lines.len(), 2, "{}", log.text());
+    let sum = |name| lines.iter().map(|line| field(line, name)).sum::<u64>();
+    assert_eq!(sum("refused_rate"), 2);
+    assert_eq!(sum("flood_disconnects"), 2);
+    assert_eq!(sum("refused_concurrent"), 0);
+}
+
+/// LIM-020: when the per-address log state is full, a new address's violation first ends quiet
+/// states whose interval is over, so it is still logged.
+#[test]
+fn lim_020_a_full_log_state_makes_room_from_quiet_addresses_for_a_new_one() {
+    let (log, _guard) = capture();
+    let config = LimitsConfig {
+        max_connections: 10,
+        max_tracked_addresses: 20,
+        ..LimitsConfig::default()
+    };
+    let (limits, clock) = limits(config);
+    // The first 16 addresses (first in the log order) have counts pending; the last 4 are quiet.
+    for n in 0..20 {
+        limits.report(v4_n(n), Violation::MessagesDropped(1));
+        if n < 16 {
+            limits.report(v4_n(n), Violation::MessagesDropped(1));
+        }
+    }
+    assert_eq!(limits.stats().logged_addresses, 20);
+    clock.advance(Duration::from_secs(60));
+    // Housekeeping writes the 16 pending lines and keeps those states; the quiet ones go when
+    // the new address needs room.
+    let newcomer = ip("192.0.2.77");
+    limits.report(newcomer, Violation::MessagesDropped(3));
+    let lines = log.violations(newcomer);
+    assert_eq!(lines.len(), 1, "{}", log.text());
+    assert_eq!(field(&lines[0], "messages_dropped"), 3);
+    assert!(log.lines("limit refusals").is_empty(), "{}", log.text());
+
+    // Filled again with states whose interval has not ended, there is no room: the violation is
+    // counted in the aggregate line instead.
+    for n in 16..19 {
+        limits.report(v4_n(n), Violation::MessagesDropped(1));
+    }
+    assert_eq!(limits.stats().logged_addresses, 20);
+    let stranger = ip("192.0.2.78");
+    limits.report(stranger, Violation::MessagesDropped(1));
+    assert!(log.violations(stranger).is_empty(), "{}", log.text());
+    clock.advance(Duration::from_secs(60));
+    limits.maintain();
+    let totals = log.lines("limit refusals");
+    let sum = |name| totals.iter().map(|line| field(line, name)).sum::<u64>();
+    assert_eq!(sum("unlogged_violations"), 1, "{totals:#?}");
+}
+
+/// LIM-004, LIM-020: maintenance ends every expired automatic block, past its batch of 1024, and
+/// forgets an address whose strikes have left their window.
+#[test]
+fn lim_004_maintenance_ends_every_expired_block_and_forgets_old_strikes() {
+    let (limits, clock) = limits(LimitsConfig::default());
+    for n in 0..1100 {
+        for _ in 0..5 {
+            limits.report(v4_n(n), Violation::FloodDisconnect);
+        }
+    }
+    assert_eq!(limits.stats().auto_blocks, 1100);
+    let struck = ip("192.0.2.90");
+    limits.report(struck, Violation::Timeout);
+    // The violation lines are written and their quiet states dropped first, so only the blocks
+    // are left to expire in more than one batch.
+    for _ in 0..2 {
+        clock.advance(Duration::from_secs(61));
+        limits.maintain();
+    }
+    assert_eq!(limits.stats().logged_addresses, 0);
+    assert_eq!(limits.stats().auto_blocks, 1100);
+    clock.advance(Duration::from_secs(538));
+    limits.maintain();
+    assert_eq!(limits.stats().auto_blocks, 0);
+    assert_eq!(limits.stats().tracked_addresses, 0);
+    assert!(!limits.is_blocked(v4_n(1099)));
+}
+
+/// LIM-003, LIM-004, LIM-010, LIM-020: durations must be above zero and within a year, the
+/// address table must hold every connection, and the transport settings reach the listener and
+/// its connections.
+#[test]
+fn lim_003_lim_010_config_bounds_durations_and_the_table_and_reaches_the_listener() {
+    let invalid = |change: &dyn Fn(&mut LimitsConfig)| {
+        let mut config = LimitsConfig::default();
+        change(&mut config);
+        config.validate().err().map(|error| error.0)
+    };
+    let year = Duration::from_secs(366 * 86_400);
+    assert_eq!(
+        invalid(&|c| c.idle_timeout = Duration::ZERO),
+        Some("idle_timeout")
+    );
+    assert_eq!(
+        invalid(&|c| c.auto_block_window = year + Duration::from_secs(1)),
+        Some("auto_block_window")
+    );
+    assert_eq!(invalid(&|c| c.auto_block_window = year), None);
+    assert_eq!(
+        invalid(&|c| c.chat_duplicate_window = year + Duration::from_secs(1)),
+        Some("chat_duplicate_window")
+    );
+    assert_eq!(invalid(&|c| c.chat_duplicate_window = year), None);
+    assert_eq!(invalid(&|c| c.chat_duplicate_window = Duration::ZERO), None);
+    assert_eq!(
+        invalid(&|c| c.max_tracked_addresses = c.max_connections - 1),
+        Some("max_tracked_addresses")
+    );
+    assert_eq!(invalid(&|c| c.max_tracked_addresses = c.max_connections), None);
+
+    let config = LimitsConfig {
+        max_tls_handshakes: 7,
+        tls_handshake_timeout: Duration::from_secs(2),
+        first_message_timeout: Duration::from_secs(3),
+        login_timeout: Duration::from_secs(4),
+        ping_interval: Duration::from_secs(6),
+        idle_timeout: Duration::from_secs(8),
+        outbound_queue_full_timeout: Duration::from_secs(9),
+        frame_max_pre_login_bytes: 1_000,
+        frame_max_client_bytes: 2_000,
+        frame_max_server_bytes: 3_000,
+        compress_threshold_bytes: 444,
+        ..LimitsConfig::default()
+    };
+    let identity = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der());
+    let tls = cs_net::ServerTls::from_der(vec![identity.cert.der().clone()], key.into()).unwrap();
+    let mut listener = cs_net::ListenerConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)), tls);
+    let (limits, _clock) = limits(config);
+    limits.install(&mut listener);
+    assert_eq!(listener.max_concurrent_handshakes, 7);
+    assert!(listener.admission.is_some() && listener.on_handshake_timeout.is_some());
+    let connection = &listener.connection;
+    assert!(connection.on_malformed_frame.is_some());
+    assert_eq!(
+        (
+            connection.handshake_timeout,
+            connection.first_message_timeout,
+            connection.authenticated_by,
+            connection.ping_after,
+            connection.idle_timeout,
+            connection.queue_full_timeout,
+        ),
+        (
+            Duration::from_secs(2),
+            Duration::from_secs(3),
+            Duration::from_secs(4),
+            Duration::from_secs(6),
+            Duration::from_secs(8),
+            Duration::from_secs(9),
+        )
+    );
+    assert_eq!(
+        (
+            connection.frame_limits.before_login,
+            connection.frame_limits.client_to_server,
+            connection.frame_limits.server_to_client,
+            connection.compression_threshold,
+        ),
+        (1_000, 2_000, 3_000, 444)
+    );
+}
+
+/// LIM-004, LIM-020: dropping the maintenance task stops its polling; a running one goes on
+/// expiring entries at every poll (tokio's paused clock, no real wait).
+#[test]
+fn lim_004_dropping_the_maintenance_task_stops_its_polling() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let clock = ManualClock::new();
+        let config = LimitsConfig {
+            blocklist_poll_interval: Duration::from_secs(5),
+            ..LimitsConfig::default()
+        };
+        let make = || Limits::with_clock(config.clone(), Arc::new(clock.clone())).unwrap();
+        let (stopped, running) = (make(), make());
+        admit_and_leave(&stopped, v4_n(0));
+        drop(stopped.spawn_maintenance().unwrap());
+        let _task = running.spawn_maintenance().unwrap();
+        for round in 0..3u32 {
+            admit_and_leave(&running, v4_n(round));
+            clock.advance(Duration::from_secs(61));
+            // Each poll of the running task expires its idle entry.
+            while running.stats().tracked_addresses != 0 {
+                sleep(Duration::from_secs(5)).await;
+            }
+        }
+        // Nothing has touched the stopped one's idle entry since.
+        assert_eq!(stopped.stats().tracked_addresses, 1);
+    });
+}
+
+/// LIM-001: a guard and the limits print their state for diagnostics.
+#[test]
+fn lim_001_guards_and_limits_print_their_state() {
+    let (limits, _clock) = limits(LimitsConfig::default());
+    let guard = limits.admit(DIRECT, peer(ip("192.0.2.3"))).unwrap();
+    let shown = format!("{guard:?}");
+    assert!(shown.contains("server_slot: true"), "{shown}");
+    assert!(shown.contains("192.0.2.3"), "{shown}");
+    let shown = format!("{limits:?}");
+    assert!(shown.contains("max_connections: 2000"), "{shown}");
+    assert!(shown.contains("connections: 1"), "{shown}");
+}

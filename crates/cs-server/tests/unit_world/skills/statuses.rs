@@ -276,6 +276,56 @@ async fn sks_059_status_end_events_and_observer_snapshots() {
     a.server.shutdown().await.unwrap();
 }
 
+/// SKS-059, WLD-081: a strike that takes no hp does not end the target's `damage` statuses (the
+/// next update the owner gets is the status landed after it); a strike that costs its attacker
+/// hp (`attacker_hp_loss`) ends the attacker's, and its observers see the hp it lost.
+#[tokio::test]
+async fn sks_059_damage_statuses_end_only_when_a_strike_takes_hp() {
+    let _timed = Timed::start("sks_059_hp_lost");
+    let mut a = Arena::with_rules(
+        1,
+        false,
+        false,
+        false,
+        r#"
+rules.damage = function(attacker)
+    local loss = if attacker.kind == "player" then 5 else 0
+    return {hp = 0, mp = 0, attacker_hp = 0, attacker_mp = 0, attacker_hp_loss = loss, stun = 0}
+end
+"#,
+        "",
+    )
+    .await;
+    let owner = a.owner;
+    let damage = own_status(&mut a.caster, 117, owner).await;
+    a.command(Command::Strike {
+        attacker: a.npc,
+        target: owner,
+    })
+    .await;
+    let move_end = own_status(&mut a.caster, 118, owner).await;
+    a.caster
+        .move_input(walk([6.1, 0.0, 4.0], 1, MoveMode::Walk))
+        .unwrap();
+    a.quiet_cast().await;
+    a.tick(1).await;
+    assert_eq!(status_update(&mut a.caster).await.removed, [move_end.instance]);
+    a.command(Command::Strike {
+        attacker: owner,
+        target: a.npc,
+    })
+    .await;
+    assert_eq!(status_update(&mut a.caster).await.removed, [damage.instance]);
+    // The attacker's lost hp reaches its observers.
+    let hp_pct = world_message(&mut a.observer, |message| match message {
+        ServerMessage::EntityState(state) if state.id == owner && state.hp_pct < 100 => Some(state.hp_pct),
+        _ => None,
+    })
+    .await;
+    assert_eq!(hp_pct, 95);
+    a.server.shutdown().await.unwrap();
+}
+
 /// SKS-070: a layer is on while a harmful instance of a status with that layer is held, and is
 /// evaluated again at expiry, cure and death. SKS-071: an `extend` cast (or item) aimed
 /// `own_status` lengthens the named instance by total × percent + duration and marks it extended;

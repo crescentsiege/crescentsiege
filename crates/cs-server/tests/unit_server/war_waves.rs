@@ -71,9 +71,25 @@ fn is_wave_effect(message: &S) -> bool {
     }
 }
 
-/// The wave copies (templates `expected`, in order) and notices `notices` (text, then the
-/// arguments after the war's name) `bot` gets next.
-async fn read_batch(bot: &mut Bot, expected: &[u32], notices: &[&[&str]]) -> Vec<p::EntitySpawn> {
+/// The profile's string ID for the WAR-110 announcement `name` of [`WAVE`].
+fn wave_text(name: &str) -> &'static str {
+    match name {
+        "waves" => "wave.start",
+        "stage" => "wave.stage",
+        "cleared" => "wave.clear",
+        "upcoming" => "wave.upcoming",
+        other => panic!("no wave notice {other}"),
+    }
+}
+
+/// The wave copies (templates `expected`, in order) and notices `notices` (the announcement and
+/// its named arguments besides the war's name) `bot` gets next. Q-1721: each notice's `Args` are
+/// in its announcement's declared order (WAR-110).
+async fn read_batch(
+    bot: &mut Bot,
+    expected: &[u32],
+    notices: &[(&str, &[(&str, &str)])],
+) -> Vec<p::EntitySpawn> {
     let mut seen = Vec::new();
     let mut announcements = Vec::new();
     while seen.len() < expected.len() || announcements.len() < notices.len() {
@@ -88,10 +104,10 @@ async fn read_batch(bot: &mut Bot, expected: &[u32], notices: &[&[&str]]) -> Vec
         expected
     );
     assert_eq!(announcements.len(), notices.len(), "{announcements:?}");
-    for ((text, args), expected) in announcements.iter().zip(notices) {
-        assert_eq!(text, expected[0]);
-        assert_eq!(args[0], "@war.wave_test");
-        assert_eq!(args[1..], expected[1..]);
+    for ((text, args), &(name, named)) in announcements.iter().zip(notices) {
+        assert_eq!(text, wave_text(name));
+        let named: Vec<_> = named.iter().copied().chain([("war", "@war.wave_test")]).collect();
+        assert_eq!(*args, declared_args::args(declared_args::war(name), &named));
     }
     seen
 }
@@ -200,7 +216,12 @@ closing = [{ at = 0, action = "decide" }, { at = 0, action = "despawn" }, { at =
         quiet(&mut admin, admin_entity).await;
         assert!(row(&world).await.progress.waves_started.is_none());
         step(&world, 1).await;
-        let first = read_batch(&mut admin, &[71; 5], &[&["wave.start"], &["wave.stage", "1"]]).await;
+        let first = read_batch(
+            &mut admin,
+            &[71; 5],
+            &[("waves", &[]), ("stage", &[("stage", "1")])],
+        )
+        .await;
         assert_eq!(row(&world).await.progress.waves_started, Some(opened + 2));
         assert_walkable(&first, [16.0, 16.0]);
         for copy in first {
@@ -218,7 +239,7 @@ closing = [{ at = 0, action = "decide" }, { at = 0, action = "despawn" }, { at =
         step(&world, 9).await;
         quiet(&mut admin, admin_entity).await;
         step(&world, 1).await;
-        let last = read_batch(&mut admin, &[73], &[&["wave.stage", "2"]]).await;
+        let last = read_batch(&mut admin, &[73], &[("stage", &[("stage", "2")])]).await;
         assert_walkable(&last, [17.0, 16.0]);
         if leave_last {
             step(&world, 38).await;
@@ -230,7 +251,7 @@ closing = [{ at = 0, action = "decide" }, { at = 0, action = "despawn" }, { at =
             assert_eq!(row(&world).await.progress.waves_live, 0);
         } else {
             kill(&world, &mut guide, guide_entity, last[0].id).await;
-            read_batch(&mut admin, &[], &[&["wave.clear"]]).await;
+            read_batch(&mut admin, &[], &[("cleared", &[])]).await;
             phase(&mut admin, p::WarPhase::Closing).await;
             let saved = row(&world).await;
             assert!(saved.progress.cleared);
@@ -275,14 +296,14 @@ async fn bls_031_035_gm_war_waves_starts_the_waves_once() {
     let started = gm_reply(&mut guide, "/WaR WaVeS 7").await;
     assert_eq!((started.ok, started.text.as_str()), (true, "war 7 waves"));
     step(&world, 0).await;
-    let copies = read_batch(&mut admin, &[71], &[&["wave.start"], &["wave.stage", "1"]]).await;
+    let copies = read_batch(&mut admin, &[71], &[("waves", &[]), ("stage", &[("stage", "1")])]).await;
     assert_eq!(row(&world).await.progress.waves_live, 1);
     let again = gm_reply(&mut guide, "war waves 7").await;
     assert_eq!((again.ok, again.text.as_str()), (false, "already"));
     step(&world, 1).await;
     quiet(&mut admin, admin_entity).await;
     kill(&world, &mut guide, guide_entity, copies[0].id).await;
-    read_batch(&mut admin, &[], &[&["wave.clear"]]).await;
+    read_batch(&mut admin, &[], &[("cleared", &[])]).await;
     assert!(row(&world).await.progress.cleared);
     drop((admin, guide, watcher));
     world.end().await;
@@ -308,7 +329,7 @@ async fn bls_040_restart_resumes_the_remainder_and_lost_copies_end_eligibility()
     let (mut admin, _, _) = world.join("WaveAdmin", admin_id).await;
     assert!(gm_reply(&mut admin, "war open 7").await.ok);
     step(&world, 0).await;
-    read_batch(&mut admin, &[71], &[&["wave.start"], &["wave.stage", "1"]]).await;
+    read_batch(&mut admin, &[71], &[("waves", &[]), ("stage", &[("stage", "1")])]).await;
     let before = row(&world).await.progress;
     assert_eq!(
         (before.wave_next_row, before.wave_remaining, before.waves_live),
@@ -330,7 +351,7 @@ async fn bls_040_restart_resumes_the_remainder_and_lost_copies_end_eligibility()
     let second = read_batch(&mut admin, &[71], &[]).await;
     kill(&world, &mut guide, guide_entity, second[0].id).await;
     step(&world, 0).await;
-    let next_row = read_batch(&mut admin, &[72], &[&["wave.stage", "2"]]).await;
+    let next_row = read_batch(&mut admin, &[72], &[("stage", &[("stage", "2")])]).await;
     kill(&world, &mut guide, guide_entity, next_row[0].id).await;
     step(&world, 0).await;
     quiet(&mut admin, admin_entity).await;
@@ -363,7 +384,7 @@ async fn bls_040_restart_resumes_the_remainder_and_lost_copies_end_eligibility()
     let (mut guide, guide_entity, _) = world.join("WaveGuide", guide_id).await;
     assert!(gm_reply(&mut admin, "war open 7").await.ok);
     step(&world, 0).await;
-    let first = read_batch(&mut admin, &[71], &[&["wave.start"], &["wave.stage", "1"]]).await;
+    let first = read_batch(&mut admin, &[71], &[("waves", &[]), ("stage", &[("stage", "1")])]).await;
     kill(&world, &mut guide, guide_entity, first[0].id).await;
     let saved = row(&world).await.progress;
     assert_eq!(saved.waves_live, 0);
@@ -382,14 +403,63 @@ async fn bls_040_restart_resumes_the_remainder_and_lost_copies_end_eligibility()
     let (mut admin, _, _) = world.join("WaveAdmin", admin_id).await;
     let (mut guide, guide_entity, _) = world.join("WaveGuide", guide_id).await;
     step(&world, 11).await;
-    let copies = read_batch(&mut admin, &[72; 2], &[&["wave.stage", "2"]]).await;
+    let copies = read_batch(&mut admin, &[72; 2], &[("stage", &[("stage", "2")])]).await;
     kill(&world, &mut guide, guide_entity, copies[0].id).await;
     assert!(!row(&world).await.progress.cleared);
     kill(&world, &mut guide, guide_entity, copies[1].id).await;
-    read_batch(&mut admin, &[], &[&["wave.clear"]]).await;
+    read_batch(&mut admin, &[], &[("cleared", &[])]).await;
     phase(&mut admin, p::WarPhase::Closed).await;
     let saved = row(&world).await;
     assert_eq!((saved.state, saved.progress.cleared), (WarPhase::Closed, true));
     drop((admin, guide));
+    world.end().await;
+}
+
+/// WAR-110, BLS-034, Q-1721: a schedule's warning announces `upcoming` to everyone that many
+/// minutes before the scheduled start, with `{minutes}`, `{start}` ("HH:MM" realm time),
+/// `{min_level}` and `{max_level}` after `{war}`, in the announcement's declared order.
+#[tokio::test]
+async fn war_110_upcoming_sends_its_arguments_in_the_declared_order() {
+    let _timed = Timed::start("war_110_upcoming");
+    // 1970-01-08 00:00 UTC is a Thursday (weekday 4), five minutes before a 00:05 start. The war
+    // clock stands a minute earlier until the player is in.
+    const THURSDAY: i64 = 7 * 86_400;
+    let mut clock = None;
+    let world = World::start_with(
+        wave_content("", "closing = [{ at = 0, action = \"end\" }]\n", ""),
+        |config| {
+            clock = Some(config.war.set_clock_for_test(THURSDAY - 60));
+            config.war.schedule =
+                vec![cs_server::config::WarSchedule::new(7, vec![4], "00:05", "01:00", vec![5]).unwrap()];
+        },
+    )
+    .await;
+    let (admin_id, _) = gms(&world).await;
+    let (mut admin, _, _) = world.join("WaveAdmin", admin_id).await;
+    world.war_tick().await.unwrap();
+    clock.unwrap().set(THURSDAY);
+    world.war_tick().await.unwrap();
+    let S::Notice(notice) = next(
+        &mut admin,
+        |m| matches!(m, S::Notice(notice) if notice.text.as_deref() == Some(wave_text("upcoming"))),
+    )
+    .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        notice.args,
+        declared_args::args(
+            declared_args::war("upcoming"),
+            &[
+                ("max_level", "10"),
+                ("min_level", "1"),
+                ("start", "00:05"),
+                ("minutes", "5"),
+                ("war", "@war.wave_test"),
+            ]
+        )
+    );
+    drop(admin);
     world.end().await;
 }

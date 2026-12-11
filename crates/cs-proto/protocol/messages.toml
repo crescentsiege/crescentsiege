@@ -2676,6 +2676,19 @@ fields = [
 ]
 
 [[messages]]
+id = 0x0312
+name = "EventEffect"
+direction = "server_to_client"
+states = ["in_world", "entering", "zone_loading"]
+reliable = true
+class = "other"
+since = 0
+fields = [
+    { name = "id", type = "EntityId", since = 0 },
+    { name = "event", type = "string<64>", since = 0, doc = "A profile's own effects.events name (FXR-098, Q-1718)." },
+]
+
+[[messages]]
 id = 0x0401
 name = "ChatSend"
 direction = "client_to_server"

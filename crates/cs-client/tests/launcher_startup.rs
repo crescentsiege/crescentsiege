@@ -183,9 +183,15 @@ impl Fixture {
             stdout,
             stderr,
         } = client.output().unwrap();
-        assert!(status.success(), "{}", String::from_utf8_lossy(&stderr));
         assert!(stdout.is_empty());
         let output = String::from_utf8(stderr).unwrap();
+        // GST-006 (Q-1709): a boot the start-up check stops with its box exits 3; one that reaches Login exits 0.
+        let expected = if output.contains("headless startup box") {
+            3
+        } else {
+            0
+        };
+        assert_eq!(status.code(), Some(expected), "{output}");
         assert!(!output.contains(TOKEN));
         assert!(!output.contains(OTHER_TOKEN));
         output

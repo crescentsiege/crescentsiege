@@ -157,6 +157,14 @@ pub enum DragMotion {
     Cursor,
 }
 
+/// One frame of [`DragMotion::Raw`] drag motion (PLAT-022): the frame's raw device counts when it has any
+/// (`Some`, even if they sum to zero), else the cursor's own movement. Some devices, such as touchpads, send no
+/// raw motion, and some backends stop it while the cursor is held; the cursor still turns the camera then. A frame
+/// never adds both, so the same movement is not counted twice.
+pub fn raw_drag_motion(raw: Option<[f64; 2]>, cursor: [f64; 2]) -> [f64; 2] {
+    raw.unwrap_or(cursor)
+}
+
 /// The grab modes to try, in order, for a request. Not every OS has every mode: macOS cannot
 /// confine, X11 cannot lock. Locking falls back to confining; confining has no fallback (locking
 /// instead would freeze the pointer the player expects to move).

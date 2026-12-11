@@ -783,3 +783,205 @@ fn t_zon_07_arrival_list_order_and_fixed_probe_per_direction() {
         -diagonal - Vec3::X,
     );
 }
+
+/// A face of the given normal whose height range at `point`'s own side offset is `bottom..=top`.
+fn band(point: Vec3, normal: Vec3, bottom: f32, top: f32, flags: u8) -> Face {
+    let side = 4.0 * normal.cross(Vec3::Y);
+    let low = point + bottom * Vec3::Y;
+    Face {
+        vertices: [
+            low - side,
+            low + 2.0 * (top - bottom) * Vec3::Y - side,
+            low + side,
+        ],
+        flags,
+    }
+}
+
+/// Four sub-cells along x, centred on x = 0, 1, 2 and 3, with faces listed only in the last one.
+fn row_with_faces_in_last_cell(faces: Vec<Face>) -> ZoneCollision {
+    let mut row = zone(Grid {
+        origin: Vec2::splat(-0.5),
+        sub_cell_size: 1.0,
+        sub_cells_per_cell: 1,
+        cells_x: 4,
+        cells_z: 1,
+    });
+    row.cells.last_mut().unwrap().face_lists = vec![(0..faces.len() as u32).collect()];
+    row.faces = faces;
+    row
+}
+
+#[test]
+fn t_zon_04_equal_distances_prefer_the_higher_surface() {
+    let mut zone = single_cell();
+    let xz = Vec2::ZERO;
+    // Both faces are 2 m from the reference: the higher one wins in either list order.
+    for faces in [
+        vec![floor(5.0, 0.0), floor(1.0, 0.0)],
+        vec![floor(1.0, 0.0), floor(5.0, 0.0)],
+    ] {
+        set_faces(&mut zone, faces);
+        assert_eq!(zone.surfaces(xz, 3.0, None).nearest, Some(5.0));
+        // A higher face farther from the reference never replaces a nearer one.
+        assert_eq!(zone.surfaces(xz, 1.25, None).nearest, Some(1.0));
+        assert_eq!(zone.surfaces(xz, 4.5, None).nearest, Some(5.0));
+    }
+}
+
+#[test]
+fn t_zon_04_nearest_surface_measures_from_the_reference_height() {
+    let mut zone = single_cell();
+    let xz = Vec2::ZERO;
+    set_faces(&mut zone, vec![floor(1.0, 0.0), floor(5.0, 0.0)]);
+    assert_eq!(zone.nearest_surface(xz, 3.75).unwrap().point.y, 5.0);
+    assert_eq!(zone.nearest_surface(xz, 2.75).unwrap().point.y, 1.0);
+    assert_eq!(zone.nearest_surface(xz, 3.0).unwrap().point.y, 5.0);
+    assert!(zone.nearest_surface(Vec2::splat(-8.0), 3.0).is_none());
+}
+
+#[test]
+fn t_zon_05_movement_probe_starts_at_probe_height_and_walks_to_its_end() {
+    // A low face covers only 0.25 to 1.0 m above the ground, so only a probe at 0.5 m meets it.
+    let mut zone = single_cell();
+    let settings = settings();
+    set_faces(&mut zone, vec![band(Vec3::X, Vec3::NEG_X, 0.25, 1.0, Face::WALL)]);
+    let probe = zone.movement_probe(Vec3::ZERO, Vec3::X, 0.75, &settings, None);
+    assert!(probe.blocked);
+    assert_point(probe.hit.unwrap().point, Vec3::new(1.0, 0.5, 0.0));
+    let raised = zone.movement_probe(Vec3::Y, Vec3::X, 0.75, &settings, None);
+    assert!(raised.hit.is_none());
+
+    // The face sits only in the fourth cell, which the walk reaches at the far end of the search.
+    let row = row_with_faces_in_last_cell(vec![wall(3.0 * Vec3::X, Vec3::NEG_X, Face::WALL)]);
+    let probe = row.movement_probe(Vec3::ZERO, Vec3::X, 3.0, &settings, None);
+    assert_eq!(probe.hit.unwrap().t, 3.0);
+    assert!(probe.blocked);
+}
+
+#[test]
+fn t_zon_06_ground_pick_walks_to_the_pick_length() {
+    let settings = settings();
+    let row = row_with_faces_in_last_cell(vec![wall(3.0 * Vec3::X, Vec3::NEG_X, 0)]);
+    let ray = Ray {
+        origin: Vec3::ZERO,
+        direction: Vec3::X,
+    };
+    let pick = row.ground_pick(ray, &settings, || None);
+    assert!(
+        matches!(pick, Some(GroundPick::Zone(hit)) if hit.t == 3.0),
+        "{pick:?}"
+    );
+}
+
+#[test]
+fn t_zon_06_ground_pick_steepness_uses_the_face_normal() {
+    // A level face away from the grid origin, with vertices that do not share the origin's height,
+    // is seen two-sided, so a ray from below still picks it.
+    let mut zone = single_cell();
+    let settings = settings();
+    set_faces(
+        &mut zone,
+        vec![Face {
+            vertices: [
+                Vec3::new(-2.0, 4.0, -4.0),
+                Vec3::new(-2.0, 4.0, 4.0),
+                Vec3::new(6.0, 4.0, -4.0),
+            ],
+            flags: 0,
+        }],
+    );
+    let below = Ray {
+        origin: Vec3::ZERO,
+        direction: Vec3::Y,
+    };
+    let pick = zone.ground_pick(below, &settings, || None);
+    assert!(
+        matches!(pick, Some(GroundPick::Zone(hit)) if hit.point.abs_diff_eq(4.0 * Vec3::Y, 1e-5)),
+        "{pick:?}"
+    );
+}
+
+#[test]
+fn t_zon_07_arrival_probe_lift_lengths_and_directions() {
+    let mut settings = settings();
+    let at = Vec3::ZERO;
+    let none = |_| None;
+
+    // The ordinary probe runs at the lift height, 0.5 m, where only it meets a low face.
+    let mut low = single_cell();
+    set_faces(
+        &mut low,
+        vec![band(-0.25 * Vec3::X, Vec3::X, 0.25, 1.0, Face::ARRIVAL)],
+    );
+    assert_point(low.check_arrival(at, Vec3::X, &settings, none), Vec3::NEG_X);
+
+    // The ordinary probe ends `length - back` = 0.5 m ahead, short of a face at 1 m.
+    let mut ahead = single_cell();
+    set_faces(&mut ahead, vec![wall(Vec3::X, Vec3::X, Face::ARRIVAL)]);
+    assert_point(ahead.check_arrival(at, Vec3::X, &settings, none), at);
+
+    settings.arrival.directions = 1;
+    // The first XFAC probe is `first_length` = 1.2 m long.
+    for (x, corrected) in [(1.0, true), (1.35, false)] {
+        let mut extra = single_cell();
+        set_arrival_faces(&mut extra, vec![wall(x * Vec3::X, Vec3::X, 0)]);
+        let expected = if corrected { Vec3::NEG_X } else { at };
+        assert_point(extra.check_arrival(at, Vec3::X, &settings, none), expected);
+    }
+
+    // With `back` = 0.5 m the ordinary probe runs from 0.5 m behind to 1 m ahead.
+    settings.arrival.back = 0.5;
+    let mut behind = single_cell();
+    set_faces(&mut behind, vec![wall(Vec3::NEG_X, Vec3::X, Face::ARRIVAL)]);
+    assert_point(behind.check_arrival(at, Vec3::X, &settings, none), at);
+    let mut level = single_cell();
+    set_faces(
+        &mut level,
+        vec![band(0.9 * Vec3::X, Vec3::X, 0.25, 1.0, Face::ARRIVAL)],
+    );
+    assert_point(level.check_arrival(at, Vec3::X, &settings, none), Vec3::NEG_X);
+
+    // The second XFAC direction turns by `angle_step` from the facing, here 2 rad clockwise seen from above.
+    settings.arrival.back = 1.0;
+    settings.arrival.directions = 2;
+    settings.arrival.angle_step = 2.0;
+    let turned = Vec3::new(2.0_f32.cos(), 0.0, -(2.0_f32.sin()));
+    let mut extra = single_cell();
+    set_arrival_faces(&mut extra, vec![wall(0.8 * turned, turned, 0)]);
+    assert_point(extra.check_arrival(at, Vec3::X, &settings, none), -turned);
+}
+
+#[test]
+fn t_zon_07_an_equal_signed_distance_does_not_push_again() {
+    // Both directions probe the same face at the same signed distance; only the first one pushes.
+    let mut settings = settings();
+    settings.arrival.directions = 2;
+    settings.arrival.angle_step = 0.0;
+    settings.arrival.push = 0.1;
+    let mut ordinary = single_cell();
+    set_faces(&mut ordinary, vec![wall(-0.25 * Vec3::X, Vec3::X, Face::ARRIVAL)]);
+    assert_point(
+        ordinary.check_arrival(Vec3::ZERO, Vec3::X, &settings, |_| None),
+        -0.1 * Vec3::X,
+    );
+}
+
+#[test]
+fn t_zon_03_hits_on_the_face_plane_report_positive_zero() {
+    let triangle = [Vec3::ZERO, 2.0 * Vec3::Z, 2.0 * Vec3::X];
+    for origin in [Vec3::ZERO, Vec3::new(0.5, 0.0, 0.5), 2.0 * Vec3::X, 2.0 * Vec3::Z] {
+        for direction in [Vec3::Y, Vec3::NEG_Y] {
+            let ray = Ray { origin, direction };
+            for test in [FaceTest::Front, FaceTest::TwoSided, FaceTest::Reversed] {
+                if let Some(hit) = ray.hit(triangle, test, 0.0) {
+                    assert_eq!(
+                        hit.t.to_bits(),
+                        0.0_f64.to_bits(),
+                        "{origin} {direction} {test:?}"
+                    );
+                }
+            }
+        }
+    }
+}

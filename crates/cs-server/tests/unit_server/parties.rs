@@ -1282,7 +1282,14 @@ async fn nqs_080_085_board_lifecycle_recruit_bits_join_asks_and_adverts() {
         })
         .await;
         assert_eq!(notice.text.as_deref(), Some("board.advert"));
-        assert_eq!(notice.args, ["Chief", "@@Recruiting"]);
+        // Q-1721: `[name, message]` as NQS-085 declares them; the message escapes its `@` (STR-012).
+        assert_eq!(
+            notice.args,
+            declared_args::args(
+                declared_args::BOARD_ADVERT,
+                &[("message", "@@Recruiting"), ("name", "Chief")]
+            )
+        );
     }
     tokio::time::advance(Duration::from_secs(3)).await;
     board_declined(&mut slow, PartyCode::Timeout).await;

@@ -11,7 +11,12 @@ use cs_profile::{MAX_FILE_BYTES, MemorySource, ProfileSource, engine::controls::
 use cs_server::server::Server;
 use cs_ui::{draw::UiDrawList, tree::UiNode, windows::UiWindow};
 
-use crate::harness::{LiveSession, client_source};
+use crate::{
+    fixture::WAIT,
+    harness::{LiveSession, client_source},
+};
+use std::time::Duration;
+use tokio::time::{Instant, sleep};
 
 const ICON: &str = "icons/m8-fixture.ktx2";
 const STRINGS: &str = r#"
@@ -237,17 +242,29 @@ pub(crate) fn core(front: &FrontRuntime) -> &Core {
     front.hud().unwrap().item_core()
 }
 
-pub(super) fn icon(client: &mut LiveSession<'_>, name: &str, control: &str, present: bool) {
-    let rect = node(&client.front, name, control).rect.map(|value| value as f32);
-    let mut draw = UiDrawList::default();
-    client.front.draw_ui(&mut draw);
-    assert_eq!(
-        draw.quads
+/// Waits (up to `WAIT`, stepping frames) until the control's item icon quad is drawn or absent as `present` says.
+/// The icon's state and texture arrive over the live session and the asset pool, so a loaded machine may need a
+/// few frames more than an idle one.
+pub(super) async fn icon(client: &mut LiveSession<'_>, name: &str, control: &str, present: bool) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let rect = node(&client.front, name, control).rect.map(|value| value as f32);
+        let mut draw = UiDrawList::default();
+        client.front.draw_ui(&mut draw);
+        let drawn = draw
+            .quads
             .iter()
-            .any(|quad| quad.rect == rect && quad.texture.asset_id() == Some(ICON)),
-        present,
-        "{name}.{control} icon"
-    );
+            .any(|quad| quad.rect == rect && quad.texture.asset_id() == Some(ICON));
+        if drawn == present {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{name}.{control} icon: drawn {drawn}, expected {present}"
+        );
+        client.step();
+        sleep(Duration::from_millis(20)).await;
+    }
 }
 
 fn centre([l, t, r, b]: [i32; 4]) -> CursorPosition {

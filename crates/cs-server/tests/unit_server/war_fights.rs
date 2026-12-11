@@ -235,8 +235,39 @@ async fn war_040_042_043_kills_count_once_and_apply_clamped_points_and_money() {
     let (closed, _) = gm_seen(&mut gm, gm_entity, "war close 7").await;
     assert!(closed.ok);
     world.war_tick().await.unwrap();
-    next(&mut a, |m| is_notice(m, "war.test.won")).await;
-    next(&mut b, |m| is_notice(m, "war.test.lost")).await;
+    // WAR-110, Q-1721: each nation's own view, in `won` and `lost`'s declared order.
+    let S::Notice(won) = next(&mut a, |m| is_notice(m, "war.test.won")).await else {
+        unreachable!()
+    };
+    assert_eq!(
+        won.args,
+        declared_args::args(
+            declared_args::war("won"),
+            &[
+                ("lost", "0"),
+                ("killed", "1"),
+                ("other", "2"),
+                ("nation", "1"),
+                ("war", "@war.example")
+            ]
+        )
+    );
+    let S::Notice(lost) = next(&mut b, |m| is_notice(m, "war.test.lost")).await else {
+        unreachable!()
+    };
+    assert_eq!(
+        lost.args,
+        declared_args::args(
+            declared_args::war("lost"),
+            &[
+                ("lost", "1"),
+                ("killed", "0"),
+                ("other", "1"),
+                ("nation", "2"),
+                ("war", "@war.example")
+            ]
+        )
+    );
     drop((gm, a, b, member, c));
     world.end().await;
 }
@@ -1108,7 +1139,7 @@ zones = [1]
 nations = [1, 2]
 captures_needed = 1
 victory = ["keepers", "captures"]
-notices = { victory = "war.test.victory", capture = "war.test.capture" }
+notices = { victory = "war.test.victory", capture = "war.test.capture", objective_own = "war.test.own", objective_other = "war.test.other" }
 closing = [{ at = 10, action = "end" }]
 "#;
 
@@ -1193,6 +1224,21 @@ fn objective_content() -> Content {
              3,7,3,flag,1,500,2,2,war.flag,none,\n\
              4,7,4,keeper,1,999,2,0,war.reserve,count,\n",
         )
+}
+
+/// Q-1721: a `war_objectives.notice` of war 7 for `name` of nation 1 (no clan) and `objective`,
+/// in WAR-050's declared order.
+fn objective_notice(name: &str, objective: &str) -> Vec<String> {
+    declared_args::args(
+        declared_args::OBJECTIVE_NOTICE,
+        &[
+            ("objective", objective),
+            ("nation", "1"),
+            ("name", name),
+            ("clan", ""),
+            ("war", "@war.example"),
+        ],
+    )
 }
 
 fn switch_refused(event_id: u32) -> impl Fn(&S) -> bool {
@@ -1284,7 +1330,8 @@ async fn war_044_050_to_055_keepers_monuments_switches_gates_and_score() {
     world.war_tick().await.unwrap();
     let notice = next(&mut gm, |m| is_notice(m, "war.test.keeper")).await;
     let S::Notice(notice) = notice else { unreachable!() };
-    assert_eq!(notice.args, ["@war.example", "", "Hunter", "1", "@war.keeper"]);
+    // Q-1721: the objective notice's declared order; Hunter has no clan.
+    assert_eq!(notice.args, objective_notice("Hunter", "@war.keeper"));
     let row = stored(&world, 7).await;
     assert_eq!(row.owners.get(&1), Some(&0));
     assert_eq!((row.progress.keepers[&1], row.progress.losses[&2]), (1, 1));
@@ -1310,9 +1357,19 @@ async fn war_044_050_to_055_keepers_monuments_switches_gates_and_score() {
     .await;
     let notice = next(&mut gm, |m| is_notice(m, "war.test.monument")).await;
     let S::Notice(notice) = notice else { unreachable!() };
-    assert_eq!(notice.args, ["@war.example", "", "Hunter", "1", "@war.monument"]);
+    assert_eq!(notice.args, objective_notice("Hunter", "@war.monument"));
     // 4 for the monument and 12 from `war_score`; the flag still counts for nation 2.
     let seen = zone_barrier(&mut foe, foe_entity).await;
+    // WAR-110, Q-1721: the other nation in the zone hears `objective_other` in its declared order.
+    let other = declared_args::args(
+        declared_args::war("objective_other"),
+        &[("objective", "@war.monument"), ("war", "@war.example")],
+    );
+    assert!(
+        seen.iter().any(|m| matches!(m, S::Notice(notice)
+            if notice.text.as_deref() == Some("war.test.other") && notice.args == other)),
+        "{seen:?}"
+    );
     assert!(
         seen.iter().any(|m| matches!(m, S::WarScore(score)
             if score.scores.iter().any(|entry| entry.nation == 1 && entry.score == 16))),
@@ -1328,6 +1385,47 @@ async fn war_044_050_to_055_keepers_monuments_switches_gates_and_score() {
         |m| matches!(m, S::WarObjectiveChange(change) if change.index == 3 && change.owner == 1),
     )
     .await;
+    let S::Notice(own) = next(&mut player, |m| is_notice(m, "war.test.own")).await else {
+        unreachable!()
+    };
+    assert_eq!(
+        own.args,
+        declared_args::args(
+            declared_args::war("objective_own"),
+            &[("objective", "@war.flag"), ("war", "@war.example")]
+        )
+    );
+    // WAR-110, Q-1721: the capture and the victory it decides, in their declared order.
+    let S::Notice(capture) = next(&mut gm, |m| is_notice(m, "war.test.capture")).await else {
+        unreachable!()
+    };
+    assert_eq!(
+        capture.args,
+        declared_args::args(
+            declared_args::war("capture"),
+            &[
+                ("count", "1"),
+                ("objective", "@war.flag"),
+                ("nation", "1"),
+                ("war", "@war.example")
+            ]
+        )
+    );
+    let S::Notice(victory) = next(&mut gm, |m| is_notice(m, "war.test.victory")).await else {
+        unreachable!()
+    };
+    assert_eq!(
+        victory.args,
+        declared_args::args(
+            declared_args::war("victory"),
+            &[
+                ("lost", "0"),
+                ("killed", "0"),
+                ("winner", "1"),
+                ("war", "@war.example")
+            ]
+        )
+    );
     player.interact(npcs[&5]).unwrap();
     next(&mut player, switch_refused(500)).await;
     let row = stored(&world, 7).await;

@@ -54,6 +54,56 @@ pub const EVENTS: [&str; 9] = [
     "familiar_level_up",
 ];
 
+/// The group holding every event binding: `effects.events.<event>.<field>`.
+pub const EVENTS_GROUP: &str = "effects.events";
+
+/// The fields of one event binding, engine or profile event alike (FXR-098).
+pub const EVENT_FIELDS: [&str; 3] = ["ids", "choice", "joint"];
+
+/// The type and neutral default of one event binding field (FXR-098). Engine events and a profile's own events
+/// use the same rules.
+#[must_use]
+pub fn event_field(field: &str) -> Option<(ValueType, ProfileValue)> {
+    Some(match field {
+        "ids" => (
+            ValueType::list(ValueType::int(0, u32::MAX.into()), 0, 16),
+            ProfileValue::List(Vec::new()),
+        ),
+        "choice" => (
+            ValueType::enumeration(&["first", "nation", "random"]),
+            ProfileValue::from("first"),
+        ),
+        "joint" => (
+            ValueType::OneOf(vec![
+                ValueType::int(i16::MIN.into(), i16::MAX.into()),
+                ValueType::enumeration(&["highest"]),
+            ]),
+            ProfileValue::Int(-1),
+        ),
+        _ => return None,
+    })
+}
+
+/// Whether `name` can be an event of the profile's own (FXR-098, Q-1714): a value-file key segment
+/// `[a-z][a-z0-9_]*` of at most 64 bytes that is not an engine event's name. Only the server's `effect` event
+/// action starts such an event.
+#[must_use]
+pub fn is_profile_event_name(name: &str) -> bool {
+    crate::schema::is_valid_segment(name) && !EVENTS.contains(&name)
+}
+
+/// The names of the events a loaded profile binds of its own (FXR-098, Q-1714), sorted. Engine events are not
+/// listed.
+pub fn profile_events(profile: &Profile) -> impl Iterator<Item = &str> + '_ {
+    profile.values().filter_map(|(key, _)| {
+        let name = key
+            .strip_prefix(EVENTS_GROUP)?
+            .strip_prefix('.')?
+            .strip_suffix(".ids")?;
+        is_profile_event_name(name).then_some(name)
+    })
+}
+
 pub fn register_profile(schema: &mut ProfileSchema) -> Result<(), RegisterError> {
     let skill_joint = ValueType::int(-1, 255);
     schema.register(Entry::constant(
@@ -411,27 +461,21 @@ pub fn register_profile(schema: &mut ProfileSchema) -> Result<(), RegisterError>
         ))?;
     }
     for event in EVENTS {
-        schema.register(Entry::constant(
-            &format!("effects.events.{event}.joint"),
-            ValueType::OneOf(vec![
-                ValueType::int(i16::MIN.into(), i16::MAX.into()),
-                ValueType::enumeration(&["highest"]),
-            ]),
-            -1i64,
-            "Entity joint for this presentation event.",
-        ))?;
-        schema.register(Entry::constant(
-            &format!("effects.events.{event}.ids"),
-            ValueType::list(ValueType::int(0, u32::MAX.into()), 0, 16),
-            ProfileValue::List(Vec::new()),
-            "Effect IDs for this presentation event.",
-        ))?;
-        schema.register(Entry::switch(
-            &format!("effects.events.{event}.choice"),
-            ValueType::enumeration(&["first", "nation", "random"]),
-            "first",
-            "Rule for selecting an effect ID from the event's list.",
-        ))?;
+        for (field, description) in [
+            ("joint", "Entity joint for this presentation event."),
+            ("ids", "Effect IDs for this presentation event."),
+            ("choice", "Rule for selecting an effect ID from the event's list."),
+        ] {
+            let Some((ty, default)) = event_field(field) else {
+                continue;
+            };
+            let name = format!("{EVENTS_GROUP}.{event}.{field}");
+            schema.register(if field == "choice" {
+                Entry::switch(&name, ty, default, description)
+            } else {
+                Entry::constant(&name, ty, default, description)
+            })?;
+        }
     }
     Ok(())
 }

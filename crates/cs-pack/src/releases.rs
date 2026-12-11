@@ -30,7 +30,7 @@ use crate::{
     layout::{PackageSpec, release_path, signature_path},
     progress::{Phase, Progress},
     tables,
-    validate::{required_strings, server_data, zone_server},
+    validate::{required_strings, server_data, strings as strings_validation, zone_server},
 };
 
 fn frame_limit(limits: &Limits) -> u64 {
@@ -359,15 +359,15 @@ fn load_profile(resolver: &Resolver, events: &EventAssets) -> Result<(Profile, B
 
 /// STR-004 and OPS-030A: checks every strings asset and returns a warning for each string a published package set
 /// must define that the default language lacks. A release without strings assets is not checked for them.
+/// STR-005A (Q-1723): a translation's declarations, across packages, only repeat the default language's.
 fn validate_strings(resolver: &Resolver, profile: &Profile, progress: &Progress) -> Result<Vec<String>> {
     let default = strings::language_key(fonts::default_language(profile))?;
-    let mut has_strings = false;
     let mut has_default = false;
     let mut defined = BTreeSet::new();
+    let mut assets = Vec::new();
     for asset in resolver.assets_for(Role::Both) {
         let entry = asset.entry();
         if entry.kind == AssetKind::Strings {
-            has_strings = true;
             let bytes = resolver.read(&entry.id)?;
             let language = strings::validate(&bytes, entry.id.as_str()).context(&entry.id)?;
             if language == default {
@@ -375,14 +375,20 @@ fn validate_strings(resolver: &Resolver, profile: &Profile, progress: &Progress)
                 let table = strings::read(bytes.as_slice(), entry.id.as_str()).context(&entry.id)?;
                 defined.extend(table.entries().map(|(id, _)| id.to_owned()));
             }
+            assets.push((entry.id.clone(), bytes));
             progress.advance(1);
         }
     }
-    if has_strings && !has_default {
+    if !assets.is_empty() && !has_default {
         return Err(
             format!("no strings assets for default language {default:?} (strings.default_language)").into(),
         );
     }
+    strings_validation::check_declarations(
+        &default,
+        assets.iter().map(|(id, bytes)| (id, id, bytes.as_slice())),
+        true,
+    )?;
     Ok(if has_default {
         required_strings::release_warnings(&default, &defined)
     } else {

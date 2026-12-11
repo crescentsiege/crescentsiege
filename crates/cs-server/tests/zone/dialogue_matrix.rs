@@ -208,7 +208,7 @@ const ACTION_CASES: &[(&str, bool)] = &[
         "{op='notice',kind='system',text='test.answer',args=['a'],to='self'}",
         true,
     ),
-    ("{op='effect',event='unknown',on='self'}", true),
+    ("{op='effect',event='procession',on='self'}", true),
     ("{op='showcase',item=501}", true),
     ("{op='story_scene',scene=1}", true),
     ("{op='action',action=3,on='npc'}", true),
@@ -426,9 +426,10 @@ fn matrix_release() -> BuiltRelease {
         [
             (
                 "profile/profile.toml",
-                "name='synthetic'\nversion='1.0.0'\nprofile_api='1.0'\n[parts]\nvalues=['looks','quests_party','items']",
+                "name='synthetic'\nversion='1.0.0'\nprofile_api='1.0'\n[parts]\nvalues=['effects','looks','quests_party','items']",
             ),
             ("profile/items.toml", "[inventory]\nmoney_max=1000\ncapacity=10"),
+            ("profile/effects.toml", "[events.procession]\nids=[7001]"),
             ("tables/items.toml", ITEMS),
             ("tables/classes.toml", CLASSES),
             ("tables/stats.toml", "[[row]]\nid=9\nkey='wit'"),

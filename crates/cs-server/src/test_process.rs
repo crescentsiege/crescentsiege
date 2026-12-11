@@ -7,6 +7,12 @@
 //! alone, in a child process of its test binary, where no other test reaches its call sites. The child also keeps
 //! an idle second dispatcher registered, so a call site's interest is the union of every live subscriber's,
 //! whichever of the test's own threads reaches it first.
+//!
+//! A test that counts the log files retention deletes runs alone for another reason. Retention skips a part
+//! whose lock file is locked, as another process's live log. Starting a process (as this module does) copies the
+//! parent's open files into the child until it executes its program, so a lock file another test has just
+//! released can still be held by a child of a third for that while, and the part it guards outlives its
+//! rotation. In a process of its own no other test starts a process.
 
 use std::sync::OnceLock;
 

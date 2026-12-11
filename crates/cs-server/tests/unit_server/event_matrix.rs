@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use cs_bot::proto::NpcPromptAnswer;
+use cs_bot::proto::{EventEffect, NpcPromptAnswer};
 use cs_storage::{EventCommit, StatValue};
 
 use super::npc_events::{Talk, talk_content};
@@ -217,7 +217,7 @@ const ACTION_CASES: &[(&str, bool)] = &[
         "{op='notice',kind='system',text='test.answer',args=['a'],to='self'}",
         true,
     ),
-    ("{op='effect',event='unknown',on='self'}", true),
+    ("{op='effect',event='procession',on='self'}", true),
     ("{op='showcase',item=501}", true),
     ("{op='story_scene',scene=1}", true),
     ("{op='action',action=3,on='npc'}", true),
@@ -430,9 +430,10 @@ fn matrix_content() -> Content {
     talk_content(&events(), RULES, "[dialogue]\nmax_runs=100", "")
         .file(
             "profile/profile.toml",
-            "name='synthetic'\nversion='1.0.0'\nprofile_api='1.0'\n[parts]\nvalues=['looks','quests_party','items']",
+            "name='synthetic'\nversion='1.0.0'\nprofile_api='1.0'\n[parts]\nvalues=['effects','looks','quests_party','items']",
         )
         .file("profile/items.toml", "[inventory]\nmoney_max=1000\ncapacity=10")
+        .file("profile/effects.toml", "[events.procession]\nids=[7001]")
         .file("tables/items.toml", ITEMS)
         .file("tables/classes.toml", CLASSES)
         .file("tables/stats.toml", "[[row]]\nid=9\nkey='wit'")
@@ -524,6 +525,55 @@ async fn seeded(world: &World) -> CharId {
         .await
         .unwrap();
     created.id
+}
+
+/// NQS-022 `effect`, FXR-098 (Q-1714, Q-1718): the action sends `EventEffect { id, event }` with the
+/// profile event's name on the run's character to its view (the character and a player beside it), and no
+/// `EntityAction`.
+#[tokio::test]
+async fn nqs_022_the_effect_action_sends_event_effect_to_the_view() {
+    let _timed = Timed::start("nqs_022_effect");
+    let events = "[[event]]\nid=40\ndo=[{op='effect',event='procession',on='self'}]";
+    let content = talk_content(events, "return {}", "", "")
+        .file(
+            "profile/profile.toml",
+            "name='synthetic'\nversion='1.0.0'\nprofile_api='1.0'\n[parts]\nvalues=['effects','looks','quests_party']",
+        )
+        .file("profile/effects.toml", "[events.procession]\nids=[7001, 3]\nchoice='nation'");
+    let world = Talk::world(content).await;
+    let sage = world
+        .player(Seed::new("StorySage").at(4.0, 4.0).gm(GmLevel::GameMaster))
+        .await;
+    let watcher = world.player(Seed::new("Watcher").at(5.0, 4.0)).await;
+    let mut talk = Talk::enter(world, "StorySage", sage).await;
+    let (mut watcher_bot, watcher_id, _) = talk.world.join("Watcher", watcher).await;
+    zone_barrier(&mut watcher_bot, watcher_id).await;
+
+    let (result, before) = talk.gm("event 40").await;
+    assert_eq!(result.text, "event completed", "{result:?}");
+    let expected = EventEffect {
+        id: talk.id,
+        event: "procession".to_owned(),
+    };
+    let sent: Vec<_> = before
+        .iter()
+        .filter(|message| {
+            matches!(
+                message,
+                ServerMessage::EventEffect(_) | ServerMessage::EntityAction(_)
+            )
+        })
+        .collect();
+    assert_eq!(sent, [&ServerMessage::EventEffect(expected.clone())]);
+    let seen = message(&mut watcher_bot, |message| match message {
+        ServerMessage::EventEffect(effect) => Some(effect),
+        ServerMessage::EntityAction(action) => panic!("{action:?}"),
+        _ => None,
+    })
+    .await;
+    assert_eq!(seen, expected);
+    drop(watcher_bot);
+    talk.end().await;
 }
 
 /// NQS-021: each condition holds or fails at its bounds (also after a talk, a text answer and a

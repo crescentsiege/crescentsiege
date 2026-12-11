@@ -1,7 +1,7 @@
 use cs_formats::events::{Event, EventSet, FORMAT_VERSION};
 use cs_proto::{
-    DialogChoice, DialogQuest, DialogStyle, EntityAction, EntityId, Notice, NpcDialog, NpcPrompt, PromptKind,
-    QuestMapOpen, Role, ServerMessage, StoryScene,
+    DialogChoice, DialogQuest, DialogStyle, EntityAction, EntityId, EventEffect, Notice, NpcDialog,
+    NpcPrompt, PromptKind, QuestMapOpen, Role, ServerMessage, StoryScene,
 };
 use cs_script::Value as ScriptValue;
 use cs_storage::{EventLog, ItemLogKind};
@@ -70,15 +70,15 @@ impl Run<'_> {
                 } else {
                     Some(self.player.spawn.id)
                 };
-                let action = if name == "effect" {
-                    text(op, "event")
-                        .and_then(|event| self.zone.simulation.data.event_effects.get(event).copied())
-                } else {
-                    integer(op, "action")
-                };
-                if let (Some(entity), Some(action)) = (entity, action) {
-                    self.effects.push(Effect::Entity(entity, action));
-                }
+                // FXR-098 (Q-1714, Q-1718): `effect` sends its event by name; the load check accepted it.
+                let effect = entity.and_then(|entity| {
+                    if name == "effect" {
+                        text(op, "event").map(|event| Effect::Event(entity, event.to_owned()))
+                    } else {
+                        integer(op, "action").map(|action| Effect::Entity(entity, action))
+                    }
+                });
+                self.effects.extend(effect);
             }
             "class_change" => {
                 let Some(class) = integer(op, "to") else {
@@ -644,6 +644,14 @@ fn audience(op: &Table) -> Audience {
 }
 
 impl Zone {
+    /// `message` about entity `id` to `id`'s view, `id` included when it is a player (as `EntityAction` goes).
+    fn publish_to_view(&self, id: EntityId, message: ServerMessage) {
+        self.send_entity_update(id, &self.neighbours(id), &message);
+        if let Some(player) = self.residents.get(&id) {
+            player.output.send(Role::World, message);
+        }
+    }
+
     pub(in crate::zone) fn publish_event_effects(&mut self, entity: EntityId, effects: Vec<Effect>) {
         // Retain the run's character for a scene ordered after a placement in this batch.
         let scene_source = self
@@ -659,16 +667,17 @@ impl Zone {
             match effect {
                 Effect::Dialogue(message, choices) => self.send_dialogue(entity, message, choices),
                 Effect::Prompt(message, event) => self.send_prompt(entity, message, event),
-                Effect::Entity(id, action) => {
-                    let message = ServerMessage::EntityAction(EntityAction {
+                Effect::Entity(id, action) => self.publish_to_view(
+                    id,
+                    ServerMessage::EntityAction(EntityAction {
                         id,
                         action,
                         target: None,
-                    });
-                    self.send_entity_update(id, &self.neighbours(id), &message);
-                    if let Some(player) = self.residents.get(&id) {
-                        player.output.send(Role::World, message);
-                    }
+                    }),
+                ),
+                // NQS-022 `effect` (FXR-098, Q-1718): the client applies the event's choice and joint.
+                Effect::Event(id, event) => {
+                    self.publish_to_view(id, ServerMessage::EventEffect(EventEffect { id, event }));
                 }
                 Effect::Message(audience, message @ ServerMessage::StoryScene(_)) => {
                     self.publish_story_scene(entity, scene_source.as_ref(), audience, message);

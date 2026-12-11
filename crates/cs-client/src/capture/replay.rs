@@ -228,6 +228,20 @@ fn input(script: &str) -> Result<Vec<Vec<InputEvent>>> {
                 frames.push(vec![InputEvent::Text(TextEvent::Chars(value.into()))]);
             }
             "key" => {
+                // Q-1710: `key NAME hold N` presses, then releases N frames later, so per-frame bindings see the press.
+                let (value, hold) = match value.split_once(" hold ") {
+                    Some((name, frames)) => {
+                        let hold = frames
+                            .trim()
+                            .parse::<usize>()
+                            .map_err(|_| "key hold needs a frame count")?;
+                        if hold == 0 {
+                            return Err("key hold needs at least one frame".into());
+                        }
+                        (name.trim(), Some(hold))
+                    }
+                    None => (value, None),
+                };
                 let name = match value {
                     "Return" => "Enter",
                     "Esc" => "Escape",
@@ -235,22 +249,34 @@ fn input(script: &str) -> Result<Vec<Vec<InputEvent>>> {
                 };
                 let logical = NamedKey::from_name(name)
                     .map(LogicalKey::Named)
-                    .or_else(|| (name.chars().count() == 1).then(|| LogicalKey::Character(name.into())))
-                    .ok_or("unknown capture input key")?;
-                let physical = KeyCode::from_name(name)
-                    .map(PhysicalKey::Code)
-                    .unwrap_or(PhysicalKey::Unidentified(None));
-                let event = |state| {
-                    InputEvent::Key(KeyEvent {
-                        physical,
-                        logical: logical.clone(),
+                    .or_else(|| (name.chars().count() == 1).then(|| LogicalKey::Character(name.into())));
+                let key = match logical {
+                    Some(logical) => KeyEvent {
+                        physical: KeyCode::from_name(name)
+                            .map(PhysicalKey::Code)
+                            .unwrap_or(PhysicalKey::Unidentified(None)),
+                        logical,
                         location: KeyLocation::Standard,
-                        state,
+                        state: Pressed,
                         repeat: false,
                         synthetic: false,
-                    })
+                    },
+                    // Q-1708: a W3C `code` name sends its physical key and the default layout's logical key.
+                    None if KeyCode::from_name(name).is_some() => super::session::input::key(name)?,
+                    None => return Err("unknown capture input key".into()),
                 };
-                frames.push(vec![event(Pressed), event(Released)]);
+                let event = |state| InputEvent::Key(KeyEvent { state, ..key.clone() });
+                match hold {
+                    None => frames.push(vec![event(Pressed), event(Released)]),
+                    Some(hold) => {
+                        if frames.len() + hold + 1 > 4096 {
+                            return Err("too many input events in a capture entry".into());
+                        }
+                        frames.push(vec![event(Pressed)]);
+                        frames.extend(std::iter::repeat_n(Vec::new(), hold - 1));
+                        frames.push(vec![event(Released)]);
+                    }
+                }
             }
             _ => return Err("expected click, move, type or key".into()),
         }
@@ -263,6 +289,18 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
 
     use super::*;
+    use crate::input::{
+        bindings::{ActionContext, Bindings},
+        keys::KeyStates,
+    };
+    use cs_platform::input::{
+        ButtonState, InputEvent, KeyCode, KeyEvent, KeyLocation, LogicalKey, NamedKey, PhysicalKey,
+    };
+    use cs_profile::{
+        Profile,
+        engine::{engine_tables, profile_schema},
+    };
+    use cs_ui::{UiFrame, input::KeyboardEvent};
 
     fn entries(actions: &str) -> Result<Vec<Entry>> {
         #[derive(serde::Deserialize)]
@@ -419,5 +457,176 @@ actions = [
         }
         let many = ["1000 x click 1,1"; 3].join("; ");
         assert!(input(&many).is_err(), "4096 events are the limit");
+    }
+
+    /// The key a `key NAME` entry sends: one frame holding its press and its release, which agree.
+    fn sent(name: &str) -> KeyEvent {
+        let frames = input(&format!("key {name}")).unwrap();
+        let [frame] = frames.as_slice() else {
+            panic!("{name}: {} frames", frames.len());
+        };
+        let [InputEvent::Key(press), InputEvent::Key(release)] = frame.as_slice() else {
+            panic!("{name}: {frame:?}");
+        };
+        assert_eq!(press.state, ButtonState::Pressed, "{name}");
+        assert_eq!(
+            KeyEvent {
+                state: ButtonState::Pressed,
+                ..release.clone()
+            },
+            *press,
+            "{name}"
+        );
+        press.clone()
+    }
+
+    /// REF-018 (Q-1708): `key NAME` takes a W3C physical code name as well as a logical name. A physical name sends
+    /// its physical key and the logical key it gives on the default (US) layout; a logical name sends what it did
+    /// before; anything else is still refused.
+    #[test]
+    fn ref_018_capture_key_takes_physical_code_names_with_their_default_logical_key() {
+        use KeyLocation::{Left, Standard};
+        let character = |text: &str| LogicalKey::Character(text.into());
+        for (name, logical, location) in [
+            ("KeyQ", character("q"), Standard),
+            ("Digit1", character("1"), Standard),
+            ("ArrowUp", LogicalKey::Named(NamedKey::ArrowUp), Standard),
+            ("ShiftLeft", LogicalKey::Named(NamedKey::Shift), Left),
+            ("F1", LogicalKey::Named(NamedKey::F1), Standard),
+            ("Minus", character("-"), Standard),
+            ("Numpad7", character("7"), KeyLocation::Numpad),
+        ] {
+            let key = sent(name);
+            let physical = PhysicalKey::Code(KeyCode::from_name(name).unwrap());
+            assert_eq!(
+                (key.physical, key.logical, key.location),
+                (physical, logical, location),
+                "{name}"
+            );
+        }
+        // Logical names are unchanged: a character has no physical key, a named key keeps its own.
+        for (name, physical, logical) in [
+            ("q", PhysicalKey::Unidentified(None), character("q")),
+            ("1", PhysicalKey::Unidentified(None), character("1")),
+            (
+                "Shift",
+                PhysicalKey::Unidentified(None),
+                LogicalKey::Named(NamedKey::Shift),
+            ),
+            (
+                "Esc",
+                PhysicalKey::Code(KeyCode::Escape),
+                LogicalKey::Named(NamedKey::Escape),
+            ),
+        ] {
+            let key = sent(name);
+            assert_eq!(
+                (key.physical, key.logical, key.location),
+                (physical, logical, KeyLocation::Standard),
+                "{name}"
+            );
+        }
+        for name in ["keyq", "KeyQQ", "Digit", "Nothing"] {
+            let error = input(&format!("key {name}")).err().unwrap();
+            assert_eq!(error.to_string(), "unknown capture input key", "{name}");
+        }
+    }
+
+    /// REF-018 (Q-1708): a binding on a physical key (INP-030) fires from a capture's physical key name; the logical
+    /// name has no physical key, so it does not. Each event gets its own frame here, as a key held for a frame does.
+    #[test]
+    fn ref_018_capture_physical_key_name_fires_its_binding() {
+        let profile = Profile::defaults(&profile_schema().unwrap(), &engine_tables().unwrap());
+        let bindings = Bindings::new(&profile);
+        let context = ActionContext {
+            world_handlers: true,
+            ..ActionContext::default()
+        };
+        let fired = |name: &str| {
+            let mut keys = KeyStates::default();
+            let mut actions = Vec::new();
+            for event in input(&format!("key {name}")).unwrap().concat() {
+                let InputEvent::Key(key) = event else {
+                    continue;
+                };
+                let mut frame = UiFrame::default();
+                frame.input.keyboard.push(KeyboardEvent::Key(key));
+                keys.sample(&frame);
+                actions.extend(bindings.actions(&keys, context));
+            }
+            actions
+        };
+        assert_eq!(fired("Digit1"), ["hotkey:1"]);
+        assert!(fired("1").is_empty());
+    }
+
+    /// REF-018 (Q-1710): `key NAME hold N` presses in one frame and releases N frames later, so a binding sampled
+    /// once per frame sees the press; `key NAME` keeps its press and release in one frame, which such a binding
+    /// does not see.
+    #[test]
+    fn ref_018_capture_key_hold_releases_n_frames_later_so_frame_bindings_fire() {
+        use ButtonState::{Pressed, Released};
+        let states = |script: &str| -> Vec<Vec<ButtonState>> {
+            input(script)
+                .unwrap()
+                .iter()
+                .map(|frame| {
+                    frame
+                        .iter()
+                        .map(|event| match event {
+                            InputEvent::Key(key) => key.state,
+                            other => panic!("{other:?}"),
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        assert_eq!(states("key Digit1"), [vec![Pressed, Released]]);
+        assert_eq!(states("key Digit1 hold 1"), [vec![Pressed], vec![Released]]);
+        assert_eq!(
+            states("key KeyW hold 3; key q"),
+            [
+                vec![Pressed],
+                vec![],
+                vec![],
+                vec![Released],
+                vec![Pressed, Released]
+            ]
+        );
+        for (script, error) in [
+            ("key Digit1 hold 0", "key hold needs at least one frame"),
+            ("key Digit1 hold", "unknown capture input key"),
+            ("key Digit1 hold x", "key hold needs a frame count"),
+            ("key Digit1 hold -1", "key hold needs a frame count"),
+            ("key Nothing hold 2", "unknown capture input key"),
+            ("key Digit1 hold 4096", "too many input events in a capture entry"),
+        ] {
+            assert_eq!(input(script).err().unwrap().to_string(), error, "{script}");
+        }
+
+        // Sampled frame by frame, as the replay timeline delivers them.
+        let profile = Profile::defaults(&profile_schema().unwrap(), &engine_tables().unwrap());
+        let bindings = Bindings::new(&profile);
+        let context = ActionContext {
+            world_handlers: true,
+            ..ActionContext::default()
+        };
+        let fired = |script: &str| {
+            let mut keys = KeyStates::default();
+            let mut actions = Vec::new();
+            for events in input(script).unwrap() {
+                let mut frame = UiFrame::default();
+                for event in events {
+                    if let InputEvent::Key(key) = event {
+                        frame.input.keyboard.push(KeyboardEvent::Key(key));
+                    }
+                }
+                keys.sample(&frame);
+                actions.extend(bindings.actions(&keys, context));
+            }
+            actions
+        };
+        assert_eq!(fired("key Digit1 hold 2"), ["hotkey:1"]);
+        assert!(fired("key Digit1").is_empty());
     }
 }

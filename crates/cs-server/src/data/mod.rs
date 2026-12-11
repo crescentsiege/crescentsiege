@@ -100,7 +100,6 @@ pub struct ServerData {
     pub(crate) events: events::Events,
     pub(crate) quests: quests::Quests,
     pub(crate) classes: Option<Arc<Table>>,
-    pub(crate) event_effects: BTreeMap<String, u16>,
 }
 
 impl ServerData {
@@ -227,20 +226,6 @@ impl ServerData {
             events,
             quests: quests::Quests::load(tables, profile),
             classes: tables.get("classes").cloned(),
-            event_effects: profile
-                .values()
-                .filter_map(|(key, value)| {
-                    let name = key.strip_prefix("effects.events.")?.strip_suffix(".ids")?;
-                    let cs_profile::ProfileValue::List(ids) = value else {
-                        return None;
-                    };
-                    let cs_profile::ProfileValue::Int(id) = ids.first()? else {
-                        return None;
-                    };
-                    let action = u16::try_from(*id).ok()?;
-                    Some((name.to_owned(), action))
-                })
-                .collect(),
             zones,
             form_choices: tables.get("form_choices").cloned(),
             fortune_weights: tables.get("fortune_weights").cloned(),

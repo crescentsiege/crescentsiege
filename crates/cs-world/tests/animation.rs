@@ -772,3 +772,64 @@ fn frame_order_lod_explicit_frame_trails_and_opacity_ani_050_051() {
         ]
     );
 }
+
+#[test]
+fn t_ani_01_once_and_hold_keeps_a_pause_clip_at_its_end() {
+    let assets = Assets::new(vec![Clip {
+        blend_time: 0.5,
+        loop_mode: LoopMode::PauseBlend,
+        ..clip("pause", 10.0, 12.0, 4.0)
+    }]);
+    let mut a = assets.play();
+    a.start_main(
+        0,
+        StartOptions {
+            force: true,
+            once_and_hold: true,
+            ..no_blend()
+        },
+    )
+    .unwrap();
+    tick(&mut a, 0.75);
+    assert_eq!((a.main().frame, a.main().loop_count), (12.0, 1));
+    assert!(!a.main().pausing);
+    // Without a pause the clip never blends back to its start.
+    tick(&mut a, 0.25);
+    assert_eq!((a.main().frame, a.main().loop_count), (12.0, 2));
+    assert!(a.main().blend.is_none());
+}
+
+#[test]
+fn t_ani_01_hold_time_ends_only_once_it_is_exceeded() {
+    let assets = Assets::new(vec![clip("cycle", 2.0, 6.0, 4.0)]);
+    let mut a = assets.play();
+    a.start_main(
+        0,
+        StartOptions {
+            force: true,
+            hold_time: 0.5,
+            ..no_blend()
+        },
+    )
+    .unwrap();
+    tick(&mut a, 1.0);
+    assert_eq!((a.main().frame, a.main().loop_count), (6.0, 0));
+    // The step past the end uses up the hold exactly; the clip has not ended yet.
+    tick(&mut a, 0.5);
+    assert_eq!((a.main().frame, a.main().hold_time), (6.0, 0.0));
+    assert!(!a.main().has_ended());
+    tick(&mut a, 0.25);
+    assert_eq!((a.main().frame, a.main().loop_count), (3.0, 1));
+}
+
+#[test]
+fn t_ani_03_overlay_without_hold_or_blend_ends_on_a_zero_step() {
+    // A reversed range starts past its end, so even a zero step finishes it.
+    let assets = Assets::new(vec![clip("walk", 0.0, 9.0, 2.0), clip("reversed", 8.0, 6.0, 4.0)]);
+    let mut a = assets.play();
+    a.start_upper_with_blend(1, 0.0, Some(0.0)).unwrap();
+    assert!(a.upper().unwrap().blend.is_none());
+    tick(&mut a, 0.0);
+    assert!(a.upper().is_none());
+    assert_eq!(a.main().frame, 0.0);
+}

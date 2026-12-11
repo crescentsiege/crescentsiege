@@ -401,3 +401,39 @@ fn fms_150_profile_splits_shared_and_server_values() {
         assert!(error.contains(world_file), "{error}");
     }
 }
+
+// ISV-081: every scalar column kind, flags and lists convert to condition values; read rows give the same.
+#[test]
+fn isv_081_condition_values_convert_from_table_columns() {
+    use cs_profile::items::condition::Value as Cond;
+    let convert = Cond::from_column;
+    assert_eq!(convert(Value::Null), Some(Cond::Null));
+    assert_eq!(convert(Value::Bool(true)), Some(Cond::Bool(true)));
+    assert_eq!(convert(Value::Int(-7)), Some(Cond::Int(-7)));
+    assert_eq!(
+        convert(Value::UInt(u64::MAX)),
+        Some(Cond::Int(i128::from(u64::MAX)))
+    );
+    assert_eq!(convert(Value::F32(1.5)), Some(Cond::Float(1.5)));
+    assert_eq!(convert(Value::F64(-2.25)), Some(Cond::Float(-2.25)));
+    assert_eq!(convert(Value::Str("a")), Some(Cond::Name("a")));
+    assert_eq!(convert(Value::Text("t.b")), Some(Cond::Name("t.b")));
+    assert_eq!(convert(Value::Asset("c/d")), Some(Cond::Name("c/d")));
+    assert_eq!(
+        convert(Value::Enum { index: 3, name: "e" }),
+        Some(Cond::Name("e"))
+    );
+    assert_eq!(
+        convert(Value::List(vec![Value::UInt(1), Value::Str("x")])),
+        Some(Cond::List(vec![Cond::Int(1), Cond::Name("x")]))
+    );
+
+    let states = open(ITEM_STATES, STATES);
+    let state = states.get(1).unwrap();
+    assert_eq!(
+        state.get("flags").and_then(convert),
+        Some(Cond::List(vec![Cond::Name("no_trade"), Cond::Name("no_service")]))
+    );
+    assert_eq!(state.get("label").and_then(convert), Some(Cond::Null));
+    assert_eq!(state.get("countdown").and_then(convert), Some(Cond::Bool(false)));
+}

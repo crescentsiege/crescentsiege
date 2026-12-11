@@ -1454,6 +1454,175 @@ ok = "OK"
     );
 }
 
+// STR-005A (Q-1722): declared arguments reach the compiled asset, a placeholder a declaration lacks warns without
+// failing, in any language, and a bad declaration fails the build naming the file and the key.
+#[test]
+fn str_005a_build_writes_declarations_and_warns_for_undeclared_placeholders() {
+    use cs_formats::strings;
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input");
+    let out = dir.path().join("out");
+    descriptor(&input, "base", "");
+    put(
+        &input,
+        "strings/en/note.toml",
+        r#"
+note.won = { text = "{winner} beat {loser} at {place}", args = ["place", "winner"] }
+note.full = { text = "{a} and {b}", args = ["b", "a"] }
+note.plain = "{x} then {y}"
+"#,
+    );
+    put(
+        &input,
+        "strings/de/note.toml",
+        "[note]\nwon = { text = '{winner} {loser} {loser}', args = ['place', 'winner'] }\nfull = '{b} {a}'",
+    );
+    let result = build(&input, &out).output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let stderr = String::from_utf8(result.stderr).unwrap();
+    let mut warnings: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.contains("declared args"))
+        .collect();
+    warnings.sort_unstable();
+    assert_eq!(
+        warnings,
+        [
+            "warning: strings/de/note.toml: string note.won (de): placeholder {loser} is not among its declared args",
+            "warning: strings/en/note.toml: string note.won (en): placeholder {loser} is not among its declared args",
+        ],
+        "{stderr}"
+    );
+
+    let store = BlobStore::new(&out, Limits::default());
+    let mut catalog = strings::Catalog::new(strings::DEFAULT_LANGUAGE).unwrap();
+    for entry in inspect(&out, ["--package", BASE]) {
+        assert_eq!(entry.format, strings::FORMAT_VERSION);
+        let bytes = store.read_asset(&entry).unwrap();
+        if entry.id.as_str() == "strings/de/note.csstr" {
+            let table = strings::read(bytes.as_slice(), entry.id.as_str()).unwrap();
+            assert_eq!(table.args("note.won"), Some(vec!["place", "winner"]));
+            assert_eq!(table.args("note.full"), None);
+        }
+        catalog.insert(entry.id.as_str(), bytes).unwrap();
+    }
+    assert_eq!(catalog.args("note.won"), Some(vec!["place", "winner"]));
+    assert_eq!(catalog.args("note.full"), Some(vec!["b", "a"]));
+    assert_eq!(catalog.args("note.plain"), None);
+
+    let note = "strings/en/note.toml";
+    for (source, message) in [
+        (
+            "note.a = { text = 'x', args = ['1st'] }",
+            "\"1st\" is not a placeholder name",
+        ),
+        (
+            "note.a = { text = 'x', args = ['n', 'n'] }",
+            "\"n\" is declared more than once",
+        ),
+        (
+            "note.a = { text = 'x', args = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i'] }",
+            "found 9",
+        ),
+        ("note.a = { args = ['n'] }", "exactly `text`"),
+    ] {
+        put(&input, note, source);
+        failed(
+            &mut build(&input, &out),
+            &[note, "\"note.a\"", "invalid argument declaration", message],
+        );
+    }
+}
+
+// STR-005A (Q-1723): a declaration belongs to the key, made in the default language. A translation that repeats it
+// unchanged, or declares nothing, builds; one whose declaration differs, or that declares a key the default
+// language does not, fails the build naming the file, key and language, from a source table or a compiled one.
+#[test]
+fn str_005a_q1723_translation_declarations_only_repeat_the_default_language() {
+    use cs_formats::strings;
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input");
+    let out = dir.path().join("out");
+    descriptor(&input, "base", "");
+    put(
+        &input,
+        "strings/en/note.toml",
+        "note.won = { text = '{winner} beat {loser}', args = ['winner', 'loser'] }\nnote.plain = '{x}'",
+    );
+    let repeat =
+        "note.won = { text = '{loser} von {winner}', args = ['winner', 'loser'] }\nnote.plain = '[{x}]'";
+    let differing = "note.won = { text = '{loser} von {winner}', args = ['loser', 'winner'] }";
+    let extra = "note.won = '{loser} von {winner}'\nnote.plain = { text = '[{x}]', args = ['x'] }";
+    put(&input, "strings/de/note.toml", repeat);
+    put(
+        &input,
+        "strings/fr/note.toml",
+        "note.won = '{winner} bat {loser}'",
+    );
+    success(&mut build(&input, &out));
+
+    let differs = |file: &'static str| {
+        [
+            file,
+            "string note.won (de)",
+            r#"declares args ["loser", "winner"], but the default language (en) declares ["winner", "loser"]"#,
+            "may only repeat",
+        ]
+    };
+    let undeclared = |file: &'static str, key: &'static str, language: &'static str| {
+        [file, key, language, "but the default language (en) declares none"]
+    };
+    put(&input, "strings/de/note.toml", differing);
+    failed(&mut build(&input, &out), &differs("strings/de/note.toml"));
+    put(&input, "strings/de/note.toml", extra);
+    failed(
+        &mut build(&input, &out),
+        &undeclared("strings/de/note.toml", "string note.plain", "(de)"),
+    );
+
+    // The same translations, supplied compiled.
+    fs::remove_file(input.join("strings/de/note.toml")).unwrap();
+    let compiled = |source: &str| {
+        strings::write(&strings::parse_source("de", "note", source.as_bytes()).unwrap()).unwrap()
+    };
+    put(&input, "strings/de/note.csstr", compiled(repeat));
+    success(&mut build(&input, &out));
+    put(&input, "strings/de/note.csstr", compiled(differing));
+    failed(&mut build(&input, &out), &differs("strings/de/note.csstr"));
+    put(&input, "strings/de/note.csstr", compiled(extra));
+    failed(
+        &mut build(&input, &out),
+        &undeclared("strings/de/note.csstr", "string note.plain", "(de)"),
+    );
+    put(&input, "strings/de/note.csstr", compiled(repeat));
+
+    // A translation namespace the default language lacks entirely may not declare either.
+    put(
+        &input,
+        "strings/fr/tip.toml",
+        "tip.hint = { text = '{a}', args = ['a'] }",
+    );
+    failed(
+        &mut build(&input, &out),
+        &undeclared("strings/fr/tip.toml", "string tip.hint", "(fr)"),
+    );
+    put(&input, "strings/fr/tip.toml", "tip.hint = '{a}'");
+    success(&mut build(&input, &out));
+
+    // An overlay's translation is checked against the default language of the release it joins.
+    let overlay = dir.path().join("overlay");
+    descriptor(&overlay, "overlay", "overlays = ['base']");
+    put(&overlay, "strings/de/note.toml", differing);
+    success(&mut build(&overlay, &out));
+    failed(
+        dated(&mut compose(&out, 1, &[BASE, OVERLAY])),
+        &differs("strings/de/note.csstr"),
+    );
+    put(&overlay, "strings/de/note.toml", repeat);
+    success(&mut build(&overlay, &out));
+    success(dated(&mut compose(&out, 1, &[BASE, OVERLAY])));
+}
+
 /// The `warning:` lines of a successful build that name a missing string.
 fn missing_string_warnings(command: &mut Command) -> Vec<String> {
     let output = command.output().unwrap();

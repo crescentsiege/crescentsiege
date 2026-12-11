@@ -4,7 +4,10 @@ use cs_formats::strings;
 use cs_pack_core::{AssetId, AssetKind, shown};
 
 use super::Input;
-use crate::{files::Result, validate::strings::warn_templates};
+use crate::{
+    files::Result,
+    validate::strings::{warn_templates, warn_undeclared},
+};
 
 pub(super) fn compiled_id(kind: AssetKind, source: &AssetId) -> Result<Option<AssetId>> {
     if kind != AssetKind::Strings || !source.as_str().ends_with(".toml") {
@@ -35,6 +38,11 @@ pub(super) fn compile(input: &Input, bytes: &[u8], max_asset_size: u64) -> Resul
         .iter()
         .map(|(id, text)| (id.as_str(), text.as_str()));
     warn_templates(shown(&input.path), entries);
+    for (id, names) in &table.args {
+        if let Some(text) = table.get(id.as_str()) {
+            warn_undeclared(&input.source, language, id.as_str(), text, names);
+        }
+    }
     let max_bytes = usize::try_from(max_asset_size).unwrap_or(usize::MAX);
     Ok(strings::write_with_limit(&table, max_bytes)?)
 }

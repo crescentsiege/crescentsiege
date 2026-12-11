@@ -1,6 +1,8 @@
 #![allow(clippy::unwrap_used)]
 
-use cs_pack_core::folder::TextureSource;
+use std::fs;
+
+use cs_pack_core::folder::{AudioSource, FolderWalkError, TextureSource, is_metadata, walk};
 use cs_pack_core::{AssetId, AssetIdError, AssetKind, FolderRuleTable, FolderRules, FolderRulesError, Role};
 use proptest::prelude::*;
 use serde::Deserialize;
@@ -109,6 +111,25 @@ fn tex_030_rewrites_authoring_extensions_to_ktx2() {
 }
 
 #[test]
+fn auf_002_rewrites_audio_sources_to_opus_and_passes_native_flac_through() {
+    for (path, encode_flac, expected) in [
+        ("sound/a.b.wav", false, Some(AudioSource::Wav)),
+        ("sound/a.b.ogg", false, Some(AudioSource::Vorbis)),
+        ("sound/a.b.flac", true, Some(AudioSource::Flac)),
+        ("sound/a.b.wav", true, Some(AudioSource::Wav)),
+        ("sound/a.b.flac", false, None),
+        ("sound/a.b.opus", true, None),
+        ("sound/wav", true, None),
+    ] {
+        let resolved = AudioSource::resolve(&path.parse().unwrap(), encode_flac).unwrap();
+        assert_eq!(resolved.as_ref().map(|(format, _)| *format), expected, "{path}");
+        if let Some((_, id)) = resolved {
+            assert_eq!(id.as_str(), "sound/a.b.opus", "{path}");
+        }
+    }
+}
+
+#[test]
 fn pkg_082_kind_globs_supply_missing_kinds_in_file_order() {
     let rules = rules(
         r#"
@@ -189,6 +210,51 @@ fn pkg_082_083_reports_invalid_descriptor_rules() {
         let message = rules(toml).unwrap_err().to_string();
         assert!(message.contains(expected), "{message}");
     }
+}
+
+#[test]
+fn pkg_080_walk_skips_metadata_files_only_where_reserved() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for file in [
+        "package.toml",
+        "provenance.toml",
+        "a.bin",
+        "sub/package.toml",
+        "sub/provenance.toml",
+        "sub/b.bin",
+        "nested/provenance.toml/c.bin",
+    ] {
+        let path = root.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, file).unwrap();
+    }
+
+    let mut visited = Vec::new();
+    walk::<FolderWalkError>(root, "", &mut |path, id| {
+        assert_eq!(fs::read_to_string(path).unwrap(), id.as_str());
+        visited.push(id.as_str().to_owned());
+        Ok(())
+    })
+    .unwrap();
+    visited.sort();
+    assert_eq!(
+        visited,
+        [
+            "a.bin",
+            // A directory named like a metadata file is walked, not skipped.
+            "nested/provenance.toml/c.bin",
+            "sub/b.bin",
+            // `package.toml` is reserved only at the package root.
+            "sub/package.toml",
+        ]
+    );
+
+    assert!(is_metadata("", "package.toml".as_ref()));
+    assert!(is_metadata("", "provenance.toml".as_ref()));
+    assert!(is_metadata("sub/", "provenance.toml".as_ref()));
+    assert!(!is_metadata("sub/", "package.toml".as_ref()));
+    assert!(!is_metadata("", "a.bin".as_ref()));
 }
 
 proptest! {

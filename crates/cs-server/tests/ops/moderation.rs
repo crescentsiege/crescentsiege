@@ -554,9 +554,16 @@ async fn moderation_drill_report_mute_kick_detain_ban_live_and_offline_leave_the
         },
     )
     .await;
+    // Q-1721: the arguments in `report.new`'s declared order.
     assert_eq!(
-        (told.kind.as_str(), told.args.as_slice()),
-        ("gm", ["Brawler".to_owned(), "Petitioner".to_owned()].as_slice())
+        (told.kind.as_str(), told.args),
+        (
+            "gm",
+            crate::declared_args::args(
+                crate::declared_args::REPORT_NEW,
+                &[("reporter", "Petitioner"), ("name", "Brawler")]
+            )
+        )
     );
     let list = |player: &mut InWorld| {
         player
@@ -1098,35 +1105,49 @@ impl Drop for StalledServer {
 }
 
 impl StalledServer {
+    /// Waits for the ready line. A parallel test can take the free port first; as in
+    /// `ServerProcess::start`, only that case is tried again, on another port.
     async fn start(realm: &Realm, logs: &Path) -> Self {
-        realm.write_config(free_port());
-        let child = cmd_with_clean_env()
-            .current_dir(&realm.state)
-            .arg("run")
-            .arg("--config")
-            .arg(&realm.config)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut server = Self { stderr: None, child };
-        server.stderr = server.child.stderr.take();
-        let deadline = Instant::now() + WAIT;
-        while !log_lines(logs, SERVER_LOG)
-            .iter()
-            .any(|line| line.contains("cs-server ready"))
-        {
-            assert!(
-                server.child.try_wait().unwrap().is_none(),
-                "cs-server exited early"
-            );
-            assert!(Instant::now() < deadline, "server not ready");
-            sleep(Duration::from_millis(25)).await;
+        for attempt in 1.. {
+            let port = free_port();
+            realm.write_config(port);
+            let child = cmd_with_clean_env()
+                .current_dir(&realm.state)
+                .arg("run")
+                .arg("--config")
+                .arg(&realm.config)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut server = Self { stderr: None, child };
+            server.stderr = server.child.stderr.take();
+            let deadline = Instant::now() + WAIT;
+            loop {
+                if log_lines(logs, SERVER_LOG)
+                    .iter()
+                    .any(|line| line.contains("cs-server ready"))
+                {
+                    realm.forwarder.point_at(port);
+                    return server;
+                }
+                if let Some(status) = server.child.try_wait().unwrap() {
+                    // The process has exited, so its standard error has ended.
+                    let mut text = String::new();
+                    if let Some(mut stderr) = server.stderr.take() {
+                        std::io::Read::read_to_string(&mut stderr, &mut text).unwrap();
+                    }
+                    if attempt < 5 && text.to_ascii_lowercase().contains("address already in use") {
+                        break;
+                    }
+                    panic!("cs-server exited early with {status}:\n{text}");
+                }
+                assert!(Instant::now() < deadline, "server not ready");
+                sleep(Duration::from_millis(25)).await;
+            }
         }
-        let port = ServerConfig::load(Some(&realm.config), &[]).unwrap().login.port;
-        realm.forwarder.point_at(port);
-        server
+        unreachable!()
     }
 
     /// Reads standard error from now on, so the log writer goes on.
@@ -1144,6 +1165,11 @@ impl StalledServer {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn moderation_audit_lines_are_never_dropped_from_full_log_queues() {
     const COMMANDS: usize = 1_000;
+    // Half the connection's inbound queue (`ConnectionConfig::inbound_capacity`, 128): the
+    // commands the server holds while it waits on its log never fill that queue, so its reader
+    // never waits on the session and the stall lasts as long as the drain needs, past
+    // `application_stall_timeout` (30 s) under load too.
+    const IN_FLIGHT: usize = 64;
     let built = drill_release();
     let release = Release::of(&built);
     let realm = logged_realm(
@@ -1161,11 +1187,11 @@ async fn moderation_audit_lines_are_never_dropped_from_full_log_queues() {
     let mut warden = realm.enter(&players[WARDEN]).await;
 
     // About 150 bytes of audit line a command: 150 kB, past a 64 KiB pipe and 256 queued lines.
-    // Commands go out as fast as the bot's queue takes them; once the answers stop for a quiet
-    // period the server is waiting on its log.
+    // Commands go out as fast as the bot's queue takes them, at most IN_FLIGHT unanswered; once
+    // the answers stop for a quiet period the server is waiting on its log.
     let (mut sent, mut answered) = (0, 0);
-    let mut send = |bot: &Bot| {
-        while sent < COMMANDS {
+    let mut send = |bot: &Bot, answered: usize| {
+        while sent < COMMANDS && sent - answered < IN_FLIGHT {
             match bot.gm_command(&format!("mute Brawler {}", sent % 2)) {
                 Ok(()) => sent += 1,
                 Err(BotError::QueueFull) => break,
@@ -1174,7 +1200,7 @@ async fn moderation_audit_lines_are_never_dropped_from_full_log_queues() {
         }
     };
     loop {
-        send(&warden.bot);
+        send(&warden.bot, answered);
         match timeout(QUIET, warden.bot.recv()).await {
             Ok(Ok(ServerMessage::GmResult(result))) => {
                 assert!(result.ok, "{result:?}");
@@ -1189,7 +1215,7 @@ async fn moderation_audit_lines_are_never_dropped_from_full_log_queues() {
     let stalled_at = answered;
     server.drain();
     while answered < COMMANDS {
-        send(&warden.bot);
+        send(&warden.bot, answered);
         let result = receive(&mut warden.bot, "a mute's answer", |message| match message {
             ServerMessage::GmResult(result) => Some(result),
             _ => None,

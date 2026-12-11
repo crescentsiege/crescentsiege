@@ -243,14 +243,14 @@ async fn shop_and_equip(a: &mut Live<'_>, b: &mut Live<'_>) {
     assert_eq!(text(&a.front, "shop", "string_page"), "Page 1 of 1");
     assert_eq!(core(&a.front).item(Source::Shop(0, 0)).unwrap().item, RATIONS);
     assert_eq!(core(&a.front).item(Source::Shop(0, 1)).unwrap().item, BLADE);
-    icon(a, "shop", "shop_0", true);
+    icon(a, "shop", "shop_0", true).await;
 
     let before = a.received.len();
     drag(a, "shop", "shop_0", "inv_bag_3");
     count(a, "Quantity", 2);
     item_reply(a, before, "buy two rations", InventoryReason::Buy).await;
     item(&a.front, RATIONS_BAG, RATIONS, 2);
-    icon(a, "shop", "inv_bag_3", true);
+    icon(a, "shop", "inv_bag_3", true).await;
     assert_eq!(text(&a.front, "shop", "count3"), "2");
     money(&a.front, "shop", "string_item_name", 958);
 
@@ -283,8 +283,8 @@ async fn shop_and_equip(a: &mut Live<'_>, b: &mut Live<'_>) {
     .await;
     assert!(slot(&a.front, BLADE_BAG).is_none());
     assert_eq!(item(&a.front, WORN, BLADE, 1).serial, serial);
-    icon(a, "inventory", "inv_worn_0", true);
-    icon(a, "inventory", "inv_bag_2", false);
+    icon(a, "inventory", "inv_worn_0", true).await;
+    icon(a, "inventory", "inv_bag_2", false).await;
     money(&a.front, "inventory", "text_gold", 815);
     click(a, "inventory", "btn_close");
 }
@@ -323,7 +323,7 @@ async fn repair(a: &mut Live<'_>, b: &mut Live<'_>) {
     click(a, "inventory", "inv_worn_0");
     item_reply(a, before, "repair the equipped blade", InventoryReason::Repair).await;
     assert_eq!(item(&a.front, WORN, BLADE, 1).durability, 101);
-    icon(a, "inventory", "inv_worn_0", true);
+    icon(a, "inventory", "inv_worn_0", true).await;
     money(&a.front, "inventory", "text_gold", 781);
     click(a, "inventory", "btn_close");
 }
@@ -343,8 +343,8 @@ async fn storage(a: &mut Live<'_>) {
     item_reply(a, before, "deposit the ration", InventoryReason::Storage).await;
     assert!(slot(&a.front, RATIONS_BAG).is_none());
     assert_eq!(item(&a.front, STORAGE, RATIONS, 1).serial, serial);
-    icon(a, "storage", "storage_0", true);
-    icon(a, "storage", "inv_bag_3", false);
+    icon(a, "storage", "storage_0", true).await;
+    icon(a, "storage", "inv_bag_3", false).await;
     money(&a.front, "storage", "string_item_name", 772);
     money(&a.front, "storage", "string_wareitem_name", 0);
 
@@ -353,8 +353,8 @@ async fn storage(a: &mut Live<'_>) {
     item_reply(a, before, "withdraw the ration", InventoryReason::Storage).await;
     assert!(slot(&a.front, STORAGE).is_none());
     assert_eq!(item(&a.front, RATIONS_BAG, RATIONS, 1).serial, serial);
-    icon(a, "storage", "storage_0", false);
-    icon(a, "storage", "inv_bag_3", true);
+    icon(a, "storage", "storage_0", false).await;
+    icon(a, "storage", "inv_bag_3", true).await;
     money(&a.front, "storage", "string_item_name", 772);
     money(&a.front, "storage", "string_wareitem_name", 0);
     click(a, "storage", "btn_close");
@@ -430,8 +430,8 @@ async fn trade<'a>(a: &mut Live<'a>, b: &mut Live<'a>) {
     let token = item(&b.front, TARGET_BAG, TOKEN, 1).serial;
     offer(a, b, "inv_bag_3", ration, BUYER_TRADE_MONEY).await;
     offer(b, a, "inv_bag_0", token, TRADER_TRADE_MONEY).await;
-    icon(a, "trade", "trade_own_0", true);
-    icon(b, "trade", "trade_partner_0", true);
+    icon(a, "trade", "trade_own_0", true).await;
+    icon(b, "trade", "trade_partner_0", true).await;
     money(&a.front, "trade", "string_money_my", BUYER_TRADE_MONEY.into());
     money(&b.front, "trade", "string_money_other", BUYER_TRADE_MONEY.into());
     money(&a.front, "trade", "string_money_inv", 765);
@@ -510,9 +510,9 @@ async fn trade<'a>(a: &mut Live<'a>, b: &mut Live<'a>) {
     assert!(slot(&a.front, RATIONS_BAG).is_none());
     assert_eq!(item(&a.front, BLADE_BAG, TOKEN, 1).serial, token);
     assert_eq!(item(&b.front, TARGET_BAG, RATIONS, 1).serial, ration);
-    icon(a, "inventory", "inv_bag_2", true);
-    icon(a, "inventory", "inv_bag_3", false);
-    icon(b, "inventory", "inv_bag_0", true);
+    icon(a, "inventory", "inv_bag_2", true).await;
+    icon(a, "inventory", "inv_bag_3", false).await;
+    icon(b, "inventory", "inv_bag_0", true).await;
     click(a, "inventory", "btn_close");
 }
 
@@ -521,7 +521,7 @@ async fn offer<'a>(from: &mut Live<'a>, to: &mut Live<'a>, bag: &str, serial: u6
     let to_before = to.received.len();
     drag(from, "trade", bag, "trade_own_0");
     item_ok(from, from_before, "trade item accepted").await;
-    icon(from, "trade", bag, false);
+    icon(from, "trade", bag, false).await;
 
     let from_before = from.received.len();
     click(from, "trade", "btn_gold");
@@ -550,7 +550,7 @@ async fn offer<'a>(from: &mut Live<'a>, to: &mut Live<'a>, bag: &str, serial: u6
                 if *actual == side && *money == u64::from(coins) && items.iter().any(|entry| entry.inst.serial == serial))
         }).await;
         assert_eq!(core(&client.front).item(source).unwrap().serial, serial);
-        icon(client, "trade", cell, true);
+        icon(client, "trade", cell, true).await;
         money(&client.front, "trade", field, coins.into());
     }
 }
@@ -569,9 +569,9 @@ async fn upgrade(a: &mut Live<'_>) {
     money(&a.front, "item_service", "text_gold", BUYER_AFTER_TRADE);
     let serial = item(&a.front, TARGET_BAG, RAW, 1).serial;
     drag(a, "item_service", "a_slot_0", "target");
-    icon(a, "item_service", "target", true);
+    icon(a, "item_service", "target", true).await;
     drag(a, "item_service", "a_slot_1", "powder");
-    icon(a, "item_service", "powder", true);
+    icon(a, "item_service", "powder", true).await;
     item(&a.front, POWDER_BAG, POWDER, 2);
 
     let before = a.received.len();
@@ -605,7 +605,7 @@ async fn upgrade(a: &mut Live<'_>) {
     assert_eq!(item(&a.front, TARGET_BAG, REFINED, 1).serial, serial);
     assert!(slot(&a.front, POWDER_BAG).is_none());
     money(&a.front, "item_service", "text_gold", BUYER_AFTER_UPGRADE);
-    icon(a, "item_service", "a_result", true);
+    icon(a, "item_service", "a_result", true).await;
     step_until(&mut [a], "upgrade playback settles", |[a]| {
         !ui::node(&a.front, "item_service", "btn_cancel").disabled
     })
@@ -714,7 +714,7 @@ async fn seeded_fight_and_pickup(server: &Server, a: &mut Live<'_>) {
     for entry in &entries {
         let item = core(&a.front).item(Source::Loot(entry.index)).unwrap();
         assert_eq!((item.item, item.count), (entry.item, entry.count));
-        icon(a, "loot", &format!("loot_{}", entry.index), true);
+        icon(a, "loot", &format!("loot_{}", entry.index), true).await;
     }
 
     let count_in_bag = |front: &FrontRuntime, number| -> u32 {

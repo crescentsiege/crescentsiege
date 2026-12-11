@@ -240,6 +240,16 @@ impl Driver {
             "strings/en/front.csstr",
             cs_formats::strings::write(&strings).unwrap(),
         );
+        let report = cs_formats::strings::parse_source(
+            "en",
+            "report",
+            br#""report.new" = "{reporter} reported {name}.""#,
+        )
+        .unwrap();
+        source.insert(
+            "strings/en/report.csstr",
+            cs_formats::strings::write(&report).unwrap(),
+        );
         let schema = profile_schema().unwrap();
         let tables = engine_tables().unwrap();
         let mut zones = cs_formats::table::TableBuilder::new(tables.get("zones").unwrap());
@@ -1222,6 +1232,22 @@ fn t_gst_15_disconnect_reasons_and_system_messages() {
         ]
     );
     assert!(messages.front.state().boxes.is_empty());
+}
+
+// GM-011, STR-012, Q-1721: a `SystemMessage`'s values take the names its key declares, not the text's order.
+#[test]
+fn gm_011_q1721_system_message_values_take_declared_names() {
+    let mut driver = Driver::new("clip_end", "", "build");
+    driver.inject(
+        SessionRole::Login,
+        ServerMessage::SystemMessage {
+            text: "report.new".parse().unwrap(),
+            args: vec!["A".into(), "B".into()],
+            style: SystemMessageStyle::Box,
+        },
+    );
+    driver.frame();
+    assert_eq!(driver.front.state().boxes[0].text, "B reported A.");
 }
 
 #[test]

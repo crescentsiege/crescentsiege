@@ -18,7 +18,7 @@ tested = ["cs-server::login::tickets::tests::arch_001_login_role_hands_an_accoun
 file = "02-architecture.md"
 implemented = ["crates/cs-client/src/main.rs", "crates/cs-client/src/args.rs"]
 tested = [
-    "cs-client/tests/cli.rs::t_arch_02_plat_061_headless_exits_zero_writes_log_and_reports_pending_crash",
+    "cs-client/tests/cli.rs::t_arch_02_plat_061_gst_006_headless_writes_log_reports_pending_crash_and_exits_3_when_stopped",
     "cs-client::args::tests::arch_002_headless_flag",
     "cs-engine::frame::tests::eng_014_headless_keeps_game_steps_and_advances_the_real_mixer",
 ]
@@ -404,6 +404,9 @@ file = "03-platform.md"
 implemented = [
     "crates/cs-platform/src/input/translate.rs",
     "crates/cs-platform/src/window/runner.rs::hold_cursor_with_motion",
+    "crates/cs-platform/src/window/hold.rs",
+    "crates/cs-platform/src/window/hold.rs::free_grab",
+    "crates/cs-platform/src/window/cursor.rs::raw_drag_motion",
     "crates/cs-platform/src/window/relative_cursor/wayland.rs",
     "crates/cs-client/src/input/routing.rs::collect_motion",
     "crates/cs-client/src/input/routing.rs::apply_held_cursor_motion",
@@ -412,18 +415,39 @@ tested = [
     "cs-platform/tests/input_wheel.rs::translator_uses_settings_and_scale_factor",
     "cs-platform::input::translate::tests::held_cursor_motion_from_positions_excludes_warps",
     "cs-platform::input::translate::tests::held_cursor_motion_from_relative_events_without_positions",
+    "cs-platform::window::hold::tests::plat_022_right_drag_hold_keeps_turning_when_raw_motion_stops_after_the_warp",
+    "cs-platform::window::hold::tests::plat_022_right_drag_hold_turns_a_touchpad_without_raw_motion",
+    "cs-platform::window::hold::tests::plat_022_hold_plans_keep_a_moving_cursor_on_every_backend",
     "cs-client/tests/world_session/input_playtest.rs::t_inp_12_right_drag_uses_the_configured_motion_and_cursor_hold",
     "cs-client::input::routing::tests::held_cursor_motion_replaces_sampled_motion_for_the_current_drag",
+    "cs-client::input::routing::tests::plat_022_inp_111_right_drag_with_raw_motion_reads_raw_only",
+    "cs-client::input::routing::tests::plat_022_inp_111_right_drag_without_raw_motion_reads_cursor_motion",
+    "cs-client::input::routing::tests::plat_022_inp_111_right_drag_frame_never_adds_cursor_to_raw",
+    "cs-platform::window::hold::tests::plat_023_q1725_confined_windows_cursor_hidden_for_a_content_cursor_is_not_grabbed_and_moves",
+    "cs-platform::window::hold::tests::plat_023_q1725_showing_the_os_cursor_again_restores_confinement",
+    "cs-platform::window::hold::tests::plat_023_q1725_x11_keeps_confining_a_hidden_cursor",
+    "cs-platform::window::hold::tests::plat_023_q1725_windows_right_drag_with_a_hidden_content_cursor_never_pins",
 ]
 
 [id."PLAT-023"]
 file = "03-platform.md"
-implemented = ["crates/cs-platform/src/window/runner.rs", "crates/cs-platform/src/window/cursor.rs", "crates/cs-client/src/front/cursor.rs"]
+implemented = [
+    "crates/cs-platform/src/window/runner.rs",
+    "crates/cs-platform/src/window/cursor.rs",
+    "crates/cs-platform/src/window/hold.rs",
+    "crates/cs-platform/src/window/hold.rs::free_grab",
+    "crates/cs-client/src/front/cursor.rs",
+]
 tested = [
     "cs-client::front::cursor::tests::t_uis_06_image_mode_needs_a_cursor_layout",
     "cs-client::front::cursor::tests::t_uis_06_hardware_cursors_hold_and_play_a_status_pick_once",
     "cs-profile::engine::cursors::tests::t_uis_06_cursor_images_use_the_top_mip_and_expand_colour_to_rgba",
     "cs-platform/tests/window_mode.rs::grab_fallbacks_never_lock_a_confine_request",
+    "cs-platform::window::hold::tests::plat_022_hold_plans_keep_a_moving_cursor_on_every_backend",
+    "cs-platform::window::hold::tests::plat_023_q1725_confined_windows_cursor_hidden_for_a_content_cursor_is_not_grabbed_and_moves",
+    "cs-platform::window::hold::tests::plat_023_q1725_showing_the_os_cursor_again_restores_confinement",
+    "cs-platform::window::hold::tests::plat_023_q1725_x11_keeps_confining_a_hidden_cursor",
+    "cs-platform::window::hold::tests::plat_023_q1725_windows_right_drag_with_a_hidden_content_cursor_never_pins",
 ]
 
 [id."PLAT-024"]
@@ -495,7 +519,10 @@ tested = ["cs-platform/tests/window_single_instance.rs::forbid_blocks_a_second_c
 [id."PLAT-060"]
 file = "03-platform.md"
 implemented = ["crates/cs-platform/src/log.rs", "crates/cs-client/src/main.rs"]
-tested = ["cs-platform/tests/log_tests.rs::log_rotation_respects_size_and_file_count"]
+tested = [
+    "cs-platform/tests/log_tests.rs::log_rotation_respects_size_and_file_count",
+    "cs-platform::log::tests::plat_060_rotation_prunes_its_own_parts_while_copies_of_their_locks_are_held",
+]
 
 [id."PLAT-061"]
 file = "03-platform.md"
@@ -965,7 +992,28 @@ tested = ["cs-pack/tests/cli.rs::t_str_01_release_catalog_falls_back", "cs-pack/
 [id."STR-005"]
 file = "12-strings-fonts.md"
 implemented = ["crates/cs-formats/src/strings/table.rs::read", "crates/cs-formats/src/strings/table.rs::write_with_limit"]
-tested = ["cs-formats::strings::table::tests::t_str_06_exact_layout_and_lookup", "cs-formats::strings::table::tests::t_str_06_rejects_malformed_compiled_assets"]
+tested = ["cs-formats::strings::table::tests::t_str_06_exact_layout_and_lookup", "cs-formats::strings::table::tests::t_str_06_rejects_malformed_compiled_assets", "cs-formats::strings::table::tests::str_005_args_section_round_trips_and_is_optional", "cs-formats::strings::table::tests::str_005_rejects_malformed_args_sections"]
+
+[id."STR-005A"]
+file = "12-strings-fonts.md"
+implemented = ["crates/cs-formats/src/strings/table.rs::parse_source", "crates/cs-formats/src/strings/table.rs::write_with_limit", "crates/cs-formats/src/strings/table.rs::read", "crates/cs-formats/src/strings/table.rs::args", "crates/cs-formats/src/strings/format.rs::is_placeholder_name", "crates/cs-pack/src/validate/strings.rs::warn_undeclared", "crates/cs-pack/src/validate/strings.rs::check_declarations", "crates/cs-pack/src/releases.rs::validate_strings", "crates/cs-pack/src/build/strings.rs", "crates/cs-client/src/hud/arguments.rs::declared"]
+tested = [
+    "cs-formats::strings::table::tests::str_005a_sources_declare_arguments_as_table_entries",
+    "cs-formats::strings::table::tests::str_005a_bad_declarations_are_refused_with_the_key",
+    "cs-formats::strings::table::tests::str_005a_writer_checks_declarations",
+    "cs-formats::strings::table::tests::str_005a_q1723_catalog_args_are_the_default_languages",
+    "cs-formats::strings::table::tests::str_005_args_section_round_trips_and_is_optional",
+    "cs-formats::strings::table::tests::str_005_rejects_malformed_args_sections",
+    "cs-formats::strings::format::tests::str_005a_placeholder_names_follow_the_formatter_rule",
+    "cs-pack/tests/cli.rs::str_005a_build_writes_declarations_and_warns_for_undeclared_placeholders",
+    "cs-pack/tests/cli.rs::str_005a_q1723_translation_declarations_only_repeat_the_default_language",
+    "cs-client::hud::arguments::tests::str_005a_q1722_package_declaration_binds_positional_values",
+    "cs-client::hud::arguments::tests::str_005a_q1723_translations_bind_by_the_default_language_declaration",
+    "cs-client::hud::arguments::tests::str_005a_q1722_engine_declarations_stand_over_package_ones",
+    "cs-client::hud::arguments::tests::str_005a_q1722_no_declaration_anywhere_keeps_first_appearance",
+    "cs-client::hud::notices::tests::str_005a_q1722_banner_template_values_take_package_declaration",
+    "cs-client::items::core::tests::str_005a_q1722_item_detail_values_take_package_declaration",
+]
 
 [id."STR-010"]
 file = "12-strings-fonts.md"
@@ -982,8 +1030,22 @@ tested = [
 
 [id."STR-012"]
 file = "12-strings-fonts.md"
-implemented = ["crates/cs-formats/src/strings/table.rs::argument", "crates/cs-client/src/hud/mod.rs::positional"]
-tested = ["cs-formats::strings::table::tests::str_012_at_arguments_resolve_in_the_requested_language", "cs-client::hud::tests::str_012_at_arguments_resolve_before_formatting", "cs-client::hud::tests::str_010_message_arguments_fill_typed_slots"]
+# Q-1721 (specs/32 `Args`): the i-th value fills the i-th argument name the key declares (OPS-030A's keys, and a war
+# notice's WAR-110 announcement with `{war}` first; else the package's STR-005A declaration in its default language,
+# Q-1722 and Q-1723); a key with no declaration keeps the order of first appearance.
+implemented = ["crates/cs-formats/src/strings/table.rs::argument", "crates/cs-client/src/hud/mod.rs::positional", "crates/cs-client/src/hud/arguments.rs::declared", "crates/cs-client/src/hud/arguments.rs::Positional"]
+tested = [
+    "cs-formats::strings::table::tests::str_012_at_arguments_resolve_in_the_requested_language",
+    "cs-client::hud::tests::str_012_at_arguments_resolve_before_formatting",
+    "cs-client::hud::tests::str_010_message_arguments_fill_typed_slots",
+    "cs-client::hud::arguments::tests::gm_011_q1721_report_new_values_take_declared_names",
+    "cs-client::hud::arguments::tests::str_012_q1721_translations_may_reorder_placeholders",
+    "cs-client::hud::arguments::tests::str_013_q1721_declared_names_missing_extra_and_undeclared",
+    "cs-client::hud::arguments::tests::q1721_undeclared_and_shared_keys_keep_first_appearance",
+    "cs-client::hud::notices::tests::gm_011_q1721_banner_template_values_take_declared_names",
+    "cs-client::items::core::tests::str_012_q1721_item_detail_values_take_declared_names",
+    "cs-client/tests/front_handover.rs::gm_011_q1721_system_message_values_take_declared_names",
+]
 
 [id."STR-011"]
 file = "12-strings-fonts.md"
@@ -6923,18 +6985,35 @@ source = "auto"
 
 [id."FXR-098"]
 file = "24-effects-runtime.md"
+# Q-1714, Q-1718 (server half): an `effect` event action names an event the profile binds of its own in
+# `effects.events`; an engine event's name or any other is a content problem at load (cs-server-data
+# check_effect_events, run by the server's event loader). The action sends `EventEffect { id, event }` (0x0312) to
+# the entity's view; the client applies the choice and joint (Q-1718, client half: the HUD plays the event on an
+# entity in view with its choice and joint; a zone still loading, an engine event's name or an unbound name starts
+# nothing).
 implemented = [
     "crates/cs-profile/src/engine/effects.rs",
+    "crates/cs-server-data/src/events/mod.rs::check_effect_events",
+    "crates/cs-server/src/data/events.rs::effect_event_names",
+    "crates/cs-profile/src/load.rs::profile_event",
     "crates/cs-world/src/effects/events.rs",
     "crates/cs-client/src/skills/cast/visuals.rs",
     "crates/cs-client/src/skills/cast/visuals.rs::resolve_highest",
     "crates/cs-engine/src/scene/character.rs::highest_joint",
     "crates/cs-engine/src/scene/entities.rs::highest_joint",
     "crates/cs-world/src/effects/request.rs::resolve_highest_joint",
+    "crates/cs-client/src/net/mapping.rs::received",
+    "crates/cs-client/src/hud/mod.rs::event_effect",
 ]
 tested = [
     "cs-client/tests/hud_core.rs::fxr_098_nation_zero_and_out_of_range_use_the_first_effect",
     "cs-client/tests/hud_core.rs::t_hud_17_level_changes_exp_notifications_and_effects",
+    "cs-client/tests/hud_core.rs::fxr_098_q_1718_event_effect_starts_a_bound_profile_event_on_the_entity",
+    "cs-client/tests/hud_core.rs::fxr_098_q_1718_event_effect_engine_unbound_unknown_and_loading_start_nothing",
+    "cs-client::net::mapping::tests::fxr_098_q_1718_event_effect_maps_to_a_world_event_in_its_three_states",
+    "cs-profile/tests/effects.rs::fxr_098_q_1714_profile_event_binds_with_engine_fields_and_defaults",
+    "cs-profile/tests/effects.rs::fxr_098_q_1714_profile_event_names_are_lowercase_and_not_engine_events",
+    "cs-profile/tests/effects.rs::fxr_098_q_1714_profile_event_values_follow_engine_rules",
     "cs-client::skills::cast::visuals::tests::t_fxr_10_a_joint_less_model_starts_nothing",
     "cs-client::skills::cast::visuals::tests::t_fxr_10_a_waiting_request_is_dropped_when_its_entity_leaves",
     "cs-client::skills::cast::visuals::tests::t_fxr_10_loaded_pose_starts_at_once_and_numbered_joints_pass",
@@ -6943,8 +7022,13 @@ tested = [
     "cs-world::effects::request::tests::t_fxr_10_highest_joint_of_a_pose",
     "cs-world::effects::request::tests::t_fxr_10_highest_waits_for_the_pose_and_never_falls_back_to_the_feet",
     "cs-world::effects::request::tests::t_fxr_10_unresolved_highest_starts_nothing",
+    "cs-server-data::events::tests::fxr_098_effect_actions_name_a_profile_event",
+    "cs-server::data::events::tests::fxr_098_only_the_profiles_own_events_start_from_the_effect_action",
+    "cs-server/tests/unit_server/content.rs::fxr_098_an_effect_action_naming_no_profile_event_is_refused_at_load",
+    "cs-server/tests/unit_server/event_matrix.rs::nqs_022_the_effect_action_sends_event_effect_to_the_view",
+    "cs-world::effects::events::profile_event_tests::fxr_098_q_1714_an_unbound_action_event_starts_nothing",
+    "cs-world::effects::events::profile_event_tests::fxr_098_q_1714_the_effect_action_starts_a_bound_profile_event",
 ]
-source = "auto"
 
 [id."FXR-099"]
 file = "24-effects-runtime.md"
@@ -8329,6 +8413,11 @@ tested = [
     "cs-client/tests/world_session/input_playtest.rs::t_inp_12_right_drag_uses_the_configured_motion_and_cursor_hold",
     "cs-client/tests/input_routing.rs::t_inp_12_drag_motion_setting_uses_the_profile_default_and_accepts_an_override",
     "cs-client::input::routing::tests::held_cursor_motion_replaces_sampled_motion_for_the_current_drag",
+    "cs-client::input::routing::tests::plat_022_inp_111_right_drag_with_raw_motion_reads_raw_only",
+    "cs-client::input::routing::tests::plat_022_inp_111_right_drag_without_raw_motion_reads_cursor_motion",
+    "cs-client::input::routing::tests::plat_022_inp_111_right_drag_frame_never_adds_cursor_to_raw",
+    "cs-platform::window::hold::tests::plat_022_right_drag_hold_keeps_turning_when_raw_motion_stops_after_the_warp",
+    "cs-platform::window::hold::tests::plat_022_right_drag_hold_turns_a_touchpad_without_raw_motion",
 ]
 
 [id."INP-112"]
@@ -8520,9 +8609,14 @@ file = "28-game-states.md"
 implemented = [
     "crates/cs-client/src/front/mod.rs",
     "crates/cs-client/src/front/session.rs",
+    "crates/cs-client/src/lib.rs",
     "crates/cs-client/src/net/mapping.rs",
 ]
-tested = ["cs-client::net::tests::gst_195_login_world_handoff_and_quit_use_encoded_messages"]
+tested = [
+    "cs-client::net::tests::gst_195_login_world_handoff_and_quit_use_encoded_messages",
+    "cs-client::settings::flags::tests::launch::gst_006_a_headless_boot_the_start_up_check_stops_exits_3",
+    "cs-client/tests/cli.rs::t_arch_02_plat_061_gst_006_headless_writes_log_reports_pending_crash_and_exits_3_when_stopped",
+]
 
 [id."GST-010"]
 file = "28-game-states.md"
@@ -16195,8 +16289,9 @@ side = "server"
 
 [id."MSG-001"]
 file = "32-messages.md"
+# Q-1718: `EventEffect` (0x0312, S->C, reliable, in_world/entering/zone_loading): id EntityId, event string<64>.
 implemented = ["crates/cs-proto/protocol/messages.toml", "crates/cs-proto/protocol/codegen.rs", "crates/cs-proto/build.rs", "crates/cs-proto/src/constraints.rs::check_entity_spawn"]
-tested = ["cs-proto/tests/m5_messages.rs::msg_001_percentages_are_checked_on_encode_and_decode", "cs-proto/tests/combat_messages.rs::msg_001_combat_rejects_invalid_percent_and_nonfinite_respawn_placement", "cs-proto/tests/m10_messages.rs::t_msg_01_50_60_77_m10_round_trips_at_bounds", "cs-proto/tests/m11_messages.rs::t_msg_01_40_m11_round_trips_at_wire_bounds", "cs-proto/tests/m13_messages.rs::t_msg_01_64_68_73_77_m13_round_trips_at_bounds", "cs-proto/tests/round_trip.rs::t_msg_01_every_message_round_trips_random_valid_values", "cs-proto/tests/round_trip.rs::msg_001_unreliable_messages_are_exactly_the_specified_set", "cs-proto/tests/schema.rs::t_msg_01_strategy_generator_covers_every_schema_type", "cs-proto/tests/m5_messages.rs::q_1473_entity_spawn_arrival_is_trailing_and_player_only", "cs-proto/tests/m5_messages.rs::q_1539_self_stats_attack_interval_is_bounded_and_trailing", "cs-proto/tests/m10_messages.rs::q_1503_npc_dialog_fallback_title_is_trailing", "cs-proto/tests/m10_messages.rs::q_1498_quest_reward_national_points_is_added_last", "cs-server/tests/zone/network.rs::q_1473_entry_spawns_carry_enter_and_walking_into_range_none", "cs-proto/tests/item_messages.rs::isv_083_service_effect_wire_shape_seed_and_bounds", "cs-server/tests/unit_session.rs::t_msg_33_skill_cast_power_over_100_closes_the_connection"]
+tested = ["cs-proto/tests/m5_messages.rs::msg_001_percentages_are_checked_on_encode_and_decode", "cs-proto/tests/combat_messages.rs::msg_001_combat_rejects_invalid_percent_and_nonfinite_respawn_placement", "cs-proto/tests/m10_messages.rs::t_msg_01_50_60_77_m10_round_trips_at_bounds", "cs-proto/tests/m11_messages.rs::t_msg_01_40_m11_round_trips_at_wire_bounds", "cs-proto/tests/m13_messages.rs::t_msg_01_64_68_73_77_m13_round_trips_at_bounds", "cs-proto/tests/round_trip.rs::t_msg_01_every_message_round_trips_random_valid_values", "cs-proto/tests/round_trip.rs::msg_001_unreliable_messages_are_exactly_the_specified_set", "cs-proto/tests/schema.rs::t_msg_01_strategy_generator_covers_every_schema_type", "cs-proto/tests/m5_messages.rs::q_1473_entity_spawn_arrival_is_trailing_and_player_only", "cs-proto/tests/m5_messages.rs::q_1539_self_stats_attack_interval_is_bounded_and_trailing", "cs-proto/tests/m10_messages.rs::q_1503_npc_dialog_fallback_title_is_trailing", "cs-proto/tests/m10_messages.rs::q_1498_quest_reward_national_points_is_added_last", "cs-server/tests/zone/network.rs::q_1473_entry_spawns_carry_enter_and_walking_into_range_none", "cs-proto/tests/item_messages.rs::isv_083_service_effect_wire_shape_seed_and_bounds", "cs-server/tests/unit_session.rs::t_msg_33_skill_cast_power_over_100_closes_the_connection", "cs-proto/tests/m5_messages.rs::q_1718_event_effect_wire_shape_states_seed_and_bounds", "cs-client::net::mapping::tests::fxr_098_q_1718_event_effect_maps_to_a_world_event_in_its_three_states"]
 
 [id."MSG-002"]
 file = "32-messages.md"
@@ -16989,7 +17084,7 @@ tested = ["cs-server/tests/zone/combat.rs::wld_032_dead_player_requests_are_drop
 [id."WLD-033"]
 file = "43-world.md"
 implemented = ["crates/cs-server/src/zone/npc/combat.rs::tick_regen"]
-tested = ["cs-server/tests/zone/death.rs::t_wld_15_protection_and_regen_context", "cs-server/tests/zone/combat.rs::t_wld_12_npc_regeneration_uses_its_interval_and_combat_window", "cs-server/tests/unit_world/combat.rs::wld_033_regen_rule_runs_every_interval_with_the_combat_flag_and_adds_hp_and_mp"]
+tested = ["cs-server/tests/zone/death.rs::t_wld_15_protection_and_regen_context", "cs-server/tests/zone/combat.rs::t_wld_12_npc_regeneration_uses_its_interval_and_combat_window", "cs-server/tests/unit_world/combat.rs::wld_033_regen_rule_runs_every_interval_with_the_combat_flag_and_adds_hp_and_mp", "cs-server/tests/unit_world/combat.rs::wld_033_player_regen_runs_on_its_interval_when_npc_regen_is_not_due"]
 
 [id."WLD-034"]
 file = "43-world.md"
@@ -17259,6 +17354,8 @@ tested = [
     "cs-server/tests/world/items.rs::t_isv_06_scripted_strike_wear_thresholds_break_and_stats",
     "cs-server/tests/unit_harness.rs::tst_004_one_strike_reports_the_result_and_the_target_hp",
     "cs-server/tests/unit_world/combat.rs::t_wld_sit_01_q_1609_a_missed_strike_stands_a_sitting_player",
+    "cs-server/tests/unit_world/combat.rs::wld_081_attack_result_names_the_reported_result_whatever_the_grade",
+    "cs-server/tests/unit_world/combat.rs::wld_081_a_missed_strike_on_a_standing_player_sends_no_state",
 ]
 
 [id."WLD-082"]
@@ -17411,7 +17508,7 @@ tested = ["cs-server/tests/chat_gm/network.rs::t_gm_01_and_t_ses_04_command_leve
 [id."GM-002"]
 file = "44-gm-commands.md"
 implemented = ["crates/cs-server/src/gm/mod.rs", "crates/cs-server/src/gm/line.rs", "crates/cs-server/src/zone/gm.rs", "crates/cs-server/src/ops/live.rs", "crates/cs-server/src/zone/familiars/gm.rs", "crates/cs-server/src/world/mod.rs::z_sign", "crates/cs-client/src/capture/session/smoke/prepare.rs::monster", "crates/cs-client/src/capture/session/live.rs::setup_external", "crates/cs-client/src/m10/helper/world_map/notes.rs::map_gm_move", "crates/cs-server/src/zone/inventory/stat_reset.rs::gm_stat_reset", "crates/cs-server/src/zone/simulation.rs::register_session"]
-tested = ["cs-server/tests/chat_gm/network.rs::t_gm_01_every_command_level_parse_failure_and_higher_target", "cs-server::gm_001_level_three_forms_are_unknown_below_level_three_whatever_the_arguments", "cs-server::gm_002_q_1578_statpoints_takes_a_pool_and_an_optional_name_at_level_two", "cs-server/tests/unit_server/gm.rs::gm_002_wld_094_q_1578_level_raising_applies_level_rewards_as_levelling_does", "cs-server/tests/unit_server/gm.rs::gm_002_q_1578_statpoints_sets_the_free_stat_point_pool_from_gm_level_two", "cs-server/tests/chat_gm/network.rs::t_gm_01_and_t_ses_04_command_levels_effects_and_audit", "cs-server/tests/zone/skill_requests.rs::t_gm_01_skill_commands_apply_and_audit_over_tls", "cs-server/tests/ops/network.rs::gm_002_shutdown_refuses_a_signal_started_countdown", "cs-server/tests/chat_gm/network.rs::gm_002_q_1350_where_and_goto_use_the_displayed_z", "cs-client/tests/smoke_session.rs::t_tst_03_smoke_session", "cs-client/tests/net_session/reference.rs::gm_002_external_capture_sends_displayed_z_at_full_precision", "cs-client/tests/world_session/m10/helper.rs::hlp_069_world_map_gm_move_sends_displayed_z_truncated_to_tenths", "cs-server::gm_002_q_1603_exp_and_statreset_arguments_at_level_two", "cs-server/tests/unit_server/gm.rs::gm_002_wld_094_wld_095_q_1603_exp_drives_the_level_up_path_as_a_kill_does", "cs-server/tests/unit_server/gm.rs::gm_002_nqs_091_q_1603_statreset_resets_at_price_zero_with_no_npc", "cs-server/tests/unit_server/gm.rs::gm_002_q_1585_start_invisible_hides_an_entering_gm_from_players_only", "cs-server/tests/unit_server/gm.rs::gm_002_q_1585_without_start_invisible_an_entering_gm_is_visible", "cs-server/tests/unit_server/gm.rs::gm_002_q_1632_start_invisible_leaves_a_level_one_gm_visible", "cs-server/tests/ops/moderation.rs::moderation_drill_report_mute_kick_detain_ban_live_and_offline_leave_their_audit_trail", "cs-server/tests/ops/moderation.rs::moderation_item_dispute_the_item_log_traces_an_item_across_owners"]
+tested = ["cs-server/tests/chat_gm/network.rs::t_gm_01_every_command_level_parse_failure_and_higher_target", "cs-server::gm_001_level_three_forms_are_unknown_below_level_three_whatever_the_arguments", "cs-server::gm_002_q_1578_statpoints_takes_a_pool_and_an_optional_name_at_level_two", "cs-server/tests/unit_server/gm.rs::gm_002_wld_094_q_1578_level_raising_applies_level_rewards_as_levelling_does", "cs-server/tests/unit_server/gm.rs::gm_002_q_1578_statpoints_sets_the_free_stat_point_pool_from_gm_level_two", "cs-server/tests/chat_gm/network.rs::t_gm_01_and_t_ses_04_command_levels_effects_and_audit", "cs-server/tests/zone/skill_requests.rs::t_gm_01_skill_commands_apply_and_audit_over_tls", "cs-server/tests/ops/network.rs::gm_002_shutdown_refuses_a_signal_started_countdown", "cs-server/tests/chat_gm/network.rs::gm_002_q_1350_where_and_goto_use_the_displayed_z", "cs-client/tests/smoke_session.rs::t_tst_03_smoke_session", "cs-client/tests/net_session/reference.rs::gm_002_external_capture_sends_displayed_z_at_full_precision", "cs-client/tests/world_session/m10/helper.rs::hlp_069_world_map_gm_move_sends_displayed_z_truncated_to_tenths", "cs-server::gm_002_q_1603_exp_and_statreset_arguments_at_level_two", "cs-server/tests/unit_server/gm.rs::gm_002_wld_094_wld_095_q_1603_exp_drives_the_level_up_path_as_a_kill_does", "cs-server/tests/unit_server/gm.rs::gm_002_nqs_091_q_1603_statreset_resets_at_price_zero_with_no_npc", "cs-server/tests/unit_server/gm.rs::gm_002_q_1585_start_invisible_hides_an_entering_gm_from_players_only", "cs-server/tests/unit_server/gm.rs::gm_002_q_1585_without_start_invisible_an_entering_gm_is_visible", "cs-server/tests/unit_server/gm.rs::gm_002_q_1632_start_invisible_leaves_a_level_one_gm_visible", "cs-server/tests/ops/moderation.rs::moderation_drill_report_mute_kick_detain_ban_live_and_offline_leave_their_audit_trail", "cs-server/tests/ops/moderation.rs::moderation_item_dispute_the_item_log_traces_an_item_across_owners", "cs-server/tests/unit_server/moderation_lists.rs::gm_002_gm_010_mute_reaches_an_online_peer_of_the_same_level_but_not_a_higher_one"]
 
 [id."GM-003"]
 file = "44-gm-commands.md"
@@ -17481,18 +17578,24 @@ tested = [
     "cs-server/tests/unit_items/transfers.rs::isv_077_gm_010_a_ban_ends_an_open_trade_as_left_with_nothing_moved",
     "cs-server/tests/unit_server/war_people.rs::gm_003_war_087_question_requests_and_detentions_are_audited",
     "cs-server::war::questions::tests::gm_003_war_087_question_requests_read_as_command_lines_with_protocol_codes_and_reasons",
+    "cs-server/tests/unit_server/moderation_lists.rs::gm_002_gm_010_mute_reaches_an_online_peer_of_the_same_level_but_not_a_higher_one",
 ]
 
 [id."GM-011"]
 file = "44-gm-commands.md"
 # Q-1700: filing a report sends Notice { kind "gm", text "report.new", args [name, reporter] } to the online
 # authorities (WAR-086's report_authority); filing, votes, cancels and closes are audit lines (`report_*`).
+# Q-1721 (settles Q-1715's open question): Args are positional and the client maps them to report.new's declared
+# names (OPS-030A's {name}, {reporter}) in order, so the server sends [name, reporter]; both tests name the values
+# and place them by that declaration (tests/support/declared_args.rs).
 implemented = ["crates/cs-server/src/war/moderation.rs::notify_report", "crates/cs-server/src/war/moderation.rs::report_closed", "crates/cs-server/src/war/reports.rs::file_report", "crates/cs-server/src/logging.rs::is_audit_event", "crates/cs-storage/src/sqlite/moderation.rs::close"]
 tested = [
     "cs-server::logging::tests::q_1682_audit_lines_are_the_command_events",
     "cs-storage/tests/moderation.rs::gm_010_closed_reports_leave_the_open_list_and_take_no_more_votes",
     "cs-server/tests/unit_server/moderation_lists.rs::gm_011_a_report_reaches_the_online_gms_and_a_gm_or_an_operator_closes_it",
     "cs-server/tests/ops/moderation.rs::moderation_drill_report_mute_kick_detain_ban_live_and_offline_leave_their_audit_trail",
+    "cs-server/tests/support/declared_args.rs::q_1721_args_follow_the_declared_order_not_the_named_order",
+    "cs-client::hud::arguments::tests::gm_011_q1721_report_new_values_take_declared_names",
 ]
 
 [id."GM-012"]
@@ -17515,6 +17618,8 @@ tested = [
     "cs-server/tests/unit_server/upgrade.rs::ops_srv_021_a_released_realm_upgrades_in_place_and_its_players_play_on",
     "cs-server/tests/ops/moderation.rs::moderation_drill_report_mute_kick_detain_ban_live_and_offline_leave_their_audit_trail",
     "cs-server/tests/ops/moderation.rs::moderation_item_dispute_the_item_log_traces_an_item_across_owners",
+    "cs-storage/tests/moderation.rs::gm_012_a_ban_reason_is_held_to_the_storages_ban_reason_limit",
+    "cs-server::gm::item_log::tests::gm_012_a_history_is_cut_after_its_row_limit_and_says_so",
 ]
 
 [id."GM-013"]
@@ -17546,6 +17651,7 @@ tested = [
     "cs-net::listener::tests::net_005_forwarder_health_checks_count_against_no_limit_and_log_below_warn",
     "cs-server/tests/limits/forwarder.rs::t_lim_01_forwarded_flood_from_one_source_is_cut_while_another_source_plays",
     "cs-server/tests/limits/forwarder.rs::t_lim_03_every_limit_keys_on_the_proxy_source_and_a_stranger_cannot_spoof_one",
+    "cs-net/tests/limits_blocks.rs::lim_001_guards_and_limits_print_their_state",
 ]
 
 [id."LIM-002"]
@@ -17557,6 +17663,7 @@ tested = [
     "cs-net::listener::tests::lim_002_server_wide_connection_and_handshake_budgets",
     "cs-net::listener::tests::net_005_forwarder_health_checks_count_against_no_limit_and_log_below_warn",
     "cs-server/tests/limits/forwarder.rs::t_lim_01_forwarded_floods_from_many_sources_hold_the_server_wide_caps",
+    "cs-net/tests/limits_blocks.rs::lim_002_lim_004_a_listed_proxy_takes_a_server_slot_and_is_refused_when_full_or_listed",
 ]
 
 [id."LIM-003"]
@@ -17578,6 +17685,7 @@ tested = [
     "cs-net::listener::tests::lim_003_a_stalled_handshake_strikes_its_forwarded_client_and_never_the_proxy",
     "cs-net/tests/limits_blocks.rs::lim_003_timeouts_are_counted_per_address_and_strike_towards_a_block",
     "cs-server/tests/unit_server/sessions.rs::lim_003_pre_login_timeouts_strike_the_forwarded_source_and_never_the_forwarder",
+    "cs-net/tests/limits_blocks.rs::lim_003_lim_010_config_bounds_durations_and_the_table_and_reaches_the_listener",
 ]
 
 [id."LIM-004"]
@@ -17604,6 +17712,12 @@ tested = [
     "cs-net::listener::tests::lim_003_a_stalled_handshake_strikes_its_forwarded_client_and_never_the_proxy",
     "cs-net/tests/limits_blocks.rs::lim_003_timeouts_are_counted_per_address_and_strike_towards_a_block",
     "cs-server/tests/unit_server/sessions.rs::lim_003_pre_login_timeouts_strike_the_forwarded_source_and_never_the_forwarder",
+    "cs-net/tests/limits_blocks.rs::lim_002_lim_004_a_listed_proxy_takes_a_server_slot_and_is_refused_when_full_or_listed",
+    "cs-net/tests/limits_blocks.rs::lim_004_a_block_list_of_16_mib_loads_and_a_larger_one_keeps_the_previous_list",
+    "cs-net/tests/limits_blocks.rs::lim_004_an_unreadable_block_list_path_fails_and_is_not_taken_as_missing",
+    "cs-net/tests/limits_blocks.rs::lim_004_malformed_lines_past_the_first_32_are_logged_as_one_count",
+    "cs-net/tests/limits_blocks.rs::lim_004_dropping_the_maintenance_task_stops_its_polling",
+    "cs-net/tests/limits_blocks.rs::lim_004_maintenance_ends_every_expired_block_and_forgets_old_strikes",
 ]
 
 [id."LIM-010"]
@@ -17614,6 +17728,7 @@ tested = [
     "cs-server/tests/limits/forwarder.rs::t_lim_02_forwarded_oversized_and_fragmented_frames_are_refused_or_bounded",
     "cs-net::connection::tests::lim_004_oversized_and_undecodable_frames_call_the_malformed_frame_hook_and_nothing_else_does",
     "cs-server/tests/unit_server/sessions.rs::lim_004_oversized_and_undecodable_frames_each_strike_their_sender",
+    "cs-net/tests/limits_blocks.rs::lim_003_lim_010_config_bounds_durations_and_the_table_and_reaches_the_listener",
 ]
 
 # Q-1528 (spec a0a8c3b): operator-extension messages (MSG-002, VER-007) count as everything else; they share the connection's everything-else bucket, drops and flood threshold.
@@ -17664,6 +17779,8 @@ tested = [
     "cs-net/tests/limits_blocks.rs::lim_004_malformed_frames_are_counted_per_address_and_strike_towards_a_block",
     "cs-net::limits::messages::tests::lim_020_drops_are_reported_with_their_count_at_most_once_a_second_and_at_the_end",
     "cs-net::limits::messages::tests::lim_020_a_flood_reports_the_disconnect_then_the_unreported_drops",
+    "cs-net/tests/limits_blocks.rs::lim_020_violation_lines_count_rate_refusals_and_floods_and_name_a_whole_address_plainly",
+    "cs-net/tests/limits_blocks.rs::lim_020_a_full_log_state_makes_room_from_quiet_addresses_for_a_new_one",
 ]
 
 [file."46-items-server.md"]
@@ -17794,12 +17911,12 @@ tested = ["cs-server/tests/world/items.rs::t_isv_15_stat_point_cost_and_neutral_
 [id."ISV-040"]
 file = "46-items-server.md"
 implemented = ["crates/cs-server/src/zone/inventory/wear.rs::wear_plan", "crates/cs-server/src/zone/npc/combat.rs::resolve_strike", "crates/cs-server/src/zone/skills/effects.rs"]
-tested = ["cs-server/tests/world/items.rs::t_isv_06_scripted_strike_wear_thresholds_break_and_stats", "cs-server/tests/zone/skills_cast.rs::t_sks_09_forms_taunt_wear_and_script_follow_the_effect_result", "cs-server/tests/unit_items/inventory.rs::isv_040_041_strikes_wear_items_by_rule_with_thresholds_break_and_stats", "cs-server/tests/unit_items/inventory.rs::isv_040_default_wear_rule_wears_nothing"]
+tested = ["cs-server/tests/world/items.rs::t_isv_06_scripted_strike_wear_thresholds_break_and_stats", "cs-server/tests/zone/skills_cast.rs::t_sks_09_forms_taunt_wear_and_script_follow_the_effect_result", "cs-server/tests/unit_items/inventory.rs::isv_040_041_strikes_wear_items_by_rule_with_thresholds_break_and_stats", "cs-server/tests/unit_items/inventory.rs::isv_040_default_wear_rule_wears_nothing", "cs-server/tests/unit_items/inventory.rs::isv_040_a_missed_strike_wears_nothing"]
 
 [id."ISV-041"]
 file = "46-items-server.md"
 implemented = ["crates/cs-server/src/zone/inventory/wear.rs::apply_saved_durability", "crates/cs-server/src/zone/live.rs::rederive"]
-tested = ["cs-server/tests/world/items.rs::t_isv_06_scripted_strike_wear_thresholds_break_and_stats", "cs-server/tests/unit_items/inventory.rs::isv_040_041_strikes_wear_items_by_rule_with_thresholds_break_and_stats", "cs-server/tests/unit_items/messages.rs::t_msg_14_look_bands_send_wear_and_no_bands_leave_it_absent"]
+tested = ["cs-server/tests/world/items.rs::t_isv_06_scripted_strike_wear_thresholds_break_and_stats", "cs-server/tests/unit_items/inventory.rs::isv_040_041_strikes_wear_items_by_rule_with_thresholds_break_and_stats", "cs-server/tests/unit_items/messages.rs::t_msg_14_look_bands_send_wear_and_no_bands_leave_it_absent", "cs-server/tests/unit_items/inventory.rs::isv_040_a_missed_strike_wears_nothing"]
 
 [id."ISV-042"]
 file = "46-items-server.md"
@@ -18168,6 +18285,8 @@ tested = [
     "cs-server/tests/unit_world/skills/casting.rs::sks_035_silence_status_interrupts_without_cost_or_cooldown",
     "cs-server/tests/unit_world/skills/casting.rs::sks_041_cancels_without_an_instance_and_while_dead",
     "cs-server/tests/unit_world/skills/casting.rs::sks_035_q_1605_strikes_and_flagged_skills_roll_the_hit_interruption",
+    "cs-server/tests/unit_world/skills/casting.rs::sks_035_a_killing_strike_interrupts_the_cast_as_died",
+    "cs-server/tests/unit_world/skills/casting.rs::sks_035_q_1605_a_strike_for_no_hp_does_not_interrupt_by_default",
 ]
 
 [id."SKS-036"]
@@ -18294,6 +18413,7 @@ tested = [
     "cs-server/tests/unit_world/skills/statuses.rs::sks_055_057_058_084_modifiers_states_and_independent_expiry",
     "cs-server/tests/unit_world/skills/statuses.rs::sks_070_party_status_layers_expiry_cure_and_death",
     "cs-server/tests/unit_world/skills/statuses.rs::sks_059_q_1607_hostile_player_strike_or_harmful_skill_ends_stealth",
+    "cs-server/tests/unit_world/skills/statuses.rs::sks_059_damage_statuses_end_only_when_a_strike_takes_hp",
 ]
 
 [id."SKS-060"]
@@ -18533,8 +18653,11 @@ tested = ["cs-server::t_nqs_04_conditions_actions_and_failure_routes", "cs-serve
 
 [id."NQS-022"]
 file = "48-npc-quest-party-server.md"
-implemented = ["crates/cs-server/src/zone/events/actions.rs::action", "crates/cs-server/src/zone/events/actions.rs::apply_action", "crates/cs-server/src/zone/events/actions.rs::open", "crates/cs-server/src/zone/skills/requests.rs::send_npcless_class_offer", "crates/cs-formats/src/events/operations.rs::action_fields"]
-tested = ["cs-server::t_nqs_04_conditions_actions_and_failure_routes", "cs-server::t_nqs_04_party_condition_and_event_recipients", "cs-server::t_bls_06_story_scene_audiences_and_committed_order", "cs-server::t_ixs_05_showcase_event_award_rule_and_sessionless_openings", "cs-server::t_nqs_04_every_condition_and_action_at_its_bounds", "cs-formats::events::tests::say_and_menu_take_a_u32_sound", "cs-server::nqs_022_023_025_every_action_at_its_bounds_and_control_flow"]
+# Q-1714, Q-1718: `effect` takes an event the profile binds of its own in `effects.events` (not an engine event);
+# any other name is refused at load. It sends `EventEffect { id, event }` (0x0312) to the entity's view, as
+# `EntityAction` goes; the client applies FXR-098's choice and joint.
+implemented = ["crates/cs-server/src/zone/events/actions.rs::action", "crates/cs-server/src/zone/events/actions.rs::publish_event_effects", "crates/cs-server/src/data/events.rs::effect_event_names", "crates/cs-server-data/src/events/mod.rs::check_effect_events", "crates/cs-server/src/zone/events/actions.rs::apply_action", "crates/cs-server/src/zone/events/actions.rs::open", "crates/cs-server/src/zone/skills/requests.rs::send_npcless_class_offer", "crates/cs-formats/src/events/operations.rs::action_fields"]
+tested = ["cs-server::t_nqs_04_conditions_actions_and_failure_routes", "cs-server::t_nqs_04_party_condition_and_event_recipients", "cs-server::t_bls_06_story_scene_audiences_and_committed_order", "cs-server::t_ixs_05_showcase_event_award_rule_and_sessionless_openings", "cs-server::t_nqs_04_every_condition_and_action_at_its_bounds", "cs-formats::events::tests::say_and_menu_take_a_u32_sound", "cs-server::nqs_022_023_025_every_action_at_its_bounds_and_control_flow", "cs-server/tests/unit_server/event_matrix.rs::nqs_022_the_effect_action_sends_event_effect_to_the_view", "cs-server/tests/unit_server/content.rs::fxr_098_an_effect_action_naming_no_profile_event_is_refused_at_load"]
 
 [id."NQS-023"]
 file = "48-npc-quest-party-server.md"
@@ -18715,8 +18838,9 @@ tested = ["cs-server::t_nqs_11_board_lifecycle_join_asks_and_adverts", "cs-serve
 
 [id."NQS-085"]
 file = "48-npc-quest-party-server.md"
+# Q-1721: the advert's args are [name, message], the declared order.
 implemented = ["crates/cs-server/src/world/party/board.rs::take_adverts", "crates/cs-server/src/world/party/mod.rs::tick"]
-tested = ["cs-server::t_nqs_11_board_lifecycle_join_asks_and_adverts", "cs-server::nqs_080_085_board_lifecycle_recruit_bits_join_asks_and_adverts"]
+tested = ["cs-server::t_nqs_11_board_lifecycle_join_asks_and_adverts", "cs-server::nqs_080_085_board_lifecycle_recruit_bits_join_asks_and_adverts", "cs-server/tests/support/declared_args.rs::q_1721_args_follow_the_declared_order_not_the_named_order"]
 
 [id."NQS-090"]
 file = "48-npc-quest-party-server.md"
@@ -19477,7 +19601,7 @@ tested = ["cs-server::t_war_10_report_votes_set_durable_standing", "cs-server::t
 [id."WAR-087"]
 file = "4A-war-server.md"
 implemented = ["crates/cs-server/src/war/questions.rs::question", "crates/cs-server/src/war/questions.rs::question_timeouts"]
-tested = ["cs-server::t_war_10_questions_answers_timeout_and_durable_detention", "cs-server/tests/unit_server/war_people.rs::war_087_questions_answers_and_durable_detention", "cs-server/tests/unit_server/war_people.rs::war_087_an_unanswered_question_times_out_on_the_war_clock", "cs-server::war::questions::tests::gm_003_war_087_question_requests_read_as_command_lines_with_protocol_codes_and_reasons", "cs-server/tests/unit_server/war_people.rs::gm_003_war_087_question_requests_and_detentions_are_audited", "cs-server/tests/ops/moderation.rs::moderation_drill_report_mute_kick_detain_ban_live_and_offline_leave_their_audit_trail"]
+tested = ["cs-server::t_war_10_questions_answers_timeout_and_durable_detention", "cs-server/tests/unit_server/war_people.rs::war_087_questions_answers_and_durable_detention", "cs-server/tests/unit_server/war_people.rs::war_087_an_unanswered_question_times_out_on_the_war_clock", "cs-server::war::questions::tests::gm_003_war_087_question_requests_read_as_command_lines_with_protocol_codes_and_reasons", "cs-server/tests/unit_server/war_people.rs::gm_003_war_087_question_requests_and_detentions_are_audited", "cs-server/tests/ops/moderation.rs::moderation_drill_report_mute_kick_detain_ban_live_and_offline_leave_their_audit_trail", "cs-server/tests/unit_server/content.rs::war_087_question_detain_needs_a_zone_and_an_ordered_rectangle", "cs-server/tests/unit_server/war_people.rs::war_087_question_text_bound_release_of_the_free_and_detention_at_entry"]
 
 [id."WAR-090"]
 file = "4A-war-server.md"
@@ -19546,8 +19670,27 @@ tested = ["cs-server::t_war_12_registration_siege_ownership_and_tariff", "cs-ser
 
 [id."WAR-110"]
 file = "4A-war-server.md"
+# Q-1721: every war notice sends {war} first, then the announcement's placeholders in the table's order
+# (a siege's capture appends WAR-102's {clan}; a war_objectives.notice sends {clan}, {name}, {nation},
+# {objective}). The unit tests name each value and place it by tests/support/declared_args.rs.
 implemented = ["crates/cs-server/src/war/notices.rs::announcement", "crates/cs-server/src/war/state.rs::announce_objective", "crates/cs-server/src/war/state.rs::announce_result", "crates/cs-server/src/war/rulers.rs::ruler_notice_messages"]
-tested = ["cs-server::t_war_14_scripted_war_replays_identically", "cs-server::t_war_07_objectives_respawn_switch_score_and_info_audience", "cs-server::war_110_ruler_announcements_use_every_applicable_definition", "cs-server::war_110_refuses_oversized_arguments_without_truncation", "cs-server::t_bls_08_upcoming_warns_everyone_and_delay_starts_waves"]
+tested = [
+    "cs-server::t_war_14_scripted_war_replays_identically",
+    "cs-server::t_war_07_objectives_respawn_switch_score_and_info_audience",
+    "cs-server::war_110_ruler_announcements_use_every_applicable_definition",
+    "cs-server::war_110_refuses_oversized_arguments_without_truncation",
+    "cs-server::t_bls_08_upcoming_warns_everyone_and_delay_starts_waves",
+    "cs-server/tests/unit_server/war_fights.rs::war_040_042_043_kills_count_once_and_apply_clamped_points_and_money",
+    "cs-server/tests/unit_server/war_fights.rs::war_044_050_to_055_keepers_monuments_switches_gates_and_score",
+    "cs-server/tests/unit_server/war_command.rs::war_030_031_034_ranked_chiefs_command_chat_audiences_and_demotion",
+    "cs-server/tests/unit_server/war_command.rs::war_030_032_034_timed_appointment_death_transfer_and_restart",
+    "cs-server/tests/unit_server/war_rulers.rs::war_091_nomination_plans_vote_and_the_elected_ruler",
+    "cs-server/tests/unit_server/war_rulers.rs::war_093_ruler_commands_check_fields_pay_costs_and_take_effect",
+    "cs-server/tests/unit_server/war_siege.rs::war_100_to_104_106_registration_siege_ownership_and_administration",
+    "cs-server/tests/unit_server/war_waves.rs::bls_031_to_034_timed_rows_stages_clear_and_deadline_despawn",
+    "cs-server/tests/unit_server/war_waves.rs::war_110_upcoming_sends_its_arguments_in_the_declared_order",
+    "cs-server/tests/support/declared_args.rs::q_1721_args_follow_the_declared_order_not_the_named_order",
+]
 
 [id."WAR-111"]
 file = "4A-war-server.md"
@@ -20134,8 +20277,10 @@ tested = ["cs-storage/tests/storage_process.rs::t_ixs_03_04_fortune_draw_commit_
 
 [id."IXS-020"]
 file = "4E-item-extras-server.md"
+# Q-1721: the announcement's args are {name} then {item}, the declared order; the unit test checks every
+# announcement (event, give_item, rule hook and the four scopes) against it.
 implemented = ["crates/cs-server/src/zone/events/actions.rs::apply_action", "crates/cs-server/src/zone/item_extras.rs::showcase_effects"]
-tested = ["cs-server::t_ixs_05_showcase_event_award_rule_and_sessionless_openings", "cs-server::ixs_020_021_022_030_031_showcase_event_award_rule_and_sessionless_openings"]
+tested = ["cs-server::t_ixs_05_showcase_event_award_rule_and_sessionless_openings", "cs-server::ixs_020_021_022_030_031_showcase_event_award_rule_and_sessionless_openings", "cs-server/tests/support/declared_args.rs::q_1721_args_follow_the_declared_order_not_the_named_order"]
 
 [id."IXS-021"]
 file = "4E-item-extras-server.md"
@@ -20727,10 +20872,17 @@ file = "60-testing.md"
 # PLAT-030's logs folder (logs/playtest/run.*), packed assets in the content cache (_playtest/<key>).
 # The stop goes through `cs-server run --stop-file` when the built server lists that option; without it,
 # Linux sends SIGTERM and Windows relies on the console's Ctrl-C reaching the server.
+# Q-1711: with cs-server, cs-pack, cs-client and cs-launcher beside it outside a Cargo output folder (a release
+# download), the tool uses them as they are, runs neither Cargo nor Git, and keys the pack by their version and
+# contents; the release client gets a launch token and, for a supplied store, a release signed by the run.
 # Gap: T-TST-06's Windows half has not run; on Windows the tool is only checked by
 # cross-compiling cs-playtest. Its Crescent half runs only with CS_PLAYTEST_CRESCENT set.
 implemented = [
     "crates/cs-playtest/src/main.rs::playtest",
+    "crates/cs-playtest/src/main.rs::sign_for_client",
+    "crates/cs-playtest/src/main.rs::launch_token",
+    "crates/cs-playtest/src/programs.rs::Programs",
+    "crates/cs-playtest/src/programs.rs::prebuilt_folder",
     "crates/cs-playtest/src/args.rs::parse",
     "crates/cs-playtest/src/build.rs::release",
     "crates/cs-playtest/src/config.rs::server_toml",
@@ -20744,6 +20896,8 @@ implemented = [
     "crates/cs-playtest/src/stage.rs::prepare",
     "crates/cs-playtest/src/tls.rs::loopback",
     "tools/playtest.sh",
+    "tools/release/build.sh",
+    "tools/release/build.ps1",
     "docs/playtest.md",
 ]
 tested = [
@@ -20754,6 +20908,9 @@ tested = [
     "cs-playtest::config::tests::tst_046_realm_file_carries_the_pin_keys_and_login_port",
     "cs-playtest::config::tests::tst_046_server_config_turns_on_auto_register_and_quotes_paths",
     "cs-playtest::fingerprint::tests::tst_046_cache_key_follows_package_contents_and_refuses_lfs_pointers",
+    "cs-playtest::fingerprint::tests::tst_046_prebuilt_cache_key_follows_the_programs_bytes",
+    "cs-playtest::programs::tests::tst_046_prebuilt_mode_needs_all_four_programs_outside_a_cargo_output_folder",
+    "cs-playtest::programs::tests::tst_046_prebuilt_run_asks_neither_cargo_nor_git",
     "cs-playtest::http::tests::tst_046_content_host_serves_public_files_only",
     "cs-playtest::server::tests::tst_046_reads_the_login_port_from_the_ready_line",
     "cs-playtest::server::tests::tst_046_stop_file_is_used_when_the_server_offers_it",
@@ -20762,6 +20919,7 @@ tested = [
     "cs-playtest::stage::tests::tst_046_stages_draft_events_and_unpublished_menu_references_only",
     "cs-playtest::tls::tests::tst_046_pin_is_the_hash_of_the_certificates_public_key",
     "cs-playtest::tests::tst_046_pack_cache_keeps_the_current_and_two_newest_entries",
+    "cs-playtest::tests::tst_046_prebuilt_client_trusts_its_release_and_gets_a_launch_token",
     "cs-playtest::tests::tst_046_printed_commands_quote_for_the_users_shell",
 ]
 
@@ -20829,8 +20987,18 @@ tested = ["cs-ui/tests/core_placement.rs::t_lay_03_places_every_rule_at_each_vie
 
 [id."REF-018"]
 file = "61-reference-captures.md"
-implemented = ["crates/cs-engine/src/capture/front.rs", "crates/cs-client/src/capture/replay.rs", "crates/cs-client/src/capture/timeline.rs"]
-tested = ["cs-client/tests/front_create.rs::t_ref_01_t_gst_16_create_screenshot_replays_actions_and_sequence_holds_state"]
+implemented = [
+    "crates/cs-engine/src/capture/front.rs",
+    "crates/cs-client/src/capture/replay.rs",
+    "crates/cs-client/src/capture/session/input.rs",
+    "crates/cs-client/src/capture/timeline.rs",
+]
+tested = [
+    "cs-client/tests/front_create.rs::t_ref_01_t_gst_16_create_screenshot_replays_actions_and_sequence_holds_state",
+    "cs-client::capture::replay::tests::ref_018_capture_key_takes_physical_code_names_with_their_default_logical_key",
+    "cs-client::capture::replay::tests::ref_018_capture_physical_key_name_fires_its_binding",
+    "cs-client::capture::replay::tests::ref_018_capture_key_hold_releases_n_frames_later_so_frame_bindings_fire",
+]
 
 [id."REF-019"]
 file = "61-reference-captures.md"

@@ -1175,6 +1175,10 @@ pub(super) fn received(
             action: value.action,
             target: value.target,
         }),
+        p::ServerMessage::EventEffect(value) => world(W::EventEffect {
+            id: value.id,
+            event: value.event,
+        }),
         p::ServerMessage::LevelChange(value) => world(W::LevelChange {
             id: value.id,
             level: value.level,
@@ -3648,6 +3652,35 @@ mod tests {
             }))
         );
         let info = p::server_message_info(0x0753).ok_or("info")?;
+        let mut states = info.states.to_vec();
+        states.sort_by_key(|state| format!("{state:?}"));
+        assert_eq!(
+            states,
+            [
+                p::SessionState::Entering,
+                p::SessionState::InWorld,
+                p::SessionState::ZoneLoading
+            ]
+        );
+        Ok(())
+    }
+
+    // FXR-098 / MSG-001 (Q-1718): `EventEffect` maps to the world event with its entity and event name, and the
+    // message is accepted in every state the client can receive it in.
+    #[test]
+    fn fxr_098_q_1718_event_effect_maps_to_a_world_event_in_its_three_states() -> Result<(), &'static str> {
+        let wire = p::ServerMessage::EventEffect(p::EventEffect {
+            id: 7,
+            event: "parade".to_owned(),
+        });
+        assert_eq!(
+            received(f::SessionRole::World, wire)?,
+            Some(SessionEvent::WorldMessage(w::ServerMessage::EventEffect {
+                id: 7,
+                event: "parade".to_owned(),
+            }))
+        );
+        let info = p::server_message_info(0x0312).ok_or("info")?;
         let mut states = info.states.to_vec();
         states.sort_by_key(|state| format!("{state:?}"));
         assert_eq!(

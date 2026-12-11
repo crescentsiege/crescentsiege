@@ -98,7 +98,10 @@ pub(super) enum Effect {
     Dialogue(cs_proto::NpcDialog, Vec<dialogue::Choice>),
     Prompt(cs_proto::NpcPrompt, u32),
     Message(Audience, ServerMessage),
+    /// `EntityAction` with a numbered action on an entity (the `action` action).
     Entity(EntityId, u16),
+    /// The `effect` action's event, by name, on an entity (FXR-098, Q-1714).
+    Event(EntityId, String),
     /// An NPC window; `None` only for `class_change`, which opens without an NPC (Q-1527).
     Open(Option<EntityId>, Window, u32),
     Fortune(Option<EntityId>),

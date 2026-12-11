@@ -1058,13 +1058,19 @@ async fn ixs_030_031_menu_rules_cover_item_extras_and_market_actions() {
     f.end().await;
 }
 
+/// Q-1721: a showcase announcement's `Args`, `{name}` then `{item}` as IXS-020 declares them.
+fn showcase_args(name: &str, item: &str) -> Vec<String> {
+    declared_args::args(declared_args::SHOWCASE, &[("item", item), ("name", name)])
+}
+
 /// IXS-030: the menu action `preview` and the event `open` answer `FeatureOpen { preview, arg }`;
 /// IXS-031: the event `open` with `char_seal` answers `FeatureOpen { char_seal }`, and the menu
 /// action sends nothing; IXS-020: the `showcase` action with item, durability, delay, text and
 /// args, announced to the zone; IXS-021: `give_item` with `showcase` sends the given instance's
 /// showcase after its `InventoryUpdate`; IXS-022: `item_gained` (IXS-070) announces the script's
 /// gain; IXS-020: bare showcases announced to self, nation, party and world with the
-/// character's name and the item's display name, reaching only those scopes.
+/// character's name and the item's display name (in that declared order, Q-1721), reaching only
+/// those scopes.
 #[tokio::test]
 async fn ixs_020_021_022_030_031_showcase_event_award_rule_and_sessionless_openings() {
     let _timed = Timed::start("ixs_020_031");
@@ -1112,7 +1118,8 @@ async fn ixs_020_021_022_030_031_showcase_event_award_rule_and_sessionless_openi
     };
     assert_eq!((show.item, show.durability, show.delay), (501, Some(12), 0.75));
     assert_eq!(show.text.unwrap().args, ["extra"]);
-    receive(&mut f.b, |message| matches!(message, ServerMessage::Notice(notice) if notice.text.as_deref() == Some("test.offer"))).await;
+    let ServerMessage::Notice(notice) = receive(&mut f.b, |message| matches!(message, ServerMessage::Notice(notice) if notice.text.as_deref() == Some("test.offer"))).await else { unreachable!() };
+    assert_eq!(notice.args, showcase_args("Kestrel", "@test.item"));
     f.a.interact(f.npcs[&12]).unwrap();
     receive(&mut f.a, |message| matches!(message, ServerMessage::InventoryUpdate(update) if update.reason == InventoryReason::Script)).await;
     let ServerMessage::ItemShowcase(show) = receive(&mut f.a, |message| {
@@ -1126,7 +1133,8 @@ async fn ixs_020_021_022_030_031_showcase_event_award_rule_and_sessionless_openi
         (show.item, show.durability, show.delay, show.text),
         (501, Some(30), 0.25, None)
     );
-    receive(&mut f.a, |message| matches!(message, ServerMessage::Notice(notice) if notice.text.as_deref() == Some("test.rules"))).await;
+    let ServerMessage::Notice(notice) = receive(&mut f.a, |message| matches!(message, ServerMessage::Notice(notice) if notice.text.as_deref() == Some("test.rules"))).await else { unreachable!() };
+    assert_eq!(notice.args, showcase_args("Kestrel", "@test.item"));
     f.a.party_invite(PartyInvite {
         name: "Falcon".into(),
     })
@@ -1157,7 +1165,7 @@ async fn ixs_020_021_022_030_031_showcase_event_award_rule_and_sessionless_openi
         };
         assert_eq!((show.item, show.text, show.delay), (501, None, 0.25));
         let ServerMessage::Notice(notice) = receive(&mut f.a, |message| matches!(message, ServerMessage::Notice(notice) if notice.text.as_deref() == Some(label))).await else { unreachable!() };
-        assert_eq!(notice.args, ["Kestrel", "@test.item"]);
+        assert_eq!(notice.args, showcase_args("Kestrel", "@test.item"));
     }
     for label in ["test.second", "test.third", "test.summary"] {
         receive(&mut f.b, |message| {

@@ -783,11 +783,22 @@ async fn war_091_nomination_plans_vote_and_the_elected_ruler() {
         elect(&mut bots[who], election, Election::Vote, Some(choice), None, code).await;
     }
     assert!(gm_reply(&mut gm, "election end 1").await.ok);
-    next(
+    let S::Notice(elected) = next(
         &mut bots[alice],
         |m| matches!(m, S::Notice(row) if row.text.as_deref() == Some("war.elected")),
     )
-    .await;
+    .await
+    else {
+        unreachable!()
+    };
+    // Q-1721: `ruler_elected`'s declared order (WAR-110).
+    assert_eq!(
+        elected.args,
+        declared_args::args(
+            declared_args::war("ruler_elected"),
+            &[("name", "Alice"), ("nation", "@nation.one"), ("war", "@war.test")]
+        )
+    );
     let state = open(&mut bots[alice], funds, p::RulerWindow::Treasury).await;
     assert_eq!((state.is_ruler, state.ruler.as_deref()), (true, Some("Alice")));
     let other = open(&mut bots[cedar], funds, p::RulerWindow::Treasury).await;
@@ -988,6 +999,27 @@ async fn war_093_ruler_commands_check_fields_pay_costs_and_take_effect() {
         Code::Ok,
     )
     .await;
+    // Q-1721: `prize` and `royal_order` in their declared order (WAR-110).
+    let S::Notice(prize) = next(
+        &mut cedar,
+        |m| matches!(m, S::Notice(row) if row.text.as_deref() == Some("war.prize")),
+    )
+    .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        prize.args,
+        declared_args::args(
+            declared_args::war("prize"),
+            &[
+                ("amount", "10"),
+                ("name", "Bobby"),
+                ("nation", "@nation.one"),
+                ("war", "@war.test"),
+            ]
+        )
+    );
     let S::Notice(notice) = next(
         &mut cedar,
         |m| matches!(m, S::Notice(row) if row.text.as_deref() == Some("war.order")),
@@ -997,7 +1029,13 @@ async fn war_093_ruler_commands_check_fields_pay_costs_and_take_effect() {
         unreachable!()
     };
     assert_eq!(notice.literal.as_deref(), Some(broadcast.as_str()));
-    assert!(notice.args.iter().any(|arg| arg == "@nation.one"), "{notice:?}");
+    assert_eq!(
+        notice.args,
+        declared_args::args(
+            declared_args::war("royal_order"),
+            &[("nation", "@nation.one"), ("war", "@war.test")]
+        )
+    );
     // 900 less the costs 2 + 3 + 4 + 5 + 6 and the prize of 10.
     open(&mut alice, funds, p::RulerWindow::Treasury).await;
     assert_eq!(

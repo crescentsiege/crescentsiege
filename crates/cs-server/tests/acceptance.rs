@@ -43,6 +43,10 @@ use waits::{QUIET, WAIT};
 
 #[path = "chat_gm/network.rs"]
 mod chat_gm_network;
+// Q-1721: the declared argument order of the notices the moderation drill checks.
+#[allow(dead_code)]
+#[path = "support/declared_args.rs"]
+mod declared_args;
 #[path = "playability/mod.rs"]
 mod playability;
 #[path = "playability/rules.rs"]

@@ -1133,6 +1133,44 @@ mod tests {
             assert!(!stored.contains("window_mode"), "{stored}");
         }
 
+        /// GST-006 (Q-1709): a headless boot that the start-up check stops (GST-020's box, here an untrusted release
+        /// and a missing launch token) exits 3; one that passes it reaches Login and exits 0. The virtual clock runs.
+        #[test]
+        fn gst_006_a_headless_boot_the_start_up_check_stops_exits_3() {
+            let options = options(&["--realm", REALM]);
+            let boot = |prepared: PreparedSettings| {
+                crate::run_headless(
+                    prepared,
+                    None,
+                    Some("0.02".parse().unwrap()),
+                    None,
+                    Duration::from_millis(100),
+                    cs_engine::pacing::PacingConfig::default(),
+                    &cs_engine::tasks::PoolConfig::default(),
+                    cs_engine::assets::manager::AssetConfig::default(),
+                    crate::front::FrameLimits::DEFAULT,
+                    Duration::from_millis(30),
+                    0,
+                    crate::startup::StartupTrace::default(),
+                )
+                .unwrap()
+            };
+            let install = Install::new(true);
+            let token = install.write_token();
+            assert_eq!(boot(install.launch(&options, Some(&token))), 0);
+
+            let untrusted = Install::new(false);
+            let token = untrusted.write_token();
+            let prepared = untrusted.launch(&options, Some(&token));
+            assert_eq!(prepared.startup.failure(), Some("startup.outdated"));
+            assert_eq!(boot(prepared), crate::HEADLESS_STARTUP_STOPPED);
+            assert_eq!(crate::HEADLESS_STARTUP_STOPPED, 3);
+
+            let prepared = Install::new(true).launch(&options, None);
+            assert_eq!(prepared.startup.failure(), Some("startup.use_launcher"));
+            assert_eq!(boot(prepared), 3);
+        }
+
         /// `--dev`, or a flag that implies developer mode, skips both checks (ENG-081).
         #[test]
         fn eng_081_developer_mode_skips_token_and_content_checks() {

@@ -12,8 +12,8 @@ mod table;
 
 pub use language::{DEFAULT_LANGUAGE, LanguageError, MAX_LANGUAGE_BYTES, language_key};
 pub use table::{
-    Catalog, CompiledTable, MAX_ENTRIES, MAX_FILE_BYTES, Resolved, TableError, asset_path, parse_source,
-    read, validate, write, write_with_limit,
+    ArgsError, Catalog, CompiledTable, MAX_ARGS, MAX_ENTRIES, MAX_FILE_BYTES, Resolved, TableError,
+    asset_path, parse_source, read, validate, write, write_with_limit,
 };
 
 /// Package asset format version and CSB header version: STR-005 specifies 1 (spec#60).
@@ -67,10 +67,18 @@ pub struct StringTable {
     pub namespace: String,
     /// Entries in identifier order.
     pub entries: BTreeMap<StringId, String>,
+    /// STR-005A: the argument names of the entries that declare them, in declared order (1 to [`MAX_ARGS`]
+    /// distinct placeholder names). Every key here must also be in `entries`.
+    pub args: BTreeMap<StringId, Vec<String>>,
 }
 
 impl StringTable {
     pub fn get(&self, id: &str) -> Option<&str> {
         self.entries.get(id).map(String::as_str)
+    }
+
+    /// STR-005A: the argument names `id` declares, if any.
+    pub fn args(&self, id: &str) -> Option<&[String]> {
+        self.args.get(id).map(Vec::as_slice)
     }
 }

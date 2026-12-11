@@ -13,13 +13,13 @@ use winit::window::{Fullscreen, Icon, Window, WindowAttributes, WindowId};
 use super::cursor::{
     CursorGrab, CursorHandle, CursorImage, CursorMode, CursorShape, DragMotion, MAX_ICON_SIZE, RgbaImage,
 };
+use super::hold::{CursorHolder, CursorOs, HiddenGrab, HoldRequest};
 use super::mode::{
     DisplayCapabilities, ModePlan, ModeWarning, MonitorInfo, PixelRect, PixelSize, PlannedMode,
     VideoModeInfo, WindowMode, plan_mode, rendering_allowed,
 };
 use super::relative_cursor::RelativeCursor;
 use super::{App, PlatformEvent, SharedRenderTarget, WindowConfig, WindowError, WindowEvent};
-use crate::input::translate::CursorMotionSource;
 use crate::input::{CursorPosition, InputEvent, InputSettings, InputTranslator};
 
 /// The monitors the OS reports, without opening a window (PLAT-062 `--diagnostics`): starts the event loop, lists
@@ -113,20 +113,30 @@ struct WindowState {
     minimised: Option<bool>,
     rendering: bool,
     focused: bool,
-    wanted_grab: CursorGrab,
-    cursor_hold: Option<CursorHold>,
-    cursor_visible: bool,
+    holder: CursorHolder,
     mode: ModePlan,
     background_tick: Duration,
     exit_requested: bool,
     pending: Vec<PlatformEvent>,
 }
 
-#[derive(Clone, Copy)]
-struct CursorHold {
-    anchor: CursorPosition,
-    grab: CursorGrab,
-    source: Option<CursorMotionSource>,
+/// The window's OS cursor, for the drag hold.
+struct WinitCursor<'a>(&'a Window);
+
+impl CursorOs for WinitCursor<'_> {
+    fn try_grab(&mut self, grab: CursorGrab) -> Result<(), String> {
+        self.0.set_cursor_grab(grab.to_winit()).map_err(|e| e.to_string())
+    }
+
+    fn set_position(&mut self, position: CursorPosition) -> Result<(), String> {
+        self.0
+            .set_cursor_position(PhysicalPosition::new(position.x, position.y))
+            .map_err(|e| e.to_string())
+    }
+
+    fn set_visible(&mut self, visible: bool) {
+        self.0.set_cursor_visible(visible);
+    }
 }
 
 impl WindowState {
@@ -171,50 +181,7 @@ impl WindowState {
     }
 
     fn apply_grab(&self, grab: CursorGrab) -> CursorGrab {
-        for candidate in super::cursor::grab_fallbacks(grab) {
-            match self.window.set_cursor_grab(candidate.to_winit()) {
-                Ok(()) => {
-                    if *candidate != grab {
-                        tracing::warn!(?grab, used = ?candidate, "cursor grab mode not supported; using a fallback");
-                    }
-                    return *candidate;
-                }
-                Err(e) => tracing::debug!(?candidate, error = %e, "cursor grab mode refused"),
-            }
-        }
-        if grab != CursorGrab::None {
-            tracing::warn!(?grab, "cursor grab not supported here; cursor stays free");
-        }
-        let _ = self.window.set_cursor_grab(winit::window::CursorGrabMode::None);
-        CursorGrab::None
-    }
-
-    fn warp_cursor(&mut self, position: CursorPosition) -> bool {
-        let position = PhysicalPosition::new(position.x, position.y);
-        match self.window.set_cursor_position(position) {
-            Ok(()) => {
-                let mut inputs = Vec::new();
-                self.translator.cursor_warped(position, &mut inputs);
-                self.pending.extend(inputs.into_iter().map(PlatformEvent::Input));
-                true
-            }
-            Err(error) => {
-                tracing::debug!(%error, "cursor position refused");
-                false
-            }
-        }
-    }
-
-    fn recenter_cursor(&mut self) {
-        // Leave room in every direction, even if the drag began at the window edge. The
-        // translator keeps the app-facing cursor at the press position.
-        let center = CursorPosition {
-            x: f64::from(self.size.width / 2),
-            y: f64::from(self.size.height / 2),
-        };
-        if self.translator.native_cursor_position() != center {
-            self.warp_cursor(center);
-        }
+        CursorHolder::apply_grab(&mut WinitCursor(&self.window), grab)
     }
 
     fn poll_relative_cursor(&mut self) {
@@ -224,9 +191,10 @@ impl WindowState {
         }
     }
 
-    fn refresh_cursor_visibility(&self) {
-        self.window
-            .set_cursor_visible(self.cursor_visible && self.cursor_hold.is_none());
+    /// Shows or hides the OS cursor through the holder, which keeps the grab in step (PLAT-022, PLAT-023).
+    fn set_cursor_visible(&mut self, visible: bool) {
+        self.holder
+            .set_cursor_visible(&mut WinitCursor(&self.window), visible, self.focused);
     }
 }
 
@@ -419,8 +387,8 @@ impl WindowContext<'_> {
             CursorMode::Hidden => {}
             CursorMode::Custom(handle) => window.set_cursor(handle.0.clone()),
         }
-        self.state.cursor_visible = !matches!(cursor, CursorMode::Hidden);
-        self.state.refresh_cursor_visibility();
+        self.state
+            .set_cursor_visible(!matches!(cursor, CursorMode::Hidden));
     }
 
     /// Shows a custom cursor with a standard shape to retain if the backend ignores the handle.
@@ -428,22 +396,19 @@ impl WindowContext<'_> {
         let window = &self.state.window;
         window.set_cursor(fallback.to_winit());
         window.set_cursor(handle.0.clone());
-        self.state.cursor_visible = true;
-        self.state.refresh_cursor_visibility();
+        self.state.set_cursor_visible(true);
     }
 
     /// Confines or locks the cursor to the window, or frees it (PLAT-023). The grab is released
-    /// while the window has no focus and restored when focus returns. Returns the mode in effect
-    /// (a fallback where the OS lacks the requested one).
+    /// while the window has no focus and restored when focus returns. Where the OS pins a hidden
+    /// grabbed cursor (Windows), it is also released while the cursor is hidden and restored when
+    /// the cursor shows (PLAT-022). Returns the mode in effect (a fallback where the OS lacks the
+    /// requested one).
     pub fn set_cursor_grab(&mut self, grab: CursorGrab) -> CursorGrab {
-        self.state.wanted_grab = grab;
-        if let Some(held) = self.state.cursor_hold {
-            held.grab
-        } else if self.state.focused {
-            self.state.apply_grab(grab)
-        } else {
-            CursorGrab::None
-        }
+        let state = &mut self.state;
+        state
+            .holder
+            .set_wanted_grab(&mut WinitCursor(&state.window), grab, state.focused)
     }
 
     /// Temporarily holds the hidden cursor at a window position until passed `None`.
@@ -455,85 +420,33 @@ impl WindowContext<'_> {
 
     /// Holds the hidden cursor at the press position and enables the chosen motion (PLAT-022).
     /// Call each frame after sampling input to keep the hold active or release it with `None`.
+    /// Every hold also measures the cursor's own movement ([`Self::take_held_cursor_motion`]), for frames that
+    /// bring no raw motion ([`super::raw_drag_motion`]).
     pub fn hold_cursor_with_motion(&mut self, position: Option<CursorPosition>, motion: DragMotion) {
         let state = &mut self.state;
         if !state.focused {
             return;
         }
-        let source = (position.is_some() && motion == DragMotion::Cursor).then(|| {
-            state.poll_relative_cursor();
-            if state
-                .relative_cursor
-                .as_ref()
-                .is_some_and(RelativeCursor::available)
-            {
-                CursorMotionSource::Relative
-            } else {
-                CursorMotionSource::Position
-            }
-        });
-        let recenter = source == Some(CursorMotionSource::Position) && state.relative_cursor.is_none();
-        if let Some(held) = state.cursor_hold {
-            if position == Some(held.anchor) && held.source == source {
-                if recenter {
-                    state.recenter_cursor();
-                } else if motion == DragMotion::Raw
-                    && held.grab != CursorGrab::Locked
-                    && state.translator.cursor_position() != held.anchor
-                {
-                    state.warp_cursor(held.anchor);
-                }
-                return;
-            }
-            // Wayland accepts a restoration hint while the pointer is still locked.
-            state.translator.release_cursor_motion();
-            let restored = held.grab == CursorGrab::Locked && state.warp_cursor(held.anchor);
-            state.apply_grab(state.wanted_grab);
-            if !restored {
-                state.warp_cursor(held.anchor);
-            }
-            state.cursor_hold = None;
-            state.refresh_cursor_visibility();
-        }
-        if let Some(position) = position {
-            state.window.set_cursor_visible(false);
-            let grab = match source {
-                None => {
-                    let at_press =
-                        state.translator.cursor_position() == position || state.warp_cursor(position);
-                    let grab = state.apply_grab(CursorGrab::Locked);
-                    if !at_press && grab == CursorGrab::Locked {
-                        state.warp_cursor(position);
-                    }
-                    grab
-                }
-                Some(source) => {
-                    let wanted = if source == CursorMotionSource::Relative {
-                        CursorGrab::Locked
-                    } else {
-                        CursorGrab::Confined
-                    };
-                    let grab = state.apply_grab(wanted);
-                    let mut inputs = Vec::new();
-                    state.translator.hold_cursor_motion(position, source, &mut inputs);
-                    state.pending.extend(inputs.into_iter().map(PlatformEvent::Input));
-                    if recenter {
-                        state.recenter_cursor();
-                    }
-                    grab
-                }
-            };
-            state.cursor_hold = Some(CursorHold {
-                anchor: position,
-                grab,
-                source,
-            });
-        }
+        state.poll_relative_cursor();
+        let request = HoldRequest {
+            position,
+            motion,
+            relative: state.relative_cursor.as_ref().map(RelativeCursor::available),
+            size: state.size,
+        };
+        let mut inputs = Vec::new();
+        state.holder.hold(
+            &mut WinitCursor(&state.window),
+            &mut state.translator,
+            &mut inputs,
+            request,
+        );
+        state.pending.extend(inputs.into_iter().map(PlatformEvent::Input));
     }
 
-    /// Consumes accelerated motion accumulated during a cursor-mode hold, in physical pixels.
-    /// Returns `None` while the cursor is free or using raw motion. A hold with no movement
-    /// returns `Some([0.0, 0.0])`. Free-cursor motion remains in the input event stream.
+    /// Consumes accelerated motion accumulated during a hold, in physical pixels, without the hold's own
+    /// programmatic moves. Returns `None` while the cursor is free. A hold with no movement returns
+    /// `Some([0.0, 0.0])`. Free-cursor motion and raw motion remain in the input event stream.
     pub fn take_held_cursor_motion(&mut self) -> Option<[f64; 2]> {
         self.state.poll_relative_cursor();
         self.state.translator.take_held_cursor_motion()
@@ -876,9 +789,7 @@ impl<A: App> Runner<'_, A> {
             minimised: None,
             rendering: false,
             focused: true,
-            wanted_grab: CursorGrab::None,
-            cursor_hold: None,
-            cursor_visible: true,
+            holder: CursorHolder::new(HiddenGrab::NATIVE),
             mode,
             background_tick: self.config.background_tick.max(Duration::from_millis(1)),
             exit_requested: false,
@@ -964,12 +875,12 @@ impl<A: App> ApplicationHandler for Runner<'_, A> {
                 state.translator.focus(*focused, &mut inputs);
                 state.focused = *focused;
                 if *focused {
-                    state.apply_grab(state.wanted_grab);
+                    state.apply_grab(state.holder.free_grab());
                 } else {
                     // PLAT-012: release the mouse while the window is in the background.
                     let _ = state.window.set_cursor_grab(winit::window::CursorGrabMode::None);
-                    if state.cursor_hold.take().is_some() {
-                        state.refresh_cursor_visibility();
+                    if state.holder.drop_hold() {
+                        state.set_cursor_visible(state.holder.cursor_visible());
                     }
                 }
                 Self::push_input(state, inputs);

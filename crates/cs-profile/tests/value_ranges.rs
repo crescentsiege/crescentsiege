@@ -11,7 +11,7 @@
 use std::time::Duration;
 
 use cs_formats::table::ids::is_valid_asset_id;
-use cs_profile::{ProfileValue, ValueProblem, ValueType, format_duration, parse_duration};
+use cs_profile::{ProfileValue, RecordField, ValueProblem, ValueType, format_duration, parse_duration};
 use proptest::prelude::*;
 
 /// Checks `value` (written in TOML syntax) against `ty`, as a value file would.
@@ -227,4 +227,147 @@ fn edges() {
     for (ty, text, ok) in cases {
         assert_eq!(check_toml(ty, text).is_ok(), *ok, "{ty}: {text}");
     }
+}
+
+/// Type definitions are checked at their inclusive limits (ARCH-040).
+#[test]
+fn arch_040_definition_limits_are_inclusive() {
+    let ns = Duration::from_nanos;
+    let names = |n: usize| (0..n).map(|i| format!("n{i}")).collect::<Vec<_>>();
+    let enumeration = |values: Vec<String>| ValueType::Enum { values };
+    assert!(enumeration(names(1024)).check_definition().is_ok());
+    assert!(enumeration(names(1025)).check_definition().is_err());
+    // Dotted names must be whole string IDs.
+    assert!(ValueType::enumeration(&["a.b", "c"]).check_definition().is_ok());
+    assert!(ValueType::enumeration(&["a..b"]).check_definition().is_err());
+    // A single-value duration range is valid; the longest duration is 2^64 - 1 ns.
+    assert!(ValueType::duration(ns(5), ns(5)).check_definition().is_ok());
+    assert!(
+        ValueType::duration(ns(0), ns(u64::MAX))
+            .check_definition()
+            .is_ok()
+    );
+    let too_long = Duration::from_nanos(u64::MAX) + ns(1);
+    assert!(ValueType::duration(ns(0), too_long).check_definition().is_err());
+    // List size limits.
+    assert!(ValueType::list(ValueType::Bool, 0, 0).check_definition().is_err());
+    assert!(
+        ValueType::list(ValueType::Bool, 0, 65_536)
+            .check_definition()
+            .is_ok()
+    );
+    assert!(
+        ValueType::list(ValueType::Bool, 0, 65_537)
+            .check_definition()
+            .is_err()
+    );
+}
+
+/// Record fields must be valid key segments and declared once (ARCH-040).
+#[test]
+fn arch_040_record_fields_are_valid_and_unique() {
+    let field = |name: &str| RecordField {
+        name: name.to_owned(),
+        ty: ValueType::Bool,
+        optional: false,
+    };
+    assert!(
+        ValueType::Record(vec![field("a"), field("b")])
+            .check_definition()
+            .is_ok()
+    );
+    assert!(
+        ValueType::Record(vec![field("a"), field("a")])
+            .check_definition()
+            .is_err()
+    );
+    assert!(
+        ValueType::Record(vec![field("Not Valid")])
+            .check_definition()
+            .is_err()
+    );
+}
+
+/// An optional entry unsets only on an empty string; other values go to the inner type (ARCH-040).
+#[test]
+fn arch_040_optional_accepts_inner_values_and_empty_unsets() {
+    let ty = ValueType::Optional(Box::new(ValueType::string(8)));
+    assert_eq!(ty.accept(ProfileValue::from("")), Ok(ProfileValue::Unset));
+    assert_eq!(ty.accept(ProfileValue::Unset), Ok(ProfileValue::Unset));
+    assert_eq!(
+        ty.accept(ProfileValue::from("abc")),
+        Ok(ProfileValue::from("abc"))
+    );
+    assert!(matches!(
+        ty.accept(ProfileValue::from("abcdefghi")),
+        Err(ValueProblem::TooLong { .. })
+    ));
+}
+
+/// Wrong-type messages name what the entry takes and what was found (ARCH-040).
+#[test]
+fn arch_040_wrong_type_messages_name_expected_and_found() {
+    let wrong = |expected: &str, found: &'static str| {
+        Err(ValueProblem::WrongType {
+            expected: expected.to_owned(),
+            found,
+        })
+    };
+    assert_eq!(
+        check_toml(&ValueType::Bool, "[true]"),
+        wrong("a boolean", "an array")
+    );
+    assert_eq!(
+        check_toml(&ValueType::Bool, "{ a = 1 }"),
+        wrong("a boolean", "a table")
+    );
+    let ints = ValueType::list(ValueType::int(0, 9), 0, 4);
+    assert_eq!(
+        check_toml(&ints, "1"),
+        wrong("an array of integers", "an integer")
+    );
+    assert_eq!(
+        check_toml(&ints, "\"s\""),
+        wrong("an array of integers", "a string")
+    );
+}
+
+/// Type names, as the schema reference prints them (ARCH-040).
+#[test]
+fn arch_040_type_names_separate_alternatives_and_fields() {
+    let union = ValueType::OneOf(vec![ValueType::int(0, 1), ValueType::Bool]);
+    assert_eq!(union.to_string(), "int 0..=1 or bool");
+    let record = ValueType::Record(vec![
+        RecordField {
+            name: "a".to_owned(),
+            ty: ValueType::Bool,
+            optional: false,
+        },
+        RecordField {
+            name: "b".to_owned(),
+            ty: ValueType::int(0, 1),
+            optional: true,
+        },
+    ]);
+    assert_eq!(record.to_string(), "{a: bool, b?: int 0..=1}");
+}
+
+/// Infinite floats print with their sign, in TOML syntax (ARCH-040).
+#[test]
+fn arch_040_infinite_floats_print_as_toml() {
+    assert_eq!(ProfileValue::Float(f64::INFINITY).to_string(), "inf");
+    assert_eq!(ProfileValue::Float(f64::NEG_INFINITY).to_string(), "-inf");
+    assert_eq!(ProfileValue::Float(f64::NAN).to_string(), "nan");
+}
+
+/// Duration text takes at most 20 whole and 18 fractional digits, leading and trailing zeros included (ARCH-040).
+#[test]
+fn arch_040_duration_digit_limits() {
+    let secs = Duration::from_secs;
+    let zeros = |n: usize| "0".repeat(n);
+    assert_eq!(parse_duration(&format!("{}1s", zeros(19))), Some(secs(1)));
+    assert_eq!(parse_duration(&format!("{}1s", zeros(20))), None);
+    assert_eq!(parse_duration(&format!("1.{}s", zeros(18))), Some(secs(1)));
+    assert_eq!(parse_duration(&format!("1.{}s", zeros(19))), None);
+    assert_eq!(parse_duration(&format!("{}1.0s", zeros(20))), None);
 }

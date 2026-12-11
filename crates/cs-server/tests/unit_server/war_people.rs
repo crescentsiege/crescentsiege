@@ -357,7 +357,10 @@ async fn question_reply(bot: &mut Bot, op: p::QuestionOp) -> p::Question {
 async fn war_087_questions_answers_and_durable_detention() {
     use p::{QuestionOp as Op, WkcCode as Code};
     let _timed = Timed::start("war_087");
-    let content = Content::new().part("war", "[question]\ndetain = {zone = 2, area = [4, 4, 4, 4]}\n");
+    let content = Content::new().part(
+        "war",
+        "[question]\ndetain = {zone = 2, area = [4, 4, 4, 4], heading = 0.5}\n",
+    );
     let world = World::start_restartable(content, |config| config.limits.rate_gm_burst = 64).await;
     let gm = person(&world, "Admin", 1, 1, 1, 100, GmLevel::GameMaster).await;
     let a = person(&world, "Alice", 1, 1, 1, 100, GmLevel::Player).await;
@@ -407,7 +410,8 @@ async fn war_087_questions_answers_and_durable_detention() {
     let S::ZoneChange(change) = next(&mut alice, |m| matches!(m, S::ZoneChange(_))).await else {
         unreachable!()
     };
-    assert_eq!(change.zone, 2);
+    // At the profile's place and heading.
+    assert_eq!((change.zone, change.heading), (2, 0.5));
     alice.zone_ready(2).await.unwrap();
     question(&admin, Op::Status, None, None);
     assert_eq!(question_reply(&mut admin, Op::Status).await.count, Some(1));
@@ -778,4 +782,58 @@ async fn gm_013_msg_031_q_1705_a_gms_question_over_the_gm_bucket_answers_rate_li
         commands.len() == 1 && commands[0].starts_with(&line("where", false, "rate limited")),
         "{commands:?}"
     );
+}
+
+/// WAR-087: a question's text of 128 bytes, the most the message carries, is asked; `release` of a character who is not
+/// detained answers `nothing`; and a detention stored while its character was away (here written
+/// to storage directly) moves the character to the detention zone when it enters the world.
+#[tokio::test]
+async fn war_087_question_text_bound_release_of_the_free_and_detention_at_entry() {
+    use p::{QuestionOp as Op, WkcCode as Code};
+    let _timed = Timed::start("war_087_bounds");
+    let content = Content::new().part("war", "[question]\ndetain = {zone = 2, area = [4, 4, 4, 4]}\n");
+    let world = World::start_restartable(content, |config| config.limits.rate_gm_burst = 64).await;
+    let gm = person(&world, "Admin", 1, 1, 1, 100, GmLevel::GameMaster).await;
+    let a = person(&world, "Alice", 1, 1, 1, 100, GmLevel::Player).await;
+    let jailed = person(&world, "Jailed", 1, 1, 1, 100, GmLevel::Player).await;
+    let (mut admin, _, _) = world.join("Admin", gm).await;
+    let (mut alice, _, _) = world.join("Alice", a).await;
+    let longest = "a".repeat(128);
+    question(&admin, Op::Ask, Some("Alice"), Some(&longest));
+    assert_eq!(question_reply(&mut admin, Op::Status).await.code, Some(Code::Ok));
+    assert_eq!(
+        question_reply(&mut alice, Op::Asked).await.text.as_deref(),
+        Some(longest.as_str())
+    );
+    let refused = gm_reply(&mut admin, "release Alice").await;
+    assert_eq!((refused.ok, refused.text.as_str()), (false, "nothing"));
+
+    // A detention stored for a character in zone 1, read back at the next start.
+    world
+        .storage()
+        .world_request(cs_storage::world::WorldRequest::Moderation(
+            cs_storage::moderation::Request {
+                world: WORLD,
+                action: cs_storage::moderation::Action::Detain(
+                    cs_storage::moderation::Detention {
+                        character: jailed,
+                        zone: 2,
+                        position: [4.0, 0.0, 4.0],
+                        heading: 0.0,
+                    },
+                    cs_storage::moderation::Stamp {
+                        since: 1_800_000_000,
+                        author: "Admin".into(),
+                    },
+                ),
+            },
+        ))
+        .unwrap()
+        .await
+        .unwrap();
+    drop((admin, alice));
+    let world = world.restart().await;
+    let (_jailed, _, entry) = world.join("Jailed", jailed).await;
+    assert_eq!(entry.entered.zone, 2);
+    world.end().await;
 }

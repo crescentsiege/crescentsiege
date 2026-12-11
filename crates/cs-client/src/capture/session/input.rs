@@ -11,7 +11,10 @@ use cs_ui::windows::WindowManager;
 
 use super::model::{Action, DragButton, pointer_ticks};
 
-pub(super) fn key(name: &str) -> Result<KeyEvent> {
+/// A key's event from its name, with the logical key it gives on the default (US) layout with no modifier held. A
+/// W3C `code` name such as `KeyQ`, `Digit1` or `ShiftLeft` gives its physical key and that logical key, as a keyboard
+/// would (REF-018, Q-1708).
+pub(in crate::capture) fn key(name: &str) -> Result<KeyEvent> {
     let name = match name {
         "Return" => "Enter",
         "Esc" | "ESC" => "Escape",
@@ -40,6 +43,7 @@ pub(super) fn key(name: &str) -> Result<KeyEvent> {
         "ShiftLeft" | "ShiftRight" => "Shift",
         "ControlLeft" | "ControlRight" => "Control",
         "AltLeft" | "AltRight" => "Alt",
+        "SuperLeft" | "SuperRight" => "Super",
         "NumpadEnter" => "Enter",
         _ => name,
     };
@@ -51,8 +55,14 @@ pub(super) fn key(name: &str) -> Result<KeyEvent> {
         .or_else(|| match (name.strip_prefix("Key"), name.strip_prefix("Digit")) {
             (Some(letter), _) if code.is_some() => Some(LogicalKey::Character(letter.to_ascii_lowercase())),
             (_, Some(digit)) if code.is_some() => Some(LogicalKey::Character(digit.into())),
-            _ => (name.chars().count() == 1 && !name.chars().any(char::is_control))
-                .then(|| LogicalKey::Character(name.into())),
+            _ => code
+                .and_then(default_character)
+                .map(Into::into)
+                .map(LogicalKey::Character)
+                .or_else(|| {
+                    (name.chars().count() == 1 && !name.chars().any(char::is_control))
+                        .then(|| LogicalKey::Character(name.into()))
+                }),
         });
     if logical.is_none() && code.is_none() {
         return Err(format!("unknown session key {name:?}").into());
@@ -72,6 +82,37 @@ pub(super) fn key(name: &str) -> Result<KeyEvent> {
         state: ButtonState::Pressed,
         repeat: false,
         synthetic: false,
+    })
+}
+
+/// The character a punctuation or keypad key types on the default (US) layout, keypad digits with Num Lock on.
+fn default_character(code: KeyCode) -> Option<&'static str> {
+    use KeyCode as K;
+    Some(match code {
+        K::Backquote => "`",
+        K::Minus | K::NumpadSubtract => "-",
+        K::Equal | K::NumpadEqual => "=",
+        K::BracketLeft => "[",
+        K::BracketRight => "]",
+        K::Backslash => "\\",
+        K::Semicolon => ";",
+        K::Quote => "'",
+        K::Comma | K::NumpadComma => ",",
+        K::Period | K::NumpadDecimal => ".",
+        K::Slash | K::NumpadDivide => "/",
+        K::NumpadAdd => "+",
+        K::NumpadMultiply | K::NumpadStar => "*",
+        K::Numpad0 => "0",
+        K::Numpad1 => "1",
+        K::Numpad2 => "2",
+        K::Numpad3 => "3",
+        K::Numpad4 => "4",
+        K::Numpad5 => "5",
+        K::Numpad6 => "6",
+        K::Numpad7 => "7",
+        K::Numpad8 => "8",
+        K::Numpad9 => "9",
+        _ => return None,
     })
 }
 

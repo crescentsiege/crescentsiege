@@ -2,10 +2,10 @@ use std::{fs, num::NonZeroU64, thread};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cs_pack_core::{
-    AssetId, AssetKind, BlobStore, Channel, ClientVersions, Error, HistoryError, Limit, Limits, PackageAsset,
-    PackageBuilder, PackageDependency, PackageManifest, ReadAssetError, Realm, RealmError, ReleaseError,
-    ReleaseHistory, ReleaseIdentity, ReleaseManifest, ReleasePackage, Role, SecretKey, SignatureFile,
-    SigningError, SupportedFormats, VerifyReleaseError, sign_release, verify_release,
+    AssetId, AssetKind, BlobStore, Channel, ClientVersions, Error, HistoryError, KeyId, Limit, Limits,
+    PackageAsset, PackageBuilder, PackageDependency, PackageManifest, ReadAssetError, Realm, RealmError,
+    ReleaseError, ReleaseHistory, ReleaseIdentity, ReleaseManifest, ReleasePackage, Role, SecretKey,
+    SignatureFile, SigningError, SupportedFormats, VerifyReleaseError, sign_release, verify_release,
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -310,6 +310,225 @@ fn t_pkg_03_secret_pem_round_trip_and_malformed_signatures() {
 }
 
 #[test]
+fn pkg_042_check_refuses_numbers_below_the_accepted_one_without_storing() {
+    let dir = tempfile::tempdir().unwrap();
+    let history = ReleaseHistory::open(dir.path().join("history.json")).unwrap();
+    let live = identity(8);
+    history.check(&identity(1)).unwrap();
+    history.accept(&live).unwrap();
+    assert!(matches!(
+        history.check(&identity(7)),
+        Err(HistoryError::Rollback { highest, .. }) if highest.get() == 8
+    ));
+    history.check(&identity(8)).unwrap();
+    history.check(&identity(9)).unwrap();
+    assert_eq!(
+        history.highest(&live.realm, &live.channel).unwrap(),
+        Some(live.release)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pkg_042_an_unreadable_history_is_an_error_not_an_empty_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let not_a_directory = dir.path().join("file");
+    fs::write(&not_a_directory, b"").unwrap();
+    assert!(matches!(
+        ReleaseHistory::open(not_a_directory.join("history.json")),
+        Err(HistoryError::Io(_))
+    ));
+}
+
+#[test]
+fn pkg_042_history_files_up_to_4_mib_load() {
+    const MAX: usize = 4 * 1024 * 1024;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.json");
+    let live = identity(1);
+    // Trailing whitespace keeps the JSON valid at any size.
+    let padded = |size: usize| {
+        let mut bytes = br#"{"format":1,"entries":[]}"#.to_vec();
+        bytes.resize(size, b' ');
+        bytes
+    };
+    for size in [MAX / 2, MAX] {
+        fs::write(&path, padded(size)).unwrap();
+        let history = ReleaseHistory::open(&path).unwrap();
+        assert_eq!(history.highest(&live.realm, &live.channel).unwrap(), None);
+    }
+    fs::write(&path, padded(MAX + 1)).unwrap();
+    assert!(matches!(
+        ReleaseHistory::open(&path),
+        Err(HistoryError::TooLarge(size)) if size == MAX + 1
+    ));
+}
+
+#[test]
+fn pkg_042_history_entries_must_be_unique_and_sorted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.json");
+    let entry =
+        |realm: &str, channel: &str| format!(r#"{{"realm":"{realm}","channel":"{channel}","release":1}}"#);
+    let file = |entries: &[String]| format!(r#"{{"format":1,"entries":[{}]}}"#, entries.join(","));
+    fs::write(
+        &path,
+        file(&[
+            entry("example", "beta"),
+            entry("example", "live"),
+            entry("other", "live"),
+        ]),
+    )
+    .unwrap();
+    let history = ReleaseHistory::open(&path).unwrap();
+    let live = identity(1);
+    assert_eq!(
+        history.highest(&live.realm, &live.channel).unwrap(),
+        Some(live.release)
+    );
+    for entries in [
+        [entry("example", "live"), entry("example", "live")],
+        [entry("other", "live"), entry("example", "live")],
+    ] {
+        fs::write(&path, file(&entries)).unwrap();
+        assert!(matches!(
+            ReleaseHistory::open(&path),
+            Err(HistoryError::InvalidOrder)
+        ));
+    }
+}
+
+#[test]
+fn pkg_041_signature_files_up_to_64_kib_parse() {
+    const MAX: usize = 64 * 1024;
+    let release = b"exact release bytes";
+    let keys: Vec<SecretKey> = (0..10).map(|_| SecretKey::generate().unwrap()).collect();
+    let signers: Vec<&SecretKey> = keys.iter().collect();
+    let signed = sign_release(release, &signers).unwrap();
+    assert!(signed.len() > 1024);
+    // Trailing whitespace keeps the JSON valid at any size.
+    let mut padded = signed;
+    padded.resize(MAX, b' ');
+    let report = SignatureFile::parse(&padded)
+        .unwrap()
+        .verify(release, &[keys[0].public_key()])
+        .unwrap();
+    assert_eq!(
+        report.verified_key_ids,
+        [keys[0].public_key().id().clone()].into()
+    );
+    padded.push(b' ');
+    assert!(matches!(
+        SignatureFile::parse(&padded),
+        Err(SigningError::SignatureFileTooLarge(size)) if size == MAX + 1
+    ));
+}
+
+#[test]
+fn pkg_041_key_ids_are_exactly_16_lowercase_hex_digits() {
+    let id: KeyId = "0123456789abcdef".parse().unwrap();
+    assert_eq!(id.as_str(), "0123456789abcdef");
+    for invalid in [
+        "",
+        "0123",
+        "0123456789abcde",
+        "0123456789abcdef0",
+        "0123456789abcdeF",
+        "0123456789abcdeg",
+    ] {
+        assert!(
+            matches!(invalid.parse::<KeyId>(), Err(SigningError::InvalidKeyId)),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn pkg_041_signer_count_is_bounded_by_the_signature_file_size() {
+    // Every entry has a fixed length: {"format":1,"signatures":[...]} is 28 bytes, each entry 126 plus a comma.
+    let release = b"exact release bytes";
+    let keys: Vec<SecretKey> = (0..516).map(|_| SecretKey::generate().unwrap()).collect();
+    let signers: Vec<&SecretKey> = keys.iter().collect();
+    let largest = sign_release(release, &signers[..515]).unwrap();
+    assert_eq!(largest.len(), 28 + 515 * 127 - 1);
+    assert!(SignatureFile::parse(&largest).is_ok());
+    assert!(matches!(
+        sign_release(release, &signers),
+        Err(SigningError::SignatureFileTooLarge(size)) if size == 28 + 516 * 127 - 1
+    ));
+}
+
+#[test]
+fn pkg_041_extending_signatures_keeps_other_signers_and_replaces_resigned_ones() {
+    let release = b"exact release bytes";
+    let [first, second, added] = [(); 3].map(|()| SecretKey::generate().unwrap());
+    let existing = SignatureFile::parse(&sign_release(release, &[&first, &second]).unwrap()).unwrap();
+    let extended = existing.extend_signatures(release, &[&added, &first]).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&extended).unwrap();
+    let mut ids: Vec<_> = json["signatures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["key_id"].as_str().unwrap().to_owned())
+        .collect();
+    ids.sort();
+    let mut expected: Vec<_> = [&first, &second, &added]
+        .iter()
+        .map(|key| key.public_key().id().to_string())
+        .collect();
+    expected.sort();
+    assert_eq!(ids, expected);
+    let file = SignatureFile::parse(&extended).unwrap();
+    for key in [&first, &second, &added] {
+        assert_eq!(
+            file.verify(release, &[key.public_key()])
+                .unwrap()
+                .verified_key_ids,
+            [key.public_key().id().clone()].into()
+        );
+    }
+}
+
+#[test]
+fn pkg_041_untrusted_signature_errors_list_the_unknown_signers() {
+    let release = b"exact release bytes";
+    let [first, second] = [(); 2].map(|()| SecretKey::generate().unwrap());
+    let file = SignatureFile::parse(&sign_release(release, &[&first, &second]).unwrap()).unwrap();
+    let mut ids = [first.public_key().id().clone(), second.public_key().id().clone()];
+    ids.sort();
+    assert_eq!(
+        file.verify(release, &[]).unwrap_err().to_string(),
+        format!(
+            "no trusted signature verifies; unknown signer IDs: {}, {}",
+            ids[0], ids[1]
+        )
+    );
+    // Both signers are known, but neither signature covers these bytes.
+    assert_eq!(
+        file.verify(b"other bytes", &[first.public_key(), second.public_key()])
+            .unwrap_err()
+            .to_string(),
+        "no trusted signature verifies; unknown signer IDs: none"
+    );
+}
+
+#[test]
+fn pkg_041_secret_key_files_over_4096_bytes_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("secret.pem");
+    // At the limit the file is read and parsed; above it, it is refused unread.
+    fs::write(&path, vec![b'x'; 4096]).unwrap();
+    assert!(matches!(SecretKey::load(&path), Err(SigningError::Pkcs8(_))));
+    for size in [4097, 10_000] {
+        fs::write(&path, vec![b'x'; size]).unwrap();
+        assert!(matches!(
+            SecretKey::load(&path),
+            Err(SigningError::KeyFileTooLarge)
+        ));
+    }
+}
+
+#[test]
 fn realm_fields_defaults_and_limits() {
     let content = SecretKey::generate().unwrap();
     let build = SecretKey::generate().unwrap();
@@ -357,6 +576,53 @@ fn realm_fields_defaults_and_limits() {
         Err(RealmError::TooLarge(_))
     ));
     assert!(matches!(Realm::parse(b"\xff", false), Err(RealmError::Utf8(_))));
+}
+
+#[test]
+fn realm_files_of_exactly_64_kib_parse_and_one_byte_more_is_refused() {
+    let key = SecretKey::generate().unwrap();
+    let toml = format!("{}#", realm_toml(&key, &key));
+    let at_limit = format!(
+        "{toml}{}",
+        "x".repeat(cs_pack_core::MAX_REALM_FILE_BYTES - toml.len())
+    );
+    assert_eq!(at_limit.len(), cs_pack_core::MAX_REALM_FILE_BYTES);
+    assert_eq!(
+        Realm::parse(at_limit.as_bytes(), false).unwrap().id().as_str(),
+        "example"
+    );
+    let over = format!("{at_limit}x");
+    assert!(matches!(
+        Realm::parse(over.as_bytes(), false),
+        Err(RealmError::TooLarge(length)) if length == cs_pack_core::MAX_REALM_FILE_BYTES + 1
+    ));
+}
+
+#[test]
+fn pkg_002_realm_urls_with_a_host_but_another_scheme_are_refused() {
+    let key = SecretKey::generate().unwrap();
+    let toml = realm_toml(&key, &key);
+    for (field, original) in [
+        ("content_url", "https://content.example.invalid/store"),
+        ("build_url", "https://build.example.invalid/"),
+        ("website", "https://example.invalid/\""),
+    ] {
+        let replacement = if field == "website" {
+            "ftp://example.invalid/\""
+        } else {
+            "ftp://example.invalid/"
+        };
+        let changed = toml.replace(original, replacement);
+        for developer in [false, true] {
+            assert!(
+                matches!(
+                    Realm::parse(changed.as_bytes(), developer),
+                    Err(RealmError::InvalidUrl { field: f, reason: "expected an absolute HTTP or HTTPS URL" }) if f == field
+                ),
+                "{field} developer={developer}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -763,6 +1029,23 @@ impl Fixture {
 }
 
 #[test]
+fn pkg_051_admitted_table_sets_each_kinds_inclusive_version_range() {
+    let formats = SupportedFormats::from_admitted([("raw", 2, 3), ("texture", 1, 1)]).unwrap();
+    for (kind, version, expected) in [
+        (AssetKind::Raw, 1, false),
+        (AssetKind::Raw, 2, true),
+        (AssetKind::Raw, 3, true),
+        (AssetKind::Raw, 4, false),
+        (AssetKind::Texture, 1, true),
+        (AssetKind::Texture, 2, false),
+        (AssetKind::Sound, 1, false),
+    ] {
+        assert_eq!(formats.supports(kind, version), expected, "{kind} {version}");
+    }
+    assert!(SupportedFormats::from_admitted([("raw", 1, 1), ("not-a-kind", 1, 1)]).is_err());
+}
+
+#[test]
 fn t_pkg_04_ordered_overlays_remove_replace_and_filter_resolved_assets() {
     let fixture = Fixture::new();
     let mut base = builder(&fixture.store, "base");
@@ -918,6 +1201,20 @@ fn t_pkg_04_rejects_bad_dependencies_formats_profiles_and_overlay_order() {
             .unwrap(),
         None
     );
+}
+
+#[test]
+fn t_pkg_04_an_overlay_listed_twice_is_out_of_order() {
+    let fixture = Fixture::new();
+    let a = build(builder(&fixture.store, "a"));
+    let mut overlay = builder(&fixture.store, "overlay");
+    overlay.add_overlay(a.name.clone());
+    overlay.add_overlay(a.name.clone());
+    let overlay = build(overlay);
+    assert!(matches!(
+        fixture.verify(1, vec![a, overlay]),
+        Err(VerifyReleaseError::OverlayOrder { expected, .. }) if expected.as_str() == "a"
+    ));
 }
 
 #[test]

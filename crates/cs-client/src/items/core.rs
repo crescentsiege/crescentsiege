@@ -1054,10 +1054,10 @@ impl Data<'_> {
         }))
     }
 
+    /// STR-012 with specs/32 `Args` (Q-1721): the detail's values take the names its key declares.
     pub fn detail_text(&self, detail: &ItemDetail) -> String {
-        let mut names = BTreeMap::new();
-        let mut args = detail.args.iter();
         let id = detail.text.as_str();
+        let mut values = crate::hud::arguments::Positional::new(self.profile, self.catalog, id, &detail.args);
         let text = if builtin_english(id).is_some() {
             self.localized(id)
         } else {
@@ -1065,9 +1065,8 @@ impl Data<'_> {
         }
         .unwrap_or_else(|| self.catalog.resolve(self.language, id));
         Formatter::new(text.language).format(&text.text, |name| {
-            names
-                .entry(name.to_owned())
-                .or_insert_with(|| args.next())
+            values
+                .get(name)
                 .map(|arg| Format::Text(self.catalog.argument(self.language, arg)))
         })
     }
@@ -1434,6 +1433,68 @@ mod tests {
             options: &options,
         };
         (data.money(1_234_567), data.weight(1_234, 5_000))
+    }
+
+    // STR-012, Q-1721: an `ItemDetail`'s values take the names its key declares, not the text's order.
+    #[test]
+    fn str_012_q1721_item_detail_values_take_declared_names() {
+        let table =
+            strings::parse_source("en", "report", b"report.new = '{reporter} reported {name}.'").unwrap();
+        let mut catalog = Catalog::new("en").unwrap();
+        catalog
+            .insert("strings/en/report.csstr", strings::write(&table).unwrap())
+            .unwrap();
+        let profile = profile("");
+        let rows = Rows::from_profile(&profile);
+        let options = Options::from_profile(&profile);
+        let data = Data {
+            profile: &profile,
+            item_profile: None,
+            tables: &BTreeMap::new(),
+            catalog: &catalog,
+            language: "en",
+            player: &Player::default(),
+            rows: &rows,
+            options: &options,
+        };
+        let detail = ItemDetail {
+            text: "report.new".parse().unwrap(),
+            args: vec!["A".into(), "B".into()],
+        };
+        assert_eq!(data.detail_text(&detail), "B reported A.");
+    }
+
+    // STR-005A, Q-1722: an `ItemDetail`'s values take its package key's declared order, `[b, a]` here.
+    #[test]
+    fn str_005a_q1722_item_detail_values_take_package_declaration() {
+        let table = strings::parse_source(
+            "en",
+            "detail",
+            b"detail.pair = { text = '{a} after {b}.', args = ['b', 'a'] }",
+        )
+        .unwrap();
+        let mut catalog = Catalog::new("en").unwrap();
+        catalog
+            .insert("strings/en/detail.csstr", strings::write(&table).unwrap())
+            .unwrap();
+        let profile = profile("");
+        let rows = Rows::from_profile(&profile);
+        let options = Options::from_profile(&profile);
+        let data = Data {
+            profile: &profile,
+            item_profile: None,
+            tables: &BTreeMap::new(),
+            catalog: &catalog,
+            language: "en",
+            player: &Player::default(),
+            rows: &rows,
+            options: &options,
+        };
+        let detail = ItemDetail {
+            text: "detail.pair".parse().unwrap(),
+            args: vec!["X".into(), "Y".into()],
+        };
+        assert_eq!(data.detail_text(&detail), "Y after X.");
     }
 
     // IWN-008, Q-1556: the default string IDs render IWN-008's templates exactly as the literal templates did.

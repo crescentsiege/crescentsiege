@@ -52,7 +52,7 @@ use super::{
 
 const TIMEOUT: Duration = Duration::from_secs(20);
 
-/// The longest a timed server event holds the session's timeline for the world it needs.
+/// The longest a timed server event, or a still compared on the session's clock, holds the timeline for the world.
 const WORLD_HOLD: Duration = Duration::from_secs(60);
 
 /// The pause between front-end steps while the timeline is held, as in [`Live::until`].
@@ -934,21 +934,26 @@ impl<'a> Live<'a> {
                 self.apply_environment(tick)?;
             }
             while self.front.poll_world().is_some() {}
-            let windows: Vec<_> = self
-                .front
-                .visible_windows()
-                .filter(|(_, window)| window.layout_asset().is_some())
-                .map(|(_, window)| Window {
-                    name: window.name().into(),
-                    rect: window.rect(),
-                })
-                .collect();
+            let mut windows = layout_windows(&self.front);
             let compare = report
                 .as_mut()
                 .map(|report| report.observe(self.front.screen().name(), &windows, tick))
                 .transpose()?
                 .unwrap_or(false);
             if compare && let Some(report) = report.as_mut() {
+                if still_holds(!setup_on_arrival, report.compares_timed_still(), || {
+                    self.arrival(false)
+                }) {
+                    // A still is the UI and world at rest (REF-030): a zone change the replay is still loading
+                    // holds the timeline at this tick, as for a timed server event. A world that does not arrive
+                    // within the bound is compared as it stands, so the report shows it.
+                    hold_while_entering(&SystemClock::new(), WORLD_HOLD, Arrival::Entering, || {
+                        self.step()?;
+                        Ok(self.arrival(false))
+                    })?;
+                    while self.front.poll_world().is_some() {}
+                    windows = layout_windows(&self.front);
+                }
                 let rendered = self.image(tick, report.wants_categories())?;
                 let vary = if no_start_stats {
                     self.vital_masks()
@@ -1095,6 +1100,18 @@ fn apply_settings(store: &mut SettingsStore, settings: &BTreeMap<String, Value>)
     Ok(notes)
 }
 
+/// The visible registry windows drawn from a layout: the UI layer the report scores (REF-034).
+fn layout_windows(front: &FrontRuntime) -> Vec<Window> {
+    front
+        .visible_windows()
+        .filter(|(_, window)| window.layout_asset().is_some())
+        .map(|(_, window)| Window {
+            name: window.name().into(),
+            rect: window.rect(),
+        })
+        .collect()
+}
+
 pub(super) fn world_ready(front: &mut FrontRuntime) -> bool {
     front.screen() == Screen::World
         && !front.changing_world_zone()
@@ -1118,19 +1135,38 @@ fn hold_for_world(
     clock: &impl TimeSource,
     bound: Duration,
     (entry, t): (usize, f64),
+    arrival: Arrival,
+    advance: impl FnMut() -> Result<Arrival>,
+) -> Result<()> {
+    if hold_while_entering(clock, bound, arrival, advance)? == Arrival::Ready {
+        Ok(())
+    } else {
+        Err(format!("server_events entry {entry} at t={t} needs an active world").into())
+    }
+}
+
+/// Steps the front end through `advance` while the world is `Entering`, for at most `bound` on `clock`, and
+/// returns where the session then stands.
+fn hold_while_entering(
+    clock: &impl TimeSource,
+    bound: Duration,
     mut arrival: Arrival,
     mut advance: impl FnMut() -> Result<Arrival>,
-) -> Result<()> {
+) -> Result<Arrival> {
     let deadline = clock.elapsed() + bound;
     while arrival == Arrival::Entering && clock.elapsed() < deadline {
         clock.sleep(HOLD_PAUSE);
         arrival = advance()?;
     }
-    if arrival == Arrival::Ready {
-        Ok(())
-    } else {
-        Err(format!("server_events entry {entry} at t={t} needs an active world").into())
-    }
+    Ok(arrival)
+}
+
+/// Whether a frame compared now holds the timeline for the world: a `still` on the session's clock
+/// (`timed_still`, REF-030's UI and world at rest), once the character is `in_world`, while a zone change is still
+/// loading. The front end before the first arrival, motion and frames with their own `align` keep the session's
+/// time, and the world is not asked about then.
+fn still_holds(in_world: bool, timed_still: bool, arrival: impl FnOnce() -> Arrival) -> bool {
+    in_world && timed_still && arrival() == Arrival::Entering
 }
 
 fn first_world_checkpoint(checkpoints: &[model::Checkpoint], arrival: f64) -> Option<f64> {
@@ -1218,6 +1254,43 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(error.to_string(), "session connection failed (closed)");
+    }
+
+    #[test]
+    fn t_ref_02_timed_still_holds_for_a_zone_change_still_loading() {
+        use cs_platform::clock::ManualClock;
+
+        // In the world, a timed still waits out a zone change still loading.
+        assert!(still_holds(true, true, || Arrival::Entering));
+        // A loaded world, or one that cannot arrive, is compared as it stands.
+        for arrival in [Arrival::Ready, Arrival::Lost] {
+            assert!(!still_holds(true, true, || arrival));
+        }
+        // Before the first arrival, and for other frames, the world is not asked about.
+        for (in_world, timed_still) in [(false, true), (true, false)] {
+            assert!(!still_holds(in_world, timed_still, || panic!("no hold asked")));
+        }
+
+        // The hold ends once the zone has loaded, and a world that never arrives ends it at the bound.
+        let clock = ManualClock::new();
+        let mut steps = 0_u32;
+        let arrival = hold_while_entering(&clock, WORLD_HOLD, Arrival::Entering, || {
+            steps += 1;
+            Ok(if steps < 40 {
+                Arrival::Entering
+            } else {
+                Arrival::Ready
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            (arrival, steps, clock.now()),
+            (Arrival::Ready, 40, HOLD_PAUSE * 40)
+        );
+        let clock = ManualClock::new();
+        let arrival =
+            hold_while_entering(&clock, WORLD_HOLD, Arrival::Entering, || Ok(Arrival::Entering)).unwrap();
+        assert_eq!((arrival, clock.now()), (Arrival::Entering, WORLD_HOLD));
     }
 
     #[test]

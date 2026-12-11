@@ -19,6 +19,9 @@ viewport (PLAT-011, REN-002, LAY-050).
 The headless boot command mounts loose packages in overlay order, validates
 their profile, tables, compiled strings, front layouts and fonts, and walks
 through startup to login. The boot command advances past the splash after its first frame.
+It exits with code 0 when it reaches login. When the start-up check stops it with its box (a build or
+content the launcher did not verify, no launch token, or content that does not load), it exits with
+code 3 so scripts can tell the two apart (GST-006).
 To boot with a local session fixture, use a developer build.
 
 ```sh
