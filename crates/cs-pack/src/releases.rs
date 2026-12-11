@@ -536,6 +536,7 @@ fn validate_tables(
         zones: &server_zones,
         events,
         event_exports,
+        profile_events: true,
     }
     .check(
         profile,

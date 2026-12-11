@@ -15,6 +15,7 @@ use cs_pack_core::AssetId;
 use cs_profile::{
     Origin, Profile, ProfileValue,
     engine::{
+        effects,
         items::{ITEM_VARIANTS, ITEMS, MISSING_VARIANT, VARIANT_DIVISOR, resolve_rows},
         merchant_tables::MALL_OFFERS,
         npcs::NPC_COMBAT,
@@ -36,6 +37,9 @@ pub(crate) struct Assets<'a> {
     pub(crate) zones: &'a BTreeMap<AssetId, Arc<ZoneServer>>,
     pub(crate) events: &'a EventAssets,
     pub(crate) event_exports: &'a BTreeSet<String>,
+    /// Whether the profile's own `effects.events` are final here: the package holds the profile, or builds on
+    /// none, or this is release composition. Otherwise `effect` actions are left to the release (FXR-098).
+    pub(crate) profile_events: bool,
 }
 
 impl Assets<'_> {
@@ -76,6 +80,12 @@ impl Assets<'_> {
             &mut diagnostics,
         );
         events::warn_missing_rules(self.events, self.event_exports, &mut diagnostics.warnings);
+        // NQS-022, FXR-098 (Q-1714, Q-1718): an `effect` action names an event the profile binds of its own, as the
+        // server's event loader requires.
+        if self.profile_events {
+            let known: BTreeSet<&str> = effects::profile_events(profile).collect();
+            events::check_effect_events(self.events, |name| known.contains(name), &mut diagnostics);
+        }
         if let Some(schedules) = table("schedules") {
             events::check_schedules(self.events, schedules, external_assets, &mut diagnostics);
         }

@@ -383,6 +383,83 @@ fn nqs_027_compose_checks_event_references_deferred_to_dependencies() {
     success(dated(&mut compose(&store, 1, &[BASE, OVERLAY])));
 }
 
+/// A profile binding the event `procession` of its own and the engine event `level_up` (FXR-098, Q-1714),
+/// after the value files `parts`.
+fn put_effect_events_profile(input: &Path, parts: &str) {
+    put(
+        input,
+        "profile/profile.toml",
+        format!("{WAR_PROFILE}[parts]\nvalues = [{parts}'effects']\n"),
+    );
+    put(
+        input,
+        "profile/effects.toml",
+        "[events.procession]\nids = [7001]\n[events.level_up]\nids = [5]\n",
+    );
+}
+
+/// Event 20 of the local set starts the effect event `name` (NQS-022).
+fn effect_event(name: &str) -> String {
+    format!("format=1\n[[event]]\nid=20\ndo=[{{op='effect',event='{name}'}},{{op='say',text='dock.hello'}}]")
+}
+
+/// The problem the server's event loader also reports for an `effect` action naming `name` (Q-1718).
+fn not_a_profile_event(name: &str) -> String {
+    format!(
+        "{LOCAL}: event 20: effect event \"{name}\" is not an event the profile binds of its own in effects.events"
+    )
+}
+
+#[test]
+fn fxr_098_build_refuses_an_unknown_effect_event_naming_file_event_and_name() {
+    let fixture = Fixture::new();
+    put_effect_events_profile(&fixture.input(), "'war', ");
+    put(&fixture.input(), LOCAL, effect_event("procesison"));
+    failed(&mut fixture.build(), &[&not_a_profile_event("procesison")]);
+}
+
+#[test]
+fn fxr_098_build_refuses_an_engine_event_in_an_effect_action() {
+    let fixture = Fixture::new();
+    put_effect_events_profile(&fixture.input(), "'war', ");
+    put(&fixture.input(), LOCAL, effect_event("level_up"));
+    failed(&mut fixture.build(), &[&not_a_profile_event("level_up")]);
+}
+
+#[test]
+fn fxr_098_build_and_compose_accept_an_effect_event_the_profile_binds() {
+    let fixture = Fixture::new();
+    put_effect_events_profile(&fixture.input(), "'war', ");
+    put(&fixture.input(), LOCAL, effect_event("procession"));
+    success(&mut fixture.build());
+    success(dated(&mut compose(&fixture.store(), 1, &[BASE])));
+}
+
+#[test]
+fn fxr_098_compose_checks_effect_events_of_a_package_without_the_profile() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let base = temp.path().join("base");
+    let overlay = temp.path().join("overlay");
+    descriptor(&base, "base", "");
+    put_effect_events_profile(&base, "");
+    put(&base, GLOBAL_ID, GLOBAL);
+    success(&mut build(&base, &store));
+
+    descriptor(&overlay, "overlay", "[depends]\nbase = '^1.0'\n");
+    put(&overlay, "strings/en/dock.toml", "dock.hello = 'Welcome'");
+    put(&overlay, LOCAL, effect_event("procesison"));
+    success(&mut build(&overlay, &store));
+    failed(
+        dated(&mut compose(&store, 1, &[BASE, OVERLAY])),
+        &[&not_a_profile_event("procesison")],
+    );
+
+    put(&overlay, LOCAL, effect_event("procession"));
+    success(&mut build(&overlay, &store));
+    success(dated(&mut compose(&store, 1, &[BASE, OVERLAY])));
+}
+
 const QUESTS_FILE: &str = "tables/quests.toml";
 const QUESTS: &str = "[[row]]\nid = 3\ntitle = 'dock.hello'\n";
 const SCRIPTS_TOML: &str = "

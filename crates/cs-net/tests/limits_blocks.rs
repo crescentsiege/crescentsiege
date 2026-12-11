@@ -781,22 +781,25 @@ fn lim_004_a_block_list_of_16_mib_loads_and_a_larger_one_keeps_the_previous_list
 }
 
 /// LIM-004: a block list path that cannot be read for a reason other than its absence (here a
-/// path under a regular file) is a failed check, retried later; it does not read as a missing
-/// file, which would empty the list.
+/// directory) is a failed check, retried later; it does not read as a missing file, which would
+/// empty the list.
 #[test]
 fn lim_004_an_unreadable_block_list_path_fails_and_is_not_taken_as_missing() {
     let (log, _guard) = capture();
-    let parent = temp_file("blocklist-not-a-directory");
-    std::fs::write(&parent, "").unwrap();
+    // A directory exists but cannot be read as a file on any platform: opening it is refused on
+    // Windows and reading it fails elsewhere. (A path under a regular file is reported as not
+    // found on Windows, so it cannot stand for an unreadable file there.)
+    let directory = temp_file("blocklist-directory");
+    std::fs::create_dir_all(&directory).unwrap();
     let config = LimitsConfig {
-        blocklist_file: Some(parent.join("blocklist.txt")),
+        blocklist_file: Some(directory.clone()),
         ..LimitsConfig::default()
     };
     let (limits, _clock) = limits(config);
     assert_eq!(limits.reload_blocklist(), BlocklistReload::Failed);
     assert_eq!(log.lines("block list file cannot be read").len(), 1);
     assert!(log.lines("block list file not found").is_empty());
-    std::fs::remove_file(&parent).unwrap();
+    std::fs::remove_dir(&directory).unwrap();
 }
 
 /// LIM-004: the first 32 malformed lines are logged one by one, and the rest in one line that

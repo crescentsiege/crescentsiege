@@ -13,9 +13,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use cs_platform::crash::{
-    MODULE_NAMES_SECTION, add_module_names, is_crash_report_filename, mark_shown, pending_reports,
-};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use cs_platform::crash::{MODULE_NAMES_SECTION, add_module_names};
+use cs_platform::crash::{is_crash_report_filename, mark_shown, pending_reports};
 use cs_platform::log::{REDACTED, parse_log_file_name};
 
 struct TempDir {

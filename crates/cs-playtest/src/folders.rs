@@ -60,7 +60,16 @@ pub fn new_run(state: &Path) -> Result<PathBuf, Error> {
 
 /// Holds the state folder's lock for the life of the playtest.
 #[derive(Debug)]
-pub struct Lock(#[allow(dead_code)] File);
+pub struct Lock(File);
+
+impl Drop for Lock {
+    /// Releases the lock before the file closes. The lock belongs to the open file, which a child forked by this
+    /// process shares until it runs its program; closing only our handle would leave the lock held for that moment,
+    /// while an explicit unlock releases it for every handle.
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
 
 pub fn lock(state: &Path) -> Result<Lock, Error> {
     let path = state.join("lock");
@@ -176,4 +185,22 @@ pub fn copy_tree(source: &Path, destination: &Path) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // TST-046: a child this process forks shares the lock file until it runs its program. Dropping the lock while
+    // such a copy is still open must release it, so the next playtest can take it at once.
+    #[test]
+    fn tst_046_a_dropped_lock_is_free_while_a_forked_copy_of_its_file_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = lock(dir.path()).unwrap();
+        // The same open file, as a forked child holds it before it runs its program.
+        let child_copy = held.0.try_clone().unwrap();
+        drop(held);
+        drop(lock(dir.path()).unwrap());
+        drop(child_copy);
+    }
 }

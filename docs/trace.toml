@@ -1616,7 +1616,7 @@ tested = ["cs-world/tests/water.rs::t_ter_06_visibility_warmup_and_pond_remainde
 [id."TER-030"]
 file = "16-terrain.md"
 implemented = ["crates/cs-world/src/terrain.rs", "crates/cs-formats/src/terrain/binary.rs"]
-tested = ["cs-world/tests/terrain.rs::t_ter_02_generates_a_sum_of_unit_face_normals"]
+tested = ["cs-world/tests/terrain.rs::t_ter_02_generates_a_sum_of_unit_face_normals", "cs-world/tests/terrain.rs::t_ter_02_generated_border_normals_point_up_on_a_slope"]
 
 [id."TER-031"]
 file = "16-terrain.md"
@@ -1646,12 +1646,17 @@ tested = ["cs-world/tests/terrain.rs::t_ter_05_projectile_hits_and_camera_follow
 [id."TER-036"]
 file = "16-terrain.md"
 implemented = ["crates/cs-world/src/terrain.rs::pick"]
-tested = ["cs-world/tests/terrain.rs::t_ter_05_picks_march_to_triangles_or_intersect_the_box", "cs-world/tests/terrain.rs::t_ter_05_grazing_ray_departing_the_far_edge"]
+tested = [
+    "cs-world/tests/terrain.rs::t_ter_05_picks_march_to_triangles_or_intersect_the_box",
+    "cs-world/tests/terrain.rs::t_ter_05_grazing_ray_departing_the_far_edge",
+    "cs-world/tests/terrain.rs::t_ter_05_pick_tests_the_neighbour_cells_at_the_far_edges",
+    "cs-world/tests/terrain.rs::t_ter_05_pick_returns_the_first_surface_hit_along_the_ray",
+]
 
 [id."TER-037"]
 file = "16-terrain.md"
 implemented = ["crates/cs-world/src/terrain.rs::projectile_hit"]
-tested = ["cs-world/tests/terrain.rs::t_ter_05_projectile_hits_and_camera_follow_height"]
+tested = ["cs-world/tests/terrain.rs::t_ter_05_projectile_hits_and_camera_follow_height", "cs-world/tests/terrain.rs::t_ter_05_projectile_crossing_uses_the_elapsed_time"]
 
 [id."TER-050"]
 file = "16-terrain.md"
@@ -6987,7 +6992,8 @@ source = "auto"
 file = "24-effects-runtime.md"
 # Q-1714, Q-1718 (server half): an `effect` event action names an event the profile binds of its own in
 # `effects.events`; an engine event's name or any other is a content problem at load (cs-server-data
-# check_effect_events, run by the server's event loader). The action sends `EventEffect { id, event }` (0x0312) to
+# check_effect_events, run by the server's event loader and by cs-pack at build when the package holds the
+# profile, else at release composition). The action sends `EventEffect { id, event }` (0x0312) to
 # the entity's view; the client applies the choice and joint (Q-1718, client half: the HUD plays the event on an
 # entity in view with its choice and joint; a zone still loading, an engine event's name or an unbound name starts
 # nothing).
@@ -7004,6 +7010,9 @@ implemented = [
     "crates/cs-world/src/effects/request.rs::resolve_highest_joint",
     "crates/cs-client/src/net/mapping.rs::received",
     "crates/cs-client/src/hud/mod.rs::event_effect",
+    "crates/cs-pack/src/validate/server_data.rs::Assets::check",
+    "crates/cs-pack/src/build.rs::compile_with",
+    "crates/cs-pack/src/releases.rs::validate_tables",
 ]
 tested = [
     "cs-client/tests/hud_core.rs::fxr_098_nation_zero_and_out_of_range_use_the_first_effect",
@@ -7028,6 +7037,10 @@ tested = [
     "cs-server/tests/unit_server/event_matrix.rs::nqs_022_the_effect_action_sends_event_effect_to_the_view",
     "cs-world::effects::events::profile_event_tests::fxr_098_q_1714_an_unbound_action_event_starts_nothing",
     "cs-world::effects::events::profile_event_tests::fxr_098_q_1714_the_effect_action_starts_a_bound_profile_event",
+    "cs-pack/tests/cli/server_data.rs::fxr_098_build_refuses_an_unknown_effect_event_naming_file_event_and_name",
+    "cs-pack/tests/cli/server_data.rs::fxr_098_build_refuses_an_engine_event_in_an_effect_action",
+    "cs-pack/tests/cli/server_data.rs::fxr_098_build_and_compose_accept_an_effect_event_the_profile_binds",
+    "cs-pack/tests/cli/server_data.rs::fxr_098_compose_checks_effect_events_of_a_package_without_the_profile",
 ]
 
 [id."FXR-099"]
@@ -18654,10 +18667,11 @@ tested = ["cs-server::t_nqs_04_conditions_actions_and_failure_routes", "cs-serve
 [id."NQS-022"]
 file = "48-npc-quest-party-server.md"
 # Q-1714, Q-1718: `effect` takes an event the profile binds of its own in `effects.events` (not an engine event);
-# any other name is refused at load. It sends `EventEffect { id, event }` (0x0312) to the entity's view, as
-# `EntityAction` goes; the client applies FXR-098's choice and joint.
-implemented = ["crates/cs-server/src/zone/events/actions.rs::action", "crates/cs-server/src/zone/events/actions.rs::publish_event_effects", "crates/cs-server/src/data/events.rs::effect_event_names", "crates/cs-server-data/src/events/mod.rs::check_effect_events", "crates/cs-server/src/zone/events/actions.rs::apply_action", "crates/cs-server/src/zone/events/actions.rs::open", "crates/cs-server/src/zone/skills/requests.rs::send_npcless_class_offer", "crates/cs-formats/src/events/operations.rs::action_fields"]
-tested = ["cs-server::t_nqs_04_conditions_actions_and_failure_routes", "cs-server::t_nqs_04_party_condition_and_event_recipients", "cs-server::t_bls_06_story_scene_audiences_and_committed_order", "cs-server::t_ixs_05_showcase_event_award_rule_and_sessionless_openings", "cs-server::t_nqs_04_every_condition_and_action_at_its_bounds", "cs-formats::events::tests::say_and_menu_take_a_u32_sound", "cs-server::nqs_022_023_025_every_action_at_its_bounds_and_control_flow", "cs-server/tests/unit_server/event_matrix.rs::nqs_022_the_effect_action_sends_event_effect_to_the_view", "cs-server/tests/unit_server/content.rs::fxr_098_an_effect_action_naming_no_profile_event_is_refused_at_load"]
+# any other name is refused at load, and by cs-pack at build or, without the profile, at release composition. It
+# sends `EventEffect { id, event }` (0x0312) to the entity's view, as `EntityAction` goes; the client applies
+# FXR-098's choice and joint.
+implemented = ["crates/cs-server/src/zone/events/actions.rs::action", "crates/cs-server/src/zone/events/actions.rs::publish_event_effects", "crates/cs-server/src/data/events.rs::effect_event_names", "crates/cs-server-data/src/events/mod.rs::check_effect_events", "crates/cs-server/src/zone/events/actions.rs::apply_action", "crates/cs-server/src/zone/events/actions.rs::open", "crates/cs-server/src/zone/skills/requests.rs::send_npcless_class_offer", "crates/cs-formats/src/events/operations.rs::action_fields", "crates/cs-pack/src/validate/server_data.rs::Assets::check", "crates/cs-pack/src/build.rs::compile_with", "crates/cs-pack/src/releases.rs::validate_tables"]
+tested = ["cs-server::t_nqs_04_conditions_actions_and_failure_routes", "cs-server::t_nqs_04_party_condition_and_event_recipients", "cs-server::t_bls_06_story_scene_audiences_and_committed_order", "cs-server::t_ixs_05_showcase_event_award_rule_and_sessionless_openings", "cs-server::t_nqs_04_every_condition_and_action_at_its_bounds", "cs-formats::events::tests::say_and_menu_take_a_u32_sound", "cs-server::nqs_022_023_025_every_action_at_its_bounds_and_control_flow", "cs-server/tests/unit_server/event_matrix.rs::nqs_022_the_effect_action_sends_event_effect_to_the_view", "cs-server/tests/unit_server/content.rs::fxr_098_an_effect_action_naming_no_profile_event_is_refused_at_load", "cs-pack/tests/cli/server_data.rs::fxr_098_build_refuses_an_unknown_effect_event_naming_file_event_and_name", "cs-pack/tests/cli/server_data.rs::fxr_098_build_refuses_an_engine_event_in_an_effect_action", "cs-pack/tests/cli/server_data.rs::fxr_098_build_and_compose_accept_an_effect_event_the_profile_binds", "cs-pack/tests/cli/server_data.rs::fxr_098_compose_checks_effect_events_of_a_package_without_the_profile"]
 
 [id."NQS-023"]
 file = "48-npc-quest-party-server.md"
@@ -20904,6 +20918,7 @@ tested = [
     "cs-playtest/tests/playtest_realm.rs::t_tst_06_synthetic_realm_logs_in_enters_the_world_and_stops",
     "cs-playtest/tests/playtest_realm.rs::t_tst_06_crescent_realm_logs_in_enters_the_world_and_stops",
     "cs-playtest::args::tests::tst_046_accepts_the_script_options_and_rejects_others",
+    "cs-playtest::folders::tests::tst_046_a_dropped_lock_is_free_while_a_forked_copy_of_its_file_is_open",
     "cs-playtest::build::tests::tst_046_reads_the_executable_folder_from_cargo_messages",
     "cs-playtest::config::tests::tst_046_realm_file_carries_the_pin_keys_and_login_port",
     "cs-playtest::config::tests::tst_046_server_config_turns_on_auto_register_and_quotes_paths",

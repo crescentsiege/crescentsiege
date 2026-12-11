@@ -576,6 +576,8 @@ fn compile_with(
                 zones: &server_zones,
                 events: &event_sets,
                 event_exports: &event_exports,
+                // FXR-098: with the profile in another package, its events are checked at release composition.
+                profile_events: has_profile || !external_assets,
             },
         ),
         &profile,
