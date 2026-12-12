@@ -238,6 +238,18 @@ impl NpcTemplate<'_> {
     }
 }
 
+impl NpcTemplates {
+    /// Q-1749: the lowest-id template whose `type` is `npc_type`, the one whose `talk`, `menu`,
+    /// `shop` and `service` columns route an NPC assigned that type. None when no template
+    /// carries it.
+    pub fn type_template(&self, npc_type: u8) -> Option<u32> {
+        self.iter()
+            .filter(|template| template.r#type == npc_type)
+            .map(|template| template.id)
+            .min()
+    }
+}
+
 shared_table!(NpcCombatTable, NpcCombat {
     id: u32 = "id",
     hp_max: u32 = "hp_max",
@@ -365,6 +377,19 @@ mod tests {
         let without = NpcTemplates::bind(templates(None, rows).unwrap()).unwrap();
         let row = without.get(1).unwrap();
         assert_eq!((row.reach_radius, row.strike_radius()), (None, 0.5));
+    }
+
+    /// Q-1749: an assigned type routes by the lowest-id template of that type, whatever the
+    /// row order; a type no template carries has none.
+    #[test]
+    fn q_1749_type_template_is_the_lowest_id_template_of_the_type() {
+        let rows = "[[row]]\nid = 9\ntype = 11\n[[row]]\nid = 4\ntype = 11\n[[row]]\nid = 2\ntype = 7\n\
+                    [[row]]\nid = 6\n";
+        let bound = NpcTemplates::bind(templates(Some(declared()), rows).unwrap()).unwrap();
+        assert_eq!(bound.type_template(11), Some(4));
+        assert_eq!(bound.type_template(7), Some(2));
+        assert_eq!(bound.type_template(0), Some(6));
+        assert_eq!(bound.type_template(12), None);
     }
 
     /// SVD-001: a `reach_radius` outside 0–100 m is refused when the table is compiled, naming

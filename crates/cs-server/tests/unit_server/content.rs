@@ -344,6 +344,49 @@ fn fxr_098_an_effect_action_naming_no_profile_event_is_refused_at_load() {
     }
 }
 
+/// ISV-061 (Q-1743): `check-content` reports a listed item's combined `price` of 2^53 or more as
+/// an invalid `shop_items` row, naming the table, row and column; at 2^53 − 1 it passes. (A
+/// `shop_items.price` of 2^53 is refused by the table's schema when the table is compiled.)
+#[test]
+fn isv_061_q_1743_check_content_reports_a_listing_price_of_2_53_or_more_by_table_row_and_column() {
+    let _timed = Timed::start("isv_061_shop_price");
+    const LARGEST: u64 = (1 << 53) - 1;
+    let content = |price: u64| {
+        Content::new()
+            .file(
+                "tables/items.toml",
+                &format!(
+                    "[[row]]\nid = 1001\nname = 'item.synthetic_blade'\ncategory = 'weapon'\nmodel = 1\n\
+                     slots = [0]\nweight = 3500\n\
+                     [[row]]\nid = 2001\nname = 'item.simple_cloak'\ncategory = 'armour'\nmodel = 2\n\
+                     slots = [1]\nweight = 1200\n\
+                     [[row]]\nid = 2002\nname = 'item.cloth_mantle'\ncategory = 'armour'\nmodel = 3\n\
+                     slots = [2]\nweight = 1500\n\
+                     [[row]]\nid = 3001\nname = 'item.synthetic_ingot'\nprice = {price}\n"
+                ),
+            )
+            .file("tables/shops.toml", "[[row]]\nid = 4\n")
+            .file(
+                "tables/shop_items.toml",
+                &format!(
+                    "[[row]]\nshop = 4\nitem = 1001\npage = 0\nplace = 0\nprice = {LARGEST}\n\
+                     [[row]]\nshop = 4\nitem = 3001\npage = 0\nplace = 1\n"
+                ),
+            )
+    };
+    assert_eq!(problems(&content(LARGEST)), Vec::<String>::new());
+    let too_large = LARGEST + 1;
+    let reported = problems(&content(too_large));
+    assert_reported(
+        &reported,
+        &[&format!(
+            "tables/shop_items.cstbl: row (4, 0, 1) column item: item 3001's combined price {too_large} is \
+                 above {LARGEST}, the largest price a price rule takes"
+        )],
+    );
+    assert_eq!(reported.len(), 1, "{reported:#?}");
+}
+
 /// SVD-011, as the server's content check applies it: every spawn's template exists, a path
 /// move has a path, a circle's radius is not negative, its points lie inside the zone's terrain,
 /// `confine` holds the spawn point, and an `objective` names a keeper or monument link. Each

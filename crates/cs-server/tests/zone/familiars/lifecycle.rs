@@ -135,6 +135,8 @@ server='zones/synthetic-second.cszsrv'",
     tokio::time::timeout(super::super::WAIT, async { while bot.recv().await.is_ok() {} })
         .await
         .unwrap();
+    // The server closes the connection before it drops the account (SES-003).
+    crate::login_network::released(&server, "Keeper").await;
     let (mut bot, again, _) = login(&server, &tls, "Keeper", character).await;
     let restored = info(&mut bot).await;
     assert_eq!(restored.serial, Some(hound));

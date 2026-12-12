@@ -210,6 +210,8 @@ pub(crate) struct HudRestoreContext {
     pub target: bool,
     pub familiar: bool,
     pub tracker: bool,
+    /// A top notice is queued or fading (HUD-136); without one the strip stays hidden.
+    pub top_notice: bool,
 }
 
 impl HudRestoreContext {
@@ -228,6 +230,7 @@ impl HudRestoreContext {
             "target_bar" => self.target,
             "familiar_vitals" | "familiar_bar" => self.familiar,
             "quest_tracker" => self.tracker,
+            "top_notice" => self.top_notice,
             _ => true,
         }
     }
@@ -292,7 +295,12 @@ impl ClientInput {
 
     pub(crate) fn leave_world(&mut self) {
         self.hidden_hud = None;
-        self.world = WorldInput::default();
+        // The GM level is the account's (`LoginOk`), not the world's: a zone change leaves and re-enters the world
+        // without a new login, and HUD-117's GM lines must still go out after it.
+        self.world = WorldInput {
+            gm_level: self.world.gm_level,
+            ..WorldInput::default()
+        };
         self.right_press = None;
         self.drag_cursor = None;
         self.cursor_hold = None;
@@ -745,6 +753,26 @@ mod tests {
     use cs_profile::{MANIFEST_ID, MemorySource, engine};
 
     use super::*;
+
+    #[test]
+    fn hud_117_gm_level_survives_leaving_the_world_for_a_zone_change() {
+        let source = MemorySource::new().with(
+            MANIFEST_ID,
+            "name = 'input-test'\nversion = '1.0.0'\nprofile_api = '1.0'",
+        );
+        let profile = Profile::load(
+            &source,
+            &engine::profile_schema().unwrap(),
+            &engine::engine_tables().unwrap(),
+        )
+        .unwrap();
+        let mut input = ClientInput::new(&profile, false);
+        input.world.gm_level = 3;
+        input.world.free_camera = true;
+        input.leave_world();
+        assert_eq!(input.world.gm_level, 3);
+        assert!(!input.world.free_camera);
+    }
 
     #[test]
     fn held_cursor_motion_replaces_sampled_motion_for_the_current_drag() {

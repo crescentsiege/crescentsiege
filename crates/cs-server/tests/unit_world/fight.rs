@@ -131,6 +131,43 @@ async fn wld_071_guard_fights_an_npc_target_with_melee_strikes() {
     arena.stop().await;
 }
 
+/// WLD-050: a reaction set during a think, with delay 0, waits for the next think. The guard
+/// strikes in its think; the NPC it strikes, which thinks later in the same pass, takes the
+/// fight with delay 0 and does not act on it until the following think.
+#[tokio::test]
+async fn wld_050_a_delay_of_0_set_in_a_think_acts_at_the_next_think() {
+    let _timed = Timed::start("wld_050_next_think");
+    let content = ai()
+        .rules(RULES)
+        .templates(&rows(&[(1, "nation = 2"), (2, "nation = 1")]))
+        .combat(&rows(&[
+            (
+                1,
+                "aggression = 'aggressive'\nattack_range = 3.0\nsearch_range = 4.0\nattack_interval = 0.4\nflags = ['guard', 'ignore_players']",
+            ),
+            (2, "attack_range = 3.0\nattack_interval = 0.4"),
+        ]))
+        .zone(&spawns(&[(1, 10.0, 10.0), (2, 11.0, 10.0)]));
+    let arena = Arena::start(content, &[player("Witness", 9.0, 10.0)]).await;
+    let guard = arena.npcs[&1];
+    let mut ticks = 0;
+    let struck = loop {
+        assert!(ticks < 4 * HZ, "the guard never struck");
+        arena.tick(1).await;
+        ticks += 1;
+        let brain = arena.brain(2).await;
+        if brain.target.is_some() {
+            break brain;
+        }
+    };
+    assert_eq!(
+        (struck.state, struck.target, struck.delay),
+        ("fighting", Some(guard), 0)
+    );
+    assert_eq!(arena.vitals(1).await.hp, 100);
+    arena.stop().await;
+}
+
 /// WLD-056, WLD-060 (Q-1561): an NPC's own chase and reach keep its `body_radius`; its
 /// `reach_radius` is only what players' strikes measure to. A player at (15, 0, 12) is 5.39 m
 /// from two still monsters with 8 m attack range: template 1 (`body_radius` 0.5, `reach_radius`
@@ -466,6 +503,34 @@ async fn wld_076_sleeping_npc_stays_asleep_at_night_and_wakes_in_daytime() {
     let woke = arena.brain(1).await;
     assert_eq!((woke.state, woke.delay), ("standing", 0));
     arena.stop().await;
+}
+
+/// WLD-076: a day that runs past midnight (`day_start` above `day_end`) wakes a sleeping NPC
+/// from `day_start` through `day_end`, and not in the hours between.
+#[tokio::test]
+async fn wld_076_a_day_past_midnight_wakes_from_day_start_through_day_end() {
+    let _timed = Timed::start("wld_076_wrapped");
+    for (hour, woken) in [
+        (12, false),
+        (19, false),
+        (20, true),
+        (22, true),
+        (4, true),
+        (5, false),
+    ] {
+        let content = ai()
+            .part("npc", "day_start = 20.0\nday_end = 4.0\n")
+            .templates(&rows(&[(1, "nation = 2")]))
+            .combat(&rows(&[(1, "idle_time = 0.1")]))
+            .zone(&spawns(&[(1, 10.0, 10.0)]));
+        let mut arena = Arena::start(content, &[player("Operator", 11.0, 10.0).gm()]).await;
+        arena.gm(0, &format!("time {hour}")).await;
+        arena.apply(Command::SleepNpc(arena.npcs[&1])).await;
+        arena.tick(6).await;
+        let state = arena.brain(1).await.state;
+        assert_eq!(state != "sleeping", woken, "hour {hour}: {state}");
+        arena.stop().await;
+    }
 }
 
 /// WLD-077: an NPC with the `object` flag never fights, reacts or takes a target, a stun does

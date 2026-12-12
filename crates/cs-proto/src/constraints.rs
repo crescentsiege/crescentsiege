@@ -58,6 +58,12 @@ pub(crate) fn check_entity_spawn(value: &EntitySpawn) -> Result<(), WireError> {
             reason: "only players have an arrival",
         });
     }
+    if value.npc_type.is_some() && !matches!(value.kind, EntityKind::Npc | EntityKind::Monster) {
+        return Err(WireError::InvalidField {
+            field: "npc_type",
+            reason: "only NPCs and monsters have an NPC type",
+        });
+    }
     Ok(())
 }
 

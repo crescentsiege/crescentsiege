@@ -366,9 +366,31 @@ mod tests {
             total_damage: 0,
             last_combat: None,
             zone_object_override: None,
+            npc_type: None,
             #[cfg(feature = "test-hooks")]
             replay_held: None,
+            #[cfg(feature = "test-hooks")]
+            replay_corpse: false,
         }
+    }
+
+    /// Q-1749: an NPC's assigned type is kept only when it differs from its template's, reports
+    /// whether the effective type changed, and is what rules see and `EntitySpawn.npc_type`
+    /// carries.
+    #[test]
+    fn q_1749_an_assigned_type_differing_from_the_template_is_kept_and_spawned() {
+        let mut npc = test_npc();
+        assert_eq!((npc.type_override(), npc.spawn().npc_type), (None, None));
+        assert!(!npc.assign_type(Some(7), 7));
+        assert_eq!(npc.spawn().npc_type, None);
+        assert!(npc.assign_type(Some(11), 7));
+        assert_eq!((npc.type_override(), npc.spawn().npc_type), (Some(11), Some(11)));
+        assert!(!npc.assign_type(Some(11), 7));
+        assert!(npc.assign_type(Some(7), 7));
+        assert_eq!((npc.type_override(), npc.spawn().npc_type), (None, None));
+        assert!(npc.assign_type(Some(3), 7));
+        assert!(npc.assign_type(None, 7));
+        assert_eq!(npc.spawn().npc_type, None);
     }
 
     #[test]

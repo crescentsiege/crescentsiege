@@ -473,7 +473,8 @@ impl FrontRuntime {
                 profile
                     .bool(cs_profile::engine::ui::COPY_REVERSES_CHILDREN)
                     .unwrap_or(false),
-            );
+            )
+            .with_tree_built(crate::hud::runtime_text::RuntimeText::new(profile, &content.tables).hook());
         for (id, layout) in &content.layouts {
             windows.insert_layout(id.clone(), layout.clone());
         }
@@ -1198,6 +1199,20 @@ impl FrontRuntime {
         self.close_box(role);
     }
 
+    /// Q-1745 (REF-020A): closes the newest open IWN-033 status warning box as its OK does (its behaviour is none)
+    /// and returns its text.
+    #[cfg(feature = "dev")]
+    pub(crate) fn close_status_warning_box(&mut self) -> Option<String> {
+        let role = self
+            .boxes
+            .iter()
+            .rev()
+            .find(|posted| posted.role.starts_with(crate::items::STATUS_WARNING_BOX))?
+            .role
+            .clone();
+        self.close_box(&role).map(|posted| posted.text)
+    }
+
     pub(crate) fn merchant_box_is_open(&self, role: &str) -> bool {
         self.boxes.iter().any(|posted| posted.role == role)
     }
@@ -1600,6 +1615,7 @@ impl FrontRuntime {
                 .as_ref()
                 .is_some_and(|hud| hud.items.familiars.own().is_some()),
             tracker: self.hud_tracker_has_quests(),
+            top_notice: self.hud.as_ref().is_some_and(|hud| hud.top_notice_active()),
         };
         let mut item_key = Self::item_key_hook(&mut self.hud, &mut item_effects, &self.content.profile);
         let mut frame = self.input.run_ui(

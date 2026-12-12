@@ -88,6 +88,8 @@ mod ops_stop;
 mod parties;
 #[path = "unit_server/quests.rs"]
 mod quests;
+#[path = "unit_server/replay_state.rs"]
+mod replay_state;
 #[path = "unit_server/runtime.rs"]
 mod runtime;
 #[path = "unit_server/services.rs"]
@@ -100,6 +102,8 @@ mod social;
 mod social_services;
 #[path = "unit_server/stalls.rs"]
 mod stalls;
+#[path = "unit_server/start_seeds.rs"]
+mod start_seeds;
 #[path = "unit_server/story.rs"]
 mod story;
 #[path = "unit_server/upgrade.rs"]
@@ -338,6 +342,30 @@ impl World {
         let entered = bot.select_character(character.0).await.unwrap();
         let entry = bot.zone_ready(entered.zone).await.unwrap();
         (bot, entered.entity, entry)
+    }
+
+    /// Resolves once the server has released `account`: its last session's final save and
+    /// transport teardown have finished. A client hears its departure (`Disconnect`) before
+    /// then, and a `Login` while that save runs is answered `already_online` (SES-003), so a
+    /// test that logs straight back in waits here first.
+    async fn released(&self, account: &str) {
+        let id = self
+            .storage()
+            .get_account_by_name(account)
+            .unwrap()
+            .await
+            .unwrap()
+            .expect("no such account")
+            .id;
+        let sessions = self.server().sessions().unwrap();
+        timeout(WATCHDOG, async {
+            match sessions.claim(id).await {
+                Ok(lease) => drop(lease),
+                Err(existing) => existing.wait_finished().await,
+            }
+        })
+        .await
+        .expect("the server did not release the account");
     }
 
     /// [`Self::join`] once the server has released the account. A test hears that a character

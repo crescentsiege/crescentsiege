@@ -1,7 +1,7 @@
 //! Drive the real front runtime, movement, scene, and server connection on a fixed clock.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::Arc,
     time::{Duration, Instant},
@@ -32,7 +32,10 @@ use crate::{
         session::SessionPort, stub::find_zone,
     },
     net::{NetSessionPort, realm_tls},
-    session::messages::{ClientMessage, ServerMessage},
+    session::{
+        messages::{ClientMessage, ServerMessage, state_bits},
+        scenes::StripOp,
+    },
     settings::{
         flags::{FlagError, SettingFlags},
         store::SettingsStore,
@@ -41,12 +44,12 @@ use crate::{
 
 use super::{
     super::{Content, fonts::FontOverride, render::Renderer, scene::Scene},
-    Recorder, Target, input,
-    model::{self, Action, Direction, Recording},
+    Recorder, Target, arrive, input,
+    model::{self, Action, ArrivalKind, Direction, Recording},
     report::{Report, Window},
     server::{EventContext, Placed},
-    setup::{Event, PlacementKind, TimedEvent},
-    start::{Camera, Equipment, Slot, StartScreen, WeatherChange, Zone, clockwise_radians},
+    setup::{self, Event, PlacementKind, TimedEvent},
+    start::{Camera, Equipment, Id, Slot, StartScreen, WeatherChange, Zone, clockwise_radians},
     traffic::{self, Connection, Link, Port},
 };
 
@@ -54,6 +57,11 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 
 /// The longest a timed server event, or a still compared on the session's clock, holds the timeline for the world.
 const WORLD_HOLD: Duration = Duration::from_secs(60);
+
+/// The role prefix of IWN-033's status warning boxes, the National Point box among them.
+use crate::items::STATUS_WARNING_BOX;
+/// BLC-031's character setting of the tips already shown.
+const TIPS_SEEN: &str = "state.tips_seen";
 
 /// The pause between front-end steps while the timeline is held, as in [`Live::until`].
 const HOLD_PAUSE: Duration = Duration::from_millis(3);
@@ -70,6 +78,10 @@ pub(super) struct Live<'a> {
     hour: Option<f64>,
     environment_set: bool,
     placed: BTreeMap<String, Placed>,
+    /// Q-1726: a first session keeps what the release opens on entry.
+    first_session: bool,
+    /// Q-1728: the status warning boxes (IWN-033, such as the National Point box) a first session showed.
+    first_session_boxes: BTreeSet<String>,
 }
 
 impl<'a> Live<'a> {
@@ -178,6 +190,8 @@ impl<'a> Live<'a> {
                 .map(|seconds| f64::from(seconds) / 3600.0),
             environment_set: false,
             placed: BTreeMap::new(),
+            first_session: start.is_some_and(|start| start.character.first_session == Some(true)),
+            first_session_boxes: BTreeSet::new(),
         })
     }
 
@@ -190,7 +204,42 @@ impl<'a> Live<'a> {
         });
         self.link.borrow().check_connection()?;
         self.renderer.scene.tick(&mut self.front)?;
+        self.observe_first_session();
         Ok(())
+    }
+
+    fn observe_first_session(&mut self) {
+        if self.first_session {
+            self.first_session_boxes.extend(
+                self.front
+                    .state()
+                    .boxes
+                    .into_iter()
+                    .filter(|posted| posted.role.starts_with(STATUS_WARNING_BOX))
+                    .map(|posted| posted.text),
+            );
+        }
+    }
+
+    /// Q-1728: a first session keeps the client's first-session tips (BLC-030 to BLC-033; the replay's settings start
+    /// with no tip seen) and its National Point box (IWN-033's status warning boxes); the report names those shown.
+    fn note_first_session(&mut self) {
+        if !self.first_session {
+            return;
+        }
+        let tips = self
+            .front
+            .settings_store()
+            .effective(TIPS_SEEN)
+            .and_then(|setting| setting.value.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_integer)
+            .collect::<Vec<_>>();
+        self.notes.push(format!(
+            "first session (Q-1728): tips seen {tips:?}; status warning boxes shown {:?}",
+            self.first_session_boxes
+        ));
     }
 
     pub fn until(&mut self, label: &str, mut ready: impl FnMut(&mut FrontRuntime) -> bool) -> Result<()> {
@@ -226,7 +275,12 @@ impl<'a> Live<'a> {
     /// Q-1005 (REF-033): the replay's character is new, so a release's own entry events may open a quest pop-up,
     /// story scene or story text overlay that the recorded character had long since seen. Before the first
     /// in-world checkpoint, the replay answers or closes each one as a player would, and notes it.
+    /// Q-1745: so is a status warning box that holds from entry, such as the National Point box.
+    /// Q-1726: a `first_session` character keeps them; they are what its frames show.
     pub fn skip_entry_scene(&mut self, t: f64) {
+        if self.first_session {
+            return;
+        }
         let kind = if self.front.skip_scene() {
             "story scene"
         } else if self.front.story_overlay_skippable() {
@@ -235,6 +289,12 @@ impl<'a> Live<'a> {
         } else if self.front.quest_popup_open() {
             self.front.close_quest_popup();
             "quest pop-up"
+        } else if let Some(text) = self.front.close_status_warning_box() {
+            // Q-1745: a status warning box that holds from entry (IWN-033) is an entry pop-up too.
+            self.notes.push(format!(
+                "closed the status warning box {text:?} shown on entry at {t:.1} s (Q-1745)"
+            ));
+            return;
         } else {
             return;
         };
@@ -343,7 +403,8 @@ impl<'a> Live<'a> {
         self.front.queue_action(ScreenAction::SelectStart);
         self.until("world arrival", world_ready)?;
         self.setup(recording)?;
-        self.apply_environment(0)?;
+        let clock = arrive::Clock::new(&recording.steps, self.rate, arrive::ARRIVE_WAIT);
+        self.apply_environment(0, &clock)?;
         Ok(())
     }
 
@@ -428,6 +489,25 @@ impl<'a> Live<'a> {
                 .scene
                 .step_front(&mut self.front, FrameStep::Network, time);
         }
+        if let Target::Embedded(server) = self.target
+            && !start.strip.is_empty()
+        {
+            // Q-1735: the start's event strip items, as WAR-112 sends them on entry.
+            server.send_entry_strip(&start.strip)?;
+            let count = start.strip.len();
+            self.link
+                .borrow_mut()
+                .wait_for_world("session.start.strip", |message| {
+                    Ok(matches!(
+                        message,
+                        ServerMessage::StripItems { op: StripOp::Set, items, .. } if items.len() == count
+                    ))
+                })?;
+            let time = self.front.front_time();
+            self.renderer
+                .scene
+                .step_front(&mut self.front, FrameStep::Network, time);
+        }
         let character = &start.character;
         let zone = match &character.zone {
             Zone::Row(id) => *id,
@@ -484,7 +564,8 @@ impl<'a> Live<'a> {
                 start.hotkeys.iter().filter_map(|hotkey| {
                     hotkey
                         .skill
-                        .number()
+                        .as_ref()
+                        .and_then(Id::number)
                         .map(|skill| (hotkey.page, hotkey.slot, skill))
                 }),
                 start
@@ -508,10 +589,18 @@ impl<'a> Live<'a> {
             .skills
             .iter()
             .chain(&character.skills)
-            .chain(start.hotkeys.iter().map(|key| &key.skill))
+            .chain(start.hotkeys.iter().filter_map(|key| key.skill.as_ref()))
         {
             if id.number().is_none() {
                 self.notes.push(format!("unmapped skill id {id:?}"));
+            }
+        }
+        for hotkey in &start.hotkeys {
+            if let Some(item) = &hotkey.item {
+                self.notes.push(format!(
+                    "hotkey page {} slot {}: item {item:?} on the bar is not seeded",
+                    hotkey.page, hotkey.slot
+                ));
             }
         }
         match self.target {
@@ -521,9 +610,12 @@ impl<'a> Live<'a> {
                     .world_player()
                     .ok_or("placement setup needs a world character")?
                     .position;
+                // NQS-061: the server ignores an invitation sent within `party.invite_interval` of the last one.
+                let mut pacing = server.party_invite_pacing();
                 for (id, bot) in &server.players {
                     self.placed.insert(id.clone(), Placed::player(bot));
                     if bot.party {
+                        pacing.wait();
                         let request = crate::session::m10::ClientMessage::PartyInvite {
                             name: bot.name.clone(),
                         };
@@ -548,6 +640,29 @@ impl<'a> Live<'a> {
                     let npc = server
                         .spawn(placement, position, heading)
                         .map_err(|error| format!("placement {:?}: {error}", placement.id))?;
+                    // REF-020A (Q-1749): a corpse is in place once the character's client has its death, which it
+                    // gets only when the corpse is within the character's view range; one beyond it is noted.
+                    let unseen = placement
+                        .dead
+                        .then(|| server.corpse_out_of_view(&placement.id, position, &npc))
+                        .flatten();
+                    if let Some(note) = unseen {
+                        self.notes.push(note);
+                    } else if placement.dead {
+                        let id = npc.id;
+                        self.link.borrow_mut().wait_for_world(
+                            &format!("placement {:?}'s corpse", placement.id),
+                            |message| {
+                                Ok(match message {
+                                    ServerMessage::Death { id: dead, .. } => *dead == id,
+                                    ServerMessage::EntitySpawn {
+                                        id: spawned, state, ..
+                                    } => *spawned == id && state & state_bits::DEAD != 0,
+                                    _ => false,
+                                })
+                            },
+                        )?;
+                    }
                     self.placed.insert(placement.id.clone(), npc);
                 }
             }
@@ -556,17 +671,18 @@ impl<'a> Live<'a> {
                     || start.party.is_some()
                     || !start.letters.is_empty()
                     || !start.placements.is_empty()
-                    || !start.server_events.is_empty() =>
+                    || !start.server_events.is_empty()
+                    || start.war.is_some() =>
             {
-                return Err("clan, letters, placements and server_events require embedded replay".into());
+                return Err(
+                    "clan, letters, placements, server_events and war require embedded replay".into(),
+                );
             }
             Target::External(_) => {}
         }
-        for (field, present) in [("war", start.war.is_some()), ("npcs", start.npcs.is_some())] {
-            if present {
-                self.notes
-                    .push(format!("{field} scenario setup is unavailable for this replay"));
-            }
+        if start.npcs.is_some() {
+            self.notes
+                .push("npcs scenario setup is unavailable for this replay".into());
         }
         Ok(())
     }
@@ -668,7 +784,8 @@ impl<'a> Live<'a> {
         Ok(())
     }
 
-    fn apply_environment(&mut self, tick: u64) -> Result<()> {
+    /// Applies the start's time of day and each weather change due by `tick` on the replay's `clock` (Q-1746).
+    fn apply_environment(&mut self, tick: u64, clock: &arrive::Clock) -> Result<()> {
         if !world_ready(&mut self.front) {
             return Ok(());
         }
@@ -679,7 +796,7 @@ impl<'a> Live<'a> {
             .weather
             .as_slice()
             .first()
-            .is_some_and(|weather| model::tick(weather.t, self.rate).is_some_and(|due| due <= tick))
+            .is_some_and(|weather| clock.tick(weather.t).is_some_and(|due| due <= tick))
         {
             let Some(weather) = self.weather.next() else { break };
             if weather.preset != 0 {
@@ -696,7 +813,7 @@ impl<'a> Live<'a> {
         Ok(())
     }
 
-    fn fire(&mut self, timed: &TimedEvent) -> Result<()> {
+    fn fire(&mut self, index: usize, timed: &TimedEvent) -> Result<()> {
         let Target::Embedded(server) = self.target else {
             return Err("server_events require embedded replay".into());
         };
@@ -704,13 +821,16 @@ impl<'a> Live<'a> {
             .front
             .world_player()
             .ok_or("server event requires a world character")?;
+        let progress = (player.character.summary.level, player.character.experience);
         let own = self
             .front
             .world_entities()
             .and_then(|store| store.own())
             .ok_or("server event requires a local entity")?;
         if let Event::Durability { slot, value, max } = &timed.event {
-            server.verify_durability(&player.character.summary.equipment, slot, *max)?;
+            // Q-1734: a `max` other than the release maximum is noted; the GM command uses the release maximum.
+            let note = server.verify_durability(&player.character.summary.equipment, slot, *max)?;
+            self.notes.extend(note);
             let zone = player.zone;
             server.gm_level(zone, true)?;
             let sent = self.front.send_world(ClientMessage::GmCommand {
@@ -741,8 +861,29 @@ impl<'a> Live<'a> {
             _ => None,
         };
         let expected = match &timed.event {
-            Event::Die { entity, .. } if entity.as_deref().is_none_or(|id| id == "self") => Some("Death"),
-            Event::Experience { amount } if *amount != 0 => Some("SelfStats"),
+            Event::Die { entity, .. } if entity.as_deref().is_none_or(setup::is_own) => Some("Death"),
+            // REF-020A: a placed NPC's death, where the character's client has the NPC.
+            Event::Die { entity: Some(id), .. }
+                if !server.players.contains_key(id)
+                    && self.placed.get(id).is_some_and(|placed| {
+                        self.front
+                            .world_entities()
+                            .is_some_and(|world| world.get(placed.id).is_some())
+                    }) =>
+            {
+                Some("Death")
+            }
+            // The member's party gets its status; the character its own status update.
+            Event::PartyStatus { member, .. } => Some(if setup::is_own(member) {
+                "StatusUpdate"
+            } else {
+                "PartyStatus"
+            }),
+            Event::Experience { amount, percent }
+                if server.experience_change(*amount, *percent, progress)? != 0 =>
+            {
+                Some("SelfStats")
+            }
             Event::ZoneChange { zone, .. } => Some(if server.destination(zone)? == player.zone {
                 "Teleport"
             } else {
@@ -754,21 +895,88 @@ impl<'a> Live<'a> {
             Event::WarmapFlags { .. } => Some("WarObjectives"),
             Event::WarmapScore { .. } => Some("WarScore"),
             Event::WarmapFlagChange { .. } => Some("WarObjectiveChange"),
+            // A placed player's request: what the character's client gets from it.
+            Event::TradeRequest { .. } => Some("TradeAsked"),
+            Event::TradeOffer { .. } => Some("TradeOffers"),
+            Event::TradeDecide { .. } | Event::TradeCancel { .. } => Some("TradeState"),
+            Event::PartyInvite { .. } => Some("PartyInvited"),
+            Event::AllianceInvite { .. } => Some("AllianceInvited"),
+            Event::RoomJoin { .. } => Some("RoomEvent"),
+            Event::RoomChat { .. } => Some("RoomLine"),
             _ => None,
         };
         let required = expected.map(|name| self.link.borrow().next_message(name));
-        server.fire(
+        if let Event::AllianceJoin { clan, main } = &timed.event
+            && main.as_deref().is_none_or(setup::is_own)
+        {
+            // CSS-070: joining the character's alliance takes the character's invitation, which the replay's own
+            // client sends as the game client does; the clan's chief accepts it.
+            let target = server.alliance_join_target(clan)?;
+            Port(self.link.clone())
+                .send_m11(crate::session::m11::ClientMessage::AllianceInvite { target })?;
+            self.link.borrow_mut().wait_for_world(
+                "the character's alliance invitation to end",
+                |message| match message {
+                    ServerMessage::SocialResult {
+                        action: crate::session::social::SocialAction::AllianceInvite,
+                        code,
+                        ..
+                    } if *code == crate::session::social::SocialCode::Ok => Ok(true),
+                    ServerMessage::SocialResult {
+                        action: crate::session::social::SocialAction::AllianceInvite,
+                        code,
+                        ..
+                    } => Err(format!("the character's alliance invitation was refused: {code:?}").into()),
+                    _ => Ok(false),
+                },
+            )?;
+            server.alliance_joined(clan)?;
+            // Q-1747: the report notes the invitation the replay's own client sent.
+            self.notes.push(format!(
+                "sent the character's alliance invitation to {clan:?}'s chief at {:.1} s (Q-1747)",
+                timed.t
+            ));
+            return Ok(());
+        }
+        let skipped = server.fire(
             &timed.event,
             EventContext {
                 zone: player.zone,
+                progress,
                 heading: player.heading,
                 own,
                 tick: player.tick,
                 placed: &mut self.placed,
+                index,
             },
         )?;
+        // REF-020A (Q-1749): an event that changed nothing sent nothing, so it is noted and not waited for.
+        if let Some(note) = skipped {
+            self.notes.push(format!("{note} ({:.1} s)", timed.t));
+            return Ok(());
+        }
+        if let Event::QuestMenu { greeting, npc } = &timed.event {
+            // NQS-005: the quest list, or at an NPC with one quest and no `more`, that quest's dialogue.
+            self.link.borrow_mut().wait_for_world(
+                &format!("quest_menu (greeting {greeting}, NPC {npc})'s quest list"),
+                |message| {
+                    Ok(matches!(
+                        message,
+                        ServerMessage::NpcQuestList { .. } | ServerMessage::NpcDialog { .. }
+                    ))
+                },
+            )?;
+        }
         if let Some(required) = required {
-            self.link.borrow_mut().wait_for(&required)?;
+            self.link.borrow_mut().wait_for(&required).map_err(|error| {
+                // A placed player's request the server refused leaves the character's client without the reply.
+                let refused = server.refusals(&timed.event);
+                if refused.is_empty() {
+                    error
+                } else {
+                    format!("{error} ({})", refused.join("; ")).into()
+                }
+            })?;
         }
         if let Some((entity, x, z)) = bot_move {
             self.link
@@ -801,7 +1009,9 @@ impl<'a> Live<'a> {
             .enumerate()
             .peekable();
         let mut required = BTreeMap::new();
-        let motion_tail = recording
+        // REF-033 (Q-1746): recorded times after an `arrive` step count from the run's own arrival.
+        let mut clock = arrive::Clock::new(&recording.steps, self.rate, arrive::ARRIVE_WAIT);
+        let motion_end = recording
             .checkpoints
             .iter()
             .map(|checkpoint| {
@@ -810,16 +1020,10 @@ impl<'a> Live<'a> {
                 } else {
                     0.0
                 };
-                (checkpoint.t + checkpoint.settle + tail) * self.rate
+                checkpoint.t + checkpoint.settle + tail
             })
-            .fold(0.0, f64::max)
-            .ceil() as u64;
-        let weather_tail = self
-            .weather
-            .as_slice()
-            .last()
-            .and_then(|change| model::tick(change.t, self.rate))
-            .unwrap_or_default();
+            .fold(0.0, f64::max);
+        let weather_end = self.weather.as_slice().last().map(|change| change.t);
         let mut setup_on_arrival = self.front.screen() == Screen::CharacterSelect;
         let character = &recording.manifest.session.start.character;
         let no_start_stats = character.stats.is_empty() && character.free_stat_points.is_none();
@@ -828,20 +1032,27 @@ impl<'a> Live<'a> {
         } else {
             first_world_checkpoint(&recording.checkpoints, 0.0)
         };
+        // A session that starts in the world has arrived by its first frame.
+        let mut in_world = !setup_on_arrival && world_ready(&mut self.front);
+        if in_world {
+            self.settle(&mut clock, report.as_deref_mut(), ArrivalKind::World, 0)?;
+        }
         let frame_duration = Duration::from_secs_f64(1.0 / self.rate);
         self.link.borrow_mut().start();
         for tick in 0..=u64::from(cs_engine::capture::model::MAX_TICKS) {
             let next_frame = Instant::now() + frame_duration;
             let t = tick as f64 / self.rate;
             self.link.borrow_mut().time(t);
-            if entry_scene_deadline.is_some_and(|deadline| t < deadline) {
+            if entry_scene_deadline
+                .is_some_and(|deadline| clock.run_time(deadline).is_none_or(|deadline| t < deadline))
+            {
                 self.skip_entry_scene(t);
             }
             if !setup_on_arrival {
-                self.apply_environment(tick)?;
+                self.apply_environment(tick, &clock)?;
             }
             while let Some((index, event)) =
-                server_events.next_if(|(_, event)| model::tick(event.t, self.rate) == Some(tick))
+                server_events.next_if(|(_, event)| clock.tick(event.t).is_some_and(|due| due <= tick))
             {
                 if setup_on_arrival || !world_ready(&mut self.front) {
                     // The session time is the replay's own: while the character is still entering the world
@@ -858,19 +1069,42 @@ impl<'a> Live<'a> {
                         },
                     )?;
                     if setup_on_arrival {
-                        entry_scene_deadline = self.arrive(recording, t)?;
+                        let arrival =
+                            self.settle(&mut clock, report.as_deref_mut(), ArrivalKind::World, tick)?;
+                        entry_scene_deadline =
+                            self.arrive(recording, arrival.map_or(t, |arrive| arrive.t))?;
                         setup_on_arrival = false;
-                        self.apply_environment(tick)?;
+                        self.apply_environment(tick, &clock)?;
                     }
                 }
-                self.fire(event).map_err(|error| {
+                self.fire(index, event).map_err(|error| {
                     format!("server_events entry {} at t={}: {error}", index + 1, event.t)
                 })?;
             }
             // Network responses are applied at F4, before gesture targets are resolved at F5.
             let mut due = Vec::new();
             while let Some(&(index, step)) = steps.peek() {
-                if model::input_tick(step.t, self.rate) != Some(tick) {
+                if let Action::Arrive { what } = step.action {
+                    // REF-033 (Q-1746): what follows waits for the run's own arrival, for at most the bound.
+                    if clock.settled(index) {
+                        steps.next();
+                        continue;
+                    }
+                    if clock.overdue(tick) {
+                        return Err(format!(
+                            "session failed at steps.toml step {} (arrive {}, t = {}): the client drew no first {} \
+                             frame within {} s",
+                            index + 1,
+                            what.name(),
+                            step.t,
+                            what.name(),
+                            arrive::ARRIVE_WAIT.as_secs()
+                        )
+                        .into());
+                    }
+                    break;
+                }
+                if clock.input_tick(index, step.t).is_none_or(|due| due > tick) {
                     break;
                 }
                 while let Some(row) = traffic.next_if(|row| row.t < step.t) {
@@ -888,6 +1122,7 @@ impl<'a> Live<'a> {
                 due.push((index, step));
                 steps.next();
             }
+            let mut reported = Vec::new();
             let mut host = InputFrame {
                 front: &mut self.front,
                 scene: &self.renderer.scene,
@@ -910,9 +1145,36 @@ impl<'a> Live<'a> {
                                 y: f64::from(y),
                             })
                         };
-                        gestures
-                            .schedule(&step.action, &front.ui.windows, entity_point, tick, self.rate)
-                            .map_err(|error| format!("step {} ({:?}): {error}", index + 1, step.action))?;
+                        let hidden = gestures
+                            .schedule(
+                                &step.action,
+                                input::Controls {
+                                    windows: &front.ui.windows,
+                                    messages: &front.ui.messages,
+                                    ids: Some((&front.content.profile, &front.content.tables)),
+                                },
+                                entity_point,
+                                tick,
+                                self.rate,
+                            )
+                            .map_err(|error| {
+                                let refused = window_refusal(front, &error.to_string());
+                                format!("step {} ({:?}): {error}{refused}", index + 1, step.action)
+                            })?;
+                        // REF-033 (Q-1735): a named control not shown at the step is reported, not failed; the step
+                        // pressed its window pixel.
+                        for input::Hidden {
+                            reason,
+                            pixel: [x, y],
+                        } in hidden
+                        {
+                            let refused = window_refusal(front, &reason);
+                            reported.push(format!(
+                                "step {} ({:?}): {reason}{refused}; pressed the step's pixel [{x}, {y}]",
+                                index + 1,
+                                step.action
+                            ));
+                        }
                     }
                     for event in gestures.take(tick) {
                         front.queue_input(event);
@@ -923,15 +1185,24 @@ impl<'a> Live<'a> {
             };
             self.clock.run(&mut host);
             host.result?;
+            self.notes.append(&mut reported);
             self.link.borrow().check_connection()?;
             let arrived = setup_on_arrival && world_ready(&mut self.front);
             if arrived {
-                entry_scene_deadline = self.arrive(recording, t)?;
+                let arrival = self.settle(&mut clock, report.as_deref_mut(), ArrivalKind::World, tick)?;
+                entry_scene_deadline = self.arrive(recording, arrival.map_or(t, |arrive| arrive.t))?;
                 setup_on_arrival = false;
             }
+            // Q-1746: the first frame of a new zone after its loading, while an `arrive` step awaits one.
+            let ready = !setup_on_arrival && clock.pending().is_some() && world_ready(&mut self.front);
+            if ready && !in_world && !arrived {
+                self.settle(&mut clock, report.as_deref_mut(), ArrivalKind::Zone, tick)?;
+            }
+            in_world = ready;
             self.renderer.scene.tick(&mut self.front)?;
+            self.observe_first_session();
             if arrived {
-                self.apply_environment(tick)?;
+                self.apply_environment(tick, &clock)?;
             }
             while self.front.poll_world().is_some() {}
             let mut windows = layout_windows(&self.front);
@@ -971,7 +1242,10 @@ impl<'a> Live<'a> {
             if let Some(recorder) = recorder.as_mut().filter(|writer| writer.wants(tick)) {
                 recorder.frame(tick, self.image(tick, false)?.image, &windows)?;
             }
-            if tick >= motion_tail.max(weather_tail)
+            let weather_tail = weather_end.and_then(|t| clock.tick(t)).unwrap_or_default();
+            if clock
+                .run_time(motion_end)
+                .is_some_and(|end| tick >= ((end * self.rate).ceil() as u64).max(weather_tail))
                 && steps.peek().is_none()
                 && server_events.peek().is_none()
                 && gestures.is_empty()
@@ -979,12 +1253,40 @@ impl<'a> Live<'a> {
                     .as_ref()
                     .is_some_and(|report| report.has_scheduled_frames())
             {
+                self.note_first_session();
                 return Ok(());
             }
             // The server has its own clock. Pace the connection while the simulation always uses 1/rate.
             std::thread::sleep(next_frame.saturating_duration_since(Instant::now()));
         }
         Err("session exceeded the fixed frame limit".into())
+    }
+
+    /// REF-033 (Q-1746): the run drew its own first world or zone frame at `tick`. Settles the awaited `arrive` step of
+    /// that kind, if any, on the replay's clock and in the report, and notes both arrival times.
+    fn settle(
+        &mut self,
+        clock: &mut arrive::Clock,
+        report: Option<&mut Report<'_>>,
+        what: ArrivalKind,
+        tick: u64,
+    ) -> Result<Option<arrive::Arrive>> {
+        let Some(arrive) = clock.arrive(what, tick) else {
+            return Ok(None);
+        };
+        if let Some(report) = report {
+            report.arrive(arrive.step, tick)?;
+        }
+        self.notes.push(format!(
+            "arrive step {} ({}): the run drew its first {} frame at {} s, the recording at {} s; later steps and \
+             frames follow from the run's (Q-1746)",
+            arrive.step + 1,
+            what.name(),
+            what.name(),
+            tick as f64 / self.rate,
+            arrive.t
+        ));
+        Ok(Some(arrive))
     }
 
     /// A character-select recording's character has arrived in the world at `t`: apply the start state and
@@ -1098,6 +1400,17 @@ fn apply_settings(store: &mut SettingsStore, settings: &BTreeMap<String, Value>)
         }
     }
     Ok(notes)
+}
+
+/// For a step whose control's window is closed, the rule by which the client last refused to open that window, if
+/// it did (REF-033).
+fn window_refusal(front: &FrontRuntime, reason: &str) -> String {
+    front
+        .capture_window_refusal
+        .as_ref()
+        .filter(|(window, _)| reason.starts_with(&format!("window {window:?} is closed")))
+        .map(|(_, rule)| format!(" (the client refused to open it: {rule})"))
+        .unwrap_or_default()
 }
 
 /// The visible registry windows drawn from a layout: the UI layer the report scores (REF-034).

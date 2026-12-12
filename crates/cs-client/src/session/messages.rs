@@ -316,6 +316,9 @@ pub enum ServerMessage {
         companion: Option<SpawnCompanion>,
         reach_radius: Option<f32>,
         arrival: Option<ArrivalKind>,
+        /// The entity's NPC type when its spawn assigned one other than its template's (Q-1749); npc and monster
+        /// kinds only.
+        npc_type: Option<u8>,
     },
     #[serde(skip_deserializing)]
     EntityDespawn {

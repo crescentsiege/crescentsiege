@@ -1,5 +1,6 @@
 //! REF-030–034 live play session recording, replay, and comparison.
 
+mod arrive;
 mod bots;
 pub(super) mod input;
 mod live;

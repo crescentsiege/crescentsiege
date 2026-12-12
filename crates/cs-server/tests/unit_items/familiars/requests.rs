@@ -275,3 +275,43 @@ async fn msg_092_a_dead_owner_may_dismiss_and_set_the_loot_filter_and_nothing_el
     drop(bot);
     world.end().await;
 }
+
+/// MSG-093 with MSG-097: a feed's reply waits for its `CompanionVitals`; inside the 250 ms window
+/// a second feed's reply waits for the window, and when the companion dies first, the reply is
+/// sent at the next tick without them.
+#[tokio::test]
+async fn msg_093_097_a_held_reply_is_released_when_its_companion_dies() {
+    let _timed = Timed::start("msg_093_097");
+    let world = start(&[("profile/rules/regen.luau", NO_REGEN)]).await;
+    let id = owner(
+        &world,
+        "Keeper",
+        GmLevel::Player,
+        holding(vec![worn(FAMILIAR, 600), instance(1, 4, FOOD, 603, 3)]),
+    )
+    .await;
+    record(&world, id, FAMILIAR, 1, "Swift", |record| record.satiety = 5_000).await;
+    let (mut bot, _, _) = world.join("Keeper", id).await;
+    let pet = summon(&mut bot, 1, 1).await;
+    ticks(&world, 10).await;
+    let fed = |seq: u16| move |message: &ServerMessage| matches!(message, ServerMessage::FamiliarFeedResult(result) if result.seq == seq);
+    bot.send(feed_of(2, FOOD)).unwrap();
+    ticks(&world, 1).await;
+    let seen = until(&mut bot, fed(2)).await;
+    assert!(
+        seen.iter()
+            .any(|message| matches!(message, ServerMessage::CompanionVitals(vitals) if vitals.id == pet.id)),
+        "{seen:#?}"
+    );
+    bot.send(feed_of(3, FOOD)).unwrap();
+    session_barrier(&mut bot, fed(3)).await;
+    run(&world, Command::Kill(pet.id)).await;
+    ticks(&world, 1).await;
+    let seen = until(&mut bot, fed(3)).await;
+    assert!(
+        matches!(seen.last(), Some(ServerMessage::FamiliarFeedResult(result)) if result.code == ItemCode::Ok),
+        "{seen:#?}"
+    );
+    drop(bot);
+    world.end().await;
+}

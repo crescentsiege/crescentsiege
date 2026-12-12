@@ -457,6 +457,267 @@ mod tests {
         )
     }
 
+    /// WLD-013: factor changes at different ticks keep their own ends. Factor 3 ended at tick 1
+    /// and factor 2 at tick 10; for inputs after a placement at tick 22 only factor 2 is within
+    /// `move.speed_grace`, so v is the run speed × 2 and two slack-sized steps in two ticks
+    /// break the sustained bound.
+    #[test]
+    fn wld_013_factor_changes_at_different_ticks_keep_their_own_ends() {
+        let mut settings = settings();
+        settings.jitter = 0.0;
+        let mut origin = Movement::new(0, at(0), SpeedHistory::new(3.0));
+        origin.set_factor(1, at(1), 2.0, &settings);
+        origin.set_factor(10, at(10), 1.0, &settings);
+        let mut movement = Movement::new(22, at(22), origin.into_speed());
+        // WLD-010 allows 4.5 × 0.05 × 1.2 + 0.5 = 0.77 m a tick with no carry left.
+        assert!(matches!(
+            report(&mut movement, &settings, 23, 1, MoveMode::Run, 0.76, false),
+            Outcome::Accepted
+        ));
+        // WLD-013: 1.52 m > 1.1 × (2 × 9 m/s × 0.05 s) + 0.5 = 1.49 m (factor 3 would allow 1.99).
+        let Outcome::Correct { refusal, .. } =
+            report(&mut movement, &settings, 24, 2, MoveMode::Run, 0.76, false)
+        else {
+            panic!("the second step breaks the sustained bound");
+        };
+        assert_eq!(refusal.reason, "sustained_speed");
+        // A step of exactly WLD-010's allowance is within it, so the sustained bound names it.
+        let Outcome::Correct { refusal, .. } = report(
+            &mut movement,
+            &settings,
+            24,
+            2,
+            MoveMode::Run,
+            refusal.allowed,
+            false,
+        ) else {
+            panic!("the step at the allowance still breaks the sustained bound");
+        };
+        assert_eq!(refusal.reason, "sustained_speed");
+    }
+
+    /// WLD-010: a report of exactly the allowed distance is accepted; only a longer one is
+    /// `too_far`.
+    #[test]
+    fn wld_010_a_report_of_exactly_the_allowed_distance_is_accepted() {
+        let settings = settings();
+        let fresh = || Movement::new(0, at(0), SpeedHistory::new(1.0));
+        let Outcome::Correct { refusal, .. } =
+            report(&mut fresh(), &settings, 2, 1, MoveMode::Run, 2.0, false)
+        else {
+            panic!("2 m in 0.1 s is too far");
+        };
+        assert_eq!(refusal.reason, "too_far");
+        let mut movement = fresh();
+        assert!(matches!(
+            report(
+                &mut movement,
+                &settings,
+                2,
+                1,
+                MoveMode::Run,
+                refusal.allowed,
+                false
+            ),
+            Outcome::Accepted
+        ));
+        // That move used its whole bound, so it leaves no carry: the next tick allows only
+        // 4.5 × 0.05 × 1.2 + 0.5 = 0.77 m.
+        let Outcome::Correct { refusal, .. } =
+            report(&mut movement, &settings, 3, 2, MoveMode::Run, 2.0, false)
+        else {
+            panic!("2 m in one tick is too far");
+        };
+        assert!((refusal.allowed - 0.77).abs() < 1e-9, "{refusal:?}");
+    }
+
+    /// WLD-013: an entry keeps the highest v of its tick's inputs. The first input of tick 22
+    /// still has the doubled factor that ended at tick 1 (within `move.speed_grace` of the
+    /// placement at tick 20), the second in the same tick no longer does; the entry keeps 9 m/s
+    /// for V, so its jitter term (0.25 s × 9 m/s) lets five 0.75 m steps through where 4.5 m/s
+    /// would stop the fifth.
+    #[test]
+    fn wld_013_an_entry_keeps_the_highest_speed_of_its_ticks_inputs() {
+        let settings = settings();
+        let mut origin = Movement::new(0, at(0), SpeedHistory::new(2.0));
+        origin.set_factor(1, at(1), 1.0, &settings);
+        let mut movement = Movement::new(20, at(20), origin.into_speed());
+        for (tick, seq, metres) in [(22, 1, 0.3), (22, 2, 0.1)] {
+            assert!(matches!(
+                report(&mut movement, &settings, tick, seq, MoveMode::Run, metres, false),
+                Outcome::Accepted
+            ));
+        }
+        assert_eq!(movement.entries.back().map(|entry| entry.max_speed), Some(9.0));
+        for n in 1..=5u16 {
+            let outcome = report(
+                &mut movement,
+                &settings,
+                22 + u64::from(n),
+                2 + n,
+                MoveMode::Run,
+                0.75,
+                false,
+            );
+            assert!(matches!(outcome, Outcome::Accepted), "step {n}");
+        }
+    }
+
+    /// FMS-031, WLD-010: the owner's current speed a companion keeps up with is the last accepted
+    /// input's mode speed × the current speed factor: 0 standing, 9 m/s running and 3 m/s
+    /// walking at factor 2.
+    #[test]
+    fn fms_031_current_speed_is_the_mode_speed_times_the_factor() {
+        let settings = settings();
+        let mut movement = Movement::new(0, at(0), SpeedHistory::new(2.0));
+        assert_eq!(movement.current_speed(&settings), 0.0);
+        for (tick, seq, mode, expected) in [(2, 1, MoveMode::Run, 9.0), (4, 2, MoveMode::Walk, 3.0)] {
+            assert!(matches!(
+                report(&mut movement, &settings, tick, seq, mode, 0.1, false),
+                Outcome::Accepted
+            ));
+            assert_eq!(movement.current_speed(&settings), expected, "{mode:?}");
+        }
+    }
+
+    /// WLD-012: a counted correction stays in the count for `move.suspect_window` (10 s): one
+    /// exactly 10 s after the first still makes two, one later than that starts again.
+    #[test]
+    fn wld_012_corrections_count_within_the_suspect_window() {
+        let mut settings = settings();
+        settings.suspect_count = 2;
+        assert_eq!(settings.suspect_window, 10.0);
+        for (second, suspect) in [(300, true), (301, false)] {
+            let mut movement = Movement::new(0, at(0), SpeedHistory::new(1.0));
+            assert!(matches!(
+                report(&mut movement, &settings, 100, 1, MoveMode::Run, 1000.0, false),
+                Outcome::Correct { suspect: false, .. }
+            ));
+            let outcome = report(&mut movement, &settings, second, 2, MoveMode::Run, 1000.0, false);
+            assert!(
+                matches!(outcome, Outcome::Correct { suspect: actual, .. } if actual == suspect),
+                "second correction at tick {second}"
+            );
+        }
+    }
+
+    /// WLD-013: the anchor is the latest entry at or before the current tick − `move.window`
+    /// (3 s), and older entries are dropped (at most window × tick rate + 2 are kept). An
+    /// allowance earned more than a window ago (a 2 s pause, then standing) no longer covers a
+    /// burst of slack-sized steps: the fourth 0.75 m step in four ticks breaks the bound.
+    #[test]
+    fn wld_013_the_anchor_follows_the_window() {
+        let settings = settings();
+        let mut movement = Movement::new(0, at(0), SpeedHistory::new(1.0));
+        let mut seq = 0;
+        let mut step = |movement: &mut Movement, tick: u64, mode, metres| {
+            seq += 1;
+            report(movement, &settings, tick, seq, mode, metres, false)
+        };
+        assert!(matches!(
+            step(&mut movement, 40, MoveMode::Run, 0.0),
+            Outcome::Accepted
+        ));
+        for tick in 41..=110 {
+            assert!(matches!(
+                step(&mut movement, tick, MoveMode::Stop, 0.0),
+                Outcome::Accepted
+            ));
+        }
+        assert!(movement.entries.len() <= 62, "{} entries", movement.entries.len());
+        for tick in 111..=113 {
+            assert!(
+                matches!(step(&mut movement, tick, MoveMode::Run, 0.75), Outcome::Accepted),
+                "tick {tick}"
+            );
+        }
+        // 3 m > 1.1 × (4 × 4.5 m/s × 0.05 s) + 0.25 s × 4.5 m/s + 0.5 m = 2.615 m.
+        let Outcome::Correct { refusal, .. } = step(&mut movement, 114, MoveMode::Run, 0.75) else {
+            panic!("the fourth step breaks the sustained bound");
+        };
+        assert_eq!(refusal.reason, "sustained_speed");
+    }
+
+    /// WLD-010, ZON-102 (Q-1071, Q-1740): the walkability test may accept a fall only within
+    /// `move.fall_time` (default 3 s) of the last grounded input or placement, inclusive; with 0
+    /// there is no window at all, not even at the same server tick.
+    #[test]
+    fn wld_010_zon_102_the_fall_window_lasts_fall_time_after_the_last_grounded_input() {
+        let mut settings = settings();
+        assert_eq!(settings.fall_time, 3.0);
+        // Each input is applied in the air (walkable but not grounded); returns the window flag.
+        let airborne = |movement: &mut Movement, settings: &Settings, tick: u64, seq: u16| {
+            let input = MoveInput {
+                seq,
+                tick: 0,
+                position: [0.0; 3],
+                heading: 0.0,
+                mode: MoveMode::Stop,
+                speed: None,
+            };
+            let mut open = None;
+            let outcome = movement.apply(
+                Step {
+                    settings,
+                    tick,
+                    now: at(tick),
+                    hz: 20,
+                    input: &input,
+                    distance: 0.0,
+                    gm: false,
+                    locked: false,
+                },
+                |window| {
+                    open = Some(window);
+                    Some(false)
+                },
+            );
+            assert!(matches!(outcome, Outcome::Accepted));
+            open.unwrap()
+        };
+        let mut movement = Movement::new(100, at(100), SpeedHistory::new(1.0));
+        assert!(airborne(&mut movement, &settings, 102, 1));
+        assert!(
+            airborne(&mut movement, &settings, 160, 2),
+            "3 s after the placement"
+        );
+        assert!(!airborne(&mut movement, &settings, 161, 3), "past 3 s");
+        settings.fall_time = 0.0;
+        let mut movement = Movement::new(0, at(0), SpeedHistory::new(1.0));
+        assert!(!airborne(&mut movement, &settings, 2, 1));
+        // Q-1740: a fall time of 0 turns the window off, even at the tick of the placement.
+        let mut movement = Movement::new(0, at(0), SpeedHistory::new(1.0));
+        assert!(
+            !airborne(&mut movement, &settings, 0, 1),
+            "the same tick as the placement"
+        );
+    }
+
+    /// WLD-010: a GM demoted below the GM level loses its speed factor at once, without the
+    /// speed grace or the carry of its earlier moves, and keeps its sequence order.
+    #[test]
+    fn wld_010_a_revoked_gm_speed_leaves_no_grace_and_keeps_the_sequence() {
+        let settings = settings();
+        let mut movement = Movement::new(0, at(0), SpeedHistory::new(10.0));
+        assert!(matches!(
+            report(&mut movement, &settings, 2, 5, MoveMode::Run, 4.0, false),
+            Outcome::Accepted
+        ));
+        movement.revoke_speed(3, at(3), 1.0);
+        assert!(matches!(
+            report(&mut movement, &settings, 4, 5, MoveMode::Run, 0.0, false),
+            Outcome::Stale
+        ));
+        // One tick at run speed from the placement: 4.5 × 0.05 × 1.2 + 0.5 = 0.77 m.
+        let Outcome::Correct { refusal, .. } =
+            report(&mut movement, &settings, 4, 6, MoveMode::Run, 2.0, false)
+        else {
+            panic!("2 m in one tick is too far for factor 1");
+        };
+        assert_eq!(refusal.reason, "too_far");
+        assert!((refusal.allowed - 0.77).abs() < 1e-9, "{refusal:?}");
+    }
+
     /// Q-1560: each correction says why, with the distance the report was allowed, for the log.
     #[test]
     fn q_1560_corrections_carry_their_reason_and_allowance() {
@@ -498,6 +759,59 @@ mod tests {
             assert_eq!(refusal.reason, reason);
             assert!((refusal.allowed - allowed).abs() < 1e-9, "{refusal:?}");
         }
+    }
+
+    /// WLD-010, INP-003: a character is a GM for `move.gm_turbo` when its GM level is at least
+    /// `controls.gm_level` (default 1), and the turbo then multiplies the mode's speed.
+    #[test]
+    fn wld_010_inp_003_turbo_applies_from_the_gm_level() {
+        let settings = settings();
+        assert_eq!(settings.gm_level, 1);
+        assert!(!settings.gm(0));
+        assert!(settings.gm(1));
+        assert!(settings.gm(3));
+        let raised = Settings {
+            gm_level: 3,
+            ..settings.clone()
+        };
+        assert!(!raised.gm(2));
+        assert!(raised.gm(3));
+        // Ten run reports' worth in one: only a GM's turbo covers it.
+        let distance = settings.run * 0.1 * settings.turbo;
+        for (gm, accepted) in [(false, false), (true, true)] {
+            let mut movement = Movement::new(0, at(0), SpeedHistory::new(1.0));
+            let outcome = report(&mut movement, &settings, 2, 1, MoveMode::Run, distance, gm);
+            assert_eq!(matches!(outcome, Outcome::Accepted), accepted, "gm {gm}");
+        }
+    }
+
+    /// WLD-013: v's speed factor is the highest the character had from `move.speed_grace` before
+    /// the previous accepted input up to this one. A factor that ended exactly one grace before
+    /// an accepted input is still inside the window of the input after it.
+    #[test]
+    fn wld_013_a_factor_ending_one_grace_before_the_previous_input_still_counts() {
+        let mut settings = settings();
+        settings.jitter = 0.0;
+        assert_eq!(settings.speed_grace, 1.0);
+        let mut origin = Movement::new(0, at(0), SpeedHistory::new(2.0));
+        // The doubled factor ends at tick 1; tick 21 is one grace (20 ticks at 20 Hz) later.
+        origin.set_factor(1, at(1), 1.0, &settings);
+        let attempt = |distance| {
+            let mut movement = Movement::new(20, at(20), origin.speed.clone());
+            assert!(matches!(
+                report(&mut movement, &settings, 21, 1, MoveMode::Run, 0.0, false),
+                Outcome::Accepted
+            ));
+            match report(&mut movement, &settings, 41, 2, MoveMode::Run, distance, false) {
+                Outcome::Accepted => Ok(()),
+                Outcome::Correct { refusal, .. } => Err(refusal.reason),
+                Outcome::Stale => panic!("sequence 2 is newer"),
+            }
+        };
+        // WLD-010 allows 4.5 × 1 s × 1.2 + 0.27 carry + 0.5 = 6.17 m. With v at the doubled
+        // 9 m/s WLD-013 allows 1.1 × (0.45 + 9) + 0.5 = 10.9 m; at 4.5 m/s it would be 5.9 m.
+        assert_eq!(attempt(6.05), Ok(()));
+        assert_eq!(attempt(6.3), Err("too_far"));
     }
 
     /// WLD-010 (Q-1592): a lock refuses only inputs applied more than `move.speed_grace`

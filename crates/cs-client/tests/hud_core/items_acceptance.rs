@@ -531,6 +531,72 @@ fn t_iwn_05_warning_box_returns_on_entry_level_class_and_named_stat_changes() {
     assert_eq!(points_boxes(&session), 0);
 }
 
+/// The zero-points row as a box, as MAP-408 writes it (Q-1600).
+const POINTS_ROW: &str =
+    "{when='stat.national_points <= 0',text='items.points_box',box=true,zone_rule_not=true}";
+
+/// IWN-033: the entry test runs on the first world frame, before any input or interaction.
+#[test]
+fn iwn_033_entry_box_opens_on_the_first_world_frame_without_input() {
+    let source = warning_source(POINTS_ROW);
+    let script = WorldScript::new(OWN).at(0, spawn());
+    // Stops on the first frame whose screen is the world; nothing is queued after the start.
+    let session = Session::at_world(&source, script, "en", engine::profile_schema().unwrap());
+    assert_eq!(session.host.front.screen(), Screen::World);
+    assert_eq!(points_boxes(&session), 1);
+}
+
+/// IWN-033: once answered, the entry box stays closed on later frames until an event tests the row
+/// again; while it is open, later frames add no second box.
+#[test]
+fn iwn_033_entry_box_does_not_return_without_a_trigger() {
+    let source = warning_source(POINTS_ROW);
+    let script = reply(
+        WorldScript::new(OWN).at(0, spawn()),
+        1,
+        vec![level(OTHER, 9, None), stats(&[(1, 4)])],
+    );
+    let mut session = Session::new(&source, script);
+    session.advance(20);
+    assert_eq!(points_boxes(&session), 1);
+    assert_eq!(session.host.front.state().boxes.len(), 1);
+    answer_points_box(&mut session);
+    session.advance(20);
+    assert_eq!(points_boxes(&session), 0);
+    // Another player's level change and a stat the row does not name are no test.
+    session.trigger(1);
+    session.advance(20);
+    assert_eq!(points_boxes(&session), 0);
+}
+
+/// IWN-033: a `SelfStats` that changes the stat a row's `when` names tests the row again; one that
+/// repeats its value does not.
+#[test]
+fn iwn_033_self_stats_changing_the_named_stat_tests_the_row() {
+    let source = warning_source(POINTS_ROW);
+    let mut script = WorldScript::new(OWN).at(0, spawn());
+    for (action, messages) in [
+        (1, vec![stats(&[(6, 3)])]),
+        (2, vec![stats(&[(6, 0)])]),
+        (3, vec![stats(&[(6, 0)])]),
+    ] {
+        script = reply(script, action, messages);
+    }
+    let mut session = Session::new(&source, script);
+    answer_points_box(&mut session);
+    // The named stat changes, but the condition does not hold.
+    session.trigger(1);
+    assert_eq!(points_boxes(&session), 0);
+    // It changes back to 0: the row is tested and holds.
+    session.trigger(2);
+    assert_eq!(points_boxes(&session), 1);
+    answer_points_box(&mut session);
+    // The same value again is no change.
+    session.trigger(3);
+    session.advance(5);
+    assert_eq!(points_boxes(&session), 0);
+}
+
 #[test]
 fn t_iwn_05_warning_line_fires_again_on_each_qualifying_event() {
     let source = warning_source("{when='stat.free_stat_points > 0',text='items.stat_warning'}");

@@ -283,6 +283,53 @@ impl SqliteStorage {
         Ok(holdings)
     }
 
+    /// REF-020A's storage seed (Q-1726): the owner's whole storage, written over whatever it held.
+    pub(super) fn write_seeded_storage(
+        &self,
+        owner: StorageOwner,
+        slots: &[InventorySlot],
+        money: u64,
+    ) -> Result<(), StorageError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sqlite_err)?;
+        let exists: bool = match owner {
+            StorageOwner::Account(_, account) => tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM accounts WHERE id = ?1)",
+                [i64_from_u64(account.0, "storage account")?],
+                |row| row.get(0),
+            ),
+            StorageOwner::Character(character) => tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM characters WHERE id = ?1 AND deleted_at IS NULL)",
+                [i64_from_u64(character.0, "storage character")?],
+                |row| row.get(0),
+            ),
+        }
+        .map_err(map_sqlite_err)?;
+        if !exists {
+            return Err(StorageError::non_retryable("storage owner not found"));
+        }
+        // `write_storage` checks the revision a session read; a seed replaces whatever is there.
+        let (kind, world, id) = storage_key(owner)?;
+        let revision: i64 = tx
+            .query_row(
+                "SELECT revision FROM storage_money WHERE owner_kind = ?1 AND world = ?2 AND owner = ?3",
+                params![kind, world, id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_sqlite_err)?
+            .unwrap_or_default();
+        let holdings = ItemHoldings {
+            slots: slots.to_vec(),
+            money,
+            revision: u64_from_i64(revision, "storage revision")?,
+        };
+        write_storage(&tx, owner, &holdings)?;
+        tx.commit().map_err(map_sqlite_err)
+    }
+
     pub(super) fn read_service_secret(
         &self,
         account: AccountId,

@@ -312,6 +312,29 @@ struct Sample<'a> {
     masks: Vec<(Rect, Option<&'a str>)>,
     reference: Option<(RgbaImage, bool)>,
     best: Option<Candidate>,
+    /// REF-033 (Q-1746): the `arrive` step whose run arrival this frame's time counts from.
+    anchor: Option<usize>,
+    /// REF-034 (Q-1746): the `arrive` step a motion frame before it waits for; it is compared with the run's last
+    /// frame before its own arrival.
+    waiting: Option<usize>,
+}
+
+/// The run's last frame while it waits for an arrival a motion checkpoint spans (Q-1746).
+struct Held {
+    tick: u64,
+    image: RgbaImage,
+    categories: Option<CategoryImage>,
+    windows: Vec<Window>,
+    vary: Vec<Rect>,
+}
+
+/// REF-034 (Q-1746): the recorded frames of a motion checkpoint that show the wait for an arrival.
+#[derive(Serialize)]
+struct Waiting {
+    recorded_from: f64,
+    recorded_to: f64,
+    run_time: f64,
+    note: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -333,6 +356,8 @@ struct CheckpointReport<'a> {
     skipped_frames: BTreeMap<String, String>,
     status: &'static str,
     reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    waiting: Option<Waiting>,
 }
 
 #[derive(Serialize)]
@@ -368,6 +393,12 @@ pub(super) struct Report<'a> {
     checkpoints: Vec<CheckpointReport<'a>>,
     steps: BTreeMap<usize, u64>,
     events: BTreeMap<Event, u64>,
+    /// The `arrive` steps (REF-030), and the run's arrival tick for each reached.
+    arrives: Vec<usize>,
+    arrivals: BTreeMap<usize, u64>,
+    /// The `arrive` steps motion checkpoints span, with each checkpoint.
+    spans: BTreeSet<(usize, usize)>,
+    held: Option<Held>,
 }
 
 impl<'a> Report<'a> {
@@ -386,6 +417,16 @@ impl<'a> Report<'a> {
             checkpoints: vec![],
             steps: BTreeMap::new(),
             events: BTreeMap::from([(Event::Launch, 0)]),
+            arrives: recording
+                .steps
+                .iter()
+                .enumerate()
+                .filter(|(_, step)| matches!(step.action, model::Action::Arrive { .. }))
+                .map(|(index, _)| index)
+                .collect(),
+            arrivals: BTreeMap::new(),
+            spans: BTreeSet::new(),
+            held: None,
         };
         for (index, checkpoint) in recording.checkpoints.iter().enumerate() {
             if checkpoint.kind == Kind::Motion {
@@ -408,6 +449,7 @@ impl<'a> Report<'a> {
                 skipped_frames: BTreeMap::new(),
                 status: "pending",
                 reason: None,
+                waiting: None,
             });
             for frame in model::reference_frames(&recording.frames, checkpoint)? {
                 if let Some(milestone) = recording
@@ -421,15 +463,26 @@ impl<'a> Report<'a> {
                     }
                     continue;
                 }
+                let align = recording.alignment(checkpoint, &frame.file);
+                let (anchor, waiting) = if align.is_none_or(|align| align.event == Event::Action) {
+                    arrival_clock(recording, checkpoint, frame)
+                } else {
+                    (None, None)
+                };
+                if let Some(step) = waiting {
+                    report.spans.insert((step, index));
+                }
                 report.pending.insert(report.samples.len());
                 report.samples.push(Sample {
                     checkpoint: index,
                     frame,
-                    align: recording.alignment(checkpoint, &frame.file),
+                    align,
                     masks: recording.masks(checkpoint, frame),
                     range: None,
                     reference: None,
                     best: None,
+                    anchor,
+                    waiting,
                 });
             }
         }
@@ -453,10 +506,15 @@ impl<'a> Report<'a> {
             .filter_map(|&id| {
                 let sample = self.samples.get(id)?;
                 let checkpoint = self.recording.checkpoints.get(sample.checkpoint)?;
+                // Q-1746: a frame waiting for an arrival is compared when the run arrives.
+                if sample.waiting.is_some() {
+                    return None;
+                }
                 let origin = match sample.align.map(|align| &align.event) {
-                    Some(Event::Action) | None => match checkpoint.cause {
-                        Some(step) => self.steps.get(&step).copied(),
-                        None => Some(0),
+                    Some(Event::Action) | None => match (sample.anchor, checkpoint.cause) {
+                        (Some(arrive), _) => self.arrivals.get(&arrive).copied(),
+                        (None, Some(step)) => self.steps.get(&step).copied(),
+                        (None, None) => Some(0),
                     },
                     Some(event) => self.events.get(event).copied(),
                 }?;
@@ -470,8 +528,9 @@ impl<'a> Report<'a> {
                 .checkpoints
                 .get(sample.checkpoint)
                 .ok_or("missing report checkpoint")?;
-            let cause_time = checkpoint
-                .cause
+            let cause_time = sample
+                .anchor
+                .or(checkpoint.cause)
                 .and_then(|i| self.recording.steps.get(i))
                 .map_or(0.0, |step| step.t);
             let interval = alignment(
@@ -494,7 +553,119 @@ impl<'a> Report<'a> {
             self.pending.remove(&id);
         }
         self.active.extend(self.due.remove(&tick).into_iter().flatten());
-        Ok(!self.active.is_empty() || self.motion.iter().any(|(range, _)| range.contains(&tick)))
+        Ok(!self.active.is_empty()
+            || self.motion.iter().any(|(range, _)| range.contains(&tick))
+            || self.holding())
+    }
+
+    /// Whether the run's frames are kept while the replay waits for an arrival a motion checkpoint spans: from that
+    /// checkpoint's step on, its last one before the arrival is compared with the frames that wait (Q-1746).
+    fn holding(&self) -> bool {
+        let Some(&next) = self.arrives.iter().find(|step| !self.arrivals.contains_key(step)) else {
+            return false;
+        };
+        self.spans.iter().any(|&(step, checkpoint)| {
+            step == next
+                && self
+                    .recording
+                    .checkpoints
+                    .get(checkpoint)
+                    .is_some_and(|checkpoint| {
+                        checkpoint
+                            .cause
+                            .is_none_or(|cause| self.steps.contains_key(&cause))
+                    })
+        })
+    }
+
+    /// REF-033 (Q-1746): the run drew its own first world or zone frame for the `arrive` step `step` at `tick`. The
+    /// frames timed after the step now count from `tick`; the motion frames that wait for it are compared with the
+    /// run's last frame before it (or, when the run drew none while waiting, with this one), and each such checkpoint
+    /// notes the span.
+    pub fn arrive(&mut self, step: usize, tick: u64) -> Result<()> {
+        self.arrivals.insert(step, tick);
+        let t = self.recording.steps.get(step).map_or(0.0, |step| step.t);
+        let held = self.held.take();
+        let waiting: Vec<_> = self
+            .pending
+            .iter()
+            .copied()
+            .filter(|&id| {
+                self.samples
+                    .get(id)
+                    .is_some_and(|sample| sample.waiting == Some(step))
+            })
+            .collect();
+        let mut spans = BTreeMap::<usize, (f64, f64)>::new();
+        for id in waiting {
+            self.pending.remove(&id);
+            let sample = self.samples.get_mut(id).ok_or("missing waiting report sample")?;
+            let span = spans
+                .entry(sample.checkpoint)
+                .or_insert((sample.frame.t, sample.frame.t));
+            *span = (span.0.min(sample.frame.t), span.1.max(sample.frame.t));
+            match &held {
+                Some(held) => {
+                    sample.range = Some(held.tick..=held.tick);
+                    self.compare(
+                        id,
+                        held.tick,
+                        &held.image,
+                        held.categories.as_ref(),
+                        &held.windows,
+                        &held.vary,
+                    )?;
+                }
+                None => {
+                    sample.range = Some(tick..=tick);
+                    self.due.entry(tick).or_default().push(id);
+                }
+            }
+        }
+        let what = match self.recording.steps.get(step).map(|step| &step.action) {
+            Some(model::Action::Arrive { what }) => what.name(),
+            _ => "world",
+        };
+        for (checkpoint, (from, to)) in spans {
+            let (run_tick, compared) = match &held {
+                Some(held) => (held.tick, "the run's last frame before its own arrival"),
+                None => (tick, "the run's arrival frame, as it drew none while waiting"),
+            };
+            let run_time = run_tick as f64 / self.rate;
+            let entry = self
+                .checkpoints
+                .get_mut(checkpoint)
+                .ok_or("missing waiting checkpoint")?;
+            entry.waiting = Some(Waiting {
+                recorded_from: from,
+                recorded_to: to,
+                run_time,
+                note: format!(
+                    "recorded frames from {from} s to {to} s wait for the {what} arrival at {t} s (step {}); \
+                     compared with {compared}, at {run_time} s (Q-1746)",
+                    step + 1
+                ),
+            });
+        }
+        // The run frames written for motion checkpoints follow the arrival too.
+        for (range, name) in &mut self.motion {
+            let Some(checkpoint) = self.recording.checkpoints.iter().find(|c| c.name == *name) else {
+                continue;
+            };
+            let end = checkpoint.t + checkpoint.settle;
+            if end < t {
+                continue;
+            }
+            let shifted = |time: f64| tick as f64 + (time - t) * self.rate;
+            // A checkpoint spanning the arrival keeps its frames from its start or the arrival, whichever is first.
+            let start = if checkpoint.t >= t {
+                (shifted(checkpoint.t) - 1e-6).ceil() as u64
+            } else {
+                (*range.start()).min(tick)
+            };
+            *range = start..=((shifted(end) + 1e-6).floor() as u64).max(start);
+        }
+        Ok(())
     }
 
     pub fn has_scheduled_frames(&self) -> bool {
@@ -517,7 +688,7 @@ impl<'a> Report<'a> {
     }
 
     pub fn wants_categories(&self) -> bool {
-        !self.active.is_empty() && self.recording.manifest.session.start.compare.is_none()
+        (!self.active.is_empty() || self.holding()) && self.recording.manifest.session.start.compare.is_none()
     }
 
     pub fn frame(
@@ -528,6 +699,15 @@ impl<'a> Report<'a> {
         windows: &[Window],
         vary: &[Rect],
     ) -> Result<()> {
+        if self.holding() {
+            self.held = Some(Held {
+                tick,
+                image: image.clone(),
+                categories: categories.cloned(),
+                windows: windows.to_vec(),
+                vary: vary.to_vec(),
+            });
+        }
         for (_, checkpoint) in self.motion.iter().filter(|(range, _)| range.contains(&tick)) {
             let path = self
                 .out
@@ -537,96 +717,8 @@ impl<'a> Report<'a> {
             images::write_png(&path, image)?;
         }
         let mut done = vec![];
-        for &id in &self.active {
-            let sample = self.samples.get_mut(id).ok_or("missing due report sample")?;
-            let source = self.recording.folder.join(&sample.frame.file);
-            if sample.reference.is_none() {
-                sample.reference = Some(images::read_png(&source).map_err(|error| {
-                    format!("could not read session frame {}: {error}", source.display())
-                })?);
-            }
-            let (reference, alpha) = sample.reference.as_ref().ok_or("missing reference frame")?;
-            let mut actual = image.clone();
-            if !alpha {
-                images::drop_alpha(&mut actual);
-            }
-            let mut masks: Vec<_> = sample.masks.iter().map(|&(rect, _)| rect).collect();
-            masks.extend(vary.iter().copied());
-            if self.recording.manifest.session.start.compare.is_some() {
-                masks.extend(world_masks([reference.width, reference.height], windows));
-            }
-            let (total, regions) = score(reference, &actual, categories, &masks, windows, &self.tolerance)?;
-            let checkpoint = self
-                .checkpoints
-                .get(sample.checkpoint)
-                .ok_or("missing due checkpoint")?;
-            let artifacts = if checkpoint.kind == "motion" {
-                format!("frame-{id:05}")
-            } else {
-                ".".into()
-            };
-            let compared = Compared {
-                file: sample.frame.file.clone(),
-                stock_time: sample.frame.t,
-                run_time: tick as f64 / self.rate,
-                windows: windows.to_vec(),
-                masks: masks.iter().map(|mask| mask.0).collect(),
-                mask_reasons: sample
-                    .masks
-                    .iter()
-                    .filter_map(|&(rect, reason)| {
-                        Some(MaskReason {
-                            rect: rect.0,
-                            reason: reason?.into(),
-                        })
-                    })
-                    .chain(vary.iter().map(|rect| MaskReason {
-                        rect: rect.0,
-                        reason: VITALS_VARY.into(),
-                    }))
-                    .collect(),
-                artifacts,
-                total,
-                regions,
-            };
-            let mut candidate = Candidate {
-                compared,
-                image: actual,
-                categories: None,
-            };
-            if sample
-                .best
-                .as_ref()
-                .is_none_or(|best| candidate.rank() < best.rank())
-            {
-                candidate.categories = categories.cloned();
-                sample.best = Some(candidate);
-            }
-            if sample.range.as_ref().is_some_and(|range| *range.end() == tick) {
-                let checkpoint = self
-                    .checkpoints
-                    .get_mut(sample.checkpoint)
-                    .ok_or("missing due checkpoint")?;
-                let best = sample.best.take().ok_or("no aligned frames")?;
-                let out = self.out.join(checkpoint.name);
-                let out = if checkpoint.kind == "motion" {
-                    out.join(&best.compared.artifacts)
-                } else {
-                    out
-                };
-                let masks: Vec<_> = best.compared.masks.iter().copied().map(Rect).collect();
-                images::write_artifacts(&out, &source, reference, &best.image, &masks).map_err(|error| {
-                    format!("could not write session artifacts in {}: {error}", out.display())
-                })?;
-                write_categories(
-                    &out,
-                    &best.image,
-                    best.categories.as_ref(),
-                    &masks,
-                    &best.compared.windows,
-                )?;
-                sample.reference = None;
-                checkpoint.frames.push(best.compared);
+        for id in self.active.iter().copied().collect::<Vec<_>>() {
+            if self.compare(id, tick, image, categories, windows, vary)? {
                 done.push(id);
             }
         }
@@ -634,6 +726,112 @@ impl<'a> Report<'a> {
             self.active.remove(&id);
         }
         Ok(())
+    }
+
+    /// Compares sample `id` with the run's frame at `tick`, keeping the best; at the end of its range writes its
+    /// artifacts and returns `true`.
+    fn compare(
+        &mut self,
+        id: usize,
+        tick: u64,
+        image: &RgbaImage,
+        categories: Option<&CategoryImage>,
+        windows: &[Window],
+        vary: &[Rect],
+    ) -> Result<bool> {
+        let sample = self.samples.get_mut(id).ok_or("missing due report sample")?;
+        let source = self.recording.folder.join(&sample.frame.file);
+        if sample.reference.is_none() {
+            sample.reference =
+                Some(images::read_png(&source).map_err(|error| {
+                    format!("could not read session frame {}: {error}", source.display())
+                })?);
+        }
+        let (reference, alpha) = sample.reference.as_ref().ok_or("missing reference frame")?;
+        let mut actual = image.clone();
+        if !alpha {
+            images::drop_alpha(&mut actual);
+        }
+        let mut masks: Vec<_> = sample.masks.iter().map(|&(rect, _)| rect).collect();
+        masks.extend(vary.iter().copied());
+        if self.recording.manifest.session.start.compare.is_some() {
+            masks.extend(world_masks([reference.width, reference.height], windows));
+        }
+        let (total, regions) = score(reference, &actual, categories, &masks, windows, &self.tolerance)?;
+        let checkpoint = self
+            .checkpoints
+            .get(sample.checkpoint)
+            .ok_or("missing due checkpoint")?;
+        let artifacts = if checkpoint.kind == "motion" {
+            format!("frame-{id:05}")
+        } else {
+            ".".into()
+        };
+        let compared = Compared {
+            file: sample.frame.file.clone(),
+            stock_time: sample.frame.t,
+            run_time: tick as f64 / self.rate,
+            windows: windows.to_vec(),
+            masks: masks.iter().map(|mask| mask.0).collect(),
+            mask_reasons: sample
+                .masks
+                .iter()
+                .filter_map(|&(rect, reason)| {
+                    Some(MaskReason {
+                        rect: rect.0,
+                        reason: reason?.into(),
+                    })
+                })
+                .chain(vary.iter().map(|rect| MaskReason {
+                    rect: rect.0,
+                    reason: VITALS_VARY.into(),
+                }))
+                .collect(),
+            artifacts,
+            total,
+            regions,
+        };
+        let mut candidate = Candidate {
+            compared,
+            image: actual,
+            categories: None,
+        };
+        if sample
+            .best
+            .as_ref()
+            .is_none_or(|best| candidate.rank() < best.rank())
+        {
+            candidate.categories = categories.cloned();
+            sample.best = Some(candidate);
+        }
+        if sample.range.as_ref().is_some_and(|range| *range.end() == tick) {
+            let checkpoint = self
+                .checkpoints
+                .get_mut(sample.checkpoint)
+                .ok_or("missing due checkpoint")?;
+            let best = sample.best.take().ok_or("no aligned frames")?;
+            let out = self.out.join(checkpoint.name);
+            let out = if checkpoint.kind == "motion" {
+                out.join(&best.compared.artifacts)
+            } else {
+                out
+            };
+            let masks: Vec<_> = best.compared.masks.iter().copied().map(Rect).collect();
+            images::write_artifacts(&out, &source, reference, &best.image, &masks).map_err(|error| {
+                format!("could not write session artifacts in {}: {error}", out.display())
+            })?;
+            write_categories(
+                &out,
+                &best.image,
+                best.categories.as_ref(),
+                &masks,
+                &best.compared.windows,
+            )?;
+            sample.reference = None;
+            checkpoint.frames.push(best.compared);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub fn finish(mut self, notes: &[String], interruption: Option<&str>) -> Result<bool> {
@@ -719,6 +917,38 @@ impl<'a> Report<'a> {
         )?;
         Ok(passed)
     }
+}
+
+/// REF-033 and REF-034 (Q-1746): for a frame on the session's clock, the `arrive` step its time counts from (the
+/// last one after its checkpoint's step and at or before its time), or, for a motion frame before an arrival its
+/// checkpoint spans, the `arrive` step it waits for.
+fn arrival_clock(
+    recording: &Recording,
+    checkpoint: &Checkpoint,
+    frame: &Frame,
+) -> (Option<usize>, Option<usize>) {
+    let time = match checkpoint.kind {
+        Kind::Still => checkpoint.t + checkpoint.settle,
+        Kind::Motion => frame.t.max(checkpoint.t),
+    };
+    let arrives = recording
+        .steps
+        .iter()
+        .enumerate()
+        .filter(|(_, step)| matches!(step.action, model::Action::Arrive { .. }));
+    let end = checkpoint.t + checkpoint.settle;
+    if checkpoint.kind == Kind::Motion
+        && let Some((step, _)) = arrives
+            .clone()
+            .find(|(_, step)| time < step.t && checkpoint.t < step.t && step.t <= end)
+    {
+        return (None, Some(step));
+    }
+    let anchor = arrives
+        .rev()
+        .find(|&(index, step)| checkpoint.cause.is_none_or(|cause| index > cause) && step.t <= time)
+        .map(|(index, _)| index);
+    (anchor, None)
 }
 
 fn alignment(
@@ -924,5 +1154,118 @@ mod tests {
         let states = run(&aligned);
         assert_eq!(ticks(&states, (true, false)), (30..40).collect::<Vec<_>>());
         assert!(ticks(&states, (true, true)).is_empty());
+    }
+
+    /// REF-033 and REF-034 (Q-1746): in a motion checkpoint spanning an `arrive` step, the recorded frames before
+    /// its `t` are compared with the run's last frame before its own arrival and noted as waiting; the frames from
+    /// `t` on, and later checkpoints, count from the run's arrival.
+    #[test]
+    fn q1746_motion_checkpoint_across_an_arrival_waits_then_aligns() {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
+        fs::create_dir_all(dir.join("frames")).unwrap();
+        fs::write(
+            dir.join("capture.toml"),
+            "id = \"synthetic\"\nkind = \"session\"\n[session]\nrate = 20\nsteps = \"steps.toml\"\n\
+             video = \"frames/frame-%05d.png\"\n[session.start]\n\
+             character = { race = 1, class = 1, level = 1, zone = 1, position = [5, 0, 5], heading = 0 }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("steps.toml"),
+            "[[step]]\nt = 0.1\naction = 'key'\nname = 'Return'\n\
+             [[step]]\nt = 4.8\naction = 'mark'\nname = 'login'\nkind = 'motion'\nsettle = 0.4\n\
+             [[step]]\nt = 5.0\naction = 'arrive'\nwhat = 'world'\n\
+             [[step]]\nt = 6.0\naction = 'mark'\nname = 'after'\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("checkpoints.csv"),
+            "name,t,frame,kind,settle,draw_rate\nlogin,4.8,96,motion,0.4,20\nafter,6.0,120,still,0,20\n",
+        )
+        .unwrap();
+        let mut csv = String::from("file,t\n");
+        for t in [4.8, 4.9, 5.0, 5.1, 5.2, 6.0] {
+            let file = format!("frames/frame-{:05}.png", (t * 20.0_f64).round() as u32);
+            csv += &format!("{file},{t}\n");
+            image::RgbaImage::from_pixel(4, 2, image::Rgba([0, 0, 0, 255]))
+                .save(dir.join(file))
+                .unwrap();
+        }
+        fs::write(dir.join("frames.csv"), csv).unwrap();
+        fs::write(dir.join("traffic.csv"), "t,direction,message,fields,bundled\n").unwrap();
+        let recording = Recording::read(dir, false).unwrap();
+
+        // `key` and `arrival` are the ticks at which the run plays the key and draws its first world frame.
+        let replay = |key: Option<u64>, arrival: u64| {
+            let out = tempfile::tempdir().unwrap();
+            let mut report = Report::new(&recording, out.path()).unwrap();
+            for tick in 0..80 {
+                if Some(tick) == key {
+                    report.action(0, tick);
+                }
+                if tick == arrival {
+                    report.arrive(2, tick).unwrap();
+                }
+                if report.observe("world", &[], tick).unwrap() {
+                    let image = RgbaImage {
+                        width: 4,
+                        height: 2,
+                        rgba: [0, 0, 0, 255].repeat(8),
+                    };
+                    report.frame(tick, &image, None, &[], &[]).unwrap();
+                }
+            }
+            assert!(report.finish(&[], None).unwrap());
+            let summary: serde_json::Value =
+                serde_json::from_slice(&fs::read(out.path().join("summary.json")).unwrap()).unwrap();
+            let checkpoints = summary["checkpoints"].as_array().unwrap().clone();
+            let times: Vec<Vec<(f64, f64)>> = checkpoints
+                .iter()
+                .map(|checkpoint| {
+                    checkpoint["frames"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|frame| {
+                            let time = |key: &str| (frame[key].as_f64().unwrap() * 1e6).round() / 1e6;
+                            (time("stock_time"), time("run_time"))
+                        })
+                        .collect()
+                })
+                .collect();
+            (checkpoints, times)
+        };
+
+        // The run plays the key at tick 3 and arrives at tick 12 (0.6 s), long before the recording's 5 s.
+        let (checkpoints, times) = replay(Some(3), 12);
+        assert_eq!(
+            times[0],
+            [(4.8, 0.55), (4.9, 0.55), (5.0, 0.6), (5.1, 0.7), (5.2, 0.8)]
+        );
+        assert_eq!(times[1], [(6.0, 1.6)]);
+        let waiting = &checkpoints[0]["waiting"];
+        assert_eq!(
+            (waiting["recorded_from"].as_f64(), waiting["recorded_to"].as_f64()),
+            (Some(4.8), Some(4.9)),
+            "{waiting}"
+        );
+        assert_eq!(waiting["run_time"].as_f64(), Some(0.55));
+        let note = waiting["note"].as_str().unwrap();
+        assert!(
+            note.contains("from 4.8 s to 4.9 s wait for the world arrival at 5 s (step 3)"),
+            "{note}"
+        );
+        assert!(checkpoints[1]["waiting"].is_null());
+
+        // A run that drew nothing before its arrival compares the waiting frames with its arrival frame.
+        let (checkpoints, times) = replay(None, 0);
+        assert_eq!(
+            times[0],
+            [(4.8, 0.0), (4.9, 0.0), (5.0, 0.0), (5.1, 0.1), (5.2, 0.2)]
+        );
+        assert_eq!(times[1], [(6.0, 1.0)]);
+        let note = checkpoints[0]["waiting"]["note"].as_str().unwrap();
+        assert!(note.contains("the run's arrival frame"), "{note}");
     }
 }

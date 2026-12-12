@@ -369,6 +369,7 @@ fn spawn() -> ServerMessage {
         companion: None,
         reach_radius: None,
         arrival: None,
+        npc_type: None,
     }
 }
 
@@ -1539,6 +1540,317 @@ top_notice.hold = 0.2
     session.trigger(42);
     session.advance(5);
     assert!(inks(&draw(&mut session), 0x2468ac).next().is_some());
+}
+
+/// The colour of `text_notice`'s design-time text in [designed_notice_source].
+const LAYOUT_INK: u32 = 0x13579b;
+const NOTICE_INK: u32 = 0x2468ac;
+
+/// A notice profile whose `text_notice` carries design-time text in [LAYOUT_INK].
+fn designed_notice_source(extra: &str) -> MemorySource {
+    let source = notice_source(&format!(
+        "notices.placement = {{ show = 'top', queue = 0, colour = 0xff{NOTICE_INK:06x} }}\ntop_notice.fade = 0.0\n{extra}"
+    ));
+    let asset = "ui/hud/top_notice.cslayout";
+    let bytes = cs_profile::ProfileSource::read(&source, asset, cs_profile::MAX_FILE_BYTES).unwrap();
+    let mut layout = cs_formats::layout::read(&bytes).unwrap();
+    let label = layout
+        .root
+        .children
+        .iter_mut()
+        .find(|node| node.id == "text_notice")
+        .unwrap();
+    let cs_formats::layout::NodeKind::Text(spec) = &mut label.kind else {
+        panic!("text_notice is a text control");
+    };
+    spec.text = Some(cs_formats::layout::TextValue::Literal("Design caption".into()));
+    spec.colour = 0xff00_0000 | LAYOUT_INK;
+    source.with(asset, cs_formats::layout::write(&layout).unwrap())
+}
+
+#[test]
+fn hud_136_top_notice_strip_stays_hidden_and_blank_without_a_notice() {
+    let source = designed_notice_source("");
+    let script = reply(
+        WorldScript::new(OWN),
+        40,
+        vec![
+            ServerMessage::GmResult {
+                ok: true,
+                text: "time set to 19 hours".into(),
+            },
+            ServerMessage::TimeOfDay {
+                time: 1000,
+                year: 1,
+                month: 1,
+                day: 1,
+                weather: 0,
+                intensity: 0,
+            },
+        ],
+    );
+    let script = reply(script, 41, vec![literal_notice("placement", "READY")]);
+    let mut session = Session::new(&source, script);
+    // A GM result and a time change carry no notice.
+    session.trigger(40);
+    session.advance(2);
+    assert!(!session.window("top_notice").visible());
+
+    // Shown by anything but a notice, the strip draws none of its layout text and hides again.
+    let strip = session.front().ui.windows.named_window("top_notice").unwrap();
+    session.front().ui.windows.show(strip, true);
+    assert_eq!(inks(&draw(&mut session), LAYOUT_INK).count(), 0);
+    session.advance(1);
+    assert!(!session.window("top_notice").visible());
+
+    // A notice opens it with that notice's text alone.
+    session.trigger(41);
+    session.advance(1);
+    assert!(session.window("top_notice").visible());
+    let list = draw(&mut session);
+    assert!(inks(&list, NOTICE_INK).count() > 0);
+    assert_eq!(inks(&list, LAYOUT_INK).count(), 0);
+}
+
+#[test]
+fn uis_023_hide_all_restore_keeps_the_empty_top_notice_strip_hidden() {
+    let source = designed_notice_source("")
+        .with(
+            cs_profile::MANIFEST_ID,
+            "name = 'test-hud'\nversion = '1.0.0'\nprofile_api = '1.2'\n[parts]\nvalues = ['hud', 'effects', 'zone', 'ui']\n",
+        )
+        .with(
+            "profile/ui.toml",
+            "hide_all.restore = [{ window = 'top_notice' }, { window = 'hp_bar' }]\n",
+        )
+        .with(
+            cs_profile::engine::controls::BINDINGS_FILE,
+            "[[bind]]\naction = 'hide_all'\nkeys = ['ShiftLeft+KeyC']\n",
+        );
+    let mut session = Session::new(&source, WorldScript::new(OWN));
+    let chord = |session: &mut Session, state| {
+        for code in [KeyCode::ShiftLeft, KeyCode::KeyC] {
+            session.front().queue_input(InputEvent::Key(KeyEvent {
+                physical: PhysicalKey::Code(code),
+                logical: if code == KeyCode::KeyC {
+                    LogicalKey::Character("C".into())
+                } else {
+                    LogicalKey::Named(NamedKey::Shift)
+                },
+                location: Default::default(),
+                state,
+                repeat: false,
+                synthetic: false,
+            }));
+        }
+        session.advance(1);
+    };
+    assert!(!session.window("top_notice").visible());
+    chord(&mut session, ButtonState::Pressed);
+    assert!(session.front().input.hud_hidden());
+    assert!(!session.window("hp_bar").visible());
+    chord(&mut session, ButtonState::Released);
+    chord(&mut session, ButtonState::Pressed);
+    // The restore shows the listed `hp_bar`, but the strip's behaviour keeps it hidden with no notice.
+    assert!(!session.front().input.hud_hidden());
+    assert!(session.window("hp_bar").visible());
+    assert!(!session.window("top_notice").visible());
+    assert_eq!(inks(&draw(&mut session), LAYOUT_INK).count(), 0);
+    chord(&mut session, ButtonState::Released);
+    assert!(!session.window("top_notice").visible());
+}
+
+/// Design-time text colours of [runtime_text_source]'s `notice` window.
+const TIP_INK: u32 = 0x1a2b3c;
+const HEADING_INK: u32 = 0x2b3c4d;
+const CAPTION_INK: u32 = 0x3c4d5e;
+const EVENT_INK: u32 = 0x4d5e6f;
+
+/// A `notice` window (HLP-050) whose bound `txt_tip` and `txt_event`, the heading `txt_event_heading` and an unbound
+/// label `str_caption` all carry design-time text, each in its own colour.
+fn runtime_text_source() -> MemorySource {
+    use cs_formats::layout::{NodeKind, TextValue};
+    let mut layout = cs_formats::layout::read(
+        b"format = 1\ndesign_size = [800, 600]\n[root]\nkind = 'window'\nrect = [100, 100, 500, 300]\n\
+          [[root.children]]\nkind = 'text'\nid = 'txt_tip'\nrect = [0, 0, 400, 30]\nfont = { role = 'ui', size = 12 }\n\
+          [[root.children]]\nkind = 'text'\nid = 'txt_event_heading'\nrect = [0, 40, 400, 70]\nfont = { role = 'ui', size = 12 }\n\
+          [[root.children]]\nkind = 'text'\nid = 'str_caption'\nrect = [0, 80, 400, 110]\nfont = { role = 'ui', size = 12 }\n\
+          [[root.children]]\nkind = 'text'\nid = 'txt_event'\nrect = [0, 120, 400, 150]\nfont = { role = 'ui', size = 12 }\n",
+    )
+    .unwrap();
+    for (node, (caption, ink)) in layout.root.children.iter_mut().zip([
+        ("Design tip", TIP_INK),
+        ("Design heading", HEADING_INK),
+        ("Design caption", CAPTION_INK),
+        ("Design event", EVENT_INK),
+    ]) {
+        let NodeKind::Text(spec) = &mut node.kind else {
+            panic!("{} is a text control", node.id);
+        };
+        spec.text = Some(TextValue::Literal(caption.into()));
+        spec.colour = 0xff00_0000 | ink;
+    }
+    notice_source("").with(
+        "ui/hud/notice.cslayout",
+        cs_formats::layout::write(&layout).unwrap(),
+    )
+}
+
+#[test]
+fn uis_023_bound_text_starts_blank_and_static_labels_keep_their_layout_text() {
+    let script = reply(
+        WorldScript::new(OWN),
+        40,
+        vec![ServerMessage::NoticeLines {
+            lines: vec!["Opening line".into(), "#Event line".into()],
+        }],
+    );
+    let mut session = Session::new(&runtime_text_source(), script);
+    let notice = session.front().ui.windows.named_window("notice").unwrap();
+    session.front().ui.windows.show(notice, true);
+    let shown = draw(&mut session);
+    // `txt_tip` and `txt_event` are filled at run time: blank until their behaviour sets text.
+    assert_eq!(inks(&shown, TIP_INK).count(), 0);
+    assert_eq!(inks(&shown, EVENT_INK).count(), 0);
+    // HLP-052 keeps the heading's layout text; the unbound label is the layout's own.
+    assert!(inks(&shown, HEADING_INK).count() > 0);
+    assert!(inks(&shown, CAPTION_INK).count() > 0);
+
+    // With event lines, the behaviour fills `txt_event` and the heading still shows its layout text.
+    session.trigger(40);
+    session.advance(2);
+    assert!(session.window("notice").visible());
+    assert_eq!(
+        session.node("notice", &["txt_event"]).text.as_deref(),
+        Some(" Event line")
+    );
+    let filled = draw(&mut session);
+    assert!(inks(&filled, EVENT_INK).count() > 0);
+    assert!(inks(&filled, HEADING_INK).count() > 0);
+    assert!(inks(&filled, CAPTION_INK).count() > 0);
+}
+
+fn hide_all_chord(session: &mut Session) {
+    for state in [ButtonState::Pressed, ButtonState::Released] {
+        for code in [KeyCode::ShiftLeft, KeyCode::KeyC] {
+            session.front().queue_input(InputEvent::Key(KeyEvent {
+                physical: PhysicalKey::Code(code),
+                logical: if code == KeyCode::KeyC {
+                    LogicalKey::Character("C".into())
+                } else {
+                    LogicalKey::Named(NamedKey::Shift)
+                },
+                location: Default::default(),
+                state,
+                repeat: false,
+                synthetic: false,
+            }));
+        }
+        session.advance(1);
+    }
+}
+
+#[test]
+fn uis_023_hide_all_keeps_an_active_notice_hidden_until_a_new_one_or_the_restore() {
+    let source = designed_notice_source("top_notice.hold = 60.0\n").with(
+        cs_profile::engine::controls::BINDINGS_FILE,
+        "[[bind]]\naction = 'hide_all'\nkeys = ['ShiftLeft+KeyC']\n",
+    );
+    let script = reply(
+        WorldScript::new(OWN),
+        40,
+        vec![literal_notice("placement", "FIRST")],
+    );
+    let script = reply(script, 41, vec![literal_notice("placement", "SECOND")]);
+    let mut session = Session::new(&source, script);
+    session.trigger(40);
+    session.advance(1);
+    assert!(session.window("top_notice").visible());
+
+    // The strip showed when the hide came: it stays hidden while the HUD is hidden, though its notice is active.
+    hide_all_chord(&mut session);
+    assert!(session.front().input.hud_hidden());
+    session.advance(3);
+    assert!(!session.window("top_notice").visible());
+    assert_eq!(inks(&draw(&mut session), NOTICE_INK).count(), 0);
+
+    // Restoring shows it again, its notice still active.
+    hide_all_chord(&mut session);
+    assert!(!session.front().input.hud_hidden());
+    session.advance(1);
+    assert!(session.window("top_notice").visible());
+    assert!(inks(&draw(&mut session), NOTICE_INK).count() > 0);
+
+    // A notice that arrives after the hide is a new reason: it shows the strip while the HUD is hidden.
+    hide_all_chord(&mut session);
+    assert!(session.front().input.hud_hidden());
+    session.advance(1);
+    assert!(!session.window("top_notice").visible());
+    session.trigger(41);
+    session.advance(1);
+    assert!(session.front().input.hud_hidden());
+    assert!(session.window("top_notice").visible());
+    assert!(inks(&draw(&mut session), NOTICE_INK).count() > 0);
+}
+
+#[test]
+fn uis_023_hide_all_a_new_target_shows_the_target_bar_and_the_same_target_does_not() {
+    const SECOND: u32 = 22;
+    let mut second = spawn();
+    if let ServerMessage::EntitySpawn { id, name, .. } = &mut second {
+        *id = SECOND;
+        *name = "Second".into();
+    }
+    let source = fixture::source(fixture::HUD, false).unwrap().with(
+        cs_profile::engine::controls::BINDINGS_FILE,
+        "[[bind]]\naction = 'hide_all'\nkeys = ['ShiftLeft+KeyC']\n",
+    );
+    // Each selection is answered with the target's name, a world message that refreshes the bar in this harness.
+    let mut script = WorldScript::new(OWN).at(0, spawn()).at(0, second);
+    for (target, name) in [(OTHER, "Fixture"), (OTHER, "Fixture"), (SECOND, "Second")] {
+        script = script.on_send(
+            ClientMessage::Target { target: Some(target) },
+            [(
+                0,
+                ServerMessage::EntityName {
+                    id: target,
+                    name: name.into(),
+                },
+            )],
+        );
+    }
+    let mut session = Session::new(&source, script);
+    session.advance(1);
+    let select = |session: &mut Session, target| {
+        session
+            .front()
+            .send_world(ClientMessage::Target { target: Some(target) })
+            .unwrap();
+        session.advance(2);
+    };
+    select(&mut session, OTHER);
+    assert_eq!(
+        session.front().world_target(),
+        Some(cs_client::front::pick::Selection::Entity(OTHER))
+    );
+    assert!(session.window("target_bar").visible());
+
+    // The bar showed when the hide came: it stays hidden, and selecting the same target again is no new reason.
+    hide_all_chord(&mut session);
+    assert!(session.front().input.hud_hidden());
+    assert!(!session.window("target_bar").visible());
+    select(&mut session, OTHER);
+    session.advance(2);
+    assert!(!session.window("target_bar").visible());
+
+    // Another target replacing the first is a new reason: the bar shows while the HUD stays hidden.
+    select(&mut session, SECOND);
+    assert!(session.front().input.hud_hidden());
+    assert!(session.window("target_bar").visible());
+    assert_eq!(
+        session.node("target_bar", &["text_target"]).text.as_deref(),
+        Some("Second")
+    );
 }
 
 #[test]

@@ -1358,6 +1358,7 @@ mod tests {
             companion: None,
             reach_radius: None,
             arrival: None,
+            npc_type: None,
         };
         assert!(entities.observe(&spawn, &front.content, first.now));
         front.world_entities = Some(entities);

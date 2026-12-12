@@ -246,6 +246,7 @@ fn world_screen_drives_a_scripted_chat_fight_and_respawn() {
         companion: None,
         reach_radius: None,
         arrival: None,
+        npc_type: None,
     };
     let chat = ClientMessage::ChatSend {
         channel: ChatChannel::Say,
@@ -1325,6 +1326,7 @@ fn entity_spawn(id: u32, kind: EntityKind, position: [f32; 3]) -> ServerMessage 
         companion: None,
         reach_radius: None,
         arrival: None,
+        npc_type: None,
     }
 }
 
@@ -3268,6 +3270,7 @@ fn t_hud_05_target_bar_requests_smoothing_and_lines() {
 target.hp_from_events = {event_hp}
 target.level_colours = [{{ min = 2, max = 2, colour = 0xff123456 }}, {{ min = 2, max = 3, colour = 0xff765432 }}]
 combat.damage_lines = '{mode}'
+notices.placement = {{ show = 'top', queue = 0 }}
 "#), false).unwrap().with(cs_profile::engine::controls::CONTROLS_FILE, "[camera]\nstart_view = 'behind'")
             .with(cs_profile::engine::controls::BINDINGS_FILE, "[[bind]]\naction = 'target_nearest_enemy'\nkeys = ['KeyZ']");
         let source = source.with(
@@ -3281,6 +3284,19 @@ combat.damage_lines = '{mode}'
         let mut pick = PickFixture::default();
         let request = ClientMessage::TargetHpRequest { target: 12 };
         let script = WorldScript::new(OWN)
+            .on_send(
+                ClientMessage::Emote { action: 77 },
+                [(
+                    0,
+                    ServerMessage::Notice {
+                        kind: "placement".into(),
+                        text: None,
+                        args: vec![],
+                        literal: Some("READY".into()),
+                        from: None,
+                    },
+                )],
+            )
             .at(0, target_spawn(12, EntityKind::Monster, 0.0, 2.0, 2, 0))
             .at(0, target_spawn(20, EntityKind::Npc, 0.0, 0.2, 2, GM))
             .at(0, target_spawn(21, EntityKind::Npc, 0.0, 0.2, 2, HIDDEN))
@@ -3406,9 +3422,16 @@ combat.damage_lines = '{mode}'
         }
         assert_eq!(target_value(&front), 77.0);
         assert_eq!(target_bar(&front).rect(), [340, 0, 460, 40]);
-        let notice = front.ui.windows.named_window("top_notice").unwrap();
-        front.ui.windows.show(notice, true);
+        front.send_world(ClientMessage::Emote { action: 77 }).unwrap();
         target_step(&mut front, &mut clock, &mut pick);
+        assert!(
+            front
+                .ui
+                .windows
+                .window(front.ui.windows.named_window("top_notice").unwrap())
+                .unwrap()
+                .visible()
+        );
         assert_eq!(target_bar(&front).rect(), [340, 22, 460, 62]);
 
         let polls = || {
@@ -3842,6 +3865,10 @@ mod familiar_ui;
 #[cfg(all(feature = "dev", feature = "gpu"))]
 #[path = "world_session/model_dimensions.rs"]
 mod model_dimensions;
+
+#[cfg(all(feature = "dev", feature = "gpu"))]
+#[path = "world_session/linked_pick.rs"]
+mod linked_pick;
 
 #[path = "world_session/headless.rs"]
 mod headless;

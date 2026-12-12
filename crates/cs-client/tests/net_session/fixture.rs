@@ -197,7 +197,10 @@ pub fn release_with_roles(
         flags: Vec::new(),
         birds: Vec::new(),
     };
-    files.insert("zones/synthetic.cszone".into(), zone.to_bytes().unwrap());
+    // An `edit` may supply its own zone or terrain under these IDs; the defaults fill only what it left out.
+    files
+        .entry("zones/synthetic.cszone".into())
+        .or_insert_with(|| zone.to_bytes().unwrap());
     let floor = terrain::Terrain {
         header: terrain::Header {
             samples_per_side: 33,
@@ -221,10 +224,9 @@ pub fn release_with_roles(
         light_map: None,
         water: None,
     };
-    files.insert(
-        "terrain/synthetic.csterrain".into(),
-        terrain::write(&floor).unwrap(),
-    );
+    files
+        .entry("terrain/synthetic.csterrain".into())
+        .or_insert_with(|| terrain::write(&floor).unwrap());
 
     let mut source = MemorySource::new();
     for (id, bytes) in &files {

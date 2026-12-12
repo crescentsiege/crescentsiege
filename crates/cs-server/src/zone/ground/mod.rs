@@ -334,6 +334,7 @@ impl Zone {
             companion: None,
             reach_radius: None,
             arrival: None,
+            npc_type: None,
         })) && send(ServerMessage::LootAvailable(LootAvailable {
             bundle: id,
             corpse: bundle.corpse,

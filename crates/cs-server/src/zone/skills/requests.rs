@@ -336,7 +336,8 @@ impl Zone {
             return None;
         }
         let npc = self.npcs.entities.get(&id)?;
-        let definition = self.simulation.data.npc(npc.template)?;
+        // Q-1749: the NPC's talk and menu follow its effective type.
+        let definition = self.simulation.data.npc(self.routing_template(id)?)?;
         if action == "class_change" && definition.combat.talk == NpcTalk::ClassChange {
             return Some(npc.template);
         }

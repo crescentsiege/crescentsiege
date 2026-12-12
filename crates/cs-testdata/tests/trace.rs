@@ -127,6 +127,13 @@ fn trace_rejects_missing_row_implementation_and_test() {
             "EX-001A: tested test does not exist",
         ),
         (pending_row.to_owned(), "EX-001A: todo requires allow_todo = true"),
+        (
+            row.replace(
+                "implemented = [\"crates/example/src/lib.rs::implementation\"]\n",
+                "",
+            ),
+            "EX-001A: an engine row needs implemented or a status",
+        ),
     ] {
         fs::write(&trace, format!("{header}{invalid_row}")).unwrap();
         // A row whose only test is broken also lists no unit test; that follows, so skip it here.

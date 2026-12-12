@@ -153,6 +153,24 @@ zones = [2]
     world.end().await;
 }
 
+/// WAR-080: an open `event` war without `joinable` takes no `EventJoin`: `not_allowed`.
+#[tokio::test]
+async fn war_080_an_event_war_without_joinable_refuses_to_join() {
+    let _timed = Timed::start("war_080_not_joinable");
+    let wars = "[[war]]\nid = 7\nname = \"war.event\"\nkind = \"event\"\nzones = [2]\nnations = [1]\n";
+    let world = World::start(Content::new().part("war", wars)).await;
+    let admin = person(&world, "Admin", 1, 2, 2, 100, GmLevel::Administrator).await;
+    let player = person(&world, "Player", 1, 1, 2, 100, GmLevel::Player).await;
+    let (mut gm, gm_entity, _) = world.join("Admin", admin).await;
+    let (opened, _) = gm_seen(&mut gm, gm_entity, "war open 7").await;
+    assert!(opened.ok, "{opened:?}");
+    assert_eq!(stored(&world, 7).await.state, WarPhase::Open);
+    let (mut bot, _, _) = world.join("Player", player).await;
+    join(&mut bot, 7, true, p::WkcCode::NotAllowed, false).await;
+    drop((gm, bot));
+    world.end().await;
+}
+
 /// WAR-080: `steps` run timed from the opening with the `closing` actions; `end` in a step closes
 /// the war early: the remaining closing steps run at once without their announcements, and the
 /// rewards of both the step and the closing reach the online player.
@@ -396,6 +414,12 @@ async fn war_087_questions_answers_and_durable_detention() {
         question_reply(&mut alice, Op::Asked).await.text.as_deref(),
         Some("@what happened")
     );
+    // Asked but not answered yet: still `nothing`.
+    question(&admin, Op::Detain, Some("Alice"), None);
+    assert_eq!(
+        question_reply(&mut admin, Op::Status).await.code,
+        Some(Code::Nothing)
+    );
     question(&alice, Op::Answer, None, Some("@my answer"));
     assert_eq!(
         question_reply(&mut admin, Op::Answered).await.text.as_deref(),
@@ -570,6 +594,56 @@ async fn war_087_an_unanswered_question_times_out_on_the_war_clock() {
         (detained.code, detained.name.as_deref()),
         (Some(Code::Ok), Some("Alice"))
     );
+    drop((admin, alice));
+    world.end().await;
+}
+
+/// WAR-087: a pending question needs its GM: once the GM is no longer a GM (level below 2, while
+/// still online), the war tick ends it and the player's answer goes nowhere; once the GM has left
+/// the world, it ends too, also for the GM coming back.
+#[tokio::test]
+async fn war_087_a_question_ends_when_its_gm_is_demoted_or_leaves() {
+    use p::{QuestionOp as Op, WkcCode as Code};
+    let _timed = Timed::start("war_087_gm_gone");
+    let content = Content::new().part("war", "[question]\ndetain = {zone = 2, area = [4, 4, 4, 4]}\n");
+    let world = World::start_with(content, |config| config.limits.rate_gm_burst = 64).await;
+    let gm = person(&world, "Admin", 1, 1, 1, 100, GmLevel::GameMaster).await;
+    let a = person(&world, "Alice", 1, 1, 1, 100, GmLevel::Player).await;
+    let (mut admin, admin_entity, _) = world.join("Admin", gm).await;
+    let (mut alice, alice_entity, _) = world.join("Alice", a).await;
+    let ask = async |admin: &mut Bot, alice: &mut Bot| {
+        question(admin, Op::Ask, Some("Alice"), Some("@still there"));
+        assert_eq!(question_reply(admin, Op::Status).await.code, Some(Code::Ok));
+        question_reply(alice, Op::Asked).await;
+    };
+    let unanswered = async |admin: &mut Bot, admin_entity, alice: &mut Bot| {
+        question(alice, Op::Answer, None, Some("@here"));
+        zone_barrier(alice, alice_entity).await;
+        let quiet = zone_barrier(admin, admin_entity).await;
+        assert!(!quiet.iter().any(|m| matches!(m, S::Question(_))), "{quiet:?}");
+    };
+
+    ask(&mut admin, &mut alice).await;
+    let server = world.server();
+    assert!(
+        server
+            .set_character_gm_level_for_test(WORLD, 1, gm, GmLevel::Player)
+            .await
+    );
+    war_seconds(&world, 1).await;
+    unanswered(&mut admin, admin_entity, &mut alice).await;
+
+    assert!(
+        server
+            .set_character_gm_level_for_test(WORLD, 1, gm, GmLevel::GameMaster)
+            .await
+    );
+    ask(&mut admin, &mut alice).await;
+    admin.return_to_character_select().await.unwrap();
+    war_seconds(&world, 1).await;
+    let entered = admin.select_character(gm.0).await.unwrap();
+    admin.zone_ready(entered.zone).await.unwrap();
+    unanswered(&mut admin, entered.entity, &mut alice).await;
     drop((admin, alice));
     world.end().await;
 }

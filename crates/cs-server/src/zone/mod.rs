@@ -42,6 +42,8 @@ mod party_award;
 mod progression;
 #[cfg(feature = "test-hooks")]
 pub(crate) mod replay;
+#[cfg(feature = "test-hooks")]
+pub(crate) mod replay_state;
 pub(crate) mod respawn;
 pub(crate) mod rules;
 pub mod rules_provider;
@@ -621,6 +623,12 @@ enum Command {
     #[cfg(feature = "test-hooks")]
     ReplaySpawn(replay::Spawn, oneshot::Sender<Result<EntityId, ZoneError>>),
     #[cfg(feature = "test-hooks")]
+    ReplayAdopt(
+        u32,
+        Option<u8>,
+        oneshot::Sender<Result<replay::Adopted, ZoneError>>,
+    ),
+    #[cfg(feature = "test-hooks")]
     ReplayCharacter(
         CharId,
         replay::CharacterAction,
@@ -631,6 +639,11 @@ enum Command {
         EntityId,
         replay::NpcAction,
         oneshot::Sender<Result<(), ZoneError>>,
+    ),
+    #[cfg(feature = "test-hooks")]
+    ReplayState(
+        replay_state::StateAction,
+        oneshot::Sender<Result<bool, ZoneError>>,
     ),
     #[cfg(feature = "test-hooks")]
     Panic,
@@ -2168,6 +2181,12 @@ impl Zone {
                     }
                 }
                 #[cfg(feature = "test-hooks")]
+                Command::ReplayAdopt(template, npc_type, reply) => {
+                    if !reply.is_closed() {
+                        let _ = reply.send(self.adopt_replay_npc(template, npc_type));
+                    }
+                }
+                #[cfg(feature = "test-hooks")]
                 Command::ReplayCharacter(character, action, reply) => {
                     if !reply.is_closed() {
                         let _ = reply.send(self.replay_character(character, action).await);
@@ -2177,6 +2196,12 @@ impl Zone {
                 Command::ReplayNpc(entity, action, reply) => {
                     if !reply.is_closed() {
                         let _ = reply.send(self.replay_npc(entity, action).await);
+                    }
+                }
+                #[cfg(feature = "test-hooks")]
+                Command::ReplayState(action, reply) => {
+                    if !reply.is_closed() {
+                        let _ = reply.send(self.replay_state(action));
                     }
                 }
                 #[cfg(feature = "test-hooks")]

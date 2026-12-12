@@ -745,6 +745,33 @@ impl State {
     }
 }
 
+/// REF-020A (Q-1726): the grade a clan seeded from a start's `[clan]` without a `grade` gets, as
+/// CSS-023 and CSS-065 grade a clan: the rule `clan_grade` for `clan` (its `tier` the start's
+/// `type`, its points the start's `points`) with `members` members, else the `clans.grades` row
+/// its points reach; the record's own `grade` is not read. `Ok(None)` when `clan.tier` has no
+/// `clan_tiers` row (CSS-011), which a start must not name. The seed then writes the record as
+/// `cs_storage::clans::Request::Create` and `Change` do.
+pub fn seed_grade(
+    content: &crate::content::ContentBundle,
+    clan: &Clan,
+    members: u16,
+) -> Result<Option<u8>, crate::content::ContentError> {
+    use crate::content::ContentError;
+    let settings = Settings::load(content)?;
+    if !settings.tier_exists(clan.tier) {
+        return Ok(None);
+    }
+    let source = content
+        .zone_rules
+        .as_ref()
+        .ok_or_else(|| ContentError::Profile("zone rule loader is unavailable".into()))?;
+    let rules = Rules::new(source).map_err(|error| ContentError::Profile(error.to_string()))?;
+    // As CSS-023 creates a clan, the rule sees the `clans.grades` grade, not the record's own.
+    let mut clan = clan.clone();
+    clan.grade = settings.grade(clan.points);
+    Ok(Some(requests::grade_of(&settings, &rules, &clan, members)))
+}
+
 fn social_clan_place(place: u16) -> u8 {
     // Q: CSS-092 stores u16 places, but MSG-001 can only display places 1–255 in the tag.
     u8::try_from(place).unwrap_or_default()

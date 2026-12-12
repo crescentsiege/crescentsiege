@@ -83,6 +83,21 @@ fn item_tables_compile_from_authoring_sources() {
     }
 }
 
+/// Q-1743 (WLD-111, ISV-061): a shop listing's `price` is at most 2^53 - 1; a larger one is refused when the table
+/// is built.
+#[test]
+fn q1743_shop_item_price_is_at_most_2_53_minus_1() {
+    let tables = engine_tables().unwrap();
+    let schema = tables.get(SHOP_ITEMS).unwrap();
+    let row = |price: u64| format!("shop,item,page,place,price\n1,1,0,0,{price}\n");
+    assert!(compile(schema, "tables/shop_items.csv", &row((1 << 53) - 1)).is_ok());
+    let errors = compile(schema, "tables/shop_items.csv", &row(1 << 53)).unwrap_err();
+    assert!(
+        errors.iter().any(|error| error.to_string().contains("price")),
+        "{errors:?}"
+    );
+}
+
 #[test]
 fn item_table_references_and_row_checks_report_the_location() {
     let tables = engine_tables().unwrap();

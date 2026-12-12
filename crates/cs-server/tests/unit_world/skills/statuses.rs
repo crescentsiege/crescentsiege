@@ -326,6 +326,79 @@ end
     a.server.shutdown().await.unwrap();
 }
 
+/// SKS-059, WLD-081: a strike that costs its attacker no hp (`attacker_hp_loss` 0) leaves the
+/// attacker's `damage` statuses held: the next update the owner gets after its strike is the
+/// status landed after it, and a later strike that takes the owner's hp ends the first one.
+#[tokio::test]
+async fn sks_059_a_strike_that_costs_its_attacker_no_hp_keeps_its_damage_statuses() {
+    let _timed = Timed::start("sks_059_attacker_kept");
+    let mut a = Arena::with_rules(
+        1,
+        false,
+        false,
+        false,
+        r#"
+rules.damage = function(attacker)
+    local hp = if attacker.kind == "player" then 0 else 5
+    return {hp = hp, mp = 0, attacker_hp = 0, attacker_mp = 0, attacker_hp_loss = 0, stun = 0}
+end
+"#,
+        "",
+    )
+    .await;
+    let owner = a.owner;
+    let damage = own_status(&mut a.caster, 117, owner).await;
+    a.command(Command::Strike {
+        attacker: owner,
+        target: a.npc,
+    })
+    .await;
+    let later = own_status(&mut a.caster, 118, owner).await;
+    assert_ne!(later.instance, damage.instance);
+    a.command(Command::Strike {
+        attacker: a.npc,
+        target: owner,
+    })
+    .await;
+    assert_eq!(status_update(&mut a.caster).await.removed, [damage.instance]);
+    a.server.shutdown().await.unwrap();
+}
+
+/// WLD-081, SKS-051: a strike whose `damage` result has `stun` > 0 gives a live struck player
+/// the `skills.stun_status` status for that time.
+#[tokio::test]
+async fn wld_081_sks_051_a_strike_stun_gives_a_live_player_the_stun_status() {
+    let _timed = Timed::start("wld_081_stun");
+    let mut a = Arena::with_rules(
+        1,
+        false,
+        false,
+        true,
+        r#"
+rules.damage = function(attacker)
+    local stun = if attacker.kind == "player" then 0 else 2
+    return {hp = 5, mp = 0, attacker_hp = 0, attacker_mp = 0, stun = stun}
+end
+"#,
+        "",
+    )
+    .await;
+    let owner = a.owner;
+    a.command(Command::Strike {
+        attacker: a.npc,
+        target: owner,
+    })
+    .await;
+    let stunned = status_update(&mut a.caster).await;
+    let set: Vec<_> = stunned
+        .set
+        .iter()
+        .map(|entry| (entry.status, entry.total))
+        .collect();
+    assert_eq!(set, [(7, Some(2.0))]);
+    a.server.shutdown().await.unwrap();
+}
+
 /// SKS-070: a layer is on while a harmful instance of a status with that layer is held, and is
 /// evaluated again at expiry, cure and death. SKS-071: an `extend` cast (or item) aimed
 /// `own_status` lengthens the named instance by total × percent + duration and marks it extended;
@@ -403,13 +476,9 @@ async fn sks_070_071_layers_and_extend_item_and_cast_refusals() {
     a.server.shutdown().await.unwrap();
 }
 
-/// SKS-070: the owner's party members receive `PartyStatus` when a layer turns on or off, at a
-/// start, an expiry, a cure and the owner's death.
-#[tokio::test]
-async fn sks_070_party_status_layers_expiry_cure_and_death() {
-    let _timed = Timed::start("sks_070_party");
+/// The caster invites the observer and both read the party of two.
+async fn party_of_two(a: &mut Arena) {
     use cs_bot::proto::{PartyAnswer, PartyInvite};
-    let mut a = Arena::wave_b(false).await;
     a.caster
         .party_invite(PartyInvite {
             name: "Observer".into(),
@@ -442,15 +511,25 @@ async fn sks_070_party_status_layers_expiry_cure_and_death() {
             assert_eq!(member, expected.0);
         }
     }
+}
 
-    async fn layer(bot: &mut Bot, member: CharId, kind: u8, on: bool) {
-        let status = world_message(bot, |msg| match msg {
-            ServerMessage::PartyStatus(s) => Some(s),
-            _ => None,
-        })
-        .await;
-        assert_eq!((status.member, status.kind, status.on), (member.0, kind, on));
-    }
+/// The next `PartyStatus` `bot` gets is `member`'s layer `kind` turning `on`.
+async fn layer(bot: &mut Bot, member: CharId, kind: u8, on: bool) {
+    let status = world_message(bot, |msg| match msg {
+        ServerMessage::PartyStatus(s) => Some(s),
+        _ => None,
+    })
+    .await;
+    assert_eq!((status.member, status.kind, status.on), (member.0, kind, on));
+}
+
+/// SKS-070: the owner's party members receive `PartyStatus` when a layer turns on or off, at a
+/// start, an expiry, a cure and the owner's death.
+#[tokio::test]
+async fn sks_070_party_status_layers_expiry_cure_and_death() {
+    let _timed = Timed::start("sks_070_party");
+    let mut a = Arena::wave_b(false).await;
+    party_of_two(&mut a).await;
 
     own_status(&mut a.caster, 212, a.owner).await;
     zone_barrier(&mut a.observer, a.npc, |msg| {
@@ -477,6 +556,32 @@ async fn sks_070_party_status_layers_expiry_cure_and_death() {
     a.command(Command::Kill(a.owner)).await;
     layer(&mut a.observer, a.character, 2, false).await;
     session_barrier(&mut a.caster, |msg| matches!(msg, ServerMessage::PartyStatus(_))).await;
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-070, NQS-064: a member who leaves the world (in its party's grace) is shown with no
+/// layers: its party gets `PartyStatus` off for each layer it had on.
+#[tokio::test]
+async fn sks_070_nqs_064_a_member_leaving_the_world_turns_its_layers_off() {
+    let _timed = Timed::start("sks_070_leave");
+    let mut a = Arena::wave_b(false).await;
+    party_of_two(&mut a).await;
+    own_status(&mut a.caster, 210, a.owner).await;
+    layer(&mut a.observer, a.character, 2, true).await;
+    a.caster.return_to_character_select().await.unwrap();
+    layer(&mut a.observer, a.character, 2, false).await;
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-070, NQS-065: a player whose layer is already on when it forms a party is shown with it:
+/// the joiner's party copy comes with `PartyStatus` on for that layer.
+#[tokio::test]
+async fn sks_070_nqs_065_a_joiner_sees_the_layers_already_on() {
+    let _timed = Timed::start("sks_070_join");
+    let mut a = Arena::wave_b(false).await;
+    own_status(&mut a.caster, 210, a.owner).await;
+    party_of_two(&mut a).await;
+    layer(&mut a.observer, a.character, 2, true).await;
     a.server.shutdown().await.unwrap();
 }
 
@@ -814,7 +919,7 @@ async fn effect_of(bot: &mut Bot, skill: u32, caster: EntityId) -> SkillEffect {
 /// player seen by a hostile player holding `detect`. A monster strike and a player strike refused
 /// by WLD-083 (here `strike_allowed`) leave stealth on; the hostile player's basic strike graded
 /// `miss` ends it (`StatusUpdate` to the owner, `hidden` cleared in `EntityState`), and so does a
-/// harmful skill of that player that misses.
+/// harmful skill of that player that misses; a beneficial skill of that player leaves it on.
 #[tokio::test]
 async fn sks_059_q_1607_hostile_player_strike_or_harmful_skill_ends_stealth() {
     use cs_bot::proto::Posture;
@@ -910,11 +1015,57 @@ rules.strike_allowed = function(attacker, target, skill) return attacker.posture
     // A harmful skill of that player ends it as well, a miss included.
     let again = stealth_self(&mut a).await;
     assert!(hidden(&a).await);
+    a.observer.skill_cast(request(127, Some(owner), None)).unwrap();
+    let healed = effect_of(&mut a.observer, 127, peer).await;
+    assert_eq!(healed.entries[0].result, SkillHitResult::Hit);
+    assert!(hidden(&a).await, "a beneficial skill leaves stealth on");
     a.observer.skill_cast(request(28, Some(owner), None)).unwrap();
     let missed = effect_of(&mut a.observer, 28, peer).await;
     assert_eq!(missed.entries[0].result, SkillHitResult::Miss);
     let update = status_update(&mut a.caster).await;
     assert_eq!(update.removed, vec![again]);
     assert!(!hidden(&a).await);
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-071: a cast names a status instance only when it is aimed `own_status`, and an `extend`
+/// effect in a cast that names no instance does nothing: a skill aimed `self` with an `extend`
+/// effect, sent with `SkillCast.status` naming the caster's timed instance, lands without
+/// lengthening it (no `StatusUpdate`).
+#[tokio::test]
+async fn sks_071_an_extend_aimed_self_names_no_instance_and_extends_nothing() {
+    let _timed = Timed::start("sks_071_self_extend");
+    let skills = format!(
+        "{}\n{}\n{}\n[[row]]\nid = 299\nname = \"test.self_extend\"\naim = \"self\"\n\
+         affects = \"self\"\nrange_mode = \"unlimited\"\n",
+        include_str!("../../zone/skills_cast.toml"),
+        include_str!("../../zone/skills_effects.toml"),
+        include_str!("../../zone/skills_wave_b.toml"),
+    );
+    let effects = format!(
+        "{}\n{}\n{}\n[[row]]\nskill = 299\norder = 0\nkind = \"extend\"\npercent = 50\n",
+        include_str!("../../zone/skills_cast_effects.toml"),
+        include_str!("../../zone/skills_effects_rows.toml"),
+        include_str!("../../zone/skills_wave_b_rows.toml"),
+    );
+    let files = [
+        ("tables/skills.toml", skills.as_str()),
+        ("tables/skill_effects.toml", effects.as_str()),
+    ];
+    let extras = ArenaExtras {
+        files: &files,
+        ..ArenaExtras::default()
+    };
+    let mut a = Arena::configured(1, false, false, false, Some(false), extras).await;
+    let timed = own_status(&mut a.caster, 210, a.owner).await;
+    let mut cast = request(299, None, None);
+    cast.status = Some(timed.instance);
+    a.caster.skill_cast(cast).unwrap();
+    let fired = fire(&mut a.caster, 299).await;
+    effect(&mut a.caster, fired.cast).await;
+    zone_barrier(&mut a.caster, a.npc, |message| {
+        matches!(message, ServerMessage::StatusUpdate(_))
+    })
+    .await;
     a.server.shutdown().await.unwrap();
 }

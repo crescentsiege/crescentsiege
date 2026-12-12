@@ -510,12 +510,11 @@ impl Hud {
                 if entity.state & state_bits::GM != 0 || entity.life == Life::Removing {
                     return None;
                 }
-                let npc_type =
-                    npcs.and_then(|table| table.get(entity.template))
-                        .and_then(|row| match row.get("type") {
-                            Some(Column::UInt(value)) => u8::try_from(value).ok(),
-                            _ => None,
-                        });
+                // Q-1749: the assigned type, else the template's.
+                let npc_type = super::effective_npc_type(
+                    entity.npc_type,
+                    npcs.and_then(|table| table.get(entity.template)),
+                );
                 let relation = rules::relation(
                     rules::Subject {
                         local: false,

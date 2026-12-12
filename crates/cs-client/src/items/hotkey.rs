@@ -1780,6 +1780,81 @@ rect=[0,35,60,65]
         Ok(())
     }
 
+    // SKC-033, SKC-045 (SKS-031 step 7, Q-1741): a skill whose `forms` holds only a transformation form and that sets
+    // `no_form` is lit in no form and in that form, and validation keeps it even when it is not known; without
+    // `no_form` it is lit only in the form.
+    #[test]
+    fn skc_033_no_form_skill_with_a_form_list_is_lit_and_kept_outside_the_form()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let definitions = engine_tables()?;
+        let mut skills = TableBuilder::new(definitions.get("skills").ok_or("missing skills schema")?);
+        let skill = |id: u32| {
+            RowInput::new(())
+                .with("id", id)
+                .with("name", "skills.fixture")
+                .with("forms", vec![3u32])
+        };
+        for row in [
+            skill(1).with("no_form", true),
+            skill(2),
+            skill(3).with("no_form", true).with("required", 99u16),
+        ] {
+            assert!(skills.push_row(row));
+        }
+        let tables = BTreeMap::from([(
+            "skills".into(),
+            Table::from_bytes(skills.finish(&NoResolver)?.bytes())?,
+        )]);
+        let catalog = Catalog::new("en")?;
+        let files = MemorySource::new().with(
+            MANIFEST_ID,
+            "name='hotkey-no-form'\nversion='1.0.0'\nprofile_api='1.26'",
+        );
+        let profile = Profile::load(&files, &profile_schema()?, &definitions)?;
+        let rows = items_ui::Rows::from_profile(&profile);
+        let options = items_ui::Options::from_profile(&profile);
+        let copy = Copy::default();
+        let hotkey = Hotkey::new(10, &profile, &rows);
+        for (form, lit) in [(0, vec![1]), (3, vec![1, 2]), (4, vec![])] {
+            let player = core::Player {
+                form,
+                hp: 10,
+                ..core::Player::default()
+            };
+            let data = Data {
+                profile: &profile,
+                item_profile: None,
+                tables: &tables,
+                catalog: &catalog,
+                language: "en",
+                player: &player,
+                rows: &rows,
+                options: &options,
+            };
+            let skill_slots: Vec<u32> = [1, 2]
+                .into_iter()
+                .filter(|&skill| hotkey.skills.light_check(&copy, &data, skill, 1, false))
+                .collect();
+            let item_slots: Vec<u32> = [1, 2]
+                .into_iter()
+                .filter(|&skill| hotkey.skill_usable(&copy, &data, skill, 1))
+                .collect();
+            assert_eq!((&skill_slots, &item_slots), (&lit, &lit), "form {form}");
+            assert!(!hotkey.skills.rules.known(
+                Some(&copy),
+                &data,
+                skill_row(&data, 3).ok_or("missing skill 3")?
+            ));
+            assert!(
+                (1..=3).all(|skill| hotkey
+                    .skills
+                    .keep(Some(&copy), &data, skill, HotkeyPolicy::Validate)),
+                "form {form}: validation keeps every skill with a form list"
+            );
+        }
+        Ok(())
+    }
+
     // IWN-091, IWN-093, HUD-171, ISV-034: an item slot counts and uses the carried non-worn places, and a skill slot
     // (SKC-032) the carried places, worn ones included. Both read the one shared walk, so a place that does not
     // exist (past the bag's size) is in neither, and storage is in neither.

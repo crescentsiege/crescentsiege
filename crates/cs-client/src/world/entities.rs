@@ -288,7 +288,7 @@ impl WorldEntities {
                     zone_object: None,
                     arrival: None,
                 };
-                let traits = self.resolve(&spawn, content, None);
+                let traits = self.resolve(&spawn, content, None, None);
                 self.store.enter(spawn, traits, now)
             }
             ServerMessage::ZoneEntered { zone } if *zone == self.zone => {
@@ -338,6 +338,7 @@ impl WorldEntities {
                 companion,
                 reach_radius,
                 arrival,
+                npc_type,
             } if Some(*id) != self.store.own() => {
                 let spawn = Spawn {
                     id: *id,
@@ -376,8 +377,12 @@ impl WorldEntities {
                     zone_object: *zone_object,
                     arrival: *arrival,
                 };
-                let traits = self.resolve(&spawn, content, *reach_radius);
+                // Q-1749: the spawn's assigned NPC type; a spawn without one resets the entity to its template's
+                // (ENT-014).
+                let npc_type = *npc_type;
+                let traits = self.resolve(&spawn, content, *reach_radius, npc_type);
                 self.store.spawn(spawn, traits, now)?;
+                self.store.set_npc_type(*id, npc_type);
                 if let Some(corpse) = self.pending_corpses.remove(id) {
                     self.store.set_bundle_corpse(*id, corpse);
                 }
@@ -607,7 +612,14 @@ impl WorldEntities {
             })
     }
 
-    fn resolve(&mut self, spawn: &Spawn, content: &FrontContent, reach_radius: Option<f32>) -> Traits {
+    /// `npc_type`: the type the spawn assigned (Q-1749), which the neutral name test prefers to the template's.
+    fn resolve(
+        &mut self,
+        spawn: &Spawn,
+        content: &FrontContent,
+        reach_radius: Option<f32>,
+        npc_type: Option<u8>,
+    ) -> Traits {
         let form = resolve_form(content, spawn.outfit.form);
         let npc = matches!(spawn.kind, Kind::Npc | Kind::Monster);
         let template = if npc {
@@ -647,12 +659,12 @@ impl WorldEntities {
         let row = look.and_then(|id| content.tables.get(LOOKS)?.get(id));
         let neutral = npc
             && (self.neutral_nations.contains(&spawn.nation)
-                || uint(template, "type").is_some_and(|kind| {
+                || crate::hud::effective_npc_type(npc_type, template).is_some_and(|kind| {
                     self.neutral_types.iter().any(|rule| {
                         rule.uses.contains(&RelationUse::Name)
                             && (rule.zones.is_empty() || rule.zones.contains(&self.zone))
                             && (rule.nations.is_empty() || rule.nations.contains(&spawn.nation))
-                            && kind >= u32::from(rule.min_type)
+                            && kind >= rule.min_type
                     })
                 }));
         let scale = real(template, "scale", 1.0);
@@ -855,5 +867,66 @@ fn social_clan(clan: &wire::SocialClan) -> entities::SocialClan {
         cloak: clan.cloak,
         cloak_colour: clan.cloak_colour,
         place: clan.place,
+    }
+}
+
+#[cfg(test)]
+mod npc_type_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use cs_formats::table::{NoResolver, RowInput, Table, TableBuilder};
+    use cs_profile::{
+        MANIFEST_ID, MemorySource,
+        engine::{engine_tables, profile_schema},
+    };
+
+    use super::*;
+
+    /// Q-1749: the neutral name test that decides whether an NPC of another nation counts as hostile reads the
+    /// type its spawn assigned before its template's.
+    #[test]
+    fn q_1749_spawn_traits_prefer_the_assigned_npc_type() {
+        let tables = engine_tables().unwrap();
+        let source = MemorySource::new()
+            .with(
+                MANIFEST_ID,
+                "name='type-fixture'\nversion='1.0.0'\nprofile_api='1.18'\n[parts]\nvalues=['hud']",
+            )
+            .with(
+                "profile/hud.toml",
+                "relation.neutral_types = [{ zones = [], uses = ['name'], min_type = 5 }]\n",
+            );
+        let profile = Profile::load(&source, &profile_schema().unwrap(), &tables).unwrap();
+        let mut content = FrontContent::empty(profile).unwrap();
+        let mut templates = TableBuilder::new(tables.get(NPC_TEMPLATES).unwrap());
+        assert!(templates.push_row(RowInput::new(()).with("id", 1u32).with("type", 0u8)));
+        content.tables.insert(
+            NPC_TEMPLATES.into(),
+            Table::from_bytes(templates.finish(&NoResolver).unwrap().bytes()).unwrap(),
+        );
+        let mut world = WorldEntities::new(&content.profile, 1);
+        world.own_nation = 1;
+        let spawn = Spawn {
+            id: 5,
+            kind: Kind::Npc,
+            template: 1,
+            name: String::new(),
+            position: [0.0; 3].into(),
+            heading: 0.0,
+            nation: 2,
+            level: 1,
+            hp_pct: 100,
+            state: 0,
+            outfit: outfit(&[], &[], None, None),
+            player: None,
+            social: None,
+            standing: None,
+            companion: None,
+            zone_object: None,
+            arrival: None,
+        };
+        assert!(world.resolve(&spawn, &content, None, None).hostile);
+        assert!(world.resolve(&spawn, &content, None, Some(4)).hostile);
+        assert!(!world.resolve(&spawn, &content, None, Some(5)).hostile);
     }
 }

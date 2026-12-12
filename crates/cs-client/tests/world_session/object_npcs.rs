@@ -296,3 +296,69 @@ fn zon_031_object_npc_with_a_null_look_is_drawn_named_and_used_through_its_linke
         "the linked shape is used through its NPC"
     );
 }
+
+// ENT-020, ENT-120, INP-051 step 2, INP-058, INP-060, INP-065, HUD-051: an NPC whose template key is not in
+// `npc_templates` has a null looks row, not one with `selectable = false`; when its spawn links a zone object, a
+// left press on that object targets it (the player does not walk there) and a right press within the object
+// range sends `Interact` for it, not `ObjectUse`.
+#[test]
+fn ent_120_npc_with_an_unlisted_template_is_picked_and_used_through_its_linked_shape() {
+    const UNLISTED: u32 = 100_099;
+    let source = cs_testdata::hud::source("", false).unwrap();
+    let files = cs_testdata::build_files().unwrap();
+    let shape = ShapeAsset::from_slice(&files[SHAPE]).unwrap();
+    let position = shape_position(&shape);
+    let mut spawn = target_spawn(NPC, EntityKind::Npc, position.x + 3.0, position.z, 1, 0);
+    if let ServerMessage::EntitySpawn {
+        template,
+        zone_object,
+        ..
+    } = &mut spawn
+    {
+        *template = UNLISTED;
+        *zone_object = Some(EVENT);
+    }
+    let script = WorldScript::new(OWN).at(40, spawn);
+    let (mut front, mut clock, log) = movement_session_from(script, &source, npc_templates);
+    let zone = zone(position);
+    let mut picks = ShapePicks {
+        objects: PlacedObjects::new(&zone, |_| Some(&shape)).unwrap(),
+        linked: BTreeMap::new(),
+    };
+    for _ in 0..250 {
+        if store(&front).get(NPC).is_some() {
+            break;
+        }
+        step(&mut front, &mut clock, &mut picks);
+    }
+    step(&mut front, &mut clock, &mut picks);
+    let entity = store(&front).get(NPC).expect("the NPC spawned");
+    assert_eq!((entity.template, entity.traits.look), (UNLISTED, None));
+    assert_eq!(entity.pick(), Some(Pick::Object(EVENT)));
+    assert!(
+        picks.objects.objects()[0].is_visible(),
+        "the linked shape is shown"
+    );
+    let start = store(&front).own_entity().unwrap().motion.displayed.position;
+
+    press(&mut front, &mut clock, &mut picks, MouseButton::Left);
+    assert_eq!(front.world_target(), Some(Selection::Entity(NPC)));
+    assert!(target_messages(&log).contains(&ClientMessage::Target { target: Some(NPC) }));
+    for _ in 0..10 {
+        step(&mut front, &mut clock, &mut picks);
+    }
+    let now = store(&front).own_entity().unwrap().motion.displayed.position;
+    assert!(
+        now.distance(start) < 0.01,
+        "the press walked the player from {start} to {now}"
+    );
+
+    press(&mut front, &mut clock, &mut picks, MouseButton::Right);
+    assert!(target_messages(&log).contains(&ClientMessage::Interact { target: NPC }));
+    assert!(
+        !target_messages(&log)
+            .iter()
+            .any(|message| matches!(message, ClientMessage::ObjectUse { .. })),
+        "the linked shape is used through its NPC"
+    );
+}

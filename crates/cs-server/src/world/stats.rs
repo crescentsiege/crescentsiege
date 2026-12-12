@@ -108,21 +108,7 @@ impl Stats {
                 names.entry(id).or_insert_with(|| key.to_owned());
             }
         }
-        let levels: BTreeMap<_, _> = content
-            .tables
-            .get(LEVELS)
-            .into_iter()
-            .flat_map(|table| table.rows())
-            .filter_map(|row| {
-                let KeyRef::U32(level) = row.key() else {
-                    return None;
-                };
-                let TableValue::UInt(experience) = row.get("experience")? else {
-                    return None;
-                };
-                Some((u16::try_from(level).ok()?, experience))
-            })
-            .collect();
+        let levels = level_rows(content);
         let max_level = content
             .profile
             .int("level.max")
@@ -166,7 +152,7 @@ impl Stats {
                 .int("stats.hp_floor")
                 .and_then(|n| u32::try_from(n).ok())
                 .unwrap_or(1),
-            per_level: content.profile.str("level.experience_mode") == Some("per_level"),
+            per_level: per_level(content),
             max_level,
             refill_on_level: content.profile.bool("level.refill").unwrap_or(true),
             single_step: content.profile.bool("level.single_step").unwrap_or(false),
@@ -409,13 +395,9 @@ impl Stats {
     }
 
     pub(crate) fn experience_progress(&self, level: u16, experience: u64) -> u16 {
-        let start = if self.per_level || level <= 1 {
-            0
-        } else {
-            self.experience_next(level - 1)
-        };
+        let (start, end) = level_span(&self.levels, self.per_level, level);
         let earned = u128::from(experience.saturating_sub(start)) * 10_000;
-        let span = u128::from(self.experience_next(level).saturating_sub(start));
+        let span = u128::from(end.saturating_sub(start));
         earned.checked_div(span).unwrap_or_default().min(10_000) as u16
     }
 
@@ -797,6 +779,7 @@ impl Stats {
             companion: None,
             reach_radius: None,
             arrival: None,
+            npc_type: None,
         };
         CharacterView {
             state,
@@ -874,6 +857,69 @@ fn wire_number(value: &Value) -> Option<i32> {
     }
 }
 
+/// SVD-040: the `levels` rows, each level's experience.
+pub(crate) fn level_rows(content: &ContentBundle) -> BTreeMap<u16, u64> {
+    content
+        .tables
+        .get(LEVELS)
+        .into_iter()
+        .flat_map(|table| table.rows())
+        .filter_map(|row| {
+            let KeyRef::U32(level) = row.key() else {
+                return None;
+            };
+            let TableValue::UInt(experience) = row.get("experience")? else {
+                return None;
+            };
+            Some((u16::try_from(level).ok()?, experience))
+        })
+        .collect()
+}
+
+/// WLD-094's `level.experience_mode`: whether experience restarts at each level.
+pub(crate) fn per_level(content: &ContentBundle) -> bool {
+    content.profile.str("level.experience_mode") == Some("per_level")
+}
+
+/// WLD-094: the experience at which `level` starts and the experience at which it is complete.
+fn level_span(levels: &BTreeMap<u16, u64>, per_level: bool, level: u16) -> (u64, u64) {
+    let row = |level| levels.get(&level).copied().unwrap_or(0);
+    let start = if per_level || level <= 1 {
+        0
+    } else {
+        row(level - 1)
+    };
+    (start, row(level))
+}
+
+/// REF-020A's `experience_percent` (Q-1726, Q-1728): the experience at which HUD-032's experience bar shows
+/// `percent` (0 to 100, to the hundredth) for a character of `level`. The bar is ⌊experience × 10,000 ÷
+/// experience_next⌋, with experience_next the level's `levels` row as `SelfStats` sends it in both WLD-094 modes,
+/// so this is the least experience whose bar is at least `percent` hundredths: ⌈row × hundredths ÷ 10,000⌉
+/// (per-level mode: the share of the level's need; cumulative: of the total at which the level is complete). A
+/// row of 10,000 or more shows exactly that. In cumulative mode a bar value below the level's start (the row of
+/// the level below) is raised to that start, so the character's experience stays within its level (Q-1730). `None`
+/// for a level without a `levels` row or a percent outside 0 to 100, and for experience storage cannot hold (above
+/// `i64::MAX`).
+pub(crate) fn experience_at_percent(
+    levels: &BTreeMap<u16, u64>,
+    per_level: bool,
+    level: u16,
+    percent: f64,
+) -> Option<u64> {
+    if !(0.0..=100.0).contains(&percent) {
+        return None;
+    }
+    let next = u128::from(*levels.get(&level)?);
+    // 0 to 10,000 after the range check.
+    let hundredths = (percent * 100.0).round() as u128;
+    let (start, _) = level_span(levels, per_level, level);
+    u64::try_from((next * hundredths).div_ceil(10_000))
+        .ok()
+        .map(|experience| experience.max(start))
+        .filter(|&experience| experience <= MAX_PERSISTED_EXPERIENCE)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -947,6 +993,73 @@ mod tests {
         state.experience = 70;
         stats.cap_experience(&mut state, 3);
         assert_eq!(state.experience, 70);
+    }
+
+    /// HUD-032's experience bar: ⌊experience × 10,000 ÷ experience_next⌋, 0 when experience_next is 0, at most
+    /// 10,000.
+    fn hud_032_bar(experience: u64, next: u64) -> u16 {
+        (u128::from(experience) * 10_000)
+            .checked_div(u128::from(next))
+            .unwrap_or_default()
+            .min(10_000) as u16
+    }
+
+    /// REF-020A `experience_percent` (Q-1726, Q-1728, Q-1730): the seeded experience is the least at which
+    /// HUD-032's bar, over the `experience_next` that `SelfStats` sends, shows the percent, in both WLD-094 modes. In
+    /// cumulative mode that is the share of the level's row, not of the span from the level below's row (the
+    /// server's own progress measure), raised to the level's start when the bar value is below it (Q-1730). A level
+    /// without a row or a percent outside 0–100 has none.
+    #[test]
+    fn ref_020a_experience_percent_seeds_the_experience_that_shows_it() {
+        let mut stats = test_stats();
+        stats.levels = BTreeMap::from([(1, 20_000), (2, 50_000), (3, 3)]);
+        // (per_level, level, percent, experience, the bar it shows in hundredths)
+        for (per_level, level, percent, experience, shown) in [
+            (true, 1, 0.0, 0, 0),
+            (true, 1, 37.5, 7_500, 3_750),
+            (true, 2, 12.34, 6_170, 1_234),
+            (true, 2, 100.0, 50_000, 10_000),
+            (false, 1, 50.0, 10_000, 5_000),
+            // Q-1730: below level 2's start (20,000, the bar's 40 %) the start is seeded.
+            (false, 2, 0.0, 20_000, 4_000),
+            (false, 2, 12.34, 20_000, 4_000),
+            (false, 2, 40.0, 20_000, 4_000),
+            (false, 2, 70.0, 35_000, 7_000),
+            (false, 2, 100.0, 50_000, 10_000),
+        ] {
+            stats.per_level = per_level;
+            let case = format!("{per_level} {level} {percent}");
+            let seeded = experience_at_percent(&stats.levels, per_level, level, percent);
+            assert_eq!(seeded, Some(experience), "{case}");
+            let next = stats.experience_next(level);
+            assert_eq!(hud_032_bar(experience, next), shown, "{case}");
+            // At or above the level's start, the least experience that shows the percent.
+            let asked = (percent * 100.0).round() as u16;
+            if shown == asked && shown > 0 && experience > level_span(&stats.levels, per_level, level).0 {
+                assert!(hud_032_bar(experience - 1, next) < shown, "{case}");
+            }
+        }
+        // Cumulative: 70 % of the bar is 35,000 of 50,000, half of the span from 20,000.
+        stats.per_level = false;
+        assert_eq!(stats.experience_progress(2, 35_000), 5_000);
+        // A small need cannot show every hundredth: the next value up.
+        assert_eq!(experience_at_percent(&stats.levels, true, 3, 50.0), Some(2));
+        assert_eq!(hud_032_bar(2, 3), 6_666);
+        for percent in [-0.01, 100.01, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                experience_at_percent(&stats.levels, true, 1, percent),
+                None,
+                "{percent}"
+            );
+        }
+        assert_eq!(experience_at_percent(&stats.levels, true, 4, 10.0), None);
+        // Experience past what storage holds is refused.
+        let huge = BTreeMap::from([(1, u64::MAX)]);
+        assert_eq!(experience_at_percent(&huge, true, 1, 100.0), None);
+        assert_eq!(
+            experience_at_percent(&huge, true, 1, 10.0),
+            Some(u64::MAX.div_ceil(10))
+        );
     }
 
     /// specs/32 "Stats" (Q-1330): `SelfStats` carries the speeds, `free_skill_points` and the `stats.points_stat`

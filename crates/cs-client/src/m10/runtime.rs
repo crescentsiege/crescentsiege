@@ -336,17 +336,20 @@ impl FrontRuntime {
                         self.observe_helper_hp(*hp, self.nqp.hp_max);
                         self.enqueue_helper_event("respawn", None);
                     }
-                    ServerMessage::ServiceResult { service, code, .. }
-                        if self.nqp_item_service_tip(*service) =>
-                    {
-                        self.enqueue_helper_event(
-                            "item_service",
-                            Some(if *code == crate::session::messages::ItemCode::Ok {
-                                1
-                            } else {
-                                2
-                            }),
-                        );
+                    // NQP-053 (engine#75): a performed service's outcome picks the pool by its
+                    // animation; a refusal, a preview or an outcome without animation says nothing.
+                    ServerMessage::ServiceResult {
+                        service,
+                        action: crate::session::messages::ServiceAction::Perform,
+                        code: crate::session::messages::ItemCode::Ok,
+                        outcome,
+                        ..
+                    } if self.nqp_item_service_tip(*service) => {
+                        if let Some(key) =
+                            crate::items::service::helper_key(&self.content.tables, *service, *outcome)
+                        {
+                            self.enqueue_helper_event("item_service", Some(key));
+                        }
                     }
                     ServerMessage::SelfStats { hp, hp_max, .. } => {
                         self.observe_helper_hp(*hp, *hp_max);

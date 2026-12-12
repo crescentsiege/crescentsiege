@@ -1032,13 +1032,7 @@ impl ClanService {
 
     pub(super) fn regrade(&self, clan: &mut Clan, members: u16, rules: &Rules, tier: bool) {
         let s = &self.0.settings;
-        let grade = rules
-            .call_override("clan_grade", &[rule_clan(clan, members, s.member_max(clan.tier))])
-            .map(|output| output.field("grade").unwrap_or(output))
-            .and_then(|grade| grade.as_int())
-            .and_then(|grade| u8::try_from(grade).ok())
-            .filter(|grade| (1..=s.grade_max).contains(grade));
-        clan.grade = grade.unwrap_or_else(|| s.grade(clan.points));
+        clan.grade = grade_of(s, rules, clan, members);
         if tier
             && let Some(new) = rules
                 .call_override("clan_tier", &[rule_clan(clan, members, s.member_max(clan.tier))])
@@ -1696,6 +1690,18 @@ pub(super) fn add_pending(change: &mut store::Change, character: CharId, kind: s
         clan_name: change.clan.name.clone(),
         time: utc,
     });
+}
+
+/// CSS-065: the grade the rule `clan_grade` gives `clan` with `members` members, else the
+/// `clans.grades` row its points reach.
+pub(super) fn grade_of(s: &Settings, rules: &Rules, clan: &Clan, members: u16) -> u8 {
+    rules
+        .call_override("clan_grade", &[rule_clan(clan, members, s.member_max(clan.tier))])
+        .map(|output| output.field("grade").unwrap_or(output))
+        .and_then(|grade| grade.as_int())
+        .and_then(|grade| u8::try_from(grade).ok())
+        .filter(|grade| (1..=s.grade_max).contains(grade))
+        .unwrap_or_else(|| s.grade(clan.points))
 }
 
 pub(super) fn rule_clan(clan: &Clan, members: u16, max: u16) -> Value {

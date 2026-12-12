@@ -318,10 +318,10 @@ async fn npc_position(server: &Server, id: EntityId) -> [f32; 3] {
 async fn t_fms_05_stance_reactions_and_command_refusals() {
     let kinds = KINDS.replace("role='guard'", "role='guard'\nsearch_range=8");
     let skills = format!(
-        "{SKILLS}\n[[row]]\nid=9\nname='skill.self_ward'\ncaster='familiar'\npage=0\naim='self'\naffects='self'\n[[row]]\nid=10\nname='skill.harm'\npage=0\naim='target'\naffects='enemies'\nrange=10"
+        "{SKILLS}\n[[row]]\nid=9\nname='skill.self_ward'\ncaster='familiar'\npage=0\naim='self'\naffects='self'\n[[row]]\nid=10\nname='skill.harm'\npage=0\naim='target'\naffects='enemies'\nrange=10\n[[row]]\nid=11\nname='skill.familiar_harm'\ncaster='familiar'\npage=0\naim='target'\naffects='enemies'\nrange=10"
     );
     let effects = format!(
-        "{}\n[[row]]\nskill=9\norder=0\nkind='status'\nstatus=1\nduration=20\n[[row]]\nskill=10\norder=0\nkind='spell'\namount=-1",
+        "{}\n[[row]]\nskill=9\norder=0\nkind='status'\nstatus=1\nduration=20\n[[row]]\nskill=10\norder=0\nkind='spell'\namount=-1\n[[row]]\nskill=11\norder=0\nkind='spell'\namount=-1",
         EFFECTS.replace("duration=2", "duration=-1")
     );
     let release = release_with(
@@ -488,6 +488,27 @@ async fn t_fms_05_stance_reactions_and_command_refusals() {
         _ => None,
     })
     .await;
+    // SKS-086: the familiar's own skill aimed at the enemy lands on the enemy.
+    bot.familiar_cast(SkillCast {
+        target: Some(enemy),
+        ..skill(30, 11)
+    })
+    .unwrap();
+    let harm = receive(&mut bot, |message| match message {
+        ServerMessage::SkillEffect(effect) if effect.skill == 11 => Some(effect),
+        ServerMessage::SkillFailed(failure) if failure.seq == Some(30) => {
+            panic!("familiar cast failed: {failure:?}")
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        (
+            harm.caster,
+            harm.entries.iter().map(|hit| hit.target).collect::<Vec<_>>()
+        ),
+        (Some(pet.id), vec![enemy])
+    );
     assert_eq!(
         command(
             &mut bot,

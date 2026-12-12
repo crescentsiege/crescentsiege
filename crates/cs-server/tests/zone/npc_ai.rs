@@ -616,6 +616,8 @@ async fn t_wld_07_wander_modes_return_cut_refusals_and_paths() {
 async fn t_wld_07_q1458_outside_area_routes_only_uncut_far_wanders_from_outside() {
     const SLOW: &str = "[[row]]\nid = 1\nnation = 2\nwalk_speed = 1.0\n";
     const FAST: &str = "[[row]]\nid = 1\nnation = 2\nwalk_speed = 12.0\n";
+    // A 4.2 m walk step: the goal (4.24 m) is farther than one step.
+    const NEAR: &str = "[[row]]\nid = 1\nnation = 2\nwalk_speed = 2.8\n";
     let spawn = |corner: f32| {
         format!(
             "[[spawn]]\ntemplate = 1\narea = {{ rect = [{corner:?}, {corner:?}, {corner:?}, {corner:?}] }}\n\
@@ -648,7 +650,7 @@ async fn t_wld_07_q1458_outside_area_routes_only_uncut_far_wanders_from_outside(
     }
     /// Route, spawns, wander settings, templates, walk cells and the expected first move.
     type Case<'a> = (&'a str, &'a str, &'a str, &'a str, &'a [u8], Expect);
-    let cases: [Case<'_>; 7] = [
+    let cases: [Case<'_>; 8] = [
         // A start inside the spawn rectangle walks straight to the blocked goal; `always` refuses it.
         ("always", &inside, quadrant, SLOW, &both_blocked, Expect::Stays),
         (
@@ -693,6 +695,15 @@ async fn t_wld_07_q1458_outside_area_routes_only_uncut_far_wanders_from_outside(
             SLOW,
             &both_blocked,
             Expect::StraightStep,
+        ),
+        // One walk step is walk_speed x step_time: a goal just beyond a 4.2 m step is tested.
+        (
+            "outside_area",
+            &elsewhere,
+            quadrant,
+            NEAR,
+            &both_blocked,
+            Expect::Stays,
         ),
         // A goal within one 18 m walk step goes straight.
         (

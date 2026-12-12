@@ -871,6 +871,7 @@ fn t_msg_44_social_tags_chat_and_national_point_stats() {
         companion: None,
         reach_radius: None,
         arrival: None,
+        npc_type: None,
     };
     let tag = spawn.clone().social.unwrap();
     for (kind, player, social) in [

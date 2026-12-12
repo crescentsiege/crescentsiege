@@ -120,6 +120,73 @@ fn client_tables_refuse_invalid_rows_and_references() {
     assert_eq!(error[0].column_name.as_deref(), Some("page"));
 }
 
+/// Opens an `object_motions` source with the profile tables, as the client does at load, and checks it as a package
+/// build does; returns both errors, or `None` when both accept it.
+fn open_motions(source: &str) -> Option<(String, String)> {
+    let tables = engine_tables().unwrap();
+    let profile = Profile::defaults(&profile_schema().unwrap(), &tables);
+    let bytes = compile("object_motions", source);
+    let opened = profile.tables().open("object_motions", &bytes);
+    let table = cs_formats::table::Table::from_bytes(&bytes).unwrap();
+    let built = npcs::validate_table("tables/object_motions.toml", "object_motions", &table, |_, _| {
+        None
+    });
+    assert_eq!(
+        opened.is_ok(),
+        built.is_ok(),
+        "load and build disagree: {opened:?} / {built:?}"
+    );
+    Some((opened.err()?.to_string(), built.err()?))
+}
+
+const MOTION_ROW: &str = "[[row]]\nkind = 4\nopen = false\ncolour = 0xffffffff\n";
+
+// NQP-013 (Q-1744): a row listing the same part twice is invalid and rejected at load, naming the table, the row key
+// and the part's column; the same part in the other state's row, and distinct parts in one row, are fine.
+#[test]
+fn nqp_013_a_motion_row_listing_a_part_twice_is_rejected_at_load() {
+    let valid = format!(
+        "{MOTION_ROW}rate = 1.0\nparts = [{{ part = 0, axis = 'x', angle = 1.0 }}, {{ part = 2, axis = 'y', angle = 0.5 }}]\n\
+         [[row]]\nkind = 4\nopen = true\nrate = 1.0\ncolour = 0\nparts = [{{ part = 0, axis = 'x', angle = 0.0 }}]"
+    );
+    assert_eq!(open_motions(&valid), None);
+    let twice = format!(
+        "{MOTION_ROW}rate = 1.0\nparts = [{{ part = 2, axis = 'x', angle = 1.0 }}, {{ part = 0, axis = 'y', angle = 0.5 }}, \
+         {{ part = 2, axis = 'z', angle = -0.5 }}]"
+    );
+    let (opened, built) = open_motions(&twice).unwrap();
+    for error in [opened, built] {
+        assert!(error.contains("object_motions"), "{error}");
+        assert!(error.contains("parts.2.part"), "{error}");
+        assert!(error.contains("more than once"), "{error}");
+    }
+}
+
+// NQP-013 (Q-1744): a row whose `rate` is zero or negative is invalid and rejected at load, naming the table and the
+// rate column; a non-finite rate cannot be written to a table at all (TBL-002).
+#[test]
+fn nqp_013_a_motion_row_with_a_rate_that_is_not_finite_and_positive_is_rejected_at_load() {
+    assert_eq!(open_motions(&format!("{MOTION_ROW}rate = 0.001")), None);
+    for rate in ["0.0", "-0.0", "-1.0"] {
+        let (opened, built) = open_motions(&format!("{MOTION_ROW}rate = {rate}")).unwrap();
+        for error in [opened, built] {
+            assert!(error.contains("object_motions"), "{rate}: {error}");
+            assert!(error.contains("rate"), "{rate}: {error}");
+            assert!(error.contains("finite and positive"), "{rate}: {error}");
+        }
+    }
+    for rate in ["inf", "-inf", "nan"] {
+        let result = compile_with_schema(
+            engine_tables().unwrap().get("object_motions").unwrap(),
+            "tables/object_motions.toml",
+            format!("{MOTION_ROW}rate = {rate}").as_bytes(),
+            &NoResolver,
+            &SourceOptions::default(),
+        );
+        assert!(result.is_err(), "{rate}");
+    }
+}
+
 #[test]
 fn client_table_row_limit_is_checked_when_opening_compiled_bytes() {
     use std::fmt::Write as _;

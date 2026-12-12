@@ -52,8 +52,6 @@ pub(super) struct Manifest {
     pub text_face: Option<TextFace>,
     pub milestone: Option<Milestone>,
     pub vary: Option<Vary>,
-    #[serde(rename = "notes")]
-    _notes: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -271,6 +269,28 @@ pub(super) enum Action {
         #[serde(skip_serializing_if = "Option::is_none")]
         settle: Option<f64>,
     },
+    /// REF-030 (Q-1746): `t` is the recording's first frame of the world after a world login, or of the new zone
+    /// after a zone change's loading; REF-033 aligns the replay on the run's own.
+    Arrive {
+        what: ArrivalKind,
+    },
+}
+
+/// What an `arrive` step marks (REF-030).
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum ArrivalKind {
+    World,
+    Zone,
+}
+
+impl ArrivalKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::World => "world",
+            Self::Zone => "zone",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
@@ -522,7 +542,6 @@ impl Recording {
             text_face: capture.text_face,
             milestone: capture.milestone,
             vary: capture.vary,
-            _notes: None,
         };
         let mut manifest = manifest;
         let start = &mut manifest.session.start;
@@ -580,14 +599,21 @@ impl Recording {
                 .get(name)
                 .copied()
                 .ok_or_else(|| format!("image {file:?} needs a mark named {name:?}"))?;
-            mark.validate_checkpoint(name, Kind::Still, 0.0)?;
-            let Mark { t, cause, .. } = mark;
+            // REF-020A: a setup's mark gives its frame's `kind` and `settle` itself (there is no checkpoints.csv);
+            // without them a frame is a still at its mark.
+            let Mark {
+                t,
+                cause,
+                kind,
+                settle,
+            } = mark;
+            let (kind, settle) = (kind.unwrap_or(Kind::Still), settle.unwrap_or(0.0));
             checkpoints.push(Checkpoint {
                 name: name.into(),
                 t,
                 cause,
-                kind: Kind::Still,
-                settle: 0.0,
+                kind,
+                settle,
                 draw_rate: RATE,
                 image: Some(frames.len()),
             });
@@ -750,20 +776,75 @@ impl Manifest {
     }
 }
 
+/// REF-020A (Q-1726): a setup's `start.toml` holds its state under `[session.start]`, as a session's does; the same
+/// fields at the root or under `[start]` are read too. `notes`, `*_notes`, `race_name` and `class_name` keys are prose
+/// (Q-1728); any other key is refused, naming the file and the key.
 fn start_fields(folder: &Path) -> Result<Start> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Wrapped {
-        start: Start,
+    let path = folder.join("start.toml");
+    let value: toml::Value = read_toml(&path)?;
+    start_value(value).map_err(|error| format!("{}: {error}", path.display()).into())
+}
+
+pub(super) fn start_value(value: toml::Value) -> std::result::Result<Start, String> {
+    fn table(value: toml::Value, key: &str) -> std::result::Result<toml::Table, String> {
+        match value {
+            toml::Value::Table(table) => Ok(table),
+            _ => Err(format!("`{key}` must be a table")),
+        }
     }
-    let mut value: toml::Value = read_toml(&folder.join("start.toml"))?;
-    if value.get("start").is_none() {
-        value = toml::Value::Table(toml::Table::from_iter([("start".into(), value)]));
+    fn only(table: &toml::Table, prefix: &str) -> std::result::Result<(), String> {
+        match table.keys().next() {
+            Some(key) => Err(format!("unknown key `{prefix}{key}`")),
+            None => Ok(()),
+        }
     }
-    Ok(value
-        .try_into::<Wrapped>()
-        .map_err(|error| format!("start.toml: {error}"))?
-        .start)
+    let mut root = table(value, "start.toml")?;
+    let (start, prefix) = if let Some(session) = root.remove("session") {
+        let mut session = table(session, "session")?;
+        let start = session
+            .remove("start")
+            .ok_or("`[session]` needs its `[session.start]` table")?;
+        only(&session, "session.")?;
+        only(&root, "")?;
+        (start, "session.start.")
+    } else if let Some(start) = root.remove("start") {
+        only(&root, "")?;
+        (start, "start.")
+    } else {
+        (toml::Value::Table(root), "")
+    };
+    start.clone().try_into::<Start>().map_err(|error| {
+        let message = error.message().trim_end().to_owned();
+        let at = unknown_key(&message)
+            .and_then(|key| key_path(&start, key))
+            .map(|path| format!(" (key `{prefix}{path}`)"))
+            .unwrap_or_default();
+        format!("{message}{at}")
+    })
+}
+
+/// The key a serde "unknown field" message names.
+fn unknown_key(message: &str) -> Option<&str> {
+    let (_, rest) = message.split_once("unknown field `")?;
+    Some(rest.split_once('`')?.0)
+}
+
+/// The dotted path of the first table key named `key`, depth first.
+fn key_path(value: &toml::Value, key: &str) -> Option<String> {
+    match value {
+        toml::Value::Table(table) => table.iter().find_map(|(name, field)| {
+            if name == key {
+                Some(name.clone())
+            } else {
+                key_path(field, key).map(|path| format!("{name}.{path}"))
+            }
+        }),
+        toml::Value::Array(values) => values
+            .iter()
+            .enumerate()
+            .find_map(|(index, item)| key_path(item, key).map(|path| format!("{index}.{path}"))),
+        _ => None,
+    }
 }
 
 fn validate_override<'a>(
@@ -849,8 +930,22 @@ fn validate_steps(steps: &[Step], rate: f64) -> Result<BTreeMap<&str, Mark>> {
     };
     for (index, step) in steps.iter().enumerate() {
         let validate = || -> Result<()> {
-            let Some(start) = tick(step.t, rate).filter(|_| step.t >= previous) else {
-                return Err("step times must be finite, nonnegative and nondecreasing".into());
+            if index > 0 && step.t < previous {
+                // Q-1726: name the step that goes back in time, and both times.
+                return Err(format!(
+                    "{} step at t = {} comes before step {index}'s t = {previous}; steps must be in time order",
+                    action_name(&step.action),
+                    step.t
+                )
+                .into());
+            }
+            let Some(start) = tick(step.t, rate) else {
+                return Err(format!(
+                    "{} step time t = {} must be finite, nonnegative and within {MAX_TICKS} ticks at {rate} per second",
+                    action_name(&step.action),
+                    step.t
+                )
+                .into());
             };
             let fits = |offset| start + offset <= u64::from(MAX_TICKS);
             match &step.action {
@@ -940,11 +1035,28 @@ fn validate_steps(steps: &[Step], rate: f64) -> Result<BTreeMap<&str, Mark>> {
                     return Err(format!("duplicate mark {name:?}").into());
                 }
             }
-            Action::Wait {} => {}
+            // An arrival is not an input: the frames after it follow it through REF-033's alignment instead.
+            Action::Wait {} | Action::Arrive { .. } => {}
             _ => cause = Some(index),
         }
     }
     Ok(marks)
+}
+
+fn action_name(action: &Action) -> &'static str {
+    match action {
+        Action::Click { .. } => "click",
+        Action::Dclick { .. } => "dclick",
+        Action::Rclick { .. } => "rclick",
+        Action::Move { .. } => "move",
+        Action::Drag { .. } => "drag",
+        Action::Key { .. } => "key",
+        Action::Type { .. } => "type",
+        Action::Wheel { .. } => "wheel",
+        Action::Wait {} => "wait",
+        Action::Mark { .. } => "mark",
+        Action::Arrive { .. } => "arrive",
+    }
 }
 
 pub(super) fn tick(t: f64, rate: f64) -> Option<u64> {
@@ -1162,11 +1274,17 @@ fn read_toml<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     parse_toml(&bytes).map_err(|error| format!("{}: {error}", path.display()).into())
 }
 
+/// Whether a key is prose the reader ignores: `notes`, any `*_notes` key, and the labels `race_name` and
+/// `class_name` (REF-020A, Q-1728).
+fn comment_key(key: &str) -> bool {
+    key == "notes" || key.ends_with("_notes") || key == "race_name" || key == "class_name"
+}
+
 pub(super) fn parse_toml<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     fn strip_notes(value: &mut toml::Value) {
         match value {
             toml::Value::Table(table) => {
-                table.retain(|key, _| !key.ends_with("_notes"));
+                table.retain(|key, _| !comment_key(key));
                 for (_, field) in table.iter_mut() {
                     strip_notes(field);
                 }
@@ -1451,6 +1569,194 @@ character = { race = 1, class = 1, level = 1, zone = 1, position = [5, 0, 5], he
         }
     }
 
+    const Q1726_CHARACTER: &str = "race = 1
+class = 1
+level = 2
+zone = 1
+position = [5, 0, 5]
+heading = 90
+gm = true
+experience_percent = 25.0
+first_session = true
+national_points = 1234
+";
+
+    fn q1726_setup(start: &str) -> (tempfile::TempDir, Result<Start>) {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("start.toml"), start).unwrap();
+        let read = start_fields(folder.path());
+        (folder, read)
+    }
+
+    #[test]
+    fn q1726_reads_session_start_root_and_start_forms() {
+        for (form, prefix) in [
+            ("session.start", "[session.start]"),
+            ("start", "[start]"),
+            ("root", ""),
+        ] {
+            let table = |name: &str| {
+                if form == "root" {
+                    format!("[{name}]")
+                } else {
+                    format!("[{form}.{name}]")
+                }
+            };
+            let start = format!(
+                "{prefix}\ncompare = 'ui'\nstorage_gold = 77\nstorage = [[3, 1001, 1]]\n{}\n{Q1726_CHARACTER}{}\nrole = 'chief'\ntype = 2\npoints = 1500\ncloak = 'none'\n",
+                table("character"),
+                table("clan"),
+            );
+            let (_folder, read) = q1726_setup(&start);
+            let start = read.unwrap_or_else(|error| panic!("{form}: {error}"));
+            let c = &start.character;
+            assert_eq!(c.gm, Some(true), "{form}");
+            assert_eq!(c.experience_percent, Some(25.0), "{form}");
+            assert_eq!(c.first_session, Some(true), "{form}");
+            assert_eq!(c.national_points, Some(1234), "{form}");
+            assert_eq!(start.storage_gold, Some(77), "{form}");
+            assert!(
+                matches!(start.storage.as_slice(), [item] if item.slot == 3 && item.count == 1 && item.item.number() == Some(1001)),
+                "{form}"
+            );
+            let clan = start.clan.as_ref().unwrap();
+            assert_eq!(
+                (
+                    clan.tier,
+                    clan.grade,
+                    clan.points,
+                    clan.cloak.as_ref().map(|cloak| cloak.id().unwrap())
+                ),
+                (Some(2), None, 1500, Some(0)),
+                "{form}"
+            );
+            start.validate(60.0).unwrap();
+        }
+    }
+
+    /// REF-020A: a setup's mark gives its frame's `kind` and `settle` (no checkpoints.csv); without them the frame
+    /// is a still at its mark.
+    #[test]
+    fn ref_020a_setup_marks_give_their_frames_kind_and_settle() {
+        let read = |capture: &str, steps: &str| {
+            let folder = tempfile::tempdir().unwrap();
+            let start =
+                format!("[session.start]\ncompare = 'ui'\n[session.start.character]\n{Q1726_CHARACTER}");
+            std::fs::write(folder.path().join("start.toml"), start).unwrap();
+            std::fs::write(folder.path().join("steps.toml"), steps).unwrap();
+            let capture: Capture = toml::from_str(capture).unwrap();
+            Recording::read_sidecars(
+                folder.path(),
+                capture,
+                "setup".into(),
+                Some("image.png".into()),
+                vec![],
+            )
+            .map(|recording| {
+                recording
+                    .checkpoints
+                    .iter()
+                    .map(|c| (c.name.clone(), c.kind, c.settle))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let screenshot = "kind = 'screenshot'\nviewport = { width = 1024, height = 768 }";
+        let still = read(
+            screenshot,
+            "[[step]]\nt = 2.0\naction = 'mark'\nname = 'image'\nkind = 'still'\nsettle = 1.0\n",
+        )
+        .unwrap();
+        assert_eq!(still, [("image".to_owned(), Kind::Still, 1.0)]);
+        let bare = read(screenshot, "[[step]]\nt = 2.0\naction = 'mark'\nname = 'image'\n").unwrap();
+        assert_eq!(bare, [("image".to_owned(), Kind::Still, 0.0)]);
+        let sequence = read(
+            "kind = 'sequence'\nviewport = { width = 1024, height = 768 }\n\
+             [[frames]]\nfile = 'frame-0013.png'\nt = 0.0\n[[frames]]\nfile = 'frame-0014.png'\nt = 0.1\n",
+            "[[step]]\nt = 40.0\naction = 'mark'\nname = 'frame-0013'\nkind = 'motion'\nsettle = 0.0\n\
+             [[step]]\nt = 40.1\naction = 'mark'\nname = 'frame-0014'\nkind = 'motion'\nsettle = 0.0\n",
+        )
+        .unwrap();
+        assert_eq!(
+            sequence,
+            [
+                ("frame-0013".to_owned(), Kind::Motion, 0.0),
+                ("frame-0014".to_owned(), Kind::Motion, 0.0)
+            ]
+        );
+    }
+
+    #[test]
+    fn q1726_ignores_notes_and_names_the_file_and_unknown_key() {
+        let notes = format!(
+            "[session.start]\ncompare_notes = 'prose'\n[session.start.character]\n{Q1726_CHARACTER}gm_notes = 'prose'\n\
+             [session.start.clan]\ngrade = 3\nrole = 'member'\ngrade_notes = 'prose'\n"
+        );
+        let (_folder, read) = q1726_setup(&notes);
+        assert_eq!(read.unwrap().clan.unwrap().grade, Some(3));
+        // Q-1728: `notes` and the labels `race_name` and `class_name` are comments anywhere.
+        let commented = format!(
+            "notes = 'prose'\n{}race_name = 'Synthetic'\nclass_name = 'Tester'\nnotes = 'prose'\n\
+             [[session.start.server_events]]\nt = 0\nevent = 'war_open'\nnotes = 'prose'\n\
+             [[session.start.placements]]\nid = 'friend'\nkind = 'player'\nground = [1, 1]\n\
+             race_name = 'Synthetic'\nclass_name = 'Tester'\nnotes = 'prose'\n",
+            notes.replace("[session.start.clan]", "notes = 'prose'\n[session.start.clan]")
+        );
+        let (_folder, read) = q1726_setup(&commented);
+        let start = read.unwrap();
+        assert_eq!((start.server_events.len(), start.placements.len()), (1, 1));
+        start.validate(60.0).unwrap();
+        for (start, key) in [
+            (
+                notes.replace("gm_notes = 'prose'", "gm_note = 'prose'"),
+                "`session.start.character.gm_note`",
+            ),
+            (
+                notes.replace("compare_notes", "comparison"),
+                "`session.start.comparison`",
+            ),
+            (
+                format!(
+                    "{notes}[[session.start.server_events]]\nt = 0\nevent = 'war_open'\nnote = 'prose'\n"
+                ),
+                "`session.start.server_events.0.note`",
+            ),
+            (format!("extra = 1\n{notes}"), "`extra`"),
+            (
+                notes.replace("[session.start]", "[session]\nrate = 20\n[session.start]"),
+                "`session.rate`",
+            ),
+            (
+                format!("[character]\n{Q1726_CHARACTER}bogus = 2\n"),
+                "`character.bogus`",
+            ),
+        ] {
+            let (folder, read) = q1726_setup(&start);
+            let error = read.err().unwrap().to_string();
+            let file = folder.path().join("start.toml").display().to_string();
+            assert!(error.starts_with(&file), "{error}");
+            assert!(error.contains(key), "{key}: {error}");
+        }
+    }
+
+    #[test]
+    fn q1726_out_of_order_step_names_the_step() {
+        let script = "[[step]]\nt = 0.5\naction = 'move'\nx = 1\ny = 1\n\
+                      [[step]]\nt = 2.0\naction = 'key'\nname = 'Escape'\n\
+                      [[step]]\nt = 1.25\naction = 'click'\nx = 2\ny = 2\n";
+        let Script { steps, .. } = parse_toml(script.as_bytes()).unwrap();
+        let error = validate_steps(&steps, 60.0).err().unwrap().to_string();
+        assert_eq!(
+            error,
+            "steps.toml step 3: click step at t = 1.25 comes before step 2's t = 2; steps must be in time order"
+        );
+        let Script { steps, .. } = parse_toml(script.replace("t = 0.5", "t = -0.5").as_bytes()).unwrap();
+        let error = validate_steps(&steps, 60.0).err().unwrap().to_string();
+        assert!(
+            error.starts_with("steps.toml step 1: move step time t = -0.5 must be finite, nonnegative"),
+            "{error}"
+        );
+    }
+
     #[test]
     fn t_ref_03_names_unknown_script_keys() {
         for (script, key) in [
@@ -1514,6 +1820,21 @@ character = { race = 1, class = 1, level = 1, zone = 1, position = [5, 0, 5], he
         }
     }
 
+    /// Q-1731: a capture's frame times are never negative (a setup's step and event times are refused likewise).
+    #[test]
+    fn q1731_negative_frame_times_are_refused() {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
+        std::fs::write(dir.join("frames.csv"), "file,t\nframe-00000.png,-1\n").unwrap();
+        let error = read_frames(dir, "frames.csv").err().unwrap().to_string();
+        assert!(
+            error.contains("frame times must be finite, nonnegative"),
+            "{error}"
+        );
+        std::fs::write(dir.join("frames.csv"), "file,t\nframe-00000.png,0\n").unwrap();
+        assert_eq!(read_frames(dir, "frames.csv").unwrap().len(), 1);
+    }
+
     #[test]
     fn t_ref_02_uses_sparse_frame_times_and_reads_compound_traffic() {
         let folder = tempfile::tempdir().unwrap();
@@ -1565,6 +1886,49 @@ character = { race = 1, class = 1, level = 1, zone = 1, position = [5, 0, 5], he
         )
         .unwrap();
         assert!(read_traffic(dir, "traffic.csv").is_err());
+    }
+
+    /// REF-030 (Q-1746): an `arrive` step names a world or zone arrival; it is not a checkpoint's step, and any other
+    /// `what` is refused by name.
+    #[test]
+    fn q1746_parses_arrive_steps_and_refuses_an_unknown_what() {
+        let script = "[[step]]\nt = 0.1\naction = 'key'\nname = 'Return'\n\
+            [[step]]\nt = 5.0\naction = 'arrive'\nwhat = 'world'\n\
+            [[step]]\nt = 6.0\naction = 'mark'\nname = 'after'\n\
+            [[step]]\nt = 8.0\naction = 'arrive'\nwhat = 'zone'\n\
+            [[step]]\nt = 8.5\naction = 'mark'\nname = 'zoned'\n";
+        let decoded: Script = parse_toml(script.as_bytes()).unwrap();
+        let what: Vec<_> = decoded
+            .steps
+            .iter()
+            .filter_map(|step| match step.action {
+                Action::Arrive { what } => Some((step.t, what.name())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(what, [(5.0, "world"), (8.0, "zone")]);
+        assert_eq!(action_name(&decoded.steps[1].action), "arrive");
+        let marks = validate_steps(&decoded.steps, 20.0).unwrap();
+        assert_eq!(marks["after"].cause, Some(0));
+        assert_eq!(marks["zoned"].cause, Some(0));
+
+        for (step, expected) in [
+            (
+                "action = 'arrive'\nwhat = 'moon'",
+                "unknown variant `moon`, expected `world` or `zone`",
+            ),
+            ("action = 'arrive'", "missing field `what`"),
+            (
+                "action = 'arrive'\nwhat = 'zone'\nzone = 2",
+                "unknown field `zone`",
+            ),
+        ] {
+            let error = parse_toml::<Script>(format!("[[step]]\nt = 1\n{step}\n").as_bytes())
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(error.contains(expected), "{error}");
+        }
     }
 
     // Q-998: recorded drawing rates above the grab rate, late checkpoint rows and pre-session traffic.

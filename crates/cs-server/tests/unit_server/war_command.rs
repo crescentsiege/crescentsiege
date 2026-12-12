@@ -7,7 +7,7 @@ use cs_storage::WarPhase;
 use cs_storage::clans as db_clans;
 use cs_storage::world::{WorldRequest, WorldResponse};
 
-use super::war_life::{gm_seen, is_notice, next, stored};
+use super::war_life::{gm_seen, is_notice, next, stored, war_seconds};
 use super::*;
 
 const DUTIES: &str = "[[row]]\nid = 1\nchief = true\npermissions = ['transfer', 'clan_war']\n\
@@ -212,6 +212,71 @@ async fn war_030_031_034_ranked_chiefs_command_chat_audiences_and_demotion() {
         drop((gm, abroad, first, second, third, foe));
         world.end().await;
     }
+}
+
+/// WAR-080, WAR-034: a `demote` step of an event war gives the commanders their duty back and
+/// leaves the stored instance with none.
+#[tokio::test]
+async fn war_034_080_a_demote_step_clears_the_stored_commanders() {
+    let _timed = Timed::start("war_034_080");
+    let wars = "commander_duty = 3\n\
+                [[war]]\nid = 7\nname = \"war.example\"\nkind = \"event\"\nzones = [1]\nnations = [1]\n\
+                commanders = 1\nsteps = [{at = 5, action = \"demote\"}]\n\
+                closing = [{at = 0, action = \"end\"}]\n";
+    let world = World::start_restartable(commander_content(wars), |_| ()).await;
+    let admin = world.player(Seed::new("Admin").gm(GmLevel::Administrator)).await;
+    let chief = world.player(Seed::new("Chief")).await;
+    seed_clan(&world, &[chief], "Amber", 1).await;
+    let world = world.restart().await;
+    let (mut gm, gm_entity, _) = world.join("Admin", admin).await;
+    let (_chief, _, _) = world.join("Chief", chief).await;
+    let (opened, _) = gm_seen(&mut gm, gm_entity, "war open 7").await;
+    assert!(opened.ok, "{opened:?}");
+    let (appointed, _) = gm_seen(&mut gm, gm_entity, "war commanders 7").await;
+    assert!(appointed.ok, "{appointed:?}");
+    let clans = world.server().clans(WORLD).unwrap();
+    assert_eq!(clans.membership(chief).unwrap().duty, 3);
+    assert!(stored(&world, 7).await.progress.commanders.contains_key(&chief));
+    war_seconds(&world, 5).await;
+    let row = stored(&world, 7).await;
+    assert_eq!((row.state, row.progress.opening_step), (WarPhase::Open, 1));
+    assert!(
+        row.progress.commanders.is_empty(),
+        "{:?}",
+        row.progress.commanders
+    );
+    assert_eq!(clans.membership(chief).unwrap().duty, 1);
+    drop(gm);
+    world.end().await;
+}
+
+/// WAR-013, WAR-034: a `demote` closing step gives the commanders their duty back when it runs,
+/// before the end, and the closing's progress is stored after each step that is not the last.
+#[tokio::test]
+async fn war_013_034_a_closing_demote_step_runs_before_the_end() {
+    let _timed = Timed::start("war_013_034");
+    let wars = "commander_duty = 3\n\
+                [[war]]\nid = 7\nname = \"war.example\"\nzones = [1]\nnations = [1]\ncommanders = 1\n\
+                closing = [{at = 0, action = \"demote\"}, {at = 30, action = \"end\"}]\n";
+    let world = World::start_restartable(commander_content(wars), |_| ()).await;
+    let admin = world.player(Seed::new("Admin").gm(GmLevel::Administrator)).await;
+    let chief = world.player(Seed::new("Chief")).await;
+    seed_clan(&world, &[chief], "Amber", 1).await;
+    let world = world.restart().await;
+    let (mut gm, gm_entity, _) = world.join("Admin", admin).await;
+    let (_chief, _, _) = world.join("Chief", chief).await;
+    for line in ["war open 7", "war commanders 7", "war close 7"] {
+        let (reply, _) = gm_seen(&mut gm, gm_entity, line).await;
+        assert!(reply.ok, "{line}: {reply:?}");
+    }
+    let clans = world.server().clans(WORLD).unwrap();
+    assert_eq!(clans.membership(chief).unwrap().duty, 3);
+    world.war_tick().await.unwrap();
+    let row = stored(&world, 7).await;
+    assert_eq!((row.state, row.next_step), (WarPhase::Closing, 1));
+    assert_eq!(clans.membership(chief).unwrap().duty, 1);
+    drop(gm);
+    world.end().await;
 }
 
 /// WAR-030, WAR-032, WAR-034: `commanders_after` appoints by itself, and a later `war commanders`

@@ -183,17 +183,13 @@ pub(in crate::zone) async fn run(ctx: &mut Zone, command: CombatTestCommand) -> 
             });
         }
         CombatTestCommand::SpawnedNpc(template) => {
-            return ctx
-                .npcs
-                .entities
-                .values()
-                .find(|npc| npc.template == template && npc.spawn_index.is_some() && npc.alive())
-                .map(|npc| CombatTestReply::NpcSpawn {
-                    id: npc.id,
-                    kind: npc.kind,
-                    nation: npc.nation,
-                    position: npc.position,
-                });
+            let id = ctx.live_zone_spawn(template)?;
+            return ctx.npcs.entities.get(&id).map(|npc| CombatTestReply::NpcSpawn {
+                id: npc.id,
+                kind: npc.kind,
+                nation: npc.nation,
+                position: npc.position,
+            });
         }
         CombatTestCommand::RuleEntity(id) => {
             return ctx

@@ -20,6 +20,23 @@ async fn form(bot: &mut Bot, entity: EntityId) -> u32 {
     .await
 }
 
+/// The skill and effect tables of [`Arena::configured`] without wave B, with `skills` and
+/// `effects` rows added.
+fn tables_with(skills: &str, effects: &str) -> (String, String) {
+    (
+        format!(
+            "{}\n{}\n{skills}",
+            include_str!("../../zone/skills_cast.toml"),
+            include_str!("../../zone/skills_effects.toml"),
+        ),
+        format!(
+            "{}\n{}\n{effects}",
+            include_str!("../../zone/skills_cast_effects.toml"),
+            include_str!("../../zone/skills_effects_rows.toml"),
+        ),
+    )
+}
+
 /// SKS-051: an `after_hit` effect is skipped after a missed strike (0 hp); an area lists the
 /// nearest first, equal distances by ascending id, at most `max_targets`; `area_skip_protected`
 /// skips a protected player and a protected single target is `immune`. SKS-052: `strike` hits for
@@ -97,6 +114,121 @@ async fn sks_051_052_053_068_area_ties_immunity_spells_and_death_by_a_skill() {
     a.server.shutdown().await.unwrap();
 }
 
+/// SKS-051: an area takes in no dead target unless its effect affects `dead_friends` or
+/// resurrects: the area spell landed on a monster's corpse finds nothing, and the same spell on a
+/// live copy finds it.
+#[tokio::test]
+async fn sks_051_an_area_passes_over_a_corpse() {
+    let _timed = Timed::start("sks_051_corpse");
+    let mut a = Arena::with_effects(1, false, false, true).await;
+    let mut copies = Vec::new();
+    for at in [[11.0, 0.0, 4.0], [12.0, 0.0, 4.0]] {
+        let Reply::Spawned(copy) = a.command(Command::SpawnCopy { template: 1, at }).await else {
+            unreachable!()
+        };
+        a.command(Command::MoveNpc(copy, at)).await;
+        copies.push((copy, at));
+    }
+    a.command(Command::Kill(copies[0].0)).await;
+    let mut found = Vec::new();
+    for (_, at) in &copies {
+        let area = land(&mut a.caster, 130, None, Some(*at)).await;
+        found.push(
+            (area.entries.iter())
+                .filter(|hit| copies.iter().any(|(copy, _)| hit.target == *copy))
+                .map(|hit| hit.target)
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert_eq!(found, [vec![], vec![copies[1].0]]);
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-051: an area passes over a player hidden from its caster: the hostile observer's area on
+/// the owner's spot takes hp from the owner, and none once the owner is in stealth.
+#[tokio::test]
+async fn sks_051_an_area_passes_over_a_player_hidden_from_its_caster() {
+    use cs_bot::proto::entity_state_bits::HIDDEN;
+    let _timed = Timed::start("sks_051_hidden");
+    let (skills, effects) = tables_with(
+        "[[row]]\nid = 154\nname = \"test.area_everyone\"\naim = \"ground\"\naffects = \"everyone\"\nrange_mode = \"unlimited\"\n",
+        "[[row]]\nskill = 154\norder = 0\nkind = \"spell\"\namount = -1\nhit_mode = \"always\"\nradius = 1\n",
+    );
+    let mut a = Arena::configured(
+        1,
+        false,
+        false,
+        false,
+        None,
+        ArenaExtras {
+            rules: r#"
+rules.relation = function(a, b)
+    if a.id == b.id then return "self" end
+    return "enemy"
+end
+"#,
+            files: &[
+                ("tables/skills.toml", &skills),
+                ("tables/skill_effects.toml", &effects),
+            ],
+            ..ArenaExtras::default()
+        },
+    )
+    .await;
+    let owner = a.owner;
+    let hp = async |a: &Arena| {
+        let Reply::PlayerVitals { hp, state, .. } = a.command(Command::PlayerVitals(owner)).await else {
+            unreachable!()
+        };
+        (hp, state & HIDDEN != 0)
+    };
+    let mut seen = Vec::new();
+    for stealth in [false, true] {
+        if stealth {
+            land(&mut a.caster, 125, Some(owner), None).await;
+        }
+        let before = hp(&a).await;
+        a.observer.skill_cast(request(154, None, Some(ORIGIN))).unwrap();
+        world_message(&mut a.observer, |message| match message {
+            ServerMessage::SkillEffect(effect) if effect.skill == 154 => Some(()),
+            _ => None,
+        })
+        .await;
+        let after = hp(&a).await;
+        seen.push((before.1, before.0 - after.0));
+        if !stealth {
+            world_message(&mut a.caster, |message| match message {
+                ServerMessage::SkillEffect(effect) if effect.skill == 154 => Some(()),
+                _ => None,
+            })
+            .await;
+        }
+    }
+    assert_eq!(seen, [(false, 1), (true, 0)]);
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-051: a single target that died while the skill flew is no longer taken in: the spell
+/// lands on nothing.
+#[tokio::test]
+async fn sks_051_a_flight_lands_on_nothing_when_its_target_died() {
+    let _timed = Timed::start("sks_051_flight");
+    let mut a = Arena::start(1, false, false).await;
+    let npc = a.npc;
+    a.caster.skill_cast(request(6, Some(npc), None)).unwrap();
+    let shot = fire(&mut a.caster, 6).await;
+    assert!(shot.landing > 0.0);
+    a.command(Command::Kill(npc)).await;
+    a.tick(((shot.landing + 1.0) * 20.0) as u64).await;
+    let landed = world_message(&mut a.caster, |message| match message {
+        ServerMessage::SkillEffect(effect) if effect.cast == shot.cast => Some(effect),
+        _ => None,
+    })
+    .await;
+    assert_eq!(landed.entries, []);
+    a.server.shutdown().await.unwrap();
+}
+
 /// SKS-054: an over-time instance ticks at apply tick + ⌈20 × k × interval⌉ without any input
 /// (0.125 s: 3, 2, 3, 2 ticks); a second instance beyond `skills.over_time_max` is `refused` with
 /// `SkillFailed { already }`. SKS-068: the source of a fatal tick is the killer.
@@ -145,11 +277,31 @@ async fn sks_054_068_over_time_ticks_fractions_cap_and_killer() {
 
 /// SKS-069: a player's `spell` heal and each `over_time` heal tick of another player run
 /// `retarget` on an NPC within `npc.heal_notice_range` fighting the patient, with the healer as
-/// the attacker. SKS-053: a positive `spell` heals.
+/// the attacker; a spell or tick that leaves hp and mp no higher raises no notice. SKS-053: a positive
+/// `spell` heals.
 #[tokio::test]
 async fn sks_069_spell_and_periodic_heals_call_retarget_for_fighting_npcs() {
     let _timed = Timed::start("sks_069");
-    let mut a = Arena::start(1, false, false).await;
+    // Skill 152: one tick of -10 mp two seconds after it lands.
+    let (skills, effects) = tables_with(
+        "[[row]]\nid = 152\nname = \"test.periodic_drain\"\naim = \"target\"\naffects = \"everyone\"\nrange_mode = \"unlimited\"\n",
+        "[[row]]\nskill = 152\norder = 0\nkind = \"over_time\"\nstatus = 21\nstat = \"mp\"\ntotal = -10\nduration = 1\ninterval = 2\n",
+    );
+    let mut a = Arena::configured(
+        1,
+        false,
+        false,
+        false,
+        None,
+        ArenaExtras {
+            files: &[
+                ("tables/skills.toml", &skills),
+                ("tables/skill_effects.toml", &effects),
+            ],
+            ..ArenaExtras::default()
+        },
+    )
+    .await;
     let (healer, patient, npc) = (a.owner, a.peer, a.npc);
     for skill in [127, 143] {
         a.command(Command::OrderNpc {
@@ -180,6 +332,378 @@ async fn sks_069_spell_and_periodic_heals_call_retarget_for_fighting_npcs() {
         assert_eq!(args[1].field("id").unwrap().as_int(), Some(patient.into()));
         assert_eq!(args[2].field("id").unwrap().as_int(), Some(healer.into()));
     }
+    // Spells that take the patient's hp or its mp heal nothing: no notice.
+    a.command(Command::OrderNpc {
+        npc,
+        target: patient,
+        leash: 20.0,
+    })
+    .await;
+    a.command(Command::WatchRuleInputs(vec!["retarget".into()])).await;
+    let mut taken = Vec::new();
+    for skill in [126, 128] {
+        let entry = &land(&mut a.caster, skill, Some(patient), None).await.entries[0];
+        taken.push((entry.hp, entry.mp));
+    }
+    assert_eq!(taken, [(-14, 0), (0, -50)]);
+    let Reply::RuleInputs(rules) = a.command(Command::TakeRuleInputs).await else {
+        unreachable!()
+    };
+    assert_eq!(rules.get("retarget").map_or(0, Vec::len), 0, "{rules:?}");
+    // Nor does an over-time tick that harms hp or mp, or one that heals a patient already at
+    // full hp.
+    for (skill, hp) in [(133, 72), (143, 100), (152, 100)] {
+        if skill != 133 {
+            land(
+                &mut a.caster,
+                if skill == 143 { 127 } else { 129 },
+                Some(patient),
+                None,
+            )
+            .await;
+        }
+        let periodic = land(&mut a.caster, skill, Some(patient), None).await;
+        a.tick(39).await;
+        a.command(Command::OrderNpc {
+            npc,
+            target: patient,
+            leash: 20.0,
+        })
+        .await;
+        a.command(Command::WatchRuleInputs(vec!["retarget".into()])).await;
+        a.tick(1).await;
+        effect(&mut a.caster, periodic.cast).await;
+        let Reply::PlayerVitals { hp: left, .. } = a.command(Command::PlayerVitals(patient)).await else {
+            unreachable!()
+        };
+        let Reply::RuleInputs(rules) = a.command(Command::TakeRuleInputs).await else {
+            unreachable!()
+        };
+        let notices = rules.get("retarget").map_or(0, Vec::len);
+        assert_eq!((skill, left, notices), (skill, hp, 0), "{rules:?}");
+    }
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-053, SKS-054 (specs/32 `SelfStats.hp_source`, `TargetHp`): a spell or an over-time tick
+/// that changes a player's hp names its caster in that player's `SelfStats`, a heal as well as a
+/// harm, and pushes `TargetHp` to the caster; a spell that changes only mp does neither.
+#[tokio::test]
+async fn sks_053_054_hp_changed_by_a_spell_names_its_caster_and_pushes_target_hp() {
+    let _timed = Timed::start("sks_053_hp_source");
+    let mut a = Arena::configured(
+        1,
+        false,
+        false,
+        false,
+        None,
+        ArenaExtras {
+            files: &[
+                (
+                    "profile/profile.toml",
+                    "name = 'synthetic'\nversion = '1.0.0'\nprofile_api = '1.0'\n[parts]\nvalues = ['looks', 'interest', 'skills', 'npc', 'combat']",
+                ),
+                ("profile/combat.toml", "target_hp_push = true"),
+            ],
+            ..ArenaExtras::default()
+        },
+    )
+    .await;
+    let (caster, patient) = (a.owner, a.peer);
+    // The patient's next `SelfStats` with these vitals: its `hp_source`.
+    let source = async |bot: &mut Bot, hp: u32, mp: u32| {
+        world_message(bot, |message| match message {
+            ServerMessage::SelfStats(stats) if (stats.hp, stats.mp) == (hp, mp) => Some(stats.hp_source),
+            _ => None,
+        })
+        .await
+    };
+    // The caster's next `TargetHp` for the patient: its change.
+    let pushed = async |bot: &mut Bot| {
+        world_message(bot, |message| match message {
+            ServerMessage::TargetHp(hp) if hp.id == patient => Some(hp.change),
+            _ => None,
+        })
+        .await
+    };
+    let mut seen = Vec::new();
+    for (skill, hp, mp) in [(126, 86, 50), (127, 100, 50)] {
+        land(&mut a.caster, skill, Some(patient), None).await;
+        let named = source(&mut a.observer, hp, mp).await;
+        seen.push((skill, named, Some(pushed(&mut a.caster).await)));
+    }
+    // Only mp: no source, and the next push is the following harm's.
+    land(&mut a.caster, 128, Some(patient), None).await;
+    let named = source(&mut a.observer, 100, 0).await;
+    a.caster.skill_cast(request(126, Some(patient), None)).unwrap();
+    seen.push((128, named, None));
+    seen.push((
+        126,
+        source(&mut a.observer, 86, 0).await,
+        Some(pushed(&mut a.caster).await),
+    ));
+    // An over-time heal tick of 12, two seconds after it lands.
+    land(&mut a.caster, 143, Some(patient), None).await;
+    a.tick(40).await;
+    let named = source(&mut a.observer, 98, 0).await;
+    seen.push((143, named, Some(pushed(&mut a.caster).await)));
+    let caster = Some(caster);
+    assert_eq!(
+        seen,
+        [
+            (126, caster, Some(-14)),
+            (127, caster, Some(14)),
+            (128, None, None),
+            (126, caster, Some(-14)),
+            (143, caster, Some(12)),
+        ]
+    );
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-052: a `strike` skill applies `skill_damage`'s attacker outputs as WLD-081 does: the caster
+/// gains `attacker_hp`, then `attacker_mp`, and loses `attacker_hp_loss`, each given alone; a hp
+/// change pushes the caster its own `TargetHp`, and a loss that takes its last hp kills it.
+#[tokio::test]
+async fn sks_052_a_strike_skill_gives_and_takes_its_casters_vitals() {
+    let _timed = Timed::start("sks_052_attacker");
+    let mut a = Arena::configured(
+        1,
+        false,
+        false,
+        false,
+        None,
+        ArenaExtras {
+            rules: r#"
+rules.skill_damage = function(caster, target, skill)
+    local out = {hp = 1, mp = 0, attacker_hp = 0, attacker_mp = 0, attacker_hp_loss = 0, stun = 0}
+    if skill.id ~= 132 then
+        out.mp = 999
+    elseif caster.hp == 90 then
+        out.attacker_hp = 4
+    elseif caster.mp == 0 then
+        out.attacker_mp = 3
+    elseif caster.hp == 94 then
+        out.attacker_hp_loss = 2
+    else
+        out.attacker_hp_loss = 1000
+    end
+    return out
+end
+"#,
+            files: &[
+                (
+                    "profile/profile.toml",
+                    "name = 'synthetic'\nversion = '1.0.0'\nprofile_api = '1.0'\n[parts]\nvalues = ['looks', 'interest', 'skills', 'npc', 'combat']",
+                ),
+                ("profile/combat.toml", "target_hp_push = true"),
+            ],
+            ..ArenaExtras::default()
+        },
+    )
+    .await;
+    let (owner, npc) = (a.owner, a.npc);
+    let vitals = async |a: &Arena| {
+        let Reply::PlayerVitals { hp, mp, .. } = a.command(Command::PlayerVitals(owner)).await else {
+            unreachable!()
+        };
+        (hp, mp)
+    };
+    // The caster's next `TargetHp` about itself: its change.
+    let pushed = async |bot: &mut Bot| {
+        world_message(bot, |message| match message {
+            ServerMessage::TargetHp(hp) if hp.id == owner => Some(hp.change),
+            _ => None,
+        })
+        .await
+    };
+    a.command(Command::Strike {
+        attacker: npc,
+        target: owner,
+    })
+    .await;
+    land(&mut a.observer, 128, Some(owner), None).await;
+    world_message(&mut a.caster, |message| {
+        matches!(message, ServerMessage::SkillEffect(effect) if effect.skill == 128).then_some(())
+    })
+    .await;
+    assert_eq!(vitals(&a).await, (90, 0));
+    let mut seen = Vec::new();
+    land(&mut a.caster, 132, Some(npc), None).await;
+    seen.push((vitals(&a).await, Some(pushed(&mut a.caster).await)));
+    // Only mp: no push, so the next one is the following loss's.
+    land(&mut a.caster, 132, Some(npc), None).await;
+    seen.push((vitals(&a).await, None));
+    a.caster.skill_cast(request(132, Some(npc), None)).unwrap();
+    let change = pushed(&mut a.caster).await;
+    seen.push((vitals(&a).await, Some(change)));
+    land(&mut a.caster, 132, Some(npc), None).await;
+    seen.push((vitals(&a).await, Some(pushed(&mut a.caster).await)));
+    assert_eq!(
+        seen,
+        [
+            ((94, 0), Some(4)),
+            ((94, 3), None),
+            ((92, 3), Some(-2)),
+            ((0, 3), Some(-92))
+        ]
+    );
+    let death = world_message(&mut a.caster, |message| match message {
+        ServerMessage::Death(death) if death.id == owner => Some(death),
+        _ => None,
+    })
+    .await;
+    assert_eq!(death.killer, None);
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-052, SKS-051: a `strike` skill whose `skill_damage` gives `stun` > 0 gives a live struck
+/// player the `skills.stun_status` status for that time; one whose `stun` is 0 gives none.
+/// SKS-053: a `spell` on `mp` takes the rule's mp loss alone, and its stun too.
+#[tokio::test]
+async fn sks_052_a_strike_skills_stun_stuns_a_live_player() {
+    let _timed = Timed::start("sks_052_stun");
+    let (skills, effects) = tables_with(
+        "[[row]]\nid = 150\nname = \"test.stun_strike\"\naim = \"target\"\naffects = \"everyone\"\nrange_mode = \"unlimited\"\n\
+         [[row]]\nid = 153\nname = \"test.stun_drain\"\naim = \"target\"\naffects = \"everyone\"\nrange_mode = \"unlimited\"\n",
+        "[[row]]\nskill = 150\norder = 0\nkind = \"strike\"\nhit_mode = \"always\"\n\
+         [[row]]\nskill = 153\norder = 0\nkind = \"spell\"\nstat = \"mp\"\namount = -1\nhit_mode = \"always\"\n",
+    );
+    let mut a = Arena::configured(
+        1,
+        false,
+        false,
+        true,
+        None,
+        ArenaExtras {
+            rules: r#"
+rules.skill_damage = function(caster, target, skill)
+    if skill.id == 153 then
+        return {hp = 9, mp = 7, attacker_hp = 0, attacker_mp = 0, stun = 3}
+    end
+    local stun = if target.hp == 100 then 0 else 2
+    return {hp = 1, mp = 0, attacker_hp = 0, attacker_mp = 0, stun = stun}
+end
+"#,
+            files: &[
+                ("tables/skills.toml", &skills),
+                ("tables/skill_effects.toml", &effects),
+            ],
+            ..ArenaExtras::default()
+        },
+    )
+    .await;
+    let peer = a.peer;
+    // A spell takes only its stat's loss, and the stun.
+    let drain = land(&mut a.caster, 153, Some(peer), None).await;
+    assert_eq!((drain.entries[0].hp, drain.entries[0].mp), (0, -7));
+    let stunned = status_update(&mut a.observer).await;
+    let set: Vec<_> = (stunned.set.iter())
+        .map(|entry| (entry.status, entry.total))
+        .collect();
+    assert_eq!(set, [(7, Some(3.0))]);
+    a.tick(80).await;
+    let mut struck = Vec::new();
+    for _ in 0..2 {
+        struck.push(land(&mut a.caster, 150, Some(peer), None).await.entries[0].hp);
+    }
+    assert_eq!(struck, [-1, -1]);
+    // The next status the struck player is given is the second strike's stun.
+    let stunned = loop {
+        let update = status_update(&mut a.observer).await;
+        if !update.set.is_empty() {
+            break update;
+        }
+    };
+    let set: Vec<_> = stunned
+        .set
+        .iter()
+        .map(|entry| (entry.status, entry.total))
+        .collect();
+    assert_eq!(set, [(7, Some(2.0))]);
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-053: a heal is not a hit: a `spell` heal of a monster leaves it calm, while a harmful
+/// spell of the same caster makes it fight back (WLD-066).
+#[tokio::test]
+async fn sks_053_a_heal_draws_no_reaction_from_a_monster() {
+    let _timed = Timed::start("sks_053_heal_calm");
+    let mut a = Arena::start(1, false, false).await;
+    let Reply::Spawned(monster) = a
+        .command(Command::SpawnCopy {
+            template: 5,
+            at: GROUND,
+        })
+        .await
+    else {
+        unreachable!()
+    };
+    let mut targets = Vec::new();
+    for skill in [127, 126] {
+        land(&mut a.caster, skill, Some(monster), None).await;
+        let Reply::Brain { target, .. } = a.command(Command::InspectBrain(monster)).await else {
+            unreachable!()
+        };
+        targets.push((skill, target));
+    }
+    assert_eq!(targets, [(127, None), (126, Some(a.owner))]);
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-054: protection is checked on each scheduled tick, and only a harmful tick is `immune`.
+/// Once its target is protected, a harming over-time instance's tick is `immune` and takes
+/// nothing, while a healing one's tick and a tick of change 0 are hits.
+#[tokio::test]
+async fn sks_054_only_a_harmful_tick_on_a_protected_player_is_immune() {
+    let _timed = Timed::start("sks_054_protected");
+    // Skill 151: ten ticks of -1 ÷ 10, truncated to 0, one a second.
+    let (skills, effects) = tables_with(
+        "[[row]]\nid = 151\nname = \"test.periodic_zero\"\naim = \"target\"\naffects = \"everyone\"\nrange_mode = \"unlimited\"\n",
+        "[[row]]\nskill = 151\norder = 0\nkind = \"over_time\"\nstatus = 21\ntotal = -1\nduration = 10\ninterval = 1\n",
+    );
+    let mut a = Arena::configured(
+        1,
+        false,
+        false,
+        false,
+        None,
+        ArenaExtras {
+            files: &[
+                ("tables/skills.toml", &skills),
+                ("tables/skill_effects.toml", &effects),
+            ],
+            ..ArenaExtras::default()
+        },
+    )
+    .await;
+    let peer = a.peer;
+    land(&mut a.caster, 126, Some(peer), None).await;
+    let mut casts = BTreeMap::new();
+    for skill in [133, 143, 151] {
+        casts.insert(land(&mut a.caster, skill, Some(peer), None).await.cast, skill);
+    }
+    a.command(Command::Protect(peer, true)).await;
+    // A second on: the zero tick; two seconds on: one tick of each instance.
+    a.tick(40).await;
+    let mut ticks = BTreeMap::new();
+    while ticks.len() < 3 {
+        let effect = world_message(&mut a.caster, |message| match message {
+            ServerMessage::SkillEffect(effect) => Some(effect),
+            _ => None,
+        })
+        .await;
+        let hit = &effect.entries[0];
+        ticks.entry(casts[&effect.cast]).or_insert((hit.result, hit.hp));
+    }
+    assert_eq!(
+        ticks.into_iter().collect::<Vec<_>>(),
+        [
+            (133, (SkillHitResult::Immune, 0)),
+            (143, (SkillHitResult::Hit, 12)),
+            (151, (SkillHitResult::Hit, 0)),
+        ]
+    );
     a.server.shutdown().await.unwrap();
 }
 
@@ -435,6 +959,77 @@ async fn sks_003_063_065_066_067_forms_taunt_wear_and_script_follow_the_effect_r
             .set
             .iter()
             .any(|status| status.status == 28 && status.total == Some(2.))
+    );
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-067: a `script` effect harms when its rule takes hp or mp: a rule that takes only hp, and
+/// then one that takes only mp, each cost the target what they take. A target the script kills
+/// gains none of the mp it gives, as a spell heals only the living.
+#[tokio::test]
+async fn sks_067_a_script_that_takes_only_hp_or_only_mp_harms() {
+    let _timed = Timed::start("sks_067_one_sided");
+    let extras = ArenaExtras {
+        rules: r#"
+rules.signed_effect = function(caster)
+    if caster.hp == 100 then return {hp = -9, mp = 0, statuses = {}, result = "hit"} end
+    if caster.mp == 50 then return {hp = 0, mp = -3, statuses = {}, result = "hit"} end
+    return {hp = -1000, mp = 3, statuses = {}, result = "hit"}
+end
+"#,
+        ..ArenaExtras::default()
+    };
+    let mut a = Arena::configured(1, false, false, false, Some(false), extras).await;
+    let mut taken = Vec::new();
+    for _ in 0..3 {
+        let hit = &land(&mut a.caster, 207, None, None).await.entries[0];
+        taken.push((hit.hp, hit.mp, hit.result));
+    }
+    assert_eq!(
+        taken,
+        [
+            (-9, 0, SkillHitResult::Hit),
+            (0, -3, SkillHitResult::Hit),
+            (-91, 0, SkillHitResult::Hit)
+        ]
+    );
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-053: a `spell` harms only when its `amount` is below 0. On a protected player a harmful
+/// spell is `immune`, while a spell of amount 0 is a `hit` that changes nothing.
+#[tokio::test]
+async fn sks_053_a_spell_of_amount_0_is_not_harmful() {
+    let _timed = Timed::start("sks_053_zero");
+    let heal = "skill = 127\norder = 0\nkind = \"spell\"\namount = 999\n";
+    let effects = format!(
+        "{}\n{}",
+        include_str!("../../zone/skills_cast_effects.toml"),
+        include_str!("../../zone/skills_effects_rows.toml")
+    );
+    assert!(effects.contains(heal));
+    let effects = effects.replacen(heal, &heal.replace("999", "0"), 1);
+    let mut a = Arena::configured(
+        1,
+        false,
+        false,
+        true,
+        None,
+        ArenaExtras {
+            files: &[("tables/skill_effects.toml", &effects)],
+            ..ArenaExtras::default()
+        },
+    )
+    .await;
+    a.command(Command::Protect(a.peer, true)).await;
+    let mut landed = Vec::new();
+    for skill in [126, 127] {
+        let hit = &land(&mut a.caster, skill, Some(a.peer), None).await.entries[0];
+        landed.push((skill, hit.result, hit.hp));
+    }
+    assert_eq!(
+        landed,
+        [(126, SkillHitResult::Immune, 0), (127, SkillHitResult::Hit, 0)]
     );
     a.server.shutdown().await.unwrap();
 }

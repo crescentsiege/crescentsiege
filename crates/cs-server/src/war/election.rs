@@ -929,4 +929,103 @@ mod tests {
         assert!(ElectionSchedule::new("weeks:1", 7, "12:00").is_err());
         assert!(ElectionSchedule::new("weeks:1", 1, "24:00").is_err());
     }
+
+    fn ballot(nominees: &[u64], votes: &[(u64, u64)]) -> Election {
+        Election {
+            nominees: nominees
+                .iter()
+                .map(|&id| Nominee {
+                    character: CharId(id),
+                    plan: None,
+                })
+                .collect(),
+            votes: votes
+                .iter()
+                .map(|&(voter, choice)| (CharId(voter), CharId(choice)))
+                .collect(),
+            ..Election::default()
+        }
+    }
+
+    /// WAR-091: the nominee with the most votes wins; ties go to the earliest nomination; with no
+    /// nominee nobody wins.
+    #[test]
+    fn war_091_the_most_votes_win_and_ties_go_to_the_earliest_nomination() {
+        assert_eq!(
+            winner(&ballot(&[10, 20, 30], &[(1, 20), (2, 30), (3, 20)])),
+            Some(CharId(20))
+        );
+        assert_eq!(
+            winner(&ballot(&[10, 20, 30], &[(1, 30), (2, 20)])),
+            Some(CharId(20))
+        );
+        assert_eq!(winner(&ballot(&[10, 20], &[])), Some(CharId(10)));
+        assert_eq!(winner(&ballot(&[], &[(1, 20)])), None);
+    }
+
+    /// WAR-091: nomination runs from `nomination` until `starts`, the election until `ends`; a
+    /// finished election is closed even inside that window, and an unfinished one past `ends`.
+    #[test]
+    fn war_091_election_phases_follow_the_window_and_close_once_finished() {
+        let mut row = Election {
+            nomination: 100,
+            starts: 200,
+            ends: 300,
+            ..Election::default()
+        };
+        let phases = |row: &Election| [99, 100, 199, 200, 299, 300].map(|now| phase(row, now));
+        use ElectionPhase::{Election as Vote, Nomination, None as Closed};
+        assert_eq!(phases(&row), [Closed, Nomination, Nomination, Vote, Vote, Closed]);
+        row.special = true;
+        assert_eq!(phase(&row, 250), ElectionPhase::ImpeachmentElection);
+        row.finished = true;
+        assert_eq!(phases(&row), [Closed; 6]);
+    }
+
+    /// WAR-091: an every-N-weeks election counts whole periods from the first such weekday after
+    /// the epoch, however many have passed.
+    #[test]
+    fn war_091_a_weekly_election_counts_whole_periods_since_the_epoch() {
+        let weekly = ElectionSchedule::new("weeks:2", 0, "02:00").unwrap();
+        // Day 75 is two days into the sixth two-week period from day 3 (73): the next is day 87.
+        assert_eq!(weekly.next(75 * DAY, 0), Some(87 * DAY + 2 * HOUR));
+        assert_eq!(weekly.next(73 * DAY, 0), Some(73 * DAY + 2 * HOUR));
+    }
+
+    /// WAR-091: `day` counts weekdays from Sunday, so a weekly election on day 2 falls on the
+    /// Tuesdays (day 5 after the epoch and every seven days on), the same day until its time and
+    /// a week later after it.
+    #[test]
+    fn war_091_a_weekly_election_falls_on_its_weekday() {
+        let tuesdays = ElectionSchedule::new("weeks:1", 2, "02:00").unwrap();
+        // Day 75 is a Tuesday (5 + 7 * 10).
+        assert_eq!(tuesdays.next(75 * DAY, 0), Some(75 * DAY + 2 * HOUR));
+        assert_eq!(tuesdays.next(75 * DAY + 2 * HOUR, 0), Some(82 * DAY + 2 * HOUR));
+        assert_eq!(tuesdays.next(78 * DAY, 0), Some(82 * DAY + 2 * HOUR));
+    }
+
+    /// WAR-091: a monthly election whose day has passed in December comes on that day of January
+    /// of the next year.
+    #[test]
+    fn war_091_a_monthly_election_after_december_moves_to_the_next_year() {
+        let monthly = ElectionSchedule::new("month", 1, "01:00").unwrap();
+        // 15 December 1970 (day 348) to 1 January 1971 (day 365), 01:00.
+        assert_eq!(monthly.next(348 * DAY, 0), Some(365 * DAY + HOUR));
+    }
+
+    /// WAR-091: `war.election` takes exactly `every`, `day` and `time`; a key more or fewer is
+    /// refused.
+    #[test]
+    fn war_091_the_election_table_takes_exactly_every_day_and_time() {
+        let table = |text: &str| text.parse::<toml::Table>().unwrap();
+        assert_eq!(
+            ElectionSchedule::from_table(&table("every = 'weeks:2'\nday = 0\ntime = '02:00'")),
+            ElectionSchedule::new("weeks:2", 0, "02:00")
+        );
+        assert!(ElectionSchedule::from_table(&table("every = 'weeks:2'\nday = 0")).is_err());
+        assert!(
+            ElectionSchedule::from_table(&table("every = 'weeks:2'\nday = 0\ntime = '02:00'\nextra = 1"))
+                .is_err()
+        );
+    }
 }

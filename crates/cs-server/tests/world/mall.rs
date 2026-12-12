@@ -703,6 +703,8 @@ async fn t_mcs_07_order_quote_limits_dates_and_session_end() {
     peer.stall_close().unwrap();
     open(&mut bot, 21).await;
     bot.logout().await.unwrap();
+    // The `Disconnect` comes before the server drops the account (SES-003).
+    crate::login_network::released(&server, "customer").await;
     let (mut bot, entity, _) = arrive(&server, tls, "customer", id).await;
     buy(&bot, 22, 3, 1);
     result(&mut bot, 22, ItemCode::WrongState).await;
@@ -1013,6 +1015,7 @@ async fn t_mcs_06_play_cap_across_midnight_and_relogin() {
     advance_minute().await;
     assert_eq!((snapshot(), minutes()), (0, 1));
     bot.logout().await.unwrap();
+    crate::login_network::released(&server, "customer").await;
     let (mut bot, _, _) = arrive(&server, tls, "customer", id).await;
     open(&mut bot, 2).await;
     advance_minute().await;

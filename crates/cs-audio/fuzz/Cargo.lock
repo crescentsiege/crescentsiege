@@ -140,7 +140,7 @@ dependencies = [
 
 [[package]]
 name = "cs-audio"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "claxon",
  "cs-formats",
@@ -161,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "cs-formats"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "basisu",
  "blake3",

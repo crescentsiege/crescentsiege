@@ -107,9 +107,17 @@ pub(super) struct Npc {
     pub(super) total_damage: u64,
     pub(super) last_combat: Option<u64>,
     pub(super) zone_object_override: Option<u32>,
+    /// Q-1749: the NPC's assigned type when it differs from its template's `type` (the spawn's
+    /// `type`, SVD-010, or a replay placement's, REF-020A). Rules see it as `template.type`,
+    /// Interact routes by it and `EntitySpawn.npc_type` carries it.
+    npc_type: Option<u8>,
     /// Some for replay placements, with the value indicating whether AI is held.
     #[cfg(feature = "test-hooks")]
     replay_held: Option<bool>,
+    /// REF-020A: the replay killed this NPC while it was held, so its corpse and respawn wait for
+    /// `release_npc_for_test`.
+    #[cfg(feature = "test-hooks")]
+    replay_corpse: bool,
 }
 
 #[derive(Default)]
@@ -213,6 +221,9 @@ impl Npc {
             idle_ticks,
             #[cfg(feature = "test-hooks")]
             replay_held: None,
+            #[cfg(feature = "test-hooks")]
+            replay_corpse: false,
+            npc_type: origin.npc_type.filter(|npc_type| *npc_type != template.r#type),
             delay: idle_ticks,
             last_action: tick,
             home: position,
@@ -306,6 +317,31 @@ impl Npc {
         }
     }
 
+    /// REF-020A: a held replay corpse keeps its death timers waiting until it is released.
+    fn death_timers_held(&self) -> bool {
+        #[cfg(feature = "test-hooks")]
+        {
+            self.replay_corpse && self.replay_held == Some(true)
+        }
+        #[cfg(not(feature = "test-hooks"))]
+        {
+            false
+        }
+    }
+
+    /// Q-1749: the NPC's type when it differs from its template's `type`, else none (the
+    /// effective type is then the template's).
+    pub(super) fn type_override(&self) -> Option<u8> {
+        self.npc_type
+    }
+
+    /// Q-1749: assigns the NPC type `npc_type` (none = the template's, `template_type`) and says
+    /// whether the effective type changed.
+    pub(super) fn assign_type(&mut self, npc_type: Option<u8>, template_type: u8) -> bool {
+        let npc_type = npc_type.filter(|npc_type| *npc_type != template_type);
+        std::mem::replace(&mut self.npc_type, npc_type) != npc_type
+    }
+
     fn record_damage(&mut self, player: Option<CharId>, credited_hp: u32, limit: usize) {
         let damage = u64::from(credited_hp);
         self.total_damage = self.total_damage.saturating_add(damage);
@@ -380,6 +416,7 @@ impl Npc {
             }),
             reach_radius: Some(self.tactics.strike_radius),
             arrival: None,
+            npc_type: self.npc_type,
         }
     }
 }
@@ -400,6 +437,8 @@ pub(crate) fn spawned_npc_view(
 struct Origin {
     index: Option<usize>,
     pub(super) zone_object_override: Option<u32>,
+    /// SVD-010: the spawn's NPC type, or a replay placement's (Q-1749).
+    npc_type: Option<u8>,
     movement: SpawnMove,
     confine: Option<[f32; 4]>,
 }
@@ -505,6 +544,7 @@ impl Zone {
             let origin = Origin {
                 index: Some(resolved.index),
                 zone_object_override: resolved.spawn.zone_object,
+                npc_type: resolved.npc_type(),
                 movement: resolved.spawn.movement,
                 confine: resolved.spawn.confine,
             };

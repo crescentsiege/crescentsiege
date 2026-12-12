@@ -2286,6 +2286,7 @@ tags=[{when='id = 2',tag=true,shade=true}]
                 companion: None,
                 reach_radius: None,
                 arrival: None,
+                npc_type: None,
             };
             assert!(world.observe(&spawn, &content, 0.0));
         }

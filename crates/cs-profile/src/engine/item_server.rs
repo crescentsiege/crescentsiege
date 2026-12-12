@@ -365,7 +365,8 @@ pub fn register_tables(tables: &mut EngineTables) -> Result<(), DeclareError> {
                 reference("item", ITEMS),
                 range("page", U32, 0, 255),
                 range("place", U32, 0, 255),
-                int("price", U64).nullable(),
+                // Q-1743: a price the rules can take exactly (ARCH-050); a larger one is an invalid row.
+                range("price", U64, 0, i128::from(EXACT_INTEGER_MAX)).nullable(),
                 int("stock", U32).nullable(),
                 int("restock", U32).with_default(0),
             ],

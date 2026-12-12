@@ -333,6 +333,72 @@ rect=[50,0,90,40]
     }
 }
 
+/// IWN-051: a line break in a row's formatted text starts a new tooltip line, with or without `split`; `split` also
+/// breaks at `|`. Each part keeps the row's colour, style and alignment.
+#[test]
+fn iwn_051_line_breaks_in_a_row_start_new_lines() {
+    let mut fixture = Fixture::new(
+        r#"
+[tooltip]
+lines=[
+    {text="One\nTwo", style='title', align='left'},
+    {text="*A\r\nB|C*", split=true, align='centre'},
+]
+"#,
+    );
+    let status = Status::default();
+    let player = status.values(
+        &fixture.character,
+        &fixture.tables,
+        fixture.profile.profile(),
+        0,
+        0,
+        0,
+    );
+    let data = source::Data {
+        profile: Some(&fixture.profile),
+        tables: &fixture.tables,
+    };
+    let listing = entry(BAG, 1);
+    let item = data.item(&listing.inst);
+    let window = WindowFields::default();
+    let mut composer = Composer {
+        strings: Strings {
+            text: Text {
+                profile: fixture.profile.profile(),
+                catalog: &fixture.catalog,
+                language: "en",
+            },
+            formats: &mut fixture.formats,
+        },
+        settings: &fixture.settings,
+        rows: &fixture.rows,
+        body_limit: None,
+        money_items: &[],
+    };
+    let ctx = ItemContext {
+        item,
+        kind: Kind::Inventory,
+        window: &window,
+        player: &player,
+        now: 0,
+    };
+    let lines = composer.item(&ctx, None, |_, _| vec![]);
+    assert_eq!(
+        lines
+            .iter()
+            .map(|line| (line.text.as_str(), line.style.as_str(), line.align))
+            .collect::<Vec<_>>(),
+        [
+            ("One", "title", Align::Left),
+            ("Two", "title", Align::Left),
+            ("*A", "body", Align::Centre),
+            ("B", "body", Align::Centre),
+            ("C*", "body", Align::Centre),
+        ]
+    );
+}
+
 #[test]
 fn t_iwn_06_context_limits_gold_and_four_corners() {
     let mut fixture = Fixture::new(

@@ -680,3 +680,25 @@ fn srv_002_character_move_writes_zone_position_and_heading() {
     }
     assert_eq!(db.load_character(mover).unwrap().unwrap().state, moved.state);
 }
+
+/// REF-020A (Q-1726): a start's `national_points` and `gm` are seeded before the server loads:
+/// the points as the saved war standing (WAR-042's `points`, which the server sends as the
+/// `points.stat` stat), the GM level on the account, which login reads.
+#[test]
+fn ref_020a_a_start_seeds_national_points_and_the_gm_level() {
+    let clock = ManualClock::new(NOW);
+    let db = storage(&clock);
+    let owner = account(&db, "Seeded");
+    let created = db.create_character(&character(owner, 1, 0, "Seeded")).unwrap();
+    let mut state = created.state.clone();
+    state.standing.points = 4_321;
+    db.save_character_state(created.id, &state).unwrap();
+    let loaded = db.load_character(created.id).unwrap().unwrap().state;
+    assert_eq!((loaded.standing.points, loaded.standing.points_month), (4_321, 0));
+
+    db.set_gm_level(owner, crate::GmLevel::Helper).unwrap();
+    assert_eq!(
+        db.get_account_by_id(owner).unwrap().unwrap().gm_level,
+        crate::GmLevel::Helper
+    );
+}

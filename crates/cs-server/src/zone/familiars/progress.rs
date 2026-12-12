@@ -2,7 +2,10 @@ use cs_proto::{CompanionGoneReason, EntityId, FamiliarProgress, LevelChange, Ser
 use cs_script::{Value, View};
 use cs_storage::{FamiliarRecord, FamiliarWrite, InventorySlot};
 
+use crate::data::ServerData;
+use crate::inventory::InventoryProfile;
 use crate::login::now;
+use crate::zone::rules::Rules;
 
 use super::{Kind, Stats, Zone};
 
@@ -49,72 +52,91 @@ impl Kind {
     }
 }
 
+/// FMS-050's stats of `kind` at `level` with the items of its familiar `places`: the kind's row (its template's
+/// `npc_combat` values where the row gives 0), then the `companion_stats` rule (FMS-140) when scripted. The zone
+/// and [`crate::content::ContentBundle::familiar_record`] both come here, so a seeded record's hp and mp are the
+/// ones the zone gives.
+pub(super) fn companion_stats(
+    rules: &Rules,
+    data: &ServerData,
+    profile: &InventoryProfile,
+    kind: &Kind,
+    level: u16,
+    places: &[InventorySlot],
+) -> Option<Stats> {
+    let mut bonuses = [0_i64; 2];
+    for slot in places {
+        let Some(item) = profile.catalog.resolve(slot.item.item) else {
+            continue;
+        };
+        if !matches!(
+            item.get("category"),
+            Some(cs_world::items::ItemValue::Enum {
+                name: "weapon" | "shield" | "armour" | "accessory",
+                ..
+            })
+        ) {
+            continue;
+        }
+        for (bonus, name) in bonuses.iter_mut().zip(["attack", "defence"]) {
+            if let Some(cs_world::items::ItemValue::Int(value)) = item.get(name) {
+                *bonus = bonus.saturating_add(value);
+            }
+        }
+    }
+    let mut stats = kind.stats(data.npc(kind.template)?, level, bonuses);
+    if rules.is_scripted("companion_stats") {
+        let items = places
+            .iter()
+            .filter_map(|slot| Some(profile.item_view(profile.catalog.resolve(slot.item.item)?, &slot.item)))
+            .collect();
+        if let Some(result) = rules.call_override(
+            "companion_stats",
+            &[kind.view(), Value::Int(level.into()), Value::List(items)],
+        ) {
+            let uint = |key| {
+                result
+                    .field(key)
+                    .and_then(unsigned)
+                    .and_then(|value| u32::try_from(value).ok())
+            };
+            let number = |key| {
+                result
+                    .field(key)
+                    .and_then(|value| value.as_real())
+                    .map(|value| value as f32)
+            };
+            stats.hp = uint("hp_max").unwrap_or(stats.hp);
+            stats.mp = uint("mp_max").unwrap_or(stats.mp);
+            stats.attack = uint("attack").unwrap_or(stats.attack);
+            stats.defence = uint("defence").unwrap_or(stats.defence);
+            stats.attack_range = number("attack_range").unwrap_or(stats.attack_range);
+            stats.attack_interval = number("attack_interval").unwrap_or(stats.attack_interval);
+            stats.search_range = number("search_range").unwrap_or(stats.search_range);
+            stats.speed = number("speed").unwrap_or(stats.speed);
+            if let Some(Value::List(resists)) = result.field("resists") {
+                stats.resists = resists
+                    .into_iter()
+                    .filter_map(unsigned)
+                    .filter_map(|n| u16::try_from(n).ok())
+                    .take(8)
+                    .collect();
+            }
+        }
+    }
+    Some(stats)
+}
+
 impl Zone {
     pub(super) fn companion_stats(&self, kind: &Kind, level: u16, places: &[InventorySlot]) -> Option<Stats> {
-        let profile = &self.simulation.inventory;
-        let mut bonuses = [0_i64; 2];
-        for slot in places {
-            let Some(item) = profile.catalog.resolve(slot.item.item) else {
-                continue;
-            };
-            if !matches!(
-                item.get("category"),
-                Some(cs_world::items::ItemValue::Enum {
-                    name: "weapon" | "shield" | "armour" | "accessory",
-                    ..
-                })
-            ) {
-                continue;
-            }
-            for (bonus, name) in bonuses.iter_mut().zip(["attack", "defence"]) {
-                if let Some(cs_world::items::ItemValue::Int(value)) = item.get(name) {
-                    *bonus = bonus.saturating_add(value);
-                }
-            }
-        }
-        let mut stats = kind.stats(self.simulation.data.npc(kind.template)?, level, bonuses);
-        if self.rules.is_scripted("companion_stats") {
-            let items = places
-                .iter()
-                .filter_map(|slot| {
-                    Some(profile.item_view(profile.catalog.resolve(slot.item.item)?, &slot.item))
-                })
-                .collect();
-            if let Some(result) = self.rules.call_override(
-                "companion_stats",
-                &[kind.view(), Value::Int(level.into()), Value::List(items)],
-            ) {
-                let uint = |key| {
-                    result
-                        .field(key)
-                        .and_then(unsigned)
-                        .and_then(|value| u32::try_from(value).ok())
-                };
-                let number = |key| {
-                    result
-                        .field(key)
-                        .and_then(|value| value.as_real())
-                        .map(|value| value as f32)
-                };
-                stats.hp = uint("hp_max").unwrap_or(stats.hp);
-                stats.mp = uint("mp_max").unwrap_or(stats.mp);
-                stats.attack = uint("attack").unwrap_or(stats.attack);
-                stats.defence = uint("defence").unwrap_or(stats.defence);
-                stats.attack_range = number("attack_range").unwrap_or(stats.attack_range);
-                stats.attack_interval = number("attack_interval").unwrap_or(stats.attack_interval);
-                stats.search_range = number("search_range").unwrap_or(stats.search_range);
-                stats.speed = number("speed").unwrap_or(stats.speed);
-                if let Some(Value::List(resists)) = result.field("resists") {
-                    stats.resists = resists
-                        .into_iter()
-                        .filter_map(unsigned)
-                        .filter_map(|n| u16::try_from(n).ok())
-                        .take(8)
-                        .collect();
-                }
-            }
-        }
-        Some(stats)
+        companion_stats(
+            &self.rules,
+            &self.simulation.data,
+            &self.simulation.inventory,
+            kind,
+            level,
+            places,
+        )
     }
 
     fn experience_next(&self, record: &FamiliarRecord) -> u64 {

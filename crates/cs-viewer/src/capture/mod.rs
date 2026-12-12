@@ -213,17 +213,29 @@ pub fn run(
                 entry
             }
             Err(error) => {
-                let id = bytes
+                let header = bytes
                     .ok()
-                    .and_then(|bytes| toml::from_slice::<CaptureId>(&bytes).ok()?.id);
+                    .and_then(|bytes| toml::from_slice::<CaptureId>(&bytes).ok());
+                let (id, kind) = header.map_or((None, None), |header| (header.id, header.kind));
                 if let Some(id) = &id
                     && filter.is_some_and(|prefix| !id.starts_with(prefix))
                 {
                     continue;
                 }
-                Entry {
-                    id: id.unwrap_or_else(|| relative.clone()),
-                    ..Entry::invalid(relative, error)
+                let id = id.unwrap_or_else(|| relative.clone());
+                if kind.as_deref() == Some("session") {
+                    Entry {
+                        id,
+                        file: relative,
+                        status: Status::Skipped,
+                        reason: Some(SESSION_SKIP.into()),
+                        ..Entry::default()
+                    }
+                } else {
+                    Entry {
+                        id,
+                        ..Entry::invalid(relative, error)
+                    }
                 }
             }
         };
@@ -407,7 +419,11 @@ impl ImageRun<'_> {
 #[derive(Deserialize)]
 struct CaptureId {
     id: Option<String>,
+    kind: Option<String>,
 }
+
+/// A session capture (REF-030) replays in the client (REF-033); the viewer lists it as skipped.
+const SESSION_SKIP: &str = "session captures replay in the client (REF-033)";
 
 struct References<'a> {
     root: &'a Path,
@@ -426,7 +442,7 @@ impl References<'_> {
             let mut index = BTreeMap::<String, Vec<PathBuf>>::new();
             for file in self.files.iter().chain(&sibling_files) {
                 if let Ok(bytes) = read_manifest(file)
-                    && let Ok(CaptureId { id: Some(id) }) = toml::from_slice(&bytes)
+                    && let Ok(CaptureId { id: Some(id), .. }) = toml::from_slice(&bytes)
                 {
                     index.entry(id).or_default().push(file.clone());
                 }
@@ -551,6 +567,61 @@ mod tests {
     fn capture_settings(text: &str, world: bool) -> Result<Settings> {
         let values: BTreeMap<String, toml::Value> = toml::from_str(text).unwrap();
         Settings::from_values(render_settings(), &values, world)
+    }
+
+    // REF-021, REF-033: a session capture in a full run is skipped as the client's, not failed as an unreadable
+    // manifest; a broken manifest beside it still fails.
+    #[test]
+    fn ref_021_a_session_capture_is_skipped_and_a_broken_manifest_still_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        cs_testdata::generate_with_capture_assets(&source).unwrap();
+        let package = crate::package::open_folder(&source, cs_pack_core::Limits::default()).unwrap();
+        let suite = root.path().join("captures");
+        for (folder, text) in [
+            (
+                "session/walk",
+                "id = 'session/walk'\nkind = 'session'\nzone = 'synthetic'\n",
+            ),
+            ("broken/kind", "id = 'broken/kind'\nkind = 'replay'\n"),
+        ] {
+            fs::create_dir_all(suite.join(folder)).unwrap();
+            fs::write(suite.join(folder).join("capture.toml"), text).unwrap();
+        }
+        let report = root.path().join("report");
+        let result = run(
+            &suite,
+            &report,
+            None,
+            Arc::clone(&package.resolver),
+            RuntimeProfile::load(&package.resolver, &[]).unwrap(),
+            render_settings(),
+        );
+        let json: serde_json::Value =
+            serde_json::from_slice(&fs::read(report.join("report.json")).unwrap()).unwrap();
+        assert!(result.is_err(), "{json}");
+        assert_eq!(
+            (
+                json["pass"].as_u64(),
+                json["fail"].as_u64(),
+                json["skip"].as_u64()
+            ),
+            (Some(0), Some(1), Some(1)),
+            "{json}"
+        );
+        let entry = |id: &str| {
+            json["captures"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["id"] == id)
+                .cloned()
+                .unwrap()
+        };
+        let session = entry("session/walk");
+        assert_eq!(session["status"], "skipped", "{session}");
+        assert_eq!(session["reason"], SESSION_SKIP, "{session}");
+        assert_eq!(entry("broken/kind")["status"], "fail");
     }
 
     // AUF-010, T-ANI-06: the synthetic character and effect sound recordings match what the capture runtime plays,

@@ -91,6 +91,7 @@ fn skill_tables(content: &mut FrontContent, npc_action: &str) {
             tree(11, 0, vec![1], vec![]),
             tree(12, 1, vec![2], vec![]),
             tree(13, 3, vec![2], vec![81]),
+            tree(14, 0, vec![3], vec![]),
         ],
     );
     table(
@@ -126,6 +127,10 @@ fn skill_tables(content: &mut FrontContent, npc_action: &str) {
             skill(27, 12, "other").with("weapon_any", true),
             skill(28, 13, "form").with("forms", vec![81_u32]),
             skill(29, 10, "quest").with("quest", 99_u32),
+            skill(30, 14, "archery")
+                .with("forms", vec![81_u32])
+                .with("no_form", true),
+            skill(31, 14, "form").with("forms", vec![81_u32]),
         ],
     );
     let page = |id, classes: Vec<u32>| {
@@ -339,6 +344,7 @@ lines=[
 "skills.fixture.empty"="Empty"
 "skills.fixture.other"="Other"
 "skills.fixture.form"="Form"
+"skills.fixture.archery"="Archery"
 "skills.fixture.quest"="Quest"
 "skills.fixture.description"="Fixture description"
 "skills.fixture.mp_cost"="MP cost {value}"
@@ -702,6 +708,38 @@ fn t_skc_01_tabs_pages_and_rebuilds() {
     assert_eq!(text(&front, "skills", "slot_name_0"), "Form");
     deliver(&mut front, &mut clock, 104);
     assert_eq!(visual(&front, "tab_1"), ButtonVisual::Pressed);
+}
+
+// SKC-013 (Q-1741): a `no_form` skill whose `forms` holds only a transformation form is listed in no form and in
+// that form; the same skill without `no_form` only in the form.
+#[test]
+fn skc_013_no_form_skill_with_a_form_list_is_listed_outside_the_form() {
+    let source = source("", &[], false, false, true);
+    let script = WorldScript::new(OWN)
+        .on_send(
+            inject(100),
+            [(0, ServerMessage::ClassChanged { id: OWN, class: 3 })],
+        )
+        .on_send(inject(101), [(0, form(81))])
+        .on_send(inject(102), [(0, form(0))]);
+    let (mut front, mut clock, _) = start(script, &source);
+    let listed = |front: &FrontRuntime| {
+        (0..2)
+            .map(|slot| format!("slot_name_{slot}"))
+            .filter(|control| visible(front, control))
+            .map(|control| text(front, "skills", &control).to_owned())
+            .collect::<Vec<_>>()
+    };
+
+    deliver(&mut front, &mut clock, 100);
+    open(&mut front, &mut clock);
+    assert_eq!(visual(&front, "tab_0"), ButtonVisual::Pressed);
+    assert_eq!(listed(&front), ["Archery"], "no form: only the `no_form` skill");
+    deliver(&mut front, &mut clock, 101);
+    assert_eq!(visual(&front, "tab_0"), ButtonVisual::Pressed);
+    assert_eq!(listed(&front), ["Archery", "Form"], "in the listed form: both");
+    deliver(&mut front, &mut clock, 102);
+    assert_eq!(listed(&front), ["Archery"], "back in no form");
 }
 
 #[test]

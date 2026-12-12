@@ -1077,7 +1077,18 @@ pub(super) fn npc_view(
     tables: &crate::data::skills::SkillTables,
     hz: u16,
 ) -> Result<EntityView, ViewError> {
-    let template = template_view(definition.template.columns(), definition.combat.columns());
+    let mut template = template_view(definition.template.columns(), definition.combat.columns());
+    // REF-020A: a replay placement's NPC type stands in for the template's.
+    if let (Some(npc_type), Value::View(view)) = (npc.type_override(), &template) {
+        template = Value::View(View::new(view.fields().map(|(key, value)| {
+            let value = if key == "type" {
+                Value::Int(npc_type.into())
+            } else {
+                value.clone()
+            };
+            (key, value)
+        })));
+    }
     let posture = if matches!(npc.state, State::Moving | State::Tracing) {
         "moving"
     } else {

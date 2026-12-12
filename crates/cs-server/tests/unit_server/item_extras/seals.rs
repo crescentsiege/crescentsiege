@@ -459,6 +459,35 @@ async fn ixs_047_seal_info_from_a_browsed_stall_and_stale_once_it_is_left() {
     f.end().await;
 }
 
+/// IXS-046 and IXS-060: `sealed list` says where the sealed item is now, as the zone holds it:
+/// in the holder's bag, then in the bag slot it was moved to.
+#[tokio::test]
+async fn ixs_046_060_sealed_list_follows_the_item_where_it_is_moved() {
+    let _timed = Timed::start("ixs_046_060_moved");
+    let mut f = Fixture::new(true, true, false).await;
+    let (at, serial) = make_seal(&mut f).await;
+    let listed = gm_ok(&mut f.a, "sealed list").await.text;
+    let held = format!("serial {serial} inventory:{}/{}/{}", f.first.0, at.area, at.index);
+    assert!(listed.contains(&held), "{listed}");
+    let to = Pos {
+        area: at.area,
+        index: 9,
+    };
+    f.a.move_item(ItemMove {
+        seq: 30,
+        from: at,
+        to: to.clone(),
+        serial,
+        count: 1,
+    })
+    .unwrap();
+    item_result(&mut f.a, 30, ItemCode::Ok).await;
+    let listed = gm_ok(&mut f.a, "sealed list").await.text;
+    let moved = format!("serial {serial} inventory:{}/{}/9", f.first.0, to.area);
+    assert!(listed.contains(&moved), "{listed}");
+    f.end().await;
+}
+
 /// IXS-043: with one nation per account, releasing Finch (nation 2) to Kestrel's account
 /// (nation 1) is `{ not_allowed, items.seal.nation }`; IXS-046 and IXS-060: `sealed list`
 /// names the serial; once a GM takes the sealed item Finch stays sealed (not listed), `sealed
@@ -851,6 +880,71 @@ async fn ixs_044_045_default_rule_refuses_leader_office_and_level() {
     for member in [f.first, heron] {
         assert!(clans.membership(member).is_some());
     }
+    f.end().await;
+}
+
+/// IXS-045, NQS-064: a character sealed while its party holds it offline in the disconnect grace
+/// leaves the party at the seal: Falcon hears `PartyRemoved { left }` for it at once, not an
+/// `offline` removal when the grace ends.
+#[tokio::test]
+async fn ixs_045_a_sealed_character_leaves_its_party_at_the_seal() {
+    let _timed = Timed::start("ixs_045_party");
+    let mut f = Fixture::new(true, false, false).await;
+    let finch = f.target;
+    // Finch, on Kestrel's account, joins Falcon's party, then goes back to character selection.
+    f.a.send(ClientMessage::ReturnToCharacterSelect(
+        cs_bot::proto::ReturnToCharacterSelect {},
+    ))
+    .unwrap();
+    receive(&mut f.a, |m| matches!(m, ServerMessage::CharacterList(_))).await;
+    let entered = f.a.select_character(finch.0).await.unwrap();
+    f.a.zone_ready(entered.zone).await.unwrap();
+    f.b.party_invite(cs_bot::proto::PartyInvite { name: "Finch".into() })
+        .unwrap();
+    receive(
+        &mut f.a,
+        |m| matches!(m, ServerMessage::PartyInvited(invite) if invite.from == f.other.0),
+    )
+    .await;
+    f.a.party_answer(cs_bot::proto::PartyAnswer {
+        from: f.other.0,
+        accept: true,
+        blocked: false,
+    })
+    .unwrap();
+    receive(
+        &mut f.b,
+        |m| matches!(m, ServerMessage::PartyMember(member) if member.member.id == finch.0),
+    )
+    .await;
+    f.a.send(ClientMessage::ReturnToCharacterSelect(
+        cs_bot::proto::ReturnToCharacterSelect {},
+    ))
+    .unwrap();
+    receive(&mut f.a, |m| matches!(m, ServerMessage::CharacterList(_))).await;
+    receive(
+        &mut f.b,
+        |m| matches!(m, ServerMessage::PartyMemberInfo(info) if info.member == finch.0 && !info.online),
+    )
+    .await;
+    // Kestrel seals Finch.
+    let entered = f.a.select_character(f.first.0).await.unwrap();
+    f.a.zone_ready(entered.zone).await.unwrap();
+    f.actor = entered.entity;
+    zone_barrier(&mut f.a, f.actor).await;
+    make_seal(&mut f).await;
+    let left = receive(&mut f.b, |m| {
+        matches!(
+            m,
+            ServerMessage::PartyDisbanded(_) | ServerMessage::PartyRemoved(_)
+        )
+    })
+    .await;
+    assert!(
+        matches!(&left, ServerMessage::PartyRemoved(removed)
+            if removed.member == finch.0 && removed.reason == cs_bot::proto::PartyRemovedReason::Left),
+        "{left:?}"
+    );
     f.end().await;
 }
 

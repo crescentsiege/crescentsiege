@@ -1167,6 +1167,7 @@ mod tests {
             companion: None,
             reach_radius: None,
             arrival: None,
+            npc_type: None,
         }));
     }
 

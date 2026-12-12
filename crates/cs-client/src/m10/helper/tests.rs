@@ -229,6 +229,7 @@ fn spawn(front: &mut FrontRuntime, id: u32, kind: EntityKind) {
         companion: None,
         reach_radius: None,
         arrival: None,
+        npc_type: None,
     };
     let content = &front.content;
     let world = front.world_entities.as_mut().unwrap();
@@ -315,6 +316,47 @@ fn hlp_024_readiness_follows_the_first_quest_list_and_is_never_reversed() {
     });
     assert!(front.nqp.helper_ready);
     assert!(front.nqp_helper_allowed());
+}
+
+/// HLP-024 with NQP-048 and NQS-051: a first login with no record of the required quest gets an empty `QuestList`,
+/// then the server starts that quest itself (`auto_offer = start`, `QuestUpdate start`, `active`) and its start
+/// event sets it `done` (`QuestUpdate set`; Q-1140). The helper is locked until that last update and ready after it,
+/// alike for the task bar's `helper_locked` and `helper_ready` terms and for the journal.
+#[test]
+fn hlp_024_first_login_start_then_set_done_makes_the_helper_ready() {
+    let (mut front, _) = front("", "[nqp.helper]\nrequires={quest=91,status='done'}", &[]);
+    let update = |status, reason| ServerMessage::QuestUpdate {
+        record: QuestRecord {
+            quest: 91,
+            status,
+            step: 1,
+            variant: 0,
+            counters: vec![],
+            completions: 0,
+            completed_at: None,
+        },
+        deleted: false,
+        reason,
+    };
+    let terms = |front: &FrontRuntime| {
+        let player = front.hud_player();
+        (
+            player.matches("helper_locked"),
+            player.matches("helper_ready"),
+            front.nqp_helper_allowed(),
+        )
+    };
+    front.observe_nqp(&ServerMessage::QuestList {
+        part: 0,
+        parts: 1,
+        records: vec![],
+    });
+    assert_eq!(terms(&front), (true, false, false));
+    front.observe_nqp(&update(QuestStatus::Active, QuestUpdateReason::Start));
+    assert_eq!(terms(&front), (true, false, false));
+    front.observe_nqp(&update(QuestStatus::Done, QuestUpdateReason::Set));
+    assert_eq!(terms(&front), (false, true, true));
+    assert!(front.nqp.helper_ready);
 }
 
 #[test]

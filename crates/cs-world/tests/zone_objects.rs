@@ -12,7 +12,7 @@ use cs_world::{
     collision::{CollisionSettings, Grid, ZoneCollision},
     movement::{MovementWorld, ZoneGeometry},
     terrain::Terrain,
-    zone::{ObjectMotion, PartTarget, PlacedObjects},
+    zone::{ObjectMotion, PartRotation, PartTarget, PlacedObjects},
 };
 use glam::{Quat, Vec2, Vec3};
 
@@ -191,22 +191,6 @@ fn shared_links_movement_collision_snap_visibility_and_one_shot_effects() {
             parts: &targets,
         })
     };
-    let bad = [PartTarget {
-        part: 99,
-        axis: Vec3::Y,
-        angle,
-    }];
-    assert!(
-        objects
-            .link(7, 50, 1, |kind, _| Some(ObjectMotion {
-                visible: true,
-                rate: angle,
-                parts: if kind == 3 { &bad } else { &targets },
-            }))
-            .is_err()
-    );
-    assert!(objects.objects().iter().all(|object| object.link().is_none()));
-
     assert_eq!(objects.link(0, 50, 1, resolve).unwrap(), 0);
     assert_eq!(objects.link(7, 50, 1, resolve).unwrap(), 2);
     assert!(objects.objects()[0].is_visible());
@@ -252,4 +236,279 @@ fn shared_links_movement_collision_snap_visibility_and_one_shot_effects() {
     assert_eq!(objects.link(7, 52, 2, |_, _| None).unwrap(), 2);
     assert!(objects.objects()[1].is_visible());
     assert_eq!(objects.drain_effect_starts().count(), 0);
+}
+
+/// Collects the fields of each warning logged while it is the thread's subscriber, as `name=value` text.
+#[derive(Default)]
+struct Warnings(std::sync::Mutex<Vec<String>>);
+
+struct Fields(String);
+
+impl tracing::field::Visit for Fields {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.push_str(&format!("{}={value:?} ", field.name()));
+    }
+}
+
+impl tracing::Subscriber for Warnings {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::WARN
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut fields = Fields(String::new());
+        event.record(&mut fields);
+        self.0.lock().unwrap().push(fields.0);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Event 7 links a movable kind-3 placement whose shape has a single part and a movable kind-1 placement with the
+/// three-part fixture shape, with `kind3` and `kind1` as their motions. Links entity 50 in state 1 three times and
+/// advances both placements well past their targets; returns the logged warnings and each placement's part rotations.
+fn link_gate_motions(kind3: &[PartTarget], kind1: &[PartTarget]) -> (Vec<String>, [Vec<PartRotation>; 2]) {
+    let mut fixture = fixture::builder(false);
+    fixture.document_mut().animations.clear();
+    let shape = ShapeAsset::from_slice(&finish_glb(fixture).unwrap()).unwrap();
+    let mut single = fixture::builder(false);
+    single.document_mut().animations.clear();
+    // The root keeps its first part node and the collision node only.
+    single.document_mut().nodes[0].children = vec![1, 4];
+    let single = ShapeAsset::from_slice(&finish_glb(single).unwrap()).unwrap();
+    assert_eq!(single.parts().len(), 1);
+    assert_eq!(shape.parts().len(), 3);
+
+    let mut zone = Zone::from_slice(ZONE).unwrap();
+    zone.shapes.push("shapes/single.csshape".to_owned());
+    let single_index = u32::try_from(zone.shapes.len() - 1).unwrap();
+    for (object, kind) in zone.objects.iter_mut().zip([3, 1]) {
+        object.event_id = 7;
+        object.event_kind = kind;
+        object.flags.movable = true;
+        object.flags.server_owned = false;
+    }
+    zone.objects[0].shape = single_index;
+    let mut objects = PlacedObjects::new(&zone, |id| {
+        Some(if id == "shapes/single.csshape" {
+            &single
+        } else {
+            &shape
+        })
+    })
+    .unwrap();
+    let warnings = std::sync::Arc::new(Warnings::default());
+    tracing::subscriber::with_default(warnings.clone(), || {
+        for _ in 0..3 {
+            let linked = objects.link(7, 50, 1, |kind, state| {
+                assert_eq!(state, 1);
+                Some(ObjectMotion {
+                    visible: true,
+                    rate: 1.0,
+                    parts: if kind == 3 { kind3 } else { kind1 },
+                })
+            });
+            assert_eq!(linked.unwrap(), 2);
+        }
+        for _ in 0..10 {
+            objects.advance(0, 0.25).unwrap();
+            objects.advance(1, 0.25).unwrap();
+        }
+    });
+    let parts = [0, 1].map(|index| {
+        let object = &objects.objects()[index];
+        assert_eq!(object.link().map(|link| (link.entity, link.state)), Some((50, 1)));
+        assert!(object.is_visible());
+        (0..4).map_while(|part| object.part_rotation(part)).collect()
+    });
+    let warnings = warnings.0.lock().unwrap().clone();
+    (warnings, parts)
+}
+
+fn target(part: usize, axis: Vec3, angle: f32) -> PartTarget {
+    PartTarget { part, axis, angle }
+}
+
+fn turned(axis: Vec3, angle: f32) -> PartRotation {
+    PartRotation {
+        axis,
+        angle: f64::from(angle),
+        target: f64::from(angle),
+        rate: 1.0,
+    }
+}
+
+// ZON-033 with NQP-013: a motion row naming parts 0 and 1 links a movable placement whose shape has one part. Part 0
+// turns, part 1 is skipped with one warning however often the link repeats, and the placement's link and the other
+// placement under the same event ID still apply.
+#[test]
+fn zon_033_a_motion_part_past_the_shapes_parts_is_skipped_and_logged_once() {
+    let kind3 = [target(0, Vec3::X, 0.785), target(1, Vec3::X, -0.785)];
+    let kind1 = [target(1, Vec3::Z, -0.5)];
+    let (warnings, [single, other]) = link_gate_motions(&kind3, &kind1);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    for field in ["event_id=7 ", "object=0 ", "event_kind=3 ", "state=1 ", "part=1 "] {
+        assert!(warnings[0].contains(field), "{field} in {}", warnings[0]);
+    }
+    assert_eq!(single, [turned(Vec3::X, 0.785)]);
+    assert_eq!(
+        other,
+        [
+            PartRotation::default(),
+            turned(Vec3::Z, -0.5),
+            PartRotation::default()
+        ]
+    );
+}
+
+/// The zone fixture's two placements, both linked by event 7 (kinds 3 and 1), movable, shown from the start, and
+/// with the three-part fixture shape.
+fn movable_fixture() -> (ShapeAsset, Zone) {
+    let mut fixture = fixture::builder(false);
+    fixture.document_mut().animations.clear();
+    let shape = ShapeAsset::from_slice(&finish_glb(fixture).unwrap()).unwrap();
+    assert_eq!(shape.parts().len(), 3);
+    let mut zone = Zone::from_slice(ZONE).unwrap();
+    for (object, kind) in zone.objects.iter_mut().zip([3, 1]) {
+        object.event_id = 7;
+        object.event_kind = kind;
+        object.flags.movable = true;
+        object.flags.server_owned = false;
+    }
+    (shape, zone)
+}
+
+fn rotations(objects: &PlacedObjects<'_>, index: usize) -> Vec<PartRotation> {
+    let object = &objects.objects()[index];
+    (0..4).map_while(|part| object.part_rotation(part)).collect()
+}
+
+fn moving(axis: Vec3, angle: f64, target: f64, rate: f64) -> PartRotation {
+    PartRotation {
+        axis,
+        angle,
+        target,
+        rate,
+    }
+}
+
+// ZON-033 with NQP-013 (Q-1744): the new state's row lists part 0 only. Part 0 takes the new target and rate; part 1,
+// half-way to its old target, keeps its angle, target and rate and goes on turning, and part 2 stays at angle 0.
+#[test]
+fn zon_033_a_part_the_new_states_row_does_not_list_keeps_its_rotation_state() {
+    let (shape, zone) = movable_fixture();
+    let mut objects = PlacedObjects::new(&zone, |_| Some(&shape)).unwrap();
+    let closed = [target(0, Vec3::X, 1.0), target(1, Vec3::Z, -1.0)];
+    let open = [target(0, Vec3::Y, 0.5)];
+    let resolve = |_, state| {
+        Some(ObjectMotion {
+            visible: true,
+            rate: if state == 1 { 1.0 } else { 2.0 },
+            parts: if state == 1 { &closed[..] } else { &open[..] },
+        })
+    };
+    assert_eq!(objects.link(7, 50, 1, resolve).unwrap(), 2);
+    objects.advance(0, 0.25).unwrap();
+    let half_way = moving(Vec3::Z, -0.25, -1.0, 1.0);
+    assert_eq!(rotations(&objects, 0)[1], half_way);
+
+    assert_eq!(objects.link(7, 50, 2, resolve).unwrap(), 2);
+    assert_eq!(
+        rotations(&objects, 0),
+        [moving(Vec3::Y, 0.25, 0.5, 2.0), half_way, PartRotation::default()]
+    );
+    objects.advance(0, 1.0).unwrap();
+    assert_eq!(
+        rotations(&objects, 0),
+        [
+            moving(Vec3::Y, 0.5, 0.5, 2.0),
+            moving(Vec3::Z, -1.0, -1.0, 1.0),
+            PartRotation::default()
+        ]
+    );
+}
+
+// ZON-033 with NQP-013 (Q-1744): the new state has no row. The link takes the new state and the object stays shown,
+// and every part keeps its angle, target and rate, so a part still turning reaches its old target.
+#[test]
+fn zon_033_a_state_without_a_row_keeps_every_part_as_it_is() {
+    let (shape, zone) = movable_fixture();
+    let mut objects = PlacedObjects::new(&zone, |_| Some(&shape)).unwrap();
+    let closed = [target(0, Vec3::X, 1.0), target(2, Vec3::Y, 0.25)];
+    let resolve = |_, state| {
+        (state == 1).then_some(ObjectMotion {
+            visible: true,
+            rate: 1.0,
+            parts: &closed,
+        })
+    };
+    objects.link(7, 50, 1, resolve).unwrap();
+    objects.advance(0, 0.5).unwrap();
+    let before = [
+        moving(Vec3::X, 0.5, 1.0, 1.0),
+        PartRotation::default(),
+        moving(Vec3::Y, 0.25, 0.25, 1.0),
+    ];
+    assert_eq!(rotations(&objects, 0), before);
+
+    objects.link(7, 50, 2, resolve).unwrap();
+    let object = &objects.objects()[0];
+    assert_eq!(object.link().map(|link| (link.entity, link.state)), Some((50, 2)));
+    assert!(object.is_visible());
+    assert_eq!(rotations(&objects, 0), before);
+    objects.advance(0, 1.0).unwrap();
+    assert_eq!(rotations(&objects, 0)[0], moving(Vec3::X, 1.0, 1.0, 1.0));
+
+    // ZON-032: releasing the link returns the object to its initial state.
+    objects.unlink(7, 50);
+    assert_eq!(rotations(&objects, 0), [PartRotation::default(); 3]);
+}
+
+// ZON-033: rows with a bad rate are rejected at load (NQP-013), but a caller passing a motion with one, or with a
+// target that has a non-finite angle or a zero axis, gets no error and no panic; those targets set nothing.
+#[test]
+fn zon_033_an_invalid_motion_from_a_caller_sets_no_part() {
+    let (shape, zone) = movable_fixture();
+    let mut objects = PlacedObjects::new(&zone, |_| Some(&shape)).unwrap();
+    let start = [target(0, Vec3::X, 1.0)];
+    objects
+        .link(7, 50, 1, |_, _| {
+            Some(ObjectMotion {
+                visible: true,
+                rate: 1.0,
+                parts: &start,
+            })
+        })
+        .unwrap();
+    objects.advance(0, 0.5).unwrap();
+    let before = rotations(&objects, 0);
+    let all = [target(0, Vec3::Y, 0.25), target(1, Vec3::Z, 0.5)];
+    let bad_targets = [target(0, Vec3::ZERO, 0.25), target(1, Vec3::Z, f32::NAN)];
+    let warnings = std::sync::Arc::new(Warnings::default());
+    tracing::subscriber::with_default(warnings.clone(), || {
+        for (state, rate, parts) in [
+            (2, 0.0, &all[..]),
+            (3, -1.0, &all[..]),
+            (4, f32::NAN, &all[..]),
+            (5, f32::INFINITY, &all[..]),
+            (6, 1.0, &bad_targets[..]),
+        ] {
+            let linked = objects.link(7, 50, state, |_, _| {
+                Some(ObjectMotion {
+                    visible: true,
+                    rate,
+                    parts,
+                })
+            });
+            assert_eq!(linked.unwrap(), 2, "state {state}");
+            assert_eq!(rotations(&objects, 0), before, "state {state}");
+        }
+        objects.advance(0, 0.25).unwrap();
+    });
+    assert!(warnings.0.lock().unwrap().is_empty());
+    assert_eq!(rotations(&objects, 0)[0], moving(Vec3::X, 0.75, 1.0, 1.0));
 }

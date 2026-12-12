@@ -12,8 +12,8 @@
      (`chmod +x CrescentSiege-*.AppImage`), then run it.
 2. The launcher opens on the official realm, **Crescent**. Press **Install**; the launcher downloads the game and
    keeps it up to date.
-3. Press **Play** and log in. The official realm is invite-only for now, so you need an account from the realm's
-   operator; registration in the game is off.
+3. Press **Play**. On the login screen, type an account name and a password and press **Register** to create your
+   account, then log in with them.
 
 If you remove the official realm, add it back with its link, `csrealm://content.crescentsiege.com/crescent`:
 click it, or choose **Add realm** in the launcher and paste it.

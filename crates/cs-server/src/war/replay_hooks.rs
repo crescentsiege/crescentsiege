@@ -23,7 +23,7 @@ impl Wars {
         id: CharId,
         reported: bool,
     ) -> Result<(), ZoneError> {
-        let runtime = self.worlds.get(&world).ok_or(ZoneError::Missing)?;
+        let runtime = self.worlds.get(&world).ok_or(ZoneError::Closed)?;
         let _actor = runtime.actor.lock().await;
         let session = simulation
             .session_by_character(world, id)
@@ -68,7 +68,7 @@ impl Wars {
         world: WorldId,
         id: CharId,
     ) -> Result<(), ZoneError> {
-        let runtime = self.worlds.get(&world).ok_or(ZoneError::Missing)?;
+        let runtime = self.worlds.get(&world).ok_or(ZoneError::Closed)?;
         let _actor = runtime.actor.lock().await;
         let clans = simulation.clans(world).ok_or(ZoneError::WarEntry)?;
         let duty = self.data.command.duty.ok_or(ZoneError::WarEntry)?;

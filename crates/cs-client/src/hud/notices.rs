@@ -70,6 +70,9 @@ pub(super) struct Notices {
     banner: Option<Banner>,
     arrival: Option<(u16, f64, bool)>,
     warp_arrival: bool,
+    /// A top notice joined the queue since the strip's last update: a new reason to show the strip, even while
+    /// hide-all keeps the HUD hidden (UIS-023, Q-1736).
+    top_arrived: bool,
     pub areas: AreaState,
 }
 
@@ -95,6 +98,7 @@ impl Notices {
         if let Some(index) = replace {
             if let Some(slot) = self.queue.get_mut(index) {
                 *slot = entry;
+                self.top_arrived = true;
             }
             if index == 0 {
                 self.starts = now;
@@ -107,8 +111,10 @@ impl Notices {
             }
             self.queue.push_front(entry);
             self.starts = now;
+            self.top_arrived = true;
         } else {
             self.queue.push_back(entry);
+            self.top_arrived = true;
         }
     }
 
@@ -406,7 +412,9 @@ impl Hud {
                             Ok(())
                         }
                     }
-                    Some(tree) if top.is_some() && tree.root() == top && self.notices.top_active() => {
+                    // HUD-133: `text_notice` is only the region the queued notice is drawn in; its
+                    // layout text is never drawn, with or without a notice.
+                    Some(tree) if top.is_some() && tree.root() == top => {
                         self.draw_notice_window(tree, controls, list, profile)
                     }
                     Some(tree) if task.is_some() && tree.root() == task => {
@@ -780,7 +788,17 @@ impl Hud {
         now: f64,
     ) {
         let role = WindowRole::TopNotice;
-        if !self.notices.top_active() || self.windows.id(role).is_none() {
+        if self.windows.id(role).is_none() {
+            return;
+        }
+        let arrived = std::mem::take(&mut self.notices.top_arrived);
+        // HUD-136: the strip shows only while a notice is queued or fading; whatever else showed it,
+        // it hides again here rather than standing empty.
+        if !self.notices.top_active() {
+            if self.windows.visible(ui, role) {
+                self.windows.show(ui, role, false);
+                self.place_windows(ui, text);
+            }
             return;
         }
         let scale = ui.scale().factor() as f32;
@@ -801,9 +819,20 @@ impl Hud {
         }
         let visible = self.notices.top_active();
         if self.windows.visible(ui, role) != visible {
-            self.windows.show(ui, role, visible);
+            // UIS-023 (Q-1736): a strip that hide-all hid stays hidden while the HUD is hidden, though its notice is
+            // still active; only a notice that arrives after the hide shows it meanwhile. Restoring shows it again.
+            if visible && !arrived {
+                self.windows.show_managed(ui, role);
+            } else {
+                self.windows.show(ui, role, visible);
+            }
             self.place_windows(ui, text);
         }
+    }
+
+    /// Whether a top notice is queued or still fading (HUD-136), so the strip's behaviour lets it show.
+    pub(crate) fn top_notice_active(&self) -> bool {
+        self.notices.top_active()
     }
 
     /// Text of the opaque top notice at the head of the HUD queue.

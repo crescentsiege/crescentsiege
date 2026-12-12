@@ -7,7 +7,7 @@ use cs_storage::moderation as m;
 use cs_storage::world::WorldRequest;
 
 use super::war_command::seed_clan;
-use super::war_life::{WARS, gm_seen, next, stored, war_content};
+use super::war_life::{WARS, admin, gm_seen, in_zone, next, stored, war_content};
 use super::*;
 
 const COMMAND_WARS: &str = r#"
@@ -229,5 +229,34 @@ async fn war_111_115_operator_notice_and_war_commands_share_the_gm_state() {
             .is_err()
     );
     drop((gm, player, other));
+    world.end().await;
+}
+
+/// WAR-115: `war open <war> 0` opens a war without an end (0 minutes is no `max_minutes`), and
+/// `war list` counts the players of each nation in an open war's zones.
+#[tokio::test]
+async fn war_115_open_for_0_minutes_has_no_end_and_list_counts_the_players_in_the_zones() {
+    let _timed = Timed::start("war_115_counts");
+    let world = World::start(war_content(WARS)).await;
+    let admin_id = world.player(admin("Admin")).await;
+    let inside = world.player(in_zone("Inside", 2, 24.0, 24.0)).await;
+    let (mut gm, _, _) = world.join("Admin", admin_id).await;
+    assert!(gm_reply(&mut gm, "war open 7 0").await.ok);
+    let (_inside, _, entry) = world.join("Inside", inside).await;
+    assert_eq!(entry.entered.zone, 2);
+    let opened = stored(&world, 7).await;
+    assert_eq!(
+        (opened.state, opened.scheduled_end),
+        (cs_storage::WarPhase::Open, None)
+    );
+    let list = gm_reply(&mut gm, "war list").await;
+    assert!(list.ok, "{list:?}");
+    assert!(
+        list.text
+            .lines()
+            .any(|line| line.starts_with("7 war.example Event Open") && line.contains("counts={1: 1}")),
+        "{}",
+        list.text
+    );
     world.end().await;
 }

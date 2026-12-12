@@ -67,6 +67,29 @@ pub(super) fn seed(config: &ServerConfig, names: &[&str]) {
     }
 }
 
+/// Resolves once `server` has released `account`: its last session's final save and transport
+/// teardown have finished. A client hears its departure (`CompanionGone`, `Disconnect`) before
+/// then, and a `Login` while that save runs is answered `already_online` (SES-003), so a test
+/// that logs straight back in waits here first.
+#[cfg(feature = "test-hooks")]
+pub(super) async fn released(server: &Server, account: &str) {
+    let id = SqliteStorage::open_default(&server.config().storage.path)
+        .unwrap()
+        .get_account_by_name(account)
+        .unwrap()
+        .expect("no such account")
+        .id;
+    let sessions = server.sessions().unwrap();
+    timeout(WAIT, async {
+        match sessions.claim(id).await {
+            Ok(lease) => drop(lease),
+            Err(existing) => existing.wait_finished().await,
+        }
+    })
+    .await
+    .expect("the server did not release the account");
+}
+
 pub(super) fn hello() -> Hello {
     Bot::hello_request("0.1.0", Platform::Linux, TEST_REALM, Role::Login)
 }

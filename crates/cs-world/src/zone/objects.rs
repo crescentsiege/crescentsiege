@@ -25,10 +25,6 @@ pub enum ObjectError {
     MeshIndex(usize),
     #[error("zone object matrix must be finite")]
     Transform,
-    #[error("object motion rate must be finite and positive")]
-    MotionRate,
-    #[error("invalid or duplicate motion for part {0}")]
-    MotionPart(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -208,45 +204,53 @@ impl<'a> PlacedObject<'a> {
         Ok(())
     }
 
-    fn validate_motion(&self, motion: ObjectMotion<'_>) -> Result<(), ObjectError> {
-        if !motion.rate.is_finite() || motion.rate <= 0.0 {
-            return Err(ObjectError::MotionRate);
+    /// The listed parts this placement's shape does not have (ZON-033, NQP-013). One kind serves shapes with
+    /// different part counts, so these are skipped at run time; a placement that is not movable has no part state
+    /// and skips its motion's parts without a report.
+    fn missing_parts(&self, motion: ObjectMotion<'_>) -> BTreeSet<usize> {
+        if !self.placement.flags.movable {
+            return BTreeSet::new();
         }
-        if self.placement.flags.movable {
-            let mut seen = BTreeSet::new();
-            for target in motion.parts {
-                if target.part >= self.parts.len()
-                    || !target.angle.is_finite()
-                    || target.axis.try_normalize().is_none()
-                    || !seen.insert(target.part)
-                {
-                    return Err(ObjectError::MotionPart(target.part));
-                }
-            }
-        }
-        Ok(())
+        motion
+            .parts
+            .iter()
+            .map(|target| target.part)
+            .filter(|&part| part >= self.parts.len())
+            .collect()
     }
 
+    /// Sets each listed part's target angle, axis and rate (ZON-033). A part that no applicable row sets keeps its
+    /// rotation state as it is (Q-1744): every part when there is no row, a part the row does not list, and a part
+    /// the shape does not have.
     fn apply_link(&mut self, link: ObjectLink, motion: Option<ObjectMotion<'_>>) {
         self.link = Some(link);
         self.visible = motion.is_none_or(|motion| motion.visible);
-        if let Some(motion) = motion {
-            let mut snapped = false;
-            for target in motion.parts {
-                if let Some(part) = self.parts.get_mut(target.part) {
-                    let axis = target.axis.normalize();
-                    let angle = f64::from(target.angle);
-                    snapped |= part.rotation.angle == angle && part.rotation.axis != axis;
-                    part.rotation.axis = axis;
-                    part.rotation.target = angle;
-                    part.rotation.rate = f64::from(motion.rate);
-                }
+        let Some(motion) = motion else {
+            return;
+        };
+        // A rate that is not finite and positive is rejected at load (NQP-013); a caller passing one anyway sets
+        // no part rather than turning one at that rate.
+        let rate = f64::from(motion.rate);
+        if !(rate.is_finite() && rate > 0.0) {
+            return;
+        }
+        let mut snapped = false;
+        for target in motion.parts {
+            let (Some(part), Some(axis)) = (self.parts.get_mut(target.part), target.axis.try_normalize())
+            else {
+                continue;
+            };
+            if !target.angle.is_finite() {
+                continue;
             }
-            if snapped {
-                self.snapshot_collision();
-            }
-        } else {
-            self.parts.fill_with(PartState::default);
+            let angle = f64::from(target.angle);
+            snapped |= part.rotation.angle == angle && part.rotation.axis != axis;
+            part.rotation.axis = axis;
+            part.rotation.target = angle;
+            part.rotation.rate = rate;
+        }
+        if snapped {
+            self.snapshot_collision();
         }
     }
 
@@ -279,6 +283,8 @@ pub struct PlacedObjects<'a> {
     by_event: BTreeMap<u32, Vec<usize>>,
     collision: BTreeMap<u32, Vec<Vec<CollisionPrimitive<'a>>>>,
     effect_starts: Vec<ObjectEffectStart<'a>>,
+    /// Missing motion parts already logged, by placement, link state and part.
+    reported: BTreeSet<(usize, u32, usize)>,
 }
 
 impl<'a> PlacedObjects<'a> {
@@ -298,6 +304,7 @@ impl<'a> PlacedObjects<'a> {
             by_event: BTreeMap::new(),
             collision: BTreeMap::new(),
             effect_starts: Vec::new(),
+            reported: BTreeSet::new(),
         };
         let mut effects = zone.object_effects.iter().peekable();
         for (index, placement) in zone.objects.iter().enumerate() {
@@ -348,6 +355,8 @@ impl<'a> PlacedObjects<'a> {
 
     /// Links every placement with this event ID, or updates them when the entity changes state.
     /// A later entity linking to the same event ID takes ownership of the placements.
+    /// A motion part the placement's shape does not have is skipped and logged once per placement, state and part
+    /// (NQP-013); the motion's other parts, its visibility and the link still apply.
     pub fn link<'m>(
         &mut self,
         event_id: u32,
@@ -358,20 +367,25 @@ impl<'a> PlacedObjects<'a> {
         let Some(indices) = self.by_event.get(&event_id) else {
             return Ok(0);
         };
-        let mut changes = Vec::with_capacity(indices.len());
         for &index in indices {
-            let object = self.objects.get(index).ok_or(ObjectError::ObjectIndex(index))?;
-            let motion = resolve_motion(object.placement.event_kind, state);
-            if let Some(motion) = motion {
-                object.validate_motion(motion)?;
-            }
-            changes.push((index, motion));
-        }
-        for (index, motion) in changes {
             let object = self
                 .objects
                 .get_mut(index)
                 .ok_or(ObjectError::ObjectIndex(index))?;
+            let motion = resolve_motion(object.placement.event_kind, state);
+            let missing = motion.map_or_else(BTreeSet::new, |motion| object.missing_parts(motion));
+            for part in missing {
+                if self.reported.insert((index, state, part)) {
+                    tracing::warn!(
+                        event_id,
+                        object = index,
+                        event_kind = object.placement.event_kind,
+                        state,
+                        part,
+                        "zone object motion part skipped: the shape has no such part"
+                    );
+                }
+            }
             object.apply_link(ObjectLink { entity, state }, motion);
             self.effect_starts.extend(object.start_effect(index));
         }

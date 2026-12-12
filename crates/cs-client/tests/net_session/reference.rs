@@ -1016,8 +1016,10 @@ viewport = { width = 1024, height = 768 }";
     }
     fs::write(
         single.join("start.toml"),
+        // Q-1730: `premium` is recorded state; the replay notes it and does not seed it.
         format!(
             "compare = 'ui'
+premium = 5
 {SEEDED_START}"
         ),
     )
@@ -1049,6 +1051,13 @@ viewport = { width = 1024, height = 768 }";
             notes
                 .iter()
                 .any(|note| note.as_str().unwrap().contains("skill 301 is not learned")),
+            "{summary}"
+        );
+        assert_eq!(
+            notes
+                .iter()
+                .any(|note| note == "premium 5 is recorded state and is not seeded (Q-1730)"),
+            id == "synthetic-still",
             "{summary}"
         );
         for field in [
@@ -1097,6 +1106,11 @@ async fn t_ref_02_replays_timed_setup_and_each_listed_still() {
                 fixture::M6_NPC_TEMPLATES.as_bytes().to_vec(),
             );
             files.insert("tables/npc_combat.toml".into(), b"[[row]]\nid = 1\nhp_max = 300\naggression = 'passive'\n[[row]]\nid = 2\nhp_max = 300\naggression = 'passive'\n".to_vec());
+            // Q-1728: an `experience` event's `percent` takes the server's experience for the level.
+            files.insert(
+                "tables/levels.toml".into(),
+                b"[[row]]\nlevel = 1\nexperience = 100\n[[row]]\nlevel = 2\nexperience = 200\n".to_vec(),
+            );
         },
         &BTreeMap::new(),
     );
@@ -1129,7 +1143,7 @@ t = 1.0
     fs::write(folder.join("start.toml"), r#"
 compare = "ui"
 letters = [{ from = "Synthetic Sender", title = "Parcel", text = "Ready", coins = 10, read = true }]
-character = { name = "ReplayWalker", race = 1, class = 1, level = 1, zone = 1, position = [12, 0, 12], heading = 0 }
+character = { name = "ReplayWalker", race = 1, class = 1, race_name = "Synthetic", class_name = "Tester", level = 1, zone = 1, position = [12, 0, 12], heading = 0 }
 party = { size = 2 }
 clan = { grade = 3, role = "member" }
 [[placements]]
@@ -1162,6 +1176,11 @@ text = "Synthetic replay notice"
 t = 0.20
 event = "experience"
 amount = 10
+[[server_events]]
+t = 0.25
+event = "experience"
+percent = 50
+notes = "half the bar"
 [[server_events]]
 t = 0.35
 event = "remote_move"
@@ -1232,4 +1251,1117 @@ name = "death"
         );
     }
     assert_eq!(summary["checkpoints"].as_array().unwrap().len(), 3);
+}
+
+/// NQS-061 (REF-020A): a setup that starts in a party forms it before the capture: the replay invites each placed
+/// level-1 member in turn, at the server's `party.invite_interval` (the server ignores an inviter's invitations sent
+/// closer together, without an answer), and waits for each member to join. A party of eight (seven placed members)
+/// forms as a party of two does, and both captures are compared.
+#[tokio::test]
+async fn ref_020a_setup_party_of_eight_forms_before_the_capture() {
+    let fixture = tempfile::tempdir().unwrap();
+    let content = fixture.path().join("content");
+    fixture::release_with_roles(&content, |files| fixture_files(files, false), &BTreeMap::new());
+    let root = fixture.path().join("reference");
+    for members in [1, 7] {
+        let folder = root.join(format!("hud/party-{}", members + 1));
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(
+            folder.join("capture.toml"),
+            r#"
+kind = "screenshot"
+viewport = { width = 1024, height = 768 }
+[tolerance]
+channel = 255
+within = 1
+mean = 255
+reason = "Check that the setup's party forms before the capture"
+"#,
+        )
+        .unwrap();
+        let placements: String = (1..=members)
+            .map(|n| {
+                format!(
+                    "[[session.start.placements]]\nid = \"member-{n}\"\nkind = \"player\"\nlevel = 1\n\
+                     equipment = []\nparty = true\nwithin = 10.0\n"
+                )
+            })
+            .collect();
+        fs::write(
+            folder.join("start.toml"),
+            format!(
+                "[session.start]\ncompare = \"ui\"\n[session.start.character]\nrace = 1\nclass = 1\nlevel = 1\n\
+                 zone = 1\nposition = [12, 0, 12]\nheading = 0\n[session.start.party]\nsize = {}\n{placements}",
+                members + 1
+            ),
+        )
+        .unwrap();
+        fs::write(
+            folder.join("steps.toml"),
+            "[[step]]\nt = 0.1\naction = \"mark\"\nname = \"image\"\n",
+        )
+        .unwrap();
+        image::RgbaImage::from_pixel(1024, 768, image::Rgba([0, 0, 0, 255]))
+            .save(folder.join("image.png"))
+            .unwrap();
+    }
+    let report = fixture.path().join("report");
+    let output = capture_cli(
+        "--run-captures",
+        &root,
+        &content.join("channels/live.release"),
+        &report,
+        &[],
+    )
+    .await;
+    assert!(output.status.success(), "{}", describe(&output));
+    for size in [2, 8] {
+        let summary: serde_json::Value =
+            serde_json::from_slice(&fs::read(report.join(format!("party-{size}/summary.json"))).unwrap())
+                .unwrap();
+        let checkpoints = summary["checkpoints"].as_array().unwrap();
+        assert_eq!(checkpoints.len(), 1, "{summary}");
+        assert_eq!(checkpoints[0]["status"], "passed", "{summary}");
+    }
+}
+
+/// REF-020A, REF-033: a placed player's `party_invite` and `trade_request` are its client's requests; the replay waits
+/// until the character's client has the invitation box's `PartyInvited` and the trade request box's `TradeAsked`,
+/// and the capture is compared.
+#[tokio::test]
+async fn ref_020a_placed_player_requests_reach_the_character_client() {
+    let fixture = tempfile::tempdir().unwrap();
+    let content = fixture.path().join("content");
+    fixture::release_with_roles(&content, |files| fixture_files(files, false), &BTreeMap::new());
+    let root = fixture.path().join("reference");
+    let folder = root.join("hud/requests");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(
+        folder.join("capture.toml"),
+        "kind = 'screenshot'\nviewport = { width = 1024, height = 768 }\n[tolerance]\nchannel = 255\nwithin = 1\n\
+         mean = 255\nreason = 'The requests are checked through the replay waiting for them'\n",
+    )
+    .unwrap();
+    fs::write(
+        folder.join("start.toml"),
+        r#"
+[session.start]
+compare = "ui"
+[session.start.character]
+race = 1
+class = 1
+level = 1
+zone = 1
+position = [12, 0, 12]
+heading = 0
+[[session.start.placements]]
+id = "host"
+kind = "player"
+name = "Host"
+ground = [13, 12]
+[[session.start.server_events]]
+t = 0.1
+event = "party_invite"
+from = "host"
+[[session.start.server_events]]
+t = 0.2
+event = "trade_request"
+from = "host"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        folder.join("steps.toml"),
+        "[[step]]\nt = 0.5\naction = 'mark'\nname = 'image'\n",
+    )
+    .unwrap();
+    image::RgbaImage::from_pixel(1024, 768, image::Rgba([0, 0, 0, 255]))
+        .save(folder.join("image.png"))
+        .unwrap();
+    let report = fixture.path().join("report");
+    let output = capture_cli(
+        "--run-captures",
+        &root,
+        &content.join("channels/live.release"),
+        &report,
+        &[],
+    )
+    .await;
+    assert!(output.status.success(), "{}", describe(&output));
+    let summary: serde_json::Value =
+        serde_json::from_slice(&fs::read(report.join("requests/summary.json")).unwrap()).unwrap();
+    assert_eq!(summary["checkpoints"][0]["status"], "passed", "{summary}");
+}
+
+/// REF-020A, REF-033: a `dead` placement is a corpse before the capture starts; `die` of a placed NPC with the
+/// character as its killer runs the zone's death path; `party_status` turns a placed party member's status layer on;
+/// `quest_menu` sends a quest giver's list. The replay waits until the character's client has each death, the member's
+/// `PartyStatus` and the quest list, and the capture is compared. A second `party_status` that changes nothing sends
+/// nothing: it is skipped with a note, not waited for (Q-1749).
+#[tokio::test]
+async fn ref_020a_setup_hook_events_reach_the_character_client() {
+    let fixture = tempfile::tempdir().unwrap();
+    let content = fixture.path().join("content");
+    fixture::release_with_roles(
+        &content,
+        |files| {
+            fixture_files(files, false);
+            for (path, text) in [
+                (
+                    "tables/npc_templates.toml",
+                    "[[row]]\nid = 2\nkind = 'monster'\nname = 'npc.quarry'\n\
+                     [[row]]\nid = 4\nkind = 'npc'\nname = 'npc.sage'\n",
+                ),
+                (
+                    "tables/npc_combat.toml",
+                    "[[row]]\nid = 2\nhp_max = 50\nexperience = 20\naggression = 'passive'\n\
+                     [[row]]\nid = 4\nhp_max = 50\naggression = 'peaceful'\ntalk = 'quests'\n",
+                ),
+                (
+                    "tables/statuses.toml",
+                    "[[row]]\nid = 3\nkey = 'synthetic_ailment'\nlayer = 1\n",
+                ),
+                (
+                    "tables/quests.toml",
+                    "[[row]]\nid = 42\ntitle = 'test.quest'\ngiver = [{ template = 4 }]\n",
+                ),
+                (
+                    "tables/quest_steps.toml",
+                    "[[row]]\nquest = 42\nstep = 1\nvariant = 0\ntext_offer = 'test.quest'\n",
+                ),
+            ] {
+                files.insert(path.into(), text.as_bytes().to_vec());
+            }
+        },
+        &BTreeMap::new(),
+    );
+    let root = fixture.path().join("reference");
+    let folder = root.join("hud/corpse");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(
+        folder.join("capture.toml"),
+        "kind = 'screenshot'\nviewport = { width = 1024, height = 768 }\n[tolerance]\nchannel = 255\nwithin = 1\n\
+         mean = 255\nreason = 'The deaths are checked through the replay waiting for them'\n",
+    )
+    .unwrap();
+    fs::write(
+        folder.join("start.toml"),
+        r#"
+[session.start]
+compare = "ui"
+[session.start.character]
+race = 1
+class = 1
+level = 1
+zone = 1
+position = [12, 0, 12]
+heading = 0
+[[session.start.placements]]
+id = "corpse"
+kind = "monster"
+template = 2
+ground = [12, 13]
+dead = true
+[[session.start.placements]]
+id = "quarry"
+kind = "monster"
+template = 2
+ground = [13, 12]
+[[session.start.placements]]
+id = "ally"
+kind = "player"
+name = "Ally"
+ground = [11, 12]
+party = true
+[[session.start.server_events]]
+t = 0.1
+event = "die"
+entity = "quarry"
+killer = "character"
+[[session.start.server_events]]
+t = 0.2
+event = "party_status"
+member = "ally"
+kind = 1
+value = 1
+[[session.start.server_events]]
+t = 0.22
+event = "party_status"
+member = "ally"
+kind = 1
+value = 1
+[[session.start.server_events]]
+t = 0.3
+event = "quest_menu"
+greeting = 4
+npc = 0
+"#,
+    )
+    .unwrap();
+    fs::write(
+        folder.join("steps.toml"),
+        "[[step]]\nt = 0.5\naction = 'mark'\nname = 'image'\n",
+    )
+    .unwrap();
+    image::RgbaImage::from_pixel(1024, 768, image::Rgba([0, 0, 0, 255]))
+        .save(folder.join("image.png"))
+        .unwrap();
+    let report = fixture.path().join("report");
+    let output = capture_cli(
+        "--run-captures",
+        &root,
+        &content.join("channels/live.release"),
+        &report,
+        &[],
+    )
+    .await;
+    assert!(output.status.success(), "{}", describe(&output));
+    let summary: serde_json::Value =
+        serde_json::from_slice(&fs::read(report.join("corpse/summary.json")).unwrap()).unwrap();
+    assert_eq!(summary["checkpoints"][0]["status"], "passed", "{summary}");
+    let skipped: Vec<_> = summary["setup_notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|note| note.as_str().filter(|note| note.starts_with("party_status")))
+        .collect();
+    assert_eq!(
+        skipped,
+        [
+            "party_status 1 of \"ally\": the layer is already on, so the event changes nothing and is skipped (0.2 s)"
+        ],
+        "{summary}"
+    );
+}
+
+/// REF-020A (Q-1749), MSG-001, ENT-014: the replay's typed NPC hooks reach the character's client as the spawn's
+/// `npc_type`. The typed adoption of the zone's own spawn sends that NPC again with the type, which replaces the
+/// client's record in place; a typed spawn carries its type from the start.
+#[tokio::test]
+async fn ref_020a_typed_npc_hooks_reach_the_character_client_npc_type() {
+    use crate::harness::{LiveSession, Presentation, client_source, step_until};
+
+    let (_dir, server) =
+        tokio::time::timeout(fixture::WAIT, fixture::server_with_files(fixture::add_exit_fight))
+            .await
+            .unwrap();
+    fixture::seed(&server, "Typed", "TypedHero", [18.5, 0.0, 11.8], 100).await;
+    let source = client_source(cs_testdata::hud::HUD, "");
+    let presentation = Presentation::new();
+    let mut client = LiveSession::enter(&server, &source, &presentation, "Typed").await;
+    let guard = client
+        .front
+        .world_entities()
+        .unwrap()
+        .remote()
+        .find(|entity| entity.template == 1)
+        .expect("the zone's own spawn arrives before ZoneEntered")
+        .id;
+    assert_eq!(client.entity(guard).npc_type, None);
+    let (adopted, ..) = server
+        .adopt_zone_npc_typed_for_test(fixture::WORLD, fixture::FIRST_ZONE, 1, 9)
+        .await
+        .unwrap();
+    assert_eq!(adopted, guard);
+    step_until(&mut [&mut client], "the adopted NPC's typed spawn", |[client]| {
+        client.entity(guard).npc_type == Some(9)
+    })
+    .await;
+    let spawned = server
+        .spawn_npc_typed_for_test(
+            fixture::WORLD,
+            fixture::FIRST_ZONE,
+            2,
+            [17.0, 0.0, 11.0],
+            0.0,
+            true,
+            5,
+        )
+        .await
+        .unwrap();
+    step_until(&mut [&mut client], "the typed spawn", |[client]| {
+        client
+            .front
+            .world_entities()
+            .unwrap()
+            .get(spawned)
+            .is_some_and(|entity| entity.npc_type == Some(5))
+    })
+    .await;
+    drop(client);
+    tokio::time::timeout(fixture::WAIT, server.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+/// Q-1728 (REF-020A): a `first_session = true` setup keeps the client's first-session behaviour: a tip the experience
+/// change matches is shown and recorded as seen (BLC-030 to BLC-033), and the entry opens the status warning box
+/// (IWN-033) a new character's state holds, as the National Point box is. The report names both.
+#[tokio::test]
+async fn q1728_first_session_setup_shows_the_tips_and_the_national_point_box() {
+    const TIP: u32 = 7;
+    let fixture = tempfile::tempdir().unwrap();
+    let content = fixture.path().join("content");
+    fixture::release_with_roles(
+        &content,
+        |files| {
+            fixture_files(files, false);
+            files.insert(
+                "tables/levels.toml".into(),
+                b"[[row]]\nlevel = 1\nexperience = 100\n[[row]]\nlevel = 2\nexperience = 200\n".to_vec(),
+            );
+            files.insert(
+                "tables/tips.toml".into(),
+                format!(
+                    "[[row]]\nid = {TIP}\ntitle = 'hud.fixture.zone'\nlines = []\nlevels = [1, 1]\nexperience = [5, 50]\n"
+                )
+                .into_bytes(),
+            );
+            // A status warning box as the release's National Point box is one (whose `stat.` condition needs a
+            // stats table this fixture's profile load does not read): a new character's level opens it.
+            assert!(!files.contains_key("profile/ui/items.toml"));
+            files.insert(
+                "profile/ui/items.toml".into(),
+                b"[iwn.status]\nwarnings = [{ when = 'level <= 1', text = 'hud.fixture.zone', box = true }]\n".to_vec(),
+            );
+            let table = strings::parse_source(
+                "en",
+                "items",
+                b"\"items.cannot_equip\" = \"Cannot equip\"\n\"items.destroy_confirm\" = \"Destroy?\"\n\
+                  \"items.count.quantity\" = \"Quantity\"\n",
+            )
+            .unwrap();
+            files.insert("strings/en/items.csstr".into(), strings::write(&table).unwrap());
+        },
+        &BTreeMap::from([("tables/tips.cstbl", cs_pack_core::Role::Client)]),
+    );
+    let root = fixture.path().join("reference");
+    let folder = root.join("hud/first-session");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(
+        folder.join("capture.toml"),
+        "kind = 'screenshot'\nviewport = { width = 1024, height = 768 }\n[tolerance]\nchannel = 255\nwithin = 1\n\
+         mean = 255\nreason = 'The first-session elements are checked through the report notes'\n",
+    )
+    .unwrap();
+    fs::write(
+        folder.join("start.toml"),
+        r#"
+[session.start]
+compare = "ui"
+[session.start.character]
+name = "ReplayWalker"
+race = 1
+class = 1
+level = 1
+zone = 1
+position = [12, 0, 12]
+heading = 0
+first_session = true
+[[session.start.server_events]]
+t = 0.2
+event = "experience"
+amount = 10
+"#,
+    )
+    .unwrap();
+    fs::write(
+        folder.join("steps.toml"),
+        "[[step]]\nt = 0.8\naction = 'mark'\nname = 'image'\n",
+    )
+    .unwrap();
+    image::RgbaImage::from_pixel(1024, 768, image::Rgba([0, 0, 0, 255]))
+        .save(folder.join("image.png"))
+        .unwrap();
+    let report = fixture.path().join("report");
+    let output = capture_cli(
+        "--run-captures",
+        &root,
+        &content.join("channels/live.release"),
+        &report,
+        &[],
+    )
+    .await;
+    assert!(output.status.success(), "{}", describe(&output));
+    let summary: serde_json::Value =
+        serde_json::from_slice(&fs::read(report.join("first-session/summary.json")).unwrap()).unwrap();
+    let notes = summary["setup_notes"].as_array().unwrap();
+    let zone = "Practice Field";
+    assert!(
+        notes.iter().any(|note| {
+            let note = note.as_str().unwrap();
+            note.starts_with(&format!(
+                "first session (Q-1728): tips seen [{TIP}]; status warning boxes shown"
+            )) && note.contains(zone)
+        }),
+        "{summary}"
+    );
+}
+
+/// Q-1745 (REF-020A): a setup whose `first_session` is absent closes a status warning box that holds from entry
+/// (IWN-033, as the National Point box does) before its first step, as an entry pop-up, and names it in the report.
+#[tokio::test]
+async fn q1745_setup_without_first_session_closes_the_entry_warning_box() {
+    let fixture = tempfile::tempdir().unwrap();
+    let content = fixture.path().join("content");
+    fixture::release_with_roles(
+        &content,
+        |files| {
+            fixture_files(files, false);
+            assert!(!files.contains_key("profile/ui/items.toml"));
+            files.insert(
+                "profile/ui/items.toml".into(),
+                b"[iwn.status]\nwarnings = [{ when = 'level <= 1', text = 'hud.fixture.zone', box = true }]\n".to_vec(),
+            );
+            let table = strings::parse_source(
+                "en",
+                "items",
+                b"\"items.cannot_equip\" = \"Cannot equip\"\n\"items.destroy_confirm\" = \"Destroy?\"\n\
+                  \"items.count.quantity\" = \"Quantity\"\n",
+            )
+            .unwrap();
+            files.insert("strings/en/items.csstr".into(), strings::write(&table).unwrap());
+        },
+        &BTreeMap::new(),
+    );
+    let root = fixture.path().join("reference");
+    let folder = root.join("hud/entry-warning");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(
+        folder.join("capture.toml"),
+        "kind = 'screenshot'\nviewport = { width = 1024, height = 768 }\n[tolerance]\nchannel = 255\nwithin = 1\n\
+         mean = 255\nreason = 'The closed box is checked through the report notes'\n",
+    )
+    .unwrap();
+    fs::write(
+        folder.join("start.toml"),
+        r#"
+[session.start]
+compare = "ui"
+[session.start.character]
+name = "ReplayWalker"
+race = 1
+class = 1
+level = 1
+zone = 1
+position = [12, 0, 12]
+heading = 0
+"#,
+    )
+    .unwrap();
+    fs::write(
+        folder.join("steps.toml"),
+        "[[step]]\nt = 0.8\naction = 'mark'\nname = 'image'\n",
+    )
+    .unwrap();
+    image::RgbaImage::from_pixel(1024, 768, image::Rgba([0, 0, 0, 255]))
+        .save(folder.join("image.png"))
+        .unwrap();
+    let report = fixture.path().join("report");
+    let output = capture_cli(
+        "--run-captures",
+        &root,
+        &content.join("channels/live.release"),
+        &report,
+        &[],
+    )
+    .await;
+    assert!(output.status.success(), "{}", describe(&output));
+    let summary: serde_json::Value =
+        serde_json::from_slice(&fs::read(report.join("entry-warning/summary.json")).unwrap()).unwrap();
+    let notes = summary["setup_notes"].as_array().unwrap();
+    let closed = notes
+        .iter()
+        .filter_map(|note| note.as_str())
+        .filter(|note| {
+            note.starts_with("closed the status warning box \"Practice Field\" shown on entry at ")
+        })
+        .count();
+    assert_eq!(closed, 1, "{summary}");
+    assert!(
+        !notes.iter().any(|note| note
+            .as_str()
+            .is_some_and(|note| note.starts_with("first session"))),
+        "{summary}"
+    );
+}
+
+/// A synthetic journal (`helper`) whose opening needs quest 500 done (NQP-048), bound to F10 (HUD-118).
+fn helper_files(files: &mut BTreeMap<String, Vec<u8>>) {
+    fixture_files(files, false);
+    let manifest = files.get_mut("profile/profile.toml").unwrap();
+    *manifest = std::str::from_utf8(manifest)
+        .unwrap()
+        .replace("\"hud\"", "\"hud\", \"quests_party_ui\"")
+        .into_bytes();
+    files.insert(
+        "profile/ui/quests_party.toml".into(),
+        br#"
+[nqp.helper]
+tabs = [{ tab = "quests", button = "btn_tab_quests", groups = ["quests"] }]
+requires = { quest = 500, status = "done" }
+"#
+        .to_vec(),
+    );
+    files.get_mut("profile/controls/bindings.toml").unwrap().extend(
+        b"
+[[bind]]
+action = 'window:helper'
+keys = ['F10']
+",
+    );
+    let raw = files.get_mut(layout::registry::ASSET_ID).unwrap();
+    let mut registry = toml::from_slice::<toml::Table>(raw).unwrap();
+    registry.insert(
+        "helper".into(),
+        toml::Value::Table(toml::Table::from_iter([
+            (
+                "layout".into(),
+                toml::Value::Table(toml::Table::from_iter([
+                    ("1".into(), "ui/m10/helper.cslayout".into()),
+                    ("2".into(), "ui/m10/helper.cslayout".into()),
+                ])),
+            ),
+            ("place".into(), "centre".into()),
+        ])),
+    );
+    *raw = toml::to_string(&registry).unwrap().into_bytes();
+    files.insert(
+        "ui/m10/helper.cslayout".into(),
+        br#"format = 1
+design_size = [800, 600]
+[root]
+id = "root"
+kind = "window"
+rect = [100, 100, 500, 400]
+[[root.children]]
+id = "btn_tab_quests"
+kind = "button"
+rect = [0, 0, 65, 25]
+[[root.children]]
+id = "btn_close"
+kind = "button"
+rect = [350, 0, 390, 25]
+[[root.children]]
+id = "quests"
+kind = "window"
+rect = [0, 30, 350, 260]
+"#
+        .to_vec(),
+    );
+    files.insert(
+        "tables/quests.toml".into(),
+        b"[[row]]\nid = 500\ntitle = 'quests.synthetic'\n".to_vec(),
+    );
+    files.insert(
+        "tables/quest_steps.toml".into(),
+        b"[[row]]\nquest = 500\nstep = 1\nvariant = 0\n".to_vec(),
+    );
+}
+
+/// Replays a REF-020A setup whose character has the journal's required quest in `state`, presses the journal's key
+/// and then a control in it; returns the run's output and the capture's summary.
+async fn helper_key_replay(state: u8) -> (Output, serde_json::Value) {
+    let fixture = tempfile::tempdir().unwrap();
+    let content = fixture.path().join("content");
+    fixture::release_with_roles(&content, helper_files, &BTreeMap::new());
+    let root = fixture.path().join("reference");
+    let folder = root.join("windows/helper-key");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(
+        folder.join("capture.toml"),
+        "kind = 'screenshot'\nviewport = { width = 1024, height = 768 }\n[tolerance]\nchannel = 255\nwithin = 1\n\
+         mean = 255\nreason = 'The journal is checked through the report windows'\n",
+    )
+    .unwrap();
+    fs::write(
+        folder.join("start.toml"),
+        format!(
+            "compare = 'ui'\n[character]\nrace = 1\nclass = 1\nlevel = 75\nzone = 1\nposition = [5, 0, 5]\n\
+             heading = 0\nquests = [{{ id = 500, state = {state} }}]\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        folder.join("steps.toml"),
+        "[[step]]\nt = 0.3\naction = 'key'\nname = 'F10'\n\
+         [[step]]\nt = 0.6\naction = 'click'\nx = 0\ny = 0\ncontrol = 'helper.btn_tab_quests'\n\
+         [[step]]\nt = 0.9\naction = 'mark'\nname = 'image'\n",
+    )
+    .unwrap();
+    image::RgbaImage::from_pixel(1024, 768, image::Rgba([0, 0, 0, 255]))
+        .save(folder.join("image.png"))
+        .unwrap();
+    let report = fixture.path().join("report");
+    let output = capture_cli(
+        "--run-captures",
+        &root,
+        &content.join("channels/live.release"),
+        &report,
+        &[],
+    )
+    .await;
+    let summary = fs::read(report.join("helper-key/summary.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    (output, summary)
+}
+
+/// REF-020A, NQP-048: a setup whose character has the journal's required quest done (state 2) opens the journal with
+/// its bound key (HUD-118), and a later step presses a control in it.
+#[tokio::test]
+async fn ref_020a_bound_key_opens_the_journal_a_done_quest_allows() {
+    let (output, summary) = helper_key_replay(2).await;
+    assert!(output.status.success(), "{}\n{summary}", describe(&output));
+    let windows = summary["checkpoints"][0]["frames"][0]["windows"]
+        .as_array()
+        .unwrap();
+    assert!(
+        windows.iter().any(|window| window["name"] == "helper"),
+        "{summary}"
+    );
+}
+
+/// REF-033 (Q-1735): a step naming a control that is not shown is reported, not failed. Here the client refused to
+/// open the journal, whose required quest (NQP-048) the setup leaves active: the step's note names the closed window
+/// and the refusal's rule, the step presses its window pixel, and the replay goes on to its checkpoint.
+#[tokio::test]
+async fn q1735_hidden_control_step_is_reported_with_the_refusal_and_the_replay_goes_on() {
+    let (output, summary) = helper_key_replay(1).await;
+    assert!(output.status.success(), "{}\n{summary}", describe(&output));
+    assert!(summary["interruption"].is_null(), "{summary}");
+    let notes: Vec<_> = summary["setup_notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .filter(|note| note.contains("helper.btn_tab_quests"))
+        .collect();
+    let [note] = notes.as_slice() else {
+        panic!("{summary}")
+    };
+    assert!(
+        note.starts_with("step 2 (Click {")
+            && note.ends_with(
+                ": window \"helper\" is closed for control \"helper.btn_tab_quests\" (the client refused to open it: \
+                 nqp.helper.requires); pressed the step's pixel [0, 0]"
+            ),
+        "{note}"
+    );
+    let windows = summary["checkpoints"][0]["frames"][0]["windows"]
+        .as_array()
+        .unwrap();
+    assert!(
+        !windows.iter().any(|window| window["name"] == "helper"),
+        "{summary}"
+    );
+}
+
+/// The event strip (WKC-050) with one `notice` style item window, `event_strip_notice`, 120 × 20 pixels.
+fn strip_files(files: &mut BTreeMap<String, Vec<u8>>) {
+    fixture_files(files, false);
+    let manifest = files.get_mut("profile/profile.toml").unwrap();
+    *manifest = std::str::from_utf8(manifest)
+        .unwrap()
+        .replace("\"hud\"", "\"hud\", \"wkc\"")
+        .into_bytes();
+    files.insert(
+        "profile/wkc.toml".into(),
+        b"[wkc.strip]\nstyles = ['notice']\n".to_vec(),
+    );
+    let raw = files.get_mut(layout::registry::ASSET_ID).unwrap();
+    let mut registry = toml::from_slice::<toml::Table>(raw).unwrap();
+    registry.insert(
+        "event_strip_notice".into(),
+        toml::Value::Table(toml::Table::from_iter([(
+            "layout".into(),
+            "ui/m10/event_strip_notice.cslayout".into(),
+        )])),
+    );
+    *raw = toml::to_string(&registry).unwrap().into_bytes();
+    let mut item = String::from(
+        "format = 1\ndesign_size = [800, 600]\n[root]\nid = 'root'\nkind = 'window'\nrect = [0, 0, 120, 20]\n\
+         [[root.children]]\nid = 'btn_item'\nkind = 'button'\nrect = [0, 0, 120, 20]\n",
+    );
+    for text in ["text_normal", "text_down", "text_on", "text_disable"] {
+        item.push_str(&format!(
+            "[[root.children.children]]\nid = '{text}'\nkind = 'text'\nrect = [0, 0, 120, 20]\n\
+             font = {{ role = 'ui', size = 12 }}\n"
+        ));
+    }
+    files.insert("ui/m10/event_strip_notice.cslayout".into(), item.into_bytes());
+}
+
+/// Replays a REF-020A setup whose start's root has `strip` (TOML), and returns the run's output and the capture's
+/// summary.
+async fn strip_replay(strip: &str) -> (Output, serde_json::Value) {
+    let fixture = tempfile::tempdir().unwrap();
+    let content = fixture.path().join("content");
+    fixture::release_with_roles(&content, strip_files, &BTreeMap::new());
+    let root = fixture.path().join("reference");
+    let folder = root.join("windows/strip");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(
+        folder.join("capture.toml"),
+        "kind = 'screenshot'\nviewport = { width = 1024, height = 768 }\n[tolerance]\nchannel = 255\nwithin = 1\n\
+         mean = 255\nreason = 'The strip is checked through the report windows'\n",
+    )
+    .unwrap();
+    fs::write(
+        folder.join("start.toml"),
+        format!(
+            "compare = 'ui'\n{strip}\n[character]\nrace = 1\nclass = 1\nlevel = 1\nzone = 1\nposition = [5, 0, 5]\n\
+             heading = 0\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        folder.join("steps.toml"),
+        "[[step]]\nt = 0.3\naction = 'mark'\nname = 'image'\n",
+    )
+    .unwrap();
+    image::RgbaImage::from_pixel(1024, 768, image::Rgba([0, 0, 0, 255]))
+        .save(folder.join("image.png"))
+        .unwrap();
+    let report = fixture.path().join("report");
+    let output = capture_cli(
+        "--run-captures",
+        &root,
+        &content.join("channels/live.release"),
+        &report,
+        &[],
+    )
+    .await;
+    let summary = fs::read(report.join("strip/summary.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    (output, summary)
+}
+
+/// Q-1735 (REF-020A, WAR-112): a start's `strip` items reach the client at entry as `notice` items of the event strip,
+/// one item window each, stacked from the top in order; a start without them shows no strip.
+#[tokio::test]
+async fn q1735_start_strip_items_reach_the_client_at_entry() {
+    let (output, summary) =
+        strip_replay("strip = [{ title = 'Event', text = 'One|Two' }, { title = 'Notice', text = 'Three' }]")
+            .await;
+    assert!(output.status.success(), "{}\n{summary}", describe(&output));
+    let windows = summary["checkpoints"][0]["frames"][0]["windows"]
+        .as_array()
+        .unwrap();
+    let mut strip: Vec<[i64; 4]> = windows
+        .iter()
+        .filter(|window| window["name"] == "event_strip_notice")
+        .map(|window| serde_json::from_value(window["rect"].clone()).unwrap())
+        .collect();
+    strip.sort_by_key(|rect| rect[1]);
+    // Right-aligned to the 1024-pixel viewport, the first at the top and the second under it.
+    let [
+        [_, first_top, first_right, first_bottom],
+        [_, second_top, second_right, _],
+    ] = strip.as_slice()
+    else {
+        panic!("{summary}")
+    };
+    assert_eq!(
+        (*first_top, *first_right, *second_top, *second_right),
+        (0, 1024, *first_bottom, 1024),
+        "{summary}"
+    );
+    let (output, summary) = strip_replay("").await;
+    assert!(output.status.success(), "{}\n{summary}", describe(&output));
+    let windows = summary["checkpoints"][0]["frames"][0]["windows"]
+        .as_array()
+        .unwrap();
+    assert!(
+        !windows
+            .iter()
+            .any(|window| window["name"] == "event_strip_notice"),
+        "{summary}"
+    );
+}
+
+/// Q-1734 (REF-020A): a setup's `durability` event whose `max` differs from the equipped item's release maximum
+/// opens: the GM durability command sets the value against the release maximum, and the report notes the difference.
+#[tokio::test]
+async fn q1734_durability_max_other_than_the_release_is_noted() {
+    let fixture = tempfile::tempdir().unwrap();
+    let content = fixture.path().join("content");
+    fixture::release_with_roles(
+        &content,
+        |files| {
+            fixture_files(files, false);
+            let items = files.get_mut("tables/items.toml").unwrap();
+            *items = std::str::from_utf8(items)
+                .unwrap()
+                .replace("id = 1001", "id = 1001\ndurability_max = 50")
+                .into_bytes();
+        },
+        &BTreeMap::new(),
+    );
+    let root = fixture.path().join("reference");
+    let folder = root.join("hud/durability");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(
+        folder.join("capture.toml"),
+        "kind = 'screenshot'\nviewport = { width = 1024, height = 768 }\n[tolerance]\nchannel = 255\nwithin = 1\n\
+         mean = 255\nreason = 'The durability setup is checked through the report notes'\n",
+    )
+    .unwrap();
+    fs::write(
+        folder.join("start.toml"),
+        r#"
+[session.start]
+compare = "ui"
+[session.start.character]
+name = "ReplayWalker"
+race = 1
+class = 1
+level = 1
+zone = 1
+position = [12, 0, 12]
+heading = 0
+equipment = [["right_hand", 1001]]
+[[session.start.server_events]]
+t = 0.2
+event = "durability"
+slot = "right_hand"
+value = 30
+max = 70
+"#,
+    )
+    .unwrap();
+    fs::write(
+        folder.join("steps.toml"),
+        "[[step]]\nt = 0.8\naction = 'mark'\nname = 'image'\n",
+    )
+    .unwrap();
+    image::RgbaImage::from_pixel(1024, 768, image::Rgba([0, 0, 0, 255]))
+        .save(folder.join("image.png"))
+        .unwrap();
+    let report = fixture.path().join("report");
+    let output = capture_cli(
+        "--run-captures",
+        &root,
+        &content.join("channels/live.release"),
+        &report,
+        &[],
+    )
+    .await;
+    assert!(output.status.success(), "{}", describe(&output));
+    let summary: serde_json::Value =
+        serde_json::from_slice(&fs::read(report.join("durability/summary.json")).unwrap()).unwrap();
+    assert_eq!(summary["checkpoints"][0]["status"], "passed", "{summary}");
+    assert_eq!(
+        summary["setup_notes"],
+        serde_json::json!([
+            "durability.max 70 differs from the release maximum 50 for item 1001; the replay uses the release \
+             maximum (Q-1734)"
+        ]),
+        "{summary}"
+    );
+}
+
+/// Writes a synthetic session `session/<id>` under `root`: rate 20, black frames at `times`, and every comparison
+/// passing, so the report's times carry the test.
+fn arrive_session(root: &Path, id: &str, start: &str, steps: &str, checkpoints: &str, times: &[f64]) {
+    let folder = root.join("session").join(id);
+    fs::create_dir_all(folder.join("frames")).unwrap();
+    fs::write(
+        folder.join("capture.toml"),
+        format!(
+            r#"
+id = "{id}"
+kind = "session"
+[session]
+rate = 20
+steps = "steps.toml"
+video = "frames/frame-%05d.png"
+[session.start]
+{start}
+[tolerance]
+channel = 255
+within = 1
+mean = 255
+reason = "The arrival alignment is checked through the report's times"
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(folder.join("steps.toml"), steps).unwrap();
+    fs::write(
+        folder.join("checkpoints.csv"),
+        format!("name,t,frame,kind,settle,draw_rate\n{checkpoints}"),
+    )
+    .unwrap();
+    let mut frames = String::from("file,t\n");
+    for t in times {
+        let file = format!("frames/frame-{:05}.png", (t * 20.0).round() as u32);
+        frames += &format!("{file},{t}\n");
+        image::RgbaImage::from_pixel(1024, 768, image::Rgba([0, 0, 0, 255]))
+            .save(folder.join(file))
+            .unwrap();
+    }
+    fs::write(folder.join("frames.csv"), frames).unwrap();
+    fs::write(folder.join("traffic.csv"), "t,direction,message,fields,bundled\n").unwrap();
+}
+
+/// Builds the fixture release and replays the sessions under `root` on the embedded server, writing the reports
+/// under `fixture/report`.
+async fn arrive_replay(
+    fixture: &Path,
+    root: &Path,
+    files: impl FnOnce(&mut BTreeMap<String, Vec<u8>>),
+) -> Output {
+    let content = fixture.join("content");
+    fixture::release_with_roles(&content, files, &BTreeMap::new());
+    capture_cli(
+        "--run-captures",
+        root,
+        &content.join("channels/live.release"),
+        &fixture.join("report"),
+        &[],
+    )
+    .await
+}
+
+/// The run's arrival time an `arrive` step's report note gives, in seconds.
+fn run_arrival(summary: &serde_json::Value, prefix: &str) -> f64 {
+    summary["setup_notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|note| {
+            note.as_str()?
+                .strip_prefix(prefix)?
+                .split_once(" s, ")?
+                .0
+                .parse()
+                .ok()
+        })
+        .unwrap_or_else(|| panic!("no note {prefix:?}: {summary}"))
+}
+
+/// Each compared frame's recorded and run times in a checkpoint.
+fn compared_times(checkpoint: &serde_json::Value) -> Vec<(f64, f64)> {
+    checkpoint["frames"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|frame| {
+            (
+                frame["stock_time"].as_f64().unwrap(),
+                frame["run_time"].as_f64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// Q-1746 (REF-030, REF-033, REF-034): a session that logs in from character select, whose recording drew its first
+/// world frame later (5 s) than the run does. The later checkpoint is sampled at the run's arrival + (T − 5 s); in the
+/// motion checkpoint spanning the arrival, the frames before 5 s are compared with the run's last frame before its
+/// own arrival and noted as waiting, and those from 5 s on follow the run's arrival.
+#[tokio::test]
+async fn q1746_world_arrive_aligns_the_frames_after_it_on_the_runs_own_arrival() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("reference");
+    arrive_session(
+        &root,
+        "arrive-world",
+        "screen = 'character_select'\n\
+         character = { name = 'ReplayWalker', race = 1, class = 1, level = 1, zone = 1, position = [5, 0, 5], heading = 0 }",
+        "[[step]]\nt = 0.1\naction = 'key'\nname = 'Enter'\n\
+         [[step]]\nt = 4.8\naction = 'mark'\nname = 'login'\nkind = 'motion'\nsettle = 0.4\n\
+         [[step]]\nt = 5.0\naction = 'arrive'\nwhat = 'world'\n\
+         [[step]]\nt = 6.0\naction = 'mark'\nname = 'after'\n",
+        "login,4.8,96,motion,0.4,20\nafter,6.0,120,still,0,20\n",
+        &[4.8, 4.9, 5.0, 5.1, 5.2, 6.0],
+    );
+    let output = arrive_replay(fixture.path(), &root, |files| fixture_files(files, false)).await;
+    assert!(output.status.success(), "{}", describe(&output));
+    let summary: serde_json::Value =
+        serde_json::from_slice(&fs::read(fixture.path().join("report/arrive-world/summary.json")).unwrap())
+            .unwrap();
+    let arrival = run_arrival(
+        &summary,
+        "arrive step 3 (world): the run drew its first world frame at ",
+    );
+    // The run plays the key at 0.15 s and arrives before the recording's 5 s.
+    assert!(arrival > 0.15 && arrival < 5.0, "{summary}");
+    let close = |a: f64, b: f64| (a - b).abs() < 1e-6;
+    let [login, after] = [0, 1].map(|index| summary["checkpoints"][index].clone());
+    let last_before = arrival - 0.05;
+    let expected = [
+        (4.8, last_before),
+        (4.9, last_before),
+        (5.0, arrival),
+        (5.1, arrival + 0.1),
+        (5.2, arrival + 0.2),
+    ];
+    let times = compared_times(&login);
+    assert_eq!(times.len(), expected.len(), "{login}");
+    for ((recorded, run), (want_recorded, want_run)) in times.into_iter().zip(expected) {
+        assert!(close(recorded, want_recorded) && close(run, want_run), "{login}");
+    }
+    let waiting = &login["waiting"];
+    assert_eq!(waiting["recorded_from"].as_f64(), Some(4.8), "{login}");
+    assert_eq!(waiting["recorded_to"].as_f64(), Some(4.9), "{login}");
+    assert!(
+        close(waiting["run_time"].as_f64().unwrap(), last_before),
+        "{login}"
+    );
+    assert!(
+        waiting["note"]
+            .as_str()
+            .unwrap()
+            .contains("wait for the world arrival at 5 s (step 3)"),
+        "{login}"
+    );
+    let [(recorded, run)] = compared_times(&after)[..] else {
+        panic!("{after}")
+    };
+    assert!(close(recorded, 6.0) && close(run, arrival + 1.0), "{after}");
+    assert!(after["waiting"].is_null(), "{after}");
+    for checkpoint in [&login, &after] {
+        assert_eq!(checkpoint["status"], "passed", "{checkpoint}");
+    }
+}
+
+/// Q-1746 (REF-033): after a `zone_change` server event, an `arrive` step with `what = "zone"` waits for the run's
+/// first frame of the new zone, and the checkpoint after it is sampled at that arrival + (T − `t`).
+#[tokio::test]
+async fn q1746_zone_arrive_aligns_on_the_runs_first_frame_of_the_new_zone() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("reference");
+    arrive_session(
+        &root,
+        "arrive-zone",
+        "character = { name = 'ReplayWalker', race = 1, class = 1, level = 1, zone = 1, position = [12, 0, 12], heading = 0 }\n\
+         [[session.start.server_events]]\nt = 0.5\nevent = 'zone_change'\nzone = 2\nposition = [15, 0, 15]\nheading = 180",
+        "[[step]]\nt = 3.0\naction = 'arrive'\nwhat = 'zone'\n\
+         [[step]]\nt = 3.5\naction = 'mark'\nname = 'zoned'\n",
+        "zoned,3.5,70,still,0,20\n",
+        &[3.5],
+    );
+    let output = arrive_replay(fixture.path(), &root, |files| fixture_files(files, false)).await;
+    assert!(output.status.success(), "{}", describe(&output));
+    let summary: serde_json::Value =
+        serde_json::from_slice(&fs::read(fixture.path().join("report/arrive-zone/summary.json")).unwrap())
+            .unwrap();
+    let arrival = run_arrival(
+        &summary,
+        "arrive step 1 (zone): the run drew its first zone frame at ",
+    );
+    // The zone change is sent at 0.5 s; its loading ends after it.
+    assert!(arrival > 0.5, "{summary}");
+    let zoned = &summary["checkpoints"][0];
+    let [(recorded, run)] = compared_times(zoned)[..] else {
+        panic!("{zoned}")
+    };
+    assert!((recorded - 3.5).abs() < 1e-6, "{zoned}");
+    assert!((run - (arrival + 0.5)).abs() < 1e-6, "{zoned}");
+    assert_eq!(zoned["status"], "passed", "{zoned}");
 }

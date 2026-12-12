@@ -203,13 +203,43 @@ impl Zone {
         {
             return false;
         }
-        let ids = self.relevant_quests(player, template);
-        if ids.is_empty() {
-            return false;
-        }
-        let Some(npc_data) = data.npc(template) else {
+        let Some((ids, message)) = self.npc_quest_list(player, template, npc) else {
             return false;
         };
+        let more = message.more;
+        self.open_event_session(entity, npc);
+        if let [id] = ids.as_slice()
+            && !more
+        {
+            self.show_quest(entity, npc, *id);
+            return true;
+        }
+        if let Some(player) = self.residents.get_mut(&entity) {
+            player.dialogue.clear_active();
+            player.dialogue.quest_list = Some(List { ids, more });
+            player
+                .output
+                .send(Role::World, ServerMessage::NpcQuestList(message));
+        }
+        true
+    }
+
+    /// NQS-005's quest list of the NPC template `template` for `player`, addressed to `npc`: the
+    /// relevant quest ids and the `NpcQuestList`. None when no quest is relevant or the template
+    /// is unknown.
+    fn npc_quest_list(
+        &self,
+        player: &Resident,
+        template: u32,
+        npc: EntityId,
+    ) -> Option<(Vec<u32>, NpcQuestList)> {
+        let data = &self.simulation.data;
+        let config = &data.events;
+        let ids = self.relevant_quests(player, template);
+        if ids.is_empty() {
+            return None;
+        }
+        let npc_data = data.npc(template)?;
         let another_talk = match npc_data.combat.talk {
             NpcTalk::Quests => npc_data.combat.talk_arg != 0,
             NpcTalk::None => false,
@@ -235,29 +265,40 @@ impl Zone {
                     .map(|record| state::wire_status(record.status)),
             })
             .collect();
-        self.open_event_session(entity, npc);
-        if let [id] = ids.as_slice()
-            && !more
-        {
-            self.show_quest(entity, npc, *id);
-            return true;
+        let message = NpcQuestList {
+            npc,
+            title,
+            text,
+            args: Vec::new(),
+            quests,
+            more,
+        };
+        Some((ids, message))
+    }
+
+    /// Sends the character at `entity` the NPC-less quest list of the NPC template `template`
+    /// for the capture replay (REF-020A): NQS-005's list as an NPC of that template would send
+    /// it, addressed to NPC 0 (none, as `ClassChangeOffer`'s NPC-less offer). No NPC session
+    /// opens, so a choice from it is ignored (NQS-006), and it is sent even for a single quest.
+    #[cfg(feature = "test-hooks")]
+    pub(in crate::zone) fn npcless_quest_list(
+        &self,
+        entity: EntityId,
+        template: u32,
+    ) -> Result<(), crate::zone::ZoneError> {
+        use crate::zone::ZoneError;
+        let player = self.residents.get(&entity).ok_or(ZoneError::Missing)?;
+        if self.simulation.data.npc(template).is_none() {
+            return Err(ZoneError::NpcTemplate);
         }
-        if let Some(player) = self.residents.get_mut(&entity) {
-            player.dialogue.clear_active();
-            player.dialogue.quest_list = Some(List { ids, more });
-            player.output.send(
-                Role::World,
-                ServerMessage::NpcQuestList(NpcQuestList {
-                    npc,
-                    title,
-                    text,
-                    args: Vec::new(),
-                    quests,
-                    more,
-                }),
-            );
-        }
-        true
+        let (_, message) = self
+            .npc_quest_list(player, template, 0)
+            .ok_or(ZoneError::GmArgument("no quest is relevant for that greeting"))?;
+        player
+            .output
+            .send(Role::World, ServerMessage::NpcQuestList(message))
+            .then_some(())
+            .ok_or(ZoneError::Outbound)
     }
 
     pub(in crate::zone) fn event_quest_choose(&mut self, entity: EntityId, request: NpcQuestChoose) {

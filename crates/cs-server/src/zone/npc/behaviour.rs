@@ -516,7 +516,26 @@ pub(super) fn faint(id: EntityId, seconds: f64, zone: &mut Zone) {
 
 #[cfg(test)]
 mod tests {
-    use super::step_speed;
+    use std::f32::consts::{FRAC_PI_2, PI};
+
+    use super::{move_heading, step_speed};
+
+    /// WLD-053: a step turns the NPC toward the step's end, a heading in radians about +Y with
+    /// 0 facing +Z and +X at a quarter turn (ARCH-111), kept within [0, 2 pi).
+    #[test]
+    fn wld_053_a_step_heads_from_its_start_toward_its_end() {
+        let from = [2.0, 0.0, 3.0];
+        for (to, heading) in [
+            ([2.0, 0.0, 5.0], 0.0),
+            ([3.0, 0.0, 3.0], FRAC_PI_2),
+            ([2.0, 0.0, 1.0], PI),
+            ([1.0, 0.0, 3.0], 3.0 * FRAC_PI_2),
+        ] {
+            let got = move_heading(from, to);
+            assert!((got - heading).abs() < 1e-6, "{to:?}: {got}");
+        }
+        assert_eq!(move_heading(from, from), 0.0);
+    }
 
     #[test]
     fn q_1452_step_speed_is_length_over_step_time_within_the_wire_bound() {

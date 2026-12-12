@@ -1259,22 +1259,40 @@ item_services=['fixture_upgrade']
 once_queued=['item_service']
 ",
     );
-    let result = |service, code| ServerMessage::ServiceResult {
+    let result = |service, action, code, outcome| ServerMessage::ServiceResult {
         seq: 1,
         service,
-        action: ServiceAction::Perform,
+        action,
         code,
-        outcome: 0,
+        outcome,
         result: None,
         detail: None,
     };
-    let script = incoming(WorldScript::new(OWN), 122, [result(2, ItemCode::Ok)]);
-    let script = incoming(script, 123, [result(1, ItemCode::Ok), result(1, ItemCode::Other)]);
+    let perform = |service, outcome| result(service, ServiceAction::Perform, ItemCode::Ok, outcome);
+    // An unlisted service, a refusal, a preview and an outcome without an animation say nothing.
+    let script = incoming(
+        WorldScript::new(OWN),
+        122,
+        [
+            perform(2, 1),
+            result(1, ServiceAction::Perform, ItemCode::Other, 0),
+            result(1, ServiceAction::Preview, ItemCode::Ok, 1),
+            perform(1, 3),
+        ],
+    );
+    // A failure outcome speaks a failure line (key 2), twice in one tick only once.
+    let script = incoming(script, 123, [perform(1, 2), perform(1, 2)]);
+    // A success outcome speaks a success line (key 1).
+    let script = incoming(script, 124, [perform(1, 1)]);
     let (mut front, mut clock, _) = crate::movement_session_from(script, &source, |content| {
         add_quest_table(
             content,
             "item_services",
-            "[[row]]\nid=1\nkey='fixture_upgrade'\n[[row]]\nid=2\nkey='fixture_repair'",
+            "[[row]]\nid=1\nkey='fixture_upgrade'\noutcomes=[\
+             {id=1,key='done',colour=4294967295,animation='success'},\
+             {id=2,key='broken',colour=4294967295,animation='failure'},\
+             {id=3,key='kept',colour=4294967295,animation='none'}]\n\
+             [[row]]\nid=2\nkey='fixture_repair'\noutcomes=[{id=1,key='done',colour=4294967295,animation='success'}]",
         );
         add_quest_table(
             content,
@@ -1300,12 +1318,17 @@ priority=1
         );
     });
     deliver(&mut front, &mut clock, 122);
-    assert!(!visible(&front, "quest_popup"));
+    assert!(
+        !visible(&front, "quest_popup"),
+        "a refusal, a preview or a still outcome spoke"
+    );
     deliver(&mut front, &mut clock, 123);
-    assert_eq!(text_control(&front, "quest_popup", "txt_talk"), "Bring supplies");
+    assert_eq!(text_control(&front, "quest_popup", "txt_talk"), "Field work");
     front.close_quest_popup();
     clock.run(&mut front);
     assert!(!visible(&front, "quest_popup"));
+    deliver(&mut front, &mut clock, 124);
+    assert_eq!(text_control(&front, "quest_popup", "txt_talk"), "Bring supplies");
 }
 
 #[test]

@@ -444,7 +444,9 @@ impl Zone {
         let caster = source.present(self);
         let healed = vitals.hp > initial_hp || vitals.mp > initial_mp;
         self.record_last_striker(target, source.character, lost);
-        combat::apply_skill_vitals(self, target, vitals, caster.filter(|_| lost > 0));
+        // specs/32 `SelfStats.hp_source`: the entity whose attack or heal changed hp (a heal
+        // names its caster too); `set_vitals` names it only when hp changed.
+        combat::apply_skill_vitals(self, target, vitals, caster);
         if vitals.hp != initial_hp
             && let Some(caster) = caster
         {
@@ -795,7 +797,8 @@ impl Zone {
         let interrupts = skill.is_some_and(|skill| self.skill_interrupts_casts(skill));
         let ((), replies) = LandingReplies::collect(|| {
             self.record_last_striker(target, source.character, lost);
-            combat::apply_skill_vitals(self, target, after, caster.filter(|_| lost > 0));
+            // `SelfStats.hp_source` names the source of a heal tick as well as a harm.
+            combat::apply_skill_vitals(self, target, after, caster);
             if after.hp != before.hp
                 && let Some(caster) = caster
             {

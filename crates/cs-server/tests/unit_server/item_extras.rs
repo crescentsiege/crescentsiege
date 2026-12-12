@@ -13,6 +13,7 @@ use cs_bot::proto::{
     FortuneAccept, FortuneClose, FortuneCloseReason, FortuneDraw, FortuneOpen, InventoryReason, ItemCode,
     ItemResult, NpcWindow, PartyAnswer, PartyInvite, Pos, SkillCode,
 };
+use cs_storage::world::{WorldRequest, WorldResponse};
 use cs_storage::{SECS_PER_DAY, SqliteStorage, Storage, password};
 use tracing::instrument::WithSubscriber as _;
 use tracing_subscriber::{Layer, filter::filter_fn, layer::SubscriberExt};
@@ -167,6 +168,9 @@ pub(super) struct Options {
     slots: u8,
     social: Option<String>,
     areas: Option<String>,
+    per_day: u8,
+    fortunes: Option<(&'static str, &'static str)>,
+    items: Option<String>,
 }
 
 impl Options {
@@ -179,7 +183,28 @@ impl Options {
             slots: 3,
             social: None,
             areas: None,
+            per_day: 1,
+            fortunes: None,
+            items: None,
         }
+    }
+
+    /// `fortune.per_day`.
+    pub(super) fn per_day(mut self, per_day: u8) -> Self {
+        self.per_day = per_day;
+        self
+    }
+
+    /// The `fortunes` and `fortune_weights` tables in place of the one fortune.
+    pub(super) fn fortunes(mut self, fortunes: &'static str, weights: &'static str) -> Self {
+        self.fortunes = Some((fortunes, weights));
+        self
+    }
+
+    /// The `items` table in place of [`ITEMS`].
+    pub(super) fn items(mut self, items: &str) -> Self {
+        self.items = Some(items.to_owned());
+        self
     }
 
     pub(super) fn rules(mut self, rules: &str) -> Self {
@@ -229,14 +254,14 @@ delay=0.25
 [form_choice]
 timeout=1.0
 [fortune]
-per_day=1
+per_day={}
 timeout=10.0
 cast_on_end={}
 [char_seal]
 min_level=2
 cost=9
 ",
-        options.cast_on_end
+        options.per_day, options.cast_on_end
     );
     let characters = format!(
         "slots={}\none_nation_per_account={}",
@@ -263,16 +288,21 @@ cost=9
         .file("profile/item_extras.toml", &both)
         .file("profile/world/item_extras.toml", &server)
         .file("tables/form_choices.toml", &forms)
-        .file("tables/items.toml", ITEMS)
+        .file("tables/items.toml", options.items.as_deref().unwrap_or(ITEMS))
         .file("tables/skills.toml", SKILLS)
         .file("tables/skill_effects.toml", EFFECTS)
         .file(
             "tables/fortunes.toml",
-            "[[row]]\nid=1\ncard=1\nstars=8\ntitle='test.offer'\ntext='test.item'",
+            options.fortunes.map_or(
+                "[[row]]\nid=1\ncard=1\nstars=8\ntitle='test.offer'\ntext='test.item'",
+                |(fortunes, _)| fortunes,
+            ),
         )
         .file(
             "tables/fortune_weights.toml",
-            "[[row]]\nfortune=1\nweight=99\nskill=603",
+            options
+                .fortunes
+                .map_or("[[row]]\nfortune=1\nweight=99\nskill=603", |(_, weights)| weights),
         )
         .file(
             "tables/fortune_cards.toml",
@@ -705,6 +735,16 @@ async fn ixs_001_003_004_choice_refusals_cost_override_and_timeout() {
     item_result(&mut f.a, 6, ItemCode::Stale).await;
 
     let open = f.form_open().await;
+    // Half the timeout on, the session is still open: a row it does not offer is `not_allowed`.
+    let hz = u64::from(f.world.server().config().worlds[0].tick_rate_hz);
+    f.world.tick_zone(WORLD, 1, hz / 2).await.unwrap();
+    f.a.form_choose(FormChoose {
+        seq: 7,
+        token: open.token,
+        row: 60_000,
+    })
+    .unwrap();
+    item_result(&mut f.a, 7, ItemCode::NotAllowed).await;
     f.seconds(1).await;
     let ServerMessage::FormChoiceClose(closed) = receive(&mut f.a, |message| {
         matches!(message, ServerMessage::FormChoiceClose(_))
@@ -897,6 +937,176 @@ async fn ixs_011_013_014_015_open_draw_accept_close_and_roll_day() {
     f.end().await;
 }
 
+/// IXS-014: a logout ends a drawn, unaccepted fortune silently, and with `cast_on_end` its skill
+/// is cast while the character is still in the world: an observer sees the cast before the leave.
+#[tokio::test]
+async fn ixs_014_a_logout_casts_a_drawn_fortune_before_the_character_leaves() {
+    let _timed = Timed::start("ixs_014_logout");
+    let mut f = Fixture::new(true, true, false).await;
+    f.menu(0).await;
+    let open = f.fortune_open().await;
+    f.a.fortune_draw(FortuneDraw {
+        seq: 1,
+        token: open.token,
+        pick: 0,
+    })
+    .unwrap();
+    item_result(&mut f.a, 1, ItemCode::Ok).await;
+    f.a.send(ClientMessage::ReturnToCharacterSelect(
+        cs_bot::proto::ReturnToCharacterSelect {},
+    ))
+    .unwrap();
+    let actor = f.actor;
+    let message = receive(&mut f.b, |message| match message {
+        ServerMessage::SkillFire(fire) => fire.caster == actor,
+        ServerMessage::EntityDespawn(despawn) => despawn.id == actor,
+        _ => false,
+    })
+    .await;
+    assert!(
+        matches!(&message, ServerMessage::SkillFire(fire) if fire.skill == 603 && fire.seq.is_none()),
+        "{message:?}"
+    );
+    let message = receive(&mut f.a, |message| {
+        matches!(
+            message,
+            ServerMessage::CharacterList(_) | ServerMessage::FortuneClose(_)
+        )
+    })
+    .await;
+    assert!(
+        matches!(message, ServerMessage::CharacterList(_)),
+        "logout ended the fortune with a reply: {message:?}"
+    );
+    f.end().await;
+}
+
+/// IXS-014: a zone change ends a drawn, unaccepted fortune silently (no `FortuneClose`), and with
+/// `cast_on_end` its skill is cast in the zone the character arrives in; the old token is stale.
+#[tokio::test]
+async fn ixs_014_a_zone_change_ends_a_drawn_fortune_silently_and_casts_it_on_arrival() {
+    let _timed = Timed::start("ixs_014_zone_change");
+    let mut f = Fixture::new(true, true, false).await;
+    f.menu(0).await;
+    let open = f.fortune_open().await;
+    f.a.fortune_draw(FortuneDraw {
+        seq: 1,
+        token: open.token,
+        pick: 0,
+    })
+    .unwrap();
+    item_result(&mut f.a, 1, ItemCode::Ok).await;
+    f.a.gm_command("zone 2").unwrap();
+    let message = receive(&mut f.a, |message| {
+        matches!(
+            message,
+            ServerMessage::ZoneChange(_) | ServerMessage::FortuneClose(_) | ServerMessage::SkillFire(_)
+        )
+    })
+    .await;
+    let ServerMessage::ZoneChange(change) = message else {
+        panic!("the zone change ended the fortune with a reply: {message:?}")
+    };
+    f.a.zone_ready(change.zone).await.unwrap();
+    let hz = u64::from(f.world.server().config().worlds[0].tick_rate_hz);
+    f.world.tick_zone(WORLD, 2, hz + 1).await.unwrap();
+    receive(
+        &mut f.a,
+        |message| matches!(message, ServerMessage::SkillFire(fire) if fire.skill == 603),
+    )
+    .await;
+    f.a.fortune_accept(FortuneAccept {
+        seq: 2,
+        token: open.token,
+    })
+    .unwrap();
+    item_result(&mut f.a, 2, ItemCode::Stale).await;
+    f.end().await;
+}
+
+/// IXS-011 and IXS-012: with `fortune.per_day` 0 draws are not limited, and a draw follows the
+/// weights: fortune 1 weighs 0, so every card is fortune 2.
+#[tokio::test]
+async fn ixs_011_012_per_day_zero_is_unlimited_and_a_weightless_fortune_is_never_drawn() {
+    let _timed = Timed::start("ixs_011_012_unlimited");
+    let options = Options::new(true, true, false).per_day(0).fortunes(
+        "[[row]]\nid=1\ncard=1\nstars=8\ntitle='test.offer'\ntext='test.item'\n[[row]]\nid=2\ncard=1\nstars=3\ntitle='test.offer'\ntext='test.item'",
+        "[[row]]\nfortune=1\nweight=0\nskill=603\n[[row]]\nfortune=2\nweight=5\nskill=603",
+    );
+    let mut f = Fixture::build(options, |_, _| {}).await;
+    for seq in [1, 2, 3] {
+        f.menu(0).await;
+        let open = f.fortune_open().await;
+        f.a.fortune_draw(FortuneDraw {
+            seq,
+            token: open.token,
+            pick: 0,
+        })
+        .unwrap();
+        let ServerMessage::FortuneCard(card) = receive(&mut f.a, |message| {
+            matches!(message, ServerMessage::FortuneCard(_))
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        assert_eq!(card.fortune, 2);
+        item_result(&mut f.a, seq, ItemCode::Ok).await;
+        f.a.fortune_accept(FortuneAccept {
+            seq: seq + 10,
+            token: open.token,
+        })
+        .unwrap();
+        item_result(&mut f.a, seq + 10, ItemCode::Ok).await;
+    }
+    f.end().await;
+}
+
+/// IXS-012, IXS-015: the durable count decides. A draw recorded for the character after its
+/// session loaded the day's count (here written straight to storage) leaves the zone's own check
+/// passing, but the write refuses the draw `{ not_allowed, items.fortune.used }` and no card is
+/// sent.
+#[tokio::test]
+async fn ixs_012_015_a_draw_over_the_stored_daily_count_is_refused_used() {
+    let _timed = Timed::start("ixs_012_015_stored_limit");
+    let mut f = Fixture::new(true, true, false).await;
+    let time = 50_000 * SECS_PER_DAY + 100;
+    f.world.server().set_fortune_time_for_test(time);
+    let recorded = f
+        .world
+        .storage()
+        .world_request(WorldRequest::RecordFortune {
+            character: f.first,
+            time,
+            fortune: 1,
+            limit: 1,
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    assert!(matches!(recorded, WorldResponse::FortuneCount(1)), "{recorded:?}");
+    f.menu(0).await;
+    let open = f.fortune_open().await;
+    f.a.fortune_draw(FortuneDraw {
+        seq: 1,
+        token: open.token,
+        pick: 0,
+    })
+    .unwrap();
+    let refused = item_result(&mut f.a, 1, ItemCode::NotAllowed).await;
+    assert_eq!(refused.detail.unwrap().text, "items.fortune.used");
+    // Nothing was drawn: a second draw in the same session is refused the same way, not
+    // `wrong_state`.
+    f.a.fortune_draw(FortuneDraw {
+        seq: 2,
+        token: open.token,
+        pick: 0,
+    })
+    .unwrap();
+    item_result(&mut f.a, 2, ItemCode::NotAllowed).await;
+    f.end().await;
+}
+
 /// IXS-011: with `fortune.enabled` false the menu choice answers `NpcWindowClose { menu,
 /// unavailable }` and the event action fails into its `on_fail` branch.
 #[tokio::test]
@@ -1061,6 +1271,24 @@ async fn ixs_030_031_menu_rules_cover_item_extras_and_market_actions() {
 /// Q-1721: a showcase announcement's `Args`, `{name}` then `{item}` as IXS-020 declares them.
 fn showcase_args(name: &str, item: &str) -> Vec<String> {
     declared_args::args(declared_args::SHOWCASE, &[("item", item), ("name", name)])
+}
+
+/// IXS-020, IXS-022: an announcement's `{item}` is the item's display name as a string id (`@`
+/// and the name); a name that fills an arg's 64 bytes exactly is still announced.
+#[tokio::test]
+async fn ixs_020_022_an_item_name_filling_the_arg_is_announced() {
+    let _timed = Timed::start("ixs_020_022_long_name");
+    let long = format!("test.{}", "n".repeat(58));
+    let items = ITEMS.replacen("id=502\nname='test.item'", &format!("id=502\nname='{long}'"), 1);
+    let mut f = Fixture::build(Options::new(true, true, false).items(&items), |_, _| {}).await;
+    gm_ok(&mut f.a, "give 502 1 Falcon").await;
+    let ServerMessage::Notice(notice) = receive(&mut f.b, gained_notice).await else {
+        unreachable!()
+    };
+    let item = format!("@{long}");
+    assert_eq!(item.len(), 64);
+    assert_eq!(notice.args, showcase_args("Falcon", &item));
+    f.end().await;
 }
 
 /// IXS-030: the menu action `preview` and the event `open` answer `FeatureOpen { preview, arg }`;

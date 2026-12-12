@@ -364,11 +364,9 @@ impl Rules<'_> {
         self.content.tables.get(NPC_TEMPLATES)?.get(entity.template)
     }
 
+    /// Q-1749: the entity's assigned type, else its template's (`crate::hud::plate_npc_type`).
     pub fn npc_type(&self, entity: &Entity) -> u8 {
-        match self.template(entity).and_then(|row| row.get("type")) {
-            Some(Value::UInt(value)) => u8::try_from(value).unwrap_or_default(),
-            _ => 0,
-        }
+        crate::hud::plate_npc_type(entity, &self.content.tables).unwrap_or_default()
     }
 
     pub fn marker_class(&self, entity: &Entity) -> usize {
@@ -401,8 +399,14 @@ impl Rules<'_> {
         entity.hidden_enemy() || self.hide_other_characters && entity.kind.is_character()
     }
 
+    /// INP-058, HUD-051: false for a looks row with `selectable = false`. A template key not in `npc_templates` is
+    /// a null looks row (ENT-020): it draws nothing and is picked only through a linked zone object (ENT-120), so
+    /// it stays selectable while linked and is refused otherwise.
     pub fn look_selectable(&self, entity: &Entity) -> bool {
-        if matches!(entity.kind, Kind::Npc | Kind::Monster) && self.template(entity).is_none() {
+        if matches!(entity.kind, Kind::Npc | Kind::Monster)
+            && entity.zone_object.is_none()
+            && self.template(entity).is_none()
+        {
             return false;
         }
         let form_look = entity
@@ -2613,6 +2617,7 @@ mod attack_distance_tests {
                 companion: None,
                 reach_radius,
                 arrival: None,
+                npc_type: None,
             },
             content,
             0.0
@@ -3427,6 +3432,7 @@ mod audit_tests {
                 companion: None,
                 reach_radius: None,
                 arrival: None,
+                npc_type: None,
             },
             content,
             0.0
@@ -3642,6 +3648,103 @@ mod audit_tests {
         }
         .run(&mut everything(), 0.05, routed(RIGHT, NONE), false);
         assert_eq!(effects.messages, [ClientMessage::Interact { target: MONSTER }]);
+    }
+
+    /// Q-1749 (`EntitySpawn.npc_type`): the interaction rules read the type a spawn assigned the NPC before its
+    /// template's: `nqp.npc.ignore_types` naming the assigned type ignores a right press, and a later spawn without
+    /// it brings back the template's type, which talks.
+    #[test]
+    fn q_1749_interaction_prefers_the_assigned_npc_type() {
+        let (content, mut world) = fixture(
+            &["quests_party_ui"],
+            &[("profile/ui/quests_party.toml", "[nqp.npc]\nignore_types = [7]")],
+        );
+        let press = |world: &mut WorldEntities| {
+            world.select(Some(Selection::Entity(MONSTER)), &mut Effects::default());
+            let mut controls = controls(&content, "orbit");
+            Frame {
+                content: &content,
+                world,
+                controls: &mut controls,
+            }
+            .run(&mut everything(), 0.05, routed(RIGHT, NONE), false)
+            .0
+            .messages
+        };
+        let at = Vec3::new(0.0, 0.0, 2.0);
+        spawn(&mut world, &content, MONSTER, EntityKind::Npc, at);
+        let entity = world.store.get(MONSTER).unwrap();
+        assert_eq!(rules(&content).npc_type(entity), 0);
+        assert_eq!(press(&mut world), [ClientMessage::Interact { target: MONSTER }]);
+        world.store.set_npc_type(MONSTER, Some(7));
+        let entity = world.store.get(MONSTER).unwrap();
+        assert_eq!(rules(&content).npc_type(entity), 7);
+        assert_eq!(press(&mut world), []);
+        spawn(&mut world, &content, MONSTER, EntityKind::Npc, at);
+        assert_eq!(world.store.get(MONSTER).unwrap().npc_type, None);
+        assert_eq!(press(&mut world), [ClientMessage::Interact { target: MONSTER }]);
+    }
+
+    // FAM-020: a companion is never offered NPC talk. A right press on a selected companion in
+    // talking range opens the command window for one of the player's own and does nothing for another's.
+    #[test]
+    fn fam_020_a_right_press_on_a_companion_never_talks() {
+        use crate::session::messages::{CompanionRole, SpawnCompanion};
+
+        for (owner, window) in [(1, Some("companion_commands")), (9, None)] {
+            let (content, mut world) = fixture(&[], &[]);
+            assert!(world.observe(
+                &ServerMessage::EntitySpawn {
+                    id: MONSTER,
+                    kind: EntityKind::Npc,
+                    template: 1,
+                    name: String::new(),
+                    position: [0.0, 0.0, 2.0],
+                    heading: 0.0,
+                    nation: 1,
+                    level: 1,
+                    hp_pct: 100,
+                    state: 0,
+                    appearance: vec![],
+                    equipment: vec![],
+                    zone_object: None,
+                    form: None,
+                    player: None,
+                    wear: None,
+                    social: None,
+                    standing: None,
+                    companion: Some(SpawnCompanion {
+                        owner,
+                        role: CompanionRole::Guard,
+                        kind: 1,
+                    }),
+                    reach_radius: None,
+                    arrival: None,
+                    npc_type: None,
+                },
+                &content,
+                0.0
+            ));
+            world.select(Some(Selection::Entity(MONSTER)), &mut Effects::default());
+            let mut controls = controls(&content, "orbit");
+            let (effects, _) = Frame {
+                content: &content,
+                world: &mut world,
+                controls: &mut controls,
+            }
+            .run(&mut everything(), 0.05, routed(RIGHT, NONE), false);
+            assert!(
+                !effects
+                    .messages
+                    .iter()
+                    .any(|message| matches!(message, ClientMessage::Interact { .. })),
+                "owner {owner}: {:?}",
+                effects.messages
+            );
+            assert_eq!(effects.confirm, None, "owner {owner}");
+            assert!(effects.lines.is_empty(), "owner {owner}: {:?}", effects.lines);
+            assert_eq!(effects.window, window, "owner {owner}");
+        }
     }
 
     #[test]

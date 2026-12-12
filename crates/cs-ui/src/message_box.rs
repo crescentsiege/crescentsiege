@@ -1,5 +1,8 @@
 //! Message boxes (UIS-051, UIS-052).
 
+/// The registry window whose layout every posted message box is built from.
+pub const WINDOW: &str = "message_box";
+
 /// A button answer from a message box (UIS-051).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoxAnswer {

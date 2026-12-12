@@ -98,6 +98,15 @@ move = 'wander'
         }
     );
     let messages = arena.messages(0).await;
+    // The heal on arriving home is sent: the chaser's state goes from 99 % back to 100 %.
+    let states: Vec<_> = messages
+        .iter()
+        .filter_map(|message| match message {
+            ServerMessage::EntityState(state) if state.id == chaser => Some(state.hp_pct),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(states, [99, 100]);
     let moves = |entity| {
         messages.iter().filter_map(move |message| match message {
             ServerMessage::EntityMove(movement) if movement.id == entity => Some(movement),
@@ -627,6 +636,334 @@ confine = [8.0, 18.0, 12.0, 22.0]
     // The chaser gave up its target outside the rectangle without leaving it.
     let kept = arena.brain(4).await;
     assert_eq!((kept.target, kept.position), (None, [10.0, 0.0, 20.0]));
+    arena.stop().await;
+}
+
+/// WLD-054: only a `wander` spawn wanders: a spawn with the default `move = stand` stays at its
+/// place while a `wander` one beside it, under the same settings, walks. Its goal, +3 m on both
+/// axes, lies exactly `wander.max_goal` away, which is not farther than it, and exactly
+/// `wander.max_from_home` from home, which is not farther either, so step 3 does not cut it.
+#[tokio::test]
+async fn wld_054_a_standing_spawn_never_wanders() {
+    let _timed = Timed::start("wld_054_stand");
+    let fast = "nation = 2\nwalk_speed = 12.0";
+    let content = ai()
+        .part(
+            "wander",
+            "player_radius = 0.0\ndirection = 'quadrant'\nquadrant = [1, 1]\noffset_min = 3.0\noffset_max = 3.0\n\
+             max_goal = 4.242640687119285\nmax_from_home = 4.242640687119285\ncut_to = 1.0\n",
+        )
+        .templates(&rows(&[(1, fast), (2, fast)]))
+        .combat(&rows(&[(1, "idle_time = 0.1"), (2, "idle_time = 0.1")]))
+        .zone(&format!(
+            "{}move = 'wander'\n{}",
+            spawns(&[(1, 4.5, 4.5)]),
+            spawns(&[(2, 14.5, 4.5)])
+        ));
+    let arena = Arena::start(content, &[player("Observer", 30.0, 30.0)]).await;
+    // Two thinks at the 0.1 s idle time: a goal is chosen, then the one step reaches it.
+    arena.tick(4).await;
+    assert_eq!(arena.brain(1).await.position, [7.5, 0.0, 7.5]);
+    arena.tick(4 * HZ).await;
+    let stayed = arena.brain(2).await;
+    assert_eq!((stayed.state, stayed.position), ("standing", [14.5, 0.0, 4.5]));
+    arena.stop().await;
+}
+
+/// WLD-054: a wander starts only without a target: a `wander` NPC that keeps its striker as
+/// its target through a faint stays where it stands.
+#[tokio::test]
+async fn wld_054_an_npc_holding_a_target_does_not_wander() {
+    let _timed = Timed::start("wld_054_target");
+    let content = ai()
+        .part(
+            "wander",
+            "player_radius = 0.0\ndirection = 'quadrant'\nquadrant = [1, 1]\noffset_min = 3.0\noffset_max = 3.0\n",
+        )
+        .templates(&rows(&[(1, "nation = 2\nwalk_speed = 12.0\nrun_speed = 0.0")]))
+        .combat(&rows(&[(1, "idle_time = 0.1")]))
+        .zone(&format!("{}move = 'wander'\n", spawns(&[(1, 4.5, 4.5)])));
+    let arena = Arena::start(content, &[player("Striker", 5.5, 4.5)]).await;
+    arena.strike(0, 1).await;
+    arena.apply(Command::FaintNpc(arena.npcs[&1])).await;
+    arena.tick(HZ).await;
+    let woke = arena.brain(1).await;
+    assert_eq!((woke.state, woke.target), ("standing", Some(arena.ids[0])));
+    arena.tick(4 * HZ).await;
+    let held = arena.brain(1).await;
+    assert_eq!(
+        (held.target, held.position),
+        (Some(arena.ids[0]), [4.5, 0.0, 4.5])
+    );
+    arena.stop().await;
+}
+
+/// REF-020A (Q-1731): a held NPC (a replay placement's `hold`) keeps its place: it does not
+/// think, so a `wander` spawn that walks within two thinks when free stands where the hold put it.
+#[tokio::test]
+async fn ref_020a_a_held_npc_does_not_think() {
+    let _timed = Timed::start("ref_020a_held");
+    let content = ai()
+        .part(
+            "wander",
+            "player_radius = 0.0\ndirection = 'quadrant'\nquadrant = [1, 1]\noffset_min = 3.0\noffset_max = 3.0\n",
+        )
+        .templates(&rows(&[(1, "nation = 2\nwalk_speed = 12.0")]))
+        .combat(&rows(&[(1, "idle_time = 0.1")]))
+        .zone(&format!("{}move = 'wander'\n", spawns(&[(1, 4.5, 4.5)])));
+    let arena = Arena::start(content, &[player("Observer", 30.0, 30.0)]).await;
+    arena
+        .apply(Command::StepNpc {
+            npc: arena.npcs[&1],
+            to: [5.5, 0.0, 4.5],
+            speed: None,
+        })
+        .await;
+    arena.tick(4 * HZ).await;
+    let held = arena.brain(1).await;
+    assert_eq!((held.state, held.position), ("standing", [5.5, 0.0, 4.5]));
+    arena.stop().await;
+}
+
+/// REF-020A: `kill_npc_for_test` credits the NPC's remaining hit points to the killer, as its
+/// last hit would, and a held NPC it kills stays a corpse past the corpse time until released.
+#[tokio::test]
+async fn ref_020a_a_replay_kill_credits_the_killer_and_a_held_corpse_waits_for_release() {
+    let _timed = Timed::start("ref_020a_replay_kill");
+    let content = ai()
+        .part("npc", "corpse_time = 0.25\n")
+        .templates(&rows(&[(1, "nation = 2"), (2, "nation = 2\ntype = 5")]))
+        .combat(&rows(&[(1, "hp_max = 9\naggression = 'peaceful'"), (2, "")]))
+        .zone("");
+    let arena = Arena::start(content, &[player("Hunter", 4.0, 4.0)]).await;
+    let server = arena.harness.server();
+    let npc = server
+        .spawn_npc_for_test(WORLD, 1, 1, [5.0, 0.0, 4.0], 0.0, true)
+        .await
+        .unwrap();
+    server
+        .kill_npc_for_test(WORLD, 1, npc, Some(arena.chars[0]))
+        .await
+        .unwrap();
+    let vitals = arena.vitals_of(npc).await;
+    assert_eq!(
+        (vitals.hp, vitals.total, vitals.list),
+        (0, 9, BTreeMap::from([(arena.chars[0], 9)]))
+    );
+    // Five times the corpse time later the held corpse is still there; released, it goes.
+    arena.tick(HZ * 5 / 4).await;
+    assert_eq!(arena.brain_of(npc).await.state, "dead");
+    server.release_npc_for_test(WORLD, 1, npc).await.unwrap();
+    arena.tick(1).await;
+    assert!(arena.command(Command::Inspect(npc)).await.is_none());
+
+    // A typed spawn takes a type some template has, and one none has (Q-1751).
+    for npc_type in [5, 6] {
+        assert!(
+            server
+                .spawn_npc_typed_for_test(WORLD, 1, 1, [5.0, 0.0, 4.0], 0.0, true, npc_type)
+                .await
+                .is_ok()
+        );
+    }
+    arena.stop().await;
+}
+
+/// WLD-054 step 4 with `wander.route = outside_area` (Q-1458, WLD-057, TER-033). Quadrant wanders of
+/// +3 m on both axes from (4.5, 4.5) aim at (7.5, 7.5), 4.243 m away; that cell and (6.5, 6.5) are
+/// blocked, so a tested and routed wander has no way there and the NPC stays.
+/// - A start inside the area (the confine [3, 3, 6, 6]) walks straight only to a goal within the
+///   confine, so this goal, outside it, is refused although the terrain holds it.
+/// - From outside the area a goal farther than one walk step (`walk_speed` × `npc.step_time`) is
+///   tested: at 3 m/s over 1.5 s the 4.5 m step reaches the goal, so it walks straight there.
+/// - A goal exactly one walk step away is not farther than it: 1 m/s over a step time of 4.243 s.
+#[tokio::test]
+async fn wld_054_q_1458_straight_wanders_keep_the_confine_and_a_step_reach_is_not_tested() {
+    let _timed = Timed::start("wld_054_q_1458");
+    let wander = "player_radius = 0.0\ndirection = 'quadrant'\nquadrant = [1, 1]\noffset_min = 3.0\n\
+                  offset_max = 3.0\nroute = 'outside_area'\n";
+    let rect = |corner: f32| {
+        format!(
+            "[[spawn]]\ntemplate = 1\narea = {{ rect = [{corner:?}, {corner:?}, {corner:?}, {corner:?}] }}\n\
+             heading = 0.0\nmove = 'wander'\n"
+        )
+    };
+    let confined = format!("{}confine = [3.0, 3.0, 6.0, 6.0]\n", rect(4.5));
+    let elsewhere = rect(1.5);
+    let cases = [
+        (
+            confined.as_str(),
+            "walk_speed = 12.0",
+            "step_time = 1.5",
+            [4.5, 4.5],
+        ),
+        (
+            elsewhere.as_str(),
+            "walk_speed = 3.0",
+            "step_time = 1.5",
+            [7.5, 7.5],
+        ),
+        (
+            elsewhere.as_str(),
+            "walk_speed = 1.0",
+            "step_time = 4.242640687119285",
+            [7.5, 7.5],
+        ),
+    ];
+    for (spawn, speed, step_time, expected) in cases {
+        let content = ai()
+            .grid(grid(10, 10, &[(7, 7), (6, 6)]))
+            .part("npc", step_time)
+            .part("wander", wander)
+            .templates(&rows(&[(1, &format!("nation = 2\n{speed}"))]))
+            .combat(&rows(&[(1, "idle_time = 0.1")]))
+            .zone(spawn);
+        let arena = Arena::start(content, &[player("Observer", 8.0, 8.0)]).await;
+        arena
+            .apply(Command::MoveNpc(arena.npcs[&1], [4.5, 0.0, 4.5]))
+            .await;
+        // Two thinks at the 0.1 s idle time: a goal is chosen, then one step reaches it.
+        arena.tick(4).await;
+        let [x, _, z] = arena.brain(1).await.position;
+        assert_eq!([x, z], expected, "{spawn} {speed} {step_time}");
+        arena.stop().await;
+    }
+}
+
+/// WLD-054 step 2 with `quadrant`: on each axis the sign of `wander.quadrant` times a whole
+/// number drawn in `offset_min` … `offset_max`, here 1 to 2 m to +x and -z.
+#[tokio::test]
+async fn wld_054_quadrant_wanders_draw_whole_offsets_with_the_quadrant_signs() {
+    let _timed = Timed::start("wld_054_quadrant");
+    let content = ai()
+        .part(
+            "wander",
+            "player_radius = 0.0\ndirection = 'quadrant'\nquadrant = [1, -1]\noffset_min = 1.0\n\
+             offset_max = 2.0\nreturn_every = 0\nmax_from_home = 1000.0\n",
+        )
+        .templates(&rows(&[(1, "nation = 2\nwalk_speed = 12.0")]))
+        .combat(&rows(&[(1, "idle_time = 0.1")]))
+        .zone(&format!("{}move = 'wander'\n", spawns(&[(1, 30.0, 30.0)])));
+    let arena = Arena::start(content, &[player("Observer", 30.0, 30.0).gm()]).await;
+    let mut last = arena.brain(1).await.position;
+    let mut steps = Vec::new();
+    for _ in 0..200 {
+        if steps.len() == 8 {
+            break;
+        }
+        arena.tick(1).await;
+        let now = arena.brain(1).await.position;
+        if now != last {
+            steps.push([now[0] - last[0], now[2] - last[2]]);
+            last = now;
+        }
+    }
+    assert_eq!(steps.len(), 8);
+    assert!(
+        steps
+            .iter()
+            .all(|&[dx, dz]| [1.0, 2.0].contains(&dx) && [-1.0, -2.0].contains(&dz)),
+        "{steps:?}"
+    );
+    let drawn: Vec<f32> = steps.iter().flat_map(|&[dx, dz]| [dx, -dz]).collect();
+    assert!(drawn.contains(&1.0) && drawn.contains(&2.0), "{steps:?}");
+    arena.stop().await;
+}
+
+/// WLD-052 with WLD-058: an attacking `grid_chase` NPC whose route to its target exists starts
+/// tracing it and keeps the target; only a failed route ends the chase.
+#[tokio::test]
+async fn wld_052_058_a_grid_chase_with_a_route_traces_its_target() {
+    let _timed = Timed::start("wld_052_grid_chase");
+    let content = ai()
+        .grid(grid(10, 10, &[]))
+        .part("npc", "chase_gap = 0.0\n")
+        .templates(&rows(&[(1, "nation = 2\nrun_speed = 2.0")]))
+        .combat(&rows(&[(1, "flags = ['grid_chase']")]))
+        .zone(&spawns(&[(1, 2.5, 4.5)]));
+    let arena = Arena::start(content, &[player("Target", 8.5, 4.5)]).await;
+    arena
+        .apply(Command::OrderNpc {
+            npc: arena.npcs[&1],
+            target: arena.ids[0],
+            leash: 16.0,
+        })
+        .await;
+    arena.tick(2).await;
+    let chasing = arena.brain(1).await;
+    assert_eq!((chasing.state, chasing.target), ("tracing", Some(arena.ids[0])));
+    arena.stop().await;
+}
+
+/// WLD-002 with WLD-053: an NPC's step carries it between interest regions, so a player it
+/// walks toward gets its `EntitySpawn` when it enters the player's area, and not before.
+#[tokio::test]
+async fn wld_002_053_an_npc_stepping_into_a_players_area_is_spawned_to_it() {
+    let _timed = Timed::start("wld_002_step");
+    let content = ai()
+        .templates(&rows(&[(1, "nation = 2\nwalk_speed = 12.0")]))
+        .combat(&rows(&[(1, "idle_time = 0.1")]))
+        .zone(&format!(
+            "{}move = 'path_once'\npath = [[40.0, 4.0]]\n",
+            spawns(&[(1, 20.0, 4.0)])
+        ));
+    // 16 m regions with radius 1: the walker starts in region 1, two away from the player's
+    // region 3; its steps end at x = 38 and 40, in region 2.
+    let mut arena = Arena::start(content, &[player("Watcher", 60.0, 4.0)]).await;
+    let walker = arena.npc(1).await;
+    let spawned = |messages: &[ServerMessage]| {
+        messages
+            .iter()
+            .any(|message| matches!(message, ServerMessage::EntitySpawn(spawn) if spawn.id == walker))
+    };
+    assert!(!spawned(&arena.messages(0).await));
+    arena.tick(2 * HZ).await;
+    assert_eq!(arena.brain(1).await.position[0], 40.0);
+    assert!(spawned(&arena.messages(0).await));
+    arena.stop().await;
+}
+
+/// WLD-054 step 2: a `random` wander goes a distance drawn in [`offset_min`, `offset_max`], here
+/// 2 to 5 m, in a direction drawn over the whole circle.
+#[tokio::test]
+async fn wld_054_random_wanders_draw_the_distance_in_range_and_any_direction() {
+    let _timed = Timed::start("wld_054_random");
+    let content = ai()
+        .part(
+            "wander",
+            "player_radius = 0.0\noffset_min = 2.0\noffset_max = 5.0\nreturn_every = 0\n",
+        )
+        .templates(&rows(&[(1, "nation = 2\nwalk_speed = 12.0")]))
+        .combat(&rows(&[(1, "idle_time = 0.1")]))
+        .zone(&format!("{}move = 'wander'\n", spawns(&[(1, 30.0, 30.0)])));
+    let arena = Arena::start(content, &[player("Observer", 30.0, 30.0).gm()]).await;
+    // Each wander arrives in its one 18 m step, so every change of position is one wander.
+    let mut last = arena.brain(1).await.position;
+    let mut steps = Vec::new();
+    for _ in 0..600 {
+        if steps.len() == 30 {
+            break;
+        }
+        arena.tick(1).await;
+        let now = arena.brain(1).await.position;
+        if now != last {
+            steps.push([now[0] - last[0], now[2] - last[2]]);
+            last = now;
+        }
+    }
+    assert_eq!(steps.len(), 30);
+    let lengths: Vec<f32> = steps.iter().map(|[dx, dz]| dx.hypot(*dz)).collect();
+    assert!(
+        lengths
+            .iter()
+            .all(|length| (2.0 - 1e-3..=5.0 + 1e-3).contains(length)),
+        "{lengths:?}"
+    );
+    assert!(lengths.iter().any(|&length| length < 2.5) && lengths.iter().any(|&length| length > 4.6));
+    for axis in 0..2 {
+        assert!(steps.iter().any(|step| step[axis] < -0.5), "{steps:?}");
+        assert!(steps.iter().any(|step| step[axis] > 0.5), "{steps:?}");
+    }
     arena.stop().await;
 }
 
@@ -1625,5 +1962,205 @@ path = [[19.0, 10.0], [10.0, 10.0]]
     arena.tick(10).await;
     assert_eq!(arena.brain(1).await.position, [13.0, 0.0, 10.0]);
     assert_eq!(moves_of(&arena.messages(0).await, npc), []);
+    arena.stop().await;
+}
+
+/// The menus `npc_menu_of` tells apart: 1 to 3, each with one close choice.
+const TYPED_MENUS: &str = "[[row]]\nid = 1\nchoices = [{ control = 'first', action = 'close' }]\n\
+    [[row]]\nid = 2\nchoices = [{ control = 'first', action = 'close' }]\n\
+    [[row]]\nid = 3\nchoices = [{ control = 'first', action = 'close' }]\n";
+
+/// The `npc_type` of every `EntitySpawn` of `npc` among `messages`.
+fn spawn_types(messages: &[ServerMessage], npc: EntityId) -> Vec<Option<u8>> {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            ServerMessage::EntitySpawn(spawn) if spawn.id == npc => Some(spawn.npc_type),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The menu player 0 gets on interacting with `npc`.
+async fn npc_menu_of(arena: &mut Arena, npc: EntityId) -> Vec<u16> {
+    arena.bots[0].interact(npc).unwrap();
+    arena
+        .messages(0)
+        .await
+        .into_iter()
+        .filter_map(|message| match message {
+            ServerMessage::NpcMenu(menu) if menu.npc == npc => Some(menu.menu),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Q-1749 (SVD-010, REF-020A): an NPC's assigned type reaches the players as
+/// `EntitySpawn.npc_type` only when it differs from its template's `type`, and `Interact` routes
+/// by it: an NPC of template 1 (type 7, menu 1) assigned type 11 opens menu 2, that of template
+/// 2, the lowest-id template of type 11 (template 3 has menu 3). A typed adoption of the zone's
+/// own spawn re-sends its spawn with the type, once, and routes it the same way, until its
+/// respawn brings back the spawn's own type.
+#[tokio::test]
+async fn q_1749_an_assigned_npc_type_reaches_spawns_and_routes_interact() {
+    let _timed = Timed::start("q_1749_npc_type");
+    let content = ai()
+        .part("npc", "corpse_time = 0.0\n")
+        .templates(&rows(&[
+            (1, "kind = 'npc'\ntype = 7\nnation = 2"),
+            (2, "kind = 'npc'\ntype = 11\nnation = 2"),
+            (3, "kind = 'npc'\ntype = 11\nnation = 2"),
+        ]))
+        .combat(&rows(&[
+            (1, "aggression = 'peaceful'\nmenu = 1"),
+            (2, "aggression = 'peaceful'\nmenu = 2"),
+            (3, "aggression = 'peaceful'\nmenu = 3"),
+        ]))
+        .file("tables/npc_menus.toml", TYPED_MENUS)
+        .zone(&format!("{}respawn = 0.25\n", spawns(&[(1, 5.0, 5.0)])));
+    let mut arena = Arena::start(content, &[player("Talker", 4.0, 4.0)]).await;
+    let zone_npc = arena.npcs[&1];
+    arena.messages(0).await;
+
+    let own = arena
+        .harness
+        .server()
+        .spawn_npc_typed_for_test(WORLD, 1, 1, [5.0, 0.0, 4.0], 0.0, true, 7)
+        .await
+        .unwrap();
+    let typed = arena
+        .harness
+        .server()
+        .spawn_npc_typed_for_test(WORLD, 1, 1, [4.0, 0.0, 5.0], 0.0, true, 11)
+        .await
+        .unwrap();
+    arena.tick(1).await;
+    let seen = arena.messages(0).await;
+    assert_eq!(spawn_types(&seen, own), [None]);
+    assert_eq!(spawn_types(&seen, typed), [Some(11)]);
+    assert_eq!(npc_menu_of(&mut arena, own).await, [1]);
+    assert_eq!(npc_menu_of(&mut arena, typed).await, [2]);
+    assert_eq!(npc_menu_of(&mut arena, zone_npc).await, [1]);
+
+    // The zone's own spawn, adopted with type 11: its spawn again, with the type, and its menu.
+    let (adopted, ..) = arena
+        .harness
+        .server()
+        .adopt_zone_npc_typed_for_test(WORLD, 1, 1, 11)
+        .await
+        .unwrap();
+    assert_eq!(adopted, zone_npc);
+    assert_eq!(spawn_types(&arena.messages(0).await, zone_npc), [Some(11)]);
+    assert_eq!(npc_menu_of(&mut arena, zone_npc).await, [2]);
+    // Again with the same type: nothing is sent.
+    arena
+        .harness
+        .server()
+        .adopt_zone_npc_typed_for_test(WORLD, 1, 1, 11)
+        .await
+        .unwrap();
+    assert!(spawn_types(&arena.messages(0).await, zone_npc).is_empty());
+
+    // Released and killed, it respawns with its spawn's own type.
+    arena
+        .harness
+        .server()
+        .release_npc_for_test(WORLD, 1, zone_npc)
+        .await
+        .unwrap();
+    arena.apply(Command::Kill(zone_npc)).await;
+    arena.tick(HZ).await;
+    assert_eq!(spawn_types(&arena.messages(0).await, zone_npc), [None]);
+    assert_eq!(npc_menu_of(&mut arena, zone_npc).await, [1]);
+    arena.stop().await;
+}
+
+/// Templates 1 (type 7, menu 1), 2 (type 11, menu 2) and 3 (type 11, menu 3), with
+/// `spawns` as the zone's spawn rows and corpses gone at once.
+fn typed_content(spawns: &str) -> Content {
+    ai().part("npc", "corpse_time = 0.0\n")
+        .templates(&rows(&[
+            (1, "kind = 'npc'\ntype = 7\nnation = 2"),
+            (2, "kind = 'npc'\ntype = 11\nnation = 2"),
+            (3, "kind = 'npc'\ntype = 11\nnation = 2"),
+        ]))
+        .combat(&rows(&[
+            (1, "aggression = 'peaceful'\nmenu = 1"),
+            (2, "aggression = 'peaceful'\nmenu = 2"),
+            (3, "aggression = 'peaceful'\nmenu = 3"),
+        ]))
+        .file("tables/npc_menus.toml", TYPED_MENUS)
+        .zone(spawns)
+}
+
+/// A spawn row of template 1 at (x, z) with `type = npc_type`, respawning after 0.25 s.
+fn typed_spawn(x: f32, z: f32, npc_type: u8) -> String {
+    format!(
+        "[[spawn]]\ntemplate = 1\nposition = [{x:?}, 0.0, {z:?}]\nheading = 0.0\nrespawn = 0.25\ntype = {npc_type}\n"
+    )
+}
+
+/// SVD-010 (Q-1749): a spawn row's `type` is its copies' type. A player who comes into view
+/// gets it in `EntitySpawn.npc_type`, absent where it is the template's own type; `Interact`
+/// routes by it (type 11: template 2's menu 2); and the respawn keeps it.
+#[tokio::test]
+async fn svd_010_a_spawn_file_type_reaches_spawns_routes_interact_and_survives_respawn() {
+    let _timed = Timed::start("svd_010_spawn_type");
+    let zone = typed_spawn(5.0, 5.0, 11) + &typed_spawn(5.0, 4.0, 7);
+    let mut arena = Arena::start(typed_content(&zone), &[player("Watcher", 4.0, 4.0)]).await;
+    // The entry snapshot is the player's first view of both copies.
+    let at = |z: f32| {
+        let spawn = arena.entries[0]
+            .npcs()
+            .find(|spawn| spawn.position[2] == z)
+            .unwrap();
+        (spawn.id, spawn.npc_type)
+    };
+    let ((typed, typed_wire), (own, own_wire)) = (at(5.0), at(4.0));
+    assert_eq!((typed_wire, own_wire), (Some(11), None));
+    assert_eq!(npc_menu_of(&mut arena, typed).await, [2]);
+    assert_eq!(npc_menu_of(&mut arena, own).await, [1]);
+
+    arena.apply(Command::Kill(typed)).await;
+    arena.tick(HZ).await;
+    assert_eq!(spawn_types(&arena.messages(0).await, typed), [Some(11)]);
+    assert_eq!(npc_menu_of(&mut arena, typed).await, [2]);
+    arena.stop().await;
+}
+
+/// Q-1751: a type no template carries (162) is still the NPC's type on the wire, from the spawn
+/// file and from both replay calls, which accept it; its `Interact` keeps the NPC's own routing
+/// columns (template 1's menu 1).
+#[tokio::test]
+async fn q_1751_a_type_no_template_carries_is_sent_and_keeps_the_own_routing() {
+    let _timed = Timed::start("q_1751_unknown_type");
+    let zone = typed_spawn(5.0, 5.0, 162);
+    let mut arena = Arena::start(typed_content(&zone), &[player("Watcher", 4.0, 4.0)]).await;
+    let file = arena.entries[0].npcs().next().unwrap();
+    let (file, file_wire) = (file.id, file.npc_type);
+    assert_eq!(file_wire, Some(162));
+    assert_eq!(npc_menu_of(&mut arena, file).await, [1]);
+
+    let replay = arena
+        .harness
+        .server()
+        .spawn_npc_typed_for_test(WORLD, 1, 1, [5.0, 0.0, 4.0], 0.0, true, 162)
+        .await
+        .unwrap();
+    assert_eq!(spawn_types(&arena.messages(0).await, replay), [Some(162)]);
+    assert_eq!(npc_menu_of(&mut arena, replay).await, [1]);
+
+    // Adopted with type 11 it routes to menu 2; adopted with 162 again, its own menu and type.
+    for (npc_type, menu) in [(11, 2), (162, 1)] {
+        let (adopted, ..) = arena
+            .harness
+            .server()
+            .adopt_zone_npc_typed_for_test(WORLD, 1, 1, npc_type)
+            .await
+            .unwrap();
+        assert_eq!(adopted, file);
+        assert_eq!(spawn_types(&arena.messages(0).await, file), [Some(npc_type)]);
+        assert_eq!(npc_menu_of(&mut arena, file).await, [menu]);
+    }
     arena.stop().await;
 }

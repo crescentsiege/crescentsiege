@@ -63,6 +63,25 @@ fn t_svd_03_reads_every_spawn_field_and_trigger() {
 }
 
 #[test]
+fn q1749_spawn_type_overrides_the_template_type_and_defaults_to_none() {
+    let source = format!(
+        "{MINIMAL}[[spawn]]\ntemplate = 4\nposition = [1, 0, 1]\ntype = 52\n\
+         [[spawn]]\ntemplate = 4\nposition = [2, 0, 2]\n"
+    );
+    let server = ZoneServer::from_slice(source.as_bytes()).unwrap();
+    assert_eq!(server.spawns[0].npc_type, Some(52));
+    assert_eq!(server.spawns[1].npc_type, None);
+    validate(source.as_bytes()).unwrap();
+    for bad in ["type = 256", "type = -1", "type = 'merchant'"] {
+        let source = format!("{MINIMAL}[[spawn]]\ntemplate = 4\nposition = [1, 0, 1]\n{bad}\n");
+        assert!(
+            ZoneServer::from_slice(source.as_bytes()).is_err(),
+            "{bad} was accepted"
+        );
+    }
+}
+
+#[test]
 fn t_zon_12_rejects_syntax_missing_keys_and_wrong_types() {
     assert!(validate(&[0xff]).is_err());
     for (source, expected) in [

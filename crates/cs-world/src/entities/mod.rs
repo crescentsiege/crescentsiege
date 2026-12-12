@@ -346,6 +346,9 @@ pub struct Entity {
     pub standing: Option<Standing>,
     pub companion: Option<Companion>,
     pub zone_object: Option<u32>,
+    /// An NPC's or monster's type when it differs from its template's `type` (SVD-010's spawn `type`, Q-1749):
+    /// every client type lookup prefers it. None, the template's type, after each spawn until the client sets it.
+    pub npc_type: Option<u8>,
     pub life: Life,
     pub motion: RemoteMotion,
     pub traits: Traits,
@@ -794,6 +797,14 @@ impl EntityStore {
         }
     }
 
+    /// Q-1749: sets the type an NPC's or monster's spawn assigned it (None: its template's type). A later spawn
+    /// of the entity resets it; other kinds keep none.
+    pub fn set_npc_type(&mut self, id: EntityId, npc_type: Option<u8>) {
+        if let Some(entity) = self.records.get_mut(&id).filter(|entity| entity.kind.is_npc()) {
+            entity.npc_type = npc_type;
+        }
+    }
+
     pub fn set_bundle_model(&mut self, id: EntityId, model: String) {
         if let Some(entity) = self
             .records
@@ -1028,6 +1039,7 @@ impl EntityStore {
             standing: spawn.standing,
             companion: spawn.companion,
             zone_object: spawn.zone_object.or(traits.template_object).filter(|&id| id != 0),
+            npc_type: None,
             life: if dead { Life::Corpse } else { Life::Alive },
             motion: RemoteMotion::new(spawn.position, spawn.heading),
             death_effect: traits.death_effect,

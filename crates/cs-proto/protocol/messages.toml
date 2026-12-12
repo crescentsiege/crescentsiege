@@ -2472,6 +2472,7 @@ fields = [
     { name = "companion", type = "option<EntityCompanion>", since = 0 },
     { name = "reach_radius", type = "option<f32>", since = 0, trailing = true, range = [0, 100], doc = "The radius in metres the server's WLD-080 reach test uses for this NPC or monster: its template's reach_radius, else its body_radius (SVD-001, Q-1231, Q-1561)." },
     { name = "arrival", type = "option<ArrivalKind>", since = 0, trailing = true, doc = "Players only: set in the spawns sent for the player's own respawn or its entry into the world or a zone (ENT-013, WLD-097, Q-1473)." },
+    { name = "npc_type", type = "option<u8>", since = 0, trailing = true, doc = "NPCs and monsters only: the entity's NPC type when it differs from its template's type (the spawn's type, SVD-010); the client reads it in place of the template's (Q-1749)." },
 ]
 
 [[messages]]

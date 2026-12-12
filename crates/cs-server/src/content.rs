@@ -264,6 +264,85 @@ impl ContentBundle {
             self.tables.get(CHAT_FILTER).map(Arc::as_ref),
         )
     }
+
+    /// REF-020A's `experience_percent` (Q-1726, Q-1728): the experience to store for a character of `level` so
+    /// that HUD-032's experience bar shows `percent` (0 to 100, to the hundredth): the least experience whose
+    /// ⌊experience × 10,000 ÷ experience_next⌋ reaches it, with experience_next the level's `levels` row (SVD-040)
+    /// as `SelfStats` sends it. In per-level mode (WLD-094) that is the share of the level's need; in cumulative
+    /// mode, of the total at which the level is complete, raised to the level's start when below it (Q-1730).
+    /// `None` for a level without a `levels` row, a percent outside 0 to 100, or experience storage cannot hold.
+    #[must_use]
+    pub fn experience_at_percent(&self, level: u16, percent: f64) -> Option<u64> {
+        crate::world::experience_at_percent(
+            &crate::world::level_rows(self),
+            crate::world::per_level(self),
+            level,
+            percent,
+        )
+    }
+
+    /// REF-020A's `storage` and `storage_gold` (Q-1726): the inn storage a character opens (ISV-070), for
+    /// [`cs_storage::Storage::seed_item_storage`]. `None` when the profile has no `storage` area, or the scope
+    /// is the account's and the character has none.
+    #[must_use]
+    pub fn item_storage(
+        &self,
+        world: cs_storage::WorldId,
+        account: Option<cs_storage::AccountId>,
+        character: cs_storage::CharId,
+    ) -> Option<ItemStorage> {
+        let area = self.inventory.storage_area()?;
+        Some(ItemStorage {
+            owner: self.inventory.storage_owner(world, account, character)?,
+            area,
+            size: self.inventory.areas.get(&area)?.size,
+        })
+    }
+
+    /// REF-020A's familiar (Q-1735): the record (FMS-010) a setup creates for a familiar item it wears, for
+    /// [`cs_storage::Storage::write_familiar`]. It is the record hatching and `familiarmake` create (FMS-100,
+    /// FMS-130), from the same function: kind `kind`, name `name` (its fold as `name_key`), experience 0, satiety
+    /// `familiars.satiety_start`, no stance, held by `holder`, `unique_name` as `familiars.unique_names`, no
+    /// places, but at `level`, with hp and mp the maxima the zone gives the kind at that level (its
+    /// `companion_kinds` row, then the `companion_stats` rule). At level 1 it is that record exactly, but for
+    /// `created_at` (the time of the call). The name is not checked against FMS-101's rules. A setup's
+    /// `familiar = { name, level, satiety }` overrides the arguments and `record.satiety`.
+    ///
+    /// **The item link.** A record's `serial` is its item's: the serial of the item instance it describes, not
+    /// one storage assigns. The helper leaves it 0; the caller sets it, so there is nothing to read back:
+    /// 1. take the item's serial as for any seeded item ([`cs_storage::Storage::reserve_item_serials`]);
+    /// 2. store the character with the familiar item (the `companion_kinds` row's `item`, whose `familiar_kind` is
+    ///    `kind`, count 1) at that serial in a carried area: worn, it is the place `familiars.slot` (a profile
+    ///    int) of the area of kind `worn`, where FMS-020 looks for it;
+    /// 3. set `record.serial` to that serial and call `write_familiar`. The write refuses a serial with no
+    ///    inventory row of `holder` (`familiar item holder changed`), and a folded name another record holds
+    ///    when `unique_name` is set ([`cs_storage::StorageError::FamiliarNameExists`]).
+    ///
+    /// At entry the server reads the records `holder` holds and sends them as FMS-012's full list before the
+    /// inventory; a summon (FMS-021) spawns the companion with the record's hp and mp.
+    ///
+    /// `None` for a kind that `companion_kinds` does not hold or whose role is not `familiar`, a level outside 1
+    /// to the kind's `level_max`, a kind whose template has no NPC row, or zone rules that do not load.
+    #[must_use]
+    pub fn familiar_record(
+        &self,
+        holder: cs_storage::CharId,
+        kind: u16,
+        name: &str,
+        level: u16,
+    ) -> Option<cs_storage::FamiliarWrite> {
+        crate::zone::familiars::seed_record(self, holder, kind, name, level)
+    }
+}
+
+/// Where a character's inn storage is kept and shown (ISV-070), from [`ContentBundle::item_storage`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ItemStorage {
+    /// The owner storage rows are keyed by: the account in its world, or the character (`storage.scope`).
+    pub owner: cs_storage::StorageOwner,
+    /// The inventory area a storage NPC opens; its places are 0 to `size` − 1.
+    pub area: u8,
+    pub size: u16,
 }
 
 /// Exposes the whole release to the profile loader, so the server loads and validates the profile exactly as

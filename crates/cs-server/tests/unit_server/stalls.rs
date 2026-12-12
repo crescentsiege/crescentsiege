@@ -428,3 +428,41 @@ async fn t_msg_71_stall_signs_follow_range_entry_and_reach_each_interested_playe
     drop((owner, shopper, walking));
     world.end().await;
 }
+
+/// ISV-074: a character with a stall (here still being set up) is busy for trade, so an ask to it
+/// or from it answers `busy`, while the same asker's ask to a character without one invites.
+#[tokio::test]
+async fn isv_074_a_character_with_a_stall_is_busy_for_trade() {
+    use cs_bot::proto::{TradePhase, TradeReason};
+
+    let _timed = Timed::start("isv_074_stall");
+    let world = World::start(stall_content()).await;
+    let seller = world.player(Seed::new("Seller").at(6.0, 4.0)).await;
+    let buyer = world.player(Seed::new("Buyer").at(6.5, 4.0)).await;
+    let other = world.player(Seed::new("Other").at(6.0, 4.5)).await;
+    let (mut owner, owner_entity, _) = world.join("Seller", seller).await;
+    let (mut asker, asker_entity, _) = world.join("Buyer", buyer).await;
+    let (_bystander, other_entity, _) = world.join("Other", other).await;
+    let trade_state = |message: ServerMessage| match message {
+        ServerMessage::TradeState(state) => Some((state.state, state.reason)),
+        _ => None,
+    };
+    owner.stall_open(StallOpen { seq: 1 }).unwrap();
+    through_result(&mut owner, 1).await;
+    asker.ask_trade(owner_entity).unwrap();
+    assert_eq!(
+        message(&mut asker, trade_state).await,
+        (TradePhase::None, Some(TradeReason::Busy))
+    );
+    owner.ask_trade(asker_entity).unwrap();
+    assert_eq!(
+        message(&mut owner, trade_state).await,
+        (TradePhase::None, Some(TradeReason::Busy))
+    );
+    asker.ask_trade(other_entity).unwrap();
+    assert_eq!(
+        message(&mut asker, trade_state).await,
+        (TradePhase::Waiting, None)
+    );
+    world.end().await;
+}

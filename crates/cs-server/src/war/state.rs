@@ -1656,3 +1656,52 @@ pub(super) fn war_view(id: u16, row: Option<&WarInstance>, time: i64) -> Value {
         ),
     ]))
 }
+
+#[cfg(test)]
+mod tests {
+    use cs_storage::{CharId, WarTally};
+
+    use super::*;
+
+    /// WAR-015: a stored result keeps the top three characters of each nation by kills, the older
+    /// id first on equal kills.
+    #[test]
+    fn war_015_a_result_keeps_the_top_three_of_each_nation_by_kills() {
+        let wars = Wars::with_worlds(
+            super::super::data::Data::default(),
+            super::super::Settings::default(),
+            [1],
+        );
+        let tally = |nation, kills| WarTally {
+            nation,
+            kills,
+            ..WarTally::default()
+        };
+        let instance = WarInstance {
+            war: 7,
+            state: WarPhase::Closed,
+            opened: 0,
+            scheduled_end: None,
+            closing_started: None,
+            next_step: 0,
+            winner: None,
+            counts: BTreeMap::new(),
+            owners: BTreeMap::new(),
+            captures: BTreeMap::new(),
+            tallies: BTreeMap::from([
+                (CharId(1), tally(1, 2)),
+                (CharId(2), tally(1, 9)),
+                (CharId(3), tally(1, 5)),
+                (CharId(4), tally(1, 5)),
+                (CharId(5), tally(2, 1)),
+            ]),
+            progress: Default::default(),
+        };
+        let result = wars.result(&instance, 60);
+        assert_eq!(result.closed, 60);
+        assert_eq!(
+            result.top_three,
+            BTreeMap::from([(1, vec![CharId(2), CharId(3), CharId(4)]), (2, vec![CharId(5)])])
+        );
+    }
+}

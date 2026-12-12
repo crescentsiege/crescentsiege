@@ -1103,3 +1103,30 @@ impl State {
         more
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    /// LIM-004: once their strikes leave the window, struck addresses become evictable again, at
+    /// most 16 of them per admission or report (the rest wait for the next one or maintenance),
+    /// so one call does bounded work however many strikes expire together.
+    #[test]
+    fn lim_004_one_call_releases_at_most_16_addresses_whose_strikes_expired() {
+        let config = LimitsConfig::default();
+        let mut state = State::new(&config);
+        let mut lines = Vec::new();
+        for n in 0..20u8 {
+            let key = Key::new(IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, n)), 64);
+            state.violate(key, Kind::Timeout, 0, &mut lines);
+        }
+        assert_eq!(state.struck.len(), 20);
+        let expired = nanos(config.auto_block_window);
+        assert!(state.housekeeping(expired, HOUSEKEEPING_BUDGET, &mut lines));
+        assert_eq!(state.struck.len(), 20 - HOUSEKEEPING_BUDGET);
+        state.housekeeping(expired, HOUSEKEEPING_BUDGET, &mut lines);
+        assert!(state.struck.is_empty());
+    }
+}

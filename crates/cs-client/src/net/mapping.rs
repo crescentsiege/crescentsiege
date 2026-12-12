@@ -2147,6 +2147,7 @@ fn spawn(value: p::EntitySpawn) -> Result<w::ServerMessage, &'static str> {
         || (value.standing.is_some() && !player)
         || (value.arrival.is_some() && !player)
         || (value.companion.is_some() && value.kind != p::EntityKind::Npc)
+        || (value.npc_type.is_some() && !matches!(value.kind, p::EntityKind::Npc | p::EntityKind::Monster))
     {
         return Err("EntitySpawn kind and optional fields");
     }
@@ -2175,6 +2176,7 @@ fn spawn(value: p::EntitySpawn) -> Result<w::ServerMessage, &'static str> {
             p::ArrivalKind::Respawn => w::ArrivalKind::Respawn,
             p::ArrivalKind::Enter => w::ArrivalKind::Enter,
         }),
+        npc_type: value.npc_type,
     })
 }
 
@@ -3260,6 +3262,69 @@ mod tests {
                 })) if kind == expected
             ));
         }
+    }
+
+    /// MSG-001 (Q-1749): `EntitySpawn.npc_type` survives the wire and reaches the client's spawn as sent, present or
+    /// absent, for npc and monster kinds; on a player it is a protocol error.
+    #[test]
+    fn q_1749_maps_the_wire_npc_type_with_and_without_it() {
+        let spawn = |kind, npc_type| p::EntitySpawn {
+            id: 7,
+            kind,
+            template: 3,
+            name: "Fixture".into(),
+            position: [1.0, 0.0, 2.0],
+            heading: 0.0,
+            nation: 1,
+            level: 1,
+            hp_pct: 100,
+            state: 0,
+            appearance: vec![],
+            equipment: vec![],
+            zone_object: None,
+            form: None,
+            player: None,
+            wear: None,
+            social: None,
+            standing: None,
+            companion: None,
+            reach_radius: Some(1.0),
+            arrival: None,
+            npc_type,
+        };
+        for (kind, npc_type) in [
+            (p::EntityKind::Npc, Some(9)),
+            (p::EntityKind::Monster, Some(0)),
+            (p::EntityKind::Npc, None),
+            (p::EntityKind::Monster, None),
+        ] {
+            let wire = p::ServerMessage::EntitySpawn(spawn(kind, npc_type));
+            let body = wire.encode(p::PROTOCOL_VERSION.minor).unwrap();
+            let decoded = p::ServerMessage::decode(wire.id(), &body, p::PROTOCOL_VERSION.minor).unwrap();
+            let mapped = received(f::SessionRole::World, decoded).unwrap();
+            assert!(
+                matches!(
+                    mapped,
+                    Some(SessionEvent::WorldMessage(w::ServerMessage::EntitySpawn { npc_type: mapped, .. }))
+                        if mapped == npc_type
+                ),
+                "{kind:?} {npc_type:?}"
+            );
+        }
+        let player = p::EntitySpawn {
+            player: Some(p::PlayerLooks { race: 1, class: 1 }),
+            social: Some(p::SocialTag {
+                clan: None,
+                mark: 0,
+                room: None,
+            }),
+            reach_radius: None,
+            ..spawn(p::EntityKind::Player, Some(9))
+        };
+        assert_eq!(
+            super::spawn(player).err(),
+            Some("EntitySpawn kind and optional fields")
+        );
     }
 
     #[test]

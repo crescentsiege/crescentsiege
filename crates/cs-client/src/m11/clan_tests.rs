@@ -995,6 +995,7 @@ fn spawn_with(f: &mut Fixture, id: u32, nation: u8, state: u32, form: Option<u32
         companion: None,
         reach_radius: None,
         arrival: None,
+        npc_type: None,
     }));
 }
 

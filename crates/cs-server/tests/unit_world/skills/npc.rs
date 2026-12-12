@@ -241,6 +241,7 @@ idle_time = 0.1
                     | ServerMessage::EntityAction(_)
                     | ServerMessage::AttackResult(_)
                     | ServerMessage::EntityMove(_)
+                    | ServerMessage::EntityState(_)
             ) {
                 trace.push((tick, message));
             }
@@ -332,6 +333,12 @@ idle_time = 0.1
         })
         .unwrap();
     assert_eq!(arena.brain(1).await.last_action, ranged_fire);
+    // SKS-036: the ranged caster's hp cost, paid at fire, changes its hp percent, which is shown.
+    assert!(
+        trace.iter().any(|(tick, event)| *tick == ranged_fire
+            && matches!(event, ServerMessage::EntityState(state) if state.id == ranged)),
+        "{trace:?}"
+    );
     assert_eq!(arena.brain(2).await.delay, 45);
     assert_eq!(arena.vitals(5).await.hp, 90);
 
@@ -494,6 +501,60 @@ mp_max = 20
             .all(|event| !matches!(event, ServerMessage::SkillCastStart(_)))
     );
     arena.stop().await;
+}
+
+/// SKS-054, WLD-084: the tick of an over-time instance that an NPC's cast left on another NPC
+/// credits the target's damage list as a strike would: under `npc.count_npc_overkill` the
+/// tick's whole hp change, and nothing for a tick that takes only mp.
+#[tokio::test]
+async fn sks_054_wld_084_an_npc_over_time_tick_credits_its_hp_change() {
+    let _timed = Timed::start("sks_054_overkill");
+    let mut credited = Vec::new();
+    for stat in ["hp", "mp"] {
+        let (templates, spawns) = placements(&[(1, 10.0, 10.0), (2, 14.0, 10.0)]);
+        let effects = format!(
+            "[[row]]\nskill = 102\norder = 0\nkind = 'over_time'\nstatus = 1\nstat = '{stat}'\ntotal = -40\nduration = 1\ninterval = 2\n"
+        );
+        let arena = Arena::start(
+            fixture_with_skills(
+                "cast_min = 0.1\ncount_npc_overkill = true\n",
+                &templates,
+                "
+[[row]]
+id = 1
+attack_style = 'ranged'
+cast_skill = 102
+mp_max = 20
+[[row]]
+id = 2
+aggression = 'peaceful'
+hp_max = 10
+mp_max = 20
+",
+                &spawns,
+                RULES,
+            )
+            .file("tables/skill_effects.toml", &effects)
+            .file("tables/statuses.toml", "[[row]]\nid = 1\nkey = 'periodic'\n"),
+            &[player("Witness", 12.0, 13.0)],
+        )
+        .await;
+        let (npc, target) = (arena.npcs[&1], arena.npcs[&2]);
+        arena.apply(Command::SetNpcNation(target, 1)).await;
+        arena
+            .apply(Command::OrderNpc {
+                npc,
+                target,
+                leash: 30.0,
+            })
+            .await;
+        // The cast lands at once; its one tick comes two seconds later.
+        arena.tick(80).await;
+        let vitals = arena.vitals(2).await;
+        credited.push((stat, vitals.hp, vitals.mp, vitals.total));
+        arena.stop().await;
+    }
+    assert_eq!(credited, [("hp", 0, 20, 40), ("mp", 10, 0, 0)]);
 }
 
 /// SKS-082: the `npc_action` rule's `skill` is cast (around the NPC with `area`) and its extra

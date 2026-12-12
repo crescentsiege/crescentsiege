@@ -433,6 +433,29 @@ impl InventoryProfile {
             .find_map(|(&id, area)| (area.kind == AreaKind::Companion).then_some(id))
     }
 
+    /// ISV-070: the area a storage NPC opens, the lowest-numbered `storage` area.
+    pub(crate) fn storage_area(&self) -> Option<u8> {
+        self.areas
+            .iter()
+            .find_map(|(&id, area)| (area.kind == AreaKind::Storage).then_some(id))
+    }
+
+    /// ISV-070: whose storage a character opens: its account's in its world, or with
+    /// `storage.scope = "character"` its own. `None` for an account scope and a character with no
+    /// account (a sealed one).
+    pub(crate) fn storage_owner(
+        &self,
+        world: cs_storage::WorldId,
+        account: Option<cs_storage::AccountId>,
+        character: cs_storage::CharId,
+    ) -> Option<cs_storage::StorageOwner> {
+        if self.storage_account_scope {
+            Some(cs_storage::StorageOwner::Account(world, account?))
+        } else {
+            Some(cs_storage::StorageOwner::Character(character))
+        }
+    }
+
     pub(crate) fn empty_bag_place(
         &self,
         places: &Places,

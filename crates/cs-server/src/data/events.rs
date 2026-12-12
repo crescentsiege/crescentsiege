@@ -118,7 +118,8 @@ impl Events {
             Scope::Server,
             diagnostics,
         );
-        // NQS-022, FXR-098 (Q-1714): an `effect` action names an engine event or one the profile binds.
+        // NQS-022, FXR-098 (Q-1714, Q-1718): an `effect` action names an event the profile binds of
+        // its own in `effects.events`; engine events are refused.
         let effect_events = effect_event_names(profile);
         cs_server_data::events::check_effect_events(sets, |name| effect_events.contains(name), diagnostics);
         // NQS-027 (Q-1532): a schedule's event must exist, checked at load as `cs-pack build` checks it.

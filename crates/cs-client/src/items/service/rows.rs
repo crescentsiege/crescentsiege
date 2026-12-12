@@ -111,7 +111,7 @@ fn inputs(data: &Data<'_>, row: RowRef<'_>) -> Option<Vec<Input>> {
         .collect()
 }
 
-fn outcomes(row: RowRef<'_>) -> Option<Vec<Outcome>> {
+pub(super) fn outcomes(row: RowRef<'_>) -> Option<Vec<Outcome>> {
     let Value::List(outcomes) = row.get("outcomes")? else {
         return None;
     };

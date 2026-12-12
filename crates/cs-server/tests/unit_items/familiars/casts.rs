@@ -4,9 +4,10 @@
 
 use cs_bot::Bot;
 use cs_bot::proto::*;
+use cs_server::server::CombatTestCommand as Command;
 use cs_storage::GmLevel;
 
-use super::super::{NO_REGEN, Timed, instance, message, zone_barrier};
+use super::super::{NO_REGEN, Timed, instance, message, session_barrier, zone_barrier};
 use super::kit::*;
 
 /// A familiar spell that only costs one supply (604), with no cooldown.
@@ -230,5 +231,104 @@ async fn sks_087_familiar_cooldowns_clear_at_a_server_restart() {
     assert_eq!((fired.caster, fired.skill), (pet.id, 4));
     // The bag kept what the first server saved: one of three supplies paid before the restart.
     assert_eq!(paid, [(1, 4, 1)]);
+    world.end().await;
+}
+
+/// A familiar `owner` spell with a slow projectile (4 m/s, range 5) and no cost.
+const OWNER_MEND: &str = "
+[[row]]
+id=5
+name='skill.owner_mend'
+caster='familiar'
+page=0
+aim='target'
+affects='owner'
+range=5
+flight_speed=4.0
+";
+
+/// The `SkillFire` of the familiar cast `seq`; panics on its refusal.
+async fn fired(bot: &mut Bot, seq: u16) -> SkillFire {
+    message(bot, |message| match message {
+        ServerMessage::SkillFire(fired) if fired.seq == Some(seq) => Some(fired),
+        ServerMessage::SkillFailed(failure) if failure.seq == Some(seq) => panic!("{failure:?}"),
+        _ => None,
+    })
+    .await
+}
+
+/// FMS-052, SKS-032: an `owner` effect (`affects` `owner`) hits the owner only while it is in range
+/// of the familiar and alive when the effect lands, not only when the cast fires. A projectile
+/// that lands while both stay put hits the owner; one whose familiar is moved out of range
+/// (under `companions.leash`) before it lands, and one whose owner dies before it lands (the
+/// familiar kept, `familiars.dismiss_on_owner_death` false), hit nobody.
+#[tokio::test]
+async fn fms_052_an_owner_effect_lands_only_on_a_living_owner_in_range() {
+    let _timed = Timed::start("fms_052_owner_landing");
+    let skills = format!("{SKILLS}{OWNER_MEND}");
+    let world = start(&[
+        ("profile/rules/regen.luau", NO_REGEN),
+        (
+            "profile/world/companions.toml",
+            "[familiars]\ndismiss_on_owner_death=false",
+        ),
+        ("tables/skills.toml", &skills),
+        (
+            "tables/skill_effects.toml",
+            &format!("{EFFECTS}\n[[row]]\nskill=5\norder=0\nkind='status'\nstatus=1\nduration=5"),
+        ),
+        (
+            "tables/statuses.toml",
+            "[[row]]\nid=1\nkey='owner_mend'\nvisible=true\ncancellable='always'",
+        ),
+    ])
+    .await;
+    const SERIAL: u64 = 700;
+    let id = owner(
+        &world,
+        "Keeper",
+        GmLevel::Player,
+        holding(vec![worn(SERIAL, 600)]),
+    )
+    .await;
+    record(&world, id, SERIAL, 1, "Swift", |_| ()).await;
+    let (mut bot, owner_entity, _) = world.join("Keeper", id).await;
+    let pet = summon(&mut bot, 1, 1).await;
+    // The owner stands at (4, 0, 4); 2 m away the projectile flies for half a second (10 ticks).
+    let near = [6.0, 0.0, 4.0];
+    let hits_owner = |message: &ServerMessage| {
+        matches!(message, ServerMessage::SkillEffect(effect)
+            if effect.entries.iter().any(|hit| hit.target == owner_entity))
+    };
+
+    // Both stay put: it lands on the owner.
+    run(&world, Command::MoveNpc(pet.id, near)).await;
+    bot.familiar_cast(skill(2, 5)).unwrap();
+    let cast = fired(&mut bot, 2).await.cast;
+    ticks(&world, 20).await;
+    let landed = message(&mut bot, |message| match message {
+        ServerMessage::SkillEffect(effect) if effect.cast == cast => Some(effect),
+        _ => None,
+    })
+    .await;
+    let targets: Vec<_> = landed.entries.iter().map(|hit| hit.target).collect();
+    assert_eq!(targets, [owner_entity]);
+
+    // The familiar is 26 m away (beyond the 5 m range, within the 40 m leash) when it lands.
+    run(&world, Command::MoveNpc(pet.id, near)).await;
+    bot.familiar_cast(skill(3, 5)).unwrap();
+    fired(&mut bot, 3).await;
+    run(&world, Command::MoveNpc(pet.id, [30.0, 0.0, 4.0])).await;
+    ticks(&world, 20).await;
+    zone_barrier(&mut bot, owner_entity, hits_owner).await;
+
+    // The owner is dead when it lands.
+    run(&world, Command::MoveNpc(pet.id, near)).await;
+    bot.familiar_cast(skill(4, 5)).unwrap();
+    fired(&mut bot, 4).await;
+    run(&world, Command::Kill(owner_entity)).await;
+    ticks(&world, 20).await;
+    // A dead owner's `TargetHp` goes unanswered: a session round trip after the ticks instead.
+    session_barrier(&mut bot, hits_owner).await;
     world.end().await;
 }

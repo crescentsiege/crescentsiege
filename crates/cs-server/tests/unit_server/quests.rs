@@ -12,7 +12,7 @@ use cs_bot::proto::{
 };
 use cs_storage::{QuestRecord, QuestStatus as StoredStatus};
 
-use super::npc_events::talk_content;
+use super::npc_events::{NPCS, talk_content};
 use super::*;
 
 const QUESTS: &str = "
@@ -1492,5 +1492,109 @@ async fn t_msg_52_each_quest_request_gets_one_result_with_its_seq_after_its_upda
     );
     assert!(!records(&world, id).await.contains_key(&41));
     drop(sage);
+    world.end().await;
+}
+
+/// NQS-005: with `quests.npc_first = 'pending'` an `auto` NPC lists its quests first only when
+/// the character holds a `ready` quest whose current step names that NPC: Ready at NPC 16, talking
+/// to 16 opens its quest at once (one quest, `npc_more` false); Ready at NPC 4 only, talking to 16
+/// goes to its other talk. A `talk = quests` NPC with `talk_arg` 0 has no other talk, so `more`
+/// is off whatever `npc_more` says and its single quest opens at once.
+#[tokio::test]
+async fn nqs_005_pending_first_needs_a_ready_step_at_this_npc_and_talk_quests_without_arg_has_no_more() {
+    let _timed = Timed::start("nqs_005_pending");
+    let quests = "[[row]]\nid=120\ntitle='test.quest'\ngiver=[{template=16}]\n\
+                  [[row]]\nid=121\ntitle='test.quest'\ngiver=[{template=4}]\n";
+    let steps = "[[row]]\nquest=120\nstep=1\nvariant=0\nnpc=16\ntext_offer='test.offer'\ntext_done='test.done'\n\
+                 [[row]]\nquest=121\nstep=1\nvariant=0\nnpc=4\ntext_offer='test.offer'\ntext_done='test.done'\n";
+    let pending = "[quests]\nnpc_first='pending'\nnpc_more=false";
+    // What talking to `template` first answers: a dialogue, a quest list or the NPC's own action.
+    async fn first_answer(
+        world: &World,
+        name: &str,
+        held: BTreeMap<u32, QuestRecord>,
+        template: u32,
+    ) -> &'static str {
+        let id = seed_player(world, name, 1, held).await;
+        let (mut bot, _, entry) = world.join(name, id).await;
+        let npc = entry.npcs().find(|npc| npc.template == template).unwrap().id;
+        bot.interact(npc).unwrap();
+        recv(&mut bot, |message| match message {
+            ServerMessage::NpcDialog(_) => Some("dialogue"),
+            ServerMessage::NpcQuestList(_) => Some("list"),
+            ServerMessage::EntityAction(action) if action.id == npc => Some("action"),
+            _ => None,
+        })
+        .await
+    }
+    let ready = || stored(StoredStatus::Ready, 1, 0, None);
+
+    let world = quest_world(small_content("", pending, quests, steps)).await;
+    assert_eq!(
+        first_answer(&world, "QuestReady", BTreeMap::from([(120, ready())]), 16).await,
+        "dialogue"
+    );
+    assert_eq!(
+        first_answer(&world, "QuestElsewhere", BTreeMap::from([(121, ready())]), 16).await,
+        "action"
+    );
+    world.end().await;
+
+    let mut combat = String::new();
+    for (id, talk, column) in NPCS {
+        let column = if id == 4 { "talk_arg=0" } else { column };
+        let aggression = if id == 18 { "aggressive" } else { "peaceful" };
+        writeln!(
+            combat,
+            "[[row]]\nid={id}\naggression='{aggression}'\nsearch_range=0.0\ntalk='{talk}'\n{column}"
+        )
+        .unwrap();
+    }
+    let content = small_content("", "[quests]\nnpc_more=true", quests, steps).combat(&combat);
+    let world = quest_world(content).await;
+    assert_eq!(
+        first_answer(&world, "QuestSeeker", BTreeMap::new(), 4).await,
+        "dialogue"
+    );
+    world.end().await;
+}
+
+/// NQS-006: a listed quest is checked again when chosen: one that is no longer relevant (done in
+/// between, here by `quest 41 done 1`) is ignored and the list stays live, so `0` then runs the
+/// NPC's fallback event.
+#[tokio::test]
+async fn nqs_006_a_listed_quest_no_longer_relevant_is_ignored() {
+    let _timed = Timed::start("nqs_006_relevant");
+    let quests = "[[row]]\nid=41\ntitle='test.quest'\ngiver=[{template=4}]";
+    let steps = "[[row]]\nquest=41\nstep=1\nvariant=0\ntext_offer='test.offer'";
+    let world = quest_world(small_content("", "", quests, steps)).await;
+    let id = seed_player(&world, "QuestLate", 1, BTreeMap::new()).await;
+    let (mut bot, entity, entry) = world.join("QuestLate", id).await;
+    let npc = entry.npcs().find(|npc| npc.template == 4).unwrap().id;
+    let list = npc_quest_list(&mut bot, npc).await;
+    assert_eq!(
+        (
+            list.quests.iter().map(|quest| quest.quest).collect::<Vec<_>>(),
+            list.more
+        ),
+        (vec![41], true)
+    );
+    gm(&mut bot, "quest 41 done 1").await;
+    bot.npc_quest_choose(NpcQuestChoose { npc, quest: 41 }).unwrap();
+    let seen = zone_barrier(&mut bot, entity).await;
+    assert!(
+        !seen
+            .iter()
+            .any(|message| matches!(message, ServerMessage::NpcDialog(_))),
+        "{seen:?}"
+    );
+    bot.npc_quest_choose(NpcQuestChoose { npc, quest: 0 }).unwrap();
+    let fallback = recv(&mut bot, |message| match message {
+        ServerMessage::NpcDialog(dialogue) => Some(dialogue),
+        _ => None,
+    })
+    .await;
+    assert_eq!(fallback.text, "test.local");
+    drop(bot);
     world.end().await;
 }

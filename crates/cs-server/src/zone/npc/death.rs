@@ -41,8 +41,13 @@ pub(super) fn tick(ctx: &mut Zone) {
         .deaths
         .iter()
         .filter_map(|(&id, death)| {
-            (death.corpse_until.is_some_and(|due| ctx.tick >= due)
+            ((death.corpse_until.is_some_and(|due| ctx.tick >= due)
                 || death.respawn.as_ref().is_some_and(|timer| ctx.tick >= timer.due))
+                && !ctx
+                    .npcs
+                    .entities
+                    .get(&id)
+                    .is_some_and(super::Npc::death_timers_held))
             .then_some(id)
         })
         .collect();
@@ -121,6 +126,14 @@ fn respawn(id: EntityId, ctx: &mut Zone) {
     npc.last_combat = None;
     npc.last_broadcast = None;
     npc.transition(State::Standing, npc.idle_ticks, ctx.tick);
+    // Q-1749: it comes back with its spawn's own type, ending a typed adoption's.
+    npc.assign_type(spawn.npc_type(), spawn.npc.template.r#type);
+    // Q-1731: a zone spawn the replay adopted comes back as the zone's own, autonomous NPC.
+    #[cfg(feature = "test-hooks")]
+    {
+        npc.replay_held = None;
+        npc.replay_corpse = false;
+    }
     // SKS-084: statuses that outlived the death (no `death` in `ends_on`) end at the respawn.
     let refresh_statuses = !npc.skill_timers.is_empty();
     npc.skill_timers.clear_statuses();

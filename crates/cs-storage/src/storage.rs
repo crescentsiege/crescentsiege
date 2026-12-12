@@ -196,6 +196,23 @@ pub trait Storage: Send + Sync {
         Err(StorageError::non_retryable("item storage operation unavailable"))
     }
 
+    /// Replace the whole inn storage of `owner` (ISV-070) with `slots` and `money`, as a
+    /// start state seeds it before a server loads (REF-020A `storage`, `storage_gold`; Q-1726).
+    /// The owner must exist (an account, or a character not deleted). Storage keeps places by
+    /// index only: a slot's `place.area` is not stored, and readers give the storage area. No
+    /// item log row is written; the storage revision moves on, so a session that read the
+    /// storage before cannot overwrite it. Slots and money follow ISV-120's bounds; serials
+    /// come from [`Self::reserve_item_serials`] and must be unused.
+    fn seed_item_storage(
+        &self,
+        owner: crate::StorageOwner,
+        slots: &[crate::InventorySlot],
+        money: u64,
+    ) -> Result<(), StorageError> {
+        let _ = (owner, slots, money);
+        Err(StorageError::non_retryable("item storage operation unavailable"))
+    }
+
     fn mall_request(&self, _request: &crate::mall::Request) -> Result<crate::mall::Response, StorageError> {
         Err(StorageError::non_retryable("mall storage is unavailable"))
     }
@@ -607,6 +624,16 @@ impl<S: Storage> Storage for DelayedStorage<S> {
     ) -> Result<crate::ItemHoldings, StorageError> {
         self.delay.sleep_if_needed();
         self.inner.open_item_storage(owner, area, zone)
+    }
+
+    fn seed_item_storage(
+        &self,
+        owner: crate::StorageOwner,
+        slots: &[crate::InventorySlot],
+        money: u64,
+    ) -> Result<(), StorageError> {
+        self.delay.sleep_if_needed();
+        self.inner.seed_item_storage(owner, slots, money)
     }
 
     fn mall_request(&self, request: &crate::mall::Request) -> Result<crate::mall::Response, StorageError> {

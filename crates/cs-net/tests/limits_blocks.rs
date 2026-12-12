@@ -802,6 +802,22 @@ fn lim_004_an_unreadable_block_list_path_fails_and_is_not_taken_as_missing() {
     std::fs::remove_dir(&directory).unwrap();
 }
 
+/// LIM-004: a block list path whose state cannot even be read (here a name with a NUL byte, which
+/// every platform refuses as invalid input) is a failed check, not a missing file: the failure is
+/// logged and nothing says the file was not found.
+#[test]
+fn lim_004_a_block_list_path_that_cannot_be_checked_fails_and_is_not_taken_as_missing() {
+    let (log, _guard) = capture();
+    let config = LimitsConfig {
+        blocklist_file: Some(PathBuf::from("cs-net-blocklist\0name.txt")),
+        ..LimitsConfig::default()
+    };
+    let (limits, _clock) = limits(config);
+    assert_eq!(limits.reload_blocklist(), BlocklistReload::Failed);
+    assert_eq!(log.lines("block list file cannot be read").len(), 1);
+    assert!(log.lines("block list file not found").is_empty());
+}
+
 /// LIM-004: the first 32 malformed lines are logged one by one, and the rest in one line that
 /// counts them; a file with fewer has no such line.
 #[test]

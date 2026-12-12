@@ -102,6 +102,7 @@ cs-profile/tests/npc_tables.rs
 cs-profile/tests/quests_party.rs
 cs-profile/tests/rules.rs
 cs-profile/tests/server_profile.rs
+cs-profile/tests/settings_schema.rs
 cs-profile/tests/skill_server.rs
 cs-profile/tests/skills_ui.rs
 cs-profile/tests/t_arch_04.rs

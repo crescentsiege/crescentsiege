@@ -3,11 +3,18 @@
 use std::collections::BTreeMap;
 
 use cs_engine::assets::Result;
+use cs_formats::{layout::LayoutNode, table::Table};
 use cs_platform::input::{
     ButtonState, CursorPosition, InputEvent, KeyCode, KeyEvent, KeyLocation, LogicalKey, MouseButton,
     NamedKey, PhysicalKey, TextEvent, WheelSource, WheelSteps,
 };
-use cs_ui::windows::WindowManager;
+use cs_profile::{Profile, engine::ui_bindings::WindowTable};
+use cs_ui::{
+    NodeId,
+    message_box::{self, MessageBoxes},
+    tree::UiTree,
+    windows::WindowManager,
+};
 
 use super::model::{Action, DragButton, pointer_ticks};
 
@@ -124,24 +131,72 @@ pub(super) fn control_name(name: &str) -> Result<(&str, &str)> {
     Ok((window, id))
 }
 
-fn position(windows: &WindowManager, name: &str) -> Result<CursorPosition> {
+/// The profile and tables whose window ID maps (HUD-002) name a control by its canonical ID.
+pub(super) type IdMaps<'a> = Option<(&'a Profile, &'a BTreeMap<String, Table>)>;
+
+/// What a step's named control resolves against (REF-033): the open windows, the posted boxes and the ID maps.
+#[derive(Clone, Copy)]
+pub(super) struct Controls<'a> {
+    pub windows: &'a WindowManager,
+    pub messages: &'a MessageBoxes,
+    pub ids: IdMaps<'a>,
+}
+
+/// A named control that is not shown at its step: its window is closed, or no visible node of the window is the
+/// control. REF-033 reports it rather than failing the replay, and the step presses its window pixel instead.
+#[derive(Debug)]
+struct NotShown(String);
+
+impl std::fmt::Display for NotShown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotShown {}
+
+/// A step's named control that was not shown (REF-033): why, and the window pixel the step pressed instead.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Hidden {
+    pub reason: String,
+    pub pixel: [i32; 2],
+}
+
+/// The centre of a named control in an open window. Posted message boxes are not manager windows: the box window name
+/// resolves in the front box, which is drawn last and takes a click before any box below it. The layout path is tried
+/// first, then the path as a canonical control ID through the window's ID map (REF-033, HUD-002), so a step may name
+/// either the layout's ID or the one the window's rules use. A control that is not shown fails with [`NotShown`].
+fn position(
+    windows: &WindowManager,
+    messages: &MessageBoxes,
+    ids: IdMaps<'_>,
+    name: &str,
+) -> Result<CursorPosition> {
     let (window, path) = control_name(name)?;
-    let window = windows
-        .visible()
-        .find_map(|(_, candidate)| {
-            (candidate.name() == window
-                && candidate
-                    .tree
-                    .root()
-                    .is_none_or(|root| candidate.tree.is_visible(root)))
-            .then_some(candidate)
+    let open = |tree: &UiTree| tree.root().is_none_or(|root| tree.is_visible(root));
+    let (tree, layout) = (window == message_box::WINDOW)
+        .then(|| messages.focused().map(|message| &message.tree))
+        .flatten()
+        .filter(|tree| open(tree))
+        .map(|tree| (tree, None))
+        .or_else(|| {
+            windows.visible().find_map(|(_, candidate)| {
+                (candidate.name() == window && open(&candidate.tree)).then(|| {
+                    let layout = candidate
+                        .layout_asset()
+                        .and_then(|asset| windows.layout(asset))
+                        .map(|layout| &layout.root);
+                    (&candidate.tree, layout)
+                })
+            })
         })
-        .ok_or_else(|| format!("window {window:?} is closed for control {name:?}"))?;
-    let tree = &window.tree;
-    let node = tree
-        .find(path.split('/'))
-        .filter(|&id| tree.is_visible(id))
-        .and_then(|id| tree.node(id));
+        .ok_or_else(|| NotShown(format!("window {window:?} is closed for control {name:?}")))?;
+    let visible = |id: NodeId| tree.is_visible(id).then(|| tree.node(id)).flatten();
+    let node = tree.find(path.split('/')).and_then(visible).or_else(|| {
+        let (profile, tables) = ids?;
+        let root = layout?;
+        mapped(profile, tables, window, tree, root, path).and_then(visible)
+    });
     if let Some(node) = node {
         return centre(name, node.rect);
     }
@@ -151,11 +206,37 @@ fn position(windows: &WindowManager, name: &str) -> Result<CursorPosition> {
         .filter(|(_, node)| node.control_id.eq_ignore_ascii_case(path));
     let (_, node) = candidates
         .next()
-        .ok_or_else(|| format!("control {name:?} has no visible layout node"))?;
+        .ok_or_else(|| NotShown(format!("control {name:?} has no visible layout node")))?;
     if candidates.next().is_some() {
         return Err(format!("control {name:?} is ambiguous; use its layout path").into());
     }
     centre(name, node.rect)
+}
+
+/// The node a window's ID map binds to the canonical control `path`: the binding's layout node, found in the window's
+/// tree by the IDs on its way from the root.
+fn mapped(
+    profile: &Profile,
+    tables: &BTreeMap<String, Table>,
+    window: &str,
+    tree: &UiTree,
+    root: &LayoutNode,
+    path: &str,
+) -> Option<NodeId> {
+    let nation = tree.nation().unwrap_or_default();
+    let expanded = WindowTable::new(profile, tables).expand(window, nation, root);
+    let indices = expanded
+        .bindings
+        .into_iter()
+        .filter(|binding| binding.path.eq_ignore_ascii_case(path))
+        .find_map(|binding| binding.node)?;
+    let mut node = root;
+    let mut ids = Vec::with_capacity(indices.len());
+    for index in indices {
+        node = node.children.get(index)?;
+        ids.push(node.id.as_str());
+    }
+    tree.find(ids)
 }
 
 pub(super) fn centre(name: &str, [x, y, right, bottom]: [i32; 4]) -> Result<CursorPosition> {
@@ -237,14 +318,20 @@ impl Gestures {
         events
     }
 
+    /// Schedules a step's input from `tick`. A named control that is not shown at the step does not fail it (REF-033):
+    /// the step presses its window pixel instead, and the control is returned to be reported.
     pub fn schedule(
         &mut self,
         action: &Action,
-        windows: &WindowManager,
+        Controls {
+            windows,
+            messages,
+            ids,
+        }: Controls<'_>,
         entity_point: impl Fn(&str) -> Result<CursorPosition>,
         tick: u64,
         rate: f64,
-    ) -> Result<()> {
+    ) -> Result<Vec<Hidden>> {
         use ButtonState::{Pressed, Released};
         let mut emit = |offset, event| {
             self.pending
@@ -252,11 +339,27 @@ impl Gestures {
                 .or_default()
                 .push(Scheduled::Event(event));
         };
-        let resolve = |x, y, control: &Option<String>, entity: &Option<String>| {
+        let mut hidden = Vec::new();
+        let mut resolve = |x, y, control: &Option<String>, entity: &Option<String>| {
             if let Some(name) = entity {
                 entity_point(name)
             } else if let Some(name) = control {
-                position(windows, name)
+                position(windows, messages, ids, name).or_else(|error| {
+                    let not_shown = error.downcast::<NotShown>()?;
+                    let inside = |value: i32, size: u32| u32::try_from(value).is_ok_and(|value| value < size);
+                    let [width, height] = super::model::VIEWPORT;
+                    if !inside(x, width) || !inside(y, height) {
+                        return Err(format!(
+                            "{not_shown}, and the step's pixel [{x}, {y}] is outside the viewport"
+                        )
+                        .into());
+                    }
+                    hidden.push(Hidden {
+                        reason: not_shown.0,
+                        pixel: [x, y],
+                    });
+                    Ok(point(x, y))
+                })
             } else {
                 Ok(point(x, y))
             }
@@ -349,9 +452,9 @@ impl Gestures {
                 emit((hold * rate).round().max(1.0) as u64, InputEvent::Key(release));
             }
             Action::Type { text } => emit(0, InputEvent::Text(TextEvent::Chars(text.clone()))),
-            Action::Wait {} | Action::Mark { .. } => {}
+            Action::Wait {} | Action::Mark { .. } | Action::Arrive { .. } => {}
         }
-        Ok(())
+        Ok(hidden)
     }
 }
 
@@ -369,13 +472,18 @@ mod tests {
     use std::time::Duration;
 
     use cs_engine::{clock::FrameTime, scene::camera::Camera};
-    use cs_formats::layout::{self, registry};
+    use cs_formats::layout::{self, Rect, registry};
     use cs_platform::window::PixelSize;
     use cs_profile::{
         Profile, ProfileSource,
         engine::{engine_tables, profile_schema},
     };
-    use cs_ui::{input::InputSampler, placement::UiScale};
+    use cs_ui::{
+        BoxAnswer, CursorShape, ImePurpose, UiEvent, UiFrameTime, UiPlatform, UiRuntime,
+        input::InputSampler,
+        message_box::{BoxControls, BoxRequest, BoxStyle},
+        placement::UiScale,
+    };
     use cs_world::{
         collision::Hit,
         movement::{MovementWorld, Vec2, Vec3},
@@ -426,7 +534,11 @@ mod tests {
             gestures
                 .schedule(
                     &step.action,
-                    &windows,
+                    Controls {
+                        windows: &windows,
+                        messages: &MessageBoxes::default(),
+                        ids: None,
+                    },
                     |_| unreachable!("coordinate click"),
                     0,
                     RATE,
@@ -509,7 +621,11 @@ mod tests {
         gestures
             .schedule(
                 &step.action,
-                &windows,
+                Controls {
+                    windows: &windows,
+                    messages: &MessageBoxes::default(),
+                    ids: None,
+                },
                 |_| unreachable!("coordinate drag"),
                 0,
                 RATE,
@@ -598,9 +714,34 @@ mod tests {
             b"action = 'drag'\nx1 = 0\ny1 = 0\nx2 = 0\ny2 = 0\nfrom_entity = 'guard'\nto_entity = 'companion'\nbutton = 'right'\nduration = 0.1",
         )
         .unwrap();
+        let none = MessageBoxes::default();
         let mut gestures = Gestures::default();
-        gestures.schedule(&click, &windows, resolve, 0, RATE).unwrap();
-        gestures.schedule(&drag, &windows, resolve, 3, RATE).unwrap();
+        gestures
+            .schedule(
+                &click,
+                Controls {
+                    windows: &windows,
+                    messages: &none,
+                    ids: None,
+                },
+                resolve,
+                0,
+                RATE,
+            )
+            .unwrap();
+        gestures
+            .schedule(
+                &drag,
+                Controls {
+                    windows: &windows,
+                    messages: &none,
+                    ids: None,
+                },
+                resolve,
+                3,
+                RATE,
+            )
+            .unwrap();
         assert!(matches!(
             gestures.take(0).as_slice(),
             [InputEvent::CursorMoved(cursor), InputEvent::MouseButton {
@@ -651,12 +792,13 @@ mod tests {
             layout::read(&source.read(asset, cs_profile::MAX_FILE_BYTES).unwrap()).unwrap(),
         );
         let id = windows.create("task_bar", 1).unwrap();
-        assert!(position(&windows, "task_bar.btn_00").is_err());
+        let none = MessageBoxes::default();
+        assert!(position(&windows, &none, None, "task_bar.btn_00").is_err());
         windows.show(id, true);
-        assert!(position(&windows, "task_bar.btn_00").is_err());
-        let first = position(&windows, "task_bar.base_task00/base_right/btn_00").unwrap();
+        assert!(position(&windows, &none, None, "task_bar.btn_00").is_err());
+        let first = position(&windows, &none, None, "task_bar.base_task00/base_right/btn_00").unwrap();
         windows.offset_window(id, [20, -10]);
-        let second = position(&windows, "task_bar.base_task00/base_right/btn_00").unwrap();
+        let second = position(&windows, &none, None, "task_bar.base_task00/base_right/btn_00").unwrap();
         assert_eq!(
             second,
             CursorPosition {
@@ -664,8 +806,265 @@ mod tests {
                 y: first.y - 10.0
             }
         );
-        assert!(position(&windows, "task_bar.absent").is_err());
+        assert!(position(&windows, &none, None, "task_bar.absent").is_err());
         assert_eq!(key("w").unwrap().physical, PhysicalKey::Code(KeyCode::KeyW));
+    }
+
+    /// REF-033, HUD-002: a step may name a control by the canonical ID that the window's ID map binds to another
+    /// layout ID, as by the layout's own ID.
+    #[test]
+    fn ref_033_named_control_resolves_through_the_window_id_map() {
+        let hud = format!(
+            "{}\n[windows.command_list]\nids = {{ list_categories = 'list_curtailment' }}\n",
+            cs_testdata::hud::HUD
+        );
+        let source = cs_testdata::hud::source(&hud, false).unwrap();
+        let profile = Profile::load(&source, &profile_schema().unwrap(), &engine_tables().unwrap()).unwrap();
+        let registry = registry::read(
+            &source
+                .read(registry::ASSET_ID, cs_profile::MAX_FILE_BYTES)
+                .unwrap(),
+        )
+        .unwrap();
+        let mut windows =
+            WindowManager::new(registry, super::super::model::VIEWPORT, UiScale::default()).unwrap();
+        windows.insert_layout(
+            "ui/hud/command_list.cslayout".into(),
+            layout::read(
+                b"format = 1\ndesign_size = [300, 200]\n[root]\nkind = 'window'\nid = 'frame'\nrect = [0, 0, 300, 200]\n\
+                  [[root.children]]\nkind = 'list'\nid = 'list_curtailment'\nrect = [10, 10, 110, 190]\n\
+                  font = { role = 'ui', size = 12 }\n\
+                  [[root.children]]\nkind = 'list'\nid = 'list_content'\nrect = [120, 10, 290, 190]\n\
+                  font = { role = 'ui', size = 12 }\n",
+            )
+            .unwrap(),
+        );
+        let id = windows.create("command_list", 1).unwrap();
+        windows.show(id, true);
+        let none = MessageBoxes::default();
+        let tables = BTreeMap::new();
+        let ids = Some((&profile, &tables));
+        let layout_id = position(&windows, &none, ids, "command_list.list_curtailment").unwrap();
+        assert_eq!(
+            position(&windows, &none, ids, "command_list.list_categories").unwrap(),
+            layout_id
+        );
+        let unmapped = position(&windows, &none, None, "command_list.list_categories").unwrap_err();
+        assert!(
+            unmapped.to_string().contains("has no visible layout node"),
+            "{unmapped}"
+        );
+        // A canonical ID the map leaves alone is the layout's own.
+        assert!(position(&windows, &none, ids, "command_list.list_commands").is_err());
+    }
+
+    /// A synthetic box layout: a 200 x 90 frame whose buttons sit under a full-size base.
+    const BOX_LAYOUT: &str = "format = 1\ndesign_size = [200, 90]\n[root]\nkind = 'window'\nid = 'frame'\n\
+         rect = [0, 0, 200, 90]\n[[root.children]]\nkind = 'static'\nid = 'base'\nrect = [0, 0, 200, 90]\n\
+         [[root.children.children]]\nkind = 'button'\nmode = 'push'\nid = 'Btn_Ok'\nrect = [70, 45, 130, 75]\n\
+         [[root.children.children]]\nkind = 'button'\nmode = 'push'\nid = 'Btn_Yes'\nrect = [5, 45, 65, 75]";
+
+    fn box_windows() -> WindowManager {
+        let registry = registry::read(b"[message_box]\nlayout = 'ui/box.cslayout'").unwrap();
+        let mut windows =
+            WindowManager::new(registry, super::super::model::VIEWPORT, UiScale::default()).unwrap();
+        windows.insert_layout(
+            "ui/box.cslayout".into(),
+            layout::read(BOX_LAYOUT.as_bytes()).unwrap(),
+        );
+        windows
+    }
+
+    fn post_box(messages: &mut MessageBoxes, windows: &WindowManager, role: &str, style: BoxStyle) {
+        let request = BoxRequest {
+            role: role.into(),
+            text: format!("{role} text"),
+            style,
+            ..BoxRequest::default()
+        };
+        let controls = BoxControls {
+            ok: "base/Btn_Ok",
+            yes: "base/Btn_Yes",
+            ..BoxControls::default()
+        };
+        messages.post(windows, 1, request, controls);
+    }
+
+    #[test]
+    fn ref_033_named_control_resolves_in_the_front_posted_message_box() {
+        let windows = box_windows();
+        let mut messages = MessageBoxes::default();
+        let closed = position(&windows, &messages, None, "message_box.Btn_Ok").unwrap_err();
+        assert_eq!(
+            closed.to_string(),
+            r#"window "message_box" is closed for control "message_box.Btn_Ok""#
+        );
+        // The 200 x 90 box is centred in the 1024 x 768 viewport at (412, 339).
+        post_box(&mut messages, &windows, "warning", BoxStyle::Ok);
+        assert_eq!(
+            position(&windows, &messages, None, "message_box.Btn_Ok").unwrap(),
+            point(512, 399)
+        );
+        assert_eq!(
+            position(&windows, &messages, None, "message_box.base/Btn_Ok").unwrap(),
+            point(512, 399)
+        );
+        let hidden = position(&windows, &messages, None, "message_box.Btn_Yes").unwrap_err();
+        assert!(
+            hidden.to_string().contains("has no visible layout node"),
+            "{hidden}"
+        );
+        // A box posted later is drawn over the first and takes the click.
+        post_box(&mut messages, &windows, "question", BoxStyle::YesNo);
+        assert!(position(&windows, &messages, None, "message_box.Btn_Ok").is_err());
+        assert_eq!(
+            position(&windows, &messages, None, "message_box.Btn_Yes").unwrap(),
+            point(447, 399)
+        );
+        assert!(messages.hide("question text"));
+        assert_eq!(
+            position(&windows, &messages, None, "message_box.Btn_Ok").unwrap(),
+            point(512, 399)
+        );
+        messages.clear();
+        let closed = position(&windows, &messages, None, "message_box.Btn_Ok").unwrap_err();
+        assert_eq!(
+            closed.to_string(),
+            r#"window "message_box" is closed for control "message_box.Btn_Ok""#
+        );
+    }
+
+    /// REF-033 (Q-1735): a step naming a control that is not shown, in a closed window or as a hidden node, is
+    /// reported with the reason and presses the step's window pixel; a malformed control name still fails the step.
+    #[test]
+    fn q1735_hidden_control_is_reported_and_the_step_presses_its_pixel() {
+        let windows = box_windows();
+        let mut messages = MessageBoxes::default();
+        let click = |control: &str, x: i32, y: i32| -> Action {
+            super::super::model::parse_toml(
+                format!("action = 'click'\nx = {x}\ny = {y}\ncontrol = '{control}'\nhold = 0.1").as_bytes(),
+            )
+            .unwrap()
+        };
+        let schedule = |gestures: &mut Gestures, messages: &MessageBoxes, action: &Action| {
+            gestures.schedule(
+                action,
+                Controls {
+                    windows: &windows,
+                    messages,
+                    ids: None,
+                },
+                |_| unreachable!("control click"),
+                0,
+                RATE,
+            )
+        };
+        let pressed = |gestures: &mut Gestures| {
+            let events = gestures.take(0);
+            let [
+                InputEvent::CursorMoved(moved),
+                InputEvent::MouseButton {
+                    position,
+                    state: ButtonState::Pressed,
+                    ..
+                },
+            ] = events.as_slice()
+            else {
+                panic!("{events:?}")
+            };
+            assert_eq!(moved, position);
+            *position
+        };
+        let mut gestures = Gestures::default();
+        let hidden = schedule(&mut gestures, &messages, &click("message_box.Btn_Ok", 100, 200)).unwrap();
+        assert_eq!(
+            hidden,
+            [Hidden {
+                reason: r#"window "message_box" is closed for control "message_box.Btn_Ok""#.into(),
+                pixel: [100, 200],
+            }]
+        );
+        assert_eq!(pressed(&mut gestures), point(100, 200));
+        // An open box without the control: its node is not visible.
+        post_box(&mut messages, &windows, "warning", BoxStyle::Ok);
+        let mut gestures = Gestures::default();
+        let hidden = schedule(&mut gestures, &messages, &click("message_box.Btn_Yes", 30, 40)).unwrap();
+        assert_eq!(
+            hidden,
+            [Hidden {
+                reason: r#"control "message_box.Btn_Yes" has no visible layout node"#.into(),
+                pixel: [30, 40],
+            }]
+        );
+        assert_eq!(pressed(&mut gestures), point(30, 40));
+        // A shown control is pressed at its centre and reports nothing.
+        let mut gestures = Gestures::default();
+        let hidden = schedule(&mut gestures, &messages, &click("message_box.Btn_Ok", 30, 40)).unwrap();
+        assert!(hidden.is_empty());
+        assert_eq!(pressed(&mut gestures), point(512, 399));
+        // A malformed control name is the step's own fault, and fails it.
+        let error = schedule(&mut Gestures::default(), &messages, &click("Btn_Ok", 30, 40))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "control needs a window and ID");
+    }
+
+    struct NoPlatform;
+
+    impl UiPlatform for NoPlatform {
+        fn set_ime_allowed(&mut self, _: bool) {}
+        fn set_ime_purpose(&mut self, _: ImePurpose) {}
+        fn set_ime_cursor_area(&mut self, _: Rect) {}
+        fn clipboard_text(&mut self) -> Option<String> {
+            None
+        }
+        fn set_clipboard_text(&mut self, _: &str) {}
+        fn set_cursor_shape(&mut self, _: CursorShape) {}
+    }
+
+    #[test]
+    fn ref_033_replayed_click_on_the_box_ok_answers_and_closes_the_front_box() {
+        let mut ui = UiRuntime::new(box_windows(), InputSampler::new(Duration::from_millis(500), 5));
+        post_box(&mut ui.messages, &ui.windows, "below", BoxStyle::YesNo);
+        post_box(&mut ui.messages, &ui.windows, "front", BoxStyle::Ok);
+        let click = super::super::model::parse_toml(
+            b"action = 'click'\nx = 0\ny = 0\ncontrol = 'message_box.Btn_Ok'\nhold = 0.1",
+        )
+        .unwrap();
+        let mut gestures = Gestures::default();
+        gestures
+            .schedule(
+                &click,
+                Controls {
+                    windows: &ui.windows,
+                    messages: &ui.messages,
+                    ids: None,
+                },
+                |_| unreachable!("control click"),
+                0,
+                RATE,
+            )
+            .unwrap();
+        let mut answers = Vec::new();
+        for tick in 0..=3 {
+            let time = UiFrameTime {
+                now: Duration::from_secs_f64(tick as f64 / RATE),
+                elapsed: Duration::from_secs_f64(1.0 / RATE),
+            };
+            let frame = ui.frame(time, gestures.take(tick), &mut NoPlatform, &mut ());
+            answers.extend(frame.events.into_iter().filter_map(|event| match event {
+                UiEvent::BoxAnswered { role, answer, .. } => Some((role, answer)),
+                _ => None,
+            }));
+        }
+        assert!(gestures.is_empty());
+        assert_eq!(answers, [("front".to_owned(), BoxAnswer::Ok)]);
+        let roles: Vec<_> = ui
+            .messages
+            .visible()
+            .map(|message| message.request().role.as_str())
+            .collect();
+        assert_eq!(roles, ["below"]);
     }
 }
 
@@ -702,14 +1101,25 @@ target = "{to}"
 "#
     );
     let action: Action = super::model::parse_toml(input.as_bytes()).unwrap();
+    let none = MessageBoxes::default();
     let mut gestures = Gestures::default();
     gestures
-        .schedule(&action, &windows, |_| unreachable!("drag has no entity"), 0, 60.0)
+        .schedule(
+            &action,
+            Controls {
+                windows: &windows,
+                messages: &none,
+                ids: None,
+            },
+            |_| unreachable!("drag has no entity"),
+            0,
+            60.0,
+        )
         .unwrap();
     assert!(
-        matches!(gestures.take(0).first(), Some(InputEvent::CursorMoved(point)) if *point == position(&windows, from).unwrap())
+        matches!(gestures.take(0).first(), Some(InputEvent::CursorMoved(point)) if *point == position(&windows, &none, None, from).unwrap())
     );
     assert!(
-        matches!(gestures.take(1).first(), Some(InputEvent::CursorMoved(point)) if *point == position(&windows, to).unwrap())
+        matches!(gestures.take(1).first(), Some(InputEvent::CursorMoved(point)) if *point == position(&windows, &none, None, to).unwrap())
     );
 }

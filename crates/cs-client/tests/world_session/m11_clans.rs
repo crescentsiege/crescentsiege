@@ -1329,6 +1329,7 @@ fn player(nation: u8, social: SocialTag, standing: Option<u16>) -> Reply {
         companion: None,
         reach_radius: None,
         arrival: None,
+        npc_type: None,
     }
 }
 

@@ -1251,6 +1251,92 @@ fn switch_refused(event_id: u32) -> impl Fn(&S) -> bool {
     }
 }
 
+/// WAR-050: a keeper's notice names its top damager (WLD-084) even when that character left the
+/// world before another player made the kill: the name is read from the stored character.
+#[tokio::test]
+async fn war_050_a_keeper_notice_names_a_top_damager_who_left() {
+    let _timed = Timed::start("war_050_offline_top");
+    let rules = OBJECTIVE_RULES.replace(
+        "damage = function() return {hp = 100,",
+        "damage = function(attacker) return {hp = if attacker.name == \"Heavy\" then 60 else 45,",
+    );
+    let world = World::start(objective_content().rules(&rules)).await;
+    let admin = fighter(&world, "Admin", 1, 2, 0, GmLevel::Administrator).await;
+    let heavy = fighter(&world, "Heavy", 1, 1, 0, GmLevel::Player).await;
+    let light = fighter(&world, "Light", 1, 1, 0, GmLevel::Player).await;
+    let (mut gm, gm_entity, _) = world.join("Admin", admin).await;
+    let (opened, _) = gm_seen(&mut gm, gm_entity, "war open 7").await;
+    assert!(opened.ok, "{opened:?}");
+    let (mut first, first_entity, entry) = world.join("Heavy", heavy).await;
+    let keeper = entry
+        .entities
+        .iter()
+        .find(|spawn| spawn.template == 1)
+        .map(|spawn| spawn.id)
+        .unwrap();
+    first.attack_start(keeper).unwrap();
+    tick_until(
+        &world,
+        &mut first,
+        first_entity,
+        |m| matches!(m, S::AttackResult(hit) if hit.target == keeper && hit.damage == 60 && hit.target_hp_pct > 0),
+    )
+    .await;
+    first.attack_stop().unwrap();
+    zone_barrier(&mut first, first_entity).await;
+    assert!(matches!(
+        first.logout().await.unwrap(),
+        cs_bot::LeaveAnswer::Disconnected(_)
+    ));
+    let (mut second, second_entity, _) = world.join("Light", light).await;
+    second.attack_start(keeper).unwrap();
+    tick_until(
+        &world,
+        &mut second,
+        second_entity,
+        |m| matches!(m, S::Death(death) if death.id == keeper),
+    )
+    .await;
+    world.war_tick().await.unwrap();
+    let S::Notice(notice) = next(&mut gm, |m| is_notice(m, "war.test.keeper")).await else {
+        unreachable!()
+    };
+    assert_eq!(notice.args, objective_notice("Heavy", "@war.keeper"));
+    drop((gm, second));
+    world.end().await;
+}
+
+/// WAR-051, WAR-110: `objective_own` goes to the owning nation's players in the war's zones only:
+/// a player of that nation elsewhere hears the capture (sent to everyone) without it.
+#[tokio::test]
+async fn war_051_objective_own_reaches_only_the_war_zones() {
+    let _timed = Timed::start("war_051_own");
+    let world = World::start(objective_content()).await;
+    let admin = fighter(&world, "Admin", 1, 2, 0, GmLevel::Administrator).await;
+    let hunter = fighter(&world, "Hunter", 1, 1, 0, GmLevel::Player).await;
+    let outsider = fighter(&world, "Outsider", 1, 2, 0, GmLevel::Player).await;
+    let (mut gm, gm_entity, _) = world.join("Admin", admin).await;
+    let (opened, _) = gm_seen(&mut gm, gm_entity, "war open 7").await;
+    assert!(opened.ok, "{opened:?}");
+    let (mut player, player_entity, entry) = world.join("Hunter", hunter).await;
+    let flag = entry
+        .entities
+        .iter()
+        .find(|spawn| spawn.template == 5)
+        .map(|spawn| spawn.id)
+        .unwrap();
+    let (mut away, away_entity, _) = world.join("Outsider", outsider).await;
+    zone_barrier(&mut away, away_entity).await;
+    player.interact(flag).unwrap();
+    zone_barrier(&mut player, player_entity).await;
+    world.war_tick().await.unwrap();
+    next(&mut player, |m| is_notice(m, "war.test.own")).await;
+    let heard = until(&mut away, |m| is_notice(m, "war.test.capture")).await;
+    assert!(!heard.iter().any(|m| is_notice(m, "war.test.own")), "{heard:?}");
+    drop((gm, player, away));
+    world.end().await;
+}
+
 /// WAR-044, WAR-050 to WAR-052, WAR-054, WAR-055: a closed gate's `block` corrects a move across
 /// it; an enemy lever answers `ObjectResult { switch, not_allowed }` and changes nothing until it is
 /// open, the own nation's lever opens the gate (`EntityState` with the open bit) and then anyone
@@ -1555,6 +1641,181 @@ return {
         assert_eq!((saved.standing.points, saved.money), (points, money));
     }
     drop((gm, bot));
+    world.end().await;
+}
+
+/// WAR-062, WAR-043: an offline character's reward items are stored with the rest of its
+/// inventory, in a profile that has companion places: an item is given again though one is
+/// held, unless the reward says `unless_held`.
+#[tokio::test]
+async fn war_062_an_offline_reward_item_is_stored_beside_companion_places() {
+    let _timed = Timed::start("war_062_offline_item");
+    let wars = r#"
+[[war]]
+id = 7
+name = "war.example"
+zones = [1]
+nations = [1, 2]
+closing = [{ at = 0, action = "rewards" }, { at = 0, action = "end" }]
+"#;
+    let content = Content::new()
+        .part("war", wars)
+        .file("tables/stats.toml", STANDING_STATS)
+        .file(
+            "tables/inventory_areas.toml",
+            "[[row]]\nid = 0\nkey = 'equipment'\nkind = 'worn'\n\
+             [[row]]\nid = 1\nkey = 'bag'\nkind = 'bag'\nsize = 16\n\
+             [[row]]\nid = 5\nkey = 'places'\nkind = 'companion'\nsize = 3\n",
+        )
+        .file("tables/items.toml", "[[row]]\nid = 700\nname = 'item.token'\n");
+    let world = World::start_restartable(content, |_| ()).await;
+    let away = fighter(&world, "Away", 1, 1, 0, GmLevel::Player).await;
+    let mut instance = tallied(WarPhase::Closing, world.storage_now() - 10, &[]);
+    instance.winner = Some(1);
+    instance.progress.decided_by = Some("gm".into());
+    instance.progress.reward_snapshot = Some(vec![cs_storage::WarReward {
+        character: away,
+        nation: 1,
+        points: 0,
+        money: 0,
+        items: [false, false, true]
+            .into_iter()
+            .map(|unless_held| cs_storage::WarRewardItem {
+                item: 700,
+                count: 1,
+                unless_held,
+            })
+            .collect(),
+    }]);
+    commit(&world, commit_of(instance)).await;
+    let world = world.restart().await;
+
+    world.war_tick().await.unwrap();
+    assert_eq!(stored(&world, 7).await.state, WarPhase::Closed);
+    let held: Vec<_> = (world.saved(away).await.inventory.iter())
+        .map(|slot| (slot.place.area, slot.item.item, slot.item.serial >> 48))
+        .collect();
+    // Each new serial carries the world in its top 16 bits.
+    let world_bits = u64::from(WORLD);
+    assert_eq!(held, [(1, 700, world_bits), (1, 700, world_bits)]);
+    world.end().await;
+}
+
+/// WAR-062 `reward_online`: an online character of the war's nations without a tally is
+/// rewarded with an empty tally, and one with a tally keeps it; a tallied character deleted
+/// since gets no reward. An online character's view is its zone's live one (here its GM level),
+/// and the outcome is `won` for the winner's nation, `lost` for the other; a reward of nothing
+/// (here the losers') is left out of the snapshot.
+#[tokio::test]
+async fn war_062_reward_online_adds_the_untallied_and_keeps_tallies() {
+    let _timed = Timed::start("war_062_online");
+    let wars = r#"
+[[war]]
+id = 7
+name = "war.example"
+zones = [1]
+nations = [1, 2]
+reward_online = true
+closing = [{ at = 0, action = "rewards" }, { at = 0, action = "end" }]
+"#;
+    let rules = r#"
+return {
+    war_reward = function(war, character, outcome, decided_by, tally)
+        local gm = if character.gm > 0 then 100 else 0
+        if outcome ~= "won" then
+            return {points = 0, money = 0, items = {}}
+        end
+        return {points = 0, money = tally.seconds * 10 + 1 + gm, items = {}}
+    end,
+}
+"#;
+    let content = Content::new()
+        .part("war", wars)
+        .rules(rules)
+        .file("tables/stats.toml", STANDING_STATS);
+    let world = World::start_restartable(content, |_| ()).await;
+    let admin = fighter(&world, "Admin", 1, 2, 0, GmLevel::Administrator).await;
+    let tallied_one = fighter(&world, "Tallied", 1, 1, 0, GmLevel::Player).await;
+    let fresh = fighter(&world, "Fresh", 2, 1, 0, GmLevel::Player).await;
+    let gone = fighter(&world, "Gone", 1, 1, 0, GmLevel::Player).await;
+    let instance = tallied(
+        WarPhase::Open,
+        world.storage_now() - 10,
+        &[(tallied_one, 5, 0, 0), (gone, 5, 0, 0)],
+    );
+    commit(&world, commit_of(instance)).await;
+    world.storage().delete_character(gone).unwrap().await.unwrap();
+    let world = world.restart().await;
+
+    let (mut gm, gm_entity, _) = world.join("Admin", admin).await;
+    let (bot, _, _) = world.join("Tallied", tallied_one).await;
+    let (other, _, _) = world.join("Fresh", fresh).await;
+    let (won, _) = gm_seen(&mut gm, gm_entity, "war winner 7 1").await;
+    assert!(won.ok, "{won:?}");
+    world.war_tick().await.unwrap();
+    let closed = stored(&world, 7).await;
+    assert_eq!(closed.state, WarPhase::Closed);
+    let snapshot: Vec<_> = (closed.progress.reward_snapshot.iter().flatten())
+        .map(|reward| (reward.character, reward.money))
+        .collect();
+    assert_eq!(snapshot, [(admin, 101), (tallied_one, 51)]);
+    drop((gm, bot, other));
+    world.end().await;
+}
+
+/// WAR-062, WAR-043: a reward in the snapshot for a character deleted since is not paid: the
+/// cursor passes it, and the next character's reward is paid, its points added to its tally.
+#[tokio::test]
+async fn war_062_a_snapshot_reward_for_a_deleted_character_is_not_paid() {
+    let _timed = Timed::start("war_062_deleted");
+    let wars = r#"
+[[war]]
+id = 7
+name = "war.example"
+zones = [1]
+nations = [1, 2]
+closing = [{ at = 0, action = "rewards" }, { at = 0, action = "end" }]
+"#;
+    let content = Content::new()
+        .part("war", wars)
+        .file("tables/stats.toml", STANDING_STATS);
+    let world = World::start_restartable(content, |_| ()).await;
+    let gone = fighter(&world, "Gone", 1, 1, 0, GmLevel::Player).await;
+    let kept = fighter(&world, "Kept", 1, 1, 0, GmLevel::Player).await;
+    let mut instance = tallied(WarPhase::Closing, world.storage_now() - 10, &[]);
+    instance.winner = Some(1);
+    instance.progress.decided_by = Some("gm".into());
+    instance.progress.reward_snapshot = Some(
+        [(gone, 0, 50), (kept, 3, 25)]
+            .into_iter()
+            .map(|(character, points, money)| cs_storage::WarReward {
+                character,
+                nation: 1,
+                points,
+                money,
+                items: Vec::new(),
+            })
+            .collect(),
+    );
+    commit(&world, commit_of(instance)).await;
+    world.storage().delete_character(gone).unwrap().await.unwrap();
+    let world = world.restart().await;
+
+    world.war_tick().await.unwrap();
+    let closed = stored(&world, 7).await;
+    assert_eq!(
+        (closed.state, closed.progress.reward_cursor),
+        (WarPhase::Closed, 2)
+    );
+    // The paid reward's points start a tally of its nation; a reward of no points makes none.
+    let tallies: Vec<_> = (closed.tallies.iter())
+        .map(|(&id, tally)| (id, tally.nation, tally.points))
+        .collect();
+    assert_eq!(tallies, [(kept, 1, 3)]);
+    assert_eq!(
+        (world.saved(gone).await.money, world.saved(kept).await.money),
+        (0, 25)
+    );
     world.end().await;
 }
 

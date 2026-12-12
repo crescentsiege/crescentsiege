@@ -26,6 +26,25 @@ use super::{
     npc::controls,
 };
 use crate::m10::service_help::{Help, HelpAction};
+
+/// NQP-053 (engine#75): the `item_service` helper key of a performed service's outcome: 1 for an outcome
+/// whose ISV-080 `animation` is `success`, 2 for `failure`, none for `none` or an outcome the row lacks.
+pub(crate) fn helper_key(
+    tables: &std::collections::BTreeMap<String, cs_formats::table::Table>,
+    service: u16,
+    outcome: u8,
+) -> Option<i32> {
+    let row = tables.get("item_services")?.get(u32::from(service))?;
+    let animation = rows::outcomes(row)?
+        .into_iter()
+        .find(|candidate| candidate.id == outcome)?
+        .animation;
+    match animation {
+        Animation::Success => Some(1),
+        Animation::Failure => Some(2),
+        Animation::None => None,
+    }
+}
 use crate::session::messages::{
     ClientMessage, EntityId, ItemCode, ItemInst, NpcWindow, ServerMessage, ServiceAction, ServiceInput,
     ServiceItem,

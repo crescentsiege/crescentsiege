@@ -205,7 +205,7 @@ impl FrontRuntime {
         if text.is_empty() || self.boxes.iter().any(|posted| posted.text == text) {
             return;
         }
-        let role = format!("{WARNING_BOX}.{row}");
+        let role = format!("{}.{row}", crate::items::STATUS_WARNING_BOX);
         self.post_resolved_box(PostedBox {
             text_id: role.clone(),
             role,
@@ -217,6 +217,3 @@ impl FrontRuntime {
         });
     }
 }
-
-/// The role prefix of warning boxes; the row index follows so each box closes on its own answer.
-const WARNING_BOX: &str = "iwn.status.warnings";

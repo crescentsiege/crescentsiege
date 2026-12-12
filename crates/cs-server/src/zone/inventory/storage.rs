@@ -248,11 +248,7 @@ impl Zone {
         }
         self.validate_storage_npc(player, npc)?;
         let owner = self.storage_owner(player).map_err(ItemCode::from)?;
-        let area = profile
-            .areas
-            .iter()
-            .find_map(|(&id, area)| (area.kind == AreaKind::Storage).then_some(id))
-            .ok_or(ItemCode::Unavailable)?;
+        let area = profile.storage_area().ok_or(ItemCode::Unavailable)?;
         let args = [player.inventory_rule_view()];
         let outcome = item_rule(Some(&self.rules), "storage_open", &args).ok_or(ItemCode::Other)?;
         let code = item_rule_code(outcome.field("code").as_ref());
@@ -299,14 +295,11 @@ impl Zone {
     }
 
     fn storage_owner(&self, player: &Resident) -> ItemOutcome<StorageOwner> {
-        if self.simulation.inventory.storage_account_scope {
-            Ok(StorageOwner::Account(
-                self.world,
-                player.character.account_id.ok_or(ItemError::WrongState)?,
-            ))
-        } else {
-            Ok(StorageOwner::Character(player.character.id))
-        }
+        let character = &player.character;
+        self.simulation
+            .inventory
+            .storage_owner(self.world, character.account_id, character.id)
+            .ok_or(ItemError::WrongState)
     }
 
     fn validate_storage_npc(&self, player: &Resident, npc: EntityId) -> Result<(), ItemCode> {

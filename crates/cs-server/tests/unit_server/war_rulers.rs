@@ -636,7 +636,7 @@ async fn war_091_nomination_plans_vote_and_the_elected_ruler() {
         ("Enemy", 2, 1),
         ("Admin", 1, 1),
     ];
-    let (social, _clock) = launch(&players, |index, state| {
+    let (social, clock) = launch(&players, |index, state| {
         state.level = if index == 5 { 2 } else { 3 };
     })
     .await;
@@ -671,6 +671,8 @@ async fn war_091_nomination_plans_vote_and_the_elected_ruler() {
     )
     .await;
     assert_eq!(schedule.starts, Some((NOW + 7 * 24 * HOUR) as u64));
+    // `election_hours` (1) after the start it ends.
+    assert_eq!(schedule.ends, Some((NOW + 7 * 24 * HOUR + HOUR) as u64));
     elect(
         &mut bots[alice],
         election,
@@ -681,6 +683,20 @@ async fn war_091_nomination_plans_vote_and_the_elected_ruler() {
     )
     .await;
     assert!(gm_reply(&mut gm, "election start 1").await.ok);
+    // A GM-started election opens its nomination now and starts `nominate_hours` (1) later.
+    let started = elect(
+        &mut bots[alice],
+        election,
+        Election::Schedule,
+        None,
+        None,
+        Code::Ok,
+    )
+    .await;
+    assert_eq!(
+        (started.phase, started.starts),
+        (Some(p::ElectionPhase::Nomination), Some((NOW + HOUR) as u64))
+    );
 
     for (who, name, code) in [
         (daisy, "Daisy", Code::NotAllowed),
@@ -762,6 +778,24 @@ async fn war_091_nomination_plans_vote_and_the_elected_ruler() {
     );
 
     assert!(gm_reply(&mut gm, "election end 1").await.ok);
+    // Ended during the nomination, the vote starts now and lasts `election_hours` (1).
+    let voting = elect(
+        &mut bots[alice],
+        election,
+        Election::Schedule,
+        None,
+        None,
+        Code::Ok,
+    )
+    .await;
+    assert_eq!(
+        (voting.phase, voting.starts, voting.ends),
+        (
+            Some(p::ElectionPhase::Election),
+            Some(NOW as u64),
+            Some((NOW + HOUR) as u64)
+        )
+    );
     elect(
         &mut bots[alice],
         election,
@@ -803,6 +837,461 @@ async fn war_091_nomination_plans_vote_and_the_elected_ruler() {
     assert_eq!((state.is_ruler, state.ruler.as_deref()), (true, Some("Alice")));
     let other = open(&mut bots[cedar], funds, p::RulerWindow::Treasury).await;
     assert!(!other.is_ruler);
+
+    // The next scheduled election's nomination opens `nominate_hours` (1) before its start.
+    let starts = NOW + 7 * 24 * HOUR;
+    open(&mut bots[alice], election, p::RulerWindow::Election).await;
+    for (at, phase) in [
+        (starts - HOUR - 1, p::ElectionPhase::None),
+        (starts - HOUR, p::ElectionPhase::Nomination),
+    ] {
+        clock.set(at);
+        let schedule = elect(
+            &mut bots[alice],
+            election,
+            Election::Schedule,
+            None,
+            None,
+            Code::Ok,
+        )
+        .await;
+        assert_eq!(
+            (schedule.phase, schedule.starts),
+            (Some(phase), Some(starts as u64)),
+            "{at}"
+        );
+    }
+    social.world.harness.shutdown().await.unwrap();
+}
+
+/// WAR-091: a nominee whose character is deleted during the election is no longer listed among
+/// the nominees.
+#[tokio::test]
+async fn war_091_a_deleted_nominee_is_no_longer_listed() {
+    let _timed = Timed::start("war_091_deleted");
+    let players: [Player; 5] = [
+        ("Alice", 1, 1),
+        ("Bobby", 1, 1),
+        ("Cedar", 1, 1),
+        ("Daisy", 1, 1),
+        ("Admin", 1, 1),
+    ];
+    let (social, _clock) = launch(&players, |_, _| ()).await;
+    let (mut gm, _, _) = enter(&social, 4).await;
+    let (mut alice, _, npcs) = enter(&social, 0).await;
+    let (mut bobby, _, _) = enter(&social, 1).await;
+    let election = npcs[&7];
+    for bot in [&mut alice, &mut bobby] {
+        open(bot, election, p::RulerWindow::Election).await;
+    }
+    assert!(gm_reply(&mut gm, "election start 1").await.ok);
+    for (bot, name) in [(&mut alice, "Alice"), (&mut bobby, "Daisy")] {
+        elect(bot, election, Election::Nominate, Some(name), None, Code::Ok).await;
+    }
+    let listed = |reply: p::ElectionReply| reply.nominees.into_iter().map(|row| row.name).collect::<Vec<_>>();
+    let nominees = elect(&mut alice, election, Election::Nominees, None, None, Code::Ok).await;
+    assert_eq!(listed(nominees), ["Alice", "Daisy"]);
+
+    social
+        .storage()
+        .delete_character(social.ids[3])
+        .unwrap()
+        .await
+        .unwrap();
+    let nominees = elect(&mut alice, election, Election::Nominees, None, None, Code::Ok).await;
+    assert_eq!(listed(nominees), ["Alice"]);
+    social.world.harness.shutdown().await.unwrap();
+}
+
+/// WAR-091: the war tick ends a scheduled election at its end without any request: the
+/// nominee with the most votes is ruler, told by notice, and the ruler's `EntityStanding` is
+/// sent, also when the ruler is re-elected.
+#[tokio::test]
+async fn war_091_the_war_tick_ends_the_election() {
+    let _timed = Timed::start("war_091_tick");
+    let players: [Player; 4] = [("Alice", 1, 1), ("Bobby", 1, 1), ("Cedar", 1, 1), ("Admin", 1, 1)];
+    let (social, clock) = launch(&players, |_, _| ()).await;
+    let (mut gm, _, _) = enter(&social, 3).await;
+    let (mut alice, alice_entity, npcs) = enter(&social, 0).await;
+    let election = npcs[&7];
+    open(&mut alice, election, p::RulerWindow::Election).await;
+    // Alice already rules: her re-election still sends her standing.
+    assert!(gm_reply(&mut gm, "ruler set 1 Alice").await.ok);
+    let standing = move |m: &S| matches!(m, S::EntityStanding(row) if row.id == alice_entity);
+    next(&mut alice, standing).await;
+    let starts = NOW + 7 * 24 * HOUR;
+    clock.set(starts - HOUR);
+    elect(
+        &mut alice,
+        election,
+        Election::Nominate,
+        Some("Alice"),
+        None,
+        Code::Ok,
+    )
+    .await;
+    clock.set(starts);
+    elect(
+        &mut alice,
+        election,
+        Election::Vote,
+        Some("Alice"),
+        None,
+        Code::Ok,
+    )
+    .await;
+    clock.set(starts + HOUR);
+    social.war_tick().await.unwrap();
+    let elected = |m: &S| matches!(m, S::Notice(row) if row.text.as_deref() == Some("war.elected"));
+    let (mut noticed, mut refreshed) = (false, false);
+    while !(noticed && refreshed) {
+        let message = next(&mut alice, |m| elected(m) || standing(m)).await;
+        noticed |= elected(&message);
+        refreshed |= standing(&message);
+    }
+    // The next month's election (8 February, 38 days on) opens for nomination in its turn.
+    let next_starts = NOW + 38 * 24 * HOUR;
+    clock.set(next_starts - HOUR);
+    elect(
+        &mut alice,
+        election,
+        Election::Nominate,
+        Some("Alice"),
+        None,
+        Code::Ok,
+    )
+    .await;
+    social.world.harness.shutdown().await.unwrap();
+}
+
+/// WAR-091: a vote during the nomination is `not_open`; a scheduled election a GM ends early
+/// stays over: its schedule does not open it again before its own end (`not_open`).
+#[tokio::test]
+async fn war_091_a_scheduled_election_ended_early_stays_over() {
+    let _timed = Timed::start("war_091_early");
+    let players: [Player; 4] = [("Alice", 1, 1), ("Bobby", 1, 1), ("Cedar", 1, 1), ("Admin", 1, 1)];
+    let (social, clock) = launch(&players, |_, _| ()).await;
+    let (mut gm, _, _) = enter(&social, 3).await;
+    let (mut alice, _, npcs) = enter(&social, 0).await;
+    let (mut bobby, _, _) = enter(&social, 1).await;
+    let election = npcs[&7];
+    for bot in [&mut alice, &mut bobby] {
+        open(bot, election, p::RulerWindow::Election).await;
+    }
+    let starts = NOW + 7 * 24 * HOUR;
+    clock.set(starts - HOUR);
+    elect(
+        &mut alice,
+        election,
+        Election::Nominate,
+        Some("Alice"),
+        None,
+        Code::Ok,
+    )
+    .await;
+    // No vote during the nomination.
+    elect(
+        &mut bobby,
+        election,
+        Election::Vote,
+        Some("Alice"),
+        None,
+        Code::NotOpen,
+    )
+    .await;
+    clock.set(starts + HOUR / 2);
+    elect(
+        &mut alice,
+        election,
+        Election::Vote,
+        Some("Alice"),
+        None,
+        Code::Ok,
+    )
+    .await;
+    assert!(gm_reply(&mut gm, "election end 1").await.ok);
+    elect(
+        &mut bobby,
+        election,
+        Election::Vote,
+        Some("Alice"),
+        None,
+        Code::NotOpen,
+    )
+    .await;
+    social.world.harness.shutdown().await.unwrap();
+}
+
+/// WAR-091, WAR-115: `election start` opens a nomination now with the vote `nominate_hours`
+/// later; given again during the nomination it starts the vote now, and during the vote it is
+/// refused (`already`).
+#[tokio::test]
+async fn war_091_115_a_second_election_start_moves_the_vote_to_now() {
+    let _timed = Timed::start("war_091_restart");
+    let players: [Player; 4] = [("Alice", 1, 1), ("Bobby", 1, 1), ("Cedar", 1, 1), ("Admin", 1, 1)];
+    let (social, _clock) = launch(&players, |_, _| ()).await;
+    let (mut gm, _, _) = enter(&social, 3).await;
+    let (mut alice, _, npcs) = enter(&social, 0).await;
+    let election = npcs[&7];
+    open(&mut alice, election, p::RulerWindow::Election).await;
+    let mut phases = Vec::new();
+    for _ in 0..2 {
+        assert!(gm_reply(&mut gm, "election start 1").await.ok);
+        let schedule = elect(&mut alice, election, Election::Schedule, None, None, Code::Ok).await;
+        phases.push((schedule.phase, schedule.starts));
+    }
+    assert_eq!(
+        phases,
+        [
+            (Some(p::ElectionPhase::Nomination), Some((NOW + HOUR) as u64)),
+            (Some(p::ElectionPhase::Election), Some(NOW as u64)),
+        ]
+    );
+    assert!(!gm_reply(&mut gm, "election start 1").await.ok);
+    social.world.harness.shutdown().await.unwrap();
+}
+
+/// WAR-091: at the very end of a scheduled election that nobody held, the schedule names the next
+/// one, not the one just over.
+#[tokio::test]
+async fn war_091_at_an_unheld_election_end_the_schedule_is_the_next_one() {
+    let _timed = Timed::start("war_091_unheld");
+    let players: [Player; 4] = [("Alice", 1, 1), ("Bobby", 1, 1), ("Cedar", 1, 1), ("Admin", 1, 1)];
+    let (social, clock) = launch(&players, |_, _| ()).await;
+    let (mut alice, _, npcs) = enter(&social, 0).await;
+    let election = npcs[&7];
+    open(&mut alice, election, p::RulerWindow::Election).await;
+    clock.set(NOW + 7 * 24 * HOUR + HOUR);
+    let schedule = elect(&mut alice, election, Election::Schedule, None, None, Code::Ok).await;
+    assert_eq!(
+        (schedule.phase, schedule.starts),
+        (Some(p::ElectionPhase::None), Some((NOW + 38 * 24 * HOUR) as u64))
+    );
+    social.world.harness.shutdown().await.unwrap();
+}
+
+/// WAR-092: a vote belongs to `senate_vote` and `public_vote` only, which must carry one: a
+/// request at the NPC with a vote it may not have, or without the vote it needs, is `invalid`.
+#[tokio::test]
+async fn war_092_an_impeach_request_with_a_misplaced_or_missing_vote_is_invalid() {
+    let _timed = Timed::start("war_092_invalid");
+    let players: [Player; 4] = [("Alice", 1, 1), ("Bobby", 1, 1), ("Cedar", 1, 1), ("Admin", 1, 1)];
+    let (social, _clock) = launch(&players, |_, _| ()).await;
+    let (mut gm, _, _) = enter(&social, 3).await;
+    let (mut alice, _, npcs) = enter(&social, 0).await;
+    let election = npcs[&7];
+    open(&mut alice, election, p::RulerWindow::Election).await;
+    assert!(gm_reply(&mut gm, "ruler set 1 Cedar").await.ok);
+    for (npc, op, vote) in [
+        (Some(election), Impeach::Status, Some(true)),
+        (Some(election), Impeach::Propose, Some(false)),
+        (Some(election), Impeach::PublicVote, None),
+        (Some(election), Impeach::SenateVote, None),
+    ] {
+        impeach(&mut alice, npc, op, vote, Code::Invalid).await;
+    }
+    impeach(&mut alice, Some(election), Impeach::Propose, None, Code::Ok).await;
+    social.world.harness.shutdown().await.unwrap();
+}
+
+/// WAR-092: a proposal prompts the online senators only: a player who is not a senator gets no
+/// prompt before the reply to its next request.
+#[tokio::test]
+async fn war_092_only_senators_are_prompted() {
+    let _timed = Timed::start("war_092_prompted");
+    let players: [Player; 5] = [
+        ("Alice", 1, 1),
+        ("Bobby", 1, 1),
+        ("Cedar", 1, 1),
+        ("Daisy", 1, 1),
+        ("Admin", 1, 1),
+    ];
+    let (social, _clock) = launch(&players, |_, _| ()).await;
+    let (mut gm, _, _) = enter(&social, 4).await;
+    let (mut alice, _, npcs) = enter(&social, 0).await;
+    let (mut bobby, _, _) = enter(&social, 1).await;
+    let (mut daisy, _, _) = enter(&social, 3).await;
+    let election = npcs[&7];
+    for bot in [&mut alice, &mut daisy] {
+        open(bot, election, p::RulerWindow::Election).await;
+    }
+    assert!(gm_reply(&mut gm, "ruler set 1 Cedar").await.ok);
+    impeach(&mut alice, Some(election), Impeach::Propose, None, Code::Ok).await;
+    next(
+        &mut bobby,
+        |m| matches!(m, S::ImpeachReply(row) if row.op == p::ImpeachReplyOp::Prompt),
+    )
+    .await;
+    let S::ImpeachReply(reply) = send(
+        &mut daisy,
+        C::ImpeachRequest(p::ImpeachRequest {
+            npc: Some(election),
+            op: Impeach::Status,
+            in_favour: None,
+        }),
+        |m| matches!(m, S::ImpeachReply(_)),
+    )
+    .await
+    else {
+        unreachable!()
+    };
+    assert_eq!((reply.op, reply.code), (p::ImpeachReplyOp::Status, Code::Ok));
+    social.world.harness.shutdown().await.unwrap();
+}
+
+/// WAR-092: the public vote removes the ruler only with more in favour than against: a tie when
+/// the public hour ends keeps the ruler and closes the impeachment.
+#[tokio::test]
+async fn war_092_a_tied_public_vote_keeps_the_ruler() {
+    let _timed = Timed::start("war_092_tied");
+    let players: [Player; 5] = [
+        ("Alice", 1, 1),
+        ("Bobby", 1, 1),
+        ("Cedar", 1, 1),
+        ("Daisy", 1, 1),
+        ("Admin", 1, 1),
+    ];
+    let (social, clock) = launch(&players, |_, _| ()).await;
+    let (mut gm, _, _) = enter(&social, 4).await;
+    let (mut alice, _, npcs) = enter(&social, 0).await;
+    let (mut bobby, _, _) = enter(&social, 1).await;
+    let (mut daisy, _, _) = enter(&social, 3).await;
+    let (election, funds) = (npcs[&7], npcs[&8]);
+    for bot in [&mut alice, &mut bobby, &mut daisy] {
+        open(bot, election, p::RulerWindow::Election).await;
+    }
+    assert!(gm_reply(&mut gm, "ruler set 1 Daisy").await.ok);
+    impeach(&mut alice, Some(election), Impeach::Propose, None, Code::Ok).await;
+    impeach(&mut alice, None, Impeach::SenateVote, Some(true), Code::Ok).await;
+    let opened = impeach(&mut bobby, None, Impeach::SenateVote, Some(true), Code::Ok).await;
+    assert_eq!(opened.phase, Some(p::ImpeachPhase::Public));
+    for (bot, vote) in [(&mut alice, true), (&mut bobby, false)] {
+        impeach(bot, Some(election), Impeach::PublicVote, Some(vote), Code::Ok).await;
+    }
+    clock.set(NOW + HOUR);
+    social.war_tick().await.unwrap();
+    impeach(
+        &mut alice,
+        Some(election),
+        Impeach::Status,
+        None,
+        Code::NotInProgress,
+    )
+    .await;
+    assert!(open(&mut daisy, funds, p::RulerWindow::Treasury).await.is_ruler);
+    social.world.harness.shutdown().await.unwrap();
+}
+
+/// WAR-091: a scheduled election nobody looked at before its vote opened is found by the first
+/// request during the vote: it is open, with its own start, and its nomination is over
+/// (`not_open` to nominate, turn down or post a plan).
+#[tokio::test]
+async fn war_091_an_election_first_seen_during_its_vote_is_open() {
+    let _timed = Timed::start("war_091_first_seen");
+    let players: [Player; 4] = [("Alice", 1, 1), ("Bobby", 1, 1), ("Cedar", 1, 1), ("Admin", 1, 1)];
+    let (social, clock) = launch(&players, |_, _| ()).await;
+    let (mut alice, _, npcs) = enter(&social, 0).await;
+    let election = npcs[&7];
+    open(&mut alice, election, p::RulerWindow::Election).await;
+    let starts = NOW + 7 * 24 * HOUR;
+    clock.set(starts + HOUR / 2);
+    let schedule = elect(&mut alice, election, Election::Schedule, None, None, Code::Ok).await;
+    assert_eq!(
+        (schedule.phase, schedule.starts),
+        (Some(p::ElectionPhase::Election), Some(starts as u64))
+    );
+    for (op, name, text) in [
+        (Election::Nominate, Some("Alice"), None),
+        (Election::TurnDown, None, None),
+        (Election::PostPlan, None, Some("Plan")),
+    ] {
+        elect(&mut alice, election, op, name, text, Code::NotOpen).await;
+    }
+    social.world.harness.shutdown().await.unwrap();
+}
+
+/// WAR-092, WAR-073: when the public vote removes the ruler, the removed ruler's standing is sent
+/// again, now without the ruler's title.
+#[tokio::test]
+async fn war_073_092_an_impeached_ruler_loses_the_title_at_once() {
+    let _timed = Timed::start("war_092_removed");
+    let players: [Player; 5] = [
+        ("Alice", 1, 1),
+        ("Bobby", 1, 1),
+        ("Cedar", 1, 1),
+        ("Daisy", 1, 1),
+        ("Admin", 1, 1),
+    ];
+    let (social, clock) = launch(&players, |_, _| ()).await;
+    let (mut gm, _, _) = enter(&social, 4).await;
+    let (mut alice, _, npcs) = enter(&social, 0).await;
+    let (mut bobby, _, _) = enter(&social, 1).await;
+    let (mut daisy, daisy_entity, _) = enter(&social, 3).await;
+    let election = npcs[&7];
+    for bot in [&mut alice, &mut bobby] {
+        open(bot, election, p::RulerWindow::Election).await;
+    }
+    let titled = move |title: u16| move |m: &S| matches!(m, S::EntityStanding(row) if row.id == daisy_entity && row.standing.title == title);
+    assert!(gm_reply(&mut gm, "ruler set 1 Daisy").await.ok);
+    next(&mut daisy, titled(9)).await;
+    impeach(&mut alice, Some(election), Impeach::Propose, None, Code::Ok).await;
+    for bot in [&mut alice, &mut bobby] {
+        impeach(bot, None, Impeach::SenateVote, Some(true), Code::Ok).await;
+    }
+    for bot in [&mut alice, &mut bobby] {
+        impeach(bot, Some(election), Impeach::PublicVote, Some(true), Code::Ok).await;
+    }
+    clock.set(NOW + HOUR);
+    social.war_tick().await.unwrap();
+    next(&mut daisy, titled(0)).await;
+    social.world.harness.shutdown().await.unwrap();
+}
+
+/// WAR-092: the blackout before the next election ignores an election already over: right after
+/// an election ends, with the next one seven days away, a proposal is accepted.
+#[tokio::test]
+async fn war_092_a_finished_election_does_not_start_the_blackout() {
+    let _timed = Timed::start("war_092_finished");
+    let players: [Player; 4] = [("Alice", 1, 1), ("Bobby", 1, 1), ("Cedar", 1, 1), ("Admin", 1, 1)];
+    let (social, _clock) = launch(&players, |_, _| ()).await;
+    let (mut gm, _, _) = enter(&social, 3).await;
+    let (mut bobby, _, npcs) = enter(&social, 1).await;
+    let election = npcs[&7];
+    open(&mut bobby, election, p::RulerWindow::Election).await;
+    assert!(gm_reply(&mut gm, "ruler set 1 Cedar").await.ok);
+    for line in ["election start 1", "election end 1", "election end 1"] {
+        assert!(gm_reply(&mut gm, line).await.ok, "{line}");
+    }
+    impeach(&mut bobby, Some(election), Impeach::Propose, None, Code::Ok).await;
+    social.world.harness.shutdown().await.unwrap();
+}
+
+/// WAR-092: with a scripted `senator` rule the senate is every character of the nation the rule
+/// names, not the ranked chiefs: here two of three chiefs, so one vote is half the senate and
+/// opens the public vote; a character of another nation the rule names is not a senator (with
+/// it the senate would be three and one vote too few).
+#[tokio::test]
+async fn war_092_a_scripted_senate_is_the_nation_characters_the_rule_names() {
+    let _timed = Timed::start("war_092_scripted");
+    let players: [Player; 5] = [
+        ("Alice", 1, 1),
+        ("Bobby", 1, 1),
+        ("Cedar", 1, 1),
+        ("Enemy", 2, 1),
+        ("Admin", 1, 1),
+    ];
+    let content = content().rules(
+        "return { senator = function(character) return character.name == \"Alice\" or character.name == \"Bobby\" or character.name == \"Enemy\" end }",
+    );
+    let (social, _clock) = launch_content(content, &players, |_, _| (), |_, _| ()).await;
+    let (mut gm, _, _) = enter(&social, 4).await;
+    let (mut alice, _, npcs) = enter(&social, 0).await;
+    let election = npcs[&7];
+    open(&mut alice, election, p::RulerWindow::Election).await;
+    assert!(gm_reply(&mut gm, "ruler set 1 Cedar").await.ok);
+    impeach(&mut alice, Some(election), Impeach::Propose, None, Code::Ok).await;
+    let voted = impeach(&mut alice, None, Impeach::SenateVote, Some(true), Code::Ok).await;
+    assert_eq!(voted.phase, Some(p::ImpeachPhase::Public));
     social.world.harness.shutdown().await.unwrap();
 }
 
@@ -829,6 +1318,58 @@ async fn king(bot: &mut Bot, request: p::RulerCommand, code: Code) {
         unreachable!()
     };
     assert_eq!(reply.code, code, "{command:?}: {reply:?}");
+}
+
+/// WAR-093: royal weather lasts `weather_minutes`: the war tick keeps it until then (another
+/// weather is `already`) and ends it at its end (another is accepted).
+#[tokio::test]
+async fn war_093_royal_weather_lasts_until_its_end() {
+    use p::RulerCommandKind as King;
+    let _timed = Timed::start("war_093_weather");
+    let players: [Player; 4] = [("Alice", 1, 1), ("Bobby", 1, 1), ("Cedar", 1, 1), ("Admin", 1, 1)];
+    let (social, clock) = launch_content(
+        content(),
+        &players,
+        |_, _| (),
+        |db, ids| {
+            use cs_storage::rulers::{Change, Nation, NationRows, Request};
+            use cs_storage::world::WorldRequest;
+            let nation = Nation {
+                ruler: Some(ids[0]),
+                treasury: 900,
+                term_started: NOW,
+                ..Nation::default()
+            };
+            db.world_request(&WorldRequest::Rulers(Request::Commit(
+                WORLD,
+                Box::new(Change {
+                    nation: Some((
+                        1,
+                        NationRows {
+                            nation,
+                            ..NationRows::default()
+                        },
+                    )),
+                    ..Change::default()
+                }),
+            )))
+            .unwrap();
+        },
+    )
+    .await;
+    let (mut alice, _, _) = enter(&social, 0).await;
+    let rain = || p::RulerCommand {
+        weather: Some(7),
+        ..order(King::Weather)
+    };
+    king(&mut alice, rain(), Code::Ok).await;
+    social.war_tick().await.unwrap();
+    king(&mut alice, rain(), Code::Already).await;
+    // `weather_minutes` (1) later it is over.
+    clock.set(NOW + 60);
+    social.war_tick().await.unwrap();
+    king(&mut alice, rain(), Code::Ok).await;
+    social.world.harness.shutdown().await.unwrap();
 }
 
 /// WAR-093: only the ruler commands (`not_ruler`). Each command's own fields must be given and in

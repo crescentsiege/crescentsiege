@@ -316,3 +316,85 @@ fn css_090_clan_and_clan_member_rankings() {
     };
     assert_eq!((clan_of("Ann"), clan_of("Cid")), (1, 2));
 }
+
+/// Stores a closed instance of `war` opened at `opened` with its result and `tallies` as
+/// `(character, nation, kills, points)`.
+fn close_war(db: &SqliteStorage, war: u16, opened: i64, tallies: &[(CharId, u8, u32, i64)]) {
+    let tallies = tallies
+        .iter()
+        .map(|&(character, nation, kills, points)| {
+            (
+                character,
+                crate::WarTally {
+                    nation,
+                    kills,
+                    deaths: 0,
+                    points,
+                    seconds: 60,
+                },
+            )
+        })
+        .collect();
+    db.commit_war(&crate::WarCommit {
+        world: WORLD,
+        instance: crate::WarInstance {
+            war,
+            state: crate::WarPhase::Closed,
+            opened,
+            scheduled_end: None,
+            closing_started: None,
+            next_step: 0,
+            winner: None,
+            counts: BTreeMap::new(),
+            owners: BTreeMap::new(),
+            captures: BTreeMap::new(),
+            tallies,
+            progress: crate::WarProgress::default(),
+        },
+        result: Some(crate::WarResult {
+            closed: opened + 60,
+            cleared: false,
+            scores: BTreeMap::new(),
+            top_three: BTreeMap::new(),
+        }),
+        payout: None,
+        results_kept: 3,
+    })
+    .unwrap();
+}
+
+/// CSS-090, WAR-072: a character ranking scored by a war's kills or points reads the tallies of
+/// that war's latest stored result (not an older one, not another war's); the tiebreak may be the
+/// other value, and a character without a tally scores 0.
+#[test]
+fn css_090_war_072_rankings_score_the_latest_result_of_their_war() {
+    let Seeded { db, ids } = seeded();
+    close_war(&db, 7, NOW - 900, &[(ids["Dot"], 1, 90, 900)]);
+    close_war(
+        &db,
+        7,
+        NOW - 500,
+        &[
+            (ids["Ann"], 1, 2, 70),
+            (ids["Ben"], 1, 5, 10),
+            (ids["Cid"], 2, 5, 40),
+        ],
+    );
+    close_war(&db, 8, NOW - 100, &[(ids["Ann"], 1, 80, 800)]);
+    let kills = Definition {
+        tiebreak: Some(Metric::WarPoints(7)),
+        ..definition(Subject::Character, Metric::WarKills(7))
+    };
+    assert_eq!(
+        rows(&compute(&db, kills, BTreeMap::new(), BTreeMap::new()))[&0],
+        named(&[("Cid", 1, 5, 0), ("Ben", 2, 5, 0), ("Ann", 3, 2, 0)])
+    );
+    let points = Definition {
+        tiebreak: Some(Metric::WarKills(7)),
+        ..definition(Subject::Character, Metric::WarPoints(7))
+    };
+    assert_eq!(
+        rows(&compute(&db, points, BTreeMap::new(), BTreeMap::new()))[&0],
+        named(&[("Ann", 1, 70, 0), ("Cid", 2, 40, 0), ("Ben", 3, 10, 0)])
+    );
+}

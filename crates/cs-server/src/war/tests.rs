@@ -111,7 +111,8 @@ fn war_034_war_121_closing_commander_view_stays_set_until_demotion() {
 }
 
 /// WAR-062, TST-007: under a stepped war clock, the seconds a character spends in the war's
-/// zones follow that clock's steps, never the time the process takes between them.
+/// zones follow that clock's steps, never the time the process takes between them. A departure
+/// and a periodic accrual of a second or more credit them and mark the war for saving.
 #[cfg(feature = "test-hooks")]
 #[tokio::test(start_paused = true)]
 async fn war_062_participation_seconds_follow_the_war_clock() {
@@ -126,7 +127,18 @@ async fn war_062_participation_seconds_follow_the_war_clock() {
         [1],
     );
     let world = &wars.worlds[&1];
-    world.state().set_instance(instance(WarPhase::Open));
+    // A veteran's tally from before (a restart, say) is where its time goes on from.
+    let veteran = CharId(7);
+    let mut row = instance(WarPhase::Open);
+    row.tallies.insert(
+        veteran,
+        cs_storage::WarTally {
+            nation: 1,
+            seconds: 10,
+            ..Default::default()
+        },
+    );
+    world.state().set_instance(row);
     let (visitor, fighter) = (CharId(5), CharId(6));
     let seconds = |id| {
         world
@@ -138,6 +150,7 @@ async fn war_062_participation_seconds_follow_the_war_clock() {
 
     wars.war_present(1, 2, visitor, 1);
     wars.war_present(1, 3, fighter, 2);
+    wars.war_present(1, 3, veteran, 1);
     tokio::time::advance(std::time::Duration::from_secs(30)).await;
     wars.war_departed(1, 2, visitor);
     assert_eq!(seconds(visitor), None, "process time alone is no participation");
@@ -146,6 +159,22 @@ async fn war_062_participation_seconds_follow_the_war_clock() {
     tokio::time::advance(std::time::Duration::from_secs(30)).await;
     wars.accrue_time(world, 7, wars.instant(), true);
     assert_eq!(seconds(fighter), Some(4));
+
+    // A departure credits the time since arrival, and a periodic accrual a second or more;
+    // each marks the war for saving.
+    wars.war_present(1, 2, visitor, 1);
+    clock.set(1_006);
+    let saved = |credit: &dyn Fn()| {
+        world.state().dirty.clear();
+        credit();
+        world.state().dirty.contains(&7)
+    };
+    assert!(saved(&|| wars.war_departed(1, 2, visitor)));
+    assert_eq!(seconds(visitor), Some(2));
+    assert!(saved(&|| wars.accrue_time(world, 7, wars.instant(), false)));
+    assert_eq!(seconds(fighter), Some(6));
+    wars.war_departed(1, 3, veteran);
+    assert_eq!(seconds(veteran), Some(16));
 }
 
 /// A world-1 runtime with event war 7 and a stepped war clock at 1,000 s.
@@ -283,6 +312,59 @@ fn t_war_03_leaving_timer_zones_clears_the_slot() {
     assert!(wars.on_zone_departure(1, 3, 1, send));
     assert!(matches!(sent.borrow().as_slice(),
         [cs_proto::ServerMessage::Timer(timer)] if timer.slot == 0 && timer.kind == 0));
+}
+
+/// WAR-080, WKC-065: a player leaving an event war's zones gets an empty `EventMarks`, which
+/// clears its marks (with the timer slot), and one moving between the war's zones keeps them.
+#[test]
+fn war_080_leaving_the_war_zones_clears_the_event_marks() {
+    let wars = wars(Data {
+        definitions: BTreeMap::from([(7, definition())]),
+        ..Data::default()
+    });
+    {
+        let mut state = wars.worlds[&1].state();
+        state.set_instance(instance(WarPhase::Open));
+        state.event_marks.insert(
+            7,
+            cs_proto::EventMarks {
+                war: 7,
+                npcs: vec![47],
+                player: Some(57),
+            },
+        );
+    }
+    let sent = std::cell::RefCell::new(Vec::new());
+    let send = |message| {
+        sent.borrow_mut().push(message);
+        true
+    };
+    assert!(wars.on_zone_departure(1, 2, 3, send));
+    assert!(sent.borrow().is_empty());
+    assert!(wars.on_zone_departure(1, 3, 1, send));
+    assert!(matches!(sent.borrow().as_slice(),
+        [cs_proto::ServerMessage::EventMarks(marks), cs_proto::ServerMessage::Timer(timer)]
+            if marks.war == 7 && marks.npcs.is_empty() && marks.player.is_none() && timer.kind == 0));
+}
+
+/// WAR-011: a war with no end (`war open <war> 0`) never sent its timer, so a player leaving the
+/// timer's zones gets no cleared slot.
+#[test]
+fn war_011_leaving_the_zones_of_a_war_without_an_end_clears_no_timer() {
+    let wars = wars(Data {
+        definitions: BTreeMap::from([(7, definition())]),
+        ..Data::default()
+    });
+    let mut endless = instance(WarPhase::Open);
+    endless.scheduled_end = None;
+    wars.worlds[&1].state().set_instance(endless);
+    let sent = std::cell::RefCell::new(Vec::new());
+    let send = |message| {
+        sent.borrow_mut().push(message);
+        true
+    };
+    assert!(wars.on_zone_departure(1, 3, 1, send));
+    assert!(sent.borrow().is_empty(), "{:?}", sent.borrow());
 }
 
 #[test]

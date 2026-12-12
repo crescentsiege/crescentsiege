@@ -1,9 +1,12 @@
 //! Window lifecycle, focus and pointer routing (UIS-020 to UIS-028).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::Arc,
+};
 
 use cs_formats::layout::{
-    Layout, Rect, TextValue, WindowStyle,
+    Layout, LayoutNode, Rect, TextValue, WindowStyle,
     registry::{self, Placement, SlideEdge, Window, WindowRegistry},
 };
 
@@ -19,6 +22,53 @@ use crate::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WindowId(u64);
+
+/// Runs on every window tree the manager builds from a layout, with what it was built from ([BuiltFrom]), before
+/// any behaviour can see the tree: at creation, and again whenever a nation, width or layout change rebuilds it. The
+/// caller uses it to apply rules that hold from the start, such as UIS-023's blank run-time text.
+#[derive(Clone)]
+pub struct TreeBuilt(Arc<TreeHook>);
+
+type TreeHook = dyn Fn(&BuiltFrom<'_>, &mut UiTree) + Send + Sync;
+
+impl TreeBuilt {
+    pub fn new(hook: impl Fn(&BuiltFrom<'_>, &mut UiTree) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(hook))
+    }
+}
+
+/// What a [TreeBuilt] hook's tree was built from.
+#[derive(Debug, Clone, Copy)]
+pub struct BuiltFrom<'a> {
+    /// The window's registry name (a template's name for its copies).
+    pub window: &'a str,
+    /// The layout root the tree was built from.
+    pub layout: &'a LayoutNode,
+    /// The copy's children were built in reverse order (UIS-028).
+    reversed: bool,
+}
+
+impl BuiltFrom<'_> {
+    /// The node built from the layout node at `path`, the child indices from the layout root in layout order.
+    #[must_use]
+    pub fn node(&self, tree: &UiTree, path: &[usize]) -> Option<NodeId> {
+        path.iter().try_fold(tree.root()?, |parent, &index| {
+            let children = tree.node(parent)?.children();
+            let index = if self.reversed {
+                children.len().checked_sub(index.checked_add(1)?)?
+            } else {
+                index
+            };
+            children.get(index).copied()
+        })
+    }
+}
+
+impl std::fmt::Debug for TreeBuilt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TreeBuilt")
+    }
+}
 
 /// The per-character window state passed to and from the settings store (UIS-026, SET-015).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,6 +290,7 @@ pub struct WindowManager {
     viewport: [u32; 2],
     scale: UiScale,
     copy_reverses_children: bool,
+    tree_built: Option<TreeBuilt>,
     next_id: u64,
     instances: HashMap<WindowId, UiWindow>,
     named: HashMap<String, WindowId>,
@@ -264,6 +315,7 @@ impl WindowManager {
             viewport,
             scale,
             copy_reverses_children: false,
+            tree_built: None,
             next_id: 0,
             instances: HashMap::new(),
             named: HashMap::new(),
@@ -280,6 +332,13 @@ impl WindowManager {
     #[must_use]
     pub fn with_copy_reverses_children(mut self, enabled: bool) -> Self {
         self.copy_reverses_children = enabled;
+        self
+    }
+
+    /// Installs the hook run on each tree built from now on ([TreeBuilt]).
+    #[must_use]
+    pub fn with_tree_built(mut self, hook: TreeBuilt) -> Self {
+        self.tree_built = Some(hook);
         self
     }
 
@@ -415,7 +474,7 @@ impl WindowManager {
     fn new_instance(&mut self, name: &str, nation: u32, is_copy: bool) -> WindowId {
         let definition = self.definition(name);
         let layout_asset = self.asset(&definition, nation);
-        let (tree, layout_styles) = self.build_tree(layout_asset.as_deref(), is_copy, nation);
+        let (tree, layout_styles) = self.build_tree(name, layout_asset.as_deref(), is_copy, nation);
         let rect = self.placement_for(name, nation, true);
         let id = WindowId(self.next_id);
         self.next_id += 1;
@@ -464,7 +523,13 @@ impl WindowManager {
         select_layout(definition, width, nation).map(str::to_owned)
     }
 
-    fn build_tree(&self, asset: Option<&str>, is_copy: bool, nation: u32) -> (UiTree, Vec<WindowStyle>) {
+    fn build_tree(
+        &self,
+        name: &str,
+        asset: Option<&str>,
+        is_copy: bool,
+        nation: u32,
+    ) -> (UiTree, Vec<WindowStyle>) {
         use cs_formats::layout::NodeKind::Window;
 
         let mut tree = UiTree::empty(self.scale);
@@ -478,9 +543,18 @@ impl WindowManager {
             Window { styles } => styles.clone(),
             _ => Vec::new(),
         };
-        let root = tree.add(&layout.root, None, [0, 0], is_copy && self.copy_reverses_children);
+        let reversed = is_copy && self.copy_reverses_children;
+        let root = tree.add(&layout.root, None, [0, 0], reversed);
         // The manager owns root visibility. Descendants keep their authored visibility.
         tree.set_hidden(root, false);
+        if let Some(TreeBuilt(hook)) = &self.tree_built {
+            let from = BuiltFrom {
+                window: name,
+                layout: &layout.root,
+                reversed,
+            };
+            hook(&from, &mut tree);
+        }
         (tree, styles)
     }
 
@@ -537,7 +611,7 @@ impl WindowManager {
         let [width, _] = self.viewport;
         let asset = select_layout(definition, width, nation)?;
         self.layout(asset)?;
-        let (mut tree, _) = self.build_tree(Some(asset), false, nation);
+        let (mut tree, _) = self.build_tree(name, Some(asset), false, nation);
         let scale = LayoutScale::for_window(&definition.place, self.scale, tree.design_size, self.viewport);
         tree.place(self.placement_for(name, nation, false), scale);
         Some((asset, tree))
@@ -625,7 +699,7 @@ impl WindowManager {
         let rect = self.placement_for(&window.name, nation, true);
         let asset = self.asset(&window.definition, nation);
         let replacement = (force || asset != window.layout_asset)
-            .then(|| self.build_tree(asset.as_deref(), window.is_copy, nation));
+            .then(|| self.build_tree(&window.name, asset.as_deref(), window.is_copy, nation));
         let scale = self.scale;
         let dimensions = self.viewport;
         let viewport = viewport_rect(dimensions);
@@ -1736,9 +1810,9 @@ fn tick_slide(window: &mut UiWindow, viewport: Rect, dt: f64) {
 
 impl WindowManager {
     pub(crate) fn message_tree(&self, nation: u32) -> UiTree {
-        let definition = self.definition("message_box");
+        let definition = self.definition(crate::message_box::WINDOW);
         let asset = self.asset(&definition, nation);
-        let (mut tree, _) = self.build_tree(asset.as_deref(), false, nation);
+        let (mut tree, _) = self.build_tree(crate::message_box::WINDOW, asset.as_deref(), false, nation);
         self.centre_message(&mut tree);
         tree
     }
@@ -1779,6 +1853,104 @@ mod tests {
         .unwrap();
         let encoded = layout::write(&layout).unwrap();
         windows.insert_layout(asset.into(), layout::read(encoded.as_bytes()).unwrap());
+    }
+
+    #[test]
+    fn uis_023_tree_built_hook_sees_every_new_tree_before_behaviours() {
+        let registry = registry::read(
+            b"[panel]\nlayout = { 1 = 'ui/first.cslayout', 2 = 'ui/second.cslayout' }\n[copy]\nlayout = 'ui/first.cslayout'\ntemplate = true",
+        )
+        .unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let mut windows = WindowManager::new(registry, [400, 200], UiScale::default())
+            .unwrap()
+            .with_tree_built(TreeBuilt::new(move |from, tree| {
+                let handle = tree.find(["handle"]);
+                if let Some(node) = handle.and_then(|id| tree.node_mut(id)) {
+                    node.text = Some(String::new());
+                }
+                log.lock().unwrap().push((from.window.to_owned(), tree.nation()));
+            }));
+        insert_panel(&mut windows, "ui/first.cslayout", [0, 0, 100, 40]);
+        insert_panel(&mut windows, "ui/second.cslayout", [0, 0, 120, 40]);
+        let id = windows.create("panel", 1).unwrap();
+        windows.instantiate("copy", 1).unwrap();
+        let handle = |windows: &WindowManager| {
+            let tree = &windows.window(id).unwrap().tree;
+            tree.node(tree.find(["handle"]).unwrap()).unwrap().text.clone()
+        };
+        assert_eq!(handle(&windows).as_deref(), Some(""));
+        let tree = &mut windows.window_mut(id).unwrap().tree;
+        let node = tree.find(["handle"]).unwrap();
+        tree.node_mut(node).unwrap().text = Some("set".into());
+        assert_eq!(handle(&windows).as_deref(), Some("set"));
+        // A rebuilt tree starts blank again, as a new tree would.
+        windows.set_nation(id, 2);
+        assert_eq!(handle(&windows).as_deref(), Some(""));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                ("panel".to_owned(), Some(1)),
+                ("copy".to_owned(), Some(1)),
+                ("panel".to_owned(), Some(2)),
+            ]
+        );
+    }
+
+    #[test]
+    fn uis_023_built_from_finds_layout_paths_in_ordinary_and_reversed_trees() {
+        let registry = registry::read(
+            b"[panel]\nlayout = 'ui/pair.cslayout'\n[copy]\nlayout = 'ui/pair.cslayout'\ntemplate = true",
+        )
+        .unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let mut windows = WindowManager::new(registry, [400, 200], UiScale::default())
+            .unwrap()
+            .with_copy_reverses_children(true)
+            .with_tree_built(TreeBuilt::new(move |from, tree| {
+                let ids: Vec<_> = [&[0, 1][..], &[1], &[0, 0], &[2]]
+                    .into_iter()
+                    .map(|path| {
+                        let layout = path
+                            .iter()
+                            .try_fold(from.layout, |node, &index| node.children.get(index))
+                            .map(|node| node.id.clone());
+                        let live = from
+                            .node(tree, path)
+                            .and_then(|id| tree.node(id))
+                            .map(|node| node.control_id.clone());
+                        (layout, live)
+                    })
+                    .collect();
+                log.lock().unwrap().push((from.window.to_owned(), ids));
+            }));
+        let layout = layout::read(
+            b"format = 1\ndesign_size = [400, 200]\n[root]\nkind = 'window'\nrect = [0, 0, 100, 40]\n\
+              [[root.children]]\nkind = 'window'\nid = 'left'\nrect = [0, 0, 50, 40]\n\
+              [[root.children.children]]\nkind = 'window'\nid = 'left_a'\nrect = [0, 0, 10, 10]\n\
+              [[root.children.children]]\nkind = 'window'\nid = 'left_b'\nrect = [10, 0, 20, 10]\n\
+              [[root.children]]\nkind = 'window'\nid = 'right'\nrect = [50, 0, 100, 40]\n",
+        )
+        .unwrap();
+        windows.insert_layout("ui/pair.cslayout".into(), layout);
+        windows.create("panel", 1).unwrap();
+        windows.instantiate("copy", 1).unwrap();
+        let some = |id: &str| Some(id.to_owned());
+        let expected = vec![
+            (some("left_b"), some("left_b")),
+            (some("right"), some("right")),
+            (some("left_a"), some("left_a")),
+            (None, None),
+        ];
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                ("panel".to_owned(), expected.clone()),
+                ("copy".to_owned(), expected)
+            ]
+        );
     }
 
     #[test]

@@ -974,6 +974,7 @@ cmd.list = [
             companion: None,
             reach_radius: None,
             arrival: None,
+            npc_type: None,
         };
         let mut session = Session::new(&source, script([box_message(SystemMessageStyle::Box), spawn]));
         trigger(&mut session, 0);
@@ -1181,6 +1182,7 @@ fn t_hud_10_npc_shouts_follow_spawn_and_life() {
         companion: None,
         reach_radius: None,
         arrival: None,
+        npc_type: None,
     };
     let mut session = Session::new(
         &source,

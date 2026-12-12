@@ -26,6 +26,8 @@ mod progress;
 mod records;
 #[path = "familiars/requests.rs"]
 mod requests;
+#[path = "familiars/seed.rs"]
+mod seed;
 
 const KINDS: &str = "
 [[row]]
@@ -94,17 +96,10 @@ fn record(serial: u64, name: &str, holder: CharId, has_contents: bool) -> Famili
     }
 }
 
-/// ISV-019: a familiar item whose familiar places hold an item may not be destroyed, dropped,
-/// stored, sold or offered in a trade: `not_allowed` with detail `familiars.not_empty`, and
-/// nothing changes. A familiar item with empty places is not held back.
-///
-/// The familiar's record and the contents of its places are written through the storage task
-/// as the server writes them; the server reads them at zone entry.
-#[tokio::test]
-async fn isv_019_familiar_item_with_contents_is_not_destroyed_dropped_stored_sold_or_traded() {
-    let _timed = Timed::start("familiar_items");
+/// A world with familiars and a shop NPC (template 8, shop 1) beside the start point.
+async fn familiar_shop_world() -> World {
     let manifest = manifest(&["looks", "items", "companions"]);
-    let world = World::start(&[
+    World::start(&[
         ("profile/profile.toml", &manifest),
         ("profile/items.toml", "[ground]\nplayer_drop = true\n"),
         (
@@ -132,7 +127,19 @@ async fn isv_019_familiar_item_with_contents_is_not_destroyed_dropped_stored_sol
             "format=1\nstart={position=[6.0, 0.0, 4.0], heading=0.0}\n[[spawn]]\ntemplate=8\nposition=[7.0, 0.0, 4.0]\nheading=0.0\n",
         ),
     ])
-    .await;
+    .await
+}
+
+/// ISV-019: a familiar item whose familiar places hold an item may not be destroyed, dropped,
+/// stored, sold or offered in a trade: `not_allowed` with detail `familiars.not_empty`, and
+/// nothing changes. A familiar item with empty places is not held back.
+///
+/// The familiar's record and the contents of its places are written through the storage task
+/// as the server writes them; the server reads them at zone entry.
+#[tokio::test]
+async fn isv_019_familiar_item_with_contents_is_not_destroyed_dropped_stored_sold_or_traded() {
+    let _timed = Timed::start("familiar_items");
+    let world = familiar_shop_world().await;
     const FULL: u64 = 901;
     const EMPTY: u64 = 902;
     let account = world.account("Keeper", GmLevel::Player).await;
@@ -257,5 +264,77 @@ async fn isv_019_familiar_item_with_contents_is_not_destroyed_dropped_stored_sol
         .map(|slot| (slot.place.area, slot.place.index, slot.item.serial))
         .collect();
     assert_eq!(bag, [(1, 0, FULL)]);
+    world.end().await;
+}
+
+/// ISV-063, FMS-011 and FMS-012: selling an empty familiar item removes its familiar record (written
+/// with the sale, then `FamiliarRecords` naming it removed); selling a whole stack of another
+/// item touches no record.
+#[tokio::test]
+async fn isv_063_fms_011_012_a_sold_familiar_item_takes_its_record_and_another_sale_none() {
+    let _timed = Timed::start("familiar_sale");
+    let world = familiar_shop_world().await;
+    const SOLD: u64 = 905;
+    const SUPPLY: u64 = 906;
+    let id = world
+        .player(Seed::new(
+            "Seller",
+            vec![instance(1, 0, SOLD, 600, 1), instance(1, 1, SUPPLY, 604, 3)],
+        ))
+        .await;
+    world
+        .storage()
+        .write_familiar(FamiliarWrite {
+            record: record(SOLD, "Sold", id, false),
+            unique_name: true,
+            places: Some(Vec::new()),
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let (mut bot, _, entry) = world.join("Seller", id).await;
+    let shop = entry.npcs().find(|npc| npc.template == 8).unwrap().id;
+    world.storage_barrier().await;
+    bot.send(ClientMessage::Interact(Interact { target: shop }))
+        .unwrap();
+    message(&mut bot, |message| {
+        matches!(message, ServerMessage::ShopOpen(_)).then_some(())
+    })
+    .await;
+    let sell = |seq, index, serial, count| {
+        ClientMessage::ShopSell(ShopSell {
+            seq,
+            npc: shop,
+            at: pos((1, index)),
+            serial,
+            count,
+            price: 0,
+        })
+    };
+    bot.send(sell(1, 0, SOLD, 1)).unwrap();
+    let removed = message(&mut bot, |message| match message {
+        ServerMessage::FamiliarRecords(records) => Some(records.removed),
+        _ => None,
+    })
+    .await;
+    assert_eq!(removed, [SOLD]);
+    result(&mut bot, 1, ItemCode::Ok).await;
+    let records = world.storage().load_familiars(id).unwrap().await.unwrap();
+    assert!(records.is_empty(), "{records:?}");
+
+    bot.send(sell(2, 1, SUPPLY, 3)).unwrap();
+    let sold = result(&mut bot, 2, ItemCode::Ok).await;
+    assert!(sold.inventory[0].changes[0].inst.is_none());
+    assert!(
+        !sold
+            .all
+            .iter()
+            .any(|message| matches!(message, ServerMessage::FamiliarRecords(_))),
+        "a plain sale names no record"
+    );
+    session_barrier(&mut bot, |message| {
+        matches!(message, ServerMessage::FamiliarRecords(_))
+    })
+    .await;
     world.end().await;
 }

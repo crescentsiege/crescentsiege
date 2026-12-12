@@ -12,6 +12,9 @@ pub mod preview;
 pub(crate) mod request;
 pub mod service;
 pub mod status;
+
+/// The role prefix of IWN-033 status warning boxes; the row index follows so each box closes on its own answer.
+pub(crate) const STATUS_WARNING_BOX: &str = "iwn.status.warnings";
 pub mod storage;
 pub mod tooltip;
 pub mod trade;

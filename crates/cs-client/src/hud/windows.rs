@@ -131,6 +131,14 @@ impl Windows {
         }
     }
 
+    /// Shows a window its behaviour's state keeps open, unless hide-all hid it and the HUD is still hidden
+    /// (UIS-023): a behaviour that opens it for a new reason uses [Self::show] instead.
+    pub fn show_managed(&self, windows: &mut WindowManager, role: WindowRole) {
+        if let Some(id) = self.id(role).filter(|_| self.has_layout(windows, role)) {
+            windows.show_managed(id);
+        }
+    }
+
     pub fn place_notice_and_target(&self, ui: &mut WindowManager, gap: i32) {
         use WindowRole::{HpBar, TargetBar, TopNotice};
         let width = ui.viewport()[0].min(i32::MAX as u32) as i32;

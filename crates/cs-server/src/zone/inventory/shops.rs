@@ -121,19 +121,13 @@ impl ShopStock {
     }
 }
 
-fn entry_value(shop: &Shop, entry: Listing, for_price: bool) -> Result<Value, ItemCode> {
-    // The Luau ABI uses exactly representable integers; native defaults use the full u64 range.
-    let price = entry
-        .price
-        .map(|price| {
-            if price < cs_script::MAX_SAFE_INTEGER as u64 {
-                Ok(Value::Int(price as i64))
-            } else {
-                Err(ItemCode::Unavailable)
-            }
-        })
-        .transpose()?
-        .unwrap_or(Value::Nil);
+fn entry_value(shop: &Shop, entry: Listing, for_price: bool) -> Value {
+    // ISV-061 (Q-1743): the load drops a table row whose price is above 2^53 − 1, and the rule
+    // host holds a `shop_entries` row to its typed `price` (at most 2^53 − 1), so every listing
+    // price fits a rule's number exactly. The host's own input check refuses anything else.
+    let price = entry.price.map_or(Value::Nil, |price| {
+        Value::Int(i64::try_from(price).unwrap_or(i64::MAX))
+    });
     let mut fields = vec![
         ("shop", Value::Int(shop.id.into())),
         ("item", Value::Int(entry.item.into())),
@@ -146,7 +140,7 @@ fn entry_value(shop: &Shop, entry: Listing, for_price: bool) -> Result<Value, It
     if for_price {
         fields.push(("currency", Value::Int(shop.currency.into())));
     }
-    Ok(Value::record(fields))
+    Value::record(fields)
 }
 
 fn listing(shop: &Shop, value: Value) -> Option<Listing> {
@@ -209,7 +203,7 @@ impl Zone {
             .entries
             .iter()
             .map(|&entry| entry_value(shop, entry, false))
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect();
         let Value::List(entries) = self.shop_rule(
             "shop_entries",
             &[shop_view(shop, Some(entries)), player.inventory_rule_view()],
@@ -275,7 +269,7 @@ impl Zone {
                 &[
                     player.inventory_rule_view(),
                     profile.item_view(item, &initial_item(item, 0)),
-                    entry_value(shop, entry, true)?,
+                    entry_value(shop, entry, true),
                     Value::Int(tax.into()),
                 ],
             );
@@ -812,5 +806,46 @@ mod tests {
         stock.restock(start + Duration::from_secs(10));
         assert_eq!(stock.cell(listing).unwrap().unwrap().left, 4);
         assert_eq!(stock.cell(permanent).unwrap().unwrap().left, 1);
+        // A refill also comes at the first look after its deadline has passed.
+        stock.buy(listing, 3, start + Duration::from_secs(12));
+        stock.restock(start + Duration::from_secs(21));
+        assert_eq!(stock.cell(listing).unwrap().unwrap().left, 1);
+        stock.restock(start + Duration::from_secs(30));
+        assert_eq!(stock.cell(listing).unwrap().unwrap().left, 4);
+    }
+
+    /// ISV-062: rules that add limited listings give a cell the maximum and interval it already
+    /// has; a listing with another maximum, or another interval, is `unavailable`.
+    #[test]
+    fn isv_062_a_limited_cell_refuses_another_maximum_or_interval() {
+        let mut stock = ShopStock::default();
+        let listing = Listing {
+            item: 1,
+            cell: (0, 0),
+            price: None,
+            stock: Some(4),
+            restock: 10,
+        };
+        assert_eq!(stock.cell(listing).unwrap().unwrap().left, 4);
+        for other in [
+            Listing {
+                stock: Some(5),
+                ..listing
+            },
+            Listing {
+                restock: 11,
+                ..listing
+            },
+            Listing {
+                stock: None,
+                ..listing
+            },
+        ] {
+            assert!(
+                matches!(stock.cell(other), Err(ItemCode::Unavailable)),
+                "{other:?}"
+            );
+        }
+        assert_eq!(stock.cell(listing).unwrap().unwrap().left, 4);
     }
 }

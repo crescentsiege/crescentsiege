@@ -231,6 +231,8 @@ async fn fms_012_shared_storage_stall_contents_and_purchase_send_record_first() 
     .unwrap();
     assert_eq!(item_result(&mut a, 1).await.code, ItemCode::Ok);
     logout(&mut a).await;
+    // The server closes the connection before it drops the account (SES-003).
+    crate::login_network::released(&server, "Keeper").await;
 
     let (mut alt, seller, entry) = login(&server, &tls, "Keeper", alternate).await;
     assert!(db.load_familiars(alternate).unwrap().is_empty());

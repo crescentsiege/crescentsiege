@@ -6,7 +6,7 @@ use cs_bot::proto::*;
 use cs_server::server::{CombatTestCommand as Command, CombatTestReply as Reply};
 use cs_storage::GmLevel;
 
-use super::super::{Timed, instance, message};
+use super::super::{Timed, instance, message, session_barrier};
 use super::kit::*;
 
 fn assert_stats(pet: &CompanionInfo, level: u16, hp: u32, attack: u32) {
@@ -129,15 +129,10 @@ hp_cost=128
     .await;
     record(&world, id, 700, 1, "Flint", |_| ()).await;
     let (mut bot, owner_entity, _) = world.join("Keeper", id).await;
-    cast_failure(
-        &mut bot,
-        1,
-        4,
-        None,
-        SkillCode::NotAllowed,
-        Some("familiars.none"),
-    )
-    .await;
+    bot.familiar_cast(skill(1, 4)).unwrap();
+    let refused = failure(&mut bot, 1, SkillCode::NotAllowed, Some("familiars.none")).await;
+    // FMS-052: with none summoned the failure is the owner's own, so `SkillFailed.caster` is absent.
+    assert_eq!(refused.caster, None);
     let pet = summon(&mut bot, 3, 1).await;
     assert_stats(&pet, 1, 100, 12);
     cast_failure(
@@ -372,5 +367,79 @@ async fn fms_013_060_072_kill_share_levels_hunger_distance_decay_and_feeding() {
         (record.level, record.experience, record.satiety),
         (40, 159999, 10000)
     );
+    world.end().await;
+}
+
+/// FMS-013 and FMS-070 with `familiars.flush` 25 s, apart from the satiety minute: progress (the
+/// experience of a kill, `has_contents` false with empty places) is written at 25 s, before any
+/// minute ends; satiety falls once at the end of each summoned minute (60 s and 120 s, not between),
+/// and only a minute's fall sends the owner its record. With its places empty the item stays free
+/// to destroy (ISV-032).
+#[tokio::test]
+async fn fms_013_070_progress_flushes_on_its_own_interval_and_satiety_on_the_minute() {
+    let _timed = Timed::start("fms_013_070_flush");
+    let hz = 10;
+    let world = start_hz(
+        &[
+            ("profile/world/companions.toml", "[familiars]\nflush=25"),
+            ("tables/npc_templates.toml", NPCS),
+            ("tables/npc_combat.toml", COMBAT),
+            (
+                "profile/rules/companion_flush.luau",
+                "return { hit_chance=function() return 'normal' end, damage=function() return {hp=10,mp=0,attacker_hp=0,attacker_mp=0,stun=0} end, experience=function(_, _, entries) return {{player=entries[1].id, amount=650}} end }",
+            ),
+        ],
+        hz,
+    )
+    .await;
+    let hz = u64::from(hz);
+    const SERIAL: u64 = 700;
+    let id = owner(
+        &world,
+        "Keeper",
+        GmLevel::Administrator,
+        holding(vec![worn(SERIAL, 600)]),
+    )
+    .await;
+    record(&world, id, SERIAL, 1, "Penny", |_| ()).await;
+    let (mut bot, entity, _) = world.join("Keeper", id).await;
+    let pet = summon(&mut bot, 3, 1).await;
+    kill_with_credit(&world, entity, 2).await;
+    assert_eq!(progress(&mut bot, pet.id).await.change, 65);
+    ticks(&world, hz * 25 - 1).await;
+    assert_eq!(stored(&world, id).await[0].experience, 0);
+    ticks(&world, 1).await;
+    let flushed = &stored(&world, id).await[0];
+    assert_eq!(
+        (flushed.experience, flushed.satiety, flushed.has_contents),
+        (65, 10_000, false)
+    );
+    session_barrier(&mut bot, |_| false).await;
+    let record_sent = |message: &ServerMessage| {
+        matches!(message, ServerMessage::FamiliarRecords(records)
+            if records.records.iter().any(|record| record.serial == SERIAL))
+    };
+    ticks(&world, hz * 35 - 1).await;
+    session_barrier(&mut bot, record_sent).await;
+    assert!(gm_as(&mut bot, "familiar", true).await.text.contains("100.00%"));
+    ticks(&world, 1).await;
+    message(&mut bot, |message| record_sent(&message).then_some(())).await;
+    assert!(gm_as(&mut bot, "familiar", true).await.text.contains("99.50%"));
+    ticks(&world, hz * 60 - 1).await;
+    assert!(gm_as(&mut bot, "familiar", true).await.text.contains("99.50%"));
+    ticks(&world, 1).await;
+    assert!(gm_as(&mut bot, "familiar", true).await.text.contains("99.00%"));
+    // Each flush kept `has_contents` false (empty places): taken off before the next tick, the
+    // familiar item may be destroyed (ISV-032 refuses only one with contents).
+    move_between(&mut bot, 10, (0, 1), (1, 3), SERIAL, ItemCode::Ok).await;
+    bot.destroy_item(ItemDestroy {
+        seq: 11,
+        at: Pos { area: 1, index: 3 },
+        serial: SERIAL,
+        count: 0,
+    })
+    .unwrap();
+    let destroyed = item_result(&mut bot, 11).await;
+    assert_eq!(destroyed.code, ItemCode::Ok, "{destroyed:?}");
     world.end().await;
 }

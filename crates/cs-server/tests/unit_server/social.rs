@@ -2,7 +2,7 @@
 
 use cs_bot::proto::{
     BlockAdd, BlockRemove, ClanCreate, FriendAdd, FriendRemove, InventoryReason, MailAttachment, MailDelete,
-    MailSend, Pos, SocialAction, SocialCode,
+    MailSend, MailTake, Pos, SocialAction, SocialCode,
 };
 
 use super::*;
@@ -132,12 +132,26 @@ async fn msg_053_054_clan_creation_pays_then_informs_then_answers_once() {
 /// and a plain one at (1, 1); receivers of a one-letter mailbox, nations not crossed, a postage of
 /// 2, money at most 1,000, a 5 s interval, and `mail_allowed` refusing a receiver in zone 2.
 fn mail_content() -> Content {
+    mail_content_with("", "")
+}
+
+/// [`mail_content`] with `extra` lines added to its `[mail]` table and `postage` lines to
+/// `[mail.postage]`.
+fn mail_content_with(extra: &str, postage: &str) -> Content {
+    // `extra` may set its own capacity.
+    let capacity = if extra.contains("capacity") {
+        ""
+    } else {
+        "capacity = 1\n"
+    };
     Content::new()
         .part(
             "social",
-            "[friends]\ninterval = 0\n\
-             [mail]\ncapacity = 1\nmoney_max = 1000\ncross_nation = false\ninterval = 5\n\
-             [mail.postage]\nletter = 2\n",
+            &format!(
+                "[friends]\ninterval = 0\n\
+                 [mail]\n{capacity}money_max = 1000\ncross_nation = false\ninterval = 5\n{extra}\n\
+                 [mail.postage]\nletter = 2\n{postage}"
+            ),
         )
         .rules(
             "return {\n\
@@ -148,7 +162,9 @@ fn mail_content() -> Content {
         .file(
             "tables/items.toml",
             "[[row]]\nid = 501\nname = 'test.letter'\nweight = 1\nstack_max = 20\n\
-             [[row]]\nid = 502\nname = 'test.bound'\nweight = 1\nstack_max = 20\nflags = ['no_trade']\n",
+             [[row]]\nid = 502\nname = 'test.bound'\nweight = 1\nstack_max = 20\nflags = ['no_trade']\n\
+             [[row]]\nid = 503\nname = 'test.parcel'\nweight = 1\nstack_max = 20\n\
+             [[row]]\nid = 504\nname = 'test.anvil'\nweight = 9\nstack_max = 1\n",
         )
 }
 
@@ -235,6 +251,313 @@ async fn css_110_dead_sender_is_refused_dead_before_the_receiver_and_every_other
         assert_eq!(codes, [SocialCode::Dead]);
     }
     drop(a);
+    world.end().await;
+}
+
+/// CSS-110: the bounds are inclusive: a subject of `mail.subject_max` (32) bytes, a text of
+/// `mail.text_max` (512) bytes and money of exactly `mail.money_max` (1,000) are sent.
+#[tokio::test]
+async fn css_110_a_letter_at_every_bound_is_sent() {
+    let _timed = Timed::start("css_110_bounds");
+    let world = World::start(mail_content()).await;
+    let alice = world.player(Seed::new("Alice").money(1_002)).await;
+    world.player(Seed::new("Bobby")).await;
+    let (mut a, a_entity, _) = world.join("Alice", alice).await;
+    let mut send = letter("Bobby", 2);
+    send.subject = "s".repeat(32);
+    send.text = "t".repeat(512);
+    send.money = 1_000;
+    assert_eq!(mail(&world, &mut a, a_entity, send).await, SocialCode::Ok);
+    assert_eq!(world.saved(alice).await.money, 0);
+    drop(a);
+    world.end().await;
+}
+
+/// CSS-110: without a `mail_postage` rule the postage is the largest of `mail.postage.letter`,
+/// `.money` when money is sent and `.item` when an item is attached (2, 3 and 4 here); a
+/// different `postage` is `price_changed`.
+#[tokio::test]
+async fn css_110_default_postage_is_the_largest_part_that_applies() {
+    let _timed = Timed::start("css_110_postage");
+    let world = World::start(mail_content_with("", "money = 3\nitem = 4\n")).await;
+    let alice = world
+        .player(
+            Seed::new("Alice")
+                .money(100)
+                .items(vec![instance(1, 1, (1 << 48) + 7002, 501, 2)]),
+        )
+        .await;
+    for name in ["Bobby", "Carla", "Dania"] {
+        world.player(Seed::new(name)).await;
+    }
+    let (mut a, a_entity, _) = world.join("Alice", alice).await;
+    let attached = Some(MailAttachment {
+        pos: Pos { area: 1, index: 1 },
+        count: 1,
+    });
+    for (to, money, item, postage) in [
+        ("Bobby", 0, None, 2),
+        ("Carla", 10, None, 3),
+        ("Dania", 10, attached, 4),
+    ] {
+        let mut send = letter(to, postage + 1);
+        send.money = money;
+        send.item = item;
+        assert_eq!(
+            mail(&world, &mut a, a_entity, send.clone()).await,
+            SocialCode::PriceChanged,
+            "{send:?}"
+        );
+        send.postage = postage - 1;
+        assert_eq!(
+            mail(&world, &mut a, a_entity, send.clone()).await,
+            SocialCode::PriceChanged,
+            "{send:?}"
+        );
+        send.postage = postage;
+        assert_eq!(
+            mail(&world, &mut a, a_entity, send.clone()).await,
+            SocialCode::Ok,
+            "{send:?}"
+        );
+        world.advance(Duration::from_secs(5)).await.unwrap();
+    }
+    assert_eq!(world.saved(alice).await.money, 100 - 2 - 13 - 14);
+    drop(a);
+    world.end().await;
+}
+
+/// CSS-111, ISV-110: a sent letter logs what left the sender with kind `mail`: the money (to the
+/// receiver) only when money or an item is sent, and the postage (to no one) only when it is not
+/// zero. A plain letter with postage 2 logs just the postage; one with 10 money and postage 3
+/// logs both. Taking logs the money taken (CSS-113) and nothing for a plain letter; the mail
+/// list shows `mail.capacity` (CSS-112).
+#[tokio::test]
+async fn css_111_mail_logs_money_only_when_sent_and_postage_only_when_charged() {
+    let _timed = Timed::start("css_111_mail_log");
+    let work = tempfile::tempdir().unwrap();
+    let db = work.path().join("cs.db");
+    let world = World::start_on_file(mail_content_with("capacity = 3", "money = 3\n"), |_| (), &db).await;
+    let alice = world.player(Seed::new("Alice").money(100)).await;
+    let bobby = world.player(Seed::new("Bobby")).await;
+    let carla = world.player(Seed::new("Carla")).await;
+    let (mut a, a_entity, _) = world.join("Alice", alice).await;
+    let (mut b, b_entity, _) = world.join("Bobby", bobby).await;
+    let (mut c, c_entity, _) = world.join("Carla", carla).await;
+    let rows = || -> Vec<(i64, Option<i64>)> {
+        let sql = rusqlite::Connection::open(&db).unwrap();
+        sql.prepare("SELECT money, to_character FROM item_log WHERE kind = 'mail' ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(
+        mail(&world, &mut a, a_entity, letter("Bobby", 2)).await,
+        SocialCode::Ok
+    );
+    assert_eq!(rows(), [(2, None)]);
+    world.advance(Duration::from_secs(5)).await.unwrap();
+    let mut send = letter("Carla", 3);
+    send.money = 10;
+    assert_eq!(mail(&world, &mut a, a_entity, send).await, SocialCode::Ok);
+    let carla_id = Some(i64::try_from(carla.0).unwrap());
+    assert_eq!(rows(), [(2, None), (10, carla_id), (3, None)]);
+    // Taking logs what the letter held: nothing for the plain letter, the money for Carla's.
+    for (bot, entity) in [(&mut b, b_entity), (&mut c, c_entity)] {
+        bot.mail_list_request().unwrap();
+        let seen = answered(&world, bot, entity, |message| {
+            matches!(message, ServerMessage::MailList(_))
+        })
+        .await;
+        let (id, capacity) = seen
+            .iter()
+            .find_map(|message| match message {
+                ServerMessage::MailList(list) => Some((list.letters[0].id, list.capacity)),
+                _ => None,
+            })
+            .unwrap();
+        // CSS-112: the list carries the mailbox capacity.
+        assert_eq!(capacity, 3);
+        bot.mail_take(MailTake { id }).unwrap();
+        assert_eq!(
+            social_code(&world, bot, entity, SocialAction::MailTake).await,
+            SocialCode::Ok
+        );
+    }
+    assert_eq!(rows(), [(2, None), (10, carla_id), (3, None), (10, carla_id)]);
+    drop((a, b, c));
+    world.end().await;
+}
+
+/// CSS-113: a take that does not fit is refused and leaves the letter: over the carried weight
+/// (3 here) `too_heavy`, money over `inventory.money_max` (1,000) `money_limit`, and no free bag
+/// place `no_space` (checked before the weight); one that fits is taken.
+#[tokio::test]
+async fn css_113_take_refusals_heavy_money_limit_and_no_space() {
+    let _timed = Timed::start("css_113_take_refusals");
+    let areas = "[[row]]\nid=0\nkey='equipment'\nkind='worn'\n[[row]]\nid=1\nkey='bag'\nkind='bag'\nsize=3\n";
+    let world = World::start(
+        mail_content_with("capacity = 5", "")
+            .file("tables/inventory_areas.toml", areas)
+            .part("items", "[inventory]\nmoney_max=1000\ncapacity=3\n"),
+    )
+    .await;
+    let alice = world
+        .player(Seed::new("Alice").money(100).items(vec![
+            instance(1, 0, (1 << 48) + 7101, 504, 1),
+            instance(1, 1, (1 << 48) + 7102, 501, 2),
+            instance(1, 2, (1 << 48) + 7103, 503, 1),
+        ]))
+        .await;
+    let bobby = world
+        .player(Seed::new("Bobby").money(995).items(vec![
+            instance(1, 0, (1 << 48) + 7104, 502, 1),
+            instance(1, 1, (1 << 48) + 7105, 502, 1),
+        ]))
+        .await;
+    let (mut a, a_entity, _) = world.join("Alice", alice).await;
+    let (mut b, b_entity, _) = world.join("Bobby", bobby).await;
+    for (money, index, code) in [
+        (0, Some(0), SocialCode::TooHeavy),
+        (10, None, SocialCode::MoneyLimit),
+        (0, Some(1), SocialCode::Ok),
+        (0, Some(2), SocialCode::NoSpace),
+    ] {
+        let mut send = letter("Bobby", 2);
+        send.money = money;
+        send.item = index.map(|index| MailAttachment {
+            pos: Pos { area: 1, index },
+            count: 1,
+        });
+        assert_eq!(mail(&world, &mut a, a_entity, send).await, SocialCode::Ok);
+        b.mail_list_request().unwrap();
+        let seen = answered(&world, &mut b, b_entity, |message| {
+            matches!(message, ServerMessage::MailList(_))
+        })
+        .await;
+        let id = seen
+            .iter()
+            .find_map(|message| match message {
+                ServerMessage::MailList(list) => Some(list.letters[0].id),
+                _ => None,
+            })
+            .unwrap();
+        b.mail_take(MailTake { id }).unwrap();
+        assert_eq!(
+            social_code(&world, &mut b, b_entity, SocialAction::MailTake).await,
+            code,
+            "{money} {index:?}"
+        );
+        world.advance(Duration::from_secs(5)).await.unwrap();
+    }
+    let saved = world.saved(bobby).await;
+    assert_eq!((saved.money, saved.inventory.len()), (995, 3));
+    drop((a, b));
+    world.end().await;
+}
+
+/// CSS-110: the attached item must be in a bag place the sender may use: one in a locked-out bag is
+/// `stale`; one matching `mail.refuse_items` is `item_not_allowed`, and so is a whole stack whose
+/// removal would strand items (the pouch enabling a non-empty area, ISV-010).
+#[tokio::test]
+async fn css_110_an_item_in_a_locked_bag_or_refused_by_condition_is_not_sent() {
+    let _timed = Timed::start("css_110_item_places");
+    let areas = "[[row]]\nid=0\nkey='equipment'\nkind='worn'\n\
+                 [[row]]\nid=1\nkey='bag'\nkind='bag'\nsize=32\n\
+                 [[row]]\nid=3\nkey='locked'\nkind='bag'\nsize=4\nlocked_out=true\n\
+                 [[row]]\nid=5\nkey='pouch'\nkind='extra'\nsize=2\nenabled_by={area=1, index=2}\n";
+    let world = World::start(
+        mail_content_with("refuse_items = 'number = 503'", "").file("tables/inventory_areas.toml", areas),
+    )
+    .await;
+    let alice = world
+        .player(Seed::new("Alice").money(7).items(vec![
+            instance(3, 0, (1 << 48) + 7003, 501, 2),
+            instance(1, 1, (1 << 48) + 7004, 503, 2),
+            instance(1, 2, (1 << 48) + 7005, 501, 1),
+            instance(5, 0, (1 << 48) + 7006, 501, 1),
+        ]))
+        .await;
+    world.player(Seed::new("Bobby")).await;
+    let (mut a, a_entity, _) = world.join("Alice", alice).await;
+    let mut send = letter("Bobby", 2);
+    for (area, index, code) in [
+        (3, 0, SocialCode::Stale),
+        (1, 1, SocialCode::ItemNotAllowed),
+        (1, 2, SocialCode::ItemNotAllowed),
+    ] {
+        send.item = Some(MailAttachment {
+            pos: Pos { area, index },
+            count: 1,
+        });
+        assert_eq!(mail(&world, &mut a, a_entity, send.clone()).await, code);
+    }
+    drop(a);
+    world.end().await;
+}
+
+/// CSS-110: `mail.dead_can_send` lets a dead sender's letter pass the sender check, before and
+/// after the receiver lookup, and still sends a living sender's letter.
+#[tokio::test]
+async fn css_110_a_dead_sender_may_send_with_dead_can_send() {
+    let _timed = Timed::start("css_110_dead_can_send");
+    let world = World::start(mail_content_with("dead_can_send = true", "")).await;
+    let alice = world.player(Seed::new("Alice").money(7)).await;
+    world.player(Seed::new("Bobby")).await;
+    world.player(Seed::new("Carla")).await;
+    let (mut a, a_entity, _) = world.join("Alice", alice).await;
+    assert_eq!(
+        mail(&world, &mut a, a_entity, letter("Carla", 2)).await,
+        SocialCode::Ok
+    );
+    world.advance(Duration::from_secs(5)).await.unwrap();
+    world.zone(CombatTestCommand::Kill(a_entity)).await;
+    a.mail_send(letter("Bobby", 2)).unwrap();
+    let seen = answered_by(&world, async || session_barrier(&mut a).await, |message| {
+        matches!(message, ServerMessage::SocialResult(result) if result.action == SocialAction::MailSend)
+    })
+    .await;
+    let codes: Vec<_> = seen
+        .iter()
+        .filter_map(|message| match message {
+            ServerMessage::SocialResult(result) if result.action == SocialAction::MailSend => {
+                Some(result.code)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(codes, [SocialCode::Ok]);
+    drop(a);
+    world.end().await;
+}
+
+/// CSS-110: a sender with an open trade is answered `busy`, and its letter is not sent.
+#[tokio::test]
+async fn css_110_a_trading_sender_is_busy() {
+    let _timed = Timed::start("css_110_trading");
+    let world = World::start(mail_content()).await;
+    let alice = world.player(Seed::new("Alice").money(7)).await;
+    let bobby = world.player(Seed::new("Bobby")).await;
+    let (mut a, a_entity, _) = world.join("Alice", alice).await;
+    let (mut b, b_entity, _) = world.join("Bobby", bobby).await;
+    a.ask_trade(b_entity).unwrap();
+    answered(&world, &mut b, b_entity, |message| {
+        matches!(message, ServerMessage::TradeAsked(_))
+    })
+    .await;
+    b.answer_trade(true).unwrap();
+    answered(&world, &mut a, a_entity, |message| {
+        matches!(message, ServerMessage::TradeState(state) if state.state == cs_bot::proto::TradePhase::Open)
+    })
+    .await;
+    assert_eq!(
+        mail(&world, &mut a, a_entity, letter("Bobby", 2)).await,
+        SocialCode::Busy
+    );
+    assert_eq!(world.saved(alice).await.money, 7);
+    drop((a, b));
     world.end().await;
 }
 

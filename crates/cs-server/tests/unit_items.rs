@@ -101,6 +101,20 @@ impl World {
         Self::launch(files, configure, false).await
     }
 
+    /// As [`Self::start`], with `seed` writing the storage before the server loads from it, as a
+    /// replay seeds a start state (REF-020A).
+    async fn start_seeded(
+        files: &[(&str, &str)],
+        seed: impl FnOnce(&cs_storage::SqliteStorage) -> Result<(), cs_storage::StorageError> + Send + 'static,
+    ) -> Self {
+        let release = synthetic_release::build(files);
+        let config = Harness::config(&release.root, REALM).unwrap();
+        Self {
+            harness: Harness::start_seeded(config, seed).await.unwrap(),
+            _release: release,
+        }
+    }
+
     /// As [`Self::start_with`], on an in-memory database that [`Self::restart`] keeps.
     async fn start_restartable_with(
         files: &[(&str, &str)],
@@ -199,6 +213,30 @@ impl World {
         let entered = bot.select_character(character.0).await.unwrap();
         let entry = bot.zone_ready(entered.zone).await.unwrap();
         (bot, entered.entity, entry)
+    }
+
+    /// Resolves once the server has released `account`: its last session's final save and
+    /// transport teardown have finished. A client hears its departure (`CompanionGone`,
+    /// `Disconnect`) before then, and a `Login` while that save runs is answered
+    /// `already_online` (SES-003), so a test that logs straight back in waits here first.
+    async fn released(&self, account: &str) {
+        let id = self
+            .storage()
+            .get_account_by_name(account)
+            .unwrap()
+            .await
+            .unwrap()
+            .expect("no such account")
+            .id;
+        let sessions = self.server().sessions().unwrap();
+        timeout(WATCHDOG, async {
+            match sessions.claim(id).await {
+                Ok(lease) => drop(lease),
+                Err(existing) => existing.wait_finished().await,
+            }
+        })
+        .await
+        .expect("the server did not release the account");
     }
 
     /// A zone test command of world 1, zone 1.

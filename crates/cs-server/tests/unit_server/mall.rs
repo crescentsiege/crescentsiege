@@ -841,6 +841,8 @@ async fn mcs_060_064_order_quote_limits_dates_and_session_end() {
     peer.stall_close().unwrap();
     open(&mut bot, 21).await;
     bot.logout().await.unwrap();
+    // The `Disconnect` comes before the server drops the account (SES-003).
+    world.released("customer").await;
     let (mut bot, entity, _) = arrive(&world, "customer", id).await;
     buy(&bot, 22, 3, 1);
     result(&mut bot, 22, ItemCode::WrongState).await;
@@ -935,6 +937,7 @@ async fn mcs_063_play_cap_across_midnight_and_relogin() {
     advance_minute().await;
     assert_eq!(balance(&world, account).await, 0);
     bot.logout().await.unwrap();
+    world.released("customer").await;
     // The unfinished minute is kept: one more minute after the relog completes the interval.
     let (mut bot, _, _) = arrive(&world, "customer", id).await;
     open(&mut bot, 2).await;

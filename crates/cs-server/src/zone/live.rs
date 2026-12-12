@@ -767,6 +767,17 @@ impl Zone {
         self.refresh_stealth_interest(entity);
     }
 
+    /// ENT-014: sends `entity`'s spawn again to the players that see it, so that a change only a
+    /// spawn carries (an NPC's type, Q-1749) replaces their record in place.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn respawn_for_viewers(&mut self, entity: EntityId) {
+        for viewer in self.neighbours(entity) {
+            if !self.stealth_interest.contains_key(&(entity, viewer)) {
+                self.spawn_for_viewer(entity, viewer);
+            }
+        }
+    }
+
     fn spawn_for_viewer(&mut self, entity: EntityId, viewer: EntityId) {
         self.spawn_for_viewer_as(entity, viewer, None);
     }

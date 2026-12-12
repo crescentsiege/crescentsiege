@@ -252,7 +252,11 @@ impl Zone {
         let Some(template) = self.npcs.entities.get(&id).map(|npc| npc.template) else {
             return;
         };
-        let Some(npc) = self.simulation.data.npc(template) else {
+        // Q-1749: the talk, menu, shop and service columns follow the NPC's effective type.
+        let Some(routing) = self.routing_template(id) else {
+            return;
+        };
+        let Some(npc) = self.simulation.data.npc(routing) else {
             return;
         };
         let talk = npc.combat.talk;
@@ -262,7 +266,7 @@ impl Zone {
         if !skip_quests && self.event_quest_list(entity, id, talk != NpcTalk::Quests) {
             return;
         }
-        let Some(npc) = self.simulation.data.npc(template) else {
+        let Some(npc) = self.simulation.data.npc(routing) else {
             return;
         };
         let Some(player) = self.residents.get(&entity) else {
@@ -336,6 +340,20 @@ impl Zone {
         );
     }
 
+    /// Q-1749 (SVD-010): the NPC template whose `npc_combat` columns route `npc`'s `Interact`, menu
+    /// choices and menu services (`talk`, `talk_arg`, `menu`, `shop`, `service`, `feature`,
+    /// `repair_percent`): its own template, or, when its effective type differs from its
+    /// template's, the lowest-id template of that type; with no template of that type, its own
+    /// (Q-1751). None for an unknown NPC.
+    pub(in crate::zone) fn routing_template(&self, npc: EntityId) -> Option<u32> {
+        let npc = self.npcs.entities.get(&npc)?;
+        Some(
+            npc.type_override()
+                .and_then(|npc_type| self.simulation.data.type_template(npc_type))
+                .unwrap_or(npc.template),
+        )
+    }
+
     fn choose_npc_menu(&mut self, character: CharId, entity: EntityId, request: NpcMenuChoice) {
         let Some(player) = self.residents.get(&entity) else {
             return;
@@ -392,10 +410,8 @@ impl Zone {
             return;
         };
         let Some(definition) = self
-            .npcs
-            .entities
-            .get(&npc)
-            .and_then(|npc| self.simulation.data.npc(npc.template))
+            .routing_template(npc)
+            .and_then(|template| self.simulation.data.npc(template))
         else {
             self.refuse_menu_choice(entity, npc, request.menu, ItemCode::TooFar);
             return;
@@ -586,10 +602,8 @@ impl Zone {
             return;
         };
         let combat = self
-            .npcs
-            .entities
-            .get(&npc)
-            .and_then(|npc| self.simulation.data.npc(npc.template))
+            .routing_template(npc)
+            .and_then(|template| self.simulation.data.npc(template))
             .map(|npc| npc.combat);
         let repair_percent = combat.map_or(100, |combat| combat.repair_percent);
         match window {

@@ -143,6 +143,9 @@ pub struct Spawn {
     #[serde(default, deserialize_with = "read::optional_array")]
     pub confine: Option<Rect>,
     pub zone_object: Option<u32>,
+    /// SVD-010: overrides the template's NPC type for these copies; absent keeps the template's (Q-1749).
+    #[serde(rename = "type")]
+    pub npc_type: Option<u8>,
     #[serde(default)]
     pub room: u16,
     #[serde(default)]

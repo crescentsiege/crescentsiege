@@ -182,7 +182,14 @@ impl SkillWindow {
                 number(*row, "tree") == self.tree
                     && !flag(*row, "hidden")
                     && name(*row, "caster") != Some("familiar")
-                    && (empty(*row, "forms") || form_matches(*row))
+                    // SKC-013 (Q-1741): the forms SKS-031 step 7 allows, so a `no_form` skill whose list holds only
+                    // transformation forms (archery skills) is listed in no form as well.
+                    && (empty(*row, "forms")
+                        || crate::skills::listed_forms_allow(
+                            form_matches(*row),
+                            self.form.unwrap_or(0),
+                            boolean(*row, "no_form"),
+                        ))
             })
             .filter_map(|row| Some((number(row, "order")?, key(row)?)))
             .collect::<BTreeSet<_>>()

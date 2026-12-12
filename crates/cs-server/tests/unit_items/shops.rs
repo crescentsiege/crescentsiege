@@ -500,6 +500,8 @@ async fn isv_061_shop_lists_rule_entries_with_quotes_and_charges_the_selected_en
     );
     let bought = update.changes[0].inst.as_ref().unwrap();
     assert_eq!((bought.item, bought.count, bought.state), (2001, 2, 1));
+    // MCS-080: the shop's grant lifetime is 0, so the bought instance does not expire.
+    assert_eq!(bought.expires, None);
     let refreshed = quote(&mut bot).await;
     assert_eq!(
         refreshed.entries[0].stock,
@@ -533,6 +535,8 @@ async fn token_buyer(world: &World, tokens: i32) -> (Bot, CharId, EntityId) {
     interact(&bot, npc);
     let shop = quote(&mut bot).await;
     assert_eq!((shop.shop, shop.currency, shop.entries[0].price), (3, 1, 3));
+    // MCS-080: a shop with neither a grant state nor a grant lifetime sends no grant.
+    assert_eq!(shop.grant, None);
     (bot, id, npc)
 }
 
@@ -718,6 +722,30 @@ async fn isv_023_currency_purchase_pays_no_tax_share_and_logs_money_0_while_mone
     );
     assert_eq!(treasury(&world).await, (9, 1));
     assert_eq!(world.saved(id).await.money, 19);
+
+    // A second buyer takes two of a stack at 8 (7 untaxed): the row logs 2 x 8 and the share
+    // is 2 x 1.
+    let second = world.player(Seed::new("Second", vec![]).money(20)).await;
+    let (mut second_bot, _, _) = arrive(&world, "Second", second).await;
+    interact(&second_bot, npcs[&2]);
+    quote(&mut second_bot).await;
+    buy(
+        &second_bot,
+        ShopBuy {
+            seq: 3,
+            count: 2,
+            price: 8,
+            ..order(npcs[&2])
+        },
+    );
+    result(&mut second_bot, 3, ItemCode::Ok).await;
+    assert_eq!(
+        shop_log(&world).await,
+        [(cs_storage::ItemLogKind::Buy, Some(2001), 16)]
+    );
+    let (treasury_share, fund_share) = treasury(&world).await;
+    assert_eq!(treasury_share + fund_share, 12);
+    assert_eq!(world.saved(second).await.money, 4);
     world.end().await;
 }
 
@@ -1040,6 +1068,16 @@ async fn isv_030_090_common_checks_answer_stale_dead_trading_and_busy_in_order()
         },
     );
     result(&mut bot, 9, ItemCode::Busy).await;
+    // A purchase whose plan leaves the locked place as it is goes ahead.
+    buy(
+        &bot,
+        ShopBuy {
+            seq: 16,
+            to: Some(pos((1, 2))),
+            ..order(shop)
+        },
+    );
+    result(&mut bot, 16, ItemCode::Ok).await;
     world.zone(lock(Some(ItemPlace { area: 0, index: 0 }))).await;
     move_item(&bot, 10, 101, (0, 0), (1, 1), 0);
     result(&mut bot, 10, ItemCode::Busy).await;
@@ -1085,5 +1123,267 @@ async fn isv_030_090_common_checks_answer_stale_dead_trading_and_busy_in_order()
     move_item(&bot, 15, 101, (0, 0), (1, 0), 0);
     result(&mut bot, 15, ItemCode::Dead).await;
     session_barrier(&mut bot, |msg| matches!(msg, ServerMessage::ItemResult(_))).await;
+    world.end().await;
+}
+
+/// ISV-062: a purchase from a limited listing refreshes every open view of that shop: another
+/// viewer gets a fresh `ShopOpen` with the lowered stock at the zone's next tick, and while
+/// the stock is unchanged no view is sent again.
+#[tokio::test]
+async fn isv_062_a_purchase_refreshes_other_views_and_an_unchanged_shop_is_not_sent_again() {
+    let _timed = Timed::start("shop_viewers");
+    let world = shop_world(None).await;
+    let buyer = world.player(Seed::new("Buyer", vec![]).money(50)).await;
+    let viewer = world.player(Seed::new("Viewer", vec![]).money(50)).await;
+    let (mut bot, _, npcs) = arrive(&world, "Buyer", buyer).await;
+    let (mut other, other_entity, _) = arrive(&world, "Viewer", viewer).await;
+    let npc = npcs[&2];
+    interact(&bot, npc);
+    let shop = quote(&mut bot).await;
+    interact(&other, npc);
+    assert_eq!(quote(&mut other).await.entries[1].stock, Some(8));
+    let shop_open = |message: &ServerMessage| matches!(message, ServerMessage::ShopOpen(_));
+    world.tick_zone(WORLD, 1, 3).await.unwrap();
+    zone_barrier(&mut other, other_entity, shop_open).await;
+
+    buy(
+        &bot,
+        ShopBuy {
+            price: shop.entries[1].price,
+            ..order(npc)
+        },
+    );
+    result(&mut bot, 1, ItemCode::Ok).await;
+    world.tick_zone(WORLD, 1, 1).await.unwrap();
+    let refreshed = quote(&mut other).await;
+    assert_eq!(refreshed.entries[1].stock, Some(7));
+    world.tick_zone(WORLD, 1, 3).await.unwrap();
+    zone_barrier(&mut other, other_entity, shop_open).await;
+    world.end().await;
+}
+
+/// ISV-061: a shop whose `shop_entries` output has a repeated (page, place) is refused, and so
+/// is the refresh after a purchase: the buyer's money falls below 30, the rule then repeats a
+/// row, so the window closes (`NpcWindowClose { shop, unavailable }`) and its session ends: a
+/// later purchase is `wrong_state`.
+#[tokio::test]
+async fn isv_061_a_refresh_the_rule_refuses_closes_the_shop_session() {
+    let _timed = Timed::start("shop_refused_refresh");
+    let rules = "return { shop_entries = function(s, c)
+        if c.money < 30 then return {s.entries[1], s.entries[1]} end
+        return s.entries
+    end }";
+    let world = shop_world(Some(rules)).await;
+    let buyer = world.player(Seed::new("Buyer", vec![]).money(50)).await;
+    let (mut bot, _, npcs) = arrive(&world, "Buyer", buyer).await;
+    let npc = npcs[&2];
+    interact(&bot, npc);
+    let shop = quote(&mut bot).await;
+    let price = shop.entries[1].price;
+    let purchase = ShopBuy {
+        count: 3,
+        price,
+        ..order(npc)
+    };
+    buy(&bot, purchase.clone());
+    window_closed(&mut bot, npc, NpcWindow::Shop, Some(ItemCode::Unavailable)).await;
+    result(&mut bot, 1, ItemCode::Ok).await;
+    buy(
+        &bot,
+        ShopBuy {
+            seq: 2,
+            count: 1,
+            ..purchase
+        },
+    );
+    result(&mut bot, 2, ItemCode::WrongState).await;
+    world.end().await;
+}
+
+/// ISV-061 (Q-1743): table rows priced at 2^53 or more are dropped at load, and a row that
+/// `shop_entries` adds is held to the rule's typed `price` (at most 2^53 − 1): a rule that adds
+/// a row at 2^53 is answered with its default (the table rows), so that row is never listed and
+/// never reaches `buy_price`, while a row at 2^53 − 1 is listed at that price.
+#[tokio::test]
+async fn isv_061_q_1743_a_rule_added_listing_of_2_53_never_reaches_buy_price() {
+    let _timed = Timed::start("shop_rule_price_bound");
+    let rules = "return {
+        shop_entries = function(s, c)
+            local entries = table.clone(s.entries)
+            local price = if c.name == 'Over' then 9007199254740992 else 9007199254740991
+            table.insert(entries, {shop=s.id, item=2001, page=2, place=0, price=price, restock=0})
+            return entries
+        end,
+        buy_price = function(c, item, row, tax)
+            return row.price or item.price
+        end,
+    }";
+    let world = shop_world(Some(rules)).await;
+    let added = |shop: &ShopOpen| {
+        shop.entries
+            .iter()
+            .find(|entry| (entry.page, entry.place) == (2, 0))
+            .map(|entry| (entry.item, entry.price))
+    };
+    for (name, listed) in [("Exact", Some((2001, (1 << 53) - 1))), ("Over", None)] {
+        let character = world.player(Seed::new(name, vec![]).money(50)).await;
+        let (mut bot, _, npcs) = arrive(&world, name, character).await;
+        interact(&bot, npcs[&2]);
+        let shop = quote(&mut bot).await;
+        assert_eq!(added(&shop), listed, "{name}");
+        assert_eq!(shop.entries.len(), 5 + usize::from(listed.is_some()), "{name}");
+    }
+    world.end().await;
+}
+
+/// ISV-062: a limited listing sells exactly its remaining count, and each purchase's
+/// reservation ends with it: of a stock of 3, one is bought, then the last two, then none.
+/// Each purchase's item-log row records its price × count (ISV-110).
+#[tokio::test]
+async fn isv_062_110_the_remaining_stock_is_sold_to_the_last_item() {
+    let _timed = Timed::start("shop_last_stock");
+    let listing = "[[row]]\nshop = 1\nitem = 2001\npage = 0\nplace = 0\nprice = 1\nstock = 3\n";
+    let world = shop_world_with(None, &[("tables/shop_items.toml", listing)]).await;
+    let id = world.player(Seed::new("Buyer", vec![]).money(50)).await;
+    let (mut bot, _, npcs) = arrive(&world, "Buyer", id).await;
+    let npc = npcs[&2];
+    interact(&bot, npc);
+    let shop = quote(&mut bot).await;
+    assert_eq!((shop.entries[0].price, shop.entries[0].stock), (1, Some(3)));
+    let purchase = |seq, count| ShopBuy {
+        seq,
+        count,
+        price: 1,
+        place: 0,
+        to: Some(pos((1, seq))),
+        ..order(npc)
+    };
+    for (seq, count, left) in [(1, 1, 2), (2, 2, 0)] {
+        buy(&bot, purchase(seq, count));
+        assert_eq!(quote(&mut bot).await.entries[0].stock, Some(left));
+        result(&mut bot, seq, ItemCode::Ok).await;
+        assert_eq!(
+            shop_log(&world).await,
+            [(cs_storage::ItemLogKind::Buy, Some(2001), u64::from(count))]
+        );
+    }
+    buy(&bot, purchase(3, 1));
+    result(&mut bot, 3, ItemCode::Unavailable).await;
+    world.end().await;
+}
+
+/// ISV-060 and ISV-061: a shop that refuses to open (its `shop_entries` output repeats a place)
+/// answers `NpcWindowClose { shop, unavailable }` and leaves the open window of another NPC's
+/// shop as it was: a purchase there still succeeds.
+#[tokio::test]
+async fn isv_060_061_a_refused_shop_keeps_another_npcs_open_shop() {
+    let _timed = Timed::start("shop_refused_other");
+    let rules = "return { shop_entries = function(s, c)
+        if s.id == 1 then return {s.entries[1], s.entries[1]} end
+        return s.entries
+    end }";
+    let world = shop_world(Some(rules)).await;
+    let id = world
+        .player(Seed {
+            stats: vec![StatValue { id: 45, value: 5 }],
+            ..Seed::new("Collector", vec![])
+        })
+        .await;
+    let (mut bot, _, npcs) = arrive(&world, "Collector", id).await;
+    let npc = npcs[&5];
+    interact(&bot, npc);
+    assert_eq!(quote(&mut bot).await.shop, 3);
+    let other = npcs[&2];
+    interact(&bot, other);
+    window_closed(&mut bot, other, NpcWindow::Shop, Some(ItemCode::Unavailable)).await;
+    buy(&bot, token_order(npc, 1));
+    result(&mut bot, 1, ItemCode::Ok).await;
+    world.end().await;
+}
+
+/// ISV-063 and ISV-064: selling an item whole is refused while an area it enables holds an
+/// item, though part of its stack sells; an area whose `repair` is false refuses a repair; and
+/// repairing a worn item that was not at 0 changes its durability without running
+/// `derive_stats` (no `SelfStats`).
+#[tokio::test]
+async fn isv_063_064_enabling_items_repair_areas_and_unbroken_worn_repairs() {
+    let _timed = Timed::start("sell_repair_areas");
+    let rules = "return {
+        sell_price = function(c, item, instance) return 9 end,
+        repair_price = function(c, item, instance, percent) return 5 end,
+    }";
+    let areas = format!(
+        "{AREAS}\n[[row]]\nid = 5\nkey = 'pouch'\nkind = 'extra'\nsize = 2\n\
+         enabled_by = {{area = 1, index = 1}}\n[[row]]\nid = 6\nkey = 'cellar'\nkind = 'extra'\n\
+         size = 1\nrepair = false\n"
+    );
+    let world = shop_world_with(Some(rules), &[("tables/inventory_areas.toml", &areas)]).await;
+    let id = world
+        .player(
+            Seed::new(
+                "Customer",
+                vec![
+                    with_durability(instance(0, 0, 101, 1001, 1), 60),
+                    instance(1, 1, 102, 2004, 2),
+                    instance(5, 0, 103, 2001, 1),
+                    damaged(6, 0, 104, 1001),
+                ],
+            )
+            .money(20),
+        )
+        .await;
+    let (mut bot, _, npcs) = arrive(&world, "Customer", id).await;
+    let npc = npcs[&1];
+    interact(&bot, npc);
+    menu(&mut bot, npc).await;
+    choose(&bot, npc, 1, 1);
+    quote(&mut bot).await;
+    let sell = |seq, count| {
+        ClientMessage::ShopSell(ShopSell {
+            seq,
+            npc,
+            at: pos((1, 1)),
+            serial: 102,
+            count,
+            price: 9,
+        })
+    };
+    bot.send(sell(1, 2)).unwrap();
+    result(&mut bot, 1, ItemCode::NotAllowed).await;
+    bot.send(sell(2, 1)).unwrap();
+    let sold = result(&mut bot, 2, ItemCode::Ok).await;
+    assert_eq!(sold.inventory[0].money, Some(29));
+
+    interact(&bot, npc);
+    window_closed(&mut bot, npc, NpcWindow::Shop, None).await;
+    menu(&mut bot, npc).await;
+    choose(&bot, npc, 1, 2);
+    message(&mut bot, |msg| match msg {
+        ServerMessage::RepairOpen(open) => Some(open),
+        _ => None,
+    })
+    .await;
+    let repair = |seq, at, serial| {
+        ClientMessage::Repair(Repair {
+            seq,
+            npc,
+            at: pos(at),
+            serial,
+            price: 5,
+        })
+    };
+    bot.send(repair(3, (6, 0), 104)).unwrap();
+    result(&mut bot, 3, ItemCode::NotAllowed).await;
+    bot.send(repair(4, (0, 0), 101)).unwrap();
+    let fixed = result(&mut bot, 4, ItemCode::Ok).await;
+    assert!(
+        fixed.stats.is_none(),
+        "derive_stats runs only for an item repaired from 0"
+    );
+    assert_eq!(fixed.inventory[0].money, Some(24));
+    assert_eq!(
+        fixed.inventory[0].changes[0].inst.as_ref().unwrap().durability,
+        100
+    );
     world.end().await;
 }

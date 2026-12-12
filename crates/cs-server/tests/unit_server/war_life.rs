@@ -334,6 +334,552 @@ async fn commit(world: &World, instance: WarInstance) {
         .unwrap();
 }
 
+/// WAR-112: `ServerClock`, sent after `EnterWorld`, is sent again to the players in the world
+/// when the war tick passes into a new hour, and not by a later tick in the same hour.
+#[tokio::test]
+async fn war_112_the_server_clock_is_sent_again_each_hour() {
+    let _timed = Timed::start("war_112_clock");
+    let world = World::start(war_content(WARS)).await;
+    let player = world.player(in_zone("Watcher", 1, 6.0, 4.0)).await;
+    let (mut bot, entity, _) = world.join("Watcher", player).await;
+    let now = world.storage_now();
+    let hour = (now.div_euclid(3_600) + 1) * 3_600;
+    world
+        .advance(Duration::from_secs((hour - now).try_into().unwrap()))
+        .await
+        .unwrap();
+    world.war_tick().await.unwrap();
+    let hour = u64::try_from(hour).unwrap();
+    next(
+        &mut bot,
+        |m| matches!(m, S::ServerClock(clock) if clock.utc >= hour),
+    )
+    .await;
+    // A second later, still in the same hour, the tick sends no clock.
+    world.advance(Duration::from_secs(1)).await.unwrap();
+    world.war_tick().await.unwrap();
+    let quiet = zone_barrier(&mut bot, entity).await;
+    assert!(!quiet.iter().any(|m| matches!(m, S::ServerClock(_))), "{quiet:?}");
+    drop(bot);
+    world.end().await;
+}
+
+/// WAR-112: a player entering the world gets `NoticeLines` with the lines of `notices_file`
+/// after `EnterWorld`, empty lines kept.
+#[tokio::test]
+async fn war_112_entry_notices_follow_enter_world() {
+    let _timed = Timed::start("war_112_entry_notices");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("entry.txt");
+    std::fs::write(&path, "Market hours\n\nMeet at the gate\n").unwrap();
+    let content = Content::new().part("war", &format!("notices_file = '{}'\n", path.display()));
+    let world = World::start(content).await;
+    let player = world.player(in_zone("Reader", 1, 6.0, 4.0)).await;
+    let (mut bot, _) = world.world_session("Reader").await;
+    bot.select_character(player.0).await.unwrap();
+    let lines = next(&mut bot, |m| matches!(m, S::NoticeLines(_))).await;
+    assert_eq!(
+        lines,
+        S::NoticeLines(p::NoticeLines {
+            lines: vec!["Market hours".into(), String::new(), "Meet at the gate".into()],
+        })
+    );
+    drop(bot);
+    world.end().await;
+}
+
+/// WAR-113: a server started inside a schedule window opens the war at once when its last
+/// instance is from before the window, but not when it already ran in this window.
+#[tokio::test]
+async fn war_113_a_start_inside_the_window_opens_only_a_war_not_yet_run_in_it() {
+    let _timed = Timed::start("war_113_restart");
+    // A window every day from 00:00 to the next 00:00: the server is always inside one.
+    let world = World::start_restartable(war_content(WARS), |config| {
+        config.war.schedule =
+            vec![cs_server::config::WarSchedule::new(7, (0..7).collect(), "00:00", "00:00", vec![]).unwrap()];
+    })
+    .await;
+    let now = world.storage_now();
+    commit(&world, instance(WarPhase::Closed, now - 2 * 86_400, None)).await;
+    let world = world.restart().await;
+    assert_eq!(stored(&world, 7).await.state, WarPhase::Open);
+    commit(&world, instance(WarPhase::Closed, now, None)).await;
+    let world = world.restart().await;
+    assert_eq!(stored(&world, 7).await.state, WarPhase::Closed);
+    world.end().await;
+}
+
+/// WAR-011, WAR-120: the `open_war` rule opens a closed war; it gets the realm time, the war
+/// clock moved by `utc_offset_minutes`.
+#[tokio::test]
+async fn war_011_120_the_open_war_rule_reads_realm_time() {
+    let _timed = Timed::start("war_011_open_rule");
+    // 1970-01-08 00:00 UTC is 09:00 realm time at UTC+9.
+    const THURSDAY: i64 = 7 * 86_400;
+    let rule = "return { open_war = function(war, realm)\n  return war.id == 7 and realm.day == 8 and realm.hour == 9 and realm.minute == 0\nend }\n";
+    let world = World::start_with(
+        war_content(WARS).file("profile/rules/open_war.luau", rule),
+        |config| {
+            config.war.set_clock_for_test(THURSDAY);
+            config.war.utc_offset_minutes = 540;
+        },
+    )
+    .await;
+    world.war_tick().await.unwrap();
+    let opened = stored(&world, 7).await;
+    assert_eq!((opened.state, opened.opened), (WarPhase::Open, THURSDAY));
+    world.end().await;
+}
+
+/// WAR-011, WAR-120: the `open_war` rule opens a war again after an earlier instance closed: at
+/// realm minute 1 the rule says open, and the war that a GM opened and ended at minute 0 opens.
+#[tokio::test]
+async fn war_011_120_the_open_war_rule_reopens_a_closed_war() {
+    let _timed = Timed::start("war_011_rule_reopens");
+    const THURSDAY: i64 = 7 * 86_400;
+    let rule =
+        "return { open_war = function(war, realm)\n  return war.id == 7 and realm.minute == 1\nend }\n";
+    let mut clock = None;
+    let world = World::start_with(
+        war_content(WARS).file("profile/rules/open_war.luau", rule),
+        |config| clock = Some(config.war.set_clock_for_test(THURSDAY)),
+    )
+    .await;
+    let clock = clock.unwrap();
+    let admin_id = world.player(admin("Admin")).await;
+    let (mut gm, gm_entity, _) = world.join("Admin", admin_id).await;
+    for line in ["war open 7", "war end 7"] {
+        let (reply, _) = gm_seen(&mut gm, gm_entity, line).await;
+        assert!(reply.ok, "{line}: {reply:?}");
+    }
+    assert_eq!(stored(&world, 7).await.state, WarPhase::Closed);
+    clock.set(THURSDAY + 60);
+    world.war_tick().await.unwrap();
+    let reopened = stored(&world, 7).await;
+    assert_eq!((reopened.state, reopened.opened), (WarPhase::Open, THURSDAY + 60));
+    drop(gm);
+    world.end().await;
+}
+
+/// WAR-023, WAR-006: the players in a war's zones get `ZoneRules` again when the war's state
+/// changes: the open war's hostility override (row 3) while it is open, the zone's own row
+/// (none) once it starts closing.
+#[tokio::test]
+async fn war_023_a_closing_war_sends_its_zones_the_rules_again() {
+    let _timed = Timed::start("war_023_rules_again");
+    let wars = "[[war]]\nid = 7\nname = \"war.example\"\nzones = [2]\nnations = [1]\nhostility = 3\n";
+    let content = war_content(wars).file("tables/hostility.toml", "[[row]]\nid = 3\nplayers = 'all'\n");
+    let world = World::start(content).await;
+    let admin_id = world.player(admin("Admin")).await;
+    let inside = world.player(in_zone("Inside", 2, 24.0, 24.0)).await;
+    let (mut gm, gm_entity, _) = world.join("Admin", admin_id).await;
+    let (opened, _) = gm_seen(&mut gm, gm_entity, "war open 7").await;
+    assert!(opened.ok, "{opened:?}");
+    let (mut bot, entity, entry) = world.join("Inside", inside).await;
+    assert_eq!(entry.entered.zone, 2);
+    assert_eq!(entry.rules.as_ref().and_then(|rules| rules.hostility), Some(3));
+    zone_barrier(&mut bot, entity).await;
+    let (closed, _) = gm_seen(&mut gm, gm_entity, "war close 7").await;
+    assert!(closed.ok, "{closed:?}");
+    let rules = next(&mut bot, |m| matches!(m, S::ZoneRules(_))).await;
+    assert!(
+        matches!(&rules, S::ZoneRules(rules) if rules.hostility.is_none()),
+        "{rules:?}"
+    );
+    drop((gm, bot));
+    world.end().await;
+}
+
+/// WAR-115, WAR-011: `war open <war> <minutes>` on a `siege` war ends it after the given
+/// minutes, and `0` there keeps the siege's own `max_minutes` (a siege always has an end).
+#[tokio::test]
+async fn war_115_a_siege_opens_for_the_given_minutes_or_its_maximum() {
+    let _timed = Timed::start("war_115_siege_minutes");
+    let wars = "[[war]]\nid = 7\nname = \"war.siege\"\nkind = \"siege\"\nzones = [2]\nnations = [1]\nmax_minutes = 3\n";
+    let world = World::start(war_content(wars)).await;
+    let admin_id = world.player(admin("Admin")).await;
+    let (mut gm, gm_entity, _) = world.join("Admin", admin_id).await;
+    for (minutes, seconds) in [(1, 60), (0, 180)] {
+        let line = format!("war open 7 {minutes}");
+        let (reply, _) = gm_seen(&mut gm, gm_entity, &line).await;
+        assert!(reply.ok, "{line}: {reply:?}");
+        let row = stored(&world, 7).await;
+        assert_eq!(row.scheduled_end, Some(row.opened + seconds), "{line}");
+        let (ended, _) = gm_seen(&mut gm, gm_entity, "war end 7").await;
+        assert!(ended.ok, "{ended:?}");
+    }
+    drop(gm);
+    world.end().await;
+}
+
+/// WAR-013: a closing sequence without an `end` step ends the war after its last step.
+#[tokio::test]
+async fn war_013_a_closing_without_end_closes_after_its_last_step() {
+    let _timed = Timed::start("war_013_no_end");
+    let wars = "[[war]]\nid = 7\nname = \"war.example\"\nzones = [2]\nnations = [1]\n\
+                closing = [{at = 0, action = \"banish\"}]\n";
+    let world = World::start(war_content(wars)).await;
+    let admin_id = world.player(admin("Admin")).await;
+    let (mut gm, gm_entity, _) = world.join("Admin", admin_id).await;
+    for line in ["war open 7", "war close 7"] {
+        let (reply, _) = gm_seen(&mut gm, gm_entity, line).await;
+        assert!(reply.ok, "{line}: {reply:?}");
+    }
+    world.war_tick().await.unwrap();
+    let row = stored(&world, 7).await;
+    assert_eq!((row.state, row.next_step), (WarPhase::Closed, 1));
+    drop(gm);
+    world.end().await;
+}
+
+/// WAR-013: an `announce_zone` closing step sends its notice to the players in the war's zones.
+#[tokio::test]
+async fn war_013_announce_zone_reaches_the_players_in_the_war_zones() {
+    let _timed = Timed::start("war_013_zone_notice");
+    let wars = "[[war]]\nid = 7\nname = \"war.example\"\nzones = [2]\nnations = [1]\n\
+                closing = [{at = 0, action = \"announce_zone\", text = \"war.test.zone\"}, {at = 0, action = \"end\"}]\n";
+    let world = World::start(war_content(wars)).await;
+    let admin_id = world.player(admin("Admin")).await;
+    let inside = world.player(in_zone("Inside", 2, 24.0, 24.0)).await;
+    let (mut gm, gm_entity, _) = world.join("Admin", admin_id).await;
+    let (opened, _) = gm_seen(&mut gm, gm_entity, "war open 7").await;
+    assert!(opened.ok, "{opened:?}");
+    let (mut bot, _, entry) = world.join("Inside", inside).await;
+    assert_eq!(entry.entered.zone, 2);
+    let (closed, _) = gm_seen(&mut gm, gm_entity, "war close 7").await;
+    assert!(closed.ok, "{closed:?}");
+    world.war_tick().await.unwrap();
+    next(&mut bot, |m| is_notice(m, "war.test.zone")).await;
+    drop((gm, bot));
+    world.end().await;
+}
+
+/// WAR-115, WAR-013: `war end` runs an `announce_zone` step without its notice, even for the
+/// players in the war's zones.
+#[tokio::test]
+async fn war_115_013_war_end_skips_announce_zone() {
+    let _timed = Timed::start("war_115_quiet_zone_notice");
+    let wars = "[[war]]\nid = 7\nname = \"war.example\"\nzones = [2]\nnations = [1]\n\
+                closing = [{at = 0, action = \"announce_zone\", text = \"war.test.zone\"}, {at = 0, action = \"end\"}]\n";
+    let world = World::start(war_content(wars)).await;
+    let admin_id = world.player(admin("Admin")).await;
+    let inside = world.player(in_zone("Inside", 2, 24.0, 24.0)).await;
+    let (mut gm, gm_entity, _) = world.join("Admin", admin_id).await;
+    let (opened, _) = gm_seen(&mut gm, gm_entity, "war open 7").await;
+    assert!(opened.ok, "{opened:?}");
+    let (mut bot, entity, entry) = world.join("Inside", inside).await;
+    assert_eq!(entry.entered.zone, 2);
+    let (ended, _) = gm_seen(&mut gm, gm_entity, "war end 7").await;
+    assert!(ended.ok, "{ended:?}");
+    assert_eq!(stored(&world, 7).await.state, WarPhase::Closed);
+    let seen = zone_barrier(&mut bot, entity).await;
+    assert!(!seen.iter().any(|m| is_notice(m, "war.test.zone")), "{seen:?}");
+    drop((gm, bot));
+    world.end().await;
+}
+
+/// WAR-060, WAR-115: a winner is set once per instance: a second `war winner` is refused
+/// `already` and the first winner stays.
+#[tokio::test]
+async fn war_060_115_a_second_winner_is_refused() {
+    let _timed = Timed::start("war_060_second_winner");
+    let wars =
+        "[[war]]\nid = 7\nname = \"war.example\"\nzones = [2]\nnations = [1, 2]\nclose_on_victory = false\n";
+    let world = World::start(war_content(wars)).await;
+    let admin_id = world.player(admin("Admin")).await;
+    let (mut gm, gm_entity, _) = world.join("Admin", admin_id).await;
+    for line in ["war open 7", "war winner 7 1"] {
+        let (reply, _) = gm_seen(&mut gm, gm_entity, line).await;
+        assert!(reply.ok, "{line}: {reply:?}");
+    }
+    let second = gm_reply(&mut gm, "war winner 7 2").await;
+    assert_eq!((second.ok, second.text.as_str()), (false, "already"));
+    let row = stored(&world, 7).await;
+    assert_eq!((row.state, row.winner), (WarPhase::Open, Some(1)));
+    drop(gm);
+    world.end().await;
+}
+
+/// WAR-110: a missing notice entry sends nothing: war 9 has no `notices`, so its opening and
+/// its timed `announce_result` (no winner, at 18 s of its closing) send no `Notice`.
+#[tokio::test]
+async fn war_110_a_missing_notice_entry_sends_nothing() {
+    let _timed = Timed::start("war_110_missing_entry");
+    let world = World::start(war_content(WARS)).await;
+    let admin_id = world.player(admin("Admin")).await;
+    let (mut gm, gm_entity, _) = world.join("Admin", admin_id).await;
+    let mut seen = Vec::new();
+    for line in ["war open 9", "war close 9"] {
+        let (reply, after) = gm_seen(&mut gm, gm_entity, line).await;
+        assert!(reply.ok, "{line}: {reply:?}");
+        seen.extend(after);
+    }
+    war_seconds(&world, 18).await;
+    seen.extend(zone_barrier(&mut gm, gm_entity).await);
+    assert!(war_state(&seen, 9, p::WarPhase::Open), "{seen:?}");
+    assert!(!seen.iter().any(|m| matches!(m, S::Notice(_))), "{seen:?}");
+    drop(gm);
+    world.end().await;
+}
+
+/// WAR-003: a `war` spawn appears when its war opens only in that war's zones: a spawn of war 7
+/// left in zone 1, outside war 7's zone, stays away while war 7 is open, and war 9's spawn in
+/// zone 1 appears when war 9 opens.
+#[tokio::test]
+async fn war_003_a_war_spawn_appears_only_in_its_wars_zones() {
+    let _timed = Timed::start("war_003_spawns");
+    let wars = "[[war]]\nid = 7\nname = \"war.example\"\nzones = [2]\nnations = [1]\n\
+                [[war]]\nid = 9\nname = \"war.elsewhere\"\nzones = [1]\nnations = [1]\n";
+    let content = war_content(wars)
+        .templates("[[row]]\nid = 11\nkind = 'npc'\n[[row]]\nid = 12\nkind = 'npc'\n")
+        .combat("[[row]]\nid = 11\nhp_max = 20\n[[row]]\nid = 12\nhp_max = 20\n")
+        .zone(
+            "[[spawn]]\ntemplate = 11\nposition = [5.0, 0.0, 6.0]\nwar = 7\n\
+             [[spawn]]\ntemplate = 12\nposition = [6.0, 0.0, 6.0]\nwar = 9\n",
+        );
+    let world = World::start(content).await;
+    let admin_id = world.player(admin("Admin")).await;
+    let (mut gm, gm_entity, _) = world.join("Admin", admin_id).await;
+    let spawned =
+        |template: u32| move |m: &S| matches!(m, S::EntitySpawn(spawn) if spawn.template == template);
+    let (opened, mut seen) = gm_seen(&mut gm, gm_entity, "war open 7").await;
+    assert!(opened.ok, "{opened:?}");
+    world.tick(1).await.unwrap();
+    seen.extend(zone_barrier(&mut gm, gm_entity).await);
+    let (opened, after) = gm_seen(&mut gm, gm_entity, "war open 9").await;
+    assert!(opened.ok, "{opened:?}");
+    seen.extend(after);
+    if !seen.iter().any(spawned(12)) {
+        seen.extend(ticked(&world, &mut gm, gm_entity, spawned(12)).await);
+    }
+    assert!(!seen.iter().any(spawned(11)), "{seen:?}");
+    drop(gm);
+    world.end().await;
+}
+
+/// WAR-055: a score change goes to a player outside the war's zones who sent `WarInfoRequest`
+/// for the war in the last 60 s, across the war ticks in between.
+#[tokio::test]
+async fn war_055_a_recent_reader_outside_the_zones_gets_the_score_change() {
+    let _timed = Timed::start("war_055_reader");
+    let world = World::start(war_content(WARS)).await;
+    let admin_id = world.player(admin("Admin")).await;
+    let reader = world.player(in_zone("Reader", 1, 6.0, 4.0)).await;
+    let (mut gm, _, _) = world.join("Admin", admin_id).await;
+    assert!(gm_reply(&mut gm, "war open 7").await.ok);
+    let (mut bot, _, _) = world.join("Reader", reader).await;
+    bot.send(C::WarInfoRequest(p::WarInfoRequest { war: 7 })).unwrap();
+    next(&mut bot, |m| matches!(m, S::WarScore(s) if s.war == 7)).await;
+    world.war_tick().await.unwrap();
+    assert!(gm_reply(&mut gm, "war objective 7 3 0").await.ok);
+    world.war_tick().await.unwrap();
+    next(
+        &mut bot,
+        |m| matches!(m, S::WarScore(s) if s.war == 7 && s.scores.contains(&p::NationScore { nation: 1, score: 0 })),
+    )
+    .await;
+    drop((gm, bot));
+    world.end().await;
+}
+
+/// WAR-055: the 60 s of a reader's `WarInfoRequest` are a window on the war clock: a score
+/// change 59 s after the request still reaches the reader outside the war's zones, one at 60 s
+/// no longer does.
+#[tokio::test]
+async fn war_055_a_reader_gets_score_changes_for_60_seconds_only() {
+    let _timed = Timed::start("war_055_reader_window");
+    let world = World::start(war_content(WARS)).await;
+    let admin_id = world.player(admin("Admin")).await;
+    let reader = world.player(in_zone("Reader", 1, 6.0, 4.0)).await;
+    let (mut gm, _, _) = world.join("Admin", admin_id).await;
+    assert!(gm_reply(&mut gm, "war open 7").await.ok);
+    let (mut bot, entity, _) = world.join("Reader", reader).await;
+    bot.send(C::WarInfoRequest(p::WarInfoRequest { war: 7 })).unwrap();
+    next(&mut bot, |m| matches!(m, S::WarScore(s) if s.war == 7)).await;
+    world.advance(Duration::from_secs(59)).await.unwrap();
+    assert!(gm_reply(&mut gm, "war objective 7 3 0").await.ok);
+    world.war_tick().await.unwrap();
+    next(
+        &mut bot,
+        |m| matches!(m, S::WarScore(s) if s.war == 7 && s.scores.contains(&p::NationScore { nation: 1, score: 0 })),
+    )
+    .await;
+    world.advance(Duration::from_secs(1)).await.unwrap();
+    assert!(gm_reply(&mut gm, "war objective 7 3 1").await.ok);
+    world.war_tick().await.unwrap();
+    let late = zone_barrier(&mut bot, entity).await;
+    assert!(!late.iter().any(|m| matches!(m, S::WarScore(_))), "{late:?}");
+    drop((gm, bot));
+    world.end().await;
+}
+
+/// WAR-055: `WarScore` goes out when the score changes, and not on a war tick that only adds a
+/// player's time in the war zone.
+#[tokio::test]
+async fn war_055_a_tick_without_a_score_change_sends_no_score() {
+    let _timed = Timed::start("war_055_no_change");
+    let world = World::start(war_content(WARS)).await;
+    let admin_id = world.player(admin("Admin")).await;
+    let fighter = world.player(in_zone("Fighter", 2, 24.0, 24.0)).await;
+    let (mut gm, _, _) = world.join("Admin", admin_id).await;
+    assert!(gm_reply(&mut gm, "war open 7").await.ok);
+    let (mut bot, entity, entry) = world.join("Fighter", fighter).await;
+    assert_eq!(entry.entered.zone, 2);
+    zone_barrier(&mut bot, entity).await;
+    for _ in 0..3 {
+        world.advance(Duration::from_secs(2)).await.unwrap();
+        world.war_tick().await.unwrap();
+    }
+    let quiet = zone_barrier(&mut bot, entity).await;
+    assert!(!quiet.iter().any(|m| matches!(m, S::WarScore(_))), "{quiet:?}");
+    drop((gm, bot));
+    world.end().await;
+}
+
+/// WAR-016, WAR-080: a server that starts with an open event war runs its `event_marks` rule
+/// again, so a player entering the war zone gets the marks.
+#[tokio::test]
+async fn war_016_080_a_resumed_event_war_marks_again() {
+    let _timed = Timed::start("war_016_080");
+    let marks = "return {\n  event_marks = function(war)\n    return { npcs = {war.id + 40}, player = war.id + 50 }\n  end\n}\n";
+    let content = war_content(WARS).file("profile/rules/marks.luau", marks);
+    let world = World::start_restartable(content, |_| ()).await;
+    let player = world.player(in_zone("Watcher", 2, 6.0, 4.0)).await;
+    let now = world.storage_now();
+    commit(&world, instance(WarPhase::Open, now - 10, Some(now + 290))).await;
+    let world = world.restart().await;
+    let (mut bot, entity, entry) = world.join("Watcher", player).await;
+    let mut seen = entry.war_events.clone();
+    seen.extend(zone_barrier(&mut bot, entity).await);
+    assert!(
+        seen.iter().any(|m| matches!(m, S::EventMarks(marks)
+            if marks.war == 7 && marks.npcs == [47] && marks.player == Some(57))),
+        "{seen:?}"
+    );
+    drop(bot);
+    world.end().await;
+}
+
+/// WAR-080: opening an event war runs its `event_marks` rule, so a player entering the war zone
+/// gets the marks with no GM `event marks` command.
+#[tokio::test]
+async fn war_080_an_event_war_marks_from_its_opening() {
+    let _timed = Timed::start("war_080_open_marks");
+    let marks = "return {\n  event_marks = function(war)\n    return { npcs = {war.id + 40}, player = war.id + 50 }\n  end\n}\n";
+    let world = World::start(war_content(WARS).file("profile/rules/marks.luau", marks)).await;
+    let admin_id = world.player(admin("Admin")).await;
+    let player = world.player(in_zone("Watcher", 2, 24.0, 24.0)).await;
+    let (mut gm, gm_entity, _) = world.join("Admin", admin_id).await;
+    let (opened, _) = gm_seen(&mut gm, gm_entity, "war open 7").await;
+    assert!(opened.ok, "{opened:?}");
+    let (mut bot, entity, entry) = world.join("Watcher", player).await;
+    assert_eq!(entry.entered.zone, 2);
+    let mut seen = entry.war_events.clone();
+    seen.extend(zone_barrier(&mut bot, entity).await);
+    assert!(
+        seen.iter().any(|m| matches!(m, S::EventMarks(marks)
+            if marks.war == 7 && marks.npcs == [47] && marks.player == Some(57))),
+        "{seen:?}"
+    );
+    drop((gm, bot));
+    world.end().await;
+}
+
+/// WAR-080, WAR-060: a `decide` step of an event war stores the winner it finds, and how: by
+/// `score`, nation 1 holding the 4-point monument against nation 2's nothing.
+#[tokio::test]
+async fn war_080_060_an_event_decide_step_stores_its_winner() {
+    let _timed = Timed::start("war_080_decide_step");
+    let wars = "[[war]]\nid = 7\nname = \"war.example\"\nkind = \"event\"\nzones = [2]\nnations = [1, 2]\n\
+                victory = [\"score\"]\nclose_on_victory = false\nsteps = [{at = 1, action = \"decide\"}]\n";
+    let world = World::start(war_content(wars)).await;
+    let admin_id = world.player(admin("Admin")).await;
+    let (mut gm, gm_entity, _) = world.join("Admin", admin_id).await;
+    let (opened, _) = gm_seen(&mut gm, gm_entity, "war open 7").await;
+    assert!(opened.ok, "{opened:?}");
+    assert_eq!(stored(&world, 7).await.winner, None);
+    war_seconds(&world, 1).await;
+    let row = stored(&world, 7).await;
+    assert_eq!(
+        (row.state, row.winner, row.progress.decided_by.as_deref()),
+        (WarPhase::Open, Some(1), Some("score"))
+    );
+    drop(gm);
+    world.end().await;
+}
+
+/// WAR-115, WAR-013, WAR-011: `war end` on an open war starts its closing first: the closing
+/// start is stored, `WarState { closing }` is sent and the timer's zones get the slot cleared,
+/// before the steps run at once, without their announcements (no `no_winner` or `banish`
+/// notice), and the war ends.
+#[tokio::test]
+async fn war_115_013_war_end_on_an_open_war_closes_it_first() {
+    let _timed = Timed::start("war_115_end_open");
+    let world = World::start(war_content(WARS)).await;
+    let admin_id = world.player(admin("Admin")).await;
+    let (mut gm, gm_entity, _) = world.join("Admin", admin_id).await;
+    let (opened, _) = gm_seen(&mut gm, gm_entity, "war open 7").await;
+    assert!(opened.ok, "{opened:?}");
+    let (ended, seen) = gm_seen(&mut gm, gm_entity, "war end 7").await;
+    assert!(ended.ok, "{ended:?}");
+    assert!(war_state(&seen, 7, p::WarPhase::Closing), "{seen:?}");
+    assert!(war_state(&seen, 7, p::WarPhase::Closed), "{seen:?}");
+    assert!(
+        seen.iter()
+            .any(|m| matches!(m, S::Timer(t) if t.slot == 3 && t.kind == 0)),
+        "{seen:?}"
+    );
+    assert!(!seen.iter().any(|m| matches!(m, S::Notice(_))), "{seen:?}");
+    let row = stored(&world, 7).await;
+    assert_eq!(row.state, WarPhase::Closed);
+    assert!(row.closing_started.is_some(), "{row:?}");
+    drop(gm);
+    world.end().await;
+}
+
+/// WAR-115, WAR-016: `war end` on a war already closing stores the instance as an early end
+/// before it runs the remaining steps at once without announcements (a restart part-way would go
+/// on the same way), and the war ends.
+#[tokio::test]
+async fn war_115_016_war_end_on_a_closing_war_is_stored_as_an_early_end() {
+    let _timed = Timed::start("war_115_end_closing");
+    let world = World::start(war_content(WARS)).await;
+    let admin_id = world.player(admin("Admin")).await;
+    let (mut gm, gm_entity, _) = world.join("Admin", admin_id).await;
+    for line in ["war open 7", "war close 7"] {
+        let (reply, _) = gm_seen(&mut gm, gm_entity, line).await;
+        assert!(reply.ok, "{line}: {reply:?}");
+    }
+    let row = stored(&world, 7).await;
+    assert_eq!((row.state, row.progress.early_end), (WarPhase::Closing, false));
+    let (ended, seen) = gm_seen(&mut gm, gm_entity, "war end 7").await;
+    assert!(ended.ok, "{ended:?}");
+    assert!(!seen.iter().any(|m| matches!(m, S::Notice(_))), "{seen:?}");
+    let row = stored(&world, 7).await;
+    assert_eq!((row.state, row.progress.early_end), (WarPhase::Closed, true));
+    drop(gm);
+    world.end().await;
+}
+
+/// WAR-016, WAR-060: a stored `closing` instance finished at start-up ends with no new winner,
+/// even when its `decide` step would find one (`score`: nation 2 holds the 4-point monument).
+#[tokio::test]
+async fn war_016_060_a_recovered_closing_decides_no_winner() {
+    let _timed = Timed::start("war_016_recovered_decide");
+    let wars =
+        "[[war]]\nid = 7\nname = \"war.example\"\nzones = [2]\nnations = [1, 2]\nvictory = [\"score\"]\n";
+    let world = World::start_restartable(war_content(wars), |_| ()).await;
+    let now = world.storage_now();
+    commit(&world, instance(WarPhase::Closing, now - 20, Some(now + 290))).await;
+    let world = world.restart().await;
+    let row = stored(&world, 7).await;
+    assert_eq!(
+        (row.state, row.winner, row.progress.decided_by.as_deref()),
+        (WarPhase::Closed, None, None)
+    );
+    world.end().await;
+}
+
 /// WAR-016 and WAR-015: a server that starts with a stored `open` instance whose end has not
 /// passed resumes it with its owners (and sends it as open to an entering player); one whose end
 /// has passed, or a stored `closing` one, runs the remaining steps at once without announcements

@@ -795,6 +795,7 @@ pub(crate) fn schema_with_bindings(profile: &Profile, bindings: Option<&[control
             "audio.effect_distance" => Some(audio::EFFECT_DISTANCE),
             "audio.mute_in_background" => Some(audio::MUTE_IN_BACKGROUND),
             "state.camera_view" => Some("camera.start_view"),
+            "input.drag_motion" => Some("controls.drag_motion"),
             _ => None,
         };
         setting.availability = match setting.key.as_str() {

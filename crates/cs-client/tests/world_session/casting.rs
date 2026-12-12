@@ -305,6 +305,46 @@ colour=0xff112233
     }
 }
 
+// SKS-031 step 7 on the client (SKC-040, SKC-045, Q-1741): a skill whose `forms` holds only a transformation form
+// and that sets `no_form` passes the form check and casts in no form; without `no_form` it is refused.
+#[test]
+fn sks_031_no_form_skill_with_a_form_list_casts_outside_the_form() {
+    let source = source("");
+    let (mut front, mut clock, log) = movement_session_from(world(), &source, |content| {
+        content.tables.insert(
+            "skills".into(),
+            table(
+                "skills",
+                vec![
+                    row(1).with("forms", vec![42u32]).with("no_form", true),
+                    row(2).with("forms", vec![42u32]),
+                ],
+            ),
+        );
+    });
+    step_player(&mut front, &mut clock);
+    assert!(front.skill_light_check(1));
+    assert!(!front.skill_light_check(2));
+    front.request_cast(2, Some(OTHER));
+    step_player(&mut front, &mut clock);
+    assert_eq!(posted(&front), Some("Form Fixture"));
+    assert!(casts(&log).is_empty());
+    front.request_cast(1, Some(OTHER));
+    step_player(&mut front, &mut clock);
+    assert!(
+        matches!(
+            casts(&log)[..],
+            [ClientMessage::SkillCast {
+                skill: 1,
+                target: Some(OTHER),
+                ..
+            }]
+        ),
+        "{:?}",
+        casts(&log)
+    );
+}
+
 #[test]
 fn t_skc_05_sight_ignore_and_ground_pick() {
     for (ignore, expected) in [(false, 0), (true, 1)] {

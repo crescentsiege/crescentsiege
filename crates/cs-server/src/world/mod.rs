@@ -21,7 +21,7 @@ use crate::{chat, clock};
 
 pub(crate) use self::characters::{CharacterError, Characters};
 pub(crate) use self::session::{WorldContext, WorldSession};
-pub(crate) use self::stats::{CharacterView, Stats};
+pub(crate) use self::stats::{CharacterView, Stats, experience_at_percent, level_rows, per_level};
 
 pub(crate) struct WorldData {
     pub(crate) item_log: crate::gm::ItemLogReader,

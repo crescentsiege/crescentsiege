@@ -1265,7 +1265,7 @@ impl Composer<'_, '_> {
                 .find(|rule| rule.when != "default" && applies(&rule.when))
                 .or_else(|| row.colours.iter().find(|rule| rule.when == "default"))
                 .map_or(WHITE, |rule| rule.colour);
-            let mut add = |text: &str| {
+            let add = |text: &str| {
                 target.push((
                     index,
                     Line {
@@ -1276,11 +1276,13 @@ impl Composer<'_, '_> {
                     },
                 ))
             };
-            if row.split {
-                text.split('|').take(room).for_each(add);
-            } else {
-                add(&text);
-            }
+            // A line break in the formatted text (a localised column's lines) starts a new line; `split` also
+            // breaks at `|`.
+            let parts = text.split(|c| c == '\n' || (row.split && c == '|'));
+            parts
+                .map(|part| part.strip_suffix('\r').unwrap_or(part))
+                .take(room)
+                .for_each(add);
         }
         if self.body_limit.is_none() {
             body.truncate(max.saturating_sub(tail.len()));

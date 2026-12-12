@@ -109,7 +109,8 @@ fn fit_symbol_pixels(width: &mut u8, height: &mut u8, pixels: &mut Vec<u8>, vers
 }
 
 /// `check_entity_spawn`: player looks and social tag exactly for players, standing only for players,
-/// a companion only for NPCs, a reach radius only for NPCs and monsters and an arrival only for players.
+/// a companion only for NPCs, a reach radius and an NPC type only for NPCs and monsters and an arrival
+/// only for players.
 fn fix_entity_spawn(mut value: crate::EntitySpawn) -> crate::EntitySpawn {
     use crate::EntityKind;
     if value.player.is_some() && value.social.is_some() {
@@ -128,6 +129,7 @@ fn fix_entity_spawn(mut value: crate::EntitySpawn) -> crate::EntitySpawn {
     }
     if !matches!(value.kind, EntityKind::Npc | EntityKind::Monster) {
         value.reach_radius = None;
+        value.npc_type = None;
     }
     value
 }

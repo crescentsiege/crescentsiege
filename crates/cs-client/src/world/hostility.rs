@@ -174,9 +174,11 @@ impl<'a> Hostility<'a> {
                 .find_map(|code| Some((code, table.get(u32::from(code))?)))
         {
             if area_codes(self.areas, position(target)).any(|other| other == code) {
-                if npc_template
-                    .and_then(|template| template.get("type"))
-                    .is_some_and(|kind| contains(row, "friendly_npc_types", &kind))
+                // Q-1749: the assigned type, else the template's.
+                if npc_template.is_some()
+                    && crate::hud::plate_npc_type(target, &self.content.tables).is_some_and(|kind| {
+                        contains(row, "friendly_npc_types", &Value::UInt(u64::from(kind)))
+                    })
                 {
                     return false;
                 }
@@ -312,6 +314,7 @@ mod tests {
             companion: None,
             reach_radius: None,
             arrival: None,
+            npc_type: None,
         }
     }
 

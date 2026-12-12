@@ -776,7 +776,36 @@ fn trade_party(player: &Resident) -> ItemParty {
 mod log_tests {
     use cs_storage::{ItemInstance, ItemLogEntry, ItemLogKind, ItemParty};
 
-    use super::given_and_received;
+    use super::{failure_detail, given_and_received};
+    use crate::inventory::ItemError;
+
+    /// ISV-076: a failed trade's detail names the side and the cause, as one `Args` value of
+    /// at most 64 bytes (specs/32): a long name is cut to leave room for ` (cause)`.
+    #[test]
+    fn isv_076_a_failed_trade_names_the_side_and_cause_within_64_bytes() {
+        for (error, cause) in [
+            (ItemError::Stale, "stale"),
+            (ItemError::NotAllowed, "not_allowed"),
+            (ItemError::Space, "no_space"),
+            (ItemError::Heavy, "too_heavy"),
+            (ItemError::Funds, "not_enough_money"),
+            (ItemError::MoneyLimit, "money_limit"),
+            (ItemError::Busy, "busy"),
+            (ItemError::Other, "storage"),
+        ] {
+            let detail = failure_detail(Some("Trader"), error);
+            assert_eq!(detail.text, "items.trade.failed");
+            assert_eq!(detail.args, [format!("Trader ({cause})")]);
+            assert_eq!(failure_detail(None, error).args, [cause]);
+        }
+        let long = "N".repeat(70);
+        let [cut] = failure_detail(Some(&long), ItemError::NotAllowed)
+            .args
+            .try_into()
+            .unwrap();
+        assert_eq!(cut, format!("{} (not_allowed)", "N".repeat(50)));
+        assert_eq!(cut.len(), 64);
+    }
 
     /// ISV-110 (Q-1700): a trade writes both rows for each item and each amount of money it
     /// moves: `trade_out` for the giver and `trade_in` for the receiver, with the same time,

@@ -3,7 +3,7 @@
     dead_code,
     reason = "Only the release builder is needed from the network test fixtures"
 )]
-mod fixture;
+pub(super) mod fixture;
 
 use super::*;
 use crate::{
@@ -116,6 +116,7 @@ min_score = 2
                 character: local.replay.unwrap().0,
                 name: local.character_name.clone(),
                 party: false,
+                goods: Vec::new(),
             }))
             .unwrap();
         let enter = bot.enter;

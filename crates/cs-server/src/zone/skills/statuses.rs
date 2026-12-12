@@ -493,6 +493,73 @@ impl Zone {
             .ok_or(ZoneError::GmArgument("status was refused"))
     }
 
+    /// Turns the entity's layer `layer` (SKS-070) on or off through its harmful instances, for
+    /// the capture replay (REF-020A): on applies an untimed harmful instance, with no mods and
+    /// no source, of the lowest-id status whose `layer` is `layer`, by `apply_status` and the
+    /// row's enemy `repeat`; off ends every harmful instance of a status with that layer. The
+    /// layer change then reaches the party as any other does (`PartyStatus`, NQS-065), when the
+    /// entity has one. A layer already in the asked state is left as it is.
+    ///
+    /// Q-1749: true when an instance was applied or ended, false for a no-op (nothing sent).
+    #[cfg(feature = "test-hooks")]
+    pub(in crate::zone) fn replay_layer(
+        &mut self,
+        target: EntityId,
+        layer: u8,
+        on: bool,
+    ) -> Result<bool, ZoneError> {
+        if layer == 0 {
+            return Err(ZoneError::GmArgument("party status kind 0 is not a layer"));
+        }
+        let tables = &self.simulation.data.skills;
+        let Some(status) = tables
+            .statuses
+            .as_ref()
+            .and_then(|rows| rows.iter().find(|row| row.layer == layer))
+            .and_then(|row| u16::try_from(row.id).ok())
+        else {
+            return Err(ZoneError::GmArgument("no status has that layer"));
+        };
+        if self.status_layers(target).contains(&layer) == on {
+            return Ok(false);
+        }
+        if !on {
+            let ids: Vec<_> = self
+                .status_timers(target)
+                .into_iter()
+                .flat_map(|timers| &timers.statuses)
+                .filter(|instance| {
+                    !instance.saved.beneficial
+                        && tables
+                            .status(instance.saved.status)
+                            .is_some_and(|row| row.layer == layer)
+                })
+                .map(|instance| instance.id)
+                .collect();
+            self.change_statuses(target, &ids, None);
+            return Ok(!ids.is_empty());
+        }
+        let incoming = PendingStatus {
+            status,
+            skill: None,
+            item: None,
+            beneficial: false,
+            duration: -1.0,
+            modifiers: Vec::new(),
+            source: EffectSource {
+                entity: None,
+                character: None,
+                view: None,
+            },
+            schedule: None,
+            form: None,
+            relation: Relation::Enemy,
+        };
+        self.apply_status(target, incoming, false)
+            .then_some(true)
+            .ok_or(ZoneError::GmArgument("status was refused"))
+    }
+
     pub(in crate::zone) fn gm_end_statuses(&mut self, target: EntityId, status: Option<u16>) {
         self.end_statuses_matching(target, |row| status.is_none_or(|id| row.id == u32::from(id)));
     }

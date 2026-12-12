@@ -2,7 +2,7 @@
 //! Ports of the socket tests in `tests/zone/familiars/combat.rs`.
 
 use cs_bot::proto::*;
-use cs_server::server::CombatTestCommand as Command;
+use cs_server::server::{CombatTestCommand as Command, CombatTestReply as Reply};
 use cs_storage::{CharacterState, GmLevel};
 
 use super::super::{NO_REGEN, Timed, instance, message, session_barrier};
@@ -288,6 +288,9 @@ async fn fms_040_049_stance_reactions_and_command_codes() {
     assert_eq!(target_of(&world, guard.id).await, Some(enemy));
     set_stance(&mut bot, 20, guard.id, Stance::Watch, CompanionCode::Ok).await;
     assert_eq!(target_of(&world, guard.id).await, None);
+    // FMS-044, FMS-045: only `guard` and `hold` search; at `watch` an enemy in its search range stays free.
+    ticks(&world, ticks_per_second).await;
+    assert_eq!(target_of(&world, guard.id).await, None);
     npc_strike(&world, enemy, owner_entity).await;
     assert_eq!(target_of(&world, guard.id).await, None);
     npc_strike(&world, enemy, guard.id).await;
@@ -351,6 +354,16 @@ async fn fms_040_049_stance_reactions_and_command_codes() {
         (returned[0] - hold[0]).abs() < 0.2 && (returned[2] - hold[2]).abs() < 0.2,
         "guard should return to {hold:?}, reached {returned:?}"
     );
+    // FMS-045: `hold` searches around its point, not around the owner: held 7 m from the owner
+    // (4, 0, 4), it takes an enemy 7 m beyond the point, 14 m from the owner.
+    set_stance(&mut bot, 40, guard.id, Stance::Watch, CompanionCode::Ok).await;
+    run(&world, Command::MoveNpc(guard.id, [4.0, 0.0, 11.0])).await;
+    set_stance(&mut bot, 41, guard.id, Stance::Hold, CompanionCode::Ok).await;
+    let far = spawn(&world, 2, [4.0, 0.0, 18.0]).await;
+    ticks(&world, ticks_per_second).await;
+    assert_eq!(target_of(&world, guard.id).await, Some(far));
+    run(&world, Command::Kill(far)).await;
+    ticks(&world, ticks_per_second).await;
 
     // formation: at (−2, −2) from an owner facing +z, protecting it.
     world
@@ -365,6 +378,18 @@ async fn fms_040_049_stance_reactions_and_command_codes() {
     assert!(
         (formed[0] - 10.0).abs() < 0.2 && (formed[2] - 10.0).abs() < 0.2,
         "{formed:?}"
+    );
+    // FMS-031: the offset turns with the owner: facing +x, (right −2, forward −2) is (−2, +2).
+    world
+        .server()
+        .place_character_for_test(id, 1, [12.0, 0.0, 12.0], std::f32::consts::FRAC_PI_2)
+        .await
+        .unwrap();
+    ticks(&world, ticks_per_second * 2).await;
+    let turned = npc_position(&world, guard.id).await;
+    assert!(
+        (turned[0] - 10.0).abs() < 0.2 && (turned[2] - 14.0).abs() < 0.2,
+        "{turned:?}"
     );
     let enemy = spawn(&world, 2, [13.0, 0.0, 12.0]).await;
     npc_strike(&world, enemy, owner_entity).await;
@@ -477,5 +502,293 @@ async fn fms_045_054_regeneration_after_ten_quiet_seconds_and_doubled_at_rest() 
     );
     let (hp, _) = vitals(&world, guard.id).await;
     assert_eq!(hp, struck[1].0 + 2 * REGEN, "rest doubles regeneration");
+    // A gain that changes the hp percent is shown to viewers (WLD-078's `EntityState`).
+    let shown = (hp - 2 * REGEN) * 100 / full[1].0;
+    message(&mut bot, |message| match message {
+        ServerMessage::EntityState(state) if state.id == guard.id && u32::from(state.hp_pct) > shown => {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    // FMS-055: a dead companion regains nothing while its corpse lies (its last strike was 11 s ago).
+    session_barrier(&mut bot, |_| false).await;
+    run(&world, Command::Kill(pet.id)).await;
+    ticks(&world, ticks_per_second).await;
+    session_barrier(&mut bot, |message| match message {
+        ServerMessage::CompanionVitals(vitals) => vitals.id == pet.id && vitals.hp > 0,
+        ServerMessage::EntityState(state) => state.id == pet.id && state.hp_pct > 0,
+        _ => false,
+    })
+    .await;
+    world.end().await;
+}
+
+/// FMS-049 with FMS-051: the target an `attack` order gives a companion is fought: the companion
+/// strikes it as an NPC strikes, so the monster's hp falls below its maximum.
+#[tokio::test]
+async fn fms_049_051_a_companion_strikes_the_target_of_an_attack_order() {
+    let _timed = Timed::start("fms_049_051");
+    let hz = 20;
+    let world = start_hz(
+        &[
+            ("tables/npc_templates.toml", NPCS),
+            ("tables/npc_combat.toml", COMBAT),
+            (
+                "profile/rules/strike_test.luau",
+                "return { hit_chance=function() return 'normal' end, damage=function() return {hp=4,mp=0,attacker_hp=0,attacker_mp=0,stun=0} end }",
+            ),
+        ],
+        hz,
+    )
+    .await;
+    let keeper = owner(
+        &world,
+        "Keeper",
+        GmLevel::Administrator,
+        holding(vec![worn(700, 600)]),
+    )
+    .await;
+    record(&world, keeper, 700, 1, "Striker", |_| ()).await;
+    let (mut bot, _, _) = world.join("Keeper", keeper).await;
+    let pet = summon(&mut bot, 1, 1).await;
+    let enemy = spawn(&world, 2, [5.0, 0.0, 4.0]).await;
+    assert_eq!(vitals(&world, enemy).await.0, 100);
+    assert_eq!(attack(&mut bot, 2, pet.id, enemy).await, CompanionCode::Ok);
+    assert_eq!(target_of(&world, pet.id).await, Some(enemy));
+    ticks(&world, u64::from(hz) * 3).await;
+    let (hp, _) = vitals(&world, enemy).await;
+    assert!(hp < 100, "{hp}");
+    world.end().await;
+}
+
+/// FMS-031: a fainting companion does not follow until it stands again, and one with a `stunned`
+/// status does not follow while the status lasts; then each follows. FMS-032: the leash pulls back
+/// only a companion farther than `companions.leash`; one exactly that far walks back, a step each
+/// `npc.step_time`. A companion within `follow_distance` stays, and so does one at `watch`
+/// (FMS-045). FMS-044: a guard with no search range takes nothing by search.
+#[tokio::test]
+async fn fms_031_032_a_fainting_or_stunned_companion_waits_and_the_leash_is_strictly_farther() {
+    let _timed = Timed::start("fms_031_032_waits");
+    let kinds = KINDS.replace("hp=100", "hp=100\nfollow_distance=2");
+    let skills = format!(
+        "{SKILLS}\n[[row]]\nid=9\nname='skill.self_daze'\ncaster='familiar'\npage=0\naim='self'\naffects='self'"
+    );
+    let effects = format!(
+        "{}\n[[row]]\nskill=9\norder=0\nkind='status'\nstatus=1\nduration=2",
+        EFFECTS.replace("duration=2", "duration=-1")
+    );
+    let hz = 20;
+    let world = start_hz(
+        &[
+            ("tables/companion_kinds.toml", &kinds),
+            ("profile/world/companions.toml", "[companions]\nleash=10"),
+            ("tables/npc_templates.toml", NPCS),
+            ("tables/npc_combat.toml", COMBAT),
+            ("tables/skills.toml", &skills),
+            ("tables/skill_effects.toml", &effects),
+            (
+                "tables/statuses.toml",
+                "[[row]]\nid=1\nkey='daze'\nstates=['stunned']",
+            ),
+        ],
+        hz,
+    )
+    .await;
+    let hz = u64::from(hz);
+    let keeper = owner(&world, "Keeper", GmLevel::Player, holding(vec![worn(700, 600)])).await;
+    record(&world, keeper, 700, 1, "Quick", |_| ()).await;
+    let (mut bot, _, _) = world.join("Keeper", keeper).await;
+    world
+        .server()
+        .place_character_for_test(keeper, 1, [12.0, 0.0, 12.0], 0.0)
+        .await
+        .unwrap();
+    let pet = summon(&mut bot, 2, 1).await;
+    ticks(&world, hz).await;
+    let distance = |a: [f32; 3], b: [f32; 3]| ((a[0] - b[0]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+
+    // Fainting (1 s) 6 m from its owner: it stays where it fell, then stands and follows.
+    let owner_at = [12.0, 0.0, 12.0];
+    let fell = [18.0, 0.0, 12.0];
+    run(&world, Command::MoveNpc(pet.id, fell)).await;
+    run(&world, Command::FaintNpc(pet.id)).await;
+    ticks(&world, hz / 2).await;
+    let fainting = npc_position(&world, pet.id).await;
+    assert!(distance(fainting, fell) < 0.01, "{fainting:?}");
+    ticks(&world, hz * 4).await;
+    let stood = npc_position(&world, pet.id).await;
+    assert!(distance(stood, owner_at) < 2.5, "{stood:?}");
+
+    // Stunned (2 s, cast on itself): the same.
+    bot.familiar_cast(skill(3, 9)).unwrap();
+    message(&mut bot, |message| match message {
+        ServerMessage::SkillEffect(effect) if effect.caster == Some(pet.id) => Some(effect),
+        ServerMessage::SkillFailed(failure) if failure.seq == Some(3) => panic!("{failure:?}"),
+        _ => None,
+    })
+    .await;
+    run(&world, Command::MoveNpc(pet.id, fell)).await;
+    ticks(&world, hz).await;
+    let stunned = npc_position(&world, pet.id).await;
+    assert!(distance(stunned, fell) < 0.01, "{stunned:?}");
+    ticks(&world, hz * 4).await;
+    let followed = npc_position(&world, pet.id).await;
+    assert!(distance(followed, owner_at) < 2.5, "{followed:?}");
+
+    // Exactly the leash away: no pull back to the owner; it walks back in WLD-053 steps, the next
+    // one `npc.step_time` (1.5 s, 30 ticks) after the first.
+    run(&world, Command::MoveNpc(pet.id, [22.0, 0.0, 12.0])).await;
+    ticks(&world, 2).await;
+    let first = npc_position(&world, pet.id).await;
+    assert!(
+        first[0] < 21.0 && distance(first, [12.0, 0.0, 10.0]) > 1.0,
+        "pulled back by the leash, or no step: {first:?}"
+    );
+    ticks(&world, 29).await;
+    assert_eq!(npc_position(&world, pet.id).await, first);
+    ticks(&world, 1).await;
+    let second = npc_position(&world, pet.id).await;
+    assert!(distance(second, first) > 1.0, "{second:?}");
+
+    // FMS-031: within `follow_distance` of its owner it stays where it is.
+    let near = [13.0, 0.0, 12.0];
+    run(&world, Command::MoveNpc(pet.id, near)).await;
+    ticks(&world, hz * 2).await;
+    assert_eq!(npc_position(&world, pet.id).await, near);
+    // Exactly `follow_distance` (2 m) away, beside the owner: it stays too.
+    let beside = [14.0, 0.0, 12.0];
+    run(&world, Command::MoveNpc(pet.id, beside)).await;
+    ticks(&world, hz * 2).await;
+    assert_eq!(npc_position(&world, pet.id).await, beside);
+
+    // FMS-044: a guard whose search range is 0 searches nothing, not even an enemy standing exactly
+    // at its owner's point.
+    let guard = summon(&mut bot, 4, 3).await;
+    set_stance(&mut bot, 5, guard.id, Stance::Guard, CompanionCode::Ok).await;
+    spawn(&world, 2, owner_at).await;
+    ticks(&world, hz).await;
+    assert_eq!(target_of(&world, guard.id).await, None);
+
+    // FMS-045: at `watch` it stays at its point and does not follow.
+    set_stance(&mut bot, 6, guard.id, Stance::Watch, CompanionCode::Ok).await;
+    let watching = [18.0, 0.0, 12.0];
+    run(&world, Command::MoveNpc(guard.id, watching)).await;
+    ticks(&world, hz * 2).await;
+    assert_eq!(npc_position(&world, guard.id).await, watching);
+    world.end().await;
+}
+
+/// FMS-041 to FMS-043 and FMS-071: what a companion takes from a strike follows its stance, its
+/// side and its hunger: at `protect` it does not take what its owner strikes, only what strikes its
+/// owner; at `assist` it does not take a friendly NPC its owner strikes; hungry, at `protect`, it
+/// takes nothing. MSG-097: two changes of its vitals inside 250 ms send one `CompanionVitals`, the
+/// second when the window ends. FMS-055: its corpse stays `companions.corpse_time` (3 s).
+#[tokio::test]
+async fn fms_041_042_055_071_reactions_by_stance_side_and_hunger_vitals_window_and_corpse() {
+    let _timed = Timed::start("fms_041_042_071");
+    let hz = 20;
+    let world = start_hz(
+        &[
+            ("tables/npc_templates.toml", NPCS),
+            ("tables/npc_combat.toml", COMBAT),
+            ("profile/rules/regen.luau", NO_REGEN),
+            (
+                "profile/rules/reaction_test.luau",
+                "return { hit_chance=function() return 'normal' end, damage=function() return {hp=1,mp=0,attacker_hp=0,attacker_mp=0,stun=0} end }",
+            ),
+        ],
+        hz,
+    )
+    .await;
+    let hz = u64::from(hz);
+    let id = owner(
+        &world,
+        "Keeper",
+        GmLevel::Administrator,
+        holding(vec![worn(700, 600)]),
+    )
+    .await;
+    record(&world, id, 700, 1, "Penny", |_| ()).await;
+    let (mut bot, keeper, _) = world.join("Keeper", id).await;
+    let pet = summon(&mut bot, 2, 1).await;
+    let enemy = spawn(&world, 2, [5.0, 0.0, 4.0]).await;
+    let friend = spawn(&world, 1, [3.0, 0.0, 4.0]).await;
+
+    set_stance(&mut bot, 3, pet.id, Stance::Protect, CompanionCode::Ok).await;
+    run(
+        &world,
+        Command::Strike {
+            attacker: keeper,
+            target: enemy,
+        },
+    )
+    .await;
+    assert_eq!(
+        target_of(&world, pet.id).await,
+        None,
+        "protect assisted its owner"
+    );
+    npc_strike(&world, enemy, keeper).await;
+    assert_eq!(target_of(&world, pet.id).await, Some(enemy));
+    assert_eq!(
+        order(&mut bot, 4, pet.id, CompanionCommandKind::Stop).await,
+        CompanionCode::Ok
+    );
+
+    set_stance(&mut bot, 5, pet.id, Stance::Assist, CompanionCode::Ok).await;
+    run(
+        &world,
+        Command::Strike {
+            attacker: keeper,
+            target: friend,
+        },
+    )
+    .await;
+    assert_eq!(target_of(&world, pet.id).await, None, "assist took a friend");
+
+    set_stance(&mut bot, 6, pet.id, Stance::Protect, CompanionCode::Ok).await;
+    gm_as(&mut bot, "familiarfeed 0", true).await;
+    npc_strike(&world, enemy, keeper).await;
+    assert_eq!(
+        target_of(&world, pet.id).await,
+        None,
+        "a hungry companion took a target"
+    );
+    gm_as(&mut bot, "familiarfeed 100", true).await;
+
+    // MSG-097: struck on two ticks in a row, the second vitals wait for the window.
+    ticks(&world, hz).await;
+    session_barrier(&mut bot, |_| false).await;
+    let vitals_of_pet = |message: &ServerMessage| matches!(message, ServerMessage::CompanionVitals(vitals) if vitals.id == pet.id);
+    run(&world, Command::Kill(enemy)).await;
+    let striker = spawn(&world, 2, [5.0, 0.0, 4.0]).await;
+    npc_strike(&world, striker, pet.id).await;
+    ticks(&world, 1).await;
+    message(&mut bot, |message| vitals_of_pet(&message).then_some(())).await;
+    npc_strike(&world, striker, pet.id).await;
+    ticks(&world, 1).await;
+    session_barrier(&mut bot, vitals_of_pet).await;
+    ticks(&world, hz / 4).await;
+    message(&mut bot, |message| vitals_of_pet(&message).then_some(())).await;
+
+    // FMS-055: the corpse stays 3 s.
+    run(&world, Command::Kill(pet.id)).await;
+    ticks(&world, hz).await;
+    assert!(matches!(
+        run(&world, Command::InspectBrain(pet.id)).await,
+        Reply::Brain { .. }
+    ));
+    session_barrier(
+        &mut bot,
+        |message| matches!(message, ServerMessage::EntityDespawn(despawn) if despawn.id == pet.id),
+    )
+    .await;
+    ticks(&world, hz * 2).await;
+    message(&mut bot, |message| match message {
+        ServerMessage::EntityDespawn(despawn) if despawn.id == pet.id => Some(()),
+        _ => None,
+    })
+    .await;
     world.end().await;
 }

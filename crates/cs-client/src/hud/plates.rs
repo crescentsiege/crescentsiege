@@ -436,25 +436,38 @@ impl Plates {
             }
         }
         if !player {
-            let npc_type = npc_type(entity, frame.tables).unwrap_or_default();
-            if frame.gm_level >= frame.settings.gm_level {
-                let info = frame.text.hud(
-                    HudString::GmNpc,
-                    &[("id", uint(entity.id)), ("type", uint(npc_type))],
-                );
-                lines.push(line(info, &self.info_style, 0xff00ff00));
-            }
-            if (self.title_types.is_empty() || self.title_types.contains(&npc_type))
-                && let Some(Column::Text(title)) =
-                    template(entity, frame.tables).and_then(|row| row.get("title"))
-                && !title.is_empty()
-            {
-                let title = frame.text.hud(
-                    HudString::NpcTitle,
-                    &[("title", Value::Text(&frame.text.format(title, &[])))],
-                );
-                lines.push(line(title, &self.npc_title_style, colour));
-            }
+            let gm_view = frame.gm_level >= frame.settings.gm_level;
+            self.npc_lines(frame.text, frame.tables, gm_view, entity, colour, lines);
+        }
+    }
+
+    /// An NPC's GM line (with `gm_view`) and title line, both by its type (Q-1749: the assigned type first).
+    fn npc_lines(
+        &self,
+        text: Text<'_>,
+        tables: &BTreeMap<String, Table>,
+        gm_view: bool,
+        entity: &Entity,
+        colour: u32,
+        lines: &mut Vec<Line>,
+    ) {
+        let npc_type = npc_type(entity, tables).unwrap_or_default();
+        if gm_view {
+            let info = text.hud(
+                HudString::GmNpc,
+                &[("id", uint(entity.id)), ("type", uint(npc_type))],
+            );
+            lines.push(line(info, &self.info_style, 0xff00ff00));
+        }
+        if (self.title_types.is_empty() || self.title_types.contains(&npc_type))
+            && let Some(Column::Text(title)) = template(entity, tables).and_then(|row| row.get("title"))
+            && !title.is_empty()
+        {
+            let title = text.hud(
+                HudString::NpcTitle,
+                &[("title", Value::Text(&text.format(title, &[])))],
+            );
+            lines.push(line(title, &self.npc_title_style, colour));
         }
     }
 }
@@ -568,10 +581,22 @@ fn template<'a>(
     tables.get(NPC_TEMPLATES)?.get(entity.template)
 }
 
+/// Q-1749: the type every client lookup uses for an NPC or monster: the type its spawn assigned
+/// (`Entity::npc_type`), else its template's `type` (0 when the row has none). None when neither is known.
 pub(crate) fn npc_type(entity: &Entity, tables: &BTreeMap<String, Table>) -> Option<u8> {
-    Some(match template(entity, tables)?.get("type") {
-        Some(Column::UInt(value)) => u8::try_from(value).unwrap_or_default(),
-        _ => 0,
+    effective_npc_type(entity.npc_type, template(entity, tables))
+}
+
+/// `npc_type` before the entity exists: the assigned type `assigned`, else the template row's `type`.
+pub(crate) fn effective_npc_type(
+    assigned: Option<u8>,
+    template: Option<cs_formats::table::RowRef<'_>>,
+) -> Option<u8> {
+    assigned.or_else(|| {
+        Some(match template?.get("type") {
+            Some(Column::UInt(value)) => u8::try_from(value).unwrap_or_default(),
+            _ => 0,
+        })
     })
 }
 
@@ -620,4 +645,224 @@ fn line(text: String, style: &TextStyle, colour: u32) -> Line {
 
 fn uint<'a>(value: impl Into<u64>) -> Value<'a> {
     Value::UInt(value.into())
+}
+
+#[cfg(test)]
+mod type_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use cs_formats::{
+        strings::{self, Catalog},
+        table::{NoResolver, RowInput, TableBuilder},
+    };
+    use cs_profile::{
+        MANIFEST_ID, MemorySource,
+        engine::{engine_tables, profile_schema},
+    };
+
+    use super::*;
+    use crate::{
+        front::roles::FrontContent,
+        session::messages::{CharState, EntityKind as WireKind},
+        world::{
+            entities::WorldEntities,
+            hostility::{Hostility, ZoneRules},
+        },
+    };
+
+    const NPC: u32 = 5;
+    const ENEMY: u32 = 0xffff8080;
+    const NEUTRAL: u32 = 0xffc0c0ff;
+
+    fn content() -> FrontContent {
+        let tables = engine_tables().unwrap();
+        let source = MemorySource::new()
+            .with(
+                MANIFEST_ID,
+                "name='type-fixture'\nversion='1.0.0'\nprofile_api='1.18'\n[parts]\nvalues=['hud']",
+            )
+            .with(
+                "profile/hud.toml",
+                "relation.neutral_types = [{ zones = [], uses = ['name'], min_type = 5 }]\n\
+                 plate.npc_title_types = [5]\n",
+            );
+        let profile = Profile::load(&source, &profile_schema().unwrap(), &tables).unwrap();
+        let mut content = FrontContent::empty(profile).unwrap();
+        let mut templates = TableBuilder::new(tables.get(NPC_TEMPLATES).unwrap());
+        assert!(
+            templates.push_row(
+                RowInput::new(())
+                    .with("id", 1u32)
+                    .with("type", 0u8)
+                    .with("title", "hud.fixture.title")
+            )
+        );
+        content.tables.insert(
+            NPC_TEMPLATES.into(),
+            Table::from_bytes(templates.finish(&NoResolver).unwrap().bytes()).unwrap(),
+        );
+        content
+    }
+
+    fn catalog() -> Catalog {
+        let strings = strings::parse_source(
+            "en",
+            "hud",
+            b"'hud.plate.gm_npc'='#{id} type {type}'\n'hud.plate.npc_title'='[{title}]'\n\
+              'hud.fixture.title'='Keeper'",
+        )
+        .unwrap();
+        let mut catalog = Catalog::new("en").unwrap();
+        catalog
+            .insert("strings/en/hud.csstr", strings::write(&strings).unwrap())
+            .unwrap();
+        catalog
+    }
+
+    fn npc_spawn() -> ServerMessage {
+        ServerMessage::EntitySpawn {
+            id: NPC,
+            kind: WireKind::Npc,
+            template: 1,
+            name: String::new(),
+            position: [0.0, 0.0, 2.0],
+            heading: 0.0,
+            nation: 2,
+            level: 1,
+            hp_pct: 100,
+            state: 0,
+            appearance: vec![],
+            equipment: vec![],
+            zone_object: None,
+            form: None,
+            player: None,
+            wear: None,
+            social: None,
+            standing: None,
+            companion: None,
+            reach_radius: None,
+            arrival: None,
+            npc_type: None,
+        }
+    }
+
+    fn world(content: &FrontContent) -> WorldEntities {
+        let mut world = WorldEntities::new(&content.profile, 1);
+        assert!(world.observe(
+            &ServerMessage::EnterWorld {
+                zone: 1,
+                position: [0.0; 3],
+                heading: 0.0,
+                character: Box::new(CharState {
+                    id: 1,
+                    name: "Tester".into(),
+                    nation: 1,
+                    race: 1,
+                    class: 1,
+                    level: 1,
+                    zone: 1,
+                    appearance: vec![],
+                    equipment: vec![],
+                    hp: 100,
+                    hp_max: 100,
+                    mp: 0,
+                    mp_max: 0,
+                    stats: vec![],
+                    experience: 0,
+                    experience_next: 0,
+                    flags: 0,
+                    social: None,
+                }),
+                tick: 0,
+                tick_rate: 20,
+                time_of_day: 12.0,
+                entity: 1,
+            },
+            content,
+            0.0
+        ));
+        assert!(world.observe(&npc_spawn(), content, 0.0));
+        world
+    }
+
+    /// The NPC's name colour and its GM and title lines.
+    fn plate(content: &FrontContent, catalog: &Catalog, world: &WorldEntities) -> (u32, Vec<String>) {
+        let plates = Plates::new(&content.profile, &HudSettings::from_profile(&content.profile));
+        let text = Text {
+            profile: &content.profile,
+            catalog,
+            language: "en",
+        };
+        let frame = NameFrame {
+            marks: PlateMarks {
+                entities: &world.store,
+                hostility: Hostility::new(content, 1, ZoneRules::default(), &[]),
+                event_player: None,
+                party: &[],
+            },
+            tables: &content.tables,
+            text,
+            zone: 1,
+            gm_level: 0,
+            gm_threshold: 1,
+        };
+        let own = world.store.own_entity().unwrap();
+        let npc = world.store.get(NPC).unwrap();
+        let colour = plates.name_line(frame, own, npc).unwrap().colour;
+        let mut lines = Vec::new();
+        plates.npc_lines(text, &content.tables, true, npc, colour, &mut lines);
+        (colour, lines.into_iter().map(|line| line.text).collect())
+    }
+
+    /// Q-1749 (MSG-001 `EntitySpawn.npc_type`, HUD-070, HUD-011): the type a spawn assigns an NPC replaces its
+    /// template's in the plate's relation (here the neutral name colour), the GM line and the title types; a later
+    /// spawn without it goes back to the template's type.
+    #[test]
+    fn q_1749_plates_prefer_the_assigned_npc_type_until_a_spawn_without_it() {
+        let content = content();
+        let catalog = catalog();
+        let mut world = world(&content);
+        assert_eq!(world.store.get(NPC).unwrap().npc_type, None);
+        assert_eq!(
+            plate(&content, &catalog, &world),
+            (ENEMY, vec!["#5 type 0".to_owned()])
+        );
+        world.store.set_npc_type(NPC, Some(5));
+        assert_eq!(
+            plate(&content, &catalog, &world),
+            (NEUTRAL, vec!["#5 type 5".to_owned(), "[Keeper]".to_owned()])
+        );
+        assert!(world.observe(&npc_spawn(), &content, 1.0));
+        assert_eq!(world.store.get(NPC).unwrap().npc_type, None);
+        assert_eq!(
+            plate(&content, &catalog, &world),
+            (ENEMY, vec!["#5 type 0".to_owned()])
+        );
+    }
+
+    /// Q-1749 (MSG-001 `EntitySpawn.npc_type`, ENT-014, HUD-011, HUD-070): a spawn carrying `npc_type` gives the NPC
+    /// that type, which its plate's relation, GM line and title follow; a re-spawn of the same id without it replaces
+    /// the record in place and goes back to the template's type.
+    #[test]
+    fn q_1749_a_typed_spawn_sets_the_plate_type_and_a_spawn_without_it_resets_it() {
+        let content = content();
+        let catalog = catalog();
+        let mut world = world(&content);
+        let mut typed = npc_spawn();
+        if let ServerMessage::EntitySpawn { npc_type, .. } = &mut typed {
+            *npc_type = Some(5);
+        }
+        assert!(world.observe(&typed, &content, 1.0));
+        assert_eq!(world.store.get(NPC).unwrap().npc_type, Some(5));
+        assert_eq!(
+            plate(&content, &catalog, &world),
+            (NEUTRAL, vec!["#5 type 5".to_owned(), "[Keeper]".to_owned()])
+        );
+        assert!(world.observe(&npc_spawn(), &content, 2.0));
+        assert_eq!(world.store.get(NPC).unwrap().npc_type, None);
+        assert_eq!(
+            plate(&content, &catalog, &world),
+            (ENEMY, vec!["#5 type 0".to_owned()])
+        );
+    }
 }

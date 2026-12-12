@@ -79,6 +79,12 @@ impl ResolvedSpawn<'_> {
     pub fn zone_object(&self) -> Option<u32> {
         self.spawn.zone_object.or(self.npc.template.zone_object)
     }
+
+    /// SVD-010 (Q-1749): the NPC type the spawn assigns its copies, when it differs from the
+    /// template's `type`; none keeps the template's.
+    pub fn npc_type(&self) -> Option<u8> {
+        self.spawn.npc_type.filter(|t| *t != self.npc.template.r#type)
+    }
 }
 
 /// Built during release validation and shared by the server through its content bundle.
@@ -117,6 +123,13 @@ impl ServerData {
 
     pub fn levels(&self) -> Option<&Levels> {
         self.levels.as_ref()
+    }
+
+    /// Q-1749: the lowest-id NPC template whose `type` is `npc_type`, the template whose `talk`,
+    /// `menu`, `shop` and `service` columns route an NPC assigned that type. None when no
+    /// template of the release carries it.
+    pub fn type_template(&self, npc_type: u8) -> Option<u32> {
+        self.templates.as_ref()?.type_template(npc_type)
     }
 
     pub fn npc(&self, id: u32) -> Option<NpcDefinition<'_>> {
@@ -199,7 +212,19 @@ impl ServerData {
     ) -> Self {
         validate::check_rows(tables, hosted, profile, diagnostics);
         let zones = zones::load(tables, hosted, geometry, assets, resolver, profile, diagnostics);
-        let shops = shops::load(tables, diagnostics);
+        let shops = shops::load(
+            tables,
+            |item| {
+                inventory
+                    .catalog
+                    .resolve(item)
+                    .and_then(|view| match view.get("price") {
+                        Some(cs_world::items::ItemValue::UInt(price)) => Some(price),
+                        _ => None,
+                    })
+            },
+            diagnostics,
+        );
         let mall_offers = crate::mall::load_offers(tables, inventory, diagnostics);
         let events = events::Events::load(
             &assets.events,

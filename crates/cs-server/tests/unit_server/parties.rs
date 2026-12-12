@@ -146,6 +146,11 @@ async fn result(bot: &mut Bot, expected: PartyCode) {
 
 /// `PartyInfo`, then one `PartyMember` per member, leader first.
 async fn party_copy(bot: &mut Bot, members: &[CharId]) -> PartyInfo {
+    party_copy_members(bot, members).await.0
+}
+
+/// [`party_copy`], with each `PartyMember`'s entity.
+async fn party_copy_members(bot: &mut Bot, members: &[CharId]) -> (PartyInfo, Vec<Option<EntityId>>) {
     let info = message(bot, |message| match message {
         ServerMessage::PartyInfo(info) => Some(info),
         ServerMessage::PartyMember(member) => panic!("member before party info: {member:?}"),
@@ -153,6 +158,7 @@ async fn party_copy(bot: &mut Bot, members: &[CharId]) -> PartyInfo {
     })
     .await;
     assert_eq!(info.leader, members[0].0);
+    let mut rows = Vec::new();
     for &id in members {
         let member = message(bot, |message| match message {
             ServerMessage::PartyMember(member) => Some(member.member),
@@ -163,8 +169,9 @@ async fn party_copy(bot: &mut Bot, members: &[CharId]) -> PartyInfo {
         assert_eq!(member.leader, id.0 == info.leader);
         assert_eq!(member.class, 1);
         assert!(member.level >= 1 && member.hp_max >= member.hp);
+        rows.push(member.entity);
     }
-    info
+    (info, rows)
 }
 
 async fn form(a: &mut Bot, b: &mut Bot, ids: [CharId; 2], name: &str) -> PartyInfo {
@@ -249,6 +256,133 @@ return {
 }
 "#;
 
+/// NQS-062, NQS-063: a promotion in one party leaves another inviter's pending invitation live:
+/// it is accepted after the promotion and forms that inviter's party.
+#[tokio::test]
+async fn nqs_062_063_a_promotion_keeps_other_inviters_invitations() {
+    let _timed = Timed::start("nqs_063_promote_invites");
+    let world = party_world(party_content("", "[party]\ninvite_interval=0.0")).await;
+    let players = ["Chief", "Buddy", "Other", "Stranger"].map(|name| Player::at(name, 1));
+    let ids = seed(&world, &players).await;
+    let (mut chief, _, _) = world.join("Chief", ids[0]).await;
+    let (mut buddy, _, _) = world.join("Buddy", ids[1]).await;
+    let (mut other, _, _) = world.join("Other", ids[2]).await;
+    let (mut stranger, _, _) = world.join("Stranger", ids[3]).await;
+    form(&mut chief, &mut buddy, [ids[0], ids[1]], "Buddy").await;
+    invite(&other, "Stranger");
+    invited(&mut stranger, ids[2]).await;
+    chief.party_promote(PartyPromote { member: ids[1].0 }).unwrap();
+    leader(&mut chief, ids[1]).await;
+    answer(&stranger, ids[2], true, false);
+    party_copy(&mut other, &[ids[2], ids[3]]).await;
+    party_copy(&mut stranger, &[ids[2], ids[3]]).await;
+    world.end().await;
+}
+
+/// NQS-063, NQS-084: a member leaving withdraws only its own requests: a seeker's pending join ask
+/// to the leader survives another member leaving, and the leader's acceptance then adds it.
+#[tokio::test]
+async fn nqs_063_084_a_member_leaving_keeps_other_join_asks() {
+    let _timed = Timed::start("nqs_084_leave_asks");
+    let world = party_world(party_content(
+        "",
+        "[party]\ninvite_interval=0.0\n[board]\nquery_interval=0.0",
+    ))
+    .await;
+    let players = ["Chief", "Buddy", "Leaver", "Seeker"].map(|name| Player::at(name, 1));
+    let ids = seed(&world, &players).await;
+    let (mut chief, _, _) = world.join("Chief", ids[0]).await;
+    let (mut buddy, _, _) = world.join("Buddy", ids[1]).await;
+    let (mut leaver, _, _) = world.join("Leaver", ids[2]).await;
+    let (mut seeker, _, _) = world.join("Seeker", ids[3]).await;
+    form(&mut chief, &mut buddy, [ids[0], ids[1]], "Buddy").await;
+    join(&mut chief, &mut leaver, ids[0], &ids[..3], "Leaver").await;
+    register(&chief, BoardKind::Party, "Recruiting");
+    board_result(&mut chief, BoardAction::Register, BoardKind::Party, PartyCode::Ok).await;
+    asked(&mut chief, &seeker, ids[3]).await;
+    leaver.party_leave().unwrap();
+    removed(&mut chief, ids[2], PartyRemovedReason::Left).await;
+    chief
+        .board_join_answer(BoardJoinAnswer {
+            seeker: ids[3].0,
+            accept: true,
+        })
+        .unwrap();
+    party_copy(&mut seeker, &[ids[0], ids[1], ids[3]]).await;
+    world.end().await;
+}
+
+const LIVE_VIEW_RULES: &str = r#"
+return {
+    party_allowed = function(_, invitee)
+        if invitee.money == 7 then
+            return "not_allowed"
+        end
+        return "ok"
+    end,
+}
+"#;
+
+/// NQS-062, NQS-084: `party_allowed` sees the characters as they are when a request is checked,
+/// not as they entered the world: money the joiner gained after its invitation fails the
+/// acceptance's re-check (`not_allowed` to both), a seeker that has it is declined `not_allowed`
+/// when it asks to join a registered party, and one that gained it after asking is declined
+/// `not_allowed` when the leader accepts.
+#[tokio::test]
+async fn nqs_062_084_party_rules_see_the_characters_as_they_are_now() {
+    let _timed = Timed::start("nqs_062_084_live");
+    let world = party_world(
+        party_content("", "[party]\ninvite_interval=0.0\n[board]\nquery_interval=0.0").rules(LIVE_VIEW_RULES),
+    )
+    .await;
+    let players = [
+        Player::at("Chief", 1),
+        Player::at("Buddy", 1),
+        Player {
+            gm: true,
+            ..Player::at("Joiner", 1)
+        },
+        Player {
+            gm: true,
+            ..Player::at("Seeker", 1)
+        },
+    ];
+    let ids = seed(&world, &players).await;
+    let (mut chief, _, _) = world.join("Chief", ids[0]).await;
+    let (mut buddy, _, _) = world.join("Buddy", ids[1]).await;
+    let (mut joiner, _, _) = world.join("Joiner", ids[2]).await;
+    let (mut seeker, _, _) = world.join("Seeker", ids[3]).await;
+    form(&mut chief, &mut buddy, [ids[0], ids[1]], "Buddy").await;
+    invite(&chief, "Joiner");
+    invited(&mut joiner, ids[0]).await;
+    assert!(gm_reply(&mut joiner, "money 7").await.ok);
+    answer(&joiner, ids[0], true, false);
+    refused(&mut chief, "Joiner", PartyCode::NotAllowed).await;
+    refused(&mut joiner, "Chief", PartyCode::NotAllowed).await;
+
+    register(&chief, BoardKind::Party, "Recruiting");
+    board_result(&mut chief, BoardAction::Register, BoardKind::Party, PartyCode::Ok).await;
+    assert!(gm_reply(&mut seeker, "money 7").await.ok);
+    seeker
+        .board_join_ask(BoardJoinAsk {
+            leader: "Chief".into(),
+        })
+        .unwrap();
+    board_declined(&mut seeker, PartyCode::NotAllowed).await;
+    // Asked without it, then gained before the leader accepts: the acceptance declines it.
+    assert!(gm_reply(&mut seeker, "money 0").await.ok);
+    asked(&mut chief, &seeker, ids[3]).await;
+    assert!(gm_reply(&mut seeker, "money 7").await.ok);
+    chief
+        .board_join_answer(BoardJoinAnswer {
+            seeker: ids[3].0,
+            accept: true,
+        })
+        .unwrap();
+    board_declined(&mut seeker, PartyCode::NotAllowed).await;
+    world.end().await;
+}
+
 /// NQS-060, NQS-062, NQS-063: a formation sends both players `PartyInfo` then the leader and the
 /// joiner as `PartyMember`; a joiner of an existing party gets the whole party and the others its
 /// `PartyMember`; an acceptance re-checks the rules with the clan-only result stored on
@@ -271,8 +405,11 @@ async fn nqs_060_062_063_formation_acceptance_and_management() {
     let players = ["Chief", "First", "Second", "Third", "Last", "Other"].map(|name| Player::at(name, 1));
     let ids = seed(&world, &players).await;
     let mut bots = Vec::new();
+    let mut entities = Vec::new();
     for (player, &id) in players.iter().zip(&ids) {
-        bots.push(world.join(player.name, id).await.0);
+        let (bot, entity, _) = world.join(player.name, id).await;
+        bots.push(bot);
+        entities.push(entity);
     }
     let [chief, first, second, third, last, other] = bots.as_mut_slice() else {
         unreachable!()
@@ -284,8 +421,10 @@ async fn nqs_060_062_063_formation_acceptance_and_management() {
     invite(chief, "Second");
     invited(second, ids[0]).await;
     answer(first, ids[0], true, false);
-    let copy = party_copy(chief, &ids[..2]).await;
+    let (copy, shown) = party_copy_members(chief, &ids[..2]).await;
     assert_eq!(copy, party_copy(first, &ids[..2]).await);
+    // Members in the receiver's zone come with their entities.
+    assert_eq!(shown, [Some(entities[0]), Some(entities[1])]);
     // The formation stored `party_form_clan_only` (true: First), so Second is refused `clan`.
     answer(second, ids[0], true, false);
     refused(chief, "Second", PartyCode::Clan).await;
@@ -368,7 +507,7 @@ async fn nqs_060_062_063_formation_acceptance_and_management() {
 /// an acceptance from another zone is refused `zone` to both; with `zone_change = leave` a zone
 /// change removes the member (`PartyRemoved { zone }`) before its `ZoneChange`; a member who
 /// leaves the world stays in grace (`PartyMemberInfo` offline, no entity), and returning within
-/// it gets the party again; an invitation expires after `invite_timeout` (`timeout`); a member past
+/// it gets the party again once in its zone, and nothing of it before; an invitation expires after `invite_timeout` (`timeout`); a member past
 /// its grace is removed `offline`; with `leader_leaves = disband` the leader's leave disbands.
 #[tokio::test]
 async fn nqs_062_064_declines_zone_change_grace_and_expiry() {
@@ -376,7 +515,7 @@ async fn nqs_062_064_declines_zone_change_grace_and_expiry() {
     let world = party_world(party_content(
         "[party]\nmembers_invite=true",
         "[party]\ninvite_interval=0.0\ninvite_timeout=5.0\nsame_zone=true\nleader_leaves='disband'\n\
-         zone_change='leave'\ndisconnect_grace=2.0",
+         zone_change='leave'\ndisconnect_grace=2.0\nloot_modes=['round_robin']",
     ))
     .await;
     let players = [
@@ -450,8 +589,18 @@ async fn nqs_062_064_declines_zone_change_grace_and_expiry() {
     .await;
     assert_eq!(offline.entity, None);
     let entry = buddy.select_character(ids[1].0).await.unwrap();
-    buddy.zone_ready(entry.zone).await.unwrap();
-    party_copy(&mut buddy, &[ids[0], ids[1], ids[6]]).await;
+    // Until it is in its zone again, a returning member is sent nothing of its party; then it
+    // gets the whole party.
+    chief
+        .party_loot(PartyLoot {
+            mode: PartyLootMode::RoundRobin,
+        })
+        .unwrap();
+    result(&mut chief, PartyCode::Ok).await;
+    let entered = buddy.zone_ready(entry.zone).await.unwrap();
+    assert!(entered.party_events.is_empty(), "{:?}", entered.party_events);
+    let copy = party_copy(&mut buddy, &[ids[0], ids[1], ids[6]]).await;
+    assert_eq!(copy.loot, PartyLootMode::RoundRobin);
     let online = message(&mut chief, |message| match message {
         ServerMessage::PartyMemberInfo(info) if info.member == ids[1].0 && info.entity.is_some() => {
             Some(info)
@@ -496,6 +645,244 @@ async fn nqs_062_064_declines_zone_change_grace_and_expiry() {
     chief.party_leave().unwrap();
     removed(&mut buddy, ids[0], PartyRemovedReason::Left).await;
     disbanded(&mut buddy, PartyDisbandedReason::LeaderLeft).await;
+    world.end().await;
+}
+
+/// NQS-061 step 5 (Q-1441): an invitee with a trade open is `busy` at the invitation already.
+#[tokio::test]
+async fn nqs_061_an_invitee_with_a_trade_open_is_busy() {
+    let _timed = Timed::start("nqs_061_trade");
+    let world = party_world(party_content("", "[party]\ninvite_interval=0.0")).await;
+    let players = [
+        Player::at("Chief", 1),
+        Player::at("Trader", 1),
+        Player::at("Partner", 1),
+    ];
+    let ids = seed(&world, &players).await;
+    let (mut chief, _, _) = world.join("Chief", ids[0]).await;
+    let (mut trader, _, _) = world.join("Trader", ids[1]).await;
+    let (mut partner, partner_entity, _) = world.join("Partner", ids[2]).await;
+    trader.ask_trade(partner_entity).unwrap();
+    message(&mut partner, |message| {
+        matches!(message, ServerMessage::TradeAsked(_)).then_some(())
+    })
+    .await;
+    partner.answer_trade(true).unwrap();
+    message(&mut trader, |message| match message {
+        ServerMessage::TradeState(state) if state.state == cs_bot::proto::TradePhase::Open => Some(()),
+        _ => None,
+    })
+    .await;
+    invite(&chief, "Trader");
+    refused(&mut chief, "Trader", PartyCode::Busy).await;
+    world.end().await;
+}
+
+/// NQS-062, NQS-063: a disband withdraws only its own party's invitations: another player's
+/// pending invitation stays and its acceptance forms that party.
+#[tokio::test]
+async fn nqs_062_063_a_disband_keeps_other_invitations() {
+    let _timed = Timed::start("nqs_063_disband");
+    let world = party_world(party_content("", "[party]\ninvite_interval=0.0")).await;
+    let players = ["Chief", "First", "Other", "Third"].map(|name| Player::at(name, 1));
+    let ids = seed(&world, &players).await;
+    let (mut chief, _, _) = world.join("Chief", ids[0]).await;
+    let (mut first, _, _) = world.join("First", ids[1]).await;
+    let (mut other, _, _) = world.join("Other", ids[2]).await;
+    let (mut third, _, _) = world.join("Third", ids[3]).await;
+    form(&mut chief, &mut first, [ids[0], ids[1]], "First").await;
+    invite(&other, "Third");
+    invited(&mut third, ids[2]).await;
+    chief.party_disband().unwrap();
+    for bot in [&mut chief, &mut first] {
+        disbanded(bot, PartyDisbandedReason::Leader).await;
+    }
+    answer(&third, ids[2], true, false);
+    let info = party_copy(&mut other, &[ids[2], ids[3]]).await;
+    assert_eq!(party_copy(&mut third, &[ids[2], ids[3]]).await, info);
+    world.end().await;
+}
+
+/// NQS-062: an inviter that leaves its party loses its pending invitations: their acceptance is
+/// ignored (no `PartyInfo`, no `PartyRefused`).
+#[tokio::test]
+async fn nqs_062_an_inviter_leaving_its_party_loses_its_invitations() {
+    let _timed = Timed::start("nqs_062_inviter_left");
+    let world = party_world(party_content(
+        "[party]\nmembers_invite=true",
+        "[party]\ninvite_interval=0.0",
+    ))
+    .await;
+    let players = ["Chief", "First", "Second", "Third"].map(|name| Player::at(name, 1));
+    let ids = seed(&world, &players).await;
+    let (mut chief, _, _) = world.join("Chief", ids[0]).await;
+    let (mut first, _, _) = world.join("First", ids[1]).await;
+    let (mut second, _, _) = world.join("Second", ids[2]).await;
+    let (mut third, third_entity, _) = world.join("Third", ids[3]).await;
+    form(&mut chief, &mut first, [ids[0], ids[1]], "First").await;
+    join(
+        &mut chief,
+        &mut second,
+        ids[0],
+        &[ids[0], ids[1], ids[2]],
+        "Second",
+    )
+    .await;
+    invite(&first, "Third");
+    invited(&mut third, ids[1]).await;
+    first.party_leave().unwrap();
+    for bot in [&mut chief, &mut first, &mut second] {
+        removed(bot, ids[1], PartyRemovedReason::Left).await;
+    }
+    answer(&third, ids[1], true, false);
+    let seen = zone_barrier(&mut third, third_entity).await;
+    assert!(
+        !seen.iter().any(|message| matches!(
+            message,
+            ServerMessage::PartyInfo(_) | ServerMessage::PartyRefused(_)
+        )),
+        "{seen:?}"
+    );
+    world.end().await;
+}
+
+/// NQS-062, NQS-063 (Q-1729): with `members_invite` off, a leader that promotes another member
+/// stops being able to invite, so its pending invitation is withdrawn at the promotion: the
+/// invitee's acceptance is ignored (no `PartyInfo`, no `PartyRefused` to either player) and the
+/// party keeps its two members, as the new leader's own invitation then shows. With
+/// `members_invite` on, the same acceptance joins the promoted party.
+#[tokio::test]
+async fn nqs_062_063_q_1729_a_promotion_withdraws_the_old_leaders_invitations() {
+    let _timed = Timed::start("nqs_062_q_1729_promotion");
+    promotion_with_an_invitation_pending(false).await;
+    promotion_with_an_invitation_pending(true).await;
+}
+
+/// Chief and Member form a party, Chief invites Outsider, then promotes Member; Outsider accepts.
+async fn promotion_with_an_invitation_pending(members_invite: bool) {
+    let world = party_world(party_content(
+        &format!("[party]\nmembers_invite={members_invite}"),
+        "[party]\ninvite_interval=0.0",
+    ))
+    .await;
+    let players = ["Chief", "Member", "Outsider"].map(|name| Player::at(name, 1));
+    let ids = seed(&world, &players).await;
+    let (mut chief, chief_entity, _) = world.join("Chief", ids[0]).await;
+    let (mut member, _, _) = world.join("Member", ids[1]).await;
+    let (mut outsider, outsider_entity, _) = world.join("Outsider", ids[2]).await;
+    form(&mut chief, &mut member, [ids[0], ids[1]], "Member").await;
+    invite(&chief, "Outsider");
+    invited(&mut outsider, ids[0]).await;
+    chief.party_promote(PartyPromote { member: ids[1].0 }).unwrap();
+    for bot in [&mut chief, &mut member] {
+        leader(bot, ids[1]).await;
+    }
+    answer(&outsider, ids[0], true, false);
+    let promoted = [ids[1], ids[0], ids[2]];
+    if members_invite {
+        party_copy(&mut outsider, &promoted).await;
+        for bot in [&mut chief, &mut member] {
+            let joined = message(bot, |message| match message {
+                ServerMessage::PartyMember(row) => Some(row.member.id),
+                _ => None,
+            })
+            .await;
+            assert_eq!(joined, ids[2].0);
+        }
+        world.end().await;
+        return;
+    }
+    let seen = zone_barrier(&mut outsider, outsider_entity).await;
+    assert!(
+        !seen.iter().any(|message| matches!(
+            message,
+            ServerMessage::PartyInfo(_) | ServerMessage::PartyMember(_) | ServerMessage::PartyRefused(_)
+        )),
+        "{seen:?}"
+    );
+    let seen = zone_barrier(&mut chief, chief_entity).await;
+    assert!(
+        !seen.iter().any(|message| matches!(
+            message,
+            ServerMessage::PartyMember(_) | ServerMessage::PartyRefused(_)
+        )),
+        "{seen:?}"
+    );
+    // The party is unchanged and Outsider holds no invitation: the new leader's invitation is
+    // not `pending`, and its acceptance shows the two members before the joiner.
+    invite(&member, "Outsider");
+    invited(&mut outsider, ids[1]).await;
+    answer(&outsider, ids[1], true, false);
+    party_copy(&mut outsider, &promoted).await;
+    world.end().await;
+}
+
+/// NQS-061: an invitation finds its player by the current name: after a rename the old name is
+/// `not_found` and the new one is invited.
+#[tokio::test]
+async fn nqs_061_an_invitation_names_the_player_by_its_current_name() {
+    let _timed = Timed::start("nqs_061_rename");
+    let world = party_world(party_content("", "[party]\ninvite_interval=0.0")).await;
+    let players = [
+        Player {
+            gm: true,
+            ..Player::at("Chief", 1)
+        },
+        Player::at("Member", 1),
+    ];
+    let ids = seed(&world, &players).await;
+    let (mut chief, _, _) = world.join("Chief", ids[0]).await;
+    let (mut member, _, _) = world.join("Member", ids[1]).await;
+    assert!(gm_reply(&mut chief, "rename Member Nova").await.ok);
+    invite(&chief, "Member");
+    refused(&mut chief, "Member", PartyCode::NotFound).await;
+    invite(&chief, "Nova");
+    invited(&mut member, ids[0]).await;
+    world.end().await;
+}
+
+/// NQS-064, NQS-069: with the default `zone_change` a member entering a zone gets `PartyMemberInfo` of
+/// every other member as seen from there: back in the zone of the others, with their entities;
+/// NQS-069: there its spawn carries `in_party`.
+#[tokio::test]
+async fn nqs_064_069_a_member_entering_a_zone_gets_the_others_and_shows_its_party() {
+    let _timed = Timed::start("nqs_064_enter");
+    let world = party_world(party_content("", "[party]\ninvite_interval=0.0")).await;
+    let players = [
+        Player::at("Chief", 1),
+        Player {
+            gm: true,
+            ..Player::at("Traveller", 1)
+        },
+    ];
+    let ids = seed(&world, &players).await;
+    let (mut chief, chief_entity, _) = world.join("Chief", ids[0]).await;
+    let (mut traveller, _, _) = world.join("Traveller", ids[1]).await;
+    form(&mut chief, &mut traveller, [ids[0], ids[1]], "Traveller").await;
+    move_zone(&mut traveller, 2).await;
+    traveller.gm_command("zone 1").unwrap();
+    message(&mut traveller, |message| {
+        matches!(message, ServerMessage::ZoneChange(change) if change.zone == 1).then_some(())
+    })
+    .await;
+    let entry = traveller.zone_ready(1).await.unwrap();
+    let mut seen = entry.party_events;
+    seen.extend(zone_barrier(&mut traveller, chief_entity).await);
+    let chief_info: Vec<_> = seen
+        .iter()
+        .filter_map(|message| match message {
+            ServerMessage::PartyMemberInfo(info) if info.member == ids[0].0 => Some(info.entity),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(chief_info, [Some(chief_entity)], "{seen:?}");
+    // NQS-069: its spawn there carries its party bits.
+    let bits = message(&mut chief, |message| match message {
+        ServerMessage::EntitySpawn(spawn) if spawn.name == "Traveller" => Some(spawn.state),
+        _ => None,
+    })
+    .await;
+    assert_eq!(bits & (IN_PARTY | PARTY_LEADER | RECRUIT_MASK | 1), IN_PARTY);
     world.end().await;
 }
 
@@ -847,13 +1234,13 @@ async fn nqs_065_066_068_069_chat_scopes_loot_mode_and_state_bits() {
 
 /// NQS-065: `PartyVitals` coalesce the latest values of every member that changed, at most once per
 /// `vitals_interval`, to every member but the subject; `PartyPositions` carry each member's zone
-/// and x, z.
+/// and x, z, once per `positions_interval`.
 #[tokio::test]
 async fn nqs_065_vitals_coalesce_and_positions() {
     let _timed = Timed::start("nqs_065");
     let world = party_world(party_content(
         "",
-        "[party]\ninvite_interval=0.0\nvitals_interval=1.0\npositions_interval=0.1",
+        "[party]\ninvite_interval=0.0\nvitals_interval=1.0\npositions_interval=0.5",
     ))
     .await;
     let players = [
@@ -864,12 +1251,12 @@ async fn nqs_065_vitals_coalesce_and_positions() {
     let ids = seed(&world, &players).await;
     let (mut chief, a, _) = world.join("Chief", ids[0]).await;
     let (mut buddy, b, _) = world.join("Buddy", ids[1]).await;
-    let (mut other, _, _) = world.join("Other", ids[2]).await;
+    let (mut other, other_entity, _) = world.join("Other", ids[2]).await;
     form(&mut chief, &mut buddy, [ids[0], ids[1]], "Buddy").await;
     join(&mut chief, &mut other, ids[0], &ids, "Other").await;
     // The intervals run on Tokio's clock.
     tokio::time::pause();
-    tokio::time::advance(Duration::from_millis(150)).await;
+    tokio::time::advance(Duration::from_millis(600)).await;
     let positions = message(&mut other, |message| match message {
         ServerMessage::PartyPositions(positions) => Some(positions.positions),
         _ => None,
@@ -882,7 +1269,27 @@ async fn nqs_065_vitals_coalesce_and_positions() {
             .collect::<Vec<_>>(),
         [(ids[0].0, 1, 6.0, 4.0), (ids[1].0, 1, 6.0, 4.0)]
     );
+    // None again within the interval.
+    zone_barrier(&mut other, other_entity).await;
+    tokio::time::advance(Duration::from_millis(100)).await;
+    let early = zone_barrier(&mut other, other_entity).await;
+    assert!(
+        !early
+            .iter()
+            .any(|message| matches!(message, ServerMessage::PartyPositions(_))),
+        "{early:?}"
+    );
+    // An interval passes with no change, then a change within the next interval waits for its end.
+    tokio::time::advance(Duration::from_millis(1_100)).await;
     world.zone(CombatTestCommand::Kill(a)).await;
+    tokio::time::advance(Duration::from_millis(200)).await;
+    let early = zone_barrier(&mut other, other_entity).await;
+    assert!(
+        !early
+            .iter()
+            .any(|message| matches!(message, ServerMessage::PartyVitals(_))),
+        "{early:?}"
+    );
     world.zone(CombatTestCommand::Kill(b)).await;
     tokio::time::advance(Duration::from_millis(1_100)).await;
     let vitals = message(&mut other, |message| match message {
@@ -909,6 +1316,104 @@ async fn nqs_065_vitals_coalesce_and_positions() {
             .collect::<Vec<_>>(),
         [(ids[0].0, 0)]
     );
+    tokio::time::resume();
+    world.end().await;
+}
+
+/// NQS-064, NQS-065 (Q-1732): a member that returns within its grace and is online again but
+/// still entering gets no `PartyVitals` before its `PartyInfo`, although another member's
+/// vitals change and are sent to the rest of the party meanwhile. Once in its zone it gets the
+/// copy, carrying that change, and only then `PartyVitals`.
+#[tokio::test]
+async fn nqs_065_q_1732_a_returning_member_gets_no_vitals_before_its_party_info() {
+    let _timed = Timed::start("nqs_065_q_1732");
+    let world = party_world(party_content(
+        "",
+        "[party]\ninvite_interval=0.0\nvitals_interval=1.0\npositions_interval=0.0",
+    ))
+    .await;
+    let players = [
+        Player::at("Chief", 1),
+        Player::at("Returner", 1),
+        Player::at("Watcher", 1),
+    ];
+    let ids = seed(&world, &players).await;
+    let (mut chief, a, _) = world.join("Chief", ids[0]).await;
+    let (mut returner, _, _) = world.join("Returner", ids[1]).await;
+    let (mut watcher, _, _) = world.join("Watcher", ids[2]).await;
+    form(&mut chief, &mut returner, [ids[0], ids[1]], "Returner").await;
+    join(&mut chief, &mut watcher, ids[0], &ids, "Watcher").await;
+
+    // Back at character selection, in grace; selected again: online, still entering.
+    returner
+        .send(ClientMessage::ReturnToCharacterSelect(ReturnToCharacterSelect {}))
+        .unwrap();
+    until(&mut returner, |message| {
+        matches!(message, ServerMessage::CharacterList(_))
+    })
+    .await;
+    member_online(&mut chief, ids[1], false).await;
+    let entry = returner.select_character(ids[1].0).await.unwrap();
+    assert_eq!(member_online(&mut chief, ids[1], true).await.entity, None);
+
+    // The chief dies while the returner enters; the watcher hears it at the next interval.
+    tokio::time::pause();
+    world.zone(CombatTestCommand::Kill(a)).await;
+    tokio::time::advance(Duration::from_millis(1_100)).await;
+    message(&mut watcher, |message| match message {
+        ServerMessage::PartyVitals(vitals)
+            if vitals.vitals.iter().any(|v| v.member == ids[0].0 && v.hp == 0) =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    // In the zone: nothing of the party before `ZoneEntered`, then the copy before any vitals.
+    let entered = returner.zone_ready(entry.zone).await.unwrap();
+    assert!(entered.party_events.is_empty(), "{:?}", entered.party_events);
+    let seen = until(
+        &mut returner,
+        |message| matches!(message, ServerMessage::PartyMember(member) if member.member.id == ids[2].0),
+    )
+    .await;
+    assert!(
+        !seen
+            .iter()
+            .any(|message| matches!(message, ServerMessage::PartyVitals(_))),
+        "{seen:?}"
+    );
+    assert_eq!(
+        copy_messages(&seen),
+        [
+            ("info", ids[0].0),
+            ("member", ids[0].0),
+            ("member", ids[1].0),
+            ("member", ids[2].0)
+        ]
+    );
+    let chief_row = seen.iter().find_map(|message| match message {
+        ServerMessage::PartyMember(member) if member.member.id == ids[0].0 => Some(member.member.hp),
+        _ => None,
+    });
+    assert_eq!(chief_row, Some(0), "{seen:?}");
+
+    // After the copy, the chief's next change reaches it as `PartyVitals`.
+    chief.respawn_request().unwrap();
+    session_barrier(&mut chief).await;
+    tokio::time::advance(Duration::from_millis(1_100)).await;
+    let vitals = message(&mut returner, |message| match message {
+        ServerMessage::PartyVitals(vitals) => Some(vitals.vitals),
+        ServerMessage::PartyInfo(info) => panic!("a second copy: {info:?}"),
+        _ => None,
+    })
+    .await;
+    assert!(
+        vitals.iter().any(|v| v.member == ids[0].0 && v.hp > 0),
+        "{vitals:?}"
+    );
+    assert!(vitals.iter().all(|v| v.member != ids[1].0), "{vitals:?}");
     tokio::time::resume();
     world.end().await;
 }
@@ -1181,7 +1686,8 @@ async fn t_msg_55_joiner_order_race_300_and_dropped_vitals_keep_the_copy() {
 /// `message_max`, the recruit bits, `wanted` 0 for seekers and the party's size; join asks with
 /// their refusals (`zone`, `declined` by a blocking leader), a decline, an expiry (`timeout`) and
 /// an acceptance that joins and removes both entries; a full party may not register; promotion,
-/// disband and logout remove entries (`removed`); adverts reach the scope every interval.
+/// disband and logout remove entries (`removed`); adverts reach the scope every interval, and
+/// not another nation.
 #[tokio::test]
 async fn nqs_080_085_board_lifecycle_recruit_bits_join_asks_and_adverts() {
     use BoardAction::{Register, Remove, Removed, Update};
@@ -1200,6 +1706,10 @@ async fn nqs_080_085_board_lifecycle_recruit_bits_join_asks_and_adverts() {
         Player::at("Away", 2),
         Player::at("Blocked", 1),
         Player::at("Slow", 1),
+        Player {
+            nation: 2,
+            ..Player::at("Foreign", 2)
+        },
     ];
     let ids = seed(&world, &players).await;
     let (mut chief, a, _) = world.join("Chief", ids[0]).await;
@@ -1208,6 +1718,7 @@ async fn nqs_080_085_board_lifecycle_recruit_bits_join_asks_and_adverts() {
     let (mut away, _, _) = world.join("Away", ids[3]).await;
     let (mut blocked, _, _) = world.join("Blocked", ids[4]).await;
     let (mut slow, _, _) = world.join("Slow", ids[5]).await;
+    let (mut foreign, foreign_entity, _) = world.join("Foreign", ids[6]).await;
     // The leader blocks one asker (CSS-101).
     chief
         .block_add(cs_bot::proto::BlockAdd {
@@ -1291,6 +1802,14 @@ async fn nqs_080_085_board_lifecycle_recruit_bits_join_asks_and_adverts() {
             )
         );
     }
+    // The adverts reach the party's nation only.
+    let quiet = zone_barrier(&mut foreign, foreign_entity).await;
+    assert!(
+        !quiet
+            .iter()
+            .any(|message| matches!(message, ServerMessage::Notice(notice) if notice.kind == "party_advert")),
+        "{quiet:?}"
+    );
     tokio::time::advance(Duration::from_secs(3)).await;
     board_declined(&mut slow, PartyCode::Timeout).await;
     tokio::time::resume();

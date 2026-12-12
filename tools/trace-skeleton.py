@@ -244,7 +244,7 @@ def auto_row(identifier, file, implemented, tested):
         rows.append(array("implemented", implemented))
     if tested:
         rows.append(array("tested", tested))
-    if not implemented and not tested:
+    if not implemented:
         rows.append('status = "todo"')
     rows.append('source = "auto"')
     return "\n".join(rows) + "\n\n"

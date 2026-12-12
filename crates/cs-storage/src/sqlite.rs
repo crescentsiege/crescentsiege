@@ -1567,6 +1567,15 @@ impl Storage for SqliteStorage {
         self.read_storage(owner, area, Some(zone))
     }
 
+    fn seed_item_storage(
+        &self,
+        owner: crate::StorageOwner,
+        slots: &[crate::InventorySlot],
+        money: u64,
+    ) -> Result<(), StorageError> {
+        self.write_seeded_storage(owner, slots, money)
+    }
+
     fn mall_request(&self, request: &crate::mall::Request) -> Result<crate::mall::Response, StorageError> {
         self.handle_mall(request)
     }

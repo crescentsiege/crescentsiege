@@ -29,15 +29,26 @@ max_items = 1
 const ZONES: &str = include_str!("../../../cs-testdata/fixtures/world/zones.toml");
 
 async fn transfer_world(values: &str, rule: Option<&str>, zone_exception: bool) -> World {
+    transfer_world_with(values, rule, zone_exception, AREAS, ITEMS).await
+}
+
+/// As [`transfer_world`], with the inventory areas and items tables given.
+async fn transfer_world_with(
+    values: &str,
+    rule: Option<&str>,
+    zone_exception: bool,
+    areas: &str,
+    items: &str,
+) -> World {
     let manifest = manifest(&["looks", "items"]);
     let zones = ZONES.replacen("id = 1", "id = 1\ntrade_other_nations = true", 1);
     let mut files = vec![
         ("profile/profile.toml", manifest.as_str()),
         ("profile/items.toml", values),
         ("profile/rules/regen.luau", NO_REGEN),
-        ("tables/inventory_areas.toml", AREAS),
+        ("tables/inventory_areas.toml", areas),
         ("tables/equipment_slots.toml", SLOTS),
-        ("tables/items.toml", ITEMS),
+        ("tables/items.toml", items),
         ("tables/npc_templates.toml", "[[row]]\nid = 1\nkind = 'npc'"),
         ("tables/npc_combat.toml", "[[row]]\nid = 1"),
         ("zones/synthetic.cszsrv", KEEP),
@@ -278,6 +289,117 @@ async fn isv_070_071_072_073_character_storage_fee_money_bounds_and_item_rules()
     storage_scope("character").await;
 }
 
+/// REF-020A (Q-1726): a start's `storage` and `storage_gold`, seeded before the server loads
+/// through `Storage::seed_item_storage` at the place `ContentBundle::item_storage` names for each
+/// `storage.scope`, are what the character's storage NPC opens.
+#[tokio::test]
+async fn ref_020a_a_seeded_inn_storage_opens_with_its_items_and_gold() {
+    use std::sync::mpsc;
+
+    use cs_storage::Storage;
+
+    let _timed = Timed::start("storage_seed");
+    for scope in ["account", "character"] {
+        let manifest = manifest(&["looks", "items"]);
+        let values = format!("[inventory]\nmoney_max=1000\n[storage]\nscope='{scope}'\nopen_fee=0");
+        let files = [
+            ("profile/profile.toml", manifest.as_str()),
+            ("profile/items.toml", values.as_str()),
+            ("profile/rules/regen.luau", NO_REGEN),
+            ("tables/inventory_areas.toml", AREAS),
+            ("tables/equipment_slots.toml", SLOTS),
+            ("tables/items.toml", ITEMS),
+            ("tables/npc_templates.toml", "[[row]]\nid = 1\nkind = 'npc'"),
+            ("tables/npc_combat.toml", "[[row]]\nid = 1"),
+            ("zones/synthetic.cszsrv", KEEP),
+        ];
+        let account_scope = scope == "account";
+        let (sent, seeded) = mpsc::channel();
+        let world = World::start_seeded(&files, move |db| {
+            let hash = cs_storage::password::hash(
+                PASSWORD,
+                &cs_storage::PasswordHashConfig {
+                    memory_kib: 64,
+                    iterations: 1,
+                    ..cs_storage::PasswordHashConfig::default()
+                },
+            )
+            .unwrap();
+            let account = db.create_account("keeper", &hash)?.id;
+            let character = db
+                .create_character(&NewCharacter {
+                    account_id: account,
+                    world: WORLD,
+                    slot: 0,
+                    name: "Keeper".into(),
+                    nation: 1,
+                    race: 1,
+                    class: 1,
+                    appearance: vec![],
+                    state: CharacterState {
+                        zone: 1,
+                        position: [6.0, 0.0, 4.0],
+                        hp: 100,
+                        mp: 50,
+                        ..CharacterState::default()
+                    },
+                })?
+                .id;
+            let owner = if account_scope {
+                StorageOwner::Account(WORLD, account)
+            } else {
+                StorageOwner::Character(character)
+            };
+            db.seed_item_storage(
+                owner,
+                &[instance(2, 0, 61, 1001, 1), instance(2, 3, 62, 2007, 4)],
+                250,
+            )?;
+            sent.send((account, character, owner)).unwrap();
+            Ok(())
+        })
+        .await;
+        let (account, character, owner) = seeded.recv().unwrap();
+        assert_eq!(
+            world
+                .server()
+                .content()
+                .item_storage(WORLD, Some(account), character),
+            Some(cs_server::content::ItemStorage {
+                owner,
+                area: 2,
+                size: 4,
+            }),
+            "{scope}"
+        );
+        // An account scope needs the character's account.
+        assert_eq!(
+            world
+                .server()
+                .content()
+                .item_storage(WORLD, None, character)
+                .is_some(),
+            !account_scope
+        );
+
+        let npc = storage_npc(&world).await;
+        let (mut bot, _, _) = world.join("keeper", character).await;
+        assert!(world.server().open_storage_for_test(WORLD, 1, character, npc));
+        let opened = storage_open(&mut bot).await;
+        assert_eq!((opened.area, opened.size, opened.money), (2, 4, 250), "{scope}");
+        assert_eq!(
+            opened
+                .slots
+                .iter()
+                .map(|slot| (slot.pos.index, slot.inst.serial, slot.inst.item, slot.inst.count))
+                .collect::<Vec<_>>(),
+            [(0, 61, 1001, 1), (3, 62, 2007, 4)],
+            "{scope}"
+        );
+        world.end().await;
+    }
+}
+
 /// ISV-071: the rule `storage_open` may refuse with a code and detail, and then no fee is
 /// charged; an NPC out of range answers `too_far`; a dead character and one in a trade cannot
 /// open storage.
@@ -339,20 +461,31 @@ struct Pair {
 
 impl Pair {
     async fn start(values: &str, rule: Option<&str>, nation: u8, zone_exception: bool) -> Self {
+        Self::start_holding(values, rule, nation, zone_exception, |_| {
+            vec![
+                instance(1, 0, 101, 2001, 5),
+                instance(1, 1, 102, 2002, 1),
+                instance(1, 2, 103, 2007, 2),
+            ]
+        })
+        .await
+    }
+
+    /// As [`Pair::start`], with the Sender's items from `sender`, called before either joins.
+    async fn start_holding(
+        values: &str,
+        rule: Option<&str>,
+        nation: u8,
+        zone_exception: bool,
+        sender: impl FnOnce(&World) -> Vec<InventorySlot>,
+    ) -> Self {
         let world = transfer_world(values, rule, zone_exception).await;
-        let a_id = world
-            .player(
-                Seed::new(
-                    "Sender",
-                    vec![
-                        instance(1, 0, 101, 2001, 5),
-                        instance(1, 1, 102, 2002, 1),
-                        instance(1, 2, 103, 2007, 2),
-                    ],
-                )
-                .money(80),
-            )
-            .await;
+        Self::start_on(world, nation, sender).await
+    }
+
+    /// As [`Pair::start_holding`], on `world`.
+    async fn start_on(world: World, nation: u8, sender: impl FnOnce(&World) -> Vec<InventorySlot>) -> Self {
+        let a_id = world.player(Seed::new("Sender", sender(&world)).money(80)).await;
         let b_id = world
             .player(Seed {
                 nation,
@@ -517,6 +650,11 @@ async fn isv_074_trade_ask_checks_states_answers_and_timeout() {
     no_trade_message(&mut pair.a).await;
 
     pair.invitation().await;
+    // ISV-076: a decision before the trade is open is ignored on either side.
+    pair.a.decide_trade().unwrap();
+    pair.b.decide_trade().unwrap();
+    no_trade_message(&mut pair.a).await;
+    no_trade_message(&mut pair.b).await;
     // The asker cannot accept its own invitation, and asks from either side return their state.
     pair.a.answer_trade(true).unwrap();
     pair.b.ask_trade(pair.a_entity).unwrap();
@@ -593,9 +731,10 @@ async fn isv_077_trade_ends_cancelled_or_left_with_nothing_moved() {
     pair.b.cancel_trade().unwrap();
     pair.end(TradeReason::Cancelled).await;
 
-    // Range: inside twice the range the trade stays open; beyond it both are told `left`.
+    // Range: inside twice the range the trade stays open (10 m apart, within 2 x 6 m); beyond it
+    // both are told `left`.
     pair.open().await;
-    gm(&mut pair.b, "goto 1 14 4").await;
+    gm(&mut pair.b, "goto 1 16 4").await;
     pair.world.tick_zone(WORLD, 1, 1).await.unwrap();
     pair.a.ask_trade(pair.b_entity).unwrap();
     state(&mut pair.a, TradePhase::Open, None).await;
@@ -808,6 +947,160 @@ async fn isv_075_076_offers_lock_places_clear_decisions_and_a_failed_trade_moves
     move_item(&pair.a, 15, 101, (1, 0), (1, 4), 0);
     result(&mut pair.a, 15, ItemCode::Ok).await;
     pair.world.end().await;
+}
+
+/// ISV-030 step 4 and ISV-075: an open trade locks only the places it offers and the money it
+/// offers. A server-side take from the offered place is `busy` while one from another place goes
+/// ahead, and a GM money change may not leave less than the offered money.
+#[tokio::test]
+async fn isv_030_075_an_open_trade_locks_only_its_offered_places_and_money() {
+    use MoneyPlace::{Carried, Trade};
+    let _timed = Timed::start("trade_locks");
+    let mut pair = Pair::start(TRADE, None, 1, false).await;
+    pair.open().await;
+    item(&pair.a, 1, 0, 101, 2);
+    offers(&mut pair.a, TradeSide::Own, 0, Some(2)).await;
+    result(&mut pair.a, 1, ItemCode::Ok).await;
+    offers(&mut pair.b, TradeSide::Partner, 0, Some(2)).await;
+    money(&pair.b, 2, Carried, Trade, 10);
+    offers(&mut pair.b, TradeSide::Own, 10, None).await;
+    result(&mut pair.b, 2, ItemCode::Ok).await;
+    // All of the carried money may be offered (the sender carries 80), and not a coin more.
+    offers(&mut pair.a, TradeSide::Partner, 10, None).await;
+    money(&pair.a, 3, Carried, Trade, 80);
+    offers(&mut pair.a, TradeSide::Own, 80, Some(2)).await;
+    result(&mut pair.a, 3, ItemCode::Ok).await;
+    money(&pair.a, 4, Carried, Trade, 1);
+    result(&mut pair.a, 4, ItemCode::NotEnoughMoney).await;
+
+    let server = pair.world.server();
+    assert_eq!(
+        server
+            .take_items_for_test(WORLD, 1, pair.a_id, 101, 1, None)
+            .await,
+        ItemCode::Busy,
+        "the offered place is locked"
+    );
+    assert_eq!(
+        server
+            .take_items_for_test(WORLD, 1, pair.a_id, 102, 1, None)
+            .await,
+        ItemCode::Ok,
+        "a place not offered is not"
+    );
+
+    pair.b.gm_command("money 9").unwrap();
+    let refused = message(&mut pair.b, |message| match message {
+        ServerMessage::GmResult(result) => Some(result),
+        _ => None,
+    })
+    .await;
+    assert!(!refused.ok, "{refused:?}");
+    assert_eq!(gm(&mut pair.b, "money 10").await, "Receiver: money set to 10");
+    pair.b.cancel_trade().unwrap();
+    pair.end(TradeReason::Cancelled).await;
+    let report = gm(&mut pair.b, "inventory").await;
+    assert!(report.starts_with("Receiver inventory (money 10)"), "{report}");
+    pair.world.end().await;
+}
+
+/// ISV-075: only an area with `trade` that is not `locked_out` offers: an item in a
+/// `locked_out` area (whose `trade` is left at its default) is `not_allowed`.
+#[tokio::test]
+async fn isv_075_an_item_in_a_locked_out_area_is_not_offered() {
+    let _timed = Timed::start("trade_locked_out");
+    let mut pair = Pair::start_holding(TRADE, None, 1, false, |_| {
+        vec![instance(1, 0, 101, 2001, 5), instance(4, 0, 104, 2001, 1)]
+    })
+    .await;
+    pair.open().await;
+    pair.a
+        .offer_trade(TradeOffer {
+            seq: 1,
+            at: pos((4, 0)),
+            serial: 104,
+            count: 1,
+        })
+        .unwrap();
+    result(&mut pair.a, 1, ItemCode::NotAllowed).await;
+    item(&pair.a, 2, 0, 101, 1);
+    offers(&mut pair.a, TradeSide::Own, 0, Some(1)).await;
+    result(&mut pair.a, 2, ItemCode::Ok).await;
+    pair.world.end().await;
+}
+
+/// ISV-011 and ISV-075: an item may not leave a place that enables a non-empty `extra` area, so
+/// its whole stack (by count or by the zero sentinel) is `not_allowed`, while a part of it, which
+/// leaves the place enabling, offers.
+#[tokio::test]
+async fn isv_011_075_an_enabling_stack_offers_only_a_part() {
+    let _timed = Timed::start("trade_enabling");
+    let areas = format!(
+        "{AREAS}\n[[row]]\nid = 5\nkey = 'pouch'\nkind = 'extra'\nsize = 2\nenabled_by = {{area = 1, index = 1}}\n"
+    );
+    let items = format!("{ITEMS}\n[[row]]\nid = 2101\nname = 'items.pouch'\nstack_max = 8\ncapacity = 2\n");
+    let world = transfer_world_with(TRADE, None, false, &areas, &items).await;
+    let mut pair = Pair::start_on(world, 1, |_| {
+        vec![instance(1, 1, 301, 2101, 3), instance(5, 0, 302, 2001, 1)]
+    })
+    .await;
+    pair.open().await;
+    for (seq, count) in [(1, 0), (2, 3)] {
+        pair.a
+            .offer_trade(TradeOffer {
+                seq,
+                at: pos((1, 1)),
+                serial: 301,
+                count,
+            })
+            .unwrap();
+        result(&mut pair.a, seq, ItemCode::NotAllowed).await;
+    }
+    pair.a
+        .offer_trade(TradeOffer {
+            seq: 3,
+            at: pos((1, 1)),
+            serial: 301,
+            count: 2,
+        })
+        .unwrap();
+    offers(&mut pair.a, TradeSide::Own, 0, Some(2)).await;
+    result(&mut pair.a, 3, ItemCode::Ok).await;
+    pair.world.end().await;
+}
+
+/// ISV-018 and ISV-076: the execution rechecks each offered instance's expiry. An instance
+/// still before its expiry trades; one whose expiry has passed by the time both decide fails the
+/// trade `stale` and nothing moves. (The trade reads the system clock; the item-expiry clock of
+/// the entry and 60 s checks is held back so both instances are still carried when offered.)
+#[tokio::test]
+async fn isv_018_076_an_offered_instance_past_its_expiry_fails_the_trade() {
+    let _timed = Timed::start("trade_expiry");
+    for (offset, reason) in [(3_600, TradeReason::Done), (-60, TradeReason::Failed)] {
+        let mut pair = Pair::start_holding(TRADE, None, 1, false, |world| {
+            let expires = u64::try_from(world.storage_now() + offset).unwrap();
+            world.server().set_item_expiry_time_for_test(1);
+            let mut stack = instance(1, 0, 101, 2001, 5);
+            stack.item.expires = Some(expires);
+            vec![stack]
+        })
+        .await;
+        pair.open().await;
+        item(&pair.a, 1, 0, 101, 1);
+        offers(&mut pair.a, TradeSide::Own, 0, Some(1)).await;
+        result(&mut pair.a, 1, ItemCode::Ok).await;
+        offers(&mut pair.b, TradeSide::Partner, 0, Some(1)).await;
+        pair.first_decision().await;
+        pair.b.decide_trade().unwrap();
+        let ended = pair.end(reason).await;
+        if reason == TradeReason::Failed {
+            assert_eq!(ended.detail.unwrap().args, ["Sender (stale)"], "offset {offset}");
+            assert_eq!(pair.holdings().await, [(80, 5), (95, 7)]);
+        } else {
+            assert_eq!(pair.holdings().await, [(80, 4), (95, 7)]);
+        }
+        pair.world.end().await;
+    }
 }
 
 /// ISV-076: with `trade.change_clears_decision` false a later offer keeps the first decision,

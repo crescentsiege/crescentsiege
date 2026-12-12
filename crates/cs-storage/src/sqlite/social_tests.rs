@@ -471,6 +471,36 @@ fn css_113_read_take_and_delete_check_their_letters_and_move_or_discard_the_cont
     );
 }
 
+/// CSS-113: a delete without the contents allowed is refused `not_allowed` for a letter that holds
+/// only money or only an item, and deletes nothing; with them allowed both go.
+#[test]
+fn css_113_delete_refuses_a_letter_with_only_money_or_only_an_item() {
+    let (db, _) = store();
+    let accounts = account(&db, "Keepers");
+    let reader = character(&db, accounts, WORLD, 0, "Keeper", 1, 0);
+    let coins = sent(social(
+        &db,
+        send(letter(reader, None, LetterKind::System, 1, NOW), 20, 50, None),
+    ))
+    .0;
+    let mut parcel = letter(reader, None, LetterKind::System, 0, NOW);
+    parcel.item = Some(item(91, 1));
+    let parcel = sent(social(&db, send(parcel, 20, 50, None))).0;
+    for id in [coins, parcel] {
+        assert_eq!(
+            refused(social(&db, Request::Delete(reader, vec![id], false, NOW))),
+            Refusal::NotAllowed
+        );
+    }
+    assert_eq!(number(&db, "SELECT count(*) FROM letters"), 2);
+    let Response::Deleted { mailbox, .. } =
+        social(&db, Request::Delete(reader, vec![coins, parcel], true, NOW))
+    else {
+        panic!("not deleted")
+    };
+    assert_eq!(mailbox.letters, 0);
+}
+
 /// CSS-114: the expiry task lists the world's letters past their expiry; an unread player letter
 /// goes back to a live sender with room as `returned` (from the receiver, by name) with its
 /// contents logged to the sender; a returned letter, a letter whose sender is gone or full, and

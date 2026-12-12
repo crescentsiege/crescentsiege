@@ -909,41 +909,87 @@ impl Zone {
         Ok(name)
     }
 
+    /// A new record of `kind` named `name`, as hatching (FMS-100) and `familiarmake` (FMS-130) create it.
     pub(in crate::zone) fn make_familiar_record(
         &self,
         holder: cs_storage::CharId,
         kind: u16,
         name: String,
     ) -> Option<FamiliarWrite> {
-        let config = &self.simulation.familiars;
-        let definition = config.kinds.get(&kind)?;
-        let stats = self.companion_stats(definition, 1, &[])?;
-        Some(FamiliarWrite {
-            record: FamiliarRecord {
-                serial: 0,
-                kind,
-                name_key: cs_storage::fold_name(&name),
-                name,
-                level: 1,
-                experience: 0,
-                satiety: config.satiety_start,
-                hp: stats.hp,
-                mp: stats.mp,
-                stance: None,
-                holder: Some(holder),
-                created_at: now(),
-                died_at: None,
-                summon_at_login: false,
-                has_contents: false,
-            },
-            unique_name: config.unique_names,
-            places: None,
-        })
+        new_record(
+            &self.simulation.familiars,
+            &self.rules,
+            &self.simulation.data,
+            &self.simulation.inventory,
+            (holder, kind, name, 1),
+        )
     }
 
     pub(in crate::zone) fn familiar_name_is_unique(&self) -> bool {
         self.simulation.familiars.unique_names
     }
+}
+
+/// FMS-100's new record of `kind` named `name` at `level` (1 for hatching and `familiarmake`): experience 0,
+/// satiety `familiars.satiety_start`, hp and mp the maxima [`progress::companion_stats`] gives at that level with
+/// empty places, no stance, held by `holder`, serial 0 (the caller sets the item's). `None` for a kind
+/// `companion_kinds` does not hold, a level outside 1 to its `level_max`, or a template without its NPC row.
+fn new_record(
+    config: &Settings,
+    rules: &super::rules::Rules,
+    data: &crate::data::ServerData,
+    inventory: &crate::inventory::InventoryProfile,
+    (holder, kind, name, level): (cs_storage::CharId, u16, String, u16),
+) -> Option<FamiliarWrite> {
+    let definition = config.kinds.get(&kind)?;
+    if !(1..=definition.level_max).contains(&level) {
+        return None;
+    }
+    let stats = progress::companion_stats(rules, data, inventory, definition, level, &[])?;
+    Some(FamiliarWrite {
+        record: FamiliarRecord {
+            serial: 0,
+            kind,
+            name_key: cs_storage::fold_name(&name),
+            name,
+            level,
+            experience: 0,
+            satiety: config.satiety_start,
+            hp: stats.hp,
+            mp: stats.mp,
+            stance: None,
+            holder: Some(holder),
+            created_at: now(),
+            died_at: None,
+            summon_at_login: false,
+            has_contents: false,
+        },
+        unique_name: config.unique_names,
+        places: None,
+    })
+}
+
+/// [`crate::content::ContentBundle::familiar_record`]: [`new_record`] with the zone's settings, rule host, NPC
+/// data and item catalog built from `content` as a zone builds them, for a familiar kind (role `familiar`).
+pub(crate) fn seed_record(
+    content: &crate::content::ContentBundle,
+    holder: cs_storage::CharId,
+    kind: u16,
+    name: &str,
+    level: u16,
+) -> Option<FamiliarWrite> {
+    let config = Settings::load(content);
+    if config.kinds.get(&kind)?.role != CompanionRole::Familiar {
+        return None;
+    }
+    let rules = super::rules::Rules::new(content.zone_rules.as_deref()?).ok()?;
+    new_record(
+        &config,
+        &rules,
+        &content.server_data,
+        &content.inventory,
+        (holder, kind, name.to_owned(), level),
+    )
 }
 
 impl Zone {

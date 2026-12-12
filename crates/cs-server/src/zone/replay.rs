@@ -8,7 +8,12 @@ pub(crate) struct Spawn {
     pub(crate) position: [f32; 3],
     pub(crate) heading: f32,
     pub(crate) hold: bool,
+    /// The NPC's type instead of the template's (REF-020A placement `type`, Q-1749).
+    pub(crate) npc_type: Option<u8>,
 }
+
+/// A zone spawn taken over by the replay: its entity, position in metres and heading in radians.
+pub(crate) type Adopted = (EntityId, [f32; 3], f32);
 
 pub(crate) enum CharacterAction {
     Kill(Option<EntityId>),
@@ -19,15 +24,29 @@ pub(crate) enum CharacterAction {
 
 pub(crate) enum NpcAction {
     Release,
-    Move { to: [f32; 3], speed: Option<f32> },
+    Move {
+        to: [f32; 3],
+        speed: Option<f32>,
+    },
     Turn(f32),
     Emote(u16),
     Attack(EntityId),
+    /// Kills any live NPC of the zone, as if the resident character dealt the last hit.
+    Kill(Option<CharId>),
 }
 
 impl ZoneHandle {
     pub(crate) async fn replay_spawn(&self, spawn: Spawn) -> Result<EntityId, ZoneError> {
         self.request(|reply| Command::ReplaySpawn(spawn, reply)).await?
+    }
+
+    pub(crate) async fn replay_adopt(
+        &self,
+        template: u32,
+        npc_type: Option<u8>,
+    ) -> Result<Adopted, ZoneError> {
+        self.request(|reply| Command::ReplayAdopt(template, npc_type, reply))
+            .await?
     }
 
     pub(crate) async fn replay_character(

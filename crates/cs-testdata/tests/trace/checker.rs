@@ -90,6 +90,22 @@ pub(crate) fn unit_rule(entry: &Entry, unit_tests: &[&str]) -> (Vec<String>, boo
     (problems, gap)
 }
 
+/// The evidence a row without a `status` must give. An engine row (a `client` or `server` file)
+/// names its implementation, so a row with only `tested` cannot hide missing code; an `assets` row
+/// may give tests alone.
+pub(crate) fn evidence_rule(entry: &Entry, side: &str) -> Option<&'static str> {
+    if entry.status.is_some() || !entry.implemented.is_empty() {
+        None
+    } else if side == "assets" {
+        entry
+            .tested
+            .is_empty()
+            .then_some("no implemented, tested or status evidence")
+    } else {
+        Some("an engine row needs implemented or a status (todo, deferred or n/a)")
+    }
+}
+
 /// The ratchet on the unit-test rule: a gap must be in the baseline, and a baseline row must still
 /// be a gap, so the baseline only shrinks.
 pub(crate) fn ratchet(gaps: &BTreeSet<&str>, baseline: &str) -> Vec<String> {
@@ -526,10 +542,10 @@ pub(crate) fn check(root: &Path, spec: &Path) -> Result<Vec<String>, String> {
             }
             Some("todo" | "deferred" | "n/a") => {}
             Some(status) => problems.push(format!("{id}: unknown status {status:?}")),
-            None if entry.implemented.is_empty() && entry.tested.is_empty() => {
-                problems.push(format!("{id}: no implemented, tested or status evidence"));
-            }
             None => {}
+        }
+        if let Some(problem) = evidence_rule(entry, side) {
+            problems.push(format!("{id}: {problem}"));
         }
 
         for reference in &entry.implemented {

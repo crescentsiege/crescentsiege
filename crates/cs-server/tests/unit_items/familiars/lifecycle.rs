@@ -199,6 +199,9 @@ server='zones/synthetic-second.cszsrv'",
     let gone = two_gone(&mut bot, CompanionGoneReason::Logout).await;
     assert!(gone.contains(&familiar.id) && gone.contains(&guard.id));
     drop(bot);
+    // The dismissal comes before the logout's save, and the account stays online until that
+    // save and the session's teardown have finished (SES-003).
+    world.released("Keeper").await;
     let (mut bot, again, _) = world.join("Keeper", character).await;
     let restored = info(&mut bot).await;
     assert_eq!(restored.serial, Some(HOUND));

@@ -212,6 +212,12 @@ async fn isv_130_gm_item_commands_obey_levels_and_act_through_the_item_rules() {
         matches!(message, ServerMessage::LootAvailable(_))
     })
     .await;
+    // A table the drop data does not hold is refused before any roll.
+    let missing = command(&mut director, "drop 99").await;
+    assert!(
+        !missing.ok && missing.text.contains("unknown drop table"),
+        "{missing:?}"
+    );
     // drop makes a real bundle, owned by the caller and tied to no corpse.
     let loot: LootAvailable = command_and(&mut director, "drop 11", |message| match message {
         ServerMessage::LootAvailable(available) => Some(available),

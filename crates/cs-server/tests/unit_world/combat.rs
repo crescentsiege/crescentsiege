@@ -243,6 +243,112 @@ async fn wld_033_player_regen_runs_on_its_interval_when_npc_regen_is_not_due() {
     arena.stop().await;
 }
 
+/// Strikes take 10 hp; NPC regen gives 5 hp, player regen nothing.
+const NPC_REGEN_RULES: &str = r#"
+return {
+    hit_chance = function() return "normal" end,
+    damage = function() return {hp = 10, mp = 0, attacker_hp = 0, attacker_mp = 0, stun = 0} end,
+    regen = function(entity)
+        if entity.kind == "player" then return {hp = 0, mp = 0} end
+        return {hp = 5, mp = 0}
+    end,
+}
+"#;
+
+/// WLD-033: only a live NPC below its maxima is regenerated: through a `regen.npc_interval` a
+/// hurt NPC gains what `regen` gives while a corpse beside it keeps hp 0.
+#[tokio::test]
+async fn wld_033_npc_regen_passes_over_a_corpse() {
+    let _timed = Timed::start("wld_033_corpse");
+    let content = Content::new()
+        .part("regen", "interval = 600.0\nnpc_interval = 0.5\n")
+        .part("npc", "corpse_time = 60.0\n")
+        .rules(NPC_REGEN_RULES)
+        .templates(&rows(&[(1, "nation = 2"), (2, "nation = 2")]))
+        .combat(&rows(&[
+            (1, "aggression = 'peaceful'\nhp_max = 10"),
+            (2, "aggression = 'peaceful'\nhp_max = 30"),
+        ]))
+        .zone(
+            "[[spawn]]\ntemplate = 1\nposition = [5.0, 0.0, 4.0]\nrespawn = 600.0\n\
+             [[spawn]]\ntemplate = 2\nposition = [7.0, 0.0, 4.0]\nrespawn = 600.0\n",
+        );
+    let mut arena = Arena::start(content, &[player("Reaper", 6.0, 4.0)]).await;
+    arena.strike(0, 1).await;
+    arena.strike(0, 2).await;
+    let struck: Vec<_> = hits(&arena.messages(0).await)
+        .iter()
+        .map(|hit| (hit.target, hit.damage, hit.target_hp_pct))
+        .collect();
+    assert_eq!(struck, [(arena.npcs[&1], 10, 0), (arena.npcs[&2], 10, 66)]);
+    // Half a second is ten ticks: one NPC regen.
+    arena.tick(10).await;
+    assert_eq!(arena.vitals(2).await.hp, 25);
+    assert_eq!(arena.brain(1).await.state, "dead");
+    assert_eq!(arena.vitals(1).await.hp, 0);
+    arena.stop().await;
+}
+
+/// WLD-098, Q-1724: the regen rule is told a player is in combat while less than
+/// `regen.combat_window` has passed since its last strike: the regen ten ticks after a strike
+/// sees it in combat under a window of eleven ticks and not under one of ten or nine.
+#[tokio::test]
+async fn wld_098_q_1724_the_combat_window_excludes_its_end() {
+    let _timed = Timed::start("wld_098_window");
+    let mut seen = Vec::new();
+    for window in ["0.45", "0.5", "0.55"] {
+        let arena = Arena::start(
+            regen_content(&format!("interval = 0.5\ncombat_window = {window}\n")),
+            &[hurt("Mender", 50, 10)],
+        )
+        .await;
+        arena.tick(10).await;
+        assert_eq!(arena.player_vitals(0).await, (51, 12, 0));
+        arena.strike(0, 1).await;
+        arena.tick(10).await;
+        seen.push((window, arena.player_vitals(0).await.0));
+        arena.stop().await;
+    }
+    assert_eq!(seen, [("0.45", 52), ("0.5", 52), ("0.55", 62)]);
+}
+
+/// [`REGEN_RULES`] with a quick swing in reach of the NPC beside the player.
+const SWING_REGEN_RULES: &str = r#"
+local rules = (function() REGEN end)()
+rules.derive_stats = function()
+    return {hp_max = 100, mp_max = 50, attack_interval = 0.25, attack_reach = 2}
+end
+return rules
+"#;
+
+/// WLD-098, Q-1724: a window of 0 never sets the combat flag. An auto-attack swing and the regen
+/// run in the same tick: the regen sees the swing as in combat under a window of one tick and
+/// not under one of 0.
+#[tokio::test]
+async fn wld_098_q_1724_a_window_of_0_never_sets_the_combat_flag() {
+    let _timed = Timed::start("wld_098_window_0");
+    let rules = SWING_REGEN_RULES.replace("REGEN", REGEN_RULES);
+    let mut seen = Vec::new();
+    for window in ["0", "0.05"] {
+        let mut arena = Arena::start(
+            regen_content(&format!("interval = 0.05\ncombat_window = {window}\n")).rules(&rules),
+            &[hurt("Swinger", 50, 10)],
+        )
+        .await;
+        let npc = arena.npcs[&1];
+        arena.bots[0].attack_start(npc).unwrap();
+        arena.messages(0).await;
+        let (_, attacking, swung) = arena.selection(0).await;
+        assert_eq!((attacking, swung), (true, None));
+        arena.tick(1).await;
+        let (_, _, swung) = arena.selection(0).await;
+        assert_eq!(swung, Some(1), "the swing runs in the regen's tick");
+        seen.push((window, arena.player_vitals(0).await.0));
+        arena.stop().await;
+    }
+    assert_eq!(seen, [("0", 51), ("0.05", 61)]);
+}
+
 /// WLD-098: each live player gains what `regen` gives, capped at its maxima, not while
 /// protected (`regen.pause_protected`); the rule's context says whether it stands, moves or
 /// sits and whether it struck or was struck within `regen.combat_window`.

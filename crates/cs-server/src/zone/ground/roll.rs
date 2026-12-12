@@ -683,5 +683,126 @@ mod tests {
         assert_eq!(data.produce(9, 21, 1, &rng), Some(333));
         assert_eq!(data.produce(9, 11, 2, &rng), None);
         assert_eq!(data.produce(8, 11, 1, &rng), None);
+
+        // The grant plans take the same choices: a weight-0 row is never an alternative.
+        let data = DropTables {
+            tables: BTreeMap::from([(1, table(false, 1, vec![entry(Kind::Produce, 9, 1)]))]),
+            ..data
+        };
+        let planned = |level, nation| {
+            let owner = GrantContext {
+                level,
+                nation,
+                scripted_products: None,
+            };
+            data.plan_grants(1, owner, Vec::new(), |plan: &mut Vec<u32>, item, _| {
+                plan.push(item);
+                Ok(())
+            })
+            .unwrap()
+        };
+        assert_eq!(planned(11, 1), [vec![111]]);
+        assert_eq!(planned(11, 2), [Vec::<u32>::new()]);
+    }
+
+    /// ISV-083 with ISV-100: a grant table's plans cover every roll it can make. An `all` table
+    /// adds each entry whose chance is above 0 to one plan; a `one_of` table makes one plan per
+    /// such entry, and none when all its chances are 0; nested tables are followed to depth 4.
+    #[test]
+    fn isv_083_100_grant_plans_cover_every_possible_roll_to_depth_four() {
+        let item = |number, chance| entry(Kind::Item, number, chance);
+        let nested = |next| entry(Kind::Table, next, 1);
+        let data = DropTables {
+            tables: BTreeMap::from([
+                (1, table(false, 1, vec![item(11, 5), item(12, 0), item(13, 1)])),
+                (2, table(true, 1, vec![item(21, 5), item(22, 0), item(23, 1)])),
+                (3, table(true, 1, vec![item(31, 0)])),
+                (4, table(false, 1, vec![item(41, 1), nested(5)])),
+                (5, table(false, 1, vec![item(51, 1), nested(6)])),
+                (6, table(false, 1, vec![item(61, 1), nested(7)])),
+                (7, table(false, 1, vec![item(71, 1), nested(8)])),
+                (8, table(false, 1, vec![item(81, 1), nested(9)])),
+                (9, table(false, 1, vec![item(91, 1)])),
+            ]),
+            ..Default::default()
+        };
+        let planned = |id| {
+            let owner = GrantContext {
+                level: 1,
+                nation: 1,
+                scripted_products: None,
+            };
+            data.plan_grants(id, owner, vec![0], |plan: &mut Vec<u32>, item, _| {
+                plan.push(item);
+                Ok(())
+            })
+            .unwrap()
+        };
+        assert_eq!(planned(1), [vec![0, 11, 13]]);
+        assert_eq!(planned(2), [vec![0, 21], vec![0, 23]]);
+        assert_eq!(planned(3), [vec![0]]);
+        // Tables 4 to 8 are depths 0 to 4; table 9 would be depth 5.
+        assert_eq!(planned(4), [vec![0, 41, 51, 61, 71, 81]]);
+    }
+
+    /// ISV-083 with ISV-100: a grant table uses production when a `produce` entry with a chance
+    /// above 0 can be reached through nested tables to depth 4; the plans of a scripted producer
+    /// take each listed product or nothing.
+    #[test]
+    fn isv_083_100_production_use_follows_reachable_entries_to_depth_four() {
+        let nested = |next| entry(Kind::Table, next, 1);
+        let data = DropTables {
+            tables: BTreeMap::from([
+                (1, table(false, 1, vec![entry(Kind::Item, 11, 1)])),
+                (2, table(false, 1, vec![entry(Kind::Produce, 9, 0)])),
+                (3, table(false, 1, vec![entry(Kind::Produce, 9, 1)])),
+                (4, table(false, 1, vec![nested(5)])),
+                (5, table(false, 1, vec![nested(6)])),
+                (6, table(false, 1, vec![nested(7)])),
+                (7, table(false, 1, vec![nested(3)])),
+                (8, table(false, 1, vec![nested(4)])),
+            ]),
+            ..Default::default()
+        };
+        assert!(!data.uses_production(1));
+        assert!(!data.uses_production(2));
+        assert!(data.uses_production(3));
+        // From table 4, table 3 is the fifth level (depth 4); from table 8 it would be the sixth.
+        assert!(data.uses_production(4));
+        assert!(!data.uses_production(8));
+
+        let owner = GrantContext {
+            level: 1,
+            nation: 1,
+            scripted_products: Some(&[5, 6]),
+        };
+        let plans = data
+            .plan_grants(3, owner, Vec::new(), |plan: &mut Vec<u32>, item, _| {
+                plan.push(item);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(plans, [vec![5], vec![6], vec![]]);
+    }
+
+    /// ISV-130: a GM roll stops, reported incomplete, once it has spent its work budget of
+    /// 100,000 table and entry visits (a guard the spec leaves open), so `droptest` with a huge
+    /// count is refused rather than stalling the zone.
+    #[test]
+    fn isv_130_a_gm_roll_past_its_work_budget_is_incomplete() {
+        let data = DropTables {
+            tables: BTreeMap::from([(1, table(false, 1, vec![entry(Kind::Item, 11, 1_000_000)]))]),
+            ..Default::default()
+        };
+        let rng = Rng::seeded(5);
+        // Each roll visits the table and its one entry: 2 units.
+        for (rolls, complete) in [(50_000, true), (50_001, false)] {
+            let mut made = 0;
+            assert_eq!(
+                data.roll_gm(1, rolls, &rng, |_| None, |_, count| made += count),
+                complete
+            );
+            assert_eq!(made, rolls.min(50_000));
+        }
     }
 }

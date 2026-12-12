@@ -38,6 +38,8 @@ pub(super) struct TargetBar {
     root: Option<NodeId>,
     /// The selection is a dying NPC kept by `hud.target.clear_dead = corpse` (HUD-052).
     dying: bool,
+    /// The targeted zone object's ID, if any.
+    object: Option<u32>,
 }
 
 impl Hud {
@@ -53,6 +55,11 @@ impl Hud {
         let entity = view.selected.and_then(|id| view.store.get(id));
         let key = entity.map(|entity| (entity.id, entity.generation));
         let changed = self.target.selected != key;
+        let object = view.object.map(|object| object.id);
+        // UIS-023 (Q-1739): a target other than the last frame's, including one target replacing another, is a new
+        // reason to show the bar while the HUD is hidden. The same target selected again is not.
+        let new_target = changed || self.target.object != object;
+        self.target.object = object;
         let alive = entity.filter(|entity| entity.life == Life::Alive && !view.rules.hidden(entity));
         // HUD-052: with `hud.target.clear_dead = corpse` a dying NPC selection stays shown, its bar
         // at 0 %, until it becomes a corpse (Q-1606).
@@ -117,13 +124,16 @@ impl Hud {
         self.target.root = root;
         if display.is_none() {
             self.windows.show(ui, role, false);
-        } else if !view.hidden
-            && let Some(id) = self
-                .windows
-                .id(role)
-                .filter(|_| self.windows.has_layout(ui, role))
+        } else if let Some(id) = self
+            .windows
+            .id(role)
+            .filter(|_| self.windows.has_layout(ui, role))
         {
-            ui.show_managed(id);
+            if !view.hidden {
+                ui.show_managed(id);
+            } else if new_target {
+                ui.show(id, true);
+            }
         }
         if let Some(tree) = self.windows.tree_mut(ui, role) {
             let lookup = Lookup::new(text.profile, role, tree, None);

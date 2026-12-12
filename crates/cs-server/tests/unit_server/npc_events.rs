@@ -37,7 +37,7 @@ do=[{op='say',text='test.answer'}]
 ";
 
 /// The talk NPCs of `tests/zone/dialogues.rs`, by template: (template, `talk`, other columns).
-const NPCS: [(u32, &str, &str); 18] = [
+pub(super) const NPCS: [(u32, &str, &str); 18] = [
     (1, "event", "talk_arg=1\ndialogue_title='test.npc_title'"),
     (2, "none", ""),
     (3, "action", ""),
@@ -463,6 +463,47 @@ async fn nqs_002_talk_is_refused_during_a_trade() {
     talk.end().await;
 }
 
+/// ISV-074: a character with an NPC dialogue open is in an NPC session, so a trade ask from it
+/// or to it answers `busy`; once the dialogue is closed the same ask invites.
+#[tokio::test]
+async fn isv_074_a_character_in_a_dialogue_is_busy_for_trade() {
+    use cs_bot::proto::{TradePhase, TradeReason};
+
+    let _timed = Timed::start("isv_074_dialogue");
+    let mut talk = Talk::start(talk_content(TALK, "return {}", "", "")).await;
+    let partner_id = talk.world.player(Seed::new("StoryPartner").at(4.5, 4.0)).await;
+    let (mut partner, partner_entity, _) = talk.world.join("StoryPartner", partner_id).await;
+    let trade_state = |message: &ServerMessage| match message {
+        ServerMessage::TradeState(state) => Some((state.state, state.reason)),
+        _ => None,
+    };
+    talk.talk(1);
+    let token = talk.dialogue().await.token;
+    partner.ask_trade(talk.id).unwrap();
+    assert_eq!(
+        message(&mut partner, |message| trade_state(&message)).await,
+        (TradePhase::None, Some(TradeReason::Busy))
+    );
+    talk.bot.ask_trade(partner_entity).unwrap();
+    assert_eq!(
+        talk.receive(trade_state).await,
+        (TradePhase::None, Some(TradeReason::Busy))
+    );
+    talk.bot
+        .npc_dialog_close(NpcDialogClose {
+            token,
+            reason: DialogCloseReason::Closed,
+        })
+        .unwrap();
+    talk.no_dialogue().await;
+    partner.ask_trade(talk.id).unwrap();
+    assert_eq!(
+        message(&mut partner, |message| trade_state(&message)).await,
+        (TradePhase::Waiting, None)
+    );
+    talk.end().await;
+}
+
 /// NQS-003: the 1 s session check closes a dialogue whose NPC is out of range with `too_far`, and
 /// an open shop window with `NpcWindowClose`; death closes the session at once with `dead`, and a
 /// dead character's talk opens nothing.
@@ -568,6 +609,27 @@ async fn nqs_005_006_quest_list_choices_are_checked_and_single_use() {
     // A choice for another NPC's session is ignored.
     talk.choose(16, 41);
     talk.no_dialogue().await;
+    talk.end().await;
+}
+
+/// NQS-006: a quest choice is the open session's: one naming another NPC (16, also a giver of
+/// quest 41 and in range) is ignored and leaves NPC 4's list live, so the same choice for NPC 4
+/// then opens the offer.
+#[tokio::test]
+async fn nqs_006_a_choice_naming_another_npc_leaves_the_list_live() {
+    let _timed = Timed::start("nqs_006_other_npc");
+    let mut talk = Talk::start(talk_content(TALK, "return {}", "", "")).await;
+    talk.talk(4);
+    talk.receive(|message| matches!(message, ServerMessage::NpcQuestList(_)).then_some(()))
+        .await;
+    talk.choose(16, 41);
+    talk.no_dialogue().await;
+    talk.choose(4, 41);
+    let offer = talk.dialogue().await;
+    assert_eq!(
+        (offer.text.as_str(), offer.npc),
+        ("test.offer", Some(talk.npcs[&4]))
+    );
     talk.end().await;
 }
 

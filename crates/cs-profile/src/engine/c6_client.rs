@@ -1,5 +1,7 @@
 //! Client presentation tables for quests, helpers, war and boards.
 
+use std::collections::BTreeSet;
+
 use cs_formats::table::{RowRef, Schema, Table, Value};
 use cs_pack_core::Role;
 
@@ -67,10 +69,7 @@ pub(crate) fn validate(file: &str, name: &str, table: &Table) -> Checked {
     for row in table.rows() {
         let at = root.at(name).at(row.key());
         match name {
-            "object_motions" => at.at("rate").require(
-                matches!(row.get("rate"), Some(Value::F32(value)) if value > 0.0),
-                "motion rate must be positive",
-            )?,
+            "object_motions" => check_motion(&at, &row)?,
             "helper_messages" => {
                 for column in ["levels", "pet_levels"] {
                     check_range(&at, &row, column, false)?;
@@ -134,6 +133,28 @@ pub(crate) fn validate(file: &str, name: &str, table: &Table) -> Checked {
         name != "world_map_pages" || overview == 1,
         "expected exactly one world overview",
     )
+}
+
+/// NQP-013 (Q-1744): a row whose `rate` is not finite and positive, or that lists one part twice, is invalid and
+/// rejected at load.
+fn check_motion(at: &Check<'_>, row: &RowRef<'_>) -> Checked {
+    at.at("rate").require(
+        matches!(row.get("rate"), Some(Value::F32(value)) if value.is_finite() && value > 0.0),
+        "motion rate must be finite and positive",
+    )?;
+    let Some(Value::List(targets)) = row.get("parts") else {
+        return Ok(());
+    };
+    let mut parts = BTreeSet::new();
+    for (index, target) in targets.iter().enumerate() {
+        if let Some(Value::UInt(part)) = field(target, "part") {
+            at.at("parts")
+                .at(index)
+                .at("part")
+                .require(parts.insert(*part), "part listed more than once in the row")?;
+        }
+    }
+    Ok(())
 }
 
 fn field<'a, 'b>(value: &'b Value<'a>, name: &str) -> Option<&'b Value<'a>> {

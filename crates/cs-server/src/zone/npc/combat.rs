@@ -55,7 +55,7 @@ pub(in crate::zone) struct Settings {
     reach_slack: f64,
     gm_immune: bool,
     pub(in crate::zone) protect_own_nation: bool,
-    damage_list_size: usize,
+    pub(in crate::zone) damage_list_size: usize,
     count_npc_overkill: bool,
     player_regen: f64,
     npc_regen: f64,

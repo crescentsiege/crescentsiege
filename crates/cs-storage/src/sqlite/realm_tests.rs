@@ -41,10 +41,13 @@ fn transfer(characters: Vec<(CharId, ItemHoldings)>) -> ItemTransfer {
     }
 }
 
+/// The receiver's delivered letters (not waiting past the 200 held, CSS-115).
 fn letters(db: &SqliteStorage, receiver: CharId) -> Vec<(i64, Option<i64>, String)> {
     let conn = db.lock_conn().unwrap();
     let mut stmt = conn
-        .prepare("SELECT hex(money), serial, subject FROM letters WHERE receiver = ? ORDER BY id")
+        .prepare(
+            "SELECT hex(money), serial, subject FROM letters WHERE receiver = ? AND pending = 0 ORDER BY id",
+        )
         .unwrap();
     stmt.query_map([receiver.0 as i64], |row| {
         let hex: String = row.get(0)?;

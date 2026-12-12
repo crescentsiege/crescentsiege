@@ -251,6 +251,65 @@ fn fms_002_companion_rows_validate_roles_items_and_kind_references() {
     );
 }
 
+/// ISV-019, CSS-110: a letter refused `item_not_allowed` names `familiars.not_empty` only when its
+/// own attached place holds a familiar item with contents. A refused feed at (1, 1), beside a
+/// filled familiar worn at index 1 and another in the bag, is refused without the detail; the bag
+/// familiar itself is refused with it. CSS-111: a sent letter's write keeps the rest of the bag.
+#[tokio::test]
+async fn isv_019_css_110_a_refused_letter_names_the_familiar_only_for_its_own_place() {
+    let _timed = Timed::start("isv_019_mail_detail");
+    let profile = manifest(&["looks", "companions", "companions_world", "items", "social"]);
+    let world = start(&[
+        ("profile/profile.toml", &profile),
+        ("profile/items.toml", ""),
+        (
+            "profile/social.toml",
+            "[mail]\ninterval=0\nrefuse_items='number = 603'",
+        ),
+    ])
+    .await;
+    let items = vec![
+        worn(700, 600),
+        instance(1, 0, 701, 600, 1),
+        instance(1, 1, 702, 603, 1),
+        instance(1, 2, 703, 604, 2),
+    ];
+    let keeper = owner(&world, "Keeper", GmLevel::Player, holding(items)).await;
+    owner(&world, "Trader", GmLevel::Player, CharacterState::default()).await;
+    for (serial, supply, name) in [(700, 710, "Worn"), (701, 711, "Packed")] {
+        let places = vec![instance(5, 0, supply, 604, 1)];
+        record_with_places(&world, keeper, serial, 1, name, Some(places), |record| {
+            record.has_contents = true;
+        })
+        .await;
+    }
+    let (mut a, _, _) = world.join("Keeper", keeper).await;
+    let refusal = send_letter(&mut a, "Trader", Pos { area: 1, index: 1 }).await;
+    assert_eq!((refusal.code, refusal.detail), (SocialCode::ItemNotAllowed, None));
+    let refusal = send_letter(&mut a, "Trader", Pos { area: 1, index: 0 }).await;
+    assert_eq!(
+        (refusal.code, refusal.detail.map(|detail| detail.text)),
+        (SocialCode::ItemNotAllowed, Some("familiars.not_empty".to_owned()))
+    );
+    // CSS-111: a sent letter's write keeps the rest of the bag (one supply of two stays).
+    let sent = send_letter(&mut a, "Trader", Pos { area: 1, index: 2 }).await;
+    assert_eq!(sent.code, SocialCode::Ok);
+    let mut kept: Vec<_> = world
+        .saved(keeper)
+        .await
+        .inventory
+        .iter()
+        .map(|slot| (slot.place.area, slot.place.index, slot.item.item, slot.item.count))
+        .collect();
+    kept.sort_unstable();
+    assert_eq!(
+        kept,
+        [(0, 1, 600, 1), (1, 0, 600, 1), (1, 1, 603, 1), (1, 2, 604, 1)]
+    );
+    drop(a);
+    world.end().await;
+}
+
 /// FMS-011: a hatched familiar's record follows its serial through a trade (holder changes),
 /// storage and mail; while its places hold a supply it refuses drop, destruction, sale, storage,
 /// mail and trade with `familiars.not_empty`; destroying the item deletes its record and its
@@ -403,7 +462,37 @@ async fn fms_010_011_012_record_follows_trade_storage_mail_and_refuses_while_fil
         (refusal.code, refusal.detail.unwrap().text.as_str()),
         (SocialCode::ItemNotAllowed, "familiars.not_empty")
     );
+    // ISV-075: without an open trade the offer is `wrong_state` before any item check.
+    a.offer_trade(TradeOffer {
+        seq: 40,
+        at: at.clone(),
+        serial,
+        count: 1,
+    })
+    .unwrap();
+    assert_eq!(item_result(&mut a, 40).await.code, ItemCode::WrongState);
+    // The contents check is the offered place's own: another item of the bag offers.
+    a.gm_command("give 603").unwrap();
+    let (feed, feed_at) = made(&mut a, 603).await;
     start_trade(&mut a, &mut b, partner).await;
+    a.offer_trade(TradeOffer {
+        seq: 41,
+        at: feed_at,
+        serial: feed,
+        count: 1,
+    })
+    .unwrap();
+    assert_eq!(item_result(&mut a, 41).await.code, ItemCode::Ok);
+    // ISV-075: an offer naming the filled familiar's place with a serial that is not there is
+    // `stale`; the contents check applies only to the instance the offer names.
+    a.offer_trade(TradeOffer {
+        seq: 42,
+        at: at.clone(),
+        serial: u64::MAX,
+        count: 1,
+    })
+    .unwrap();
+    assert_eq!(item_result(&mut a, 42).await.code, ItemCode::Stale);
     a.offer_trade(TradeOffer {
         seq: 11,
         at: at.clone(),
@@ -860,6 +949,8 @@ async fn fms_012_records_precede_inventory_at_login_new_items_and_storage_open()
     .await;
     move_between(&mut bot, 1, (1, at.index), (2, 0), stored_serial, ItemCode::Ok).await;
     logout(&mut bot).await;
+    // The server closes the connection before it drops the account (SES-003).
+    world.released("Keeper").await;
     let (mut bot, entry) = enter_in_order(&world, "Keeper", keeper).await;
     let inventory = position(&entry, "Inventory", |m| matches!(m, ServerMessage::Inventory(_)));
     let ServerMessage::Inventory(snapshot) = &entry[inventory] else {

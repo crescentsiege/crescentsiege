@@ -825,4 +825,28 @@ mod tests {
         assert!((69_000..=71_000).contains(&counts[2]), "{counts:?}");
         assert_eq!(weighted_fortune(&rng, || [(0, 0)].into_iter()), None);
     }
+
+    /// IXS-022: `source` is the string value of the gain's `InventoryUpdate` reason; other reasons
+    /// (moves, uses, a companion's places) are not gains.
+    #[test]
+    fn ixs_022_each_gain_reason_names_its_source() {
+        use cs_proto::InventoryReason as R;
+        for (reason, source) in [
+            (R::PickUp, "pick_up"),
+            (R::Buy, "buy"),
+            (R::Trade, "trade"),
+            (R::Mail, "mail"),
+            (R::Quest, "quest"),
+            (R::Script, "script"),
+            (R::Service, "service"),
+            (R::Gm, "gm"),
+            (R::Mall, "mall"),
+            (R::Stall, "stall"),
+            (R::War, "war"),
+            (R::Seal, "seal"),
+        ] {
+            assert_eq!(gain_source(reason), Some(source), "{reason:?}");
+        }
+        assert_eq!(gain_source(R::Use), None);
+    }
 }

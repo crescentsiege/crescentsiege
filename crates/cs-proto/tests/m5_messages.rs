@@ -187,6 +187,8 @@ fn entity_spawn(sample: Sample, character: char, kind: EntityKind, number: f32) 
             .then(|| sample.number(0, 100) as f32),
         arrival: (is_player && sample.present())
             .then(|| sample.choose(&[ArrivalKind::Respawn, ArrivalKind::Enter])),
+        npc_type: (matches!(kind, EntityKind::Npc | EntityKind::Monster) && sample.present())
+            .then(|| sample.u8()),
     }
 }
 
@@ -1129,6 +1131,7 @@ fn q_1473_entity_spawn_arrival_is_trailing_and_player_only() {
         ServerMessage::EntitySpawn(EntitySpawn {
             reach_radius: None,
             arrival,
+            npc_type: None,
             ..entity_spawn(sample, 'a', kind, 0.0)
         })
     };
@@ -1158,7 +1161,9 @@ fn q_1473_entity_spawn_arrival_is_trailing_and_player_only() {
             assert_eq!(decode(&body).unwrap(), present);
             assert!(decode(&body[..body.len() - 1]).is_err());
             assert!(decode(&[&legacy[..], &[0, 1, 2]].concat()).is_err());
-            assert!(decode(&[&body[..], &[0]].concat()).is_err());
+            // An absent trailing NPC type may follow (Q-1749); a byte past it may not.
+            assert_eq!(decode(&[&body[..], &[0]].concat()).unwrap(), present);
+            assert!(decode(&[&body[..], &[0, 0]].concat()).is_err());
         }
         let [id_lo, id_hi, 0, 0, body @ ..] = seed else {
             panic!("invalid seed header");
@@ -1254,6 +1259,7 @@ fn q_1231_entity_spawn_reach_radius_is_bounded_and_trailing() {
     let make = |kind, reach_radius| {
         ServerMessage::EntitySpawn(EntitySpawn {
             reach_radius,
+            npc_type: None,
             ..entity_spawn(Sample::Min, 'a', kind, 0.0)
         })
     };
@@ -1296,6 +1302,71 @@ fn q_1231_entity_spawn_reach_radius_is_bounded_and_trailing() {
         let body = [absent.encode(0).unwrap().as_slice(), &[1], &1.0_f32.to_le_bytes()].concat();
         assert_decode_refuses_field(absent.id(), &body, "reach_radius");
         assert_encode_refuses_field(&make(kind, Some(1.0)), "reach_radius");
+    }
+}
+
+/// Q-1749 (SVD-010): `EntitySpawn.npc_type` is a trailing option after `arrival`, for NPCs and
+/// monsters only. Absent, the body is the one without it; present, it follows an absent reach
+/// radius and arrival. A player or item with it is refused on encode and on decode.
+#[test]
+fn q_1749_entity_spawn_npc_type_is_trailing_and_npc_or_monster_only() {
+    let make = |kind, sample, reach_radius, npc_type| {
+        ServerMessage::EntitySpawn(EntitySpawn {
+            reach_radius,
+            arrival: None,
+            npc_type,
+            ..entity_spawn(sample, 'a', kind, 0.0)
+        })
+    };
+    let decode = |body: &[u8]| ServerMessage::decode(0x0303, body, 0);
+    for (kind, npc_type, seed) in [
+        (
+            EntityKind::Npc,
+            21_u8,
+            include_bytes!("../fuzz/corpus/message_decode/q1749_0303_npc_type_npc").as_slice(),
+        ),
+        (
+            EntityKind::Monster,
+            u8::MAX,
+            include_bytes!("../fuzz/corpus/message_decode/q1749_0303_npc_type_monster").as_slice(),
+        ),
+    ] {
+        for sample in [Sample::Min, Sample::Max] {
+            let absent = make(kind, sample, None, None);
+            let legacy = absent.encode(0).unwrap();
+            assert_eq!(decode(&legacy).unwrap(), absent);
+            let present = make(kind, sample, None, Some(npc_type));
+            let body = present.encode(0).unwrap();
+            assert!(body.len() <= present.max_body_len());
+            assert_eq!(body, [&legacy[..], &[0, 0, 1, npc_type]].concat());
+            assert_eq!(decode(&body).unwrap(), present);
+            assert!(decode(&body[..body.len() - 1]).is_err());
+            assert!(decode(&[&body[..], &[0]].concat()).is_err());
+            // After a present reach radius.
+            let radius = make(kind, sample, Some(2.5), Some(npc_type));
+            let with_radius = make(kind, sample, Some(2.5), None).encode(0).unwrap();
+            assert_eq!(
+                radius.encode(0).unwrap(),
+                [&with_radius[..], &[0, 1, npc_type]].concat()
+            );
+            assert_eq!(decode(&radius.encode(0).unwrap()).unwrap(), radius);
+        }
+        let [id_lo, id_hi, 0, 0, body @ ..] = seed else {
+            panic!("invalid seed header");
+        };
+        assert_eq!(u16::from_le_bytes([*id_lo, *id_hi]), 0x0303);
+        let decoded = decode(body).unwrap();
+        assert!(matches!(
+            decoded,
+            ServerMessage::EntitySpawn(ref row) if row.kind == kind && row.npc_type == Some(npc_type)
+        ));
+        assert_eq!(decoded.encode(0).unwrap(), body);
+    }
+    for kind in [EntityKind::Player, EntityKind::Item] {
+        let absent = make(kind, Sample::Min, None, None);
+        let body = [absent.encode(0).unwrap().as_slice(), &[0, 0, 1, 7]].concat();
+        assert_decode_refuses_field(absent.id(), &body, "npc_type");
+        assert_encode_refuses_field(&make(kind, Sample::Min, None, Some(7)), "npc_type");
     }
 }
 

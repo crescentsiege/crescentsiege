@@ -7,7 +7,7 @@ mod checker;
 use std::collections::BTreeSet;
 use std::fs;
 
-use checker::{Entry, parse_trace, ratchet, unit_rule, unit_target_files};
+use checker::{Entry, evidence_rule, parse_trace, ratchet, unit_rule, unit_target_files};
 
 fn entry(status: Option<&str>, unit: Option<&str>, reason: Option<&str>) -> Entry {
     Entry {
@@ -75,6 +75,46 @@ fn unit_mark_needs_a_reason_and_no_unit_test() {
     let (problems, gap) = unit_rule(&entry(None, Some("e2e"), Some("End to end.")), &[]);
     assert_eq!(problems, ["unknown unit \"e2e\" (expected \"none\" or \"n/a\")"]);
     assert!(!gap);
+}
+
+#[test]
+fn engine_rows_need_implemented_or_a_status() {
+    let tested = |status: Option<&str>| Entry {
+        tested: vec!["example::tests::unit".to_owned()],
+        ..entry(status, None, Some("Later."))
+    };
+    let implemented = Entry {
+        implemented: vec!["crates/example/src/lib.rs".to_owned()],
+        ..entry(None, None, None)
+    };
+    let needs = Some("an engine row needs implemented or a status (todo, deferred or n/a)");
+
+    for side in ["client", "server"] {
+        assert_eq!(evidence_rule(&tested(None), side), needs, "{side}");
+        assert_eq!(
+            evidence_rule(&entry(None, Some("n/a"), Some("No behaviour.")), side),
+            needs
+        );
+        assert_eq!(evidence_rule(&implemented, side), None);
+        for status in ["todo", "deferred", "n/a"] {
+            assert_eq!(
+                evidence_rule(&tested(Some(status)), side),
+                None,
+                "{side} {status}"
+            );
+            assert_eq!(
+                evidence_rule(&entry(Some(status), None, Some("Later.")), side),
+                None
+            );
+        }
+    }
+
+    // An assets row may give tests alone, but not nothing.
+    assert_eq!(evidence_rule(&tested(None), "assets"), None);
+    assert_eq!(
+        evidence_rule(&entry(None, None, None), "assets"),
+        Some("no implemented, tested or status evidence")
+    );
 }
 
 #[test]

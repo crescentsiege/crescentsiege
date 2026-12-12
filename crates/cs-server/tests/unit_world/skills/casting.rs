@@ -559,6 +559,14 @@ aim = "target"
 affects = "enemies"
 range_mode = "unlimited"
 flags = ["interrupts_casts"]
+
+[[row]]
+id = 904
+name = "test.flagged_zero_ticks"
+aim = "target"
+affects = "enemies"
+range_mode = "unlimited"
+flags = ["interrupts_casts"]
 "#;
 
 const INTERRUPT_EFFECTS: &str = r#"
@@ -585,6 +593,16 @@ skill = 903
 order = 0
 kind = "strike"
 hit_mode = "always"
+
+[[row]]
+skill = 904
+order = 0
+kind = "over_time"
+hit_mode = "always"
+status = 21
+total = -1
+duration = 10
+interval = 1
 "#;
 
 /// The caster's own `SkillCastStart` of `skill`, skipping the observer's casts.
@@ -634,7 +652,8 @@ async fn hit_caster(a: &mut Arena, skill: u32) -> SkillEffect {
 /// SKS-035 `hit` under `skills.interrupt_on = strikes_and_flagged` (Q-1605), on
 /// synthetic rows. With `cast_keep` 0: a monster strike graded `miss` (0 hp) interrupts
 /// (`SkillInterrupted { hit }`); an unflagged 15 hp spell does not; a flagged skill's hit and its
-/// over-time tick do; a flagged strike skill does. With `cast_keep` 100 none of them interrupts.
+/// over-time tick do, but not its tick that changes nothing; a flagged strike skill does. With
+/// `cast_keep` 100 none of them interrupts.
 #[tokio::test]
 async fn sks_035_q_1605_strikes_and_flagged_skills_roll_the_hit_interruption() {
     let _timed = Timed::start("sks_035_interrupt");
@@ -713,6 +732,17 @@ end
     let cast = own_start(&mut a, 9).await;
     hit_caster(&mut a, 903).await;
     assert_eq!(interruptions(&mut a, cast).await, [Hit], "a flagged strike skill");
+
+    // A flagged skill's tick that changes nothing (-1 over ten ticks) is no hit.
+    hit_caster(&mut a, 904).await;
+    let cast = own_start(&mut a, 9).await;
+    a.tick(20).await;
+    assert_eq!(interruptions(&mut a, cast).await, [], "a flagged tick of 0");
+    a.caster.skill_cancel().unwrap();
+    assert_eq!(
+        interruptions(&mut a, cast).await,
+        [SkillInterruptedReason::Cancelled]
+    );
 
     // `cast_keep` 100 (skill 10): nothing interrupts.
     let cast = own_start(&mut a, 10).await;
@@ -823,5 +853,260 @@ end
         calls.iter().all(|args| args[2] == cs_script::Value::Bool(true)),
         "{calls:?}"
     );
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-031: a sitting player who casts stands up: the server clears `sitting`, and only it, and
+/// broadcasts `EntityState` as the cast begins.
+#[tokio::test]
+async fn sks_031_a_sitting_caster_stands_up_to_cast() {
+    let _timed = Timed::start("sks_031_sitting");
+    let mut a = Arena::start(1, false, false).await;
+    let owner = a.owner;
+    let state_of = |message: ServerMessage| match message {
+        ServerMessage::EntityState(state) if state.id == owner => Some(state.state),
+        _ => None,
+    };
+    a.caster
+        .send(ClientMessage::Posture(cs_bot::proto::Posture { sitting: true }))
+        .unwrap();
+    let sitting = world_message(&mut a.observer, state_of).await;
+    assert_ne!(sitting & cs_bot::proto::entity_state_bits::SITTING, 0);
+    a.caster.skill_cast(request(33, None, None)).unwrap();
+    start(&mut a.caster, 33).await;
+    let standing = world_message(&mut a.observer, state_of).await;
+    assert_eq!(standing, sitting & !cs_bot::proto::entity_state_bits::SITTING);
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-039 (Q-1293): under `skills.auto_attack_on_fail = stop` only a failed automatic cast
+/// ends auto-attack: a manual cast refused (`unknown`) while auto-attack is on leaves it on, and
+/// the automatic skill casts again at its next interval.
+#[tokio::test]
+async fn sks_039_q_1293_a_refused_manual_cast_keeps_auto_attack_on() {
+    let _timed = Timed::start("sks_039_manual_fail");
+    let settings = "auto_attack_on_fail = 'stop'";
+    let mut a = Arena::with_rules(1, false, false, false, "", settings).await;
+    a.command(Command::MoveNpc(a.npc, [7.0, 0.0, 4.0])).await;
+    a.caster
+        .move_item(cs_bot::proto::ItemMove {
+            seq: 80,
+            from: Pos { area: 1, index: 4 },
+            to: Pos { area: 0, index: 0 },
+            serial: 14,
+            count: 0,
+        })
+        .unwrap();
+    item_ok(&mut a.caster, 80).await;
+    a.caster.attack_start(a.npc).unwrap();
+    zone_barrier(&mut a.caster, a.npc, casting).await;
+    let automatic = |message: ServerMessage| match message {
+        ServerMessage::SkillFire(fire) if fire.skill == 34 => Some(fire.target),
+        _ => None,
+    };
+    a.tick(1).await;
+    assert_eq!(world_message(&mut a.caster, automatic).await, Some(a.npc));
+    a.caster.skill_cast(request(9_999, None, None)).unwrap();
+    let refused = world_message(&mut a.caster, |message| match message {
+        ServerMessage::SkillFailed(failed) => Some(failed),
+        _ => None,
+    })
+    .await;
+    assert_eq!((refused.skill, refused.code), (9_999, SkillCode::Unknown));
+    a.tick(10).await;
+    assert_eq!(world_message(&mut a.caster, automatic).await, Some(a.npc));
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-036: the costs `skill_cost` gives are taken at fire. A positive hp cost lowers the
+/// caster's hp, and observers get `EntityState` with the new hp percent; an item with an
+/// `item_count` of 0 consumes nothing, so no `InventoryUpdate` is sent; a zero hp cost passes
+/// at 0 hp and leaves a dead caster's hp at 0.
+#[tokio::test]
+async fn sks_036_an_hp_cost_is_taken_and_shown_and_a_zero_item_count_takes_nothing() {
+    let _timed = Timed::start("sks_036_costs");
+    let rules = "rules.skill_cost = function(caster, skill)
+    if skill.id == 31 then return {mp = 0, hp = 10, item_count = 1} end
+    if skill.id == 30 then return {mp = 0, hp = 0, item = 9001, item_count = 0} end
+    if skill.id == 22 then return {mp = 1, hp = 0, item_count = 1} end
+    return {mp = 0, hp = 0, item_count = 1}
+end
+";
+    let mut a = Arena::with_rules(1, true, false, false, rules, "").await;
+    let owner = a.owner;
+    land(&mut a.caster, 31, None, None).await;
+    let Reply::PlayerVitals { hp, .. } = a.command(Command::PlayerVitals(owner)).await else {
+        unreachable!()
+    };
+    assert_eq!(hp, 90);
+    let shown = world_message(&mut a.observer, |message| match message {
+        ServerMessage::EntityState(state) if state.id == owner && state.hp_pct != 100 => Some(state.hp_pct),
+        _ => None,
+    })
+    .await;
+    assert_eq!(shown, 90);
+
+    land(&mut a.caster, 30, None, None).await;
+    session_barrier(&mut a.caster, |message| {
+        matches!(message, ServerMessage::InventoryUpdate(_))
+    })
+    .await;
+
+    // A zero hp cost passes at 0 hp and leaves a dead caster at 0: item 9003 casts the
+    // `usable_dead` skill 22, whose rule cost here is 1 mp and no hp.
+    a.command(Command::Kill(owner)).await;
+    a.caster.use_item(use_item(2, 12, None)).unwrap();
+    let shot = fire(&mut a.caster, 22).await;
+    effect(&mut a.caster, shot.cast).await;
+    item_ok(&mut a.caster, 2).await;
+    let Reply::PlayerVitals { hp, mp, .. } = a.command(Command::PlayerVitals(owner)).await else {
+        unreachable!()
+    };
+    assert_eq!((hp, mp), (0, 49));
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-035 (`moved`): with `cancel_on_move` an accepted `MoveInput` whose mode is not `stop`, or
+/// a `stop` more than `skills.move_tolerance` (0.5 m here) from where the cast started, interrupts
+/// the main cast; a `stop` within it, or exactly at it, does not; without `cancel_on_move`
+/// running does not.
+#[tokio::test]
+async fn sks_035_moving_interrupts_only_cancel_on_move_casts_beyond_the_tolerance() {
+    let _timed = Timed::start("sks_035_moved");
+    let skills = format!(
+        "{}\n{}\n[[row]]\nid = 298\nname = \"test.steady\"\naim = \"self\"\naffects = \"self\"\n\
+         cast_time = 2\ncancel_on_move = false\n",
+        include_str!("../../zone/skills_cast.toml"),
+        include_str!("../../zone/skills_effects.toml"),
+    );
+    let files = [("tables/skills.toml", skills.as_str())];
+    let extras = ArenaExtras {
+        files: &files,
+        settings: "move_tolerance = 0.5",
+        ..ArenaExtras::default()
+    };
+    let mut a = Arena::configured(1, false, false, false, None, extras).await;
+    let steady = |a: &mut Arena, seq, position, mode| {
+        a.caster.move_input(walk(position, seq, mode)).unwrap();
+    };
+
+    a.caster.skill_cast(request(298, None, None)).unwrap();
+    let running = start(&mut a.caster, 298).await;
+    steady(&mut a, 1, [6.5, 0.0, 4.0], MoveMode::Run);
+    a.quiet_cast().await;
+    a.tick(1).await;
+    a.quiet_cast().await;
+    a.caster.skill_cancel().unwrap();
+    interrupted(&mut a.caster, running.cast, SkillInterruptedReason::Cancelled).await;
+
+    a.caster.skill_cast(request(9, Some(a.npc), None)).unwrap();
+    let still = start(&mut a.caster, 9).await;
+    steady(&mut a, 2, [6.5, 0.0, 4.0], MoveMode::Stop);
+    a.quiet_cast().await;
+    a.tick(1).await;
+    a.quiet_cast().await;
+    steady(&mut a, 3, [7.0, 0.0, 4.0], MoveMode::Stop);
+    a.quiet_cast().await;
+    a.tick(1).await;
+    a.quiet_cast().await;
+    steady(&mut a, 4, [7.25, 0.0, 4.0], MoveMode::Stop);
+    a.quiet_cast().await;
+    a.tick(1).await;
+    interrupted(&mut a.caster, still.cast, SkillInterruptedReason::Moved).await;
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-035 (`target_lost`): a main cast is interrupted when its target leaves the caster's
+/// interest area; another NPC's despawn leaves a cast at a different target alone, while the
+/// target's own despawn ends it.
+#[tokio::test]
+async fn sks_035_a_target_leaving_interest_or_despawning_ends_only_its_casts() {
+    let _timed = Timed::start("sks_035_target_lost");
+    let mut a = Arena::start(1, false, false).await;
+    let npc = a.npc;
+    a.caster.skill_cast(request(9, Some(npc), None)).unwrap();
+    let left = start(&mut a.caster, 9).await;
+    a.command(Command::MoveNpc(npc, [22.0, 0.0, 4.0])).await;
+    a.tick(1).await;
+    interrupted(&mut a.caster, left.cast, SkillInterruptedReason::TargetLost).await;
+    a.command(Command::MoveNpc(npc, GROUND)).await;
+    a.tick(1).await;
+    a.quiet_cast().await;
+
+    a.caster.skill_cast(request(9, Some(npc), None)).unwrap();
+    let kept = start(&mut a.caster, 9).await;
+    a.command(Command::DespawnNpc(a.passive)).await;
+    a.quiet_cast().await;
+    a.command(Command::DespawnNpc(npc)).await;
+    interrupted(&mut a.caster, kept.cast, SkillInterruptedReason::TargetLost).await;
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-035 (`silenced`) and SKS-058: silence interrupts a main cast when it starts during the
+/// cast; a `usable_silenced` cast begun while silenced is not interrupted by the silence it
+/// began under.
+#[tokio::test]
+async fn sks_035_058_a_cast_begun_while_silenced_is_not_interrupted_by_that_silence() {
+    let _timed = Timed::start("sks_035_silenced_start");
+    let skills = format!(
+        "{}\n{}\n[[row]]\nid = 297\nname = \"test.silenced_timed\"\naim = \"self\"\n\
+         affects = \"self\"\ncast_time = 2\nflags = [\"usable_silenced\"]\n",
+        include_str!("../../zone/skills_cast.toml"),
+        include_str!("../../zone/skills_effects.toml"),
+    );
+    let files = [("tables/skills.toml", skills.as_str())];
+    let extras = ArenaExtras {
+        files: &files,
+        ..ArenaExtras::default()
+    };
+    let mut a = Arena::configured(1, false, false, false, None, extras).await;
+    let silence = land(&mut a.observer, 109, Some(a.owner), None).await;
+    assert_eq!(silence.entries[0].result, SkillHitResult::Hit);
+    assert_eq!(fire(&mut a.caster, 109).await.cast, silence.cast);
+    effect(&mut a.caster, silence.cast).await;
+    assert_eq!(status_update(&mut a.caster).await.set[0].status, 9);
+    a.caster.skill_cast(request(297, None, None)).unwrap();
+    let cast = start(&mut a.caster, 297).await;
+    a.tick(1).await;
+    a.quiet_cast().await;
+    a.caster.skill_cancel().unwrap();
+    interrupted(&mut a.caster, cast.cast, SkillInterruptedReason::Cancelled).await;
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-039: the automatic skill's interval is (cast time + `skills.auto_attack_gap`) ÷ the
+/// caster's `attack_speed` factor: with a 150 % attack speed status the 0.5 s gap becomes about
+/// 0.33 s, so the next automatic cast comes within 8 ticks (20 Hz) instead of 10.
+#[tokio::test]
+async fn sks_039_the_automatic_interval_divides_by_the_attack_speed() {
+    let _timed = Timed::start("sks_039_attack_speed");
+    let extras = ArenaExtras {
+        speed_mods: true,
+        ..ArenaExtras::default()
+    };
+    let mut a = Arena::configured(1, false, false, false, None, extras).await;
+    let owner = a.owner;
+    own_status(&mut a.caster, 104, owner).await;
+    a.command(Command::MoveNpc(a.npc, [7.0, 0.0, 4.0])).await;
+    a.caster
+        .move_item(cs_bot::proto::ItemMove {
+            seq: 80,
+            from: Pos { area: 1, index: 4 },
+            to: Pos { area: 0, index: 0 },
+            serial: 14,
+            count: 0,
+        })
+        .unwrap();
+    item_ok(&mut a.caster, 80).await;
+    a.caster.attack_start(a.npc).unwrap();
+    zone_barrier(&mut a.caster, a.npc, casting).await;
+    let automatic = |message: ServerMessage| match message {
+        ServerMessage::SkillFire(fire) if fire.skill == 34 => Some(()),
+        _ => None,
+    };
+    a.tick(1).await;
+    world_message(&mut a.caster, automatic).await;
+    a.tick(8).await;
+    world_message(&mut a.caster, automatic).await;
     a.server.shutdown().await.unwrap();
 }

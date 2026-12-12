@@ -263,6 +263,11 @@ tests use get the same gate, so `cargo clippy --all-targets -- -D warnings` pass
 A test that needs a window, a display server or the client binary is not a unit test; it stays in an
 unlisted target.
 
+**Every engine row names its code or its status.** A row of a `client` or `server` file needs `implemented`,
+or a `status` (`todo`, `deferred`, `n/a`, the last with a `reason`); `tested` alone is not enough, and neither is
+a `unit` mark. An `assets` row may give `tested` alone. `tools/trace-skeleton.py` writes `status = "todo"` on a
+new row it finds no code for.
+
 **A row states behaviour** unless it has a `status` (`todo`, `deferred`, `n/a`) or a `unit` mark:
 
 - `unit = "none"`: the behaviour can only be tested end to end (a GPU pass, a real socket, the process

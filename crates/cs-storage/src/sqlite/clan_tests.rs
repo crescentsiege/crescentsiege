@@ -194,6 +194,15 @@ fn css_023_041_160_creation_disband_hold_restore_and_purge() {
         panic!("not disbanded")
     };
     assert_eq!(entries.len(), 1);
+    // CSS-045: the chief's entry reads back as a disband.
+    let Response::Pending(listed) = clan(&db, Request::Pending(chief)) else {
+        panic!("no pending entries")
+    };
+    let listed: Vec<_> = listed
+        .iter()
+        .map(|entry| (entry.kind, entry.clan_name.as_str(), entry.time))
+        .collect();
+    assert_eq!(listed, [(PendingKind::Disbanded, "Wardens", NOW + 10)]);
     let snapshot = load(&db);
     assert!(snapshot.clans.is_empty() && snapshot.members.is_empty());
     assert_eq!(snapshot.holds, [("wardens".to_owned(), NOW + 1_000)]);
@@ -413,6 +422,71 @@ fn css_076_clan_wars_start_once_end_once_and_count_wins_and_losses() {
     );
 }
 
+/// CSS-076: a war the first clan wins reads back as its win: the first clan's win, the second's
+/// loss, and the finished war's outcome `WinA`.
+#[test]
+fn css_076_a_war_the_first_clan_wins_reads_back_as_its_win() {
+    let (db, _) = store();
+    let accounts = account(&db, "Rivals");
+    let ids: Vec<u32> = ["Upper", "Lower"]
+        .iter()
+        .enumerate()
+        .map(|(slot, name)| {
+            let chief = character(&db, accounts, WORLD, slot as u8, &format!("{name}Chief"), 1, 0);
+            created(create(&db, name, chief, None))
+        })
+        .collect();
+    let Response::ConflictStarted(war) = clan(
+        &db,
+        Request::StartConflict {
+            world: WORLD,
+            conflict: Conflict {
+                id: 0,
+                battle: false,
+                clans: [ids[0], ids[1]],
+                names: [String::new(), String::new()],
+                started: NOW,
+                end: None,
+            },
+        },
+    ) else {
+        panic!("not started")
+    };
+    assert!(matches!(
+        clan(
+            &db,
+            Request::EndConflict(ConflictEnd {
+                id: war,
+                clans: [ids[0], ids[1]],
+                time: NOW + 5,
+                outcome: Outcome::WinA,
+                by_surrender: false,
+            })
+        ),
+        Response::Done
+    ));
+    let snapshot = load(&db);
+    let records: Vec<_> = ids
+        .iter()
+        .map(|&id| {
+            let clan = snapshot.clans.iter().find(|clan| clan.id == id).unwrap();
+            (clan.wins, clan.losses)
+        })
+        .collect();
+    assert_eq!(records, [(1, 0), (0, 1)]);
+    let finished: Vec<_> = snapshot
+        .finished
+        .iter()
+        .map(|war| {
+            (
+                war.id,
+                war.end.as_ref().map(|end| (end.outcome, end.by_surrender)),
+            )
+        })
+        .collect();
+    assert_eq!(finished, [(war, Some((Outcome::WinA, false)))]);
+}
+
 /// CSS-060, CSS-061: a donation writes the member's counter (a stat or the national points)
 /// against its revision and old value, with the clan change, in one transaction; a stale counter
 /// changes nothing; a refund writes several counters. CSS-086: a symbol is paid and stored with
@@ -609,4 +683,60 @@ fn css_045_060_086_counters_symbols_alliances_and_pending_entries() {
     clan(&db, Request::LastOnline(chief, NOW + 50));
     clan(&db, Request::LastOnline(chief, NOW + 20));
     assert_eq!(load(&db).members[0].last_online, NOW + 50);
+}
+
+/// REF-020A (Q-1726): a start's `[clan]` is seeded as the server stores a clan: `Create` keeps the
+/// record's tier (the start's `type`) and grade, and a `Change` of the created clan then keeps
+/// its points, cloak and cloak colour, which `Create` leaves at their CSS-023 values.
+#[test]
+fn ref_020a_a_start_seeds_its_clan_type_points_and_cloak() {
+    let (db, _) = store();
+    let chief = character(&db, account(&db, "Seeders"), WORLD, 0, "Seeder", 1, 0);
+    let mut seeded = Clan::new(1, "Seeded".into(), chief, 7, 3, NOW);
+    seeded.points = 12_345;
+    seeded.cloak = 42;
+    seeded.cloak_colour = 0x0012_3456;
+    let id = created(clan(
+        &db,
+        Request::Create {
+            world: WORLD,
+            clan: seeded.clone(),
+            chief: member(chief, 1),
+            payment: None,
+        },
+    ));
+    let stored = record(&db, id);
+    assert_eq!(
+        (
+            stored.tier,
+            stored.grade,
+            stored.points,
+            stored.cloak,
+            stored.cloak_colour
+        ),
+        (7, 3, 0, 0, 0)
+    );
+    seeded.id = id;
+    assert!(matches!(
+        clan(
+            &db,
+            Request::Change {
+                actor: None,
+                change: change(seeded.clone()),
+            }
+        ),
+        Response::Changed(_)
+    ));
+    let stored = record(&db, id);
+    assert_eq!(
+        (
+            stored.tier,
+            stored.grade,
+            stored.points,
+            stored.cloak,
+            stored.cloak_colour
+        ),
+        (7, 3, 12_345, 42, 0x0012_3456)
+    );
+    assert_eq!(load(&db).members.len(), 1, "the chief stays the only member");
 }

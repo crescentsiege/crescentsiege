@@ -8,9 +8,11 @@ use std::collections::BTreeMap;
 use cs_bot::Bot;
 use cs_bot::proto::*;
 use cs_server::config::ServerConfig;
-use cs_server::server::{CombatTestCommand as Command, CombatTestReply as Reply};
+use cs_server::content::ContentBundle;
+use cs_server::server::{CombatTestCommand as Command, CombatTestReply as Reply, Harness};
 use cs_storage::{
     CharId, CharacterState, FamiliarRecord as StoredRecord, FamiliarWrite, GmLevel, NewCharacter,
+    SqliteStorage, StorageError,
 };
 
 use cs_bot::ZoneEntry;
@@ -242,6 +244,41 @@ pub(super) async fn start_restartable(overrides: &[(&str, &str)]) -> World {
 }
 
 async fn launch(overrides: &[(&str, &str)], hz: u16, restartable: bool) -> World {
+    let files = files(overrides);
+    let files: Vec<(&str, &str)> = files.iter().map(|(path, text)| (*path, text.as_str())).collect();
+    let configure = |config: &mut ServerConfig| {
+        raise_limits(config);
+        config.worlds[0].tick_rate_hz = hz;
+    };
+    if restartable {
+        World::start_restartable_with(&files, configure).await
+    } else {
+        World::start_with(&files, configure).await
+    }
+}
+
+/// [`start`] on a storage that `seed` writes before the server loads it, as a replay seeds a start
+/// state (REF-020A): `seed` gets the release's content as the server loads it, for its helpers.
+pub(super) async fn start_seeded(
+    overrides: &[(&str, &str)],
+    seed: impl FnOnce(&SqliteStorage, &ContentBundle) -> Result<(), StorageError> + Send + 'static,
+) -> World {
+    let files = files(overrides);
+    let files: Vec<(&str, &str)> = files.iter().map(|(path, text)| (*path, text.as_str())).collect();
+    let release = super::super::synthetic_release::build(&files);
+    let mut config = Harness::config(&release.root, super::super::synthetic_release::REALM).unwrap();
+    raise_limits(&mut config);
+    let content = cs_server::content::load_content(&config.content).unwrap();
+    World {
+        harness: Harness::start_seeded(config, move |db| seed(db, &content))
+            .await
+            .unwrap(),
+        _release: release,
+    }
+}
+
+/// The companion content's release files with `overrides` added or replaced.
+fn files<'a>(overrides: &[(&'a str, &str)]) -> BTreeMap<&'a str, String> {
     let mut files: BTreeMap<&str, String> = BTreeMap::from([
         (
             "profile/profile.toml",
@@ -277,16 +314,7 @@ async fn launch(overrides: &[(&str, &str)], hz: u16, restartable: bool) -> World
     for &(path, text) in overrides {
         files.insert(path, text.to_owned());
     }
-    let files: Vec<(&str, &str)> = files.iter().map(|(path, text)| (*path, text.as_str())).collect();
-    let configure = |config: &mut ServerConfig| {
-        raise_limits(config);
-        config.worlds[0].tick_rate_hz = hz;
-    };
-    if restartable {
-        World::start_restartable_with(&files, configure).await
-    } else {
-        World::start_with(&files, configure).await
-    }
+    files
 }
 
 /// [`start_hz`] at the default 20 ticks a second.

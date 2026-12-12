@@ -619,6 +619,92 @@ fn isv_018_opening_storage_removes_expired_instances_and_logs_each() {
     assert_eq!(db.open_item_storage(owner, 4, 21).unwrap(), opened);
 }
 
+/// REF-020A (Q-1726): a start's `storage` and `storage_gold` seed the inn storage of an account
+/// or a character directly: the whole storage is replaced whatever it held, its revision moves
+/// on so a session's earlier read is stale, the reader gives the area, no item log row is
+/// written, and a missing owner or slots outside ISV-120's bounds change nothing.
+#[test]
+fn ref_020a_a_start_seeds_the_inn_storage_of_its_owner() {
+    use crate::{ItemHoldings, StorageOwner};
+
+    let clock = ManualClock::new(NOW);
+    let db = SqliteStorage::open_in_memory(StorageConfig::default(), Arc::new(clock.clone())).unwrap();
+    let (account, character) = holder(&db, "Seeded", 3);
+    let owner = StorageOwner::Account(3, account);
+    // Areas given to the seed are not kept: the storage reader names its own.
+    let mut elsewhere = stored(7, 22, None);
+    elsewhere.place.area = 9;
+    db.seed_item_storage(owner, &[stored(0, 21, None), elsewhere], 450)
+        .unwrap();
+    let seeded = ItemHoldings {
+        slots: vec![stored(0, 21, None), stored(7, 22, None)],
+        money: 450,
+        revision: 1,
+    };
+    assert_eq!(db.load_item_storage(owner, 4).unwrap(), seeded);
+    for other in [
+        StorageOwner::Account(4, account),
+        StorageOwner::Character(character),
+    ] {
+        assert_eq!(
+            db.load_item_storage(other, 4).unwrap(),
+            ItemHoldings::default(),
+            "{other:?}"
+        );
+    }
+
+    // A second seed replaces the first, and a transfer at the revision read before it is stale.
+    db.seed_item_storage(owner, &[stored(3, 23, None)], 0).unwrap();
+    assert_eq!(
+        db.load_item_storage(owner, 4).unwrap(),
+        ItemHoldings {
+            slots: vec![stored(3, 23, None)],
+            money: 0,
+            revision: 2,
+        }
+    );
+    assert!(
+        db.commit_item_transfer(&deposit(character, 900, 0, owner, seeded))
+            .is_err()
+    );
+
+    // A character's own storage.
+    db.seed_item_storage(StorageOwner::Character(character), &[stored(1, 24, None)], 5)
+        .unwrap();
+    assert_eq!(
+        db.load_item_storage(StorageOwner::Character(character), 4)
+            .unwrap(),
+        ItemHoldings {
+            slots: vec![stored(1, 24, None)],
+            money: 5,
+            revision: 1,
+        }
+    );
+
+    // Refusals leave the storage as it was.
+    let before = db.load_item_storage(owner, 4).unwrap();
+    let mut zero = stored(4, 25, None);
+    zero.item.count = 0;
+    let refused = [
+        db.seed_item_storage(StorageOwner::Account(3, crate::AccountId(9_999)), &[], 1),
+        db.seed_item_storage(StorageOwner::Character(CharId(9_999)), &[], 1),
+        db.seed_item_storage(owner, &[zero], 1),
+        db.seed_item_storage(owner, &[], crate::MAX_ITEM_MONEY + 1),
+        // A serial another storage holds.
+        db.seed_item_storage(owner, &[stored(4, 24, None)], 1),
+    ];
+    for (index, result) in refused.into_iter().enumerate() {
+        assert!(result.is_err(), "refusal {index}");
+    }
+    assert_eq!(db.load_item_storage(owner, 4).unwrap(), before);
+    let logged: i64 = db
+        .lock_conn()
+        .unwrap()
+        .query_row("SELECT count(*) FROM item_log", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(logged, 0);
+}
+
 /// ISV-120 with ISV-121: a transfer whose places or money are out of range is refused whole: a
 /// place outside the 16 areas or 1,024 indexes, a missing serial or item, a count of 0 or past
 /// the stack limit, more than 8 properties or one property twice, or money past the limit.
