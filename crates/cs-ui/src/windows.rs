@@ -1356,13 +1356,30 @@ impl WindowManager {
                             || (left && window.has_style(WindowStyle::DockLeft))
                             || (right && window.has_style(WindowStyle::DockRight))))
         });
-        if self.window(id).is_some_and(|window| !window.showing()) {
+        let newly_shown = self.window(id).is_some_and(|window| !window.showing());
+        if newly_shown {
             self.show_without_opening(id, silent);
         }
         if raise {
             self.raise(id);
+        } else if newly_shown {
+            self.place_never_focus(id);
         }
         self.focus = self.front_focus(UiWindow::can_open_focus);
+    }
+
+    /// UIS-023 (Q-2253): a `never_focus` window newly shown by an opening goes directly behind the rearmost visible
+    /// window that is neither `never_focus` nor `keep_on_hide_all`, so in front of the HUD windows behind that one;
+    /// with no such window it goes in front. `always_on_top` windows then move in front as usual.
+    fn place_never_focus(&mut self, id: WindowId) {
+        self.order.retain(|&other| other != id);
+        let behind = self.order.iter().rposition(|other| {
+            self.instances.get(other).is_some_and(|window| {
+                !window.has_style(WindowStyle::NeverFocus) && !window.has_style(WindowStyle::KeepOnHideAll)
+            })
+        });
+        self.order.insert(behind.map_or(0, |index| index + 1), id);
+        self.order_by_style();
     }
 
     /// Show without changing focus or applying opening styles, behind the windows already shown (UIS-023's
@@ -2597,6 +2614,70 @@ styles = ['never_focus']
         assert_eq!(front_to_back(&windows), ["b", "a"]);
         assert!(windows.restore_fields(c, shown));
         assert_eq!(front_to_back(&windows), ["c", "b", "a"]);
+    }
+
+    fn hud_stack() -> WindowManager {
+        let registry = registry::read(
+            b"[hp_bar]\nlayout = 'ui/hp.cslayout'\nstyles = ['never_focus', 'keep_on_hide_all']\n\
+              [chat]\nlayout = 'ui/chat.cslayout'\nstyles = ['keep_on_hide_all']\n\
+              [minimap]\nlayout = 'ui/minimap.cslayout'\nstyles = ['never_focus', 'keep_on_hide_all']\n\
+              [top]\nlayout = 'ui/top.cslayout'\nstyles = ['always_on_top', 'never_focus']\n\
+              [inventory]\nlayout = 'ui/inventory.cslayout'",
+        )
+        .unwrap();
+        let mut windows = WindowManager::new(registry, [400, 200], UiScale::default()).unwrap();
+        for (asset, rect) in [
+            ("ui/hp.cslayout", [0, 0, 120, 40]),
+            ("ui/chat.cslayout", [0, 150, 120, 200]),
+            ("ui/minimap.cslayout", [0, 30, 100, 130]),
+            ("ui/top.cslayout", [250, 100, 350, 140]),
+            ("ui/inventory.cslayout", [0, 20, 200, 180]),
+        ] {
+            insert_panel(&mut windows, asset, rect);
+        }
+        for name in ["hp_bar", "chat", "minimap", "top", "inventory"] {
+            windows.create(name, 0).unwrap();
+        }
+        for name in ["hp_bar", "chat", "top"] {
+            let id = windows.named_window(name).unwrap();
+            assert!(windows.show_silently(id));
+        }
+        windows
+    }
+
+    // UIS-023 (Q-2253): with only HUD windows shown, an opened `never_focus` window goes in front of them (the
+    // minimap over the HP bar), behind `always_on_top` windows, and takes no focus.
+    #[test]
+    fn uis_023_q_2253_never_focus_opens_over_the_hud() {
+        let mut windows = hud_stack();
+        assert_eq!(front_to_back(&windows), ["top", "chat", "hp_bar"]);
+        let minimap = windows.named_window("minimap").unwrap();
+        assert!(windows.show(minimap, false));
+        assert_eq!(front_to_back(&windows), ["top", "minimap", "chat", "hp_bar"]);
+        assert_eq!(windows.focused(), None);
+    }
+
+    // UIS-023 (Q-2253): with an ordinary window open, an opened `never_focus` window goes directly behind the
+    // rearmost such window (the minimap under the inventory, still over the HP bar); focus stays on the inventory.
+    // Already showing, it keeps its place.
+    #[test]
+    fn uis_023_q_2253_never_focus_opens_under_an_open_window() {
+        let mut windows = hud_stack();
+        let [inventory, minimap, hp_bar] =
+            ["inventory", "minimap", "hp_bar"].map(|name| windows.named_window(name).unwrap());
+        assert!(windows.show(inventory, false));
+        assert_eq!(front_to_back(&windows), ["top", "inventory", "chat", "hp_bar"]);
+        assert!(windows.show(minimap, false));
+        assert_eq!(
+            front_to_back(&windows),
+            ["top", "inventory", "minimap", "chat", "hp_bar"]
+        );
+        assert_eq!(windows.focused(), Some(inventory));
+        windows.open(hp_bar, false);
+        assert_eq!(
+            front_to_back(&windows),
+            ["top", "inventory", "minimap", "chat", "hp_bar"]
+        );
     }
 
     // REF-020A (Q-1794): the listed shown windows go in front of the others in the given order, focus unchanged;

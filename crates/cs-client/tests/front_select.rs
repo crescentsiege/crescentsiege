@@ -844,3 +844,241 @@ fn gst_080_q2111_selection_without_a_scene_moves_creates_and_starts() {
     driver.key(NamedKey::ArrowRight, KeyCode::ArrowRight);
     assert_eq!(driver.front.active_slot(), 1);
 }
+
+/// GST-080A, GST-080B, GST-092A, GST-100A: [`front_source`] with `front` as the front-end values, `scene` prepended to
+/// the select scene, a `text00` text bound as `info` at layout rectangle [`INFO`], `info` strings, and a sound table
+/// whose row 7 is the fixture's tone.
+fn older_source(front: &str, scene: &str) -> MemorySource {
+    let mut fixture = front_source(front);
+    let read =
+        |fixture: &MemorySource, id: &str| String::from_utf8(fixture.read(id, 1 << 20).unwrap()).unwrap();
+    let original = read(&fixture, SCENE);
+    fixture.insert(SCENE, format!("{scene}\n{original}"));
+    let [l, t, r, b] = INFO;
+    let bar = read(&fixture, "ui/select.cslayout");
+    fixture.insert(
+        "ui/select.cslayout",
+        format!(
+            "{bar}[[root.children]]\nkind = 'text'\nid = 'text00'\nrect = [{l}, {t}, {r}, {b}]\nfont = {{ role = 'ui', size = 11 }}\n"
+        ),
+    );
+    fixture.insert("profile/ui/screens.toml", "[character_select]\ninfo = 'text00'\n");
+    let strings = read(&fixture, "strings/en/front.toml");
+    fixture.insert(
+        "strings/en/front.toml",
+        format!("{strings}\n\"front.select.info\" = \"Lv {{level}} {{class}} {{name}}\"\n\"front.select.empty_hint\" = \"Empty seat\"\n"),
+    );
+    let declarations = engine_tables().unwrap();
+    let mut sounds = TableBuilder::new(declarations.get("sound").unwrap());
+    sounds.push_row(
+        RowInput::new(())
+            .with("id", 7u32)
+            .with("asset", "audio/logo.flac")
+            .with("kind", "positional")
+            .with("max_instances", 0u8),
+    );
+    fixture.insert(
+        "tables/sound.cstbl",
+        sounds.finish(&NoResolver).unwrap().bytes().to_vec(),
+    );
+    fixture
+}
+
+const SCENE: &str = "profile/front/scenes/fixture.toml";
+/// The layout rectangle of the GST-092A `info` text.
+const INFO: [i32; 4] = [300, 100, 600, 130];
+/// The `info` strings, at their default IDs: a profile value naming another ID must name a compiled string.
+const INFO_STRINGS: &str = "info = 'front.select.info'\nempty_hint = 'front.select.empty_hint'";
+
+impl Driver {
+    fn point(&mut self, x: i32, y: i32) {
+        self.front.queue_input(InputEvent::CursorMoved(CursorPosition {
+            x: f64::from(x),
+            y: f64::from(y),
+        }));
+        self.frame();
+        self.frame();
+    }
+
+    fn resize(&mut self, viewport: [u32; 2]) {
+        let scale = self.front.ui.windows.scale();
+        self.front.ui.resize(viewport, scale);
+        self.frame();
+    }
+}
+
+// GST-100A: with `front.select.form = "corners"` the select window covers the viewport and its buttons are placed one
+// by one: `delete` centred with its top at 20; `exit` centred 10 px above the bottom, `back` 55 px above it; `left`
+// and `right` on `exit`'s row, W ÷ 40 px clear of the edges (26 px at 1024, 40 at 1600).
+#[test]
+fn gst_100a_the_older_select_window_covers_the_viewport_and_places_its_buttons() {
+    let mut driver = Driver::with_fixture(&front_source("[select]\nform = 'corners'"), &[0], "", None);
+    driver.skip();
+    driver.frame();
+    assert!(driver.window(BAR).visible());
+    for ([width, height], margin) in [([1024, 768], 26), ([1600, 1200], 40)] {
+        driver.resize([width as u32, height as u32]);
+        assert_eq!(driver.window(BAR).rect(), [0, 0, width, height], "{width}");
+        let centre = (width - 80) / 2;
+        for (button, rect) in [
+            ("delete", [centre, 20, centre + 80, 56]),
+            ("exit", [centre, height - 46, centre + 80, height - 10]),
+            ("back", [centre, height - 91, centre + 80, height - 55]),
+            ("left", [margin, height - 46, margin + 80, height - 10]),
+            (
+                "right",
+                [width - margin - 80, height - 46, width - margin, height - 10],
+            ),
+        ] {
+            assert_eq!(driver.node(BAR, button).rect, rect, "{button} at {width}");
+        }
+    }
+    // The buttons work where they are placed.
+    driver.click(BAR, "right");
+    assert_eq!(driver.front.active_slot(), 1);
+
+    // The select bar is placed by its layout as before.
+    let mut bar = Driver::new(&[0], "confirm_name", "", None);
+    bar.skip();
+    bar.frame();
+    assert_ne!(bar.window(BAR).rect(), [0, 0, 1024, 768]);
+}
+
+// GST-100A: the older select window stays shown during a camera move, and Escape acts as `exit` when no path plays
+// (during a path it still ends the path, GST-085). The select bar is hidden during a move and Escape with no path does
+// nothing, as before.
+#[test]
+fn gst_100a_the_older_window_stays_shown_during_moves_and_escape_exits() {
+    let mut driver = Driver::with_fixture(&front_source("[select]\nform = 'corners'"), &[0, 1], "", None);
+    assert!(driver.front.select_camera().unwrap().playing());
+    driver.skip();
+    assert!(
+        driver.front.state().boxes.is_empty(),
+        "Escape during the opening ends it"
+    );
+    driver.frame();
+    driver.action(ScreenAction::SelectMoveRight);
+    assert!(driver.front.select_camera().unwrap().playing());
+    assert!(driver.window(BAR).visible(), "shown during the move");
+    driver.skip();
+    assert!(!driver.front.select_camera().unwrap().playing());
+    assert!(driver.front.state().boxes.is_empty());
+    driver.frame();
+    driver.skip();
+    assert_eq!(driver.front.state().boxes.last().unwrap().role, "select.exit");
+
+    let mut bar = Driver::new(&[0, 1], "confirm_name", "", None);
+    bar.skip();
+    bar.frame();
+    bar.action(ScreenAction::SelectMoveRight);
+    assert!(!bar.window(BAR).visible(), "the bar is hidden during a move");
+    bar.skip();
+    bar.frame();
+    bar.skip();
+    assert!(
+        bar.front.state().boxes.is_empty(),
+        "Escape does nothing in the bar"
+    );
+}
+
+// GST-092A: with `info` bound, one text shows `front.select.info` (level, class, name) for a used slot and
+// `front.select.empty_hint` for an empty one, in place of GST-092's three texts; it stays at the layout's own
+// coordinates at every viewport size, in either form.
+#[test]
+fn gst_092a_one_information_text_names_the_slot_and_stays_at_its_layout_place() {
+    for form in ["bar", "corners"] {
+        let source = older_source(&format!("[select]\nform = '{form}'\n{INFO_STRINGS}"), "");
+        let mut driver = Driver::with_fixture(&source, &[0], "", None);
+        driver.skip();
+        driver.frame();
+        assert_eq!(driver.text(BAR, "text00"), "Lv 7 Artisan Fixture0", "{form}");
+        assert_eq!(
+            driver.text(BAR, "info_name"),
+            "",
+            "GST-092's texts are not filled"
+        );
+        assert!(!driver.node(BAR, "text00").hidden);
+        driver.key(NamedKey::ArrowLeft, KeyCode::ArrowLeft);
+        driver.frame();
+        assert_eq!(driver.front.active_slot(), 2);
+        assert_eq!(driver.text(BAR, "text00"), "Empty seat", "{form}");
+        for viewport in [[1600, 1200], [800, 600], [1024, 768]] {
+            driver.resize(viewport);
+            assert_eq!(driver.node(BAR, "text00").rect, INFO, "{form} {viewport:?}");
+        }
+    }
+}
+
+// GST-080B, GST-092A: with `light_on = "hover"` the slot in view is lit only while the cursor is inside `start_region`
+// (pixels [204, 192]–[768, 576] at 1024 × 768), no path plays and nothing is chosen; the information text shows only
+// while lit.
+#[test]
+fn gst_080b_the_slot_is_lit_and_its_information_shown_only_while_hovered() {
+    let source = older_source(&format!("[select]\n{INFO_STRINGS}"), "light_on = 'hover'");
+    let mut driver = Driver::with_fixture(&source, &[0, 1], "", None);
+    driver.skip();
+    driver.point(100, 100);
+    let lit = |driver: &Driver| driver.front.select_camera().unwrap().lit();
+    assert!(!lit(&driver));
+    assert!(driver.node(BAR, "text00").hidden, "hidden while not lit");
+    driver.point(204, 192);
+    assert!(lit(&driver));
+    assert!(!driver.node(BAR, "text00").hidden);
+    assert_eq!(driver.text(BAR, "text00"), "Lv 7 Artisan Fixture0");
+    driver.point(768, 400);
+    assert!(!lit(&driver), "the right edge is outside");
+    driver.point(500, 400);
+    assert!(lit(&driver));
+    driver.front.queue_action(ScreenAction::SelectMoveRight);
+    driver.frame();
+    assert!(driver.front.select_camera().unwrap().playing());
+    assert!(!lit(&driver), "not lit during a path");
+    assert!(driver.node(BAR, "text00").hidden);
+    driver.skip();
+    driver.frame();
+    assert!(lit(&driver));
+    assert!(!driver.node(BAR, "text00").hidden);
+
+    // With `light_on = "slot"` the text shows wherever the cursor is.
+    let source = older_source(&format!("[select]\n{INFO_STRINGS}"), "");
+    let mut slot = Driver::with_fixture(&source, &[0], "", None);
+    slot.skip();
+    slot.point(100, 100);
+    assert!(slot.front.select_camera().unwrap().lit());
+    assert!(!slot.node(BAR, "text00").hidden);
+}
+
+// GST-080A: `move_sound` plays once each time a `moves` path starts, not for the opening path or a cut. A sound with no
+// sound row is not played.
+#[test]
+fn gst_080a_the_move_sound_plays_when_a_moves_path_starts() {
+    let source = older_source("", "move_sound = 7");
+    let mut driver = Driver::with_fixture(&source, &[0, 1], "", None);
+    assert!(driver.front.select_camera().unwrap().playing());
+    driver.skip();
+    driver.frame();
+    assert_eq!(driver.front.select_move_sounds(), 0, "not for the opening path");
+    driver.action(ScreenAction::SelectMoveRight);
+    assert_eq!(driver.front.active_slot(), 1);
+    assert!(driver.front.select_camera().unwrap().playing());
+    assert_eq!(driver.front.select_move_sounds(), 1, "the 0 → 1 path starts");
+    driver.skip();
+    driver.frame();
+    // 1 → 0 and 0 → 2 have no path: the camera cuts.
+    driver.action(ScreenAction::SelectMoveLeft);
+    driver.action(ScreenAction::SelectMoveLeft);
+    assert_eq!(driver.front.active_slot(), 2);
+    assert_eq!(driver.front.select_move_sounds(), 1, "not for a cut");
+    driver.action(ScreenAction::SelectMoveRight);
+    driver.action(ScreenAction::SelectMoveRight);
+    assert_eq!(driver.front.active_slot(), 1);
+    assert_eq!(driver.front.select_move_sounds(), 2);
+
+    let source = older_source("", "move_sound = 9");
+    let mut silent = Driver::with_fixture(&source, &[0, 1], "", None);
+    silent.skip();
+    silent.frame();
+    silent.action(ScreenAction::SelectMoveRight);
+    assert!(silent.front.select_camera().unwrap().playing());
+    assert_eq!(silent.front.select_move_sounds(), 0, "no sound row");
+}

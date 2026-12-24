@@ -1051,9 +1051,11 @@ btn_item='entry'
     click(&mut front, &mut clock, 100.0, 48.0);
     assert_eq!(visible_rect(&front, "event_content").get(1), Some(&60));
     assert!(text_control(&front, "event_content", "text_content").starts_with("One\nTwo\nThree"));
+    // Over the panel only, clear of the rows' shared edges (UIS-011), so the next click's row isn't preceded by
+    // a row that held the cursor last frame (UIS-020).
     front.queue_input(InputEvent::CursorMoved(CursorPosition {
         x: right - 100.0,
-        y: 80.0,
+        y: 100.0,
     }));
     front.queue_input(InputEvent::Wheel(WheelSteps {
         x: 0.0,

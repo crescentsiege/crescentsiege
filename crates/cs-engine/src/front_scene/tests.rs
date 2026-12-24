@@ -2519,3 +2519,381 @@ fn gst_040a_login_zone_scene_draws_its_images_under_the_sky_and_terrain() {
         sky.len()
     );
 }
+
+// GST-080A: at character select, a scene with no `opening` path starts at its `view`, with the first slot in view.
+#[test]
+fn gst_080a_a_scene_without_an_opening_starts_at_its_view() {
+    let camera = motion("view = { eye = [0.5, 1.5, 7], at = [0.5, 1, 0] }\nfirst_slot = 1");
+    assert_eq!(
+        camera.pose(),
+        super::CameraPose {
+            eye: Vec3::new(0.5, 1.5, 7.0),
+            look_at: Vec3::new(0.5, 1.0, 0.0),
+            up: Vec3::Y,
+        }
+    );
+    assert_eq!(camera.in_view(), Some(1));
+    assert!(!camera.playing());
+    // Without `view` the camera is where it was: at the slot's own facing pose.
+    let plain = motion("first_slot = 1");
+    assert_ne!(plain.pose().eye, Vec3::new(0.5, 1.5, 7.0));
+}
+
+/// GST-080B: the scene of [`gst_080b_the_hover_spot_grows_while_lit_and_shrinks_while_not`]: hover lighting, a spot
+/// opening by 0.1 a frame up to 0.3, and slot 1 aiming its spot at a point of its own.
+const HOVER: &str = "
+light_on = 'hover'
+start_region = [0.25, 0.25, 0.75, 0.75]
+spot = { open_per = 'frame', open_rate = 0.1, inner_max = 0.3 }
+";
+
+// GST-080B: with `light_on = "hover"` the slot in view is lit while the cursor is inside `start_region`, no path plays
+// and nothing is chosen. Each frame no path plays the spot's inner cone grows by `open_rate` while lit and shrinks while
+// not, within 0 … `inner_max`, and is not drawn at 0; it is off during a path and keeps its value across it; `spot_at`
+// is the point it aims at.
+#[test]
+fn gst_080b_the_hover_spot_grows_while_lit_and_shrinks_while_not() {
+    let frame = Duration::from_secs_f64(1.0 / 30.0);
+    let close = |camera: &SelectCamera, expected: f32| (inner(camera) - expected).abs() < 1e-6;
+    let mut camera = motion(&format!("{HOVER}\n{MOVES}"));
+    assert!(!camera.lit(), "not before the cursor is inside");
+    camera.advance(frame);
+    assert!(camera.spot().is_none(), "at 0 the spot is not drawn");
+    camera.set_hover(true);
+    assert!(camera.lit());
+    camera.advance(frame);
+    assert!(close(&camera, 0.1));
+    for _ in 0..5 {
+        camera.advance(frame);
+    }
+    assert!(close(&camera, 0.3), "at most inner_max");
+    camera.set_hover(false);
+    assert!(!camera.lit());
+    camera.advance(frame);
+    assert!(close(&camera, 0.2), "shrinks while not lit");
+
+    // A path: the spot is off and keeps its value; nothing is lit while it plays.
+    assert!(camera.move_to(1));
+    camera.set_hover(true);
+    assert!(!camera.lit());
+    camera.advance(frame);
+    assert!(camera.spot().is_none(), "off during a path");
+    assert!(camera.finish_path());
+    assert!(close(&camera, 0.2), "keeps its value across the path");
+    assert!(camera.lit());
+    camera.advance(frame);
+    assert!(close(&camera, 0.3));
+    let LightKind::Spot {
+        position, direction, ..
+    } = camera.spot().unwrap().kind
+    else {
+        panic!("expected a spot")
+    };
+    // Slot 1: position [17, 0, 11], spot_from [0, 4, -1], spot_at [0, 0, 0] by default.
+    assert_eq!(position, Vec3::new(17.0, 4.0, 10.0));
+    assert_eq!(direction, Vec3::new(0.0, -4.0, 1.0).normalize());
+
+    // Chosen: not lit, so it shrinks from GST-087's jump to inner_max.
+    assert!(camera.choose());
+    assert!(!camera.lit());
+    camera.advance(frame);
+    assert!(close(&camera, 0.2));
+
+    // `spot_at` aims the spot at a point relative to the slot.
+    let mut aimed = SelectCamera::with_paths(
+        SelectDescriptor {
+            id: "synthetic".into(),
+            data: toml::from_str(&format!(
+                "{HOVER}\nfirst_slot = 0\n[[slots]]\nindex = 0\nposition = [1, 0, 2]\nspot_from = [0, 3, 4]\n\
+                 spot_at = [0, 0, 1]\nheading = 0\ncreate_heading = 0\n"
+            ))
+            .unwrap(),
+        },
+        BTreeMap::new(),
+    );
+    aimed.set_hover(true);
+    aimed.advance(frame);
+    let LightKind::Spot {
+        position, direction, ..
+    } = aimed.spot().unwrap().kind
+    else {
+        panic!("expected a spot")
+    };
+    assert_eq!(position, Vec3::new(1.0, 3.0, 6.0));
+    assert_eq!(direction, Vec3::new(0.0, -3.0, -3.0).normalize());
+}
+
+// GST-087 as before with `light_on = "slot"` (the default): the slot in view is always lit, a move sets the cone to 0
+// and the spot draws at 0.
+#[test]
+fn gst_080b_light_on_slot_keeps_gst_087() {
+    let frame = Duration::from_secs_f64(1.0 / 30.0);
+    let mut camera = motion(&format!(
+        "spot = {{ open_per = 'frame', open_rate = 0.1, inner_max = 0.3 }}\n{MOVES}"
+    ));
+    assert!(camera.lit());
+    assert_eq!(inner(&camera), 0.0, "drawn at 0");
+    camera.advance(frame);
+    camera.advance(frame);
+    assert!((inner(&camera) - 0.2).abs() < 1e-6);
+    assert!(camera.move_to(1));
+    assert_eq!(inner(&camera), 0.0, "a move sets it to 0");
+}
+
+/// The select fixture, with `extra` written into it, as loaded assets.
+#[cfg(feature = "gpu")]
+fn built_assets(extra: impl FnOnce(&Path)) -> (tempfile::TempDir, Assets, cs_render::RenderOptions) {
+    let folder = tempfile::tempdir().unwrap();
+    fixture(folder.path());
+    extra(folder.path());
+    let resolver = Arc::new(
+        cs_pack::load_folder(folder.path(), None, &Limits::default(), &supported_formats()).unwrap(),
+    );
+    let profile = RuntimeProfile::load(&resolver, &[]).unwrap();
+    let registry = Registry::<cs_platform::config::Player>::new(cs_render::settings::config_keys()).unwrap();
+    let config = registry
+        .load_with_env(Default::default(), &Default::default(), &[])
+        .unwrap();
+    let render = RenderSettings::from_config(&config).unwrap();
+    let options = render.render_options(profile.render);
+    let assets = Assets::new(GpuDevice::headless().unwrap(), resolver, profile, &render).unwrap();
+    (folder, assets, options)
+}
+
+/// `scene` drawn at `size` on a black clear, as RGBA pixels.
+#[cfg(feature = "gpu")]
+fn drawn(
+    scene: &mut SelectScene,
+    assets: &Assets,
+    options: cs_render::RenderOptions,
+    size: PixelSize,
+) -> Vec<[u8; 4]> {
+    let video = SelectVideo {
+        shadows: false,
+        ..SelectVideo::default()
+    };
+    scene.update(size, assets, Duration::ZERO, video).unwrap();
+    let frame = scene.prepare(size, assets, Duration::ZERO, video).unwrap();
+    let mut output = OffscreenTarget::with_device(&assets.gpu, size, options).unwrap();
+    output
+        .render(cs_render::Color::BLACK, |pass| frame.present(pass))
+        .unwrap();
+    output.read_back().unwrap().rgba.as_chunks::<4>().0.to_vec()
+}
+
+// GST-080A: a built scene's `objects` are static models drawn with the scene's lights, each at its position under its
+// own stored transform; one whose model is missing is logged and skipped.
+#[cfg(feature = "gpu")]
+#[test]
+fn gst_080a_a_built_scene_draws_its_objects_and_skips_a_missing_one() {
+    let (_folder, mut assets, options) = built_assets(|_| {});
+    let size = PixelSize::new(96, 72);
+    let backdrop = [32, 64, 128, 255];
+    let scene_with = |assets: &mut Assets, objects: &str| {
+        let camera = motion(&format!(
+            "backdrop = 0xFF204080\nenvironment_lights = false\nview = {{ eye = [0, 0, 4], at = [0, 0, 0] }}\n\
+             lights = [{{ kind = 'directional', direction = [0, 0, -1], diffuse = [1, 1, 1, 1], ambient = [0.5, 0.5, 0.5, 1] }}]\n\
+             {objects}"
+        ));
+        SelectScene::load(assets, camera, &[], options, size, SelectVideo::default()).unwrap()
+    };
+    let covered = |pixels: &[[u8; 4]]| {
+        pixels
+            .iter()
+            .enumerate()
+            .filter(|(_, pixel)| **pixel != backdrop)
+            .map(|(i, _)| i as u32 % size.width)
+            .collect::<Vec<_>>()
+    };
+    let mut empty = scene_with(&mut assets, "");
+    assert_eq!(empty.static_count(), 0);
+    assert!(covered(&drawn(&mut empty, &assets, options, size)).is_empty());
+
+    let mut centre = |x: f32| {
+        let mut scene = scene_with(
+            &mut assets,
+            &format!(
+                "objects = [{{ model = 'meshes/missing.glb' }}, {{ model = 'meshes/indices_u16.glb', position = [{x}, 0, 0], heading = 0.5 }}]"
+            ),
+        );
+        assert_eq!(scene.static_count(), 1, "the missing model is skipped");
+        let columns = covered(&drawn(&mut scene, &assets, options, size));
+        assert!(columns.len() > 50, "the object draws: {} pixels", columns.len());
+        columns.iter().sum::<u32>() as f32 / columns.len() as f32
+    };
+    let (left, right) = (centre(-1.0), centre(1.0));
+    assert!(
+        (right - left).abs() > 10.0,
+        "placed at its position: {left} {right}"
+    );
+}
+
+/// A backdrop scene lit only by its hover spot, looking at slot 0.
+#[cfg(feature = "gpu")]
+const HOVER_SCENE: &str = "
+backdrop = 0xFF000000
+environment_lights = false
+light_on = 'hover'
+start_region = [0, 0, 1, 1]
+view = { eye = [13, 1.2, 15], at = [13, 1, 11] }
+spot = { open_per = 'frame', open_rate = 0.25, inner_max = 0.5, outer = 1.2, range = 20, attenuation = [1, 0, 0] }
+clips = { waiting = 'idle', in_view = 'walk', chosen = 'attack' }
+[[slots]]
+index = 0
+position = [13, 0, 11]
+spot_from = [0, 2, 4]
+spot_at = [0, 1, 0]
+heading = 0
+create_heading = 0
+";
+
+// GST-080B: the hover spot lights the character in view only while the cursor is inside `start_region`: unlit, the
+// spot is not drawn and the character, which no other light reaches, is dark; lit, the spot shows it; the cone then
+// shrinks back to 0 and the frame is dark again.
+#[cfg(feature = "gpu")]
+#[test]
+fn gst_080b_the_hover_spot_lights_the_character_in_view_only_while_lit() {
+    let (_folder, mut assets, options) = built_assets(|_| {});
+    let size = PixelSize::new(96, 72);
+    let mut camera = SelectCamera::with_paths(
+        SelectDescriptor {
+            id: "synthetic".into(),
+            data: toml::from_str(HOVER_SCENE).unwrap(),
+        },
+        BTreeMap::new(),
+    );
+    let summaries = [SlotSummary {
+        slot: 0,
+        race: 1,
+        class: 1,
+        appearance: &[7, 7],
+        equipment: &[],
+        created: false,
+    }];
+    let mut scene = SelectScene::load(
+        &mut assets,
+        camera.clone(),
+        &summaries,
+        options,
+        size,
+        SelectVideo::default(),
+    )
+    .unwrap();
+    let brightness = |pixels: &[[u8; 4]]| {
+        pixels
+            .iter()
+            .map(|pixel| pixel[..3].iter().map(|&c| u32::from(c)).sum::<u32>())
+            .sum::<u32>()
+    };
+    let frame = Duration::from_secs_f64(1.0 / 30.0);
+    let step = |scene: &mut SelectScene, camera: &mut SelectCamera, hover: bool| {
+        camera.set_hover(hover);
+        camera.advance(frame);
+        scene.advance_with_camera(camera, frame).unwrap();
+    };
+    step(&mut scene, &mut camera, false);
+    assert!(scene.camera().spot().is_none());
+    let dark = brightness(&drawn(&mut scene, &assets, options, size));
+    for _ in 0..2 {
+        step(&mut scene, &mut camera, true);
+    }
+    assert!(scene.camera().spot().is_some());
+    let lit = brightness(&drawn(&mut scene, &assets, options, size));
+    assert!(lit > dark + 1000, "the spot lights the character: {dark} → {lit}");
+    for _ in 0..2 {
+        step(&mut scene, &mut camera, false);
+    }
+    assert!(scene.camera().spot().is_none());
+    assert_eq!(brightness(&drawn(&mut scene, &assets, options, size)), dark);
+}
+
+// GST-091A: a `select_rigs` row whose race and class line match gives the select character in place of the race's
+// `select_character` (here a race with none, which would not be shown), and its plugs are drawn on their own joints
+// instead of the worn hand items, with no glow or trail. A race with no matching row keeps its select character and
+// hand items.
+#[cfg(feature = "gpu")]
+#[test]
+fn gst_091a_a_select_rig_replaces_the_select_character_and_its_hand_items() {
+    let (_folder, mut assets, options) = built_assets(|root| {
+        write(
+            root,
+            "tables/select_rigs.toml",
+            "
+            [[row]]
+            id = 1
+            race = 2
+            line = 1
+            character = 'characters/hero/hero.cschr'
+            plugs = ['characters/hero/sword.csplug']
+        ",
+        );
+    });
+    let rig = assets
+        .profile
+        .profile
+        .front_data()
+        .creation
+        .select_rig(2, 1)
+        .unwrap();
+    assert_eq!(rig.plugs, ["characters/hero/sword.csplug"]);
+    assert!(
+        assets
+            .profile
+            .profile
+            .front_data()
+            .creation
+            .select_rig(1, 1)
+            .is_none()
+    );
+    let size = PixelSize::new(64, 48);
+    let equipment = [(0, 1001), (5, 3003)];
+    let slot = |slot, race| SlotSummary {
+        slot,
+        race,
+        class: 1,
+        appearance: &[7, 7],
+        equipment: &equipment,
+        created: false,
+    };
+    let camera = motion("backdrop = 0xFF000000");
+    let mut scene = SelectScene::load(
+        &mut assets,
+        camera,
+        &[slot(0, 1), slot(1, 2)],
+        options,
+        size,
+        SelectVideo::default(),
+    )
+    .unwrap();
+    let plugs = |scene: &SelectScene, slot| {
+        scene
+            .character(slot)
+            .unwrap()
+            .plug_slots()
+            .filter_map(|(name, plug)| plug.map(|(id, _)| (name.to_owned(), id.to_owned())))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let worn = plugs(&scene, 0);
+    assert!(
+        worn.contains_key("right") && worn.contains_key("left"),
+        "{worn:?}"
+    );
+    assert!(scene.character(0).unwrap().trails);
+
+    let rigged = scene
+        .character(1)
+        .expect("the rig shows a race without a select character");
+    assert!(!rigged.trails, "no trail");
+    let rig_plugs = plugs(&scene, 1);
+    assert_eq!(
+        rig_plugs,
+        BTreeMap::from([(
+            format!("{}0", super::slots::RIG_PLUG),
+            "characters/hero/sword.csplug".to_owned()
+        )]),
+        "the rig's plugs instead of the hand items"
+    );
+    let (_, glow) = rigged.plug_glow(&format!("{}0", super::slots::RIG_PLUG)).unwrap();
+    assert!(!glow, "no glow");
+    let _ = drawn(&mut scene, &assets, options, size);
+}

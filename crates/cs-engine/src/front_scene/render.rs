@@ -54,6 +54,9 @@ pub struct SelectScene {
     pub(crate) camera: SelectCamera,
     pub(crate) actors: Vec<SlotActor>,
     pub(crate) objects: Vec<Object>,
+    /// GST-080A: the scene's static models, drawn before the slot characters; kept apart from `objects`, whose order
+    /// follows the slot actors.
+    statics: Vec<Object>,
     /// GST-040A: the login scene's figures, in `objects` after the slot models (none at character select).
     pub(crate) figures: usize,
     /// GST-040A: the login scene's images, drawn after the clear and before any 3D (none at character select).
@@ -79,7 +82,8 @@ impl SelectScene {
         video: SelectVideo,
     ) -> Result<Self> {
         let (actors, objects) = slots::load(assets, &camera, summaries)?;
-        Self::stage(
+        let statics = load_statics(assets, &camera);
+        let mut scene = Self::stage(
             assets,
             camera,
             actors,
@@ -89,7 +93,14 @@ impl SelectScene {
             size,
             video,
             SceneImages::none(),
-        )
+        )?;
+        scene.statics = statics;
+        Ok(scene)
+    }
+
+    /// GST-080A: the scene's static models that loaded, in descriptor order.
+    pub fn static_count(&self) -> usize {
+        self.statics.len()
     }
 
     /// GST-040A: stages the login scene `camera`'s descriptor names, its zone or backdrop, camera, fog and lights as
@@ -169,6 +180,7 @@ impl SelectScene {
             camera,
             actors,
             objects,
+            statics: Vec::new(),
             figures,
             images,
             background,
@@ -493,7 +505,11 @@ impl SelectScene {
             }
         }
         let images = self.images.prepare(&assets.gpu, size);
-        match &mut self.background {
+        // GST-080A: the static models draw before the slot characters, in one list with them for this draw.
+        let statics = self.statics.len();
+        let mut objects = std::mem::take(&mut self.statics);
+        objects.append(&mut self.objects);
+        let prepared = match &mut self.background {
             Background::Zone(world) => {
                 if let Some(zone) = &mut world.select {
                     zone.update(&self.camera, video.view_distance);
@@ -502,7 +518,8 @@ impl SelectScene {
                 let in_view = self
                     .camera
                     .in_view()
-                    .and_then(|slot| self.actors.iter().position(|actor| actor.slot == slot));
+                    .and_then(|slot| self.actors.iter().position(|actor| actor.slot == slot))
+                    .map(|index| index + statics);
                 let pose = self.camera.pose();
                 let direction = pose.look_at - pose.eye;
                 prepare_select(
@@ -512,7 +529,7 @@ impl SelectScene {
                     &mut Camera::default(),
                     Duration::ZERO,
                     WorldFrame {
-                        objects: &mut self.objects,
+                        objects: &mut objects,
                         reduced_detail: video.reduced_character_detail,
                         listener: Some(Listener {
                             feet: pose.eye.to_array(),
@@ -535,15 +552,59 @@ impl SelectScene {
                 backdrop.prepare(
                     assets,
                     size,
-                    &mut self.objects,
+                    &mut objects,
                     elapsed,
                     self.camera.descriptor.backdrop(),
                     video,
                     &images,
                 )
             }
+        };
+        self.objects = objects.split_off(statics);
+        self.statics = objects;
+        prepared
+    }
+}
+
+/// GST-080A: loads the scene's `objects`, each placed at its position and heading under its own stored transform. A
+/// model that is missing or does not load is logged once and skipped.
+fn load_statics(assets: &mut Assets, camera: &SelectCamera) -> Vec<Object> {
+    let scene = camera.descriptor.id.as_str();
+    let mut objects = Vec::new();
+    for entry in &camera.descriptor.data.objects {
+        let loaded = (|| -> Result<Preview> {
+            let id: cs_pack_core::AssetId = entry.model.parse()?;
+            if assets.resolver.get(&id).is_none() {
+                return Err(format!("missing model {id}").into());
+            }
+            Preview::load(assets, &id, cs_pack_core::AssetKind::Mesh)
+        })();
+        match loaded {
+            Ok(preview) => objects.push(Object {
+                placement: crate::scene::Placement {
+                    position: glam::Vec3::from_array(entry.position),
+                    heading: entry.heading,
+                    ..crate::scene::Placement::default()
+                },
+                ..Object::from(preview)
+            }),
+            Err(error) => {
+                if warned_objects().insert((scene.to_owned(), entry.model.clone())) {
+                    tracing::warn!(scene, model = %entry.model, %error, "select scene object skipped");
+                }
+            }
         }
     }
+    objects
+}
+
+fn warned_objects() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<(String, String)>> {
+    static WARNED: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeSet<(String, String)>>> =
+        std::sync::OnceLock::new();
+    WARNED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// ANI-050 for the scene's characters at its update: each one's pulse clock and cloak advance by `step`, from `view`.

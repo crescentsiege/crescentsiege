@@ -33,6 +33,15 @@ impl SelectDescriptor {
         id.map(|id| Self::load(profile, id)).transpose()
     }
 
+    /// GST-114A (Q-2272): a scene with nothing in it, for a nation with no `select_scene`. The scene host keeps the
+    /// create screen's model in it and never draws it.
+    pub fn empty(id: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            data: Document::default(),
+        }
+    }
+
     /// Read an already validated scene from the effective profile.
     pub fn load(profile: &Profile, id: &str) -> Result<Self> {
         let doc = profile
@@ -53,6 +62,17 @@ impl SelectDescriptor {
 
     pub fn start_region(&self) -> Option<[f64; 4]> {
         self.data.start_region
+    }
+
+    /// GST-080B: whether the slot in view is lit only while the cursor is inside `start_region` (`light_on = "hover"`).
+    pub fn light_on_hover(&self) -> bool {
+        self.data.light_on == LightOn::Hover
+    }
+
+    /// GST-080A: the sound ID played once, not positional, each time a `moves` path starts (not for the opening path
+    /// or a cut).
+    pub fn move_sound(&self) -> Option<u32> {
+        self.data.move_sound
     }
 
     pub fn slot_order(&self) -> impl Iterator<Item = u8> + '_ {
@@ -128,8 +148,15 @@ pub(super) struct Document {
     pub plug_joints: HandJoints,
     fade_per_second: f32,
     start_region: Option<[f64; 4]>,
-    /// GST-040A: the login screen's fixed camera pose.
+    /// GST-040A: the login screen's fixed camera pose; GST-080A: at character select, the pose on entry when there is
+    /// no `opening` path.
     pub view: Option<FixedView>,
+    /// GST-080A: static models drawn with the scene's lights before the slot characters.
+    pub objects: Vec<SceneObject>,
+    /// GST-080A, GST-080B: when the slot in view is lit.
+    pub light_on: LightOn,
+    /// GST-080A: the sound played each time a `moves` path starts.
+    move_sound: Option<u32>,
     /// GST-040A: the login screen's screen quads.
     pub images: Vec<SceneImage>,
     /// GST-040A: the login screen's characters.
@@ -163,6 +190,9 @@ impl Default for Document {
             fade_per_second: 0.2588,
             start_region: None,
             view: None,
+            objects: Vec::new(),
+            light_on: LightOn::Slot,
+            move_sound: None,
             images: Vec::new(),
             figures: Vec::new(),
             sound: None,
@@ -175,6 +205,27 @@ impl Default for Document {
 pub(super) struct FixedView {
     pub eye: [f32; 3],
     pub at: [f32; 3],
+}
+
+/// GST-080A `objects`: a static model placed at `position`, turned by `heading` about +Y, under its own stored
+/// transform.
+#[derive(Debug, Clone, Deserialize)]
+pub(super) struct SceneObject {
+    pub model: String,
+    #[serde(default)]
+    pub position: [f32; 3],
+    #[serde(default)]
+    pub heading: f32,
+}
+
+/// GST-080A `light_on`: `slot` lights the slot in view as GST-087 says; `hover` only while the cursor is inside
+/// `start_region` (GST-080B).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum LightOn {
+    #[default]
+    Slot,
+    Hover,
 }
 
 /// GST-040A `images`: a texture drawn as a screen quad, placed on a 1024 × 768 grid.
@@ -293,6 +344,9 @@ pub struct SelectSlot {
     pub heading: f32,
     pub create_heading: f32,
     pub spot_from: [f32; 3],
+    /// GST-080B: the point the slot's spot aims at, in metres relative to the slot.
+    #[serde(default)]
+    pub spot_at: [f32; 3],
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -422,11 +476,12 @@ impl Default for Spot {
 impl Spot {
     pub fn light(self, slot: &SelectSlot, inner: f32) -> Light {
         let [_, r, g, b] = self.colour.to_be_bytes().map(|v| f32::from(v) / 255.0);
-        let offset = Vec3::from_array(slot.spot_from);
+        let from = Vec3::from_array(slot.spot_from);
+        let at = Vec3::from_array(slot.spot_at);
         Light {
             kind: LightKind::Spot {
-                position: Vec3::from_array(slot.position) + offset,
-                direction: -offset.normalize_or_zero(),
+                position: Vec3::from_array(slot.position) + from,
+                direction: (at - from).normalize_or_zero(),
                 range: self.range,
                 attenuation: self.attenuation,
                 inner,

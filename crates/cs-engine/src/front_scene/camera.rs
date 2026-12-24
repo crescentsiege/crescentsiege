@@ -74,6 +74,8 @@ pub struct SelectCamera {
     in_view: Option<u8>,
     chosen: Option<u8>,
     inner: f64,
+    /// GST-080B: the cursor is inside `start_region` this frame.
+    hover: bool,
 }
 
 impl SelectCamera {
@@ -130,6 +132,7 @@ impl SelectCamera {
             in_view: None,
             chosen: None,
             inner: 0.0,
+            hover: false,
         };
         if let Some(id) = camera.descriptor.data.opening.clone() {
             let before_end = camera.descriptor.data.camera_before_opening == OpeningPose::End;
@@ -149,10 +152,14 @@ impl SelectCamera {
             in_view,
             chosen: None,
             inner: 0.0,
+            hover: false,
         };
         if let Some(id) = camera.descriptor.data.opening.clone() {
             let before_end = camera.descriptor.data.camera_before_opening == OpeningPose::End;
             camera.start_path(&id, true, before_end);
+        } else if let Some(view) = camera.descriptor.data.view {
+            // GST-080A: with no opening path the camera starts at the scene's `view`.
+            camera.pose = CameraPose::fixed(view);
         } else if let Some(slot) = in_view {
             camera.cut_to(slot);
         }
@@ -183,13 +190,28 @@ impl SelectCamera {
         self.path.as_ref().is_some_and(Playback::playing)
     }
 
+    /// GST-080B: the front end reports each frame, before [`Self::advance`], whether the cursor is inside the scene's
+    /// `start_region`.
+    pub fn set_hover(&mut self, inside: bool) {
+        self.hover = inside;
+    }
+
+    /// Whether the slot in view is *lit*: with `light_on = "hover"` (GST-080B) while the cursor is inside
+    /// `start_region`, no path plays and nothing is chosen; with `light_on = "slot"` always.
+    pub fn lit(&self) -> bool {
+        !self.descriptor.light_on_hover() || (self.hover && !self.playing() && self.chosen.is_none())
+    }
+
     pub fn move_to(&mut self, slot: u8) -> bool {
         let Some(from) = self.in_view else { return false };
         if from == slot || self.playing() || self.chosen.is_some() || self.descriptor.slot(slot).is_none() {
             return false;
         }
         self.in_view = Some(slot);
-        self.inner = 0.0;
+        // GST-080B: a hover-lit spot keeps its value across a path.
+        if !self.descriptor.light_on_hover() {
+            self.inner = 0.0;
+        }
         let path = self
             .descriptor
             .data
@@ -256,11 +278,17 @@ impl SelectCamera {
                 OpenPer::Second => idle,
                 OpenPer::Frame => 1.0,
             };
-            self.inner = (self.inner + spot.open_rate * units).min(f64::from(spot.inner_max));
+            // GST-080B: the cone grows while lit and shrinks while not, within 0 … `inner_max`.
+            let step = if self.lit() { units } else { -units };
+            self.inner = (self.inner + spot.open_rate * step).clamp(0.0, f64::from(spot.inner_max));
         }
     }
 
     pub fn spot(&self) -> Option<Light> {
+        // GST-080B: a hover-lit spot is off during a path and not drawn at 0.
+        if self.descriptor.light_on_hover() && (self.playing() || self.inner <= 0.0) {
+            return None;
+        }
         let slot = self.descriptor.slot(self.in_view?)?;
         self.descriptor
             .data

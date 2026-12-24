@@ -1376,7 +1376,18 @@ impl CreatePreview {
                 .as_ref()
                 .and_then(|row| row.looks)
                 .or_else(|| tables.looks(u32::from(key.race), u32::from(key.class)));
-            let slot = scene.camera().descriptor().slot(key.slot).copied();
+            // GST-114A (Q-2272): the create screen draws its model at the area's own origin, so it needs no slot of the
+            // select scene; the overlay form draws none without one (GST-080).
+            let slot = scene.camera().descriptor().slot(key.slot).copied().or_else(|| {
+                front::create_screen(&front.content.profile).then_some(SelectSlot {
+                    index: key.slot,
+                    position: [0.0; 3],
+                    heading: 0.0,
+                    create_heading: 0.0,
+                    spot_from: [0.0; 3],
+                    spot_at: [0.0; 3],
+                })
+            });
             look.zip(slot).map(|(look, slot)| ModelRequest {
                 key,
                 look,
@@ -2112,6 +2123,7 @@ mod preview_tests {
                 heading: 0.0,
                 create_heading: 0.8,
                 spot_from: [0.0, 2.0, 0.0],
+                spot_at: [0.0; 3],
             },
             row: None,
             appearance,

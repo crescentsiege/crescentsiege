@@ -966,7 +966,7 @@ pub(super) fn clicked(frame: &UiFrame, id: NodeId) -> bool {
         .any(|event| matches!(event, UiEvent::Click { node } if *node == id))
 }
 
-fn translate_to(tree: &mut cs_ui::tree::UiTree, id: NodeId, [x, y]: [i32; 2]) {
+pub(super) fn translate_to(tree: &mut cs_ui::tree::UiTree, id: NodeId, [x, y]: [i32; 2]) {
     let Some(node) = tree.node(id) else { return };
     let [left, top, _, _] = node.rect;
     let dx = x.saturating_sub(left);

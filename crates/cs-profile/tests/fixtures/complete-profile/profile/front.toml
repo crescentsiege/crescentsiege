@@ -28,6 +28,9 @@ select.level = "front.select.level"
 select.delete = "disabled"
 select.handover = "both"
 select.select_or_create = true
+select.form = "corners"
+select.info = "front.select.info"
+select.empty_hint = "front.select.empty_hint"
 create.slide = { speed = 1500, min_step = 1, lead = "class_group" }
 create.help_colour = 0xff113355
 create.checks = ["name_empty", "name_length"]

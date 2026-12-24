@@ -53,6 +53,25 @@ pub const CREATE_PREVIEW: &str = "front.create.preview";
 /// GST-114A: the create screen's role for the area its model is drawn in.
 pub const PREVIEW_AREA: &str = "preview_area";
 
+/// GST-100A: `bar` (GST-100) or `corners`, the older select window.
+pub const SELECT_FORM: &str = "front.select.form";
+/// GST-092A: the string of the one information text for a used slot (arguments `level`, `class`, `name`).
+pub const SELECT_INFO: &str = "front.select.info";
+/// GST-092A: the string of the one information text for an empty slot.
+pub const SELECT_EMPTY_HINT: &str = "front.select.empty_hint";
+/// GST-092A: the select window's role for its one information text.
+pub const SELECT_INFO_ROLE: &str = "info";
+
+/// GST-100A: whether the select window is the older one (`front.select.form = "corners"`).
+pub fn select_corners(profile: &Profile) -> bool {
+    profile.str(SELECT_FORM) == Some("corners")
+}
+
+/// GST-092A: whether the select window binds `info`, which then takes the place of GST-092's three texts.
+pub fn select_info_bound(profile: &Profile) -> bool {
+    screen_path(profile, "character_select", SELECT_INFO_ROLE).is_some_and(|path| !path.is_empty())
+}
+
 /// GST-114A: whether character creation is its own screen (`front.create.form = "screen"`).
 pub fn create_screen(profile: &Profile) -> bool {
     profile.str(CREATE_FORM) == Some("screen")
@@ -332,6 +351,24 @@ pub fn register_profile(schema: &mut ProfileSchema) -> Result<(), RegisterError>
             false,
             "Whether the select bar may leave out its start control (GST-104A).",
         ),
+        Entry::switch(
+            SELECT_FORM,
+            ValueType::enumeration(&["bar", "corners"]),
+            "bar",
+            "The select bar or the older select window with its buttons in the corners (GST-100A).",
+        ),
+        Entry::binding(
+            SELECT_INFO,
+            ValueType::string(255),
+            SELECT_INFO,
+            "The one information text for a used slot (GST-092A).",
+        ),
+        Entry::binding(
+            SELECT_EMPTY_HINT,
+            ValueType::string(255),
+            SELECT_EMPTY_HINT,
+            "The one information text for an empty slot (GST-092A).",
+        ),
         Entry::constant(
             "front.create.slide.speed",
             ValueType::float(1.0, 100_000.0),
@@ -541,6 +578,29 @@ pub fn register_tables(tables: &mut EngineTables) -> Result<(), DeclareError> {
             reference("race", "races"),
             reference("line", "classes"),
             int("looks", U32),
+        ],
+    )?;
+    declare(
+        tables,
+        SELECT_RIGS,
+        vec![
+            id(),
+            reference("race", "races"),
+            reference("line", "classes"),
+            ColumnDef::scalar(
+                "character",
+                ScalarType::Asset {
+                    kinds: vec!["character".to_owned()],
+                },
+            ),
+            list_column(
+                "plugs",
+                ScalarType::Asset {
+                    kinds: vec!["plug".to_owned()],
+                },
+                MAX_RIG_PLUGS,
+            )
+            .with_default(Vec::<String>::new()),
         ],
     )
 }
@@ -916,6 +976,8 @@ const SCREEN_ROLES: &[(&str, &[(&str, &str)])] = &[
             ("name", "info_name"),
             ("level", "info_level"),
             ("class", "info_class"),
+            // GST-092A: nullable, with no default path; when bound GST-092's three texts are not required.
+            (SELECT_INFO_ROLE, ""),
         ],
     ),
     (
@@ -1055,10 +1117,13 @@ pub fn screen_role_mark(window: &str, role: &str) -> RoleMark {
 /// `start_region` start or create, and the select bar's `start` is not required.
 ///
 /// GST-114A: `preview_area` is used only by the create screen (`front.create.form = "screen"`).
+///
+/// GST-092A: with `info` bound, the select window's `name`, `level` and `class` are not required.
 pub fn screen_role_unused(profile: &Profile, window: &str, role: &str) -> bool {
     match (window, role) {
         ("character_select", "start") => profile.bool("front.select.select_or_create") == Some(true),
         ("character_create", PREVIEW_AREA) => !create_screen(profile),
+        ("character_select", "name" | "level" | "class") => select_info_bound(profile),
         _ => false,
     }
 }
@@ -1566,6 +1631,9 @@ fn validate_scene(file: &str, doc: &Doc, slots: u8, paths: &BTreeSet<&str>) -> C
             "images",
             "figures",
             "sound",
+            "objects",
+            "light_on",
+            "move_sound",
         ],
     )?;
 
@@ -1646,13 +1714,23 @@ fn validate_scene(file: &str, doc: &Doc, slots: u8, paths: &BTreeSet<&str>) -> C
         let row = at.table(slot)?;
         at.fields(
             row,
-            &["index", "position", "heading", "create_heading", "spot_from"],
+            &[
+                "index",
+                "position",
+                "heading",
+                "create_heading",
+                "spot_from",
+                "spot_at",
+            ],
         )?;
         let n = at.at("index").int(at.get(row, "index")?, 0, max_slot)?;
         at.at("index")
             .require(indices.insert(n), "duplicate slot index")?;
         for key in ["position", "spot_from"] {
             at.at(key).vector::<3>(at.get(row, key)?, -F32_MAX, F32_MAX)?;
+        }
+        if let Some(value) = row.get("spot_at") {
+            at.at("spot_at").vector::<3>(value, -F32_MAX, F32_MAX)?;
         }
         for key in ["heading", "create_heading"] {
             at.at(key).number(at.get(row, key)?, -F32_MAX, F32_MAX)?;
@@ -1698,7 +1776,39 @@ fn validate_scene(file: &str, doc: &Doc, slots: u8, paths: &BTreeSet<&str>) -> C
         check_path(&at.at("path"), at.get(row, "path")?)?;
     }
     validate_scene_presentation(&check, doc)?;
+    validate_built_scene(&check, doc)?;
     validate_login_keys(&check, doc)
+}
+
+/// GST-080A: the most `objects` a scene draws.
+pub const MAX_SCENE_OBJECTS: usize = 64;
+
+/// GST-080A, GST-080B: `objects`, `move_sound`, and `light_on`, whose `hover` needs a `start_region`.
+fn validate_built_scene(check: &Check<'_>, doc: &Doc) -> Checked {
+    for (i, value) in rows(check, doc, "objects", MAX_SCENE_OBJECTS)?.iter().enumerate() {
+        let at = check.at("objects").at(i);
+        let row = at.table(value)?;
+        at.fields(row, &["model", "position", "heading"])?;
+        at.at("model").asset(at.get(row, "model")?)?;
+        if let Some(value) = row.get("position") {
+            at.at("position").vector::<3>(value, -F32_MAX, F32_MAX)?;
+        }
+        if let Some(value) = row.get("heading") {
+            at.at("heading").number(value, -F32_MAX, F32_MAX)?;
+        }
+    }
+    if let Some(value) = doc.get("move_sound") {
+        check.at("move_sound").int(value, 0, i64::from(u32::MAX))?;
+    }
+    if let Some(value) = doc.get("light_on") {
+        let at = check.at("light_on");
+        at.one_of(value, &["slot", "hover"])?;
+        at.require(
+            value.as_str() != Some("hover") || doc.get("start_region").is_some(),
+            "light_on = \"hover\" needs a start_region (GST-080B)",
+        )?;
+    }
+    Ok(())
 }
 
 /// GST-090: the first slot index below `slots` that the scene has no `slots` entry for. Only a scene a nation selects
@@ -2242,7 +2352,21 @@ pub const CREATION_TABLES: &[(&str, usize)] = &[
     ("creation_stats", 8),
     ("creation", 256),
     ("race_looks", 2048),
+    (SELECT_RIGS, 256),
 ];
+
+/// GST-091A: the nullable table of select rigs, which replace `races.select_character` for the race and class line
+/// they match.
+pub const SELECT_RIGS: &str = "select_rigs";
+/// GST-091A: the most plugs a select rig draws.
+pub const MAX_RIG_PLUGS: u32 = 4;
+
+/// GST-091A: a `select_rigs` row: the select character to draw and its plugs, each on its own joint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectRig {
+    pub character: String,
+    pub plugs: Vec<String>,
+}
 
 /// The singleton rows used when their respective table is absent.
 pub const DEFAULT_NATION: u32 = 1;
@@ -2343,12 +2467,41 @@ impl CreationTables {
         generic
     }
 
-    pub fn looks(&self, race: u32, class: u32) -> Option<u32> {
-        let line = self
-            .table("classes")
+    /// The class line of `class` (GST-111): its `line`, or the class itself.
+    fn line(&self, class: u32) -> u32 {
+        self.table("classes")
             .and_then(|table| table.get(class))
             .and_then(|row| row_uint(row, "line"))
-            .unwrap_or(class);
+            .unwrap_or(class)
+    }
+
+    /// GST-091A: the `select_rigs` row whose race is `race` and whose line is `class`'s line; `None` without the table
+    /// or such a row.
+    pub fn select_rig(&self, race: u32, class: u32) -> Option<SelectRig> {
+        let line = self.line(class);
+        let row = self
+            .table(SELECT_RIGS)?
+            .rows()
+            .find(|row| row_uint(*row, "race") == Some(race) && row_uint(*row, "line") == Some(line))?;
+        let character = match row.get("character")? {
+            Value::Asset(id) | Value::Str(id) => id.to_owned(),
+            _ => return None,
+        };
+        let plugs = match row.get("plugs") {
+            Some(Value::List(items)) => items
+                .iter()
+                .filter_map(|item| match item {
+                    Value::Asset(id) | Value::Str(id) => Some((*id).to_owned()),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        Some(SelectRig { character, plugs })
+    }
+
+    pub fn looks(&self, race: u32, class: u32) -> Option<u32> {
+        let line = self.line(class);
         if let Some(looks) = self
             .table("race_looks")
             .and_then(|table| {
@@ -2520,6 +2673,7 @@ impl CreationTables {
             ("classes", &[("nation", &nations), ("line", &classes)][..]),
             ("creation", &[("race", &races), ("class", &classes)][..]),
             ("race_looks", &[("race", &races), ("line", &classes)][..]),
+            (SELECT_RIGS, &[("race", &races), ("line", &classes)][..]),
         ] {
             if let Some(table) = self.table(name) {
                 let file = crate::compiled_table_id(name);
@@ -2601,7 +2755,7 @@ pub fn validate_table(name: &str, table: &Table) -> Checked {
                 pairs.insert((value("race"), value("class"))),
                 "duplicate race/class pair",
             )?,
-            "race_looks" => at.at("line").require(
+            "race_looks" | SELECT_RIGS => at.at("line").require(
                 pairs.insert((value("race"), value("line"))),
                 "duplicate race/class line pair",
             )?,
@@ -2699,6 +2853,8 @@ impl<'a> References<'a> {
         for (key, file_key) in [
             ("front.introduction.default", "introduction.default"),
             ("front.select.level", "select.level"),
+            (SELECT_INFO, "select.info"),
+            (SELECT_EMPTY_HINT, "select.empty_hint"),
             ("front.loading.version", "loading.version"),
         ] {
             if matches!(self.profile.origin(key), Some(crate::Origin::File(_)))
@@ -2895,6 +3051,32 @@ impl<'a> References<'a> {
                 self.asset(&at, character, "character")?;
                 if let Some(scene) = row_uint(row, "nation").and_then(|nation| scenes.get(&nation)) {
                     self.clips(&at, &row.key().to_string(), character, scene)?;
+                }
+            }
+        }
+        // GST-091A: a select rig's character and plugs are known assets of their kinds; its clips warn as a race's
+        // select character's do.
+        if let Some(rigs) = self.creation.table(SELECT_RIGS) {
+            let file = crate::compiled_table_id(SELECT_RIGS);
+            for row in rigs.rows() {
+                let at = Check::root(&file).at(row.key());
+                if let Some(Value::Asset(character)) = row.get("character") {
+                    let at = at.at("character");
+                    self.asset(&at, character, "character")?;
+                    let race = row_uint(row, "race");
+                    let nation = race
+                        .and_then(|race| self.creation.table("races")?.get(race))
+                        .and_then(|race| row_uint(race, "nation"));
+                    if let (Some(race), Some(scene)) = (race, nation.and_then(|nation| scenes.get(&nation))) {
+                        self.clips(&at, &race.to_string(), character, scene)?;
+                    }
+                }
+                if let Some(Value::List(plugs)) = row.get("plugs") {
+                    for (i, plug) in plugs.iter().enumerate() {
+                        if let Value::Asset(plug) = plug {
+                            self.asset(&at.at("plugs").at(i), plug, "plug")?;
+                        }
+                    }
                 }
             }
         }
@@ -3439,6 +3621,230 @@ mod tests {
         assert_eq!(creation.looks(1, 3), Some(14));
         assert_eq!(creation.looks(2, 2), Some(15));
         assert_eq!(creation.looks(3, 2), None);
+    }
+
+    /// GST-091A: `select_rigs` rows match a race and a class line, and give a character and at most 4 plugs, known
+    /// assets of their kinds; a race and line pair appears once, and its race and line are known IDs.
+    #[test]
+    fn gst_091a_select_rigs_match_race_and_line_and_are_checked() {
+        use cs_formats::table::{NoResolver, RowInput, TableBuilder};
+
+        let tables = engine::engine_tables().unwrap();
+        let mut races = TableBuilder::new(tables.get("races").unwrap());
+        for id in [1u32, 2] {
+            let row = RowInput::new(())
+                .with("id", id)
+                .with("nation", 1u32)
+                .with("name", "front.fixture.race")
+                .with("default_class", 1u32)
+                .with("looks", 0u32);
+            assert!(races.push_row(row));
+        }
+        let mut classes = TableBuilder::new(tables.get("classes").unwrap());
+        for id in [1u32, 2, 3] {
+            let mut row = RowInput::new(())
+                .with("id", id)
+                .with("name", "front.fixture.class")
+                .with("favoured", Vec::<u16>::new());
+            if id == 2 {
+                row = row.with("line", 1u32);
+            }
+            assert!(classes.push_row(row));
+        }
+        let races = races.finish(&NoResolver).unwrap().bytes().to_vec();
+        let classes = classes.finish(&NoResolver).unwrap().bytes().to_vec();
+        let rigs = |rows: &[(u32, u32, u32, &[&str])]| {
+            let mut rigs = TableBuilder::new(tables.get(SELECT_RIGS).unwrap());
+            for &(id, race, line, plugs) in rows {
+                let row = RowInput::new(())
+                    .with("id", id)
+                    .with("race", race)
+                    .with("line", line)
+                    .with("character", "characters/rig.cschr")
+                    .with(
+                        "plugs",
+                        plugs.iter().map(|plug| (*plug).to_owned()).collect::<Vec<_>>(),
+                    );
+                assert!(rigs.push_row(row));
+            }
+            rigs.finish(&NoResolver).unwrap().bytes().to_vec()
+        };
+        let strings = cs_formats::strings::parse_source(
+            "en",
+            "front",
+            b"'front.fixture.race'='Sample race'\n'front.fixture.class'='Sample class'",
+        )
+        .unwrap();
+        let source = |rigs: Vec<u8>| {
+            MemorySource::new()
+                .with("tables/races.cstbl", races.clone())
+                .with("tables/classes.cstbl", classes.clone())
+                .with("tables/select_rigs.cstbl", rigs)
+                .with("characters/rig.cschr", "format = 1")
+                .with("plugs/axe.csplug", "format = 1")
+                .with(
+                    "strings/en/front.csstr",
+                    cs_formats::strings::write(&strings).unwrap(),
+                )
+        };
+        let profile = load(source(rigs(&[(1, 1, 1, &["plugs/axe.csplug"]), (2, 2, 3, &[])]))).unwrap();
+        let creation = &profile.front_data().creation;
+        let rig = SelectRig {
+            character: "characters/rig.cschr".into(),
+            plugs: vec!["plugs/axe.csplug".into()],
+        };
+        assert_eq!(creation.select_rig(1, 1), Some(rig.clone()));
+        assert_eq!(creation.select_rig(1, 2), Some(rig), "by the class's line");
+        assert_eq!(creation.select_rig(1, 3), None);
+        assert_eq!(creation.select_rig(2, 3).unwrap().plugs, Vec::<String>::new());
+        assert_eq!(creation.select_rig(2, 1), None);
+        let without = load(MemorySource::new()).unwrap();
+        assert_eq!(
+            without.front_data().creation.select_rig(1, 1),
+            None,
+            "the table is nullable"
+        );
+
+        for (rows, key) in [
+            (rigs(&[(1, 1, 1, &[]), (2, 1, 1, &[])]), "2.line"),
+            (rigs(&[(1, 3, 1, &[])]), "1.race"),
+            (rigs(&[(1, 1, 4, &[])]), "1.line"),
+            (rigs(&[(1, 1, 1, &["plugs/missing.csplug"])]), "1.plugs.0"),
+        ] {
+            let error = load(source(rows)).unwrap_err();
+            assert!(
+                error
+                    .problems
+                    .iter()
+                    .any(|problem| problem.file == "tables/select_rigs.cstbl"
+                        && problem.key.as_deref() == Some(key)),
+                "{key}: {error}"
+            );
+        }
+    }
+
+    /// GST-080A, GST-080B: a scene's `objects`, `move_sound` and `light_on` are checked, `light_on = "hover"` needs a
+    /// `start_region`, and a slot may give `spot_at`.
+    #[test]
+    fn gst_080a_gst_080b_built_scene_keys_are_checked() {
+        let file = "profile/front/scenes/built.toml";
+        let good = "
+            objects = [{ model = 'meshes/chairs.glb' }, { model = 'meshes/b.glb', position = [0, -1, 2], heading = 0.5 }]
+            view = { eye = [0, -0.2, 7.4], at = [0, -0.4, 0] }
+            light_on = 'hover'
+            start_region = [0.36, 0.44, 0.64, 0.86]
+            move_sound = 2501
+            [[slots]]
+            index = 0
+            position = [0, -1.16, 2.72]
+            heading = 0
+            create_heading = 0
+            spot_from = [0, 2.96, 4.68]
+            spot_at = [0, 1.16, 0.78]
+        ";
+        let source = |scene: &str| {
+            MemorySource::new()
+                .with(FRONT_FILE, "[characters]\nslots = 1\n")
+                .with(file, scene)
+                .with("strings/en/front.csstr", fixture_strings())
+                .with("tables/nations.cstbl", nation_selecting_in(file))
+        };
+        load(source(good)).unwrap();
+        load(source(&good.replace("light_on = 'hover'", "light_on = 'slot'"))).unwrap();
+        for (bad, key) in [
+            (
+                good.replace("start_region = [0.36, 0.44, 0.64, 0.86]", ""),
+                "light_on",
+            ),
+            (good.replace("'hover'", "'always'"), "light_on"),
+            (
+                good.replace("{ model = 'meshes/chairs.glb' }", "{ position = [0, 0, 0] }"),
+                "objects.0.model",
+            ),
+            (
+                good.replace(
+                    "{ model = 'meshes/chairs.glb' }",
+                    "{ model = 'meshes/chairs.glb', scale = 2 }",
+                ),
+                "objects.0.scale",
+            ),
+            (
+                good.replace("heading = 0.5 }", "heading = 'left' }"),
+                "objects.1.heading",
+            ),
+            (
+                good.replace("spot_at = [0, 1.16, 0.78]", "spot_at = [0, 1]"),
+                "slots.0.spot_at",
+            ),
+            (good.replace("move_sound = 2501", "move_sound = -1"), "move_sound"),
+            (
+                good.replace("move_sound = 2501", "move_sound = 'turn'"),
+                "move_sound",
+            ),
+        ] {
+            let error = load(source(&bad)).unwrap_err();
+            assert!(
+                error
+                    .problems
+                    .iter()
+                    .any(|problem| problem.file == file && problem.key.as_deref() == Some(key)),
+                "{key}: {error}"
+            );
+        }
+    }
+
+    /// GST-092A, GST-100A: `front.select.form` (default `bar`), `front.select.info` and `front.select.empty_hint`;
+    /// with `info` bound, the select window's `name`, `level` and `class` are not required.
+    #[test]
+    fn gst_092a_gst_100a_select_form_and_info_keys() {
+        let profile = load(MemorySource::new()).unwrap();
+        assert_eq!(profile.str(SELECT_FORM), Some("bar"));
+        assert!(!select_corners(&profile));
+        assert_eq!(profile.str(SELECT_INFO), Some(SELECT_INFO));
+        assert_eq!(profile.str(SELECT_EMPTY_HINT), Some(SELECT_EMPTY_HINT));
+        assert!(!select_info_bound(&profile), "info has no default path");
+        for role in ["name", "level", "class"] {
+            assert!(!screen_role_unused(&profile, "character_select", role));
+        }
+        assert_eq!(
+            screen_role_mark("character_select", SELECT_INFO_ROLE),
+            RoleMark::Required
+        );
+
+        let strings = cs_formats::strings::parse_source(
+            "en",
+            "front",
+            b"'front.fixture.info'='{level} {class} {name}'\n'front.fixture.empty'='Empty'",
+        )
+        .unwrap();
+        let profile = load(
+            MemorySource::new()
+                .with(
+                    FRONT_FILE,
+                    "[select]\nform = 'corners'\ninfo = 'front.fixture.info'\nempty_hint = 'front.fixture.empty'\n",
+                )
+                .with(SCREENS_FILE, "[character_select]\ninfo = 'text00'\n")
+                .with("strings/en/front.csstr", cs_formats::strings::write(&strings).unwrap()),
+        )
+        .unwrap();
+        assert!(select_corners(&profile));
+        assert_eq!(profile.str(SELECT_INFO), Some("front.fixture.info"));
+        assert_eq!(profile.str(SELECT_EMPTY_HINT), Some("front.fixture.empty"));
+        assert!(select_info_bound(&profile));
+        assert_eq!(
+            screen_path(&profile, "character_select", SELECT_INFO_ROLE).as_deref(),
+            Some("text00")
+        );
+        for role in ["name", "level", "class"] {
+            assert!(screen_role_unused(&profile, "character_select", role), "{role}");
+        }
+        assert!(!screen_role_unused(&profile, "character_select", "start"));
+
+        let error = load(MemorySource::new().with(FRONT_FILE, "[select]\nform = 'stacked'\n")).unwrap_err();
+        assert!(error.to_string().contains("select.form"), "{error}");
+        let error = load(MemorySource::new().with(FRONT_FILE, "[select]\ninfo = 'front.fixture.absent'\n"))
+            .unwrap_err();
+        assert!(error.to_string().contains("select.info"), "{error}");
     }
 
     /// A compiled nations table with one nation (name, history and king label `front.fixture.nation`) that selects

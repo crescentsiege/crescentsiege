@@ -140,7 +140,8 @@ impl SlotActor {
     fn active_state(slot: u8, camera: &SelectCamera) -> State {
         if camera.chosen() == Some(slot) {
             State::Chosen
-        } else if !camera.playing() && camera.in_view() == Some(slot) {
+        } else if !camera.playing() && camera.in_view() == Some(slot) && camera.lit() {
+            // GST-080B: with `light_on = "hover"` the character in view loops `in_view` only while lit.
             State::InView
         } else {
             State::Waiting
@@ -192,7 +193,15 @@ impl SlotActor {
             self.state = next;
             self.start(character, camera.descriptor.data.chosen_blend, false)?;
         }
-        character.step_capture(dt.as_secs_f32())
+        character.step_capture(Self::advanced(self.slot, camera, dt).as_secs_f32())
+    }
+
+    /// GST-080B: with `light_on = "hover"` only the character in view advances, and none during a path; the others
+    /// hold the frame they are on.
+    fn advanced(slot: u8, camera: &SelectCamera, dt: Duration) -> Duration {
+        let holds =
+            camera.descriptor.light_on_hover() && (camera.playing() || camera.in_view() != Some(slot));
+        if holds { Duration::ZERO } else { dt }
     }
 }
 
@@ -210,6 +219,9 @@ pub struct SlotModel {
     equipment: Vec<(u8, u32)>,
     created: bool,
     joints: HandJoints,
+    /// GST-091A: the select rig's plugs, drawn on their own joints instead of the worn hand items; `None` for a model
+    /// from the race's `select_character`.
+    rig_plugs: Option<Vec<String>>,
 }
 
 impl SlotModel {
@@ -300,13 +312,16 @@ pub(super) fn models(
         if !present.insert(summary.slot) {
             return Err(format!("duplicate character summary for slot {}", summary.slot).into());
         }
-        let character = creation
-            .table("races")
-            .and_then(|table| table.get(summary.race))
-            .and_then(|row| match row.get("select_character") {
-                Some(Value::Asset(id) | Value::Str(id)) => Some(id),
-                _ => None,
-            });
+        let rig = creation.select_rig(summary.race, summary.class);
+        let character = rig.as_ref().map(|rig| rig.character.as_str()).or_else(|| {
+            creation
+                .table("races")
+                .and_then(|table| table.get(summary.race))
+                .and_then(|row| match row.get("select_character") {
+                    Some(Value::Asset(id) | Value::Str(id)) => Some(id),
+                    _ => None,
+                })
+        });
         if let Some((id, look)) = character.zip(creation.looks(summary.race, summary.class)) {
             models.push(SlotModel {
                 place: *slot,
@@ -317,6 +332,7 @@ pub(super) fn models(
                 equipment: summary.equipment.to_vec(),
                 created: summary.created,
                 joints: camera.descriptor.data.plug_joints,
+                rig_plugs: rig.map(|rig| rig.plugs),
             });
         }
     }
@@ -360,11 +376,15 @@ fn dress(
         return Ok(None);
     };
     override_joints(&mut outfit, &catalog.items, &model.equipment, model.joints);
+    if let Some(plugs) = &model.rig_plugs {
+        rig_plugs(&mut outfit, plugs);
+    }
     Ok(Some((character, animation, outfit)))
 }
 
 /// Poses `character`, the model of the scene slot `place`, on its GST-093 clip: the clip of `state`, else of the
 /// state a slot starts in.
+#[allow(clippy::too_many_arguments)]
 fn place(
     camera: &SelectCamera,
     id: &AssetId,
@@ -372,10 +392,15 @@ fn place(
     place: &SelectSlot,
     created: bool,
     state: Option<State>,
+    rig: bool,
     mut character: Character,
 ) -> Result<(SlotActor, Object)> {
     // GST-091 step 4 (Q-1588): LOD 0 whatever the distance; frustum culling still applies.
     character.set_lod_rule(crate::scene::character::LodRule::Slot);
+    // GST-091A: a select rig's plugs draw with no weapon trail (and, with no worn item's visuals, no glow).
+    if rig {
+        character.trails = false;
+    }
     let clips = ClipIds::resolve(
         &camera.descriptor.data.clips,
         race,
@@ -436,6 +461,7 @@ pub(super) fn load(
                 &model.place,
                 model.created,
                 None,
+                model.rig_plugs.is_some(),
                 character,
             )?;
             actors.push(actor);
@@ -486,6 +512,7 @@ pub(super) fn build(
         &model.place,
         model.created,
         state,
+        model.rig_plugs.is_some(),
         character,
     )
 }
@@ -562,6 +589,34 @@ pub(super) fn swap(
     objects.extend(preview);
     Ok(())
 }
+
+/// GST-091A: a select rig's `plugs` are drawn on their own joints instead of the character's hand items, which are
+/// not drawn, and with no weapon glow or trail.
+fn rig_plugs(outfit: &mut Outfit, plugs: &[String]) {
+    for map in [&mut outfit.plugs, &mut outfit.default_plugs] {
+        map.remove("right");
+        map.remove("left");
+        for (index, asset) in plugs.iter().enumerate() {
+            map.insert(
+                format!("{RIG_PLUG}{index}"),
+                cs_world::items::outfit::OutfitPlug {
+                    asset: asset.clone(),
+                    joint: None,
+                    height_factor: None,
+                    visuals: Default::default(),
+                    cloak: None,
+                    attached_effect: None,
+                    emissive: None,
+                },
+            );
+        }
+    }
+    outfit.right = Default::default();
+    outfit.left = Default::default();
+}
+
+/// GST-091A: the plug slot name prefix of a select rig's plugs, numbered from 0 in the row's order.
+pub(crate) const RIG_PLUG: &str = "select_rig_";
 
 fn override_joints(outfit: &mut Outfit, items: &ItemCatalog, equipment: &[(u8, u32)], joints: HandJoints) {
     let left = equipment
@@ -701,6 +756,58 @@ mod tests {
         assert_eq!(actor.state, State::Chosen);
         assert!(actor.playback(0.6, false).is_none());
         assert!(!actor.has_chosen_clip(), "the handover does not wait");
+    }
+
+    // GST-080B: with `light_on = "hover"` the character in view loops `in_view` while lit and `waiting` while not;
+    // only it advances, and no character does during a path.
+    #[test]
+    fn gst_080b_only_the_character_in_view_advances_and_loops_in_view_while_lit() {
+        let dt = Duration::from_millis(40);
+        let mut camera = motion(
+            "light_on = 'hover'\nstart_region = [0, 0, 1, 1]\n[[moves]]\nfrom = 0\nto = 1\npath = 'move_a'",
+        );
+        assert_eq!(SlotActor::active_state(0, &camera), State::Waiting, "not lit");
+        assert_eq!(
+            SlotActor::advanced(0, &camera, dt),
+            dt,
+            "the character in view advances"
+        );
+        assert_eq!(
+            SlotActor::advanced(1, &camera, dt),
+            Duration::ZERO,
+            "the others hold their frame"
+        );
+        camera.set_hover(true);
+        assert_eq!(SlotActor::active_state(0, &camera), State::InView);
+        assert_eq!(SlotActor::active_state(1, &camera), State::Waiting);
+        assert!(camera.move_to(1));
+        assert_eq!(
+            SlotActor::active_state(1, &camera),
+            State::Waiting,
+            "not lit during a path"
+        );
+        for slot in [0, 1] {
+            assert_eq!(
+                SlotActor::advanced(slot, &camera, dt),
+                Duration::ZERO,
+                "held during a path"
+            );
+        }
+        assert!(camera.finish_path());
+        assert_eq!(SlotActor::active_state(1, &camera), State::InView);
+        assert_eq!(SlotActor::advanced(1, &camera, dt), dt);
+        assert!(camera.choose());
+        assert_eq!(SlotActor::active_state(1, &camera), State::Chosen);
+        assert_eq!(
+            SlotActor::advanced(1, &camera, dt),
+            dt,
+            "the chosen character plays its clip"
+        );
+
+        // `light_on = "slot"`: every character advances, and the one in view loops `in_view` with no cursor.
+        let camera = motion("");
+        assert_eq!(SlotActor::active_state(0, &camera), State::InView);
+        assert_eq!(SlotActor::advanced(1, &camera, dt), dt);
     }
 
     #[test]

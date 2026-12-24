@@ -1,4 +1,5 @@
-//! Character selection (GST-090 to GST-104, GST-131 and GST-132).
+//! Character selection (GST-090 to GST-104, GST-131 and GST-132), with the older select window (GST-092A, GST-100A)
+//! and light on hover (GST-080B).
 
 use std::time::Duration;
 
@@ -9,7 +10,12 @@ use cs_engine::{
     sets::LoadClass,
 };
 use cs_formats::{strings::format::Value, table::Value as TableValue};
-use cs_ui::{UiEvent, UiFrame, input::NamedKey, windows::WindowId};
+use cs_profile::engine::front as profile_front;
+use cs_ui::{
+    UiEvent, UiFrame,
+    input::{CursorPosition, NamedKey},
+    windows::WindowId,
+};
 
 use super::world_list::clicked;
 
@@ -39,6 +45,10 @@ pub(in crate::front) struct SelectState {
     front_end_set: Vec<(u64, HeldState)>,
     /// The scene host has built the select scene with every slot model (ENG-067, Q-2154).
     scene_ready: bool,
+    /// GST-080B: the cursor at the last frame's input.
+    cursor: Option<CursorPosition>,
+    /// GST-080A: how many times a `moves` path started the scene's `move_sound`.
+    move_sounds: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -154,10 +164,16 @@ impl FrontRuntime {
             self.ui_enabled = true;
         }
         let was_playing = std::mem::take(&mut self.select.skipped_path) || self.path_playing();
+        let hover = self.cursor_in_start_region();
         if let Some(camera) = &mut self.select.camera {
+            camera.set_hover(hover);
             camera.advance(Duration::from_secs_f32(self.time.dt));
         }
         self.sync_select_camera();
+        // GST-100A: the older select window stays shown and drawn during camera moves.
+        if self.select_corners() && self.path_playing() && self.create.is_none() && self.rename.is_none() {
+            self.show_select_bar();
+        }
         if !self.path_playing() && self.create.is_none() {
             if std::mem::take(&mut self.select.create_after_move) && self.slot_is_empty(self.select_slot) {
                 self.open_create();
@@ -168,7 +184,138 @@ impl FrontRuntime {
                 }
             }
         }
+        self.place_select_window();
+        self.sync_select_info();
         self.tick_create();
+    }
+
+    /// GST-080A: how many times character selection has started its scene's `move_sound` (each time a `moves` path
+    /// started, when the sound table has the sound's row with an asset).
+    pub fn select_move_sounds(&self) -> u32 {
+        self.select.move_sounds
+    }
+
+    /// GST-080A: plays the scene's `move_sound` once, not positional, on the effects volume, as a UI one-shot. A sound
+    /// with no row with an asset is logged.
+    fn play_move_sound(&mut self) {
+        use cs_formats::table::{Nullable, Str};
+        let Some(sound) = self
+            .select_camera()
+            .and_then(|camera| camera.descriptor().move_sound())
+        else {
+            return;
+        };
+        let asset = self.content.tables.get("sound").and_then(|table| {
+            let ids = table.column::<u32>("id").ok()?;
+            let assets = table.column::<Nullable<Str>>("asset").ok()?;
+            ids.iter()
+                .zip(assets.iter())
+                .find(|(id, _)| *id == sound && *id != 0)
+                .and_then(|(_, asset)| asset)
+                .map(str::to_owned)
+        });
+        let Some(asset) = asset else {
+            tracing::warn!(
+                sound,
+                "the select scene's move sound has no sound row with an asset"
+            );
+            return;
+        };
+        self.select.move_sounds += 1;
+        self.play_ui_sound(&UiEvent::PlayUiOneShot {
+            asset,
+            sound,
+            max_instances: 0,
+        });
+    }
+
+    /// GST-100A: `front.select.form = "corners"`.
+    fn select_corners(&self) -> bool {
+        profile_front::select_corners(&self.content.profile)
+    }
+
+    /// GST-080B: whether the last frame's cursor is inside the scene's `start_region`.
+    fn cursor_in_start_region(&self) -> bool {
+        self.start_region_pixels()
+            .zip(self.select.cursor)
+            .is_some_and(|(region, point)| cs_ui::placement::contains_exclusive(region, point))
+    }
+
+    /// GST-100A: the older select window covers the viewport and places its buttons one by one: `delete` centred with
+    /// its top at y = 20, `exit` centred 10 px above the bottom and `back` 55 px above it, `left` and `right` on `exit`'s
+    /// row W ÷ 40 px clear of the left and right edges.
+    fn place_select_window(&mut self) {
+        if !self.select_corners() {
+            return;
+        }
+        let Some(window) = self.ui.windows.named_window("character_select") else {
+            return;
+        };
+        let [width, height] = self
+            .ui
+            .windows
+            .viewport()
+            .map(|n| i32::try_from(n).unwrap_or(i32::MAX));
+        let nodes = ["delete", "exit", "back", "left", "right"].map(|role| self.control(window, role));
+        let [delete, exit, back, left, right] = nodes;
+        let rect = [0, 0, width, height];
+        if self.ui.windows.window(window).is_some_and(|w| w.rect() != rect) {
+            let [x, y, _, _] = self.ui.windows.window(window).map_or([0; 4], |w| w.rect());
+            self.ui.windows.offset_window(window, [-x, -y]);
+            self.ui.windows.set_region(window, rect);
+        }
+        let Some(tree) = self.ui.windows.window_mut(window).map(|window| &mut window.tree) else {
+            return;
+        };
+        let size = |tree: &cs_ui::tree::UiTree, id: Option<cs_ui::NodeId>| {
+            id.and_then(|id| tree.node(id)).map(|node| {
+                let [l, t, r, b] = node.rect;
+                [r - l, b - t]
+            })
+        };
+        let margin = (f64::from(width) / 40.0).round() as i32;
+        let exit_bottom = height - 10;
+        let exit_top = size(tree, exit).map_or(exit_bottom, |[_, h]| exit_bottom - h);
+        let centred = |w: i32| (width - w) / 2;
+        let mut place = |id: Option<cs_ui::NodeId>, at: &dyn Fn([i32; 2]) -> [i32; 2]| {
+            if let (Some(id), Some(dimensions)) = (id, size(tree, id)) {
+                super::world_list::translate_to(tree, id, at(dimensions));
+            }
+        };
+        place(delete, &|[w, _]| [centred(w), 20]);
+        place(exit, &|[w, h]| [centred(w), exit_bottom - h]);
+        place(back, &|[w, h]| [centred(w), height - 55 - h]);
+        place(left, &|_| [margin, exit_top]);
+        place(right, &|[w, _]| [width - margin - w, exit_top]);
+    }
+
+    /// GST-092A: the one information text is hidden while GST-080B's slot in view is not lit.
+    fn sync_select_info(&mut self) {
+        if !profile_front::select_info_bound(&self.content.profile) {
+            return;
+        }
+        let lit = self.select_camera().is_none_or(SelectCamera::lit);
+        let Some(window) = self.ui.windows.named_window("character_select") else {
+            return;
+        };
+        self.hide_role(window, profile_front::SELECT_INFO_ROLE, !lit);
+        // It stays at the layout's own coordinates at every viewport size.
+        let authored = profile_front::screen_path(
+            &self.content.profile,
+            "character_select",
+            profile_front::SELECT_INFO_ROLE,
+        )
+        .and_then(|path| {
+            let asset = self.ui.windows.window(window)?.layout_asset()?;
+            let layout = self.ui.windows.layout(asset)?;
+            layout.root.find_path(path.split('/')).map(|node| node.rect)
+        });
+        if let Some([left, top, _, _]) = authored
+            && let Some(info) = self.control(window, profile_front::SELECT_INFO_ROLE)
+            && let Some(tree) = self.ui.windows.window_mut(window).map(|window| &mut window.tree)
+        {
+            super::world_list::translate_to(tree, info, [left, top]);
+        }
     }
 
     fn sync_select_camera(&mut self) {
@@ -189,9 +336,11 @@ impl FrontRuntime {
                 self.ui.windows.focus(window);
             }
         } else if let Some(window) = self.open_window("character_select", true, true) {
-            for role in ["name", "level", "class"] {
+            for role in ["name", "level", "class", profile_front::SELECT_INFO_ROLE] {
                 self.set_role_text(window, role, String::new());
             }
+            self.place_select_window();
+            self.sync_select_info();
         }
     }
 
@@ -205,6 +354,11 @@ impl FrontRuntime {
     }
 
     fn update_select_labels(&mut self, window: WindowId) {
+        if profile_front::select_info_bound(&self.content.profile) {
+            let info = self.select_info_text();
+            self.set_role_text(window, profile_front::SELECT_INFO_ROLE, info);
+            return;
+        }
         let (name, level, class) = self
             .character_in_view()
             .map_or_else(Default::default, |character| {
@@ -231,6 +385,40 @@ impl FrontRuntime {
         for (role, text) in [("name", name), ("level", level), ("class", class)] {
             self.set_role_text(window, role, text);
         }
+    }
+
+    /// GST-092A: `front.select.info` (level, class, name) for the used slot in view, else `front.select.empty_hint`.
+    fn select_info_text(&self) -> String {
+        let profile = &self.content.profile;
+        let language = &self.options.language;
+        let Some(character) = self.character_in_view() else {
+            let id = profile
+                .str(profile_front::SELECT_EMPTY_HINT)
+                .unwrap_or(profile_front::SELECT_EMPTY_HINT);
+            return self.content.format(language, id, &[]);
+        };
+        let class = match profile
+            .front_data()
+            .creation
+            .table("classes")
+            .and_then(|table| table.get(u32::from(character.class)))
+            .and_then(|row| row.get("name"))
+        {
+            Some(TableValue::Text(id) | TableValue::Str(id)) => self.content.format(language, id, &[]),
+            _ => String::new(),
+        };
+        let id = profile
+            .str(profile_front::SELECT_INFO)
+            .unwrap_or(profile_front::SELECT_INFO);
+        self.content.format(
+            language,
+            id,
+            &[
+                ("level", Value::UInt(u64::from(character.level))),
+                ("class", Value::Text(&class)),
+                ("name", Value::Text(&character.name)),
+            ],
+        )
     }
 
     fn character_in_view(&self) -> Option<&CharacterSummary> {
@@ -265,6 +453,8 @@ impl FrontRuntime {
         }
         match key {
             NamedKey::Escape if self.path_playing() => Some(ScreenAction::SelectSkipPath),
+            // GST-100A: in the older select window Escape acts as `exit` when no path plays.
+            NamedKey::Escape if self.select_corners() => Some(ScreenAction::SelectExit),
             NamedKey::ArrowLeft => Some(ScreenAction::SelectMoveLeft),
             NamedKey::ArrowRight => Some(ScreenAction::SelectMoveRight),
             NamedKey::Enter => Some(ScreenAction::SelectStart),
@@ -273,6 +463,7 @@ impl FrontRuntime {
     }
 
     pub(in crate::front) fn select_input(&mut self, frame: &UiFrame) {
+        self.select.cursor = frame.input.cursor;
         if self.rename.is_some() {
             self.rename_input(frame);
             return;
@@ -381,7 +572,12 @@ impl FrontRuntime {
         }
         self.select_slot = slot;
         self.sync_select_camera();
+        // GST-080A: a `moves` path starting plays the scene's turn sound; a cut plays none.
         if self.path_playing() {
+            self.play_move_sound();
+        }
+        // GST-100A: the older select window stays shown during camera moves.
+        if self.path_playing() && !self.select_corners() {
             self.hide_select_bar();
         } else {
             self.refresh_select_labels();

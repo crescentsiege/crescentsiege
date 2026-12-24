@@ -3886,6 +3886,76 @@ impl Session {
     }
 }
 
+// GST-114A (Q-2272): the create screen's model needs nothing of the select scene. With no nation naming one, character
+// selection stages no scene of its own and draws none, yet after a race is chosen the create screen draws the race's
+// model inside its `preview_area`, at its own origin.
+#[test]
+fn gst_114a_q2272_the_create_screen_draws_its_model_with_no_select_scene() {
+    let profile = |source: &mut cs_profile::MemorySource| {
+        use cs_formats::table::{NoResolver, RowInput, TableBuilder};
+        create_screen(source);
+        without_select_scenes(source);
+        // One nation, as `create_screen`'s, so the new account goes straight to character selection.
+        let tables = engine_tables().unwrap();
+        let mut nations = TableBuilder::new(tables.get("nations").unwrap());
+        nations.push_row(
+            RowInput::new(())
+                .with("id", 1_u32)
+                .with("name", "front.fixture.first")
+                .with("history", "front.fixture.first")
+                .with("king_label", "front.fixture.king"),
+        );
+        source.insert(
+            "tables/nations.cstbl",
+            nations.finish(&NoResolver).unwrap().bytes().to_vec(),
+        );
+    };
+    let mut session = Session::start_at_select(|_| {}, profile, None, false, "");
+    session.until("selection loaded", |front, _| front.state().ui_input_enabled);
+    session
+        .front
+        .resize_ui([128, 96], cs_ui::placement::UiScale::default());
+    session.frame();
+    assert!(session.front.select_camera().is_none());
+    let (pixels, drew_scene) = session.drawn_frame();
+    assert!(!drew_scene, "no select scene draws");
+    let black = [0, 0, 0, 255];
+    assert!(pixels.iter().all(|pixel| *pixel == black));
+
+    session.front.queue_action(ScreenAction::SelectCreate);
+    session.until("create", |front, _| front.create_screen_open());
+    session
+        .front
+        .queue_action(ScreenAction::CreateChooseRace { race: 1 });
+    session.frame();
+    session.frame();
+    assert!(session.front.create_screen_preview().is_some());
+    let [l, t, r, b] = CREATE_MODEL;
+    let area = [l + 14, t + 8, r + 14, b + 8];
+    let inside = |index: usize| {
+        let (x, y) = ((index % 128) as i32, (index / 128) as i32);
+        (area[0]..area[2]).contains(&x) && (area[1]..area[3]).contains(&y)
+    };
+    let (pixels, drew_scene) = session.drawn_frame();
+    assert!(!drew_scene, "the stand-in scene is never drawn");
+    let drawn: Vec<_> = pixels
+        .iter()
+        .enumerate()
+        .filter(|(_, pixel)| **pixel != black)
+        .map(|(index, _)| index)
+        .collect();
+    assert!(
+        drawn.len() > 50,
+        "the model fills part of its area: {} pixels",
+        drawn.len()
+    );
+    assert!(
+        drawn.iter().all(|&index| inside(index)),
+        "nothing outside the area: {:?}",
+        drawn.iter().find(|&&index| !inside(index))
+    );
+}
+
 // GST-114A, GST-120, IWN-023: the create screen draws no scene: the frame is black but for the window, whose
 // `preview_area` shows nothing before a race is chosen and then the chosen race's model, drawn into the area alone.
 #[test]

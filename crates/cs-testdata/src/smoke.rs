@@ -189,6 +189,12 @@ fn generate_fixture(folder: &Path, drops: Option<DropScenario>) -> Result<(), Bo
             "inventory" | "skills" | "hotkeys" | "world_map" | "command_list" | "status"
         ) {
             registry = registry.replace(&format!("ui/hud/{name}.cslayout"), &asset);
+        } else if name == "quest_popup" {
+            // The helper popup sits above other windows and never takes focus, as real profiles style it.
+            writeln!(
+                registry,
+                "[{name}]\nlayout = {asset:?}\nplace = 'centre'\nstyles = ['always_on_top', 'never_focus']"
+            )?;
         } else {
             writeln!(registry, "[{name}]\nlayout = {asset:?}\nplace = 'centre'")?;
         }

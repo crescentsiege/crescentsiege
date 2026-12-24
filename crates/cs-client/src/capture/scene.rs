@@ -12,7 +12,7 @@ use cs_engine::{
     capture::model::Omit,
     clock::FrameTime,
     frame::{FrameHost, FrameStep},
-    front_scene::{SelectScene, SelectVideo, SlotSummary},
+    front_scene::{SelectCamera, SelectDescriptor, SelectScene, SelectVideo, SlotSummary},
     loading::{LoadingContext, LoadingPhase},
     scene::{
         CaptureWorld, Character, EffectPreload, Object, Preview, WorldEntry, WorldFrame, WorldScene,
@@ -112,6 +112,9 @@ pub struct Scene {
     /// The presentation random source's seed (ENG-100), which the scenes' assets carry.
     presentation_seed: u64,
     expect_scene: bool,
+    /// GST-114A (Q-2272): the camera of the empty scene that carries the create screen's model for a nation with no
+    /// `select_scene`; that scene is never drawn.
+    stand_in: Option<SelectCamera>,
     options_player: Option<String>,
     options_objects: Vec<Object>,
     /// The time the selection scene's updates have advanced it by since its last draw, which drives only the draw's
@@ -189,6 +192,7 @@ impl Scene {
             nation: None,
             presentation_seed: 0,
             expect_scene: false,
+            stand_in: None,
             options_player: None,
             options_objects: vec![],
             select_undrawn: Duration::ZERO,
@@ -749,13 +753,22 @@ impl Scene {
         if self.select.is_none() && self.nation == Some(nation) {
             return Ok(true);
         }
-        let Some(camera) = front.select_camera() else {
-            self.nation = Some(nation);
-            if self.expect_scene {
-                return Err(PrerequisiteMissing(format!("select scene for nation {nation}")).into());
+        // GST-114A (Q-2272): the create screen draws its model also when the nation has no `select_scene`; the model
+        // lives in an empty stand-in scene, which has no slots and is never drawn.
+        let stand_in = front.select_camera().is_none();
+        if stand_in {
+            if !cs_profile::engine::front::create_screen(&front.content.profile) {
+                self.nation = Some(nation);
+                if self.expect_scene {
+                    return Err(PrerequisiteMissing(format!("select scene for nation {nation}")).into());
+                }
+                return Ok(true);
             }
-            return Ok(true);
-        };
+            if self.stand_in.is_none() {
+                let empty = SelectDescriptor::empty("create_preview");
+                self.stand_in = Some(SelectCamera::new(empty, &front.content.profile)?);
+            }
+        }
         if self.nation != Some(nation) || self.slots != state.slots {
             self.load_assets()?;
             let assets = self.assets.as_mut().ok_or("missing select assets")?;
@@ -785,6 +798,7 @@ impl Scene {
                 })
                 .collect();
             if self.nation == Some(nation)
+                && !stand_in
                 && let Some(scene) = &mut self.select
                 && assets.tasks.is_some()
             {
@@ -802,11 +816,22 @@ impl Scene {
             // loads, which cancels them (ENG-046).
             let (options, size, video) = (self.options, self.size, self.video);
             let pooled = assets.tasks.is_some();
+            let camera = front
+                .select_camera()
+                .or(self.stand_in.as_ref())
+                .ok_or("missing select camera")?;
             let mut scene = assets.with_request_class(TaskClass::Blocking, |assets| {
-                let slots = if pooled { &[][..] } else { &summaries[..] };
+                let slots = if pooled || stand_in {
+                    &[][..]
+                } else {
+                    &summaries[..]
+                };
                 SelectScene::load(assets, camera.clone(), slots, options, size, video)
             })?;
-            self.slot_models = if pooled {
+            self.slot_models = if pooled && stand_in {
+                scene.use_host_pool(assets);
+                SlotModels::default()
+            } else if pooled {
                 scene.use_host_pool(assets);
                 let models = scene.slot_models(&assets.profile.profile, &summaries)?;
                 SlotModels::start(assets, models)
@@ -829,9 +854,11 @@ impl Scene {
     /// advances and updates the scene. Whether its slot models are all shown.
     fn tick_shown_select(&mut self, front: &mut FrontRuntime, loading: bool) -> Result<bool> {
         let step = Duration::from_secs_f32(front.front_time().dt);
-        let (Some(scene), Some(assets), Some(camera)) =
-            (&mut self.select, &mut self.assets, front.select_camera())
-        else {
+        let (Some(scene), Some(assets), Some(camera)) = (
+            &mut self.select,
+            &mut self.assets,
+            front.select_camera().or(self.stand_in.as_ref()),
+        ) else {
             return Ok(true);
         };
         if assets.tasks.is_some() {
@@ -1258,7 +1285,11 @@ impl Scene {
                 _ => Ok(None),
             };
         }
-        if front.loading_context() == LoadingContext::SelectBlack || front.create_screen_open() {
+        // GST-114A (Q-2272): the stand-in scene of a nation with no `select_scene` only carries the create model.
+        if front.loading_context() == LoadingContext::SelectBlack
+            || front.create_screen_open()
+            || front.select_camera().is_none()
+        {
             // ENG-067 (Q-2154): the select scene loading behind the character-select context is not drawn; nor is it
             // behind the create screen (GST-114A), whose frame clears to black.
             return Ok(None);

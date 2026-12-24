@@ -180,9 +180,10 @@ impl UiRenderer {
 
         let sampler = |filter| {
             device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("UI mirror sampler"),
-                address_mode_u: wgpu::AddressMode::MirrorRepeat,
-                address_mode_v: wgpu::AddressMode::MirrorRepeat,
+                // LAY-022 (Q-2254): UVs outside the texture wrap to its opposite edge.
+                label: Some("UI wrap sampler"),
+                address_mode_u: wgpu::AddressMode::Repeat,
+                address_mode_v: wgpu::AddressMode::Repeat,
                 mag_filter: filter,
                 min_filter: filter,
                 lod_max_clamp: 0.0,

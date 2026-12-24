@@ -2879,7 +2879,7 @@ implemented = [
     "crates/cs-client/src/m10/runtime.rs::nqp_set_textures", # Q-1942: NQP-024/NQP-027 portraits and their frames
 ]
 tested = [
-    "cs-render/tests/ui_render.rs::t_lay_04_scale_one_matches_every_pixel_with_mirrored_texels",
+    "cs-render/tests/ui_render.rs::t_lay_04_scale_one_matches_every_pixel_with_wrapped_texels",
     "cs-ui/tests/controls.rs::lay_022_an_image_is_one_quad_over_its_rect_and_without_a_texture_draws_nothing",
     "cs-ui::tree::tests::q1942_lay022_swap_to_a_smaller_or_larger_texture_keeps_the_normalised_rectangle", # Q-1942
     "cs-ui::tree::tests::q1942_lay022_image_authored_without_a_texture_uses_texels_of_the_new_one", # Q-1942
@@ -2939,7 +2939,7 @@ tested = ["cs-ui/tests/core_placement.rs::t_lay_03_places_every_rule_at_each_vie
 [id."LAY-051"]
 file = "1A-ui-layouts.md"
 implemented = ["crates/cs-ui/src/placement.rs::filter", "crates/cs-ui/src/placement.rs::LayoutScale", "crates/cs-render/src/ui/mod.rs"]
-tested = ["cs-render/tests/ui_render.rs::t_lay_04_scale_one_matches_every_pixel_with_mirrored_texels", "cs-render/tests/ui_render.rs::lay_051_scaled_images_sample_linearly_from_the_base_mip", "cs-render/tests/ui_render.rs::lay_051_q2006_point_sampled_pixels_on_a_texel_boundary_show_the_higher_texel", "cs-ui/tests/core_placement.rs::t_lay_03_scaled_windows_use_design_edges_fonts_and_filter_on_resize"]
+tested = ["cs-render/tests/ui_render.rs::t_lay_04_scale_one_matches_every_pixel_with_wrapped_texels", "cs-render/tests/ui_render.rs::lay_051_scaled_images_sample_linearly_from_the_base_mip", "cs-render/tests/ui_render.rs::lay_051_q2006_point_sampled_pixels_on_a_texel_boundary_show_the_higher_texel", "cs-ui/tests/core_placement.rs::t_lay_03_scaled_windows_use_design_edges_fonts_and_filter_on_resize"]
 
 [id."LAY-060"]
 file = "1A-ui-layouts.md"
@@ -8358,6 +8358,7 @@ tested = ["cs-ui/tests/core_windows.rs::t_uis_022_click_raises_never_focus_below
 file = "26-ui-system.md"
 implemented = [
     "crates/cs-ui/src/windows.rs::open",
+    "crates/cs-ui/src/windows.rs::place_never_focus", # Q-2253: where a newly shown never_focus window goes
     "crates/cs-ui/src/windows.rs::refocus",
     "crates/cs-ui/src/windows.rs::hide_all",
     "crates/cs-client/src/input/routing.rs::restore_hud",
@@ -8371,6 +8372,8 @@ implemented = [
 ]
 tested = [
     "cs-ui/tests/core_windows.rs::t_uis_023_window_styles_apply_on_open_refocus_and_hide_all",
+    "cs-ui::windows::tests::uis_023_q_2253_never_focus_opens_over_the_hud", # Q-2253: in front of HUD-only windows
+    "cs-ui::windows::tests::uis_023_q_2253_never_focus_opens_under_an_open_window", # Q-2253: behind the rearmost ordinary window
     "cs-client/tests/input_routing.rs::t_uis_023_hide_all_restores_the_profile_set_without_opening_it",
     "cs-client/tests/world_session/m10/helper.rs::t_hlp_07_world_map_hides_all_and_restores_hud_and_previous_minimap",
     "cs-client::input::routing::tests::map_close_restores_only_eligible_windows_hidden_by_hide_all",
@@ -10459,6 +10462,9 @@ implemented = [
     "crates/cs-client/src/front/screens/select.rs::cut_to_first_slot",
     "crates/cs-client/src/front/mod.rs::draw_ui_with_loading_textures",
     "crates/cs-client/src/capture/scene.rs::prepare_dynamic_ui",
+    "crates/cs-client/src/capture/scene.rs::tick_select", # Q-2272: a stand-in scene carries the model with no select_scene
+    "crates/cs-engine/src/front_scene/descriptor.rs::empty",
+    "crates/cs-client/src/front/screens/create.rs::update", # Q-2272: no slot of the select scene needed
 ]
 tested = [
     "cs-profile::engine::front::tests::gst_114a_create_form_and_preview_defaults_and_values",
@@ -10466,6 +10472,7 @@ tested = [
     "cs-client::front::screens::create::screen_tests::gst_114a_the_preview_frames_the_model_height_plus_its_margin",
     "cs-client::front::screens::create::screen_tests::gst_114a_the_turn_wraps_and_returns_to_turn",
     "cs-client::capture::scene::tests::gst_114a_the_create_screen_draws_the_chosen_race_in_its_preview_area_and_no_scene",
+    "cs-client::capture::scene::tests::gst_114a_q2272_the_create_screen_draws_its_model_with_no_select_scene",
     "cs-client/tests/front_create.rs::gst_114a_the_create_screen_is_centred_with_no_slide_and_draws_its_model_after_the_window",
     "cs-client/tests/front_create.rs::gst_114a_the_overlay_form_has_no_preview_area_and_slides_in",
     "cs-client/tests/front_create.rs::gst_114a_before_a_race_every_class_slot_is_disabled_and_the_numbers_show_zero",
@@ -25180,30 +25187,75 @@ implemented = []
 
 [id."GST-080A"]
 file = "28-game-states.md"
-# Queued on the issues for the older front ends (Q-2258 to Q-2264).
-status = "todo"
-implemented = []
+implemented = [
+    "crates/cs-engine/src/front_scene/descriptor.rs::SceneObject",
+    "crates/cs-engine/src/front_scene/descriptor.rs::move_sound",
+    "crates/cs-engine/src/front_scene/camera.rs::with_paths",
+    "crates/cs-engine/src/front_scene/render.rs::load_statics",
+    "crates/cs-profile/src/engine/front.rs::validate_built_scene",
+    "crates/cs-client/src/front/screens/select.rs::play_move_sound",
+]
+tested = [
+    "cs-engine::front_scene::tests::gst_080a_a_scene_without_an_opening_starts_at_its_view",
+    "cs-engine::front_scene::tests::gst_080a_a_built_scene_draws_its_objects_and_skips_a_missing_one",
+    "cs-profile::engine::front::tests::gst_080a_gst_080b_built_scene_keys_are_checked",
+    "cs-client/tests/front_select.rs::gst_080a_the_move_sound_plays_when_a_moves_path_starts",
+]
 
 [id."GST-080B"]
 file = "28-game-states.md"
-# Queued on the issues for the older front ends (Q-2258 to Q-2264).
-status = "todo"
-implemented = []
+implemented = [
+    "crates/cs-engine/src/front_scene/camera.rs::lit",
+    "crates/cs-engine/src/front_scene/camera.rs::advance",
+    "crates/cs-engine/src/front_scene/descriptor.rs::light",
+    "crates/cs-engine/src/front_scene/slots.rs::advanced",
+    "crates/cs-client/src/front/screens/select.rs::cursor_in_start_region",
+]
+tested = [
+    "cs-engine::front_scene::tests::gst_080b_the_hover_spot_grows_while_lit_and_shrinks_while_not",
+    "cs-engine::front_scene::tests::gst_080b_light_on_slot_keeps_gst_087",
+    "cs-engine::front_scene::tests::gst_080b_the_hover_spot_lights_the_character_in_view_only_while_lit",
+    "cs-engine::front_scene::slots::tests::gst_080b_only_the_character_in_view_advances_and_loops_in_view_while_lit",
+    "cs-profile::engine::front::tests::gst_080a_gst_080b_built_scene_keys_are_checked",
+    "cs-client/tests/front_select.rs::gst_080b_the_slot_is_lit_and_its_information_shown_only_while_hovered",
+]
 
 [id."GST-091A"]
 file = "28-game-states.md"
-# Queued on the issues for the older front ends (Q-2258 to Q-2264).
-status = "todo"
-implemented = []
+implemented = [
+    "crates/cs-profile/src/engine/front.rs::select_rig",
+    "crates/cs-profile/src/engine/front.rs::register_tables",
+    "crates/cs-engine/src/front_scene/slots.rs::rig_plugs",
+    "crates/cs-engine/src/front_scene/slots.rs::models",
+]
+tested = [
+    "cs-profile::engine::front::tests::gst_091a_select_rigs_match_race_and_line_and_are_checked",
+    "cs-engine::front_scene::tests::gst_091a_a_select_rig_replaces_the_select_character_and_its_hand_items",
+]
 
 [id."GST-092A"]
 file = "28-game-states.md"
-# Queued on the issues for the older front ends (Q-2258 to Q-2264).
-status = "todo"
-implemented = []
+implemented = [
+    "crates/cs-profile/src/engine/front.rs::select_info_bound",
+    "crates/cs-profile/src/engine/front.rs::screen_role_unused",
+    "crates/cs-client/src/front/screens/select.rs::select_info_text",
+    "crates/cs-client/src/front/screens/select.rs::sync_select_info",
+]
+tested = [
+    "cs-profile::engine::front::tests::gst_092a_gst_100a_select_form_and_info_keys",
+    "cs-client/tests/front_select.rs::gst_092a_one_information_text_names_the_slot_and_stays_at_its_layout_place",
+    "cs-client/tests/front_select.rs::gst_080b_the_slot_is_lit_and_its_information_shown_only_while_hovered",
+]
 
 [id."GST-100A"]
 file = "28-game-states.md"
-# Queued on the issues for the older front ends (Q-2258 to Q-2264).
-status = "todo"
-implemented = []
+implemented = [
+    "crates/cs-profile/src/engine/front.rs::select_corners",
+    "crates/cs-client/src/front/screens/select.rs::place_select_window",
+    "crates/cs-client/src/front/screens/select.rs::select_key",
+]
+tested = [
+    "cs-profile::engine::front::tests::gst_092a_gst_100a_select_form_and_info_keys",
+    "cs-client/tests/front_select.rs::gst_100a_the_older_select_window_covers_the_viewport_and_places_its_buttons",
+    "cs-client/tests/front_select.rs::gst_100a_the_older_window_stays_shown_during_moves_and_escape_exits",
+]

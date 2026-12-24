@@ -50,9 +50,9 @@ fn rgba_texture(gpu: &GpuDevice, texels: &[u8; 16]) -> wgpu::TextureView {
 }
 
 #[test]
-fn t_lay_04_scale_one_matches_every_pixel_with_mirrored_texels() {
+fn t_lay_04_scale_one_matches_every_pixel_with_wrapped_texels() {
     common::gpu_test(
-        "t_lay_04_scale_one_matches_every_pixel_with_mirrored_texels",
+        "t_lay_04_scale_one_matches_every_pixel_with_wrapped_texels",
         || {
             let size = PixelSize::new(9, 8);
             let mut target = OffscreenTarget::new(size).unwrap();
@@ -101,9 +101,10 @@ fn t_lay_04_scale_one_matches_every_pixel_with_mirrored_texels() {
             let expected = (0..size.height)
                 .flat_map(|y| {
                     (0..size.width).map(move |x| {
-                        let mirror = [0, 0, 1, 1, 0, 0];
+                        // LAY-022 (Q-2254): uv -1..5 over a 2-texel texture wraps to texels 1, 0, 1, 0, 1, 0.
+                        let wrap = [1, 0, 1, 0, 1, 0];
                         if (1..7).contains(&x) && (1..7).contains(&y) {
-                            tiles[2 * mirror[y as usize - 1] + mirror[x as usize - 1]]
+                            tiles[2 * wrap[y as usize - 1] + wrap[x as usize - 1]]
                         } else {
                             [0, 0, 0, 255]
                         }
@@ -138,13 +139,15 @@ fn lay_051_scaled_images_sample_linearly_from_the_base_mip() {
         };
         let ui = renderer.prepare(size, &list, |_| Some(texture.clone())).unwrap();
         target.render_with_ui(Color::BLACK, |_| {}, &ui).unwrap();
+        // The edge pixels blend in the opposite edge's texel by a quarter: UVs past the texture wrap (LAY-022,
+        // Q-2254), so pixel 0 mixes texel 0 with texel 1 and pixel 3 texel 1 with texel 0.
         assert_eq!(
             pixels(&target),
             [
-                [0, 0, 0, 255],
+                [63, 0, 0, 255],
                 [63, 0, 0, 255],
                 [189, 0, 0, 255],
-                [252, 0, 0, 255]
+                [189, 0, 0, 255]
             ]
         );
     });
