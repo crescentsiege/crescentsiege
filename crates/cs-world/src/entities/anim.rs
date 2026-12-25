@@ -16,7 +16,7 @@ use cs_profile::{
 
 use super::{Entity, Kind, Life};
 use crate::{
-    animation::{Animation, AnimationError, ControllerId, Playback, SpeedLimits, StartOptions},
+    animation::{Animation, AnimationError, ControllerId, Playback, SpeedLimits, StartOptions, UpperClosing},
     effects::random::{Pcg32, streams},
     movement::Mode,
 };
@@ -454,6 +454,9 @@ pub(super) struct Request {
     pub attack_period: Option<f32>,
     pub attack: bool,
     pub predicted: bool,
+    /// ENT-060 (Q-2289): the own entity's swing chain holds this swing, so when it ends while the entity is
+    /// `stopped` the animation update starts the next one on that frame (see [`State::chain`]).
+    repeat: bool,
     pub skill_timing: Option<(f64, Option<f32>)>,
     melee_target: Option<super::EntityId>,
 }
@@ -467,6 +470,7 @@ impl Request {
             attack_period: None,
             attack: false,
             predicted: false,
+            repeat: false,
             skill_timing: None,
             melee_target: None,
         }
@@ -500,6 +504,17 @@ pub(super) struct Overlay {
     pub upper: bool,
     while_moving: bool,
     started: bool,
+    /// ENT-060 (Q-2292): the time a reaction on the own entity started; a movement command on that frame does not
+    /// replace it.
+    struck_at: Option<f64>,
+}
+
+/// ENT-060 (Q-2292): an upper-body reaction over the own swing on the main controller (`under`), which plays on
+/// under it.
+#[derive(Debug)]
+struct Reaction {
+    under: u64,
+    overlay: Overlay,
 }
 
 #[derive(Debug)]
@@ -515,6 +530,7 @@ pub(super) struct State {
     pub skill_weapon: Option<Arc<str>>,
     cycles: BTreeMap<usize, usize>,
     pub overlay: Option<Overlay>,
+    reaction: Option<Reaction>,
     pending_skill: Option<PendingSkill>,
     serial: u64,
     base: Option<(&'static str, Choice)>,
@@ -545,6 +561,7 @@ impl State {
 
     pub(super) fn base_reset(&mut self, snap: bool) {
         self.overlay = None;
+        self.reaction = None;
         self.pending_skill = None;
         self.base = None;
         self.main_overlay_played = false;
@@ -593,6 +610,40 @@ impl State {
             .as_ref()
             .filter(|overlay| overlay.request.predicted)?;
         self.pending_hit()
+    }
+
+    /// ENT-060 (Q-2289): the own swing chain holds the overlay with `serial`, and no other.
+    pub(super) fn chain(&mut self, serial: Option<u64>) {
+        if let Some(overlay) = &mut self.overlay {
+            overlay.request.repeat = serial == Some(overlay.serial);
+        }
+    }
+
+    /// ENT-060 (Q-2292): whether the overlay is a reaction on the own entity that started at `now`.
+    pub(super) fn struck_at(&self, now: f64) -> bool {
+        self.overlay
+            .as_ref()
+            .is_some_and(|overlay| overlay.struck_at == Some(now))
+    }
+
+    /// ENT-060 (Q-2292): a reaction outlives the swing it plays over by taking the overlay's place; another overlay
+    /// in the swing's place ends it.
+    fn settle_reaction(&mut self) {
+        if self.reaction.as_ref().is_some_and(|reaction| {
+            self.overlay.as_ref().map(|overlay| overlay.serial) != Some(reaction.under)
+        }) && let Some(reaction) = self.reaction.take()
+            && self.overlay.is_none()
+        {
+            self.overlay = Some(reaction.overlay);
+        }
+    }
+
+    /// The serial of the overlay the own swing chain holds, when one plays.
+    pub(super) fn chained(&self) -> Option<u64> {
+        self.overlay
+            .as_ref()
+            .filter(|overlay| overlay.request.repeat)
+            .map(|overlay| overlay.serial)
     }
 
     pub fn posture_transition(&self) -> bool {
@@ -847,21 +898,36 @@ impl Entity {
     }
 
     fn start_overlay(&mut self, request: Request, choice: Choice, upper: bool, while_moving: bool) -> u64 {
+        let overlay = self.new_overlay(request, choice, upper, while_moving);
+        let serial = overlay.serial;
+        self.anim.overlay = Some(overlay);
+        serial
+    }
+
+    fn new_overlay(&mut self, request: Request, choice: Choice, upper: bool, while_moving: bool) -> Overlay {
         self.anim.serial = self.anim.serial.wrapping_add(1);
-        let serial = self.anim.serial;
-        self.anim.overlay = Some(Overlay {
+        Overlay {
             request,
             choice,
-            serial,
+            serial: self.anim.serial,
             hit: false,
             upper,
             while_moving,
             started: false,
-        });
-        serial
+            struck_at: None,
+        }
     }
 
-    pub(super) fn strike_reaction(&mut self, bindings: &mut Bindings, action: &str, policy: MovingReaction) {
+    /// ENT-062; for the own entity `own` is the time (ENT-060, Q-2292): a reaction over its swing on the main
+    /// controller plays on the upper body without ending the swing, and ends its repeat.
+    pub(super) fn strike_reaction(
+        &mut self,
+        bindings: &mut Bindings,
+        action: &str,
+        policy: MovingReaction,
+        own: Option<f64>,
+    ) {
+        let started = self.anim.serial;
         let moving = self.motion.displayed.movement != Mode::Stopped;
         let overlay = self.anim.overlay.as_ref();
         let attack_overlay = overlay
@@ -880,15 +946,31 @@ impl Entity {
             let Some(choice) = bindings.lookup(&mut self.anim, kind, &request, Fallback::Overlay) else {
                 return;
             };
-            if choice.upper {
-                self.start_overlay(request, choice, true, false);
+            if choice.upper
+                && own.is_some()
+                && let Some(swing) = self.anim.overlay.as_mut().filter(|overlay| {
+                    !overlay.upper && matches!(overlay.request.name.as_ref(), "attack" | "attack_moving")
+                })
+            {
+                swing.request.repeat = false;
+                let under = swing.serial;
+                let overlay = self.new_overlay(request, choice, true, false);
+                self.anim.reaction = Some(Reaction { under, overlay });
                 return;
             }
-            if !moving && self.anim.overlay.is_none() {
+            if choice.upper {
+                self.start_overlay(request, choice, true, false);
+            } else if !moving && self.anim.overlay.is_none() {
                 self.start_overlay(request, choice, false, false);
             }
         } else if !moving && overlay.is_none() {
             self.overlay(bindings, Request::named(action));
+        }
+        if self.anim.serial != started
+            && let Some(overlay) = &mut self.anim.overlay
+            && overlay.serial == self.anim.serial
+        {
+            overlay.struck_at = own;
         }
     }
 
@@ -950,6 +1032,7 @@ impl Entity {
     ) -> Result<AnimationStep, AnimationError> {
         let kind = self.binding_kind();
         let mut step = AnimationStep::default();
+        runtime.set_upper_closing(frame.upper_closing);
         let moving = self.motion.displayed.movement != Mode::Stopped && !(self.anim.form && self.sitting());
         let reset = std::mem::take(&mut self.anim.reset);
         let dying =
@@ -959,6 +1042,7 @@ impl Entity {
         let mut speed = 1.0;
         if dying {
             self.anim.overlay = None;
+            self.anim.reaction = None;
             runtime.clear_upper();
             if !self.anim.death_started {
                 let mut request = Request::named("die");
@@ -1027,6 +1111,7 @@ impl Entity {
             {
                 self.anim.overlay = None;
             }
+            self.anim.settle_reaction();
             let main_overlay = self.anim.overlay.as_ref().is_some_and(|overlay| !overlay.upper);
             let resume_base = self.anim.main_overlay_played && !main_overlay;
             self.anim.main_overlay_played = main_overlay;
@@ -1094,6 +1179,21 @@ impl Entity {
                 }
                 runtime.start_base(choice.clip, options(choice, reset, false, force))?;
             }
+            // ENT-060 (Q-2292): the reaction over the swing on the main controller.
+            if let Some(reaction) = &mut self.anim.reaction
+                && !reaction.overlay.started
+            {
+                runtime.start_upper_with_blend(
+                    reaction.overlay.choice.clip,
+                    0.0,
+                    if reset {
+                        Some(0.0)
+                    } else {
+                        reaction.overlay.choice.blend
+                    },
+                )?;
+                reaction.overlay.started = true;
+            }
             if let Some(overlay) = &mut self.anim.overlay {
                 if overlay.upper && !overlay.started {
                     runtime.start_upper_with_blend(
@@ -1134,10 +1234,11 @@ impl Entity {
                         .clamp(((clip.end - clip.start) / clip.rate / period).max(1.0));
                     runtime.advance_layers(frame.dt, if overlay.upper { speed } else { fit }, fit)?;
                 } else {
+                    // A reaction over a swing on the main controller plays at its own rate.
                     runtime.advance_layers(
                         frame.dt,
                         if overlay.upper { speed } else { speed * attack_rate },
-                        attack_rate,
+                        if overlay.upper { attack_rate } else { 1.0 },
                     )?;
                 }
             } else {
@@ -1213,10 +1314,45 @@ impl Entity {
             } else {
                 runtime.main().has_ended()
             }
-        }) {
-            self.anim.overlay = None;
+        }) && let Some(ended) = self.anim.overlay.take()
+            && ended.request.repeat
+        {
+            self.repeat_own_swing(bindings, runtime)?;
         }
+        if self
+            .anim
+            .reaction
+            .as_ref()
+            .is_some_and(|reaction| reaction.overlay.started)
+            && runtime.upper().is_none()
+        {
+            self.anim.reaction = None;
+        }
+        self.anim.settle_reaction();
         Ok(step)
+    }
+
+    /// ENT-060 (Q-2289): a swing of the own chain ended while the entity is `stopped`: the next starts on the main
+    /// controller at its first frame in this update, so no frame shows the ended swing held; the time of this frame
+    /// past the old clip's end is not carried into it. Its blend from the held frame is the ordinary one (ANI-020).
+    fn repeat_own_swing(
+        &mut self,
+        bindings: &mut Bindings,
+        runtime: &mut Animation<'_>,
+    ) -> Result<(), AnimationError> {
+        if self.life != Life::Alive || self.motion.displayed.movement != Mode::Stopped {
+            return Ok(());
+        }
+        let mut request = super::strike::swing_request(self, super::strike::AttackKind::Strike, None, true);
+        request.repeat = true;
+        if self.overlay(bindings, request).is_some()
+            && let Some(overlay) = &mut self.anim.overlay
+            && !overlay.upper
+        {
+            runtime.start_main(overlay.choice.clip, options(overlay.choice, false, true, true))?;
+            overlay.started = true;
+        }
+        Ok(())
     }
 
     fn base_action(&self, frame: AnimationFrame, moving: bool) -> &'static str {
@@ -1265,6 +1401,7 @@ pub(super) struct AnimationFrame {
     pub own: bool,
     pub attack_speed: AttackSpeed,
     pub limits: SpeedLimits,
+    pub upper_closing: UpperClosing,
 }
 
 #[derive(Debug, Default)]

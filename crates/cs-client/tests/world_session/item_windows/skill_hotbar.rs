@@ -1125,7 +1125,12 @@ fn t_inp_04_pages_slot_use_mouse_slot_drag_removal_and_restart() {
         before,
         [(0, 0, "skill:31".to_owned()), (1, 1, "skill:31".to_owned())]
     );
-    front.settings_store().wait_for_worker().unwrap();
+    // The first client's final save is waited for to its end before the second one reads the folder: a quit waits
+    // for it at most 2 s (ENG-131), which a slow disk can exceed, and a store dropped unsaved leaves the old file.
+    assert!(
+        front.settings_store().quit_and_wait(),
+        "the final save was written"
+    );
     drop(front);
     let (mut front, mut clock, log) = start_bar_in(script(), &source, dir.path(), |_| {});
     assert_eq!(slots(&mut front), before);

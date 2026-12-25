@@ -22,7 +22,7 @@ use cs_render::character::{
 use cs_render::material::{MaterialTexture, MaterialViews};
 use cs_render::passes::{ClassicFrame, DrawKind};
 use cs_world::animation::{
-    Animation, CharacterKind, Playback, Pose, SpeedLimits, StartOptions, layers_from_profile,
+    Animation, CharacterKind, Playback, Pose, SpeedLimits, StartOptions, layers_for_skeleton,
 };
 use cs_world::character_runtime::cloak::{CloakFrame, CloakSimulation, Movement};
 use cs_world::character_runtime::lod::{self, LodInput, LodPass, LodSelection};
@@ -126,14 +126,16 @@ impl AnimationSource {
         let actions = profile.profile.list(BINDINGS).unwrap_or_default();
         let death_clips = matching_clips(&clips, actions, &["death", "die"]);
         let movement_clips = matching_clips(&clips, actions, &["walk", "run"]);
+        let skeleton = Skeleton::from_slice(&read(&descriptor.skeleton, AssetKind::Skeleton)?)?;
+        // The viewer descriptor has no player/NPC bit. Explicit ranges take priority (ANI-042).
+        let layers = layers_for_skeleton(&profile.profile, kind, &descriptor.layers, skeleton.len())?;
         Ok(Self {
-            skeleton: Skeleton::from_slice(&read(&descriptor.skeleton, AssetKind::Skeleton)?)?,
+            skeleton,
             timeline: Timeline::from_slice(&read(&descriptor.timeline, AssetKind::Animation)?)?,
             clips: Arc::new(clips),
             death_clips,
             movement_clips,
-            // The viewer descriptor has no player/NPC bit. Explicit ranges take priority.
-            layers: layers_from_profile(&profile.profile, kind, &descriptor.layers)?,
+            layers,
             speed: profile.speed,
             normal_speed: 1.0_f32.clamp(
                 profile.profile.float("anim.speed_min").unwrap_or(0.01) as f32,

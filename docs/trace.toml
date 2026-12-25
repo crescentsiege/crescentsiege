@@ -7126,8 +7126,25 @@ tested = ["cs-world/tests/animation.rs::t_ani_03_overlay_drives_its_range_and_bl
 
 [id."ANI-022"]
 file = "23-animation-runtime.md"
-implemented = ["crates/cs-world/src/animation/controller.rs::advance_upper", "crates/cs-world/src/animation/mod.rs::advance_with_upper"]
-tested = ["cs-world/tests/animation.rs::t_ani_03_overlay_drives_its_range_and_blends_back_to_main"]
+implemented = [
+    "crates/cs-world/src/animation/controller.rs::advance_upper",
+    "crates/cs-world/src/animation/mod.rs::advance_with_upper",
+    "crates/cs-profile/src/engine/animation.rs::UpperClosing", # anim.upper_closing, Q-2293
+    "crates/cs-world/src/animation/pose.rs::update",
+    "crates/cs-world/src/entities/mod.rs::with_profile",
+    "crates/cs-world/src/entities/anim.rs::advance_animation",
+]
+tested = [
+    "cs-world/tests/animation.rs::t_ani_03_overlay_drives_its_range_and_blends_back_to_main",
+    "cs-world/tests/animation.rs::t_ani_03_q_2293_the_upper_closing_holds_the_end_frame_or_blends",
+    "cs-world/tests/animation.rs::q_2293_upper_closing_profile_key_is_blend_or_hold",
+    "cs-world::entities::tests::q_2293_the_store_closes_its_runtimes_by_the_profile",
+]
+
+[id."ANI-023"]
+file = "23-animation-runtime.md"
+implemented = ["crates/cs-world/src/animation/mod.rs::start_upper_with_blend"]
+tested = ["cs-world/tests/animation.rs::t_ani_03_q_2293_a_replacing_upper_clip_blends_from_the_main_frame"]
 
 [id."ANI-030"]
 file = "23-animation-runtime.md"
@@ -7151,7 +7168,7 @@ tested = ["cs-world/tests/animation.rs::t_ani_05_actions_use_profile_bindings_an
 
 [id."ANI-042"]
 file = "23-animation-runtime.md"
-implemented = ["crates/cs-world/src/animation/bindings.rs::layers_from_profile", "crates/cs-world/src/animation/pose.rs::resolve"]
+implemented = ["crates/cs-world/src/animation/bindings.rs::layers_from_profile", "crates/cs-world/src/animation/bindings.rs::layers_for_skeleton", "crates/cs-engine/src/scene/character.rs::load_for_kind", "crates/cs-engine/src/scene/entities.rs::dress", "crates/cs-world/src/animation/pose.rs::resolve"]
 tested = ["cs-world/tests/animation.rs::t_ani_05_actions_use_profile_bindings_and_fallbacks"]
 
 [id."ANI-050"]
@@ -10508,6 +10525,7 @@ tested = [
     "cs-client/tests/front_create.rs::gst_114a_the_model_turns_left_inside_the_area_and_back_outside",
     "cs-client/tests/front_create.rs::gst_114a_only_cancel_leaves_and_both_ways_back_go_to_the_first_slot",
     "cs-engine::scene::character::tests::gst_114a_a_preview_drawn_before_its_hand_item_loads_draws_without_it",
+    "cs-engine::scene::character::tests::gst_114a_iwn_023_weapons_switched_in_the_open_preview_draw_once_their_meshes_load", # Q-2278: the inventory preview too
     "cs-engine::front_scene::tests::gst_114a_the_create_area_draws_the_hand_items_glow_and_attached_effects",
 ]
 
@@ -12260,6 +12278,9 @@ implemented = [
     "crates/cs-world/src/entities/strike.rs::predict_own_swing",
     "crates/cs-world/src/entities/strike.rs::attack_with_swing",
     "crates/cs-world/src/entities/strike.rs::update_own_swing",
+    "crates/cs-world/src/entities/anim.rs::repeat_own_swing",
+    "crates/cs-world/src/entities/anim.rs::strike_reaction", # Q-2292
+    "crates/cs-world/src/entities/anim.rs::advance_animation", # an upper swing ends when its controller clears, Q-2293
 ]
 tested = [
     "cs-client::net::mapping::tests::q_1539_self_stats_preserves_the_optional_attack_interval",
@@ -12269,8 +12290,13 @@ tested = [
     "cs-world::entities::tests::t_ent_07_scripted_impacts_wait_for_hit_or_timeout",
     "cs-world::entities::tests::t_ent_06_moving_monster_swings_whole_until_clip_end_or_stop",
     "cs-world::entities::tests::t_ent_07_q_2289_the_standing_swing_repeats_without_a_gap_and_is_never_restarted",
+    "cs-world::entities::tests::t_ent_07_q_2289_the_standing_repeat_starts_on_the_frame_the_swing_ends",
+    "cs-world::entities::tests::t_ent_07_q_2292_struck_standing_the_swing_runs_to_its_end_and_repeats_only_after_an_interval",
+    "cs-world::entities::tests::t_ent_07_q_2292_struck_with_forward_held_the_moving_swing_starts_again_on_the_next_frame",
     "cs-world::entities::tests::t_ent_07_q_2289_movement_commands_start_moving_and_stopping_swings_but_not_during_a_main_cast",
     "cs-world::entities::tests::q_2289_repeats_end_with_auto_attack_or_an_unattackable_target_at_the_interval",
+    "cs-world::entities::tests::t_ent_07_q_2293_with_forward_held_the_next_moving_swing_starts_after_the_closing",
+    "cs-world::entities::tests::t_ent_07_q_2293_a_movement_change_during_the_closing_starts_the_new_swing_at_once",
     "cs-client/tests/world_session/casting.rs::t_ent_07_q_2289_movement_commands_start_own_swings_on_their_frame_and_none_during_a_main_cast",
 ]
 
@@ -12290,6 +12316,8 @@ implemented = [
 tested = [
     "cs-world::entities::tests::t_ent_062_miss_hit_presentation_captures_prepare_at_arrival",
     "cs-world::entities::tests::t_ent_062_upper_always_flinches_over_attacks_while_standing_and_moving",
+    "cs-world::entities::tests::t_ent_07_q_2292_struck_standing_the_swing_runs_to_its_end_and_repeats_only_after_an_interval",
+    "cs-world::entities::tests::t_ent_07_q_2292_struck_with_forward_held_the_moving_swing_starts_again_on_the_next_frame",
     "cs-world::entities::tests::t_ent_07_scripted_impacts_wait_for_hit_or_timeout",
     "cs-world::entities::tests::t_ent_062_lethal_strike_keeps_impact_without_reaction",
     "cs-audio::game::characters::tests::t_aud_04_scripted_fight",
@@ -13527,6 +13555,7 @@ tested = [
     "cs-client::items::preview::tests::gpu::iwn_023_the_preview_draws_its_idle_clocks_frame_on_every_frame", # Q-2040: GPU; pause_blend, a speed factor and a long frame stay on the clock
     "cs-client::items::preview::tests::gpu::eng_041_iwn_023_a_dressing_change_is_read_on_the_pool_and_never_waited_for",
     "cs-client::items::preview::tests::gpu::eng_041_iwn_023_a_newer_dressing_supersedes_an_older_ones_load",
+    "cs-engine::scene::character::tests::gst_114a_iwn_023_weapons_switched_in_the_open_preview_draw_once_their_meshes_load", # GPU; equipment changes while plug meshes load (Q-2278)
 ]
 
 [id."IWN-024"]

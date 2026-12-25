@@ -1227,7 +1227,7 @@ const ARMED: super::strike::OwnSwingFrame = super::strike::OwnSwingFrame {
 };
 
 /// T-ENT-07 (ENT-060, Q-2289): standing with auto-attack on, the swing the interval starts is followed by another
-/// on the frame after it ends, so a swing plays at every animation step whether the interval is three clip lengths
+/// on the frame it ends, so a swing plays at every animation step whether the interval is three clip lengths
 /// or half of one; an interval passing while a swing plays does not restart it, the repeats do not move INP-085's
 /// swing timer, and an own result's strike resolves at the repeat's `hit0`.
 #[test]
@@ -1238,7 +1238,7 @@ fn t_ent_07_q_2289_the_standing_swing_repeats_without_a_gap_and_is_never_restart
         let mut store = swinging_store(&fixture, interval);
         let mut runtime = fixture.runtime();
         let mut chain = super::strike::OwnSwingChain::default();
-        let (mut starts, mut last, mut ended, mut impacts) = (Vec::new(), None, false, Vec::new());
+        let (mut starts, mut last, mut impacts) = (Vec::new(), None, Vec::new());
         for n in 0..=72 {
             let now = sixteenths(n);
             store.update_own_swing(now, &mut chain, ARMED);
@@ -1246,10 +1246,7 @@ fn t_ent_07_q_2289_the_standing_swing_repeats_without_a_gap_and_is_never_restart
                 own_swing(&store).unwrap_or_else(|| panic!("{interval}: no swing at {now} s"));
             assert_eq!((name.as_str(), upper), ("attack", false));
             if Some(serial) != last {
-                assert!(
-                    last.is_none() || ended,
-                    "{interval}: a playing swing restarted at {now} s"
-                );
+                assert!(last.is_none(), "{interval}: a playing swing restarted at {now} s");
                 starts.push(now);
             }
             if interval == 3.0 && n == 20 {
@@ -1259,8 +1256,17 @@ fn t_ent_07_q_2289_the_standing_swing_repeats_without_a_gap_and_is_never_restart
             }
             store.animate(1, &mut runtime, now, 1.0 / 16.0).unwrap();
             impacts.push(store.drain_impacts().count());
-            ended = store.own_entity().unwrap().anim.overlay.is_none();
-            last = Some(serial);
+            // A swing that ends is followed by the next in this animation update.
+            last = own_swing(&store).map(|swing| swing.2);
+            if last != Some(serial) {
+                assert!(last.is_some(), "{interval}: no repeat at {now} s");
+                assert_eq!(
+                    runtime.main().frame,
+                    fixture.clips.get(2).unwrap().start,
+                    "{interval}: the next swing starts at its first frame at {now} s"
+                );
+                starts.push(now);
+            }
             if interval == 3.0 && (16..48).contains(&n) {
                 assert!(!store.own_swing_ready(now), "the repeats are no interval swings");
             }
@@ -1285,6 +1291,355 @@ fn t_ent_07_q_2289_the_standing_swing_repeats_without_a_gap_and_is_never_restart
         runs[0], runs[1],
         "the interval does not change the standing swings"
     );
+}
+
+/// T-ENT-07 (ENT-060, Q-2289): the standing repeat starts in the animation update of the frame the swing before it
+/// ends, so after every animation step an `attack` plays and no frame shows the ended swing held at its last frame;
+/// the new swing's clip is at its first frame, with none of that frame's time carried into it, and the next frame's
+/// swing update keeps it. A predicted swing outside a chain does not repeat.
+#[test]
+fn t_ent_07_q_2289_the_standing_repeat_starts_on_the_frame_the_swing_ends() {
+    let fixture = Fixture::new();
+    let first_frame = fixture.clips.get(2).unwrap().start;
+    let mut store = swinging_store(&fixture, 10.0);
+    let mut runtime = fixture.runtime();
+    let mut chain = super::strike::OwnSwingChain::default();
+    let (mut repeats, mut shown) = (Vec::new(), None);
+    for n in 0..=60 {
+        let now = sixteenths(n);
+        store.update_own_swing(now, &mut chain, ARMED);
+        let before = own_swing(&store).map(|swing| swing.2);
+        if n > 0 {
+            assert_eq!(before, shown, "the swing update kept the swing at {now} s");
+        }
+        store.animate(1, &mut runtime, now, 1.0 / 16.0).unwrap();
+        let (name, upper, serial) =
+            own_swing(&store).unwrap_or_else(|| panic!("no swing plays after the animation at {now} s"));
+        assert_eq!((name.as_str(), upper), ("attack", false));
+        assert_eq!(runtime.main().clip, 2);
+        if n > 0 && Some(serial) != before {
+            assert_eq!(
+                runtime.main().frame,
+                first_frame,
+                "the repeat starts at its first frame at {now} s"
+            );
+            repeats.push(now);
+        }
+        shown = Some(serial);
+    }
+    assert!(chain.repeating());
+    assert!(repeats.len() >= 2, "{repeats:?}");
+
+    let mut store = swinging_store(&fixture, 10.0);
+    let mut runtime = fixture.runtime();
+    store.predict_own_swing(0.0);
+    for n in 0..=30 {
+        store.animate(1, &mut runtime, sixteenths(n), 1.0 / 16.0).unwrap();
+    }
+    assert_eq!(own_swing(&store), None, "no chain, no repeat");
+}
+
+/// [`swinging_store`] under `struck_while_moving = upper_always`, with `hit` bound on the upper body to the short
+/// `upper_salute` clip (4), which ends well before the 1 s swing.
+fn reacting_store(fixture: &Fixture, interval: f32) -> EntityStore {
+    let mut store = store(EntitySettings {
+        own_swing: cs_profile::engine::entities::OwnSwing::Predicted,
+        struck_while_moving: cs_profile::engine::entities::MovingReaction::UpperAlways,
+        ..Default::default()
+    });
+    store.bindings = Bindings::for_test(vec![
+        binding(AnimationKind::Player, "attack", "none", &[2]),
+        AnimationBinding {
+            upper: true,
+            ..binding(AnimationKind::Player, "attack_moving", "none", &[2])
+        },
+        AnimationBinding {
+            upper: true,
+            ..binding(AnimationKind::Player, "hit", "none", &[4])
+        },
+    ]);
+    store.attach_model(1, fixture.model(1, "none"), None, false, 0.0);
+    store.set_own_attack_interval(interval);
+    store
+}
+
+/// T-ENT-07 (ENT-060, ENT-062; Q-2292): struck mid-swing while standing, under `upper_always`, the swing's main clip
+/// runs on to its end under the upper-body reaction and the whole body follows it again when the reaction ends. Its
+/// repeat stops: with an interval of three clip lengths nothing plays after it until the interval's swing; with one
+/// of half a clip length the interval passes while it plays, so it repeats on the frame it ends.
+#[test]
+fn t_ent_07_q_2292_struck_standing_the_swing_runs_to_its_end_and_repeats_only_after_an_interval() {
+    let fixture = Fixture::new();
+    let clip = fixture.clips.get(2).unwrap();
+    for interval in [3.0, 0.5] {
+        let mut store = reacting_store(&fixture, interval);
+        let mut runtime = fixture.runtime();
+        let mut chain = super::strike::OwnSwingChain::default();
+        let mut frames = Vec::new();
+        for n in 0..=56 {
+            let now = sixteenths(n);
+            store.update_own_swing(now, &mut chain, ARMED);
+            if n == 2 {
+                store.attack(attack(3, 1, Outcome::Hit), now).unwrap();
+            }
+            store.animate(1, &mut runtime, now, 1.0 / 16.0).unwrap();
+            let main = runtime.main();
+            let upper = runtime.upper().map(|upper| upper.clip);
+            frames.push((own_swing(&store), main.clip, main.frame, upper));
+        }
+        let (name, upper, serial) = frames[0].0.clone().unwrap();
+        assert_eq!((name.as_str(), upper), ("attack", false));
+        assert_eq!(
+            frames[2].3,
+            Some(4),
+            "{interval}: the reaction plays on the upper body"
+        );
+        let ran = frames
+            .iter()
+            .take_while(|frame| frame.0.as_ref().is_some_and(|swing| swing.2 == serial))
+            .count();
+        let swing = &frames[..ran];
+        assert!(
+            ran >= 15,
+            "{interval}: the swing plays on under the reaction: {frames:?}"
+        );
+        assert!(
+            swing.iter().all(|frame| frame.1 == 2) && swing.windows(2).all(|pair| pair[0].2 <= pair[1].2),
+            "{interval}: its main clip runs on: {swing:?}"
+        );
+        assert!(
+            swing[3..].iter().any(|frame| frame.3.is_none()),
+            "{interval}: the whole body follows it again when the reaction ends: {swing:?}"
+        );
+        if interval == 3.0 {
+            assert_eq!((frames[ran].1, frames[ran].2), (2, clip.end), "it ran to its end");
+            assert!(
+                frames[ran..48].iter().all(|frame| frame.0.is_none()),
+                "no repeat: {:?}",
+                &frames[ran..48]
+            );
+            let next = frames[48].0.clone().unwrap();
+            assert_eq!(next.0, "attack", "the interval's swing comes next");
+            assert_ne!(next.2, serial);
+        } else {
+            let next = frames[ran].0.clone().unwrap();
+            assert_eq!(next.0, "attack", "the interval passed during it: it repeats");
+            assert_eq!((frames[ran].1, frames[ran].2), (2, clip.start));
+        }
+    }
+}
+
+/// T-ENT-07 (ENT-060, ENT-062; Q-2292): moving with forward held, under `upper_always`, a hit's reaction takes the
+/// upper-body swing's place for one frame, whether the strike resolves before or after that frame's swing update,
+/// and the next frame's command starts `attack_moving` again from its first frame.
+#[test]
+fn t_ent_07_q_2292_struck_with_forward_held_the_moving_swing_starts_again_on_the_next_frame() {
+    use super::strike::{OwnSwingChain, OwnSwingFrame, SwingCommand};
+
+    let fixture = Fixture::new();
+    let command = |changed| OwnSwingFrame {
+        command: Some(SwingCommand { changed }),
+        ..ARMED
+    };
+    for before_update in [false, true] {
+        let mut store = reacting_store(&fixture, 10.0);
+        let mut runtime = fixture.runtime();
+        let mut chain = OwnSwingChain::default();
+        let mut swings = Vec::new();
+        for n in 0..8 {
+            let now = sixteenths(n);
+            store.place_own(Vec3::ZERO, 0.0, Mode::Run, 1.0);
+            if n == 4 && before_update {
+                store.attack(attack(3, 1, Outcome::Hit), now).unwrap();
+            }
+            store.update_own_swing(now, &mut chain, command(n == 0));
+            if n == 4 && !before_update {
+                store.attack(attack(3, 1, Outcome::Hit), now).unwrap();
+            }
+            store.animate(1, &mut runtime, now, 1.0 / 16.0).unwrap();
+            let upper = runtime.upper().map(|upper| (upper.clip, upper.frame));
+            swings.push((own_swing(&store), upper));
+        }
+        let (name, upper, serial) = swings[3].0.clone().unwrap();
+        assert_eq!((name.as_str(), upper), ("attack_moving", true));
+        assert!(
+            swings[..4]
+                .iter()
+                .all(|swing| swing.0.as_ref().map(|own| own.2) == Some(serial))
+        );
+        assert_eq!(
+            (
+                swings[4].0.as_ref().map(|own| own.0.as_str()),
+                swings[4].1.map(|upper| upper.0)
+            ),
+            (Some("hit"), Some(4)),
+            "{before_update}: the reaction shows for one frame: {swings:?}"
+        );
+        let (name, upper, again) = swings[5].0.clone().unwrap();
+        assert_eq!((name.as_str(), upper), ("attack_moving", true), "{swings:?}");
+        assert_ne!(again, serial);
+        assert_eq!(
+            swings[5].1, swings[0].1,
+            "{before_update}: from its first frame, as a new swing"
+        );
+        assert!(
+            swings[6..]
+                .iter()
+                .all(|swing| swing.0.as_ref().map(|own| own.2) == Some(again))
+        );
+    }
+}
+
+/// One frame of the own entity under [`swinging_store`] in `mode`: the swing shown after the swing update, and the
+/// upper controller's clip, frame and whether it has ended after the animation.
+type ClosingFrame = (Option<(String, bool, u64)>, Option<(usize, f32, bool)>);
+
+fn closing_frame(
+    store: &mut EntityStore,
+    runtime: &mut Animation<'_>,
+    chain: &mut super::strike::OwnSwingChain,
+    n: u32,
+    mode: Mode,
+    changed: Option<bool>,
+) -> ClosingFrame {
+    let now = sixteenths(n);
+    store.place_own(Vec3::ZERO, 0.0, mode, 1.0);
+    let swing = super::strike::OwnSwingFrame {
+        command: changed.map(|changed| super::strike::SwingCommand { changed }),
+        ..ARMED
+    };
+    store.update_own_swing(now, chain, swing);
+    let shown = own_swing(store);
+    store.animate(1, runtime, now, 1.0 / 16.0).unwrap();
+    let upper = runtime
+        .upper()
+        .map(|upper| (upper.clip, upper.frame, upper.has_ended()));
+    (shown, upper)
+}
+
+/// T-ENT-07 (ENT-060, ANI-022; Q-2293): with forward held, the moving swing plays on the upper body through its
+/// closing: the next `attack_moving` starts on the first frame after the upper controller is cleared, not on the
+/// frame the clip reaches its end, under `blend` and `hold` alike, and the runtime closes as the store says.
+#[test]
+fn t_ent_07_q_2293_with_forward_held_the_next_moving_swing_starts_after_the_closing() {
+    use crate::animation::UpperClosing;
+
+    let fixture = Fixture::new();
+    for closing in [UpperClosing::Blend, UpperClosing::Hold] {
+        let mut store = swinging_store(&fixture, 10.0);
+        store.upper_closing = closing;
+        let mut runtime = fixture.runtime();
+        let mut chain = super::strike::OwnSwingChain::default();
+        let frames: Vec<_> = (0..30)
+            .map(|n| closing_frame(&mut store, &mut runtime, &mut chain, n, Mode::Run, Some(n == 0)))
+            .collect();
+        assert_eq!(runtime.upper_closing(), closing);
+        let (name, upper, first) = frames[0].0.clone().unwrap();
+        assert_eq!((name.as_str(), upper), ("attack_moving", true));
+        let end = frames
+            .iter()
+            .position(|frame| frame.1.is_some_and(|upper| upper.2))
+            .unwrap_or_else(|| panic!("{closing:?}: the clip reaches its end: {frames:?}"));
+        let cleared = frames
+            .iter()
+            .position(|frame| frame.1.is_none())
+            .unwrap_or_else(|| panic!("{closing:?}: the controller clears: {frames:?}"));
+        assert!(
+            cleared > end + 1,
+            "{closing:?}: the closing spans frames: {frames:?}"
+        );
+        assert!(
+            frames[..=cleared]
+                .iter()
+                .all(|frame| frame.0.as_ref().map(|swing| swing.2) == Some(first)),
+            "{closing:?}: the swing plays on through its closing: {frames:?}"
+        );
+        let (name, upper, next) = frames[cleared + 1].0.clone().unwrap();
+        assert_eq!((name.as_str(), upper), ("attack_moving", true));
+        assert_ne!(
+            next, first,
+            "{closing:?}: the next swing starts after the controller clears"
+        );
+        assert_eq!(
+            frames[cleared + 1].1,
+            frames[0].1,
+            "{closing:?}: from its first frame: {frames:?}"
+        );
+    }
+}
+
+/// T-ENT-07 (ENT-060, ANI-022; Q-2293): a command that changes the movement state during the moving swing's closing
+/// ends it at once, closing included, and the new swing starts on the same frame: `attack` on release, `attack_moving`
+/// on a change to walking backward.
+#[test]
+fn t_ent_07_q_2293_a_movement_change_during_the_closing_starts_the_new_swing_at_once() {
+    use crate::animation::UpperClosing;
+
+    let fixture = Fixture::new();
+    // The swings start without a blend, so the first frame of a swing is one step past the clip's start.
+    let clip = fixture.clips.get(2).unwrap();
+    let first_frame = clip.start + clip.rate / 16.0;
+    for closing in [UpperClosing::Blend, UpperClosing::Hold] {
+        for mode in [Mode::Stopped, Mode::Back] {
+            let mut store = swinging_store(&fixture, 10.0);
+            store.upper_closing = closing;
+            let mut runtime = fixture.runtime();
+            let mut chain = super::strike::OwnSwingChain::default();
+            let mut n = 0;
+            let first = loop {
+                let frame = closing_frame(&mut store, &mut runtime, &mut chain, n, Mode::Run, Some(n == 0));
+                n += 1;
+                if frame.1.is_some_and(|upper| upper.2) {
+                    break frame.0.unwrap();
+                }
+                assert!(n < 30, "{closing:?}: the clip reaches its end");
+            };
+            assert_eq!((first.0.as_str(), first.1), ("attack_moving", true));
+            let (shown, upper) = closing_frame(&mut store, &mut runtime, &mut chain, n, mode, Some(true));
+            let (name, on_upper, serial) =
+                shown.unwrap_or_else(|| panic!("{closing:?} {mode:?}: a swing on the change frame"));
+            assert_ne!(serial, first.2, "{closing:?} {mode:?}: the closing ended at once");
+            if mode == Mode::Stopped {
+                assert_eq!((name.as_str(), on_upper), ("attack", false));
+                assert_eq!(upper, None, "{closing:?}: the whole body swings");
+                assert_eq!((runtime.main().clip, runtime.main().frame), (2, first_frame));
+            } else {
+                assert_eq!((name.as_str(), on_upper), ("attack_moving", true));
+                assert_eq!(
+                    upper,
+                    Some((2, first_frame, false)),
+                    "{closing:?}: from its first frame"
+                );
+            }
+        }
+    }
+}
+
+/// ANI-022 (Q-2293): a store made from a profile closes every runtime it animates by `anim.upper_closing`.
+#[test]
+fn q_2293_the_store_closes_its_runtimes_by_the_profile() {
+    use crate::animation::UpperClosing;
+    use cs_profile::{EngineTables, MemorySource, ProfileSchema};
+
+    let schema = ProfileSchema::from_registrars(&[crate::animation::register_profile]).unwrap();
+    let source = MemorySource::new()
+        .with(
+            "profile/profile.toml",
+            "name = \"synthetic\"\nversion = \"1.0.0\"\nprofile_api = \"3.0\"\n[parts]\nvalues = [\"anim\"]\n",
+        )
+        .with("profile/anim.toml", "upper_closing = \"hold\"");
+    let profile = Profile::load(&source, &schema, &EngineTables::new()).unwrap();
+    let fixture = Fixture::new();
+    let mut store = EntityStore::with_profile(&profile, 0);
+    store
+        .enter(spawn(1, Kind::Player, 0), traits(false), 0.0)
+        .unwrap();
+    store.entered();
+    store.attach_model(1, fixture.model(1, "none"), None, false, 0.0);
+    let mut runtime = fixture.runtime();
+    assert_eq!(runtime.upper_closing(), UpperClosing::Blend);
+    store.animate(1, &mut runtime, 0.0, 1.0 / 16.0).unwrap();
+    assert_eq!(runtime.upper_closing(), UpperClosing::Hold);
 }
 
 /// T-ENT-07 (ENT-060, Q-2289): pressing forward ends the standing swing and starts `attack_moving` on that frame,
@@ -1473,7 +1828,8 @@ fn t_ent_062_upper_always_flinches_over_attacks_while_standing_and_moving() {
         store.attack(attack(2, 1, Outcome::Hit), now + 0.1).unwrap();
         store.animate(1, &mut runtime, now + 0.1, 0.01).unwrap();
         assert_eq!(runtime.upper().unwrap().clip, 3);
-        assert_eq!(runtime.main().clip, i);
+        // Q-2292: the own standing swing plays on under the reaction.
+        assert_eq!(runtime.main().clip, [2, 1][i]);
     }
 
     store.place_own(Vec3::ZERO, 0.0, Mode::Stopped, 1.0);

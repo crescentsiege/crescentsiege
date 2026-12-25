@@ -12,10 +12,11 @@ use cs_formats::character::{
 use thiserror::Error;
 
 pub use bindings::{
-    Action, ActionBindings, ActionOutcome, ActionTarget, CharacterKind, SpeedLimits, layers_from_profile,
+    Action, ActionBindings, ActionOutcome, ActionTarget, CharacterKind, SpeedLimits, layers_for_skeleton,
+    layers_from_profile,
 };
 pub use controller::{Blend, Controller, StartOptions};
-pub use cs_profile::engine::animation::register_profile;
+pub use cs_profile::engine::animation::{UpperClosing, register_profile};
 pub use frame::{DrawFrame, DrawStages, Opacity, UpdateStages};
 pub use pose::Pose;
 
@@ -102,6 +103,7 @@ pub struct Animation<'a> {
     speed: SpeedLimits,
     main: Controller,
     upper: Option<Controller>,
+    closing: UpperClosing,
     explicit_frame: Option<f32>,
     pose: Pose,
     events: Vec<AnimationEvent>,
@@ -140,6 +142,7 @@ impl<'a> Animation<'a> {
             speed,
             main,
             upper: None,
+            closing: UpperClosing::default(),
             explicit_frame: None,
             pose: Pose::new(skeleton),
             events: Vec::new(),
@@ -152,6 +155,15 @@ impl<'a> Animation<'a> {
 
     pub fn upper(&self) -> Option<&Controller> {
         self.upper.as_ref()
+    }
+
+    /// ANI-022 (Q-2293): how an upper-body clip's closing looks (`anim.upper_closing`); `blend` until set.
+    pub fn upper_closing(&self) -> UpperClosing {
+        self.closing
+    }
+
+    pub fn set_upper_closing(&mut self, closing: UpperClosing) {
+        self.closing = closing;
     }
 
     /// Returns whether the request started a new clip.
@@ -237,6 +249,8 @@ impl<'a> Animation<'a> {
         self.start_upper_with_blend(index, hold_time, None)
     }
 
+    /// ANI-020, ANI-023 (Q-2293): the clip blends in from the main controller's current frame, also when it replaces
+    /// another upper-body clip, whose pose it does not blend from.
     pub fn start_upper_with_blend(
         &mut self,
         index: usize,
@@ -385,7 +399,7 @@ impl<'a> Animation<'a> {
                 self.timeline,
                 &self.layers,
                 &self.main,
-                self.upper.as_ref(),
+                self.upper.as_ref().map(|upper| (upper, self.closing)),
                 self.explicit_frame,
             );
         }

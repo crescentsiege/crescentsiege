@@ -88,18 +88,24 @@ impl EntityStore {
                 command: None,
             },
         );
+        if let Some(own) = self.own.and_then(|id| self.records.get_mut(&id)) {
+            own.anim.chain(None);
+        }
     }
 
     /// ENT-060 (Q-2289): the own entity's swings under `predicted` for one frame, before its animation.
     /// - The interval's swing: on a frame where `attack_interval` has passed since the last one (or none came
     ///   before), with the target attackable, a predicted swing starts; a swing still playing is not restarted but
     ///   takes the interval's place. The target not attackable then ends the chain.
-    /// - Repeats: when the interval's swing ends while the entity is `stopped`, another starts on the next frame,
-    ///   and so on, until `armed` goes off, another action or a movement command takes over, or the target is not
-    ///   attackable when the interval has next passed.
+    /// - Repeats: when the interval's swing ends while the entity is `stopped`, another starts on that frame, and so
+    ///   on, until `armed` goes off, another action or a movement command takes over, a reaction plays over the
+    ///   swing (Q-2292; the interval passing while it still plays takes it up again), or the target is not
+    ///   attackable when the interval has next passed. The chain marks the swing it holds, the entity's animation
+    ///   update starts the next when that one ends, and the chain follows it here on the next frame.
     /// - Moving swings: on a forward, backward, click-to-move or stop command, with the target attackable, a
     ///   command that changed the movement state first ends the playing swing; then, when no swing plays,
-    ///   `attack_moving` starts while moving and `attack` after a stop. It does not repeat by itself.
+    ///   `attack_moving` starts while moving and `attack` after a stop. It does not repeat by itself. A reaction
+    ///   that took the swing's place on this frame stays for it (Q-2292).
     ///
     /// Repeats and moving swings are not predicted swings for the interval or INP-085 (`own_swing_ready`), send
     /// nothing and present no strike of their own; an own `strike` result's pending strike resolves at the playing
@@ -114,6 +120,9 @@ impl EntityStore {
             .filter(|own| predicts && frame.armed && own.life == Life::Alive)
         else {
             chain.repeat = None;
+            if let Some(own) = self.own.and_then(|id| self.records.get_mut(&id)) {
+                own.anim.chain(None);
+            }
             return;
         };
         if let Some(command) = frame.command.filter(|_| frame.attackable) {
@@ -126,6 +135,7 @@ impl EntityStore {
                     .overlay
                     .as_ref()
                     .is_none_or(|overlay| !overlay.cast() && !own.anim.posture_transition())
+                && !own.anim.struck_at(now)
             {
                 own.overlay(
                     &mut self.bindings,
@@ -134,6 +144,15 @@ impl EntityStore {
             }
         }
         let current = own.anim.overlay.as_ref().map(|overlay| overlay.serial);
+        if chain.repeat.is_some() {
+            match own.anim.chained() {
+                // The animation update started the chain's next swing when the last one ended.
+                Some(next) => chain.repeat = Some(next),
+                // A reaction over the chain's swing ended its repeat (Q-2292).
+                None if chain.repeat == current => chain.repeat = None,
+                None => {}
+            }
+        }
         if chain.repeat.is_some() && chain.repeat != current {
             chain.repeat = None;
             if current.is_none() && own.motion.displayed.movement == Mode::Stopped {
@@ -157,6 +176,7 @@ impl EntityStore {
                 chain.repeat = None;
             }
         }
+        own.anim.chain(chain.repeat);
     }
 
     /// SKC-054, SKC-057 (Q-2289): the player ended a `melee_strike` skill's action before its hit event: its strike
@@ -416,6 +436,7 @@ impl EntityStore {
                         "hit"
                     },
                     self.settings.struck_while_moving,
+                    (Some(attack.target) == self.own).then_some(now),
                 );
             }
         }
@@ -543,7 +564,12 @@ fn playing_swing(entity: &Entity) -> Option<u64> {
         .map(|_| overlay.serial)
 }
 
-fn swing_request(attacker: &Entity, kind: AttackKind, period: Option<f32>, predicted: bool) -> Request {
+pub(super) fn swing_request(
+    attacker: &Entity,
+    kind: AttackKind,
+    period: Option<f32>,
+    predicted: bool,
+) -> Request {
     let moving = attacker.motion.displayed.movement != Mode::Stopped;
     let name = match kind {
         AttackKind::Strike if moving && !attacker.whole_attack_while_moving() => "attack_moving",

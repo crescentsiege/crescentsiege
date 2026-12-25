@@ -16,7 +16,7 @@ use cs_profile::{
 use glam::Vec3;
 
 use crate::{
-    animation::{Animation, AnimationError, SpeedLimits},
+    animation::{Animation, AnimationError, SpeedLimits, UpperClosing},
     effects::glow::WeaponVisuals,
     items::outfit::OutfitSounds,
     looks::LookDimensions,
@@ -633,6 +633,8 @@ pub struct EntityStore {
     waiting_bundles: BTreeMap<EntityId, BTreeSet<EntityId>>,
     settings: EntitySettings,
     limits: SpeedLimits,
+    /// `anim.upper_closing` (ANI-022, Q-2293), given to every runtime the store animates.
+    upper_closing: UpperClosing,
     loading: bool,
     generation: u64,
     counts: Counts,
@@ -670,6 +672,7 @@ impl EntityStore {
             waiting_bundles: BTreeMap::new(),
             settings,
             limits,
+            upper_closing: UpperClosing::default(),
             loading: true,
             generation: 0,
             counts: Counts::default(),
@@ -712,6 +715,7 @@ impl EntityStore {
             SpeedLimits::from_profile(profile).unwrap_or_default(),
         );
         store.bindings = anim::Bindings::new(Some(profile), seed);
+        store.upper_closing = UpperClosing::from_profile(profile);
         store.death_styles = cs_profile::engine::entities::death_styles(profile);
         store.form_sit_effect = cs_profile::engine::entities::form_sit_effect(profile);
         store.stunned_action = cs_profile::engine::skills_ui::Options::from_profile(profile)
@@ -914,6 +918,7 @@ impl EntityStore {
             dt,
             attack_speed: self.settings.attack_speed,
             limits: self.limits,
+            upper_closing: self.upper_closing,
             stance_time: self.settings.combat_stance_time,
             stance_when: self.settings.stance_when,
             idle_judge: self.settings.idle_judge,

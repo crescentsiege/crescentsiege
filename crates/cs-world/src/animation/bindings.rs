@@ -67,13 +67,30 @@ pub fn layers_from_profile(
     kind: CharacterKind,
     descriptor: &Layers,
 ) -> Result<Layers, AnimationError> {
+    layers_for_skeleton(profile, kind, descriptor, usize::MAX)
+}
+
+/// ANI-042 (Q-2291): a player character's layers. A range the descriptor names stands; otherwise
+/// `anim.lower_range` and `anim.upper_range` give it, for a player only (an NPC, or a player in a form that does not
+/// keep the player's animations, loads as [`CharacterKind::Npc`]), and a profile range whose last joint is past the
+/// skeleton's last (of `joints` joints) is not applied.
+pub fn layers_for_skeleton(
+    profile: &Profile,
+    kind: CharacterKind,
+    descriptor: &Layers,
+    joints: usize,
+) -> Result<Layers, AnimationError> {
     let mut layers = descriptor.clone();
     if kind == CharacterKind::Player {
+        let fits = |range: &JointRange| match range.last {
+            JointRef::Index(last) => usize::try_from(last).is_ok_and(|last| last < joints),
+            _ => true,
+        };
         if layers.lower.is_none() {
-            layers.lower = profile_range(profile, LOWER)?;
+            layers.lower = profile_range(profile, LOWER)?.filter(fits);
         }
         if layers.upper.is_none() {
-            layers.upper = profile_range(profile, UPPER)?;
+            layers.upper = profile_range(profile, UPPER)?.filter(fits);
         }
     }
     Ok(layers)

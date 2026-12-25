@@ -11,7 +11,7 @@ use cs_profile::{EngineTables, MemorySource, Profile, ProfileSchema};
 use cs_world::animation::{
     Action, ActionBindings, ActionTarget, Animation, AnimationError, CharacterKind, Controller, ControllerId,
     DrawFrame, DrawStages, Opacity, Playback, Pose, SpeedLimits, StartOptions, TrailWindow, UpdateStages,
-    layers_from_profile, register_profile,
+    UpperClosing, layers_for_skeleton, layers_from_profile, register_profile,
 };
 use glam::{Mat4, Quat, Vec3};
 use proptest::prelude::*;
@@ -381,6 +381,109 @@ fn t_ani_03_overlay_drives_its_range_and_blends_back_to_main() {
     assert!(a.upper().is_none());
 }
 
+/// ANI-022 (Q-2293): the closing of an upper-body clip. Under `hold` the upper range keeps the end frame's pose
+/// for the clip's whole blend time while the main clip runs on, and takes the main controller's pose on the first
+/// update after the controller is cleared; under `blend` (the default) it blends there from the end frame.
+#[test]
+fn t_ani_03_q_2293_the_upper_closing_holds_the_end_frame_or_blends() {
+    let assets = Assets::new(vec![
+        clip("walk", 0.0, 9.0, 2.0),
+        Clip {
+            blend_time: 0.5,
+            ..clip("attack", 10.0, 14.0, 4.0)
+        },
+    ]);
+    let x = |pose: &Pose, index: usize| pose.local()[index].translation[0];
+    for closing in [UpperClosing::Blend, UpperClosing::Hold] {
+        let mut a = assets.play();
+        assert_eq!(a.upper_closing(), UpperClosing::Blend, "the default");
+        a.set_upper_closing(closing);
+        a.start_upper(1, 0.0).unwrap();
+        // Three steps blend in, four more reach the end frame, and the next passes it.
+        for _ in 0..8 {
+            tick(&mut a, 0.25);
+        }
+        assert!(a.upper().unwrap().has_ended(), "{closing:?}");
+        let mut arm = Vec::new();
+        while a.upper().is_some() {
+            let pose = a.pose();
+            // The leg follows the main controller, which runs on through the closing.
+            arm.push((x(pose, 2), x(pose, 1)));
+            tick(&mut a, 0.25);
+        }
+        assert_eq!(
+            arm.len(),
+            3,
+            "{closing:?}: the closing lasts the blend time: {arm:?}"
+        );
+        assert_eq!(arm[0], (14.0, 4.0), "{closing:?}: it starts at the end frame");
+        match closing {
+            UpperClosing::Hold => assert_eq!(
+                arm,
+                [(14.0, 4.0), (14.0, 4.5), (14.0, 5.0)],
+                "the end frame is held"
+            ),
+            UpperClosing::Blend => assert_eq!(
+                arm,
+                [(14.0, 4.0), (9.25, 4.5), (5.0, 5.0)],
+                "it blends to the main pose"
+            ),
+        }
+        let pose = a.pose();
+        assert_eq!(
+            (x(pose, 2), x(pose, 1)),
+            (5.5, 5.5),
+            "{closing:?}: once cleared the upper body takes the main pose"
+        );
+    }
+}
+
+/// ANI-023 (Q-2293): an upper-body clip that replaces another, while it plays or during its closing, blends in from
+/// the main controller's current frame, not from the replaced clip's pose.
+#[test]
+fn t_ani_03_q_2293_a_replacing_upper_clip_blends_from_the_main_frame() {
+    let assets = Assets::new(vec![
+        clip("walk", 0.0, 9.0, 2.0),
+        Clip {
+            blend_time: 0.25,
+            ..clip("wave", 20.0, 22.0, 4.0)
+        },
+        Clip {
+            blend_time: 0.5,
+            ..clip("attack", 40.0, 44.0, 4.0)
+        },
+    ]);
+    let arm = |a: &mut Animation<'_>| a.pose().local()[2].translation[0];
+    for closing in [false, true] {
+        let mut a = assets.play();
+        tick(&mut a, 1.0);
+        a.start_upper_with_blend(1, 0.0, Some(0.0)).unwrap();
+        tick(&mut a, 0.25);
+        if closing {
+            tick(&mut a, 0.5);
+            assert!(a.upper().unwrap().has_ended(), "the wave is in its closing");
+        }
+        let replaced = a.upper().unwrap().frame;
+        let main = a.main().frame;
+        assert_ne!(replaced, main);
+        a.start_upper(2, 0.0).unwrap();
+        let upper = a.upper().unwrap();
+        assert_eq!((upper.clip, upper.frame), (2, 40.0));
+        assert_eq!(upper.blend.unwrap().source_frame, main, "{closing}");
+        assert_eq!(
+            arm(&mut a),
+            main,
+            "{closing}: the upper body jumps to the main frame"
+        );
+        tick(&mut a, 0.25);
+        assert_eq!(
+            arm(&mut a),
+            0.5 * 40.0 + 0.5 * main,
+            "{closing}: halfway from the main frame"
+        );
+    }
+}
+
 fn event(kind: EventKind, frame: f32) -> ClipEvent {
     ClipEvent { kind, frame }
 }
@@ -523,6 +626,15 @@ bindings = [
         layers_from_profile(&profile, CharacterKind::Npc, &Layers::default()).unwrap(),
         Layers::default()
     );
+    // ANI-042 (Q-2291): a profile range past the skeleton's last joint is not applied; one that fits is.
+    let fitted = layers_for_skeleton(&profile, CharacterKind::Player, &Layers::default(), 3).unwrap();
+    assert_eq!(fitted.upper.unwrap().last, JointRef::Index(2));
+    let short = layers_for_skeleton(&profile, CharacterKind::Player, &Layers::default(), 2).unwrap();
+    assert_eq!(short.upper, None);
+    assert_eq!(
+        layers_for_skeleton(&profile, CharacterKind::Npc, &Layers::default(), 3).unwrap(),
+        Layers::default()
+    );
 
     let mut a = assets.play();
     a.play_action(&mut bindings, action, ActionTarget::Main(no_blend()))
@@ -556,6 +668,29 @@ bindings = [
             .unwrap(),
         None
     );
+}
+
+/// ANI-022 (Q-2293): `anim.upper_closing` is `blend` or `hold`, `blend` by default.
+#[test]
+fn q_2293_upper_closing_profile_key_is_blend_or_hold() {
+    assert_eq!(UpperClosing::from_profile(&profile("")), UpperClosing::Blend);
+    let empty = Profile::defaults(
+        &ProfileSchema::from_registrars(&[register_profile]).unwrap(),
+        &EngineTables::new(),
+    );
+    assert_eq!(UpperClosing::from_profile(&empty), UpperClosing::Blend);
+    for closing in [UpperClosing::Blend, UpperClosing::Hold] {
+        let value = format!("upper_closing = \"{}\"", closing.name());
+        assert_eq!(UpperClosing::from_profile(&profile(&value)), closing);
+    }
+    let schema = ProfileSchema::from_registrars(&[register_profile]).unwrap();
+    let source = MemorySource::new()
+        .with(
+            "profile/profile.toml",
+            "name = \"synthetic\"\nversion = \"1.0.0\"\nprofile_api = \"3.0\"\n[parts]\nvalues = [\"anim\"]\n",
+        )
+        .with("profile/anim.toml", "upper_closing = \"fade\"");
+    assert!(Profile::load(&source, &schema, &EngineTables::new()).is_err());
 }
 
 #[test]

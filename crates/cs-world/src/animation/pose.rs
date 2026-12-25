@@ -1,4 +1,4 @@
-//! Layer resolution and CPU posing (ANI-010, ANI-011, ANI-021, CHR-002, CHR-003).
+//! Layer resolution and CPU posing (ANI-010, ANI-011, ANI-021, ANI-022, CHR-002, CHR-003).
 
 use std::ops::RangeInclusive;
 
@@ -9,7 +9,7 @@ use cs_formats::character::timeline::{JointSample, sample, slerp};
 use cs_formats::character::{JointTransform, Skeleton, Timeline};
 use glam::Mat4;
 
-use super::{AnimationError, Controller};
+use super::{AnimationError, Controller, UpperClosing};
 
 #[derive(Debug)]
 pub(super) struct LayerRanges {
@@ -96,7 +96,7 @@ impl Pose {
         timeline: &Timeline,
         layers: &LayerRanges,
         main: &Controller,
-        upper: Option<&Controller>,
+        upper: Option<(&Controller, UpperClosing)>,
         explicit_frame: Option<f32>,
     ) {
         for (index, joint) in skeleton.joints().iter().enumerate() {
@@ -107,16 +107,19 @@ impl Pose {
             let at = |frame| sample(timeline, node as usize, frame);
             let sampled = if let Some(frame) = explicit_frame {
                 at(frame)
-            } else if let Some(upper) = upper
+            } else if let Some((upper, closing)) = upper
                 && joint.parent.is_some()
             {
                 if layers.upper.as_ref().is_some_and(|r| r.contains(&index)) {
                     if upper.has_ended() {
+                        // ANI-022 (Q-2293): the closing, from the end frame.
                         let source = at(upper.frame);
-                        let target = sample_controller(main, at);
-                        match upper.blend {
-                            Some(blend) => mix(target, source, blend.weight()),
-                            None => target,
+                        match (closing, upper.blend) {
+                            (UpperClosing::Hold, _) => source,
+                            (UpperClosing::Blend, Some(blend)) => {
+                                mix(sample_controller(main, at), source, blend.weight())
+                            }
+                            (UpperClosing::Blend, None) => sample_controller(main, at),
                         }
                     } else {
                         sample_controller(upper, at)
