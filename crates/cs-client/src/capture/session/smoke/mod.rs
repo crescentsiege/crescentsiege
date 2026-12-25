@@ -44,7 +44,7 @@ const SELECT: &str = "character_select";
 const STEPS: [(&str, &str); 14] = [
     (
         "create",
-        "One character per offered race: the creation model within 10° of the slot's create_heading and the select model within 10° of facing the camera",
+        "One character per offered race: the creation model within 10° of the slot's create_heading (the preview's turn on the create screen) and the select model within 10° of facing the camera",
     ),
     (
         "walk and run",
@@ -770,6 +770,7 @@ fn create_character(live: &mut Live<'_>, index: usize, race: u32, will_enter_wor
         matches!(front.screen(), Screen::NationSelect | Screen::CharacterSelect)
     })?;
     if live.front.screen() == Screen::NationSelect {
+        show_nation_page(live, nation)?;
         click_role(live, "nation_select", &format!("nation_button.{nation}"))?;
         if live.front.ui.windows.named_window("nation_confirm").is_some() {
             click_role(live, "nation_confirm", "ok")?;
@@ -801,6 +802,7 @@ fn create_character(live: &mut Live<'_>, index: usize, race: u32, will_enter_wor
     click_role(live, CREATE, &format!("race_button.{race}"))?;
     click_role(live, CREATE, &format!("class_button.{class_slot}"))?;
     let slot = live.front.active_slot();
+    rest_create_screen_model(live)?;
     let creation = headings(live, slot, true);
     for _ in 0..points {
         click_role(live, CREATE, &format!("stat_up.{stat}"))?;
@@ -912,8 +914,77 @@ pub(super) fn press_start(live: &mut Live<'_>) -> Result<&'static str> {
     }
 }
 
+/// TST-042 step 1 (Q-2286), GST-071A: with `front.nation.pages` the session reaches `nation` as a player does,
+/// pressing the shown page's `next.{nation}` until that nation's page shows and waiting out each turn. A nation whose
+/// page never shows, after one press per nation, fails. Without pages it does nothing.
+fn show_nation_page(live: &mut Live<'_>, nation: u32) -> Result<()> {
+    if live.front.nation_page().is_none() {
+        return Ok(());
+    }
+    let pages = live
+        .front
+        .content
+        .profile
+        .front_data()
+        .creation
+        .nation_ids()
+        .len();
+    for _ in 0..=pages {
+        live.until("a nation page at rest", |front| {
+            front.nation_page().is_some_and(|(_, turning)| !turning)
+        })?;
+        let (page, _) = live.front.nation_page().ok_or("no nation page shows")?;
+        if page == nation {
+            return Ok(());
+        }
+        click_role(live, "nation_select", &format!("next.{page}"))?;
+    }
+    Err(format!("nation {nation}'s page never shows after {pages} turns").into())
+}
+
+/// TST-042 step 1 (Q-2286), GST-114A: on the create screen the creation model is measured at rest, with the cursor
+/// outside `preview_area` (inside it the model turns). Without the screen form it does nothing.
+fn rest_create_screen_model(live: &mut Live<'_>) -> Result<()> {
+    let Some(area) = live.front.create_screen_preview() else {
+        return Ok(());
+    };
+    let [left, top, right, bottom] = area.rect.map(f64::from);
+    let point = if left > 1.0 {
+        CursorPosition {
+            x: 1.0,
+            y: top.max(1.0),
+        }
+    } else {
+        CursorPosition {
+            x: right + 1.0,
+            y: bottom + 1.0,
+        }
+    };
+    live.front.queue_input(InputEvent::CursorMoved(point));
+    live.step()?;
+    let rest = preview_turn(&live.front.content.profile);
+    live.until("the create screen's model at rest", |front| {
+        front
+            .create_screen_preview()
+            .is_some_and(|area| (area.angle - rest).abs() < 0.01)
+    })
+}
+
+/// GST-114A: `front.create.preview`'s `turn`, the angle the create screen's model rests at.
+fn preview_turn(profile: &Profile) -> f32 {
+    cs_profile::engine::front::CreatePreviewSettings::from_profile(profile)
+        .map_or(-18.0, |settings| settings.turn)
+}
+
 fn headings(live: &Live<'_>, slot: u8, creating: bool) -> Option<(f32, f32, f32)> {
     let (expected, actual) = live.renderer.scene.select_headings(slot, creating)?;
+    // TST-042 step 1 (Q-2286): on the create screen the creation model is checked against the preview's `turn`;
+    // `create_heading` does not apply there.
+    let expected = if creating && live.front.create_screen_open() {
+        preview_turn(&live.front.content.profile).to_radians()
+    } else {
+        expected
+    };
     Some((
         expected.to_degrees(),
         actual.to_degrees(),

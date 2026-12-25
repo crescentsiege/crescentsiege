@@ -209,6 +209,13 @@ impl FrontRuntime {
         self.show_nation_pages(window);
     }
 
+    /// GST-071A: with `front.nation.pages`, the nation whose page shows (during a turn the one turned to) and whether a
+    /// turn is under way; `None` without pages.
+    pub fn nation_page(&self) -> Option<(u32, bool)> {
+        let page = self.nation_pages.page?;
+        Some((page, self.nation_pages.turn.is_some()))
+    }
+
     /// GST-071A, once per nation-select frame: a turn ends once its time has passed, leaving the new page alone.
     pub(in crate::front) fn tick_nation(&mut self) {
         let Some((_, started)) = self.nation_pages.turn else {
