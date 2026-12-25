@@ -63,6 +63,8 @@ pub(crate) struct WorldEntities {
     /// The last `SelfStats.attack_centre_limit` (0 = off), kept until another arrives; INP-064's server reach clamp
     /// also keeps the approach inside a positive one (Q-1780).
     pub(crate) attack_centre_limit: Option<f32>,
+    /// The own entity's repeating swing (ENT-060, Q-2289).
+    own_swing: entities::strike::OwnSwingChain,
 }
 
 impl WorldEntities {
@@ -102,6 +104,7 @@ impl WorldEntities {
             attack_interval: None,
             attack_reach: None,
             attack_centre_limit: None,
+            own_swing: Default::default(),
         }
     }
 
@@ -114,6 +117,28 @@ impl WorldEntities {
         self.skills = Default::default();
         self.store.change_zone();
         self.pending_corpses.clear();
+        self.own_swing = Default::default();
+    }
+
+    /// ENT-060 (Q-2289): the own entity's swings of this frame, after its movement and before its animation.
+    pub(crate) fn update_own_swing(&mut self, now: f64, frame: entities::strike::OwnSwingFrame) {
+        self.store.update_own_swing(now, &mut self.own_swing, frame);
+    }
+
+    /// SKC-057 (Q-2289): the player's command ends the own main skill action at once
+    /// ([`crate::skills::cast::Casts::end_own_action`]); the cast lock on `controls` follows on this frame, so a
+    /// swing can start and a further main trigger is accepted. Returns whether an action ended.
+    pub(crate) fn end_own_skill_action(
+        &mut self,
+        controls: &mut super::controls::WorldControls,
+        profile: &Profile,
+        now: f64,
+    ) -> bool {
+        if !self.skills.end_own_action(&mut self.store, profile, now) {
+            return false;
+        }
+        controls.mover.locks.casting = self.skills.refresh_lock(&mut self.store, profile);
+        true
     }
 
     pub fn zone(&self) -> u16 {

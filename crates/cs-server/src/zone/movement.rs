@@ -162,6 +162,11 @@ pub(super) struct Movement {
 }
 
 impl Movement {
+    /// The mode of the last accepted input (`stop` after a placement).
+    pub(super) fn mode(&self) -> MoveMode {
+        self.mode
+    }
+
     pub(super) fn current_speed(&self, settings: &Settings) -> f64 {
         settings.speed(self.mode) * f64::from(self.speed.current)
     }

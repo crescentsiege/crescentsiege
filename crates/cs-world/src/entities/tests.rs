@@ -1108,6 +1108,9 @@ fn q_1539_predicted_own_swing_uses_hit0_without_restarting_on_result() {
     );
     store.animate(1, &mut runtime, 1.1, 1.0).unwrap();
     assert_eq!(store.drain_impacts().count(), 1);
+    // The result's swing ends past its last frame; a swing still playing would not be restarted (Q-2289).
+    store.animate(1, &mut runtime, 1.2, 0.1).unwrap();
+    assert!(store.own_entity().unwrap().anim.overlay.is_none());
 
     store.set_own_attack_interval(1.0);
     store.predict_own_swing(2.0);
@@ -1184,6 +1187,256 @@ fn q_1560_predicted_swings_wait_for_the_interval_since_the_previous_one() {
     // A target flickering in and out of reach (or facing) every frame starts none either.
     let flicker = (49..=80).map(|n| (frame(n), n % 2 == 1));
     assert_eq!(predicted_swings(&mut store, flicker), [4.0 + 1.0 / 16.0]);
+}
+
+/// A store under `own_swing = predicted` with the synthetic hero, whose `attack` clip (2) lasts 1 s with its `hit0`
+/// 0.467 s in; `attack_moving` binds the same clip on the upper body. The own interval is `interval`.
+fn swinging_store(fixture: &Fixture, interval: f32) -> EntityStore {
+    let mut store = store(EntitySettings {
+        own_swing: cs_profile::engine::entities::OwnSwing::Predicted,
+        ..Default::default()
+    });
+    store.bindings = Bindings::for_test(vec![
+        binding(AnimationKind::Player, "attack", "none", &[2]),
+        AnimationBinding {
+            upper: true,
+            ..binding(AnimationKind::Player, "attack_moving", "none", &[2])
+        },
+    ]);
+    store.attach_model(1, fixture.model(1, "none"), None, false, 0.0);
+    store.set_own_attack_interval(interval);
+    store
+}
+
+/// The own overlay's action, whether it plays on the upper body, and its serial.
+fn own_swing(store: &EntityStore) -> Option<(String, bool, u64)> {
+    let own = store.own_entity()?;
+    let (name, upper) = own.animation_layers().1?;
+    Some((name.to_owned(), upper, own.anim.overlay.as_ref()?.serial))
+}
+
+/// Frames of a sixteenth of a second, exact in binary.
+fn sixteenths(n: u32) -> f64 {
+    f64::from(n) / 16.0
+}
+
+const ARMED: super::strike::OwnSwingFrame = super::strike::OwnSwingFrame {
+    armed: true,
+    attackable: true,
+    command: None,
+};
+
+/// T-ENT-07 (ENT-060, Q-2289): standing with auto-attack on, the swing the interval starts is followed by another
+/// on the frame after it ends, so a swing plays at every animation step whether the interval is three clip lengths
+/// or half of one; an interval passing while a swing plays does not restart it, the repeats do not move INP-085's
+/// swing timer, and an own result's strike resolves at the repeat's `hit0`.
+#[test]
+fn t_ent_07_q_2289_the_standing_swing_repeats_without_a_gap_and_is_never_restarted() {
+    let fixture = Fixture::new();
+    let mut runs = Vec::new();
+    for interval in [3.0, 0.5] {
+        let mut store = swinging_store(&fixture, interval);
+        let mut runtime = fixture.runtime();
+        let mut chain = super::strike::OwnSwingChain::default();
+        let (mut starts, mut last, mut ended, mut impacts) = (Vec::new(), None, false, Vec::new());
+        for n in 0..=72 {
+            let now = sixteenths(n);
+            store.update_own_swing(now, &mut chain, ARMED);
+            let (name, upper, serial) =
+                own_swing(&store).unwrap_or_else(|| panic!("{interval}: no swing at {now} s"));
+            assert_eq!((name.as_str(), upper), ("attack", false));
+            if Some(serial) != last {
+                assert!(
+                    last.is_none() || ended,
+                    "{interval}: a playing swing restarted at {now} s"
+                );
+                starts.push(now);
+            }
+            if interval == 3.0 && n == 20 {
+                // 1.25 s: the first repeat plays, its hit0 still ahead.
+                assert!(chain.repeating());
+                store.attack(attack(1, 3, Outcome::Hit), now).unwrap();
+            }
+            store.animate(1, &mut runtime, now, 1.0 / 16.0).unwrap();
+            impacts.push(store.drain_impacts().count());
+            ended = store.own_entity().unwrap().anim.overlay.is_none();
+            last = Some(serial);
+            if interval == 3.0 && (16..48).contains(&n) {
+                assert!(!store.own_swing_ready(now), "the repeats are no interval swings");
+            }
+        }
+        if interval == 3.0 {
+            assert_eq!(impacts[20], 0, "the result started no swing and waits for hit0");
+            assert_eq!(
+                impacts.iter().sum::<usize>(),
+                1,
+                "it resolved at the repeat's hit0"
+            );
+        }
+        let gaps: Vec<_> = starts.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        assert!(
+            gaps.iter().all(|&gap| (1.0..=1.0 + 1.0 / 16.0).contains(&gap)),
+            "{interval}: swings start a clip length apart: {starts:?}"
+        );
+        assert!(starts.len() >= 4, "{interval}: {starts:?}");
+        runs.push(starts);
+    }
+    assert_eq!(
+        runs[0], runs[1],
+        "the interval does not change the standing swings"
+    );
+}
+
+/// T-ENT-07 (ENT-060, Q-2289): pressing forward ends the standing swing and starts `attack_moving` on that frame,
+/// holding it starts another each time one ends, and releasing it starts one `attack`, which does not repeat; with
+/// the target not attackable, or not armed (a main cast in progress), a command starts none.
+#[test]
+fn t_ent_07_q_2289_movement_commands_start_moving_and_stopping_swings_but_not_during_a_main_cast() {
+    use super::strike::{OwnSwingChain, OwnSwingFrame, SwingCommand};
+
+    let fixture = Fixture::new();
+    let mut store = swinging_store(&fixture, 10.0);
+    let mut runtime = fixture.runtime();
+    let mut chain = OwnSwingChain::default();
+    let command = |changed| OwnSwingFrame {
+        command: Some(SwingCommand { changed }),
+        ..ARMED
+    };
+    let upper_clip = std::cell::Cell::new(None);
+    let mut frame = |store: &mut EntityStore, n: u32, mode: Mode, swing: OwnSwingFrame| {
+        let now = sixteenths(n);
+        store.place_own(Vec3::ZERO, 0.0, mode, 1.0);
+        store.update_own_swing(now, &mut chain, swing);
+        let shown = own_swing(store);
+        store.animate(1, &mut runtime, now, 1.0 / 16.0).unwrap();
+        upper_clip.set(runtime.upper().map(|upper| upper.clip));
+        shown
+    };
+    let standing = frame(&mut store, 0, Mode::Stopped, ARMED).unwrap();
+    assert_eq!((standing.0.as_str(), standing.1), ("attack", false));
+    for n in 1..4 {
+        assert_eq!(frame(&mut store, n, Mode::Stopped, ARMED), Some(standing.clone()));
+    }
+
+    let pressed = frame(&mut store, 4, Mode::Run, command(true)).unwrap();
+    assert_eq!(
+        (pressed.0.as_str(), pressed.1),
+        ("attack_moving", true),
+        "on the press frame"
+    );
+    assert_ne!(pressed.2, standing.2);
+    assert_eq!(upper_clip.get(), Some(2));
+    let mut serials = vec![pressed.2];
+    for n in 5..45 {
+        let (name, upper, serial) = frame(&mut store, n, Mode::Run, command(false)).unwrap();
+        assert_eq!(
+            (name.as_str(), upper),
+            ("attack_moving", true),
+            "held at {} s",
+            sixteenths(n)
+        );
+        if serials.last() != Some(&serial) {
+            serials.push(serial);
+        }
+    }
+    assert!(
+        serials.len() >= 3,
+        "holding forward repeats the moving swing: {serials:?}"
+    );
+
+    let released = frame(&mut store, 45, Mode::Stopped, command(true)).unwrap();
+    assert_eq!(
+        (released.0.as_str(), released.1),
+        ("attack", false),
+        "on the release frame"
+    );
+    assert_ne!(Some(&released.2), serials.last());
+    let mut shown = Vec::new();
+    for n in 46..100 {
+        shown.push(frame(&mut store, n, Mode::Stopped, ARMED).map(|swing| swing.2));
+    }
+    let played = shown
+        .iter()
+        .take_while(|serial| **serial == Some(released.2))
+        .count();
+    assert!(
+        (14..=17).contains(&played),
+        "the stop's swing plays once: {shown:?}"
+    );
+    assert!(
+        shown[played..].iter().all(Option::is_none),
+        "and does not repeat by itself: {shown:?}"
+    );
+
+    let unattackable = OwnSwingFrame {
+        attackable: false,
+        ..command(true)
+    };
+    assert_eq!(frame(&mut store, 100, Mode::Run, unattackable), None);
+    let casting = OwnSwingFrame {
+        armed: false,
+        ..command(true)
+    };
+    assert_eq!(
+        frame(&mut store, 101, Mode::Stopped, casting),
+        None,
+        "none during a main cast"
+    );
+    assert_eq!(frame(&mut store, 102, Mode::Run, casting), None);
+}
+
+/// ENT-060 (Q-2289): the repeats go on while the target is not attackable between intervals, and end when it is
+/// not attackable as the interval passes, or when auto-attack goes off; the swing playing then plays out.
+#[test]
+fn q_2289_repeats_end_with_auto_attack_or_an_unattackable_target_at_the_interval() {
+    use super::strike::{OwnSwingChain, OwnSwingFrame};
+
+    let fixture = Fixture::new();
+    for case in ["unattackable", "auto-attack off"] {
+        let mut store = swinging_store(&fixture, 1.5);
+        let mut runtime = fixture.runtime();
+        let mut chain = OwnSwingChain::default();
+        let (mut starts, mut last) = (Vec::new(), None);
+        // To 3 s: the 2.5 s swing is the interval's, and repeats when it ends.
+        for n in 0..=48 {
+            let now = sixteenths(n);
+            let swing = if case == "unattackable" {
+                OwnSwingFrame {
+                    attackable: n < 24 && !(14..=17).contains(&n) || n >= 40,
+                    ..ARMED
+                }
+            } else {
+                OwnSwingFrame {
+                    armed: !(8..40).contains(&n),
+                    ..ARMED
+                }
+            };
+            store.update_own_swing(now, &mut chain, swing);
+            let serial = own_swing(&store).map(|swing| swing.2);
+            if serial.is_some() && serial != last {
+                starts.push(now);
+            }
+            last = serial;
+            store.animate(1, &mut runtime, now, 1.0 / 16.0).unwrap();
+        }
+        assert_eq!(
+            starts.len(),
+            if case == "unattackable" { 3 } else { 2 },
+            "{case}: {starts:?}"
+        );
+        assert_eq!(starts[0], 0.0);
+        if case == "unattackable" {
+            assert!(
+                (1.0..1.1).contains(&starts[1]),
+                "{case}: the repeat ignores the frames between: {starts:?}"
+            );
+        }
+        assert_eq!(
+            *starts.last().unwrap(),
+            2.5,
+            "{case}: the next interval swing: {starts:?}"
+        );
+    }
 }
 
 #[test]

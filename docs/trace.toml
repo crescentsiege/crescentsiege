@@ -9162,7 +9162,7 @@ tested = [
     "cs-client::world::controls::tests::q_1540_back_press_checks_for_click_moving_or_following_before_starting",
     "cs-client::front::pick::hold_steer_tests::inp_082_a_hold_begun_under_move_forward_steers_when_it_is_released",
     "cs-client::front::pick::hold_steer_tests::t_inp_08_without_click_to_move_the_hold_keeps_moving_along_the_facing",
-    "cs-client/tests/world_session/casting.rs::inp_088_releasing_forward_with_the_left_button_held_during_a_cast_action_lock_sends_no_stop",
+    "cs-client/tests/world_session/casting.rs::inp_088_releasing_forward_with_the_left_button_held_during_a_cast_action_steers_and_sends_no_stop",
     "cs-client::world::controls::tests::q_1591_a_chat_line_opened_while_running_keeps_the_run",
     "cs-client::world::controls::tests::q_1591_escape_closing_a_window_while_running_neither_stops_nor_restarts",
     "cs-client::world::controls::tests::q_1596_a_left_hold_on_a_window_keeps_w_from_stopping_or_starting",
@@ -9316,16 +9316,20 @@ implemented = [
 ]
 tested = [
     "cs-world::movement::tests::t_inp_07_gaits_turning_and_locks",
-    "cs-client/tests/world_session/casting.rs::t_skc_06_main_cast_locks_input_through_the_cast_action",
-    "cs-client/tests/world_session/casting.rs::inp_088_releasing_forward_with_the_left_button_held_during_a_cast_action_lock_sends_no_stop",
-    "cs-client/tests/world_session/casting.rs::t_skc_06_auto_run_interrupts_before_fire_while_forward_is_locked",
+    "cs-client/tests/world_session/casting.rs::t_skc_06_main_cast_refuses_a_trigger_and_a_target_change_through_its_cast_action",
+    "cs-client/tests/world_session/casting.rs::inp_088_releasing_forward_with_the_left_button_held_during_a_cast_action_steers_and_sends_no_stop",
+    "cs-client/tests/world_session/casting.rs::t_skc_06_forward_or_auto_run_before_fire_interrupts_a_cast_with_a_cast_time",
     "cs-client/tests/world_session.rs::t_ent_08_doomed_own_player_can_only_report_stop",
     "cs-client/tests/world_session/casting.rs::inp_088_releasing_forward_after_an_instant_self_buff_stops_the_run",
     "cs-client/tests/world_session/casting.rs::skc_050_instant_self_buff_keeps_the_mouse_steered_run_clip",
-    "cs-client/tests/world_session/casting.rs::inp_088_releasing_forward_during_a_cast_action_lock_stops_the_run",
+    "cs-client/tests/world_session/casting.rs::t_skc_06_forward_held_from_before_the_trigger_ends_nothing_and_its_release_ends_the_action",
     "cs-client/tests/world_session/casting.rs::inp_088_forward_held_through_a_cast_action_lock_keeps_auto_attack",
-    "cs-client/tests/world_session/casting.rs::inp_088_mouse_steering_resumes_toward_the_cursor_when_a_cast_action_lock_ends",
+    "cs-client/tests/world_session/casting.rs::inp_088_mouse_steering_follows_the_cursor_during_a_cast_action",
     "cs-client::world::controls::tests::q_1598_toggle_run_flips_the_run_mode_during_the_own_skill_action",
+    "cs-client/tests/world_session/casting.rs::t_skc_06_forward_held_since_before_the_trigger_ends_nothing",
+    "cs-client/tests/world_session/casting.rs::t_skc_06_pressing_forward_ends_an_instant_cast_action_and_its_damage_still_shows",
+    "cs-client::world::controls::tests::skc_057_movement_commands_report_a_state_change_and_held_keys_give_none_during_the_cast",
+    "cs-client/tests/world_session/casting.rs::skc_057_a_ground_click_during_a_cast_action_moves_and_ends_it",
 ]
 
 [id."INP-089"]
@@ -12255,6 +12259,7 @@ implemented = [
     "crates/cs-client/src/world/pick.rs::step_world_with_picks",
     "crates/cs-world/src/entities/strike.rs::predict_own_swing",
     "crates/cs-world/src/entities/strike.rs::attack_with_swing",
+    "crates/cs-world/src/entities/strike.rs::update_own_swing",
 ]
 tested = [
     "cs-client::net::mapping::tests::q_1539_self_stats_preserves_the_optional_attack_interval",
@@ -12263,6 +12268,10 @@ tested = [
     "cs-world::entities::tests::q_1560_predicted_swings_wait_for_the_interval_since_the_previous_one",
     "cs-world::entities::tests::t_ent_07_scripted_impacts_wait_for_hit_or_timeout",
     "cs-world::entities::tests::t_ent_06_moving_monster_swings_whole_until_clip_end_or_stop",
+    "cs-world::entities::tests::t_ent_07_q_2289_the_standing_swing_repeats_without_a_gap_and_is_never_restarted",
+    "cs-world::entities::tests::t_ent_07_q_2289_movement_commands_start_moving_and_stopping_swings_but_not_during_a_main_cast",
+    "cs-world::entities::tests::q_2289_repeats_end_with_auto_attack_or_an_unattackable_target_at_the_interval",
+    "cs-client/tests/world_session/casting.rs::t_ent_07_q_2289_movement_commands_start_own_swings_on_their_frame_and_none_during_a_main_cast",
 ]
 
 [id."ENT-061"]
@@ -14266,17 +14275,17 @@ implemented = [
 ]
 tested = [
     "cs-client::skills::form_tests::sks_031_forms_with_no_form_also_admit_the_untransformed_caster",
-    "cs-client/tests/world_session/casting.rs::t_skc_06_main_cast_locks_input_through_the_cast_action",
+    "cs-client/tests/world_session/casting.rs::t_skc_06_main_cast_refuses_a_trigger_and_a_target_change_through_its_cast_action",
     "cs-client/tests/world_session/casting.rs::skc_050_instant_self_buff_keeps_the_held_forward_run_clip",
     "cs-client/tests/world_session/casting.rs::skc_050_instant_self_buff_keeps_the_auto_run_clip",
     "cs-client/tests/world_session/casting.rs::skc_050_instant_self_buff_keeps_the_mouse_steered_run_clip",
     "cs-client/tests/world_session/casting.rs::skc_050_next_main_skill_follows_an_instant_self_buff_without_waiting",
     "cs-client/tests/world_session/casting.rs::inp_088_releasing_forward_after_an_instant_self_buff_stops_the_run",
-    "cs-client/tests/world_session/casting.rs::inp_088_releasing_forward_during_a_cast_action_lock_stops_the_run",
+    "cs-client/tests/world_session/casting.rs::t_skc_06_forward_held_from_before_the_trigger_ends_nothing_and_its_release_ends_the_action",
     "cs-client/tests/world_session/casting.rs::inp_088_forward_held_through_a_cast_action_lock_keeps_auto_attack",
     "cs-client/tests/world_session/casting.rs::ent_050_cast_action_without_upper_body_clip_does_not_start_while_running",
+    "cs-client/tests/world_session/casting.rs::t_skc_06_pressing_forward_ends_an_instant_cast_action_and_its_damage_still_shows",
 ]
-source = "auto"
 
 [id."SKC-051"]
 file = "2D-skills.md"
@@ -14337,9 +14346,9 @@ implemented = [
     "crates/cs-client/src/skills/cast.rs::skill_movement",
 ]
 tested = [
-    "cs-client/tests/world_session/casting.rs::t_skc_06_auto_run_interrupts_before_fire_while_forward_is_locked",
+    "cs-client/tests/world_session/casting.rs::t_skc_06_forward_or_auto_run_before_fire_interrupts_a_cast_with_a_cast_time",
+    "cs-client/tests/world_session/casting.rs::t_skc_06_forward_held_since_before_the_trigger_ends_nothing",
 ]
-source = "auto"
 
 [id."SKC-057"]
 file = "2D-skills.md"
@@ -14347,12 +14356,19 @@ implemented = [
     "crates/cs-client/src/skills/cast.rs",
     "crates/cs-client/src/world/controls.rs",
     "crates/cs-client/src/world/pick.rs",
+    "crates/cs-client/src/world/entities.rs::end_own_skill_action",
 ]
 tested = [
-    "cs-client/tests/world_session/casting.rs::t_skc_06_main_cast_locks_input_through_the_cast_action",
-    "cs-client/tests/world_session/casting.rs::t_skc_06_auto_run_interrupts_before_fire_while_forward_is_locked",
+    "cs-client/tests/world_session/casting.rs::t_skc_06_main_cast_refuses_a_trigger_and_a_target_change_through_its_cast_action",
+    "cs-client/tests/world_session/casting.rs::t_skc_06_forward_or_auto_run_before_fire_interrupts_a_cast_with_a_cast_time",
+    "cs-client/tests/world_session/casting.rs::t_skc_06_forward_held_since_before_the_trigger_ends_nothing",
+    "cs-client/tests/world_session/casting.rs::t_skc_06_pressing_forward_ends_an_instant_cast_action_and_its_damage_still_shows",
+    "cs-client/tests/world_session/casting.rs::t_skc_06_auto_attack_off_or_on_against_an_attackable_target_ends_the_cast_action",
+    "cs-client/tests/world_session/casting.rs::t_skc_06_forward_held_from_before_the_trigger_ends_nothing_and_its_release_ends_the_action",
+    "cs-client/tests/world_session/casting.rs::t_ent_07_q_2289_movement_commands_start_own_swings_on_their_frame_and_none_during_a_main_cast",
+    "cs-client::world::controls::tests::skc_057_movement_commands_report_a_state_change_and_held_keys_give_none_during_the_cast",
+    "cs-client/tests/world_session/casting.rs::skc_057_a_ground_click_during_a_cast_action_moves_and_ends_it",
 ]
-source = "auto"
 
 [id."SKC-058"]
 file = "2D-skills.md"
@@ -20602,8 +20618,8 @@ tested = ["cs-server::t_sks_04_fire_ticks_background_range_and_cooldowns", "cs-s
 [id."SKS-034"]
 # Server follow-up: post-fire action timing still needs to be read and enforced.
 file = "47-skills-server.md"
-implemented = ["crates/cs-server/src/zone/skills/casting.rs::prepare_cast", "crates/cs-server/src/zone/skills/casting.rs::tick_casts", "crates/cs-server/src/zone/skills/checks.rs::skill_timing", "crates/cs-server/src/zone/skills/casting.rs::swings_paused", "crates/cs-server/src/zone/skills/casting.rs::fire_cast"]
-tested = ["cs-server::t_sks_04_fire_ticks_background_range_and_cooldowns", "cs-server::t_sks_04_main_cast_fires_at_the_rule_strike_tick", "cs-server::t_sks_04_q_1261_basic_strikes_pause_through_the_rule_action_time", "cs-server/tests/unit_world/skills/casting.rs::sks_030_034_036_037_fire_ticks_background_range_costs_and_cooldowns", "cs-server/tests/unit_world/skills/casting.rs::sks_034_main_cast_fires_at_the_rule_strike_tick", "cs-server/tests/unit_world/skills/npc.rs::sks_034_sks_084_an_npc_casts_faster_under_a_cast_speed_status"]
+implemented = ["crates/cs-server/src/zone/skills/casting.rs::prepare_cast", "crates/cs-server/src/zone/skills/casting.rs::tick_casts", "crates/cs-server/src/zone/skills/checks.rs::skill_timing", "crates/cs-server/src/zone/skills/casting.rs::swings_paused", "crates/cs-server/src/zone/skills/casting.rs::fire_cast", "crates/cs-server/src/zone/skills/casting.rs::end_action", "crates/cs-server/src/zone/live.rs::apply_move", "crates/cs-server/src/zone/npc/combat.rs::request"]
+tested = ["cs-server::t_sks_04_fire_ticks_background_range_and_cooldowns", "cs-server::t_sks_04_main_cast_fires_at_the_rule_strike_tick", "cs-server::t_sks_04_q_1261_basic_strikes_pause_through_the_rule_action_time", "cs-server::t_sks_04_q_2289_a_new_mode_or_an_attack_command_ends_the_strike_pause", "cs-server/tests/unit_world/skills/casting.rs::sks_030_034_036_037_fire_ticks_background_range_costs_and_cooldowns", "cs-server/tests/unit_world/skills/casting.rs::sks_034_main_cast_fires_at_the_rule_strike_tick", "cs-server/tests/unit_world/skills/npc.rs::sks_034_sks_084_an_npc_casts_faster_under_a_cast_speed_status"]
 
 [id."SKS-035"]
 file = "47-skills-server.md"

@@ -164,6 +164,13 @@ impl Casts {
         self.main_active() || tick < self.action_until
     }
 
+    /// The client's cast action ended early (SKS-034, Q-2289): a mode-changing `MoveInput`, an
+    /// `AttackStart` or an `AttackStop`. Only the pause after fire ends; a main cast still casting
+    /// keeps pausing swings.
+    pub(in crate::zone) fn end_action(&mut self) {
+        self.action_until = 0;
+    }
+
     /// A cast of `skill` is waiting in either slot (SKS-031 step 5).
     pub(super) fn pending(&self, skill: u32) -> bool {
         self.main.is_some_and(|cast| cast.input.skill == skill)

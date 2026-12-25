@@ -932,8 +932,11 @@ fn animate_step(front: &mut FrontRuntime, clock: &mut FrameLoop, actors: &mut [(
     front.advance_skill_landings();
 }
 
+/// T-SKC-06 (SKC-050, SKC-057): under `busy_through_action` an instant skill with a `cast_action` refuses a second
+/// main trigger and a target change until its action ends and accepts them after; a cast with a cast time stays
+/// busy to the end of its stretched action; a skill without a `cast_action` is not busy after its fire.
 #[test]
-fn t_skc_06_main_cast_locks_input_through_the_cast_action() {
+fn t_skc_06_main_cast_refuses_a_trigger_and_a_target_change_through_its_cast_action() {
     for (cast_time, cast_action) in [(0.0, Some("melee")), (0.5, Some("prepare")), (0.0, None)] {
         let script = world().on_send(request(1, 1, Some(OTHER)), [(1, fire(OWN, 8, 1, Some(1), 0.0))]);
         let (mut front, mut clock, log) =
@@ -967,12 +970,9 @@ fn t_skc_06_main_cast_locks_input_through_the_cast_action() {
         assert_eq!(casts(&log).len(), if locked { 1 } else { 2 });
         if locked {
             let start = front.world_controls().unwrap().mover.position;
-            key(&mut front, KeyCode::KeyW, true);
             key(&mut front, KeyCode::KeyZ, true);
             animate_step(&mut front, &mut clock, &mut actor);
-            key(&mut front, KeyCode::KeyW, false);
             key(&mut front, KeyCode::KeyZ, false);
-            assert_eq!(front.world_controls().unwrap().mover.position, start);
             assert!(front.world_target().is_none());
             for _ in 0..11 {
                 animate_step(&mut front, &mut clock, &mut actor);
@@ -992,58 +992,110 @@ fn t_skc_06_main_cast_locks_input_through_the_cast_action() {
     }
 }
 
-#[test]
-fn t_skc_06_auto_run_interrupts_before_fire_while_forward_is_locked() {
+/// A main skill (1) with a 1 s cast time, the `prepare` cast action and a caster effect, under
+/// `busy_through_action`; the server confirms its start at once.
+fn cast_time_session() -> (FrontRuntime, FrameLoop, Recording) {
     let script = world().on_send(request(1, 1, Some(OTHER)), [(0, start(OWN, 8, 1, Some(1), 1.0))]);
-    let (mut front, mut clock, log) =
-        movement_session_from(script, &source("busy_through_action=true"), |content| {
-            content.tables.insert(
-                "skills".into(),
-                table(
-                    "skills",
-                    vec![
-                        row(1)
-                            .with("cast_time", 1.0)
-                            .with("cast_action", "prepare")
-                            .with("cast_effect", 9u32)
-                            .with("cast_joints", vec![-1i16]),
-                    ],
-                ),
-            );
-        });
-    front.request_cast(1, Some(OTHER));
-    step_player(&mut front, &mut clock);
-    key(&mut front, KeyCode::KeyW, true);
-    step_player(&mut front, &mut clock);
-    assert!(front.world_controls().unwrap().mover.locks.casting);
-    assert_eq!(
-        front.world_controls().unwrap().mover.mode,
-        cs_world::movement::Mode::Stopped
-    );
-    key(&mut front, KeyCode::KeyE, true);
-    step_player(&mut front, &mut clock);
-    assert!(!front.world_controls().unwrap().mover.locks.casting);
-    assert!(front.world_controls().unwrap().mover.auto_run);
-    assert!(log.messages().iter().any(|entry| matches!(
-        entry.message,
-        ClientMessage::MoveInput {
-            mode: MoveMode::Walk | MoveMode::Run,
-            ..
+    movement_session_from(script, &source("busy_through_action=true"), |content| {
+        content.tables.insert(
+            "skills".into(),
+            table(
+                "skills",
+                vec![
+                    row(1)
+                        .with("cast_time", 1.0)
+                        .with("cast_action", "prepare")
+                        .with("cast_effect", 9u32)
+                        .with("cast_joints", vec![-1i16]),
+                ],
+            ),
+        );
+    })
+}
+
+fn moves(log: &Recording) -> usize {
+    log.messages()
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry.message,
+                ClientMessage::MoveInput {
+                    mode: MoveMode::Walk | MoveMode::Run,
+                    ..
+                }
+            )
+        })
+        .count()
+}
+
+/// T-SKC-06 (SKC-056, SKC-057, INP-088; Q-2289): pressing forward, or `auto_run`, before the fire of a cast with a
+/// cast time moves the player and interrupts the cast: no lock remains and it never fires.
+#[test]
+fn t_skc_06_forward_or_auto_run_before_fire_interrupts_a_cast_with_a_cast_time() {
+    for code in [KeyCode::KeyW, KeyCode::KeyE] {
+        let (mut front, mut clock, log) = cast_time_session();
+        front.request_cast(1, Some(OTHER));
+        step_player(&mut front, &mut clock);
+        step_player(&mut front, &mut clock);
+        assert!(front.world_controls().unwrap().mover.locks.casting);
+        assert_eq!(moves(&log), 0);
+        key(&mut front, code, true);
+        step_player(&mut front, &mut clock);
+        assert!(!front.world_controls().unwrap().mover.locks.casting, "{code:?}");
+        assert_ne!(
+            front.world_controls().unwrap().mover.mode,
+            cs_world::movement::Mode::Stopped,
+            "{code:?}"
+        );
+        assert_eq!(moves(&log), 1, "{code:?}");
+        let mut visuals = front.take_skill_visuals();
+        for _ in 0..22 {
+            step_player(&mut front, &mut clock);
+            visuals.extend(front.take_skill_visuals());
         }
-    )));
-    let mut visuals = front.take_skill_visuals();
-    for _ in 0..22 {
+        assert!(visuals.iter().any(|visual| matches!(
+            visual,
+            CastVisual::Stop {
+                flight_only: false,
+                ..
+            }
+        )));
+        assert!(!visuals.iter().any(|visual| matches!(visual, CastVisual::Fire(_))));
+    }
+}
+
+/// T-SKC-06 (SKC-057, INP-076; Q-2289): forward held since before the trigger of a cast with a cast time changes no
+/// state: the cast's stop stands, the cast stays locked and is not interrupted, and the key is no press after it.
+#[test]
+fn t_skc_06_forward_held_since_before_the_trigger_ends_nothing() {
+    let (mut front, mut clock, log) = cast_time_session();
+    key(&mut front, KeyCode::KeyW, true);
+    for _ in 0..4 {
+        step_player(&mut front, &mut clock);
+    }
+    let running = moves(&log);
+    assert!(running > 0);
+    front.request_cast(1, Some(OTHER));
+    let mut visuals = Vec::new();
+    for step in 0..15 {
         step_player(&mut front, &mut clock);
         visuals.extend(front.take_skill_visuals());
+        let controls = front.world_controls().unwrap();
+        assert!(controls.mover.locks.casting, "step {step}");
+        assert_eq!(
+            controls.mover.mode,
+            cs_world::movement::Mode::Stopped,
+            "step {step}"
+        );
     }
-    assert!(visuals.iter().any(|visual| matches!(
+    assert_eq!(moves(&log), running, "the held key sent no movement");
+    assert!(!visuals.iter().any(|visual| matches!(
         visual,
         CastVisual::Stop {
             flight_only: false,
             ..
         }
     )));
-    assert!(!visuals.iter().any(|visual| matches!(visual, CastVisual::Fire(_))));
 }
 
 #[test]
@@ -2339,11 +2391,20 @@ fn until_unlocked(front: &mut FrontRuntime, clock: &mut FrameLoop, actor: &mut [
     assert!(!locked(front), "the cast action's lock ended");
 }
 
-/// INP-076 step 5, INP-079, INP-088: under `busy_through_action`, a cast action that plays on the
-/// upper body while the player runs blocks movement commands, but releasing `move_forward` during
-/// it is a stop command, which no lock holds: the run stops at once and stays stopped after it.
+fn own_overlay(front: &FrontRuntime) -> Option<String> {
+    store(front)
+        .own_entity()?
+        .animation_layers()
+        .1
+        .map(|(name, _)| name.to_owned())
+}
+
+/// T-SKC-06 (SKC-057, INP-076 step 5, INP-079; Q-2289): under `busy_through_action`, `move_forward` held since
+/// before an instant skill's trigger ends nothing: its upper-body cast action plays on and keeps the cast lock while
+/// the player runs. Releasing it is a stop command that changes the movement state: on that frame the run stops,
+/// the action ends and the lock with it, and a second main trigger is accepted.
 #[test]
-fn inp_088_releasing_forward_during_a_cast_action_lock_stops_the_run() {
+fn t_skc_06_forward_held_from_before_the_trigger_ends_nothing_and_its_release_ends_the_action() {
     let (mut front, mut clock, log) = upper_strike_session(WorldScript::new(OWN), true);
     let rig = fixture_rig();
     let clips = strike_clips();
@@ -2352,23 +2413,190 @@ fn inp_088_releasing_forward_during_a_cast_action_lock_stops_the_run() {
     let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
     start_running(&mut front, &mut clock, &mut actor, RunDrive::Forward);
     cast_into_upper_lock(&mut front, &mut clock, &mut actor);
+    for step in 0..3 {
+        animate_step(&mut front, &mut clock, &mut actor);
+        assert!(locked(&front), "step {step}: the held key ends nothing");
+        assert!(actor[0].1.upper().is_some(), "step {step}");
+        assert_eq!(own_mode(&front), cs_world::movement::Mode::Run);
+    }
     let sent = log.messages().len();
     key(&mut front, KeyCode::KeyW, false);
     animate_step(&mut front, &mut clock, &mut actor);
-    assert!(locked(&front), "the release comes inside the lock");
+    assert!(!locked(&front), "the release ends the action on its frame");
+    assert_eq!(own_overlay(&front), None);
+    assert!(actor[0].1.upper().is_none());
     assert_eq!(own_mode(&front), cs_world::movement::Mode::Stopped);
     assert_eq!(move_stops(&log, sent).len(), 1);
-    until_unlocked(&mut front, &mut clock, &mut actor);
+    front.request_cast(1, None);
     animate_step(&mut front, &mut clock, &mut actor);
-    assert_eq!(own_mode(&front), cs_world::movement::Mode::Stopped);
-    assert_eq!(move_stops(&log, sent).len(), 1);
+    assert_eq!(casts(&log), [request(1, 1, None), request(2, 1, None)]);
 }
 
-/// INP-076, INP-082, INP-088 (Q-1573): with the left button pressed in the world (ignored under
-/// `move_forward`) and still held, a release of `move_forward` during a cast action's lock sends no
-/// stop, as INP-076 does not run while the button is held; once the lock ends, the hold steers.
+/// An instant main skill (1) whose `cast_action` is the `melee` clip (its hit event 0.2 s in), aimed at the
+/// monster, which the server fires and lands at once with 40 % hp left, under `busy_through_action`; skill 2 is
+/// another main skill.
+fn melee_chain_session() -> (FrontRuntime, FrameLoop, Recording) {
+    let landing = ServerMessage::SkillEffect {
+        cast: 8,
+        skill: 1,
+        caster: Some(OWN),
+        point: None,
+        blocked: false,
+        entries: vec![SkillHit {
+            target: OTHER,
+            result: SkillHitResult::Hit,
+            hp: -9,
+            mp: 0,
+            hp_pct: 40,
+        }],
+    };
+    let script = world().on_send(
+        request(1, 1, Some(OTHER)),
+        [(0, fire(OWN, 8, 1, Some(1), 0.0)), (0, landing)],
+    );
+    movement_session_from(script, &source("busy_through_action=true"), |content| {
+        npc_templates(content);
+        content.tables.insert(
+            "skills".into(),
+            table("skills", vec![row(1).with("cast_action", "melee"), row(2)]),
+        );
+    })
+}
+
+/// T-SKC-06 (SKC-057, SKC-054; Q-2289): pressing forward while an instant skill's cast action plays ends the action
+/// on that frame, before its hit event: the player runs, the lock is gone, the skill's damage, which waited for the
+/// hit event, shows at once, and a second main trigger is accepted.
 #[test]
-fn inp_088_releasing_forward_with_the_left_button_held_during_a_cast_action_lock_sends_no_stop() {
+fn t_skc_06_pressing_forward_ends_an_instant_cast_action_and_its_damage_still_shows() {
+    let (mut front, mut clock, log) = melee_chain_session();
+    let clips = fixture_clips();
+    let (skeleton, timeline) = fixture_rig();
+    let layers = Layers::default();
+    step_player(&mut front, &mut clock);
+    attach(&mut front, OWN, &clips);
+    let mut actor = [(
+        OWN,
+        Animation::new(&skeleton, &timeline, &clips, 0, &layers, SpeedLimits::default()).unwrap(),
+    )];
+    let hp = store(&front).get(OTHER).unwrap().hp_pct;
+    front.request_cast(1, Some(OTHER));
+    for _ in 0..2 {
+        animate_step(&mut front, &mut clock, &mut actor);
+    }
+    assert!(locked(&front));
+    assert_eq!(own_overlay(&front).as_deref(), Some("melee"));
+    assert_eq!(
+        store(&front).get(OTHER).unwrap().hp_pct,
+        hp,
+        "the landing waits for the hit event"
+    );
+    key(&mut front, KeyCode::KeyW, true);
+    animate_step(&mut front, &mut clock, &mut actor);
+    assert!(!locked(&front), "forward ends the action on its frame");
+    assert_eq!(own_overlay(&front), None);
+    assert_eq!(own_mode(&front), cs_world::movement::Mode::Run);
+    assert_eq!(
+        store(&front).get(OTHER).unwrap().hp_pct,
+        40,
+        "the damage shows at once"
+    );
+    front.request_cast(2, Some(OTHER));
+    animate_step(&mut front, &mut clock, &mut actor);
+    assert_eq!(
+        casts(&log),
+        [request(1, 1, Some(OTHER)), request(2, 2, Some(OTHER))]
+    );
+}
+
+fn press(front: &mut FrontRuntime, clock: &mut FrameLoop, actor: &mut [(u32, Animation<'_>)], code: KeyCode) {
+    key(front, code, true);
+    animate_step(front, clock, actor);
+    key(front, code, false);
+}
+
+/// T-SKC-06 (SKC-057, INP-063; Q-2289): under `busy_through_action`, switching auto-attack off while an instant
+/// skill's cast action plays ends the action on that frame, and so does switching it on against an attackable
+/// target, which turns auto-attack on; against a target out of reach the switch is refused and the action plays on.
+#[test]
+fn t_skc_06_auto_attack_off_or_on_against_an_attackable_target_ends_the_cast_action() {
+    for (case, distance) in [("off", 5.0), ("on", 0.2), ("on out of reach", 5.0)] {
+        let script = WorldScript::new(OWN)
+            .at(
+                0,
+                ServerMessage::SelfStats {
+                    hp: 100,
+                    hp_max: 100,
+                    mp: 100,
+                    mp_max: 100,
+                    experience: 0,
+                    hp_source: None,
+                    attack_interval: None,
+                    attack_reach: Some(1.0),
+                    attack_centre_limit: None,
+                    stats: vec![],
+                },
+            )
+            .at(0, target_spawn(OTHER, EntityKind::Monster, 0.0, distance, 2, 0));
+        let (mut front, mut clock, log) = upper_strike_session(script, true);
+        let rig = fixture_rig();
+        let clips = strike_clips();
+        let layers = upper_layers();
+        step_player(&mut front, &mut clock);
+        let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+        press(&mut front, &mut clock, &mut actor, KeyCode::KeyZ);
+        animate_step(&mut front, &mut clock, &mut actor);
+        assert_eq!(
+            front.world_target(),
+            Some(cs_client::front::pick::Selection::Entity(OTHER)),
+            "{case}"
+        );
+        if case == "off" {
+            press(&mut front, &mut clock, &mut actor, KeyCode::KeyR);
+            animate_step(&mut front, &mut clock, &mut actor);
+            assert!(front.world_auto_attack(), "{case}");
+        }
+        front.request_cast(1, None);
+        animate_step(&mut front, &mut clock, &mut actor);
+        assert!(locked(&front), "{case}");
+        assert_eq!(own_overlay(&front).as_deref(), Some("strike_fixture"), "{case}");
+        let sent = log.messages().len();
+        key(&mut front, KeyCode::KeyR, true);
+        animate_step(&mut front, &mut clock, &mut actor);
+        key(&mut front, KeyCode::KeyR, false);
+        let attack_starts = log
+            .messages()
+            .iter()
+            .skip(sent)
+            .filter(|entry| matches!(entry.message, ClientMessage::AttackStart { .. }))
+            .count();
+        match case {
+            "off" => {
+                assert!(!locked(&front), "{case}");
+                assert!(!front.world_auto_attack(), "{case}");
+                assert_eq!(own_overlay(&front), None, "{case}");
+            }
+            "on" => {
+                assert!(!locked(&front), "{case}");
+                assert!(front.world_auto_attack(), "{case}");
+                assert_eq!(attack_starts, 1, "{case}");
+                assert_ne!(own_overlay(&front).as_deref(), Some("strike_fixture"), "{case}");
+            }
+            _ => {
+                assert!(locked(&front), "{case}");
+                assert!(!front.world_auto_attack(), "{case}");
+                assert_eq!(attack_starts, 0, "{case}");
+                assert_eq!(own_overlay(&front).as_deref(), Some("strike_fixture"), "{case}");
+            }
+        }
+    }
+}
+
+/// INP-076, INP-082, INP-088 (Q-1573, Q-2289): with the left button pressed in the world (ignored under
+/// `move_forward`) and still held, a release of `move_forward` during a cast action sends no stop, as INP-076 does
+/// not run while the button is held; the hold steers at once, and as that leaves the player running, the action
+/// plays on.
+#[test]
+fn inp_088_releasing_forward_with_the_left_button_held_during_a_cast_action_steers_and_sends_no_stop() {
     let (mut front, mut clock, log) = upper_strike_session(WorldScript::new(OWN), true);
     let rig = fixture_rig();
     let clips = strike_clips();
@@ -2389,7 +2617,8 @@ fn inp_088_releasing_forward_with_the_left_button_held_during_a_cast_action_lock
     let sent = log.messages().len();
     key(&mut front, KeyCode::KeyW, false);
     animate_step(&mut front, &mut clock, &mut actor);
-    assert!(locked(&front), "the release comes inside the lock");
+    assert!(locked(&front), "steering on changes no movement state");
+    assert!(destination(&front).is_some(), "the hold steers at once");
     assert!(
         move_stops(&log, sent).is_empty(),
         "no stop while the button is held"
@@ -2397,7 +2626,7 @@ fn inp_088_releasing_forward_with_the_left_button_held_during_a_cast_action_lock
     assert_eq!(own_mode(&front), cs_world::movement::Mode::Run);
     until_unlocked(&mut front, &mut clock, &mut actor);
     animate_step(&mut front, &mut clock, &mut actor);
-    assert!(destination(&front).is_some(), "the hold steers after the lock");
+    assert!(destination(&front).is_some(), "the hold steers after the action");
     assert!(
         move_stops(&log, sent).is_empty(),
         "no stop while the button is held"
@@ -2405,9 +2634,8 @@ fn inp_088_releasing_forward_with_the_left_button_held_during_a_cast_action_lock
     assert_eq!(own_mode(&front), cs_world::movement::Mode::Run);
 }
 
-/// INP-076 steps 2 and 3, INP-088: `move_forward` held through a cast action's lock is still held
-/// when it ends, not pressed again: in a click-to-move view it does not cancel auto-attack, and
-/// pressing it during the lock does not run the player.
+/// INP-076 steps 2 and 3, SKC-057: `move_forward` held through a cast action is still held when it
+/// ends, not pressed again: in a click-to-move view it does not cancel auto-attack.
 #[test]
 fn inp_088_forward_held_through_a_cast_action_lock_keeps_auto_attack() {
     let script = WorldScript::new(OWN).at(0, target_spawn(OTHER, EntityKind::Monster, 30.0, 30.0, 2, 0));
@@ -2454,11 +2682,11 @@ fn inp_088_forward_held_through_a_cast_action_lock_keeps_auto_attack() {
     assert_eq!(own_mode(&front), cs_world::movement::Mode::Run);
 }
 
-/// INP-082, INP-088: click-to-move is a movement command, so under a cast action's lock steering
-/// leaves the destination where it was; the left button still held when the lock ends steers
-/// again from that frame, to the cursor's new point.
+/// INP-082, INP-088 (Q-2289): click-to-move is a movement command, which the own skill action does
+/// not lock: steering follows the cursor to its new point during a cast action, and as it leaves the
+/// player running, the action plays on.
 #[test]
-fn inp_088_mouse_steering_resumes_toward_the_cursor_when_a_cast_action_lock_ends() {
+fn inp_088_mouse_steering_follows_the_cursor_during_a_cast_action() {
     let (mut front, mut clock, _) = upper_strike_session(WorldScript::new(OWN), true);
     let rig = fixture_rig();
     let clips = strike_clips();
@@ -2471,16 +2699,38 @@ fn inp_088_mouse_steering_resumes_toward_the_cursor_when_a_cast_action_lock_ends
     cast_into_upper_lock(&mut front, &mut clock, &mut actor);
     front.queue_input(InputEvent::CursorMoved(FAR_CURSOR));
     animate_step(&mut front, &mut clock, &mut actor);
-    assert!(locked(&front));
-    assert_eq!(destination(&front), Some(before), "the lock blocks steering");
-    until_unlocked(&mut front, &mut clock, &mut actor);
-    animate_step(&mut front, &mut clock, &mut actor);
-    let after = destination(&front).expect("steering resumes after the lock");
+    assert!(locked(&front), "steering changes no movement state");
+    let after = destination(&front).expect("steering goes on during the action");
     assert!(
         after.distance(before) > 1.0,
         "the destination follows the moved cursor: {before:?} -> {after:?}"
     );
     assert_eq!(own_mode(&front), cs_world::movement::Mode::Run);
+}
+
+/// SKC-057, INP-080 (Q-2289): a left press on open ground in a click-to-move view during a cast action is no
+/// object target (SKC-057) but moves the player: on that frame the run starts and the action ends.
+#[test]
+fn skc_057_a_ground_click_during_a_cast_action_moves_and_ends_it() {
+    let (mut front, mut clock, _) = upper_strike_session(WorldScript::new(OWN), true);
+    let rig = fixture_rig();
+    let clips = strike_clips();
+    let layers = upper_layers();
+    step_player(&mut front, &mut clock);
+    let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+    front.request_cast(1, None);
+    animate_step(&mut front, &mut clock, &mut actor);
+    assert!(locked(&front));
+    assert_eq!(own_mode(&front), cs_world::movement::Mode::Stopped);
+    front.queue_input(InputEvent::CursorMoved(STEER_CURSOR));
+    steer_button(&mut front, ButtonState::Pressed);
+    animate_step(&mut front, &mut clock, &mut actor);
+    assert!(front.world_controls().unwrap().mover.destination.is_some());
+    assert_eq!(own_mode(&front), cs_world::movement::Mode::Run);
+    assert!(!locked(&front), "the click ends the action on its frame");
+    assert_eq!(own_overlay(&front), None);
+    steer_button(&mut front, ButtonState::Released);
+    animate_step(&mut front, &mut clock, &mut actor);
 }
 
 /// ENT-050, SKC-050: a skill's cast action that has no upper-body clip is not started while the
@@ -2573,6 +2823,120 @@ fn ent_050_moving_ends_a_cast_action_on_the_main_controller() {
         clips.index_of("run").unwrap(),
         "starting to move ends the cast action on the main controller"
     );
+}
+
+/// Own swings predicted at a 0.5 s interval against a monster in reach, in the `behind` view: `attack` binds the
+/// half-second `strike` clip, `attack_moving` the same clip on the upper body; skill 1 is a main skill with a 1 s
+/// cast time and the `prepare` cast action, whose start the server confirms at once.
+fn swing_session() -> (FrontRuntime, FrameLoop, Recording) {
+    let stats = ServerMessage::SelfStats {
+        hp: 100,
+        hp_max: 100,
+        mp: 100,
+        mp_max: 100,
+        experience: 0,
+        hp_source: None,
+        attack_interval: Some(0.5),
+        attack_reach: Some(1.0),
+        attack_centre_limit: None,
+        stats: vec![],
+    };
+    let script = WorldScript::new(OWN)
+        .at(0, stats)
+        .at(0, target_spawn(OTHER, EntityKind::Monster, 0.0, 0.2, 2, 0))
+        .on_send(request(1, 1, Some(OTHER)), [(0, start(OWN, 8, 1, Some(1), 1.0))]);
+    let skills = table(
+        "skills",
+        vec![row(1).with("cast_time", 1.0).with("cast_action", "prepare")],
+    );
+    let source = source("busy_through_action=true")
+        .with(
+            cs_profile::MANIFEST_ID,
+            "name='cast-test'\nversion='1.0.0'\nprofile_api='3.0'\n[parts]\nvalues=['skills', 'entities']",
+        )
+        .with("profile/entities/entities.toml", "own_swing='predicted'")
+        .with(
+            cs_profile::engine::controls::CONTROLS_FILE,
+            "[camera]\nstart_view='behind'",
+        )
+        .with(
+            "profile/entities/bindings.toml",
+            "[[binding]]
+kind=['player']
+action='attack'
+clips=['strike']
+
+[[binding]]
+kind=['player']
+action='attack_moving'
+clips=['strike']
+upper=true",
+        );
+    movement_session_from(script, &source, |content| {
+        npc_templates(content);
+        content.tables.insert("skills".into(), skills);
+    })
+}
+
+/// T-ENT-07 (ENT-060, SKC-057; Q-2289): with auto-attack on against a target in reach, pressing back starts
+/// `attack_moving` on the upper body on that frame and releasing it starts `attack` on that frame; while a main
+/// cast is in progress no swing starts, though the interval passes.
+#[test]
+fn t_ent_07_q_2289_movement_commands_start_own_swings_on_their_frame_and_none_during_a_main_cast() {
+    let (mut front, mut clock, _) = swing_session();
+    let rig = fixture_rig();
+    let clips = ClipTable::new(vec![
+        Clip::new("idle", 0.0, 1.0),
+        Clip::new("run", 2.0, 62.0),
+        Clip::new("walk", 64.0, 84.0),
+        Clip::new("strike", 20.0, 35.0),
+        Clip::new("prepare", 64.0, 84.0),
+    ])
+    .unwrap();
+    let layers = upper_layers();
+    step_player(&mut front, &mut clock);
+    let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+    press(&mut front, &mut clock, &mut actor, KeyCode::KeyZ);
+    animate_step(&mut front, &mut clock, &mut actor);
+    press(&mut front, &mut clock, &mut actor, KeyCode::KeyR);
+    assert!(front.world_auto_attack());
+    assert_eq!(
+        own_overlay(&front).as_deref(),
+        Some("attack"),
+        "the interval's swing"
+    );
+    animate_step(&mut front, &mut clock, &mut actor);
+
+    key(&mut front, KeyCode::KeyS, true);
+    animate_step(&mut front, &mut clock, &mut actor);
+    assert_eq!(own_mode(&front), cs_world::movement::Mode::Back);
+    assert_eq!(
+        own_overlay(&front).as_deref(),
+        Some("attack_moving"),
+        "on the press frame"
+    );
+    assert!(actor[0].1.upper().is_some());
+    key(&mut front, KeyCode::KeyS, false);
+    animate_step(&mut front, &mut clock, &mut actor);
+    assert_eq!(own_mode(&front), cs_world::movement::Mode::Stopped);
+    assert_eq!(
+        own_overlay(&front).as_deref(),
+        Some("attack"),
+        "on the release frame"
+    );
+    assert!(actor[0].1.upper().is_none());
+
+    front.request_cast(1, Some(OTHER));
+    for step in 0..15 {
+        animate_step(&mut front, &mut clock, &mut actor);
+        assert!(locked(&front), "step {step}");
+        assert_eq!(
+            own_overlay(&front).as_deref(),
+            Some("prepare"),
+            "step {step}: no swing during the cast"
+        );
+    }
+    assert!(front.world_auto_attack());
 }
 
 #[test]

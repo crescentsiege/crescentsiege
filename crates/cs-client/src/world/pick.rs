@@ -37,7 +37,10 @@ use cs_render::{shading::Mat4, world::objects::ZoneObjects};
 use cs_world::{
     character_runtime::lod,
     collision::Ray,
-    entities::{Entity, EntityId, EntityStore, Kind, Life, state},
+    entities::{
+        Entity, EntityId, EntityStore, Kind, Life, state,
+        strike::{OwnSwingFrame, SwingCommand},
+    },
     items::{ItemRows, resolve_rows},
     movement::{Mode as MoveMode, MovementWorld, Vec2, Vec3, facing},
 };
@@ -1078,6 +1081,18 @@ impl WorldEntities {
         }
     }
 
+    /// ENT-060 (Q-2289): auto-attack is on against the selected target and the own entity may swing at it: the
+    /// target is not a dying one kept selected (HUD-050), auto-attack is not the automatic skill's, and no lock
+    /// (a main cast among them, SKC-057) forbids attacking.
+    fn own_swing_armed(&self, controls: &WorldControls, rules: &Rules<'_>) -> bool {
+        self.targeting.attacking
+            && !controls.attack_locked()
+            && !rules.automatic_skill_attack(&self.store)
+            && self
+                .attack_target(rules)
+                .is_some_and(|entity| !kept_while_dying(&rules.content.profile, entity))
+    }
+
     fn update_attack(
         &mut self,
         controls: &mut WorldControls,
@@ -1205,10 +1220,29 @@ impl WorldEntities {
             }
         }
         if action("auto_attack") && !controls.mover.form.disables("auto_attack") {
+            let profile = &rules.content.profile;
             if self.targeting.attacking {
                 self.targeting.stop(&mut effects);
                 controls.stop_chase();
+                // SKC-057 (Q-2289): switching auto-attack off ends the own skill action.
+                self.end_own_skill_action(controls, profile, input.time.now);
             } else {
+                // SKC-057 (Q-2289): switching it on against an attackable target ends the own skill action first,
+                // so its cast lock does not refuse the switch.
+                let ends_action = controls.mover.locks.casting
+                    && self.attack_target(rules).is_some_and(|entity| {
+                        rules.combat_target(&self.store, entity, &self.targeting.party)
+                            && self.attackable(
+                                entity,
+                                controls,
+                                rules,
+                                self.attack_distance(entity, scene, rules),
+                                true,
+                            )
+                    });
+                if ends_action {
+                    self.end_own_skill_action(controls, profile, input.time.now);
+                }
                 self.attack(controls, rules, scene, input.time.now, &mut effects);
             }
         }
@@ -1286,7 +1320,7 @@ impl WorldEntities {
         effects: &mut Effects,
     ) {
         // Under the own skill action's lock too the press is handled (Q-1595): the selection is
-        // refused (SKC-057, INP-055), and the lock refuses the movement it asks for (INP-088).
+        // refused (SKC-057, INP-055), and the movement it asks for acts (INP-088, Q-2289).
         if click_move {
             // INP-060 handles the press: it times a hold's steering (INP-082), whether it lands
             // on a character, a corpse or open ground (`click` times that one again).
@@ -1349,10 +1383,12 @@ impl WorldEntities {
             return;
         }
         if controls.mover.locks.casting {
-            // No object target while casting (SKC-057); a corpse still opens (Q-1595).
+            // No object target while casting (SKC-057); a corpse still opens (Q-1595), and open ground takes the
+            // press to the movement it asks for (INP-080; no lock, Q-2289).
             self.select(None, effects);
-            self.loot(scene, rules, controls.mover.position, ray, effects);
-            effects.suppress_left = true;
+            if self.loot(scene, rules, controls.mover.position, ray, effects) {
+                effects.suppress_left = true;
+            }
             return;
         }
         self.targeting.stop(effects);
@@ -2188,6 +2224,10 @@ impl FrontRuntime {
         );
         input.mouse.left = left;
         self.input.frame = input;
+        if result.movement.is_some_and(|command| command.changed) {
+            // SKC-057 (Q-2289): a movement command that changed the movement state ends the own skill action.
+            entities.end_own_skill_action(controls, &self.content.profile, self.time.now);
+        }
         self.player.as_mut()?.sync_placement(controls, Some(entities));
         if result.cancel_auto_attack {
             entities.targeting.stop(&mut effects);
@@ -2208,9 +2248,19 @@ impl FrontRuntime {
             entities.attack(controls, &rules, scene, self.time.now, &mut effects);
         }
         let attackable = entities.update_attack(controls, &rules, scene, self.time.now, &mut effects);
-        if attackable {
-            entities.store.predict_own_swing(self.time.now);
-        }
+        // ENT-060 (Q-2289): the interval's swing, its repeats and the swings of forward, backward, click-to-move
+        // and stop commands; `auto_run` starts none.
+        let swing = OwnSwingFrame {
+            armed: entities.own_swing_armed(controls, &rules),
+            attackable,
+            command: result
+                .movement
+                .filter(|command| !command.auto_run)
+                .map(|command| SwingCommand {
+                    changed: command.changed,
+                }),
+        };
+        entities.update_own_swing(self.time.now, swing);
         let view = controls.camera.view();
         self.input.world.free_camera = controls.camera.is_free();
         controls.view_dirty |= view != old_view;

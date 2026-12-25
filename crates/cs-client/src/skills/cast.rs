@@ -113,6 +113,66 @@ impl Casts {
         })
     }
 
+    /// The main casts' presentation lock: tells the store which casters are casting (ENT-062) and returns whether
+    /// the own main cast holds the input lock (SKC-050, SKC-057).
+    pub(crate) fn refresh_lock(&self, store: &mut EntityStore, profile: &Profile) -> bool {
+        let own = store.own();
+        let active = self.main_locked(store, profile);
+        store.update_main_casts(
+            self.active
+                .values()
+                .filter(|cast| {
+                    cast.main
+                        && if Some(cast.caster) == own {
+                            active
+                        } else {
+                            matches!(cast.phase, Phase::Prepare | Phase::Fire)
+                        }
+                })
+                .map(|cast| cast.caster),
+        );
+        active
+    }
+
+    /// SKC-057 (Q-2289): with `skills.busy_through_action`, a movement command that changes the movement state, or
+    /// auto-attack switching off or on against an attackable target, ends the own main cast's `cast_action` at once
+    /// from its fire on, which for an instant cast is predicted at its trigger, so before its action's hit event
+    /// too. The overlay ends and the cast no longer counts as casting (SKC-050), so the base action or a swing
+    /// starts on this frame and a further main trigger is accepted; a landing waiting for the action's hit event
+    /// presents without waiting (SKC-054), and a `melee_strike` still to come presents now. The request, its
+    /// effect, projectiles and cooldown stand. A cast with a cast time before its fire is not ended here (SKC-056
+    /// interrupts it). Returns whether an action ended.
+    pub(crate) fn end_own_action(&mut self, store: &mut EntityStore, profile: &Profile, now: f64) -> bool {
+        if profile.bool("skills.busy_through_action") != Some(true) {
+            return false;
+        }
+        let own = store.own();
+        let mut ended = false;
+        for cast in self.active.values_mut() {
+            if Some(cast.caster) != own
+                || !cast.main
+                || !matches!(cast.phase, Phase::Fire | Phase::Landed)
+                || !cast.action_locked(store, profile)
+            {
+                continue;
+            }
+            let Some(serial) = cast.cast_overlay.take() else {
+                continue;
+            };
+            cast.overlay = cast.overlay.filter(|&overlay| overlay != serial);
+            let strike = cast.melee_target.filter(|_| {
+                store.skill_hit_pending(cast.caster, serial)
+                    && !store.skill_struck_at_hit(cast.caster, serial)
+            });
+            store.end_skill_action(cast.caster, serial);
+            if let Some(target) = strike {
+                store.present_cut_skill_strike(cast.caster, target, now);
+            }
+            ended = true;
+        }
+        ended
+    }
+
     pub(crate) fn preparing_main(&self, id: EntityId) -> bool {
         self.active
             .values()
@@ -832,26 +892,10 @@ impl FrontRuntime {
 
     fn update_skill_lock(&mut self) {
         let profile = &self.content.profile;
-        let active = self.world_entities.as_mut().is_some_and(|world| {
-            let own = world.store.own();
-            let active = world.skills.main_locked(&world.store, profile);
-            world.store.update_main_casts(
-                world
-                    .skills
-                    .active
-                    .values()
-                    .filter(|cast| {
-                        cast.main
-                            && if Some(cast.caster) == own {
-                                active
-                            } else {
-                                matches!(cast.phase, Phase::Prepare | Phase::Fire)
-                            }
-                    })
-                    .map(|cast| cast.caster),
-            );
-            active
-        });
+        let active = self
+            .world_entities
+            .as_mut()
+            .is_some_and(|world| world.skills.refresh_lock(&mut world.store, profile));
         self.set_main_cast_pending(active);
     }
 

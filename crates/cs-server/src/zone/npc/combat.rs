@@ -240,6 +240,13 @@ pub(in crate::zone) async fn request(player: EntityId, request: Request, ctx: &m
         ctx.respawn(player).await;
         return;
     }
+    if matches!(request, Request::AttackStart(_) | Request::AttackStop)
+        && let Some(resident) = ctx.residents.get_mut(&player)
+    {
+        // SKS-034 (Q-2289): either command ends the client's cast action, accepted or not, and the
+        // strike pause after a main fire with it.
+        resident.casts.end_action();
+    }
     let zone = ctx.map.server.id;
     let Some(resident) = ctx.residents.get(&player).filter(|r| !r.frozen && r.alive()) else {
         // WLD-032 limits combat requests to respawn while dead.

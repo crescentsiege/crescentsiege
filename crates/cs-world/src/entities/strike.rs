@@ -76,20 +76,93 @@ impl EntityStore {
     /// ENT-060: on a frame that passes the attackable test, a predicted swing starts once
     /// `attack_interval` has passed since the previous predicted swing, or at once without one, so
     /// switching auto-attack off and on or a target flickering at the reach or facing limit starts no
-    /// extra swing (Q-1560).
+    /// extra swing (Q-1560). A swing still playing then is not restarted (Q-2289). This is
+    /// [`Self::update_own_swing`] on an attackable frame without a movement command, with no chain kept.
     pub fn predict_own_swing(&mut self, now: f64) {
-        // Under prediction the swing timer is the last predicted swing's start.
-        if self.predicts_own_swing()
-            && self.own_swing_ready(now)
-            && let Some(own) = self.own.and_then(|id| self.records.get_mut(&id))
-            && own.life == Life::Alive
-        {
-            self.own_predicted_swing_at = Some(now);
-            own.overlay(
-                &mut self.bindings,
-                swing_request(own, AttackKind::Strike, None, true),
-            );
+        self.update_own_swing(
+            now,
+            &mut OwnSwingChain::default(),
+            OwnSwingFrame {
+                armed: true,
+                attackable: true,
+                command: None,
+            },
+        );
+    }
+
+    /// ENT-060 (Q-2289): the own entity's swings under `predicted` for one frame, before its animation.
+    /// - The interval's swing: on a frame where `attack_interval` has passed since the last one (or none came
+    ///   before), with the target attackable, a predicted swing starts; a swing still playing is not restarted but
+    ///   takes the interval's place. The target not attackable then ends the chain.
+    /// - Repeats: when the interval's swing ends while the entity is `stopped`, another starts on the next frame,
+    ///   and so on, until `armed` goes off, another action or a movement command takes over, or the target is not
+    ///   attackable when the interval has next passed.
+    /// - Moving swings: on a forward, backward, click-to-move or stop command, with the target attackable, a
+    ///   command that changed the movement state first ends the playing swing; then, when no swing plays,
+    ///   `attack_moving` starts while moving and `attack` after a stop. It does not repeat by itself.
+    ///
+    /// Repeats and moving swings are not predicted swings for the interval or INP-085 (`own_swing_ready`), send
+    /// nothing and present no strike of their own; an own `strike` result's pending strike resolves at the playing
+    /// swing's `hit0` (ENT-060). Nothing starts under `on_result`, before an interval is known, or while not
+    /// `armed`, which also ends the chain.
+    pub fn update_own_swing(&mut self, now: f64, chain: &mut OwnSwingChain, frame: OwnSwingFrame) {
+        let ready = self.own_swing_ready(now);
+        let predicts = self.predicts_own_swing();
+        let Some(own) = self
+            .own
+            .and_then(|id| self.records.get_mut(&id))
+            .filter(|own| predicts && frame.armed && own.life == Life::Alive)
+        else {
+            chain.repeat = None;
+            return;
+        };
+        if let Some(command) = frame.command.filter(|_| frame.attackable) {
+            if command.changed && playing_swing(own).is_some() {
+                own.anim.overlay = None;
+            }
+            if playing_swing(own).is_none()
+                && own
+                    .anim
+                    .overlay
+                    .as_ref()
+                    .is_none_or(|overlay| !overlay.cast() && !own.anim.posture_transition())
+            {
+                own.overlay(
+                    &mut self.bindings,
+                    swing_request(own, AttackKind::Strike, None, true),
+                );
+            }
         }
+        let current = own.anim.overlay.as_ref().map(|overlay| overlay.serial);
+        if chain.repeat.is_some() && chain.repeat != current {
+            chain.repeat = None;
+            if current.is_none() && own.motion.displayed.movement == Mode::Stopped {
+                chain.repeat = own.overlay(
+                    &mut self.bindings,
+                    swing_request(own, AttackKind::Strike, None, true),
+                );
+            }
+        }
+        if ready {
+            if frame.attackable {
+                // Under prediction the swing timer is the last predicted swing's start.
+                self.own_predicted_swing_at = Some(now);
+                chain.repeat = playing_swing(own).or_else(|| {
+                    own.overlay(
+                        &mut self.bindings,
+                        swing_request(own, AttackKind::Strike, None, true),
+                    )
+                });
+            } else {
+                chain.repeat = None;
+            }
+        }
+    }
+
+    /// SKC-054, SKC-057 (Q-2289): the player ended a `melee_strike` skill's action before its hit event: its strike
+    /// on `target` presents now, as the hit event would have.
+    pub fn present_cut_skill_strike(&mut self, attacker: EntityId, target: EntityId, now: f64) {
+        self.present_skill_strike(attacker, target, now);
     }
 
     pub fn mapped_action(&mut self, id: EntityId, action: u16, target: Option<EntityId>) {
@@ -424,6 +497,50 @@ impl EntityStore {
     pub fn drain_impacts(&mut self) -> impl Iterator<Item = Impact> + '_ {
         self.impacts.drain(..)
     }
+}
+
+/// ENT-060 (Q-2289): what a frame gives the own entity's swings ([`EntityStore::update_own_swing`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OwnSwingFrame {
+    /// Auto-attack is on against a target, and nothing forbids swinging: no main cast is in progress (SKC-050).
+    pub armed: bool,
+    /// The target passes the attackable test this frame (INP-063).
+    pub attackable: bool,
+    /// The player's forward, backward, click-to-move or stop command of this frame, if one was given.
+    pub command: Option<SwingCommand>,
+}
+
+/// A movement command as ENT-060's swings see it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwingCommand {
+    /// The command changed the movement state.
+    pub changed: bool,
+}
+
+/// The own entity's repeating swing (ENT-060, Q-2289), kept by the caller from frame to frame: the overlay of the
+/// interval's swing, which another follows when it ends while the entity is `stopped`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OwnSwingChain {
+    repeat: Option<u64>,
+}
+
+impl OwnSwingChain {
+    /// Whether a swing that repeats is playing.
+    pub fn repeating(&self) -> bool {
+        self.repeat.is_some()
+    }
+}
+
+/// The serial of the own swing playing on `entity`, unless starting or ending a movement ends it this frame
+/// (ENT-050).
+fn playing_swing(entity: &Entity) -> Option<u64> {
+    let overlay = entity.anim.overlay.as_ref()?;
+    let moving = entity.motion.displayed.movement != Mode::Stopped;
+    let (_, layer) = entity.animation_layers();
+    layer
+        .filter(|(name, _)| matches!(*name, "attack" | "attack_moving"))
+        .filter(|_| overlay.upper || !moving)
+        .map(|_| overlay.serial)
 }
 
 fn swing_request(attacker: &Entity, kind: AttackKind, period: Option<f32>, predicted: bool) -> Request {

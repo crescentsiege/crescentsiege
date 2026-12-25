@@ -216,6 +216,7 @@ impl Zone {
         let factor =
             resident.base_speed * resident.gm_speed * super::skills::factor(resident, "move_speed") as f32;
         resident.movement.set_factor(self.tick, now, factor, settings);
+        let previous_mode = resident.movement.mode();
         // Q-1560: which walkability test refused the report, for the correction's log line.
         let mut blocked = "not_walkable";
         let outcome = resident.movement.apply(
@@ -305,6 +306,10 @@ impl Zone {
                 return true;
             }
             movement::Outcome::Accepted => {}
+        }
+        if input.mode != previous_mode {
+            // SKS-034 (Q-2289): a new mode ends the client's cast action, and the strike pause with it.
+            resident.casts.end_action();
         }
 
         let stood =

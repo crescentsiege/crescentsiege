@@ -1099,6 +1099,81 @@ end
     }
 }
 
+/// How the client ends its cast action in [`t_sks_04_q_2289_a_new_mode_or_an_attack_command_ends_the_strike_pause`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ActionEnd {
+    NewMode,
+    SameMode,
+    AttackStart,
+    AttackStopThenStart,
+}
+
+/// T-SKS-04 (SKS-034, Q-2289): with `skills.busy_through_action` and a rule `action_time` of 1 s, a
+/// `MoveInput` that changes the mode 0.2 s after an instant main cast's fire ends the strike pause
+/// at once, and so do an `AttackStart` and an `AttackStop` followed by one; a `MoveInput` that repeats
+/// the mode does not. The strike interval (0.25 s) still paces the next swing.
+#[tokio::test]
+async fn t_sks_04_q_2289_a_new_mode_or_an_attack_command_ends_the_strike_pause() {
+    for end in [
+        ActionEnd::NewMode,
+        ActionEnd::SameMode,
+        ActionEnd::AttackStart,
+        ActionEnd::AttackStopThenStart,
+    ] {
+        let mut a = Arena::with_rules(
+            1,
+            false,
+            false,
+            false,
+            r#"
+rules.skill_timing = function(caster, skill)
+    return {cast_time = skill.cast_time, cooldown = skill.cooldown,
+            action_time = if skill.id == 31 then 1 else 0}
+end
+"#,
+            "busy_through_action = true",
+        )
+        .await;
+        a.command(Command::MoveNpc(a.npc, [7.0, 0.0, 4.0])).await;
+        a.caster.attack_start(a.npc).unwrap();
+        zone_barrier(&mut a.caster, a.npc, casting).await;
+        a.tick(1).await;
+        strike(&mut a).await;
+        a.caster.skill_cast(request(31, None, None)).unwrap();
+        let shot = fire(&mut a.caster, 31).await;
+        effect(&mut a.caster, shot.cast).await;
+        a.tick(4).await;
+        zone_barrier(&mut a.caster, a.npc, own_strike(a.owner)).await;
+        // The caster has not moved since it was placed: its last mode is `stop`.
+        match end {
+            ActionEnd::NewMode => a
+                .caster
+                .move_input(input(ORIGIN, 1, MoveMode::Walk, None))
+                .unwrap(),
+            ActionEnd::SameMode => a
+                .caster
+                .move_input(input(ORIGIN, 1, MoveMode::Stop, None))
+                .unwrap(),
+            ActionEnd::AttackStart => a.caster.attack_start(a.npc).unwrap(),
+            ActionEnd::AttackStopThenStart => {
+                a.caster.attack_stop().unwrap();
+                a.caster.attack_start(a.npc).unwrap();
+            }
+        }
+        zone_barrier(&mut a.caster, a.npc, own_strike(a.owner)).await;
+        // The interval falls due 5 ticks after the last swing, which came on the fire's tick.
+        a.tick(1).await;
+        if end == ActionEnd::SameMode {
+            zone_barrier(&mut a.caster, a.npc, own_strike(a.owner)).await;
+            a.tick(14).await;
+            zone_barrier(&mut a.caster, a.npc, own_strike(a.owner)).await;
+            a.tick(1).await;
+        }
+        strike(&mut a).await;
+        a.server.shutdown().await.unwrap();
+    }
+}
+
 /// T-SKS-04 (SKS-031 step 5, Q-1262): a background skill sent while a `locks_background` skill is
 /// waiting, and again during its cooldown, is refused `cooldown`; a main skill is not; the lock ends
 /// with the cooldown, and a background skill without the flag locks nothing.
