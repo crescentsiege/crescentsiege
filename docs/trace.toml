@@ -13694,10 +13694,14 @@ implemented = [
     "crates/cs-client/src/items/npc/shop.rs::refresh",
     "crates/cs-client/src/items/npc/interaction.rs::npc_item_key",
     "crates/cs-client/src/items/npc/interaction.rs::page_wheel",
+    "crates/cs-client/src/items/npc/shop.rs::show_shop_title", # Q-2284
+    "crates/cs-client/src/m13/mall.rs::observe_mall",
 ]
 tested = [
     "cs-client/tests/world_session/item_windows/npc_windows.rs::t_iwn_08_menu_shop_and_repair",
     "cs-client/tests/world_session/item_windows/npc_windows.rs::t_iwn_08_profiled_shop_paging_right_click_and_count_failures",
+    "cs-client/tests/world_session/item_windows/npc_windows.rs::t_iwn_08_q2284_the_shop_shows_one_title_picture",
+    "cs-client/tests/world_session/item_windows/merchants.rs::t_iwn_08_q2284_the_mall_shows_only_the_title_row_without_shops",
 ]
 
 [id."IWN-063"]

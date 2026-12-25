@@ -175,6 +175,10 @@ impl InventoryPreview {
     }
 }
 
+/// IWN-062 (Q-2284): the shop window's title pictures, `[{ control, shops }]`; `shops` lists `[first, last]` shop ID
+/// ranges, ends included, absent = every shop.
+pub const SHOP_TITLES: &str = "iwn.shop.titles";
+
 pub fn register_profile(schema: &mut ProfileSchema) -> Result<(), RegisterError> {
     register_scalars(schema)?;
     let positive = V::float(f64::from(f32::from_bits(1)), f32::MAX.into());
@@ -290,6 +294,17 @@ pub fn register_profile(schema: &mut ProfileSchema) -> Result<(), RegisterError>
             vec!["inventory", "skills"].into(),
         ),
         ("iwn.shop.sell_confirm", CONDITION, "false".into()),
+        (
+            SHOP_TITLES,
+            array(
+                record(
+                    &[("control", V::string(255))],
+                    &[("shops", array(V::list(U32, 2, 2), 16))],
+                ),
+                8,
+            ),
+            EMPTY,
+        ),
         (
             "iwn.hotkey.accept",
             CONDITION,

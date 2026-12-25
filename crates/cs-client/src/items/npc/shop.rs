@@ -188,6 +188,9 @@ impl Shop {
                     effects.extend(self.cancel(core, ui));
                 }
                 core.set_shop_icons(icons);
+                if let Some(window) = ui.window_mut(id) {
+                    show_shop_title(data.profile, &mut window.tree, Some(*shop));
+                }
                 self.session = Some(session);
                 if !same {
                     if let Some(skills) = ui.named_window("skills") {
@@ -838,6 +841,57 @@ fn sell_message(
             total,
         },
     ))
+}
+
+/// IWN-062 (Q-2284): `iwn.shop.titles` shows one title picture: the control of the first row whose `shops` holds
+/// `shop`, every other row's control hidden. An empty `shops` never matches; a row without `shops` matches every shop
+/// and is the only kind a window without a shop ID (`None`, the mall) matches.
+pub(crate) fn show_shop_title(
+    profile: &cs_profile::Profile,
+    tree: &mut cs_ui::tree::UiTree,
+    shop: Option<u32>,
+) {
+    use cs_profile::ProfileValue;
+    let Some(ProfileValue::List(rows)) = profile.get(cs_profile::engine::items_ui::SHOP_TITLES) else {
+        return;
+    };
+    let rows: Vec<_> = rows
+        .iter()
+        .filter_map(|row| match row {
+            ProfileValue::Record(row) => match row.get("control") {
+                Some(ProfileValue::Str(control)) => Some((control.as_str(), row.get("shops"))),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    let holds = |shops: Option<&ProfileValue>| match shops {
+        None | Some(ProfileValue::Unset) => true,
+        Some(ProfileValue::List(ranges)) => shop.is_some_and(|shop| {
+            ranges.iter().any(|range| match range {
+                ProfileValue::List(ends) => match ends.as_slice() {
+                    [ProfileValue::Int(first), ProfileValue::Int(last)] => {
+                        (*first..=*last).contains(&i64::from(shop))
+                    }
+                    _ => false,
+                },
+                _ => false,
+            })
+        }),
+        _ => false,
+    };
+    let shown = rows
+        .iter()
+        .find(|(_, shops)| holds(*shops))
+        .map(|(control, _)| *control);
+    for (control, _) in &rows {
+        if let Some(node) = tree.find(control.split('/')) {
+            tree.set_hidden(node, true);
+        }
+    }
+    if let Some(node) = shown.and_then(|control| tree.find(control.split('/'))) {
+        tree.set_hidden(node, false);
+    }
 }
 
 #[cfg(test)]

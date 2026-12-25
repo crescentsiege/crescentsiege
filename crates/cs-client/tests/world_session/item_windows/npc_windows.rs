@@ -1189,6 +1189,74 @@ fn shared_id_shop(content: &mut FrontContent) {
     );
 }
 
+// T-IWN-08, IWN-062 (Q-2284): with three `iwn.shop.titles` rows (a range, an empty `shops`, none), a shop in the
+// range shows only the first control and any other shop only the third; the empty row's control stays hidden.
+#[test]
+fn t_iwn_08_q2284_the_shop_shows_one_title_picture() {
+    let opening = |shop| ServerMessage::ShopOpen {
+        npc: NPC,
+        shop,
+        currency: 0,
+        tax_percent: 0,
+        grant: None,
+        pages: 1,
+        page_size: 2,
+        entries: vec![],
+    };
+    let script = WorldScript::new(OWN)
+        .on_send(ClientMessage::Emote { action: 0 }, [(0, opening(122_005))])
+        .on_send(ClientMessage::Emote { action: 1 }, [(0, opening(3))]);
+    let shape = |content: &mut FrontContent| {
+        let image = "kind='image'";
+        let children: String = [
+            ("btn_close", "[150,5,178,23]", "kind='button'"),
+            ("title_smith", "[5,5,80,23]", image),
+            ("title_inn", "[5,5,80,23]", image),
+            ("title_store", "[5,5,80,23]", image),
+        ]
+        .iter()
+        .map(|&(id, rect, kind)| node("root.children", id, rect, kind))
+        .collect();
+        content.layouts.insert(
+            "ui/shop-test.cslayout".into(),
+            layout_source("[0,0,180,140]", &children),
+        );
+    };
+    let (mut front, mut clock, _log) = start_shaped(
+        script,
+        false,
+        r#"
+[iwn.shop]
+titles = [
+    { control = 'title_smith', shops = [[122000, 122999], [222000, 222999]] },
+    { control = 'title_inn', shops = [] },
+    { control = 'title_store' },
+]
+"#,
+        "0.05",
+        shape,
+    );
+    let titles = |front: &FrontRuntime| {
+        let tree = window_tree(front, "shop");
+        ["title_smith", "title_inn", "title_store"]
+            .map(|id| !tree.node(tree.find([id]).unwrap()).unwrap().hidden)
+    };
+    fired(&mut front, &mut clock, 0);
+    assert!(shown(&front, "shop"));
+    assert_eq!(
+        titles(&front),
+        [true, false, false],
+        "shop 122005 is in the first row's range"
+    );
+    fired(&mut front, &mut clock, 1);
+    assert!(shown(&front, "shop"));
+    assert_eq!(
+        titles(&front),
+        [false, false, true],
+        "shop 3 takes the row without shops"
+    );
+}
+
 fn root_child(front: &FrontRuntime, window: &str, index: usize) -> cs_ui::NodeId {
     let tree = window_tree(front, window);
     *tree

@@ -4,6 +4,8 @@ pub(super) mod controls;
 pub(crate) mod interaction;
 mod shop;
 
+pub(crate) use shop::show_shop_title;
+
 use cs_formats::{
     layout::NodeKind,
     table::{RowRef, Value as Column},

@@ -71,6 +71,10 @@ notice_colour = 0xFFFFFFFF
 sell_confirm = "stack_max = 1 & durability_max > 0"
 right_click_buy = false
 right_click_sell = true
+titles = [
+    { control = "title_smith", shops = [[122000, 122999], [222000, 222999]] },
+    { control = "title_store" },
+]
 
 [iwn.storage]
 right_click_move = true

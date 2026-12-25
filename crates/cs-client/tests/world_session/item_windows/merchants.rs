@@ -1306,6 +1306,54 @@ fn t_mch_08_submenus_back_refusal_and_granted_shop() {
     assert_eq!(value(&front, "item_info", "string_1"), "Grant Timed (2)");
 }
 
+// T-IWN-08, IWN-062 (Q-2284): the mall shows the shop layout without a shop ID, so of three `iwn.shop.titles` rows (a
+// range, an empty `shops`, none) only the third's control shows.
+#[test]
+fn t_iwn_08_q2284_the_mall_shows_only_the_title_row_without_shops() {
+    let script = on(
+        WorldScript::new(OWN),
+        ClientMessage::MallRequest { seq: 0 },
+        vec![
+            ServerMessage::MallOpen {
+                balance: 4_000,
+                offers: vec![],
+            },
+            ack(0, ItemCode::Ok),
+        ],
+    );
+    let mut source = source(false);
+    let asset = format!("ui/merchant/{MALL}.cslayout");
+    let mut mall = layout::read(&source.read(&asset, 1 << 20).unwrap()).unwrap();
+    let close = mall
+        .root
+        .children
+        .iter()
+        .find(|node| node.id == "btn_close")
+        .unwrap()
+        .clone();
+    for id in ["title_smith", "title_inn", "title_store"] {
+        let mut title = close.clone();
+        title.id = id.into();
+        mall.root.children.push(title);
+    }
+    source.insert(asset, layout::write(&mall).unwrap());
+    source.insert(
+        "profile/ui/items.toml",
+        format!(
+            "{ITEMS}\n[iwn.shop]\ntitles = [{{ control = 'title_smith', shops = [[122000, 122999]] }}, \
+             {{ control = 'title_inn', shops = [] }}, {{ control = 'title_store' }}]\n"
+        ),
+    );
+    let (mut front, mut clock, _recording) = start_with_source(script, &source);
+    task(&mut front, &mut clock, "btn_01");
+    answer(&mut front, &mut clock, BoxAnswer::Yes);
+    assert!(shown(&front, MALL));
+    let tree = window_tree(&front, MALL);
+    let titles = ["title_smith", "title_inn", "title_store"]
+        .map(|id| !tree.node(tree.find([id]).unwrap()).unwrap().hidden);
+    assert_eq!(titles, [false, false, true]);
+}
+
 #[test]
 fn t_mch_09_question_override_sparse_pages_and_truncated_location() {
     let script = on(

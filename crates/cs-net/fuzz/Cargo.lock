@@ -71,7 +71,7 @@ checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
 name = "cs-net"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "base64",
  "cs-platform",
@@ -100,7 +100,7 @@ dependencies = [
 
 [[package]]
 name = "cs-platform"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "directories",
  "libc",
@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "cs-proto"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "serde",
  "thiserror",

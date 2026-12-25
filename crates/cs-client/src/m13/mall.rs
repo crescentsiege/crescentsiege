@@ -119,6 +119,10 @@ impl Merchants {
                 self.mall.page = 0;
                 self.mall.balance = *balance;
                 self.mall.offers.clone_from(offers);
+                // IWN-062 (Q-2284): the mall has no shop ID, so only a title row without `shops` shows.
+                if let Some(tree) = ui.windows.window_mut(window).map(|window| &mut window.tree) {
+                    crate::items::npc::show_shop_title(ui.data.profile, tree, None);
+                }
                 ui.windows.show(window, false);
             }
             ServerMessage::MallBalance { balance } => self.mall.balance = *balance,
