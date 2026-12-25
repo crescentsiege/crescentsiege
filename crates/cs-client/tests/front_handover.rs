@@ -168,6 +168,17 @@ impl Driver {
 
     /// [`Self::new`] with F3's wait in loading contexts, `engine.loading_wait_ms` (ENG-070).
     fn with_loading_wait(mode: &str, answers: &str, version_source: &str, loading_wait: Duration) -> Self {
+        Self::with_extra(mode, answers, version_source, loading_wait, |_| {})
+    }
+
+    /// [`Self::with_loading_wait`] with `extra` applied to the source last.
+    fn with_extra(
+        mode: &str,
+        answers: &str,
+        version_source: &str,
+        loading_wait: Duration,
+        extra: impl FnOnce(&mut MemorySource),
+    ) -> Self {
         let mut source = fixture::source(false, false).unwrap();
         let scene =
             cs_profile::ProfileSource::read(&source, "profile/front/scenes/fixture.toml", 4096).unwrap();
@@ -186,14 +197,24 @@ impl Driver {
             "{}\n[select]\nhandover = '{mode}'\n[loading]\nversion_source = '{version_source}'\nversion_value = 'fixture'\nversion_position = [17, 21]",
             fixture::FRONT,
         ));
-        Self::build(source, answers, true, loading_wait)
+        Self::build_with(source, answers, true, loading_wait, extra)
     }
 
     fn from_source_with_exit_menu(source: MemorySource, answers: &str, exit_menu: bool) -> Self {
         Self::build(source, answers, exit_menu, Duration::ZERO)
     }
 
-    fn build(mut source: MemorySource, answers: &str, exit_menu: bool, loading_wait: Duration) -> Self {
+    fn build(source: MemorySource, answers: &str, exit_menu: bool, loading_wait: Duration) -> Self {
+        Self::build_with(source, answers, exit_menu, loading_wait, |_| {})
+    }
+
+    fn build_with(
+        mut source: MemorySource,
+        answers: &str,
+        exit_menu: bool,
+        loading_wait: Duration,
+        extra: impl FnOnce(&mut MemorySource),
+    ) -> Self {
         source.insert(
             cs_profile::MANIFEST_ID,
             "name = 'test-front'\nversion = '1.0.0'\nprofile_api = '3.0'\n[parts]\nvalues = ['hud']",
@@ -270,6 +291,7 @@ impl Driver {
                 .bytes()
                 .to_vec(),
         );
+        extra(&mut source);
         let profile = Profile::load(&source, &schema, &tables).unwrap();
         let stub = fixture::stub(CHARACTERS, answers);
         let port = StubConfig::parse(stub.as_bytes())
@@ -952,6 +974,153 @@ fn eng_067_the_zone_entry_loading_screen_waits_at_phase_effects_for_the_effect_p
             driver.sent(ClientMessage::ZoneReady { zone: 14 }),
             1,
             "{outcome:?}"
+        );
+    }
+}
+
+/// The texture of the world-entry window in [`hud_driver`]'s fixture.
+const HUD_TEXTURE: &str = "ui/fixture_hud_frame.dxt";
+
+/// [`loading_driver`] with an `hp_bar` window, one of those world entry shows, whose layout draws [`HUD_TEXTURE`].
+fn hud_driver() -> Driver {
+    let mut driver = Driver::with_extra(
+        "clip_end",
+        "[answers.zone_ready]\ndelay = 8",
+        "build",
+        Duration::ZERO,
+        |source| {
+            let windows = String::from_utf8(
+                cs_profile::ProfileSource::read(source, "profile/ui/windows.toml", 1 << 16).unwrap(),
+            )
+            .unwrap();
+            source.insert(
+                "profile/ui/windows.toml",
+                format!("{windows}\n[hp_bar]\nlayout = \"ui/hud-fixture.cslayout\"\n"),
+            );
+            source.insert(
+                "ui/hud-fixture.cslayout",
+                format!(
+                    "format = 1\ndesign_size = [1024, 768]\n[root]\nkind = 'window'\nrect = [10, 10, 110, 60]\n\
+                     [[root.children]]\nkind = 'image'\nid = 'frame'\ntexture = '{HUD_TEXTURE}'\nuv = [0, 0, 1, 1]\n\
+                     rect = [0, 0, 100, 50]\n"
+                ),
+            );
+        },
+    );
+    driver.login();
+    driver.action(ScreenAction::SelectStart);
+    driver.until(|front| front.screen() == Screen::Loading);
+    driver
+}
+
+#[cfg(feature = "gpu")]
+/// The draw list's UI pass over black, its textures one white texel each when `ready` holds for them and pending
+/// (TEX-014's mid-grey placeholder) otherwise, as RGBA pixels.
+fn ui_pass(list: &UiDrawList, size: [u32; 2], ready: impl Fn(&str) -> bool) -> Vec<[u8; 4]> {
+    use cs_render::{OffscreenTarget, RenderOptions, ui::UiRenderer, ui::UiTextureView, wgpu};
+
+    let gpu = cs_render::GpuDevice::headless().unwrap();
+    let options = RenderOptions::default();
+    let extent = wgpu::Extent3d {
+        width: 1,
+        height: 1,
+        depth_or_array_layers: 1,
+    };
+    let texture = gpu.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("white"),
+        size: extent,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: options
+            .color_pipeline
+            .color_texture_format(wgpu::TextureFormat::Rgba8Unorm),
+        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    gpu.queue().write_texture(
+        texture.as_image_copy(),
+        &[255; 4],
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4),
+            rows_per_image: Some(1),
+        },
+        extent,
+    );
+    let white = texture.create_view(&Default::default());
+    let size = cs_platform::window::PixelSize {
+        width: size[0],
+        height: size[1],
+    };
+    let mut ui = UiRenderer::new(&gpu, options).unwrap();
+    let prepared = ui
+        .prepare_with_textures(size, list, |id| {
+            if ready(id) {
+                UiTextureView::View(white.clone())
+            } else {
+                UiTextureView::Pending
+            }
+        })
+        .unwrap();
+    let mut output = OffscreenTarget::with_device(&gpu, size, options).unwrap();
+    output
+        .render_with_ui(cs_render::Color::BLACK, |_| {}, &prepared)
+        .unwrap();
+    output.read_back().unwrap().rgba.as_chunks::<4>().0.to_vec()
+}
+
+/// ENG-067 (Q-2279): on the first loading screen after `EnterWorld` the front hands the host, once, the textures the
+/// windows open when the world first shows draw; held `blocking`, they keep the screen at phase `effects` and the
+/// world from showing until each is ready, so the first world frame draws no texture placeholder (128, 128, 128) in
+/// its UI pass.
+#[test]
+fn eng_067_q2279_the_first_world_frame_draws_the_hud_with_its_textures_loaded() {
+    let mut driver = hud_driver();
+    let textures = driver.front.take_world_window_textures();
+    assert!(textures.iter().any(|id| id == HUD_TEXTURE), "{textures:?}");
+    assert!(
+        driver.front.take_world_window_textures().is_empty(),
+        "handed over once"
+    );
+    let held: Vec<_> = textures.iter().map(|_| HeldLoad::default()).collect();
+    driver
+        .front
+        .wait_for_world_windows(held.iter().map(|load| (load.clone(), 1)));
+    for _ in 0..40 {
+        driver.frame();
+    }
+    assert_eq!(
+        driver.front.screen(),
+        Screen::Loading,
+        "the world waits for its windows' textures"
+    );
+    assert_eq!(driver.front.state().loading.unwrap().phase, LoadingPhase::Effects);
+    assert_eq!(driver.sent(ClientMessage::ZoneReady { zone: 14 }), 0);
+
+    for load in &held {
+        *load.0.lock().unwrap() = Some(LoadState::Ready);
+    }
+    driver.until(|front| front.screen() == Screen::World);
+    let mut list = UiDrawList::default();
+    driver.front.draw_ui(&mut list);
+    assert!(
+        list.quads
+            .iter()
+            .any(|quad| quad.texture.asset_id() == Some(HUD_TEXTURE)),
+        "the HUD window draws"
+    );
+    // The UI pass itself, with the textures held as the host holds them.
+    #[cfg(feature = "gpu")]
+    {
+        let size = driver.front.ui.windows.viewport();
+        let pixels = ui_pass(&list, size, |id| textures.iter().any(|ready| ready == id));
+        assert!(pixels.contains(&[255, 255, 255, 255]), "the HUD texture shows");
+        assert!(
+            !pixels
+                .iter()
+                .any(|pixel| pixel[..3].iter().all(|&channel| channel.abs_diff(128) <= 1)),
+            "a texture placeholder shows"
         );
     }
 }

@@ -266,6 +266,10 @@ impl FrontRuntime {
         self.login.panel = show;
         if let Some(window) = self.ui.windows.named_window("login") {
             self.hide_role(window, "panel", !show);
+            // GST-052B: the classic login's copyright line shows from the login on, while the account panel is hidden.
+            if cs_profile::engine::front::login_classic(&self.content.profile) {
+                self.hide_role(window, cs_profile::engine::front::RIGHTS, show);
+            }
             let account = self.control(window, "account");
             if show {
                 let name = self
@@ -423,6 +427,7 @@ impl FrontRuntime {
 
     pub(in crate::front) fn tick_login(&mut self) {
         self.tick_login_scene();
+        self.tick_classic_slide();
         let timeout = self.content.profile.float("front.login.timeout").unwrap_or(600.0);
         if !self.login.timed_out && timeout > 0.0 && self.time.now - self.entered >= timeout {
             self.login.timed_out = true;
@@ -645,6 +650,10 @@ impl FrontRuntime {
                     credentials: (account, password),
                     registration,
                 });
+                // GST-052B: sending a login hides the classic account bar at once.
+                if cs_profile::engine::front::login_classic(&self.content.profile) {
+                    self.show_account(false);
+                }
                 self.connect_login();
             }
             LoginOptions => {

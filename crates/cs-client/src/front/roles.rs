@@ -380,6 +380,20 @@ impl FrontContent {
             .collect()
     }
 
+    /// ENG-067 (Q-2279): the textures the images of the registry window `name` name in its layouts, each nation's and
+    /// width variant's included.
+    pub(super) fn window_textures(&self, name: &str) -> Vec<&str> {
+        self.profile
+            .front_data()
+            .windows
+            .get(name)
+            .map(window_layout_assets)
+            .unwrap_or_default()
+            .into_iter()
+            .flat_map(|asset| self.layout_textures(asset))
+            .collect()
+    }
+
     pub(super) fn layout_textures(&self, asset: &str) -> impl Iterator<Item = &str> {
         let mut nodes = self
             .layouts

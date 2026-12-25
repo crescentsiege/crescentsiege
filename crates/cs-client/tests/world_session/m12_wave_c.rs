@@ -1128,6 +1128,86 @@ fn t_wkc_08_castle_administration_uses_acknowledged_rate_and_collection() {
     assert_eq!(requests(&record), [tariff, rate, collect]);
 }
 
+// MAP-210 (Q-2281), INP-078, WKC-10x: walking with `castle_tariff` and its rate box `castle_rate` open (both
+// `hide_on_move`) closes both and leaves nothing stuck: the administration window keeps the NPC, so no
+// `NpcWindowClose` goes out, and the tariff and its rate box open again, the tariff asked for again.
+#[test]
+fn map_210_q2281_walking_closes_the_tariff_and_its_rate_box_and_both_open_again() {
+    let tariff = siege(SiegeOp::Tariff, None, None);
+    let rates = || S::SiegeReply {
+        op: SiegeOp::Tariff,
+        code: WkcCode::Ok,
+        castle: 3,
+        clans: vec![],
+        applicants: 0,
+        chosen: 0,
+        fee: None,
+        schedule: vec![],
+        rates: vec![SiegeRate { town: 0, rate: 5 }],
+        collected: None,
+        own_listed: false,
+    };
+    let script = open(
+        siege_open(SiegeWindow::Administration, Some(50_060)),
+        WorldScript::new(OWN),
+    )
+    .on_send(tariff.clone(), [(0, rates())])
+    .on_send(tariff.clone(), [(0, rates())]);
+    let mut source = source("", None, false);
+    let mut bindings = source
+        .read(cs_profile::engine::controls::BINDINGS_FILE, 32768)
+        .unwrap_or_default();
+    bindings.extend_from_slice(b"\n[[bind]]\naction='move_forward'\nkeys=['KeyW']\n");
+    source.insert(cs_profile::engine::controls::BINDINGS_FILE, bindings);
+    let (mut front, mut clock, record) = movement_session_from(script, &source, |_| {});
+    for name in ["castle_tariff", "castle_rate"] {
+        let ui = &mut front.ui.windows;
+        let id = ui.named_window(name).unwrap();
+        ui.add_layout_style(id, cs_formats::layout::WindowStyle::HideOnMove);
+    }
+    let open_both = |front: &mut FrontRuntime, clock: &mut FrameLoop| {
+        click(front, clock, "castle_admin", "btn_taxchange");
+        assert!(shown(front, "castle_tariff"));
+        click(front, clock, "castle_tariff", "btn_town");
+        assert_eq!(text(front, "castle_rate_message", "text_warfareTax"), "Rate 5%");
+        click(front, clock, "castle_rate_message", "btn_alteration");
+        assert!(shown(front, "castle_rate"));
+        assert!(shown(front, "castle_tariff"));
+    };
+    push(&mut front, &mut clock, 77);
+    open_both(&mut front, &mut clock);
+    let position = front.world_player().unwrap().position;
+    for down in [true, false] {
+        crate::key(&mut front, KeyCode::KeyW, down);
+        crate::step_player(&mut front, &mut clock);
+    }
+    clock.run(&mut front);
+    assert_ne!(
+        front.world_player().unwrap().position,
+        position,
+        "the player walked"
+    );
+    assert!(!shown(&front, "castle_tariff"));
+    assert!(!shown(&front, "castle_rate"));
+    assert!(shown(&front, "castle_admin"));
+    let closes = |record: &WorldRecording| {
+        record
+            .requests()
+            .into_iter()
+            .filter(|row| {
+                matches!(
+                    row.request,
+                    WorldRequest::World(cs_client::session::messages::ClientMessage::NpcWindowClose { .. })
+                )
+            })
+            .count()
+    };
+    assert_eq!(closes(&record), 0);
+    open_both(&mut front, &mut clock);
+    assert_eq!(requests(&record), [tariff.clone(), tariff]);
+    assert_eq!(closes(&record), 0);
+}
+
 #[test]
 fn t_wkc_08_localized_ruler_commands_accept_valid_operands_and_keep_invalid_local() {
     let extra = r#"

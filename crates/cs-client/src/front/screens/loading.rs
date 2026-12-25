@@ -69,6 +69,8 @@ pub(in crate::front) struct ZoneLoading {
     /// Whether the zone set failed to load (ZON-091): the loading screen then stands still and never sends
     /// `ZoneReady`.
     failed: bool,
+    /// Whether the host was given the world windows' textures ([`FrontRuntime::take_world_window_textures`]).
+    world_windows_taken: bool,
 }
 
 impl FrontRuntime {
@@ -122,6 +124,7 @@ impl FrontRuntime {
             assets: Vec::new(),
             asset_requests: 0,
             failed: false,
+            world_windows_taken: false,
             display: LoadingDisplay {
                 window,
                 phase: LoadingPhase::Start,
@@ -178,6 +181,44 @@ impl FrontRuntime {
     /// fail zone entry: its rows then have no visual (ENG-056). Outside a loading screen nothing waits.
     pub fn wait_for_effect_preload<T: ZoneAsset + 'static>(&mut self, preload: T, size: u64) {
         self.wait_for_assets(LoadingPhase::Effects, [(preload, size)]);
+    }
+
+    /// ENG-067 (Q-2279): once, on the first loading screen after `EnterWorld`, the textures the windows open when the
+    /// world first shows draw: those the images of their layouts name, for world entry's window set (HUD-150's
+    /// minimap with it when it starts shown). Their layouts are the front end's, loaded at start-up. The host holds
+    /// each as `blocking` and passes it to [`Self::wait_for_world_windows`]. Empty on a later loading screen, outside
+    /// one and after the first call.
+    pub fn take_world_window_textures(&mut self) -> Vec<String> {
+        let Some(zone) = self
+            .zone_loading
+            .as_mut()
+            .filter(|zone| !zone.world_windows_taken)
+        else {
+            return Vec::new();
+        };
+        zone.world_windows_taken = true;
+        if self.hud.is_some() {
+            // A zone change: the world has shown already, and windows opened later keep the placeholder rule.
+            return Vec::new();
+        }
+        let profile = &self.content.profile;
+        let textures: std::collections::BTreeSet<&str> =
+            cs_profile::engine::hud::WindowRole::entry_set(profile, true)
+                .into_iter()
+                .flat_map(|role| self.content.window_textures(role.name()))
+                .collect();
+        textures.into_iter().map(str::to_owned).collect()
+    }
+
+    /// ENG-067 (Q-2279): makes the loading screen wait for the world windows' textures the host holds
+    /// ([`Self::take_world_window_textures`]): each a `blocking` request of phase `effects` (GST-153), weighted by
+    /// `size` (ENG-072), done once ready or failed (a failed one has its stand-in, ENG-056). Outside a loading screen
+    /// nothing waits.
+    pub fn wait_for_world_windows<T: ZoneAsset + 'static>(
+        &mut self,
+        textures: impl IntoIterator<Item = (T, u64)>,
+    ) {
+        self.wait_for_assets(LoadingPhase::Effects, textures);
     }
 
     fn wait_for_assets<T: ZoneAsset + 'static>(

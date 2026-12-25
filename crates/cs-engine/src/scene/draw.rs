@@ -11,6 +11,7 @@ use cs_render::character::shadow::{ShadowGround, ShadowSettings};
 use cs_render::passes::{ClassicFrame, ClassicRenderer, ClassicTarget, DrawKind, PreparedScene, ScenePass};
 use cs_render::shading::{Camera as RenderCamera, Fog, Light, LightKind, Scene};
 use cs_render::{GpuDevice, RenderOptions};
+use cs_world::effects::{EffectCamera, EffectSettings, GroundQuery, part::EffectFrame};
 use glam::{Mat4, Quat, Vec3};
 
 use crate::assets::{Assets, LOAD_TIMEOUT, Result, TextureGroup};
@@ -19,6 +20,7 @@ use crate::scene::camera::{Aabb, Camera};
 use crate::scene::character::{Character, CharacterDrawContext, CharacterFrameDraw, PoseRequest};
 use crate::scene::debug_draw::{DebugViews, LineDrawer, Lines};
 use crate::scene::geometry::{Geometry, MeshFrame};
+use crate::scene::world::WorldEffects;
 
 pub const CLEAR: wgpu::Color = wgpu::Color {
     r: 0.08,
@@ -262,7 +264,7 @@ impl SceneRenderer {
         view: &View,
         grid: i32,
     ) -> Result<PreparedScene> {
-        self.prepare_scene(size, assets, objects, view, grid, None)
+        self.prepare_scene(size, assets, objects, view, grid, None, None)
     }
 
     /// Prepare an object preview with the view's lights shared across the rendered parts.
@@ -273,9 +275,23 @@ impl SceneRenderer {
         objects: &mut [Object],
         view: &View,
     ) -> Result<PreparedScene> {
-        self.prepare_scene(size, assets, objects, view, 0, Some(&view.lights))
+        self.prepare_scene(size, assets, objects, view, 0, Some(&view.lights), None)
     }
 
+    /// [`Self::prepare_lit`], with the characters' weapon glows and attached effects drawn from `effects`, which holds
+    /// them, as the world draws them (GST-114A, Q-2278): seen from `camera`, the view's own, after its draws.
+    pub(crate) fn prepare_lit_with_effects(
+        &mut self,
+        size: PixelSize,
+        assets: &Assets,
+        objects: &mut [Object],
+        view: &View,
+        effects: CharacterEffects<'_>,
+    ) -> Result<PreparedScene> {
+        self.prepare_scene(size, assets, objects, view, 0, Some(&view.lights), Some(effects))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn prepare_scene(
         &mut self,
         size: PixelSize,
@@ -284,6 +300,7 @@ impl SceneRenderer {
         view: &View,
         grid: i32,
         lights: Option<&[Light]>,
+        effects: Option<CharacterEffects<'_>>,
     ) -> Result<PreparedScene> {
         if self.target.as_ref().is_none_or(|target| target.size() != size) {
             self.target = Some(self.classic.create_target(size)?);
@@ -301,6 +318,30 @@ impl SceneRenderer {
             grid_lines.grid(grid);
         }
         let draws = ObjectDraws::prepare(assets, &self.characters, objects, &view, &mut lines, None)?;
+        // The characters' attached effects and glows from where their host's update left them, as the world draws
+        // them: rebuilt for this camera, nothing advancing.
+        let effects = effects.map(|effects| {
+            let CharacterEffects {
+                effects,
+                camera,
+                settings,
+                ground,
+            } = effects;
+            let frame = EffectFrame {
+                camera: &camera,
+                ground,
+                detail: settings.detail,
+            };
+            let primitives = effects.character_primitives();
+            primitives.clear();
+            for object in objects.iter_mut() {
+                if let Preview::Character(character) = &mut object.preview {
+                    character.refresh_effects(frame);
+                    character.draw_effects(frame, settings, primitives);
+                }
+            }
+            effects.prepare_characters(&assets.gpu, false)
+        });
         let scene = Scene {
             camera: view.camera,
             ambient: view.ambient,
@@ -325,6 +366,9 @@ impl SceneRenderer {
             frame.use_premultiplied_alpha();
         }
         draws.submit(&mut frame, &view)?;
+        if let Some(effects) = effects {
+            effects.submit_other(&mut frame)?;
+        }
         let grid = grid_lines.upload(&assets.gpu);
         let lines = lines.upload(&assets.gpu);
         Ok(target.prepare(frame, view.clear, |stage, pass| match stage {
@@ -332,6 +376,34 @@ impl SceneRenderer {
             ScenePass::WorldUi => self.lines.draw(pass, &lines),
             _ => {}
         })?)
+    }
+}
+
+/// The effects a [`SceneRenderer`] draws with its characters ([`SceneRenderer::prepare_lit_with_effects`]): the
+/// effects holding the characters' glows and attached effects, the camera and settings they are drawn with, and the
+/// ground under them.
+pub(crate) struct CharacterEffects<'a> {
+    pub effects: &'a mut WorldEffects,
+    pub camera: EffectCamera,
+    pub settings: EffectSettings,
+    pub ground: &'a dyn GroundQuery,
+}
+
+impl CharacterEffects<'_> {
+    /// The effect camera of `view`'s camera, with `near` its near plane, for a target of `size`.
+    pub(crate) fn camera(view: &View, size: PixelSize, near: f32) -> EffectCamera {
+        let rotation = glam::Mat3::from_mat4(view.camera.view).transpose();
+        let direction = -rotation.z_axis;
+        EffectCamera {
+            eye: view.camera.eye,
+            look_at: view.camera.eye + direction,
+            direction,
+            rotation,
+            near,
+            far: view.camera.far,
+            vertical_fov: view.fov,
+            aspect: Some(size.width as f32 / size.height.max(1) as f32),
+        }
     }
 }
 

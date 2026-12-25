@@ -55,6 +55,7 @@ struct Follow {
     offset: i32,
     keep_height: bool,
     left: bool,
+    right: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -133,6 +134,7 @@ impl Chat {
                         offset: (f64::from(rule.offset) * scale).round() as i32,
                         keep_height: rule.keep_height,
                         left: rule.left,
+                        right: rule.right,
                     });
                     continue;
                 }
@@ -385,6 +387,8 @@ impl Chat {
                         .filter_map(|row| find(&row.control))
                         .collect()
                 }),
+                // HUD-108 (Q-2283): the layout's drag area starts a move beside the handles.
+                drag_area: true,
             };
             ui.set_window_pointer(id, pointer);
         }
@@ -1159,6 +1163,7 @@ impl Window {
         let [x, y, _, _] = region;
         ui.set_region(id, region);
         self.applied = Some(region);
+        let root = self.root;
         let Some(window) = ui.window_mut(id) else { return };
         for (&id, geometry) in &self.geometry {
             // HUD-108 (Q-2000): a stretched control that a `keep_height` follow rule moves only widens; the rule
@@ -1192,7 +1197,25 @@ impl Window {
                     translate(rect, x, y)
                 };
                 node.hit = geometry.hit.map(adjust);
-                node.drag = geometry.drag.map(adjust);
+                node.drag = if Some(id) == root {
+                    // HUD-108 (Q-2283): the window's own drag area keeps its size, and its place from the corner the
+                    // resize keeps: the bottom-left in `chat`, the bottom-right in `info_box`.
+                    geometry.drag.map(|[l, t, r, b]| {
+                        let dx = if role == WindowRole::InfoBox { dx } else { 0 };
+                        translate(
+                            [
+                                l.saturating_add(dx),
+                                t.saturating_add(dy),
+                                r.saturating_add(dx),
+                                b.saturating_add(dy),
+                            ],
+                            x,
+                            y,
+                        )
+                    })
+                } else {
+                    geometry.drag.map(adjust)
+                };
                 node.rect = adjust(geometry.rect);
             }
         }
@@ -1210,52 +1233,90 @@ impl Window {
 /// its layout height then, as `place` only widened it (Q-2000). Without it only the control's own top changes, and
 /// the top of a hit or drag rect that shares that top edge with it; its children and any other hit or drag rect keep
 /// the places the stretch gave them, since each control is placed on its own and a control that must move names its
-/// own rule. With `left` the control's own left edge then becomes `to`'s left edge, its right staying, and so does
-/// the left of a hit or drag rect sharing that left edge; its children stay (Q-2018).
+/// own rule. Edge `none` leaves the top and bottom alone (Q-2282). With `left` the control's own left edge then
+/// becomes `to`'s left edge, its right staying, and so does the left of a hit or drag rect sharing that left edge
+/// (Q-2018); `right` does the same for the right edge (Q-2282). Last, each direct child whose rectangle was the
+/// control's own before the rule takes the control's new rectangle, with a hit or drag rect that was that rectangle
+/// too (Q-2282: an entry's frame and text, a slider's track).
 fn follow(tree: &mut UiTree, rules: &[Follow]) {
     for rule in rules {
         let Some(to) = tree.node(rule.to).map(|node| node.rect) else {
             continue;
         };
-        let edge = match rule.edge {
-            FollowEdge::Top => to[1],
-            FollowEdge::Bottom => to[3],
-        };
-        let Some(top) = tree.node(rule.control).map(|node| node.rect[1]) else {
+        let Some(before) = tree.node(rule.control).map(|node| node.rect) else {
             continue;
         };
-        let dy = edge.saturating_add(rule.offset).saturating_sub(top);
-        if rule.left
-            && let Some(node) = tree.node_mut(rule.control)
-        {
-            let left = node.rect[0];
-            node.rect = shift_left(node.rect, left, to[0]);
-            node.hit = node.hit.map(|rect| shift_left(rect, left, to[0]));
-            node.drag = node.drag.map(|rect| shift_left(rect, left, to[0]));
-        }
-        if dy == 0 {
-            continue;
-        }
-        if rule.keep_height {
-            let mut pending = vec![rule.control];
-            while let Some(id) = pending.pop() {
-                let Some(node) = tree.node_mut(id) else { continue };
-                node.rect = translate(node.rect, 0, dy);
-                node.hit = node.hit.map(|rect| translate(rect, 0, dy));
-                node.drag = node.drag.map(|rect| translate(rect, 0, dy));
-                pending.extend_from_slice(node.children());
+        let shared: Vec<_> = tree
+            .node(rule.control)
+            .map(|node| node.children().to_vec())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|child| {
+                let node = tree.node(child)?;
+                (node.rect == before).then_some((child, node.hit == Some(before), node.drag == Some(before)))
+            })
+            .collect();
+        if let Some(node) = tree.node_mut(rule.control) {
+            let [to_left, _, to_right, _] = to;
+            for (right, to) in [(false, to_left), (true, to_right)]
+                .into_iter()
+                .filter(|&(right, _)| if right { rule.right } else { rule.left })
+            {
+                let [left_edge, _, right_edge, _] = node.rect;
+                let (side, edge) = (right, if right { right_edge } else { left_edge });
+                node.rect = shift_side(node.rect, side, edge, to);
+                node.hit = node.hit.map(|rect| shift_side(rect, side, edge, to));
+                node.drag = node.drag.map(|rect| shift_side(rect, side, edge, to));
             }
-        } else if let Some(node) = tree.node_mut(rule.control) {
-            node.rect = shift_top(node.rect, top, dy);
-            node.hit = node.hit.map(|rect| shift_top(rect, top, dy));
-            node.drag = node.drag.map(|rect| shift_top(rect, top, dy));
+        }
+        let top = before[1];
+        let dy = match rule.edge {
+            FollowEdge::Top => to[1].saturating_add(rule.offset).saturating_sub(top),
+            FollowEdge::Bottom => to[3].saturating_add(rule.offset).saturating_sub(top),
+            FollowEdge::None => 0,
+        };
+        if dy != 0 {
+            if rule.keep_height {
+                let mut pending = vec![rule.control];
+                while let Some(id) = pending.pop() {
+                    let Some(node) = tree.node_mut(id) else { continue };
+                    node.rect = translate(node.rect, 0, dy);
+                    node.hit = node.hit.map(|rect| translate(rect, 0, dy));
+                    node.drag = node.drag.map(|rect| translate(rect, 0, dy));
+                    pending.extend_from_slice(node.children());
+                }
+            } else if let Some(node) = tree.node_mut(rule.control) {
+                node.rect = shift_top(node.rect, top, dy);
+                node.hit = node.hit.map(|rect| shift_top(rect, top, dy));
+                node.drag = node.drag.map(|rect| shift_top(rect, top, dy));
+            }
+        }
+        let Some(after) = tree.node(rule.control).map(|node| node.rect) else {
+            continue;
+        };
+        for (child, hit, drag) in shared {
+            if let Some(node) = tree.node_mut(child) {
+                node.rect = after;
+                if hit {
+                    node.hit = Some(after);
+                }
+                if drag {
+                    node.drag = Some(after);
+                }
+            }
         }
     }
 }
 
-/// `rect` with its left edge put at `to` when that edge is `left`, its right kept.
-fn shift_left([l, t, r, b]: Rect, left: i32, to: i32) -> Rect {
-    [if l == left { to } else { l }, t, r, b]
+/// `rect` with its left (`right` false) or right edge put at `to` when that edge is `edge`, the other kept.
+fn shift_side([l, t, r, b]: Rect, right: bool, edge: i32, to: i32) -> Rect {
+    if right && r == edge {
+        [l, t, to, b]
+    } else if !right && l == edge {
+        [to, t, r, b]
+    } else {
+        [l, t, r, b]
+    }
 }
 
 /// `rect` with its top moved by `dy` when that top is `top`, its bottom kept.
@@ -1749,6 +1810,121 @@ mod tests {
                 placed_in(&ui, &windows, WindowRole::InfoBox, path),
                 expected,
                 "{path:?} after a resize"
+            );
+        }
+    }
+
+    // HUD-108 (Q-2282): `right` puts the control's right edge on the followed control's right edge, its left kept,
+    // and edge "none" leaves its top and bottom (and ignores `offset` and `keep_height`): at the layout's size and
+    // after a resize, after the stretch. The children whose rectangle was the control's (`frame`, `text`) take its
+    // new rectangle; `label` stays. `bar` follows `line_box`'s bottom and right edge, with its drag rect sharing both.
+    #[test]
+    fn hud_108_q2282_right_and_edge_none_rules_and_the_children_sharing_the_rectangle() {
+        const ENTRY: &str = "format=1\ndesign_size=[200,100]\n[root]\nkind='window'\nrect=[0,0,200,100]\n\
+            [[root.children]]\nid='img_sizechange'\nkind='image'\nrect=[186,0,200,14]\n\
+            [[root.children]]\nid='line_box'\nkind='window'\nrect=[10,60,150,75]\n\
+            [[root.children.children]]\nid='frame'\nkind='window'\nrect=[0,0,140,15]\n\
+            [[root.children.children]]\nid='text'\nkind='window'\nrect=[0,0,140,15]\n\
+            [[root.children.children]]\nid='label'\nkind='window'\nrect=[2,2,20,12]\n\
+            [[root.children]]\nid='bar'\nkind='window'\nrect=[10,80,150,90]\ndrag=[10,80,150,90]\n";
+        const RULES: &str = "chat.follow=[\
+            {control='line_box',to='img_sizechange',edge='none',offset=5,keep_height=true,right=true},\
+            {control='bar',to='line_box',edge='bottom',offset=1,right=true}]";
+        let (profile, catalog, mut ui, windows) = fixture_with(ENTRY, RULES);
+        let text = Text {
+            profile: &profile,
+            catalog: &catalog,
+            language: "en",
+        };
+        let mut chat = Chat::new(&profile);
+        chat.bind(&mut ui, &windows, text);
+        chat.restore(&mut ui, &windows, text, None);
+        let expect = |ui: &WindowManager, right: i32, dy: i32, when: &str| {
+            let entry = [10, 60 + dy, right, 75 + dy];
+            let bar = [10, 76 + dy, right, 90 + dy];
+            for (path, expected) in [
+                (&["line_box"][..], (entry, None)),
+                (&["line_box", "frame"], (entry, None)),
+                (&["line_box", "text"], (entry, None)),
+                (&["line_box", "label"], ([12, 62 + dy, 30, 72 + dy], None)),
+                (&["bar"], (bar, Some(bar))),
+            ] {
+                assert_eq!(placed(ui, &windows, path), expected, "{path:?} {when}");
+            }
+        };
+        expect(&ui, 200, 0, "at the layout's size");
+
+        // A drag of `img_sizechange` 30 px up and right grows the window by 30 px each way, its handle going right.
+        let id = windows.id(WindowRole::Chat).unwrap();
+        ui.move_to(id, [100, 300]);
+        let handle = windows
+            .tree(&ui, WindowRole::Chat)
+            .and_then(|tree| tree.find(["img_sizechange"]))
+            .unwrap();
+        let frames = [
+            held([390.0, 305.0], vec![UiEvent::Down { node: handle }]),
+            held([420.0, 275.0], Vec::new()),
+        ];
+        for frame in &frames {
+            chat.resize_input(&mut ui, &windows, text, 0, frame);
+        }
+        assert_eq!(ui.window(id).unwrap().rect(), [100, 270, 330, 400]);
+        expect(&ui, 230, 30, "after a resize");
+    }
+
+    // HUD-108 (Q-2283): the window's own drag area keeps its size on a resize and its place from the corner the
+    // resize keeps: the bottom-left in the chat window, the bottom-right in the info box.
+    #[test]
+    fn hud_108_q2283_the_drag_area_keeps_its_size_and_corner_on_a_resize() {
+        const STRIP: &str = "format=1\ndesign_size=[200,100]\n[root]\nkind='window'\nrect=[0,0,200,100]\n\
+            drag=[20,0,180,12]\n\
+            [[root.children]]\nid='img_sizechange'\nkind='image'\nrect=[186,0,200,14]\n";
+        let registry = "[chat]\nlayout='ui/chat.cslayout'\n[info_box]\nlayout='ui/chat.cslayout'\n";
+        let (profile, catalog, mut ui, windows) = fixture_in(registry, STRIP, "");
+        let text = Text {
+            profile: &profile,
+            catalog: &catalog,
+            language: "en",
+        };
+        let mut chat = Chat::new(&profile);
+        chat.bind(&mut ui, &windows, text);
+        chat.restore(&mut ui, &windows, text, None);
+        for (index, role, to, region, strip) in [
+            (
+                0,
+                WindowRole::Chat,
+                [420.0, 275.0],
+                [100, 270, 330, 400],
+                [20, 30, 180, 42],
+            ),
+            (
+                1,
+                WindowRole::InfoBox,
+                [360.0, 275.0],
+                [70, 270, 300, 400],
+                [50, 30, 210, 42],
+            ),
+        ] {
+            let id = windows.id(role).unwrap();
+            ui.move_to(id, [100, 300]);
+            let handle = windows
+                .tree(&ui, role)
+                .and_then(|tree| tree.find(["img_sizechange"]))
+                .unwrap();
+            let frames = [
+                held([390.0, 305.0], vec![UiEvent::Down { node: handle }]),
+                held(to, Vec::new()),
+            ];
+            for frame in &frames {
+                chat.resize_input(&mut ui, &windows, text, index, frame);
+            }
+            let window = ui.window(id).unwrap();
+            assert_eq!(window.rect(), region, "{role:?}");
+            let root = window.tree.node(window.tree.root().unwrap()).unwrap();
+            assert_eq!(
+                root.drag.map(|rect| relative(rect, region)),
+                Some(strip),
+                "{role:?}"
             );
         }
     }

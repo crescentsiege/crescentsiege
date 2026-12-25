@@ -94,6 +94,7 @@ use screens::{
     handover::Handover,
     loading::ZoneLoading,
     login::LoginState,
+    nation::NationPages,
     rename::Rename,
     select::SelectState,
     splash::Splash,
@@ -357,6 +358,8 @@ pub struct FrontRuntime {
     slots: Vec<Option<CharacterSummary>>,
     nation: Option<u8>,
     pending_nation: Option<u8>,
+    /// GST-071A: the nation page shown and a page turn under way.
+    nation_pages: NationPages,
     camera_path: Option<String>,
     camera_time: f64,
     select_slot: u8,
@@ -587,6 +590,7 @@ impl FrontRuntime {
             windows: Vec::new(),
             nation: None,
             pending_nation: None,
+            nation_pages: NationPages::default(),
             camera_path: None,
             camera_time: 0.0,
             select_slot: 0,
@@ -1415,6 +1419,7 @@ impl FrontRuntime {
         self.camera_path = None;
         self.camera_time = 0.0;
         self.pending_nation = None;
+        self.nation_pages = NationPages::default();
         self.create = None;
         self.create_pending = None;
         let has_list = self.select.has_list && screen != Screen::World;
@@ -1517,7 +1522,8 @@ impl FrontRuntime {
                 self.tick_handover();
             }
             Screen::Loading => self.tick_loading(),
-            Screen::NationSelect | Screen::World => {}
+            Screen::NationSelect => self.tick_nation(),
+            Screen::World => {}
         }
     }
 
@@ -2034,8 +2040,29 @@ impl FrontRuntime {
                     },
                     |_, list| list.quads.extend(preview),
                 );
+            } else if let Some(turn) = self.nation_turn() {
+                // GST-071A: during a page turn the nation window draws its two pages crossfading.
+                self.ui
+                    .draw_with(&mut self.controls, list, |controls, tree, list| {
+                        if let Some(tree) = tree {
+                            turn.paint(controls, tree, list);
+                        }
+                    });
             } else {
-                self.ui.draw(&mut self.controls, list);
+                // GST-100 (Q-2275): with `front.select.draws` 2 the select window is drawn once just before the UI
+                // pass, under every window, and again in its place, both alike.
+                let first = (config::select_draws(&self.content.profile) == 2)
+                    .then(|| self.ui.windows.named_window("character_select"))
+                    .flatten()
+                    .and_then(|id| self.ui.windows.window(id))
+                    .filter(|window| window.visible())
+                    .map(|window| &window.tree);
+                self.ui
+                    .draw_with(&mut self.controls, list, |controls, tree, list| {
+                        if let Some(tree) = tree.or(first) {
+                            cs_ui::UiBehaviour::draw_tree(controls, tree, list);
+                        }
+                    });
             }
             self.draw_handover(list);
         }

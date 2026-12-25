@@ -1487,6 +1487,20 @@ impl WindowFrame<'_, '_> {
                 &self.front.assets,
             )?),
         };
+        // ENG-067 (Q-2279): the textures of the windows open when the world first shows are `blocking` on the first
+        // loading screen after `EnterWorld`, which waits for them at phase `effects`.
+        let world_windows = self.front.runtime.take_world_window_textures();
+        if !world_windows.is_empty() {
+            let mut held = Vec::with_capacity(world_windows.len());
+            for id in &world_windows {
+                if graphics.hold_texture(id, TaskClass::Blocking).is_ok()
+                    && let Some(texture) = graphics.textures.get(id)
+                {
+                    held.push((texture.clone(), 1));
+                }
+            }
+            self.front.runtime.wait_for_world_windows(held);
+        }
         // ENG-121: this host uploads to a GPU, so F10 records the frame's upload bytes, 0 when it uploads nothing; a
         // headless client never does, and shows none (Q-1653).
         self.front.runtime.count_uploads();

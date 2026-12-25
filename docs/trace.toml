@@ -5167,7 +5167,9 @@ file = "20-engine-core.md"
 # most urgent class asked for (AssetManager::entry_class). The class is that of the texture's or mesh's load, a pool
 # task (AssetManager::load_external), so it orders the load among the pool's tasks (ENG-044), a `normal` one is held
 # back over budget (ENG-065), and a more urgent request raises a load that has not started (Q-1648): a held icon is
-# submitted at once when a window holds it as `high`. Gap: the own entity's outfit is
+# submitted at once when a window holds it as `high`. Q-2279: on the first loading screen after entering the world the
+# front hands the host, once, the textures of the windows world entry shows (FrontRuntime::take_world_window_textures),
+# which the app holds `blocking` and the screen waits for at phase `effects` (FrontRuntime::wait_for_world_windows). Gap: the own entity's outfit is
 # `high` also while loading, not `blocking`: the entities loader does not know the loading screen is up; the selected
 # entity's outfit is told apart from the previous frame's selection when its plan arrives.
 implemented = [
@@ -5208,6 +5210,10 @@ implemented = [
     "crates/cs-engine/src/front_scene/render.rs::SelectScene::swap_slots",
     "crates/cs-engine/src/front_scene/slots.rs::StagedSlot",
     "crates/cs-engine/src/scene/world/effects.rs::WorldEffects::load_library_on_pool",
+    "crates/cs-client/src/front/screens/loading.rs::FrontRuntime::take_world_window_textures",
+    "crates/cs-client/src/front/screens/loading.rs::FrontRuntime::wait_for_world_windows",
+    "crates/cs-client/src/front/roles.rs::window_textures",
+    "crates/cs-client/src/app.rs::upload_textures",
 ]
 tested = [
     "cs-client/tests/front_runtime.rs::eng_067_and_070_to_073_front_sets_and_completions",
@@ -5239,6 +5245,7 @@ tested = [
     "cs-client::capture::scene::tests::eng_067_a_zone_entry_requests_its_meshes_blocking",
     "cs-client::front::tests::eng_053_a_loaded_layouts_sounds_stay_held_until_the_layout_unloads",
     "cs-client::front::screens::splash::tests::q1656_front_end_streams_are_high_entries_and_the_front_end_set_holds_the_music",
+    "cs-client/tests/front_handover.rs::eng_067_q2279_the_first_world_frame_draws_the_hud_with_its_textures_loaded",
 ]
 
 [id."ENG-068"]
@@ -9178,6 +9185,10 @@ tested = [
     "cs-client::world::controls::tests::approach_speed_follow_while_walking",
     "cs-client::world::controls::tests::approach_speed_follow_while_running",
     "cs-client::world::controls::tests::q_1599_starting_auto_run_keeps_the_hide_on_move_windows_and_w_closes_them",
+    "cs-client/tests/world_session/skill_window.rs::map_210_q2281_walking_closes_each_npc_menu_and_auto_run_does_not", # Q-2281
+    "cs-client/tests/world_session/item_windows/npc_windows.rs::map_210_q2281_walking_closes_loot_and_it_opens_again", # Q-2281
+    "cs-client/tests/world_session/m12_wave_c.rs::map_210_q2281_walking_closes_the_tariff_and_its_rate_box_and_both_open_again", # Q-2281
+    "cs-client/tests/world_session/m11_symbols_rankings.rs::map_210_q2281_walking_closes_the_symbol_source_and_it_opens_again", # Q-2281
 ]
 
 [id."INP-079"]
@@ -9289,6 +9300,7 @@ tested = [
     "cs-world::movement::tests::t_inp_08_crossing_a_destination_and_blocked_auto_run",
     "cs-client::world::controls::tests::q_1599_starting_auto_run_keeps_the_hide_on_move_windows_and_w_closes_them",
     "cs-client/tests/world_session/m11/social_ui.rs::q_1599_auto_run_keeps_the_player_menu_open_and_w_closes_it",
+    "cs-client/tests/world_session/skill_window.rs::map_210_q2281_walking_closes_each_npc_menu_and_auto_run_does_not", # Q-2281
 ]
 
 [id."INP-088"]
@@ -10209,11 +10221,13 @@ file = "28-game-states.md"
 implemented = [
     "crates/cs-engine/src/front_scene/presentation.rs",
     "crates/cs-engine/src/scene/world.rs",
+    "crates/cs-engine/src/front_scene/descriptor.rs::range_fog", # Q-2277: a scene with no zone, its fog from the eye
+    "crates/cs-engine/src/front_scene/render.rs::Backdrop::prepare",
 ]
 tested = [
     "cs-engine::front_scene::tests::gst_081_select_fog_sets_absolute_distances_and_keeps_the_environment_sky",
+    "cs-engine::front_scene::tests::gst_081_a_scene_with_no_zone_draws_its_fog_from_the_eye",
 ]
-source = "auto"
 
 [id."GST-082"]
 file = "28-game-states.md"
@@ -10336,10 +10350,16 @@ tested = [
 
 [id."GST-100"]
 file = "28-game-states.md"
-implemented = ["crates/cs-client/src/front/screens/select.rs"]
+implemented = [
+    "crates/cs-client/src/front/screens/select.rs",
+    "crates/cs-profile/src/engine/front.rs::select_draws", # front.select.draws (Q-2275)
+    "crates/cs-client/src/front/mod.rs::draw_ui_with_loading_textures", # the select window drawn twice
+]
 tested = [
     "cs-client/tests/front_select.rs::t_gst_10_bar_waits_for_camera_and_slot_keys_stop_at_ends",
     "cs-client/tests/front_select.rs::t_gst_10_reentry_waits_for_the_character_list",
+    "cs-profile::engine::front::tests::gst_100_select_draws_is_one_or_two_default_one",
+    "cs-client/tests/front_select.rs::gst_100_a_select_window_drawn_twice_leaves_a_quarter_of_the_scene_under_its_half_black",
 ]
 
 [id."GST-101"]
@@ -10465,6 +10485,10 @@ implemented = [
     "crates/cs-client/src/capture/scene.rs::tick_select", # Q-2272: a stand-in scene carries the model with no select_scene
     "crates/cs-engine/src/front_scene/descriptor.rs::empty",
     "crates/cs-client/src/front/screens/create.rs::update", # Q-2272: no slot of the select scene needed
+    "crates/cs-engine/src/scene/character.rs::CharacterFrame::draw", # Q-2278: a full-detail shot draws a hand item once it has loaded
+    "crates/cs-engine/src/front_scene/render.rs::SelectScene::prepare_create_area", # Q-2278: the hand items' glow and effects
+    "crates/cs-engine/src/scene/draw.rs::prepare_lit_with_effects",
+    "crates/cs-client/src/front/screens/create.rs::area_placement",
 ]
 tested = [
     "cs-profile::engine::front::tests::gst_114a_create_form_and_preview_defaults_and_values",
@@ -10479,6 +10503,8 @@ tested = [
     "cs-client/tests/front_create.rs::gst_114a_description_keeps_the_last_text_hovered",
     "cs-client/tests/front_create.rs::gst_114a_the_model_turns_left_inside_the_area_and_back_outside",
     "cs-client/tests/front_create.rs::gst_114a_only_cancel_leaves_and_both_ways_back_go_to_the_first_slot",
+    "cs-engine::scene::character::tests::gst_114a_a_preview_drawn_before_its_hand_item_loads_draws_without_it",
+    "cs-engine::front_scene::tests::gst_114a_the_create_area_draws_the_hand_items_glow_and_attached_effects",
 ]
 
 [id."GST-115"]
@@ -11571,6 +11597,10 @@ tested = [
     "cs-client::hud::chat::window::tests::hud_108_a_stretched_control_a_keep_height_rule_moves_keeps_its_layout_height",
     "cs-client::hud::chat::window::tests::hud_108_a_follow_rule_with_left_puts_the_control_s_left_edge_on_the_followed_control_s", # Q-2018
     "cs-profile::engine::hud::rows::tests::hud_108_follow_rules_read_in_order_and_refuse_an_unknown_edge", # Q-1886
+    "cs-client::hud::chat::window::tests::hud_108_q2282_right_and_edge_none_rules_and_the_children_sharing_the_rectangle", # Q-2282
+    "cs-client::hud::chat::window::tests::hud_108_q2283_the_drag_area_keeps_its_size_and_corner_on_a_resize", # Q-2283
+    "cs-ui::windows::tests::hud_108_q2283_the_drag_area_moves_the_window_beside_its_handles", # Q-2283
+    "cs-client/tests/hud_core/chat_acceptance.rs::t_hud_11_drag_area_moves_beside_handles_in_framed_views_and_after_a_resize", # Q-2283
 ]
 
 [id."HUD-109"]
@@ -13652,6 +13682,9 @@ tested = [
     "cs-client/tests/world_session/item_windows/npc_windows.rs::t_iwn_061_menu_ignores_escape_but_close_button_sends_close",
     "cs-client/tests/world_session/skill_window.rs::nqp_031_q2199_a_reset_choice_keeps_the_menu_and_a_refusal_prints_its_line", # Q-2202
     "cs-profile::engine::ui_bindings::tests::npc_menus_bind_fallback_captions_and_close_buttons_when_present",
+    "cs-client/tests/world_session/item_windows/npc_windows.rs::map_210_q2281_shop_and_storage_open_from_a_hiding_menu", # Q-2281
+    "cs-client/tests/world_session/item_windows/service_hotkey.rs::map_210_q2281_a_service_window_opens_from_a_hiding_menu", # Q-2281
+    "cs-client/tests/world_session/skill_window.rs::map_210_q2281_the_clan_name_box_opens_from_the_hiding_inn_menu", # Q-2281
 ]
 
 [id."IWN-062"]
@@ -14023,6 +14056,7 @@ implemented = [
     "crates/cs-client/src/skills/window/runtime.rs::apply_skill_reset_hotkeys",
     "crates/cs-client/src/skills/window/runtime.rs::skill_window_input", # Q-2199: the bill's buttons close the bill only
     "crates/cs-client/src/skills/window/runtime.rs::close_skill_bill_without_menu", # Q-2199: closing the menu closes the bill
+    "crates/cs-client/src/m10/runtime/services.rs::nqp_keep_menu_under_bill", # Q-2281: a hides_others menu stays under the bill
 ]
 tested = [
     "cs-client/tests/world_session/skill_window.rs::t_skc_03_reset_bill_and_confirmation",
@@ -14031,6 +14065,7 @@ tested = [
     "cs-client/tests/world_session/skill_window.rs::nqp_031_q2199_closing_the_menu_closes_the_bill_over_it", # Q-2199
     "cs-client/tests/world_session/skill_window.rs::nqp_031_q2199_a_reset_choice_keeps_the_menu_and_a_refusal_prints_its_line", # Q-2199
     "cs-client/tests/world_session/skill_window.rs::nqp_031_q2199_the_bill_price_follows_nqp_reset_money_text", # Q-2199
+    "cs-client/tests/world_session/skill_window.rs::map_210_q2281_the_reset_bill_opens_from_the_hiding_change_menu", # Q-2281
 ]
 
 [id."SKC-030"]
@@ -14788,6 +14823,7 @@ implemented = [
     "crates/cs-client/src/m10/runtime/services.rs::observe_nqp_services", # Q-2199: the bill over the open menu takes the mouse
     "crates/cs-client/src/m10/runtime/services.rs::nqp_service_input", # Q-2199: the bill's buttons and keys close the bill only
     "crates/cs-client/src/m10/runtime/services.rs::close_reset_bills_without_menu", # Q-2199: closing the menu closes the bill
+    "crates/cs-client/src/m10/runtime/services.rs::nqp_keep_menu_under_bill", # Q-2281: a hides_others menu stays under the bill
     "crates/cs-client/src/items/npc.rs::menu_input", # Q-2199: a skill or stat reset choice leaves the menu open
 ]
 tested = [
@@ -14797,6 +14833,7 @@ tested = [
     "cs-client/tests/world_session/skill_window.rs::nqp_031_q2199_closing_the_menu_closes_the_bill_over_it", # Q-2199
     "cs-client/tests/world_session/skill_window.rs::nqp_031_q2199_a_reset_choice_keeps_the_menu_and_a_refusal_prints_its_line", # Q-2199
     "cs-client/tests/world_session/skill_window.rs::nqp_031_q2199_the_bill_price_follows_nqp_reset_money_text", # Q-2199
+    "cs-client/tests/world_session/skill_window.rs::map_210_q2281_the_reset_bill_opens_from_the_hiding_change_menu", # Q-2281
 ]
 
 [id."NQP-032"]
@@ -14912,6 +14949,7 @@ implemented = [
 ]
 tested = [
     "cs-client/tests/world_session/m10/audit.rs::t_nqp_06_guide_pages_forward_and_can_disable_title_actions",
+    "cs-client/tests/world_session/m10/audit.rs::t_nqp_06_q2271_the_guide_arrows_named_by_path_turn_its_pages_beside_a_second_pair", # Q-2271
     "cs-client::front::nqp_runtime::quests::journal::tests::nqp_048_journal_talk_is_personalised",
     "cs-client::front::nqp_runtime::quests::journal::tests::nqp_048_guide_page_and_level_fill_int_slots",
     "cs-client::front::nqp_runtime::quests::journal::tests::nqp_048_journal_row_template_stays_hidden",
@@ -25163,27 +25201,68 @@ tested = [
 
 [id."GST-050A"]
 file = "28-game-states.md"
-# Queued on the issues for the older front ends (Q-2258 to Q-2264).
-status = "todo"
-implemented = []
+implemented = [
+    "crates/cs-profile/src/engine/front.rs::register_profile", # front.world_list.order
+    "crates/cs-client/src/front/screens/world_list.rs::install_world_list", # the population sort and one group per world in the flat list
+    "crates/cs-client/src/front/screens/world_list.rs::band_rank",
+]
+tested = [
+    "cs-profile::engine::front::tests::gst_050a_gst_054a_world_order_and_first_notice_last_keys",
+    "cs-client/tests/front_login.rs::gst_050a_q2263_population_order_sorts_lightest_first_with_one_row_per_world",
+    "cs-client/tests/front_login.rs::gst_050a_population_order_sorts_the_worlds_before_grouping",
+    "cs-client/tests/front_login.rs::q1948_gst_059_the_flat_list_shows_one_row_per_group_with_a_cumulative_gauge",
+]
 
 [id."GST-052B"]
 file = "28-game-states.md"
-# Queued on the issues for the older front ends (Q-2258 to Q-2264).
-status = "todo"
-implemented = []
+implemented = [
+    "crates/cs-profile/src/engine/front.rs::login_classic", # front.login.form
+    "crates/cs-profile/src/engine/front.rs::validate_classic_login", # world_panel is required in the classic form
+    "crates/cs-profile/src/engine/front.rs::screen_role_unused", # world_panel and rights only in the classic form
+    "crates/cs-client/src/front/screens/world_list.rs::start_classic_slide",
+    "crates/cs-client/src/front/screens/world_list.rs::tick_classic_slide",
+    "crates/cs-client/src/front/screens/world_list.rs::place_classic",
+    "crates/cs-client/src/front/screens/world_list.rs::refresh_world_panels",
+    "crates/cs-client/src/front/screens/world_list.rs::install_world_list", # Q-2265: one pair per group, read with n = 1
+    "crates/cs-client/src/front/screens/login.rs::show_account", # rights from the login on
+    "crates/cs-client/src/front/screens/login.rs::login_action", # the account bar hides at once
+]
+tested = [
+    "cs-profile::engine::front::tests::gst_052b_the_classic_login_requires_a_world_panel_path",
+    "cs-client/tests/front_login.rs::gst_052b_q2258_the_classic_login_slides_the_world_list_and_notices_in_after_a_login",
+    "cs-client/tests/front_login.rs::gst_052b_a_refused_classic_login_shows_the_panel_again_and_hides_rights",
+]
 
 [id."GST-054A"]
 file = "28-game-states.md"
-# Queued on the issues for the older front ends (Q-2258 to Q-2264).
-status = "todo"
-implemented = []
+implemented = [
+    "crates/cs-profile/src/engine/front.rs::register_profile", # front.notice.first_last
+    "crates/cs-client/src/front/screens/world_list.rs::set_notices",
+]
+tested = [
+    "cs-profile::engine::front::tests::gst_050a_gst_054a_world_order_and_first_notice_last_keys",
+    "cs-client/tests/front_login.rs::gst_054a_q2264_first_notice_last_moves_the_first_pair_to_the_last_box",
+    "cs-client/tests/front_login.rs::gst_054a_first_notice_last_with_no_notice_goes_to_the_world_list",
+]
 
 [id."GST-071A"]
 file = "28-game-states.md"
-# Queued on the issues for the older front ends (Q-2258 to Q-2264).
-status = "todo"
-implemented = []
+implemented = [
+    "crates/cs-profile/src/engine/front.rs::nation_pages", # front.nation.pages and front.nation.page_fade
+    "crates/cs-profile/src/engine/front.rs::screen_role_unused", # the pages' roles only with pages; back may be unbound
+    "crates/cs-client/src/front/screens/nation.rs::enter_nation",
+    "crates/cs-client/src/front/screens/nation.rs::show_nation_pages",
+    "crates/cs-client/src/front/screens/nation.rs::turn_nation_page",
+    "crates/cs-client/src/front/screens/nation.rs::tick_nation",
+    "crates/cs-client/src/front/screens/nation.rs::paint", # the crossfade, the new page's texts at full opacity
+    "crates/cs-client/src/front/screens/nation.rs::nation_input", # presses lost during a turn; back.{nation}
+    "crates/cs-client/src/front/mod.rs::draw_ui_with_loading_textures",
+]
+tested = [
+    "cs-profile::engine::front::tests::gst_071a_nation_page_keys_and_roles",
+    "cs-client/tests/front_login.rs::gst_071a_q2259_next_crossfades_for_three_seconds_and_ignores_presses",
+    "cs-client/tests/front_login.rs::gst_071a_q2259_exit_returns_to_the_world_list_and_the_next_entry_opens_on_the_first_page",
+]
 
 [id."GST-080A"]
 file = "28-game-states.md"

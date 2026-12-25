@@ -1814,3 +1814,64 @@ fn t_iwn_090_refused_drop_preserves_the_occupied_slot() {
     assert!(item_core(&front).hand.is_none());
     assert!(item_messages(&log).is_empty());
 }
+
+// MAP-210 (Q-2281), UIS-023, IWN-061: a choice of a `hides_others`, `hide_on_move` menu (as an anvil's upgrade
+// choice) answered by `ServiceOpen` still opens the service window, which hides the menu: the choice ended the menu,
+// so neither the menu nor the service sends `NpcWindowClose`, and the service window stays open.
+#[test]
+fn map_210_q2281_a_service_window_opens_from_a_hiding_menu() {
+    let select = ClientMessage::NpcMenuChoice {
+        npc: NPC,
+        menu: 4,
+        choice: 2,
+    };
+    let script = WorldScript::new(OWN)
+        .at(0, snapshot(1250, 0, 100, vec![(at(BAG, 0), stack(100, 5))]))
+        .on_send(
+            ClientMessage::Emote { action: 0 },
+            [(
+                0,
+                ServerMessage::NpcMenu {
+                    npc: NPC,
+                    menu: 4,
+                    mall_shown: None,
+                },
+            )],
+        )
+        .on_send(
+            select.clone(),
+            [(
+                0,
+                ServerMessage::ServiceOpen {
+                    npc: NPC,
+                    service: SERVICE_ID,
+                },
+            )],
+        );
+    let (mut front, mut clock, log) = start_with(script, false, SETTINGS, "0.05");
+    super::npc_windows::style_window(&mut front, "npc_menu", &super::npc_windows::MENU_STYLES);
+    let showing = |front: &FrontRuntime, name: &str| {
+        front
+            .ui
+            .windows
+            .named_window(name)
+            .and_then(|id| front.ui.windows.window(id))
+            .is_some_and(|window| window.accepts_input())
+    };
+    front.send_world(ClientMessage::Emote { action: 0 }).unwrap();
+    run_until(&mut front, &mut clock, |front| showing(front, "npc_menu"));
+    click_at(&mut front, &mut clock, "npc_menu", "choose", MouseButton::Left);
+    run_until(&mut front, &mut clock, |front| showing(front, SERVICE));
+    for _ in 0..4 {
+        clock.run(&mut front);
+    }
+    assert_eq!(logged(&log, &select), 1);
+    assert!(showing(&front, SERVICE), "the service window stays open");
+    assert!(!showing(&front, "npc_menu"));
+    let closes = log
+        .messages()
+        .iter()
+        .filter(|entry| matches!(entry.message, ClientMessage::NpcWindowClose { .. }))
+        .count();
+    assert_eq!(closes, 0);
+}

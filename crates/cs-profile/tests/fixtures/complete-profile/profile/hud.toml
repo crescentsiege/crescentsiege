@@ -34,7 +34,7 @@ chat.entry_controls = ["input_field", "input_frame"]
 chat.fade = 5.0
 chat.filter_on_arrival = true
 chat.filter_lowercase = false
-chat.follow = [{ control = "scroll", to = "text0", edge = "top", offset = 2 }, { control = "btn_up", to = "scroll", edge = "top", keep_height = true }]
+chat.follow = [{ control = "scroll", to = "text0", edge = "top", offset = 2 }, { control = "btn_up", to = "scroll", edge = "top", keep_height = true }, { control = "edit0", to = "img_sizeline", edge = "none", right = true }]
 chat.garble_enemy = false
 chat.gm_colour = 0xffcd9bff
 chat.gm_reply_colour = 0xffffff00

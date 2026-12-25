@@ -1399,3 +1399,229 @@ fn nqp_031_q2199_the_bill_price_follows_nqp_reset_money_text() {
         }
     }
 }
+
+/// MAP-210 (Q-2281): the four NPC menus, each `hides_others` and `hide_on_move` (`npc_menu_anvil` also
+/// `ignores_escape`).
+const WALK_MENUS: [&str; 4] = ["npc_menu", "npc_menu_inn", "npc_menu_anvil", "npc_menu_change"];
+
+/// [menu_bill_source] with [WALK_MENUS] registered over the reset layout, a `clan_name` box, walking bound to W and
+/// auto-run to E.
+fn walking_menus_source() -> MemorySource {
+    let mut source = menu_bill_source(None);
+    let registry = String::from_utf8(source.read(layout::registry::ASSET_ID, 32768).unwrap()).unwrap();
+    let plain = "[npc_menu]\nlayout='ui/npc-reset.cslayout'\nplace='centre'\n";
+    assert!(registry.contains(plain));
+    let menus: String = WALK_MENUS
+        .iter()
+        .map(|name| {
+            let escape = if *name == "npc_menu_anvil" {
+                ", 'ignores_escape'"
+            } else {
+                ""
+            };
+            format!(
+                "[{name}]\nlayout='ui/npc-reset.cslayout'\nplace='centre'\n\
+                 styles=['hides_others', 'hide_on_move'{escape}]\n"
+            )
+        })
+        .collect();
+    let clan_name = "[clan_name]\nlayout='ui/clan-name-test.cslayout'\nplace='centre'\n";
+    source.insert(
+        layout::registry::ASSET_ID,
+        registry.replace(plain, &format!("{menus}{clan_name}")),
+    );
+    source.insert(
+        "ui/clan-name-test.cslayout",
+        layout_bytes([
+            ("Text_Message".into(), [5, 5, 150, 25], TEXT),
+            (
+                "Edit_Clan".into(),
+                [5, 30, 150, 50],
+                "kind='entry'\nfont={role='default',size=12}",
+            ),
+            ("btn_yes".into(), [5, 55, 60, 75], BUTTON),
+            ("btn_no".into(), [70, 55, 125, 75], BUTTON),
+        ]),
+    );
+    let mut bindings = source
+        .read(cs_profile::engine::controls::BINDINGS_FILE, 32768)
+        .unwrap();
+    bindings.extend_from_slice(
+        b"\n[[bind]]\naction='move_forward'\nkeys=['KeyW']\n[[bind]]\naction='auto_run'\nkeys=['KeyE']\n",
+    );
+    source.insert(cs_profile::engine::controls::BINDINGS_FILE, bindings);
+    source
+}
+
+/// A session over [walking_menus_source]: `inject(110 + i)` opens menu `i + 1` (up to three times), shown in
+/// `WALK_MENUS[i]`, whose choice is `action`; a query of `action` is answered `ok` with 1234.
+fn walking_menus_session(action: &str) -> (FrontRuntime, FrameLoop, Recording) {
+    let source = walking_menus_source();
+    let mut script = WorldScript::new(OWN)
+        .on_send(reset_query(action), [(0, reset_answer(action, true, 1234))])
+        .on_send(inn_choice(), [(0, ServerMessage::ClanCreateOpen {})]);
+    // Each menu opens up to three times.
+    for menu in (1..=4_u16).flat_map(|menu| [menu; 3]) {
+        script = script.on_send(
+            inject(109 + u32::from(menu)),
+            [(
+                0,
+                ServerMessage::NpcMenu {
+                    npc: NPC,
+                    menu,
+                    mall_shown: None,
+                },
+            )],
+        );
+    }
+    let action = action.to_owned();
+    let (mut front, mut clock, recording) = movement_session_from(script, &source, |content| {
+        skill_tables(content, &action);
+        let choice = cs_formats::table::InputValue::record(
+            [
+                ("control", "choice"),
+                ("action", action.as_str()),
+                ("label", "skills.fixture.tab"),
+            ]
+            .into_iter()
+            .map(|(name, value)| (name.into(), value.into()))
+            .collect(),
+        );
+        table(
+            content,
+            "npc_menus",
+            WALK_MENUS.iter().zip(1_u32..).map(|(window, id)| {
+                RowInput::new(())
+                    .with("id", id)
+                    .with("title", "skills.fixture.tab")
+                    .with("window", *window)
+                    .with("choices", vec![choice.clone()])
+            }),
+        );
+    });
+    clock.run(&mut front);
+    (front, clock, recording)
+}
+
+/// The choice of the inn menu (menu 2), answered by `ClanCreateOpen`.
+fn inn_choice() -> ClientMessage {
+    ClientMessage::NpcMenuChoice {
+        npc: NPC,
+        menu: 2,
+        choice: 0,
+    }
+}
+
+// MAP-210 (Q-2281), CSC-020, IWN-061: the inn menu, `hides_others` and `hide_on_move`, still opens the clan name box
+// from its `clan_create` choice although the box hides the menu: the choice ended the menu, so no
+// `NpcWindowClose { menu }` goes out, and the box stays open.
+#[test]
+fn map_210_q2281_the_clan_name_box_opens_from_the_hiding_inn_menu() {
+    let (mut front, mut clock, recording) = walking_menus_session("clan_create");
+    deliver(&mut front, &mut clock, 111);
+    clock.run(&mut front);
+    assert!(shown(&front, "npc_menu_inn"));
+    click(&mut front, &mut clock, "npc_menu_inn", "choice");
+    for _ in 0..4 {
+        clock.run(&mut front);
+    }
+    assert!(reset_requests(&recording).contains(&inn_choice()));
+    assert!(shown(&front, "clan_name"), "the name box opens and stays open");
+    assert!(!shown(&front, "npc_menu_inn"), "the box hides the menu");
+    assert_eq!(menu_closes(&recording), 0);
+}
+
+/// The `NpcWindowClose { menu }` requests sent.
+fn menu_closes(recording: &Recording) -> usize {
+    reset_requests(recording)
+        .iter()
+        .filter(|message| {
+            matches!(
+                message,
+                ClientMessage::NpcWindowClose {
+                    window: cs_client::session::messages::NpcWindow::Menu,
+                    ..
+                }
+            )
+        })
+        .count()
+}
+
+/// Presses and releases `code`, stepping the player after each.
+fn walk_key(front: &mut FrontRuntime, clock: &mut FrameLoop, code: KeyCode) {
+    for down in [true, false] {
+        crate::key(front, code, down);
+        step_player(front, clock);
+    }
+}
+
+// MAP-210 (Q-2281), INP-078, UIS-023, IWN-061: walking closes each of the four NPC menus and ends its NPC session
+// with one `NpcWindowClose { menu }`, as the menu's other closes do; the menu opens again afterwards. Starting
+// auto-run closes none of them (INP-087, Q-1599); a forward command then does.
+#[test]
+fn map_210_q2281_walking_closes_each_npc_menu_and_auto_run_does_not() {
+    let (mut front, mut clock, recording) = walking_menus_session("stat_reset");
+    for (index, window) in (110_u32..).zip(WALK_MENUS) {
+        deliver(&mut front, &mut clock, index);
+        clock.run(&mut front);
+        assert!(shown(&front, window), "{window} opens");
+        let closes = menu_closes(&recording);
+        walk_key(&mut front, &mut clock, KeyCode::KeyW);
+        clock.run(&mut front);
+        assert!(!shown(&front, window), "walking closes {window}");
+        assert_eq!(menu_closes(&recording), closes + 1, "{window}'s session ends");
+        deliver(&mut front, &mut clock, index);
+        clock.run(&mut front);
+        assert!(shown(&front, window), "{window} opens again");
+
+        let closes = menu_closes(&recording);
+        walk_key(&mut front, &mut clock, KeyCode::KeyE);
+        assert!(front.world_controls().unwrap().mover.auto_run, "{window}");
+        for _ in 0..3 {
+            step_player(&mut front, &mut clock);
+        }
+        assert!(shown(&front, window), "auto-run keeps {window} open");
+        assert_eq!(menu_closes(&recording), closes, "{window}");
+        walk_key(&mut front, &mut clock, KeyCode::KeyW);
+        clock.run(&mut front);
+        assert!(!shown(&front, window), "a forward command closes {window}");
+        assert_eq!(menu_closes(&recording), closes + 1, "{window}");
+    }
+}
+
+// MAP-210 (Q-2281), NQP-031 (Q-2199), SKC-018: the bill a reset choice of the `hides_others` change menu opens
+// works although opening it hides the menu (UIS-023): the bill stays shown and OK sends the perform with the price
+// shown, and the menu stays under it, its session open (no `NpcWindowClose { menu }`).
+#[test]
+fn map_210_q2281_the_reset_bill_opens_from_the_hiding_change_menu() {
+    for action in ["skill_reset", "stat_reset"] {
+        let (mut front, mut clock, recording) = walking_menus_session(action);
+        deliver(&mut front, &mut clock, 113);
+        clock.run(&mut front);
+        assert!(shown(&front, "npc_menu_change"), "{action}");
+        click(&mut front, &mut clock, "npc_menu_change", "choice");
+        for _ in 0..3 {
+            clock.run(&mut front);
+        }
+        assert!(shown(&front, "reset_bill"), "{action}: the bill opens");
+        assert!(
+            shown(&front, "npc_menu_change"),
+            "{action}: the menu stays under the bill"
+        );
+        assert_eq!(text(&front, "reset_bill", "string_gold"), "1234", "{action}");
+        click(&mut front, &mut clock, "reset_bill", "btn_ok");
+        clock.run(&mut front);
+        assert!(!shown(&front, "reset_bill"), "{action}");
+        assert!(shown(&front, "npc_menu_change"), "{action}: the menu stays");
+        assert_eq!(menu_closes(&recording), 0, "{action}");
+        assert!(
+            reset_requests(&recording).contains(&reset_perform(action, 1234)),
+            "{action}: {:?}",
+            reset_requests(&recording)
+        );
+        // The menu opens again afterwards.
+        deliver(&mut front, &mut clock, 113);
+        clock.run(&mut front);
+        assert!(shown(&front, "npc_menu_change"), "{action}");
+    }
+}

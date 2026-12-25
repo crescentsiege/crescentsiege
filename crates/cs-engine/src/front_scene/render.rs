@@ -23,8 +23,8 @@ use super::{
 use crate::{
     assets::{Assets, Result},
     scene::{
-        Lines, Object, ObjectDraws, Preview, View, WorldEffects, WorldEntry, WorldFrame, WorldScene,
-        camera::Camera, zones_for_release,
+        CharacterEffects, Lines, Object, ObjectDraws, Preview, SceneRenderer, View, WorldEffects, WorldEntry,
+        WorldFrame, WorldScene, camera::Camera, zones_for_release,
     },
 };
 
@@ -405,6 +405,41 @@ impl SelectScene {
         self.character(slot)?.failed_pieces()
     }
 
+    /// GST-114A (Q-2278): the create preview drawn alone by `renderer` with `view` (IWN-023's area model, whose camera
+    /// is `camera`) into a target of `size`, its hand items' glows and attached effects drawn as in the world (none
+    /// with `weapon_effects` off, as [`SelectVideo::weapon_effects`]), from where the scene's update left them: the
+    /// update places them at the preview's placement, which the draw keeps. `None` without a preview.
+    pub fn prepare_create_area(
+        &mut self,
+        renderer: &mut SceneRenderer,
+        size: PixelSize,
+        assets: &Assets,
+        camera: &Camera,
+        view: &View,
+        weapon_effects: bool,
+    ) -> Result<Option<PreparedScene>> {
+        let index = self.preview_index();
+        let effects = match &mut self.background {
+            Background::Zone(world) => world.effects_mut(),
+            Background::Backdrop(backdrop) => &mut backdrop.effects,
+        };
+        let Some(object) = self.objects.get_mut(index) else {
+            return Ok(None);
+        };
+        let effects = CharacterEffects {
+            effects,
+            camera: CharacterEffects::camera(view, size, camera.near),
+            settings: EffectSettings {
+                weapon_effects,
+                ..EffectSettings::for_profile(&assets.profile.profile)
+            },
+            ground: &FLAT_GROUND,
+        };
+        renderer
+            .prepare_lit_with_effects(size, assets, std::slice::from_mut(object), view, effects)
+            .map(Some)
+    }
+
     /// The preview at the create slot, if the current draft has a drawable race.
     pub fn create_preview_mut(&mut self) -> Option<&mut Object> {
         let index = self.preview_index();
@@ -773,7 +808,7 @@ impl Backdrop {
             Scene {
                 camera: view.camera,
                 ambient: view.ambient,
-                fog: None,
+                fog: self.presentation.backdrop_fog(),
                 lighting: assets.profile.lighting,
             },
             assets.profile.material,

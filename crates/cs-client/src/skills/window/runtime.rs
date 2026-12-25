@@ -407,6 +407,10 @@ impl FrontRuntime {
             // not react; its keys are the focused bill's.
             self.ui.windows.set_exclusive_mouse(id, menu);
             self.ui.windows.show(id, true);
+            if menu {
+                // NQP-031 (Q-2199, Q-2281): the menu stays under the bill, even a `hides_others` one.
+                self.nqp_keep_menu_under_bill(npc);
+            }
             Some(Reset::Bill { id, npc, price, menu })
         } else if let Some(text) = confirm {
             self.post_resolved_box(PostedBox {

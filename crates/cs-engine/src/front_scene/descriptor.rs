@@ -283,6 +283,20 @@ impl SceneFog {
             end: self.end,
         };
     }
+
+    /// GST-081 (Q-2277): the fog of a scene with no zone, linear in `colour` from `start` to `end` metres measured as
+    /// the distance from the eye (ENV-060's `range`).
+    pub(super) fn range_fog(self) -> cs_render::shading::Fog {
+        let [_, r, g, b] = self.colour.to_be_bytes();
+        cs_render::shading::Fog {
+            mode: cs_render::shading::FogMode::Linear {
+                start: self.start as f32,
+                end: self.end as f32,
+            },
+            measure: cs_render::shading::FogMeasure::Range,
+            colour: [r, g, b].map(|channel| f32::from(channel) / 255.0),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Default)]

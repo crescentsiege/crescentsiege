@@ -3109,6 +3109,15 @@ impl CharacterFrame<'_, '_> {
             } else {
                 (plug.joint, model)
             };
+            // GST-114A (Q-2278): a full-detail shot draws a hand item once its mesh has loaded; until then the
+            // character draws without it, as the streamed draw shows nothing of a mesh still loading.
+            if view.full_detail
+                && let Attachment::Mesh(mesh) = &plug.attachment
+                && mesh.handle.asset().is_none()
+            {
+                plug.drawn = false;
+                continue;
+            }
             let views = plug.textures.views(view.elapsed, view.fixed);
             let emissive = plug.emissive.map(|row| item_emissive(pulse, row));
             let emblem = plug.cloak_emblem.as_mut().and_then(|(id, textures)| {

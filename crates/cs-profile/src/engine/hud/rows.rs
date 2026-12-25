@@ -598,17 +598,19 @@ fn drag_handles() -> V {
     )
 }
 
-/// The edge of the followed control a follow rule places from (HUD-108).
+/// The edge of the followed control a follow rule places from (HUD-108); `None` leaves the control's top and bottom
+/// where they are (Q-2282).
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum FollowEdge {
     Top,
     Bottom,
+    None,
 }
 
 /// HUD-108 (Q-1886): `control`'s top becomes `to`'s `edge` plus `offset` px; with `keep_height` its bottom moves
 /// with it, else the bottom stays. With `left` its left edge also becomes `to`'s left edge, its right staying
-/// (Q-2018).
+/// (Q-2018); with `right` its right edge becomes `to`'s right edge, its left staying (Q-2282).
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct FollowRule {
     pub control: String,
@@ -620,6 +622,8 @@ pub struct FollowRule {
     pub keep_height: bool,
     #[serde(default)]
     pub left: bool,
+    #[serde(default)]
+    pub right: bool,
 }
 
 fn follow_rules() -> V {
@@ -628,12 +632,13 @@ fn follow_rules() -> V {
             &[
                 ("control", control()),
                 ("to", control()),
-                ("edge", V::enumeration(&["top", "bottom"])),
+                ("edge", V::enumeration(&["top", "bottom", "none"])),
             ],
             &[
                 ("offset", V::int(-U16, U16)),
                 ("keep_height", V::Bool),
                 ("left", V::Bool),
+                ("right", V::Bool),
             ],
         ),
         MAX_LIST,
@@ -1295,15 +1300,16 @@ mod tests {
             .map_err(|error| error.to_string())
     }
 
-    // HUD-108 (Q-1886, Q-2018): the follow rules of both windows read in order, `offset`, `keep_height` and `left`
-    // default to 0, false and false, and an edge other than "top" or "bottom" is refused like every other enumerated
-    // value.
+    // HUD-108 (Q-1886, Q-2018, Q-2282): the follow rules of both windows read in order, `offset`, `keep_height`,
+    // `left` and `right` default to 0, false, false and false, "none" is an edge, and an edge other than "top",
+    // "bottom" or "none" is refused like every other enumerated value.
     #[test]
     fn hud_108_follow_rules_read_in_order_and_refuse_an_unknown_edge() {
         use super::{FollowEdge, FollowRule, chat_follow, info_follow};
 
         let profile = load_hud(
-            "chat.follow=[{control='a',to='b',edge='bottom',offset=-3,keep_height=true},{control='c',to='a',edge='top'}]\n\
+            "chat.follow=[{control='a',to='b',edge='bottom',offset=-3,keep_height=true},{control='c',to='a',edge='top'},\
+             {control='f',to='g',edge='none',right=true}]\n\
              info.follow=[{control='d',to='e',edge='top',offset=2,left=true}]",
         )
         .unwrap();
@@ -1317,6 +1323,7 @@ mod tests {
                     offset: -3,
                     keep_height: true,
                     left: false,
+                    right: false,
                 },
                 FollowRule {
                     control: "c".into(),
@@ -1325,12 +1332,22 @@ mod tests {
                     offset: 0,
                     keep_height: false,
                     left: false,
+                    right: false,
+                },
+                FollowRule {
+                    control: "f".into(),
+                    to: "g".into(),
+                    edge: FollowEdge::None,
+                    offset: 0,
+                    keep_height: false,
+                    left: false,
+                    right: true,
                 },
             ]
         );
         assert_eq!(info_follow(&profile).len(), 1);
         assert!(info_follow(&profile)[0].offset == 2 && !info_follow(&profile)[0].keep_height);
-        assert!(info_follow(&profile)[0].left);
+        assert!(info_follow(&profile)[0].left && !info_follow(&profile)[0].right);
         assert!(chat_follow(&load_hud("").unwrap()).is_empty());
         let refused = load_hud("chat.follow=[{control='a',to='b',edge='left'}]").unwrap_err();
         assert!(refused.contains("chat.follow"), "{refused}");

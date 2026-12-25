@@ -810,6 +810,157 @@ chat.views = [{}, { hide = ["btn_chat_lock", "btn_msgwnd_lock"] }]
     assert_eq!(session.window("info_box").rect(), detached);
 }
 
+/// [source] with each window's drag area the top 15 px of its root, in the root's own (layout) coordinates.
+fn strip_source(extra: &str) -> MemorySource {
+    let mut source = source(extra);
+    for name in ["chat", "info_box"] {
+        let asset = format!("ui/hud/{name}.cslayout");
+        let mut window = layout::read(&source.read(&asset, 128 * 1024).unwrap()).unwrap();
+        let [l, t, r, _] = window.root.rect;
+        window.root.drag = Some([l, t, r, t + 15]);
+        source.insert(asset, layout::write(&window).unwrap());
+    }
+    source
+}
+
+// HUD-108 (Q-2283): the layout's drag area (the top strip, between the buttons) moves the chat window with and
+// without drag handles, in views 0 and 1 but not in 2 (only the output takes the mouse) or 3 (only `btn_option`),
+// before and after a resize, which keeps the strip's size and its place from the bottom-left corner. The move snaps
+// and takes the docked info box with it, the lock stops it, and a press over a `pass_through` control does not
+// start it.
+#[test]
+fn t_hud_11_drag_area_moves_beside_handles_in_framed_views_and_after_a_resize() {
+    let grip = |session: &Session, [x, y]: [i32; 2]| {
+        let [l, t, _, _] = session.window("chat").rect();
+        [l + x, t + y]
+    };
+    // Presses at `from` (after the cursor reaches it) and moves by `[dx, dy]`.
+    let pull_by = |session: &mut Session, from: [i32; 2], [dx, dy]: [i32; 2]| {
+        let [x, y] = from.map(f64::from);
+        session
+            .front()
+            .queue_input(InputEvent::CursorMoved(CursorPosition { x, y }));
+        session.advance(1);
+        session.drag(from, [from[0] + dx, from[1] + dy]);
+        session.advance(1);
+    };
+    // Moves 10 px right and 10 px up from `from`.
+    let pull = |session: &mut Session, from: [i32; 2]| pull_by(session, from, [10, -10]);
+    let put = |session: &mut Session, role, point| {
+        let ui = &mut session.front().ui.windows;
+        ui.move_to(ui.named_window(role).unwrap(), point);
+    };
+    let set_view = |session: &mut Session, view: i64| {
+        session
+            .front()
+            .settings_store()
+            .commit("interface.chat_view", toml::Value::Integer(view))
+            .unwrap();
+        session.advance(1);
+    };
+    for handles in [false, true] {
+        let mut values =
+            "chat.hit = ['', '', 'text0', 'btn_option']\nchat.snap = 10\ninfo.dock = 10\n".to_owned();
+        if handles {
+            values += "chat.drag_handles = [{ control = \"say\", views = [0, 1] }]\n";
+        }
+        let mut session = Session::new(&strip_source(&values), script([]));
+        // The info box starts where the chat window is put; it goes out of the way.
+        put(&mut session, "info_box", [520, 420]);
+        put(&mut session, "chat", [100, 150]);
+        for resized in [false, true] {
+            let strip = if resized { [22, 27] } else { [22, 7] };
+            for view in 0..4 {
+                set_view(&mut session, view);
+                let before = session.window("chat").rect();
+                let from = grip(&session, strip);
+                pull(&mut session, from);
+                let [l, t, r, b] = before;
+                let expected = if view < 2 {
+                    [l + 10, t - 10, r + 10, b - 10]
+                } else {
+                    before
+                };
+                assert_eq!(
+                    session.window("chat").rect(),
+                    expected,
+                    "handles {handles}, resized {resized}, view {view}"
+                );
+            }
+            set_view(&mut session, 0);
+            if !resized {
+                // The handle grows the window 20 px up and 25 px right: the strip moves 20 px down with the
+                // controls, keeping its size, so its old place and the new width beside it move nothing.
+                let [l, t, r, b] = session.node("chat", &["img_sizechange"]).rect;
+                let at = [(l + r) / 2, (t + b) / 2];
+                session.drag(at, [at[0] + 25, at[1] - 20]);
+                session.advance(1);
+                let before = session.window("chat").rect();
+                assert_eq!(before[3] - before[1], 130, "the resize grew the window");
+                for point in [[22, 7], [241, 27]] {
+                    let from = grip(&session, point);
+                    pull(&mut session, from);
+                    assert_eq!(
+                        session.window("chat").rect(),
+                        before,
+                        "handles {handles}: {point:?} is off the strip after the resize"
+                    );
+                }
+            }
+        }
+        let strip = [22, 27];
+        // Snapping and docking: the info box, dragged to 5 px from the chat window's right edge, docks there; a pull
+        // that leaves the chat window 5 px from the screen's left edge snaps it there, and the info box follows.
+        put(&mut session, "chat", [100, 150]);
+        let chat = session.window("chat").rect();
+        let [_, info_top, _, info_bottom] = session.window("info_box").rect();
+        put(
+            &mut session,
+            "info_box",
+            [chat[2] + 25, chat[3] - (info_bottom - info_top)],
+        );
+        let [l, t, _, _] = session.window("info_box").rect();
+        pull_by(&mut session, [l + 22, t + 7], [-20, -2]);
+        let info = session.window("info_box").rect();
+        assert_eq!(
+            [info[0], info[3]],
+            [chat[2], chat[3]],
+            "handles {handles}: the info box docks"
+        );
+        let from = grip(&session, strip);
+        pull_by(&mut session, from, [-95, 20]);
+        let chat = session.window("chat").rect();
+        let info = session.window("info_box").rect();
+        assert_eq!(chat[0], 0, "handles {handles}: the pull snaps");
+        assert_eq!(
+            [info[0], info[3]],
+            [chat[2], chat[3]],
+            "handles {handles}: the info box follows"
+        );
+        // The lock stops the move.
+        session.button("chat", &["btn_chat_lock"]);
+        let before = session.window("chat").rect();
+        let from = grip(&session, strip);
+        pull(&mut session, from);
+        assert_eq!(session.window("chat").rect(), before, "handles {handles}: locked");
+    }
+
+    // A press on the strip over a `pass_through` control is the world's.
+    let mut session = Session::new(
+        &strip_source("chat.drag_handles = [{ control = \"say\" }]\nchat.pass_through = ['base_chat']"),
+        script([]),
+    );
+    put(&mut session, "info_box", [520, 420]);
+    put(&mut session, "chat", [100, 150]);
+    let before = session.window("chat").rect();
+    let from = grip(&session, [22, 7]);
+    session.mouse(from, ButtonState::Pressed);
+    assert!(session.front().input.frame.mouse.left.press);
+    session.mouse(from, ButtonState::Released);
+    pull(&mut session, from);
+    assert_eq!(session.window("chat").rect(), before);
+}
+
 #[test]
 fn t_hud_11_view_hit_control_limits_mouse_capture_and_passes_empty_output() {
     let mut session = Session::new(

@@ -2285,12 +2285,19 @@ fn flat_list_source() -> MemorySource {
 
 /// Two groups: `A`, whose first world is `low` (one gauge step), and `B`, whose first world is `medium` (four).
 fn flat_list_driver(source: &MemorySource) -> (Driver, Rc<std::cell::RefCell<Vec<u16>>>) {
+    flat_list_driver_with(
+        source,
+        "{ id = 1, name = 'A|one', band = 'low' },\n\
+         { id = 2, name = 'A|two', band = 'full' },\n\
+         { id = 3, name = 'B|three', band = 'medium' },\n\
+         { id = 4, name = 'B|four', band = 'low' },\n",
+    )
+}
+
+/// A driver showing the world list of `worlds`, the rows of a stub `worlds` array, recording the worlds selected.
+fn flat_list_driver_with(source: &MemorySource, worlds: &str) -> (Driver, Rc<std::cell::RefCell<Vec<u16>>>) {
     let stub = format!(
-        "account = {{ name = '{}', password = '{}' }}\nworlds = [\n\
-         {{ id = 1, name = 'A|one', band = 'low' }},\n\
-         {{ id = 2, name = 'A|two', band = 'full' }},\n\
-         {{ id = 3, name = 'B|three', band = 'medium' }},\n\
-         {{ id = 4, name = 'B|four', band = 'low' }},\n]\n",
+        "account = {{ name = '{}', password = '{}' }}\nworlds = [\n{worlds}]\n",
         data::ACCOUNT,
         data::PASSWORD
     );
@@ -2324,16 +2331,21 @@ impl Driver {
 const ON: u32 = 0xff00_ff00;
 const OFF: u32 = 0xffff_ffff;
 
-// GST-059, Q-1948: a profile mapping `group_gauge.{n}.{m}` makes the world list flat. Each slot shows its group's
-// name and its first world's band as a cumulative gauge (GST-055's default table: low 1, medium 4); the unused third
-// slot shows no name and no gauge; no world entry opens; a click selects, a click on the unused slot clears, `connect`
-// connects to the selected group's first world and does nothing without a selection; Up / Down move through the
-// groups and Right, Left and Page Down do nothing.
+/// Two worlds of one group, `A|one` (`low`, one gauge step) and `A|two` (`medium`, four): two rows of the flat list
+/// (GST-050A).
+const FLAT_ROWS: &str =
+    "{ id = 1, name = 'A|one', band = 'low' },\n{ id = 2, name = 'A|two', band = 'medium' },\n";
+
+// GST-059, Q-1948: a profile mapping `group_gauge.{n}.{m}` makes the world list flat. Each slot shows its world's
+// name (GST-050A: one row per world, even of one group) and its band as a cumulative gauge (GST-055's default table:
+// low 1, medium 4); the unused third slot shows no name and no gauge; no world entry opens; a click selects, a click
+// on the unused slot clears, `connect` connects to the selected row's world and does nothing without a selection;
+// Up / Down move through the rows and Right, Left and Page Down do nothing.
 #[test]
 fn q1948_gst_059_the_flat_list_shows_one_row_per_group_with_a_cumulative_gauge() {
     let source = flat_list_source();
-    let (mut driver, selected) = flat_list_driver(&source);
-    for (n, name, lit) in [(1, "A", 1), (2, "B", 4), (3, "", 0)] {
+    let (mut driver, selected) = flat_list_driver_with(&source, FLAT_ROWS);
+    for (n, name, lit) in [(1, "one", 1), (2, "two", 4), (3, "", 0)] {
         assert_eq!(
             driver.panel(&format!("rows/row_{n}/name")).text.as_deref(),
             Some(name),
@@ -2391,16 +2403,16 @@ fn q1948_gst_059_the_flat_list_shows_one_row_per_group_with_a_cumulative_gauge()
     assert_eq!(*selected.borrow(), [1]);
 }
 
-// GST-059, Q-1948: a double click on a flat row connects to its group's first world.
+// GST-059, Q-1948: a double click on a flat row connects to its world.
 #[test]
 fn q1948_gst_059_a_double_click_on_a_flat_row_connects_to_its_first_world() {
     let source = flat_list_source();
-    let (mut driver, selected) = flat_list_driver(&source);
+    let (mut driver, selected) = flat_list_driver_with(&source, FLAT_ROWS);
     driver.click("login", "rows/row_2/name");
     assert!(selected.borrow().is_empty());
     driver.click("login", "rows/row_2/name");
     driver.until(|front| front.screen() == Screen::CharacterSelect);
-    assert_eq!(*selected.borrow(), [3]);
+    assert_eq!(*selected.borrow(), [2]);
     assert_eq!(driver.world_entry_windows(), 0);
 }
 
@@ -2832,4 +2844,519 @@ fn gst_040a_login_windows_work_unchanged_with_a_login_scene() {
         [Some(data::ACCOUNT.to_owned()), Some(data::PASSWORD.to_owned())]
     );
     assert_eq!(outcomes[0], outcomes[1]);
+}
+
+/// `source` with `extra` added to the login fixture's front-end values (after its `[world_list]` table).
+fn with_front(source: MemorySource, extra: &str) -> MemorySource {
+    source.with(
+        cs_profile::engine::front::FRONT_FILE,
+        format!("{}{extra}\n", data::FRONT),
+    )
+}
+
+/// Worlds with bands out of order: `A|one` and `B|three` are `medium`, `A|two` and `B|four` are `low`.
+const MIXED_BANDS: &str = "{ id = 1, name = 'A|one', band = 'medium' },\n\
+     { id = 2, name = 'A|two', band = 'low' },\n\
+     { id = 3, name = 'B|three', band = 'medium' },\n\
+     { id = 4, name = 'B|four', band = 'low' },\n";
+
+// GST-050A (Q-2263): `front.world_list.order = "population"` sorts the worlds by band before grouping, lightest first,
+// with equal bands keeping the order sent; `server` (the default) keeps the order sent. In the flat list each world
+// is its own row named by the part after the separator, two worlds of one group giving two rows; the list control
+// does the same.
+#[test]
+fn gst_050a_q2263_population_order_sorts_lightest_first_with_one_row_per_world() {
+    for (order, names, lit) in [
+        (None, ["one", "two", "three"], [4, 1, 4]),
+        (Some("server"), ["one", "two", "three"], [4, 1, 4]),
+        (Some("population"), ["two", "four", "one"], [1, 1, 4]),
+    ] {
+        let source = flat_list_source();
+        let source = match order {
+            Some(order) => with_front(source, &format!("order = '{order}'")),
+            None => source,
+        };
+        let (driver, _) = flat_list_driver_with(&source, MIXED_BANDS);
+        for (n, (name, lit)) in names.iter().zip(lit).enumerate() {
+            let n = n + 1;
+            assert_eq!(
+                driver.panel(&format!("rows/row_{n}/name")).text.as_deref(),
+                Some(*name),
+                "{order:?} row {n}"
+            );
+            for m in 1..=4 {
+                assert_eq!(
+                    driver.panel(&format!("rows/row_{n}/g{m}")).hidden,
+                    m > lit,
+                    "{order:?} row {n} gauge {m}"
+                );
+            }
+        }
+    }
+    let (driver, _) = flat_list_driver_with(
+        &with_front(list_form_source(), "order = 'population'"),
+        MIXED_BANDS,
+    );
+    assert_eq!(driver.server_rows(), ["two", "four", "one", "three"]);
+    let (driver, _) = flat_list_driver_with(&list_form_source(), MIXED_BANDS);
+    assert_eq!(driver.server_rows(), ["one", "two", "three", "four"]);
+}
+
+// GST-050A: in the grouped list (neither flat nor a list control) `population` sorts the worlds before grouping, so
+// the groups come in the order of their lightest world, and each group's entries in band order.
+#[test]
+fn gst_050a_population_order_sorts_the_worlds_before_grouping() {
+    let source = with_front(fixture(true, false), "order = 'population'");
+    let (mut driver, _) = flat_list_driver_with(&source, MIXED_BANDS);
+    for (n, name) in [(1, "A"), (2, "B"), (3, "")] {
+        assert_eq!(
+            driver.panel(&format!("world_list/group_{n}")).text.as_deref(),
+            Some(name)
+        );
+    }
+    driver.key(NamedKey::ArrowRight, KeyCode::ArrowRight);
+    let names: Vec<_> = driver.entries().into_iter().map(|(_, name, _)| name).collect();
+    assert_eq!(names, ["two", "one"]);
+}
+
+// GST-054A (Q-2264): with `front.notice.first_last` and k pairs, pair 1 fills box k and pair n (n > 1) box n − 1:
+// three notices read 2, 3, 1 from the top, two read 2, 1, and one is unaffected. Without it (the default) the order
+// sent is kept.
+#[test]
+fn gst_054a_q2264_first_notice_last_moves_the_first_pair_to_the_last_box() {
+    for (first_last, expected) in [
+        (false, [vec![0], vec![0, 1], vec![0, 1, 2]]),
+        (true, [vec![0], vec![1, 0], vec![1, 2, 0]]),
+    ] {
+        for pairs in 1..=3 {
+            let source = if first_last {
+                with_front(fixture(true, false), "[notice]\nfirst_last = true")
+            } else {
+                fixture(true, false)
+            };
+            let notices = (0..pairs)
+                .map(|n| format!("{{title='Note {n}',text='Body {n}'}}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut driver = default_driver(&source, &format!("notices=[{notices}]"), "");
+            driver.worlds();
+            assert!(!driver.panel(&format!("notice_{pairs}")).hidden);
+            let shown: Vec<_> = (1..=pairs)
+                .map(|n| {
+                    let title = driver.panel(&format!("notice_{pairs}/title_{n}")).text.clone();
+                    let body = driver.panel(&format!("notice_{pairs}/body_{n}")).text.clone();
+                    (title.unwrap(), body.unwrap())
+                })
+                .collect();
+            let want: Vec<_> = expected[pairs - 1]
+                .iter()
+                .map(|n| (format!("Note {n}"), format!("Body {n}")))
+                .collect();
+            assert_eq!(shown, want, "first_last {first_last}, {pairs} pairs");
+        }
+    }
+}
+
+// GST-054A, GST-051 (#142): with no notice `first_last` changes nothing: the login goes on to the world list, with
+// or without the key.
+#[test]
+fn gst_054a_first_notice_last_with_no_notice_goes_to_the_world_list() {
+    for first_last in [false, true] {
+        let source = if first_last {
+            with_front(fixture(true, false), "[notice]\nfirst_last = true")
+        } else {
+            fixture(true, false)
+        };
+        let mut driver = default_driver(&source, "notices=[]", "");
+        driver.worlds();
+        assert!(!driver.panel("world_list").hidden, "first_last {first_last}");
+        for k in 1..=3 {
+            assert!(
+                driver.panel(&format!("notice_{k}")).hidden,
+                "first_last {first_last}: notice_{k}"
+            );
+        }
+    }
+}
+
+/// The login fixture with the classic login (GST-052B): `world_panel` is the world list's window and `rights` a
+/// 300 × 12 text; the notices use the default `notice_title.{k}.{n}` patterns, read with n = 1.
+fn classic_source() -> MemorySource {
+    use cs_formats::layout;
+    use cs_profile::ProfileSource;
+
+    let mut source = fixture(true, false);
+    let mut login = layout::read(&source.read("ui/login.cslayout", 1 << 20).unwrap()).unwrap();
+    let mut rights = login
+        .root
+        .children
+        .iter()
+        .find(|node| node.id == "account_status")
+        .unwrap()
+        .clone();
+    rights.id = "copyright".into();
+    rights.rect = [0, 0, 300, 12];
+    login.root.children.push(rights);
+    source.insert("ui/login.cslayout", layout::write(&login).unwrap());
+    source.insert(
+        cs_profile::engine::front::SCREENS_FILE,
+        "[login]\nworld_panel = 'world_list'\nrights = 'copyright'\n",
+    );
+    with_front(source, "[login]\nform = 'classic'")
+}
+
+/// GST-052B: one frame's growth of a sliding group's counter.
+fn slide_step(c: f64, l: f64, dt: f64) -> f64 {
+    (c + (5000.0 * dt * (l - c) / l).max(2.0)).min(l)
+}
+
+impl Driver {
+    fn shown(&self, path: &str) -> bool {
+        self.front
+            .ui
+            .windows
+            .window(self.id("login"))
+            .unwrap()
+            .tree
+            .is_visible(self.node_id("login", path))
+    }
+}
+
+// GST-052B (Q-2258, Q-2265): with `front.login.form = "classic"` only the account panel shows until a login is sent;
+// sending one hides the panel at once and shows `rights` centred 20 px above the bottom edge. On `ServerList` the world
+// list's group drops in from y = −its height to 0 at x = 0 and the notice groups (one per pair, filled from
+// `notice_title.{k}.1` and `notice_body.{k}.1`) slide in from the right edge until their right edge is 3 px short of
+// the viewport's (L = width + 3), each on its own counter growing by max(2, 5000 × dt × (L − c) ÷ L) px a frame; the
+// first notice's top is at 42 + ⌊(H − 768) × 7 ÷ 72⌋ (42 at 768 high, 84 at 1200; Q-2274, Q-2280) and the next 171 px
+// lower. The world list works while the notices show.
+#[test]
+fn gst_052b_q2258_the_classic_login_slides_the_world_list_and_notices_in_after_a_login() {
+    for size in [[1024, 768], [1600, 1200]] {
+        let [w, h] = size.map(|n| n as i32);
+        let notices = "notices=[{title='Note 0',text='Body 0'},{title='Note 1',text='Body 1'}]";
+        let mut driver = Driver::new(&classic_source(), &data::stub(notices, ""), size);
+        driver.until(|front| front.screen() == Screen::Login);
+        assert!(driver.shown("panel_account"), "{size:?}");
+        for path in ["world_list", "notice_1", "notice_2", "notice_3", "copyright"] {
+            assert!(!driver.shown(path), "{size:?} {path} before the login");
+        }
+
+        driver.submit();
+        assert!(!driver.shown("panel_account"), "{size:?}: hidden at once");
+        assert!(driver.shown("copyright"));
+        assert_eq!(
+            driver.panel("copyright").rect,
+            [(w - 300) / 2, h - 32, (w - 300) / 2 + 300, h - 20]
+        );
+        assert!(
+            !driver.shown("world_list"),
+            "{size:?}: no world list before ServerList"
+        );
+
+        driver.until(|front| !front.worlds().is_empty());
+        assert!(driver.shown("world_list") && driver.shown("notice_1") && driver.shown("notice_2"));
+        assert!(!driver.shown("notice_3"), "{size:?}: one group per pair");
+        for k in 1..=2 {
+            assert_eq!(
+                driver.panel(&format!("notice_{k}/title_1")).text.as_deref(),
+                Some(format!("Note {}", k - 1).as_str())
+            );
+            assert_eq!(
+                driver.panel(&format!("notice_{k}/body_1")).text.as_deref(),
+                Some(format!("Body {}", k - 1).as_str())
+            );
+        }
+        let first = 42 + (h - 768) * 7 / 72;
+        let dt = f64::from(driver.front.front_time().dt);
+        let (mut list, mut notice) = (0.0, 0.0);
+        let mut frames = 0;
+        loop {
+            assert_eq!(
+                driver.panel("world_list").rect,
+                [0, list as i32 - 250, 160, list as i32],
+                "{size:?} frame {frames}"
+            );
+            for k in 1..=2 {
+                let x = w - notice as i32;
+                let top = first + 171 * (k - 1);
+                assert_eq!(
+                    driver.panel(&format!("notice_{k}")).rect,
+                    [x, top, x + 200, top + k * 50 + 30],
+                    "{size:?} notice {k} frame {frames}"
+                );
+            }
+            if list == 250.0 && notice == 203.0 {
+                break;
+            }
+            driver.frame();
+            frames += 1;
+            list = slide_step(list, 250.0, dt);
+            notice = slide_step(notice, 203.0, dt);
+            assert!(frames < 200);
+        }
+        assert!(frames > 5, "{size:?}: {frames} frames");
+        assert_eq!(driver.panel("world_list").rect, [0, 0, 160, 250]);
+        assert_eq!(driver.panel("notice_1").rect[..3], [w - 203, first, w - 3]);
+        assert_eq!(first, if h == 1200 { 84 } else { 42 });
+
+        // The world list works while the notices show; there is no close control to press first.
+        assert_eq!(colour(driver.panel("world_list/group_1")), 0xff00_ff00);
+        driver.key(NamedKey::ArrowDown, KeyCode::ArrowDown);
+        assert_eq!(colour(driver.panel("world_list/group_2")), 0xff00_ff00);
+        assert!(driver.shown("notice_1") && driver.shown("notice_2"));
+        assert!(!driver.shown("panel_account"));
+
+        // Back from nation select (GST-046): the same state, world list and notices with no account panel.
+        driver.connect(1);
+        driver.until(|front| front.screen() == Screen::NationSelect);
+        driver.click("nation_select", "back");
+        driver.until(|front| front.screen() == Screen::Login);
+        driver.until(|front| !front.worlds().is_empty());
+        for _ in 0..40 {
+            driver.frame();
+        }
+        assert!(!driver.shown("panel_account"));
+        assert!(driver.shown("copyright"));
+        assert!(driver.shown("world_list") && driver.shown("notice_1") && driver.shown("notice_2"));
+        assert_eq!(driver.panel("world_list").rect, [0, 0, 160, 250]);
+    }
+}
+
+// GST-052B: a refused login shows the classic account panel again and hides `rights`; the world list and notices stay
+// hidden.
+#[test]
+fn gst_052b_a_refused_classic_login_shows_the_panel_again_and_hides_rights() {
+    let mut driver = default_driver(
+        &classic_source(),
+        "notices=[{title='Note 0',text='Body 0'}]",
+        "[answers.login]\nresult='bad_credentials'",
+    );
+    driver.until(|front| front.screen() == Screen::Login);
+    driver.submit();
+    assert!(!driver.shown("panel_account"));
+    assert!(driver.shown("copyright"));
+    driver.role("login.bad_credentials");
+    assert!(driver.shown("panel_account"));
+    assert!(!driver.shown("copyright"));
+    assert!(!driver.shown("world_list") && !driver.shown("notice_1"));
+}
+
+/// The two-nation fixture with nation pages (GST-071A): `page_{nation}` fills the window and holds the nation's art
+/// (`ui/art-{nation}.ktx2`), its history text (white on page 1, green on page 2), its choose, next and back buttons.
+/// The window also holds an event text and `back` outside the pages. A font draws the texts.
+fn pages_source(fade: Option<f64>) -> MemorySource {
+    use cs_formats::layout;
+    use cs_profile::ProfileSource;
+
+    let mut source = fixture(true, false);
+    let mut nation = layout::read(&source.read("ui/nation.cslayout", 1 << 20).unwrap()).unwrap();
+    let find = |id: &str| {
+        nation
+            .root
+            .children
+            .iter()
+            .find(|node| node.id == id)
+            .unwrap()
+            .clone()
+    };
+    let (button, text) = (find("nation_1"), find("text_1"));
+    let root = nation.root.rect;
+    let mut children = vec![];
+    for (n, colour) in [(1, 0xffff_ffff_u32), (2, 0xff00_ff00)] {
+        let mut page = nation.root.clone();
+        page.id = format!("page_{n}");
+        page.rect = root;
+        let mut art = layout::read(&source.read("ui/login.cslayout", 1 << 20).unwrap())
+            .unwrap()
+            .root
+            .children
+            .into_iter()
+            .find(|node| node.id == "world_list")
+            .unwrap()
+            .children
+            .into_iter()
+            .find(|node| node.id == "group_1_left")
+            .unwrap();
+        art.id = "art".into();
+        art.rect = [root[0], root[1], root[0] + 100, root[1] + 100];
+        if let cs_formats::layout::NodeKind::Image { texture, .. } = &mut art.kind {
+            *texture = Some(format!("ui/art-{n}.ktx2"));
+        }
+        let mut history = text.clone();
+        history.id = "history".into();
+        history.rect = [root[0] + 5, root[1] + 40, root[0] + 135, root[1] + 65];
+        if let cs_formats::layout::NodeKind::Text(spec) = &mut history.kind {
+            spec.colour = colour;
+        }
+        let mut controls = vec![art, history];
+        for (id, x) in [("choose", 5), ("next", 100), ("back", 190)] {
+            let mut control = button.clone();
+            control.id = id.into();
+            control.rect = [root[0] + x, root[1] + 100, root[0] + x + 80, root[1] + 128];
+            controls.push(control);
+        }
+        page.children = controls;
+        children.push(page);
+    }
+    let mut event = text.clone();
+    event.id = "event".into();
+    children.push(event);
+    let mut back = button.clone();
+    back.id = "back".into();
+    children.push(back);
+    nation.root.children = children;
+    source.insert("ui/nation.cslayout", layout::write(&nation).unwrap());
+    source.insert(
+        cs_profile::engine::front::SCREENS_FILE,
+        "[nation_select]\n'nation_button.{nation}' = 'page_{nation}/choose'\n\
+         'nation_text.{nation}' = 'page_{nation}/history'\n",
+    );
+    source.insert(
+        "fonts/fixture.ttf",
+        include_bytes!("../../cs-testdata/fixtures/captures/regular.ttf").to_vec(),
+    );
+    let fade = fade.map_or_else(String::new, |fade| format!("page_fade = {fade}\n"));
+    with_front(source, &format!("[nation]\npages = true\n{fade}"))
+}
+
+/// What a frame draws of the nation pages: the alpha of each page's art and of its history text's glyphs (white on
+/// page 1, green on page 2), `None` when not drawn.
+fn page_alphas(driver: &mut Driver) -> [[Option<u32>; 2]; 2] {
+    let mut draw = UiDrawList::default();
+    driver.front.draw_ui(&mut draw);
+    [1, 2].map(|n| {
+        let art = draw
+            .quads
+            .iter()
+            .find(|quad| quad.texture == UiTexture::Asset(format!("ui/art-{n}.ktx2")))
+            .map(|quad| quad.colour >> 24);
+        let ink = if n == 1 { 0x00ff_ffff } else { 0x0000_ff00 };
+        let glyphs: Vec<u32> = draw
+            .quads
+            .iter()
+            .filter(|quad| {
+                matches!(quad.texture, UiTexture::GlyphAtlas(_)) && quad.colour & 0x00ff_ffff == ink
+            })
+            .map(|quad| quad.colour >> 24)
+            .collect();
+        assert!(glyphs.windows(2).all(|pair| pair[0] == pair[1]), "{glyphs:?}");
+        [art, glyphs.first().copied()]
+    })
+}
+
+impl Driver {
+    fn nation_shown(&self, path: &str) -> bool {
+        self.front
+            .ui
+            .windows
+            .window(self.id("nation_select"))
+            .unwrap()
+            .tree
+            .is_visible(self.node_id("nation_select", path))
+    }
+
+    fn await_nation_select(&mut self) {
+        self.until(|front| front.screen() == Screen::NationSelect);
+    }
+}
+
+// GST-071A (Q-2259): with `front.nation.pages` the screen opens on the first nation's page with the other page and
+// every control outside the pages hidden. "Next" turns the page in `front.nation.page_fade` (3 s) linearly: the page
+// left drawn at 1 − a, the new page over it at a, its texts at full opacity from the first frame. No control of either
+// page takes a press during the turn and a press then is lost. The last page's "Next" turns to the first.
+#[test]
+fn gst_071a_q2259_next_crossfades_for_three_seconds_and_ignores_presses() {
+    let mut driver = default_driver(&pages_source(None), "", "");
+    driver.worlds();
+    driver.connect(1);
+    driver.await_nation_select();
+    assert!(driver.nation_shown("page_1"));
+    for path in ["page_2", "event", "back"] {
+        assert!(!driver.nation_shown(path), "{path}");
+    }
+    assert_eq!(
+        driver.node("nation_select", "page_1/history").text.as_deref(),
+        Some("First nation history.")
+    );
+    assert_eq!(page_alphas(&mut driver), [[Some(255), Some(255)], [None, None]]);
+
+    driver.click("nation_select", "page_1/next");
+    let started = driver.front.front_time().now;
+    assert!(driver.nation_shown("page_1") && driver.nation_shown("page_2"));
+    // The first frame of the turn: a = 0, and the new page's text is already at full opacity.
+    assert_eq!(
+        page_alphas(&mut driver),
+        [[Some(255), Some(255)], [Some(0), Some(255)]]
+    );
+
+    // Presses on either page during the turn are lost: no confirmation, no new turn, and nothing once it ends.
+    driver.click("nation_select", "page_2/choose");
+    driver.click("nation_select", "page_1/choose");
+    driver.click("nation_select", "page_2/next");
+    assert!(driver.front.state().boxes.is_empty());
+    let elapsed = driver.front.front_time().now - started;
+    let a = elapsed / 3.0;
+    let alpha = |opacity: f64| Some((255.0 * opacity).round() as u32);
+    assert!(a > 0.0 && a < 1.0);
+    assert_eq!(
+        page_alphas(&mut driver),
+        [[alpha(1.0 - a), alpha(1.0 - a)], [alpha(a), Some(255)]]
+    );
+    while driver.nation_shown("page_1") {
+        let a = (driver.front.front_time().now - started) / 3.0;
+        assert!(a < 1.0, "the turn lasts 3 s");
+        assert_eq!(page_alphas(&mut driver)[1][0], alpha(a));
+        driver.frame();
+    }
+    let ended = driver.front.front_time().now - started;
+    assert!((3.0..3.0 + 0.04).contains(&ended), "{ended}");
+    assert!(driver.nation_shown("page_2"));
+    for _ in 0..3 {
+        driver.frame();
+    }
+    assert!(
+        driver.front.state().boxes.is_empty(),
+        "a press during the turn is not kept"
+    );
+    assert_eq!(page_alphas(&mut driver), [[None, None], [Some(255), Some(255)]]);
+
+    // After the turn the page takes presses again; the last page's "Next" turns to the first.
+    driver.click("nation_select", "page_2/next");
+    assert!(driver.nation_shown("page_1") && driver.nation_shown("page_2"));
+    for _ in 0..95 {
+        driver.frame();
+    }
+    assert!(driver.nation_shown("page_1") && !driver.nation_shown("page_2"));
+    driver.click("nation_select", "page_1/choose");
+    driver.role("nation.confirm");
+}
+
+// GST-071A (Q-2259): a page's "Exit" (`back.{nation}`) does what `back` does: back to the login screen in re-entry,
+// with the world list showing and no account panel; the next entry opens on the first nation's page again. A
+// `front.nation.page_fade` of its own sets the turn's length.
+#[test]
+fn gst_071a_q2259_exit_returns_to_the_world_list_and_the_next_entry_opens_on_the_first_page() {
+    let mut driver = default_driver(&pages_source(Some(0.5)), "", "");
+    driver.worlds();
+    driver.connect(1);
+    driver.await_nation_select();
+    driver.click("nation_select", "page_1/next");
+    let started = driver.front.front_time().now;
+    while driver.nation_shown("page_1") {
+        driver.frame();
+    }
+    let ended = driver.front.front_time().now - started;
+    assert!((0.5..0.5 + 0.04).contains(&ended), "{ended}");
+    assert!(driver.nation_shown("page_2"));
+
+    driver.click("nation_select", "page_2/back");
+    driver.until(|front| front.screen() == Screen::Login);
+    driver.until(|front| !front.worlds().is_empty());
+    assert!(driver.panel("panel_account").hidden);
+    assert!(!driver.panel("world_list").hidden);
+
+    driver.connect(1);
+    driver.await_nation_select();
+    assert!(driver.nation_shown("page_1"));
+    assert!(!driver.nation_shown("page_2"));
 }

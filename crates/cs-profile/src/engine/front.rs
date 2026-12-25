@@ -55,6 +55,8 @@ pub const PREVIEW_AREA: &str = "preview_area";
 
 /// GST-100A: `bar` (GST-100) or `corners`, the older select window.
 pub const SELECT_FORM: &str = "front.select.form";
+/// GST-100 (Q-2275): how many times a frame the `character_select` window is drawn, 1 or 2.
+pub const SELECT_DRAWS: &str = "front.select.draws";
 /// GST-092A: the string of the one information text for a used slot (arguments `level`, `class`, `name`).
 pub const SELECT_INFO: &str = "front.select.info";
 /// GST-092A: the string of the one information text for an empty slot.
@@ -62,9 +64,43 @@ pub const SELECT_EMPTY_HINT: &str = "front.select.empty_hint";
 /// GST-092A: the select window's role for its one information text.
 pub const SELECT_INFO_ROLE: &str = "info";
 
+/// GST-052B: `panels` (GST-052) or `classic`, the account bar whose world list and notices slide in after a login.
+pub const LOGIN_FORM: &str = "front.login.form";
+/// GST-052B: the classic login's world-list group, which drops in from the top edge.
+pub const WORLD_PANEL: &str = "world_panel";
+/// GST-052B: the classic login's copyright line, shown from the login on (nullable).
+pub const RIGHTS: &str = "rights";
+/// GST-050A: `server` keeps the order `ServerList` gives; `population` sorts the worlds lightest first.
+pub const WORLD_LIST_ORDER: &str = "front.world_list.order";
+/// GST-054A: the first notice sent goes in the last box and the others move up one.
+pub const NOTICE_FIRST_LAST: &str = "front.notice.first_last";
+/// GST-071A: nation select shows one page per nation.
+pub const NATION_PAGES: &str = "front.nation.pages";
+/// GST-071A: the seconds a page turn takes.
+pub const NATION_PAGE_FADE: &str = "front.nation.page_fade";
+
+/// GST-052B: whether the login is the classic one (`front.login.form = "classic"`).
+pub fn login_classic(profile: &Profile) -> bool {
+    profile.str(LOGIN_FORM) == Some("classic")
+}
+
+/// GST-071A: whether nation select shows one page per nation (`front.nation.pages`).
+pub fn nation_pages(profile: &Profile) -> bool {
+    profile.bool(NATION_PAGES) == Some(true)
+}
+
 /// GST-100A: whether the select window is the older one (`front.select.form = "corners"`).
 pub fn select_corners(profile: &Profile) -> bool {
     profile.str(SELECT_FORM) == Some("corners")
+}
+
+/// GST-100 (Q-2275): how many times a frame the `character_select` window is drawn (`front.select.draws`): 2 draws it
+/// once just before the UI pass and again in its place in it.
+pub fn select_draws(profile: &Profile) -> u8 {
+    profile
+        .int(SELECT_DRAWS)
+        .and_then(|draws| u8::try_from(draws).ok())
+        .unwrap_or(1)
 }
 
 /// GST-092A: whether the select window binds `info`, which then takes the place of GST-092's three texts.
@@ -117,8 +153,8 @@ fn create_preview_type() -> ValueType {
 
 fn create_preview_default() -> ProfileValue {
     ProfileValue::Record(BTreeMap::from([
-        ("fit".into(), 1.0.into()),
-        ("margin".into(), 0.2.into()),
+        ("fit".into(), 1.38.into()),
+        ("margin".into(), 0.0.into()),
         ("pitch".into(), 11.31.into()),
         ("turn".into(), (-18.0).into()),
         ("filter".into(), "point".into()),
@@ -249,11 +285,23 @@ pub fn register_profile(schema: &mut ProfileSchema) -> Result<(), RegisterError>
             false,
             "Centre the account panel and the world list in the viewport.",
         ),
+        Entry::switch(
+            LOGIN_FORM,
+            ValueType::enumeration(&["panels", "classic"]),
+            "panels",
+            "The login panels or the classic account bar with the world list and notices sliding in (GST-052B).",
+        ),
         Entry::binding(
             LOGIN_SCENE,
             ValueType::string(64),
             "",
             "Scene descriptor drawn behind the login screen; empty for none (GST-040A).",
+        ),
+        Entry::switch(
+            WORLD_LIST_ORDER,
+            ValueType::enumeration(&["server", "population"]),
+            "server",
+            "The order of the world list: as the server sends it, or lightest population first (GST-050A).",
         ),
         Entry::constant(
             "front.world_list.separator",
@@ -303,6 +351,12 @@ pub fn register_profile(schema: &mut ProfileSchema) -> Result<(), RegisterError>
             "#",
             "Notice item separator.",
         ),
+        Entry::switch(
+            NOTICE_FIRST_LAST,
+            ValueType::Bool,
+            false,
+            "Show the first notice in the last box and the others one box up (GST-054A).",
+        ),
         Entry::constant(
             "front.world_entry.origin",
             pixel_pair(),
@@ -326,6 +380,18 @@ pub fn register_profile(schema: &mut ProfileSchema) -> Result<(), RegisterError>
             ValueType::enumeration(&["auto", "always", "never"]),
             "auto",
             "When to show nation selection.",
+        ),
+        Entry::switch(
+            NATION_PAGES,
+            ValueType::Bool,
+            false,
+            "Show nation selection as one page per nation (GST-071A).",
+        ),
+        Entry::constant(
+            NATION_PAGE_FADE,
+            ValueType::float(0.0, 60.0),
+            3.0,
+            "Seconds a nation page turn takes (GST-071A).",
         ),
         Entry::binding(
             "front.select.level",
@@ -356,6 +422,12 @@ pub fn register_profile(schema: &mut ProfileSchema) -> Result<(), RegisterError>
             ValueType::enumeration(&["bar", "corners"]),
             "bar",
             "The select bar or the older select window with its buttons in the corners (GST-100A).",
+        ),
+        Entry::constant(
+            SELECT_DRAWS,
+            ValueType::int(1, 2),
+            1,
+            "How many times a frame the select window is drawn (GST-100).",
         ),
         Entry::binding(
             SELECT_INFO,
@@ -924,6 +996,9 @@ const SCREEN_ROLES: &[(&str, &[(&str, &str)])] = &[
             ("king.{nation}", "introduction/king_{nation}"),
             ("intro_text.{nation}", "introduction/text_{nation}"),
             ("account_status", "account_status"),
+            // GST-052B: used by the classic login only, with no default paths; `world_panel` is then required.
+            (WORLD_PANEL, ""),
+            (RIGHTS, ""),
         ],
     ),
     (
@@ -936,6 +1011,10 @@ const SCREEN_ROLES: &[(&str, &[(&str, &str)])] = &[
             ("nation_button.{nation}", "nation_{nation}"),
             ("nation_text.{nation}", "text_{nation}"),
             ("back", "back"),
+            // GST-071A: used with `front.nation.pages` only.
+            ("page.{nation}", "page_{nation}"),
+            ("next.{nation}", "page_{nation}/next"),
+            ("back.{nation}", "page_{nation}/back"),
         ],
     ),
     (
@@ -1053,6 +1132,7 @@ const OPTIONAL_SCREEN_ROLES: &[(&str, &str)] = &[
     ("login", "group_mark_left.{n}"),
     ("login", "group_mark_right.{n}"),
     ("login", "group_gauge.{n}.{m}"),
+    ("login", RIGHTS),
     ("world_entry", "gauge.{n}"),
 ];
 
@@ -1119,11 +1199,24 @@ pub fn screen_role_mark(window: &str, role: &str) -> RoleMark {
 /// GST-114A: `preview_area` is used only by the create screen (`front.create.form = "screen"`).
 ///
 /// GST-092A: with `info` bound, the select window's `name`, `level` and `class` are not required.
+///
+/// GST-052B: `world_panel` and `rights` are used by the classic login only.
+///
+/// GST-071A: the pages' roles are used with `front.nation.pages` only, and `back` may then be unbound.
 pub fn screen_role_unused(profile: &Profile, window: &str, role: &str) -> bool {
     match (window, role) {
         ("character_select", "start") => profile.bool("front.select.select_or_create") == Some(true),
         ("character_create", PREVIEW_AREA) => !create_screen(profile),
         ("character_select", "name" | "level" | "class") => select_info_bound(profile),
+        ("login", WORLD_PANEL | RIGHTS) => !login_classic(profile),
+        ("nation_select", "back") => nation_pages(profile),
+        ("nation_select", role)
+            if ["page.{nation}", "next.{nation}", "back.{nation}"]
+                .iter()
+                .any(|pattern| family(pattern, role).is_some()) =>
+        {
+            !nation_pages(profile)
+        }
         _ => false,
     }
 }
@@ -1290,6 +1383,18 @@ fn validate_create_screen(profile: &Profile) -> Checked {
             screen_path(profile, "character_create", PREVIEW_AREA).is_some_and(|path| !path.is_empty()),
             "front.create.form = \"screen\" needs a preview_area control path (GST-114A)",
         )
+}
+
+/// GST-052B: the classic login slides the world list's group in, and that group has no default path, so a profile
+/// that turns the form on maps `world_panel` to a control path in `profile/ui/screens.toml`.
+fn validate_classic_login(profile: &Profile) -> Checked {
+    if !login_classic(profile) {
+        return Ok(());
+    }
+    Check::root(SCREENS_FILE).at("login").at(WORLD_PANEL).require(
+        screen_path(profile, "login", WORLD_PANEL).is_some_and(|path| !path.is_empty()),
+        "front.login.form = \"classic\" needs a world_panel control path (GST-052B)",
+    )
 }
 
 /// The login roles a list-control world list has no place for (GST-052A): the group names and marks of GST-052 and
@@ -2216,6 +2321,7 @@ pub(crate) fn validate_files(
     }
     check(validate_world_list_form(profile, source, &data.windows));
     check(validate_create_screen(profile));
+    check(validate_classic_login(profile));
     if let Some(doc) = document(MESSAGES_FILE) {
         check(validate_messages(doc));
     }
@@ -3793,6 +3899,19 @@ mod tests {
         }
     }
 
+    /// GST-100 (Q-2275): `front.select.draws` is 1 or 2, default 1.
+    #[test]
+    fn gst_100_select_draws_is_one_or_two_default_one() {
+        assert_eq!(select_draws(&load(MemorySource::new()).unwrap()), 1);
+        let profile = load(MemorySource::new().with(FRONT_FILE, "[select]\ndraws = 2\n")).unwrap();
+        assert_eq!(select_draws(&profile), 2);
+        for draws in [0, 3] {
+            let error = load(MemorySource::new().with(FRONT_FILE, format!("[select]\ndraws = {draws}\n")))
+                .unwrap_err();
+            assert!(error.to_string().contains("select.draws"), "{draws}: {error}");
+        }
+    }
+
     /// GST-092A, GST-100A: `front.select.form` (default `bar`), `front.select.info` and `front.select.empty_hint`;
     /// with `info` bound, the select window's `name`, `level` and `class` are not required.
     #[test]
@@ -4281,6 +4400,7 @@ mod tests {
             ("world_entry.gauge.medium", 4, 1, 64),
             ("world_entry.gauge.high", 8, 1, 64),
             ("world_entry.gauge.full", 12, 1, 64),
+            ("select.draws", 1, 1, 2),
             ("create.help_colour", 0xffff_ff00, 0, 0xffff_ffff),
         ] {
             let entry = schema.entry(&format!("front.{key}")).unwrap();
@@ -4546,8 +4666,8 @@ mod tests {
         assert!(load_variants(&format!("variants=[{rows}{{window='demo'}}]")).is_err());
     }
 
-    // GST-114A: `front.create.form` defaults to `overlay`; `front.create.preview` has its own defaults (fit 1, margin
-    // 0.2, pitch 11.31, turn -18, IWN-023's light and filter) and reads a profile's own values.
+    // GST-114A: `front.create.form` defaults to `overlay`; `front.create.preview` has its own defaults (fit 1.38, margin
+    // 0, Q-2278; pitch 11.31, turn -18, IWN-023's light and filter) and reads a profile's own values.
     #[test]
     fn gst_114a_create_form_and_preview_defaults_and_values() {
         let profile = load(MemorySource::new()).unwrap();
@@ -4562,8 +4682,8 @@ mod tests {
         assert_eq!(
             CreatePreviewSettings::from_profile(&profile),
             Some(CreatePreviewSettings {
-                fit: 1.0,
-                margin: 0.2,
+                fit: 1.38,
+                margin: 0.0,
                 pitch: 11.31,
                 turn: -18.0,
                 filter: super::super::items_ui::PreviewFilter::Point,
@@ -4641,5 +4761,117 @@ mod tests {
             screen_path(&screen, "character_create", PREVIEW_AREA).as_deref(),
             Some("races/model")
         );
+    }
+
+    // GST-050A, GST-054A: `front.world_list.order` (default `server`, or `population`) and `front.notice.first_last`
+    // (default false) read a profile's own values and refuse others.
+    #[test]
+    fn gst_050a_gst_054a_world_order_and_first_notice_last_keys() {
+        let schema = engine::profile_schema().unwrap();
+        let order = schema.entry(WORLD_LIST_ORDER).unwrap();
+        assert_eq!(order.default, ProfileValue::from("server"));
+        assert_eq!(order.ty, ValueType::enumeration(&["server", "population"]));
+        let first_last = schema.entry(NOTICE_FIRST_LAST).unwrap();
+        assert_eq!(first_last.default, ProfileValue::Bool(false));
+        let profile = load(MemorySource::new()).unwrap();
+        assert_eq!(profile.str(WORLD_LIST_ORDER), Some("server"));
+        assert_eq!(profile.bool(NOTICE_FIRST_LAST), Some(false));
+        let profile = load(MemorySource::new().with(
+            FRONT_FILE,
+            "[world_list]\norder = 'population'\n[notice]\nfirst_last = true\n",
+        ))
+        .unwrap();
+        assert_eq!(profile.str(WORLD_LIST_ORDER), Some("population"));
+        assert_eq!(profile.bool(NOTICE_FIRST_LAST), Some(true));
+        for bad in ["[world_list]\norder = 'name'\n", "[notice]\nfirst_last = 1\n"] {
+            assert!(load(MemorySource::new().with(FRONT_FILE, bad)).is_err(), "{bad}");
+        }
+    }
+
+    // GST-052B: `front.login.form` defaults to `panels`; the classic form requires a `world_panel` path, which has no
+    // default, and `world_panel` and `rights` are unused in the panels form. `rights` is nullable: never reported.
+    #[test]
+    fn gst_052b_the_classic_login_requires_a_world_panel_path() {
+        let panels = load(MemorySource::new()).unwrap();
+        assert_eq!(panels.str(LOGIN_FORM), Some("panels"));
+        assert!(!login_classic(&panels));
+        for role in [WORLD_PANEL, RIGHTS] {
+            assert!(screen_role_unused(&panels, "login", role), "{role}");
+            assert_eq!(screen_path(&panels, "login", role).as_deref(), Some(""), "{role}");
+        }
+        assert!(!screen_role_unused(&panels, "login", "panel"));
+        assert_eq!(screen_role_mark("login", RIGHTS), RoleMark::Optional);
+        assert_eq!(screen_role_mark("login", WORLD_PANEL), RoleMark::Required);
+
+        let error = load(MemorySource::new().with(FRONT_FILE, "[login]\nform = 'classic'\n")).unwrap_err();
+        assert!(
+            error
+                .problems
+                .iter()
+                .any(|problem| problem.file == SCREENS_FILE
+                    && problem.key.as_deref() == Some("login.world_panel")),
+            "{error}"
+        );
+        let classic = load(
+            MemorySource::new()
+                .with(FRONT_FILE, "[login]\nform = 'classic'\n")
+                .with(
+                    SCREENS_FILE,
+                    "[login]\nworld_panel = 'servers'\nrights = 'copyright'\n",
+                ),
+        )
+        .unwrap();
+        assert!(login_classic(&classic));
+        for role in [WORLD_PANEL, RIGHTS] {
+            assert!(!screen_role_unused(&classic, "login", role), "{role}");
+        }
+        assert_eq!(
+            screen_path(&classic, "login", WORLD_PANEL).as_deref(),
+            Some("servers")
+        );
+        assert!(load(MemorySource::new().with(FRONT_FILE, "[login]\nform = 'bar'\n")).is_err());
+    }
+
+    // GST-071A: `front.nation.pages` (default false) and `front.nation.page_fade` (default 3 s); the pages' roles are
+    // used only with pages on, and `back` may then be unbound.
+    #[test]
+    fn gst_071a_nation_page_keys_and_roles() {
+        let schema = engine::profile_schema().unwrap();
+        let fade = schema.entry(NATION_PAGE_FADE).unwrap();
+        assert_eq!(fade.default, ProfileValue::Float(3.0));
+        assert_eq!(fade.ty, ValueType::float(0.0, 60.0));
+        let off = load(MemorySource::new()).unwrap();
+        assert_eq!(off.bool(NATION_PAGES), Some(false));
+        assert!(!nation_pages(&off));
+        assert_eq!(off.float(NATION_PAGE_FADE), Some(3.0));
+        for role in ["page.1", "next.2", "back.1"] {
+            assert!(screen_role_unused(&off, "nation_select", role), "{role}");
+        }
+        assert!(!screen_role_unused(&off, "nation_select", "back"));
+        assert_eq!(
+            screen_path(&off, "nation_select", "next.2").as_deref(),
+            Some("page_2/next")
+        );
+
+        let on =
+            load(MemorySource::new().with(FRONT_FILE, "[nation]\npages = true\npage_fade = 1.5\n")).unwrap();
+        assert!(nation_pages(&on));
+        assert_eq!(on.float(NATION_PAGE_FADE), Some(1.5));
+        for role in ["page.1", "next.2", "back.1"] {
+            assert!(!screen_role_unused(&on, "nation_select", role), "{role}");
+            assert_eq!(
+                screen_role_mark("nation_select", role),
+                RoleMark::Required,
+                "{role}"
+            );
+        }
+        assert!(screen_role_unused(&on, "nation_select", "back"));
+        assert!(!screen_role_unused(&on, "nation_select", "nation_button.1"));
+        for bad in ["page_fade = -1", "page_fade = 61", "pages = 'yes'"] {
+            assert!(
+                load(MemorySource::new().with(FRONT_FILE, format!("[nation]\n{bad}\n"))).is_err(),
+                "{bad}"
+            );
+        }
     }
 }

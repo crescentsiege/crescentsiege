@@ -689,6 +689,46 @@ fn t_csc_07_cache_lru_corruption_wrap_clear_batch_and_retry() {
     assert!(retry.windows(2).all(|pair| pair[1] >= pair[0] + 900));
 }
 
+// MAP-210 (Q-2281), INP-078, CSC-083: walking closes a `hide_on_move` `symbol_source` and leaves nothing waiting:
+// the next symbol command opens it again.
+#[test]
+fn map_210_q2281_walking_closes_the_symbol_source_and_it_opens_again() {
+    let mut source = profile_source(PROFILE, false);
+    let mut bindings = source
+        .read(cs_profile::engine::controls::BINDINGS_FILE, 32768)
+        .unwrap_or_default();
+    bindings.extend_from_slice(b"\n[[bind]]\naction='move_forward'\nkeys=['KeyW']\n");
+    source.insert(cs_profile::engine::controls::BINDINGS_FILE, bindings);
+    let temp = tempfile::tempdir().unwrap();
+    let script = WorldScript::new(OWN).at(0, own_symbol(0));
+    let (mut front, mut clock, recording) = session(script, &source, temp.path());
+    {
+        let ui = &mut front.ui.windows;
+        let id = ui.named_window("symbol_source").unwrap();
+        ui.add_layout_style(id, cs_formats::layout::WindowStyle::HideOnMove);
+    }
+    pressed(&mut front, &mut clock, KeyCode::KeyY);
+    framed_until(&mut front, &mut clock, |front| visible(front, "symbol_source"));
+    let position = front.world_player().unwrap().position;
+    for down in [true, false] {
+        key(&mut front, KeyCode::KeyW, down);
+        crate::step_player(&mut front, &mut clock);
+    }
+    framed(&mut front, &mut clock, 1);
+    assert_ne!(
+        front.world_player().unwrap().position,
+        position,
+        "the player walked"
+    );
+    assert!(!visible(&front, "symbol_source"), "walking closes the window");
+    pressed(&mut front, &mut clock, KeyCode::KeyY);
+    framed_until(&mut front, &mut clock, |front| visible(front, "symbol_source"));
+    assert!(
+        symbol_requests(&recording).is_empty(),
+        "nothing was sent or left waiting"
+    );
+}
+
 fn ranking(id: u8, entries: Vec<RankEntry>, own: Option<OwnRank>) -> Reply {
     Reply::RankingPage {
         ranking: id,

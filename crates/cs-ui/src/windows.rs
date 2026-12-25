@@ -131,6 +131,9 @@ pub struct WindowPointer {
     pub pass_through: Vec<NodeId>,
     /// None leaves the layout's drag rectangle in use.
     pub drag_handles: Option<Vec<NodeId>>,
+    /// HUD-108 (Q-2283): the layout's drag rectangle starts a move beside the `drag_handles` listed, on a press that
+    /// is inside the window's hit rectangle and over no `pass_through` control.
+    pub drag_area: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -268,12 +271,15 @@ impl UiWindow {
 
     fn claims_pointer(&self, point: CursorPosition) -> bool {
         self.pointer.popup.is_some_and(|id| self.hit_control(id, point))
-            || self.hit_window(point)
-                && !self
-                    .pointer
-                    .pass_through
-                    .iter()
-                    .any(|&id| self.hit_control(id, point))
+            || self.hit_window(point) && !self.passes_through(point)
+    }
+
+    /// Whether `point` is over a shown `pass_through` control.
+    fn passes_through(&self, point: CursorPosition) -> bool {
+        self.pointer
+            .pass_through
+            .iter()
+            .any(|&id| self.hit_control(id, point))
     }
 
     fn sound(&self, opening: bool) -> Option<UiEvent> {
@@ -1995,7 +2001,8 @@ impl WindowManager {
         {
             if handle.is_some()
                 || !window.locked
-                    && window.pointer.drag_handles.is_none()
+                    && (window.pointer.drag_handles.is_none() || window.pointer.drag_area)
+                    && !window.passes_through(point)
                     && root
                         .and_then(|node| window.tree.node(node)?.drag)
                         .is_some_and(|drag| contains_exclusive(drag, point))
@@ -2541,6 +2548,105 @@ styles = ['never_focus']
         assert_eq!(windows.window(id).unwrap().rect(), [170, 80, 270, 120]);
         windows.resize([600, 300], scale);
         assert_eq!(windows.window(id).unwrap().rect(), [170, 80, 270, 120]);
+    }
+
+    // HUD-108 (Q-2283): with `drag_area` the layout's drag rectangle starts a move beside the drag handles, on a
+    // press that no child takes, inside the hit control and over no `pass_through` control, and not while locked;
+    // without it a handle list turns the drag rectangle off.
+    #[test]
+    fn hud_108_q2283_the_drag_area_moves_the_window_beside_its_handles() {
+        let registry = registry::read(b"[panel]\nlayout = 'ui/panel.cslayout'\nplace = 'file'").unwrap();
+        let mut windows = WindowManager::new(registry, [400, 200], UiScale::default()).unwrap();
+        let layout = layout::read(
+            b"format = 1\ndesign_size = [400, 200]\n[root]\nkind = 'window'\nrect = [0, 0, 100, 40]\n\
+              drag = [0, 0, 100, 20]\n\
+              [[root.children]]\nkind = 'window'\nid = 'handle'\nrect = [10, 25, 30, 35]\n\
+              [[root.children]]\nkind = 'window'\nid = 'glass'\nrect = [40, 0, 60, 20]\n\
+              [[root.children]]\nkind = 'window'\nid = 'top'\nrect = [0, 0, 100, 20]",
+        )
+        .unwrap();
+        let encoded = layout::write(&layout).unwrap();
+        windows.insert_layout(
+            "ui/panel.cslayout".into(),
+            layout::read(encoded.as_bytes()).unwrap(),
+        );
+        let id = windows.create("panel", 0).unwrap();
+        assert!(windows.show(id, true));
+        let tree = &windows.window(id).unwrap().tree;
+        let [handle, glass, top] = ["handle", "glass", "top"].map(|name| tree.find([name]).unwrap());
+        // Presses at `from` and moves 30 px right and 20 px down, returning how far the window went.
+        let drag = |windows: &mut WindowManager, pointer: WindowPointer, locked: bool, from: [f64; 2]| {
+            windows.move_to(id, [0, 0]);
+            windows.set_window_pointer(id, pointer);
+            windows.set_locked(id, locked);
+            let at = |[x, y]: [f64; 2]| Some(CursorPosition { x, y });
+            let button = |press, held, release| MouseButtonState {
+                press,
+                held,
+                release,
+                ..MouseButtonState::default()
+            };
+            let mut events = Vec::new();
+            for (cursor, left) in [
+                (at(from), button(true, true, false)),
+                (at([from[0] + 30.0, from[1] + 20.0]), button(false, true, false)),
+                (at([from[0] + 30.0, from[1] + 20.0]), button(false, false, true)),
+            ] {
+                let previous = windows.sample_cursor(cursor);
+                let input = UiInput {
+                    cursor,
+                    left,
+                    ..UiInput::default()
+                };
+                windows.mouse(&input, &previous, &mut (), &mut events);
+            }
+            let [x, y, _, _] = windows.window(id).unwrap().rect();
+            [x, y]
+        };
+        let pointer = |drag_area, hit, pass_through: &[NodeId]| WindowPointer {
+            hit,
+            pass_through: pass_through.to_vec(),
+            drag_handles: Some(vec![handle]),
+            drag_area,
+            ..WindowPointer::default()
+        };
+        let strip = [80.0, 10.0];
+        assert_eq!(
+            drag(&mut windows, pointer(false, None, &[]), false, strip),
+            [0, 0]
+        );
+        assert_eq!(
+            drag(&mut windows, pointer(true, None, &[]), false, strip),
+            [30, 20]
+        );
+        assert_eq!(
+            drag(&mut windows, pointer(true, None, &[]), false, [20.0, 30.0]),
+            [30, 20]
+        );
+        assert_eq!(
+            drag(&mut windows, pointer(true, None, &[]), false, [80.0, 30.0]),
+            [0, 0]
+        );
+        assert_eq!(drag(&mut windows, pointer(true, None, &[]), true, strip), [0, 0]);
+        assert_eq!(
+            drag(&mut windows, pointer(true, None, &[glass]), false, [50.0, 10.0]),
+            [0, 0]
+        );
+        assert_eq!(
+            drag(&mut windows, pointer(true, None, &[glass]), false, strip),
+            [30, 20]
+        );
+        assert_eq!(
+            drag(&mut windows, pointer(true, Some(top), &[]), false, strip),
+            [30, 20]
+        );
+        assert_eq!(
+            drag(&mut windows, pointer(true, Some(handle), &[]), false, strip),
+            [0, 0]
+        );
+        // Without handles the drag rectangle works as before, `drag_area` or not.
+        let plain = WindowPointer::default();
+        assert_eq!(drag(&mut windows, plain, false, strip), [30, 20]);
     }
 
     fn front_to_back(windows: &WindowManager) -> Vec<&str> {

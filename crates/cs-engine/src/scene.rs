@@ -16,6 +16,7 @@ mod world;
 pub use benchmark::{BenchFrame, CpuStage, CpuTimings};
 pub use character::Character;
 pub use debug_draw::{DebugViews, LineDrawer, Lines};
+pub(crate) use draw::CharacterEffects;
 pub use draw::{CLEAR, CharacterUi, Object, ObjectDraws, Placement, Preview, SceneRenderer, View};
 pub use geometry::mesh_node_matrix;
 pub use world::{

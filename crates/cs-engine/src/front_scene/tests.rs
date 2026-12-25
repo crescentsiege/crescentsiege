@@ -1351,6 +1351,90 @@ fn eng_067_a_plug_effect_starts_once_its_meshes_are_resident() {
     drop(pool);
 }
 
+/// GST-114A (Q-2278): the create preview drawn alone into an area (IWN-023's area model) draws its hand items' glows
+/// and attached effects as in the world, from where the scene's update left them at the preview's placement: drawn
+/// with them, the area differs from the model drawn alone, which is all it showed before.
+#[cfg(feature = "gpu")]
+#[test]
+fn gst_114a_the_create_area_draws_the_hand_items_glow_and_attached_effects() {
+    use cs_profile::engine::{items_ui::PreviewFilter, merchant_profile::PreviewLight};
+
+    use crate::scene::{Placement, SceneRenderer, View, camera::Camera};
+
+    for (name, (_folder, mut assets, options)) in [
+        ("effect plug", effect_plug_assets()),
+        ("weapon glow", weapon_glow_assets("")),
+    ] {
+        let size = PixelSize::new(64, 64);
+        let video = SelectVideo {
+            shadows: false,
+            ..SelectVideo::default()
+        };
+        let preview = armed_preview(&mut assets, options);
+        let mut scene = armed_scene(&mut assets, options, size, video, &[]);
+        scene.set_create_preview(&mut assets, Some(preview)).unwrap();
+        scene.create_preview_mut().unwrap().placement = Placement::default();
+        for _ in 0..3 {
+            scene
+                .update(size, &assets, Duration::from_millis(100), video)
+                .unwrap();
+        }
+        let camera = Camera {
+            target: Vec3::new(0.0, 1.0, 0.0),
+            distance: 4.0,
+            far: 8.0,
+            yaw: std::f32::consts::PI,
+            pitch: 0.0,
+            orthographic_height: Some(3.0),
+            ..Camera::default()
+        };
+        let light = PreviewLight {
+            position: [0.0, 2.0, 10.0],
+            colour: 0xFFFF_FFFF,
+            attenuation: 0.5,
+            range: 100.0,
+        };
+        let view = View::area_model(
+            &camera,
+            size,
+            Duration::ZERO,
+            [0.5; 3],
+            light,
+            PreviewFilter::Point,
+        );
+        let mut renderer = SceneRenderer::new(&assets.gpu, options).unwrap();
+        let read = |prepared: cs_render::passes::PreparedScene| {
+            let mut output = OffscreenTarget::with_device(&assets.gpu, size, options).unwrap();
+            output
+                .render(cs_render::Color::TRANSPARENT, |pass| prepared.present(pass))
+                .unwrap();
+            output.read_back().unwrap().rgba
+        };
+        let with_effects = read(
+            scene
+                .prepare_create_area(&mut renderer, size, &assets, &camera, &view, true)
+                .unwrap()
+                .unwrap(),
+        );
+        let object = scene.create_preview_mut().unwrap();
+        let alone = read(
+            renderer
+                .prepare_lit(size, &assets, std::slice::from_mut(object), &view)
+                .unwrap(),
+        );
+        assert!(
+            alone.chunks(4).any(|pixel| pixel[3] != 0),
+            "{name}: the model draws"
+        );
+        let changed = with_effects
+            .chunks(4)
+            .zip(alone.chunks(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(changed > 0, "{name}: the area draws the item's effects");
+    }
+}
+
 /// `resolver` with `id` declared as a character plug instead of its own kind, as a package whose manifest names
 /// the asset wrongly would.
 #[cfg(feature = "gpu")]
@@ -2726,6 +2810,45 @@ fn gst_080a_a_built_scene_draws_its_objects_and_skips_a_missing_one() {
         (right - left).abs() > 10.0,
         "placed at its position: {left} {right}"
     );
+}
+
+// GST-081 (Q-2277), T-GST-09: a scene with no zone draws its `fog`, measured as the distance from the eye: the face of
+// an object 28 m from the eye takes 0.2 of white fog from 10 to 100 m, and the backdrop colour is not fogged.
+#[cfg(feature = "gpu")]
+#[test]
+fn gst_081_a_scene_with_no_zone_draws_its_fog_from_the_eye() {
+    let (_folder, mut assets, options) = built_assets(|_| {});
+    let size = PixelSize::new(48, 48);
+    let backdrop = [32, 64, 128, 255];
+    // The box's front face is 0.5 m before its centre: 28 m from the eye.
+    let mut scene_with = |fog: &str| {
+        let camera = motion(&format!(
+            "backdrop = 0xFF204080\nenvironment_lights = false\ncamera = {{ fov = 0.1, near = 0.1, far = 100 }}\n\
+             view = {{ eye = [0, 0, 28.5], at = [0, 0, 0] }}\n\
+             lights = [{{ kind = 'directional', direction = [0, 0, -1], diffuse = [0.5, 0.5, 0.5, 1], ambient = [0.3, 0.3, 0.3, 1] }}]\n\
+             objects = [{{ model = 'meshes/indices_u16.glb' }}]\n{fog}"
+        ));
+        let mut scene =
+            SelectScene::load(&mut assets, camera, &[], options, size, SelectVideo::default()).unwrap();
+        drawn(&mut scene, &assets, options, size)
+    };
+    let clear = scene_with("");
+    let fogged = scene_with("fog = { colour = 0xFFFFFFFF, start = 10, end = 100 }");
+    let centre = (size.height / 2 * size.width + size.width / 2) as usize;
+    assert_ne!(clear[centre], backdrop, "the object covers the centre");
+    for (index, (plain, fogged)) in clear.iter().zip(&fogged).enumerate() {
+        if *plain == backdrop {
+            assert_eq!(*fogged, backdrop, "the backdrop is not fogged at {index}");
+            continue;
+        }
+        for channel in 0..3 {
+            let expected = f32::from(plain[channel]) * 0.8 + 255.0 * 0.2;
+            assert!(
+                (f32::from(fogged[channel]) - expected).abs() <= 2.0,
+                "pixel {index}: {plain:?} fogged to {fogged:?}, expected {expected} in channel {channel}"
+            );
+        }
+    }
 }
 
 /// A backdrop scene lit only by its hover spot, looking at slot 0.

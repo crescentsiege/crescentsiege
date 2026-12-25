@@ -1438,6 +1438,13 @@ impl CreatePreview {
                 self.show(scene, assets, request.key, request.appearance, model)?;
             }
         }
+        // GST-114A (Q-2278): the create screen's model stands at the area's origin, turned by the front's angle, so
+        // that the scene's update leaves its glows and attached effects where the area draws it.
+        if let Some(area) = front.create_screen_preview()
+            && let Some(object) = scene.create_preview_mut()
+        {
+            object.placement = area_placement(area.angle);
+        }
         if let Some(object) = scene.create_preview_mut()
             && let Preview::Character(character) = &mut object.preview
         {
@@ -1462,7 +1469,8 @@ impl CreatePreview {
     /// place of `iwn.preview`): an orthographic view of the area's size whose height is F = h × `fit` + `margin`, looking
     /// at F ÷ 2 above the model's origin, pitched down by `pitch`, the model turned by the front's angle, lit by the one
     /// point light and `ambient`. It draws the select scene's GST-120 actor, which the scene keeps updating (it is
-    /// not drawn), at the origin for this draw only; nothing advances in the draw. `None` while the front draws none
+    /// not drawn) at the area's origin ([`Self::update`]), with its hand items' glows and attached effects as in the
+    /// world (Q-2278; none with `weapon_effects` off); nothing advances in the draw. `None` while the front draws none
     /// (the overlay form, no race chosen) or no model is built.
     pub fn prepare_area(
         &mut self,
@@ -1471,6 +1479,7 @@ impl CreatePreview {
         assets: &Assets,
         options: RenderOptions,
         ambient: [f32; 3],
+        weapon_effects: bool,
     ) -> Result<Option<cs_render::wgpu::TextureView>> {
         let Some(area) = front.create_screen_preview() else {
             return Ok(None);
@@ -1504,14 +1513,10 @@ impl CreatePreview {
             Some(renderer) => renderer,
             None => self.area.insert(SceneRenderer::new(&assets.gpu, options)?),
         };
-        let placement = object.placement;
-        object.placement = Placement {
-            heading: area.angle.to_radians(),
-            ..Placement::default()
-        };
-        let prepared = renderer.prepare_lit(size, assets, std::slice::from_mut(object), &view);
-        object.placement = placement;
-        Ok(Some(prepared?.into_texture()))
+        // Where the update placed it (`area_placement`), whose glows and attached effects it left there.
+        object.placement = area_placement(area.angle);
+        let prepared = scene.prepare_create_area(renderer, size, assets, &camera, &view, weapon_effects)?;
+        Ok(prepared.map(cs_render::passes::PreparedScene::into_texture))
     }
 
     /// Shows `model` at the create slot for `key` with `appearance`, or none.
@@ -1961,6 +1966,14 @@ impl PreviewCatalog {
     }
 }
 
+/// GST-114A: where the create screen's model stands: at the area's origin, turned by `angle` degrees.
+fn area_placement(angle: f32) -> Placement {
+    Placement {
+        heading: angle.to_radians(),
+        ..Placement::default()
+    }
+}
+
 /// GST-114A: IWN-023's orthographic framing with `front.create.preview`: the fitted height F = h × `fit` + `margin`,
 /// the camera looking at F ÷ 2 above the model's origin from in front of it, pitched down by `pitch`.
 fn create_camera(dimensions: LookDimensions, settings: front::CreatePreviewSettings) -> Camera {
@@ -2008,8 +2021,8 @@ fn starting_equipment(profile: &Profile, items: &ItemCatalog, row: Option<&Creat
 mod screen_tests {
     use super::*;
 
-    // GST-114A: IWN-023's framing with `front.create.preview`'s defaults: F = h + 0.2 m, looking at F ÷ 2 from in
-    // front of the model, pitched down by 11.31°.
+    // GST-114A: IWN-023's framing with `front.create.preview`'s defaults: F = 1.38 h (Q-2278), looking at F ÷ 2 from in
+    // front of the model, pitched down by 11.31°; a profile's `margin` adds to it.
     #[test]
     fn gst_114a_the_preview_frames_the_model_height_plus_its_margin() {
         let profile = cs_profile::Profile::defaults(
@@ -2019,7 +2032,7 @@ mod screen_tests {
         let settings = front::CreatePreviewSettings::from_profile(&profile).unwrap();
         assert_eq!(
             [settings.fit, settings.margin, settings.pitch, settings.turn],
-            [1.0, 0.2, 11.31, -18.0]
+            [1.38, 0.0, 11.31, -18.0]
         );
         let dimensions = LookDimensions {
             scale: [1.0; 3],
@@ -2027,8 +2040,8 @@ mod screen_tests {
             height: 1.8,
         };
         let camera = create_camera(dimensions, settings);
-        assert!((camera.orthographic_height.unwrap() - 2.0).abs() < 1e-6);
-        assert!((camera.target.y - 1.0).abs() < 1e-6);
+        assert!((camera.orthographic_height.unwrap() - 2.484).abs() < 1e-5);
+        assert!((camera.target.y - 1.242).abs() < 1e-5);
         assert_eq!([camera.target.x, camera.target.z], [0.0, 0.0]);
         assert_eq!(camera.yaw, std::f32::consts::PI);
         assert!((camera.pitch + 11.31_f32.to_radians()).abs() < 1e-6);
@@ -2038,6 +2051,12 @@ mod screen_tests {
             ..settings
         };
         assert!((create_camera(dimensions, fitted).orthographic_height.unwrap() - 2.7).abs() < 1e-6);
+        let margined = front::CreatePreviewSettings {
+            fit: 1.0,
+            margin: 0.2,
+            ..settings
+        };
+        assert!((create_camera(dimensions, margined).orthographic_height.unwrap() - 2.0).abs() < 1e-6);
     }
 
     // GST-114A: 40° a second while inside, wrapping at 360°; back at the same speed outside, stopping at `turn`.

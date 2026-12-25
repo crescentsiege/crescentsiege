@@ -250,7 +250,7 @@ fn start_shaped(
     source.insert(NO_ICON, Vec::new());
     source.insert(
         cs_profile::engine::controls::BINDINGS_FILE,
-        "[[bind]]\naction='window:inventory'\nkeys=['KeyI']\n[[bind]]\naction='turn_left'\nkeys=['KeyA']\n[[bind]]\naction='hotkey:1'\nkeys=['Digit1']",
+        "[[bind]]\naction='window:inventory'\nkeys=['KeyI']\n[[bind]]\naction='turn_left'\nkeys=['KeyA']\n[[bind]]\naction='hotkey:1'\nkeys=['Digit1']\n[[bind]]\naction='move_forward'\nkeys=['KeyW']",
     );
     let mut registry = String::from_utf8(source.read(layout::registry::ASSET_ID, 32768).unwrap()).unwrap();
     registry += "[inventory]\nlayout='ui/item-test.cslayout'\nplace='centre'\n[loot]\nlayout='ui/loot-test.cslayout'\n[count_dialog]\nlayout='ui/count-test.cslayout'\n";

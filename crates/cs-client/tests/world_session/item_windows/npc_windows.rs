@@ -64,6 +64,116 @@ fn t_iwn_095_loot_ignores_escape_but_close_button_clears_selection() {
     assert!(item_core(&front).copy.loot.is_none());
 }
 
+/// Gives `window` the styles MAP-210 gives it (Q-2281), as its layout would.
+pub(super) fn style_window(front: &mut FrontRuntime, window: &str, styles: &[layout::WindowStyle]) {
+    let ui = &mut front.ui.windows;
+    let id = ui.named_window(window).unwrap();
+    for style in styles {
+        ui.add_layout_style(id, *style);
+    }
+}
+
+pub(super) const MENU_STYLES: [layout::WindowStyle; 2] =
+    [layout::WindowStyle::HidesOthers, layout::WindowStyle::HideOnMove];
+
+// MAP-210 (Q-2281), UIS-023, IWN-061, IWN-062, IWN-070: with the menu `hides_others` and `hide_on_move`, a
+// sub-menu choice still replaces the menu, and a shop or storage choice still opens its window, which hides the menu:
+// the choice ended the menu, so no `NpcWindowClose { menu }` goes out, and the window stays open.
+#[test]
+fn map_210_q2281_shop_and_storage_open_from_a_hiding_menu() {
+    let select = |menu| ClientMessage::NpcMenuChoice {
+        npc: NPC,
+        menu,
+        choice: 2,
+    };
+    let menu = |menu| {
+        [(
+            0,
+            ServerMessage::NpcMenu {
+                npc: NPC,
+                menu,
+                mall_shown: None,
+            },
+        )]
+    };
+    let script = WorldScript::new(OWN)
+        .at(0, snapshot(200, 0, 100, vec![]))
+        .on_send(ClientMessage::Emote { action: 0 }, menu(1))
+        .on_send(select(1), menu(2))
+        .on_send(select(2), [(0, shop(13))])
+        .on_send(ClientMessage::Emote { action: 1 }, menu(3))
+        .on_send(select(3), [(0, warehouse(50, vec![]))]);
+    let (mut front, mut clock, log) = start(script, false);
+    style_window(&mut front, "npc_menu", &MENU_STYLES);
+    fired(&mut front, &mut clock, 0);
+    assert!(shown(&front, "npc_menu"));
+    ui_click(&mut front, &mut clock, "npc_menu", "choose", MouseButton::Left);
+    assert!(shown(&front, "npc_menu"), "the sub-menu replaces the menu");
+    ui_click(&mut front, &mut clock, "npc_menu", "choose", MouseButton::Left);
+    assert_eq!(logged(&log, &select(2)), 1);
+    assert!(shown(&front, "shop"), "the shop opens");
+    assert!(!shown(&front, "npc_menu"));
+    frames(&mut front, &mut clock, 4);
+    assert!(shown(&front, "shop"), "the shop stays open");
+    assert_eq!(logged(&log, &close(NpcWindow::Menu)), 0);
+    assert_eq!(logged(&log, &close(NpcWindow::Shop)), 0);
+    ui_click(&mut front, &mut clock, "shop", "btn_close", MouseButton::Left);
+    assert_eq!(logged(&log, &close(NpcWindow::Shop)), 1);
+
+    fired(&mut front, &mut clock, 1);
+    assert!(shown(&front, "npc_menu"));
+    ui_click(&mut front, &mut clock, "npc_menu", "choose", MouseButton::Left);
+    assert_eq!(logged(&log, &select(3)), 1);
+    assert!(shown(&front, "storage"), "storage opens");
+    assert!(!shown(&front, "npc_menu"));
+    frames(&mut front, &mut clock, 4);
+    assert!(shown(&front, "storage"), "storage stays open");
+    assert_eq!(logged(&log, &close(NpcWindow::Menu)), 0);
+    assert_eq!(logged(&log, &close(NpcWindow::Storage)), 0);
+}
+
+// MAP-210 (Q-2281), INP-078, IWN-095: walking closes a `hide_on_move` loot window and leaves nothing behind: no
+// loot state, and the bundle's loot opens again.
+#[test]
+fn map_210_q2281_walking_closes_loot_and_it_opens_again() {
+    let open = ClientMessage::LootOpen { bundle: BUNDLE };
+    let script = WorldScript::new(OWN)
+        .at(0, target_spawn(BUNDLE, EntityKind::Item, 0.0, 2.0, 0, 0))
+        .at(
+            0,
+            ServerMessage::LootAvailable {
+                bundle: BUNDLE,
+                corpse: None,
+            },
+        )
+        .on_send(open.clone(), [(0, loot_contents(12, &[0]))])
+        .on_send(open.clone(), [(0, loot_contents(12, &[0]))]);
+    let (mut front, mut clock, log) = start(script, false);
+    style_window(&mut front, "loot", &[layout::WindowStyle::HideOnMove]);
+    let mut picks = PickFixture::default();
+    picks.body(BUNDLE, true, true);
+    click_target(&mut front, &mut clock, &mut picks, MouseButton::Right, 700.0);
+    frames(&mut front, &mut clock, 2);
+    assert!(shown(&front, "loot"));
+    let position = front.world_player().unwrap().position;
+    key(&mut front, KeyCode::KeyW, true);
+    step_player(&mut front, &mut clock);
+    key(&mut front, KeyCode::KeyW, false);
+    step_player(&mut front, &mut clock);
+    frames(&mut front, &mut clock, 2);
+    assert_ne!(
+        front.world_player().unwrap().position,
+        position,
+        "the player walked"
+    );
+    assert!(!shown(&front, "loot"), "walking closes the loot window");
+    assert!(item_core(&front).copy.loot.is_none());
+    click_target(&mut front, &mut clock, &mut picks, MouseButton::Right, 700.0);
+    frames(&mut front, &mut clock, 2);
+    assert_eq!(logged(&log, &open), 2);
+    assert!(shown(&front, "loot"), "the loot opens again");
+}
+
 pub(super) fn register(source: &mut cs_profile::MemorySource, registry: &mut String) {
     for window in ["npc_menu", "shop", "storage", "confirm_box"] {
         let asset = format!("ui/{window}-test.cslayout");
@@ -90,6 +200,24 @@ choices = [
     { control = "disabled", action = "repair", label = "items.test.choice", enabled = false },
     { control = "hidden", action = "storage", label = "items.test.choice", shown = false },
     { control = "choose", action = "shop", label = "items.test.choice", label_control = "choice_label" },
+]
+
+[[row]]
+id = 3
+title = "items.test.menu"
+choices = [
+    { control = "disabled", action = "repair", label = "items.test.choice", enabled = false },
+    { control = "hidden", action = "shop", label = "items.test.choice", shown = false },
+    { control = "choose", action = "storage", label = "items.test.choice", label_control = "choice_label" },
+]
+
+[[row]]
+id = 4
+title = "items.test.menu"
+choices = [
+    { control = "disabled", action = "repair", label = "items.test.choice", enabled = false },
+    { control = "hidden", action = "shop", label = "items.test.choice", shown = false },
+    { control = "choose", action = "repair", label = "items.test.choice", label_control = "choice_label" },
 ]
 "#,
     );

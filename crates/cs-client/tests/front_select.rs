@@ -909,7 +909,8 @@ impl Driver {
 
 // GST-100A: with `front.select.form = "corners"` the select window covers the viewport and its buttons are placed one
 // by one: `delete` centred with its top at 20; `exit` centred 10 px above the bottom, `back` 55 px above it; `left`
-// and `right` on `exit`'s row, W ÷ 40 px clear of the edges (26 px at 1024, 40 at 1600).
+// and `right` on `exit`'s row beside it: `left` ends W ÷ 40 px before `exit`'s left edge and `right` starts W ÷ 40 px
+// after its right edge (26 px at 1024, 40 at 1600; Q-2276).
 #[test]
 fn gst_100a_the_older_select_window_covers_the_viewport_and_places_its_buttons() {
     let mut driver = Driver::with_fixture(&front_source("[select]\nform = 'corners'"), &[0], "", None);
@@ -924,10 +925,18 @@ fn gst_100a_the_older_select_window_covers_the_viewport_and_places_its_buttons()
             ("delete", [centre, 20, centre + 80, 56]),
             ("exit", [centre, height - 46, centre + 80, height - 10]),
             ("back", [centre, height - 91, centre + 80, height - 55]),
-            ("left", [margin, height - 46, margin + 80, height - 10]),
+            (
+                "left",
+                [centre - margin - 80, height - 46, centre - margin, height - 10],
+            ),
             (
                 "right",
-                [width - margin - 80, height - 46, width - margin, height - 10],
+                [
+                    centre + 80 + margin,
+                    height - 46,
+                    centre + 80 + margin + 80,
+                    height - 10,
+                ],
             ),
         ] {
             assert_eq!(driver.node(BAR, button).rect, rect, "{button} at {width}");
@@ -942,6 +951,178 @@ fn gst_100a_the_older_select_window_covers_the_viewport_and_places_its_buttons()
     bar.skip();
     bar.frame();
     assert_ne!(bar.window(BAR).rect(), [0, 0, 1024, 768]);
+}
+
+#[cfg(feature = "gpu")]
+/// The textures of GST-100's draw test: a half-transparent black texel and an opaque coloured one.
+const SHADE_HALF: &str = "ui/fixture_shade_half.dxt";
+#[cfg(feature = "gpu")]
+const SHADE_OPAQUE: &str = "ui/fixture_shade_opaque.dxt";
+#[cfg(feature = "gpu")]
+const HALF: [u8; 4] = [0, 0, 0, 128];
+#[cfg(feature = "gpu")]
+const OPAQUE: [u8; 4] = [40, 180, 90, 255];
+#[cfg(feature = "gpu")]
+/// The scene behind the UI pass.
+const BEHIND: [u8; 3] = [200, 160, 120];
+
+#[cfg(feature = "gpu")]
+/// The select fixture of `form` and `front.select.draws` = `draws`, whose window also shows one image of each shade.
+fn shaded_source(form: &str, draws: u8) -> MemorySource {
+    let mut fixture = front_source(&format!("[select]\nform = '{form}'\ndraws = {draws}"));
+    let mut bar = String::from_utf8(fixture.read("ui/select.cslayout", 1 << 16).unwrap()).unwrap();
+    for (index, (id, texture)) in [("shade_half", SHADE_HALF), ("shade_opaque", SHADE_OPAQUE)]
+        .into_iter()
+        .enumerate()
+    {
+        let x = 480 + index * 60;
+        writeln!(
+            bar,
+            "[[root.children]]\nkind = 'image'\nid = '{id}'\ntexture = '{texture}'\nuv = [0, 0, 1, 1]\n\
+             rect = [{x}, 40, {}, 100]",
+            x + 40
+        )
+        .unwrap();
+    }
+    fixture.insert("ui/select.cslayout", bar);
+    fixture
+}
+
+#[cfg(feature = "gpu")]
+/// `front`'s UI drawn over a frame of [BEHIND], with the shade textures one texel each, as RGBA pixels at the
+/// viewport's size; and the draw list.
+fn drawn_over_scene(front: &mut FrontRuntime) -> (Vec<[u8; 4]>, [u32; 2], cs_ui::draw::UiDrawList) {
+    use cs_render::{OffscreenTarget, RenderOptions, ui::UiRenderer, ui::UiTextureView, wgpu};
+
+    let mut list = cs_ui::draw::UiDrawList::default();
+    front.draw_ui(&mut list);
+    let [width, height] = front.ui.windows.viewport();
+    let size = cs_platform::window::PixelSize { width, height };
+    let gpu = cs_render::GpuDevice::headless().unwrap();
+    let options = RenderOptions::default();
+    let texel = |rgba: [u8; 4]| {
+        let extent = wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        };
+        let texture = gpu.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("shade"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: options
+                .color_pipeline
+                .color_texture_format(wgpu::TextureFormat::Rgba8Unorm),
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        gpu.queue().write_texture(
+            texture.as_image_copy(),
+            &rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: Some(1),
+            },
+            extent,
+        );
+        texture.create_view(&Default::default())
+    };
+    let (half, opaque) = (texel(HALF), texel(OPAQUE));
+    let mut ui = UiRenderer::new(&gpu, options).unwrap();
+    let prepared = ui
+        .prepare_with_textures(size, &list, |id| match id {
+            SHADE_HALF => UiTextureView::View(half.clone()),
+            SHADE_OPAQUE => UiTextureView::View(opaque.clone()),
+            _ => UiTextureView::Pending,
+        })
+        .unwrap();
+    let mut output = OffscreenTarget::with_device(&gpu, size, options).unwrap();
+    let [r, g, b] = BEHIND.map(|channel| f64::from(channel) / 255.0);
+    output
+        .render_with_ui(
+            options
+                .color_pipeline
+                .decode_clear(cs_render::Color { r, g, b, a: 1.0 }),
+            |_| {},
+            &prepared,
+        )
+        .unwrap();
+    let pixels = output.read_back().unwrap().rgba.as_chunks::<4>().0.to_vec();
+    (pixels, [width, height], list)
+}
+
+#[cfg(feature = "gpu")]
+/// The pixel at the centre of the first quad drawing `texture`.
+fn shade_pixel(
+    pixels: &[[u8; 4]],
+    [width, _]: [u32; 2],
+    list: &cs_ui::draw::UiDrawList,
+    texture: &str,
+) -> [u8; 4] {
+    let quad = list
+        .quads
+        .iter()
+        .find(|quad| quad.texture.asset_id() == Some(texture))
+        .unwrap();
+    let [l, t, r, b] = quad.rect;
+    let (x, y) = (((l + r) / 2.0) as u32, ((t + b) / 2.0) as u32);
+    pixels[(y * width + x) as usize]
+}
+
+#[cfg(feature = "gpu")]
+// GST-100 (Q-2275), T-GST-10: with `front.select.draws` 2 the select window is drawn twice a frame, once just before the
+// UI pass and again in its place in it, both alike, in either form: a half-transparent black pixel of the window
+// leaves a quarter of the scene behind it (half with one draw), and an opaque one is unchanged.
+#[test]
+fn gst_100_a_select_window_drawn_twice_leaves_a_quarter_of_the_scene_under_its_half_black() {
+    for form in ["bar", "corners"] {
+        let mut drawn = Vec::new();
+        for draws in [1, 2] {
+            let mut driver = Driver::with_fixture(&shaded_source(form, draws), &[0], "", None);
+            driver.skip();
+            driver.frame();
+            assert!(driver.window(BAR).visible(), "{form}");
+            drawn.push(drawn_over_scene(&mut driver.front));
+        }
+        let [(once, size, once_list), (twice, _, twice_list)] = <[_; 2]>::try_from(drawn).unwrap();
+        // Once before the UI pass, under every window, then again in its place: the list as drawn once, after a
+        // copy of the window's own draws.
+        let extra = twice_list.quads.len() - once_list.quads.len();
+        assert!(extra > 0, "{form}: the window draws twice");
+        assert_eq!(twice_list.quads[extra..], once_list.quads[..], "{form}");
+        let copy = &twice_list.quads[..extra];
+        assert!(
+            once_list.quads.windows(extra).any(|window| window == copy),
+            "{form}: the first draw is the window's own"
+        );
+        for (shade, count) in [(SHADE_HALF, 2), (SHADE_OPAQUE, 2)] {
+            let drawn = |list: &cs_ui::draw::UiDrawList| {
+                list.quads
+                    .iter()
+                    .filter(|quad| quad.texture.asset_id() == Some(shade))
+                    .count()
+            };
+            assert_eq!(drawn(&once_list), 1, "{form} {shade}");
+            assert_eq!(drawn(&twice_list), count, "{form} {shade}");
+        }
+
+        let alpha = f32::from(HALF[3]) / 255.0;
+        for (pixels, list, draws) in [(&once, &once_list, 1), (&twice, &twice_list, 2)] {
+            let half = shade_pixel(pixels, size, list, SHADE_HALF);
+            for channel in 0..3 {
+                let expected = f32::from(BEHIND[channel]) * (1.0 - alpha).powi(draws);
+                assert!(
+                    (f32::from(half[channel]) - expected).abs() <= 2.0,
+                    "{form}, {draws} draws: {half:?}, expected {expected} in channel {channel}"
+                );
+            }
+            let opaque = shade_pixel(pixels, size, list, SHADE_OPAQUE);
+            assert_eq!(opaque[..3], OPAQUE[..3], "{form}, {draws} draws");
+        }
+    }
 }
 
 // GST-100A: the older select window stays shown during a camera move, and Escape acts as `exit` when no path plays

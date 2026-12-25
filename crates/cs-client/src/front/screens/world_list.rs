@@ -43,6 +43,31 @@ pub(in crate::front) struct WorldList {
     /// GST-052A: the `world_list` binding names a list control. Each world is a group of its own, one row of the
     /// list in the world list's order; no group names, marks or entries are drawn.
     list: bool,
+    /// GST-052B: the classic login's world list and notices sliding in since `ServerList` arrived.
+    slide: Option<Slide>,
+}
+
+/// GST-052B: the classic login's slide. Each moving group has its own counter c, started together on the frame
+/// `ServerList` arrives and grown from the next frame on.
+struct Slide {
+    started: f64,
+    /// The world list's group: c and L, its height.
+    list: (f64, f64),
+    /// Each shown notice group: c and L, its travel (its width + 3, Q-2280).
+    notices: Vec<(f64, f64)>,
+}
+
+impl Slide {
+    /// GST-052B: one frame's growth, max(2, 5000 × dt × (L − c) ÷ L) px, stopping at L.
+    fn advance(counter: &mut (f64, f64), dt: f64) {
+        let (c, l) = counter;
+        if *l <= 0.0 {
+            *c = 0.0;
+            return;
+        }
+        let step = (5000.0 * dt * (*l - *c) / *l).max(2.0);
+        *c = (*c + step).min(*l);
+    }
 }
 
 struct Group {
@@ -109,6 +134,11 @@ impl FrontRuntime {
     }
 
     pub(in crate::front) fn place_world_panels(&mut self, window: WindowId) {
+        // GST-052B: the classic login places its groups itself; the layout's places are not used.
+        if cs_profile::engine::front::login_classic(&self.content.profile) {
+            self.place_classic(window);
+            return;
+        }
         let [width, height] = self
             .ui
             .windows
@@ -195,6 +225,16 @@ impl FrontRuntime {
         for (title, _) in &mut self.world_list.notices {
             title.retain(|ch| !matches!(ch, '\r' | '\n'));
         }
+        // GST-054A: pair 1 fills the last box and pair n (n > 1) box n − 1. No notice, or one, is unaffected.
+        if !self.world_list.notices.is_empty()
+            && self
+                .content
+                .profile
+                .bool(cs_profile::engine::front::NOTICE_FIRST_LAST)
+                .unwrap_or(false)
+        {
+            self.world_list.notices.rotate_left(1);
+        }
     }
 
     pub(in crate::front) fn install_world_list(
@@ -203,9 +243,20 @@ impl FrontRuntime {
         rulers: Vec<WorldRuler>,
     ) {
         worlds.truncate(64);
+        // GST-050A: `population` sorts the worlds by band before grouping, lightest first; the sort is stable, so
+        // equal bands keep the order `ServerList` gave.
+        if self
+            .content
+            .profile
+            .str(cs_profile::engine::front::WORLD_LIST_ORDER)
+            == Some("population")
+        {
+            worlds.sort_by_key(|world| band_rank(world.population));
+        }
         let login = self.ui.windows.named_window("login");
         self.world_list.list = login.is_some_and(|window| self.world_list_control(window).is_some());
         let cap = self.group_slots();
+        let flat = !self.world_list.list && self.flat_list(cap);
         let separator = self
             .content
             .profile
@@ -221,11 +272,15 @@ impl FrontRuntime {
                     .split_once(separator)
                     .unwrap_or((&world.name, &world.name))
             };
-            if self.world_list.list {
-                groups.push(Group {
-                    name: name.to_owned(),
-                    worlds: vec![world.id],
-                });
+            // GST-050A: in a list control (GST-052A) or a flat list (GST-059) every world is its own group, named
+            // by its world name; the flat list still has at most its slots.
+            if self.world_list.list || flat {
+                if self.world_list.list || groups.len() < cap {
+                    groups.push(Group {
+                        name: name.to_owned(),
+                        worlds: vec![world.id],
+                    });
+                }
             } else if let Some(group) = groups.iter_mut().find(|row| row.name == group) {
                 group.worlds.push(world.id);
             } else if groups.len() < cap {
@@ -239,14 +294,16 @@ impl FrontRuntime {
         self.world_list.drop_entries(&mut self.ui.windows);
         self.world_list.open = false;
         self.world_list.selected = None;
-        self.world_list.flat = !self.world_list.list && self.flat_list(cap);
+        self.world_list.flat = flat;
         self.world_list.cleared = false;
         self.world_list.worlds = worlds;
         self.world_list.rulers = rulers;
         self.world_list.group = usize::from(self.last_world_group).min(groups.len().saturating_sub(1));
         self.world_list.groups = groups;
         self.world_list.ready = true;
-        self.world_list.notice_open = !self.world_list.notices.is_empty();
+        let classic = cs_profile::engine::front::login_classic(&self.content.profile);
+        // GST-052B: the classic notices have no close control and the world list works while they show.
+        self.world_list.notice_open = !classic && !self.world_list.notices.is_empty();
         if let Some(window) = login {
             for n in 1..=cap {
                 let text = self
@@ -262,16 +319,134 @@ impl FrontRuntime {
             self.fill_world_rows(window);
             let k = self.world_list.notices.len();
             for (i, (title, body)) in self.world_list.notices.clone().into_iter().enumerate() {
-                self.set_role_text(window, &format!("notice_title.{k}.{}", i + 1), title);
-                self.set_role_text(window, &format!("notice_body.{k}.{}", i + 1), body);
+                // GST-052B (Q-2265): each classic notice group holds one pair, read with n = 1.
+                let (group, n) = if classic { (i + 1, 1) } else { (k, i + 1) };
+                self.set_role_text(window, &format!("notice_title.{group}.{n}"), title);
+                self.set_role_text(window, &format!("notice_body.{group}.{n}"), body);
+            }
+            if classic {
+                self.start_classic_slide(window);
             }
         }
         self.refresh_world_panels();
         self.refresh_world_selection();
     }
 
-    pub(in crate::front) fn refresh_world_panels(&mut self) {
+    /// GST-052B: on `ServerList` the world list's group and the shown notice groups start their slide at c = 0.
+    fn start_classic_slide(&mut self, window: WindowId) {
+        let extent = |front: &mut Self, role: &str| {
+            let node = front.control(window, role)?;
+            let rect = front.ui.windows.window(window)?.tree.node(node)?.rect;
+            Some(size(rect).map(f64::from))
+        };
+        let list = extent(self, cs_profile::engine::front::WORLD_PANEL).map_or(0.0, |[_, h]| h);
+        // Q-2280: a notice group rests 3 px short of the right edge.
+        let inset = f64::from(self.ui.windows.scale().pixels(3));
+        let notices = (1..=self.world_list.notices.len())
+            .map(|k| {
+                (
+                    0.0,
+                    extent(self, &format!("notice.{k}")).map_or(0.0, |[w, _]| w + inset),
+                )
+            })
+            .collect();
+        self.world_list.slide = Some(Slide {
+            started: self.time.now,
+            list: (0.0, list),
+            notices,
+        });
+        self.place_classic(window);
+    }
+
+    /// GST-052B, once per login-screen frame: the sliding groups grow by one frame's step from the frame after
+    /// `ServerList` arrived, each stopping at its place.
+    pub(in crate::front) fn tick_classic_slide(&mut self) {
+        let dt = f64::from(self.time.dt);
+        let Some(slide) = &mut self.world_list.slide else {
+            return;
+        };
+        if self.time.now <= slide.started {
+            return;
+        }
+        Slide::advance(&mut slide.list, dt);
+        for notice in &mut slide.notices {
+            Slide::advance(notice, dt);
+        }
         if let Some(window) = self.ui.windows.named_window("login") {
+            self.place_classic(window);
+        }
+    }
+
+    /// GST-052B: the classic login's places in viewport pixels. The world list's group is at x = 0 and y = c − its
+    /// height; notice group k has its left edge at W − c (W − its width − 3 at rest) and its top at 42 + ⌊(H − 768) × 7 ÷ 72⌋ +
+    /// 171 × (k − 1) (Q-2274, Q-2280: in integers, so 1200 high gives 84);
+    /// `rights` is at x = (W − its width) ÷ 2, y = H − its height − 20.
+    fn place_classic(&mut self, window: WindowId) {
+        let [width, height] = self
+            .ui
+            .windows
+            .viewport()
+            .map(|pixels| i32::try_from(pixels).unwrap_or(i32::MAX));
+        let scale = self.ui.windows.scale();
+        let list = self.control(window, cs_profile::engine::front::WORLD_PANEL);
+        let rights = self.control(window, cs_profile::engine::front::RIGHTS);
+        let notices = (1..=cs_profile::engine::front::MAX_NOTICES)
+            .map(|k| self.control(window, &format!("notice.{k}")))
+            .collect::<Vec<_>>();
+        let (list_c, notice_c) = self.world_list.slide.as_ref().map_or_else(
+            || (0.0, Vec::new()),
+            |slide| (slide.list.0, slide.notices.iter().map(|(c, _)| *c).collect()),
+        );
+        let Some(tree) = self.ui.windows.window_mut(window).map(|window| &mut window.tree) else {
+            return;
+        };
+        let dimensions = |tree: &cs_ui::tree::UiTree, id: NodeId| tree.node(id).map(|node| size(node.rect));
+        if let Some(id) = list
+            && let Some([_, h]) = dimensions(tree, id)
+        {
+            translate_to(tree, id, [0, (list_c as i32).saturating_sub(h)]);
+        }
+        let first = scale
+            .pixels(42)
+            .saturating_add(((i64::from(height) - 768) * 7).div_euclid(72) as i32);
+        for (k, id) in notices.into_iter().enumerate() {
+            let Some(id) = id else { continue };
+            let c = notice_c.get(k).copied().unwrap_or(0.0) as i32;
+            let top = first.saturating_add(scale.pixels(171).saturating_mul(k as i32));
+            translate_to(tree, id, [width.saturating_sub(c), top]);
+        }
+        if let Some(id) = rights
+            && let Some([w, h]) = dimensions(tree, id)
+        {
+            translate_to(
+                tree,
+                id,
+                [
+                    (width - w) / 2,
+                    height.saturating_sub(h).saturating_sub(scale.pixels(20)),
+                ],
+            );
+        }
+    }
+
+    pub(in crate::front) fn refresh_world_panels(&mut self) {
+        if let Some(window) = self.ui.windows.named_window("login")
+            && cs_profile::engine::front::login_classic(&self.content.profile)
+        {
+            // GST-052B: until `ServerList` only the account panel shows; then the world list and one notice group
+            // per pair show together.
+            let show = self.world_list.ready;
+            self.hide_role(window, cs_profile::engine::front::WORLD_PANEL, !show);
+            self.hide_role(window, "world_list", !show);
+            self.hide_role(window, "introduction", !show);
+            for k in 1..=cs_profile::engine::front::MAX_NOTICES {
+                self.hide_role(
+                    window,
+                    &format!("notice.{k}"),
+                    !show || k > self.world_list.notices.len(),
+                );
+            }
+        } else if let Some(window) = self.ui.windows.named_window("login") {
             let show = self.world_list.ready && !self.world_list.notice_open;
             self.hide_role(window, "world_list", !show);
             self.hide_role(window, "introduction", !show);
@@ -949,6 +1124,16 @@ impl FrontRuntime {
                 self.queue_action(ScreenAction::WorldListConnect { world });
             }
         }
+    }
+}
+
+/// GST-050A: population bands from the lightest.
+fn band_rank(band: Population) -> u8 {
+    match band {
+        Population::Low => 0,
+        Population::Medium => 1,
+        Population::High => 2,
+        Population::Full => 3,
     }
 }
 

@@ -79,6 +79,12 @@ impl SelectZone {
         }
     }
 
+    /// GST-081 (Q-2277): a scene with no zone draws its `fog` too, measured from the eye; its backdrop colour, the
+    /// frame's clear, is not fogged.
+    pub(crate) fn backdrop_fog(&self) -> Option<cs_render::shading::Fog> {
+        self.fog.map(SceneFog::range_fog)
+    }
+
     pub(crate) fn terrain(&self, settings: &mut TerrainRenderSettings) {
         settings.fixed_detail = self.fixed_detail;
         if self.fixed_detail.is_some() {

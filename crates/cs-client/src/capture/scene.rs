@@ -1170,9 +1170,16 @@ impl Scene {
         };
         // GST-114A: the create screen's model, drawn from the select scene's actor into its area.
         self.create_character = match (&mut self.select, &self.assets) {
-            (Some(scene), Some(assets)) if self.screen == Screen::CharacterSelect => self
-                .create_preview
-                .prepare_area(front, scene, assets, self.options, ambient)?,
+            (Some(scene), Some(assets)) if self.screen == Screen::CharacterSelect => {
+                self.create_preview.prepare_area(
+                    front,
+                    scene,
+                    assets,
+                    self.options,
+                    ambient,
+                    self.video.weapon_effects,
+                )?
+            }
             _ => None,
         };
         draw.quads.retain(|quad| self.keeps_ui_quad(quad));

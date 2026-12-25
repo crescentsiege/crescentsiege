@@ -839,6 +839,130 @@ variant=0",
     assert_eq!(text_control(&front, "helper", "text_page"), "1 / 2");
 }
 
+/// NQP-048 (Q-2271): a helper layout with two pairs of page arrows, the guide's in its own group and a later group's
+/// pair after it. By LAY-030 the later pair wins an unqualified search, so the release names the guide's pair by path
+/// in `nqp.windows.helper.ids`; then the guide's own `btn_up` and `btn_down` turn its pages, and the later group's
+/// arrows leave the page alone. Without the paths the guide's arrows do nothing.
+#[test]
+fn t_nqp_06_q2271_the_guide_arrows_named_by_path_turn_its_pages_beside_a_second_pair() {
+    const HELPER: &str = "
+[[root.children]]
+kind='window'
+id='group_questguide'
+rect=[10,20,350,150]
+[[root.children.children]]
+kind='button'
+id='btn_down'
+rect=[0,0,40,20]
+[[root.children.children]]
+kind='button'
+id='btn_up'
+rect=[45,0,85,20]
+[[root.children.children]]
+kind='button'
+id='btn_title0'
+rect=[0,25,120,50]
+[[root.children.children]]
+kind='text'
+id='text_page'
+rect=[0,55,120,80]
+font={role='ui',size=12}
+[[root.children]]
+kind='window'
+id='group_help_menu'
+rect=[360,20,420,150]
+[[root.children.children]]
+kind='button'
+id='btn_up'
+rect=[0,0,40,20]
+[[root.children.children]]
+kind='button'
+id='btn_down'
+rect=[0,100,40,120]
+";
+    let session = |ids: &str| {
+        let source = audit_source(
+            &[("helper", HELPER), ("quest_viewer", "")],
+            &format!(
+                "[nqp.helper]
+tabs=[{{tab='guide',groups=['group_questguide']}}]
+[nqp.guide]
+per_page=1
+title_opens_viewer=false
+{ids}"
+            ),
+        )
+        .with(
+            cs_profile::engine::controls::BINDINGS_FILE,
+            "bind=[{action='window:helper',keys=['F10']}]",
+        );
+        let (mut front, mut clock, _) =
+            crate::movement_session_from(WorldScript::new(OWN), &source, |content| {
+                add_quest_table(
+                    content,
+                    "quests",
+                    "[[row]]\nid=1\ntitle='fixture.title'\n[[row]]\nid=2\ntitle='fixture.goal'",
+                );
+                add_quest_table(
+                    content,
+                    "quest_steps",
+                    "[[row]]\nquest=1\nstep=1\nvariant=0\n[[row]]\nquest=2\nstep=1\nvariant=0",
+                );
+            });
+        super::super::key(&mut front, cs_platform::input::KeyCode::F10, true);
+        clock.run(&mut front);
+        (front, clock)
+    };
+    // A click on the node at `path` from the helper's root, wherever the roles resolve.
+    let click = |front: &mut cs_client::front::FrontRuntime, clock: &mut crate::FrameLoop, path: &str| {
+        use cs_platform::input::{ButtonState, CursorPosition, InputEvent, MouseButton};
+        let id = front.ui.windows.named_window("helper").unwrap();
+        let tree = &front.ui.windows.window(id).unwrap().tree;
+        let [l, t, r, b] = tree.node(tree.find(path.split('/')).unwrap()).unwrap().rect;
+        let position = CursorPosition {
+            x: f64::from(l + r) / 2.0,
+            y: f64::from(t + b) / 2.0,
+        };
+        front.queue_input(InputEvent::CursorMoved(position));
+        clock.run(front);
+        for state in [ButtonState::Pressed, ButtonState::Released] {
+            front.queue_input(InputEvent::MouseButton {
+                button: MouseButton::Left,
+                state,
+                position,
+                synthetic: false,
+            });
+            clock.run(front);
+        }
+    };
+    let page = |front: &cs_client::front::FrontRuntime| text_control(front, "helper", "text_page");
+
+    let (mut front, mut clock) = session(
+        "[nqp.windows.helper.ids]
+btn_up='group_questguide/btn_up'
+btn_down='group_questguide/btn_down'",
+    );
+    assert_eq!(page(&front), "1 / 2");
+    click(&mut front, &mut clock, "group_help_menu/btn_up");
+    click(&mut front, &mut clock, "group_help_menu/btn_down");
+    assert_eq!(
+        page(&front),
+        "1 / 2",
+        "the other group's arrows leave the guide's page"
+    );
+    click(&mut front, &mut clock, "group_questguide/btn_up");
+    assert_eq!(page(&front), "2 / 2", "the guide's btn_up turns forward");
+    click(&mut front, &mut clock, "group_help_menu/btn_down");
+    assert_eq!(page(&front), "2 / 2");
+    click(&mut front, &mut clock, "group_questguide/btn_down");
+    assert_eq!(page(&front), "1 / 2", "the guide's btn_down turns back");
+
+    // Without the paths the later pair wins (LAY-030), and the guide's own arrows do nothing.
+    let (mut front, mut clock) = session("");
+    click(&mut front, &mut clock, "group_questguide/btn_up");
+    assert_eq!(page(&front), "1 / 2");
+}
+
 /// T-NQP-06 (Q-1674): a guide search with no hits after one with hits shows nothing of the earlier page: no page
 /// number, title, summary, level line or map button, and the paging and title controls do nothing.
 #[test]

@@ -243,7 +243,7 @@ impl FrontRuntime {
 
     /// GST-100A: the older select window covers the viewport and places its buttons one by one: `delete` centred with
     /// its top at y = 20, `exit` centred 10 px above the bottom and `back` 55 px above it, `left` and `right` on `exit`'s
-    /// row W ÷ 40 px clear of the left and right edges.
+    /// row, `left` ending W ÷ 40 px before `exit`'s left edge and `right` starting W ÷ 40 px after its right edge.
     fn place_select_window(&mut self) {
         if !self.select_corners() {
             return;
@@ -277,6 +277,10 @@ impl FrontRuntime {
         let exit_bottom = height - 10;
         let exit_top = size(tree, exit).map_or(exit_bottom, |[_, h]| exit_bottom - h);
         let centred = |w: i32| (width - w) / 2;
+        // Q-2276: the arrows stand beside `exit`, W ÷ 40 px clear of its edges (the centre line without one).
+        let exit_width = size(tree, exit).map_or(0, |[w, _]| w);
+        let exit_left = centred(exit_width);
+        let exit_right = exit_left + exit_width;
         let mut place = |id: Option<cs_ui::NodeId>, at: &dyn Fn([i32; 2]) -> [i32; 2]| {
             if let (Some(id), Some(dimensions)) = (id, size(tree, id)) {
                 super::world_list::translate_to(tree, id, at(dimensions));
@@ -285,8 +289,8 @@ impl FrontRuntime {
         place(delete, &|[w, _]| [centred(w), 20]);
         place(exit, &|[w, h]| [centred(w), exit_bottom - h]);
         place(back, &|[w, h]| [centred(w), height - 55 - h]);
-        place(left, &|_| [margin, exit_top]);
-        place(right, &|[w, _]| [width - margin - w, exit_top]);
+        place(left, &|[w, _]| [exit_left - margin - w, exit_top]);
+        place(right, &|_| [exit_right + margin, exit_top]);
     }
 
     /// GST-092A: the one information text is hidden while GST-080B's slot in view is not lit.
