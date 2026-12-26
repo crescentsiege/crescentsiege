@@ -1340,18 +1340,25 @@ fn q1731_notice_top_carries_its_sender() {
     let profile = &local.content().profile;
     let event = Event::NoticeTop {
         text: "A notice".into(),
+        kind: None,
         from: Some("character".into()),
     };
-    let ServerMessage::Notice(notice) =
-        presentation(&event, profile, 1, (Some("Sender".into()), None, None)).unwrap()
-    else {
+    let ServerMessage::Notice(notice) = presentation(
+        &event,
+        profile,
+        1,
+        (Some("Sender".into()), Opened::default(), None),
+    )
+    .unwrap() else {
         panic!("not a notice")
     };
     assert_eq!(
         (notice.literal.as_deref(), notice.from.as_deref()),
         (Some("A notice"), Some("Sender"))
     );
-    let ServerMessage::Notice(unnamed) = presentation(&event, profile, 1, (None, None, None)).unwrap() else {
+    let ServerMessage::Notice(unnamed) =
+        presentation(&event, profile, 1, (None, Opened::default(), None)).unwrap()
+    else {
         panic!("not a notice")
     };
     assert_eq!(unnamed.kind, notice.kind);
@@ -1381,7 +1388,7 @@ fn ref_020a_hud_138_q2209_logos_shout_is_a_whole_ticker_line() {
             from: from.map(Into::into),
             text: text.into(),
         };
-        match presentation(&event, &profile, 1, (None, None, None))? {
+        match presentation(&event, &profile, 1, (None, Opened::default(), None))? {
             ServerMessage::Notice(notice) => Ok(notice),
             _ => panic!("not a notice"),
         }
@@ -1420,6 +1427,129 @@ fn ref_020a_hud_138_q2209_logos_shout_is_a_whole_ticker_line() {
     let name = "n".repeat(32);
     assert!(shout(TICKER, Some(&name), &longest[..512 - 35]).is_ok());
     assert!(shout(TICKER, Some(&name), &longest[..512 - 34]).is_err());
+}
+
+/// A profile of the `hud` part alone with `notices` as its `profile/hud.toml`.
+fn hud_profile(notices: &str) -> cs_profile::Profile {
+    let source = cs_profile::MemorySource::new()
+        .with(
+            cs_profile::MANIFEST_ID,
+            "name='notices'\nversion='1.0.0'\nprofile_api='3.0'\n[parts]\nvalues=['hud']",
+        )
+        .with("profile/hud.toml", notices);
+    cs_profile::Profile::load(
+        &source,
+        &cs_profile::engine::profile_schema().unwrap(),
+        &cs_profile::engine::engine_tables().unwrap(),
+    )
+    .unwrap()
+}
+
+/// REF-020A (Q-2304): a `notice_top` sends its text whole, as the setup gives it, wrapper included, in its `kind`, a
+/// notice kind of the profile; without one in the first unnamed `show = "top"` kind by name. A kind the profile
+/// lacks is refused before the replay logs in, naming the entry and the key.
+#[test]
+fn ref_020a_q2304_notice_top_sends_its_text_whole_in_its_kind() {
+    let profile = hud_profile(
+        "[notices.a_named]\nshow = 'top'\nnamed = true\n[notices.b_top]\nshow = 'top'\n\
+         [notices.c_top]\nshow = 'top'\n[notices.war]\nshow = 'banner'\n",
+    );
+    let text = "### Notice : Top notice timing ###";
+    let sent = |kind: Option<&str>| {
+        let event = Event::NoticeTop {
+            text: text.into(),
+            kind: kind.map(Into::into),
+            from: None,
+        };
+        match presentation(&event, &profile, 1, (None, Opened::default(), None)).unwrap() {
+            ServerMessage::Notice(notice) => {
+                assert_eq!((notice.text, notice.args.len(), notice.from), (None, 0, None));
+                (notice.kind, notice.literal.unwrap())
+            }
+            _ => panic!("not a notice"),
+        }
+    };
+    assert_eq!(sent(Some("war")), ("war".into(), text.into()));
+    assert_eq!(sent(Some("a_named")), ("a_named".into(), text.into()));
+    assert_eq!(sent(None), ("b_top".into(), text.into()));
+    let notice = |t, kind: Option<&str>| {
+        timed(
+            t,
+            Event::NoticeTop {
+                text: text.into(),
+                kind: kind.map(Into::into),
+                from: None,
+            },
+        )
+    };
+    assert!(notice_kinds(&profile, &[notice(0.0, None), notice(1.0, Some("war"))]).is_ok());
+    assert_eq!(
+        notice_kinds(&profile, &[notice(0.0, Some("war")), notice(1.5, Some("absent"))])
+            .err()
+            .unwrap()
+            .to_string(),
+        "server_events entry 2 at t=1.5: notice_top.kind \"absent\" is no notice kind of the profile (Q-2304)"
+    );
+}
+
+/// Profile wars for `war_timer`: 5, an event war over zone 2 with no timer, and 3, the only nation war, over zone 1,
+/// whose timer is kind 7 in slot 2.
+const TIMED_WARS: [(&str, &str); 1] = [(
+    "profile/war.toml",
+    "[[war]]\nid = 5\nname = 'war.event'\nkind = 'event'\nzones = [2]\n\
+     [[war]]\nid = 3\nname = 'war.nation'\nzones = [1]\ntimer = { kind = 7, slot = 2 }\n",
+)];
+
+/// REF-020A (Q-2305): a `war_timer` sends the timer of the war of the character's zone (WAR-001 `timer`) alone, as
+/// `Timer` with its seconds, and opens no war; a `war_timer` whose war has no timer is refused before the replay
+/// logs in.
+#[test]
+fn ref_020a_q2305_war_timer_sends_the_war_timer_alone() {
+    let temp = tempfile::tempdir().unwrap();
+    let event = "[[session.start.server_events]]\nt = 0.5\nevent = 'war_timer'\nseconds = 90\n";
+    // Q-1733: war 3 holds the start's zone, so the start names it; it is open, but the timer opens nothing more.
+    let start = format!("{}{event}", war_start("war = 3\n"));
+    let local = replay_files(
+        &temp.path().join("timed"),
+        &start,
+        (None, "per_level"),
+        &TIMED_WARS,
+    )
+    .unwrap();
+    let timer = WarTimer { slot: 2, kind: 7 };
+    assert_eq!(local.war_timers, BTreeMap::from([(0, timer)]));
+    let opened = Opened {
+        war: None,
+        timer: Some(timer),
+    };
+    let war_timer = Event::WarTimer { seconds: 90 };
+    let ServerMessage::Timer(sent) =
+        presentation(&war_timer, &local.content().profile, 1, (None, opened, local.war)).unwrap()
+    else {
+        panic!("not a timer")
+    };
+    assert_eq!(
+        (sent.slot, sent.kind, sent.seconds, sent.value),
+        (2, 7, Some(90), None)
+    );
+    local.shutdown().unwrap();
+    // In zone 2, war 5's, which has no timer.
+    let moved = format!(
+        "{}[[session.start.server_events]]\nt = 0.2\nevent = 'zone_change'\nzone = 2\n{event}",
+        war_start("war = 3\n")
+    );
+    let error = replay_files(
+        &temp.path().join("untimed"),
+        &moved,
+        (None, "per_level"),
+        &TIMED_WARS,
+    )
+    .err()
+    .unwrap();
+    assert_eq!(
+        error.to_string(),
+        "server_events entry 2 at t=0.5: war_timer: profile war 5 has no timer (WAR-001) to send (Q-2305)"
+    );
 }
 
 /// Profile wars: 5, an event war over zone 2, and 3, the only nation war, over zone 1.
@@ -1471,9 +1601,20 @@ fn q1731_war_open_takes_the_next_zone_war_or_the_only_nation_war() {
         war_opens(content, &events).unwrap(),
         BTreeMap::from([(0, 5), (2, 3), (5, 3)])
     );
-    let ServerMessage::WarState(state) =
-        presentation(&events[0].event, &content.profile, 1, (None, Some(5), None)).unwrap()
-    else {
+    let ServerMessage::WarState(state) = presentation(
+        &events[0].event,
+        &content.profile,
+        1,
+        (
+            None,
+            Opened {
+                war: Some(5),
+                timer: None,
+            },
+            None,
+        ),
+    )
+    .unwrap() else {
         panic!("not a war state")
     };
     assert_eq!((state.war, state.zones), (5, vec![2]));
@@ -1711,7 +1852,7 @@ fn q1733_warmap_flags_use_the_start_war() {
     };
     for zone in [1, 2] {
         let ServerMessage::WarObjectives(objectives) =
-            presentation(&flags, profile, zone, (None, None, local.war)).unwrap()
+            presentation(&flags, profile, zone, (None, Opened::default(), local.war)).unwrap()
         else {
             panic!("not war objectives")
         };
@@ -1719,7 +1860,7 @@ fn q1733_warmap_flags_use_the_start_war() {
     }
     // Without a start war, the zone's first profile war; a named war is kept.
     let ServerMessage::WarObjectives(objectives) =
-        presentation(&flags, profile, 1, (None, None, None)).unwrap()
+        presentation(&flags, profile, 1, (None, Opened::default(), None)).unwrap()
     else {
         panic!("not war objectives")
     };
@@ -1729,7 +1870,7 @@ fn q1733_warmap_flags_use_the_start_war() {
         owners: vec![],
     };
     let ServerMessage::WarObjectives(objectives) =
-        presentation(&named, profile, 1, (None, None, local.war)).unwrap()
+        presentation(&named, profile, 1, (None, Opened::default(), local.war)).unwrap()
     else {
         panic!("not war objectives")
     };
@@ -4435,6 +4576,7 @@ fn ref_020a_die_of_a_placed_npc_runs_the_zone_death_path() {
     let die = |entity: &str, killer: Option<&str>| Event::Die {
         killer: killer.map(Into::into),
         entity: Some(entity.into()),
+        hp: None,
     };
     own.fire_with(&local, &mut npcs, die("quarry", Some("character")))
         .unwrap();
@@ -4992,6 +5134,7 @@ fn ref_020a_quest_menu_sends_the_greeting_quest_list() {
         Event::Die {
             killer: None,
             entity: Some("sage".into()),
+            hp: None,
         },
     )
     .unwrap();
@@ -5388,6 +5531,7 @@ fn ref_020a_select_window_familiar_service_opens_at_the_offering_npc() {
         Event::Die {
             killer: None,
             entity: Some("tamer".into()),
+            hp: None,
         },
     )
     .unwrap();

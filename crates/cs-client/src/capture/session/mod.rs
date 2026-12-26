@@ -8,7 +8,7 @@ mod facing;
 pub(super) mod fit;
 mod held;
 pub(super) mod input;
-mod live;
+pub(super) mod live;
 mod model;
 mod object_effect;
 pub(super) mod pose;

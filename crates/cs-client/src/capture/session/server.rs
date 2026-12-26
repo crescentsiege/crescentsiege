@@ -76,6 +76,8 @@ pub(super) struct Embedded {
     pub party_character: bool,
     /// Q-1731: the war each `war_open` without `war` opens, by its `server_events` index.
     war_opens: BTreeMap<usize, u16>,
+    /// Q-2305: the war timer each `war_timer` sends, by its `server_events` index.
+    war_timers: BTreeMap<usize, WarTimer>,
     /// Q-1733: the start's `war`, open before the character entered.
     war: Option<u16>,
     /// REF-020A: the npc and monster placements that are alive, by ID and template, in the setup's order, with the
@@ -169,6 +171,7 @@ impl Embedded {
                 if let Event::Die {
                     entity: Some(victim),
                     killer: Some(killer),
+                    ..
                 } = &timed.event
                     && [victim, killer]
                         .into_iter()
@@ -309,6 +312,8 @@ impl Embedded {
             entry_strip_items(&content.profile, &start.strip)?;
             // Q-1828: a `quest_menu` text or portrait the release lacks too.
             quest_menu_ids(&content, source, &start.server_events)?;
+            // Q-2304: and a `notice_top` kind the profile does not define.
+            notice_kinds(&content.profile, &start.server_events)?;
             // Q-1940: and a placement `service` the release has no service of.
             for placement in &start.placements {
                 placement_service(&content, placement)?;
@@ -333,6 +338,11 @@ impl Embedded {
             .map(|start| start_war(&content, start))
             .transpose()?
             .flatten();
+        // Q-2305: each `war_timer`'s war and its timer, before the replay logs in.
+        let war_timers = start
+            .map(|start| war_timers(&content, start, war))
+            .transpose()?
+            .unwrap_or_default();
         let clock = Arc::new(SystemClock);
         let storage = SqliteStorage::open(
             &config.storage.path,
@@ -595,6 +605,7 @@ impl Embedded {
             party_leader,
             party_character,
             war_opens,
+            war_timers,
             war,
             npcs,
             account_name,
@@ -1009,6 +1020,7 @@ impl Embedded {
             Event::Die {
                 killer,
                 entity: Some(victim),
+                ..
             } if !setup::is_own(victim)
                 && !self.players.contains_key(victim)
                 && placed.contains_key(victim) =>
@@ -1075,7 +1087,8 @@ impl Embedded {
                         )
                     })?;
             }
-            Event::Die { killer, entity } => {
+            // Q-2305: a kept HP is the link's to hold from the client (`traffic::KeptHp`); the death is the same.
+            Event::Die { killer, entity, .. } => {
                 let victim = self.victim(entity.as_deref())?;
                 server
                     .kill_character_for_test(victim, killer.as_deref().map(lookup).transpose()?)
@@ -1219,11 +1232,15 @@ impl Embedded {
                     _ => None,
                 };
                 self.replay_war_state(event, player_zone)?;
+                let opened = Opened {
+                    war: self.war_opens.get(&index).copied(),
+                    timer: self.war_timers.get(&index).copied(),
+                };
                 let message = presentation(
                     event,
                     &server.content().profile,
                     player_zone,
-                    (sender, self.war_opens.get(&index).copied(), self.war),
+                    (sender, opened, self.war),
                 )?;
                 if !server.send_to_character_for_test(player, message).await {
                     return Err("the server refused the timed replay message".into());
@@ -2042,14 +2059,13 @@ fn shout_notice(profile: &cs_profile::Profile, from: Option<&str>, text: &str) -
 }
 
 /// The message a presentation event sends. `sender` is a `notice_top` sender's name; `opened` the war a `war_open`
-/// without `war` opens (Q-1731); `started` the start's `war` (Q-1733).
+/// without `war` opens (Q-1731), or the timer a `war_timer` sends (Q-2305); `started` the start's `war` (Q-1733).
 fn presentation(
     event: &Event,
     profile: &cs_profile::Profile,
     zone: u16,
-    (sender, opened, started): (Option<String>, Option<u16>, Option<u16>),
+    (sender, opened, started): (Option<String>, Opened, Option<u16>),
 ) -> Result<ServerMessage> {
-    use cs_profile::engine::hud::{self, NoticeShow};
     use cs_proto::*;
     let war_id = |id: Option<u16>| event_war(profile, zone, id, started);
     let notice = |kind, text: &String, from| {
@@ -2062,13 +2078,10 @@ fn presentation(
         })
     };
     let message = match event {
-        Event::NoticeTop { text, .. } => {
-            // An unnamed top kind: the sender travels with the notice and the line shown is the text alone.
-            let kind = hud::notices(profile)
-                .into_iter()
-                .find(|(_, definition)| definition.show == NoticeShow::Top && !definition.named)
-                .map_or_else(|| "top".into(), |(kind, _)| kind);
-            notice(kind, text, sender)
+        // Q-2304: the text whole, as the setup gives it, in the setup's kind, else an unnamed top kind; the sender
+        // travels with the notice.
+        Event::NoticeTop { text, kind, .. } => {
+            notice(notice_top_kind(profile, kind.as_deref())?, text, sender)
         }
         Event::LogosShout { from, text } => {
             let (kind, line) = shout_notice(profile, from.as_deref(), text)?;
@@ -2083,7 +2096,7 @@ fn presentation(
             to: None,
         }),
         Event::WarOpen { war, zones, seconds } => {
-            let war = war_id(war.or(opened))?;
+            let war = war_id(war.or(opened.war))?;
             ServerMessage::WarState(WarState {
                 war,
                 // Q-1731: the opened war's own zones, as the profile defines them.
@@ -2100,6 +2113,17 @@ fn presentation(
                 seconds: *seconds,
                 winner: None,
                 last_winner: None,
+            })
+        }
+        // Q-2305: the war's WKC-020 timer slot alone, as the war's own opening sends it (WAR-001 `timer`); no war
+        // opens, on the client or the server.
+        Event::WarTimer { seconds } => {
+            let timer = opened.timer.ok_or("war_timer has no war timer resolved")?;
+            ServerMessage::Timer(Timer {
+                slot: timer.slot,
+                kind: timer.kind,
+                seconds: Some(*seconds),
+                value: None,
             })
         }
         Event::WarmapFlags { war, owners } => ServerMessage::WarObjectives(WarObjectives {
@@ -2317,11 +2341,28 @@ async fn check_zone_spawns(server: &Server, world: u16, zone: u16, placements: &
     Ok(())
 }
 
-/// A `war.definitions` entry of the profile, as far as a `war_open` reads it.
+/// A `war.definitions` entry of the profile, as far as a `war_open` and a `war_timer` read it.
 struct ProfileWar {
     id: u16,
     nation: bool,
     zones: Vec<u16>,
+    /// WAR-001's `timer`: the WKC-020 slot and kind that show the time left.
+    timer: Option<WarTimer>,
+}
+
+/// Q-2305: a war's timer (WAR-001 `timer`), the `Timer` slot and `timer_kinds` kind that show its time left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct WarTimer {
+    pub slot: u8,
+    pub kind: u16,
+}
+
+/// What [`presentation`] sends for an event beyond its fields: the war a `war_open` without `war` opens (Q-1731) and
+/// the timer a `war_timer` sends (Q-2305).
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Opened {
+    pub war: Option<u16>,
+    pub timer: Option<WarTimer>,
 }
 
 fn profile_wars(profile: &cs_profile::Profile) -> impl Iterator<Item = ProfileWar> + '_ {
@@ -2345,6 +2386,20 @@ fn profile_wars(profile: &cs_profile::Profile) -> impl Iterator<Item = ProfileWa
                     .collect(),
                 _ => Vec::new(),
             };
+            let timer = match fields.get("timer") {
+                Some(V::Record(timer)) => match (timer.get("slot"), timer.get("kind")) {
+                    (slot, Some(V::Int(kind))) => Some(WarTimer {
+                        // The profile's timer slot defaults to 0.
+                        slot: match slot {
+                            Some(V::Int(slot)) => u8::try_from(*slot).ok()?,
+                            _ => 0,
+                        },
+                        kind: u16::try_from(*kind).ok()?,
+                    }),
+                    _ => None,
+                },
+                _ => None,
+            };
             Some(ProfileWar {
                 id: u16::try_from(*id).ok()?,
                 // The profile's war kind defaults to a nation war.
@@ -2352,6 +2407,7 @@ fn profile_wars(profile: &cs_profile::Profile) -> impl Iterator<Item = ProfileWa
                     .get("kind")
                     .is_none_or(|kind| *kind == V::Str("nation".into())),
                 zones,
+                timer,
             })
         })
 }
@@ -2425,6 +2481,86 @@ fn war_opens(content: &ContentBundle, events: &[TimedEvent]) -> Result<BTreeMap<
         opens.insert(index, war);
     }
     Ok(opens)
+}
+
+/// Q-2305 (REF-020A): the timer each `war_timer` sends, by its `server_events` index: the WAR-001 `timer` of the
+/// start's `war` (`started`) where it holds the character's zone at the event, else of the profile's war holding that
+/// zone, else of the start's war, else of the profile's only nation war; the zone is the start's, or the last
+/// `zone_change`'s before the event. A `war_timer` that finds no war, or whose war has no `timer`, is refused before
+/// the replay logs in.
+fn war_timers(
+    content: &ContentBundle,
+    start: &Start,
+    started: Option<u16>,
+) -> Result<BTreeMap<usize, WarTimer>> {
+    let wars: Vec<_> = profile_wars(&content.profile).collect();
+    let mut timers = BTreeMap::new();
+    let mut zone = None;
+    for (index, timed) in start.server_events.iter().enumerate() {
+        match &timed.event {
+            Event::ZoneChange { zone: to, .. } => zone = Some(to),
+            Event::WarTimer { .. } => {
+                let zone = zone_id(content, zone.unwrap_or(&start.character.zone))?;
+                let holds = |war: u16| wars.iter().any(|row| row.id == war && row.zones.contains(&zone));
+                let mut nation = wars.iter().filter(|row| row.nation);
+                let only_nation = match (nation.next(), nation.next()) {
+                    (Some(row), None) => Some(row.id),
+                    _ => None,
+                };
+                let what = format!("server_events entry {} at t={}: war_timer", index + 1, timed.t);
+                let war = started
+                    .filter(|&war| holds(war))
+                    .or_else(|| wars.iter().find(|row| row.zones.contains(&zone)).map(|row| row.id))
+                    .or(started)
+                    .or(only_nation)
+                    .ok_or_else(|| {
+                        format!(
+                            "{what}: the profile has no war holding zone {zone} and no single nation war, and the \
+                             start names none (Q-2305)"
+                        )
+                    })?;
+                let timer = wars
+                    .iter()
+                    .find(|row| row.id == war)
+                    .and_then(|row| row.timer)
+                    .ok_or_else(|| {
+                        format!("{what}: profile war {war} has no timer (WAR-001) to send (Q-2305)")
+                    })?;
+                timers.insert(index, timer);
+            }
+            _ => {}
+        }
+    }
+    Ok(timers)
+}
+
+/// Q-2304 (REF-020A): the notice kind a `notice_top` is sent as: its `kind`, which must be a notice kind of
+/// `profile` (`hud.notices`), else the profile's first unnamed `show = "top"` kind, else the literal `top`.
+fn notice_top_kind(profile: &cs_profile::Profile, kind: Option<&str>) -> Result<String> {
+    use cs_profile::engine::hud::{self, NoticeShow};
+    let kinds = hud::notices(profile);
+    match kind {
+        Some(kind) if kinds.iter().any(|(name, _)| name == kind) => Ok(kind.to_owned()),
+        Some(kind) => {
+            Err(format!("notice_top.kind {kind:?} is no notice kind of the profile (Q-2304)").into())
+        }
+        None => Ok(kinds
+            .into_iter()
+            .find(|(_, definition)| definition.show == NoticeShow::Top && !definition.named)
+            .map_or_else(|| "top".into(), |(kind, _)| kind)),
+    }
+}
+
+/// Q-2304 (REF-020A): a `notice_top` whose `kind` the profile does not define is a setup error, refused before the
+/// replay logs in, naming the entry and the key.
+fn notice_kinds(profile: &cs_profile::Profile, events: &[TimedEvent]) -> Result<()> {
+    for (index, timed) in events.iter().enumerate() {
+        if let Event::NoticeTop { kind, .. } = &timed.event {
+            notice_top_kind(profile, kind.as_deref())
+                .map_err(|error| format!("server_events entry {} at t={}: {error}", index + 1, timed.t))?;
+        }
+    }
+    Ok(())
 }
 
 /// Q-1733: the start's `war`, which the profile must define. A start without one in a zone a profile war holds (a

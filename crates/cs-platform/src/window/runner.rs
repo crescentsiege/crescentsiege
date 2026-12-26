@@ -1,5 +1,7 @@
 //! The `winit` event loop behind [`run`].
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,6 +20,7 @@ use super::mode::{
     DisplayCapabilities, ModePlan, ModeWarning, MonitorInfo, PixelRect, PixelSize, PlannedMode,
     VideoModeInfo, WindowMode, plan_mode, rendering_allowed,
 };
+use super::position_reports::PositionReports;
 use super::relative_cursor::RelativeCursor;
 use super::{App, PlatformEvent, SharedRenderTarget, WindowConfig, WindowError, WindowEvent};
 use crate::input::{CursorPosition, InputEvent, InputSettings, InputTranslator};
@@ -75,13 +78,15 @@ impl ApplicationHandler for MonitorProbe {
 /// Opens the window described by `config` and drives `app` until it calls
 /// [`WindowContext::exit`]. Returns when the window has closed.
 pub fn run<A: App>(config: WindowConfig, app: &mut A) -> Result<(), WindowError> {
-    let event_loop = EventLoop::new().map_err(|e| WindowError::EventLoop(e.to_string()))?;
+    let reports = Rc::new(RefCell::new(PositionReports::default()));
+    let event_loop = event_loop(&reports).map_err(|e| WindowError::EventLoop(e.to_string()))?;
     let mut runner = Runner {
         config,
         app,
         state: None,
         error: None,
         started: false,
+        reports,
     };
     event_loop
         .run_app(&mut runner)
@@ -92,12 +97,25 @@ pub fn run<A: App>(config: WindowConfig, app: &mut A) -> Result<(), WindowError>
     }
 }
 
+/// The event loop, with the hook that reads the positions `winit` would take for motion where it needs one
+/// (Windows, PLAT-022).
+fn event_loop(reports: &Rc<RefCell<PositionReports>>) -> Result<EventLoop<()>, winit::error::EventLoopError> {
+    let mut builder = EventLoop::builder();
+    #[cfg(windows)]
+    super::position_reports::install(&mut builder, Rc::clone(reports));
+    #[cfg(not(windows))]
+    let _ = reports;
+    builder.build()
+}
+
 struct Runner<'a, A: App> {
     config: WindowConfig,
     app: &'a mut A,
     state: Option<WindowState>,
     error: Option<WindowError>,
     started: bool,
+    /// What the message hook read and the translator has not had yet.
+    reports: Rc<RefCell<PositionReports>>,
 }
 
 struct WindowState {
@@ -445,8 +463,10 @@ impl WindowContext<'_> {
     }
 
     /// Consumes accelerated motion accumulated during a hold, in physical pixels, without the hold's own
-    /// programmatic moves. Returns `None` while the cursor is free. A hold with no movement returns
-    /// `Some([0.0, 0.0])`. Free-cursor motion and raw motion remain in the input event stream.
+    /// programmatic moves. A hold with no movement returns `Some([0.0, 0.0])`. Free-cursor motion and raw motion
+    /// remain in the input event stream. During a drag by a device that reports positions it returns the difference
+    /// between the device's positions instead, held or not, and never the cursor's movement (PLAT-022, Q-2296).
+    /// Otherwise it returns `None` while the cursor is free.
     pub fn take_held_cursor_motion(&mut self) -> Option<[f64; 2]> {
         self.state.poll_relative_cursor();
         self.state.translator.take_held_cursor_motion()
@@ -810,6 +830,15 @@ impl<A: App> Runner<'_, A> {
     fn push_input(state: &mut WindowState, inputs: Vec<InputEvent>) {
         state.pending.extend(inputs.into_iter().map(PlatformEvent::Input));
     }
+
+    /// Gives the translator the positions the message hook read, before the event at hand.
+    fn take_position_reports(reports: &RefCell<PositionReports>, state: &mut WindowState) {
+        let mut inputs = Vec::new();
+        if let Ok(mut reports) = reports.try_borrow_mut() {
+            reports.drain(&mut state.translator, &mut inputs);
+        }
+        Self::push_input(state, inputs);
+    }
 }
 
 impl<A: App> ApplicationHandler for Runner<'_, A> {
@@ -838,6 +867,7 @@ impl<A: App> ApplicationHandler for Runner<'_, A> {
         if state.window.id() != window_id {
             return;
         }
+        Self::take_position_reports(&self.reports, state);
         match &event {
             WinitWindowEvent::CloseRequested => {
                 state
@@ -919,7 +949,10 @@ impl<A: App> ApplicationHandler for Runner<'_, A> {
             return;
         };
         let mut inputs = Vec::new();
-        state.translator.device_event(&event, &mut inputs);
+        match self.reports.try_borrow_mut() {
+            Ok(mut reports) => reports.device_event(&mut state.translator, &event, &mut inputs),
+            Err(_) => state.translator.device_event(&event, &mut inputs),
+        }
         Self::push_input(state, inputs);
         self.deliver(event_loop);
     }
@@ -928,6 +961,7 @@ impl<A: App> ApplicationHandler for Runner<'_, A> {
         let Some(state) = self.state.as_mut() else {
             return;
         };
+        Self::take_position_reports(&self.reports, state);
         let mut inputs = Vec::new();
         state.poll_relative_cursor();
         state.translator.flush(&mut inputs);

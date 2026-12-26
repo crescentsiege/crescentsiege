@@ -68,7 +68,7 @@ impl Trade {
             return None;
         }
         if data.profile.bool("iwn.trade.local_checks").unwrap_or(true)
-            && (data.player.hp == 0
+            && (data.player.dead
                 || npc_open(ui)
                 || shown(ui, "stall_setup")
                 || !own.zip(entity).is_some_and(|((own, mover), other)| {

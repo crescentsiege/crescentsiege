@@ -1092,6 +1092,9 @@ pub struct Player {
     pub disarmed: bool,
     pub title: Option<u16>,
     pub hp: u32,
+    /// The own character is dead: a `Death` came and no `Respawn` since. Rules refusing a dead character test this,
+    /// not `hp` (HUD-170, Q-2308).
+    pub dead: bool,
     pub stats: BTreeMap<u16, i32>,
     /// The character inputs of ISV-140's shared `item_check_values` beyond the fields above.
     pub(crate) checks: super::checks::CheckInputs,

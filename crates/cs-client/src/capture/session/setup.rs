@@ -737,9 +737,12 @@ impl TryFrom<toml::Value> for TimedEvent {
 #[derive(Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Event {
+    /// Q-2305: `hp = "kept"` keeps the character's client from being told its HP reached 0 (a death of the
+    /// character only); the death happens otherwise as without it.
     Die {
         killer: Option<String>,
         entity: Option<String>,
+        hp: Option<String>,
     },
     /// Q-1728: `amount` (a change) or `percent` (the experience bar's fill afterwards, as `experience_percent`).
     Experience {
@@ -752,9 +755,11 @@ pub(super) enum Event {
         position: Option<[f32; 3]>,
         heading: Option<f32>,
     },
-    /// Q-1731: `from` is the sender, a placement ID or `character`.
+    /// Q-1731: `from` is the sender, a placement ID or `character`. Q-2304: `text` is sent whole, as given, and
+    /// `kind` names a notice kind of the profile (default its first unnamed `show = "top"` kind).
     NoticeTop {
         text: String,
+        kind: Option<String>,
         from: Option<String>,
     },
     LogosShout {
@@ -770,6 +775,10 @@ pub(super) enum Event {
         war: Option<u16>,
         zones: Option<Vec<u16>>,
         seconds: Option<u32>,
+    },
+    /// Q-2305: the war timer alone, `seconds` left, opening no war.
+    WarTimer {
+        seconds: u32,
     },
     WarmapFlags {
         war: Option<u16>,
@@ -1060,6 +1069,7 @@ impl Event {
             Self::Die {
                 killer,
                 entity: victim,
+                hp,
             } => {
                 for id in [killer, victim].into_iter().flatten() {
                     entity(id)?;
@@ -1067,6 +1077,24 @@ impl Event {
                 let victim = victim.as_deref().map_or(CHARACTER, canonical);
                 if killer.as_deref().map(canonical) == Some(victim) {
                     return Err("die needs a killer other than its victim".into());
+                }
+                // Q-2305: `hp` takes only "kept", and only for the character's own death.
+                match hp.as_deref() {
+                    None => {}
+                    Some(DIE_HP_KEPT) if victim == CHARACTER => {}
+                    Some(DIE_HP_KEPT) => {
+                        return Err(format!(
+                            "die.hp = \"kept\" keeps the character's HP, so its victim must be the character, \
+                             not {victim:?} (Q-2305)"
+                        )
+                        .into());
+                    }
+                    Some(other) => {
+                        return Err(format!(
+                            "die.hp {other:?} is not \"kept\", the only value it takes (Q-2305)"
+                        )
+                        .into());
+                    }
                 }
             }
             Self::ZoneChange {
@@ -1086,8 +1114,11 @@ impl Event {
                 (None, Some(percent)) if (0.0..=100.0).contains(percent) => {}
                 _ => return Err("experience needs an amount or a percent in 0..=100, not both".into()),
             },
-            Self::NoticeTop { text, from } => {
+            Self::NoticeTop { text, kind, from } => {
                 literal(text, 512)?;
+                if kind.as_ref().is_some_and(|kind| kind.trim().is_empty()) {
+                    return Err("notice_top.kind must name a notice kind".into());
+                }
                 if let Some(from) = from {
                     entity(from)?;
                 }
@@ -1145,6 +1176,9 @@ impl Event {
             {
                 return Err("war_open needs at most 16 valid zones and up to 604800 seconds".into());
             }
+            Self::WarTimer { seconds } if *seconds > 604800 => {
+                return Err("war_timer.seconds must be at most 604800 (Timer.seconds)".into());
+            }
             Self::WarmapFlags { owners, .. } if owners.len() > 256 => {
                 return Err("warmap_flags may list at most 256 owners".into());
             }
@@ -1201,6 +1235,16 @@ impl Event {
             _ => {}
         }
         Ok(())
+    }
+}
+
+/// Q-2305: the one value `die.hp` takes.
+pub(super) const DIE_HP_KEPT: &str = "kept";
+
+impl Event {
+    /// Q-2305: whether this is a `die` of the character with `hp = "kept"`.
+    pub(super) fn keeps_hp(&self) -> bool {
+        matches!(self, Self::Die { hp: Some(hp), .. } if hp == DIE_HP_KEPT)
     }
 }
 
@@ -1875,7 +1919,7 @@ entity = "guard"
             .replace("text = \"A notice\"", "text = \"A notice\"\nfrom = \"character\"");
         let start = parse(&own).unwrap();
         let die = start.server_events.iter().find_map(|timed| match &timed.event {
-            Event::Die { killer, entity } => Some((killer.as_deref(), entity.as_deref())),
+            Event::Die { killer, entity, .. } => Some((killer.as_deref(), entity.as_deref())),
             _ => None,
         });
         assert_eq!(die, Some((Some("character"), Some("friend"))));
@@ -1927,6 +1971,72 @@ entity = "guard"
         let message =
             refusal(&SCENARIO.replace("text = \"A notice\"", "text = \"A notice\"\nfrom = \"stranger\""));
         assert!(message.contains("unknown placement \"stranger\""), "{message}");
+    }
+
+    /// Q-2304: `notice_top` takes an optional `kind`, read as given; the profile check is the replay server's.
+    #[test]
+    fn ref_020a_q2304_notice_top_takes_an_optional_kind() {
+        let text = "### Notice : A notice ###";
+        let scenario = SCENARIO.replace(
+            "text = \"A notice\"",
+            &format!("text = \"{text}\"\nkind = \"war\""),
+        );
+        let start = parse(&scenario).unwrap();
+        assert!(matches!(&start.server_events[0].event,
+                Event::NoticeTop { text: read, kind: Some(kind), from: None } if read == text && kind == "war"),);
+        let message = refusal(&SCENARIO.replace("text = \"A notice\"", "text = \"A notice\"\nkind = \" \""));
+        assert!(message.contains("notice_top.kind"), "{message}");
+    }
+
+    /// Q-2305: `die` takes an optional `hp = "kept"`, for the character's own death only; any other value is refused
+    /// at load, naming the key.
+    #[test]
+    fn ref_020a_q2305_die_takes_hp_kept_for_the_character_only() {
+        let die = |fields: &str| SCENARIO.replace("killer = \"mob\"", &format!("killer = \"mob\"\n{fields}"));
+        let kept = |start: &Start| {
+            start
+                .server_events
+                .iter()
+                .filter(|timed| matches!(timed.event, Event::Die { .. }))
+                .map(|timed| timed.event.keeps_hp())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kept(&parse(SCENARIO).unwrap()), [false]);
+        assert_eq!(kept(&parse(&die("hp = \"kept\"")).unwrap()), [true]);
+        assert_eq!(
+            kept(&parse(&die("hp = \"kept\"\nentity = \"self\"")).unwrap()),
+            [true]
+        );
+        let message = refusal(&die("hp = \"full\""));
+        assert!(
+            message.contains("die.hp \"full\" is not \"kept\", the only value it takes (Q-2305)"),
+            "{message}"
+        );
+        let message = refusal(&die("hp = \"kept\"\nentity = \"friend\""));
+        assert!(
+            message.contains("its victim must be the character, not \"friend\""),
+            "{message}"
+        );
+    }
+
+    /// Q-2305: `war_timer` takes `seconds`, at most `Timer.seconds`' 604800, and nothing else.
+    #[test]
+    fn ref_020a_q2305_war_timer_takes_seconds() {
+        let event =
+            |body: &str| format!("{SCENARIO}\n[[server_events]]\nt = 4\nevent = 'war_timer'\n{body}\n");
+        let start = parse(&event("seconds = 604800")).unwrap();
+        assert!(matches!(
+            start.server_events.last().unwrap().event,
+            Event::WarTimer { seconds: 604800 }
+        ));
+        for (body, error) in [
+            ("seconds = 604801", "war_timer.seconds must be at most 604800"),
+            ("", "seconds"),
+            ("seconds = 5\nwar = 3", "war"),
+        ] {
+            let message = refusal(&event(body));
+            assert!(message.contains(error), "{body}: {message}");
+        }
     }
 
     /// REF-020A: the placed players' requests (`trade_*`, `party_invite`, `alliance_*`, `room_*`) are replayed, so they

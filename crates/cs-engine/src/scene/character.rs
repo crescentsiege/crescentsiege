@@ -1601,6 +1601,16 @@ impl Character {
             .with_dependent_mut(|_, animation| HighestJoint::of(world, animation.pose().joint_matrices()))
     }
 
+    /// HUD-072 (Q-2305): a dead player's plate height in the current (held) pose placed by `placement`
+    /// ([`super::entities::held_body_height`]); none for a joint-less model.
+    pub(super) fn held_body_height(&mut self, mut placement: Placement) -> Option<f32> {
+        placement.scale *= Vec3::from_array(self.descriptor.scale);
+        let world = placement.matrix();
+        self.animation.with_dependent_mut(|_, animation| {
+            super::entities::held_body_height(world, placement.position.y, animation.pose().joint_matrices())
+        })
+    }
+
     pub(super) fn strike_attacker_pose(
         &mut self,
         mut placement: Placement,

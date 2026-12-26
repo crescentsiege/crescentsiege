@@ -281,6 +281,8 @@ impl WorldControls {
             } if valid_placement(*position, *heading) && self.reports.accept_correction(*seq) => {
                 self.mover.correct((*position).into(), *heading);
                 self.follow = None;
+                // INP-073 (Q-2294): the corrected heading is an immediate turn.
+                self.facing = None;
                 self.reports
                     .reset(self.mover.position, *heading, Mode::Stopped, now);
                 self.corrected_at = Some(now);
@@ -465,6 +467,13 @@ impl WorldControls {
         if delta.length_squared() > 0.0 {
             self.facing = Some(delta.x.atan2(delta.y));
         }
+    }
+
+    /// INP-073 (Q-2294): an immediate turn, a skill's turn to its target included, sets the heading and drops the
+    /// requested one, so no earlier smooth turn resumes after it.
+    pub(crate) fn turn_now(&mut self, heading: f32) {
+        self.mover.heading = heading;
+        self.facing = None;
     }
 
     pub(crate) fn face_for_approach(&mut self, position: Vec3) {
@@ -1823,6 +1832,69 @@ mod tests {
                 reached.is_some_and(|frame| frame <= 36),
                 "reached on frame {reached:?}"
             );
+        });
+    }
+
+    #[test]
+    fn q_2294_a_skill_turn_drops_the_requested_heading_and_a_selection_alone_keeps_it() {
+        with_approach_world(|controls, world, profile| {
+            let idle = RoutedInput::default();
+            step(controls, world, profile, &idle, frame_time(1));
+            let start = controls.mover.position;
+            let rate = controls.settings.smooth_turn_rate * FRAME_DT;
+            // The target key's request toward A, behind the player: the smooth turn starts (INP-073).
+            let a = start - facing(controls.mover.heading) * 3.0;
+            let toward_a = bearing(start, a);
+            controls.face(a);
+            step(controls, world, profile, &idle, frame_time(2));
+            let after_one = angle_delta(toward_a, controls.mover.heading).abs();
+            assert!(
+                after_one > rate,
+                "the turn toward A is still running ({after_one} rad left)"
+            );
+            // Selecting B touches no heading, so the request keeps turning the player.
+            let before = controls.mover.heading;
+            step(controls, world, profile, &idle, frame_time(3));
+            assert!((angle_delta(controls.mover.heading, before).abs() - rate).abs() < 0.0001);
+            // A cast at B turns to B at once and drops the request: the heading stays on B.
+            let b = start + facing(controls.mover.heading + 0.5) * 3.0;
+            let toward_b = bearing(start, b);
+            controls.turn_now(toward_b);
+            for frame in 4..=40 {
+                step(controls, world, profile, &idle, frame_time(frame));
+                assert!(
+                    angle_delta(controls.mover.heading, toward_b).abs() < 0.0001,
+                    "frame {frame} heads {} rad off B",
+                    angle_delta(controls.mover.heading, toward_b)
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn q_2294_a_server_correction_drops_the_requested_heading() {
+        with_approach_world(|controls, world, profile| {
+            let idle = RoutedInput::default();
+            step(controls, world, profile, &idle, frame_time(1));
+            let start = controls.mover.position;
+            controls.face(start - facing(controls.mover.heading) * 3.0);
+            step(controls, world, profile, &idle, frame_time(2));
+            let corrected = controls.mover.heading + 0.25;
+            controls.observe(
+                &ServerMessage::MoveCorrection {
+                    seq: 1,
+                    position: [start.x, start.y, start.z],
+                    heading: corrected,
+                },
+                frame_time(2),
+            );
+            for frame in 3..=40 {
+                step(controls, world, profile, &idle, frame_time(frame));
+                assert!(
+                    angle_delta(controls.mover.heading, corrected).abs() < 0.0001,
+                    "frame {frame} turned off the corrected heading"
+                );
+            }
         });
     }
 

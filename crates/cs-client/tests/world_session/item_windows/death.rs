@@ -70,7 +70,7 @@ kind = "extra"
     if let Some(accepts) = rule {
         source.insert(cs_profile::MANIFEST_ID, "name='test-hud'\nversion='1.0.0'\nprofile_api='3.0'\n[parts]\nvalues=['hud','effects']\nrules=['respawn_scroll']");
         source.insert("profile/rules/respawn.luau", format!(
-            "return {{ respawn_scroll = function(player, skill) return {accepts} and player.zone == 14 and player.hp == 0 and skill.id == {SKILL} end }}"
+            "return {{ respawn_scroll = function(player, skill) return {accepts} and player.zone == 14 and skill.id == {SKILL} end }}"
         ));
     }
     source

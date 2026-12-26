@@ -387,7 +387,8 @@ impl FrontRuntime {
         }
     }
 
-    /// Headless hosts can supply their own camera and sampled sitting heights.
+    /// Headless hosts can supply their own camera and sampled pose heights: a sitting root joint's, or a dead
+    /// player's held body height (HUD-072).
     pub fn world_labels(
         &mut self,
         view: cs_render::hud::world_text::View,
@@ -1537,6 +1538,32 @@ mod presentation_tests {
         assert_eq!(frame(&mut front), (true, false), "one press only");
         front.hud_button(button);
         assert_eq!(frame(&mut front), (false, true), "a second press hides it");
+    }
+
+    /// HUD-170 (Q-2308): the own character's `Death` changes no HP on the client: the HUD's HP (as the world player's
+    /// state mirrors it) and the item rules' player HP stay what the server last sent (1 at entry), and the item rules
+    /// mark the character dead instead, until `Respawn` brings the server's HP and clears it.
+    #[test]
+    fn hud_170_q2308_death_keeps_the_hp_the_server_last_sent() {
+        let mut front = minimap_front(None, 14);
+        let hp = |front: &FrontRuntime| {
+            let items = &front.hud.as_ref().unwrap().items.player;
+            (front.world_player().unwrap().character.hp, items.hp, items.dead)
+        };
+        assert_eq!(hp(&front), (1, 1, false), "entered with 1 HP");
+        front.observe_hud(&ServerMessage::Death { id: 1, killer: None }, None);
+        assert_eq!(hp(&front), (1, 1, true), "dead, the HP as last told");
+        front.observe_hud(
+            &ServerMessage::Respawn {
+                zone: 14,
+                position: [0.0; 3],
+                heading: 0.0,
+                hp: 47,
+                mp: 0,
+            },
+            None,
+        );
+        assert_eq!(hp(&front), (47, 47, false), "respawned with the server's HP");
     }
 
     /// T-ENG-03 (ENG-100): the HUD made at `EnterWorld` draws its choices from the HUD stream (2⁶³ + 2) seeded with

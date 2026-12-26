@@ -125,6 +125,8 @@ pub(super) struct Link {
     /// Q-2212, Q-2224 (REF-030): an external server's entry `StoryScene`, held back from the client unless the start
     /// is a first session.
     pub entry_scene: EntryScene,
+    /// Q-2305 (REF-020A): from a `die { hp = "kept" }`, the HP the client is not told.
+    pub kept_hp: KeptHp,
     /// Q-2023: the embedded server's virtual clock; `None` for a server on real time.
     pub pump: Option<Rc<dyn Pump>>,
     /// The roles whose connection the client asked for and has not yet seen open or fail (login, world).
@@ -153,6 +155,7 @@ impl Link {
             server_list: None,
             held: HeldWatch::default(),
             entry_scene: EntryScene::default(),
+            kept_hp: KeptHp::default(),
             pump: None,
             connecting: (false, false),
             marked: None,
@@ -464,6 +467,7 @@ impl Link {
         if self.entry_scene.holds(&event, self.t) {
             return None;
         }
+        let event = self.kept_hp.admit(event, self.t);
         self.take(&event);
         Some(event)
     }
@@ -609,6 +613,56 @@ impl EntryScene {
     }
 }
 
+/// Q-2305 (REF-020A): a `die { hp = "kept" }` stages the character's death as a recording did whose client was never
+/// told its HP reached 0. From the event to the character's `Respawn`, each `SelfStats` that would tell the client an
+/// HP of 0 reaches it with the HP it was told last instead, its other fields as sent; the death itself (`Death`) is
+/// unchanged.
+#[derive(Debug, Default)]
+pub(super) struct KeptHp {
+    /// The HP the client was told last, by `SelfStats` or `Respawn`.
+    told: Option<u32>,
+    /// The session time of the kept death, while it holds.
+    keeping: Option<f64>,
+    /// A note per kept message, not yet taken into the run's notes.
+    notes: Vec<String>,
+}
+
+impl KeptHp {
+    /// A kept `die` at session time `t` fires.
+    pub fn keep(&mut self, t: f64) {
+        self.keeping = Some(t);
+    }
+
+    /// `event` as the client gets it, which reached the link at session time `t`.
+    fn admit(&mut self, mut event: SessionEvent, t: Option<f64>) -> SessionEvent {
+        use crate::session::messages::ServerMessage::{Respawn, SelfStats};
+        match &mut event {
+            SessionEvent::WorldMessage(SelfStats { hp, .. }) => match (self.keeping, self.told) {
+                (Some(died), Some(told)) if *hp == 0 => {
+                    *hp = told;
+                    let at = t.map_or_else(String::new, |t| format!(" at {t:.1} s"));
+                    self.notes.push(format!(
+                        "kept the character's HP at {told} in the SelfStats{at} after the die at {died:.1} s \
+                         (hp = \"kept\", Q-2305)"
+                    ));
+                }
+                _ => self.told = Some(*hp),
+            },
+            SessionEvent::WorldMessage(Respawn { hp, .. }) => {
+                self.keeping = None;
+                self.told = Some(*hp);
+            }
+            _ => {}
+        }
+        event
+    }
+
+    /// The notes of the HP kept since the last call.
+    pub fn take_notes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notes)
+    }
+}
+
 pub(super) fn gate(message: &str) -> bool {
     matches!(
         message,
@@ -721,6 +775,67 @@ mod tests {
             npc::{QuestRecord, QuestStatus, QuestUpdateReason},
         },
     };
+
+    /// Q-2305 (REF-020A): from a `die { hp = "kept" }` to the character's `Respawn`, a `SelfStats` that would tell the
+    /// client an HP of 0 reaches it with the HP it was told last, its other fields as sent, and is noted; `Death`
+    /// passes as sent. Without a kept death, or after the respawn, an HP of 0 reaches the client.
+    #[test]
+    fn ref_020a_q2305_a_kept_death_keeps_the_hp_the_client_was_told() {
+        let stats = |hp, experience| {
+            SessionEvent::WorldMessage(ServerMessage::SelfStats {
+                hp,
+                hp_max: 18,
+                mp: 5,
+                mp_max: 9,
+                stats: vec![],
+                experience,
+                hp_source: None,
+                attack_interval: None,
+                attack_reach: None,
+                attack_centre_limit: None,
+            })
+        };
+        let sent = |kept: &mut KeptHp, event| match kept.admit(event, Some(3.0)) {
+            SessionEvent::WorldMessage(ServerMessage::SelfStats { hp, experience, .. }) => (hp, experience),
+            other => panic!("not SelfStats: {other:?}"),
+        };
+        let mut kept = KeptHp::default();
+        assert_eq!(sent(&mut kept, stats(18, 100)), (18, 100));
+        assert_eq!(
+            sent(&mut kept, stats(0, 100)),
+            (0, 100),
+            "no kept death: the 0 is told"
+        );
+        assert_eq!(sent(&mut kept, stats(18, 100)), (18, 100));
+        kept.keep(2.5);
+        let death = SessionEvent::WorldMessage(ServerMessage::Death { id: 7, killer: None });
+        assert!(matches!(
+            kept.admit(death, Some(3.0)),
+            SessionEvent::WorldMessage(ServerMessage::Death { id: 7, killer: None })
+        ));
+        // The death's own SelfStats keeps the HP; its experience (the death's loss) is sent as it is.
+        assert_eq!(sent(&mut kept, stats(0, 90)), (18, 90));
+        assert_eq!(sent(&mut kept, stats(0, 90)), (18, 90));
+        assert_eq!(
+            kept.take_notes(),
+            ["kept the character's HP at 18 in the SelfStats at 3.0 s after the die at 2.5 s (hp = \"kept\", \
+                 Q-2305)"; 2]
+        );
+        let respawn = SessionEvent::WorldMessage(ServerMessage::Respawn {
+            zone: 1,
+            position: [0.0; 3],
+            heading: 0.0,
+            hp: 9,
+            mp: 5,
+        });
+        kept.admit(respawn, Some(4.0));
+        assert_eq!(
+            sent(&mut kept, stats(0, 90)),
+            (0, 90),
+            "after the respawn the 0 is told"
+        );
+        assert!(kept.take_notes().is_empty());
+    }
 
     /// Q-2002 (REF-035): with the start's quests held, a held quest's `QuestUpdate` the link receives fails the run
     /// through `check_connection`, naming the request the client last sent through the link; another quest's passes.

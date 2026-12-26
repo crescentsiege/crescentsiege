@@ -486,7 +486,7 @@ pub(super) fn plan_move_count(
     if source.locked_out || area_in_use(&areas, old, from) {
         return Err(ItemCode::NotAllowed.into());
     }
-    if data.player.hp == 0 && !(source.free_area() && dest.free_area()) {
+    if data.player.dead && !(source.free_area() && dest.free_area()) {
         return Err(ItemCode::Dead.into());
     }
     if (source.kind == AreaKind::Storage || dest.kind == AreaKind::Storage) && copy.storage.is_none() {

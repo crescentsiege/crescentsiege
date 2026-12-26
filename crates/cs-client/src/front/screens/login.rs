@@ -183,7 +183,14 @@ impl FrontRuntime {
         self.start_login_scene();
         let nations = self.content.profile.front_data().creation.nation_ids();
         let mut nation = self.default_nation();
-        if self
+        #[cfg(feature = "dev")]
+        let pinned = self.capture_login_nation;
+        #[cfg(not(feature = "dev"))]
+        let pinned = None;
+        if let Some(pinned) = pinned {
+            // REF-018 (Q-2306): a capture's `login_nation` replaces the random choice, drawing nothing.
+            nation = pinned;
+        } else if self
             .content
             .profile
             .bool("front.login.random_nation_layout")
@@ -994,6 +1001,12 @@ mod tests {
     /// The nation whose login layout each of `entries` entries to the login screen shows, on a front end with two
     /// nations, `front.login.random_nation_layout` and presentation seed `seed`.
     fn login_nations(seed: u64, entries: usize) -> Vec<u32> {
+        let mut front = login_front(seed);
+        (0..entries).map(|_| entered_nation(&mut front)).collect()
+    }
+
+    /// A front end with two nations, `front.login.random_nation_layout` and presentation seed `seed`.
+    fn login_front(seed: u64) -> FrontRuntime {
         let source = login::source(true, false).unwrap().with(
             FRONT_FILE,
             format!("login.random_nation_layout = true\n{}", login::FRONT),
@@ -1010,13 +1023,38 @@ mod tests {
         .unwrap();
         front.set_presentation_seed(seed);
         assert_eq!(front.content.profile.front_data().creation.nation_ids(), [1, 2]);
-        (0..entries)
-            .map(|_| {
-                front.enter_login();
-                let window = front.ui.windows.named_window("login").unwrap();
-                front.ui.windows.window(window).unwrap().tree.nation().unwrap()
-            })
-            .collect()
+        front
+    }
+
+    /// The nation whose login layout `front` shows on entering the login screen.
+    fn entered_nation(front: &mut FrontRuntime) -> u32 {
+        front.enter_login();
+        let window = front.ui.windows.named_window("login").unwrap();
+        front.ui.windows.window(window).unwrap().tree.nation().unwrap()
+    }
+
+    /// REF-018 (Q-2306): a capture's `login_nation` is the login layout's nation at every entry, whatever the seed,
+    /// in place of GST-040's random choice, which then draws nothing from the front-end stream.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn ref_018_q2306_capture_login_nation_replaces_the_random_choice() {
+        let mut stream = Pcg32::new(41, streams::FRONT);
+        let expected: Vec<u32> = (0..12).map(|_| [1, 2][stream.integer(2) as usize]).collect();
+        for pinned in [1, 2] {
+            for seed in [41, 42] {
+                let mut front = login_front(seed);
+                front.capture_login_nation = Some(pinned);
+                let shown: Vec<_> = (0..12).map(|_| entered_nation(&mut front)).collect();
+                assert_eq!(shown, [pinned; 12], "seed {seed}");
+            }
+            // The pinned entries drew nothing: unpinned, the layouts follow the stream from its first word.
+            let mut front = login_front(41);
+            front.capture_login_nation = Some(pinned);
+            entered_nation(&mut front);
+            front.capture_login_nation = None;
+            let shown: Vec<_> = (0..12).map(|_| entered_nation(&mut front)).collect();
+            assert_eq!(shown, expected);
+        }
     }
 
     /// ENG-100, GST-040 (Q-1689): the login screen's random nation layout is drawn from the front-end stream

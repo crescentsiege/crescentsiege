@@ -234,6 +234,39 @@ async fn war_111_115_operator_notice_and_war_commands_share_the_gm_state() {
     world.end().await;
 }
 
+/// SRV-031, WAR-115: the status socket's own handler (`Server::admin_for_test`, the live admin
+/// commands) runs `notice` and `war list` on the running worlds too: the notice reaches a
+/// player and answers `notice sent`, and `war list` without a world lists the first one's wars.
+#[tokio::test]
+async fn srv_031_war_115_status_socket_notice_and_war_list_run_on_the_worlds() {
+    let _timed = Timed::start("srv_031_war_115_socket");
+    let world = World::start(war_content(WARS)).await;
+    let visitor = world.player(Seed::new("Visitor")).await;
+    let (mut player, _, _) = world.join("Visitor", visitor).await;
+
+    let admin = |line: &'static str| world.server().admin_for_test(line);
+    assert_eq!(
+        admin(r#"{"command":"notice","text":"The gate is shut."}"#).await,
+        Ok("notice sent\n".into())
+    );
+    let notice = next(&mut player, |m| matches!(m, S::Notice(_))).await;
+    assert_eq!(
+        notice,
+        S::Notice(p::Notice {
+            kind: "gm".into(),
+            literal: Some("The gate is shut.".into()),
+            from: None,
+            args: Vec::new(),
+            text: None,
+        })
+    );
+    let listed = admin(r#"{"command":"war list"}"#).await.unwrap();
+    assert!(listed.contains("7 war.example Event Closed"), "{listed}");
+    assert!(listed.ends_with('\n'), "{listed:?}");
+    drop(player);
+    world.end().await;
+}
+
 /// WAR-115: `war open <war> 0` opens a war without an end (0 minutes is no `max_minutes`), and
 /// `war list` counts the players of each nation in an open war's zones.
 #[tokio::test]

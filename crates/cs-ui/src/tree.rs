@@ -102,7 +102,8 @@ impl UiNode {
     /// the authored texture: the authored texel `uv` ÷ the authored texture's level-0 size, which `size_of` gives, so
     /// the same part of the new picture fills the rect whatever its size. An image authored without a texture, or
     /// whose authored texture's size is unknown, uses `uv` as texels of the new one, as does the authored texture
-    /// put back. Nothing happens to a node that is not an image.
+    /// put back; but an image authored without a texture whose four `uv` values all lie in 0 … 1 uses them as
+    /// fractions of the new one (Q-2302). Nothing happens to a node that is not an image.
     pub fn set_image_texture(
         &mut self,
         texture: Option<String>,
@@ -579,14 +580,20 @@ impl UiTree {
 
 /// LAY-022 (Q-1942): the authored texel `uv` as fractions of the authored texture, for drawing `new` in its place;
 /// `None` when there is no authored texture, it is `new` itself, or its level-0 size is unknown or empty, and `uv`
-/// then counts texels of `new`.
+/// then counts texels of `new`. An image authored without a texture whose four `uv` values all lie in 0 … 1 has them
+/// as fractions of `new` instead (Q-2302).
 fn kept_fraction(
     authored: Option<&str>,
     uv: [f32; 4],
     new: &str,
     size_of: impl FnOnce(&str) -> Option<[u32; 2]>,
 ) -> Option<[f32; 4]> {
-    let authored = authored.filter(|&authored| authored != new)?;
+    let Some(authored) = authored else {
+        return uv.iter().all(|value| (0.0..=1.0).contains(value)).then_some(uv);
+    };
+    if authored == new {
+        return None;
+    }
     let [width, height] = size_of(authored).filter(|&[width, height]| width > 0 && height > 0)?;
     let [width, height] = [width as f32, height as f32];
     let [u0, v0, u1, v1] = uv;
@@ -782,5 +789,49 @@ mod tests {
         }
         tree.node_mut(id).unwrap().set_image_texture(None, lay022_sizes);
         assert_eq!(tree.image_quad(id, u32::MAX), None);
+    }
+
+    #[test]
+    fn q2302_lay022_image_authored_without_a_texture_takes_a_uv_within_0_to_1_as_fractions_of_the_new_one() {
+        // Every value in 0 … 1, the bounds included: fractions of whichever texture is swapped in.
+        for uv in [[0.25, 0.5, 0.75, 1.0], [0.0, 0.0, 1.0, 1.0], [0.0; 4]] {
+            let [u0, v0, u1, v1] = uv;
+            let (mut tree, id) = lay022_tree(&format!("uv=[{u0},{v0},{u1},{v1}]"));
+            for (asset, size) in [("ui/small.ktx2", [64, 32]), ("ui/large.ktx2", [1024, 512])] {
+                tree.node_mut(id)
+                    .unwrap()
+                    .set_image_texture(Some(asset.into()), lay022_sizes);
+                let quad = tree.image_quad(id, u32::MAX).unwrap();
+                assert_eq!(quad.texture.asset_id(), Some(asset));
+                let [width, height] = size.map(|side| side as f32);
+                assert_eq!(
+                    lay022_texels(&quad, size),
+                    [u0 * width, v0 * height, u1 * width, v1 * height],
+                    "{uv:?} on {asset}"
+                );
+                let quad = tree.image_quad_as(id, asset, u32::MAX, lay022_sizes).unwrap();
+                assert_eq!(
+                    lay022_texels(&quad, size),
+                    [u0 * width, v0 * height, u1 * width, v1 * height]
+                );
+            }
+        }
+        // One value above 1 makes the whole `uv` texels of the new texture (Q-1942).
+        let (mut tree, id) = lay022_tree("uv=[0,0,1.5,1]");
+        tree.node_mut(id)
+            .unwrap()
+            .set_image_texture(Some("ui/small.ktx2".into()), lay022_sizes);
+        let quad = tree.image_quad(id, u32::MAX).unwrap();
+        assert_eq!(
+            (quad.texture, quad.uv),
+            (UiTexture::Asset("ui/small.ktx2".into()), [0.0, 0.0, 1.5, 1.0])
+        );
+        let quad = tree
+            .image_quad_as(id, "ui/large.ktx2", u32::MAX, lay022_sizes)
+            .unwrap();
+        assert_eq!(
+            (quad.texture, quad.uv),
+            (UiTexture::Asset("ui/large.ktx2".into()), [0.0, 0.0, 1.5, 1.0])
+        );
     }
 }

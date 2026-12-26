@@ -653,7 +653,8 @@ impl EntityScene {
         (visual.revision.0 == entity.generation && !visual.placeholder).then_some(entity.traits.radius)
     }
 
-    /// Position and sitting root for the character's name plate, including faded player bodies.
+    /// Position and pose height for the character's name plate, including faded player bodies: the root joint's
+    /// height while sitting, or a dead player's held body height (HUD-072, [`plate_pose`]).
     pub fn world_text_pose(&mut self, entity: &Entity) -> Option<(Vec3, Option<f32>)> {
         let visual = self.visuals.get_mut(&entity.id)?;
         let faded_player = entity.kind == Kind::Player
@@ -672,14 +673,13 @@ impl EntityScene {
         let Preview::Character(character) = &mut object.preview else {
             return None;
         };
-        let root = if !visual.placeholder && entity.sitting() && entity.has_sitting_pose() {
-            character
-                .root_height()
-                .map(|height| height * object.placement.scale.y)
-        } else {
-            None
+        let placement = object.placement;
+        let height = match plate_pose(entity, visual.placeholder) {
+            PlatePose::Standing => None,
+            PlatePose::Sitting => character.root_height().map(|height| height * placement.scale.y),
+            PlatePose::HeldBody => character.held_body_height(placement),
         };
-        Some((object.placement.position, root))
+        Some((placement.position, height))
     }
 
     pub fn own_root_height(&mut self, id: EntityId) -> Option<f32> {
@@ -1654,6 +1654,64 @@ pub(super) fn character_culling(
     }
     skipped
 }
+
+/// HUD-072 (Q-2305): whether a character's name plate follows its body: a player whose death clip has ended (a
+/// corpse, holding the clip's final pose), until it stands again. While the clip still plays it does not.
+#[must_use]
+pub fn plate_follows_body(entity: &Entity) -> bool {
+    entity.kind == Kind::Player && entity.life == Life::Corpse
+}
+
+/// Which pose height a name plate's anchor uses (HUD-072).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlatePose {
+    /// None: the standing anchor.
+    Standing,
+    /// The root joint's height in the current pose.
+    Sitting,
+    /// The held body height of a dead player ([`held_body_height`], Q-2305).
+    HeldBody,
+}
+
+/// HUD-072: a dead player's held body once its plate follows the body (Q-2305), else the root joint while sitting with
+/// a sitting clip (ENT-056), else the standing anchor. A placeholder model has no skeleton of its own: standing.
+fn plate_pose(entity: &Entity, placeholder: bool) -> PlatePose {
+    if placeholder {
+        PlatePose::Standing
+    } else if plate_follows_body(entity) {
+        PlatePose::HeldBody
+    } else if entity.sitting() && entity.has_sitting_pose() {
+        PlatePose::Sitting
+    } else {
+        PlatePose::Standing
+    }
+}
+
+/// HUD-072 (Q-2305): a dead player's plate height from its held pose: the highest joint's height above `position_y`,
+/// plus 0.25 m when the joints span less than 0.5 m vertically; none without joints. `joints` are character-space joint
+/// matrices, placed in the world by `world`.
+pub(super) fn held_body_height(world: Mat4, position_y: f32, joints: &[Mat4]) -> Option<f32> {
+    let (low, high) = joints
+        .iter()
+        .map(|joint| (world * *joint).transform_point3(Vec3::ZERO).y)
+        .fold(None, |span: Option<(f32, f32)>, y| {
+            Some(span.map_or((y, y), |(low, high)| (low.min(y), high.max(y))))
+        })?;
+    let lift = if high - low < HELD_BODY_FLAT_SPAN {
+        HELD_BODY_FLAT_LIFT
+    } else {
+        0.0
+    };
+    Some(high - position_y + lift)
+}
+
+/// HUD-072 (Q-2305): a held pose whose joints span less than this vertically (m) lies flat...
+const HELD_BODY_FLAT_SPAN: f32 = 0.5;
+/// ...and its plate rises this much more (m) above the highest joint.
+const HELD_BODY_FLAT_LIFT: f32 = 0.25;
+
+#[cfg(test)]
+mod plate_tests;
 
 #[cfg(test)]
 #[cfg(feature = "gpu")]

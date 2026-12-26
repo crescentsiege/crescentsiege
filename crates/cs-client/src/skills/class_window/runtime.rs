@@ -84,11 +84,11 @@ impl FrontRuntime {
             }
             .optional_format(name, &[])
         });
-        let labels = [
-            self.class_string(message),
-            self.class_string(SkillString::ClassWarning),
-            info,
-        ];
+        // SKC-080 (Q-2299): a code whose text the package doesn't define opens no window.
+        let Some(text) = self.class_string(message) else {
+            return;
+        };
+        let labels = [Some(text), self.class_string(SkillString::ClassWarning), info];
         if let Some(hud) = &mut self.hud {
             hud.class_window.open(
                 &hud.windows,

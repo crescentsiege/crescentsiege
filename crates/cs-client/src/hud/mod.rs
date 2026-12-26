@@ -885,9 +885,8 @@ impl Hud {
                 self.alerts.push((now, Alert::Attacked));
             }
             ServerMessage::Death { id, killer } if Some(*id) == entities.own() => {
+                // HUD-170 (Q-2308): `Death` changes no HP; the bar keeps what the server last sent.
                 self.died(ui, text, killer.and_then(|id| entities.get(id)), npcs, now);
-                self.hp.current = 0;
-                self.render_vitals(ui, text, [Some(self.vital_update()), None]);
             }
             _ => {}
         }

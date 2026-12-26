@@ -373,7 +373,8 @@ impl Views {
                         }
                         Segment::Picture(asset) => {
                             // LAY-022 (Q-1942): the picture keeps the authored `uv`'s fraction of the picture
-                            // control's authored texture; one authored without a texture counts texels of it.
+                            // control's authored texture; one authored without a texture counts texels of it, or
+                            // fractions of it when its four `uv` values all lie in 0 … 1 (Q-2302).
                             if let Some(node) = view.control(tree, "picture")
                                 && let Some(quad) =
                                     tree.image_quad_as(node, asset, u32::MAX, |id| config.image_size(id))

@@ -895,6 +895,8 @@ impl Setup<'_> {
         options.startup.developer = true;
         let mut runtime = FrontRuntime::new(options, self.profile.clone(), Ok(content), Box::new(stub))?;
         runtime.capture_create_slide_end = self.create_slide_end;
+        // REF-018 (Q-2306): the capture's login layout nation, in place of GST-040's random choice.
+        runtime.capture_login_nation = self.front.login_nation;
         // GM-015: answers to the runner's own GM commands stay hidden.
         runtime.set_gm_replies_shown(false);
         if let Some(route) = self.route {
@@ -917,7 +919,13 @@ impl Setup<'_> {
 
     fn session(&self, appearance: &BTreeMap<u8, [u16; 2]>) -> Result<Run<'_>> {
         let raw_input = [self.size.width, self.size.height] == REFERENCE_VIEWPORT;
-        Run::new(self.runtime(appearance)?, &self.script, raw_input, self.step)
+        Run::new(
+            self.runtime(appearance)?,
+            &self.script,
+            raw_input,
+            self.step,
+            timeline::pointer(self.front),
+        )
     }
 }
 
@@ -1127,6 +1135,7 @@ fn run_one(
         stub: Default::default(),
         actions: vec![],
         cursor: None,
+        login_nation: None,
         at: None,
         loading_window: None,
         state: None,
@@ -1140,6 +1149,7 @@ fn run_one(
     }
     entry.route = route;
     let front = capture.front.as_ref().unwrap_or(&direct);
+    check_login_nation(&profile, front)?;
     let stub = StubConfig::from_table(front.stub.clone())?;
     let script = replay::script(&front.actions)?;
     let Viewport { width, height } = capture.viewport.ok_or("capture requires a viewport")?;
@@ -1307,6 +1317,22 @@ fn run_one(
     Ok(())
 }
 
+/// REF-018 (Q-2306): a `[front]` `login_nation` must be a nation the login screen can show (a creation nation of the
+/// profile, GST-040's choices); another is a setup error, refused when the capture loads, naming the key.
+fn check_login_nation(profile: &Profile, front: &Front) -> Result<()> {
+    let Some(nation) = front.login_nation else {
+        return Ok(());
+    };
+    let nations = profile.front_data().creation.nation_ids();
+    if nations.contains(&nation) {
+        return Ok(());
+    }
+    Err(format!(
+        "[front] login_nation {nation} is no nation of the profile (its nations: {nations:?}; Q-2306)"
+    )
+    .into())
+}
+
 fn appearance_counts(profile: &Profile, race: u16) -> [u16; 2] {
     let row = profile
         .front_data()
@@ -1428,7 +1454,7 @@ impl Trial {
         let mut probe_scene = None;
         let mut wait_until = None;
         while probe.now < u64::from(MAX_TICKS) {
-            probe.frame(None)?;
+            probe.frame()?;
             require_layout(&probe.front)?;
             // Alignment uses the same chosen clip as the rendered run.
             if probe_scene.is_none() && probe.front.select_camera().is_some() {
@@ -1498,8 +1524,7 @@ impl Trial {
         let tolerance = capture.tolerance.clone().unwrap_or_default();
         for (tick, indexes) in schedule {
             while session.now <= tick {
-                let pointer = (session.now == tick).then(|| timeline::pointer(setup.front));
-                session.frame(pointer)?;
+                session.frame()?;
                 renderer.scene.tick(&mut session.front)?;
             }
             for index in indexes {
@@ -2252,6 +2277,43 @@ mod tests {
         let hud = root.join("hud/x");
         assert!(setup_capture(&root, Path::new("hud/x/capture.toml"), &hud));
         assert!(!has_setup(&hud));
+    }
+
+    /// REF-018 (Q-2306): `[front] login_nation` is read; one that is no nation of the profile (GST-040's choices) is
+    /// refused when the capture loads, naming the key.
+    #[test]
+    fn ref_018_q2306_login_nation_must_be_a_profile_nation() {
+        let source = cs_testdata::front::login::source(true, false).unwrap();
+        let profile = Profile::load(
+            &source,
+            &cs_profile::engine::profile_schema().unwrap(),
+            &cs_profile::engine::engine_tables().unwrap(),
+        )
+        .unwrap();
+        let read = |front: &str| {
+            let manifest = format!(
+                "kind = \"screenshot\"\nviewport = {{ width = 1024, height = 768 }}\n[front]\n{front}\n"
+            );
+            model::parse(manifest.as_bytes()).unwrap().0.front.unwrap()
+        };
+        assert_eq!(read("").login_nation, None);
+        for nation in [1, 2] {
+            let front = read(&format!("login_nation = {nation}"));
+            assert_eq!(front.login_nation, Some(nation));
+            check_login_nation(&profile, &front).unwrap();
+        }
+        check_login_nation(&profile, &read("")).unwrap();
+        for nation in [0, 3] {
+            assert_eq!(
+                check_login_nation(&profile, &read(&format!("login_nation = {nation}")))
+                    .err()
+                    .unwrap()
+                    .to_string(),
+                format!(
+                    "[front] login_nation {nation} is no nation of the profile (its nations: [1, 2]; Q-2306)"
+                )
+            );
+        }
     }
 
     #[test]

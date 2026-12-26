@@ -203,8 +203,61 @@ pub(super) struct Renderer {
     size: PixelSize,
     output: OffscreenTarget,
     ui: UiRenderer,
+    /// The UI textures, which the session's frame host also loads a story scene's backdrop into (BLC-042).
+    pub textures: UiTextures,
+}
+
+/// The capture's UI textures: its cache, and each texture asked for, by asset ID.
+pub(super) struct UiTextures {
     cache: TextureCache,
-    textures: BTreeMap<String, TextureAsset>,
+    loaded: BTreeMap<String, TextureAsset>,
+}
+
+impl UiTextures {
+    fn get(&self, id: &str) -> Option<&TextureAsset> {
+        self.loaded.get(id)
+    }
+
+    /// The texture `id`, asked for from the cache when it has not been yet; none for an ID that does not parse.
+    fn request(&mut self, id: &str) -> Option<&TextureAsset> {
+        if !self.loaded.contains_key(id) {
+            let asset = id.parse().ok()?;
+            self.loaded.insert(id.into(), self.cache.load_asset(asset));
+        }
+        self.loaded.get(id)
+    }
+
+    /// Waits for the textures asked for, up to the load timeout; those still loading then stay so.
+    fn finish(&mut self) -> Result<()> {
+        match self.cache.finish_pending(LOAD_TIMEOUT) {
+            Ok(_) | Err(cs_render::texture::TextureError::Timeout { .. }) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// BLC-042 (ENG-067): the F5 answer the window host gives a story scene that has not opened: its backdrop is
+    /// loaded and its state and size go to the front before the front's UI step, which opens the scene. On the
+    /// capture's clock the load finishes within the step it is asked at, so a backdrop in the package shows from the
+    /// scene's opening; one that fails or does not parse is `Failed`, and the scene keeps the layout's image.
+    pub fn answer_story_backdrop(&mut self, front: &mut FrontRuntime, now: f64) {
+        let Some(asset) = front.pending_story_backdrop().map(str::to_owned) else {
+            return;
+        };
+        if self.request(&asset).is_some()
+            && let Err(error) = self.finish()
+        {
+            tracing::warn!(%asset, %error, "story backdrop did not load");
+        }
+        let texture = self.get(&asset);
+        let status = texture.map_or(LoadState::Failed, TextureAsset::state);
+        let size = texture
+            .filter(|_| status == LoadState::Ready)
+            .map_or([1; 2], |texture| {
+                let extent = texture.view_at(now).texture().size();
+                [extent.width, extent.height]
+            });
+        front.story_backdrop_state(status, size);
+    }
 }
 
 impl Renderer {
@@ -243,7 +296,7 @@ impl Renderer {
                     .map_err(|error| error.to_string())
             },
         )?;
-        let textures = front
+        let loaded = front
             .content
             .loading_texture_requests()
             .into_iter()
@@ -254,8 +307,7 @@ impl Renderer {
             size,
             output: OffscreenTarget::with_device(gpu, size, options)?,
             ui: UiRenderer::with_developer_placeholders(gpu, options, front.options.startup.developer)?,
-            cache,
-            textures,
+            textures: UiTextures { cache, loaded },
         })
     }
 
@@ -277,13 +329,6 @@ impl Renderer {
         )
     }
 
-    fn finish_textures(&mut self) -> Result<()> {
-        match self.cache.finish_pending(LOAD_TIMEOUT) {
-            Ok(_) | Err(cs_render::texture::TextureError::Timeout { .. }) => Ok(()),
-            Err(error) => Err(error.into()),
-        }
-    }
-
     pub fn frame_with_categories(
         &mut self,
         front: &mut FrontRuntime,
@@ -299,7 +344,7 @@ impl Renderer {
         front.controls.record_text(true);
         front.controls.record_windows(passes.window_masks);
         if front.screen() == Screen::Loading {
-            self.finish_textures()?;
+            self.textures.finish()?;
         }
         let ready = |id: &str| {
             self.textures
@@ -351,13 +396,9 @@ impl Renderer {
             if id == crate::items::preview::TEXTURE || Scene::is_dynamic_ui_texture(id) {
                 continue;
             }
-            if !self.textures.contains_key(id)
-                && let Ok(asset) = id.parse()
-            {
-                self.textures.insert(id.into(), self.cache.load_asset(asset));
-            }
+            self.textures.request(id);
         }
-        self.finish_textures()?;
+        self.textures.finish()?;
         let preview = self.scene.inventory_preview(front)?;
         let mut ui = self.ui.prepare_with_textures(self.size, &draw, |id| {
             ui_texture(&self.scene, &self.textures, preview.as_ref(), animation_time, id)
@@ -461,7 +502,7 @@ fn draw_alone(
 /// asset at `animation_time`.
 fn ui_texture(
     scene: &Scene,
-    textures: &BTreeMap<String, TextureAsset>,
+    textures: &UiTextures,
     preview: Option<&cs_render::wgpu::TextureView>,
     animation_time: f64,
     id: &str,

@@ -3625,13 +3625,17 @@ fn eng_046_eng_067_a_still_newer_list_cancels_the_pending_slot_loads_and_the_sho
 const LOGIN_TEXTURE: &str = "textures/login_moon.ktx2";
 
 fn with_login_texture(root: &std::path::Path) {
+    std::fs::write(root.join(LOGIN_TEXTURE), solid_texture(64, 48, [255; 4])).unwrap();
+}
+
+/// An opaque RGBA8 texture of `width` × `height` texels, each `rgba`.
+fn solid_texture(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
     use cs_formats::texture::{
         self, AlphaHint, ColorSpace, Metadata, Payload, PixelFormat, Supercompression, TextureInfo,
         TextureShape, WriteTexture,
     };
-    let (width, height) = (64, 48);
-    let pixels = vec![255_u8; width as usize * height as usize * 4];
-    let bytes = texture::write(&WriteTexture {
+    let pixels = rgba.repeat(width as usize * height as usize);
+    texture::write(&WriteTexture {
         info: TextureInfo {
             width,
             height,
@@ -3649,8 +3653,7 @@ fn with_login_texture(root: &std::path::Path) {
         levels: &[pixels.as_slice()],
         global_data: &[],
     })
-    .unwrap();
-    std::fs::write(root.join(LOGIN_TEXTURE), bytes).unwrap();
+    .unwrap()
 }
 
 /// GST-040A: the front's login scene `intro`: a black backdrop, a fixed view of the synthetic hero walking at the
@@ -4016,4 +4019,174 @@ fn gst_114a_the_create_screen_draws_the_chosen_race_in_its_preview_area_and_no_s
     assert!(!session.front.create_screen_open());
     let (_, drew_scene) = session.drawn_frame();
     assert!(drew_scene, "back at character select the scene draws again");
+}
+
+/// BLC-042: the backdrop story scene 24 assigns, solid red, and the `story_top` layout's own image, solid blue.
+const STORY_BACKDROP: &str = "ui/story/backdrop.ktx2";
+const STORY_LAYOUT_IMAGE: &str = "ui/story/layout.ktx2";
+/// Scene 24's `backdrop_uv`: a crop of the 64 × 48 backdrop, as a 1024 × 624 crop of a larger one.
+const STORY_CROP: [f32; 4] = [0.0, 0.0, 64.0, 39.0];
+
+fn with_story_textures(root: &std::path::Path) {
+    std::fs::create_dir_all(root.join("ui/story")).unwrap();
+    std::fs::write(root.join(STORY_BACKDROP), solid_texture(64, 48, [255, 0, 0, 255])).unwrap();
+    std::fs::write(
+        root.join(STORY_LAYOUT_IMAGE),
+        solid_texture(64, 48, [0, 0, 255, 255]),
+    )
+    .unwrap();
+}
+
+/// BLC-040: the story windows, `story_top` filled by its `img_background` image, and two scenes: 23 without a
+/// backdrop, which ends by itself, and 24 with [`STORY_BACKDROP`] cropped to [`STORY_CROP`] and two captions; the
+/// fades of a second and no fade back.
+fn with_story_scenes(source: &mut cs_profile::MemorySource) {
+    use cs_formats::table::{KeyRef, Lookup, source as table_source};
+    use cs_profile::ProfileSource;
+    source.insert(
+        cs_profile::MANIFEST_ID,
+        "name = 'test-front'\nversion = '1.0.0'\nprofile_api = '3.0'\n[parts]\nvalues = ['boards_ui']\n",
+    );
+    source.insert(
+        "profile/ui/boards.toml",
+        "[blc.story]\nfade_out = 0.5\nhold = 0.5\nfade_in = 0.0\n",
+    );
+    let registry = cs_formats::layout::registry::ASSET_ID;
+    let mut entries = String::from_utf8(source.read(registry, cs_profile::MAX_FILE_BYTES).unwrap()).unwrap();
+    let top = format!(
+        "rect=[0,0,1024,300]\n[[root.children]]\nkind='image'\nid='img_background'\nrect=[0,0,1024,300]\n\
+         texture='{STORY_LAYOUT_IMAGE}'\nuv=[0,0,64,48]\n"
+    );
+    for (name, layout) in [
+        ("story_top", top.as_str()),
+        ("story_bottom", "rect=[0,0,1024,100]\n"),
+    ] {
+        let asset = format!("ui/story/{name}.cslayout");
+        entries.push_str(&format!("[{name}]\nlayout = {asset:?}\n"));
+        source.insert(
+            asset,
+            format!("format=1\ndesign_size=[1024,768]\n[root]\nid='root'\nkind='window'\n{layout}"),
+        );
+    }
+    source.insert(registry, entries);
+    let rows = format!(
+        "[[row]]\nid=23\ncaptions=[{{text='fixture.first',start=0.1,end=0.2}}]\nclose_after=0.0\n\
+         [[row]]\nid=24\nbackdrop='{STORY_BACKDROP}'\nbackdrop_uv={STORY_CROP:?}\n\
+         captions=[{{text='fixture.one',start=0.5,end=1.0}},{{text='fixture.two',start=1.0,end=2.0}}]\n"
+    );
+    let tables = engine_tables().unwrap();
+    let compiled = table_source::compile_with_schema(
+        tables.get("story_scenes").unwrap(),
+        "tables/story_scenes.toml",
+        rows.as_bytes(),
+        &|_: &str, _: KeyRef<'_>| Lookup::Found,
+        &Default::default(),
+    )
+    .unwrap();
+    source.insert("tables/story_scenes.cstbl", compiled.bytes);
+}
+
+/// BLC-042, ENG-067 (T-BLC-06): the capture session's frame host answers a story scene's backdrop load at F5, as the
+/// window host does. The session's second scene, 24, assigns its own backdrop: the scene opens when its fade out and
+/// hold end (1 s), not when the wait for its backdrop gives up (3 s), and `story_top`'s `img_background` is drawn
+/// with the backdrop's red and its `backdrop_uv` crop, not the layout's blue image; skipping the scene gives the
+/// layout's image back.
+#[test]
+fn t_blc_06_the_capture_session_draws_a_later_scenes_own_backdrop_from_its_opening() {
+    use crate::capture::{render::Renderer, session::live};
+    let mut session = Session::in_world_from(with_story_textures, with_story_scenes);
+    let content = Content::open(session._folder.path()).unwrap();
+    let gpu = session.scene.gpu.clone();
+    // Drawn at the front's viewport, as a capture is, so the windows' pixels are the frame's.
+    let [width, height] = session.front.ui.windows.viewport();
+    let size = PixelSize::new(width, height);
+    let mut renderer = Renderer::new(content, &gpu, &session.front, size, |_| None).unwrap();
+    std::mem::swap(&mut *renderer.scene, &mut session.scene);
+    renderer.scene.resize(size);
+    let frame = |session: &mut Session, renderer: &mut Renderer| {
+        live::run_frame(&mut session.clock, &mut session.front, renderer);
+        renderer.scene.tick(&mut session.front).unwrap();
+    };
+    let story_top = session.front.ui.windows.named_window("story_top").unwrap();
+    let background = |front: &FrontRuntime| {
+        let tree = &front.ui.windows.window(story_top).unwrap().tree;
+        tree.image_quad(tree.find(["img_background"]).unwrap(), !0)
+            .unwrap()
+    };
+
+    session
+        .inject
+        .borrow_mut()
+        .push_back(ServerMessage::StoryScene { scene: 23 });
+    frame(&mut session, &mut renderer);
+    assert!(session.front.scene_active());
+    for _ in 0..100 {
+        if !session.front.scene_active() {
+            break;
+        }
+        frame(&mut session, &mut renderer);
+    }
+    assert!(!session.front.scene_active(), "the first scene ends by itself");
+
+    session
+        .inject
+        .borrow_mut()
+        .push_back(ServerMessage::StoryScene { scene: 24 });
+    frame(&mut session, &mut renderer);
+    assert!(session.front.scene_active());
+    let started = session.front.front_time().now;
+    for _ in 0..100 {
+        if session.front.scene_open() {
+            break;
+        }
+        frame(&mut session, &mut renderer);
+    }
+    assert!(session.front.scene_open());
+    let opened = session.front.front_time().now - started;
+    assert!(
+        (opened - 1.0).abs() < 1e-6,
+        "the scene opens when its fade out and hold end, not after waiting for its backdrop: {opened} s"
+    );
+    let quad = background(&session.front);
+    assert_eq!(quad.texture.asset_id(), Some(STORY_BACKDROP));
+    assert_eq!(quad.uv, STORY_CROP);
+    let mut list = cs_ui::draw::UiDrawList::default();
+    session.front.draw_ui(&mut list);
+    assert!(
+        list.quads
+            .iter()
+            .any(|quad| quad.texture.asset_id() == Some(STORY_BACKDROP) && quad.uv == STORY_CROP)
+    );
+    assert!(
+        list.quads
+            .iter()
+            .all(|quad| quad.texture.asset_id() != Some(STORY_LAYOUT_IMAGE))
+    );
+    let now = session.front.front_time().now;
+    let image = renderer
+        .frame(&mut session.front, None, now, now, false)
+        .unwrap()
+        .image;
+    let [left, top, right, bottom] = session.front.ui.windows.window(story_top).unwrap().rect();
+    let x = ((left + right) / 2) as usize;
+    let y = ((top + bottom) / 2) as usize;
+    let at = (y * image.width as usize + x) * 4;
+    assert_eq!(
+        image.rgba[at..at + 4],
+        [255, 0, 0, 255],
+        "story_top's background at ({x}, {y}) is the backdrop"
+    );
+
+    assert!(session.front.skip_scene());
+    for _ in 0..100 {
+        if !session.front.scene_active() {
+            break;
+        }
+        frame(&mut session, &mut renderer);
+    }
+    assert!(!session.front.scene_active());
+    assert_eq!(
+        background(&session.front).texture.asset_id(),
+        Some(STORY_LAYOUT_IMAGE)
+    );
 }

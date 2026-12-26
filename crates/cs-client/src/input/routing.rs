@@ -201,6 +201,8 @@ pub struct ClientInput {
     right_press: Option<CursorPosition>,
     middle_released: bool,
     cursor_hold: Option<CursorPosition>,
+    /// Whether the cursor was held when the frame began, before a right press or release ended the hold.
+    held_at_frame_start: bool,
     /// Actions pressed without a key (HUD-118's `input`, Q-2057), routed with the next frame's key presses.
     presses: Vec<String>,
 }
@@ -280,6 +282,7 @@ impl ClientInput {
             right_press: None,
             middle_released: false,
             cursor_hold: None,
+            held_at_frame_start: false,
             presses: Vec::new(),
         }
     }
@@ -345,6 +348,7 @@ impl ClientInput {
         let mut raw: Option<[f64; 2]> = None;
         let mut cursor_delta = [0.0; 2];
         let mut cursor = self.cursor_hold.or(self.drag_cursor);
+        self.held_at_frame_start = self.cursor_hold.is_some();
         self.middle_released = false;
         for event in events {
             match *event {
@@ -394,10 +398,14 @@ impl ClientInput {
     }
 
     /// Takes the cursor movement the platform measured during the hold, which the input events no longer carry.
-    /// With `raw` drag motion it replaces only a frame without raw motion.
+    /// With `raw` drag motion it replaces only a frame without raw motion. Outside a hold the platform measures
+    /// motion only for a drag by a device that reports positions, from the press on: the difference between its
+    /// positions, which replaces the cursor's movement in either kind, press frame included (PLAT-022, Q-2296).
     pub(crate) fn apply_held_cursor_motion(&mut self, delta: [f64; 2]) {
         let mouse = &mut self.frame.mouse;
-        if self.cursor_hold.is_some() && mouse.right.held && !mouse.right.press {
+        let held = self.cursor_hold.is_some() && !mouse.right.press;
+        let free = self.cursor_hold.is_none() && !self.held_at_frame_start;
+        if mouse.right.held && (held || free) {
             let delta = match self.settings.drag_motion {
                 DragMotion::Cursor => delta,
                 DragMotion::Raw => raw_drag_motion(self.drag_raw, delta),
@@ -953,6 +961,46 @@ mod tests {
         for (index, (events, held, expected)) in frames.into_iter().enumerate() {
             assert_eq!(drag_frame(&mut input, events, held), expected, "frame {index}");
         }
+    }
+
+    /// Issue #64 (Q-2296): a drag by a device that reports positions reads the motion the platform measured from
+    /// its positions, free or held and in both kinds, never the cursor's movement. In the press frame the device's
+    /// first position only sets the start, though the cursor jumped to it.
+    #[test]
+    fn plat_022_q2296_right_drag_by_positions_reads_the_platforms_motion_not_the_cursor() {
+        let right = |state| InputEvent::MouseButton {
+            button: MouseButton::Right,
+            state,
+            position: PRESS,
+            synthetic: false,
+        };
+        for kind in [DragMotion::Raw, DragMotion::Cursor] {
+            let mut input = drag_input();
+            input.settings.drag_motion = kind;
+            let first = drag_frame(
+                &mut input,
+                &[right(ButtonState::Pressed), at(340.0, 170.0)],
+                Some([0.0; 2]),
+            );
+            assert_eq!(first, [0.0; 2], "{kind:?}");
+            assert_eq!(input.cursor_hold(), None);
+            let free = drag_frame(&mut input, &[at(352.0, 160.0), raw(6.0, -2.0)], Some([6.0, -2.0]));
+            assert_eq!(free, [6.0, -2.0], "{kind:?}");
+            assert_eq!(input.cursor_hold(), Some(PRESS));
+            assert_eq!(
+                drag_frame(&mut input, &[raw(6.0, -2.0)], Some([6.0, -2.0])),
+                [6.0, -2.0]
+            );
+            assert_eq!(drag_frame(&mut input, &[], Some([0.0; 2])), [0.0; 2], "{kind:?}");
+        }
+
+        // A release and a new press in one frame end the hold: the motion it measured is not read in that frame.
+        let mut input = drag_input();
+        press(&mut input);
+        assert_eq!(drag_frame(&mut input, &[at(305.0, 198.0)], None), [5.0, -2.0]);
+        assert_eq!(input.cursor_hold(), Some(PRESS));
+        let again = [right(ButtonState::Released), right(ButtonState::Pressed)];
+        assert_eq!(drag_frame(&mut input, &again, Some([5.0, 5.0])), [0.0; 2]);
     }
 
     #[test]

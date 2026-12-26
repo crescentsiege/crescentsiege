@@ -420,6 +420,9 @@ pub struct FrontRuntime {
     #[cfg(feature = "dev")]
     pub(crate) capture_window_refusal: Option<(String, &'static str)>,
     pub(crate) capture_create_slide_end: Option<u32>,
+    /// REF-018 (Q-2306): a capture's `login_nation`, the login layout's nation in place of GST-040's random choice.
+    #[cfg(feature = "dev")]
+    pub(crate) capture_login_nation: Option<u32>,
     /// GM-015: whether `GmResult` answers show in the chat window; the capture runner turns it off.
     pub(crate) show_gm_replies: bool,
     /// The frame's outbox, handed over at F8 (ENG-094).
@@ -641,6 +644,8 @@ impl FrontRuntime {
             #[cfg(feature = "dev")]
             capture_window_refusal: None,
             capture_create_slide_end: None,
+            #[cfg(feature = "dev")]
+            capture_login_nation: None,
             show_gm_replies: true,
             commands: Vec::new(),
             outbox,

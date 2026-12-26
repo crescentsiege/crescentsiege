@@ -13,6 +13,11 @@ use cs_world::effects::{
 const CLASS: &str = "class_change";
 
 fn class_source(warning: bool) -> MemorySource {
+    class_source_with(warning, true)
+}
+
+/// The class window's source; without `code_texts` the package defines only `skills.class.offer` of the code texts.
+fn class_source_with(warning: bool, code_texts: bool) -> MemorySource {
     let mut source = source("", &[], false, false, true);
     let read = |id| String::from_utf8(source.read(id, 32768).unwrap()).unwrap();
     let registry = read(layout::registry::ASSET_ID)
@@ -28,11 +33,15 @@ ids={message='class_message',accept='confirm_change'}
 "#
     .to_owned()
         + &read("profile/skills.toml");
-    let mut strings = read("strings/en/skills.toml")
-        + r#"
+    let mut strings = read("strings/en/skills.toml");
+    if code_texts {
+        strings += r#"
 "skills.class.too_low"="Level too low"
 "skills.class.none"="No classes"
 "skills.class.not_allowed"="Class change unavailable"
+"#;
+    }
+    strings += r#"
 "skills.class.refused"="Class change refused"
 "skills.fixture.base_class"="Scout"
 "skills.fixture.new_class"="Pathfinder"
@@ -95,7 +104,11 @@ ids={message='class_message',accept='confirm_change'}
 }
 
 fn start_class(script: WorldScript, warning: bool) -> (FrontRuntime, FrameLoop, Recording) {
-    movement_session_from(script, &class_source(warning), |content| {
+    start_class_from(script, &class_source(warning))
+}
+
+fn start_class_from(script: WorldScript, source: &MemorySource) -> (FrontRuntime, FrameLoop, Recording) {
+    movement_session_from(script, source, |content| {
         skill_tables(content, "class_change");
     })
 }
@@ -272,6 +285,26 @@ fn t_skc_09_class_offers_buttons_and_results() {
         assert_eq!(front.hud().unwrap().lines().len(), lines);
     }
     assert_eq!(class_requests(&recording), [query, accept]);
+}
+
+/// SKC-080 (Q-2299): a code whose text the package doesn't define opens no window, not an empty one; an offer whose
+/// text is defined still opens, and an empty offer list takes the undefined `none` text, so it opens none either.
+#[test]
+fn skc_080_q_2299_a_code_without_text_opens_no_window() {
+    let mut script = WorldScript::new(OWN)
+        .on_send(inject(100), [(0, offer(Offer::Offer, &[2]))])
+        .on_send(inject(104), [(0, offer(Offer::Offer, &[]))]);
+    for (trigger, code) in [(101, Offer::TooLow), (102, Offer::None), (103, Offer::NotAllowed)] {
+        script = script.on_send(inject(trigger), [(0, offer(code, &[]))]);
+    }
+    let (mut front, mut clock, _) = start_class_from(script, &class_source_with(false, false));
+    for trigger in [101, 102, 103, 104] {
+        deliver(&mut front, &mut clock, trigger);
+        assert!(!shown(&front, CLASS), "{trigger}");
+    }
+    deliver(&mut front, &mut clock, 100);
+    assert!(shown(&front, CLASS));
+    assert_eq!(text(&front, CLASS, "class_message"), "Class offer");
 }
 
 #[test]

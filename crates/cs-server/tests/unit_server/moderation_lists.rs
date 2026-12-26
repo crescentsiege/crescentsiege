@@ -553,3 +553,85 @@ async fn gm_002_gm_010_mute_reaches_an_online_peer_of_the_same_level_but_not_a_h
     drop(gm_bot);
     world.end().await;
 }
+
+/// GM-012, WAR-087: an operator's `character release` on the running server ends the running
+/// detention at once. Both characters were detained in zone 2 while stored in zone 1; after a
+/// restart the one still detained enters in zone 2, and the released one where it was stored.
+#[tokio::test]
+async fn gm_012_war_087_a_live_release_ends_the_running_detention_at_once() {
+    let _timed = Timed::start("gm_012_live_release");
+    let world = World::start_restartable(Content::new(), |_| ()).await;
+    let held = world.player(Seed::new("Held").at(6.0, 4.0)).await;
+    let freed = world.player(Seed::new("Freed").at(7.0, 4.0)).await;
+    for character in [held, freed] {
+        world
+            .storage()
+            .world_request(WorldRequest::Moderation(m::Request {
+                world: WORLD,
+                action: m::Action::Detain(
+                    m::Detention {
+                        character,
+                        zone: 2,
+                        position: [8.0, 0.0, 4.0],
+                        heading: 0.0,
+                    },
+                    m::Stamp {
+                        since: 1_800_000_000,
+                        author: "Keeper".into(),
+                    },
+                ),
+            }))
+            .unwrap()
+            .await
+            .unwrap();
+    }
+    let world = world.restart().await;
+    let released = live(
+        &world,
+        Moderation::CharacterRelease {
+            character: "Freed".into(),
+            world: None,
+        },
+    )
+    .await;
+    assert!(released.is_ok(), "{released:?}");
+
+    let (mut held_bot, _) = world.world_session("Held").await;
+    assert_eq!(held_bot.select_character(held.0).await.unwrap().zone, 2);
+    let (mut freed_bot, _) = world.world_session("Freed").await;
+    let entered = freed_bot.select_character(freed.0).await.unwrap();
+    assert_eq!((entered.zone, entered.position[0]), (1, 7.0));
+    drop((held_bot, freed_bot));
+    world.end().await;
+}
+
+/// GM-012, SRV-031: `moderation list` on the running server lists a running ban, from the
+/// realm's accounts, with its end and reason; an account never banned is not listed.
+#[tokio::test]
+async fn gm_012_srv_031_a_live_moderation_list_shows_a_running_ban() {
+    let _timed = Timed::start("gm_012_live_bans");
+    let world = World::start(Content::new()).await;
+    world.player(Seed::new("Spammer")).await;
+    world.player(Seed::new("Bystander")).await;
+    let ban = Request::AccountBan {
+        name: "Spammer".into(),
+        until: None,
+        reason: Some("spam".into()),
+    };
+    world.server().admin_for_test(&line(ban)).await.unwrap();
+    let listed = live(
+        &world,
+        Moderation::ModerationList {
+            history: false,
+            world: None,
+        },
+    )
+    .await
+    .unwrap();
+    let rows: Vec<&str> = listed
+        .lines()
+        .skip_while(|row| !row.starts_with("bans ("))
+        .collect();
+    assert_eq!(rows, ["bans (1)", "  Spammer until permanent: spam"], "{listed}");
+    world.end().await;
+}

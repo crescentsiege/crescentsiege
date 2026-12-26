@@ -9,7 +9,11 @@ pub struct Front {
     pub stub: toml::Table,
     #[serde(default)]
     pub actions: Vec<Action>,
+    /// REF-018 (Q-2307): the pointer, in viewport pixels, from the end of the last action's input; absent, the
+    /// viewport's top left corner.
     pub cursor: Option<[i32; 2]>,
+    /// REF-018 (Q-2306): the nation whose login layout the login screen shows, in place of GST-040's random choice.
+    pub login_nation: Option<u32>,
     pub at: Option<At>,
     pub loading_window: Option<String>,
     pub state: Option<State>,

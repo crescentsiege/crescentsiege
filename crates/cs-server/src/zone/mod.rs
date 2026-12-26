@@ -18,6 +18,8 @@ pub(crate) mod areas;
 pub(crate) mod castle_npcs;
 mod clans;
 mod content;
+#[cfg(test)]
+pub(crate) use content::tests::flat_map as test_flat_map;
 pub(crate) mod entity;
 mod events;
 pub(crate) mod familiars;

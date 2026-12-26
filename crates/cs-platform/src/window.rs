@@ -11,6 +11,7 @@
 mod cursor;
 mod hold;
 mod mode;
+mod position_reports;
 mod relative_cursor;
 mod runner;
 mod single_instance;

@@ -214,7 +214,7 @@ pub(in crate::items) fn money_max(data: &Data<'_>) -> u64 {
 }
 
 pub(in crate::items) fn ready(core: &mut Core, data: &Data<'_>) -> bool {
-    let code = if data.player.hp == 0 {
+    let code = if data.player.dead {
         ItemCode::Dead
     } else if core.copy.trade_phase == Some(TradePhase::Open) {
         ItemCode::Trading
@@ -286,5 +286,56 @@ mod q1032_tests {
             ]
             .map(Some)
         );
+    }
+}
+
+#[cfg(test)]
+mod hud_170_tests {
+    use std::collections::BTreeMap;
+
+    use cs_formats::strings::Catalog;
+    use cs_profile::{
+        Profile,
+        engine::{
+            engine_tables,
+            items_ui::{Options, Rows},
+            profile_schema,
+        },
+    };
+
+    use super::*;
+    use crate::items::core::Player;
+
+    /// HUD-170 (Q-2308): an NPC item window refuses a dead character (`Dead`) whatever HP it was last told, and does
+    /// not take a last-told HP of 0 for death.
+    #[test]
+    fn hud_170_q2308_a_dead_character_is_refused_whatever_hp_it_was_last_told() {
+        let profile = Profile::defaults(&profile_schema().unwrap(), &engine_tables().unwrap());
+        let tables = BTreeMap::new();
+        let catalog = Catalog::new("en").unwrap();
+        let rows = Rows::from_profile(&profile);
+        let options = Options::from_profile(&profile);
+        let ready_with = |hp, dead| {
+            let player = Player {
+                hp,
+                dead,
+                ..Player::default()
+            };
+            let data = Data {
+                profile: &profile,
+                item_profile: None,
+                tables: &tables,
+                catalog: &catalog,
+                language: "en",
+                player: &player,
+                rows: &rows,
+                options: &options,
+            };
+            ready(&mut Core::default(), &data)
+        };
+        assert!(!ready_with(40, true), "dead, last told 40 HP");
+        assert!(!ready_with(0, true), "dead, last told 0 HP");
+        assert!(ready_with(40, false), "alive");
+        assert!(ready_with(0, false), "alive, last told 0 HP");
     }
 }

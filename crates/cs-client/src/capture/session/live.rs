@@ -57,7 +57,7 @@ use super::{
     super::{
         Content,
         fonts::FontOverride,
-        render::{Renderer, ReportPasses, loading_override},
+        render::{Renderer, ReportPasses, UiTextures, loading_override},
         scene::Scene,
     },
     Recorder, Target, arrive,
@@ -356,6 +356,9 @@ impl<'a> Live<'a> {
     fn note_held_scenes(&mut self) {
         let notes = self.link.borrow_mut().entry_scene.take_notes();
         self.notes.extend(notes);
+        // Q-2305: and each HP a kept death held from it.
+        let notes = self.link.borrow_mut().kept_hp.take_notes();
+        self.notes.extend(notes);
     }
 
     /// Q-2023: before the harness acts on the embedded server for the character, the server takes what the client
@@ -369,12 +372,7 @@ impl<'a> Live<'a> {
         // Q-2157 (REF-030): the symbol file jobs queued by the last step have run, so their answers reach this step on
         // every run; without symbol folders there are none.
         self.front.wait_symbol_jobs();
-        self.clock.run(&mut InputFrame {
-            front: &mut self.front,
-            scene: &self.renderer.scene,
-            input: None::<fn(&mut FrontRuntime) -> Result<()>>,
-            result: Ok(()),
-        });
+        run_frame(&mut self.clock, &mut self.front, &mut self.renderer);
         self.frames += 1;
         self.link.borrow().check_connection()?;
         self.pin_poses()?;
@@ -1606,6 +1604,7 @@ impl<'a> Live<'a> {
             Event::NoticeTop { .. } | Event::LogosShout { .. } => Some("Notice"),
             Event::Whisper { .. } => Some("ChatReceive"),
             Event::WarOpen { .. } => Some("WarState"),
+            Event::WarTimer { .. } => Some("Timer"),
             Event::WarmapFlags { .. } => Some("WarObjectives"),
             Event::WarmapScore { .. } => Some("WarScore"),
             Event::WarmapFlagChange { .. } => Some("WarObjectiveChange"),
@@ -1658,6 +1657,11 @@ impl<'a> Live<'a> {
             return Ok(());
         }
         self.flush_server()?;
+        // Q-2305: from a `die { hp = "kept" }`, the link keeps the character's HP out of what the client is told,
+        // until its respawn.
+        if timed.event.keeps_hp() {
+            self.link.borrow_mut().kept_hp.keep(timed.t);
+        }
         let skipped = server.fire(
             &timed.event,
             EventContext {
@@ -2105,6 +2109,7 @@ impl<'a> Live<'a> {
         let mut host = InputFrame {
             front: &mut self.front,
             scene: &self.renderer.scene,
+            textures: &mut self.renderer.textures,
             input: Some(|front: &mut FrontRuntime| {
                 front.sync_story_windows();
                 for due in due {
@@ -3075,19 +3080,37 @@ fn first_world_checkpoint(checkpoints: &[model::Checkpoint], arrival: f64) -> Op
 struct InputFrame<'a, F> {
     front: &'a mut FrontRuntime,
     scene: &'a Scene,
+    textures: &'a mut UiTextures,
     input: Option<F>,
     result: Result<()>,
 }
 
 impl<F: FnOnce(&mut FrontRuntime) -> Result<()>> FrameHost for InputFrame<'_, F> {
     fn step(&mut self, step: FrameStep, time: FrameTime) {
-        if step == FrameStep::Ui
-            && let Some(input) = self.input.take()
-        {
-            self.result = input(self.front);
+        if step == FrameStep::Ui {
+            // BLC-042 (ENG-067): as the window host does at F5, before the front's UI step opens the scene.
+            self.textures.answer_story_backdrop(self.front, time.now);
+            if let Some(input) = self.input.take() {
+                self.result = input(self.front);
+            }
         }
         self.scene.step_front(self.front, step, time);
     }
+}
+
+/// One frame of the session's front on `clock`, with no input, through the session's frame host.
+pub(in crate::capture) fn run_frame(
+    clock: &mut FrameLoop,
+    front: &mut FrontRuntime,
+    renderer: &mut Renderer,
+) {
+    clock.run(&mut InputFrame {
+        front,
+        scene: &renderer.scene,
+        textures: &mut renderer.textures,
+        input: None::<fn(&mut FrontRuntime) -> Result<()>>,
+        result: Ok(()),
+    });
 }
 
 /// Whether a step's `action` acts: anything but a `wait` or a `mark`.

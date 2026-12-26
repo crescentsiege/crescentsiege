@@ -975,7 +975,7 @@ impl Inventory {
                     Some(ItemCode::Trading)
                 } else if !area.use_items || context.flagged("no_use") {
                     Some(ItemCode::NotAllowed)
-                } else if data.player.hp == 0 && !use_dead {
+                } else if data.player.dead && !use_dead {
                     Some(ItemCode::Dead)
                 } else if !moves::meets_character_requirements(data, &item) {
                     Some(ItemCode::Requirements)
@@ -1036,7 +1036,7 @@ impl Inventory {
             core.line(data, "items.cannot_drop", data.fail_colour());
             return Vec::new();
         }
-        if data.player.hp == 0 {
+        if data.player.dead {
             core.fail(data, ItemCode::Dead);
             return Vec::new();
         }
@@ -1121,7 +1121,7 @@ impl Inventory {
             return Vec::new();
         }
         match action {
-            Confirmed::Destroy if data.player.hp == 0 => {
+            Confirmed::Destroy if data.player.dead => {
                 core.fail(data, ItemCode::Dead);
                 Vec::new()
             }

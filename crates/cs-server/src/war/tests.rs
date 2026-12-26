@@ -1089,3 +1089,309 @@ fn cha_002_q_2084_start_points_refused_above_points_max() {
         );
     }
 }
+
+/// WAR-005's `invaded_home` source over one fresh world with `rows` as its war instances:
+/// nation 1's home is zone 1 (rows at (20, 4) there and at (30, 4) in zone 2), zone 3 has no
+/// home nation, and nation 0 has a row in zone 3. Wars: 1 nation `open` crossing into home 1,
+/// 2 event war with the same crossing, 3 nation `open` crossing into home 2, 4 nation `victory`
+/// crossing into home 1, 5 nation `objective:3` crossing into home 1, 6 nation `open` crossing
+/// into home 0. The zone and the x, z drawn.
+fn invaded(rows: &[WarInstance], nation: u8, zone: u16) -> Option<(u16, f32, f32)> {
+    use super::data::Kind;
+    let war = |id: u16, kind: Kind, home: u8, opens_on: &str| {
+        let mut war = definition();
+        war.id = id;
+        war.kind = kind;
+        war.crossings = vec![super::data::Crossing {
+            home,
+            opens_on: opens_on.into(),
+            from: Vec::new(),
+        }];
+        (id, war)
+    };
+    let home = |zone, x| super::data::Home {
+        zone,
+        area: [x, 4.0, x, 4.0],
+        heading: 0.0,
+    };
+    let wars = wars(Data {
+        definitions: BTreeMap::from([
+            war(1, Kind::Nation, 1, "open"),
+            war(2, Kind::Event, 1, "open"),
+            war(3, Kind::Nation, 2, "open"),
+            war(4, Kind::Nation, 1, "victory"),
+            war(5, Kind::Nation, 1, "objective:3"),
+            war(6, Kind::Nation, 0, "open"),
+        ]),
+        zones: BTreeMap::from([
+            (
+                1,
+                Zone {
+                    home: 1,
+                    ..Zone::default()
+                },
+            ),
+            (2, Zone::default()),
+            (3, Zone::default()),
+        ]),
+        homes: BTreeMap::from([(0, vec![home(3, 40.0)]), (1, vec![home(2, 30.0), home(1, 20.0)])]),
+        ..Data::default()
+    });
+    for row in rows {
+        wars.worlds[&1].state().set_instance(row.clone());
+    }
+    // One flat map serves every zone: building it is the slow part.
+    static MAPS: std::sync::OnceLock<crate::zone::ZoneMaps> = std::sync::OnceLock::new();
+    let maps = MAPS.get_or_init(|| {
+        let map = crate::zone::test_flat_map();
+        crate::zone::ZoneMaps::from([(1, map.clone()), (2, map.clone()), (3, map)])
+    });
+    wars.invaded_home(1, nation, zone, maps)
+        .map(|placement| (placement.zone, placement.position[0], placement.position[2]))
+}
+
+/// A war instance of war `war` in `phase`.
+fn row(war: u16, phase: WarPhase) -> WarInstance {
+    WarInstance {
+        war,
+        ..instance(phase)
+    }
+}
+
+#[test]
+fn war_005_invaded_home_needs_an_open_nation_war_crossing_into_the_players_own_home() {
+    let open = |war| row(war, WarPhase::Open);
+    let at_home = Some((1, 20.0, 4.0));
+    // No war, then an open nation war whose `open` crossing names home 1: a home row of the
+    // player's nation in this zone, never its row elsewhere.
+    assert_eq!(invaded(&[], 1, 1), None);
+    assert_eq!(invaded(&[open(1)], 1, 1), at_home);
+    // Only in the player's own home zone, and never for nation 0 or a zone without a home.
+    assert_eq!(invaded(&[open(1)], 2, 1), None);
+    assert_eq!(invaded(&[open(1)], 1, 2), None);
+    assert_eq!(invaded(&[open(6)], 0, 3), None);
+    // The war must be open (not closing or closed) and of kind `nation`, and its crossing must
+    // name this home.
+    assert_eq!(invaded(&[row(1, WarPhase::Closing)], 1, 1), None);
+    assert_eq!(invaded(&[row(1, WarPhase::Closed)], 1, 1), None);
+    assert_eq!(invaded(&[open(2)], 1, 1), None);
+    assert_eq!(invaded(&[open(3)], 1, 1), None);
+    assert_eq!(invaded(&[row(3, WarPhase::Closed), open(1)], 1, 1), at_home);
+    // A `victory` crossing is open once the war has a winner.
+    assert_eq!(invaded(&[open(4)], 1, 1), None);
+    let won = WarInstance {
+        winner: Some(2),
+        ..open(4)
+    };
+    assert_eq!(invaded(&[won], 1, 1), at_home);
+    // An `objective:<index>` crossing is open once that objective's crossing is taken.
+    assert_eq!(invaded(&[open(5)], 1, 1), None);
+    let mut other = open(5);
+    other.progress.crossings.insert(4, 2);
+    assert_eq!(invaded(&[other], 1, 1), None);
+    let mut taken = open(5);
+    taken.progress.crossings.insert(3, 2);
+    assert_eq!(invaded(&[taken], 1, 1), at_home);
+}
+
+/// WAR-020: the level range is inclusive: `min_level` and `max_level` themselves enter, one
+/// level outside does not; `max_level` 0 sets no upper bound.
+#[test]
+fn war_020_entry_admits_the_level_bounds_themselves() {
+    let war = definition();
+    assert_eq!(war.eligibility(1, 10), Ok(()));
+    assert_eq!(war.eligibility(1, 20), Ok(()));
+    assert_eq!(war.eligibility(1, 9), Err(WkcCode::Level));
+    assert_eq!(war.eligibility(1, 21), Err(WkcCode::Level));
+    let open = Definition { max_level: 0, ..war };
+    assert_eq!(open.eligibility(1, u16::MAX), Ok(()));
+}
+
+/// WAR-087: a detention holds until its release. A detained character's zone change into
+/// any zone but the detention's is refused (`not_allowed`), even with no war, and one into the
+/// detention's own zone is not refused by it.
+#[test]
+fn war_087_a_detained_character_enters_only_its_detention_zone() {
+    let wars = wars(Data::default());
+    let jailed = Traveller {
+        clans: None,
+        id: CharId(5),
+        nation: 1,
+        level: 10,
+        gm: GmLevel::Player,
+        from: 1,
+    };
+    assert!(wars.check_entry(1, jailed, 4, &[]).is_ok());
+    wars.worlds[&1].state().detentions.insert(
+        jailed.id,
+        cs_storage::moderation::Detention {
+            character: jailed.id,
+            zone: 3,
+            position: [8.0, 0.0, 4.0],
+            heading: 0.0,
+        },
+    );
+    assert_eq!(
+        wars.check_entry(1, jailed, 4, &[]).unwrap_err().warp().1,
+        ["not_allowed"]
+    );
+    assert!(wars.check_entry(1, jailed, 3, &[]).is_ok());
+    // Another character is not held by it.
+    assert!(
+        wars.check_entry(
+            1,
+            Traveller {
+                id: CharId(6),
+                ..jailed
+            },
+            4,
+            &[]
+        )
+        .is_ok()
+    );
+}
+
+/// WAR-021: an `open` crossing lets the named home be entered while its war is open and closes
+/// when the war starts closing. An `objective:<index>` crossing opens only while the war is open
+/// and that objective is taken by the entering player's nation, not by another nation.
+#[test]
+fn war_021_open_and_objective_crossings_admit_only_while_the_war_is_open() {
+    let enters = |opens_on: &str, row: WarInstance| {
+        let mut war = definition();
+        war.crossings[0].opens_on = opens_on.to_owned();
+        let wars = wars(Data {
+            definitions: BTreeMap::from([(7, war)]),
+            zones: BTreeMap::from([(
+                4,
+                Zone {
+                    home: 2,
+                    ..Zone::default()
+                },
+            )]),
+            homes_closed: true,
+            ..Data::default()
+        });
+        wars.worlds[&1].state().set_instance(row);
+        let invader = Traveller {
+            clans: None,
+            id: CharId(1),
+            nation: 1,
+            level: 10,
+            gm: GmLevel::Player,
+            from: 3,
+        };
+        wars.check_entry(1, invader, 4, &[]).is_ok()
+    };
+    let taken = |phase, nation| {
+        let mut row = instance(phase);
+        row.progress.crossings.insert(1, nation);
+        row
+    };
+    assert!(enters("open", instance(WarPhase::Open)));
+    assert!(!enters("open", instance(WarPhase::Closing)));
+    assert!(!enters("objective:1", instance(WarPhase::Open)));
+    assert!(!enters("objective:1", taken(WarPhase::Open, 2)));
+    assert!(enters("objective:1", taken(WarPhase::Open, 1)));
+    assert!(!enters("objective:1", taken(WarPhase::Closing, 1)));
+}
+
+/// WAR-020, WAR-022, WAR-102: an open siege's zones admit only the castle's defenders and
+/// challengers, so a clanless player below GM level 2 placed in one is sent home; a GM of
+/// level 2 or above is not.
+#[test]
+fn war_022_102_an_open_siege_zone_sends_home_players_below_gm_level_2() {
+    let castle: super::castles::Definition = toml::from_str(
+        r#"
+        id = 1
+        name = "castle.example"
+        war = 7
+        challengers = 1
+        rate_max = 10
+        tax_max = 100
+        fee_step = 1
+        rate_default = 1
+        fee_zones = []
+    "#,
+    )
+    .unwrap();
+    let mut data = Data {
+        definitions: BTreeMap::from([(7, definition())]),
+        ..Data::default()
+    };
+    data.castles.definitions.insert(1, castle);
+    data.castles.war_castles.insert(7, 1);
+    let wars = wars(data);
+    wars.worlds[&1].state().set_instance(instance(WarPhase::Open));
+    let sent_home = |gm| {
+        let player = Traveller {
+            clans: None,
+            id: CharId(1),
+            nation: 1,
+            level: 10,
+            gm,
+            from: 1,
+        };
+        wars.releases_to_home(1, player, 2)
+    };
+    assert!(sent_home(GmLevel::Player));
+    assert!(sent_home(GmLevel::Helper));
+    assert!(!sent_home(GmLevel::GameMaster));
+    assert!(!sent_home(GmLevel::Administrator));
+}
+
+/// WAR-005: a nation without a `nation_homes` row is sent to the start of the first zone whose
+/// home nation it is (a zone without a map is passed over), else to its current zone's start.
+#[test]
+fn war_005_a_nation_without_home_rows_starts_in_its_home_zone() {
+    let zone = |home| Zone {
+        home,
+        ..Zone::default()
+    };
+    let wars = wars(Data {
+        zones: BTreeMap::from([(1, zone(2)), (3, zone(1)), (5, zone(1))]),
+        ..Data::default()
+    });
+    let map = crate::zone::test_flat_map();
+    let maps = crate::zone::ZoneMaps::from([(1, map.clone()), (5, map)]);
+    let home_zone = |nation, from| wars.home(1, nation, from, &maps).map(|placement| placement.zone);
+    assert_eq!(home_zone(1, 1), Some(5));
+    assert_eq!(home_zone(2, 5), Some(1));
+    assert_eq!(home_zone(3, 5), Some(5));
+}
+
+/// WAR-014: banish takes the players in the war's zones and in an enemy home without an open
+/// crossing of another running war (the banishing war's own crossing does not keep them).
+/// Players elsewhere, and in their own home, stay.
+#[test]
+fn war_014_banish_takes_the_war_zones_and_enemy_homes_without_another_crossing() {
+    let mut own = definition();
+    own.crossings[0].opens_on = "open".into();
+    let other = Definition {
+        id: 8,
+        zones: vec![6],
+        ..own.clone()
+    };
+    let wars = wars(Data {
+        definitions: BTreeMap::from([(7, own), (8, other)]),
+        zones: BTreeMap::from([
+            (
+                4,
+                Zone {
+                    home: 2,
+                    ..Zone::default()
+                },
+            ),
+            (5, Zone::default()),
+        ]),
+        ..Data::default()
+    });
+    let war = &wars.data.definitions[&7];
+    wars.worlds[&1].state().set_instance(instance(WarPhase::Open));
+    assert!(wars.banish_from(1, war, 1, 2));
+    assert!(wars.banish_from(1, war, 1, 4));
+    assert!(!wars.banish_from(1, war, 2, 4));
+    assert!(!wars.banish_from(1, war, 1, 5));
+    assert!(!wars.banish_from(1, war, 1, 9));
+    wars.worlds[&1].state().set_instance(row(8, WarPhase::Open));
+    assert!(!wars.banish_from(1, war, 1, 4));
+}

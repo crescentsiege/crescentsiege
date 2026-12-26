@@ -213,6 +213,7 @@ impl ItemUi {
                 class: character.class,
                 nation: character.nation,
                 hp: character.hp,
+                dead: character.flags & crate::session::messages::state_bits::DEAD != 0,
                 stats: character.stats.iter().map(|stat| (stat.id, stat.value)).collect(),
                 ..core::Player::default()
             },

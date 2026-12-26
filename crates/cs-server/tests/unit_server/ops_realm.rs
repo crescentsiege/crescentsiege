@@ -537,6 +537,127 @@ async fn ops_srv_002_srv_003_a_second_cs_server_shutdown_skips_the_rest_of_the_c
     drop(release);
 }
 
+/// SRV-002 (docs/hosting.md: `--countdown` is at most `1h`): the status socket's request line
+/// holds the CLI's bound. A countdown one second over an hour is refused and starts nothing; an
+/// hour exactly is scheduled, and a second request skips it.
+#[tokio::test]
+async fn ops_srv_002_a_socket_shutdown_countdown_is_at_most_an_hour() {
+    let _timed = Timed::start("ops_shutdown_bound");
+    let (_work, dir) = state_dir();
+    let db = dir.join("realm.sqlite");
+    let world = World::start_on_file(Content::new(), |_| (), &db).await;
+    let admin = world.server().admin_lines_for_test().unwrap();
+    let (_signals, received) = mpsc::unbounded_channel();
+    let World {
+        harness,
+        _release: release,
+    } = world;
+    let run = tokio::spawn(async move { harness.run_until_signal_for_test(None, None, received).await });
+
+    let max = shutdown::MAX_COUNTDOWN.as_secs();
+    assert_eq!(max, 3_600);
+    let over = request_line(&Request::Shutdown {
+        countdown_secs: Some(max + 1),
+    });
+    assert_eq!(
+        admin.run(&over).await,
+        Err("a shutdown countdown is at most 3600s".to_owned())
+    );
+    assert!(!run.is_finished());
+    // Nothing started: the hour is scheduled, not skipped.
+    let hour = request_line(&Request::Shutdown {
+        countdown_secs: Some(max),
+    });
+    assert_eq!(admin.run(&hour).await.unwrap(), "shutdown scheduled in 3600s\n");
+    let skipped = admin.run(&hour).await.unwrap();
+    assert!(skipped.starts_with("shutdown already in progress ("), "{skipped}");
+    drop(admin);
+    timeout(WATCHDOG, run_ends(run)).await.unwrap();
+    drop(release);
+}
+
+/// One status socket request line, run as the socket's handler runs it.
+async fn live(world: &World, request: &Request) -> Result<String, String> {
+    world.server().admin_for_test(&request_line(request)).await
+}
+
+/// SRV-002, SRV-031: `cs-server character rename | move | restore` on a running server. Each
+/// request line loads what its command needs from the server's release (the name rules, the
+/// zone's terrain, the retention rules) and writes the stored character.
+#[tokio::test]
+async fn ops_srv_002_live_character_rename_move_and_restore_write_the_stored_character() {
+    let _timed = Timed::start("ops_live_character");
+    let world = World::start(Content::new()).await;
+    let alpha = world.player(Seed::new("Alpha")).await;
+    let stored = || async {
+        world
+            .storage()
+            .load_character(alpha)
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap()
+    };
+
+    let renamed = live(
+        &world,
+        &Request::CharacterRename {
+            character: "Alpha".into(),
+            new_name: "Bravo".into(),
+            world: None,
+            by_id: false,
+        },
+    )
+    .await;
+    assert!(renamed.is_ok(), "{renamed:?}");
+    assert_eq!(stored().await.name, "Bravo");
+
+    let moved = live(
+        &world,
+        &Request::CharacterMove {
+            character: "Bravo".into(),
+            zone: 1,
+            position: [6.0, 0.0, 6.0],
+            heading: None,
+            world: None,
+            by_id: false,
+        },
+    )
+    .await;
+    assert!(moved.is_ok(), "{moved:?}");
+    let state = stored().await.state;
+    assert_eq!((state.zone, state.position[0], state.position[2]), (1, 6.0, 6.0));
+
+    world.storage().delete_character(alpha).unwrap().await.unwrap();
+    assert!(stored().await.deleted_at.is_some());
+    let restored = live(
+        &world,
+        &Request::CharacterRestore {
+            character: "Bravo".into(),
+            slot: None,
+            world: None,
+            by_id: false,
+        },
+    )
+    .await;
+    assert!(restored.is_ok(), "{restored:?}");
+    assert_eq!(stored().await.deleted_at, None);
+    world.end().await;
+}
+
+/// SRV-031, WAR-112: `cs-server reload-notices` on the status socket reloads the entry notices
+/// and says so.
+#[tokio::test]
+async fn ops_srv_031_war_112_reload_notices_on_the_status_socket_answers_reloaded() {
+    let _timed = Timed::start("ops_reload_notices");
+    let world = World::start(Content::new()).await;
+    assert_eq!(
+        live(&world, &Request::ReloadNotices {}).await,
+        Ok("entry notices reloaded\n".to_owned())
+    );
+    world.end().await;
+}
+
 /// Where the character enters the world when its account logs in again: the position its
 /// last save stored. The session is left in the world.
 async fn enters_at(world: &World, account: &str, character: CharId) -> (Bot, [f32; 3]) {

@@ -985,7 +985,7 @@ pub(crate) fn can_use(core: &Core, data: &Data<'_>, at: Place, item: &ItemInst) 
             .any(|area| area.id == at.0 && area.use_items && area.has_place(data, at.1))
     {
         Some(ItemCode::NotAllowed)
-    } else if data.player.hp == 0
+    } else if data.player.dead
         && !context
             .view
             .is_some_and(|view| view.get("use_dead") == Some(ItemValue::Bool(true)))

@@ -8,12 +8,14 @@
 //! state machine. The event types are also available in headless builds.
 
 mod keys;
+mod positions;
 #[cfg(feature = "window")]
 pub mod translate;
 
 pub use keys::{KeyCode, KeyLocation, LogicalKey, NamedKey, PhysicalKey};
 #[cfg(feature = "window")]
 pub use keys::{map_key_location, map_logical_key, map_physical_key};
+pub use positions::{DevicePosition, NORMALISED_MAX, PositionMotion, ScreenSize};
 #[cfg(feature = "window")]
 pub use translate::{InputTranslator, normalise_wheel};
 
@@ -158,6 +160,8 @@ pub enum InputEvent {
     CursorLeft,
     /// Raw relative mouse motion, not affected by cursor acceleration or the window edge, for
     /// camera control (PLAT-022). Units are device counts. Sent only while the window has focus.
+    /// During a drag, a device that reports positions sends the difference between its successive
+    /// positions here instead, in screen pixels (Q-2296).
     RawMotion {
         /// Horizontal motion.
         dx: f64,

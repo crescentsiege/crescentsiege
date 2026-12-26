@@ -185,8 +185,15 @@ impl FrontRuntime {
             ServerMessage::EntityLooks { id, form, .. } if own.is_some_and(|own| own.id == *id) => {
                 player.form = *form;
             }
-            ServerMessage::Death { id, .. } if own.is_some_and(|own| own.id == *id) => player.hp = 0,
-            ServerMessage::Respawn { hp, .. } => player.hp = *hp,
+            // HUD-170 (Q-2308): `Death` changes no HP; the item rules test `dead` instead.
+            ServerMessage::Death { id, .. } if own.is_some_and(|own| own.id == *id) => player.dead = true,
+            ServerMessage::EntityState { id, state, .. } if own.is_some_and(|own| own.id == *id) => {
+                player.dead = state & crate::session::messages::state_bits::DEAD != 0;
+            }
+            ServerMessage::Respawn { hp, .. } => {
+                player.hp = *hp;
+                player.dead = false;
+            }
             ServerMessage::RepairOpen { .. } if hud.item_windows.id(inventory::NAME).is_some() => {
                 self.input.world.skill_targeting = false;
                 self.input.world.ground_aiming = false;

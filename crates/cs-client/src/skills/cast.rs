@@ -828,7 +828,7 @@ impl FrontRuntime {
                 && let Some(controls) = &mut self.world_controls
                 && let Some(heading) = heading
             {
-                controls.mover.heading = heading;
+                controls.turn_now(heading);
             }
         }
         let serial = world.store.play_skill_action(

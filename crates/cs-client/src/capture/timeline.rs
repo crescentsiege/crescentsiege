@@ -170,6 +170,9 @@ pub(super) struct Run<'a> {
     action_frame: usize,
     next_action: Option<u64>,
     input: bool,
+    /// REF-018 (Q-2307): where the pointer goes once the last action's input is done ([`pointer`]).
+    rest: InputEvent,
+    rested: bool,
     pub events: BTreeMap<Event, u64>,
     pub loading_window: Option<String>,
     pub now: u64,
@@ -177,7 +180,15 @@ pub(super) struct Run<'a> {
 }
 
 impl<'a> Run<'a> {
-    pub fn new(front: FrontRuntime, script: &'a [Entry], input: bool, step: f64) -> Result<Self> {
+    /// A run of `script` on `front`, replaying raw `input` where it has some, at the fixed `step`; `rest` is the
+    /// pointer move the run makes once the last action's input is done (REF-018, Q-2307).
+    pub fn new(
+        front: FrontRuntime,
+        script: &'a [Entry],
+        input: bool,
+        step: f64,
+        rest: InputEvent,
+    ) -> Result<Self> {
         let fixed = step.to_string().parse()?;
         let clock = FrameLoop::new(FrameClock::new(Duration::from_millis(100), Some(fixed)), true);
         Ok(Self {
@@ -185,6 +196,8 @@ impl<'a> Run<'a> {
             clock,
             script,
             input,
+            rest,
+            rested: false,
             step: f64::from(step as f32),
             entry: 0,
             action_frame: 0,
@@ -203,9 +216,8 @@ impl<'a> Run<'a> {
         self.entry == self.script.len()
     }
 
-    pub fn frame(&mut self, pointer: Option<InputEvent>) -> Result<()> {
+    pub fn frame(&mut self) -> Result<()> {
         let mut named = None;
-        let mut raw_pointer = false;
         let mut action_frame = None;
         if let Some(entry) = self.script.get(self.entry)
             && self.next_action.is_some_and(|tick| self.now >= tick)
@@ -225,8 +237,6 @@ impl<'a> Run<'a> {
             }
             if let Some(events) = events {
                 for event in events {
-                    raw_pointer |=
-                        matches!(event, InputEvent::CursorMoved(_) | InputEvent::MouseButton { .. });
                     self.front.queue_input(event.clone());
                 }
             } else {
@@ -241,10 +251,6 @@ impl<'a> Run<'a> {
                     .get(self.entry)
                     .map(|entry| self.now + self.wait(entry.wait).max(1));
             }
-        }
-        let mut pointer = pointer;
-        if !raw_pointer && let Some(pointer) = pointer.take() {
-            self.front.queue_input(pointer);
         }
         let mut host = Host {
             front: &mut self.front,
@@ -269,8 +275,11 @@ impl<'a> Run<'a> {
                 self.events.entry(Event::Action).or_insert(time.number);
             }
         }
-        if let Some(pointer) = pointer {
-            self.front.sample_capture_pointer(pointer);
+        // REF-018 (Q-2307): as soon as the last action's input is done, in the frame that played it, the pointer
+        // moves to the capture's `cursor`, else out of every control to the top left corner; it stays there.
+        if !self.rested && self.finished() {
+            self.front.sample_capture_pointer(self.rest.clone());
+            self.rested = true;
         }
         let screen = self.front.screen();
         if screen != Screen::Startup && self.entry == 0 && self.next_action.is_none() {
@@ -342,10 +351,10 @@ impl FrameHost for Host<'_> {
     }
 }
 
+/// REF-018 (Q-2307): where a front-end run moves the pointer once the last action's input is done: the capture's
+/// `cursor`, else the viewport's top left corner, outside every control and `start_region`.
 pub(super) fn pointer(front: &Front) -> InputEvent {
-    front.cursor.map_or(InputEvent::CursorLeft, |position| {
-        InputEvent::CursorMoved(replay::cursor(position))
-    })
+    InputEvent::CursorMoved(replay::cursor(front.cursor.unwrap_or([0, 0])))
 }
 
 #[cfg(test)]
@@ -357,9 +366,107 @@ mod tests {
     use cs_testdata::front::{captures, login};
     use cs_ui::tree::ButtonVisual;
 
+    use cs_engine::capture::front::Action;
+
     use crate::front::{FrontOptions, StartupChecks, roles::FrontContent, stub::StubConfig};
 
     use super::*;
+
+    /// The login fixture's front end at 1024 × 768, past its start-up checks.
+    fn login_runtime() -> FrontRuntime {
+        let source = login::source(true, false)
+            .unwrap()
+            .with("profile/front/splash.toml", login::SPLASH);
+        let schema = profile_schema().unwrap();
+        let tables = engine_tables().unwrap();
+        let profile = Profile::load(&source, &schema, &tables).unwrap();
+        let stub: StubConfig = toml::from_str(&login::stub("", "")).unwrap();
+        FrontRuntime::new(
+            FrontOptions {
+                viewport: [1024, 768],
+                startup: StartupChecks {
+                    developer: true,
+                    manifests_match: true,
+                    launch_token_valid: false,
+                },
+                ..Default::default()
+            },
+            Profile::defaults(&schema, &tables),
+            FrontContent::load(profile, &source),
+            Box::new(stub.into_port(4, "|").unwrap()),
+        )
+        .unwrap()
+    }
+
+    /// The centre of the login window's `submit` button and its visual.
+    fn submit(front: &mut FrontRuntime) -> ([i32; 2], ButtonVisual) {
+        let window = front.ui.windows.named_window("login").unwrap();
+        let node = front.control(window, "submit").unwrap();
+        let node = front.ui.windows.window(window).unwrap().tree.node(node).unwrap();
+        let [l, t, r, b] = node.rect;
+        ([(l + r) / 2, (t + b) / 2], node.button_visual)
+    }
+
+    /// REF-018 (Q-2307): as soon as the last action's input is done, in the frame that plays it, the run moves the
+    /// pointer to the capture's `cursor`, else to the viewport's top left corner, outside every control: the button
+    /// the last input left the pointer on is no longer hovered, and a button under `cursor` is, though no input
+    /// went there.
+    #[test]
+    fn ref_018_q2307_the_pointer_moves_to_the_cursor_once_the_last_input_is_done() {
+        let action = |wait, action: Option<&str>, input: Option<String>| Action {
+            wait,
+            action: action.map(Into::into),
+            args: Default::default(),
+            input,
+        };
+        let skip = action(0.3, Some("splash.skip"), None);
+        let front = |cursor| Front {
+            stub: Default::default(),
+            actions: vec![],
+            cursor,
+            login_nation: None,
+            at: None,
+            loading_window: None,
+            state: None,
+        };
+        fn finish(script: &[Entry], rest: InputEvent) -> Run<'_> {
+            let step = model::DEFAULT_SEQUENCE_STEP;
+            let mut run = Run::new(login_runtime(), script, true, step, rest).unwrap();
+            while !run.finished() {
+                assert!(run.now < 200, "the script did not finish");
+                run.frame().unwrap();
+            }
+            run
+        }
+        let finish = |script, cursor| finish(script, pointer(&front(cursor)));
+        let script = replay::script(&[action(0.3, Some("splash.skip"), None)]).unwrap();
+        let mut probe = finish(&script, None);
+        for _ in 0..30 {
+            probe.frame().unwrap();
+        }
+        let (centre, visual) = submit(&mut probe.front);
+        assert_eq!(visual, ButtonVisual::Normal);
+        let [x, y] = centre;
+        // The last input rests on the button: the pointer leaves it as the input ends.
+        let onto = [skip, action(0.5, None, Some(format!("move {x},{y}")))];
+        let script = replay::script(&onto).unwrap();
+        assert_eq!(submit(&mut finish(&script, None).front).1, ButtonVisual::Normal);
+        // The capture's cursor is on the button: the pointer goes there as the last input, elsewhere, ends.
+        let away = [
+            action(0.3, Some("splash.skip"), None),
+            action(0.5, None, Some("move 1000,700".into())),
+        ];
+        let script = replay::script(&away).unwrap();
+        assert_eq!(
+            submit(&mut finish(&script, Some(centre)).front).1,
+            ButtonVisual::Hover
+        );
+        assert_eq!(submit(&mut finish(&script, None).front).1, ButtonVisual::Normal);
+        assert_eq!(
+            pointer(&front(None)),
+            InputEvent::CursorMoved(replay::cursor([0, 0]))
+        );
+    }
 
     #[test]
     fn t_ref_01_t_gst_16_action_alignment_includes_the_wait_box() {
@@ -392,9 +499,10 @@ mod tests {
             .unwrap()
         };
         let step = model::DEFAULT_SEQUENCE_STEP;
-        let mut probe = Run::new(runtime(), &script, true, step).unwrap();
+        let rest = || pointer(front);
+        let mut probe = Run::new(runtime(), &script, true, step, rest()).unwrap();
         while !probe.finished() && probe.now < 100 {
-            probe.frame(None).unwrap();
+            probe.frame().unwrap();
         }
         assert!(probe.finished());
         let samples = samples(&capture, front, true).unwrap();
@@ -414,10 +522,10 @@ mod tests {
             "the trailing pointer move must not shift alignment"
         );
 
-        let mut replay = Run::new(runtime(), &script, true, step).unwrap();
+        let mut replay = Run::new(runtime(), &script, true, step, rest()).unwrap();
         for (tick, disabled) in [(action - 1, false), (action, true)] {
             while replay.now <= tick {
-                replay.frame(None).unwrap();
+                replay.frame().unwrap();
             }
             let wait_box = replay
                 .front
@@ -465,6 +573,7 @@ milestone = "M13"
         stub: Default::default(),
         actions: vec![],
         cursor: None,
+        login_nation: None,
         at: None,
         loading_window: None,
         state: None,

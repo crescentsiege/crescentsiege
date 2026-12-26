@@ -12,8 +12,8 @@ use winit::keyboard as wk;
 
 use super::keys::{map_key_location, map_logical_key, map_physical_key};
 use super::{
-    ButtonState, CursorPosition, InputEvent, InputSettings, KeyEvent, KeyLocation, LogicalKey, Modifiers,
-    MouseButton, PhysicalKey, TextEvent, WheelSource, WheelSteps,
+    ButtonState, CursorPosition, DevicePosition, InputEvent, InputSettings, KeyEvent, KeyLocation,
+    LogicalKey, Modifiers, MouseButton, PhysicalKey, PositionMotion, TextEvent, WheelSource, WheelSteps,
 };
 
 /// One keyboard event as `winit` reports it, taken apart so tests can build it
@@ -60,14 +60,18 @@ struct HeldCursorMotion {
 }
 
 /// Turns `winit` events into [`InputEvent`]s and keeps the state the translation needs: held keys
-/// and buttons (to release them on focus loss, PLAT-012), the cursor position (for button events)
-/// and the IME composition state (PLAT-021).
+/// and buttons (to release them on focus loss, PLAT-012), the cursor position (for button events),
+/// the positions of devices that report them during a drag (PLAT-022) and the IME composition
+/// state (PLAT-021).
 #[derive(Debug, Clone)]
 pub struct InputTranslator {
     settings: InputSettings,
     scale_factor: f64,
     cursor: CursorPosition,
     held_cursor_motion: Option<HeldCursorMotion>,
+    /// The drag's devices that report positions, and their motion since it was last taken.
+    positions: PositionMotion,
+    position_motion: [f64; 2],
     focused: bool,
     modifiers: Modifiers,
     held_keys: BTreeMap<PhysicalKey, (LogicalKey, KeyLocation)>,
@@ -89,6 +93,8 @@ impl InputTranslator {
             scale_factor: 1.0,
             cursor: CursorPosition::default(),
             held_cursor_motion: None,
+            positions: PositionMotion::default(),
+            position_motion: [0.0; 2],
             focused: true,
             modifiers: Modifiers::default(),
             held_keys: BTreeMap::new(),
@@ -153,10 +159,47 @@ impl InputTranslator {
         self.held_cursor_motion = None;
     }
 
+    /// The drag motion measured since the last call: during a drag by a device that reports positions, the
+    /// difference between its positions, held or not, and never the cursor's movement (PLAT-022, Q-2296); else,
+    /// during a hold, the cursor's movement; else `None`.
     pub(crate) fn take_held_cursor_motion(&mut self) -> Option<[f64; 2]> {
+        if self.positions.reports_positions() {
+            return Some(std::mem::take(&mut self.position_motion));
+        }
         self.held_cursor_motion
             .as_mut()
             .map(|held| std::mem::take(&mut held.delta))
+    }
+
+    /// A position a device reported (PLAT-022, Q-2296); `device` is any number that stays the same for the
+    /// device. A position is never motion by itself. During a drag (while a button is held) the difference from
+    /// the device's previous position in screen pixels is the drag's motion: it goes out as
+    /// [`InputEvent::RawMotion`] and into what [`Self::take_held_cursor_motion`] returns. The device's first
+    /// position of the drag only sets the start. From the drag's first position on, the cursor's own movement no
+    /// longer counts for the drag: putting the cursor back to its anchor would count the same distance again.
+    /// Dropped outside a drag and while the window has no focus.
+    pub fn device_position(&mut self, device: u64, position: DevicePosition, out: &mut Vec<InputEvent>) {
+        if !self.focused || !self.positions.is_dragging() || position.to_pixels().is_none() {
+            return;
+        }
+        let Some([dx, dy]) = self.positions.position(device, position) else {
+            return;
+        };
+        self.position_motion[0] += dx;
+        self.position_motion[1] += dy;
+        if dx != 0.0 || dy != 0.0 {
+            out.push(InputEvent::RawMotion { dx, dy });
+        }
+    }
+
+    fn start_drag(&mut self) {
+        self.positions.start_drag();
+        self.position_motion = [0.0; 2];
+    }
+
+    fn end_drag(&mut self) {
+        self.positions.end_drag();
+        self.position_motion = [0.0; 2];
     }
 
     /// A successful programmatic warp resets the position baseline without generating motion.
@@ -174,6 +217,7 @@ impl InputTranslator {
     /// Accelerated relative motion in logical surface pixels, as sent by Wayland.
     pub(crate) fn relative_cursor_motion(&mut self, dx: f64, dy: f64) {
         if self.focused
+            && !self.positions.reports_positions()
             && let Some(held) = &mut self.held_cursor_motion
             && held.source == CursorMotionSource::Relative
         {
@@ -318,7 +362,7 @@ impl InputTranslator {
             y: position.y,
         };
         if let Some(held) = &mut self.held_cursor_motion {
-            if held.source == CursorMotionSource::Position {
+            if held.source == CursorMotionSource::Position && !self.positions.reports_positions() {
                 held.delta[0] += position.x - held.native_position.x;
                 held.delta[1] += position.y - held.native_position.y;
             }
@@ -353,6 +397,8 @@ impl InputTranslator {
                 if !self.held_buttons.contains(&button) {
                     self.held_buttons.push(button);
                 }
+                // Each press starts a drag from the press: positions before it set no start.
+                self.start_drag();
                 ButtonState::Pressed
             }
             we::ElementState::Released => {
@@ -360,6 +406,9 @@ impl InputTranslator {
                     return;
                 };
                 self.held_buttons.remove(index);
+                if self.held_buttons.is_empty() {
+                    self.end_drag();
+                }
                 ButtonState::Released
             }
         };
@@ -397,6 +446,7 @@ impl InputTranslator {
             return;
         }
         self.release_cursor_motion();
+        self.end_drag();
         if self.ime != ImeState::Idle {
             self.ime = ImeState::Idle;
             out.push(InputEvent::Text(TextEvent::CompositionCancel));
@@ -462,7 +512,8 @@ impl InputTranslator {
         true
     }
 
-    /// Dispatches a `winit` device event (raw motion only).
+    /// Dispatches a `winit` device event (raw motion only). Where `winit` passes a position on as motion
+    /// (Windows), the runner drops that motion before it gets here and calls [`Self::device_position`].
     pub fn device_event(&mut self, event: &we::DeviceEvent, out: &mut Vec<InputEvent>) {
         if let we::DeviceEvent::MouseMotion { delta } = event {
             self.raw_motion(delta.0, delta.1, out);
@@ -624,5 +675,49 @@ mod tests {
                 synthetic: true,
             }]
         );
+    }
+
+    /// Q-2296: from a drag's first position on, the cursor's own movement during the hold never counts, not even
+    /// once another button's press starts the drag again; after that press the cursor counts as before until a
+    /// position comes.
+    #[test]
+    fn plat_022_q2296_held_cursor_movement_does_not_count_for_a_drag_by_positions() {
+        let at = |x, y| DevicePosition::Pixels { x, y };
+        for source in [CursorMotionSource::Position, CursorMotionSource::Relative] {
+            let mut translator = InputTranslator::default();
+            let mut out = Vec::new();
+            cursor_moved(&mut translator, ANCHOR.x, ANCHOR.y, &mut out);
+            press_right(&mut translator, &mut out);
+            translator.hold_cursor_motion(ANCHOR, source, &mut out);
+            out.clear();
+
+            translator.device_position(1, at(500.0, 400.0), &mut out);
+            // The device puts the cursor where it says, far from where the hold keeps it.
+            cursor_moved(&mut translator, 500.0, 400.0, &mut out);
+            translator.relative_cursor_motion(380.0, -50.0);
+            translator.device_position(1, at(503.0, 401.0), &mut out);
+            cursor_moved(&mut translator, 503.0, 401.0, &mut out);
+            translator.relative_cursor_motion(3.0, 1.0);
+            assert_eq!(
+                translator.take_held_cursor_motion(),
+                Some([3.0, 1.0]),
+                "{source:?}"
+            );
+            assert_eq!(out, [InputEvent::RawMotion { dx: 3.0, dy: 1.0 }], "{source:?}");
+
+            translator.mouse_button(we::MouseButton::Left, we::ElementState::Pressed, &mut out);
+            assert_eq!(
+                translator.take_held_cursor_motion(),
+                Some([0.0, 0.0]),
+                "{source:?}"
+            );
+            cursor_moved(&mut translator, 505.0, 401.0, &mut out);
+            translator.relative_cursor_motion(2.0, 0.0);
+            assert_eq!(
+                translator.take_held_cursor_motion(),
+                Some([2.0, 0.0]),
+                "{source:?}"
+            );
+        }
     }
 }

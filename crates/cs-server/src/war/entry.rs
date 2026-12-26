@@ -497,4 +497,64 @@ mod tests {
         assert_eq!(draw(123), draw(123));
         assert_ne!(draw(123), draw(124));
     }
+
+    /// WAR-005: a home point is drawn in its area for each placement: a seeded world's points
+    /// come from its seed's stream, so they spread over the rectangle instead of repeating one.
+    #[test]
+    fn war_005_seeded_home_points_spread_over_the_area() {
+        let mut wars = Wars::with_worlds(Default::default(), Default::default(), [1]);
+        let world = wars.worlds.get_mut(&1).unwrap();
+        world.placement_rng = Some(cs_script::Rng::seeded(123));
+        let area = [4., 5., 9., 10.];
+        let first = draw_point(area, || world.placement_random()).unwrap();
+        assert!(
+            (0..8).any(|_| draw_point(area, || world.placement_random()) != Some(first)),
+            "{first:?}"
+        );
+    }
+
+    /// The draws `values` in turn, then none.
+    fn draws(values: &[u64]) -> impl FnMut() -> Option<u64> + '_ {
+        let mut values = values.iter().copied();
+        move || values.next()
+    }
+
+    /// WAR-005: a random row of the nation, uniform: a draw is the row `draw % rows`, and a
+    /// draw in the short end of the range (the 2^64 mod rows lowest values, which would favour
+    /// the first rows) is drawn again. No rows draw nothing, and a failed draw places nowhere.
+    #[test]
+    fn war_005_a_home_row_is_drawn_uniformly() {
+        assert_eq!(random_index(0, draws(&[5])), None);
+        assert_eq!(random_index(3, draws(&[])), None);
+        // 2^64 mod 3 is 1: the draw 0 is redrawn, the rest map to their remainder.
+        assert_eq!(random_index(3, draws(&[0, 4])), Some(1));
+        assert_eq!(random_index(3, draws(&[0])), None);
+        assert_eq!(random_index(3, draws(&[1])), Some(1));
+        assert_eq!(random_index(3, draws(&[5])), Some(2));
+        assert_eq!(random_index(3, draws(&[u64::MAX])), Some(0));
+        // A power of two has no short end.
+        assert_eq!(random_index(2, draws(&[0])), Some(0));
+        assert_eq!(random_index(2, draws(&[3])), Some(1));
+    }
+
+    /// WAR-005, WLD-092: a point drawn in a home's rectangle, uniform on each axis in the
+    /// closed range between its corners: the lowest draw gives the first corner, the highest the
+    /// second, the middle one the middle. y is left to the arrival check.
+    #[test]
+    fn war_005_wld_092_a_home_point_is_drawn_between_the_rectangle_corners() {
+        let area = [4.0, 5.0, 9.0, 13.0];
+        assert_eq!(draw_point(area, draws(&[0, 0])), Some([4.0, 0.0, 5.0]));
+        assert_eq!(
+            draw_point(area, draws(&[u64::MAX, u64::MAX])),
+            Some([9.0, 0.0, 13.0])
+        );
+        let [x, y, z] = draw_point(area, draws(&[1 << 63, 1 << 63])).unwrap();
+        assert!(
+            (x - 6.5).abs() < 1e-3 && y == 0.0 && (z - 9.0).abs() < 1e-3,
+            "{x} {z}"
+        );
+        // Each axis takes its own draw, x first.
+        assert_eq!(draw_point(area, draws(&[0, u64::MAX])), Some([4.0, 0.0, 13.0]));
+        assert_eq!(draw_point(area, draws(&[0])), None);
+    }
 }

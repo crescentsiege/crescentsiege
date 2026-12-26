@@ -947,3 +947,26 @@ async fn war_103_a_zone_change_without_the_entry_fee_is_refused_not_enough_money
     let saved = social.saved(social.ids[0]).await;
     assert_eq!((saved.money, saved.zone), (10, 1));
 }
+
+/// WAR-022, WAR-102: a member of the castle owner's clan who enters the world inside an open
+/// siege's zone is one the siege admits, so it enters there and is not sent home.
+#[tokio::test]
+async fn war_022_102_a_defender_entering_the_world_in_an_open_siege_zone_stays_there() {
+    let _timed = Timed::start("war_022_siege_entry");
+    let players: [Player; 2] = [("Admin", 1, 1), ("Keeper", 1, 2)];
+    let (social, _) = launch(content("[]", SIEGE), &players, None, |db, ids| {
+        clan(db, &ids[1..], "Hawks", 1, 1, 0);
+    })
+    .await;
+    let (mut gm, _) = join(&social, "Admin", 0).await;
+    assert!(gm_reply(&mut gm, "castle owner 1 Hawks").await.ok);
+    assert!(gm_reply(&mut gm, "war open 7").await.ok);
+    let (mut keeper, _) = social.world_session("Keeper").await;
+    let entered = keeper.select_character(social.ids[1].0).await.unwrap();
+    assert_eq!(
+        (entered.zone, entered.position[0], entered.position[2]),
+        (2, 4.0, 4.0)
+    );
+    drop((gm, keeper));
+    social.world.end().await;
+}

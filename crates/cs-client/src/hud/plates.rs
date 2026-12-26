@@ -219,8 +219,8 @@ impl Plates {
                 }
                 let local = entity.id == own.id;
                 let player = entity.kind == Kind::Player;
-                let (position, sitting_root) = (frame.pose)(entity)?;
-                let anchor = head(entity, position, frame.settings.plate_head_raise, sitting_root);
+                let (position, pose_height) = (frame.pose)(entity)?;
+                let anchor = head(entity, position, frame.settings.plate_head_raise, pose_height);
                 let mut lines: Vec<_> = balloons.line(entity, frame.now).into_iter().collect();
                 let name_line = lines.len();
                 let mut name_symbols = Vec::new();
@@ -474,6 +474,7 @@ impl Plates {
     }
 }
 
+/// A character's position and the pose height [`head`] takes (HUD-072).
 pub(crate) type PlatePose = (Vec3, Option<f32>);
 
 pub(crate) struct PartyPlate<'a> {
@@ -568,11 +569,17 @@ pub(super) fn position(entity: &Entity) -> Vec3 {
     entity.motion.displayed.position
 }
 
-pub(crate) fn head(entity: &Entity, position: Vec3, raise: f32, sitting_root: Option<f32>) -> Vec3 {
-    let height = entity.traits.height;
-    let adjustment = sitting_root
-        .filter(|_| entity.sitting())
-        .map_or(0.0, |root| root - height * 0.5);
+/// HUD-072: the head point a plate stacks up from. `pose_height` is the pose's measure the scene gives
+/// ([`cs_engine::scene::entities::EntityScene::world_text_pose`]): the root joint's height above the position while
+/// sitting, which moves the anchor by (root − height / 2), or a dead player's held body height once its death clip has
+/// ended, which stands in for the height (Q-2305). Without one the standing anchor stays.
+pub(crate) fn head(entity: &Entity, position: Vec3, raise: f32, pose_height: Option<f32>) -> Vec3 {
+    let standing = entity.traits.height;
+    let (height, adjustment) = match pose_height {
+        Some(body) if cs_engine::scene::entities::plate_follows_body(entity) => (body, 0.0),
+        Some(root) if entity.sitting() => (standing, root - standing * 0.5),
+        _ => (standing, 0.0),
+    };
     position + Vec3::Y * (height * (1.0 + raise) + adjustment)
 }
 
@@ -878,6 +885,88 @@ mod type_tests {
             plate(&content, &catalog, &world),
             (ENEMY, vec!["#5 type 0".to_owned()])
         );
+    }
+
+    /// HUD-072 (Q-2305): a dead player's plate anchor follows the held body once the death clip has ended (the scene's
+    /// held body height × (1 + raise), the sitting move no longer applied), the own player and other players alike,
+    /// until the player stands again; while the clip still plays, and without a pose height (no skeleton), the
+    /// standing anchor stays. An NPC's corpse keeps it.
+    #[test]
+    fn hud_072_a_dead_players_anchor_follows_the_held_body_until_it_stands() {
+        const OTHER: u32 = 7;
+        let content = content();
+        let mut world = world(&content);
+        let mut other = npc_spawn();
+        if let ServerMessage::EntitySpawn {
+            id,
+            kind,
+            template,
+            player,
+            social,
+            ..
+        } = &mut other
+        {
+            *id = OTHER;
+            *kind = WireKind::Player;
+            *template = 0;
+            *player = Some(crate::session::messages::SpawnPlayer { race: 1, class: 1 });
+            *social = Some(crate::session::messages::SocialTag {
+                clan: None,
+                mark: 0,
+                room: None,
+            });
+        }
+        assert!(world.observe(&other, &content, 0.0));
+        let at = Vec3::new(1.0, 2.0, 3.0);
+        let raise = 0.1;
+        // The body's height as the scene measures it (the highest held joint, lifted when flat).
+        let body = 0.55;
+        let anchor = |world: &WorldEntities, id| {
+            let entity = world.store.get(id).unwrap();
+            let standing = at + Vec3::Y * entity.traits.height * (1.0 + raise);
+            (
+                head(entity, at, raise, Some(body)),
+                head(entity, at, raise, None),
+                standing,
+            )
+        };
+        let standing_only = |world: &WorldEntities, id, why: &str| {
+            let (with_body, without, standing) = anchor(world, id);
+            assert_eq!(with_body, standing, "{id}: {why}");
+            assert_eq!(without, standing, "{id}: {why}");
+        };
+
+        let die_max = f64::from(world.store.settings().die_max);
+        for id in [1, OTHER, NPC] {
+            world.store.death(id, 1.0);
+            assert_eq!(world.store.get(id).unwrap().life, Life::Dying, "{id}");
+            standing_only(&world, id, "the death clip still plays");
+        }
+        // Died while sitting: the sitting move no longer applies once the body is held.
+        world
+            .store
+            .update_state(OTHER, state_bits::DEAD | state_bits::SITTING, 0, 1.0)
+            .unwrap();
+        world.store.finish_presentation(1.0 + die_max);
+        for id in [1, OTHER] {
+            assert_eq!(world.store.get(id).unwrap().life, Life::Corpse, "{id}");
+            let (with_body, without, standing) = anchor(&world, id);
+            assert_eq!(
+                with_body,
+                at + Vec3::Y * body * (1.0 + raise),
+                "{id}: the held body"
+            );
+            assert_eq!(without, standing, "{id}: no skeleton");
+        }
+        assert_eq!(world.store.get(NPC).unwrap().life, Life::Corpse);
+        standing_only(&world, NPC, "an NPC's plate does not follow its body");
+
+        world.store.update_state(OTHER, 0, 100, 10.0).unwrap();
+        world.store.respawn(100);
+        for id in [1, OTHER] {
+            assert_eq!(world.store.get(id).unwrap().life, Life::Alive, "{id}");
+            standing_only(&world, id, "stood again");
+        }
     }
 
     /// HUD-073 (Q-2052): in GM view an empty name still gets the level suffix, so its line is drawn holding the

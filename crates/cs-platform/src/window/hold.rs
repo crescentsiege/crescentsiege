@@ -307,7 +307,9 @@ mod tests {
     use winit::event as we;
 
     use super::super::cursor::raw_drag_motion;
+    use super::super::position_reports::PositionReports;
     use super::*;
+    use crate::input::{DevicePosition, NORMALISED_MAX, ScreenSize};
 
     const SIZE: PixelSize = PixelSize {
         width: 800,
@@ -699,6 +701,243 @@ mod tests {
             assert_eq!(os.grab, confined, "visible: {visible}");
             assert_eq!(holder.free_grab(), confined);
             assert!(cursor_follows(&mut os));
+        }
+    }
+
+    /// The primary screen, and the whole desktop of two such screens side by side.
+    const PRIMARY: ScreenSize = ScreenSize {
+        width: 1600,
+        height: 1200,
+    };
+    const DESKTOP: ScreenSize = ScreenSize {
+        width: 3200,
+        height: 1200,
+    };
+    const TABLET: u64 = 11;
+    /// Where 30000 of 65535 lies on the primary screen: the press point of the drags below. The window sits at the
+    /// screen's top-left corner, so screen and window pixels agree.
+    const NEAR_30000: CursorPosition = CursorPosition {
+        x: 30000.0 / NORMALISED_MAX * 1600.0,
+        y: 30000.0 / NORMALISED_MAX * 1200.0,
+    };
+
+    /// One frame of a drag: where a device that reports positions says the pointer is (screen pixels, sent rounded
+    /// to 0 to 65535), and the motion a relative mouse sends.
+    #[derive(Debug, Clone, Copy, Default)]
+    struct Frame {
+        position: Option<CursorPosition>,
+        relative: Option<[f64; 2]>,
+    }
+
+    fn at(x: f64, y: f64) -> Frame {
+        Frame {
+            position: Some(CursorPosition { x, y }),
+            relative: None,
+        }
+    }
+
+    /// `NEAR_30000` moved by `steps` [`STEP`]s.
+    fn stepped(steps: f64) -> Frame {
+        at(NEAR_30000.x + steps * STEP[0], NEAR_30000.y + steps * STEP[1])
+    }
+
+    fn normalised(position: CursorPosition, size: ScreenSize) -> (i32, i32) {
+        #[allow(clippy::cast_possible_truncation)]
+        let unit = |pixels: f64, side: u32| (pixels / f64::from(side) * NORMALISED_MAX).round() as i32;
+        (unit(position.x, size.width), unit(position.y, size.height))
+    }
+
+    /// Replays a right drag on Windows with the window library and its message hook as the runner sees them, each
+    /// frame read the way the client reads it (PLAT-022, INP-111). A device that reports positions puts the OS cursor
+    /// where it says, wherever the hold moved it; a relative mouse moves the cursor by its motion. The drag presses
+    /// at `NEAR_30000` in the first frame, and the client holds the cursor from the first frame that turns the view.
+    /// Returns each frame's drag motion.
+    fn windows_drag(motion: DragMotion, virtual_desktop: bool, frames: &[Frame]) -> Vec<[f64; 2]> {
+        let mut os = FakeOs::windows();
+        os.cursor = NEAR_30000;
+        let mut holder = CursorHolder::new(os.hidden_grab);
+        let mut reports = PositionReports::default();
+        let mut translator = InputTranslator::default();
+        let mut events = Vec::new();
+        moved(&mut translator, NEAR_30000, &mut events);
+        let size = if virtual_desktop { DESKTOP } else { PRIMARY };
+        let mut app_cursor = NEAR_30000;
+        let mut holding = false;
+        let mut motions = Vec::new();
+        for (index, frame) in frames.iter().enumerate() {
+            let press = index == 0;
+            if press {
+                right(&mut translator, we::ElementState::Pressed, &mut events);
+            }
+            if let Some(echo) = os.echo.take() {
+                moved(&mut translator, echo, &mut events);
+            }
+            if let Some(delta) = frame.relative {
+                reports.next_message();
+                let delta = (delta[0], delta[1]);
+                reports.device_event(
+                    &mut translator,
+                    &we::DeviceEvent::MouseMotion { delta },
+                    &mut events,
+                );
+                if let Some(position) = os.device_moves([delta.0, delta.1]) {
+                    moved(&mut translator, position, &mut events);
+                }
+            }
+            if let Some(position) = frame.position {
+                // The hook reads the report; `winit` then sends its 0 to 65535 pair as motion.
+                let (x, y) = normalised(position, size);
+                reports.next_message();
+                let report = DevicePosition::Normalised {
+                    x,
+                    y,
+                    primary: PRIMARY,
+                    desktop: DESKTOP,
+                    virtual_desktop,
+                };
+                reports.position(TABLET, report, (x, y));
+                let delta = (f64::from(x), f64::from(y));
+                reports.device_event(
+                    &mut translator,
+                    &we::DeviceEvent::MouseMotion { delta },
+                    &mut events,
+                );
+                os.cursor = report.to_pixels().map(|[x, y]| CursorPosition { x, y }).unwrap();
+                moved(&mut translator, os.cursor, &mut events);
+            }
+
+            // The client's reading (`routing.rs`): raw motion, else the cursor's movement, replaced by the
+            // platform's held motion except on a press frame that ends a hold.
+            let mut raw_sum = None;
+            let mut cursor_delta = [0.0; 2];
+            for event in events.drain(..) {
+                match event {
+                    InputEvent::RawMotion { dx, dy } => {
+                        let sum = raw_sum.get_or_insert([0.0; 2]);
+                        sum[0] += dx;
+                        sum[1] += dy;
+                    }
+                    InputEvent::CursorMoved(position) => {
+                        cursor_delta[0] += position.x - app_cursor.x;
+                        cursor_delta[1] += position.y - app_cursor.y;
+                        app_cursor = position;
+                    }
+                    _ => {}
+                }
+            }
+            let read = |delta| match motion {
+                DragMotion::Raw => raw_drag_motion(raw_sum, delta),
+                DragMotion::Cursor => delta,
+            };
+            let drag = match translator.take_held_cursor_motion() {
+                Some(held) if !press || !holding => read(held),
+                _ => read(cursor_delta),
+            };
+            motions.push(drag);
+            holding |= drag != [0.0; 2];
+            let request = HoldRequest {
+                position: holding.then_some(NEAR_30000),
+                motion,
+                relative: None,
+                size: SIZE,
+            };
+            holder.hold(&mut os, &mut translator, &mut events, request);
+            assert_eq!(os.visible, !holding);
+        }
+
+        right(&mut translator, we::ElementState::Released, &mut events);
+        let release = HoldRequest {
+            position: None,
+            motion,
+            relative: None,
+            size: SIZE,
+        };
+        holder.hold(&mut os, &mut translator, &mut events, release);
+        assert!(os.visible);
+        assert_eq!(translator.cursor_position(), NEAR_30000);
+        motions
+    }
+
+    fn assert_near(motions: &[[f64; 2]], expected: &[[f64; 2]], context: &str) {
+        assert_eq!(motions.len(), expected.len(), "{context}");
+        for (frame, (got, want)) in motions.iter().zip(expected).enumerate() {
+            let near = (got[0] - want[0]).abs() < 0.05 && (got[1] - want[1]).abs() < 0.05;
+            assert!(near, "{context}, frame {frame}: {got:?}, expected {want:?}");
+        }
+    }
+
+    /// Issue #64: a right drag over a remote desktop session or with a tablet spun the view, because each position
+    /// (near 30000 of 65535) arrived as motion, and the hold's moves back to the window centre counted the distance
+    /// to the device's next position again. Positions that move by a few pixels turn the view by those pixels, in
+    /// both kinds, held or not (Q-2296).
+    #[test]
+    fn plat_022_q2296_windows_drag_by_positions_turns_by_the_pixels_they_move() {
+        let mut frames = vec![stepped(0.0)];
+        frames.extend((1..=8).map(|step| stepped(f64::from(step))));
+        let mut expected = vec![[0.0; 2]];
+        expected.extend([STEP; 8]);
+        for motion in [DragMotion::Raw, DragMotion::Cursor] {
+            let motions = windows_drag(motion, false, &frames);
+            assert_near(&motions, &expected, &format!("{motion:?}"));
+        }
+    }
+
+    /// Q-2296: the first position of a drag only sets the start, though the cursor jumps to it: in the press frame,
+    /// or in a later one, and in both kinds. A drag starts again from its own first position.
+    #[test]
+    fn plat_022_q2296_windows_first_position_of_a_drag_turns_nothing() {
+        let pen_down = at(NEAR_30000.x + 40.0, NEAR_30000.y - 30.0);
+        let moved_on = at(
+            pen_down.position.unwrap().x + 6.0,
+            pen_down.position.unwrap().y - 2.0,
+        );
+        for motion in [DragMotion::Raw, DragMotion::Cursor] {
+            let in_press_frame = windows_drag(motion, false, &[pen_down, moved_on]);
+            assert_near(
+                &in_press_frame,
+                &[[0.0; 2], STEP],
+                &format!("{motion:?}, press frame"),
+            );
+            let later = windows_drag(motion, false, &[Frame::default(), pen_down, moved_on]);
+            assert_near(
+                &later,
+                &[[0.0; 2], [0.0; 2], STEP],
+                &format!("{motion:?}, later frame"),
+            );
+        }
+    }
+
+    /// Q-2296: a relative mouse beside a device that reports positions reads as before: its raw motion passes on
+    /// unchanged within the same drag, and a drag by the mouse alone reads raw motion, or the cursor's movement in a
+    /// frame without it, as for any mouse.
+    #[test]
+    fn plat_022_q2296_windows_relative_mouse_beside_positions_reads_as_before() {
+        let both = |steps: f64| Frame {
+            relative: Some([1.0, 1.0]),
+            ..stepped(steps)
+        };
+        let frames = [both(0.0), both(1.0), both(2.0)];
+        let motions = windows_drag(DragMotion::Raw, false, &frames);
+        assert_near(&motions, &[[1.0, 1.0], [7.0, -1.0], [7.0, -1.0]], "raw");
+
+        let mouse = Frame {
+            position: None,
+            relative: Some(STEP),
+        };
+        for motion in [DragMotion::Raw, DragMotion::Cursor] {
+            let motions = windows_drag(motion, false, &[mouse; 6]);
+            assert_eq!(motions, vec![STEP; 6], "{motion:?}");
+        }
+    }
+
+    /// Q-2296: a report that spans the whole desktop scales by the whole desktop's size, not the primary screen's.
+    #[test]
+    fn plat_022_q2296_windows_virtual_desktop_positions_scale_by_the_whole_desktop() {
+        // Positions sent as 0 to 65535 across the whole desktop, twice as wide as the primary screen.
+        let frames: Vec<Frame> = (0..4).map(|step| stepped(f64::from(step))).collect();
+        for motion in [DragMotion::Raw, DragMotion::Cursor] {
+            let motions = windows_drag(motion, true, &frames);
+            assert_near(&motions, &[[0.0; 2], STEP, STEP, STEP], &format!("{motion:?}"));
         }
     }
 }

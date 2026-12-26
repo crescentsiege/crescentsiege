@@ -270,7 +270,7 @@ fn collision(zone: &zone::Zone) -> ZoneCollision {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod tests {
+pub(crate) mod tests {
     use cs_formats::zone_server::ZoneServer;
     use cs_profile::Profile;
     use cs_profile::engine::{engine_tables, profile_schema};
@@ -330,6 +330,12 @@ mod tests {
             collision_settings: settings,
             _zone: zone,
         }
+    }
+
+    /// [`map`] flat at height 0 with no faces and the default collision settings, for other
+    /// modules' tests that place characters on a zone (WAR-005 homes, for one).
+    pub(crate) fn flat_map() -> Arc<ZoneMap> {
+        Arc::new(map(0.0, Vec::new(), defaults()))
     }
 
     /// The terrain of [`map`]: x, z from −32 to 96, rising by `gradient` metres per metre of x.
