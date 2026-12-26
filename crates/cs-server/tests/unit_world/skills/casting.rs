@@ -760,6 +760,68 @@ end
     a.server.shutdown().await.unwrap();
 }
 
+/// SKS-035 `hit` under the default `skills.interrupt_on` (`hp_loss`, Q-1605), on synthetic rows
+/// with `cast_keep` 0: a skill hit rolls the interruption by the hp it takes, whatever its flags.
+/// A flagged strike skill whose `skill_damage` gives 0 hp does not interrupt; an unflagged 15 hp
+/// spell does (`SkillInterrupted { hit }`).
+#[tokio::test]
+async fn sks_035_q_1605_by_default_a_skill_hit_rolls_the_interruption_by_its_hp_loss() {
+    let _timed = Timed::start("sks_035_hp_loss");
+    use SkillInterruptedReason::Hit;
+    let skills = format!(
+        "{}\n{}\n{INTERRUPT_SKILLS}",
+        include_str!("../../zone/skills_cast.toml"),
+        include_str!("../../zone/skills_effects.toml"),
+    );
+    let effects = format!(
+        "{}\n{}\n{INTERRUPT_EFFECTS}",
+        include_str!("../../zone/skills_cast_effects.toml"),
+        include_str!("../../zone/skills_effects_rows.toml"),
+    );
+    let mut a = Arena::configured(
+        1,
+        false,
+        false,
+        false,
+        None,
+        ArenaExtras {
+            rules: r#"
+rules.hit_chance = function() return "miss" end
+rules.damage = function(attacker, target, action)
+    local hp = if action.grade == "miss" then 0 else 10
+    return { hp = hp, mp = 0, attacker_hp = 0, attacker_mp = 0, stun = 0 }
+end
+rules.relation = function(a, b)
+    if a.id == b.id then return "self" end
+    return "enemy"
+end
+rules.skill_damage = function(caster, target, skill)
+    local hp = if skill.id == 903 then 0 else 15
+    return { hp = hp, mp = 0, attacker_hp = 0, attacker_mp = 0, stun = 0 }
+end
+"#,
+            files: &[
+                ("tables/skills.toml", &skills),
+                ("tables/skill_effects.toml", &effects),
+            ],
+            ..ArenaExtras::default()
+        },
+    )
+    .await;
+    // `cast_keep` 0 (skill 9).
+    let cast = own_start(&mut a, 9).await;
+    let strike = hit_caster(&mut a, 903).await;
+    assert_eq!(strike.entries[0].hp, 0);
+    assert_eq!(interruptions(&mut a, cast).await, [], "a strike skill of 0 hp");
+    let spell = hit_caster(&mut a, 901).await;
+    assert_eq!(
+        (spell.entries[0].result, spell.entries[0].hp),
+        (SkillHitResult::Hit, -15)
+    );
+    assert_eq!(interruptions(&mut a, cast).await, [Hit], "a spell of 15 hp");
+    a.server.shutdown().await.unwrap();
+}
+
 /// WAR-120 `skill` for harmful skills (SKS-032, ZON-101 `[[area]]`, Q-1604), on
 /// synthetic rows: `strike_allowed` sees `skill = true` for a harmful skill on a player, and the
 /// rule here refuses harmful skills on a target standing on a server 431 area. The observer's

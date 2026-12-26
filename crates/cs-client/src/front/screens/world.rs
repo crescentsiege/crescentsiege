@@ -271,13 +271,15 @@ impl FrontRuntime {
         }
         if let Some(entities) = &mut self.world_entities {
             let attacking = entities.targeting.attacking;
+            let action_playing = entities.own_action_playing(&self.content.profile);
             entities.targeting.lifecycle(
                 &mut entities.selected,
                 &entities.store,
                 &self.content.profile,
                 message,
+                action_playing,
             );
-            entities.prune_selection();
+            entities.prune_selection(&self.content.profile);
             if attacking
                 && !entities.targeting.attacking
                 && let Some(controls) = &mut self.world_controls
@@ -1253,7 +1255,7 @@ impl PlaceholderWorld {
                 },
                 Some(&mut front.audio.mixer),
             )?;
-            selection_cleared = entities.prune_selection();
+            selection_cleared = entities.prune_selection(&front.content.profile);
             self.selected_entity = entities.selected;
         }
         front.advance_skill_casts();

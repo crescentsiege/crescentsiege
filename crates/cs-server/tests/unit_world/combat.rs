@@ -830,6 +830,38 @@ return {
     arena.stop().await;
 }
 
+/// WLD-083: `npc_strike_allowed` governs a player's basic strike on an NPC only. A rule that
+/// refuses every strike stops the player's auto-attack and strike on an attackable NPC, while an
+/// NPC's basic strike on the player still lands.
+#[tokio::test]
+async fn wld_083_npc_strike_allowed_governs_only_a_players_basic_strike_on_an_npc() {
+    let _timed = Timed::start("wld_083_rule_scope");
+    let rules = r#"
+return {
+    npc_strike_allowed = function() return false end,
+    hit_chance = function() return "normal" end,
+    damage = function() return {hp = 10, mp = 0, attacker_hp = 0, attacker_mp = 0, stun = 0} end,
+    regen = function() return {hp = 0, mp = 0} end,
+}
+"#;
+    let mut arena = Arena::start(combat(rules), &[player("Plain", 6.0, 4.0)]).await;
+    // Template 6 is attackable and of no nation: only the rule refuses it.
+    arena.bots[0].attack_start(arena.npcs[&6]).unwrap();
+    arena.messages(0).await;
+    assert!(!arena.selection(0).await.1);
+    arena.strike(0, 6).await;
+    assert!(hits(&arena.messages(0).await).is_empty());
+    assert_eq!(arena.vitals(6).await.hp, 100);
+
+    // An NPC's strike on a player is no player strike on an NPC.
+    let striker = arena.npcs[&7];
+    arena.npc_strike(striker, arena.ids[0]).await;
+    let hit = hits(&arena.messages(0).await).pop().unwrap();
+    assert_eq!((hit.attacker, hit.damage), (striker, 10));
+    assert_eq!(arena.player_vitals(0).await.0, 90);
+    arena.stop().await;
+}
+
 /// WLD-084: an NPC keeps up to `npc.damage_list_size` players with their damage and the total
 /// it has taken: a hit adds the hp it removed, a hit of 0 still enters its striker, a full
 /// list takes no new striker, an NPC striker adds to the total only, and a player who leaves
@@ -1547,5 +1579,98 @@ async fn wld_098_q2252_a_fire_is_no_tick_under_the_timer() {
     let (stepped, _, after) = until_mp_changes(&arena, HZ).await;
     assert!(stepped < HZ, "the timer's tick after {stepped} ticks");
     assert_eq!(after, (hp + 1, 48));
+    arena.stop().await;
+}
+
+/// Strikes take 10 hp from template 1 and 5 mp from any other; regen gives nothing.
+const SHORT_OF_A_MAXIMUM_RULES: &str = r#"
+return {
+    hit_chance = function() return "normal" end,
+    damage = function(attacker, target)
+        if target.template.id == 1 then return {hp = 10, mp = 0, attacker_hp = 0, attacker_mp = 0, stun = 0} end
+        return {hp = 0, mp = 5, attacker_hp = 0, attacker_mp = 0, stun = 0}
+    end,
+    regen = function() return {hp = 0, mp = 0} end,
+}
+"#;
+
+/// WLD-078: NPC regeneration runs the rule only for a live NPC below its `hp_max` or `mp_max`:
+/// over one `regen.npc_interval` it sees the NPC short of hp and the one short of mp, and not the
+/// one at both maxima.
+#[tokio::test]
+async fn wld_078_npc_regen_runs_the_rule_only_for_an_npc_below_a_maximum() {
+    let _timed = Timed::start("wld_078_below_maximum");
+    let row = "aggression = 'peaceful'\nhp_max = 30\nmp_max = 10";
+    let content = Content::new()
+        .part("regen", "interval = 600.0\nnpc_interval = 0.5\n")
+        .rules(SHORT_OF_A_MAXIMUM_RULES)
+        .templates(&rows(&[(1, "nation = 2"), (2, "nation = 2"), (3, "nation = 2")]))
+        .combat(&rows(&[(1, row), (2, row), (3, row)]))
+        .zone(&spawns(&[(1, 5.0, 4.0), (2, 7.0, 4.0), (3, 6.0, 5.0)]));
+    let mut arena = Arena::start(content, &[player("Mender", 6.0, 4.0)]).await;
+    arena.strike(0, 1).await;
+    arena.strike(0, 2).await;
+    arena.messages(0).await;
+    let short = [
+        arena.vitals(1).await,
+        arena.vitals(2).await,
+        arena.vitals(3).await,
+    ]
+    .map(|vitals| (vitals.hp, vitals.mp));
+    assert_eq!(short, [(20, 10), (30, 5), (30, 10)]);
+    arena
+        .apply(Command::WatchRuleInputs(vec!["regen".to_owned()]))
+        .await;
+    // Half a second is ten ticks: one NPC regen.
+    arena.tick(10).await;
+    let Some(Reply::RuleInputs(calls)) = arena.command(Command::TakeRuleInputs).await else {
+        panic!("no rule inputs")
+    };
+    let mut seen: Vec<_> = calls
+        .get("regen")
+        .into_iter()
+        .flatten()
+        .filter_map(|args| args.first()?.field("template")?.field("id")?.as_int())
+        .collect();
+    seen.sort_unstable();
+    assert_eq!(seen, [1, 2], "{calls:?}");
+    arena.stop().await;
+}
+
+/// SES-015, WLD-098 (Q-1724): a strike puts its striker in combat for `logout.combat_delay`, so a
+/// logout counts down, and a strike on that player, already in combat, cancels the countdown.
+/// Under a `regen.combat_window` of 0 a strike puts nobody in combat: the player leaves at once.
+#[tokio::test]
+async fn ses_015_a_strike_starts_the_combat_logout_delay_and_a_strike_on_the_player_cancels_it() {
+    let _timed = Timed::start("ses_015_combat_logout");
+    let content = |window: &str| {
+        combat(TEN_HP)
+            .part("logout", "combat_delay = 30\n")
+            .part("regen", &format!("interval = 60.0\ncombat_window = {window}\n"))
+    };
+    let mut arena = Arena::start(content("5.0"), &[player("Plain", 6.0, 4.0)]).await;
+    arena.strike(0, 6).await;
+    arena.messages(0).await;
+    assert!(matches!(
+        arena.bots[0].logout().await.unwrap(),
+        LeaveAnswer::Countdown(countdown) if countdown.seconds == 30
+    ));
+    arena.npc_strike(arena.npcs[&7], arena.ids[0]).await;
+    let cancelled = arena
+        .wait(0, |message| match message {
+            ServerMessage::LogoutCountdown(countdown) => Some(countdown.seconds),
+            _ => None,
+        })
+        .await;
+    assert_eq!(cancelled, 0);
+    arena.stop().await;
+
+    let mut arena = Arena::start(content("0.0"), &[player("Plain", 6.0, 4.0)]).await;
+    arena.strike(0, 6).await;
+    arena.messages(0).await;
+    assert!(matches!(
+        arena.bots[0].return_to_character_select().await.unwrap(),
+        LeaveAnswer::CharacterList(_)
+    ));
     arena.stop().await;
 }

@@ -674,6 +674,16 @@ pub(crate) struct Targeting {
     stall_since: Option<f64>,
     /// A cleared target switched auto-attack off and its `attack_stop` line is due (Q-1606).
     loss_line: bool,
+    /// ENT-060 (Q-2316): auto-attack went off, whatever the cause, or switched on against an attackable target since
+    /// the own swings last took it: the playing swing is cut.
+    swing_cut: bool,
+    /// SKC-057 (Q-2319): auto-attack went off by a cause that acts on it since the frame last took it: the own skill
+    /// action ends on that frame.
+    action_cut: bool,
+    /// SKC-057 (Q-2319, Q-2328): the target vanished (died, despawned, turned hidden, left the range of the updates)
+    /// while the own skill action played, so auto-attack stays on until the action has ended; `true` when the loss is
+    /// HUD-050's clear ([`Self::lose_target`]), `false` a plain switch-off.
+    vanished: Option<bool>,
     /// How many times switching auto-attack on reported the target cannot be reached (INP-063's
     /// `attack_unreachable`), whether or not the profile prints a line for it; tools watching an attack read it.
     unreachable_reports: usize,
@@ -690,8 +700,45 @@ pub struct GroundAim {
 }
 
 impl Targeting {
+    /// Auto-attack goes off, whatever the cause; the own swing is cut on this frame (ENT-060, Q-2316). Returns
+    /// whether it was on.
+    fn switch_off(&mut self) -> bool {
+        let was = std::mem::take(&mut self.attacking);
+        self.swing_cut |= was;
+        self.action_cut |= was;
+        self.vanished = None;
+        was
+    }
+
+    /// ENT-060 (Q-2316): whether the own swing is cut on this frame, once.
+    fn take_swing_cut(&mut self) -> bool {
+        std::mem::take(&mut self.swing_cut)
+    }
+
+    /// SKC-057 (Q-2319): whether auto-attack went off by a cause that acts on it, so the own skill action ends, once.
+    fn take_action_cut(&mut self) -> bool {
+        std::mem::take(&mut self.action_cut)
+    }
+
+    /// SKC-057 (Q-2319, Q-2328): auto-attack's target vanished (died, despawned, turned hidden, left the range of the
+    /// updates). While the own skill action plays (`playing`) with auto-attack on, auto-attack stays on and the loss
+    /// waits for the action's end ([`WorldEntities::notice_vanished`]); otherwise it acts now: HUD-050's clear with
+    /// `clear`, else a plain switch-off.
+    fn vanish(&mut self, profile: &Profile, playing: bool, clear: bool) {
+        if playing && self.attacking {
+            self.vanished = Some(self.vanished.unwrap_or(false) | clear);
+            if clear {
+                self.attack_sent = None;
+            }
+        } else if clear {
+            self.lose_target(profile);
+        } else {
+            self.switch_off();
+        }
+    }
+
     pub fn stop(&mut self, effects: &mut Effects) {
-        if std::mem::take(&mut self.attacking) {
+        if self.switch_off() {
             effects.lines.push(("attack_stop", None));
             self.attack_sent = None;
             effects.messages.push(ClientMessage::AttackStop);
@@ -761,7 +808,7 @@ impl Targeting {
     /// switches off without `AttackStop`, and `attack_stop` prints with
     /// `controls.attack_stop_on_loss` as INP-063's switch-off does (Q-1606).
     fn lose_target(&mut self, profile: &Profile) {
-        if std::mem::take(&mut self.attacking) {
+        if self.switch_off() {
             self.attack_sent = None;
             self.loss_line |= profile.bool("controls.attack_stop_on_loss") == Some(true);
         }
@@ -772,12 +819,15 @@ impl Targeting {
         std::mem::take(&mut self.loss_line)
     }
 
+    /// HUD-050, INP-063: what `message` does to the selection and auto-attack. `action_playing` says the own skill
+    /// action plays, which a target that only vanishes waits for (SKC-057, Q-2319).
     pub fn lifecycle(
         &mut self,
         selected: &mut Option<EntityId>,
         store: &EntityStore,
         profile: &Profile,
         message: &ServerMessage,
+        action_playing: bool,
     ) {
         let keep_dead = profile.bool("hud.target.keep_dead").unwrap_or(false);
         // HUD-050: with `hud.target.clear_dead = corpse` an NPC selection stays through its death
@@ -788,42 +838,44 @@ impl Targeting {
                 .is_some_and(|entity| kept_while_dying(profile, entity))
         };
         match message {
+            // SKC-057 (Q-2328): while the own skill action plays, the target's death clears the selection at once,
+            // but auto-attack notices it only when the action has ended.
             ServerMessage::Death { id, .. } if Some(*id) == *selected => {
                 if !keep_dead && !dying_kept(*id) {
-                    self.lose_target(profile);
+                    self.vanish(profile, action_playing, true);
                     *selected = None;
                 } else if !dying_kept(*id) {
-                    self.attacking = false;
+                    self.vanish(profile, action_playing, false);
                 }
             }
             ServerMessage::Death { id, .. } if Some(*id) == store.own() => {
-                self.attacking = false;
+                self.switch_off();
             }
             ServerMessage::EntityDespawn { id, .. } if Some(*id) == *selected => {
-                self.lose_target(profile);
+                self.vanish(profile, action_playing, true);
                 *selected = None;
             }
             ServerMessage::EntityState { id, state, .. }
                 if Some(*id) == store.own() && state & state::DEAD != 0 =>
             {
-                self.attacking = false;
+                self.switch_off();
             }
             ServerMessage::EntityState { id, .. } if Some(*id) == *selected => {
                 if store.get(*id).is_some_and(|entity| entity.life != Life::Alive) && !dying_kept(*id) {
                     if keep_dead {
-                        self.attacking = false;
+                        self.vanish(profile, action_playing, false);
                     } else {
-                        self.lose_target(profile);
+                        self.vanish(profile, action_playing, true);
                         *selected = None;
                     }
                 }
             }
             ServerMessage::EntitySpawn { id, .. } if Some(*id) == *selected => {
-                self.lose_target(profile);
+                self.vanish(profile, action_playing, true);
                 *selected = None;
             }
             ServerMessage::Respawn { .. } | ServerMessage::EnterWorld { .. } => {
-                self.attacking = false;
+                self.switch_off();
                 self.attack_sent = None;
                 self.last_attack_change = None;
                 self.stall_since = None;
@@ -926,18 +978,46 @@ impl WorldEntities {
         }
     }
 
-    pub fn prune_selection(&mut self) -> bool {
+    /// HUD-050: a selection that is gone, fading out or hidden is cleared; auto-attack goes off, or, while the own
+    /// skill action plays, once it has ended (SKC-057, Q-2319).
+    pub fn prune_selection(&mut self, profile: &Profile) -> bool {
         if self.selected.is_some_and(|id| {
             self.store
                 .get(id)
                 .is_none_or(|entity| entity.hidden_enemy() || entity.life == Life::Removing)
         }) {
+            let playing = self.own_action_playing(profile);
             self.selected = None;
-            self.targeting.attacking = false;
+            self.targeting.vanish(profile, playing, false);
             self.targeting.confirmation = None;
             return true;
         }
         false
+    }
+
+    /// SKC-057 (Q-2319): the own main skill's action plays where a cause that acts on auto-attack would end it.
+    pub(crate) fn own_action_playing(&self, profile: &Profile) -> bool {
+        self.skills.own_action_playing(&self.store, profile)
+    }
+
+    /// SKC-057 (Q-2319): on the first frame after the own skill action has ended, a target that vanished while it
+    /// played switches auto-attack off, with that loss's `attack_stop` line and the swing's cut (ENT-060). Returns
+    /// whether it did.
+    pub(crate) fn notice_vanished(&mut self, profile: &Profile) -> bool {
+        if self.targeting.vanished.is_none() || self.own_action_playing(profile) {
+            return false;
+        }
+        let clear = self.targeting.vanished.take() == Some(true);
+        self.targeting.vanish(profile, false, clear);
+        true
+    }
+
+    /// SKC-057 (Q-2319, Q-2328): auto-attack went off by a cause that acts on it (the action, a movement key in a
+    /// click-to-move view, a stun, the own death): the own skill action ends on this frame.
+    fn end_cut_skill_action(&mut self, controls: &mut WorldControls, profile: &Profile, now: f64) {
+        if self.targeting.take_action_cut() {
+            self.end_own_skill_action(controls, profile, now);
+        }
     }
 
     /// HUD-050: a dying NPC selection kept with `hud.target.clear_dead = corpse` is cleared when
@@ -951,8 +1031,9 @@ impl WorldEntities {
                 })
             })
         {
+            let playing = self.own_action_playing(profile);
             self.selected = None;
-            self.targeting.lose_target(profile);
+            self.targeting.vanish(profile, playing, true);
             self.targeting.confirmation = None;
             return true;
         }
@@ -1005,6 +1086,10 @@ impl WorldEntities {
             let distance = self.attack_distance(entity, scene, rules);
             let attackable = self.attackable(entity, controls, rules, distance, true);
             self.targeting.attacking = true;
+            // ENT-060 (Q-2316): switching on against an attackable target cuts the playing swing.
+            self.targeting.swing_cut |= attackable;
+            // SKC-035 (Q-2319): switching auto-attack on empties the skill queue.
+            self.skills.empty_queue();
             self.targeting.battle_music = true;
             effects.lines.push(("attack_start", Some(target)));
             if !attackable {
@@ -1126,8 +1211,9 @@ impl WorldEntities {
                     ))
         });
         let target = target.map(|entity| entity.id);
-        if lost {
-            self.targeting.attacking = false;
+        // SKC-057 (Q-2319): a target lost while the own skill action plays is noticed when it has ended.
+        if lost && !self.own_action_playing(&rules.content.profile) {
+            self.targeting.switch_off();
         }
         self.targeting.sync_attack(target, now, automatic, effects);
         let swinging = target.is_some() && !automatic && !controls.attack_locked();
@@ -1287,8 +1373,8 @@ impl WorldEntities {
     }
 
     /// The character a left press along `ray` lands on (INP-050 to INP-053), and whether the press selects it: a
-    /// character that is not selectable, or any while the own skill action holds the cast lock (SKC-057), lands
-    /// the press but clears the selection.
+    /// character that is not selectable lands the press but clears the selection; while the own skill action holds
+    /// the cast lock (`casting`, SKC-057) none is selected, and the selection is not cleared either (Q-2328).
     fn press_character(
         &self,
         scene: &mut impl PickScene,
@@ -1330,7 +1416,10 @@ impl WorldEntities {
         if let Some(hit) = hit {
             effects.suppress_left = true;
             if !selectable {
-                self.select(None, effects);
+                // SKC-057 (Q-2328): under the cast lock the press neither selects nor clears the selection.
+                if !controls.mover.locks.casting {
+                    self.select(None, effects);
+                }
                 return;
             }
             self.select(Some(Selection::Entity(hit.id)), effects);
@@ -1383,9 +1472,9 @@ impl WorldEntities {
             return;
         }
         if controls.mover.locks.casting {
-            // No object target while casting (SKC-057); a corpse still opens (Q-1595), and open ground takes the
-            // press to the movement it asks for (INP-080; no lock, Q-2289).
-            self.select(None, effects);
+            // No object target while casting, and the selection is not cleared either (SKC-057, Q-2328); a corpse
+            // still opens (Q-1595), and open ground takes the press to the movement it asks for (INP-080; no lock,
+            // Q-2289).
             if self.loot(scene, rules, controls.mover.position, ray, effects) {
                 effects.suppress_left = true;
             }
@@ -2066,7 +2155,11 @@ impl FrontRuntime {
                 |position| world.entity_ground(position),
                 |position| world.corpse_ground(position),
             );
-            if entities.prune_selection() | entities.prune_corpse_selection(&self.content.profile) {
+            let profile = &self.content.profile;
+            if entities.notice_vanished(profile)
+                | entities.prune_selection(profile)
+                | entities.prune_corpse_selection(profile)
+            {
                 controls.stop_chase();
             }
             let store = &entities.store;
@@ -2199,6 +2292,9 @@ impl FrontRuntime {
             controls.stop_chase();
             controls.stop_click_move();
         }
+        // SKC-057 (Q-2319): auto-attack gone off since the last frame (a cleared target, a stun, the own death) or by
+        // this frame's input ends the own skill action before the movement step.
+        entities.end_cut_skill_action(controls, &self.content.profile, self.time.now);
         if entities.targeting.attack_sent.is_some() {
             entities.update_attack(controls, &rules, scene, self.time.now, &mut effects);
         }
@@ -2233,6 +2329,9 @@ impl FrontRuntime {
             entities.targeting.stop(&mut effects);
             controls.stop_chase();
         }
+        // SKC-057 (Q-2319): a movement key in a click-to-move view, a stun or the own death switched
+        // auto-attack off in the movement step: the own skill action ends on this frame too.
+        entities.end_cut_skill_action(controls, &self.content.profile, self.time.now);
         if let Some(id) = result.reached_follow_target
             && Some(id) == entities.selected
             && !entities.targeting.attacking
@@ -2249,10 +2348,11 @@ impl FrontRuntime {
         }
         let attackable = entities.update_attack(controls, &rules, scene, self.time.now, &mut effects);
         // ENT-060 (Q-2289): the interval's swing, its repeats and the swings of forward, backward, click-to-move
-        // and stop commands; `auto_run` starts none.
+        // and stop commands; `auto_run` starts none. Auto-attack going off or on cuts the playing swing (Q-2316).
         let swing = OwnSwingFrame {
             armed: entities.own_swing_armed(controls, &rules),
             attackable,
+            cut: entities.targeting.take_swing_cut(),
             command: result
                 .movement
                 .filter(|command| !command.auto_run)
@@ -4581,9 +4681,13 @@ mod audit_tests {
 
     fn observe(world: &mut WorldEntities, content: &FrontContent, message: &ServerMessage, now: f64) {
         assert!(world.observe(message, content, now));
-        world
-            .targeting
-            .lifecycle(&mut world.selected, &world.store, &content.profile, message);
+        world.targeting.lifecycle(
+            &mut world.selected,
+            &world.store,
+            &content.profile,
+            message,
+            false,
+        );
     }
 
     #[test]

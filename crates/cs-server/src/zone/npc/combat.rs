@@ -1445,4 +1445,25 @@ mod regen_clock_tests {
         );
         assert!(moved.due(68, 8, settings), "a message 31 ticks after it");
     }
+
+    /// WLD-098 (Q-2008): a carried clock keeps the age of the last regeneration tick, so a message
+    /// soon after a zone change is no tick yet; and a message exactly `regen.interval` after the last
+    /// tick is not more than it.
+    #[test]
+    fn wld_098_q_2008_a_carried_clock_keeps_the_last_tick_age_and_the_interval_excludes_its_end() {
+        let settings = ClientRegen {
+            interval: 30,
+            alive: 1_000,
+        };
+        let mut clock = PlayerRegen::arrive(None, 0, 0);
+        assert!(clock.due(31, 1, settings), "a message 31 ticks after entering");
+        // Left at tick 40, 9 ticks after the last tick; arrived at tick 5 here, so the last tick is -4.
+        let mut moved = PlayerRegen::arrive(Some(clock.depart(40)), 5, 1);
+        assert!(
+            !moved.due(20, 2, settings),
+            "a message 24 ticks after the last tick"
+        );
+        assert!(!moved.due(26, 3, settings), "a message exactly 30 ticks after it");
+        assert!(moved.due(27, 4, settings), "a message 31 ticks after it");
+    }
 }

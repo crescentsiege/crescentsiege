@@ -36,12 +36,17 @@ pub(super) struct Pending {
     deadline: f64,
     order: u64,
     guarding_miss: bool,
+    /// ENT-060 (Q-2319): a movement command or auto-attack cut the own swing this strike waited on: it resolves at
+    /// the `hit0` of the own entity's next swing or skill action, else unseen at its deadline.
+    cut: bool,
 }
 
 enum StrikeTiming {
     Immediate,
     Pending,
     SkillImpact,
+    /// ENT-060 (Q-2319): a cut swing's strike that no later `hit0` took up: no presentation, as a `miss`.
+    Unseen,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -86,6 +91,7 @@ impl EntityStore {
                 armed: true,
                 attackable: true,
                 command: None,
+                cut: false,
             },
         );
         if let Some(own) = self.own.and_then(|id| self.records.get_mut(&id)) {
@@ -106,6 +112,10 @@ impl EntityStore {
     ///   command that changed the movement state first ends the playing swing; then, when no swing plays,
     ///   `attack_moving` starts while moving and `attack` after a stop. It does not repeat by itself. A reaction
     ///   that took the swing's place on this frame stays for it (Q-2292).
+    /// - The cut (Q-2316): on a frame where auto-attack went off or switched on against an attackable target
+    ///   (`cut`), the playing swing ends first, on either controller and its closing included, and a reaction on
+    ///   the upper body with it, so the base action follows by its own blend. The interval is not touched: the
+    ///   next swing is the interval's, from its first frame, or a held key's command's on the next frame.
     ///
     /// Repeats and moving swings are not predicted swings for the interval or INP-085 (`own_swing_ready`), send
     /// nothing and present no strike of their own; an own `strike` result's pending strike resolves at the playing
@@ -114,6 +124,26 @@ impl EntityStore {
     pub fn update_own_swing(&mut self, now: f64, chain: &mut OwnSwingChain, frame: OwnSwingFrame) {
         let ready = self.own_swing_ready(now);
         let predicts = self.predicts_own_swing();
+        if frame.cut
+            && predicts
+            && let Some(own) = self.own.and_then(|id| self.records.get_mut(&id))
+        {
+            chain.repeat = None;
+            if let Some(serial) = own.anim.cut_own_swing(true) {
+                cut_pending(&mut self.pending, own.id, serial);
+            }
+        }
+        // Q-2319: a command that changes the movement state ends the playing swing, below or, on the main controller
+        // as the entity starts to move, in its animation (ENT-050): its strike is a cut swing's.
+        if predicts
+            && frame.command.is_some_and(|command| command.changed)
+            && let Some(own) = self.own.and_then(|id| self.records.get_mut(&id))
+            && let Some(serial) = own.anim.swing_serial()
+            && (playing_swing(own).is_none()
+                || frame.armed && frame.attackable && !frame.cut && own.life == Life::Alive)
+        {
+            cut_pending(&mut self.pending, own.id, serial);
+        }
         let Some(own) = self
             .own
             .and_then(|id| self.records.get_mut(&id))
@@ -125,9 +155,10 @@ impl EntityStore {
             }
             return;
         };
-        if let Some(command) = frame.command.filter(|_| frame.attackable) {
+        // Q-2316: on the cut's frame a held key's command starts no swing; the next frame's does.
+        if let Some(command) = frame.command.filter(|_| frame.attackable && !frame.cut) {
             if command.changed && playing_swing(own).is_some() {
-                own.anim.overlay = None;
+                own.anim.cut_own_swing(false);
             }
             if playing_swing(own).is_none()
                 && own
@@ -319,6 +350,7 @@ impl EntityStore {
                     attack,
                     serial,
                     guarding_miss: target_preparing_main_cast,
+                    cut: false,
                     order: self.strike_order,
                     deadline: now + f64::from(self.settings.strike_wait),
                 },
@@ -329,11 +361,13 @@ impl EntityStore {
         Ok(())
     }
 
-    pub(super) fn strike_event(&mut self, attacker: EntityId, serial: u64, now: f64) {
+    /// ENT-061: the attacker's overlay `serial` fired its first `hit0`; `action` says it is a swing or a skill action,
+    /// whose `hit0` also takes up a cut swing's strike (ENT-060, Q-2319).
+    pub(super) fn strike_event(&mut self, attacker: EntityId, serial: u64, action: bool, now: f64) {
         if self
             .pending
             .get(&attacker)
-            .is_some_and(|pending| pending.serial == serial)
+            .is_some_and(|pending| pending.serial == serial || pending.cut && action)
             && let Some(pending) = self.pending.remove(&attacker)
         {
             self.resolve_strike(pending.attack, now, pending.guarding_miss, StrikeTiming::Pending);
@@ -351,25 +385,42 @@ impl EntityStore {
                 .map_or(pending.deadline, |death| {
                     death + f64::from(self.settings.death_wait)
                 });
-            let due = now >= deadline
-                || self
-                    .records
-                    .get(attacker)
-                    .is_none_or(|entity| entity.life != Life::Alive);
+            let gone = self
+                .records
+                .get(attacker)
+                .is_none_or(|entity| entity.life != Life::Alive);
+            let due = now >= deadline || gone;
             if due {
-                expired.push(*pending);
+                // ENT-060 (Q-2319): a cut swing's strike that no `hit0` took up resolves unseen at its deadline.
+                expired.push((*pending, pending.cut && !gone));
             }
             !due
         });
-        expired.sort_by_key(|strike| strike.order);
-        for pending in expired {
-            self.resolve_strike(pending.attack, now, pending.guarding_miss, StrikeTiming::Pending);
+        expired.sort_by_key(|(strike, _)| strike.order);
+        for (pending, unseen) in expired {
+            let timing = if unseen {
+                StrikeTiming::Unseen
+            } else {
+                StrikeTiming::Pending
+            };
+            self.resolve_strike(pending.attack, now, pending.guarding_miss, timing);
         }
     }
 
     fn resolve_strike(&mut self, attack: Attack, now: f64, guarding_miss: bool, timing: StrikeTiming) {
         if let Some(attacker) = self.records.get_mut(&attack.attacker) {
             attacker.anim.last_strike = Some(now);
+        }
+        if matches!(timing, StrikeTiming::Unseen) {
+            // ENT-062 as for a `miss` under `miss_presentation = none`: nothing on the target, whose death, if this
+            // was its killing strike, no longer waits on it (ENT-070).
+            if let Some(target) = self.records.get_mut(&attack.target) {
+                target.anim.last_strike = Some(now);
+                if target.death.started.is_none() {
+                    target.death.killing_strike = None;
+                }
+            }
+            return;
         }
         let attacker = self.records.get(&attack.attacker);
         let victim = self.records.get(&attack.target).and_then(Entity::action_kind);
@@ -529,6 +580,8 @@ pub struct OwnSwingFrame {
     pub attackable: bool,
     /// The player's forward, backward, click-to-move or stop command of this frame, if one was given.
     pub command: Option<SwingCommand>,
+    /// Auto-attack went off this frame, whatever the cause, or switched on against an attackable target (Q-2316).
+    pub cut: bool,
 }
 
 /// A movement command as ENT-060's swings see it.
@@ -549,6 +602,14 @@ impl OwnSwingChain {
     /// Whether a swing that repeats is playing.
     pub fn repeating(&self) -> bool {
         self.repeat.is_some()
+    }
+}
+
+/// ENT-060 (Q-2319): the own swing whose overlay `serial` a movement command or auto-attack cut leaves its pending
+/// strike to the next own swing's or skill action's `hit0`.
+fn cut_pending(pending: &mut std::collections::BTreeMap<EntityId, Pending>, own: EntityId, serial: u64) {
+    if let Some(strike) = pending.get_mut(&own).filter(|strike| strike.serial == serial) {
+        strike.cut = true;
     }
 }
 

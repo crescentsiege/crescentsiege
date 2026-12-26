@@ -379,6 +379,20 @@ impl Server {
         .await
     }
 
+    /// REF-030: moves a resident character into `zone` where the zone's own arrival rule puts the
+    /// character's nation (WLD-097's table source for the nation, else the zone's start), with
+    /// `heading` in radians, else the arrival's. A change of zone still requires the client to send
+    /// ZoneReady.
+    pub async fn arrive_character_for_test(
+        &self,
+        character: CharId,
+        zone: ZoneId,
+        heading: Option<f32>,
+    ) -> Result<(), ReplayHookError> {
+        self.replay_character(character, CharacterAction::Arrive { zone, heading })
+            .await
+    }
+
     /// Queues a server message on the resident character's session.
     pub async fn send_to_character_for_test(&self, character: CharId, message: ServerMessage) -> bool {
         self.replay_character(character, CharacterAction::Send(Box::new(message)))

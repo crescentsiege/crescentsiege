@@ -2519,7 +2519,8 @@ fn t_inp_06_activation_in_each_view_aiming_and_lifecycle() {
         picks.body(13, true, true);
         front.set_main_cast_pending(true);
         click_target(&mut front, &mut clock, &mut picks, MouseButton::Left, 750.0);
-        assert_eq!(front.world_target(), None);
+        // SKC-057 (Q-2328): under the cast lock a press neither selects nor clears the selection.
+        assert_eq!(front.world_target(), Some(Selection::Entity(14)));
         front.set_main_cast_pending(false);
 
         front.aim_at_ground(Some(22), 1.5);

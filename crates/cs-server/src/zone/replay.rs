@@ -38,6 +38,12 @@ pub(crate) enum CharacterAction {
     Kill(Option<EntityId>),
     Experience(i64),
     Place(Placement),
+    /// REF-030: a placement in the zone by its own arrival rule for the character's nation, with
+    /// this heading in radians, else the arrival's.
+    Arrive {
+        zone: cs_storage::ZoneId,
+        heading: Option<f32>,
+    },
     Send(Box<ServerMessage>),
 }
 
@@ -134,6 +140,19 @@ impl Zone {
                 {
                     return Err(ZoneError::Placement);
                 }
+                self.place_arrival(entity, destination, None).await?;
+            }
+            CharacterAction::Arrive { zone, heading } => {
+                if heading.is_some_and(|heading| !heading.is_finite()) {
+                    return Err(ZoneError::Placement);
+                }
+                let (destination, _) = self
+                    .zone_arrival_for_test(zone, player)
+                    .ok_or(ZoneError::Placement)?;
+                let destination = Placement {
+                    heading: heading.unwrap_or(destination.heading),
+                    ..destination
+                };
                 self.place_arrival(entity, destination, None).await?;
             }
             CharacterAction::Send(message) => {

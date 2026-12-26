@@ -1230,3 +1230,96 @@ async fn t_gm_02_an_immortal_character_keeps_1_hp_against_skills_and_over_time()
     .await;
     a.server.shutdown().await.unwrap();
 }
+
+/// Skills 960 to 963 hit `everyone` at any range: a `spell` of -7 (961) and three `strike`s.
+const SKILL_HIT_SKILLS: &str = "[[row]]\nid = 960\nname = \"test.empty_strike\"\naim = \"target\"\naffects = \"everyone\"\nrange_mode = \"unlimited\"\n\
+    [[row]]\nid = 961\nname = \"test.harm_spell\"\naim = \"target\"\naffects = \"everyone\"\nrange_mode = \"unlimited\"\n\
+    [[row]]\nid = 962\nname = \"test.hurting_strike\"\naim = \"target\"\naffects = \"everyone\"\nrange_mode = \"unlimited\"\n\
+    [[row]]\nid = 963\nname = \"test.stunning_strike\"\naim = \"target\"\naffects = \"everyone\"\nrange_mode = \"unlimited\"\n";
+const SKILL_HIT_EFFECTS: &str = "[[row]]\nskill = 960\norder = 0\nkind = \"strike\"\nhit_mode = \"always\"\n\
+    [[row]]\nskill = 961\norder = 0\nkind = \"spell\"\namount = -7\nhit_mode = \"always\"\n\
+    [[row]]\nskill = 962\norder = 0\nkind = \"strike\"\nhit_mode = \"always\"\n\
+    [[row]]\nskill = 963\norder = 0\nkind = \"strike\"\nhit_mode = \"always\"\n";
+
+/// ISV-040, SKS-052: a `strike` skill wears the target's worn `defence` items only when it takes
+/// hp: a strike of 0 hp and a spell of 7 hp wear nothing, a strike of 5 hp wears the caster's
+/// armour by the rule's loss (amount + 1), so the first wear the owner is told of leaves 94.
+/// WLD-075: a strike skill whose `skill_damage` gives `stun` faints a live NPC it hits.
+#[tokio::test]
+async fn isv_040_sks_052_a_strike_skill_wears_defence_only_when_it_takes_hp_and_its_stun_faints_an_npc() {
+    let _timed = Timed::start("isv_040_skill_wear");
+    let skills = format!(
+        "{}\n{}\n{}\n{SKILL_HIT_SKILLS}",
+        include_str!("../../zone/skills_cast.toml"),
+        include_str!("../../zone/skills_effects.toml"),
+        include_str!("../../zone/skills_wave_b.toml"),
+    );
+    let effects = format!(
+        "{}\n{}\n{}\n{SKILL_HIT_EFFECTS}",
+        include_str!("../../zone/skills_cast_effects.toml"),
+        include_str!("../../zone/skills_effects_rows.toml"),
+        include_str!("../../zone/skills_wave_b_rows.toml"),
+    );
+    let mut a = Arena::configured(
+        1,
+        false,
+        false,
+        false,
+        Some(false),
+        ArenaExtras {
+            rules: r#"
+rules.skill_damage = function(caster, target, skill)
+    local hp = if skill.id == 961 then 7 elseif skill.id == 962 then 5 elseif skill.id == 963 then 1 else 0
+    local stun = if skill.id == 963 then 2 else 0
+    return {hp = hp, mp = 0, attacker_hp = 0, attacker_mp = 0, stun = stun}
+end
+rules.wear_amount = function(event, c, item, amount)
+    if event == "defence" then return amount + 1 end
+    return 0
+end
+"#,
+            files: &[
+                ("tables/skills.toml", &skills),
+                ("tables/skill_effects.toml", &effects),
+            ],
+            ..ArenaExtras::default()
+        },
+    )
+    .await;
+    let owner = a.owner;
+    for (skill, hp) in [(960, 0), (961, -7), (962, -5)] {
+        let hit = land(&mut a.observer, skill, Some(owner), None).await;
+        assert_eq!(hit.entries[0].hp, hp, "skill {skill}");
+    }
+    let update = world_message(&mut a.caster, |message| match message {
+        ServerMessage::InventoryUpdate(update) if update.reason == InventoryReason::Wear => Some(update),
+        _ => None,
+    })
+    .await;
+    assert_eq!(update.changes[0].inst.as_ref().unwrap().durability, 94);
+
+    // Template 1 is an `object`, which never faints: a copy of template 3.
+    let Reply::Spawned(npc) = a
+        .command(Command::SpawnCopy {
+            template: 3,
+            at: GROUND,
+        })
+        .await
+    else {
+        unreachable!()
+    };
+    let hit = land(&mut a.caster, 963, Some(npc), None).await;
+    assert_eq!(hit.entries[0].hp, -1, "{hit:?}");
+    let brain = a.command(Command::InspectBrain(npc)).await;
+    assert!(
+        matches!(
+            brain,
+            Reply::Brain {
+                state: "fainting",
+                ..
+            }
+        ),
+        "{brain:?}"
+    );
+    a.server.shutdown().await.unwrap();
+}

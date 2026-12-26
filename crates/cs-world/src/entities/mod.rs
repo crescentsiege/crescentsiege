@@ -890,7 +890,7 @@ impl EntityStore {
             entity.corpse(now);
         }
         if let Some(serial) = step.hit {
-            self.strike_event(id, serial, now);
+            self.strike_event(id, serial, step.hit_action, now);
         }
         if let Some(target) = step.melee_target {
             self.present_skill_strike(id, target, now);

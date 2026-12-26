@@ -310,12 +310,16 @@ impl FrontRuntime {
             return;
         };
         let mut triggers = std::mem::take(&mut world.skills.triggers);
-        if let Some(trigger) = world
+        let ready = world
             .skills
-            .take_ready_trigger(&world.store, &self.content.profile)
-        {
+            .take_ready_trigger(&world.store, &self.content.profile);
+        // SKC-035 (Q-2319): a queued skill found cooling down at its turn is dropped without a message.
+        if let Some(trigger) = ready.filter(|trigger| !self.skill_cooling_down(trigger.skill)) {
             triggers.push_front(trigger);
         }
+        let Some(world) = &mut self.world_entities else {
+            return;
+        };
         if let Some(point) = world
             .targeting
             .aim
@@ -330,6 +334,13 @@ impl FrontRuntime {
         for trigger in triggers {
             self.dispatch_skill_trigger(trigger, Some((geometry, scene)));
         }
+    }
+
+    /// Whether the skill `id` is cooling down (SKC-040's `cooldown` check).
+    fn skill_cooling_down(&self, id: u32) -> bool {
+        self.skill(id)
+            .and_then(|skill| Context::new(self, skill))
+            .is_some_and(|ctx| ctx.cooldown().is_some())
     }
 
     pub(super) fn dispatch_skill_trigger(

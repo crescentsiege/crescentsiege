@@ -1075,7 +1075,8 @@ pub(super) fn starts_at_select(start: &Start, steps: &[Step], traffic: &[Traffic
 /// Q-1994 (REF-030, REF-033): a capture whose steps enter the world has the matching `arrive` step; one without it is
 /// `NO_ARRIVE`. Read from the files: the Start press of a session that starts at character select needs an `arrive`
 /// with `what = "world"` after it, and each `zone_change` server event to a zone other than the one the character is
-/// in needs its own `arrive` with `what = "zone"` at or after its time. Where the zones' forms differ (a row and an
+/// in needs its own `arrive` with `what = "zone"` at or after its time, unless every mark after it shows the loading
+/// window (Q-2327, [`loading_after`]). Where the zones' forms differ (a row and an
 /// asset), the replay finds the zone change itself, as it does any other the files do not show (REF-033's run,
 /// [`super::arrive::Clock::entered`]).
 ///
@@ -1147,7 +1148,7 @@ fn missing_arrivals(steps: &[Step], start: &Start, traffic: &[Traffic]) -> Vec<(
             _ => None,
         };
         zone = next;
-        if other != Some(true) {
+        if other != Some(true) || loading_after(steps, t) {
             continue;
         }
         // The arrival into this zone is the first `arrive zone` at or after its change not taken by an earlier one.
@@ -1164,6 +1165,20 @@ fn missing_arrivals(steps: &[Step], start: &Start, traffic: &[Traffic]) -> Vec<(
         }
     }
     findings
+}
+
+/// Q-2327 (REF-030): whether every mark at or after a zone change at `t` shows the loading window (`state = { loading
+/// = … }`), with at least one such mark: the capture never reaches the new zone, so the change needs no `arrive`.
+fn loading_after(steps: &[Step], t: f64) -> bool {
+    let mut marks = steps
+        .iter()
+        .filter(|step| step.t >= t)
+        .filter_map(|step| match &step.action {
+            Action::Mark { state, .. } => Some(state),
+            _ => None,
+        })
+        .peekable();
+    marks.peek().is_some() && marks.all(|state| matches!(state, Some(State::Loading(_))))
 }
 
 /// REF-017 (Q-2098, Q-2100): whether a pointer step acts at a raw window pixel, naming neither a control nor an entity
@@ -3055,6 +3070,76 @@ national_points = 1234
             let checked = q1994_arrivals(&events, &steps);
             assert_eq!(checked.is_err(), refused, "{events}{steps}: {checked:?}");
         }
+    }
+
+    /// Q-2327 (REF-030, amending Q-1994): a zone change needs no `arrive` step when every mark at or after it shows
+    /// the loading window (`state = { loading = … }`); a later mark that does not, or no mark after it at all, still
+    /// needs one, else the capture is refused as NO_ARRIVE. Checked in a setup's files as well.
+    #[test]
+    fn ref_q2327_a_zone_change_with_only_loading_marks_after_it_needs_no_arrive() {
+        let change = "[[server_events]]\nt = 0.5\nevent = 'zone_change'\nzone = 2\nposition = [15, 0, 15]\n";
+        let loading = |t: f64, name: &str| {
+            format!(
+                "[[step]]\nt = {t}\naction = 'mark'\nname = '{name}'\nstate = {{ loading = {{ phase = 'objects', \
+                 percent = 56 }} }}\n"
+            )
+        };
+        let plain = |t: f64, name: &str| format!("[[step]]\nt = {t}\naction = 'mark'\nname = '{name}'\n");
+        for (steps, refused) in [
+            // Only loading marks after the change: it never reaches the new zone.
+            (loading(1.0, "image"), false),
+            (
+                format!("{}{}", loading(1.0, "early"), loading(2.0, "image")),
+                false,
+            ),
+            // A plain mark before the change is not after it.
+            (
+                format!("{}{}", plain(0.2, "before"), loading(1.0, "image")),
+                false,
+            ),
+            // A later mark that shows the zone, and no arrive.
+            (format!("{}{}", loading(1.0, "early"), plain(2.0, "image")), true),
+            (plain(1.0, "image"), true),
+            // A loading mark before the change only.
+            (loading(0.2, "image"), true),
+        ] {
+            let checked = q1994_arrivals(change, &steps);
+            assert_eq!(checked.is_err(), refused, "{steps}: {checked:?}");
+            if let Err(error) = checked {
+                assert!(
+                    error
+                        .to_string()
+                        .starts_with("NO_ARRIVE: server_events entry 1 (zone_change at t = 0.5)"),
+                    "{error}"
+                );
+            }
+        }
+
+        // A shared setup whose zone change is followed by its loading-held image only is read; one whose image shows
+        // the zone without an arrive is refused.
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
+        let setup = |steps: &str| {
+            std::fs::write(
+                dir.join("start.toml"),
+                format!(
+                    "[session.start]\n{change}[session.start.character]\nrace = 1\nclass = 1\nlevel = 1\nzone = 1\n\
+                     position = [5, 0, 5]\nheading = 0\n"
+                )
+                .replace("[[server_events]]", "[[session.start.server_events]]"),
+            )
+            .unwrap();
+            std::fs::write(dir.join("steps.toml"), steps).unwrap();
+            let capture: Capture = toml::from_str(
+                "kind = 'screenshot'\nsetup = 'shared'\nviewport = { width = 1024, height = 768 }",
+            )
+            .unwrap();
+            Recording::read_sidecars(dir, capture, "setup".into(), Some("image.png".into()), vec![])
+        };
+        let recording = setup(&loading(1.0, "image")).unwrap();
+        assert!(recording.arrivals.is_empty(), "{:?}", recording.arrivals);
+        let error = setup(&plain(1.0, "image")).err().unwrap().to_string();
+        assert!(error.starts_with("NO_ARRIVE: server_events entry 1 "), "{error}");
     }
 
     /// Q-1996 (REF-035): `NO_ARRIVE` refuses a capture with `setup = "shared"` only. One without it (recorded before

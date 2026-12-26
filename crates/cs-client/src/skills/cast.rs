@@ -149,11 +149,7 @@ impl Casts {
         let own = store.own();
         let mut ended = false;
         for cast in self.active.values_mut() {
-            if Some(cast.caster) != own
-                || !cast.main
-                || !matches!(cast.phase, Phase::Fire | Phase::Landed)
-                || !cast.action_locked(store, profile)
-            {
+            if !cast.own_action(own, store, profile) {
                 continue;
             }
             let Some(serial) = cast.cast_overlay.take() else {
@@ -171,6 +167,19 @@ impl Casts {
             ended = true;
         }
         ended
+    }
+
+    /// SKC-057 (Q-2319): the own main cast's `cast_action` plays where [`Self::end_own_action`] would end it.
+    pub(crate) fn own_action_playing(&self, store: &EntityStore, profile: &Profile) -> bool {
+        let own = store.own();
+        self.active
+            .values()
+            .any(|cast| cast.own_action(own, store, profile))
+    }
+
+    /// SKC-035 (Q-2319): auto-attack switching on empties the queue.
+    pub(crate) fn empty_queue(&mut self) {
+        self.queued = None;
     }
 
     pub(crate) fn preparing_main(&self, id: EntityId) -> bool {
@@ -1087,6 +1096,15 @@ struct Announcement {
 }
 
 impl Cast {
+    /// SKC-057: this is the own main cast past its fire, its `cast_action` holding the lock of
+    /// `skills.busy_through_action`.
+    fn own_action(&self, own: Option<EntityId>, store: &EntityStore, profile: &Profile) -> bool {
+        Some(self.caster) == own
+            && self.main
+            && matches!(self.phase, Phase::Fire | Phase::Landed)
+            && self.action_locked(store, profile)
+    }
+
     fn action_locked(&self, store: &EntityStore, profile: &Profile) -> bool {
         profile.bool("skills.busy_through_action") == Some(true)
             && self

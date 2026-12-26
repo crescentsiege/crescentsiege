@@ -636,6 +636,21 @@ impl Zone {
         self.default_home(player)
     }
 
+    /// REF-030 (capture replay): where `player` arrives in `zone` from elsewhere without a point, as
+    /// WLD-097's redirect places it in another zone: the zone's table source for the player's
+    /// nation, else its start, through the arrival check. `None` for a zone that is not available.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn zone_arrival_for_test(
+        &self,
+        zone: ZoneId,
+        player: &Resident,
+    ) -> Option<(Placement, ZoneHandle)> {
+        let (map, _) = self.respawn_zone(zone)?;
+        self.table_source(zone, player)
+            .and_then(|point| self.checked_arrival(point))
+            .or_else(|| self.checked_arrival(start(map)))
+    }
+
     pub(super) fn default_home(&self, player: &Resident) -> Option<(Placement, ZoneHandle)> {
         self.first_arrival(player, &self.simulation.respawn.sources)
     }

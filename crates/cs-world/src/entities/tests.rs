@@ -1224,6 +1224,7 @@ const ARMED: super::strike::OwnSwingFrame = super::strike::OwnSwingFrame {
     armed: true,
     attackable: true,
     command: None,
+    cut: false,
 };
 
 /// T-ENT-07 (ENT-060, Q-2289): standing with auto-attack on, the swing the interval starts is followed by another
@@ -1741,7 +1742,8 @@ fn t_ent_07_q_2289_movement_commands_start_moving_and_stopping_swings_but_not_du
 }
 
 /// ENT-060 (Q-2289): the repeats go on while the target is not attackable between intervals, and end when it is
-/// not attackable as the interval passes, or when auto-attack goes off; the swing playing then plays out.
+/// not attackable as the interval passes, or when the swings are no longer armed; without a cut (Q-2316) the swing
+/// playing then plays out.
 #[test]
 fn q_2289_repeats_end_with_auto_attack_or_an_unattackable_target_at_the_interval() {
     use super::strike::{OwnSwingChain, OwnSwingFrame};
@@ -1792,6 +1794,286 @@ fn q_2289_repeats_end_with_auto_attack_or_an_unattackable_target_at_the_interval
             "{case}: the next interval swing: {starts:?}"
         );
     }
+}
+
+/// One frame of [`cut_strike_frames`]: the own movement and the swings' frame.
+type CutFrame = (Mode, super::strike::OwnSwingFrame);
+
+/// What 40 frames of a sixteenth of a second give an own strike (ENT-060, Q-2319): the own standing swing of
+/// [`swinging_store`] (its interval 10 s, so the interval starts no second one) starts at frame 0, and an own `Hit`
+/// on the monster (3) leaving `hp` % arrives at frame 1, pending on that swing's `hit0`. `frame(n, store)` gives each
+/// frame's movement and swing frame, after the store advanced and before the swings. Returns each frame's impacts,
+/// strike sounds, and whether the strike still waited at its end.
+fn cut_strike_frames(
+    fixture: &Fixture,
+    store: &mut EntityStore,
+    hp: u8,
+    mut frame: impl FnMut(u32, &mut EntityStore) -> CutFrame,
+) -> (Vec<usize>, Vec<usize>, Vec<bool>) {
+    let mut runtime = fixture.runtime();
+    let mut chain = super::strike::OwnSwingChain::default();
+    let (mut impacts, mut sounds, mut pending) = (Vec::new(), Vec::new(), Vec::new());
+    for n in 0..40 {
+        let now = sixteenths(n);
+        store.advance(now, 1.0 / 16.0, |_| None);
+        let (mode, swing) = frame(n, store);
+        store.place_own(Vec3::ZERO, 0.0, mode, 1.0);
+        if n == 1 {
+            store
+                .attack(
+                    Attack {
+                        hp,
+                        ..attack(1, 3, Outcome::Hit)
+                    },
+                    now,
+                )
+                .unwrap();
+        }
+        store.update_own_swing(now, &mut chain, swing);
+        store.animate(1, &mut runtime, now, 1.0 / 16.0).unwrap();
+        impacts.push(store.drain_impacts().count());
+        sounds.push(
+            store
+                .drain_sounds()
+                .filter(|event| matches!(event, Event::Strike { .. }))
+                .count(),
+        );
+        pending.push(!store.pending.is_empty());
+    }
+    (impacts, sounds, pending)
+}
+
+/// The frame of the only impact in `impacts`.
+fn only_impact(impacts: &[usize]) -> usize {
+    assert_eq!(impacts.iter().sum::<usize>(), 1, "{impacts:?}");
+    impacts.iter().position(|&count| count > 0).unwrap()
+}
+
+/// The frame on which the uncut swing's `hit0` resolves the strike of [`cut_strike_frames`].
+fn uncut_hit0(fixture: &Fixture) -> usize {
+    let mut store = swinging_store(fixture, 10.0);
+    let (impacts, ..) = cut_strike_frames(fixture, &mut store, 43, |_, _| (Mode::Stopped, ARMED));
+    only_impact(&impacts)
+}
+
+/// The frame the cut strike's `entities.strike_wait` (1 s) after its arrival at frame 1 passes.
+const CUT_STRIKE_DEADLINE: usize = 17;
+
+/// The frame of [`cut_strike_frames`] that cuts the swing.
+const CUT_FRAME: u32 = 2;
+
+/// Auto-attack going off at [`CUT_FRAME`], and off after it.
+fn auto_attack_cut(n: u32) -> CutFrame {
+    use super::strike::OwnSwingFrame;
+    match n {
+        0..CUT_FRAME => (Mode::Stopped, ARMED),
+        _ => (
+            Mode::Stopped,
+            OwnSwingFrame {
+                armed: false,
+                cut: n == CUT_FRAME,
+                ..ARMED
+            },
+        ),
+    }
+}
+
+/// T-ENT-07 (ENT-060, ENT-061; Q-2316, Q-2319): auto-attack's cut and a command that starts the run (the target then
+/// out of reach, so no moving swing starts) both end the standing swing before its `hit0`, and its strike waits the
+/// same: no swing or skill action follows, so it shows nothing and resolves unseen at `strike_wait`; uncut, it
+/// resolves at the swing's `hit0`, which comes earlier.
+#[test]
+fn ent_060_q2316_a_pending_strike_resolves_as_when_a_movement_command_ends_the_swing() {
+    use super::strike::{OwnSwingFrame, SwingCommand};
+
+    let fixture = Fixture::new();
+    assert!(uncut_hit0(&fixture) < CUT_STRIKE_DEADLINE);
+    let mut resolved = Vec::new();
+    for cause in ["movement", "cut"] {
+        let mut store = swinging_store(&fixture, 10.0);
+        let (impacts, sounds, pending) = cut_strike_frames(&fixture, &mut store, 43, |n, store| {
+            if n == CUT_FRAME + 1 && cause == "movement" {
+                assert_eq!(own_swing(store), None, "the run ended the swing");
+            }
+            match cause {
+                "movement" if n >= CUT_FRAME => (
+                    Mode::Run,
+                    OwnSwingFrame {
+                        attackable: false,
+                        command: Some(SwingCommand {
+                            changed: n == CUT_FRAME,
+                        }),
+                        ..ARMED
+                    },
+                ),
+                _ => auto_attack_cut(n),
+            }
+        });
+        assert_eq!(impacts.iter().sum::<usize>(), 0, "{cause}: {impacts:?}");
+        assert_eq!(sounds.iter().sum::<usize>(), 0, "{cause}: {sounds:?}");
+        resolved.push(pending.iter().skip(2).position(|&waits| !waits).unwrap() + 2);
+    }
+    assert_eq!(
+        resolved, [CUT_STRIKE_DEADLINE; 2],
+        "the cut resolves it as the movement command does"
+    );
+}
+
+/// T-ENT-07 (ENT-060; Q-2319): a cut swing's pending strike resolves, and shows, at the `hit0` of the own entity's
+/// next swing: a stop command's standing swing two frames after auto-attack's cut, or the moving swing that the
+/// command which starts the run, and so cuts the standing swing, starts on that frame.
+#[test]
+fn q2319_a_cut_swings_strike_resolves_at_the_next_swings_hit0() {
+    use super::strike::{OwnSwingFrame, SwingCommand};
+
+    let fixture = Fixture::new();
+    let hit0 = uncut_hit0(&fixture);
+    for (cause, started) in [("cut", CUT_FRAME + 2), ("movement", CUT_FRAME)] {
+        let mut store = swinging_store(&fixture, 10.0);
+        let mut serials = Vec::new();
+        let (impacts, sounds, _) = cut_strike_frames(&fixture, &mut store, 43, |n, store| {
+            serials.push(own_swing(store).map(|swing| swing.2));
+            match cause {
+                "cut" if n == started => (
+                    Mode::Stopped,
+                    OwnSwingFrame {
+                        command: Some(SwingCommand { changed: false }),
+                        ..ARMED
+                    },
+                ),
+                "cut" => (
+                    Mode::Stopped,
+                    OwnSwingFrame {
+                        cut: n == CUT_FRAME,
+                        ..ARMED
+                    },
+                ),
+                _ if n >= CUT_FRAME => (
+                    Mode::Run,
+                    OwnSwingFrame {
+                        command: Some(SwingCommand {
+                            changed: n == CUT_FRAME,
+                        }),
+                        ..ARMED
+                    },
+                ),
+                _ => (Mode::Stopped, ARMED),
+            }
+        });
+        let first = serials[1];
+        let next = serials[started as usize + 1];
+        assert!(
+            next.is_some() && next != first,
+            "{cause}: a new swing plays: {serials:?}"
+        );
+        assert_eq!(
+            only_impact(&impacts),
+            hit0 + started as usize,
+            "{cause}: at the new swing's hit0"
+        );
+        assert_eq!(sounds.iter().sum::<usize>(), 1, "{cause}: it shows");
+    }
+}
+
+/// T-ENT-07 (ENT-060; Q-2319): a cut swing's pending strike resolves, and shows, at the `hit0` of the own entity's
+/// next skill action, started two frames after auto-attack's cut.
+#[test]
+fn q2319_a_cut_swings_strike_resolves_at_the_next_skill_actions_hit0() {
+    let fixture = Fixture::new();
+    let hit0 = uncut_hit0(&fixture);
+    let mut store = swinging_store(&fixture, 10.0);
+    store.bindings = Bindings::for_test(vec![
+        binding(AnimationKind::Player, "attack", "none", &[2]),
+        binding(AnimationKind::Player, "skill_strike", "none", &[2]),
+    ]);
+    let started = CUT_FRAME + 2;
+    let (mut action, mut hit_ahead) = (None, Vec::new());
+    let (impacts, sounds, _) = cut_strike_frames(&fixture, &mut store, 43, |n, store| {
+        if n == started {
+            action = store.play_skill_action(1, Some("skill_strike"), None, None, sixteenths(n));
+        }
+        hit_ahead.push(action.is_some_and(|serial| store.skill_hit_pending(1, serial)));
+        auto_attack_cut(n)
+    });
+    // The frame whose animation fired the action's hit0: its hit is ahead before it and not after it.
+    let fired = hit_ahead
+        .iter()
+        .skip(started as usize)
+        .position(|&ahead| !ahead)
+        .unwrap()
+        + started as usize
+        - 1;
+    assert!(
+        fired < CUT_STRIKE_DEADLINE && fired >= hit0 + started as usize,
+        "{hit_ahead:?}"
+    );
+    assert_eq!(only_impact(&impacts), fired, "at the skill action's hit0");
+    assert_eq!(sounds.iter().sum::<usize>(), 1, "it shows");
+}
+
+/// T-ENT-07 (ENT-060, ENT-062; Q-2319): with no own swing or skill action after auto-attack's cut, the cut swing's
+/// strike waits until `strike_wait` has passed since its arrival and then resolves without presentation, as a `miss`:
+/// no impact, no strike sound; a later swing's `hit0` takes up nothing.
+#[test]
+fn q2319_a_cut_swings_strike_with_no_later_hit0_resolves_unseen_at_strike_wait() {
+    use super::strike::{OwnSwingFrame, SwingCommand};
+
+    let fixture = Fixture::new();
+    let mut store = swinging_store(&fixture, 10.0);
+    let (impacts, sounds, pending) = cut_strike_frames(&fixture, &mut store, 43, |n, _| {
+        if n == CUT_STRIKE_DEADLINE as u32 + 1 {
+            // A swing after the deadline finds no strike to take up.
+            (
+                Mode::Stopped,
+                OwnSwingFrame {
+                    command: Some(SwingCommand { changed: false }),
+                    ..ARMED
+                },
+            )
+        } else {
+            auto_attack_cut(n)
+        }
+    });
+    assert!(
+        pending[1..CUT_STRIKE_DEADLINE].iter().all(|&waits| waits),
+        "{pending:?}"
+    );
+    assert!(!pending[CUT_STRIKE_DEADLINE], "resolved at strike_wait");
+    assert_eq!(impacts.iter().sum::<usize>(), 0, "{impacts:?}");
+    assert_eq!(sounds.iter().sum::<usize>(), 0, "{sounds:?}");
+    assert_eq!(
+        store.get(3).unwrap().anim.last_strike,
+        Some(sixteenths(CUT_STRIKE_DEADLINE as u32)),
+        "it resolved, unseen"
+    );
+}
+
+/// T-ENT-07 (ENT-060, ENT-070; Q-2319): a cut swing's killing strike (0 % left) holds the reported death until it
+/// resolves unseen at `strike_wait`; then the target dies, with no blow shown.
+#[test]
+fn q2319_a_cut_killing_strike_still_lets_its_target_die() {
+    let fixture = Fixture::new();
+    let mut store = swinging_store(&fixture, 10.0);
+    let mut lives = Vec::new();
+    let (impacts, sounds, _) = cut_strike_frames(&fixture, &mut store, 0, |n, store| {
+        if n == CUT_FRAME + 1 {
+            store.death(3, sixteenths(n));
+        }
+        lives.push(store.get(3).map(|target| target.life));
+        auto_attack_cut(n)
+    });
+    assert!(
+        lives[CUT_FRAME as usize + 2..CUT_STRIKE_DEADLINE]
+            .iter()
+            .all(|&life| life == Some(Life::Doomed)),
+        "the death waits on the strike: {lives:?}"
+    );
+    assert!(
+        matches!(lives[CUT_STRIKE_DEADLINE], Some(Life::Dying)),
+        "the target dies once it resolved: {lives:?}"
+    );
+    assert_eq!(impacts.iter().sum::<usize>(), 0, "{impacts:?}");
+    assert_eq!(sounds.iter().sum::<usize>(), 0, "{sounds:?}");
 }
 
 #[test]

@@ -1303,3 +1303,52 @@ async fn wld_013_sks_057_a_speed_factor_set_under_a_slow_combines_with_it_at_onc
     assert_eq!(seq, 9);
     a.server.shutdown().await.unwrap();
 }
+
+/// SKS-059, SKS-053: a skill ends the target's `damage` statuses only when it takes hp. A heal
+/// (skill 127) that raises the hurt owner's hp and a spell that takes only mp (128) leave them
+/// held: the next update the owner gets is the status landed after them. A spell that takes hp
+/// (126, 14 hp) ends them, and its observers see the hp it left.
+#[tokio::test]
+async fn sks_059_053_a_skill_ends_damage_statuses_only_when_it_takes_hp() {
+    let _timed = Timed::start("sks_059_skill_hp");
+    let mut a = Arena::start(1, false, false).await;
+    let owner = a.owner;
+    // A monster strike of 10 hp first, so the heal raises the owner's hp.
+    a.command(Command::Strike {
+        attacker: a.npc,
+        target: owner,
+    })
+    .await;
+    let damage = own_status(&mut a.caster, 117, owner).await;
+    let peer = a.peer;
+    // The observer's own `SkillEffect` of `skill` on the owner, skipping the owner's casts.
+    let hit = async |bot: &mut Bot, skill: u32| {
+        bot.skill_cast(request(skill, Some(owner), None)).unwrap();
+        world_message(bot, |message| {
+            matches!(message, ServerMessage::SkillEffect(effect)
+                if effect.skill == skill && effect.caster == Some(peer))
+            .then_some(())
+        })
+        .await;
+    };
+    hit(&mut a.observer, 127).await;
+    hit(&mut a.observer, 128).await;
+    // The owner is sent the observer's casts, and no status removal.
+    zone_barrier(
+        &mut a.caster,
+        a.npc,
+        |message| matches!(message, ServerMessage::StatusUpdate(update) if !update.removed.is_empty()),
+    )
+    .await;
+    let later = own_status(&mut a.caster, 118, owner).await;
+    assert_ne!(later.instance, damage.instance);
+    hit(&mut a.observer, 126).await;
+    assert_eq!(status_update(&mut a.caster).await.removed, [damage.instance]);
+    // The strike's 90 % came first; the spell leaves 86 %.
+    world_message(&mut a.observer, |message| {
+        matches!(message, ServerMessage::EntityState(state) if state.id == owner && state.hp_pct == 86)
+            .then_some(())
+    })
+    .await;
+    a.server.shutdown().await.unwrap();
+}

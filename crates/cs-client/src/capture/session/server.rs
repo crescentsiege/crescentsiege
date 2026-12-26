@@ -1116,26 +1116,28 @@ impl Embedded {
                 heading: facing,
             } => {
                 let zone = zone_id(server.content(), zone)?;
-                let start = &server
-                    .content()
-                    .hosted_zones
-                    .get(&zone)
-                    .ok_or("missing replay destination zone")?
-                    .data
-                    .start;
-                let angle = facing.map_or_else(
-                    || {
-                        if position.is_some() {
-                            heading
-                        } else {
-                            start.heading
-                        }
-                    },
-                    radians,
-                );
-                server
-                    .place_character_for_test(player, zone, position.unwrap_or(start.position), angle)
-                    .await?;
+                if !server.content().hosted_zones.contains_key(&zone) {
+                    return Err("missing replay destination zone".into());
+                }
+                match position {
+                    Some(position) => {
+                        server
+                            .place_character_for_test(
+                                player,
+                                zone,
+                                *position,
+                                facing.map_or(heading, radians),
+                            )
+                            .await?;
+                    }
+                    // REF-030: without a position it lands where the zone's own arrival rule puts the character's
+                    // nation, facing the arrival's heading unless the event gives one.
+                    None => {
+                        server
+                            .arrive_character_for_test(player, zone, facing.map(radians))
+                            .await?;
+                    }
+                }
             }
             Event::ReleaseNpc { entity } => server.release_npc_for_test(world, zone, lookup(entity)?).await?,
             Event::RemoteEmote { entity, emote } => {

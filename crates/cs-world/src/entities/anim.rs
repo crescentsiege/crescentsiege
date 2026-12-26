@@ -619,6 +619,36 @@ impl State {
         }
     }
 
+    /// ENT-060: ends the own entity's playing swing, on either controller and its closing included (the upper body
+    /// clears with its overlay), as a command that changes the movement state does (Q-2289). With `reaction`,
+    /// auto-attack's cut also ends an own reaction on the upper body, over the swing or in its place (Q-2316).
+    /// Returns the ended swing's serial, whose pending strike the caller leaves to the next `hit0` (Q-2319).
+    pub(super) fn cut_own_swing(&mut self, reaction: bool) -> Option<u64> {
+        let swing = self.swing_serial();
+        if swing.is_some()
+            || reaction
+                && self
+                    .overlay
+                    .as_ref()
+                    .is_some_and(|overlay| overlay.upper && overlay.struck_at.is_some())
+        {
+            self.overlay = None;
+        }
+        if reaction {
+            self.reaction = None;
+        }
+        swing
+    }
+
+    /// The serial of the overlay when it is a swing (`attack` or `attack_moving`), whether or not starting or ending a
+    /// movement ends it this frame (ENT-050).
+    pub(super) fn swing_serial(&self) -> Option<u64> {
+        self.overlay
+            .as_ref()
+            .filter(|overlay| matches!(overlay.request.name.as_ref(), "attack" | "attack_moving"))
+            .map(|overlay| overlay.serial)
+    }
+
     /// ENT-060 (Q-2292): whether the overlay is a reaction on the own entity that started at `now`.
     pub(super) fn struck_at(&self, now: f64) -> bool {
         self.overlay
@@ -1287,6 +1317,7 @@ impl Entity {
                 if event.event.kind == EventKind::Hit0 && !overlay.hit {
                     overlay.hit = true;
                     step.hit = Some(overlay.serial);
+                    step.hit_action = overlay.request.attack || overlay.request.cast;
                     step.melee_target = overlay.request.melee_target.take();
                     if step.melee_target.is_some() {
                         self.anim.skill_strike_hit = Some(overlay.serial);
@@ -1407,6 +1438,8 @@ pub(super) struct AnimationFrame {
 #[derive(Debug, Default)]
 pub(super) struct AnimationStep {
     pub hit: Option<u64>,
+    /// The overlay that fired `hit` is a swing or a skill action (ENT-060: a cut swing's strike waits for one).
+    pub hit_action: bool,
     pub melee_target: Option<super::EntityId>,
     pub death_ended: bool,
 }

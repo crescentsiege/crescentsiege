@@ -1720,6 +1720,63 @@ fn zone_change(zone: u16) -> Event {
     }
 }
 
+/// Zone 2's arrival table (SVD-030): an area for each nation, nation 1's with its own heading.
+const NATION_ARRIVALS: [(&str, &str); 1] = [(
+    "tables/respawn_points.toml",
+    "[[row]]\nid = 1\nzone = 2\nnation = 1\narea = [40, 40, 42, 42]\nheading = 0.5\n\
+     [[row]]\nid = 2\nzone = 2\nnation = 2\narea = [60, 60, 62, 62]\n",
+)];
+
+/// REF-030: a `zone_change` without a position lands the character where the zone's own arrival rule puts its nation
+/// (each nation in its own area of zone 2's arrival table, not at the zone's start, (16, 16)), facing the arrival's
+/// heading unless the event gives one; with a position it lands there.
+#[test]
+fn ref_030_q_nation_arrival_zone_change_lands_in_the_nations_area() {
+    let temp = tempfile::tempdir().unwrap();
+    let lands = |name: &str, nation: u8, position: Option<[f32; 3]>, heading: Option<f32>| {
+        let start = format!("[session.start]\n{CHARACTER}nation = {nation}\n");
+        let root = temp.path().join(name);
+        let release = release_roles(
+            &root.join("content"),
+            (None, "per_level"),
+            &NATION_ARRIVALS,
+            &[],
+            &BTreeMap::from([("tables/respawn_points.cstbl", cs_pack_core::Role::Server)]),
+        );
+        let local = replay_release(&root, &start, &release).unwrap();
+        let mut own = Own::enter(&local);
+        let event = Event::ZoneChange {
+            zone: Zone::Row(2),
+            position,
+            heading,
+        };
+        own.fire(&local, event).unwrap();
+        let change = own.receives(&local, "the zone change", |message| match message {
+            ServerMessage::ZoneChange(change) => Some((change.zone, change.position, change.heading)),
+            _ => None,
+        });
+        local.shutdown().unwrap();
+        change
+    };
+    let within =
+        |[x, _, z]: [f32; 3], low: f32| (low..=low + 2.0).contains(&x) && (low..=low + 2.0).contains(&z);
+    let (zone, at, heading) = lands("first", 1, None, None);
+    assert!(
+        zone == 2 && within(at, 40.0),
+        "nation 1 lands at {at:?} in zone {zone}"
+    );
+    assert!((heading - 0.5).abs() < 1e-6, "{heading}");
+    let (zone, at, _) = lands("second", 2, None, Some(90.0));
+    assert!(
+        zone == 2 && within(at, 60.0),
+        "nation 2 lands at {at:?} in zone {zone}"
+    );
+    let (_, _, heading) = lands("turned", 1, None, Some(90.0));
+    assert!((heading - std::f32::consts::FRAC_PI_2).abs() < 1e-5, "{heading}");
+    let (zone, [x, _, z], _) = lands("placed", 2, Some([30.0, 0.0, 30.0]), None);
+    assert_eq!((zone, x, z), (2, 30.0, 30.0));
+}
+
 /// Q-1731: a `war_open` without `war` opens the profile's war holding the next `zone_change` zone, else the profile's
 /// only nation war; it opens the war's own zones.
 #[test]

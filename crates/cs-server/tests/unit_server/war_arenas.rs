@@ -840,3 +840,86 @@ async fn war_084_085_sks_032_match_opponents_are_skill_enemies_and_spectators_ha
     drop((a_bot, b_bot, viewer));
     world.end().await;
 }
+
+/// WAR-084: a spectator may not strike, an NPC included. Its auto-attack at an attackable NPC of
+/// another nation, placed on the spectator's own spot in the stands, deals nothing, while a
+/// fighter's auto-attack at the same NPC kills it.
+#[tokio::test]
+async fn war_084_a_spectators_auto_attack_at_an_npc_deals_nothing() {
+    use p::{ArenaOp, WkcCode::Ok};
+    let _timed = Timed::start("war_084_spectator_npc");
+    // Template 8: a nation-2 NPC, which players of nation 1 may strike.
+    let content = content(true, 1)
+        .templates("[[row]]\nid=7\nkind='npc'\n[[row]]\nid=8\nnation=2\n")
+        .combat("[[row]]\nid=7\nhp_max=20\nfeature='arenas'\n[[row]]\nid=8\nhp_max=20\n");
+    let world = World::start_restartable(content, |config| {
+        config.limits.rate_war_burst = 100;
+    })
+    .await;
+    let a = world.player(Seed::new("Alice").at(4.0, 4.0).money(10)).await;
+    let b = world.player(Seed::new("Bobby").at(4.0, 4.0).money(10)).await;
+    let c = world.player(Seed::new("Cecil").at(4.0, 4.0).money(10)).await;
+    let (mut a_bot, a_entity, entry) = world.join("Alice", a).await;
+    let (mut b_bot, b_entity, _) = world.join("Bobby", b).await;
+    let (mut viewer, viewer_entity, _) = world.join("Cecil", c).await;
+    let npc = entry.npcs().find(|npc| npc.template == 7).unwrap().id;
+    open_arena(&mut a_bot, npc).await;
+    let room = create_arena(&mut a_bot, npc, Ok).await.unwrap();
+    open_arena(&mut b_bot, npc).await;
+    joined(&mut b_bot, npc, room).await;
+    ready(&mut a_bot, &mut b_bot).await;
+    open_arena(&mut viewer, npc).await;
+    let stands = move_on_result(
+        &mut viewer,
+        2,
+        |bot| request_join(bot, npc, room, true, "key"),
+        |m| match m {
+            S::ArenaResult(reply) => {
+                assert_eq!((reply.op, reply.code), (ArenaOp::Spectate, Ok));
+                true
+            }
+            _ => false,
+        },
+    )
+    .await;
+    enter_team(&mut viewer, viewer_entity, 0, Some(7)).await;
+    let field = start_match(&mut a_bot).await;
+    arena_move(&mut b_bot, 2).await;
+    tokio::join!(
+        enter_team(&mut a_bot, a_entity, 2, Some(7)),
+        enter_team(&mut b_bot, b_entity, 6, Some(7))
+    );
+    let combat = async |command: CombatTestCommand| {
+        timeout(WATCHDOG, world.server().test_combat(WORLD, 2, command))
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    // The stadium zone has no spawns of its own: a copy of template 8 on the spectator.
+    let CombatTestReply::Spawned(enemy) = combat(CombatTestCommand::SpawnCopy {
+        template: 8,
+        at: stands.position,
+    })
+    .await
+    else {
+        unreachable!()
+    };
+    viewer.attack_start(enemy).unwrap();
+    let seen = ticks(&world, &mut viewer, viewer_entity, 10).await;
+    assert!(
+        !seen.iter().any(|m| matches!(m, S::AttackResult(_) | S::Death(_))),
+        "{seen:?}"
+    );
+
+    // The same NPC on the fighter's spot: its auto-attack kills it.
+    combat(CombatTestCommand::MoveNpc(enemy, field.position)).await;
+    a_bot.attack_start(enemy).unwrap();
+    ticking(
+        &world,
+        &mut a_bot,
+        |m| matches!(m, S::Death(death) if death.id == enemy),
+    )
+    .await;
+    drop((a_bot, b_bot, viewer));
+    world.end().await;
+}
