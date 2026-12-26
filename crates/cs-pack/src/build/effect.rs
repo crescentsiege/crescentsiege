@@ -338,7 +338,8 @@ fn billboard(t: &mut Table<'_, '_>) -> Parsed<BillboardPart> {
         flags: bit(t.flag("on_ground", false)?, 0),
         width: t.number("width", SIZE)?,
         height: t.number("height", SIZE)?,
-        camera_pull: t.number("camera_pull", SIZE)?,
+        // Q-2314: a negative pull moves the quad away from the camera.
+        camera_pull: t.number("camera_pull", MOTION)?,
         grow: t.vector("grow", [0.0; 2], MOTION)?,
         grow_acceleration: t.vector("grow_acceleration", [0.0; 2], MOTION)?,
         orientation,

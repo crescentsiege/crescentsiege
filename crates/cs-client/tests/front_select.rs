@@ -908,7 +908,8 @@ impl Driver {
 }
 
 // GST-100A: with `front.select.form = "corners"` the select window covers the viewport and its buttons are placed one
-// by one: `delete` centred with its top at 20; `exit` centred 10 px above the bottom, `back` 55 px above it; `left`
+// by one, each as high as its layout draws it (36 px here): `delete` centred with its top at 20; `exit` centred 10 px
+// above the bottom, `back` with its bottom 10 px above `exit`'s top (Q-2313: 56 px above the bottom here); `left`
 // and `right` on `exit`'s row beside it: `left` ends W ÷ 40 px before `exit`'s left edge and `right` starts W ÷ 40 px
 // after its right edge (26 px at 1024, 40 at 1600; Q-2276).
 #[test]
@@ -924,7 +925,7 @@ fn gst_100a_the_older_select_window_covers_the_viewport_and_places_its_buttons()
         for (button, rect) in [
             ("delete", [centre, 20, centre + 80, 56]),
             ("exit", [centre, height - 46, centre + 80, height - 10]),
-            ("back", [centre, height - 91, centre + 80, height - 55]),
+            ("back", [centre, height - 92, centre + 80, height - 56]),
             (
                 "left",
                 [centre - margin - 80, height - 46, centre - margin, height - 10],

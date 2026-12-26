@@ -262,16 +262,14 @@ fn billboard(b: &BillboardPart) -> Result<(), csb::Error> {
     floats(
         PART,
         0.0..=1000.0,
-        &[
-            ("width", &[b.width]),
-            ("height", &[b.height]),
-            ("camera_pull", &[b.camera_pull]),
-        ],
+        &[("width", &[b.width]), ("height", &[b.height])],
     )?;
+    // Q-2314: a negative `camera_pull` moves the quad away from the camera.
     floats(
         PART,
         -1000.0..=1000.0,
         &[
+            ("camera_pull", &[b.camera_pull]),
             ("grow", &b.grow),
             ("grow_acceleration", &b.grow_acceleration),
             ("turn_rate", &[b.turn_rate]),

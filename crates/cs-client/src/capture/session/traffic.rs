@@ -2,7 +2,7 @@
 
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -15,7 +15,11 @@ use crate::{
         session::{SessionError, SessionEvent, SessionPort},
     },
     net::NetSessionPort,
-    session::{m10, m11, m13, messages::ClientMessage as WorldRequest, war},
+    session::{
+        m10, m11, m13,
+        messages::{ClientMessage as WorldRequest, EntityId},
+        war,
+    },
 };
 
 use super::{
@@ -127,6 +131,8 @@ pub(super) struct Link {
     pub entry_scene: EntryScene,
     /// Q-2305 (REF-020A): from a `die { hp = "kept" }`, the HP the client is not told.
     pub kept_hp: KeptHp,
+    /// Q-2312 (REF-020A): the placed players with no position, whom the client is never shown.
+    pub hidden: HiddenPlayers,
     /// Q-2023: the embedded server's virtual clock; `None` for a server on real time.
     pub pump: Option<Rc<dyn Pump>>,
     /// The roles whose connection the client asked for and has not yet seen open or fail (login, world).
@@ -156,6 +162,7 @@ impl Link {
             held: HeldWatch::default(),
             entry_scene: EntryScene::default(),
             kept_hp: KeptHp::default(),
+            hidden: HiddenPlayers::default(),
             pump: None,
             connecting: (false, false),
             marked: None,
@@ -452,8 +459,9 @@ impl Link {
         }
     }
 
-    /// What the client gets of `event`, which the port delivered: nothing for the server clock's marker (Q-2023) or
-    /// an entry `StoryScene` held back (Q-2212), which are not the session's traffic; else the event, observed.
+    /// What the client gets of `event`, which the port delivered: nothing for the server clock's marker (Q-2023), an
+    /// entry `StoryScene` held back (Q-2212), which are not the session's traffic, or a message that would show a
+    /// placed player with no position (Q-2312); else the event, observed.
     pub(super) fn admit(&mut self, event: SessionEvent) -> Option<SessionEvent> {
         // Q-2023: the server clock's marker is the replay's, not the session's traffic.
         if let SessionEvent::WorldMessage(crate::session::messages::ServerMessage::NoticeLines { lines }) =
@@ -464,7 +472,7 @@ impl Link {
             self.marked = Some(line.clone());
             return None;
         }
-        if self.entry_scene.holds(&event, self.t) {
+        if self.entry_scene.holds(&event, self.t) || self.hidden.hides(&event) {
             return None;
         }
         let event = self.kept_hp.admit(event, self.t);
@@ -663,6 +671,65 @@ impl KeptHp {
     }
 }
 
+/// Q-2312 (REF-020A): a `player` placement with no position stands out of the replay's view, and the capture's client
+/// is never shown it, wherever the character stands: for the whole run, no message that shows or describes its entity
+/// in the world ([`shown_entities`]) reaches the client, even where the server sends one because the character stands
+/// at the zone's start point with it. The lines it sends (a notice, whisper or chat naming it as the sender) reach the
+/// client as sent.
+#[derive(Debug, Default)]
+pub(super) struct HiddenPlayers(BTreeSet<EntityId>);
+
+impl HiddenPlayers {
+    /// Hides the placed players whose entities are `ids`.
+    pub fn new(ids: impl IntoIterator<Item = EntityId>) -> Self {
+        Self(ids.into_iter().collect())
+    }
+
+    /// Whether `event` would show the client one of the hidden players.
+    fn hides(&self, event: &SessionEvent) -> bool {
+        let SessionEvent::WorldMessage(message) = event else {
+            return false;
+        };
+        !self.0.is_empty()
+            && shown_entities(message)
+                .into_iter()
+                .flatten()
+                .any(|id| self.0.contains(&id))
+    }
+}
+
+/// Q-2312: the entities a world message shows or describes in the world: an entity's spawn and its leaving, its moves,
+/// state, standing, looks, name, level, class, social tag, statuses and stall sign, what it does (an action, an
+/// effect, a cast, a hit) or has done to it (a hit, its HP, its death). The target of an action or cast and a death's
+/// killer are not shown by it, and a line (chat, a notice, a trade request) shows no entity, whoever sent it.
+fn shown_entities(message: &crate::session::messages::ServerMessage) -> [Option<EntityId>; 2] {
+    use crate::session::messages::ServerMessage::*;
+    match *message {
+        EntitySpawn { id, .. }
+        | EntityDespawn { id, .. }
+        | EntityMove { id, .. }
+        | EntityState { id, .. }
+        | EntityStanding { id, .. }
+        | EventEffect { id, .. }
+        | LevelChange { id, .. }
+        | EntityLooks { id, .. }
+        | ExperienceBonus { id, .. }
+        | Death { id, .. }
+        | TargetHp { id, .. }
+        | EntityStatuses { id, .. }
+        | ClassChanged { id, .. }
+        | EntitySocial { id, .. }
+        | EntityName { id, .. }
+        | StallSign { owner: id, .. }
+        | EntityAction { id, .. }
+        | SkillCastStart { caster: id, .. }
+        | SkillFire { caster: id, .. }
+        | SkillInterrupted { caster: id, .. } => [Some(id), None],
+        AttackResult { attacker, target, .. } => [Some(attacker), Some(target)],
+        _ => [None, None],
+    }
+}
+
 pub(super) fn gate(message: &str) -> bool {
     matches!(
         message,
@@ -765,6 +832,36 @@ impl SessionPort for Port {
     }
 }
 
+/// A player's `EntitySpawn` as the replay's client gets it: entity `id`, called `name`, standing at `position`.
+#[cfg(test)]
+pub(super) fn player_spawn(id: EntityId, name: &str, position: [f32; 3]) -> SessionEvent {
+    use crate::session::messages::{EntityKind, ServerMessage, SpawnPlayer};
+    SessionEvent::WorldMessage(ServerMessage::EntitySpawn {
+        id,
+        kind: EntityKind::Player,
+        template: 0,
+        name: name.into(),
+        position,
+        heading: 0.0,
+        nation: 1,
+        level: 1,
+        hp_pct: 100,
+        state: 0,
+        appearance: vec![],
+        equipment: vec![],
+        zone_object: None,
+        form: None,
+        player: Some(SpawnPlayer { race: 1, class: 1 }),
+        wear: None,
+        social: None,
+        standing: None,
+        companion: None,
+        reach_radius: None,
+        arrival: None,
+        npc_type: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -775,6 +872,156 @@ mod tests {
             npc::{QuestRecord, QuestStatus, QuestUpdateReason},
         },
     };
+
+    /// A link whose client has not connected, for the tests of what it lets through.
+    fn unconnected_link() -> Connection {
+        Link::new(
+            NetSessionPort::new(realm_tls(&[[7; 32]], false, "127.0.0.1").unwrap()).unwrap(),
+            false,
+        )
+    }
+
+    /// Q-2312 (REF-020A): a placed player with no position is never shown to the client, though the server shows it
+    /// where the character stands with it on the zone's start point: its spawn, and every later message that shows
+    /// or describes its entity (a move, its state, looks, name, an action, a hit on it, its leaving, a spawn again
+    /// later in the run), is kept from the client and not observed. A player placed with a position, the character's
+    /// own messages and a death the hidden player caused reach the client as sent; with no player hidden, the hidden
+    /// player's spawn reaches the client too.
+    #[test]
+    fn ref_020a_q2312_a_positionless_player_is_never_shown_to_the_client() {
+        use crate::session::messages::{DespawnReason, MoveMode};
+        let (own, hidden, placed) = (7, 41, 42);
+        let start = [7.0, 0.25, 7.0];
+        let world = |message| SessionEvent::WorldMessage(message);
+        let shows_hidden = || {
+            vec![
+                player_spawn(hidden, "Replay Hidden", start),
+                world(ServerMessage::EntityMove {
+                    id: hidden,
+                    tick: 3,
+                    position: [8.0, 0.25, 7.0],
+                    heading: 0.0,
+                    mode: MoveMode::Walk,
+                    speed: None,
+                }),
+                world(ServerMessage::EntityState {
+                    id: hidden,
+                    hp_pct: 90,
+                    state: 0,
+                }),
+                world(ServerMessage::EntityLooks {
+                    id: hidden,
+                    appearance: vec![1],
+                    equipment: vec![],
+                    form: 0,
+                    wear: None,
+                }),
+                world(ServerMessage::EntityName {
+                    id: hidden,
+                    name: "Replay Hidden".into(),
+                }),
+                world(ServerMessage::EntityAction {
+                    id: hidden,
+                    action: 1,
+                    target: Some(own),
+                }),
+                world(ServerMessage::AttackResult {
+                    attacker: own,
+                    target: hidden,
+                    result: crate::session::messages::AttackOutcome::Hit,
+                    damage: 3,
+                    target_hp_pct: 90,
+                    kind: None,
+                }),
+                world(ServerMessage::EntityDespawn {
+                    id: hidden,
+                    reason: DespawnReason::OutOfRange,
+                }),
+            ]
+        };
+        let shown = || {
+            vec![
+                player_spawn(placed, "Placed Player", [8.0, 0.25, 7.0]),
+                world(ServerMessage::EntityMove {
+                    id: placed,
+                    tick: 3,
+                    position: [9.0, 0.25, 7.0],
+                    heading: 0.0,
+                    mode: MoveMode::Run,
+                    speed: None,
+                }),
+                world(ServerMessage::EntityAction {
+                    id: own,
+                    action: 1,
+                    target: Some(placed),
+                }),
+                world(ServerMessage::Death {
+                    id: own,
+                    killer: Some(hidden),
+                }),
+            ]
+        };
+        let link = unconnected_link();
+        let mut link = link.borrow_mut();
+        link.hidden = HiddenPlayers::new([hidden]);
+        link.start();
+        for t in [0.0, 30.0] {
+            link.time(t);
+            for event in shows_hidden() {
+                assert_eq!(link.admit(event.clone()), None, "at {t} s: {event:?}");
+            }
+            for event in shown() {
+                assert_eq!(link.admit(event.clone()), Some(event), "at {t} s");
+            }
+        }
+        assert_eq!(
+            link.next_message("EntitySpawn").get("EntitySpawn"),
+            Some(&3),
+            "only the placed player's spawns were observed, and the next is the third"
+        );
+        // With no player hidden, the server's spawn of the player on the start point reaches the client.
+        let link = unconnected_link();
+        let spawn = player_spawn(hidden, "Replay Hidden", start);
+        assert_eq!(link.borrow_mut().admit(spawn.clone()), Some(spawn));
+    }
+
+    /// Q-2312 (REF-020A): a hidden placed player still sends lines: a notice naming it as the sender, its whisper and
+    /// its chat (which carry its entity) reach the client as sent, with its name.
+    #[test]
+    fn ref_020a_q2312_a_hidden_players_lines_reach_the_client() {
+        use crate::session::messages::ChatChannel;
+        let hidden = 41;
+        let world = |message| SessionEvent::WorldMessage(message);
+        let chat = |channel| {
+            world(ServerMessage::ChatReceive {
+                channel,
+                from_id: Some(hidden),
+                from: "Replay Hidden".into(),
+                text: "A line".into(),
+                sender: None,
+                to: None,
+            })
+        };
+        let lines = [
+            world(ServerMessage::Notice {
+                kind: "top".into(),
+                text: None,
+                args: vec![],
+                literal: Some("A notice".into()),
+                from: Some("Replay Hidden".into()),
+            }),
+            chat(ChatChannel::Whisper),
+            chat(ChatChannel::Say),
+        ];
+        let link = unconnected_link();
+        let mut link = link.borrow_mut();
+        link.hidden = HiddenPlayers::new([hidden]);
+        link.start();
+        link.time(1.0);
+        for line in lines {
+            assert_eq!(link.admit(line.clone()), Some(line));
+        }
+    }
 
     /// Q-2305 (REF-020A): from a `die { hp = "kept" }` to the character's `Respawn`, a `SelfStats` that would tell the
     /// client an HP of 0 reaches it with the HP it was told last, its other fields as sent, and is noted; `Death`

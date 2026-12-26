@@ -68,7 +68,7 @@ use super::{
     server::{Embedded, EventContext, InvitePacing, Placed, ZoneObject},
     setup::{self, Event, PlacementKind, SelectedWindow, TimedEvent},
     start::{Camera, Equipment, Hotkey, Slot, Start, WeatherChange, Zone, clockwise_radians},
-    traffic::{self, Connection, Deadline, EntryScene, Link, Port},
+    traffic::{self, Connection, Deadline, EntryScene, HiddenPlayers, Link, Port},
 };
 
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -219,6 +219,10 @@ impl<'a> Live<'a> {
                 matches!(target, Target::External(_)),
                 start.character.first_session,
             );
+        }
+        // Q-2312 (REF-020A): the placed players with no position stand out of view: the client is never shown them.
+        if let Target::Embedded(server) = target {
+            link.borrow_mut().hidden = HiddenPlayers::new(server.hidden_players.iter().copied());
         }
         let mut options = FrontOptions {
             viewport,

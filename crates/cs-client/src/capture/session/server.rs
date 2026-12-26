@@ -2,7 +2,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs,
     path::{Path, PathBuf},
@@ -68,6 +68,9 @@ pub(super) struct Embedded {
     /// The replay zone's ground, where a setup has placements or a party to place (REF-020A, Q-2236).
     zone_ground: Option<ZoneGround>,
     pub players: BTreeMap<String, PlayerBot>,
+    /// Q-2312 (REF-020A): the entities of the placed players with no position, whom the replay's client is never
+    /// shown.
+    pub hidden_players: BTreeSet<EntityId>,
     /// REF-020A: the placed party members' IDs, in the setup's placement order, seeded members last.
     party_members: Vec<String>,
     /// Q-1890 (REF-020A): the placed member that leads the start's party; `None` when the character leads.
@@ -338,9 +341,9 @@ impl Embedded {
             .map(|start| start_war(&content, start))
             .transpose()?
             .flatten();
-        // Q-2305: each `war_timer`'s war and its timer, before the replay logs in.
+        // Q-2309: each `war_timer`'s timer, before the replay logs in.
         let war_timers = start
-            .map(|start| war_timers(&content, start, war))
+            .map(|start| war_timers(&content, start))
             .transpose()?
             .unwrap_or_default();
         let clock = Arc::new(SystemClock);
@@ -580,6 +583,14 @@ impl Embedded {
             let _ = stop(&runtime, server);
             return Err(error);
         }
+        // Q-2312 (REF-020A): a player with no position stands out of the replay's view, wherever the character
+        // stands; the replay's link keeps it from the client.
+        let hidden_players = start
+            .into_iter()
+            .flat_map(|start| &start.placements)
+            .filter(|placement| placement.kind == PlacementKind::Player && !placement.has_position())
+            .filter_map(|placement| players.get(&placement.id).map(|bot| bot.enter.entity))
+            .collect();
         let npcs = start
             .into_iter()
             .flat_map(|start| &start.placements)
@@ -601,6 +612,7 @@ impl Embedded {
             gm,
             zone_ground,
             players,
+            hidden_players,
             party_members,
             party_leader,
             party_character,
@@ -2117,7 +2129,7 @@ fn presentation(
         }
         // Q-2305: the war's WKC-020 timer slot alone, as the war's own opening sends it (WAR-001 `timer`); no war
         // opens, on the client or the server.
-        Event::WarTimer { seconds } => {
+        Event::WarTimer { seconds, .. } => {
             let timer = opened.timer.ok_or("war_timer has no war timer resolved")?;
             ServerMessage::Timer(Timer {
                 slot: timer.slot,
@@ -2483,53 +2495,48 @@ fn war_opens(content: &ContentBundle, events: &[TimedEvent]) -> Result<BTreeMap<
     Ok(opens)
 }
 
-/// Q-2305 (REF-020A): the timer each `war_timer` sends, by its `server_events` index: the WAR-001 `timer` of the
-/// start's `war` (`started`) where it holds the character's zone at the event, else of the profile's war holding that
-/// zone, else of the start's war, else of the profile's only nation war; the zone is the start's, or the last
-/// `zone_change`'s before the event. A `war_timer` that finds no war, or whose war has no `timer`, is refused before
-/// the replay logs in.
-fn war_timers(
-    content: &ContentBundle,
-    start: &Start,
-    started: Option<u16>,
-) -> Result<BTreeMap<usize, WarTimer>> {
+/// Q-2309 (REF-020A): the timer each `war_timer` sends, by its `server_events` index: the WAR-001 `timer` of the war
+/// it names with `war`, else of the profile's only war that has a timer, wherever the character stands. A named war
+/// that is no profile war or has no timer, and without `war` a profile with no timed war or more than one, are refused
+/// before the replay logs in.
+fn war_timers(content: &ContentBundle, start: &Start) -> Result<BTreeMap<usize, WarTimer>> {
     let wars: Vec<_> = profile_wars(&content.profile).collect();
     let mut timers = BTreeMap::new();
-    let mut zone = None;
     for (index, timed) in start.server_events.iter().enumerate() {
-        match &timed.event {
-            Event::ZoneChange { zone: to, .. } => zone = Some(to),
-            Event::WarTimer { .. } => {
-                let zone = zone_id(content, zone.unwrap_or(&start.character.zone))?;
-                let holds = |war: u16| wars.iter().any(|row| row.id == war && row.zones.contains(&zone));
-                let mut nation = wars.iter().filter(|row| row.nation);
-                let only_nation = match (nation.next(), nation.next()) {
-                    (Some(row), None) => Some(row.id),
-                    _ => None,
-                };
-                let what = format!("server_events entry {} at t={}: war_timer", index + 1, timed.t);
-                let war = started
-                    .filter(|&war| holds(war))
-                    .or_else(|| wars.iter().find(|row| row.zones.contains(&zone)).map(|row| row.id))
-                    .or(started)
-                    .or(only_nation)
-                    .ok_or_else(|| {
-                        format!(
-                            "{what}: the profile has no war holding zone {zone} and no single nation war, and the \
-                             start names none (Q-2305)"
-                        )
-                    })?;
-                let timer = wars
+        let Event::WarTimer { war, .. } = &timed.event else {
+            continue;
+        };
+        let what = format!("server_events entry {} at t={}: war_timer", index + 1, timed.t);
+        let timer = match war {
+            Some(war) => wars
+                .iter()
+                .find(|row| row.id == *war)
+                .ok_or_else(|| format!("{what}: war {war} is no war of the profile (Q-2309)"))?
+                .timer
+                .ok_or_else(|| {
+                    format!("{what}: profile war {war} has no timer (WAR-001) to send (Q-2309)")
+                })?,
+            None => {
+                let mut timed_wars = wars
                     .iter()
-                    .find(|row| row.id == war)
-                    .and_then(|row| row.timer)
-                    .ok_or_else(|| {
-                        format!("{what}: profile war {war} has no timer (WAR-001) to send (Q-2305)")
-                    })?;
-                timers.insert(index, timer);
+                    .filter_map(|row| row.timer.map(|timer| (row.id, timer)));
+                match (timed_wars.next(), timed_wars.next()) {
+                    (Some((_, timer)), None) => timer,
+                    (None, _) => {
+                        return Err(
+                            format!("{what}: no war of the profile has a timer (WAR-001) (Q-2309)").into(),
+                        );
+                    }
+                    (Some((first, _)), Some((second, _))) => {
+                        return Err(format!(
+                            "{what}: profile wars {first} and {second} both have a timer; name one with war (Q-2309)"
+                        )
+                        .into());
+                    }
+                }
             }
-            _ => {}
-        }
+        };
+        timers.insert(index, timer);
     }
     Ok(timers)
 }

@@ -2752,7 +2752,11 @@ tested = ["cs-formats/tests/effect_format.rs::t_fxf_01_round_trips_all_kinds_and
 [id."FXF-012"]
 file = "19-effects.md"
 implemented = ["crates/cs-formats/src/effect/read.rs", "crates/cs-formats/src/effect/validate.rs", "crates/cs-render/src/effects/mod.rs"]
-tested = ["cs-formats/tests/effect_format.rs::t_fxf_01_round_trips_all_kinds_and_wire_codes", "cs-formats/tests/effect_format.rs::t_fxf_01_rejects_bad_flags_codes_reserved_fields_and_counts"]
+tested = [
+    "cs-formats/tests/effect_format.rs::t_fxf_01_round_trips_all_kinds_and_wire_codes",
+    "cs-formats/tests/effect_format.rs::t_fxf_01_rejects_bad_flags_codes_reserved_fields_and_counts",
+    "cs-formats/tests/effect_format.rs::fxf_012_q2314_a_negative_camera_pull_round_trips_down_to_minus_1000", # Q-2314
+]
 
 [id."FXF-013"]
 file = "19-effects.md"
@@ -7523,6 +7527,7 @@ implemented = ["crates/cs-world/src/effects/billboard.rs"]
 tested = [
     "cs-world::effects::billboard::tests::t_fxr_05_ground_pull_and_upright_profile_switches",
     "cs-world::effects::billboard::tests::t_fxr_05_screen_uses_camera_rotation_depth_and_wrapped_frame",
+    "cs-world::effects::billboard::tests::fxr_042_q2314_a_negative_camera_pull_moves_the_quad_away_from_the_camera", # Q-2314
 ]
 
 [id."FXR-043"]
@@ -23968,8 +23973,9 @@ implemented = [
     "crates/cs-client/src/capture/session/server.rs::presentation",
     "crates/cs-client/src/capture/session/server.rs::notice_top_kind", # Q-2304: the setup's kind, else the first unnamed top kind
     "crates/cs-client/src/capture/session/server.rs::notice_kinds", # Q-2304: an unknown kind is refused before the login
-    "crates/cs-client/src/capture/session/server.rs::war_timers", # Q-2305: the war's WAR-001 timer; none is refused
+    "crates/cs-client/src/capture/session/server.rs::war_timers", # Q-2309: the named war's timer, else the only timed war's
     "crates/cs-client/src/capture/session/traffic.rs::KeptHp", # Q-2305: die hp = "kept" keeps the told HP until the respawn
+    "crates/cs-client/src/capture/session/traffic.rs::HiddenPlayers", # Q-2312: a player placed with no position is never shown to the client
     "crates/cs-client/src/capture/session/setup.rs::shout_line", # Q-2209: `<name> : <text>`, or the text alone
     "crates/cs-client/src/capture/session/setup.rs::validate_shout_lines", # Q-2222: a line over 512 bytes is refused at load
     "crates/cs-client/src/capture/session/server.rs::item_extra_window", # select_window kind 11 (MAP-854) and show_icon (IXC-030); unmapped kinds are missing features
@@ -24385,7 +24391,10 @@ tested = [
     "cs-client::capture::session::setup::tests::ref_020a_q2305_die_takes_hp_kept_for_the_character_only", # Q-2305
     "cs-client::capture::session::traffic::tests::ref_020a_q2305_a_kept_death_keeps_the_hp_the_client_was_told", # Q-2305
     "cs-client::capture::session::setup::tests::ref_020a_q2305_war_timer_takes_seconds", # Q-2305
-    "cs-client::capture::session::server::setup_tests::ref_020a_q2305_war_timer_sends_the_war_timer_alone", # Q-2305
+    "cs-client::capture::session::server::setup_tests::ref_020a_q2309_war_timer_sends_the_only_timed_war_or_the_named_one", # Q-2309
+    "cs-client::capture::session::traffic::tests::ref_020a_q2312_a_positionless_player_is_never_shown_to_the_client", # Q-2312
+    "cs-client::capture::session::traffic::tests::ref_020a_q2312_a_hidden_players_lines_reach_the_client", # Q-2312
+    "cs-client::capture::session::server::setup_tests::ref_020a_q2312_a_positionless_player_on_the_start_point_is_hidden_and_a_placed_one_shown", # Q-2312
 ]
 
 [id."REF-021"]
@@ -25453,6 +25462,6 @@ implemented = [
 ]
 tested = [
     "cs-profile::engine::front::tests::gst_092a_gst_100a_select_form_and_info_keys",
-    "cs-client/tests/front_select.rs::gst_100a_the_older_select_window_covers_the_viewport_and_places_its_buttons",
+    "cs-client/tests/front_select.rs::gst_100a_the_older_select_window_covers_the_viewport_and_places_its_buttons", # Q-2313: back 10 px above exit
     "cs-client/tests/front_select.rs::gst_100a_the_older_window_stays_shown_during_moves_and_escape_exits",
 ]

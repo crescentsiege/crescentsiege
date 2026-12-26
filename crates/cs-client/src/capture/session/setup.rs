@@ -776,9 +776,11 @@ pub(super) enum Event {
         zones: Option<Vec<u16>>,
         seconds: Option<u32>,
     },
-    /// Q-2305: the war timer alone, `seconds` left, opening no war.
+    /// Q-2305: the war timer alone, `seconds` left, opening no war; Q-2309: the timer of `war`, else of the profile's
+    /// only war that has one.
     WarTimer {
         seconds: u32,
+        war: Option<u16>,
     },
     WarmapFlags {
         war: Option<u16>,
@@ -1176,7 +1178,7 @@ impl Event {
             {
                 return Err("war_open needs at most 16 valid zones and up to 604800 seconds".into());
             }
-            Self::WarTimer { seconds } if *seconds > 604800 => {
+            Self::WarTimer { seconds, .. } if *seconds > 604800 => {
                 return Err("war_timer.seconds must be at most 604800 (Timer.seconds)".into());
             }
             Self::WarmapFlags { owners, .. } if owners.len() > 256 => {
@@ -2019,7 +2021,7 @@ entity = "guard"
         );
     }
 
-    /// Q-2305: `war_timer` takes `seconds`, at most `Timer.seconds`' 604800, and nothing else.
+    /// Q-2305: `war_timer` takes `seconds`, at most `Timer.seconds`' 604800; Q-2309: and an optional `war`.
     #[test]
     fn ref_020a_q2305_war_timer_takes_seconds() {
         let event =
@@ -2027,12 +2029,23 @@ entity = "guard"
         let start = parse(&event("seconds = 604800")).unwrap();
         assert!(matches!(
             start.server_events.last().unwrap().event,
-            Event::WarTimer { seconds: 604800 }
+            Event::WarTimer {
+                seconds: 604800,
+                war: None
+            }
+        ));
+        let start = parse(&event("seconds = 5\nwar = 3")).unwrap();
+        assert!(matches!(
+            start.server_events.last().unwrap().event,
+            Event::WarTimer {
+                seconds: 5,
+                war: Some(3)
+            }
         ));
         for (body, error) in [
             ("seconds = 604801", "war_timer.seconds must be at most 604800"),
             ("", "seconds"),
-            ("seconds = 5\nwar = 3", "war"),
+            ("seconds = 5\nzone = 3", "zone"),
         ] {
             let message = refusal(&event(body));
             assert!(message.contains(error), "{body}: {message}");

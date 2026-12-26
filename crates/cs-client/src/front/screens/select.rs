@@ -241,9 +241,10 @@ impl FrontRuntime {
             .is_some_and(|(region, point)| cs_ui::placement::contains_exclusive(region, point))
     }
 
-    /// GST-100A: the older select window covers the viewport and places its buttons one by one: `delete` centred with
-    /// its top at y = 20, `exit` centred 10 px above the bottom and `back` 55 px above it, `left` and `right` on `exit`'s
-    /// row, `left` ending W ÷ 40 px before `exit`'s left edge and `right` starting W ÷ 40 px after its right edge.
+    /// GST-100A: the older select window covers the viewport and places its buttons one by one, each as high as its
+    /// layout draws it: `delete` centred with its top at y = 20, `exit` centred 10 px above the bottom and `back` with
+    /// its bottom 10 px above `exit`'s top (Q-2313), `left` and `right` on `exit`'s row, `left` ending W ÷ 40 px before
+    /// `exit`'s left edge and `right` starting W ÷ 40 px after its right edge.
     fn place_select_window(&mut self) {
         if !self.select_corners() {
             return;
@@ -288,7 +289,8 @@ impl FrontRuntime {
         };
         place(delete, &|[w, _]| [centred(w), 20]);
         place(exit, &|[w, h]| [centred(w), exit_bottom - h]);
-        place(back, &|[w, h]| [centred(w), height - 55 - h]);
+        // Q-2313: `back` follows `exit`'s top, whatever height the layout draws them at.
+        place(back, &|[w, h]| [centred(w), exit_top - 10 - h]);
         place(left, &|[w, _]| [exit_left - margin - w, exit_top]);
         place(right, &|_| [exit_right + margin, exit_top]);
     }

@@ -615,6 +615,88 @@ fn q1731_player_without_position_stands_at_the_zone_start_point() {
     local.shutdown().unwrap();
 }
 
+/// Q-2312 (REF-020A): a player placement with no position is never shown to the replay's client, wherever the
+/// character stands: on the zone's start point, where the server spawns it and so shows it to the character, the
+/// replay's link keeps its spawn from the client, while a player placed with a position is still shown. Its line, a
+/// whisper sent with its name, reaches the client.
+#[test]
+fn ref_020a_q2312_a_positionless_player_on_the_start_point_is_hidden_and_a_placed_one_shown() {
+    use crate::capture::session::traffic::{HiddenPlayers, Link, player_spawn};
+    let temp = tempfile::tempdir().unwrap();
+    let on_start = CHARACTER.replace("position = [5, 0, 5]", "position = [7, 0, 7]");
+    let start = format!(
+        "[session.start]\n{on_start}\n\
+         [[session.start.placements]]\nid = 'hidden'\nkind = 'player'\nname = 'Replay Hidden'\n\
+         [[session.start.placements]]\nid = 'near'\nkind = 'player'\nname = 'Near Player'\nahead = 1\n"
+    );
+    let local = replay(temp.path(), &start).unwrap();
+    let (hidden, near) = (
+        local.players["hidden"].enter.entity,
+        local.players["near"].enter.entity,
+    );
+    assert_eq!(local.hidden_players, BTreeSet::from([hidden]));
+    let (bot, enter, entry) = local.runtime.block_on(login_own(&local));
+    // The character stands with the positionless player on the start point: the server shows it both players.
+    let [x, _, z] = enter.position;
+    assert_eq!([x, z], [7.0, 7.0]);
+    let spawns: BTreeMap<_, _> = entry
+        .entities
+        .iter()
+        .map(|spawn| (spawn.id, (spawn.name.clone(), spawn.position)))
+        .collect();
+    assert!(
+        spawns.contains_key(&hidden) && spawns.contains_key(&near),
+        "{spawns:?}"
+    );
+    // The replay's link, as the replay's client reads through it, keeps the hidden player's spawn back.
+    let link = Link::new(
+        crate::net::NetSessionPort::new(crate::net::realm_tls(&[[7; 32]], false, "127.0.0.1").unwrap())
+            .unwrap(),
+        false,
+    );
+    link.borrow_mut().hidden = HiddenPlayers::new(local.hidden_players.iter().copied());
+    link.borrow_mut().start();
+    let admitted: Vec<_> = spawns
+        .iter()
+        .filter_map(|(&id, (name, position))| {
+            link.borrow_mut()
+                .admit(player_spawn(id, name, *position))
+                .map(|_| (id, name.clone()))
+        })
+        .collect();
+    assert_eq!(admitted, [(near, "Near Player".to_owned())]);
+    // Its whisper still reaches the client, with its name.
+    let mut own = Own {
+        bot,
+        entity: enter.entity,
+    };
+    own.fire(
+        &local,
+        Event::Whisper {
+            from: "Replay Hidden".into(),
+            text: "A whisper".into(),
+        },
+    )
+    .unwrap();
+    let whisper = own.receives(&local, "the hidden player's whisper", |message| match message {
+        ServerMessage::ChatReceive(chat) if chat.text == "A whisper" => Some(chat.clone()),
+        _ => None,
+    });
+    let line = crate::front::session::SessionEvent::WorldMessage(
+        crate::session::messages::ServerMessage::ChatReceive {
+            channel: crate::session::messages::ChatChannel::Whisper,
+            from_id: whisper.from_id,
+            from: whisper.from.clone(),
+            text: whisper.text.clone(),
+            sender: None,
+            to: None,
+        },
+    );
+    assert_eq!(link.borrow_mut().admit(line.clone()), Some(line));
+    assert_eq!(whisper.from, "Replay Hidden");
+    local.shutdown().unwrap();
+}
+
 /// Q-1731: an npc placement with a template and no position is the zone's own spawn of that template: the placement
 /// binds to it (nothing new is spawned) with its own position and heading. A zone without such a spawn refuses the
 /// capture, naming the placement and template.
@@ -1492,37 +1574,61 @@ fn ref_020a_q2304_notice_top_sends_its_text_whole_in_its_kind() {
     );
 }
 
-/// Profile wars for `war_timer`: 5, an event war over zone 2 with no timer, and 3, the only nation war, over zone 1,
-/// whose timer is kind 7 in slot 2.
+/// Profile wars for `war_timer`: 5, an event war over zone 2 with no timer, and 3, a nation war over zone 1, whose
+/// timer is kind 7 in slot 2: the profile's only timed war.
 const TIMED_WARS: [(&str, &str); 1] = [(
     "profile/war.toml",
     "[[war]]\nid = 5\nname = 'war.event'\nkind = 'event'\nzones = [2]\n\
      [[war]]\nid = 3\nname = 'war.nation'\nzones = [1]\ntimer = { kind = 7, slot = 2 }\n",
 )];
 
-/// REF-020A (Q-2305): a `war_timer` sends the timer of the war of the character's zone (WAR-001 `timer`) alone, as
-/// `Timer` with its seconds, and opens no war; a `war_timer` whose war has no timer is refused before the replay
-/// logs in.
+/// The same wars, with war 5 timed too (kind 9 in slot 0): two timed wars.
+const TWO_TIMED_WARS: [(&str, &str); 1] = [(
+    "profile/war.toml",
+    "[[war]]\nid = 5\nname = 'war.event'\nkind = 'event'\nzones = [2]\ntimer = { kind = 9 }\n\
+     [[war]]\nid = 3\nname = 'war.nation'\nzones = [1]\ntimer = { kind = 7, slot = 2 }\n",
+)];
+
+/// The same wars, neither timed.
+const UNTIMED_WARS: [(&str, &str); 1] = [(
+    "profile/war.toml",
+    "[[war]]\nid = 5\nname = 'war.event'\nkind = 'event'\nzones = [2]\n\
+     [[war]]\nid = 3\nname = 'war.nation'\nzones = [1]\n",
+)];
+
+/// REF-020A (Q-2305, Q-2309): a `war_timer` sends, alone, as `Timer` with its seconds, the WAR-001 `timer` of the war
+/// it names, else of the profile's only timed war wherever the character stands, and opens no war. A named war without
+/// a timer, and without `war` no timed war or more than one, are refused before the replay logs in.
 #[test]
-fn ref_020a_q2305_war_timer_sends_the_war_timer_alone() {
+fn ref_020a_q2309_war_timer_sends_the_only_timed_war_or_the_named_one() {
     let temp = tempfile::tempdir().unwrap();
-    let event = "[[session.start.server_events]]\nt = 0.5\nevent = 'war_timer'\nseconds = 90\n";
-    // Q-1733: war 3 holds the start's zone, so the start names it; it is open, but the timer opens nothing more.
-    let start = format!("{}{event}", war_start("war = 3\n"));
+    let timer = |war: &str| {
+        format!("[[session.start.server_events]]\nt = 0.5\nevent = 'war_timer'\nseconds = 90\n{war}")
+    };
+    // The start's war 3 (Q-1733) holds zone 1; standing in zone 2 (war 5's, untimed): war 3's timer, the only one.
+    let moved = format!(
+        "{}[[session.start.server_events]]\nt = 0.2\nevent = 'zone_change'\nzone = 2\n{}",
+        war_start("war = 3\n"),
+        timer("")
+    );
     let local = replay_files(
-        &temp.path().join("timed"),
-        &start,
+        &temp.path().join("only"),
+        &moved,
         (None, "per_level"),
         &TIMED_WARS,
     )
     .unwrap();
-    let timer = WarTimer { slot: 2, kind: 7 };
-    assert_eq!(local.war_timers, BTreeMap::from([(0, timer)]));
+    let sent_timer = WarTimer { slot: 2, kind: 7 };
+    assert_eq!(local.war_timers, BTreeMap::from([(1, sent_timer)]));
+    assert_eq!(war_phase(&local, 5), "Closed", "the timer opens no war");
     let opened = Opened {
         war: None,
-        timer: Some(timer),
+        timer: Some(sent_timer),
     };
-    let war_timer = Event::WarTimer { seconds: 90 };
+    let war_timer = Event::WarTimer {
+        seconds: 90,
+        war: None,
+    };
     let ServerMessage::Timer(sent) =
         presentation(&war_timer, &local.content().profile, 1, (None, opened, local.war)).unwrap()
     else {
@@ -1533,22 +1639,57 @@ fn ref_020a_q2305_war_timer_sends_the_war_timer_alone() {
         (2, 7, Some(90), None)
     );
     local.shutdown().unwrap();
-    // In zone 2, war 5's, which has no timer.
-    let moved = format!(
-        "{}[[session.start.server_events]]\nt = 0.2\nevent = 'zone_change'\nzone = 2\n{event}",
-        war_start("war = 3\n")
-    );
-    let error = replay_files(
-        &temp.path().join("untimed"),
-        &moved,
+    // Two timed wars: the named one's timer, not the start's; without a name, refused even though the start names 3.
+    let named = format!("{}{}", war_start("war = 3\n"), timer("war = 5\n"));
+    let local = replay_files(
+        &temp.path().join("named"),
+        &named,
         (None, "per_level"),
-        &TIMED_WARS,
+        &TWO_TIMED_WARS,
     )
-    .err()
     .unwrap();
     assert_eq!(
-        error.to_string(),
-        "server_events entry 2 at t=0.5: war_timer: profile war 5 has no timer (WAR-001) to send (Q-2305)"
+        local.war_timers,
+        BTreeMap::from([(0, WarTimer { slot: 0, kind: 9 })])
+    );
+    local.shutdown().unwrap();
+    let refused = |name: &str, setup: &str, wars: &[(&str, &str)]| {
+        replay_files(&temp.path().join(name), setup, (None, "per_level"), wars)
+            .err()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(
+        refused(
+            "two",
+            &format!("{}{}", war_start("war = 3\n"), timer("")),
+            &TWO_TIMED_WARS
+        ),
+        "server_events entry 1 at t=0.5: war_timer: profile wars 5 and 3 both have a timer; name one with war (Q-2309)"
+    );
+    assert_eq!(
+        refused(
+            "untimed",
+            &format!("{}{}", war_start("war = 3\n"), timer("war = 5\n")),
+            &TIMED_WARS
+        ),
+        "server_events entry 1 at t=0.5: war_timer: profile war 5 has no timer (WAR-001) to send (Q-2309)"
+    );
+    assert_eq!(
+        refused(
+            "unknown",
+            &format!("{}{}", war_start("war = 3\n"), timer("war = 8\n")),
+            &TIMED_WARS
+        ),
+        "server_events entry 1 at t=0.5: war_timer: war 8 is no war of the profile (Q-2309)"
+    );
+    assert_eq!(
+        refused(
+            "none",
+            &format!("{}{}", war_start("war = 3\n"), timer("")),
+            &UNTIMED_WARS
+        ),
+        "server_events entry 1 at t=0.5: war_timer: no war of the profile has a timer (WAR-001) (Q-2309)"
     );
 }
 

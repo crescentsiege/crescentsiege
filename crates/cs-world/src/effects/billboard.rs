@@ -54,6 +54,8 @@ impl BillboardTuning {
         Box::new(move |_, asset| Box::new(Billboard::new(*asset, self)))
     }
 
+    /// FXR-042: a negative `camera_pull` never meets the near-camera case (a length is never negative), and the
+    /// second case moves the quad that far away from the camera (Q-2314).
     fn pull(self, delta: Vec3, camera_pull: f32, camera: EffectCamera) -> Vec3 {
         if delta.length() <= camera_pull {
             let forward = if self.pull_forward_look_at {
@@ -429,6 +431,34 @@ mod tests {
         instance.draw(frame, &mut draws);
         assert!(matches!(&draws[0], Primitive::Quad { surface, .. }
             if surface.texture.as_deref() == Some("textures/f6")));
+    }
+
+    // FXR-042 (Q-2314): a negative `camera_pull` moves a facing quad away from the camera, on the line from the camera
+    // through its origin: -0.4 draws it 0.4 m farther than 0.
+    #[test]
+    fn fxr_042_q2314_a_negative_camera_pull_moves_the_quad_away_from_the_camera() {
+        let eye = Vec3::new(3.0, 4.0, 12.0);
+        let view = camera(eye);
+        let corners = |pull: f32| {
+            let (common, mut board) = asset(BillboardMode::Facing);
+            board.camera_pull = pull;
+            let mut facing = instance(common, board, BillboardTuning::default());
+            let mut draws = Vec::new();
+            facing.update(1.0 / 30.0, frame(&view), 60.0);
+            facing.draw(frame(&view), &mut draws);
+            let Primitive::Quad { vertices, .. } = &draws[0] else {
+                panic!("expected a billboard quad");
+            };
+            vertices.map(|vertex| vertex.position)
+        };
+        let (still, away) = (corners(0.0), corners(-0.4));
+        let line = -eye.normalize();
+        for (still, away) in still.iter().zip(&away) {
+            assert!((*away - *still).abs_diff_eq(line * 0.4, 1e-5), "{away} - {still}");
+        }
+        let centre = |corners: [Vec3; 4]| corners.iter().copied().sum::<Vec3>() / 4.0;
+        let (near, far) = (centre(still).distance(eye), centre(away).distance(eye));
+        assert!((far - near - 0.4).abs() < 1e-4, "{near} {far}");
     }
 
     #[test]

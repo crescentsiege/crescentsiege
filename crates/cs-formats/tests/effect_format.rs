@@ -425,8 +425,9 @@ fn t_fxf_01_rejects_all_out_of_range_floats_and_non_finite_values() {
         &bytes,
         starts[1] + with_frames,
         &[
-            (4..16, 0.0, 1000.0),
-            (16..32, -1000.0, 1000.0),
+            (4..12, 0.0, 1000.0),
+            // Q-2314: `camera_pull` may be negative.
+            (12..32, -1000.0, 1000.0),
             (32..68, -16.0, 16.0),
             (68..72, -1000.0, 1000.0),
             (72..84, -16.0, 16.0),
@@ -622,6 +623,27 @@ fn t_fxf_01_validates_referenced_textures_and_shapes() {
         })
         .unwrap_err();
     assert!(error.to_string().contains("part[2].shape"));
+}
+
+// FXF-012 (Q-2314): a billboard's `camera_pull` may be negative, down to -1000: -0.4 loads and survives a round
+// trip, and -1000.1 is refused.
+#[test]
+fn fxf_012_q2314_a_negative_camera_pull_round_trips_down_to_minus_1000() {
+    let mut effect = bundle();
+    let PartKind::Billboard(board) = &mut effect.parts[1].kind else {
+        panic!("part 1 is the billboard");
+    };
+    board.camera_pull = -0.4;
+    let bytes = write(&effect).unwrap();
+    assert_eq!(read(&bytes).unwrap(), effect);
+    let pull = record_starts(&bytes)[1] + 86 + 4 + TEXTURE.len() + 12;
+    assert_eq!(bytes[pull..pull + 4], (-0.4f32).to_le_bytes());
+    reject_patch(&bytes, pull, &(-1000.1f32).to_le_bytes());
+    let PartKind::Billboard(board) = &mut effect.parts[1].kind else {
+        unreachable!()
+    };
+    board.camera_pull = -1000.1;
+    assert!(write(&effect).is_err());
 }
 
 fn reject_floats(bytes: &[u8], start: usize, ranges: &[(std::ops::Range<usize>, f32, f32)]) {
