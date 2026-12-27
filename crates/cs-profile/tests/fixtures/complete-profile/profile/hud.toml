@@ -27,6 +27,7 @@ centre.speed = 100.0
 centre.style = {"bold" = true, "colour" = 4294967040, "effect" = "shadow", "role" = "notice", "size" = 20.0}
 centre.y = 20.0
 chat.age = 20.0
+chat.buttons = [{ control = "room_button", action = "social", arg = "room_create" }, { control = "colour_button", action = "none", show_when = "standing" }]
 chat.channels = [{"colour" = 4294967295, "name" = "say", "prefix" = "", "receive" = ["say"], "route" = "chat", "send" = "say"}, {"colour" = 4294469125, "name" = "shout", "prefix" = "!", "receive" = ["shout"], "route" = "chat", "send" = "shout"}, {"colour" = 4290822144, "name" = "whisper", "prefix" = "@", "receive" = ["whisper"], "route" = "whisper", "send" = "whisper"}, {"colour" = 4294967295, "name" = "nation", "prefix" = "", "receive" = ["nation"], "route" = "chat", "send" = "nation"}, {"colour" = 4294967295, "name" = "gm", "prefix" = "", "receive" = ["gm"], "route" = "chat", "send" = "gm"}, {"name" = "system", "route" = "info"}]
 chat.command_prefix = "/"
 chat.drag_handles = [{ control = "view_button", views = [0, 1] }]
@@ -34,7 +35,7 @@ chat.entry_controls = ["input_field", "input_frame"]
 chat.fade = 5.0
 chat.filter_on_arrival = true
 chat.filter_lowercase = false
-chat.follow = [{ control = "scroll", to = "text0", edge = "top", offset = 2 }, { control = "btn_up", to = "scroll", edge = "top", keep_height = true }, { control = "edit0", to = "img_sizeline", edge = "none", right = true }]
+chat.follow = [{ control = "scroll", to = "text0", edge = "top", offset = 2 }, { control = "btn_up", to = "scroll", edge = "top", keep_height = true }, { control = "edit0", to = "img_sizeline", edge = "none", right = true, right_offset = -25 }]
 chat.garble_enemy = false
 chat.gm_colour = 0xffcd9bff
 chat.gm_reply_colour = 0xffffff00
@@ -84,10 +85,12 @@ hp_bar.snap = 10.0
 info.dock = 6.0
 info.drag_handles = [{ control = "view_button" }]
 info.follow = [{ control = "view_button", to = "info_output", edge = "bottom", offset = -1, left = true }]
+info.groups = [{ name = "loot", strings = ["test.object"] }]
 info.hit = ["info_frame", "info_frame", "view_button", "view_button"]
 info.max_width = 0.3
 info.pass_through = ["info_output"]
 info.snap = 6.0
+info.tabs = [{ button = "tab_all" }, { button = "tab_loot", groups = ["loot"] }, { button = "tab_system", groups = ["system"] }]
 level_up.blink = ["open_status"]
 mail.tooltip_colour = 0xff8080ff
 minimap.alpha_steps = 6
@@ -159,8 +162,14 @@ target.objects = [{ kind = 5, name = "test.object" }]
 target.rate = 50.0
 target.ring_part = 1
 taskbar.buttons = [{ control = "stand", action = "posture", show_when = "sitting" }, { control = "open_status", action = "window", arg = "status", off_zones = [2] }]
+taskbar.exp_bars = ["progress_exp"]
 taskbar.exp_overlap = 44.0
+taskbar.exp_texts = ["str_exp"]
+taskbar.hit = ["base_menu"]
+taskbar.notices = ["str_usernotice"]
+taskbar.rules = [{ control = "base_menu", right = { to = "viewport", edge = "right", offset = -2 } }]
 taskbar.start_variant = 1
+taskbar.states = [{ name = "open", show = ["base_menu"] }, { name = "folded", inert = ["stand"] }]
 ticker.inset = 2.0
 ticker.life = 20.0
 ticker.speed = 50.0

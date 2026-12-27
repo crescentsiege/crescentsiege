@@ -154,6 +154,10 @@ pub struct Anchor {
     #[serde(default)]
     pub offset: [i32; 2],
     pub after: Option<String>,
+    /// LAY-040 (Q-2400): a control path in the `after` window whose rectangle is placed against instead of the
+    /// window's; a control the layout lacks falls back to the window (the placing code warns once).
+    #[serde(default)]
+    pub to: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -341,6 +345,20 @@ pub fn validate(windows: &WindowRegistry) -> Result<(), Error> {
                     .any(|id| id.is_empty() || id.chars().any(char::is_control))
             {
                 return Err(invalid(name, "centre_on: invalid control path"));
+            }
+        }
+        if let Placement::Anchor(anchor) = &window.place
+            && let Some(path) = &anchor.to
+        {
+            if anchor.after.is_none() {
+                return Err(invalid(name, "place.anchor.to: requires after"));
+            }
+            if path.is_empty()
+                || path
+                    .split('/')
+                    .any(|id| id.is_empty() || id.chars().any(char::is_control))
+            {
+                return Err(invalid(name, "place.anchor.to: invalid control path"));
             }
         }
         if let Some(slide) = window.slide {

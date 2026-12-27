@@ -16,7 +16,7 @@ use cs_profile::{
     Profile,
     engine::hud::{
         self, ChatChannel, ChatProtocolChannel, ChatRoute, ChatTab, ChatView, HudSettings, HudString,
-        NoticeKind, WhisperPlain, WindowRole,
+        InfoGroup, InfoTab, NoticeKind, SYSTEM_GROUP, TaskbarButton, WhisperPlain, WindowRole,
     },
 };
 use cs_ui::windows::WindowManager;
@@ -71,6 +71,12 @@ pub(crate) struct Chat {
     selected: Option<usize>,
     tabs: Vec<ChatTab>,
     tab: usize,
+    /// HUD-108A (Q-2405): the chat window's further buttons.
+    buttons: Vec<TaskbarButton>,
+    /// HUD-109 (Q-2401): the information box's line groups and tabs, and the chosen tab (the first at the start).
+    info_groups: Vec<InfoGroup>,
+    info_tabs: Vec<InfoTab>,
+    info_tab: usize,
     views: Vec<ChatView>,
     preferences: Option<Preferences>,
     windows: [Window; 2],
@@ -106,6 +112,10 @@ impl Chat {
             clan_alt: false,
             tabs: hud::chat_tabs(profile),
             tab: 0,
+            buttons: hud::chat_buttons(profile),
+            info_groups: hud::info_groups(profile),
+            info_tabs: hud::info_tabs(profile),
+            info_tab: 0,
             views: hud::chat_views(profile),
             preferences: None,
             windows: Default::default(),
@@ -258,7 +268,9 @@ impl Chat {
         }
     }
 
-    pub fn information(&mut self, has_info: bool, line: Line) {
+    /// An information line (HUD-015). `string` is the ID of the string the line was made from, when it was made from
+    /// one: it puts the line in its HUD-109 group (Q-2401).
+    pub fn information(&mut self, has_info: bool, line: Line, string: Option<&str>) {
         let system = self.channel("system");
         let route = system
             .and_then(|i| self.channels.get(i))
@@ -268,7 +280,45 @@ impl Chat {
         } else {
             route
         };
-        self.route(system, route, None, line);
+        let group = self.info_group(string);
+        self.route_in(system, route, None, line, group);
+    }
+
+    /// HUD-109 (Q-2401): the group of a line made from string `string`: the first group listing it, else `system`.
+    fn info_group(&self, string: Option<&str>) -> usize {
+        string
+            .and_then(|id| {
+                self.info_groups
+                    .iter()
+                    .position(|group| group.strings.iter().any(|listed| listed == id))
+            })
+            .unwrap_or_else(|| self.system_group())
+    }
+
+    /// The index of the `system` group: its place when `hud.info.groups` lists it, else after the listed groups.
+    fn system_group(&self) -> usize {
+        self.info_groups
+            .iter()
+            .position(|group| group.name == SYSTEM_GROUP)
+            .unwrap_or(self.info_groups.len())
+    }
+
+    /// HUD-109 (Q-2401): the groups the chosen information tab shows, or `None` for every line (no tabs, or a tab
+    /// with no groups).
+    fn info_tab_groups(&self) -> Option<Vec<usize>> {
+        let tab = self.info_tabs.get(self.info_tab)?;
+        (!tab.groups.is_empty()).then(|| {
+            tab.groups
+                .iter()
+                .filter_map(|name| {
+                    if name == SYSTEM_GROUP {
+                        Some(self.system_group())
+                    } else {
+                        self.info_groups.iter().position(|group| group.name == *name)
+                    }
+                })
+                .collect()
+        })
     }
 
     pub(super) fn post_line(&mut self, route: ChatRoute, line: Line) {
@@ -306,6 +356,20 @@ impl Chat {
     }
 
     fn route(&mut self, channel: Option<usize>, route: ChatRoute, sender: Option<String>, line: Line) {
+        let group = self.system_group();
+        self.route_in(channel, route, sender, line, group);
+    }
+
+    /// [Self::route] for a line of information group `group` (HUD-109): the information box keeps
+    /// `hud.chat.scrollback` lines of each group; the chat output keeps them all as one.
+    fn route_in(
+        &mut self,
+        channel: Option<usize>,
+        route: ChatRoute,
+        sender: Option<String>,
+        line: Line,
+        group: usize,
+    ) {
         let is_output = matches!(route, ChatRoute::Chat | ChatRoute::Info | ChatRoute::Whisper);
         if line.text.is_empty()
             || (self.settings.chat_filter_on_arrival || !is_output)
@@ -313,9 +377,9 @@ impl Chat {
         {
             return;
         }
-        let out = match route {
-            ChatRoute::Chat | ChatRoute::Whisper => self.outputs.first_mut(),
-            ChatRoute::Info => self.outputs.get_mut(1),
+        let (out, group) = match route {
+            ChatRoute::Chat | ChatRoute::Whisper => (self.outputs.first_mut(), 0),
+            ChatRoute::Info => (self.outputs.get_mut(1), group),
             ChatRoute::TopNotice | ChatRoute::Centre | ChatRoute::Ticker => {
                 let timing = channel.and_then(|i| self.channels.get(i)?.notice);
                 self.pending.push(Event::ChatNotice { route, timing, line });
@@ -324,12 +388,13 @@ impl Chat {
             ChatRoute::Drop => return,
         };
         if let Some(out) = out {
-            out.push(
+            out.push_in(
                 channel,
                 sender,
                 line,
                 self.now,
                 self.settings.chat_scrollback as usize,
+                group,
             );
         }
     }

@@ -113,7 +113,7 @@ front-end window registered by the mapping, which `check-content` checks by the 
 | `"file"` | Use the authored position. This is the default. |
 | `"centre"`, `"centre_on_show"` | Centre on placement. `centre_on_show` also centres on every show. |
 | `{ centre = { offset = [x, y] } }`, `{ centre_on_show = { offset = [x, y] } }` | Centre with an added pixel offset. |
-| `{ anchor = { edge = "...", offset = [x, y], after = "panel" } }` | Anchor to the screen or an existing named window. Edges are `top-left`, `top`, `top-right`, `left`, `right`, `bottom-left`, `bottom` and `bottom-right`. Omitted `offset` defaults to zero. Omitted `after` uses the screen. Anchor dependencies must be acyclic. |
+| `{ anchor = { edge = "...", offset = [x, y], after = "panel" } }` | Anchor to the screen or an existing named window. Edges are `top-left`, `top`, `top-right`, `left`, `right`, `bottom-left`, `bottom` and `bottom-right`. Omitted `offset` defaults to zero. Omitted `after` uses the screen. With `after`, `to = "control/path"` places against that control's rectangle in the other window, as it is placed then; a control the layout lacks falls back to the window, with one warning. `to` needs `after`. Anchor dependencies must be acyclic. |
 | `"full_viewport"` | Place at the origin and expand the root to cover the viewport. |
 | `{ by_width = [{ min_width = 1600, layout = "ui/map_wide.cslayout" }] }` | Select a layout variant by viewport width, then centre and clamp it. The list must contain at least one variant and the minimum widths must be unique. |
 

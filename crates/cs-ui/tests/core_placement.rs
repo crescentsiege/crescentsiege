@@ -412,6 +412,7 @@ fn t_lay_03_anchors_align_each_edge() {
                     edge,
                     offset: [2, -4],
                     after: None,
+                    to: None,
                 });
                 let x = horizontal * (width - w) / 2 + 2 * s;
                 let y = vertical * (height - h) / 2 - 4 * s;
@@ -613,4 +614,61 @@ centre_on = 'area'
     // Wider than the viewport, each quotient still rounds toward zero.
     assert_eq!(place([100, 50], root, true), [-106, -39]);
     assert_eq!(place([100, 50], root, false), [-106, -39]);
+}
+
+#[test] // LAY-040 (Q-2400): `to` places a window against a control of its `after` window: computed from the layout
+// before that window exists, then the live control after each resize and after a rule moves it; a control the
+// layout lacks falls back to the window's rectangle.
+fn lay_040_q2400_an_anchor_to_a_control_follows_that_control() {
+    let registry = registry::read(
+        br#"
+[task_bar]
+layout = 'ui/bar.cslayout'
+place = { anchor = { edge = 'bottom' } }
+[chat]
+layout = 'ui/chat.cslayout'
+place = { anchor = { edge = 'top-left', after = 'task_bar', to = 'group', offset = [0, -2] } }
+[info]
+layout = 'ui/chat.cslayout'
+place = { anchor = { edge = 'top-left', after = 'task_bar', to = 'group/missing' } }
+"#,
+    )
+    .unwrap();
+    let mut windows = WindowManager::new(registry, [1024, 768], UiScale::default()).unwrap();
+    windows.insert_layout("ui/bar.cslayout".into(), panel([0, 0, 600, 40]));
+    windows.insert_layout("ui/chat.cslayout".into(), panel([0, 0, 200, 100]));
+    // Created before the task bar: placed against the control as the bar's layout puts it.
+    let chat = windows.create("chat", 0).unwrap();
+    let [width, height] = [1024, 768];
+    let bar_left = (width - 600) / 2;
+    let group = [bar_left + 7, height - 40 + 9];
+    assert_eq!(
+        windows.window(chat).unwrap().rect(),
+        [group[0], group[1] - 100 - 2, group[0] + 200, group[1] - 2]
+    );
+    let bar = windows.create("task_bar", 0).unwrap();
+    let info = windows.create("info", 0).unwrap();
+    for (viewport, s) in [([1920, 1080], 1), ([1280, 720], 2), ([1024, 768], 1)] {
+        windows.resize(viewport, UiScale::resolve(Some(f64::from(s)), 3.0));
+        let [bar_l, bar_t, _, _] = windows.window(bar).unwrap().rect();
+        let [gl, gt] = [bar_l + 7 * s, bar_t + 9 * s];
+        assert_eq!(
+            windows.window(chat).unwrap().rect(),
+            [gl, gt - 100 * s - 2 * s, gl + 200 * s, gt - 2 * s],
+            "at {viewport:?}"
+        );
+        // The missing control falls back to the task bar's own rectangle.
+        assert_eq!(
+            windows.window(info).unwrap().rect(),
+            [bar_l, bar_t - 100 * s, bar_l + 200 * s, bar_t],
+            "at {viewport:?}"
+        );
+    }
+    // A rule moves the control in the live bar; following the anchor puts the window against its new place.
+    let tree = &mut windows.window_mut(bar).unwrap().tree;
+    let id = tree.find(["group"]).unwrap();
+    tree.node_mut(id).unwrap().rect = [30, 700, 60, 720];
+    assert_eq!(windows.anchored_to_controls_of(bar), [chat, info]);
+    windows.follow_anchor(chat, bar);
+    assert_eq!(windows.window(chat).unwrap().rect(), [30, 598, 230, 698]);
 }

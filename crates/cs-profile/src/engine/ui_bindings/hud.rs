@@ -173,6 +173,8 @@ pub fn expand_for_nation<T: Tree>(
                     .into_iter()
                     .flat_map(|row| row.button.into_iter().chain(row.filter_toggle))
                     .chain(hud::chat_tabs(profile).into_iter().map(|row| row.button))
+                    // HUD-108A (Q-2405): the further buttons, as the task bar's.
+                    .chain(hud::chat_buttons(profile).into_iter().map(|row| row.control))
                     .map(|path| (path, (Kind::Button, Required))),
             );
             entries.insert("btn_knights".into(), (Kind::Button, Optional { rule: "HUD-106" }));
@@ -185,6 +187,25 @@ pub fn expand_for_nation<T: Tree>(
             {
                 entries.insert(path, (Kind::Button, Required));
             }
+            // HUD-031A (Q-2400): every experience control HUD-032 keeps up to date, looked up as the default ones.
+            // HUD-035 (Q-2407): and every region of the ticker.
+            for (paths, kind) in [
+                (hud::taskbar_exp_bars(profile), Kind::Progress),
+                (hud::taskbar_exp_texts(profile), Kind::Text),
+                (hud::taskbar_notices(profile), Kind::Text),
+            ] {
+                for path in paths {
+                    entries.entry(path).or_insert((kind, Required));
+                }
+            }
+        }
+        // HUD-109 (Q-2401): the information box's tab buttons, as the chat's.
+        WindowRole::InfoBox => {
+            entries.extend(
+                hud::info_tabs(profile)
+                    .into_iter()
+                    .map(|row| (row.button, (Kind::Button, Required))),
+            );
         }
         WindowRole::HpBar | WindowRole::TargetBar => {
             for layer in hud::vitals_layers(profile) {

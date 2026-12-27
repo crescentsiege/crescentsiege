@@ -100,7 +100,7 @@ impl Combat {
         frame: CombatFrame<'_>,
         message: &ServerMessage,
         events: &mut Vec<Event>,
-    ) -> Option<Line> {
+    ) -> Option<(HudString, Line)> {
         let own = frame.entities.own_entity()?;
         match message {
             ServerMessage::EntitySpawn { id, .. } if *id != own.id => self.stop_subject(*id, events),
@@ -123,20 +123,25 @@ impl Combat {
                 let target_entity = frame.entities.get(*target);
                 let by_own = *attacker == own.id;
                 if *result == AttackOutcome::Miss {
-                    return by_own.then(|| Line {
-                        text: frame.text.hud(
+                    return by_own.then(|| {
+                        (
                             HudString::Missed,
-                            &[(
-                                "name",
-                                Value::Text(
-                                    target_entity
-                                        .map(|entity| frame.text.entity_name(entity, frame.npcs))
-                                        .as_deref()
-                                        .unwrap_or_default(),
+                            Line {
+                                text: frame.text.hud(
+                                    HudString::Missed,
+                                    &[(
+                                        "name",
+                                        Value::Text(
+                                            target_entity
+                                                .map(|entity| frame.text.entity_name(entity, frame.npcs))
+                                                .as_deref()
+                                                .unwrap_or_default(),
+                                        ),
+                                    )],
                                 ),
-                            )],
-                        ),
-                        colour: 0xffffffff,
+                                colour: 0xffffffff,
+                            },
+                        )
                     });
                 }
                 if *target == own.id {
@@ -147,23 +152,28 @@ impl Combat {
                 (by_own
                     && frame.settings.combat_damage_lines == DamageLines::AttackResult
                     && (*result != AttackOutcome::Block || *damage > 0))
-                    .then(|| Line {
-                        text: frame.text.hud(
+                    .then(|| {
+                        (
                             HudString::TargetDamaged,
-                            &[
-                                (
-                                    "name",
-                                    Value::Text(
-                                        target_entity
-                                            .map(|entity| frame.text.entity_name(entity, frame.npcs))
-                                            .as_deref()
-                                            .unwrap_or_default(),
-                                    ),
+                            Line {
+                                text: frame.text.hud(
+                                    HudString::TargetDamaged,
+                                    &[
+                                        (
+                                            "name",
+                                            Value::Text(
+                                                target_entity
+                                                    .map(|entity| frame.text.entity_name(entity, frame.npcs))
+                                                    .as_deref()
+                                                    .unwrap_or_default(),
+                                            ),
+                                        ),
+                                        ("amount", Value::UInt(u64::from(*damage))),
+                                    ],
                                 ),
-                                ("amount", Value::UInt(u64::from(*damage))),
-                            ],
-                        ),
-                        colour: frame.settings.target_damaged_colour,
+                                colour: frame.settings.target_damaged_colour,
+                            },
+                        )
                     })
             }
             ServerMessage::SelfStats { hp, .. } => {

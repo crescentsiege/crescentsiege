@@ -582,6 +582,109 @@ pub enum Action {
     None,
     Command,
     ConfirmWindow,
+    /// HUD-031A (Q-2400): a task-bar button that enters the state `arg` names, or goes back when it holds.
+    TaskbarState,
+    /// HUD-031A (Q-2400): a task-bar button that shows or hides the control `arg` names.
+    TaskbarControl,
+}
+
+/// The edge of a HUD-031A rule's `to` (Q-2400): `centre` is the middle, for x.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    Centre,
+}
+
+impl RuleEdge {
+    /// Whether the edge is an x position (`left`, `right`, `centre`).
+    pub const fn horizontal(self) -> bool {
+        matches!(self, Self::Left | Self::Right | Self::Centre)
+    }
+}
+
+/// One edge of a HUD-031A rule (Q-2400): `to`'s `edge` plus `offset` px. `to` is a control path of the task bar or
+/// [`VIEWPORT`].
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct RulePlace {
+    pub to: String,
+    pub edge: RuleEdge,
+    #[serde(default)]
+    pub offset: i32,
+}
+
+/// A HUD-031A rule's `to` that names the viewport instead of a control.
+pub const VIEWPORT: &str = "viewport";
+
+/// HUD-031A (Q-2400): places `control`, a control path in the task bar, by the edges given.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct TaskbarRule {
+    pub control: String,
+    pub left: Option<RulePlace>,
+    pub right: Option<RulePlace>,
+    pub top: Option<RulePlace>,
+    pub bottom: Option<RulePlace>,
+    pub centre: Option<RulePlace>,
+}
+
+/// HUD-031A (Q-2400): what the task bar shows in a state, and the controls a click does nothing on in it.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct TaskbarStateRow {
+    pub name: String,
+    #[serde(default)]
+    pub show: Vec<String>,
+    #[serde(default)]
+    pub inert: Vec<String>,
+}
+
+/// HUD-109 (Q-2401): the information lines made from the strings listed.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct InfoGroup {
+    pub name: String,
+    pub strings: Vec<String>,
+}
+
+/// HUD-109 (Q-2401): an information box tab and the groups it shows (`groups` empty: all lines).
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct InfoTab {
+    pub button: String,
+    #[serde(default)]
+    pub groups: Vec<String>,
+}
+
+/// HUD-109 (Q-2401): the group of every information line no listed group takes.
+pub const SYSTEM_GROUP: &str = "system";
+
+fn rule_place() -> V {
+    record(
+        &[
+            ("to", control()),
+            (
+                "edge",
+                V::enumeration(&["left", "right", "top", "bottom", "centre"]),
+            ),
+        ],
+        &[("offset", V::int(-U16, U16))],
+    )
+}
+
+fn rule_list() -> V {
+    array(
+        record(
+            &[("control", control())],
+            &[
+                ("left", rule_place()),
+                ("right", rule_place()),
+                ("top", rule_place()),
+                ("bottom", rule_place()),
+                ("centre", rule_place()),
+            ],
+        ),
+        64,
+    )
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -624,6 +727,9 @@ pub struct FollowRule {
     pub left: bool,
     #[serde(default)]
     pub right: bool,
+    /// HUD-108 (Q-2406): px added to `to`'s right edge with `right`.
+    #[serde(default)]
+    pub right_offset: i32,
 }
 
 fn follow_rules() -> V {
@@ -639,6 +745,7 @@ fn follow_rules() -> V {
                 ("keep_height", V::Bool),
                 ("left", V::Bool),
                 ("right", V::Bool),
+                ("right_offset", V::int(-U16, U16)),
             ],
         ),
         MAX_LIST,
@@ -681,6 +788,18 @@ pub(in crate::engine) fn actions(taskbar: bool) -> V {
         CHAT_ACTIONS.to_vec()
     };
     V::enumeration(&names)
+}
+
+/// HUD-033's task-bar actions: [`actions`]`(true)` and HUD-031A's `taskbar_state` and `taskbar_control` (Q-2400),
+/// which other button tables do not take.
+fn taskbar_actions() -> V {
+    V::enumeration(
+        &[
+            CHAT_ACTIONS,
+            &["command", "confirm_window", "taskbar_state", "taskbar_control"],
+        ]
+        .concat(),
+    )
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -913,18 +1032,38 @@ fields! {
     chat_tabs: Vec<ChatTab>, "hud.chat.tabs", array(record(&[
         ("button", control()), ("channels", array(symbol(64), MAX_LIST)),
     ], &[]), 8), empty(), "Chat tabs and the channels they show.";
+    info_groups: Vec<InfoGroup>, "hud.info.groups", array(record(&[
+        ("name", symbol(64)), ("strings", array(V::StringId, MAX_LIST)),
+    ], &[]), MAX_LIST), empty(), "Information line groups by the string a line is made from.";
+    info_tabs: Vec<InfoTab>, "hud.info.tabs", array(record(&[("button", control())], &[
+        ("groups", array(symbol(64), MAX_LIST)),
+    ]), 8), empty(), "Information box tabs and the line groups they show.";
+    taskbar_rules: Vec<TaskbarRule>, "hud.taskbar.rules", rule_list(), empty(), "Ordered task bar placement rules that replace the stretching.";
+    taskbar_states: Vec<TaskbarStateRow>, "hud.taskbar.states", array(record(&[("name", symbol(64))], &[
+        ("show", array(control(), MAX_LIST)), ("inert", array(control(), MAX_LIST)),
+    ]), 8), empty(), "Task bar states, the controls each shows and those inert in it.";
+    taskbar_exp_bars: Vec<String>, "hud.taskbar.exp_bars", array(control(), MAX_LIST), strings(&["progress_exp"]), "Task bar experience bars kept up to date.";
+    taskbar_exp_texts: Vec<String>, "hud.taskbar.exp_texts", array(control(), MAX_LIST), strings(&["str_exp"]), "Task bar experience texts kept up to date.";
+    taskbar_hit: Vec<String>, "hud.taskbar.hit", array(control(), MAX_LIST), empty(), "Task bar controls whose shown rectangles take the mouse.";
+    taskbar_notices: Vec<String>, "hud.taskbar.notices", array(control(), 8), strings(&["str_usernotice"]), "Task bar regions the ticker runs in, the first shown one used.";
     commands: Vec<Command>, "hud.cmd.list", array(record(&[("word", V::StringId), ("action", actions(false))], &[
         ("arg", argument(false)), ("listed", V::Bool), ("category", V::int(0, 15)), ("tooltip", V::StringId),
         ("gm_level", uint8()), ("standing_only", V::Bool),
         ("prompt", V::enumeration(&["never", "always", "unless_player_target"])),
     ]), 256), empty(), "Localized command words and their actions.";
     taskbar_buttons: Vec<TaskbarButton>, "hud.taskbar.buttons", array(record(&[
-        ("control", control()), ("action", actions(true)),
+        ("control", control()), ("action", taskbar_actions()),
     ], &[
         ("arg", argument(true)), ("delay", V::float(0.0, 3600.0)),
         ("show_when", V::OneOf(vec![V::string(64), array(V::string(64), 16)])),
         ("off_zones", array(uint16(), 16)), ("confirm", V::StringId),
     ]), 32), empty(), "Task bar controls, actions and visibility conditions.";
+    chat_buttons: Vec<TaskbarButton>, "hud.chat.buttons", array(record(&[
+        ("control", control()), ("action", taskbar_actions()),
+    ], &[
+        ("arg", argument(true)),
+        ("show_when", V::OneOf(vec![V::string(64), array(V::string(64), 16)])),
+    ]), 16), empty(), "Further chat window buttons, with the task bar's actions and visibility conditions.";
     notices: BTreeMap<String, NoticeKind>, "hud.notices", map(symbol(64),
         record(&[("show", V::enumeration(&["top", "centre", "ticker", "banner", "chat", "info", "box"]))], &[
             ("queue", V::int(0, 3)), ("passes", V::int(1, U16)), ("colour", colour()),
@@ -1064,6 +1203,8 @@ fn valid_argument(action: Action, arg: Option<&ActionArgument>) -> bool {
         (Action::Input, Some(Text(name))) => crate::engine::controls::action(name).is_some(),
         (Action::FreeFactor, Some(Text(name))) => matches!(name.as_str(), "move" | "turn" | "zoom"),
         (Action::GmTemplate, Some(Text(template))) => !template.is_empty(),
+        (Action::TaskbarState, Some(Text(name))) => ids::is_valid_symbol(name),
+        (Action::TaskbarControl, Some(Text(path))) => control_path(path),
         (
             Action::Emote
             | Action::ConfirmWindow
@@ -1077,7 +1218,9 @@ fn valid_argument(action: Action, arg: Option<&ActionArgument>) -> bool {
             | Action::Social
             | Action::Companion
             | Action::FreeFactor
-            | Action::GmTemplate,
+            | Action::GmTemplate
+            | Action::TaskbarState
+            | Action::TaskbarControl,
             _,
         ) => false,
         (_, arg) => arg.is_none(),
@@ -1184,7 +1327,121 @@ pub(super) fn validate(profile: &Profile, source: &dyn ProfileSource, problems: 
             invalid(&format!("{path}.show_when"), "unknown button condition");
         }
     }
+    // HUD-108A (Q-2405): the chat window's buttons follow the task bar's rules.
+    for (i, row) in chat_buttons(profile).iter().enumerate() {
+        let path = format!("chat.buttons[{i}]");
+        if !valid_argument(row.action, row.arg.as_ref()) {
+            invalid(
+                &format!("{path}.arg"),
+                "invalid or missing argument for this action",
+            );
+        }
+        if !row.show_when.iter().all(|term| visible_when(term)) {
+            invalid(&format!("{path}.show_when"), "unknown button condition");
+        }
+    }
+    validate_taskbar(profile, &mut invalid);
+    validate_info_tabs(profile, &mut invalid);
     validate_effects(profile, source, problems);
+}
+
+/// A non-empty control path (HUD-031A, HUD-109).
+fn control_path(path: &str) -> bool {
+    !path.is_empty() && super::valid_control_path(path)
+}
+
+/// HUD-031A (Q-2400): the rules' paths and edges, the states' names and paths, the experience and mouse controls,
+/// and the state a `taskbar_state` button names.
+fn validate_taskbar(profile: &Profile, invalid: &mut impl FnMut(&str, &str)) {
+    for (i, rule) in taskbar_rules(profile).iter().enumerate() {
+        if !control_path(&rule.control) {
+            invalid(&format!("taskbar.rules[{i}].control"), "invalid control path");
+        }
+        if rule.centre.is_some() && (rule.left.is_some() || rule.right.is_some()) {
+            invalid(
+                &format!("taskbar.rules[{i}].centre"),
+                "centre cannot be given with left or right",
+            );
+        }
+        for (field, place, horizontal) in [
+            ("left", &rule.left, true),
+            ("right", &rule.right, true),
+            ("centre", &rule.centre, true),
+            ("top", &rule.top, false),
+            ("bottom", &rule.bottom, false),
+        ] {
+            let Some(place) = place else { continue };
+            if place.to != VIEWPORT && !control_path(&place.to) {
+                invalid(&format!("taskbar.rules[{i}].{field}.to"), "invalid control path");
+            }
+            if place.edge.horizontal() != horizontal {
+                invalid(
+                    &format!("taskbar.rules[{i}].{field}.edge"),
+                    if horizontal {
+                        "expected left, right or centre"
+                    } else {
+                        "expected top or bottom"
+                    },
+                );
+            }
+        }
+    }
+    let states = taskbar_states(profile);
+    let mut names = BTreeSet::new();
+    for (i, state) in states.iter().enumerate() {
+        if !names.insert(state.name.as_str()) {
+            invalid(&format!("taskbar.states[{i}].name"), "duplicate state name");
+        }
+        for (field, paths) in [("show", &state.show), ("inert", &state.inert)] {
+            if !paths.iter().all(|path| control_path(path)) {
+                invalid(&format!("taskbar.states[{i}].{field}"), "invalid control path");
+            }
+        }
+    }
+    for (key, paths) in [
+        ("taskbar.exp_bars", taskbar_exp_bars(profile)),
+        ("taskbar.exp_texts", taskbar_exp_texts(profile)),
+        ("taskbar.hit", taskbar_hit(profile)),
+        ("taskbar.notices", taskbar_notices(profile)),
+    ] {
+        if !paths.iter().all(|path| control_path(path)) {
+            invalid(key, "invalid control path");
+        }
+    }
+    for (key, rows) in [
+        ("taskbar.buttons", taskbar_buttons(profile)),
+        ("chat.buttons", chat_buttons(profile)),
+    ] {
+        for (i, row) in rows.iter().enumerate() {
+            if let (Action::TaskbarState, Some(ActionArgument::Text(name))) = (row.action, &row.arg)
+                && !names.contains(name.as_str())
+            {
+                invalid(&format!("{key}[{i}].arg"), "unknown task bar state");
+            }
+        }
+    }
+}
+
+/// HUD-109 (Q-2401): group names are unique and a tab names listed groups or `system`.
+fn validate_info_tabs(profile: &Profile, invalid: &mut impl FnMut(&str, &str)) {
+    let mut names = BTreeSet::from([SYSTEM_GROUP]);
+    let groups = info_groups(profile);
+    for (i, group) in groups.iter().enumerate() {
+        if group.name != SYSTEM_GROUP && !names.insert(group.name.as_str()) {
+            invalid(&format!("info.groups[{i}].name"), "duplicate group name");
+        }
+    }
+    if groups.iter().filter(|group| group.name == SYSTEM_GROUP).count() > 1 {
+        invalid("info.groups", "duplicate group name");
+    }
+    for (i, tab) in info_tabs(profile).iter().enumerate() {
+        if !control_path(&tab.button) {
+            invalid(&format!("info.tabs[{i}].button"), "invalid control path");
+        }
+        if tab.groups.iter().any(|group| !names.contains(group.as_str())) {
+            invalid(&format!("info.tabs[{i}].groups"), "unknown information group");
+        }
+    }
 }
 
 fn validate_effects(profile: &Profile, source: &dyn ProfileSource, problems: &mut Vec<Problem>) {
@@ -1309,7 +1566,7 @@ mod tests {
 
         let profile = load_hud(
             "chat.follow=[{control='a',to='b',edge='bottom',offset=-3,keep_height=true},{control='c',to='a',edge='top'},\
-             {control='f',to='g',edge='none',right=true}]\n\
+             {control='f',to='g',edge='none',right=true,right_offset=-25}]\n\
              info.follow=[{control='d',to='e',edge='top',offset=2,left=true}]",
         )
         .unwrap();
@@ -1324,6 +1581,7 @@ mod tests {
                     keep_height: true,
                     left: false,
                     right: false,
+                    right_offset: 0,
                 },
                 FollowRule {
                     control: "c".into(),
@@ -1333,6 +1591,7 @@ mod tests {
                     keep_height: false,
                     left: false,
                     right: false,
+                    right_offset: 0,
                 },
                 FollowRule {
                     control: "f".into(),
@@ -1342,6 +1601,7 @@ mod tests {
                     keep_height: false,
                     left: false,
                     right: true,
+                    right_offset: -25,
                 },
             ]
         );
@@ -1351,5 +1611,174 @@ mod tests {
         assert!(chat_follow(&load_hud("").unwrap()).is_empty());
         let refused = load_hud("chat.follow=[{control='a',to='b',edge='left'}]").unwrap_err();
         assert!(refused.contains("chat.follow"), "{refused}");
+    }
+
+    // HUD-031A (Q-2400): with no settings the task bar keeps today's behaviour (no rules, states or hit controls,
+    // the experience controls by their names); rules, states and the two button actions read in order, and a bad
+    // edge, an unknown state, a centre beside left and the new actions outside the task bar are refused.
+    #[test]
+    fn hud_031a_q2400_task_bar_parts_read_with_defaults_and_refuse_bad_rows() {
+        use super::{
+            Action, ActionArgument, RuleEdge, RulePlace, VIEWPORT, taskbar_buttons, taskbar_exp_bars,
+            taskbar_exp_texts, taskbar_hit, taskbar_rules, taskbar_states,
+        };
+
+        let plain = load_hud("").unwrap();
+        assert!(taskbar_rules(&plain).is_empty() && taskbar_states(&plain).is_empty());
+        assert!(taskbar_hit(&plain).is_empty());
+        assert_eq!(taskbar_exp_bars(&plain), ["progress_exp"]);
+        assert_eq!(taskbar_exp_texts(&plain), ["str_exp"]);
+
+        let profile = load_hud(
+            "taskbar.rules=[{control='bar',right={to='viewport',edge='right'}},\
+             {control='bar/fill',left={to='bar',edge='left',offset=31},right={to='bar',edge='right',offset=-22}},\
+             {control='badge',centre={to='viewport',edge='centre'},bottom={to='bar',edge='top'}}]\n\
+             taskbar.states=[{name='short',show=['bar']},{name='folded',show=['badge'],inert=['btn_menu']}]\n\
+             taskbar.buttons=[{control='btn_menu',action='taskbar_state',arg='folded'},\
+             {control='btn_panel',action='taskbar_control',arg='panel'}]\n\
+             taskbar.hit=['bar','badge']",
+        )
+        .unwrap();
+        let rules = taskbar_rules(&profile);
+        assert_eq!(rules.len(), 3);
+        assert_eq!(
+            rules[0].right,
+            Some(RulePlace {
+                to: VIEWPORT.into(),
+                edge: RuleEdge::Right,
+                offset: 0,
+            })
+        );
+        assert_eq!(rules[1].left.as_ref().map(|place| place.offset), Some(31));
+        assert_eq!(
+            rules[2].centre.as_ref().map(|place| place.edge),
+            Some(RuleEdge::Centre)
+        );
+        assert!(rules[2].left.is_none() && rules[2].top.is_none());
+        let states = taskbar_states(&profile);
+        assert_eq!(states[1].name, "folded");
+        assert_eq!(states[1].inert, ["btn_menu"]);
+        assert!(states[0].inert.is_empty());
+        let buttons = taskbar_buttons(&profile);
+        assert_eq!(buttons[0].action, Action::TaskbarState);
+        assert_eq!(buttons[1].action, Action::TaskbarControl);
+        assert_eq!(buttons[1].arg, Some(ActionArgument::Text("panel".into())));
+        assert_eq!(taskbar_hit(&profile), ["bar", "badge"]);
+
+        for (values, expected) in [
+            (
+                "taskbar.rules=[{control='bar',left={to='viewport',edge='top'}}]",
+                "expected left, right or centre",
+            ),
+            (
+                "taskbar.rules=[{control='bar',top={to='viewport',edge='centre'}}]",
+                "expected top or bottom",
+            ),
+            (
+                "taskbar.rules=[{control='bar',left={to='viewport',edge='left'},centre={to='viewport',edge='centre'}}]",
+                "centre cannot be given",
+            ),
+            (
+                "taskbar.rules=[{control='',left={to='viewport',edge='left'}}]",
+                "invalid control path",
+            ),
+            ("taskbar.states=[{name='a'},{name='a'}]", "duplicate state name"),
+            (
+                "taskbar.states=[{name='a'}]\ntaskbar.buttons=[{control='b',action='taskbar_state',arg='z'}]",
+                "unknown task bar state",
+            ),
+            (
+                "taskbar.buttons=[{control='b',action='taskbar_control'}]",
+                "invalid or missing argument",
+            ),
+            (
+                "cmd.list=[{word='fx.attack',action='taskbar_state',arg='a'}]",
+                "cmd.list",
+            ),
+        ] {
+            let error = load_hud(values).unwrap_err();
+            assert!(error.contains(expected), "{values}: {error}");
+        }
+    }
+
+    // HUD-109 (Q-2401): no information groups or tabs by default; groups and tabs read in order, a tab may name
+    // `system`, and an unknown or duplicate group is refused.
+    #[test]
+    fn hud_109_q2401_information_groups_and_tabs_read_and_refuse_unknown_groups() {
+        use super::{info_groups, info_tabs};
+
+        let plain = load_hud("").unwrap();
+        assert!(info_groups(&plain).is_empty() && info_tabs(&plain).is_empty());
+        let profile = load_hud(
+            "info.groups=[{name='state',strings=['hud.vitals.hp_lost']},{name='item',strings=['fx.coins']}]\n\
+             info.tabs=[{button='btn_all'},{button='btn_state',groups=['state']},{button='btn_system',groups=['system']}]",
+        )
+        .unwrap();
+        assert_eq!(info_groups(&profile)[0].strings, ["hud.vitals.hp_lost"]);
+        let tabs = info_tabs(&profile);
+        assert!(tabs[0].groups.is_empty());
+        assert_eq!(tabs[2].groups, ["system"]);
+        for (values, expected) in [
+            (
+                "info.tabs=[{button='a',groups=['nowhere']}]",
+                "unknown information group",
+            ),
+            (
+                "info.groups=[{name='a',strings=[]},{name='a',strings=[]}]",
+                "duplicate group name",
+            ),
+        ] {
+            let error = load_hud(values).unwrap_err();
+            assert!(error.contains(expected), "{values}: {error}");
+        }
+    }
+
+    // HUD-108A (Q-2405) and HUD-035 (Q-2407): the chat window has no further buttons and the ticker one region,
+    // `str_usernotice`, by default; chat buttons take the task bar's actions, `none` among them, with the same
+    // argument and condition checks, and a state they name must be listed.
+    #[test]
+    fn hud_108a_q2405_chat_buttons_and_hud_035_q2407_ticker_regions_read_and_refuse_bad_rows() {
+        use super::{Action, ActionArgument, chat_buttons, taskbar_notices};
+
+        let plain = load_hud("").unwrap();
+        assert!(chat_buttons(&plain).is_empty());
+        assert_eq!(taskbar_notices(&plain), ["str_usernotice"]);
+        let profile = load_hud(
+            "chat.buttons=[{control='btn_chatroom',action='social',arg='room_create'},{control='btn_Color',action='none'},\
+             {control='btn_party',action='window',arg='party',show_when=['in_party']}]\n\
+             taskbar.notices=['base_state00/str_usernotice','base_state01/str_usernotice']",
+        )
+        .unwrap();
+        let buttons = chat_buttons(&profile);
+        assert_eq!(buttons.len(), 3);
+        assert_eq!(buttons[0].arg, Some(ActionArgument::Text("room_create".into())));
+        assert_eq!(buttons[1].action, Action::None);
+        assert_eq!(buttons[2].show_when, ["in_party"]);
+        assert_eq!(
+            taskbar_notices(&profile),
+            ["base_state00/str_usernotice", "base_state01/str_usernotice"]
+        );
+        for (values, expected) in [
+            (
+                "chat.buttons=[{control='b',action='window'}]",
+                "invalid or missing argument",
+            ),
+            (
+                "chat.buttons=[{control='b',action='posture',show_when='flying'}]",
+                "unknown button condition",
+            ),
+            (
+                "chat.buttons=[{control='b',action='taskbar_state',arg='a'}]",
+                "unknown task bar state",
+            ),
+            (
+                "chat.buttons=[{control='b',action='window',arg='status',delay=1.0}]",
+                "chat.buttons",
+            ),
+            ("taskbar.notices=['']", "taskbar.notices"),
+        ] {
+            let error = load_hud(values).unwrap_err();
+            assert!(error.contains(expected), "{values}: {error}");
+        }
     }
 }

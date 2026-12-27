@@ -4,6 +4,11 @@ Format and public-interface changes (ARCH-012).
 
 ## Unreleased
 
+- A window registry `anchor` with `after` takes `to` (LAY-040, Q-2400), a control path in the other window, read
+  into the new `Anchor::to` (default none): the window is then placed against that control's rectangle. `read` and
+  `validate` refuse an invalid path and `to` without `after`. Breaking: `Anchor` has the new field `to`, so code
+  that builds it with a struct literal must set it.
+
 - Event sets: new action `clan_tier { tier: u8, leave_alliance: bool = false, clear_cloak: bool = false }`
   (NQS-022, Q-2213).
 

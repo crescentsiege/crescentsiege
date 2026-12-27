@@ -389,7 +389,11 @@ impl Hud {
             class_window: Default::default(),
             chat: chat::Chat::new(profile),
             command_list: Default::default(),
-            task: TaskBar::new(settings.taskbar_start_variant, hud::taskbar_buttons(profile)),
+            task: TaskBar::new(
+                settings.taskbar_start_variant,
+                hud::taskbar_buttons(profile),
+                task_bar::Parts::from_profile(profile),
+            ),
             placement: hp_bar::Placement::default(),
             plates: Plates::new(profile, &settings),
             balloons: Balloons::new(profile, &settings),
@@ -657,7 +661,7 @@ impl Hud {
 
     fn place(&mut self, ui: &mut WindowManager, text: Text<'_>) {
         self.task
-            .stretch(ui, &self.windows, text, self.settings.taskbar_exp_overlap);
+            .place(ui, &self.windows, text, self.settings.taskbar_exp_overlap);
         // Windows created before the stretch were anchored to the bar's layout width. Those that sit on the bar take
         // their default place against the stretched bar (#84); a position the player saved is kept.
         if let Some(task_bar) = self.windows.id(WindowRole::TaskBar) {
@@ -665,6 +669,11 @@ impl Hud {
                 if let Some(id) = self.windows.id(role) {
                     ui.follow_anchor(id, task_bar);
                 }
+            }
+            // LAY-040 (Q-2400): every window anchored to a control of the bar follows that control after HUD-031A's
+            // rules moved it.
+            for id in ui.anchored_to_controls_of(task_bar) {
+                ui.follow_anchor(id, task_bar);
             }
         }
         self.place_windows(ui, text);
@@ -697,23 +706,29 @@ impl Hud {
                 .map(|entity| text.entity_name(entity, npcs));
             let name = ("name", Value::Text(name.as_deref().unwrap_or_default()));
             let line = skill_hit_string(&self.settings, hit).map(|string| match string {
-                HudString::Missed => Line {
-                    text: text.hud(HudString::Missed, &[name]),
-                    colour: u32::MAX,
-                },
-                _ => Line {
-                    text: text.hud(
-                        HudString::TargetDamaged,
-                        &[name, ("amount", Value::UInt(hit.hp.unsigned_abs().into()))],
-                    ),
-                    colour: self.settings.target_damaged_colour,
-                },
+                HudString::Missed => (
+                    HudString::Missed,
+                    Line {
+                        text: text.hud(HudString::Missed, &[name]),
+                        colour: u32::MAX,
+                    },
+                ),
+                _ => (
+                    HudString::TargetDamaged,
+                    Line {
+                        text: text.hud(
+                            HudString::TargetDamaged,
+                            &[name, ("amount", Value::UInt(hit.hp.unsigned_abs().into()))],
+                        ),
+                        colour: self.settings.target_damaged_colour,
+                    },
+                ),
             });
             if let Some(blows) = &mut self.own_blows {
                 blows.push(OwnBlow::entry(hit, own, damaging, line.is_some()));
             }
-            if let Some(line) = line {
-                self.information(ui, text, line);
+            if let Some((string, line)) = line {
+                self.information_from(ui, string.id(), line);
             }
         }
     }
@@ -747,8 +762,8 @@ impl Hud {
         {
             blows.push(blow);
         }
-        if let Some(line) = line {
-            self.information(ui, text, line);
+        if let Some((string, line)) = line {
+            self.information_from(ui, string.id(), line);
         }
         let frame = WorldTextContext {
             zone: self.zone,
@@ -1214,8 +1229,8 @@ impl Hud {
         self.hp = hp;
         self.mp = mp;
         self.render_vitals(ui, text, changes);
-        for line in lines.into_iter().flatten() {
-            self.information(ui, text, line);
+        for (string, line) in lines.into_iter().flatten() {
+            self.information_from(ui, &string, line);
         }
     }
 
@@ -1317,13 +1332,34 @@ impl Hud {
                 continue;
             };
             let variants: &[Option<&str>] = match role {
-                WindowRole::TaskBar => &[Some(task_bar::VARIANTS[0]), Some(task_bar::VARIANTS[1])],
+                WindowRole::TaskBar => self.task.lookup_variants(),
                 _ => &[None],
             };
             for &variant in variants {
                 let lookup = Lookup::new(text.profile, role, tree, variant);
-                self.experience
-                    .render(tree, &lookup, text, update, role == WindowRole::HpBar);
+                let tenth = role == WindowRole::HpBar;
+                // HUD-031A (Q-2400): the task bar's experience controls are those `hud.taskbar.exp_bars` and
+                // `exp_texts` name; the status bar keeps HUD-032's.
+                if tenth {
+                    self.experience.render(
+                        tree,
+                        &lookup,
+                        text,
+                        update,
+                        tenth,
+                        (["progress_exp"].as_slice(), ["str_exp"].as_slice()),
+                    );
+                } else {
+                    let parts = &self.task.parts;
+                    self.experience.render(
+                        tree,
+                        &lookup,
+                        text,
+                        update,
+                        tenth,
+                        (parts.exp_bars.as_slice(), parts.exp_texts.as_slice()),
+                    );
+                }
             }
         }
     }
@@ -1404,8 +1440,20 @@ impl Hud {
     }
 
     pub(crate) fn information(&mut self, ui: &mut WindowManager, _text: Text<'_>, line: Line) {
-        self.chat
-            .information(self.windows.has_layout(ui, WindowRole::InfoBox), line.clone());
+        self.information_line(ui, line, None);
+    }
+
+    /// An information line made from string `string`, which puts it in its HUD-109 group (Q-2401).
+    pub(crate) fn information_from(&mut self, ui: &mut WindowManager, string: &str, line: Line) {
+        self.information_line(ui, line, Some(string));
+    }
+
+    fn information_line(&mut self, ui: &mut WindowManager, line: Line, string: Option<&str>) {
+        self.chat.information(
+            self.windows.has_layout(ui, WindowRole::InfoBox),
+            line.clone(),
+            string,
+        );
         self.append_line(ui, LineRoute::System, line);
     }
 
@@ -1569,15 +1617,22 @@ impl Hud {
         if toggled("hud.names") {
             self.names = !self.names;
         }
-        if self.windows.visible(ui, TaskBar)
-            && let Some(tree) = self.windows.tree_mut(ui, TaskBar)
-        {
+        let task_bar = self.windows.visible(ui, TaskBar);
+        if task_bar && let Some(tree) = self.windows.tree_mut(ui, TaskBar) {
             self.task.click(tree, text, frame, player, now);
+        }
+        // HUD-108A (Q-2405): the chat window's further buttons act as the bar's, at once.
+        let pressed = self.chat.buttons_input(ui, &self.windows, text, frame, player);
+        // HUD-031A: a state or control button acts on the bar before it is shown again.
+        let mut ready = self.task.ready(now);
+        ready.extend(pressed.into_iter().filter_map(|button| self.task.act(button)));
+        if task_bar && let Some(tree) = self.windows.tree_mut(ui, TaskBar) {
             self.task.visibility(tree, text, player);
             self.task
                 .show_blink(tree, text, &hud::level_up_blink(text.profile));
         }
-        self.task.ready(now)
+        self.pause_ticker(ui, text.profile, now);
+        ready
     }
 }
 

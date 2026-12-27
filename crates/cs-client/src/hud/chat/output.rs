@@ -19,6 +19,8 @@ struct Message {
     fixed: bool,
     sender: Option<String>,
     line: Line,
+    /// HUD-109 (Q-2401): the information group the line belongs to; 0 in the chat output.
+    group: usize,
     at: f64,
     serial: u64,
     rows: Vec<Range<usize>>,
@@ -37,6 +39,8 @@ pub(super) struct Output {
     hits: Vec<Option<String>>,
     cell: f32,
     wheel: f32,
+    /// HUD-109 (Q-2401): the groups the chosen information tab shows, or `None` for every line.
+    groups: Option<Vec<usize>>,
 }
 
 impl Output {
@@ -52,11 +56,32 @@ impl Output {
         at: f64,
         limit: usize,
     ) {
+        self.push_in(channel, sender, line, at, limit, 0);
+    }
+
+    /// [Self::push] for a line of information group `group` (HUD-109, Q-2401): the output keeps `limit` lines of each
+    /// group, so the oldest line of the same group goes first.
+    pub fn push_in(
+        &mut self,
+        channel: Option<usize>,
+        sender: Option<String>,
+        line: Line,
+        at: f64,
+        limit: usize,
+        group: usize,
+    ) {
         if limit == 0 {
             return;
         }
-        if self.messages.len() == limit {
-            self.messages.pop_front();
+        if self
+            .messages
+            .iter()
+            .filter(|message| message.group == group)
+            .count()
+            >= limit
+            && let Some(oldest) = self.messages.iter().position(|message| message.group == group)
+        {
+            self.messages.remove(oldest);
         }
         self.serial = self.serial.wrapping_add(1);
         self.messages.push_back(Message {
@@ -64,6 +89,7 @@ impl Output {
             fixed: false,
             sender,
             line,
+            group,
             at,
             serial: self.serial,
             rows: Vec::new(),
@@ -80,6 +106,11 @@ impl Output {
 
     pub fn follow(&mut self) {
         self.anchor = None;
+    }
+
+    /// HUD-109 (Q-2401): render only the lines of `groups`, or every line with `None`.
+    pub fn show_groups(&mut self, groups: Option<Vec<usize>>) {
+        self.groups = groups;
     }
 
     pub fn sender_at(&self, bottom: i32, y: f64) -> Option<&str> {
@@ -137,7 +168,13 @@ impl Output {
         let count = (bottom.saturating_sub(top).max(0) as f32 / cell).floor() as usize;
         let mut rows = Vec::new();
         for message in &mut self.messages {
-            if !message.fixed && !visible(message.channel) {
+            if !message.fixed
+                && (!visible(message.channel)
+                    || self
+                        .groups
+                        .as_ref()
+                        .is_some_and(|groups| !groups.contains(&message.group)))
+            {
                 continue;
             }
             let opacity = fade.map_or(1.0, |(age, fade)| {
@@ -471,6 +508,24 @@ mod tests {
         let mut chat = Fixture::new();
         chat.push(long);
         assert_eq!(chat.render(None, 0.0), ["one two", "three four"]);
+    }
+
+    // HUD-109 (Q-2401): the scrollback counts each information group on its own, so a busy group drops only its own
+    // oldest line; a tab's groups show only their lines, in order, and with no groups every line shows.
+    #[test]
+    fn hud_109_q2401_each_group_keeps_its_own_scrollback_and_a_tab_shows_its_groups() {
+        let mut ui = Fixture::new();
+        for (text, group) in [("a1", 0), ("b1", 1), ("a2", 0), ("a3", 0), ("b2", 1), ("c1", 2)] {
+            ui.output.push_in(None, None, line(text), 0.0, 2, group);
+        }
+        let lines: Vec<_> = ui.output.lines().map(|line| line.text.as_str()).collect();
+        assert_eq!(lines, ["b1", "a2", "a3", "b2", "c1"]);
+        ui.output.show_groups(Some(vec![1]));
+        assert_eq!(ui.render(None, 0.0), ["b1", "b2"]);
+        ui.output.show_groups(Some(vec![2, 0]));
+        assert_eq!(ui.render(None, 0.0), ["a2", "a3", "c1"]);
+        ui.output.show_groups(None);
+        assert_eq!(ui.render(None, 0.0), ["a3", "b2", "c1"]);
     }
 
     fn line(text: &str) -> Line {

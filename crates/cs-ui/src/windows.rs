@@ -1,8 +1,8 @@
 //! Window lifecycle, focus and pointer routing (UIS-020 to UIS-028).
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    sync::Arc,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    sync::{Arc, Mutex},
 };
 
 use cs_formats::layout::{
@@ -126,6 +126,9 @@ pub struct UiWindow {
 #[derive(Debug, Default)]
 pub struct WindowPointer {
     pub hit: Option<NodeId>,
+    /// HUD-031A (Q-2400): when not empty, the window's rectangle for UIS-020 is the union of these controls' that
+    /// are shown, tested one by one, so a press between them is not the window's. It replaces `hit`.
+    pub hits: Vec<NodeId>,
     pub popup: Option<NodeId>,
     pub entry: Option<NodeId>,
     pub pass_through: Vec<NodeId>,
@@ -257,6 +260,17 @@ impl UiWindow {
     }
 
     fn hit_window(&self, point: CursorPosition) -> bool {
+        if !self.pointer.hits.is_empty() {
+            return self.pointer.popup.is_some_and(|id| self.hit_control(id, point))
+                || self.pointer.entry.is_some_and(|id| self.hit_control(id, point))
+                || self.pointer.hits.iter().any(|&id| {
+                    self.tree.is_visible(id)
+                        && self
+                            .tree
+                            .node(id)
+                            .is_some_and(|node| contains_exclusive(node.rect, point))
+                });
+        }
         self.pointer.popup.is_some_and(|id| self.hit_control(id, point))
             || self.pointer.entry.is_some_and(|id| self.hit_control(id, point))
             || self.pointer.hit.map_or_else(
@@ -330,6 +344,8 @@ pub struct WindowManager {
     sampled_cursor: Option<CursorPosition>,
     previous_cursor: Option<CursorPosition>,
     events: Vec<UiEvent>,
+    /// LAY-040 (Q-2400): the windows and `to` controls already warned missing, so each is warned once.
+    anchor_warnings: Mutex<BTreeSet<(String, String)>>,
 }
 
 impl WindowManager {
@@ -358,6 +374,7 @@ impl WindowManager {
             sampled_cursor: None,
             previous_cursor: None,
             events: Vec::new(),
+            anchor_warnings: Mutex::new(BTreeSet::new()),
         })
     }
 
@@ -602,7 +619,7 @@ impl WindowManager {
         let mut current = name;
         let mut reference = None;
         while let Some(definition) = self.registry.get(current) {
-            chain.push(definition);
+            chain.push((current, definition));
             let Placement::Anchor(anchor) = &definition.place else {
                 break;
             };
@@ -611,12 +628,22 @@ impl WindowManager {
             };
             if use_live_anchors && let Some(window) = self.named_window(after).and_then(|id| self.window(id))
             {
-                reference = Some(window.rect);
+                reference = Some(self.live_reference(window, anchor.to.as_deref()));
                 break;
             }
             current = after;
         }
-        for definition in chain.into_iter().rev() {
+        let mut previous: Option<(&str, &Window)> = None;
+        for (current, definition) in chain.into_iter().rev() {
+            // LAY-040 (Q-2400): `to` places against a control of the window placed just before.
+            if let Some((name, placed_definition)) = previous
+                && let Placement::Anchor(anchor) = &definition.place
+                && let Some(path) = anchor.to.as_deref()
+                && let Some(placed) = reference
+            {
+                reference = Some(self.placed_control(name, placed_definition, nation, placed, path));
+            }
+            previous = Some((current, definition));
             let layout = select_layout(definition, width, nation).and_then(|asset| self.layout(asset));
             let scale = LayoutScale::for_window(
                 &definition.place,
@@ -639,6 +666,81 @@ impl WindowManager {
             ));
         }
         reference.unwrap_or([0; 4])
+    }
+
+    /// LAY-040 (Q-2400): the rectangle an anchor with `after` is placed against in the live `reference` window: the
+    /// window's, or with `to` that control's in its placed tree (after any rule that moved it). A control the tree
+    /// lacks falls back to the window's, warned once.
+    fn live_reference(&self, reference: &UiWindow, to: Option<&str>) -> Rect {
+        let Some(path) = to else {
+            return reference.rect;
+        };
+        match reference
+            .tree
+            .find(path.split('/'))
+            .and_then(|id| reference.tree.node(id))
+        {
+            Some(node) => node.rect,
+            None => {
+                self.warn_anchor_control(reference.name(), path);
+                reference.rect
+            }
+        }
+    }
+
+    /// LAY-040 (Q-2400): control `path`'s rectangle in window `name`'s layout (`definition`, for `nation`) once its
+    /// root is placed at `placed`; `placed` itself, warned once, when the layout lacks the control.
+    fn placed_control(&self, name: &str, definition: &Window, nation: u32, placed: Rect, path: &str) -> Rect {
+        let [width, _] = self.viewport;
+        let control = select_layout(definition, width, nation)
+            .and_then(|asset| self.layout(asset))
+            .and_then(|layout| {
+                let scale = LayoutScale::for_window(
+                    &definition.place,
+                    self.scale,
+                    Some(layout.design_size),
+                    self.viewport,
+                );
+                let rect = scale.rect(registry::control_rect(&layout.root, path)?);
+                let [x, y, _, _] = scale.rect(layout.root.rect);
+                let [left, top, _, _] = placed;
+                Some(translate(rect, [left.saturating_sub(x), top.saturating_sub(y)]))
+            });
+        control.unwrap_or_else(|| {
+            self.warn_anchor_control(name, path);
+            placed
+        })
+    }
+
+    fn warn_anchor_control(&self, window: &str, path: &str) {
+        if let Ok(mut warned) = self.anchor_warnings.lock()
+            && warned.insert((window.to_owned(), path.to_owned()))
+        {
+            tracing::warn!(
+                window,
+                control = path,
+                "anchor control not found; placing against the window"
+            );
+        }
+    }
+
+    /// Every live window anchored after `reference` with a `to` control (LAY-040, Q-2400).
+    #[must_use]
+    pub fn anchored_to_controls_of(&self, reference: WindowId) -> Vec<WindowId> {
+        let Some(name) = self.window(reference).map(UiWindow::name) else {
+            return Vec::new();
+        };
+        let mut ids: Vec<_> = self
+            .instances
+            .iter()
+            .filter(|(_, window)| {
+                matches!(&window.definition.place, Placement::Anchor(anchor)
+                    if anchor.to.is_some() && anchor.after.as_deref() == Some(name))
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        ids.sort_unstable_by_key(|id| id.0);
+        ids
     }
 
     /// Builds a placed window tree at rest, without creating a live instance.
@@ -883,7 +985,7 @@ impl WindowManager {
             resting,
             self.viewport,
             self.scale,
-            Some(reference.rect),
+            Some(self.live_reference(reference, anchor.to.as_deref())),
             window.definition.centre_halves,
         );
         let [left, top, _, _] = resting;
@@ -962,10 +1064,20 @@ impl WindowManager {
         if width == 0 || height == 0 {
             return None;
         }
+        let to = anchor.to.as_deref();
         let reference = anchor.after.as_deref().map(|name| {
-            self.named_window(name)
-                .and_then(|id| self.window(id))
-                .map_or_else(|| self.placement_for(name, nation, true), UiWindow::rect)
+            match self.named_window(name).and_then(|id| self.window(id)) {
+                Some(window) => self.live_reference(window, to),
+                None => {
+                    let placed = self.placement_for(name, nation, true);
+                    match (to, self.registry.get(name)) {
+                        (Some(path), Some(definition)) => {
+                            self.placed_control(name, definition, nation, placed, path)
+                        }
+                        _ => placed,
+                    }
+                }
+            }
         });
         let target = place_root(
             &definition.place,
@@ -1956,8 +2068,9 @@ impl WindowManager {
         };
         let root = window.tree.root();
         let point = input.cursor;
+        // HUD-031A (Q-2400): `hits` replaces `hit`, so a press outside the shown ones is not the window's either.
         if (input.left.press || input.right.press)
-            && window.pointer.hit.is_some()
+            && (window.pointer.hit.is_some() || !window.pointer.hits.is_empty())
             && point.is_some_and(|point| !window.hit_window(point))
         {
             return false;

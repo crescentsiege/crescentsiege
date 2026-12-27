@@ -96,14 +96,27 @@ impl Experience {
     /// HUD-032 (Q-1961): the experience roles of one window (or task-bar variant), the same in every window in which
     /// they resolve. `progress_exp` follows `update`; `progress_exp_tenth`, which only the status bar may hold, is set
     /// at once, since HUD-032 gives it no delay or rate.
-    pub fn render(self, tree: &mut UiTree, lookup: &Lookup<'_>, text: Text<'_>, update: Update, tenth: bool) {
-        bars::update(
-            tree,
-            lookup.find(tree, "progress_exp"),
-            BAR_RANGE as i32,
-            self.bar(),
-            update,
-        );
+    ///
+    /// `controls` are the bars and texts to update, looked up by `lookup` as `progress_exp` and `str_exp` are: those two
+    /// by default, or the task bar's `hud.taskbar.exp_bars` and `exp_texts` (HUD-031A, Q-2400), shown or not.
+    pub fn render(
+        self,
+        tree: &mut UiTree,
+        lookup: &Lookup<'_>,
+        text: Text<'_>,
+        update: Update,
+        tenth: bool,
+        (bar_ids, text_ids): (&[impl AsRef<str>], &[impl AsRef<str>]),
+    ) {
+        for bar in bar_ids {
+            bars::update(
+                tree,
+                lookup.find(tree, bar.as_ref()),
+                BAR_RANGE as i32,
+                self.bar(),
+                update,
+            );
+        }
         if tenth {
             bars::update(
                 tree,
@@ -119,7 +132,9 @@ impl Experience {
             .format(&template.text, |name| {
                 (name == "percent").then_some(Value::Float(self.percent()))
             });
-        set_text(tree, lookup.find(tree, "str_exp"), label);
+        for id in text_ids {
+            set_text(tree, lookup.find(tree, id.as_ref()), label.clone());
+        }
     }
 }
 

@@ -21,6 +21,20 @@ and switches to the HP area on the first minimap visibility change. When the loc
 height is added to the area. The attached minimap follows HP-bar moves. The minimap can be shown only in a
 zone with a map asset. The notice and target windows use their HUD-specific placement when shown.
 
+A task bar made of parts sets `taskbar.rules` (HUD-031A). The rules then replace the stretch: they run in list order
+whenever the bar is placed or the viewport changes, and each moves or stretches one control against another control or
+the viewport. With `taskbar.states` set, the variants and `btn_change` are not used: the first state holds on
+entering the world, `taskbar_state` buttons enter a state or go back one step, and `taskbar_control` buttons show or
+hide a panel. `taskbar.exp_bars` and `taskbar.exp_texts` name every experience control, and `taskbar.hit` limits the
+bar's mouse area to its shown parts, so a click between them reaches the world. A registry anchor with `to` places
+a window against one control of the window it follows (LAY-040). `taskbar.notices` lists the ticker's regions: it runs
+in the first one shown and stands still while none is (HUD-035).
+
+`chat.buttons` gives further chat window buttons the task bar's actions; `none` keeps a button drawn that does
+nothing (HUD-108A). A follow rule's `right_offset` moves the right edge it takes (HUD-108). `info.groups` and
+`info.tabs` sort information lines by the string they were made from, each group with its own scrollback, and show
+the chosen tab's groups (HUD-109).
+
 ## Session updates
 
 `EnterWorld` seeds the HUD. `SelfStats` and `Respawn` update HP and MP through M4 progress controls. The

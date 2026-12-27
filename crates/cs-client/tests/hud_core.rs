@@ -2839,6 +2839,8 @@ mod fidelity;
 mod items_acceptance;
 #[path = "hud_core/status_acceptance.rs"]
 mod status_acceptance;
+#[path = "hud_core/task_bar_parts.rs"]
+mod task_bar_parts;
 
 #[test]
 fn t_hud_15_cached_party_position_reprojects_on_zoom_and_clears_on_removal() {

@@ -223,19 +223,22 @@ impl Shop {
                     && *code == ItemCode::Ok
                 {
                     let name = controls::item_name(data, order.item);
+                    let id = if order.bought {
+                        "items.shop.bought"
+                    } else {
+                        "items.shop.sold"
+                    };
                     let text = data.text(
-                        if order.bought {
-                            "items.shop.bought"
-                        } else {
-                            "items.shop.sold"
-                        },
+                        id,
                         &[
                             ("item", Format::Text(&name)),
                             ("count", Format::UInt(order.count.into())),
                             ("price", Format::UInt(order.total)),
                         ],
                     );
-                    controls::notice(core, text, data.integer("iwn.shop.notice_colour", u32::MAX));
+                    if let Some(text) = text {
+                        core.notice_from(id, text, data.integer("iwn.shop.notice_colour", u32::MAX));
+                    }
                 }
                 Vec::new()
             }

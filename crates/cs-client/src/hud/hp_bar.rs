@@ -46,7 +46,8 @@ impl Vital {
         );
     }
 
-    pub fn line(self, previous: Self, context: VitalLine<'_>) -> Option<Line> {
+    /// HUD-022's line for a change, and the ID of the string it is made from (HUD-109's groups, Q-2401).
+    pub fn line(self, previous: Self, context: VitalLine<'_>) -> Option<(String, Line)> {
         let VitalLine {
             hp,
             source,
@@ -64,31 +65,37 @@ impl Vital {
         } else {
             settings.vitals_loss_colour
         };
-        let value = if hp {
-            match (gained, source) {
-                (true, _) => text.hud(HudString::HpGained, &[("amount", amount)]),
-                (false, Some(name)) => text.hud(
-                    HudString::HpLostFrom,
-                    &[("name", Value::Text(name)), ("amount", amount)],
+        let (string, value) = if hp {
+            let (string, value) = match (gained, source) {
+                (true, _) => (
+                    HudString::HpGained,
+                    text.hud(HudString::HpGained, &[("amount", amount)]),
                 ),
-                (false, None) => text.hud(HudString::HpLost, &[("amount", amount)]),
-            }
+                (false, Some(name)) => (
+                    HudString::HpLostFrom,
+                    text.hud(
+                        HudString::HpLostFrom,
+                        &[("name", Value::Text(name)), ("amount", amount)],
+                    ),
+                ),
+                (false, None) => (
+                    HudString::HpLost,
+                    text.hud(HudString::HpLost, &[("amount", amount)]),
+                ),
+            };
+            (string.id().to_owned(), value)
         } else if let Some(set) = mp_set {
-            text.format(
-                if gained { &set.gained } else { &set.used },
-                &[("amount", amount)],
-            )
+            let id = if gained { &set.gained } else { &set.used };
+            (id.clone(), text.format(id, &[("amount", amount)]))
         } else {
-            text.hud(
-                if gained {
-                    HudString::MpGained
-                } else {
-                    HudString::MpUsed
-                },
-                &[("amount", amount)],
-            )
+            let string = if gained {
+                HudString::MpGained
+            } else {
+                HudString::MpUsed
+            };
+            (string.id().to_owned(), text.hud(string, &[("amount", amount)]))
         };
-        Some(Line { text: value, colour })
+        Some((string, Line { text: value, colour }))
     }
 }
 

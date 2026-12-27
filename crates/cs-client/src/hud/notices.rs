@@ -22,7 +22,7 @@ use cs_profile::{
     },
 };
 use cs_ui::{
-    UiRuntime,
+    NodeId, UiRuntime,
     controls::Controls,
     draw::UiDrawList,
     text::{TextDraw, TextError, TextMetrics},
@@ -67,6 +67,8 @@ pub(super) struct Notices {
     x: f32,
     centre: Option<TimedLine>,
     ticker: Option<TimedLine>,
+    /// When [Hud::pause_ticker] last ran (HUD-035, Q-2407).
+    ticker_tick: Option<f64>,
     banner: Option<Banner>,
     arrival: Option<(u16, f64, bool)>,
     warp_arrival: bool,
@@ -910,22 +912,11 @@ impl Hud {
         profile: &Profile,
         now: f64,
     ) -> Result<(), TextError> {
-        let lookup = Lookup::new(
-            profile,
-            WindowRole::TaskBar,
-            tree,
-            ["base_task00", "base_task01"].get(self.task.variant).copied(),
-        );
-        let label = lookup.find(tree, "str_usernotice");
+        let (shown, regions) = self.ticker_regions(tree, profile);
         if let Some(root) = tree.root() {
-            controls.draw_control_tree(tree, root, label.as_slice(), list)?;
+            controls.draw_control_tree(tree, root, &regions, list)?;
         }
-        let (Some(label), Some(message)) = (
-            label
-                .filter(|id| tree.is_visible(*id))
-                .and_then(|id| tree.node(id)),
-            &self.notices.ticker,
-        ) else {
+        let (Some(label), Some(message)) = (shown.and_then(|id| tree.node(id)), &self.notices.ticker) else {
             return Ok(());
         };
         let region = label.rect.map(|v| v as f32);
@@ -951,6 +942,42 @@ impl Hud {
             )?;
         }
         Ok(())
+    }
+
+    /// HUD-035 (Q-2407): the region the ticker runs in, the first of `hud.taskbar.notices` that is shown, and every
+    /// region the bar has, whose layout text is never drawn.
+    fn ticker_regions(&self, tree: &UiTree, profile: &Profile) -> (Option<NodeId>, Vec<NodeId>) {
+        let lookup = Lookup::new(profile, WindowRole::TaskBar, tree, self.task.lookup_variant());
+        let regions: Vec<_> = self
+            .task
+            .parts
+            .notices
+            .iter()
+            .filter_map(|path| lookup.find(tree, path))
+            .collect();
+        let shown = regions.iter().copied().find(|&id| tree.is_visible(id));
+        (shown, regions)
+    }
+
+    /// HUD-035 (Q-2407): with more than one region, the ticker's time stands still while none is shown, so it goes on
+    /// from the same place in its text in whichever region shows next. Reading: with one region (the default) it runs
+    /// on as HUD-138 has it.
+    pub(super) fn pause_ticker(&mut self, ui: &WindowManager, profile: &Profile, now: f64) {
+        let last = self.notices.ticker_tick.replace(now);
+        if self.task.parts.notices.len() < 2 || self.notices.ticker.is_none() {
+            return;
+        }
+        let shown = self.windows.visible(ui, WindowRole::TaskBar)
+            && self
+                .windows
+                .tree(ui, WindowRole::TaskBar)
+                .is_some_and(|tree| self.ticker_regions(tree, profile).0.is_some());
+        if !shown
+            && let Some(last) = last
+            && let Some(ticker) = &mut self.notices.ticker
+        {
+            ticker.start += (now - last).max(0.0);
+        }
     }
 
     fn draw_banners(

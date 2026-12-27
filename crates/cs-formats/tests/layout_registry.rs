@@ -231,3 +231,39 @@ centre_halves = false
     }
     assert!(registry::read(b"[bill]\nplace = 'centre'\ncentre_halves = 1\n").is_err());
 }
+
+#[test] // LAY-040 (Q-2400): `to` beside `after` reads a control path, none by default; without `after`, or a bad path, is refused.
+fn lay_040_q2400_anchor_to_names_a_control_of_the_after_window() {
+    let windows = registry::read(
+        br#"
+[bar]
+place = {anchor = {edge = "bottom-left"}}
+
+[chat]
+place = {anchor = {edge = "top-left", after = "bar", to = "base_menu/frame", offset = [0, -2]}}
+
+[info]
+place = {anchor = {edge = "top-right", after = "bar"}}
+"#,
+    )
+    .unwrap();
+    let Placement::Anchor(anchor) = &windows["chat"].place else {
+        panic!("expected anchor");
+    };
+    assert_eq!(anchor.to.as_deref(), Some("base_menu/frame"));
+    assert_eq!(anchor.after.as_deref(), Some("bar"));
+    let Placement::Anchor(anchor) = &windows["info"].place else {
+        panic!("expected anchor");
+    };
+    assert_eq!(anchor.to, None);
+
+    for bad in [
+        "place = {anchor = {edge = 'top', to = 'base_menu'}}",
+        "place = {anchor = {edge = 'top', after = 'bar', to = ''}}",
+        "place = {anchor = {edge = 'top', after = 'bar', to = 'base_menu//frame'}}",
+        "place = {anchor = {edge = 'top', after = 'bar', to = 3}}",
+    ] {
+        let text = format!("[bar]\n[chat]\n{bad}\n");
+        assert!(registry::read(text.as_bytes()).is_err(), "{bad}");
+    }
+}

@@ -4,6 +4,23 @@ Format and public-interface changes (ARCH-012).
 
 ## Unreleased
 
+- Profile API 3.0: in `profile/hud.toml`, `taskbar.rules` (at most 64 `{ control, left, right, top, bottom, centre }`,
+  each edge `{ to, edge, offset = 0 }` with `to` a control path or `"viewport"`), `taskbar.states` (at most 8
+  `{ name, show = [], inert = [] }`), `taskbar.exp_bars` (default `["progress_exp"]`), `taskbar.exp_texts` (default
+  `["str_exp"]`) and `taskbar.hit` (default `[]`): a task bar made of parts, its states and the controls that take
+  the mouse (HUD-031A, Q-2400). `taskbar.buttons` takes the actions `taskbar_state` (arg a state's name) and
+  `taskbar_control` (arg a control path); no other action table takes them. New `hud::Action::TaskbarState`,
+  `hud::Action::TaskbarControl`, `TaskbarRule`, `RulePlace`, `RuleEdge`, `TaskbarStateRow`. Defaults keep the
+  stretched bar.
+- Profile API 3.0: `info.groups` (`{ name, strings }`, default `[]`) and `info.tabs` (at most 8 `{ button, groups =
+  [] }`, default `[]`) in `profile/hud.toml`: the information box's line groups and tabs (HUD-109, Q-2401). New
+  `InfoGroup`, `InfoTab`, `SYSTEM_GROUP`.
+- Profile API 3.0: `chat.buttons` (at most 16 `{ control, action, arg, show_when }`, default `[]`) binds further chat
+  window buttons with the task bar's actions, `none` included (HUD-108A, Q-2405); `chat.follow` and `info.follow`
+  rules take `right_offset` (px, default 0) added to the right edge with `right` (HUD-108, Q-2406): new field
+  `FollowRule::right_offset`, so code building `FollowRule` with a struct literal must set it; `taskbar.notices`
+  (at most 8 control paths, default `["str_usernotice"]`) lists the ticker's regions (HUD-035, Q-2407).
+
 - Profile API 3.0: `fam.bar.start_layout` (u8, 0–1, default 0), `fam.bar.start_dock` (`above`, `below`, `left` or
   `right`, optional, default unset: undocked), `fam.bar.layout_sides` (at most 2 lists of distinct sides, default
   `[]`: every side for each layout) and `fam.bar.turn_with_hotkeys` (bool, default false), all in

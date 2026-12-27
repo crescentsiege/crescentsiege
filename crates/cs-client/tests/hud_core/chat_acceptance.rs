@@ -2237,3 +2237,115 @@ fn uis_026_other_windows_keep_a_saved_zero_position() {
     session.advance(1);
     assert_eq!(session.window("panel").rect(), [0, 0, 160, 140]);
 }
+
+// HUD-109 (Q-2401): with `hud.info.groups` and `hud.info.tabs` set, each information line belongs to the first group
+// listing its string, else to `system`; the scrollback counts each group on its own, and the held tab shows its
+// groups' lines only, the first tab (no groups) every line.
+#[test]
+fn hud_109_q2401_information_tabs_show_their_groups_each_with_its_own_scrollback() {
+    // Lines stay unfaded through the test.
+    assert!(CHAT.contains("chat.age = 0.4\n"));
+    let mut source = chat_source(
+        &CHAT.replace("chat.age = 0.4\n", "chat.age = 60\n"),
+        "info.groups = [{ name = 'vitals', strings = ['hud.vitals.hp_lost', 'hud.vitals.hp_gained'] }]\n\
+         info.tabs = [{ button = 'tab_all' }, { button = 'tab_hp', groups = ['vitals'] }, { button = 'tab_system', groups = ['system'] }]",
+    );
+    let asset = "ui/hud/info_box.cslayout";
+    let mut window = layout::read(&source.read(asset, 128 * 1024).unwrap()).unwrap();
+    let button = window.root.find_child("all").unwrap().clone();
+    for (i, id) in ["tab_all", "tab_hp", "tab_system"].into_iter().enumerate() {
+        let x = 30 + (i as i32) * 24;
+        let mut tab = button.clone();
+        tab.id = id.into();
+        tab.rect = [x, 15, x + 20, 28];
+        window.root.children.push(tab);
+    }
+    source.insert(asset, layout::write(&window).unwrap());
+    // A start, then eight losses of 10 k HP and 5 k MP (k = 1 to 8): each prints an HP and an MP line.
+    let mut script = reply(
+        WorldScript::new(OWN),
+        70,
+        vec![stats(1000, 2000, 500, 1000, 0, None)],
+    );
+    let (mut hp, mut mp) = (1000, 500);
+    for k in 1..=8u32 {
+        hp -= 10 * k;
+        mp -= 5 * k;
+        script = reply(script, 70 + k as u16, vec![stats(hp, 2000, mp, 1000, 0, None)]);
+    }
+    let mut session = Session::new(&source, script);
+    for action in 70..=78 {
+        session.trigger(action);
+    }
+    let hp_lines: Vec<_> = (3..=8).map(|k| format!("-{} HP", 10 * k)).collect();
+    let mp_lines: Vec<_> = (3..=8).map(|k| format!("-{} MP", 5 * k)).collect();
+    // `chat.scrollback` is 6: six lines of each group stay, where one count would keep six in all.
+    let kept: Vec<_> = log(&session, true).into_iter().map(|line| line.text).collect();
+    let interleaved: Vec<_> = hp_lines
+        .iter()
+        .zip(&mp_lines)
+        .flat_map(|(hp, mp)| [hp.clone(), mp.clone()])
+        .collect();
+    assert_eq!(kept, interleaved);
+    let shown = |session: &Session| -> Vec<String> {
+        rows(session, true).iter().map(|(text, _)| text.clone()).collect()
+    };
+    let checked = |session: &Session, id: &str| matches!(&session.node("info_box", &[id]).control, ControlState::Button(button) if button.checked());
+    assert!(checked(&session, "tab_all") && !checked(&session, "tab_hp"));
+    // The box shows the newest rows that fit, at least two: those of the held tab's groups only.
+    let newest = |session: &Session, lines: &[String]| {
+        let rows = shown(session);
+        assert!(
+            rows.len() >= 2 && lines.ends_with(&rows),
+            "{rows:?} are the newest of {lines:?}"
+        );
+    };
+    newest(&session, &interleaved);
+    session.button("info_box", &["tab_hp"]);
+    newest(&session, &hp_lines);
+    assert!(checked(&session, "tab_hp") && !checked(&session, "tab_all"));
+    session.button("info_box", &["tab_system"]);
+    newest(&session, &mp_lines);
+    session.button("info_box", &["tab_all"]);
+    newest(&session, &interleaved);
+}
+
+// HUD-108A (Q-2405): `hud.chat.buttons` gives further chat buttons the task bar's actions: a click opens its window,
+// `none` is drawn and does nothing, and one with `show_when` shows only while its terms hold.
+#[test]
+fn hud_108a_q2405_chat_buttons_act_as_task_bar_buttons() {
+    let mut source = source(
+        "chat.buttons = [{ control = 'btn_room', action = 'window', arg = 'status' }, { control = 'btn_palette', action = 'none' }, \
+         { control = 'btn_rest', action = 'posture', show_when = 'sitting' }]",
+    );
+    let asset = "ui/hud/chat.cslayout";
+    let mut window = layout::read(&source.read(asset, 128 * 1024).unwrap()).unwrap();
+    let button = window.root.find_child("say").unwrap().clone();
+    for (i, id) in ["btn_room", "btn_palette", "btn_rest"].into_iter().enumerate() {
+        let x = 150 + (i as i32) * 24;
+        let mut node = button.clone();
+        node.id = id.into();
+        node.rect = [x, 15, x + 20, 28];
+        window.root.children.push(node);
+    }
+    source.insert(asset, layout::write(&window).unwrap());
+    let mut session = Session::new(&source, script([]));
+    let shown = |session: &Session, id: &str| {
+        let tree = &session.window("chat").tree;
+        tree.is_visible(tree.find([id]).unwrap())
+    };
+    let status_open = |session: &Session| {
+        let ui = &session.host.front.ui.windows;
+        ui.named_window("status")
+            .and_then(|id| ui.window(id))
+            .is_some_and(|window| window.visible())
+    };
+    assert!(shown(&session, "btn_palette") && !shown(&session, "btn_rest"));
+    assert!(!status_open(&session));
+    let sent = session.recording.messages().len();
+    session.button("chat", &["btn_palette"]);
+    assert!(!status_open(&session));
+    assert_eq!(session.recording.messages().len(), sent);
+    session.button("chat", &["btn_room"]);
+    assert!(status_open(&session));
+}

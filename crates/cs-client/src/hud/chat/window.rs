@@ -3,7 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cs_formats::layout::{NodeKind, Rect, TextValue};
-use cs_profile::engine::hud::{self, ChatProtocolChannel, FollowEdge, HudString, WindowRole};
+use cs_profile::engine::hud::{
+    self, Action, ChatProtocolChannel, FollowEdge, HudString, TaskbarButton, WindowRole,
+};
 use cs_ui::{
     NodeId, UiEvent, UiFrame,
     controls::ControlState,
@@ -56,6 +58,8 @@ struct Follow {
     keep_height: bool,
     left: bool,
     right: bool,
+    /// HUD-108 (Q-2406): screen px added to `to`'s right edge with `right`.
+    right_offset: i32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -135,6 +139,7 @@ impl Chat {
                         keep_height: rule.keep_height,
                         left: rule.left,
                         right: rule.right,
+                        right_offset: (f64::from(rule.right_offset) * scale).round() as i32,
                     });
                     continue;
                 }
@@ -373,6 +378,7 @@ impl Chat {
             };
             let pointer = WindowPointer {
                 hit: hit.get(view).and_then(|name| find(name)),
+                hits: Vec::new(),
                 popup: (index == 0).then(|| find("base_filter")).flatten(),
                 entry: (index == 0 && self.windows[0].entry_typing == Some(true))
                     .then(|| find("edit0"))
@@ -497,6 +503,51 @@ impl Chat {
         self.sync_buttons(ui, windows, text);
     }
 
+    /// HUD-108A (Q-2405): the chat window's further buttons, as HUD-033's task-bar buttons. One with `show_when` is
+    /// shown only while its terms hold (and its view shows it); a click on a shown one whose terms hold gives its row,
+    /// at once, except `none`'s, which is drawn and does nothing.
+    pub fn buttons_input(
+        &self,
+        ui: &mut WindowManager,
+        windows: &Windows,
+        text: Text<'_>,
+        frame: &UiFrame,
+        player: Player,
+    ) -> Vec<TaskbarButton> {
+        let role = WindowRole::Chat;
+        let mut pressed = Vec::new();
+        if self.buttons.is_empty() {
+            return pressed;
+        }
+        let visible = windows.visible(ui, role);
+        let Some(tree) = windows.tree_mut(ui, role) else {
+            return pressed;
+        };
+        let lookup = Lookup::new(text.profile, role, tree, None);
+        let view_hidden = self.windows.first().map(|window| &window.hidden);
+        for row in &self.buttons {
+            let Some(id) = lookup.find(tree, &row.control) else {
+                continue;
+            };
+            if !row.show_when.is_empty() {
+                let shown = row.show_when.iter().all(|term| player.matches(term));
+                tree.set_hidden(
+                    id,
+                    !shown || view_hidden.is_some_and(|hidden| hidden.contains_key(&id)),
+                );
+            }
+            if visible
+                && row.action != Action::None
+                && player.button_block(row).is_none()
+                && tree.is_visible(id)
+                && frame.events.contains(&UiEvent::Click { node: id })
+            {
+                pressed.push(row.clone());
+            }
+        }
+        pressed
+    }
+
     fn sync_buttons(&self, ui: &mut WindowManager, windows: &Windows, text: Text<'_>) {
         for ((index, role), window) in ROLES.into_iter().enumerate().zip(&self.windows) {
             let Some(tree) = windows.tree_mut(ui, role) else {
@@ -505,6 +556,14 @@ impl Chat {
             let lookup = Lookup::new(text.profile, role, tree, None);
             if let Some(lock) = LOCKS.get(index).and_then(|name| lookup.find(tree, name)) {
                 checked(tree, lock, window.locked);
+            }
+            if role == WindowRole::InfoBox {
+                // HUD-109 (Q-2401): the chosen information tab's button is held down.
+                for (i, tab) in self.info_tabs.iter().enumerate() {
+                    if let Some(id) = lookup.find(tree, &tab.button) {
+                        checked(tree, id, self.info_tab == i);
+                    }
+                }
             }
             if role != WindowRole::Chat {
                 continue;
@@ -670,6 +729,7 @@ impl Chat {
                                 text: text.format(id, &[]),
                                 colour: 0xffffff00,
                             },
+                            None,
                         );
                     }
                 } else {
@@ -690,6 +750,15 @@ impl Chat {
             if clicked(ui, windows, text, role, frame, &tab.button) {
                 self.tab = i;
                 if let Some(output) = self.outputs.first_mut() {
+                    output.follow();
+                }
+            }
+        }
+        // HUD-109 (Q-2401): choosing an information tab shows its groups from the newest line.
+        for (i, tab) in self.info_tabs.iter().enumerate() {
+            if clicked(ui, windows, text, WindowRole::InfoBox, frame, &tab.button) {
+                self.info_tab = i;
+                if let Some(output) = self.outputs.get_mut(1) {
                     output.follow();
                 }
             }
@@ -907,6 +976,10 @@ impl Chat {
         frame: Option<&UiFrame>,
         metrics: &mut impl TextMetrics,
     ) {
+        let info_groups = self.info_tab_groups();
+        if let Some(output) = self.outputs.get_mut(1) {
+            output.show_groups(info_groups);
+        }
         for ((index, role), output) in ROLES.into_iter().enumerate().zip(&mut self.outputs) {
             let focused = ui.focused_target() == windows.id(role);
             let Some(tree) = windows.tree_mut(ui, role) else {
@@ -1235,7 +1308,7 @@ impl Window {
 /// the places the stretch gave them, since each control is placed on its own and a control that must move names its
 /// own rule. Edge `none` leaves the top and bottom alone (Q-2282). With `left` the control's own left edge then
 /// becomes `to`'s left edge, its right staying, and so does the left of a hit or drag rect sharing that left edge
-/// (Q-2018); `right` does the same for the right edge (Q-2282). Last, each direct child whose rectangle was the
+/// (Q-2018); `right` does the same for the right edge, plus `right_offset` (Q-2282, Q-2406). Last, each direct child whose rectangle was the
 /// control's own before the rule takes the control's new rectangle, with a hit or drag rect that was that rectangle
 /// too (Q-2282: an entry's frame and text, a slider's track).
 fn follow(tree: &mut UiTree, rules: &[Follow]) {
@@ -1258,9 +1331,12 @@ fn follow(tree: &mut UiTree, rules: &[Follow]) {
             .collect();
         if let Some(node) = tree.node_mut(rule.control) {
             let [to_left, _, to_right, _] = to;
-            for (right, to) in [(false, to_left), (true, to_right)]
-                .into_iter()
-                .filter(|&(right, _)| if right { rule.right } else { rule.left })
+            for (right, to) in [
+                (false, to_left),
+                (true, to_right.saturating_add(rule.right_offset)),
+            ]
+            .into_iter()
+            .filter(|&(right, _)| if right { rule.right } else { rule.left })
             {
                 let [left_edge, _, right_edge, _] = node.rect;
                 let (side, edge) = (right, if right { right_edge } else { left_edge });
@@ -1870,6 +1946,32 @@ mod tests {
         }
         assert_eq!(ui.window(id).unwrap().rect(), [100, 270, 330, 400]);
         expect(&ui, 230, 30, "after a resize");
+    }
+
+    // HUD-108 (Q-2406): with `right`, `right_offset` is added to `to`'s right edge; the child sharing the control's
+    // rectangle takes the new one, and a rule without it keeps `to`'s edge.
+    #[test]
+    fn hud_108_q2406_right_offset_moves_the_right_edge_from_the_followed_edge() {
+        const ENTRY: &str = "format=1\ndesign_size=[200,100]\n[root]\nkind='window'\nrect=[0,0,200,100]\n\
+            [[root.children]]\nid='img_sizechange'\nkind='image'\nrect=[186,0,200,14]\n\
+            [[root.children]]\nid='line_out'\nkind='window'\nrect=[10,20,150,55]\n\
+            [[root.children.children]]\nid='rows'\nkind='window'\nrect=[0,0,140,35]\n\
+            [[root.children]]\nid='bar'\nkind='window'\nrect=[10,60,150,75]\n";
+        const RULES: &str = "chat.follow=[\
+            {control='line_out',to='img_sizechange',edge='none',right=true,right_offset=-25},\
+            {control='bar',to='img_sizechange',edge='none',right=true}]";
+        let (profile, catalog, mut ui, windows) = fixture_with(ENTRY, RULES);
+        let text = Text {
+            profile: &profile,
+            catalog: &catalog,
+            language: "en",
+        };
+        let mut chat = Chat::new(&profile);
+        chat.bind(&mut ui, &windows, text);
+        chat.restore(&mut ui, &windows, text, None);
+        assert_eq!(placed(&ui, &windows, &["line_out"]).0, [10, 20, 175, 55]);
+        assert_eq!(placed(&ui, &windows, &["line_out", "rows"]).0, [10, 20, 175, 55]);
+        assert_eq!(placed(&ui, &windows, &["bar"]).0, [10, 60, 200, 75]);
     }
 
     // HUD-108 (Q-2283): the window's own drag area keeps its size on a resize and its place from the corner the

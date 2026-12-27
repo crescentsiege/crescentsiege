@@ -1264,15 +1264,15 @@ impl FrontRuntime {
                 catalog: &self.content.strings,
                 language: &self.options.language,
             };
-            for notice in std::mem::take(&mut hud.items.core.notices) {
-                hud.information(
-                    &mut self.ui.windows,
-                    text,
-                    Line {
-                        text: notice.text,
-                        colour: notice.colour,
-                    },
-                );
+            for (notice, string) in hud.items.core.take_notices() {
+                let line = Line {
+                    text: notice.text,
+                    colour: notice.colour,
+                };
+                match string {
+                    Some(string) => hud.information_from(&mut self.ui.windows, &string, line),
+                    None => hud.information(&mut self.ui.windows, text, line),
+                }
             }
         }
     }

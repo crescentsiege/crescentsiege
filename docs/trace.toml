@@ -2954,6 +2954,9 @@ tested = [
     "cs-formats/tests/layout_registry.rs::lay_040_q2196_form_defaults_to_current_and_takes_older",  # Q-2196
     "cs-ui::tree::tests::t_lay_040_nation_switch_replaces_the_tree_and_its_runtime_draws",
     "cs-ui::windows::tests::anchored_group_uses_its_nation_and_keeps_the_saved_axis",
+    "cs-formats/tests/layout_registry.rs::lay_040_q2400_anchor_to_names_a_control_of_the_after_window",  # Q-2400
+    "cs-ui/tests/core_placement.rs::lay_040_q2400_an_anchor_to_a_control_follows_that_control",  # Q-2400
+    "cs-client/tests/hud_core/task_bar_parts.rs::hud_031a_q2400_rules_place_the_parts_at_every_width_and_an_anchor_follows_a_part",  # Q-2400
 ]
 
 [id."LAY-041"]
@@ -11292,10 +11295,26 @@ tested = [
     "cs-client/tests/hud_core/chat_acceptance.rs::hud_031_chat_and_info_box_default_to_the_stretched_task_bar_edges", # #84
 ]
 
+# Q-2400: rules, states, experience controls and mouse rectangles of a bar made of parts.
 [id."HUD-031A"]
 file = "29-hud.md"
-# Added with the spec pin; written on its own branch.
-status = "todo"
+implemented = [
+    "crates/cs-profile/src/engine/hud/rows.rs::validate_taskbar",
+    "crates/cs-profile/src/engine/ui_bindings/hud.rs",
+    "crates/cs-client/src/hud/task_bar.rs::place",
+    "crates/cs-client/src/hud/task_bar.rs::apply_rules",
+    "crates/cs-client/src/hud/task_bar.rs::visibility",
+    "crates/cs-client/src/hud/task_bar.rs::act",
+    "crates/cs-client/src/hud/exp.rs::render",
+    "crates/cs-ui/src/windows.rs::hit_window",
+]
+tested = [
+    "cs-client::hud::task_bar::tests::hud_031a_q2400_rules_move_stretch_and_centre_in_order_and_skip_missing_controls",  # Q-2400
+    "cs-client::hud::task_bar::tests::hud_031a_q2400_state_buttons_enter_and_go_back_and_control_buttons_toggle",  # Q-2400
+    "cs-profile::engine::hud::rows::tests::hud_031a_q2400_task_bar_parts_read_with_defaults_and_refuse_bad_rows",  # Q-2400
+    "cs-client/tests/hud_core/task_bar_parts.rs::hud_031a_q2400_rules_place_the_parts_at_every_width_and_an_anchor_follows_a_part",  # Q-2400
+    "cs-client/tests/hud_core/task_bar_parts.rs::hud_031a_q2400_states_fold_and_unfold_and_the_world_gets_a_press_between_parts",  # Q-2400
+]
 
 [id."HUD-032"]
 file = "29-hud.md"
@@ -11330,6 +11349,7 @@ implemented = [
 tested = [
     "cs-client/tests/hud_core.rs::t_hud_21_placement_drag_toggles_and_task_actions",
     "cs-client/tests/world_session/m10/helper.rs::t_hlp_03_subbar_window_buttons_toggle_like_their_keys",
+    "cs-client::hud::task_bar::tests::hud_031a_q2400_state_buttons_enter_and_go_back_and_control_buttons_toggle",  # Q-2400
 ]
 
 [id."HUD-034"]
@@ -11339,9 +11359,15 @@ tested = ["cs-client/tests/hud_core.rs::t_hud_17_level_changes_exp_notifications
 
 [id."HUD-035"]
 file = "29-hud.md"
-implemented = ["crates/cs-client/src/hud/notices.rs::draw_ticker"]
+implemented = [
+    "crates/cs-client/src/hud/notices.rs::draw_ticker",
+    "crates/cs-client/src/hud/notices.rs::ticker_regions",  # Q-2407
+    "crates/cs-client/src/hud/notices.rs::pause_ticker",  # Q-2407
+]
 tested = [
     "cs-client/tests/hud_core.rs::t_hud_14_notice_routes_and_zone_banners_on_the_client_clock",
+    "cs-profile::engine::hud::rows::tests::hud_108a_q2405_chat_buttons_and_hud_035_q2407_ticker_regions_read_and_refuse_bad_rows",  # Q-2407
+    "cs-client/tests/hud_core/task_bar_parts.rs::hud_035_q2407_the_ticker_runs_in_the_first_region_shown_and_pauses_while_none_is",  # Q-2407
 ]
 
 [id."HUD-040"]
@@ -11779,17 +11805,38 @@ tested = [
     "cs-client::hud::chat::window::tests::hud_108_q2283_the_drag_area_keeps_its_size_and_corner_on_a_resize", # Q-2283
     "cs-ui::windows::tests::hud_108_q2283_the_drag_area_moves_the_window_beside_its_handles", # Q-2283
     "cs-client/tests/hud_core/chat_acceptance.rs::t_hud_11_drag_area_moves_beside_handles_in_framed_views_and_after_a_resize", # Q-2283
+    "cs-client::hud::chat::window::tests::hud_108_q2406_right_offset_moves_the_right_edge_from_the_followed_edge", # Q-2406
 ]
 
+# Q-2405: further chat window buttons with the task bar's actions.
 [id."HUD-108A"]
 file = "29-hud.md"
-# Added with the spec pin; written on its own branch.
-status = "todo"
+implemented = [
+    "crates/cs-profile/src/engine/hud/rows.rs::validate",
+    "crates/cs-profile/src/engine/ui_bindings/hud.rs",
+    "crates/cs-client/src/hud/chat/window.rs::buttons_input",
+    "crates/cs-client/src/hud/task_bar.rs::act",
+]
+tested = [
+    "cs-profile::engine::hud::rows::tests::hud_108a_q2405_chat_buttons_and_hud_035_q2407_ticker_regions_read_and_refuse_bad_rows",  # Q-2405
+    "cs-client/tests/hud_core/chat_acceptance.rs::hud_108a_q2405_chat_buttons_act_as_task_bar_buttons",  # Q-2405
+]
 
 [id."HUD-109"]
 file = "29-hud.md"
-implemented = ["crates/cs-profile/src/engine/ui_bindings/hud.rs", "crates/cs-client/src/hud/chat/window.rs::input", "crates/cs-client/src/hud/chat/window.rs::render"]
-tested = ["cs-client/tests/hud_core/chat_acceptance.rs::t_hud_11_output_views_resize_filters_history_and_repeat"]
+implemented = [
+    "crates/cs-profile/src/engine/ui_bindings/hud.rs",
+    "crates/cs-client/src/hud/chat/window.rs::input",
+    "crates/cs-client/src/hud/chat/window.rs::render",
+    "crates/cs-client/src/hud/chat/mod.rs::information",  # Q-2401
+    "crates/cs-client/src/hud/chat/output.rs::push_in",  # Q-2401
+]
+tested = [
+    "cs-client/tests/hud_core/chat_acceptance.rs::t_hud_11_output_views_resize_filters_history_and_repeat",
+    "cs-client::hud::chat::output::tests::hud_109_q2401_each_group_keeps_its_own_scrollback_and_a_tab_shows_its_groups",  # Q-2401
+    "cs-profile::engine::hud::rows::tests::hud_109_q2401_information_groups_and_tabs_read_and_refuse_unknown_groups",  # Q-2401
+    "cs-client/tests/hud_core/chat_acceptance.rs::hud_109_q2401_information_tabs_show_their_groups_each_with_its_own_scrollback",  # Q-2401
+]
 
 [id."HUD-110"]
 file = "29-hud.md"

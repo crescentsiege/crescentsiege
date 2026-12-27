@@ -212,8 +212,10 @@ impl Hud {
                 hp_max,
                 change,
             } if from == id => {
-                if let Some(line) = hp_line(text, &self.settings, &text.entity_name(entity, npcs), change) {
-                    self.information(ui, text, line);
+                if let Some((string, line)) =
+                    hp_line(text, &self.settings, &text.entity_name(entity, npcs), change)
+                {
+                    self.information_from(ui, string.id(), line);
                 }
                 if hp_max == 0 {
                     return;
@@ -320,7 +322,8 @@ fn object_label(text: Text<'_>, object: EventObject, nation: u8) -> Option<Label
     })
 }
 
-fn hp_line(text: Text<'_>, settings: &HudSettings, name: &str, change: i32) -> Option<Line> {
+/// The target's hit point line and the string it is made from (HUD-109's groups, Q-2401).
+fn hp_line(text: Text<'_>, settings: &HudSettings, name: &str, change: i32) -> Option<(HudString, Line)> {
     let (id, colour) = match change {
         i32::MIN..=-1 if settings.combat_damage_lines == DamageLines::TargetHp => {
             (HudString::TargetDamaged, settings.target_damaged_colour)
@@ -328,16 +331,19 @@ fn hp_line(text: Text<'_>, settings: &HudSettings, name: &str, change: i32) -> O
         1..=i32::MAX => (HudString::TargetHealed, settings.target_healed_colour),
         _ => return None,
     };
-    Some(Line {
-        text: text.hud(
-            id,
-            &[
-                ("name", Value::Text(name)),
-                ("amount", Value::UInt(change.unsigned_abs().into())),
-            ],
-        ),
-        colour,
-    })
+    Some((
+        id,
+        Line {
+            text: text.hud(
+                id,
+                &[
+                    ("name", Value::Text(name)),
+                    ("amount", Value::UInt(change.unsigned_abs().into())),
+                ],
+            ),
+            colour,
+        },
+    ))
 }
 
 /// The marker asset belongs to the world scene. Placement follows the current

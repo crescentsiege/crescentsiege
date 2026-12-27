@@ -1,13 +1,21 @@
-//! Task bar variants, viewport geometry and delayed buttons (HUD-030 to HUD-035).
+//! Task bar variants, viewport geometry and delayed buttons (HUD-030 to HUD-035), and a bar made of parts with its
+//! rules, states, experience controls and mouse rectangles (HUD-031A, Q-2400).
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cs_profile::engine::hud::{TaskbarButton, WindowRole};
+use cs_formats::layout::Rect;
+use cs_profile::{
+    Profile,
+    engine::hud::{
+        self, Action, ActionArgument, RuleEdge, RulePlace, TaskbarButton, TaskbarRule, TaskbarStateRow,
+        VIEWPORT, WindowRole,
+    },
+};
 use cs_ui::{
     NodeId, UiEvent, UiFrame,
     controls::ControlState,
     tree::{ButtonVisual, UiTree},
-    windows::WindowManager,
+    windows::{WindowManager, WindowPointer},
 };
 
 use super::{
@@ -19,22 +27,107 @@ use super::{
 pub(super) const VARIANTS: [&str; 2] = ["base_task00", "base_task01"];
 const ROLE: WindowRole = WindowRole::TaskBar;
 
+/// HUD-031A's settings (Q-2400). With them all at their defaults the bar is HUD-030's and HUD-031's.
+#[derive(Debug, Default)]
+pub(super) struct Parts {
+    rules: Vec<TaskbarRule>,
+    states: Vec<TaskbarStateRow>,
+    /// HUD-032's controls in the bar, shown or not.
+    pub exp_bars: Vec<String>,
+    pub exp_texts: Vec<String>,
+    hit: Vec<String>,
+    /// HUD-035 (Q-2407): the ticker's regions, the first shown one used.
+    pub notices: Vec<String>,
+}
+
+impl Parts {
+    pub fn from_profile(profile: &Profile) -> Self {
+        Self {
+            rules: hud::taskbar_rules(profile),
+            states: hud::taskbar_states(profile),
+            exp_bars: hud::taskbar_exp_bars(profile),
+            exp_texts: hud::taskbar_exp_texts(profile),
+            hit: hud::taskbar_hit(profile),
+            notices: hud::taskbar_notices(profile),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct TaskBar {
     pub variant: usize,
     pub buttons: Vec<TaskbarButton>,
     pending: Vec<(f64, usize)>,
     blinking: BTreeSet<String>,
+    pub parts: Parts,
+    /// HUD-031A: the state that holds, an index of `parts.states`; the first on entering the world.
+    state: usize,
+    /// The states before it, the latest last. Q-2400 reading: a stack, so going back from a state entered from
+    /// another that was itself entered goes back one step at a time; it is at most as deep as there are states (8).
+    before: Vec<usize>,
+    /// The `taskbar_control` controls shown, by lower-case path; every other one is hidden (HUD-031A).
+    shown_controls: BTreeSet<String>,
+    /// The rule controls already warned missing, so each is warned once (HUD-031A).
+    warned: BTreeSet<String>,
 }
 
 impl TaskBar {
-    pub fn new(start: u8, buttons: Vec<TaskbarButton>) -> Self {
+    /// A new bar on entering the world: HUD-031A's first state holds and every `taskbar_control` control is hidden.
+    pub fn new(start: u8, buttons: Vec<TaskbarButton>, parts: Parts) -> Self {
         Self {
             variant: usize::from(start == 1),
             buttons,
             pending: Vec::new(),
             blinking: BTreeSet::new(),
+            parts,
+            state: 0,
+            before: Vec::new(),
+            shown_controls: BTreeSet::new(),
+            warned: BTreeSet::new(),
         }
+    }
+
+    /// HUD-031A: with `states` set, HUD-030's variants are not used, so lookups search no variant group.
+    fn states(&self) -> bool {
+        !self.parts.states.is_empty()
+    }
+
+    /// The variant group lookups search: the shown one, or none with HUD-031A's states.
+    pub fn lookup_variant(&self) -> Option<&'static str> {
+        if self.states() {
+            None
+        } else {
+            VARIANTS.get(self.variant).copied()
+        }
+    }
+
+    /// The variant groups lookups search, one lookup each: HUD-030's two, or with HUD-031A's states none.
+    pub fn lookup_variants(&self) -> &'static [Option<&'static str>] {
+        if self.states() {
+            &[None]
+        } else {
+            &[Some(VARIANTS[0]), Some(VARIANTS[1])]
+        }
+    }
+
+    /// The variants laid out together: both of HUD-030's, or with HUD-031A's states none.
+    fn variants(&self) -> &'static [Option<usize>] {
+        if self.states() {
+            &[None]
+        } else {
+            &[Some(0), Some(1)]
+        }
+    }
+
+    /// HUD-031 on placement and when the viewport changes, or with `hud.taskbar.rules` set HUD-031A's rules; then
+    /// the mouse rectangles of `hud.taskbar.hit`.
+    pub fn place(&mut self, ui: &mut WindowManager, windows: &Windows, text: Text<'_>, overlap: f32) {
+        if self.parts.rules.is_empty() {
+            self.stretch(ui, windows, text, overlap);
+        } else {
+            self.place_parts(ui, windows);
+        }
+        self.set_pointer(ui, windows);
     }
 
     pub fn stretch(&self, ui: &mut WindowManager, windows: &Windows, text: Text<'_>, overlap: f32) {
@@ -59,7 +152,7 @@ impl TaskBar {
             let Some(right) = tree.node(group).map(|node| node.rect[2]) else {
                 continue;
             };
-            shift(tree, group, viewport.saturating_sub(right));
+            shift(tree, group, [viewport.saturating_sub(right), 0]);
             let Some(right_start) = tree.node(group).map(|node| node.rect[0]) else {
                 continue;
             };
@@ -86,11 +179,62 @@ impl TaskBar {
         }
     }
 
+    /// HUD-031A (Q-2400): the window is put at x 0 with its bottom on the viewport's bottom (reading: the bar's
+    /// bottom is the viewport's whatever its registry placement left), the rules run in list order on its placed
+    /// controls, and the root then takes the viewport's width.
+    fn place_parts(&mut self, ui: &mut WindowManager, windows: &Windows) {
+        let [width, height] = ui.viewport().map(|value| value.min(i32::MAX as u32) as i32);
+        let Some(id) = windows.id(ROLE) else { return };
+        let Some(window) = ui.window(id) else { return };
+        let [_, top, _, bottom] = window.rect();
+        let top = height.saturating_sub(bottom.saturating_sub(top));
+        ui.move_to(id, [0, top]);
+        if let Some(tree) = windows.tree_mut(ui, ROLE) {
+            let warned = &mut self.warned;
+            apply_rules(tree, &self.parts.rules, [0, 0, width, height], |path| {
+                if warned.insert(path.to_ascii_lowercase()) {
+                    tracing::warn!(
+                        control = path,
+                        "task bar rule names a control the layout lacks; skipped"
+                    );
+                }
+            });
+        }
+        ui.set_region(id, [0, top, width, height]);
+    }
+
+    /// HUD-031A: with `hud.taskbar.hit` set, the window takes the mouse only over the listed controls that are shown.
+    fn set_pointer(&self, ui: &mut WindowManager, windows: &Windows) {
+        if self.parts.hit.is_empty() {
+            return;
+        }
+        let Some(id) = windows.id(ROLE) else { return };
+        let Some(tree) = windows.tree(ui, ROLE) else {
+            return;
+        };
+        let hits = self
+            .parts
+            .hit
+            .iter()
+            .filter_map(|path| find_path(tree, path))
+            .collect();
+        ui.set_window_pointer(
+            id,
+            WindowPointer {
+                hits,
+                ..WindowPointer::default()
+            },
+        );
+    }
+
     pub fn visibility(&self, tree: &mut UiTree, text: Text<'_>, player: Player) {
         let mut buttons = BTreeMap::new();
-        for (index, variant) in VARIANTS.into_iter().enumerate() {
-            let lookup = Lookup::new(text.profile, ROLE, tree, Some(variant));
-            if let Some(group) = lookup.find(tree, variant) {
+        for &index in self.variants() {
+            let variant = index.and_then(|index| VARIANTS.get(index).copied());
+            let lookup = Lookup::new(text.profile, ROLE, tree, variant);
+            if let (Some(index), Some(variant)) = (index, variant)
+                && let Some(group) = lookup.find(tree, variant)
+            {
                 tree.set_hidden(group, self.variant != index);
             }
             for row in &self.buttons {
@@ -100,8 +244,69 @@ impl TaskBar {
                 }
             }
         }
+        let hidden = self.apply_state(tree);
         for (id, shown) in buttons {
-            tree.set_hidden(id, !shown);
+            tree.set_hidden(id, !shown || hidden.contains(&id));
+        }
+        self.apply_controls(tree, text);
+    }
+
+    /// HUD-031A: the governed controls (those any state's `show` names) are shown in the state that holds when its
+    /// `show` names them, else hidden. Returns the governed controls it hid.
+    fn apply_state(&self, tree: &mut UiTree) -> BTreeSet<NodeId> {
+        let Some(state) = self.parts.states.get(self.state) else {
+            return BTreeSet::new();
+        };
+        let shown: BTreeSet<_> = state
+            .show
+            .iter()
+            .filter_map(|path| find_path(tree, path))
+            .collect();
+        let governed: BTreeSet<_> = self
+            .parts
+            .states
+            .iter()
+            .flat_map(|row| &row.show)
+            .filter_map(|path| find_path(tree, path))
+            .collect();
+        let hidden: BTreeSet<_> = governed.difference(&shown).copied().collect();
+        for &id in &governed {
+            tree.set_hidden(id, hidden.contains(&id));
+        }
+        hidden
+    }
+
+    /// HUD-031A: each `taskbar_control` control is shown or hidden as its buttons left it (hidden at first), whatever
+    /// the state; each `taskbar_state` button is held down while its state holds.
+    fn apply_controls(&self, tree: &mut UiTree, text: Text<'_>) {
+        let lookup = Lookup::new(text.profile, ROLE, tree, self.lookup_variant());
+        for row in &self.buttons {
+            let Some(ActionArgument::Text(arg)) = &row.arg else {
+                continue;
+            };
+            match row.action {
+                Action::TaskbarControl => {
+                    if let Some(id) = find_path(tree, arg) {
+                        tree.set_hidden(id, !self.shown_controls.contains(&arg.to_ascii_lowercase()));
+                    }
+                }
+                Action::TaskbarState => {
+                    let holds = self
+                        .parts
+                        .states
+                        .get(self.state)
+                        .is_some_and(|state| state.name == *arg);
+                    if let Some(node) = lookup.find(tree, &row.control).and_then(|id| tree.node_mut(id))
+                        && let ControlState::Button(button) = &mut node.control
+                    {
+                        button.set_checked(holds);
+                        if !holds && node.button_visual == ButtonVisual::Pressed {
+                            node.button_visual = ButtonVisual::Normal;
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -111,8 +316,9 @@ impl TaskBar {
     }
 
     pub fn show_blink(&self, tree: &mut UiTree, text: Text<'_>, controls: &[String]) {
-        for variant in VARIANTS {
-            let lookup = Lookup::new(text.profile, ROLE, tree, Some(variant));
+        for &index in self.variants() {
+            let variant = index.and_then(|index| VARIANTS.get(index).copied());
+            let lookup = Lookup::new(text.profile, ROLE, tree, variant);
             for id in controls {
                 if let Some(node) = lookup.find(tree, id).and_then(|id| tree.node_mut(id))
                     && matches!(node.control, ControlState::Button(_))
@@ -135,7 +341,7 @@ impl TaskBar {
         profile: &cs_profile::Profile,
         role: &str,
     ) -> Option<[i32; 4]> {
-        let lookup = Lookup::new(profile, ROLE, tree, VARIANTS.get(self.variant).copied());
+        let lookup = Lookup::new(profile, ROLE, tree, self.lookup_variant());
         let id = lookup.find(tree, role)?;
         tree.is_visible(id)
             .then(|| tree.node(id).map(|node| node.rect))
@@ -143,15 +349,30 @@ impl TaskBar {
     }
 
     pub fn click(&mut self, tree: &UiTree, text: Text<'_>, frame: &UiFrame, player: Player, now: f64) {
-        let lookup = Lookup::new(text.profile, ROLE, tree, VARIANTS.get(self.variant).copied());
+        let lookup = Lookup::new(text.profile, ROLE, tree, self.lookup_variant());
         let clicked = |canonical: &str| clicked(tree, &lookup, frame, canonical);
         self.blinking.retain(|control| !clicked(control.as_str()));
-        if clicked("btn_change") {
+        if !self.states() && clicked("btn_change") {
             self.variant ^= 1;
             return;
         }
+        // HUD-031A: a click on a control the state lists in `inert`, or on one inside it, does nothing.
+        let inert: Vec<_> = self
+            .parts
+            .states
+            .get(self.state)
+            .into_iter()
+            .flat_map(|state| &state.inert)
+            .filter_map(|path| find_path(tree, path))
+            .collect();
+        let is_inert = |control: &str| {
+            lookup
+                .find(tree, control)
+                .is_some_and(|id| inert.iter().any(|&inert| descends_from(tree, id, inert)))
+        };
         for (index, button) in self.buttons.iter().enumerate() {
-            if player.button_block(button).is_none() && clicked(&button.control) {
+            if player.button_block(button).is_none() && clicked(&button.control) && !is_inert(&button.control)
+            {
                 let deadline = now + f64::from(button.delay);
                 let next = self.pending.partition_point(|&(time, _)| time <= deadline);
                 self.pending.insert(next, (deadline, index));
@@ -159,12 +380,58 @@ impl TaskBar {
         }
     }
 
+    /// The buttons whose delay has run out, in order. HUD-031A's `taskbar_state` and `taskbar_control` act on the bar
+    /// here and are not returned.
     pub fn ready(&mut self, now: f64) -> Vec<TaskbarButton> {
         let end = self.pending.partition_point(|&(time, _)| time <= now + 0.000_001);
-        self.pending
+        let due: Vec<_> = self
+            .pending
             .drain(..end)
             .filter_map(|(_, index)| self.buttons.get(index).cloned())
-            .collect()
+            .collect();
+        due.into_iter().filter_map(|button| self.act(button)).collect()
+    }
+
+    /// A pressed button's row: HUD-031A's `taskbar_state` and `taskbar_control` act on the bar here and give `None`,
+    /// any other row is given back to be carried out. The chat window's buttons (HUD-108A) come here too.
+    pub fn act(&mut self, button: TaskbarButton) -> Option<TaskbarButton> {
+        let arg = match &button.arg {
+            Some(ActionArgument::Text(arg)) => Some(arg.clone()),
+            _ => None,
+        };
+        match (button.action, arg) {
+            (Action::TaskbarState, Some(name)) => self.enter_state(&name),
+            (Action::TaskbarControl, Some(path)) => self.toggle_control(&path),
+            _ => return Some(button),
+        }
+        None
+    }
+
+    /// HUD-031A: `taskbar_state` enters the state `name`, or goes back to the state before when it already holds.
+    fn enter_state(&mut self, name: &str) {
+        let Some(index) = self.parts.states.iter().position(|state| state.name == name) else {
+            return;
+        };
+        if index == self.state {
+            if let Some(previous) = self.before.pop() {
+                self.state = previous;
+            }
+            return;
+        }
+        // Q-2400 reading: a stack, at most as deep as there are states (8); the oldest entry goes first.
+        if self.before.len() >= self.parts.states.len() {
+            self.before.remove(0);
+        }
+        self.before.push(self.state);
+        self.state = index;
+    }
+
+    /// HUD-031A: `taskbar_control` shows the hidden control `path` or hides the shown one.
+    fn toggle_control(&mut self, path: &str) {
+        let key = path.to_ascii_lowercase();
+        if !self.shown_controls.remove(&key) {
+            self.shown_controls.insert(key);
+        }
     }
 
     pub fn clear_pending(&mut self) {
@@ -172,16 +439,144 @@ impl TaskBar {
     }
 }
 
-fn shift(tree: &mut UiTree, id: NodeId, x: i32) {
-    let Some(node) = tree.node_mut(id) else { return };
-    let [l, t, r, b] = node.rect;
-    node.rect = [l.saturating_add(x), t, r.saturating_add(x), b];
-    let offset = |[l, t, r, b]: [i32; 4]| [l.saturating_add(x), t, r.saturating_add(x), b];
-    node.drag = node.drag.map(offset);
-    node.hit = node.hit.map(offset);
-    for child in node.children().to_vec() {
-        shift(tree, child, x);
+/// HUD-031A: a control path in the task bar, from its root.
+fn find_path(tree: &UiTree, path: &str) -> Option<NodeId> {
+    tree.find(path.split('/'))
+}
+
+fn descends_from(tree: &UiTree, mut node: NodeId, ancestor: NodeId) -> bool {
+    while node != ancestor {
+        let Some(parent) = tree.node(node).and_then(|node| node.parent()) else {
+            return false;
+        };
+        node = parent;
     }
+    true
+}
+
+/// HUD-031A (Q-2400): runs `rules` in list order, each on the rectangles the earlier ones left. A rule that names a
+/// control the tree lacks, as its `control` or as an edge's `to`, is skipped and `missing` is told the path.
+fn apply_rules(tree: &mut UiTree, rules: &[TaskbarRule], viewport: Rect, mut missing: impl FnMut(&str)) {
+    'rules: for rule in rules {
+        let Some(id) = find_path(tree, &rule.control) else {
+            missing(&rule.control);
+            continue;
+        };
+        let mut edges = [None; 5];
+        for (slot, place) in
+            edges
+                .iter_mut()
+                .zip([&rule.left, &rule.right, &rule.centre, &rule.top, &rule.bottom])
+        {
+            let Some(place) = place else { continue };
+            let Some(position) = position(tree, place, viewport) else {
+                missing(&place.to);
+                continue 'rules;
+            };
+            *slot = Some(position);
+        }
+        let [left, right, centre, top, bottom] = edges;
+        let Some(rect) = tree.node(id).map(|node| node.rect) else {
+            continue;
+        };
+        let [l, t, r, b] = rect;
+        let (x, stretch_x) = axis(l, r, left, right, centre);
+        let (y, stretch_y) = axis(t, b, top, bottom, None);
+        // A move takes the control's children with it; a stretch leaves them where they are.
+        let delta = [
+            if stretch_x { 0 } else { x[0].saturating_sub(l) },
+            if stretch_y { 0 } else { y[0].saturating_sub(t) },
+        ];
+        if delta != [0, 0] {
+            shift(tree, id, delta);
+        }
+        if stretch_x || stretch_y {
+            stretch(tree, id, stretch_x.then_some(x), stretch_y.then_some(y));
+        }
+    }
+}
+
+/// HUD-031A: `to`'s `edge` plus `offset`, `to` being a control of the bar or the viewport; `None` for a missing
+/// control. Positions are whole pixels, rounded down (a middle of an odd span).
+fn position(tree: &UiTree, place: &RulePlace, viewport: Rect) -> Option<i32> {
+    let [l, t, r, b] = if place.to == VIEWPORT {
+        viewport
+    } else {
+        tree.node(find_path(tree, &place.to)?)?.rect
+    };
+    let edge = match place.edge {
+        RuleEdge::Left => l,
+        RuleEdge::Right => r,
+        RuleEdge::Top => t,
+        RuleEdge::Bottom => b,
+        RuleEdge::Centre => l.saturating_add(r).div_euclid(2),
+    };
+    Some(edge.saturating_add(place.offset))
+}
+
+/// One axis of a HUD-031A rule: the new start and end, and whether both edges were given (a stretch). One edge moves
+/// the control and keeps its size; `middle` puts its middle there, starting at `middle` − ⌊size ÷ 2⌋ (Q-2400 reading:
+/// the size is kept, where HUD-031 centres to 2 × ⌊size ÷ 2⌋).
+fn axis(start: i32, end: i32, low: Option<i32>, high: Option<i32>, middle: Option<i32>) -> ([i32; 2], bool) {
+    let size = end.saturating_sub(start);
+    match (low, high, middle) {
+        (Some(low), Some(high), _) => ([low, high.max(low)], true),
+        (Some(low), None, _) => ([low, low.saturating_add(size)], false),
+        (None, Some(high), _) => ([high.saturating_sub(size), high], false),
+        (None, None, Some(middle)) => {
+            let low = middle.saturating_sub(size.div_euclid(2));
+            ([low, low.saturating_add(size)], false)
+        }
+        (None, None, None) => ([start, end], false),
+    }
+}
+
+/// HUD-031A: gives control `id` the new edges of the stretched axes; its direct children whose rectangle was its own
+/// take the new one (as in HUD-108), the others stay where they are.
+fn stretch(tree: &mut UiTree, id: NodeId, x: Option<[i32; 2]>, y: Option<[i32; 2]>) {
+    let Some(node) = tree.node(id) else { return };
+    let old = node.rect;
+    let mut new = old;
+    if let Some([l, r]) = x {
+        new[0] = l;
+        new[2] = r;
+    }
+    if let Some([t, b]) = y {
+        new[1] = t;
+        new[3] = b;
+    }
+    let children = node.children().to_vec();
+    for id in std::iter::once(id).chain(children) {
+        let Some(node) = tree.node_mut(id) else { continue };
+        if node.rect == old {
+            node.rect = new;
+            if node.hit == Some(old) {
+                node.hit = Some(new);
+            }
+            if node.drag == Some(old) {
+                node.drag = Some(new);
+            }
+        }
+    }
+}
+
+fn shift(tree: &mut UiTree, id: NodeId, [x, y]: [i32; 2]) {
+    let Some(node) = tree.node_mut(id) else { return };
+    node.rect = moved(node.rect, [x, y]);
+    node.drag = node.drag.map(|rect| moved(rect, [x, y]));
+    node.hit = node.hit.map(|rect| moved(rect, [x, y]));
+    for child in node.children().to_vec() {
+        shift(tree, child, [x, y]);
+    }
+}
+
+fn moved([l, t, r, b]: Rect, [x, y]: [i32; 2]) -> Rect {
+    [
+        l.saturating_add(x),
+        t.saturating_add(y),
+        r.saturating_add(x),
+        b.saturating_add(y),
+    ]
 }
 
 pub(super) fn clicked(tree: &UiTree, lookup: &Lookup<'_>, frame: &UiFrame, control: &str) -> bool {
@@ -246,5 +641,160 @@ impl Player {
                     == Some(self.nation)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cs_ui::placement::UiScale;
+
+    /// A bar of parts: `bar` with a `frame` of its own rectangle and a `knob`, its `fill` beside them, and a `badge`.
+    const LAYOUT: &str = "format=1\ndesign_size=[1000,100]\n[root]\nkind='window'\nrect=[0,0,1000,100]\n\
+        [[root.children]]\nid='bar'\nkind='window'\nrect=[100,60,400,100]\n\
+        [[root.children.children]]\nid='frame'\nkind='window'\nrect=[0,0,300,40]\n\
+        [[root.children.children]]\nid='knob'\nkind='window'\nrect=[20,10,30,20]\n\
+        [[root.children.children]]\nid='fill'\nkind='window'\nrect=[0,10,300,20]\n\
+        [[root.children]]\nid='badge'\nkind='window'\nrect=[0,0,50,20]\n";
+
+    fn place(to: &str, edge: RuleEdge, offset: i32) -> Option<RulePlace> {
+        Some(RulePlace {
+            to: to.into(),
+            edge,
+            offset,
+        })
+    }
+
+    fn rule(control: &str) -> TaskbarRule {
+        TaskbarRule {
+            control: control.into(),
+            left: None,
+            right: None,
+            top: None,
+            bottom: None,
+            centre: None,
+        }
+    }
+
+    fn rect(tree: &UiTree, path: &str) -> Rect {
+        tree.node(find_path(tree, path).unwrap()).unwrap().rect
+    }
+
+    // HUD-031A (Q-2400): the rules run in order on the rectangles the earlier ones left. One edge moves a control with
+    // its children and keeps its size; two stretch it, its children staying, except one whose rectangle was its own;
+    // `centre` puts its middle on the viewport's (rounded down); a rule naming a missing control is skipped.
+    #[test]
+    fn hud_031a_q2400_rules_move_stretch_and_centre_in_order_and_skip_missing_controls() {
+        let layout = cs_formats::layout::read(LAYOUT.as_bytes()).unwrap();
+        let mut tree = UiTree::new(&layout.root, UiScale::default());
+        let viewport = [0, 0, 1281, 768];
+        let rules = [
+            TaskbarRule {
+                right: place(VIEWPORT, RuleEdge::Right, 0),
+                ..rule("bar")
+            },
+            TaskbarRule {
+                left: place("bar", RuleEdge::Left, 31),
+                right: place("bar", RuleEdge::Right, -22),
+                ..rule("bar/fill")
+            },
+            TaskbarRule {
+                left: place(VIEWPORT, RuleEdge::Left, 0),
+                right: place(VIEWPORT, RuleEdge::Right, 0),
+                ..rule("bar")
+            },
+            TaskbarRule {
+                centre: place(VIEWPORT, RuleEdge::Centre, 0),
+                bottom: place("bar", RuleEdge::Top, 0),
+                ..rule("badge")
+            },
+            TaskbarRule {
+                left: place(VIEWPORT, RuleEdge::Left, 0),
+                ..rule("gone")
+            },
+            TaskbarRule {
+                top: place("bar/nowhere", RuleEdge::Top, 0),
+                ..rule("badge")
+            },
+        ];
+        let mut missing = Vec::new();
+        apply_rules(&mut tree, &rules, viewport, |path| missing.push(path.to_owned()));
+        assert_eq!(rect(&tree, "bar"), [0, 60, 1281, 100]);
+        // Moved with the bar by the first rule, then given the stretched bar's rectangle as its own.
+        assert_eq!(rect(&tree, "bar/frame"), [0, 60, 1281, 100]);
+        // Moved with the bar, then left where it was by the stretch.
+        assert_eq!(rect(&tree, "bar/knob"), [1001, 70, 1011, 80]);
+        assert_eq!(rect(&tree, "bar/fill"), [1012, 70, 1259, 80]);
+        // ⌊1281 ÷ 2⌋ = 640, so the 50 px badge starts at 615; its bottom is the bar's top.
+        assert_eq!(rect(&tree, "badge"), [615, 40, 665, 60]);
+        assert_eq!(missing, ["gone", "bar/nowhere"]);
+    }
+
+    fn state(name: &str) -> TaskbarStateRow {
+        TaskbarStateRow {
+            name: name.into(),
+            show: Vec::new(),
+            inert: Vec::new(),
+        }
+    }
+
+    fn button(control: &str, action: Action, arg: &str) -> TaskbarButton {
+        TaskbarButton {
+            control: control.into(),
+            action,
+            arg: Some(ActionArgument::Text(arg.into())),
+            delay: 0.0,
+            show_when: Vec::new(),
+            off_zones: Vec::new(),
+            confirm: None,
+        }
+    }
+
+    // HUD-031A (Q-2400): `taskbar_state` enters its state or, when it holds, goes back to the one before; going back
+    // walks the stack one step at a time (Q-2400 reading), which is at most as deep as there are states.
+    // `taskbar_control` shows and hides its control; both act on the bar and are not returned, other buttons are.
+    #[test]
+    fn hud_031a_q2400_state_buttons_enter_and_go_back_and_control_buttons_toggle() {
+        let buttons = vec![
+            button("btn_long", Action::TaskbarState, "long"),
+            button("btn_fold", Action::TaskbarState, "folded"),
+            button("btn_short", Action::TaskbarState, "short"),
+            button("btn_panel", Action::TaskbarControl, "Base_Panel"),
+            button("btn_status", Action::Window, "status"),
+        ];
+        let parts = Parts {
+            states: vec![state("short"), state("long"), state("folded")],
+            ..Parts::default()
+        };
+        let mut bar = TaskBar::new(1, buttons, parts);
+        let press = |bar: &mut TaskBar, index: usize| {
+            bar.pending.push((0.0, index));
+            bar.ready(0.0)
+        };
+        assert_eq!(bar.state, 0);
+        assert!(press(&mut bar, 0).is_empty());
+        assert_eq!((bar.state, bar.before.as_slice()), (1, [0].as_slice()));
+        press(&mut bar, 1);
+        assert_eq!((bar.state, bar.before.as_slice()), (2, [0, 1].as_slice()));
+        press(&mut bar, 1);
+        assert_eq!((bar.state, bar.before.as_slice()), (1, [0].as_slice()));
+        press(&mut bar, 0);
+        assert_eq!(bar.state, 0);
+        assert!(bar.before.is_empty());
+        // Back with nothing before: the state stays.
+        press(&mut bar, 2);
+        assert_eq!(bar.state, 0);
+        // Entering other states keeps at most three before.
+        for index in [0, 1, 2, 0, 1] {
+            press(&mut bar, index);
+        }
+        assert_eq!(bar.before.len(), 3);
+        assert!(press(&mut bar, 3).is_empty());
+        assert!(bar.shown_controls.contains("base_panel"));
+        press(&mut bar, 3);
+        assert!(bar.shown_controls.is_empty());
+        let others = press(&mut bar, 4);
+        assert_eq!(others.len(), 1);
+        assert_eq!(others[0].control, "btn_status");
     }
 }

@@ -153,6 +153,8 @@ pub struct Core {
     reply_names: BTreeMap<u16, &'static str>,
     next_seq: u16,
     pub(crate) notices: Vec<Notice>,
+    /// The string IDs of `notices` made from one string, by index into `notices` (HUD-109's groups, Q-2401).
+    pub(crate) notice_strings: BTreeMap<usize, String>,
     pub(crate) sounds: Vec<String>,
     /// IWN-006 (Q-2247): the cells each window itself changed since it opened (a placement, a return or a
     /// service's result), by the source they show; they skip the `opening` count rows until the window next opens.
@@ -669,8 +671,24 @@ impl Core {
 
     pub fn line(&mut self, data: &Data<'_>, id: &str, colour: u32) {
         if let Some(text) = data.text(id, &[]) {
-            self.notices.push(Notice { text, colour });
+            self.notice_from(id, text, colour);
         }
+    }
+
+    /// A notice made from string `id`, which puts its line in its HUD-109 group (Q-2401).
+    pub(crate) fn notice_from(&mut self, id: &str, text: String, colour: u32) {
+        self.notice_strings.insert(self.notices.len(), id.to_owned());
+        self.notices.push(Notice { text, colour });
+    }
+
+    /// The notices so far, each with the ID of the string it was made from when it was made from one.
+    pub(crate) fn take_notices(&mut self) -> Vec<(Notice, Option<String>)> {
+        let mut strings = std::mem::take(&mut self.notice_strings);
+        std::mem::take(&mut self.notices)
+            .into_iter()
+            .enumerate()
+            .map(|(index, notice)| (notice, strings.remove(&index)))
+            .collect()
     }
 
     /// IWN-097 (Q-1932): a change of the carried money from `old` to `new` by an `InventoryUpdate` whose `reason`
@@ -693,10 +711,7 @@ impl Core {
         };
         let amount = new.abs_diff(old);
         if let Some(text) = data.text(id, &[("amount", Format::UInt(amount))]) {
-            self.notices.push(Notice {
-                text,
-                colour: data.integer(colour_key, u32::MAX),
-            });
+            self.notice_from(id, text, data.integer(colour_key, u32::MAX));
         }
     }
 

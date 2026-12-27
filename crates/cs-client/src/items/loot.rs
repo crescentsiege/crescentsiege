@@ -201,14 +201,20 @@ impl Loot {
                     args.push(("item", Format::Text(&name)));
                     "items.loot.notice"
                 };
+                // HUD-109 (Q-2401): the line's group follows the string it was made from.
                 let line = (local && *item != 0)
-                    .then(|| data.text("items.loot.self", &args))
+                    .then(|| {
+                        data.text("items.loot.self", &args)
+                            .map(|line| ("items.loot.self", line))
+                    })
                     .flatten()
-                    .or_else(|| data.text(text, &args));
+                    .or_else(|| data.text(text, &args).map(|line| (text, line)));
                 // Q-1912: an item's line may take its tooltip's title colour; money keeps the fixed colour.
                 let fixed = data.integer("iwn.loot.notice_colour", u32::MAX);
                 let colour = title_colour.filter(|_| *item != 0).unwrap_or(fixed);
-                controls::notice(core, line, colour);
+                if let Some((id, line)) = line {
+                    core.notice_from(id, line, colour);
+                }
                 if local {
                     let matching = self
                         .pending
