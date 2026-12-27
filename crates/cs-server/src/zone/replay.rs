@@ -56,6 +56,12 @@ pub(crate) enum NpcAction {
     Turn(f32),
     Emote(u16),
     Attack(EntityId),
+    /// Q-2352 (REF-020A `remote_attack` at the character): one basic strike at the entity that always lands,
+    /// taking exactly `hp`.
+    Blow {
+        target: EntityId,
+        hp: u32,
+    },
     /// Kills any live NPC of the zone, as if the resident character dealt the last hit.
     Kill(Option<CharId>),
     /// Q-2343 (REF-020A `despawn`): a live replay spawn leaves the world without dying.

@@ -556,6 +556,9 @@ pub(super) struct Recording {
     pub arrivals: Vec<(ArrivalKind, String)>,
     /// REF-014 (Q-2063): a sequence capture's `chase_stop`, its target a placement of the start.
     pub chase_stop: Option<ChaseStop>,
+    /// TST-050: whether the start is a played sequence's ([`Recording::read_sequence`]); Q-2355: its server then
+    /// begins without the protection on entry.
+    pub played: bool,
 }
 
 impl Recording {
@@ -617,6 +620,7 @@ impl Recording {
             shared,
             arrivals,
             chase_stop: None,
+            played: false,
         })
     }
 
@@ -795,6 +799,7 @@ impl Recording {
             shared,
             arrivals,
             chase_stop,
+            played: false,
         })
     }
 
@@ -871,6 +876,7 @@ impl Recording {
                 shared: false,
                 arrivals,
                 chase_stop: None,
+                played: true,
             },
             tail,
         ))
@@ -1453,7 +1459,7 @@ fn validate_steps(steps: &[Step], rate: f64, viewport: [u32; 2]) -> Result<BTree
     Ok(marks)
 }
 
-fn action_name(action: &Action) -> &'static str {
+pub(super) fn action_name(action: &Action) -> &'static str {
     match action {
         Action::Click { .. } => "click",
         Action::Dclick { .. } => "dclick",
@@ -1962,6 +1968,7 @@ mod tests {
             shared: false,
             arrivals: vec![],
             chase_stop: None,
+            played: false,
         };
         // The still's row is at 14 s, at rest for the second before.
         let checkpoint = Checkpoint {

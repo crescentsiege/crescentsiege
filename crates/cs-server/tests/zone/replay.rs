@@ -1,6 +1,7 @@
 use cs_bot::proto::{
-    AttackKind, AttackResult, Death, EntityAction, EntityId, EntityMove, EntitySpawn, ItemCode, LevelChange,
-    Notice, NpcWindow, QuestCounter, SelfStats, Teleport, ZoneChange, entity_state_bits,
+    AttackKind, AttackOutcome, AttackResult, Death, EntityAction, EntityId, EntityMove, EntitySpawn,
+    ItemCode, LevelChange, Notice, NpcWindow, QuestCounter, SelfStats, Teleport, ZoneChange,
+    entity_state_bits,
 };
 use cs_formats::strings;
 use cs_pack_core::{AssetKind, Role as AssetRole};
@@ -650,6 +651,48 @@ async fn npc_attack_for_test() {
     assert_eq!((stats.hp, stats.hp_source), (88, Some(npc)));
     advance_ticks(&replay.server, 40).await;
     zone_barrier(&mut replay.watcher.bot, npc, |msg| npc_activity(msg, npc)).await;
+    replay.server.shutdown().await.unwrap();
+}
+
+/// Q-2352 (REF-020A `remote_attack` of a monster at the character): `npc_blow_for_test` strikes once as the NPC's
+/// own basic strike that always lands, taking exactly the given HP whatever the combat rules give (12 here, as
+/// `npc_attack_for_test` shows), from a held NPC and with no wait for its strike interval. An unknown target and the
+/// NPC itself are refused.
+#[tokio::test]
+async fn npc_blow_for_test() {
+    let mut replay = Replay::start().await;
+    let npc = replay.spawn().await;
+    let target = replay.player.entity;
+    for (zone, attacker, at, kind) in [
+        (1, npc, u32::MAX, ReplayHookErrorKind::NoEntity),
+        (1, npc, npc, ReplayHookErrorKind::NoEntity),
+        (1, u32::MAX, target, ReplayHookErrorKind::NoEntity),
+        (99, npc, target, ReplayHookErrorKind::ZoneUnavailable),
+    ] {
+        assert_eq!(
+            failure(
+                replay
+                    .server
+                    .npc_blow_for_test(WORLD, zone, attacker, at, 5)
+                    .await
+            ),
+            kind
+        );
+    }
+    for hp in [95, 90] {
+        replay
+            .server
+            .npc_blow_for_test(WORLD, 1, npc, target, 5)
+            .await
+            .unwrap();
+        let seen = strike_seen(&mut replay.watcher.bot, npc).await;
+        assert_eq!(
+            (seen.target, seen.kind, seen.result, seen.damage),
+            (target, Some(AttackKind::Strike), AttackOutcome::Hit, 5)
+        );
+        let stats = stats_seen(&mut replay.player.bot).await;
+        assert_eq!((stats.hp, stats.hp_source), (hp, Some(npc)));
+    }
     replay.server.shutdown().await.unwrap();
 }
 

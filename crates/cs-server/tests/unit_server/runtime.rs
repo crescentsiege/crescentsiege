@@ -7,7 +7,7 @@ use cs_bot::LeaveAnswer;
 use cs_bot::proto::{MoveInput, MoveMode, Role, ServerMessage};
 use cs_storage::GmLevel;
 
-use super::{Content, PASSWORD, Seed, Timed, WORLD, World, hello, session_barrier, zone_barrier};
+use super::{Content, PASSWORD, Seed, Timed, WORLD, World, hello, paused, session_barrier, zone_barrier};
 
 fn step(seq: u16, position: [f32; 3]) -> MoveInput {
     MoveInput {
@@ -98,33 +98,31 @@ async fn srv_011_characters_are_saved_on_logout_on_zone_change_and_every_save_in
     // Nothing is written between saves.
     assert_eq!(world.saved(walker).await.position, [6.0, 0.0, 4.0]);
 
-    // The interval runs on Tokio's clock, paused here and stepped five seconds at a time, each
-    // step with traffic so that no idle timer fires. The paused clock also jumps to the next
-    // timer whenever the runtime waits on the database, so each read is judged by the clock
-    // around it: a save seen by a read that ended before the interval is early; a read that
-    // starts past the interval may still miss a save that just fell due (the session can answer
-    // the barrier first), but the next step's barrier is answered only after that save.
-    tokio::time::pause();
-    let started = tokio::time::Instant::now();
-    let interval = 60.0;
-    let (mut late, mut saved_at) = (false, None);
-    for _ in 0..20 {
-        tokio::time::advance(Duration::from_secs(5)).await;
-        session_barrier(&mut bot).await;
-        session_barrier(&mut gm_bot).await;
-        let before = started.elapsed().as_secs_f32();
-        let unsaved = world.saved(walker).await.position == [6.0, 0.0, 4.0];
-        let after = started.elapsed().as_secs_f32();
-        if !unsaved {
-            // The character joined just before the clock was paused.
-            assert!(after >= interval - 1.0, "saved by {after} s, before the interval");
-            saved_at = Some(after);
-            break;
+    // The interval runs on Tokio's clock, paused here and held (TST-007): it moves only by steps
+    // of five seconds, each with traffic so that no idle timer fires, and never while the runtime
+    // waits on the database. A save seen before the interval is early; the read at the step that
+    // reaches the interval may still miss a save that just fell due (the session can answer the
+    // barrier first), but the next step's barrier is answered only after that save.
+    let saved_at = paused(async {
+        let started = tokio::time::Instant::now();
+        let interval = 60.0;
+        let mut late = false;
+        for _ in 0..20 {
+            tokio::time::advance(Duration::from_secs(5)).await;
+            session_barrier(&mut bot).await;
+            session_barrier(&mut gm_bot).await;
+            let at = started.elapsed().as_secs_f32();
+            if world.saved(walker).await.position != [6.0, 0.0, 4.0] {
+                // The character joined just before the clock was paused.
+                assert!(at >= interval - 1.0, "saved by {at} s, before the interval");
+                return Some(at);
+            }
+            assert!(!late, "not saved at {at} s, a step after the interval");
+            late = at >= interval;
         }
-        assert!(!late, "not saved at {before} s, a step after the interval");
-        late = before >= interval;
-    }
-    tokio::time::resume();
+        None
+    })
+    .await;
     saved_at.expect("no periodic save in 100 s");
     let saved = world.saved(walker).await;
     assert_eq!(

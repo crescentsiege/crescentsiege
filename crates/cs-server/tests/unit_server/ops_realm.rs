@@ -363,7 +363,9 @@ async fn ops_srv_003_a_stop_with_two_players_online_warns_and_saves_both_and_a_r
     assert_eq!(world.saved(alpha).await.position, [6.0, 0.0, 4.0]);
     assert_eq!(world.saved(beta).await.position, [8.0, 0.0, 4.0]);
 
-    // `systemctl stop` or `docker stop`: one SIGTERM. The countdown runs on Tokio's paused clock.
+    // `systemctl stop` or `docker stop`: one SIGTERM. The countdown runs on Tokio's paused clock,
+    // unheld (TST-007): its timers need the clock's jumps, and no wait here has a Tokio deadline
+    // that a jump while the storage thread saves could pass.
     tokio::time::pause();
     let (signals, received) = mpsc::unbounded_channel();
     let World {
@@ -450,7 +452,7 @@ async fn ops_srv_002_srv_003_cs_server_shutdown_warns_a_player_saves_and_exits_z
     let admin = world.server().admin_lines_for_test().unwrap();
 
     // The server runs as `cs-server run` does; no signal comes. The countdown runs on Tokio's
-    // paused clock.
+    // paused clock, unheld as in the test above (TST-007).
     tokio::time::pause();
     let (_signals, received) = mpsc::unbounded_channel();
     let World {

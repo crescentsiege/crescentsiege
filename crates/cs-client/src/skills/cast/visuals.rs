@@ -476,12 +476,12 @@ impl SkillEffects {
                 }
             }
             let lift = profile.float("effects.ground_lift").unwrap_or(0.1) as f32;
+            // FXR-061A: a skill's ground board lies on the walkable surface within a step of the own feet.
             let ground = TerrainGround {
                 terrain: world.geometry.terrain,
+                collision: world.geometry.collision,
                 lift,
-                standing: |point: cs_world::movement::Vec2| {
-                    world.geometry.entity_ground(Vec3::new(point.x, 0.0, point.y))
-                },
+                feet: world.local_player().map(|player| player.position.y),
             };
             // FXR-099: a request that waited for its bundle (ENG-067) plays its sound as it starts.
             let started = effects.advance_gameplay_effects(

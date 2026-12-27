@@ -162,6 +162,8 @@ pub struct WorldScene {
     audio: Option<WorldAudio>,
     gameplay_audio: Option<(Vec<EffectSound>, ZoneMusicInput)>,
     audio_step: AudioStep,
+    /// The own character's feet height, the reference of a ground board's step limit (FXR-061A).
+    own_feet: Option<f32>,
     pub(crate) select: Option<SelectZone>,
 }
 
@@ -431,6 +433,7 @@ impl WorldScene {
                 audio,
                 gameplay_audio: None,
                 audio_step: AudioStep::default(),
+                own_feet: None,
                 select,
             });
         } else if let Some(scene) = current.as_mut() {
@@ -762,16 +765,12 @@ impl WorldScene {
     ) -> Result<T> {
         let (render, env_camera) = self.frame_cameras(camera, size, profile, fixed)?;
         let effect_camera = effect_camera(&render, &env_camera, self.lens, size);
-        let base = self.zone.terrain.terrain();
-        let collision = &self.zone.collision;
-        let ground = TerrainGround {
-            terrain: base,
-            lift: profile.float("effects.ground_lift").unwrap_or(0.1) as f32,
-            standing: |point| {
-                let surface = collision.surfaces(point, collision.ray_top, None).highest;
-                surface.into_iter().chain(base.height_at(point)).reduce(f32::max)
-            },
-        };
+        let ground = effect_ground(
+            self.zone.terrain.terrain(),
+            &self.zone.collision,
+            profile,
+            self.own_feet,
+        );
         let effects = &mut self.zone.effects;
         let frame = EffectFrame {
             camera: &effect_camera,
@@ -969,14 +968,7 @@ impl WorldScene {
         }
         let base = terrain.terrain();
         let collision = &self.zone.collision;
-        let ground = TerrainGround {
-            terrain: base,
-            lift: profile.float("effects.ground_lift").unwrap_or(0.1) as f32,
-            standing: |point| {
-                let surface = collision.surfaces(point, collision.ray_top, None).highest;
-                surface.into_iter().chain(base.height_at(point)).reduce(f32::max)
-            },
-        };
+        let ground = effect_ground(base, collision, profile, self.own_feet);
         let effect_frame = EffectFrame {
             camera: &effect_camera,
             ground: &ground,
@@ -1437,6 +1429,12 @@ impl WorldScene {
         update(&mut self.zone.effects, geometry)
     }
 
+    /// FXR-061A: the own character's feet height for the ground boards of the following frames; `None` without an
+    /// own character, where a board's limit is taken from the effect's origin.
+    pub fn set_own_feet(&mut self, feet: Option<f32>) {
+        self.own_feet = feet;
+    }
+
     pub fn effects_mut(&mut self) -> &mut WorldEffects {
         &mut self.zone.effects
     }
@@ -1824,6 +1822,22 @@ pub fn camera_at(terrain: &Terrain, lap: f64, low: bool) -> Result<Camera> {
     })
 }
 
+/// The effects' ground (FXR-006): the terrain lifted by `effects.ground_lift`, and for ground boards the zone's walkable
+/// surface within a step of the own feet, `feet`, or of the effect's origin without them (FXR-061A).
+fn effect_ground<'a>(
+    terrain: &'a Terrain,
+    collision: &'a ZoneCollision,
+    profile: &cs_profile::Profile,
+    feet: Option<f32>,
+) -> TerrainGround<'a> {
+    TerrainGround {
+        terrain,
+        collision,
+        lift: profile.float("effects.ground_lift").unwrap_or(0.1) as f32,
+        feet,
+    }
+}
+
 /// GST-088 (Q-1560): the select shadow's quad lies at the character's own height, tilted to the terrain normal
 /// below it, so a slot standing above its ground keeps the shadow at its feet. `None` off the terrain.
 fn select_shadow_ground(terrain: &Terrain, position: Vec3) -> Option<ShadowGround> {
@@ -1922,6 +1936,134 @@ mod tests {
                 "quad is not tilted to the terrain"
             );
         }
+    }
+
+    /// Flat terrain at height 0 over 0 … 128 m, and one collision cell over −4 … 12 m holding `floors`: upward
+    /// faces at the given heights over the board's point (1, 1).
+    fn board_scene(floors: &[f32]) -> (Terrain, ZoneCollision) {
+        use cs_formats::terrain::{Cell, Header, LayerBlend, NO_TILE, Terrain as TerrainAsset};
+        use cs_world::collision::{CellKind, Face, Grid, MainCell};
+        use cs_world::terrain::TerrainSettings;
+
+        const SIDE: usize = 33;
+        let asset = TerrainAsset {
+            header: Header {
+                samples_per_side: SIDE as u32,
+                cell_size: 4.0,
+                origin: [0.0; 2],
+                layer_blend: LayerBlend::Add,
+                colour_map_double_inset: false,
+            },
+            heights: vec![0.0; SIDE * SIDE],
+            normals: None,
+            cells: vec![
+                Cell {
+                    tiles: [NO_TILE; 2],
+                    orientations: [0; 2],
+                    colour_map_cell: false,
+                };
+                (SIDE - 1) * (SIDE - 1)
+            ],
+            tiles: None,
+            colour_map: None,
+            light_map: None,
+            water: None,
+        };
+        let terrain = Terrain::new(asset, TerrainSettings::default()).unwrap();
+        let faces: Vec<Face> = floors
+            .iter()
+            .map(|&y| Face {
+                vertices: [
+                    Vec3::new(-2.0, y, -2.0),
+                    Vec3::new(-2.0, y, 6.0),
+                    Vec3::new(6.0, y, -2.0),
+                ],
+                flags: 0,
+            })
+            .collect();
+        let collision = ZoneCollision {
+            grid: Grid {
+                origin: Vec2::splat(-4.0),
+                sub_cell_size: 16.0,
+                sub_cells_per_cell: 1,
+                cells_x: 1,
+                cells_z: 1,
+            },
+            ray_top: 16.0,
+            cells: vec![MainCell {
+                kind: CellKind::Normal,
+                face_lists: vec![(0..faces.len() as u32).collect()],
+                arrival_face_lists: Vec::new(),
+            }],
+            faces,
+            arrival_faces: None,
+        };
+        (terrain, collision)
+    }
+
+    /// Checks a ground board's standing height at (1, 1) over `floors`, with the own feet `feet` and the effect's
+    /// origin at `origin`, as the world scene's effects query it.
+    #[track_caller]
+    fn assert_board(floors: &[f32], feet: Option<f32>, origin: f32, expected: f32) {
+        use cs_world::effects::GroundQuery;
+        let profile = Profile::defaults(
+            &engine::profile_schema().unwrap(),
+            &engine::engine_tables().unwrap(),
+        );
+        let (terrain, collision) = board_scene(floors);
+        let height = effect_ground(&terrain, &collision, &profile, feet)
+            .standing_height(Vec2::ONE, origin)
+            .unwrap();
+        assert!(
+            (height - expected).abs() < 1e-4,
+            "floors {floors:?}, feet {feet:?}, origin {origin}: {height} != {expected}"
+        );
+    }
+
+    /// FXR-061A: a raised floor 0.3 m up, which the character stands on or can step onto, takes the board.
+    #[test]
+    fn fxr_061a_a_board_lies_on_a_raised_floor_within_a_step() {
+        assert_board(&[0.3], Some(0.0), 0.0, 0.3);
+        assert_board(&[0.3], Some(0.3), 0.3, 0.3);
+    }
+
+    /// FXR-061A: a roof 3 m up is never the board's surface: the board lies on the terrain.
+    #[test]
+    fn fxr_061a_a_board_under_a_roof_lies_on_the_terrain() {
+        assert_board(&[3.0], Some(0.0), 0.0, 0.0);
+    }
+
+    /// FXR-061A: under an arch 3 m up over a raised floor 0.3 m up, the board lies on the raised floor, the surface
+    /// nearest the terrain, in either face order.
+    #[test]
+    fn fxr_061a_a_board_under_an_arch_lies_on_the_raised_floor_below_it() {
+        assert_board(&[3.0, 0.3], Some(0.0), 0.0, 0.3);
+        assert_board(&[0.3, 3.0], Some(0.3), 0.3, 0.3);
+    }
+
+    /// FXR-061A: a floor 0.8 m up is more than 0.5 m above feet on the terrain, so the board lies on the terrain;
+    /// from feet 0.4 m up it is within the step.
+    #[test]
+    fn fxr_061a_a_board_below_a_floor_too_high_to_step_onto_lies_on_the_terrain() {
+        assert_board(&[0.8], Some(0.0), 0.0, 0.0);
+        assert_board(&[0.8], Some(0.4), 0.0, 0.8);
+    }
+
+    /// FXR-061A: without an own character (a preview, a front-end scene) the limit is 0.5 m above the effect's
+    /// origin; with one, the own feet decide.
+    #[test]
+    fn fxr_061a_without_an_own_character_the_limit_is_half_a_metre_above_the_origin() {
+        assert_board(&[0.8], None, 0.0, 0.0);
+        assert_board(&[0.8], None, 0.4, 0.8);
+        assert_board(&[0.8], Some(0.0), 0.4, 0.0);
+    }
+
+    /// FXR-061A: a character on an upper floor 3 m up, over a raised floor 0.3 m up, has its board on the raised
+    /// floor, the surface nearest the terrain, not the highest one within the step. Settled on crescentsiege#159
+    /// (15865): the reference client chooses from the terrain too, so this is intended; keep it.
+    #[test]
+    fn fxr_061a_on_an_upper_floor_the_board_takes_the_surface_nearest_the_terrain() {
+        assert_board(&[0.3, 3.0], Some(3.0), 3.0, 0.3);
     }
 
     #[test]

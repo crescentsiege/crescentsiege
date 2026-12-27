@@ -64,6 +64,8 @@ Options:
                                 [--filter <row id or sequence>: only that row or sequence]
                                 [--compare <report>: compare an earlier report's lines again, in place of
                                  --content; nothing is played]
+                                [--frames <seconds>: write the frame CS shows every that many seconds,
+                                 and 0.1 s after each step, as <report>/<line>/<sequence>/frames/<t>.png]
   --dev --run-captures <dir>    compare front captures with --content and --report <dir>
                                 [--filter <capture>: only the capture with that folder name or path]
                                 [--fit-npc-facing <template>[@x,z] with --filter: print each heading's

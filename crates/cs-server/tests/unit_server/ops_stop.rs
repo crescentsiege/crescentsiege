@@ -55,7 +55,9 @@ async fn ops_tst_046_srv_003_a_stop_file_shuts_the_server_down_and_the_ready_fil
     })
     .await;
 
-    // From here the stop file's polling runs on Tokio's paused clock: no wall-clock wait.
+    // From here the stop file's polling runs on Tokio's paused clock: no wall-clock wait. It runs
+    // unheld (TST-007), as the polling needs the clock's jumps; the waits on the saves are bounded
+    // in real time instead.
     tokio::time::pause();
     let World { harness, _release } = world;
     let run = tokio::spawn({
@@ -146,6 +148,8 @@ async fn run_with_signals(
     PathBuf,
 ) {
     let ready = dir.join("cs-server.ready");
+    // Unheld (TST-007): the countdown and the ready file's polling need the clock's jumps; the
+    // waits on the saves are bounded in real time, and move the clock 1 ms at a time at most.
     tokio::time::pause();
     let (signals, received) = mpsc::unbounded_channel();
     let World {

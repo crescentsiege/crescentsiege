@@ -76,6 +76,63 @@ impl FrontRuntime {
         Ok(notes)
     }
 
+    /// TST-050 (dev, a played sequence's notes): from now on, what becomes of each `hotkey:N` press is traced, from
+    /// its key's binding to the bar and the skill checks; [`Self::take_hotkey_trace`] takes the lines.
+    #[cfg(feature = "dev")]
+    pub(crate) fn trace_hotkey_presses(&mut self) {
+        self.input.trace_hotkey_misses();
+        if let Some(hud) = &mut self.hud {
+            hud.items.hotkey.trace.get_or_insert_with(Default::default);
+        }
+    }
+
+    /// TST-050 (dev): the traced lines since the last call, each `hotkey:N: what happened`.
+    #[cfg(feature = "dev")]
+    pub(crate) fn take_hotkey_trace(&mut self) -> Vec<String> {
+        let mut lines = self.input.take_hotkey_misses();
+        if let Some(trace) = self.hud.as_mut().and_then(|hud| hud.items.hotkey.trace.as_mut()) {
+            lines.append(&mut trace.lines);
+        }
+        lines
+    }
+
+    /// TST-050 (dev): the skill checks' outcome of the skill a traced hotkey press handed on.
+    #[cfg(feature = "dev")]
+    pub(crate) fn note_hotkey_skill(&mut self, note: String) {
+        if let Some(trace) = self.hud.as_mut().and_then(|hud| hud.items.hotkey.trace.as_mut()) {
+            trace.skill = Some(note);
+        }
+    }
+
+    /// TST-050 (dev): each `hotkey:N` action of this frame was taken by `by` before the bar saw it.
+    #[cfg(feature = "dev")]
+    fn trace_hotkey_taken(&mut self, by: &str) {
+        if let Some(trace) = self.hud.as_mut().and_then(|hud| hud.items.hotkey.trace.as_mut()) {
+            trace.taken(&self.input.frame.actions, by);
+        }
+    }
+
+    /// TST-050 (dev, a played sequence's notes at t = 0): the hotkey bar as the client holds it, then for each of
+    /// `skills` (the start's hotkey skills) whether the client's skill table has it, whether its `known` check passes
+    /// and what a press would do now.
+    #[cfg(feature = "dev")]
+    pub(crate) fn hotkey_report(&self, skills: &[u32]) -> Vec<String> {
+        let Some(hud) = &self.hud else {
+            return vec!["hotkey bar at t = 0: there is no HUD".into()];
+        };
+        let options = Options::from_profile(&self.content.profile);
+        let data = data(
+            &self.content,
+            &self.options.language,
+            &hud.items.player,
+            &hud.items.rows,
+            &options,
+        );
+        let mut notes = vec![hud.items.hotkey.bar_report(&data)];
+        notes.extend(skills.iter().map(|&skill| self.skill_check_report(skill)));
+        notes
+    }
+
     #[cfg(feature = "dev")]
     pub(crate) fn replay_inventory_differences(
         &self,
@@ -453,10 +510,14 @@ impl FrontRuntime {
     /// only while a box holds the mouse, and keeps the binding actions and the wheel while a box takes the keys.
     pub(super) fn item_after_input(&mut self, frame: &mut UiFrame) {
         if self.screen != Screen::World {
+            #[cfg(feature = "dev")]
+            self.trace_hotkey_taken("nothing: the screen is not the world");
             return;
         }
         self.familiar_bar_after_input(frame.input.left.release);
         if self.seal_info_input(frame) || self.merchant_input(frame) {
+            #[cfg(feature = "dev")]
+            self.trace_hotkey_taken("the seal info or merchant window's mouse input");
             if let Some(hud) = &mut self.hud {
                 frame.events.extend(
                     hud.items
@@ -473,6 +534,8 @@ impl FrontRuntime {
             return;
         }
         if self.familiar_input(frame) {
+            #[cfg(feature = "dev")]
+            self.trace_hotkey_taken("the familiar window's input");
             frame.mouse_used = true;
             self.input.frame.mouse.left = Default::default();
             self.input.frame.mouse.right = Default::default();
@@ -481,6 +544,8 @@ impl FrontRuntime {
             return;
         }
         if self.item_child_answer(frame) {
+            #[cfg(feature = "dev")]
+            self.trace_hotkey_taken("an item box's answer");
             return;
         }
         let target = self.world_target().and_then(|selection| match selection {
@@ -509,6 +574,10 @@ impl FrontRuntime {
         );
         let hotkey_layout = hud.items.hotkey.layout();
         let (hotkey_mouse, hotkey_uses) = if trade_routes {
+            #[cfg(feature = "dev")]
+            if let Some(trace) = &mut hud.items.hotkey.trace {
+                trace.taken(&self.input.frame.actions, "the trade window's routes");
+            }
             (false, Vec::new())
         } else {
             hud.items.hotkey.input(
@@ -609,7 +678,21 @@ impl FrontRuntime {
         for usage in hotkey_uses {
             match usage {
                 hotkey::Use::Item(effect) => self.item_effects(vec![effect]),
-                hotkey::Use::Skill(skill) => self.request_cast(skill, target),
+                hotkey::Use::Skill(skill) => {
+                    #[cfg(feature = "dev")]
+                    if let Some(trace) = self.hud.as_mut().and_then(|hud| hud.items.hotkey.trace.as_mut()) {
+                        trace.skill = None;
+                    }
+                    self.request_cast(skill, target);
+                    #[cfg(feature = "dev")]
+                    if let Some(trace) = self.hud.as_mut().and_then(|hud| hud.items.hotkey.trace.as_mut()) {
+                        let note = trace
+                            .skill
+                            .take()
+                            .unwrap_or_else(|| "no skill checks ran (no world entities)".into());
+                        trace.lines.push(format!("skill {skill}: {note}"));
+                    }
+                }
             }
         }
         self.item_effects(effects);

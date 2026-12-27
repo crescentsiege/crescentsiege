@@ -8,8 +8,9 @@ use serde::{Deserialize, Serialize};
 /// One frame of the event line's clock, in seconds: events this close are one unordered group (Q-2324).
 pub const FRAME: f64 = 1.0 / 30.0;
 
-/// The kinds compared between the two clients (TST-051). `regen` and any other kind are recorded, never compared.
-pub const COMPARED: [&str; 17] = [
+/// The kinds compared between the two clients (TST-051). `regen` and any other kind are recorded, never compared;
+/// `hp_lost` is the character's own damage line (HUD-022).
+pub const COMPARED: [&str; 18] = [
     "action_start",
     "action_end",
     "attack_on",
@@ -17,6 +18,7 @@ pub const COMPARED: [&str; 17] = [
     "attack_refused",
     "cast_failed",
     "damage",
+    "hp_lost",
     "marker_off",
     "marker_on",
     "miss",

@@ -12,7 +12,13 @@ pub mod compare;
 pub mod events;
 pub mod record;
 
-use std::{collections::BTreeMap, fmt::Write as _, fs, path::Path, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    fmt::Write as _,
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use cs_engine::assets::Result;
 use cs_render::GpuDevice;
@@ -274,14 +280,28 @@ enum Played {
 /// Where a run's CS lines come from: played against a content release, or read from an earlier report.
 #[derive(Clone, Copy)]
 enum Lines<'a> {
-    Play(&'a Path),
+    /// Played against the release, writing the frame dump every so many seconds when there is one.
+    Play(&'a Path, Option<f64>),
     Again(&'a Path),
 }
 
 /// Runs `--run-sequences`: the rows of `root`'s matrix that `filter` selects (all without one), against the content
 /// release `release`, with the report in `out`. Returns whether no row failed.
+#[cfg(test)]
 pub(in crate::capture) fn run(root: &Path, release: &Path, out: &Path, filter: Option<&str>) -> Result<bool> {
-    run_lines(root, Lines::Play(release), out, filter)
+    run_with_frames(root, release, out, filter, None)
+}
+
+/// As [`run`]; with `frames` (`--frames <seconds>`), each played sequence also writes the frames CS shows every that
+/// many seconds of script time, and at each step's `t` plus 0.1 s, as `<out>/<line>/<sequence>/frames/<t>.png`.
+pub(in crate::capture) fn run_with_frames(
+    root: &Path,
+    release: &Path,
+    out: &Path,
+    filter: Option<&str>,
+    frames: Option<f64>,
+) -> Result<bool> {
+    run_lines(root, Lines::Play(release, frames), out, filter)
 }
 
 /// TST-051A: `--run-sequences <root> --compare <earlier>`: each selected sequence's CS line is read from the earlier
@@ -373,7 +393,7 @@ fn run_lines(root: &Path, lines: Lines<'_>, out: &Path, filter: Option<&str>) ->
                     let (events, steps) = saved(earlier, &folder, &path, id)?;
                     Ok((reference, events, steps))
                 }),
-                Lines::Play(release) => {
+                Lines::Play(release, every) => {
                     let content = match source.clone() {
                         Some(content) => Ok(content),
                         None => Content::open(release),
@@ -384,12 +404,13 @@ fn run_lines(root: &Path, lines: Lines<'_>, out: &Path, filter: Option<&str>) ->
                     content.and_then(|content| {
                         let reference = EventFile::read(&reference)?;
                         let view = row.view()?;
+                        let frames = every.map(|every| (out.join(&folder).join("frames"), every));
                         let (events, steps) = play(
                             &path,
                             id,
                             view,
                             (root, release),
-                            content,
+                            (content, frames),
                             &mut gpu,
                             &mut report.notes,
                         )?;
@@ -437,7 +458,7 @@ fn run_lines(root: &Path, lines: Lines<'_>, out: &Path, filter: Option<&str>) ->
         recording_delay: delay,
         compared_again: match lines {
             Lines::Again(earlier) => Some(earlier.display().to_string()),
-            Lines::Play(_) => None,
+            Lines::Play(..) => None,
         },
         clip_mapping: CLIP_MAPPING,
         rows: Vec::new(),
@@ -503,6 +524,14 @@ fn presses(action: &Action) -> bool {
     )
 }
 
+/// What a pressing step presses, for the notes: `key "1"`, or the action's kind.
+fn pressed_name(action: &Action) -> String {
+    match action {
+        Action::Key { name, .. } => format!("key {name:?}"),
+        other => model::action_name(other).to_owned(),
+    }
+}
+
 /// Plays the sequence in `folder` in `view` (the start's own without one) against the embedded server, from the
 /// sequences' `root` with the content `release`, and returns CS's event line and the `t` of each step.
 fn play(
@@ -510,7 +539,7 @@ fn play(
     id: String,
     view: Option<View>,
     (root, release): (&Path, &Path),
-    source: Arc<Content>,
+    (source, frames): (Arc<Content>, Option<(PathBuf, f64)>),
     gpu: &mut Option<GpuDevice>,
     notes: &mut Vec<String>,
 ) -> Result<(Vec<Event>, Vec<f64>)> {
@@ -537,12 +566,34 @@ fn play(
             .enumerate()
             .filter(|(_, step)| presses(&step.action))
             .map(|(index, step)| (index, step.t));
-        let recorder = EventRecorder::new(&live.front, pressed).whole_figure(view == Some(View::Follow));
+        let skills = recording
+            .manifest
+            .session
+            .start
+            .hotkeys
+            .iter()
+            .filter_map(|hotkey| hotkey.skill.as_ref()?.number())
+            .collect();
+        let recorder = EventRecorder::new(&live.front, pressed)
+            .whole_figure(view == Some(View::Follow))
+            .hotkey_skills(skills);
+        // TST-050: the notes say what became of each hotkey press.
+        live.front.trace_hotkey_presses();
+        live.draws_every_frame = true;
+        live.frame_dump = frames.map(|(dir, every)| live::FrameDump::new(dir, every, &steps, end));
         live.events = Some((recorder, end));
         let drive = live.drive(&recording, None, None);
         notes.append(&mut live.notes);
-        drive?;
         let (recorder, _) = live.events.take().ok_or("the event recorder was lost")?;
+        let steps: Vec<_> = recording
+            .steps
+            .iter()
+            .enumerate()
+            .filter(|(_, step)| presses(&step.action))
+            .map(|(index, step)| (index, step.t, pressed_name(&step.action)))
+            .collect();
+        notes.extend(recorder.hotkey_notes(&steps));
+        drive?;
         Ok(recorder.events())
     })();
     let stopped = local.shutdown();

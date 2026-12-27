@@ -2,7 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
@@ -125,6 +125,12 @@ pub(super) struct Live<'a> {
     pub listed: Option<ListedWindows>,
     /// TST-050: a played sequence's event line, recorded each frame, and the recorded time the play runs to.
     pub events: Option<(super::sequence::record::EventRecorder, f64)>,
+    /// TST-050 (`--run-sequences --frames`): the frames a played sequence writes as PNGs.
+    pub frame_dump: Option<FrameDump>,
+    /// TST-050: a played sequence draws every frame, as the client does in play: drawing loads the figures' models
+    /// (and with them the CHR-004 radii INP-064's attack distance reads) and sets their pick detail, so an event line
+    /// read from a replay that draws only some frames could differ from play.
+    pub draws_every_frame: bool,
     /// Q-2029 (REF-033): the start's `[[npc_pose]]` pins, which the client's NPCs hold from world entry.
     poses: Option<super::pose::Poses>,
     /// Q-2037 (REF-033): the capture's `[[cloud_phase]]` pins, each drawn in its checkpoint's first compared frame.
@@ -331,6 +337,8 @@ impl<'a> Live<'a> {
             fit: None,
             listed: None,
             events: None,
+            frame_dump: None,
+            draws_every_frame: false,
             poses,
             clouds,
             previews,
@@ -2052,6 +2060,7 @@ impl<'a> Live<'a> {
                 let own = self.front.world_entities().and_then(|store| store.own());
                 let drawn = own.and_then(|id| self.renderer.scene.entity_clips(id));
                 recorder.observe(&self.front, t, drawn);
+                recorder.hotkey_lines(t, self.front.take_hotkey_trace());
                 // TST-051A: how long the own figure's main controller still blends into its clip.
                 let left = own
                     .and_then(|id| self.renderer.scene.session_main(id))
@@ -2163,6 +2172,18 @@ impl<'a> Live<'a> {
                     tick as f64 / self.rate,
                     mark.t
                 ));
+            }
+            // TST-050: a played sequence draws each frame, as the client does; the dump writes some of those frames,
+            // so the event line is the same with it and without it.
+            let dump = self.frame_dump.as_mut().and_then(|dump| dump.due(t));
+            if self.draws_every_frame || dump.is_some() {
+                let image = self.image(tick, None, ReportPasses::default())?.image;
+                if let Some(path) = dump {
+                    if let Some(parent) = path.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    cs_engine::capture::images::write_png(&path, &image)?;
+                }
             }
             if let Some(recorder) = recorder.as_mut().filter(|writer| writer.wants(tick)) {
                 recorder.frame(
@@ -2492,6 +2513,48 @@ impl<'a> Live<'a> {
         self.renderer
             .frame_with_categories(&mut self.front, None, time, time, false, passes)
     }
+}
+
+/// TST-050: how long after each step's `t` the frame dump takes a frame, so the frame after each key is there.
+pub(super) const AFTER_STEP: f64 = 0.1;
+
+/// TST-050 (`--run-sequences --frames <seconds>`): the frames a played sequence writes into `dir` as PNGs, named by
+/// their `t` to 3 decimals ([`frame_name`]): one every `every` seconds of script time from 0 to the play's end, and one
+/// at each step's `t` plus [`AFTER_STEP`]; each is the first frame of the run at or after its time, and times that
+/// fall on one frame write it once.
+#[derive(Debug)]
+pub struct FrameDump {
+    dir: PathBuf,
+    times: Vec<f64>,
+    next: usize,
+}
+
+impl FrameDump {
+    pub fn new(dir: PathBuf, every: f64, steps: &[f64], end: f64) -> Self {
+        let count = if every > 0.0 && every.is_finite() {
+            (end.max(0.0) / every + 1e-9).floor() as u64 + 1
+        } else {
+            0
+        };
+        let mut times: Vec<f64> = (0..count).map(|n| n as f64 * every).collect();
+        times.extend(steps.iter().map(|t| t + AFTER_STEP));
+        times.sort_by(f64::total_cmp);
+        Self { dir, times, next: 0 }
+    }
+
+    /// The file the frame at `t` goes to, when a time of the dump is due by it.
+    fn due(&mut self, t: f64) -> Option<PathBuf> {
+        let start = self.next;
+        while self.times.get(self.next).is_some_and(|at| *at <= t + 1e-9) {
+            self.next += 1;
+        }
+        (self.next > start).then(|| self.dir.join(frame_name(t)))
+    }
+}
+
+/// TST-050: the file name of the dump's frame at `t`.
+pub fn frame_name(t: f64) -> String {
+    format!("{t:.3}.png")
 }
 
 /// The replay window's size: the recording's viewport (1024 × 768 for a REF-030 play session, a setup capture's own
@@ -3257,6 +3320,30 @@ fn closes_on_entry(item: EntryItem, first_session: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// TST-050 (`--frames`): the dump takes the first frame at or after each of its times, every 0.5 s here to the
+    /// end and 0.1 s after the step at 1.0 s, each frame once, named by its `t` to 3 decimals.
+    #[test]
+    fn tst_050_the_frame_dump_takes_each_due_frame_once() {
+        let mut dump = FrameDump::new(PathBuf::from("frames"), 0.5, &[1.0, 1.02], 2.0);
+        let written: Vec<String> = (0..=75)
+            .filter_map(|tick| dump.due(f64::from(tick) / 30.0))
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            written,
+            [
+                "0.000.png",
+                "0.500.png",
+                "1.000.png",
+                "1.100.png",
+                "1.133.png",
+                "1.500.png",
+                "2.000.png"
+            ]
+        );
+        assert_eq!(frame_name(1.0 / 3.0), "0.333.png");
+    }
 
     /// Q-2136 (REF-030): `first_session = true` keeps only the client side's entry boxes; the server's story scene,
     /// overlay and quest pop-ups are closed for every start, and the warning boxes only without a first session.

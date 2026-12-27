@@ -1826,6 +1826,48 @@ fn set_025_disabled_chat_hides_ignores_views_and_keeps_receiving() {
     assert_eq!(state(&session), first);
 }
 
+/// INP-031, HUD-006 (Q-2360, crescentsiege#160): with `hud.chat_view` bound to no key, its old key does nothing,
+/// `btn_option` still switches the view, and a chord from the player's settings switches it as the key did.
+#[test]
+fn inp_031_view_switch_without_keys_keeps_its_button_and_takes_a_player_chord() {
+    use toml::Value;
+    let mut source = source("");
+    let bindings = String::from_utf8(source.read(BINDINGS_FILE, 32 * 1024).unwrap()).unwrap();
+    let unbound = bindings.replace(
+        "action = \"hud.chat_view\"\nkeys = [\"KeyV\"]",
+        "action = \"hud.chat_view\"\nkeys = []",
+    );
+    assert_ne!(unbound, bindings);
+    source.insert(BINDINGS_FILE, unbound);
+    let mut session = Session::new(&source, script([]));
+    let view = |session: &Session| session.host.front.current_setting("interface.chat_view").cloned();
+    assert_eq!(view(&session), Some(Value::Integer(0)));
+    session.key(KeyCode::KeyV);
+    assert_eq!(view(&session), Some(Value::Integer(0)));
+    session.button("chat", &["btn_option"]);
+    // The view changes on the click's release frame; the stored setting shows it from the next frame.
+    session.advance(1);
+    assert_eq!(view(&session), Some(Value::Integer(1)));
+
+    let store = session.front().settings_store();
+    let mut table = store
+        .effective("input.bindings")
+        .unwrap()
+        .value
+        .as_table()
+        .unwrap()
+        .clone();
+    assert_eq!(table.get("hud.chat_view"), Some(&Value::Array(Vec::new())));
+    table.insert(
+        "hud.chat_view".into(),
+        Value::Array(vec![Value::String("KeyV".into())]),
+    );
+    store.commit("input.bindings", Value::Table(table)).unwrap();
+    session.advance(1);
+    session.key(KeyCode::KeyV);
+    assert_eq!(view(&session), Some(Value::Integer(2)));
+}
+
 // SET-026: committing `social.block_whispers` sends `WhisperBlock` and turns the whisper filter off, so the
 // filter toggle then unblocks and writes the setting back.
 #[test]

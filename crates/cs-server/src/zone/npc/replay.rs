@@ -187,6 +187,12 @@ impl Zone {
                 }
                 combat::resolve_strike(entity, target, fight::STRIKE, self).await;
             }
+            NpcAction::Blow { target, hp } => {
+                if target == entity || !self.replay_entity_alive(target) {
+                    return Err(ZoneError::ReplayEntity);
+                }
+                combat::resolve_fixed_strike(entity, target, hp, self).await;
+            }
         }
         Ok(())
     }

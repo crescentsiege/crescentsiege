@@ -155,6 +155,46 @@ impl Bindings {
         actions
     }
 
+    /// TST-050 (dev, a played sequence's notes): for each `hotkey:N` binding of a key that went down this frame and
+    /// gave no action in `actions` under `context`, the action and why, by [`Self::actions`]'s own gates.
+    #[cfg(feature = "dev")]
+    pub(crate) fn hotkey_misses(
+        &self,
+        keys: &KeyStates,
+        context: ActionContext,
+        actions: &[String],
+    ) -> Vec<String> {
+        let mut misses = Vec::new();
+        for (&code, rules) in &self.by_key {
+            if !keys.went_down(code) {
+                continue;
+            }
+            for rule in rules
+                .iter()
+                .filter(|rule| rule.action.starts_with("hotkey:") && !actions.contains(&rule.action))
+            {
+                let why = if !context.world_handlers {
+                    "world input is closed (a blocking window, a trade or the zone camera flight)"
+                } else if context.text_entry_focused && rule.gate != Gate::Always {
+                    "a text entry has the focus"
+                } else if !keys.binding_pressed(code) && rule.gate == Gate::Guarded {
+                    "a window took the key press"
+                } else if !rule
+                    .modifiers
+                    .iter()
+                    .all(|&modifier| modifier_down(keys, modifier))
+                    || rule.unless.iter().any(|&modifier| modifier_down(keys, modifier))
+                {
+                    "the modifiers down do not match its chord"
+                } else {
+                    "another binding of the key came first"
+                };
+                misses.push(format!("{}: the key gave no action: {why}", rule.action));
+            }
+        }
+        misses
+    }
+
     /// Whether one press of `action` with no key (HUD-118's `input`, Q-2057) passes that action's own gate: the
     /// profile binding's, else the INP-030 default. No key means the UI cannot have taken it. An unknown action never
     /// passes.

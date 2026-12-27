@@ -1,6 +1,7 @@
 //! Parties and the party board (specs/48 §5, §6) on the running server: the ports of
 //! `tests/zone/party.rs`'s socket tests. The party and board sweeps run on Tokio's clock, so the
-//! tests that wait for an expiry pause it and step it.
+//! tests that wait for an expiry pause it and step it. A paused section that waits on the server
+//! holds the clock (`crate::paused`, TST-007), so that only its steps move it.
 
 use cs_bot::proto::{
     BoardAction, BoardJoinAnswer, BoardJoinAsk, BoardKind, BoardList, BoardQuery, BoardQueryKind,
@@ -617,28 +618,29 @@ async fn nqs_062_064_declines_zone_change_grace_and_expiry() {
     assert_eq!(online.entity, Some(entry.entity));
 
     // The invitation's 5 s and the 2 s grace on Tokio's clock.
-    tokio::time::pause();
-    invite(&buddy, "Timeout");
-    invited(&mut sleeper, ids[1]).await;
-    tokio::time::advance(Duration::from_millis(4_900)).await;
-    let seen = session_barrier(&mut buddy).await;
-    assert!(
-        !seen
-            .iter()
-            .any(|message| matches!(message, ServerMessage::PartyRefused(_))),
-        "{seen:?}"
-    );
-    tokio::time::advance(Duration::from_millis(400)).await;
-    refused(&mut buddy, "Timeout", PartyCode::Timeout).await;
+    paused(async {
+        invite(&buddy, "Timeout");
+        invited(&mut sleeper, ids[1]).await;
+        tokio::time::advance(Duration::from_millis(4_900)).await;
+        let seen = session_barrier(&mut buddy).await;
+        assert!(
+            !seen
+                .iter()
+                .any(|message| matches!(message, ServerMessage::PartyRefused(_))),
+            "{seen:?}"
+        );
+        tokio::time::advance(Duration::from_millis(400)).await;
+        refused(&mut buddy, "Timeout", PartyCode::Timeout).await;
 
-    third.send(leave).unwrap();
-    message(&mut third, |message| {
-        matches!(message, ServerMessage::CharacterList(_)).then_some(())
+        third.send(leave).unwrap();
+        message(&mut third, |message| {
+            matches!(message, ServerMessage::CharacterList(_)).then_some(())
+        })
+        .await;
+        tokio::time::advance(Duration::from_millis(2_500)).await;
+        removed(&mut chief, ids[6], PartyRemovedReason::Offline).await;
     })
     .await;
-    tokio::time::advance(Duration::from_millis(2_500)).await;
-    removed(&mut chief, ids[6], PartyRemovedReason::Offline).await;
-    tokio::time::resume();
     join(
         &mut chief,
         &mut blocker,
@@ -1372,68 +1374,69 @@ async fn nqs_065_vitals_coalesce_and_positions() {
     form(&mut chief, &mut buddy, [ids[0], ids[1]], "Buddy").await;
     join(&mut chief, &mut other, ids[0], &ids, "Other").await;
     // The intervals run on Tokio's clock.
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_millis(600)).await;
-    let positions = message(&mut other, |message| match message {
-        ServerMessage::PartyPositions(positions) => Some(positions.positions),
-        _ => None,
+    paused(async {
+        tokio::time::advance(Duration::from_millis(600)).await;
+        let positions = message(&mut other, |message| match message {
+            ServerMessage::PartyPositions(positions) => Some(positions.positions),
+            _ => None,
+        })
+        .await;
+        assert_eq!(
+            positions
+                .iter()
+                .map(|member| (member.member, member.zone, member.x, member.z))
+                .collect::<Vec<_>>(),
+            [(ids[0].0, 1, 6.0, 4.0), (ids[1].0, 1, 6.0, 4.0)]
+        );
+        // None again within the interval.
+        zone_barrier(&mut other, other_entity).await;
+        tokio::time::advance(Duration::from_millis(100)).await;
+        let early = zone_barrier(&mut other, other_entity).await;
+        assert!(
+            !early
+                .iter()
+                .any(|message| matches!(message, ServerMessage::PartyPositions(_))),
+            "{early:?}"
+        );
+        // An interval passes with no change, then a change within the next interval waits for its end.
+        tokio::time::advance(Duration::from_millis(1_100)).await;
+        world.zone(CombatTestCommand::Kill(a)).await;
+        tokio::time::advance(Duration::from_millis(200)).await;
+        let early = zone_barrier(&mut other, other_entity).await;
+        assert!(
+            !early
+                .iter()
+                .any(|message| matches!(message, ServerMessage::PartyVitals(_))),
+            "{early:?}"
+        );
+        world.zone(CombatTestCommand::Kill(b)).await;
+        tokio::time::advance(Duration::from_millis(1_100)).await;
+        let vitals = message(&mut other, |message| match message {
+            ServerMessage::PartyVitals(vitals) => Some(vitals.vitals),
+            _ => None,
+        })
+        .await;
+        assert_eq!(
+            vitals
+                .iter()
+                .map(|vital| (vital.member, vital.hp))
+                .collect::<Vec<_>>(),
+            [(ids[0].0, 0), (ids[1].0, 0)]
+        );
+        let own_filtered = message(&mut buddy, |message| match message {
+            ServerMessage::PartyVitals(vitals) => Some(vitals.vitals),
+            _ => None,
+        })
+        .await;
+        assert_eq!(
+            own_filtered
+                .iter()
+                .map(|vital| (vital.member, vital.hp))
+                .collect::<Vec<_>>(),
+            [(ids[0].0, 0)]
+        );
     })
     .await;
-    assert_eq!(
-        positions
-            .iter()
-            .map(|member| (member.member, member.zone, member.x, member.z))
-            .collect::<Vec<_>>(),
-        [(ids[0].0, 1, 6.0, 4.0), (ids[1].0, 1, 6.0, 4.0)]
-    );
-    // None again within the interval.
-    zone_barrier(&mut other, other_entity).await;
-    tokio::time::advance(Duration::from_millis(100)).await;
-    let early = zone_barrier(&mut other, other_entity).await;
-    assert!(
-        !early
-            .iter()
-            .any(|message| matches!(message, ServerMessage::PartyPositions(_))),
-        "{early:?}"
-    );
-    // An interval passes with no change, then a change within the next interval waits for its end.
-    tokio::time::advance(Duration::from_millis(1_100)).await;
-    world.zone(CombatTestCommand::Kill(a)).await;
-    tokio::time::advance(Duration::from_millis(200)).await;
-    let early = zone_barrier(&mut other, other_entity).await;
-    assert!(
-        !early
-            .iter()
-            .any(|message| matches!(message, ServerMessage::PartyVitals(_))),
-        "{early:?}"
-    );
-    world.zone(CombatTestCommand::Kill(b)).await;
-    tokio::time::advance(Duration::from_millis(1_100)).await;
-    let vitals = message(&mut other, |message| match message {
-        ServerMessage::PartyVitals(vitals) => Some(vitals.vitals),
-        _ => None,
-    })
-    .await;
-    assert_eq!(
-        vitals
-            .iter()
-            .map(|vital| (vital.member, vital.hp))
-            .collect::<Vec<_>>(),
-        [(ids[0].0, 0), (ids[1].0, 0)]
-    );
-    let own_filtered = message(&mut buddy, |message| match message {
-        ServerMessage::PartyVitals(vitals) => Some(vitals.vitals),
-        _ => None,
-    })
-    .await;
-    assert_eq!(
-        own_filtered
-            .iter()
-            .map(|vital| (vital.member, vital.hp))
-            .collect::<Vec<_>>(),
-        [(ids[0].0, 0)]
-    );
-    tokio::time::resume();
     world.end().await;
 }
 
@@ -1474,64 +1477,65 @@ async fn nqs_065_q_1732_a_returning_member_gets_no_vitals_before_its_party_info(
     assert_eq!(member_online(&mut chief, ids[1], true).await.entity, None);
 
     // The chief dies while the returner enters; the watcher hears it at the next interval.
-    tokio::time::pause();
-    world.zone(CombatTestCommand::Kill(a)).await;
-    tokio::time::advance(Duration::from_millis(1_100)).await;
-    message(&mut watcher, |message| match message {
-        ServerMessage::PartyVitals(vitals)
-            if vitals.vitals.iter().any(|v| v.member == ids[0].0 && v.hp == 0) =>
-        {
-            Some(())
-        }
-        _ => None,
+    paused(async {
+        world.zone(CombatTestCommand::Kill(a)).await;
+        tokio::time::advance(Duration::from_millis(1_100)).await;
+        message(&mut watcher, |message| match message {
+            ServerMessage::PartyVitals(vitals)
+                if vitals.vitals.iter().any(|v| v.member == ids[0].0 && v.hp == 0) =>
+            {
+                Some(())
+            }
+            _ => None,
+        })
+        .await;
+
+        // In the zone: nothing of the party before `ZoneEntered`, then the copy before any vitals.
+        let entered = returner.zone_ready(entry.zone).await.unwrap();
+        assert!(entered.party_events.is_empty(), "{:?}", entered.party_events);
+        let seen = until(
+            &mut returner,
+            |message| matches!(message, ServerMessage::PartyMember(member) if member.member.id == ids[2].0),
+        )
+        .await;
+        assert!(
+            !seen
+                .iter()
+                .any(|message| matches!(message, ServerMessage::PartyVitals(_))),
+            "{seen:?}"
+        );
+        assert_eq!(
+            copy_messages(&seen),
+            [
+                ("info", ids[0].0),
+                ("member", ids[0].0),
+                ("member", ids[1].0),
+                ("member", ids[2].0)
+            ]
+        );
+        let chief_row = seen.iter().find_map(|message| match message {
+            ServerMessage::PartyMember(member) if member.member.id == ids[0].0 => Some(member.member.hp),
+            _ => None,
+        });
+        assert_eq!(chief_row, Some(0), "{seen:?}");
+
+        // After the copy, the chief's next change reaches it as `PartyVitals`.
+        chief.respawn_request().unwrap();
+        session_barrier(&mut chief).await;
+        tokio::time::advance(Duration::from_millis(1_100)).await;
+        let vitals = message(&mut returner, |message| match message {
+            ServerMessage::PartyVitals(vitals) => Some(vitals.vitals),
+            ServerMessage::PartyInfo(info) => panic!("a second copy: {info:?}"),
+            _ => None,
+        })
+        .await;
+        assert!(
+            vitals.iter().any(|v| v.member == ids[0].0 && v.hp > 0),
+            "{vitals:?}"
+        );
+        assert!(vitals.iter().all(|v| v.member != ids[1].0), "{vitals:?}");
     })
     .await;
-
-    // In the zone: nothing of the party before `ZoneEntered`, then the copy before any vitals.
-    let entered = returner.zone_ready(entry.zone).await.unwrap();
-    assert!(entered.party_events.is_empty(), "{:?}", entered.party_events);
-    let seen = until(
-        &mut returner,
-        |message| matches!(message, ServerMessage::PartyMember(member) if member.member.id == ids[2].0),
-    )
-    .await;
-    assert!(
-        !seen
-            .iter()
-            .any(|message| matches!(message, ServerMessage::PartyVitals(_))),
-        "{seen:?}"
-    );
-    assert_eq!(
-        copy_messages(&seen),
-        [
-            ("info", ids[0].0),
-            ("member", ids[0].0),
-            ("member", ids[1].0),
-            ("member", ids[2].0)
-        ]
-    );
-    let chief_row = seen.iter().find_map(|message| match message {
-        ServerMessage::PartyMember(member) if member.member.id == ids[0].0 => Some(member.member.hp),
-        _ => None,
-    });
-    assert_eq!(chief_row, Some(0), "{seen:?}");
-
-    // After the copy, the chief's next change reaches it as `PartyVitals`.
-    chief.respawn_request().unwrap();
-    session_barrier(&mut chief).await;
-    tokio::time::advance(Duration::from_millis(1_100)).await;
-    let vitals = message(&mut returner, |message| match message {
-        ServerMessage::PartyVitals(vitals) => Some(vitals.vitals),
-        ServerMessage::PartyInfo(info) => panic!("a second copy: {info:?}"),
-        _ => None,
-    })
-    .await;
-    assert!(
-        vitals.iter().any(|v| v.member == ids[0].0 && v.hp > 0),
-        "{vitals:?}"
-    );
-    assert!(vitals.iter().all(|v| v.member != ids[1].0), "{vitals:?}");
-    tokio::time::resume();
     world.end().await;
 }
 
@@ -1690,111 +1694,112 @@ async fn t_msg_55_joiner_order_race_300_and_dropped_vitals_keep_the_copy() {
 
     // The intervals run on Tokio's clock. Buddy's queue is full: the chief's death and every
     // position reach the joiner but not Buddy. The joiner's vitals list only what changed.
-    tokio::time::pause();
-    assert!(world.server().set_outbound_full_for_test(WORLD, ids[1], true));
-    world.zone(CombatTestCommand::Kill(a)).await;
-    tokio::time::advance(Duration::from_millis(1_100)).await;
-    let vitals = message(&mut joiner, |message| match message {
-        ServerMessage::PartyVitals(vitals) => Some(vitals.vitals),
-        _ => None,
-    })
-    .await;
-    assert!(
-        matches!(vitals.as_slice(), [vital] if vital.member == ids[0].0 && vital.hp == 0),
-        "{vitals:?}"
-    );
-    message(&mut joiner, |message| match message {
-        ServerMessage::PartyPositions(_) => Some(()),
-        _ => None,
-    })
-    .await;
-    let dropped = zone_barrier(&mut buddy, b).await;
-    assert!(
-        !dropped.iter().any(|message| matches!(
-            message,
-            ServerMessage::PartyVitals(_) | ServerMessage::PartyPositions(_)
-        )),
-        "{dropped:?}"
-    );
-
-    // NQS-065 (Q-1675): the queue drains. Nothing changes, yet Buddy's next vitals list every
-    // other member with its current values: the chief's death, changed only during the drop,
-    // reaches it. The other receivers are sent nothing at that interval.
-    assert!(world.server().set_outbound_full_for_test(WORLD, ids[1], false));
-    tokio::time::advance(Duration::from_millis(1_100)).await;
-    let mut vitals = message(&mut buddy, |message| match message {
-        ServerMessage::PartyVitals(vitals) => Some(vitals.vitals),
-        _ => None,
-    })
-    .await;
-    vitals.sort_by_key(|vital| vital.member);
-    let mut expected = [ids[0].0, joiner_id.0];
-    expected.sort_unstable();
-    assert_eq!(
-        vitals.iter().map(|vital| vital.member).collect::<Vec<_>>(),
-        expected,
-        "{vitals:?}"
-    );
-    assert!(
-        vitals
-            .iter()
-            .all(|vital| (vital.member == ids[0].0) == (vital.hp == 0)),
-        "{vitals:?}"
-    );
-    for bot in [&mut chief, &mut joiner] {
-        let seen = session_barrier(bot).await;
+    paused(async {
+        assert!(world.server().set_outbound_full_for_test(WORLD, ids[1], true));
+        world.zone(CombatTestCommand::Kill(a)).await;
+        tokio::time::advance(Duration::from_millis(1_100)).await;
+        let vitals = message(&mut joiner, |message| match message {
+            ServerMessage::PartyVitals(vitals) => Some(vitals.vitals),
+            _ => None,
+        })
+        .await;
         assert!(
-            !seen
-                .iter()
-                .any(|message| matches!(message, ServerMessage::PartyVitals(_))),
-            "{seen:?}"
+            matches!(vitals.as_slice(), [vital] if vital.member == ids[0].0 && vital.hp == 0),
+            "{vitals:?}"
         );
-    }
+        message(&mut joiner, |message| match message {
+            ServerMessage::PartyPositions(_) => Some(()),
+            _ => None,
+        })
+        .await;
+        let dropped = zone_barrier(&mut buddy, b).await;
+        assert!(
+            !dropped.iter().any(|message| matches!(
+                message,
+                ServerMessage::PartyVitals(_) | ServerMessage::PartyPositions(_)
+            )),
+            "{dropped:?}"
+        );
 
-    // Reliable party messages are still sent while the queue is full: the joiner leaves.
-    assert!(world.server().set_outbound_full_for_test(WORLD, ids[1], true));
-    joiner.party_leave().unwrap();
-    removed(&mut buddy, joiner_id, PartyRemovedReason::Left).await;
-    let dropped = zone_barrier(&mut buddy, b).await;
-    assert!(
-        !dropped.iter().any(|message| matches!(
-            message,
-            ServerMessage::PartyVitals(_) | ServerMessage::PartyPositions(_)
-        )),
-        "{dropped:?}"
-    );
-
-    // The queue drains; the chief comes back. The next vitals and positions Buddy gets carry the
-    // party as it is now: with no vitals dropped since the last list, only what changed.
-    assert!(world.server().set_outbound_full_for_test(WORLD, ids[1], false));
-    chief.respawn_request().unwrap();
-    session_barrier(&mut chief).await;
-    tokio::time::advance(Duration::from_millis(1_100)).await;
-    let vitals = message(&mut buddy, |message| match message {
-        ServerMessage::PartyVitals(vitals) => Some(vitals.vitals),
-        ServerMessage::PartyInfo(_) | ServerMessage::PartyMember(_) | ServerMessage::PartyRemoved(_) => {
-            panic!("the copy changed: {message:?}")
+        // NQS-065 (Q-1675): the queue drains. Nothing changes, yet Buddy's next vitals list every
+        // other member with its current values: the chief's death, changed only during the drop,
+        // reaches it. The other receivers are sent nothing at that interval.
+        assert!(world.server().set_outbound_full_for_test(WORLD, ids[1], false));
+        tokio::time::advance(Duration::from_millis(1_100)).await;
+        let mut vitals = message(&mut buddy, |message| match message {
+            ServerMessage::PartyVitals(vitals) => Some(vitals.vitals),
+            _ => None,
+        })
+        .await;
+        vitals.sort_by_key(|vital| vital.member);
+        let mut expected = [ids[0].0, joiner_id.0];
+        expected.sort_unstable();
+        assert_eq!(
+            vitals.iter().map(|vital| vital.member).collect::<Vec<_>>(),
+            expected,
+            "{vitals:?}"
+        );
+        assert!(
+            vitals
+                .iter()
+                .all(|vital| (vital.member == ids[0].0) == (vital.hp == 0)),
+            "{vitals:?}"
+        );
+        for bot in [&mut chief, &mut joiner] {
+            let seen = session_barrier(bot).await;
+            assert!(
+                !seen
+                    .iter()
+                    .any(|message| matches!(message, ServerMessage::PartyVitals(_))),
+                "{seen:?}"
+            );
         }
-        _ => None,
+
+        // Reliable party messages are still sent while the queue is full: the joiner leaves.
+        assert!(world.server().set_outbound_full_for_test(WORLD, ids[1], true));
+        joiner.party_leave().unwrap();
+        removed(&mut buddy, joiner_id, PartyRemovedReason::Left).await;
+        let dropped = zone_barrier(&mut buddy, b).await;
+        assert!(
+            !dropped.iter().any(|message| matches!(
+                message,
+                ServerMessage::PartyVitals(_) | ServerMessage::PartyPositions(_)
+            )),
+            "{dropped:?}"
+        );
+
+        // The queue drains; the chief comes back. The next vitals and positions Buddy gets carry the
+        // party as it is now: with no vitals dropped since the last list, only what changed.
+        assert!(world.server().set_outbound_full_for_test(WORLD, ids[1], false));
+        chief.respawn_request().unwrap();
+        session_barrier(&mut chief).await;
+        tokio::time::advance(Duration::from_millis(1_100)).await;
+        let vitals = message(&mut buddy, |message| match message {
+            ServerMessage::PartyVitals(vitals) => Some(vitals.vitals),
+            ServerMessage::PartyInfo(_) | ServerMessage::PartyMember(_) | ServerMessage::PartyRemoved(_) => {
+                panic!("the copy changed: {message:?}")
+            }
+            _ => None,
+        })
+        .await;
+        assert!(
+            matches!(vitals.as_slice(), [vital] if vital.member == ids[0].0 && vital.hp > 0),
+            "{vitals:?}"
+        );
+        let positions = message(&mut buddy, |message| match message {
+            ServerMessage::PartyPositions(positions) => Some(positions.positions),
+            _ => None,
+        })
+        .await;
+        assert_eq!(
+            positions
+                .iter()
+                .map(|position| position.member)
+                .collect::<Vec<_>>(),
+            [ids[0].0]
+        );
     })
     .await;
-    assert!(
-        matches!(vitals.as_slice(), [vital] if vital.member == ids[0].0 && vital.hp > 0),
-        "{vitals:?}"
-    );
-    let positions = message(&mut buddy, |message| match message {
-        ServerMessage::PartyPositions(positions) => Some(positions.positions),
-        _ => None,
-    })
-    .await;
-    assert_eq!(
-        positions
-            .iter()
-            .map(|position| position.member)
-            .collect::<Vec<_>>(),
-        [ids[0].0]
-    );
-    tokio::time::resume();
     world.end().await;
 }
 
@@ -1900,38 +1905,39 @@ async fn nqs_080_085_board_lifecycle_recruit_bits_join_asks_and_adverts() {
     board_declined(&mut seeker, PartyCode::Declined).await;
 
     // The ask's 20 s and the 1 s adverts on Tokio's clock. The asks before the pause run on the real clock,
-    // so the timeout is long enough that a slow runner's decline still arrives before it; each jump of the
-    // paused clock stays under the transport's 30 s idle timeout.
-    tokio::time::pause();
-    asked(&mut chief, &slow, ids[5]).await;
-    for _ in 0..2 {
-        tokio::time::advance(Duration::from_millis(1_100)).await;
-        let notice = message(&mut away, |message| match message {
-            ServerMessage::Notice(notice) if notice.kind == "party_advert" => Some(notice),
-            _ => None,
-        })
-        .await;
-        assert_eq!(notice.text.as_deref(), Some("board.advert"));
-        // Q-1721: `[name, message]` as NQS-085 declares them; the message escapes its `@` (STR-012).
-        assert_eq!(
-            notice.args,
-            declared_args::args(
-                declared_args::BOARD_ADVERT,
-                &[("message", "@@Recruiting"), ("name", "Chief")]
-            )
+    // so the timeout is long enough that a slow runner's decline still arrives before it; each step of the
+    // held clock stays under the transport's 30 s idle timeout.
+    paused(async {
+        asked(&mut chief, &slow, ids[5]).await;
+        for _ in 0..2 {
+            tokio::time::advance(Duration::from_millis(1_100)).await;
+            let notice = message(&mut away, |message| match message {
+                ServerMessage::Notice(notice) if notice.kind == "party_advert" => Some(notice),
+                _ => None,
+            })
+            .await;
+            assert_eq!(notice.text.as_deref(), Some("board.advert"));
+            // Q-1721: `[name, message]` as NQS-085 declares them; the message escapes its `@` (STR-012).
+            assert_eq!(
+                notice.args,
+                declared_args::args(
+                    declared_args::BOARD_ADVERT,
+                    &[("message", "@@Recruiting"), ("name", "Chief")]
+                )
+            );
+        }
+        // The adverts reach the party's nation only.
+        let quiet = zone_barrier(&mut foreign, foreign_entity).await;
+        assert!(
+            !quiet.iter().any(
+                |message| matches!(message, ServerMessage::Notice(notice) if notice.kind == "party_advert")
+            ),
+            "{quiet:?}"
         );
-    }
-    // The adverts reach the party's nation only.
-    let quiet = zone_barrier(&mut foreign, foreign_entity).await;
-    assert!(
-        !quiet
-            .iter()
-            .any(|message| matches!(message, ServerMessage::Notice(notice) if notice.kind == "party_advert")),
-        "{quiet:?}"
-    );
-    tokio::time::advance(Duration::from_millis(17_800)).await;
-    board_declined(&mut slow, PartyCode::Timeout).await;
-    tokio::time::resume();
+        tokio::time::advance(Duration::from_millis(17_800)).await;
+        board_declined(&mut slow, PartyCode::Timeout).await;
+    })
+    .await;
 
     asked(&mut chief, &seeker, ids[2]).await;
     chief
@@ -2057,14 +2063,16 @@ async fn nqs_082_083_board_paging_filters_scope_and_expiry() {
     let world = party_world(party_content("", "[board]\nquery_interval=0.0\nentry_lifetime=1")).await;
     let ids = seed(&world, &[Player::at("Expiring", 1)]).await;
     let (mut bot, entity, _) = world.join("Expiring", ids[0]).await;
-    tokio::time::pause();
-    register(&bot, BoardKind::Seeker, "One second");
-    board_result(&mut bot, BoardAction::Register, BoardKind::Seeker, PartyCode::Ok).await;
-    world.tick(1).await.unwrap();
-    assert_eq!(state_of(&mut bot, entity).await & RECRUIT_MASK, RECRUIT_SEEKING);
-    tokio::time::advance(Duration::from_millis(2_100)).await;
-    board_result(&mut bot, BoardAction::Removed, BoardKind::Seeker, PartyCode::Ok).await;
-    tokio::time::resume();
+    // The entry's 1 s lifetime runs on Tokio's clock.
+    paused(async {
+        register(&bot, BoardKind::Seeker, "One second");
+        board_result(&mut bot, BoardAction::Register, BoardKind::Seeker, PartyCode::Ok).await;
+        world.tick(1).await.unwrap();
+        assert_eq!(state_of(&mut bot, entity).await & RECRUIT_MASK, RECRUIT_SEEKING);
+        tokio::time::advance(Duration::from_millis(2_100)).await;
+        board_result(&mut bot, BoardAction::Removed, BoardKind::Seeker, PartyCode::Ok).await;
+    })
+    .await;
     world.tick(1).await.unwrap();
     assert_eq!(state_of(&mut bot, entity).await & RECRUIT_MASK, 0);
     assert!(

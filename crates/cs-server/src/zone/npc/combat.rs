@@ -927,6 +927,20 @@ pub(crate) fn probe_basic_strike(
 
 /// WLD-081. The player swing clock and NPC action timers share this strike path.
 pub(super) async fn resolve_strike(attacker: EntityId, target: EntityId, action: Action, ctx: &mut Zone) {
+    strike(attacker, target, action, None, ctx).await;
+}
+
+/// REF-020A (Q-2352, replay `remote_attack` at the character): a basic strike that always lands as a hit taking
+/// exactly `hp`, whatever the hit chance, damage and result rules, the strike's reach and interval, or GM-002's
+/// weaken and immunity would give. Everything else, from the target's vitals and statuses to the broadcast
+/// `AttackResult`, follows as for any resolved strike.
+#[cfg(feature = "test-hooks")]
+pub(super) async fn resolve_fixed_strike(attacker: EntityId, target: EntityId, hp: u32, ctx: &mut Zone) {
+    strike(attacker, target, super::fight::STRIKE, Some(hp), ctx).await;
+}
+
+/// [`resolve_strike`], or with `fixed` [`resolve_fixed_strike`]'s blow of that many hit points.
+async fn strike(attacker: EntityId, target: EntityId, action: Action, fixed: Option<u32>, ctx: &mut Zone) {
     let zone = ctx.map.server.id;
     let log_refusal = |reason: &str| {
         debug!(zone, %attacker, %target, kind = ?action.kind, action = action.number, reason, "strike refused");
@@ -951,7 +965,7 @@ pub(super) async fn resolve_strike(attacker: EntityId, target: EntityId, action:
         if matches!(&victim, EntityRef::Player(p) if p.frozen) {
             return Err("target_frozen");
         }
-        if matches!(action.kind, StrikeKind::Strike) {
+        if matches!(action.kind, StrikeKind::Strike) && fixed.is_none() {
             check_basic_strike(ctx, attacker, target)?;
         }
         Ok(())
@@ -965,38 +979,55 @@ pub(super) async fn resolve_strike(attacker: EntityId, target: EntityId, action:
         return;
     };
 
-    let Some(grade) = rule(
-        ctx,
-        M6Call::HitChance {
-            attacker: &attacker_view,
-            target: &target_view,
-            kind: action.kind,
-            action: action.number,
-        },
-    )
-    .as_ref()
-    .and_then(HitGrade::from_value) else {
+    let grade = if fixed.is_some() {
+        Some(HitGrade::Normal)
+    } else {
+        rule(
+            ctx,
+            M6Call::HitChance {
+                attacker: &attacker_view,
+                target: &target_view,
+                kind: action.kind,
+                action: action.number,
+            },
+        )
+        .as_ref()
+        .and_then(HitGrade::from_value)
+    };
+    let Some(grade) = grade else {
         log_refusal("hit_chance_unavailable");
         return;
     };
-    let Some(output) = rule(
-        ctx,
-        M6Call::Damage {
-            attacker: &attacker_view,
-            target: &target_view,
-            kind: action.kind,
-            grade,
-            action: action.number,
-        },
-    ) else {
-        log_refusal("damage_unavailable");
-        return;
+    let mut damage = if let Some(hp) = fixed {
+        Damage {
+            hp,
+            ..Damage::default()
+        }
+    } else {
+        let Some(output) = rule(
+            ctx,
+            M6Call::Damage {
+                attacker: &attacker_view,
+                target: &target_view,
+                kind: action.kind,
+                grade,
+                action: action.number,
+            },
+        ) else {
+            log_refusal("damage_unavailable");
+            return;
+        };
+        let mut damage = Damage::from_value(&output);
+        // GM-002 `weaken` (Q-1791): an NPC's strike deals its damage percent of the formula's hp,
+        // at least 1 when the formula gave any; before `damage_floor`.
+        damage.hp = ctx.weakened(Some(attacker), damage.hp);
+        damage
     };
-    let mut damage = Damage::from_value(&output);
-    // GM-002 `weaken` (Q-1791): an NPC's strike deals its damage percent of the formula's hp,
-    // at least 1 when the formula gave any; before `damage_floor`.
-    damage.hp = ctx.weakened(Some(attacker), damage.hp);
-    let immunity = immunity_reason(ctx, &victim);
+    let immunity = if fixed.is_some() {
+        None
+    } else {
+        immunity_reason(ctx, &victim)
+    };
     if immunity.is_some() {
         damage.hp = 0;
         damage.mp = 0;
@@ -1015,6 +1046,9 @@ pub(super) async fn resolve_strike(attacker: EntityId, target: EntityId, action:
     let mut attacker_vitals = source.vitals();
     let lost = damage.hp.min(target_vitals.hp);
     let result = (!matches!(action.kind, StrikeKind::Skill)).then(|| {
+        if fixed.is_some() {
+            return AttackOutcome::Hit;
+        }
         let result = rule(
             ctx,
             M6Call::AttackResult {

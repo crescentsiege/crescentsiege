@@ -5898,6 +5898,79 @@ fn q1761_placed_monsters_do_not_attack_on_their_own() {
     local.shutdown().unwrap();
 }
 
+/// Q-2352 (REF-020A): a held `peaceful` monster placement's `remote_attack` at the character is one blow at its `t`
+/// that always lands and takes exactly 5 HP: the character's client gets the monster's own strike (a hit of 5) and its
+/// HP 5 lower, and a second such event takes 5 more. The monster strikes nothing else on its own.
+#[test]
+fn ref_020a_q2352_a_monster_remote_attack_is_one_blow_of_5_hp() {
+    let temp = tempfile::tempdir().unwrap();
+    let local = hook_replay(
+        temp.path(),
+        &placement_start(
+            "[[session.start.placements]]\nid = 'wolf'\nkind = 'monster'\ntemplate = 2\nground = [6, 5]\n\
+             peaceful = true\n",
+            "",
+        ),
+    )
+    .unwrap();
+    let mut own = Own::enter(&local);
+    let character = own.entity;
+    let wolf = local
+        .spawn(
+            &Placement {
+                peaceful: true,
+                ..npc_at("wolf", PlacementKind::Monster, 2, [6.0, 5.0])
+            },
+            [5.0, 0.0, 5.0],
+            0.0,
+        )
+        .unwrap();
+    let id = wolf.id;
+    let mut npcs = BTreeMap::from([("wolf".to_owned(), wolf)]);
+    let mut previous = None;
+    for _ in 0..2 {
+        own.fire_with(
+            &local,
+            &mut npcs,
+            Event::RemoteAttack {
+                entity: "wolf".into(),
+                target: "character".into(),
+            },
+        )
+        .unwrap();
+        // The server sends the character's new HP before the strike's result.
+        let (mut hit, mut stats) = (None, None);
+        let (hit, stats) = own.receives(&local, "the monster's blow and the character's HP", |message| {
+            match message {
+                ServerMessage::AttackResult(found) if found.attacker == id => hit = Some(found.clone()),
+                ServerMessage::SelfStats(found) if found.hp_source == Some(id) => stats = Some(found.clone()),
+                _ => {}
+            }
+            hit.clone().zip(stats.clone())
+        });
+        assert_eq!(
+            (hit.target, hit.result, hit.damage, hit.kind),
+            (
+                character,
+                cs_proto::AttackOutcome::Hit,
+                setup::MONSTER_BLOW_HP,
+                Some(cs_proto::AttackKind::Strike)
+            )
+        );
+        let before = previous.unwrap_or(stats.hp_max);
+        assert_eq!(before - stats.hp, 5, "{stats:?}");
+        previous = Some(stats.hp);
+    }
+    let seen = own.during(&local, Duration::from_millis(1500));
+    assert!(
+        !seen
+            .iter()
+            .any(|message| matches!(message, ServerMessage::AttackResult(hit) if hit.attacker == id)),
+        "{seen:?}"
+    );
+    local.shutdown().unwrap();
+}
+
 /// Q-1770 (REF-020A `[session.start]`, MCS-081): the replay's server runs with `mall.enabled` on, though the release
 /// leaves it off, so an NPC menu with a store choice carries `mall_shown` true; `mall = false` in the start turns it
 /// off.
@@ -7656,6 +7729,108 @@ fn peaceful_fight(start: &str, steps: &str, attack: usize) {
     );
 }
 
+/// TST-050: `--run-sequences --frames 0.5` writes, for a played sequence, the frame CS shows every 0.5 s of script
+/// time to the play's end and the one 0.1 s after its step, as `<report>/<line>/<sequence>/frames/<t>.png`.
+#[test]
+#[cfg(feature = "gpu")]
+fn tst_050_frames_writes_the_frame_every_so_often_and_after_each_step() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let release = fight_release(root);
+    let sequences = root.join("sequences");
+    let folder = sequences.join("warrior/attack");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(
+        sequences.join("matrix.toml"),
+        "[matrix]\nversion = 1\nrecording_delay = 0\n\
+         [[row]]\nid = 'warrior-attack'\nline = 'warrior'\ncase = 'auto-attack alone'\ninterrupter = 'none'\n\
+         during = 'swing'\nmoment = 'none'\nview = 'follow'\nsequence = 'attack'\nwindow = [0.0, 2.0]\n",
+    )
+    .unwrap();
+    fs::write(folder.join("start.toml"), fight_start("target", "")).unwrap();
+    fs::write(
+        folder.join("steps.toml"),
+        "[session]\nrate = 30\ntail = 1\n[[step]]\nt = 1.0\naction = 'key'\nname = 'R'\n",
+    )
+    .unwrap();
+    fs::write(
+        folder.join("events.toml"),
+        "version = 1\n[[run]]\nframes_missed = 0\nevents = []\n",
+    )
+    .unwrap();
+    let out = root.join("report");
+    super::super::sequence::run_with_frames(&sequences, &release, &out, None, Some(0.5)).unwrap();
+    let mut written: Vec<_> = fs::read_dir(out.join("warrior/attack/frames"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    written.sort();
+    assert_eq!(
+        written,
+        [
+            "0.000.png",
+            "0.500.png",
+            "1.000.png",
+            "1.100.png",
+            "1.500.png",
+            "2.000.png"
+        ]
+    );
+    // Without `--frames` nothing is written.
+    let plain = root.join("plain");
+    super::super::sequence::run(&sequences, &release, &plain, None).unwrap();
+    assert!(!plain.join("warrior/attack/frames").exists());
+}
+
+/// TST-050: a played sequence draws every frame whether or not `--frames` is given, so writing the frame dump leaves
+/// the event line as it is: the same fight played with and without `--frames 0.2` records the same events.
+#[test]
+#[cfg(feature = "gpu")]
+fn tst_050_the_event_line_is_the_same_with_and_without_frames() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let release = fight_release(root);
+    let sequences = root.join("sequences");
+    let folder = sequences.join("warrior/attack");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(
+        sequences.join("matrix.toml"),
+        "[matrix]\nversion = 1\nrecording_delay = 0\n\
+         [[row]]\nid = 'warrior-attack'\nline = 'warrior'\ncase = 'auto-attack alone'\ninterrupter = 'none'\n\
+         during = 'swing'\nmoment = 'none'\nview = 'follow'\nsequence = 'attack'\nwindow = [0.0, 4.0]\n",
+    )
+    .unwrap();
+    fs::write(folder.join("start.toml"), fight_start("target", "")).unwrap();
+    fs::write(
+        folder.join("steps.toml"),
+        "[session]\nrate = 30\ntail = 3\n[[step]]\nt = 1.0\naction = 'key'\nname = 'R'\n",
+    )
+    .unwrap();
+    fs::write(
+        folder.join("events.toml"),
+        "version = 1\n[[run]]\nframes_missed = 0\nevents = []\n",
+    )
+    .unwrap();
+    let line = |out: &Path| {
+        super::super::sequence::events::EventFile::read(&out.join("warrior/attack/events.toml"))
+            .unwrap()
+            .runs
+            .remove(0)
+            .events
+    };
+    let plain = root.join("plain");
+    super::super::sequence::run(&sequences, &release, &plain, None).unwrap();
+    let dumped = root.join("dumped");
+    super::super::sequence::run_with_frames(&sequences, &release, &dumped, None, Some(0.2)).unwrap();
+    let played = line(&plain);
+    assert!(
+        played.iter().any(|event| event.kind == "action_start"),
+        "{played:?}"
+    );
+    assert_eq!(line(&dumped), played);
+    assert!(dumped.join("warrior/attack/frames/0.000.png").is_file());
+}
+
 /// What the client shows on a played start's first frame: the selection, whether auto-attack is on, the message
 /// lines, the own figure's base action, and whether its main controller still blends. (The fight release has no HUD
 /// layouts, so there is no target bar window to read.)
@@ -7758,4 +7933,88 @@ fn ref_020a_a_played_start_begins_with_its_target_selected() {
             blending: false,
         }
     );
+}
+
+/// Q-2355 (TST-050): a release whose profile protects a character on entering the world, as well as on a respawn and
+/// a zone change.
+const PROTECT_ON_ENTRY: (&str, &str) = (
+    "profile/respawn.toml",
+    "sources = ['start']\nprotect_time = 15.0\nprotect_on = ['respawn', 'enter', 'zone_change']\n",
+);
+
+/// Starts the replay's server for `start` on the [`PROTECT_ON_ENTRY`] release, as a played sequence's start (read by
+/// `read_sequence`) when `played` and as a setup's otherwise, logs the character in, and returns whether the server
+/// protects it on entry, with the replay's setup notes.
+fn protected_on_entry(start: &str, played: bool) -> (bool, Vec<String>) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let release = release(&root.join("content"), None, "per_level", &[PROTECT_ON_ENTRY], &[]);
+    let local = if played {
+        let folder = root.join("sequences/warrior/entry");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("start.toml"), start).unwrap();
+        fs::write(
+            folder.join("steps.toml"),
+            "[session]\nrate = 30\n[[step]]\nt = 1.0\naction = 'wait'\n",
+        )
+        .unwrap();
+        let (recording, _) = Recording::read_sequence(&folder, "entry".into()).unwrap();
+        assert!(recording.played);
+        let source = Content::open(&release).unwrap();
+        Embedded::start(&recording, &source, &release, root).unwrap()
+    } else {
+        replay_release(root, start, &release).unwrap()
+    };
+    let own = Own::enter(&local);
+    let (_, zone) = local.replay.unwrap();
+    let state = match local.runtime.block_on(local.server.test_combat(
+        local.world,
+        zone,
+        CombatTestCommand::PlayerVitals(own.entity),
+    )) {
+        Some(CombatTestReply::PlayerVitals { state, .. }) => state,
+        reply => panic!("unexpected reply {reply:?}"),
+    };
+    let notes = local.notes.clone();
+    drop(own);
+    local.shutdown().unwrap();
+    (
+        state & crate::session::messages::state_bits::PROTECTED != 0,
+        notes,
+    )
+}
+
+/// Q-2355 (TST-050): a played start's server drops `enter` from the profile's `respawn.protect_on`, so the character
+/// enters unprotected, and the start needs no note of its own for it; the replay's notes say so.
+#[test]
+fn tst_050_q2355_a_played_start_begins_without_the_protection_on_entry() {
+    let (protected, notes) = protected_on_entry(&format!("[session.start]\n{CHARACTER}"), true);
+    assert!(!protected, "{notes:?}");
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.starts_with("respawn.protect_on = ") && note.ends_with("(Q-2355)")),
+        "{notes:?}"
+    );
+}
+
+/// Q-2355: a played start whose own `[session.start.server]` sets `respawn.protect_on` keeps its value: here the
+/// protection on entry stays.
+#[test]
+fn tst_050_q2355_a_played_start_that_sets_protect_on_keeps_its_own_value() {
+    let start = format!(
+        "[session.start]\n{CHARACTER}[session.start.server]\n\"respawn.protect_on\" = ['respawn', 'enter']\n\
+         server_notes = 'the recorded server protected the character on entry'\n"
+    );
+    let (protected, notes) = protected_on_entry(&start, true);
+    assert!(protected, "{notes:?}");
+    assert!(!notes.iter().any(|note| note.contains("Q-2355")), "{notes:?}");
+}
+
+/// Q-2355: a start that is not a played sequence's runs with the release's protection on entry.
+#[test]
+fn tst_050_q2355_a_setup_start_keeps_the_protection_on_entry() {
+    let (protected, notes) = protected_on_entry(&placement_start("", ""), false);
+    assert!(protected, "{notes:?}");
+    assert!(!notes.iter().any(|note| note.contains("Q-2355")), "{notes:?}");
 }

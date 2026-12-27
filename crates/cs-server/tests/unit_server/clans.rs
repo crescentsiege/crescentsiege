@@ -746,12 +746,13 @@ async fn t_css_03_decline_and_invite_timeout() {
     );
 
     let id = f.invite(&a, &mut b, be.entity).await;
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(6)).await;
-    let expired = f
-        .result(&mut a, SocialAction::ClanInvite, SocialCode::Expired)
-        .await;
-    tokio::time::resume();
+    // The invite's 5 s run on Tokio's clock, held (TST-007) while the zone ticks.
+    let expired = paused(async {
+        tokio::time::advance(Duration::from_secs(6)).await;
+        f.result(&mut a, SocialAction::ClanInvite, SocialCode::Expired)
+            .await
+    })
+    .await;
     assert_eq!(expired.name.as_deref(), Some("Bobby"));
     answer(&b, id, true);
     let seen = f.drain(&mut b, be.entity, 2).await;

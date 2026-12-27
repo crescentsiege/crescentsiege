@@ -671,6 +671,21 @@ mod tests {
         assert_eq!(result.compared, 4);
     }
 
+    /// TST-051: the character's own damage line (HUD-022's `hp_lost`) is compared, unlike `regen`.
+    #[test]
+    fn tst_051_hp_lost_is_compared() {
+        let reference = swing(1.0, 0, "a");
+        let mut cs = reference.clone();
+        cs.push(Event::new(1.2, "hp_lost"));
+        let result = outcome(&cs, &[run(reference.clone())]);
+        assert_eq!(result.status, Status::Fail, "{result:?}");
+        let mut struck = reference;
+        struck.push(Event::new(1.25, "hp_lost"));
+        let result = outcome(&cs, &[run(struck)]);
+        assert_eq!(result.status, Status::Pass, "{result:?}");
+        assert_eq!(result.compared, 5);
+    }
+
     #[test]
     fn tst_051_a_swing_whose_clip_no_reference_run_plays_is_not_covered() {
         let reference = swing(1.0, 0, "a");

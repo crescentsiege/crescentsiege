@@ -7,7 +7,7 @@ use libfuzzer_sys::fuzz_target;
 fuzz_target!(|data: &[u8]| {
     if let Ok(bindings) = parse_bindings(data) {
         for binding in bindings {
-            assert!((1..=4).contains(&binding.keys.len()));
+            assert!(binding.keys.len() <= 4);
             for chord in binding.keys {
                 assert_eq!(Chord::parse(&chord.to_string()), Ok(chord));
             }

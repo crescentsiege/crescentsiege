@@ -14,7 +14,6 @@
 //! which come only from sessions, and no session exists before the server serves its first
 //! connection, so a run at start finds nothing to change.
 
-use std::future::Future;
 use std::sync::Arc;
 
 use cs_bot::proto::TimeOfDay;
@@ -34,25 +33,6 @@ const LESS: Duration = Duration::from_millis(1);
 /// Then moves on by this much, to one millisecond past the period: Tokio fires a timer at the
 /// first millisecond after its deadline, not at the deadline itself.
 const PAST: Duration = Duration::from_millis(2);
-
-/// Runs `test` on a held Tokio clock: paused before the server starts, and kept from jumping
-/// ahead while the storage thread works, because a running blocking task stops a paused clock
-/// from advancing by itself. Only `tokio::time::advance` moves it. The blocking task is also
-/// the watchdog, in real time, of a wait that a held clock would never end. The clock runs again
-/// once `test` ends, so the server it returns shuts down on its own timers.
-async fn held(test: impl Future<Output = World>) -> World {
-    let (done, wait_for_done) = std::sync::mpsc::channel::<()>();
-    let mut watchdog = tokio::task::spawn_blocking(move || wait_for_done.recv_timeout(WATCHDOG));
-    tokio::time::pause();
-    let world = tokio::select! {
-        world = test => world,
-        result = &mut watchdog => panic!("the held clock's watchdog expired: {result:?}"),
-    };
-    tokio::time::resume();
-    done.send(()).unwrap();
-    watchdog.await.unwrap().unwrap();
-    world
-}
 
 /// Lets everything the server can do at the held instant run: storage round trips, with the
 /// server's tasks polled between them, enough for a run begun at start-up to finish its own.
@@ -78,7 +58,7 @@ async fn eventually(world: &World, mut seen: impl AsyncFnMut() -> bool) {
 #[tokio::test]
 async fn arch_112_the_audit_and_prune_pass_first_runs_one_period_after_start() {
     let _timed = Timed::start("arch_112_audit");
-    held(async {
+    paused(async {
         let drawer = Arc::new(Mutex::new(None));
         let seeded = drawer.clone();
         let world = World::start_seeded(
@@ -160,7 +140,7 @@ const RESTORED: &str =
 #[tokio::test]
 async fn arch_112_the_world_clock_and_weather_first_run_one_tick_after_start() {
     let _timed = Timed::start("arch_112_weather");
-    held(async {
+    paused(async {
         let world = World::start_seeded(
             Content::new().zone(ROLLING),
             |_| (),
@@ -214,7 +194,7 @@ async fn arch_112_the_war_tick_first_runs_one_tick_after_start() {
     let _timed = Timed::start("arch_112_war");
     // 1970-01-08 00:00 UTC.
     const THURSDAY: i64 = 7 * 86_400;
-    held(async {
+    paused(async {
         let content = Content::new()
             .part("war", WAR)
             .file("profile/rules/open_war.luau", OPEN_AT_MINUTE_ONE);

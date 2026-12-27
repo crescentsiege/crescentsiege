@@ -3,6 +3,7 @@
 use cs_formats::effect::GroundPart;
 use glam::{Mat3, Vec2, Vec3, Vec3Swizzles};
 
+use crate::collision::ZoneCollision;
 use crate::terrain::Terrain;
 
 use super::instance::EffectRandom;
@@ -24,21 +25,37 @@ pub const FAN_POINTS: [Vec2; 10] = [
     Vec2::new(-0.5, -0.5),
 ];
 
-/// Uses TER-031 terrain sampling and the caller's standing-height query (ZON-044).
-#[derive(Debug)]
-pub struct TerrainGround<'a, F> {
+/// How far above the own character's feet, or the effect's origin without one, a ground board still lies on a
+/// walkable surface (FXR-061A).
+pub const BOARD_STEP_UP: f32 = 0.5;
+
+/// Uses TER-031 terrain sampling and the zone's walkable surfaces (ZON-043) for ground boards (FXR-061A).
+#[derive(Debug, Clone, Copy)]
+pub struct TerrainGround<'a> {
     pub terrain: &'a Terrain,
+    pub collision: &'a ZoneCollision,
     pub lift: f32,
-    pub standing: F,
+    /// The own character's feet height; `None` without an own character (a preview, a front-end scene).
+    pub feet: Option<f32>,
 }
 
-impl<F: Fn(Vec2) -> Option<f32>> GroundQuery for TerrainGround<'_, F> {
+impl GroundQuery for TerrainGround<'_> {
     fn ground_height(&self, xz: Vec2) -> Option<f32> {
         self.terrain.height_at(xz).map(|y| y + self.lift)
     }
 
-    fn standing_height(&self, xz: Vec2) -> Option<f32> {
-        (self.standing)(xz).or_else(|| self.terrain.height_at(xz))
+    /// FXR-061A (Q-2348): of the walkable surfaces above the terrain, the one nearest it, if it is at most
+    /// [`BOARD_STEP_UP`] above the own character's feet (the effect's origin without one); otherwise the terrain. A
+    /// board lies on the raised floor the character stands on or can step onto, never on a roof, an arch or a
+    /// floor overhead.
+    fn standing_height(&self, xz: Vec2, origin: f32) -> Option<f32> {
+        let terrain = self.terrain.height_at(xz)?;
+        let limit = self.feet.unwrap_or(origin) + BOARD_STEP_UP;
+        Some(
+            self.collision
+                .board_surface(xz, terrain, limit)
+                .unwrap_or(terrain),
+        )
     }
 }
 
@@ -81,7 +98,7 @@ impl PartBehavior for Ground {
             let offset = point * size;
             let mut position = origin + rotation * Vec3::new(offset.x, 0.0, offset.y);
             let height = if self.asset.flags & 1 != 0 {
-                ground.standing_height(position.xz())
+                ground.standing_height(position.xz(), context.placement.position.y)
             } else {
                 ground.ground_height(position.xz())
             };

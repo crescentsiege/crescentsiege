@@ -98,6 +98,9 @@ pub(super) struct Command {
     filter: Option<String>,
     /// TST-051A: `--compare <report>`: `--run-sequences` compares an earlier report's CS lines again, playing nothing.
     compare: Option<PathBuf>,
+    /// TST-050: `--frames <seconds>`: `--run-sequences` writes the frames CS shows every that many seconds of script
+    /// time, and one after each step, as PNGs.
+    frames: Option<f64>,
     /// REF-035 (Q-1993): `--fit-npc-facing <template>[@x,z]` with `--fit-checkpoint <name>` and `--fit-step <degrees>`;
     /// Q-2029: or `--fit-npc-pose <template>[@x,z]` with `--fit-checkpoint <name>`; Q-2037, Q-2040: or
     /// `--fit-cloud-phase` or `--fit-preview-phase` with `--fit-checkpoint <name>` and `--fit-step <seconds>`; Q-2071:
@@ -109,7 +112,7 @@ impl Command {
     pub fn parse(args: &[OsString]) -> std::result::Result<Self, String> {
         let (mut mode, mut input, mut report, mut source, mut server, mut realm) =
             (None, None, None, None, None, None);
-        let (mut walk_routes, mut compare) = (None, None);
+        let (mut walk_routes, mut compare, mut frames) = (None, None, None);
         let (mut filter, mut fit, mut fit_checkpoint, mut fit_step) = (None, None, None, None);
         let (mut fit_pose, mut fit_span) = (None, None);
         let (mut dev, mut record, mut fit_cloud, mut fit_preview) = (false, false, false, false);
@@ -174,6 +177,7 @@ impl Command {
                 "--walk-routes" => &mut walk_routes,
                 "--filter" => &mut filter,
                 "--compare" => &mut compare,
+                "--frames" => &mut frames,
                 "--fit-npc-facing" => &mut fit,
                 "--fit-npc-pose" => &mut fit_pose,
                 "--fit-checkpoint" => &mut fit_checkpoint,
@@ -202,6 +206,18 @@ impl Command {
         }
         if compare.is_some() && mode != Mode::Sequences {
             return Err("--compare needs --run-sequences".into());
+        }
+        let frames = frames
+            .map(|frames| {
+                frames
+                    .to_str()
+                    .and_then(|value| value.parse::<f64>().ok())
+                    .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+                    .ok_or("--frames needs a number of seconds above 0")
+            })
+            .transpose()?;
+        if frames.is_some() && (mode != Mode::Sequences || compare.is_some()) {
+            return Err("--frames needs --run-sequences playing against --content".into());
         }
         if mode == Mode::Sequences && compare.is_some() && source.is_some() {
             return Err(
@@ -330,6 +346,7 @@ impl Command {
             walk_routes,
             filter,
             compare,
+            frames,
             fit,
         })
     }
@@ -378,11 +395,12 @@ impl Command {
                     Some(earlier) => {
                         session::sequence::compare_again(&root, earlier, &self.report, self.filter.as_deref())
                     }
-                    None => session::sequence::run(
+                    None => session::sequence::run_with_frames(
                         &root,
                         &self.source.ok_or("missing --content")?,
                         &self.report,
                         self.filter.as_deref(),
+                        self.frames,
                     ),
                 }
             }
@@ -1777,6 +1795,10 @@ mod tests {
             ok("--dev --run-sequences root --content store/channels/live.release --report out --filter rr");
         assert!(sequences.mode == Mode::Sequences && sequences.filter.as_deref() == Some("rr"));
         assert_eq!(sequences.input.as_deref(), Some(Path::new("root")));
+        assert_eq!(sequences.frames, None, "off by default");
+        // TST-050: `--frames <seconds>` writes the frame dump of each played sequence.
+        let dumped = ok("--dev --run-sequences root --content pkg --report out --frames 0.5");
+        assert_eq!(dumped.frames, Some(0.5));
 
         for (args, error) in [
             (
@@ -1887,6 +1909,22 @@ mod tests {
             (
                 "--dev --capture cap --content pkg --report out --filter walk",
                 "--filter needs --run-captures or --run-sequences",
+            ),
+            (
+                "--dev --run-sequences root --content pkg --report out --frames 0",
+                "--frames needs a number of seconds above 0",
+            ),
+            (
+                "--dev --run-sequences root --content pkg --report out --frames soon",
+                "--frames needs a number of seconds above 0",
+            ),
+            (
+                "--dev --run-captures root --content pkg --report out --frames 1",
+                "--frames needs --run-sequences playing against --content",
+            ),
+            (
+                "--dev --run-sequences root --compare earlier --report out --frames 1",
+                "--frames needs --run-sequences playing against --content",
             ),
             (
                 "--dev --run-captures root --content pkg --report out --filter walk --fit-checkpoint arrival",

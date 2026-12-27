@@ -824,6 +824,95 @@ fn t_set_09_capture_conflicts_reserved_latch_cancel_and_reset() {
     assert_eq!(d.label("backward"), "KeyS");
 }
 
+/// The generated key-list row of `action` on the `more` page: whether it shows, the centre of its first key cell
+/// and that cell's text.
+fn binding_cell(d: &Driver, action: &str) -> Option<(bool, [f64; 2], String)> {
+    let tree = d.tree("preferences");
+    let area = tree.find(["more", "rows"])?;
+    let row = tree.node(area)?.children().iter().copied().find(|&row| {
+        tree.find_from(row, ["label"])
+            .and_then(|label| tree.node(label)?.text.as_deref())
+            == Some(action)
+    })?;
+    let cell = tree.find_from(row, ["binding_0"])?;
+    let [left, top, right, bottom] = tree.node(cell)?.rect;
+    let key = tree
+        .node(tree.find_from(cell, ["key"])?)?
+        .text
+        .clone()
+        .unwrap_or_default();
+    Some((
+        tree.is_visible(row),
+        [f64::from(left + right) / 2.0, f64::from(top + bottom) / 2.0],
+        key,
+    ))
+}
+
+/// INP-031, SET-056, SET-061 (Q-2360, crescentsiege#160): an action whose profile binding has `keys = []` is
+/// listed in the settings window with no key; the player can give it one, which applies and fires, and "Reset"
+/// takes it back to no key.
+#[test]
+fn inp_031_settings_window_lists_an_action_without_keys_and_binds_it() {
+    let source = cs_testdata::front::settings::source(8, true, false)
+        .unwrap()
+        .with(
+            "profile/controls/bindings.toml",
+            r#"
+bind = [
+    { action = 'hud.chat_view', keys = [] },
+    { action = 'move_forward', keys = ['KeyW'] },
+    { action = 'move_back', keys = ['KeyS'] },
+    { action = 'screenshot', keys = ['ShiftLeft+KeyC'] },
+    { action = 'window:preferences', keys = ['F6'] },
+    { action = 'escape', keys = ['Escape'] },
+]
+"#,
+        );
+    let mut d = Driver::from_source(&source, Screen::World);
+    let fires = |d: &mut Driver| {
+        d.key(KeyCode::KeyN, ButtonState::Pressed);
+        let fired = d
+            .front
+            .input
+            .frame
+            .actions
+            .iter()
+            .any(|action| action == "hud.chat_view");
+        d.key(KeyCode::KeyN, ButtonState::Released);
+        fired
+    };
+    assert!(!fires(&mut d));
+    d.prefs();
+    d.click_at(65.0, 0.0, MouseButton::Left);
+    let (shown, centre, key) = binding_cell(&d, "hud.chat_view").unwrap();
+    assert!(shown);
+    assert_eq!(key, "");
+    d.click_at(centre[0], centre[1], MouseButton::Left);
+    assert_eq!(binding_cell(&d, "hud.chat_view").unwrap().2, "Press a key");
+    d.tap(KeyCode::KeyN);
+    assert_eq!(binding_cell(&d, "hud.chat_view").unwrap().2, "KeyN");
+    d.click("preferences", "apply");
+    assert_eq!(
+        d.value("input.bindings")["hud.chat_view"],
+        Value::Array(vec![Value::String("KeyN".into())])
+    );
+    d.click("preferences", "close");
+    assert!(!d.window_visible("preferences"));
+    assert!(fires(&mut d));
+
+    d.prefs();
+    d.click("preferences", "reset");
+    d.click("preferences", "apply");
+    assert_eq!(
+        d.value("input.bindings")["hud.chat_view"],
+        Value::Array(Vec::new())
+    );
+    d.click_at(65.0, 0.0, MouseButton::Left);
+    assert_eq!(binding_cell(&d, "hud.chat_view").unwrap().2, "");
+    d.click("preferences", "close");
+    assert!(!fires(&mut d));
+}
+
 #[test]
 fn t_set_09_rebinding_disabled() {
     let mut d = Driver::new(8, false, false, Screen::World);

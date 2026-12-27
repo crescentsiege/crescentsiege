@@ -1294,6 +1294,9 @@ impl PlaceholderWorld {
         // markers start or move, then every effect advances. The world's sounds, music rules among them, follow on
         // the mixer, so that this step's effect sounds and battle trigger are heard in this frame.
         self.steps.begin(WorldStep::Effects);
+        // FXR-061A: the ground boards' step limit is taken from the own feet.
+        self.scene
+            .set_own_feet(front.world_controls().map(|controls| controls.mover.position.y));
         self.skill_effects
             .step(front, &mut self.scene, &mut self.entities, assets, &self.camera);
         self.aim_effects

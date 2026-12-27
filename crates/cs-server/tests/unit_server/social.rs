@@ -47,6 +47,7 @@ async fn answered_by(
 ) -> Vec<ServerMessage> {
     let mut first = true;
     stepped(
+        world,
         async || {
             if !std::mem::take(&mut first) {
                 world.tick_zone(WORLD, 1, 1).await.unwrap();
@@ -388,6 +389,40 @@ async fn css_111_mail_logs_money_only_when_sent_and_postage_only_when_charged() 
     }
     assert_eq!(rows(), [(2, None), (10, carla_id), (3, None), (10, carla_id)]);
     drop((a, b, c));
+    world.end().await;
+}
+
+/// TST-007: a step of [`stepped`] that found nothing is followed by a storage round trip, so the
+/// next step begins with every storage request queued before it taken up. A wait then spends a
+/// round trip of the bot's (a rate-limited request, on a limits clock that stands still) per
+/// hand-off of the work it waits for, however late the storage thread runs. Without it, the
+/// letters of CSS-111's test, on a database file with a starved storage thread, outlasted the
+/// combat bucket's 400 round trips, and the dropped one never returned.
+#[tokio::test]
+async fn tst_007_a_step_that_found_nothing_waits_for_the_storage_thread() {
+    let _timed = Timed::start("tst_007_stepped_storage");
+    let world = World::start(Content::new()).await;
+    let steps = std::cell::Cell::new(0_u32);
+    let mut written: Option<cs_storage::StorageReply<()>> = None;
+    stepped(
+        &world,
+        async || {
+            if let Some(mut reply) = written.take() {
+                assert!(
+                    reply.try_recv().unwrap().is_some(),
+                    "step {} began before the storage thread took up the previous step's write",
+                    steps.get() + 1
+                );
+            }
+            steps.set(steps.get() + 1);
+            let value = steps.get().to_string();
+            written = Some(world.storage().kv_set("unit-test-step", value).unwrap());
+            Vec::new()
+        },
+        |_| steps.get() == 16,
+    )
+    .await;
+    written.unwrap().await.unwrap();
     world.end().await;
 }
 

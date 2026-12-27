@@ -133,6 +133,7 @@ async fn kill(world: &World, bot: &mut Bot, entity: EntityId, id: EntityId) {
     bot.target(Some(id)).unwrap();
     bot.gm_command("kill").unwrap();
     let seen = stepped(
+        world,
         async || {
             world.tick(1).await.unwrap();
             world.war_tick().await.unwrap();

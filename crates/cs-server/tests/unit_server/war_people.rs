@@ -698,30 +698,31 @@ async fn msg_031_lim_011_q_1705_a_players_question_spends_the_chat_bucket_and_is
     assert_eq!(burst, 5);
     let a = person(&world, "Alice", 1, 1, 1, 100, GmLevel::Player).await;
     let (mut alice, entity, _) = world.join("Alice", a).await;
-    // The chat reply interval runs on Tokio's clock; the bucket on the limits clock.
-    tokio::time::pause();
-    for _ in 0..burst + 2 {
+    // The chat reply interval runs on Tokio's clock, held (TST-007); the bucket on the limits clock.
+    paused(async {
+        for _ in 0..burst + 2 {
+            question(&alice, Op::Status, None, None);
+        }
+        let answered = question_codes(&zone_barrier(&mut alice, entity).await);
+        assert_eq!(
+            answered,
+            vec![(Some(Code::NotAllowed), None); burst as usize],
+            "the two past the burst get no reply"
+        );
+        say(&alice, "after the questions");
+        assert_eq!(
+            chat_lines(&zone_barrier(&mut alice, entity).await),
+            [Err(p::ChatFailReason::RateLimited)],
+            "the questions spent the chat bucket"
+        );
+        world.advance(Duration::from_secs(1)).await.unwrap();
         question(&alice, Op::Status, None, None);
-    }
-    let answered = question_codes(&zone_barrier(&mut alice, entity).await);
-    assert_eq!(
-        answered,
-        vec![(Some(Code::NotAllowed), None); burst as usize],
-        "the two past the burst get no reply"
-    );
-    say(&alice, "after the questions");
-    assert_eq!(
-        chat_lines(&zone_barrier(&mut alice, entity).await),
-        [Err(p::ChatFailReason::RateLimited)],
-        "the questions spent the chat bucket"
-    );
-    world.advance(Duration::from_secs(1)).await.unwrap();
-    question(&alice, Op::Status, None, None);
-    assert_eq!(
-        question_codes(&zone_barrier(&mut alice, entity).await),
-        [(Some(Code::NotAllowed), None)]
-    );
-    tokio::time::resume();
+        assert_eq!(
+            question_codes(&zone_barrier(&mut alice, entity).await),
+            [(Some(Code::NotAllowed), None)]
+        );
+    })
+    .await;
     drop(alice);
     world.end().await;
 }
@@ -737,31 +738,33 @@ async fn msg_031_lim_011_q_1705_a_gms_question_spends_the_gm_bucket_not_the_chat
     let burst = world.server().config().limits.rate_chat_burst;
     let gm = person(&world, "Admin", 1, 1, 1, 100, GmLevel::GameMaster).await;
     let (mut admin, entity, _) = world.join("Admin", gm).await;
-    tokio::time::pause();
-    for _ in 0..2 * burst {
+    // The chat reply interval runs on Tokio's clock, held (TST-007).
+    paused(async {
+        for _ in 0..2 * burst {
+            question(&admin, Op::Status, None, None);
+        }
+        assert_eq!(
+            question_codes(&zone_barrier(&mut admin, entity).await),
+            vec![(Some(Code::Ok), Some(0)); 2 * burst as usize]
+        );
+        // The chat bucket is whole: the burst of lines is said, and only the one past it refused.
+        for line in 0..=burst {
+            say(&admin, &format!("line {line}"));
+        }
+        let lines = chat_lines(&zone_barrier(&mut admin, entity).await);
+        let said: Vec<_> = lines.iter().filter(|line| line.is_ok()).cloned().collect();
+        let expected: Vec<_> = (0..burst).map(|line| Ok(format!("line {line}"))).collect();
+        assert_eq!(said, expected, "{lines:?}");
+        assert_eq!(lines.len(), expected.len() + 1, "{lines:?}");
+        assert!(lines.contains(&Err(p::ChatFailReason::RateLimited)), "{lines:?}");
+        // With the chat bucket spent, questions are still answered.
         question(&admin, Op::Status, None, None);
-    }
-    assert_eq!(
-        question_codes(&zone_barrier(&mut admin, entity).await),
-        vec![(Some(Code::Ok), Some(0)); 2 * burst as usize]
-    );
-    // The chat bucket is whole: the burst of lines is said, and only the one past it refused.
-    for line in 0..=burst {
-        say(&admin, &format!("line {line}"));
-    }
-    let lines = chat_lines(&zone_barrier(&mut admin, entity).await);
-    let said: Vec<_> = lines.iter().filter(|line| line.is_ok()).cloned().collect();
-    let expected: Vec<_> = (0..burst).map(|line| Ok(format!("line {line}"))).collect();
-    assert_eq!(said, expected, "{lines:?}");
-    assert_eq!(lines.len(), expected.len() + 1, "{lines:?}");
-    assert!(lines.contains(&Err(p::ChatFailReason::RateLimited)), "{lines:?}");
-    // With the chat bucket spent, questions are still answered.
-    question(&admin, Op::Status, None, None);
-    assert_eq!(
-        question_codes(&zone_barrier(&mut admin, entity).await),
-        [(Some(Code::Ok), Some(0))]
-    );
-    tokio::time::resume();
+        assert_eq!(
+            question_codes(&zone_barrier(&mut admin, entity).await),
+            [(Some(Code::Ok), Some(0))]
+        );
+    })
+    .await;
     drop(admin);
     world.end().await;
 }
@@ -801,41 +804,44 @@ async fn gm_013_msg_031_q_1705_a_gms_question_over_the_gm_bucket_answers_rate_li
     };
     let gm = person(&world, "Admin", 1, 1, 1, 100, GmLevel::GameMaster).await;
     let (mut admin, entity, _) = world.join("Admin", gm).await;
-    // The answer interval runs on Tokio's clock; the bucket on the limits clock.
-    tokio::time::pause();
-    let limited = (Some(Code::TooSoon), None);
-    for _ in 0..6 {
-        question(&admin, Op::Status, None, None);
-    }
-    question(&admin, Op::Ask, Some("Nobody"), Some("where"));
-    let mut expected = vec![(Some(Code::Ok), Some(0)); 5];
-    expected.push(limited);
-    assert_eq!(
-        question_codes(&zone_barrier(&mut admin, entity).await),
-        expected,
-        "the burst runs, the first over it is answered, the next within the second is not"
-    );
-    // A GM command over the bucket within that second is audited but not answered either, and
-    // a GM's `answer` over it gets no reply.
-    admin.gm_command("where").unwrap();
-    question(&admin, Op::Answer, None, Some("late"));
-    let quiet = zone_barrier(&mut admin, entity).await;
-    assert!(
-        !quiet.iter().any(|m| matches!(m, S::Question(_) | S::GmResult(_))),
-        "{quiet:?}"
-    );
-    // A second later the answer comes again; the bucket is still empty.
-    tokio::time::advance(Duration::from_secs(1)).await;
-    question(&admin, Op::Ask, Some("Nobody"), Some("where"));
-    assert_eq!(question_codes(&zone_barrier(&mut admin, entity).await), [limited]);
-    // Refilled by a second on the limits clock, the bucket lets one question run.
-    world.advance(Duration::from_secs(1)).await.unwrap();
-    question(&admin, Op::Ask, Some("Nobody"), Some("where"));
-    assert_eq!(
-        question_codes(&zone_barrier(&mut admin, entity).await),
-        [(Some(Code::NotFound), None)]
-    );
-    tokio::time::resume();
+    // The answer interval runs on Tokio's clock; the bucket on the limits clock. The clock is
+    // held (TST-007): an `ask` looks its name up in storage, and a clock that jumped meanwhile
+    // would end the wait at once or pass the second the steps below are judged by.
+    paused(async {
+        let limited = (Some(Code::TooSoon), None);
+        for _ in 0..6 {
+            question(&admin, Op::Status, None, None);
+        }
+        question(&admin, Op::Ask, Some("Nobody"), Some("where"));
+        let mut expected = vec![(Some(Code::Ok), Some(0)); 5];
+        expected.push(limited);
+        assert_eq!(
+            question_codes(&zone_barrier(&mut admin, entity).await),
+            expected,
+            "the burst runs, the first over it is answered, the next within the second is not"
+        );
+        // A GM command over the bucket within that second is audited but not answered either, and
+        // a GM's `answer` over it gets no reply.
+        admin.gm_command("where").unwrap();
+        question(&admin, Op::Answer, None, Some("late"));
+        let quiet = zone_barrier(&mut admin, entity).await;
+        assert!(
+            !quiet.iter().any(|m| matches!(m, S::Question(_) | S::GmResult(_))),
+            "{quiet:?}"
+        );
+        // A second later the answer comes again; the bucket is still empty.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        question(&admin, Op::Ask, Some("Nobody"), Some("where"));
+        assert_eq!(question_codes(&zone_barrier(&mut admin, entity).await), [limited]);
+        // Refilled by a second on the limits clock, the bucket lets one question run.
+        world.advance(Duration::from_secs(1)).await.unwrap();
+        question(&admin, Op::Ask, Some("Nobody"), Some("where"));
+        assert_eq!(
+            question_codes(&zone_barrier(&mut admin, entity).await),
+            [(Some(Code::NotFound), None)]
+        );
+    })
+    .await;
     drop(admin);
     world.end().await;
 

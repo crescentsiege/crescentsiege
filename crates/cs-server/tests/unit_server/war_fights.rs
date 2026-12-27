@@ -56,6 +56,7 @@ async fn fighter(world: &World, name: &str, nation: u8, zone: u16, money: u64, g
 /// wait that finds nothing, not a number of ticks.
 async fn tick_until(world: &World, bot: &mut Bot, entity: EntityId, found: impl Fn(&S) -> bool) -> Vec<S> {
     stepped(
+        world,
         async || {
             world.tick(1).await.unwrap();
             world.war_tick().await.unwrap();
@@ -1427,6 +1428,7 @@ async fn war_044_050_to_055_keepers_monuments_switches_gates_and_score() {
     let monument = npcs[&2];
     player.attack_start(monument).unwrap();
     stepped(
+        &world,
         async || {
             world.tick(1).await.unwrap();
             world.war_tick().await.unwrap();
@@ -2225,6 +2227,7 @@ async fn war_021_050_051_a_monument_capture_opens_its_crossing_and_a_count_keepe
     let monument = npcs[&2];
     player.attack_start(monument).unwrap();
     stepped(
+        &world,
         async || {
             world.tick(1).await.unwrap();
             world.war_tick().await.unwrap();
@@ -2310,6 +2313,7 @@ async fn war_051_a_monument_whose_top_damager_left_is_captured_for_its_stored_na
         .unwrap();
     first.attack_start(monument).unwrap();
     stepped(
+        &world,
         async || {
             world.tick(1).await.unwrap();
             world.war_tick().await.unwrap();
@@ -2331,6 +2335,7 @@ async fn war_051_a_monument_whose_top_damager_left_is_captured_for_its_stored_na
     let (mut second, second_entity, _) = world.join("Light", light).await;
     second.attack_start(monument).unwrap();
     stepped(
+        &world,
         async || {
             world.tick(1).await.unwrap();
             world.war_tick().await.unwrap();
@@ -2472,6 +2477,7 @@ async fn war_051_a_capture_monument_wins_by_captures_while_a_keeper_stands() {
         .unwrap();
     player.attack_start(monument).unwrap();
     stepped(
+        &world,
         async || {
             world.tick(1).await.unwrap();
             world.war_tick().await.unwrap();

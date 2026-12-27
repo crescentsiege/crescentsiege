@@ -119,6 +119,54 @@ pub struct Hotkey {
     clear_skills_on_restore: bool,
     move_requests: BTreeSet<u16>,
     pub(crate) ready_at: f64,
+    /// TST-050 (dev): what became of each `hotkey:N` press, while a played sequence traces them.
+    #[cfg(feature = "dev")]
+    pub(crate) trace: Option<PressTrace>,
+}
+
+/// TST-050 (dev, a played sequence's notes): the lines, `hotkey:N: what happened`, since they were last taken, and
+/// the skill checks' outcome of the skill a press handed on.
+#[cfg(feature = "dev")]
+#[derive(Debug, Default)]
+pub(crate) struct PressTrace {
+    pub(crate) lines: Vec<String>,
+    pub(crate) skill: Option<String>,
+}
+
+#[cfg(feature = "dev")]
+impl PressTrace {
+    /// Each `hotkey:N` action of `actions` was taken by `by` before the bar saw it.
+    pub(crate) fn taken(&mut self, actions: &[String], by: &str) {
+        for action in actions.iter().filter(|action| action.starts_with("hotkey:")) {
+            self.lines.push(format!("{action}: taken by {by}"));
+        }
+    }
+}
+
+/// TST-050 (dev): the bar's line of a played sequence's notes at t = 0: its active page and each filled slot.
+#[cfg(feature = "dev")]
+pub(crate) fn bar_note(page: u8, pages: u8, filled: &[(u8, u8, String)]) -> String {
+    let slots = if filled.is_empty() {
+        "no slot filled".to_owned()
+    } else {
+        filled
+            .iter()
+            .map(|(page, slot, what)| format!("page {page} slot {slot} {what}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!("hotkey bar at t = 0: page {page} of {pages} active; {slots}")
+}
+
+#[cfg(feature = "dev")]
+impl Reference {
+    fn describe(self) -> String {
+        match self {
+            Self::Item(item) => format!("item {item}"),
+            Self::ItemSkill { skill, source } => format!("item {source} (skill {skill})"),
+            Self::Skill(skill) => format!("skill {skill}"),
+        }
+    }
 }
 
 /// REF-020A: what a replay start's `hotkeys` entry puts on the bar: a skill, or (Q-1803) a carried item.
@@ -297,6 +345,59 @@ impl Hotkey {
 
     pub(crate) fn restored(&self) -> bool {
         self.restored
+    }
+
+    /// TST-050 (dev): [`bar_note`] for the bar as it stands: the slots of the layout it shows, a held-back saved
+    /// slot as its saved reference.
+    #[cfg(feature = "dev")]
+    pub(crate) fn bar_report(&self, data: &Data<'_>) -> String {
+        let layout = self.slot_layout();
+        let mut filled: Vec<_> =
+            self.references
+                .iter()
+                .filter(|((at, ..), _)| *at == layout)
+                .map(|(&(_, page, slot), reference)| (page + 1, slot + 1, reference.describe()))
+                .chain(
+                    self.reserved.iter().filter(|((at, ..), _)| *at == layout).map(
+                        |(&(_, page, slot), saved)| (page + 1, slot + 1, format!("{saved} (held back)")),
+                    ),
+                )
+                .collect();
+        filled.sort_by_key(|&(page, slot, _)| (page, slot));
+        bar_note(self.page + 1, pages(data), &filled)
+    }
+
+    /// TST-050 (dev): what a press of slot `key` did, in a few words.
+    #[cfg(feature = "dev")]
+    fn press_note(&self, key: Slot, used: Option<&Use>) -> String {
+        let (_, page, slot) = key;
+        let at = format!("page {} slot {}", page + 1, slot + 1);
+        match (self.references.get(&key), used) {
+            (None, _) => match self.reserved.get(&key) {
+                Some(saved) => format!("{at} holds {saved}, held back, so nothing is used"),
+                None => format!("{at} is empty"),
+            },
+            (Some(Reference::Skill(skill)), _) => format!("{at} skill {skill}: to the skill checks"),
+            (Some(reference), Some(Use::Item(_))) => format!("{at} {}: item use sent", reference.describe()),
+            (Some(reference), _) => format!(
+                "{at} {}: not used (not ready, refused, or not allowed in this zone)",
+                reference.describe()
+            ),
+        }
+    }
+
+    #[cfg(feature = "dev")]
+    fn trace_line(&mut self, action: &str, line: String) {
+        if let Some(trace) = &mut self.trace {
+            trace.lines.push(format!("{action}: {line}"));
+        }
+    }
+
+    #[cfg(feature = "dev")]
+    fn trace_taken(&mut self, actions: &[String], by: &str) {
+        if let Some(trace) = &mut self.trace {
+            trace.taken(actions, by);
+        }
     }
 
     #[cfg(feature = "dev")]
@@ -595,6 +696,8 @@ impl Hotkey {
         input: Input<'_>,
     ) -> (bool, Vec<Use>) {
         let Some(window) = windows.id(NAME) else {
+            #[cfg(feature = "dev")]
+            self.trace_taken(input.actions, "nothing: the profile has no hotkey bar window");
             return (false, Vec::new());
         };
         let blocked = blocked(ui, data);
@@ -618,6 +721,8 @@ impl Hotkey {
             }
         }
         if navigation.is_some() {
+            #[cfg(feature = "dev")]
+            self.trace_taken(input.actions, "the bar's page or layout buttons this frame");
             return (true, Vec::new());
         }
         let bindings = self.bindings(ui, windows, data);
@@ -673,26 +778,46 @@ impl Hotkey {
         let mut effects = Vec::new();
         if !blocked && !core.locked(window) && core.count.is_none() {
             for action in input.actions {
-                if let Some(slot) = action
-                    .strip_prefix("hotkey:")
-                    .and_then(|slot| slot.parse::<u8>().ok())
+                let Some(number) = action.strip_prefix("hotkey:") else {
+                    continue;
+                };
+                let Some(slot) = number
+                    .parse::<u8>()
+                    .ok()
                     .and_then(|slot| slot.checked_sub(1))
                     .filter(|&slot| slot < slots(data))
+                else {
+                    #[cfg(feature = "dev")]
+                    self.trace_line(action, format!("not one of the bar's {} slots", slots(data)));
+                    continue;
+                };
+                let key = (self.slot_layout(), self.page, slot);
+                let used = self.use_slot(core, data, key, window, &input);
+                #[cfg(feature = "dev")]
                 {
-                    effects.extend(self.use_slot(
-                        core,
-                        data,
-                        (self.slot_layout(), self.page, slot),
-                        window,
-                        &input,
-                    ));
+                    let note = self.press_note(key, used.as_ref());
+                    self.trace_line(action, note);
                 }
+                effects.extend(used);
             }
             if input.world_double
                 && let Some(key) = self.mouse
             {
                 effects.extend(self.use_slot(core, data, key, window, &input));
             }
+        }
+        #[cfg(feature = "dev")]
+        if blocked || core.locked(window) || core.count.is_some() {
+            self.trace_taken(
+                input.actions,
+                if blocked {
+                    "a window that blocks the bar (hotkeys.blocking_windows)"
+                } else if core.locked(window) {
+                    "the bar's lock (a pending item request)"
+                } else {
+                    "an open item count prompt"
+                },
+            );
         }
         let left = input.frame.input.left;
         let right = input.frame.input.right;
@@ -1426,6 +1551,34 @@ mod tests {
 
     use super::*;
     use crate::session::messages::{CooldownEntry, CooldownKey};
+
+    /// TST-050 (dev): the sequence notes' bar line names the active page and each filled slot, a synthetic one here;
+    /// a bar with none says so.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn tst_050_the_bar_note_names_the_page_and_each_filled_slot() {
+        assert_eq!(
+            bar_note(
+                1,
+                8,
+                &[
+                    (1, 1, Reference::Skill(105510).describe()),
+                    (2, 4, "item 610".into())
+                ]
+            ),
+            "hotkey bar at t = 0: page 1 of 8 active; page 1 slot 1 skill 105510, page 2 slot 4 item 610"
+        );
+        assert_eq!(
+            bar_note(3, 8, &[]),
+            "hotkey bar at t = 0: page 3 of 8 active; no slot filled"
+        );
+        let mut trace = PressTrace::default();
+        trace.taken(
+            &["hotkey:2".to_owned(), "attack".to_owned()],
+            "an open item count prompt",
+        );
+        assert_eq!(trace.lines, ["hotkey:2: taken by an open item count prompt"]);
+    }
 
     // SKC-036, ENG-160 (Q-2226): at world entry the bar shows only the group of `hotkeys.window.start_layout` (the
     // first layout when the setting names none of the bar's), and hides the others, as the shared

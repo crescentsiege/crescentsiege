@@ -758,8 +758,10 @@ pub(crate) fn bindings_from_document(doc: &Table) -> Checked<Vec<Binding>> {
             at.at("action").require(seen.insert(name), "duplicate action")?;
             let keys = at.at("keys");
             let mut chords = BTreeSet::new();
+            // An empty list leaves the action without a default key; the settings window still lists it, so the
+            // player can give it one (Q-2360, crescentsiege#160).
             let keys = keys
-                .array(at.get(row, "keys")?, 1, 4)?
+                .array(at.get(row, "keys")?, 0, 4)?
                 .iter()
                 .enumerate()
                 .map(|(index, value)| {
@@ -1041,6 +1043,42 @@ mod tests {
             ACTIONS
         );
         assert!(bindings.iter().all(|binding| binding.keys.len() == 1));
+    }
+
+    /// INP-031 (Q-2360, crescentsiege#160): a binding may have no keys, which leaves the action without a default
+    /// key but keeps it in the settings window's list with an empty key list; five keys or a repeated chord are
+    /// still refused.
+    #[test]
+    fn inp_031_a_binding_may_have_no_keys_but_not_five_or_a_repeated_chord() {
+        let profile = load(
+            BINDINGS_FILE,
+            "[[bind]]\naction='hud.chat_view'\nkeys=[]\n[[bind]]\naction='hotkey:9'\nkeys=['Digit9']",
+        )
+        .unwrap();
+        let bindings = profile.front_data().bindings.as_ref().unwrap();
+        assert_eq!(
+            bindings
+                .iter()
+                .map(|binding| (binding.action.as_str(), binding.keys.len()))
+                .collect::<Vec<_>>(),
+            [("hud.chat_view", 0), ("hotkey:9", 1)]
+        );
+        let schema = crate::settings_schema::schema(&profile);
+        let listed = schema["input.bindings"].default.as_ref().unwrap();
+        assert_eq!(listed.get("hud.chat_view"), Some(&toml::Value::Array(Vec::new())));
+        assert_eq!(listed.as_table().unwrap().len(), 2);
+
+        for (keys, key, message) in [
+            ("'KeyA', 'KeyB', 'KeyC', 'KeyD', 'KeyE'", "bind.0.keys", "0 to 4"),
+            ("'KeyA', 'Ctrl+KeyB', 'KeyA'", "bind.0.keys.2", "duplicate chord"),
+        ] {
+            let doc = format!("[[bind]]\naction='hud.chat_view'\nkeys=[{keys}]");
+            let error = load(BINDINGS_FILE, &doc).unwrap_err();
+            let problem = &error.problems[0];
+            assert_eq!(problem.file, BINDINGS_FILE, "{doc}");
+            assert_eq!(problem.key.as_deref(), Some(key), "{doc}");
+            assert!(problem.to_string().contains(message), "{problem}");
+        }
     }
 
     #[test]

@@ -87,6 +87,8 @@ pub(super) struct Embedded {
     /// `item_services` id the server's routing gives the NPC ([`offered_service`]): the NPCs a `quest_menu` opens at, and a
     /// `select_window` of the familiar service (Q-2187).
     npcs: Vec<(String, u32, Option<u16>)>,
+    /// Q-2352 (REF-020A): the monster placements, whose `remote_attack` at the character is one fixed blow.
+    monsters: BTreeSet<String>,
     /// Q-1905 (REF-020A): the PKG-042 digest of the release the server runs, where the start's `[server]` values made
     /// it a copy of the client's; `None` when the server runs the client's release.
     pub release_hash: Option<[u8; 32]>,
@@ -285,10 +287,27 @@ impl Embedded {
         // Q-2064, Q-2066 (REF-035): a shared-setup recording's server reports nation 2 as the realm's last war winner
         // in `CharacterList`; the replay's server starts with that `war.start_last_winner` through the same copy.
         let last_winner = shared_last_winner(recording.is_some_and(|recording| recording.shared), server);
-        if server.is_some() || facings.is_some() || held.is_some() || last_winner.is_some() {
+        // Q-2355 (TST-050): a played start's server begins without the protection on entry.
+        let protection = played_protection(
+            &content,
+            recording.is_some_and(|recording| recording.played),
+            server,
+        );
+        if server.is_some()
+            || facings.is_some()
+            || held.is_some()
+            || last_winner.is_some()
+            || protection.is_some()
+        {
             let copy = server_profile(
                 &content,
-                (server, facings.as_ref(), held.as_ref(), last_winner),
+                (
+                    server,
+                    facings.as_ref(),
+                    held.as_ref(),
+                    last_winner,
+                    protection.as_ref(),
+                ),
                 release,
                 &files.path().join("release"),
                 &config.content.limits,
@@ -591,6 +610,12 @@ impl Embedded {
             .filter(|placement| placement.kind == PlacementKind::Player && !placement.has_position())
             .filter_map(|placement| players.get(&placement.id).map(|bot| bot.enter.entity))
             .collect();
+        let monsters = start
+            .into_iter()
+            .flat_map(|start| &start.placements)
+            .filter(|placement| placement.kind == PlacementKind::Monster)
+            .map(|placement| placement.id.clone())
+            .collect();
         let npcs = start
             .into_iter()
             .flat_map(|start| &start.placements)
@@ -620,6 +645,7 @@ impl Embedded {
             war_timers,
             war,
             npcs,
+            monsters,
             account_name,
             character_name,
             notes,
@@ -1165,7 +1191,12 @@ impl Embedded {
             }
             Event::RemoteAttack { entity, target } => {
                 let target = lookup(target)?;
-                if let Some(bot) = self.players.get(entity) {
+                if self.monsters.contains(entity) {
+                    // Q-2352: a monster's one blow at the character, which always lands and takes `MONSTER_BLOW_HP`.
+                    server
+                        .npc_blow_for_test(world, zone, lookup(entity)?, target, setup::MONSTER_BLOW_HP)
+                        .await?;
+                } else if let Some(bot) = self.players.get(entity) {
                     bot.send(cs_proto::ClientMessage::AttackStart(cs_proto::AttackStart {
                         target,
                     }))?;
@@ -4425,6 +4456,16 @@ fn release_items(content: &ContentBundle) -> Result<ItemProfile> {
     Ok(items)
 }
 
+/// What [`server_profile`] writes into the copy: the start's `[server]` values, its NPC facings, its held quests, the
+/// shared setup's last war winner and (Q-2355) the played start's `respawn.protect_on` with its file.
+type CopyInputs<'a> = (
+    Option<&'a ServerProfile>,
+    Option<&'a super::facing::Facings>,
+    Option<&'a super::held::Held>,
+    Option<u8>,
+    Option<&'a (String, toml::Value)>,
+);
+
 /// Q-1905 (REF-020A): the copy of a release that [`server_profile`] writes for the replay's server.
 struct ProfileCopy {
     /// The copy's release file.
@@ -4447,15 +4488,11 @@ struct ProfileCopy {
 /// blobs link to the release's store. Q-1993: with `facings`, the copy's start zone server file holds the start's
 /// `[[npc_facing]]` headings on the spawn rows they match. Q-2002: with `held`, the copy's `quests` table gives each
 /// held quest `auto_offer = none` and its `quest_scripts` table has no row for one. Q-2066: with `last_winner`, the
-/// copy's `profile/war.toml` sets `war.start_last_winner` to it ([`set_start_last_winner`]).
+/// copy's `profile/war.toml` sets `war.start_last_winner` to it ([`set_start_last_winner`]). Q-2355: with
+/// `protection` ([`played_protection`]), the copy's file of `respawn.protect_on` holds that list.
 fn server_profile(
     content: &ContentBundle,
-    (server, facings, held, last_winner): (
-        Option<&ServerProfile>,
-        Option<&super::facing::Facings>,
-        Option<&super::held::Held>,
-        Option<u8>,
-    ),
+    (server, facings, held, last_winner, protection): CopyInputs<'_>,
     release: &Path,
     dir: &Path,
     limits: &cs_pack_core::Limits,
@@ -4501,6 +4538,23 @@ fn server_profile(
         ));
         files.entry(file.clone()).or_default().push((key, value));
         values.insert(key.clone(), given);
+    }
+    if let Some((file, value)) = protection {
+        let given = schema
+            .entry(PROTECT_ON)
+            .ok_or("the profile schema has no respawn.protect_on (Q-2355)")?
+            .ty
+            .from_toml(value)
+            .map_err(|problem| format!("{PROTECT_ON}: {problem} (Q-2355)"))?;
+        let was = content
+            .profile
+            .get(PROTECT_ON)
+            .map_or_else(|| "unset".to_owned(), ToString::to_string);
+        notes.push(format!(
+            "{PROTECT_ON} = {given} (was {was}): a played start begins without the protection on entry (Q-2355)"
+        ));
+        files.entry(file.clone()).or_default().push((PROTECT_ON, value));
+        values.insert(PROTECT_ON.into(), given);
     }
     if let Some(winner) = last_winner {
         let given = schema
@@ -4677,6 +4731,42 @@ fn set_profile_value(doc: &mut toml::Table, key: &str, value: toml::Value) -> bo
         tail = tail.split_first().map_or(&[], |(_, rest)| rest);
     }
     false
+}
+
+/// Q-2355 (WLD-097): the server profile key listing the arrivals that protect a character.
+const PROTECT_ON: &str = "respawn.protect_on";
+
+/// Q-2355 (TST-050): a played start's server begins without the protection on entry: when the release's profile file
+/// gives `respawn.protect_on` with `enter` and the start's own `[server]` does not set the key, the file and the list
+/// less `enter` that the replay's copy holds instead. `None` for any other start, which runs with the release's.
+fn played_protection(
+    content: &ContentBundle,
+    played: bool,
+    server: Option<&ServerProfile>,
+) -> Option<(String, toml::Value)> {
+    if !played || server.is_some_and(|server| server.values.contains_key(PROTECT_ON)) {
+        return None;
+    }
+    let Some(cs_profile::Origin::File(file)) = content.profile.origin(PROTECT_ON) else {
+        return None;
+    };
+    let names: Vec<&str> = content
+        .profile
+        .list(PROTECT_ON)?
+        .iter()
+        .filter_map(|value| match value {
+            cs_profile::ProfileValue::Str(name) => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    names.contains(&"enter").then(|| {
+        let kept = names
+            .into_iter()
+            .filter(|&name| name != "enter")
+            .map(|name| toml::Value::String(name.into()))
+            .collect();
+        (file.clone(), toml::Value::Array(kept))
+    })
 }
 
 /// Q-2066 (SES-011): the server profile key giving the realm's last war winner while no war has finished.

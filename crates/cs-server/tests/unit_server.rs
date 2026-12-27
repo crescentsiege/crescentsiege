@@ -30,6 +30,10 @@ use tokio::time::timeout;
 #[path = "support/test_process.rs"]
 mod test_process;
 
+// TST-007: Tokio's paused clock, held still while a reply's work runs off the runtime.
+#[path = "support/held_clock.rs"]
+mod held_clock;
+
 // Q-1721: the declared argument order of each `Args`-carrying notice the server sends.
 #[path = "support/declared_args.rs"]
 mod declared_args;
@@ -189,6 +193,15 @@ const WORLD: u16 = 1;
 const PASSWORD: &str = "test account password";
 /// A watchdog for a reply that never comes. No passing test waits for it.
 const WATCHDOG: Duration = Duration::from_secs(20);
+
+/// Runs `test` on Tokio's paused clock, held: only `tokio::time::advance` moves it, never a wait
+/// on the storage thread or another off-runtime worker, and [`WATCHDOG`] of real time ends a
+/// wait that a held clock would never end ([`held_clock`], TST-007). A paused section that
+/// waits on the server runs in one, unless it needs the clock to jump to the server's own
+/// timers; such a section says why it runs unheld.
+fn paused<T>(test: impl std::future::Future<Output = T>) -> impl std::future::Future<Output = T> {
+    held_clock::paused(WATCHDOG, test)
+}
 
 /// How many tests of this target run at once. Each starts a whole server, so more than this
 /// only makes them wait on each other for processor time.
@@ -603,6 +616,17 @@ async fn zone_barrier(bot: &mut Bot, entity: EntityId) -> Vec<ServerMessage> {
     seen
 }
 
+/// Resolves once the storage thread has taken up every request queued before this one: a read
+/// of a key nothing writes, so no retrying write holds it back.
+async fn storage_barrier(world: &World) {
+    world
+        .storage()
+        .kv_get("unit-test-storage-barrier")
+        .unwrap()
+        .await
+        .unwrap();
+}
+
 /// Steps until `done` accepts every message the steps have collected so far; those messages,
 /// in order. Each step runs to completion before the check: typically a tick, then a round trip
 /// that collects what the tick sent.
@@ -610,21 +634,38 @@ async fn zone_barrier(bot: &mut Bot, entity: EntityId) -> Vec<ServerMessage> {
 /// A reply that a tick applies can wait on work off the zone (a storage write, another task's
 /// result), which no number of ticks guarantees has finished under load, so only the watchdog
 /// ends a wait that finds nothing; no step count does (TST-007).
+///
+/// Yet every step spends a request of the bot's (a zone round trip is a `TargetHpRequest`, of
+/// the combat class), and the limits clock stands still, so the class's bucket
+/// (`rate_combat_burst`) is all the steps one wait has: past it the request is dropped (LIM-011)
+/// and the step never returns. Steps run far faster than a starved storage thread, so a step
+/// that found nothing waits for the storage thread to take up what is queued before stepping
+/// again: the steps a wait takes follow the hand-offs of the work it waits for, not how long the
+/// storage thread takes to be scheduled.
 async fn stepped(
+    world: &World,
     mut step: impl AsyncFnMut() -> Vec<ServerMessage>,
     done: impl Fn(&[ServerMessage]) -> bool,
 ) -> Vec<ServerMessage> {
     let mut seen = Vec::new();
+    let (mut started, mut finished) = (0_u32, 0_u32);
     let waited = timeout(WATCHDOG, async {
         loop {
+            started += 1;
             seen.extend(step().await);
+            finished += 1;
             if done(&seen) {
                 return;
             }
+            storage_barrier(world).await;
         }
     })
     .await;
-    assert!(waited.is_ok(), "nothing matched; seen {seen:#?}");
+    assert!(
+        waited.is_ok(),
+        "nothing matched after {finished} steps ({} still running); seen {seen:#?}",
+        started - finished
+    );
     seen
 }
 
@@ -643,6 +684,7 @@ async fn ticked(
     found: impl Fn(&ServerMessage) -> bool,
 ) -> Vec<ServerMessage> {
     stepped(
+        world,
         async || {
             world.tick(1).await.unwrap();
             zone_barrier(bot, entity).await

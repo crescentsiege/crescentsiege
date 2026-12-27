@@ -146,6 +146,12 @@ impl KeyStates {
         self.ui_took_key
     }
 
+    /// TST-050 (dev): whether the key went down this frame, whether or not the UI took the press.
+    #[cfg(feature = "dev")]
+    pub(crate) fn went_down(&self, code: KeyCode) -> bool {
+        self.pressed.contains(&PhysicalKey::Code(code))
+    }
+
     pub(crate) fn binding_pressed(&self, code: KeyCode) -> bool {
         let key = PhysicalKey::Code(code);
         self.pressed.contains(&key) && self.unhandled_presses.contains(&key)

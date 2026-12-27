@@ -1288,6 +1288,10 @@ impl Event {
     }
 }
 
+/// Q-2352 (REF-020A): the hit points a monster placement's `remote_attack` at the character takes; the blow always
+/// lands.
+pub(super) const MONSTER_BLOW_HP: u32 = 5;
+
 /// Q-2305: the one value `die.hp` takes.
 pub(super) const DIE_HP_KEPT: &str = "kept";
 
@@ -1396,6 +1400,20 @@ pub(super) fn validate(placements: &[Placement], events: &[TimedEvent], rate: f6
         {
             return Err(format!(
                 "server_events entry {}: despawn needs {entity:?} to be a monster placement (Q-2343)",
+                index + 1
+            )
+            .into());
+        }
+        // Q-2352: a monster placement's `remote_attack` is its one blow at the character.
+        if let Event::RemoteAttack { entity, target } = &event.event
+            && !is_own(target)
+            && placements
+                .iter()
+                .any(|placement| placement.id == *entity && placement.kind == PlacementKind::Monster)
+        {
+            return Err(format!(
+                "server_events entry {}: remote_attack of the monster placement {entity:?} takes only target = \
+                 \"character\" (Q-2352)",
                 index + 1
             )
             .into());
@@ -2155,6 +2173,36 @@ entity = "guard"
         ] {
             let message = refusal(&despawn(entity));
             assert!(message.contains(expected), "{entity}: {message}");
+        }
+    }
+
+    /// Q-2352 (REF-020A): `remote_attack` with a `monster` placement as its `entity` takes only `target =
+    /// "character"`, its one blow at the character; any other target for a monster is refused. Other attackers keep
+    /// their targets.
+    #[test]
+    fn ref_020a_q2352_a_monster_remote_attack_strikes_only_the_character() {
+        let attack = |entity: &str, target: &str| {
+            format!(
+                "{SCENARIO}\n[[server_events]]\nt = 4\nevent = \"remote_attack\"\nentity = \"{entity}\"\n\
+                 target = \"{target}\"\n"
+            )
+        };
+        let start = parse(&attack("mob", "character")).unwrap();
+        assert!(start.server_events.iter().any(|timed| timed.t == 4.0
+            && matches!(&timed.event, Event::RemoteAttack { entity, target } if entity == "mob" && target == "character")));
+        parse(&attack("guard", "friend")).unwrap();
+        parse(&attack("friend", "guard")).unwrap();
+        for (target, expected) in [
+            (
+                "guard",
+                "remote_attack of the monster placement \"mob\" takes only target = \"character\" (Q-2352)",
+            ),
+            ("friend", "takes only target = \"character\""),
+            ("mob", "remote_attack cannot target the attacker"),
+            ("ghost", "unknown placement \"ghost\""),
+        ] {
+            let message = refusal(&attack("mob", target));
+            assert!(message.contains(expected), "{target}: {message}");
         }
     }
 

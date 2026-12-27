@@ -125,6 +125,10 @@ async fn result(world: &World, bot: &mut Bot, action: SocialAction) -> (SocialRe
 /// The `SocialResult` of the request `send` makes, sent again after each `Busy` with a tick of
 /// every zone in between (a departing session holds its character until its save is done); the
 /// first other result, with the messages before it. Only the watchdog ends the retries.
+///
+/// Each retry spends a token of the social bucket, which the still limits clock never refills,
+/// so a retry first waits for the storage thread to take up what is queued (the save among it):
+/// the retries follow the save, not how soon the storage thread is scheduled ([`stepped`]).
 async fn unless_busy(
     world: &World,
     bot: &mut Bot,
@@ -139,6 +143,7 @@ async fn unless_busy(
                 return (result, before);
             }
             world.tick(1).await.unwrap();
+            storage_barrier(world).await;
         }
     })
     .await

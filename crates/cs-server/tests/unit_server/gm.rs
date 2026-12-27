@@ -17,7 +17,7 @@ use tracing::instrument::WithSubscriber;
 use tracing_subscriber::{Layer, filter::filter_fn, layer::SubscriberExt};
 
 use super::{
-    Content, REALM, Seed, Timed, WORLD, World, closed, gm, gm_reply, message, session_barrier, until,
+    Content, REALM, Seed, Timed, WORLD, World, closed, gm, gm_reply, message, paused, session_barrier, until,
     zone_barrier,
 };
 
@@ -472,60 +472,59 @@ async fn lim_013_duplicate_and_bucket_drops_answer_rate_limited_once_a_second_an
         .await;
     let (mut bot, _, _) = world.join("Speaker", speaker).await;
     let (mut keeper, _, _) = world.join("Moderator", moderator).await;
-    // The duplicate window and the reply interval run on Tokio's clock.
-    tokio::time::pause();
-    let limited = || Err::<String, _>(ChatFailReason::RateLimited);
+    // The duplicate window and the reply interval run on Tokio's clock, held (TST-007).
+    paused(async {
+        let limited = || Err::<String, _>(ChatFailReason::RateLimited);
 
-    say(&bot, "original");
-    say(&bot, "another");
-    say(&bot, "original");
-    assert_eq!(
-        chat(&session_barrier(&mut bot).await),
-        [Ok("original".to_owned()), Ok("another".to_owned()), limited()]
-    );
-    // The chat bucket is on the limits clock: refilled between the steps, it drops nothing here.
-    world.advance(Duration::from_secs(60)).await.unwrap();
-    // Further duplicates within a second of that reply are dropped silently.
-    say(&bot, "original");
-    say(&bot, "another");
-    assert_eq!(chat(&session_barrier(&mut bot).await), []);
-    // A second later the drop is answered again; the first line is still inside its window.
-    world.advance(Duration::from_secs(60)).await.unwrap();
-    tokio::time::advance(Duration::from_secs(1)).await;
-    say(&bot, "original");
-    say(&bot, "original");
-    assert_eq!(chat(&session_barrier(&mut bot).await), [limited()]);
-    // Three seconds after it was accepted the same text is new again.
-    world.advance(Duration::from_secs(60)).await.unwrap();
-    tokio::time::advance(Duration::from_millis(2_001)).await;
-    say(&bot, "original");
-    assert_eq!(
-        chat(&session_barrier(&mut bot).await),
-        [Ok("original".to_owned())]
-    );
+        say(&bot, "original");
+        say(&bot, "another");
+        say(&bot, "original");
+        assert_eq!(
+            chat(&session_barrier(&mut bot).await),
+            [Ok("original".to_owned()), Ok("another".to_owned()), limited()]
+        );
+        // The chat bucket is on the limits clock: refilled between the steps, it drops nothing here.
+        world.advance(Duration::from_secs(60)).await.unwrap();
+        // Further duplicates within a second of that reply are dropped silently.
+        say(&bot, "original");
+        say(&bot, "another");
+        assert_eq!(chat(&session_barrier(&mut bot).await), []);
+        // A second later the drop is answered again; the first line is still inside its window.
+        world.advance(Duration::from_secs(60)).await.unwrap();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        say(&bot, "original");
+        say(&bot, "original");
+        assert_eq!(chat(&session_barrier(&mut bot).await), [limited()]);
+        // Three seconds after it was accepted the same text is new again.
+        world.advance(Duration::from_secs(60)).await.unwrap();
+        tokio::time::advance(Duration::from_millis(2_001)).await;
+        say(&bot, "original");
+        assert_eq!(
+            chat(&session_barrier(&mut bot).await),
+            [Ok("original".to_owned())]
+        );
 
-    // The chat bucket: refill it, spend its whole burst on different lines, then one more.
-    world.advance(Duration::from_secs(60)).await.unwrap();
-    tokio::time::advance(Duration::from_secs(4)).await;
-    for line in 0..burst + 2 {
-        say(&bot, &format!("line {line}"));
-    }
-    let outcome = chat(&session_barrier(&mut bot).await);
-    let accepted: Vec<_> = (0..burst).map(|line| Ok(format!("line {line}"))).collect();
-    let sent: Vec<_> = outcome.iter().filter(|line| line.is_ok()).cloned().collect();
-    assert_eq!(sent, accepted);
-    // Two were dropped by the bucket; one reply covers both. (The session answers a drop at
-    // once, so the reply may overtake lines still on their way through the zone.)
-    assert_eq!(outcome.len(), accepted.len() + 1, "{outcome:?}");
-    assert!(outcome.contains(&limited()), "{outcome:?}");
-
-    // A muted character's line is answered `muted`; the mute ends when the GM lifts it.
-    world.advance(Duration::from_secs(60)).await.unwrap();
-    tokio::time::advance(Duration::from_secs(4)).await;
-    // A paused clock jumps to the next timer whenever this runtime is idle, so while a reply waits
-    // on work off the runtime under load, the watchdog can fire before it comes. Nothing after
-    // this point depends on the paused clock, so the rest runs on the real one (TST-007).
-    tokio::time::resume();
+        // The chat bucket: refill it, spend its whole burst on different lines, then one more.
+        world.advance(Duration::from_secs(60)).await.unwrap();
+        tokio::time::advance(Duration::from_secs(4)).await;
+        for line in 0..burst + 2 {
+            say(&bot, &format!("line {line}"));
+        }
+        let outcome = chat(&session_barrier(&mut bot).await);
+        let accepted: Vec<_> = (0..burst).map(|line| Ok(format!("line {line}"))).collect();
+        let sent: Vec<_> = outcome.iter().filter(|line| line.is_ok()).cloned().collect();
+        assert_eq!(sent, accepted);
+        // Two were dropped by the bucket; one reply covers both. (The session answers a drop at
+        // once, so the reply may overtake lines still on their way through the zone.)
+        assert_eq!(outcome.len(), accepted.len() + 1, "{outcome:?}");
+        assert!(outcome.contains(&limited()), "{outcome:?}");
+        // The bucket refilled and the reply interval passed for the mute's steps.
+        world.advance(Duration::from_secs(60)).await.unwrap();
+        tokio::time::advance(Duration::from_secs(4)).await;
+    })
+    .await;
+    // A muted character's line is answered `muted`; the mute ends when the GM lifts it. Nothing
+    // here depends on the paused clock, so it runs on the real one.
     gm(&mut keeper, "mute Speaker 2").await;
     say(&bot, "muted");
     assert_eq!(
@@ -1285,44 +1284,45 @@ async fn gm_013_q_1700_commands_over_the_rate_limit_answer_rate_limited_once_a_s
     let (world, mut joined) = audited_world(&audit, 2, &[("Keeper", GmLevel::GameMaster)]).await;
     let (mut bot, entity, id) = joined.pop().unwrap();
     let (bot, entity) = (&mut bot, &entity);
-    // The reply interval runs on Tokio's clock; the bucket on the limits clock, which only
-    // `advance` moves.
-    tokio::time::pause();
-    let limited = (false, "rate limited".to_owned());
+    // The reply interval runs on Tokio's clock, held (TST-007); the bucket on the limits clock,
+    // which only `advance` moves.
     let burst = ["where", "/where", "help", "where Keeper", "/help"];
-    for line in burst {
-        bot.gm_command(line).unwrap();
-    }
-    let answers = results(&zone_barrier(bot, *entity).await);
-    assert_eq!(answers.len(), 3, "{answers:?}");
-    assert!(
-        answers[0].0 && answers[0].1.starts_with("Keeper: zone 1"),
-        "{answers:?}"
-    );
-    assert!(
-        answers[1].0 && answers[1].1.starts_with("Keeper: zone 1"),
-        "{answers:?}"
-    );
-    assert_eq!(answers[2], limited);
-    // Within the same second a further one is audited but not answered again.
-    bot.gm_command("where").unwrap();
-    assert_eq!(results(&zone_barrier(bot, *entity).await), []);
-    // A second later the answer comes again; the bucket is still empty.
-    tokio::time::advance(Duration::from_secs(1)).await;
-    bot.gm_command("help").unwrap();
-    assert_eq!(
-        results(&zone_barrier(bot, *entity).await),
-        std::slice::from_ref(&limited)
-    );
-    // Refilled by a second on the limits clock, the bucket lets one through.
-    world.advance(Duration::from_secs(1)).await.unwrap();
-    bot.gm_command("where").unwrap();
-    let answers = results(&zone_barrier(bot, *entity).await);
-    assert!(
-        answers.len() == 1 && answers[0].0 && answers[0].1.starts_with("Keeper: zone 1"),
-        "{answers:?}"
-    );
-    tokio::time::resume();
+    paused(async {
+        let limited = (false, "rate limited".to_owned());
+        for line in burst {
+            bot.gm_command(line).unwrap();
+        }
+        let answers = results(&zone_barrier(bot, *entity).await);
+        assert_eq!(answers.len(), 3, "{answers:?}");
+        assert!(
+            answers[0].0 && answers[0].1.starts_with("Keeper: zone 1"),
+            "{answers:?}"
+        );
+        assert!(
+            answers[1].0 && answers[1].1.starts_with("Keeper: zone 1"),
+            "{answers:?}"
+        );
+        assert_eq!(answers[2], limited);
+        // Within the same second a further one is audited but not answered again.
+        bot.gm_command("where").unwrap();
+        assert_eq!(results(&zone_barrier(bot, *entity).await), []);
+        // A second later the answer comes again; the bucket is still empty.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        bot.gm_command("help").unwrap();
+        assert_eq!(
+            results(&zone_barrier(bot, *entity).await),
+            std::slice::from_ref(&limited)
+        );
+        // Refilled by a second on the limits clock, the bucket lets one through.
+        world.advance(Duration::from_secs(1)).await.unwrap();
+        bot.gm_command("where").unwrap();
+        let answers = results(&zone_barrier(bot, *entity).await);
+        assert!(
+            answers.len() == 1 && answers[0].0 && answers[0].1.starts_with("Keeper: zone 1"),
+            "{answers:?}"
+        );
+    })
+    .await;
     world.end().await;
 
     // Every command has its line, in order: the two within the bucket with their results, the

@@ -343,9 +343,13 @@ impl FrontRuntime {
             familiar: None,
         };
         if self.send_world(message).is_err() {
+            #[cfg(feature = "dev")]
+            self.note_hotkey_skill("checks passed; sending SkillCast failed".into());
             self.cancel_skill_pick();
             return;
         }
+        #[cfg(feature = "dev")]
+        self.note_hotkey_skill("checks passed; SkillCast sent".into());
         let Some(world) = &mut self.world_entities else {
             return;
         };

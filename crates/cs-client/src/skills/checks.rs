@@ -354,9 +354,14 @@ impl FrontRuntime {
             .is_some_and(|world| world.skills.picking.is_some())
         {
             self.cancel_skill_pick();
+            #[cfg(feature = "dev")]
+            self.note_hotkey_skill("a skill pick was pending; the press cancelled it".into());
             return;
         }
-        match self.run_skill_checks(&mut trigger, geometry) {
+        let checked = self.run_skill_checks(&mut trigger, geometry);
+        #[cfg(feature = "dev")]
+        self.note_hotkey_skill(check_note(&checked));
+        match checked {
             Ok(()) => self.send_checked_skill(trigger),
             Err(CheckResult::Geometry) => {
                 if let Some(world) = &mut self.world_entities {
@@ -394,6 +399,8 @@ impl FrontRuntime {
                     })
                 {
                     trigger.next_check = 0;
+                    #[cfg(feature = "dev")]
+                    self.note_hotkey_skill("refused as busy; queued behind the swing".into());
                     if let Some(world) = &mut self.world_entities {
                         world.skills.queued = Some(trigger);
                     }
@@ -402,6 +409,32 @@ impl FrontRuntime {
                 }
             }
         }
+    }
+
+    /// TST-050 (dev, a played sequence's notes): what a press of `skill` would do now, by the client's own checks (no
+    /// zone geometry: a check that needs it says so), and whether its `known` check passes.
+    #[cfg(feature = "dev")]
+    pub(crate) fn skill_check_report(&self, skill: u32) -> String {
+        let Some(row) = self.skill(skill) else {
+            return format!("skill {skill}: not in the client's skill table");
+        };
+        let Some(ctx) = Context::new(self, row) else {
+            return format!("skill {skill}: in the skill table; no own figure to check it against");
+        };
+        let target = match self.world_target() {
+            Some(crate::world::pick::Selection::Entity(id)) => Some(id),
+            _ => None,
+        };
+        let learned = if ctx.known() {
+            "learned"
+        } else {
+            "not learned with the character's class, level and skill points"
+        };
+        let mut trigger = Trigger::new(skill, target);
+        format!(
+            "skill {skill}: in the skill table, {learned}; a press now: {}",
+            check_note(&self.run_skill_checks(&mut trigger, None))
+        )
     }
 
     fn run_skill_checks(
@@ -741,6 +774,32 @@ enum CheckResult {
     Geometry,
     Ground { effect: Option<u32>, radius: f32 },
     Status,
+}
+
+/// TST-050 (dev): the outcome of the client's skill checks in a few words, for a played sequence's notes.
+#[cfg(feature = "dev")]
+fn check_note(checked: &Result<(), CheckResult>) -> String {
+    match checked {
+        Ok(()) => "checks passed".into(),
+        Err(CheckResult::Geometry) => "waits for the zone geometry (a sight or point check)".into(),
+        Err(CheckResult::Ground { .. }) => "aims at the ground first".into(),
+        Err(CheckResult::Status) => "picks an own status first".into(),
+        Err(CheckResult::Refused(refusal)) => refusal_note(refusal),
+    }
+}
+
+/// TST-050 (dev): a refusal in a few words: the check's message key, the rule's text, or a silent refusal.
+#[cfg(feature = "dev")]
+fn refusal_note(refusal: &Refusal) -> String {
+    match refusal {
+        Refusal::Code(code) => format!(
+            "refused: {}",
+            code.id().strip_prefix("skills.messages.").unwrap_or(code.id())
+        ),
+        Refusal::Rule { text: Some(text), .. } => format!("refused by the skill rule: {text:?}"),
+        Refusal::Rule { text: None, .. } => "refused by the skill rule, with no line".into(),
+        Refusal::Silent => "refused silently (no own figure or world player)".into(),
+    }
 }
 
 impl From<Refusal> for CheckResult {

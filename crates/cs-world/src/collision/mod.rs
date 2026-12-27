@@ -158,6 +158,19 @@ impl ZoneCollision {
         }
     }
 
+    /// FXR-061A (Q-2348): of the upward-facing surfaces at `xz` above the terrain height `terrain`, the one nearest
+    /// it, if it is at most `limit` high. The nearest one above the terrain is the lowest, and when it is beyond the
+    /// limit every other one is too, so the choice is made among the surfaces within the limit.
+    pub fn board_surface(&self, xz: Vec2, terrain: f32, limit: f32) -> Option<f32> {
+        let eligible = self
+            .surface_hits(xz)
+            .map(|hit| hit.point.y)
+            .filter(|&y| y > terrain && y <= limit);
+        // The one choice among them: the surface nearest the terrain, also for a character on an upper floor
+        // (crescentsiege#159, 15865).
+        eligible.reduce(f32::min)
+    }
+
     /// Nearest upward-facing surface and its normal for the movement step (INP-092).
     pub fn nearest_surface(&self, xz: Vec2, reference_y: f32) -> Option<Hit> {
         self.nearest_surface_where(xz, reference_y, |_| true)

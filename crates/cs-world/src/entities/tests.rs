@@ -2131,6 +2131,73 @@ fn t_ent_062_upper_always_flinches_over_attacks_while_standing_and_moving() {
     assert!(runtime.upper().is_none());
 }
 
+/// Q-2352 (ENT-062, SKC-050): a skill action started while the standing own figure flinches, early or late in the
+/// flinch, cuts it: its own clip takes the main controller from its start, as it does from the stance, and the
+/// flinch and the skill are one overlay after another with no stance between them.
+#[test]
+fn q2352_a_skill_in_the_flinch_cuts_it_and_plays_from_its_start() {
+    const STEP: f32 = 1.0 / 30.0;
+    let fixture = Fixture::new();
+    let standing = |struck: bool| {
+        let mut store = store(EntitySettings::default());
+        store.bindings = Bindings::for_test(vec![
+            binding(AnimationKind::Player, "hit", "none", &[3]),
+            binding(AnimationKind::Player, "skill_strike", "none", &[4]),
+        ]);
+        store.attach_model(1, fixture.model(1, "none"), None, false, 0.0);
+        if struck {
+            store.attack(attack(2, 1, Outcome::Hit), 0.0).unwrap();
+        }
+        store
+    };
+    let overlay = |store: &EntityStore| {
+        store
+            .get(1)
+            .unwrap()
+            .animation_layers()
+            .1
+            .map(|(name, _)| name.to_owned())
+    };
+    // The frames the flinch plays for.
+    let mut probe = standing(true);
+    let mut runtime = fixture.runtime();
+    let mut frames = 0u32;
+    while overlay(&probe).is_some() {
+        probe
+            .animate(1, &mut runtime, f64::from(frames) * f64::from(STEP), STEP)
+            .unwrap();
+        frames += 1;
+        assert!(frames < 600, "the flinch never ends");
+    }
+    assert!(frames > 3, "the flinch plays for {frames} frames");
+    // From the stance and early and late in the flinch, the skill pressed on frame `at`, then two more frames.
+    let skill = |struck: bool, at: u32| {
+        let mut store = standing(struck);
+        let mut runtime = fixture.runtime();
+        let mut seen = Vec::new();
+        for n in 0..at + 3 {
+            let now = f64::from(n) * f64::from(STEP);
+            if n == at {
+                assert_eq!(overlay(&store).as_deref(), struck.then_some("hit"), "frame {n}");
+                store
+                    .play_skill_action(1, Some("skill_strike"), None, None, now)
+                    .unwrap();
+            }
+            store.animate(1, &mut runtime, now, STEP).unwrap();
+            if n >= at {
+                assert_eq!(overlay(&store).as_deref(), Some("skill_strike"), "frame {n}");
+                seen.push((runtime.main().clip, runtime.main().frame));
+            }
+        }
+        seen
+    };
+    for at in [1, frames - 2] {
+        let flinched = skill(true, at);
+        assert_eq!(flinched[0].0, 4, "{flinched:?}");
+        assert_eq!(flinched, skill(false, at), "pressed on frame {at} of {frames}");
+    }
+}
+
 #[test]
 fn t_ent_070_killing_weapon_selects_the_death_pose_and_pushes_on_ground() {
     let fixture = Fixture::new();

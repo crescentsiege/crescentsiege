@@ -393,7 +393,7 @@ fn t_fxr_07_sloped_ground_fan_standing_height_and_frame_selection() {
             (xz.y > -3.99999 || xz.x < 8.99999).then_some(0.25 + xz.x * 0.5 + xz.y * 0.25)
         }
 
-        fn standing_height(&self, xz: Vec2) -> Option<f32> {
+        fn standing_height(&self, xz: Vec2, _origin: f32) -> Option<f32> {
             Some(5.0 + xz.y * 0.125)
         }
     }

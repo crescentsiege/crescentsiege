@@ -17,18 +17,6 @@ fn social(text: &str) -> Content {
     Content::new().part("social", text)
 }
 
-/// Run `test` on Tokio's paused clock. A blocking task keeps the clock from jumping ahead
-/// while the storage thread works; the test moves it with `tokio::time::advance`.
-async fn paused(test: impl std::future::Future<Output = ()>) {
-    let (done, wait) = std::sync::mpsc::channel::<()>();
-    let guard = tokio::task::spawn_blocking(move || wait.recv_timeout(WATCHDOG));
-    tokio::time::pause();
-    test.await;
-    tokio::time::resume();
-    done.send(()).unwrap();
-    guard.await.unwrap().unwrap();
-}
-
 async fn points(f: &Social, bot: &mut Bot) -> cs_bot::proto::ClanPoints {
     f.receive(bot, |message| match message {
         ServerMessage::ClanPoints(points) => Some(points),
@@ -1258,6 +1246,7 @@ async fn answered_once_then_ignored(
     request(bot);
     request(bot);
     let mut seen = stepped(
+        f,
         async || {
             f.tick(1).await.unwrap();
             zone_barrier(bot, entity).await

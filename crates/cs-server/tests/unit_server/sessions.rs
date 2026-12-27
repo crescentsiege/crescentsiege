@@ -1103,7 +1103,10 @@ async fn ses_021_zone_load_times_out_after_120_seconds_with_no_entity_updates_qu
         "{shown:?}"
     );
 
-    // Only the load timer is left to wait for: the paused Tokio clock jumps to it.
+    // Only the load timer is left to wait for: the paused Tokio clock jumps to it, so this runs
+    // unheld (TST-007). A jump stops at each timer it reaches, and what ends the wait runs on the
+    // runtime: the deadline closes the session on its own task and the `Disconnect` crosses the
+    // in-memory link, so no wait off the runtime can carry the clock past the deadline unseen.
     tokio::time::pause();
     let started = tokio::time::Instant::now();
     let mut queued = Vec::new();
@@ -1241,7 +1244,9 @@ async fn lim_003_pre_login_timeouts_strike_the_forwarded_source_and_never_the_fo
     let slow = [198, 51, 100, 30];
     let slow_ip = std::net::IpAddr::from(slow);
     // Only the transport timers are left to wait for: the paused Tokio clock jumps to them, and a
-    // second of it lets every task finish what a close started.
+    // second of it lets every task finish what a close started. It runs unheld (TST-007): no step
+    // here waits on work off the runtime (no login, no storage), and the only Tokio deadline, 600 s
+    // a message, lies past every transport timer it waits for.
     tokio::time::pause();
     let settle = || tokio::time::sleep(std::time::Duration::from_secs(1));
 

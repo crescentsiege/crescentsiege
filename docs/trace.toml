@@ -7663,8 +7663,22 @@ tested = [
 
 [id."FXR-061A"]
 file = "24-effects-runtime.md"
-# Gap: a board's standing height over walkable object surfaces (Q-2348) is not written yet.
-status = "todo"
+implemented = [
+    "crates/cs-world/src/effects/ground.rs::standing_height",
+    "crates/cs-world/src/collision/mod.rs::board_surface",
+    "crates/cs-engine/src/scene/world.rs::effect_ground",
+    "crates/cs-engine/src/scene/world.rs::set_own_feet",
+    "crates/cs-client/src/skills/cast/visuals.rs",
+]
+tested = [
+    "cs-engine::scene::world::tests::fxr_061a_a_board_lies_on_a_raised_floor_within_a_step",
+    "cs-engine::scene::world::tests::fxr_061a_a_board_under_a_roof_lies_on_the_terrain",
+    "cs-engine::scene::world::tests::fxr_061a_a_board_under_an_arch_lies_on_the_raised_floor_below_it",
+    "cs-engine::scene::world::tests::fxr_061a_a_board_below_a_floor_too_high_to_step_onto_lies_on_the_terrain",
+    "cs-engine::scene::world::tests::fxr_061a_without_an_own_character_the_limit_is_half_a_metre_above_the_origin",
+    # Settled on crescentsiege#159 (15865): on an upper floor the board takes the surface nearest the terrain.
+    "cs-engine::scene::world::tests::fxr_061a_on_an_upper_floor_the_board_takes_the_surface_nearest_the_terrain",
+]
 
 [id."FXR-062"]
 file = "24-effects-runtime.md"
@@ -8935,8 +8949,19 @@ tested = [
 
 [id."INP-031"]
 file = "27-input-camera.md"
-implemented = ["crates/cs-profile/src/engine/controls.rs", "crates/cs-client/src/input/bindings.rs"]
-tested = ["cs-client/tests/input_routing.rs::t_inp_03_invalid_profile_bindings_are_refused"]
+# An empty `keys` list (Q-2360, crescentsiege#160): the reader takes 0 to 4 chords; such an action fires on no key,
+# keeps its row in the settings window and its other ways in, and takes a chord from the player's settings.
+implemented = [
+    "crates/cs-profile/src/engine/controls.rs::bindings_from_document", # crescentsiege#160
+    "crates/cs-client/src/input/bindings.rs",
+]
+tested = [
+    "cs-client/tests/input_routing.rs::t_inp_03_invalid_profile_bindings_are_refused",
+    "cs-profile::engine::controls::tests::inp_031_a_binding_may_have_no_keys_but_not_five_or_a_repeated_chord", # crescentsiege#160
+    "cs-client/tests/input_routing.rs::t_inp_03_a_binding_without_keys_loads_never_fires_takes_a_player_chord_and_resets_to_none", # crescentsiege#160
+    "cs-client/tests/settings_window.rs::inp_031_settings_window_lists_an_action_without_keys_and_binds_it", # crescentsiege#160
+    "cs-client/tests/hud_core/chat_acceptance.rs::inp_031_view_switch_without_keys_keeps_its_button_and_takes_a_player_chord", # crescentsiege#160
+]
 
 [id."INP-032"]
 file = "27-input-camera.md"
@@ -12467,6 +12492,7 @@ tested = [
     "cs-world::entities::tests::t_ent_07_q_2292_struck_with_forward_held_the_moving_swing_starts_again_on_the_next_frame",
     "cs-world::entities::tests::t_ent_07_scripted_impacts_wait_for_hit_or_timeout",
     "cs-world::entities::tests::t_ent_062_lethal_strike_keeps_impact_without_reaction",
+    "cs-world::entities::tests::q2352_a_skill_in_the_flinch_cuts_it_and_plays_from_its_start", # Q-2352
     "cs-audio::game::characters::tests::t_aud_04_scripted_fight",
 ]
 
@@ -23378,6 +23404,7 @@ tested = [
     "cs-net::testing::tests::tst_007_in_memory_listener_accepts_admits_and_refuses",
     "cs-bot::tests::tst_007_bot_runs_over_an_in_memory_connection",
     "cs-server/tests/unit_harness.rs::tst_007_harness_steps_ticks_and_clocks_and_admits_by_peer",
+    "cs-server/tests/unit_server/social.rs::tst_007_a_step_that_found_nothing_waits_for_the_storage_thread",
     "cs-engine::frame::tests::eng_002_010_020_samples_once_and_runs_each_step_in_order",
     "cs-profile::source::tests::memory_lists_by_prefix",
     "cs-client/tests/world_session.rs::t_inp_10_placement_and_newer_corrections_apply_once",
@@ -23896,14 +23923,25 @@ implemented = [
     "crates/cs-client/src/capture/session/setup.rs::validate",
     "crates/cs-client/src/capture/runner.rs::parse",
     "crates/cs-client/src/capture/session/server.rs::apply_event",
+    "crates/cs-client/src/capture/session/sequence/record.rs::hotkey_notes", # the notes say what became of each hotkey press
+    "crates/cs-client/src/items/hotkey.rs::bar_note",
+    "crates/cs-client/src/input/bindings.rs::hotkey_misses",
+    "crates/cs-client/src/skills/checks.rs::skill_check_report",
+    "crates/cs-client/src/capture/session/live.rs::FrameDump", # `--frames <seconds>`: the frames CS shows, as PNGs
 ]
 tested = [
     "cs-client::capture::session::sequence::events::tests::tst_050_event_file_round_trips_in_the_reference_form",
+    "cs-client::items::hotkey::tests::tst_050_the_bar_note_names_the_page_and_each_filled_slot",
+    "cs-client::capture::session::sequence::record::tests::tst_050_hotkey_notes_say_what_became_of_each_press",
+    "cs-client::capture::session::live::tests::tst_050_the_frame_dump_takes_each_due_frame_once",
+    "cs-client::capture::session::server::setup_tests::tst_050_frames_writes_the_frame_every_so_often_and_after_each_step",
+    "cs-client::capture::session::server::setup_tests::tst_050_the_event_line_is_the_same_with_and_without_frames",
     "cs-client::capture::session::sequence::record::tests::tst_050_new_lines_follow_the_kept_ones",
     "cs-client::capture::session::sequence::record::tests::tst_050_back_to_back_actions_are_one_start_and_one_end",
     "cs-client::capture::session::sequence::record::tests::tst_050_a_line_takes_the_kind_of_its_most_specific_string",
     "cs-client::capture::session::sequence::record::tests::tst_050_a_run_s_arrival_ends_its_action_unless_read_from_the_whole_figure",
     "cs-client::capture::session::sequence::record::tests::tst_050_sitting_down_and_standing_up_start_on_their_overlay_s_first_frame",
+    "cs-client::capture::session::sequence::record::tests::tst_050_a_skill_straight_out_of_a_flinch_is_one_action_with_it", # Q-2352
     "cs-client::capture::session::model::tests::tst_050_a_played_sequence_reads_its_tail_and_refuses_a_gm",
     "cs-client::capture::session::setup::tests::tst_050_q2343_despawn_takes_a_monster_placement",
     "cs-client::capture::session::server::setup_tests::tst_050_q2343_despawn_of_a_placed_monster_leaves_without_a_death",
@@ -23917,7 +23955,8 @@ tested = [
 [id."TST-051"]
 file = "60-testing.md"
 # Q-2324: the comparer takes each matrix row's window of CS's line and the reference runs: the compared kinds in order
-# (same-frame events unordered, damage and miss one kind, regen and unknown kinds left out), input-caused events
+# (same-frame events unordered, damage and miss one kind, the own damage line `hp_lost` compared, regen and unknown
+# kinds left out), input-caused events
 # within 2 frames of their step's key, others within 100 ms of the previous matched input event, widened to the reference
 # runs' spread with the reason, a swing's events only against reference swings of its clip (else `not covered`) and its
 # end against any one take, a refusal's text where the reference run gives it, runs with missed frames named; `report.json` and `summary.txt` give pass, fail, not covered or not run per row.
@@ -23935,6 +23974,8 @@ tested = [
     "cs-client::capture::session::sequence::compare::tests::tst_051_the_limit_widens_to_the_reference_runs_spread",
     "cs-client::capture::session::sequence::compare::tests::tst_051_damage_and_miss_are_one_kind",
     "cs-client::capture::session::sequence::compare::tests::tst_051_regen_and_unknown_kinds_are_not_compared",
+    "cs-client::capture::session::sequence::compare::tests::tst_051_hp_lost_is_compared",
+    "cs-client::capture::session::sequence::record::tests::tst_051_hp_lost_comes_from_the_hud_022_damage_lines",
     "cs-client::capture::session::sequence::compare::tests::tst_051_a_swing_whose_clip_no_reference_run_plays_is_not_covered",
     "cs-client::capture::session::sequence::compare::tests::tst_051_only_the_window_is_compared",
     "cs-client::capture::session::sequence::compare::tests::tst_051_same_frame_events_are_unordered",
@@ -24486,9 +24527,19 @@ implemented = [
     "crates/cs-client/src/capture/session/server.rs::zone_ground", # Q-2236: the replay zone's terrain and collision faces
     "crates/cs-client/src/capture/session/setup.rs::default_played_selection", # Q-2349: a played start's `target` starts selected
     "crates/cs-client/src/capture/session/live.rs::select_start_placement", # Q-2349: selected before t = 0, its weapon stance blended in
+    "crates/cs-client/src/capture/session/setup.rs::MONSTER_BLOW_HP", # Q-2352: a monster's `remote_attack` at the character
+    "crates/cs-server/src/server/replay.rs::npc_blow_for_test", # Q-2352: one blow that always lands, of a fixed HP
+    "crates/cs-server/src/zone/npc/combat.rs::resolve_fixed_strike", # Q-2352
+    "crates/cs-client/src/capture/session/server.rs::played_protection", # Q-2355: a played start enters unprotected
 ]
 tested = [
     "cs-server/tests/unit_world/npc.rs::q_2054_replay_npc_hp_fraction_and_loot",
+    "cs-server/tests/zone/replay.rs::npc_blow_for_test", # Q-2352
+    "cs-client::capture::session::server::setup_tests::tst_050_q2355_a_played_start_begins_without_the_protection_on_entry", # Q-2355
+    "cs-client::capture::session::server::setup_tests::tst_050_q2355_a_played_start_that_sets_protect_on_keeps_its_own_value", # Q-2355
+    "cs-client::capture::session::server::setup_tests::tst_050_q2355_a_setup_start_keeps_the_protection_on_entry", # Q-2355
+    "cs-client::capture::session::setup::tests::ref_020a_q2352_a_monster_remote_attack_strikes_only_the_character", # Q-2352
+    "cs-client::capture::session::server::setup_tests::ref_020a_q2352_a_monster_remote_attack_is_one_blow_of_5_hp", # Q-2352
     "cs-client::capture::session::server::setup_tests::q1967_server_key_replaces_a_constants_row_for_the_replay",
     "cs-client::capture::session::constants::tests::q1967_rewrite_replaces_only_the_named_rows_value",
     "cs-client::capture::session::constants::tests::q1967_rewrite_and_values_refuse_what_the_row_cannot_take",

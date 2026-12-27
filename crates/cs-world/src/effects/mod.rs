@@ -75,8 +75,9 @@ pub trait GroundQuery {
     /// Terrain height plus `effects.ground_lift`, or `None` to keep the point's own height.
     fn ground_height(&self, xz: Vec2) -> Option<f32>;
 
-    /// Standing height on terrain or a walkable object, without the ground lift.
-    fn standing_height(&self, xz: Vec2) -> Option<f32>;
+    /// A ground board's standing height on terrain or a walkable object, without the ground lift (FXR-061A).
+    /// `origin` is the height of the effect's own origin, the limit's reference without an own character.
+    fn standing_height(&self, xz: Vec2, origin: f32) -> Option<f32>;
 }
 
 /// A constant terrain surface with a configurable lift for synthetic scenes (FXR-006).
@@ -91,7 +92,7 @@ impl GroundQuery for FlatGround {
         Some(self.height + self.lift)
     }
 
-    fn standing_height(&self, _xz: Vec2) -> Option<f32> {
+    fn standing_height(&self, _xz: Vec2, _origin: f32) -> Option<f32> {
         Some(self.height)
     }
 }
@@ -201,7 +202,7 @@ mod tests {
         };
         let ground: &dyn GroundQuery = &flat;
         assert_eq!(ground.ground_height(Vec2::ZERO), Some(2.25));
-        assert_eq!(ground.standing_height(Vec2::ZERO), Some(2.0));
+        assert_eq!(ground.standing_height(Vec2::ZERO, 0.0), Some(2.0));
     }
 }
 

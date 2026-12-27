@@ -203,6 +203,10 @@ pub struct ClientInput {
     cursor_hold: Option<CursorPosition>,
     /// Whether the cursor was held when the frame began, before a right press or release ended the hold.
     held_at_frame_start: bool,
+    /// TST-050 (dev): while a played sequence traces hotkey presses, the `hotkey:N` bindings whose key went down and
+    /// gave no action, with why ([`Bindings::hotkey_misses`]).
+    #[cfg(feature = "dev")]
+    hotkey_misses: Option<Vec<String>>,
     /// Actions pressed without a key (HUD-118's `input`, Q-2057), routed with the next frame's key presses.
     presses: Vec<String>,
 }
@@ -283,8 +287,26 @@ impl ClientInput {
             middle_released: false,
             cursor_hold: None,
             held_at_frame_start: false,
+            #[cfg(feature = "dev")]
+            hotkey_misses: None,
             presses: Vec::new(),
         }
+    }
+
+    /// TST-050 (dev): starts tracing the `hotkey:N` presses that give no action.
+    #[cfg(feature = "dev")]
+    pub(crate) fn trace_hotkey_misses(&mut self) {
+        self.hotkey_misses.get_or_insert_with(Vec::new);
+    }
+
+    /// TST-050 (dev): the traced misses since the last call, and each `hotkey:N` action routed since (as
+    /// `hotkey:N: pressed`).
+    #[cfg(feature = "dev")]
+    pub(crate) fn take_hotkey_misses(&mut self) -> Vec<String> {
+        self.hotkey_misses
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
 
     /// Applies the settings store's frame snapshot. Poll the store before calling this at F1.
@@ -567,6 +589,16 @@ impl ClientInput {
             if !actions.contains(&action) && self.bindings.press_allowed(&action, context) {
                 actions.push(action);
             }
+        }
+        #[cfg(feature = "dev")]
+        if let Some(misses) = &mut self.hotkey_misses {
+            misses.extend(
+                actions
+                    .iter()
+                    .filter(|action| action.starts_with("hotkey:"))
+                    .map(|action| format!("{action}: pressed")),
+            );
+            misses.extend(self.bindings.hotkey_misses(&self.keys, context, &actions));
         }
         // A focus loss releases the keys (above), which is a release, not a gate.
         let mut movement = self.bindings.movement_keys(

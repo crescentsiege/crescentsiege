@@ -232,7 +232,7 @@ mod tests {
             Some(xz.x + xz.y)
         }
 
-        fn standing_height(&self, _xz: Vec2) -> Option<f32> {
+        fn standing_height(&self, _xz: Vec2, _origin: f32) -> Option<f32> {
             None
         }
     }

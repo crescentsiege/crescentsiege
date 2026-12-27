@@ -537,6 +537,78 @@ fn t_inp_03_disabled_rebinding_uses_profile_and_keeps_saved_values() {
     assert_eq!(fs::read_to_string(path).unwrap(), original);
 }
 
+/// T-INP-03, INP-031 (Q-2360, crescentsiege#160): a profile binding with `keys = []` loads and its action fires on
+/// no key; a chord from the player's settings binds it, is saved and is read back by the next start; a reset leaves
+/// it with no key again, and nothing of it stays in the file.
+#[test]
+fn t_inp_03_a_binding_without_keys_loads_never_fires_takes_a_player_chord_and_resets_to_none() {
+    let profile = profile(&[(
+        "profile/controls/bindings.toml",
+        "[[bind]]\naction = 'hud.chat_view'\nkeys = []\n[[bind]]\naction = 'sit'\nkeys = ['KeyT']",
+    )]);
+    let bindings = profile.front_data().bindings.as_ref().unwrap();
+    assert!(
+        bindings
+            .iter()
+            .any(|binding| binding.action == "hud.chat_view" && binding.keys.is_empty())
+    );
+    let (mut front, mut frames) = runtime(&profile, Screen::World);
+    let mut fired = Vec::new();
+    for &key in KeyCode::ALL.iter().filter(|&&key| key != Escape) {
+        keys(&mut front, &mut frames, &[(key, Pressed)]);
+        fired.extend(front.input.frame.actions.iter().cloned());
+        keys(&mut front, &mut frames, &[(key, Released)]);
+    }
+    assert!(fired.iter().any(|action| action == "sit"), "{fired:?}");
+    assert!(!fired.iter().any(|action| action == "hud.chat_view"), "{fired:?}");
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("settings.toml");
+    let effective = |store: &SettingsStore| {
+        store
+            .effective("input.bindings")
+            .unwrap()
+            .value
+            .as_table()
+            .unwrap()
+            .clone()
+    };
+    let saved = || -> Option<Value> {
+        let file: Table = fs::read_to_string(&path).ok()?.parse().ok()?;
+        file.get("input")?.get("bindings")?.get("hud.chat_view").cloned()
+    };
+    let none = Value::Array(Vec::new());
+    let chord = Value::Array(vec![Value::String("KeyN".into())]);
+    let mut store = SettingsStore::open(root.path(), &profile, false).unwrap();
+    store.install_profile(&profile);
+    let mut table = effective(&store);
+    assert_eq!(table.get("hud.chat_view"), Some(&none));
+    table.insert("hud.chat_view".into(), chord.clone());
+    store.commit("input.bindings", Value::Table(table)).unwrap();
+    assert!(store.quit_and_wait());
+    assert_eq!(saved(), Some(chord.clone()));
+
+    let mut store = SettingsStore::open(root.path(), &profile, false).unwrap();
+    store.install_profile(&profile);
+    store.poll();
+    assert_eq!(effective(&store).get("hud.chat_view"), Some(&chord));
+    front.input.apply_settings(&store);
+    keys(&mut front, &mut frames, &[(KeyN, Pressed)]);
+    actions(&front, &["hud.chat_view"]);
+    keys(&mut front, &mut frames, &[(KeyN, Released)]);
+
+    store.reset("input.bindings").unwrap();
+    store.poll();
+    front.input.apply_settings(&store);
+    assert_eq!(effective(&store).get("hud.chat_view"), Some(&none));
+    keys(&mut front, &mut frames, &[(KeyN, Pressed)]);
+    actions(&front, &[]);
+    keys(&mut front, &mut frames, &[(KeyN, Released), (KeyT, Pressed)]);
+    actions(&front, &["sit"]);
+    assert!(store.quit_and_wait());
+    assert_eq!(saved(), None);
+}
+
 #[test]
 fn inp_150_reads_frame_applied_settings() {
     let profile = profile(&[]);

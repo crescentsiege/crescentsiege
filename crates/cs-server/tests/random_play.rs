@@ -9,9 +9,10 @@
 //!
 //! **Time.** After the world entry the test pauses Tokio's clock: the link delay, the test's
 //! steps and the zone's ticks (stepped by the test every 50 ms) all run on it, so a run takes
-//! virtual seconds and little real time. A failing sequence is cut down by delta debugging,
-//! each candidate replayed [`REPLAYS`] times, and printed as a [`Step`] literal to keep as a
-//! named test below.
+//! virtual seconds and little real time. Only the test's own sleeps let the clock jump: a tick or
+//! test command is awaited with the clock held (TST-007), so a wait on work off the runtime never
+//! moves it. A failing sequence is cut down by delta debugging, each candidate replayed
+//! [`REPLAYS`] times, and printed as a [`Step`] literal to keep as a named test below.
 //!
 //! The normal target runs [`SEEDS`] at each delay. `CS_RANDOM_PLAY_SEEDS=<n>` with
 //! `cargo test -p cs-server --features test-hooks --test random_play -- --ignored` runs `n`
@@ -46,11 +47,17 @@ use tokio::time::{Instant, sleep_until, timeout};
 mod release;
 use release::{Content, REALM, Release};
 
+// TST-007: the harness's replies are awaited with the paused clock held.
+#[allow(dead_code, reason = "the helpers other targets use")]
+#[path = "support/held_clock.rs"]
+mod held_clock;
+
 const WORLD: u16 = 1;
 const ZONE: u16 = 1;
 const PASSWORD: &str = "test account password";
 const TICK: Duration = Duration::from_millis(50);
-/// A watchdog for a reply that never comes, in real time before the clock pauses.
+/// A watchdog for a reply that never comes, in real time: before the clock pauses, and while it
+/// is held.
 const WATCHDOG: Duration = Duration::from_secs(20);
 /// Steps in a run of the normal target.
 const STEPS: usize = 60;
@@ -325,8 +332,17 @@ impl Arena {
         }
     }
 
+    /// A zone test command, its reply awaited with the paused clock held: only the run's own
+    /// sleeps move the clock, never a wait on work off the runtime ([`held_clock::held`]).
     async fn command(&self, command: Command) -> Option<Reply> {
-        self.harness.server().test_combat(WORLD, ZONE, command).await
+        held_clock::held(WATCHDOG, self.harness.server().test_combat(WORLD, ZONE, command)).await
+    }
+
+    /// One zone tick, awaited with the paused clock held, as [`Self::command`].
+    async fn tick(&self) {
+        held_clock::held(WATCHDOG, self.harness.tick_zone(WORLD, ZONE, 1))
+            .await
+            .unwrap();
     }
 
     /// The server's state for rule 4.
@@ -440,7 +456,7 @@ async fn play(steps: &[Step], round_trip_ms: u64, seed: u64) -> Run {
             "the paused clock jumped to {now:?}, past {wake:?}"
         );
         if now >= next_tick {
-            arena.harness.tick_zone(WORLD, ZONE, 1).await.unwrap();
+            arena.tick().await;
             next_tick += TICK;
         }
         while let Some(&due) = times.get(index)

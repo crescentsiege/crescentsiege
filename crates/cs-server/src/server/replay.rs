@@ -464,6 +464,26 @@ impl Server {
             .await
     }
 
+    /// Q-2352 (REF-020A `remote_attack` of a monster at the character): one basic strike from a live replay NPC
+    /// (held or not, whatever its AI is doing) at the given local entity that always lands as a hit taking exactly
+    /// `hp`, sent to viewers as the NPC's own `AttackResult`. The hit chance, damage and result rules, the strike's
+    /// reach and interval, and GM-002's weaken and immunity do not apply; the target's vitals, statuses and casts
+    /// follow as for any strike.
+    ///
+    /// Fails with [`ReplayHookErrorKind::NoEntity`] for an unknown or dead NPC or target, or the NPC itself as the
+    /// target, and with [`ReplayHookErrorKind::ZoneUnavailable`] for an unknown or closed zone.
+    pub async fn npc_blow_for_test(
+        &self,
+        world: WorldId,
+        zone: ZoneId,
+        entity: EntityId,
+        target: EntityId,
+        hp: u32,
+    ) -> Result<(), ReplayHookError> {
+        self.replay_npc(world, zone, entity, NpcAction::Blow { target, hp })
+            .await
+    }
+
     fn replay_zone(&self, world: WorldId, zone: ZoneId) -> Result<ZoneHandle, ZoneError> {
         self.simulation
             .as_ref()

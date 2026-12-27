@@ -67,6 +67,19 @@ struct LineKinds {
     templates: Vec<Template>,
 }
 
+/// The kinds of the HUD's own lines, by the string each is printed from; `hp_lost` is the character's damage lines
+/// (HUD-022).
+const HUD_LINES: [(&str, HudString); 8] = [
+    ("damage", HudString::TargetDamaged),
+    ("miss", HudString::Missed),
+    ("cast_failed", HudString::CastFailed),
+    ("mp_used", HudString::MpUsed),
+    ("regen", HudString::HpGained),
+    ("regen", HudString::MpGained),
+    ("hp_lost", HudString::HpLost),
+    ("hp_lost", HudString::HpLostFrom),
+];
+
 /// Stands for a placeholder's value when a string is split into its literal pieces.
 const SLOT: &str = "\u{e000}";
 
@@ -83,16 +96,7 @@ impl LineKinds {
                 ids.push((kind, message.text));
             }
         }
-        for (kind, string) in [
-            ("damage", HudString::TargetDamaged),
-            ("miss", HudString::Missed),
-            ("cast_failed", HudString::CastFailed),
-            ("mp_used", HudString::MpUsed),
-            ("regen", HudString::HpGained),
-            ("regen", HudString::MpGained),
-            ("hp_lost", HudString::HpLost),
-            ("hp_lost", HudString::HpLostFrom),
-        ] {
+        for (kind, string) in HUD_LINES {
             ids.push((kind, string.id().to_owned()));
         }
         for set in hud::vitals_mp_sets(profile) {
@@ -301,6 +305,54 @@ pub struct EventRecorder {
     refusals: usize,
     ends: Ends,
     events: Vec<Event>,
+    hotkeys: HotkeyTrace,
+}
+
+/// TST-050 (a sequence's notes): the hotkey bar and the start's hotkey skills at t = 0, and each traced `hotkey:N`
+/// line with its frame's `t`.
+#[derive(Debug, Default)]
+struct HotkeyTrace {
+    skills: Vec<u32>,
+    at_start: Option<Vec<String>>,
+    lines: Vec<(f64, String)>,
+}
+
+/// TST-050: the notes of the traced hotkey `lines` (each with its frame's `t`): one per step of `steps` (index, `t`
+/// and what it pressed) that has lines, and one for lines before any step. A press its binding routed that no
+/// handler then saw says so.
+fn hotkey_notes(steps: &[(usize, f64, String)], lines: &[(f64, String)]) -> Vec<String> {
+    let mut by_step: Vec<(Option<usize>, Vec<&str>)> = Vec::new();
+    for (t, line) in lines {
+        let step = steps.iter().rposition(|(_, at, _)| *at <= *t + 1e-9);
+        match by_step.last_mut() {
+            Some((last, lines)) if *last == step => lines.push(line.as_str()),
+            _ => by_step.push((step, vec![line.as_str()])),
+        }
+    }
+    by_step
+        .into_iter()
+        .map(|(step, mut lines)| {
+            let routed_only: Vec<String> = lines
+                .iter()
+                .filter_map(|line| line.strip_suffix(": pressed"))
+                .filter(|action| {
+                    !lines
+                        .iter()
+                        .any(|line| line.starts_with(&format!("{action}: ")) && !line.ends_with(": pressed"))
+                })
+                .map(|action| format!("{action}: no hotkey handler saw it after its binding"))
+                .collect();
+            lines.retain(|line| !line.ends_with(": pressed"));
+            let mut text: Vec<&str> = lines;
+            text.extend(routed_only.iter().map(String::as_str));
+            let what = text.join("; ");
+            match step.and_then(|index| steps.get(index)) {
+                Some((index, t, pressed)) => format!("step {index} (t = {t:.3} s, {pressed}): {what}"),
+                None => format!("before any step: {what}"),
+            }
+        })
+        .filter(|note| !note.ends_with(": "))
+        .collect()
 }
 
 impl EventRecorder {
@@ -320,7 +372,27 @@ impl EventRecorder {
             refusals: front.world_unreachable_reports(),
             ends: Ends::default(),
             events: Vec::new(),
+            hotkeys: HotkeyTrace::default(),
         }
+    }
+
+    /// TST-050: the start's hotkey skills, whose state the notes give at t = 0 ([`Self::hotkey_notes`]).
+    pub fn hotkey_skills(mut self, skills: Vec<u32>) -> Self {
+        self.hotkeys.skills = skills;
+        self
+    }
+
+    /// TST-050: this frame's traced hotkey lines ([`FrontRuntime::take_hotkey_trace`]).
+    pub fn hotkey_lines(&mut self, t: f64, lines: Vec<String>) {
+        self.hotkeys.lines.extend(lines.into_iter().map(|line| (t, line)));
+    }
+
+    /// TST-050: the sequence's hotkey notes: the bar and the start's hotkey skills at t = 0, then what became of the
+    /// hotkey presses of `steps` (index, `t` and what it pressed).
+    pub fn hotkey_notes(&self, steps: &[(usize, f64, String)]) -> Vec<String> {
+        let mut notes = self.hotkeys.at_start.clone().unwrap_or_default();
+        notes.extend(hotkey_notes(steps, &self.hotkeys.lines));
+        notes
     }
 
     /// Reads actions from the whole figure, as the follow view's files do: a run and the swing after it with no rest
@@ -343,6 +415,9 @@ impl EventRecorder {
     /// the move marker showing or going and the target going. `drawn` is the own character's drawn main and
     /// upper-body clip, which names a swing's clip.
     pub fn observe(&mut self, front: &FrontRuntime, t: f64, drawn: Option<(usize, Option<usize>)>) {
+        if self.hotkeys.at_start.is_none() && t >= -1e-9 {
+            self.hotkeys.at_start = Some(front.hotkey_report(&self.hotkeys.skills));
+        }
         let current = lines(front);
         let first = self.events.len();
         // The frame's last line event, which a string's later rows continue.
@@ -537,6 +612,94 @@ mod tests {
                 Event::new(0.7, "action_end"),
             ]
         );
+    }
+
+    /// TST-050: the hotkey notes give each pressing step's traced lines, a press its binding routed and no handler
+    /// saw too, and lines before any step on their own.
+    #[test]
+    fn tst_050_hotkey_notes_say_what_became_of_each_press() {
+        let steps = [(0, 1.5, "key \"1\"".to_owned()), (2, 3.0, "key \"2\"".to_owned())];
+        let lines = [
+            (0.0, "hotkey:3: taken by the trade window's routes".to_owned()),
+            (1.5, "hotkey:1: pressed".to_owned()),
+            (
+                1.5,
+                "hotkey:1: page 1 slot 1 skill 105510: to the skill checks".to_owned(),
+            ),
+            (1.5, "skill 105510: refused: known".to_owned()),
+            (3.0, "hotkey:2: pressed".to_owned()),
+        ];
+        assert_eq!(
+            hotkey_notes(&steps, &lines),
+            [
+                "before any step: hotkey:3: taken by the trade window's routes",
+                "step 0 (t = 1.500 s, key \"1\"): hotkey:1: page 1 slot 1 skill 105510: to the skill checks; skill \
+                 105510: refused: known",
+                "step 2 (t = 3.000 s, key \"2\"): hotkey:2: no hotkey handler saw it after its binding",
+            ]
+        );
+    }
+
+    /// Q-2352 (TST-050): the flinch (the hit reaction's overlay) is an action like any other, and a skill whose
+    /// overlay follows it with no stance frame between them is the same action, which starts with the flinch.
+    #[test]
+    fn tst_050_a_skill_straight_out_of_a_flinch_is_one_action_with_it() {
+        let frames = [
+            (0.0, Some("stance_idle"), None, None),
+            (0.1, Some("stance_idle"), Some("hit"), None),
+            (0.2, Some("stance_idle"), Some("hit"), None),
+            (0.3, Some("stance_idle"), Some("skill_strike"), None),
+            (0.4, Some("stance_idle"), Some("skill_strike"), None),
+            (0.5, Some("stance_idle"), None, None),
+            // A flinch alone, then a skill after a stance frame: two actions.
+            (0.6, Some("stance_idle"), Some("hit"), None),
+            (0.7, Some("stance_idle"), None, None),
+            (0.8, Some("stance_idle"), Some("skill_strike"), None),
+            (0.9, Some("stance_idle"), None, None),
+        ];
+        assert_eq!(
+            play(&mut Actions::default(), &frames),
+            [
+                Event::new(0.1, "action_start"),
+                Event::new(0.5, "action_end"),
+                Event::new(0.6, "action_start"),
+                Event::new(0.7, "action_end"),
+                Event::new(0.8, "action_start"),
+                Event::new(0.9, "action_end"),
+            ]
+        );
+    }
+
+    /// TST-051 (HUD-022): `hp_lost` is read from the character's own damage lines, the profile's
+    /// `hud.vitals.hp_lost` and `hud.vitals.hp_lost_from` strings the message window prints, not from the HP bar.
+    #[test]
+    fn tst_051_hp_lost_comes_from_the_hud_022_damage_lines() {
+        assert_eq!(
+            [HudString::HpLost.id(), HudString::HpLostFrom.id()],
+            ["hud.vitals.hp_lost", "hud.vitals.hp_lost_from"]
+        );
+        let lost: Vec<_> = HUD_LINES
+            .iter()
+            .filter(|(kind, _)| *kind == "hp_lost")
+            .map(|(_, string)| *string)
+            .collect();
+        assert_eq!(lost, [HudString::HpLost, HudString::HpLostFrom]);
+        let template = |kind, pieces: &[&str]| Template {
+            kind,
+            row: 0,
+            pieces: texts(pieces),
+            literal: pieces.iter().map(|piece| piece.len()).sum(),
+        };
+        let kinds = LineKinds {
+            templates: vec![
+                template("hp_lost", &["", " HP Damage"]),
+                template("hp_lost", &["", " deals ", " HP Damage"]),
+                template("regen", &["", " HP Recovered"]),
+            ],
+        };
+        assert_eq!(kinds.kind("5 HP Damage"), Some("hp_lost"));
+        assert_eq!(kinds.kind("Wolf deals 5 HP Damage"), Some("hp_lost"));
+        assert_eq!(kinds.kind("5 HP Recovered"), Some("regen"));
     }
 
     #[test]
