@@ -460,6 +460,15 @@ pub(crate) struct Placement {
     pub(crate) heading: f32,
 }
 
+/// Where a placement goes: a given point, or a zone's arrival point for the character's nation, as
+/// the zone task that places the character finds it (WLD-097's arrival without a point; GM-002
+/// `zone`, WAR-080 `gather`, Q-2335).
+#[derive(Clone, Copy)]
+pub(crate) enum Destination {
+    At(Placement),
+    Arrival(ZoneId),
+}
+
 /// Future status and chat-room systems can set these without altering movement validation.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct MovementLocks {
@@ -733,6 +742,8 @@ enum Command {
     Fence(CharId, u64),
     Emote(CharId, Emote),
     Place(CharId, Placement, oneshot::Sender<Result<(), ZoneError>>),
+    /// Q-2335: place a resident at a zone's arrival point for its nation.
+    PlaceArrival(CharId, ZoneId, oneshot::Sender<Result<(), ZoneError>>),
     /// A committed run's `take_item` or `teleport` for a member resident here (Q-2193).
     ScriptMember(CharId, Box<events::members::MemberAction>),
     WarSpawns(u16, bool, oneshot::Sender<Result<(), ZoneError>>),
@@ -1278,6 +1289,14 @@ impl ZoneHandle {
             )
         })
         .await?
+    }
+
+    /// Place a resident from this zone at `zone`'s arrival point for its nation: the zone's
+    /// `respawn_points` row of the nation, else of nation 0, else its start (GM-002 `zone`, WAR-080
+    /// `gather`, Q-2335). Another zone is a zone change, as for [`Self::place`].
+    pub(crate) async fn place_at_arrival(&self, character: CharId, zone: ZoneId) -> Result<(), ZoneError> {
+        self.request(|reply| Command::PlaceArrival(character, zone, reply))
+            .await?
     }
 
     #[allow(dead_code, reason = "chat-gm integration API")]
@@ -2220,7 +2239,7 @@ impl Zone {
                         let result = match self.enter(*admission, records) {
                             Ok((admitted, summon)) => {
                                 if let Some(destination) = summon
-                                    && let Err(error) = self.place_unrestricted(entity, destination).await
+                                    && let Err(error) = self.place_destination(entity, destination).await
                                 {
                                     warn!(entity, %error, "could not apply deferred GM summon");
                                 }
@@ -2314,6 +2333,13 @@ impl Zone {
                 Command::Place(character, position, reply) => {
                     let result = match self.entity(character) {
                         Ok(entity) => self.place_unrestricted(entity, position).await,
+                        Err(error) => Err(error),
+                    };
+                    let _ = reply.send(result);
+                }
+                Command::PlaceArrival(character, zone, reply) => {
+                    let result = match self.entity(character) {
+                        Ok(entity) => self.place_at_arrival(entity, zone).await,
                         Err(error) => Err(error),
                     };
                     let _ = reply.send(result);
@@ -2623,7 +2649,7 @@ impl Zone {
         &mut self,
         admission: Admission,
         records: Vec<cs_storage::FamiliarRecord>,
-    ) -> Result<(Admitted, Option<Placement>), ZoneError> {
+    ) -> Result<(Admitted, Option<Destination>), ZoneError> {
         self.refresh_party_claims();
         let Admission {
             mut character,

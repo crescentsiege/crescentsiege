@@ -1,4 +1,4 @@
-use cs_proto::{EntityAction, EntityId, EntityMove, MoveMode, SkillInterruptedReason};
+use cs_proto::{EntityAction, EntityDespawnReason, EntityId, EntityMove, MoveMode, SkillInterruptedReason};
 use cs_storage::CharId;
 
 use super::{Npc, Origin, State, Zone, ZoneError, behaviour, combat, death, fight, navigation::xz};
@@ -105,6 +105,9 @@ impl Zone {
         if let NpcAction::Kill(killer) = action {
             return self.kill_replay_npc(entity, killer).await;
         }
+        if matches!(action, NpcAction::Despawn) {
+            return self.despawn_replay_npc(entity);
+        }
         let release = matches!(action, NpcAction::Release);
         let npc = self
             .npcs
@@ -116,7 +119,7 @@ impl Zone {
             // A held corpse's death timers resume: it goes at its normal corpse time, at once if
             // that has passed.
             NpcAction::Release => npc.replay_held = Some(false),
-            NpcAction::Kill(_) => {}
+            NpcAction::Kill(_) | NpcAction::Despawn => {}
             // Q-1819: set after the assigned type's routing; `Zone::replay_feature` applies it.
             NpcAction::Feature(feature) => npc.replay_feature = Some(feature),
             // Q-1940: as the feature; `Zone::replay_service` applies it.
@@ -185,6 +188,18 @@ impl Zone {
                 combat::resolve_strike(entity, target, fight::STRIKE, self).await;
             }
         }
+        Ok(())
+    }
+
+    /// Q-2343 (REF-020A `despawn`): a live replay spawn (not an adopted zone spawn) leaves the world without dying:
+    /// its viewers get its despawn as one that left, and there is no death, reward, corpse or respawn.
+    fn despawn_replay_npc(&mut self, entity: EntityId) -> Result<(), ZoneError> {
+        self.npcs
+            .entities
+            .get(&entity)
+            .filter(|npc| npc.alive() && npc.replay_held.is_some() && npc.spawn_index.is_none())
+            .ok_or(ZoneError::ReplayEntity)?;
+        self.despawn_companion_npc(entity, EntityDespawnReason::Left);
         Ok(())
     }
 

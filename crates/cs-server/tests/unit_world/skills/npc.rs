@@ -1010,6 +1010,10 @@ async fn sks_032_q_2162_a_departed_player_casters_landing_keeps_its_relations() 
             familiar: None,
         })
         .unwrap();
+    // The shooter's own marker: its session reads the cast only once its entry has finished,
+    // which still waits on the storage thread after the zone has sent the snapshot that `enter`
+    // returns on. Player 0's marker below orders only player 0's messages, not another session's.
+    arena.messages(2).await;
     let shooter = arena.ids[2];
     let mut fired = false;
     for _ in 0..20 {
@@ -1023,20 +1027,17 @@ async fn sks_032_q_2162_a_departed_player_casters_landing_keeps_its_relations() 
         }
     }
     assert!(fired, "the player never cast skill 110");
-    // The caster leaves before its landing (8 s away).
+    // The caster leaves before its landing (8 s away). The dropped connection's departure saves
+    // the character on the storage thread before the zone removes it, which no tick waits for:
+    // a bounded count of ticks and markers, all on this runtime, can run out while that thread
+    // has not been scheduled. Wait for the despawn itself instead; removal needs no tick, so the
+    // flight does not move meanwhile.
     drop(arena.bots.pop());
-    let mut gone = false;
-    for _ in 0..40 {
-        arena.tick(1).await;
-        if arena.messages(0).await.iter().any(|event| {
-            matches!(event,
-            ServerMessage::EntityDespawn(despawn) if despawn.id == shooter)
-        }) {
-            gone = true;
-            break;
-        }
-    }
-    assert!(gone, "the caster did not leave");
+    arena
+        .wait(0, |event| {
+            matches!(event, ServerMessage::EntityDespawn(despawn) if despawn.id == shooter).then_some(())
+        })
+        .await;
     let healed = departed_landing(&mut arena, 0).await;
     let mut expected = vec![arena.ids[0], own_nation, unattackable];
     expected.sort_unstable();

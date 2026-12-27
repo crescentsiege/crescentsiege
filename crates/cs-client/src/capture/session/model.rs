@@ -146,11 +146,19 @@ struct Script {
 #[serde(deny_unknown_fields)]
 struct ScriptSession {
     rate: Option<f64>,
+    /// TST-050: a played sequence's seconds of play after its last step.
+    tail: Option<f64>,
 }
+
+/// TST-050: a played sequence's frame rate when its `steps.toml` gives none, the event line's 30 frames a second.
+pub(super) const SEQUENCE_RATE: f64 = 30.0;
 
 impl Script {
     fn read(folder: &Path, manifest: &Manifest) -> Result<Vec<Step>> {
         let Self { session, steps } = read_toml(&folder.join(&manifest.session.steps))?;
+        if session.as_ref().is_some_and(|session| session.tail.is_some()) {
+            return Err("steps.toml `[session] tail` is a played sequence's key (TST-050)".into());
+        }
         if let Some(rate) = session.and_then(|session| session.rate)
             && rate != manifest.session.rate
         {
@@ -788,6 +796,84 @@ impl Recording {
             arrivals,
             chase_stop,
         })
+    }
+
+    /// TST-050: a played sequence's folder, `start.toml` (REF-020A's form) and `steps.toml` with an optional
+    /// `[session] rate` (default [`SEQUENCE_RATE`]) and `tail`, the seconds it plays after its last step. It has no
+    /// frames, checkpoints or traffic; its marks are kept as steps and compare nothing. Returns the recording and its
+    /// `tail`.
+    pub fn read_sequence(folder: &Path, id: String) -> Result<(Self, Option<f64>)> {
+        let mut start: Start = start_fields(folder)?;
+        // REF-020A (Q-2349): a played start's `target` placement starts selected unless it says otherwise.
+        super::setup::default_played_selection(&mut start.placements);
+        // TST-050: a GM passes through objects, so a played sequence's character is none (`gm = false`).
+        if start.character.gm == Some(true) {
+            return Err(
+                "a played sequence's character is no GM: start.toml needs `gm = false` (TST-050)".into(),
+            );
+        }
+        let Script { session, steps } = read_toml(&folder.join("steps.toml"))?;
+        let rate = session
+            .as_ref()
+            .and_then(|session| session.rate)
+            .unwrap_or(SEQUENCE_RATE);
+        let tail = session.and_then(|session| session.tail);
+        if tail.is_some_and(|tail| !tail.is_finite() || tail < 0.0) {
+            return Err("steps.toml `[session] tail` must be a number of seconds from 0".into());
+        }
+        let manifest = Manifest {
+            id,
+            _client: None,
+            kind: SessionKind::Session,
+            viewport: None,
+            _zone: None,
+            _zone_row: None,
+            time_of_day: None,
+            weather: None,
+            session: Session {
+                start,
+                steps: "steps.toml".into(),
+                rate,
+                video: VIDEO.into(),
+                checkpoints: None,
+                traffic: None,
+                frame_times: None,
+                _recorded_frames: None,
+                _unique_frames: None,
+                _frames: None,
+                _draw_rate: None,
+            },
+            settings: BTreeMap::new(),
+            checkpoint: Vec::new(),
+            frames: Vec::new(),
+            tolerance: None,
+            text_face: None,
+            windows: None,
+            milestone: None,
+            setup: None,
+            cloud_phase: Vec::new(),
+            preview_phase: Vec::new(),
+            from_setup: true,
+        };
+        manifest.validate()?;
+        validate_steps(&steps, rate, manifest.viewport())?;
+        validate_entities(&steps, &manifest.session.start.placements)?;
+        let arrivals = validate_arrivals(&steps, &manifest.session.start, &[], false)?;
+        Ok((
+            Self {
+                folder: folder.into(),
+                manifest,
+                steps,
+                checkpoints: Vec::new(),
+                frames: Vec::new(),
+                traffic: Vec::new(),
+                warnings: Vec::new(),
+                shared: false,
+                arrivals,
+                chase_stop: None,
+            },
+            tail,
+        ))
     }
 
     pub fn frame_milestone(&self, file: &str) -> Option<Milestone> {
@@ -2010,6 +2096,111 @@ experience_percent = 25.0
 first_session = true
 national_points = 1234
 ";
+
+    /// TST-050: a played sequence reads its rate and `tail` from `steps.toml`, and its character is no GM.
+    #[test]
+    fn tst_050_a_played_sequence_reads_its_tail_and_refuses_a_gm() {
+        let folder = tempfile::tempdir().unwrap();
+        let character = Q1726_CHARACTER.replace("first_session = true\n", "");
+        let write = |gm: &str| {
+            std::fs::write(
+                folder.path().join("start.toml"),
+                format!("[character]\n{}", character.replace("gm = true", gm)),
+            )
+            .unwrap();
+        };
+        std::fs::write(
+            folder.path().join("steps.toml"),
+            "[session]\nrate = 30\ntail = 2.5\n[[step]]\nt = 0.5\naction = 'key'\nname = 'R'\n",
+        )
+        .unwrap();
+        write("gm = false");
+        let (recording, tail) = Recording::read_sequence(folder.path(), "warrior-rr".into()).unwrap();
+        assert_eq!(tail, Some(2.5));
+        assert_eq!(recording.steps.len(), 1);
+        write("gm = true");
+        let error = Recording::read_sequence(folder.path(), "warrior-rr".into())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("no GM"), "{error}");
+    }
+
+    /// REF-020A (Q-2349): in a played start the placement `target` starts selected when it leaves `selected` out;
+    /// `selected = false` keeps it unselected, a second selected placement is refused, and an `object` placement
+    /// takes no `selected` (nor its default).
+    #[test]
+    fn ref_020a_a_played_start_selects_its_target_placement() {
+        let folder = tempfile::tempdir().unwrap();
+        let character = Q1726_CHARACTER
+            .replace("first_session = true\n", "")
+            .replace("gm = true", "gm = false");
+        std::fs::write(
+            folder.path().join("steps.toml"),
+            "[session]\nrate = 30\n[[step]]\nt = 0.5\naction = 'key'\nname = 'R'\n",
+        )
+        .unwrap();
+        let read = |placements: &str| {
+            std::fs::write(
+                folder.path().join("start.toml"),
+                format!("{placements}\n[character]\n{character}"),
+            )
+            .unwrap();
+            Recording::read_sequence(folder.path(), "warrior-rr".into()).map(|(recording, _)| {
+                recording
+                    .manifest
+                    .session
+                    .start
+                    .placements
+                    .iter()
+                    .map(|placement| (placement.id.clone(), placement.selected()))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let monster = |id: &str, extra: &str| {
+            format!("[[placements]]\nid = '{id}'\nkind = 'monster'\ntemplate = 2\nahead = 1\n{extra}")
+        };
+        assert_eq!(
+            read(&format!("{}{}", monster("target", ""), monster("other", ""))).unwrap(),
+            [("target".to_owned(), true), ("other".to_owned(), false)]
+        );
+        assert_eq!(
+            read(&monster("target", "selected = false\n")).unwrap(),
+            [("target".to_owned(), false)]
+        );
+        assert_eq!(
+            read(&format!(
+                "{}{}",
+                monster("target", "selected = false\n"),
+                monster("other", "selected = true\n")
+            ))
+            .unwrap(),
+            [("target".to_owned(), false), ("other".to_owned(), true)]
+        );
+        let error = read(&format!(
+            "{}{}",
+            monster("target", ""),
+            monster("other", "selected = true\n")
+        ))
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(
+            error.contains("placements target, other: at most one placement is selected (REF-020A, Q-2349)"),
+            "{error}"
+        );
+        // An object placement named `target` keeps no selection; given `selected`, it is refused.
+        let object = "[[placements]]\nid = 'target'\nkind = 'object'\nservice = 'warp'\n";
+        assert_eq!(read(object).unwrap(), [("target".to_owned(), false)]);
+        let error = read(&format!("{object}selected = true\n"))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("object placement \"target\": selected is not an object placement key"),
+            "{error}"
+        );
+    }
 
     fn q1726_setup(start: &str) -> (tempfile::TempDir, Result<Start>) {
         let folder = tempfile::tempdir().unwrap();

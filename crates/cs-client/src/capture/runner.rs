@@ -80,6 +80,8 @@ enum Mode {
     Captures,
     Session,
     Smoke,
+    /// TST-050, TST-051: `--run-sequences <root>`, the played sequences of a matrix.
+    Sequences,
 }
 
 pub(super) struct Command {
@@ -94,6 +96,8 @@ pub(super) struct Command {
     /// `--filter <capture>`: `--run-captures` runs only the capture whose folder is named so, or has that path under
     /// the reference root.
     filter: Option<String>,
+    /// TST-051A: `--compare <report>`: `--run-sequences` compares an earlier report's CS lines again, playing nothing.
+    compare: Option<PathBuf>,
     /// REF-035 (Q-1993): `--fit-npc-facing <template>[@x,z]` with `--fit-checkpoint <name>` and `--fit-step <degrees>`;
     /// Q-2029: or `--fit-npc-pose <template>[@x,z]` with `--fit-checkpoint <name>`; Q-2037, Q-2040: or
     /// `--fit-cloud-phase` or `--fit-preview-phase` with `--fit-checkpoint <name>` and `--fit-step <seconds>`; Q-2071:
@@ -105,7 +109,7 @@ impl Command {
     pub fn parse(args: &[OsString]) -> std::result::Result<Self, String> {
         let (mut mode, mut input, mut report, mut source, mut server, mut realm) =
             (None, None, None, None, None, None);
-        let mut walk_routes = None;
+        let (mut walk_routes, mut compare) = (None, None);
         let (mut filter, mut fit, mut fit_checkpoint, mut fit_step) = (None, None, None, None);
         let (mut fit_pose, mut fit_span) = (None, None);
         let (mut dev, mut record, mut fit_cloud, mut fit_preview) = (false, false, false, false);
@@ -134,13 +138,14 @@ impl Command {
                     fit_effects = true;
                     continue;
                 }
-                "--run-captures" | "--capture" | "--run-session" | "--smoke" => {
+                "--run-captures" | "--capture" | "--run-session" | "--run-sequences" | "--smoke" => {
                     if mode.is_some() {
                         return Err("choose one capture mode".into());
                     }
                     let selected = match name {
                         "--capture" => Mode::Capture,
                         "--run-session" => Mode::Session,
+                        "--run-sequences" => Mode::Sequences,
                         "--smoke" => Mode::Smoke,
                         _ => Mode::Captures,
                     };
@@ -159,13 +164,16 @@ impl Command {
                 _ => {}
             }
             let path = match name {
-                "--run-captures" | "--capture" | "--run-session" if input.is_none() => &mut input,
+                "--run-captures" | "--capture" | "--run-session" | "--run-sequences" if input.is_none() => {
+                    &mut input
+                }
                 "--content" => &mut source,
                 "--report" => &mut report,
                 "--server" => &mut server,
                 "--realm" => &mut realm,
                 "--walk-routes" => &mut walk_routes,
                 "--filter" => &mut filter,
+                "--compare" => &mut compare,
                 "--fit-npc-facing" => &mut fit,
                 "--fit-npc-pose" => &mut fit_pose,
                 "--fit-checkpoint" => &mut fit_checkpoint,
@@ -192,8 +200,22 @@ impl Command {
         if matches!(mode, Mode::Capture | Mode::Session) && (input.is_none() || source.is_none()) {
             return Err("capture mode requires a capture path and --content <dir>|<release>".into());
         }
+        if compare.is_some() && mode != Mode::Sequences {
+            return Err("--compare needs --run-sequences".into());
+        }
+        if mode == Mode::Sequences && compare.is_some() && source.is_some() {
+            return Err(
+                "--compare reads an earlier report and plays nothing, so it takes no --content".into(),
+            );
+        }
+        if mode == Mode::Sequences && (input.is_none() || (source.is_none() && compare.is_none())) {
+            return Err(
+                "--run-sequences requires a sequences root and --content <release> (or --compare <report>)"
+                    .into(),
+            );
+        }
         if (record && mode != Mode::Session)
-            || (matches!(mode, Mode::Capture | Mode::Smoke) && server.is_some())
+            || (matches!(mode, Mode::Capture | Mode::Smoke | Mode::Sequences) && server.is_some())
             || (realm.is_some() && server.is_none())
             || (walk_routes.is_some() && mode != Mode::Smoke)
         {
@@ -238,8 +260,8 @@ impl Command {
                 );
             }
         };
-        if filter.is_some() && mode != Mode::Captures {
-            return Err("--filter needs --run-captures".into());
+        if filter.is_some() && !matches!(mode, Mode::Captures | Mode::Sequences) {
+            return Err("--filter needs --run-captures or --run-sequences".into());
         }
         if fit_checkpoint.is_some() && fit.is_none() {
             return Err(
@@ -307,6 +329,7 @@ impl Command {
             record,
             walk_routes,
             filter,
+            compare,
             fit,
         })
     }
@@ -348,6 +371,20 @@ impl Command {
                         fit: self.fit.as_ref(),
                     },
                 )
+            }
+            Mode::Sequences => {
+                let root = self.input.ok_or("missing sequences root")?;
+                match &self.compare {
+                    Some(earlier) => {
+                        session::sequence::compare_again(&root, earlier, &self.report, self.filter.as_deref())
+                    }
+                    None => session::sequence::run(
+                        &root,
+                        &self.source.ok_or("missing --content")?,
+                        &self.report,
+                        self.filter.as_deref(),
+                    ),
+                }
             }
             Mode::Smoke => {
                 let gpu = GpuDevice::headless()?;
@@ -1735,6 +1772,11 @@ mod tests {
             "--dev --run-session dir --content pkg --report out --server host.invalid:15000 --realm r --record",
         );
         assert!(session.mode == Mode::Session && session.record && session.server.is_some());
+        // TST-050: `--run-sequences` takes its root, the release and the report, and a row or sequence filter.
+        let sequences =
+            ok("--dev --run-sequences root --content store/channels/live.release --report out --filter rr");
+        assert!(sequences.mode == Mode::Sequences && sequences.filter.as_deref() == Some("rr"));
+        assert_eq!(sequences.input.as_deref(), Some(Path::new("root")));
 
         for (args, error) in [
             (
@@ -1784,6 +1826,14 @@ mod tests {
             (
                 "--dev --run-session dir --content pkg --report out",
                 "--run-session requires --server <host:port>",
+            ),
+            (
+                "--dev --run-sequences root --report out",
+                "--run-sequences requires a sequences root and --content <release> (or --compare <report>)",
+            ),
+            (
+                "--dev --run-sequences root --content pkg --report out --server h:1",
+                "incompatible session options",
             ),
             (
                 "--dev --run-session dir --content pkg --report out --server nohost",
@@ -1836,7 +1886,7 @@ mod tests {
             ),
             (
                 "--dev --capture cap --content pkg --report out --filter walk",
-                "--filter needs --run-captures",
+                "--filter needs --run-captures or --run-sequences",
             ),
             (
                 "--dev --run-captures root --content pkg --report out --filter walk --fit-checkpoint arrival",
@@ -1870,6 +1920,35 @@ mod tests {
             runs(None) && runs(Some("walk")) && runs(Some("session/walk")) && runs(Some("v2/session/walk"))
         );
         assert!(!runs(Some("session")) && !runs(Some("wal")) && !runs(Some("session/other")));
+    }
+
+    /// TST-051A: `--run-sequences <root> --compare <report>` compares an earlier report's CS lines again in place of
+    /// playing against a release, so it takes no `--content`; `--compare` belongs to `--run-sequences` alone.
+    #[test]
+    fn tst_051a_compare_takes_an_earlier_report_in_place_of_the_content() {
+        let parse = |args: &str| Command::parse(&args.split(' ').map(OsString::from).collect::<Vec<_>>());
+        let ok = |args: &str| parse(args).unwrap_or_else(|error| panic!("{args}: {error}"));
+        let again = ok("--dev --run-sequences root --compare earlier --report out --filter rr");
+        assert!(again.mode == Mode::Sequences && again.source.is_none());
+        assert_eq!(again.compare.as_deref(), Some(Path::new("earlier")));
+        let played = ok("--dev --run-sequences root --content pkg --report out");
+        assert!(played.compare.is_none());
+        for (args, error) in [
+            (
+                "--dev --run-sequences root --content pkg --compare earlier --report out",
+                "--compare reads an earlier report and plays nothing, so it takes no --content",
+            ),
+            (
+                "--dev --run-captures root --content pkg --compare earlier --report out",
+                "--compare needs --run-sequences",
+            ),
+            (
+                "--dev --run-sequences root --compare earlier --compare later --report out",
+                "repeated capture option --compare",
+            ),
+        ] {
+            assert_eq!(parse(args).err().as_deref(), Some(error), "{args}");
+        }
     }
 
     /// Q-2029 (REF-035): the developer pose fit, `--fit-npc-pose <template>[@x,z]` with an optional

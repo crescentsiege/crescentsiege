@@ -71,6 +71,8 @@ pub struct Outcome {
     pub movement_command: bool,
     pub merchant_question: bool,
     pub blocked: bool,
+    /// INP-093 (Q-2330): the moving state a command set before its blocked start took it back to `stopped`.
+    pub blocked_mode: Option<Mode>,
     /// The check that refused the step when `blocked` (TST-042A names it); movement does not read it.
     pub refusal: Option<Refusal>,
 }
@@ -342,6 +344,7 @@ impl Mover {
         };
         let start = start || command == Command::AutoRun;
         if start && let Err(refusal) = self.next_ground(world, settings, step) {
+            outcome.blocked_mode = Some(self.mode);
             self.mode = Mode::Stopped;
             if command == Command::AutoRun {
                 self.auto_run = false;

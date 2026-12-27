@@ -202,6 +202,21 @@ impl Server {
         self.replay_npc(world, zone, npc, NpcAction::Kill(killer)).await
     }
 
+    /// Takes a live replay spawn (`spawn_npc_for_test`, not an adopted zone spawn) out of the world
+    /// without a death (Q-2343, REF-020A `despawn`): its viewers receive `EntityDespawn` with the
+    /// reason `Left`, and no death, loot, experience, quest credit, corpse or respawn follows.
+    ///
+    /// Fails with [`ReplayHookErrorKind::NoEntity`] for an unknown, dead or adopted NPC, and with
+    /// [`ReplayHookErrorKind::ZoneUnavailable`] for an unknown or closed zone.
+    pub async fn despawn_npc_for_test(
+        &self,
+        world: WorldId,
+        zone: ZoneId,
+        npc: EntityId,
+    ) -> Result<(), ReplayHookError> {
+        self.replay_npc(world, zone, npc, NpcAction::Despawn).await
+    }
+
     /// Takes over the zone's own live spawn of `template` for the replay (Q-1731, REF-020A) and
     /// returns its entity, position in metres and heading in radians.
     ///

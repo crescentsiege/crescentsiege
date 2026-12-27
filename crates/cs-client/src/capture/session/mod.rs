@@ -15,6 +15,7 @@ pub(super) mod pose;
 pub(super) mod preview_phase;
 mod rankings;
 mod report;
+pub(super) mod sequence;
 mod server;
 mod setup;
 pub(super) mod smoke;

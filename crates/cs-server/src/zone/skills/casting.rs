@@ -958,6 +958,31 @@ impl Zone {
     }
 }
 
+/// A main cast of skill 1 by `caster` in flight until `ready`, for the flight tests.
+#[cfg(test)]
+pub(super) fn test_flight(caster: EntityId, id: u32, ready: u64) -> Flight {
+    Flight {
+        cast: Cast {
+            caster,
+            id,
+            input: Input::automatic(1, caster),
+            target: Some(caster),
+            point: None,
+            slot: CastSlot::Main,
+            started_at: [0.0; 3],
+            ready: 1,
+            duration: 0.0,
+            began_silenced: false,
+        },
+        ready,
+        origin: [0.0; 3],
+        source: Value::Nil,
+        character: None,
+        session: None,
+        cooldown: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -984,6 +1009,82 @@ mod tests {
             session: None,
             cooldown: None,
         }
+    }
+
+    fn waiting(skill: u32, slot: CastSlot) -> Cast {
+        Cast {
+            caster: 7,
+            id: skill,
+            input: Input::automatic(skill, 7),
+            target: None,
+            point: None,
+            slot,
+            started_at: [0.0; 3],
+            ready: 40,
+            duration: 2.0,
+            began_silenced: false,
+        }
+    }
+
+    /// SKS-038: a `ProjectileHit` is the skill request that reports a flight's landing.
+    #[test]
+    fn sks_038_a_projectile_hit_message_is_a_hit_report() {
+        let report = ProjectileHit {
+            cast: 12,
+            target: Some(30),
+            point: [1.0, 2.0, 3.0],
+        };
+        let Some(Request::Hit(hit)) = Request::from_client(&ClientMessage::ProjectileHit(report.clone()))
+        else {
+            panic!("a ProjectileHit is a hit report");
+        };
+        assert_eq!(hit, report);
+    }
+
+    /// SKS-034, WLD-080 (Q-1261): swings pause while a main cast is casting, and after fire until
+    /// the tick its action ends, that tick itself no longer paused; a waiting background cast
+    /// does not pause them.
+    #[test]
+    fn sks_034_swings_pause_while_casting_and_until_the_action_end_tick() {
+        let mut casts = Casts::default();
+        assert!(!casts.swings_paused(0));
+        casts.background.push(waiting(5, CastSlot::Background));
+        assert!(!casts.swings_paused(0));
+        casts.main = Some(waiting(4, CastSlot::Main));
+        assert!(casts.swings_paused(0) && casts.swings_paused(100));
+        casts.main = None;
+        casts.action_until = 10;
+        assert!(casts.swings_paused(0) && casts.swings_paused(9));
+        assert!(!casts.swings_paused(10) && !casts.swings_paused(11));
+    }
+
+    /// SKS-034 (Q-2289): the action ending early ends only the pause after fire; a main cast still
+    /// casting keeps pausing swings.
+    #[test]
+    fn sks_034_q_2289_an_early_action_end_ends_only_the_pause_after_fire() {
+        let mut casts = Casts {
+            action_until: 10,
+            ..Casts::default()
+        };
+        casts.end_action();
+        assert!(!casts.swings_paused(5));
+        casts.main = Some(waiting(4, CastSlot::Main));
+        casts.action_until = 10;
+        casts.end_action();
+        assert!(casts.swings_paused(5) && casts.swings_paused(20));
+    }
+
+    /// SKS-031 step 5: a cast of the skill waiting in either slot is pending; another skill's is
+    /// not.
+    #[test]
+    fn sks_031_a_cast_of_the_skill_waiting_in_either_slot_is_pending() {
+        let mut casts = Casts::default();
+        assert!(!casts.pending(4));
+        casts.main = Some(waiting(4, CastSlot::Main));
+        assert!(casts.pending(4) && !casts.pending(5));
+        casts.main = None;
+        casts.background.push(waiting(5, CastSlot::Background));
+        assert!(casts.pending(5) && !casts.pending(4) && !casts.pending(6));
     }
 
     #[test]

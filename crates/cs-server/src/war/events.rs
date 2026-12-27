@@ -21,10 +21,9 @@ impl Wars {
         let Some(zone) = war.zones.first().copied() else {
             return;
         };
-        let Some(map) = ctx.maps.get(&zone) else {
+        if !ctx.maps.contains_key(&zone) {
             return;
-        };
-        let start = &map.server.data.start;
+        }
         let mut pending = clock.pending_gather.remove(&war.id).unwrap_or_default();
         let joined = world.state().joined.get(&war.id).cloned().unwrap_or_default();
         if step {
@@ -44,19 +43,15 @@ impl Wars {
             {
                 continue;
             }
-            let destination = crate::zone::Placement {
-                zone,
-                position: start.position,
-                heading: start.heading,
-            };
-            if player.summon_after_loading(destination) {
+            // WAR-080 (Q-2335): the zone's arrival point for the player's nation, as GM `zone`.
+            if player.arrive_after_loading(zone) {
                 continue;
             }
             if let Some(host) = player
                 .resident_zone()
                 .and_then(|zone| ctx.simulation.zone(ctx.world, zone))
-                && let Err(error) = host.place(id, zone, start.position, start.heading).await
-                && !player.summon_after_loading(destination)
+                && let Err(error) = host.place_at_arrival(id, zone).await
+                && !player.arrive_after_loading(zone)
             {
                 if matches!(error, crate::zone::ZoneError::InventoryBusy) {
                     clock.pending_gather.entry(war.id).or_default().insert(id);

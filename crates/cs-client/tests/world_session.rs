@@ -3830,8 +3830,12 @@ fn srv_003_shutdown_countdown_notice_shows_seconds() {
 #[path = "world_session/item_windows.rs"]
 mod item_windows;
 
+#[path = "world_session/blocked_steps.rs"]
+mod blocked_steps;
 #[path = "world_session/casting.rs"]
 mod casting;
+#[path = "world_session/short_clicks.rs"]
+mod short_clicks;
 #[path = "world_session/skills.rs"]
 mod skills;
 

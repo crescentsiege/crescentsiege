@@ -4816,6 +4816,52 @@ fn ref_020a_die_of_a_placed_npc_runs_the_zone_death_path() {
     );
 }
 
+/// Q-2343 (REF-020A, TST-052): `despawn` of a placed monster takes it out of the world without a death: the
+/// character's client gets its `EntityDespawn` as one that left, and no `Death`. A second despawn is refused, naming the
+/// event and placement.
+#[test]
+fn tst_050_q2343_despawn_of_a_placed_monster_leaves_without_a_death() {
+    let temp = tempfile::tempdir().unwrap();
+    let local = hook_replay(
+        temp.path(),
+        &placement_start(
+            "[[session.start.placements]]\nid = 'quarry'\nkind = 'monster'\ntemplate = 2\nground = [6, 4]\n",
+            "",
+        ),
+    )
+    .unwrap();
+    let mut own = Own::enter(&local);
+    let mut npcs = BTreeMap::new();
+    let placed = local
+        .spawn(
+            &npc_at("quarry", PlacementKind::Monster, 2, [6.0, 4.0]),
+            [5.0, 0.0, 5.0],
+            0.0,
+        )
+        .unwrap();
+    let quarry = placed.id;
+    npcs.insert("quarry".to_owned(), placed);
+    let despawn = || Event::Despawn {
+        entity: "quarry".into(),
+    };
+    own.fire_with(&local, &mut npcs, despawn()).unwrap();
+    let gone = own.receives(&local, "the monster leaving", |message| match message {
+        ServerMessage::EntityDespawn(despawn) if despawn.id == quarry => Some(Ok(despawn.reason)),
+        ServerMessage::Death(death) if death.id == quarry => Some(Err(death.killer)),
+        _ => None,
+    });
+    assert_eq!(gone, Ok(cs_proto::EntityDespawnReason::Left));
+    let error = own
+        .fire_with(&local, &mut npcs, despawn())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.starts_with("despawn of \"quarry\": the monster is not alive in the replay zone"),
+        "{error}"
+    );
+    local.shutdown().unwrap();
+}
+
 /// REF-020A: a `dead` placement is a corpse that stays: the replay spawns it held (or binds the zone's own spawn) and
 /// kills it with no killer (`kill_corpse`), so the character's client gets its `Death`, and the corpse outlasts the
 /// profile's corpse time until it is released.
@@ -7429,4 +7475,287 @@ fn q1871_behind_pose_keeps_its_view_after_entry_without_saving_it() {
     );
     drop(live);
     local.shutdown().unwrap();
+}
+
+/// TST-050 (Q-2324), REF-020A (Q-2349): the fight release of the played-sequence tests: the exit fight's zone and
+/// monsters with the drawn test assets, and the own figure taking its weapon stance while a hostile one is selected
+/// (`entities.stance_when = "hostile_target"`).
+#[cfg(feature = "gpu")]
+fn fight_release(root: &Path) -> std::path::PathBuf {
+    let drawn: Vec<_> = cs_testdata::build_files()
+        .unwrap()
+        .into_iter()
+        .filter(|(id, _)| {
+            ["characters/", "textures/", "meshes/", "shapes/", "environment/"]
+                .iter()
+                .any(|prefix| id.starts_with(prefix))
+        })
+        .collect();
+    // The synthetic player look (`looks/1.cschr`), so the own figure has a model and its animation.
+    let looks = root.join("looks-source");
+    cs_testdata::generate_with_looks(&looks).unwrap();
+    let mut looked = Vec::new();
+    for id in ["tables/looks.toml", "tables/effects.toml"] {
+        looked.push((id.to_owned(), fs::read(looks.join(id)).unwrap()));
+    }
+    // A profile with no `races` table gives race 1 look 0: the synthetic player is that look here.
+    let table = String::from_utf8(looked[0].1.clone()).unwrap();
+    looked[0].1 = table.replacen("id = 1\n", "id = 0\n", 1).into_bytes();
+    let mut folders = vec![looks.join("looks")];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(&folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                let id = path
+                    .strip_prefix(&looks)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                looked.push((id, fs::read(&path).unwrap()));
+            }
+        }
+    }
+    fixture::release_with_roles(
+        &root.join("content"),
+        |files| {
+            fixture::add_exit_fight(files);
+            files.extend(drawn);
+            files.extend(looked);
+            let manifest = files.get_mut(cs_profile::MANIFEST_ID).unwrap();
+            let text = String::from_utf8(std::mem::take(manifest)).unwrap();
+            let edited = text.replacen("values = ['looks',", "values = ['looks', 'entities',", 1);
+            assert_ne!(edited, text, "the fight profile lists its value groups");
+            *manifest = edited.into_bytes();
+            files.insert(
+                cs_profile::engine::entities::FILE.into(),
+                b"stance_when = 'hostile_target'\n".to_vec(),
+            );
+            // The weapon stance is a clip of its own, which the base action blends into.
+            files.insert(
+                "profile/entities/bindings.toml".into(),
+                b"[[binding]]\nkind = ['player']\naction = 'stance_idle'\nclips = ['upper_wave']\n".to_vec(),
+            );
+        },
+        &BTreeMap::new(),
+    );
+    root.join("content/channels/live.release")
+}
+
+/// The fight sequences' start: a level 2 warrior at the zone's start and a `peaceful` monster `id` 0.4 m ahead.
+/// Template 2 is aggressive and its strike kills the character: held, it never strikes.
+#[cfg(feature = "gpu")]
+fn fight_start(id: &str, extra: &str) -> String {
+    format!(
+        "[session.start.character]\nrace = 1\nclass = 1\nlevel = 2\nzone = 1\nposition = [12, 0, 12]\nheading = 0\n\
+         [[session.start.placements]]\nid = '{id}'\nkind = 'monster'\ntemplate = 2\nahead = 0.4\npeaceful = true\n\
+         {extra}"
+    )
+}
+
+/// TST-050, TST-051 (Q-2324): `--run-sequences` over a synthetic root plays its sequence on the embedded server: the
+/// character targets a `peaceful` monster (one the fight rules give a killing strike) and turns auto-attack on, and
+/// over the next 10 s the monster never strikes back while the character's swings land. CS's event line is written in
+/// the reference form; against a reference run without those events the row fails, and against a copy of CS's own line it
+/// passes. Here the monster is not the start's `target`, so a step selects it (`Z`) before `R`.
+#[test]
+#[cfg(feature = "gpu")]
+fn tst_050_run_sequences_plays_a_peaceful_fight_and_compares_its_event_line() {
+    peaceful_fight(
+        &fight_start("mob", ""),
+        "[[step]]\nt = 0.5\naction = 'key'\nname = 'Z'\n[[step]]\nt = 1.0\naction = 'key'\nname = 'R'\n",
+        1,
+    );
+}
+
+/// REF-020A (Q-2349): the same fight with the monster as the played start's `target`: it begins selected, so `R`
+/// alone starts the fight, with no selecting step.
+#[test]
+#[cfg(feature = "gpu")]
+fn ref_020a_a_played_fight_needs_no_selecting_step() {
+    peaceful_fight(
+        &fight_start("target", ""),
+        "[[step]]\nt = 1.0\naction = 'key'\nname = 'R'\n",
+        0,
+    );
+}
+
+/// Plays the fight of `start` and `steps` (auto-attack's key being step `attack`) through `--run-sequences` and checks
+/// its line and verdicts (see [`tst_050_run_sequences_plays_a_peaceful_fight_and_compares_its_event_line`]).
+#[cfg(feature = "gpu")]
+fn peaceful_fight(start: &str, steps: &str, attack: usize) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let release = fight_release(root);
+    let sequences = root.join("sequences");
+    let folder = sequences.join("warrior/attack");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(
+        sequences.join("matrix.toml"),
+        "[matrix]\nversion = 1\nrecording_delay = 0\n\
+         [[row]]\nid = 'warrior-attack'\nline = 'warrior'\ncase = 'auto-attack alone'\ninterrupter = 'none'\n\
+         during = 'swing'\nmoment = 'none'\nview = 'follow'\nsequence = 'attack'\nwindow = [0.0, 11.0]\n",
+    )
+    .unwrap();
+    fs::write(folder.join("start.toml"), start).unwrap();
+    fs::write(
+        folder.join("steps.toml"),
+        format!("[session]\nrate = 30\ntail = 10\n{steps}"),
+    )
+    .unwrap();
+    fs::write(
+        folder.join("events.toml"),
+        "version = 1\n[[run]]\nframes_missed = 0\nevents = []\n",
+    )
+    .unwrap();
+    let out = root.join("report");
+    let passed = super::super::sequence::run(&sequences, &release, &out, None).unwrap();
+    let written = out.join("warrior/attack/events.toml");
+    let line = super::super::sequence::events::EventFile::read(&written).unwrap();
+    let events = &line.runs[0].events;
+    let kinds: Vec<_> = events.iter().map(|event| event.kind.as_str()).collect();
+    assert!(
+        events
+            .iter()
+            .any(|event| event.kind == "attack_on" && event.step == Some(attack)),
+        "{kinds:?}"
+    );
+    assert!(kinds.contains(&"damage") || kinds.contains(&"miss"), "{kinds:?}");
+    assert!(
+        !kinds.contains(&"hp_lost"),
+        "the peaceful monster struck: {kinds:?}"
+    );
+    // TST-051A: each end of CS's actions carries the end of its blend, at or after its own frame.
+    assert!(
+        events
+            .iter()
+            .filter(|event| event.kind == "action_end")
+            .all(|event| event.until.is_some_and(|until| until >= event.t)),
+        "{events:?}"
+    );
+    // TST-051A: the saved line compared again, nothing played, gives the same verdict.
+    let again = super::super::sequence::compare_again(&sequences, &out, &root.join("again"), None).unwrap();
+    assert_eq!(again, passed);
+    assert!(!passed, "CS's events are extra against the empty reference run");
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(out.join("report.json")).unwrap()).unwrap();
+    assert_eq!(report["rows"][0]["status"], "fail");
+    assert_eq!(report["rows"][0]["outcome"]["differences"][0]["kind"], "extra");
+
+    fs::copy(&written, folder.join("events.toml")).unwrap();
+    let again = root.join("again");
+    assert!(super::super::sequence::run(&sequences, &release, &again, Some("warrior-attack")).unwrap());
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(again.join("report.json")).unwrap()).unwrap();
+    assert_eq!(report["rows"][0]["status"], "pass", "{report}");
+    assert!(
+        fs::read_to_string(again.join("summary.txt"))
+            .unwrap()
+            .contains("PASS warrior-attack")
+    );
+}
+
+/// What the client shows on a played start's first frame: the selection, whether auto-attack is on, the message
+/// lines, the own figure's base action, and whether its main controller still blends. (The fight release has no HUD
+/// layouts, so there is no target bar window to read.)
+#[cfg(feature = "gpu")]
+#[derive(Debug, PartialEq)]
+struct FirstFrame {
+    selected: Option<cs_world::entities::Kind>,
+    auto_attack: bool,
+    lines: Vec<String>,
+    base: Option<&'static str>,
+    blending: bool,
+}
+
+/// Opens the played start `start` (a sequence folder read as `--run-sequences` reads it) on the fight release and
+/// reads its first frame.
+#[cfg(feature = "gpu")]
+fn first_frame(root: &Path, release: &Path, start: &str) -> FirstFrame {
+    let folder = root.join(format!("warrior/{}", root.read_dir().unwrap().count()));
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("start.toml"), start).unwrap();
+    fs::write(
+        folder.join("steps.toml"),
+        "[session]\nrate = 30\n[[step]]\nt = 1.0\naction = 'key'\nname = 'R'\n",
+    )
+    .unwrap();
+    let (recording, _) = Recording::read_sequence(&folder, "warrior-first".into()).unwrap();
+    let source = Content::open(release).unwrap();
+    let local = Embedded::start(&recording, &source, release, root).unwrap();
+    let source = match &local.client_release {
+        Some(copy) => Content::open(copy).unwrap(),
+        None => source,
+    };
+    let gpu = cs_render::GpuDevice::headless().unwrap();
+    let mut live = super::super::live::Live::open(
+        &recording,
+        source,
+        super::super::Target::Embedded(&local),
+        root,
+        &gpu,
+        false,
+    )
+    .unwrap();
+    // The frame at t = 0.
+    live.step().unwrap();
+    let front = &live.front;
+    let store = front.world_entities().unwrap();
+    let own = store.own_entity().unwrap();
+    let frame = FirstFrame {
+        selected: match front.world_target() {
+            Some(crate::world::pick::Selection::Entity(id)) => store.get(id).map(|entity| entity.kind),
+            _ => None,
+        },
+        auto_attack: front.world_auto_attack(),
+        lines: front
+            .hud()
+            .map(|hud| hud.lines().iter().map(|line| line.text.clone()).collect())
+            .unwrap_or_default(),
+        base: own.animation_layers().0,
+        blending: live
+            .renderer
+            .scene
+            .session_main(own.id)
+            .is_some_and(|main| main.blend.is_some()),
+    };
+    drop(live);
+    local.shutdown().unwrap();
+    frame
+}
+
+/// REF-020A (Q-2349): a played start's monster `target` is the character's selection on its first frame, as if it
+/// had been picked: the target bar shows, auto-attack stays off, no message line comes of it, and the character
+/// stands in its weapon stance with no blend left. With `selected = false` nothing is selected and the character
+/// stands at peace.
+#[test]
+#[cfg(feature = "gpu")]
+fn ref_020a_a_played_start_begins_with_its_target_selected() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir_all(&root).unwrap();
+    let release = fight_release(temp.path());
+    let selected = first_frame(&root, &release, &fight_start("target", ""));
+    let unselected = first_frame(&root, &release, &fight_start("target", "selected = false\n"));
+    assert_eq!(
+        unselected,
+        FirstFrame {
+            selected: None,
+            auto_attack: false,
+            lines: unselected.lines.clone(),
+            base: Some("idle"),
+            blending: false,
+        }
+    );
+    assert_eq!(
+        selected,
+        FirstFrame {
+            selected: Some(cs_world::entities::Kind::Monster),
+            auto_attack: false,
+            lines: unselected.lines.clone(),
+            base: Some("stance_idle"),
+            blending: false,
+        }
+    );
 }

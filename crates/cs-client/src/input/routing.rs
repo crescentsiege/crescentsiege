@@ -349,7 +349,6 @@ impl ClientInput {
         let mut cursor_delta = [0.0; 2];
         let mut cursor = self.cursor_hold.or(self.drag_cursor);
         self.held_at_frame_start = self.cursor_hold.is_some();
-        self.middle_released = false;
         for event in events {
             match *event {
                 InputEvent::RawMotion { dx, dy } if self.right_press.is_some() => {
@@ -441,7 +440,10 @@ impl ClientInput {
             impl FnMut(&KeyboardEvent, &mut WindowManager) -> bool,
         ),
     ) -> UiFrame {
-        let mut escape_down = self.keys.code(KeyCode::Escape).down;
+        // A real middle release is kept until the sampled release shows it: a click shorter than a frame shows its
+        // release on the next frame (UIS-010).
+        let middle_release = input.middle.release;
+        let mut escape_down = self.keys.last_down(PhysicalKey::Code(KeyCode::Escape));
         input.keyboard.retain(|event| {
             let KeyboardEvent::Key(key) = event else {
                 return true;
@@ -522,6 +524,7 @@ impl ClientInput {
             frame.camera_wheel = frame.input.wheel;
         }
         self.finish_frame(ui, &frame, in_world, trade_active);
+        self.middle_released &= !middle_release;
         ui.boxes_hidden = self.hud_hidden();
         frame
     }

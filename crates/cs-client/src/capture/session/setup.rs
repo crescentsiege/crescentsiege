@@ -215,6 +215,36 @@ pub(super) struct Placement {
     pub mp_fraction: Option<f64>,
     /// Q-2054 (REF-020A): a monster placement's drop at its death; the template's drop table when left out.
     pub loot: Option<Loot>,
+    /// TST-050 (Q-2324): a monster that takes hits and never strikes back. A placed monster is held (Q-1761), and a
+    /// held NPC runs no AI, so it neither searches, pursues nor reacts to a strike: the replay holds it.
+    #[serde(default)]
+    pub peaceful: bool,
+    /// REF-020A (Q-2349): the placement is the character's selection before t = 0, as if it had been picked. Left
+    /// out, a played start's `target` placement takes true (TST-050, [`default_played_selection`]) and every other
+    /// placement false.
+    pub selected: Option<bool>,
+}
+
+impl Placement {
+    /// REF-020A (Q-2349): whether the placement starts selected.
+    pub fn selected(&self) -> bool {
+        self.selected == Some(true)
+    }
+}
+
+/// REF-020A (Q-2349): the placement ID a played start (TST-050) selects unless it says `selected = false`.
+pub(super) const PLAYED_TARGET: &str = "target";
+
+/// REF-020A (Q-2349): in a played start, the `target` placement leaving `selected` out takes true, when it is a
+/// monster, an npc or a player (the kinds that can be selected); a non-played start keeps every default false.
+pub(super) fn default_played_selection(placements: &mut [Placement]) {
+    for placement in placements.iter_mut().filter(|placement| {
+        placement.id == PLAYED_TARGET
+            && placement.selected.is_none()
+            && placement.kind != PlacementKind::Object
+    }) {
+        placement.selected = Some(true);
+    }
 }
 
 /// Q-2054 (REF-020A): what a placed monster drops at its death.
@@ -377,6 +407,8 @@ impl Placement {
             ("hp_fraction", self.hp_fraction.is_some()),
             ("mp_fraction", self.mp_fraction.is_some()),
             ("loot", self.loot.is_some()),
+            ("peaceful", self.peaceful),
+            ("selected", self.selected.is_some()),
         ]
         .into_iter()
         .find_map(|(key, given)| given.then_some(key))
@@ -440,6 +472,15 @@ impl Placement {
         if self.loot.is_some() && self.kind != PlacementKind::Monster {
             return Err(format!(
                 "{} placement {:?}: loot is taken only by a monster placement (Q-2054)",
+                self.kind.name(),
+                self.id
+            )
+            .into());
+        }
+        // TST-050: `peaceful` is a monster's.
+        if self.peaceful && self.kind != PlacementKind::Monster {
+            return Err(format!(
+                "{} placement {:?}: peaceful is taken only by a monster placement (TST-050)",
                 self.kind.name(),
                 self.id
             )
@@ -744,6 +785,10 @@ pub(super) enum Event {
         entity: Option<String>,
         hp: Option<String>,
     },
+    /// Q-2343: a `monster` placement leaves the world at `t` without dying: no death, reward or corpse.
+    Despawn {
+        entity: String,
+    },
     /// Q-1728: `amount` (a change) or `percent` (the experience bar's fill afterwards, as `experience_percent`).
     Experience {
         #[serde(alias = "delta")]
@@ -1035,6 +1080,7 @@ impl Event {
             Self::RemoteEmote { .. } => "remote_emote",
             Self::RemoteAttack { .. } => "remote_attack",
             Self::ReleaseNpc { .. } => "release_npc",
+            Self::Despawn { .. } => "despawn",
             Self::TradeRequest { .. } => "trade_request",
             Self::TradeOffer { .. } => "trade_offer",
             Self::TradeDecide { .. } => "trade_decide",
@@ -1202,7 +1248,9 @@ impl Event {
                     return Err("remote_turn heading must be finite".into());
                 }
             }
-            Self::ReleaseNpc { entity: id } | Self::RemoteEmote { entity: id, .. } => entity(id)?,
+            Self::ReleaseNpc { entity: id }
+            | Self::RemoteEmote { entity: id, .. }
+            | Self::Despawn { entity: id } => entity(id)?,
             Self::TradeRequest { from }
             | Self::TradeDecide { from }
             | Self::TradeCancel { from }
@@ -1282,6 +1330,19 @@ pub(super) fn validate_shout_lines(capture: &str, events: &[TimedEvent]) -> Resu
 }
 
 pub(super) fn validate(placements: &[Placement], events: &[TimedEvent], rate: f64) -> Result<()> {
+    // REF-020A (Q-2349): one placement at most starts selected.
+    let selected: Vec<&str> = placements
+        .iter()
+        .filter(|placement| placement.selected())
+        .map(|placement| placement.id.as_str())
+        .collect();
+    if selected.len() > 1 {
+        return Err(format!(
+            "placements {}: at most one placement is selected (REF-020A, Q-2349)",
+            selected.join(", ")
+        )
+        .into());
+    }
     let mut ids = BTreeSet::new();
     for placement in placements {
         placement.validate()?;
@@ -1326,6 +1387,18 @@ pub(super) fn validate(placements: &[Placement], events: &[TimedEvent], rate: f6
                 error.to_string()
             };
             return Err(format!("server_events entry {}: {message}", index + 1).into());
+        }
+        // Q-2343: only a placed monster is taken away.
+        if let Event::Despawn { entity } = &event.event
+            && !placements
+                .iter()
+                .any(|placement| placement.id == *entity && placement.kind == PlacementKind::Monster)
+        {
+            return Err(format!(
+                "server_events entry {}: despawn needs {entity:?} to be a monster placement (Q-2343)",
+                index + 1
+            )
+            .into());
         }
         // A party member's status is the character's, or a placed player's in the world.
         let member = match &event.event {
@@ -1896,6 +1969,73 @@ entity = "guard"
         }
     }
 
+    /// TST-050 (Q-2324): `peaceful` is a monster placement's key, refused on an npc or a player.
+    #[test]
+    fn tst_050_peaceful_is_a_monster_placement_key() {
+        let peaceful = |field: &str| {
+            let start = parse(&SCENARIO.replace("within = 2\n", &format!("within = 2\n{field}"))).unwrap();
+            start
+                .placements
+                .into_iter()
+                .find(|placement| placement.id == "mob")
+                .unwrap()
+                .peaceful
+        };
+        assert!(!peaceful(""));
+        assert!(peaceful("peaceful = true\n"));
+        for (anchor, kind, id) in [
+            ("hold = true\n", "npc", "guard"),
+            ("command_rank = 2\n", "player", "friend"),
+        ] {
+            let message = refusal(&SCENARIO.replace(anchor, &format!("{anchor}peaceful = true\n")));
+            assert!(
+                message.contains(&format!(
+                    "{kind} placement \"{id}\": peaceful is taken only by a monster placement (TST-050)"
+                )),
+                "{kind}: {message}"
+            );
+        }
+    }
+
+    /// REF-020A (Q-2349): `selected` is taken by a monster, an npc or a player; outside a played start a `target`
+    /// placement keeps the default false, so existing captures do not change.
+    #[test]
+    fn ref_020a_selected_is_a_monster_npc_or_player_key() {
+        let placement = "[[placements]]\nid = \"target\"\nkind = \"monster\"\ntemplate = 2\nahead = 1\n";
+        let with = |extra: &str| {
+            SCENARIO.replacen(
+                "[[server_events]]",
+                &format!("{placement}{extra}\n[[server_events]]"),
+                1,
+            )
+        };
+        let selected = |scenario: &str| {
+            parse(scenario)
+                .unwrap()
+                .placements
+                .into_iter()
+                .filter(Placement::selected)
+                .map(|placement| placement.id)
+                .collect::<Vec<_>>()
+        };
+        assert!(selected(&with("")).is_empty(), "not a played start");
+        assert_eq!(selected(&with("selected = true")), ["target"]);
+        assert!(selected(&with("selected = false")).is_empty());
+        for (anchor, id) in [("hold = true\n", "guard"), ("command_rank = 2\n", "friend")] {
+            assert_eq!(
+                selected(&SCENARIO.replace(anchor, &format!("{anchor}selected = true\n"))),
+                [id]
+            );
+        }
+        let message =
+            refusal(&with("selected = true").replace("hold = true\n", "hold = true\nselected = true\n"));
+        assert!(
+            message
+                .contains("placements guard, target: at most one placement is selected (REF-020A, Q-2349)"),
+            "{message}"
+        );
+    }
+
     /// Q-1731: a monster placement needs a template, and (as before) a position.
     #[test]
     fn q1731_monster_without_a_template_is_refused() {
@@ -1988,6 +2128,34 @@ entity = "guard"
                 Event::NoticeTop { text: read, kind: Some(kind), from: None } if read == text && kind == "war"),);
         let message = refusal(&SCENARIO.replace("text = \"A notice\"", "text = \"A notice\"\nkind = \" \""));
         assert!(message.contains("notice_top.kind"), "{message}");
+    }
+
+    /// Q-2343 (TST-052): `despawn` takes a `monster` placement away at its `t`; any other placement is refused.
+    #[test]
+    fn tst_050_q2343_despawn_takes_a_monster_placement() {
+        let despawn = |entity: &str| {
+            format!("{SCENARIO}\n[[server_events]]\nt = 4\nevent = \"despawn\"\nentity = \"{entity}\"\n")
+        };
+        let start = parse(&despawn("mob")).unwrap();
+        assert!(
+            start.server_events.iter().any(|timed| timed.t == 4.0
+                && matches!(&timed.event, Event::Despawn { entity } if entity == "mob"))
+        );
+        for (entity, expected) in [
+            (
+                "guard",
+                "despawn needs \"guard\" to be a monster placement (Q-2343)",
+            ),
+            ("friend", "despawn needs \"friend\" to be a monster placement"),
+            (
+                "character",
+                "despawn needs \"character\" to be a monster placement",
+            ),
+            ("ghost", "unknown placement \"ghost\""),
+        ] {
+            let message = refusal(&despawn(entity));
+            assert!(message.contains(expected), "{entity}: {message}");
+        }
     }
 
     /// Q-2305: `die` takes an optional `hp = "kept"`, for the character's own death only; any other value is refused
@@ -2469,6 +2637,7 @@ entity = "guard"
                 ("hp_fraction", "hp_fraction = 0.5"),
                 ("mp_fraction", "mp_fraction = 0.5"),
                 ("loot", "loot = \"none\""),
+                ("peaceful", "peaceful = true"),
             ]
             .map(|(key, line)| {
                 (

@@ -395,6 +395,39 @@ pub(super) fn update(bot: &mut Bot, quest: u32) -> impl Future<Output = QuestUpd
     })
 }
 
+/// The GM command `line`, which must succeed, and the `QuestUpdate` of `quest` it causes, read
+/// in whichever order they arrive.
+///
+/// The two come from different tasks: the session sends the `GmResult` once the zone has
+/// answered the command, and the zone sends a readiness update (NQS-046) from its transfer loop
+/// once the save that the command started has committed (NQS-024, NQS-121). Nothing orders one
+/// before the other, and under load the update can be queued first; a reply wait that skips
+/// other messages ([`gm`]) would then drop it.
+#[track_caller]
+pub(super) fn gm_update<'a>(
+    bot: &'a mut Bot,
+    line: &str,
+    quest: u32,
+) -> impl Future<Output = QuestUpdate> + 'a {
+    bot.gm_command(line).unwrap();
+    let line = line.to_owned();
+    let mut replied = false;
+    let mut found = None;
+    recv(bot, move |message| {
+        match message {
+            ServerMessage::GmResult(result) => {
+                assert!(result.ok, "{line}: {result:?}");
+                replied = true;
+            }
+            ServerMessage::QuestUpdate(update) if update.record.quest == quest && found.is_none() => {
+                found = Some(update);
+            }
+            _ => {}
+        }
+        if replied { found.take() } else { None }
+    })
+}
+
 pub(super) async fn dialog(bot: &mut Bot, npc: Option<EntityId>) -> NpcDialog {
     if let Some(npc) = npc {
         bot.interact(npc).unwrap();
@@ -419,8 +452,10 @@ pub(super) fn accept(bot: &Bot, token: u32, choice: u8, pick: Option<u8>) {
     bot.npc_answer(NpcAnswer { token, choice, pick }).unwrap();
 }
 
-/// Readiness changes from an inventory change are saved and sent on the zone's ticks: two ticks
-/// around the save.
+/// Two ticks around a storage round trip. A readiness update (NQS-046) does not wait for them:
+/// the zone starts its save when the request that changed the inventory ends and sends the
+/// update once the save commits (NQS-024), between ticks, so it can arrive before a reply the
+/// session sends for that request ([`gm_update`]).
 pub(super) async fn settle(world: &World) {
     world.tick(1).await.unwrap();
     world.storage().list_accounts().unwrap().await.unwrap();
@@ -830,9 +865,7 @@ async fn nqs_046_047_048_052_requirements_hand_in_and_quest_dialogues() {
     let monster = entry.npcs().find(|npc| npc.template == 18).unwrap().id;
     let active = dialog(&mut sage, Some(giver)).await;
     assert_eq!((active.text.as_str(), active.choices.len()), ("test.active", 0));
-    gm(&mut sage, "give 501 2").await;
-    settle(&world).await;
-    let ready = update(&mut sage, 41).await;
+    let ready = gm_update(&mut sage, "give 501 2", 41).await;
     assert_eq!(
         (ready.reason, ready.record.status),
         (QuestUpdateReason::Ready, QuestStatus::Ready)
@@ -886,9 +919,10 @@ async fn nqs_046_047_048_052_requirements_hand_in_and_quest_dialogues() {
     // Within the second: answered `ok` without work.
     request(&sage, 12, 41, QuestAction::Check, None, None);
     result(&mut sage, Some(12), QuestCode::Ok).await;
-    gm(&mut sage, "give 501 1").await;
-    settle(&world).await;
-    assert_eq!(update(&mut sage, 41).await.reason, QuestUpdateReason::Ready);
+    assert_eq!(
+        gm_update(&mut sage, "give 501 1", 41).await.reason,
+        QuestUpdateReason::Ready
+    );
     request(&sage, 13, 41, QuestAction::Complete, Some(monster), Some(2));
     result(&mut sage, Some(13), QuestCode::TooFar).await;
 
@@ -2211,9 +2245,10 @@ async fn t_msg_52_each_quest_request_gets_one_result_with_its_seq_after_its_upda
     );
 
     // 41 made ready: a refused pick, then the completion with every update of the note.
-    gm(bot, "give 501 2").await;
-    settle(&world).await;
-    assert_eq!(update(bot, 41).await.reason, QuestUpdateReason::Ready);
+    assert_eq!(
+        gm_update(bot, "give 501 2", 41).await.reason,
+        QuestUpdateReason::Ready
+    );
     let session = dialog(bot, Some(giver)).await;
     assert_eq!(session.style, DialogStyle::ViewerPick);
     let before = world.saved(id).await;
@@ -2724,9 +2759,10 @@ async fn nqs_024_046_a_looted_quest_item_sends_ready_the_tick_after_the_pickup()
     };
     let id = seed_player(&world, "QuestLooter", 11, BTreeMap::from([(41, record)])).await;
     let (mut looter, _, _) = world.join("QuestLooter", id).await;
-    gm(&mut looter, "give 501 2").await;
-    settle(&world).await;
-    assert_eq!(update(&mut looter, 41).await.reason, QuestUpdateReason::Ready);
+    assert_eq!(
+        gm_update(&mut looter, "give 501 2", 41).await.reason,
+        QuestUpdateReason::Ready
+    );
     // The taken item stacks back onto the same slot, so the slot is read once.
     looter.request_inventory().unwrap();
     let slot = recv(&mut looter, |message| match message {

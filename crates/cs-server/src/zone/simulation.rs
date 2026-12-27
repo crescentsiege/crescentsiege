@@ -17,7 +17,7 @@ use crate::world::{
 };
 
 use super::rules_provider::ZoneRulesProvider;
-use super::{Placement, ZoneError, ZoneHandle, ground, helper, movement, npc, respawn};
+use super::{Destination, Placement, ZoneError, ZoneHandle, ground, helper, movement, npc, respawn};
 
 #[derive(Debug)]
 pub(crate) struct Simulation {
@@ -1085,7 +1085,7 @@ pub(super) struct LiveSession {
     phase: Phase,
     pub(super) gm: GmState,
     whispers: VecDeque<ChatReceive>,
-    summon: Option<Placement>,
+    summon: Option<Destination>,
     pub(super) last_death: Option<super::respawn::LastDeath>,
     pub(super) next_town_return: Option<tokio::time::Instant>,
     pub(super) next_recommend: Option<tokio::time::Instant>,
@@ -1112,7 +1112,7 @@ impl LiveSession {
     }
 
     /// Call after sending ZoneEntered, while still holding the phase lock.
-    pub(super) fn entered(&mut self, zone: ZoneId, output: &SessionOutput) -> Option<Placement> {
+    pub(super) fn entered(&mut self, zone: ZoneId, output: &SessionOutput) -> Option<Destination> {
         self.phase = Phase::Resident(zone);
         for line in self.whispers.drain(..) {
             if !output.send(Role::World, ServerMessage::ChatReceive(line)) {
@@ -1417,11 +1417,21 @@ impl ZoneSession {
 
     /// Defer a summon until ZoneReady. A newer summon supersedes the previous destination.
     pub(crate) fn summon_after_loading(&self, placement: Placement) -> bool {
+        self.defer_until_loaded(Destination::At(placement))
+    }
+
+    /// Defer a move to `zone`'s arrival point for the character's nation until ZoneReady; the zone
+    /// it enters then finds the point (Q-2335). Supersedes a deferred summon as a newer one does.
+    pub(crate) fn arrive_after_loading(&self, zone: ZoneId) -> bool {
+        self.defer_until_loaded(Destination::Arrival(zone))
+    }
+
+    fn defer_until_loaded(&self, destination: Destination) -> bool {
         let mut live = self.live();
         if !matches!(live.phase, Phase::Loading) {
             return false;
         }
-        live.summon = Some(placement);
+        live.summon = Some(destination);
         true
     }
 

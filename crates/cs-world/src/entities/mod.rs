@@ -1152,6 +1152,15 @@ impl EntityStore {
         }
     }
 
+    /// INP-093 (Q-2330): `mode`, a moving state the own player's movement set and took back to `stopped` in this frame
+    /// (a held key's command against an obstacle), or `None`. The own entity's next animation update starts that
+    /// moving base action and then the stopped one (ANI-002), so the figure shows the moving clip's first frame.
+    pub fn pass_own_movement(&mut self, mode: Option<Mode>) {
+        if let Some(record) = self.own.and_then(|id| self.records.get_mut(&id)) {
+            record.anim.passed_moving = mode;
+        }
+    }
+
     pub fn update_state(&mut self, id: EntityId, bits: u32, hp: u8, now: f64) -> Result<(), InvalidEntity> {
         let duration = self.settings.hidden_fade;
         let protected = self.settings.protected_flicker;

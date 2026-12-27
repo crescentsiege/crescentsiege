@@ -377,4 +377,97 @@ mod tests {
             }
         );
     }
+
+    /// INP-020, INP-032 (crescentsiege#158): a key pressed and released between two frames is pressed, and down, on
+    /// the frame that samples it and released on the next: its press action acts once and a held action for that
+    /// frame. A key let go and pressed again between two frames is released on one frame and pressed on the next.
+    #[test]
+    fn inp_020_a_key_tapped_between_two_frames_is_pressed_then_released() {
+        use crate::input::keys::KeyState;
+        let profile = Profile::defaults(&profile_schema().unwrap(), &engine_tables().unwrap());
+        let bindings = Bindings::new(&profile);
+        let mut keys = KeyStates::default();
+        let open = ActionContext {
+            world_handlers: true,
+            ..ActionContext::default()
+        };
+        let none = MovementKeys::default();
+        let taps = [KeyCode::KeyR, KeyCode::Digit1, KeyCode::KeyW];
+        let events: Vec<_> = taps
+            .iter()
+            .flat_map(|&code| {
+                [
+                    (code, true, KeyRoute::Unhandled),
+                    (code, false, KeyRoute::Unhandled),
+                ]
+            })
+            .collect();
+        keys.sample(&frame(&events));
+        for code in taps {
+            assert_eq!(
+                keys.code(code),
+                KeyState {
+                    down: true,
+                    pressed: true,
+                    released: false
+                },
+                "{code:?} on the frame that samples it"
+            );
+        }
+        let actions = bindings.actions(&keys, open);
+        for action in ["auto_attack", "hotkey:1", "move_forward"] {
+            assert!(
+                actions.iter().any(|name| name == action),
+                "{action} in {actions:?}"
+            );
+        }
+        assert_eq!(
+            bindings.movement_keys(&keys, open),
+            MovementKeys {
+                forward: true,
+                ..none
+            }
+        );
+        keys.sample(&frame(&[]));
+        for code in taps {
+            assert_eq!(
+                keys.code(code),
+                KeyState {
+                    down: false,
+                    pressed: false,
+                    released: true
+                },
+                "{code:?} on the next frame"
+            );
+        }
+        assert!(bindings.actions(&keys, open).is_empty());
+        assert_eq!(bindings.movement_keys(&keys, open), none);
+        keys.sample(&frame(&[]));
+        assert_eq!(keys.code(KeyCode::KeyR), KeyState::default());
+        // Held, then let go and pressed again between two frames.
+        keys.sample(&frame(&[(KeyCode::KeyR, true, KeyRoute::Unhandled)]));
+        keys.sample(&frame(&[
+            (KeyCode::KeyR, false, KeyRoute::Unhandled),
+            (KeyCode::KeyR, true, KeyRoute::Unhandled),
+        ]));
+        assert_eq!(
+            keys.code(KeyCode::KeyR),
+            KeyState {
+                down: false,
+                pressed: false,
+                released: true
+            }
+        );
+        assert!(bindings.actions(&keys, open).is_empty());
+        keys.sample(&frame(&[]));
+        assert_eq!(
+            keys.code(KeyCode::KeyR),
+            KeyState {
+                down: true,
+                pressed: true,
+                released: false
+            }
+        );
+        assert_eq!(bindings.actions(&keys, open), ["auto_attack"]);
+    }
 }

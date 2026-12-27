@@ -66,6 +66,8 @@ struct Cast {
     prepared: bool,
     cast_effect_started: bool,
     movement_stopped: bool,
+    /// INP-085, SKC-057 (Q-2337): an own cast whose cast time is 0: it sends no stop and drops no run-up.
+    instant: bool,
     overlay: Option<u64>,
     cast_overlay: Option<u64>,
     melee_target: Option<EntityId>,
@@ -111,6 +113,25 @@ impl Casts {
                 && cast.main
                 && (cast.locks_input() || cast.action_locked(store, profile))
         })
+    }
+
+    /// INP-085, SKC-057 (Q-2337): with `skills.busy_through_action`, every own main cast that holds the cast lock is an
+    /// instant one (cast time 0): a run-up already under way goes on through it, INP-084 steering it; a new one does
+    /// not start while it holds the lock.
+    pub(crate) fn instant_main_lock(&self, store: &EntityStore, profile: &Profile) -> bool {
+        let own = store.own();
+        let holding: Vec<&Cast> = self
+            .active
+            .values()
+            .filter(|cast| {
+                Some(cast.caster) == own
+                    && cast.main
+                    && (cast.locks_input() || cast.action_locked(store, profile))
+            })
+            .collect();
+        profile.bool("skills.busy_through_action") == Some(true)
+            && !holding.is_empty()
+            && holding.iter().all(|cast| cast.instant)
     }
 
     /// The main casts' presentation lock: tells the store which casters are casting (ENT-062) and returns whether
@@ -336,6 +357,7 @@ impl FrontRuntime {
             seq: Some(seq),
             main,
             predicted: predict && main,
+            instant: cast_time <= 0.0,
             fire_fraction,
             expires: self.time.now + timeout,
             ..Cast::new()
@@ -610,6 +632,7 @@ impl FrontRuntime {
             return;
         }
         active.phase = Phase::Prepare;
+        active.instant &= cast_time <= 0.0;
         let now = self.time.now;
         if active.predicted {
             let start = *active.started_at.get_or_insert(now);
@@ -809,10 +832,11 @@ impl FrontRuntime {
         let npc = caster.kind != Kind::Player;
         let caster_id = caster.id;
         let own = world.store.own() == Some(caster_id);
-        // SKC-050, SKC-057 (Q-2289): with `busy_through_action` the own main cast stops no movement: its action plays
-        // on the whole body while the player moves, and the player's commands end it.
+        // ENT-050, SKC-050, SKC-057 (Q-2289, Q-2334, Q-2337): with `busy_through_action` a character's main cast stops
+        // no movement: its `cast_action` or `release_action` plays on the whole body while the character moves, and
+        // the next change of its movement state ends it.
         let keeps_moving =
-            own && active.main && self.content.profile.bool("skills.busy_through_action") == Some(true);
+            active.main && self.content.profile.bool("skills.busy_through_action") == Some(true);
         let action = skill
             .name(if release { "release_action" } else { "cast_action" })
             .map(str::to_owned);
@@ -1158,6 +1182,7 @@ impl Cast {
             prepared: false,
             cast_effect_started: false,
             movement_stopped: false,
+            instant: false,
             overlay: None,
             cast_overlay: None,
             melee_target: None,

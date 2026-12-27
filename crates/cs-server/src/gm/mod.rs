@@ -577,18 +577,12 @@ async fn execute(
             format!("summoned {}", target.name())
         }
         Command::Zone(id) => {
-            let map = map(ctx, id)?;
-            let start = &map.server.data.start;
-            place(
-                zone,
-                caller,
-                Placement {
-                    zone: id,
-                    position: start.position,
-                    heading: start.heading,
-                },
-            )
-            .await?;
+            // GM-002, ZON-101 (Q-2335): the zone's arrival point for the caller's nation, else its
+            // start, found by the caller's zone from the destination's data.
+            map(ctx, id)?;
+            zone.place_at_arrival(caller.char_id, id)
+                .await
+                .map_err(|error| error.to_string())?;
             format!("entered zone {id}")
         }
         Command::Spawn(template, count) => {

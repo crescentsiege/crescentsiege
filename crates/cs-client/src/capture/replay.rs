@@ -561,8 +561,8 @@ actions = [
     }
 
     /// REF-018 (Q-1710): `key NAME hold N` presses in one frame and releases N frames later, so a binding sampled
-    /// once per frame sees the press; `key NAME` keeps its press and release in one frame, which such a binding
-    /// does not see.
+    /// once per frame sees the press; `key NAME` keeps its press and release in one frame, which such a binding sees
+    /// as a press on that frame and a release on the next (INP-020).
     #[test]
     fn ref_018_capture_key_hold_releases_n_frames_later_so_frame_bindings_fire() {
         use ButtonState::{Pressed, Released};
@@ -627,6 +627,6 @@ actions = [
             actions
         };
         assert_eq!(fired("key Digit1 hold 2"), ["hotkey:1"]);
-        assert!(fired("key Digit1").is_empty());
+        assert_eq!(fired("key Digit1"), ["hotkey:1"]);
     }
 }

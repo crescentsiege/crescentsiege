@@ -21,6 +21,12 @@ use crate::{
 
 use super::camera::{Anchor, FollowCamera};
 
+/// `controls.marker_feet_time`: how long the feet marker stays (INP-083, INP-093), and a move marker after the stop
+/// (INP-081, Q-2339).
+fn marker_feet_time(profile: &Profile) -> f64 {
+    profile.float("controls.marker_feet_time").unwrap_or(2.0)
+}
+
 /// State that persists for the character's current world session.
 #[derive(Debug)]
 pub struct WorldControls {
@@ -41,6 +47,14 @@ pub struct WorldControls {
     /// INP-093 (Q-2330): the last frame's movement was blocked, so a key still held gives its command again even
     /// while the own main cast holds the keys (SKC-057).
     blocked_step: bool,
+    /// INP-093, ANI-002 (Q-2330): the moving state this frame's command set and its blocked start took back to
+    /// `stopped`; the own figure starts both base actions (see `passed_moving`).
+    passed_moving: Option<Mode>,
+    /// INP-093 (Q-2334): when the feet marker of the blocked steps in a row goes; `None` after an unblocked frame.
+    blocked_marker: Option<f64>,
+    /// INP-081, INP-093 (Q-2339): the move marker shown, and the serial of the last one shown.
+    marker: Option<ShownMarker>,
+    marker_serial: u32,
     /// The left button was pressed in the world, a press INP-040 ignored included, and is still
     /// held (INP-082, Q-1573).
     left_hold: bool,
@@ -97,10 +111,13 @@ pub struct FrameResult {
     /// The player's movement command of this frame (INP-076 to INP-082), when one was given: SKC-057's end of the
     /// own skill action and ENT-060's own swings follow it (Q-2289).
     pub movement: Option<MovementCommand>,
-    /// SKC-057 (Q-2289, Q-2330): the movement state changed in this frame's movement: by a movement command, by a
-    /// command whose start was blocked (against an obstacle a held key's command sets the moving state and its blocked
-    /// step stops it again on every frame, INP-093), or by the step's own stop (a blocked step, the arrival at a
-    /// click-to-move destination). Following and `toggle_run` are none of these.
+    /// SKC-057 (Q-2289, Q-2330, Q-2334): the movement state changed in this frame's movement, whatever the cause: by a
+    /// movement command, by a command whose start was blocked (against an obstacle a held key's command sets the
+    /// moving state and its blocked step stops it again on every frame, INP-093), by the step's own stop (a blocked
+    /// step, the arrival at a click-to-move destination, a stun), by following (its start, its reach) or by
+    /// `toggle_run` between walking and running. A stop made before the movement (a run-up given up because a main
+    /// cast with a cast time holds the lock, INP-085, Q-2337) is none of these; a run-up that goes on through an own
+    /// instant cast reports its arrival.
     pub movement_changed: bool,
 }
 
@@ -118,6 +135,15 @@ pub struct MovementCommand {
 pub struct MoveMarker {
     pub position: Vec3,
     pub duration: Option<f64>,
+}
+
+/// The move marker on show (INP-081, INP-083, INP-093): each shown marker has its own serial, and goes at `until`;
+/// `None` while the player still runs to it (Q-2339).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShownMarker {
+    pub serial: u32,
+    pub position: Vec3,
+    pub until: Option<f64>,
 }
 
 impl FrameResult {
@@ -158,6 +184,10 @@ impl WorldControls {
             reports: Reports::new(entry, now),
             previous_keys: [false; 2],
             blocked_step: false,
+            passed_moving: None,
+            blocked_marker: None,
+            marker: None,
+            marker_serial: 0,
             left_hold: false,
             last_click: None,
             left_started: false,
@@ -462,14 +492,25 @@ impl WorldControls {
     }
 
     pub(crate) fn attack_locked(&self) -> bool {
+        self.attack_locked_but_casting() || self.mover.locks.casting
+    }
+
+    /// The locks of [`Self::attack_locked`] other than the own main cast's.
+    pub(crate) fn attack_locked_but_casting(&self) -> bool {
         let locks = self.mover.locks;
         locks.dead
             || locks.stunned
             || locks.awaiting_placement
             || locks.merchant
-            || locks.casting
             || self.mover.sitting
             || self.mover.form.disables("auto_attack")
+    }
+
+    /// The target of the run-up (INP-085) under way, if any.
+    pub(crate) fn chasing(&self) -> Option<EntityId> {
+        self.follow
+            .filter(|follow| follow.chase)
+            .map(|follow| follow.target)
     }
 
     pub(crate) fn face(&mut self, position: Vec3) {
@@ -617,6 +658,7 @@ impl WorldControls {
         gm: bool,
     ) -> FrameResult {
         let mut result = FrameResult::default();
+        self.passed_moving = None;
         if std::mem::take(&mut self.clear_target) {
             result.messages.push(ClientMessage::Target { target: None });
         }
@@ -630,6 +672,8 @@ impl WorldControls {
         if self.corrected_at == Some(frame.now) {
             return result;
         }
+        // SKC-057 (Q-2334): the movement state this frame's movement starts from; any change of it counts.
+        let state = self.mover.mode;
         if self.mover.locks.stunned || self.mover.locks.dead {
             self.follow = None;
             result.cancel_auto_attack = true;
@@ -743,11 +787,19 @@ impl WorldControls {
             // INP-093: the blocked stop also ends a follow (Q-1593).
             self.follow = None;
         }
-        if advanced.blocked && self.camera.click_to_move(profile) {
-            result.marker = Some(MoveMarker {
-                position: self.mover.position,
-                duration: Some(profile.float("controls.marker_feet_time").unwrap_or(2.0)),
-            });
+        // INP-093 (Q-2334): the feet marker shows on the blocked stop; the next blocked frames (a held key's blocked
+        // commands) do not restart it, but once it has gone a step still blocked shows it again at once.
+        if (outcome.blocked || advanced.blocked) && self.camera.click_to_move(profile) {
+            if self.blocked_marker.is_none_or(|until| frame.now >= until) {
+                let duration = marker_feet_time(profile);
+                result.marker = Some(MoveMarker {
+                    position: self.mover.position,
+                    duration: Some(duration),
+                });
+                self.blocked_marker = Some(frame.now + duration);
+            }
+        } else {
+            self.blocked_marker = None;
         }
         if !advanced.blocked
             && self.mover.mode != Mode::Stopped
@@ -785,7 +837,50 @@ impl WorldControls {
                 &mut result.messages,
             );
         }
+        // SKC-057 (Q-2334): every cause of a change counts: a follow's start and its reach, a stun's stop and
+        // `toggle_run` between walking and running as well as the commands and stops above. Following or a click that
+        // leaves a moving player moving changes nothing.
+        result.movement_changed |= self.mover.mode != state;
+        self.passed_moving = outcome.blocked_mode.filter(|_| self.mover.mode == Mode::Stopped);
         result
+    }
+
+    /// INP-093, ANI-002 (Q-2330): the moving state (`run`, `walk` or `back`) that this frame's movement command set and
+    /// its blocked start took back to `stopped`, as a held key does against an obstacle on every frame; `None` in any
+    /// other frame. Both changes start their base action, so the own figure shows that moving clip's first frame.
+    pub fn passed_moving(&self) -> Option<Mode> {
+        self.passed_moving
+    }
+
+    /// INP-081, INP-083, INP-093 (Q-2339): the frame's move marker, if any, replaces the one shown, and a shown marker
+    /// whose time is up at `now` goes. A marker shown while the player runs to it (a click-to-move destination) stays
+    /// until the player has stopped, by arriving or any other stop, and then for `controls.marker_feet_time`.
+    pub fn show_marker(&mut self, profile: &Profile, marker: Option<MoveMarker>, now: f64) {
+        if self
+            .marker
+            .is_some_and(|shown| shown.until.is_some_and(|until| now >= until))
+        {
+            self.marker = None;
+        }
+        if let Some(marker) = marker {
+            self.marker_serial = self.marker_serial.wrapping_add(1);
+            self.marker = Some(ShownMarker {
+                serial: self.marker_serial,
+                position: marker.position,
+                until: marker.duration.map(|duration| now + duration),
+            });
+        }
+        if let Some(shown) = &mut self.marker
+            && shown.until.is_none()
+            && self.mover.mode == Mode::Stopped
+        {
+            shown.until = Some(now + marker_feet_time(profile));
+        }
+    }
+
+    /// The move marker on show (see `show_marker`).
+    pub fn marker(&self) -> Option<ShownMarker> {
+        self.marker
     }
 
     /// SKC-057 (Q-2289): while the own main cast counts as casting under `skills.busy_through_action` (SKC-050), a
@@ -2522,6 +2617,68 @@ mod tests {
             frame_time(2),
         );
         assert!(!controls.mover.running, "T turned run mode off during the cast");
+    }
+
+    /// SKC-057 (Q-2334): every change of the movement state in a frame's movement is reported, whatever its cause: a
+    /// follow's start from standing, `toggle_run` between running and walking, the follow's reach and a stun's stop.
+    /// Following on, and `toggle_run` or a held key's frames that leave the state as it was, report none.
+    #[test]
+    fn q2334_every_change_of_the_movement_state_is_reported() {
+        let (profile, mut controls) = setup();
+        let world = Ground(Some(4.70));
+        let idle = RoutedInput::default();
+        let toggle = movement(NONE, &["toggle_run"], false);
+        let mut frame = 0;
+        let mut next = |controls: &mut WorldControls, input: &RoutedInput| {
+            frame += 1;
+            let result = step(controls, &world, &profile, input, frame_time(frame));
+            (result.movement_changed, controls.mover.mode)
+        };
+        assert_eq!(next(&mut controls, &idle), (false, Mode::Stopped));
+        assert!(controls.mover.running);
+        controls.set_follow_positions([(2, Vec3::new(2.0, 4.70, 13.0))].into_iter());
+        controls.follow(2, 0.5);
+        assert_eq!(
+            next(&mut controls, &idle),
+            (true, Mode::Run),
+            "the follow's start"
+        );
+        assert_eq!(next(&mut controls, &idle), (false, Mode::Run), "following on");
+        assert_eq!(
+            next(&mut controls, &toggle),
+            (true, Mode::Walk),
+            "running to walking"
+        );
+        assert_eq!(
+            next(&mut controls, &idle),
+            (false, Mode::Walk),
+            "following on, walking"
+        );
+        let here = controls.mover.position;
+        controls.set_follow_positions([(2, here)].into_iter());
+        assert_eq!(
+            next(&mut controls, &idle),
+            (true, Mode::Stopped),
+            "the follow's reach"
+        );
+        assert_eq!(
+            next(&mut controls, &toggle),
+            (false, Mode::Stopped),
+            "toggle_run standing"
+        );
+        assert!(controls.mover.running);
+        assert_eq!(next(&mut controls, &movement(W, &[], false)), (true, Mode::Run));
+        assert_eq!(
+            next(&mut controls, &movement(W, &[], false)),
+            (false, Mode::Run),
+            "held"
+        );
+        controls.mover.locks.stunned = true;
+        assert_eq!(
+            next(&mut controls, &movement(W, &[], false)),
+            (true, Mode::Stopped),
+            "the stun's stop"
+        );
     }
 
     /// SKC-057, ENT-060 (Q-2289): each frame reports the player's movement command and whether it changed the

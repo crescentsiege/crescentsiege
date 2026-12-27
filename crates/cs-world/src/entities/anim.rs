@@ -459,7 +459,7 @@ pub(super) struct Request {
     repeat: bool,
     pub skill_timing: Option<(f64, Option<f32>)>,
     melee_target: Option<super::EntityId>,
-    /// SKC-057 (Q-2289): the own main skill action that stops no movement
+    /// ENT-050, SKC-057 (Q-2289, Q-2334): a main cast's skill action that stops no movement
     /// ([`super::EntityStore::play_moving_skill_action`]).
     keeps_moving: bool,
 }
@@ -507,9 +507,11 @@ pub(super) struct Overlay {
     pub hit: bool,
     pub upper: bool,
     while_moving: bool,
-    /// SKC-057 (Q-2289): a skill action started on the main controller while moving, which neither moving on nor a
-    /// stop ends.
-    through_moving: bool,
+    /// ENT-050, SKC-057 (Q-2289, Q-2334): a skill action started on the main controller while moving, with the
+    /// displayed movement state it started in. Moving on in that state does not end it; for a remote character the
+    /// next change of the state (stopped, walking, running, walking back), whatever its cause, does. The own entity's
+    /// is ended by the client (SKC-057).
+    through_moving: Option<Mode>,
     started: bool,
     /// ENT-060 (Q-2292): the time a reaction on the own entity started; a movement command on that frame does not
     /// replace it.
@@ -544,6 +546,10 @@ pub(super) struct State {
     base_last_judged_loop: u64,
     base_ended: bool,
     pub judge_base: bool,
+    /// INP-093, ANI-002 (Q-2330): the moving state the own player's movement set and took back in its last frame (a
+    /// held key's command against an obstacle); the next update starts its moving base action before the stopped
+    /// one.
+    pub passed_moving: Option<Mode>,
     main_casting: bool,
     skill_strike_hit: Option<u64>,
     main_overlay_played: bool,
@@ -708,11 +714,15 @@ impl super::EntityStore {
         self.start_skill_action(id, action, fallback, duration, now, false)
     }
 
-    /// SKC-050, SKC-057 (Q-2289): the own main cast's action under `skills.busy_through_action`, which stops no
-    /// movement. Started while the entity moves, with no upper-body row or range to play it on (ENT-050), it plays on
-    /// the main controller, the whole body, while the entity keeps moving; moving on does not end it, and neither
-    /// does a stop: the player's commands that change the movement state end it (SKC-057). Otherwise as
-    /// [`Self::play_skill_action`].
+    /// ENT-050, SKC-050, SKC-057 (Q-2289, Q-2334): a character's main cast's action under
+    /// `skills.busy_through_action`, which stops no movement. Started while the character moves, with no upper-body
+    /// row or range to play it on, it plays on the main controller, the whole body, from its first frame while the
+    /// character keeps moving; moving on in the displayed movement state it started in does not end it. For a remote
+    /// character the next change of that state (stopped, walking, running, walking back) ends it, whatever its cause,
+    /// when its clip has not ended first; a character already moving when it starts has made no change. The own
+    /// entity's is not ended by a change of its displayed state: the client ends it, with the main cast, at the change
+    /// in the player's movement, which may change the state twice in a frame (INP-093), and not at a stop the cast
+    /// itself makes (SKC-057). Otherwise as [`Self::play_skill_action`].
     pub fn play_moving_skill_action(
         &mut self,
         id: super::EntityId,
@@ -955,16 +965,18 @@ impl Entity {
             && !whole_attack
             && choice.upper
             && self.anim.model.as_ref().is_some_and(|model| model.upper);
-        // SKC-057 (Q-2289): the own main skill action that stops no movement plays on the main controller instead.
+        // ENT-050, SKC-057 (Q-2289, Q-2334): a main cast's skill action that stops no movement plays on the main
+        // controller instead, until the displayed movement state it starts in changes.
         let whole_skill = moving && !upper && !whole_attack && request.keeps_moving;
         // ENT-050: an overlay that can play neither on the main controller nor on the upper body
         // while the character is moving is not started; another skill's action is no exception.
         if moving && !upper && !whole_attack && !whole_skill {
             return None;
         }
+        let state = self.motion.displayed.movement;
         let serial = self.start_overlay(request, choice, upper, whole_attack);
         if let Some(overlay) = &mut self.anim.overlay {
-            overlay.through_moving = whole_skill;
+            overlay.through_moving = whole_skill.then_some(state);
         }
         Some(serial)
     }
@@ -985,7 +997,7 @@ impl Entity {
             hit: false,
             upper,
             while_moving,
-            through_moving: false,
+            through_moving: None,
             started: false,
             struck_at: None,
         }
@@ -1155,14 +1167,21 @@ impl Entity {
                 );
             }
             self.anim.sitting = posture;
+            let state = self.motion.displayed.movement;
+            // INP-093 (Q-2330): a moving state set and taken back in the frame's movement is a start and a stop of the
+            // movement: both start their base action (ENT-051, ANI-002), the moving one first.
+            let passed = std::mem::take(&mut self.anim.passed_moving)
+                .filter(|mode| *mode != Mode::Stopped && !moving && self.life == Life::Alive);
             if self.anim.overlay.as_ref().is_some_and(|overlay| {
-                if overlay.through_moving {
-                    false
+                if let Some(started) = overlay.through_moving {
+                    // ENT-050 (Q-2334): the next change of the displayed movement state ends it, whatever its cause.
+                    // The own player's is ended by the client at the change in its movement (SKC-057).
+                    !frame.own && state != started
                 } else if overlay.while_moving {
                     !moving
                 } else {
                     // ENT-050: starting to move ends an overlay on the main controller.
-                    moving && !overlay.upper
+                    (moving || passed.is_some()) && !overlay.upper
                 }
             }) {
                 self.anim.overlay = None;
@@ -1193,6 +1212,16 @@ impl Entity {
             // Q-2029 (REF-033): a pinned idle is looked up as its pinned clip, with no draw and no redraw at its loops.
             let mut pinned = None;
             if !main_overlay {
+                if let Some(mode) = passed {
+                    let name = mode.action();
+                    if let Some(choice) =
+                        bindings.lookup(&mut self.anim, kind, &Request::named(name), Fallback::Base)
+                    {
+                        runtime.start_base(choice.clip, options(choice, reset, false, false))?;
+                        // The stopped base action below then starts from this clip's first frame.
+                        self.anim.base = Some((name, choice));
+                    }
+                }
                 let name = self.base_action(frame, moving);
                 let pin = self.anim.idle_pin.filter(|_| name == "idle");
                 let loop_count = runtime.main().loop_count;

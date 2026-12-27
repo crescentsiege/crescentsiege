@@ -774,6 +774,51 @@ async fn adopted_zone_npc_respawns_as_the_zone_own() {
     replay.server.shutdown().await.unwrap();
 }
 
+/// Q-2343 (REF-020A `despawn`): `despawn_npc_for_test` takes a live replay spawn out of the world
+/// with no death: viewers see it leave, and later hooks no longer find it. An adopted zone spawn
+/// is refused.
+#[tokio::test]
+async fn despawn_npc_for_test() {
+    let mut replay = Replay::with_zone_spawn().await;
+    let server = &replay.server;
+    let quarry = server
+        .spawn_npc_for_test(WORLD, 1, QUARRY, NPC_POSITION, NPC_HEADING, true)
+        .await
+        .unwrap();
+    let (adopted, _, _) = server
+        .adopt_zone_npc_for_test(WORLD, 1, ZONE_TEMPLATE)
+        .await
+        .unwrap();
+    for (zone, npc, kind) in [
+        (1, u32::MAX, ReplayHookErrorKind::NoEntity),
+        (1, replay.player.entity, ReplayHookErrorKind::NoEntity),
+        (1, adopted, ReplayHookErrorKind::NoEntity),
+        (2, quarry, ReplayHookErrorKind::NoEntity),
+        (99, quarry, ReplayHookErrorKind::ZoneUnavailable),
+    ] {
+        assert_eq!(failure(server.despawn_npc_for_test(WORLD, zone, npc).await), kind);
+    }
+    server.despawn_npc_for_test(WORLD, 1, quarry).await.unwrap();
+    let seen = receive_matching(&mut replay.watcher.bot, "the quarry leaving", |msg| {
+        matches!(msg, ServerMessage::EntityDespawn(despawn) if despawn.id == quarry)
+            || matches!(msg, ServerMessage::Death(death) if death.id == quarry)
+    })
+    .await;
+    assert!(
+        matches!(&seen, ServerMessage::EntityDespawn(despawn) if despawn.reason == EntityDespawnReason::Left),
+        "{seen:?}"
+    );
+    assert_eq!(
+        failure(server.despawn_npc_for_test(WORLD, 1, quarry).await),
+        ReplayHookErrorKind::NoEntity
+    );
+    assert_eq!(
+        failure(server.kill_npc_for_test(WORLD, 1, quarry, None).await),
+        ReplayHookErrorKind::NoEntity
+    );
+    replay.server.shutdown().await.unwrap();
+}
+
 /// REF-020A: `kill_npc_for_test` kills through the zone's death path. Viewers see the death with
 /// its killer, and the killer, as if it had dealt the last hit, gets the kill's experience and
 /// its quest credit. Without a killer nobody is credited.

@@ -663,7 +663,8 @@ pub struct PlaceholderWorld {
     target_marker: TargetMarker,
     aim_effects: crate::world::pick::AimEffects,
     skill_effects: crate::skills::cast::SkillEffects,
-    marker: Option<(u64, Option<f64>)>,
+    /// The move marker's effect in the scene and the serial of the marker it shows.
+    marker: Option<(u64, u32)>,
     hud_effects: HudEffects,
     war_markers: crate::m12::event_marks::MarkerEffects,
     stall_models: crate::m13::stall_display::StallModels,
@@ -1203,7 +1204,7 @@ impl PlaceholderWorld {
             scene: &self.scene,
             camera: &self.camera,
         };
-        let marker = front.step_world_with_picks(&world, &mut picks, size, Some(&self.camera));
+        front.step_world_with_picks(&world, &mut picks, size, Some(&self.camera));
         self.after_step(front, WorldStep::Player);
 
         // F6.2: the camera (INP-100 onward) from the own entity's position after F6.1, with shake (FXR-111). A
@@ -1297,20 +1298,23 @@ impl PlaceholderWorld {
             .step(front, &mut self.scene, &mut self.entities, assets, &self.camera);
         self.aim_effects
             .update(front.ground_aim(), dt, assets, &mut self.scene)?;
-        if let Some((serial, expires)) = self.marker
-            && (marker.is_some() || expires.is_some_and(|end| now >= end))
+        // INP-081, INP-093 (Q-2339): the scene shows the move marker the controls have on show.
+        let shown = front.world_controls().and_then(WorldControls::marker);
+        if let Some((effect, serial)) = self.marker
+            && shown.is_none_or(|shown| shown.serial != serial)
         {
-            self.scene.effects_mut().clear_ground_marker(serial);
+            self.scene.effects_mut().clear_ground_marker(effect);
             self.marker = None;
         }
-        if let Some(marker) = marker
+        if self.marker.is_none()
+            && let Some(shown) = shown
             && let Some(asset) = &self.marker_asset
         {
-            let serial = self
+            let effect = self
                 .scene
                 .effects_mut()
-                .place_ground_marker(asset, marker.position)?;
-            self.marker = Some((serial, marker.duration.map(|duration| now + duration)));
+                .place_ground_marker(asset, shown.position)?;
+            self.marker = Some((effect, shown.serial));
         }
         self.war_markers.advance(
             &front.war.marks,

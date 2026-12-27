@@ -175,6 +175,7 @@ pub(super) struct Options {
     per_day: u8,
     fortunes: Option<(&'static str, &'static str)>,
     items: Option<String>,
+    skills: Option<String>,
     equipment_slots: Option<String>,
 }
 
@@ -191,6 +192,7 @@ impl Options {
             per_day: 1,
             fortunes: None,
             items: None,
+            skills: None,
             equipment_slots: None,
         }
     }
@@ -210,6 +212,12 @@ impl Options {
     /// The `items` table in place of [`ITEMS`].
     pub(super) fn items(mut self, items: &str) -> Self {
         self.items = Some(items.to_owned());
+        self
+    }
+
+    /// The `skills` table in place of [`SKILLS`].
+    pub(super) fn skills(mut self, skills: &str) -> Self {
+        self.skills = Some(skills.to_owned());
         self
     }
 
@@ -301,7 +309,7 @@ cost=9
         .file("profile/world/item_extras.toml", &server)
         .file("tables/form_choices.toml", &forms)
         .file("tables/items.toml", options.items.as_deref().unwrap_or(ITEMS))
-        .file("tables/skills.toml", SKILLS)
+        .file("tables/skills.toml", options.skills.as_deref().unwrap_or(SKILLS))
         .file("tables/skill_effects.toml", EFFECTS)
         .file(
             "tables/fortunes.toml",
@@ -649,6 +657,37 @@ async fn ixs_001_002_choice_rows_are_filtered_ordered_truncated_and_replaced() {
         unreachable!()
     };
     assert_ne!(first.token, next.token);
+    f.end().await;
+}
+
+/// IXS-003, SKS-036: a chosen row's skill aimed at the ground is cast at the chooser's own
+/// position: its `SkillFire` carries that point.
+#[tokio::test]
+async fn ixs_003_a_ground_aimed_choice_skill_fires_at_the_choosers_position() {
+    let _timed = Timed::start("ixs_003_ground_choice");
+    let skills = SKILLS.replace(
+        "id=602\nname='test.pick'\naim='self'\naffects='self'\n",
+        "id=602\nname='test.pick'\naim='ground'\naffects='enemies'\nrange_mode='unlimited'\n",
+    );
+    assert_ne!(skills, SKILLS);
+    let mut f = Fixture::build(Options::new(true, true, false).skills(&skills), |_, _| {}).await;
+    let open = f.form_open().await;
+    f.a.form_choose(FormChoose {
+        seq: 5,
+        token: open.token,
+        row: 4,
+    })
+    .unwrap();
+    let ServerMessage::SkillFire(fire) = receive(
+        &mut f.a,
+        |message| matches!(message, ServerMessage::SkillFire(fire) if fire.skill == 602),
+    )
+    .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(fire.point, Some([4.0, 0.0, 4.0]));
+    item_result(&mut f.a, 5, ItemCode::Ok).await;
     f.end().await;
 }
 

@@ -1206,3 +1206,353 @@ async fn sks_039_the_automatic_interval_divides_by_the_attack_speed() {
     world_message(&mut a.caster, automatic).await;
     a.server.shutdown().await.unwrap();
 }
+
+/// SKS-030: cast ids are per zone and wrap; a wrapped id that still belongs to a flight in the
+/// air is passed over. Skill 8's flight takes its whole 60 s, so its id stays taken; with the
+/// zone's next id set back to it, the next cast takes the id after it.
+#[tokio::test]
+async fn sks_030_a_new_cast_passes_over_the_id_of_a_flight_still_in_the_air() {
+    let _timed = Timed::start("sks_030_wrapped_id");
+    let mut a = Arena::start(1, false, false).await;
+    a.caster.skill_cast(request(8, None, Some(GROUND))).unwrap();
+    let flying = fire(&mut a.caster, 8).await;
+    assert!(flying.landing > 0.0);
+    a.command(Command::NextCastId(flying.cast)).await;
+    a.caster.skill_cast(request(8, None, Some(GROUND))).unwrap();
+    let next = fire(&mut a.caster, 8).await;
+    assert_eq!(next.cast, flying.cast.wrapping_add(1));
+    a.server.shutdown().await.unwrap();
+}
+
+/// WLD-098 (Q-2252): only a cast the client requested counts as a client message again at fire.
+/// Under `regen.check = client` an automatic cast with a 2 s cast time (longer than the 1 s
+/// `regen.interval`) takes its 10 mp at fire and brings no recovery then or on the next tick;
+/// the client sent nothing since it started auto-attack.
+#[tokio::test]
+async fn wld_098_q_2252_an_automatic_cast_counts_no_client_message_at_fire() {
+    let _timed = Timed::start("wld_098_automatic_fire");
+    let skills = format!(
+        "{}\n{}",
+        include_str!("../../zone/skills_cast.toml")
+            .replace("name = \"test.auto\"\n", "name = \"test.auto\"\ncast_time = 2\n"),
+        include_str!("../../zone/skills_effects.toml"),
+    );
+    let files = [
+        ("tables/skills.toml", skills.as_str()),
+        (
+            "profile/profile.toml",
+            "name = 'synthetic'\nversion = '1.0.0'\nprofile_api = '3.0'\n[parts]\n\
+             values = ['looks', 'interest', 'skills', 'npc', 'regen']",
+        ),
+        (
+            "profile/regen.toml",
+            "check = 'client'\ninterval = 1.0\nalive_interval = 60.0\ncombat_window = 0.0\n",
+        ),
+        (
+            "profile/rules/regen.luau",
+            "return { regen = function(entity)
+                if entity.kind ~= 'player' then return {hp = 0, mp = 0} end
+                return {hp = 0, mp = 5}
+            end }",
+        ),
+    ];
+    let rules = "rules.skill_cost = function(caster, skill)
+    if skill.id == 34 then return {mp = 10, hp = 0, item_count = 1} end
+    return {mp = 0, hp = 0, item_count = 1}
+end
+";
+    let extras = ArenaExtras {
+        rules,
+        files: &files,
+        ..ArenaExtras::default()
+    };
+    let mut a = Arena::configured(1, false, false, false, None, extras).await;
+    a.command(Command::MoveNpc(a.npc, [7.0, 0.0, 4.0])).await;
+    a.caster
+        .move_item(cs_bot::proto::ItemMove {
+            seq: 80,
+            from: Pos { area: 1, index: 4 },
+            to: Pos { area: 0, index: 0 },
+            serial: 14,
+            count: 0,
+        })
+        .unwrap();
+    item_ok(&mut a.caster, 80).await;
+    a.caster.attack_start(a.npc).unwrap();
+    zone_barrier(&mut a.caster, a.npc, casting).await;
+    a.tick(1).await;
+    world_message(&mut a.caster, |message| match message {
+        ServerMessage::SkillCastStart(start) if start.skill == 34 => Some(()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(a.mp().await, 50);
+    a.tick(41).await;
+    world_message(&mut a.caster, |message| match message {
+        ServerMessage::SkillFire(fire) if fire.skill == 34 => Some(()),
+        _ => None,
+    })
+    .await;
+    a.tick(1).await;
+    assert_eq!(a.mp().await, 40);
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-036: an instant cast whose cost cannot be taken at fire answers `SkillFailed` without a
+/// cast id and nothing else: its id was never announced, so no `SkillInterrupted` follows. The
+/// reagent the cost names is carried (the checks pass) but its place is locked, so taking it fails.
+#[tokio::test]
+async fn sks_036_an_instant_cast_failing_at_fire_sends_no_interruption() {
+    let _timed = Timed::start("sks_036_instant_fire_failure");
+    let rules = "rules.skill_cost = function(caster, skill)
+    if skill.id == 31 then return {mp = 0, hp = 0, item = 9001, item_count = 1} end
+    return {mp = 0, hp = 0, item_count = 1}
+end
+";
+    let mut a = Arena::with_rules(1, true, false, false, rules, "").await;
+    a.command(Command::ItemRestrictions {
+        entity: a.owner,
+        locked: Some(ItemPlace { area: 1, index: 0 }),
+    })
+    .await;
+    a.caster.skill_cast(request(31, None, None)).unwrap();
+    let refused = failed(&mut a.caster, SkillCode::NoItem).await;
+    assert_eq!((refused.skill, refused.cast), (31, None));
+    zone_barrier(&mut a.caster, a.npc, |message| {
+        matches!(message, ServerMessage::SkillInterrupted(_))
+    })
+    .await;
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-035 `hit` (Q-1605): `cast_keep` is the chance in percent that a main cast survives each hit;
+/// a roll of 1–100 interrupts only above it, so at `cast_keep` 100 even a roll of 100 keeps the
+/// cast: four hundred monster strikes (each rolled under `strikes_and_flagged`) never interrupt
+/// skill 10.
+#[tokio::test]
+async fn sks_035_q_1605_a_cast_keep_of_100_survives_every_roll() {
+    let _timed = Timed::start("sks_035_keep_100");
+    let mut a = Arena::configured(
+        1,
+        false,
+        false,
+        false,
+        None,
+        ArenaExtras {
+            rules: r#"
+rules.hit_chance = function() return "miss" end
+rules.damage = function() return { hp = 0, mp = 0, attacker_hp = 0, attacker_mp = 0, stun = 0 } end
+rules.relation = function(a, b)
+    if a.id == b.id then return "self" end
+    return "enemy"
+end
+"#,
+            settings: "interrupt_on = 'strikes_and_flagged'",
+            ..ArenaExtras::default()
+        },
+    )
+    .await;
+    let cast = own_start(&mut a, 10).await;
+    for _ in 0..400 {
+        a.command(Command::Strike {
+            attacker: a.npc,
+            target: a.owner,
+        })
+        .await;
+    }
+    assert_eq!(interruptions(&mut a, cast).await, []);
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-035 (`target_lost`): a cast whose skill affects `dead_friends` keeps its dead target while
+/// the target stays in the caster's interest; the per-tick check does not count the death as a
+/// loss, and the 1 s cast fires.
+#[tokio::test]
+async fn sks_035_a_dead_friends_cast_keeps_its_dead_target_in_view_through_the_ticks() {
+    let _timed = Timed::start("sks_035_dead_friend_kept");
+    let skills = format!(
+        "{}\n{}\n{}",
+        include_str!("../../zone/skills_cast.toml"),
+        include_str!("../../zone/skills_effects.toml"),
+        include_str!("../../zone/skills_wave_b.toml").replace(
+            "name = \"test.wave_b_201\"\n",
+            "name = \"test.wave_b_201\"\ncast_time = 1\n"
+        ),
+    );
+    let files = [("tables/skills.toml", skills.as_str())];
+    let extras = ArenaExtras {
+        files: &files,
+        ..ArenaExtras::default()
+    };
+    let mut a = Arena::configured(1, false, false, false, Some(false), extras).await;
+    a.command(Command::Kill(a.peer)).await;
+    a.caster.skill_cast(request(201, Some(a.peer), None)).unwrap();
+    let cast = world_message(&mut a.caster, |message| match message {
+        ServerMessage::SkillCastStart(start) if start.skill == 201 => Some(start.cast),
+        _ => None,
+    })
+    .await;
+    a.tick(1).await;
+    a.quiet_cast().await;
+    a.tick(20).await;
+    let fired = world_message(&mut a.caster, |message| match message {
+        ServerMessage::SkillFire(fire) if fire.skill == 201 => Some(fire.cast),
+        ServerMessage::SkillInterrupted(interrupted) => panic!("{interrupted:?}"),
+        _ => None,
+    })
+    .await;
+    assert_eq!(fired, cast);
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-036: an item cost with a count of 0 takes nothing, so it does not touch the inventory: the
+/// cast fires while the caster's inventory waits on an item transfer's write (when any item edit
+/// is refused as busy).
+#[tokio::test]
+async fn sks_036_a_zero_item_count_fires_while_an_item_transfer_is_pending() {
+    let _timed = Timed::start("sks_036_zero_count_busy");
+    let rules = "rules.skill_cost = function(caster, skill)
+    if skill.id == 30 then return {mp = 0, hp = 0, item = 9001, item_count = 0} end
+    return {mp = 0, hp = 0, item_count = 1}
+end
+";
+    let mut a = Arena::with_rules(1, true, false, false, rules, "").await;
+    let owner = a.owner;
+    let pending = move |pending| Command::ItemTransferPending {
+        entity: owner,
+        pending,
+    };
+    a.command(pending(true)).await;
+    land(&mut a.caster, 30, None, None).await;
+    a.command(pending(false)).await;
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-039 (Q-1293): a failed form choice cast is no automatic cast, so it leaves auto-attack on
+/// under the default `skills.auto_attack_on_fail` (`stop`). Skill 601 opens a form choice whose
+/// one row casts skill 602, which costs an item the caster lacks; the choice fails `no_item`
+/// and the automatic skill still casts at its next interval.
+#[tokio::test]
+async fn sks_039_q_1293_a_failed_form_choice_cast_keeps_auto_attack_on() {
+    let _timed = Timed::start("sks_039_form_choice_fail");
+    let skills = format!(
+        "{}\n{}\n[[row]]\nid = 601\nname = \"test.choice\"\naim = \"self\"\naffects = \"self\"\n\
+         [[row]]\nid = 602\nname = \"test.pick\"\naim = \"self\"\naffects = \"self\"\nitem = 9999\nitem_count = 1\n",
+        include_str!("../../zone/skills_cast.toml"),
+        include_str!("../../zone/skills_effects.toml"),
+    );
+    let effects = format!(
+        "{}\n{}\n[[row]]\nskill = 601\norder = 0\nkind = \"choice\"\nchoice_list = 4\n\
+         [[row]]\nskill = 602\norder = 0\nkind = \"spell\"\namount = 1\n",
+        include_str!("../../zone/skills_cast_effects.toml"),
+        include_str!("../../zone/skills_effects_rows.toml"),
+    );
+    let files = [
+        ("tables/skills.toml", skills.as_str()),
+        ("tables/skill_effects.toml", effects.as_str()),
+        (
+            "tables/form_choices.toml",
+            "[[row]]\nid = 1\nlist = 4\nname = 'test.pick'\ngroup = 1\nskill = 602\ntag = 0\n",
+        ),
+    ];
+    let extras = ArenaExtras {
+        files: &files,
+        ..ArenaExtras::default()
+    };
+    let mut a = Arena::configured(1, false, false, false, None, extras).await;
+    a.command(Command::MoveNpc(a.npc, [7.0, 0.0, 4.0])).await;
+    a.caster
+        .move_item(cs_bot::proto::ItemMove {
+            seq: 80,
+            from: Pos { area: 1, index: 4 },
+            to: Pos { area: 0, index: 0 },
+            serial: 14,
+            count: 0,
+        })
+        .unwrap();
+    item_ok(&mut a.caster, 80).await;
+    a.caster.attack_start(a.npc).unwrap();
+    zone_barrier(&mut a.caster, a.npc, casting).await;
+    let automatic = |message: ServerMessage| match message {
+        ServerMessage::SkillFire(fire) if fire.skill == 34 => Some(()),
+        _ => None,
+    };
+    a.tick(1).await;
+    world_message(&mut a.caster, automatic).await;
+    a.caster.skill_cast(request(601, None, None)).unwrap();
+    let token = world_message(&mut a.caster, |message| match message {
+        ServerMessage::FormChoiceOpen(open) => Some(open.token),
+        _ => None,
+    })
+    .await;
+    a.caster
+        .form_choose(cs_bot::proto::FormChoose {
+            seq: 81,
+            token,
+            row: 1,
+        })
+        .unwrap();
+    let refused = world_message(&mut a.caster, |message| match message {
+        ServerMessage::SkillFailed(failed) => Some(failed),
+        _ => None,
+    })
+    .await;
+    assert_eq!((refused.skill, refused.code), (602, SkillCode::NoItem));
+    a.tick(10).await;
+    world_message(&mut a.caster, automatic).await;
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-039: the automatic skill's interval adds its cast time to `skills.auto_attack_gap`: with a
+/// 1 s cast time and the 0.5 s gap the next automatic cast starts 1.5 s (30 ticks) after the last
+/// one started, not as soon as the first fires (20 ticks).
+#[tokio::test]
+async fn sks_039_the_automatic_interval_adds_the_cast_time_to_the_gap() {
+    let _timed = Timed::start("sks_039_interval_cast_time");
+    let skills = format!(
+        "{}\n{}",
+        include_str!("../../zone/skills_cast.toml")
+            .replace("name = \"test.auto\"\n", "name = \"test.auto\"\ncast_time = 1\n"),
+        include_str!("../../zone/skills_effects.toml"),
+    );
+    let files = [("tables/skills.toml", skills.as_str())];
+    let extras = ArenaExtras {
+        files: &files,
+        ..ArenaExtras::default()
+    };
+    let mut a = Arena::configured(1, false, false, false, None, extras).await;
+    a.command(Command::MoveNpc(a.npc, [7.0, 0.0, 4.0])).await;
+    a.caster
+        .move_item(cs_bot::proto::ItemMove {
+            seq: 80,
+            from: Pos { area: 1, index: 4 },
+            to: Pos { area: 0, index: 0 },
+            serial: 14,
+            count: 0,
+        })
+        .unwrap();
+    item_ok(&mut a.caster, 80).await;
+    a.caster.attack_start(a.npc).unwrap();
+    zone_barrier(&mut a.caster, a.npc, casting).await;
+    let started = |message: ServerMessage| match message {
+        ServerMessage::SkillCastStart(start) if start.skill == 34 => Some(()),
+        _ => None,
+    };
+    a.tick(1).await;
+    world_message(&mut a.caster, started).await;
+    a.tick(25).await;
+    world_message(&mut a.caster, |message| match message {
+        ServerMessage::SkillFire(fire) if fire.skill == 34 => Some(()),
+        _ => None,
+    })
+    .await;
+    zone_barrier(
+        &mut a.caster,
+        a.npc,
+        |message| matches!(message, ServerMessage::SkillCastStart(start) if start.skill == 34),
+    )
+    .await;
+    a.tick(6).await;
+    world_message(&mut a.caster, started).await;
+    a.server.shutdown().await.unwrap();
+}

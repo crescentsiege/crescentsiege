@@ -1043,6 +1043,104 @@ fn mouse_sampling_tracks_releases_and_keeps_event_order() {
     );
 }
 
+#[test] // UIS-010: a press already released when the frame samples is a press on that frame and a release on the next.
+fn uis_010_a_click_shorter_than_a_frame_is_a_press_then_a_release() {
+    let mut sampler = InputSampler::new(Duration::from_millis(250), 5);
+    let state = |press, release, held, double| MouseButtonState {
+        press,
+        release,
+        held,
+        double,
+    };
+    for (index, button) in [MouseButton::Left, MouseButton::Middle, MouseButton::Right]
+        .into_iter()
+        .enumerate()
+    {
+        let change = |state| InputEvent::MouseButton {
+            button,
+            state,
+            position: point(10, 10),
+            synthetic: false,
+        };
+        let click = || [change(ButtonState::Pressed), change(ButtonState::Released)];
+        let at = |ms| Duration::from_millis(ms + 1000 * index as u64);
+        let mut sample = |ms, events: Vec<InputEvent>| {
+            let input = sampler.sample(at(ms), events);
+            [input.left, input.middle, input.right][index]
+        };
+        // A press and its release between two frames: held on the frame that samples them, released on the next.
+        assert_eq!(sample(0, click().into()), state(true, false, true, false));
+        assert_eq!(sample(20, Vec::new()), state(false, true, false, false));
+        assert_eq!(sample(40, Vec::new()), MouseButtonState::default());
+        // A second one within the double-click time is a double-click on its release.
+        assert_eq!(sample(60, click().into()), state(true, false, true, false));
+        assert_eq!(sample(80, Vec::new()), state(false, true, false, true));
+        // Held, then let go and pressed again between two frames: a release, then a press.
+        assert_eq!(
+            sample(500, vec![change(ButtonState::Pressed)]),
+            state(true, false, true, false)
+        );
+        assert_eq!(
+            sample(
+                520,
+                vec![change(ButtonState::Released), change(ButtonState::Pressed)]
+            ),
+            state(false, true, false, false)
+        );
+        assert_eq!(sample(540, Vec::new()), state(true, false, true, false));
+        assert_eq!(
+            sample(900, vec![change(ButtonState::Released)]),
+            state(false, true, false, false)
+        );
+        // Two whole clicks between two frames are one.
+        let twice = [click(), click()].concat();
+        assert_eq!(sample(910, twice), state(true, false, true, false));
+        assert_eq!(sample(920, Vec::new()), state(false, true, false, true));
+        assert_eq!(sample(930, Vec::new()), MouseButtonState::default());
+    }
+}
+
+#[test] // UIS-010: press, release and press again between two frames is one press, the button held after it.
+fn uis_010_press_release_press_within_a_frame_is_one_press_and_stays_held() {
+    let mut sampler = InputSampler::new(Duration::from_millis(250), 5);
+    for (index, button) in [MouseButton::Left, MouseButton::Middle, MouseButton::Right]
+        .into_iter()
+        .enumerate()
+    {
+        let change = |state| InputEvent::MouseButton {
+            button,
+            state,
+            position: point(10, 10),
+            synthetic: false,
+        };
+        let mut sample = |ms: u64, events: Vec<InputEvent>| {
+            let input = sampler.sample(Duration::from_millis(ms + 1000 * index as u64), events);
+            [input.left, input.middle, input.right][index]
+        };
+        let held = MouseButtonState {
+            held: true,
+            ..MouseButtonState::default()
+        };
+        let three = vec![
+            change(ButtonState::Pressed),
+            change(ButtonState::Released),
+            change(ButtonState::Pressed),
+        ];
+        assert_eq!(sample(0, three), MouseButtonState { press: true, ..held });
+        // The release and the second press within that frame show no edge of their own.
+        assert_eq!(sample(20, Vec::new()), held);
+        assert_eq!(sample(40, Vec::new()), held);
+        assert_eq!(
+            sample(500, vec![change(ButtonState::Released)]),
+            MouseButtonState {
+                release: true,
+                ..MouseButtonState::default()
+            },
+            "the next release is no double-click"
+        );
+    }
+}
+
 #[test] // UIS-001, UIS-060, UIS-070
 fn t_uis_06_frame_orders_cursor_keys_mouse_ticks_and_draw_layers() {
     let mut ui = runtime(BOX_REGISTRY);

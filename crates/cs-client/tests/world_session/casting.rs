@@ -855,7 +855,7 @@ fn start(caster: u32, cast: u32, skill: u32, seq: Option<u16>, time: f32) -> Ser
     }
 }
 
-fn fixture_rig() -> (Skeleton, Timeline) {
+pub(super) fn fixture_rig() -> (Skeleton, Timeline) {
     let skeleton = Skeleton::new(vec![Joint {
         name: Some("root".into()),
         parent: None,
@@ -2330,7 +2330,7 @@ upper={upper}"
 
 /// The own model with `upper` saying whether it has an upper-body range (CHR-052), and its
 /// animation over the one-joint rig with that range.
-fn attach_with_upper<'a>(
+pub(super) fn attach_with_upper<'a>(
     front: &mut FrontRuntime,
     rig: &'a (Skeleton, Timeline),
     clips: &'a ClipTable,
@@ -2375,7 +2375,7 @@ fn locked(front: &FrontRuntime) -> bool {
     front.world_controls().unwrap().mover.locks.casting
 }
 
-fn own_mode(front: &FrontRuntime) -> cs_world::movement::Mode {
+pub(super) fn own_mode(front: &FrontRuntime) -> cs_world::movement::Mode {
     front.world_controls().unwrap().mover.mode
 }
 
@@ -4053,6 +4053,145 @@ fn q2319_a_skill_pressed_during_the_bow_cast_is_queued_and_fires_when_it_ends() 
     assert_eq!(casts(&log), [request(1, 3, None)]);
 }
 
+/// The time of `frame` on the played sequence's 30-frame clock (TST-050).
+#[cfg(feature = "dev")]
+fn sequence_time(frame: u32) -> f64 {
+    f64::from(frame) / 30.0
+}
+
+/// The own character's drawn main and upper-body clip, as the recorder takes it.
+#[cfg(feature = "dev")]
+fn drawn(actor: &[(u32, Animation<'_>)]) -> Option<(usize, Option<usize>)> {
+    actor
+        .first()
+        .map(|(_, animation)| (animation.main().clip, animation.upper().map(|upper| upper.clip)))
+}
+
+/// TST-050 (Q-2324): R pressed twice during a swing gives, from the client's own lines and its figure, auto-attack
+/// on and the swing's start with its clip on the first press's frame (one frame's events sorted by name). At the
+/// second, auto-attack goes off and prints its line (INP-063), and going off ends the playing swing on that frame
+/// (ENT-060, Q-2316), so the swing's end is on that frame too. Each event within 0.15 s of a press names that step.
+#[cfg(feature = "dev")]
+#[test]
+fn tst_050_r_twice_during_a_swing_records_the_attack_lines_and_the_swing_with_its_clip() {
+    use cs_client::capture::EventRecorder;
+
+    let (mut front, mut clock, _) = swing_session();
+    let rig = fixture_rig();
+    let clips = ClipTable::new(vec![
+        Clip::new("idle", 0.0, 1.0),
+        Clip::new("run", 2.0, 62.0),
+        Clip::new("walk", 64.0, 84.0),
+        Clip::new("strike", 20.0, 35.0),
+        Clip::new("prepare", 64.0, 84.0),
+    ])
+    .unwrap();
+    let layers = upper_layers();
+    step_player(&mut front, &mut clock);
+    let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+    press(&mut front, &mut clock, &mut actor, KeyCode::KeyZ);
+    animate_step(&mut front, &mut clock, &mut actor);
+    // Step 0 presses R at frame 10, step 1 at frame 16, in the middle of the half-second swing.
+    let (on, off) = (10, 16);
+    let mut recorder = EventRecorder::new(&front, [(0, sequence_time(on)), (1, sequence_time(off))]);
+    for frame in 1..=60 {
+        let pressed = frame == on || frame == off;
+        if pressed {
+            key(&mut front, KeyCode::KeyR, true);
+        }
+        animate_step(&mut front, &mut clock, &mut actor);
+        if pressed {
+            key(&mut front, KeyCode::KeyR, false);
+        }
+        if frame == on {
+            assert_eq!(own_overlay(&front).as_deref(), Some("attack"), "the swing starts");
+        }
+        recorder.observe(&front, sequence_time(frame), drawn(&actor));
+    }
+    assert!(!front.world_auto_attack());
+    let events = recorder.events();
+    let line: Vec<_> = events
+        .iter()
+        .map(|event| (event.kind.as_str(), event.step, event.clip.as_deref()))
+        .collect();
+    assert_eq!(
+        line,
+        [
+            ("action_start", Some(0), Some("a")),
+            ("attack_on", Some(0), None),
+            ("action_end", Some(1), None),
+            ("attack_off", Some(1), None),
+        ],
+        "{events:?}"
+    );
+    assert_eq!(events[0].t, sequence_time(on));
+    assert_eq!(events[1].t, sequence_time(on));
+    assert_eq!(events[2].t, sequence_time(off));
+    assert_eq!(events[3].t, sequence_time(off));
+}
+
+/// TST-050 (Q-2324): a skill's fire gives its "used" line and its MP cost line, both caused by the step that cast it.
+#[cfg(feature = "dev")]
+#[test]
+fn tst_050_a_skill_records_its_used_and_mp_lines() {
+    use cs_client::capture::EventRecorder;
+
+    let stats = |mp| ServerMessage::SelfStats {
+        hp: 100,
+        hp_max: 100,
+        mp,
+        mp_max: 100,
+        experience: 0,
+        hp_source: None,
+        attack_interval: None,
+        attack_reach: None,
+        attack_centre_limit: None,
+        stats: vec![],
+    };
+    let script = world().at(0, stats(100)).on_send(
+        request(1, 1, Some(OTHER)),
+        [(1, fire(OWN, 8, 1, Some(1), 0.0)), (1, stats(90))],
+    );
+    let (mut front, mut clock, log) = movement_session_from(script, &source(""), |content| {
+        npc_templates(content);
+        content
+            .tables
+            .insert("skills".into(), table("skills", vec![row(1)]));
+    });
+    let clips = fixture_clips();
+    let (skeleton, timeline) = fixture_rig();
+    let layers = Layers::default();
+    step_player(&mut front, &mut clock);
+    attach(&mut front, OWN, &clips);
+    let mut actor = [(
+        OWN,
+        Animation::new(&skeleton, &timeline, &clips, 0, &layers, SpeedLimits::default()).unwrap(),
+    )];
+    for _ in 0..3 {
+        animate_step(&mut front, &mut clock, &mut actor);
+    }
+    let mut recorder = EventRecorder::new(&front, [(0, sequence_time(1))]);
+    for frame in 1..=20 {
+        if frame == 1 {
+            front.request_cast(1, Some(OTHER));
+        }
+        animate_step(&mut front, &mut clock, &mut actor);
+        recorder.observe(&front, sequence_time(frame), drawn(&actor));
+    }
+    assert_eq!(casts(&log), [request(1, 1, Some(OTHER))]);
+    let events = recorder.events();
+    let skill: Vec<_> = events
+        .iter()
+        .filter(|event| matches!(event.kind.as_str(), "skill_used" | "mp_used"))
+        .map(|event| (event.kind.as_str(), event.step))
+        .collect();
+    assert_eq!(
+        skill,
+        [("mp_used", Some(0)), ("skill_used", Some(0))],
+        "{events:?}"
+    );
+}
+
 /// How the player moves when an SKC-057 moving test triggers its skill (crescentsiege#155).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MovingDrive {
@@ -4112,11 +4251,11 @@ fn moving_start(
 
 /// Ground about 23 m ahead of the player in the fixture's click-to-move view, and another point about 17 m ahead and
 /// to the side: a run to either outlasts the tests' actions.
-const RUN_CURSOR: CursorPosition = CursorPosition { x: 400.0, y: 160.0 };
-const SECOND_RUN_CURSOR: CursorPosition = CursorPosition { x: 470.0, y: 180.0 };
+pub(super) const RUN_CURSOR: CursorPosition = CursorPosition { x: 400.0, y: 160.0 };
+pub(super) const SECOND_RUN_CURSOR: CursorPosition = CursorPosition { x: 470.0, y: 180.0 };
 
 /// The left button at `cursor`, the cursor moved there first.
-fn click_button(front: &mut FrontRuntime, cursor: CursorPosition, state: ButtonState) {
+pub(super) fn click_button(front: &mut FrontRuntime, cursor: CursorPosition, state: ButtonState) {
     front.queue_input(InputEvent::CursorMoved(cursor));
     front.queue_input(InputEvent::MouseButton {
         button: MouseButton::Left,
@@ -4126,7 +4265,7 @@ fn click_button(front: &mut FrontRuntime, cursor: CursorPosition, state: ButtonS
     });
 }
 
-fn own_position(front: &FrontRuntime) -> Vec3 {
+pub(super) fn own_position(front: &FrontRuntime) -> Vec3 {
     front.world_controls().unwrap().mover.position
 }
 
@@ -4410,13 +4549,13 @@ fn skc_057_moving_standing_skill_plays_to_its_end_and_a_start_ends_it() {
 /// Open ground with a fence: once [`FenceWorld::close`] has set it, a point farther than its limit from its centre is
 /// outside the terrain, so a step there is blocked (INP-089 step 3, INP-093).
 #[derive(Default)]
-struct FenceWorld {
+pub(super) struct FenceWorld {
     fence: std::cell::Cell<Option<(cs_world::movement::Vec2, f32)>>,
 }
 
 impl FenceWorld {
     /// Closes the fence just behind the player's next step from `position`, `step` long, away from `centre`.
-    fn close(&self, centre: Vec3, position: Vec3, step: f32) {
+    pub(super) fn close(&self, centre: Vec3, position: Vec3, step: f32) {
         let centre = cs_world::movement::Vec2::new(centre.x, centre.z);
         let here = cs_world::movement::Vec2::new(position.x, position.z);
         self.fence.set(Some((centre, here.distance(centre) + step / 2.0)));
@@ -4444,7 +4583,7 @@ impl cs_world::movement::MovementWorld for FenceWorld {
 }
 
 /// [`animate_step`] over `world`.
-fn animate_step_in(
+pub(super) fn animate_step_in(
     world: &FenceWorld,
     front: &mut FrontRuntime,
     clock: &mut FrameLoop,
@@ -4777,4 +4916,991 @@ fn skc_057_moving_opening_blend_lengthens_the_lock_by_its_time() {
             "moving {moving}: the press 1.32 s after the trigger is accepted"
         );
     }
+}
+
+/// Q-2334: the 1.5 s `swing` clip's steps of 0.05 s.
+const SWING_STEPS: u32 = 30;
+
+/// The moving clips and the 1.5 s `swing` clip (45 frames at the rig's 30 fps).
+fn q2334_clips() -> ClipTable {
+    ClipTable::new(vec![
+        Clip::new("idle", 0.0, 1.0),
+        Clip::new("run", 2.0, 62.0),
+        Clip::new("walk", 64.0, 84.0),
+        Clip::new("walk_back", 84.0, 90.0),
+        Clip::new("swing", 20.0, 65.0),
+    ])
+    .unwrap()
+}
+
+/// ENT-050, SKC-057 (Q-2334): an instant main self-aimed skill (1) whose `cast_action` binds the `swing` clip with no
+/// upper-body part, under `skills.busy_through_action = busy`; the server answers each of the player's first three
+/// requests of it with its fire after a tick. A player of the own nation (`OTHER`) stands at `other` (x, z). Remote
+/// motion has no catch-up and holds a moving state 3 s past its goal (ENT-033). `extend` extends the world script.
+fn q2334_session(
+    busy: bool,
+    other: [f32; 2],
+    extend: impl FnOnce(WorldScript) -> WorldScript,
+) -> (FrontRuntime, FrameLoop, Recording) {
+    let script = (1..=3u16).fold(
+        WorldScript::new(OWN).at(
+            0,
+            target_spawn(OTHER, EntityKind::Player, other[0], other[1], 1, 0),
+        ),
+        |script, seq| {
+            script.on_send(
+                request(seq, 1, None),
+                [(
+                    1,
+                    ServerMessage::SkillFire {
+                        caster: OWN,
+                        cast: 40 + u32::from(seq),
+                        skill: 1,
+                        target: Some(OWN),
+                        point: None,
+                        item: None,
+                        landing: 0.0,
+                        seq: Some(seq),
+                        cooldown: None,
+                    },
+                )],
+            )
+        },
+    );
+    let script = extend(script);
+    let skills = table(
+        "skills",
+        vec![
+            row(1)
+                .with("aim", "self")
+                .with("affects", "self")
+                .with("cast_time", 0.0)
+                .with("cast_action", "q2334_swing"),
+        ],
+    );
+    let source = source(&format!("busy_through_action={busy}"))
+        .with(
+            cs_profile::MANIFEST_ID,
+            "name='cast-test'\nversion='1.0.0'\nprofile_api='3.0'\n[parts]\nvalues=['skills', 'entities']",
+        )
+        .with("profile/entities/entities.toml", "hold_time=3.0\ncatch_up=1.0")
+        .with("tables/skills.cstbl", skills.as_bytes())
+        .with(
+            "profile/entities/bindings.toml",
+            "[[binding]]
+kind=['player']
+action='q2334_swing'
+clips=['swing']
+upper=false",
+        );
+    movement_session_from(script, &source, |content| {
+        npc_templates(content);
+        content.tables.insert("skills".into(), skills);
+    })
+}
+
+/// The skill 1 fire of another player's main cast (`OTHER`'s), with no target.
+fn q2334_remote_fire() -> ServerMessage {
+    ServerMessage::SkillFire {
+        caster: OTHER,
+        cast: 60,
+        skill: 1,
+        target: None,
+        point: None,
+        item: None,
+        landing: 0.0,
+        seq: None,
+        cooldown: None,
+    }
+}
+
+fn q2334_remote(front: &FrontRuntime) -> &cs_world::entities::Entity {
+    store(front).get(OTHER).unwrap()
+}
+
+fn q2334_remote_overlay(front: &FrontRuntime) -> Option<String> {
+    q2334_remote(front)
+        .animation_layers()
+        .1
+        .map(|(name, _)| name.to_owned())
+}
+
+fn q2334_remote_mode(front: &FrontRuntime) -> cs_world::movement::Mode {
+    q2334_remote(front).motion.displayed.movement
+}
+
+/// How another player's movement goes on while its skill action plays in a Q-2334 test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemoteChange {
+    /// It runs on, 10 m at 4 m/s, past the action's clip: no change.
+    Keep,
+    /// It runs 3 m, and the server's stop at that goal comes while it is on the way: it becomes `stopped` there.
+    Stop,
+    /// It walks, then runs.
+    WalkToRun,
+    /// It runs, then walks backward.
+    Back,
+}
+
+impl RemoteChange {
+    /// The remote's movement before the cast, and the change while its action plays.
+    fn messages(self) -> (ServerMessage, Option<ServerMessage>) {
+        let run = |goal: f32| entity_move(OTHER, 1, [2.0, 0.0, goal], 0.0, MoveMode::Run, Some(4.0));
+        match self {
+            Self::Keep => (run(10.0), None),
+            Self::Stop => (
+                run(3.0),
+                Some(entity_move(OTHER, 2, [2.0, 0.0, 3.0], 0.0, MoveMode::Stop, None)),
+            ),
+            Self::WalkToRun => (
+                entity_move(OTHER, 1, [2.0, 0.0, 4.0], 0.0, MoveMode::Walk, Some(1.5)),
+                Some(entity_move(
+                    OTHER,
+                    2,
+                    [2.0, 0.0, 10.0],
+                    0.0,
+                    MoveMode::Run,
+                    Some(4.0),
+                )),
+            ),
+            Self::Back => (
+                run(10.0),
+                Some(entity_move(
+                    OTHER,
+                    2,
+                    [2.0, 0.0, 0.0],
+                    0.0,
+                    MoveMode::Back,
+                    Some(1.5),
+                )),
+            ),
+        }
+    }
+
+    fn first(self) -> cs_world::movement::Mode {
+        if self == Self::WalkToRun {
+            cs_world::movement::Mode::Walk
+        } else {
+            cs_world::movement::Mode::Run
+        }
+    }
+}
+
+/// Another player's skill action plays on its main controller, not its moving clip, while it moves in `first`.
+fn q2334_remote_playing(
+    front: &FrontRuntime,
+    actor: &[(u32, Animation<'_>); 1],
+    swing: usize,
+    first: cs_world::movement::Mode,
+    context: &str,
+) {
+    assert_eq!(
+        q2334_remote_overlay(front).as_deref(),
+        Some("q2334_swing"),
+        "{context}: the skill's action plays"
+    );
+    assert_eq!(
+        actor[0].1.main().clip,
+        swing,
+        "{context}: on the main controller, not the moving clip"
+    );
+    assert!(actor[0].1.upper().is_none(), "{context}");
+    assert_eq!(q2334_remote_mode(front), first, "{context}: it keeps moving");
+}
+
+/// ENT-050 (Q-2334): another player moving by `change` when the server reports its main cast's fire. With
+/// `skills.busy_through_action`, the skill's action, whose row has no upper-body part, starts on the main controller
+/// from its first frame while the player keeps moving: moving on in the state it had (so a player already moving when
+/// it starts has made no change) ends nothing, and the action ends at its clip's end, or at the next change of the
+/// player's displayed movement state, on that frame, the moving clip then playing. Without it the action is not started
+/// while the player moves (ENT-050), and the moving clip plays on.
+fn q2334_remote_action(busy: bool, change: RemoteChange) {
+    let context = format!("busy {busy}, {change:?}");
+    let (start, changed) = change.messages();
+    let (mut front, mut clock, _) = q2334_session(busy, [2.0, 0.0], |script| {
+        let script = script
+            .on_send(ClientMessage::Emote { action: 1 }, [(0, start)])
+            .on_send(ClientMessage::Emote { action: 2 }, [(0, q2334_remote_fire())]);
+        match changed {
+            Some(message) => script.on_send(ClientMessage::Emote { action: 3 }, [(0, message)]),
+            None => script,
+        }
+    });
+    let rig = fixture_rig();
+    let clips = q2334_clips();
+    let layers = Layers::default();
+    step_player(&mut front, &mut clock);
+    attach(&mut front, OTHER, &clips);
+    let mut actor = [(
+        OTHER,
+        Animation::new(&rig.0, &rig.1, &clips, 0, &layers, SpeedLimits::default()).unwrap(),
+    )];
+    let swing = clips.index_of("swing").unwrap();
+    let first = change.first();
+    let moving_clip = clips
+        .index_of(if first == cs_world::movement::Mode::Walk {
+            "walk"
+        } else {
+            "run"
+        })
+        .unwrap();
+    front.send_world(ClientMessage::Emote { action: 1 }).unwrap();
+    for _ in 0..4 {
+        animate_step(&mut front, &mut clock, &mut actor);
+    }
+    assert_eq!(
+        q2334_remote_mode(&front),
+        first,
+        "{context}: it moves before the cast"
+    );
+    assert_eq!(actor[0].1.main().clip, moving_clip, "{context}");
+    front.send_world(ClientMessage::Emote { action: 2 }).unwrap();
+    if !busy {
+        for step in 0..SWING_STEPS {
+            animate_step(&mut front, &mut clock, &mut actor);
+            assert_eq!(
+                q2334_remote_overlay(&front),
+                None,
+                "{context} step {step}: not started"
+            );
+            assert_eq!(actor[0].1.main().clip, moving_clip, "{context} step {step}");
+            assert_eq!(q2334_remote_mode(&front), first, "{context} step {step}");
+        }
+        return;
+    }
+    let mut waited = 0;
+    while q2334_remote_overlay(&front).is_none() {
+        animate_step(&mut front, &mut clock, &mut actor);
+        waited += 1;
+        assert!(waited <= 5, "{context}: the fire never started the action");
+    }
+    q2334_remote_playing(&front, &actor, swing, first, &format!("{context} step 0"));
+    assert!(actor[0].1.main().frame < 22.0, "{context}: from its first frame");
+    let mut steps = 1;
+    if change == RemoteChange::Keep {
+        loop {
+            let from = q2334_remote(&front).motion.displayed.position;
+            animate_step(&mut front, &mut clock, &mut actor);
+            steps += 1;
+            if q2334_remote_overlay(&front).is_none() {
+                break;
+            }
+            q2334_remote_playing(&front, &actor, swing, first, &format!("{context} step {steps}"));
+            assert!(
+                q2334_remote(&front).motion.displayed.position.distance(from) > 0.01,
+                "{context} step {steps}: it moved on"
+            );
+            assert!(steps <= 2 * SWING_STEPS, "{context}: the action never ended");
+        }
+        assert!(
+            steps >= SWING_STEPS - 1,
+            "{context}: the action ended at step {steps}, before its clip's end"
+        );
+        assert_eq!(q2334_remote_mode(&front), first, "{context}");
+        animate_step(&mut front, &mut clock, &mut actor);
+        assert_eq!(
+            actor[0].1.main().clip,
+            moving_clip,
+            "{context}: the moving clip follows"
+        );
+        return;
+    }
+    for _ in 0..4 {
+        animate_step(&mut front, &mut clock, &mut actor);
+        steps += 1;
+        q2334_remote_playing(&front, &actor, swing, first, &format!("{context} step {steps}"));
+    }
+    front.send_world(ClientMessage::Emote { action: 3 }).unwrap();
+    loop {
+        animate_step(&mut front, &mut clock, &mut actor);
+        steps += 1;
+        if q2334_remote_mode(&front) != first {
+            break;
+        }
+        q2334_remote_playing(&front, &actor, swing, first, &format!("{context} step {steps}"));
+        assert!(
+            steps < SWING_STEPS - 2,
+            "{context}: the change came after the clip's end"
+        );
+    }
+    assert_eq!(
+        q2334_remote_overlay(&front),
+        None,
+        "{context} step {steps}: the change of the movement state ends the action on its frame"
+    );
+    assert_ne!(
+        actor[0].1.main().clip,
+        swing,
+        "{context}: the skill's clip is gone"
+    );
+    if change != RemoteChange::Stop {
+        let clip = if change == RemoteChange::Back {
+            "walk_back"
+        } else {
+            "run"
+        };
+        assert_eq!(
+            actor[0].1.main().clip,
+            clips.index_of(clip).unwrap(),
+            "{context}: the new moving clip plays"
+        );
+    }
+}
+
+#[test]
+fn q2334_another_players_skill_while_running_plays_whole_to_its_clip_end() {
+    q2334_remote_action(true, RemoteChange::Keep);
+}
+
+#[test]
+fn q2334_another_players_skill_ends_when_it_stops() {
+    q2334_remote_action(true, RemoteChange::Stop);
+}
+
+#[test]
+fn q2334_another_players_skill_ends_when_it_changes_from_walking_to_running() {
+    q2334_remote_action(true, RemoteChange::WalkToRun);
+}
+
+#[test]
+fn q2334_another_players_skill_ends_when_it_starts_walking_back() {
+    q2334_remote_action(true, RemoteChange::Back);
+}
+
+#[test]
+fn q2334_without_busy_through_action_another_players_moving_skill_is_not_started() {
+    q2334_remote_action(false, RemoteChange::Keep);
+}
+
+/// [`animate_step`] with `picks`, returning whether the own main cast held the cast lock after the frame's movement
+/// step, before the entities' animation: an action the movement ended has let go of it there, so the frame's swing
+/// may start (SKC-057).
+fn q2334_step(
+    front: &mut FrontRuntime,
+    clock: &mut FrameLoop,
+    actors: &mut [(u32, Animation<'_>)],
+    picks: &mut PickFixture,
+) -> bool {
+    let time = clock.run(front);
+    front.step_world_with_picks(&FlatWorld, picks, VIEWPORT, None);
+    let held = locked(front);
+    for (id, animation) in actors {
+        front
+            .world_entities_mut()
+            .unwrap()
+            .animate(*id, animation, time.now, time.dt)
+            .unwrap();
+    }
+    front.advance_skill_casts();
+    front.advance_skill_landings();
+    held
+}
+
+/// The own skill action plays its `swing` clip on the whole body and holds the cast lock while the player moves in
+/// `mode`.
+fn q2334_own_action(
+    front: &FrontRuntime,
+    actor: &[(u32, Animation<'_>); 1],
+    clips: &ClipTable,
+    mode: cs_world::movement::Mode,
+    context: &str,
+) {
+    assert_eq!(
+        own_overlay(front).as_deref(),
+        Some("q2334_swing"),
+        "{context}: the skill's action plays"
+    );
+    assert_eq!(
+        actor[0].1.main().clip,
+        clips.index_of("swing").unwrap(),
+        "{context}: on the whole body"
+    );
+    assert!(locked(front), "{context}: it keeps the main cast busy");
+    assert_eq!(own_mode(front), mode, "{context}");
+}
+
+/// `cause` changed the own movement state on the last step: the skill's action and the main cast's lock ended at the
+/// movement step (`held` false), so the base action shows.
+fn q2334_own_ended(
+    front: &FrontRuntime,
+    actor: &[(u32, Animation<'_>); 1],
+    clips: &ClipTable,
+    held: bool,
+    cause: &str,
+) {
+    assert!(
+        !held,
+        "{cause}: the change ends the action at the movement step, before the frame's swings"
+    );
+    assert!(!locked(front), "{cause}");
+    assert_ne!(own_overlay(front).as_deref(), Some("q2334_swing"), "{cause}");
+    assert_ne!(
+        actor[0].1.main().clip,
+        clips.index_of("swing").unwrap(),
+        "{cause}: the skill's clip is gone"
+    );
+}
+
+/// SKC-057 (Q-2334): a change between walking and running by `toggle_run` (T) while the own skill action plays on the
+/// whole body ends it on that frame, running to walking and walking to running, and the next press is accepted.
+#[test]
+fn q2334_toggle_run_while_moving_ends_the_own_skill_action() {
+    use cs_world::movement::Mode;
+    let (mut front, mut clock, log) = q2334_session(true, [30.0, 30.0], |script| script);
+    let rig = fixture_rig();
+    let clips = q2334_clips();
+    let layers = Layers::default();
+    step_player(&mut front, &mut clock);
+    let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+    key(&mut front, KeyCode::KeyW, true);
+    for _ in 0..4 {
+        animate_step(&mut front, &mut clock, &mut actor);
+    }
+    assert_eq!(own_mode(&front), Mode::Run);
+    for (press, from, to) in [(1u16, Mode::Run, Mode::Walk), (2, Mode::Walk, Mode::Run)] {
+        let context = format!("{from:?} to {to:?}");
+        front.request_cast(1, None);
+        animate_step(&mut front, &mut clock, &mut actor);
+        assert_eq!(
+            casts(&log).len(),
+            usize::from(press),
+            "{context}: the press fires"
+        );
+        for step in 0..4 {
+            let position = own_position(&front);
+            q2334_own_action(&front, &actor, &clips, from, &format!("{context} step {step}"));
+            animate_step(&mut front, &mut clock, &mut actor);
+            assert!(
+                own_position(&front).distance(position) > 0.01,
+                "{context}: it moves on"
+            );
+        }
+        q2334_own_action(&front, &actor, &clips, from, &context);
+        key(&mut front, KeyCode::KeyT, true);
+        let held = q2334_step(&mut front, &mut clock, &mut actor, &mut PickFixture::default());
+        key(&mut front, KeyCode::KeyT, false);
+        assert_eq!(own_mode(&front), to, "{context}: `toggle_run` changed the state");
+        q2334_own_ended(&front, &actor, &clips, held, &context);
+        let moving = if to == Mode::Walk { "walk" } else { "run" };
+        assert_eq!(
+            actor[0].1.main().clip,
+            clips.index_of(moving).unwrap(),
+            "{context}"
+        );
+    }
+    front.request_cast(1, None);
+    animate_step(&mut front, &mut clock, &mut actor);
+    assert_eq!(casts(&log).len(), 3, "a press after the change is accepted");
+}
+
+/// SKC-057 (Q-2334): a stun while the own skill action plays on the whole body stops the player, and that stop ends the
+/// action on its frame.
+#[test]
+fn q2334_a_stun_while_moving_ends_the_own_skill_action() {
+    use cs_client::session::messages::state_bits::STUNNED;
+    let (mut front, mut clock, _) = q2334_session(true, [30.0, 30.0], |script| {
+        script.on_send(
+            ClientMessage::Emote { action: 1 },
+            [(
+                0,
+                ServerMessage::EntityState {
+                    id: OWN,
+                    state: STUNNED,
+                    hp_pct: 100,
+                },
+            )],
+        )
+    });
+    let rig = fixture_rig();
+    let clips = q2334_clips();
+    let layers = Layers::default();
+    step_player(&mut front, &mut clock);
+    let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+    key(&mut front, KeyCode::KeyW, true);
+    for _ in 0..4 {
+        animate_step(&mut front, &mut clock, &mut actor);
+    }
+    front.request_cast(1, None);
+    for step in 0..4 {
+        animate_step(&mut front, &mut clock, &mut actor);
+        q2334_own_action(
+            &front,
+            &actor,
+            &clips,
+            cs_world::movement::Mode::Run,
+            &format!("step {step}"),
+        );
+    }
+    assert!(!front.world_auto_attack(), "no auto-attack to cut");
+    front.send_world(ClientMessage::Emote { action: 1 }).unwrap();
+    let mut steps = 0;
+    let held = loop {
+        let held = q2334_step(&mut front, &mut clock, &mut actor, &mut PickFixture::default());
+        steps += 1;
+        if own_mode(&front) == cs_world::movement::Mode::Stopped {
+            break held;
+        }
+        q2334_own_action(
+            &front,
+            &actor,
+            &clips,
+            cs_world::movement::Mode::Run,
+            "before the stun",
+        );
+        assert!(steps <= 5, "the stun never stopped the player");
+    };
+    assert!(front.world_controls().unwrap().mover.locks.stunned);
+    q2334_own_ended(&front, &actor, &clips, held, "the stun");
+}
+
+/// Ctrl + a left press on the player `OTHER` in the click-to-move view: the own player follows it (INP-083).
+fn q2334_follow(front: &mut FrontRuntime, clock: &mut FrameLoop) {
+    let mut picks = PickFixture::default();
+    picks.body(OTHER, true, true);
+    key(front, KeyCode::ControlLeft, true);
+    click_target(front, clock, &mut picks, MouseButton::Left, 700.0);
+    key(front, KeyCode::ControlLeft, false);
+    assert_eq!(own_mode(front), cs_world::movement::Mode::Run, "the follow runs");
+}
+
+/// SKC-057, INP-084 (Q-2334): the own player follows another player, and while it follows, an instant skill's action
+/// plays on the whole body: the follow's frames leave it running and end nothing, and reaching the followed player, a
+/// stop, ends the action on that frame, before its clip's end; the next press is accepted.
+#[test]
+fn q2334_reaching_the_followed_player_ends_the_own_skill_action() {
+    let (mut front, mut clock, log) = q2334_session(true, [6.0, 0.0], |script| script);
+    let rig = fixture_rig();
+    let clips = q2334_clips();
+    let layers = Layers::default();
+    step_player(&mut front, &mut clock);
+    let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+    q2334_follow(&mut front, &mut clock);
+    animate_step(&mut front, &mut clock, &mut actor);
+    front.request_cast(1, None);
+    animate_step(&mut front, &mut clock, &mut actor);
+    q2334_own_action(
+        &front,
+        &actor,
+        &clips,
+        cs_world::movement::Mode::Run,
+        "the trigger's frame",
+    );
+    let mut steps = 1;
+    let held = loop {
+        let position = own_position(&front);
+        let held = q2334_step(&mut front, &mut clock, &mut actor, &mut PickFixture::default());
+        steps += 1;
+        if own_mode(&front) == cs_world::movement::Mode::Stopped {
+            break held;
+        }
+        q2334_own_action(
+            &front,
+            &actor,
+            &clips,
+            cs_world::movement::Mode::Run,
+            &format!("following, step {steps}"),
+        );
+        assert!(
+            own_position(&front).distance(position) > 0.01,
+            "step {steps}: it follows"
+        );
+        assert!(
+            steps < SWING_STEPS - 2,
+            "the followed player is reached before the clip's end"
+        );
+    };
+    assert!(steps > 3, "the action played while following");
+    q2334_own_ended(&front, &actor, &clips, held, "the reach");
+    front.request_cast(1, None);
+    animate_step(&mut front, &mut clock, &mut actor);
+    assert_eq!(casts(&log), [request(1, 1, None), request(2, 1, None)]);
+}
+
+/// SKC-057 (Q-2334): following, and a click on open ground that gives the following player a destination, leave it
+/// running: neither changes the movement state, so the own skill action plays on the whole body to its clip's end,
+/// every press until then refused.
+#[test]
+fn q2334_following_and_a_click_that_leave_the_player_running_end_nothing() {
+    let (mut front, mut clock, log) = q2334_session(true, [25.0, 0.0], |script| script);
+    let rig = fixture_rig();
+    let clips = q2334_clips();
+    let layers = Layers::default();
+    step_player(&mut front, &mut clock);
+    let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+    q2334_follow(&mut front, &mut clock);
+    animate_step(&mut front, &mut clock, &mut actor);
+    front.request_cast(1, None);
+    animate_step(&mut front, &mut clock, &mut actor);
+    let mut steps = 1;
+    while locked(&front) {
+        q2334_own_action(
+            &front,
+            &actor,
+            &clips,
+            cs_world::movement::Mode::Run,
+            &format!("step {steps}"),
+        );
+        let position = own_position(&front);
+        match steps {
+            5 => click_button(&mut front, RUN_CURSOR, ButtonState::Pressed),
+            6 => click_button(&mut front, RUN_CURSOR, ButtonState::Released),
+            _ => {}
+        }
+        front.request_cast(1, None);
+        animate_step(&mut front, &mut clock, &mut actor);
+        steps += 1;
+        assert!(
+            own_position(&front).distance(position) > 0.01,
+            "step {steps}: it runs on"
+        );
+        assert_eq!(
+            casts(&log),
+            [request(1, 1, None)],
+            "step {steps}: the press is refused"
+        );
+        assert!(steps <= 2 * SWING_STEPS, "the action never ended");
+        if steps == 7 {
+            assert!(
+                front.world_controls().unwrap().mover.destination.is_some(),
+                "the click gave a destination"
+            );
+        }
+    }
+    assert!(
+        steps >= SWING_STEPS - 1,
+        "the action ended at step {steps}, before its clip's end"
+    );
+    assert_eq!(own_mode(&front), cs_world::movement::Mode::Run);
+    front.request_cast(1, None);
+    animate_step(&mut front, &mut clock, &mut actor);
+    assert_eq!(casts(&log), [request(1, 1, None), request(2, 1, None)]);
+}
+
+/// The moving clips, the 1.5 s `swing` clip and the half-second `strike` clip.
+fn q2337_clips() -> ClipTable {
+    ClipTable::new(vec![
+        Clip::new("idle", 0.0, 1.0),
+        Clip::new("run", 2.0, 62.0),
+        Clip::new("walk", 64.0, 84.0),
+        Clip::new("swing", 20.0, 65.0),
+        Clip::new("strike", 20.0, 35.0),
+    ])
+    .unwrap()
+}
+
+/// INP-085, SKC-057 (Q-2337): a monster (`OTHER`) at `z` metres ahead, own swings predicted at a 0.5 s interval with a
+/// 1 m attack reach, under `skills.busy_through_action` and `skills.predict = predict`, in the click-to-move (orbit)
+/// view with targets that don't block.
+/// Skill 1 is an instant main self-aimed skill whose `cast_action` binds the whole-body `swing` clip, its fire answered
+/// after a tick; skill 2 has a 0.25 s cast time and the unstretched whole-body `q2337_prepare` action (the `swing` clip),
+/// its start answered after six ticks and its fire five later. `attack` binds `strike`. `extend` extends the script.
+fn q2337_session(
+    predict: bool,
+    z: f32,
+    extend: impl FnOnce(WorldScript) -> WorldScript,
+) -> (FrontRuntime, FrameLoop, Recording) {
+    let stats = ServerMessage::SelfStats {
+        hp: 100,
+        hp_max: 100,
+        mp: 100,
+        mp_max: 100,
+        experience: 0,
+        hp_source: None,
+        attack_interval: Some(0.5),
+        attack_reach: Some(1.0),
+        attack_centre_limit: None,
+        stats: vec![],
+    };
+    let instant = ServerMessage::SkillFire {
+        caster: OWN,
+        cast: 40,
+        skill: 1,
+        target: Some(OWN),
+        point: None,
+        item: None,
+        landing: 0.0,
+        seq: Some(1),
+        cooldown: None,
+    };
+    let script = WorldScript::new(OWN)
+        .at(0, stats)
+        .at(0, target_spawn(OTHER, EntityKind::Monster, 0.0, z, 2, 0))
+        .on_send(request(1, 1, None), [(1, instant)])
+        .on_send(
+            request(1, 2, None),
+            [
+                (6, start(OWN, 41, 2, Some(1), 0.25)),
+                (11, fire(OWN, 41, 2, Some(1), 0.0)),
+            ],
+        );
+    let script = extend(script);
+    let own = |row: RowInput<()>| row.with("aim", "self").with("affects", "self");
+    let skills = table(
+        "skills",
+        vec![
+            own(row(1))
+                .with("cast_time", 0.0)
+                .with("cast_action", "q2334_swing"),
+            own(row(2))
+                .with("cast_time", 0.25)
+                .with("cast_action", "q2337_prepare")
+                .with("stretch", false),
+        ],
+    );
+    let source = source(&format!("busy_through_action=true\npredict={predict}"))
+        .with(
+            cs_profile::MANIFEST_ID,
+            "name='cast-test'\nversion='1.0.0'\nprofile_api='3.0'\n[parts]\nvalues=['skills', 'entities']",
+        )
+        .with("profile/entities/entities.toml", "own_swing='predicted'")
+        // INP-090: the monster doesn't block, so a run-up reaches this fixture's 0.5 m attack distance.
+        .with(
+            cs_profile::engine::controls::CONTROLS_FILE,
+            "[camera]\nstart_view='orbit'\n[move]\nblock_factor=0.0",
+        )
+        .with("tables/skills.cstbl", skills.as_bytes())
+        .with(
+            "profile/entities/bindings.toml",
+            "[[binding]]
+kind=['player']
+action='q2334_swing'
+clips=['swing']
+upper=false
+
+[[binding]]
+kind=['player']
+action='q2337_prepare'
+clips=['swing']
+upper=false
+
+[[binding]]
+kind=['player']
+action='attack'
+clips=['strike']",
+        );
+    movement_session_from(script, &source, |content| {
+        npc_templates(content);
+        content.tables.insert("skills".into(), skills);
+    })
+}
+
+/// Selects the monster (Z) and switches auto-attack on (R).
+fn q2337_attack(front: &mut FrontRuntime, clock: &mut FrameLoop, actor: &mut [(u32, Animation<'_>); 1]) {
+    press(front, clock, actor, KeyCode::KeyZ);
+    animate_step(front, clock, actor);
+    press(front, clock, actor, KeyCode::KeyR);
+    assert!(front.world_auto_attack());
+}
+
+/// Selects the monster 6 m ahead and switches auto-attack on: the player runs up to it (INP-085).
+fn q2337_run_up(front: &mut FrontRuntime, clock: &mut FrameLoop, actor: &mut [(u32, Animation<'_>); 1]) {
+    q2337_attack(front, clock, actor);
+    for _ in 0..4 {
+        animate_step(front, clock, actor);
+    }
+    assert_eq!(
+        own_mode(front),
+        cs_world::movement::Mode::Run,
+        "the run-up is under way"
+    );
+}
+
+/// SKC-057, INP-084, INP-085 (Q-2337): an instant skill used during a run-up sends no stop and drops no run-up: the
+/// player runs on toward the monster under the skill's whole-body action, which holds the main cast, and arriving ends
+/// the action and the main cast on that frame, before the clip's end, so the first swing starts there.
+#[test]
+fn q2337_an_instant_skill_during_a_run_up_runs_on_and_arriving_ends_it_with_the_first_swing() {
+    let (mut front, mut clock, log) = q2337_session(true, 6.0, |script| script);
+    let rig = fixture_rig();
+    let clips = q2337_clips();
+    let layers = Layers::default();
+    step_player(&mut front, &mut clock);
+    let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+    q2337_run_up(&mut front, &mut clock, &mut actor);
+    // As recorded (Q-2337), the skill is used about 0.4 s before the arrival: 1.8 m short of the 0.5 m attack distance
+    // at 4.5 m/s.
+    while own_position(&front).z < 3.7 {
+        animate_step(&mut front, &mut clock, &mut actor);
+    }
+    let stops = |log: &Recording| {
+        log.messages()
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry.message,
+                    ClientMessage::MoveInput {
+                        mode: MoveMode::Stop,
+                        ..
+                    }
+                )
+            })
+            .count()
+    };
+    assert_eq!(stops(&log), 0);
+    front.request_cast(1, None);
+    let mut steps = 0;
+    let held = loop {
+        let position = own_position(&front);
+        let held = q2334_step(&mut front, &mut clock, &mut actor, &mut PickFixture::default());
+        steps += 1;
+        if own_mode(&front) == cs_world::movement::Mode::Stopped {
+            break held;
+        }
+        q2334_own_action(
+            &front,
+            &actor,
+            &clips,
+            cs_world::movement::Mode::Run,
+            &format!("step {steps}"),
+        );
+        assert!(
+            own_position(&front).distance(position) > 0.01,
+            "step {steps}: the run-up goes on"
+        );
+        assert_eq!(stops(&log), 0, "step {steps}: no stop is sent");
+        assert!(
+            steps < SWING_STEPS - 2,
+            "the monster is reached before the clip's end"
+        );
+    };
+    assert!(
+        (7..=9).contains(&steps),
+        "the monster is reached {steps} steps after the trigger, not about 0.4 s"
+    );
+    assert!(!held, "arriving ends the action at the movement step");
+    assert!(!locked(&front));
+    assert_eq!(
+        own_overlay(&front).as_deref(),
+        Some("attack"),
+        "the first swing starts on the arrival's frame"
+    );
+    assert_eq!(casts(&log), [request(1, 1, None)]);
+}
+
+/// INP-085, SKC-057 (Q-2337): no new run-up starts while an own instant skill's action holds the main cast: auto-attack
+/// on against the monster in reach, the skill used, and the monster then 10 m away, the player stands until the action
+/// has ended at its clip's end, and then runs up to it.
+#[test]
+fn q2337_no_new_run_up_starts_during_the_own_skill_action() {
+    let (mut front, mut clock, _) = q2337_session(true, 0.2, |script| {
+        script.on_send(
+            ClientMessage::Emote { action: 1 },
+            [(
+                0,
+                entity_move(OTHER, 18, [0.0, 0.0, 10.0], 0.0, MoveMode::Stop, None),
+            )],
+        )
+    });
+    let rig = fixture_rig();
+    let clips = q2337_clips();
+    let layers = Layers::default();
+    step_player(&mut front, &mut clock);
+    let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+    q2337_attack(&mut front, &mut clock, &mut actor);
+    front.request_cast(1, None);
+    animate_step(&mut front, &mut clock, &mut actor);
+    q2334_own_action(
+        &front,
+        &actor,
+        &clips,
+        cs_world::movement::Mode::Stopped,
+        "the trigger's frame",
+    );
+    front.send_world(ClientMessage::Emote { action: 1 }).unwrap();
+    let start = own_position(&front);
+    let mut steps = 1;
+    while locked(&front) {
+        animate_step(&mut front, &mut clock, &mut actor);
+        steps += 1;
+        assert!(front.world_auto_attack(), "step {steps}");
+        assert_eq!(
+            own_mode(&front),
+            cs_world::movement::Mode::Stopped,
+            "step {steps}: no run-up starts during the action"
+        );
+        assert_eq!(own_position(&front), start, "step {steps}");
+        assert!(steps <= 2 * SWING_STEPS, "the action never ended");
+    }
+    assert!(
+        steps >= SWING_STEPS - 1,
+        "the action ended at step {steps}, before its clip's end"
+    );
+    assert!(
+        store(&front).get(OTHER).unwrap().motion.displayed.position.z > 5.0,
+        "the monster is out of reach"
+    );
+    for _ in 0..3 {
+        animate_step(&mut front, &mut clock, &mut actor);
+    }
+    assert_eq!(
+        own_mode(&front),
+        cs_world::movement::Mode::Run,
+        "the run-up starts once the action has ended"
+    );
+}
+
+/// SKC-051, SKC-057, INP-085 (Q-2337): a skill with a cast time used during a run-up ends it: with no prediction the
+/// player stops at once and runs no further while the request waits for the server's start; the start's stop ends
+/// nothing of the cast, whose action plays standing and holds the main cast past its fire, and no new run-up starts
+/// until the cast has ended.
+#[test]
+fn q2337_a_cast_time_skill_during_a_run_up_stops_it_and_keeps_its_cast() {
+    let (mut front, mut clock, log) = q2337_session(false, 6.0, |script| script);
+    let rig = fixture_rig();
+    let clips = q2337_clips();
+    let layers = Layers::default();
+    step_player(&mut front, &mut clock);
+    let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+    q2337_run_up(&mut front, &mut clock, &mut actor);
+    front.request_cast(2, None);
+    animate_step(&mut front, &mut clock, &mut actor);
+    assert_eq!(
+        own_mode(&front),
+        cs_world::movement::Mode::Stopped,
+        "the request ends the run-up at once"
+    );
+    let stopped = own_position(&front);
+    let mut steps = 1;
+    while own_overlay(&front).as_deref() != Some("q2337_prepare") {
+        assert!(locked(&front), "step {steps}: the request holds the main cast");
+        animate_step(&mut front, &mut clock, &mut actor);
+        steps += 1;
+        assert_eq!(own_position(&front), stopped, "step {steps}: no further run-up");
+        assert!(steps <= 8, "the cast's start never came");
+    }
+    assert!(
+        steps >= 3,
+        "the request waited {steps} steps for the cast's start"
+    );
+    let mut playing = 0;
+    while locked(&front) {
+        assert_eq!(
+            own_overlay(&front).as_deref(),
+            Some("q2337_prepare"),
+            "step {steps}: the cast's action plays on"
+        );
+        assert_eq!(
+            own_mode(&front),
+            cs_world::movement::Mode::Stopped,
+            "step {steps}"
+        );
+        assert_eq!(own_position(&front), stopped, "step {steps}: no new run-up");
+        animate_step(&mut front, &mut clock, &mut actor);
+        steps += 1;
+        playing += 1;
+        assert!(steps <= 3 * SWING_STEPS, "the cast never ended");
+    }
+    assert!(
+        playing >= 5,
+        "the cast's action ended after {playing} steps, before its fire"
+    );
+    assert_eq!(casts(&log), [request(1, 2, None)]);
+    for _ in 0..3 {
+        animate_step(&mut front, &mut clock, &mut actor);
+    }
+    assert_eq!(
+        own_mode(&front),
+        cs_world::movement::Mode::Run,
+        "the run-up starts again once the cast has ended"
+    );
 }

@@ -37,6 +37,15 @@ pub enum CombatTestCommand {
     /// MCS-111); answers `Count` with the zone's open stalls.
     FillStalls(usize),
     AdvanceTicks(u64),
+    /// Sets the id the zone's next cast starts its search at (cast ids are per zone and wrap,
+    /// SKS-030), so a test can reach a wrapped id without four billion casts.
+    NextCastId(u32),
+    /// Marks the player's inventory as waiting on an item transfer's write (or clears it), as a
+    /// pending clan, rename or trade write does; item edits meanwhile answer `busy`.
+    ItemTransferPending {
+        entity: EntityId,
+        pending: bool,
+    },
     /// Runs one tick whose zone clock moved on by this much since the last tick: a stalled tick
     /// (WLD-010, Q-1668). Answers `TickTimes`.
     StallTick(Duration),
@@ -258,6 +267,12 @@ pub(in crate::zone) async fn run(ctx: &mut Zone, command: CombatTestCommand) -> 
                 .time
                 .advance_for_test(elapsed, game)
                 .map(CombatTestReply::ClockAdvanced);
+        }
+        CombatTestCommand::NextCastId(id) => {
+            ctx.next_cast = id;
+        }
+        CombatTestCommand::ItemTransferPending { entity, pending } => {
+            ctx.residents.get_mut(&entity)?.inventory.transfer_pending = pending;
         }
         CombatTestCommand::MallTime(time) => {
             ctx.mall_test_time = Some(time);

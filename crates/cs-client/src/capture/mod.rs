@@ -29,6 +29,9 @@ pub use runner::{run, validate_manifest};
 #[doc(hidden)]
 pub use session::input::{play_step, step_input};
 #[cfg(feature = "dev")]
+#[doc(hidden)]
+pub use session::sequence::{events::Event as SequenceEvent, record::EventRecorder};
+#[cfg(feature = "dev")]
 pub(crate) use session::smoke::observe_item_icon;
 #[cfg(feature = "dev")]
 pub use session::smoke::{
@@ -44,7 +47,11 @@ pub use {content::Content, scene::Scene};
 pub fn command(args: &[std::ffi::OsString]) -> Option<std::process::ExitCode> {
     use std::{ffi::OsStr, process::ExitCode};
     let is_capture = |arg: &OsStr| {
-        arg == "--run-captures" || arg == "--capture" || arg == "--run-session" || arg == "--smoke"
+        arg == "--run-captures"
+            || arg == "--capture"
+            || arg == "--run-session"
+            || arg == "--run-sequences"
+            || arg == "--smoke"
     };
     if !args.iter().any(|arg| is_capture(arg)) {
         return None;

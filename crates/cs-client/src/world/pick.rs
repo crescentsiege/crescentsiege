@@ -1147,10 +1147,18 @@ impl WorldEntities {
         scene: &impl PickScene,
         now: f64,
     ) {
-        let target = self.attack_target(rules).filter(|_| {
+        // INP-085, SKC-057 (Q-2337): with `skills.busy_through_action` a run-up under way goes on through an own instant
+        // main cast, INP-084 steering it, and arriving ends the cast's action; a new one doesn't start until the cast
+        // no longer holds the lock. A cast with a cast time stops the player first (SKC-051), which ends the run-up.
+        let profile = &rules.content.profile;
+        let through_cast = |entity: &Entity| {
+            controls.chasing() == Some(entity.id) && self.skills.instant_main_lock(&self.store, profile)
+        };
+        let target = self.attack_target(rules).filter(|entity| {
             self.targeting.attacking
-                && controls.camera.click_to_move(&rules.content.profile)
-                && !controls.attack_locked()
+                && controls.camera.click_to_move(profile)
+                && !controls.attack_locked_but_casting()
+                && (!controls.mover.locks.casting || through_cast(entity))
                 && !rules.automatic_skill_attack(&self.store)
                 && (rules.content.profile.bool("controls.chase_after_swing") != Some(true)
                     || self.store.own_swing_ready(now))
@@ -2321,12 +2329,15 @@ impl FrontRuntime {
         input.mouse.left = left;
         self.input.frame = input;
         if result.movement_changed {
-            // SKC-057 (Q-2289, Q-2330): a movement command that changed the movement state ends the own skill action,
-            // and so does any other change of it in the movement step: a blocked step (also each held key's blocked
-            // command against an obstacle, INP-093) and the arrival at a click-to-move destination.
+            // SKC-057 (Q-2289, Q-2330, Q-2334): a movement command that changed the movement state ends the own skill
+            // action, and so does any other change of it in the movement step: a blocked step (also each held key's
+            // blocked command against an obstacle, INP-093), the arrival at a click-to-move destination, a follow's
+            // start or reach, a stun's stop and `toggle_run` between walking and running.
             entities.end_own_skill_action(controls, &self.content.profile, self.time.now);
         }
         self.player.as_mut()?.sync_placement(controls, Some(entities));
+        // INP-093 (Q-2330): a held key's command against an obstacle starts the moving clip before the stopped one.
+        entities.store.pass_own_movement(controls.passed_moving());
         if result.cancel_auto_attack {
             entities.targeting.stop(&mut effects);
             controls.stop_chase();
@@ -2468,10 +2479,15 @@ impl FrontRuntime {
         if let Some(entities) = &mut self.world_entities {
             entities.judge_stances(&self.content);
         }
-        effects
+        let marker = effects
             .marker
             .or(result.marker)
-            .filter(|_| !self.input.world.ground_aiming)
+            .filter(|_| !self.input.world.ground_aiming);
+        // INP-081, INP-093 (Q-2339): the marker on show, replaced by this frame's and gone when its time is up.
+        if let Some(controls) = &mut self.world_controls {
+            controls.show_marker(&self.content.profile, marker, self.time.now);
+        }
+        marker
     }
 
     fn toggle_target_window(&mut self, name: &str) {

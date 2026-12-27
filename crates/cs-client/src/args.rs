@@ -59,6 +59,11 @@ Options:
   --dev --ui-test               open the entry and IME test screen (developer build)
   --dev --smoke                 playtest a release with --content and --report <dir>
                                 [--walk-routes <dir>: the walk routes folder]
+  --dev --run-sequences <dir>   play the matrix's sequences against --content <release> and compare
+                                their event lines with the reference runs; report in --report <dir>
+                                [--filter <row id or sequence>: only that row or sequence]
+                                [--compare <report>: compare an earlier report's lines again, in place of
+                                 --content; nothing is played]
   --dev --run-captures <dir>    compare front captures with --content and --report <dir>
                                 [--filter <capture>: only the capture with that folder name or path]
                                 [--fit-npc-facing <template>[@x,z] with --filter: print each heading's

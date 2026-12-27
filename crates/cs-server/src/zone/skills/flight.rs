@@ -214,3 +214,29 @@ impl Zone {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Flights;
+    use crate::zone::skills::casting::test_flight;
+
+    /// SKS-130: a landing leaving the air frees its place in the caster's 16; once the caster has
+    /// 16 in the air again the next lands at fire.
+    #[test]
+    fn sks_130_a_removed_landing_frees_its_place_in_the_casters_sixteen() {
+        let mut pending = Flights::default();
+        for id in 0..16 {
+            pending.insert(test_flight(1, id, 50));
+        }
+        assert_eq!(pending.landing_tick(&test_flight(1, 16, 50), 1), 1);
+        assert!(pending.remove(3).is_some());
+        assert!(!pending.contains(3) && pending.contains(4));
+        assert_eq!(pending.landing_tick(&test_flight(1, 16, 50), 1), 50);
+        pending.insert(test_flight(1, 16, 50));
+        assert_eq!(pending.landing_tick(&test_flight(1, 17, 50), 1), 1);
+        for id in (0..17).filter(|&id| id != 3) {
+            assert!(pending.remove(id).is_some());
+        }
+        assert_eq!(pending.landing_tick(&test_flight(1, 18, 50), 1), 50);
+    }
+}

@@ -72,6 +72,8 @@ use super::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(20);
+/// REF-020A (Q-2349): the frames after the start's selection in which the own figure's weapon stance starts its blend.
+const STANCE_FRAMES: usize = 4;
 
 /// The longest a timed server event, or a still compared on the session's clock, holds the timeline for the world.
 const WORLD_HOLD: Duration = Duration::from_secs(60);
@@ -121,6 +123,8 @@ pub(super) struct Live<'a> {
     pub fit: Option<super::fit::Fit>,
     /// REF-017 (Q-2100): a larger capture's listed windows, checked open at each of its marks.
     pub listed: Option<ListedWindows>,
+    /// TST-050: a played sequence's event line, recorded each frame, and the recorded time the play runs to.
+    pub events: Option<(super::sequence::record::EventRecorder, f64)>,
     /// Q-2029 (REF-033): the start's `[[npc_pose]]` pins, which the client's NPCs hold from world entry.
     poses: Option<super::pose::Poses>,
     /// Q-2037 (REF-033): the capture's `[[cloud_phase]]` pins, each drawn in its checkpoint's first compared frame.
@@ -326,6 +330,7 @@ impl<'a> Live<'a> {
             first_session_boxes: BTreeSet::new(),
             fit: None,
             listed: None,
+            events: None,
             poses,
             clouds,
             previews,
@@ -659,6 +664,78 @@ impl<'a> Live<'a> {
         self.setup(recording, 0.0)?;
         let clock = arrive::Clock::new(&recording.steps, self.rate, arrive::ARRIVE_WAIT);
         self.apply_environment(0, &clock)?;
+        self.select_start_placement(recording)?;
+        Ok(())
+    }
+
+    /// REF-020A (Q-2349): the start's `selected` placement becomes the character's selection once the character is in
+    /// the world and the client knows the placement, before t = 0, through the client's own selection (as a pick's):
+    /// the target ring and bar show from the first frame, and auto-attack stays off. For an attackable one the
+    /// character's weapon stance (KOP-105) is already blended in: the blend its main controller starts into it is
+    /// completed at once.
+    fn select_start_placement(&mut self, recording: &Recording) -> Result<()> {
+        let Some(placement) = recording
+            .manifest
+            .session
+            .start
+            .placements
+            .iter()
+            .find(|placement| placement.selected())
+        else {
+            return Ok(());
+        };
+        let name = placement.id.clone();
+        let id = self
+            .placed
+            .get(&name)
+            .map(|placed| placed.id)
+            .ok_or_else(|| format!("selected placement {name:?} was not placed (REF-020A, Q-2349)"))?;
+        let own = |front: &FrontRuntime| front.world_entities().and_then(|store| store.own());
+        let deadline = Deadline::new(&self.link.borrow(), TIMEOUT);
+        // In view: the client has the placement, alive, and the own figure's model is loaded.
+        while !(self
+            .front
+            .world_entities()
+            .and_then(|store| store.get(id))
+            .is_some_and(|entity| entity.life == cs_world::entities::Life::Alive)
+            && own(&self.front).is_some_and(|own| self.renderer.scene.session_main(own).is_some()))
+        {
+            if deadline.passed() {
+                return Err(format!(
+                    "session timed out waiting for the selected placement {name:?} in view (REF-020A, Q-2349)"
+                )
+                .into());
+            }
+            // The figures' models load for what is drawn.
+            let now = self.front.front_time().now;
+            self.draw_for_press(now)?;
+            self.step()?;
+        }
+        self.front.select_party_target(Some(id));
+        if self.front.world_target() != Some(Selection::Entity(id)) {
+            return Err(format!("the client did not select placement {name:?} (REF-020A, Q-2349)").into());
+        }
+        if !self.front.world_hostile(id) {
+            return Ok(());
+        }
+        // The weapon stance starts on the next frames, with the blend its binding gives; it is completed here.
+        for _ in 0..STANCE_FRAMES {
+            self.step()?;
+            let Some(own) = own(&self.front) else { break };
+            let Some(mut main) = self.renderer.scene.session_main(own) else {
+                break;
+            };
+            if main.blend.take().is_some() {
+                if let Some(replaced) = self.renderer.scene.session_draw_main(own, main) {
+                    replaced?;
+                }
+                return Ok(());
+            }
+        }
+        self.notes.push(format!(
+            "selected placement {name:?}: the character's main controller started no blend into its weapon stance in \
+             {STANCE_FRAMES} frames, so none was completed (REF-020A, Q-2349)"
+        ));
         Ok(())
     }
 
@@ -1589,6 +1666,16 @@ impl<'a> Live<'a> {
             {
                 Some("Death")
             }
+            // Q-2343: a placed monster leaving the world, where the character's client has it.
+            Event::Despawn { entity: id }
+                if self.placed.get(id).is_some_and(|placed| {
+                    self.front
+                        .world_entities()
+                        .is_some_and(|world| world.get(placed.id).is_some())
+                }) =>
+            {
+                Some("EntityDespawn")
+            }
             // The member's party gets its status; the character its own status update.
             Event::PartyStatus { member, .. } => Some(if setup::is_own(member) {
                 "StatusUpdate"
@@ -1960,6 +2047,18 @@ impl<'a> Live<'a> {
                 self.fix_start_effects()?;
             }
             while self.front.poll_world().is_some() {}
+            // TST-050: the event line takes this frame's lines and the own figure as the client stands after it.
+            if let Some((recorder, _)) = self.events.as_mut() {
+                let own = self.front.world_entities().and_then(|store| store.own());
+                let drawn = own.and_then(|id| self.renderer.scene.entity_clips(id));
+                recorder.observe(&self.front, t, drawn);
+                // TST-051A: how long the own figure's main controller still blends into its clip.
+                let left = own
+                    .and_then(|id| self.renderer.scene.session_main(id))
+                    .and_then(|main| main.blend)
+                    .map(|blend| f64::from(blend.time - blend.elapsed));
+                recorder.blend(t, left);
+            }
             // REF-014 (Q-1920): the armed mark is taken on the run's first frame of its held loading screen, whatever
             // its `t`; a run that shows none within the world bound after the mark's time fails at the mark.
             let mut held = None;
@@ -2082,6 +2181,10 @@ impl<'a> Live<'a> {
                 && self.corpses.is_empty()
                 && self.notices_due.is_none()
                 && gestures.is_empty()
+                && self
+                    .events
+                    .as_ref()
+                    .is_none_or(|(_, end)| clock.run_time(*end).is_some_and(|end| t + 1e-9 >= end))
                 && !report
                     .as_ref()
                     .is_some_and(|report| report.has_scheduled_frames())
@@ -2328,6 +2431,7 @@ impl<'a> Live<'a> {
     /// return the deadline for closing entry scenes (Q-1005).
     fn arrive(&mut self, recording: &Recording, t: f64) -> Result<Option<f64>> {
         self.setup(recording, t)?;
+        self.select_start_placement(recording)?;
         let deadline = first_world_checkpoint(&recording.checkpoints, t);
         if deadline.is_some_and(|deadline| t < deadline) {
             self.skip_entry_scene(t);

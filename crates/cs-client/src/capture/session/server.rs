@@ -734,8 +734,12 @@ impl Embedded {
         let template = placement.template.ok_or("NPC placement needs template")?;
         let zone = self.replay.ok_or("missing replay zone")?.1;
         // A corpse is held, so its corpse stays. Q-1761: a placed monster is held, so it never attacks on its own (a
-        // held NPC runs no AI: no search, pursuit or reaction to a strike); the events drive any fight.
-        let hold = placement.hold || placement.dead || placement.kind == PlacementKind::Monster;
+        // held NPC runs no AI: no search, pursuit or reaction to a strike); the events drive any fight. TST-050: so is
+        // a `peaceful` one, which takes hits and never strikes back.
+        let hold = placement.hold
+            || placement.peaceful
+            || placement.dead
+            || placement.kind == PlacementKind::Monster;
         let spawned = match placement.npc_type {
             Some(kind) => {
                 let kind = u8::try_from(kind).map_err(|_| format!("NPC type {kind} is above 255"))?;
@@ -1038,6 +1042,16 @@ impl Embedded {
                 && placed.contains_key(victim) =>
             {
                 self.kill_npc(victim, killer.as_deref(), lookup(victim)?).await?;
+            }
+            // Q-2343: a placed monster leaves the world without a death.
+            Event::Despawn { entity } => {
+                let what = format!("despawn of {entity:?}");
+                server
+                    .despawn_npc_for_test(world, zone, lookup(entity)?)
+                    .await
+                    .map_err(|error| {
+                        hook_refusal(&what, &error, "the monster is not alive in the replay zone")
+                    })?;
             }
             Event::PartyStatus { member, kind, value } => {
                 let what = format!("party_status {kind} of {member:?}");

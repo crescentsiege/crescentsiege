@@ -751,7 +751,8 @@ async fn t_gm_01_and_t_ses_04_command_levels_effects_and_audit() {
         ok(gm(&mut operator, "zone 2").await);
         let change = zone_change(&mut operator).await;
         assert_eq!(change.zone, 2);
-        assert_eq!(change.position, [16.0, 0.875, 16.0]);
+        // No arrival row: the zone's start, on the ground beneath it as WLD-097 places it (Q-2335).
+        assert_eq!(change.position, [16.0, 0.25, 16.0]);
         operator.zone_ready(2).await.unwrap();
         ok(gm(&mut operator, "goto Guide").await);
         assert_eq!(zone_change(&mut operator).await.zone, 1);

@@ -423,3 +423,41 @@ async fn fms_011_sks_088_a_cast_paid_from_the_bag_leaves_the_familiar_item_empty
     );
     world.end().await;
 }
+
+/// SKS-036, SKS-088: a familiar cast whose item cost has a count of 0 takes nothing and writes
+/// no item change: the owner's saved item revision is the same after the fire.
+#[tokio::test]
+async fn sks_036_088_a_familiar_cast_with_a_zero_item_count_writes_no_item_change() {
+    let _timed = Timed::start("sks_036_088_zero_count");
+    // The table's `item_count` is at least 1; the cost rule gives 0.
+    let skills = format!("{SKILLS}{SUPPLY_SPELL}");
+    let world = start(&[
+        ("profile/rules/regen.luau", NO_REGEN),
+        (
+            "profile/rules/cost.luau",
+            "return { skill_cost = function(caster, skill)
+                if skill.id == 5 then return {mp = 0, hp = 0, item = 604, item_count = 0} end
+                return {mp = 0, hp = 0, item_count = 1}
+            end }",
+        ),
+        ("tables/skills.toml", &skills),
+    ])
+    .await;
+    const SERIAL: u64 = 700;
+    let id = owner(
+        &world,
+        "Keeper",
+        GmLevel::Player,
+        holding(vec![worn(SERIAL, 600), instance(1, 4, 81, 604, 3)]),
+    )
+    .await;
+    record(&world, id, SERIAL, 1, "Swift", |_| ()).await;
+    let (mut bot, owner_entity, _) = world.join("Keeper", id).await;
+    summon(&mut bot, 1, 1).await;
+    let before = world.saved(id).await.item_revision;
+    bot.familiar_cast(skill(2, 5)).unwrap();
+    let (_, paid) = fired_and_paid(&mut bot, 2, owner_entity).await;
+    assert!(paid.is_empty(), "{paid:?}");
+    assert_eq!(world.saved(id).await.item_revision, before);
+    world.end().await;
+}

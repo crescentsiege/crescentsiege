@@ -5,7 +5,7 @@ use cs_proto::{
     ArrivalKind, DisconnectReason, EntityAction, EntityDespawn, EntityDespawnReason, EntityId, EntityKind,
     EntityMove, EntityState, MoveCorrection, MoveInput, MoveMode, Role, SelfStats, ServerMessage, Teleport,
 };
-use cs_storage::{CharId, GmLevel};
+use cs_storage::{CharId, GmLevel, ZoneId};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -412,6 +412,41 @@ impl Zone {
             position,
             ..destination
         };
+        self.place_corrected(entity, destination, exempt).await
+    }
+
+    /// Q-2335: place a resident at `zone`'s arrival point for its nation (WLD-097's arrival without a
+    /// point: [`Self::zone_arrival`], which already applies the arrival check), unrestricted as a GM
+    /// placement is.
+    pub(super) async fn place_at_arrival(&mut self, entity: EntityId, zone: ZoneId) -> Result<(), ZoneError> {
+        let player = self
+            .residents
+            .get(&entity)
+            .filter(|resident| !resident.frozen)
+            .ok_or(ZoneError::Missing)?;
+        let (destination, _) = self.zone_arrival(zone, player).ok_or(ZoneError::Placement)?;
+        self.place_corrected(entity, destination, true).await
+    }
+
+    /// A GM summon or a deferred one (ZoneReady): a given point or a zone's arrival point.
+    pub(super) async fn place_destination(
+        &mut self,
+        entity: EntityId,
+        destination: super::Destination,
+    ) -> Result<(), ZoneError> {
+        match destination {
+            super::Destination::At(placement) => self.place_unrestricted(entity, placement).await,
+            super::Destination::Arrival(zone) => self.place_at_arrival(entity, zone).await,
+        }
+    }
+
+    /// Complete a placement whose point already passed the destination's arrival check (ZON-050).
+    async fn place_corrected(
+        &mut self,
+        entity: EntityId,
+        destination: Placement,
+        exempt: bool,
+    ) -> Result<(), ZoneError> {
         if exempt && destination.zone != self.map.server.id {
             return self
                 .transfer_admitted(entity, destination, EntityDespawnReason::Zone, None, None, None)
