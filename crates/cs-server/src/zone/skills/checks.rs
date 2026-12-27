@@ -62,6 +62,12 @@ impl Zone {
         self.simulation.data.skills.skills.as_ref()?.get(id)
     }
 
+    /// SKS-058: whether `silenced` lets this skill be cast (`usable_silenced`).
+    pub(in crate::zone) fn usable_silenced(&self, id: u32) -> bool {
+        self.skill_row(id)
+            .is_some_and(|skill| skill.flags.contains(SkillFlag::UsableSilenced))
+    }
+
     pub(super) fn cast_check(
         &self,
         caster: EntityId,

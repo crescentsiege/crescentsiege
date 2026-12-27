@@ -761,7 +761,14 @@ impl Hotkey {
             .skills
             .pointer(ui, &core.copy, data, input.frame, pointer && core.hand.is_none());
         let placement = match drop {
-            Drop::Captured => return (true, Vec::new()),
+            Drop::Captured => {
+                #[cfg(feature = "dev")]
+                self.trace_taken(
+                    input.actions,
+                    "the skill window's pointer (a skill picked up, dragged or right-pressed this frame)",
+                );
+                return (true, Vec::new());
+            }
             Drop::AtCursor(skill) => hovered.map(|key| (key, skill)),
             Drop::FirstEmpty(skill) => bindings
                 .keys()
@@ -773,6 +780,11 @@ impl Hotkey {
             self.assign(data, key, Some(Reference::Skill(skill)));
         }
         if !matches!(drop, Drop::None) {
+            #[cfg(feature = "dev")]
+            self.trace_taken(
+                input.actions,
+                "a skill dropped on the bar from the skill window this frame",
+            );
             return (true, Vec::new());
         }
         let mut effects = Vec::new();

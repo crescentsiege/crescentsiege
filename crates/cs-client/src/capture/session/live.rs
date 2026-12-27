@@ -578,7 +578,9 @@ impl<'a> Live<'a> {
     /// Q-2136 (REF-030): `first_session` is client side only. Such a character keeps the client's first-session
     /// tips and the National Point box, but the replay still closes what the server opens on a new character's
     /// entry (the story scene, its text overlay and quest pop-ups), which the recorded character had not seen.
-    pub fn skip_entry_scene(&mut self, t: f64) {
+    ///
+    /// Closes at most one of them, and returns whether it closed one.
+    pub fn skip_entry_scene(&mut self, t: f64) -> bool {
         let closes = |item| closes_on_entry(item, self.first_session);
         let kind = if closes(EntryItem::StoryScene) && self.front.skip_scene() {
             "story scene"
@@ -595,9 +597,9 @@ impl<'a> Live<'a> {
             self.notes.push(format!(
                 "closed the status warning box {text:?} shown on entry at {t:.1} s (Q-1745)"
             ));
-            return;
+            return true;
         } else {
-            return;
+            return false;
         };
         let reason = if self.first_session {
             "Q-1005, Q-2136"
@@ -607,6 +609,42 @@ impl<'a> Live<'a> {
         self.notes.push(format!(
             "closed a {kind} the release opened on the new character's entry at {t:.1} s ({reason})"
         ));
+        true
+    }
+
+    /// TST-050 (Q-1005, Q-1745, Q-2136): a played sequence's event line and frames start at t = 0, so what the entry
+    /// has opened by then is closed before it, through [`Self::skip_entry_scene`] and with its notes (at 0.0 s): the
+    /// capture replay closes it on the frames before its first checkpoint, which it compares none of, and the frames
+    /// before a played sequence's t = 0 are the ones it records nothing of. Each pass closes all that is open; the
+    /// client then steps on while a closed story scene or overlay still fades, or until the next queued pop-up shows.
+    /// What opens after t = 0 is closed on the frames before the first acting step ([`Self::entry_deadline`]).
+    pub fn close_entry_before_play(&mut self) -> Result<()> {
+        let deadline = Deadline::new(&self.link.borrow(), TIMEOUT);
+        loop {
+            let mut closed = false;
+            while self.skip_entry_scene(0.0) {
+                closed = true;
+            }
+            // A story dialogue, which only its choices end, is no entry item the replay closes.
+            let fading = self.front.scene_active()
+                || (self.front.story_windows_shown() && !self.front.story_dialogue_shown());
+            if !closed && !fading {
+                return Ok(());
+            }
+            if deadline.passed() {
+                return Err(
+                    "a played start's entry pop-ups were still closing after the session timeout (Q-1005, TST-050)"
+                        .into(),
+                );
+            }
+            self.step()?;
+        }
+    }
+
+    /// Q-1005, Q-1745, Q-2136: the recorded time before which the entry pop-ups are closed, for a character in the world
+    /// from `arrival` ([`entry_deadline`]).
+    fn entry_deadline(&self, recording: &Recording, arrival: f64) -> Option<f64> {
+        entry_deadline(recording, self.events.is_some(), arrival)
     }
 
     fn login(&mut self, recording: &Recording, local_password: Option<&str>) -> Result<()> {
@@ -1868,7 +1906,7 @@ impl<'a> Live<'a> {
         let mut entry_scene_deadline = if setup_on_arrival {
             None
         } else {
-            first_world_checkpoint(&recording.checkpoints, 0.0)
+            self.entry_deadline(recording, 0.0)
         };
         // A session that starts in the world has arrived by its first frame.
         let mut in_world = !setup_on_arrival && world_ready(&mut self.front);
@@ -2453,7 +2491,7 @@ impl<'a> Live<'a> {
     fn arrive(&mut self, recording: &Recording, t: f64) -> Result<Option<f64>> {
         self.setup(recording, t)?;
         self.select_start_placement(recording)?;
-        let deadline = first_world_checkpoint(&recording.checkpoints, t);
+        let deadline = self.entry_deadline(recording, t);
         if deadline.is_some_and(|deadline| t < deadline) {
             self.skip_entry_scene(t);
         }
@@ -3240,6 +3278,22 @@ fn loading_marks(recording: &Recording) -> Result<Vec<LoadingMark<'_>>> {
     Ok(marks)
 }
 
+/// Q-1005, Q-1745, Q-2136: the recorded time before which the entry pop-ups are closed, for a character in the world
+/// from `arrival`: a capture's first in-world checkpoint; for a `played` sequence (TST-050), which has no checkpoints
+/// and records every frame from t = 0, its first acting step.
+fn entry_deadline(recording: &Recording, played: bool, arrival: f64) -> Option<f64> {
+    if played {
+        recording
+            .steps
+            .iter()
+            .filter(|step| acts(&step.action) && step.t >= arrival)
+            .map(|step| step.t)
+            .min_by(f64::total_cmp)
+    } else {
+        first_world_checkpoint(&recording.checkpoints, arrival)
+    }
+}
+
 fn first_world_checkpoint(checkpoints: &[model::Checkpoint], arrival: f64) -> Option<f64> {
     checkpoints
         .iter()
@@ -3499,6 +3553,31 @@ mod tests {
         assert_eq!(first_world_checkpoint(&checkpoints, 2.0), Some(4.0));
         assert_eq!(first_world_checkpoint(&checkpoints, 4.0), Some(4.0));
         assert_eq!(first_world_checkpoint(&checkpoints, 7.0), None);
+    }
+
+    /// TST-050 (Q-1005, Q-1745, Q-2136): a played sequence has no checkpoints; what opens after its t = 0 is closed on
+    /// the frames before its first acting step (a `wait` or `mark` acts on nothing), at or after the arrival. A capture
+    /// keeps its first in-world checkpoint.
+    #[test]
+    fn tst_050_a_played_sequence_closes_the_entry_pop_ups_before_its_first_acting_step() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        std::fs::write(
+            temp.path().join("start.toml"),
+            "[session.start.character]\nrace = 1\nclass = 1\nlevel = 2\nzone = 1\nposition = [12, 0, 12]\n\
+             heading = 0\n",
+        )?;
+        std::fs::write(
+            temp.path().join("steps.toml"),
+            "[[step]]\nt = 0.2\naction = 'wait'\n[[step]]\nt = 0.4\naction = 'mark'\nname = 'still'\n\
+             [[step]]\nt = 0.6\naction = 'key'\nname = '1'\n[[step]]\nt = 1.5\naction = 'key'\nname = '2'\n",
+        )?;
+        let (recording, _) = Recording::read_sequence(temp.path(), "played".into())?;
+        assert!(recording.checkpoints.is_empty());
+        assert_eq!(entry_deadline(&recording, true, 0.0), Some(0.6));
+        assert_eq!(entry_deadline(&recording, true, 1.0), Some(1.5));
+        assert_eq!(entry_deadline(&recording, true, 2.0), None);
+        assert_eq!(entry_deadline(&recording, false, 0.0), None);
+        Ok(())
     }
 
     /// REF-030 (Q-1847): the run goes on to a still's row `t` only, its `settle` adding no delay; a motion sequence

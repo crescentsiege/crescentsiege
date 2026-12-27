@@ -1817,6 +1817,153 @@ fn t_skc_052_predicts_fire_on_the_rounded_tick_and_keeps_cast_stretch() {
     assert!((fired.unwrap() - 0.15).abs() < 1e-6);
 }
 
+/// A frame of 1/30 s.
+const STEP_30: &str = "0.0333333";
+
+/// SKC-052 (Q-2367, Q-2370): skill 1 is cast on the caster itself in 0.75 s, with no action whose hit event a
+/// landing waits for. The server starts it on the request (cast 8) and then sends `replies`, each its stub ticks of
+/// 1/30 s after the request went out; frames last `step` seconds.
+fn full_time_session(step: &str, replies: Vec<(u32, ServerMessage)>) -> (FrontRuntime, FrameLoop, Recording) {
+    let mut messages = vec![(0, start(OWN, 8, 1, Some(1), 0.75))];
+    messages.extend(replies);
+    let script = world().on_send(request(1, 1, None), messages);
+    let (mut front, mut clock, log) = movement_session_at_step(script, &source(""), step, |content| {
+        content.tables.insert(
+            "skills".into(),
+            table(
+                "skills",
+                vec![
+                    row(1)
+                        .with("aim", "self")
+                        .with("affects", "self")
+                        .with("cast_time", 0.75),
+                ],
+            ),
+        );
+    });
+    step_player(&mut front, &mut clock);
+    (front, clock, log)
+}
+
+/// The own fire lines (`skills.messages.using`) shown so far.
+fn fire_lines(front: &FrontRuntime) -> usize {
+    front
+        .hud()
+        .unwrap()
+        .lines()
+        .iter()
+        .filter(|line| line.text == "Fire Fixture")
+        .count()
+}
+
+/// The back steps sent so far.
+fn back_moves(log: &Recording) -> usize {
+    log.messages()
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry.message,
+                ClientMessage::MoveInput {
+                    mode: MoveMode::Back,
+                    ..
+                }
+            )
+        })
+        .count()
+}
+
+/// Keys skill 1 in the frame just played and plays a little over a second of frames of `step` seconds. Before the
+/// first frame whose time after the key's frame `press` accepts, the back key goes down, so that frame takes it.
+/// Returns the time after the key's frame of the frame that first showed the fire, if one did.
+fn play_cast(
+    front: &mut FrontRuntime,
+    clock: &mut FrameLoop,
+    step: &str,
+    press: impl Fn(f64) -> bool,
+) -> Option<f64> {
+    let seconds = f64::from(step.parse::<f32>().unwrap());
+    let keyed = front.front_time().now;
+    front.request_cast(1, None);
+    let (mut fired, mut pressed) = (None, false);
+    for _ in 0..(1.1 / seconds).ceil() as usize {
+        if !pressed && press(front.front_time().now + seconds - keyed) {
+            key(front, KeyCode::KeyS, true);
+            pressed = true;
+        }
+        step_player(front, clock);
+        if fired.is_none() && fire_lines(front) > 0 {
+            fired = Some(front.front_time().now - keyed);
+        }
+    }
+    fired
+}
+
+/// T-SKC-06 (SKC-052, Q-2367, Q-2370): a 0.75 s cast fires on the first frame at or after 0.75 s past the frame
+/// that took its key, never on the frame before, at 30, 60 and 24 frames a second.
+#[test]
+fn skc_052_q_2367_the_own_fire_comes_on_the_first_frame_at_or_after_its_full_time() {
+    for step in [STEP_30, "0.0166667", "0.0416667"] {
+        let (mut front, mut clock, _) = full_time_session(step, vec![]);
+        let seconds = f64::from(step.parse::<f32>().unwrap());
+        let fired = play_cast(&mut front, &mut clock, step, |_| false)
+            .unwrap_or_else(|| panic!("{step}: the cast never fired"));
+        assert!(fired >= 0.75, "{step}: fired {fired} s after the key's frame");
+        assert!(
+            fired - seconds < 0.75,
+            "{step}: fired {fired} s after the key's frame, a frame late"
+        );
+        assert_eq!(fire_lines(&front), 1, "{step}");
+    }
+}
+
+/// T-SKC-06 (SKC-052, SKC-056, Q-2367, Q-2370): with no server fire come, the back key taken in the frame the cast's
+/// predicted fire falls in cancels the cast: it never fires, the back step goes out and the cast's lock is gone.
+#[test]
+fn skc_052_q_2367_a_back_key_in_the_fires_own_frame_cancels_the_cast() {
+    let (mut front, mut clock, log) = full_time_session(STEP_30, vec![]);
+    let backs = back_moves(&log);
+    let fired = play_cast(&mut front, &mut clock, STEP_30, |at| at >= 0.75);
+    assert_eq!(fired, None, "the cancel taken in the fire's frame wins");
+    assert!(back_moves(&log) > backs, "the back step went out");
+    assert!(!front.world_controls().unwrap().mover.locks.casting);
+}
+
+/// T-SKC-06 (SKC-052, Q-2367, Q-2370): the back key taken one frame after the fire's frame cancels nothing: the
+/// cast has fired, and its landing, which comes later, is still shown.
+#[test]
+fn skc_052_q_2367_a_back_key_a_frame_after_the_fire_cancels_nothing() {
+    let effect = ServerMessage::SkillEffect {
+        cast: 8,
+        skill: 1,
+        caster: Some(OWN),
+        point: None,
+        blocked: false,
+        entries: vec![SkillHit {
+            target: OTHER,
+            result: SkillHitResult::Hit,
+            hp: -9,
+            mp: 0,
+            hp_pct: 40,
+        }],
+    };
+    let (mut front, mut clock, log) = full_time_session(STEP_30, vec![(26, effect)]);
+    let seconds = f64::from(STEP_30.parse::<f32>().unwrap());
+    let backs = back_moves(&log);
+    let fired = play_cast(&mut front, &mut clock, STEP_30, |at| at >= 0.75 + seconds);
+    let fired = fired.expect("the cast fired before the key");
+    assert!(
+        fired >= 0.75 && fired - seconds < 0.75,
+        "fired {fired} s after the key's frame"
+    );
+    assert!(back_moves(&log) > backs, "the back step went out");
+    assert_eq!(fire_lines(&front), 1);
+    assert_eq!(
+        store(&front).get(OTHER).unwrap().hp_pct,
+        40,
+        "the landing after the key is still shown"
+    );
+}
+
 #[test]
 fn t_skc_059_own_battle_music_starts_on_request_even_without_prediction() {
     let (mut front, mut clock, log) = movement_session_from(world(), &source("predict=false"), |content| {
@@ -4188,6 +4335,17 @@ fn tst_050_a_skill_records_its_used_and_mp_lines() {
     assert_eq!(
         skill,
         [("mp_used", Some(0)), ("skill_used", Some(0))],
+        "{events:?}"
+    );
+    // TST-051A item 4 (Q-2363): the use keeps its line, which names the skill, as its message: a use is paired by it.
+    assert!(
+        events
+            .iter()
+            .filter(|event| event.kind == "skill_used")
+            .all(|event| event
+                .message
+                .as_deref()
+                .is_some_and(|line| !line.trim().is_empty())),
         "{events:?}"
     );
 }

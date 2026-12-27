@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, time::Duration};
 
 use cs_proto::{
     ClientMessage, Cooldowns, EntityId, ItemDetail, ItemUse, MoveInput, MoveMode, ProjectileHit, Role,
@@ -378,9 +378,15 @@ impl Zone {
                 .flatten(),
             ..input
         };
-        let delay = match slot {
-            CastSlot::Main if duration > 0.0 => ticks(duration * timing.fire_at, self.hz).max(1),
-            _ => ticks(duration, self.hz),
+        // A requested cast counts from its arrival, not from the tick boundary before it (Q-2367).
+        let delay = if duration > 0.0 {
+            let fire_time = match slot {
+                CastSlot::Main => duration * timing.fire_at,
+                CastSlot::Background => duration,
+            };
+            ticks_after(self.cast_offset(input), fire_time, self.hz)
+        } else {
+            0
         };
         let cast = Cast {
             caster,
@@ -396,6 +402,17 @@ impl Zone {
         };
         self.next_cast = id.wrapping_add(1);
         Ok(cast)
+    }
+
+    /// How far into the current tick a cast starts, or fires (SKS-034, SKC-052, Q-2367, Q-2373):
+    /// a requested cast at its request's arrival (zero while a tick runs); an NPC's or an
+    /// automatic cast on the tick boundary.
+    fn cast_offset(&self, input: Input) -> Duration {
+        if input.automatic || input.npc_action.is_some() {
+            Duration::ZERO
+        } else {
+            self.request_offset
+        }
     }
 
     pub(in crate::zone) async fn begin_cast(&mut self, cast: Cast) -> bool {
@@ -545,8 +562,14 @@ impl Zone {
             self.react_companions(cast.caster, target);
         }
         self.finish_npc_cast(cast.caster, cast.input, true);
+        // An instant requested cast fires while its request is handled, part-way into the tick:
+        // its landing and its pause count from that moment (SKC-052, Q-2373). A fire in a tick has
+        // offset zero.
+        let offset = self.cast_offset(cast.input);
         if cast.slot == CastSlot::Main && self.simulation.skills.busy_through_action {
-            let until = self.tick.saturating_add(ticks(action_time, self.hz));
+            let until = self
+                .tick
+                .saturating_add(ticks_after_fire(offset, action_time, self.hz));
             if let Some(casts) = self.caster_casts_mut(cast.caster) {
                 casts.action_until = casts.action_until.max(until);
             }
@@ -556,7 +579,7 @@ impl Zone {
         } else {
             self.start_cast_cooldown(cast, key, cooldown)
         };
-        let mut flight = Flight::new(self, cast, speed, cooldown.map(|_| key));
+        let mut flight = Flight::new(self, cast, speed, offset, cooldown.map(|_| key));
         flight.ready = self.flights.landing_tick(&flight, self.tick);
         self.skill_presentation(cast.caster, |own| {
             ServerMessage::SkillFire(SkillFire {
@@ -569,7 +592,7 @@ impl Zone {
                     Some(ExtraCast::Choice(item)) => item,
                     _ => None,
                 }),
-                landing: seconds(flight.ready.saturating_sub(self.tick), self.hz).min(60.0),
+                landing: landing_seconds(flight.ready.saturating_sub(self.tick), offset, self.hz),
                 seq: if own && cast.duration == 0.0 {
                     cast.input.seq
                 } else {
@@ -983,6 +1006,39 @@ pub(super) fn test_flight(caster: EntityId, id: u32, ready: u64) -> Flight {
     }
 }
 
+/// The ticks after the current one at which a cast that started `offset` after the current
+/// tick's boundary has run `time` seconds: the first boundary at or after that moment, never
+/// rounded down, and at least one (SKS-034, Q-2367). A cast a tick starts has offset zero. The
+/// time is read on the f32 grid of its columns, as [`ticks`] reads it, so its representation is
+/// not a tick (0.15 s, even from an f32 column, is 3 ticks at 20 Hz); the offset is exact.
+fn ticks_after(offset: Duration, time: f64, hz: u16) -> u64 {
+    let time_ticks = f64::from(time.clamp(0.0, 60.0) as f32 * f32::from(hz));
+    let offset_ticks = offset.as_secs_f64() * f64::from(hz);
+    // A float-to-integer cast saturates.
+    (time_ticks + offset_ticks).ceil().max(1.0) as u64
+}
+
+/// The ticks after the fire's tick at which `time` seconds after a fire `offset` into it have
+/// run (SKS-038 landing, SKS-034 pause; SKC-052, Q-2373): [`ticks_after`] for a time above 0,
+/// never shorter than the time; 0 when there is no time. With offset zero it is [`ticks`].
+pub(super) fn ticks_after_fire(offset: Duration, time: f64, hz: u16) -> u64 {
+    if time > 0.0 {
+        ticks_after(offset, time, hz)
+    } else {
+        0
+    }
+}
+
+/// `SkillFire.landing`: the seconds from the fire's own moment, `offset` into its tick, to the
+/// landing `ticks` boundaries after that tick (specs/32 "from now"; SKC-052, Q-2373), within
+/// 0 – 60 s. A landing at the fire is 0.
+fn landing_seconds(ticks: u64, offset: Duration, hz: u16) -> f32 {
+    if ticks == 0 {
+        return 0.0;
+    }
+    (seconds(ticks, hz) - offset.as_secs_f32()).clamp(0.0, 60.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1024,6 +1080,78 @@ mod tests {
             duration: 2.0,
             began_silenced: false,
         }
+    }
+
+    /// SKS-034 (Q-2367): a cast counts its time from its arrival within the tick, and fires on
+    /// the first boundary at or after arrival + time, never rounded down; at a boundary it is
+    /// ⌈time × hz⌉ ticks, and always at least one.
+    #[test]
+    fn sks_034_q_2367_the_fire_tick_counts_from_the_arrival_within_the_tick() {
+        let ms = Duration::from_millis;
+        // On the boundary: 0.75 s is 15 ticks, 0.733 s rounds up to 15, 0.55 s and 0.15 s from an
+        // f32 column are 11 and 3 (their representation is not a tick).
+        assert_eq!(ticks_after(Duration::ZERO, 0.75, 20), 15);
+        assert_eq!(ticks_after(Duration::ZERO, 0.733, 20), 15);
+        assert_eq!(ticks_after(Duration::ZERO, 0.55, 20), 11);
+        assert_eq!(ticks_after(Duration::ZERO, 0.275, 20), 6);
+        assert_eq!(ticks_after(Duration::ZERO, f64::from(0.15_f32), 20), 3);
+        // Part-way in: 17 ms + 0.75 s is past boundary 15, so 16; 50 ms on is boundary 1 + 15.
+        assert_eq!(ticks_after(ms(17), 0.75, 20), 16);
+        assert_eq!(ticks_after(ms(1), 0.733, 20), 15);
+        assert_eq!(ticks_after(ms(18), 0.733, 20), 16);
+        assert_eq!(ticks_after(ms(49), 0.05, 20), 2);
+        assert_eq!(ticks_after(ms(50), 0.75, 20), 16);
+        // A late command (the tick overdue) counts the whole wait.
+        assert_eq!(ticks_after(ms(120), 0.75, 20), 18);
+        // At least one tick: a strike at the start (fire_at 0), on a boundary or not.
+        assert_eq!(ticks_after(Duration::ZERO, 0.0, 20), 1);
+        assert_eq!(ticks_after(ms(30), 0.0, 20), 1);
+        // Another rate: 1/30 s ticks; 0.1 s is 3 ticks on the boundary, 4 from 1 ms in.
+        assert_eq!(ticks_after(Duration::ZERO, 0.1, 30), 3);
+        assert_eq!(ticks_after(ms(1), 0.1, 30), 4);
+        // Out-of-range times stay within the 60 s bound and never wrap.
+        assert_eq!(ticks_after(Duration::ZERO, f64::NAN, 20), 1);
+        assert_eq!(ticks_after(Duration::ZERO, 1e9, 20), 1_200);
+        assert_eq!(ticks_after(Duration::MAX, 60.0, u16::MAX), u64::MAX);
+    }
+
+    /// SKC-052, SKS-034, SKS-038 (Q-2373): what follows a fire counts from the fire's own moment
+    /// and is never shorter than its time: the first boundary at or after fire + time. A fire on
+    /// the boundary keeps [`ticks`]; no time is no wait. `SkillFire.landing` is the time from the
+    /// fire's own moment to that boundary, never below the flight time.
+    #[test]
+    fn skc_052_q_2373_landing_and_pause_count_from_the_fire_moment() {
+        let ms = Duration::from_millis;
+        for time in [
+            0.0,
+            0.01,
+            0.05,
+            0.5,
+            0.733,
+            1.0,
+            f64::from(0.15_f32),
+            60.0,
+            f64::NAN,
+        ] {
+            assert_eq!(
+                ticks_after_fire(Duration::ZERO, time, 20),
+                ticks(time, 20),
+                "{time}"
+            );
+        }
+        assert_eq!(ticks_after_fire(ms(17), 0.0, 20), 0);
+        assert_eq!(ticks_after_fire(ms(17), 1.0, 20), 21);
+        assert_eq!(ticks_after_fire(ms(50), 1.0, 20), 21);
+        assert_eq!(ticks_after_fire(ms(51), 1.0, 20), 22);
+        assert_eq!(ticks_after_fire(ms(17), 0.5, 20), 11);
+        assert_eq!(ticks_after_fire(ms(1), 0.01, 20), 1);
+
+        assert_eq!(landing_seconds(0, ms(17), 20), 0.0);
+        assert_eq!(landing_seconds(20, Duration::ZERO, 20), 1.0);
+        let landing = landing_seconds(21, ms(17), 20);
+        assert!((landing - 1.033).abs() < 1e-5 && landing >= 1.0, "{landing}");
+        assert_eq!(landing_seconds(u64::MAX, Duration::ZERO, 20), 60.0);
+        assert_eq!(landing_seconds(1, ms(120), 20), 0.0);
     }
 
     /// SKS-038: a `ProjectileHit` is the skill request that reports a flight's landing.

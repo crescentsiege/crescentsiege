@@ -8018,3 +8018,281 @@ fn tst_050_q2355_a_setup_start_keeps_the_protection_on_entry() {
     assert!(protected, "{notes:?}");
     assert!(!notes.iter().any(|note| note.contains("Q-2355")), "{notes:?}");
 }
+
+/// The text of the played entry release's status warning box and quest pop-up (`hud.fixture.zone`).
+#[cfg(feature = "gpu")]
+const ENTRY_TEXT: &str = "Practice Field";
+
+/// TST-050 (Q-1005, Q-1745, Q-2136): the release of the played entry tests: the synthetic HUD; an IWN-033 status
+/// warning box that holds from entry for a character up to level 2; a quest pop-up the client opens on the entry's
+/// quest list (a `greeting` helper message); and the instant self skill 300 (page 0, from level 1), which hot-key
+/// slot 1 uses through `Digit1` and whose fire prints its "used" line.
+#[cfg(feature = "gpu")]
+fn entry_popups_release(root: &Path) -> std::path::PathBuf {
+    use cs_formats::layout;
+
+    fixture::release_with_roles(
+        &root.join("content"),
+        |files| {
+            for (id, bytes) in cs_testdata::build_files().unwrap() {
+                if ["characters/", "textures/", "meshes/", "shapes/", "environment/"]
+                    .iter()
+                    .any(|prefix| id.starts_with(prefix))
+                {
+                    files.insert(id, bytes);
+                }
+            }
+            let settings = cs_testdata::hud::HUD
+                .lines()
+                .filter(|line| !line.starts_with("exp.bonus_effects") && !line.starts_with("alerts.sounds"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let hud = cs_testdata::hud::source(&settings, false).unwrap();
+            for prefix in ["ui/", "strings/", "profile/", "audio/"] {
+                for id in hud.list(prefix).unwrap() {
+                    if matches!(
+                        id.as_str(),
+                        "profile/profile.toml" | "profile/effects.toml" | "profile/front/front.toml"
+                    ) {
+                        continue;
+                    }
+                    let bytes = hud.read(&id, cs_profile::MAX_FILE_BYTES).unwrap();
+                    match id
+                        .strip_prefix("strings/en/")
+                        .and_then(|file| file.strip_suffix(".toml"))
+                    {
+                        Some(file) => {
+                            let table = strings::parse_source("en", file, &bytes).unwrap();
+                            files.insert(
+                                format!("strings/en/{file}.csstr"),
+                                strings::write(&table).unwrap(),
+                            );
+                        }
+                        None => {
+                            files.insert(id, bytes);
+                        }
+                    }
+                }
+            }
+            let texture = files["textures/rgba8_nomips.ktx2"].clone();
+            for name in [
+                "ui/mark.ktx2",
+                "ui/gauge.ktx2",
+                "ui/unlisted.ktx2",
+                "ui/logo-1.ktx2",
+                "ui/logo-2.ktx2",
+                "ui/logo-3.ktx2",
+                "ui/cursor-a.ktx2",
+                "ui/click-a.ktx2",
+                "ui/cursor-b.ktx2",
+                "ui/click-b.ktx2",
+                "ui/hud/placeholder.ktx2",
+                "ui/hud/map-frame.ktx2",
+                "ui/hud/map-button.ktx2",
+                "ui/hud/map-slider.ktx2",
+                "ui/hud/notice-left.ktx2",
+                "ui/hud/notice-right.ktx2",
+            ] {
+                files.insert(name.into(), texture.clone());
+            }
+            files.insert(
+                "tables/looks.toml".into(),
+                b"[[row]]\nid = 1\nlabel = 'Walker'\ncharacter = 'characters/hero/hero.cschr'\nbody = 1\n"
+                    .to_vec(),
+            );
+            let manifest = files.get_mut(cs_profile::MANIFEST_ID).unwrap();
+            let text = std::str::from_utf8(manifest).unwrap().to_owned();
+            let edited = text.replacen("\"logout\"", "\"logout\", \"hud\", \"quests_party_ui\"", 1);
+            assert_ne!(edited, text, "the profile lists its value groups");
+            *manifest = edited.into_bytes();
+            // IWN-033: the status warning box, and the item strings an items file needs.
+            files.insert(
+                "profile/ui/items.toml".into(),
+                b"[iwn.status]\nwarnings = [{ when = 'level <= 2', text = 'hud.fixture.zone', box = true }]\n".to_vec(),
+            );
+            // NQP: the helper's `greeting`, raised by the entry's quest list, shows in the quest pop-up.
+            files.insert(
+                "profile/ui/quests_party.toml".into(),
+                b"[nqp.popup]\nfade = 0.8\n".to_vec(),
+            );
+            files.insert(
+                "tables/helper_messages.toml".into(),
+                b"[[row]]\nid = 1\nevent = 'greeting'\nspeaker = 'popup'\ntext = 'hud.fixture.zone'\ntime = 30.0\n\
+                  priority = 1\n"
+                    .to_vec(),
+            );
+            files.insert(
+                "ui/m10/quest_popup.cslayout".into(),
+                b"format = 1\ndesign_size = [800, 600]\n[root]\nid = 'root'\nkind = 'window'\nrect = [0, 0, 300, 80]\n\
+                  [[root.children]]\nid = 'txt_talk'\nkind = 'text'\nrect = [10, 5, 290, 25]\n\
+                  font = { role = 'ui', size = 12 }\n"
+                    .to_vec(),
+            );
+            let raw = files.get_mut(layout::registry::ASSET_ID).unwrap();
+            let mut registry = toml::from_slice::<toml::Table>(raw).unwrap();
+            for (name, asset) in [
+                ("quest_popup", "ui/m10/quest_popup.cslayout"),
+                ("hotkeys", "ui/hud/inventory.cslayout"),
+            ] {
+                registry.insert(
+                    name.into(),
+                    toml::Value::Table(toml::Table::from_iter([
+                        ("layout".into(), asset.into()),
+                        ("place".into(), "centre".into()),
+                    ])),
+                );
+            }
+            *raw = toml::to_string(&registry).unwrap().into_bytes();
+            // The instant skill on hot-key slot 1, and its "used" line.
+            files.insert(
+                "tables/skills.toml".into(),
+                b"[[row]]\nid = 300\nname = 'skills.quick_step'\npage = 0\nrequired = 1\naim = 'self'\n\
+                  affects = 'self'\n"
+                    .to_vec(),
+            );
+            files
+                .get_mut("profile/controls/bindings.toml")
+                .unwrap()
+                .extend(b"\n[[bind]]\naction = 'hotkey:1'\nkeys = ['Digit1']\n");
+            for (namespace, source) in [
+                (
+                    "items",
+                    "\"items.cannot_equip\" = \"Cannot equip\"\n\"items.destroy_confirm\" = \"Destroy?\"\n\
+                     \"items.count.quantity\" = \"Quantity\"\n",
+                ),
+                (
+                    "skills",
+                    "\"skills.quick_step\" = \"Quick Step\"\n\"skills.messages.using\" = \"{name} used\"\n",
+                ),
+            ] {
+                let table = strings::parse_source("en", namespace, source.as_bytes()).unwrap();
+                files.insert(
+                    strings::asset_path("en", namespace).unwrap(),
+                    strings::write(&table).unwrap(),
+                );
+            }
+        },
+        &BTreeMap::from([("tables/helper_messages.cstbl", cs_pack_core::Role::Client)]),
+    );
+    root.join("content/channels/live.release")
+}
+
+/// Plays, through `--run-sequences`, a start on the [`entry_popups_release`] with `first_session` (none when empty)
+/// whose one step presses hot-key slot 1's key at t = 0, and returns CS's event line and the sequence's notes.
+#[cfg(feature = "gpu")]
+fn played_entry(first_session: &str) -> (Vec<super::super::sequence::events::Event>, Vec<String>) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let release = entry_popups_release(root);
+    let sequences = root.join("sequences");
+    let folder = sequences.join("warrior/entry");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(
+        sequences.join("matrix.toml"),
+        "[matrix]\nversion = 1\nrecording_delay = 0\n\
+         [[row]]\nid = 'warrior-entry'\nline = 'warrior'\nsequence = 'entry'\nwindow = [0.0, 1.0]\n",
+    )
+    .unwrap();
+    fs::write(
+        folder.join("start.toml"),
+        format!(
+            "[session.start]\nhotkeys = [{{ page = 1, slot = 1, skill = 300 }}]\n\
+             [session.start.character]\nrace = 1\nclass = 1\nlevel = 2\nzone = 1\nposition = [12, 0, 12]\n\
+             heading = 0\nskills = [300]\n{first_session}"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        folder.join("steps.toml"),
+        "[session]\nrate = 30\ntail = 1\n[[step]]\nt = 0.0\naction = 'key'\nname = '1'\n",
+    )
+    .unwrap();
+    fs::write(
+        folder.join("events.toml"),
+        "version = 1\n[[run]]\nframes_missed = 0\nevents = []\n",
+    )
+    .unwrap();
+    let out = root.join("report");
+    super::super::sequence::run(&sequences, &release, &out, None).unwrap();
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(out.join("report.json")).unwrap()).unwrap();
+    let sequence = &report["sequences"][0];
+    assert!(sequence["error"].is_null(), "{report}");
+    let notes = sequence["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|note| note.as_str().unwrap().to_owned())
+        .collect();
+    let line =
+        super::super::sequence::events::EventFile::read(&out.join("warrior/entry/events.toml")).unwrap();
+    (line.runs[0].events.clone(), notes)
+}
+
+/// TST-050 (Q-1005, Q-1745; REF-020A, REF-030): a played start whose entry opens a status warning box and a quest
+/// pop-up has both closed before t = 0, so its first step, a hot-key press at t = 0, uses the learned instant skill
+/// of its slot: the line records `skill_used` for the step. The notes name each closed one, at 0.0 s, and the
+/// closing gives the event line nothing of its own.
+#[test]
+#[cfg(feature = "gpu")]
+fn tst_050_q1745_a_played_start_closes_its_entry_pop_ups_before_its_first_step() {
+    let (events, notes) = played_entry("");
+    assert!(
+        notes.contains(&format!(
+            "closed the status warning box {ENTRY_TEXT:?} shown on entry at 0.0 s (Q-1745)"
+        )),
+        "{notes:#?}"
+    );
+    assert!(
+        notes.contains(
+            &"closed a quest pop-up the release opened on the new character's entry at 0.0 s (Q-1005)"
+                .to_owned()
+        ),
+        "{notes:#?}"
+    );
+    let kinds: Vec<_> = events
+        .iter()
+        .map(|event| (event.kind.as_str(), event.step))
+        .collect();
+    assert!(kinds.contains(&("skill_used", Some(0))), "{kinds:?}\n{notes:#?}");
+    assert!(events.iter().all(|event| event.step == Some(0)), "{kinds:?}");
+    assert!(
+        !notes
+            .iter()
+            .any(|note| note.contains("taken by an open message box")),
+        "{notes:#?}"
+    );
+}
+
+/// TST-050 (Q-2136): with `first_session = true` the played start keeps the client side's status warning box, while
+/// the quest pop-up is still closed before t = 0; the open box takes the hot-key press, so no skill is used, and the
+/// hot-key note names the box that took it.
+#[test]
+#[cfg(feature = "gpu")]
+fn tst_050_q2136_a_first_session_played_start_keeps_the_warning_box_which_takes_the_press() {
+    let (events, notes) = played_entry("first_session = true\n");
+    assert!(
+        notes.contains(
+            &"closed a quest pop-up the release opened on the new character's entry at 0.0 s (Q-1005, Q-2136)"
+                .to_owned()
+        ),
+        "{notes:#?}"
+    );
+    assert!(
+        !notes
+            .iter()
+            .any(|note| note.starts_with("closed the status warning box")),
+        "{notes:#?}"
+    );
+    assert!(
+        notes.contains(&format!(
+            "step 0 (t = 0.000 s, key \"1\"): hotkey:1: taken by an open message box: iwn.status.warnings.0 \
+             {ENTRY_TEXT:?}"
+        )),
+        "{notes:#?}"
+    );
+    assert!(
+        !events.iter().any(|event| event.kind == "skill_used"),
+        "{events:?}"
+    );
+}

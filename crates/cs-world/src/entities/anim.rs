@@ -920,6 +920,12 @@ impl Entity {
         )
     }
 
+    /// The serial of the overlay playing: a new overlay has a new one, the next swing of the own chain included
+    /// (ENT-060), though it starts on the frame the last one ends under the same action name.
+    pub fn animation_overlay_serial(&self) -> Option<u64> {
+        self.anim.overlay.as_ref().map(|overlay| overlay.serial)
+    }
+
     /// Whether the sitting action resolved to a clip in the current model.
     pub fn has_sitting_pose(&self) -> bool {
         self.anim

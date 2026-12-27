@@ -631,3 +631,236 @@ return {
     assert_eq!(vitals(&arena, 2).await, (100, 10));
     arena.stop().await;
 }
+
+/// WLD-071 with WLD-072: the rule `npc_action` chooses before a melee strike against a player
+/// only. A guard fighting an NPC target strikes it plainly even when the rule would answer a
+/// special for that target (template 7 at its target's full hp: special 23).
+#[tokio::test]
+async fn wld_071_072_an_npc_target_takes_plain_strikes_whatever_npc_action_answers() {
+    let _timed = Timed::start("wld_071_072_npc_target");
+    let rules = RULES.replacen(
+        r#"assert(npc.state == "fighting" and target.kind == "player")"#,
+        r#"assert(npc.state == "fighting")"#,
+        1,
+    );
+    assert_ne!(rules, RULES);
+    let content = ai()
+        .rules(&rules)
+        .templates(&rows(&[(7, "nation = 2"), (2, "nation = 1")]))
+        .combat(&rows(&[
+            (
+                7,
+                "aggression = 'aggressive'\nattack_range = 3.0\nsearch_range = 4.0\nattack_interval = 0.4\nflags = ['guard', 'ignore_players']",
+            ),
+            (2, "aggression = 'peaceful'"),
+        ]))
+        .zone(&spawns(&[(7, 10.0, 10.0), (2, 11.0, 10.0)]));
+    let mut arena = Arena::start(content, &[player("Witness", 9.0, 10.0)]).await;
+    let (guard, opponent) = (arena.npcs[&7], arena.npcs[&2]);
+    arena.tick(6).await;
+    let (actions, hits) = split(arena.messages(0).await);
+    assert!(actions.is_empty(), "{actions:?}");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(
+        (hits[0].attacker, hits[0].target, hits[0].kind, hits[0].damage),
+        (guard, opponent, Some(AttackKind::Strike), 2)
+    );
+    arena.stop().await;
+}
+
+/// WLD-074: only an NPC with the `healer` flag heals, and only an ally whose hp is at most
+/// `npc.heal_threshold` × `hp_max`. A healer whose allies in range (and itself) are at full hp
+/// shows nothing; an NPC without the flag beside a hurt ally (at 40 %) shows nothing either, and
+/// the ally's hp stays.
+#[tokio::test]
+async fn wld_074_only_a_healer_heals_and_only_an_ally_under_the_threshold() {
+    let _timed = Timed::start("wld_074_who_heals");
+    let content = ai()
+        .rules(RULES)
+        .templates(&rows(&[
+            (1, "nation = 2"),
+            (5, "nation = 2"),
+            (9, "nation = 2"),
+            (2, "nation = 2\nrun_speed = 0.0"),
+        ]))
+        .combat(&rows(&[
+            (
+                1,
+                "aggression = 'peaceful'\nflags = ['healer']\nhp_max = 100\nidle_time = 0.1\ncast_time = 0.2\nattack_interval = 0.4\nattack_range = 3.0",
+            ),
+            (5, "aggression = 'peaceful'\nhp_max = 100"),
+            (
+                9,
+                "aggression = 'peaceful'\nhp_max = 100\nidle_time = 0.1\ncast_time = 0.2\nattack_interval = 0.4\nattack_range = 3.0",
+            ),
+            (2, "aggression = 'peaceful'\nhp_max = 200"),
+        ]))
+        .zone(&spawns(&[(1, 10.0, 10.0), (5, 11.0, 10.0), (9, 20.0, 10.0), (2, 21.0, 10.0)]));
+    let mut arena = Arena::start(content, &[player("Witness", 25.0, 10.0)]).await;
+    // The script takes 60 % of template 2: 80 of 200 hp left.
+    arena.strike(0, 2).await;
+    assert_eq!(arena.vitals(2).await.hp, 80);
+    arena.messages(0).await;
+    arena.tick(10).await;
+    let (actions, _) = split(arena.messages(0).await);
+    assert!(actions.is_empty(), "{actions:?}");
+    assert_eq!(arena.vitals(2).await.hp, 80);
+    arena.stop().await;
+}
+
+/// WLD-074: the patient is the ally with the lowest hp / `hp_max` (not the most hp missing),
+/// whichever `EntityId` is smaller: of an ally at 3 of 5 hp and one at 1 of 2, the healer heals
+/// the one at 1 of 2, in either spawn order. The heal that changes its hp percentage is sent to
+/// the viewers as `EntityState` (50 % to 100 %), as the other hp changes outside strikes are.
+#[tokio::test]
+async fn wld_074_the_lowest_hp_share_is_healed_first_and_the_heal_is_sent() {
+    let _timed = Timed::start("wld_074_patient_share");
+    let rules = r#"
+return {
+    hit_chance = function() return "normal" end,
+    damage = function(attacker, target)
+        local hp = 0
+        if attacker.kind == "player" then hp = math.floor(target.hp_max / 2) end
+        return {hp = hp, mp = 0, attacker_hp = 0, attacker_mp = 0, stun = 0}
+    end,
+    npc_heal = function() return 1 end,
+}
+"#;
+    for larger_first in [true, false] {
+        let order = if larger_first { [2, 3] } else { [3, 2] };
+        let content = ai()
+            .rules(rules)
+            .templates(&rows(&[
+                (1, "nation = 2"),
+                (2, "nation = 2\nrun_speed = 0.0"),
+                (3, "nation = 2\nrun_speed = 0.0"),
+            ]))
+            .combat(&rows(&[
+                (
+                    1,
+                    "aggression = 'peaceful'\nflags = ['healer']\nhp_max = 100\nidle_time = 0.1\ncast_time = 0.2\nattack_interval = 0.4\nattack_range = 4.0",
+                ),
+                (2, "aggression = 'peaceful'\nhp_max = 5"),
+                (3, "aggression = 'peaceful'\nhp_max = 2"),
+            ]))
+            .zone(&spawns(&[(1, 10.0, 10.0), (order[0], 11.0, 10.0), (order[1], 12.0, 10.0)]));
+        let mut arena = Arena::start(content, &[player("Witness", 9.0, 10.0)]).await;
+        let (healer, larger, smaller) = (arena.npcs[&1], arena.npcs[&2], arena.npcs[&3]);
+        assert_eq!(larger < smaller, larger_first);
+        for patient in [2, 3] {
+            arena.strike(0, patient).await;
+        }
+        assert_eq!((arena.vitals(2).await.hp, arena.vitals(3).await.hp), (3, 1));
+        arena.messages(0).await;
+        arena.tick(8).await;
+        let messages = arena.messages(0).await;
+        let shown: Vec<_> = messages
+            .iter()
+            .filter_map(|message| match message {
+                ServerMessage::EntityAction(action) if action.id == healer => Some(action.target),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            shown.first(),
+            Some(&Some(smaller)),
+            "larger first: {larger_first}"
+        );
+        assert_eq!(arena.vitals(3).await.hp, 2);
+        assert!(
+            messages
+                .iter()
+                .any(|message| matches!(message, ServerMessage::EntityState(state)
+                    if state.id == smaller && state.hp_pct == 100)),
+            "larger first: {larger_first}"
+        );
+        arena.stop().await;
+    }
+}
+
+/// WLD-052 with WLD-071 and WLD-073 (Q-2371): a tracing strike is a plain strike, not a ranged
+/// action, so with `npc.ranged_vs_npc` off an NPC with `strike_while_tracing` strikes its NPC
+/// target once per tracing step at reach result 2 whether its attack style is melee or ranged.
+/// A ranged NPC with `fight_in_range` at the same distance takes WLD-073's ranged action instead,
+/// and that one still does nothing against its NPC target.
+#[tokio::test]
+async fn wld_052_071_073_q_2371_tracing_strikes_land_on_npc_targets_ranged_actions_do_not() {
+    let _timed = Timed::start("wld_052_071_tracer");
+    let fighter = "aggression = 'aggressive'\nsearch_range = 8.0\nattack_range = 8.0\nattack_interval = 0.6";
+    let still = "nation = 2\nrun_speed = 0.0";
+    let opponent = "nation = 1\nrun_speed = 0.0";
+    let content = ai()
+        .part(
+            "npc",
+            "step_time = 0.2\nranged_vs_npc = false\ncast_action = 17\nranged_reach = 1.5\n",
+        )
+        .rules(RULES)
+        .templates(&rows(&[
+            (1, still),
+            (2, opponent),
+            (3, still),
+            (4, opponent),
+            (5, still),
+            (6, opponent),
+        ]))
+        .combat(&rows(&[
+            (
+                1,
+                &format!("{fighter}\nflags = ['guard', 'ignore_players', 'strike_while_tracing']"),
+            ),
+            (2, "aggression = 'peaceful'"),
+            (
+                3,
+                &format!(
+                    "{fighter}\nattack_style = 'ranged'\nflags = ['guard', 'ignore_players', 'strike_while_tracing']"
+                ),
+            ),
+            (4, "aggression = 'peaceful'"),
+            (
+                5,
+                &format!(
+                    "{fighter}\nattack_style = 'ranged'\ncast_time = 0.2\nflags = ['guard', 'ignore_players', 'fight_in_range']"
+                ),
+            ),
+            (6, "aggression = 'peaceful'"),
+        ]))
+        // Three pairs 5 m apart (reach result 2 for each), 15 m between pairs.
+        .zone(&spawns(&[
+            (1, 10.0, 10.0),
+            (2, 15.0, 10.0),
+            (3, 10.0, 25.0),
+            (4, 15.0, 25.0),
+            (5, 10.0, 40.0),
+            (6, 15.0, 40.0),
+        ]));
+    let mut arena = Arena::start(content, &[player("Witness", 12.0, 27.0)]).await;
+    arena.tick(16).await;
+    let (actions, hits) = split(arena.messages(0).await);
+    for (tracer, opponent) in [(1, 2), (3, 4)] {
+        let (tracer, opponent) = (arena.npcs[&tracer], arena.npcs[&opponent]);
+        let of_tracer: Vec<_> = hits.iter().filter(|hit| hit.attacker == tracer).collect();
+        assert!(!of_tracer.is_empty(), "{tracer}: {hits:?}");
+        assert!(
+            of_tracer
+                .iter()
+                .all(|hit| (hit.target, hit.kind, hit.damage) == (opponent, Some(AttackKind::Strike), 2)),
+            "{hits:?}"
+        );
+    }
+    for template in [1, 3] {
+        assert_eq!(
+            arena.brain(template).await.state,
+            "tracing",
+            "template {template}"
+        );
+    }
+    assert!(arena.vitals(2).await.hp < 100 && arena.vitals(4).await.hp < 100);
+    // The ranged action: fighting its NPC target, but no cast shown and no strike.
+    let caster = arena.npcs[&5];
+    let brain = arena.brain(5).await;
+    assert_eq!((brain.state, brain.target), ("fighting", Some(arena.npcs[&6])));
+    assert!(actions.iter().all(|action| action.id != caster), "{actions:?}");
+    assert!(hits.iter().all(|hit| hit.attacker != caster), "{hits:?}");
+    assert_eq!(arena.vitals(6).await.hp, 100);
+    arena.stop().await;
+}

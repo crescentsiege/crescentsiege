@@ -967,6 +967,9 @@ impl FrontRuntime {
     }
 
     /// Advance request deadlines and predicted fire on the simulation clock.
+    ///
+    /// SKC-052 (Q-2367, Q-2370): it runs after the frame's input (F6.1), so an input that cancels the own cast and is
+    /// taken in its predicted fire's own frame comes first. A server `SkillFire` is shown when it comes.
     pub fn advance_skill_casts(&mut self) {
         let now = self.time.now;
         let Some(world) = &self.world_entities else { return };

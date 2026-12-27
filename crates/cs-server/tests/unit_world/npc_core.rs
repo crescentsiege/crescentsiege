@@ -361,11 +361,16 @@ impl Arena {
     /// Player `player` lands skill 201 on `target` (request `seq`). The landing's `SkillEffect`
     /// may leave out a target the caster no longer sees (SKS-064), so any one ends the wait.
     async fn land_status(&mut self, player: usize, seq: u16, target: EntityId) {
+        self.land_skill(player, seq, 201, target).await;
+    }
+
+    /// Player `player` lands `skill` on `target` (request `seq`), as `land_status` does.
+    async fn land_skill(&mut self, player: usize, seq: u16, skill: u32, target: EntityId) {
         use cs_bot::proto::SkillCast;
         self.bots[player]
             .skill_cast(SkillCast {
                 seq,
-                skill: 201,
+                skill,
                 target: Some(target),
                 point: None,
                 power: None,
@@ -551,5 +556,303 @@ async fn wld_061_a_death_makes_only_the_deads_chasers_give_up() {
     arena.apply(Command::Kill(dead)).await;
     assert_eq!(arena.brain_of(chaser).await.target, None);
     assert_eq!(arena.brain_of(keeper).await.target, Some(target));
+    arena.stop().await;
+}
+
+/// SKS-058 with WLD-073: a `silenced` NPC starts no cast. A ranged NPC without a `cast_skill`
+/// silenced before it finds its target still fights it (`fighting`, the target kept) but shows
+/// no cast (`EntityAction`) and resolves no ranged strike while the silence lasts.
+#[tokio::test]
+async fn sks_058_wld_073_a_silenced_ranged_npc_starts_no_cast() {
+    let _timed = Timed::start("sks_058_silenced_ranged");
+    let content = status_content(
+        ai().part("npc", "cast_action = 17\nranged_reach = 1.5\n")
+            .templates(&rows(&[(1, "nation = 2")]))
+            .combat(&rows(&[(
+                1,
+                "aggression = 'aggressive'\nattack_style = 'ranged'\nattack_range = 8.0\nattack_interval = 0.6\ncast_time = 0.3\nsearch_range = 7.0\nflags = ['fight_in_range']",
+            )]))
+            .zone(&spawns(&[(1, 10.0, 10.0)])),
+        "status = 1\nduration = -1",
+        "[[row]]\nid = 1\nkey = 'hush'\nstates = ['silenced']\n",
+    );
+    let mut arena = Arena::start(content, &[player("Target", 11.0, 10.0)]).await;
+    let (npc, target) = (arena.npc(1).await, arena.ids[0]);
+    arena.land_status(0, 1, npc).await;
+    // Unsilenced, the cast is shown at tick 6 and strikes 0.3 s later (the test above).
+    arena.tick(20).await;
+    let (actions, hits) = acts_of(npc, arena.messages(0).await);
+    assert_eq!((actions.len(), hits.len()), (0, 0), "{actions:?} {hits:?}");
+    let brain = arena.brain_of(npc).await;
+    assert_eq!((brain.state, brain.target), ("fighting", Some(target)));
+    arena.stop().await;
+}
+
+/// SKS-058 with WLD-074: a `silenced` healer without a `heal_skill` starts no heal (its heal
+/// shows `npc.heal_action` and lands after `cast_time`, a cast as WLD-073's ranged action is).
+/// Beside an ally at 40 % it shows nothing while the silence lasts, and the ally's hp stays.
+#[tokio::test]
+async fn sks_058_wld_074_a_silenced_healer_without_a_heal_skill_does_not_heal() {
+    let _timed = Timed::start("sks_058_silenced_healer");
+    let content = status_content(
+        ai().part("npc", "heal_action = 18\n")
+            .rules(RULES)
+            .templates(&rows(&[(1, "nation = 2\nrun_speed = 0.0"), (2, "nation = 2\nrun_speed = 0.0")]))
+            .combat(&rows(&[
+                (
+                    1,
+                    "aggression = 'peaceful'\nflags = ['healer']\nhp_max = 100\nidle_time = 0.1\ncast_time = 0.2\nattack_interval = 0.4\nattack_range = 3.0",
+                ),
+                (2, "aggression = 'peaceful'\nhp_max = 200"),
+            ]))
+            .zone(&spawns(&[(1, 10.0, 10.0), (2, 11.0, 10.0)])),
+        "status = 1\nduration = -1",
+        "[[row]]\nid = 1\nkey = 'hush'\nstates = ['silenced']\n",
+    );
+    let mut arena = Arena::start(content, &[player("Witness", 14.0, 10.0)]).await;
+    let healer = arena.npc(1).await;
+    arena.land_status(0, 1, healer).await;
+    // The script takes 60 % of template 2: 80 of 200 hp left.
+    arena.strike(0, 2).await;
+    assert_eq!(arena.vitals(2).await.hp, 80);
+    arena.messages(0).await;
+    arena.tick(10).await;
+    let (actions, _) = acts_of(healer, arena.messages(0).await);
+    assert!(actions.is_empty(), "{actions:?}");
+    assert_eq!(arena.vitals(2).await.hp, 80);
+    arena.stop().await;
+}
+
+/// The content of the silenced-fighter tests (WLD-072 with SKS-058, Q-2372): one aggressive NPC
+/// per entry, 1 m from its own player and 50 m from the other pairs; `special_skill` 102 where
+/// asked. The rule `npc_action` answers skill 102 for templates 1, 2 and 9, skill 105 (flagged
+/// `usable_silenced`) for 5, and special 23 for 3, 4, 6 and 10, each with 1 s of extra delay.
+/// Players land skill 201 (`silenced`), 202 (`disarmed`) or 203 (both) with `land_skill`.
+fn silenced_fighters(npcs: &[(u32, bool)]) -> (Content, Vec<Player<'static>>) {
+    let rules = RULES.replacen(
+        "        if npc.template.id == 8 then",
+        r#"        local id = npc.template.id
+        if id == 1 or id == 2 or id == 9 then
+            return {kind = "skill", skill = 102, area = false, extra_delay = 1.0}
+        elseif id == 5 then
+            return {kind = "skill", skill = 105, area = false, extra_delay = 1.0}
+        elseif id == 3 or id == 4 or id == 6 or id == 10 then
+            return {kind = "special", action = 23, area = false, extra_delay = 1.0}
+        end
+        if npc.template.id == 8 then"#,
+        1,
+    );
+    assert_ne!(rules, RULES);
+    let fighter = "aggression = 'aggressive'\nsearch_range = 2.0\nattack_range = 3.0\nattack_interval = 0.4";
+    let templates: Vec<(u32, &str)> = npcs
+        .iter()
+        .map(|&(id, _)| (id, "nation = 2\nrun_speed = 0.0"))
+        .collect();
+    let combat: Vec<(u32, String)> = npcs
+        .iter()
+        .map(|&(id, special)| {
+            let skill = if special { "\nspecial_skill = 102" } else { "" };
+            (id, format!("{fighter}{skill}"))
+        })
+        .collect();
+    let combat: Vec<(u32, &str)> = combat.iter().map(|(id, row)| (*id, row.as_str())).collect();
+    let places: Vec<(u32, f32, f32)> = npcs
+        .iter()
+        .zip(0u8..)
+        .map(|(&(id, _), i)| (id, 10.0 + 50.0 * f32::from(i / 3), 10.0 + 50.0 * f32::from(i % 3)))
+        .collect();
+    let players = places
+        .iter()
+        .zip(["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot"])
+        .map(|(&(_, x, z), name)| player(name, x + 1.0, z))
+        .collect();
+    let content = ai()
+        .rules(&rules)
+        .templates(&rows(&templates))
+        .combat(&rows(&combat))
+        .zone(&spawns(&places))
+        .file(
+            "tables/skills.toml",
+            &format!(
+                "{SKILLS}
+[[row]]
+id = 105
+name = 'test.unhushed'
+aim = 'target'
+affects = 'enemies'
+range_mode = 'reach'
+cast_time = 0.01
+flags = ['usable_silenced']
+
+[[row]]
+id = 201
+name = 'test.hush'
+aim = 'target'
+affects = 'everyone'
+range_mode = 'unlimited'
+
+[[row]]
+id = 202
+name = 'test.bind'
+aim = 'target'
+affects = 'everyone'
+range_mode = 'unlimited'
+
+[[row]]
+id = 203
+name = 'test.hush_bind'
+aim = 'target'
+affects = 'everyone'
+range_mode = 'unlimited'
+"
+            ),
+        )
+        .file(
+            "tables/skill_effects.toml",
+            "[[row]]\nskill = 201\norder = 0\nkind = 'status'\nstatus = 1\nduration = -1\n\n\
+             [[row]]\nskill = 202\norder = 0\nkind = 'status'\nstatus = 2\nduration = -1\n\n\
+             [[row]]\nskill = 203\norder = 0\nkind = 'status'\nstatus = 3\nduration = -1\n",
+        )
+        .file(
+            "tables/statuses.toml",
+            "[[row]]\nid = 1\nkey = 'hush'\nstates = ['silenced']\n\n\
+             [[row]]\nid = 2\nkey = 'bind'\nstates = ['disarmed']\n\n\
+             [[row]]\nid = 3\nkey = 'hush_bind'\nstates = ['silenced', 'disarmed']\n",
+        );
+    (content, players)
+}
+
+/// The `SkillCastStart` skills of `npc` among `messages`.
+fn casts_of(npc: EntityId, messages: &[ServerMessage]) -> Vec<u32> {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            ServerMessage::SkillCastStart(start) if start.caster == npc => Some(start.skill),
+            _ => None,
+        })
+        .collect()
+}
+
+/// WLD-072 with SKS-058 (Q-2372): a special and a skill are casts, so a `silenced` NPC whose
+/// rule `npc_action` picks one strikes plainly in that round instead, at the plain strike's
+/// delay (`attack_interval`, 8 ticks, without the answer's 1 s), and strikes again 8 ticks later:
+/// it never skips the round. That holds for a skill (template 1) and for a legacy special, with
+/// or without a `special_skill` (templates 3 and 6); unsilenced, the same answers cast the
+/// skill (2) or show and resolve the special with its extra delay (4). A skill flagged
+/// `usable_silenced` is still cast while silenced (5).
+#[tokio::test]
+async fn wld_072_sks_058_q_2372_a_silenced_npc_strikes_plainly_when_its_rule_picks_a_cast() {
+    let _timed = Timed::start("wld_072_silenced_strikes");
+    let (content, players) =
+        silenced_fighters(&[(1, true), (2, true), (3, true), (4, true), (5, true), (6, false)]);
+    let mut arena = Arena::start(content, &players).await;
+    let order = [1, 2, 3, 4, 5, 6];
+    for (i, template) in order.into_iter().enumerate() {
+        if template != 2 && template != 4 {
+            let npc = arena.npc(template).await;
+            arena.land_skill(i, 1, 201, npc).await;
+        }
+    }
+    for i in 0..order.len() {
+        arena.messages(i).await;
+    }
+    // Found at tick 2, fighting at 4, the first action by 6 (wld_071's timeline).
+    arena.tick(6).await;
+    let mut first = Vec::new();
+    for (i, template) in order.into_iter().enumerate() {
+        let npc = arena.npc(template).await;
+        let messages = arena.messages(i).await;
+        let casts = casts_of(npc, &messages);
+        let (actions, hits) = acts_of(npc, messages);
+        let hits: Vec<_> = hits
+            .iter()
+            .map(|hit| (hit.target, hit.kind, hit.damage))
+            .collect();
+        first.push((template, casts, actions.len(), hits));
+    }
+    let ids = arena.ids.clone();
+    let strike = |i: usize| (ids[i], Some(AttackKind::Strike), 2);
+    assert_eq!(first[0], (1, vec![], 0, vec![strike(0)]));
+    assert_eq!(
+        (first[1].1.as_slice(), first[1].2),
+        ([102].as_slice(), 0),
+        "{:?}",
+        first[1]
+    );
+    assert!(
+        first[1].3.iter().all(|hit| hit.1 != Some(AttackKind::Strike)),
+        "{:?}",
+        first[1]
+    );
+    assert_eq!(first[2], (3, vec![], 0, vec![strike(2)]));
+    assert_eq!((first[3].1.len(), first[3].2), (0, 1), "{:?}", first[3]);
+    assert!(
+        first[3].3.len() == 1 && first[3].3[0].1 == Some(AttackKind::Special),
+        "{:?}",
+        first[3]
+    );
+    assert_eq!(
+        (first[4].1.as_slice(), first[4].2),
+        ([105].as_slice(), 0),
+        "{:?}",
+        first[4]
+    );
+    assert!(
+        first[4].3.iter().all(|hit| hit.1 != Some(AttackKind::Strike)),
+        "{:?}",
+        first[4]
+    );
+    assert_eq!(first[5], (6, vec![], 0, vec![strike(5)]));
+    for template in [1, 3, 6] {
+        let brain = arena.brain(template).await;
+        assert_eq!((brain.state, brain.delay), ("fighting", 8), "template {template}");
+    }
+    assert_eq!(arena.brain(4).await.delay, 28);
+
+    // The next plain strike comes one attack interval later.
+    arena.tick(8).await;
+    for (i, template) in [(0, 1), (2, 3), (5, 6)] {
+        let npc = arena.npc(template).await;
+        let (actions, hits) = acts_of(npc, arena.messages(i).await);
+        let hits: Vec<_> = hits
+            .iter()
+            .map(|hit| (hit.target, hit.kind, hit.damage))
+            .collect();
+        assert_eq!((actions.len(), hits), (0, vec![strike(i)]), "template {template}");
+    }
+    arena.stop().await;
+}
+
+/// WLD-072 with SKS-058 (Q-2372): `disarmed` still means no strikes. A disarmed NPC whose rule
+/// picks a legacy special (template 10), or a silenced and disarmed one whose rule picks a skill
+/// (9), neither strikes nor shows nor casts anything, and keeps the plain strike's delay.
+#[tokio::test]
+async fn wld_072_sks_058_q_2372_a_disarmed_npc_does_not_strike_whatever_its_rule_picks() {
+    let _timed = Timed::start("wld_072_disarmed");
+    let (content, players) = silenced_fighters(&[(9, true), (10, true)]);
+    let mut arena = Arena::start(content, &players).await;
+    for (i, template, skill) in [(0, 9, 203), (1, 10, 202)] {
+        let npc = arena.npc(template).await;
+        arena.land_skill(i, 1, skill, npc).await;
+        arena.messages(i).await;
+    }
+    arena.tick(14).await;
+    for (i, template) in [(0, 9), (1, 10)] {
+        let npc = arena.npc(template).await;
+        let messages = arena.messages(i).await;
+        assert_eq!(casts_of(npc, &messages), Vec::<u32>::new(), "template {template}");
+        let (actions, hits) = acts_of(npc, messages);
+        assert_eq!(
+            (actions.len(), hits.len()),
+            (0, 0),
+            "template {template}: {actions:?} {hits:?}"
+        );
+        let brain = arena.brain(template).await;
+        assert_eq!(
+            (brain.state, brain.target, brain.delay),
+            ("fighting", Some(arena.ids[i]), 8),
+            "template {template}"
+        );
+    }
     arena.stop().await;
 }

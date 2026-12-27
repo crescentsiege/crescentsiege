@@ -1703,6 +1703,9 @@ impl ZoneSupervisor {
             maps,
             tick: 0,
             tick_at: Instant::now(),
+            tick_due: Instant::now(),
+            request_offset: Duration::ZERO,
+            test_request_offset: Duration::ZERO,
             applying_moves: false,
             war_npc_links: BTreeMap::new(),
             quest_saves_pending: false,
@@ -1903,6 +1906,14 @@ struct Zone {
     // A pair is either fading until its deadline or already despawned.
     stealth_interest: BTreeMap<(EntityId, EntityId), Option<u64>>,
     tick_at: Instant,
+    /// When the current tick was due: the boundary a request's arrival is measured from (Q-2367).
+    tick_due: Instant,
+    /// How long after the current tick's boundary the command being handled arrived; zero while a
+    /// tick runs and between commands. A requested cast counts its time from it (SKS-034, Q-2367).
+    request_offset: Duration,
+    /// Under manual ticks, the test clock's `request_offset` for the commands up to the next tick
+    /// (`CombatTestCommand::RequestOffset`).
+    test_request_offset: Duration,
     /// Set while move reports are applied (a tick's batches, or a leave's waiting reports): a
     /// zone change one of them causes does not apply the mover's waiting reports again.
     applying_moves: bool,
@@ -1927,9 +1938,10 @@ impl Zone {
         loop {
             let command = tokio::select! {
                 biased;
-                _ = timer.tick(), if !self.simulation.manual_ticks() => {
+                due = timer.tick(), if !self.simulation.manual_ticks() => {
                     let began = Instant::now();
                     self.tick_at = began;
+                    self.tick_due = due;
                     let elapsed = began.duration_since(start).as_nanos() / period.as_nanos();
                     self.tick = self.tick.saturating_add(1).max(u64::try_from(elapsed).unwrap_or(u64::MAX));
                     self.simulate_tick().await;
@@ -1967,6 +1979,7 @@ impl Zone {
             };
             let Some(command) = command else { break };
             let began = Instant::now();
+            self.request_offset = self.arrival_offset(began);
             if let Some(character) = command.moves_first()
                 && let Ok(entity) = self.entity(character)
             {
@@ -2553,11 +2566,24 @@ impl Zone {
             {
                 self.complete_quest_inventory_updates();
             }
+            self.request_offset = Duration::ZERO;
             command_work = command_work.saturating_add(began.elapsed());
         }
     }
 
+    /// How long after the current tick's boundary a command handled at `now` arrived (Q-2367):
+    /// the test clock's offset under manual ticks, else the time since the tick was due.
+    fn arrival_offset(&self, now: Instant) -> Duration {
+        if self.simulation.manual_ticks() {
+            self.test_request_offset
+        } else {
+            now.saturating_duration_since(self.tick_due)
+        }
+    }
+
     async fn simulate_tick(&mut self) {
+        // What a tick starts, it starts at its boundary (Q-2367).
+        self.request_offset = Duration::ZERO;
         self.clock.tick.store(self.tick, Ordering::Relaxed);
         self.refresh_party_flags();
         self.refresh_quest_bits();

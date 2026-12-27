@@ -319,6 +319,205 @@ end
     a.server.shutdown().await.unwrap();
 }
 
+/// SKS-034 (Q-2367): a requested cast counts its time from its arrival, not from the tick
+/// boundary before it. A 0.75 s main cast arriving 17 ms into a tick fires on the 16th tick (the
+/// first at or after arrival + 0.75 s), never on the 15th; one arriving on the boundary fires on
+/// exactly the 15th; a background cast follows the same rule. A cancel, or a move report that
+/// ends the cast, handled before the fire tick's casts wins: no fire.
+#[tokio::test]
+async fn sks_034_q_2367_a_cast_never_fires_before_its_time_after_arrival() {
+    let _timed = Timed::start("sks_034_q_2367");
+    let skills = format!(
+        "{}\n{}\n[[row]]\nid = 296\nname = \"test.measured_background\"\naim = \"self\"\n\
+         affects = \"self\"\ncast_time = 0.75\ncast_slot = \"background\"\n\
+         [[row]]\nid = 297\nname = \"test.measured\"\naim = \"self\"\naffects = \"self\"\n\
+         cast_time = 0.75\n",
+        include_str!("../../zone/skills_cast.toml"),
+        include_str!("../../zone/skills_effects.toml"),
+    );
+    let files = [("tables/skills.toml", skills.as_str())];
+    let extras = ArenaExtras {
+        files: &files,
+        ..ArenaExtras::default()
+    };
+    let mut a = Arena::configured(1, false, false, false, None, extras).await;
+    let late = std::time::Duration::from_millis(17);
+
+    // Mid-tick: 17 ms + 0.75 s is past the 15th boundary.
+    a.command(Command::RequestOffset(late)).await;
+    a.caster.skill_cast(request(297, None, None)).unwrap();
+    let main = start(&mut a.caster, 297).await;
+    assert_eq!(main.cast_time, 0.75);
+    a.tick(15).await;
+    a.quiet_cast().await;
+    a.tick(1).await;
+    assert_eq!(fire(&mut a.caster, 297).await.cast, main.cast);
+    effect(&mut a.caster, main.cast).await;
+
+    // On the boundary (the offset ends with the tick): exactly 15 ticks.
+    a.caster.skill_cast(request(297, None, None)).unwrap();
+    let main = start(&mut a.caster, 297).await;
+    a.tick(14).await;
+    a.quiet_cast().await;
+    a.tick(1).await;
+    assert_eq!(fire(&mut a.caster, 297).await.cast, main.cast);
+    effect(&mut a.caster, main.cast).await;
+
+    // A background cast follows the same rule.
+    a.command(Command::RequestOffset(late)).await;
+    a.caster.skill_cast(request(296, None, None)).unwrap();
+    let background = start(&mut a.caster, 296).await;
+    a.tick(15).await;
+    a.quiet_cast().await;
+    a.tick(1).await;
+    assert_eq!(fire(&mut a.caster, 296).await.cast, background.cast);
+    effect(&mut a.caster, background.cast).await;
+
+    // A cancel handled after the 15th tick, before the fire tick, wins.
+    a.command(Command::RequestOffset(late)).await;
+    a.caster.skill_cast(request(297, None, None)).unwrap();
+    let cancelled = start(&mut a.caster, 297).await;
+    a.tick(15).await;
+    a.quiet_cast().await;
+    a.caster.skill_cancel().unwrap();
+    interrupted(&mut a.caster, cancelled.cast, SkillInterruptedReason::Cancelled).await;
+    a.tick(1).await;
+    a.quiet_cast().await;
+
+    // A move report waiting for the fire tick is applied before that tick's casts: it wins.
+    a.command(Command::RequestOffset(late)).await;
+    a.caster.skill_cast(request(297, None, None)).unwrap();
+    let moved = start(&mut a.caster, 297).await;
+    a.tick(15).await;
+    a.quiet_cast().await;
+    a.caster.move_input(walk(ORIGIN, 1, MoveMode::Run)).unwrap();
+    a.quiet_cast().await;
+    a.tick(1).await;
+    interrupted(&mut a.caster, moved.cast, SkillInterruptedReason::Moved).await;
+    a.tick(1).await;
+    a.quiet_cast().await;
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-038, SKC-052 (Q-2373): an instant requested cast fires when the zone handles its request,
+/// and its landing counts from that moment. Skill 6 flies 4 m at 4 m/s (1 s, 20 ticks): fired
+/// 17 ms into a tick it lands on the 21st boundary (the first at or after fire + 1 s), never on
+/// the 20th, and `SkillFire.landing` is the time from the fire to that boundary (1.033 s); fired
+/// on the boundary it lands on exactly the 20th, `landing` 1 s. A timed cast fires in a tick, on
+/// its boundary, so its landing is unchanged: arriving 17 ms in, the 0.5 s cast fires on the 11th
+/// tick (Q-2367) and lands 20 ticks later.
+#[tokio::test]
+async fn sks_038_q_2373_an_instant_flight_lands_no_earlier_than_its_time_after_the_fire() {
+    let _timed = Timed::start("sks_038_q_2373");
+    let skills = format!(
+        "{}\n{}\n[[row]]\nid = 298\nname = \"test.timed_flight\"\naim = \"target\"\n\
+         affects = \"enemies\"\nrange_mode = \"unlimited\"\nflight_speed = 4\ncast_time = 0.5\n",
+        include_str!("../../zone/skills_cast.toml"),
+        include_str!("../../zone/skills_effects.toml"),
+    );
+    let files = [("tables/skills.toml", skills.as_str())];
+    let extras = ArenaExtras {
+        files: &files,
+        ..ArenaExtras::default()
+    };
+    let mut a = Arena::configured(1, false, false, false, None, extras).await;
+    let late = std::time::Duration::from_millis(17);
+    let npc = a.npc;
+
+    // Mid-tick: fire 17 ms in, landing past the 20th boundary.
+    a.command(Command::RequestOffset(late)).await;
+    a.caster.skill_cast(request(6, Some(npc), None)).unwrap();
+    let shot = fire(&mut a.caster, 6).await;
+    assert!(
+        shot.landing >= 1.0 && (shot.landing - 1.033).abs() < 1e-4,
+        "{}",
+        shot.landing
+    );
+    a.tick(20).await;
+    a.quiet_cast().await;
+    a.tick(1).await;
+    effect(&mut a.caster, shot.cast).await;
+
+    // On the boundary (the offset ends with the tick): exactly 20 ticks.
+    a.caster.skill_cast(request(6, Some(npc), None)).unwrap();
+    let shot = fire(&mut a.caster, 6).await;
+    assert_eq!(shot.landing, 1.0);
+    a.tick(19).await;
+    a.quiet_cast().await;
+    a.tick(1).await;
+    effect(&mut a.caster, shot.cast).await;
+
+    // A timed cast fires on a boundary: its flight counts from there.
+    a.command(Command::RequestOffset(late)).await;
+    a.caster.skill_cast(request(298, Some(npc), None)).unwrap();
+    let timed = start(&mut a.caster, 298).await;
+    a.tick(10).await;
+    a.quiet_cast().await;
+    a.tick(1).await;
+    let shot = fire(&mut a.caster, 298).await;
+    assert_eq!((shot.cast, shot.landing), (timed.cast, 1.0));
+    a.tick(19).await;
+    a.quiet_cast().await;
+    a.tick(1).await;
+    effect(&mut a.caster, shot.cast).await;
+    a.server.shutdown().await.unwrap();
+}
+
+fn own_strike(owner: EntityId) -> impl Fn(&ServerMessage) -> bool {
+    move |message| matches!(message, ServerMessage::AttackResult(hit) if hit.attacker == owner)
+}
+
+async fn strike(a: &mut Arena) {
+    let owner = a.owner;
+    world_message(&mut a.caster, |message| match message {
+        ServerMessage::AttackResult(hit) if hit.attacker == owner => Some(()),
+        _ => None,
+    })
+    .await;
+}
+
+/// SKS-034, SKC-052 (Q-2373): with `skills.busy_through_action` and a rule `action_time` of 1 s,
+/// the pause of basic strikes after an instant main cast counts from the fire's own moment: fired
+/// 17 ms into a tick, swings resume on the 21st boundary (the first at or after fire + 1 s), not
+/// the 20th; fired on the boundary, on exactly the 20th. The server's pause holds only basic
+/// strikes (a cast request is not refused by it, SKS-034), so the swings show where it ends.
+#[tokio::test]
+async fn sks_034_q_2373_the_pause_after_an_instant_fire_counts_from_the_fire() {
+    let _timed = Timed::start("sks_034_q_2373");
+    let rules = "rules.skill_timing = function(caster, skill)
+    return {cast_time = skill.cast_time, cooldown = skill.cooldown,
+            action_time = if skill.id == 31 then 1 else 0}
+end
+";
+    let mut a = Arena::with_rules(1, false, false, false, rules, "busy_through_action = true").await;
+    let late = std::time::Duration::from_millis(17);
+    a.command(Command::MoveNpc(a.npc, [7.0, 0.0, 4.0])).await;
+    a.caster.attack_start(a.npc).unwrap();
+    zone_barrier(&mut a.caster, a.npc, casting).await;
+    a.tick(1).await;
+    strike(&mut a).await;
+
+    // Mid-tick: 17 ms + 1 s is past the 20th boundary; the 0.25 s interval has long passed.
+    a.command(Command::RequestOffset(late)).await;
+    a.caster.skill_cast(request(31, None, None)).unwrap();
+    let shot = fire(&mut a.caster, 31).await;
+    effect(&mut a.caster, shot.cast).await;
+    a.tick(20).await;
+    zone_barrier(&mut a.caster, a.npc, own_strike(a.owner)).await;
+    a.tick(1).await;
+    strike(&mut a).await;
+
+    // On the boundary: exactly 20 ticks.
+    a.caster.skill_cast(request(31, None, None)).unwrap();
+    let shot = fire(&mut a.caster, 31).await;
+    effect(&mut a.caster, shot.cast).await;
+    a.tick(19).await;
+    zone_barrier(&mut a.caster, a.npc, own_strike(a.owner)).await;
+    a.tick(1).await;
+    strike(&mut a).await;
+    a.server.shutdown().await.unwrap();
+}
+
 /// SKS-035: a main cast is interrupted when the caster moves, is hit past `cast_keep`, is
 /// stunned, cancels, loses its target or dies, with `SkillInterrupted` to the caster and its
 /// observers and no cost. SKS-036: at fire the range is checked again: `SkillFailed { too_far }`,

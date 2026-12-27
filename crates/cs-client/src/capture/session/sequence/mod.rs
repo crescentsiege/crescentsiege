@@ -26,7 +26,8 @@ use serde::{Deserialize, Serialize};
 
 use self::{
     compare::{
-        DEFAULT_RECORDING_DELAY, MAX_RECORDING_DELAY, OTHER_LIMIT, Outcome, START_LATENESS, STEP_LIMIT,
+        DEFAULT_RECORDING_DELAY, Difference, MAX_RECORDING_DELAY, OTHER_LIMIT, Outcome, SERVER_ANSWER,
+        START_LATENESS, STEP_LIMIT,
     },
     events::{Event, EventFile, FRAME, Run},
     record::{EventRecorder, STEP_WINDOW},
@@ -344,7 +345,11 @@ fn run_lines(root: &Path, lines: Lines<'_>, out: &Path, filter: Option<&str>) ->
     let delay = parsed.delay();
     let Matrix { rows, .. } = parsed;
     let mut views = BTreeMap::new();
+    // TST-051A: the windows of each sequence's rows, the unselected ones included, as an event caused by a key in one
+    // row's window is that row's.
+    let mut windows: BTreeMap<String, Vec<[f64; 2]>> = BTreeMap::new();
     for row in rows.iter().filter(|row| row.recorded()) {
+        windows.entry(row.folder()).or_default().extend(row.window);
         let view = row.view()?;
         if views
             .insert(row.folder(), view)
@@ -482,7 +487,9 @@ fn run_lines(root: &Path, lines: Lines<'_>, out: &Path, filter: Option<&str>) ->
                 reference,
             }) => {
                 let window = played_row.map_or([0.0, 0.0], |(_, window)| window);
-                let outcome = compare::compare_delayed(events, reference, window, steps, delay.seconds);
+                let others = windows.get(&row.folder()).map_or(&[][..], Vec::as_slice);
+                let outcome =
+                    compare::compare_delayed(events, reference, window, others, steps, delay.seconds);
                 (outcome.status.name(), None, Some(outcome))
             }
         };
@@ -557,6 +564,8 @@ fn play(
     };
     let run = (|| -> Result<Vec<Event>> {
         let mut live = live::Live::open(&recording, source, Target::Embedded(&local), root, gpu, false)?;
+        // Q-1005, Q-1745, Q-2136: the entry pop-ups are closed, and noted, before t = 0 and the event line's start.
+        live.close_entry_before_play()?;
         if let Some(view) = view {
             start_view(&mut live.front, view)?;
         }
@@ -642,14 +651,82 @@ fn seconds(value: Option<f64>) -> String {
     value.map_or_else(|| "-".to_owned(), |value| format!("{value:.3} s"))
 }
 
+/// `times` as a reader's list: their number, then each time.
+fn listed(times: &[f64]) -> String {
+    let each: Vec<_> = times.iter().map(|t| format!("{t:.3}")).collect();
+    format!("{} at {} s", times.len(), each.join(", "))
+}
+
+/// One difference of a row, for the summary: its kind, event and reference run, then the times on each side (a
+/// `count`'s two lists), its step, and a timing's measures from where they are taken and its limit.
+fn difference_line(difference: &Difference) -> String {
+    let text = difference
+        .text
+        .as_ref()
+        .map_or_else(String::new, |text| format!(" {text:?}"));
+    let mut line = format!(
+        "{} {}{text} (reference run {}): ",
+        difference.kind, difference.event, difference.run
+    );
+    if let Some([cs, reference]) = &difference.times {
+        let _ = write!(
+            line,
+            "CS {}, reference {}; not paired",
+            listed(cs),
+            listed(reference)
+        );
+        return line;
+    }
+    let _ = write!(
+        line,
+        "CS {}, reference {}",
+        seconds(difference.cs_t),
+        seconds(difference.reference_t)
+    );
+    if let Some(step) = difference.step {
+        let _ = write!(line, ", step {step}");
+    }
+    if let (Some([cs, reference]), Some(from), Some(limit)) =
+        (difference.measured, &difference.from, difference.limit)
+    {
+        let span = difference
+            .cs_span
+            .map_or_else(String::new, |span| format!(" to {:.3} s", cs + span));
+        let _ = write!(
+            line,
+            "; from {from}: CS {cs:.3} s{span}, reference {reference:.3} s, limit {limit:.3} s{}",
+            if difference.widened { " (widened)" } else { "" }
+        );
+    }
+    line
+}
+
 /// The report for a reader: each row's verdict, its differences with their kind, times, step and limit.
 fn summary(report: &Report) -> String {
     let mut text = format!(
         "Played sequences (TST-050, TST-051): {} passed, {} failed, {} not covered, {} not run\n\
          Limits: an event caused by input {:.3} s (2 frames) from its step's key, any other {:.3} s from the previous \
-         matched input event or the window start; events within {:.3} s (one frame) are one unordered group; an \
-         event's step is the one whose key went down at most {STEP_WINDOW} s before it.\nClips: {CLIP_MAPPING}\n\
-         Recording delay (TST-051A): {:.3} s ({}) taken off every reference time; CS's action_end matches anywhere \
+         matched input event or the window start; what the server's answer brings ({}) has {:.3} s also after a \
+         key, from that key; an event's step is the one whose key went down at most {STEP_WINDOW} s before it.\n\
+         Takes (TST-051A item 6): CS is compared with the reference runs whose count of every kind is its own, by \
+         their times, and a limit widens to those runs' spread only; when none has CS's counts, the row fails with \
+         the differences of the nearest run, the one whose counts differ by the fewest events (the first of \
+         equals).\n\
+         Joins (TST-051A item 7): where one standing swing follows another on the frame it ends, CS's line has an \
+         action_end and an action_start marked join; a join a reference run's line lacks is left out of that run's \
+         comparison and counts, and one it has is a reference action_end and the action_start after it, the end \
+         within {:.3} s of the join's end and its blend, the start within it of the join's start (up to \
+         {START_LATENESS:.3} s more later).\n\
+         Windows: an event that names a step is compared in the row whose window holds its step's key, on both \
+         sides and whatever its own time; any other event, or one whose key lies in no row's window, in the row \
+         whose window holds its time.\n\
+         Pairing (TST-051A item 4): events are paired within their kind, first with first (damage and miss are one \
+         kind, a skill_used is paired by its skill's line and a refusal by its text where the reference run gives \
+         them), and each pair is held to its limit, so two kinds may come the other way round only within their \
+         limits; a kind the two lines have a different number of times is listed on both sides and not paired.\n\
+         Clips: {CLIP_MAPPING}\n\
+         Recording delay (TST-051A): {:.3} s ({}) taken off every reference time, \
+         though an event that names a step never counts before its key (Q-2374); CS's action_end matches anywhere \
          from its frame to the end of its blend, and a reference action_start may be up to {START_LATENESS:.3} s \
          later than CS's, each on top of the limit. The reference times below are less the delay.\n",
         report.passed,
@@ -658,7 +735,9 @@ fn summary(report: &Report) -> String {
         report.not_run,
         STEP_LIMIT,
         OTHER_LIMIT,
-        FRAME,
+        SERVER_ANSWER.join(", "),
+        OTHER_LIMIT,
+        OTHER_LIMIT,
         report.recording_delay.seconds,
         match report.recording_delay.source {
             "matrix" => "the matrix's recording_delay",
@@ -683,32 +762,23 @@ fn summary(report: &Report) -> String {
         text.push('\n');
         let Some(outcome) = &row.outcome else { continue };
         let _ = writeln!(text, "  {} compared events", outcome.compared);
-        for difference in &outcome.differences {
-            let step = difference
-                .step
-                .map_or_else(String::new, |step| format!(", step {step}"));
-            let _ = write!(
+        if let Some(nearest) = outcome.nearest {
+            let _ = writeln!(
                 text,
-                "  {} {} (reference run {}): CS {}, reference {}{step}",
-                difference.kind,
-                difference.event,
-                difference.run,
-                seconds(difference.cs_t),
-                seconds(difference.reference_t)
+                "  no reference run holds CS's count of every kind; the nearest, run {}, differs by {} events:",
+                nearest.run, nearest.counted
             );
-            if let (Some([cs, reference]), Some(from), Some(limit)) =
-                (difference.measured, &difference.from, difference.limit)
-            {
-                let span = difference
-                    .cs_span
-                    .map_or_else(String::new, |span| format!(" to {:.3} s", cs + span));
-                let _ = write!(
-                    text,
-                    "; from {from}: CS {cs:.3} s{span}, reference {reference:.3} s, limit {limit:.3} s{}",
-                    if difference.widened { " (widened)" } else { "" }
-                );
-            }
-            text.push('\n');
+        } else if outcome.takes.len() < outcome.runs {
+            let runs: Vec<_> = outcome.takes.iter().map(usize::to_string).collect();
+            let _ = writeln!(
+                text,
+                "  compared with reference runs {} of {}: the takes whose count of every kind is CS's",
+                runs.join(", "),
+                outcome.runs
+            );
+        }
+        for difference in &outcome.differences {
+            let _ = writeln!(text, "  {}", difference_line(difference));
         }
         for event in &outcome.not_covered {
             let _ = writeln!(
@@ -747,6 +817,40 @@ fn summary(report: &Report) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// TST-051A item 4 (Q-2363): the summary gives a kind counted differently with both sides' lists, and a kind
+    /// paired by its text with the text.
+    #[test]
+    fn tst_051a_a_count_difference_is_summarised_with_both_lists() {
+        let line = |cs: Vec<Event>, reference: Vec<Event>| {
+            let reference = [Run {
+                frames_missed: 0,
+                events: reference,
+            }];
+            let outcome = compare::compare(&cs, &reference, [0.0, 10.0], &[]);
+            outcome
+                .differences
+                .iter()
+                .map(difference_line)
+                .collect::<Vec<_>>()
+        };
+        let damage = |times: &[f64]| times.iter().map(|&t| Event::new(t, "damage")).collect::<Vec<_>>();
+        assert_eq!(
+            line(damage(&[1.067, 2.233, 3.367]), damage(&[1.0, 2.2, 3.3, 3.9])),
+            [
+                "count damage (reference run 1): CS 3 at 1.067, 2.233, 3.367 s, reference 4 at 1.000, 2.200, \
+                 3.300, 3.900 s; not paired"
+            ]
+        );
+        let used = |skill: &str| vec![Event::new(1.1, "skill_used").with_message(&format!("{skill} used"))];
+        assert_eq!(
+            line(used("Slash"), used("Pierce")),
+            [
+                "missing skill_used \"Pierce used\" (reference run 1): CS -, reference 1.100 s",
+                "extra skill_used \"Slash used\" (reference run 1): CS 1.100 s, reference -",
+            ]
+        );
+    }
 
     #[test]
     fn tst_050_matrix_rows_keep_their_other_keys_and_refuse_a_bad_window() {
@@ -896,6 +1000,57 @@ mod tests {
 
     /// TST-051A: `--compare <earlier>` reads each sequence's saved CS line, its ends' blends included, from an
     /// earlier report and compares it again, with no release and nothing played; the report names the delay used.
+    /// TST-051A: an event caused by a key on the boundary of two rows over one sequence is the later row's on both
+    /// sides, though the reference's comes before the key less the recording's delay; the rows' windows are known when
+    /// `--filter` selects one row only.
+    #[test]
+    fn tst_051a_an_input_event_is_compared_in_the_row_of_its_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let folder = root.join("warrior/rr");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(
+            root.join("matrix.toml"),
+            "[matrix]\nversion = 1\nrecording_delay = 0.067\n\
+             [[row]]\nid = 'one'\nline = 'warrior'\nsequence = 'rr'\nwindow = [0, 4.5]\n\
+             [[row]]\nid = 'two'\nline = 'warrior'\nsequence = 'rr'\nwindow = [4.5, 8]\n",
+        )
+        .unwrap();
+        fs::write(
+            folder.join("start.toml"),
+            "[session.start.character]\nrace = 1\nclass = 1\nlevel = 2\nzone = 1\nposition = [5, 0, 5]\nheading = 0\n",
+        )
+        .unwrap();
+        fs::write(
+            folder.join("steps.toml"),
+            "[session]\nrate = 30\n[[step]]\nt = 1.0\naction = 'key'\nname = 'R'\n\
+             [[step]]\nt = 4.5\naction = 'key'\nname = 'R'\n",
+        )
+        .unwrap();
+        fs::write(
+            folder.join("events.toml"),
+            "version = 1\n[[run]]\nevents = [\n  { t = 1.08, kind = 'attack_on', step = 0 },\n  \
+             { t = 4.53, kind = 'attack_off', step = 1 },\n]\n",
+        )
+        .unwrap();
+        let earlier = dir.path().join("earlier");
+        write_events(
+            &earlier.join("warrior/rr/events.toml"),
+            &[
+                Event::new(1.0, "attack_on").with_step(0),
+                Event::new(4.5, "attack_off").with_step(1),
+            ],
+        )
+        .unwrap();
+        let out = dir.path().join("again");
+        assert!(compare_again(&root, &earlier, &out, None).unwrap());
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(out.join("report.json")).unwrap()).unwrap();
+        assert_eq!(report["rows"][0]["outcome"]["compared"], 1, "{report}");
+        assert_eq!(report["rows"][1]["outcome"]["compared"], 1, "{report}");
+        assert!(compare_again(&root, &earlier, &out, Some("one")).unwrap());
+    }
+
     #[test]
     fn tst_051a_compare_again_reads_an_earlier_report_s_cs_lines() {
         let dir = tempfile::tempdir().unwrap();

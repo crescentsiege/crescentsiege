@@ -40,6 +40,9 @@ pub enum CombatTestCommand {
     /// Sets the id the zone's next cast starts its search at (cast ids are per zone and wrap,
     /// SKS-030), so a test can reach a wrapped id without four billion casts.
     NextCastId(u32),
+    /// The requests the zone handles from now until its next tick arrive this long after the
+    /// current tick's boundary on the test clock (Q-2367); each tick sets it back to zero.
+    RequestOffset(Duration),
     /// Marks the player's inventory as waiting on an item transfer's write (or clears it), as a
     /// pending clan, rename or trade write does; item edits meanwhile answer `busy`.
     ItemTransferPending {
@@ -178,6 +181,8 @@ pub enum CombatTestReply {
 async fn manual_tick(ctx: &mut Zone, clock: Duration) -> Duration {
     ctx.tick += 1;
     ctx.tick_at += clock;
+    ctx.tick_due = ctx.tick_at;
+    ctx.test_request_offset = Duration::ZERO;
     let began = Instant::now();
     ctx.simulate_tick().await;
     began.elapsed()
@@ -270,6 +275,9 @@ pub(in crate::zone) async fn run(ctx: &mut Zone, command: CombatTestCommand) -> 
         }
         CombatTestCommand::NextCastId(id) => {
             ctx.next_cast = id;
+        }
+        CombatTestCommand::RequestOffset(offset) => {
+            ctx.test_request_offset = offset;
         }
         CombatTestCommand::ItemTransferPending { entity, pending } => {
             ctx.residents.get_mut(&entity)?.inventory.transfer_pending = pending;

@@ -1788,12 +1788,20 @@ impl FrontRuntime {
                 front.skill_window_input(frame);
             });
             self.buff_input(&mut frame, trade_active);
+            // TST-050: the box keeps the binding actions from the bar below, which then sees no press.
+            #[cfg(feature = "dev")]
+            if box_gate.keys {
+                self.trace_hotkey_taken_by_box();
+            }
             self.behind_boxes(&mut frame, box_gate, |front, frame| {
                 if !trade_active {
                     front.mail_drop_before_items(frame);
                 }
                 front.item_after_input(frame);
             });
+        } else {
+            #[cfg(feature = "dev")]
+            self.trace_hotkey_taken("nothing: the client's window input is off (a screen change or loading)");
         }
         let trade_camera_wheel = trade_active.then_some(frame.camera_wheel);
         if trade_active {

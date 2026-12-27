@@ -1212,7 +1212,7 @@ fn swinging_store(fixture: &Fixture, interval: f32) -> EntityStore {
 fn own_swing(store: &EntityStore) -> Option<(String, bool, u64)> {
     let own = store.own_entity()?;
     let (name, upper) = own.animation_layers().1?;
-    Some((name.to_owned(), upper, own.anim.overlay.as_ref()?.serial))
+    Some((name.to_owned(), upper, own.animation_overlay_serial()?))
 }
 
 /// Frames of a sixteenth of a second, exact in binary.

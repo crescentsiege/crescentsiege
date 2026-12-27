@@ -31,13 +31,14 @@ pub const COMPARED: [&str; 18] = [
     "target_cleared",
 ];
 
-/// The kinds whose `message`, the refusal line's text, is compared where the reference run gives it.
-pub const WITH_MESSAGE: [&str; 2] = ["attack_refused", "skill_refused"];
+/// The kinds whose `message`, their line's text, is recorded: a refusal's reason, the skill a `skill_used` names.
+/// TST-051A item 4 (Q-2363) pairs them by it where the reference run gives it.
+pub const WITH_MESSAGE: [&str; 3] = ["attack_refused", "skill_refused", "skill_used"];
 
 /// One event: its time in seconds from the script's t = 0, its kind, the `[[step]]` (from 0) whose key went down at
 /// most 0.15 s before it, on a swing's `action_start` which of the two swing clips plays (`a` or `b`), on a
-/// refusal the text of its line, and on CS's `action_end` the time its blend into the next clip ends (`until`,
-/// TST-051A): the far end of the span the end may be seen in. Reference files have no `until`.
+/// refusal or a skill's use the text of its line, and on CS's `action_end` the time its blend into the next clip
+/// ends (`until`, TST-051A): the far end of the span the end may be seen in. Reference files have no `until`.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Event {
@@ -51,6 +52,10 @@ pub struct Event {
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<f64>,
+    /// TST-051A item 7 (Q-2369): on CS's side, the `action_end` and `action_start` of a join, where one standing swing
+    /// follows another on the frame it ends. Written only when true; reference files have none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub join: bool,
 }
 
 impl Event {
@@ -62,6 +67,7 @@ impl Event {
             clip: None,
             message: None,
             until: None,
+            join: false,
         }
     }
 
@@ -82,6 +88,12 @@ impl Event {
 
     pub fn with_until(mut self, until: f64) -> Self {
         self.until = Some(until);
+        self
+    }
+
+    /// TST-051A item 7: the event is one of a join's two.
+    pub fn joined(mut self) -> Self {
+        self.join = true;
         self
     }
 
@@ -147,6 +159,14 @@ impl EventFile {
                 if let Some(clip) = event.clip.as_deref().filter(|clip| !matches!(*clip, "a" | "b")) {
                     return Err(format!("run {}: clip {clip:?} is not \"a\" or \"b\"", index + 1).into());
                 }
+                // TST-051A item 7: a join is an action's end and the next one's start.
+                if event.join && !matches!(event.kind.as_str(), "action_end" | "action_start") {
+                    return Err(format!(
+                        "run {}: join = true is taken only by an action_end or an action_start",
+                        index + 1
+                    )
+                    .into());
+                }
                 // TST-051A: `until` ends an `action_end`'s span, so it is that event's and not before it.
                 if let Some(until) = event.until
                     && (event.kind != "action_end" || !until.is_finite() || until < event.t)
@@ -195,6 +215,9 @@ impl EventFile {
                 }
                 if let Some(until) = event.until {
                     let _ = write!(text, ", until = {until:.3}");
+                }
+                if event.join {
+                    text.push_str(", join = true");
                 }
                 text.push_str(" },\n");
             }
@@ -298,6 +321,44 @@ events = [
         assert_eq!(order([1.033, 1.067]), ["action_start", "attack_on"]);
         // Two frames apart are two groups.
         assert_eq!(order([1.033, 1.1]), ["attack_on", "action_start"]);
+    }
+
+    /// TST-051A item 7 (Q-2369): a join's two events keep `join = true` in a saved line; a reference file without the
+    /// key reads as no join, and another kind refuses it.
+    #[test]
+    fn tst_051a_a_join_is_kept_in_the_file_and_defaults_to_none() {
+        let file = EventFile {
+            version: 1,
+            runs: vec![Run {
+                frames_missed: 0,
+                events: vec![
+                    Event::new(1.9, "action_end").with_until(2.05).joined(),
+                    Event::new(1.9, "action_start").with_clip("b").joined(),
+                ],
+            }],
+            header: Vec::new(),
+        };
+        let text = file.to_toml();
+        assert!(
+            text.contains("{ t = 1.900, kind = \"action_start\", clip = \"b\", join = true }"),
+            "{text}"
+        );
+        assert_eq!(EventFile::parse(&text).unwrap().runs, file.runs);
+        let plain =
+            EventFile::parse("version = 1\n[[run]]\nevents = [{ t = 1, kind = 'action_end' }]").unwrap();
+        assert!(!plain.runs[0].events[0].join);
+        assert!(
+            EventFile::parse("version = 1\n[[run]]\nevents = [{ t = 1, kind = 'damage', join = true }]")
+                .is_err()
+        );
+        let written = EventFile {
+            runs: vec![Run {
+                frames_missed: 0,
+                events: vec![Event::new(1.0, "action_end")],
+            }],
+            ..file
+        };
+        assert!(!written.to_toml().contains("join"));
     }
 
     /// TST-051A: CS's `action_end` carries `until`, the end of its blend, which a saved file keeps for a later

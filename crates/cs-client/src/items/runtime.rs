@@ -106,10 +106,22 @@ impl FrontRuntime {
 
     /// TST-050 (dev): each `hotkey:N` action of this frame was taken by `by` before the bar saw it.
     #[cfg(feature = "dev")]
-    fn trace_hotkey_taken(&mut self, by: &str) {
+    pub(crate) fn trace_hotkey_taken(&mut self, by: &str) {
         if let Some(trace) = self.hud.as_mut().and_then(|hud| hud.items.hotkey.trace.as_mut()) {
             trace.taken(&self.input.frame.actions, by);
         }
+    }
+
+    /// TST-050 (dev): each `hotkey:N` action of this frame was kept from the bar by the focused message box, which
+    /// takes the keys (UIS-050); the line names the box by its role and text.
+    #[cfg(feature = "dev")]
+    pub(crate) fn trace_hotkey_taken_by_box(&mut self) {
+        let Some(open) = self.ui.messages.focused() else {
+            return;
+        };
+        let request = open.request();
+        let by = format!("an open message box: {} {:?}", request.role, request.text);
+        self.trace_hotkey_taken(&by);
     }
 
     /// TST-050 (dev, a played sequence's notes at t = 0): the hotkey bar as the client holds it, then for each of

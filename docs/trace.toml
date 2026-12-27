@@ -14523,12 +14523,16 @@ file = "2D-skills.md"
 implemented = [
     "crates/cs-client/src/skills/cast.rs::fire_skill",
     "crates/cs-client/src/skills/cast/visuals.rs",
+    "crates/cs-client/src/skills/cast.rs::advance_skill_casts", # Q-2367, Q-2370: the predicted fire at its full time, after the frame's input
+    "crates/cs-client/src/skills/cast.rs::skill_movement", # Q-2367: a cancel taken in the fire's frame comes first
 ]
 tested = [
     "cs-client/tests/world_session/casting.rs::t_skc_052_predicts_fire_on_the_rounded_tick_and_keeps_cast_stretch",
     "cs-client/tests/world_session/casting.rs::t_fxr_11_homing_and_landing_use_the_profile_joints",
+    "cs-client/tests/world_session/casting.rs::skc_052_q_2367_the_own_fire_comes_on_the_first_frame_at_or_after_its_full_time",
+    "cs-client/tests/world_session/casting.rs::skc_052_q_2367_a_back_key_in_the_fires_own_frame_cancels_the_cast",
+    "cs-client/tests/world_session/casting.rs::skc_052_q_2367_a_back_key_a_frame_after_the_fire_cancels_nothing",
 ]
-source = "auto"
 
 [id."SKC-053"]
 file = "2D-skills.md"
@@ -19612,7 +19616,7 @@ tested = ["cs-server/tests/zone/npc_ai.rs::t_wld_08_activity_refresh_and_guard_e
 [id."WLD-052"]
 file = "43-world.md"
 implemented = ["crates/cs-server/src/zone/npc/behaviour.rs::think", "crates/cs-server/src/zone/npc/behaviour.rs::engage", "crates/cs-server/src/zone/npc/fight.rs"]
-tested = ["cs-server/tests/zone/npc_ai.rs::t_wld_06_sixty_seconds_of_states_steps_and_ground_heights", "cs-server/tests/zone/npc_ai.rs::failed_grid_chase_can_resume_a_path", "cs-server/tests/zone/npc_fight.rs::t_wld_11_trace_strikes_and_fight_in_range_use_distinct_intervals", "cs-server/tests/unit_world/npc.rs::wld_052_states_follow_the_table_with_idle_and_step_delays", "cs-server/tests/unit_world/npc.rs::wld_052_tracing_tests_reach_before_its_step", "cs-server/tests/unit_world/npc.rs::wld_052_tracing_npc_in_reach_fights_without_stepping", "cs-server/tests/unit_world/npc.rs::wld_052_058_a_grid_chase_with_a_route_traces_its_target", "cs-server/tests/unit_world/npc_core.rs::sks_084_wld_052_a_status_keeps_an_attacking_npc_attacking"]
+tested = ["cs-server/tests/zone/npc_ai.rs::t_wld_06_sixty_seconds_of_states_steps_and_ground_heights", "cs-server/tests/zone/npc_ai.rs::failed_grid_chase_can_resume_a_path", "cs-server/tests/zone/npc_fight.rs::t_wld_11_trace_strikes_and_fight_in_range_use_distinct_intervals", "cs-server/tests/unit_world/npc.rs::wld_052_states_follow_the_table_with_idle_and_step_delays", "cs-server/tests/unit_world/npc.rs::wld_052_tracing_tests_reach_before_its_step", "cs-server/tests/unit_world/npc.rs::wld_052_tracing_npc_in_reach_fights_without_stepping", "cs-server/tests/unit_world/npc.rs::wld_052_058_a_grid_chase_with_a_route_traces_its_target", "cs-server/tests/unit_world/npc_core.rs::sks_084_wld_052_a_status_keeps_an_attacking_npc_attacking", "cs-server/tests/unit_world/fight.rs::wld_052_071_073_q_2371_tracing_strikes_land_on_npc_targets_ranged_actions_do_not"]
 
 [id."WLD-053"]
 file = "43-world.md"
@@ -19780,28 +19784,33 @@ tested = ["cs-server/tests/zone/npc_fight.rs::t_wld_11_trace_strikes_and_fight_i
 
 [id."WLD-071"]
 file = "43-world.md"
-implemented = ["crates/cs-server/src/zone/npc/fight.rs::act"]
-tested = ["cs-server/tests/zone/npc_fight.rs::wld_071_and_073_guard_npc_targets_use_melee_or_configured_ranged_casts", "cs-server/tests/unit_world/fight.rs::wld_071_guard_fights_an_npc_target_with_melee_strikes"]
+# Q-2371: a tracing strike (WLD-052) is a plain strike, not a ranged action: trace_strike lands it on an NPC target
+# whatever npc.ranged_vs_npc says, for a melee or a ranged NPC; WLD-073's ranged action keeps the limit (ranged_target).
+implemented = ["crates/cs-server/src/zone/npc/fight.rs::act", "crates/cs-server/src/zone/npc/fight.rs::trace_strike"]
+tested = ["cs-server/tests/zone/npc_fight.rs::wld_071_and_073_guard_npc_targets_use_melee_or_configured_ranged_casts", "cs-server/tests/unit_world/fight.rs::wld_071_guard_fights_an_npc_target_with_melee_strikes", "cs-server/tests/unit_world/fight.rs::wld_071_072_an_npc_target_takes_plain_strikes_whatever_npc_action_answers", "cs-server/tests/unit_world/fight.rs::wld_052_071_073_q_2371_tracing_strikes_land_on_npc_targets_ranged_actions_do_not"]
 
 [id."WLD-072"]
 file = "43-world.md"
-implemented = ["crates/cs-server/src/zone/npc/fight.rs::melee_action", "crates/cs-server/src/zone/npc/fight.rs::area_targets", "crates/cs-server/src/zone/skills/casting.rs"]
-tested = ["cs-server/tests/zone/npc_fight.rs::t_wld_11_specials_filter_area_candidates_and_extend_attack_delay", "cs-server/tests/zone/skills_npc.rs::t_sks_13_npc_action_uses_its_inputs_and_falls_back_to_the_template", "cs-server/tests/unit_world/fight.rs::wld_072_npc_action_special_and_area_special_hit_candidates_and_add_their_delay"]
+# Q-2372: a special and a skill are casts for SKS-058. A silenced NPC whose npc_action picks one strikes plainly that
+# round (fight.rs::act), with attack_interval's delay and no extra delay, and never skips the round; a skill flagged
+# usable_silenced is still cast (checks.rs::usable_silenced, SKS-058's exception); a disarmed NPC does not strike.
+implemented = ["crates/cs-server/src/zone/npc/fight.rs::act", "crates/cs-server/src/zone/npc/fight.rs::melee_action", "crates/cs-server/src/zone/npc/fight.rs::area_targets", "crates/cs-server/src/zone/skills/casting.rs", "crates/cs-server/src/zone/skills/checks.rs::usable_silenced"]
+tested = ["cs-server/tests/zone/npc_fight.rs::t_wld_11_specials_filter_area_candidates_and_extend_attack_delay", "cs-server/tests/zone/skills_npc.rs::t_sks_13_npc_action_uses_its_inputs_and_falls_back_to_the_template", "cs-server/tests/unit_world/fight.rs::wld_072_npc_action_special_and_area_special_hit_candidates_and_add_their_delay", "cs-server/tests/unit_world/fight.rs::wld_071_072_an_npc_target_takes_plain_strikes_whatever_npc_action_answers", "cs-server/tests/unit_world/npc_core.rs::wld_072_sks_058_q_2372_a_silenced_npc_strikes_plainly_when_its_rule_picks_a_cast", "cs-server/tests/unit_world/npc_core.rs::wld_072_sks_058_q_2372_a_disarmed_npc_does_not_strike_whatever_its_rule_picks"]
 
 [id."WLD-073"]
 file = "43-world.md"
 implemented = ["crates/cs-server/src/zone/npc/fight.rs::ranged_target", "crates/cs-server/src/zone/npc/fight.rs::finish_cast"]
-tested = ["cs-server/tests/zone/npc_fight.rs::t_wld_11_ranged_cast_waits_rechecks_range_and_skips_dead_target", "cs-server/tests/zone/npc_fight.rs::wld_071_and_073_guard_npc_targets_use_melee_or_configured_ranged_casts", "cs-server/tests/unit_world/fight.rs::wld_073_ranged_action_shows_the_cast_resolves_after_cast_time_and_skips_the_dead", "cs-server/tests/unit_world/npc_core.rs::sks_084_wld_073_a_status_without_silence_keeps_an_npcs_cast"]
+tested = ["cs-server/tests/zone/npc_fight.rs::t_wld_11_ranged_cast_waits_rechecks_range_and_skips_dead_target", "cs-server/tests/zone/npc_fight.rs::wld_071_and_073_guard_npc_targets_use_melee_or_configured_ranged_casts", "cs-server/tests/unit_world/fight.rs::wld_073_ranged_action_shows_the_cast_resolves_after_cast_time_and_skips_the_dead", "cs-server/tests/unit_world/npc_core.rs::sks_084_wld_073_a_status_without_silence_keeps_an_npcs_cast", "cs-server/tests/unit_world/npc_core.rs::sks_058_wld_073_a_silenced_ranged_npc_starts_no_cast", "cs-server/tests/unit_world/fight.rs::wld_052_071_073_q_2371_tracing_strikes_land_on_npc_targets_ranged_actions_do_not"]
 
 [id."WLD-074"]
 file = "43-world.md"
 implemented = ["crates/cs-server/src/zone/npc/fight.rs::start_heal", "crates/cs-server/src/zone/npc/fight.rs::heal"]
-tested = ["cs-server/tests/zone/npc_fight.rs::t_wld_11_healer_ranks_health_ratio_breaks_ties_and_caps_hp", "cs-server/tests/zone/npc_fight.rs::wld_111_invalid_action_and_heal_use_defaults_in_fighting_state", "cs-server/tests/unit_world/fight.rs::wld_074_healer_picks_the_most_hurt_ally_heals_after_cast_time_and_caps_at_hp_max"]
+tested = ["cs-server/tests/zone/npc_fight.rs::t_wld_11_healer_ranks_health_ratio_breaks_ties_and_caps_hp", "cs-server/tests/zone/npc_fight.rs::wld_111_invalid_action_and_heal_use_defaults_in_fighting_state", "cs-server/tests/unit_world/fight.rs::wld_074_healer_picks_the_most_hurt_ally_heals_after_cast_time_and_caps_at_hp_max", "cs-server/tests/unit_world/skills/npc.rs::sks_083_wld_074_a_heal_skill_healer_is_healing_through_its_cast_then_resumes", "cs-server/tests/unit_world/fight.rs::wld_074_only_a_healer_heals_and_only_an_ally_under_the_threshold", "cs-server/tests/unit_world/fight.rs::wld_074_the_lowest_hp_share_is_healed_first_and_the_heal_is_sent", "cs-server/tests/unit_world/npc_core.rs::sks_058_wld_074_a_silenced_healer_without_a_heal_skill_does_not_heal"]
 
 [id."WLD-075"]
 file = "43-world.md"
 implemented = ["crates/cs-server/src/zone/npc/combat.rs::resolve_strike", "crates/cs-server/src/zone/npc/behaviour.rs::think", "crates/cs-server/src/zone/npc/reactions.rs::on_struck"]
-tested = ["cs-server/tests/zone/npc_fight.rs::t_wld_11_stun_faints_a_live_npc_and_objects_never_react_or_fight", "cs-server/tests/unit_world/fight.rs::wld_075_stun_result_faints_the_npc_for_its_time_and_it_keeps_its_target", "cs-server/tests/unit_items/familiars/loot.rs::fms_081_wld_075_a_fainting_familiar_does_not_walk_to_loot", "cs-server/tests/unit_world/skills/statuses.rs::sks_084_wld_075_a_stunned_npc_stays_fainting_while_the_stun_lasts", "cs-server/tests/unit_world/npc_core.rs::sks_084_wld_075_a_stunned_npc_stands_when_the_stun_ends"]
+tested = ["cs-server/tests/zone/npc_fight.rs::t_wld_11_stun_faints_a_live_npc_and_objects_never_react_or_fight", "cs-server/tests/unit_world/fight.rs::wld_075_stun_result_faints_the_npc_for_its_time_and_it_keeps_its_target", "cs-server/tests/unit_items/familiars/loot.rs::fms_081_wld_075_a_fainting_familiar_does_not_walk_to_loot", "cs-server/tests/unit_world/skills/statuses.rs::sks_084_wld_075_a_stunned_npc_stays_fainting_while_the_stun_lasts", "cs-server/tests/unit_world/npc_core.rs::sks_084_wld_075_a_stunned_npc_stands_when_the_stun_ends", "cs-server/tests/unit_world/skills/npc.rs::wld_075_a_faint_during_an_npc_skill_cast_leaves_it_fainting"]
 
 [id."WLD-076"]
 file = "43-world.md"
@@ -20883,9 +20892,14 @@ tested = ["cs-server::t_sks_04_fire_ticks_background_range_and_cooldowns", "cs-s
 
 [id."SKS-034"]
 # Server follow-up: post-fire action timing still needs to be read and enforced.
+# Q-2367: a requested cast counts its time from its arrival within the tick (handled on arrival, Q-2329) and fires
+# on the first tick at or after arrival + its time, never rounded down; a cancel handled before that tick wins.
+# Q-2373 (SKC-052): the `busy_through_action` pause after an instant requested cast's fire counts from the moment the
+# zone handles its request and ends on the first tick at or after it + `action_time`; NPC and automatic casts count
+# from the tick boundary.
 file = "47-skills-server.md"
-implemented = ["crates/cs-server/src/zone/skills/casting.rs::prepare_cast", "crates/cs-server/src/zone/skills/casting.rs::tick_casts", "crates/cs-server/src/zone/skills/checks.rs::skill_timing", "crates/cs-server/src/zone/skills/casting.rs::swings_paused", "crates/cs-server/src/zone/skills/casting.rs::fire_cast", "crates/cs-server/src/zone/skills/casting.rs::end_action", "crates/cs-server/src/zone/live.rs::apply_move", "crates/cs-server/src/zone/npc/combat.rs::request"]
-tested = ["cs-server::t_sks_04_fire_ticks_background_range_and_cooldowns", "cs-server::t_sks_04_main_cast_fires_at_the_rule_strike_tick", "cs-server::t_sks_04_q_1261_basic_strikes_pause_through_the_rule_action_time", "cs-server::t_sks_04_q_2289_a_new_mode_or_an_attack_command_ends_the_strike_pause", "cs-server/tests/unit_world/skills/casting.rs::sks_030_034_036_037_fire_ticks_background_range_costs_and_cooldowns", "cs-server/tests/unit_world/skills/casting.rs::sks_034_main_cast_fires_at_the_rule_strike_tick", "cs-server/tests/unit_world/skills/npc.rs::sks_034_sks_084_an_npc_casts_faster_under_a_cast_speed_status", "cs-server::sks_034_swings_pause_while_casting_and_until_the_action_end_tick", "cs-server::sks_034_q_2289_an_early_action_end_ends_only_the_pause_after_fire"]
+implemented = ["crates/cs-server/src/zone/skills/casting.rs::prepare_cast", "crates/cs-server/src/zone/skills/casting.rs::ticks_after", "crates/cs-server/src/zone/skills/casting.rs::ticks_after_fire", "crates/cs-server/src/zone/skills/casting.rs::cast_offset", "crates/cs-server/src/zone/mod.rs::arrival_offset", "crates/cs-server/src/zone/skills/casting.rs::tick_casts", "crates/cs-server/src/zone/skills/checks.rs::skill_timing", "crates/cs-server/src/zone/skills/casting.rs::swings_paused", "crates/cs-server/src/zone/skills/casting.rs::fire_cast", "crates/cs-server/src/zone/skills/casting.rs::end_action", "crates/cs-server/src/zone/live.rs::apply_move", "crates/cs-server/src/zone/npc/combat.rs::request"]
+tested = ["cs-server::t_sks_04_fire_ticks_background_range_and_cooldowns", "cs-server::t_sks_04_main_cast_fires_at_the_rule_strike_tick", "cs-server::t_sks_04_q_1261_basic_strikes_pause_through_the_rule_action_time", "cs-server::t_sks_04_q_2289_a_new_mode_or_an_attack_command_ends_the_strike_pause", "cs-server/tests/unit_world/skills/casting.rs::sks_030_034_036_037_fire_ticks_background_range_costs_and_cooldowns", "cs-server/tests/unit_world/skills/casting.rs::sks_034_main_cast_fires_at_the_rule_strike_tick", "cs-server/tests/unit_world/skills/npc.rs::sks_034_sks_084_an_npc_casts_faster_under_a_cast_speed_status", "cs-server::sks_034_swings_pause_while_casting_and_until_the_action_end_tick", "cs-server::sks_034_q_2289_an_early_action_end_ends_only_the_pause_after_fire", "cs-server::sks_034_q_2367_the_fire_tick_counts_from_the_arrival_within_the_tick", "cs-server/tests/unit_world/skills/casting.rs::sks_034_q_2367_a_cast_never_fires_before_its_time_after_arrival", "cs-server::skc_052_q_2373_landing_and_pause_count_from_the_fire_moment", "cs-server/tests/unit_world/skills/casting.rs::sks_034_q_2373_the_pause_after_an_instant_fire_counts_from_the_fire"]
 
 [id."SKS-035"]
 file = "47-skills-server.md"
@@ -20933,9 +20947,12 @@ implemented = ["crates/cs-server/src/zone/skills/casting.rs::start_cast_cooldown
 tested = ["cs-server::t_sks_04_fire_ticks_background_range_and_cooldowns", "cs-server::t_sks_04_miss_resets_only_the_owning_timer", "cs-server::t_sks_11_enter_restores_status_cooldown_and_point_snapshots_over_tls", "cs-server/tests/unit_world/skills/casting.rs::sks_030_034_036_037_fire_ticks_background_range_costs_and_cooldowns", "cs-server/tests/unit_world/skills/casting.rs::sks_037_052_a_missed_strike_frees_only_the_owning_cooldown", "cs-server/tests/unit_world/skills/checks.rs::sks_037_the_cooldown_tolerance_lets_a_cast_through_just_before_the_end"]
 
 [id."SKS-038"]
+# Q-2373 (SKC-052): an instant requested cast fires when the zone handles its request, part-way into the tick; its
+# landing is the first tick at or after that moment + the flight time, never shorter, and `SkillFire.landing` is the
+# time from that moment. A fire in a tick (a timed cast, an NPC's or an automatic cast) counts from the boundary.
 file = "47-skills-server.md"
-implemented = ["crates/cs-server/src/zone/skills/casting.rs::flight_speed", "crates/cs-server/src/zone/skills/flight.rs::landing_tick", "crates/cs-server/src/zone/skills/flight.rs::projectile_hit"]
-tested = ["cs-server::t_sks_06_timer_and_report_ownership_window_obstacles_and_death", "cs-server::sks_130_seventeenth_landing_for_a_caster_lands_at_fire", "cs-server/tests/unit_world/skills/npc.rs::sks_032_q_2162_a_departed_npc_casters_landing_keeps_its_relations", "cs-server/tests/unit_world/skills/npc.rs::sks_032_q_2162_a_departed_player_casters_landing_keeps_its_relations", "cs-server::sks_038_a_projectile_hit_message_is_a_hit_report"]
+implemented = ["crates/cs-server/src/zone/skills/casting.rs::flight_speed", "crates/cs-server/src/zone/skills/flight.rs::new", "crates/cs-server/src/zone/skills/casting.rs::ticks_after_fire", "crates/cs-server/src/zone/skills/casting.rs::landing_seconds", "crates/cs-server/src/zone/skills/casting.rs::cast_offset", "crates/cs-server/src/zone/skills/flight.rs::landing_tick", "crates/cs-server/src/zone/skills/flight.rs::projectile_hit"]
+tested = ["cs-server::t_sks_06_timer_and_report_ownership_window_obstacles_and_death", "cs-server::sks_130_seventeenth_landing_for_a_caster_lands_at_fire", "cs-server/tests/unit_world/skills/npc.rs::sks_032_q_2162_a_departed_npc_casters_landing_keeps_its_relations", "cs-server/tests/unit_world/skills/npc.rs::sks_032_q_2162_a_departed_player_casters_landing_keeps_its_relations", "cs-server::sks_038_a_projectile_hit_message_is_a_hit_report", "cs-server::skc_052_q_2373_landing_and_pause_count_from_the_fire_moment", "cs-server/tests/unit_world/skills/casting.rs::sks_038_q_2373_an_instant_flight_lands_no_earlier_than_its_time_after_the_fire"]
 
 [id."SKS-039"]
 file = "47-skills-server.md"
@@ -21049,7 +21066,7 @@ tested = [
 [id."SKS-058"]
 file = "47-skills-server.md"
 implemented = ["crates/cs-server/src/zone/skills/statuses.rs::bits", "crates/cs-server/src/zone/skills/statuses.rs::change_statuses", "crates/cs-server/src/zone/skills/checks.rs::check_cast_state"]
-tested = ["cs-server::t_sks_05_status_silence_interrupts_without_cost_or_cooldown", "cs-server::t_sks_08_modifiers_states_and_independent_expiry", "cs-proto/tests/skill_messages.rs::sks_057_self_stats_carry_profile_ids_and_skill_state_bits", "cs-server/tests/unit_world/skills/casting.rs::sks_035_058_a_cast_begun_while_silenced_is_not_interrupted_by_that_silence", "cs-server/tests/unit_world/skills/checks.rs::sks_058_disarmed_refuses_a_striking_skill_and_lets_a_spell_fire", "cs-server::zone::skills::statuses::tests::sks_058_084_detection_counts_detect_statuses_with_npc_effect", "cs-server/tests/unit_world/gm_status.rs::sks_058_stun_and_silence_statuses_set_and_clear_their_state_bits", "cs-server/tests/unit_world/skills/status_ticks.rs::sks_058_a_stun_status_interrupts_the_main_cast", "cs-server/tests/random_play.rs::tst_053_attack_while_stunned", "cs-server/tests/random_play.rs::tst_053_select_a_dead_target_then_attack_and_stun"]
+tested = ["cs-server::t_sks_05_status_silence_interrupts_without_cost_or_cooldown", "cs-server::t_sks_08_modifiers_states_and_independent_expiry", "cs-proto/tests/skill_messages.rs::sks_057_self_stats_carry_profile_ids_and_skill_state_bits", "cs-server/tests/unit_world/skills/casting.rs::sks_035_058_a_cast_begun_while_silenced_is_not_interrupted_by_that_silence", "cs-server/tests/unit_world/skills/checks.rs::sks_058_disarmed_refuses_a_striking_skill_and_lets_a_spell_fire", "cs-server::zone::skills::statuses::tests::sks_058_084_detection_counts_detect_statuses_with_npc_effect", "cs-server/tests/unit_world/gm_status.rs::sks_058_stun_and_silence_statuses_set_and_clear_their_state_bits", "cs-server/tests/unit_world/skills/status_ticks.rs::sks_058_a_stun_status_interrupts_the_main_cast", "cs-server/tests/random_play.rs::tst_053_attack_while_stunned", "cs-server/tests/random_play.rs::tst_053_select_a_dead_target_then_attack_and_stun", "cs-server/tests/unit_world/npc_core.rs::sks_058_wld_073_a_silenced_ranged_npc_starts_no_cast", "cs-server/tests/unit_world/npc_core.rs::sks_058_wld_074_a_silenced_healer_without_a_heal_skill_does_not_heal", "cs-server/tests/unit_world/npc_core.rs::wld_072_sks_058_q_2372_a_silenced_npc_strikes_plainly_when_its_rule_picks_a_cast", "cs-server/tests/unit_world/npc_core.rs::wld_072_sks_058_q_2372_a_disarmed_npc_does_not_strike_whatever_its_rule_picks"]
 
 [id."SKS-059"]
 file = "47-skills-server.md"
@@ -21152,7 +21169,7 @@ tested = ["cs-server::t_sks_10_npc_casts_and_legacy_actions_are_seeded", "cs-ser
 [id."SKS-083"]
 file = "47-skills-server.md"
 implemented = ["crates/cs-server/src/zone/npc/combat.rs", "crates/cs-server/src/zone/skills/casting.rs::cast_npc"]
-tested = ["cs-server::t_sks_10_npc_casts_and_legacy_actions_are_seeded", "cs-server/tests/unit_world/skills/npc.rs::sks_080_081_082_083_085_npc_casters_specials_and_healers_replay_from_the_seed"]
+tested = ["cs-server::t_sks_10_npc_casts_and_legacy_actions_are_seeded", "cs-server/tests/unit_world/skills/npc.rs::sks_080_081_082_083_085_npc_casters_specials_and_healers_replay_from_the_seed", "cs-server/tests/unit_world/skills/npc.rs::sks_083_wld_074_a_heal_skill_healer_is_healing_through_its_cast_then_resumes"]
 
 [id."SKS-084"]
 file = "47-skills-server.md"
@@ -23928,6 +23945,9 @@ implemented = [
     "crates/cs-client/src/input/bindings.rs::hotkey_misses",
     "crates/cs-client/src/skills/checks.rs::skill_check_report",
     "crates/cs-client/src/capture/session/live.rs::FrameDump", # `--frames <seconds>`: the frames CS shows, as PNGs
+    "crates/cs-client/src/capture/session/live.rs::close_entry_before_play", # Q-1005, Q-1745, Q-2136: the entry pop-ups closed before t = 0
+    "crates/cs-client/src/capture/session/live.rs::entry_deadline", # Q-1005: a played sequence's later ones before its first acting step
+    "crates/cs-client/src/items/runtime.rs::trace_hotkey_taken_by_box", # the hotkey note names the open box that took a press
 ]
 tested = [
     "cs-client::capture::session::sequence::events::tests::tst_050_event_file_round_trips_in_the_reference_form",
@@ -23950,16 +23970,22 @@ tested = [
     "cs-client/tests/world_session/casting.rs::tst_050_r_twice_during_a_swing_records_the_attack_lines_and_the_swing_with_its_clip",
     "cs-client/tests/world_session/casting.rs::tst_050_a_skill_records_its_used_and_mp_lines",
     "cs-client::capture::session::server::setup_tests::tst_050_run_sequences_plays_a_peaceful_fight_and_compares_its_event_line",
+    "cs-client::capture::session::live::tests::tst_050_a_played_sequence_closes_the_entry_pop_ups_before_its_first_acting_step", # Q-1005
+    "cs-client::capture::session::server::setup_tests::tst_050_q1745_a_played_start_closes_its_entry_pop_ups_before_its_first_step", # Q-1005, Q-1745
+    "cs-client::capture::session::server::setup_tests::tst_050_q2136_a_first_session_played_start_keeps_the_warning_box_which_takes_the_press", # Q-2136
 ]
 
 [id."TST-051"]
 file = "60-testing.md"
-# Q-2324: the comparer takes each matrix row's window of CS's line and the reference runs: the compared kinds in order
-# (same-frame events unordered, damage and miss one kind, the own damage line `hp_lost` compared, regen and unknown
-# kinds left out), input-caused events
+# Q-2324: the comparer takes each matrix row's window of CS's line and the reference runs: the compared kinds, paired
+# within their kind as TST-051A item 4 gives (damage and miss one kind, the own damage line `hp_lost` compared, regen
+# and unknown kinds left out), input-caused events
 # within 2 frames of their step's key, others within 100 ms of the previous matched input event, widened to the reference
 # runs' spread with the reason, a swing's events only against reference swings of its clip (else `not covered`) and its
 # end against any one take, a refusal's text where the reference run gives it, runs with missed frames named; `report.json` and `summary.txt` give pass, fail, not covered or not run per row.
+# Q-2366: what the server's answer brings (`damage`, `miss`, `mp_used`, `hp_lost`) has the 100 ms limit also when it
+# names a step, measured from that step's key; the skill's `skill_used` line is the client's own at its fire and keeps
+# 2 frames.
 # Gap: TST-053's delay rows and random play are not run; the matrix itself (TST-052) is the reference side's.
 implemented = [
     "crates/cs-client/src/capture/session/sequence/compare.rs::compare",
@@ -23984,6 +24010,7 @@ tested = [
     "cs-client::capture::session::sequence::compare::tests::tst_051_a_swing_s_end_matching_any_one_take_passes",
     "cs-client::capture::session::sequence::compare::tests::tst_051_a_refusal_s_message_is_compared_where_the_reference_run_gives_it",
     "cs-client::capture::session::sequence::events::tests::tst_051_a_frame_s_group_takes_the_written_rounding",
+    "cs-client::capture::session::sequence::compare::tests::tst_051_a_server_answer_has_100_ms_also_after_a_key",
 ]
 
 [id."TST-051A"]
@@ -23995,6 +24022,27 @@ file = "60-testing.md"
 # inside it or outside within the limit; a reference `action_start` may be up to 0.13 s later than CS's on top of the
 # limit, one earlier has the limit alone. `--run-sequences <root> --compare <report>` compares an earlier report's
 # CS lines again, with no release and no GPU.
+# Item 4 (Q-2363): events are paired within their kind, first with first: a `skill_used` by its line (which names the
+# skill, now recorded on CS's side) and a refusal by its text where the reference run gives the line on each event of
+# the kind, else by kind with the texts compared; every pair is held to its limit (a CS span at its point nearest the
+# reference's), so different kinds may swap only within their limits. A kind one side lacks gives `missing` or
+# `extra` events; one both have a different number of times is not paired and gives a `count` difference with both
+# lists. An event without a step is measured from the last input pair that comes before it on both sides.
+# Item 1 (Q-2374): a reference event that names a step never counts earlier than that step's key once the delay is
+# off; it counts at the key's time. An event without a step, and CS's events, are never moved.
+# Item 5, windows (Q-2365): an event that names a step is compared in the row whose window holds its step's key, on both sides, as a
+# reference time less the delay may come just before the key; an event without a step, or whose key lies in no row's
+# window over the sequence, in the row whose window holds its time.
+# Item 6 (Q-2368): CS is compared with the takes whose count of every pairing key in the window is its own, by their
+# times, and a limit widens to those takes' spread only; with none, the row fails with the differences of the nearest
+# take (its counts differ by the fewest events, the first of equals), named in the report and summary.
+# Item 7 (Q-2369): the recorder writes an `action_end` (a span) and an `action_start` marked `join = true` where a
+# standing swing follows another on the frame it ends (a new overlay serial under a swing action: `attack`,
+# `attack_moving` or a bow's `shoot`). Per take, each CS
+# join is met by a reference `action_end` and the `action_start` after it, the end within 100 ms of the join end's
+# span and the start within 100 ms of the join's start (0.13 s more later), first with first; a join a take does not
+# meet is left out of that take's comparison and item 6 counts. A reference pair with no join near it stays a count
+# difference.
 # Gap: an upper-body overlay's end takes no span (only the main controller's blend is read).
 implemented = [
     "crates/cs-client/src/capture/session/sequence/compare.rs::compare_delayed",
@@ -24002,6 +24050,14 @@ implemented = [
     "crates/cs-client/src/capture/session/sequence/record.rs::blend",
     "crates/cs-client/src/capture/session/sequence/events.rs::with_until",
     "crates/cs-client/src/capture/session/sequence/mod.rs::compare_again",
+    "crates/cs-client/src/capture/session/sequence/compare.rs::by_pairing",
+    "crates/cs-client/src/capture/session/sequence/compare.rs::count",
+    "crates/cs-client/src/capture/session/sequence/mod.rs::difference_line",
+    "crates/cs-client/src/capture/session/sequence/compare.rs::belongs",
+    "crates/cs-client/src/capture/session/sequence/compare.rs::unmet_joins",
+    "crates/cs-client/src/capture/session/sequence/record.rs::standing_swing",
+    "crates/cs-client/src/capture/session/sequence/events.rs::joined",
+    "crates/cs-world/src/entities/anim.rs::animation_overlay_serial",
 ]
 tested = [
     "cs-client::capture::session::sequence::compare::tests::tst_051a_the_recording_delay_comes_off_every_reference_time",
@@ -24012,6 +24068,26 @@ tested = [
     "cs-client::capture::session::sequence::tests::tst_051a_the_recording_delay_is_the_matrix_s_or_the_default",
     "cs-client::capture::session::sequence::tests::tst_051a_compare_again_reads_an_earlier_report_s_cs_lines",
     "cs-client::capture::runner::tests::tst_051a_compare_takes_an_earlier_report_in_place_of_the_content",
+    "cs-client::capture::session::sequence::compare::tests::tst_051a_two_kinds_may_come_the_other_way_round_within_their_limits",
+    "cs-client::capture::session::sequence::compare::tests::tst_051a_a_swap_beyond_the_limits_fails_as_timing",
+    "cs-client::capture::session::sequence::compare::tests::tst_051a_a_kind_counted_differently_is_listed_and_not_paired",
+    "cs-client::capture::session::sequence::compare::tests::tst_051a_a_skill_used_is_paired_by_its_skill",
+    "cs-client::capture::session::sequence::compare::tests::tst_051a_a_refusal_is_paired_by_its_text",
+    "cs-client::capture::session::sequence::tests::tst_051a_a_count_difference_is_summarised_with_both_lists",
+    "cs-client/tests/world_session/casting.rs::tst_050_a_skill_records_its_used_and_mp_lines",
+    "cs-client::capture::session::sequence::compare::tests::tst_051a_an_input_event_is_kept_in_the_window_of_its_key",
+    "cs-client::capture::session::sequence::compare::tests::tst_051a_only_an_event_that_names_a_step_counts_from_its_key",
+    "cs-client::capture::session::sequence::compare::tests::tst_051a_an_input_event_at_a_row_boundary_is_the_later_row_s",
+    "cs-client::capture::session::sequence::compare::tests::tst_051a_an_event_without_a_step_before_the_window_start_stays_out",
+    "cs-client::capture::session::sequence::tests::tst_051a_an_input_event_is_compared_in_the_row_of_its_key",
+    "cs-client::capture::session::sequence::compare::tests::tst_051a_cs_is_compared_with_the_takes_holding_its_counts",
+    "cs-client::capture::session::sequence::record::tests::tst_051a_standing_swings_that_follow_each_other_are_joined",
+    "cs-client::capture::session::sequence::record::tests::tst_051a_standing_shots_that_follow_each_other_are_joined",
+    "cs-client::capture::session::sequence::events::tests::tst_051a_a_join_is_kept_in_the_file_and_defaults_to_none",
+    "cs-client::capture::session::sequence::compare::tests::tst_051a_a_join_a_take_lacks_is_no_difference",
+    "cs-client::capture::session::sequence::compare::tests::tst_051a_a_reference_join_with_no_cs_join_near_it_fails",
+    "cs-client::capture::session::sequence::compare::tests::tst_051a_a_join_s_end_matches_in_its_blend",
+    "cs-world::entities::tests::t_ent_07_q_2289_the_standing_repeat_starts_on_the_frame_the_swing_ends",
 ]
 
 [id."TST-052"]
@@ -24531,6 +24607,7 @@ implemented = [
     "crates/cs-server/src/server/replay.rs::npc_blow_for_test", # Q-2352: one blow that always lands, of a fixed HP
     "crates/cs-server/src/zone/npc/combat.rs::resolve_fixed_strike", # Q-2352
     "crates/cs-client/src/capture/session/server.rs::played_protection", # Q-2355: a played start enters unprotected
+    "crates/cs-client/src/capture/session/live.rs::close_entry_before_play", # Q-1745: a played start's entry boxes closed before t = 0
 ]
 tested = [
     "cs-server/tests/unit_world/npc.rs::q_2054_replay_npc_hp_fraction_and_loot",
@@ -24789,6 +24866,8 @@ tested = [
     "cs-client::capture::session::model::tests::ref_020a_a_played_start_selects_its_target_placement",
     "cs-client::capture::session::server::setup_tests::ref_020a_a_played_start_begins_with_its_target_selected",
     "cs-client::capture::session::server::setup_tests::ref_020a_a_played_fight_needs_no_selecting_step",
+    "cs-client::capture::session::server::setup_tests::tst_050_q1745_a_played_start_closes_its_entry_pop_ups_before_its_first_step", # Q-1745
+    "cs-client::capture::session::server::setup_tests::tst_050_q2136_a_first_session_played_start_keeps_the_warning_box_which_takes_the_press", # Q-2136
 ]
 
 [id."REF-021"]

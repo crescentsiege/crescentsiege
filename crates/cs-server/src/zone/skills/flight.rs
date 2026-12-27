@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use cs_proto::{EntityId, ProjectileHit, Role, ServerMessage, SkillEffect, SkillHit};
 use cs_script::Value;
@@ -6,7 +9,10 @@ use cs_storage::{CharId, CooldownKey};
 
 use crate::zone::{Zone, ZoneSession, npc::combat};
 
-use super::{casting::Cast, distance, ticks};
+use super::{
+    casting::{Cast, ticks_after_fire},
+    distance,
+};
 
 pub(super) struct Flight {
     pub(super) cast: Cast,
@@ -19,7 +25,16 @@ pub(super) struct Flight {
 }
 
 impl Flight {
-    pub(super) fn new(zone: &Zone, mut cast: Cast, speed: f64, cooldown: Option<CooldownKey>) -> Self {
+    /// A flight fired `offset` into the current tick (zero for a fire in a tick): its landing is
+    /// the first boundary at or after the fire's own moment + its flight time (SKS-038, SKC-052,
+    /// Q-2373).
+    pub(super) fn new(
+        zone: &Zone,
+        mut cast: Cast,
+        speed: f64,
+        offset: Duration,
+        cooldown: Option<CooldownKey>,
+    ) -> Self {
         let player = zone
             .residents
             .get(&zone.companion_owner(cast.caster).unwrap_or(cast.caster));
@@ -32,7 +47,7 @@ impl Flight {
                 .map(|target| target.position())
         });
         let delay = destination.filter(|_| speed > 0.0).map_or(0, |point| {
-            ticks((distance(origin, point) / speed).min(60.0), zone.hz)
+            ticks_after_fire(offset, (distance(origin, point) / speed).min(60.0), zone.hz)
         });
         // The landing hook resolves aim-centred areas from a point or the skill's
         // table aim. An NPC action can override that aim without changing the row.

@@ -172,12 +172,14 @@ fn added<'a>(previous: &[String], current: &'a [String]) -> &'a [String] {
     current.get(end..).unwrap_or_default()
 }
 
-/// One frame of the own figure: its base action and its overlay, and the clip a swing overlay plays.
+/// One frame of the own figure: its base action and its overlay, the clip a swing overlay plays, and the overlay's
+/// serial, which a new overlay changes.
 #[derive(Clone, Copy, Debug, Default)]
 struct Figure<'a> {
     base: Option<&'a str>,
     overlay: Option<&'a str>,
     clip: Option<&'a str>,
+    serial: Option<u64>,
 }
 
 impl Figure<'_> {
@@ -198,18 +200,29 @@ impl Figure<'_> {
     fn standing_overlay(&self) -> bool {
         self.overlay.is_some() && self.base.is_none_or(|base| STANCE.contains(&base))
     }
+
+    /// The serial of a swing overlay playing over legs that stand.
+    fn standing_swing(&self) -> Option<u64> {
+        self.overlay
+            .filter(|overlay| SWINGS.contains(overlay) && self.standing_overlay())
+            .and(self.serial)
+    }
 }
 
 /// The own figure's actions: out of the stance from an overlay's start, or a move's first step, until the frame it
 /// stands in the stance with no overlay. Two actions with no stance frame between them are one, except that in the
 /// click-to-move reading a run's arrival ends its action and the swing that follows starts another; read from the
-/// whole figure (the follow view's files), the run and that swing are one action.
+/// whole figure (the follow view's files), the run and that swing are one action. TST-051A item 7 (Q-2369): a standing
+/// swing that follows another on the frame it ends (a new overlay serial), a bow's shot included, is a join: the last
+/// swing's end and the next one's start on that frame, both marked `join`.
 #[derive(Debug, Default)]
 struct Actions {
     whole_figure: bool,
     acting: bool,
     moving: bool,
     overlay: Option<String>,
+    /// The serial of the standing swing of the last frame.
+    swing: Option<u64>,
 }
 
 impl Actions {
@@ -230,7 +243,16 @@ impl Actions {
         } else if self.acting && !self.whole_figure && self.moving && figure.standing_overlay() {
             events.push(Event::new(t, "action_end"));
             start(&mut events);
+        } else if let (Some(last), Some(next)) = (self.swing, figure.standing_swing())
+            && last != next
+        {
+            events.push(Event::new(t, "action_end").joined());
+            start(&mut events);
+            if let Some(event) = events.last_mut() {
+                event.join = true;
+            }
         }
+        self.swing = figure.standing_swing();
         if figure.overlay != self.overlay.as_deref() {
             events.extend(
                 POSTURE
@@ -492,6 +514,7 @@ impl EventRecorder {
             base,
             overlay: overlay.map(|(name, _)| name),
             clip,
+            serial: own.animation_overlay_serial(),
         };
         for event in self.actions.observe(t, figure) {
             match event.kind.as_str() {
@@ -585,8 +608,108 @@ mod tests {
     fn play(actions: &mut Actions, frames: &[Frame<'_>]) -> Vec<Event> {
         frames
             .iter()
-            .flat_map(|&(t, base, overlay, clip)| actions.observe(t, Figure { base, overlay, clip }))
+            .flat_map(|&(t, base, overlay, clip)| {
+                actions.observe(
+                    t,
+                    Figure {
+                        base,
+                        overlay,
+                        clip,
+                        serial: overlay.map(|_| 1),
+                    },
+                )
+            })
             .collect()
+    }
+
+    /// A frame's time, base action, overlay, swing clip and overlay serial.
+    type Serial<'a> = (
+        f64,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<u64>,
+    );
+
+    fn play_serials(actions: &mut Actions, frames: &[Serial<'_>]) -> Vec<Event> {
+        frames
+            .iter()
+            .flat_map(|&(t, base, overlay, clip, serial)| {
+                actions.observe(
+                    t,
+                    Figure {
+                        base,
+                        overlay,
+                        clip,
+                        serial,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// TST-051A item 7: a bow's shots that follow each other while standing join like swings; a shot that goes on
+    /// (one serial) is no join.
+    #[test]
+    fn tst_051a_standing_shots_that_follow_each_other_are_joined() {
+        let frames = [
+            (0.0, Some("idle"), None, None, None),
+            (0.1, Some("idle"), Some("shoot"), Some("a"), Some(7)),
+            (0.2, Some("idle"), Some("shoot"), Some("a"), Some(7)),
+            (0.3, Some("idle"), Some("shoot"), Some("a"), Some(8)),
+            (0.4, Some("stance_idle"), None, None, None),
+        ];
+        assert_eq!(
+            play_serials(&mut Actions::default(), &frames),
+            [
+                Event::new(0.1, "action_start").with_clip("a"),
+                Event::new(0.3, "action_end").joined(),
+                Event::new(0.3, "action_start").with_clip("a").joined(),
+                Event::new(0.4, "action_end"),
+            ]
+        );
+    }
+
+    /// TST-051A item 7 (Q-2369): standing swings that follow each other with no stance frame between are joined: each
+    /// join is the last swing's end and the next one's start on its frame, both marked. A run into a swing keeps its
+    /// arrival's end and start, unmarked, and a swing that goes on (one serial) is no join.
+    #[test]
+    fn tst_051a_standing_swings_that_follow_each_other_are_joined() {
+        let frames = [
+            (0.0, Some("idle"), None, None, None),
+            (0.1, Some("idle"), Some("attack"), Some("a"), Some(1)),
+            (0.2, Some("idle"), Some("attack"), None, Some(1)),
+            (0.3, Some("idle"), Some("attack"), Some("b"), Some(2)),
+            (0.4, Some("idle"), Some("attack"), Some("b"), Some(2)),
+            (0.5, Some("idle"), Some("attack"), Some("a"), Some(3)),
+            (0.6, Some("stance_idle"), None, None, None),
+        ];
+        assert_eq!(
+            play_serials(&mut Actions::default(), &frames),
+            [
+                Event::new(0.1, "action_start").with_clip("a"),
+                Event::new(0.3, "action_end").joined(),
+                Event::new(0.3, "action_start").with_clip("b").joined(),
+                Event::new(0.5, "action_end").joined(),
+                Event::new(0.5, "action_start").with_clip("a").joined(),
+                Event::new(0.6, "action_end"),
+            ]
+        );
+        let frames = [
+            (0.0, Some("run"), None, None, None),
+            (0.1, Some("idle"), Some("attack"), Some("a"), Some(4)),
+            (0.2, Some("idle"), Some("attack"), Some("a"), Some(4)),
+            (0.3, Some("stance_idle"), None, None, None),
+        ];
+        assert_eq!(
+            play_serials(&mut Actions::default(), &frames),
+            [
+                Event::new(0.0, "action_start"),
+                Event::new(0.1, "action_end"),
+                Event::new(0.1, "action_start").with_clip("a"),
+                Event::new(0.3, "action_end"),
+            ]
+        );
     }
 
     #[test]
@@ -595,8 +718,9 @@ mod tests {
             (0.0, Some("idle"), None, None),
             (0.1, Some("idle"), Some("attack"), Some("a")),
             (0.2, Some("idle"), Some("attack"), None),
-            // A second swing straight after the first, with no stance frame between them.
-            (0.3, Some("idle"), Some("attack"), Some("b")),
+            // A skill's action straight after the swing, with no stance frame between them (swings that follow each
+            // other are joined: TST-051A item 7).
+            (0.3, Some("idle"), Some("skill"), None),
             (0.4, Some("stance_idle"), None, None),
             (0.5, Some("stance_idle"), None, None),
             // A step back and its return to the stance.

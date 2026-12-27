@@ -1,7 +1,8 @@
 //! TST-051 (Q-2324): CS's event line against the reference runs of the same sequence, over a matrix row's window.
 //! TST-051A (Q-2346): the reference times less the recording's delay, and CS's action ends and starts as spans.
+//! TST-051A item 4 (Q-2363): events are paired within their kind, first with first, and each pair held to its limit.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
@@ -11,6 +12,10 @@ use super::events::{Event, FRAME, Run, WITH_MESSAGE, canonical};
 pub const STEP_LIMIT: f64 = 2.0 * FRAME;
 /// The limit for any other event, measured from the previous matched event caused by input (or the window start).
 pub const OTHER_LIMIT: f64 = 0.100;
+/// TST-051 (Q-2366): the kinds the server's answer brings: the damage or miss line, and the mana used and health lost
+/// lines. They have [`OTHER_LIMIT`] also when a key asked for them, measured from that key: the server answers on its
+/// tick.
+pub const SERVER_ANSWER: [&str; 4] = ["damage", "hp_lost", "miss", "mp_used"];
 /// The rounding of times written to 3 decimals in an event file, allowed on top of a limit.
 const ROUNDING: f64 = 0.001;
 /// TST-051A: the recording's delay taken off every reference time when the matrix gives none: two frames.
@@ -45,8 +50,9 @@ impl Status {
 /// One difference from a reference run (`run`, from 1).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Difference {
-    /// `missing` (in the reference run, not in CS's line), `extra` (in CS's line, not in the reference run), `timing`, or
-    /// `message` (a refusal's line reads otherwise).
+    /// `missing` (in the reference run, not in CS's line), `extra` (in CS's line, not in the reference run), `count`
+    /// (both have the kind, a different number of times: none of it is paired), `timing`, or `message` (a refusal's
+    /// line reads otherwise).
     pub kind: &'static str,
     pub event: String,
     pub run: usize,
@@ -71,6 +77,13 @@ pub struct Difference {
     /// A `message` difference's text on each side, CS's then the reference run's.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub messages: Option<[Option<String>; 2]>,
+    /// TST-051A item 4: the line of a kind paired by its text (a `skill_used` by its skill's line, a refusal by its
+    /// text), which the `missing`, `extra` or `count` events share.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// A `count` difference's times on each side, CS's then the reference run's, in the line's order.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub times: Option<[Vec<f64>; 2]>,
 }
 
 /// An event whose limit widened to the reference runs' own spread.
@@ -102,13 +115,59 @@ pub struct Outcome {
     pub not_covered: Vec<Event>,
     pub widened: Vec<Widened>,
     pub missed_frames: Vec<MissedFrames>,
+    /// The number of reference runs (takes).
+    pub runs: usize,
+    /// TST-051A item 6 (Q-2368): the reference runs compared (from 1): those whose count of every kind in the window is
+    /// CS's own, or the nearest one when none is.
+    pub takes: Vec<usize>,
+    /// The take compared when no reference run holds CS's count of every kind, with the number of events its counts
+    /// differ by: the row fails with its differences.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nearest: Option<Nearest>,
 }
 
-/// The compared events of `events` with `from <= t < to`, in the event line's order.
-fn within(events: &[Event], [from, to]: [f64; 2]) -> Vec<Event> {
+/// TST-051A item 6: the reference run nearest to CS when none holds CS's count of every kind: the one whose counts
+/// differ from CS's by the fewest events (the sum over the kinds of the difference in count), the first of equals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Nearest {
+    pub run: usize,
+    pub counted: usize,
+}
+
+/// One reference run's comparison with CS's line before the takes are chosen.
+struct Take {
+    /// The events its counts differ from CS's by.
+    counted: usize,
+    /// Its missing, extra and count differences.
+    found: Vec<Difference>,
+    /// Its message differences.
+    messages: Vec<Difference>,
+    /// The measure of each CS event it pairs, by the event's index.
+    measures: Vec<(usize, Measure)>,
+}
+
+/// Whether `t` lies in the window `[from, to)`.
+fn inside(t: f64, [from, to]: [f64; 2]) -> bool {
+    from <= t && t < to
+}
+
+/// Whether `event` belongs to `window`: an event that names a step belongs to the window that holds its step's key
+/// (its `t` in `steps`), whatever its own time, as a reference time less the recording's delay may come just before
+/// the key; one whose key lies in none of `windows` (the windows of the sequence's rows), or that names no step,
+/// belongs to the window that holds its own time.
+fn belongs(event: &Event, window: [f64; 2], windows: &[[f64; 2]], steps: &[f64]) -> bool {
+    match event.step.and_then(|step| steps.get(step)).copied() {
+        Some(key) if inside(key, window) => true,
+        Some(key) if windows.iter().any(|&other| inside(key, other)) => false,
+        _ => inside(event.t, window),
+    }
+}
+
+/// The compared events of `events` that belong to `window` ([`belongs`]), in the event line's order.
+fn within(events: &[Event], window: [f64; 2], windows: &[[f64; 2]], steps: &[f64]) -> Vec<Event> {
     let mut kept: Vec<_> = events
         .iter()
-        .filter(|event| event.compared() && from <= event.t && event.t < to)
+        .filter(|event| event.compared() && belongs(event, window, windows, steps))
         .cloned()
         .collect();
     canonical(&mut kept, Event::key);
@@ -150,46 +209,117 @@ fn swings(events: &[Event]) -> Vec<Swing> {
     swings
 }
 
-/// The longest common subsequence of `a` and `b` by kind: the matched index pairs, in order.
-fn matched(a: &[&Event], b: &[&Event]) -> Vec<(usize, usize)> {
-    // `rows[i][j]`: the length of the longest common subsequence of `a[i..]` and `b[j..]`.
-    let mut rows = vec![vec![0usize; b.len() + 1]; a.len() + 1];
-    for (i, x) in a.iter().enumerate().rev() {
-        let (head, tail) = rows.split_at_mut(i + 1);
-        let (Some(row), Some(next)) = (head.last_mut(), tail.first()) else {
-            continue;
-        };
-        for (j, y) in b.iter().enumerate().rev() {
-            let cell = |row: &[usize], j: usize| row.get(j).copied().unwrap_or_default();
-            let value = if x.key() == y.key() {
-                cell(next, j + 1) + 1
-            } else {
-                cell(next, j).max(cell(row, j + 1))
-            };
-            if let Some(slot) = row.get_mut(j) {
-                *slot = value;
+/// TST-051A item 4 (Q-2363): what an event is paired by within a reference run: its kind ([`Event::key`], so `damage`
+/// and `miss` are one), and for a kind that carries its line ([`WITH_MESSAGE`]: a `skill_used` names its skill there,
+/// a refusal its reason) the line's words, where the run gives the line on each of its events of the kind. A run that
+/// leaves the line out of one of them pairs the kind as a whole and compares the lines it gives (`message`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Pairing<'a> {
+    kind: &'a str,
+    /// The line's words, where the kind is paired by its text; an event without a line has none.
+    text: Option<Vec<&'a str>>,
+}
+
+/// A side's compared events, each with its index in the side's line.
+type Entries<'a> = Vec<(usize, &'a Event)>;
+
+/// CS's events `ours` and a reference run's `theirs` by their [`Pairing`], each side's in the line's order.
+fn by_pairing<'a>(
+    ours: &[(usize, &'a Event)],
+    theirs: &[(usize, &'a Event)],
+) -> BTreeMap<Pairing<'a>, [Entries<'a>; 2]> {
+    let by_text: BTreeSet<&str> = WITH_MESSAGE
+        .iter()
+        .copied()
+        .filter(|&kind| {
+            theirs
+                .iter()
+                .filter(|(_, event)| event.key() == kind)
+                .all(|(_, event)| event.message.is_some())
+        })
+        .collect();
+    let pairing = |event: &'a Event| Pairing {
+        kind: event.key(),
+        text: by_text
+            .contains(event.key())
+            .then(|| words(event.message.as_deref().unwrap_or_default())),
+    };
+    let mut groups: BTreeMap<Pairing<'a>, [Entries<'a>; 2]> = BTreeMap::new();
+    for (side, entries) in [ours, theirs].into_iter().enumerate() {
+        for &(index, event) in entries {
+            if let Some(list) = groups.entry(pairing(event)).or_default().get_mut(side) {
+                list.push((index, event));
             }
         }
     }
-    let at = |i: usize, j: usize| {
-        rows.get(i)
-            .and_then(|row| row.get(j))
-            .copied()
-            .unwrap_or_default()
+    groups
+}
+
+/// The earliest time a difference names, which orders a run's differences.
+fn earliest(difference: &Difference) -> f64 {
+    let listed = difference
+        .times
+        .iter()
+        .flatten()
+        .filter_map(|times| times.first().copied());
+    difference
+        .cs_t
+        .into_iter()
+        .chain(difference.reference_t)
+        .chain(listed)
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// TST-051A item 7 (Q-2369): the CS joins of `ours` that the reference run `theirs` lacks, as the indexes of their two
+/// events. A join (its `action_end` and the `action_start` on its frame, both marked `join`) is met by a reference
+/// `action_end` followed by an `action_start` that are near it: the end within [`OTHER_LIMIT`] of the join end's span
+/// (its frame to `until`), the start within it of the join's start or up to [`START_LATENESS`] more after it. Each
+/// reference pair meets one join, first with first.
+fn unmet_joins(ours: &[(usize, &Event)], theirs: &[(usize, &Event)]) -> BTreeSet<usize> {
+    let joins: Vec<[(usize, &Event); 2]> = ours
+        .iter()
+        .filter(|(_, event)| event.join && event.kind == "action_end")
+        .filter_map(|&end| {
+            ours.iter()
+                .find(|(_, start)| {
+                    start.join && start.kind == "action_start" && (start.t - end.1.t).abs() < 1e-9
+                })
+                .map(|&start| [end, start])
+        })
+        .collect();
+    let actions: Vec<&Event> = theirs
+        .iter()
+        .map(|&(_, event)| event)
+        .filter(|event| matches!(event.kind.as_str(), "action_end" | "action_start"))
+        .collect();
+    let pairs: Vec<[&Event; 2]> = actions
+        .windows(2)
+        .filter_map(|pair| match pair {
+            [end, start] if end.kind == "action_end" && start.kind == "action_start" => Some([*end, *start]),
+            _ => None,
+        })
+        .collect();
+    let limit = OTHER_LIMIT + ROUNDING;
+    let near = |[(_, end), (_, start)]: &[(usize, &Event); 2], [their_end, their_start]: &[&Event; 2]| {
+        let until = end.until.unwrap_or(end.t).max(end.t);
+        end.t - limit <= their_end.t
+            && their_end.t <= until + limit
+            && start.t - limit <= their_start.t
+            && their_start.t <= start.t + START_LATENESS + limit
     };
-    let (mut i, mut j, mut pairs) = (0, 0, Vec::new());
-    while let (Some(x), Some(y)) = (a.get(i), b.get(j)) {
-        if x.key() == y.key() {
-            pairs.push((i, j));
-            i += 1;
-            j += 1;
-        } else if at(i + 1, j) >= at(i, j + 1) {
-            i += 1;
-        } else {
-            j += 1;
+    let mut used = vec![false; pairs.len()];
+    let mut unmet = BTreeSet::new();
+    for join in &joins {
+        let met = pairs
+            .iter()
+            .zip(used.iter_mut())
+            .find(|(pair, used)| !**used && near(join, pair));
+        match met {
+            Some((_, used)) => *used = true,
+            None => unmet.extend(join.iter().map(|&(index, _)| index)),
         }
     }
-    pairs
+    unmet
 }
 
 /// One reference run's measure of a CS event matched to it.
@@ -208,7 +338,7 @@ struct Measure {
 impl Measure {
     /// The measure of CS's `ours` matched to the reference run `run`'s `theirs`: from its step's key when the reference event
     /// names a step (CS's own step's key when it names one too), else from `anchor`, the last matched event caused by
-    /// input on each side, or the window start `from`.
+    /// input that comes before it on both sides, or the window start `from`.
     fn of(
         run: usize,
         (ours, theirs): (&Event, &Event),
@@ -226,7 +356,11 @@ impl Measure {
                 cs: ours.t - cs_key,
                 span,
                 reference: theirs.t - reference_key,
-                base: STEP_LIMIT,
+                base: if SERVER_ANSWER.contains(&theirs.kind.as_str()) {
+                    OTHER_LIMIT
+                } else {
+                    STEP_LIMIT
+                },
                 from: format!("the key of step {}", theirs.step.unwrap_or_default()),
                 step: theirs.step,
             };
@@ -287,6 +421,30 @@ fn presence(kind: &'static str, event: &Event, run: usize, cs: bool) -> Differen
         limit: None,
         widened: false,
         messages: None,
+        text: None,
+        times: None,
+    }
+}
+
+/// TST-051A item 4: a pairing whose events both sides have, a different number of times: it is not paired, and both
+/// lists are given.
+fn count(pairing: &Pairing, [ours, theirs]: &[Entries; 2], run: usize) -> Difference {
+    let times = |entries: &Entries| entries.iter().map(|(_, event)| event.t).collect();
+    Difference {
+        kind: "count",
+        event: pairing.kind.to_owned(),
+        run: run + 1,
+        cs_t: None,
+        reference_t: None,
+        step: None,
+        measured: None,
+        cs_span: None,
+        from: None,
+        limit: None,
+        widened: false,
+        messages: None,
+        text: pairing.text.as_ref().map(|words| words.join(" ")),
+        times: Some([times(ours), times(theirs)]),
     }
 }
 
@@ -294,11 +452,14 @@ fn presence(kind: &'static str, event: &Event, run: usize, cs: bool) -> Differen
 /// `t` of each `[[step]]`, by index), with the reference times as recorded: [`compare_delayed`] with no delay.
 #[cfg(test)]
 pub fn compare(cs: &[Event], reference: &[Run], window: [f64; 2], steps: &[f64]) -> Outcome {
-    compare_delayed(cs, reference, window, steps, 0.0)
+    compare_delayed(cs, reference, window, &[window], steps, 0.0)
 }
 
-/// TST-051A: the reference runs with the recording's `delay` taken off every time, whatever its kind.
-pub fn delayed(reference: &[Run], delay: f64) -> Vec<Run> {
+/// TST-051A: the reference runs with the recording's `delay` taken off every time, whatever its kind. Item 1
+/// (Q-2374): an event that names a step never counts earlier than that step's key (its `t` in `steps`): when the delay
+/// would put it before, it counts at the key's time. An event without a step, or one recorded before its key already,
+/// is never moved.
+pub fn delayed(reference: &[Run], delay: f64, steps: &[f64]) -> Vec<Run> {
     reference
         .iter()
         .map(|run| Run {
@@ -306,10 +467,17 @@ pub fn delayed(reference: &[Run], delay: f64) -> Vec<Run> {
             events: run
                 .events
                 .iter()
-                .map(|event| Event {
-                    t: event.t - delay,
-                    until: event.until.map(|until| until - delay),
-                    ..event.clone()
+                .map(|event| {
+                    let key = event
+                        .step
+                        .and_then(|step| steps.get(step))
+                        .copied()
+                        .filter(|&key| event.t >= key);
+                    Event {
+                        t: key.map_or(event.t - delay, |key| (event.t - delay).max(key)),
+                        until: event.until.map(|until| until - delay),
+                        ..event.clone()
+                    }
                 })
                 .collect(),
         })
@@ -318,18 +486,23 @@ pub fn delayed(reference: &[Run], delay: f64) -> Vec<Run> {
 
 /// Compares CS's event line `cs` with the reference runs `reference` over `window`, the steps' key times being `steps` (the
 /// `t` of each `[[step]]`, by index). TST-051A: the recording's `delay` (seconds) is taken off every reference time
-/// first, so the window holds both lines on one clock.
+/// first, so the window holds both lines on one clock. `windows` are the windows of every row over the sequence: an
+/// event caused by a key in another row's window is that row's, not this one's ([`belongs`]).
 pub fn compare_delayed(
     cs: &[Event],
     reference: &[Run],
     window: [f64; 2],
+    windows: &[[f64; 2]],
     steps: &[f64],
     delay: f64,
 ) -> Outcome {
-    let reference = delayed(reference, delay);
+    let reference = delayed(reference, delay, steps);
     let reference = reference.as_slice();
-    let cs = within(cs, window);
-    let runs: Vec<Vec<Event>> = reference.iter().map(|run| within(&run.events, window)).collect();
+    let cs = within(cs, window, windows, steps);
+    let runs: Vec<Vec<Event>> = reference
+        .iter()
+        .map(|run| within(&run.events, window, windows, steps))
+        .collect();
     let cs_swings = swings(&cs);
     let run_swings: Vec<Vec<Swing>> = runs.iter().map(|run| swings(run)).collect();
     // A swing is compared with a reference run only when the run's same swing plays the same clip; a side that does not
@@ -351,8 +524,7 @@ pub fn compare_delayed(
             uncovered.extend(swing.members.iter().copied());
         }
     }
-    let mut differences = Vec::new();
-    let mut measures: Vec<Vec<Measure>> = cs.iter().map(|_| Vec::new()).collect();
+    let mut takes: Vec<Take> = Vec::new();
     for (run, (events, swings)) in runs.iter().zip(&run_swings).enumerate() {
         let mut dropped_cs = uncovered.clone();
         let mut dropped_reference = BTreeSet::new();
@@ -374,55 +546,114 @@ pub fn compare_delayed(
             .enumerate()
             .filter(|(index, _)| !dropped_reference.contains(index))
             .collect();
-        let pairs = matched(
-            &ours.iter().map(|&(_, event)| event).collect::<Vec<_>>(),
-            &theirs.iter().map(|&(_, event)| event).collect::<Vec<_>>(),
-        );
-        let paired_ours: BTreeSet<_> = pairs.iter().map(|&(i, _)| i).collect();
-        let paired_theirs: BTreeSet<_> = pairs.iter().map(|&(_, j)| j).collect();
-        for (_, event) in theirs
-            .iter()
-            .enumerate()
-            .filter(|(j, _)| !paired_theirs.contains(j))
-            .map(|(_, entry)| entry)
-        {
-            differences.push(presence("missing", event, run, false));
+        // TST-051A item 7 (Q-2369): a CS join the take's line lacks is no difference, and is left out of its counts.
+        let unmet = unmet_joins(&ours, &theirs);
+        let ours: Vec<(usize, &Event)> = ours
+            .into_iter()
+            .filter(|(index, _)| !unmet.contains(index))
+            .collect();
+        let groups = by_pairing(&ours, &theirs);
+        // TST-051A item 4 (Q-2363): within each pairing, first with first, and only where both sides have it as many
+        // times: an event is never paired across a missing or an extra one.
+        let mut pairs: Vec<(usize, &Event, &Event)> = Vec::new();
+        let mut take = Take {
+            counted: 0,
+            found: Vec::new(),
+            messages: Vec::new(),
+            measures: Vec::new(),
+        };
+        let found = &mut take.found;
+        for (pairing, sides) in &groups {
+            let [cs_side, reference_side] = sides;
+            take.counted += cs_side.len().abs_diff(reference_side.len());
+            let text = pairing.text.as_ref().map(|words| words.join(" "));
+            if cs_side.len() == reference_side.len() {
+                pairs.extend(
+                    cs_side
+                        .iter()
+                        .zip(reference_side)
+                        .map(|(&(index, ours), &(_, theirs))| (index, ours, theirs)),
+                );
+            } else if cs_side.is_empty() || reference_side.is_empty() {
+                for &(_, event) in reference_side {
+                    found.push(Difference {
+                        text: text.clone(),
+                        ..presence("missing", event, run, false)
+                    });
+                }
+                for &(_, event) in cs_side {
+                    found.push(Difference {
+                        text: text.clone(),
+                        ..presence("extra", event, run, true)
+                    });
+                }
+            } else {
+                found.push(count(pairing, sides, run));
+            }
         }
-        for (_, event) in ours
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !paired_ours.contains(i))
-            .map(|(_, entry)| entry)
-        {
-            differences.push(presence("extra", event, run, true));
-        }
-        // The last matched event caused by input, on each side: what an event without a step is measured from.
-        let mut anchor: Option<(f64, f64, String)> = None;
-        for &(i, j) in &pairs {
-            let (Some(&(index, ours)), Some(&(_, theirs))) = (ours.get(i), theirs.get(j)) else {
-                continue;
-            };
+        found.sort_by(|a, b| earliest(a).total_cmp(&earliest(b)));
+        // The pairs in time order, CS's first: an event without a step is measured from the last pair caused by input
+        // that comes before it on both sides (the anchor), as a pair of another kind may come the other way round.
+        pairs.sort_by(|a, b| a.1.t.total_cmp(&b.1.t).then(a.2.t.total_cmp(&b.2.t)));
+        for (at, &(index, ours, theirs)) in pairs.iter().enumerate() {
             if WITH_MESSAGE.contains(&theirs.kind.as_str())
                 && let Some(message) = theirs.message.as_deref()
-                && ours.message.as_deref().map(words) != Some(words(message))
+                && words(ours.message.as_deref().unwrap_or_default()) != words(message)
             {
-                differences.push(Difference {
+                take.messages.push(Difference {
                     kind: "message",
                     messages: Some([ours.message.clone(), theirs.message.clone()]),
                     ..presence("message", ours, run, true)
                 });
             }
+            let anchor = pairs
+                .get(..at)
+                .unwrap_or_default()
+                .iter()
+                .rev()
+                .find(|(_, _, input)| input.step.is_some() && input.t <= theirs.t + 1e-9)
+                .map(|&(_, cs_input, input)| {
+                    (
+                        cs_input.t,
+                        input.t,
+                        format!(
+                            "the previous input event ({} at {:.3} s in the reference run)",
+                            input.kind, input.t
+                        ),
+                    )
+                });
             let measure = Measure::of(run, (ours, theirs), anchor.as_ref(), window[0], steps);
-            if theirs.step.is_some() {
-                anchor = Some((
-                    ours.t,
-                    theirs.t,
-                    format!(
-                        "the previous input event ({} at {:.3} s in the reference run)",
-                        theirs.kind, theirs.t
-                    ),
-                ));
-            }
+            take.measures.push((index, measure));
+        }
+        takes.push(take);
+    }
+    // TST-051A item 6 (Q-2368): CS is like one take as a whole: it is compared with the takes whose count of every kind
+    // is its own, by their times; when none is, with the nearest, whose differences fail the row.
+    let matching: Vec<usize> = (0..takes.len())
+        .filter(|&run| takes.get(run).is_some_and(|take| take.counted == 0))
+        .collect();
+    let nearest = if matching.is_empty() {
+        takes
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, take)| take.counted)
+            .map(|(run, take)| Nearest {
+                run: run + 1,
+                counted: take.counted,
+            })
+    } else {
+        None
+    };
+    let chosen = nearest.map_or(matching, |nearest| vec![nearest.run - 1]);
+    let mut differences = Vec::new();
+    let mut measures: Vec<Vec<Measure>> = cs.iter().map(|_| Vec::new()).collect();
+    for (run, take) in takes.into_iter().enumerate() {
+        if !chosen.contains(&run) {
+            continue;
+        }
+        differences.extend(take.found);
+        differences.extend(take.messages);
+        for (index, measure) in take.measures {
             if let Some(list) = measures.get_mut(index) {
                 list.push(measure);
             }
@@ -494,6 +725,8 @@ pub fn compare_delayed(
                     limit: Some(limit),
                     widened: wide,
                     messages: None,
+                    text: None,
+                    times: None,
                 });
             }
         }
@@ -529,6 +762,9 @@ pub fn compare_delayed(
             .collect(),
         widened,
         missed_frames,
+        runs: runs.len(),
+        takes: chosen.iter().map(|run| run + 1).collect(),
+        nearest,
     }
 }
 
@@ -807,14 +1043,36 @@ mod tests {
             outcome(&refused(Some("Too far away")), &reference).status,
             Status::Pass
         );
+        // TST-051A item 4 (Q-2363): a refusal is paired by its text, so one that reads otherwise is another event.
         let result = outcome(&refused(Some("Out of reach")), &reference);
         assert_eq!(result.status, Status::Fail);
+        assert_eq!(
+            result
+                .differences
+                .iter()
+                .map(|d| (d.kind, d.text.as_deref()))
+                .collect::<Vec<_>>(),
+            [("extra", Some("Out of reach")), ("missing", Some("Too far away"))]
+        );
+        assert_eq!(outcome(&refused(None), &reference).status, Status::Fail);
+        // A run that gives the text on some of a kind's events only pairs the kind as a whole and compares the texts
+        // it gives.
+        let mut cs = refused(Some("Out of reach"));
+        cs.push(
+            Event::new(2.1, "attack_refused")
+                .with_step(1)
+                .with_message("Not yet"),
+        );
+        let mut partly = refused(Some("Too far away"));
+        partly.push(Event::new(2.1, "attack_refused").with_step(1));
+        let result = outcome(&cs, &[run(partly)]);
+        assert_eq!(result.status, Status::Fail);
+        assert_eq!(result.differences.len(), 1, "{result:?}");
         assert_eq!(result.differences[0].kind, "message");
         assert_eq!(
             result.differences[0].messages,
             Some([Some("Out of reach".to_owned()), Some("Too far away".to_owned())])
         );
-        assert_eq!(outcome(&refused(None), &reference).status, Status::Fail);
         // A message read over two rows is the same message.
         assert_eq!(
             outcome(&refused(Some("Too far\naway")), &reference).status,
@@ -836,36 +1094,36 @@ mod tests {
         let reference = [run(vec![Event::new(1.10, "attack_on").with_step(0)])];
         let cs = [Event::new(1.0, "attack_on").with_step(0)];
         assert_eq!(
-            compare_delayed(&cs, &reference, [0.0, 10.0], &STEPS, delay).status,
+            compare_delayed(&cs, &reference, [0.0, 10.0], &[], &STEPS, delay).status,
             Status::Pass
         );
         assert_eq!(
-            compare_delayed(&cs, &reference, [0.0, 10.0], &STEPS, 0.0).status,
+            compare_delayed(&cs, &reference, [0.0, 10.0], &[], &STEPS, 0.0).status,
             Status::Fail
         );
         // A server's event, timed from the window start: 0.15 s later in the recording.
         let reference = [run(vec![Event::new(0.65, "damage")])];
         let cs = [Event::new(0.5, "damage")];
         assert_eq!(
-            compare_delayed(&cs, &reference, [0.0, 10.0], &STEPS, delay).status,
+            compare_delayed(&cs, &reference, [0.0, 10.0], &[], &STEPS, delay).status,
             Status::Pass
         );
         assert_eq!(
-            compare_delayed(&cs, &reference, [0.0, 10.0], &STEPS, 0.0).status,
+            compare_delayed(&cs, &reference, [0.0, 10.0], &[], &STEPS, 0.0).status,
             Status::Fail
         );
         // A reference event recorded just after the window's end is inside it on CS's clock.
         let reference = [run(vec![Event::new(4.52, "damage")])];
         let cs = [Event::new(4.45, "damage")];
         assert_eq!(
-            compare_delayed(&cs, &reference, [0.0, 4.5], &STEPS, delay).status,
+            compare_delayed(&cs, &reference, [0.0, 4.5], &[], &STEPS, delay).status,
             Status::Pass
         );
         assert_eq!(
-            compare_delayed(&cs, &reference, [0.0, 4.5], &STEPS, 0.0).status,
+            compare_delayed(&cs, &reference, [0.0, 4.5], &[], &STEPS, 0.0).status,
             Status::Fail
         );
-        assert!((delayed(&reference, delay)[0].events[0].t - (4.52 - delay)).abs() < 1e-9);
+        assert!((delayed(&reference, delay, &STEPS)[0].events[0].t - (4.52 - delay)).abs() < 1e-9);
     }
 
     /// TST-051A: CS's `action_end` is a span from the frame the action ends to the end of its blend (`until`); a
@@ -923,5 +1181,419 @@ mod tests {
         assert_eq!(at(0.94), Status::Pass);
         assert_eq!(at(0.92), Status::Fail);
         assert!((START_LATENESS - 0.13).abs() < 1e-12);
+    }
+
+    fn kinds_of(result: &Outcome) -> Vec<(&'static str, &str)> {
+        result
+            .differences
+            .iter()
+            .map(|d| (d.kind, d.event.as_str()))
+            .collect()
+    }
+
+    /// TST-051A item 4 (Q-2363): events are paired within their kind, so two kinds may come the other way round as
+    /// far as their limits let them. CS ends its action and turns auto-attack off on one frame, the reference's
+    /// action_end shows 0.17 s after its attack_off; and a reference action_start shows 0.1 s late, after a damage
+    /// line CS writes after its start.
+    #[test]
+    fn tst_051a_two_kinds_may_come_the_other_way_round_within_their_limits() {
+        let cs = [
+            Event::new(1.0, "attack_on").with_step(0),
+            Event::new(1.233, "action_end").with_until(1.4),
+            Event::new(1.233, "attack_off"),
+        ];
+        let reference = [run(vec![
+            Event::new(1.067, "attack_on").with_step(0),
+            Event::new(1.3, "attack_off"),
+            Event::new(1.47, "action_end"),
+        ])];
+        let result = compare_delayed(&cs, &reference, [0.0, 10.0], &[], &STEPS, DEFAULT_RECORDING_DELAY);
+        assert_eq!(result.status, Status::Pass, "{result:?}");
+        assert_eq!(result.compared, 3);
+        // The late start: the damage line is measured from the input event before it on both sides (attack_on), not
+        // from the start CS shows before it and the reference after it (0.07 s against -0.05 s).
+        let cs = [
+            Event::new(1.0, "attack_on").with_step(0),
+            Event::new(1.03, "action_start").with_step(0),
+            Event::new(1.1, "damage"),
+        ];
+        let reference = [run(vec![
+            Event::new(1.0, "attack_on").with_step(0),
+            Event::new(1.08, "damage"),
+            Event::new(1.13, "action_start").with_step(0),
+        ])];
+        let result = outcome(&cs, &reference);
+        assert_eq!(result.status, Status::Pass, "{result:?}");
+        assert_eq!(result.compared, 3);
+    }
+
+    /// TST-051A item 4: a swap beyond the limits is a timing difference of each kind, not a missing and an extra event.
+    #[test]
+    fn tst_051a_a_swap_beyond_the_limits_fails_as_timing() {
+        let cs = [
+            Event::new(1.0, "attack_on").with_step(0),
+            Event::new(1.2, "damage"),
+            Event::new(1.5, "attack_off"),
+        ];
+        let reference = [run(vec![
+            Event::new(1.0, "attack_on").with_step(0),
+            Event::new(1.2, "attack_off"),
+            Event::new(1.5, "damage"),
+        ])];
+        let result = outcome(&cs, &reference);
+        assert_eq!(result.status, Status::Fail);
+        assert_eq!(
+            kinds_of(&result),
+            [("timing", "damage"), ("timing", "attack_off")]
+        );
+        let [cs, reference] = result.differences[0].measured.unwrap();
+        assert!(
+            (cs - 0.2).abs() < 1e-9 && (reference - 0.5).abs() < 1e-9,
+            "{result:?}"
+        );
+    }
+
+    /// TST-051A item 4: a kind the two lines have a different number of times is listed with both sides' times and none
+    /// of it is paired, so no event is matched across the missing or extra one; `miss` counts as `damage`.
+    #[test]
+    fn tst_051a_a_kind_counted_differently_is_listed_and_not_paired() {
+        let cs = [
+            Event::new(1.0, "attack_on").with_step(0),
+            Event::new(1.2, "damage"),
+            Event::new(1.6, "miss"),
+            Event::new(2.0, "damage"),
+        ];
+        let reference = [run(vec![
+            Event::new(1.0, "attack_on").with_step(0),
+            Event::new(1.2, "damage"),
+            Event::new(2.0, "damage"),
+        ])];
+        let result = outcome(&cs, &reference);
+        assert_eq!(result.status, Status::Fail);
+        assert_eq!(kinds_of(&result), [("count", "damage")], "{result:?}");
+        let difference = &result.differences[0];
+        assert_eq!(difference.run, 1);
+        assert_eq!(difference.times, Some([vec![1.2, 1.6, 2.0], vec![1.2, 2.0]]));
+        assert_eq!((difference.cs_t, difference.reference_t), (None, None));
+    }
+
+    fn used(t: f64, skill: &str) -> Event {
+        Event::new(t, "skill_used").with_message(&format!("{skill} used"))
+    }
+
+    /// TST-051A item 4: a `skill_used` is paired by its skill's line, never with another skill's use.
+    #[test]
+    fn tst_051a_a_skill_used_is_paired_by_its_skill() {
+        // Each skill's use a second away from the reference's: a pairing by kind alone would match them in order.
+        let cs = [used(1.1, "Slash"), used(2.1, "Pierce")];
+        let reference = [run(vec![used(1.1, "Pierce"), used(2.1, "Slash")])];
+        let result = outcome(&cs, &reference);
+        assert_eq!(result.status, Status::Fail);
+        assert_eq!(
+            kinds_of(&result),
+            [("timing", "skill_used"), ("timing", "skill_used")]
+        );
+        // Another skill is an extra use and a missing one.
+        let result = outcome(&cs[..1], &[run(vec![used(1.1, "Pierce")])]);
+        assert_eq!(
+            result
+                .differences
+                .iter()
+                .map(|d| (d.kind, d.text.as_deref()))
+                .collect::<Vec<_>>(),
+            [("missing", Some("Pierce used")), ("extra", Some("Slash used"))]
+        );
+        // Two skills the other way round within the limit pass.
+        let cs = [used(1.1, "Slash"), used(1.15, "Pierce")];
+        let reference = [run(vec![used(1.1, "Pierce"), used(1.15, "Slash")])];
+        assert_eq!(outcome(&cs, &reference).status, Status::Pass);
+        // A reference run that does not give the line pairs the uses in order.
+        let unread = [run(vec![
+            Event::new(1.1, "skill_used"),
+            Event::new(2.1, "skill_used"),
+        ])];
+        let cs = [used(1.1, "Slash"), used(2.1, "Pierce")];
+        assert_eq!(outcome(&cs, &unread).status, Status::Pass);
+    }
+
+    /// TST-051A item 4: refusals are paired by their text: two refusals the other way round are timing differences
+    /// (no message difference), and within the limit they pass.
+    #[test]
+    fn tst_051a_a_refusal_is_paired_by_its_text() {
+        let refused = |t: f64, text: &str| Event::new(t, "skill_refused").with_message(text);
+        let cs = [refused(1.1, "Not yet"), refused(2.1, "Too far away")];
+        let reference = [run(vec![refused(1.1, "Too far away"), refused(2.1, "Not yet")])];
+        let result = outcome(&cs, &reference);
+        assert_eq!(result.status, Status::Fail);
+        assert_eq!(
+            kinds_of(&result),
+            [("timing", "skill_refused"), ("timing", "skill_refused")]
+        );
+        let cs = [refused(1.1, "Not yet"), refused(1.12, "Too far away")];
+        let reference = [run(vec![refused(1.1, "Too far away"), refused(1.12, "Not yet")])];
+        let result = outcome(&cs, &reference);
+        assert_eq!(result.status, Status::Pass, "{result:?}");
+    }
+
+    /// TST-051A: the key times of the steps and two rows' windows over one sequence, with a key on their boundary.
+    const KEYS: [f64; 3] = [1.0, 4.5, 7.5];
+    const ROWS: [[f64; 2]; 2] = [[1.0, 4.5], [4.5, 8.0]];
+
+    fn in_row(cs: &[Event], reference: Vec<Event>, row: usize, keys: &[f64]) -> Outcome {
+        compare_delayed(
+            cs,
+            &[run(reference)],
+            ROWS[row],
+            &ROWS,
+            keys,
+            DEFAULT_RECORDING_DELAY,
+        )
+    }
+
+    /// TST-051A: an event that names a step belongs to the window holding its step's key, though the reference time
+    /// less the recording's delay comes before the key (1.030 s is 0.963 s) and so before the window's start.
+    #[test]
+    fn tst_051a_an_input_event_is_kept_in_the_window_of_its_key() {
+        let reference = || vec![Event::new(1.03, "attack_on").with_step(0)];
+        // Paired with CS's a frame after the key, and a match: the reference's counts at the key (Q-2374).
+        let cs = [Event::new(1.033, "attack_on").with_step(0)];
+        let result = in_row(&cs, reference(), 0, &KEYS);
+        assert_eq!(result.compared, 1);
+        assert_eq!(result.status, Status::Pass, "{result:?}");
+        // CS's on the key's frame matches it.
+        let cs = [Event::new(1.0, "attack_on").with_step(0)];
+        let result = in_row(&cs, reference(), 0, &KEYS);
+        assert_eq!(result.status, Status::Pass, "{result:?}");
+    }
+
+    /// TST-051A: at a row boundary the event of the key at 4.5 s is the later row's on both sides, though the
+    /// reference's is at 4.463 s less the delay: it is neither missing from that row nor counted in the earlier one,
+    /// and it matches CS's, as it counts at the key's time (Q-2374).
+    #[test]
+    fn tst_051a_an_input_event_at_a_row_boundary_is_the_later_row_s() {
+        let cs = [Event::new(4.533, "attack_on").with_step(1)];
+        let reference = || vec![Event::new(4.53, "attack_on").with_step(1)];
+        let later = in_row(&cs, reference(), 1, &KEYS);
+        assert_eq!(later.compared, 1);
+        assert_eq!(later.status, Status::Pass, "{later:?}");
+        let earlier = in_row(&cs, reference(), 0, &KEYS);
+        assert_eq!(earlier.status, Status::Pass, "{earlier:?}");
+        assert_eq!(earlier.compared, 0);
+        assert!(earlier.differences.is_empty(), "{earlier:?}");
+    }
+
+    /// TST-051A item 1 (Q-2374): an event that names a step never counts earlier than its key once the delay is off;
+    /// one without a step is never moved, though it lands before a key, and is measured where it lands.
+    #[test]
+    fn tst_051a_only_an_event_that_names_a_step_counts_from_its_key() {
+        let reference = [run(vec![
+            Event::new(1.03, "attack_on").with_step(0),
+            Event::new(1.03, "damage"),
+            Event::new(1.2, "attack_off").with_step(0),
+            // Recorded before its key: the delay did not put it there, so it is not moved either.
+            Event::new(1.9, "attack_on").with_step(1),
+        ])];
+        let times: Vec<f64> = delayed(&reference, DEFAULT_RECORDING_DELAY, &KEYS)[0]
+            .events
+            .iter()
+            .map(|event| event.t)
+            .collect();
+        let expected = [
+            1.0,
+            1.03 - DEFAULT_RECORDING_DELAY,
+            1.2 - DEFAULT_RECORDING_DELAY,
+            1.9 - DEFAULT_RECORDING_DELAY,
+        ];
+        assert!(
+            times
+                .iter()
+                .zip(expected)
+                .all(|(t, expected)| (t - expected).abs() < 1e-9),
+            "{times:?}"
+        );
+        // CS's damage line 0.107 s after the reference's unmoved one fails; at the key it would have passed.
+        let cs = [Event::new(1.07, "damage")];
+        let result = compare_delayed(
+            &cs,
+            &[run(vec![Event::new(1.03, "damage")])],
+            [0.0, 10.0],
+            &[],
+            &KEYS,
+            DEFAULT_RECORDING_DELAY,
+        );
+        assert_eq!(result.status, Status::Fail, "{result:?}");
+    }
+
+    /// TST-051A: an event that names no step, or whose step's key lies in no row's window, belongs to the window
+    /// holding its own time (less the delay on the reference side): one just before the window's start stays out.
+    #[test]
+    fn tst_051a_an_event_without_a_step_before_the_window_start_stays_out() {
+        let result = in_row(&[], vec![Event::new(1.03, "damage")], 0, &KEYS);
+        assert_eq!(result.status, Status::Pass, "{result:?}");
+        assert!(result.differences.is_empty());
+        let result = in_row(&[], vec![Event::new(1.1, "damage")], 0, &KEYS);
+        assert_eq!(kinds_of(&result), [("missing", "damage")]);
+        // A key at 0.9 s is in neither window: its event is the window's by its own time.
+        let keys = [0.9, 4.5, 7.5];
+        let result = in_row(&[], vec![Event::new(1.03, "attack_on").with_step(0)], 0, &keys);
+        assert_eq!(result.status, Status::Pass, "{result:?}");
+        let result = in_row(&[], vec![Event::new(1.1, "attack_on").with_step(0)], 0, &keys);
+        assert_eq!(kinds_of(&result), [("missing", "attack_on")]);
+    }
+
+    /// TST-051 (Q-2366): what the server's answer brings has the 100 ms limit also when a key asked for it, measured
+    /// from that key; an event of the player's own, as `attack_on`, keeps 2 frames.
+    #[test]
+    fn tst_051_a_server_answer_has_100_ms_also_after_a_key() {
+        let gap = |kind: &str, cs: f64| {
+            let line = [Event::new(cs, kind).with_step(0)];
+            outcome(&line, &[run(vec![Event::new(1.003, kind).with_step(0)])])
+        };
+        for kind in SERVER_ANSWER {
+            let result = gap(kind, 1.097);
+            assert_eq!(result.status, Status::Pass, "{kind}: {result:?}");
+        }
+        let result = gap("damage", 1.12);
+        assert_eq!(result.status, Status::Fail);
+        assert_eq!(result.differences[0].limit, Some(OTHER_LIMIT));
+        assert_eq!(result.differences[0].from.as_deref(), Some("the key of step 0"));
+        let result = gap("attack_on", 1.097);
+        assert_eq!(result.status, Status::Fail);
+        assert_eq!(result.differences[0].limit, Some(STEP_LIMIT));
+    }
+
+    /// TST-051A item 6 (Q-2368): where the takes hold different numbers of events, CS is compared with the takes
+    /// whose count of every kind is its own, by their times; when none has its counts, the row fails with the
+    /// differences of the nearest take (the fewest events counted differently, the first of equals).
+    #[test]
+    fn tst_051a_cs_is_compared_with_the_takes_holding_its_counts() {
+        let start = vec![
+            Event::new(1.0, "attack_on").with_step(0),
+            Event::new(1.03, "action_start").with_step(0),
+        ];
+        // Two takes rest between two actions (an end and a start more); the third goes on in one.
+        let rest = |end: f64| {
+            let mut events = start.clone();
+            events.extend([
+                Event::new(1.5, "action_end"),
+                Event::new(1.6, "action_start"),
+                Event::new(end, "action_end"),
+            ]);
+            events
+        };
+        let mut whole = start.clone();
+        whole.push(Event::new(2.3, "action_end"));
+        let takes = [run(rest(2.0)), run(rest(2.05)), run(whole.clone())];
+        let result = outcome(&whole, &takes);
+        assert_eq!(result.status, Status::Pass, "{result:?}");
+        assert_eq!((result.takes.as_slice(), result.runs), ([3].as_slice(), 3));
+        assert_eq!(result.nearest, None);
+        // CS's line with a damage line no take holds: the nearest are the resting takes, one event apart.
+        let mut struck = rest(2.0);
+        struck.push(Event::new(1.3, "damage"));
+        let result = outcome(&struck, &takes);
+        assert_eq!(result.status, Status::Fail);
+        assert_eq!(result.nearest, Some(Nearest { run: 1, counted: 1 }));
+        assert_eq!(result.takes, [1]);
+        assert_eq!(kinds_of(&result), [("extra", "damage")]);
+        assert!(result.differences.iter().all(|d| d.run == 1));
+    }
+
+    /// TST-051A item 7: CS's line of three standing swings joined twice (the second join at `second`).
+    fn joined_swings(second: f64) -> Vec<Event> {
+        vec![
+            Event::new(1.0, "attack_on").with_step(0),
+            Event::new(1.03, "action_start").with_step(0).with_clip("a"),
+            Event::new(1.4, "damage"),
+            Event::new(1.9, "action_end").with_until(2.05).joined(),
+            Event::new(1.9, "action_start").with_clip("b").joined(),
+            Event::new(2.3, "damage"),
+            Event::new(second, "action_end")
+                .with_until(second + 0.15)
+                .joined(),
+            Event::new(second, "action_start").with_clip("a").joined(),
+            Event::new(3.2, "damage"),
+            Event::new(3.7, "action_end").with_until(3.9),
+        ]
+    }
+
+    /// A reference take of the same swings that shows the joins at `joins` (each an end and a start 0.07 s on).
+    fn take_with_joins(joins: &[f64]) -> Run {
+        let clips = ["b", "a"];
+        let mut events = vec![
+            Event::new(1.0, "attack_on").with_step(0),
+            Event::new(1.03, "action_start").with_step(0).with_clip("a"),
+            Event::new(1.4, "damage"),
+            Event::new(2.3, "damage"),
+            Event::new(3.2, "damage"),
+            Event::new(3.8, "action_end"),
+        ];
+        for (&at, clip) in joins.iter().zip(clips) {
+            events.push(Event::new(at + 0.07, "action_end"));
+            events.push(Event::new(at + 0.07, "action_start").with_clip(clip));
+        }
+        run(events)
+    }
+
+    /// TST-051A item 7 (Q-2369): a CS join that a take's line lacks is no difference and no item 6 count: CS's two
+    /// joins pass against a take with both, one with neither and one with the first only.
+    #[test]
+    fn tst_051a_a_join_a_take_lacks_is_no_difference() {
+        let cs = joined_swings(2.8);
+        let takes = [
+            take_with_joins(&[1.9, 2.8]),
+            take_with_joins(&[]),
+            take_with_joins(&[1.9]),
+        ];
+        for take in &takes {
+            let result = outcome(&cs, std::slice::from_ref(take));
+            assert_eq!(result.status, Status::Pass, "{take:?}: {result:?}");
+        }
+        let result = outcome(&cs, &takes);
+        assert_eq!(result.status, Status::Pass, "{result:?}");
+        assert_eq!(result.takes, [1, 2, 3]);
+    }
+
+    /// TST-051A item 7: a reference end and start with no CS join near them is a difference, as is one whose join
+    /// comes 0.3 s away.
+    #[test]
+    fn tst_051a_a_reference_join_with_no_cs_join_near_it_fails() {
+        let mut plain = joined_swings(2.8);
+        plain.retain(|event| !event.join);
+        let take = [take_with_joins(&[1.9])];
+        let result = outcome(&plain, &take);
+        assert_eq!(result.status, Status::Fail);
+        assert!(
+            result
+                .differences
+                .iter()
+                .all(|d| d.kind == "count" && matches!(d.event.as_str(), "action_end" | "action_start")),
+            "{result:?}"
+        );
+        let result = outcome(&joined_swings(2.8), &[take_with_joins(&[2.2])]);
+        assert_eq!(result.status, Status::Fail, "{result:?}");
+    }
+
+    /// TST-051A item 7: a join's end is a span as any end (item 2): a reference join seen 0.2 s after CS's frame,
+    /// 0.05 s past the end of its blend, meets it; 0.4 s after is too far, and without the blend 0.2 s is.
+    #[test]
+    fn tst_051a_a_join_s_end_matches_in_its_blend() {
+        let take = |at: f64| {
+            let mut events = take_with_joins(&[]).events;
+            events.push(Event::new(at, "action_end"));
+            events.push(Event::new(at, "action_start").with_clip("b"));
+            run(events)
+        };
+        let mut cs = joined_swings(2.8);
+        cs.retain(|event| !(event.join && event.t > 2.0));
+        let result = outcome(&cs, &[take(2.1)]);
+        assert_eq!(result.status, Status::Pass, "{result:?}");
+        assert_eq!(outcome(&cs, &[take(2.3)]).status, Status::Fail);
+        for event in &mut cs {
+            if event.join && event.kind == "action_end" {
+                event.until = None;
+            }
+        }
+        assert_eq!(outcome(&cs, &[take(2.1)]).status, Status::Fail);
     }
 }

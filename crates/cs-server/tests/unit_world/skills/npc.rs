@@ -1044,3 +1044,158 @@ async fn sks_032_q_2162_a_departed_player_casters_landing_keeps_its_relations() 
     assert_eq!(healed, expected);
     arena.stop().await;
 }
+
+/// A target skill with a range for an NPC caster's `cast_skill` (SKS-081), beside [`SKILLS`].
+const BOLT: &str = "
+[[row]]
+id = 111
+name = 'test.bolt'
+aim = 'target'
+affects = 'enemies'
+range = 9.0
+";
+
+const BOLT_EFFECT: &str = "
+[[row]]
+skill = 111
+order = 0
+kind = 'spell'
+amount = -4
+";
+
+/// The NPC cast content of the healer and faint tests: every NPC cast lasts 0.5 s
+/// (`npc.cast_min`), templates 1 (a ranged caster of skill 111), 2 (a special of skill 102), 4 (a
+/// healer of skill 104) and 5 (a peaceful NPC that does not move), all of nation 2.
+fn half_second_casts(spawns: &str) -> Content {
+    fixture_with_skills(
+        "cast_min = 0.5\n",
+        "
+[[row]]
+id = 1
+nation = 2
+[[row]]
+id = 2
+nation = 2
+[[row]]
+id = 4
+nation = 2
+[[row]]
+id = 5
+nation = 2
+run_speed = 0.0
+",
+        "
+[[row]]
+id = 1
+attack_style = 'ranged'
+attack_range = 2.0
+attack_interval = 2
+cast_skill = 111
+[[row]]
+id = 2
+attack_range = 2.0
+attack_interval = 2
+special_skill = 102
+special_chance = 10000
+[[row]]
+id = 4
+aggression = 'peaceful'
+flags = ['healer']
+heal_skill = 104
+attack_range = 2.0
+attack_interval = 2
+idle_time = 0.1
+[[row]]
+id = 5
+aggression = 'peaceful'
+idle_time = 600.0
+",
+        spawns,
+        RULES,
+    )
+    .file("tables/skills.toml", &format!("{SKILLS}{BOLT}"))
+    .file("tables/skill_effects.toml", &format!("{EFFECTS}{BOLT_EFFECT}"))
+}
+
+/// Ticks one at a time, at most `limit` ticks, until player 0 sees `found` in a tick's messages.
+async fn tick_until(arena: &mut Arena, limit: u32, found: impl Fn(&ServerMessage) -> bool) -> bool {
+    for _ in 0..limit {
+        arena.tick(1).await;
+        if arena.messages(0).await.iter().any(&found) {
+            return true;
+        }
+    }
+    false
+}
+
+/// SKS-083 with WLD-074: a healer casting its `heal_skill` on a hurt ally is `healing` from the
+/// cast's start, and after the fire returns to the state it healed from (`standing`) with delay
+/// `attack_interval` (2 s, 40 ticks).
+#[tokio::test]
+async fn sks_083_wld_074_a_heal_skill_healer_is_healing_through_its_cast_then_resumes() {
+    let _timed = Timed::start("sks_083_heal_states");
+    let (_, spawns) = placements(&[(4, 12.0, 6.0), (5, 13.0, 6.0)]);
+    let mut arena = Arena::start(half_second_casts(&spawns), &[player("Striker", 12.0, 10.0)]).await;
+    let healer = arena.npcs[&4];
+    arena.strike(0, 5).await;
+    arena.messages(0).await;
+    let started = tick_until(&mut arena, 60, |message| {
+        matches!(message, ServerMessage::SkillCastStart(start) if start.caster == healer && start.skill == 104)
+    })
+    .await;
+    assert!(started);
+    assert_eq!(arena.brain_of(healer).await.state, "healing");
+    let fired = tick_until(
+        &mut arena,
+        20,
+        |message| matches!(message, ServerMessage::SkillFire(fire) if fire.caster == healer),
+    )
+    .await;
+    assert!(fired);
+    let brain = arena.brain_of(healer).await;
+    assert_eq!((brain.state, brain.delay), ("standing", 40));
+    arena.stop().await;
+}
+
+/// WLD-075 with SKS-081 to SKS-083: a faint cancels an NPC's skill cast and leaves it `fainting`,
+/// whatever the cast was: a caster's ranged `cast_skill`, a special's skill or a heal. The end of
+/// the cancelled cast does not set the state its fire would have set.
+#[tokio::test]
+async fn wld_075_a_faint_during_an_npc_skill_cast_leaves_it_fainting() {
+    let _timed = Timed::start("wld_075_faint_cast");
+    let (_, spawns) = placements(&[(1, 4.0, 10.0), (2, 11.0, 10.0), (4, 12.0, 6.0), (5, 13.0, 6.0)]);
+    let mut arena = Arena::start(half_second_casts(&spawns), &[player("Target", 12.0, 10.0)]).await;
+    for template in [1, 2] {
+        order(&arena, template).await;
+    }
+    arena.strike(0, 5).await;
+    arena.messages(0).await;
+    let casts = [
+        (arena.npcs[&1], 111),
+        (arena.npcs[&2], 102),
+        (arena.npcs[&4], 104),
+    ];
+    let mut fainted = Vec::new();
+    for _ in 0..60 {
+        arena.tick(1).await;
+        for message in arena.messages(0).await {
+            let ServerMessage::SkillCastStart(start) = message else {
+                continue;
+            };
+            if casts.contains(&(start.caster, start.skill)) && !fainted.contains(&start.skill) {
+                arena.apply(Command::FaintNpc(start.caster)).await;
+                assert_eq!(
+                    (start.skill, arena.brain_of(start.caster).await.state),
+                    (start.skill, "fainting")
+                );
+                fainted.push(start.skill);
+            }
+        }
+        if fainted.len() == casts.len() {
+            break;
+        }
+    }
+    fainted.sort_unstable();
+    assert_eq!(fainted, [102, 104, 111]);
+    arena.stop().await;
+}

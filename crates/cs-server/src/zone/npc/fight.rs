@@ -11,7 +11,7 @@ use crate::zone::rules::{M6Call, StrikeKind, default_npc_action};
 use super::behaviour::{give_up, transition};
 use super::combat::{self, Action, resolve_strike};
 use super::navigation::{self, ReachResult};
-use super::{Npc, State, Zone, search, ticks};
+use super::{State, Zone, search, ticks};
 
 pub(super) const STRIKE: Action = Action {
     kind: StrikeKind::Strike,
@@ -71,11 +71,14 @@ impl Zone {
     }
 }
 
-/// One plain, immediate strike per tracing step (WLD-052).
+/// One plain, immediate strike per tracing step (WLD-052). It is not a ranged action, so it lands
+/// on an NPC target whatever `npc.ranged_vs_npc` says (WLD-071, Q-2371).
 pub(super) async fn trace_strike(id: EntityId, target: EntityId, zone: &mut Zone) {
-    if let Some(npc) = zone.npcs.entities.get(&id)
-        && npc.tactics.attack_ticks != u64::MAX
-        && can_target(npc, target, zone)
+    if zone
+        .npcs
+        .entities
+        .get(&id)
+        .is_some_and(|npc| npc.tactics.attack_ticks != u64::MAX)
     {
         resolve_strike(id, target, STRIKE, zone).await;
     }
@@ -145,21 +148,19 @@ pub(super) async fn act(id: EntityId, target: EntityId, outer_ranged: bool, zone
             skill,
             area,
             extra_delay,
-        } => {
+        } if !silenced || zone.usable_silenced(skill) => {
             zone.cast_npc(id, skill, target, SkillAction::Special { area, extra_delay })
                 .await;
         }
-        MeleeAction::Strike | MeleeAction::LegacySpecial { .. } => {
+        // WLD-072 with SKS-058 (Q-2372): a special and a skill are casts, so a silenced NPC strikes
+        // plainly instead, at the plain strike's delay; a disarmed one does not strike.
+        MeleeAction::Strike | MeleeAction::LegacySpecial { .. } | MeleeAction::Skill { .. } => {
             transition(zone, id, State::Fighting, interval);
             if !disarmed {
                 resolve_strike(id, target, STRIKE, zone).await;
             }
         }
     }
-}
-
-fn can_target(npc: &Npc, target: EntityId, zone: &Zone) -> bool {
-    npc.tactics.attack_style == AttackStyle::Melee || ranged_target(target, zone)
 }
 
 fn ranged_target(target: EntityId, zone: &Zone) -> bool {
