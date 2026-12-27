@@ -157,7 +157,8 @@ impl Zone {
         let now = self.protection_clock();
         let plan = async {
             let (from, destination) = self.town_plan(session, now)?;
-            self.place_arrival(session.entity, destination, Some(super::PlacementReply::Town(TownResult { seq, code: TownCode::Ok })))
+            // WAR-103 (Q-2410): a return to town is no warp and pays no castle entry fee.
+            self.place_arrival(session.entity, destination, Some(super::PlacementReply::Town(TownResult { seq, code: TownCode::Ok })), super::ZoneEntry::Free)
                 .await
                 .map_err(|error| match error {
                     ZoneError::InventoryBusy | ZoneError::Missing => TownCode::Busy,

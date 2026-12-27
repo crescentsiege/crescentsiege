@@ -9,6 +9,7 @@ use cs_ui::{
 };
 
 use super::{FrontRuntime, int, int_field};
+use crate::hud::row_list::{RowControls, RowList};
 use crate::session::{m11::ClientMessage, messages::ServerMessage, social::FriendEntry};
 
 const PAGE: &str = "friends";
@@ -24,9 +25,34 @@ pub(super) struct Friends {
     remove: Option<f64>,
     showing: bool,
     selection: Option<usize>,
+    /// UIS-035A (Q-2408): `List_Friends` and `List_Blocked` when bound to rows of controls.
+    friend_rows: RowList,
+    blocked_rows: RowList,
+}
+
+/// A friends page list: a list node, or the rows of controls `hud.windows.friends.rows.<list>` binds (UIS-035A).
+enum FriendList {
+    Node,
+    Rows(RowControls),
 }
 
 impl Friends {
+    fn rows_mut(&mut self, path: &str) -> &mut RowList {
+        if path == FRIENDS {
+            &mut self.friend_rows
+        } else {
+            &mut self.blocked_rows
+        }
+    }
+
+    fn rows(&self, path: &str) -> &RowList {
+        if path == FRIENDS {
+            &self.friend_rows
+        } else {
+            &self.blocked_rows
+        }
+    }
+
     pub(super) fn contains(&self, name: &str) -> bool {
         self.entries.contains_key(fold_case(name).as_ref())
     }
@@ -152,7 +178,23 @@ impl FrontRuntime {
         }
     }
 
+    /// The list at `path` on the friends page; `None` when what it needs is missing.
+    fn friend_list(&self, path: &str) -> Option<FriendList> {
+        match cs_profile::engine::hud::list_rows(&self.content.profile, PAGE, path) {
+            Some(binding) => {
+                let tree = &self.ui.windows.window(self.social_window(PAGE)?)?.tree;
+                RowControls::resolve(&binding, tree, |path| self.social_control(PAGE, path))
+                    .map(FriendList::Rows)
+            }
+            None => self.social_control(PAGE, path).map(|_| FriendList::Node),
+        }
+    }
+
     fn selected_friend_row(&self, path: &str) -> Option<String> {
+        if let Some(FriendList::Rows(_)) = self.friend_list(path) {
+            let list = self.social.friends.rows(path);
+            return Some(list.entries().get(list.selected()?)?.text.clone());
+        }
         let tree = &self.ui.windows.window(self.social_window(PAGE)?)?.tree;
         let ControlState::List(list) = &tree.node(self.social_control(PAGE, path)?)?.control else {
             return None;
@@ -169,7 +211,7 @@ impl FrontRuntime {
                 .and_then(|value| u32::try_from(value).ok())
                 .unwrap_or(default)
         };
-        let rows = self
+        let rows: Vec<_> = self
             .social
             .friends
             .entries
@@ -186,7 +228,7 @@ impl FrontRuntime {
                 tooltip: None,
             })
             .collect();
-        let blocked = self
+        let blocked: Vec<_> = self
             .social
             .friends
             .blocked
@@ -198,13 +240,32 @@ impl FrontRuntime {
             let key = self
                 .selected_friend_row(path)
                 .map(|name| fold_case(&name).into_owned());
-            if let Some(node) = self.social_node_mut(PAGE, path)
-                && let ControlState::List(list) = &mut node.control
-            {
-                list.set_rows(rows);
-                list.set_selected(
-                    key.and_then(|key| list.rows().iter().position(|row| fold_case(&row.text) == key)),
-                );
+            let position = |rows: &[Row]| {
+                key.as_ref()
+                    .and_then(|key| rows.iter().position(|row| fold_case(&row.text) == *key))
+            };
+            match self.friend_list(path) {
+                // UIS-035A (Q-2408): the names go into the rows, coloured as the list's lines.
+                Some(FriendList::Rows(controls)) => {
+                    let selected = position(&rows);
+                    let window = self.social_window(PAGE);
+                    let list = self.social.friends.rows_mut(path);
+                    list.set_entries(rows);
+                    list.set_selected(selected);
+                    if let Some(view) = window.and_then(|id| self.ui.windows.window_mut(id)) {
+                        list.sync(&mut view.tree, &controls);
+                    }
+                }
+                Some(FriendList::Node) => {
+                    if let Some(node) = self.social_node_mut(PAGE, path)
+                        && let ControlState::List(list) = &mut node.control
+                    {
+                        let selected = position(&rows);
+                        list.set_rows(rows);
+                        list.set_selected(selected);
+                    }
+                }
+                None => {}
             }
         }
     }
@@ -220,6 +281,7 @@ impl FrontRuntime {
             return;
         }
         self.scroll_friends(frame);
+        self.friend_rows_input(frame);
         let target = self.social_target_name();
         let selected = self.selected_friend_row(FRIENDS);
         if self.social_clicked(frame, PAGE, "Btn_Add") {
@@ -262,6 +324,61 @@ impl FrontRuntime {
                     .is_some_and(|entry| entry.online)
             {
                 self.party_invite_name(name);
+            }
+        }
+    }
+
+    /// UIS-035A (Q-2408): the lists bound to rows take presses there. With more names than rows the wheel over the
+    /// rows scrolls one line, keeping the selection (CSC-110), and `scrollbar_list` follows the friends' rows: hidden
+    /// when all fit, its value the first name shown, and moving it scrolls them.
+    fn friend_rows_input(&mut self, frame: &UiFrame) {
+        let Some(window) = self.social_window(PAGE) else {
+            return;
+        };
+        let over = frame.input.cursor.is_some_and(|point| {
+            crate::items::core::window_at(&self.ui.windows, point, |_| true) == Some(window)
+        });
+        for path in [FRIENDS, BLOCKED] {
+            let Some(FriendList::Rows(controls)) = self.friend_list(path) else {
+                continue;
+            };
+            let scroll = (path == FRIENDS)
+                .then(|| self.social_control(PAGE, "scrollbar_list"))
+                .flatten();
+            let Some(view) = self.ui.windows.window_mut(window) else {
+                return;
+            };
+            let tree = &mut view.tree;
+            let list = self.social.friends.rows_mut(path);
+            let max = list.entries().len().saturating_sub(controls.rows.len());
+            let slider = scroll.and_then(|node| super::slider(tree, node));
+            if let Some(first) = frame.events.iter().find_map(|event| match event {
+                UiEvent::ValueChanged { node, value } if Some(*node) == slider || Some(*node) == scroll => {
+                    usize::try_from(*value).ok()
+                }
+                _ => None,
+            }) {
+                list.set_first(first.min(max));
+            }
+            let wheel = if over && max > 0 {
+                frame.camera_wheel[1]
+            } else {
+                0.0
+            };
+            list.input(tree, &controls, frame, wheel);
+            list.sync(tree, &controls);
+            if let Some(scroll) = scroll {
+                tree.set_hidden(scroll, max == 0);
+            }
+            if let Some(node) = slider.and_then(|id| tree.node_mut(id))
+                && let ControlState::Slider(slider) = &mut node.control
+            {
+                slider.page = i32::try_from(controls.rows.len()).unwrap_or(i32::MAX);
+                slider.set(
+                    0,
+                    i32::try_from(max).unwrap_or(i32::MAX),
+                    i32::try_from(list.first()).unwrap_or(i32::MAX),
+                );
             }
         }
     }
@@ -472,6 +589,147 @@ mod tests {
                 Request::BlockAdd(p::BlockAdd { name: "Elm".into() }),
             ]
         );
+    }
+
+    /// UIS-035A (Q-2408), CSC-110, CSC-111: with `hud.windows.friends.rows` the friends fill three rows of controls,
+    /// their labels coloured by state; the wheel over the rows scrolls one line keeping the selection, the scroll bar
+    /// follows, and a press on a row's button selects the friend the buttons act on.
+    #[test]
+    fn uis_035a_q2408_friend_rows_colour_by_state_scroll_and_select() {
+        let mut layout = Vec::new();
+        for row in 0..3 {
+            layout.extend([
+                format!("group_{row}"),
+                format!("group_{row}/btn_{row}"),
+                format!("group_{row}/name_{row}"),
+            ]);
+        }
+        layout.extend(
+            [
+                "img_mark",
+                "scrollbar_list",
+                "Btn_Add",
+                "Btn_Delete",
+                "Btn_Whisper",
+                "Btn_Party",
+                "Btn_Refresh",
+            ]
+            .map(str::to_owned),
+        );
+        let layout: Vec<_> = layout.iter().map(String::as_str).collect();
+        let rows = (0..3)
+            .map(|row| {
+                format!(
+                    "{{label='group_{row}/name_{row}',button='group_{row}/btn_{row}',group='group_{row}'}}"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut f = Fixture::new("", &[(PAGE, &layout)], |source| {
+            source.insert(
+                "profile/hud.toml",
+                format!(
+                    "{}\nwindows.friends.rows.List_Friends={{rows=[{rows}],select='img_mark'}}\n",
+                    crate::front::social_test::DEFAULT_HUD
+                ),
+            );
+        });
+        f.front.social_show(PAGE).unwrap();
+        f.front.friends_input(&UiFrame::default());
+        f.requests();
+        let friend = |name: &str, online, party| p::FriendEntry {
+            name: name.into(),
+            online,
+            party,
+        };
+        f.reply(Reply::FriendList(p::FriendList {
+            friends: vec![
+                friend("Zinnia", true, true),
+                friend("mica", true, false),
+                friend("Elm", false, false),
+                friend("Ash", false, false),
+            ],
+        }));
+        let shown = |f: &Fixture| -> Vec<(String, u32)> {
+            (0..3)
+                .map(|row| {
+                    let node = f.node(PAGE, &format!("group_{row}/name_{row}"));
+                    let NodeKind::Text(text) = &node.kind else {
+                        panic!("a text label")
+                    };
+                    (node.text.clone().unwrap_or_default(), text.colour)
+                })
+                .collect()
+        };
+        let lines = |names: [(&str, u32); 3]| names.map(|(name, colour)| (name.to_owned(), colour)).to_vec();
+        assert_eq!(
+            shown(&f),
+            lines([("Ash", 0xff808080), ("Elm", 0xff808080), ("mica", 0xff00ff00)])
+        );
+        fn tree(f: &Fixture) -> &cs_ui::tree::UiTree {
+            &f.front.ui.windows.window(f.window(PAGE)).unwrap().tree
+        }
+        let scroll = f.control(PAGE, "scrollbar_list");
+        f.front.friends_input(&UiFrame::default());
+        assert!(
+            !f.node(PAGE, "scrollbar_list").hidden,
+            "four friends overflow three rows"
+        );
+        // The wheel over the rows scrolls one line, the selection kept (none).
+        let [l, t, r, b] = f.node(PAGE, "group_1").rect;
+        let wheel = UiFrame {
+            input: cs_ui::input::UiInput {
+                cursor: Some(cs_ui::input::CursorPosition {
+                    x: f64::from(l + r) / 2.0,
+                    y: f64::from(t + b) / 2.0,
+                }),
+                ..Default::default()
+            },
+            camera_wheel: [0.0, -1.0],
+            ..UiFrame::default()
+        };
+        for _ in 0..2 {
+            f.front.friends_input(&wheel);
+        }
+        assert_eq!(
+            shown(&f),
+            lines([("Elm", 0xff808080), ("mica", 0xff00ff00), ("Zinnia", 0xffff0000)])
+        );
+        assert_eq!(f.front.social.friends.friend_rows.selected(), None);
+        // Moving the scroll bar scrolls the rows back.
+        f.front.friends_input(&UiFrame {
+            events: vec![UiEvent::ValueChanged {
+                node: scroll,
+                value: 0,
+            }],
+            ..UiFrame::default()
+        });
+        assert_eq!(shown(&f)[0].0, "Ash");
+        f.front.friends_input(&wheel);
+        // A press on the second row's button selects mica, whom Btn_Delete removes.
+        let press = UiFrame {
+            events: vec![UiEvent::Down {
+                node: f.control(PAGE, "group_1/btn_1"),
+            }],
+            ..UiFrame::default()
+        };
+        f.front.friends_input(&press);
+        assert!(!tree(&f).node(f.control(PAGE, "img_mark")).unwrap().hidden);
+        click(&mut f, "Btn_Delete");
+        assert_eq!(
+            f.requests(),
+            [Request::FriendRemove(p::FriendRemove { name: "mica".into() })]
+        );
+        // A status change keeps the selected friend selected, and colours the row again.
+        f.reply(Reply::FriendStatus(p::FriendStatus {
+            name: "mica".into(),
+            old_name: None,
+            online: true,
+            party: true,
+            removed: false,
+        }));
+        assert_eq!(f.front.social.friends.friend_rows.selected(), Some(2));
+        assert_eq!(shown(&f)[1], ("mica".to_owned(), 0xffff0000));
     }
 
     #[test]

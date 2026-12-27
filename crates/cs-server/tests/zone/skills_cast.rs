@@ -1233,16 +1233,17 @@ async fn sks_039_q_1293_auto_attack_on_fail_continue_retries_each_interval() {
         item_ok(&mut a.caster, 80).await;
         a.command(Command::MoveNpc(a.npc, [15.0, 0.0, 4.0])).await;
         a.caster.attack_start(a.npc).unwrap();
-        zone_barrier(&mut a.caster, a.npc, casting).await;
-        a.tick(1).await;
         if !continues {
             // WLD-080: under `stop` the reach test applies to automatic casts, so out of reach
             // nothing is cast and auto-attack stays on.
+            zone_barrier(&mut a.caster, a.npc, casting).await;
+            a.tick(1).await;
             for _ in 0..3 {
                 a.tick(10).await;
                 a.quiet_cast().await;
             }
         } else {
+            // SKS-039 (Q-2435): the first attempt is made while the `AttackStart` is handled.
             let refused = failed(&mut a.caster, SkillCode::TooFar).await;
             assert_eq!((refused.skill, refused.seq), (34, None));
         }
@@ -1300,11 +1301,12 @@ async fn sks_039_auto_attack_row_with_no_classes_matches_nobody() {
         item_ok(&mut a.caster, 80).await;
         a.command(Command::MoveNpc(a.npc, NEAR)).await;
         a.caster.attack_start(a.npc).unwrap();
-        zone_barrier(&mut a.caster, a.npc, casting).await;
-        a.tick(1).await;
         if casts {
+            // SKS-039 (Q-2435): the first automatic cast starts while the `AttackStart` is handled.
             assert_eq!(fire(&mut a.caster, 34).await.target, Some(a.npc));
         } else {
+            zone_barrier(&mut a.caster, a.npc, casting).await;
+            a.tick(1).await;
             for _ in 0..3 {
                 a.tick(10).await;
                 a.quiet_cast().await;

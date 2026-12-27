@@ -274,7 +274,8 @@ pub(super) fn register(schema: &mut ProfileSchema) -> Result<(), RegisterError> 
                 ],
                 &[],
             ),
-            8,
+            // HLP-071 (Q-2411): at most 32 kinds.
+            32,
         ),
         ProfileValue::List(vec![]),
         "World map note kinds.",

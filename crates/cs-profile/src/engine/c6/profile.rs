@@ -654,6 +654,8 @@ const INTEGERS: &[(&str, i64, i64, i64, &str)] = &[
     ("clans.create_tier", 1, 254, 1, "Create tier."),
     ("clans.member_max", 1, 250, 50, "Member max."),
     ("clans.notice_max", 1, 1024, 256, "Notice max."),
+    // CSS-050A (Q-2425): graphemes of a member's own note; 0 turns notes off.
+    ("clans.note_max", 0, 32, 0, "Note max."),
     ("clans.grade_max", 1, 32, 5, "Grade max."),
     ("clans.name.min_bytes", 1, 48, 2, "Min bytes."),
     ("clans.name.max_bytes", 1, 48, 24, "Max bytes."),

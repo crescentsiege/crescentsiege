@@ -8,7 +8,9 @@ mod windows;
 pub use rows::*;
 pub use strings::{HudString, StringDescriptor};
 pub(super) use windows::remap_type;
-pub use windows::{MAX_BINDINGS, WindowRole, valid_control_path};
+pub use windows::{
+    ListRow, ListRows, MAX_BINDINGS, MAX_LIST_ROWS, ROW_LISTS, WindowRole, list_rows, valid_control_path,
+};
 
 use cs_formats::table::{ColumnDef, IntType, ScalarType, Schema, Str, Table};
 

@@ -142,6 +142,11 @@ pub(in crate::zone) struct Cast {
     ready: u64,
     duration: f64,
     began_silenced: bool,
+    /// SKS-039 (Q-2436): an automatic cast that lost its target under
+    /// `skills.auto_attack_target_lost = fires`; it fires at `point` and hits nothing.
+    pub(super) lost_target: bool,
+    /// Where the cast's target entity was when last seen: the aim of a lost target's shot.
+    target_seen: Option<[f32; 3]>,
 }
 
 #[derive(Default)]
@@ -151,6 +156,9 @@ pub(in crate::zone) struct Casts {
     /// With `skills.busy_through_action`, the tick at which the last main fire's cast action ends
     /// (SKS-034, Q-1261).
     action_until: u64,
+    /// As `action_until`, for the last automatic cast's own fire (SKS-039): it holds basic
+    /// strikes, never the next automatic cast (SKS-034, Q-2435).
+    shot_until: u64,
 }
 
 impl Casts {
@@ -159,9 +167,10 @@ impl Casts {
     }
 
     /// Swings pause while a main cast is casting and, with `skills.busy_through_action`, until its
-    /// action ends after fire (SKS-034, WLD-080). The strike interval keeps running.
-    pub(in crate::zone) fn swings_paused(&self, tick: u64) -> bool {
-        self.main_active() || tick < self.action_until
+    /// action ends after fire (SKS-034, WLD-080). The strike interval keeps running. An automatic
+    /// cast's own pause holds basic strikes, never the next `automatic` swing (Q-2435).
+    pub(in crate::zone) fn swings_paused(&self, tick: u64, automatic: bool) -> bool {
+        self.main_active() || tick < self.action_until || (!automatic && tick < self.shot_until)
     }
 
     /// The client's cast action ended early (SKS-034, Q-2289): a mode-changing `MoveInput`, an
@@ -169,6 +178,12 @@ impl Casts {
     /// keeps pausing swings.
     pub(in crate::zone) fn end_action(&mut self) {
         self.action_until = 0;
+        self.shot_until = 0;
+    }
+
+    /// SKS-034 (Q-2435): the next automatic cast ends what is left of the shot before it.
+    pub(in crate::zone) fn end_shot(&mut self) {
+        self.shot_until = 0;
     }
 
     /// A cast of `skill` is waiting in either slot (SKS-031 step 5).
@@ -401,16 +416,21 @@ impl Zone {
             ready: self.tick.saturating_add(delay),
             duration,
             began_silenced: self.skill_active(caster, StatusState::Silenced),
+            lost_target: false,
+            target_seen: check
+                .target
+                .and_then(|target| self.entity_ref(target))
+                .map(|target| target.position()),
         };
         self.next_cast = id.wrapping_add(1);
         Ok(cast)
     }
 
     /// How far into the current tick a cast starts, or fires (SKS-034, SKC-052, Q-2367, Q-2373):
-    /// a requested cast at its request's arrival (zero while a tick runs); an NPC's or an
-    /// automatic cast on the tick boundary.
+    /// a requested cast at its request's arrival, and so an automatic cast that an `AttackStart`
+    /// starts (SKS-039, Q-2435); zero while a tick runs. An NPC's cast on the tick boundary.
     fn cast_offset(&self, input: Input) -> Duration {
-        if input.automatic || input.npc_action.is_some() {
+        if input.npc_action.is_some() {
             Duration::ZERO
         } else {
             self.request_offset
@@ -515,7 +535,12 @@ impl Zone {
             let mut input = cast.input;
             input.target = cast.target;
             input.point = cast.point;
-            let check = self.cast_check(cast.caster, input, &skill, false)?;
+            // SKS-039 (Q-2436): a shot that lost its target checks only its caster.
+            let check = if cast.lost_target {
+                self.lost_shot_check(cast.caster, input, &skill)?
+            } else {
+                self.cast_check(cast.caster, input, &skill, false)?
+            };
             let timing = self.skill_timing(&source, &skill);
             let (cooldown, action_time) = (timing.cooldown, timing.action_time);
             let speed = if input.extra.is_some() {
@@ -581,7 +606,13 @@ impl Zone {
                 .tick
                 .saturating_add(ticks_after_fire(offset, action_time, self.hz));
             if let Some(casts) = self.caster_casts_mut(cast.caster) {
-                casts.action_until = casts.action_until.max(until);
+                // SKS-034 (Q-2435): an automatic cast's own pause holds basic strikes only.
+                let pause = if cast.input.automatic {
+                    &mut casts.shot_until
+                } else {
+                    &mut casts.action_until
+                };
+                *pause = (*pause).max(until);
             }
         }
         let cooldown = if matches!(cast.input.extra, Some(ExtraCast::Fortune)) {
@@ -796,11 +827,16 @@ impl Zone {
             self.interrupt_main(caster, Reason::Silenced);
             return;
         }
+        let seen = cast
+            .target
+            .and_then(|target| self.entity_ref(target))
+            .map(|target| target.position());
         if let Some(active) = self
             .caster_casts_mut(caster)
             .and_then(|casts| casts.main.as_mut())
         {
             active.began_silenced = silenced;
+            active.target_seen = seen.or(active.target_seen);
         }
         if let Some(target) = cast.target
             && target != caster
@@ -822,6 +858,7 @@ impl Zone {
             && self
                 .skill_row(cast.input.skill)
                 .is_some_and(|skill| cast.input.aim(&skill) != Aim::PartyPick)
+            && !self.keep_lost_shot(caster, target)
         {
             self.interrupt_main(caster, Reason::TargetLost);
         }
@@ -833,6 +870,7 @@ impl Zone {
             && self
                 .skill_row(cast.input.skill)
                 .is_some_and(|skill| skill.affects != crate::data::skills::Affects::DeadFriends)
+            && !self.keep_lost_shot(caster, target)
         {
             self.interrupt_main(caster, Reason::TargetLost);
         }
@@ -846,10 +884,39 @@ impl Zone {
             } else if self
                 .main_cast(caster)
                 .is_some_and(|cast| cast.target == Some(target))
+                && !self.keep_lost_shot(caster, target)
             {
                 self.interrupt_main(caster, Reason::TargetLost);
             }
         }
+    }
+
+    /// SKS-039 (Q-2436): whether a shot `caster` kept at a lost target is still casting or in
+    /// flight; auto-attack ends when it lands.
+    pub(in crate::zone) fn lost_shot_pending(&self, caster: EntityId) -> bool {
+        self.main_cast(caster).is_some_and(|cast| cast.lost_target) || self.flights.lost_shot(caster)
+    }
+
+    /// SKS-039 (Q-2436): with `skills.auto_attack_target_lost = fires`, the caster's automatic
+    /// main cast at `target`, which died or vanished, goes on instead of SKS-035's `target_lost`:
+    /// it keeps no target entity and is aimed where the target last was, fires as due (its costs
+    /// taken) and hits nothing. A requested cast keeps `target_lost`. True when it was kept.
+    fn keep_lost_shot(&mut self, caster: EntityId, target: EntityId) -> bool {
+        if !self.simulation.skills.auto_attack_target_lost_fires {
+            return false;
+        }
+        let seen = self.entity_ref(target).map(|entity| entity.position());
+        let Some(cast) = self
+            .caster_casts_mut(caster)
+            .and_then(|casts| casts.main.as_mut())
+            .filter(|cast| cast.input.automatic && cast.target == Some(target))
+        else {
+            return false;
+        };
+        cast.target = None;
+        cast.point = seen.or(cast.target_seen);
+        cast.lost_target = true;
+        true
     }
 
     pub(in crate::zone) fn interrupt_main(&mut self, caster: EntityId, reason: Reason) {
@@ -1007,6 +1074,8 @@ pub(super) fn test_flight(caster: EntityId, id: u32, ready: u64) -> Flight {
             ready: 1,
             duration: 0.0,
             began_silenced: false,
+            lost_target: false,
+            target_seen: None,
         },
         ready,
         origin: [0.0; 3],
@@ -1024,15 +1093,13 @@ const FIRE_MAX: f64 = 65.0;
 
 /// The ticks after the current one at which a cast that started `offset` after the current
 /// tick's boundary has run `time` seconds: the first boundary at or after that moment, never
-/// rounded down, and at least one (SKS-034, Q-2367). A cast a tick starts has offset zero. The
-/// time is read on the f32 grid of its columns, as [`ticks`] reads it, so its representation is
-/// not a tick (0.15 s, even from an f32 column, is 3 ticks at 20 Hz); the offset is exact. The
-/// time is at most [`FIRE_MAX`]: a 60 s cast time and a 5 s `fire_delay` (SKS-034, Q-2390).
+/// rounded down, and at least one (SKS-034, Q-2367). A cast a tick starts has offset zero. A
+/// moment over a boundary by less than 10 µs, or by less than a millionth of its time, counts as
+/// on it, as every count of seconds in ticks does (SKS-039, Q-2435): so 0.15 s, even from an f32
+/// column, is 3 ticks at 20 Hz. The time is at most [`FIRE_MAX`]: a 60 s cast time and a 5 s
+/// `fire_delay` (SKS-034, Q-2390).
 fn ticks_after(offset: Duration, time: f64, hz: u16) -> u64 {
-    let time_ticks = f64::from(time.clamp(0.0, FIRE_MAX) as f32 * f32::from(hz));
-    let offset_ticks = offset.as_secs_f64() * f64::from(hz);
-    // A float-to-integer cast saturates.
-    (time_ticks + offset_ticks).ceil().max(1.0) as u64
+    crate::zone::npc::ticks(offset.as_secs_f64() + time.clamp(0.0, FIRE_MAX), hz).max(1)
 }
 
 /// The ticks after the fire's tick at which `time` seconds after a fire `offset` into it have
@@ -1074,6 +1141,8 @@ mod tests {
                 ready: 1,
                 duration: 0.0,
                 began_silenced: false,
+                lost_target: false,
+                target_seen: None,
             },
             ready: 50,
             origin: [0.0; 3],
@@ -1097,6 +1166,8 @@ mod tests {
             ready: 40,
             duration: 2.0,
             began_silenced: false,
+            lost_target: false,
+            target_seen: None,
         }
     }
 
@@ -1191,19 +1262,41 @@ mod tests {
 
     /// SKS-034, WLD-080 (Q-1261): swings pause while a main cast is casting, and after fire until
     /// the tick its action ends, that tick itself no longer paused; a waiting background cast
-    /// does not pause them.
+    /// does not pause them. A manual cast's pause holds automatic casts too (Q-2390).
     #[test]
     fn sks_034_swings_pause_while_casting_and_until_the_action_end_tick() {
         let mut casts = Casts::default();
-        assert!(!casts.swings_paused(0));
+        assert!(!casts.swings_paused(0, false));
         casts.background.push(waiting(5, CastSlot::Background));
-        assert!(!casts.swings_paused(0));
+        assert!(!casts.swings_paused(0, false));
         casts.main = Some(waiting(4, CastSlot::Main));
-        assert!(casts.swings_paused(0) && casts.swings_paused(100));
+        assert!(casts.swings_paused(0, false) && casts.swings_paused(100, false));
+        assert!(casts.swings_paused(0, true) && casts.swings_paused(100, true));
         casts.main = None;
         casts.action_until = 10;
-        assert!(casts.swings_paused(0) && casts.swings_paused(9));
-        assert!(!casts.swings_paused(10) && !casts.swings_paused(11));
+        assert!(casts.swings_paused(0, false) && casts.swings_paused(9, false));
+        assert!(casts.swings_paused(9, true));
+        assert!(!casts.swings_paused(10, false) && !casts.swings_paused(11, false));
+        assert!(!casts.swings_paused(10, true));
+    }
+
+    /// SKS-034 (Q-2435): an automatic cast's own pause after fire holds basic strikes until its
+    /// action ends, never the next automatic cast; the next one ends what is left of it.
+    #[test]
+    fn sks_034_q_2435_an_automatic_cast_s_own_pause_never_holds_the_next_one() {
+        let mut casts = Casts {
+            shot_until: 10,
+            ..Casts::default()
+        };
+        assert!(casts.swings_paused(9, false));
+        assert!(!casts.swings_paused(9, true));
+        assert!(!casts.swings_paused(10, false));
+        casts.end_shot();
+        assert!(!casts.swings_paused(5, false));
+        // An early action end ends it as it ends a manual cast's.
+        casts.shot_until = 10;
+        casts.end_action();
+        assert!(!casts.swings_paused(5, false));
     }
 
     /// SKS-034 (Q-2289): the action ending early ends only the pause after fire; a main cast still
@@ -1215,11 +1308,11 @@ mod tests {
             ..Casts::default()
         };
         casts.end_action();
-        assert!(!casts.swings_paused(5));
+        assert!(!casts.swings_paused(5, false));
         casts.main = Some(waiting(4, CastSlot::Main));
         casts.action_until = 10;
         casts.end_action();
-        assert!(casts.swings_paused(5) && casts.swings_paused(20));
+        assert!(casts.swings_paused(5, false) && casts.swings_paused(20, false));
     }
 
     /// SKS-031 step 5: a cast of the skill waiting in either slot is pending; another skill's is

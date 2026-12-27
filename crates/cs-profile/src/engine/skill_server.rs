@@ -252,6 +252,11 @@ pub(super) fn register_profile(schema: &mut ProfileSchema) -> Result<(), Registe
             false,
             "Hold basic strikes and movement for the rest of the own cast action after fire (SKS-034, SKC-050).",
         ),
+        (
+            "skills.weapon_at_fire",
+            true,
+            "Check the weapon again at fire; when false, a weapon changed during the cast does not end it (SKS-036).",
+        ),
         ("npc.skill_mp", false, "Charge NPCs mana for skills."),
         (
             "npc.cast_interruptible",
@@ -272,6 +277,12 @@ pub(super) fn register_profile(schema: &mut ProfileSchema) -> Result<(), Registe
         T::enumeration(&["stop", "continue"]),
         "stop",
         "After a failed automatic cast: stop auto-attack, or keep it on (SKS-039).",
+    ))?;
+    schema.register(Entry::switch(
+        "skills.auto_attack_target_lost",
+        T::enumeration(&["interrupt", "fires"]),
+        "interrupt",
+        "An automatic cast whose target dies or vanishes while it casts: interrupted, or fires where the target last was and hits nothing (SKS-039).",
     ))?;
     for (name, max, default, description) in [
         (

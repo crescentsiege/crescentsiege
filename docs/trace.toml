@@ -2292,6 +2292,8 @@ file = "17-zones.md"
 # Q-2393: a character already warping, with an item write pending, a trade open or in a chat room is refused
 # `WarpResult { busy }` and stays as it is, a `WarpChoose` included (warp_choose no longer drops a trading
 # chooser's choice; fire_warp's busy check answers it).
+# Q-2417: every warp, a free one too, now waits queued (`warping`) and writes its place after its last check, so
+# "waits for its item write" is that wait; the test hook's held item writes hold queued warps as well.
 implemented = [
     "crates/cs-server/src/zone/live.rs",
     "crates/cs-server/src/zone/live.rs::apply_move",
@@ -8475,9 +8477,12 @@ implemented = [
     "crates/cs-client/src/hud/notices.rs::update_notices",
     "crates/cs-client/src/hud/target.rs::target_frame",
     "crates/cs-client/src/m10/runtime/dialogue.rs::advance_nqp_dialogue",
+    "crates/cs-client/src/m12/runtime.rs::advance_war_timers", # the timer template's own window stays out of the restore until a timer shows in it
+    "crates/cs-client/src/m10/mod.rs::register", # an event strip entry's own window never holds an item, so the restore never shows it
 ]
 tested = [
     "cs-ui/tests/core_windows.rs::t_uis_023_window_styles_apply_on_open_refocus_and_hide_all",
+    "cs-client/tests/world_session/m10/helper.rs::t_hlp_07_world_map_close_restores_no_empty_timer_or_strip_window",
     "cs-ui::windows::tests::uis_023_q_2253_never_focus_opens_over_the_hud", # Q-2253: in front of HUD-only windows
     "cs-ui::windows::tests::uis_023_q_2253_never_focus_opens_under_an_open_window", # Q-2253: behind the rearmost ordinary window
     "cs-client/tests/input_routing.rs::t_uis_023_hide_all_restores_the_profile_set_without_opening_it",
@@ -8623,6 +8628,33 @@ implemented = ["crates/cs-ui/src/controls/list.rs"]
 tested = [
     "cs-ui/tests/controls.rs::t_uis_011_list_row_edges_and_scrollbar",
     "cs-client::front::nqp_runtime::world_map::tests::hlp_064_uis_035_page_list_rows_are_spaced_by_the_entry_for_the_size_index", # Q-2137: spacing from the window's profile entry
+]
+
+[id."UIS-035A"]
+file = "26-ui-system.md"
+implemented = [
+    "crates/cs-profile/src/engine/hud/windows.rs::list_rows", # Q-2408: hud.windows.<window>.rows for resurrection and warp_list
+    "crates/cs-profile/src/engine/ui_bindings/hud.rs::row_list_controls", # Q-2408: the row controls stand for the list binding
+    "crates/cs-profile/src/engine/ui_bindings/foundation.rs::expand", # Q-2408
+    "crates/cs-client/src/hud/row_list.rs", # Q-2408: entries, selection, double-click, wheel, colours and the select image
+    "crates/cs-client/src/hud/death.rs::respawn_choice_input", # Q-2408: resurrection List_item
+    "crates/cs-client/src/m10/runtime/services.rs::nqp_warp_rows_input", # Q-2408: warp_list list_warps
+    "crates/cs-profile/src/engine/ui_bindings/mod.rs::list_bindings", # Q-2408: every window's list bindings take rows
+    "crates/cs-profile/src/engine/ui_bindings/social.rs::expand_for", # Q-2408
+    "crates/cs-client/src/m11/friends_runtime.rs::friend_rows_input", # Q-2408: friends List_Friends and List_Blocked
+]
+tested = [
+    "cs-profile::engine::hud::rows::tests::uis_035a_q2408_row_lists_read_with_defaults_and_refuse_bad_rows", # Q-2408
+    "cs-profile::engine::ui_bindings::foundation::tests::nqp_044a_q2409_sections_and_uis_035a_q2408_rows_replace_the_controls_they_stand_for", # Q-2408
+    "cs-client::hud::row_list::tests::uis_035a_q2408_fewer_as_many_and_more_entries_than_rows", # Q-2408
+    "cs-client::hud::row_list::tests::uis_035a_q2408_a_press_on_the_button_or_the_label_selects_and_holds_the_button", # Q-2408
+    "cs-client::hud::row_list::tests::uis_035a_q2408_a_double_click_on_a_row_reports_its_entry", # Q-2408
+    "cs-client::hud::row_list::tests::uis_035a_q2408_a_coloured_entry_colours_its_label_until_it_inherits_again", # Q-2408
+    "cs-client::hud::row_list::tests::uis_035a_q2408_rows_with_a_missing_or_wrong_control_are_unresolved", # Q-2408
+    "cs-client/tests/world_session/item_windows/death.rs::uis_035a_q2408_resurrection_rows_select_by_button_and_choose_by_double_click", # Q-2408
+    "cs-client/tests/world_session/m10.rs::uis_035a_q2408_warp_rows_select_show_the_notice_and_travel_on_a_double_click", # Q-2408
+    "cs-profile::engine::ui_bindings::tests::uis_035a_q2408_friends_rows_replace_the_list_node", # Q-2408
+    "cs-client::front::social_runtime::friends_runtime::tests::uis_035a_q2408_friend_rows_colour_by_state_scroll_and_select", # Q-2408
 ]
 
 [id."UIS-036"]
@@ -9130,6 +9162,8 @@ implemented = ["crates/cs-client/src/world/pick.rs::key_target"]
 tested = ["cs-client/tests/world_session.rs::t_inp_06_target_key_ties_and_wkc_060_zone_fallback", "cs-client/tests/world_session.rs::t_inp_06_each_missed_target_key_can_keep_or_clear_selection", "cs-client/tests/world_session/m10/party.rs::t_inp_06_nearest_party_key_targets_dead_members_and_turns"]
 
 [id."INP-063"]
+# Q-2441: the automatic skill's sight is the client's: `AttackStart` waits while SKC-043's test fails, a try at the
+# switch-on and once per interval prints the line, a block while in force sends `AttackStop` at once without one.
 file = "27-input-camera.md"
 implemented = [
     "crates/cs-client/src/world/pick.rs::attack",
@@ -9142,6 +9176,11 @@ implemented = [
     "crates/cs-client/src/world/pick.rs::own_attack_result",
     "crates/cs-client/src/world/controls.rs::step_in",
     "crates/cs-profile/src/engine/server.rs::register_world_profile",
+    "crates/cs-client/src/world/pick.rs::sight_gate",
+    "crates/cs-client/src/world/pick.rs::auto_attack_skill",
+    "crates/cs-client/src/skills/checks.rs::automatic_sight",
+    "crates/cs-client/src/skills/checks.rs::automatic_sight_refused",
+    "crates/cs-client/src/skills/cast.rs::bind_skill",
 ]
 tested = [
     "cs-client/tests/world_session/input_playtest.rs::inp_063_approaches_a_moving_target_and_stops_in_reach",
@@ -9164,6 +9203,7 @@ tested = [
     "cs-client::front::pick::audit_tests::q_1753_a_second_stalled_span_resends_once_more",
     "cs-client::front::pick::audit_tests::q_1753_an_unattackable_target_gets_no_resend",
     "cs-profile/tests/server_profile.rs::wld_120_world_keys_load_defaults_and_reject_invalid_values",
+    "cs-client/tests/world_session/casting.rs::inp_063_q_2441_a_blocked_automatic_shot_holds_attack_start_and_tries_once_per_interval",
 ]
 
 [id."INP-064"]
@@ -11483,6 +11523,11 @@ tested = [
     "cs-client/tests/world_session/object_npcs.rs::zon_031_object_npc_with_a_null_look_is_drawn_named_and_used_through_its_linked_shape", # Q-1784
 ]
 
+[id."HUD-052A"]
+file = "29-hud.md"
+# Added with the spec pin; written on its own branch.
+status = "todo"
+
 [id."HUD-053"]
 file = "29-hud.md"
 implemented = ["crates/cs-client/src/hud/target.rs::target_frame"]
@@ -11868,15 +11913,19 @@ file = "29-hud.md"
 implemented = [
     "crates/cs-client/src/hud/chat/window.rs::input",
     "crates/cs-client/src/hud/chat/mod.rs::shown",
+    "crates/cs-client/src/hud/chat/mod.rs::filter_shown", # the toggle shows and flips the filter state alone, also outside a party
+    "crates/cs-client/src/hud/chat/window.rs::sync_buttons",
     "crates/cs-client/src/hud/chat/mod.rs::route",
     "crates/cs-client/src/hud/chat/window.rs::render",
 ]
-tested = ["cs-client/tests/hud_core/chat_acceptance.rs::t_hud_11_output_views_resize_filters_history_and_repeat", "cs-client/tests/hud_core/chat_acceptance.rs::t_hud_11_filter_at_arrival_keeps_previously_shown_lines"]
+tested = ["cs-client/tests/hud_core/chat_acceptance.rs::t_hud_11_output_views_resize_filters_history_and_repeat", "cs-client/tests/hud_core/chat_acceptance.rs::t_hud_11_filter_at_arrival_keeps_previously_shown_lines", "cs-client/tests/hud_core/chat_acceptance.rs::t_hud_11_every_filter_toggle_starts_ticked_and_toggles_without_party_clan_or_alliance"]
 
 [id."HUD-115"]
 file = "29-hud.md"
-implemented = ["crates/cs-client/src/hud/chat/window.rs::input", "crates/cs-client/src/hud/chat/mod.rs::submit", "crates/cs-client/src/hud/chat/runtime.rs::chat_after_input"]
-tested = ["cs-client/tests/hud_core/chat_acceptance.rs::t_hud_12_sending_whisper_modes_and_localized_commands"]
+# Q-2439: only a channel row's `requires` blocks sending on it, never its name or its `send`; a row without one is
+# sent on and the server answers. A party mark holds while the player is in a party.
+implemented = ["crates/cs-client/src/hud/chat/window.rs::input", "crates/cs-client/src/hud/chat/mod.rs::submit", "crates/cs-client/src/hud/chat/runtime.rs::chat_after_input", "crates/cs-client/src/hud/chat/mod.rs::available"]
+tested = ["cs-client/tests/hud_core/chat_acceptance.rs::t_hud_12_sending_whisper_modes_and_localized_commands", "cs-client::hud::chat::tests::hud_115_q_2439_only_its_requires_blocks_a_channel"]
 
 [id."HUD-116"]
 file = "29-hud.md"
@@ -14023,6 +14072,11 @@ tested = [
     "cs-client/tests/world_session/item_windows/npc_windows.rs::iwn_063_shop_bag_panel_takes_a_gap_drop_to_the_nearest_cell",
 ]
 
+[id."IWN-063A"]
+file = "2C-item-windows.md"
+# Added with the spec pin; written on its own branch.
+status = "todo"
+
 [id."IWN-064"]
 file = "2C-item-windows.md"
 implemented = [
@@ -14151,6 +14205,11 @@ tested = [
 file = "2C-item-windows.md"
 implemented = ["crates/cs-profile/src/engine/items_ui/layouts.rs", "crates/cs-client/src/items/service.rs::observe", "crates/cs-client/src/items/service.rs::refresh", "crates/cs-client/src/items/service/playback.rs"]
 tested = ["cs-client/tests/world_session/item_windows/service_hotkey.rs::t_iwn_10_service_at_sixty_frames", "cs-client/tests/world_session/item_windows/service_hotkey.rs::t_iwn_10_each_service_failure_resets", "cs-client/tests/world_session/item_windows/service_hotkey.rs::t_iwn_10_preview_reply_shows_its_result_at_once"]
+
+[id."IWN-089A"]
+file = "2C-item-windows.md"
+# Added with the spec pin; written on its own branch.
+status = "todo"
 
 [id."IWN-090"]
 file = "2C-item-windows.md"
@@ -14516,8 +14575,9 @@ file = "2D-skills.md"
 implemented = [
     "crates/cs-client/src/skills/checks.rs::checks_sight",
     "crates/cs-client/src/skills/checks.rs::sight_blocked",
+    "crates/cs-client/src/skills/checks.rs::automatic_sight",
 ]
-tested = ["cs-client/tests/world_session/casting.rs::t_skc_05_sight_ignore_and_ground_pick"]
+tested = ["cs-client/tests/world_session/casting.rs::t_skc_05_sight_ignore_and_ground_pick", "cs-client/tests/world_session/casting.rs::inp_063_q_2441_a_blocked_automatic_shot_holds_attack_start_and_tries_once_per_interval"]
 
 [id."SKC-044"]
 file = "2D-skills.md"
@@ -14624,6 +14684,8 @@ tested = [
     "cs-client/tests/world_session/casting.rs::t_skc_052_predicts_fire_on_the_rounded_tick_and_keeps_cast_stretch",
     "cs-client/tests/world_session/casting.rs::skc_051_a_stretched_cast_action_ends_at_the_end_of_the_cast_time", # Q-2390: at blend + cast time
     "cs-world/tests/animation.rs::skc_051_q_2390_a_rate_scale_stretches_the_frames_and_not_the_blend", # Q-2390
+    "cs-client/tests/world_session/casting.rs::skc_051_q_2435_the_bow_shots_draw_starts_on_the_frame_after_the_press",
+    "cs-client/tests/world_session/casting.rs::skc_057_q_2442_a_cast_locks_the_selection_to_the_end_of_its_stretched_action_only",
 ]
 
 [id."SKC-052"]
@@ -14695,6 +14757,8 @@ tested = [
 ]
 
 [id."SKC-057"]
+# Q-2442: a cast with a cast time locks to the end of its stretched `cast_action` (`blend_time` + the cast time after
+# its start); a release that replaces it, the blend back and the next automatic cast's interval lock nothing.
 file = "2D-skills.md"
 implemented = [
     "crates/cs-client/src/skills/cast.rs",
@@ -14716,6 +14780,10 @@ implemented = [
     "crates/cs-client/src/world/entities.rs::cancel_own_cast_before_fire", # Q-2289
     "crates/cs-client/src/world/pick.rs::target_input", # Q-2289
     "crates/cs-client/src/skills/cast.rs::skill_action", # Q-2289: a release action continues the cast action
+    "crates/cs-client/src/skills/cast.rs::main_locked",
+    "crates/cs-client/src/skills/cast.rs::fire_skill",
+    "crates/cs-client/src/skills/cast.rs::advance_skill_casts",
+    "crates/cs-world/src/entities/anim.rs::skill_action_end",
 ]
 tested = [
     "cs-client/tests/world_session/casting.rs::t_skc_06_main_cast_refuses_a_trigger_and_a_target_change_through_its_cast_action",
@@ -14769,6 +14837,7 @@ tested = [
     "cs-client/tests/world_session/casting.rs::q2337_an_instant_skill_during_a_run_up_runs_on_and_arriving_ends_it_with_the_first_swing", # Q-2337
     "cs-client/tests/world_session/casting.rs::q2337_no_new_run_up_starts_during_the_own_skill_action", # Q-2337
     "cs-client/tests/world_session/casting.rs::q2337_a_cast_time_skill_during_a_run_up_stops_it_and_keeps_its_cast", # Q-2337
+    "cs-client/tests/world_session/casting.rs::skc_057_q_2442_a_cast_locks_the_selection_to_the_end_of_its_stretched_action_only",
 ]
 
 [id."SKC-058"]
@@ -15083,6 +15152,11 @@ tested = [
 ]
 source = "auto"
 
+[id."NQP-020A"]
+file = "2E-npc-quest-party.md"
+# Added with the spec pin; written on its own branch.
+status = "todo"
+
 [id."NQP-021"]
 file = "2E-npc-quest-party.md"
 source = "auto"
@@ -15324,6 +15398,22 @@ tested = [
     "cs-client/tests/world_session/m10/audit.rs::t_nqp_05_viewer_and_reward_icons_draw_over_frames",
     "cs-client/tests/world_session/m10.rs::t_nqp_05_viewer_pick_uses_the_index_in_the_reward_table",
     "cs-client::front::nqp_runtime::quests::tests::itm_002a_quest_viewer_shows_variant_needs_and_rewards", # Q-2198: variant needs, kills and rewards
+]
+
+[id."NQP-044A"]
+file = "2E-npc-quest-party.md"
+implemented = [
+    "crates/cs-profile/src/engine/c6_client/profile/quests_party.rs", # Q-2409: nqp.viewer.sections
+    "crates/cs-profile/src/engine/c6_client/profile/check.rs::check_viewer_sections", # Q-2409
+    "crates/cs-profile/src/engine/ui_bindings/foundation.rs::viewer_sections", # Q-2409: the sections' controls replace group_N
+    "crates/cs-client/src/m10/runtime/quests.rs::draw_nqp_viewer", # Q-2409
+    "crates/cs-client/src/m10/runtime/quests.rs::nqp_stack_viewer", # Q-2409: stacked without gaps, group_bottom under the last part
+]
+tested = [
+    "cs-profile::engine::c6_client::profile::quests_party::tests::nqp_044a_q2409_viewer_sections_load_within_their_limits", # Q-2409
+    "cs-profile::engine::ui_bindings::foundation::tests::nqp_044a_q2409_sections_and_uis_035a_q2408_rows_replace_the_controls_they_stand_for", # Q-2409
+    "cs-client::front::nqp_runtime::quests::tests::nqp_044a_q2409_viewer_sections_stack_without_gaps_for_every_entry_count", # Q-2409
+    "cs-client::front::nqp_runtime::quests::tests::nqp_044a_q2409_section_reward_buttons_are_found_in_their_groups_and_pick", # Q-2409
 ]
 
 [id."NQP-045"]
@@ -15818,6 +15908,11 @@ tested = [
     "cs-client::m11::clan_runtime::tests::t_csc_024_visible_clan_page_refreshes_only_for_gated_events",
 ]
 
+[id."CSC-025"]
+file = "2F-clans-social.md"
+# Added with the spec pin; written on its own branch.
+status = "todo"
+
 [id."CSC-030"]
 file = "2F-clans-social.md"
 implemented = ["crates/cs-bot/src/social.rs", "crates/cs-client/src/m11/clan_runtime.rs"]
@@ -15998,6 +16093,11 @@ tested = [
 ]
 source = "auto"
 
+[id."CSC-090A"]
+file = "2F-clans-social.md"
+# Added with the spec pin; written on its own branch.
+status = "todo"
+
 [id."CSC-091"]
 file = "2F-clans-social.md"
 implemented = ["crates/cs-client/src/m11/rankings_runtime.rs"]
@@ -16042,6 +16142,11 @@ tested = [
     # Q-1842: a focused message box elsewhere leaves Btn_Refresh its click (UIS-052).
     "cs-client/tests/world_session/m11/social_ui.rs::uis_052_focused_box_leaves_the_friends_window_its_clicks",
 ]
+
+[id."CSC-110A"]
+file = "2F-clans-social.md"
+# Added with the spec pin; written on its own branch.
+status = "todo"
 
 [id."CSC-111"]
 file = "2F-clans-social.md"
@@ -16303,8 +16408,8 @@ tested = ["cs-profile/tests/c6_client.rs::wkc_003_timer_kinds_and_board_sections
 
 [id."WKC-020"]
 file = "2G-war-king-siege.md"
-implemented = ["crates/cs-client/src/m12/war_status.rs"]
-tested = ["cs-client/tests/world_session/m12_wave_a.rs::t_wkc_02_timers_follow_live_clock_inventory_and_visibility", "cs-client::m12::war_status::tests::wkc_020_timer_text_fills_typed_slots"]
+implemented = ["crates/cs-client/src/m12/war_status.rs", "crates/cs-client/src/m12/runtime.rs::advance_war_timers"]
+tested = ["cs-client/tests/world_session/m12_wave_a.rs::t_wkc_02_timers_follow_live_clock_inventory_and_visibility", "cs-client::m12::war_status::tests::wkc_020_timer_text_fills_typed_slots", "cs-client/tests/world_session/m10/helper.rs::t_hlp_07_world_map_close_restores_no_empty_timer_or_strip_window"]
 
 # Q-1918: an objective without an owner record shows the row's `default_owner` picture (none without it); totals
 # count recorded owners only. Q-1919: in a listed zone the `toggle` stays shown with the layer on or off. Q-1923:
@@ -16395,9 +16500,10 @@ tested = ["cs-client/tests/world_session/m12_wave_c.rs::t_wkc_08_castle_owner_us
 
 [id."WKC-050"]
 file = "2G-war-king-siege.md"
-implemented = ["crates/cs-profile/src/engine/ui_bindings/foundation.rs", "crates/cs-client/src/m10/scenes/event_strip.rs"]
+implemented = ["crates/cs-profile/src/engine/ui_bindings/foundation.rs", "crates/cs-client/src/m10/scenes/event_strip.rs", "crates/cs-client/src/m10/mod.rs::register"]
 tested = [
     "cs-client/tests/world_session/m10/scenes.rs::t_wkc_06_strip_order_panel_fold_join_and_quest_ownership",
+    "cs-client/tests/world_session/m10/helper.rs::t_hlp_07_world_map_close_restores_no_empty_timer_or_strip_window", # the restore shows no strip entry's own window
     "cs-client::front::nqp_runtime::notices::tests::wkc_050_server_items_stack_above_client_feature_items_at_equal_order", # Q-1796
     "cs-client/tests/world_session/m10/scenes.rs::t_wkc_06_strip_items_keep_layout_child_order_when_copies_reverse", # Q-2089
 ]
@@ -16556,6 +16662,11 @@ tested = [
     "cs-formats::strings::format::tests::t_csc_12_calendar_date_uses_icu_locale_patterns",
 ]
 
+[id."WKC-081A"]
+file = "2G-war-king-siege.md"
+# Added with the spec pin; written on its own branch.
+status = "todo"
+
 [id."WKC-082"]
 file = "2G-war-king-siege.md"
 implemented = ["crates/cs-client/src/m12/report_runtime.rs"]
@@ -16707,6 +16818,11 @@ tested = [
     "cs-client/tests/world_session/m12_wave_c.rs::t_blc_07_cloak_confirmations_use_selection_colour_and_clan_authority",
     "cs-client/tests/world_session/m12_wave_c.rs::t_wkc_110_cloak_grid_palette_opens_without_tint_points_and_yes_refuses_the_colour",
 ]
+
+[id."WKC-108A"]
+file = "2G-war-king-siege.md"
+# Added with the spec pin; written on its own branch.
+status = "todo"
 
 [id."WKC-109"]
 file = "2G-war-king-siege.md"
@@ -17096,7 +17212,7 @@ tested = ["cs-client::front::nqp_runtime::world_map::tests::hlp_067_finder_lists
 [id."HLP-068"]
 file = "2H-helper-guide.md"
 implemented = ["crates/cs-client/src/m10/helper/world_map/input.rs", "crates/cs-client/src/m10/helper/world_map/input.rs::helper_map_input", "crates/cs-client/src/input/routing.rs", "crates/cs-client/src/hud/chat/window.rs::bind"]
-tested = ["cs-client/tests/world_session/m10/helper.rs::t_hlp_07_world_map_hides_all_and_restores_hud_and_previous_minimap", "cs-client/tests/world_session/m10/helper.rs::t_hlp_08_note_editor_and_durable_character_round_trip", "cs-client/tests/smoke_session.rs::t_tst_03_smoke_session", "cs-client::input::routing::tests::map_close_restores_only_eligible_windows_hidden_by_hide_all"]
+tested = ["cs-client/tests/world_session/m10/helper.rs::t_hlp_07_world_map_hides_all_and_restores_hud_and_previous_minimap", "cs-client/tests/world_session/m10/helper.rs::t_hlp_08_note_editor_and_durable_character_round_trip", "cs-client/tests/smoke_session.rs::t_tst_03_smoke_session", "cs-client::input::routing::tests::map_close_restores_only_eligible_windows_hidden_by_hide_all", "cs-client/tests/world_session/m10/helper.rs::t_hlp_07_world_map_close_restores_no_empty_timer_or_strip_window"]
 
 [id."HLP-069"]
 file = "2H-helper-guide.md"
@@ -17111,8 +17227,11 @@ tested = ["cs-client::m10::helper::world_map::runtime::tests::hlp_070_notes_keep
 
 [id."HLP-071"]
 file = "2H-helper-guide.md"
-implemented = ["crates/cs-client/src/m10/helper/world_map/notes.rs::note_editor_input", "crates/cs-client/src/m10/helper/world_map/runtime.rs::kind"]
-tested = ["cs-client::front::nqp_runtime::world_map::tests::hlp_071_to_hlp_075_notes_are_placed_kinded_saved_shown_revised_and_deleted"]
+implemented = ["crates/cs-client/src/m10/helper/world_map/notes.rs::note_editor_input", "crates/cs-client/src/m10/helper/world_map/runtime.rs::kind", "crates/cs-profile/src/engine/c6_client/profile/helper.rs"]
+tested = [
+    "cs-client::front::nqp_runtime::world_map::tests::hlp_071_to_hlp_075_notes_are_placed_kinded_saved_shown_revised_and_deleted",
+    "cs-profile::engine::ui_bindings::tests::hlp_071_note_kinds_accept_32_rows_and_refuse_33", # Q-2411: at most 32 kinds
+]
 
 [id."HLP-072"]
 file = "2H-helper-guide.md"
@@ -17124,8 +17243,27 @@ file = "2H-helper-guide.md"
 implemented = [
     "crates/cs-client/src/m10/helper/world_map/notes.rs::position_note_popups",
     "crates/cs-client/src/m10/helper/world_map/runtime.rs::anchored",
+    "crates/cs-client/src/m10/helper/world_map/notes.rs::note_editor_input",
 ]
-tested = ["cs-client::m10::helper::world_map::runtime::tests::hlp_073_editor_takes_the_first_corner_that_fits_inside_the_note_area"]
+tested = [
+    "cs-client::m10::helper::world_map::runtime::tests::hlp_073_editor_takes_the_first_corner_that_fits_inside_the_note_area",
+    "cs-client::front::nqp_runtime::world_map::tests::hlp_073_four_kind_popup_chooses_only_while_shown",
+]
+
+# Q-2411: kind buttons may lie inside `grp_note_edit`; with every one there, `btn_kind` and `grp_kind` may be missing
+# without a fault, and a press counts whenever the editor is open and `grp_msg` is not shown.
+[id."HLP-073A"]
+file = "2H-helper-guide.md"
+implemented = [
+    "crates/cs-client/src/m10/helper/world_map/notes.rs::note_editor_input",
+    "crates/cs-profile/src/engine/ui_bindings/foundation.rs::world_map_note_kinds_in_editor",
+    "crates/cs-profile/src/engine/ui_bindings/foundation.rs::expand",
+]
+tested = [
+    "cs-client::front::nqp_runtime::world_map::tests::hlp_073a_kind_buttons_inside_the_editor_choose_without_a_kind_popup",
+    "cs-client::front::nqp_runtime::world_map::tests::hlp_073_four_kind_popup_chooses_only_while_shown",
+    "cs-profile::engine::ui_bindings::tests::hlp_073a_kind_popup_and_toggle_may_be_missing_only_with_every_kind_button_in_the_editor",
+]
 
 [id."HLP-074"]
 file = "2H-helper-guide.md"
@@ -17296,6 +17434,11 @@ tested = [
     "cs-client/tests/world_session/familiar_ui/lifecycle.rs::t_fam_03_t_fam_10_summon_replacement_notices_loot_filters_and_dismissal",
     "cs-profile/tests/m6_client_profile.rs::audit_level_tip_points_and_party_and_familiar_effect_keys",
 ]
+
+[id."FAM-032A"]
+file = "2I-familiars.md"
+# Added with the spec pin; written on its own branch.
+status = "todo"
 
 [id."FAM-033"]
 file = "2I-familiars.md"
@@ -18896,6 +19039,9 @@ side = "server"
 
 [id."MSG-001"]
 file = "32-messages.md"
+# Q-2432: `RankingPage.own` (0x0C51) becomes `option<{place u32, score i64, change i32}>`.
+# Q-2425: `ClanMembers` rows gain `last_online option<UtcTime>` and `note string<128>` after `online`, and
+# `ClanMemberNoteSet` (0x0B13, C->S, reliable, social, in_world) carries text string<128>.
 # Q-2070: `NpcDialog` (0x0A01) gains a trailing `pages option<list<StrId, 7>>` after `fallback_title` (NQP-029).
 # Q-1718: `EventEffect` (0x0312, S->C, reliable, in_world/entering/zone_loading): id EntityId, event string<64>.
 # Q-1749: `EntitySpawn` (0x0303) gains a trailing `npc_type option<u8>` after `arrival`, for npc and monster
@@ -18908,7 +19054,7 @@ file = "32-messages.md"
 # that follow `quests`, sent only by the NPC-less replay list past 32 entries; the client appends them.
 # Q-1938: `NpcQuestList` then gains a trailing `portrait option<u32>` after `extra` (absent or 0 = none).
 implemented = ["crates/cs-client/src/net/mapping.rs::received", "crates/cs-client/src/session/m10.rs::validate_message", "crates/cs-proto/protocol/messages.toml", "crates/cs-proto/protocol/codegen.rs", "crates/cs-proto/build.rs", "crates/cs-proto/src/constraints.rs::check_entity_spawn", "crates/cs-client/src/hud/plates.rs::npc_type", "crates/cs-client/src/hud/plates.rs::effective_npc_type", "crates/cs-world/src/entities/mod.rs::set_npc_type", "crates/cs-client/src/world/entities.rs::resolve", "crates/cs-client/src/net/mapping.rs::spawn", "crates/cs-client/src/world/entities.rs::apply"]
-tested = ["cs-proto/tests/m5_messages.rs::msg_001_percentages_are_checked_on_encode_and_decode", "cs-proto/tests/combat_messages.rs::msg_001_combat_rejects_invalid_percent_and_nonfinite_respawn_placement", "cs-proto/tests/m10_messages.rs::t_msg_01_50_60_77_m10_round_trips_at_bounds", "cs-proto/tests/m11_messages.rs::t_msg_01_40_m11_round_trips_at_wire_bounds", "cs-proto/tests/m13_messages.rs::t_msg_01_64_68_73_77_m13_round_trips_at_bounds", "cs-proto/tests/round_trip.rs::t_msg_01_every_message_round_trips_random_valid_values", "cs-proto/tests/round_trip.rs::msg_001_unreliable_messages_are_exactly_the_specified_set", "cs-proto/tests/schema.rs::t_msg_01_strategy_generator_covers_every_schema_type", "cs-proto/tests/m5_messages.rs::q_1473_entity_spawn_arrival_is_trailing_and_player_only", "cs-proto/tests/m5_messages.rs::q_1749_entity_spawn_npc_type_is_trailing_and_npc_or_monster_only", "cs-proto/tests/m5_messages.rs::q_1539_self_stats_attack_interval_is_bounded_and_trailing", "cs-proto/tests/m5_messages.rs::q_1753_self_stats_attack_reach_is_bounded_and_trailing", "cs-proto/tests/m5_messages.rs::q_1780_self_stats_attack_centre_limit_is_bounded_and_trailing", "cs-server/tests/unit_items/inventory.rs::q_1753_self_stats_attack_reach_on_entry_and_after_each_change", "cs-server/tests/unit_world/skills/statuses.rs::q_1753_a_status_that_changes_attack_reach_sends_it", "cs-server::world::stats::tests::q_1753_q_1762_wire_attack_reach_clamps_to_the_wire_range", "cs-proto/tests/m10_messages.rs::q_1503_npc_dialog_fallback_title_is_trailing", "cs-proto/tests/m10_messages.rs::q_1828_npc_quest_list_extra_is_trailing_after_more", "cs-proto/tests/m10_messages.rs::q_1938_npc_quest_list_portrait_follows_extra", "cs-proto/tests/m10_messages.rs::q_1498_quest_reward_national_points_is_added_last", "cs-server/tests/zone/network.rs::q_1473_entry_spawns_carry_enter_and_walking_into_range_none", "cs-proto/tests/item_messages.rs::isv_083_service_effect_wire_shape_seed_and_bounds", "cs-server/tests/unit_session.rs::t_msg_33_skill_cast_power_over_100_closes_the_connection", "cs-proto/tests/m5_messages.rs::q_1718_event_effect_wire_shape_states_seed_and_bounds", "cs-client::net::mapping::tests::fxr_098_q_1718_event_effect_maps_to_a_world_event_in_its_three_states", "cs-client::hud::plates::type_tests::q_1749_plates_prefer_the_assigned_npc_type_until_a_spawn_without_it", "cs-client::front::pick::audit_tests::q_1749_interaction_prefers_the_assigned_npc_type", "cs-client::world::entities::npc_type_tests::q_1749_spawn_traits_prefer_the_assigned_npc_type", "cs-client::net::mapping::tests::q_1749_maps_the_wire_npc_type_with_and_without_it", "cs-client::net::mapping::tests::inp_064_q_1780_self_stats_maps_the_attack_centre_limit", "cs-client::hud::plates::type_tests::q_1749_a_typed_spawn_sets_the_plate_type_and_a_spawn_without_it_resets_it", "cs-client/tests/net_session/reference.rs::ref_020a_typed_npc_hooks_reach_the_character_client_npc_type", "cs-proto/tests/m10_messages.rs::q_2070_npc_dialog_pages_are_trailing_after_fallback_title", "cs-server/tests/unit_server/world_sessions.rs::msg_001_a_second_inventory_request_within_five_seconds_is_ignored", "cs-server/tests/unit_server/zone_live.rs::msg_001_q_1473_an_entering_player_is_spawned_with_arrival_enter"]
+tested = ["cs-proto/tests/m5_messages.rs::msg_001_percentages_are_checked_on_encode_and_decode", "cs-proto/tests/combat_messages.rs::msg_001_combat_rejects_invalid_percent_and_nonfinite_respawn_placement", "cs-proto/tests/m10_messages.rs::t_msg_01_50_60_77_m10_round_trips_at_bounds", "cs-proto/tests/m11_messages.rs::t_msg_01_40_m11_round_trips_at_wire_bounds", "cs-proto/tests/m13_messages.rs::t_msg_01_64_68_73_77_m13_round_trips_at_bounds", "cs-proto/tests/round_trip.rs::t_msg_01_every_message_round_trips_random_valid_values", "cs-proto/tests/round_trip.rs::msg_001_unreliable_messages_are_exactly_the_specified_set", "cs-proto/tests/schema.rs::t_msg_01_strategy_generator_covers_every_schema_type", "cs-proto/tests/m5_messages.rs::q_1473_entity_spawn_arrival_is_trailing_and_player_only", "cs-proto/tests/m5_messages.rs::q_1749_entity_spawn_npc_type_is_trailing_and_npc_or_monster_only", "cs-proto/tests/m5_messages.rs::q_1539_self_stats_attack_interval_is_bounded_and_trailing", "cs-proto/tests/m5_messages.rs::q_1753_self_stats_attack_reach_is_bounded_and_trailing", "cs-proto/tests/m5_messages.rs::q_1780_self_stats_attack_centre_limit_is_bounded_and_trailing", "cs-server/tests/unit_items/inventory.rs::q_1753_self_stats_attack_reach_on_entry_and_after_each_change", "cs-server/tests/unit_world/skills/statuses.rs::q_1753_a_status_that_changes_attack_reach_sends_it", "cs-server::world::stats::tests::q_1753_q_1762_wire_attack_reach_clamps_to_the_wire_range", "cs-proto/tests/m10_messages.rs::q_1503_npc_dialog_fallback_title_is_trailing", "cs-proto/tests/m10_messages.rs::q_1828_npc_quest_list_extra_is_trailing_after_more", "cs-proto/tests/m10_messages.rs::q_1938_npc_quest_list_portrait_follows_extra", "cs-proto/tests/m10_messages.rs::q_1498_quest_reward_national_points_is_added_last", "cs-server/tests/zone/network.rs::q_1473_entry_spawns_carry_enter_and_walking_into_range_none", "cs-proto/tests/item_messages.rs::isv_083_service_effect_wire_shape_seed_and_bounds", "cs-server/tests/unit_session.rs::t_msg_33_skill_cast_power_over_100_closes_the_connection", "cs-proto/tests/m5_messages.rs::q_1718_event_effect_wire_shape_states_seed_and_bounds", "cs-client::net::mapping::tests::fxr_098_q_1718_event_effect_maps_to_a_world_event_in_its_three_states", "cs-client::hud::plates::type_tests::q_1749_plates_prefer_the_assigned_npc_type_until_a_spawn_without_it", "cs-client::front::pick::audit_tests::q_1749_interaction_prefers_the_assigned_npc_type", "cs-client::world::entities::npc_type_tests::q_1749_spawn_traits_prefer_the_assigned_npc_type", "cs-client::net::mapping::tests::q_1749_maps_the_wire_npc_type_with_and_without_it", "cs-client::net::mapping::tests::inp_064_q_1780_self_stats_maps_the_attack_centre_limit", "cs-client::hud::plates::type_tests::q_1749_a_typed_spawn_sets_the_plate_type_and_a_spawn_without_it_resets_it", "cs-client/tests/net_session/reference.rs::ref_020a_typed_npc_hooks_reach_the_character_client_npc_type", "cs-proto/tests/m10_messages.rs::q_2070_npc_dialog_pages_are_trailing_after_fallback_title", "cs-proto/tests/m11_messages.rs::q_2432_ranking_page_own_place_carries_its_change", "cs-proto/tests/m11_messages.rs::q_2425_clan_member_last_online_note_and_note_set_wire_shape", "cs-server/tests/unit_server/world_sessions.rs::msg_001_a_second_inventory_request_within_five_seconds_is_ignored", "cs-server/tests/unit_server/zone_live.rs::msg_001_q_1473_an_entering_player_is_spawned_with_arrival_enter"]
 
 [id."MSG-002"]
 file = "32-messages.md"
@@ -20010,9 +20156,11 @@ implemented = [
     "crates/cs-server/src/zone/npc/mod.rs::Npc::spawn",
     "crates/cs-bot/src/reach.rs",
     "crates/cs-bot/src/walk.rs::Walker::hunt",
+    "crates/cs-server/src/zone/npc/mod.rs::ticks",
 ]
 tested = [
     "cs-server/tests/unit_world/combat.rs::wld_080_q_1560_reach_tests_measure_the_paced_point_under_distance",
+    "cs-server::sks_039_q_2435_a_time_just_over_a_tick_boundary_counts_as_on_it",
     "cs-server::q_1560_distance_pace_draws_where_the_client_store_draws_tick_by_tick",
     "cs-server::q_1560_mid_step_point_trails_the_linear_point_under_distance_only",
     "cs-server::q_1560_both_reach_tests_use_the_paced_point_moving_away_and_closer",
@@ -20706,7 +20854,7 @@ tested = ["cs-server::t_isv_07_round_robin_skips_failed_members_and_money_has_re
 [id."ISV-060"]
 file = "46-items-server.md"
 implemented = ["crates/cs-server/src/zone/inventory/windows.rs", "crates/cs-server/src/zone/events/mod.rs", "crates/cs-profile/src/engine/item_server.rs"]
-tested = ["cs-server/tests/world/shops.rs::t_isv_08_menu_dispatch_and_single_window", "cs-server/tests/world/shops.rs::t_isv_08_range_death_and_common_checks", "cs-server/tests/world/shops.rs::t_isv_08_service_menu_range_and_death", "cs-server/tests/world/shops.rs::t_isv_08_storage_menu_range_and_death", "cs-client/tests/world_session/m10/party.rs::t_isv_060_party_board_choice_opens_the_board_without_a_menu_request", "cs-server/tests/unit_session.rs::engine_36_interact_before_zone_ready_keeps_the_session_and_the_merchant_answers", "cs-server/tests/unit_items/shops.rs::isv_060_061_a_refused_shop_keeps_another_npcs_open_shop", "cs-server/tests/unit_server/npc_events.rs::isv_060_nqs_004_each_menu_choice_acts_as_its_action", "cs-server/tests/unit_server/npc_events.rs::isv_060_nqs_005_a_client_close_ends_only_the_matching_quest_list", "cs-server/tests/unit_server/npc_events.rs::isv_060_nqs_011_a_quests_close_leaves_an_open_dialogue_live", "cs-server/tests/unit_server/npc_events.rs::isv_060_a_client_close_ends_only_the_matching_menu", "cs-server/tests/unit_server/npc_events.rs::isv_060_a_refused_choice_ends_only_its_own_menu", "cs-server/tests/unit_server/npc_events.rs::isv_060_nqs_004_a_missing_menu_row_ends_the_open_menu", "cs-server/tests/unit_server/npc_events.rs::isv_060_ixs_011_a_fortune_choice_with_fortune_off_is_unavailable_first"]
+tested = ["cs-server/tests/world/shops.rs::t_isv_08_menu_dispatch_and_single_window", "cs-server/tests/world/shops.rs::t_isv_08_range_death_and_common_checks", "cs-server/tests/world/shops.rs::t_isv_08_service_menu_range_and_death", "cs-server/tests/world/shops.rs::t_isv_08_storage_menu_range_and_death", "cs-client/tests/world_session/m10/party.rs::t_isv_060_party_board_choice_opens_the_board_without_a_menu_request", "cs-server/tests/unit_session.rs::engine_36_interact_before_zone_ready_keeps_the_session_and_the_merchant_answers", "cs-server/tests/unit_items/shops.rs::isv_060_061_a_refused_shop_keeps_another_npcs_open_shop", "cs-server/tests/unit_server/npc_events.rs::isv_060_nqs_004_each_menu_choice_acts_as_its_action", "cs-server/tests/unit_server/npc_events.rs::isv_060_nqs_005_a_client_close_ends_only_the_matching_quest_list", "cs-server/tests/unit_server/npc_events.rs::isv_060_nqs_011_a_quests_close_leaves_an_open_dialogue_live", "cs-server/tests/unit_server/npc_events.rs::isv_060_a_client_close_ends_only_the_matching_menu", "cs-server/tests/unit_server/npc_events.rs::isv_060_a_refused_choice_ends_only_its_own_menu", "cs-server/tests/unit_server/npc_events.rs::isv_060_nqs_004_a_missing_menu_row_ends_the_open_menu", "cs-server/tests/unit_server/npc_events.rs::isv_060_ixs_011_a_fortune_choice_with_fortune_off_is_unavailable_first", "cs-server/tests/unit_items/transfers/storage_checks.rs::isv_060_072_storage_money_out_of_the_npcs_range_closes_the_window_too_far"]
 
 # Q-1743: a `shop_items.price`, or a listed item's combined `price`, of 2^53 or more is an invalid row, reported at
 # load and by check-content (table, row, column) and dropped; no price rule sees it, so the run-time refusal is gone.
@@ -20744,17 +20892,17 @@ tested = ["cs-server/tests/world/transfers.rs::t_isv_09_storage_scope_fees_balan
 [id."ISV-071"]
 file = "46-items-server.md"
 implemented = ["crates/cs-server/src/zone/inventory/storage.rs", "crates/cs-server/src/zone/inventory/windows.rs"]
-tested = ["cs-server/tests/world/transfers.rs::t_isv_09_storage_scope_fees_balances_resync_and_item_rules", "cs-server/tests/world/transfers.rs::t_isv_09_storage_rule_detail_and_range", "cs-server/tests/unit_items/transfers.rs::isv_070_071_072_073_account_storage_fee_money_bounds_and_item_rules", "cs-server/tests/unit_items/transfers.rs::isv_070_071_072_073_character_storage_fee_money_bounds_and_item_rules", "cs-server/tests/unit_items/transfers.rs::isv_071_storage_open_rule_refuses_with_its_code_and_detail"]
+tested = ["cs-server/tests/world/transfers.rs::t_isv_09_storage_scope_fees_balances_resync_and_item_rules", "cs-server/tests/world/transfers.rs::t_isv_09_storage_rule_detail_and_range", "cs-server/tests/unit_items/transfers.rs::isv_070_071_072_073_account_storage_fee_money_bounds_and_item_rules", "cs-server/tests/unit_items/transfers.rs::isv_070_071_072_073_character_storage_fee_money_bounds_and_item_rules", "cs-server/tests/unit_items/transfers.rs::isv_071_storage_open_rule_refuses_with_its_code_and_detail", "cs-server/tests/unit_items/transfers/storage_checks.rs::isv_071_072_110_storage_fee_and_money_are_logged_from_the_character_and_back_to_it", "cs-server/tests/unit_items/transfers/storage_checks.rs::isv_071_an_item_stored_past_the_areas_size_stays_stored_and_comes_back"] # Q-2428: an item stored past the area's size is left out of StorageOpen and warned, stays stored
 
 [id."ISV-072"]
 file = "46-items-server.md"
 implemented = ["crates/cs-server/src/zone/inventory/storage.rs", "crates/cs-server/src/zone/inventory/requests.rs"]
-tested = ["cs-server/tests/world/transfers.rs::t_isv_09_storage_scope_fees_balances_resync_and_item_rules", "cs-server/tests/unit_items/transfers.rs::isv_070_071_072_073_account_storage_fee_money_bounds_and_item_rules", "cs-server/tests/unit_items/transfers.rs::isv_070_071_072_073_character_storage_fee_money_bounds_and_item_rules"]
+tested = ["cs-server/tests/world/transfers.rs::t_isv_09_storage_scope_fees_balances_resync_and_item_rules", "cs-server/tests/unit_items/transfers.rs::isv_070_071_072_073_account_storage_fee_money_bounds_and_item_rules", "cs-server/tests/unit_items/transfers.rs::isv_070_071_072_073_character_storage_fee_money_bounds_and_item_rules", "cs-server/tests/unit_items/transfers/storage_checks.rs::isv_071_072_110_storage_fee_and_money_are_logged_from_the_character_and_back_to_it", "cs-server/tests/unit_items/transfers/storage_checks.rs::isv_060_072_storage_money_out_of_the_npcs_range_closes_the_window_too_far"]
 
 [id."ISV-073"]
 file = "46-items-server.md"
 implemented = ["crates/cs-server/src/inventory/moves.rs::move_place", "crates/cs-server/src/zone/inventory/storage.rs"]
-tested = ["cs-server/tests/world/transfers.rs::t_isv_09_storage_scope_fees_balances_resync_and_item_rules", "cs-server/tests/world/items.rs::t_isv_04_open_storage_move_checks_weight_and_commits_before_reply", "cs-server/tests/unit_items/transfers.rs::isv_070_071_072_073_account_storage_fee_money_bounds_and_item_rules", "cs-server/tests/unit_items/transfers.rs::isv_070_071_072_073_character_storage_fee_money_bounds_and_item_rules", "cs-server/tests/unit_items/transfers/request_checks.rs::isv_031_msg_023_a_move_out_of_closed_storage_is_wrong_state_or_stale_out_of_bounds"]
+tested = ["cs-server/tests/world/transfers.rs::t_isv_09_storage_scope_fees_balances_resync_and_item_rules", "cs-server/tests/world/items.rs::t_isv_04_open_storage_move_checks_weight_and_commits_before_reply", "cs-server/tests/unit_items/transfers.rs::isv_070_071_072_073_account_storage_fee_money_bounds_and_item_rules", "cs-server/tests/unit_items/transfers.rs::isv_070_071_072_073_character_storage_fee_money_bounds_and_item_rules", "cs-server/tests/unit_items/transfers/request_checks.rs::isv_031_msg_023_a_move_out_of_closed_storage_is_wrong_state_or_stale_out_of_bounds", "cs-server/tests/unit_items/familiars/storage_records.rs::fms_012_isv_073_a_familiar_item_moved_into_storage_is_shown_after_its_record"]
 
 [id."ISV-074"]
 file = "46-items-server.md"
@@ -20769,7 +20917,7 @@ tested = ["cs-server/tests/world/transfers.rs::t_isv_10_trade_offers_locks_decis
 [id."ISV-076"]
 file = "46-items-server.md"
 implemented = ["crates/cs-server/src/zone/inventory/trade.rs", "crates/cs-server/src/zone/inventory/trade/remote.rs", "crates/cs-storage/src/sqlite/inventory.rs"]
-tested = ["cs-server/tests/world/transfers.rs::t_isv_10_trade_offers_locks_decisions_and_failed_money_recheck", "cs-server/tests/world/transfers.rs::t_isv_10_t_isv_13_trade_rolls_back_then_commits_while_zone_keeps_ticking", "cs-server/tests/world/transfers.rs::t_isv_10_trade_keeps_decisions_when_configured", "cs-server/tests/unit_items/transfers.rs::isv_075_076_offers_lock_places_clear_decisions_and_a_failed_trade_moves_nothing", "cs-server/tests/unit_items/transfers.rs::isv_076_trade_keeps_decisions_when_configured_and_executes_on_the_second", "cs-server/tests/unit_items/transfers.rs::isv_076_trade_rechecks_weight_and_places_at_execution", "cs-server/tests/unit_items/transfers.rs::isv_076_121_trade_is_committed_for_both_before_either_is_told", "cs-server/tests/unit_items/transfers.rs::isv_018_076_an_offered_instance_past_its_expiry_fails_the_trade", "cs-server::isv_076_a_failed_trade_names_the_side_and_cause_within_64_bytes", "cs-server/tests/unit_items/transfers.rs::isv_074_trade_ask_checks_states_answers_and_timeout"]
+tested = ["cs-server/tests/world/transfers.rs::t_isv_10_trade_offers_locks_decisions_and_failed_money_recheck", "cs-server/tests/world/transfers.rs::t_isv_10_t_isv_13_trade_rolls_back_then_commits_while_zone_keeps_ticking", "cs-server/tests/world/transfers.rs::t_isv_10_trade_keeps_decisions_when_configured", "cs-server/tests/unit_items/transfers.rs::isv_075_076_offers_lock_places_clear_decisions_and_a_failed_trade_moves_nothing", "cs-server/tests/unit_items/transfers.rs::isv_076_trade_keeps_decisions_when_configured_and_executes_on_the_second", "cs-server/tests/unit_items/transfers.rs::isv_076_trade_rechecks_weight_and_places_at_execution", "cs-server/tests/unit_items/transfers.rs::isv_076_121_trade_is_committed_for_both_before_either_is_told", "cs-server/tests/unit_items/transfers.rs::isv_018_076_an_offered_instance_past_its_expiry_fails_the_trade", "cs-server::isv_076_a_failed_trade_names_the_side_and_cause_within_64_bytes", "cs-server/tests/unit_items/transfers.rs::isv_074_trade_ask_checks_states_answers_and_timeout", "cs-server/tests/unit_items/transfers/trade_log.rs::isv_076_110_an_executed_trade_logs_out_for_the_giver_and_in_for_the_receiver"]
 
 [id."ISV-077"]
 file = "46-items-server.md"
@@ -20835,7 +20983,9 @@ tested = ["cs-server::t_isv_12_production_filters_level_and_nation_before_weight
 file = "46-items-server.md"
 # The daily deletion runs in bounded batches (retention.rs::ITEM_LOG_PRUNE_BATCH rows per storage operation) on a
 # task of its own, so a large backlog never holds the storage thread in one statement.
-implemented = ["crates/cs-storage/src/sqlite/inventory.rs", "crates/cs-storage/src/inventory.rs", "crates/cs-server/src/net/mod.rs::serve_all", "crates/cs-server/src/zone/inventory.rs", "crates/cs-server/src/retention.rs::prune_item_log", "crates/cs-server/src/zone/inventory/trade.rs::given_and_received"]
+# Q-2417: the castle entry fee (specs/4A WAR-103) is money moved by specs/4A: a `war` row from the character to the
+# castle (ItemParty::Castle, to_context `castle:<id>`), written in the payment's castle commit.
+implemented = ["crates/cs-storage/src/sqlite/inventory.rs", "crates/cs-storage/src/inventory.rs", "crates/cs-server/src/war/castles.rs::pay_castle_entry", "crates/cs-server/src/net/mod.rs::serve_all", "crates/cs-server/src/zone/inventory.rs", "crates/cs-server/src/retention.rs::prune_item_log", "crates/cs-server/src/zone/inventory/trade.rs::given_and_received"]
 tested = [
     "cs-storage/tests/storage_tests.rs::t_isv_13_audit_kinds_and_atomic_transfer_rollback",
     "cs-server/tests/zone/m8_exit/mod.rs::t_isv_16_m8_exit_bot_session",
@@ -20867,6 +21017,10 @@ tested = [
     "cs-server/tests/unit_server/social_services/item_use.rs::isv_110_destroy_and_a_consuming_use_write_their_item_log_rows",
     "cs-server/tests/unit_server/gm.rs::gm_002_isv_110_itemlog_takes_only_a_serial_of_this_world",
     "cs-server/tests/unit_server/services.rs::nqs_104_a_charged_warp_to_another_zone_takes_and_logs_its_price",
+    "cs-server/tests/unit_server/war_siege.rs::war_103_isv_110_q2417_a_paid_entry_fee_logs_a_war_row_to_the_castle",
+    "cs-storage::sqlite::realm_tests::war_101_105_castles_store_their_state_and_commit_payments_refunds_and_cloaks_atomically",
+    "cs-server/tests/unit_items/transfers/storage_checks.rs::isv_071_072_110_storage_fee_and_money_are_logged_from_the_character_and_back_to_it",
+    "cs-server/tests/unit_items/transfers/trade_log.rs::isv_076_110_an_executed_trade_logs_out_for_the_giver_and_in_for_the_receiver",
 ]
 
 [id."ISV-120"]
@@ -21041,25 +21195,28 @@ implemented = ["crates/cs-server/src/zone/skills/checks.rs::aim_target", "crates
 tested = ["cs-server::t_sks_03_order_aim_affects_and_dead_item_costs", "cs-server::t_sks_07_area_centres_radius_ties_order_caps_and_immunity", "cs-server/tests/zone/skills_cast.rs::t_skc_05_q_1434_party_pick_takes_the_caster_without_a_party", "cs-server/tests/unit_world/skills/casting.rs::sks_031_032_040_check_order_aim_affects_codes_and_dead_item_costs", "cs-server/tests/unit_world/skills/effects.rs::sks_051_052_053_068_area_ties_immunity_spells_and_death_by_a_skill", "cs-server/tests/unit_world/skills/casting.rs::sks_032_q_1434_party_pick_takes_the_caster_without_a_party", "cs-server/tests/unit_world/skills/learned.rs::sks_020_031_032_hotkey_casts_of_learned_area_skills_damage_npcs", "cs-server/tests/unit_world/skills/checks.rs::sks_032_the_relation_rule_self_and_friend_answers_decide_friends_other", "cs-server/tests/unit_world/skills/checks.rs::sks_032_party_pick_takes_a_member_of_the_casters_party", "cs-server/tests/unit_world/skills/checks.rs::sks_032_target_or_self_falls_back_to_the_caster_for_a_target_failing_affects", "cs-server/tests/unit_world/skills/npc.rs::sks_032_an_npc_area_spares_a_player_of_its_own_nation", "cs-server/tests/unit_server/war_arenas.rs::war_084_085_sks_032_match_opponents_are_skill_enemies_and_spectators_harm_nothing", "cs-server/tests/unit_world/skills/checks.rs::sks_032_a_gm_of_level_two_a_dead_other_and_a_distant_one_cannot_be_targeted", "cs-server/tests/unit_server/war_life.rs::war_102_sks_032_an_open_siege_decides_player_relations_by_its_hostility", "cs-server/tests/unit_world/skills/checks.rs::sks_032_q_2162_a_gone_or_distant_named_target_is_no_target_not_the_caster", "cs-server/tests/unit_world/skills/checks.rs::sks_036_q_2162_at_fire_a_target_that_no_longer_qualifies_gives_the_caster", "cs-server/tests/unit_world/skills/npc.rs::sks_032_q_2162_a_departed_npc_casters_landing_keeps_its_relations", "cs-server/tests/unit_world/skills/npc.rs::sks_032_q_2162_a_departed_player_casters_landing_keeps_its_relations"]
 
 [id."SKS-033"]
+# Q-2440: an automatic cast's start has no `range_tolerance`; its fire keeps it.
 file = "47-skills-server.md"
-implemented = ["crates/cs-server/src/zone/skills/checks.rs::skill_in_range", "crates/cs-server/src/zone/skills/checks.rs::skill_target_radius"]
-tested = ["cs-server::t_sks_04_fire_ticks_background_range_and_cooldowns", "cs-server::t_sks_05_interruptions_and_fire_recheck", "cs-server/tests/unit_world/combat.rs::wld_080_q_1561_players_strike_to_the_reach_radius_else_the_body_radius", "cs-server/tests/unit_world/skills/checks.rs::sks_033_the_casters_radius_adds_to_the_range_when_configured"]
+implemented = ["crates/cs-server/src/zone/skills/checks.rs::skill_in_range", "crates/cs-server/src/zone/skills/checks.rs::skill_target_radius", "crates/cs-server/src/zone/skills/checks.rs::cast_check"]
+tested = ["cs-server::t_sks_04_fire_ticks_background_range_and_cooldowns", "cs-server::t_sks_05_interruptions_and_fire_recheck", "cs-server/tests/unit_world/combat.rs::wld_080_q_1561_players_strike_to_the_reach_radius_else_the_body_radius", "cs-server/tests/unit_world/skills/checks.rs::sks_033_the_casters_radius_adds_to_the_range_when_configured", "cs-server/tests/unit_world/skills/casting.rs::sks_033_039_q_2440_an_automatic_cast_starts_in_range_without_the_tolerance"]
 
 [id."SKS-034"]
+# Q-2435: an automatic cast's own pause after fire holds basic strikes, never the next automatic cast, which ends
+# what is left of it; a manual cast's pause still holds automatic casts (Q-2390).
 # Server follow-up: post-fire action timing still needs to be read and enforced.
 # Q-2367: a requested cast counts its time from its arrival within the tick (handled on arrival, Q-2329) and fires
 # on the first tick at or after arrival + its time, never rounded down; a cancel handled before that tick wins.
 # Q-2373 (SKC-052): the `busy_through_action` pause after an instant requested cast's fire counts from the moment the
-# zone handles its request and ends on the first tick at or after it + `action_time`; NPC and automatic casts count
-# from the tick boundary.
+# zone handles its request and ends on the first tick at or after it + `action_time`; NPC casts count from the tick
+# boundary, and so do automatic casts a tick starts (Q-2435: one an `AttackStart` starts counts from that message).
 # Q-2390: a main cast with a cast time fires at start + ⌈(cast time × fire_at + fire_delay) × 20⌉; `fire_delay` is a
 # `skill_timing` output (0 – 5 s, default 0, an answer outside it fails the call as the other outputs do), 0 for a cast
 # time of 0; a background cast and `SkillCastStart.cast_time` leave it out. The longest fire time is 65 s. An
 # automatic cast due in the pause after fire is not tried (`check_swing_ready` "casting") and starts on the tick the
 # pause ends; that already held before Q-2390 and the test pins it.
 file = "47-skills-server.md"
-implemented = ["crates/cs-profile/src/rules/skills.rs::signatures", "crates/cs-server/src/zone/skills/casting.rs::prepare_cast", "crates/cs-server/src/zone/npc/combat.rs::check_swing_ready", "crates/cs-server/src/zone/skills/casting.rs::ticks_after", "crates/cs-server/src/zone/skills/casting.rs::ticks_after_fire", "crates/cs-server/src/zone/skills/casting.rs::cast_offset", "crates/cs-server/src/zone/mod.rs::arrival_offset", "crates/cs-server/src/zone/skills/casting.rs::tick_casts", "crates/cs-server/src/zone/skills/checks.rs::skill_timing", "crates/cs-server/src/zone/skills/casting.rs::swings_paused", "crates/cs-server/src/zone/skills/casting.rs::fire_cast", "crates/cs-server/src/zone/skills/casting.rs::end_action", "crates/cs-server/src/zone/live.rs::apply_move", "crates/cs-server/src/zone/npc/combat.rs::request"]
-tested = ["cs-server::t_sks_04_fire_ticks_background_range_and_cooldowns", "cs-server::t_sks_04_main_cast_fires_at_the_rule_strike_tick", "cs-server::t_sks_04_q_1261_basic_strikes_pause_through_the_rule_action_time", "cs-server::t_sks_04_q_2289_a_new_mode_or_an_attack_command_ends_the_strike_pause", "cs-server/tests/unit_world/skills/casting.rs::sks_030_034_036_037_fire_ticks_background_range_costs_and_cooldowns", "cs-server/tests/unit_world/skills/casting.rs::sks_034_main_cast_fires_at_the_rule_strike_tick", "cs-server/tests/unit_world/skills/casting.rs::sks_034_q_2390_a_main_cast_fires_its_fire_delay_later", "cs-server/tests/unit_world/skills/casting.rs::sks_034_039_q_2390_an_automatic_cast_due_in_the_pause_after_fire_waits_for_its_end", "cs-server/tests/unit_world/skills/npc.rs::sks_034_sks_084_an_npc_casts_faster_under_a_cast_speed_status", "cs-server::sks_034_swings_pause_while_casting_and_until_the_action_end_tick", "cs-server::sks_034_q_2289_an_early_action_end_ends_only_the_pause_after_fire", "cs-server::sks_034_q_2367_the_fire_tick_counts_from_the_arrival_within_the_tick", "cs-server/tests/unit_world/skills/casting.rs::sks_034_q_2367_a_cast_never_fires_before_its_time_after_arrival", "cs-server::skc_052_q_2373_landing_and_pause_count_from_the_fire_moment", "cs-server/tests/unit_world/skills/casting.rs::sks_034_q_2373_the_pause_after_an_instant_fire_counts_from_the_fire", "cs-server/tests/unit_world/skills/casting.rs::wld_030_sks_034_q_2289_auto_attack_switched_on_after_a_skill_strikes_on_the_first_tick", "cs-server/tests/unit_world/skills/casting.rs::wld_030_sks_034_q_2289_switch_on_after_two_skills_strikes_on_the_first_tick", "cs-server/tests/unit_world/skills/casting.rs::wld_030_sks_034_q_2289_attack_start_during_the_action_of_a_skill_under_auto_attack_swings"]
+implemented = ["crates/cs-profile/src/rules/skills.rs::signatures", "crates/cs-server/src/zone/skills/casting.rs::prepare_cast", "crates/cs-server/src/zone/npc/combat.rs::check_swing_ready", "crates/cs-server/src/zone/skills/casting.rs::ticks_after", "crates/cs-server/src/zone/skills/casting.rs::ticks_after_fire", "crates/cs-server/src/zone/skills/casting.rs::cast_offset", "crates/cs-server/src/zone/mod.rs::arrival_offset", "crates/cs-server/src/zone/skills/casting.rs::tick_casts", "crates/cs-server/src/zone/skills/checks.rs::skill_timing", "crates/cs-server/src/zone/skills/casting.rs::swings_paused", "crates/cs-server/src/zone/skills/casting.rs::fire_cast", "crates/cs-server/src/zone/skills/casting.rs::end_action", "crates/cs-server/src/zone/live.rs::apply_move", "crates/cs-server/src/zone/npc/combat.rs::request", "crates/cs-server/src/zone/skills/casting.rs::end_shot"]
+tested = ["cs-server::t_sks_04_fire_ticks_background_range_and_cooldowns", "cs-server::t_sks_04_main_cast_fires_at_the_rule_strike_tick", "cs-server::t_sks_04_q_1261_basic_strikes_pause_through_the_rule_action_time", "cs-server::t_sks_04_q_2289_a_new_mode_or_an_attack_command_ends_the_strike_pause", "cs-server/tests/unit_world/skills/casting.rs::sks_030_034_036_037_fire_ticks_background_range_costs_and_cooldowns", "cs-server/tests/unit_world/skills/casting.rs::sks_034_main_cast_fires_at_the_rule_strike_tick", "cs-server/tests/unit_world/skills/casting.rs::sks_034_q_2390_a_main_cast_fires_its_fire_delay_later", "cs-server/tests/unit_world/skills/casting.rs::sks_034_039_q_2390_an_automatic_cast_due_in_a_manual_cast_s_pause_waits_for_its_end", "cs-server/tests/unit_world/skills/npc.rs::sks_034_sks_084_an_npc_casts_faster_under_a_cast_speed_status", "cs-server::sks_034_swings_pause_while_casting_and_until_the_action_end_tick", "cs-server::sks_034_q_2289_an_early_action_end_ends_only_the_pause_after_fire", "cs-server::sks_034_q_2367_the_fire_tick_counts_from_the_arrival_within_the_tick", "cs-server/tests/unit_world/skills/casting.rs::sks_034_q_2367_a_cast_never_fires_before_its_time_after_arrival", "cs-server::skc_052_q_2373_landing_and_pause_count_from_the_fire_moment", "cs-server/tests/unit_world/skills/casting.rs::sks_034_q_2373_the_pause_after_an_instant_fire_counts_from_the_fire", "cs-server/tests/unit_world/skills/casting.rs::wld_030_sks_034_q_2289_auto_attack_switched_on_after_a_skill_strikes_on_the_first_tick", "cs-server/tests/unit_world/skills/casting.rs::wld_030_sks_034_q_2289_switch_on_after_two_skills_strikes_on_the_first_tick", "cs-server/tests/unit_world/skills/casting.rs::wld_030_sks_034_q_2289_attack_start_during_the_action_of_a_skill_under_auto_attack_swings", "cs-server::sks_034_q_2435_an_automatic_cast_s_own_pause_never_holds_the_next_one", "cs-server/tests/unit_world/skills/casting.rs::sks_039_q_2435_automatic_casts_count_from_the_attack_start_without_drift"]
 
 [id."SKS-035"]
 file = "47-skills-server.md"
@@ -21097,9 +21254,10 @@ tested = [
 ]
 
 [id."SKS-036"]
+# Q-2436: with `skills.weapon_at_fire = false` the fire leaves the weapon check out.
 file = "47-skills-server.md"
-implemented = ["crates/cs-server/src/zone/skills/casting.rs::fire_cast", "crates/cs-server/src/zone/skills/casting.rs::pay_skill_cost", "crates/cs-server/src/zone/skills/checks.rs::skill_cost"]
-tested = ["cs-server::t_sks_04_fire_ticks_background_range_and_cooldowns", "cs-server::t_sks_05_interruptions_and_fire_recheck", "cs-server::t_sks_03_order_aim_affects_and_dead_item_costs", "cs-server/tests/unit_world/skills/casting.rs::sks_030_034_036_037_fire_ticks_background_range_costs_and_cooldowns", "cs-server/tests/unit_world/skills/casting.rs::sks_035_036_interruptions_and_fire_recheck", "cs-server/tests/unit_world/skills/casting.rs::sks_031_032_040_check_order_aim_affects_codes_and_dead_item_costs", "cs-server/tests/unit_world/skills/casting.rs::sks_036_an_hp_cost_is_taken_and_shown_and_a_zero_item_count_takes_nothing", "cs-server/tests/unit_world/skills/npc.rs::sks_080_081_082_083_085_npc_casters_specials_and_healers_replay_from_the_seed", "cs-server/tests/unit_world/skills/checks.rs::sks_036_q_2162_at_fire_a_target_that_no_longer_qualifies_gives_the_caster", "cs-server/tests/unit_world/skills/casting.rs::sks_036_q_2184_the_cost_vitals_update_follows_skill_fire", "cs-server/tests/unit_world/skills/casting.rs::sks_036_an_instant_cast_failing_at_fire_sends_no_interruption", "cs-server/tests/unit_world/skills/casting.rs::sks_036_a_zero_item_count_fires_while_an_item_transfer_is_pending", "cs-server/tests/unit_items/familiars/casts.rs::sks_036_088_a_familiar_cast_with_a_zero_item_count_writes_no_item_change"]
+implemented = ["crates/cs-server/src/zone/skills/casting.rs::fire_cast", "crates/cs-server/src/zone/skills/casting.rs::pay_skill_cost", "crates/cs-server/src/zone/skills/checks.rs::skill_cost", "crates/cs-server/src/zone/skills/checks.rs::check_cast_requirements"]
+tested = ["cs-server::t_sks_04_fire_ticks_background_range_and_cooldowns", "cs-server::t_sks_05_interruptions_and_fire_recheck", "cs-server::t_sks_03_order_aim_affects_and_dead_item_costs", "cs-server/tests/unit_world/skills/casting.rs::sks_030_034_036_037_fire_ticks_background_range_costs_and_cooldowns", "cs-server/tests/unit_world/skills/casting.rs::sks_035_036_interruptions_and_fire_recheck", "cs-server/tests/unit_world/skills/casting.rs::sks_031_032_040_check_order_aim_affects_codes_and_dead_item_costs", "cs-server/tests/unit_world/skills/casting.rs::sks_036_an_hp_cost_is_taken_and_shown_and_a_zero_item_count_takes_nothing", "cs-server/tests/unit_world/skills/npc.rs::sks_080_081_082_083_085_npc_casters_specials_and_healers_replay_from_the_seed", "cs-server/tests/unit_world/skills/checks.rs::sks_036_q_2162_at_fire_a_target_that_no_longer_qualifies_gives_the_caster", "cs-server/tests/unit_world/skills/casting.rs::sks_036_q_2184_the_cost_vitals_update_follows_skill_fire", "cs-server/tests/unit_world/skills/casting.rs::sks_036_an_instant_cast_failing_at_fire_sends_no_interruption", "cs-server/tests/unit_world/skills/casting.rs::sks_036_a_zero_item_count_fires_while_an_item_transfer_is_pending", "cs-server/tests/unit_items/familiars/casts.rs::sks_036_088_a_familiar_cast_with_a_zero_item_count_writes_no_item_change", "cs-server/tests/unit_world/skills/casting.rs::sks_036_q_2436_a_weapon_changed_during_the_cast_ends_it_only_with_weapon_at_fire", "cs-profile/tests/skill_server.rs::q_2436_weapon_at_fire_and_auto_attack_target_lost"]
 
 [id."SKS-037"]
 file = "47-skills-server.md"
@@ -21115,6 +21273,13 @@ implemented = ["crates/cs-server/src/zone/skills/casting.rs::flight_speed", "cra
 tested = ["cs-server::t_sks_06_timer_and_report_ownership_window_obstacles_and_death", "cs-server::sks_130_seventeenth_landing_for_a_caster_lands_at_fire", "cs-server/tests/unit_world/skills/npc.rs::sks_032_q_2162_a_departed_npc_casters_landing_keeps_its_relations", "cs-server/tests/unit_world/skills/npc.rs::sks_032_q_2162_a_departed_player_casters_landing_keeps_its_relations", "cs-server::sks_038_a_projectile_hit_message_is_a_hit_report", "cs-server::skc_052_q_2373_landing_and_pause_count_from_the_fire_moment", "cs-server/tests/unit_world/skills/casting.rs::sks_038_q_2373_an_instant_flight_lands_no_earlier_than_its_time_after_the_fire"]
 
 [id."SKS-039"]
+# Q-2436, Q-2446: under `fires` auto-attack goes off on the tick the kept shot lands, failed or interrupted
+# (`end_attack`, `settle_held_ends`); the selection of a vanished target clears at once. Q-2440: no range tolerance at an automatic cast's start.
+# Q-2441: an `AttackStop` ends no automatic cast already casting, and the interval runs on through it.
+# Q-2435: the first automatic cast starts while the `AttackStart` is handled, counted from its moment; the later
+# ones fall due at that moment + k × the interval (`ShotAnchor`); a time just over a tick boundary counts as on it.
+# Q-2436: `skills.auto_attack_target_lost = fires` keeps an automatic cast whose target died or vanished: it fires
+# without a target entity where the target last was, pays its costs and hits nothing.
 # Q-2390: an automatic cast that falls due in the `busy_through_action` pause after a main fire is not tried, so never
 # refused `busy`; it starts on the first tick after the pause, and its interval still counts from the last start.
 file = "47-skills-server.md"
@@ -21129,9 +21294,23 @@ implemented = [
     "crates/cs-server/src/zone/skills/casting.rs::pay_skill_cost",
     "crates/cs-client/src/world/pick.rs::automatic_skill_attack",
     "crates/cs-profile/src/engine/skill_server.rs::register_profile",
+    "crates/cs-server/src/zone/npc/mod.rs::ticks",
+    "crates/cs-server/src/zone/npc/combat.rs::request",
+    "crates/cs-server/src/zone/npc/combat.rs::swing",
+    "crates/cs-server/src/zone/npc/combat.rs::Targeting::shot_waiting",
+    "crates/cs-server/src/zone/npc/combat.rs::Targeting::shot_started",
+    "crates/cs-server/src/zone/skills/casting.rs::cast_offset",
+    "crates/cs-server/src/zone/skills/casting.rs::keep_lost_shot",
+    "crates/cs-server/src/zone/skills/checks.rs::lost_shot_check",
+    "crates/cs-server/src/zone/skills/effects.rs::apply_effects",
+    "crates/cs-server/src/zone/npc/combat.rs::end_attack",
+    "crates/cs-server/src/zone/npc/combat.rs::settle_held_ends",
+    "crates/cs-server/src/zone/npc/death.rs::finish_death",
+    "crates/cs-server/src/zone/skills/casting.rs::lost_shot_pending",
+    "crates/cs-server/src/zone/skills/flight.rs::lost_shot",
 ]
 tested = [
-    "cs-server/tests/unit_world/skills/casting.rs::sks_034_039_q_2390_an_automatic_cast_due_in_the_pause_after_fire_waits_for_its_end",
+    "cs-server/tests/unit_world/skills/casting.rs::sks_034_039_q_2390_an_automatic_cast_due_in_a_manual_cast_s_pause_waits_for_its_end",
     "cs-server::t_sks_039_automatic_skill_uses_only_its_configured_hand",
     "cs-server::t_sks_15_layers_and_extend_item_and_cast_refusals",
     "cs-server::t_sks_03_order_aim_affects_and_dead_item_costs",
@@ -21149,6 +21328,12 @@ tested = [
     "cs-server/tests/unit_items/item_cast_cost.rs::sks_039_q_2242_a_scroll_gone_before_fire_fails_with_no_item",
     "cs-server/tests/unit_world/skills/casting.rs::sks_039_q_1293_a_failed_form_choice_cast_keeps_auto_attack_on",
     "cs-server/tests/unit_world/skills/casting.rs::sks_039_the_automatic_interval_adds_the_cast_time_to_the_gap",
+    "cs-server::sks_039_q_2435_a_time_just_over_a_tick_boundary_counts_as_on_it",
+    "cs-server/tests/unit_world/skills/casting.rs::sks_039_q_2435_automatic_casts_count_from_the_attack_start_without_drift",
+    "cs-server/tests/unit_world/skills/casting.rs::sks_039_q_2436_an_automatic_cast_at_a_lost_target_fires_only_with_target_lost_fires",
+    "cs-profile/tests/skill_server.rs::q_2436_weapon_at_fire_and_auto_attack_target_lost",
+    "cs-server/tests/unit_world/skills/casting.rs::sks_033_039_q_2440_an_automatic_cast_starts_in_range_without_the_tolerance",
+    "cs-server/tests/unit_world/skills/casting.rs::sks_039_q_2441_attack_stop_ends_no_automatic_cast_and_keeps_the_interval",
 ]
 
 [id."SKS-040"]
@@ -21415,14 +21600,17 @@ tested = ["cs-server::sks_100_skill_command_arguments_and_levels", "cs-server::t
 [id."SKS-110"]
 file = "47-skills-server.md"
 # Q-2375: `skill_cost.on_effect` (optional bool, default false) defers the `mp` cost to the landing where an effect first took hold on a target (result hit or critical), once per cast; hp and items are taken at fire.
+# Q-2438: a status (or form) that lands on an NPC other than a familiar never takes hold for `on_effect`, whatever
+# its `npc_effect`: the status is held and its entry says `hit`, but no mana is taken; on a player or a familiar it
+# does, and a spell or strike counts on any target.
 # Q-2389: a shortfall at the landing takes what is left (down to 0) and the effect stands; a caster gone pays nothing, a dead one in the zone pays; the caster's vitals update goes after `SkillFire` and just before the cast's `SkillEffect`.
-implemented = ["crates/cs-profile/src/rules/skills.rs", "crates/cs-server/src/zone/skills/casting.rs::fire_cast", "crates/cs-server/src/zone/skills/effects.rs::take_on_effect_mp", "crates/cs-server/src/zone/rules.rs", "crates/cs-server/src/inventory/moves.rs::carried_counts", "crates/cs-server/src/zone/skills/checks.rs::skill_caster_view", "crates/cs-server/src/zone/skills/effects.rs::effect_args"]
-tested = ["cs-profile/tests/skill_server.rs::skill_rule_exports_and_signatures_round_trip", "cs-server::t_sks_13_arch_052_skill_rule_failures_fall_back_and_disable", "cs-server::t_sks_13_shared_reset_price_uses_a_last_winner_outside_the_war_zone", "cs-server::t_sks_13_client_rule_bridge_uses_its_own_inventory_and_form", "cs-server::t_sks_13_cast_rules_fall_back_and_see_server_inventory_and_form", "cs-server::t_sks_13_resurrection_rules_share_the_death_and_use_defaults_on_invalid_output", "cs-server::sks_110_carried_counts_skip_places_that_do_not_exist", "cs-server/tests/unit_world/skills/checks.rs::sks_031_sks_110_each_skill_check_rule_code_refuses_with_that_code", "cs-server/tests/unit_world/skills/casting.rs::sks_110_q_2375_an_on_effect_mp_cost_is_taken_only_when_an_effect_takes_hold"]
+implemented = ["crates/cs-profile/src/rules/skills.rs", "crates/cs-server/src/zone/skills/casting.rs::fire_cast", "crates/cs-server/src/zone/skills/effects.rs::take_on_effect_mp", "crates/cs-server/src/zone/skills/effects.rs::land", "crates/cs-server/src/zone/rules.rs", "crates/cs-server/src/inventory/moves.rs::carried_counts", "crates/cs-server/src/zone/skills/checks.rs::skill_caster_view", "crates/cs-server/src/zone/skills/effects.rs::effect_args"]
+tested = ["cs-profile/tests/skill_server.rs::skill_rule_exports_and_signatures_round_trip", "cs-server::t_sks_13_arch_052_skill_rule_failures_fall_back_and_disable", "cs-server::t_sks_13_shared_reset_price_uses_a_last_winner_outside_the_war_zone", "cs-server::t_sks_13_client_rule_bridge_uses_its_own_inventory_and_form", "cs-server::t_sks_13_cast_rules_fall_back_and_see_server_inventory_and_form", "cs-server::t_sks_13_resurrection_rules_share_the_death_and_use_defaults_on_invalid_output", "cs-server::sks_110_carried_counts_skip_places_that_do_not_exist", "cs-server/tests/unit_world/skills/checks.rs::sks_031_sks_110_each_skill_check_rule_code_refuses_with_that_code", "cs-server/tests/unit_world/skills/casting.rs::sks_110_q_2375_an_on_effect_mp_cost_is_taken_only_when_an_effect_takes_hold", "cs-server/tests/unit_world/skills/casting.rs::sks_110_q_2438_a_status_on_a_monster_takes_no_on_effect_mana"]
 
 [id."SKS-120"]
 file = "47-skills-server.md"
 implemented = ["crates/cs-profile/src/engine/skill_server.rs", "crates/cs-server/src/zone/skills/settings.rs"]
-tested = ["cs-profile/tests/skill_server.rs::settings_default_and_reject_invalid_values"]
+tested = ["cs-profile/tests/skill_server.rs::settings_default_and_reject_invalid_values", "cs-profile/tests/skill_server.rs::q_2436_weapon_at_fire_and_auto_attack_target_lost"]
 
 [id."SKS-130"]
 file = "47-skills-server.md"
@@ -21774,8 +21962,14 @@ tested = ["cs-server::t_nqs_13_lever_bind_and_saved_respawn", "cs-server::t_war_
 
 [id."NQS-104"]
 file = "48-npc-quest-party-server.md"
-implemented = ["crates/cs-server/src/zone/warp.rs::offer_warps", "crates/cs-server/src/zone/warp.rs::warp_choose", "crates/cs-server/src/zone/warp.rs::fire_warp"]
-tested = ["cs-server::t_nqs_13_warp_modes_stale_choices_and_reply_order", "cs-server::t_nqs_13_list_all_checks_warp_level_at_choice", "cs-server::nqs_104_warp_modes_stale_choices_and_reply_order", "cs-server::nqs_104_list_all_checks_warp_level_at_choice", "cs-server/tests/unit_server/npc_events.rs::nqs_003_104_a_warp_list_out_of_range_closes_too_far", "cs-server/tests/unit_server/item_extras.rs::ixs_004_a_warp_within_the_zone_keeps_the_choice_open", "cs-server/tests/unit_server/services.rs::wld_102_each_warp_allowed_code_is_the_chosen_warps_result_code", "cs-server/tests/unit_server/services.rs::nqs_104_a_charged_warp_to_another_zone_takes_and_logs_its_price", "cs-server/tests/unit_server/services.rs::nqs_104_a_warp_while_a_warps_write_is_pending_is_answered_busy", "cs-server/tests/unit_server/services.rs::nqs_011_104_a_warp_choice_on_the_deadline_tick_is_ignored", "cs-server/tests/unit_server/war_siege.rs::war_103_nqs_104_a_required_warp_price_is_not_held_back_from_the_entry_fee"]
+# Q-2410: a charged warp's price is checked with its teleport's or zone change's other checks and taken last, after the
+# familiar's dismissal record: into a castle fee zone with the fee (pay_castle_entry), otherwise on its own with its
+# fee log row and the arrival in one write (pay_warp_price); a priced warp waits for the zone's transfer step
+# (paid_warps) instead of committing an item write first, so a refused one keeps its price.
+# Q-2417: a warp without a price waits in the same queue (now queued_warps, finish_queued_warps) and writes its place
+# after its last check (pay_warp_price with price 0: the arrival only, no row); no warp writes before its checks.
+implemented = ["crates/cs-server/src/zone/warp.rs::offer_warps", "crates/cs-server/src/zone/warp.rs::warp_choose", "crates/cs-server/src/zone/warp.rs::fire_warp", "crates/cs-server/src/zone/inventory.rs::pay_warp_price", "crates/cs-server/src/zone/warp.rs::finish_queued_warps", "crates/cs-server/src/zone/live.rs::place_arrival"]
+tested = ["cs-server::t_nqs_13_warp_modes_stale_choices_and_reply_order", "cs-server::t_nqs_13_list_all_checks_warp_level_at_choice", "cs-server::nqs_104_warp_modes_stale_choices_and_reply_order", "cs-server::nqs_104_list_all_checks_warp_level_at_choice", "cs-server/tests/unit_server/npc_events.rs::nqs_003_104_a_warp_list_out_of_range_closes_too_far", "cs-server/tests/unit_server/item_extras.rs::ixs_004_a_warp_within_the_zone_keeps_the_choice_open", "cs-server/tests/unit_server/services.rs::wld_102_each_warp_allowed_code_is_the_chosen_warps_result_code", "cs-server/tests/unit_server/services.rs::nqs_104_a_charged_warp_to_another_zone_takes_and_logs_its_price", "cs-server/tests/unit_server/services.rs::nqs_104_a_warp_while_a_warps_write_is_pending_is_answered_busy", "cs-server/tests/unit_server/services.rs::nqs_011_104_a_warp_choice_on_the_deadline_tick_is_ignored", "cs-server/tests/unit_server/war_siege.rs::war_103_nqs_104_a_required_warp_price_is_not_held_back_from_the_entry_fee", "cs-server/tests/unit_server/war_siege.rs::war_103_nqs_104_q2410_a_charged_warp_keeps_its_price_until_its_last_check", "cs-server/tests/unit_server/war_siege.rs::war_103_nqs_104_q2417_a_free_warp_refused_by_its_familiar_record_keeps_its_place"]
 
 [id."NQS-110"]
 file = "48-npc-quest-party-server.md"
@@ -21916,8 +22110,10 @@ tested = ["cs-server::t_css_04_transfer_interval_members_and_offline_removal", "
 
 [id."CSS-037"]
 file = "49-clans-social-server.md"
-implemented = ["crates/cs-server/src/clans/requests.rs::plan", "crates/cs-server/src/clans/mod.rs::insert_member", "crates/cs-server/src/clans/mod.rs"]
-tested = ["cs-server::t_css_04_transfer_interval_members_and_offline_removal", "cs-server::t_css_04_member_list_transfer_and_offline_removal", "cs-server/tests/unit_server/clan_last_online.rs::css_037_left_member_shows_its_character_level_and_class_and_stores_last_online", "cs-server/tests/unit_server/clan_roster_tie.rs::css_037_q2241_same_second_tie_keeps_the_departure_record", "cs-server/tests/unit_server/clan_roster_tie.rs::css_037_q2241_later_departure_keeps_the_departure_record"]
+# Q-2425: each `ClanMembers` row carries `last_online` (the stored last-online time, only for a member not
+# online) and the member's `note` (CSS-050A); `member_list` builds the rows for both answers.
+implemented = ["crates/cs-server/src/clans/requests.rs::plan", "crates/cs-server/src/clans/requests.rs::member_list", "crates/cs-server/src/clans/mod.rs::insert_member", "crates/cs-server/src/clans/mod.rs"]
+tested = ["cs-server::t_css_04_transfer_interval_members_and_offline_removal", "cs-server::t_css_04_member_list_transfer_and_offline_removal", "cs-server/tests/unit_server/clan_last_online.rs::css_037_left_member_shows_its_character_level_and_class_and_stores_last_online", "cs-server/tests/unit_server/clan_roster_tie.rs::css_037_q2241_same_second_tie_keeps_the_departure_record", "cs-server/tests/unit_server/clan_roster_tie.rs::css_037_q2241_later_departure_keeps_the_departure_record", "cs-server/tests/unit_server/clan_notes.rs::css_037_q2425_an_offline_member_carries_its_last_online_and_an_online_one_none", "cs-proto/tests/m11_messages.rs::q_2425_clan_member_last_online_note_and_note_set_wire_shape"]
 
 [id."CSS-040"]
 file = "49-clans-social-server.md"
@@ -21943,6 +22139,17 @@ tested = ["cs-storage/tests/storage_tests.rs::css_045_a_character_keeps_its_newe
 file = "49-clans-social-server.md"
 implemented = ["crates/cs-server/src/clans/requests.rs::existing", "crates/cs-server/src/clans/requests.rs::notify"]
 tested = ["cs-server::t_css_06_notice_cleaning_and_clan_chat_audiences", "cs-server::t_css_06_notice_limits_and_chat_scopes", "cs-server::css_050_a_notice_of_exactly_notice_max_bytes_is_kept"]
+
+[id."CSS-050A"]
+file = "49-clans-social-server.md"
+# Q-2425: `ClanMemberNoteSet` (0x0B13) sets the sender's note, stored on its `clan_members` row (schema 22), so it
+# goes with the membership. Line breaks are removed as STR-030 removes control characters from a field without
+# them. specs/32 has no `SocialAction` for notes: a refusal (`not_in_clan` first, as CSS-050's notice; then
+# `busy`, `not_allowed` while `clans.note_max` is 0, `too_long`) is `SocialResult { clan_notice, code }`, and
+# success is answered by `ClanMembers` alone, with no `SocialResult` and no event. That list leaves the
+# CSS-037 interval as it was. Q: a note over the 128 bytes of `ClanMembers.note` is refused `too_long`.
+implemented = ["crates/cs-proto/protocol/messages.toml", "crates/cs-server/src/clans/requests.rs::existing", "crates/cs-server/src/clans/requests.rs::notify", "crates/cs-server/src/clans/settings.rs::note", "crates/cs-server/src/clans/settings.rs::wire_note", "crates/cs-storage/src/migrations/022_clan_member_notes.sql", "crates/cs-storage/src/sqlite/clans.rs::upsert", "crates/cs-profile/src/engine/c6/profile.rs"]
+tested = ["cs-server/tests/unit_server/clan_notes.rs::css_050a_notes_are_off_by_default_and_refused_not_allowed", "cs-server/tests/unit_server/clan_notes.rs::css_050a_a_note_is_cleaned_limited_cleared_and_answered_with_the_list", "cs-server/tests/unit_server/clan_notes.rs::css_050a_a_note_survives_a_restart_and_ends_with_the_membership", "cs-storage::sqlite::clan_tests::css_050a_a_member_note_is_stored_with_the_membership_and_goes_with_it", "cs-proto/tests/m11_messages.rs::q_2425_clan_member_last_online_note_and_note_set_wire_shape", "cs-server/tests/unit_session.rs::msg_003_sweep_in_world", "cs-server/tests/unit_session.rs::msg_004_sweep_dead"]
 
 [id."CSS-051"]
 file = "49-clans-social-server.md"
@@ -22063,8 +22270,10 @@ tested = ["cs-server::t_css_12_ranking_pages_and_own_place_survive_server_restar
 
 [id."CSS-093"]
 file = "49-clans-social-server.md"
-implemented = ["crates/cs-server/src/clans/rankings.rs::ranking_request", "crates/cs-server/src/clans/rankings.rs::rank_page"]
-tested = ["cs-server::t_css_12_ranking_pages_places_and_marks", "cs-server::t_css_12_ranking_pages_and_own_place_survive_server_restart", "cs-server::t_css_12_ranking_pages_places_changes_and_marks"]
+# Q-2432: `RankingPage.own` gains `change` (i32, CSS-091: previous place minus the new one, 0 for a new entry),
+# taken from the requester's stored entry as the page's entries are.
+implemented = ["crates/cs-server/src/clans/rankings.rs::ranking_request", "crates/cs-server/src/clans/rankings.rs::rank_page", "crates/cs-server/src/clans/rankings.rs::places"]
+tested = ["cs-server::t_css_12_ranking_pages_places_and_marks", "cs-server::t_css_12_ranking_pages_and_own_place_survive_server_restart", "cs-server::t_css_12_ranking_pages_places_changes_and_marks", "cs-server/tests/unit_server/clan_features.rs::css_093_q2432_the_own_place_carries_its_change", "cs-proto/tests/m11_messages.rs::q_2432_ranking_page_own_place_carries_its_change"]
 
 [id."CSS-095"]
 file = "49-clans-social-server.md"
@@ -22094,7 +22303,7 @@ tested = ["cs-server::css_105_whisper_block_resets_without_persistence_and_block
 [id."CSS-110"]
 file = "49-clans-social-server.md"
 implemented = ["crates/cs-server/src/zone/social/mail.rs::begin_mail", "crates/cs-server/src/zone/social/mail.rs::commit_mail_send", "crates/cs-server/src/zone/social/mail.rs::finish_mail", "crates/cs-server/src/social.rs::mail_recipient", "crates/cs-server/src/zone/social.rs::social_request"]
-tested = ["cs-server::t_css_14_mail_postage_transfers_read_and_ordered_delete", "cs-server/tests/unit_server/social.rs::css_110_dead_sender_is_refused_dead_before_the_receiver_and_every_other_check", "cs-server/tests/unit_server/social.rs::css_110_refused_send_does_not_start_the_interval", "cs-server/tests/unit_server/social.rs::css_110_second_send_inside_the_interval_is_too_soon_until_it_passes", "cs-server/tests/unit_server/social.rs::css_110_checks_run_in_the_stated_order_first_failure_answering", "cs-server::t_css_14_mail_checks_postage_transfer_read_take_and_delete", "cs-storage::sqlite::social_tests::css_110_115_letters_are_refused_in_order_stored_with_their_payment_and_held_past_200", "cs-server/tests/unit_server/social.rs::css_110_a_dead_sender_may_send_with_dead_can_send", "cs-server/tests/unit_server/social.rs::css_110_a_letter_at_every_bound_is_sent", "cs-server/tests/unit_server/social.rs::css_110_an_item_in_a_locked_bag_or_refused_by_condition_is_not_sent", "cs-server/tests/unit_items/familiars/records.rs::isv_019_css_110_a_refused_letter_names_the_familiar_only_for_its_own_place", "cs-server/tests/unit_server/social.rs::css_110_a_trading_sender_is_busy", "cs-server/tests/unit_server/social.rs::css_110_default_postage_is_the_largest_part_that_applies", "cs-server/tests/unit_server/services.rs::css_110_a_warping_sender_is_answered_busy"]
+tested = ["cs-server::t_css_14_mail_postage_transfers_read_and_ordered_delete", "cs-server/tests/unit_server/social.rs::css_110_dead_sender_is_refused_dead_before_the_receiver_and_every_other_check", "cs-server/tests/unit_server/social.rs::css_110_refused_send_does_not_start_the_interval", "cs-server/tests/unit_server/social.rs::css_110_second_send_inside_the_interval_is_too_soon_until_it_passes", "cs-server/tests/unit_server/social.rs::css_110_checks_run_in_the_stated_order_first_failure_answering", "cs-server::t_css_14_mail_checks_postage_transfer_read_take_and_delete", "cs-storage::sqlite::social_tests::css_110_115_letters_are_refused_in_order_stored_with_their_payment_and_held_past_200", "cs-server/tests/unit_server/social.rs::css_110_a_dead_sender_may_send_with_dead_can_send", "cs-server/tests/unit_server/social.rs::css_110_a_letter_at_every_bound_is_sent", "cs-server/tests/unit_server/social.rs::css_110_an_item_in_a_locked_bag_or_refused_by_condition_is_not_sent", "cs-server/tests/unit_items/familiars/records.rs::isv_019_css_110_a_refused_letter_names_the_familiar_only_for_its_own_place", "cs-server/tests/unit_server/social.rs::css_110_a_trading_sender_is_busy", "cs-server/tests/unit_server/social.rs::css_110_default_postage_is_the_largest_part_that_applies", "cs-server/tests/unit_server/services.rs::css_110_a_warping_sender_is_answered_busy", "cs-server/tests/unit_server/services.rs::css_110_156_a_warping_characters_mail_requests_are_busy_under_their_own_action"]
 
 [id."CSS-111"]
 file = "49-clans-social-server.md"
@@ -22178,13 +22387,13 @@ tested = ["cs-profile::c6_signatures_are_unique_and_registered_with_typed_defaul
 
 [id."CSS-155"]
 file = "49-clans-social-server.md"
-implemented = ["crates/cs-storage/src/migrations/007_clans.sql", "crates/cs-storage/src/migrations/009_social.sql", "crates/cs-storage/src/migrations/010_clan_rankings.sql", "crates/cs-storage/src/migrations/011_name_changes.sql"]
+implemented = ["crates/cs-storage/src/migrations/007_clans.sql", "crates/cs-storage/src/migrations/009_social.sql", "crates/cs-storage/src/migrations/010_clan_rankings.sql", "crates/cs-storage/src/migrations/011_name_changes.sql", "crates/cs-storage/src/migrations/022_clan_member_notes.sql"]
 tested = ["cs-storage/tests/storage_tests.rs::css_155_migration_010_upgrades_existing_schema_9_data", "cs-storage/tests/storage_tests.rs::css_155_upgrades_010_and_preserves_existing_rankings_and_characters", "cs-storage/tests/storage_tests.rs::css_142_css_155_fresh_011_records_each_rename_source", "cs-storage::migrations::tests::css_155_migrations_create_the_clan_and_social_tables"]
 
 [id."CSS-156"]
 file = "49-clans-social-server.md"
 implemented = ["crates/cs-server/src/clans/requests.rs::begin", "crates/cs-server/src/clans/requests.rs::finish_outcome", "crates/cs-server/src/zone/clans.rs::complete_clan_writes", "crates/cs-server/src/zone/social.rs::complete_social_request", "crates/cs-server/src/zone/names.rs::complete_names"]
-tested = ["cs-server::t_css_17_slow_and_failed_clan_writes_keep_the_zone_live", "cs-server::t_css_17_social_queued_writes_leave_ticks_live_and_rollback", "cs-server::t_css_17_mail_busy_while_pending_and_a_failed_write_changes_nothing", "cs-storage::task::handle_tests::arch_081_world_requests_answer_through_the_storage_task", "cs-server::css_156_a_failed_clan_write_answers_other_under_its_action", "cs-server::css_156_a_refunded_leave_holds_its_character_until_written", "cs-server::css_156_writes_touching_a_pending_clan_ally_or_member_answer_busy", "cs-server::css_156_a_refunded_demotion_waits_for_the_pending_ally", "cs-server::css_156_failed_alliance_symbol_and_war_writes_answer_other", "cs-server::css_157_deleting_a_clan_at_war_waits_for_the_opposing_clan", "cs-server::css_031_an_acceptance_while_pending_ends_the_invite_busy_for_both", "cs-server::css_156_a_member_with_a_pending_write_still_gets_its_list", "cs-server::css_022_156_a_name_being_created_is_busy", "cs-server::css_022_156_a_paid_creation_waits_for_the_inventory", "cs-server::css_030_156_an_invite_to_a_reserved_or_pending_target_is_busy"]
+tested = ["cs-server::t_css_17_slow_and_failed_clan_writes_keep_the_zone_live", "cs-server::t_css_17_social_queued_writes_leave_ticks_live_and_rollback", "cs-server::t_css_17_mail_busy_while_pending_and_a_failed_write_changes_nothing", "cs-storage::task::handle_tests::arch_081_world_requests_answer_through_the_storage_task", "cs-server::css_156_a_failed_clan_write_answers_other_under_its_action", "cs-server::css_156_a_refunded_leave_holds_its_character_until_written", "cs-server::css_156_writes_touching_a_pending_clan_ally_or_member_answer_busy", "cs-server::css_156_a_refunded_demotion_waits_for_the_pending_ally", "cs-server::css_156_failed_alliance_symbol_and_war_writes_answer_other", "cs-server::css_157_deleting_a_clan_at_war_waits_for_the_opposing_clan", "cs-server::css_031_an_acceptance_while_pending_ends_the_invite_busy_for_both", "cs-server::css_156_a_member_with_a_pending_write_still_gets_its_list", "cs-server::css_022_156_a_name_being_created_is_busy", "cs-server::css_022_156_a_paid_creation_waits_for_the_inventory", "cs-server::css_030_156_an_invite_to_a_reserved_or_pending_target_is_busy", "cs-server/tests/unit_server/services.rs::css_110_156_a_warping_characters_mail_requests_are_busy_under_their_own_action"]
 
 [id."CSS-157"]
 file = "49-clans-social-server.md"
@@ -22213,6 +22422,7 @@ tested = ["cs-server::t_css_18_social_gm_levels_effects_and_audit", "cs-storage/
 
 [id."CSS-170"]
 file = "49-clans-social-server.md"
+# Q-2425: `clans.note_max` (0 to 32, default 0) is declared with `notice_max` in c6/profile.rs (CSS-050A).
 # Q-1702: `pending_days` (server, 0 to 65,535, default 30, 0 keeps forever) is `social.pending_days`, `[social]` in
 # profile/social.toml, declared with the others in c6/profile.rs; the server uses it for OPS-033's daily pass.
 implemented = ["crates/cs-profile/src/engine/c6/profile.rs", "crates/cs-profile/src/engine/c6_client/profile/social.rs", "crates/cs-server/src/clans/settings.rs::load_with_diagnostics", "crates/cs-server/src/social/settings.rs"]
@@ -22477,8 +22687,10 @@ tested = ["cs-server::t_war_10_event_join_gather_and_marks", "cs-server::t_war_1
 
 [id."WAR-081"]
 file = "4A-war-server.md"
-implemented = ["crates/cs-server/src/war/duels.rs", "crates/cs-server/src/war/entry.rs::draw_point"]
-tested = ["cs-server/tests/unit_server/war_duels.rs::war_081_duel_refusals_fight_draw_and_disconnect", "cs-server::t_war_10_duel_refusals_fight_and_timeouts", "cs-server::war_021_war_081_placement_replays_with_the_simulation_seed", "cs-server::war_081_duel_deadlines_follow_the_war_clock", "cs-server/tests/unit_server/war_duels.rs::war_081_a_fighter_who_disconnected_is_saved_back_and_healed_at_selection"]
+# Q-2410: a returning duelist is refilled (and a dead one revived) only once its placement's checks have passed
+# (ZoneEntry::DuelReturn in transfer_admitted or place_arrival); a refused return keeps its hp and mp and is retried.
+implemented = ["crates/cs-server/src/war/duels.rs", "crates/cs-server/src/war/entry.rs::draw_point", "crates/cs-server/src/zone/respawn.rs::return_duelist", "crates/cs-server/src/zone/respawn.rs::refill_returning_duelist"]
+tested = ["cs-server/tests/unit_server/war_duels.rs::war_081_duel_refusals_fight_draw_and_disconnect", "cs-server::t_war_10_duel_refusals_fight_and_timeouts", "cs-server::war_021_war_081_placement_replays_with_the_simulation_seed", "cs-server::war_081_duel_deadlines_follow_the_war_clock", "cs-server/tests/unit_server/war_duels.rs::war_081_a_fighter_who_disconnected_is_saved_back_and_healed_at_selection", "cs-server/tests/unit_server/war_duels.rs::war_081_q2410_a_refused_duel_return_keeps_hp_and_mp_and_a_return_refills"]
 
 [id."WAR-082"]
 file = "4A-war-server.md"
@@ -22564,11 +22776,21 @@ file = "4A-war-server.md"
 # Q-2398: the fee is checked with the other checks (check_castle_entry) and paid last (pay_castle_entry, checked again
 # under the castle writer), after the familiar's dismissal record is written (record_owner_familiar_dismissal) and
 # before it is published (finish_owner_companions): a failed record or payment costs nothing and keeps the familiar.
-# Only ZoneEntry::Paid entries pay (warps, walked-into warp areas, skill warps, town returns, script placements);
-# a respawn (ZoneEntry::Respawn), the war rules' moves and a GM's moves (unrestricted placements, ZoneEntry::Free)
-# pay none and are never refused for it. Tests run as administrators because a closed siege's zone refuses others.
-implemented = ["crates/cs-server/src/war/siege.rs::siege_request", "crates/cs-server/src/war/castles.rs::pay_castle_entry", "crates/cs-server/src/war/castles.rs::check_castle_entry", "crates/cs-server/src/war/treasury.rs::commit_taxed_purchase", "crates/cs-server/src/zone/live.rs::transfer_admitted", "crates/cs-server/src/zone/live.rs::place_warp", "crates/cs-server/src/zone/live.rs::place_corrected", "crates/cs-server/src/zone/respawn.rs::respawn", "crates/cs-server/src/zone/familiars/mod.rs::record_owner_familiar_dismissal", "crates/cs-server/src/zone/familiars/mod.rs::finish_owner_companions"]
-tested = ["cs-server::t_war_12_registration_siege_ownership_and_tariff", "cs-server::t_war_12_castle_shop_tax_settlement_and_rate_reset", "cs-server/tests/unit_server/war_siege.rs::war_100_to_104_106_registration_siege_ownership_and_administration", "cs-server/tests/unit_server/war_siege.rs::war_102_103_castle_town_tax_up_to_its_maximum_and_rate_reset", "cs-storage::sqlite::realm_tests::war_101_105_castles_store_their_state_and_commit_payments_refunds_and_cloaks_atomically", "cs-server/tests/unit_server/war_siege.rs::war_103_q2398_an_own_entry_without_the_fee_is_refused_and_a_gm_move_pays_none", "cs-server/tests/unit_server/war_siege.rs::war_103_nqs_104_a_required_warp_price_is_not_held_back_from_the_entry_fee", "cs-server/tests/unit_server/war_siege.rs::war_103_q2394_a_refused_zone_change_keeps_the_familiar_statuses_trade_and_window", "cs-server/tests/unit_server/war_siege.rs::war_103_q2398_a_failed_familiar_record_or_payment_costs_nothing_and_keeps_the_familiar", "cs-server/tests/unit_server/war_siege.rs::war_103_q2398_a_war_send_home_and_a_gm_move_into_a_fee_zone_pay_nothing", "cs-server/tests/unit_server/war_siege.rs::war_103_q2398_a_respawn_into_a_fee_zone_pays_nothing_and_a_refused_one_changes_nothing"]
+# Q-2410: only a warp pays (ZoneEntry::Paid: a list's, an object's, a castle's, a walked-into area's); each caller
+# passes its cause (place, place_arrival, transfer_with_war_admission), so a return to town, a skill's landing (whose
+# warp::allowed no longer checks the fee), a script's placement and a replay's arrival are ZoneEntry::Free, as are a
+# respawn's (ZoneEntry::Respawn), the war rules' and a GM's moves: none pays or is refused for the fee. A warp's own
+# price (NQS-104) is checked with the other checks and taken last with the fee, and a returning duelist's refill
+# (ZoneEntry::DuelReturn) waits for the last check too. Tests run as administrators because a closed siege's zone
+# refuses others.
+# Q-2417: pay_castle_entry writes one `war` item-log row per castle's fee (ISV-110), from the character to the castle
+# (ItemParty::Castle, to_context `castle:<id>`), in the payment's CastleCommit, beside a warp charge's `fee` row. A
+# warp without a price no longer commits its place in a first item write: every warp is queued (queued_warps,
+# `warping` meanwhile, so another warp is `busy` and moves are held, ZON-103) and place_arrival / transfer_admitted
+# write its place after the familiar's record, with the fee (pay_castle_entry), else with its price, else on its own
+# (pay_warp_price with price 0, no row); the in-memory place changes only then.
+implemented = ["crates/cs-server/src/war/siege.rs::siege_request", "crates/cs-server/src/war/castles.rs::pay_castle_entry", "crates/cs-server/src/zone/warp.rs::fire_warp", "crates/cs-server/src/zone/warp.rs::finish_queued_warps", "crates/cs-server/src/zone/inventory.rs::pay_warp_price", "crates/cs-server/src/war/castles.rs::check_castle_entry", "crates/cs-server/src/war/treasury.rs::commit_taxed_purchase", "crates/cs-server/src/zone/live.rs::transfer_admitted", "crates/cs-server/src/zone/live.rs::place_warp", "crates/cs-server/src/zone/live.rs::place_corrected", "crates/cs-server/src/zone/respawn.rs::respawn", "crates/cs-server/src/zone/familiars/mod.rs::record_owner_familiar_dismissal", "crates/cs-server/src/zone/familiars/mod.rs::finish_owner_companions", "crates/cs-server/src/zone/live.rs::place_arrival", "crates/cs-server/src/war/zone_hooks.rs::transfer_with_war_admission", "crates/cs-server/src/war/zone_hooks.rs::place_from_event", "crates/cs-server/src/zone/warp.rs::allowed"]
+tested = ["cs-server::t_war_12_registration_siege_ownership_and_tariff", "cs-server::t_war_12_castle_shop_tax_settlement_and_rate_reset", "cs-server/tests/unit_server/war_siege.rs::war_100_to_104_106_registration_siege_ownership_and_administration", "cs-server/tests/unit_server/war_siege.rs::war_102_103_castle_town_tax_up_to_its_maximum_and_rate_reset", "cs-storage::sqlite::realm_tests::war_101_105_castles_store_their_state_and_commit_payments_refunds_and_cloaks_atomically", "cs-server/tests/unit_server/war_siege.rs::war_103_q2398_an_own_entry_without_the_fee_is_refused_and_a_gm_move_pays_none", "cs-server/tests/unit_server/war_siege.rs::war_103_nqs_104_a_required_warp_price_is_not_held_back_from_the_entry_fee", "cs-server/tests/unit_server/war_siege.rs::war_103_q2394_a_refused_zone_change_keeps_the_familiar_statuses_trade_and_window", "cs-server/tests/unit_server/war_siege.rs::war_103_q2398_a_failed_familiar_record_or_payment_costs_nothing_and_keeps_the_familiar", "cs-server/tests/unit_server/war_siege.rs::war_103_q2398_a_war_send_home_and_a_gm_move_into_a_fee_zone_pay_nothing", "cs-server/tests/unit_server/war_siege.rs::war_103_q2398_a_respawn_into_a_fee_zone_pays_nothing_and_a_refused_one_changes_nothing", "cs-server/tests/unit_server/war_siege.rs::war_103_q2410_a_town_return_skill_landing_script_placement_and_replay_arrival_pay_no_fee", "cs-server/tests/unit_server/war_siege.rs::war_103_nqs_104_q2410_a_charged_warp_keeps_its_price_until_its_last_check", "cs-server/tests/unit_server/war_duels.rs::war_081_q2410_a_refused_duel_return_keeps_hp_and_mp_and_a_return_refills", "cs-server/tests/unit_server/war_siege.rs::war_103_isv_110_q2417_a_paid_entry_fee_logs_a_war_row_to_the_castle", "cs-server/tests/unit_server/war_siege.rs::war_103_nqs_104_q2417_a_free_warp_refused_by_its_familiar_record_keeps_its_place"]
 
 [id."WAR-104"]
 file = "4A-war-server.md"
@@ -22763,7 +22985,7 @@ tested = ["cs-server::t_fms_02_live_refusals_trade_storage_mail_and_restart", "c
 [id."FMS-012"]
 file = "4C-familiars-server.md"
 implemented = ["crates/cs-server/src/zone/familiars/mod.rs::record_messages", "crates/cs-server/src/zone/familiars/mod.rs::send_owner_record", "crates/cs-server/src/zone/familiars/mod.rs::refresh_familiar_records"]
-tested = ["cs-server::t_fms_10_hatch_stacked_egg_replies_with_record_first_and_refuses_bad_names", "cs-server::fms_012_shared_storage_stall_contents_and_purchase_send_record_first", "cs-server::t_fms_02_live_refusals_trade_storage_mail_and_restart", "cs-server/tests/unit_items/familiars/records.rs::fms_012_records_precede_inventory_at_login_new_items_and_storage_open", "cs-server/tests/unit_items/familiars/records.rs::fms_010_011_012_record_follows_trade_storage_mail_and_refuses_while_filled", "cs-server/tests/unit_items/familiars/places.rs::fms_011_043_052_090_091_places_casts_cooldown_and_supply_fallback", "cs-server/tests/unit_items/familiars.rs::isv_063_fms_011_012_a_sold_familiar_item_takes_its_record_and_another_sale_none"]
+tested = ["cs-server::t_fms_10_hatch_stacked_egg_replies_with_record_first_and_refuses_bad_names", "cs-server::fms_012_shared_storage_stall_contents_and_purchase_send_record_first", "cs-server::t_fms_02_live_refusals_trade_storage_mail_and_restart", "cs-server/tests/unit_items/familiars/records.rs::fms_012_records_precede_inventory_at_login_new_items_and_storage_open", "cs-server/tests/unit_items/familiars/records.rs::fms_010_011_012_record_follows_trade_storage_mail_and_refuses_while_filled", "cs-server/tests/unit_items/familiars/places.rs::fms_011_043_052_090_091_places_casts_cooldown_and_supply_fallback", "cs-server/tests/unit_items/familiars.rs::isv_063_fms_011_012_a_sold_familiar_item_takes_its_record_and_another_sale_none", "cs-server/tests/unit_items/familiars/storage_records.rs::fms_012_isv_073_a_familiar_item_moved_into_storage_is_shown_after_its_record"]
 
 [id."FMS-013"]
 file = "4C-familiars-server.md"
@@ -24231,9 +24453,15 @@ file = "60-testing.md"
 # line; one that did nothing (a `miss` result, or an entry of a skill whose `skill_effects` take hp, a `strike` or a
 # `spell`/`over_time` harming `hp`, that lost none; a status that took hold is none) and printed none is a `miss` on
 # that frame, where a hit's line shows. A printed line stays the blow's one event (`damage` and `miss` one kind).
+# Item 4 (Q-2391, Q-2399): a line matching templates with equally much literal text takes the earliest one's kind,
+# so a cast's failure line that has a refusal string's text is `cast_failed`, not `skill_refused`.
+# Item 9 (Q-2437): on both sides, as recorded (before the delay), an `action_end` and the next `action_start` less
+# than 0.1 s apart (by more than 1 µs, for times written to three decimals) are taken out and the two
+# actions count as one; an end and a start of one frame are a rest of 0 s. CS's joins are item 7's and stay.
 # Gap: an upper-body overlay's end takes no span (only the main controller's blend is read).
 implemented = [
     "crates/cs-client/src/capture/session/sequence/compare.rs::compare_delayed",
+    "crates/cs-client/src/capture/session/sequence/record.rs::kind", # item 4, Q-2391: the earliest of equal templates
     "crates/cs-client/src/capture/session/sequence/record.rs::blow_miss", # item 4, Q-2386
     "crates/cs-client/src/capture/session/sequence/record.rs::own_blows", # item 4, Q-2386
     "crates/cs-client/src/hud/mod.rs::OwnBlow", # item 4, Q-2386
@@ -24248,6 +24476,7 @@ implemented = [
     "crates/cs-client/src/capture/session/sequence/mod.rs::difference_line",
     "crates/cs-client/src/capture/session/sequence/compare.rs::belongs",
     "crates/cs-client/src/capture/session/sequence/compare.rs::leftover_joins", # item 7, Q-2392
+    "crates/cs-client/src/capture/session/sequence/compare.rs::without_short_rests", # item 9, Q-2437
     "crates/cs-client/src/capture/session/sequence/record.rs::standing_swing",
     "crates/cs-client/src/capture/session/sequence/record.rs::posture", # item 8, Q-2380
     "crates/cs-client/src/capture/session/sequence/record.rs::marker_event", # item 8, Q-2380
@@ -24297,6 +24526,10 @@ tested = [
     "cs-client::capture::session::sequence::compare::tests::tst_051a_a_reference_join_with_no_cs_join_near_it_fails",
     "cs-client::capture::session::sequence::compare::tests::tst_051a_a_join_s_end_matches_in_its_blend",
     "cs-world::entities::tests::t_ent_07_q_2289_the_standing_repeat_starts_on_the_frame_the_swing_ends",
+    "cs-client::capture::session::sequence::record::tests::tst_051a_a_cast_failure_line_with_a_refusal_s_text_is_cast_failed", # item 4, Q-2391
+    "cs-client::capture::session::sequence::compare::tests::tst_051a_q_2437_a_rest_of_one_or_two_frames_is_none_on_both_sides",
+    "cs-client::capture::session::sequence::compare::tests::tst_051a_q_2437_a_rest_of_0_1_s_or_more_is_two_actions",
+    "cs-client::capture::session::sequence::compare::tests::tst_051a_q_2437_a_rest_of_exactly_0_1_s_stays",
 ]
 
 [id."TST-052"]

@@ -157,6 +157,10 @@ pub(crate) enum ZoneError {
     WarEntry,
     #[error("castle entry fee could not be paid")]
     CastleFee(cs_proto::WkcCode),
+    /// NQS-104 (Q-2410): a warp's own price could not be taken at the end of its checks: `money`
+    /// for a purse short of it, else the code its `WarpResult` answers.
+    #[error("the warp's price could not be taken")]
+    WarpPrice(cs_proto::WarpCode),
     #[error("invalid speed factor")]
     SpeedFactor,
     #[error("the world has exhausted its entity ids")]
@@ -432,17 +436,22 @@ pub(crate) struct TransferMovement {
     pub(crate) _war_place: Option<Arc<crate::war::Place>>,
 }
 
-/// What a zone change is, for the castle entry fee (WAR-103, Q-2398).
+/// What a placement is, for the castle entry fee and for what waits for its last check (WAR-103,
+/// Q-2398, Q-2410). Each caller says which it is.
 pub(super) enum ZoneEntry {
-    /// The character's own entry: a warp, a walked-into warp area, a skill's warp, a town return,
-    /// a script's placement. It pays the fee and is refused `not_enough_money` without it.
+    /// A warp: one chosen in a list, an object's, a castle's, or a walked-into warp area (Q-2410).
+    /// It pays the fee and is refused `not_enough_money` without it.
     Paid,
-    /// Sent home or moved by the war rules, or a GM's move (`zone`, `summon`, `gather`): no fee,
-    /// and never refused for it.
+    /// Every other move: a return to town, a skill's landing, a script's placement, a replay's
+    /// arrival (Q-2410), a character sent home or moved by the war rules, a GM's move (`zone`,
+    /// `summon`, `gather`) (Q-2398): no fee, and never refused for it.
     Free,
     /// A respawn in another zone: no fee, and its new hp and mp and its cleared last death are
     /// set only once every check of the change has passed (Q-2394).
     Respawn(Box<respawn::RespawnArrival>),
+    /// A duelist sent back to where it fought from (WAR-081): no fee, and its hp and mp are
+    /// refilled (a dead one revived) only once every check of the placement has passed (Q-2410).
+    DuelReturn,
 }
 
 #[derive(Clone)]
@@ -1757,7 +1766,7 @@ impl ZoneSupervisor {
             pending_events: BTreeMap::new(),
             event_queue: BTreeMap::new(),
             event_placements: Vec::new(),
-            castle_warps: Vec::new(),
+            queued_warps: Vec::new(),
             familiar_wear: Vec::new(),
             service_checks: Vec::new(),
             service_rng: cs_script::Rng::seeded(seed),
@@ -1873,7 +1882,8 @@ struct Zone {
     clan_revision: u64,
     pending_events: BTreeMap<EntityId, events::Pending>,
     event_queue: BTreeMap<EntityId, std::collections::VecDeque<events::Invocation>>,
-    castle_warps: Vec<(warp::Commit, u64)>,
+    /// Fired warps waiting for the zone's next transfer step, with their price (NQS-104, Q-2417).
+    queued_warps: Vec<(warp::Commit, u64)>,
     event_placements: Vec<(EntityId, Placement, Option<Arc<crate::war::Place>>)>,
     familiar_wear: Vec<(EntityId, inventory::WearEvent, u32)>,
     service_checks: Vec<inventory::service::SecretCheck>,
@@ -1962,7 +1972,7 @@ impl Zone {
                     simulation::log_tick(self.world, self.map.server.id, self.tick, duration, period);
                     continue;
                 }
-                _ = transfers.tick(), if !self.castle_warps.is_empty() || !self.pending_events.is_empty() || !self.event_queue.is_empty() || !self.item_transfers.is_empty() || !self.clan_writes.is_empty() || !self.social_writes.is_empty() || !self.name_writes.is_empty() || self.has_storage_reads() || !self.service_checks.is_empty() || self.mall_work.pending() || !self.pending_fortunes.is_empty() || !self.pending_seals.is_empty() || !self.award_retries.is_empty() || self.quest_saves_pending => {
+                _ = transfers.tick(), if !self.queued_warps.is_empty() || !self.pending_events.is_empty() || !self.event_queue.is_empty() || !self.item_transfers.is_empty() || !self.clan_writes.is_empty() || !self.social_writes.is_empty() || !self.name_writes.is_empty() || self.has_storage_reads() || !self.service_checks.is_empty() || self.mall_work.pending() || !self.pending_fortunes.is_empty() || !self.pending_seals.is_empty() || !self.award_retries.is_empty() || self.quest_saves_pending => {
                     self.complete_item_transfers().await;
                     self.complete_mall_reads();
                     self.release_mall_waiters();
@@ -2224,7 +2234,8 @@ impl Zone {
                         .entity(character)
                         .ok()
                         .and_then(|id| self.residents.get(&id))
-                        .map(|player| (player.inventory.transfer_pending, player.frozen));
+                        // A queued warp (`warping`) waits for its own write (Q-2417).
+                        .map(|player| (player.inventory.transfer_pending || player.warping, player.frozen));
                     let _ = reply.send(state);
                 }
                 #[cfg(feature = "test-hooks")]

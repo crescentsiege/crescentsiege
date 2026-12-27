@@ -73,6 +73,7 @@ name.min_bytes = 2
 name.min_graphemes = 2
 name_hold_days = 7
 notice_max = 256
+note_max = 10
 online_lines = true
 points_counter = "example"
 purge_days = 30

@@ -188,6 +188,7 @@ pub(crate) fn seed_clan(db: &SqliteStorage, ids: &[CharId], name: &str) -> u32 {
             joined: 1,
             donated: 0,
             last_online: 1,
+            note: String::new(),
         });
     let chief = members.next().unwrap();
     let mut clan = db_clans::Clan::new(1, name.into(), chief.character, 1, 5, 1);

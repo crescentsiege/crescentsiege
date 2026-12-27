@@ -419,7 +419,8 @@ fn gm_012_a_ban_reason_is_held_to_the_storages_ban_reason_limit() {
 fn gm_012_arch_093_an_upgrade_keeps_stored_bans_in_the_history_and_indexes_the_item_log_by_time() {
     let dir = common::test_dir();
     let path = dir.path().join("previous.sqlite");
-    let previous = LATEST_SCHEMA_VERSION - 1;
+    // Schema 20, the one before the moderation records of schema 21; later migrations apply too.
+    let previous = 20;
     // Building the old schema needs no durability: per-statement syncs made it take seconds.
     let conn = Connection::open(&path).unwrap();
     conn.pragma_update(None, "synchronous", "OFF").unwrap();
@@ -452,7 +453,7 @@ fn gm_012_arch_093_an_upgrade_keeps_stored_bans_in_the_history_and_indexes_the_i
         SqliteStorage::open_unmigrated(&path, StorageConfig::default(), Arc::new(ManualClock::new(20)))
             .unwrap();
     let report = store.migrate().unwrap();
-    assert_eq!(report.applied, [LATEST_SCHEMA_VERSION]);
+    assert_eq!(report.applied, (21..=LATEST_SCHEMA_VERSION).collect::<Vec<_>>());
     assert_eq!(
         history(&store),
         [(

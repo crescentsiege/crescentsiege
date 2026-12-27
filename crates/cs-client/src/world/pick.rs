@@ -559,13 +559,17 @@ fn item_rows(content: &FrontContent, item: u32) -> Option<ItemRows<'_>> {
 /// matches, auto-attack's swings are casts of the row's skill, and a main skill pressed while busy may be queued for
 /// the next of them.
 pub(crate) fn auto_attack_row_matches(content: &FrontContent, store: &EntityStore) -> bool {
-    let Some(player) = store.own_entity() else {
-        return false;
-    };
+    auto_attack_skill(content, store).is_some()
+}
+
+/// SKS-039: the skill of the first `skills.auto_attack` row that matches the own player, as
+/// [`auto_attack_row_matches`] tests it.
+pub(crate) fn auto_attack_skill(content: &FrontContent, store: &EntityStore) -> Option<u32> {
+    let player = store.own_entity()?;
     let (Some(appearance), Some(ProfileValue::List(rows))) =
         (player.player, content.profile.get("skills.auto_attack"))
     else {
-        return false;
+        return None;
     };
     let kind = |role, default| {
         let item = worn_item(player, hand_slot(content, role, default))?;
@@ -576,22 +580,26 @@ pub(crate) fn auto_attack_row_matches(content: &FrontContent, store: &EntityStor
     };
     let right = kind("right_hand", items::DEFAULT_RIGHT_HAND);
     let left = kind("left_hand", items::DEFAULT_LEFT_HAND);
-    rows.iter().any(|row| {
+    rows.iter().find_map(|row| {
         let ProfileValue::Record(fields) = row else {
-            return false;
+            return None;
         };
         let (Some(ProfileValue::List(classes)), Some(ProfileValue::List(kinds))) =
             (fields.get("classes"), fields.get("weapon_kinds"))
         else {
-            return false;
+            return None;
         };
         let matches = |kind: &Option<_>| kind.as_ref().is_some_and(|kind| kinds.contains(kind));
-        classes.contains(&ProfileValue::Int(i64::from(appearance.class)))
+        let matched = classes.contains(&ProfileValue::Int(i64::from(appearance.class)))
             && match fields.get("hand") {
                 Some(ProfileValue::Str(hand)) if hand == "right" => matches(&right),
                 Some(ProfileValue::Str(hand)) if hand == "left" => matches(&left),
                 _ => matches(&right) || matches(&left),
-            }
+            };
+        match fields.get("skill") {
+            Some(ProfileValue::Int(skill)) if matched => u32::try_from(*skill).ok(),
+            _ => None,
+        }
     })
 }
 
@@ -707,6 +715,24 @@ pub(crate) struct Targeting {
     pub aim: Option<GroundAim>,
     /// How many ground aims have begun, so that each aim has its own [`GroundAim::serial`].
     aims: u32,
+    /// INP-063, SKC-043 (Q-2441): the frame's sight test of the automatic skill's shot, made before its input.
+    pub(crate) sight: Option<AutomaticSight>,
+    /// INP-063 (Q-2441): while the automatic skill's way is blocked, the time of the next try; `AttackStart` waits.
+    sight_retry: Option<f64>,
+}
+
+/// INP-063, SKC-043, SKS-039 (Q-2441): the sight test of the matching `skills.auto_attack` row's skill at the selected
+/// target, as a pressed skill's, made before the frame's input ([`FrontRuntime::automatic_sight`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AutomaticSight {
+    /// The target tested: the one selected before the frame's input.
+    pub target: Option<EntityId>,
+    /// SKC-043's test failed: the way to the target is blocked.
+    pub blocked: bool,
+    /// SKS-039's interval: the skill's cast time + `skills.auto_attack_gap`, divided by the attack speed, in seconds.
+    pub interval: f64,
+    /// When the last automatic cast the server announced started.
+    pub last_shot: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -739,7 +765,43 @@ impl Targeting {
         self.swing_cut |= was;
         self.action_cut |= was;
         self.vanished = None;
+        self.sight_retry = None;
         was
+    }
+
+    /// INP-063, SKS-039 (Q-2441): the target the automatic skill's `AttackStart` may be in force on now, held back while
+    /// the shot's way is blocked (SKC-043). The client tries at the switch-on and then once per interval: a try that
+    /// finds the way blocked prints SKC-043's line (`sight_refused`) and the next comes an interval later; the first
+    /// that finds it free sends `AttackStart`. When the way becomes blocked while it is in force, `AttackStop` goes out
+    /// at once without a line, auto-attack stays on, and the tries come when the next casts would have fallen due.
+    /// A test made for another target (one selected by this frame's input) waits for the next frame's.
+    fn sight_gate(&mut self, target: EntityId, now: f64, effects: &mut Effects) -> Option<EntityId> {
+        let Some(sight) = self.sight else {
+            return Some(target);
+        };
+        if sight.target != Some(target) {
+            return None;
+        }
+        let interval = sight.interval.max(0.0);
+        let due = self.sight_retry.is_none_or(|at| now + 1e-9 >= at);
+        if !sight.blocked {
+            if self.attack_sent == Some(target) || due {
+                self.sight_retry = None;
+                return Some(target);
+            }
+            return None;
+        }
+        if self.attack_sent.is_some() {
+            let next = match sight.last_shot {
+                Some(last) if interval > 0.0 => last + ((now - last) / interval).ceil().max(1.0) * interval,
+                _ => now + interval,
+            };
+            self.sight_retry = Some(next);
+        } else if due {
+            effects.sight_refused = true;
+            self.sight_retry = Some(now + interval);
+        }
+        None
     }
 
     /// ENT-060 (Q-2316): whether the own swing is cut on this frame, once.
@@ -945,6 +1007,8 @@ pub(crate) struct Effects {
     /// fire; its aim ends
     /// after the frame's input ([`crate::front::FrontRuntime::finish_own_cast_cancel`]).
     pub cancelled_cast: Option<u32>,
+    /// INP-063, SKC-043 (Q-2441): a try of the automatic skill found its way blocked: SKC-043's line is printed.
+    pub sight_refused: bool,
 }
 
 pub(crate) fn aim_point(
@@ -1149,7 +1213,9 @@ impl WorldEntities {
                 effects.lines.push(("attack_unreachable", None));
             }
             if rules.automatic_skill_attack(&self.store) {
-                self.targeting.sync_attack(Some(target), now, true, effects);
+                // INP-063 (Q-2441): the switch-on is the first try of the shot's way.
+                let sent = self.targeting.sight_gate(target, now, effects);
+                self.targeting.sync_attack(sent, now, true, effects);
             } else if attackable && controls.camera.click_to_move(&rules.content.profile) {
                 controls.face(entity.motion.displayed.position);
             }
@@ -1293,7 +1359,12 @@ impl WorldEntities {
         if lost && !self.own_action_playing(&rules.content.profile) {
             self.targeting.switch_off();
         }
-        self.targeting.sync_attack(target, now, automatic, effects);
+        // INP-063 (Q-2441): the automatic skill's `AttackStart` waits for a free way.
+        let sent = match target {
+            Some(id) if automatic => self.targeting.sight_gate(id, now, effects),
+            other => other,
+        };
+        self.targeting.sync_attack(sent, now, automatic, effects);
         let swinging = target.is_some() && !automatic && !controls.attack_locked();
         let profile = &rules.content.profile;
         let stalled = target.filter(|_| swinging);
@@ -2328,6 +2399,11 @@ impl FrontRuntime {
         }
         self.advance_familiar_casts(world, scene);
         self.advance_skill_checks(world, scene);
+        // INP-063, SKC-043 (Q-2441): the automatic skill's sight test, for this frame's attack decisions.
+        let sight = self.automatic_sight(world, &*scene);
+        if let Some(entities) = &mut self.world_entities {
+            entities.targeting.sight = sight;
+        }
         let gm = self.world_gm();
         let merchant = self.merchant_own_open();
         let room_holds_movement = self.social_room_movement();
@@ -2650,6 +2726,9 @@ impl FrontRuntime {
                 );
                 self.hud_line(text, line.colour);
             }
+        }
+        if effects.sight_refused {
+            self.automatic_sight_refused();
         }
         if let Some((text, colour)) = effects.object_far {
             let text = self.content.format(&self.options.language, &text, &[]);

@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use self::{
     compare::{
         DEFAULT_RECORDING_DELAY, Difference, MAX_RECORDING_DELAY, OTHER_LIMIT, Outcome, SERVER_ANSWER,
-        START_LATENESS, STEP_LIMIT,
+        SHORT_REST, START_LATENESS, STEP_LIMIT,
     },
     events::{Event, EventFile, FRAME, Run},
     record::{EventRecorder, STEP_WINDOW},
@@ -725,6 +725,8 @@ fn summary(report: &Report) -> String {
          comparison and counts, and one it has is a reference action_end and the action_start after it, the end \
          within {:.3} s of the join's end and its blend, the start within it of the join's start (up to \
          {START_LATENESS:.3} s more later).\n\
+         Short rests (TST-051A item 9, Q-2437): on both sides an action_end and the next action_start less than \
+         {SHORT_REST:.3} s apart, as recorded, are taken out and the two actions count as one; a join is item 7's.\n\
          Windows: an event that names a step is compared in the row whose window holds its step's key, on both \
          sides and whatever its own time; any other event, or one whose key lies in no row's window, in the row \
          whose window holds its time.\n\

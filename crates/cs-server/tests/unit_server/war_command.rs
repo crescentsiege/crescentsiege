@@ -36,6 +36,7 @@ pub(super) async fn seed_clan(world: &World, members: &[CharId], name: &str, pla
         joined: 1,
         donated: 0,
         last_online: 1,
+        note: String::new(),
     };
     let mut clan = db_clans::Clan::new(1, name.into(), members[0], 1, 5, 1);
     clan.ranking = place;

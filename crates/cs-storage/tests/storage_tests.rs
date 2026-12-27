@@ -2204,6 +2204,7 @@ fn css_142_css_155_fresh_011_records_each_rename_source() {
         joined: 1,
         donated: 0,
         last_online: 1,
+        note: String::new(),
     };
     let clan = Clan::new(1, "OldClan".into(), id, 1, 5, 1);
     let WorldResponse::Clan(Response::Created(clan)) = db
@@ -2701,6 +2702,7 @@ fn css_157_seal_commits_the_chief_departure_atomically() {
         joined: 1,
         donated: 0,
         last_online: 1,
+        note: String::new(),
     };
     let found = |chief: CharId, name: &str, others: &[CharId]| {
         let mut clan = db_clans::Clan::new(1, name.into(), chief, 1, 5, 1);
@@ -3073,6 +3075,7 @@ fn t_css_07_stale_national_points_donation_rolls_back() {
         joined: 0,
         donated: 0,
         last_online: 0,
+        note: String::new(),
     };
     let request = |request| db.world_request(&WorldRequest::Clan(Box::new(request)));
     let WorldResponse::Clan(Response::Created(clan_id)) = request(Request::Create {
@@ -3159,6 +3162,7 @@ fn q_1498_event_commit_stores_standing_and_clan_share_in_one_transaction() {
         joined: 1,
         donated: 0,
         last_online: 1,
+        note: String::new(),
     };
     let mut clan = db_clans::Clan::new(1, "Blue".into(), id, 1, 5, 1);
     let WorldResponse::Clan(db_clans::Response::Created(clan_id)) = db
@@ -3340,6 +3344,7 @@ fn css_045_a_character_keeps_its_newest_32_pending_entries() {
                 joined: 1,
                 donated: 0,
                 last_online: 1,
+                note: String::new(),
             },
             payment: None,
         })))

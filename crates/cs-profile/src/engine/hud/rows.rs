@@ -1781,4 +1781,101 @@ mod tests {
             assert!(error.contains(expected), "{values}: {error}");
         }
     }
+
+    // UIS-035A (Q-2408): no window binds a list to rows by default; rows read in order, an empty button, group or
+    // `select` is none, and a list binding the window does not have, an empty label, no rows or more than 32 are
+    // refused.
+    #[test]
+    fn uis_035a_q2408_row_lists_read_with_defaults_and_refuse_bad_rows() {
+        use super::super::{ListRow, list_rows};
+
+        let plain = load_hud("").unwrap();
+        assert_eq!(list_rows(&plain, "resurrection", "List_item"), None);
+        assert_eq!(list_rows(&plain, "warp_list", "list_warps"), None);
+        let profile = load_hud(
+            "windows.resurrection.rows.List_item={rows=[{label='group_0/text_msg',button='group_0/btn',group='group_0'},\
+             {label='group_1/text_msg',button=''}],select=''}\n\
+             windows.warp_list.rows.list_warps={rows=[{label='str_warp0'},{label='str_warp1'}],select='img_select'}",
+        )
+        .unwrap();
+        let rows = list_rows(&profile, "resurrection", "List_item").unwrap();
+        assert_eq!(
+            rows.rows,
+            [
+                ListRow {
+                    label: "group_0/text_msg".into(),
+                    button: Some("group_0/btn".into()),
+                    group: Some("group_0".into()),
+                },
+                ListRow {
+                    label: "group_1/text_msg".into(),
+                    button: None,
+                    group: None,
+                },
+            ]
+        );
+        assert_eq!(rows.select, None);
+        let warps = list_rows(&profile, "warp_list", "list_warps").unwrap();
+        assert_eq!(warps.rows.len(), 2);
+        assert_eq!(warps.select.as_deref(), Some("img_select"));
+        assert_eq!(list_rows(&profile, "warp_list", "List_item"), None);
+        // Every window's list binding takes rows (the social windows' too); the friends lists are shown in them.
+        let friends = load_hud(
+            "windows.friends.rows.List_Friends={rows=[{label='row_0/name',button='row_0/btn'}],select='img_mark'}\n\
+             windows.friends.rows.List_Blocked={rows=[{label='blocked_0'}]}",
+        )
+        .unwrap();
+        assert_eq!(
+            list_rows(&friends, "friends", "List_Friends").unwrap().rows.len(),
+            1
+        );
+        assert_eq!(
+            list_rows(&friends, "friends", "List_Blocked").unwrap().select,
+            None
+        );
+        let lists = crate::engine::ui_bindings::list_bindings();
+        assert!(lists["friends"].contains("List_Friends") && lists["mail_address"].contains("list_address"));
+        assert!(!lists.contains_key("hp_bar"), "{lists:?}");
+        let many = (0..33)
+            .map(|i| format!("{{label='row_{i}'}}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        for (values, expected) in [
+            (
+                "windows.resurrection.rows.list_warps={rows=[{label='a'}]}",
+                "not a list binding",
+            ),
+            (
+                "windows.resurrection.rows.List_item={rows=[{label=''}]}",
+                "invalid control path",
+            ),
+            (
+                "windows.warp_list.rows.list_warps={rows=[{label='a',group='b//c'}]}",
+                "invalid control path",
+            ),
+            (
+                "windows.warp_list.rows.list_warps={rows=[]}",
+                "windows.warp_list.rows",
+            ),
+            (
+                "windows.friends.rows.Btn_Add={rows=[{label='a'}]}",
+                "not a list binding",
+            ),
+            (
+                "windows.mail_address.rows.list_address={rows=[{label='a'}]}",
+                "rows are not supported yet for the list list_address of the window mail_address",
+            ),
+            (
+                "windows.hp_bar.rows.List_item={rows=[{label='a'}]}",
+                "windows.hp_bar.rows",
+            ),
+            (
+                &format!("windows.warp_list.rows.list_warps={{rows=[{many}]}}"),
+                "windows.warp_list.rows",
+            ),
+        ] {
+            let error = load_hud(values).unwrap_err();
+            assert!(error.contains(expected), "{values}: {error}");
+        }
+    }
 }

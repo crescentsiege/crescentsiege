@@ -71,6 +71,8 @@ pub struct RankingPlace {
     pub nation: u8,
     pub place: u32,
     pub score: i64,
+    /// CSS-091: the previous place minus this one, 0 for a new entry.
+    pub change: i32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

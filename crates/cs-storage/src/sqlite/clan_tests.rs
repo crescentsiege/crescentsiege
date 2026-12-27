@@ -63,6 +63,7 @@ fn member(character: CharId, duty: u8) -> Member {
         joined: NOW,
         donated: 0,
         last_online: NOW,
+        note: String::new(),
     }
 }
 
@@ -739,4 +740,62 @@ fn ref_020a_a_start_seeds_its_clan_type_points_and_cloak() {
         (7, 3, 12_345, 42, 0x0012_3456)
     );
     assert_eq!(load(&db).members.len(), 1, "the chief stays the only member");
+}
+
+/// CSS-050A (Q-2425): a member's note is stored on its membership row: a change writes it, a
+/// later change of the row keeps what the change carries (an empty note clears it), a last-online
+/// update leaves it, and it goes with the row, so a character that leaves and joins again starts
+/// without one.
+#[test]
+fn css_050a_a_member_note_is_stored_with_the_membership_and_goes_with_it() {
+    let (db, _) = store();
+    let accounts = account(&db, "Noters");
+    let chief = character(&db, accounts, WORLD, 0, "Founder", 1, 0);
+    let other = character(&db, accounts, WORLD, 1, "Helper", 1, 0);
+    let id = created(create(&db, "Notes", chief, None));
+    let notes = |db: &SqliteStorage| -> Vec<(CharId, String)> {
+        let mut rows: Vec<_> = load(db)
+            .members
+            .into_iter()
+            .map(|member| (member.character, member.note))
+            .collect();
+        rows.sort();
+        rows
+    };
+    assert_eq!(notes(&db), [(chief, String::new())]);
+    let write = |db: &SqliteStorage, upsert: Vec<Member>, remove: Vec<CharId>| {
+        let mut update = change(record(db, id));
+        update.upsert = upsert;
+        update.remove = remove;
+        clan(
+            db,
+            Request::Change {
+                actor: None,
+                change: update,
+            },
+        );
+    };
+    let with = |character, duty, note: &str| Member {
+        clan: id,
+        note: note.into(),
+        ..member(character, duty)
+    };
+    write(
+        &db,
+        vec![with(chief, 1, "Back at dusk"), with(other, 2, "Ölmühle")],
+        vec![],
+    );
+    assert_eq!(
+        notes(&db),
+        [(chief, "Back at dusk".to_owned()), (other, "Ölmühle".to_owned())]
+    );
+    clan(&db, Request::LastOnline(other, NOW + 5));
+    assert_eq!(notes(&db)[1], (other, "Ölmühle".to_owned()));
+    write(&db, vec![with(chief, 1, "")], vec![]);
+    assert_eq!(notes(&db)[0], (chief, String::new()));
+
+    write(&db, vec![], vec![other]);
+    assert_eq!(notes(&db), [(chief, String::new())]);
+    write(&db, vec![with(other, 2, "")], vec![]);
+    assert_eq!(notes(&db), [(chief, String::new()), (other, String::new())]);
 }

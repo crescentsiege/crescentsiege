@@ -742,24 +742,43 @@ impl Zone {
             .map(|r| r.serial)
     }
 
+    /// The storage half of a teleport's familiar dismissal: the dismissal record (FMS-013) of a
+    /// familiar the teleport leaves beyond the leash, written and nothing else done; `Err`
+    /// (`FamiliarSave`) refuses the teleport. [`Self::publish_familiar_teleport`] sends it once the
+    /// teleport's other checks and its warp price have passed (WAR-103, NQS-104, Q-2410).
     pub(super) async fn prepare_familiar_teleport(
         &mut self,
         owner: EntityId,
         destination: [f32; 3],
-    ) -> Result<Option<Vec<InventorySlot>>, ZoneError> {
+    ) -> Result<Option<RecordedDismissal>, ZoneError> {
         let player = self.residents.get(&owner).ok_or(ZoneError::Missing)?;
         let config = &self.simulation.familiars;
-        let Some(id) = self
+        let Some(familiar) = self
             .active_familiar(owner)
             .filter(|_| distance(player.spawn.position, destination) > config.leash)
         else {
             return Ok(None);
         };
-        let places = (config.follow_zone && player.alive()).then(|| self.companion_places(owner));
-        if !self.dismiss_companion(id, CompanionGoneReason::Zone).await {
-            return Err(ZoneError::FamiliarSave);
-        }
-        Ok(places)
+        let record = self
+            .save_companion_dismissal(familiar, CompanionGoneReason::Zone)
+            .await?;
+        Ok(Some(RecordedDismissal { familiar, record }))
+    }
+
+    /// The visible half of [`Self::prepare_familiar_teleport`]: the recorded dismissal published
+    /// (`CompanionGone`); the places a following familiar is summoned again with after the
+    /// teleport ([`Self::finish_familiar_teleport`]).
+    pub(super) fn publish_familiar_teleport(
+        &mut self,
+        owner: EntityId,
+        dismissal: Option<RecordedDismissal>,
+    ) -> Option<Vec<InventorySlot>> {
+        let RecordedDismissal { familiar, record } = dismissal?;
+        let follows = self.simulation.familiars.follow_zone
+            && self.residents.get(&owner).is_some_and(|player| player.alive());
+        let places = follows.then(|| self.companion_places(owner));
+        self.publish_companion_dismissal(familiar, CompanionGoneReason::Zone, record);
+        places
     }
 
     pub(super) fn finish_familiar_teleport(&mut self, owner: EntityId, places: Option<Vec<InventorySlot>>) {

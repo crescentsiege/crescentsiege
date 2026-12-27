@@ -32,6 +32,8 @@ mod requests;
 mod seed;
 #[path = "familiars/statuses.rs"]
 mod statuses;
+#[path = "familiars/storage_records.rs"]
+mod storage_records;
 #[path = "familiars/storage_swap.rs"]
 mod storage_swap;
 #[path = "familiars/targets.rs"]

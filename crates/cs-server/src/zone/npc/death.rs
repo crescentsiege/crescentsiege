@@ -282,10 +282,14 @@ async fn finish_death(
         ctx.leave_room(victim);
         ctx.cancel_trade(victim, cs_proto::TradeReason::Left);
     }
-    for player in ctx.residents.values_mut() {
-        if player.targeting.attack_target() == Some(victim) {
-            player.targeting.stop();
-        }
+    let attackers: Vec<_> = ctx
+        .residents
+        .iter()
+        .filter(|(_, player)| player.targeting.attack_target() == Some(victim))
+        .map(|(&id, _)| id)
+        .collect();
+    for id in attackers {
+        super::combat::end_attack(ctx, id, false);
     }
     ctx.lose_npc_target(victim);
     ctx.mark_pending_fortune_dead(victim);

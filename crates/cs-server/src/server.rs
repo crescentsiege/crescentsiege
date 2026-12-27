@@ -864,6 +864,9 @@ impl Server {
         handle.has_items(character, item, count).await
     }
 
+    /// Holds (`Some(true)`) or releases item writes' replies and the zone's queued warps (a
+    /// warp's own write, Q-2417); gives whether the character has an item write pending or a
+    /// warp queued, and whether it is frozen.
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub async fn test_item_transfers(

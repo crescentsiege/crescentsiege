@@ -588,11 +588,31 @@ impl Cadence {
     }
 }
 
-fn ticks(seconds: f64, hz: u16) -> u64 {
-    // Work at nanosecond resolution, like the zone clock, to avoid an extra tick
-    // at decimal boundaries due to floating-point multiplication.
-    let nanos = (seconds * 1e9).round() as u64;
-    nanos.saturating_mul(u64::from(hz)).div_ceil(1_000_000_000)
+/// The whole ticks that `seconds` take, rounded up (WLD-080, SKS-039).
+///
+/// SKS-039 (Q-2435): a time over a tick boundary by less than 10 µs, or by less than a millionth
+/// of itself, counts as on it, so the storage error of a time read from a single-precision column
+/// adds no tick: an automatic cast's interval of a 1.35 s cast time read as `f32` (1.350000024 s)
+/// and a 0.15 s gap is 30 ticks at 20 Hz, not 31. Counted in whole nanoseconds, so the test itself
+/// adds no rounding; a time that is not above 0 takes no tick.
+pub(in crate::zone) fn ticks(seconds: f64, hz: u16) -> u64 {
+    const NANOS: u128 = 1_000_000_000;
+    if seconds.is_nan() || seconds <= 0.0 {
+        return 0;
+    }
+    let exact = seconds * 1e9;
+    if exact >= u64::MAX as f64 {
+        // Beyond the nanosecond count no boundary is near; a float-to-integer cast saturates.
+        return (seconds * f64::from(hz)).ceil() as u64;
+    }
+    let nanos = exact.round() as u128;
+    let hz = u128::from(hz);
+    // In units of a nanosecond × hz: a tick is `NANOS` of them.
+    let scaled = nanos * hz;
+    let over = scaled % NANOS;
+    let slack = (nanos / 1_000_000).max(10_000) * hz;
+    let whole = scaled / NANOS + u128::from(over >= slack);
+    u64::try_from(whole).unwrap_or(u64::MAX)
 }
 
 struct Activity {
@@ -1076,5 +1096,30 @@ mod tests {
         assert!(cadence.due(8));
         assert!(!cadence.due(8));
         assert!(cadence.due(9));
+    }
+
+    /// SKS-039, WLD-080 (Q-2435): an automatic cast's interval (cast time +
+    /// `skills.auto_attack_gap`) built from a cast time stored as `f32` lands on its tick
+    /// boundary. A time over a boundary by less than 10 µs, or by less than a millionth of itself,
+    /// counts as on it; one over by more takes the next tick.
+    #[test]
+    fn sks_039_q_2435_a_time_just_over_a_tick_boundary_counts_as_on_it() {
+        // 1.35 as f32 is 1.350000024 s: with the 0.15 s gap the interval is 1.5 s, 30 ticks.
+        assert_eq!(ticks(f64::from(1.35_f32) + 0.15, 20), 30);
+        // 0.55 as f32 is 0.550000012 s: 11 ticks, not 12.
+        assert_eq!(ticks(f64::from(0.55_f32), 20), 11);
+        // 0.7 as f32 lies below 0.7: still 15 ticks with a 0.05 s gap.
+        assert_eq!(ticks(f64::from(0.7_f32) + 0.05, 20), 15);
+        // 10 µs is the least slack: 9 µs over is on the boundary, 11 µs over is the next tick.
+        assert_eq!(ticks(1.500_009, 20), 30);
+        assert_eq!(ticks(1.500_011, 20), 31);
+        // A millionth of the time when that is more: 25 µs over at 50 s is on it, 60 µs is not.
+        assert_eq!(ticks(50.000_025, 20), 1000);
+        assert_eq!(ticks(50.000_060, 20), 1001);
+        // Off-boundary times still round up, at other rates too.
+        assert_eq!(ticks(1.51, 20), 31);
+        assert_eq!(ticks(0.05, 30), 2);
+        assert_eq!(ticks(0.0, 20), 0);
+        assert_eq!(ticks(-1.0, 20), 0);
     }
 }

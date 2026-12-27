@@ -68,7 +68,7 @@ impl Zone {
             .simulation
             .zone(self.world, destination.zone)
             .is_some_and(|host| host.available())
-            && warp::allowed(self, target, &entry))
+            && warp::allowed(self, target, &entry, false))
         .then_some(Placement {
             position,
             ..destination

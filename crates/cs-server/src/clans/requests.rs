@@ -4,7 +4,7 @@ use cs_storage::{ItemLogEntry, ItemLogKind, ItemParty, ZoneId};
 
 use super::{
     api::ClanService,
-    settings::{ChiefLeave, clean},
+    settings::{ChiefLeave, clean, wire_note},
     *,
 };
 
@@ -18,6 +18,8 @@ pub(crate) enum Request {
     Duty(cs_proto::ClanSetDuty),
     Disband,
     Notice(String),
+    /// CSS-050A: the sender's own note.
+    Note(String),
     Members,
     Candidates,
     Transfer(String),
@@ -52,6 +54,7 @@ impl Request {
             C::ClanSetDuty(q) => Self::Duty(q.clone()),
             C::ClanDisband(_) => Self::Disband,
             C::ClanNoticeSet(q) => Self::Notice(q.text.clone()),
+            C::ClanMemberNoteSet(q) => Self::Note(q.text.clone()),
             C::ClanMembersRequest(_) => Self::Members,
             C::ClanTransferCandidatesRequest(_) => Self::Candidates,
             C::ClanTransfer(q) => Self::Transfer(q.name.clone()),
@@ -86,7 +89,9 @@ impl Request {
             Self::Remove(_) => A::ClanRemove,
             Self::Duty(_) => A::ClanDuty,
             Self::Disband => A::ClanDisband,
-            Self::Notice(_) => A::ClanNotice,
+            // CSS-050A has no action of its own: a refused note is answered as a notice is
+            // (CSS-050, CSS-143).
+            Self::Notice(_) | Self::Note(_) => A::ClanNotice,
             Self::Transfer(_) | Self::Candidates => A::ClanTransfer,
             Self::SymbolUpload(_) => A::SymbolUpload,
             Self::Donate(_) => A::ClanDonate,
@@ -158,6 +163,8 @@ pub(crate) enum ChangeReply {
     },
     Disband,
     Notice,
+    /// CSS-050A: the actor's note changed; it is answered with the new member list only.
+    Note,
     Cloak,
     CloakPurchase(i64),
     /// NQS-022 `clan_tier` (Q-2213): a tier set by an event, maybe with its alliance left and
@@ -293,7 +300,7 @@ impl Planned {
             ChangeReply::Duty(_) => A::ClanDuty,
             ChangeReply::Chief { .. } => A::ClanTransfer,
             ChangeReply::Disband => A::ClanDisband,
-            ChangeReply::Notice => A::ClanNotice,
+            ChangeReply::Notice | ChangeReply::Note => A::ClanNotice,
             ChangeReply::Symbol => A::SymbolUpload,
             ChangeReply::PlayerPoints { donated, .. } => {
                 if donated.is_some() {
@@ -507,33 +514,7 @@ impl ClanService {
             Request::Create(raw) => self.create(state, actor, &raw, utc).map(Some),
             Request::Members => {
                 if actor.session.allow_clan_list(now, settings.list_interval) {
-                    let mut reply = ClanMembers {
-                        max: 0,
-                        members: Vec::new(),
-                    };
-                    if let Some(group) = state.group(id) {
-                        reply.max = settings.member_max(group.record.tier);
-                        let mut members: Vec<_> = group.members.values().collect();
-                        members.sort_by_key(|member| {
-                            (
-                                settings.sort(member.duty),
-                                !state.online.contains_key(&member.character),
-                                member.joined,
-                                member.character,
-                            )
-                        });
-                        reply.members.extend(members.into_iter().take(256).map(|m| {
-                            let peer = state.online.get(&m.character);
-                            cs_proto::ClanMember {
-                                name: m.name.clone(),
-                                duty: m.duty,
-                                online: peer.is_some(),
-                                level: peer.map_or(m.level, |peer| peer.state.borrow().level),
-                                class: peer.map_or(m.class, |peer| peer.party_vitals().class),
-                            }
-                        }));
-                    }
-                    state.send(id, ServerMessage::ClanMembers(reply));
+                    state.send(id, ServerMessage::ClanMembers(member_list(state, settings, id)));
                 }
                 Ok(None)
             }
@@ -984,6 +965,12 @@ impl ClanService {
                 change.clan.notice_setter = Some(id);
                 change.clan.notice_time = Some(utc);
                 ChangeReply::Notice
+            }
+            Request::Note(text) => {
+                let mut member = source.clone();
+                member.note = s.note(&text)?;
+                change.upsert.push(member);
+                ChangeReply::Note
             }
             Request::Transfer(name) => {
                 if !chief {
@@ -1517,6 +1504,13 @@ impl ClanService {
                     }
                 }
             }
+            // CSS-050A: no event; the sender gets the new list whatever the interval of CSS-037,
+            // and the list's interval is left as it was.
+            ChangeReply::Note => {
+                if let Some(id) = id {
+                    state.send(id, ServerMessage::ClanMembers(member_list(state, settings, id)));
+                }
+            }
             ChangeReply::Notice => {
                 state.event(clan, None, event(ClanEventKind::Notice, None, None, None));
                 self.update_info(state, plan, None);
@@ -1699,8 +1693,49 @@ impl Actor<'_> {
             joined: utc,
             donated: 0,
             last_online: utc,
+            note: String::new(),
         }
     }
+}
+
+/// CSS-037: the member list `id` is sent: every member of its clan, ordered by duty `sort`, then
+/// online first, then join time, then character id, with the clan's member maximum; an online
+/// member's level and class are its character's now, an offline member's those it left with.
+/// Q-2425: an offline member carries its last online time and an online member none; every member
+/// carries its note (CSS-050A). A requester without a clan gets `max` 0 and no members.
+fn member_list(state: &State, settings: &Settings, id: CharId) -> ClanMembers {
+    let mut reply = ClanMembers {
+        max: 0,
+        members: Vec::new(),
+    };
+    if let Some(group) = state.group(id) {
+        reply.max = settings.member_max(group.record.tier);
+        let mut members: Vec<_> = group.members.values().collect();
+        members.sort_by_key(|member| {
+            (
+                settings.sort(member.duty),
+                !state.online.contains_key(&member.character),
+                member.joined,
+                member.character,
+            )
+        });
+        reply.members.extend(members.into_iter().take(256).map(|m| {
+            let peer = state.online.get(&m.character);
+            cs_proto::ClanMember {
+                name: m.name.clone(),
+                duty: m.duty,
+                online: peer.is_some(),
+                level: peer.map_or(m.level, |peer| peer.state.borrow().level),
+                class: peer.map_or(m.class, |peer| peer.party_vitals().class),
+                last_online: peer
+                    .is_none()
+                    .then(|| u64::try_from(m.last_online).ok())
+                    .flatten(),
+                note: wire_note(&m.note).unwrap_or_default(),
+            }
+        }));
+    }
+    reply
 }
 
 fn invite_finished(state: &State, invite: &Invite, code: SocialCode) {

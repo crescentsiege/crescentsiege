@@ -33,6 +33,21 @@ pub mod hud;
 pub mod social;
 pub mod world;
 
+/// UIS-035A (Q-2408): every window's bindings the engine reads as a list (HUD, NPC and quest, social, world and
+/// companion windows), by window. Each may be bound to rows of controls by `hud.windows.<window>.rows`.
+pub fn list_bindings() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
+    let mut windows: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+    for (window, binding) in hud::list_bindings()
+        .chain(foundation::list_bindings())
+        .chain(social::list_bindings())
+        .chain(world::list_bindings())
+        .chain(companion::list_bindings())
+    {
+        windows.entry(window).or_default().insert(binding);
+    }
+    windows
+}
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Requirement {
     Required,
@@ -1015,6 +1030,30 @@ Btn_Unblock=''
         assert!(result.missing_required().any(|path| path == "List_Friends"));
     }
 
+    #[test] // UIS-035A (Q-2408): rows of controls stand for a social window's list, whose node is then not needed.
+    fn uis_035a_q2408_friends_rows_replace_the_list_node() {
+        let profile = profile(
+            &[
+                (
+                    "profile/hud.toml",
+                    "windows.friends.rows.List_Friends={rows=[{label='name_0',button='btn_row_0'}],select='img_mark'}",
+                ),
+                ("profile/social.toml", ""),
+            ],
+            "'hud','social'",
+        );
+        let rows = ["name_0", "btn_row_0", "img_mark"];
+        let result = expand(&profile, "friends", 1, &fixture(""), &BTreeMap::new());
+        let missing: Vec<_> = result.missing_required().collect();
+        assert!(!missing.contains(&"List_Friends"), "{missing:?}");
+        assert!(rows.iter().all(|path| missing.contains(path)), "{missing:?}");
+        let children = fixture_control("name_0", "text")
+            + &fixture_control("btn_row_0", "button")
+            + &fixture_control("img_mark", "image");
+        let result = expand(&profile, "friends", 1, &fixture(&children), &BTreeMap::new());
+        assert!(rows.iter().all(|path| resolved_path(&result, path).is_some()));
+    }
+
     #[test]
     fn name_change_result_cancel_is_optional() {
         let profile = profile(&[], "");
@@ -1610,6 +1649,88 @@ rect=[0,0,10,10]
                 .iter()
                 .any(|entry| entry.path.ends_with("btn_kind_3"))
         );
+    }
+
+    /// HLP-071 (Q-2411): `hlp.world_map.note_kinds` holds at most 32 rows.
+    #[test]
+    fn hlp_071_note_kinds_accept_32_rows_and_refuse_33() {
+        use crate::engine::{engine_tables, profile_schema};
+        let load = |rows: u32| {
+            let kinds = (0..rows)
+                .map(|kind| {
+                    format!(
+                        "{{kind={kind},image='tex/fixture.ktx2',size=16,button='grp_note_edit/btn_{kind}'}}"
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let source = MemorySource::new()
+                .with(
+                    crate::MANIFEST_ID,
+                    "name='ui-fixture'\nversion='1.0.0'\nprofile_api='3.0'\n[parts]\nvalues=['helper_ui','hud']",
+                )
+                .with(
+                    "profile/ui/helper.toml",
+                    format!("[hlp.world_map]\nnote_kinds=[{kinds}]\n"),
+                )
+                .with("profile/hud.toml", "");
+            Profile::load(&source, &profile_schema().unwrap(), &engine_tables().unwrap())
+        };
+        match load(32) {
+            Ok(profile) => assert_eq!(profile.list("hlp.world_map.note_kinds").map(<[_]>::len), Some(32)),
+            Err(error) => panic!("32 kinds refused: {error}"),
+        }
+        assert!(load(33).is_err(), "33 kinds accepted");
+    }
+
+    /// HLP-073A (Q-2411): `btn_kind` and `grp_kind` may be missing without a fault only when the profile lists kinds
+    /// and every kind's button lies inside `grp_note_edit`; with one kind left in the popup, or with no kinds, both
+    /// are required as before.
+    #[test]
+    fn hlp_073a_kind_popup_and_toggle_may_be_missing_only_with_every_kind_button_in_the_editor() {
+        let root = fixture(
+            r#"
+[[root.children]]
+id='grp_note_edit'
+kind='window'
+rect=[0,0,50,50]
+[[root.children.children]]
+id='btn_memo'
+kind='button'
+rect=[0,0,10,10]
+[[root.children.children]]
+id='btn_flag'
+kind='button'
+rect=[10,0,20,10]
+"#,
+        );
+        let report = |kinds: &str| {
+            let file = format!("[hlp.world_map]\nnote_kinds=[{kinds}]\n");
+            let profile = profile(
+                &[
+                    ("profile/ui/helper.toml", file.as_str()),
+                    ("profile/hud.toml", ""),
+                ],
+                "'helper_ui','hud'",
+            );
+            let result = expand(&profile, "world_map", 1, &root, &BTreeMap::new());
+            let missing: Vec<_> = result
+                .missing_required()
+                .filter(|path| matches!(*path, "grp_note_edit/btn_kind" | "grp_kind"))
+                .map(str::to_owned)
+                .collect();
+            (
+                missing,
+                resolved_path(&result, "grp_note_edit/btn_flag").is_some(),
+            )
+        };
+        let memo = "{kind=0,image='tex/fixture.ktx2',size=16,button='grp_note_edit/btn_memo'}";
+        let flag = "{kind=5,image='tex/fixture.ktx2',size=16,button='grp_note_edit/btn_flag'}";
+        let popup = "{kind=1,image='tex/fixture.ktx2',size=16,button='btn_kind_1'}";
+        let both = ["grp_note_edit/btn_kind", "grp_kind"];
+        assert_eq!(report(&format!("{memo},{flag}")), (vec![], true));
+        assert_eq!(report(&format!("{memo},{flag},{popup}")).0, both);
+        assert_eq!(report("").0, both);
     }
 
     #[test]

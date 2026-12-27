@@ -532,6 +532,8 @@ impl Wars {
     /// WAR-103: pays the entry fee (and a castle warp's charge) once every check of the zone change
     /// has passed (Q-2398: after the familiar's dismissal is recorded). The fee is checked again
     /// under the castle writer: money no longer enough by then refuses `not_enough_money`.
+    /// ISV-110 (Q-2417): in the same write as the payment, each castle's fee has its own `war`
+    /// row, from the character to the castle, and a warp's charge its `fee` row.
     pub(crate) async fn pay_castle_entry(
         &self,
         storage: &cs_storage::StorageHandle,
@@ -552,24 +554,20 @@ impl Wars {
             return Ok(None);
         }
         let balance = entry_balance(character.state.money, warp_charge, &fees)?;
+        let now = self.wall_time();
+        let charge = warp_charge.filter(|&charge| charge != 0).map(|charge| {
+            crate::inventory::log(character, cs_storage::ItemLogKind::Fee, None, charge, false, now)
+        });
+        let entry = fees.iter().map(|(fee, castle)| cs_storage::ItemLogEntry {
+            to: Some(cs_storage::ItemParty::Castle(castle.id)),
+            ..crate::inventory::log(character, cs_storage::ItemLogKind::War, None, *fee, false, now)
+        });
+        let item_log = charge.into_iter().chain(entry).collect();
         let rows: Vec<_> = fees.into_iter().map(|(_, row)| row).collect();
         let commit = CastleCommit {
             world: character.world,
             castles: rows.clone(),
-            item_log: warp_charge
-                .filter(|&charge| charge != 0)
-                .map(|charge| {
-                    crate::inventory::log(
-                        character,
-                        cs_storage::ItemLogKind::Fee,
-                        None,
-                        charge,
-                        false,
-                        self.wall_time(),
-                    )
-                })
-                .into_iter()
-                .collect(),
+            item_log,
             money: Some(cs_storage::castles::MoneyChange {
                 character: character.id,
                 revision: character.state.item_revision,

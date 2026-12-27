@@ -359,6 +359,7 @@ fn stored_page(session: &Session<'_>, row: &Ranking) -> [RankingPage; 2] {
             .map(|entry| OwnRank {
                 place: entry.place,
                 score: entry.score,
+                change: entry.change,
             });
         RankingPage {
             ranking: row.id,
@@ -656,13 +657,20 @@ async fn verify_page(
         } else {
             bot
         };
-        let expected = scores
-            .iter()
-            .position(|&(entry, _, _)| entry == name)
-            .map(|i| OwnRank {
-                place: (i + 1).try_into().unwrap(),
+        let expected = scores.iter().position(|&(entry, _, _)| entry == name).map(|i| {
+            let place: u32 = (i + 1).try_into().unwrap();
+            // CSS-091 (Q-2432): the own place carries its change as the entries do.
+            let change = prior[0]
+                .entries
+                .iter()
+                .find(|entry| entry.name == name)
+                .map_or(0, |entry| entry.place as i32 - place as i32);
+            OwnRank {
+                place,
                 score: scores[i].1,
-            });
+                change,
+            }
+        });
         ranked |= expected.is_some();
         assert_eq!(page.own, expected, "ranking {} own place for {bot}", row.id);
     }

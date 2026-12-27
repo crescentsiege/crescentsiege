@@ -222,8 +222,9 @@ impl Chat {
     }
 
     pub(crate) fn set_party_available(&mut self, available: bool) {
-        // Leaving a party moves the selection off the party channel. A party channel selected by its button while
-        // outside a party (NQP-069, Q-1885) stays selected through later updates that find no party either.
+        // Leaving a party moves the selection off a channel whose `requires` needs one (Q-2439). Such a channel
+        // selected by its button while outside a party (NQP-069, Q-1885) stays selected through later updates that
+        // find no party either.
         let left = self.in_party && !available;
         self.in_party = available;
         if left
@@ -239,16 +240,29 @@ impl Chat {
         self.clan_alt = alternate;
     }
 
+    /// HUD-100, HUD-115 (Q-2439): whether channel `channel` can be used now. Only its row's `requires` decides, never
+    /// its name or its `send`: a row without one is sent on, and the server answers. A party mark (`party`,
+    /// `in_party`) holds while the player is in a party; any other mark is tested on the player's state when a line
+    /// is sent ([`Chat::send`]).
     fn available(&self, channel: usize) -> bool {
-        self.in_party
-            || self
-                .channels
-                .get(channel)
-                .is_some_and(|row| row.name != "party" && row.send != Some(ChatProtocolChannel::Party))
+        self.channels
+            .get(channel)
+            .is_some_and(|row| match row.requires.as_deref() {
+                Some("party" | "in_party" | "me:in_party") => self.in_party,
+                _ => true,
+            })
     }
 
+    /// Whether a line of `channel` is shown and the channel can send now: its filter is on and the channel is usable.
     fn shown(&self, channel: usize) -> bool {
-        self.available(channel) && self.shown.get(channel) == Some(&true)
+        self.available(channel) && self.filter_shown(channel)
+    }
+
+    /// HUD-114: the channel's filter state alone. It starts at the row's `shown` and its `filter_toggle` flips it for
+    /// every channel, also the party channel outside a party; `requires` and party membership limit only sending
+    /// (HUD-100, HUD-115).
+    fn filter_shown(&self, channel: usize) -> bool {
+        self.shown.get(channel) == Some(&true)
     }
 
     pub(crate) fn channel(&self, name: &str) -> Option<usize> {
@@ -935,6 +949,41 @@ mod tests {
         };
         assert!(chat.send(say, false, "different", gm).is_some());
         assert!(chat.send(say, false, "echo", player()).is_none());
+    }
+
+    /// HUD-100, HUD-115 (Q-2439): only a channel's `requires` blocks it, never its name or its `send`. Outside a
+    /// party, a party row with `requires = 'party'` sends nothing, while one without it is sent and left to the
+    /// server's answer; in a party both send.
+    #[test]
+    fn hud_115_q_2439_only_its_requires_blocks_a_channel() {
+        let in_party = Player {
+            party: true,
+            in_party: true,
+            ..player()
+        };
+        for (requires, sent_outside) in [(",requires='party'", false), ("", true)] {
+            let profile = fixture(&format!(
+                "chat.channels=[{{name='say',send='say'}},{{name='party',send='party'{requires}}}]"
+            ));
+            let mut chat = Chat::new(&profile);
+            let party = chat.channel("party").unwrap();
+            let sent = |intent: Option<Intent>| {
+                matches!(
+                    intent,
+                    Some(Intent::Send(ClientMessage::ChatSend {
+                        channel: Wire::Party,
+                        ..
+                    }))
+                )
+            };
+            assert_eq!(
+                sent(chat.send(party, false, "outside", player())),
+                sent_outside,
+                "{requires:?}"
+            );
+            chat.set_party_available(true);
+            assert!(sent(chat.send(party, false, "inside", in_party)), "{requires:?}");
+        }
     }
 
     #[test]

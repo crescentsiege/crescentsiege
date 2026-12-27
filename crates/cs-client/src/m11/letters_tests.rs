@@ -414,6 +414,8 @@ fn t_csc_135_send_tab_sets_entry_limits_and_merges_addresses() {
                 level: 1,
                 class: 1,
                 online: true,
+                last_online: None,
+                note: String::new(),
             })
             .collect(),
     }));

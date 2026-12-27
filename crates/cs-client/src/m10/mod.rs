@@ -134,6 +134,13 @@ impl Windows {
                 ui.create(name, nation)
             };
             if let Some(id) = id {
+                // UIS-023 with WKC-050: an `event_strip_<style>` entry's own window never holds an item; the strip
+                // shows each item in a window of its own made from the layout. So a restore of an explicit
+                // `ui.hide_all.restore` list naming the style (as closing the world map does, HLP-068) shows only
+                // the items in use, never this empty window at its unplaced position.
+                if name.starts_with(STRIP_PREFIX) {
+                    ui.set_restore_eligible(id, false);
+                }
                 self.ids.insert(name.to_owned(), id);
                 if existing.is_none() {
                     created.push(id);

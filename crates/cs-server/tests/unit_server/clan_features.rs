@@ -1179,6 +1179,56 @@ every=0
     f.world.harness.shutdown().await.unwrap();
 }
 
+/// CSS-091, CSS-093 (Q-2432): `RankingPage.own` carries the requester's `change` as its entry
+/// does: after a second computation a character that moved up from 2 to 1 sees +1, the one it
+/// passed -1, and a character first ranked by that computation 0.
+#[tokio::test]
+async fn css_093_q2432_the_own_place_carries_its_change() {
+    let _timed = Timed::start("css_093_own_change");
+    let content = social("[rankings]\nrequest_interval=0").file(
+        "tables/rankings.toml",
+        "[[row]]\nid=1\nsubject='character'\nscore='level'\ntiebreak='experience'\nmin_score=3\nevery=0\n",
+    );
+    let f = Social::launch(
+        content,
+        &[
+            ("Alice", 1, 1),
+            ("Bobby", 1, 1),
+            ("Carol", 1, 1),
+            ("Darryl", 1, 1),
+        ],
+        |db, ids| {
+            seed_gm(db, "Darryl", GmLevel::GameMaster);
+            seed_state(db, ids[1], |state| state.experience = 5);
+            seed_state(db, ids[2], |state| state.level = 2);
+        },
+    )
+    .await;
+    let (mut d, _) = f.enter(3).await;
+    compute(&mut d, 1).await;
+    let (mut b, _) = f.enter(1).await;
+    let own = |page: cs_bot::proto::RankingPage| page.own.map(|own| (own.place, own.change));
+    assert_eq!(own(ranking(&f, &mut b, 1, 0, 0).await), Some((1, 0)));
+    // Alice passes Bobby and Carol is ranked for the first time, both while offline.
+    for (index, level, experience) in [(0, 3, 10), (2, 3, 1)] {
+        let mut state = f.saved(f.ids[index]).await;
+        state.level = level;
+        state.experience = experience;
+        f.storage()
+            .save_character_state(f.ids[index], state)
+            .unwrap()
+            .await
+            .unwrap();
+    }
+    compute(&mut d, 1).await;
+    assert_eq!(own(ranking(&f, &mut b, 1, 0, 0).await), Some((2, -1)));
+    let (mut a, _) = f.enter(0).await;
+    assert_eq!(own(ranking(&f, &mut a, 1, 0, 0).await), Some((1, 1)));
+    let (mut c, _) = f.enter(2).await;
+    assert_eq!(own(ranking(&f, &mut c, 1, 0, 0).await), Some((3, 0)));
+    f.world.harness.shutdown().await.unwrap();
+}
+
 /// CSS-065, CSS-092 (T-CSS-12): a clan ranking with `sets_clan_ranking` stores places up to
 /// `clan_places` as the clans' ranking places (others 0), and the members' tags carry them.
 #[tokio::test]

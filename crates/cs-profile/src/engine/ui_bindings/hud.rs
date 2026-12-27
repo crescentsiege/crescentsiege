@@ -128,6 +128,36 @@ pub fn expected_kind(canonical: &str) -> Kind {
     }
 }
 
+/// UIS-035A (Q-2408): the controls a list made of rows names, with the kind each must have: every row's label (a
+/// text), button and group, and the selection image.
+pub fn row_list_controls(rows: &hud::ListRows) -> impl Iterator<Item = (&str, Kind)> {
+    rows.rows
+        .iter()
+        .flat_map(|row| {
+            [
+                Some((row.label.as_str(), Kind::Text)),
+                row.button.as_deref().map(|path| (path, Kind::Button)),
+                row.group.as_deref().map(|path| (path, Kind::Window)),
+            ]
+        })
+        .chain([rows.select.as_deref().map(|path| (path, Kind::Image))])
+        .flatten()
+        .filter(|(path, _)| !path.is_empty())
+}
+
+/// UIS-035A (Q-2408): each HUD window's bindings read as a list, by window.
+pub(super) fn list_bindings() -> impl Iterator<Item = (&'static str, &'static str)> {
+    WindowRole::ALL
+        .iter()
+        .filter(|role| role.skill_window().is_none() && **role != WindowRole::ExitMenu)
+        .flat_map(|role| {
+            role.canonical_ids()
+                .iter()
+                .filter(|path| expected_kind(path) == Kind::List)
+                .map(move |path| (role.name(), *path))
+        })
+}
+
 pub fn expand<T: Tree>(tree: &T, profile: &Profile, role: WindowRole) -> Expanded<T::Id> {
     expand_for_nation(tree, profile, role, default_nation(profile))
 }
@@ -215,6 +245,19 @@ pub fn expand_for_nation<T: Tree>(
             }
         }
         _ => {}
+    }
+    // UIS-035A (Q-2408): a list bound to rows of controls needs those controls instead of its list node.
+    for list in hud::ROW_LISTS
+        .iter()
+        .filter(|(window, _)| *window == role.name())
+        .flat_map(|(_, lists)| lists.iter())
+    {
+        if let Some(rows) = hud::list_rows(profile, role.name(), list) {
+            entries.remove(*list);
+            for (path, kind) in row_list_controls(&rows) {
+                entries.insert(path.to_owned(), (kind, Required));
+            }
+        }
     }
     let variants: &[_] = if role == WindowRole::TaskBar {
         &[Some(VARIANTS[0]), Some(VARIANTS[1])]

@@ -116,6 +116,8 @@ pub enum ItemParty {
     Storage(StorageOwner),
     SalePost(u64),
     Letter(u64),
+    // A castle (specs/4A), by its id: the entry fee's `war` row goes to it (WAR-103, Q-2417).
+    Castle(u8),
     Discarded,
 }
 

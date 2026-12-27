@@ -4865,6 +4865,141 @@ fn q2319_a_skill_pressed_during_the_bow_cast_is_queued_and_fires_when_it_ends() 
     assert_eq!(casts(&log), [request(1, 3, None)]);
 }
 
+/// SKC-051, SKS-039 (Q-2435): the bow's first shot. R sends `AttackStart` on the frame that takes the key, and the
+/// server starts the automatic cast of the `skills.auto_attack` row's skill 17 while it handles that message; the
+/// client starts the shot's prepare stage (its draw and the cast's lock) on the frame that receives the
+/// `SkillCastStart`, waiting for nothing else: at the latest the frame after the press's.
+#[test]
+fn skc_051_q_2435_the_bow_shots_draw_starts_on_the_frame_after_the_press() {
+    let start = ServerMessage::SkillCastStart {
+        caster: OWN,
+        cast: 50,
+        skill: 17,
+        target: Some(OTHER),
+        point: None,
+        cast_time: 1.35,
+        seq: None,
+    };
+    let script = WorldScript::new(OWN)
+        .at(0, target_spawn(OTHER, EntityKind::Monster, 0.0, 5.0, 2, 0))
+        .at(0, target_equipment(&[(9, 500)]))
+        .on_send(ClientMessage::AttackStart { target: OTHER }, [(0, start)]);
+    let source = source("auto_attack=[{classes=[1], weapon_kinds=[7], hand='left', skill=17}]");
+    let (mut front, mut clock, log) = movement_session_from(script, &source, |content| {
+        npc_templates(content);
+        targeting_items(content);
+        content.tables.insert(
+            "skills".into(),
+            table("skills", vec![row(17).with("cast_time", 1.35)]),
+        );
+    });
+    step_player(&mut front, &mut clock);
+    let mut picks = PickFixture::default();
+    press_target(&mut front, &mut clock, &mut picks, KeyCode::KeyZ);
+    let sent = log.messages().len();
+    press_target(&mut front, &mut clock, &mut picks, KeyCode::KeyR);
+    assert!(front.world_auto_attack());
+    assert!(
+        sent_since(&log, sent).contains(&ClientMessage::AttackStart { target: OTHER }),
+        "AttackStart goes out on the press's frame"
+    );
+    let mut frames = 0;
+    while !locked(&front) {
+        target_step(&mut front, &mut clock, &mut picks);
+        frames += 1;
+        assert!(
+            frames <= 1,
+            "the shot's draw did not start on the frame after the press"
+        );
+    }
+}
+
+/// INP-063, SKC-043, SKS-039 (Q-2441): the client tests the automatic shot's line of sight as a pressed skill's. With
+/// a wall between the player and the target, R switches auto-attack on, holds `AttackStart` back and prints SKC-043's
+/// line once. The wall goes 0.5 s later, but nothing is sent before the next try, an interval (0.5 s cast time +
+/// 0.5 s `auto_attack_gap`) after the first; that try finds the way free and sends `AttackStart`. A wall coming back
+/// while it is in force sends `AttackStop` at once without a line, auto-attack staying on, and the next try, an
+/// interval later, prints the line again.
+#[test]
+fn inp_063_q_2441_a_blocked_automatic_shot_holds_attack_start_and_tries_once_per_interval() {
+    let script = WorldScript::new(OWN)
+        .at(0, target_spawn(OTHER, EntityKind::Monster, 0.0, 5.0, 2, 0))
+        .at(0, target_equipment(&[(9, 500)]));
+    let source =
+        source("auto_attack_gap=0.5\nauto_attack=[{classes=[1], weapon_kinds=[7], hand='left', skill=17}]");
+    let (mut front, mut clock, log) = movement_session_from(script, &source, |content| {
+        npc_templates(content);
+        targeting_items(content);
+        content.tables.insert(
+            "skills".into(),
+            table("skills", vec![row(17).with("cast_time", 0.5)]),
+        );
+    });
+    let count = |log: &Recording, stop: bool| {
+        sent_since(log, 0)
+            .iter()
+            .filter(|message| {
+                if stop {
+                    matches!(message, ClientMessage::AttackStop)
+                } else {
+                    matches!(message, ClientMessage::AttackStart { .. })
+                }
+            })
+            .count()
+    };
+    step_player(&mut front, &mut clock);
+    let mut picks = PickFixture::default();
+    press_target(&mut front, &mut clock, &mut picks, KeyCode::KeyZ);
+    picks.object_at(80, 0.5);
+    key(&mut front, KeyCode::KeyR, true);
+    target_step(&mut front, &mut clock, &mut picks);
+    key(&mut front, KeyCode::KeyR, false);
+    let switched = front.front_time().now;
+    assert!(front.world_auto_attack());
+    assert_eq!(count(&log, false), 0, "held back at the switch-on");
+    assert_eq!(lines_reading(&front, "Sight Fixture"), 1);
+    while front.front_time().now - switched < 0.95 {
+        if front.front_time().now - switched >= 0.5 {
+            picks.object = None;
+        }
+        target_step(&mut front, &mut clock, &mut picks);
+        assert_eq!(
+            count(&log, false),
+            0,
+            "{:.2} s in",
+            front.front_time().now - switched
+        );
+    }
+    assert_eq!(lines_reading(&front, "Sight Fixture"), 1, "one line per try");
+    while front.front_time().now - switched < 1.05 {
+        target_step(&mut front, &mut clock, &mut picks);
+    }
+    assert_eq!(count(&log, false), 1, "the try at 1 s finds the way free");
+    picks.object_at(80, 0.5);
+    target_step(&mut front, &mut clock, &mut picks);
+    let blocked = front.front_time().now;
+    assert_eq!(
+        count(&log, true),
+        1,
+        "the way blocked while in force: AttackStop at once"
+    );
+    assert!(front.world_auto_attack(), "auto-attack stays on");
+    assert_eq!(lines_reading(&front, "Sight Fixture"), 1, "no line for the stop");
+    while front.front_time().now - blocked < 0.95 {
+        target_step(&mut front, &mut clock, &mut picks);
+    }
+    assert_eq!(lines_reading(&front, "Sight Fixture"), 1);
+    while front.front_time().now - blocked < 1.05 {
+        target_step(&mut front, &mut clock, &mut picks);
+    }
+    assert_eq!(
+        lines_reading(&front, "Sight Fixture"),
+        2,
+        "the next try, an interval later"
+    );
+    assert_eq!(count(&log, false), 1);
+}
+
 /// T-SKC-06 (SKC-057, SKC-056, SKS-041; Q-2384): under `busy_through_action`, R switching auto-attack off before the
 /// fire of the bow's automatic shot fails it as any own cast with a cast time: the server's cast of the
 /// `skills.auto_attack` row's skill 17 (0.5 s) starts after `AttackStart`; R pressed again while it holds the lock
@@ -7895,6 +8030,90 @@ fn skc_051_a_stretched_cast_action_ends_at_the_end_of_the_cast_time() {
             break;
         }
     }
+}
+
+/// SKC-057, SKC-051 (Q-2442): a cast with a cast time locks the selection from its start to the end of its stretched
+/// `cast_action`, `blend_time` + the cast time after the start, and no longer. Skill 1 takes 1 s; its `prepare` clip
+/// opens with a 0.3 s blend, so the action ends 1.3 s in. It fires at 1 s, where its 3 s `release` clip replaces the
+/// action and plays on to 4 s: Z (select the nearest enemy) is refused a few frames before 1.3 s and selects a few
+/// frames after it, the release still playing. Frames of 0.03 s.
+#[test]
+fn skc_057_q_2442_a_cast_locks_the_selection_to_the_end_of_its_stretched_action_only() {
+    let script = world().on_send(
+        request(1, 1, Some(OTHER)),
+        [
+            (0, start(OWN, 8, 1, Some(1), 1.0)),
+            (34, fire(OWN, 8, 1, Some(1), 0.0)),
+        ],
+    );
+    let source = source("busy_through_action=true");
+    let (mut front, mut clock, _) = movement_session_at_step(script, &source, "0.03", |content| {
+        npc_templates(content);
+        content.tables.insert(
+            "skills".into(),
+            table(
+                "skills",
+                vec![
+                    row(1)
+                        .with("cast_time", 1.0)
+                        .with("cast_action", "prepare")
+                        .with("release_action", "release"),
+                ],
+            ),
+        );
+    });
+    let mut prepare = Clip::new("prepare", 100.0, 145.0);
+    prepare.blend_time = 0.3;
+    let release = Clip::new("release", 200.0, 290.0);
+    let clips = ClipTable::new(vec![Clip::new("idle", 0.0, 1.0), prepare, release]).unwrap();
+    let (skeleton, timeline) = fixture_rig();
+    let layers = Layers::default();
+    step_player(&mut front, &mut clock);
+    attach(&mut front, OWN, &clips);
+    let mut actor = [(
+        OWN,
+        Animation::new(&skeleton, &timeline, &clips, 0, &layers, SpeedLimits::default()).unwrap(),
+    )];
+    for _ in 0..4 {
+        animate_step(&mut front, &mut clock, &mut actor);
+    }
+    front.request_cast(1, Some(OTHER));
+    animate_step(&mut front, &mut clock, &mut actor);
+    let started = front.front_time().now;
+    let (end, step) = (0.3 + 1.0, 0.03);
+    while front.front_time().now - started < end - 3.0 * step {
+        animate_step(&mut front, &mut clock, &mut actor);
+        assert!(locked(&front), "{:.2} s in", front.front_time().now - started);
+    }
+    key(&mut front, KeyCode::KeyZ, true);
+    animate_step(&mut front, &mut clock, &mut actor);
+    key(&mut front, KeyCode::KeyZ, false);
+    assert!(
+        front.world_target().is_none(),
+        "selected {:.2} s in",
+        front.front_time().now - started
+    );
+    while front.front_time().now - started < end + step {
+        animate_step(&mut front, &mut clock, &mut actor);
+    }
+    assert!(
+        !locked(&front),
+        "still locked {:.2} s in",
+        front.front_time().now - started
+    );
+    assert_eq!(
+        own_overlay(&front).as_deref(),
+        Some("release"),
+        "the release plays on"
+    );
+    key(&mut front, KeyCode::KeyZ, true);
+    animate_step(&mut front, &mut clock, &mut actor);
+    key(&mut front, KeyCode::KeyZ, false);
+    assert!(
+        front.world_target().is_some(),
+        "refused {:.2} s in",
+        front.front_time().now - started
+    );
 }
 
 /// The skills of the SKC-044 and INP-066 aiming tests: 2 aimed at the ground (range 40, radius 3, `target_effect` 5), 3 a

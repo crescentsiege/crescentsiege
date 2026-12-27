@@ -265,7 +265,7 @@ fn payout(character: CharId, money: u64) -> WarPayout {
 /// schedule, roster and ordered applicants (a later commit replaces the applicants); a payment or
 /// collection writes the payer's purse against its revision (and may move the payer) or the whole
 /// commit fails; refund letters reach existing characters only; a clan change, a cloak purchase,
-/// a payout and the item log go in the same transaction.
+/// a payout and the item log go in the same transaction; a row may name a castle (Q-2417).
 #[test]
 fn war_101_105_castles_store_their_state_and_commit_payments_refunds_and_cloaks_atomically() {
     let (db, _) = store();
@@ -287,6 +287,7 @@ fn war_101_105_castles_store_their_state_and_commit_payments_refunds_and_cloaks_
                 joined: NOW,
                 donated: 0,
                 last_online: NOW,
+                note: String::new(),
             },
             payment: None,
         })),
@@ -380,19 +381,34 @@ fn war_101_105_castles_store_their_state_and_commit_payments_refunds_and_cloaks_
             points: 50,
             time: NOW,
         }),
-        item_log: vec![ItemLogEntry {
-            time: NOW,
-            kind: ItemLogKind::War,
-            item: None,
-            related_serial: None,
-            from: Some(ItemParty::Npc(4)),
-            to: Some(ItemParty::Character {
-                id: chief,
-                name: "Lord".into(),
-            }),
-            zone: 5,
-            money: 120,
-        }],
+        item_log: vec![
+            ItemLogEntry {
+                time: NOW,
+                kind: ItemLogKind::War,
+                item: None,
+                related_serial: None,
+                from: Some(ItemParty::Npc(4)),
+                to: Some(ItemParty::Character {
+                    id: chief,
+                    name: "Lord".into(),
+                }),
+                zone: 5,
+                money: 120,
+            },
+            ItemLogEntry {
+                time: NOW,
+                kind: ItemLogKind::War,
+                item: None,
+                related_serial: None,
+                from: Some(ItemParty::Character {
+                    id: chief,
+                    name: "Lord".into(),
+                }),
+                to: Some(ItemParty::Castle(1)),
+                zone: 5,
+                money: 30,
+            },
+        ],
     })
     .unwrap();
     assert_eq!(db.castles(WORLD).unwrap()[0], changed);
@@ -408,7 +424,11 @@ fn war_101_105_castles_store_their_state_and_commit_payments_refunds_and_cloaks_
     assert_eq!(number(&db, "SELECT cloak FROM clans"), 3);
     assert_eq!(
         item_log(&db),
-        [("war".to_owned(), None, Some("npc:4".to_owned()), None, 120)]
+        [
+            ("war".to_owned(), None, Some("npc:4".to_owned()), None, 120),
+            // WAR-103 (Q-2417): an entry fee's row goes to the castle.
+            ("war".to_owned(), None, None, Some("castle:1".to_owned()), 30),
+        ]
     );
 }
 

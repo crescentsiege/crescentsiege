@@ -17,6 +17,7 @@ pub(crate) fn validate(profile: &Profile, complete: bool, problems: &mut Vec<Pro
     let at = Check::root("profile/ui/quests_party.toml");
     check_nation_ids(profile, complete, problems, &at);
     check_window_tables(profile, problems, &at);
+    check_viewer_sections(profile, problems, &at);
     let faq = profile
         .get("nqp.helper.faq_view")
         .filter(|value| matches!(value, V::Record(_)));
@@ -379,6 +380,36 @@ fn check_war_code_bindings(at: &Check<'_>, entry: &V, problems: &mut Vec<Problem
                 "required when the result is displayed",
             ),
         );
+    }
+}
+
+/// NQP-044A (Q-2409): the viewer's sections name a heading and groups by control paths, the requirements' heading
+/// (where the stack starts) not empty, and no group twice.
+fn check_viewer_sections(profile: &Profile, problems: &mut Vec<Problem>, at: &Check<'_>) {
+    let Some(sections) = crate::engine::ui_bindings::foundation::viewer_sections(profile) else {
+        return;
+    };
+    let at = at.at("nqp.viewer.sections");
+    let valid = |path: &str| crate::engine::front::valid_control_path(path) && path.split('/').count() <= 16;
+    let mut groups = BTreeSet::new();
+    for (name, section) in [("needs", &sections.needs), ("rewards", &sections.rewards)] {
+        let at = at.at(name);
+        push(
+            problems,
+            at.at("heading").require(
+                valid(&section.heading) && (name != "needs" || !section.heading.is_empty()),
+                "invalid control path",
+            ),
+        );
+        for (index, group) in section.groups.iter().enumerate() {
+            push(
+                problems,
+                at.at("groups").at(index).require(
+                    valid(group) && !group.is_empty() && groups.insert(group.as_str()),
+                    "invalid or repeated control path",
+                ),
+            );
+        }
     }
 }
 

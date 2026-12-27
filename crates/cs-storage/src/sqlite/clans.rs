@@ -72,6 +72,7 @@ fn member_row(row: &Row<'_>) -> rusqlite::Result<Member> {
         joined: row.get(6)?,
         donated: amount(row, 7)?,
         last_online: row.get(8)?,
+        note: row.get(9)?,
     })
 }
 
@@ -87,7 +88,7 @@ fn load(conn: &Connection, world: WorldId) -> Result<Response, StorageError> {
         .map_err(map_sqlite_err)?;
     let members = conn
         .prepare(
-            "SELECT m.character, m.clan, p.name, p.level, p.class, m.duty, m.joined, m.donated, m.last_online
+            "SELECT m.character, m.clan, p.name, p.level, p.class, m.duty, m.joined, m.donated, m.last_online, m.note
          FROM clan_members m JOIN clans c ON c.id = m.clan JOIN characters p ON p.id = m.character
          WHERE c.world = ? AND c.disbanded IS NULL",
         )
@@ -242,12 +243,12 @@ fn end_conflict(tx: &Transaction<'_>, end: &ConflictEnd) -> Result<bool, Storage
 fn upsert(conn: &Connection, clan: u32, member: &Member) -> Result<(), StorageError> {
     let rows = conn
         .execute(
-            "INSERT INTO clan_members (character, clan, duty, joined, donated, last_online)
-         SELECT p.id, c.id, ?3, ?4, ?5, ?6 FROM characters p JOIN clans c
+            "INSERT INTO clan_members (character, clan, duty, joined, donated, last_online, note)
+         SELECT p.id, c.id, ?3, ?4, ?5, ?6, ?7 FROM characters p JOIN clans c
            ON p.world = c.world AND p.nation = c.nation
          WHERE p.id = ?1 AND c.id = ?2 AND p.deleted_at IS NULL AND c.disbanded IS NULL
          ON CONFLICT (character) DO UPDATE SET duty = excluded.duty, donated = excluded.donated,
-            last_online = max(clan_members.last_online, excluded.last_online)
+            last_online = max(clan_members.last_online, excluded.last_online), note = excluded.note
          WHERE clan_members.clan = excluded.clan",
             params![
                 i64_from_u64(member.character.0, "clan field")?,
@@ -255,7 +256,8 @@ fn upsert(conn: &Connection, clan: u32, member: &Member) -> Result<(), StorageEr
                 member.duty,
                 member.joined,
                 member.donated.to_be_bytes(),
-                member.last_online
+                member.last_online,
+                member.note
             ],
         )
         .map_err(map_sqlite_err)?;
@@ -559,7 +561,7 @@ fn restore(tx: &Transaction<'_>, request: &Request) -> Result<Response, StorageE
     let raw_chief = i64_from_u64(chief.0, "chief")?;
     let member = tx
         .query_row(
-            "SELECT id, ?, name, level, class, ?, ?, X'0000000000000000', ?
+            "SELECT id, ?, name, level, class, ?, ?, X'0000000000000000', ?, ''
          FROM characters WHERE id = ? AND world = ? AND nation = ? AND deleted_at IS NULL",
             params![id, duty, now, now, raw_chief, world, clan.nation],
             member_row,

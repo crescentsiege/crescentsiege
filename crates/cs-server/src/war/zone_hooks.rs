@@ -138,11 +138,15 @@ impl Zone {
         self.simulation.wars.character_rule_view(character, view)
     }
 
+    /// A zone change the war rules admit (WAR-020); `entry`, the caller's, says whether it pays
+    /// the castle entry fee: a walked-into warp area does, a return to town, a skill's landing
+    /// and a replay's arrival do not (WAR-103, Q-2410).
     pub(super) async fn transfer_with_war_admission(
         &mut self,
         entity: EntityId,
         destination: Placement,
         reply: Option<super::PlacementReply>,
+        entry: super::ZoneEntry,
     ) -> Result<(), ZoneError> {
         let player = self.residents.get(&entity).ok_or(ZoneError::Missing)?;
         let place = self.war_reserve(player, destination.zone).map_err(|refusal| {
@@ -153,7 +157,7 @@ impl Zone {
             entity,
             destination,
             EntityDespawnReason::Zone,
-            super::ZoneEntry::Paid,
+            entry,
             reply,
             place,
         )
@@ -161,7 +165,7 @@ impl Zone {
     }
 
     pub(super) async fn finish_event_placements(&mut self) {
-        self.finish_castle_warps().await;
+        self.finish_queued_warps().await;
         for (entity, destination, place) in std::mem::take(&mut self.event_placements) {
             if let Err(error) = self.place_from_event(entity, destination, place).await {
                 tracing::warn!(entity, %error, "committed event placement became unavailable");
@@ -179,7 +183,9 @@ impl Zone {
             return Err(ZoneError::Missing);
         }
         if destination.zone == self.map.server.id {
-            return self.place_arrival(entity, destination, None).await;
+            return self
+                .place_arrival(entity, destination, None, super::ZoneEntry::Free)
+                .await;
         }
         if !self
             .simulation
@@ -188,12 +194,12 @@ impl Zone {
         {
             return Err(ZoneError::Placement);
         }
-        // WAR-103 (Q-2398): a script's placement is the character's own entry and pays the fee.
+        // WAR-103 (Q-2410): a script's placement is no warp and pays no fee.
         self.transfer_admitted(
             entity,
             destination,
             EntityDespawnReason::Zone,
-            super::ZoneEntry::Paid,
+            super::ZoneEntry::Free,
             None,
             place,
         )

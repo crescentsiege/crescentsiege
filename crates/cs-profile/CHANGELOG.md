@@ -4,6 +4,19 @@ Format and public-interface changes (ARCH-012).
 
 ## Unreleased
 
+- Profile API 3.0: `windows.<window>.rows` in `profile/hud.toml` (default `{}`) for every window with a list binding,
+  wherever its ids live, binds that list to ready row controls: `{ rows = [{ label, button, group }], select }`, 1 to
+  32 rows of control paths, `button`, `group` and `select` optional (UIS-035A, Q-2408). A list so bound needs the
+  rows' controls instead of its list node. Rows are shown so far for `resurrection` `List_item`, `warp_list`
+  `list_warps` and `friends` `List_Friends` and `List_Blocked` (`hud::ROW_LISTS`); rows for another list binding are
+  refused by name, and a binding that is not a list is refused. New `hud::ListRows`, `hud::ListRow`,
+  `hud::list_rows`, `hud::ROW_LISTS`, `hud::MAX_LIST_ROWS`, `ui_bindings::list_bindings` and
+  `ui_bindings::hud::row_list_controls`.
+- Profile API 3.0: `nqp.viewer.sections` in `profile/ui/quests_party.toml` (optional, default unset): `{ needs,
+  rewards }`, each `{ heading, groups, per_group }` (1 to 16 group paths, `per_group` 1 to 8), the quest viewer's
+  requirements and rewards in stacked sections of their own (NQP-044A, Q-2409). The sections' headings, groups and
+  entry controls are required instead of the shared `group_N` rows. New `ui_bindings::foundation::ViewerSections`,
+  `ViewerSection`, `viewer_sections`, `VIEWER_NEED_CONTROLS` and `VIEWER_REWARD_CONTROLS`.
 - Profile API 3.0: in `profile/hud.toml`, `taskbar.rules` (at most 64 `{ control, left, right, top, bottom, centre }`,
   each edge `{ to, edge, offset = 0 }` with `to` a control path or `"viewport"`), `taskbar.states` (at most 8
   `{ name, show = [], inert = [] }`), `taskbar.exp_bars` (default `["progress_exp"]`), `taskbar.exp_texts` (default

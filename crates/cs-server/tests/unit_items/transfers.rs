@@ -1389,3 +1389,9 @@ async fn isv_018_121_transfers_commit_after_an_expiry_at_selection() {
 
 #[path = "transfers/request_checks.rs"]
 mod request_checks;
+
+#[path = "transfers/storage_checks.rs"]
+mod storage_checks;
+
+#[path = "transfers/trade_log.rs"]
+mod trade_log;

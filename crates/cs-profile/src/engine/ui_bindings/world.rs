@@ -368,6 +368,17 @@ impl WindowSpec {
     }
 }
 
+/// UIS-035A (Q-2408): each window's fixed bindings read as a list, by window.
+pub(super) fn list_bindings() -> impl Iterator<Item = (&'static str, &'static str)> {
+    WINDOWS.iter().flat_map(|group| group.iter()).flat_map(|spec| {
+        spec.fixed
+            .iter()
+            .chain(spec.optional.iter().flat_map(|(_, controls)| controls.iter()))
+            .filter(|path| !path.contains('{') && canonical_kind(path) == Kind::List)
+            .map(move |path| (spec.name, *path))
+    })
+}
+
 pub fn window_names() -> impl Iterator<Item = &'static str> {
     WINDOWS
         .iter()

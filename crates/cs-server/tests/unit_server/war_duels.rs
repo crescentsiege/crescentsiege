@@ -302,3 +302,81 @@ async fn war_081_a_fighter_who_disconnected_is_saved_back_and_healed_at_selectio
     assert!(saved.hp > 40);
     f.world.harness.shutdown().await.unwrap();
 }
+
+/// The duel rules of [`content`], for the castle content of `war_siege` (arena zone 2, the keep,
+/// with that content's hostility row 3).
+const KEEP_DUEL: &str = "[duel]\nzones = [1]\narenas = [2]\nsame_zone = true\nhostility = 3\n\
+                         areas = [[24,24,24,24],[25,24,25,24]]\nanswer_time = 2\nmax_seconds = 4\n";
+
+/// The `(hp, mp)` of the character `entity` in zone `zone`.
+async fn vitals(f: &Social, zone: u16, entity: EntityId) -> (u32, u32) {
+    let reply = timeout(
+        WATCHDOG,
+        f.server()
+            .test_combat(WORLD, zone, CombatTestCommand::PlayerVitals(entity)),
+    )
+    .await
+    .expect("the zone did not answer")
+    .expect("no such player in the zone");
+    match reply {
+        CombatTestReply::PlayerVitals { hp, mp, .. } => (hp, mp),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// WAR-081 with WAR-103 (Q-2410): a returning duelist's hp and mp are refilled only once the
+/// return's checks have passed. Bobby (40 hp, 5 mp, no regeneration) fights Alice in the keep and
+/// summons its familiar there; the fight time runs out with the familiar's record failing, so
+/// Bobby's return is refused (`FamiliarSave`): Alice goes back, Bobby stays in the arena with its
+/// 40 hp and 5 mp. With the record writable the next try takes Bobby back, refilled.
+#[tokio::test]
+async fn war_081_q2410_a_refused_duel_return_keeps_hp_and_mp_and_a_return_refills() {
+    use super::war_siege::{
+        ALLOW_HARE, REFUSE_HARE, duel_keeper_content, execute, keeper_state, summon_hare,
+    };
+
+    let _timed = Timed::start("war_081_q2410_return_refill");
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("cs.db");
+    let f = Social::launch_on_file(
+        duel_keeper_content(KEEP_DUEL),
+        &[("Alice", 1, 1), ("Bobby", 1, 1)],
+        |db, ids| {
+            keeper_state(db, ids[1], 100);
+            seed_state(db, ids[1], |state| {
+                state.hp = 40;
+                state.mp = 5;
+            });
+        },
+        |config| config.limits.rate_war_burst = 64,
+        &db,
+    )
+    .await;
+    let (mut alice, _) = f.enter(0).await;
+    let (mut bobby, entered) = f.enter(1).await;
+    challenged(&f, &mut alice, &mut bobby, "Bobby").await;
+    answer(&bobby, true);
+    for bot in [&mut alice, &mut bobby] {
+        ticking(
+            &f,
+            bot,
+            |m| matches!(m, S::ZoneChange(change) if change.zone == 2),
+        )
+        .await;
+        bot.zone_ready(2).await.unwrap();
+    }
+    summon_hare(&mut bobby).await;
+    assert_eq!(vitals(&f, 2, entered.entity).await, (40, 5));
+    execute(&db, REFUSE_HARE);
+    duel_reply(&f, &mut alice, Phase::None, Code::Ok, Some(DuelResult::Draw)).await;
+    duel_reply(&f, &mut bobby, Phase::None, Code::Ok, Some(DuelResult::Draw)).await;
+    back_home(&f, &mut alice).await;
+    // Alice's return has been made; Bobby's, tried at the same war tick, was refused.
+    f.world.war_tick().await.unwrap();
+    assert_eq!(vitals(&f, 2, entered.entity).await, (40, 5));
+    execute(&db, ALLOW_HARE);
+    back_home(&f, &mut bobby).await;
+    let (hp, mp) = vitals(&f, 1, entered.entity).await;
+    assert!(hp > 40 && mp > 5, "{hp} {mp}");
+    f.world.harness.shutdown().await.unwrap();
+}

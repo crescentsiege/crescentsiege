@@ -484,6 +484,42 @@ fn q_1261_q_1293_action_time_busy_through_action_and_auto_attack_on_fail() {
     }
 }
 
+/// Q-2436 (SKS-036, SKS-039): `skills.weapon_at_fire` is a bool (default true) and
+/// `skills.auto_attack_target_lost` is `interrupt` (default) or `fires`.
+#[test]
+fn q_2436_weapon_at_fire_and_auto_attack_target_lost() {
+    let schema = profile_schema().unwrap();
+    let engine = engine_tables().unwrap();
+    let empty = Profile::load(&common::profile_with(&[]), &schema, &engine).unwrap();
+    assert_eq!(
+        empty.get("skills.weapon_at_fire"),
+        Some(&ProfileValue::Bool(true))
+    );
+    assert_eq!(
+        empty.get("skills.auto_attack_target_lost"),
+        Some(&ProfileValue::Str("interrupt".into()))
+    );
+    let set = common::profile_with(&[(
+        "skills",
+        "weapon_at_fire = false\nauto_attack_target_lost = 'fires'",
+    )]);
+    let profile = Profile::load(&set, &schema, &engine).unwrap();
+    assert_eq!(
+        profile.get("skills.weapon_at_fire"),
+        Some(&ProfileValue::Bool(false))
+    );
+    assert_eq!(
+        profile.get("skills.auto_attack_target_lost"),
+        Some(&ProfileValue::Str("fires".into()))
+    );
+    for bad in ["weapon_at_fire = 'no'", "auto_attack_target_lost = 'keep'"] {
+        let error = Profile::load(&common::profile_with(&[("skills", bad)]), &schema, &engine)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("profile/skills.toml"), "{error}");
+    }
+}
+
 /// Q-1262 (SKS-001 `flags`, SKS-031 step 5): `locks_background` is a `skills.flags` value, last in
 /// schema order (it changes the table's schema hash, TBL-012).
 #[test]

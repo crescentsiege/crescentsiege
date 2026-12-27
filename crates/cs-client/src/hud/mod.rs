@@ -13,6 +13,7 @@ mod minimap;
 pub(crate) use minimap::MapDraw;
 mod notices;
 pub(crate) mod plates;
+pub(crate) mod row_list;
 pub mod rules;
 pub(crate) mod runtime_text;
 mod server_notice;

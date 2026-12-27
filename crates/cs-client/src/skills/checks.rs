@@ -830,6 +830,60 @@ impl FrontRuntime {
             .is_some()
     }
 
+    /// INP-063, SKC-043, SKS-039 (Q-2441): the sight test of the matching `skills.auto_attack` row's skill at the
+    /// selected target, as a pressed skill's is made (SKC-043's `sight_affects`, `sight_ignore_zones` and
+    /// `skills.sight_short`), with the row's interval and the last automatic cast's start. `None` when no row
+    /// matches.
+    pub(crate) fn automatic_sight(
+        &self,
+        geometry: &impl MovementWorld,
+        scene: &impl PickScene,
+    ) -> Option<crate::world::pick::AutomaticSight> {
+        let world = self.world_entities.as_ref()?;
+        let row = self.skill(crate::world::pick::auto_attack_skill(
+            &self.content,
+            &world.store,
+        )?)?;
+        let ctx = Context::new(self, row)?;
+        let target = match self.world_target() {
+            Some(crate::world::pick::Selection::Entity(id)) => Some(id),
+            _ => None,
+        };
+        let rows = Rows::from_profile(&self.content.profile);
+        let blocked = target.is_some()
+            && ctx.checks_sight(&rows, target, None)
+            && ctx.sight_blocked(target, None, geometry, scene);
+        let gap = self
+            .content
+            .profile
+            .float("skills.auto_attack_gap")
+            .unwrap_or(0.0)
+            .max(0.0);
+        let speed = f64::from(ctx.own.attack_rate());
+        let speed = if speed.is_finite() && speed > 0.0 {
+            speed
+        } else {
+            1.0
+        };
+        Some(crate::world::pick::AutomaticSight {
+            target,
+            blocked,
+            interval: (f64::from(self.cast_timing(row).cast_time) + gap) / speed,
+            last_shot: world.skills.automatic_started,
+        })
+    }
+
+    /// INP-063, SKC-043 (Q-2441): a try of the automatic skill found its way blocked: SKC-043's line, as a pressed
+    /// skill's refusal prints it.
+    pub(crate) fn automatic_sight_refused(&mut self) {
+        let skill = self
+            .world_entities()
+            .and_then(|store| crate::world::pick::auto_attack_skill(&self.content, store));
+        if let Some(skill) = skill {
+            self.skill_feedback(skill, SkillString::Sight);
+        }
+    }
+
     /// The timing the client predicts an own cast with: the `skill_timing` rule's numbers, else the row's (SKS-034,
     /// SKS-037; SKC-052, SKC-060, Q-2377, Q-2390).
     pub(super) fn cast_timing(&self, skill: Skill<'_>) -> CastTiming {

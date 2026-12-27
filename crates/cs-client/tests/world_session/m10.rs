@@ -1073,6 +1073,113 @@ fn visible(front: &cs_client::front::FrontRuntime, window: &str) -> bool {
         .is_some_and(|window| window.visible())
 }
 
+// UIS-035A (Q-2408), NQP-032: with `hud.windows.warp_list.rows` the destinations fill ready rows; a press on a row's
+// button selects it (its notice shown), rows past the last destination are hidden, and a double-click travels.
+#[test]
+fn uis_035a_q2408_warp_rows_select_show_the_notice_and_travel_on_a_double_click() {
+    use cs_profile::ProfileSource;
+    let mut controls = String::new();
+    for row in 0..3 {
+        let [top, bottom] = [5 + 20 * row, 25 + 20 * row];
+        write!(
+            controls,
+            "[[root.children]]\nkind='button'\nid='btn_warp{row}'\nrect=[10,{top},200,{bottom}]\n\
+             [[root.children]]\nkind='text'\nid='str_warp{row}'\nrect=[20,{top},190,{bottom}]\nfont={{role='ui',size=12}}\n"
+        )
+        .unwrap();
+    }
+    controls.push_str(
+        "[[root.children]]\nkind='text'\nid='txt_notice'\nrect=[10,70,310,95]\nfont={role='ui',size=12}\n\
+         [[root.children]]\nkind='button'\nid='btn_ok'\nrect=[10,100,80,125]\n\
+         [[root.children]]\nkind='button'\nid='btn_cancel'\nrect=[90,100,160,125]\n",
+    );
+    let mut source = audit::audit_source(&[("warp_list", &controls)], "");
+    let hud = String::from_utf8(
+        source
+            .read("profile/hud.toml", cs_profile::MAX_FILE_BYTES)
+            .unwrap(),
+    )
+    .unwrap();
+    let rows = (0..3)
+        .map(|row| format!("{{label='str_warp{row}',button='btn_warp{row}'}}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    source.insert(
+        "profile/hud.toml",
+        format!("{hud}\n[windows.warp_list.rows]\nlist_warps={{rows=[{rows}]}}\n"),
+    );
+    let use_object = ClientMessage::ObjectUse { event_id: 19 };
+    let warp = |id: u32, notice: Option<&str>| WarpEntry {
+        id,
+        name: self::id("fixture.warp"),
+        notice: notice.map(self::id),
+        price: 8,
+        zone: 14,
+        min_level: 1,
+    };
+    let script = WorldScript::new(OWN).on_send(
+        use_object.clone(),
+        [
+            (
+                0,
+                ServerMessage::Inventory {
+                    money: 100,
+                    weight: 0,
+                    capacity: 100,
+                    areas: vec![],
+                    slots: vec![],
+                },
+            ),
+            (
+                0,
+                ServerMessage::WarpList {
+                    token: 33,
+                    source: WarpSource::Object,
+                    source_id: 19,
+                    entries: vec![warp(3, Some("fixture.goal")), warp(4, None)],
+                },
+            ),
+        ],
+    );
+    let (mut front, mut clock, recording) = super::movement_session_from(script, &source, |_| {});
+    front.send_world(use_object).unwrap();
+    clock.run(&mut front);
+    assert!(visible(&front, "warp_list"));
+    let shown = |front: &cs_client::front::FrontRuntime, control: &str| {
+        let id = front.ui.windows.named_window("warp_list").unwrap();
+        let node = front.hud().unwrap().m10_control("warp_list", control).unwrap();
+        !front
+            .ui
+            .windows
+            .window(id)
+            .unwrap()
+            .tree
+            .node(node)
+            .unwrap()
+            .hidden
+    };
+    assert_eq!(text_control(&front, "warp_list", "str_warp0"), "Practice field");
+    assert_eq!(text_control(&front, "warp_list", "str_warp1"), "Practice field");
+    assert!(shown(&front, "btn_warp1") && !shown(&front, "btn_warp2") && !shown(&front, "str_warp2"));
+    assert_eq!(text_control(&front, "warp_list", "txt_notice"), "Bring supplies");
+    ui_click(&mut front, &mut clock, "warp_list", "btn_warp1");
+    assert_eq!(text_control(&front, "warp_list", "txt_notice"), "");
+    let chosen = |id: u32| {
+        recording
+            .requests()
+            .iter()
+            .any(|entry| entry.request == M10::WarpChoose { token: 33, id }.into())
+    };
+    assert!(!chosen(3) && !chosen(4), "a single press only selects");
+    ui_click(&mut front, &mut clock, "warp_list", "btn_warp0");
+    ui_click(&mut front, &mut clock, "warp_list", "btn_warp0");
+    assert!(
+        chosen(3) && !chosen(4),
+        "the double-click travels to row 0's destination"
+    );
+    assert!(!visible(&front, "warp_list"));
+}
+
 fn ui_click(
     front: &mut cs_client::front::FrontRuntime,
     clock: &mut cs_engine::frame::FrameLoop,

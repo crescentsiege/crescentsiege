@@ -4704,6 +4704,8 @@ fields = [
     { name = "level", type = "u16", since = 0 },
     { name = "class", type = "u16", since = 0 },
     { name = "online", type = "bool", since = 0 },
+    { name = "last_online", type = "option<UtcTime>", since = 0, doc = "When the member was last in the world; absent for a member online (Q-2425)." },
+    { name = "note", type = "string<128>", since = 0, doc = "The member's own note, empty for none (CSS-050A)." },
 ]
 
 [[structs]]
@@ -4812,6 +4814,7 @@ name = "OwnRank"
 fields = [
     { name = "place", type = "u32", since = 0 },
     { name = "score", type = "i64", since = 0 },
+    { name = "change", type = "i32", since = 0, doc = "The previous place minus this one, 0 for a new entry (CSS-091, Q-2432)." },
 ]
 
 # Clans: membership, duties, notice, lists, transfer
@@ -5029,6 +5032,18 @@ class = "social"
 since = 0
 fields = [
     { name = "name", type = "Name", since = 0 },
+]
+
+[[messages]]
+id = 0x0B13
+name = "ClanMemberNoteSet"
+direction = "client_to_server"
+states = ["in_world"]
+reliable = true
+class = "social"
+since = 0
+fields = [
+    { name = "text", type = "string<128>", since = 0, doc = "The sender's own note; empty clears it (CSS-050A)." },
 ]
 
 # Clans: points

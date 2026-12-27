@@ -721,6 +721,99 @@ fn t_hud_11_filter_at_arrival_keeps_previously_shown_lines() {
     }
 }
 
+/// HUD-114 with HUD-100's `requires`: for a character in no party, clan or alliance, every channel's filter toggle starts
+/// ticked (`shown`), and a click unticks it and the next ticks it again. The party channel's toggle works as the clan
+/// channel's does; only sending in it waits for a party (HUD-115).
+#[test]
+fn t_hud_11_every_filter_toggle_starts_ticked_and_toggles_without_party_clan_or_alliance() {
+    const TOGGLES: [(&str, &str); 6] = [
+        ("say", "show_say"),
+        ("shout", "show_shout"),
+        ("whisper", "show_whisper"),
+        ("party", "show_party"),
+        ("clan", "show_clan"),
+        ("alliance", "show_alliance"),
+    ];
+    let chat = r##"
+chat.channels = [
+    { name = "say", receive = ["say"], send = "say", button = "say", filter_toggle = "show_say" },
+    { name = "shout", receive = ["shout"], send = "shout", prefix = "!", button = "shout", filter_toggle = "show_shout" },
+    { name = "whisper", receive = ["whisper"], send = "whisper", prefix = "@", route = "whisper", button = "whisper", filter_toggle = "show_whisper" },
+    { name = "party", receive = ["party"], send = "party", prefix = "%", filter_toggle = "show_party", colour = 4278255615, requires = "party" },
+    { name = "clan", receive = ["clan"], send = "clan", prefix = "#", filter_toggle = "show_clan", colour = 4294901760, requires = "own_clan" },
+    { name = "alliance", receive = ["alliance"], send = "alliance", prefix = "&", filter_toggle = "show_alliance", requires = "allied_clan" },
+    { name = "system", route = "info", word_filter = false },
+]
+"##;
+    let mut source = chat_source(chat, "");
+    let asset = "ui/hud/chat.cslayout";
+    let mut layout = layout::read(&source.read(asset, 128 * 1024).unwrap()).unwrap();
+    let filters = layout
+        .root
+        .children
+        .iter_mut()
+        .find(|node| node.id == "base_filter")
+        .unwrap();
+    filters.rect = [0, 15, 240, 31];
+    let template = filters
+        .children
+        .iter()
+        .find(|node| node.id == "show_shout")
+        .unwrap()
+        .clone();
+    filters.children.retain(|node| !node.id.starts_with("show_"));
+    for (i, (_, id)) in TOGGLES.iter().enumerate() {
+        let x = i as i32 * 36;
+        let mut node = template.clone();
+        node.id = (*id).into();
+        node.rect = [x, 0, x + 30, 14];
+        filters.children.push(node);
+    }
+    source.insert(asset, layout::write(&layout).unwrap());
+
+    let mut session = Session::new(&source, script([]));
+    let ticked = |session: &Session, toggle: &str| {
+        let ControlState::Button(state) = &session.node("chat", &["base_filter", toggle]).control else {
+            panic!("{toggle} is not a button")
+        };
+        state.checked()
+    };
+    session.button("chat", &["btn_filter"]);
+    assert!(
+        session
+            .window("chat")
+            .tree
+            .is_visible(session.window("chat").tree.find(["base_filter"]).unwrap())
+    );
+    for (channel, toggle) in TOGGLES {
+        assert!(ticked(&session, toggle), "{channel} starts ticked");
+    }
+    for (channel, toggle) in TOGGLES {
+        session.button("chat", &["base_filter", toggle]);
+        assert!(!ticked(&session, toggle), "a click unticks {channel}");
+        for (other, other_toggle) in TOGGLES.iter().filter(|(name, _)| *name != channel) {
+            assert!(
+                ticked(&session, other_toggle),
+                "unticking {channel} leaves {other} ticked"
+            );
+        }
+        session.button("chat", &["base_filter", toggle]);
+        assert!(ticked(&session, toggle), "the next click ticks {channel} again");
+    }
+    // `requires` still limits sending: with its box ticked the party channel sends nothing outside a party.
+    line(&mut session, "%anyone there");
+    assert!(
+        !sent(&session).iter().any(|message| matches!(
+            message,
+            ClientMessage::ChatSend {
+                channel: ChatChannel::Party,
+                ..
+            }
+        )),
+        "a party line is not sent outside a party"
+    );
+}
+
 #[test]
 fn t_hud_11_focused_entry_and_hidden_chat_information() {
     let mut session = Session::new(&source("chat.entry_controls=['edit0']"), script([]));

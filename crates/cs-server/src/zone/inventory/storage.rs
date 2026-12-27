@@ -30,6 +30,18 @@ pub(crate) struct StorageSession {
 }
 
 impl StorageSession {
+    /// ISV-071 (Q-2428): the stored items whose place is at or past the area's `size` (the area
+    /// was made smaller). They stay in the holdings, and so in every write of them, but are not
+    /// shown, and no request can name their places (ISV-030 step 1: `stale`).
+    fn outside(&self, profile: &InventoryProfile) -> usize {
+        let size = profile.areas.get(&self.area).map_or(0, |area| area.size);
+        self.holdings
+            .slots
+            .iter()
+            .filter(|slot| slot.place.index >= size)
+            .count()
+    }
+
     pub(super) fn send(&self, player: &Resident, profile: &InventoryProfile) {
         let Some(area) = profile.areas.get(&self.area) else {
             return;
@@ -49,6 +61,7 @@ impl StorageSession {
                     .holdings
                     .slots
                     .iter()
+                    .filter(|slot| slot.place.index < area.size)
                     .map(|slot| ItemSlot {
                         pos: wire_place(slot.place),
                         inst: wire_item(&slot.item),
@@ -327,6 +340,9 @@ impl Zone {
         self.validate_storage_npc(player, session.npc)
     }
 
+    /// The session is the character's own storage, of the profile's storage area, and holds only
+    /// that area's places. A place at or past the area's `size` does not refuse the opening
+    /// (ISV-071, Q-2428): [`StorageSession::send`] leaves it out.
     fn validate_storage_holdings(&self, player: &Resident, session: &StorageSession) -> ItemOutcome<()> {
         let profile = &self.simulation.inventory;
         if self.storage_owner(player)? != session.owner
@@ -336,7 +352,7 @@ impl Zone {
                         .holdings
                         .slots
                         .iter()
-                        .all(|slot| slot.place.area == session.area && slot.place.index < area.size)
+                        .all(|slot| slot.place.area == session.area)
             })
         {
             return Err(ItemError::WrongState);
@@ -638,6 +654,14 @@ impl Zone {
 
 impl Resident {
     fn install_storage_window(&mut self, session: StorageSession, profile: &InventoryProfile) {
+        let outside = session.outside(profile);
+        if outside > 0 {
+            tracing::warn!(
+                character = %self.character.id,
+                outside,
+                "storage opened with items past its area's size"
+            );
+        }
         self.replace_npc_window(session.npc, NpcWindow::Storage);
         session.send(self, profile);
         self.inventory.storage = Some(session);

@@ -85,6 +85,7 @@ fn css_013_clan_count_and_pending_entry_limits() {
                     joined: 1,
                     donated: 0,
                     last_online: 1,
+                    note: String::new(),
                 },
                 payment: None,
             })))

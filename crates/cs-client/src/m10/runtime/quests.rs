@@ -12,8 +12,11 @@ use cs_formats::{
 };
 use cs_ui::{NodeId, UiEvent, UiFrame, controls::ControlState, tree::RuntimeDraw, windows::WindowId};
 
+use cs_profile::engine::ui_bindings::foundation::{ViewerSection, ViewerSections, viewer_sections};
+
 use crate::{
     front::FrontRuntime,
+    hud::row_list::move_layout,
     session::{
         m10::ClientMessage,
         messages::{ItemInst, ServerMessage},
@@ -106,6 +109,9 @@ struct Viewer {
     dialogue: bool,
     location: Option<u32>,
     requirements: Vec<Option<u32>>,
+    /// The group of the N-th requirement and of the N-th reward: `group_N` (NQP-044), or a section's (NQP-044A).
+    need_groups: Vec<String>,
+    reward_groups: Vec<String>,
     picks: BTreeSet<u8>,
     pick: Option<u8>,
     accept: bool,
@@ -770,6 +776,8 @@ impl FrontRuntime {
             dialogue: choices.is_some(),
             location: None,
             requirements: Vec::new(),
+            need_groups: Vec::new(),
+            reward_groups: Vec::new(),
             picks: BTreeSet::new(),
             pick: None,
             accept: false,
@@ -822,9 +830,23 @@ impl FrontRuntime {
             "group_bottom/btn_close",
             viewer.dialogue && !dialogue_close,
         );
-        // NQP-044 (Q-1939): `group_middle` (with its headings) shows when a group is used.
+        // NQP-044A (Q-2409): sections of their own for the requirements and the rewards, else the shared `group_N`.
+        let sections = viewer_sections(&self.content.profile);
         let used = requirements.len().max(rewards.len()).min(4);
-        self.nqp_hidden(VIEWER, "group_middle", used == 0);
+        if let Some(sections) = &sections {
+            let groups = |section: &ViewerSection| -> Vec<String> {
+                (0..section.capacity())
+                    .map(|index| section.group(index).unwrap_or_default().to_owned())
+                    .collect()
+            };
+            viewer.need_groups = groups(&sections.needs);
+            viewer.reward_groups = groups(&sections.rewards);
+        } else {
+            viewer.need_groups = (0..4).map(|index| format!("group_{index}")).collect();
+            viewer.reward_groups = viewer.need_groups.clone();
+            // NQP-044 (Q-1939): `group_middle` (with its headings) shows when a group is used.
+            self.nqp_hidden(VIEWER, "group_middle", used == 0);
+        }
         self.nqp_hidden(VIEWER, "group_bottom/btn_accept", !viewer.accept);
         self.nqp_hidden(VIEWER, "group_bottom/btn_giveup", !viewer.abandon);
         for index in 0..2 {
@@ -837,10 +859,12 @@ impl FrontRuntime {
         let mut reward_draws = Vec::new();
         let mut overlays = Vec::new();
         let mut items = Vec::new();
-        for index in 0..4 {
-            let group = format!("group_{index}");
-            let need = requirements.get(index);
-            let reward = rewards.get(index);
+        for index in 0..viewer.need_groups.len().max(viewer.reward_groups.len()) {
+            let need_group = viewer.need_groups.get(index).cloned();
+            let reward_group = viewer.reward_groups.get(index).cloned();
+            // NQP-044A: entries past a section's last group are not shown.
+            let need = need_group.as_ref().and(requirements.get(index));
+            let reward = reward_group.as_ref().and(rewards.get(index));
             let location = need.and_then(|row| row.source).and_then(|id| {
                 self.nqp_location(id)
                     .map(|row| (id, self.nqp_row_text(row, "name")))
@@ -849,7 +873,13 @@ impl FrontRuntime {
             if reward.is_some_and(|reward| reward.pick) {
                 viewer.picks.insert(index as u8);
             }
-            self.nqp_hidden(VIEWER, &group, need.is_none() && reward.is_none());
+            if sections.is_none()
+                && let Some(group) = &need_group
+            {
+                self.nqp_hidden(VIEWER, group, need.is_none() && reward.is_none());
+            }
+            let need_group = need_group.unwrap_or_default();
+            let reward_group = reward_group.unwrap_or_default();
             let source_name = match need {
                 Some(row) if row.money => row.count.to_string(),
                 Some(row) if row.kill_name.is_some() => row.kill_name.clone().unwrap_or_default(),
@@ -858,27 +888,28 @@ impl FrontRuntime {
             if let Some(icon) = need.and_then(|row| {
                 self.nqp_icon(
                     VIEWER,
-                    &format!("{group}/area_needs_{index}"),
+                    &format!("{need_group}/area_needs_{index}"),
                     (row.asset.as_deref(), row.display_item, row.count),
                     &mut items,
                 )
             }) {
                 need_draws.push(icon);
                 need_draws.extend(
-                    self.nqp_control(VIEWER, &format!("{group}/txt_needs_count_{index}"))
+                    self.nqp_control(VIEWER, &format!("{need_group}/txt_needs_count_{index}"))
                         .map(RuntimeDraw::Overlay),
                 );
             }
             reward_draws.extend(reward.and_then(|row| {
                 self.nqp_icon(
                     VIEWER,
-                    &format!("{group}/area_return_{index}"),
+                    &format!("{reward_group}/area_return_{index}"),
                     (row.asset.as_deref(), row.display_item, row.count.unwrap_or(1)),
                     &mut items,
                 )
             }));
-            for (role, visible, text) in [
+            for (group, role, visible, text) in [
                 (
+                    &need_group,
                     "txt_needs_count",
                     need.is_some(),
                     need.filter(|row| !row.money)
@@ -886,17 +917,20 @@ impl FrontRuntime {
                         .unwrap_or_default(),
                 ),
                 (
+                    &need_group,
                     "txt_needs_first",
                     need.is_some(),
                     need.map(|row| row.name.clone()).unwrap_or_default(),
                 ),
-                ("txt_needs_second", need.is_some(), source_name),
+                (&need_group, "txt_needs_second", need.is_some(), source_name),
                 (
+                    &reward_group,
                     "txt_return_first",
                     reward.is_some(),
                     reward.map(|row| row.name.clone()).unwrap_or_default(),
                 ),
                 (
+                    &reward_group,
                     "txt_return_second",
                     reward.is_some(),
                     reward
@@ -905,14 +939,22 @@ impl FrontRuntime {
                         .unwrap_or_default(),
                 ),
             ] {
+                if group.is_empty() {
+                    continue;
+                }
                 let role = format!("{group}/{role}_{index}");
                 self.nqp_hidden(VIEWER, &role, !visible);
                 self.nqp_set_text(VIEWER, &role, text);
             }
-            self.nqp_hidden(VIEWER, &format!("{group}/btn_needs_{index}"), need.is_none());
-            let button = format!("{group}/btn_return_{index}");
-            self.nqp_hidden(VIEWER, &button, reward.is_none());
-            if let Some(id) = self.nqp_control(VIEWER, &button)
+            if !need_group.is_empty() {
+                self.nqp_hidden(VIEWER, &format!("{need_group}/btn_needs_{index}"), need.is_none());
+            }
+            let button = format!("{reward_group}/btn_return_{index}");
+            if !reward_group.is_empty() {
+                self.nqp_hidden(VIEWER, &button, reward.is_none());
+            }
+            if !reward_group.is_empty()
+                && let Some(id) = self.nqp_control(VIEWER, &button)
                 && let Some(node) = self
                     .ui
                     .windows
@@ -957,7 +999,10 @@ impl FrontRuntime {
         {
             self.ui.windows.move_to(reward, [right, top]);
         }
-        self.nqp_fit_rows(VIEWER, "group_bottom", used, Some("group_middle"));
+        match &sections {
+            Some(sections) => self.nqp_stack_viewer(sections, requirements.len(), rewards.len()),
+            None => self.nqp_fit_rows(VIEWER, "group_bottom", used, Some("group_middle")),
+        }
         if let Some(bottom) = self.nqp_control(VIEWER, "group_bottom")
             && let Some(view) = self.ui.windows.window(window)
             && let Some(bottom) = view.tree.node(bottom)
@@ -1016,6 +1061,56 @@ impl FrontRuntime {
         items.iter().rev().find_map(|(slot, item)| {
             (tree.is_visible(*slot) && tree.node(*slot)?.icon_hit_test(point)).then_some((owner, item))
         })
+    }
+
+    /// NQP-044A (Q-2409): a section's groups with an entry are shown and the rest hidden, its heading hidden when it
+    /// has none; the shown parts are stacked from the top of `needs.heading`'s place without gaps (needs heading, its
+    /// groups, rewards heading, its groups), each keeping its height and x, and `group_bottom` goes under the last,
+    /// or to that place when none is shown.
+    fn nqp_stack_viewer(&mut self, sections: &ViewerSections, needs: usize, rewards: usize) {
+        let mut parts = Vec::new();
+        for (section, count) in [(&sections.needs, needs), (&sections.rewards, rewards)] {
+            let count = count.min(section.capacity());
+            if !section.heading.is_empty()
+                && let Some(heading) = self.nqp_control(VIEWER, &section.heading)
+            {
+                parts.push((heading, count > 0));
+            }
+            let per_group = usize::from(section.per_group.max(1));
+            for (index, group) in section.groups.iter().enumerate() {
+                if let Some(group) = self.nqp_control(VIEWER, group) {
+                    parts.push((group, index * per_group < count));
+                }
+            }
+        }
+        let origin = (!sections.needs.heading.is_empty())
+            .then(|| self.nqp_control(VIEWER, &sections.needs.heading))
+            .flatten();
+        let bottom = self.nqp_control(VIEWER, "group_bottom");
+        let Some(window) = self
+            .nqp_window(VIEWER)
+            .and_then(|id| self.ui.windows.window_mut(id))
+        else {
+            return;
+        };
+        let tree = &mut window.tree;
+        let mut top = origin
+            .and_then(|id| tree.layout_rect(id))
+            .map(|[_, top, _, _]| top);
+        for (id, shown) in parts {
+            tree.set_hidden(id, !shown);
+            if let Some(at) = top.as_mut().filter(|_| shown)
+                && let Some([left, part_top, _, part_bottom]) = tree.layout_rect(id)
+            {
+                move_layout(tree, id, [left, *at]);
+                *at += part_bottom - part_top;
+            }
+        }
+        if let (Some(bottom), Some(top)) = (bottom, top)
+            && let Some([left, ..]) = tree.layout_rect(bottom)
+        {
+            move_layout(tree, bottom, [left, top]);
+        }
     }
 
     fn nqp_fit_rows(&mut self, name: &str, tail: &str, count: usize, empty: Option<&str>) {
@@ -1411,8 +1506,9 @@ impl FrontRuntime {
                         .iter()
                         .enumerate()
                         .find_map(|(index, location)| {
+                            let group = viewer.need_groups.get(index)?;
                             location.filter(|_| {
-                                self.nqp_clicked(frame, VIEWER, &format!("group_{index}/btn_needs_{index}"))
+                                self.nqp_clicked(frame, VIEWER, &format!("{group}/btn_needs_{index}"))
                             })
                         })
                 })
@@ -1420,18 +1516,27 @@ impl FrontRuntime {
                 self.open_nqp_map(id);
                 return;
             }
-            let picked =
-                viewer.picks.iter().copied().find(|index| {
-                    self.nqp_clicked(frame, VIEWER, &format!("group_{index}/btn_return_{index}"))
-                });
+            let reward_button = |viewer: &Viewer, index: u8| {
+                let group = viewer.reward_groups.get(usize::from(index))?;
+                Some(format!("{group}/btn_return_{index}"))
+            };
+            let picked = viewer.picks.iter().copied().find(|&index| {
+                reward_button(viewer, index).is_some_and(|button| self.nqp_clicked(frame, VIEWER, &button))
+            });
             if let Some(index) = picked
                 && let Some(viewer) = &mut self.nqp.quests.viewer
             {
                 viewer.pick = (viewer.pick != Some(index)).then_some(index);
                 let selected = viewer.pick;
                 let window = viewer.window;
-                for index in 0..4 {
-                    let button = self.nqp_control(VIEWER, &format!("group_{index}/btn_return_{index}"));
+                let buttons: Vec<_> = (0..viewer.reward_groups.len())
+                    .filter_map(|index| {
+                        let index = u8::try_from(index).ok()?;
+                        Some((index, reward_button(&*viewer, index)?))
+                    })
+                    .collect();
+                for (index, button) in buttons {
+                    let button = self.nqp_control(VIEWER, &button);
                     if let Some(node) =
                         button.and_then(|button| self.ui.windows.window_mut(window)?.tree.node_mut(button))
                         && let ControlState::Button(button) = &mut node.control
@@ -1871,27 +1976,8 @@ mod tests {
         ),
     ];
 
-    /// [`quest_fixture_with`] with `items` as `profile/items.toml` and the tables `rows`, compiled in order.
-    fn quest_fixture_items(
-        viewer: &str,
-        items: Option<&str>,
-        rows: &[(&str, &str)],
-    ) -> TestResult<FrontRuntime> {
-        use crate::front::{FrontOptions, Screen, roles::FrontContent, stub::StubConfig};
-        use cs_formats::{
-            font::roles,
-            layout::{self, registry},
-            table::{KeyRef, Lookup, Table, source},
-        };
-        use cs_profile::{
-            MemorySource, Profile,
-            engine::{self, items::ItemProfile},
-        };
-
-        const LAYOUT_ASSET: &str = "ui/viewer.cslayout";
-        const REWARD_ASSET: &str = "ui/reward.cslayout";
-        let layout = layout::read(
-            br#"
+    /// The viewer layout of [`quest_fixture`].
+    const VIEWER_LAYOUT: &[u8] = br#"
 format=1
 design_size=[100,100]
 [root]
@@ -1982,8 +2068,38 @@ rect=[60,90,90,100]
 kind='image'
 texture='ui/frame.ktx2'
 rect=[0,0,30,30]
-"#,
-        )?;
+"#;
+
+    /// [`quest_fixture_with`] with `items` as `profile/items.toml` and the tables `rows`, compiled in order.
+    fn quest_fixture_items(
+        viewer: &str,
+        items: Option<&str>,
+        rows: &[(&str, &str)],
+    ) -> TestResult<FrontRuntime> {
+        quest_fixture_layout(VIEWER_LAYOUT, viewer, items, rows)
+    }
+
+    /// [`quest_fixture_items`] with `viewer_layout` as the viewer's layout.
+    fn quest_fixture_layout(
+        viewer_layout: &[u8],
+        viewer: &str,
+        items: Option<&str>,
+        rows: &[(&str, &str)],
+    ) -> TestResult<FrontRuntime> {
+        use crate::front::{FrontOptions, Screen, roles::FrontContent, stub::StubConfig};
+        use cs_formats::{
+            font::roles,
+            layout::{self, registry},
+            table::{KeyRef, Lookup, Table, source},
+        };
+        use cs_profile::{
+            MemorySource, Profile,
+            engine::{self, items::ItemProfile},
+        };
+
+        const LAYOUT_ASSET: &str = "ui/viewer.cslayout";
+        const REWARD_ASSET: &str = "ui/reward.cslayout";
+        let layout = layout::read(viewer_layout)?;
         let layout = layout::write(&layout)?;
         let mut reward =
             String::from("format=1\ndesign_size=[100,100]\n[root]\nkind='window'\nrect=[0,0,120,80]\n");
@@ -2716,5 +2832,287 @@ tags=[{{when='id = 2',tag=true,shade=true}}]
                 "{styles} {explicit:?}"
             );
         }
+    }
+
+    /// NQP-044A (Q-2409): the sections of [`sections_layout`], two entries a group.
+    const SECTIONS: &str = "sections={needs={heading='head_needs',groups=['need_0','need_1','need_2'],per_group=2},\
+                            rewards={heading='head_rewards',groups=['gift_0','gift_1','gift_2'],per_group=2}}";
+
+    /// A 200 × 220 viewer in sections: `head_needs` (10 px high) at 40, the requirement groups `need_0` to `need_2`
+    /// (20 px, two entries each), `head_rewards` (10 px), the reward groups `gift_0` to `gift_2` (20 px, two each),
+    /// in that order without gaps, and `group_bottom` (20 px) at 200, below a gap, with the dialogue buttons.
+    fn sections_layout() -> String {
+        /// A 20 px group `id` at `top` holding entries `first` and `first + 1`, each its `controls`.
+        fn group(layout: &mut String, id: &str, top: usize, controls: &[(&str, &str)], first: usize) {
+            layout.push_str(&format!(
+                "[[root.children]]\nid='{id}'\nkind='window'\nrect=[0,{top},200,{}]\n",
+                top + 20
+            ));
+            for entry in first..first + 2 {
+                let left = (entry - first) * 100;
+                for (control, kind) in controls {
+                    layout.push_str(&format!(
+                        "[[root.children.children]]\nid='{control}_{entry}'\n{kind}\nrect=[{left},0,{},20]\n",
+                        left + 100
+                    ));
+                }
+            }
+        }
+        let text = "kind='text'\nfont={role='ui',size=12}";
+        let area = "kind='area'\narea_kind='fixture'";
+        let needs = [
+            ("area_needs", area),
+            ("txt_needs_count", text),
+            ("txt_needs_first", text),
+            ("txt_needs_second", text),
+            ("btn_needs", "kind='button'"),
+        ];
+        let rewards = [
+            ("area_return", area),
+            ("txt_return_first", text),
+            ("txt_return_second", text),
+            ("btn_return", "kind='button'"),
+        ];
+        let mut layout = String::from(
+            "format=1\ndesign_size=[200,220]\n[root]\nkind='window'\nrect=[0,0,200,220]\n\
+             [[root.children]]\nid='head_needs'\nkind='window'\nrect=[0,40,200,50]\n",
+        );
+        for index in 0..3 {
+            group(
+                &mut layout,
+                &format!("need_{index}"),
+                50 + 20 * index,
+                &needs,
+                2 * index,
+            );
+        }
+        layout.push_str("[[root.children]]\nid='head_rewards'\nkind='window'\nrect=[0,110,200,120]\n");
+        for index in 0..3 {
+            group(
+                &mut layout,
+                &format!("gift_{index}"),
+                120 + 20 * index,
+                &rewards,
+                2 * index,
+            );
+        }
+        layout.push_str("[[root.children]]\nid='group_bottom'\nkind='window'\nrect=[0,200,200,220]\n");
+        for (index, id) in ["btn_menu_0", "btn_menu_1", "btn_close"].into_iter().enumerate() {
+            let left = index * 60;
+            layout.push_str(&format!(
+                "[[root.children.children]]\nid='{id}'\nkind='button'\nrect=[{left},0,{},20]\n",
+                left + 60
+            ));
+        }
+        layout
+    }
+
+    /// The quest table rows for the viewer cases `(requirements, rewards)`: quest q + 1 has the q-th case's counts.
+    /// Requirements past five are kills (a step has at most five needs and four rewards).
+    fn section_rows(cases: &[(usize, usize)]) -> Vec<(&'static str, String)> {
+        let mut items = String::new();
+        for id in 1..=5 {
+            items.push_str(&format!(
+                "[[row]]\nid={id}\nname='fixture.need'\nicon='ui/need.ktx2'\n"
+            ));
+        }
+        for id in 11..=14 {
+            items.push_str(&format!(
+                "[[row]]\nid={id}\nname='fixture.reward'\nicon='ui/reward.ktx2'\n"
+            ));
+        }
+        let mut quests = String::new();
+        let mut steps = String::new();
+        for (index, &(requirements, rewards)) in cases.iter().enumerate() {
+            let quest = index + 1;
+            quests.push_str(&format!("[[row]]\nid={quest}\ntitle='fixture.training'\n"));
+            let needs: Vec<_> = (1..=requirements.min(5))
+                .map(|item| format!("{{kind='item',item={item},count=1}}"))
+                .collect();
+            let kills: Vec<_> = (5..requirements)
+                .map(|_| "{templates=[],count=1}".to_owned())
+                .collect();
+            let gifts: Vec<_> = (1..=rewards)
+                .map(|item| format!("{{kind='item',item={},count=1}}", 10 + item))
+                .collect();
+            steps.push_str(&format!(
+                "[[row]]\nquest={quest}\nstep=1\nvariant=0\nneeds=[{}]\nkills=[{}]\nrewards=[{}]\n",
+                needs.join(","),
+                kills.join(","),
+                gifts.join(",")
+            ));
+        }
+        vec![("items", items), ("quests", quests), ("quest_steps", steps)]
+    }
+
+    /// The viewer control `path`'s top, relative to the window's, when it is shown.
+    fn viewer_top(front: &FrontRuntime, path: &str) -> TestResult<Option<i32>> {
+        let window = front.nqp_window(VIEWER).ok_or("missing quest viewer")?;
+        let view = front.ui.windows.window(window).ok_or("missing quest viewer")?;
+        let node = front.nqp_control(VIEWER, path).ok_or("missing viewer control")?;
+        let rect = view.tree.node(node).ok_or("missing viewer node")?.rect;
+        Ok(view.tree.is_visible(node).then_some(rect[1] - view.rect()[1]))
+    }
+
+    #[test] // NQP-044A (Q-2409): requirements and rewards fill their own sections' groups, two to a group.
+    fn nqp_044a_q2409_viewer_sections_stack_without_gaps_for_every_entry_count() -> TestResult {
+        let cases = [
+            (0, 0),
+            (1, 1),
+            (2, 2),
+            (3, 3),
+            (6, 4),
+            (1, 1),
+            (3, 0),
+            (0, 2),
+            (0, 0),
+        ];
+        let rows = section_rows(&cases);
+        let rows: Vec<_> = rows.iter().map(|(name, rows)| (*name, rows.as_str())).collect();
+        let layout = sections_layout();
+        let mut front = quest_fixture_layout(layout.as_bytes(), SECTIONS, None, &rows)?;
+        quest_windows(&mut front, [0, 0])?;
+        let groups = |count: usize| count.min(6).div_ceil(2);
+        let section = |count: usize| {
+            if count == 0 {
+                0
+            } else {
+                10 + 20 * groups(count) as i32
+            }
+        };
+        for (index, &(requirements, rewards)) in cases.iter().enumerate() {
+            let case = format!("{requirements} requirements, {rewards} rewards");
+            let selection = DialogQuest {
+                quest: index as u32 + 1,
+                step: 1,
+                variant: 0,
+            };
+            // The journal's fill and a dialogue's place the parts alike.
+            if index % 2 == 0 {
+                front.draw_nqp_viewer(Some(selection), String::new(), 0, None);
+            } else {
+                front.draw_dialogue_viewer(Some(&selection), 0, "", &[]);
+            }
+            let rewards_top = 40 + section(requirements);
+            let end = rewards_top + section(rewards);
+            // The heading of a section with no entry is hidden; the shown parts follow each other from 40.
+            assert_eq!(
+                viewer_top(&front, "head_needs")?,
+                (requirements > 0).then_some(40),
+                "{case}"
+            );
+            assert_eq!(
+                viewer_top(&front, "head_rewards")?,
+                (rewards > 0).then_some(rewards_top),
+                "{case}"
+            );
+            for group in 0..3 {
+                assert_eq!(
+                    viewer_top(&front, &format!("need_{group}"))?,
+                    (group < groups(requirements)).then_some(50 + 20 * group as i32),
+                    "{case}: need_{group}"
+                );
+                assert_eq!(
+                    viewer_top(&front, &format!("gift_{group}"))?,
+                    (group < groups(rewards)).then_some(rewards_top + 10 + 20 * group as i32),
+                    "{case}: gift_{group}"
+                );
+            }
+            // Each entry uses the controls of its index in its group; a shown group's unused ones are hidden.
+            for entry in 0..6 {
+                let group = entry / 2;
+                if group < groups(requirements) {
+                    assert_eq!(
+                        viewer_top(&front, &format!("need_{group}/btn_needs_{entry}"))?.is_some(),
+                        entry < requirements,
+                        "{case}: requirement {entry}"
+                    );
+                    assert_eq!(
+                        viewer_top(&front, &format!("need_{group}/txt_needs_first_{entry}"))?.is_some(),
+                        entry < requirements,
+                        "{case}: requirement {entry}"
+                    );
+                }
+                if group < groups(rewards) {
+                    assert_eq!(
+                        viewer_top(&front, &format!("gift_{group}/btn_return_{entry}"))?.is_some(),
+                        entry < rewards,
+                        "{case}: reward {entry}"
+                    );
+                }
+            }
+            // `group_bottom` goes under the last part shown (to 40 when none is), and the window ends with it.
+            assert_eq!(viewer_top(&front, "group_bottom")?, Some(end), "{case}");
+            let window = front.nqp_window(VIEWER).ok_or("missing quest viewer")?;
+            let [_, top, _, bottom] = front
+                .ui
+                .windows
+                .window(window)
+                .ok_or("missing quest viewer")?
+                .rect();
+            assert_eq!(bottom - top, end + 20, "{case}");
+        }
+        Ok(())
+    }
+
+    #[test] // NQP-044A (Q-2409): a requirement's map button and a reward's pick are found in their sections.
+    fn nqp_044a_q2409_section_reward_buttons_are_found_in_their_groups_and_pick() -> TestResult {
+        let rows = section_rows(&[(6, 4)]);
+        let mut rows: Vec<_> = rows.iter().map(|(name, rows)| (*name, rows.clone())).collect();
+        // The third reward is picked.
+        if let Some((_, steps)) = rows.iter_mut().find(|(name, _)| *name == "quest_steps") {
+            *steps = steps.replace("item=13,count=1}", "item=13,count=1,pick=1}");
+        }
+        let rows: Vec<_> = rows.iter().map(|(name, rows)| (*name, rows.as_str())).collect();
+        let layout = sections_layout();
+        let mut front = quest_fixture_layout(layout.as_bytes(), SECTIONS, None, &rows)?;
+        quest_windows(&mut front, [0, 0])?;
+        let selection = DialogQuest {
+            quest: 1,
+            step: 1,
+            variant: 0,
+        };
+        front.draw_nqp_viewer(Some(selection), String::new(), 0, None);
+        let viewer = front.nqp.quests.viewer.as_ref().ok_or("missing viewer")?;
+        assert_eq!(
+            viewer.need_groups,
+            ["need_0", "need_0", "need_1", "need_1", "need_2", "need_2"]
+        );
+        assert_eq!(
+            viewer.reward_groups,
+            ["gift_0", "gift_0", "gift_1", "gift_1", "gift_2", "gift_2"]
+        );
+        assert_eq!(viewer.picks, BTreeSet::from([2]));
+        let button = front
+            .nqp_control(VIEWER, "gift_1/btn_return_2")
+            .ok_or("missing reward button")?;
+        let checked = |front: &FrontRuntime| -> TestResult<bool> {
+            let window = front.nqp_window(VIEWER).ok_or("missing quest viewer")?;
+            let node = front
+                .ui
+                .windows
+                .window(window)
+                .and_then(|view| view.tree.node(button))
+                .ok_or("missing reward button")?;
+            let ControlState::Button(state) = &node.control else {
+                return Err("not a button".into());
+            };
+            Ok(state.checked())
+        };
+        let mut frame = UiFrame::default();
+        frame.events.push(UiEvent::Click { node: button });
+        front.nqp_quest_input(&frame, None);
+        assert_eq!(
+            front.nqp.quests.viewer.as_ref().and_then(|viewer| viewer.pick),
+            Some(2)
+        );
+        assert!(checked(&front)?);
+        front.nqp_quest_input(&frame, None);
+        assert_eq!(
+            front.nqp.quests.viewer.as_ref().and_then(|viewer| viewer.pick),
+            None
+        );
+        assert!(!checked(&front)?);
+        Ok(())
     }
 }

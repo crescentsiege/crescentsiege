@@ -619,10 +619,55 @@ pub fn delayed(reference: &[Run], delay: f64, steps: &[f64]) -> Vec<Run> {
         .collect()
 }
 
+/// TST-051A item 9 (Q-2437): an `action_end` and the next `action_start` less than this many seconds apart are no rest.
+pub const SHORT_REST: f64 = 0.1;
+
+/// TST-051A item 9: how far under [`SHORT_REST`] a rest must be to count as shorter. Times written to three decimals
+/// put a rest of three frames (0.100 s) a rounding of the f64 subtraction under 0.1, which is no shorter.
+const REST_TOLERANCE: f64 = 1e-6;
+
+/// TST-051A item 9 (Q-2437): `events` with each `action_end` and the next `action_start` less than [`SHORT_REST`]
+/// after it taken out, so the two actions count as one: the reading of a picture can't tell a stance of one or two
+/// frames from none. Both sides go through it alike, CS's line and each reference run as recorded; the other events
+/// and their order are kept. An end and a start of the same frame are a rest of 0 s. A CS join (item 7, Q-2369) is
+/// left alone, being paired with the reference's ends and starts before any join is dropped (Q-2392): it neither
+/// ends nor starts a rest here.
+fn without_short_rests(events: &[Event]) -> Vec<Event> {
+    let mut lined: Vec<(usize, &Event)> = events.iter().enumerate().collect();
+    // By time, an end before a start of the same time, the line's order otherwise (the sort is stable).
+    lined.sort_by(|(_, a), (_, b)| {
+        a.t.total_cmp(&b.t)
+            .then_with(|| (a.kind == "action_start").cmp(&(b.kind == "action_start")))
+    });
+    let mut taken_out = BTreeSet::new();
+    let mut end: Option<(usize, f64)> = None;
+    for (index, event) in lined {
+        match event.kind.as_str() {
+            _ if event.join => end = None,
+            "action_end" => end = Some((index, event.t)),
+            "action_start" => {
+                if let Some((end_index, at)) = end.take()
+                    && event.t - at < SHORT_REST - REST_TOLERANCE
+                {
+                    taken_out.extend([end_index, index]);
+                }
+            }
+            _ => {}
+        }
+    }
+    events
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !taken_out.contains(index))
+        .map(|(_, event)| event.clone())
+        .collect()
+}
+
 /// Compares CS's event line `cs` with the reference runs `reference` over `window`, the steps' key times being `steps` (the
 /// `t` of each `[[step]]`, by index). TST-051A: the recording's `delay` (seconds) is taken off every reference time
 /// first, so the window holds both lines on one clock. `windows` are the windows of every row over the sequence: an
-/// event caused by a key in another row's window is that row's, not this one's ([`belongs`]).
+/// event caused by a key in another row's window is that row's, not this one's ([`belongs`]). Item 9 (Q-2437): before
+/// that, a rest too short to see is taken out of both lines ([`without_short_rests`]).
 pub fn compare_delayed(
     cs: &[Event],
     reference: &[Run],
@@ -631,9 +676,18 @@ pub fn compare_delayed(
     steps: &[f64],
     delay: f64,
 ) -> Outcome {
-    let reference = delayed(reference, delay, steps);
+    // TST-051A item 9 (Q-2437): on both sides, a rest under 0.1 s is none, read from the times as recorded.
+    let rested: Vec<Run> = reference
+        .iter()
+        .map(|run| Run {
+            frames_missed: run.frames_missed,
+            events: without_short_rests(&run.events),
+        })
+        .collect();
+    let reference = delayed(&rested, delay, steps);
     let reference = reference.as_slice();
-    let cs = within(cs, window, windows, steps);
+    let cs = without_short_rests(cs);
+    let cs = within(&cs, window, windows, steps);
     let runs: Vec<Vec<Event>> = reference
         .iter()
         .map(|run| within(&run.events, window, windows, steps))
@@ -1657,7 +1711,8 @@ mod tests {
         ]
     }
 
-    /// A reference take of the same swings that shows the joins at `joins` (each an end and a start 0.07 s on).
+    /// A reference take of the same swings that shows the joins at `joins`: each an end 0.07 s on and a start 0.2 s on,
+    /// a rest the picture shows (TST-051A item 9).
     fn take_with_joins(joins: &[f64]) -> Run {
         let clips = ["b", "a"];
         let mut events = vec![
@@ -1670,7 +1725,7 @@ mod tests {
         ];
         for (&at, clip) in joins.iter().zip(clips) {
             events.push(Event::new(at + 0.07, "action_end"));
-            events.push(Event::new(at + 0.07, "action_start").with_clip(clip));
+            events.push(Event::new(at + 0.2, "action_start").with_clip(clip));
         }
         run(events)
     }
@@ -1714,19 +1769,25 @@ mod tests {
         assert_eq!(result.status, Status::Fail, "{result:?}");
     }
 
-    /// TST-051A item 7: a join's end is a span as any end (item 2): a reference join seen 0.2 s after CS's frame,
-    /// 0.05 s past the end of its blend, meets it; 0.4 s after is too far, and without the blend 0.2 s is.
+    /// TST-051A item 7: a join's end is a span as any end (item 2): a reference join seen 0.11 s after CS's frame,
+    /// 0.05 s past the end of its blend, meets it; 0.4 s after is too far, and without the blend 0.11 s is. The take's
+    /// start comes 0.11 s after its end, a rest the picture shows (item 9).
     #[test]
     fn tst_051a_a_join_s_end_matches_in_its_blend() {
         let take = |at: f64| {
             let mut events = take_with_joins(&[]).events;
             events.push(Event::new(at, "action_end"));
-            events.push(Event::new(at, "action_start").with_clip("b"));
+            events.push(Event::new(at + 0.11, "action_start").with_clip("b"));
             run(events)
         };
         let mut cs = joined_swings(2.8);
         cs.retain(|event| !(event.join && event.t > 2.0));
-        let result = outcome(&cs, &[take(2.1)]);
+        for event in &mut cs {
+            if event.join && event.kind == "action_end" {
+                event.until = Some(1.96);
+            }
+        }
+        let result = outcome(&cs, &[take(2.01)]);
         assert_eq!(result.status, Status::Pass, "{result:?}");
         assert_eq!(outcome(&cs, &[take(2.3)]).status, Status::Fail);
         for event in &mut cs {
@@ -1734,7 +1795,7 @@ mod tests {
                 event.until = None;
             }
         }
-        assert_eq!(outcome(&cs, &[take(2.1)]).status, Status::Fail);
+        assert_eq!(outcome(&cs, &[take(2.01)]).status, Status::Fail);
     }
 
     /// TST-051A item 7 (Q-2392): CS's line of two standing swings joined at 1.9 s, its blend 0.1 s long.
@@ -1749,7 +1810,7 @@ mod tests {
     }
 
     /// A take of those swings whose first start shows 0.15 s late, with an end 0.16 s after each of `joins` and a
-    /// start 3 frames after that end.
+    /// start 3 frames (0.1 s, a rest the picture shows: TST-051A item 9) after that end.
     fn late_take(joins: &[f64]) -> Run {
         let mut events = vec![
             Event::new(1.0, "attack_on").with_step(0),
@@ -1789,7 +1850,8 @@ mod tests {
         events
     }
 
-    /// A take of those swings that shows the joins at `joins`, each an end 0.05 s after it and a start 0.1 s after it.
+    /// A take of those swings that shows the joins at `joins`, each an end 0.05 s after it and a start 0.15 s after it
+    /// (a rest of 0.1 s the picture shows, TST-051A item 9).
     fn showing(joins: &[f64]) -> Run {
         let mut events = vec![
             Event::new(1.0, "attack_on").with_step(0),
@@ -1798,7 +1860,7 @@ mod tests {
         ];
         for &at in joins {
             events.push(Event::new(at + 0.05, "action_end"));
-            events.push(Event::new(at + 0.1, "action_start").with_clip("a"));
+            events.push(Event::new(at + 0.15, "action_start").with_clip("a"));
         }
         run(events)
     }
@@ -1888,10 +1950,10 @@ mod tests {
             Event::new(1.42, "damage"),
             Event::new(2.32, "damage"),
             Event::new(2.85, "action_end"),
-            Event::new(2.9, "action_start").with_clip("b"),
+            Event::new(2.95, "action_start").with_clip("b"),
             Event::new(3.72, "damage"),
             Event::new(4.6, "action_end"),
-            Event::new(4.65, "action_start").with_clip("b"),
+            Event::new(4.7, "action_start").with_clip("b"),
             Event::new(5.47, "damage"),
             Event::new(6.35, "action_end"),
         ]);
@@ -1900,5 +1962,104 @@ mod tests {
         assert!(result.differences.is_empty(), "{result:?}");
         assert!(result.not_covered.is_empty(), "{result:?}");
         assert_eq!(result.compared, cs.len());
+    }
+
+    /// TST-051A item 9: a line's times and kinds.
+    fn line_of(events: &[Event]) -> Vec<(f64, &str)> {
+        events
+            .iter()
+            .map(|event| (event.t, event.kind.as_str()))
+            .collect()
+    }
+
+    /// TST-051A item 9: two standing swings with a rest from `end` to `start` between them, a line of either side.
+    fn rested_swings(end: f64, start: f64) -> Vec<Event> {
+        vec![
+            Event::new(1.0, "attack_on").with_step(0),
+            Event::new(1.03, "action_start").with_step(0).with_clip("a"),
+            Event::new(1.4, "damage"),
+            Event::new(end, "action_end"),
+            Event::new(start, "action_start").with_clip("b"),
+            Event::new(2.3, "damage"),
+            Event::new(2.8, "action_end"),
+        ]
+    }
+
+    /// TST-051A item 9: the same two swings as one action, with no rest between them.
+    fn one_action() -> Vec<Event> {
+        let mut events = rested_swings(1.9, 2.0);
+        events.drain(3..5);
+        events
+    }
+
+    /// TST-051A item 9 (Q-2437): a rest of one or two frames between two actions is none, on both sides: the end and
+    /// the start are taken out and the two actions are one, so a CS line with such a rest passes against a take that
+    /// goes on in one action, and the other way round. A rest of 0 s (an end and a start of one frame, not a join) and
+    /// a line that lists the start before its end are taken out alike; a CS join is item 7's and stays.
+    #[test]
+    fn tst_051a_q_2437_a_rest_of_one_or_two_frames_is_none_on_both_sides() {
+        let one = one_action();
+        for start in [1.9 + FRAME, 1.9 + 2.0 * FRAME, 1.9] {
+            let rested = rested_swings(1.9, start);
+            assert_eq!(line_of(&without_short_rests(&rested)), line_of(&one), "{start}");
+            let result = outcome(&one, &[run(rested.clone())]);
+            assert_eq!(result.status, Status::Pass, "the reference rests: {result:?}");
+            assert!(result.differences.is_empty(), "{result:?}");
+            let result = outcome(&rested, &[run(one.clone())]);
+            assert_eq!(result.status, Status::Pass, "CS rests: {result:?}");
+            assert!(result.differences.is_empty(), "{result:?}");
+        }
+        let mut listed = rested_swings(1.9, 1.9 + FRAME);
+        listed.swap(3, 4);
+        assert_eq!(line_of(&without_short_rests(&listed)), line_of(&one));
+        let joined: Vec<Event> = rested_swings(1.9, 1.9)
+            .into_iter()
+            .map(|event| {
+                if (event.t - 1.9).abs() < 1e-9 {
+                    event.joined()
+                } else {
+                    event
+                }
+            })
+            .collect();
+        assert_eq!(without_short_rests(&joined), joined);
+    }
+
+    /// TST-051A item 9 (Q-2437): a rest of 0.1 s or more stays: the two actions are two, on both sides, and against a
+    /// line that goes on in one action they are counted differently.
+    #[test]
+    fn tst_051a_q_2437_a_rest_of_0_1_s_or_more_is_two_actions() {
+        for start in [1.9 + 3.0 * FRAME, 2.0, 2.2] {
+            let rested = rested_swings(1.9, start);
+            assert_eq!(without_short_rests(&rested), rested, "{start}");
+            for (cs, take) in [(one_action(), rested.clone()), (rested.clone(), one_action())] {
+                let result = outcome(&cs, &[run(take)]);
+                assert_eq!(result.status, Status::Fail, "{start}");
+                assert!(
+                    result
+                        .differences
+                        .iter()
+                        .all(|d| d.kind == "count"
+                            && matches!(d.event.as_str(), "action_end" | "action_start")),
+                    "{result:?}"
+                );
+            }
+            let result = outcome(&rested, &[run(rested.clone())]);
+            assert_eq!(result.status, Status::Pass, "{result:?}");
+        }
+    }
+
+    /// TST-051A item 9 (Q-2437): the boundary. Times written to three decimals three frames apart (1.233 s and
+    /// 1.333 s) are 0.1 s apart, a rest, though their f64 difference is a rounding under 0.1; a millisecond less is
+    /// no rest.
+    #[test]
+    fn tst_051a_q_2437_a_rest_of_exactly_0_1_s_stays() {
+        assert!(std::hint::black_box(1.333) - std::hint::black_box(1.233) < SHORT_REST);
+        let three = rested_swings(1.233, 1.333);
+        assert_eq!(without_short_rests(&three), three);
+        assert_eq!(outcome(&one_action(), &[run(three)]).status, Status::Fail);
+        let under = rested_swings(1.234, 1.333);
+        assert_eq!(line_of(&without_short_rests(&under)), line_of(&one_action()));
+        assert_eq!(outcome(&one_action(), &[run(under)]).status, Status::Pass);
     }
 }

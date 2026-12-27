@@ -217,28 +217,32 @@ impl FrontRuntime {
             self.nqp_hidden(MAP, "grp_kind", self.map_shown("grp_kind"));
             return;
         }
-        if self.map_shown("grp_kind") {
-            let kind = self
-                .content
-                .profile
-                .list("hlp.world_map.note_kinds")
-                .unwrap_or_default()
-                .iter()
-                .find_map(|row| {
-                    let path = field(row, "button").and_then(profile_str)?;
-                    let path = cs_profile::engine::ui_bindings::foundation::world_map_note_kind_path(path);
-                    if !clicked(self, &path) {
-                        return None;
-                    }
-                    row_int(row, "kind").map(|kind| kind as u8)
-                });
-            if let Some(kind) = kind
-                && let Some(editor) = &mut self.nqp.map.editor
-            {
-                editor.note.kind = kind;
+        // HLP-073 and HLP-073A (Q-2411): a kind button in `grp_kind` counts while that popup shows; one inside the
+        // editor counts whenever the editor is open (the caller skips this while `grp_msg` shows). Either changes
+        // the kind at once and gives `edit_note` the focus again, keeping the editor and its text.
+        let kind_popup = self.map_shown("grp_kind");
+        let kind = self
+            .content
+            .profile
+            .list("hlp.world_map.note_kinds")
+            .unwrap_or_default()
+            .iter()
+            .find_map(|row| {
+                let path = field(row, "button").and_then(profile_str)?;
+                let path = cs_profile::engine::ui_bindings::foundation::world_map_note_kind_path(path);
+                if !(kind_popup || path.starts_with("grp_note_edit/")) || !clicked(self, &path) {
+                    return None;
+                }
+                row_int(row, "kind").map(|kind| kind as u8)
+            });
+        if let Some(kind) = kind
+            && let Some(editor) = &mut self.nqp.map.editor
+        {
+            editor.note.kind = kind;
+            if kind_popup {
                 self.nqp_hidden(MAP, "grp_kind", true);
-                self.focus_note_entry();
             }
+            self.focus_note_entry();
         }
         let save = clicked(self, "grp_note_edit/btn_save") || clicked(self, "grp_note_edit/btn_revise");
         let delete = clicked(self, "grp_note_edit/btn_delete");

@@ -436,6 +436,7 @@ fn seed_charter(db: &SqliteStorage, content: &ContentBundle, founder: &Player, n
         joined: START,
         donated: 0,
         last_online: START,
+        note: String::new(),
     };
     let clan = clans::Clan::new(
         founder.nation,

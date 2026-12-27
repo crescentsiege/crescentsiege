@@ -67,6 +67,8 @@ pub(crate) struct Settings {
     pub(crate) create_tier: u8,
     member_max: u16,
     pub(crate) notice_max: usize,
+    /// CSS-050A: graphemes of a member's own note; 0 refuses notes (`not_allowed`).
+    pub(crate) note_max: usize,
     pub(crate) grade_max: u8,
     pub(crate) name_hold: i64,
     pub(crate) create_npc: bool,
@@ -279,6 +281,7 @@ impl Settings {
             grade_max,
             member_max: int("clans.member_max", 50) as u16,
             notice_max: int("clans.notice_max", 256) as usize,
+            note_max: int("clans.note_max", 0) as usize,
             name_hold: int("clans.name_hold_days", 7) * 86_400,
             create_npc: boolean("clans.create_npc", false),
             create_level: int("clans.create_level", 1) as u16,
@@ -325,6 +328,20 @@ impl Settings {
             return Err(SocialCode::NameInvalid);
         }
         Ok(name)
+    }
+
+    /// CSS-050A: a member's note as stored: cleaned as a notice is (STR-030) but with its line
+    /// breaks removed, as every field without them has its control characters removed; at most
+    /// `clans.note_max` graphemes (`too_long`), and notes are refused `not_allowed` while it is 0.
+    pub(super) fn note(&self, raw: &str) -> Result<String, SocialCode> {
+        if self.note_max == 0 {
+            return Err(SocialCode::NotAllowed);
+        }
+        let text = clean(raw, false);
+        if clean_prefix(&text, self.note_max) != text {
+            return Err(SocialCode::TooLong);
+        }
+        wire_note(&text).ok_or(SocialCode::TooLong)
     }
 
     pub(super) fn clan_name(&self, raw: &str) -> Result<String, SocialCode> {
@@ -411,6 +428,15 @@ fn clean_prefix(text: &str, max_graphemes: usize) -> String {
         allow_line_breaks: false,
     }
     .sanitize(text)
+}
+
+/// Q: `ClanMembers.note` is a `string<128>`, and 32 graphemes (the most `clans.note_max` allows)
+/// can take more bytes than that, as can cleaning a 128-byte text (NFC may lengthen it). A note
+/// the wire cannot carry is refused (`too_long`) when set, never cut, and a stored one longer than
+/// that is sent as none.
+pub(super) fn wire_note(note: &str) -> Option<String> {
+    const NOTE_BYTES: usize = 128;
+    (note.len() <= NOTE_BYTES).then(|| note.to_owned())
 }
 
 pub(crate) fn clean(text: &str, allow_line_breaks: bool) -> String {

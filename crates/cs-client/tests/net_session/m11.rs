@@ -71,6 +71,7 @@ fn seed_chief(storage: &SqliteStorage, name: &str, clan_name: &str, x: f32, mone
                 joined: 1,
                 donated: 0,
                 last_online: 1,
+                note: String::new(),
             },
             payment: None,
         })))

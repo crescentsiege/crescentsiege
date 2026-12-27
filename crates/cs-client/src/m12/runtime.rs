@@ -355,6 +355,15 @@ impl FrontRuntime {
                 if let Some(id) = *copy {
                     windows.set_restore_eligible(id, false);
                     windows.hide_immediately(id);
+                } else if index == 0 {
+                    // UIS-023 with WKC-020: slot 0 uses the template's own window, which exists from the start. Until
+                    // a timer shows in it, its behaviour keeps it hidden, so a restore of an explicit
+                    // `ui.hide_all.restore` list naming `war_timer` (as closing the world map does, HLP-068) must not
+                    // show it as an empty frame at its unplaced position.
+                    windows.set_restore_eligible(base, false);
+                    if windows.window(base).is_some_and(|window| window.visible()) {
+                        windows.hide_immediately(base);
+                    }
                 }
                 continue;
             };

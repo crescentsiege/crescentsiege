@@ -229,6 +229,8 @@ fn roster(f: &mut Fixture) {
         level: 12,
         class: 1,
         online,
+        last_online: None,
+        note: String::new(),
     };
     f.reply(Reply::ClanMembers(p::ClanMembers {
         max: 20,
@@ -453,6 +455,8 @@ fn members(f: &mut Fixture, names: &[&str]) {
             level: 12,
             class: 1,
             online: true,
+            last_online: None,
+            note: String::new(),
         })
         .collect();
     f.reply(Reply::ClanMembers(p::ClanMembers { max: 20, members }));

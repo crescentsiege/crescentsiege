@@ -250,6 +250,7 @@ pub(in crate::zone) async fn run(ctx: &mut Zone, command: CombatTestCommand) -> 
                     position: resident.spawn.position,
                     heading: resident.spawn.heading,
                 },
+                super::super::super::ZoneEntry::Free,
             )
             .await
             .ok()?;

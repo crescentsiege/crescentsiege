@@ -1,15 +1,23 @@
 //! Local death, the M6 respawn prompt and the dead-player request policy.
 
 use cs_formats::{layout::WindowStyle, strings::format::Value, table::Table};
-use cs_profile::engine::hud::{HudString, WindowRole};
+use cs_profile::{
+    Profile,
+    engine::hud::{HudString, WindowRole},
+};
 use cs_ui::{
-    UiEvent, UiFrame,
+    NodeId, UiEvent, UiFrame,
     controls::{ControlState, list::Row},
+    tree::UiTree,
     windows::WindowManager,
 };
 use cs_world::entities::Entity;
 
-use super::{Alert, Event, Hud, Line, Text, windows::Lookup};
+use super::{
+    Alert, Event, Hud, Line, Text,
+    row_list::{RowControls, RowList},
+    windows::Lookup,
+};
 use crate::{
     front::{FrontRuntime, item_runtime},
     items::{
@@ -29,6 +37,8 @@ pub(super) struct Death {
     last_line: Option<f64>,
     pub last_killing_striker: Option<u32>,
     scrolls: Vec<Scroll>,
+    /// UIS-035A (Q-2408): the choice list when `List_item` is bound to row controls.
+    rows: RowList,
 }
 
 impl Hud {
@@ -211,18 +221,40 @@ impl FrontRuntime {
             return;
         };
         let lookup = Lookup::new(&self.content.profile, role, tree, None);
-        let Some(list_node) = lookup.find(tree, "List_item") else {
-            return;
-        };
-        let Some(ControlState::List(list)) = tree.node(list_node).map(|node| &node.control) else {
-            return;
-        };
         let ok = lookup.find(tree, "btn_ok");
-        let row = frame.events.iter().find_map(|event| match event {
-            UiEvent::RowDoubleClick { node, row } if *node == list_node => Some(*row),
-            UiEvent::Click { node } if Some(*node) == ok => list.selected(),
-            _ => None,
-        });
+        let clicked = |selected| {
+            ok.filter(|&node| frame.events.contains(&UiEvent::Click { node }))
+                .and(selected)
+        };
+        let row = match scroll_list(&self.content.profile, tree, &lookup) {
+            Some(ScrollList::Node(list_node)) => {
+                let Some(ControlState::List(list)) = tree.node(list_node).map(|node| &node.control) else {
+                    return;
+                };
+                frame.events.iter().find_map(|event| match event {
+                    UiEvent::RowDoubleClick { node, row } if *node == list_node => Some(*row),
+                    UiEvent::Click { node } if Some(*node) == ok => list.selected(),
+                    _ => None,
+                })
+            }
+            // UIS-035A (Q-2408): the rows take the presses and the wheel as the list does.
+            Some(ScrollList::Rows(controls)) => {
+                let window = hud.windows.id(role);
+                let wheel = frame
+                    .input
+                    .cursor
+                    .filter(|&point| {
+                        crate::items::core::window_at(&self.ui.windows, point, |_| true) == window
+                    })
+                    .map_or(0.0, |_| frame.camera_wheel[1]);
+                let events = hud.death.rows.input(tree, &controls, frame, wheel);
+                if let Some(tree) = hud.windows.tree_mut(&mut self.ui.windows, role) {
+                    hud.death.rows.sync(tree, &controls);
+                }
+                events.double.or_else(|| clicked(hud.death.rows.selected()))
+            }
+            None => return,
+        };
         let Some(row) = row else { return };
         let message = if row == 0 {
             ClientMessage::RespawnRequest
@@ -257,23 +289,49 @@ impl FrontRuntime {
     }
 }
 
-fn set_scroll_list(hud: &Hud, ui: &mut WindowManager, text: Text<'_>, scrolls: &[Scroll]) -> Option<()> {
+/// The resurrection choice list: its list node, or the row controls `hud.windows.resurrection.rows.List_item` binds
+/// it to (UIS-035A, Q-2408).
+enum ScrollList {
+    Node(NodeId),
+    Rows(RowControls),
+}
+
+fn scroll_list(profile: &Profile, tree: &UiTree, lookup: &Lookup<'_>) -> Option<ScrollList> {
+    match cs_profile::engine::hud::list_rows(profile, WindowRole::Resurrection.name(), "List_item") {
+        Some(binding) => {
+            RowControls::resolve(&binding, tree, |path| lookup.find_any(tree, path)).map(ScrollList::Rows)
+        }
+        None => lookup.find(tree, "List_item").map(ScrollList::Node),
+    }
+}
+
+fn set_scroll_list(hud: &mut Hud, ui: &mut WindowManager, text: Text<'_>, scrolls: &[Scroll]) -> Option<()> {
     let role = WindowRole::Resurrection;
     let tree = hud.windows.tree_mut(ui, role)?;
     let lookup = Lookup::new(text.profile, role, tree, None);
     lookup.find(tree, "btn_ok")?;
-    let node = lookup.find(tree, "List_item")?;
-    let ControlState::List(list) = &mut tree.node_mut(node)?.control else {
-        return None;
-    };
     let town = Row::new(text.hud(HudString::ResurrectionTown, &[]));
-    list.set_rows(
-        std::iter::once(town)
-            .chain(scrolls.iter().map(|scroll| Row::new(&scroll.label)))
-            .collect(),
-    );
-    list.set_row_height(hud.settings.respawn_row_height);
-    list.set_first_row(0);
-    list.set_selected(Some(0));
+    let rows = std::iter::once(town)
+        .chain(scrolls.iter().map(|scroll| Row::new(&scroll.label)))
+        .collect();
+    match scroll_list(text.profile, tree, &lookup)? {
+        ScrollList::Node(node) => {
+            let ControlState::List(list) = &mut tree.node_mut(node)?.control else {
+                return None;
+            };
+            list.set_rows(rows);
+            list.set_row_height(hud.settings.respawn_row_height);
+            list.set_first_row(0);
+            list.set_selected(Some(0));
+        }
+        // UIS-035A (Q-2408): the entries go into the rows from the first, the first selected.
+        ScrollList::Rows(controls) => {
+            let list = &mut hud.death.rows;
+            list.set_entries(rows);
+            list.set_first(0);
+            list.set_selected(Some(0));
+            list.sync(tree, &controls);
+        }
+    }
     Some(())
 }

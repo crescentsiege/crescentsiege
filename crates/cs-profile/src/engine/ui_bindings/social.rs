@@ -215,6 +215,16 @@ impl Spec {
     }
 }
 
+/// UIS-035A (Q-2408): each window's fixed bindings read as a list, by window.
+pub(super) fn list_bindings() -> impl Iterator<Item = (&'static str, &'static str)> {
+    WINDOWS.iter().flat_map(|group| group.iter()).flat_map(|spec| {
+        spec.controls
+            .iter()
+            .filter(|path| canonical_kind(path) == Kind::List)
+            .map(move |path| (spec.name, *path))
+    })
+}
+
 pub fn window_names(profile: &Profile) -> impl Iterator<Item = &str> {
     WINDOWS
         .iter()
@@ -698,7 +708,22 @@ pub fn expand_for<T: Tree>(tree: &T, profile: &Profile, name: &str, nation: u32)
         let node = candidate.filter(|&id| tree.node(id).is_some_and(|node| kind.matches(node.kind)));
         result.push(path, kind, requirement, node);
     };
-    for (path, kind) in spec.controls {
+    // UIS-035A (Q-2408): a list bound to rows of controls needs those controls instead of its list node.
+    let mut controls = spec.controls;
+    for list in crate::engine::hud::ROW_LISTS
+        .iter()
+        .filter(|(window, _)| *window == name)
+        .flat_map(|(_, lists)| lists.iter())
+    {
+        if let Some(rows) = crate::engine::hud::list_rows(profile, name, list)
+            && controls.remove(*list).is_some()
+        {
+            for (path, kind) in super::hud::row_list_controls(&rows) {
+                bind(path, kind, Required);
+            }
+        }
+    }
+    for (path, kind) in controls {
         let requirement = match name {
             "clan" | "clan_alt" if OPTIONAL_CLAN_CONTROLS.contains(&path.as_str()) => {
                 Optional { rule: "CSC-001" }

@@ -32,14 +32,17 @@ pub(super) fn destination(warp: &cs_formats::zone_server::Warp, heading: f32, se
     }
 }
 
-/// WLD-102, used by skill travel.
+/// WLD-102, used by walked-into warp areas and skill travel. `pays`: whether the move pays the
+/// castle entry fee (WAR-103, Q-2410: a walked-into area does, a skill's landing does not), so
+/// whether a purse short of it refuses the move here.
 pub(super) fn allowed(
     zone: &super::Zone,
     id: cs_proto::EntityId,
     warp: &cs_formats::zone_server::Warp,
+    pays: bool,
 ) -> bool {
     if let Some(player) = zone.residents.get(&id)
-        && let Some(refusal) = war_refusal(zone, player, warp.to_zone, u64::from(warp.price))
+        && let Some(refusal) = war_refusal(zone, player, warp.to_zone, u64::from(warp.price), pays)
     {
         refusal.send(&player.output);
         return false;
@@ -53,7 +56,7 @@ pub(super) fn refusal(
     warp: &cs_formats::zone_server::Warp,
 ) -> Option<(cs_proto::WarpCode, Vec<String>)> {
     if let Some(player) = zone.residents.get(&id)
-        && let Some(refusal) = war_refusal(zone, player, warp.to_zone, u64::from(warp.price))
+        && let Some(refusal) = war_refusal(zone, player, warp.to_zone, u64::from(warp.price), true)
     {
         return Some(refusal.warp());
     }
@@ -65,6 +68,7 @@ fn war_refusal(
     player: &super::Resident,
     to: cs_storage::ZoneId,
     price: u64,
+    pays: bool,
 ) -> Option<crate::war::EntryRefusal> {
     let wars = &zone.simulation.wars;
     wars.check_entry(
@@ -74,6 +78,9 @@ fn war_refusal(
         &zone.simulation.world_sessions(zone.world),
     )
     .and_then(|()| {
+        if !pays {
+            return Ok(());
+        }
         let price = if zone.simulation.objects.price == Price::Charged {
             price
         } else {
@@ -183,11 +190,9 @@ use cs_formats::zone_server::Warp;
 use cs_proto::{
     EntityId, Role, ServerMessage, WarpChoose, WarpCode, WarpEntry, WarpList, WarpResult, WarpSource,
 };
-use cs_storage::ItemLogKind;
 use tokio::time::Instant;
 
 use super::{Resident, Zone};
-use crate::inventory::{ItemOutcome, log};
 
 #[derive(Clone, Copy)]
 pub(super) enum Source {
@@ -408,51 +413,38 @@ impl Zone {
             result,
             place,
         };
-        if destination.zone != self.map.server.id && self.simulation.wars.castle_fee_zone(destination.zone) {
-            if let Some(player) = self.residents.get_mut(&entity) {
-                player.warping = true;
-            }
-            self.castle_warps.push((commit, fee));
-        } else {
-            let payment = (fee != 0).then(|| {
-                log(
-                    &player.character,
-                    ItemLogKind::Fee,
-                    None,
-                    fee,
-                    false,
-                    crate::login::now(),
-                )
-            });
-            let plan = self.world_fee(player, fee, payment);
-            self.begin_warp(plan, commit);
+        // NQS-104, WAR-103 (Q-2398, Q-2410, Q-2417): a warp pays its price and fee, and writes its
+        // new place, at the end of its teleport's or zone change's checks, after the familiar's
+        // dismissal record, so a refused one costs and moves nothing; a warp without a price as
+        // well. It waits for the zone's next transfer step (`warping` meanwhile: another warp is
+        // answered `busy` and move reports are held, ZON-103).
+        if let Some(player) = self.residents.get_mut(&entity) {
+            player.warping = true;
         }
+        self.queued_warps.push((commit, fee));
         true
     }
 
-    pub(super) async fn finish_castle_warps(&mut self) {
-        for (commit, fee) in std::mem::take(&mut self.castle_warps) {
+    pub(super) async fn finish_queued_warps(&mut self) {
+        // A held item write (test hooks) holds a queued warp as well: the warp's own write.
+        #[cfg(feature = "test-hooks")]
+        if self.hold_item_transfer_replies {
+            return;
+        }
+        for (commit, fee) in std::mem::take(&mut self.queued_warps) {
             let available = self
                 .residents
                 .get(&commit.entity)
                 .is_some_and(|player| player.alive() && !player.frozen && !player.inventory.transfer_pending);
             if available {
-                self.apply_warp(commit, Some(fee)).await;
+                self.apply_warp(commit, fee).await;
             } else {
                 self.fail_warp(commit);
             }
         }
     }
 
-    pub(super) async fn finish_warp(&mut self, commit: Commit, outcome: ItemOutcome<()>) {
-        if outcome.is_ok() {
-            self.apply_warp(commit, None).await;
-        } else {
-            self.fail_warp(commit);
-        }
-    }
-
-    async fn apply_warp(&mut self, commit: Commit, warp_charge: Option<u64>) {
+    async fn apply_warp(&mut self, commit: Commit, fee: u64) {
         let Commit {
             entity,
             destination,
@@ -463,12 +455,18 @@ impl Zone {
             player.warping = false;
         }
         match self
-            .place_warp(entity, destination, result.clone(), warp_charge, place)
+            .place_warp(entity, destination, result.clone(), Some(fee), place)
             .await
         {
             Ok(()) => {}
             Err(super::ZoneError::CastleFee(cs_proto::WkcCode::NotEnoughMoney)) => {
                 (result.code, result.args) = crate::war::fee_refusal().warp();
+                if let Some(player) = self.residents.get(&entity) {
+                    player.output.send(Role::World, ServerMessage::WarpResult(result));
+                }
+            }
+            Err(super::ZoneError::WarpPrice(code)) => {
+                result.code = code;
                 if let Some(player) = self.residents.get(&entity) {
                     player.output.send(Role::World, ServerMessage::WarpResult(result));
                 }

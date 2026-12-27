@@ -268,6 +268,9 @@ pub fn samples(ids: Ids) -> Vec<ClientMessage> {
         C::ClanMembersRequest(ClanMembersRequest {}),
         C::ClanTransferCandidatesRequest(ClanTransferCandidatesRequest {}),
         C::ClanTransfer(ClanTransfer { name: nobody() }),
+        C::ClanMemberNoteSet(ClanMemberNoteSet {
+            text: "note".to_owned(),
+        }),
         C::ClanPointsRequest(ClanPointsRequest {}),
         C::ClanDonate(ClanDonate { amount: 1 }),
         C::ClanMethodSet(ClanMethodSet {

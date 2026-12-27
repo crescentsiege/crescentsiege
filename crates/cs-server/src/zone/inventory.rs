@@ -941,7 +941,6 @@ enum TransferReply {
     Trade(EntityId),
     Stall(super::stalls::Sale),
     StatReset(stat_reset::Commit),
-    Warp(super::warp::Commit),
     Mall(super::mall::Commit),
 }
 
@@ -957,7 +956,6 @@ impl TransferReply {
             | Self::Trade(_)
             | Self::Stall(_)
             | Self::StatReset(_)
-            | Self::Warp(_)
             | Self::Mall(_) => false,
         }
     }
@@ -977,7 +975,6 @@ impl Zone {
             TransferReply::Trade(entity) => self.finish_trade_commit(entity, outcome),
             TransferReply::Stall(sale) => self.finish_stall_sale(sale, outcome),
             TransferReply::StatReset(commit) => self.finish_stat_reset(commit, outcome),
-            TransferReply::Warp(commit) => self.fail_warp(commit),
             TransferReply::Mall(commit) => self.finish_mall_transfer(
                 commit,
                 Err(outcome.err().map_or(cs_proto::ItemCode::Other, Into::into)),
@@ -1026,12 +1023,13 @@ impl Zone {
             if account != profile.storage_account_scope {
                 return Err(ItemError::WrongState);
             }
+            // ISV-071 (Q-2428): a stored item at or past the area's `size` (the area was made
+            // smaller) stays stored as it is, so the rewritten area keeps it. No request names such
+            // a place (`exists`, ISV-030: `stale`) and no free-place search reaches it, so a plan
+            // never puts an item there.
             if !profile.areas.iter().any(|(&id, area)| {
                 area.kind == crate::inventory::AreaKind::Storage
-                    && storage
-                        .slots
-                        .iter()
-                        .all(|slot| slot.place.area == id && slot.place.index < area.size)
+                    && storage.slots.iter().all(|slot| slot.place.area == id)
             }) {
                 return Err(ItemError::Stale);
             }
@@ -1085,10 +1083,6 @@ impl Zone {
         self.begin_item_transfer_with(plan, TransferReply::Stall(sale));
     }
 
-    pub(super) fn begin_warp(&mut self, plan: cs_storage::ItemTransfer, commit: super::warp::Commit) {
-        self.begin_item_transfer_with(plan, TransferReply::Warp(commit));
-    }
-
     pub(super) fn world_fee(
         &self,
         player: &Resident,
@@ -1109,6 +1103,78 @@ impl Zone {
             storage: None,
             log: entry.into_iter().collect(),
         }
+    }
+
+    /// NQS-104 with ISV-110 (Q-2410): a warp's own price, taken last, once every check of its
+    /// teleport or zone change has passed and the familiar's dismissal is recorded: the money, its
+    /// `fee` log row and the arrival in one write, then `InventoryUpdate { fee }`. The purse is
+    /// checked again here (short of the price: `money`); a write that cannot be made refuses the
+    /// warp `busy` or `other` and takes nothing. A warp without a price (`price` 0) writes only its
+    /// arrival here, at the same point, with no row (WAR-103, Q-2417).
+    pub(super) async fn pay_warp_price(
+        &mut self,
+        entity: EntityId,
+        destination: super::Placement,
+        price: u64,
+    ) -> Result<(), super::ZoneError> {
+        use super::ZoneError::WarpPrice;
+        use cs_proto::WarpCode;
+
+        let player = self.residents.get(&entity).ok_or(super::ZoneError::Missing)?;
+        if player.character.state.money < price {
+            return Err(WarpPrice(WarpCode::Money));
+        }
+        let entry = (price != 0).then(|| {
+            log(
+                &player.character,
+                ItemLogKind::Fee,
+                None,
+                price,
+                false,
+                crate::login::now(),
+            )
+        });
+        let mut plan = self.world_fee(player, price, entry);
+        self.validate_item_transfer(&plan, false)
+            .map_err(|error| match error {
+                ItemError::Busy => WarpPrice(WarpCode::Busy),
+                _ => WarpPrice(WarpCode::Other),
+            })?;
+        let mut characters = Vec::new();
+        plan.quests.clear();
+        for (id, holdings) in &plan.characters {
+            let Some(player) = self.resident_in_zone(*id) else {
+                continue;
+            };
+            let (character, quests) = self.plan_transfer_character(player, holdings);
+            if let Some(quests) = quests {
+                plan.quests.insert(*id, quests);
+            }
+            characters.push(character);
+        }
+        if let Some(area) = self.simulation.inventory.companion_area() {
+            for (_, holdings) in &mut plan.characters {
+                holdings.slots.retain(|slot| slot.place.area != area);
+            }
+        }
+        let effects = cs_storage::ItemServiceEffects {
+            familiar: None,
+            stats: None,
+            enrolment: None,
+            placement: Some((destination.zone, destination.position, destination.heading)),
+        };
+        let written = match self.simulation.storage.commit_item_service(plan, effects) {
+            Ok(write) => write.await.map_err(|error| error.to_string()),
+            Err(error) => Err(error.to_string()),
+        };
+        if let Err(error) = written {
+            tracing::warn!(entity, %error, "a warp's price could not be taken");
+            return Err(WarpPrice(WarpCode::Other));
+        }
+        for character in characters {
+            self.apply_transfer_character(character, InventoryReason::Fee, None);
+        }
+        Ok(())
     }
 
     fn begin_item_transfer_with(&mut self, mut plan: cs_storage::ItemTransfer, mut reply: TransferReply) {
@@ -1196,25 +1262,6 @@ impl Zone {
                     )
                     .map(TransferWrite::Items),
             ),
-            TransferReply::Warp(commit) => (
-                InventoryReason::Fee,
-                self.simulation
-                    .storage
-                    .commit_item_service(
-                        plan,
-                        cs_storage::ItemServiceEffects {
-                            familiar: None,
-                            stats: None,
-                            enrolment: None,
-                            placement: Some((
-                                commit.destination.zone,
-                                commit.destination.position,
-                                commit.destination.heading,
-                            )),
-                        },
-                    )
-                    .map(TransferWrite::Items),
-            ),
             TransferReply::Mall(commit) => (
                 InventoryReason::Mall,
                 self.simulation
@@ -1281,7 +1328,6 @@ impl Zone {
         for character in &characters {
             if let Some(player) = self.residents.get_mut(&character.entity) {
                 player.inventory.transfer_pending = true;
-                player.warping = matches!(reply, TransferReply::Warp(_));
             }
         }
         self.item_transfers.push(PendingTransfer {
@@ -1360,11 +1406,6 @@ impl Zone {
                         cs_storage::QuestStatus::Active
                     };
                 }
-            }
-            if let Some(TransferReply::Warp(commit)) = reply.as_deref() {
-                state.zone = commit.destination.zone;
-                state.position = commit.destination.position;
-                state.heading = commit.destination.heading;
             }
             if let Some(TransferReply::Service(request)) = reply.as_deref_mut()
                 && let Some(payment) = request.payment.take()
@@ -1509,7 +1550,6 @@ impl Zone {
                 self.finish_mall_transfer(commit, mall_balance.unwrap_or(Err(cs_proto::ItemCode::Other)));
             } else {
                 match pending.reply {
-                    TransferReply::Warp(commit) => self.finish_warp(commit, outcome).await,
                     TransferReply::Storage(request) => {
                         self.finish_committed_storage_move(*request, outcome).await
                     }

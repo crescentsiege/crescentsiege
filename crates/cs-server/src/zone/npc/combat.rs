@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, time::Duration};
 
 use cs_profile::Profile;
 use cs_proto::{
@@ -202,9 +202,36 @@ pub(in crate::zone) struct Targeting {
     attacking: bool,
     paused: Option<&'static str>,
     last_swing: Option<u64>,
+    /// SKS-039 (Q-2435): where the running chain of automatic casts counts from.
+    shot_anchor: Option<ShotAnchor>,
+    /// SKS-039 (Q-2436, Q-2446): auto-attack goes off when the shot kept at a lost target lands;
+    /// until then it stays on (the selection does not wait, WLD-035).
+    end_after_shot: bool,
     last_combat: Option<u64>,
     /// Q-1560: rate limit of the `info` line for a due swing that did not happen.
     pause_log: LogGate,
+}
+
+/// SKS-039 (Q-2435): the moment the first automatic cast of a chain started (its tick and how far
+/// into it, the `AttackStart`'s moment for one started while that message was handled), the
+/// interval in force and the casts started since. The next falls due at that moment + `count` ×
+/// the interval, on the first tick at or after it, so the rounding of one interval never adds to
+/// the next. A cast that starts later than its due tick (a pause, a target out of reach) starts a
+/// new chain, and so does a change of the interval.
+#[derive(Clone, Copy, Debug)]
+struct ShotAnchor {
+    tick: u64,
+    offset: Duration,
+    interval: f64,
+    count: u32,
+}
+
+impl ShotAnchor {
+    /// The tick on which the next automatic cast falls due.
+    fn due(&self, hz: u16) -> u64 {
+        let after = self.offset.as_secs_f64() + f64::from(self.count) * self.interval;
+        self.tick.saturating_add(ticks(after, hz))
+    }
 }
 
 impl Targeting {
@@ -215,6 +242,7 @@ impl Targeting {
     fn select(&mut self, target: Option<EntityId>) {
         if self.selected != target {
             self.stop();
+            self.end_after_shot = false;
         }
         self.selected = target;
     }
@@ -227,7 +255,40 @@ impl Targeting {
     pub(super) fn died(&mut self) {
         self.stop();
         self.last_swing = None;
+        self.shot_anchor = None;
+        self.end_after_shot = false;
         self.last_combat = None;
+    }
+
+    /// SKS-039 (Q-2435): whether the next automatic cast, of `interval` seconds, is still to
+    /// come on `tick`. Without a chain the last swing's interval counts.
+    fn shot_waiting(&self, tick: u64, interval: f64, hz: u16) -> bool {
+        match self.shot_anchor {
+            Some(anchor) => tick < anchor.due(hz),
+            None => self
+                .last_swing
+                .is_some_and(|last| tick.saturating_sub(last) < ticks(interval, hz)),
+        }
+    }
+
+    /// SKS-039 (Q-2435): an automatic cast started on `tick`, `offset` into it: on its due tick
+    /// with the same interval it is the chain's next, otherwise the first of a new one.
+    fn shot_started(&mut self, tick: u64, offset: Duration, interval: f64, hz: u16) {
+        let next = self
+            .shot_anchor
+            .filter(|anchor| anchor.interval.to_bits() == interval.to_bits() && tick == anchor.due(hz));
+        self.shot_anchor = Some(match next {
+            Some(anchor) => ShotAnchor {
+                count: anchor.count.saturating_add(1),
+                ..anchor
+            },
+            None => ShotAnchor {
+                tick,
+                offset,
+                interval,
+                count: 1,
+            },
+        });
     }
 
     pub(super) fn attack_target(&self) -> Option<EntityId> {
@@ -247,6 +308,10 @@ pub(in crate::zone) async fn request(player: EntityId, request: Request, ctx: &m
         // strike pause after a main fire with it.
         resident.casts.end_action();
     }
+    let started = match request {
+        Request::AttackStart(target) => Some(target),
+        _ => None,
+    };
     let zone = ctx.map.server.id;
     let Some(resident) = ctx.residents.get(&player).filter(|r| !r.frozen && r.alive()) else {
         // WLD-032 limits combat requests to respawn while dead.
@@ -313,6 +378,18 @@ pub(in crate::zone) async fn request(player: EntityId, request: Request, ctx: &m
         }
         resident.targeting.attacking = attacking;
     }
+    // SKS-039 (Q-2435): with no interval and no pause running, the first automatic cast starts
+    // while the accepted `AttackStart` is handled, counted from the message's moment as a
+    // requested `SkillCast` is; a basic strike still waits for the tick.
+    if let Some(target) = started
+        && matches!(targeting, Some((_, true)))
+        && ctx
+            .residents
+            .get(&player)
+            .is_some_and(|resident| ctx.automatic_skill(resident).is_some())
+    {
+        swing(ctx, player, target).await;
+    }
 }
 
 type StrikeCheck = Result<(), &'static str>;
@@ -335,24 +412,76 @@ fn check_attack_start(ctx: &Zone, resident: &Resident, target: EntityId) -> Stri
 /// WLD-035 clears selection and auto-attack on a loss of interest or despawn.
 pub(in crate::zone) fn interest_lost(viewer: EntityId, target: EntityId, ctx: &mut Zone) {
     ctx.cast_target_lost(viewer, target);
-    if let Some(player) = ctx.residents.get_mut(&viewer)
+    if let Some(player) = ctx.residents.get(&viewer)
         && player.targeting.selected == Some(target)
     {
         if player.targeting.attacking {
             debug!(zone = ctx.map.server.id, player = %viewer, %target, reason = "target_left_interest", "auto-attack stopped");
         }
-        player.targeting.select(None);
+        end_attack(ctx, viewer, true);
     }
 }
 
 pub(in crate::zone) fn despawned(target: EntityId, ctx: &mut Zone) {
     ctx.cast_target_gone(target, false);
-    for player in ctx.residents.values_mut() {
-        if player.targeting.selected == Some(target) {
-            if player.targeting.attacking {
-                debug!(zone = ctx.map.server.id, player = %player.spawn.id, %target, reason = "target_despawned", "auto-attack stopped");
-            }
-            player.targeting.select(None);
+    let selecting: Vec<_> = ctx
+        .residents
+        .iter()
+        .filter(|(_, player)| player.targeting.selected == Some(target))
+        .map(|(&id, player)| (id, player.targeting.attacking))
+        .collect();
+    for (id, attacking) in selecting {
+        if attacking {
+            debug!(zone = ctx.map.server.id, player = %id, %target, reason = "target_despawned", "auto-attack stopped");
+        }
+        end_attack(ctx, id, true);
+    }
+}
+
+/// WLD-035, SKS-039 (Q-2436, Q-2446): ends `id`'s auto-attack, with `deselect` clearing its
+/// selection too. The selection clears at once; the attack goes off at once too, or, while an
+/// automatic cast it kept at its lost target under `skills.auto_attack_target_lost = fires` is
+/// still casting or in flight, when that shot lands (`settle_held_ends`).
+pub(in crate::zone) fn end_attack(ctx: &mut Zone, id: EntityId, deselect: bool) {
+    let held = ctx
+        .residents
+        .get(&id)
+        .is_some_and(|player| player.targeting.attacking)
+        && ctx.lost_shot_pending(id);
+    let Some(player) = ctx.residents.get_mut(&id) else {
+        return;
+    };
+    if held {
+        if deselect {
+            // Q-2446: only the attack going off waits; the target's ring and bar go now.
+            player.targeting.selected = None;
+        }
+        player.targeting.end_after_shot = true;
+    } else if deselect {
+        player.targeting.select(None);
+    } else {
+        player.targeting.stop();
+    }
+}
+
+/// SKS-039 (Q-2436, Q-2446): auto-attack held on for a kept shot goes off once the shot has
+/// landed (or failed, or was interrupted). The zone tick lands flights before it swings, so this is the
+/// landing's tick.
+fn settle_held_ends(ctx: &mut Zone) {
+    let held: Vec<_> = ctx
+        .residents
+        .iter()
+        .filter(|(_, player)| player.targeting.end_after_shot)
+        .map(|(&id, _)| id)
+        .collect();
+    for id in held {
+        if ctx.lost_shot_pending(id) {
+            continue;
+        }
+        if let Some(player) = ctx.residents.get_mut(&id)
+            && std::mem::take(&mut player.targeting.end_after_shot)
+        {
+            player.targeting.stop();
         }
     }
 }
@@ -648,7 +777,15 @@ fn log_paused_swing(ctx: &Zone, id: EntityId, target: EntityId, reason: &'static
     }
 }
 
-fn check_swing_ready(ctx: &Zone, player: &Resident, target: EntityId, basic: bool) -> StrikeCheck {
+/// `basic` asks for the reach test and the disarmed state; `automatic` says the swing is an automatic
+/// cast, which no automatic cast's own pause holds (SKS-034, Q-2435).
+fn check_swing_ready(
+    ctx: &Zone,
+    player: &Resident,
+    target: EntityId,
+    basic: bool,
+    automatic: bool,
+) -> StrikeCheck {
     if basic && ctx.skill_active(player.spawn.id, StatusState::Disarmed) {
         return Err("disarmed");
     }
@@ -661,7 +798,7 @@ fn check_swing_ready(ctx: &Zone, player: &Resident, target: EntityId, basic: boo
     if player.locks.in_room {
         return Err("chat_room");
     }
-    if player.casts.swings_paused(ctx.tick) {
+    if player.casts.swings_paused(ctx.tick, automatic) {
         return Err("casting");
     }
     if player.inventory.trading() {
@@ -674,7 +811,7 @@ fn check_swing_ready(ctx: &Zone, player: &Resident, target: EntityId, basic: boo
 }
 
 pub(super) async fn tick(ctx: &mut Zone) {
-    let zone = ctx.map.server.id;
+    settle_held_ends(ctx);
     let attackers: Vec<_> = ctx
         .residents
         .iter_mut()
@@ -694,88 +831,110 @@ pub(super) async fn tick(ctx: &mut Zone) {
         })
         .collect();
     for (id, target) in attackers {
-        // Earlier strikes in this tick can kill an attacker or its target.
-        let Some(player) = ctx.residents.get(&id) else {
-            debug!(zone, attacker = %id, %target, reason = "attacker_left", "queued swing dropped");
-            continue;
-        };
-        if player.targeting.attack_target() != Some(target) {
-            debug!(zone, attacker = %id, %target, reason = "attack_ended", "queued swing dropped");
-            continue;
-        }
-        let automatic = ctx.automatic_skill(player);
-        let eligible = strike_eligibility(ctx, id, target).and_then(|()| {
-            if automatic.is_none() {
-                check_basic_strike(ctx, id, target)?;
-            }
-            if ctx.skill_active(id, StatusState::Stunned) {
-                return Err("stunned");
-            }
-            Ok(())
-        });
-        if let Err(reason) = eligible {
-            info!(zone, attacker = %id, %target, reason, "auto-attack ended before swing");
-            if let Some(player) = ctx.residents.get_mut(&id) {
-                player.targeting.stop();
-            }
-            continue;
-        }
-        let seconds = automatic.map_or(player.rule_stats.attack_interval, |(_, seconds)| seconds);
-        if seconds.is_finite()
-            && player
-                .targeting
-                .last_swing
-                .is_some_and(|last| ctx.tick.saturating_sub(last) < ticks(seconds, ctx.hz))
-        {
-            continue;
-        }
-        let ready = if seconds.is_finite() {
-            // WLD-080: the reach test applies to automatic casts too, unless
-            // `skills.auto_attack_on_fail = continue` (SKS-039, Q-1293).
-            let reach_test = automatic.is_none() || !ctx.simulation.skills.auto_attack_continue;
-            check_swing_ready(ctx, player, target, reach_test)
-        } else {
-            Err("attack_interval_unavailable")
-        };
-        let mut paused_log = None;
-        if let Some(player) = ctx.residents.get_mut(&id) {
-            let previous = std::mem::replace(&mut player.targeting.paused, ready.err());
-            if let Err(reason) = ready {
-                if previous != Some(reason) {
-                    debug!(zone, attacker = %id, %target, reason, "auto-attack paused before swing");
-                }
-                paused_log = player
-                    .targeting
-                    .pause_log
-                    .admit(ctx.tick, ctx.hz)
-                    .map(|suppressed| (reason, suppressed));
-            } else {
-                player.targeting.last_swing = Some(ctx.tick);
-            }
-        }
-        if let Some((reason, suppressed)) = paused_log {
-            log_paused_swing(ctx, id, target, reason, suppressed);
-        }
-        if ready.is_err() {
-            continue;
-        }
-        if let Some((skill, _)) = automatic {
-            debug!(zone, attacker = %id, %target, skill, "auto-attack invoking skill");
-            ctx.cast_automatic(id, skill, target).await;
-            continue;
-        }
-        resolve_strike(
-            id,
-            target,
-            Action {
-                kind: StrikeKind::Strike,
-                number: 0,
-            },
-            ctx,
-        )
-        .await;
+        swing(ctx, id, target).await;
     }
     tick_regen(ctx);
+}
+
+/// One due swing of `id` at `target`: a basic strike, or the cast of a matching `skills.auto_attack`
+/// row (WLD-080, SKS-039). The tick runs it for every attacker; an accepted `AttackStart` runs it
+/// at once for an automatic cast, which then counts from that message's moment (Q-2435).
+async fn swing(ctx: &mut Zone, id: EntityId, target: EntityId) {
+    let zone = ctx.map.server.id;
+    // Earlier strikes in this tick can kill an attacker or its target.
+    let Some(player) = ctx.residents.get(&id) else {
+        debug!(zone, attacker = %id, %target, reason = "attacker_left", "queued swing dropped");
+        return;
+    };
+    if player.targeting.attack_target() != Some(target) {
+        debug!(zone, attacker = %id, %target, reason = "attack_ended", "queued swing dropped");
+        return;
+    }
+    if player.targeting.end_after_shot {
+        // SKS-039 (Q-2436): auto-attack ends when the shot at the lost target lands.
+        return;
+    }
+    let automatic = ctx.automatic_skill(player);
+    let eligible = strike_eligibility(ctx, id, target).and_then(|()| {
+        if automatic.is_none() {
+            check_basic_strike(ctx, id, target)?;
+        }
+        if ctx.skill_active(id, StatusState::Stunned) {
+            return Err("stunned");
+        }
+        Ok(())
+    });
+    if let Err(reason) = eligible {
+        info!(zone, attacker = %id, %target, reason, "auto-attack ended before swing");
+        if let Some(player) = ctx.residents.get_mut(&id) {
+            player.targeting.stop();
+        }
+        return;
+    }
+    let seconds = automatic.map_or(player.rule_stats.attack_interval, |(_, seconds)| seconds);
+    let waiting = match automatic {
+        // SKS-039 (Q-2435): the chain's first moment + k × the interval.
+        Some(_) => player.targeting.shot_waiting(ctx.tick, seconds, ctx.hz),
+        None => player
+            .targeting
+            .last_swing
+            .is_some_and(|last| ctx.tick.saturating_sub(last) < ticks(seconds, ctx.hz)),
+    };
+    if seconds.is_finite() && waiting {
+        return;
+    }
+    let ready = if seconds.is_finite() {
+        // WLD-080: the reach test applies to automatic casts too, unless
+        // `skills.auto_attack_on_fail = continue` (SKS-039, Q-1293).
+        let reach_test = automatic.is_none() || !ctx.simulation.skills.auto_attack_continue;
+        check_swing_ready(ctx, player, target, reach_test, automatic.is_some())
+    } else {
+        Err("attack_interval_unavailable")
+    };
+    let mut paused_log = None;
+    // What a command starts counts from its arrival; zero while a tick runs (Q-2367, Q-2435).
+    let offset = ctx.request_offset;
+    if let Some(player) = ctx.residents.get_mut(&id) {
+        let previous = std::mem::replace(&mut player.targeting.paused, ready.err());
+        if let Err(reason) = ready {
+            if previous != Some(reason) {
+                debug!(zone, attacker = %id, %target, reason, "auto-attack paused before swing");
+            }
+            paused_log = player
+                .targeting
+                .pause_log
+                .admit(ctx.tick, ctx.hz)
+                .map(|suppressed| (reason, suppressed));
+        } else {
+            player.targeting.last_swing = Some(ctx.tick);
+            if automatic.is_some() {
+                player.targeting.shot_started(ctx.tick, offset, seconds, ctx.hz);
+                // SKS-034 (Q-2435): the new shot ends what is left of the last one's pause.
+                player.casts.end_shot();
+            }
+        }
+    }
+    if let Some((reason, suppressed)) = paused_log {
+        log_paused_swing(ctx, id, target, reason, suppressed);
+    }
+    if ready.is_err() {
+        return;
+    }
+    if let Some((skill, _)) = automatic {
+        debug!(zone, attacker = %id, %target, skill, "auto-attack invoking skill");
+        ctx.cast_automatic(id, skill, target).await;
+        return;
+    }
+    resolve_strike(
+        id,
+        target,
+        Action {
+            kind: StrikeKind::Strike,
+            number: 0,
+        },
+        ctx,
+    )
+    .await;
 }
 
 #[derive(Clone, Copy)]

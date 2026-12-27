@@ -98,7 +98,16 @@ const SLOT: &str = "\u{e000}";
 
 impl LineKinds {
     fn new(front: &FrontRuntime) -> Self {
-        let profile = &front.content.profile;
+        Self::from_strings(
+            Self::ids(&front.content.profile),
+            &front.content.strings,
+            &front.options.language,
+        )
+    }
+
+    /// Each string the client prints a line from, with the line's kind, in the order [Self::kind] breaks ties by:
+    /// the attack lines, the HUD's own lines (`cast_failed` among them), the vitals sets, then the skill strings.
+    fn ids(profile: &cs_profile::Profile) -> Vec<(&'static str, String)> {
         let mut ids: Vec<(&'static str, String)> = Vec::new();
         for (kind, role) in [
             ("attack_on", "attack_start"),
@@ -133,10 +142,18 @@ impl LineKinds {
                 ids.extend(message.by_class.into_iter().map(|row| (kind, row.string)));
             }
         }
-        let language = front.options.language.as_str();
+        ids
+    }
+
+    /// The templates of `ids`' strings in `language`, one per row, in the order of `ids`.
+    fn from_strings(
+        ids: Vec<(&'static str, String)>,
+        strings: &cs_formats::strings::Catalog,
+        language: &str,
+    ) -> Self {
         let mut templates = Vec::new();
         for (kind, id) in ids {
-            let resolved = front.content.strings.resolve(language, &id);
+            let resolved = strings.resolve(language, &id);
             let text = Formatter::new(resolved.language).format(&resolved.text, |_| Some(Value::Text(SLOT)));
             for (row, line) in text.lines().enumerate() {
                 let pieces: Vec<String> = line.split(SLOT).map(str::to_owned).collect();
@@ -155,10 +172,15 @@ impl LineKinds {
     }
 
     /// The kind of the line `text` as a string's first row: the matching one with the most literal text.
+    ///
+    /// TST-051A item 4 (Q-2391, Q-2399): among matches with equally much literal text the earliest template wins, so
+    /// the HUD's own lines, `cast_failed` among them, beat `skill_refused`: a cast's failure line ("Casting failed")
+    /// has the same text as a refusal string, and is still the cast's failure.
     fn kind(&self, text: &str) -> Option<&'static str> {
         self.templates
             .iter()
             .filter(|template| template.row == 0 && template.matches(text))
+            .rev()
             .max_by_key(|template| template.literal)
             .map(|template| template.kind)
     }
@@ -1400,5 +1422,50 @@ mod tests {
         assert_eq!(kinds.kind("Move closer to Wolf"), None);
         assert!(kinds.continues("attack_refused", "Move closer to Wolf"));
         assert!(!kinds.continues("skill_refused", "Move closer to Wolf"));
+    }
+
+    /// TST-051A item 4 (Q-2391, Q-2399): a cast that fails before its fire prints `hud.combat.cast_failed`; when a
+    /// `skills.messages.*` refusal string has the same text, the line is still `cast_failed`, the HUD's own string
+    /// listed first winning the tie, and a refusal with longer text is still `skill_refused`.
+    #[test]
+    fn tst_051a_a_cast_failure_line_with_a_refusal_s_text_is_cast_failed() {
+        use cs_formats::strings::{Catalog, parse_source, write};
+        let profile = cs_profile::Profile::defaults(
+            &cs_profile::engine::profile_schema().unwrap(),
+            &cs_profile::engine::engine_tables().unwrap(),
+        );
+        let refusals: Vec<_> = SkillString::ALL
+            .iter()
+            .map(|code| code.id())
+            .filter(|id| {
+                id.starts_with("skills.messages.") && !id.starts_with("skills.messages.interrupted_")
+            })
+            .filter(|&id| id != SkillString::Using.id())
+            .collect();
+        let [same, longer, ..] = refusals.as_slice() else {
+            panic!("fewer than two refusal strings: {refusals:?}")
+        };
+        let mut catalog = Catalog::new("en").unwrap();
+        for (namespace, source) in [
+            (
+                "hud",
+                format!("{:?} = 'Casting failed'\n", HudString::CastFailed.id()),
+            ),
+            (
+                "skills",
+                format!("{same:?} = 'Casting failed'\n{longer:?} = 'Casting failed: no target'\n"),
+            ),
+        ] {
+            let table = parse_source("en", namespace, source.as_bytes()).unwrap();
+            catalog
+                .insert(&format!("strings/en/{namespace}.csstr"), write(&table).unwrap())
+                .unwrap();
+        }
+        let ids = LineKinds::ids(&profile);
+        let position = |id: &str| ids.iter().position(|(_, listed)| listed == id).unwrap();
+        assert!(position(HudString::CastFailed.id()) < position(same), "{ids:?}");
+        let kinds = LineKinds::from_strings(ids, &catalog, "en");
+        assert_eq!(kinds.kind("Casting failed"), Some("cast_failed"));
+        assert_eq!(kinds.kind("Casting failed: no target"), Some("skill_refused"));
     }
 }

@@ -392,24 +392,36 @@ async fn sks_034_q_2390_a_main_cast_fires_its_fire_delay_later() {
     a.server.shutdown().await.unwrap();
 }
 
-/// SKS-034, SKS-039 (Q-2390): with `skills.busy_through_action`, an automatic cast that falls due
-/// in the pause after the last one's fire is not tried (no `SkillFailed { busy }`, no other
-/// refusal) and starts on the first tick after the pause. The automatic skill takes 0.5 s with a
-/// 0.2 s `fire_delay` and a 1 s `action_time`: started on tick S it fires on S + 14, its pause
-/// runs to S + 34, and the next cast, due by the 1 s interval (cast time + the 0.5 s gap) on
-/// S + 20, starts on S + 34.
-#[tokio::test]
-async fn sks_034_039_q_2390_an_automatic_cast_due_in_the_pause_after_fire_waits_for_its_end() {
-    let _timed = Timed::start("sks_039_q_2390_automatic_pause");
-    let rules = "rules.skill_timing = function(caster, skill)
-    if skill.id == 34 then
-        return {cast_time = 0.5, cooldown = 0, fire_delay = 0.2, action_time = 1}
-    end
-    return {cast_time = skill.cast_time, cooldown = skill.cooldown}
-end
-";
-    let mut a = Arena::with_rules(1, false, false, false, rules, "busy_through_action = true").await;
-    a.command(Command::MoveNpc(a.npc, [7.0, 0.0, 4.0])).await;
+/// A message of the automatic skill 34 that starts, fires or fails a cast.
+fn automatic_cast(message: &ServerMessage) -> bool {
+    matches!(
+        message,
+        ServerMessage::SkillCastStart(start) if start.skill == 34
+    ) || matches!(message, ServerMessage::SkillFire(fire) if fire.skill == 34)
+        || matches!(message, ServerMessage::SkillFailed(failed) if failed.skill == 34)
+        || matches!(message, ServerMessage::SkillInterrupted(_))
+}
+
+/// The caster's next `SkillCastStart` of the automatic skill 34.
+async fn automatic_start(a: &mut Arena) {
+    world_message(&mut a.caster, |message| match message {
+        ServerMessage::SkillCastStart(start) if start.skill == 34 => Some(()),
+        _ => None,
+    })
+    .await;
+}
+
+/// The caster's next `SkillFire` of the automatic skill 34.
+async fn automatic_fire(a: &mut Arena) -> SkillFire {
+    world_message(&mut a.caster, |message| match message {
+        ServerMessage::SkillFire(fire) if fire.skill == 34 => Some(fire),
+        _ => None,
+    })
+    .await
+}
+
+/// Puts item 9005 (kind 77, which the arena's `skills.auto_attack` row lists) in the right hand.
+async fn wield_automatic(a: &mut Arena) {
     a.caster
         .move_item(cs_bot::proto::ItemMove {
             seq: 80,
@@ -420,37 +432,353 @@ end
         })
         .unwrap();
     item_ok(&mut a.caster, 80).await;
+}
+
+/// SKS-034, SKS-039 (Q-2390): with `skills.busy_through_action`, an automatic cast that falls due
+/// in the pause after a manual cast's fire is not tried (no `SkillFailed { busy }`, no other
+/// refusal) and starts on the first tick after the pause; its interval then counts from that
+/// start. The automatic skill takes 0.5 s with a 0.2 s `fire_delay`: started with the
+/// `AttackStart` on tick S it fires on S + 14, and the next falls due by the 1 s interval (cast
+/// time + the 0.5 s gap) on S + 20. The instant manual skill 31, cast on S + 14, has a 1 s
+/// `action_time`: its pause runs to S + 34, where the next automatic cast starts, and the one
+/// after it on S + 54.
+#[tokio::test]
+async fn sks_034_039_q_2390_an_automatic_cast_due_in_a_manual_cast_s_pause_waits_for_its_end() {
+    let _timed = Timed::start("sks_039_q_2390_automatic_pause");
+    let rules = "rules.skill_timing = function(caster, skill)
+    if skill.id == 34 then
+        return {cast_time = 0.5, cooldown = 0, fire_delay = 0.2}
+    end
+    return {cast_time = skill.cast_time, cooldown = skill.cooldown,
+            action_time = if skill.id == 31 then 1 else 0}
+end
+";
+    let mut a = Arena::with_rules(1, false, false, false, rules, "busy_through_action = true").await;
+    a.command(Command::MoveNpc(a.npc, [7.0, 0.0, 4.0])).await;
+    wield_automatic(&mut a).await;
     a.caster.attack_start(a.npc).unwrap();
-    zone_barrier(&mut a.caster, a.npc, casting).await;
-    let started = |message: ServerMessage| match message {
-        ServerMessage::SkillCastStart(start) if start.skill == 34 => Some(start.cast_time),
-        _ => None,
+    automatic_start(&mut a).await;
+    a.tick(14).await;
+    let automatic = automatic_fire(&mut a).await;
+    effect(&mut a.caster, automatic.cast).await;
+    a.caster.skill_cast(request(31, None, None)).unwrap();
+    let shot = fire(&mut a.caster, 31).await;
+    effect(&mut a.caster, shot.cast).await;
+    // The interval falls due on S + 20, inside the pause that runs to S + 34.
+    a.tick(19).await;
+    zone_barrier(&mut a.caster, a.npc, automatic_cast).await;
+    a.tick(1).await;
+    automatic_start(&mut a).await;
+    a.tick(14).await;
+    automatic_fire(&mut a).await;
+    a.tick(5).await;
+    zone_barrier(&mut a.caster, a.npc, automatic_cast).await;
+    a.tick(1).await;
+    automatic_start(&mut a).await;
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-039, SKS-034 (Q-2435): the first automatic cast starts while the `AttackStart` is handled,
+/// counted from that message's moment, and the later ones fall due at that moment + k × the
+/// interval, each on the first tick at or after it, so no rounding adds up; an automatic cast's
+/// own pause after fire (`busy_through_action`) never holds the next one. The skill's 1.35 s
+/// cast time is read from its f32 column (1.350000024 s); with the 0.5 s gap the interval is
+/// 1.85 s, which counts as 37 ticks, the storage error adding none. The `AttackStart` arrives
+/// 17 ms into tick S: the first cast starts with it, before any tick, and fires on S + 28 (the
+/// first boundary at or after 17 ms + 1.35 s); the next ones start on S + 38, S + 75 and
+/// S + 112 (17 ms + k × 1.85 s), 37 ticks apart after the first, although each shot's own
+/// 0.8 s pause after its fire runs past the next one's start.
+#[tokio::test]
+async fn sks_039_q_2435_automatic_casts_count_from_the_attack_start_without_drift() {
+    let _timed = Timed::start("sks_039_q_2435_chain");
+    let rules = "rules.skill_timing = function(caster, skill)
+    return {cast_time = skill.cast_time, cooldown = skill.cooldown,
+            action_time = if skill.id == 34 then 0.8 else 0}
+end
+";
+    let skills = format!(
+        "{}\n{}",
+        include_str!("../../zone/skills_cast.toml").replace(
+            "name = \"test.auto\"\n",
+            "name = \"test.auto\"\ncast_time = 1.35\n"
+        ),
+        include_str!("../../zone/skills_effects.toml"),
+    );
+    let files = [("tables/skills.toml", skills.as_str())];
+    let extras = ArenaExtras {
+        rules,
+        settings: "busy_through_action = true",
+        files: &files,
+        ..ArenaExtras::default()
     };
-    let unwanted = |message: &ServerMessage| {
-        matches!(
-            message,
-            ServerMessage::SkillCastStart(_) | ServerMessage::SkillFire(_) | ServerMessage::SkillFailed(_)
-        )
+    let mut a = Arena::configured(1, false, false, false, None, extras).await;
+    a.command(Command::MoveNpc(a.npc, [7.0, 0.0, 4.0])).await;
+    wield_automatic(&mut a).await;
+    a.command(Command::RequestOffset(std::time::Duration::from_millis(17)))
+        .await;
+    a.caster.attack_start(a.npc).unwrap();
+    automatic_start(&mut a).await;
+    zone_barrier(&mut a.caster, a.npc, automatic_cast).await;
+    // The fire: on S + 28, not S + 27.
+    a.tick(27).await;
+    zone_barrier(&mut a.caster, a.npc, automatic_cast).await;
+    a.tick(1).await;
+    assert_eq!(automatic_fire(&mut a).await.target, Some(a.npc));
+    let mut now = 28;
+    for start in [38, 75, 112] {
+        a.tick(start - 1 - now).await;
+        zone_barrier(&mut a.caster, a.npc, automatic_cast).await;
+        a.tick(1).await;
+        automatic_start(&mut a).await;
+        a.tick(27).await;
+        automatic_fire(&mut a).await;
+        now = start + 27;
+    }
+    a.server.shutdown().await.unwrap();
+}
+
+/// An arena whose automatic skill 34 takes 0.5 s (10 ticks) and, with `weapon`, needs a weapon,
+/// with `settings` added to its skill settings; item 9005 is wielded and the NPC within range.
+async fn timed_automatic_arena(row_extra: &str, settings: &str) -> Arena {
+    let row = format!("name = \"test.auto\"\ncast_time = 0.5\n{row_extra}");
+    let skills = format!(
+        "{}\n{}",
+        include_str!("../../zone/skills_cast.toml").replace("name = \"test.auto\"\n", &row),
+        include_str!("../../zone/skills_effects.toml"),
+    );
+    let files = [("tables/skills.toml", skills.as_str())];
+    let extras = ArenaExtras {
+        settings,
+        files: &files,
+        ..ArenaExtras::default()
     };
-    for _ in 0..2 {
+    let mut a = Arena::configured(1, false, false, false, None, extras).await;
+    a.command(Command::MoveNpc(a.npc, [7.0, 0.0, 4.0])).await;
+    wield_automatic(&mut a).await;
+    a
+}
+
+/// SKS-036 (Q-2436): the fire checks the weapon again unless `skills.weapon_at_fire` is false.
+/// The automatic skill 34 needs a weapon; the one that let it start is put back in the bag
+/// during its 0.5 s cast. By default the fire refuses it (`SkillFailed { weapon }`, then
+/// `SkillInterrupted { failed }`); with `weapon_at_fire = false` it fires on its tick.
+#[tokio::test]
+async fn sks_036_q_2436_a_weapon_changed_during_the_cast_ends_it_only_with_weapon_at_fire() {
+    let _timed = Timed::start("sks_036_q_2436_weapon");
+    for at_fire in [true, false] {
+        let settings = if at_fire { "" } else { "weapon_at_fire = false" };
+        let mut a = timed_automatic_arena("weapon_any = true\n", settings).await;
+        a.caster.attack_start(a.npc).unwrap();
+        automatic_start(&mut a).await;
+        a.caster
+            .move_item(cs_bot::proto::ItemMove {
+                seq: 81,
+                from: Pos { area: 0, index: 0 },
+                to: Pos { area: 1, index: 4 },
+                serial: 14,
+                count: 0,
+            })
+            .unwrap();
+        item_ok(&mut a.caster, 81).await;
+        a.tick(9).await;
+        zone_barrier(&mut a.caster, a.npc, automatic_cast).await;
         a.tick(1).await;
-        assert_eq!(world_message(&mut a.caster, started).await, 0.5);
-        a.tick(13).await;
-        zone_barrier(&mut a.caster, a.npc, unwanted).await;
-        a.tick(1).await;
-        world_message(&mut a.caster, |message| match message {
-            ServerMessage::SkillFire(fire) if fire.skill == 34 => Some(()),
+        let outcome = world_message(&mut a.caster, |message| match message {
+            ServerMessage::SkillFire(fire) if fire.skill == 34 => Some(None),
+            ServerMessage::SkillFailed(failed) if failed.skill == 34 => Some(Some(failed.code)),
             _ => None,
         })
         .await;
-        zone_barrier(&mut a.caster, a.npc, unwanted).await;
-        // The interval falls due 6 ticks later, inside the 20-tick pause.
-        a.tick(19).await;
-        zone_barrier(&mut a.caster, a.npc, unwanted).await;
+        assert_eq!(
+            outcome,
+            at_fire.then_some(SkillCode::Weapon),
+            "weapon_at_fire = {at_fire}"
+        );
+        if at_fire {
+            let reason = world_message(&mut a.caster, |message| match message {
+                ServerMessage::SkillInterrupted(value) => Some(value.reason),
+                _ => None,
+            })
+            .await;
+            assert_eq!(reason, SkillInterruptedReason::Failed);
+        }
+        a.server.shutdown().await.unwrap();
     }
+}
+
+/// SKS-039, SKS-035 (Q-2436): an automatic cast whose target dies or vanishes during its 0.5 s
+/// cast is interrupted `target_lost` by default; with `skills.auto_attack_target_lost = fires` it
+/// goes on and fires on its tick without a target entity, aimed where the target was, and its
+/// landing hits nothing. Auto-attack ends with the target by default; under `fires` it ends on
+/// the tick the shot (in flight at 2 m/s) lands, while a vanished target's selection clears at
+/// once (Q-2446). A requested cast at a target that dies keeps
+/// `target_lost` either way.
+#[tokio::test]
+async fn sks_039_q_2436_an_automatic_cast_at_a_lost_target_fires_only_with_target_lost_fires() {
+    let _timed = Timed::start("sks_039_q_2436_target_lost");
+    for fires in [false, true] {
+        for killed in [true, false] {
+            let settings = if fires {
+                "auto_attack_target_lost = 'fires'"
+            } else {
+                ""
+            };
+            let mut a = timed_automatic_arena("flight_speed = 2\n", settings).await;
+            let npc = a.npc;
+            a.caster.attack_start(npc).unwrap();
+            automatic_start(&mut a).await;
+            a.tick(3).await;
+            a.command(if killed {
+                Command::Kill(npc)
+            } else {
+                Command::DespawnNpc(npc)
+            })
+            .await;
+            // Auto-attack ends at once, or under `fires` only when the kept shot lands; a vanished
+            // target's selection clears at once either way, a killed one's stays (Q-2446).
+            let (selected, on) = selection(&a).await;
+            assert_eq!(on, fires, "killed = {killed}");
+            assert_eq!(selected, killed.then_some(npc), "killed = {killed}");
+            let lost = |message: ServerMessage| match message {
+                ServerMessage::SkillInterrupted(value) => Some(Err(value.reason)),
+                ServerMessage::SkillFire(fire) if fire.skill == 34 => Some(Ok(fire)),
+                _ => None,
+            };
+            if !fires {
+                a.tick(1).await;
+                let interrupted = world_message(&mut a.caster, lost).await.err();
+                assert_eq!(
+                    interrupted,
+                    Some(SkillInterruptedReason::TargetLost),
+                    "killed = {killed}"
+                );
+                a.tick(10).await;
+                zone_barrier(&mut a.caster, a.passive, automatic_cast).await;
+            } else {
+                a.tick(6).await;
+                zone_barrier(&mut a.caster, a.passive, automatic_cast).await;
+                a.tick(1).await;
+                let shot = world_message(&mut a.caster, lost).await.unwrap();
+                // Aimed where the target stood (its ground height is the zone's).
+                let aim = shot.point.unwrap();
+                assert_eq!(shot.target, None, "killed = {killed}");
+                assert!(
+                    (aim[0] - 7.0).abs() < 1e-3 && (aim[2] - 4.0).abs() < 1e-3,
+                    "{aim:?}"
+                );
+                // In flight it still holds auto-attack on; it ends on the landing's tick.
+                let flight = (f64::from(shot.landing) * 20.0 - 1e-3).ceil() as u64;
+                assert!(flight > 1, "{}", shot.landing);
+                a.tick(flight - 1).await;
+                assert_eq!(
+                    selection(&a).await,
+                    (killed.then_some(npc), true),
+                    "killed = {killed}"
+                );
+                a.tick(1).await;
+                assert_eq!(
+                    selection(&a).await,
+                    (killed.then_some(npc), false),
+                    "killed = {killed}"
+                );
+                let landed = world_message(&mut a.caster, |message| match message {
+                    ServerMessage::SkillEffect(effect) if effect.cast == shot.cast => Some(effect),
+                    _ => None,
+                })
+                .await;
+                assert!(landed.entries.is_empty() && !landed.blocked, "killed = {killed}");
+            }
+            a.server.shutdown().await.unwrap();
+        }
+    }
+    // A requested cast keeps `target_lost` under `fires`.
+    let mut a = timed_automatic_arena("", "auto_attack_target_lost = 'fires'").await;
+    let npc = a.npc;
+    a.caster.skill_cast(request(34, Some(npc), None)).unwrap();
+    automatic_start(&mut a).await;
+    a.tick(3).await;
+    a.command(Command::Kill(npc)).await;
     a.tick(1).await;
-    assert_eq!(world_message(&mut a.caster, started).await, 0.5);
+    let outcome = world_message(&mut a.caster, |message| match message {
+        ServerMessage::SkillInterrupted(value) => Some(Some(value.reason)),
+        ServerMessage::SkillFire(fire) if fire.skill == 34 => Some(None),
+        _ => None,
+    })
+    .await;
+    assert_eq!(outcome, Some(SkillInterruptedReason::TargetLost));
     a.server.shutdown().await.unwrap();
+}
+
+/// SKS-033, SKS-039 (Q-2440): an automatic cast's start, which no message carried, has no range
+/// tolerance; its fire keeps it, as a requested cast's start does. Skill 34 reaches 5 m + the
+/// target's 2.5 m body radius (+ 1 m tolerance). At 8 m a requested cast of it starts and fires,
+/// but the automatic attempt at `AttackStart` (under `auto_attack_on_fail = continue`, so the
+/// reach test leaves it to the cast) fails `too_far`, and so does the next, an interval (1 s)
+/// later. At 7 m one starts; moved back to 8 m during its cast, it still fires.
+#[tokio::test]
+async fn sks_033_039_q_2440_an_automatic_cast_starts_in_range_without_the_tolerance() {
+    let _timed = Timed::start("sks_039_q_2440_range");
+    let mut a = timed_automatic_arena("", "auto_attack_on_fail = 'continue'").await;
+    let npc = a.npc;
+    a.command(Command::MoveNpc(npc, [14.0, 0.0, 4.0])).await;
+    a.caster.skill_cast(request(34, Some(npc), None)).unwrap();
+    let requested = start(&mut a.caster, 34).await;
+    a.tick(10).await;
+    let shot = fire(&mut a.caster, 34).await;
+    assert_eq!((shot.cast, shot.target), (requested.cast, Some(npc)));
+    effect(&mut a.caster, shot.cast).await;
+    a.caster.attack_start(npc).unwrap();
+    let refused = failed(&mut a.caster, SkillCode::TooFar).await;
+    assert_eq!((refused.skill, refused.seq), (34, None));
+    a.tick(19).await;
+    zone_barrier(&mut a.caster, a.npc, automatic_cast).await;
+    a.tick(1).await;
+    assert_eq!(failed(&mut a.caster, SkillCode::TooFar).await.skill, 34);
+    a.command(Command::MoveNpc(npc, [13.0, 0.0, 4.0])).await;
+    a.tick(19).await;
+    zone_barrier(&mut a.caster, a.npc, automatic_cast).await;
+    a.tick(1).await;
+    automatic_start(&mut a).await;
+    a.command(Command::MoveNpc(npc, [14.0, 0.0, 4.0])).await;
+    a.tick(10).await;
+    assert_eq!(automatic_fire(&mut a).await.target, Some(npc));
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-039 (Q-2441): an `AttackStop` ends no automatic cast that is already casting, and the
+/// interval runs on through it. The 0.5 s automatic cast starts with `AttackStart` (tick S); an
+/// `AttackStop` 3 ticks later leaves it to fire at S + 10; an `AttackStart` then does not cast at
+/// once: the next falls due at S + 20 (1 s), as if there had been no stop.
+#[tokio::test]
+async fn sks_039_q_2441_attack_stop_ends_no_automatic_cast_and_keeps_the_interval() {
+    let _timed = Timed::start("sks_039_q_2441_stop");
+    let mut a = timed_automatic_arena("", "").await;
+    let npc = a.npc;
+    a.caster.attack_start(npc).unwrap();
+    automatic_start(&mut a).await;
+    a.tick(3).await;
+    a.caster.attack_stop().unwrap();
+    a.tick(6).await;
+    zone_barrier(&mut a.caster, a.npc, automatic_cast).await;
+    a.tick(1).await;
+    assert_eq!(automatic_fire(&mut a).await.target, Some(npc));
+    a.caster.attack_start(npc).unwrap();
+    zone_barrier(&mut a.caster, a.npc, automatic_cast).await;
+    a.tick(9).await;
+    zone_barrier(&mut a.caster, a.npc, automatic_cast).await;
+    a.tick(1).await;
+    automatic_start(&mut a).await;
+    a.server.shutdown().await.unwrap();
+}
+
+/// The caster's selection and whether it auto-attacks, as the zone holds them.
+async fn selection(a: &Arena) -> (Option<EntityId>, bool) {
+    match a.command(Command::Inspect(a.owner)).await {
+        Reply::Player {
+            selected, attacking, ..
+        } => (selected, attacking),
+        other => panic!("{other:?}"),
+    }
 }
 
 /// SKS-034 (Q-2367): a requested cast counts its time from its arrival, not from the tick
@@ -1294,12 +1622,11 @@ async fn sks_039_q_1293_a_refused_manual_cast_keeps_auto_attack_on() {
         .unwrap();
     item_ok(&mut a.caster, 80).await;
     a.caster.attack_start(a.npc).unwrap();
-    zone_barrier(&mut a.caster, a.npc, casting).await;
+    // SKS-039 (Q-2435): the first automatic cast starts while the `AttackStart` is handled.
     let automatic = |message: ServerMessage| match message {
         ServerMessage::SkillFire(fire) if fire.skill == 34 => Some(fire.target),
         _ => None,
     };
-    a.tick(1).await;
     assert_eq!(world_message(&mut a.caster, automatic).await, Some(a.npc));
     a.caster.skill_cast(request(9_999, None, None)).unwrap();
     let refused = world_message(&mut a.caster, |message| match message {
@@ -1528,12 +1855,11 @@ async fn sks_039_the_automatic_interval_divides_by_the_attack_speed() {
         .unwrap();
     item_ok(&mut a.caster, 80).await;
     a.caster.attack_start(a.npc).unwrap();
-    zone_barrier(&mut a.caster, a.npc, casting).await;
+    // SKS-039 (Q-2435): the first automatic cast starts while the `AttackStart` is handled.
     let automatic = |message: ServerMessage| match message {
         ServerMessage::SkillFire(fire) if fire.skill == 34 => Some(()),
         _ => None,
     };
-    a.tick(1).await;
     world_message(&mut a.caster, automatic).await;
     a.tick(8).await;
     world_message(&mut a.caster, automatic).await;
@@ -1612,8 +1938,7 @@ end
         .unwrap();
     item_ok(&mut a.caster, 80).await;
     a.caster.attack_start(a.npc).unwrap();
-    zone_barrier(&mut a.caster, a.npc, casting).await;
-    a.tick(1).await;
+    // SKS-039 (Q-2435): the first automatic cast starts while the `AttackStart` is handled.
     world_message(&mut a.caster, |message| match message {
         ServerMessage::SkillCastStart(start) if start.skill == 34 => Some(()),
         _ => None,
@@ -1805,12 +2130,11 @@ async fn sks_039_q_1293_a_failed_form_choice_cast_keeps_auto_attack_on() {
         .unwrap();
     item_ok(&mut a.caster, 80).await;
     a.caster.attack_start(a.npc).unwrap();
-    zone_barrier(&mut a.caster, a.npc, casting).await;
+    // SKS-039 (Q-2435): the first automatic cast starts while the `AttackStart` is handled.
     let automatic = |message: ServerMessage| match message {
         ServerMessage::SkillFire(fire) if fire.skill == 34 => Some(()),
         _ => None,
     };
-    a.tick(1).await;
     world_message(&mut a.caster, automatic).await;
     a.caster.skill_cast(request(601, None, None)).unwrap();
     let token = world_message(&mut a.caster, |message| match message {
@@ -1866,12 +2190,11 @@ async fn sks_039_the_automatic_interval_adds_the_cast_time_to_the_gap() {
         .unwrap();
     item_ok(&mut a.caster, 80).await;
     a.caster.attack_start(a.npc).unwrap();
-    zone_barrier(&mut a.caster, a.npc, casting).await;
+    // SKS-039 (Q-2435): the first automatic cast starts while the `AttackStart` is handled.
     let started = |message: ServerMessage| match message {
         ServerMessage::SkillCastStart(start) if start.skill == 34 => Some(()),
         _ => None,
     };
-    a.tick(1).await;
     world_message(&mut a.caster, started).await;
     a.tick(25).await;
     world_message(&mut a.caster, |message| match message {
@@ -2020,6 +2343,137 @@ end
     let fallback = land(&mut a.caster, 295, Some(peer), None).await;
     assert_eq!(fallback.entries[0].result, SkillHitResult::Immune);
     assert_eq!(a.mp().await, before - 10);
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-110 `skill_cost.on_effect` (Q-2438): cast `skill` at `target`, the caster's mana being `before`; the order
+/// of its `SkillFire`, of any vitals update lowering the caster's mana, and of its `SkillEffect`, with that effect.
+async fn on_effect_order(
+    a: &mut Arena,
+    skill: u32,
+    target: EntityId,
+    before: u32,
+) -> (Vec<&'static str>, SkillEffect) {
+    a.caster.skill_cast(request(skill, Some(target), None)).unwrap();
+    timeout(WATCHDOG, async {
+        let mut order = Vec::new();
+        let mut cast = None;
+        loop {
+            match a.caster.recv().await.unwrap() {
+                ServerMessage::SkillFire(fire) if fire.skill == skill => {
+                    cast = Some(fire.cast);
+                    order.push("fire");
+                }
+                ServerMessage::SelfStats(stats) if stats.mp < before => order.push("cost"),
+                ServerMessage::SkillEffect(effect) if Some(effect.cast) == cast => {
+                    order.push("effect");
+                    return (order, effect);
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+/// SKS-110 `skill_cost.on_effect` (Q-2438, KOP-163): a status that lands on an NPC never takes hold for the cost,
+/// whatever its `npc_effect`. Cast at a monster, a one-target status skill with `on_effect` fires and lands `hit`
+/// (the status is held), but no mana is taken and no vitals update carries a cost, with a status of `npc_effect`
+/// false (14) or true (4). At a player the same skill's mana is taken in a vitals update after its `SkillFire` and
+/// just before its `SkillEffect` (Q-2389). A spell of the cast on the monster still takes hold, and without
+/// `on_effect` the cost is taken at fire, before the landing, at the monster too.
+#[tokio::test]
+async fn sks_110_q_2438_a_status_on_a_monster_takes_no_on_effect_mana() {
+    let _timed = Timed::start("sks_110_q_2438");
+    let rules = "rules.skill_cost = function(caster, skill)
+    if skill.id >= 296 and skill.id <= 298 then
+        return {mp = 7, hp = 0, item_count = 0, on_effect = true}
+    end
+    if skill.id == 299 then return {mp = 7, hp = 0, item_count = 0} end
+    return {mp = 0, hp = 0, item_count = 1}
+end
+";
+    // 296: status 14 (`npc_effect` false); 297: status 4 (`npc_effect` true); 298: status 14 and a spell; 299: status
+    // 14 paid at fire.
+    let statuses = [(296, 14), (297, 4), (298, 14), (299, 14)];
+    let rows: String = statuses
+        .iter()
+        .map(|(id, _)| {
+            format!(
+                "[[row]]\nid = {id}\nname = \"test.status_cost_{id}\"\naim = \"target\"\naffects = \"everyone\"\n\
+                 range_mode = \"unlimited\"\ncooldown = 0\nmp_cost = 3\n"
+            )
+        })
+        .collect();
+    let effects: String = statuses
+        .iter()
+        .map(|(id, status)| {
+            format!(
+                "[[row]]\nskill = {id}\norder = 0\nkind = \"status\"\nstatus = {status}\nduration = -1\n\
+                 beneficial = false\n"
+            )
+        })
+        .chain([
+            "[[row]]\nskill = 298\norder = 1\nkind = \"spell\"\namount = -1\nhit_mode = \"always\"\n"
+                .to_owned(),
+        ])
+        .collect();
+    let skills = format!(
+        "{}\n{}\n{rows}",
+        include_str!("../../zone/skills_cast.toml"),
+        include_str!("../../zone/skills_effects.toml"),
+    );
+    let effects = format!(
+        "{}\n{}\n{effects}",
+        include_str!("../../zone/skills_cast_effects.toml"),
+        include_str!("../../zone/skills_effects_rows.toml"),
+    );
+    let files = [
+        ("tables/skills.toml", skills.as_str()),
+        ("tables/skill_effects.toml", effects.as_str()),
+    ];
+    let extras = ArenaExtras {
+        rules,
+        files: &files,
+        ..ArenaExtras::default()
+    };
+    let mut a = Arena::configured(1, false, false, false, None, extras).await;
+    let (npc, peer) = (a.npc, a.peer);
+    let full = a.mp().await;
+
+    // At the monster: the cast fires and its status lands `hit`, but nothing takes hold for the cost.
+    for skill in [296, 297] {
+        let (order, landed) = on_effect_order(&mut a, skill, npc, full).await;
+        assert_eq!(order, ["fire", "effect"], "{skill}");
+        assert_eq!(
+            (landed.entries[0].target, landed.entries[0].result),
+            (npc, SkillHitResult::Hit),
+            "{skill}"
+        );
+        assert_eq!(a.mp().await, full, "{skill}");
+    }
+
+    // At a player the status takes hold: 7 mp, just before the `SkillEffect`.
+    let (order, landed) = on_effect_order(&mut a, 296, peer, full).await;
+    assert_eq!(order, ["fire", "cost", "effect"]);
+    assert_eq!(landed.entries[0].result, SkillHitResult::Hit);
+    let paid = full - 7;
+    assert_eq!(a.mp().await, paid);
+
+    // A spell takes hold on the monster: the cost is taken, once.
+    let (order, landed) = on_effect_order(&mut a, 298, npc, paid).await;
+    assert_eq!(order, ["fire", "cost", "effect"]);
+    assert_eq!(
+        (landed.entries[0].result, landed.entries[0].hp),
+        (SkillHitResult::Hit, -1)
+    );
+    assert_eq!(a.mp().await, paid - 7);
+
+    // Without `on_effect` the cost is taken at fire, at the monster too.
+    let (order, _) = on_effect_order(&mut a, 299, npc, paid - 7).await;
+    assert_eq!(order, ["fire", "cost", "effect"]);
+    assert_eq!(a.mp().await, paid - 14);
     a.server.shutdown().await.unwrap();
 }
 

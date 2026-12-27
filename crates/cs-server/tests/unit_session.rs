@@ -628,6 +628,7 @@ const EXPECTED: &[(&str, &str, &str, &str)] = &[
         "=",
     ),
     ("ClanTransfer", "SocialResult(NotInClan)", "=", "="),
+    ("ClanMemberNoteSet", "SocialResult(NotInClan)", "=", "="),
     ("ClanPointsRequest", "ClanPoints", "=", "="),
     ("ClanDonate", "SocialResult(NotInClan)", "=", "="),
     ("ClanMethodSet", "SocialResult(NotInClan)", "=", "="),

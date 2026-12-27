@@ -30,6 +30,12 @@ pub(in crate::zone) struct Settings {
     pub(super) busy_through_action: bool,
     /// `skills.auto_attack_on_fail = continue` (SKS-039, Q-1293): a failed automatic cast keeps auto-attack on.
     pub(in crate::zone) auto_attack_continue: bool,
+    /// `skills.auto_attack_target_lost = fires` (SKS-039, Q-2436): an automatic cast whose target dies
+    /// or vanishes while it casts goes on, fires where the target last was and hits nothing.
+    pub(super) auto_attack_target_lost_fires: bool,
+    /// `skills.weapon_at_fire` (SKS-036, Q-2436): whether the fire checks the weapon again; when
+    /// false, a weapon changed during the cast does not end it.
+    pub(super) weapon_at_fire: bool,
     /// `skills.interrupt_on = strikes_and_flagged` (SKS-035, Q-1605): every resolved enemy strike
     /// and the hits of `interrupts_casts` skills roll the `hit` interruption instead of hp loss.
     pub(in crate::zone) interrupt_on_strikes: bool,
@@ -77,6 +83,8 @@ impl Settings {
             auto_attack,
             busy_through_action: profile.bool("skills.busy_through_action").unwrap_or(false),
             auto_attack_continue: profile.str("skills.auto_attack_on_fail") == Some("continue"),
+            auto_attack_target_lost_fires: profile.str("skills.auto_attack_target_lost") == Some("fires"),
+            weapon_at_fire: profile.bool("skills.weapon_at_fire").unwrap_or(true),
             interrupt_on_strikes: profile.str("skills.interrupt_on") == Some("strikes_and_flagged"),
         }
     }

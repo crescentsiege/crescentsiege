@@ -784,14 +784,21 @@ z=0.0
         open_with(helper, LAYOUT, PAGES)
     }
 
+    /// The two note kinds of [open]: kind 0 (`btn_kind_0`, absent from [LAYOUT]) and kind 1, both in `grp_kind`.
+    const KINDS: &str = "note_kinds=[{kind=0,image='tex/pin.ktx2',size=10,button='btn_kind_0'},\
+                         {kind=1,image='tex/star.ktx2',size=16,button='btn_kind_1'}]";
+
     /// A runtime with the world map open in zone 14, with its own layout and pages.
     fn open_with(helper: &str, layout: &str, pages: &str) -> FrontRuntime {
+        open_with_kinds(helper, layout, pages, KINDS)
+    }
+
+    /// As [open_with], with `kinds` as the `hlp.world_map.note_kinds` line.
+    fn open_with_kinds(helper: &str, layout: &str, pages: &str, kinds: &str) -> FrontRuntime {
         let (mut front, _) = super::super::helper_tests::front_with(
             &format!(
                 "[hlp.world_map]\nfind_colours={{npc=0xff0000ff,monster=0xffff0000,chosen=0xff00ff00}}\n\
-                 find_arrow={{frames=['tex/find.ktx2'],step=0.5,size=10}}\n\
-                 note_kinds=[{{kind=0,image='tex/pin.ktx2',size=10,button='btn_kind_0'}},\
-                 {{kind=1,image='tex/star.ktx2',size=16,button='btn_kind_1'}}]\n{helper}"
+                 find_arrow={{frames=['tex/find.ktx2'],step=0.5,size=10}}\n{kinds}\n{helper}"
             ),
             "",
             &[("world_map_pages", pages), ("world_map_finds", FINDS)],
@@ -1227,6 +1234,123 @@ z=0.0
         assert_eq!(tip(&front), Some(shown));
         input(&mut front, UiFrame::default(), false);
         assert_eq!(tip(&front), None);
+    }
+
+    /// Takes the focus off every entry of the map, so a test sees the editor give it back.
+    fn blur(front: &mut FrontRuntime) {
+        let window = front.nqp_window(MAP).unwrap();
+        front
+            .ui
+            .windows
+            .window_mut(window)
+            .unwrap()
+            .tree
+            .focus_entry(None);
+    }
+
+    /// [LAYOUT] with `block` replaced by `with`; the block must be there.
+    fn layout_with(block: &str, with: &str) -> String {
+        assert_eq!(LAYOUT.matches(block).count(), 1, "{block}");
+        LAYOUT.replace(block, with)
+    }
+
+    /// `btn_kind` in the editor of [LAYOUT].
+    const KIND_TOGGLE: &str =
+        "[[root.children.children]]\nid='btn_kind'\nkind='button'\nrect=[40,30,60,50]\n";
+    /// `grp_kind` of [LAYOUT], holding `btn_kind_1`.
+    const KIND_POPUP: &str = "[[root.children]]\nid='grp_kind'\nkind='window'\nrect=[0,0,40,20]\n\
+                              [[root.children.children]]\nid='btn_kind_1'\nkind='button'\nrect=[0,0,20,20]\n";
+
+    /// HLP-073A (Q-2411): with every kind button inside `grp_note_edit` and no `btn_kind` or `grp_kind` in the layout,
+    /// a kind button changes the note's kind at once, keeps the editor open with its text, and gives `edit_note` the
+    /// focus again; the note keeps its centre and saves with the chosen kind.
+    #[test]
+    fn hlp_073a_kind_buttons_inside_the_editor_choose_without_a_kind_popup() {
+        let buttons = "[[root.children.children]]\nid='btn_memo'\nkind='button'\nrect=[40,30,60,50]\n\
+                       [[root.children.children]]\nid='btn_flag'\nkind='button'\nrect=[60,30,80,50]\n";
+        let layout = layout_with(KIND_TOGGLE, buttons).replace(KIND_POPUP, "");
+        assert!(!layout.contains("grp_kind") && !layout.contains("btn_kind"));
+        let kinds = "note_kinds=[{kind=0,image='tex/pin.ktx2',size=10,button='grp_note_edit/btn_memo'},\
+                     {kind=5,image='tex/star.ktx2',size=16,button='grp_note_edit/btn_flag'}]";
+        let mut front = open_with_kinds("open=[{zones=[14],page=2}]", &layout, PAGES, kinds);
+        assert!(front.nqp_control(MAP, "grp_kind").is_none());
+        let place = note_point(&front, [0.25, 0.5]);
+        input(&mut front, at(place, true, false), false);
+        assert!(front.map_shown("grp_note_edit"));
+        type_note(&mut front, "Camp");
+        let entry = front.nqp_control(MAP, ENTRY);
+        blur(&mut front);
+        press(&mut front, "grp_note_edit/btn_flag");
+        assert_eq!(
+            front.nqp.map.editor.as_ref().map(|editor| editor.note.kind),
+            Some(5)
+        );
+        assert!(front.map_shown("grp_note_edit"));
+        assert_eq!(text(&front, ENTRY), "Camp");
+        assert_eq!(front.map_tree().unwrap().focused_entry(), entry);
+        let [x, y] = place;
+        assert_eq!(
+            quads(&front, "tex/star.ktx2"),
+            [[x - 8.0, y - 8.0, x + 8.0, y + 8.0]]
+        );
+        // The other button switches back; save stores the chosen kind.
+        press(&mut front, "grp_note_edit/btn_memo");
+        assert_eq!(
+            front.nqp.map.editor.as_ref().map(|editor| editor.note.kind),
+            Some(0)
+        );
+        press(&mut front, "grp_note_edit/btn_flag");
+        press(&mut front, "grp_note_edit/btn_save");
+        assert!(!front.map_shown("grp_note_edit"));
+        let stored = front.stored_map_notes();
+        assert_eq!(
+            stored
+                .iter()
+                .map(|note| (note.kind, note.text.as_str()))
+                .collect::<Vec<_>>(),
+            [(5, "Camp")]
+        );
+    }
+
+    /// HLP-073 beside HLP-073A (Q-2411): with four kinds in `grp_kind`, `btn_kind` toggles the popup and each kind
+    /// button counts only while it shows; choosing one changes the kind, hides the popup and refocuses the entry.
+    #[test]
+    fn hlp_073_four_kind_popup_chooses_only_while_shown() {
+        let popup = "[[root.children]]\nid='grp_kind'\nkind='window'\nrect=[0,0,80,20]\n\
+                     [[root.children.children]]\nid='btn_kind_0'\nkind='button'\nrect=[0,0,20,20]\n\
+                     [[root.children.children]]\nid='btn_kind_1'\nkind='button'\nrect=[20,0,40,20]\n\
+                     [[root.children.children]]\nid='btn_kind_2'\nkind='button'\nrect=[40,0,60,20]\n\
+                     [[root.children.children]]\nid='btn_kind_3'\nkind='button'\nrect=[60,0,80,20]\n";
+        let layout = layout_with(KIND_POPUP, popup);
+        let kinds = "note_kinds=[{kind=0,image='tex/pin.ktx2',size=10,button='btn_kind_0'},\
+                     {kind=1,image='tex/star.ktx2',size=16,button='btn_kind_1'},\
+                     {kind=2,image='tex/pin.ktx2',size=12,button='btn_kind_2'},\
+                     {kind=3,image='tex/star.ktx2',size=14,button='btn_kind_3'}]";
+        let mut front = open_with_kinds("open=[{zones=[14],page=2}]", &layout, PAGES, kinds);
+        let place = note_point(&front, [0.25, 0.5]);
+        input(&mut front, at(place, true, false), false);
+        type_note(&mut front, "Gate");
+        let entry = front.nqp_control(MAP, ENTRY);
+        let kind = |front: &FrontRuntime| front.nqp.map.editor.as_ref().map(|editor| editor.note.kind);
+        // With the popup hidden a kind button does not count.
+        assert!(!front.map_shown("grp_kind"));
+        press(&mut front, "grp_kind/btn_kind_2");
+        assert_eq!(kind(&front), Some(0));
+        for chosen in [3, 1, 2, 0] {
+            press(&mut front, "grp_note_edit/btn_kind");
+            assert!(front.map_shown("grp_kind"), "kind {chosen}");
+            blur(&mut front);
+            press(&mut front, &format!("grp_kind/btn_kind_{chosen}"));
+            assert_eq!(kind(&front), Some(chosen));
+            assert!(!front.map_shown("grp_kind"), "kind {chosen}");
+            assert!(front.map_shown("grp_note_edit"), "kind {chosen}");
+            assert_eq!(front.map_tree().unwrap().focused_entry(), entry, "kind {chosen}");
+            assert_eq!(text(&front, ENTRY), "Gate");
+        }
+        // `btn_kind` also closes the popup it opened.
+        press(&mut front, "grp_note_edit/btn_kind");
+        press(&mut front, "grp_note_edit/btn_kind");
+        assert!(!front.map_shown("grp_kind"));
     }
 
     #[test]

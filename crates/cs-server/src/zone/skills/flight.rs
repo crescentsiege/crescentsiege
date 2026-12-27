@@ -82,6 +82,15 @@ impl Flights {
         self.by_id.contains_key(&cast)
     }
 
+    /// SKS-039 (Q-2436): whether a shot `caster` kept at a lost target is in flight.
+    pub(super) fn lost_shot(&self, caster: EntityId) -> bool {
+        self.per_caster.contains_key(&caster)
+            && self
+                .by_id
+                .values()
+                .any(|flight| flight.cast.caster == caster && flight.cast.lost_target)
+    }
+
     pub(super) fn landing_tick(&self, flight: &Flight, fire: u64) -> u64 {
         if self.by_id.len() >= 20_000
             || self

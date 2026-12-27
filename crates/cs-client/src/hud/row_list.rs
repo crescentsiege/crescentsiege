@@ -1,0 +1,719 @@
+//! A list made of ready row controls (UIS-035A, Q-2408): a window's list binding written into a run of rows, each a
+//! label, a button and a group, with a picture on the selected entry's row, instead of a list node (UIS-035).
+
+use std::collections::HashMap;
+
+use cs_formats::layout::{NodeKind, TextValue};
+use cs_profile::engine::hud::ListRows;
+use cs_ui::{
+    NodeId, UiEvent, UiFrame,
+    controls::{
+        ControlState,
+        list::{INHERIT_COLOUR, Row},
+    },
+    placement::contains,
+    tree::{UiNode, UiTree},
+};
+
+/// One row's controls in the window's tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RowNodes {
+    pub label: NodeId,
+    pub button: Option<NodeId>,
+    pub group: Option<NodeId>,
+}
+
+/// A `hud.windows.<window>.rows` binding resolved in the window's tree (UIS-035A).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RowControls {
+    pub rows: Vec<RowNodes>,
+    pub select: Option<NodeId>,
+}
+
+impl RowControls {
+    /// Resolves `binding` in `tree` with `find`. `None`, as for a missing list node, when a control it names is
+    /// missing or of another kind: a label must be a text, a button a button, a group a group and `select` an image.
+    pub(crate) fn resolve(
+        binding: &ListRows,
+        tree: &UiTree,
+        mut find: impl FnMut(&str) -> Option<NodeId>,
+    ) -> Option<Self> {
+        let mut control = |path: &str, kind: fn(&NodeKind) -> bool| {
+            find(path).filter(|&id| tree.node(id).is_some_and(|node| kind(&node.kind)))
+        };
+        let mut rows = Vec::with_capacity(binding.rows.len());
+        for row in &binding.rows {
+            let label = control(&row.label, |kind| matches!(kind, NodeKind::Text(_)))?;
+            let button = match &row.button {
+                Some(path) => Some(control(path, |kind| matches!(kind, NodeKind::Button { .. }))?),
+                None => None,
+            };
+            let group = match &row.group {
+                Some(path) => Some(control(path, |kind| matches!(kind, NodeKind::Window { .. }))?),
+                None => None,
+            };
+            rows.push(RowNodes { label, button, group });
+        }
+        let select = match &binding.select {
+            Some(path) => Some(control(path, |kind| matches!(kind, NodeKind::Image { .. }))?),
+            None => None,
+        };
+        (!rows.is_empty()).then_some(Self { rows, select })
+    }
+
+    /// The rectangle the rows take, hidden ones included: each row's group, else its label and button.
+    fn rect(&self, tree: &UiTree) -> Option<[i32; 4]> {
+        self.rows
+            .iter()
+            .flat_map(|row| match row.group {
+                Some(group) => [Some(group), None],
+                None => [Some(row.label), row.button],
+            })
+            .flatten()
+            .filter_map(|id| tree.node(id).map(|node| node.rect))
+            .reduce(|[l, t, r, b], [left, top, right, bottom]| {
+                [l.min(left), t.min(top), r.max(right), b.max(bottom)]
+            })
+    }
+}
+
+/// What a frame did to a list (UIS-035): the selection changed, or an entry was double-clicked.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RowEvents {
+    pub changed: bool,
+    pub double: Option<usize>,
+}
+
+/// What the list changes on a control, as the layout gives it, kept from before the first change (UIS-035A): a
+/// label's colour and a row control's tooltip, and `select`'s layout distance from row 0's label. `control_id`
+/// tells a control of another tree with the same node ID apart.
+#[derive(Debug, Clone)]
+struct Authored {
+    control_id: String,
+    colour: u32,
+    tooltip: Option<TextValue>,
+    offset: [i32; 2],
+}
+
+/// UIS-035A (Q-2408): a list bound to ready row controls: its entries (UIS-035 rows), the first shown (f) and the
+/// selection. The behaviour uses it as the list; [`Self::sync`] shows it in the rows and [`Self::input`] takes the
+/// rows' presses, double-clicks and the wheel.
+#[derive(Debug, Default)]
+pub(crate) struct RowList {
+    entries: Vec<Row>,
+    first: usize,
+    selected: Option<usize>,
+    remainder: f32,
+    authored: HashMap<NodeId, Authored>,
+}
+
+impl RowList {
+    pub(crate) fn entries(&self) -> &[Row] {
+        &self.entries
+    }
+
+    /// As the list's rows (UIS-035): the first entry shown and the selection stay when still in range.
+    pub(crate) fn set_entries(&mut self, entries: Vec<Row>) {
+        self.entries = entries;
+        self.set_first(self.first);
+        self.set_selected(self.selected);
+    }
+
+    /// f, the first entry shown, entry f + i in row i.
+    pub(crate) fn first(&self) -> usize {
+        self.first
+    }
+
+    pub(crate) fn set_first(&mut self, first: usize) {
+        self.first = first.min(self.entries.len());
+    }
+
+    pub(crate) fn selected(&self) -> Option<usize> {
+        self.selected
+    }
+
+    /// Whether the selection changed; an entry out of range selects none.
+    pub(crate) fn set_selected(&mut self, selected: Option<usize>) -> bool {
+        let selected = selected.filter(|&entry| entry < self.entries.len());
+        let changed = selected != self.selected;
+        self.selected = selected;
+        changed
+    }
+
+    /// UIS-035A: a left press in a shown row's `button`, or without one in its label, selects the row's entry, and
+    /// a double-click there is the list's. `wheel` (notches, 0 when the cursor is over another window) over the rows
+    /// moves f by one with more entries than rows; else, as the list without a scroll bar, the selection.
+    pub(crate) fn input(
+        &mut self,
+        tree: &UiTree,
+        controls: &RowControls,
+        frame: &UiFrame,
+        wheel: f32,
+    ) -> RowEvents {
+        let mut events = RowEvents::default();
+        let over = |id: NodeId| {
+            frame
+                .input
+                .cursor
+                .is_some_and(|point| tree.node(id).is_some_and(|node| node.hit_test(point)))
+        };
+        for (index, row) in controls.rows.iter().enumerate() {
+            let entry = self.first + index;
+            if entry >= self.entries.len() {
+                break;
+            }
+            let (pressed, double) = match row.button {
+                Some(button) => (
+                    frame.events.contains(&UiEvent::Down { node: button }),
+                    frame.input.left.double
+                        && frame.events.contains(&UiEvent::Click { node: button })
+                        && over(button),
+                ),
+                None => (
+                    frame.events.contains(&UiEvent::Click { node: row.label }),
+                    frame.events.contains(&UiEvent::DoubleClick { node: row.label }),
+                ),
+            };
+            events.changed |= pressed && self.set_selected(Some(entry));
+            if double {
+                events.double = Some(entry);
+            }
+        }
+        let wheel_over = frame
+            .input
+            .cursor
+            .is_some_and(|point| controls.rect(tree).is_some_and(|rect| contains(rect, point)));
+        let delta = if wheel_over && wheel != 0.0 {
+            wheel_delta(&mut self.remainder, wheel)
+        } else {
+            0
+        };
+        let count = self.entries.len();
+        let rows = controls.rows.len();
+        if delta != 0 && count > rows {
+            self.first = self.first.saturating_add_signed(delta as isize).min(count - rows);
+        } else if delta != 0 && count > 0 {
+            let entry = self.selected.map_or_else(
+                || if delta < 0 { count - 1 } else { 0 },
+                |selected| selected.saturating_add_signed(delta as isize).min(count - 1),
+            );
+            events.changed |= self.set_selected(Some(entry));
+        }
+        events
+    }
+
+    /// UIS-035A: shows the entries in the rows. Entry f + i goes into row i's label, its layout text never shown; an
+    /// entry's colour other than 0xEFFFFFFF colours its label, else the label keeps its layout colour; its tooltip
+    /// is the label's and the button's. A row without an entry is hidden: its group when given, else its label and
+    /// button. The selected entry's button is held down, and `select` is shown on its row at its layout distance
+    /// from row 0's label, hidden while the selected entry is not among those shown.
+    pub(crate) fn sync(&mut self, tree: &mut UiTree, controls: &RowControls) {
+        for (index, row) in controls.rows.iter().enumerate() {
+            let entry = self.first + index;
+            let shown = self.entries.get(entry).cloned();
+            for id in [Some(row.label), row.button].into_iter().flatten() {
+                let Some(authored) = self.authored(tree, id, None).cloned() else {
+                    continue;
+                };
+                let Some(node) = tree.node_mut(id) else {
+                    continue;
+                };
+                node.tooltip = shown
+                    .as_ref()
+                    .and_then(|entry| entry.tooltip.clone())
+                    .or(authored.tooltip);
+                if id != row.label {
+                    continue;
+                }
+                node.text = Some(shown.as_ref().map(|entry| entry.text.clone()).unwrap_or_default());
+                if let NodeKind::Text(text) = &mut node.kind {
+                    text.colour = shown
+                        .as_ref()
+                        .map(|entry| entry.colour)
+                        .filter(|&colour| colour != INHERIT_COLOUR)
+                        .unwrap_or(authored.colour);
+                }
+                if let ControlState::Text(state) = &mut node.control {
+                    state.spans = None;
+                    state.first_line = 0;
+                }
+            }
+            match (shown.is_some(), row.group) {
+                (false, Some(group)) => tree.set_hidden(group, true),
+                (shown, group) => {
+                    for id in [group, Some(row.label), row.button].into_iter().flatten() {
+                        tree.set_hidden(id, !shown);
+                    }
+                }
+            }
+            if let Some(button) = row.button
+                && let Some(node) = tree.node_mut(button)
+                && let ControlState::Button(state) = &mut node.control
+            {
+                state.set_checked(shown.is_some() && self.selected == Some(entry));
+            }
+        }
+        let Some(select) = controls.select else { return };
+        let origin = controls.rows.first().map(|row| row.label);
+        let Some(offset) = self
+            .authored(tree, select, origin)
+            .map(|authored| authored.offset)
+        else {
+            return;
+        };
+        let row = self
+            .selected
+            .and_then(|selected| selected.checked_sub(self.first))
+            .and_then(|index| controls.rows.get(index));
+        match row.and_then(|row| tree.layout_rect(row.label)) {
+            Some([x, y, _, _]) => {
+                move_layout(tree, select, [x + offset[0], y + offset[1]]);
+                tree.set_hidden(select, false);
+            }
+            None => tree.set_hidden(select, true),
+        }
+    }
+
+    /// The layout's values of `id`, kept the first time the list sees it; `origin` is the control `select`'s
+    /// distance is measured from.
+    fn authored(&mut self, tree: &UiTree, id: NodeId, origin: Option<NodeId>) -> Option<&Authored> {
+        let node = tree.node(id)?;
+        if self
+            .authored
+            .get(&id)
+            .is_none_or(|kept| kept.control_id != node.control_id)
+        {
+            let offset = origin
+                .and_then(|origin| {
+                    let [x, y, _, _] = tree.layout_rect(id)?;
+                    let [ox, oy, _, _] = tree.layout_rect(origin)?;
+                    Some([x - ox, y - oy])
+                })
+                .unwrap_or_default();
+            let colour = match &node.kind {
+                NodeKind::Text(text) => text.colour,
+                _ => INHERIT_COLOUR,
+            };
+            self.authored.insert(
+                id,
+                Authored {
+                    control_id: node.control_id.clone(),
+                    colour,
+                    tooltip: node.tooltip.clone(),
+                    offset,
+                },
+            );
+        }
+        self.authored.get(&id)
+    }
+}
+
+/// Moves `node` and its children so that its layout rectangle ([`UiTree::layout_rect`]) starts at `at`, its size
+/// kept. The distance from its parent is turned into layout units by the tree's UI scale.
+pub(crate) fn move_layout(tree: &mut UiTree, node: NodeId, [x, y]: [i32; 2]) {
+    let Some(parent) = tree.node(node).and_then(UiNode::parent) else {
+        return;
+    };
+    let Some([left, top, _, _]) = tree.layout_rect(parent) else {
+        return;
+    };
+    let factor = tree.scale().factor();
+    let authored = |distance: i32| (f64::from(distance) / factor).round() as i32;
+    tree.move_subtree(node, parent, [authored(x - left), authored(y - top)]);
+}
+
+/// Whole wheel notches as rows, up negative, the rest kept for the next frame (as the list's wheel, UIS-035).
+fn wheel_delta(remainder: &mut f32, notches: f32) -> i32 {
+    if !notches.is_finite() {
+        return 0;
+    }
+    let total = *remainder - notches;
+    *remainder = total.fract();
+    total as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use cs_formats::layout;
+    use cs_profile::engine::hud::{ListRow, ListRows};
+    use cs_ui::{
+        input::{CursorPosition, MouseButtonState, UiInput},
+        placement::UiScale,
+    };
+
+    use super::*;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    const LAYOUT_COLOUR: u32 = 0xff10_2030;
+
+    /// Three 20 px rows at 10, 30 and 50, each a group `row_N` holding (its children placed from the group's corner)
+    /// the text `label_N` (layout text "layout",
+    /// colour [`LAYOUT_COLOUR`]) and the button `btn_N`; a fourth row at 70 of a label only, `label_3`; and the
+    /// image `img_select` 4 px left of and 2 px above row 0's label.
+    fn tree() -> TestResult<UiTree> {
+        let mut source =
+            String::from("format=1\ndesign_size=[200,100]\n[root]\nkind='window'\nrect=[0,0,200,100]\n");
+        for row in 0..3 {
+            let top = 10 + 20 * row;
+            source.push_str(&format!(
+                "[[root.children]]\nid='row_{row}'\nkind='window'\nrect=[0,{top},200,{bottom}]\n\
+                 [[root.children.children]]\nid='btn_{row}'\nkind='button'\nrect=[0,0,200,20]\n\
+                 [[root.children.children]]\nid='label_{row}'\nkind='text'\nfont={{role='ui',size=12}}\n\
+                 colour={LAYOUT_COLOUR}\ntext={{literal='layout'}}\nrect=[10,0,190,20]\n",
+                bottom = top + 20
+            ));
+        }
+        source.push_str(&format!(
+            "[[root.children]]\nid='label_3'\nkind='text'\nfont={{role='ui',size=12}}\ncolour={LAYOUT_COLOUR}\n\
+             text={{literal='layout'}}\nrect=[10,70,190,90]\n\
+             [[root.children]]\nid='img_select'\nkind='image'\ntexture='ui/select.ktx2'\nrect=[6,8,194,32]\n"
+        ));
+        Ok(UiTree::new(
+            &layout::read(source.as_bytes())?.root,
+            UiScale::default(),
+        ))
+    }
+
+    /// The rows of [`tree`]: the three grouped rows with their buttons and the label-only row, with `img_select`.
+    fn controls(tree: &UiTree) -> TestResult<RowControls> {
+        let row = |index: usize| ListRow {
+            label: format!("row_{index}/label_{index}"),
+            button: Some(format!("row_{index}/btn_{index}")),
+            group: Some(format!("row_{index}")),
+        };
+        let binding = ListRows {
+            rows: vec![
+                row(0),
+                row(1),
+                row(2),
+                ListRow {
+                    label: "label_3".into(),
+                    button: None,
+                    group: None,
+                },
+            ],
+            select: Some("img_select".into()),
+        };
+        Ok(
+            RowControls::resolve(&binding, tree, |path| tree.find(path.split('/')))
+                .ok_or("rows not resolved")?,
+        )
+    }
+
+    fn entries(count: usize) -> Vec<Row> {
+        (0..count)
+            .map(|index| Row::new(format!("entry {index}")))
+            .collect()
+    }
+
+    fn node<'a>(tree: &'a UiTree, path: &str) -> TestResult<&'a UiNode> {
+        let id = tree.find(path.split('/')).ok_or("missing control")?;
+        Ok(tree.node(id).ok_or("missing node")?)
+    }
+
+    /// Each row's label text when its row is shown, `None` when hidden.
+    fn shown(tree: &UiTree) -> TestResult<Vec<Option<String>>> {
+        ["row_0/label_0", "row_1/label_1", "row_2/label_2", "label_3"]
+            .into_iter()
+            .map(|path| -> TestResult<Option<String>> {
+                let id = tree.find(path.split('/')).ok_or("missing label")?;
+                let text = tree.node(id).ok_or("missing node")?.text.clone();
+                Ok(tree.is_visible(id).then(|| text.unwrap_or_default()))
+            })
+            .collect()
+    }
+
+    fn checked(tree: &UiTree, path: &str) -> TestResult<bool> {
+        let ControlState::Button(state) = &node(tree, path)?.control else {
+            return Err("not a button".into());
+        };
+        Ok(state.checked())
+    }
+
+    /// The top-left of `img_select` when shown.
+    fn select_at(tree: &UiTree) -> TestResult<Option<[i32; 2]>> {
+        let id = tree.find(["img_select"]).ok_or("missing select")?;
+        let [x, y, _, _] = tree.node(id).ok_or("missing node")?.rect;
+        Ok(tree.is_visible(id).then_some([x, y]))
+    }
+
+    fn frame(events: Vec<UiEvent>, cursor: Option<[f64; 2]>, double: bool) -> UiFrame {
+        UiFrame {
+            events,
+            input: UiInput {
+                cursor: cursor.map(|[x, y]| CursorPosition { x, y }),
+                left: MouseButtonState {
+                    double,
+                    ..MouseButtonState::default()
+                },
+                ..UiInput::default()
+            },
+            ..UiFrame::default()
+        }
+    }
+
+    fn text(count: usize, range: std::ops::Range<usize>) -> Vec<Option<String>> {
+        let mut rows: Vec<_> = range.map(|index| Some(format!("entry {index}"))).collect();
+        rows.resize(count, None);
+        rows
+    }
+
+    #[test] // UIS-035A (Q-2408): entry f + i fills row i; rows without an entry are hidden, by their group if any.
+    fn uis_035a_q2408_fewer_as_many_and_more_entries_than_rows() -> TestResult {
+        let mut tree = tree()?;
+        let controls = controls(&tree)?;
+        let mut list = RowList::default();
+        for (count, labels) in [
+            (0, text(4, 0..0)),
+            (2, text(4, 0..2)),
+            (4, text(4, 0..4)),
+            (6, text(4, 0..4)),
+        ] {
+            list.set_entries(entries(count));
+            list.set_first(0);
+            list.sync(&mut tree, &controls);
+            assert_eq!(shown(&tree)?, labels, "{count} entries");
+            // The layout text is never shown: a row without an entry has none.
+            assert_eq!(
+                node(&tree, "label_3")?.text.as_deref(),
+                Some(if count < 4 { "" } else { "entry 3" })
+            );
+            // A hidden grouped row hides its group, its button with it; the label-only row hides its label.
+            assert_eq!(
+                tree.is_visible(tree.find(["row_1"]).ok_or("missing row")?),
+                count > 1
+            );
+        }
+        // With more entries than rows the wheel over the rows moves f by one, within 0 … entries − rows.
+        let over = Some([100.0, 40.0]);
+        for (wheel, first) in [(-1.0, 1), (-1.0, 2), (-1.0, 2), (1.0, 1)] {
+            let events = list.input(&tree, &controls, &frame(vec![], over, false), wheel);
+            list.sync(&mut tree, &controls);
+            assert_eq!((events, list.first()), (RowEvents::default(), first), "{wheel}");
+            assert_eq!(shown(&tree)?, text(4, first..first + 4));
+        }
+        // Not when the cursor is off the rows.
+        list.input(&tree, &controls, &frame(vec![], Some([100.0, 95.0]), false), -1.0);
+        assert_eq!(list.first(), 1);
+        // With no more entries than rows the wheel moves the selection, as the list's.
+        list.set_entries(entries(3));
+        list.set_first(0);
+        list.set_selected(None);
+        for (wheel, selected, changed) in [
+            (-1.0, 0, true),
+            (-1.0, 1, true),
+            (-1.0, 2, true),
+            (-1.0, 2, false),
+            (1.0, 1, true),
+        ] {
+            let events = list.input(&tree, &controls, &frame(vec![], over, false), wheel);
+            assert_eq!(
+                (list.selected(), events.changed),
+                (Some(selected), changed),
+                "{wheel}"
+            );
+            assert_eq!(list.first(), 0);
+        }
+        Ok(())
+    }
+
+    #[test] // UIS-035A (Q-2408): a press on a row's button, or on a label without one, selects its entry.
+    fn uis_035a_q2408_a_press_on_the_button_or_the_label_selects_and_holds_the_button() -> TestResult {
+        let mut tree = tree()?;
+        let controls = controls(&tree)?;
+        let mut list = RowList::default();
+        list.set_entries(entries(6));
+        list.set_first(1);
+        list.set_selected(Some(1));
+        list.sync(&mut tree, &controls);
+        // `select` keeps its layout distance from row 0's label (−4, −2) on the selected entry's row.
+        assert_eq!(select_at(&tree)?, Some([6, 8]));
+        assert!(checked(&tree, "row_0/btn_0")?);
+        let button = tree.find(["row_1", "btn_1"]).ok_or("missing button")?;
+        let events = list.input(
+            &tree,
+            &controls,
+            &frame(vec![UiEvent::Down { node: button }], None, false),
+            0.0,
+        );
+        list.sync(&mut tree, &controls);
+        assert_eq!(
+            events,
+            RowEvents {
+                changed: true,
+                double: None
+            }
+        );
+        assert_eq!(list.selected(), Some(2));
+        assert_eq!(select_at(&tree)?, Some([6, 28]));
+        assert!(checked(&tree, "row_1/btn_1")? && !checked(&tree, "row_0/btn_0")?);
+        // A press on the label of a row with a button does nothing; on a label without one it selects.
+        let grouped = tree.find(["row_2", "label_2"]).ok_or("missing label")?;
+        let single = tree.find(["label_3"]).ok_or("missing label")?;
+        let events = list.input(
+            &tree,
+            &controls,
+            &frame(vec![UiEvent::Click { node: grouped }], None, false),
+            0.0,
+        );
+        assert_eq!((events.changed, list.selected()), (false, Some(2)));
+        let events = list.input(
+            &tree,
+            &controls,
+            &frame(vec![UiEvent::Click { node: single }], None, false),
+            0.0,
+        );
+        list.sync(&mut tree, &controls);
+        assert_eq!((events.changed, list.selected()), (true, Some(4)));
+        assert_eq!(select_at(&tree)?, Some([6, 68]));
+        assert!(!checked(&tree, "row_1/btn_1")?);
+        // Pressing the selected entry again changes nothing.
+        let events = list.input(
+            &tree,
+            &controls,
+            &frame(vec![UiEvent::Click { node: single }], None, false),
+            0.0,
+        );
+        assert_eq!(events, RowEvents::default());
+        // `select` hides while the selected entry is not among those shown, and comes back with it.
+        list.set_selected(Some(0));
+        list.sync(&mut tree, &controls);
+        assert_eq!(select_at(&tree)?, None);
+        for row in 0..3 {
+            assert!(!checked(&tree, &format!("row_{row}/btn_{row}"))?, "{row}");
+        }
+        list.set_first(0);
+        list.sync(&mut tree, &controls);
+        assert_eq!(select_at(&tree)?, Some([6, 8]));
+        // A row without an entry takes no press.
+        list.set_entries(entries(1));
+        let events = list.input(
+            &tree,
+            &controls,
+            &frame(vec![UiEvent::Down { node: button }], None, false),
+            0.0,
+        );
+        assert_eq!((events, list.selected()), (RowEvents::default(), Some(0)));
+        Ok(())
+    }
+
+    #[test] // UIS-035A (Q-2408): a double-click on a row's button, or on a label without one, is the list's.
+    fn uis_035a_q2408_a_double_click_on_a_row_reports_its_entry() -> TestResult {
+        let mut tree = tree()?;
+        let controls = controls(&tree)?;
+        let mut list = RowList::default();
+        list.set_entries(entries(6));
+        list.set_first(2);
+        list.sync(&mut tree, &controls);
+        let button = tree.find(["row_1", "btn_1"]).ok_or("missing button")?;
+        let label = tree.find(["label_3"]).ok_or("missing label")?;
+        // The second release over the button: its click with a double-click.
+        let double = list.input(
+            &tree,
+            &controls,
+            &frame(vec![UiEvent::Click { node: button }], Some([100.0, 40.0]), true),
+            0.0,
+        );
+        assert_eq!(double.double, Some(3));
+        // A single click, or a double-click released off the button, is not one.
+        for (cursor, is_double) in [(Some([100.0, 40.0]), false), (Some([100.0, 95.0]), true)] {
+            let events = list.input(
+                &tree,
+                &controls,
+                &frame(vec![UiEvent::Click { node: button }], cursor, is_double),
+                0.0,
+            );
+            assert_eq!(events.double, None, "{cursor:?}");
+        }
+        let events = list.input(
+            &tree,
+            &controls,
+            &frame(vec![UiEvent::DoubleClick { node: label }], None, false),
+            0.0,
+        );
+        assert_eq!(events.double, Some(5));
+        // A double-click on a row's label when it has a button is not the row's.
+        let other = tree.find(["row_0", "label_0"]).ok_or("missing label")?;
+        let events = list.input(
+            &tree,
+            &controls,
+            &frame(vec![UiEvent::DoubleClick { node: other }], None, false),
+            0.0,
+        );
+        assert_eq!(events.double, None);
+        Ok(())
+    }
+
+    #[test] // UIS-035A (Q-2408), UIS-035: an entry's colour colours its label; 0xEFFFFFFF keeps the layout colour.
+    fn uis_035a_q2408_a_coloured_entry_colours_its_label_until_it_inherits_again() -> TestResult {
+        let colour = |tree: &UiTree, path: &str| -> TestResult<u32> {
+            let NodeKind::Text(text) = &node(tree, path)?.kind else {
+                return Err("not a text".into());
+            };
+            Ok(text.colour)
+        };
+        let mut tree = tree()?;
+        let controls = controls(&tree)?;
+        let mut list = RowList::default();
+        let mut rows = entries(4);
+        if let Some(row) = rows.get_mut(1) {
+            row.colour = 0xff00_ff00;
+            row.tooltip = Some(cs_formats::layout::TextValue::Literal("a tip".into()));
+        }
+        list.set_entries(rows);
+        list.sync(&mut tree, &controls);
+        assert_eq!(colour(&tree, "row_1/label_1")?, 0xff00_ff00);
+        assert_eq!(colour(&tree, "row_0/label_0")?, LAYOUT_COLOUR);
+        assert_eq!(
+            node(&tree, "row_1/btn_1")?.tooltip,
+            Some(cs_formats::layout::TextValue::Literal("a tip".into()))
+        );
+        // The coloured entry scrolls to row 0: row 1 takes back its layout colour and loses the tooltip.
+        list.set_entries(
+            entries(4)
+                .into_iter()
+                .chain([Row {
+                    colour: 0xff00_00ff,
+                    ..Row::new("blue")
+                }])
+                .collect(),
+        );
+        list.set_first(1);
+        list.sync(&mut tree, &controls);
+        assert_eq!(colour(&tree, "row_1/label_1")?, LAYOUT_COLOUR);
+        assert_eq!(colour(&tree, "label_3")?, 0xff00_00ff);
+        assert_eq!(node(&tree, "row_1/btn_1")?.tooltip, None);
+        list.set_entries(entries(5));
+        list.sync(&mut tree, &controls);
+        assert_eq!(colour(&tree, "label_3")?, LAYOUT_COLOUR);
+        Ok(())
+    }
+
+    #[test] // UIS-035A: a binding whose control is missing or of another kind is unresolved, as a missing list.
+    fn uis_035a_q2408_rows_with_a_missing_or_wrong_control_are_unresolved() -> TestResult {
+        let tree = tree()?;
+        let find = |path: &str| tree.find(path.split('/'));
+        for (label, button, select) in [
+            ("label_9", None, None),
+            ("row_0/btn_0", None, None),
+            ("label_3", Some("label_3"), None),
+            ("label_3", None, Some("label_3")),
+        ] {
+            let binding = ListRows {
+                rows: vec![ListRow {
+                    label: label.into(),
+                    button: button.map(str::to_owned),
+                    group: None,
+                }],
+                select: select.map(str::to_owned),
+            };
+            assert_eq!(
+                RowControls::resolve(&binding, &tree, find),
+                None,
+                "{label} {button:?} {select:?}"
+            );
+        }
+        Ok(())
+    }
+}

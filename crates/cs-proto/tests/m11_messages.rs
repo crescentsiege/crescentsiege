@@ -46,6 +46,8 @@ fn clan_member(sample: Sample) -> ClanMember {
         level: if sample == Sample::Full { u16::MAX } else { 0 },
         class: if sample == Sample::Full { u16::MAX } else { 0 },
         online: sample == Sample::Full,
+        last_online: (sample != Sample::Empty).then_some(if sample == Sample::Full { u64::MAX } else { 0 }),
+        note: sample.text(128, 0),
     }
 }
 
@@ -153,6 +155,11 @@ fn own_rank(sample: Sample) -> OwnRank {
         } else {
             i64::MIN
         },
+        change: if sample == Sample::Full {
+            i32::MAX
+        } else {
+            i32::MIN
+        },
     }
 }
 
@@ -249,6 +256,9 @@ fn client_messages(sample: Sample) -> Vec<ClientMessage> {
         ClientMessage::ClanTransferCandidatesRequest(ClanTransferCandidatesRequest {}),
         ClientMessage::ClanTransfer(ClanTransfer {
             name: sample.text(32, 0),
+        }),
+        ClientMessage::ClanMemberNoteSet(ClanMemberNoteSet {
+            text: sample.text(128, 0),
         }),
         ClientMessage::ClanPointsRequest(ClanPointsRequest {}),
         ClientMessage::ClanDonate(ClanDonate {
@@ -688,6 +698,7 @@ fn t_msg_41_m11_rejects_wire_errors_before_allocating() {
         (0x0c30, vec![1, 0, b'x', 33, 0, 0]),
         (0x0b01, 49u16.to_le_bytes().to_vec()),
         (0x0b0a, 1025u16.to_le_bytes().to_vec()),
+        (0x0b13, 129u16.to_le_bytes().to_vec()),
         (0x0c33, 513u16.to_le_bytes().to_vec()),
     ];
     let mail = |count| {
@@ -1023,4 +1034,157 @@ fn m11_named_fuzz_seeds_decode_and_cover_every_id() {
             .filter(|&id| is_m11(id))
             .collect(),
     );
+}
+
+/// MSG-001, CSS-037, CSS-050A (Q-2425): each `ClanMembers` row ends with `last_online
+/// option<UtcTime>` (a u8 tag, then u64 LE seconds) and `note string<128>` (u16 LE length, then the
+/// bytes); `ClanMemberNoteSet` is 0x0B13, client to server, reliable, class `social`, accepted in
+/// `in_world` only, its body the note as a `string<128>`. The named seeds decode to these and
+/// re-encode byte for byte; a 129-byte note fails both ways.
+#[test]
+fn q_2425_clan_member_last_online_note_and_note_set_wire_shape() {
+    use SessionState::*;
+    let list = ServerMessage::ClanMembers(ClanMembers {
+        max: 1,
+        members: vec![ClanMember {
+            name: "name".into(),
+            duty: 3,
+            level: 4,
+            class: 5,
+            online: false,
+            last_online: Some(1_800_000_000),
+            note: "note".into(),
+        }],
+    });
+    let body = list.encode(0).unwrap();
+    let mut expected = vec![1, 0, 1, 0, 4, 0];
+    expected.extend(b"name");
+    expected.extend([3, 4, 0, 5, 0, 0, 1]);
+    expected.extend(1_800_000_000u64.to_le_bytes());
+    expected.extend([4, 0]);
+    expected.extend(b"note");
+    assert_eq!(body, expected);
+    let seed = include_bytes!("../fuzz/corpus/message_decode/m11_0b0c_clan_members");
+    assert_eq!(seed[..4], [0x0c, 0x0b, 0, 0]);
+    assert_eq!(&seed[4..], body.as_slice());
+    assert_eq!(ServerMessage::decode(0x0b0c, &seed[4..], 0).unwrap(), list);
+
+    // An online member has no time; its row ends with the tag 0 and the empty note.
+    let online = ServerMessage::ClanMembers(ClanMembers {
+        max: 1,
+        members: vec![ClanMember {
+            name: "name".into(),
+            duty: 3,
+            level: 4,
+            class: 5,
+            online: true,
+            last_online: None,
+            note: String::new(),
+        }],
+    });
+    let online_body = online.encode(0).unwrap();
+    assert_eq!(online_body[online_body.len() - 4..], [1, 0, 0, 0]);
+    assert_eq!(ServerMessage::decode(0x0b0c, &online_body, 0).unwrap(), online);
+
+    let set = ClientMessage::ClanMemberNoteSet(ClanMemberNoteSet { text: "note".into() });
+    assert_eq!(set.id(), 0x0b13);
+    let set_body = set.encode(0).unwrap();
+    assert_eq!(set_body, [&[4, 0][..], b"note"].concat());
+    assert_eq!(set.max_body_len(), 2 + 128);
+    let info = client_message_info(0x0b13).unwrap();
+    assert_eq!(info.name, "ClanMemberNoteSet");
+    assert!(info.reliable);
+    assert_eq!(info.class, MessageClass::Social);
+    assert_eq!(info.states, &[InWorld]);
+    assert!(server_message_info(0x0b13).is_none());
+    let seed = include_bytes!("../fuzz/corpus/message_decode/m11_0b13_clan_member_note_set");
+    assert_eq!(seed[..4], [0x13, 0x0b, 0, 0]);
+    assert_eq!(&seed[4..], set_body.as_slice());
+    assert_eq!(ClientMessage::decode(0x0b13, &seed[4..], 0).unwrap(), set);
+
+    let longest = ClientMessage::ClanMemberNoteSet(ClanMemberNoteSet {
+        text: "n".repeat(128),
+    });
+    assert_eq!(
+        ClientMessage::decode(0x0b13, &longest.encode(0).unwrap(), 0).unwrap(),
+        longest
+    );
+    assert!(
+        ClientMessage::ClanMemberNoteSet(ClanMemberNoteSet {
+            text: "n".repeat(129)
+        })
+        .encode(0)
+        .is_err()
+    );
+    let mut wire = 129u16.to_le_bytes().to_vec();
+    wire.extend(b"n".repeat(129));
+    assert!(ClientMessage::decode(0x0b13, &wire, 0).is_err());
+    let mut long_note = ClanMember {
+        name: "name".into(),
+        duty: 3,
+        level: 4,
+        class: 5,
+        online: false,
+        last_online: None,
+        note: "n".repeat(129),
+    };
+    assert!(
+        ServerMessage::ClanMembers(ClanMembers {
+            max: 1,
+            members: vec![long_note.clone()],
+        })
+        .encode(0)
+        .is_err()
+    );
+    long_note.note.truncate(128);
+    assert!(
+        ServerMessage::ClanMembers(ClanMembers {
+            max: 1,
+            members: vec![long_note],
+        })
+        .encode(0)
+        .is_ok()
+    );
+}
+
+/// MSG-001, CSS-093 (Q-2432): `RankingPage.own` is `option<{place u32, score i64, change i32}>`:
+/// after the tag, the place, the score and the change, each little-endian. The named seed ends
+/// with an own place 6, score 7 and change 1, and re-encodes byte for byte; a cut change fails.
+#[test]
+fn q_2432_ranking_page_own_place_carries_its_change() {
+    let page = ServerMessage::RankingPage(RankingPage {
+        ranking: 1,
+        page: 0,
+        pages: 1,
+        computed: 0,
+        entries: Vec::new(),
+        own: Some(OwnRank {
+            place: 6,
+            score: 7,
+            change: -2,
+        }),
+    });
+    let body = page.encode(0).unwrap();
+    let mut own = vec![1];
+    own.extend(6u32.to_le_bytes());
+    own.extend(7i64.to_le_bytes());
+    own.extend((-2i32).to_le_bytes());
+    assert!(body.ends_with(&own), "{body:?}");
+    assert_eq!(ServerMessage::decode(0x0c51, &body, 0).unwrap(), page);
+    assert!(ServerMessage::decode(0x0c51, &body[..body.len() - 4], 0).is_err());
+
+    let seed = include_bytes!("../fuzz/corpus/message_decode/m11_0c51_ranking_page");
+    assert_eq!(seed[..4], [0x51, 0x0c, 0, 0]);
+    let ServerMessage::RankingPage(decoded) = ServerMessage::decode(0x0c51, &seed[4..], 0).unwrap() else {
+        panic!("not a ranking page");
+    };
+    assert_eq!(
+        decoded.own,
+        Some(OwnRank {
+            place: 6,
+            score: 7,
+            change: 1
+        })
+    );
+    assert_eq!(ServerMessage::RankingPage(decoded).encode(0).unwrap(), &seed[4..]);
 }

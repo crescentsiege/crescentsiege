@@ -50,6 +50,8 @@ pub(crate) struct Casts {
     pending_landings: Vec<Landing>,
     pub(crate) visuals: Vec<CastVisual>,
     pub(crate) battle_music: bool,
+    /// INP-063, SKS-039 (Q-2441): when the last automatic cast the server announced for the own player started.
+    pub(crate) automatic_started: Option<f64>,
 }
 
 #[derive(Debug)]
@@ -77,6 +79,12 @@ struct Cast {
     item_timed: bool,
     overlay: Option<u64>,
     cast_overlay: Option<u64>,
+    /// SKC-051, SKC-057 (Q-2442): for a cast with a cast time, the moment its stretched `cast_action` shows its last
+    /// frame (`blend_time` + the cast time after its start), taken at its fire. The lock ends there: a release that
+    /// replaces the action, the blend back into the stance and the time until the next cast lock nothing.
+    action_end: Option<f64>,
+    /// Q-2442: [`Self::action_end`] has passed, as the frame's [`FrontRuntime::advance_skill_casts`] found.
+    action_over: bool,
     melee_target: Option<EntityId>,
     expires: f64,
     fire_at: Option<f64>,
@@ -122,7 +130,7 @@ impl Casts {
         self.active.values().any(|cast| {
             Some(cast.caster) == store.own()
                 && cast.main
-                && (cast.locks_input() || cast.action_locked(store, profile))
+                && (cast.locks_input() || (cast.action_locked(store, profile) && !cast.action_over))
         })
     }
 
@@ -678,6 +686,11 @@ impl FrontRuntime {
     fn bind_skill(&mut self, announced: Announcement) -> Option<u32> {
         let skill = self.skill(announced.skill)?;
         let main = skill.main();
+        let now = self.time.now;
+        let automatic = self
+            .world_entities()
+            .and_then(|store| crate::world::pick::auto_attack_skill(&self.content, store))
+            == Some(announced.skill);
         let world = self.world_entities.as_mut()?;
         let caster = world.store.get(announced.caster)?;
         let npc = caster.kind != Kind::Player;
@@ -694,6 +707,9 @@ impl FrontRuntime {
                 ..Cast::new()
             })
         });
+        if existing.is_none() && own && seq.is_none() && automatic {
+            world.skills.automatic_started = Some(now);
+        }
         if let Some(target) = announced.target
             && world
                 .store
@@ -831,6 +847,17 @@ impl FrontRuntime {
             }
             if main && instant {
                 self.skill_action(token, false, None);
+            }
+            // SKC-057 (Q-2442): a cast with a cast time locks to the end of its stretched `cast_action`, which the
+            // release about to replace it would otherwise prolong.
+            if main
+                && !instant
+                && let Some(world) = &mut self.world_entities
+                && let Some(active) = world.skills.active.get_mut(&token)
+            {
+                active.action_end = active
+                    .cast_overlay
+                    .and_then(|serial| world.store.skill_action_end(active.caster, serial));
             }
             if main {
                 self.skill_action(token, true, None);
@@ -1146,6 +1173,14 @@ impl FrontRuntime {
         for token in fires {
             self.fire_skill(token, None);
         }
+        // SKC-057 (Q-2442): the lock of a cast with a cast time ends with its stretched `cast_action`.
+        if let Some(world) = &mut self.world_entities {
+            for cast in world.skills.active.values_mut() {
+                if cast.action_end.is_some_and(|end| now + 1e-6 >= end) {
+                    cast.action_over = true;
+                }
+            }
+        }
         if self.content.profile.bool("skills.busy_through_action") == Some(true) {
             self.update_skill_lock();
         }
@@ -1344,6 +1379,8 @@ impl Cast {
             item_timed: false,
             overlay: None,
             cast_overlay: None,
+            action_end: None,
+            action_over: false,
             melee_target: None,
             expires: 0.0,
             fire_at: None,

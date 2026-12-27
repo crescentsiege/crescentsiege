@@ -209,14 +209,30 @@ impl Zone {
 }
 
 impl Zone {
+    /// WAR-081: a duelist sent back to where it fought from, free (WAR-103). Its hp and mp are
+    /// refilled, and a dead one revived, only once every check of the placement has passed
+    /// (Q-2410, [`super::ZoneEntry::DuelReturn`]): a refused return leaves it as it was, to be
+    /// tried again.
     pub(super) async fn return_duelist(&mut self, id: cs_storage::CharId, destination: Placement) -> bool {
-        let zone = self.map.server.id;
         let Ok(player) = self.resident_mut(id) else {
             return false;
         };
         if player.frozen || player.inventory.transfer_pending {
             return false;
         }
+        let entity = player.spawn.id;
+        self.place_checked(entity, destination, true, super::ZoneEntry::DuelReturn)
+            .await
+            .is_ok()
+    }
+
+    /// A returning duelist's refill (WAR-081), once its placement's checks have passed: full hp
+    /// and mp, the last death cleared, a dead one revived (`Respawn` where it stands).
+    pub(super) fn refill_returning_duelist(&mut self, entity: EntityId) {
+        let zone = self.map.server.id;
+        let Some(player) = self.residents.get_mut(&entity) else {
+            return;
+        };
         let was_dead = !player.alive();
         player.refill_vitals();
         player.clear_last_death();
@@ -235,10 +251,8 @@ impl Zone {
                 }),
             );
         }
-        let entity = player.spawn.id;
         let position = player.spawn.position;
         self.publish_state_at(entity, position);
-        self.place_unrestricted(entity, destination).await.is_ok()
     }
 
     pub(super) fn protection_clock(&self) -> Instant {

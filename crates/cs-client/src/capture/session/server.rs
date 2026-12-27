@@ -3940,6 +3940,7 @@ fn clan_member(
         joined: now,
         donated: 0,
         last_online: now,
+        note: String::new(),
     }
 }
 

@@ -130,6 +130,7 @@ fn endpoint(party: Option<&ItemParty>) -> (Option<u64>, Option<&str>, Option<Str
         }
         Some(ItemParty::Letter(id)) => (None, None, Some(format!("letter:{id}"))),
         Some(ItemParty::SalePost(id)) => (None, None, Some(format!("sale_post:{id}"))),
+        Some(ItemParty::Castle(id)) => (None, None, Some(format!("castle:{id}"))),
         Some(ItemParty::Discarded) => (None, None, Some("discarded".into())),
     }
 }

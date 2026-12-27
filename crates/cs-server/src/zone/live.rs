@@ -345,7 +345,7 @@ impl Zone {
         warps.sort_unstable_by_key(|warp| warp.id);
         let destination = warps
             .into_iter()
-            .find(|warp| warp::allowed(self, entity, warp))
+            .find(|warp| warp::allowed(self, entity, warp, true))
             .map(|warp| warp::destination(warp, input.heading, &mut self.seed));
         if stood {
             // Observers of the departure position see the cleared bit before any despawn.
@@ -359,31 +359,45 @@ impl Zone {
                 self.area_events(entity, before, to);
             }
         }
+        // WAR-103 (Q-2410): a walked-into warp area is a warp, which pays the castle entry fee.
         if let Some(destination) = destination
-            && self.place(entity, destination).await.is_ok()
+            && self
+                .place(entity, destination, super::ZoneEntry::Paid)
+                .await
+                .is_ok()
         {
             return false;
         }
         true
     }
 
-    pub(super) async fn place(&mut self, entity: EntityId, destination: Placement) -> Result<(), ZoneError> {
-        self.place_checked(entity, destination, false).await
+    /// A placement the war rules check (WAR-020); `entry` says whether it pays the castle entry
+    /// fee (WAR-103, Q-2410).
+    pub(super) async fn place(
+        &mut self,
+        entity: EntityId,
+        destination: Placement,
+        entry: super::ZoneEntry,
+    ) -> Result<(), ZoneError> {
+        self.place_checked(entity, destination, false, entry).await
     }
 
+    /// A GM's or the war rules' placement: unrestricted, and free (WAR-103, Q-2398).
     pub(super) async fn place_unrestricted(
         &mut self,
         entity: EntityId,
         destination: Placement,
     ) -> Result<(), ZoneError> {
-        self.place_checked(entity, destination, true).await
+        self.place_checked(entity, destination, true, super::ZoneEntry::Free)
+            .await
     }
 
-    async fn place_checked(
+    pub(super) async fn place_checked(
         &mut self,
         entity: EntityId,
         destination: Placement,
         exempt: bool,
+        entry: super::ZoneEntry,
     ) -> Result<(), ZoneError> {
         if !self
             .residents
@@ -411,7 +425,7 @@ impl Zone {
             position,
             ..destination
         };
-        self.place_corrected(entity, destination, exempt).await
+        self.place_corrected(entity, destination, exempt, entry).await
     }
 
     /// Q-2335: place a resident at `zone`'s arrival point for its nation (WLD-097's arrival without a
@@ -424,7 +438,8 @@ impl Zone {
             .filter(|resident| !resident.frozen)
             .ok_or(ZoneError::Missing)?;
         let (destination, _) = self.zone_arrival(zone, player).ok_or(ZoneError::Placement)?;
-        self.place_corrected(entity, destination, true).await
+        self.place_corrected(entity, destination, true, super::ZoneEntry::Free)
+            .await
     }
 
     /// A GM summon or a deferred one (ZoneReady): a given point or a zone's arrival point.
@@ -445,21 +460,16 @@ impl Zone {
         entity: EntityId,
         destination: Placement,
         exempt: bool,
+        entry: super::ZoneEntry,
     ) -> Result<(), ZoneError> {
         if exempt && destination.zone != self.map.server.id {
-            // WAR-103 (Q-2398): an unrestricted placement is a GM's or the war rules' move: no fee.
+            // WAR-103 (Q-2398): an unrestricted placement is a GM's or the war rules' move (or a
+            // duelist's return): no fee.
             return self
-                .transfer_admitted(
-                    entity,
-                    destination,
-                    EntityDespawnReason::Zone,
-                    super::ZoneEntry::Free,
-                    None,
-                    None,
-                )
+                .transfer_admitted(entity, destination, EntityDespawnReason::Zone, entry, None, None)
                 .await;
         }
-        self.place_arrival(entity, destination, None).await
+        self.place_arrival(entity, destination, None, entry).await
     }
 
     pub(super) async fn place_warp(
@@ -488,24 +498,45 @@ impl Zone {
         if let Some(player) = self.residents.get_mut(&entity) {
             player.clear_npc_window();
         }
-        self.place_arrival(entity, destination, reply).await
+        self.place_arrival(entity, destination, reply, super::ZoneEntry::Paid)
+            .await
     }
 
-    /// Complete a placement that already passed the destination's arrival check.
+    /// Complete a placement that already passed the destination's arrival check; `entry` is what
+    /// the placement is (WAR-103, Q-2410), passed on to a zone change. Within the zone, as for a
+    /// zone change, what can refuse the teleport comes first: a warp's own price is checked, then
+    /// the familiar's dismissal (one left beyond the leash) is recorded; only then is a warp's
+    /// price taken and its new place written, a free warp's as well (NQS-104, Q-2410, Q-2417), a
+    /// returning duelist refilled, and the dismissal published.
     pub(super) async fn place_arrival(
         &mut self,
         entity: EntityId,
         destination: Placement,
         reply: Option<super::PlacementReply>,
+        entry: super::ZoneEntry,
     ) -> Result<(), ZoneError> {
         if destination.zone != self.map.server.id {
-            return self.transfer_with_war_admission(entity, destination, reply).await;
+            return self
+                .transfer_with_war_admission(entity, destination, reply, entry)
+                .await;
         }
 
         let Placement {
             position, heading, ..
         } = destination;
+        let price = warp_price(reply.as_ref());
+        if let Some(price) = price {
+            self.check_warp_price(entity, price)?;
+        }
         let familiar = self.prepare_familiar_teleport(entity, position).await?;
+        if is_warp(reply.as_ref()) {
+            self.pay_warp_price(entity, destination, price.unwrap_or(0))
+                .await?;
+        }
+        if matches!(entry, super::ZoneEntry::DuelReturn) {
+            self.refill_returning_duelist(entity);
+        }
+        let familiar = self.publish_familiar_teleport(entity, familiar);
         self.leave_room(entity);
         let resident = self.residents.get_mut(&entity).ok_or(ZoneError::Missing)?;
         let before = resident.spawn.position;
@@ -540,7 +571,8 @@ impl Zone {
     /// costs nothing. The checks that can refuse it come first: detention, a pending item write and,
     /// for an entry that pays it ([`super::ZoneEntry::Paid`]), the fee. Then the familiar's
     /// dismissal record is written (its failure refuses, `FamiliarSave`), then the fee is paid (its
-    /// check made again: money gone by then refuses `not_enough_money`, the familiar kept). Only then
+    /// check made again: money gone by then refuses `not_enough_money`, the familiar kept), and a
+    /// warp's price taken and its new place written, a free warp's too (Q-2410, Q-2417). Only then
     /// does what leaving the zone ends end, in this order: a respawn's new hp and mp and its last
     /// death, a warp's item extras and NPC window, the companions (`CompanionGone`), the statuses
     /// that end at a zone change, and the removal (stall, chat room, casts, trade, mall, interest).
@@ -576,8 +608,15 @@ impl Zone {
             Some(super::PlacementReply::Warp(_, charge)) => *charge,
             _ => None,
         };
-        // Q-2398: a respawn, a war rule's move and a GM's move pay no fee and are never refused for it.
+        // Q-2398, Q-2410: only a warp pays the fee; nothing else is ever refused for it.
         let paid = matches!(entry, super::ZoneEntry::Paid);
+        // NQS-104 (Q-2410): a warp's own price is checked here and taken last, with the fee when
+        // the change pays one (`pay_castle_entry`), otherwise on its own.
+        let own_price = warp_price(placement_reply.as_ref())
+            .filter(|_| !(paid && self.simulation.wars.castle_fee_zone(destination.zone)));
+        if let Some(price) = own_price {
+            self.check_warp_price(entity, price)?;
+        }
         if paid {
             let player = self.residents.get(&entity).ok_or(ZoneError::Missing)?;
             self.simulation
@@ -596,6 +635,9 @@ impl Zone {
         let familiar = self
             .record_owner_familiar_dismissal(entity, cs_proto::CompanionGoneReason::Zone)
             .await?;
+        // WAR-103 (Q-2417): a warp's new place is written with its fee, else with its price, else
+        // on its own, and only here.
+        let mut placed = false;
         if paid {
             let player = self.residents.get(&entity).ok_or(ZoneError::Missing)?;
             let balance = self
@@ -612,16 +654,25 @@ impl Zone {
                 .map_err(|code| self.castle_fee_refused(entity, code, placement_reply.as_ref()))?;
             if let Some(balance) = balance {
                 self.finish_castle_money(entity, balance, Some(destination));
+                placed = true;
             }
         }
-        // Every check that can refuse the zone change has passed, and the fee is paid: what leaving
-        // the zone ends ends now.
+        if is_warp(placement_reply.as_ref()) && !placed {
+            self.pay_warp_price(entity, destination, own_price.unwrap_or(0))
+                .await?;
+        }
+        // Every check that can refuse the zone change has passed, and the fee and the price are
+        // paid: what leaving the zone ends ends now.
         let respawn = match entry {
             super::ZoneEntry::Respawn(arrival) => {
                 if let Some(player) = self.residents.get_mut(&entity) {
                     player.respawn_vitals(&arrival);
                 }
                 Some(*arrival)
+            }
+            super::ZoneEntry::DuelReturn => {
+                self.refill_returning_duelist(entity);
+                None
             }
             super::ZoneEntry::Paid | super::ZoneEntry::Free => None,
         };
@@ -674,6 +725,16 @@ impl Zone {
         removed
             .combat
             .send_modify(|state| state.transfer = Some(std::sync::Arc::new(transfer)));
+        Ok(())
+    }
+
+    /// NQS-104 (Q-2410): a warp's price checked with the other checks of its teleport or zone
+    /// change: a purse short of it refuses `money`, as `WarpChoose` does.
+    fn check_warp_price(&self, entity: EntityId, price: u64) -> Result<(), ZoneError> {
+        let player = self.residents.get(&entity).ok_or(ZoneError::Missing)?;
+        if player.character.state.money < price {
+            return Err(ZoneError::WarpPrice(cs_proto::WarpCode::Money));
+        }
         Ok(())
     }
 
@@ -1273,6 +1334,19 @@ impl Resident {
         self.character.state.position = position;
         self.character.state.heading = heading;
         self.publish_snapshot();
+    }
+}
+
+/// Whether a placement is a warp's (NQS-104), which writes its new place last (Q-2417).
+fn is_warp(reply: Option<&super::PlacementReply>) -> bool {
+    matches!(reply, Some(super::PlacementReply::Warp(..)))
+}
+
+/// The price a warp's placement takes (NQS-104 `charged`), if any.
+fn warp_price(reply: Option<&super::PlacementReply>) -> Option<u64> {
+    match reply {
+        Some(super::PlacementReply::Warp(_, charge)) => charge.filter(|&price| price != 0),
+        _ => None,
     }
 }
 

@@ -492,6 +492,7 @@ pub(super) fn places(snapshot: &Snapshot) -> BTreeMap<u64, RankingPlace> {
                     nation: entry.nation,
                     place: u32::from(entry.place),
                     score: entry.score,
+                    change: entry.change,
                 },
             )
         })
@@ -609,6 +610,7 @@ impl State {
             .map(|place| OwnRank {
                 place: place.place,
                 score: place.score,
+                change: place.change,
             });
         Some(reply)
     }

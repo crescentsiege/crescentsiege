@@ -929,8 +929,8 @@ async fn wld_102_each_warp_allowed_code_is_the_chosen_warps_result_code() {
 }
 
 /// NQS-104 with ISV-110: a `charged` warp into another zone that is no castle's fee zone takes
-/// its price before the zone change and logs it as a `fee` row: the gate, here to zone 2 at
-/// price 10, leaves 0 of 10 money and one `fee` row of 10.
+/// its price once the zone change's checks have passed (Q-2410) and logs it as a `fee` row: the
+/// gate, here to zone 2 at price 10, leaves 0 of 10 money and one `fee` row of 10.
 #[tokio::test]
 async fn nqs_104_a_charged_warp_to_another_zone_takes_and_logs_its_price() {
     let _timed = Timed::start("nqs_104_other_zone_price");
@@ -1248,6 +1248,62 @@ async fn css_110_a_warping_sender_is_answered_busy() {
     })
     .await;
     assert_eq!(busy.code, proto::SocialCode::Busy, "{busy:?}");
+    assert_eq!(
+        server.test_item_transfers(WORLD, 1, id, Some(false)).await,
+        Some((true, false))
+    );
+    let warped = message(&mut bot, |message| match message {
+        ServerMessage::WarpResult(result) => Some(result),
+        _ => None,
+    })
+    .await;
+    assert_eq!(warped.code, WarpCode::Ok, "{warped:?}");
+    world.end().await;
+}
+
+/// CSS-110, CSS-156: while a committed warp waits for its item write, a mail read, take or
+/// delete is answered `busy` as a send is, each `SocialResult` naming its own request's action.
+#[tokio::test]
+async fn css_110_156_a_warping_characters_mail_requests_are_busy_under_their_own_action() {
+    let _timed = Timed::start("css_156_warping_busy_actions");
+    let world = services_world("[warp]\nprice_mode='shown'", STAT_SUCCESS).await;
+    let id = world.player(Seed::new("Warper").at(4.0, 4.0)).await;
+    let (mut bot, _, _) = world.join("Warper", id).await;
+    let server = world.server();
+    assert_eq!(
+        server.test_item_transfers(WORLD, 1, id, Some(true)).await,
+        Some((false, false))
+    );
+    bot.object_use(proto::ObjectUse { event_id: 3 }).unwrap();
+    timeout(WATCHDOG, async {
+        while server.test_item_transfers(WORLD, 1, id, None).await != Some((true, false)) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the warp's write did not become pending");
+    for action in [
+        proto::SocialAction::MailRead,
+        proto::SocialAction::MailTake,
+        proto::SocialAction::MailDelete,
+    ] {
+        match action {
+            proto::SocialAction::MailRead => bot.mail_read(proto::MailRead { id: 1 }),
+            proto::SocialAction::MailTake => bot.mail_take(proto::MailTake { id: 1 }),
+            _ => bot.mail_delete(proto::MailDelete { ids: vec![1] }),
+        }
+        .unwrap();
+        let busy = message(&mut bot, |message| match message {
+            ServerMessage::SocialResult(result) => Some(result),
+            _ => None,
+        })
+        .await;
+        assert_eq!(
+            (busy.action, busy.code),
+            (action, proto::SocialCode::Busy),
+            "{busy:?}"
+        );
+    }
     assert_eq!(
         server.test_item_transfers(WORLD, 1, id, Some(false)).await,
         Some((true, false))

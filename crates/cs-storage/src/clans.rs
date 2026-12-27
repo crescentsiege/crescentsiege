@@ -74,6 +74,9 @@ pub struct Member {
     pub joined: i64,
     pub donated: u64,
     pub last_online: i64,
+    /// The member's own note (CSS-050A), empty for none; it is kept on the membership row and
+    /// goes with it.
+    pub note: String,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

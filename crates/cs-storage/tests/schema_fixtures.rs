@@ -45,6 +45,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("reports", "closed", "NULL: open"),
     ("reports", "closed_by", "NULL: open"),
     ("reports", "close_reason", "NULL: open"),
+    // CSS-050A (Q-2425): a member's own note; a member stored before notes has none.
+    ("clan_members", "note", "'': no note"),
 ];
 
 /// Tables whose rows the release wrote must stay as they were, but that a migration may add

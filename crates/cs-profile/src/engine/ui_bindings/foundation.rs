@@ -51,6 +51,9 @@ const DIALOGUE: &[WindowSpec] = &[
     ),
 ];
 
+/// The anchor of the viewer's shared requirement and reward rows (NQP-044), which sections replace (NQP-044A).
+const VIEWER_GROUP: &str = "group_{}";
+
 // Quest records, viewer, map, rewards and completion (NQP-040 to NQP-047).
 const QUESTS: &[WindowSpec] = &[
     WindowSpec::descendants(
@@ -75,7 +78,7 @@ const QUESTS: &[WindowSpec] = &[
                 0,
                 3,
                 &[
-                    "group_{}",
+                    VIEWER_GROUP,
                     "group_{}/area_needs_{}",
                     "group_{}/txt_needs_count_{}",
                     "group_{}/txt_needs_first_{}",
@@ -604,6 +607,16 @@ fn specs(registry: &WindowRegistry) -> impl Iterator<Item = (&str, &'static Wind
         )
 }
 
+/// UIS-035A (Q-2408): each window's fixed bindings read as a list, by window.
+pub(super) fn list_bindings() -> impl Iterator<Item = (&'static str, &'static str)> {
+    WINDOWS.iter().flat_map(|group| group.iter()).flat_map(|spec| {
+        spec.controls
+            .iter()
+            .filter(move |path| !path.contains('{') && canonical_kind(spec.name, path) == Kind::List)
+            .map(move |path| (spec.name, *path))
+    })
+}
+
 pub fn window_names(registry: &WindowRegistry) -> impl Iterator<Item = &str> {
     specs(registry).map(|(name, _)| name)
 }
@@ -687,6 +700,84 @@ pub fn columns(profile: &Profile) -> impl Iterator<Item = (&str, u8)> {
         })
 }
 
+/// NQP-044A (Q-2409): one of the viewer's sections, its heading and the groups its entries fill, `per_group` to a
+/// group. Control paths.
+#[derive(Debug, Clone, serde::Deserialize, PartialEq, Eq)]
+pub struct ViewerSection {
+    pub heading: String,
+    pub groups: Vec<String>,
+    pub per_group: u8,
+}
+
+impl ViewerSection {
+    /// The group of the `index`-th entry, `None` past the last group.
+    #[must_use]
+    pub fn group(&self, index: usize) -> Option<&str> {
+        self.groups
+            .get(index / usize::from(self.per_group.max(1)))
+            .map(String::as_str)
+    }
+
+    /// How many entries the section shows at most.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.groups.len() * usize::from(self.per_group.max(1))
+    }
+}
+
+/// NQP-044A (Q-2409): `nqp.viewer.sections`, the requirements and the rewards in sections of their own.
+#[derive(Debug, Clone, serde::Deserialize, PartialEq, Eq)]
+pub struct ViewerSections {
+    pub needs: ViewerSection,
+    pub rewards: ViewerSection,
+}
+
+/// The controls of the N-th requirement (NQP-044), under its group.
+pub const VIEWER_NEED_CONTROLS: &[&str] = &[
+    "area_needs",
+    "txt_needs_count",
+    "txt_needs_first",
+    "txt_needs_second",
+    "btn_needs",
+];
+
+/// The controls of the N-th reward (NQP-044), under its group.
+pub const VIEWER_REWARD_CONTROLS: &[&str] = &[
+    "area_return",
+    "txt_return_first",
+    "txt_return_second",
+    "btn_return",
+];
+
+impl ViewerSections {
+    /// NQP-001, NQP-044A: the headings, the groups and every entry's controls in them (`<group>/<control>_<N>`),
+    /// each required; an empty heading is none.
+    pub fn controls(&self) -> impl Iterator<Item = (String, Requirement)> + '_ {
+        [
+            (&self.needs, VIEWER_NEED_CONTROLS),
+            (&self.rewards, VIEWER_REWARD_CONTROLS),
+        ]
+        .into_iter()
+        .flat_map(|(section, controls)| {
+            std::iter::once(section.heading.clone())
+                .filter(|heading| !heading.is_empty())
+                .chain(section.groups.iter().cloned())
+                .chain((0..section.capacity()).flat_map(move |index| {
+                    let group = section.group(index).unwrap_or_default();
+                    controls
+                        .iter()
+                        .map(move |control| format!("{group}/{control}_{index}"))
+                }))
+        })
+        .map(|path| (path, Requirement::Required))
+    }
+}
+
+/// NQP-044A (Q-2409): `nqp.viewer.sections`, when set.
+pub fn viewer_sections(profile: &Profile) -> Option<ViewerSections> {
+    read(profile, "nqp.viewer.sections")
+}
+
 pub fn row_count(profile: &Profile) -> u8 {
     profile.int("nqp.board.rows").unwrap_or(12).clamp(1, 32) as u8
 }
@@ -765,7 +856,20 @@ pub fn expand<T: Tree>(
         let node = found.filter(|&id| !(strict || spec.checks_kind()) || matches_kind(id, kind));
         result.push_found(path, kind, requirement, found.is_some(), node);
     };
+    // HLP-073A (Q-2411): when every note kind's button lies inside the editor, the kind popup and its toggle are not
+    // needed and may be missing.
+    let kinds_in_editor = name == "world_map" && world_map_note_kinds_in_editor(profile);
+    // UIS-035A (Q-2408): a list bound to rows of controls needs those controls instead of its list node.
+    let row_lists: Vec<_> = crate::engine::hud::ROW_LISTS
+        .iter()
+        .filter(|(window, _)| *window == name)
+        .flat_map(|(_, lists)| lists.iter())
+        .filter_map(|list| Some((*list, crate::engine::hud::list_rows(profile, name, list)?)))
+        .collect();
     for &path in spec.controls {
+        if row_lists.iter().any(|(list, _)| *list == path) {
+            continue;
+        }
         if name == "helper" && path == "txt_help" {
             if has_page_view("help")
                 && (!matches!(faq_view, Some(ProfileValue::Record(_))) || has_page_view("faq"))
@@ -779,6 +883,8 @@ pub fn expand<T: Tree>(
             Optional { rule: "BLC-042" }
         } else if name == "task_bar" && !profile.front_data().windows.contains_key("task_bar_sub") {
             Optional { rule: "HLP-020" }
+        } else if kinds_in_editor && matches!(path, "grp_note_edit/btn_kind" | "grp_kind") {
+            Optional { rule: "HLP-073A" }
         } else if let Some(style) = name.strip_prefix(STRIP_PREFIX)
             && matches!(path, "btn_fold" | "btn_unfold")
             && !["wkc.strip.fold_carriers", "wkc.strip.foldable"]
@@ -818,9 +924,21 @@ pub fn expand<T: Tree>(
         "npc_dialogue" => replaced_by("pager"),
         _ => None,
     };
+    for (_, rows) in &row_lists {
+        for (path, kind) in super::hud::row_list_controls(rows) {
+            bind(path, Required, kind, resolve(path), true);
+        }
+    }
+    // NQP-044A (Q-2409): the viewer's sections replace its shared `group_N` rows, and their controls are required.
+    let sections = (name == "quest_viewer")
+        .then(|| viewer_sections(profile))
+        .flatten();
     for &(first, last, patterns) in spec.runs {
         if replacement.is_some() {
             break;
+        }
+        if sections.is_some() && patterns.first() == Some(&VIEWER_GROUP) {
+            continue;
         }
         let Some((anchor, others)) = patterns.split_first() else {
             continue;
@@ -863,6 +981,12 @@ pub fn expand<T: Tree>(
                     false,
                 );
             }
+        }
+    }
+    if let Some(sections) = &sections {
+        for (path, requirement) in sections.controls() {
+            let kind = canonical_kind(name, &path);
+            bind(&path, requirement, kind, resolve(&path), false);
         }
     }
     if let Some(replacement) = replacement {
@@ -1047,6 +1171,19 @@ pub fn world_map_note_kind_path(button: &str) -> Cow<'_, str> {
     } else {
         Cow::Owned(format!("grp_kind/{button}"))
     }
+}
+
+/// HLP-073A (Q-2411): whether the profile lists note kinds and every kind's button is a path inside `grp_note_edit`.
+/// The editor then chooses kinds itself, so `btn_kind` and `grp_kind` are not needed, and a press on a kind button
+/// counts whenever the editor is open.
+pub fn world_map_note_kinds_in_editor(profile: &Profile) -> bool {
+    let rows = profile.list("hlp.world_map.note_kinds").unwrap_or_default();
+    !rows.is_empty()
+        && rows.iter().all(|row| {
+            field(row, "button")
+                .and_then(profile_str)
+                .is_some_and(|button| world_map_note_kind_path(button).starts_with("grp_note_edit/"))
+        })
 }
 
 pub fn subbar_buttons(profile: &Profile) -> Vec<TaskbarButton> {
@@ -1365,6 +1502,108 @@ rect=[0,0,40,20]
         }
         for role in ["grp_finder", "grp_finder/txt_find_0", "grp_finder/scroll"] {
             assert_eq!(resolve(&tree, "world_map", role), None, "{role}");
+        }
+    }
+
+    /// A profile of the quest window values `quests` and the HUD values `hud`.
+    #[allow(clippy::unwrap_used)]
+    fn bound_profile(quests: &str, hud: &str) -> Profile {
+        let source = crate::MemorySource::new()
+            .with(
+                crate::MANIFEST_ID,
+                "name='rows'\nversion='1.0.0'\nprofile_api='3.0'\n[parts]\nvalues=['quests_party_ui','hud']",
+            )
+            .with("profile/ui/quests_party.toml", quests)
+            .with(crate::engine::hud::FILE, hud);
+        Profile::load(
+            &source,
+            &crate::engine::profile_schema().unwrap(),
+            &crate::engine::engine_tables().unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// NQP-044A (Q-2409): with `nqp.viewer.sections` the viewer's shared `group_N` run is not required; the headings
+    /// (an empty one is none), the groups and every entry's controls in its group are, and the tags stay. UIS-035A
+    /// (Q-2408): a warp list and a resurrection list bound to rows need the rows' controls instead of the list node.
+    /// Without either nothing changes.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn nqp_044a_q2409_sections_and_uis_035a_q2408_rows_replace_the_controls_they_stand_for() {
+        let resurrection = |profile: &Profile| -> Vec<String> {
+            let empty = layout("");
+            let tree = LayoutTree::new(&empty);
+            super::super::hud::expand(&tree, profile, WindowRole::Resurrection)
+                .unresolved_required()
+                .map(|(path, _)| path.to_owned())
+                .collect()
+        };
+        let shared = |missing: &[String]| {
+            missing
+                .iter()
+                .any(|path| (0..4).any(|index| path.starts_with(&format!("group_{index}"))))
+        };
+        let plain = bound_profile("", "");
+        let viewer = missing(&plain, "quest_viewer");
+        assert!(shared(&viewer), "{viewer:?}");
+        assert!(missing(&plain, "warp_list").contains(&"list_warps".to_owned()));
+        assert!(resurrection(&plain).contains(&"List_item".to_owned()));
+
+        let bound = bound_profile(
+            "[nqp.viewer]\nsections={needs={heading='head_needs',groups=['need_0','need_1'],per_group=2},\
+             rewards={heading='',groups=['gift_0'],per_group=3}}",
+            "windows.warp_list.rows.list_warps={rows=[{label='str_warp0'},{label='str_warp1',button='btn_warp1',\
+             group='grp_warp1'}],select='img_select'}\n\
+             windows.resurrection.rows.List_item={rows=[{label='group_0/text_msg',button='group_0/btn',group='group_0'}]}",
+        );
+        let viewer = missing(&bound, "quest_viewer");
+        assert!(!shared(&viewer), "{viewer:?}");
+        let mut expected = vec![
+            "head_needs".to_owned(),
+            "need_0".into(),
+            "need_1".into(),
+            "gift_0".into(),
+        ];
+        for index in 0..4 {
+            for control in VIEWER_NEED_CONTROLS {
+                expected.push(format!("need_{}/{control}_{index}", index / 2));
+            }
+        }
+        for index in 0..3 {
+            for control in VIEWER_REWARD_CONTROLS {
+                expected.push(format!("gift_0/{control}_{index}"));
+            }
+        }
+        for path in &expected {
+            assert_eq!(
+                viewer.iter().filter(|found| *found == path).count(),
+                1,
+                "{path}: {viewer:?}"
+            );
+        }
+        assert!(
+            !viewer
+                .iter()
+                .any(|path| path.starts_with("need_") && !expected.contains(path)),
+            "{viewer:?}"
+        );
+        assert!(viewer.contains(&"img_tag_1".to_owned()), "{viewer:?}");
+        let warps = missing(&bound, "warp_list");
+        assert!(!warps.contains(&"list_warps".to_owned()), "{warps:?}");
+        for path in [
+            "str_warp0",
+            "str_warp1",
+            "btn_warp1",
+            "grp_warp1",
+            "img_select",
+            "btn_ok",
+        ] {
+            assert!(warps.contains(&path.to_owned()), "{path}: {warps:?}");
+        }
+        let rows = resurrection(&bound);
+        assert!(!rows.contains(&"List_item".to_owned()), "{rows:?}");
+        for path in ["group_0/text_msg", "group_0/btn", "group_0", "btn_ok"] {
+            assert!(rows.contains(&path.to_owned()), "{path}: {rows:?}");
         }
     }
 }

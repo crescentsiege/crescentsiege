@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::engine::profile_fields::{array, map, numeric_key, read};
+use serde::Deserialize;
+
+use crate::engine::profile_fields::{array, map, numeric_key, read, record};
 use crate::engine::ui_bindings::{id_mapping, mapped_id};
 
 pub const MAX_BINDINGS: u32 = 4096;
@@ -183,6 +185,75 @@ impl WindowRole {
     }
 }
 
+/// UIS-035A (Q-2408): the list bindings shown in rows of controls so far, by window. Every window with a list binding
+/// ([`list_bindings`](crate::engine::ui_bindings::list_bindings)) has `hud.windows.<window>.rows`; rows for a list
+/// binding not named here are refused by name.
+pub const ROW_LISTS: &[(&str, &[&str])] = &[
+    ("friends", &["List_Friends", "List_Blocked"]),
+    ("resurrection", &["List_item"]),
+    ("warp_list", &["list_warps"]),
+];
+
+/// UIS-035A (Q-2408): the most rows a list of controls has.
+pub const MAX_LIST_ROWS: u32 = 32;
+
+/// UIS-035A (Q-2408): one row of a list made of controls. Entry f + i is written into row i's `label`; a press in
+/// `button`, or without one in the label, selects it; `group`, when given, is hidden with the row. Control paths.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct ListRow {
+    pub label: String,
+    #[serde(default)]
+    pub button: Option<String>,
+    #[serde(default)]
+    pub group: Option<String>,
+}
+
+/// UIS-035A (Q-2408): a list binding bound to rows of ready controls instead of a list node, with `select`, an
+/// image shown on the selected entry's row.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct ListRows {
+    pub rows: Vec<ListRow>,
+    #[serde(default)]
+    pub select: Option<String>,
+}
+
+fn row_lists_key(window: &str) -> String {
+    format!("hud.windows.{window}.rows")
+}
+
+/// UIS-035A (Q-2408): `hud.windows.<window>.rows.<list>`, when the window binds that list to rows. An empty `button`,
+/// `group` or `select` is none.
+pub fn list_rows(profile: &Profile, window: &str, list: &str) -> Option<ListRows> {
+    let mut rows: BTreeMap<String, ListRows> = read(profile, &row_lists_key(window))?;
+    let mut binding = rows.remove(list)?;
+    let none_if_empty = |path: &mut Option<String>| {
+        if path.as_deref().is_some_and(str::is_empty) {
+            *path = None;
+        }
+    };
+    for row in &mut binding.rows {
+        none_if_empty(&mut row.button);
+        none_if_empty(&mut row.group);
+    }
+    none_if_empty(&mut binding.select);
+    Some(binding)
+}
+
+fn row_lists_type(lists: usize) -> V {
+    let row = record(
+        &[("label", V::string(255))],
+        &[("button", V::string(255)), ("group", V::string(255))],
+    );
+    map(
+        V::string(255),
+        record(
+            &[("rows", V::list(row, 1, MAX_LIST_ROWS))],
+            &[("select", V::string(255))],
+        ),
+        lists as u32,
+    )
+}
+
 pub(in crate::engine) fn remap_type() -> V {
     V::OneOf(vec![V::string(255), map(numeric_key(1, 255), V::string(255), 8)])
 }
@@ -207,10 +278,19 @@ pub(super) fn register(schema: &mut ProfileSchema) -> Result<(), RegisterError> 
             ))?;
         }
     }
+    for (window, lists) in crate::engine::ui_bindings::list_bindings() {
+        schema.register(Entry::binding(
+            &row_lists_key(window),
+            row_lists_type(lists.len()),
+            ProfileValue::Record(BTreeMap::new()),
+            "List bindings made of ready row controls: each row's label, button and group, and the selection image.",
+        ))?;
+    }
     Ok(())
 }
 
 pub(super) fn validate(profile: &Profile, complete: bool, problems: &mut Vec<Problem>) {
+    validate_row_lists(profile, problems);
     let nations = profile.front_data().creation.nation_ids();
     for role in WindowRole::ALL
         .iter()
@@ -252,6 +332,60 @@ pub(super) fn validate(profile: &Profile, complete: bool, problems: &mut Vec<Pro
                     problems.push(invalid(&field, "invalid control path"));
                 }
                 _ => {}
+            }
+        }
+    }
+}
+
+/// UIS-035A (Q-2408): a window's rows bind only its own list bindings, by control paths; every row has a label. A
+/// list binding not yet shown in rows ([`ROW_LISTS`]) is refused by name.
+fn validate_row_lists(profile: &Profile, problems: &mut Vec<Problem>) {
+    for (window, lists) in crate::engine::ui_bindings::list_bindings() {
+        let Some(ProfileValue::Record(bindings)) = profile.get(&row_lists_key(window)) else {
+            continue;
+        };
+        for list in bindings.keys() {
+            let key = format!("windows.{window}.rows.{list}");
+            let invalid = |field: &str, message: &str| {
+                Problem::key(
+                    super::FILE,
+                    &format!("{key}{field}"),
+                    ProblemKind::Invalid(message.into()),
+                )
+            };
+            if !lists.contains(list.as_str()) {
+                problems.push(invalid("", "not a list binding of this window"));
+                continue;
+            }
+            if !ROW_LISTS
+                .iter()
+                .any(|(served, bindings)| *served == window && bindings.contains(&list.as_str()))
+            {
+                problems.push(invalid(
+                    "",
+                    &format!("rows are not supported yet for the list {list} of the window {window}"),
+                ));
+                continue;
+            }
+            let Some(binding) = list_rows(profile, window, list) else {
+                continue;
+            };
+            for (i, row) in binding.rows.iter().enumerate() {
+                if row.label.is_empty() || !valid_control_path(&row.label) {
+                    problems.push(invalid(&format!(".rows[{i}].label"), "invalid control path"));
+                }
+                for (field, path) in [("button", &row.button), ("group", &row.group)] {
+                    if path.as_deref().is_some_and(|path| !valid_control_path(path)) {
+                        problems.push(invalid(&format!(".rows[{i}].{field}"), "invalid control path"));
+                    }
+                }
+            }
+            if binding
+                .select
+                .as_deref()
+                .is_some_and(|path| !valid_control_path(path))
+            {
+                problems.push(invalid(".select", "invalid control path"));
             }
         }
     }

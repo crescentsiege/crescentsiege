@@ -978,12 +978,12 @@ fn store_fee(db: &SqliteStorage, fee: u64) {
     .unwrap();
 }
 
-/// WAR-103 (Q-2398): the character's own entry into a fee zone pays the fee, and without it is
-/// refused `not_enough_money`; a GM's move pays none and is never refused for it. An administrator
-/// with 10 money (stored fee 20) walks into the gate to the keep and is told `not_enough_money`;
-/// the capture replay's arrival in the keep (a zone change that reaches the fee check itself) is
-/// refused and told so too, and the character keeps its money and zone. `zone 2` then takes it to
-/// the keep with its 10 money.
+/// WAR-103 (Q-2398, Q-2410): a warp into a fee zone, a walked-into area's included, pays the fee,
+/// and without it is refused `not_enough_money`; a GM's move pays none and is never refused for
+/// it. An administrator with 10 money (stored fee 20) walks into the gate to the keep, is told
+/// `not_enough_money` and keeps its money and zone. `zone 2` then takes it to the keep with its 10
+/// money. (The capture replay's arrival, refused here before Q-2410, is free:
+/// [`war_103_q2410_a_town_return_skill_landing_script_placement_and_replay_arrival_pay_no_fee`].)
 #[tokio::test]
 async fn war_103_q2398_an_own_entry_without_the_fee_is_refused_and_a_gm_move_pays_none() {
     let _timed = Timed::start("war_103_fee_refusal");
@@ -997,16 +997,6 @@ async fn war_103_q2398_an_own_entry_without_the_fee_is_refused_and_a_gm_move_pay
     // Run the zone's clock on so that a walk from the arrival is within the speed limit.
     social.tick_zone(WORLD, 1, 20).await.unwrap();
     let seen = walk(&social, &mut gm, entity, 1, 4.4).await;
-    assert!(told_not_enough_money(&seen), "{seen:?}");
-    assert!(!seen.iter().any(|m| matches!(m, S::ZoneChange(_))), "{seen:?}");
-    assert!(
-        social
-            .server()
-            .arrive_character_for_test(social.ids[0], 2, None)
-            .await
-            .is_err()
-    );
-    let seen = zone_barrier(&mut gm, entity).await;
     assert!(told_not_enough_money(&seen), "{seen:?}");
     assert!(!seen.iter().any(|m| matches!(m, S::ZoneChange(_))), "{seen:?}");
     let saved = social.saved(social.ids[0]).await;
@@ -1036,7 +1026,12 @@ async fn war_103_q2398_an_own_entry_without_the_fee_is_refused_and_a_gm_move_pay
 /// 600 is worn in place 1 (`familiars.slot`), summoned by skill 1; status 1 goes with the character
 /// on a zone change and status 3 ends at one (`ends_on` `zone_change`).
 fn keeper_content() -> Content {
-    content("[]", SIEGE)
+    keeper_with(SIEGE)
+}
+
+/// [`keeper_content`] with `war` as the war part in place of [`SIEGE`].
+fn keeper_with(war: &str) -> Content {
+    content("[]", war)
         .part("companions", "[familiars]\nslot=1")
         .file(
             "tables/companion_kinds.toml",
@@ -1066,9 +1061,20 @@ fn keeper_content() -> Content {
 /// The keeper's familiar: serial [`HARE`], worn in place 1.
 const HARE: u64 = 700;
 
+/// [`keeper_content`] with the duel rules `duel` (a `[duel]` table) beside [`SIEGE`], and no
+/// regeneration.
+pub(super) fn duel_keeper_content(duel: &str) -> Content {
+    let rules = RULES.replacen(
+        "return {",
+        "return {\n    regen=function() return {hp=0, mp=0} end,",
+        1,
+    );
+    keeper_with(&format!("{SIEGE}\n{duel}")).rules(&rules)
+}
+
 /// Character `id` with `money`, its familiar [`HARE`] worn and recorded, and statuses 1 and 3 for
 /// 600 s ([`keeper_content`]).
-fn keeper_state(db: &SqliteStorage, id: CharId, money: u64) {
+pub(super) fn keeper_state(db: &SqliteStorage, id: CharId, money: u64) {
     use cs_storage::{FamiliarRecord, FamiliarWrite, StatusInstance, StatusTime};
 
     let mut state = db.load_character(id).unwrap().unwrap().state;
@@ -1113,7 +1119,7 @@ fn keeper_state(db: &SqliteStorage, id: CharId, money: u64) {
 }
 
 /// Summons the keeper's familiar with skill 1; its `CompanionInfo`.
-async fn summon_hare(bot: &mut Bot) -> p::CompanionInfo {
+pub(super) async fn summon_hare(bot: &mut Bot) -> p::CompanionInfo {
     bot.skill_cast(p::SkillCast {
         seq: 1,
         skill: 1,
@@ -1268,7 +1274,7 @@ async fn war_103_q2394_a_refused_zone_change_keeps_the_familiar_statuses_trade_a
 }
 
 /// Runs `sql` (triggers) on the database file `db` beside the server.
-fn execute(db: &std::path::Path, sql: &str) {
+pub(super) fn execute(db: &std::path::Path, sql: &str) {
     rusqlite::Connection::open(db)
         .unwrap()
         .execute_batch(sql)
@@ -1276,11 +1282,20 @@ fn execute(db: &std::path::Path, sql: &str) {
 }
 
 /// Writes of the keeper's familiar record fail.
-const REFUSE_HARE: &str = "CREATE TRIGGER refuse_hare_update BEFORE UPDATE ON familiars WHEN OLD.serial = 700
+pub(super) const REFUSE_HARE: &str =
+    "CREATE TRIGGER refuse_hare_update BEFORE UPDATE ON familiars WHEN OLD.serial = 700
      BEGIN SELECT RAISE(ABORT, 'test write failure'); END;
      CREATE TRIGGER refuse_hare_insert BEFORE INSERT ON familiars WHEN NEW.serial = 700
      BEGIN SELECT RAISE(ABORT, 'test write failure'); END;";
-const ALLOW_HARE: &str = "DROP TRIGGER refuse_hare_update; DROP TRIGGER refuse_hare_insert;";
+/// As [`REFUSE_HARE`], for the familiar record's own writes only: an item write that moves the
+/// familiar's item (which sets the record's `holder`) still succeeds. [`ALLOW_HARE`] ends it.
+const REFUSE_HARE_RECORD: &str =
+    "CREATE TRIGGER refuse_hare_update BEFORE UPDATE OF satiety, hp, mp, summon_at_login
+     ON familiars WHEN OLD.serial = 700
+     BEGIN SELECT RAISE(ABORT, 'test write failure'); END;
+     CREATE TRIGGER refuse_hare_insert BEFORE INSERT ON familiars WHEN NEW.serial = 700
+     BEGIN SELECT RAISE(ABORT, 'test write failure'); END;";
+pub(super) const ALLOW_HARE: &str = "DROP TRIGGER refuse_hare_update; DROP TRIGGER refuse_hare_insert;";
 /// The castle's writes (the entry fee's payment) fail.
 const REFUSE_CASTLE: &str = "CREATE TRIGGER refuse_castle_update BEFORE UPDATE ON castles
      BEGIN SELECT RAISE(ABORT, 'test write failure'); END;
@@ -1555,6 +1570,431 @@ async fn war_103_nqs_104_a_required_warp_price_is_not_held_back_from_the_entry_f
     drop(gm);
     let saved = social.saved(social.ids[0]).await;
     assert_eq!((saved.money, saved.zone), (2, 2));
+}
+
+/// How a zone change of `bot` that the test started ended: the zone it arrived in, or what came
+/// before (and with) its `not_enough_money`.
+async fn arrival(bot: &mut Bot) -> Result<u16, Vec<S>> {
+    let mut seen = Vec::new();
+    let ended = timeout(WATCHDOG, async {
+        loop {
+            match bot.recv().await.unwrap() {
+                S::ZoneChange(change) => return Ok(change.zone),
+                other => {
+                    let refused = told_not_enough_money(std::slice::from_ref(&other));
+                    seen.push(other);
+                    if refused {
+                        return Err(());
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("neither a ZoneChange nor not_enough_money");
+    ended.map_err(|()| seen)
+}
+
+/// WAR-103 (Q-2410): only a warp pays the entry fee, so a return to town, a skill's landing, a
+/// script's placement and a replay's arrival into a fee zone are free. An administrator with 10
+/// money (stored fee 20) returns to town (`town.points` sends zone 1 to the keep), casts skill 2
+/// (`warp = 'home'`; the rule `warp_home` is the keep), runs event 75 (`teleport` into the keep)
+/// and is moved by the capture replay's arrival in the keep: each takes it to the keep with no
+/// `not_enough_money`, and it is saved there with its 10 money; a GM's `zone 1` brings it back
+/// between them. (Walked-into areas and warps from a list still pay:
+/// [`war_103_q2398_an_own_entry_without_the_fee_is_refused_and_a_gm_move_pays_none`],
+/// [`war_103_nqs_104_q2410_a_charged_warp_keeps_its_price_until_its_last_check`].)
+#[tokio::test]
+async fn war_103_q2410_a_town_return_skill_landing_script_placement_and_replay_arrival_pay_no_fee() {
+    let _timed = Timed::start("war_103_q2410_free_entries");
+    let players: [Player; 1] = [("Admin", 1, 1)];
+    let rules = RULES.replacen(
+        "return {",
+        "return {\n    warp_home=function() return {zone=2, point={x=24.0, z=24.0}} end,",
+        1,
+    );
+    let content = content("[]", SIEGE)
+        .rules(&rules)
+        .file(
+            "tables/skills.toml",
+            "[[row]]\nid=2\nname='skill.go_home'\naim='self'\naffects='self'",
+        )
+        .file(
+            "tables/skill_effects.toml",
+            "[[row]]\nskill=2\norder=0\nkind='warp'\nwarp='home'",
+        )
+        .file(
+            "events/global.csevt",
+            "format=1\n[[event]]\nid=75\ndo=[{op='teleport',zone=2,position=[24.0,0.875,24.0]}]\n",
+        )
+        // The parts `content` lists, and the helper's, which lives in its group folder.
+        .file(
+            "profile/profile.toml",
+            "name = 'synthetic'\nversion = '1.0.0'\nprofile_api = '3.0'\n[parts]\n\
+             values = ['looks', 'war', 'social', 'npc', 'helper_world']\n",
+        )
+        .file(
+            "profile/world/helper.toml",
+            "[town]\nserver_checks=false\n[[town.points]]\nzone=1\nnation=0\nto_zone=2\n\
+             area=[24,24,24,24]\nwhole_metres=true\n",
+        );
+    let (social, _) = launch(content, &players, None, |db, ids| {
+        set_money(db, ids[0], 10);
+        store_fee(db, 20);
+    })
+    .await;
+    let (mut gm, _, _) = join_entry(&social, "Admin", 0).await;
+    // (step, arrived in the keep, the saved money and zone there).
+    let mut arrivals = Vec::new();
+    for step in ["town", "skill", "script", "replay"] {
+        let arrived = match step {
+            "town" => {
+                gm.town_return(p::TownReturn { seq: 1 }).unwrap();
+                arrival(&mut gm).await
+            }
+            "skill" => {
+                gm.skill_cast(p::SkillCast {
+                    seq: 2,
+                    skill: 2,
+                    target: None,
+                    point: None,
+                    power: None,
+                    status: None,
+                    familiar: None,
+                })
+                .unwrap();
+                arrival(&mut gm).await
+            }
+            "script" => {
+                gm.gm_command("event 75").unwrap();
+                arrival(&mut gm).await
+            }
+            _ => {
+                let hooked = social
+                    .server()
+                    .arrive_character_for_test(social.ids[0], 2, None)
+                    .await;
+                let arrived = arrival(&mut gm).await;
+                assert_eq!(hooked.is_ok(), arrived.is_ok(), "{step}");
+                arrived
+            }
+        };
+        let saved = if arrived == Ok(2) {
+            if step == "town" {
+                // HLS-003: `ZoneChange`, then `TownResult { ok }`.
+                let S::TownResult(result) = next(&mut gm, |m| matches!(m, S::TownResult(_))).await else {
+                    unreachable!()
+                };
+                assert_eq!(result.code, p::TownCode::Ok);
+            }
+            gm.zone_ready(2).await.unwrap();
+            let saved = social.saved(social.ids[0]).await;
+            gm.gm_command("zone 1").unwrap();
+            next(
+                &mut gm,
+                |m| matches!(m, S::ZoneChange(change) if change.zone == 1),
+            )
+            .await;
+            gm.zone_ready(1).await.unwrap();
+            Some((saved.money, saved.zone))
+        } else {
+            None
+        };
+        arrivals.push((step, arrived.is_ok(), saved));
+    }
+    assert_eq!(
+        arrivals,
+        ["town", "skill", "script", "replay"].map(|step| (step, true, Some((10, 2))))
+    );
+}
+
+/// The `fee` rows of the item log (ISV-110) in the database file `db`, in order.
+fn fee_rows(db: &std::path::Path) -> Vec<i64> {
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .prepare("SELECT money FROM item_log WHERE kind = 'fee' ORDER BY id")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// NQS-104 with WAR-103 and ISV-110 (Q-2410): a warp's own price is checked with its other checks
+/// and taken last, after the familiar's dismissal record, as the entry fee is, so a refused warp
+/// keeps it. An administrator with 100 money and its familiar summoned uses the warp-list NPC's
+/// warp (price 5, `charged`), in three runs: to a point of zone 1 beyond the familiar's leash, to
+/// zone 2 with no castle fee zone, and into the keep (stored fee 20). With the familiar's record
+/// failing ([`REFUSE_HARE_RECORD`]: an item write would still succeed) the warp is answered `other` with no `InventoryUpdate`, `CompanionGone`, `Teleport` or
+/// `ZoneChange`, and the character keeps its 100 money with no `fee` row; into the keep, with the
+/// record written but the fee's payment failing, the same. Then the warp takes the price (and into
+/// the keep the fee: 75 left, 20 collected), logs one `fee` row of 5, and dismisses the familiar
+/// `zone`.
+#[tokio::test]
+async fn war_103_nqs_104_q2410_a_charged_warp_keeps_its_price_until_its_last_check() {
+    let _timed = Timed::start("war_103_nqs_104_q2410_price");
+    let no_fee_zone = SIEGE.replacen("fee_zones=[2]\n", "", 1);
+    for (case, to, war, fee) in [
+        ("same zone", "to_zone=1\nto_position=[44,0,44]", &*no_fee_zone, 0),
+        (
+            "other zone",
+            "to_zone=2\nto_position=[24,0.875,24]",
+            &*no_fee_zone,
+            0,
+        ),
+        ("fee zone", "to_zone=2\nto_position=[24,0.875,24]", SIEGE, 20),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cs.db");
+        let services = SERVICES.replacen("to_zone=2\nto_position=[24,0.875,24]", to, 1);
+        let players: [Player; 1] = [("Admin", 1, 1)];
+        let social = Social::launch_on_file(
+            keeper_with(war).zone(&services),
+            &players,
+            |db, ids| {
+                let admin = db.load_character(ids[0]).unwrap().unwrap();
+                db.set_gm_level(admin.account_id.unwrap(), GmLevel::Administrator)
+                    .unwrap();
+                keeper_state(db, ids[0], 100);
+                store_fee(db, 20);
+            },
+            |config| config.limits.rate_war_burst = 64,
+            &db,
+        )
+        .await;
+        let (mut gm, npcs) = join(&social, "Admin", 0).await;
+        let familiar = summon_hare(&mut gm).await;
+        let refused = |seen: &[S], step: &str| {
+            assert!(
+                matches!(seen.last(), Some(S::WarpResult(result)) if result.code != p::WarpCode::Ok),
+                "{case}, {step}: {seen:?}"
+            );
+            assert!(
+                !seen.iter().any(|m| matches!(
+                    m,
+                    S::InventoryUpdate(_) | S::CompanionGone(_) | S::Teleport(_) | S::ZoneChange(_)
+                )),
+                "{case}, {step}: {seen:?}"
+            );
+        };
+        execute(&db, REFUSE_HARE_RECORD);
+        gm.interact(npcs[&11]).unwrap();
+        let seen = until(&mut gm, |m| matches!(m, S::WarpResult(_))).await;
+        refused(&seen, "familiar record");
+        assert_eq!(social.saved(social.ids[0]).await.money, 100, "{case}");
+        assert!(fee_rows(&db).is_empty(), "{case}");
+        execute(&db, ALLOW_HARE);
+        if fee != 0 {
+            execute(&db, REFUSE_CASTLE);
+            gm.interact(npcs[&11]).unwrap();
+            let seen = until(&mut gm, |m| matches!(m, S::WarpResult(_))).await;
+            refused(&seen, "fee payment");
+            assert_eq!(social.saved(social.ids[0]).await.money, 100, "{case}");
+            assert!(fee_rows(&db).is_empty(), "{case}");
+            execute(&db, ALLOW_CASTLE);
+        }
+        gm.interact(npcs[&11]).unwrap();
+        let seen = until(&mut gm, |m| matches!(m, S::Teleport(_) | S::ZoneChange(_))).await;
+        assert!(
+            seen.iter().any(|m| matches!(m, S::CompanionGone(gone)
+                if gone.id == familiar.id && gone.reason == p::CompanionGoneReason::Zone)),
+            "{case}: {seen:?}"
+        );
+        let zone = if case == "same zone" { 1 } else { 2 };
+        if zone == 2 {
+            gm.zone_ready(2).await.unwrap();
+        }
+        let saved = social.saved(social.ids[0]).await;
+        assert_eq!((saved.money, saved.zone), (95 - fee, zone), "{case}");
+        assert_eq!(fee_rows(&db), [5], "{case}");
+        let castle = social.storage().castles(WORLD).unwrap().await.unwrap();
+        assert_eq!(castle[0].collected, fee, "{case}");
+        drop(gm);
+    }
+}
+
+/// A `war` row of the item log: the money, the payer's id and name, and what received it.
+type WarRow = (i64, Option<i64>, Option<String>, Option<String>);
+
+/// The `war` rows of the item log (ISV-110) in the database file `db`, in order.
+fn war_rows(db: &std::path::Path) -> Vec<WarRow> {
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .prepare(
+            "SELECT money, from_character, from_name, to_context FROM item_log
+             WHERE kind = 'war' ORDER BY id",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// [`Social::launch_on_file`] at `db` with `content`: one administrator, Admin, with [`keeper_state`]
+/// and `money`, and castle 1's stored entry fee 20.
+async fn admin_on_file(content: Content, db: &std::path::Path, money: u64) -> Social {
+    let players: [Player; 1] = [("Admin", 1, 1)];
+    Social::launch_on_file(
+        content,
+        &players,
+        |db, ids| {
+            let admin = db.load_character(ids[0]).unwrap().unwrap();
+            db.set_gm_level(admin.account_id.unwrap(), GmLevel::Administrator)
+                .unwrap();
+            keeper_state(db, ids[0], money);
+            store_fee(db, 20);
+        },
+        |config| config.limits.rate_war_burst = 64,
+        db,
+    )
+    .await
+}
+
+/// WAR-103 with ISV-110 (Q-2417): the paid entry fee has its own `war` row in the item log, from
+/// the character to the castle, written with the payment. An administrator with 100 money (stored
+/// fee 20) enters the keep twice over, in two runs: by walking into the gate, and by the warp-list
+/// NPC's warp (price 5, `charged`). With the fee's payment failing the entry is refused and no
+/// row is written; then the entry pays, and one `war` row of 20 from Admin to `castle:1` is
+/// logged, beside the warp's `fee` row of 5.
+#[tokio::test]
+async fn war_103_isv_110_q2417_a_paid_entry_fee_logs_a_war_row_to_the_castle() {
+    let _timed = Timed::start("war_103_q2417_fee_row");
+    for case in ["walk", "warp"] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cs.db");
+        let social = admin_on_file(gated(keeper_content()), &db, 100).await;
+        let (mut gm, entity, zone) = join_entry(&social, "Admin", 0).await;
+        social.tick_zone(WORLD, 1, 20).await.unwrap();
+        let npc = zone
+            .entities
+            .iter()
+            .find(|spawn| spawn.template == 11)
+            .map(|spawn| spawn.id)
+            .unwrap();
+        execute(&db, REFUSE_CASTLE);
+        let seen = if case == "walk" {
+            walk(&social, &mut gm, entity, 1, 4.4).await
+        } else {
+            gm.interact(npc).unwrap();
+            until(&mut gm, |m| matches!(m, S::WarpResult(_))).await
+        };
+        assert!(
+            !seen.iter().any(|m| matches!(m, S::ZoneChange(_))),
+            "{case}: {seen:?}"
+        );
+        assert!(war_rows(&db).is_empty(), "{case}");
+        assert!(fee_rows(&db).is_empty(), "{case}");
+        execute(&db, ALLOW_CASTLE);
+        if case == "walk" {
+            walk(&social, &mut gm, entity, 2, 4.0).await;
+            step_to(&social, &mut gm, entity, 3, 4.4).await;
+        } else {
+            gm.interact(npc).unwrap();
+        }
+        let arrived = arrival(&mut gm).await;
+        assert!(matches!(arrived, Ok(2)), "{case}: {arrived:?}");
+        gm.zone_ready(2).await.unwrap();
+        let id = social.ids[0];
+        let price = if case == "walk" { 0 } else { 5 };
+        assert_eq!(social.saved(id).await.money, 80 - price, "{case}");
+        let payer = i64::try_from(id.0).unwrap();
+        assert_eq!(
+            war_rows(&db),
+            [(
+                20,
+                Some(payer),
+                Some("Admin".to_owned()),
+                Some("castle:1".to_owned())
+            )],
+            "{case}"
+        );
+        let fees: &[i64] = if case == "walk" { &[] } else { &[5] };
+        assert_eq!(fee_rows(&db), fees, "{case}");
+        drop(gm);
+    }
+}
+
+/// WAR-103 with NQS-104 (Q-2417): a warp without a price writes its new place only after its last
+/// check, as a priced one does, so a refused one moves nothing. An administrator with its familiar
+/// summoned uses the warp-list NPC's warp (price 0), in two runs: to a point of zone 1 beyond the
+/// familiar's leash, and to zone 2 (no castle fee zone). With the familiar's record failing
+/// ([`REFUSE_HARE_RECORD`]) the warp is answered `other` with no `Teleport`, `ZoneChange` or
+/// `CompanionGone`; the stored place and the place `where` shows are those from before. With the
+/// record writable the warp takes it there, and its new place is stored.
+#[tokio::test]
+async fn war_103_nqs_104_q2417_a_free_warp_refused_by_its_familiar_record_keeps_its_place() {
+    let _timed = Timed::start("war_103_q2417_free_warp");
+    let no_fee_zone = SIEGE.replacen("fee_zones=[2]\n", "", 1);
+    for (case, to, zone, at) in [
+        ("same zone", "to_zone=1\nto_position=[44,0,44]", 1, [44.0, 44.0]),
+        (
+            "other zone",
+            "to_zone=2\nto_position=[24,0.875,24]",
+            2,
+            [24.0, 24.0],
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cs.db");
+        let services = SERVICES.replacen("price=5\n", "price=0\n", 1).replacen(
+            "to_zone=2\nto_position=[24,0.875,24]",
+            to,
+            1,
+        );
+        let social = admin_on_file(keeper_with(&no_fee_zone).zone(&services), &db, 100).await;
+        let (mut gm, npcs) = join(&social, "Admin", 0).await;
+        let familiar = summon_hare(&mut gm).await;
+        let id = social.ids[0];
+        let before = social.saved(id).await;
+        let shown = gm_reply(&mut gm, "where").await.text;
+
+        execute(&db, REFUSE_HARE_RECORD);
+        gm.interact(npcs[&11]).unwrap();
+        let seen = until(&mut gm, |m| matches!(m, S::WarpResult(_))).await;
+        assert!(
+            matches!(seen.last(), Some(S::WarpResult(result)) if result.code == p::WarpCode::Other),
+            "{case}: {seen:?}"
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|m| matches!(m, S::CompanionGone(_) | S::Teleport(_) | S::ZoneChange(_))),
+            "{case}: {seen:?}"
+        );
+        let stored = social.saved(id).await;
+        assert_eq!(
+            (stored.zone, stored.position),
+            (before.zone, before.position),
+            "{case}: the stored place"
+        );
+        assert_eq!(
+            gm_reply(&mut gm, "where").await.text,
+            shown,
+            "{case}: the place in memory"
+        );
+
+        execute(&db, ALLOW_HARE);
+        gm.interact(npcs[&11]).unwrap();
+        let seen = until(&mut gm, |m| matches!(m, S::Teleport(_) | S::ZoneChange(_))).await;
+        assert!(
+            seen.iter().any(|m| matches!(m, S::CompanionGone(gone)
+                if gone.id == familiar.id && gone.reason == p::CompanionGoneReason::Zone)),
+            "{case}: {seen:?}"
+        );
+        if zone == 2 {
+            gm.zone_ready(2).await.unwrap();
+        }
+        let stored = social.saved(id).await;
+        assert_eq!((stored.zone, stored.money), (zone, 100), "{case}");
+        assert!(
+            (stored.position[0] - at[0]).abs() < 0.01 && (stored.position[2] - at[1]).abs() < 0.01,
+            "{case}: {:?}",
+            stored.position
+        );
+        assert!(fee_rows(&db).is_empty(), "{case}");
+        drop(gm);
+    }
 }
 
 /// WAR-020 with WLD-102: a war's entry checks run before the rule `warp_allowed`: with a rule

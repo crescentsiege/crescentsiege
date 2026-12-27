@@ -15,7 +15,7 @@ use crate::{
         entity::{EntityRef, Vitals},
         inventory::WearEvent,
         kills::KillCause,
-        npc::{combat, death},
+        npc::{Npc, combat, death},
         rules::{EntityView, HitGrade, StrikeKind},
     },
 };
@@ -86,12 +86,19 @@ struct Landing {
     extended: bool,
     choices: Vec<u16>,
     /// An effect of the cast took hold on a target: its result there was `hit` or `critical`
-    /// (not `miss`, `immune`, `refused` or `resisted`), for `skill_cost.on_effect` (Q-2375).
+    /// (not `miss`, `immune`, `refused` or `resisted`), for `skill_cost.on_effect` (Q-2375); a
+    /// status on an NPC other than a familiar never does (Q-2438).
     took_hold: bool,
 }
 
 impl Zone {
     pub(super) async fn apply_effects(&mut self, flight: Flight, fired_now: bool) {
+        // SKS-039 (Q-2436): a shot whose target was lost lands where the target last was and
+        // hits nothing.
+        if flight.cast.lost_target {
+            self.send_skill_effect(flight.cast, false, &[]);
+            return;
+        }
         let simulation = self.simulation.clone();
         let Some(skill) = simulation
             .data
@@ -201,7 +208,10 @@ impl Zone {
         }
         for (target, destination) in landing.warps {
             if self.residents.get(&target).is_some_and(|player| player.alive()) {
-                let _ = self.place(target, destination).await;
+                // WAR-103 (Q-2410): a skill's landing is no warp and pays no castle entry fee.
+                let _ = self
+                    .place(target, destination, super::super::ZoneEntry::Free)
+                    .await;
             }
         }
     }
@@ -389,7 +399,17 @@ impl Zone {
                         refusal = ?additional.and_then(Result::err),
                         "skill effect target resolved"
                     );
-                    landing.took_hold |= matches!(result, SkillHitResult::Hit | SkillHitResult::Critical);
+                    // SKS-110 `skill_cost.on_effect` (Q-2438): a status that lands on an NPC other than a familiar
+                    // never takes hold for the cost, whatever its `npc_effect`; it is still held and its entry still
+                    // says `hit`. On a player or a familiar it does, and a spell or strike counts on any target.
+                    let status_on_npc = matches!(effect.kind, EffectKind::Status | EffectKind::Transform)
+                        && self
+                            .npcs
+                            .entities
+                            .get(&target)
+                            .is_some_and(Npc::requires_npc_effect);
+                    landing.took_hold |=
+                        !status_on_npc && matches!(result, SkillHitResult::Hit | SkillHitResult::Critical);
                     entry.record(result);
                 }
                 if selected == max {

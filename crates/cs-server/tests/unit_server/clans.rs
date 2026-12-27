@@ -123,6 +123,18 @@ impl Social {
         }
     }
 
+    /// Stops the server started by [`Self::launch_on_file`] and starts it again on the same
+    /// database file `db`, with `content`.
+    pub(super) async fn restart_on_file(self, content: Content, db: &std::path::Path) -> Self {
+        let Self { world, ids, names } = self;
+        world.harness.shutdown().await.unwrap();
+        Self {
+            world: World::start_on_file(content, |_| (), db).await,
+            ids,
+            names,
+        }
+    }
+
     /// Enter the world as player `index`.
     pub(super) async fn enter(&self, index: usize) -> (Bot, EnterWorld) {
         let (bot, entered, _) = self.enter_with_entry(index).await;
@@ -314,6 +326,7 @@ pub(super) fn seed_clan_with(
             joined: 1 + index as i64,
             donated: 0,
             last_online: 1,
+            note: String::new(),
         })
         .collect();
     let nation = db.load_character(ids[0]).unwrap().unwrap().nation;
@@ -435,6 +448,7 @@ async fn t_css_01_clan_profile_defaults_bounds_and_tier_limit() {
         ("[clans]\njoin_duty=9\n", "clans.join_duty"),
         ("[clans]\nmember_max=251\n", "clans.member_max"),
         ("[clans]\nnotice_max=1025\n", "clans.notice_max"),
+        ("[clans]\nnote_max=33\n", "clans.note_max"),
         ("[clans]\ninvite_timeout=4\n", "clans.invite_timeout"),
         ("[clans]\ntransfer_rows=9\n", "clans.transfer_rows"),
         ("[clans]\nmember_cap=9\n", "member_cap"),
@@ -443,6 +457,8 @@ async fn t_css_01_clan_profile_defaults_bounds_and_tier_limit() {
         assert!(problems.contains(key), "{text}: {problems}");
     }
     assert_eq!(profile_problems("[clans]\nmember_max=1\nnotice_max=1\n"), "");
+    assert_eq!(profile_problems("[clans]\nnote_max=0\n"), "");
+    assert_eq!(profile_problems("[clans]\nnote_max=32\n"), "");
 }
 
 /// The problems the real profile loader reports for the synthetic profile with `social` as its

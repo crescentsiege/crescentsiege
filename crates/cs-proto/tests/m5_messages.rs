@@ -536,7 +536,7 @@ fn t_msg_04_all_ids_and_states_and_ses_030_transitions() {
             | 0x0b03
             | 0x0b05..=0x0b0b
             | 0x0b10
-            | 0x0b12
+            | 0x0b12..=0x0b13
             | 0x0b20
             | 0x0b22..=0x0b24
             | 0x0b30

@@ -80,6 +80,7 @@ impl ReplayHookError {
             | ZoneError::Duplicate
             | ZoneError::WarEntry
             | ZoneError::CastleFee(_)
+            | ZoneError::WarpPrice(_)
             | ZoneError::SpeedFactor
             | ZoneError::GmRoom
             | ZoneError::GmPlayer

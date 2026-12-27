@@ -64,6 +64,8 @@ mod clan_features;
 mod clan_holds;
 #[path = "unit_server/clan_last_online.rs"]
 mod clan_last_online;
+#[path = "unit_server/clan_notes.rs"]
+mod clan_notes;
 #[path = "unit_server/clan_refunds.rs"]
 mod clan_refunds;
 #[path = "unit_server/clan_requests.rs"]

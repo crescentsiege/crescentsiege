@@ -422,6 +422,100 @@ fn t_hlp_07_world_map_hides_all_and_restores_hud_and_previous_minimap() {
     }
 }
 
+/// HLP-068 with UIS-023, WKC-020 and WKC-050, at 1280 × 720: closing the world map restores an explicit
+/// `ui.hide_all.restore` list that names `war_timer` and an `event_strip_<style>` window. The windows shown after the
+/// close are the listed ones that showed before it: with no timer and no strip item the restore shows neither the
+/// timer template's own window nor the strip entry's own window, and a live timer shows again.
+#[test]
+fn t_hlp_07_world_map_close_restores_no_empty_timer_or_strip_window() {
+    const TIMER: &str =
+        "[[root.children]]\nid='str_time'\nkind='text'\nrect=[0,0,80,14]\nfont={role='ui',size=12}\n";
+    const RESTORED: [&str; 3] = ["hp_bar", "war_timer", "event_strip_quest"];
+    let mut source = guide_source(
+        &[("world_map", MAP), ("war_timer", TIMER), ("event_strip_quest", "")],
+        MAP_PROFILE,
+        "",
+        "bind=[{action='hud.world_map',keys=['F10']}]",
+    )
+    .with(cs_profile::MANIFEST_ID, "name='guide-fixture'\nversion='1.0.0'\nprofile_api='3.0'\n[parts]\nvalues=['hud','effects','helper_ui','quests_party_ui','ui']")
+    .with(
+        "profile/ui.toml",
+        "hide_all.restore = [{window='hp_bar'}, {window='war_timer'}, {window='event_strip_quest'}]",
+    );
+    use cs_profile::ProfileSource;
+    let path = cs_formats::layout::registry::ASSET_ID;
+    let bytes = source.read(path, cs_profile::MAX_FILE_BYTES).unwrap();
+    let mut registry: toml::Table = std::str::from_utf8(&bytes).unwrap().parse().unwrap();
+    registry["world_map"]
+        .as_table_mut()
+        .unwrap()
+        .insert("styles".into(), vec!["hides_others"].into());
+    registry["war_timer"]
+        .as_table_mut()
+        .unwrap()
+        .insert("template".into(), true.into());
+    source.insert(path, toml::to_string(&registry).unwrap());
+    let script = WorldScript::new(OWN).on_send(
+        ClientMessage::Emote { action: 1 },
+        [(
+            0,
+            ServerMessage::Timer {
+                slot: 0,
+                kind: 1,
+                seconds: Some(600),
+                value: None,
+            },
+        )],
+    );
+    let (mut front, mut clock, _) = movement_session_from(script, &source, |content| {
+        map_tables(content);
+        add_quest_table(
+            content,
+            "timer_kinds",
+            "[[row]]\nid=1\nformat='minutes_seconds'\nhidden_by=[]",
+        );
+    });
+    front.resize_ui([1280, 720], cs_ui::placement::UiScale::resolve(Some(1.0), 1.0));
+    clock.run(&mut front);
+    let shown = |front: &FrontRuntime| {
+        let mut names: Vec<_> = front
+            .ui
+            .windows
+            .visible()
+            .map(|(_, window)| window.name().to_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    for live_timer in [false, true] {
+        if live_timer {
+            front.send_world(ClientMessage::Emote { action: 1 }).unwrap();
+            clock.run(&mut front);
+        }
+        let before = shown(&front);
+        assert!(before.iter().any(|name| name == "hp_bar"), "{before:?}");
+        assert_eq!(
+            before.iter().any(|name| name == "war_timer"),
+            live_timer,
+            "{before:?}"
+        );
+        assert!(
+            !before.iter().any(|name| name == "event_strip_quest"),
+            "{before:?}"
+        );
+        tap(&mut front, &mut clock, KeyCode::F10);
+        assert_eq!(shown(&front), ["world_map"]);
+        tap(&mut front, &mut clock, KeyCode::Escape);
+        clock.run(&mut front);
+        let expected: Vec<_> = before
+            .iter()
+            .filter(|name| RESTORED.contains(&name.as_str()))
+            .cloned()
+            .collect();
+        assert_eq!(shown(&front), expected, "live timer {live_timer}");
+    }
+}
+
 fn map_with_minimap(content: &mut cs_client::front::roles::FrontContent) {
     map_tables(content);
     add_quest_table(

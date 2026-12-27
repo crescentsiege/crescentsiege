@@ -148,7 +148,9 @@ impl Zone {
                 {
                     return Err(ZoneError::Placement);
                 }
-                self.place_arrival(entity, destination, None).await?;
+                // WAR-103 (Q-2410): a replay's arrival pays no castle entry fee.
+                self.place_arrival(entity, destination, None, super::ZoneEntry::Free)
+                    .await?;
             }
             CharacterAction::Arrive { zone, heading } => {
                 if heading.is_some_and(|heading| !heading.is_finite()) {
@@ -159,7 +161,9 @@ impl Zone {
                     heading: heading.unwrap_or(destination.heading),
                     ..destination
                 };
-                self.place_arrival(entity, destination, None).await?;
+                // WAR-103 (Q-2410): a replay's arrival pays no castle entry fee.
+                self.place_arrival(entity, destination, None, super::ZoneEntry::Free)
+                    .await?;
             }
             CharacterAction::Send(message) => {
                 if !player.output.send(Role::World, *message) {

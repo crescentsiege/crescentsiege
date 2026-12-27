@@ -24,6 +24,8 @@ auto_attack = [{ weapon_kinds = [3], classes = [1], skill = 2, hand = "left" }]
 auto_attack_gap = 0.25
 busy_through_action = true
 auto_attack_on_fail = "continue"
+auto_attack_target_lost = "fires"
+weapon_at_fire = false
 interrupt_on = "strikes_and_flagged"
 stealth_despawn_delay = 0.2
 

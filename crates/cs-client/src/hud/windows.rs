@@ -359,6 +359,11 @@ impl<'a> Lookup<'a> {
     pub(crate) fn find_text(&self, tree: &UiTree, canonical: &str) -> Option<NodeId> {
         self.0.find_text(&BindingTree(tree), canonical)
     }
+
+    /// The control at `path` whatever its kind; the caller checks the kind it needs (UIS-035A).
+    pub(crate) fn find_any(&self, tree: &UiTree, path: &str) -> Option<NodeId> {
+        self.0.find_kind(&BindingTree(tree), path, |_| true)
+    }
 }
 
 pub(crate) fn child_path(

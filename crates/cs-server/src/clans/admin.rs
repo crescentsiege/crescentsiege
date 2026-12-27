@@ -282,6 +282,7 @@ pub(super) fn prepare(
                 joined: now,
                 donated: 0,
                 last_online: now,
+                note: String::new(),
             });
             Effect::Other
         }

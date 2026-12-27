@@ -593,7 +593,8 @@ impl Chat {
                     .as_deref()
                     .and_then(|name| lookup.find(tree, name))
                 {
-                    checked(tree, id, self.shown(index));
+                    // HUD-114: the toggle shows the filter state, whether or not the channel can be used now.
+                    checked(tree, id, self.filter_shown(index));
                 }
             }
             for (i, tab) in self.tabs.iter().enumerate() {
@@ -692,15 +693,15 @@ impl Chat {
             self.filter_open = !self.filter_open;
         }
         for i in 0..self.channels.len() {
-            // A channel that cannot be used now (the party channel outside a party) keeps its filter toggle inert;
-            // its button still takes clicks below (NQP-069, Q-1885).
-            if let Some(row) = self.channels.get(i).filter(|_| self.available(i))
+            // HUD-114: every channel's filter toggle flips its filter, also for a channel that cannot be used now
+            // (the party channel outside a party); `requires` limits only sending (HUD-100, HUD-115).
+            if let Some(row) = self.channels.get(i)
                 && row
                     .filter_toggle
                     .as_deref()
                     .is_some_and(|button| clicked(ui, windows, text, role, frame, button))
             {
-                let hidden = self.shown(i);
+                let hidden = self.filter_shown(i);
                 if Some(i) == self.whisper() {
                     if can_change_block && let Some(message) = self.sync_block(hidden) {
                         intents.push(Intent::Send(message));
@@ -2138,7 +2139,7 @@ mod tests {
     fn party_fixture(shown: bool) -> (Profile, Catalog, WindowManager, Windows) {
         fixture(&format!(
             "chat.channels=[{{name='say',receive=['say'],send='say',button='btn_say'}},\
-             {{name='party',receive=['party'],send='party',prefix='%',button='btn_party',\
+             {{name='party',receive=['party'],send='party',prefix='%',requires='party',button='btn_party',\
              blocked_text='hud.fixture.party_hidden',shown={shown}}}]"
         ))
     }

@@ -460,6 +460,132 @@ fn t_hud_22_resurrection_rows_sort_by_item_and_row_0_returns_to_the_field() {
     assert!(!shown(&front, REFUSED));
 }
 
+/// [`source`] whose resurrection window lists its choices in two ready rows (UIS-035A, Q-2408): groups `row_0` and
+/// `row_1`, each a button `btn_N` under a text `text_N` (placed from the group's corner), and the selection image
+/// `img_select`.
+fn rows_source() -> MemorySource {
+    let mut source = source(
+        "windows.resurrection.rows.List_item={rows=[{label='row_0/text_0',button='row_0/btn_0',group='row_0'},\
+         {label='row_1/text_1',button='row_1/btn_1',group='row_1'}],select='img_select'}",
+        None,
+    );
+    let text = "kind='text'\nfont={role='default',size=12}";
+    let mut children = String::new();
+    for row in 0..2 {
+        let [top, bottom] = [10 + 30 * row, 40 + 30 * row];
+        children.push_str(&node(
+            "root.children",
+            &format!("row_{row}"),
+            &format!("[10,{top},190,{bottom}]"),
+            "kind='window'",
+        ));
+        children.push_str(&node(
+            "root.children.children",
+            &format!("btn_{row}"),
+            "[0,0,180,30]",
+            "kind='button'",
+        ));
+        children.push_str(&node(
+            "root.children.children",
+            &format!("text_{row}"),
+            "[10,0,170,30]",
+            text,
+        ));
+    }
+    children.push_str(&node(
+        "root.children",
+        "img_select",
+        "[10,10,190,40]",
+        "kind='image'\ntexture='ui/select.ktx2'",
+    ));
+    children.push_str(&node(
+        "root.children",
+        "btn_ok",
+        "[75,115,125,140]",
+        "kind='button'",
+    ));
+    source.insert(
+        "ui/hud/resurrection.cslayout",
+        layout::write(&layout_source("[0,0,200,150]", &children)).unwrap(),
+    );
+    source
+}
+
+/// The centre of the resurrection control at `path`.
+fn row_point(front: &FrontRuntime, path: &str) -> CursorPosition {
+    let tree = window_tree(front, WINDOW);
+    let [l, t, r, b] = tree.node(tree.find(path.split('/')).unwrap()).unwrap().rect;
+    CursorPosition {
+        x: f64::from(l + r) / 2.0,
+        y: f64::from(t + b) / 2.0,
+    }
+}
+
+fn row_text(front: &FrontRuntime, path: &str) -> String {
+    let tree = window_tree(front, WINDOW);
+    tree.node(tree.find(path.split('/')).unwrap())
+        .unwrap()
+        .text
+        .clone()
+        .unwrap_or_default()
+}
+
+// UIS-035A (Q-2408), HUD-172: with `hud.windows.resurrection.rows` the choices fill the ready rows; a press on a
+// row's button selects it for `btn_ok`, and a double-click on one chooses it.
+#[test]
+fn uis_035a_q2408_resurrection_rows_select_by_button_and_choose_by_double_click() {
+    for double in [false, true] {
+        let script = WorldScript::new(OWN)
+            .at(0, snapshot(0, 0, 100, vec![(at(BAG, 0), stack(SCROLL, 1))]))
+            .at(30, death())
+            .on_send(scroll_use(), [(0, respawn())])
+            .on_send(ClientMessage::RespawnRequest, [(0, respawn())]);
+        let (mut front, mut clock, log) = movement_session_from(script, &rows_source(), configure);
+        wait_for_choice(&mut front, &mut clock, true);
+        assert_eq!(row_text(&front, "row_0/text_0"), "Return to the field");
+        assert!(
+            row_text(&front, "row_1/text_1").starts_with("Use "),
+            "{}",
+            row_text(&front, "row_1/text_1")
+        );
+        let id = front.ui.windows.named_window(WINDOW).unwrap();
+        front.ui.windows.move_to(id, [450, 280]);
+        clock.run(&mut front);
+        let select = |front: &FrontRuntime| {
+            let tree = window_tree(front, WINDOW);
+            tree.node(tree.find(["img_select"]).unwrap()).unwrap().rect[1]
+                - front.ui.windows.window(id).unwrap().rect()[1]
+        };
+        assert_eq!(select(&front), 10, "row 0 starts selected");
+        let row = row_point(&front, "row_1/btn_1");
+        for _ in 0..if double { 2 } else { 1 } {
+            for state in [ButtonState::Pressed, ButtonState::Released] {
+                mouse(&mut front, &mut clock, MouseButton::Left, state, row);
+            }
+        }
+        if !double {
+            assert_eq!(select(&front), 40, "the press selects row 1");
+            assert!(!log.messages().iter().any(|event| event.message == scroll_use()));
+            let button = point(&front, WINDOW, "btn_ok");
+            for state in [ButtonState::Pressed, ButtonState::Released] {
+                mouse(&mut front, &mut clock, MouseButton::Left, state, button);
+            }
+        }
+        let sent: Vec<_> = log
+            .messages()
+            .iter()
+            .map(|entry| entry.message.clone())
+            .filter(|message| {
+                matches!(
+                    message,
+                    ClientMessage::RespawnRequest | ClientMessage::ItemUse { .. }
+                )
+            })
+            .collect();
+        assert_eq!(sent, [scroll_use()], "double = {double}");
+    }
+}
+
 #[test]
 fn t_hud_16_killer_line_uses_the_last_killing_strike_and_the_interval() {
     let hit = |kind| ServerMessage::AttackResult {

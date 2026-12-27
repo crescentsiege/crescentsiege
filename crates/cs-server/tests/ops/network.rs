@@ -1187,6 +1187,7 @@ async fn t_css_18_clan_and_mail_cli_live_and_stopped() {
                 joined: 1,
                 donated: 0,
                 last_online: 1,
+                note: String::new(),
             };
             let WorldResponse::Clan(Response::Created(id)) = submit(ClanRequest::Create {
                 world: 1,
@@ -1264,6 +1265,7 @@ fn seed_clan(
         joined: 1,
         donated: 0,
         last_online: 1,
+        note: String::new(),
     };
     let mut clan = Clan::new(1, name.into(), chief.0, 1, 5, 1);
     let WorldResponse::Clan(Response::Created(id)) = submit(ClanRequest::Create {

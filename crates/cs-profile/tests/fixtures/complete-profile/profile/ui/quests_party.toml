@@ -130,6 +130,7 @@ kill_icon = ""
 reward_icons = {national_points = 9}
 tags = []
 dialogue_close = false
+sections = { needs = { heading = "needs_heading", groups = ["need_0", "need_1"], per_group = 2 }, rewards = { heading = "rewards_heading", groups = ["reward_0"], per_group = 2 } }
 
 [nqp.helper]
 requires = ""

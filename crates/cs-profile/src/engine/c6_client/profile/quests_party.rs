@@ -611,6 +611,23 @@ pub(super) fn register(schema: &mut ProfileSchema) -> Result<(), RegisterError> 
         false.into(),
         "A one-choice viewer dialogue also shows Close.",
     ))?;
+    // NQP-044A (Q-2409): the requirements and the rewards in sections of their own.
+    let section = || {
+        record(
+            &[
+                ("heading", ValueType::string(256)),
+                ("groups", ValueType::list(ValueType::string(256), 1, 16)),
+                ("per_group", ValueType::int(1, 8)),
+            ],
+            &[],
+        )
+    };
+    schema.register(binding(
+        "nqp.viewer.sections",
+        optional(record(&[("needs", section()), ("rewards", section())], &[])),
+        ProfileValue::Unset,
+        "Viewer requirement and reward sections, stacked without gaps.",
+    ))?;
     schema.register(binding(
         "nqp.helper.requires",
         optional(record(
@@ -1018,6 +1035,53 @@ mod tests {
         ] {
             let source = format!("[nqp.windows.{window}]\n{value}");
             assert!(load(&source).is_err(), "{source}");
+        }
+    }
+
+    /// NQP-044A (Q-2409): the viewer has no sections by default; sections read with their groups in order, and a
+    /// missing part, an empty requirements heading, a repeated group, no groups, more than 16 groups or a
+    /// `per_group` outside 1 to 8 are refused.
+    #[test]
+    fn nqp_044a_q2409_viewer_sections_load_within_their_limits() {
+        use crate::engine::ui_bindings::foundation::viewer_sections;
+
+        assert_eq!(viewer_sections(&load("").unwrap()), None);
+        let section = |heading: &str, groups: &str, per_group: &str| {
+            format!("{{heading='{heading}',groups={groups},per_group={per_group}}}")
+        };
+        let source = |needs: &str, rewards: &str| {
+            format!("[nqp.viewer]\nsections={{needs={needs},rewards={rewards}}}")
+        };
+        let profile = load(&source(
+            &section("group_middle_0", "['group_0','group_1','group_2']", "2"),
+            &section("", "['requital_0']", "8"),
+        ))
+        .unwrap();
+        let sections = viewer_sections(&profile).unwrap();
+        assert_eq!(sections.needs.heading, "group_middle_0");
+        assert_eq!(sections.needs.groups, ["group_0", "group_1", "group_2"]);
+        assert_eq!(sections.needs.capacity(), 6);
+        assert_eq!(sections.needs.group(5), Some("group_2"));
+        assert_eq!(sections.needs.group(6), None);
+        assert_eq!(sections.rewards.heading, "");
+        assert_eq!(sections.rewards.group(7), Some("requital_0"));
+        let seventeen = format!(
+            "[{}]",
+            (0..17).map(|i| format!("'g{i}'")).collect::<Vec<_>>().join(",")
+        );
+        let good = section("h", "['a']", "1");
+        for bad in [
+            source(&section("", "['a']", "1"), &section("r", "['b']", "1")),
+            source(&good, &section("r", "['a']", "1")),
+            source(&good, &section("r", "['b','b']", "1")),
+            source(&section("h", "[]", "1"), &good),
+            source(&section("h", &seventeen, "1"), &good),
+            source(&section("h", "['a']", "0"), &section("r", "['b']", "1")),
+            source(&section("h", "['a']", "9"), &section("r", "['b']", "1")),
+            source(&section("h", "['a//b']", "1"), &section("r", "['b']", "1")),
+            "[nqp.viewer]\nsections={needs={heading='h',groups=['a'],per_group=1}}".to_owned(),
+        ] {
+            assert!(load(&bad).is_err(), "{bad}");
         }
     }
 }

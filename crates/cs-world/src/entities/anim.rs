@@ -863,6 +863,27 @@ impl super::EntityStore {
         })
     }
 
+    /// SKC-051, SKC-057 (Q-2442): the moment the skill action `serial` of `id` shows its last frame: its start, its
+    /// opening blend and its stretched duration (its clip's own length when it is not stretched). A release that
+    /// replaces it and the blend back into the stance come after it. `None` when it is not playing.
+    pub fn skill_action_end(&self, id: super::EntityId, serial: u64) -> Option<f64> {
+        let entity = self.get(id).filter(|entity| entity.life == Life::Alive)?;
+        let overlay = entity
+            .anim
+            .overlay
+            .as_ref()
+            .filter(|overlay| overlay.serial == serial)?;
+        let (start, duration) = overlay.request.skill_timing?;
+        let clip = entity.anim.model.as_ref()?.clips.get(overlay.choice.clip)?;
+        let length = match duration {
+            Some(duration) => duration,
+            None if clip.rate > 0.0 => (clip.end - clip.start).abs() / clip.rate,
+            None => return None,
+        };
+        let blend = overlay.choice.blend.unwrap_or(clip.blend_time);
+        Some(start + f64::from(blend) + f64::from(length))
+    }
+
     pub fn react_to_skill(&mut self, id: super::EntityId) {
         if let Some(entity) = self.records.get_mut(&id)
             && entity.life == Life::Alive

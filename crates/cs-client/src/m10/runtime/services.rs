@@ -1,13 +1,14 @@
 use cs_formats::strings::format::Value;
 use cs_profile::ProfileValue;
 use cs_ui::{
-    BoxAnswer, UiEvent, UiFrame,
+    BoxAnswer, NodeId, UiEvent, UiFrame,
     controls::{ControlState, list::Row},
     windows::WindowId,
 };
 
 use crate::{
     front::{FrontRuntime, roles::PostedBox},
+    hud::row_list::{RowControls, RowEvents, RowList},
     session::{
         m10::ClientMessage,
         messages::{ClientMessage as WorldRequest, Detail, EntityId, NpcWindow, ServerMessage},
@@ -16,6 +17,7 @@ use crate::{
 };
 
 const WARP: &str = "warp_list";
+const WARP_LIST: &str = "list_warps";
 const BILL: &str = "reset_bill";
 const OBJECT_CONFIRM: &str = "nqp.object.confirm";
 /// NQP-031 (Q-2199): the default of `nqp.reset.money_text`.
@@ -39,9 +41,18 @@ struct Bill {
     menu: bool,
 }
 
+/// The warp list: its list node, or the row controls `hud.windows.warp_list.rows.list_warps` binds it to (UIS-035A,
+/// Q-2408).
+enum WarpList {
+    Node(NodeId),
+    Rows(RowControls),
+}
+
 #[derive(Debug, Default)]
 pub(super) struct State {
     warp: Option<Warp>,
+    /// UIS-035A (Q-2408): the warp list when it is bound to row controls.
+    warp_rows: RowList,
     selected_warp: Option<(u32, String)>,
     movement_until: Option<f64>,
     stat_request: Option<(EntityId, bool)>,
@@ -251,23 +262,38 @@ impl FrontRuntime {
                 let Some(window) = self.nqp_window(WARP) else {
                     return;
                 };
-                let Some(list) = self.nqp_control(WARP, "list_warps") else {
+                let Some(list) = self.nqp_warp_list() else {
                     return;
                 };
                 let rows = entries
                     .iter()
                     .map(|entry| Row::new(self.nqp_text(entry.name.as_str(), &[])))
                     .collect();
-                if let Some(node) = self
-                    .ui
-                    .windows
-                    .window_mut(window)
-                    .and_then(|window| window.tree.node_mut(list))
-                    && let ControlState::List(list) = &mut node.control
-                {
-                    list.set_rows(rows);
-                    list.set_first_row(0);
-                    list.set_selected((!entries.is_empty()).then_some(0));
+                let selected = (!entries.is_empty()).then_some(0);
+                match list {
+                    WarpList::Node(list) => {
+                        if let Some(node) = self
+                            .ui
+                            .windows
+                            .window_mut(window)
+                            .and_then(|window| window.tree.node_mut(list))
+                            && let ControlState::List(list) = &mut node.control
+                        {
+                            list.set_rows(rows);
+                            list.set_first_row(0);
+                            list.set_selected(selected);
+                        }
+                    }
+                    // UIS-035A (Q-2408): the entries go into the rows from the first, the first selected.
+                    WarpList::Rows(controls) => {
+                        let list = &mut self.nqp.services.warp_rows;
+                        list.set_entries(rows);
+                        list.set_first(0);
+                        list.set_selected(selected);
+                        if let Some(window) = self.ui.windows.window_mut(window) {
+                            list.sync(&mut window.tree, &controls);
+                        }
+                    }
                 }
                 self.nqp.services.warp = Some(Warp {
                     window,
@@ -441,12 +467,49 @@ impl FrontRuntime {
 
     fn selected_nqp_warp(&self) -> Option<&WarpEntry> {
         let warp = self.nqp.services.warp.as_ref()?;
-        let id = self.nqp_control(WARP, "list_warps")?;
-        let node = self.ui.windows.window(warp.window)?.tree.node(id)?;
-        let ControlState::List(list) = &node.control else {
-            return None;
+        let selected = match self.nqp_warp_list()? {
+            WarpList::Node(id) => {
+                let node = self.ui.windows.window(warp.window)?.tree.node(id)?;
+                let ControlState::List(list) = &node.control else {
+                    return None;
+                };
+                list.selected()
+            }
+            WarpList::Rows(_) => self.nqp.services.warp_rows.selected(),
         };
-        warp.entries.get(list.selected()?)
+        warp.entries.get(selected?)
+    }
+
+    /// The warp list's node, or its rows when `hud.windows.warp_list.rows.list_warps` binds it to row controls
+    /// (UIS-035A, Q-2408); `None` when what it needs is missing.
+    fn nqp_warp_list(&self) -> Option<WarpList> {
+        match cs_profile::engine::hud::list_rows(&self.content.profile, WARP, WARP_LIST) {
+            Some(binding) => {
+                let tree = &self.ui.windows.window(self.nqp_window(WARP)?)?.tree;
+                RowControls::resolve(&binding, tree, |path| self.nqp_control(WARP, path)).map(WarpList::Rows)
+            }
+            None => self.nqp_control(WARP, WARP_LIST).map(WarpList::Node),
+        }
+    }
+
+    /// UIS-035A (Q-2408): the warp rows' presses, double-clicks and wheel, then the rows shown again. Nothing for a
+    /// list node.
+    fn nqp_warp_rows_input(&mut self, frame: &UiFrame, window: WindowId) -> RowEvents {
+        let Some(WarpList::Rows(controls)) = self.nqp_warp_list() else {
+            return RowEvents::default();
+        };
+        let wheel = frame
+            .input
+            .cursor
+            .filter(|&point| crate::items::core::window_at(&self.ui.windows, point, |_| true) == Some(window))
+            .map_or(0.0, |_| frame.camera_wheel[1]);
+        let Some(view) = self.ui.windows.window_mut(window) else {
+            return RowEvents::default();
+        };
+        let list = &mut self.nqp.services.warp_rows;
+        let events = list.input(&view.tree, &controls, frame, wheel);
+        list.sync(&mut view.tree, &controls);
+        events
     }
 
     fn refresh_nqp_warp_notice(&mut self) {
@@ -477,7 +540,12 @@ impl FrontRuntime {
         self.close_nqp_warp(false);
         self.close_nqp_bill();
         self.close_box(OBJECT_CONFIRM);
-        self.nqp.services = State::default();
+        // UIS-035A: the rows keep what they know of their layout.
+        let warp_rows = std::mem::take(&mut self.nqp.services.warp_rows);
+        self.nqp.services = State {
+            warp_rows,
+            ..State::default()
+        };
     }
 
     pub(super) fn nqp_service_input(&mut self, frame: &UiFrame, escape: Option<WindowId>) {
@@ -506,22 +574,26 @@ impl FrontRuntime {
         let Some(warp) = &self.nqp.services.warp else {
             return;
         };
-        let list = self.nqp_control(WARP, "list_warps");
+        let list = self.nqp_control(WARP, WARP_LIST);
         if escape == Some(warp.window) || self.nqp_clicked(frame, WARP, "btn_cancel") {
             self.close_nqp_warp(true);
             return;
         }
         let token = warp.token;
+        let window = warp.window;
+        let rows = self.nqp_warp_rows_input(frame, window);
         let choose = self.nqp_clicked(frame, WARP, "btn_ok")
-            || focused == Some(warp.window) && super::enter(frame)
+            || focused == Some(window) && super::enter(frame)
+            || rows.double.is_some()
             || frame
                 .events
                 .iter()
                 .any(|event| matches!(event, UiEvent::RowDoubleClick { node, .. } if Some(*node) == list));
-        if frame
-            .events
-            .iter()
-            .any(|event| matches!(event, UiEvent::SelectionChanged { node, .. } if Some(*node) == list))
+        if rows.changed
+            || frame
+                .events
+                .iter()
+                .any(|event| matches!(event, UiEvent::SelectionChanged { node, .. } if Some(*node) == list))
         {
             self.refresh_nqp_warp_notice();
         }

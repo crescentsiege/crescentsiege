@@ -43,6 +43,11 @@ impl Bot {
         self.send(ClientMessage::ClanNoticeSet(request))
     }
 
+    /// CSS-050A: set the sender's own note in its clan's member list.
+    pub fn clan_member_note_set(&self, request: cs_proto::ClanMemberNoteSet) -> Result<(), BotError> {
+        self.send(ClientMessage::ClanMemberNoteSet(request))
+    }
+
     pub fn clan_members_request(&self) -> Result<(), BotError> {
         self.send(ClientMessage::ClanMembersRequest(cs_proto::ClanMembersRequest {}))
     }

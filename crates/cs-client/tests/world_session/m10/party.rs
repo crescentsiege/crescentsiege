@@ -276,7 +276,7 @@ rect=[80,70,145,94]
         "cmd.list = [",
         r#"chat.channels = [
  {name='say', receive=['say'], send='say'},
- {name='party', receive=['party'], send='party', prefix='%'},
+ {name='party', receive=['party'], send='party', prefix='%', requires='party'},
  {name='system', route='info'},
 ]
 cmd.list = [

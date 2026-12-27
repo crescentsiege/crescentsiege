@@ -33,6 +33,10 @@ use tokio::time::timeout;
 mod synthetic_release;
 use synthetic_release::{REALM, SyntheticRelease};
 
+// A test that reads captured log lines runs alone, in a child process.
+#[path = "support/test_process.rs"]
+mod test_process;
+
 #[path = "unit_items/familiars.rs"]
 mod familiars;
 #[path = "unit_items/gm.rs"]

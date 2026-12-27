@@ -132,10 +132,48 @@ impl Zone {
             self.check_extension(caster, input.status)?;
         }
         let point = self.check_aim(caster, target, input.point, aim, skill)?;
-        if !self.skill_in_range(&source, skill, aim, target, point) {
+        // SKS-033, SKS-039 (Q-2440): an automatic cast's start, which no message carried, has no
+        // latency to absorb, so no tolerance; its fire, as every request and fire, has it.
+        let tolerance = if request && input.automatic {
+            0.0
+        } else {
+            self.simulation.skills.range_tolerance
+        };
+        if !self.skill_in_range(&source, skill, aim, target, point, tolerance) {
             return Err(SkillCode::TooFar.into());
         }
         Ok(Checked { target, point, cost })
+    }
+
+    /// SKS-039, SKS-036 (Q-2436): the fire checks of an automatic cast whose target was lost under
+    /// `skills.auto_attack_target_lost = fires`: the caster's (alive, its state, zone, form and,
+    /// as `skills.weapon_at_fire` says, weapon) and its costs, none of the target's and no range.
+    /// It keeps no target entity and fires at its aim point.
+    pub(super) fn lost_shot_check(
+        &self,
+        caster: EntityId,
+        input: Input,
+        skill: &Skill<'_>,
+    ) -> Result<Checked, Failure> {
+        let source = self.entity_ref(caster).ok_or(SkillCode::Other)?;
+        if !source.alive() {
+            return Err(SkillCode::Dead.into());
+        }
+        let strikes = || {
+            self.simulation
+                .data
+                .skills
+                .effects
+                .iter()
+                .flat_map(|table| table.for_skill(input.skill))
+                .any(|effect| effect.kind == EffectKind::Strike)
+        };
+        let cost = self.check_cast_requirements(caster, &source, input, skill, false, strikes)?;
+        Ok(Checked {
+            target: None,
+            point: input.point,
+            cost,
+        })
     }
 
     fn check_cast_requirements(
@@ -206,7 +244,9 @@ impl Zone {
             if !allowed_form {
                 return Err(SkillCode::Form.into());
             }
-            if needs_weapon && !self.skill_weapon(player, skill) {
+            // SKS-036 (Q-2436): with `skills.weapon_at_fire = false` the fire leaves the weapon
+            // out, so a weapon changed during the cast does not end it.
+            if needs_weapon && (request || settings.weapon_at_fire) && !self.skill_weapon(player, skill) {
                 return Err(SkillCode::Weapon.into());
             }
         }
@@ -365,7 +405,8 @@ impl Zone {
         };
         let point = self.npc_skill_point(Some(target), skill.aim);
         let target = self.aim_target(caster, Some(target), skill.aim, skill.affects);
-        self.skill_in_range(&source, &skill, skill.aim, target, point)
+        let tolerance = self.simulation.skills.range_tolerance;
+        self.skill_in_range(&source, &skill, skill.aim, target, point, tolerance)
     }
 
     pub(super) fn npc_skill_point(&self, target: Option<EntityId>, aim: Aim) -> Option<[f32; 3]> {
@@ -375,6 +416,8 @@ impl Zone {
         Some(self.entity_ref(target?)?.position())
     }
 
+    /// SKS-033: whether the target or point is within the skill's range, with `tolerance` metres
+    /// of slack (`skills.range_tolerance`, or 0 at an automatic cast's start, Q-2440).
     fn skill_in_range(
         &self,
         source: &EntityRef<'_>,
@@ -382,6 +425,7 @@ impl Zone {
         aim: Aim,
         target: Option<EntityId>,
         point: Option<[f32; 3]>,
+        tolerance: f64,
     ) -> bool {
         if matches!(
             aim,
@@ -398,7 +442,7 @@ impl Zone {
             RangeMode::Unlimited => return true,
         };
         let settings = &self.simulation.skills;
-        let range = range + settings.range_tolerance;
+        let range = range + tolerance;
         if let Some(point) = point {
             return distance(source.position(), point) <= range + settings.ground_margin;
         }
@@ -421,8 +465,10 @@ impl Zone {
         target: EntityId,
         skill: &Skill<'_>,
     ) -> bool {
-        self.entity_ref(caster)
-            .is_some_and(|source| self.skill_in_range(&source, skill, Aim::Target, Some(target), None))
+        let tolerance = self.simulation.skills.range_tolerance;
+        self.entity_ref(caster).is_some_and(|source| {
+            self.skill_in_range(&source, skill, Aim::Target, Some(target), None, tolerance)
+        })
     }
 
     pub(in crate::zone) fn skill_enemies(&self, a: EntityId, b: EntityId) -> bool {
