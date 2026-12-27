@@ -149,8 +149,15 @@ impl Zone {
             refusal.send(&player.output);
             ZoneError::WarEntry
         })?;
-        self.transfer_admitted(entity, destination, EntityDespawnReason::Zone, None, reply, place)
-            .await
+        self.transfer_admitted(
+            entity,
+            destination,
+            EntityDespawnReason::Zone,
+            super::ZoneEntry::Paid,
+            reply,
+            place,
+        )
+        .await
     }
 
     pub(super) async fn finish_event_placements(&mut self) {
@@ -181,8 +188,16 @@ impl Zone {
         {
             return Err(ZoneError::Placement);
         }
-        self.transfer_admitted(entity, destination, EntityDespawnReason::Zone, None, None, place)
-            .await
+        // WAR-103 (Q-2398): a script's placement is the character's own entry and pays the fee.
+        self.transfer_admitted(
+            entity,
+            destination,
+            EntityDespawnReason::Zone,
+            super::ZoneEntry::Paid,
+            None,
+            place,
+        )
+        .await
     }
 
     pub(super) fn war_traveller(&self, player: &Resident) -> crate::war::Traveller<'_> {

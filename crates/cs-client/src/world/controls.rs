@@ -119,6 +119,10 @@ pub struct FrameResult {
     /// cast with a cast time holds the lock, INP-085, Q-2337) is none of these; a run-up that goes on through an own
     /// instant cast reports its arrival.
     pub movement_changed: bool,
+    /// SKC-057 (Q-2399): this frame's movement command was a press: of `move_forward`, `move_back` or `auto_run`, or a
+    /// click-to-move press on the ground. Its step may be blocked (INP-093) or refused by a lock and send nothing; held
+    /// keys, a steering hold and a key's release are no press.
+    pub movement_press: bool,
 }
 
 /// A movement command the player gave in a frame: forward, back or click-to-move (each frame it is given), a stop
@@ -1025,6 +1029,7 @@ impl WorldControls {
                 auto_run: false,
                 changed: false,
             });
+            result.movement_press = pressed;
             // Retry a held command after a blocked step, while honoring the
             // press-frame rule if a click move or follow was already active.
             let mut start = pressed || self.mover.mode == Mode::Stopped;
@@ -1045,6 +1050,7 @@ impl WorldControls {
                 auto_run: true,
                 changed: false,
             });
+            result.movement_press = true;
             return self
                 .mover
                 .command(Command::AutoRun, world, &self.settings, *step, true);
@@ -1179,6 +1185,7 @@ impl WorldControls {
                 auto_run: false,
                 changed: false,
             });
+            result.movement_press = left.press;
             let outcome = self
                 .mover
                 .command(Command::Forward, world, &self.settings, step, start);
@@ -1200,6 +1207,7 @@ impl WorldControls {
                 auto_run: false,
                 changed: false,
             });
+            result.movement_press = left.press;
             return self
                 .mover
                 .command(Command::Stop, world, &self.settings, step, false);

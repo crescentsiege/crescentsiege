@@ -488,26 +488,27 @@ impl Zone {
                 }
             }
         };
-        let now = self.protection_clock();
-        let Some(player) = self.residents.get_mut(&id) else {
-            return;
-        };
-        player.clear_last_death();
-        player.character.state.hp = arrival.view.stats.hp;
-        player.character.state.mp = arrival.view.stats.mp;
         if destination.zone != self.map.server.id {
+            // WAR-103 (Q-2394, Q-2398): a respawn in another zone pays no entry fee, and its new hp
+            // and mp and its cleared last death are set only once the change's checks have passed
+            // (`transfer_admitted`); a refused one leaves the character dead as it was.
             let _ = self
                 .transfer_admitted(
                     id,
                     destination,
                     EntityDespawnReason::Left,
-                    Some(arrival),
+                    super::ZoneEntry::Respawn(Box::new(arrival)),
                     None,
                     place,
                 )
                 .await;
             return;
         }
+        let now = self.protection_clock();
+        let Some(player) = self.residents.get_mut(&id) else {
+            return;
+        };
+        player.respawn_vitals(&arrival);
 
         let before = player.spawn.position;
         let message = arrival.message(destination.zone);
@@ -767,6 +768,13 @@ impl Resident {
         self.session.live().last_death = None;
         self.character.state.last_death_loss = 0;
         self.character.state.last_killer_player = false;
+    }
+
+    /// A respawn's arrival hp and mp, with the last death cleared.
+    pub(super) fn respawn_vitals(&mut self, arrival: &RespawnArrival) {
+        self.clear_last_death();
+        self.character.state.hp = arrival.view.stats.hp;
+        self.character.state.mp = arrival.view.stats.mp;
     }
 }
 

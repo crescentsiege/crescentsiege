@@ -81,6 +81,8 @@ struct Cast {
     expires: f64,
     fire_at: Option<f64>,
     fire_fraction: f64,
+    /// SKC-052 (Q-2390): the predicted fire's delay after the cast time's share, while the cast action blends in.
+    fire_delay: f64,
     /// SKC-060 (Q-2377): the cooldown of the row or rule a predicted own cast starts its entry with at its fire.
     cooldown: f32,
     music_checked: bool,
@@ -242,12 +244,16 @@ impl Casts {
         Some(token)
     }
 
-    /// SKC-057 (Q-2319): the own main cast's `cast_action` plays where [`Self::end_own_action`] would end it.
+    /// SKC-057 (Q-2319): the own main cast's `cast_action` plays: from its fire on, where [`Self::end_own_action`]
+    /// would end it, and before its fire too, since under `skills.busy_through_action` it plays from the cast's start.
+    /// A target that only vanishes waits for its end either way; before the fire the server's own interrupt for the
+    /// lost target ends the cast. Only this question counts the action before the fire: the cast lock and what ends
+    /// the action stay as they are.
     pub(crate) fn own_action_playing(&self, store: &EntityStore, profile: &Profile) -> bool {
         let own = store.own();
         self.active
             .values()
-            .any(|cast| cast.own_action(own, store, profile))
+            .any(|cast| cast.own_cast_action(own, store, profile))
     }
 
     /// SKC-035 (Q-2319, Q-2385): auto-attack switching on empties the queue.
@@ -391,7 +397,7 @@ impl FrontRuntime {
             // SKC-057 (Q-2384): whether the item's skill has a cast time, which its request does not tell.
             let item_timed = self
                 .skill(trigger.skill)
-                .is_some_and(|skill| self.cast_timing(skill).0 > 0.0);
+                .is_some_and(|skill| self.cast_timing(skill).cast_time > 0.0);
             if self.hud.as_ref().is_some_and(|hud| hud.items.core.pending(seq))
                 && let Some(world) = &mut self.world_entities
                 && let Some(caster) = world.store.own()
@@ -416,9 +422,8 @@ impl FrontRuntime {
             }
             return;
         }
-        let (cast_time, fire_fraction, cooldown) = self
-            .skill(trigger.skill)
-            .map_or((0.0, 1.0, 0.0), |skill| self.cast_timing(skill));
+        let timing = self.skill(trigger.skill).map(|skill| self.cast_timing(skill));
+        let cast_time = timing.map_or(0.0, |timing| timing.cast_time);
         let Some(world) = &mut self.world_entities else {
             return;
         };
@@ -453,8 +458,9 @@ impl FrontRuntime {
             main,
             predicted: predict && main,
             instant: cast_time <= 0.0,
-            fire_fraction,
-            cooldown,
+            fire_fraction: timing.map_or(1.0, |timing| timing.fire_at),
+            fire_delay: timing.map_or(0.0, |timing| timing.fire_delay),
+            cooldown: timing.map_or(0.0, |timing| timing.cooldown),
             expires: self.time.now + timeout,
             ..Cast::new()
         });
@@ -733,12 +739,14 @@ impl FrontRuntime {
         if active.predicted {
             let start = *active.started_at.get_or_insert(now);
             const TICKS_PER_SECOND: f32 = 20.0;
-            let fire_seconds = (f64::from(cast_time) * active.fire_fraction) as f32;
+            // SKC-052, SKS-034 (Q-2390): start + ⌈(cast time × `fire_at` + `fire_delay`) × 20⌉ ticks.
+            let delay = if cast_time > 0.0 { active.fire_delay } else { 0.0 };
+            let fire_seconds = (f64::from(cast_time) * active.fire_fraction + delay) as f32;
             let ticks = (fire_seconds * TICKS_PER_SECOND).ceil();
             active.fire_at = Some(start + f64::from(ticks) / f64::from(TICKS_PER_SECOND));
         }
         if confirmed {
-            active.expires = now + f64::from(cast_time) + 5.0;
+            active.expires = now + f64::from(cast_time) + active.fire_delay + 5.0;
         }
         let caster = active.caster;
         let skill_id = active.skill;
@@ -1280,6 +1288,15 @@ impl Cast {
             && self.action_locked(store, profile)
     }
 
+    /// SKC-057 (Q-2319): this is the own main cast, before or past its fire, its `cast_action` playing from the cast's
+    /// start under `skills.busy_through_action` ([`Self::own_action`] from the fire on).
+    fn own_cast_action(&self, own: Option<EntityId>, store: &EntityStore, profile: &Profile) -> bool {
+        Some(self.caster) == own
+            && self.main
+            && self.phase != Phase::Cancelled
+            && self.action_locked(store, profile)
+    }
+
     fn action_locked(&self, store: &EntityStore, profile: &Profile) -> bool {
         profile.bool("skills.busy_through_action") == Some(true)
             && self
@@ -1331,6 +1348,7 @@ impl Cast {
             expires: 0.0,
             fire_at: None,
             fire_fraction: 1.0,
+            fire_delay: 0.0,
             cooldown: 0.0,
             music_checked: false,
             hit: None,
@@ -1353,6 +1371,9 @@ fn joint_value(value: cs_formats::table::Value<'_>) -> Option<i16> {
 #[derive(Debug, Default)]
 pub(crate) struct Feedback {
     casts: BTreeMap<u32, u32>,
+    /// SKC-056, SKC-057 (Q-2391): the last own cast an interruption was shown for: a second one for the same cast
+    /// (its step's `moved` and its `SkillCancel`'s `cancelled` both answered) prints nothing.
+    interrupted: Option<u32>,
 }
 
 impl Feedback {
@@ -1396,6 +1417,9 @@ impl Feedback {
             }
             ServerMessage::SkillInterrupted { caster, cast, reason } if Some(*caster) == own => {
                 let skill = self.casts.remove(cast);
+                if self.interrupted.replace(*cast) == Some(*cast) {
+                    return None;
+                }
                 // SKC-056 (Q-2378): a hit, or the player's own move or cancel before the fire, fails the cast.
                 if matches!(
                     reason,
@@ -1412,10 +1436,12 @@ impl Feedback {
             }
             ServerMessage::ZoneChange { .. } => {
                 self.casts.clear();
+                self.interrupted = None;
                 return None;
             }
             ServerMessage::Death { id, .. } if Some(*id) == own => {
                 self.casts.clear();
+                self.interrupted = None;
                 return None;
             }
             _ => return None,
@@ -1559,5 +1585,51 @@ mod feedback_tests {
         );
         assert_eq!(observe(&interrupted(1, SkillInterruptedReason::Silenced)), None);
         assert_eq!(observe(&interrupted(1, SkillInterruptedReason::Failed)), None);
+    }
+
+    /// SKC-056, SKC-057 (Q-2391): a cast both the step (`moved`) and the `SkillCancel` (`cancelled`) interrupted prints
+    /// its failure line once, in either order; the next cast's interruption prints again, and so does a cast id
+    /// seen again after a zone change.
+    #[test]
+    fn skc_057_q_2391_a_cast_interrupted_twice_prints_its_line_once() {
+        let profile = Profile::defaults(&profile_schema().unwrap(), &engine_tables().unwrap());
+        let catalog = catalog();
+        let text = Text {
+            profile: &profile,
+            catalog: &catalog,
+            language: "en",
+        };
+        let interrupted = |cast, reason| ServerMessage::SkillInterrupted {
+            caster: 1,
+            cast,
+            reason,
+        };
+        let lines = |feedback: &mut Feedback, messages: &[ServerMessage]| {
+            messages
+                .iter()
+                .filter_map(|message| feedback.observe(text, None, Some(1), 1, message))
+                .count()
+        };
+        let (moved, cancelled) = (SkillInterruptedReason::Moved, SkillInterruptedReason::Cancelled);
+        for (first, second) in [(moved, cancelled), (cancelled, moved)] {
+            let mut feedback = Feedback::default();
+            let pair = [interrupted(41, first), interrupted(41, second)];
+            assert_eq!(lines(&mut feedback, &pair), 1, "{first:?} then {second:?}");
+            assert_eq!(
+                lines(&mut feedback, &[interrupted(42, first)]),
+                1,
+                "the next cast"
+            );
+            let zone = ServerMessage::ZoneChange {
+                zone: 2,
+                position: [0.0; 3],
+                heading: 0.0,
+            };
+            assert_eq!(
+                lines(&mut feedback, &[zone, interrupted(42, second)]),
+                1,
+                "after a zone change"
+            );
+        }
     }
 }

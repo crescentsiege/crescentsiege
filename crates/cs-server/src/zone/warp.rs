@@ -306,6 +306,9 @@ impl Zone {
         true
     }
 
+    /// NQS-104: a live choice fires its warp. A stale, expired (NQS-011), unlisted or out-of-range
+    /// choice, or a dead chooser's, is dropped; a trading chooser's is not: [`Self::fire_warp`]
+    /// answers it `busy` and it stays as it is (ZON-103, Q-2393).
     pub(super) fn warp_choose(&mut self, entity: EntityId, input: WarpChoose) {
         let Some(player) = self.residents.get(&entity) else {
             return;
@@ -315,8 +318,7 @@ impl Zone {
                 && offer.deadline > self.protection_clock()
                 && offer.ids.contains(&input.id)
                 && self.warp_in_range(player, offer.source)
-        }) && player.alive()
-            && !player.inventory.trading();
+        }) && player.alive();
         if !valid {
             player.output.count_interaction_drop();
             return;
@@ -364,6 +366,8 @@ impl Zone {
                     .then_some((WarpCode::Money, Vec::new()))
             })
             .or_else(|| {
+                // ZON-103 (Q-2393): already warping, an item write pending, a trade open or in a
+                // chat room; a `WarpChoose` included.
                 (player.warping
                     || player.inventory.transfer_pending
                     || player.inventory.trading()

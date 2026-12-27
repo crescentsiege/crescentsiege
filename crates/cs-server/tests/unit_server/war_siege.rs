@@ -85,6 +85,9 @@ const RULES: &str = r#"return {
     damage=function() return {hp=100,mp=0,attacker_hp=0,attacker_mp=0,stun=0} end,
 }"#;
 
+const ITEMS: &str = "[[row]]\nid=1001\nname='item.test_blade'\ncategory='weapon'\nslots=[0]\n\
+                     [[row]]\nid=2001\nname='item.test_supply'\ncategory='other'\nstack_max=100";
+
 fn content(palette: &str, siege: &str) -> Content {
     let zones = String::from_utf8(
         cs_testdata::build_files()
@@ -111,24 +114,21 @@ fn content(palette: &str, siege: &str) -> Content {
         .templates(
             "[[row]]\nid=7\nkind='npc'\nattackable=false\n[[row]]\nid=8\nkind='npc'\nattackable=false\n\
              [[row]]\nid=9\nkind='npc'\nattackable=false\n[[row]]\nid=10\nnation=2\n\
-             [[row]]\nid=11\nkind='npc'\nattackable=false\n[[row]]\nid=12\nkind='npc'\nattackable=false",
+             [[row]]\nid=11\nkind='npc'\nattackable=false\n[[row]]\nid=12\nkind='npc'\nattackable=false\n\
+             [[row]]\nid=13\nkind='npc'\nattackable=false",
         )
         .file(
             "tables/npc_combat.csv",
             "id,hp_max,feature,aggression,menu,talk,talk_arg,shop\n7,20,castle_guard,peaceful,,auto,0,\n\
              8,20,,peaceful,1,auto,0,\n9,20,cloaks,peaceful,,auto,0,\n10,20,,peaceful,,auto,0,\n\
-             11,20,,peaceful,,warp_list,1,\n12,20,,peaceful,,auto,0,1\n",
+             11,20,,peaceful,,warp_list,1,\n12,20,,peaceful,,auto,0,1\n13,100,,peaceful,,none,0,\n",
         )
         .file("tables/shops.toml", "[[row]]\nid=1")
         .file(
             "tables/shop_items.toml",
             "[[row]]\nshop=1\nitem=2001\npage=0\nplace=0\nprice=100",
         )
-        .file(
-            "tables/items.toml",
-            "[[row]]\nid=1001\nname='item.test_blade'\ncategory='weapon'\nslots=[0]\n\
-             [[row]]\nid=2001\nname='item.test_supply'\ncategory='other'\nstack_max=100",
-        )
+        .file("tables/items.toml", ITEMS)
         .file(
             "tables/inventory_areas.toml",
             "[[row]]\nid=0\nkey='worn'\nkind='worn'\n[[row]]\nid=1\nkey='bag'\nkind='bag'\nsize=4",
@@ -206,13 +206,7 @@ fn clan(db: &SqliteStorage, ids: &[CharId], name: &str, ranking: u16, tier: u8, 
 /// Enter as `name` (player `index`): castle 1's `CastleOwner` arrives before `ZoneEntered`
 /// (WAR-102). The NPCs of the zone by template.
 async fn join(social: &Social, name: &str, index: usize) -> (Bot, BTreeMap<u32, u32>) {
-    let (mut bot, _) = social.world_session(name).await;
-    let enter = bot.select_character(social.ids[index].0).await.unwrap();
-    let S::CastleOwner(owner) = next(&mut bot, |m| matches!(m, S::CastleOwner(_))).await else {
-        unreachable!()
-    };
-    assert_eq!(owner.castle, 1);
-    let zone = bot.zone_ready(enter.zone).await.unwrap();
+    let (bot, _, zone) = join_entry(social, name, index).await;
     (
         bot,
         zone.entities
@@ -221,6 +215,18 @@ async fn join(social: &Social, name: &str, index: usize) -> (Bot, BTreeMap<u32, 
             .map(|entity| (entity.template, entity.id))
             .collect(),
     )
+}
+
+/// As [`join`], with the character's entity and what arrived while the zone loaded.
+async fn join_entry(social: &Social, name: &str, index: usize) -> (Bot, EntityId, cs_bot::ZoneEntry) {
+    let (mut bot, _) = social.world_session(name).await;
+    let enter = bot.select_character(social.ids[index].0).await.unwrap();
+    let S::CastleOwner(owner) = next(&mut bot, |m| matches!(m, S::CastleOwner(_))).await else {
+        unreachable!()
+    };
+    assert_eq!(owner.castle, 1);
+    let zone = bot.zone_ready(enter.zone).await.unwrap();
+    (bot, enter.entity, zone)
 }
 
 async fn open(bot: &mut Bot, npc: u32, window: p::SiegeWindow) {
@@ -908,44 +914,608 @@ challengers=1
     social.world.end().await;
 }
 
-/// WAR-103: a player outside the owner clan's alliance pays the castle's entry fee on a zone
-/// change into one of its `fee_zones`, and one that cannot pay is refused `not_enough_money` as
-/// WAR-020 refuses (WAR-140: `SystemMessage` `war.entry.not_enough_money`), on a zone change that
-/// is not a warp too: an administrator with 10 money, the stored fee 20, changing to the keep
-/// with `zone 2` is told so, its command fails and it keeps its money and zone.
+/// A warp area of zone 1 into the keep beside the players' place: a walk from (4, 0, 4) to
+/// (4.4, 0, 4) enters it, the character's own entry (ZON-103), which pays the entry fee.
+const GATE: &str = r#"
+[[warp]]
+id=2
+trigger={rects=[[4.25,3.75,4.75,4.25]]}
+to_zone=2
+to_position=[24,0.875,24]
+"#;
+
+/// `content` with [`GATE`] in zone 1.
+fn gated(content: Content) -> Content {
+    content.zone(&format!("{SERVICES}{GATE}"))
+}
+
+/// Sends one walk report of `bot` to `x` on z = 4, waits until the zone holds it and runs the
+/// zone tick that applies it; what arrived before the tick.
+async fn step_to(social: &Social, bot: &mut Bot, entity: EntityId, seq: u16, x: f32) -> Vec<S> {
+    bot.move_input(p::MoveInput {
+        seq,
+        tick: u32::MAX,
+        position: [x, 0.0, 4.0],
+        heading: 0.0,
+        mode: p::MoveMode::Walk,
+        speed: None,
+    })
+    .unwrap();
+    let seen = zone_barrier(bot, entity).await;
+    social.tick_zone(WORLD, 1, 1).await.unwrap();
+    seen
+}
+
+/// As [`step_to`], for a walk that stays in the zone: with what the tick sent, up to a zone
+/// round trip after it. A walk out of the gate and back into it.
+async fn walk(social: &Social, bot: &mut Bot, entity: EntityId, seq: u16, x: f32) -> Vec<S> {
+    let mut seen = step_to(social, bot, entity, seq, x).await;
+    seen.extend(zone_barrier(bot, entity).await);
+    assert!(
+        !seen.iter().any(|m| matches!(m, S::MoveCorrection(_))),
+        "the walk to {x} was corrected: {seen:?}"
+    );
+    seen
+}
+
+fn told_not_enough_money(seen: &[S]) -> bool {
+    seen.iter()
+        .any(|m| matches!(m, S::SystemMessage(message) if message.text == "war.entry.not_enough_money"))
+}
+
+/// One stored castle 1 with entry fee `fee` and no collected tax.
+fn store_fee(db: &SqliteStorage, fee: u64) {
+    db.commit_castle(&CastleCommit {
+        world: WORLD,
+        castles: vec![Castle {
+            id: 1,
+            rates: vec![0, 0],
+            fee,
+            ..Castle::default()
+        }],
+        ..CastleCommit::default()
+    })
+    .unwrap();
+}
+
+/// WAR-103 (Q-2398): the character's own entry into a fee zone pays the fee, and without it is
+/// refused `not_enough_money`; a GM's move pays none and is never refused for it. An administrator
+/// with 10 money (stored fee 20) walks into the gate to the keep and is told `not_enough_money`;
+/// the capture replay's arrival in the keep (a zone change that reaches the fee check itself) is
+/// refused and told so too, and the character keeps its money and zone. `zone 2` then takes it to
+/// the keep with its 10 money.
 #[tokio::test]
-async fn war_103_a_zone_change_without_the_entry_fee_is_refused_not_enough_money() {
+async fn war_103_q2398_an_own_entry_without_the_fee_is_refused_and_a_gm_move_pays_none() {
     let _timed = Timed::start("war_103_fee_refusal");
     let players: [Player; 1] = [("Admin", 1, 1)];
-    let (social, _) = launch(content("[]", SIEGE), &players, None, |db, ids| {
+    let (social, _) = launch(gated(content("[]", SIEGE)), &players, None, |db, ids| {
         set_money(db, ids[0], 10);
-        db.commit_castle(&CastleCommit {
-            world: WORLD,
-            castles: vec![Castle {
-                id: 1,
-                rates: vec![0, 0],
-                fee: 20,
-                ..Castle::default()
-            }],
-            ..CastleCommit::default()
-        })
-        .unwrap();
+        store_fee(db, 20);
     })
     .await;
-    let (mut gm, _) = join(&social, "Admin", 0).await;
-    gm.gm_command("zone 2").unwrap();
-    next(
-        &mut gm,
-        |m| matches!(m, S::SystemMessage(message) if message.text == "war.entry.not_enough_money"),
-    )
-    .await;
-    let S::GmResult(result) = next(&mut gm, |m| matches!(m, S::GmResult(_))).await else {
-        unreachable!()
-    };
-    assert!(!result.ok, "{result:?}");
-    drop(gm);
+    let (mut gm, entity, _) = join_entry(&social, "Admin", 0).await;
+    // Run the zone's clock on so that a walk from the arrival is within the speed limit.
+    social.tick_zone(WORLD, 1, 20).await.unwrap();
+    let seen = walk(&social, &mut gm, entity, 1, 4.4).await;
+    assert!(told_not_enough_money(&seen), "{seen:?}");
+    assert!(!seen.iter().any(|m| matches!(m, S::ZoneChange(_))), "{seen:?}");
+    assert!(
+        social
+            .server()
+            .arrive_character_for_test(social.ids[0], 2, None)
+            .await
+            .is_err()
+    );
+    let seen = zone_barrier(&mut gm, entity).await;
+    assert!(told_not_enough_money(&seen), "{seen:?}");
+    assert!(!seen.iter().any(|m| matches!(m, S::ZoneChange(_))), "{seen:?}");
     let saved = social.saved(social.ids[0]).await;
     assert_eq!((saved.money, saved.zone), (10, 1));
+
+    gm.gm_command("zone 2").unwrap();
+    let mut seen = Vec::new();
+    let change = timeout(WATCHDOG, async {
+        loop {
+            match gm.recv().await.unwrap() {
+                S::ZoneChange(change) => return change,
+                other => seen.push(other),
+            }
+        }
+    })
+    .await
+    .expect("no ZoneChange");
+    assert_eq!(change.zone, 2);
+    assert!(!told_not_enough_money(&seen), "{seen:?}");
+    gm.zone_ready(2).await.unwrap();
+    drop(gm);
+    let saved = social.saved(social.ids[0]).await;
+    assert_eq!((saved.money, saved.zone), (10, 2));
+}
+
+/// The castle content with a familiar and two statuses: familiar kind 1 (template 13) whose item
+/// 600 is worn in place 1 (`familiars.slot`), summoned by skill 1; status 1 goes with the character
+/// on a zone change and status 3 ends at one (`ends_on` `zone_change`).
+fn keeper_content() -> Content {
+    content("[]", SIEGE)
+        .part("companions", "[familiars]\nslot=1")
+        .file(
+            "tables/companion_kinds.toml",
+            "[[row]]\nid=1\nkey='hare'\nrole='familiar'\ntemplate=13\nitem=600\nlevel_max=40",
+        )
+        .file(
+            "tables/items.toml",
+            &format!(
+                "{ITEMS}\n[[row]]\nid=600\nname='item.hare'\nslots=[1]\nfamiliar='familiar'\nfamiliar_kind=1"
+            ),
+        )
+        .file(
+            "tables/skills.toml",
+            "[[row]]\nid=1\nname='skill.call_hare'\naim='self'\naffects='self'",
+        )
+        .file(
+            "tables/skill_effects.toml",
+            "[[row]]\nskill=1\norder=0\nkind='familiar'\nfamiliar_action='summon'",
+        )
+        .file(
+            "tables/statuses.toml",
+            "[[row]]\nid=1\nkey='survives'\npersist='online'\nends_on=[]\n\
+             [[row]]\nid=3\nkey='on_zone'\npersist='online'\nends_on=['zone_change']",
+        )
+}
+
+/// The keeper's familiar: serial [`HARE`], worn in place 1.
+const HARE: u64 = 700;
+
+/// Character `id` with `money`, its familiar [`HARE`] worn and recorded, and statuses 1 and 3 for
+/// 600 s ([`keeper_content`]).
+fn keeper_state(db: &SqliteStorage, id: CharId, money: u64) {
+    use cs_storage::{FamiliarRecord, FamiliarWrite, StatusInstance, StatusTime};
+
+    let mut state = db.load_character(id).unwrap().unwrap().state;
+    state.money = money;
+    state.inventory = vec![instance(0, 1, HARE, 600, 1)].into();
+    state.skill_timers.statuses = [1, 3]
+        .map(|status| StatusInstance {
+            status,
+            skill: None,
+            item: None,
+            beneficial: true,
+            time: StatusTime::RemainingMillis(600_000),
+            mods: Vec::new(),
+            form: None,
+            source_name: None,
+            extended: false,
+        })
+        .to_vec();
+    db.save_character_state(id, &state).unwrap();
+    db.write_familiar(&FamiliarWrite {
+        record: FamiliarRecord {
+            serial: HARE,
+            kind: 1,
+            name: "Falcon".to_owned(),
+            name_key: "falcon".to_owned(),
+            level: 1,
+            experience: 0,
+            satiety: 10_000,
+            hp: 100,
+            mp: 20,
+            stance: None,
+            holder: Some(id),
+            created_at: 0,
+            died_at: None,
+            summon_at_login: false,
+            has_contents: false,
+        },
+        unique_name: true,
+        places: None,
+    })
+    .unwrap();
+}
+
+/// Summons the keeper's familiar with skill 1; its `CompanionInfo`.
+async fn summon_hare(bot: &mut Bot) -> p::CompanionInfo {
+    bot.skill_cast(p::SkillCast {
+        seq: 1,
+        skill: 1,
+        target: None,
+        point: None,
+        power: None,
+        status: None,
+        familiar: None,
+    })
+    .unwrap();
+    let S::CompanionInfo(familiar) = next(bot, |m| {
+        assert!(!matches!(m, S::SkillFailed(_)), "the summon was refused: {m:?}");
+        matches!(m, S::CompanionInfo(_))
+    })
+    .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(familiar.serial, Some(HARE));
+    familiar
+}
+
+/// WAR-103 (Q-2394): a zone change refused for any reason, the entry fee included, changes nothing
+/// of the character; what leaving a zone ends is ended only once every check has passed. An
+/// administrator with 10 money (stored fee 20) has its familiar summoned, statuses 1 and 3, a
+/// trade ask from Walker waiting and the shop window open: walking into the gate to the keep (an
+/// entry that pays the fee, Q-2398) is refused `not_enough_money` with no `CompanionGone`,
+/// `StatusUpdate`, `NpcWindowClose` or `TradeState`; the shop window is still open (accepting the
+/// trade closes it `trading`). With the trade open a second walk in is refused the same way and the
+/// trade stays. With 100 money the change is paid (80 left): status 3 ends, the familiar is
+/// dismissed `zone`, the trade ends `left` for Walker, and the character arrives in the keep with
+/// status 1.
+#[tokio::test]
+async fn war_103_q2394_a_refused_zone_change_keeps_the_familiar_statuses_trade_and_window() {
+    let _timed = Timed::start("war_103_q2394");
+    let players: [Player; 2] = [("Admin", 1, 1), ("Walker", 1, 1)];
+    let (social, _) = launch(gated(keeper_content()), &players, None, |db, ids| {
+        keeper_state(db, ids[0], 10);
+        store_fee(db, 20);
+    })
+    .await;
+    let (mut gm, entity, entry) = join_entry(&social, "Admin", 0).await;
+    let instances: BTreeMap<u16, u32> = entry
+        .statuses
+        .expect("the stored statuses")
+        .set
+        .iter()
+        .map(|status| (status.status, status.instance))
+        .collect();
+    assert_eq!(instances.keys().copied().collect::<Vec<_>>(), [1, 3]);
+    let shop = entry
+        .entities
+        .iter()
+        .find(|spawn| spawn.template == 12)
+        .expect("the shop NPC")
+        .id;
+    let (mut walker, walker_entity, _) = join_entry(&social, "Walker", 1).await;
+    // Run the zone's clock on so that a walk from the arrival is within the speed limit.
+    social.tick_zone(WORLD, 1, 20).await.unwrap();
+
+    let familiar = summon_hare(&mut gm).await;
+    walker.ask_trade(entity).unwrap();
+    next(&mut gm, |m| matches!(m, S::TradeAsked(_))).await;
+    gm.interact(shop).unwrap();
+    next(&mut gm, |m| matches!(m, S::ShopOpen(open) if open.npc == shop)).await;
+
+    let kept = |seen: &[S], step: &str| {
+        assert!(told_not_enough_money(seen), "{step}: {seen:?}");
+        assert!(
+            !seen.iter().any(|m| matches!(
+                m,
+                S::CompanionGone(_)
+                    | S::StatusUpdate(_)
+                    | S::NpcWindowClose(_)
+                    | S::TradeState(_)
+                    | S::ZoneChange(_)
+            )),
+            "{step}: {seen:?}"
+        );
+    };
+    let seen = walk(&social, &mut gm, entity, 1, 4.4).await;
+    kept(&seen, "window and ask");
+    gm.answer_trade(true).unwrap();
+    let S::NpcWindowClose(close) = next(&mut gm, |m| matches!(m, S::NpcWindowClose(_))).await else {
+        unreachable!()
+    };
+    assert_eq!(
+        (close.npc, close.window, close.code),
+        (shop, p::NpcWindow::Shop, Some(p::ItemCode::Trading))
+    );
+    next(
+        &mut walker,
+        |m| matches!(m, S::TradeState(state) if state.state == p::TradePhase::Open),
+    )
+    .await;
+    next(
+        &mut gm,
+        |m| matches!(m, S::TradeState(state) if state.state == p::TradePhase::Open),
+    )
+    .await;
+
+    walk(&social, &mut gm, entity, 2, 4.0).await;
+    let seen = walk(&social, &mut gm, entity, 3, 4.4).await;
+    kept(&seen, "trade");
+    let seen = zone_barrier(&mut walker, walker_entity).await;
+    assert!(!seen.iter().any(|m| matches!(m, S::TradeState(_))), "{seen:?}");
+    let saved = social.saved(social.ids[0]).await;
+    assert_eq!((saved.money, saved.zone), (10, 1));
+
+    assert!(gm_reply(&mut gm, "money 100 Admin").await.ok);
+    walk(&social, &mut gm, entity, 4, 4.0).await;
+    step_to(&social, &mut gm, entity, 5, 4.4).await;
+    let (mut removed, mut gone) = (Vec::new(), None);
+    let change = timeout(WATCHDOG, async {
+        loop {
+            match gm.recv().await.unwrap() {
+                S::StatusUpdate(update) => removed.extend(update.removed),
+                S::CompanionGone(companion) => gone = Some((companion.id, companion.reason)),
+                S::ZoneChange(change) => return change,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("no ZoneChange");
+    assert_eq!(change.zone, 2);
+    assert_eq!(removed, [instances[&3]]);
+    assert_eq!(gone, Some((familiar.id, p::CompanionGoneReason::Zone)));
+    let S::TradeState(ended) = next(
+        &mut walker,
+        |m| matches!(m, S::TradeState(state) if state.state == p::TradePhase::None),
+    )
+    .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(ended.reason, Some(p::TradeReason::Left));
+    let arrived = gm.zone_ready(2).await.unwrap();
+    assert_eq!(
+        arrived
+            .statuses
+            .expect("the statuses that went along")
+            .set
+            .iter()
+            .map(|status| status.instance)
+            .collect::<Vec<_>>(),
+        [instances[&1]]
+    );
+    drop((gm, walker));
+    let saved = social.saved(social.ids[0]).await;
+    assert_eq!((saved.money, saved.zone), (80, 2));
+}
+
+/// Runs `sql` (triggers) on the database file `db` beside the server.
+fn execute(db: &std::path::Path, sql: &str) {
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .execute_batch(sql)
+        .unwrap();
+}
+
+/// Writes of the keeper's familiar record fail.
+const REFUSE_HARE: &str = "CREATE TRIGGER refuse_hare_update BEFORE UPDATE ON familiars WHEN OLD.serial = 700
+     BEGIN SELECT RAISE(ABORT, 'test write failure'); END;
+     CREATE TRIGGER refuse_hare_insert BEFORE INSERT ON familiars WHEN NEW.serial = 700
+     BEGIN SELECT RAISE(ABORT, 'test write failure'); END;";
+const ALLOW_HARE: &str = "DROP TRIGGER refuse_hare_update; DROP TRIGGER refuse_hare_insert;";
+/// The castle's writes (the entry fee's payment) fail.
+const REFUSE_CASTLE: &str = "CREATE TRIGGER refuse_castle_update BEFORE UPDATE ON castles
+     BEGIN SELECT RAISE(ABORT, 'test write failure'); END;
+     CREATE TRIGGER refuse_castle_insert BEFORE INSERT ON castles
+     BEGIN SELECT RAISE(ABORT, 'test write failure'); END;";
+const ALLOW_CASTLE: &str = "DROP TRIGGER refuse_castle_update; DROP TRIGGER refuse_castle_insert;";
+
+/// WAR-103 (Q-2398): the fee is paid last, once the familiar's dismissal is recorded, so a change
+/// that fails costs nothing. An administrator with 100 money (stored fee 20) and its familiar
+/// summoned walks into the gate to the keep while its familiar's record cannot be written: the
+/// change is refused with no `CompanionGone`, `StatusUpdate` or `ZoneChange`, and the character
+/// stays in zone 1 with its 100 money. With the record writable but the fee's payment failing,
+/// a second walk in is refused the same way and the familiar is kept: its dismissal had not been
+/// sent. With both writable the third walk in pays (80 left) and dismisses the familiar `zone`.
+#[tokio::test]
+async fn war_103_q2398_a_failed_familiar_record_or_payment_costs_nothing_and_keeps_the_familiar() {
+    let _timed = Timed::start("war_103_q2398_fee_last");
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("cs.db");
+    let players: [Player; 1] = [("Admin", 1, 1)];
+    let social = Social::launch_on_file(
+        gated(keeper_content()),
+        &players,
+        |db, ids| {
+            let admin = db.load_character(ids[0]).unwrap().unwrap();
+            db.set_gm_level(admin.account_id.unwrap(), GmLevel::Administrator)
+                .unwrap();
+            keeper_state(db, ids[0], 100);
+            store_fee(db, 20);
+        },
+        |config| config.limits.rate_war_burst = 64,
+        &db,
+    )
+    .await;
+    let (mut gm, entity, _) = join_entry(&social, "Admin", 0).await;
+    social.tick_zone(WORLD, 1, 20).await.unwrap();
+    let familiar = summon_hare(&mut gm).await;
+
+    let nothing_ended = |seen: &[S], step: &str| {
+        assert!(
+            !seen
+                .iter()
+                .any(|m| matches!(m, S::CompanionGone(_) | S::StatusUpdate(_) | S::ZoneChange(_))),
+            "{step}: {seen:?}"
+        );
+    };
+    execute(&db, REFUSE_HARE);
+    let seen = walk(&social, &mut gm, entity, 1, 4.4).await;
+    nothing_ended(&seen, "familiar record");
+    let saved = social.saved(social.ids[0]).await;
+    assert_eq!((saved.money, saved.zone), (100, 1));
+
+    execute(&db, &format!("{ALLOW_HARE}{REFUSE_CASTLE}"));
+    walk(&social, &mut gm, entity, 2, 4.0).await;
+    let seen = walk(&social, &mut gm, entity, 3, 4.4).await;
+    nothing_ended(&seen, "payment");
+    let saved = social.saved(social.ids[0]).await;
+    assert_eq!((saved.money, saved.zone), (100, 1));
+
+    execute(&db, ALLOW_CASTLE);
+    walk(&social, &mut gm, entity, 4, 4.0).await;
+    step_to(&social, &mut gm, entity, 5, 4.4).await;
+    let mut gone = None;
+    let change = timeout(WATCHDOG, async {
+        loop {
+            match gm.recv().await.unwrap() {
+                S::CompanionGone(companion) => gone = Some((companion.id, companion.reason)),
+                S::ZoneChange(change) => return change,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("no ZoneChange");
+    assert_eq!(change.zone, 2);
+    assert_eq!(gone, Some((familiar.id, p::CompanionGoneReason::Zone)));
+    gm.zone_ready(2).await.unwrap();
+    drop(gm);
+    let saved = social.saved(social.ids[0]).await;
+    assert_eq!((saved.money, saved.zone), (80, 2));
+}
+
+/// War 9, on the keep (zone 2) beside the siege, sends zone 1's players home when it opens;
+/// nation 1's home is in the keep, a fee zone.
+const CLEARING: &str = r#"
+[[war]]
+id=9
+name="war.clearing"
+zones=[2]
+clear_on_open=[1]
+"#;
+
+/// WAR-103 (Q-2398): a character moved by the war rules and a GM's move pay no fee and are never
+/// refused for it. With 10 money each (stored fee 20), an administrator's `zone 2` takes it to the
+/// keep, and opening war 9 sends Walker home to the keep; both arrive with their 10 money.
+#[tokio::test]
+async fn war_103_q2398_a_war_send_home_and_a_gm_move_into_a_fee_zone_pay_nothing() {
+    let _timed = Timed::start("war_103_q2398_free_moves");
+    let players: [Player; 2] = [("Admin", 1, 1), ("Walker", 1, 1)];
+    let content = content("[]", &format!("{SIEGE}{CLEARING}")).file(
+        "tables/nation_homes.toml",
+        "[[row]]\nid=1\nnation=1\nzone=2\narea=[24.0,24.0,24.0,24.0]\nheading=0.0\n",
+    );
+    let (social, _) = launch(content, &players, None, |db, ids| {
+        set_money(db, ids[0], 10);
+        set_money(db, ids[1], 10);
+        store_fee(db, 20);
+    })
+    .await;
+    let (mut gm, _, _) = join_entry(&social, "Admin", 0).await;
+    let (mut walker, _, _) = join_entry(&social, "Walker", 1).await;
+    gm.gm_command("zone 2").unwrap();
+    let S::ZoneChange(change) = next(&mut gm, |m| matches!(m, S::ZoneChange(_))).await else {
+        unreachable!()
+    };
+    assert_eq!(change.zone, 2);
+    gm.zone_ready(2).await.unwrap();
+    let result = gm_reply(&mut gm, "war open 9").await;
+    assert!(result.ok, "{result:?}");
+    let S::ZoneChange(change) = next(&mut walker, |m| matches!(m, S::ZoneChange(_))).await else {
+        unreachable!()
+    };
+    assert_eq!(change.zone, 2);
+    walker.zone_ready(2).await.unwrap();
+    drop((gm, walker));
+    for id in &social.ids {
+        let saved = social.saved(*id).await;
+        assert_eq!((saved.money, saved.zone), (10, 2));
+    }
+}
+
+/// A round trip through the zone for a dead character, whose own `TargetHpRequest` is dropped
+/// (WLD-032): a stall opening, which the zone answers in arrival order; what came before it.
+async fn dead_barrier(bot: &mut Bot, seq: u16) -> Vec<S> {
+    bot.stall_open(p::StallOpen { seq }).unwrap();
+    let mut seen = until(bot, |m| matches!(m, S::ItemResult(result) if result.seq == seq)).await;
+    seen.pop();
+    seen
+}
+
+/// The SIEGE rules with a dead player in zone 1 respawning in the keep (zone 2) and a death
+/// costing 7 experience.
+fn respawn_rules() -> String {
+    RULES.replacen(
+        "return {",
+        "return {\n    respawn_redirect=function(character)\n        if character.zone == 1 then return 2 end\n        \
+         return character.zone\n    end,\n    death_penalty=function() return 7 end,",
+        1,
+    )
+}
+
+/// WAR-103 (Q-2394, Q-2398): a respawn pays no entry fee and is never refused for it, and its new
+/// hp and mp and its cleared last death are set only once every check has passed. With the siege
+/// open (a closed war's zone sends a respawn home, WAR-022), two administrators with no money and
+/// 100 experience die in zone 1, whose respawn point is in the keep (stored fee 20; the death
+/// costs 7). Faller's respawn while an item write of its is pending
+/// is refused: it stays dead with its hp and mp, and is saved with its last death's 7. Riser's
+/// respawn takes it to the keep with hp, paying nothing.
+#[tokio::test]
+async fn war_103_q2398_a_respawn_into_a_fee_zone_pays_nothing_and_a_refused_one_changes_nothing() {
+    let _timed = Timed::start("war_103_q2398_respawn");
+    let players: [Player; 3] = [("Admin", 1, 1), ("Faller", 1, 1), ("Riser", 1, 1)];
+    let content = content("[]", SIEGE).rules(&respawn_rules());
+    let (social, _) = launch(content, &players, None, |db, ids| {
+        for &id in &ids[1..] {
+            let mut character = db.load_character(id).unwrap().unwrap();
+            db.set_gm_level(character.account_id.unwrap(), GmLevel::Administrator)
+                .unwrap();
+            character.state.money = 0;
+            character.state.experience = 100;
+            db.save_character_state(id, &character.state).unwrap();
+        }
+        store_fee(db, 20);
+    })
+    .await;
+    let (mut admin, _) = join(&social, "Admin", 0).await;
+    assert!(gm_reply(&mut admin, "war open 7").await.ok);
+    let vitals = |reply| match reply {
+        CombatTestReply::PlayerVitals { hp, mp, .. } => (hp, mp),
+        other => panic!("{other:?}"),
+    };
+
+    let (mut faller, faller_entity, _) = join_entry(&social, "Faller", 1).await;
+    social.zone(CombatTestCommand::Kill(faller_entity)).await;
+    next(&mut faller, |m| matches!(m, S::Death(_))).await;
+    let dead = vitals(social.zone(CombatTestCommand::PlayerVitals(faller_entity)).await);
+    assert_eq!(dead.0, 0);
+    social
+        .zone(CombatTestCommand::ItemTransferPending {
+            entity: faller_entity,
+            pending: true,
+        })
+        .await;
+    faller.respawn_request().unwrap();
+    let seen = dead_barrier(&mut faller, 90).await;
+    assert!(
+        !seen.iter().any(|m| matches!(m, S::Respawn(_) | S::ZoneChange(_))),
+        "{seen:?}"
+    );
+    assert_eq!(
+        vitals(social.zone(CombatTestCommand::PlayerVitals(faller_entity)).await),
+        dead
+    );
+    // The write ends (a leave waits for it), and the logout saves the character as it is.
+    social
+        .zone(CombatTestCommand::ItemTransferPending {
+            entity: faller_entity,
+            pending: false,
+        })
+        .await;
+    faller.send(C::Logout(p::Logout {})).unwrap();
+    let left = timeout(WATCHDOG, faller.leave_answer())
+        .await
+        .expect("no logout answer");
+    assert!(
+        matches!(left, Ok(cs_bot::LeaveAnswer::Disconnected(_))),
+        "{left:?}"
+    );
+    let saved = social.saved(social.ids[1]).await;
+    assert_eq!((saved.zone, saved.hp, saved.last_death_loss), (1, 0, 7));
+
+    let (mut riser, riser_entity, _) = join_entry(&social, "Riser", 2).await;
+    social.zone(CombatTestCommand::Kill(riser_entity)).await;
+    next(&mut riser, |m| matches!(m, S::Death(_))).await;
+    riser.respawn_request().unwrap();
+    let S::ZoneChange(change) = next(&mut riser, |m| matches!(m, S::ZoneChange(_))).await else {
+        unreachable!()
+    };
+    assert_eq!(change.zone, 2);
+    riser.zone_ready(2).await.unwrap();
+    drop(riser);
+    let saved = social.saved(social.ids[2]).await;
+    assert_eq!((saved.money, saved.zone, saved.last_death_loss), (0, 2, 0));
+    assert!(saved.hp > 0, "{saved:?}");
+    drop(admin);
 }
 
 /// WAR-103 with NQS-104: under `warp.price_mode = 'required'` a warp's price is needed, not

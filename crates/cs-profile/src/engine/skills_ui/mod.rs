@@ -7,7 +7,7 @@ mod strings;
 
 use crate::{
     Entry, Problem, Profile, ProfileSchema, ProfileSource, ProfileValue, RegisterError, ValueType as V,
-    engine::profile_fields::{array, check_asset, optional, read, scalar_settings, symbol},
+    engine::profile_fields::{array, check_asset, optional, read, record, scalar_settings, symbol},
 };
 
 pub use super::items_ui::HotkeyLayout;
@@ -50,6 +50,9 @@ pub(crate) fn contains_key(key: &str) -> bool {
                 | "hotkeys.mouse_frame_time"
                 | "hotkeys.mouse_alpha"
                 | "aim.marker_effect"
+                | "aim.marker_effects"
+                | "aim.retrigger"
+                | "aim.ordinary_press"
         )
 }
 
@@ -83,6 +86,7 @@ scalar_settings!(Settings, register_scalars, {
     cooldown_colour: u32 = 0x8cf4_6161_u32, "hotkeys.cooldown.colour", constant(U32), "Cooldown cover colour.";
     flash_frame_time: f32 = 0.0, "hotkeys.cooldown.flash_frame_time", constant(seconds()), "Seconds between flash frames, or zero for one per rendered frame.";
     flash_alpha: f32 = 0.39, "hotkeys.cooldown.flash_alpha", constant(UNIT), "Ready flash opacity.";
+    aim_ordinary_press: bool = false, "aim.ordinary_press", switch(V::Bool), "The left press that fixes a ground aim also selects as an ordinary left press does, without the movement (INP-066).";
 });
 
 pub fn icon_uv(profile: &Profile) -> [f32; 4] {
@@ -225,9 +229,21 @@ pub fn register_profile(schema: &mut ProfileSchema) -> Result<(), RegisterError>
             ProfileValue::Unset,
             "Fallback effect for the ground aiming marker.",
         ),
+        (
+            "aim.marker_effects",
+            array(record(&[("nation", V::int(0, 255)), ("effect", U32)], &[]), 16),
+            EMPTY,
+            "Ground aiming marker by nation, drawn at the effect's own size (SKC-044).",
+        ),
     ] {
         schema.register(Entry::binding(key, ty, default, description))?;
     }
+    schema.register(Entry::switch(
+        "aim.retrigger",
+        AimRetrigger::value_type(),
+        AimRetrigger::Cancel.name(),
+        "What a skill trigger does while a ground aim waits for its point (SKC-044).",
+    ))?;
     Ok(())
 }
 
@@ -253,6 +269,10 @@ pub struct Options {
     pub ready_sound: Option<u32>,
     pub flash_frames: Vec<String>,
     pub aim_marker_effect: Option<u32>,
+    /// SKC-044 (Q-2395): the marker by nation; the first row of the player's nation wins.
+    pub aim_marker_effects: Vec<AimMarkerEffect>,
+    /// SKC-044 (Q-2396).
+    pub aim_retrigger: AimRetrigger,
 }
 
 impl Options {
@@ -279,6 +299,8 @@ impl Options {
             ready_sound: read(profile, "hotkeys.cooldown.ready_sound"),
             flash_frames: read(profile, "hotkeys.cooldown.flash_frames").unwrap_or_default(),
             aim_marker_effect: read(profile, "aim.marker_effect"),
+            aim_marker_effects: read(profile, "aim.marker_effects").unwrap_or_default(),
+            aim_retrigger: read(profile, "aim.retrigger").unwrap_or(AimRetrigger::Cancel),
         }
     }
 }

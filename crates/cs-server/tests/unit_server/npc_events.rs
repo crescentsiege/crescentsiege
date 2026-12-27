@@ -2715,3 +2715,101 @@ async fn mcs_081_a_rule_refused_choice_ends_the_menu() {
     assert_eq!(closed(&mut talk).await, refusal(ItemCode::WrongState));
     talk.end().await;
 }
+
+/// NPC 1's menu, whose one choice opens warp group 9 (warp 91, to this zone) as a script window.
+const TRADE_WARP: &str = "
+[[event]]
+id=1
+do=[{op='menu', text='test.menu', choices=[{label='test.pick', event=60}]}]
+[[event]]
+id=60
+do=[{op='open',window='warp_list',arg=9}]
+";
+
+/// ZON-103 (Q-2393), NQS-104: a character with a trade open is refused a warp with
+/// `WarpResult { busy }` and stays as it is, a `WarpChoose` included: the trader asks for a
+/// trade, opens NPC 1's menu while the ask waits, and picks the choice that offers warp group 9
+/// once the trade is open. With `always_list` off its one warp fires at once and is answered
+/// `busy`; with it on, the `WarpList` is offered and the choice of warp 91 is answered `busy`.
+/// Neither moves the trader, and the trade is still open: a cancel ends it for both.
+#[tokio::test]
+async fn zon_103_q2393_a_trading_characters_warp_and_warp_choice_are_refused_busy() {
+    use cs_bot::proto::{TradePhase, TradeReason, WarpChoose, WarpCode};
+
+    let _timed = Timed::start("zon_103_q2393");
+    for list in [false, true] {
+        let settings = format!("[warp]\nalways_list={list}");
+        let mut talk = Talk::start(talk_content(TRADE_WARP, "return {}", &settings, "")).await;
+        let partner_id = talk.world.player(Seed::new("StoryPartner").at(4.5, 4.0)).await;
+        let (mut partner, partner_entity, _) = talk.world.join("StoryPartner", partner_id).await;
+        let phase = |wanted: TradePhase| {
+            move |message: &ServerMessage| match message {
+                ServerMessage::TradeState(state) if state.state == wanted => Some(state.reason),
+                _ => None,
+            }
+        };
+        talk.bot.ask_trade(partner_entity).unwrap();
+        message(&mut partner, |message| {
+            matches!(message, ServerMessage::TradeAsked(_)).then_some(())
+        })
+        .await;
+        talk.talk(1);
+        let menu = talk.dialogue().await;
+        assert_eq!(menu.text, "test.menu", "list={list}");
+        partner.answer_trade(true).unwrap();
+        talk.receive(phase(TradePhase::Open)).await;
+        message(&mut partner, |message| phase(TradePhase::Open)(&message)).await;
+
+        talk.answer(menu.token, 0);
+        if list {
+            let offer = talk
+                .receive(|message| match message {
+                    ServerMessage::WarpList(offer) => Some(offer.clone()),
+                    ServerMessage::WarpResult(result) => panic!("list={list}: {result:?}"),
+                    _ => None,
+                })
+                .await;
+            assert_eq!(
+                offer.entries.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+                [91]
+            );
+            talk.bot
+                .warp_choose(WarpChoose {
+                    token: offer.token,
+                    id: 91,
+                })
+                .unwrap();
+        }
+        let result = talk
+            .receive(|message| match message {
+                ServerMessage::Teleport(_) | ServerMessage::ZoneChange(_) => {
+                    panic!("list={list}: the trader moved: {message:?}")
+                }
+                ServerMessage::WarpResult(result) => Some(result.clone()),
+                _ => None,
+            })
+            .await;
+        assert_eq!((result.id, result.code), (91, WarpCode::Busy), "list={list}");
+        let seen = zone_barrier(&mut talk.bot, talk.id).await;
+        assert!(
+            !seen.iter().any(|message| matches!(
+                message,
+                ServerMessage::Teleport(_) | ServerMessage::ZoneChange(_) | ServerMessage::TradeState(_)
+            )),
+            "list={list}: {seen:?}"
+        );
+
+        talk.bot.cancel_trade().unwrap();
+        assert_eq!(
+            talk.receive(phase(TradePhase::None)).await,
+            Some(TradeReason::Cancelled),
+            "list={list}"
+        );
+        assert_eq!(
+            message(&mut partner, |message| phase(TradePhase::None)(&message)).await,
+            Some(TradeReason::Cancelled),
+            "list={list}"
+        );
+        talk.end().await;
+    }
+}

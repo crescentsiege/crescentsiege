@@ -508,6 +508,30 @@ impl Wars {
             .any(|castle| castle.fee_zones.contains(&zone))
     }
 
+    /// WAR-103 (Q-2398): the entry fee checked with a zone change's other checks, before anything
+    /// is written or ended: `not_enough_money` when the carried money, less `warp_charge`, does
+    /// not cover the fees of the destination's castles. Nothing is paid here; the change pays
+    /// last with [`Self::pay_castle_entry`], which checks again.
+    pub(crate) fn check_castle_entry(
+        &self,
+        clans: Option<&ClanService>,
+        character: &cs_storage::Character,
+        destination: ZoneId,
+        warp_charge: Option<u64>,
+    ) -> Result<(), WkcCode> {
+        if !self.castle_fee_zone(destination) {
+            return Ok(());
+        }
+        let Some(world) = self.worlds.get(&character.world) else {
+            return Ok(());
+        };
+        let fees = self.fees(&world.state(), clans, character, destination);
+        entry_balance(character.state.money, warp_charge, &fees).map(drop)
+    }
+
+    /// WAR-103: pays the entry fee (and a castle warp's charge) once every check of the zone change
+    /// has passed (Q-2398: after the familiar's dismissal is recorded). The fee is checked again
+    /// under the castle writer: money no longer enough by then refuses `not_enough_money`.
     pub(crate) async fn pay_castle_entry(
         &self,
         storage: &cs_storage::StorageHandle,
@@ -527,15 +551,7 @@ impl Wars {
         if fees.is_empty() && warp_charge.is_none() {
             return Ok(None);
         }
-        let available = character
-            .state
-            .money
-            .checked_sub(warp_charge.unwrap_or_default())
-            .ok_or(WkcCode::NotEnoughMoney)?;
-        let balance = fees
-            .iter()
-            .try_fold(available, |left, (fee, _)| left.checked_sub(*fee))
-            .ok_or(WkcCode::NotEnoughMoney)?;
+        let balance = entry_balance(character.state.money, warp_charge, &fees)?;
         let rows: Vec<_> = fees.into_iter().map(|(_, row)| row).collect();
         let commit = CastleCommit {
             world: character.world,
@@ -598,6 +614,17 @@ impl Wars {
             }
         }
     }
+}
+
+/// What `money` leaves after a castle warp's charge and every castle's entry fee, or
+/// `not_enough_money` (WAR-103).
+fn entry_balance(money: u64, warp_charge: Option<u64>, fees: &[(u64, Castle)]) -> Result<u64, WkcCode> {
+    let available = money
+        .checked_sub(warp_charge.unwrap_or_default())
+        .ok_or(WkcCode::NotEnoughMoney)?;
+    fees.iter()
+        .try_fold(available, |left, (fee, _)| left.checked_sub(*fee))
+        .ok_or(WkcCode::NotEnoughMoney)
 }
 
 pub(crate) fn fee_refusal() -> super::EntryRefusal {

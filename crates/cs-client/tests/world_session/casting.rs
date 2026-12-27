@@ -2055,6 +2055,50 @@ fn t_skc_052_predicts_fire_on_the_rounded_tick_and_keeps_cast_stretch() {
     assert!((fired.unwrap() - 0.15).abs() < 1e-6);
 }
 
+/// T-SKC-06 (SKC-052, SKS-034; Q-2390): the own predicted fire comes at start + ⌈(cast time × `fire_at` +
+/// `fire_delay`) × 20⌉ ticks: a `skill_timing` rule giving a 0.4 s cast time, `fire_at` 0.26 and a `fire_delay` of
+/// 0.2 s fires the cast at ⌈6.08⌉ = 7 ticks, 0.35 s after the trigger, not at the 0.15 s it would without the delay.
+/// The rule's `fire_delay` output is the profile's (the server half of Q-2390).
+#[test]
+fn skc_052_q_2390_the_predicted_fire_waits_its_fire_delay() {
+    let rules = source("").with(cs_profile::MANIFEST_ID,
+        "name='cast-test'\nversion='1.0.0'\nprofile_api='3.0'\n[parts]\nvalues=['skills']\nrules=['skill_timing']")
+        .with("profile/rules/cast.luau",
+            "return { skill_timing = function() return {cast_time=0.4,cooldown=0,fire_at=0.26,fire_delay=0.2} end }");
+    let (mut front, mut clock, _) = movement_session_at_step(world(), &source(""), "0.01", |content| {
+        content.tables.insert(
+            "skills".into(),
+            table(
+                "skills",
+                vec![row(1).with("cast_time", 1.0).with("release_effect", 9_u32)],
+            ),
+        );
+        let (_, host) = cs_engine::assets::load_item_profile(
+            &rules,
+            &profile_schema().unwrap(),
+            &engine_tables().unwrap(),
+        )
+        .unwrap();
+        content.set_skill_rule_host(host.map(|host| std::sync::Arc::new(std::sync::Mutex::new(host))));
+    });
+    step_player(&mut front, &mut clock);
+    front.request_cast(1, Some(OTHER));
+    step_player(&mut front, &mut clock);
+    let started = front.front_time().now;
+    let mut fired = None;
+    while front.front_time().now < started + 0.6 {
+        step_player(&mut front, &mut clock);
+        let elapsed = front.front_time().now - started;
+        for effect in front.take_skill_visuals() {
+            if matches!(effect, CastVisual::Fire(_)) {
+                assert!(fired.replace(elapsed).is_none(), "one fire");
+            }
+        }
+    }
+    let fired = fired.expect("the cast fired");
+    assert!((fired - 0.35).abs() < 1e-3, "fired {fired} s after the trigger");
+}
+
 /// A frame of 1/30 s.
 const STEP_30: &str = "0.0333333";
 
@@ -6790,6 +6834,17 @@ fn r_cut_session_from(
     skill: RowInput<()>,
     answers: Vec<(u32, ServerMessage)>,
 ) -> (FrontRuntime, FrameLoop, Recording) {
+    r_cut_session_in(settings, "behind", "0.05", skill, answers)
+}
+
+/// [`r_cut_session_from`] in the camera view `view`, with frames of `step` seconds.
+fn r_cut_session_in(
+    settings: &str,
+    view: &str,
+    step: &str,
+    skill: RowInput<()>,
+    answers: Vec<(u32, ServerMessage)>,
+) -> (FrontRuntime, FrameLoop, Recording) {
     let stats = ServerMessage::SelfStats {
         hp: 100,
         hp_max: 100,
@@ -6832,7 +6887,7 @@ fn r_cut_session_from(
         .with("profile/entities/entities.toml", "own_swing='predicted'")
         .with(
             cs_profile::engine::controls::CONTROLS_FILE,
-            "[camera]\nstart_view='behind'",
+            format!("[camera]\nstart_view='{view}'"),
         )
         .with(
             "strings/en/hud.toml",
@@ -6860,7 +6915,7 @@ kind=['player']
 action='prepare'
 clips=['prepare']",
         );
-    movement_session_from(script, &source, |content| {
+    movement_session_at_step(script, &source, step, |content| {
         npc_templates(content);
         content.tables.insert("skills".into(), skills);
     })
@@ -7157,6 +7212,548 @@ fn skc_057_q_2384_without_busy_through_action_auto_attack_leaves_a_cast_alone() 
     }
 }
 
+/// What a Q-2391 test does 0.03 s before the predicted fire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MoveCause {
+    Forward,
+    Back,
+    GroundClick,
+}
+
+/// Frames of 0.01 s for the Q-2391 tests.
+const STEP_10MS: &str = "0.01";
+
+/// Q-2391: auto-attack on against the monster in reach in an [`r_cut_session_in`] over `settings` and `view` with
+/// 0.01 s frames, then skill 1 (a 1 s cast time, the `prepare` action) cast at it. The server starts the cast at once
+/// and, as the step's `moved`, interrupts it 30 ticks (1 s) after the request; `SkillCancel` is answered with
+/// `cancelled` (the session's), so a cancel and the step both answer. `cause` acts on the frame 0.03 s before the
+/// predicted fire, at 1 s. Returns the messages sent from that frame on, with the cast's visuals and the session.
+fn q2391_move_before_fire(
+    settings: &str,
+    view: &str,
+    cause: MoveCause,
+    check: impl FnOnce(&FrontRuntime, &[ClientMessage]),
+) -> (FrontRuntime, Recording, Vec<CastVisual>) {
+    let moved = ServerMessage::SkillInterrupted {
+        caster: OWN,
+        cast: 8,
+        reason: SkillInterruptedReason::Moved,
+    };
+    let skill = row(1).with("cast_time", 1.0).with("cast_action", "prepare");
+    let (mut front, mut clock, log) = r_cut_session_in(
+        settings,
+        view,
+        STEP_10MS,
+        skill,
+        vec![(0, start(OWN, 8, 1, Some(1), 1.0)), (30, moved)],
+    );
+    let step = f64::from(STEP_10MS.parse::<f32>().unwrap());
+    let rig = fixture_rig();
+    let clips = r_cut_clips();
+    let layers = upper_layers();
+    step_player(&mut front, &mut clock);
+    let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+    r_cut_attack(&mut front, &mut clock, &mut actor);
+    for _ in 0..50 {
+        animate_step(&mut front, &mut clock, &mut actor);
+    }
+    assert!(front.world_auto_attack());
+    let keyed = front.front_time().now;
+    front.request_cast(1, Some(OTHER));
+    let mut visuals = Vec::new();
+    while front.front_time().now + step - keyed < 0.97 - 1e-6 {
+        animate_step(&mut front, &mut clock, &mut actor);
+        visuals.extend(front.take_skill_visuals());
+        assert!(locked(&front), "the cast holds the lock");
+    }
+    let sent = log.messages().len();
+    match cause {
+        MoveCause::Forward => key(&mut front, KeyCode::KeyW, true),
+        MoveCause::Back => key(&mut front, KeyCode::KeyS, true),
+        MoveCause::GroundClick => {
+            front.queue_input(InputEvent::CursorMoved(STEER_CURSOR));
+            steer_button(&mut front, ButtonState::Pressed);
+        }
+    }
+    animate_step(&mut front, &mut clock, &mut actor);
+    visuals.extend(front.take_skill_visuals());
+    let at = front.front_time().now - keyed;
+    assert!(
+        (at - 0.97).abs() < 1e-3,
+        "{cause:?}: acted {at} s after the key's frame"
+    );
+    check(&front, &sent_since(&log, sent));
+    match cause {
+        MoveCause::Forward => key(&mut front, KeyCode::KeyW, false),
+        MoveCause::Back => key(&mut front, KeyCode::KeyS, false),
+        MoveCause::GroundClick => steer_button(&mut front, ButtonState::Released),
+    }
+    for _ in 0..40 {
+        animate_step(&mut front, &mut clock, &mut actor);
+        visuals.extend(front.take_skill_visuals());
+    }
+    (front, log, visuals)
+}
+
+/// Whether `message` is a step that moves (not a stop).
+fn moving_step(message: &ClientMessage) -> bool {
+    matches!(
+        message,
+        ClientMessage::MoveInput {
+            mode: MoveMode::Walk | MoveMode::Run | MoveMode::Back,
+            ..
+        }
+    )
+}
+
+/// T-SKC-06 (SKC-057, SKC-056, SKC-052, SKS-035, SKS-041; Q-2391, Q-2384, Q-2378): under `busy_through_action`, in a
+/// click-to-move view with auto-attack on, W, S or a ground click 0.03 s before the predicted fire of a cast with a
+/// 1 s cast time switches auto-attack off and so fails the cast on that frame: the step and then one `SkillCancel` go
+/// out, the cast's action ends and the lock is released. Here, next to the monster, only S moves: W runs into its body
+/// (INP-093) and the click moves nothing either, so for those only the `SkillCancel` goes out. The cast never fires,
+/// and with both `moved` and the cancel's `cancelled` answered the failure line prints once.
+#[test]
+fn skc_057_q_2391_a_movement_key_or_click_in_click_to_move_cancels_the_cast_before_its_fire() {
+    for cause in [MoveCause::Forward, MoveCause::Back, MoveCause::GroundClick] {
+        let (front, log, visuals) =
+            q2391_move_before_fire("busy_through_action=true", "orbit", cause, |front, sent| {
+                assert!(!front.world_auto_attack(), "{cause:?}: auto-attack went off");
+                assert!(!locked(front), "{cause:?}: the lock is released on that frame");
+                assert_eq!(own_overlay(front), None, "{cause:?}: the cast's action ends");
+                let step = sent.iter().position(moving_step);
+                let cancels: Vec<_> = sent
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, message)| **message == ClientMessage::SkillCancel)
+                    .map(|(index, _)| index)
+                    .collect();
+                assert_eq!(cancels.len(), 1, "{cause:?}: one SkillCancel: {sent:?}");
+                if cause == MoveCause::Back {
+                    assert!(step.is_some(), "{cause:?}: the step went out: {sent:?}");
+                    assert!(
+                        step < cancels.first().copied(),
+                        "{cause:?}: the step first: {sent:?}"
+                    );
+                }
+            });
+        assert!(
+            !visuals.iter().any(|visual| matches!(visual, CastVisual::Fire(_))),
+            "{cause:?}: the cast never fires"
+        );
+        assert_eq!(lines_reading(&front, "Fire Fixture"), 0, "{cause:?}");
+        assert_eq!(
+            lines_reading(&front, "Casting failed"),
+            1,
+            "{cause:?}: the line prints once"
+        );
+        assert_eq!(casts(&log).len(), 1, "{cause:?}");
+    }
+}
+
+/// T-SKC-06 (SKC-057, SKC-056, SKS-035; Q-2399, Q-2391, Q-2384): S 0.03 s before the predicted fire, a step that
+/// moves. Under `busy_through_action`, in the `behind` view, where it leaves auto-attack on, it fails the cast with its
+/// step and then one `SkillCancel` (Q-2399); in a click-to-move view without `busy_through_action` the step alone fails
+/// it and no `SkillCancel` goes out. The presentation stops on that frame, the cast never fires and the failure line
+/// prints once.
+#[test]
+fn skc_057_q_2399_a_moving_step_before_the_fire_also_cancels_under_busy_only() {
+    for (settings, view) in [("busy_through_action=true", "behind"), ("", "orbit")] {
+        let busy = !settings.is_empty();
+        let case = format!("{view}, {settings:?}");
+        let (front, log, visuals) = q2391_move_before_fire(settings, view, MoveCause::Back, |front, sent| {
+            assert!(!locked(front), "{case}: the step stops the cast on its frame");
+            assert_eq!(front.world_auto_attack(), busy, "{case}");
+            let step = sent.iter().position(moving_step);
+            let cancel = sent
+                .iter()
+                .position(|message| *message == ClientMessage::SkillCancel);
+            assert!(step.is_some(), "{case}: the step went out: {sent:?}");
+            assert_eq!(cancel.is_some(), busy, "{case}: {sent:?}");
+            assert!(
+                cancel.is_none_or(|cancel| step < Some(cancel)),
+                "{case}: the step first: {sent:?}"
+            );
+        });
+        assert!(
+            !visuals.iter().any(|visual| matches!(visual, CastVisual::Fire(_))),
+            "{case}: the cast never fires"
+        );
+        let cancels = sent_since(&log, 0)
+            .into_iter()
+            .filter(|message| *message == ClientMessage::SkillCancel)
+            .count();
+        assert_eq!(cancels, usize::from(busy), "{case}");
+        assert_eq!(lines_reading(&front, "Casting failed"), 1, "{case}");
+    }
+}
+
+/// Q-2399: [`r_cut_session_in`] under `busy_through_action` in `view` with 0.01 s frames: the monster 0.2 m ahead
+/// selected, auto-attack on when `attack`, then skill 1 (a 1 s cast time, the `prepare` action) cast at it, which the
+/// server starts at once and does not interrupt; `SkillCancel` is answered with `cancelled`. `cause` acts on the frame
+/// 0.5 s into the cast, toward the monster, whose body blocks a step that way (INP-093); `check` sees the messages
+/// sent on that frame. Returns the cast's visuals up to 0.8 s past its predicted fire, with the session.
+fn q2399_blocked_before_fire(
+    view: &str,
+    attack: bool,
+    cause: MoveCause,
+    check: impl FnOnce(&FrontRuntime, &[ClientMessage]),
+) -> (FrontRuntime, Recording, Vec<CastVisual>) {
+    let settings = "busy_through_action=true";
+    let skill = row(1).with("cast_time", 1.0).with("cast_action", "prepare");
+    let answers = vec![(0, start(OWN, 8, 1, Some(1), 1.0))];
+    let (mut front, mut clock, log) = r_cut_session_in(settings, view, STEP_10MS, skill, answers);
+    let rig = fixture_rig();
+    let clips = r_cut_clips();
+    let layers = upper_layers();
+    step_player(&mut front, &mut clock);
+    let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+    if attack {
+        r_cut_attack(&mut front, &mut clock, &mut actor);
+    } else {
+        r_cut_select(&mut front, &mut clock, &mut actor);
+    }
+    for _ in 0..50 {
+        animate_step(&mut front, &mut clock, &mut actor);
+    }
+    assert_eq!(front.world_auto_attack(), attack);
+    let keyed = front.front_time().now;
+    front.request_cast(1, Some(OTHER));
+    let mut visuals = Vec::new();
+    while front.front_time().now - keyed < 0.5 {
+        animate_step(&mut front, &mut clock, &mut actor);
+        visuals.extend(front.take_skill_visuals());
+        assert!(locked(&front), "the cast holds the lock");
+    }
+    let sent = log.messages().len();
+    match cause {
+        MoveCause::Forward => key(&mut front, KeyCode::KeyW, true),
+        MoveCause::Back => key(&mut front, KeyCode::KeyS, true),
+        MoveCause::GroundClick => {
+            front.queue_input(InputEvent::CursorMoved(STEER_CURSOR));
+            steer_button(&mut front, ButtonState::Pressed);
+        }
+    }
+    animate_step(&mut front, &mut clock, &mut actor);
+    visuals.extend(front.take_skill_visuals());
+    check(&front, &sent_since(&log, sent));
+    match cause {
+        MoveCause::Forward => key(&mut front, KeyCode::KeyW, false),
+        MoveCause::Back => key(&mut front, KeyCode::KeyS, false),
+        MoveCause::GroundClick => steer_button(&mut front, ButtonState::Released),
+    }
+    for _ in 0..130 {
+        animate_step(&mut front, &mut clock, &mut actor);
+        visuals.extend(front.take_skill_visuals());
+    }
+    (front, log, visuals)
+}
+
+/// T-SKC-06 (SKC-057, SKC-056, INP-093, SKS-041; Q-2399): under `busy_through_action`, W 0.5 s into a cast with a 1 s
+/// cast time runs into the monster's body just ahead, a blocked step that sends no `MoveInput`, and still fails the
+/// cast on that frame: one `SkillCancel` goes out, the cast's action ends and the lock is released, in the `behind`
+/// view and in a click-to-move view, with auto-attack on and off. The cast never fires and the cancel's `cancelled`
+/// prints the failure line once.
+#[test]
+fn skc_057_q_2399_a_blocked_w_before_the_fire_cancels_the_cast_in_every_view() {
+    for view in ["behind", "orbit"] {
+        for attack in [true, false] {
+            let case = format!("{view}, auto-attack {attack}");
+            let (front, log, visuals) =
+                q2399_blocked_before_fire(view, attack, MoveCause::Forward, |front, sent| {
+                    let cancels = sent
+                        .iter()
+                        .filter(|message| **message == ClientMessage::SkillCancel)
+                        .count();
+                    assert_eq!(cancels, 1, "{case}: one SkillCancel: {sent:?}");
+                    assert!(
+                        !sent.iter().any(moving_step),
+                        "{case}: the step is blocked: {sent:?}"
+                    );
+                    assert!(!locked(front), "{case}: the lock is released on that frame");
+                    assert_eq!(own_overlay(front), None, "{case}: the cast's action ends");
+                });
+            assert!(
+                !visuals.iter().any(|visual| matches!(visual, CastVisual::Fire(_))),
+                "{case}: the cast never fires"
+            );
+            assert_eq!(lines_reading(&front, "Casting failed"), 1, "{case}");
+            assert_eq!(casts(&log).len(), 1, "{case}");
+        }
+    }
+}
+
+/// T-SKC-06 (SKC-057, SKC-056; Q-2399, Q-2391): under `busy_through_action`, in a click-to-move view, a ground click
+/// 0.5 s into a cast with a 1 s cast time fails the cast on that frame whether or not auto-attack is on: one
+/// `SkillCancel` goes out, also with auto-attack going off on the same press, the lock is released, the cast never
+/// fires and the failure line prints once.
+#[test]
+fn skc_057_q_2399_a_ground_click_before_the_fire_cancels_the_cast() {
+    for attack in [true, false] {
+        let case = format!("auto-attack {attack}");
+        let (front, log, visuals) =
+            q2399_blocked_before_fire("orbit", attack, MoveCause::GroundClick, |front, sent| {
+                let cancels = sent
+                    .iter()
+                    .filter(|message| **message == ClientMessage::SkillCancel)
+                    .count();
+                assert_eq!(cancels, 1, "{case}: one SkillCancel: {sent:?}");
+                assert!(!front.world_auto_attack(), "{case}");
+                assert!(!locked(front), "{case}: the lock is released on that frame");
+            });
+        assert!(
+            !visuals.iter().any(|visual| matches!(visual, CastVisual::Fire(_))),
+            "{case}: the cast never fires"
+        );
+        assert_eq!(lines_reading(&front, "Casting failed"), 1, "{case}");
+        assert_eq!(casts(&log).len(), 1, "{case}");
+    }
+}
+
+/// INP-085, SKC-057 (Q-2399, Q-2337): no run-up starts before the fire of a cast with a cast time, so none fails it:
+/// with auto-attack on against the monster 6 m away the approach asks for a run-up on every frame, but the cast's
+/// request holds the cast lock (`locks.casting`), so the player stands from the request to the fire, no `SkillCancel`
+/// goes out and the cast fires.
+#[test]
+fn skc_057_q_2399_no_run_up_starts_before_the_fire_and_the_cast_fires() {
+    let (mut front, mut clock, log) = q2337_session(false, 6.0, |script| script);
+    let rig = fixture_rig();
+    let clips = q2337_clips();
+    let layers = Layers::default();
+    step_player(&mut front, &mut clock);
+    let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+    q2337_run_up(&mut front, &mut clock, &mut actor);
+    let sent = log.messages().len();
+    front.request_cast(2, None);
+    let mut steps = 0;
+    loop {
+        animate_step(&mut front, &mut clock, &mut actor);
+        steps += 1;
+        let fired = front
+            .take_skill_visuals()
+            .iter()
+            .any(|visual| matches!(visual, CastVisual::Fire(_)));
+        if fired {
+            break;
+        }
+        assert!(front.world_auto_attack(), "step {steps}");
+        assert_eq!(
+            own_mode(&front),
+            cs_world::movement::Mode::Stopped,
+            "step {steps}: no run-up before the fire"
+        );
+        assert!(steps <= 20, "the cast never fired");
+    }
+    assert!(
+        !sent_since(&log, sent).contains(&ClientMessage::SkillCancel),
+        "nothing cancels the cast"
+    );
+}
+
+/// T-SKC-06 (SKC-057, INP-093; Q-2399, Q-2330): from the fire on a blocked step is what it was: W 0.3 s after the fire
+/// of a cast with a 0.5 s cast time and the unstretched 1 s `prepare` action runs into the monster's body just ahead
+/// and ends the action on that frame (Q-2330), and nothing is cancelled: no `SkillCancel`, no failure line.
+#[test]
+fn skc_057_q_2399_a_blocked_w_after_the_fire_ends_the_action_only() {
+    let skill = row(1)
+        .with("cast_time", 0.5)
+        .with("cast_action", "prepare")
+        .with("stretch", false);
+    let answers = vec![
+        (0, start(OWN, 8, 1, Some(1), 0.5)),
+        (15, fire(OWN, 8, 1, Some(1), 0.0)),
+    ];
+    let (mut front, mut clock, log) = r_cut_session(skill, answers);
+    let rig = fixture_rig();
+    let clips = r_cut_clips();
+    let layers = upper_layers();
+    step_player(&mut front, &mut clock);
+    let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+    r_cut_select(&mut front, &mut clock, &mut actor);
+    front.request_cast(1, Some(OTHER));
+    animate_step(&mut front, &mut clock, &mut actor);
+    let started = front.front_time().now;
+    let mut fired = false;
+    while front.front_time().now < started + 0.8 - 1e-6 {
+        animate_step(&mut front, &mut clock, &mut actor);
+        fired |= front
+            .take_skill_visuals()
+            .iter()
+            .any(|visual| matches!(visual, CastVisual::Fire(_)));
+        assert_eq!(own_overlay(&front).as_deref(), Some("prepare"));
+    }
+    assert!(fired, "the cast fired");
+    let sent = log.messages().len();
+    key(&mut front, KeyCode::KeyW, true);
+    animate_step(&mut front, &mut clock, &mut actor);
+    let sent = sent_since(&log, sent);
+    assert!(!sent.iter().any(moving_step), "the step is blocked: {sent:?}");
+    assert_ne!(
+        own_overlay(&front).as_deref(),
+        Some("prepare"),
+        "the blocked step ends the action"
+    );
+    assert!(
+        !sent.contains(&ClientMessage::SkillCancel),
+        "the fire stands: {sent:?}"
+    );
+    key(&mut front, KeyCode::KeyW, false);
+    for _ in 0..10 {
+        animate_step(&mut front, &mut clock, &mut actor);
+    }
+    assert_eq!(lines_reading(&front, "Casting failed"), 0);
+}
+
+/// T-SKC-06 (SKC-057, SKC-056, HUD-050, SKS-041; Q-2319, Q-2384): under `busy_through_action` the own cast's action
+/// plays from the cast's start, so the target despawning 0.3 s into a cast with a 1 s cast time, before its fire, is
+/// noticed only when that action has ended: auto-attack stays on and neither `SkillCancel` nor `AttackStop` is
+/// sent. The server's own `SkillInterrupted { target_lost }` 0.2 s later ends the cast and its action, and
+/// auto-attack goes off on that frame or the next. The cast never fires and no failure line of a cancel prints.
+#[test]
+fn skc_057_q_2319_a_target_despawned_before_the_fire_waits_for_the_cast_action_and_sends_no_cancel() {
+    let despawn = ServerMessage::EntityDespawn {
+        id: OTHER,
+        reason: cs_client::session::messages::DespawnReason::OutOfRange,
+    };
+    let lost = ServerMessage::SkillInterrupted {
+        caster: OWN,
+        cast: 8,
+        reason: SkillInterruptedReason::TargetLost,
+    };
+    let skill = row(1).with("cast_time", 1.0).with("cast_action", "prepare");
+    let answers = vec![(0, start(OWN, 8, 1, Some(1), 1.0)), (9, despawn), (15, lost)];
+    let (mut front, mut clock, log) = r_cut_session(skill, answers);
+    let rig = fixture_rig();
+    let clips = r_cut_clips();
+    let layers = upper_layers();
+    step_player(&mut front, &mut clock);
+    let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+    r_cut_attack(&mut front, &mut clock, &mut actor);
+    let sent = log.messages().len();
+    front.request_cast(1, Some(OTHER));
+    let mut visuals = Vec::new();
+    let mut frames = 0;
+    while front.world_target().is_some() {
+        assert!(front.world_auto_attack());
+        animate_step(&mut front, &mut clock, &mut actor);
+        visuals.extend(front.take_skill_visuals());
+        frames += 1;
+        assert!(frames < 12, "the despawn never arrived");
+    }
+    let mut playing = 0;
+    while own_overlay(&front).as_deref() == Some("prepare") {
+        assert!(
+            front.world_auto_attack(),
+            "auto-attack stays on while the cast's action plays"
+        );
+        assert!(locked(&front), "the cast keeps its lock");
+        assert!(
+            !sent_since(&log, sent).contains(&ClientMessage::SkillCancel),
+            "nothing cancels the cast"
+        );
+        animate_step(&mut front, &mut clock, &mut actor);
+        visuals.extend(front.take_skill_visuals());
+        playing += 1;
+        assert!(playing < 8, "the server's interrupt never ended the cast");
+    }
+    assert!(playing > 1, "the cast's action played on after the despawn");
+    let mut after = 0;
+    while front.world_auto_attack() {
+        animate_step(&mut front, &mut clock, &mut actor);
+        visuals.extend(front.take_skill_visuals());
+        after += 1;
+        assert!(after < 2, "auto-attack goes off when the action has ended");
+    }
+    for _ in 0..30 {
+        animate_step(&mut front, &mut clock, &mut actor);
+        visuals.extend(front.take_skill_visuals());
+    }
+    let sent = sent_since(&log, sent);
+    assert!(
+        !sent.contains(&ClientMessage::SkillCancel),
+        "no SkillCancel: {sent:?}"
+    );
+    assert!(
+        !sent.contains(&ClientMessage::AttackStop),
+        "a lost target sends no AttackStop (HUD-050): {sent:?}"
+    );
+    assert!(
+        !visuals.iter().any(|visual| matches!(visual, CastVisual::Fire(_))),
+        "the cast never fires"
+    );
+    assert_eq!(lines_reading(&front, "Casting failed"), 0);
+    assert_eq!(casts(&log).len(), 1);
+}
+
+/// T-SKC-06 (SKC-057, SKC-056, SKS-041; Q-2319, Q-2384, Q-2391): unlike a lost target, a stun or the own death 0.3 s
+/// into a cast with a 1 s cast time, before its fire, switches auto-attack off at once and fails the cast on that
+/// frame: its action ends and the lock is released, and it never fires. The stun leaves the cast to the client's
+/// `SkillCancel`, sent once, whose `cancelled` prints the failure line once; the own death ends the own cast on the
+/// client itself, so there is nothing left to cancel.
+#[test]
+fn skc_057_q_2319_a_stun_or_the_own_death_before_the_fire_fails_the_cast_at_once() {
+    use cs_client::session::messages::state_bits::STUNNED;
+
+    for cause in [OffCause::Stun, OffCause::OwnDeath] {
+        let message = match cause {
+            OffCause::OwnDeath => ServerMessage::Death {
+                id: OWN,
+                killer: None,
+            },
+            _ => ServerMessage::EntityState {
+                id: OWN,
+                state: STUNNED,
+                hp_pct: 100,
+            },
+        };
+        let skill = row(1).with("cast_time", 1.0).with("cast_action", "prepare");
+        let answers = vec![(0, start(OWN, 8, 1, Some(1), 1.0)), (9, message)];
+        let (mut front, mut clock, log) = r_cut_session(skill, answers);
+        let rig = fixture_rig();
+        let clips = r_cut_clips();
+        let layers = upper_layers();
+        step_player(&mut front, &mut clock);
+        let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+        r_cut_attack(&mut front, &mut clock, &mut actor);
+        let sent = log.messages().len();
+        let requested = front.front_time().now;
+        front.request_cast(1, Some(OTHER));
+        let mut visuals = Vec::new();
+        let mut playing = 0;
+        loop {
+            animate_step(&mut front, &mut clock, &mut actor);
+            visuals.extend(front.take_skill_visuals());
+            if !front.world_auto_attack() {
+                break;
+            }
+            let elapsed = front.front_time().now - requested;
+            assert!(elapsed < 0.45, "{cause:?}: auto-attack never went off");
+            playing += usize::from(own_overlay(&front).as_deref() == Some("prepare"));
+        }
+        assert!(playing > 2, "{cause:?}: the cast's action played until then");
+        assert!(!locked(&front), "{cause:?}: the lock is released on that frame");
+        assert_ne!(
+            own_overlay(&front).as_deref(),
+            Some("prepare"),
+            "{cause:?}: the cast's action ends on that frame"
+        );
+        for _ in 0..30 {
+            animate_step(&mut front, &mut clock, &mut actor);
+            visuals.extend(front.take_skill_visuals());
+        }
+        assert!(
+            !visuals.iter().any(|visual| matches!(visual, CastVisual::Fire(_))),
+            "{cause:?}: the cast never fires"
+        );
+        let cancels = sent_since(&log, sent)
+            .into_iter()
+            .filter(|message| *message == ClientMessage::SkillCancel)
+            .count();
+        let stun = usize::from(cause == OffCause::Stun);
+        assert_eq!(cancels, stun, "{cause:?}");
+        assert_eq!(lines_reading(&front, "Casting failed"), stun, "{cause:?}");
+    }
+}
+
 /// T-SKC-06 (SKC-057, SKC-050; Q-2289): under `busy_through_action`, a cast with a 0.5 s cast time and the unstretched
 /// 1 s `prepare` action stays busy after its fire while the action plays on; R switching auto-attack on against the
 /// monster in reach 0.3 s after the fire ends the action on that frame: the swing starts on the same frame and the
@@ -7208,11 +7805,12 @@ fn skc_057_r_after_the_fire_of_a_cast_with_a_cast_time_cuts_its_action() {
     assert_eq!(lines_reading(&front, "Casting failed"), 0);
 }
 
-/// SKC-051, ANI-002, ANI-004, ANI-005: a cast with a 1 s cast time whose 1.5 s `prepare` clip (45 frames at 30 fps)
-/// has a 0.1 s opening blend plays at the speed factor span ÷ cast time = 1.5 from its first frame, with no blend
-/// holding it, so its last frame comes at the end of the cast time: the action plays on every frame before 1 s after
-/// the trigger and the figure is back in its base action on the first frame past it. Frames of 0.03 s, so the end
-/// falls between two frames.
+/// SKC-051, ANI-002, ANI-004, ANI-005 (Q-2390): a cast with a 1 s cast time whose 1.5 s `prepare` clip (45 frames at
+/// 30 fps) has a 0.3 s opening blend: the stretch multiplies the clip's rate by span ÷ cast time = 1.5, and the blend
+/// keeps its own time, during which the frame stands still (a stretched speed factor would end it at 0.2 s). So the
+/// last frame comes at the blend's 0.3 s + the cast time: the action plays on every frame before 1.3 s after the
+/// trigger, ends within two frames after it (the frame that ends the blend does not advance the clip, ANI-004), and
+/// the figure is back in its base action on the next. Frames of 0.03 s.
 #[test]
 fn skc_051_a_stretched_cast_action_ends_at_the_end_of_the_cast_time() {
     let script = world().on_send(request(1, 1, Some(OTHER)), [(0, start(OWN, 8, 1, Some(1), 1.0))]);
@@ -7226,7 +7824,7 @@ fn skc_051_a_stretched_cast_action_ends_at_the_end_of_the_cast_time() {
         );
     });
     let mut prepare = Clip::new("prepare", 100.0, 145.0);
-    prepare.blend_time = 0.1;
+    prepare.blend_time = 0.3;
     let clips = ClipTable::new(vec![Clip::new("idle", 0.0, 1.0), prepare]).unwrap();
     let (skeleton, timeline) = fixture_rig();
     let layers = Layers::default();
@@ -7244,15 +7842,19 @@ fn skc_051_a_stretched_cast_action_ends_at_the_end_of_the_cast_time() {
     let index = clips.index_of("prepare").unwrap();
     let clip = clips.get(index).unwrap();
     let cast_time = 1.0;
-    let speed = f64::from((clip.end - clip.start) / clip.rate) / cast_time;
-    assert!((speed - 1.5).abs() < 1e-6);
+    let step = 0.03;
+    let blend = f64::from(clip.blend_time);
+    let scale = f64::from((clip.end - clip.start) / clip.rate) / cast_time;
+    assert!((scale - 1.5).abs() < 1e-6);
     front.request_cast(1, Some(OTHER));
     animate_step(&mut front, &mut clock, &mut actor);
     let started = front.front_time().now;
+    let mut previous = f64::from(actor[0].1.main().frame);
+    let mut moved = 0;
     loop {
         animate_step(&mut front, &mut clock, &mut actor);
         let elapsed = front.front_time().now - started;
-        if elapsed < cast_time {
+        if elapsed < blend + cast_time {
             assert_eq!(
                 own_overlay(&front).as_deref(),
                 Some("prepare"),
@@ -7260,21 +7862,29 @@ fn skc_051_a_stretched_cast_action_ends_at_the_end_of_the_cast_time() {
             );
             assert_eq!(actor[0].1.main().clip, index, "{elapsed:.2} s in");
             let frame = f64::from(actor[0].1.main().frame);
-            let expected = f64::from(clip.start) + elapsed * speed * f64::from(clip.rate);
+            if elapsed <= blend {
+                assert_eq!(
+                    frame,
+                    f64::from(clip.start),
+                    "{elapsed:.2} s in: the frame stands still in the blend"
+                );
+            } else if frame > f64::from(clip.start) {
+                // ANI-004: rate × the stretch's scale × the frame's time.
+                let expected = scale * f64::from(clip.rate) * step;
+                assert!(
+                    (frame - previous - expected).abs() < 0.01,
+                    "{elapsed:.2} s in: frame {frame} after {previous}, {expected} a frame at SKC-051's rate"
+                );
+                moved += 1;
+            }
+            previous = frame;
+        } else if own_overlay(&front).is_some() {
             assert!(
-                (frame - expected).abs() < 0.01,
-                "{elapsed:.2} s in: frame {frame}, at SKC-051's speed {expected}"
+                elapsed < blend + cast_time + 2.0 * step,
+                "{elapsed:.2} s in: the action outlasts the blend and the cast time"
             );
         } else {
-            assert_eq!(
-                own_overlay(&front),
-                None,
-                "{elapsed:.2} s in: the action has ended"
-            );
-            assert!(
-                elapsed < cast_time + 0.03,
-                "{elapsed:.2} s in: the first frame past the cast time"
-            );
+            assert!(moved > 30, "the clip moved on {moved} frames");
             // ENT-051: the base action starts on the next update.
             animate_step(&mut front, &mut clock, &mut actor);
             assert_eq!(
@@ -7283,6 +7893,316 @@ fn skc_051_a_stretched_cast_action_ends_at_the_end_of_the_cast_time() {
                 "back in the base action"
             );
             break;
+        }
+    }
+}
+
+/// The skills of the SKC-044 and INP-066 aiming tests: 2 aimed at the ground (range 40, radius 3, `target_effect` 5), 3 a
+/// background self cast, 4 cooling down in [`aim_script`], 5 needing a target.
+fn aim_skills(content: &mut FrontContent) {
+    content.tables.insert(
+        "skills".into(),
+        table(
+            "skills",
+            vec![
+                RowInput::new(())
+                    .with("id", 2u32)
+                    .with("name", "skills.fixture")
+                    .with("range", 40.0)
+                    .with("aim", "ground")
+                    .with("aim_radius", 3.0)
+                    .with("target_effect", 5u32),
+                row(3).with("aim", "self").with("cast_slot", "background"),
+                row(4),
+                row(5),
+            ],
+        ),
+    );
+}
+
+/// [`world`] with skill 4 cooling down.
+fn aim_script() -> WorldScript {
+    world().at(
+        0,
+        ServerMessage::Cooldowns {
+            full: true,
+            entries: vec![CooldownEntry {
+                key: CooldownKey::Skill,
+                id: 4,
+                remaining: 50.0,
+                total: 50.0,
+            }],
+        },
+    )
+}
+
+/// The aim after a press of `skill`'s key and a frame.
+fn aim_after(
+    front: &mut FrontRuntime,
+    clock: &mut FrameLoop,
+    picks: &mut PickFixture,
+    skill: u32,
+) -> Option<cs_client::world::pick::GroundAim> {
+    front.request_cast(skill, None);
+    target_step(front, clock, picks);
+    front.ground_aim()
+}
+
+// SKC-044 (Q-2395): with an `aim.marker_effects` row for the player's nation the marker is the first such row's effect,
+// at its own size, and the skill's own `target_effect` is not shown before the fire; without one it is the skill's
+// effect scaled to the radius.
+#[test]
+fn skc_044_q2395_the_nations_ring_marks_the_aim_at_its_own_size() {
+    let rings = "[aim]\nmarker_effects=[{nation=2,effect=62},{nation=1,effect=61},{nation=1,effect=63}]";
+    for (nation, settings, effect, scale) in [
+        (1, rings, 61, None),
+        (2, rings, 62, None),
+        (1, "[aim]\nmarker_effects=[{nation=2,effect=62}]", 5, Some(2.0)),
+        (2, "", 5, Some(2.0)),
+    ] {
+        let characters = CHARACTERS.replace("nation = 1", &format!("nation = {nation}"));
+        let port = StubConfig::parse(fixture::stub(&characters, "").as_bytes())
+            .unwrap()
+            .into_port(3, "|")
+            .unwrap()
+            .with_world_script(world());
+        let source = source(&format!("predict=false\n{settings}"));
+        let (mut front, mut clock, log) = movement_session_with_port(port, &source, "0.05", aim_skills);
+        assert_eq!(
+            front.world_entities().unwrap().own_entity().unwrap().nation,
+            nation
+        );
+        let mut picks = PickFixture::default();
+        let aim = aim_after(&mut front, &mut clock, &mut picks, 2).unwrap();
+        assert_eq!(
+            (aim.effect, aim.marker_scale(1.0)),
+            (effect, scale),
+            "nation {nation}, {settings:?}"
+        );
+        click_target(&mut front, &mut clock, &mut picks, MouseButton::Left, 400.0);
+        assert!(front.ground_aim().unwrap().fixed_at.is_some());
+        assert!(matches!(
+            casts(&log).as_slice(),
+            [ClientMessage::SkillCast {
+                skill: 2,
+                point: Some(_),
+                ..
+            }]
+        ));
+    }
+}
+
+// SKC-044 (Q-2396): a skill key while ground aiming. `cancel` (the default): any key ends the aiming and does nothing
+// else, so a second press of the same key undoes the first and another skill's key is swallowed. `restart`: the same
+// key aims anew, another skill's key ends the aiming and is used (its targeting failing does not bring the aiming
+// back), and a key refused before its targeting (cooldown) prints its message while the aiming goes on as it was.
+#[test]
+fn skc_044_q2396_a_skill_key_while_aiming_cancels_or_restarts() {
+    for restart in [false, true] {
+        let settings = if restart {
+            "predict=false\n[aim]\nretrigger='restart'"
+        } else {
+            "predict=false"
+        };
+        let (mut front, mut clock, log) = movement_session_from(aim_script(), &source(settings), aim_skills);
+        let mut picks = PickFixture::default();
+        step_player(&mut front, &mut clock);
+        let first = aim_after(&mut front, &mut clock, &mut picks, 2).unwrap();
+        let again = aim_after(&mut front, &mut clock, &mut picks, 2);
+        if restart {
+            let again = again.expect("the same key aims anew");
+            assert_ne!(again.serial, first.serial);
+            assert!(again.fixed_at.is_none());
+        } else {
+            assert!(again.is_none(), "the second press undoes the first");
+            aim_after(&mut front, &mut clock, &mut picks, 2).unwrap();
+        }
+        assert!(aim_after(&mut front, &mut clock, &mut picks, 3).is_none());
+        let used = if restart {
+            vec![request(1, 3, None)]
+        } else {
+            vec![]
+        };
+        assert_eq!(casts(&log), used, "another skill's key");
+
+        let aim = aim_after(&mut front, &mut clock, &mut picks, 2).unwrap();
+        let refused = aim_after(&mut front, &mut clock, &mut picks, 4);
+        assert_eq!(posted(&front) == Some("Cooldown Fixture"), restart);
+        assert_eq!(
+            refused.map(|aim| aim.serial),
+            restart.then_some(aim.serial),
+            "a refused key while aiming"
+        );
+        assert_eq!(casts(&log), used);
+
+        if !restart {
+            aim_after(&mut front, &mut clock, &mut picks, 2).unwrap();
+        }
+        assert!(aim_after(&mut front, &mut clock, &mut picks, 5).is_none());
+        assert_eq!(posted(&front) == Some("Target Fixture"), restart);
+        target_step(&mut front, &mut clock, &mut picks);
+        assert!(
+            front.ground_aim().is_none(),
+            "a failed targeting does not bring the aiming back"
+        );
+
+        aim_after(&mut front, &mut clock, &mut picks, 2).unwrap();
+        click_target(&mut front, &mut clock, &mut picks, MouseButton::Left, 400.0);
+        assert!(matches!(
+            casts(&log).last(),
+            Some(ClientMessage::SkillCast {
+                skill: 2,
+                point: Some(_),
+                ..
+            })
+        ));
+    }
+}
+
+fn runs(log: &Recording) -> usize {
+    log.messages()
+        .into_iter()
+        .filter(|entry| {
+            matches!(
+                entry.message,
+                ClientMessage::MoveInput {
+                    mode: MoveMode::Run,
+                    ..
+                }
+            )
+        })
+        .count()
+}
+
+// INP-066 (Q-2395, Q-2397): the press that fixes a ground aim, in the click-to-move view. With `aim.ordinary_press` it
+// also acts on the selection as a left press does, without the movement or an attack: open ground clears the target
+// and stops auto-attack, a monster under the cursor becomes the target, and under a held `move_forward` key it is
+// ignored while aiming goes on. By default it only fixes the point. A fixing press held 0.3 s past the aim's end
+// never steers.
+#[test]
+fn inp_066_q2397_the_fixing_press_acts_on_the_selection_without_moving() {
+    for ordinary in [false, true] {
+        for case in ["ground", "monster", "forward", "hold"] {
+            let settings = format!("predict=false\nrequest_timeout=0.5\n[aim]\nordinary_press={ordinary}");
+            // The monster stands beside the player, in reach; the hold case runs without it, so that nothing blocks
+            // its steering check.
+            let mut script = WorldScript::new(OWN);
+            if case != "hold" {
+                script = script.at(0, target_spawn(OTHER, EntityKind::Monster, 0.0, 0.3, 2, 0));
+            }
+            let (mut front, mut clock, log) = movement_session_from(script, &source(&settings), |content| {
+                aim_skills(content);
+                npc_templates(content);
+            });
+            assert_eq!(front.world_controls().unwrap().camera.view().name(), "orbit");
+            let mut picks = PickFixture::default();
+            target_step(&mut front, &mut clock, &mut picks);
+            let at = format!("ordinary_press = {ordinary}, {case}");
+            match case {
+                "ground" => {
+                    press_target(&mut front, &mut clock, &mut picks, KeyCode::KeyZ);
+                    press_target(&mut front, &mut clock, &mut picks, KeyCode::KeyR);
+                    assert_eq!(front.world_target(), Some(Selection::Entity(OTHER)));
+                    assert!(front.world_auto_attack());
+                    let position = front.world_player().unwrap().position;
+                    aim_after(&mut front, &mut clock, &mut picks, 2).unwrap();
+                    click_target(&mut front, &mut clock, &mut picks, MouseButton::Left, 400.0);
+                    assert!(front.ground_aim().unwrap().fixed_at.is_some(), "{at}");
+                    assert_eq!(casts(&log).len(), 1, "{at}");
+                    assert_eq!(
+                        front.world_target(),
+                        (!ordinary).then_some(Selection::Entity(OTHER)),
+                        "{at}"
+                    );
+                    assert_eq!(front.world_auto_attack(), !ordinary, "{at}");
+                    assert_eq!(front.world_player().unwrap().position, position, "{at}");
+                }
+                "monster" => {
+                    picks.body(OTHER, true, true);
+                    let position = front.world_player().unwrap().position;
+                    aim_after(&mut front, &mut clock, &mut picks, 2).unwrap();
+                    assert_eq!(front.world_target(), None);
+                    click_target(&mut front, &mut clock, &mut picks, MouseButton::Left, 400.0);
+                    assert!(front.ground_aim().unwrap().fixed_at.is_some(), "{at}");
+                    assert_eq!(
+                        front.world_target(),
+                        ordinary.then_some(Selection::Entity(OTHER)),
+                        "{at}"
+                    );
+                    assert!(!front.world_auto_attack(), "{at}");
+                    for _ in 0..6 {
+                        target_step(&mut front, &mut clock, &mut picks);
+                    }
+                    assert!(
+                        !target_messages(&log)
+                            .iter()
+                            .any(|message| matches!(message, ClientMessage::AttackStart { .. })),
+                        "{at}"
+                    );
+                    assert_eq!(front.world_player().unwrap().position, position, "{at}");
+                }
+                "forward" => {
+                    aim_after(&mut front, &mut clock, &mut picks, 2).unwrap();
+                    key(&mut front, KeyCode::KeyW, true);
+                    target_step(&mut front, &mut clock, &mut picks);
+                    click_target(&mut front, &mut clock, &mut picks, MouseButton::Left, 400.0);
+                    assert_eq!(
+                        front.ground_aim().unwrap().fixed_at.is_some(),
+                        !ordinary,
+                        "{at}: the press under a held movement key"
+                    );
+                    assert_eq!(casts(&log).len(), usize::from(!ordinary), "{at}");
+                    key(&mut front, KeyCode::KeyW, false);
+                    target_step(&mut front, &mut clock, &mut picks);
+                    click_target(&mut front, &mut clock, &mut picks, MouseButton::Left, 400.0);
+                    assert!(front.ground_aim().unwrap().fixed_at.is_some(), "{at}");
+                    assert_eq!(casts(&log).len(), 1, "{at}");
+                }
+                _ => {
+                    // A press far enough out (RUN_CURSOR) that a held button there steers into a run, stepped as the
+                    // click-to-move tests are (`animate_step`, the controls' own camera).
+                    let hold = |front: &mut FrontRuntime, clock: &mut FrameLoop, state| {
+                        front.queue_input(InputEvent::CursorMoved(RUN_CURSOR));
+                        front.queue_input(InputEvent::MouseButton {
+                            button: MouseButton::Left,
+                            state,
+                            position: RUN_CURSOR,
+                            synthetic: false,
+                        });
+                        animate_step(front, clock, &mut []);
+                    };
+                    let position = front.world_player().unwrap().position;
+                    aim_after(&mut front, &mut clock, &mut picks, 2).unwrap();
+                    hold(&mut front, &mut clock, ButtonState::Pressed);
+                    assert!(front.ground_aim().unwrap().fixed_at.is_some(), "{at}");
+                    // The unanswered request times out and ends the aim while the button is still held.
+                    for _ in 0..40 {
+                        if front.ground_aim().is_none() {
+                            break;
+                        }
+                        animate_step(&mut front, &mut clock, &mut []);
+                    }
+                    assert!(front.ground_aim().is_none(), "{at}");
+                    for _ in 0..6 {
+                        animate_step(&mut front, &mut clock, &mut []);
+                    }
+                    hold(&mut front, &mut clock, ButtonState::Released);
+                    assert_eq!(casts(&log).len(), 1, "{at}");
+                    assert_eq!(runs(&log), 0, "{at}: the held press never steers");
+                    assert_eq!(front.world_player().unwrap().position, position, "{at}");
+                    // The same press held without an aim steers: the check above can fail.
+                    hold(&mut front, &mut clock, ButtonState::Pressed);
+                    for _ in 0..6 {
+                        animate_step(&mut front, &mut clock, &mut []);
+                    }
+                    hold(&mut front, &mut clock, ButtonState::Released);
+                    assert!(runs(&log) > 0, "{at}: a held press without an aim steers");
+                    continue;
+                }
+            }
+            if case != "forward" {
+                assert_eq!(runs(&log), 0, "{at}");
+            }
         }
     }
 }

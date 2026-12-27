@@ -2289,6 +2289,9 @@ file = "17-zones.md"
 # area; the character is saved where it stopped, and a trigger fires again only after it steps out and back in.
 # Q-2174: while a committed warp waits for its item write the player's move reports are held (`Zone::step` skips
 # a warping resident); the warp's placement drops them, and a failed warp leaves them to the next tick.
+# Q-2393: a character already warping, with an item write pending, a trade open or in a chat room is refused
+# `WarpResult { busy }` and stays as it is, a `WarpChoose` included (warp_choose no longer drops a trading
+# chooser's choice; fire_warp's busy check answers it).
 implemented = [
     "crates/cs-server/src/zone/live.rs",
     "crates/cs-server/src/zone/live.rs::apply_move",
@@ -2307,6 +2310,8 @@ tested = [
     "cs-server/tests/unit_server/services.rs::zon_103_q2174_moves_wait_while_a_warp_write_is_pending_and_a_failed_warp_applies_them",
     "cs-server/tests/unit_server/services.rs::zon_103_a_warps_arrivals_spread_over_both_sides_of_each_axis_within_the_spread",
     "cs-server/tests/unit_server/services.rs::nqs_104_a_warp_while_a_warps_write_is_pending_is_answered_busy",
+    "cs-server/tests/unit_server/npc_events.rs::zon_103_q2393_a_trading_characters_warp_and_warp_choice_are_refused_busy",
+    "cs-server/tests/unit_server/services.rs::zon_103_q2393_a_room_members_warp_choice_is_refused_busy",
 ]
 
 [id."ZON-104"]
@@ -9202,13 +9207,18 @@ tested = [
 file = "27-input-camera.md"
 implemented = [
     "crates/cs-client/src/world/pick.rs::aim_point",
-    "crates/cs-client/src/world/pick.rs::target_input",
+    "crates/cs-client/src/world/pick.rs::target_input", # the fixing press never steers, Q-2395; aim.ordinary_press, Q-2397
+    "crates/cs-client/src/world/pick.rs::aim_press", # Q-2397
+    "crates/cs-client/src/world/pick.rs::press_nothing", # INP-060 step 3, shared with the left press, Q-2397
     "crates/cs-client/src/world/pick.rs::AimEffects",
     "crates/cs-profile/src/engine/controls.rs",
+    "crates/cs-profile/src/engine/skills_ui/mod.rs", # aim.ordinary_press, Q-2397
 ]
 tested = [
     "cs-client/tests/world_session.rs::t_inp_06_activation_in_each_view_aiming_and_lifecycle",
     "cs-client::front::pick::inp_066_circle_growth_rotation_and_reset",
+    "cs-client/tests/world_session/casting.rs::inp_066_q2397_the_fixing_press_acts_on_the_selection_without_moving", # Q-2395, Q-2397
+    "cs-profile/tests/skills_ui.rs::skc_100_defaults_and_typed_overrides", # aim.ordinary_press, Q-2397
 ]
 
 [id."INP-070"]
@@ -11282,6 +11292,11 @@ tested = [
     "cs-client/tests/hud_core/chat_acceptance.rs::hud_031_chat_and_info_box_default_to_the_stretched_task_bar_edges", # #84
 ]
 
+[id."HUD-031A"]
+file = "29-hud.md"
+# Added with the spec pin; written on its own branch.
+status = "todo"
+
 [id."HUD-032"]
 file = "29-hud.md"
 implemented = [
@@ -11765,6 +11780,11 @@ tested = [
     "cs-ui::windows::tests::hud_108_q2283_the_drag_area_moves_the_window_beside_its_handles", # Q-2283
     "cs-client/tests/hud_core/chat_acceptance.rs::t_hud_11_drag_area_moves_beside_handles_in_framed_views_and_after_a_resize", # Q-2283
 ]
+
+[id."HUD-108A"]
+file = "29-hud.md"
+# Added with the spec pin; written on its own branch.
+status = "todo"
 
 [id."HUD-109"]
 file = "29-hud.md"
@@ -14455,13 +14475,23 @@ tested = ["cs-client/tests/world_session/casting.rs::t_skc_05_sight_ignore_and_g
 [id."SKC-044"]
 file = "2D-skills.md"
 implemented = [
-    "crates/cs-client/src/world/pick.rs::AimEffects",
+    "crates/cs-client/src/world/pick.rs::AimEffects", # a new aim turns its circle from 0, Q-2396
+    "crates/cs-client/src/world/pick.rs::aim_at_ground", # aim.marker_effects, Q-2395
+    "crates/cs-client/src/world/pick.rs::marker_scale", # the nation's ring at its own size, Q-2395
+    "crates/cs-client/src/skills/checks.rs::dispatch_skill_trigger", # aim.retrigger, Q-2396
+    "crates/cs-client/src/skills/checks.rs::run_checks", # the checks before the targeting, Q-2396
+    "crates/cs-profile/src/engine/skills_ui/mod.rs", # aim.marker_effects, aim.retrigger, Q-2395, Q-2396
+    "crates/cs-profile/src/engine/skills_ui/rows.rs", # Q-2395, Q-2396
 ]
 tested = [
-    "cs-client::front::pick::inp_066_circle_growth_rotation_and_reset",
+    "cs-client::front::pick::inp_066_circle_growth_rotation_and_reset", # Q-2396
+    "cs-client::front::pick::skc_044_q2395_a_nations_ring_is_drawn_at_its_own_size", # Q-2395
     "cs-client/tests/world_session/casting.rs::t_skc_05_sight_ignore_and_ground_pick",
+    "cs-client/tests/world_session/casting.rs::skc_044_q2395_the_nations_ring_marks_the_aim_at_its_own_size", # Q-2395
+    "cs-client/tests/world_session/casting.rs::skc_044_q2396_a_skill_key_while_aiming_cancels_or_restarts", # Q-2396
+    "cs-profile/tests/skills_ui.rs::skc_100_defaults_and_typed_overrides", # Q-2395, Q-2396
+    "cs-profile/tests/skills_ui.rs::skc_100_rejects_out_of_range_and_mistyped_values", # Q-2395, Q-2396
 ]
-source = "auto"
 
 [id."SKC-045"]
 file = "2D-skills.md"
@@ -14538,12 +14568,15 @@ tested = [
 file = "2D-skills.md"
 implemented = [
     "crates/cs-client/src/skills/cast.rs::prepare_skill",
-    "crates/cs-world/src/entities/anim.rs::stretched", # a stretched action's last frame at the end of the cast time
+    "crates/cs-world/src/entities/anim.rs::advance_animation", # Q-2390: the stretch multiplies the clip's rate, its blend unstretched
+    "crates/cs-world/src/animation/mod.rs::set_rate_scale", # Q-2390
+    "crates/cs-world/src/animation/controller.rs::advance_frame", # Q-2390: only the frame's advance is scaled
 ]
 tested = [
     "cs-client/tests/world_session/casting.rs::t_skc_051_weapon_rows_select_skill_clips_independently_of_stance",
     "cs-client/tests/world_session/casting.rs::t_skc_052_predicts_fire_on_the_rounded_tick_and_keeps_cast_stretch",
-    "cs-client/tests/world_session/casting.rs::skc_051_a_stretched_cast_action_ends_at_the_end_of_the_cast_time",
+    "cs-client/tests/world_session/casting.rs::skc_051_a_stretched_cast_action_ends_at_the_end_of_the_cast_time", # Q-2390: at blend + cast time
+    "cs-world/tests/animation.rs::skc_051_q_2390_a_rate_scale_stretches_the_frames_and_not_the_blend", # Q-2390
 ]
 
 [id."SKC-052"]
@@ -14553,9 +14586,12 @@ implemented = [
     "crates/cs-client/src/skills/cast/visuals.rs",
     "crates/cs-client/src/skills/cast.rs::advance_skill_casts", # Q-2367, Q-2370: the predicted fire at its full time, after the frame's input
     "crates/cs-client/src/skills/cast.rs::skill_movement", # Q-2367: a cancel taken in the fire's frame comes first
+    "crates/cs-client/src/skills/checks.rs::cast_timing", # Q-2390: the rule's fire_delay
+    "crates/cs-client/src/skills/checks/rules.rs::timing", # Q-2390
 ]
 tested = [
     "cs-client/tests/world_session/casting.rs::t_skc_052_predicts_fire_on_the_rounded_tick_and_keeps_cast_stretch",
+    "cs-client/tests/world_session/casting.rs::skc_052_q_2390_the_predicted_fire_waits_its_fire_delay", # Q-2390
     "cs-client/tests/world_session/casting.rs::t_fxr_11_homing_and_landing_use_the_profile_joints",
     "cs-client/tests/world_session/casting.rs::skc_052_q_2367_the_own_fire_comes_on_the_first_frame_at_or_after_its_full_time",
     "cs-client/tests/world_session/casting.rs::skc_052_q_2367_a_back_key_in_the_fires_own_frame_cancels_the_cast",
@@ -14618,14 +14654,17 @@ implemented = [
     "crates/cs-client/src/world/controls.rs",
     "crates/cs-client/src/world/pick.rs",
     "crates/cs-client/src/world/entities.rs::end_own_skill_action",
-    "crates/cs-client/src/world/pick.rs::end_cut_skill_action", # every cause that acts on auto-attack, Q-2319
+    "crates/cs-client/src/world/controls.rs::FrameResult", # Q-2399, Q-2404: movement_press, a movement command's press
+    "crates/cs-client/src/world/pick.rs::step_world_with_picks", # Q-2399: the press fails the cast before its fire
+    "crates/cs-client/src/world/pick.rs::end_cut_skill_action", # every cause that acts on auto-attack, Q-2319; its SkillCancel, Q-2391
+    "crates/cs-client/src/skills/cast.rs::Feedback", # Q-2391: a cast's failure line once, moved and cancelled both answered
     "crates/cs-client/src/world/pick.rs::vanish", # Q-2319
     "crates/cs-client/src/world/pick.rs::notice_vanished", # Q-2319
-    "crates/cs-client/src/skills/cast.rs::own_action_playing", # Q-2319
+    "crates/cs-client/src/skills/cast.rs::own_action_playing", # Q-2319: the cast action before the fire too
     "crates/cs-world/src/entities/anim.rs::play_moving_skill_action", # crescentsiege#155
     "crates/cs-client/src/world/controls.rs::step", # Q-2334
     "crates/cs-client/src/skills/cast.rs::instant_main_lock", # Q-2337
-    "crates/cs-client/src/world/pick.rs::update_approach", # Q-2337
+    "crates/cs-client/src/world/pick.rs::update_approach", # Q-2337; Q-2399: a run-up cannot start before the fire, locks.casting (Q-2337)
     "crates/cs-client/src/skills/cast.rs::cancel_own_before_fire", # Q-2289, Q-2384: R off or on before a timed cast's fire, an item's in its request too
     "crates/cs-client/src/world/entities.rs::cancel_own_cast_before_fire", # Q-2289
     "crates/cs-client/src/world/pick.rs::target_input", # Q-2289
@@ -14637,6 +14676,13 @@ tested = [
     "cs-client/tests/world_session/casting.rs::skc_057_r_before_the_fire_of_a_cast_with_a_cast_time_cancels_it", # Q-2289, Q-2378
     "cs-client/tests/world_session/casting.rs::skc_057_q_2384_r_off_before_the_fire_of_a_cast_with_a_cast_time_cancels_it", # Q-2384
     "cs-client/tests/world_session/casting.rs::skc_057_q_2384_without_busy_through_action_auto_attack_leaves_a_cast_alone", # Q-2384
+    "cs-client/tests/world_session/casting.rs::skc_057_q_2391_a_movement_key_or_click_in_click_to_move_cancels_the_cast_before_its_fire", # Q-2391
+    "cs-client/tests/world_session/casting.rs::skc_057_q_2399_a_moving_step_before_the_fire_also_cancels_under_busy_only", # Q-2399, Q-2391
+    "cs-client/tests/world_session/casting.rs::skc_057_q_2399_a_blocked_w_before_the_fire_cancels_the_cast_in_every_view", # Q-2399
+    "cs-client/tests/world_session/casting.rs::skc_057_q_2399_a_ground_click_before_the_fire_cancels_the_cast", # Q-2399
+    "cs-client/tests/world_session/casting.rs::skc_057_q_2399_a_blocked_w_after_the_fire_ends_the_action_only", # Q-2399, Q-2330
+    "cs-client/tests/world_session/casting.rs::skc_057_q_2399_no_run_up_starts_before_the_fire_and_the_cast_fires", # Q-2399, Q-2337
+    "cs-client::skills::cast::feedback_tests::skc_057_q_2391_a_cast_interrupted_twice_prints_its_line_once", # Q-2391
     "cs-client/tests/world_session/item_windows/skill_hotbar.rs::skc_057_q_2384_r_off_cancels_an_item_cast_still_in_its_request", # Q-2384
     "cs-client/tests/world_session/casting.rs::skc_057_q_2384_r_off_before_the_bow_shots_fire_cancels_it", # Q-2384
     "cs-client/tests/world_session/casting.rs::q2385_auto_attack_going_off_before_the_fire_fails_the_cast_and_empties_the_queue", # Q-2384
@@ -14655,6 +14701,8 @@ tested = [
     "cs-client/tests/world_session/casting.rs::q2319_the_own_death_ends_the_skill_action_on_that_frame", # Q-2319
     "cs-client/tests/world_session/casting.rs::q2328_a_killing_skills_action_plays_out_and_auto_attack_goes_off_after_it", # Q-2328
     "cs-client/tests/world_session/casting.rs::q2319_a_target_despawned_during_the_skill_action_is_noticed_when_the_action_has_ended", # Q-2319
+    "cs-client/tests/world_session/casting.rs::skc_057_q_2319_a_target_despawned_before_the_fire_waits_for_the_cast_action_and_sends_no_cancel", # Q-2319
+    "cs-client/tests/world_session/casting.rs::skc_057_q_2319_a_stun_or_the_own_death_before_the_fire_fails_the_cast_at_once", # Q-2319
     "cs-client/tests/world_session/casting.rs::skc_057_moving_forward_held_skill_plays_whole_and_stays_busy_until_a_change", # crescentsiege#155
     "cs-client/tests/world_session/casting.rs::skc_057_moving_back_held_skill_plays_whole_and_stays_busy_until_a_change", # crescentsiege#155
     "cs-client/tests/world_session/casting.rs::skc_057_moving_auto_run_skill_plays_whole_and_stays_busy_until_a_change", # crescentsiege#155
@@ -22462,8 +22510,18 @@ tested = ["cs-server::t_war_12_registration_siege_ownership_and_tariff", "cs-ser
 
 [id."WAR-103"]
 file = "4A-war-server.md"
-implemented = ["crates/cs-server/src/war/siege.rs::siege_request", "crates/cs-server/src/war/castles.rs::pay_castle_entry", "crates/cs-server/src/war/treasury.rs::commit_taxed_purchase"]
-tested = ["cs-server::t_war_12_registration_siege_ownership_and_tariff", "cs-server::t_war_12_castle_shop_tax_settlement_and_rate_reset", "cs-server/tests/unit_server/war_siege.rs::war_100_to_104_106_registration_siege_ownership_and_administration", "cs-server/tests/unit_server/war_siege.rs::war_102_103_castle_town_tax_up_to_its_maximum_and_rate_reset", "cs-storage::sqlite::realm_tests::war_101_105_castles_store_their_state_and_commit_payments_refunds_and_cloaks_atomically", "cs-server/tests/unit_server/war_siege.rs::war_103_a_zone_change_without_the_entry_fee_is_refused_not_enough_money", "cs-server/tests/unit_server/war_siege.rs::war_103_nqs_104_a_required_warp_price_is_not_held_back_from_the_entry_fee"]
+# Q-2394: a zone change refused for any reason, the fee included, changes nothing of the character: transfer_admitted
+# runs its checks (detention, a pending item write, the fee) before it ends anything (a respawn's hp, mp and last
+# death, a warp's item extras and NPC window, the companions, the zone-change statuses, then the removal's stall,
+# room, casts and trade).
+# Q-2398: the fee is checked with the other checks (check_castle_entry) and paid last (pay_castle_entry, checked again
+# under the castle writer), after the familiar's dismissal record is written (record_owner_familiar_dismissal) and
+# before it is published (finish_owner_companions): a failed record or payment costs nothing and keeps the familiar.
+# Only ZoneEntry::Paid entries pay (warps, walked-into warp areas, skill warps, town returns, script placements);
+# a respawn (ZoneEntry::Respawn), the war rules' moves and a GM's moves (unrestricted placements, ZoneEntry::Free)
+# pay none and are never refused for it. Tests run as administrators because a closed siege's zone refuses others.
+implemented = ["crates/cs-server/src/war/siege.rs::siege_request", "crates/cs-server/src/war/castles.rs::pay_castle_entry", "crates/cs-server/src/war/castles.rs::check_castle_entry", "crates/cs-server/src/war/treasury.rs::commit_taxed_purchase", "crates/cs-server/src/zone/live.rs::transfer_admitted", "crates/cs-server/src/zone/live.rs::place_warp", "crates/cs-server/src/zone/live.rs::place_corrected", "crates/cs-server/src/zone/respawn.rs::respawn", "crates/cs-server/src/zone/familiars/mod.rs::record_owner_familiar_dismissal", "crates/cs-server/src/zone/familiars/mod.rs::finish_owner_companions"]
+tested = ["cs-server::t_war_12_registration_siege_ownership_and_tariff", "cs-server::t_war_12_castle_shop_tax_settlement_and_rate_reset", "cs-server/tests/unit_server/war_siege.rs::war_100_to_104_106_registration_siege_ownership_and_administration", "cs-server/tests/unit_server/war_siege.rs::war_102_103_castle_town_tax_up_to_its_maximum_and_rate_reset", "cs-storage::sqlite::realm_tests::war_101_105_castles_store_their_state_and_commit_payments_refunds_and_cloaks_atomically", "cs-server/tests/unit_server/war_siege.rs::war_103_q2398_an_own_entry_without_the_fee_is_refused_and_a_gm_move_pays_none", "cs-server/tests/unit_server/war_siege.rs::war_103_nqs_104_a_required_warp_price_is_not_held_back_from_the_entry_fee", "cs-server/tests/unit_server/war_siege.rs::war_103_q2394_a_refused_zone_change_keeps_the_familiar_statuses_trade_and_window", "cs-server/tests/unit_server/war_siege.rs::war_103_q2398_a_failed_familiar_record_or_payment_costs_nothing_and_keeps_the_familiar", "cs-server/tests/unit_server/war_siege.rs::war_103_q2398_a_war_send_home_and_a_gm_move_into_a_fee_zone_pay_nothing", "cs-server/tests/unit_server/war_siege.rs::war_103_q2398_a_respawn_into_a_fee_zone_pays_nothing_and_a_refused_one_changes_nothing"]
 
 [id."WAR-104"]
 file = "4A-war-server.md"

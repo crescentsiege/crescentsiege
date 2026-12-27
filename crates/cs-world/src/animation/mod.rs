@@ -103,6 +103,10 @@ pub struct Animation<'a> {
     speed: SpeedLimits,
     main: Controller,
     upper: Option<Controller>,
+    /// SKC-051, ANI-004 (Q-2390): what the main clip's rate is multiplied by; 1 when a clip starts on it.
+    main_rate: f32,
+    /// As `main_rate`, for the upper-body clip.
+    upper_rate: f32,
     closing: UpperClosing,
     explicit_frame: Option<f32>,
     pose: Pose,
@@ -142,6 +146,8 @@ impl<'a> Animation<'a> {
             speed,
             main,
             upper: None,
+            main_rate: 1.0,
+            upper_rate: 1.0,
             closing: UpperClosing::default(),
             explicit_frame: None,
             pose: Pose::new(skeleton),
@@ -157,6 +163,27 @@ impl<'a> Animation<'a> {
         self.upper.as_ref()
     }
 
+    /// SKC-051, ANI-004 (Q-2390): multiplies the rate of the clip playing on `controller` by `scale`, as a skill action
+    /// stretched to its cast time is. Only the frame's advance is scaled: the clip's opening blend, during which its
+    /// frame stands still, and a hold at its end keep their own times. Starting a clip on that controller, or its
+    /// upper-body clip ending, sets the scale back to 1.
+    pub fn set_rate_scale(&mut self, controller: ControllerId, scale: f32) -> Result<(), AnimationError> {
+        nonnegative(scale, "rate scale")?;
+        match controller {
+            ControllerId::Main => self.main_rate = scale,
+            ControllerId::Upper => self.upper_rate = scale,
+        }
+        Ok(())
+    }
+
+    /// The scale [`Self::set_rate_scale`] set on `controller`.
+    pub fn rate_scale(&self, controller: ControllerId) -> f32 {
+        match controller {
+            ControllerId::Main => self.main_rate,
+            ControllerId::Upper => self.upper_rate,
+        }
+    }
+
     /// ANI-022 (Q-2293): how an upper-body clip's closing looks (`anim.upper_closing`); `blend` until set.
     pub fn upper_closing(&self) -> UpperClosing {
         self.closing
@@ -170,6 +197,8 @@ impl<'a> Animation<'a> {
     pub fn start_main(&mut self, index: usize, options: StartOptions) -> Result<bool, AnimationError> {
         let clip = self.clip(index)?;
         if !options.force && self.main.clip == index {
+            // Q-2390: a stretch belongs to the clip start that set it; the clip going on unstretched plays at its rate.
+            self.main_rate = 1.0;
             return Ok(false);
         }
         nonnegative(options.hold_time, "hold time")?;
@@ -179,13 +208,15 @@ impl<'a> Animation<'a> {
         let source_frame = self.explicit_frame.unwrap_or(self.main.frame);
         self.main = Controller::new(index, clip, source_frame, options);
         self.upper = None;
+        self.main_rate = 1.0;
+        self.upper_rate = 1.0;
         self.explicit_frame = None;
         Ok(true)
     }
 
     /// Locomotion replaces the main clip while the upper-body action continues (INP-070).
     pub fn start_locomotion(&mut self, index: usize, once_and_hold: bool) -> Result<(), AnimationError> {
-        let upper = self.upper;
+        let (upper, upper_rate) = (self.upper, self.upper_rate);
         self.start_main(
             index,
             StartOptions {
@@ -195,19 +226,22 @@ impl<'a> Animation<'a> {
             },
         )?;
         self.upper = upper;
+        self.upper_rate = upper_rate;
         Ok(())
     }
 
     /// Change the base clip without interrupting an upper-body action.
     pub fn start_base(&mut self, index: usize, options: StartOptions) -> Result<(), AnimationError> {
-        let upper = self.upper;
+        let (upper, upper_rate) = (self.upper, self.upper_rate);
         self.start_main(index, options)?;
         self.upper = upper;
+        self.upper_rate = upper_rate;
         Ok(())
     }
 
     pub fn clear_upper(&mut self) {
         self.upper = None;
+        self.upper_rate = 1.0;
     }
 
     /// Q-2029 (REF-033): replaces the main controller's playback state, as a capture replay's idle pose pin and its
@@ -219,6 +253,7 @@ impl<'a> Animation<'a> {
         }
         nonnegative(main.frame, "main frame")?;
         self.main = main;
+        self.main_rate = 1.0;
         self.explicit_frame = None;
         Ok(())
     }
@@ -271,6 +306,7 @@ impl<'a> Animation<'a> {
             ..Default::default()
         };
         self.upper = Some(Controller::new(index, clip, self.main.frame, options));
+        self.upper_rate = 1.0;
         Ok(())
     }
 
@@ -331,15 +367,16 @@ impl<'a> Animation<'a> {
 
         self.explicit_frame = None;
         if let Some(clip) = clips.get(self.main.clip) {
-            self.main.advance_main(clip, dt);
+            self.main.advance_main(clip, dt, f64::from(self.main_rate));
         }
         let (id, controller) = if let Some(upper) = &mut self.upper
             && let Some(clip) = clips.get(upper.clip)
         {
-            let finished = upper.advance_upper(clip, upper_dt.unwrap_or(dt));
+            let finished = upper.advance_upper(clip, upper_dt.unwrap_or(dt), f64::from(self.upper_rate));
             let controller = *upper;
             if finished {
                 self.upper = None;
+                self.upper_rate = 1.0;
             }
             (ControllerId::Upper, controller)
         } else {

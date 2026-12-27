@@ -12,7 +12,7 @@ use cs_formats::{
 use cs_profile::engine::{
     hud::{HudSettings, HudString},
     items,
-    skills_ui::{Check, Options, Rows, Settings, SkillString},
+    skills_ui::{AimRetrigger, Check, Options, Rows, Settings, SkillString},
 };
 use cs_world::{
     collision::Ray,
@@ -376,15 +376,49 @@ impl FrontRuntime {
         mut trigger: Trigger,
         geometry: Option<(&dyn MovementWorld, &dyn PickScene)>,
     ) {
-        if self
+        let picking = self
             .world_entities
             .as_ref()
-            .is_some_and(|world| world.skills.picking.is_some())
-        {
-            self.cancel_skill_pick();
-            #[cfg(feature = "dev")]
-            self.note_hotkey_skill("a skill pick was pending; the press cancelled it".into());
-            return;
+            .and_then(|world| world.skills.picking.as_ref())
+            .map(|picking| matches!(picking, Picking::Ground(_)));
+        match picking {
+            None => {}
+            // SKC-044 (Q-2396): under `aim.retrigger = restart` a trigger while ground aiming runs its checks as if
+            // there were no aiming. Refused before its targeting (SKC-041), it prints its message and aiming goes on;
+            // otherwise aiming ends and the trigger goes on: a ground skill aims anew, any other goes to its
+            // targeting, whose failure does not bring the aiming back.
+            Some(true)
+                if Options::from_profile(&self.content.profile).aim_retrigger == AimRetrigger::Restart =>
+            {
+                match self.run_checks(&mut trigger, geometry, true) {
+                    Err(CheckResult::Geometry) => {
+                        if let Some(world) = &mut self.world_entities {
+                            world.skills.triggers.push_back(trigger);
+                        }
+                        return;
+                    }
+                    Err(CheckResult::Refused(refusal)) => {
+                        #[cfg(feature = "dev")]
+                        self.note_hotkey_skill("refused while aiming; the aiming goes on".into());
+                        self.skill_refusal(trigger.skill, refusal);
+                        return;
+                    }
+                    // Ground aiming and status picking start at the targeting, which this pass does not reach.
+                    Ok(()) | Err(CheckResult::Ground { .. } | CheckResult::Status) => {
+                        #[cfg(feature = "dev")]
+                        self.note_hotkey_skill(
+                            "a ground aim was pending; the press ends it and goes on".into(),
+                        );
+                        self.cancel_skill_pick();
+                    }
+                }
+            }
+            Some(_) => {
+                self.cancel_skill_pick();
+                #[cfg(feature = "dev")]
+                self.note_hotkey_skill("a skill pick was pending; the press cancelled it".into());
+                return;
+            }
         }
         let checked = self.run_skill_checks(&mut trigger, geometry);
         #[cfg(feature = "dev")]
@@ -474,6 +508,17 @@ impl FrontRuntime {
         trigger: &mut Trigger,
         geometry: Option<(&dyn MovementWorld, &dyn PickScene)>,
     ) -> Result<(), CheckResult> {
+        self.run_checks(trigger, geometry, false)
+    }
+
+    /// SKC-040's checks from `trigger.next_check`; with `before_targeting`, only those `skills.check_order` lists
+    /// before `target` (SKC-041), all of them when it lists no `target` (SKC-044, Q-2396).
+    fn run_checks(
+        &self,
+        trigger: &mut Trigger,
+        geometry: Option<(&dyn MovementWorld, &dyn PickScene)>,
+        before_targeting: bool,
+    ) -> Result<(), CheckResult> {
         let Some(skill) = self.skill(trigger.skill) else {
             return Err(SkillString::Unknown.into());
         };
@@ -488,6 +533,9 @@ impl FrontRuntime {
         let selected = trigger.target;
         let target = || *resolved.get_or_init(|| ctx.target(selected));
         for (i, check) in rows.check_order.iter().enumerate().skip(trigger.next_check) {
+            if before_targeting && *check == Check::Target {
+                return Ok(());
+            }
             match check {
                 Check::Dead => {
                     if ctx.own.life != Life::Alive
@@ -548,6 +596,9 @@ impl FrontRuntime {
                 Check::Known if trigger.skip_known => {}
                 _ => ctx.simple(check, trigger.item.is_some())?,
             }
+        }
+        if before_targeting {
+            return Ok(());
         }
         // The request always needs a resolved aim, even when a profile leaves the target check out.
         if !rows.check_order.contains(&Check::Target) && !trigger.at_player {
@@ -779,13 +830,18 @@ impl FrontRuntime {
             .is_some()
     }
 
-    /// The cast time, the fire's share of it and the cooldown the client predicts an own cast with: the
-    /// `skill_timing` rule's numbers, else the row's (SKS-034, SKS-037; SKC-060, Q-2377).
-    pub(super) fn cast_timing(&self, skill: Skill<'_>) -> (f32, f64, f32) {
+    /// The timing the client predicts an own cast with: the `skill_timing` rule's numbers, else the row's (SKS-034,
+    /// SKS-037; SKC-052, SKC-060, Q-2377, Q-2390).
+    pub(super) fn cast_timing(&self, skill: Skill<'_>) -> CastTiming {
         let base = skill.float("cast_time", 0.0);
         let cooldown = skill.float("cooldown", 0.0);
         let Some(ctx) = Context::new(self, skill) else {
-            return (base, 1.0, cooldown);
+            return CastTiming {
+                cast_time: base,
+                fire_at: 1.0,
+                fire_delay: 0.0,
+                cooldown,
+            };
         };
         let speed = ctx.cast_speed();
         let default = if base > 0.0 {
@@ -793,16 +849,31 @@ impl FrontRuntime {
         } else {
             0.0
         };
-        let timing = ctx.timing();
-        (
-            timing.0.map_or(default, |time| time as f32),
-            timing
-                .1
-                .filter(|value| (0.0..=1.0).contains(value))
-                .unwrap_or(1.0),
-            timing.2.map_or(cooldown, |time| time as f32),
-        )
+        let [cast_time, fire_at, fire_delay, rule_cooldown] = ctx.timing();
+        let cast_time = cast_time.map_or(default, |time| time as f32);
+        CastTiming {
+            cast_time,
+            fire_at: fire_at.filter(|value| (0.0..=1.0).contains(value)).unwrap_or(1.0),
+            fire_delay: fire_delay
+                .filter(|value| (0.0..=5.0).contains(value) && cast_time > 0.0)
+                .unwrap_or(0.0),
+            cooldown: rule_cooldown.map_or(cooldown, |time| time as f32),
+        }
     }
+}
+
+/// An own cast's predicted timing (SKS-034, SKS-037).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct CastTiming {
+    /// The cast time in seconds; 0 for an instant skill.
+    pub(super) cast_time: f32,
+    /// The fire's share of the cast time, 0 – 1.
+    pub(super) fire_at: f64,
+    /// SKC-052 (Q-2390): the seconds the fire comes after the cast time's share, while the cast action blends in
+    /// (0 – 5 s, 0 when absent or for a cast time of 0).
+    pub(super) fire_delay: f64,
+    /// The cooldown in seconds (SKC-060, Q-2377).
+    pub(super) cooldown: f32,
 }
 
 enum CheckResult {

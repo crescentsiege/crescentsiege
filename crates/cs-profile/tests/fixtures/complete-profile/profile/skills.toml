@@ -138,3 +138,6 @@ flash_alpha = 0.5
 
 [aim]
 marker_effect = ""
+marker_effects = [{ nation = 1, effect = 0 }, { nation = 2, effect = 0 }]
+retrigger = "restart"
+ordinary_press = true

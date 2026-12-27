@@ -17,6 +17,39 @@ use super::*;
 /// One seeded player: name, nation, zone.
 pub(super) type Player = (&'static str, u8, u16);
 
+/// The accounts and characters of `players` (one per account, named as it), each at (4, 0, 4) of
+/// its zone with 100 hp, 30 mp and 100 money.
+fn seed_players(db: &SqliteStorage, players: &[Player]) -> Result<Vec<CharId>, cs_storage::StorageError> {
+    let mut list = Vec::new();
+    for &(name, nation, zone) in players {
+        let hash = cs_storage::password::hash(PASSWORD, &cheap_hash()).unwrap();
+        let account = db.create_account(name, &hash)?;
+        list.push(
+            db.create_character(&NewCharacter {
+                account_id: account.id,
+                world: WORLD,
+                slot: 0,
+                name: name.to_owned(),
+                nation,
+                race: 1,
+                class: 1,
+                appearance: vec![],
+                state: CharacterState {
+                    level: 3,
+                    zone,
+                    position: [4.0, 0.0, 4.0],
+                    hp: 100,
+                    mp: 30,
+                    money: 100,
+                    ..CharacterState::default()
+                },
+            })?
+            .id,
+        );
+    }
+    Ok(list)
+}
+
 /// A harness whose storage holds the test's accounts and characters (one per account, named as
 /// it) and whatever `prepare` wrote, loaded by the server at start.
 pub(super) struct Social {
@@ -52,39 +85,37 @@ impl Social {
         let ids = created.clone();
         let roster = players.to_vec();
         let world = World::start_seeded(content, configure, move |db| {
-            let mut list = Vec::new();
-            for (name, nation, zone) in roster {
-                let hash = cs_storage::password::hash(PASSWORD, &cheap_hash()).unwrap();
-                let account = db.create_account(name, &hash)?;
-                list.push(
-                    db.create_character(&NewCharacter {
-                        account_id: account.id,
-                        world: WORLD,
-                        slot: 0,
-                        name: name.to_owned(),
-                        nation,
-                        race: 1,
-                        class: 1,
-                        appearance: vec![],
-                        state: CharacterState {
-                            level: 3,
-                            zone,
-                            position: [4.0, 0.0, 4.0],
-                            hp: 100,
-                            mp: 30,
-                            money: 100,
-                            ..CharacterState::default()
-                        },
-                    })?
-                    .id,
-                );
-            }
+            let list = seed_players(db, &roster)?;
             prepare(db, &list);
             *ids.lock().unwrap() = list;
             Ok(())
         })
         .await;
         let ids = created.lock().unwrap().clone();
+        Self {
+            world,
+            ids,
+            names: players.iter().map(|player| player.0).collect(),
+        }
+    }
+
+    /// As [`Self::launch_with`], on the database file `db` beside the test (a temporary file is
+    /// local I/O, which TST-007 allows), so that a test can make the server's writes fail with a
+    /// trigger.
+    pub(super) async fn launch_on_file(
+        content: Content,
+        players: &[Player],
+        prepare: impl FnOnce(&SqliteStorage, &[CharId]),
+        configure: impl FnOnce(&mut ServerConfig),
+        db: &std::path::Path,
+    ) -> Self {
+        let ids = {
+            let store = SqliteStorage::open_default(db).unwrap();
+            let ids = seed_players(&store, players).unwrap();
+            prepare(&store, &ids);
+            ids
+        };
+        let world = World::start_on_file(content, configure, db).await;
         Self {
             world,
             ids,

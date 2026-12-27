@@ -327,6 +327,66 @@ fn t_ani_02_blends_freeze_frames_and_keep_components_without_both_samples() {
     assert_eq!(a.main().frame, 11.0);
 }
 
+/// SKC-051, ANI-004 (Q-2390): a rate scale multiplies only the clip's rate. The opening blend keeps its own 0.5 s
+/// and the frame stands still in it, and then the frame moves at rate × scale. A speed factor would also have
+/// shortened the blend. Starting a clip, a new upper clip and clearing the upper controller each set the scale back
+/// to 1; a base change under an upper clip keeps the upper one's.
+#[test]
+fn skc_051_q_2390_a_rate_scale_stretches_the_frames_and_not_the_blend() {
+    let assets = Assets::new(vec![
+        clip("first", 0.0, 4.0, 4.0),
+        Clip {
+            blend_time: 0.5,
+            ..clip("second", 10.0, 30.0, 4.0)
+        },
+    ]);
+    let mut a = assets.play();
+    a.start_main(1, StartOptions::default()).unwrap();
+    a.set_rate_scale(ControllerId::Main, 2.0).unwrap();
+    tick(&mut a, 0.25);
+    assert_eq!(a.main().frame, 10.0);
+    assert_eq!(
+        a.main().blend.unwrap().weight(),
+        0.5,
+        "the blend runs at its own time"
+    );
+    tick(&mut a, 0.25);
+    tick(&mut a, 0.25);
+    assert_eq!(
+        a.main().frame,
+        10.0,
+        "the tick that ends the blend does not advance the clip"
+    );
+    assert!(a.main().blend.is_none());
+    tick(&mut a, 0.25);
+    assert_eq!(a.main().frame, 12.0, "rate 4 × scale 2 × 0.25 s");
+    assert_eq!(a.rate_scale(ControllerId::Main), 2.0);
+    a.start_main(0, no_blend()).unwrap();
+    assert_eq!(
+        a.rate_scale(ControllerId::Main),
+        1.0,
+        "a new clip plays at its rate"
+    );
+    assert!(matches!(
+        a.set_rate_scale(ControllerId::Main, f32::NAN),
+        Err(AnimationError::Nonnegative("rate scale"))
+    ));
+
+    a.start_upper(1, 0.0).unwrap();
+    a.set_rate_scale(ControllerId::Upper, 3.0).unwrap();
+    a.start_base(0, no_blend()).unwrap();
+    assert_eq!(
+        a.rate_scale(ControllerId::Upper),
+        3.0,
+        "the base change keeps the upper clip's"
+    );
+    a.start_upper(1, 0.0).unwrap();
+    assert_eq!(a.rate_scale(ControllerId::Upper), 1.0);
+    a.set_rate_scale(ControllerId::Upper, 3.0).unwrap();
+    a.clear_upper();
+    assert_eq!(a.rate_scale(ControllerId::Upper), 1.0);
+}
+
 #[test]
 fn t_ani_03_overlay_drives_its_range_and_blends_back_to_main() {
     let assets = Assets::new(vec![

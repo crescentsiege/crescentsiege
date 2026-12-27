@@ -1261,6 +1261,81 @@ async fn css_110_a_warping_sender_is_answered_busy() {
     world.end().await;
 }
 
+/// ZON-103 (Q-2393) with CSS-134 and NQS-104: a chat-room member's `WarpChoose` is answered
+/// `WarpResult { busy }` and moves nothing; after `RoomLeave` the same choice from a new offer
+/// teleports and answers `ok`.
+#[tokio::test]
+async fn zon_103_q2393_a_room_members_warp_choice_is_refused_busy() {
+    let _timed = Timed::start("zon_103_q2393_room");
+    let world = services_world("[warp]\nalways_list=true\nprice_mode='shown'", STAT_SUCCESS).await;
+    let id = world.player(Seed::new("Member").at(4.0, 4.0)).await;
+    let (mut bot, entity, _) = world.join("Member", id).await;
+    let social = |action: proto::SocialAction| {
+        move |message: ServerMessage| match message {
+            ServerMessage::SocialResult(result) if result.action == action => Some(result.code),
+            _ => None,
+        }
+    };
+    bot.room_create(proto::RoomCreate {
+        name: "Den".into(),
+        limit: 2,
+        password: String::new(),
+    })
+    .unwrap();
+    assert_eq!(
+        message_ticked(&world, &mut bot, social(proto::SocialAction::RoomCreate)).await,
+        proto::SocialCode::Ok
+    );
+    let choose = |bot: &mut Bot, offer: &proto::WarpList| {
+        assert_eq!(
+            offer.entries.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+            [40]
+        );
+        bot.warp_choose(proto::WarpChoose {
+            token: offer.token,
+            id: 40,
+        })
+        .unwrap();
+    };
+    let offer = warp_offer(&mut bot).await;
+    choose(&mut bot, &offer);
+    let busy = message(&mut bot, |message| match message {
+        ServerMessage::Teleport(_) => panic!("a refused warp moved the member"),
+        ServerMessage::WarpResult(result) => Some(result),
+        _ => None,
+    })
+    .await;
+    assert_eq!((busy.id, busy.code), (40, WarpCode::Busy), "{busy:?}");
+    let seen = zone_barrier(&mut bot, entity).await;
+    assert!(
+        !seen
+            .iter()
+            .any(|message| matches!(message, ServerMessage::Teleport(_) | ServerMessage::WarpResult(_))),
+        "{seen:?}"
+    );
+
+    bot.room_leave().unwrap();
+    assert_eq!(
+        message_ticked(&world, &mut bot, social(proto::SocialAction::RoomLeave)).await,
+        proto::SocialCode::Ok
+    );
+    let offer = warp_offer(&mut bot).await;
+    choose(&mut bot, &offer);
+    message(&mut bot, |message| match message {
+        ServerMessage::Teleport(teleport) => Some(teleport),
+        ServerMessage::WarpResult(result) => panic!("the warp did not move the member: {result:?}"),
+        _ => None,
+    })
+    .await;
+    let fired = message(&mut bot, |message| match message {
+        ServerMessage::WarpResult(result) => Some(result),
+        _ => None,
+    })
+    .await;
+    assert_eq!((fired.id, fired.code), (40, WarpCode::Ok), "{fired:?}");
+    world.end().await;
+}
+
 /// NQS-130: the GM world commands at their minimum levels (`quests` and `party` at 1; `quest`,
 /// `questcount`, `bind`, `var`, `worldvar`, `clock`, `partykick`, `partydisband` and `event` at
 /// 2; `schedule` at 3), `partydisband` answering `PartyDisbanded { gm }` and a schedule's notice

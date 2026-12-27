@@ -15,7 +15,6 @@ use super::{
     entity::{EntityRef, visible_to},
     movement,
     npc::combat,
-    respawn::RespawnArrival,
     warp,
 };
 
@@ -448,8 +447,16 @@ impl Zone {
         exempt: bool,
     ) -> Result<(), ZoneError> {
         if exempt && destination.zone != self.map.server.id {
+            // WAR-103 (Q-2398): an unrestricted placement is a GM's or the war rules' move: no fee.
             return self
-                .transfer_admitted(entity, destination, EntityDespawnReason::Zone, None, None, None)
+                .transfer_admitted(
+                    entity,
+                    destination,
+                    EntityDespawnReason::Zone,
+                    super::ZoneEntry::Free,
+                    None,
+                    None,
+                )
                 .await;
         }
         self.place_arrival(entity, destination, None).await
@@ -463,24 +470,23 @@ impl Zone {
         warp_charge: Option<u64>,
         war_place: Option<std::sync::Arc<crate::war::Place>>,
     ) -> Result<(), ZoneError> {
-        if let Some(player) = self.residents.get_mut(&entity) {
-            if destination.zone != self.map.server.id {
-                player.close_item_extras_silently();
-            }
-            player.clear_npc_window();
-        }
         let reply = Some(super::PlacementReply::Warp(result, warp_charge));
         if destination.zone != self.map.server.id {
+            // WAR-103 (Q-2394): the zone change closes the item extras and the NPC window only once
+            // its checks have passed (`transfer_admitted`).
             return self
                 .transfer_admitted(
                     entity,
                     destination,
                     EntityDespawnReason::Zone,
-                    None,
+                    super::ZoneEntry::Paid,
                     reply,
                     war_place,
                 )
                 .await;
+        }
+        if let Some(player) = self.residents.get_mut(&entity) {
+            player.clear_npc_window();
         }
         self.place_arrival(entity, destination, reply).await
     }
@@ -529,16 +535,26 @@ impl Zone {
         Ok(())
     }
 
+    /// A zone change whose arrival point passed its checks. WAR-103 (Q-2394, Q-2398): a zone change
+    /// refused for any reason, the castle entry fee included, changes nothing of the character and
+    /// costs nothing. The checks that can refuse it come first: detention, a pending item write and,
+    /// for an entry that pays it ([`super::ZoneEntry::Paid`]), the fee. Then the familiar's
+    /// dismissal record is written (its failure refuses, `FamiliarSave`), then the fee is paid (its
+    /// check made again: money gone by then refuses `not_enough_money`, the familiar kept). Only then
+    /// does what leaving the zone ends end, in this order: a respawn's new hp and mp and its last
+    /// death, a warp's item extras and NPC window, the companions (`CompanionGone`), the statuses
+    /// that end at a zone change, and the removal (stall, chat room, casts, trade, mall, interest).
     pub(super) async fn transfer_admitted(
         &mut self,
         entity: EntityId,
         destination: Placement,
         reason: EntityDespawnReason,
-        respawn: Option<RespawnArrival>,
+        entry: super::ZoneEntry,
         placement_reply: Option<super::PlacementReply>,
         war_place: Option<std::sync::Arc<crate::war::Place>>,
     ) -> Result<(), ZoneError> {
-        // SRV-003 (Q-1690): a zone change is a leave; its save follows the moves already sent.
+        // SRV-003 (Q-1690): a zone change is a leave; its save follows the moves already sent. These
+        // are the character's own reports, which a refused change applies at the next tick anyway.
         self.apply_waiting_moves(entity).await;
         if let Some(player) = self.residents.get(&entity)
             && self
@@ -556,40 +572,67 @@ impl Zone {
         {
             return Err(ZoneError::InventoryBusy);
         }
-        let follow_familiar = self.familiar_for_zone_transfer(entity);
-        if !self
-            .dismiss_owner_companions(entity, cs_proto::CompanionGoneReason::Zone)
-            .await
-        {
-            return Err(ZoneError::FamiliarSave);
-        }
-        let player = self.residents.get(&entity).ok_or(ZoneError::Missing)?;
         let warp_charge = match &placement_reply {
             Some(super::PlacementReply::Warp(_, charge)) => *charge,
             _ => None,
         };
-        let balance = self
-            .simulation
-            .wars
-            .pay_castle_entry(
-                &self.simulation.storage,
-                self.simulation.clans(self.world),
-                &player.character,
-                destination,
-                warp_charge,
-            )
-            .await
-            .map_err(|code| {
-                if code == cs_proto::WkcCode::NotEnoughMoney
-                    && !matches!(placement_reply, Some(super::PlacementReply::Warp(..)))
-                {
-                    crate::war::fee_refusal().send(&player.output);
-                }
-                ZoneError::CastleFee(code)
-            })?;
-        if let Some(balance) = balance {
-            self.finish_castle_money(entity, balance, Some(destination));
+        // Q-2398: a respawn, a war rule's move and a GM's move pay no fee and are never refused for it.
+        let paid = matches!(entry, super::ZoneEntry::Paid);
+        if paid {
+            let player = self.residents.get(&entity).ok_or(ZoneError::Missing)?;
+            self.simulation
+                .wars
+                .check_castle_entry(
+                    self.simulation.clans(self.world),
+                    &player.character,
+                    destination.zone,
+                    warp_charge,
+                )
+                .map_err(|code| self.castle_fee_refused(entity, code, placement_reply.as_ref()))?;
         }
+        // FMS-013, Q-2398: the familiar's dismissal is recorded before the fee is paid and published
+        // after it; a record that cannot be written refuses the change (`FamiliarSave`) at no cost.
+        let follow_familiar = self.familiar_for_zone_transfer(entity);
+        let familiar = self
+            .record_owner_familiar_dismissal(entity, cs_proto::CompanionGoneReason::Zone)
+            .await?;
+        if paid {
+            let player = self.residents.get(&entity).ok_or(ZoneError::Missing)?;
+            let balance = self
+                .simulation
+                .wars
+                .pay_castle_entry(
+                    &self.simulation.storage,
+                    self.simulation.clans(self.world),
+                    &player.character,
+                    destination,
+                    warp_charge,
+                )
+                .await
+                .map_err(|code| self.castle_fee_refused(entity, code, placement_reply.as_ref()))?;
+            if let Some(balance) = balance {
+                self.finish_castle_money(entity, balance, Some(destination));
+            }
+        }
+        // Every check that can refuse the zone change has passed, and the fee is paid: what leaving
+        // the zone ends ends now.
+        let respawn = match entry {
+            super::ZoneEntry::Respawn(arrival) => {
+                if let Some(player) = self.residents.get_mut(&entity) {
+                    player.respawn_vitals(&arrival);
+                }
+                Some(*arrival)
+            }
+            super::ZoneEntry::Paid | super::ZoneEntry::Free => None,
+        };
+        if matches!(placement_reply, Some(super::PlacementReply::Warp(..)))
+            && let Some(player) = self.residents.get_mut(&entity)
+        {
+            player.close_item_extras_silently();
+            player.clear_npc_window();
+        }
+        self.finish_owner_companions(entity, cs_proto::CompanionGoneReason::Zone, familiar)
+            .await;
         self.end_statuses(entity, crate::data::skills::StatusEnd::ZoneChange);
         let mut removed = self.remove_resident(entity, reason)?;
         removed.close_item_extras_silently();
@@ -632,6 +675,23 @@ impl Zone {
             .combat
             .send_modify(|state| state.transfer = Some(std::sync::Arc::new(transfer)));
         Ok(())
+    }
+
+    /// A zone change refused for the castle entry fee (WAR-103): `not_enough_money` is told to the
+    /// character, unless the change is a warp, whose `WarpResult` tells it.
+    fn castle_fee_refused(
+        &self,
+        entity: EntityId,
+        code: cs_proto::WkcCode,
+        placement_reply: Option<&super::PlacementReply>,
+    ) -> ZoneError {
+        if code == cs_proto::WkcCode::NotEnoughMoney
+            && !matches!(placement_reply, Some(super::PlacementReply::Warp(..)))
+            && let Some(player) = self.residents.get(&entity)
+        {
+            crate::war::fee_refusal().send(&player.output);
+        }
+        ZoneError::CastleFee(code)
     }
 
     pub(super) async fn remove(

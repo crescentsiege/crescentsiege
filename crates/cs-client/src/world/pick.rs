@@ -705,14 +705,30 @@ pub(crate) struct Targeting {
     unreachable_reports: usize,
     pub party: Vec<EntityId>,
     pub aim: Option<GroundAim>,
+    /// How many ground aims have begun, so that each aim has its own [`GroundAim::serial`].
+    aims: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct GroundAim {
     pub effect: u32,
     pub radius: f32,
+    /// SKC-044 (Q-2395): the marker is drawn scaled to the aim radius; `false` for a nation's `aim.marker_effects`
+    /// row, drawn at the effect's own size.
+    pub scaled: bool,
+    /// The aim's own number: an aim begun anew (SKC-044's `restart`, Q-2396) starts its marker and circle effects
+    /// again, φ and ρ from 0.
+    pub serial: u32,
     pub point: Option<Vec3>,
     pub fixed_at: Option<f64>,
+}
+
+impl GroundAim {
+    /// SKC-044: the marker's scale, the radius `aim_radius` − `skills.aim_ring_shrink`, or `None` when it is drawn at
+    /// the effect's own size (a nation's ring, Q-2395).
+    pub fn marker_scale(&self, shrink: f32) -> Option<f32> {
+        self.scaled.then(|| (self.radius - shrink).max(0.0))
+    }
 }
 
 impl Targeting {
@@ -737,8 +753,9 @@ impl Targeting {
     }
 
     /// SKC-057 (Q-2319, Q-2328): auto-attack's target vanished (died, despawned, turned hidden, left the range of the
-    /// updates). While the own skill action plays (`playing`) with auto-attack on, auto-attack stays on and the loss
-    /// waits for the action's end ([`WorldEntities::notice_vanished`]); otherwise it acts now: HUD-050's clear with
+    /// updates). While the own skill action plays (`playing`, under `busy_through_action` also a cast's action before
+    /// its fire) with auto-attack on, auto-attack stays on and the loss waits for the action's end
+    /// ([`WorldEntities::notice_vanished`]), so nothing cancels the cast; otherwise it acts now: HUD-050's clear with
     /// `clear`, else a plain switch-off.
     fn vanish(&mut self, profile: &Profile, playing: bool, clear: bool) {
         if playing && self.attacking {
@@ -1032,11 +1049,26 @@ impl WorldEntities {
         true
     }
 
-    /// SKC-057 (Q-2319, Q-2328): auto-attack went off by a cause that acts on it (the action, a movement key in a
-    /// click-to-move view, a stun, the own death): the own skill action ends on this frame.
-    fn end_cut_skill_action(&mut self, controls: &mut WorldControls, profile: &Profile, now: f64) {
-        if self.targeting.take_action_cut() {
-            self.end_own_skill_action(controls, profile, now);
+    /// SKC-057 (Q-2319, Q-2328, Q-2384, Q-2391): auto-attack went off, whatever the cause (the action, a movement
+    /// key in a click-to-move view, a stun, the own death, a lost target once the action has ended): the own skill
+    /// action ends on this frame, and before the fire of the own main cast with a cast time that cast fails
+    /// ([`Self::cancel_own_cast_before_fire`], `busy_through_action` only). Its `SkillCancel` goes out besides the
+    /// movement key's step, which interrupts it on the server as well (`moved`, SKS-035): what reaches the server
+    /// first ends the cast, a cancel without a cast is ignored (SKS-041), and the failure line prints once
+    /// (SKC-056). Every switch-off comes here, so no cause sends a cancel of its own; a movement command's press fails
+    /// the cast by itself too (Q-2399), and a cast already failed on the frame leaves nothing to cancel again.
+    fn end_cut_skill_action(
+        &mut self,
+        controls: &mut WorldControls,
+        profile: &Profile,
+        now: f64,
+        effects: &mut Effects,
+    ) {
+        if self.targeting.take_action_cut()
+            && !self.end_own_skill_action(controls, profile, now)
+            && let Some(token) = self.cancel_own_cast_before_fire(controls, profile, &mut effects.messages)
+        {
+            effects.cancelled_cast = Some(token);
         }
     }
 
@@ -1169,7 +1201,8 @@ impl WorldEntities {
     ) {
         // INP-085, SKC-057 (Q-2337): with `skills.busy_through_action` a run-up under way goes on through an own instant
         // main cast, INP-084 steering it, and arriving ends the cast's action; a new one doesn't start until the cast
-        // no longer holds the lock. A cast with a cast time stops the player first (SKC-051), which ends the run-up.
+        // no longer holds the lock. A cast with a cast time stops the player first (SKC-051), which ends the run-up;
+        // so no run-up starts before its fire, and none fails it (Q-2399).
         let profile = &rules.content.profile;
         let through_cast = |entity: &Entity| {
             controls.chasing() == Some(entity.id) && self.skills.instant_main_lock(&self.store, profile)
@@ -1312,9 +1345,27 @@ impl WorldEntities {
                     self.select(Some(Selection::Entity(id)), &mut effects);
                 }
                 let point = hit.map(|(point, _)| point);
+                // INP-066 (Q-2397): with `aim.ordinary_press` the fixing press is also INP-060's steps 1 and 3,
+                // without the movement, and "a press INP-040 ignores for a held movement key is ignored here too,
+                // and aiming goes on". INP-040: "The left press is ignored while a key bound to `move_forward` or
+                // `auto_run` is down" (Q-1597); "A left double-click is not ignored under `move_forward` or
+                // `auto_run`" (Q-1594).
+                let ordinary = left.press
+                    && cs_profile::engine::skills_ui::Settings::from_profile(&rules.content.profile)
+                        .aim_ordinary_press;
+                let movement = input.routed.movement_keys();
+                let ignored = ordinary && !left.double && (movement.forward || movement.auto_run);
+                let fixed = left.press && point.is_some() && !ignored;
+                if fixed
+                    && ordinary
+                    && let Some(ray) = input.ray
+                {
+                    self.aim_press(scene, rules, controls, ray, &mut effects);
+                }
+                // INP-066 (Q-2395): the press arms no hold, so however long the button is held it never steers.
                 self.targeting.aim = Some(GroundAim {
                     point,
-                    fixed_at: point.filter(|_| left.press).map(|_| input.time.now),
+                    fixed_at: fixed.then_some(input.time.now),
                     ..aim
                 });
             }
@@ -1355,15 +1406,10 @@ impl WorldEntities {
             if self.targeting.attacking {
                 self.targeting.stop(&mut effects);
                 controls.stop_chase();
-                // SKC-057 (Q-2289, Q-2384): switching auto-attack off ends the own skill action after its fire, and
-                // fails the own cast with a cast time before it, also an item's cast still in its request and the
-                // bow's automatic shot. Only the command sends `SkillCancel`: a movement key's step is interrupted by
-                // the server itself (`moved`, whose line SKC-056 prints, Q-2378), and a stun or a vanished target
-                // is the server's to interrupt.
-                if !self.end_own_skill_action(controls, profile, input.time.now) {
-                    effects.cancelled_cast =
-                        self.cancel_own_cast_before_fire(controls, profile, &mut effects.messages);
-                }
+                // SKC-057 (Q-2289, Q-2384, Q-2391): switching auto-attack off ends the own skill action after its
+                // fire, and fails the own cast with a cast time before it, also an item's cast still in its request
+                // and the bow's automatic shot; at once, so the rest of this frame's input finds it ended.
+                self.end_cut_skill_action(controls, profile, input.time.now, &mut effects);
             } else {
                 // SKC-057 (Q-2289): switching it on against an attackable target ends the own skill action first, or
                 // fails the own cast with a cast time before its fire, so its cast lock does not refuse the switch.
@@ -1524,6 +1570,19 @@ impl WorldEntities {
             }
             return;
         }
+        self.press_nothing(scene, rules, controls, ray, effects);
+    }
+
+    /// INP-060 step 3, a left press on no character: auto-attack stops, an event object becomes the object target
+    /// or the target is cleared, and a corpse under the cursor opens. The movement is the caller's.
+    fn press_nothing(
+        &mut self,
+        scene: &mut impl PickScene,
+        rules: &Rules<'_>,
+        controls: &WorldControls,
+        ray: Ray,
+        effects: &mut Effects,
+    ) {
         if controls.mover.locks.casting {
             // No object target while casting, and the selection is not cleared either (SKC-057, Q-2328); a corpse
             // still opens (Q-1595), and open ground takes the press to the movement it asks for (INP-080; no lock,
@@ -1539,6 +1598,27 @@ impl WorldEntities {
         self.targeting.object = object;
         if object.is_none() && self.loot(scene, rules, controls.mover.position, ray, effects) {
             effects.suppress_left = true;
+        }
+    }
+
+    /// INP-066 (Q-2397): the press that fixes a ground aim, with `aim.ordinary_press`, does to the selection what a
+    /// left press does (INP-060 steps 1 and 3), without the movement, the move marker or an attack: a character under
+    /// the cursor becomes the target, and open ground clears the target and stops auto-attack.
+    fn aim_press(
+        &mut self,
+        scene: &mut impl PickScene,
+        rules: &Rules<'_>,
+        controls: &WorldControls,
+        ray: Ray,
+        effects: &mut Effects,
+    ) {
+        let casting = controls.mover.locks.casting;
+        match self.press_character(scene, rules, ray, casting) {
+            (Some(hit), true) => self.select(Some(Selection::Entity(hit.id)), effects),
+            // SKC-057 (Q-2328): under the cast lock the press neither selects nor clears the selection.
+            (Some(_), false) if !casting => self.select(None, effects),
+            (Some(_), false) => {}
+            (None, _) => self.press_nothing(scene, rules, controls, ray, effects),
         }
     }
 
@@ -1890,9 +1970,12 @@ fn interact_confirmation(profile: &Profile, npc_type: u8) -> Option<&str> {
 #[derive(Debug, Default)]
 pub(crate) struct AimEffects {
     assets: std::collections::BTreeMap<u32, Option<String>>,
-    marker: Option<(u32, f32, u64)>,
+    /// The aim's [`GroundAim::serial`] and the marker effect placed for it.
+    marker: Option<(u32, u64)>,
     circle: Vec<u64>,
     ring: AimRing,
+    /// The serial of the aim the ring last turned for: a new aim starts it from φ = ρ = 0 (Q-2396).
+    serial: Option<u32>,
 }
 
 #[derive(Debug, Default)]
@@ -1922,7 +2005,32 @@ impl AimRing {
 
 #[cfg(test)]
 #[test]
+fn skc_044_q2395_a_nations_ring_is_drawn_at_its_own_size() {
+    let aim = |scaled| GroundAim {
+        effect: 7,
+        radius: 3.0,
+        scaled,
+        serial: 1,
+        point: None,
+        fixed_at: None,
+    };
+    assert_eq!(aim(true).marker_scale(1.0), Some(2.0));
+    assert_eq!(aim(true).marker_scale(4.0), Some(0.0));
+    assert_eq!(aim(false).marker_scale(1.0), None);
+}
+
+#[cfg(test)]
+#[test]
 fn inp_066_circle_growth_rotation_and_reset() {
+    // Q-2396: an aim begun anew starts the circle from φ = ρ = 0; the same aim keeps turning it.
+    let mut effects = AimEffects::default();
+    effects.follow(Some(1));
+    effects.ring.advance(1.5, 0.75, 0.5);
+    effects.follow(Some(1));
+    assert_eq!((effects.ring.phase, effects.ring.radius), (0.5, 0.75));
+    effects.follow(Some(2));
+    assert_eq!((effects.ring.phase, effects.ring.radius), (0.0, 0.0));
+
     let mut ring = AimRing::default();
     ring.advance(1.5, 0.75, 0.0);
     assert!(ring.offset(0, 4).abs_diff_eq(Vec3::NEG_Z * 0.75, 1e-6));
@@ -1947,6 +2055,7 @@ impl AimEffects {
     ) -> cs_engine::assets::Result<()> {
         let aiming = aim.filter(|aim| aim.fixed_at.is_none());
         let live = aiming.and_then(|aim| Some((aim, aim.point?)));
+        self.follow(aiming.map(|aim| aim.serial));
         let profile = &assets.profile.profile;
         let shrink = profile.float("skills.aim_ring_shrink").unwrap_or(0.0) as f32;
         let id = profile.int("aim.circle_effect").unwrap_or_default() as u32;
@@ -1976,8 +2085,8 @@ impl AimEffects {
             }));
         }
         let effects = scene.effects_mut();
-        if let Some((id, radius, serial)) = self.marker
-            && live.is_none_or(|(aim, _)| aim.effect != id || aim.radius != radius)
+        if let Some((aim_serial, serial)) = self.marker
+            && live.is_none_or(|(aim, _)| aim.serial != aim_serial)
         {
             effects.clear_ground_marker(serial);
             self.marker = None;
@@ -1991,13 +2100,14 @@ impl AimEffects {
         if aim.effect != 0
             && !self
                 .marker
-                .is_some_and(|(_, _, serial)| effects.move_point_effect(serial, Some(point)))
+                .is_some_and(|(_, serial)| effects.move_point_effect(serial, Some(point)))
             && let Some(asset) = self.asset(aim.effect, assets, effects)?
         {
-            let scale = (aim.radius - shrink).max(0.0);
+            // SKC-044 (Q-2395): a nation's ring at its own size (scale 1), otherwise the skill's effect scaled to the
+            // radius.
+            let scale = aim.marker_scale(shrink).unwrap_or(1.0);
             self.marker = Some((
-                aim.effect,
-                aim.radius,
+                aim.serial,
                 effects.place_scaled_point_effect(asset, point, scale)?,
             ));
         }
@@ -2018,6 +2128,14 @@ impl AimEffects {
             }
         }
         Ok(())
+    }
+
+    /// Q-2396: an aim begun anew, the same skill's included, turns its circle effects from φ = ρ = 0.
+    fn follow(&mut self, serial: Option<u32>) {
+        if serial != self.serial {
+            self.ring = AimRing::default();
+            self.serial = serial;
+        }
     }
 
     fn asset(
@@ -2139,17 +2257,36 @@ impl FrontRuntime {
         }
     }
 
+    /// SKC-044: ground aiming begins, or begins anew (Q-2396), with the skill's `target_effect` as `effect`. The marker
+    /// is the effect of the first `aim.marker_effects` row with the player's nation, at its own size (Q-2395); without
+    /// one, `effect` or `aim.marker_effect`, scaled to the radius.
     pub fn aim_at_ground(&mut self, effect: Option<u32>, radius: f32) {
         if radius.is_finite()
             && radius >= 0.0
             && let Some(entities) = &mut self.world_entities
         {
-            let effect = effect
-                .filter(|&id| id != 0)
-                .unwrap_or_else(|| self.content.profile.int("aim.marker_effect").unwrap_or_default() as u32);
+            let options = cs_profile::engine::skills_ui::Options::from_profile(&self.content.profile);
+            let nation = entities.store.own_entity().map(|own| own.nation);
+            let ring = options
+                .aim_marker_effects
+                .iter()
+                .find(|row| Some(row.nation) == nation);
+            let (effect, scaled) = match ring {
+                Some(row) => (row.effect, false),
+                None => (
+                    effect
+                        .filter(|&id| id != 0)
+                        .or(options.aim_marker_effect)
+                        .unwrap_or_default(),
+                    true,
+                ),
+            };
+            entities.targeting.aims = entities.targeting.aims.wrapping_add(1);
             entities.targeting.aim = Some(GroundAim {
                 effect,
                 radius,
+                scaled,
+                serial: entities.targeting.aims,
                 point: None,
                 fixed_at: None,
             });
@@ -2345,9 +2482,10 @@ impl FrontRuntime {
             controls.stop_chase();
             controls.stop_click_move();
         }
-        // SKC-057 (Q-2319): auto-attack gone off since the last frame (a cleared target, a stun, the own death) or by
-        // this frame's input ends the own skill action before the movement step.
-        entities.end_cut_skill_action(controls, &self.content.profile, self.time.now);
+        // SKC-057 (Q-2319, Q-2391): auto-attack gone off since the last frame (a cleared target, a stun, the own death)
+        // or by this frame's input ends the own skill action before the movement step, or fails the cast before its
+        // fire.
+        entities.end_cut_skill_action(controls, &self.content.profile, self.time.now, &mut effects);
         if entities.targeting.attack_sent.is_some() {
             entities.update_attack(controls, &rules, scene, self.time.now, &mut effects);
         }
@@ -2387,9 +2525,23 @@ impl FrontRuntime {
             entities.targeting.stop(&mut effects);
             controls.stop_chase();
         }
-        // SKC-057 (Q-2319): a movement key in a click-to-move view, a stun or the own death switched
-        // auto-attack off in the movement step: the own skill action ends on this frame too.
-        entities.end_cut_skill_action(controls, &self.content.profile, self.time.now);
+        // SKC-057 (Q-2319, Q-2391): a movement key in a click-to-move view, a stun or the own death switched
+        // auto-attack off in the movement step: the own skill action ends on this frame too, or the cast before its
+        // fire fails, its `SkillCancel` going out after the step.
+        entities.end_cut_skill_action(controls, &self.content.profile, self.time.now, &mut effects);
+        // SKC-057 (Q-2399): under `busy_through_action` a movement command's press (a movement key, `auto_run`, a
+        // ground click) fails the own main cast with a cast time before its fire, in every view and whether or not
+        // auto-attack is on, also when its step is blocked (INP-093) and no `MoveInput` goes out: `SkillCancel` goes
+        // out after the step. A cast auto-attack's switch-off already failed on this frame is left alone, so one
+        // cancel goes out. From the fire on the press changes nothing here (Q-2330). A run-up, the third such command,
+        // cannot start before the fire: the cast holds `locks.casting`, under which `update_approach` starts none
+        // (INP-085, Q-2337).
+        if result.movement_press
+            && let Some(token) =
+                entities.cancel_own_cast_before_fire(controls, &self.content.profile, &mut effects.messages)
+        {
+            effects.cancelled_cast = Some(token);
+        }
         if let Some(id) = result.reached_follow_target
             && Some(id) == entities.selected
             && !entities.targeting.attacking

@@ -712,16 +712,6 @@ impl Overlay {
     pub(super) fn cast(&self) -> bool {
         self.request.cast
     }
-
-    /// SKC-051: a skill action stretched to its cast time, whose speed factor is the clip's span ÷ the cast time "so
-    /// its last frame comes at the end of the cast time". It starts with no opening blend (a blend time of 0, the
-    /// caller's, ANI-002): a blend holds the clip's first frame while it runs (ANI-004 step 2) and so would bring the
-    /// last frame, and the overlay's end, that much past the cast time. An unstretched action keeps its clip's blend.
-    fn stretched(&self) -> bool {
-        self.request
-            .skill_timing
-            .is_some_and(|(_, duration)| duration.is_some())
-    }
 }
 
 impl super::EntityStore {
@@ -1296,12 +1286,7 @@ impl Entity {
                 if !overlay.started {
                     runtime.start_main(
                         overlay.choice.clip,
-                        options(
-                            overlay.choice,
-                            reset || overlay.stretched(),
-                            stunned.is_none(),
-                            true,
-                        ),
+                        options(overlay.choice, reset, stunned.is_none(), true),
                     )?;
                 }
                 base = None;
@@ -1336,11 +1321,7 @@ impl Entity {
                     runtime.start_upper_with_blend(
                         overlay.choice.clip,
                         0.0,
-                        if reset || overlay.stretched() {
-                            Some(0.0)
-                        } else {
-                            overlay.choice.blend
-                        },
+                        if reset { Some(0.0) } else { overlay.choice.blend },
                     )?;
                 }
                 let started = std::mem::replace(&mut overlay.started, true);
@@ -1358,7 +1339,16 @@ impl Entity {
                             (clip.rate > 0.0).then(|| (clip.end - clip.start).abs() / clip.rate / duration)
                         })
                         .unwrap_or(1.0);
-                    runtime.advance_layers(dt, if overlay.upper { speed } else { fit }, fit)?;
+                    // SKC-051, ANI-004 (Q-2390): the stretch multiplies the clip's rate, not the speed factor, so the
+                    // clip's own opening blend, during which its frame stands still, keeps its length, and its last
+                    // frame comes at `blend_time` + the cast time.
+                    let layer = if overlay.upper {
+                        ControllerId::Upper
+                    } else {
+                        ControllerId::Main
+                    };
+                    runtime.set_rate_scale(layer, fit)?;
+                    runtime.advance_layers(dt, if overlay.upper { speed } else { 1.0 }, 1.0)?;
                 } else if overlay.request.attack
                     && !frame.own
                     && frame.attack_speed == AttackSpeed::Fit

@@ -29,6 +29,13 @@ use super::npc::navigation::distance;
 use super::{Resident, Zone, ZoneError, skills::casting::Failure};
 use data::{Kind, stance, stance_name};
 
+/// A familiar whose dismissal record is written but not yet published
+/// ([`Zone::record_owner_familiar_dismissal`]).
+pub(super) struct RecordedDismissal {
+    familiar: EntityId,
+    record: Option<FamiliarRecord>,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Owner {
     pub(super) records: BTreeMap<u64, FamiliarRecord>,
@@ -594,18 +601,48 @@ impl Zone {
         owner: EntityId,
         reason: CompanionGoneReason,
     ) -> bool {
-        let ids = self.owner_companions_to_dismiss(owner, reason);
-        if let Some(familiar) = self.active_familiar(owner).filter(|id| ids.contains(id))
-            && !self.dismiss_companion(familiar, reason).await
-        {
+        let Ok(familiar) = self.record_owner_familiar_dismissal(owner, reason).await else {
             return false;
+        };
+        self.finish_owner_companions(owner, reason, familiar).await;
+        true
+    }
+
+    /// The storage half of [`Self::dismiss_owner_companions`]: the dismissal record (FMS-013) of
+    /// the owner's familiar, if it is one that `reason` dismisses, written and nothing else done:
+    /// nothing is sent and the familiar stays until [`Self::finish_owner_companions`]. `Err` when
+    /// the record cannot be written. A zone change writes it before it pays the castle entry fee
+    /// (WAR-103, Q-2398), so a refused change keeps the familiar.
+    pub(super) async fn record_owner_familiar_dismissal(
+        &mut self,
+        owner: EntityId,
+        reason: CompanionGoneReason,
+    ) -> Result<Option<RecordedDismissal>, ZoneError> {
+        let ids = self.owner_companions_to_dismiss(owner, reason);
+        let Some(familiar) = self.active_familiar(owner).filter(|id| ids.contains(id)) else {
+            return Ok(None);
+        };
+        let record = self.save_companion_dismissal(familiar, reason).await?;
+        Ok(Some(RecordedDismissal { familiar, record }))
+    }
+
+    /// The visible half of [`Self::dismiss_owner_companions`]: the recorded familiar's dismissal
+    /// published (`CompanionGone`), then every other companion of the owner that `reason`
+    /// dismisses, dismissed.
+    pub(super) async fn finish_owner_companions(
+        &mut self,
+        owner: EntityId,
+        reason: CompanionGoneReason,
+        familiar: Option<RecordedDismissal>,
+    ) {
+        if let Some(RecordedDismissal { familiar, record }) = familiar {
+            self.publish_companion_dismissal(familiar, reason, record);
         }
-        for id in ids {
+        for id in self.owner_companions_to_dismiss(owner, reason) {
             if self.companion_owner(id).is_some() {
                 self.dismiss_companion(id, reason).await;
             }
         }
-        true
     }
 
     pub(super) fn discard_owner_companions(&mut self, owner: EntityId) {

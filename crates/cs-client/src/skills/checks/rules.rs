@@ -29,16 +29,13 @@ impl Context<'_> {
         Self::number_field(&self.caster_rule(name)?, field)
     }
 
-    /// `skill_timing`'s `cast_time`, `fire_at` and `cooldown` (SKS-034, SKS-037).
-    pub(super) fn timing(&self) -> (Option<f64>, Option<f64>, Option<f64>) {
+    /// `skill_timing`'s `cast_time`, `fire_at`, `fire_delay` and `cooldown` (SKS-034, SKS-037; Q-2390). A rule
+    /// that gives no `fire_delay` reads as none.
+    pub(super) fn timing(&self) -> [Option<f64>; 4] {
         let Some(result) = self.caster_rule("skill_timing") else {
-            return (None, None, None);
+            return [None; 4];
         };
-        (
-            Self::number_field(&result, "cast_time"),
-            Self::number_field(&result, "fire_at"),
-            Self::number_field(&result, "cooldown"),
-        )
+        ["cast_time", "fire_at", "fire_delay", "cooldown"].map(|field| Self::number_field(&result, field))
     }
 
     fn caster_rule(&self, name: &str) -> Option<RuleValue> {

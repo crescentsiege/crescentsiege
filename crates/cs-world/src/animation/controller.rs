@@ -98,7 +98,9 @@ impl Controller {
         self.pausing = false;
     }
 
-    pub(super) fn advance_main(&mut self, clip: &Clip, dt: f64) {
+    /// ANI-004 for the main controller. `rate_scale` multiplies the clip's rate (SKC-051, Q-2390): the frame advances by
+    /// rate × `rate_scale` × dt, while a blend and a hold at the end count dt itself.
+    pub(super) fn advance_main(&mut self, clip: &Clip, dt: f64, rate_scale: f64) {
         if clip.loop_mode == LoopMode::PauseBlend && self.has_ended() && self.pausing && self.blend.is_none()
         {
             self.blend = Blend::new(clip.end, clip.blend_time);
@@ -107,7 +109,7 @@ impl Controller {
             self.pausing = self.blend.is_some();
         }
 
-        if self.advance_blend(dt) || !self.advance_frame(clip, dt) {
+        if self.advance_blend(dt) || !self.advance_frame(clip, dt, rate_scale) {
             return;
         }
         if self.hold_time > 0.0 {
@@ -132,12 +134,12 @@ impl Controller {
         }
     }
 
-    /// Returns true when control should return to the main clip.
-    pub(super) fn advance_upper(&mut self, clip: &Clip, dt: f64) -> bool {
+    /// Returns true when control should return to the main clip. `rate_scale` as for [`Self::advance_main`].
+    pub(super) fn advance_upper(&mut self, clip: &Clip, dt: f64, rate_scale: f64) -> bool {
         if self.advance_blend(dt) {
             return self.has_ended() && self.blend.is_none();
         }
-        if !self.advance_frame(clip, dt) {
+        if !self.advance_frame(clip, dt, rate_scale) {
             return false;
         }
         self.frame = clip.end;
@@ -164,8 +166,8 @@ impl Controller {
         true
     }
 
-    fn advance_frame(&mut self, clip: &Clip, dt: f64) -> bool {
-        let frame = f64::from(self.frame) + f64::from(clip.rate) * dt;
+    fn advance_frame(&mut self, clip: &Clip, dt: f64, rate_scale: f64) -> bool {
+        let frame = f64::from(self.frame) + f64::from(clip.rate) * rate_scale * dt;
         self.frame = frame.clamp(f64::from(clip.start), f64::from(f32::MAX)) as f32;
         self.frame > clip.end
     }

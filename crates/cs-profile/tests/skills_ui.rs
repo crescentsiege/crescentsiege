@@ -9,8 +9,8 @@ use cs_profile::{
         self,
         hud::TextEffect,
         skills_ui::{
-            self, Affects, Check, CooldownShape, HotkeyPolicy, Options, Rows, Settings, SkillString,
-            SlotTooltip, Window,
+            self, Affects, AimMarkerEffect, AimRetrigger, Check, CooldownShape, HotkeyPolicy, Options, Rows,
+            Settings, SkillString, SlotTooltip, Window,
         },
     },
     rules::{RuleDefault, RuleType, engine_rule, engine_rules},
@@ -57,6 +57,10 @@ fn skc_100_defaults_and_typed_overrides() {
     assert_eq!(options.class_change_hotkeys, HotkeyPolicy::Validate);
     assert_eq!(options.blink_pages, None);
     assert_eq!(options.aim_marker_effect, None);
+    // SKC-044, INP-066 (Q-2395 to Q-2397): today's aiming by default.
+    assert!(options.aim_marker_effects.is_empty());
+    assert_eq!(options.aim_retrigger, AimRetrigger::Cancel);
+    assert!(!settings.aim_ordinary_press);
     assert_eq!(options.slot_area_kind, None);
     assert_eq!(options.count_effect, TextEffect::Drop);
     assert_eq!(options.cooldown_shape, CooldownShape::Fan);
@@ -114,11 +118,30 @@ fn skc_100_defaults_and_typed_overrides() {
         hotkeys.window = { ids = { page = "label" }, search = [], start_layout = 3, page_down = "down" }
         hotkeys.cooldown = { segments = 64, flash_alpha = 1, shape = "square", ready_sound = 4294967295, flash_frames = ["ui/test.ktx2"] }
         aim.marker_effect = 17
+        aim.marker_effects = [{ nation = 2, effect = 4294967295 }, { nation = 255, effect = 0 }]
+        aim.retrigger = "restart"
+        aim.ordinary_press = true
     "#).with(ENGLISH, OFFER).with("ui/test.ktx2", Vec::<u8>::new())).unwrap();
     let options = Options::from_profile(&profile);
     let settings = Settings::from_profile(&profile);
     let rows = Rows::from_profile(&profile);
     assert_eq!(options.aim_marker_effect, Some(17));
+    assert_eq!(
+        options.aim_marker_effects,
+        [
+            AimMarkerEffect {
+                nation: 2,
+                effect: u32::MAX
+            },
+            AimMarkerEffect {
+                nation: 255,
+                effect: 0
+            }
+        ]
+    );
+    assert_eq!(options.aim_retrigger, AimRetrigger::Restart);
+    assert_eq!(AimRetrigger::Restart.name(), "restart");
+    assert!(settings.aim_ordinary_press);
     assert_eq!(options.ready_sound, Some(u32::MAX));
     assert_eq!(options.blink_pages, Some(vec![1, 15]));
     assert_eq!(options.count_effect, TextEffect::Drop);
@@ -197,6 +220,12 @@ fn skc_100_rejects_out_of_range_and_mistyped_values() {
         ("hotkeys.mouse_frame_time", "inf"),
         ("hotkeys.mouse_alpha", "-0.1"),
         ("aim.marker_effect", "-1"),
+        ("aim.marker_effects", "[{nation=256,effect=1}]"),
+        ("aim.marker_effects", "[{nation=1,effect=-1}]"),
+        ("aim.marker_effects", "[{nation=1}]"),
+        ("aim.retrigger", "'again'"),
+        ("aim.retrigger", "true"),
+        ("aim.ordinary_press", "'true'"),
         ("aim_ring_shrink", "11"),
         ("sight_short", "5.1"),
         ("sight_affects", "['all']"),
@@ -240,6 +269,7 @@ fn skc_100_rejects_out_of_range_and_mistyped_values() {
         ("queue_classes", "1", 64),
         ("release_sounds", "{weapon_kinds=[],sound=0}", 16),
         ("class_change_effects", "{nation=0,effect=0}", 8),
+        ("aim.marker_effects", "{nation=1,effect=1}", 16),
         ("hotkeys.mouse_frames", "'ui/test.ktx2'", 32),
         ("hotkeys.cooldown.flash_frames", "'ui/test.ktx2'", 32),
     ] {

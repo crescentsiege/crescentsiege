@@ -432,6 +432,19 @@ pub(crate) struct TransferMovement {
     pub(crate) _war_place: Option<Arc<crate::war::Place>>,
 }
 
+/// What a zone change is, for the castle entry fee (WAR-103, Q-2398).
+pub(super) enum ZoneEntry {
+    /// The character's own entry: a warp, a walked-into warp area, a skill's warp, a town return,
+    /// a script's placement. It pays the fee and is refused `not_enough_money` without it.
+    Paid,
+    /// Sent home or moved by the war rules, or a GM's move (`zone`, `summon`, `gather`): no fee,
+    /// and never refused for it.
+    Free,
+    /// A respawn in another zone: no fee, and its new hp and mp and its cleared last death are
+    /// set only once every check of the change has passed (Q-2394).
+    Respawn(Box<respawn::RespawnArrival>),
+}
+
 #[derive(Clone)]
 pub(crate) enum PlacementReply {
     Warp(cs_proto::WarpResult, Option<u64>),
