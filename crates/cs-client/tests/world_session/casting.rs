@@ -1067,6 +1067,79 @@ fn t_skc_06_forward_or_auto_run_before_fire_interrupts_a_cast_with_a_cast_time()
     }
 }
 
+/// T-SKC-06 (SKC-056, Q-2378): the back key before the fire of a cast with a cast time stops it at once, and the
+/// server's `SkillInterrupted { moved }` for it prints `hud.combat.cast_failed` in red; `cancelled` prints the same.
+#[test]
+fn t_skc_06_q_2378_a_back_key_before_fire_prints_the_cast_failed_line() {
+    for reason in [SkillInterruptedReason::Moved, SkillInterruptedReason::Cancelled] {
+        let interrupted = ServerMessage::SkillInterrupted {
+            caster: OWN,
+            cast: 8,
+            reason,
+        };
+        let script = world().on_send(
+            request(1, 1, Some(OTHER)),
+            [(0, start(OWN, 8, 1, Some(1), 1.0)), (5, interrupted)],
+        );
+        let source = source("").with(
+            "strings/en/hud.toml",
+            "'hud.combat.cast_failed' = 'Casting failed'",
+        );
+        let (mut front, mut clock, log) = movement_session_from(script, &source, |content| {
+            content.tables.insert(
+                "skills".into(),
+                table(
+                    "skills",
+                    vec![
+                        row(1)
+                            .with("cast_time", 1.0)
+                            .with("cast_action", "prepare")
+                            .with("cast_effect", 9u32)
+                            .with("cast_joints", vec![-1i16]),
+                    ],
+                ),
+            );
+        });
+        front.request_cast(1, Some(OTHER));
+        step_player(&mut front, &mut clock);
+        step_player(&mut front, &mut clock);
+        assert!(front.world_controls().unwrap().mover.locks.casting, "{reason:?}");
+        key(&mut front, KeyCode::KeyS, true);
+        step_player(&mut front, &mut clock);
+        assert!(!front.world_controls().unwrap().mover.locks.casting, "{reason:?}");
+        assert_eq!(moves_back(&log), 1, "{reason:?}");
+        assert_ne!(
+            posted(&front),
+            Some("Casting failed"),
+            "{reason:?}: not before the server's word"
+        );
+        for _ in 0..6 {
+            step_player(&mut front, &mut clock);
+        }
+        let line = front.hud().unwrap().lines().back().cloned().unwrap();
+        assert_eq!(
+            (line.text.as_str(), line.colour),
+            ("Casting failed", 0xffff_3b3b),
+            "{reason:?}"
+        );
+    }
+}
+
+fn moves_back(log: &Recording) -> usize {
+    log.messages()
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry.message,
+                ClientMessage::MoveInput {
+                    mode: MoveMode::Back,
+                    ..
+                }
+            )
+        })
+        .count()
+}
+
 /// T-SKC-06 (SKC-057, INP-076; Q-2289): forward held since before the trigger of a cast with a cast time changes no
 /// state: the cast's stop stands, the cast stays locked and is not interrupted, and the key is no press after it.
 #[test]
@@ -1280,6 +1353,171 @@ fn t_skc_06_prepare_hit_event_background_and_message_only_actors() {
     assert_eq!(actors[1].1.main().clip, 2);
     assert_eq!(remote.get(actors[2].1.main().clip).unwrap().name, "npc_release");
     assert_eq!(casts(&log).len(), 3);
+}
+
+/// Q-2377: skill 1 aimed at the player with a 1 s cooldown and `cast_time`, under a zero `cooldown_tolerance`; the
+/// server answers the first request with `answer`.
+fn own_cooldown_session(
+    cast_time: f32,
+    answer: Vec<(u32, ServerMessage)>,
+) -> (FrontRuntime, FrameLoop, Recording) {
+    own_cooldown_session_under("cooldown_tolerance=0", cast_time, answer)
+}
+
+/// [`own_cooldown_session`] under the skill settings `settings`.
+fn own_cooldown_session_under(
+    settings: &str,
+    cast_time: f32,
+    answer: Vec<(u32, ServerMessage)>,
+) -> (FrontRuntime, FrameLoop, Recording) {
+    let script = world().on_send(request(1, 1, None), answer);
+    movement_session_from(script, &source(settings), |content| {
+        content.tables.insert(
+            "skills".into(),
+            table(
+                "skills",
+                vec![
+                    row(1)
+                        .with("aim", "self")
+                        .with("affects", "self")
+                        .with("cast_time", cast_time)
+                        .with("cooldown", 1.0),
+                ],
+            ),
+        );
+    })
+}
+
+fn own_fire(cast: u32, seq: Option<u16>, cooldown: f32) -> ServerMessage {
+    ServerMessage::SkillFire {
+        caster: OWN,
+        cast,
+        skill: 1,
+        target: Some(OWN),
+        point: None,
+        item: None,
+        landing: 0.0,
+        seq,
+        cooldown: Some(cooldown),
+    }
+}
+
+/// Steps until `at` seconds after `key`, presses skill 1 and returns whether that press sent a `SkillCast`.
+fn press_at(front: &mut FrontRuntime, clock: &mut FrameLoop, log: &Recording, key: f64, at: f64) -> bool {
+    while front.front_time().now + 1e-6 < key + at {
+        step_player(front, clock);
+    }
+    assert!(
+        (front.front_time().now - key - at).abs() < 1e-6,
+        "no frame at {at} s"
+    );
+    let sent = casts(log).len();
+    front.request_cast(1, None);
+    step_player(front, clock);
+    casts(log).len() > sent
+}
+
+/// T-SKC-04 (SKC-040, SKC-060, MAP-519; Q-2377): an instant own cast's cooldown entry starts on the frame that took its
+/// key, though its `SkillFire` arrives four frames later: a press one frame after the entry's end is sent, one frame
+/// before it is refused. A `SkillFire` carrying another cooldown changes the length, not the start.
+#[test]
+fn t_skc_04_q_2377_an_instant_cast_counts_its_cooldown_from_the_press() {
+    for (confirmed, end) in [(1.0, 1.0), (2.0, 2.0)] {
+        let (mut front, mut clock, log) =
+            own_cooldown_session(0.0, vec![(4, own_fire(40, Some(1), confirmed))]);
+        step_player(&mut front, &mut clock);
+        let key = front.front_time().now;
+        front.request_cast(1, None);
+        step_player(&mut front, &mut clock);
+        assert_eq!(casts(&log), [request(1, 1, None)]);
+        assert!(
+            !press_at(&mut front, &mut clock, &log, key, end - 0.05),
+            "{confirmed}: one frame before the end"
+        );
+        assert_eq!(posted(&front), Some("Cooldown Fixture"), "{confirmed}");
+        assert!(
+            press_at(&mut front, &mut clock, &log, key, end + 0.05),
+            "{confirmed}: one frame after the end"
+        );
+        assert_eq!(casts(&log).last(), Some(&request(2, 1, None)), "{confirmed}");
+    }
+}
+
+/// T-SKC-04 (SKC-040; Q-2381): under a 0.1 s `skills.cooldown_tolerance` the client still counts the instant own
+/// cast's full 20 ticks from the press: a press one frame before their end is refused, one on it is sent.
+#[test]
+fn t_skc_04_q_2381_the_client_counts_the_full_cooldown_whatever_the_tolerance() {
+    let (mut front, mut clock, log) = own_cooldown_session_under(
+        "cooldown_tolerance=0.1",
+        0.0,
+        vec![(4, own_fire(40, Some(1), 1.0))],
+    );
+    step_player(&mut front, &mut clock);
+    let key = front.front_time().now;
+    front.request_cast(1, None);
+    step_player(&mut front, &mut clock);
+    assert_eq!(casts(&log), [request(1, 1, None)]);
+    assert!(
+        !press_at(&mut front, &mut clock, &log, key, 0.95),
+        "one frame before the full cooldown's end"
+    );
+    assert_eq!(posted(&front), Some("Cooldown Fixture"));
+    assert!(
+        press_at(&mut front, &mut clock, &log, key, 1.0),
+        "on the full cooldown's end"
+    );
+    assert_eq!(casts(&log).last(), Some(&request(2, 1, None)));
+}
+
+/// T-SKC-04 (SKC-040, SKC-052, SKC-060; Q-2377): a timed own cast's cooldown entry starts at the frame of its key plus
+/// its cast time, the predicted fire, not at its key nor at the later `SkillFire`.
+#[test]
+fn t_skc_04_q_2377_a_timed_cast_counts_its_cooldown_from_its_own_fire() {
+    let answer = vec![
+        (0, start(OWN, 41, 1, Some(1), 0.5)),
+        (20, own_fire(41, None, 1.0)),
+    ];
+    let (mut front, mut clock, log) = own_cooldown_session(0.5, answer);
+    step_player(&mut front, &mut clock);
+    let key = front.front_time().now;
+    front.request_cast(1, None);
+    step_player(&mut front, &mut clock);
+    assert_eq!(casts(&log), [request(1, 1, None)]);
+    assert!(
+        !press_at(&mut front, &mut clock, &log, key, 1.45),
+        "one frame before key + cast time + cooldown"
+    );
+    assert_eq!(posted(&front), Some("Cooldown Fixture"));
+    assert!(
+        press_at(&mut front, &mut clock, &log, key, 1.55),
+        "one frame after it"
+    );
+    assert_eq!(casts(&log).last(), Some(&request(2, 1, None)));
+}
+
+/// T-SKC-04 (SKC-060; Q-2377): the `SkillFailed` of an instant own cast removes the entry its press started, so the
+/// next press is sent at once.
+#[test]
+fn t_skc_04_q_2377_a_failure_removes_the_own_cooldown_entry() {
+    let failed = ServerMessage::SkillFailed {
+        seq: Some(1),
+        cast: None,
+        skill: 1,
+        code: SkillCode::NotAllowed,
+        detail: None,
+        caster: None,
+    };
+    let (mut front, mut clock, log) = own_cooldown_session(0.0, vec![(2, failed)]);
+    step_player(&mut front, &mut clock);
+    let key = front.front_time().now;
+    front.request_cast(1, None);
+    step_player(&mut front, &mut clock);
+    assert_eq!(casts(&log), [request(1, 1, None)]);
+    assert!(
+        press_at(&mut front, &mut clock, &log, key, 0.2),
+        "the failed cast's entry is gone"
+    );
+    assert_eq!(casts(&log).last(), Some(&request(2, 1, None)));
 }
 
 #[test]
@@ -3003,6 +3241,18 @@ fn swing_session_with(
     entities: &str,
     extend: impl FnOnce(WorldScript) -> WorldScript,
 ) -> (FrontRuntime, FrameLoop, Recording) {
+    swing_session_at(0.5, None, "", entities, extend)
+}
+
+/// [`swing_session_with`] at an `attack_interval` of `interval` seconds, with `hud` as the HUD settings when given
+/// and `bindings` added to the player's bindings.
+fn swing_session_at(
+    interval: f32,
+    hud: Option<&str>,
+    bindings: &str,
+    entities: &str,
+    extend: impl FnOnce(WorldScript) -> WorldScript,
+) -> (FrontRuntime, FrameLoop, Recording) {
     let stats = ServerMessage::SelfStats {
         hp: 100,
         hp_max: 100,
@@ -3010,7 +3260,7 @@ fn swing_session_with(
         mp_max: 100,
         experience: 0,
         hp_source: None,
-        attack_interval: Some(0.5),
+        attack_interval: Some(interval),
         attack_reach: Some(1.0),
         attack_centre_limit: None,
         stats: vec![],
@@ -3024,22 +3274,30 @@ fn swing_session_with(
         "skills",
         vec![row(1).with("cast_time", 1.0).with("cast_action", "prepare")],
     );
-    let source = source("busy_through_action=true")
+    let parts = if hud.is_some() { ", 'hud'" } else { "" };
+    let mut source = source("busy_through_action=true")
         .with(
             cs_profile::MANIFEST_ID,
-            "name='cast-test'\nversion='1.0.0'\nprofile_api='3.0'\n[parts]\nvalues=['skills', 'entities']",
+            format!(
+                "name='cast-test'\nversion='1.0.0'\nprofile_api='3.0'\n[parts]\nvalues=['skills', 'entities'{parts}]"
+            ),
         )
         .with(
             "profile/entities/entities.toml",
             format!("own_swing='predicted'\n{entities}"),
-        )
+        );
+    if let Some(hud) = hud {
+        source = source.with("profile/hud.toml", hud);
+    }
+    let source = source
         .with(
             cs_profile::engine::controls::CONTROLS_FILE,
             "[camera]\nstart_view='behind'",
         )
         .with(
             "profile/entities/bindings.toml",
-            "[[binding]]
+            format!(
+                "[[binding]]
 kind=['player']
 action='attack'
 clips=['strike']
@@ -3054,7 +3312,9 @@ upper=true
 kind=['player']
 action='hit'
 clips=['hit']
-upper=true",
+upper=true
+{bindings}"
+            ),
         );
     movement_session_from(script, &source, |content| {
         npc_templates(content);
@@ -3202,6 +3462,201 @@ fn ent_060_q2316_r_off_mid_swing_ends_the_swing_on_that_frame_standing_and_movin
                 "moving {moving}, step {step}"
             );
         }
+    }
+}
+
+/// Q-2379, Q-2381: [`swing_session_at`] at an `attack_interval` of `interval` seconds against the monster, which dies
+/// 4 ticks after auto-attack's `AttackStart` and turns a corpse `die_max` seconds later, kept selected until then
+/// (`hud.target.clear_dead = corpse`); the player's `stance_idle` (the `stance` clip) plays while it is selected.
+fn dying_swing_session(interval: f32, die_max: f32) -> (FrontRuntime, FrameLoop, Recording) {
+    let death = ServerMessage::Death {
+        id: OTHER,
+        killer: Some(OWN),
+    };
+    swing_session_at(
+        interval,
+        Some("target.clear_dead = 'corpse'"),
+        "\n[[binding]]\nkind=['player']\naction='stance_idle'\nclips=['stance']",
+        &format!("stance_when='hostile_target'\ndie_max={die_max:?}"),
+        |script| script.on_send(ClientMessage::AttackStart { target: OTHER }, [(4, death)]),
+    )
+}
+
+/// The clips of [`dying_swing_session`]: `strike` is the half-second swing.
+fn dying_clips() -> ClipTable {
+    ClipTable::new(vec![
+        Clip::new("idle", 0.0, 1.0),
+        Clip::new("run", 2.0, 62.0),
+        Clip::new("walk", 64.0, 84.0),
+        Clip::new("strike", 20.0, 35.0),
+        Clip::new("prepare", 64.0, 84.0),
+        Clip::new("stance", 40.0, 41.0),
+    ])
+    .unwrap()
+}
+
+/// T-ENT-07 (ENT-060, INP-063, HUD-050; Q-2381): a death that outlasts the 0.7 s interval: the half-second swing
+/// repeats past the death, and on the frame the interval next passes, the dying target not being attackable, the
+/// chain ends, the playing swing is cut and the base goes to the fighting stance of the still selected target. No
+/// swing starts again before the loss at the corpse, which leaves the relaxed `idle`.
+#[test]
+fn ent_060_q_2381_a_death_outlasting_the_interval_cuts_the_swing_when_it_passes() {
+    let (mut front, mut clock, _) = dying_swing_session(0.7, 2.0);
+    let rig = fixture_rig();
+    let clips = dying_clips();
+    let layers = upper_layers();
+    step_player(&mut front, &mut clock);
+    let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+    press(&mut front, &mut clock, &mut actor, KeyCode::KeyZ);
+    animate_step(&mut front, &mut clock, &mut actor);
+    press(&mut front, &mut clock, &mut actor, KeyCode::KeyR);
+    assert!(front.world_auto_attack());
+    assert_eq!(
+        own_overlay(&front).as_deref(),
+        Some("attack"),
+        "the interval's swing"
+    );
+    let first = front.front_time().now;
+    let stance = clips.index_of("stance").unwrap();
+    let (mut died, mut repeated, mut cut) = (None, false, None);
+    let lost = loop {
+        animate_step(&mut front, &mut clock, &mut actor);
+        let now = front.front_time().now;
+        assert!(now < first + 5.0, "the monster was never lost");
+        if died.is_none()
+            && store(&front)
+                .get(OTHER)
+                .is_some_and(|entity| entity.life != cs_world::entities::Life::Alive)
+        {
+            died = Some(now);
+        }
+        if !front.world_auto_attack() {
+            break now;
+        }
+        if now > first + 0.55 && now < first + 0.65 {
+            assert_eq!(
+                own_overlay(&front).as_deref(),
+                Some("attack"),
+                "{:.2} s: the swing repeats past the death",
+                now - first
+            );
+            repeated = true;
+        }
+        if now + 1e-6 >= first + 0.7 {
+            cut.get_or_insert(now);
+            assert!(
+                no_swing_shown(&front, &actor, &clips),
+                "{:.2} s: the interval passed against the dying target: {:?}",
+                now - first,
+                own_overlay(&front)
+            );
+            assert_eq!(
+                actor[0].1.main().clip,
+                stance,
+                "{:.2} s: the fighting stance of the selected target",
+                now - first
+            );
+        }
+    };
+    let died = died.expect("the monster died");
+    assert!(died < first + 0.5, "the death came during the interval's swing");
+    assert!(repeated);
+    assert!(
+        cut.is_some_and(|cut| cut < first + 0.75),
+        "cut on the interval's frame: {cut:?}"
+    );
+    assert!(
+        lost > first + 2.0,
+        "the loss came after the interval: {:.2} s",
+        lost - first
+    );
+    for step in 0..10 {
+        animate_step(&mut front, &mut clock, &mut actor);
+        assert!(no_swing_shown(&front, &actor, &clips), "step {step}");
+        assert_eq!(
+            actor[0].1.main().clip,
+            clips.index_of("idle").unwrap(),
+            "step {step}: the relaxed stance without a target"
+        );
+    }
+}
+
+/// T-ENT-07 (ENT-060, ENT-052, HUD-050; Q-2379, Q-1606): auto-attack on against a monster in reach that dies 0.2 s
+/// into the interval's swing and stays selected until it is a corpse (`hud.target.clear_dead = corpse`): the
+/// standing swing repeats past the death (the 1.2 s interval has not passed again); on the frame of the loss, at the
+/// corpse, the playing swing is cut, and the base action that follows is the relaxed `idle`, not the fighting
+/// `stance_idle` the hostile selection gave.
+#[test]
+fn ent_060_q_2379_the_swing_repeats_past_the_death_until_the_loss_cuts_it() {
+    let (mut front, mut clock, _) = dying_swing_session(1.2, 0.6);
+    let rig = fixture_rig();
+    let clips = dying_clips();
+    let layers = upper_layers();
+    step_player(&mut front, &mut clock);
+    let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+    press(&mut front, &mut clock, &mut actor, KeyCode::KeyZ);
+    animate_step(&mut front, &mut clock, &mut actor);
+    assert_eq!(
+        actor[0].1.main().clip,
+        clips.index_of("stance").unwrap(),
+        "the hostile selection's fighting stance"
+    );
+    press(&mut front, &mut clock, &mut actor, KeyCode::KeyR);
+    assert!(front.world_auto_attack());
+    assert_eq!(
+        own_overlay(&front).as_deref(),
+        Some("attack"),
+        "the interval's swing"
+    );
+    let first = front.front_time().now;
+    let (mut died, mut repeated, mut lost) = (None, false, None);
+    for _ in 0..40 {
+        animate_step(&mut front, &mut clock, &mut actor);
+        let now = front.front_time().now;
+        let alive = store(&front)
+            .get(OTHER)
+            .is_some_and(|entity| entity.life == cs_world::entities::Life::Alive);
+        if died.is_none() && !alive {
+            died = Some(now);
+        }
+        if !front.world_auto_attack() {
+            lost = Some(now);
+            assert!(
+                no_swing_shown(&front, &actor, &clips),
+                "the loss cuts the swing on its frame: {:?}",
+                own_overlay(&front)
+            );
+            break;
+        }
+        assert!(front.world_target().is_some(), "the dying monster stays selected");
+        if now > first + 0.55 && now < first + 0.75 {
+            assert_eq!(
+                own_overlay(&front).as_deref(),
+                Some("attack"),
+                "{:.2} s: the half-second swing repeats past the death",
+                now - first
+            );
+            repeated = true;
+        }
+    }
+    let (Some(died), Some(lost)) = (died, lost) else {
+        panic!("the monster never died ({died:?}) or was never lost ({lost:?})");
+    };
+    assert!(died < first + 0.5, "the death came during the interval's swing");
+    assert!(repeated);
+    assert!(
+        lost > first + 0.75 && lost < first + 1.0,
+        "the loss came while the repeat played: {:.2} s",
+        lost - first
+    );
+    for step in 0..10 {
+        animate_step(&mut front, &mut clock, &mut actor);
+        assert!(no_swing_shown(&front, &actor, &clips), "step {step}");
+        assert_eq!(
+            actor[0].1.main().clip,
+            clips.index_of("idle").unwrap(),
+            "step {step}: the relaxed stance without a target"
+        );
     }
 }
 
@@ -3686,8 +4141,30 @@ upper=true",
         );
     movement_session_from(script, &source, |content| {
         npc_templates(content);
+        targeting_items(content);
         content.tables.insert("skills".into(), skills);
     })
+}
+
+/// SKC-035 (Q-2385): [`q2319_session`] in the `behind` view with the bow's automatic shot: a `skills.auto_attack` row
+/// for class 1 and kind 7 in the left hand, matched by item 500 worn in the left hand (slot 9). `Emote { action: 1 }`
+/// is answered with the bow put away for item 400 in the right hand (slot 6), after which no row matches.
+fn q2319_bow_session(cooling: bool) -> (FrontRuntime, FrameLoop, Recording) {
+    q2319_session_from(
+        source(
+            "busy_through_action=true\nqueue_classes=[1]\n\
+             auto_attack=[{classes=[1], weapon_kinds=[7], hand='left', skill=17}]",
+        ),
+        "behind",
+        cooling,
+        None,
+        |script| {
+            script.at(0, target_equipment(&[(9, 500)])).on_send(
+                ClientMessage::Emote { action: 1 },
+                [(0, target_equipment(&[(6, 400)]))],
+            )
+        },
+    )
 }
 
 /// Q-2319: selects the monster, switches auto-attack on and triggers skill 1, whose action then plays and holds the
@@ -4022,66 +4499,210 @@ fn q2319_queue(
     );
 }
 
-/// T-SKC-04 (SKC-035; Q-2319): auto-attack going off during the cast keeps the queued skill, which is triggered when
-/// the cast (its action included, under `busy_through_action`) ends, and not before.
-#[test]
-fn q2319_auto_attack_going_off_keeps_the_queued_skill_and_it_fires_when_the_cast_ends() {
-    let (mut front, mut clock, log) = q2319_session("behind", false, |script| script);
-    let rig = fixture_rig();
-    let clips = q2319_clips();
-    let layers = upper_layers();
-    step_player(&mut front, &mut clock);
-    let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
-    q2319_queue(&mut front, &mut clock, &mut actor, 3);
-    press(&mut front, &mut clock, &mut actor, KeyCode::KeyR);
-    assert!(!front.world_auto_attack());
-    assert!(locked(&front), "going off does not end the cast before its fire");
+/// The `SkillCancel` requests among the messages sent from `from` on.
+fn cancels_since(log: &Recording, from: usize) -> usize {
+    sent_since(log, from)
+        .iter()
+        .filter(|message| **message == ClientMessage::SkillCancel)
+        .count()
+}
+
+/// Steps until the own cast lock is released, at most 40 frames, checking on each frame that only skill 2's request
+/// has been sent.
+fn q2385_until_unlocked(
+    front: &mut FrontRuntime,
+    clock: &mut FrameLoop,
+    actor: &mut [(u32, Animation<'_>); 1],
+    log: &Recording,
+) {
     let mut frames = 0;
-    while locked(&front) {
-        assert_eq!(casts(&log), [request(1, 2, None)], "frame {frames}");
-        animate_step(&mut front, &mut clock, &mut actor);
+    while locked(front) {
+        assert_eq!(casts(log), [request(1, 2, None)], "frame {frames}");
+        animate_step(front, clock, actor);
         frames += 1;
         assert!(frames < 40, "the cast never ended");
     }
-    animate_step(&mut front, &mut clock, &mut actor);
-    assert_eq!(casts(&log), [request(1, 2, None), request(2, 3, None)]);
 }
 
-/// T-SKC-04 (SKC-035, SKC-057; Q-2319): switching auto-attack on empties the queue: R against the monster in reach
-/// after skill 2's fire ends its action and switches auto-attack on, and the skill queued during the cast is never
-/// triggered.
+/// T-SKC-04 (SKC-035, SKC-057, SKC-056, SKS-041; Q-2384, Q-2385): with the bow's `skills.auto_attack` row matching,
+/// auto-attack going off (R) before the fire of skill 2's cast fails the cast and empties the queue: on that frame the
+/// lock is released and one `SkillCancel` goes to the server, and the skill queued during the cast is never
+/// triggered, though nothing is busy any more. The server's answer to the request, its fire included, presents nothing
+/// and locks nothing again. Replaces Q-2319's "going off keeps the queue".
 #[test]
-fn q2319_auto_attack_switching_on_empties_the_queue() {
-    let (mut front, mut clock, log) = q2319_session("behind", false, |script| script);
+fn q2385_auto_attack_going_off_before_the_fire_fails_the_cast_and_empties_the_queue() {
+    let (mut front, mut clock, log) = q2319_bow_session(false);
     let rig = fixture_rig();
     let clips = q2319_clips();
     let layers = upper_layers();
     step_player(&mut front, &mut clock);
     let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
     q2319_queue(&mut front, &mut clock, &mut actor, 3);
+    front.take_skill_visuals();
+    let sent = log.messages().len();
     press(&mut front, &mut clock, &mut actor, KeyCode::KeyR);
     assert!(!front.world_auto_attack());
+    assert!(!locked(&front), "going off failed the cast before its fire");
+    assert_eq!(cancels_since(&log, sent), 1);
+    let mut visuals = Vec::new();
+    for frame in 0..40 {
+        animate_step(&mut front, &mut clock, &mut actor);
+        visuals.extend(front.take_skill_visuals());
+        assert!(!locked(&front), "frame {frame}: the late answer locks nothing");
+    }
+    assert!(
+        !visuals
+            .iter()
+            .any(|visual| matches!(visual, CastVisual::Fire(_) | CastVisual::Prepare { .. })),
+        "the cancelled cast presents nothing: {visuals:?}"
+    );
+    assert_eq!(lines_reading(&front, "Fire Fixture"), 0);
+    assert_eq!(casts(&log), [request(1, 2, None)], "the queue was emptied");
+}
+
+/// T-SKC-04 (SKC-035, SKC-057; Q-2385): with the bow's row matching, auto-attack going off (R) after skill 2's fire,
+/// while its action holds the lock, ends the action and empties the queue, and switching it on again does not bring
+/// the queued skill back: it is never triggered.
+#[test]
+fn q2385_auto_attack_going_off_after_the_fire_and_on_again_leaves_the_queue_empty() {
+    let (mut front, mut clock, log) = q2319_bow_session(false);
+    let rig = fixture_rig();
+    let clips = q2319_clips();
+    let layers = upper_layers();
+    step_player(&mut front, &mut clock);
+    let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+    q2319_queue(&mut front, &mut clock, &mut actor, 3);
     // Past the cast time and the fire (8 ticks), within the one-second action.
     for _ in 0..10 {
         animate_step(&mut front, &mut clock, &mut actor);
     }
     assert!(locked(&front), "the action after the fire holds the lock");
     assert_eq!(own_overlay(&front).as_deref(), Some("long_fixture"));
+    let sent = log.messages().len();
+    press(&mut front, &mut clock, &mut actor, KeyCode::KeyR);
+    assert!(!front.world_auto_attack());
+    assert!(!locked(&front), "going off ended the action");
+    assert_eq!(cancels_since(&log, sent), 0, "the fire stands");
+    // R's release takes a frame before the next press.
+    animate_step(&mut front, &mut clock, &mut actor);
     press(&mut front, &mut clock, &mut actor, KeyCode::KeyR);
     assert!(front.world_auto_attack());
-    assert!(!locked(&front), "switching on ended the action");
     for _ in 0..30 {
         animate_step(&mut front, &mut clock, &mut actor);
     }
     assert_eq!(casts(&log), [request(1, 2, None)], "the queue was emptied");
 }
 
-/// T-SKC-04 (SKC-035, SKC-040; Q-2319): a queued skill whose cooldown group started while it waited is found cooling
-/// down when the cast ends and is dropped without a message; triggered by hand, the same skill is refused with the
+/// T-SKC-04 (SKC-035; Q-2385): a weapon change after which no `skills.auto_attack` row matches empties the queue: the
+/// bow is put away for a weapon in the right hand while skill 2's cast holds the lock, auto-attack stays on, and the
+/// skill queued during the cast is not triggered when the cast ends.
+#[test]
+fn q2385_a_weapon_change_that_leaves_no_matching_row_empties_the_queue() {
+    let (mut front, mut clock, log) = q2319_bow_session(false);
+    let rig = fixture_rig();
+    let clips = q2319_clips();
+    let layers = upper_layers();
+    step_player(&mut front, &mut clock);
+    let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+    q2319_queue(&mut front, &mut clock, &mut actor, 3);
+    front.send_world(ClientMessage::Emote { action: 1 }).unwrap();
+    animate_step(&mut front, &mut clock, &mut actor);
+    animate_step(&mut front, &mut clock, &mut actor);
+    assert!(locked(&front), "the change comes while the cast holds the lock");
+    assert!(front.world_auto_attack(), "the change leaves auto-attack on");
+    q2385_until_unlocked(&mut front, &mut clock, &mut actor, &log);
+    for _ in 0..5 {
+        animate_step(&mut front, &mut clock, &mut actor);
+    }
+    assert_eq!(casts(&log), [request(1, 2, None)], "the queue was emptied");
+}
+
+/// T-SKC-04 (SKC-035; Q-2385): under the bow's row, the skill queued during skill 2's cast is triggered when the cast
+/// (its action included, under `busy_through_action`) ends, and not before.
+#[test]
+fn q2385_under_a_bow_row_the_queued_skill_fires_when_the_cast_ends() {
+    let (mut front, mut clock, log) = q2319_bow_session(false);
+    let rig = fixture_rig();
+    let clips = q2319_clips();
+    let layers = upper_layers();
+    step_player(&mut front, &mut clock);
+    let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+    q2319_queue(&mut front, &mut clock, &mut actor, 3);
+    q2385_until_unlocked(&mut front, &mut clock, &mut actor, &log);
+    animate_step(&mut front, &mut clock, &mut actor);
+    assert_eq!(casts(&log), [request(1, 2, None), request(2, 3, None)]);
+}
+
+/// T-SKC-04 (SKC-035; Q-2385): with a melee weapon nothing is queued: the `skills.auto_attack` row lists the bow's
+/// kind in the left hand, the player holds a weapon in the right hand, and a skill pressed during skill 2's cast with
+/// auto-attack on is refused as before the queue existed (`busy`, with its message) and never triggered.
+#[test]
+fn q2385_with_a_melee_weapon_a_skill_pressed_while_busy_is_refused_and_not_queued() {
+    let (mut front, mut clock, log) = q2319_session_from(
+        source(
+            "busy_through_action=true\nqueue_classes=[1]\n\
+             auto_attack=[{classes=[1], weapon_kinds=[7], hand='left', skill=17}]",
+        ),
+        "behind",
+        false,
+        None,
+        |script| script.at(0, target_equipment(&[(6, 400)])),
+    );
+    let rig = fixture_rig();
+    let clips = q2319_clips();
+    let layers = upper_layers();
+    step_player(&mut front, &mut clock);
+    let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+    press(&mut front, &mut clock, &mut actor, KeyCode::KeyZ);
+    animate_step(&mut front, &mut clock, &mut actor);
+    press(&mut front, &mut clock, &mut actor, KeyCode::KeyR);
+    assert!(front.world_auto_attack());
+    front.request_cast(2, None);
+    animate_step(&mut front, &mut clock, &mut actor);
+    assert!(locked(&front));
+    front.request_cast(3, None);
+    animate_step(&mut front, &mut clock, &mut actor);
+    assert_eq!(posted(&front), Some("Busy Fixture"), "refused as busy");
+    q2385_until_unlocked(&mut front, &mut clock, &mut actor, &log);
+    for _ in 0..5 {
+        animate_step(&mut front, &mut clock, &mut actor);
+    }
+    assert_eq!(casts(&log), [request(1, 2, None)], "nothing was queued");
+}
+
+/// T-SKC-04 (SKC-035; Q-2385): the skill being cast is not queued again: under the bow's row, skill 2 pressed during
+/// its own cast is refused as `busy`, with its message, and not triggered when the cast ends.
+#[test]
+fn q2385_the_skill_being_cast_is_not_queued_again() {
+    let (mut front, mut clock, log) = q2319_bow_session(false);
+    let rig = fixture_rig();
+    let clips = q2319_clips();
+    let layers = upper_layers();
+    step_player(&mut front, &mut clock);
+    let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+    press(&mut front, &mut clock, &mut actor, KeyCode::KeyZ);
+    animate_step(&mut front, &mut clock, &mut actor);
+    press(&mut front, &mut clock, &mut actor, KeyCode::KeyR);
+    assert!(front.world_auto_attack());
+    front.request_cast(2, None);
+    animate_step(&mut front, &mut clock, &mut actor);
+    assert!(locked(&front));
+    front.request_cast(2, None);
+    animate_step(&mut front, &mut clock, &mut actor);
+    assert_eq!(posted(&front), Some("Busy Fixture"), "refused as busy");
+    q2385_until_unlocked(&mut front, &mut clock, &mut actor, &log);
+    for _ in 0..5 {
+        animate_step(&mut front, &mut clock, &mut actor);
+    }
+    assert_eq!(casts(&log), [request(1, 2, None)], "skill 2 was not queued again");
+}
+
+/// T-SKC-04 (SKC-035, SKC-040; Q-2319, Q-2385): under the bow's row, a queued skill whose cooldown group started
+/// while it waited is found cooling down when the cast ends and is dropped without a message; triggered by hand, the same skill is refused with the
 /// group's message.
 #[test]
 fn q2319_a_queued_skill_cooling_down_at_its_turn_is_dropped_without_a_message() {
-    let (mut front, mut clock, log) = q2319_session("behind", true, |script| script);
+    let (mut front, mut clock, log) = q2319_bow_session(true);
     let rig = fixture_rig();
     let clips = q2319_clips();
     let layers = upper_layers();
@@ -4198,6 +4819,70 @@ fn q2319_a_skill_pressed_during_the_bow_cast_is_queued_and_fires_when_it_ends() 
     }
     target_step(&mut front, &mut clock, &mut picks);
     assert_eq!(casts(&log), [request(1, 3, None)]);
+}
+
+/// T-SKC-06 (SKC-057, SKC-056, SKS-041; Q-2384): under `busy_through_action`, R switching auto-attack off before the
+/// fire of the bow's automatic shot fails it as any own cast with a cast time: the server's cast of the
+/// `skills.auto_attack` row's skill 17 (0.5 s) starts after `AttackStart`; R pressed again while it holds the lock
+/// releases the lock at once and sends one `SkillCancel`, and the server's `SkillInterrupted { cancelled }` prints
+/// "Casting failed".
+#[test]
+fn skc_057_q_2384_r_off_before_the_bow_shots_fire_cancels_it() {
+    let start = ServerMessage::SkillCastStart {
+        caster: OWN,
+        cast: 50,
+        skill: 17,
+        target: Some(OTHER),
+        point: None,
+        cast_time: 0.5,
+        seq: None,
+    };
+    let interrupted = ServerMessage::SkillInterrupted {
+        caster: OWN,
+        cast: 50,
+        reason: SkillInterruptedReason::Cancelled,
+    };
+    let script = WorldScript::new(OWN)
+        .at(0, target_spawn(OTHER, EntityKind::Monster, 0.0, 5.0, 2, 0))
+        .at(0, target_equipment(&[(9, 500)]))
+        .on_send(ClientMessage::AttackStart { target: OTHER }, [(0, start)])
+        .on_send(ClientMessage::SkillCancel, [(1, interrupted)]);
+    let source = source(
+        "busy_through_action=true\nqueue_classes=[1]\n\
+         auto_attack=[{classes=[1], weapon_kinds=[7], hand='left', skill=17}]",
+    )
+    .with(
+        "strings/en/hud.toml",
+        "\"hud.combat.cast_failed\" = \"Casting failed\"",
+    );
+    let (mut front, mut clock, log) = movement_session_from(script, &source, |content| {
+        npc_templates(content);
+        targeting_items(content);
+        content.tables.insert(
+            "skills".into(),
+            table("skills", vec![row(17).with("cast_time", 0.5)]),
+        );
+    });
+    step_player(&mut front, &mut clock);
+    let mut picks = PickFixture::default();
+    press_target(&mut front, &mut clock, &mut picks, KeyCode::KeyZ);
+    press_target(&mut front, &mut clock, &mut picks, KeyCode::KeyR);
+    assert!(front.world_auto_attack());
+    let mut frames = 0;
+    while !locked(&front) {
+        target_step(&mut front, &mut clock, &mut picks);
+        frames += 1;
+        assert!(frames < 10, "the server's bow cast never started");
+    }
+    let sent = log.messages().len();
+    press_target(&mut front, &mut clock, &mut picks, KeyCode::KeyR);
+    assert!(!front.world_auto_attack());
+    assert!(!locked(&front), "going off failed the shot before its fire");
+    assert_eq!(cancels_since(&log, sent), 1);
+    for _ in 0..5 {
+        target_step(&mut front, &mut clock, &mut picks);
+    }
+    assert_eq!(lines_reading(&front, "Casting failed"), 1);
 }
 
 /// The time of `frame` on the played sequence's 30-frame clock (TST-050).
@@ -6061,4 +6746,543 @@ fn q2337_a_cast_time_skill_during_a_run_up_stops_it_and_keeps_its_cast() {
         cs_world::movement::Mode::Run,
         "the run-up starts again once the cast has ended"
     );
+}
+
+/// The clips of the R-cut tests (SKC-057): `strike` is the half-second swing, `skill_long` and `skill_release` 1.3 s
+/// skill actions (39 frames at the rig's 30 fps) with their hit event 0.4 s in, and `prepare` a 1 s cast clip.
+fn r_cut_clips() -> ClipTable {
+    let action = |name: &str, start: f32| {
+        let mut clip = Clip::new(name, start, start + 39.0);
+        clip.events.push(ClipEvent {
+            kind: EventKind::Hit0,
+            frame: start + 12.0,
+        });
+        clip
+    };
+    ClipTable::new(vec![
+        Clip::new("idle", 0.0, 1.0),
+        Clip::new("run", 2.0, 62.0),
+        Clip::new("walk", 64.0, 84.0),
+        Clip::new("strike", 20.0, 35.0),
+        Clip::new("prepare", 100.0, 130.0),
+        action("skill_long", 160.0),
+        action("skill_release", 200.0),
+    ])
+    .unwrap()
+}
+
+/// SKC-057, ENT-060 (Q-2289, Q-2316): the R-cut tests' session, under `busy_through_action`: the monster in reach
+/// (`attack_reach` 1 m) in the `behind` view, the own swings `predicted` at a 0.5 s interval, skill 1 the main skill
+/// `skill`, which the server answers with `answers` when it is cast at the monster, and `SkillCancel` answered with
+/// cast 8's `SkillInterrupted { cancelled }`. `attack`, `skill_long`, `skill_release` and `prepare` play on the whole
+/// body; the HUD
+/// prints `hud.combat.cast_failed` as "Casting failed".
+fn r_cut_session(
+    skill: RowInput<()>,
+    answers: Vec<(u32, ServerMessage)>,
+) -> (FrontRuntime, FrameLoop, Recording) {
+    r_cut_session_from("busy_through_action=true", skill, answers)
+}
+
+/// [`r_cut_session`] with `settings` as the skills file in place of `busy_through_action=true`.
+fn r_cut_session_from(
+    settings: &str,
+    skill: RowInput<()>,
+    answers: Vec<(u32, ServerMessage)>,
+) -> (FrontRuntime, FrameLoop, Recording) {
+    let stats = ServerMessage::SelfStats {
+        hp: 100,
+        hp_max: 100,
+        mp: 100,
+        mp_max: 100,
+        experience: 0,
+        hp_source: None,
+        attack_interval: Some(0.5),
+        attack_reach: Some(1.0),
+        attack_centre_limit: None,
+        stats: vec![],
+    };
+    let interrupted = ServerMessage::SkillInterrupted {
+        caster: OWN,
+        cast: 8,
+        reason: SkillInterruptedReason::Cancelled,
+    };
+    let script = WorldScript::new(OWN)
+        .at(0, stats)
+        .at(0, target_spawn(OTHER, EntityKind::Monster, 0.0, 0.2, 2, 0))
+        .on_send(request(1, 1, Some(OTHER)), answers)
+        .on_send(ClientMessage::SkillCancel, [(1, interrupted)]);
+    // Skills 9 and 10 name the bound actions, which a profile binding must belong to.
+    let skills = table(
+        "skills",
+        vec![
+            skill,
+            row(9)
+                .with("cast_action", "skill_long")
+                .with("release_action", "skill_release"),
+            row(10).with("cast_action", "prepare"),
+        ],
+    );
+    let source = source(settings)
+        .with("tables/skills.cstbl", skills.as_bytes())
+        .with(
+            cs_profile::MANIFEST_ID,
+            "name='cast-test'\nversion='1.0.0'\nprofile_api='3.0'\n[parts]\nvalues=['skills', 'entities']",
+        )
+        .with("profile/entities/entities.toml", "own_swing='predicted'")
+        .with(
+            cs_profile::engine::controls::CONTROLS_FILE,
+            "[camera]\nstart_view='behind'",
+        )
+        .with(
+            "strings/en/hud.toml",
+            "\"hud.combat.cast_failed\" = \"Casting failed\"",
+        )
+        .with(
+            "profile/entities/bindings.toml",
+            "[[binding]]
+kind=['player']
+action='attack'
+clips=['strike']
+
+[[binding]]
+kind=['player']
+action='skill_long'
+clips=['skill_long']
+
+[[binding]]
+kind=['player']
+action='skill_release'
+clips=['skill_release']
+
+[[binding]]
+kind=['player']
+action='prepare'
+clips=['prepare']",
+        );
+    movement_session_from(script, &source, |content| {
+        npc_templates(content);
+        content.tables.insert("skills".into(), skills);
+    })
+}
+
+/// Selects the monster with Z, leaving auto-attack off.
+fn r_cut_select(front: &mut FrontRuntime, clock: &mut FrameLoop, actor: &mut [(u32, Animation<'_>); 1]) {
+    press(front, clock, actor, KeyCode::KeyZ);
+    animate_step(front, clock, actor);
+    assert_eq!(
+        front.world_target(),
+        Some(cs_client::front::pick::Selection::Entity(OTHER))
+    );
+    assert!(!front.world_auto_attack());
+}
+
+/// The messages sent from `from` on.
+fn sent_since(log: &Recording, from: usize) -> Vec<ClientMessage> {
+    log.messages()
+        .into_iter()
+        .skip(from)
+        .map(|entry| entry.message)
+        .collect()
+}
+
+/// The HUD lines printed so far that read `text`.
+fn lines_reading(front: &FrontRuntime, text: &str) -> usize {
+    front
+        .hud()
+        .unwrap()
+        .lines()
+        .iter()
+        .filter(|line| line.text == text)
+        .count()
+}
+
+/// Asserts that on this frame R's switch has started the own swing: the `attack` overlay with its `strike` clip
+/// drawn on the main controller, auto-attack on and the cast lock released.
+fn assert_swing_started(
+    front: &FrontRuntime,
+    actor: &[(u32, Animation<'_>); 1],
+    clips: &ClipTable,
+    case: &str,
+) {
+    assert!(front.world_auto_attack(), "{case}: R switched auto-attack on");
+    assert!(!locked(front), "{case}: the lock is released on R's frame");
+    assert_eq!(
+        own_overlay(front).as_deref(),
+        Some("attack"),
+        "{case}: the swing starts on R's frame"
+    );
+    assert_eq!(
+        actor[0].1.main().clip,
+        clips.index_of("strike").unwrap(),
+        "{case}: the swing's clip is drawn on R's frame"
+    );
+}
+
+/// T-SKC-06 (SKC-057, SKC-050, SKC-052, ENT-060; Q-2289, Q-2316): under `busy_through_action`, R switching auto-attack
+/// on against the monster in reach 0.25 s into an instant melee skill's 1.3 s action ends the action on that frame:
+/// the swing starts on the same frame, the cast lock is released, no `SkillCancel` is sent and a further main trigger
+/// is accepted. The same holds when the skill binds a `release_action`, which starts at the fire in the place of the
+/// `cast_action` and is then the action that plays, holds the lock and is cut.
+#[test]
+fn skc_057_r_on_cuts_an_instant_skills_action_and_the_swing_starts_on_that_frame() {
+    for release in [false, true] {
+        let case = if release { "release action" } else { "cast action" };
+        let playing = if release { "skill_release" } else { "skill_long" };
+        let landing = ServerMessage::SkillEffect {
+            cast: 8,
+            skill: 1,
+            caster: Some(OWN),
+            point: None,
+            blocked: false,
+            entries: vec![SkillHit {
+                target: OTHER,
+                result: SkillHitResult::Hit,
+                hp: -9,
+                mp: 0,
+                hp_pct: 40,
+            }],
+        };
+        let mut skill = row(1)
+            .with("cast_time", 0.0)
+            .with("cast_action", "skill_long")
+            .with("flags", vec!["melee_strike"]);
+        if release {
+            skill = skill.with("release_action", "skill_release");
+        }
+        let (mut front, mut clock, log) =
+            r_cut_session(skill, vec![(2, fire(OWN, 8, 1, Some(1), 0.0)), (2, landing)]);
+        let rig = fixture_rig();
+        let clips = r_cut_clips();
+        let layers = upper_layers();
+        step_player(&mut front, &mut clock);
+        let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+        r_cut_select(&mut front, &mut clock, &mut actor);
+        front.request_cast(1, Some(OTHER));
+        for step in 0..5 {
+            animate_step(&mut front, &mut clock, &mut actor);
+            assert!(
+                locked(&front),
+                "{case}, step {step}: the action holds the cast lock"
+            );
+            assert_eq!(
+                own_overlay(&front).as_deref(),
+                Some(playing),
+                "{case}, step {step}"
+            );
+        }
+        let sent = log.messages().len();
+        press(&mut front, &mut clock, &mut actor, KeyCode::KeyR);
+        assert_swing_started(&front, &actor, &clips, case);
+        let sent = sent_since(&log, sent);
+        assert!(
+            sent.contains(&ClientMessage::AttackStart { target: OTHER }),
+            "{case}"
+        );
+        assert!(
+            !sent.contains(&ClientMessage::SkillCancel),
+            "{case}: an instant cast's request stands"
+        );
+        front.request_cast(1, Some(OTHER));
+        animate_step(&mut front, &mut clock, &mut actor);
+        assert_eq!(casts(&log).len(), 2, "{case}: a further main trigger is accepted");
+    }
+}
+
+/// T-SKC-06 (SKC-057, SKC-056, SKS-041; Q-2289, Q-2378): under `busy_through_action`, R switching auto-attack on
+/// against the monster in reach 0.3 s into a cast with a 1 s cast time, before its fire, fails the cast: on that frame
+/// the cast's action ends, the swing starts, the lock is released and `SkillCancel` goes to the server. The cast never
+/// fires, and the server's `SkillInterrupted { cancelled }` prints the failure line once.
+#[test]
+fn skc_057_r_before_the_fire_of_a_cast_with_a_cast_time_cancels_it() {
+    let skill = row(1).with("cast_time", 1.0).with("cast_action", "prepare");
+    let (mut front, mut clock, log) = r_cut_session(skill, vec![(0, start(OWN, 8, 1, Some(1), 1.0))]);
+    let rig = fixture_rig();
+    let clips = r_cut_clips();
+    let layers = upper_layers();
+    step_player(&mut front, &mut clock);
+    let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+    r_cut_select(&mut front, &mut clock, &mut actor);
+    front.request_cast(1, Some(OTHER));
+    let mut visuals = Vec::new();
+    for step in 0..6 {
+        animate_step(&mut front, &mut clock, &mut actor);
+        visuals.extend(front.take_skill_visuals());
+        assert!(locked(&front), "step {step}: the cast holds the lock");
+        assert_eq!(own_overlay(&front).as_deref(), Some("prepare"), "step {step}");
+    }
+    let sent = log.messages().len();
+    press(&mut front, &mut clock, &mut actor, KeyCode::KeyR);
+    assert_swing_started(&front, &actor, &clips, "before fire");
+    let sent = sent_since(&log, sent);
+    assert_eq!(
+        sent.iter()
+            .filter(|message| **message == ClientMessage::SkillCancel)
+            .count(),
+        1,
+        "{sent:?}"
+    );
+    for _ in 0..30 {
+        animate_step(&mut front, &mut clock, &mut actor);
+        visuals.extend(front.take_skill_visuals());
+    }
+    assert!(
+        !visuals.iter().any(|visual| matches!(visual, CastVisual::Fire(_))),
+        "the cast never fires"
+    );
+    assert_eq!(lines_reading(&front, "Fire Fixture"), 0);
+    assert_eq!(lines_reading(&front, "Casting failed"), 1);
+    assert_eq!(casts(&log).len(), 1);
+}
+
+/// Selects the monster with Z and switches auto-attack on with R, then steps past the first swing's end.
+fn r_cut_attack(front: &mut FrontRuntime, clock: &mut FrameLoop, actor: &mut [(u32, Animation<'_>); 1]) {
+    r_cut_select(front, clock, actor);
+    press(front, clock, actor, KeyCode::KeyR);
+    assert!(front.world_auto_attack());
+    // The interval's swing ends before the cast.
+    for _ in 0..12 {
+        animate_step(front, clock, actor);
+    }
+}
+
+/// T-SKC-06 (SKC-057, SKC-056, SKS-041; Q-2384, Q-2378): under `busy_through_action`, R switching auto-attack off
+/// 0.3 s into a cast with a 1 s cast time, before its fire, fails the cast as switching it on does: on that frame the
+/// cast's action ends, the figure is back in its base action, the lock is released and `SkillCancel` goes to the
+/// server. The cast never fires, and the server's `SkillInterrupted { cancelled }` prints the failure line once.
+#[test]
+fn skc_057_q_2384_r_off_before_the_fire_of_a_cast_with_a_cast_time_cancels_it() {
+    let skill = row(1).with("cast_time", 1.0).with("cast_action", "prepare");
+    let (mut front, mut clock, log) = r_cut_session(skill, vec![(0, start(OWN, 8, 1, Some(1), 1.0))]);
+    let rig = fixture_rig();
+    let clips = r_cut_clips();
+    let layers = upper_layers();
+    step_player(&mut front, &mut clock);
+    let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+    r_cut_attack(&mut front, &mut clock, &mut actor);
+    front.request_cast(1, Some(OTHER));
+    let mut visuals = Vec::new();
+    for step in 0..6 {
+        animate_step(&mut front, &mut clock, &mut actor);
+        visuals.extend(front.take_skill_visuals());
+        assert!(locked(&front), "step {step}: the cast holds the lock");
+        assert_eq!(own_overlay(&front).as_deref(), Some("prepare"), "step {step}");
+    }
+    let sent = log.messages().len();
+    press(&mut front, &mut clock, &mut actor, KeyCode::KeyR);
+    assert!(!front.world_auto_attack());
+    assert!(!locked(&front), "the lock is released on R's frame");
+    assert_eq!(own_overlay(&front), None, "the cast's action ends on R's frame");
+    assert_eq!(actor[0].1.main().clip, clips.index_of("idle").unwrap());
+    let sent = sent_since(&log, sent);
+    assert_eq!(
+        sent.iter()
+            .filter(|message| **message == ClientMessage::SkillCancel)
+            .count(),
+        1,
+        "{sent:?}"
+    );
+    for _ in 0..30 {
+        animate_step(&mut front, &mut clock, &mut actor);
+        visuals.extend(front.take_skill_visuals());
+    }
+    assert!(
+        !visuals.iter().any(|visual| matches!(visual, CastVisual::Fire(_))),
+        "the cast never fires"
+    );
+    assert_eq!(lines_reading(&front, "Fire Fixture"), 0);
+    assert_eq!(lines_reading(&front, "Casting failed"), 1);
+    assert_eq!(casts(&log).len(), 1);
+}
+
+/// T-SKC-06 (SKC-057; Q-2384): without `busy_through_action`, auto-attack commands leave a cast with a cast time alone
+/// before its fire: R switching auto-attack off, or pressed to switch it on against the monster in reach, 0.3 s into
+/// a cast with a 1 s cast time sends no `SkillCancel`; the cast keeps its lock and its action and fires at its time,
+/// and no failure line is printed.
+#[test]
+fn skc_057_q_2384_without_busy_through_action_auto_attack_leaves_a_cast_alone() {
+    for off in [true, false] {
+        let case = if off { "off" } else { "on" };
+        let skill = row(1).with("cast_time", 1.0).with("cast_action", "prepare");
+        let (mut front, mut clock, log) = r_cut_session_from(
+            "",
+            skill,
+            vec![
+                (0, start(OWN, 8, 1, Some(1), 1.0)),
+                (30, fire(OWN, 8, 1, Some(1), 0.0)),
+            ],
+        );
+        let rig = fixture_rig();
+        let clips = r_cut_clips();
+        let layers = upper_layers();
+        step_player(&mut front, &mut clock);
+        let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+        if off {
+            r_cut_attack(&mut front, &mut clock, &mut actor);
+        } else {
+            r_cut_select(&mut front, &mut clock, &mut actor);
+        }
+        front.request_cast(1, Some(OTHER));
+        for step in 0..6 {
+            animate_step(&mut front, &mut clock, &mut actor);
+            assert!(locked(&front), "{case}, step {step}: the cast holds the lock");
+        }
+        let visuals = front.take_skill_visuals();
+        assert!(
+            !visuals.iter().any(|visual| matches!(visual, CastVisual::Fire(_))),
+            "{case}: not fired yet"
+        );
+        let sent = log.messages().len();
+        press(&mut front, &mut clock, &mut actor, KeyCode::KeyR);
+        if off {
+            assert!(!front.world_auto_attack(), "{case}");
+        }
+        assert!(locked(&front), "{case}: the cast keeps its lock");
+        assert_eq!(own_overlay(&front).as_deref(), Some("prepare"), "{case}");
+        let mut fired = false;
+        for _ in 0..30 {
+            animate_step(&mut front, &mut clock, &mut actor);
+            fired |= front
+                .take_skill_visuals()
+                .iter()
+                .any(|visual| matches!(visual, CastVisual::Fire(_)));
+        }
+        assert!(fired, "{case}: the cast fires");
+        assert!(
+            !sent_since(&log, sent).contains(&ClientMessage::SkillCancel),
+            "{case}: no SkillCancel"
+        );
+        assert_eq!(lines_reading(&front, "Casting failed"), 0, "{case}");
+        assert_eq!(casts(&log).len(), 1, "{case}");
+    }
+}
+
+/// T-SKC-06 (SKC-057, SKC-050; Q-2289): under `busy_through_action`, a cast with a 0.5 s cast time and the unstretched
+/// 1 s `prepare` action stays busy after its fire while the action plays on; R switching auto-attack on against the
+/// monster in reach 0.3 s after the fire ends the action on that frame: the swing starts on the same frame and the
+/// lock is released. The fire stands: nothing is cancelled.
+#[test]
+fn skc_057_r_after_the_fire_of_a_cast_with_a_cast_time_cuts_its_action() {
+    let skill = row(1)
+        .with("cast_time", 0.5)
+        .with("cast_action", "prepare")
+        .with("stretch", false);
+    let (mut front, mut clock, log) = r_cut_session(
+        skill,
+        vec![
+            (0, start(OWN, 8, 1, Some(1), 0.5)),
+            (15, fire(OWN, 8, 1, Some(1), 0.0)),
+        ],
+    );
+    let rig = fixture_rig();
+    let clips = r_cut_clips();
+    let layers = upper_layers();
+    step_player(&mut front, &mut clock);
+    let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+    r_cut_select(&mut front, &mut clock, &mut actor);
+    front.request_cast(1, Some(OTHER));
+    animate_step(&mut front, &mut clock, &mut actor);
+    let started = front.front_time().now;
+    let mut fired = None;
+    while front.front_time().now < started + 0.75 - 1e-6 {
+        animate_step(&mut front, &mut clock, &mut actor);
+        if fired.is_none()
+            && front
+                .take_skill_visuals()
+                .iter()
+                .any(|visual| matches!(visual, CastVisual::Fire(_)))
+        {
+            fired = Some(front.front_time().now - started);
+        }
+        assert!(locked(&front), "the cast and then its action hold the lock");
+        assert_eq!(own_overlay(&front).as_deref(), Some("prepare"));
+    }
+    let fired = fired.expect("the cast fired");
+    assert!((fired - 0.5).abs() < 0.03, "fired {fired} s after the trigger");
+    let sent = log.messages().len();
+    press(&mut front, &mut clock, &mut actor, KeyCode::KeyR);
+    assert_swing_started(&front, &actor, &clips, "after fire");
+    let sent = sent_since(&log, sent);
+    assert!(sent.contains(&ClientMessage::AttackStart { target: OTHER }));
+    assert!(!sent.contains(&ClientMessage::SkillCancel), "the fire stands");
+    assert_eq!(lines_reading(&front, "Casting failed"), 0);
+}
+
+/// SKC-051, ANI-002, ANI-004, ANI-005: a cast with a 1 s cast time whose 1.5 s `prepare` clip (45 frames at 30 fps)
+/// has a 0.1 s opening blend plays at the speed factor span ÷ cast time = 1.5 from its first frame, with no blend
+/// holding it, so its last frame comes at the end of the cast time: the action plays on every frame before 1 s after
+/// the trigger and the figure is back in its base action on the first frame past it. Frames of 0.03 s, so the end
+/// falls between two frames.
+#[test]
+fn skc_051_a_stretched_cast_action_ends_at_the_end_of_the_cast_time() {
+    let script = world().on_send(request(1, 1, Some(OTHER)), [(0, start(OWN, 8, 1, Some(1), 1.0))]);
+    let (mut front, mut clock, _) = movement_session_at_step(script, &source(""), "0.03", |content| {
+        content.tables.insert(
+            "skills".into(),
+            table(
+                "skills",
+                vec![row(1).with("cast_time", 1.0).with("cast_action", "prepare")],
+            ),
+        );
+    });
+    let mut prepare = Clip::new("prepare", 100.0, 145.0);
+    prepare.blend_time = 0.1;
+    let clips = ClipTable::new(vec![Clip::new("idle", 0.0, 1.0), prepare]).unwrap();
+    let (skeleton, timeline) = fixture_rig();
+    let layers = Layers::default();
+    step_player(&mut front, &mut clock);
+    attach(&mut front, OWN, &clips);
+    let mut actor = [(
+        OWN,
+        Animation::new(&skeleton, &timeline, &clips, 0, &layers, SpeedLimits::default()).unwrap(),
+    )];
+    // The first clip after the model became ready starts without a blend (ENT-059): the frames before the trigger
+    // take it.
+    for _ in 0..4 {
+        animate_step(&mut front, &mut clock, &mut actor);
+    }
+    let index = clips.index_of("prepare").unwrap();
+    let clip = clips.get(index).unwrap();
+    let cast_time = 1.0;
+    let speed = f64::from((clip.end - clip.start) / clip.rate) / cast_time;
+    assert!((speed - 1.5).abs() < 1e-6);
+    front.request_cast(1, Some(OTHER));
+    animate_step(&mut front, &mut clock, &mut actor);
+    let started = front.front_time().now;
+    loop {
+        animate_step(&mut front, &mut clock, &mut actor);
+        let elapsed = front.front_time().now - started;
+        if elapsed < cast_time {
+            assert_eq!(
+                own_overlay(&front).as_deref(),
+                Some("prepare"),
+                "{elapsed:.2} s in"
+            );
+            assert_eq!(actor[0].1.main().clip, index, "{elapsed:.2} s in");
+            let frame = f64::from(actor[0].1.main().frame);
+            let expected = f64::from(clip.start) + elapsed * speed * f64::from(clip.rate);
+            assert!(
+                (frame - expected).abs() < 0.01,
+                "{elapsed:.2} s in: frame {frame}, at SKC-051's speed {expected}"
+            );
+        } else {
+            assert_eq!(
+                own_overlay(&front),
+                None,
+                "{elapsed:.2} s in: the action has ended"
+            );
+            assert!(
+                elapsed < cast_time + 0.03,
+                "{elapsed:.2} s in: the first frame past the cast time"
+            );
+            // ENT-051: the base action starts on the next update.
+            animate_step(&mut front, &mut clock, &mut actor);
+            assert_eq!(
+                actor[0].1.main().clip,
+                clips.index_of("idle").unwrap(),
+                "back in the base action"
+            );
+            break;
+        }
+    }
 }

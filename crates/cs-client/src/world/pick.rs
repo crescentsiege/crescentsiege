@@ -492,29 +492,11 @@ impl Rules<'_> {
     }
 
     fn hand_slot(&self, role: &str, default: u8) -> Option<u8> {
-        let Some(slots) = self.content.tables.get(items::EQUIPMENT_SLOTS) else {
-            return Some(default);
-        };
-        slots.rows().find_map(|row| match (row.key(), row.get("role")) {
-            (KeyRef::U32(id), Some(Value::Enum { name, .. })) if name == role => u8::try_from(id).ok(),
-            _ => None,
-        })
+        hand_slot(self.content, role, default)
     }
 
     fn item_rows(&self, item: u32) -> Option<ItemRows<'_>> {
-        let tables = &self.content.tables;
-        let profile = &self.content.profile;
-        let divisor = profile
-            .int(items::VARIANT_DIVISOR)
-            .and_then(|n| u32::try_from(n).ok())
-            .unwrap_or_default();
-        resolve_rows(
-            tables.get(items::ITEMS)?,
-            tables.get(items::ITEM_VARIANTS),
-            divisor,
-            profile.str(items::MISSING_VARIANT) == Some("base"),
-            item,
-        )
+        item_rows(self.content, item)
     }
 
     fn weapon(&self, store: &EntityStore) -> Option<ItemRows<'_>> {
@@ -542,41 +524,75 @@ impl Rules<'_> {
     }
 
     fn automatic_skill_attack(&self, store: &EntityStore) -> bool {
-        let Some(player) = store.own_entity() else {
+        auto_attack_row_matches(self.content, store)
+    }
+}
+
+fn hand_slot(content: &FrontContent, role: &str, default: u8) -> Option<u8> {
+    let Some(slots) = content.tables.get(items::EQUIPMENT_SLOTS) else {
+        return Some(default);
+    };
+    slots.rows().find_map(|row| match (row.key(), row.get("role")) {
+        (KeyRef::U32(id), Some(Value::Enum { name, .. })) if name == role => u8::try_from(id).ok(),
+        _ => None,
+    })
+}
+
+fn item_rows(content: &FrontContent, item: u32) -> Option<ItemRows<'_>> {
+    let tables = &content.tables;
+    let profile = &content.profile;
+    let divisor = profile
+        .int(items::VARIANT_DIVISOR)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or_default();
+    resolve_rows(
+        tables.get(items::ITEMS)?,
+        tables.get(items::ITEM_VARIANTS),
+        divisor,
+        profile.str(items::MISSING_VARIANT) == Some("base"),
+        item,
+    )
+}
+
+/// SKS-039, SKC-035 (Q-1131, Q-2385): whether a `skills.auto_attack` row matches the own player: its class is listed
+/// and the item worn in the row's `hand` (in either hand for `either`, the default) has a listed kind. While one
+/// matches, auto-attack's swings are casts of the row's skill, and a main skill pressed while busy may be queued for
+/// the next of them.
+pub(crate) fn auto_attack_row_matches(content: &FrontContent, store: &EntityStore) -> bool {
+    let Some(player) = store.own_entity() else {
+        return false;
+    };
+    let (Some(appearance), Some(ProfileValue::List(rows))) =
+        (player.player, content.profile.get("skills.auto_attack"))
+    else {
+        return false;
+    };
+    let kind = |role, default| {
+        let item = worn_item(player, hand_slot(content, role, default))?;
+        let Value::UInt(kind) = item_rows(content, item)?.base.get("kind")? else {
+            return None;
+        };
+        i64::try_from(kind).ok().map(ProfileValue::Int)
+    };
+    let right = kind("right_hand", items::DEFAULT_RIGHT_HAND);
+    let left = kind("left_hand", items::DEFAULT_LEFT_HAND);
+    rows.iter().any(|row| {
+        let ProfileValue::Record(fields) = row else {
             return false;
         };
-        let (Some(appearance), Some(ProfileValue::List(rows))) =
-            (player.player, self.content.profile.get("skills.auto_attack"))
+        let (Some(ProfileValue::List(classes)), Some(ProfileValue::List(kinds))) =
+            (fields.get("classes"), fields.get("weapon_kinds"))
         else {
             return false;
         };
-        let kind = |role, default| {
-            let item = worn_item(player, self.hand_slot(role, default))?;
-            let Value::UInt(kind) = self.item_rows(item)?.base.get("kind")? else {
-                return None;
-            };
-            i64::try_from(kind).ok().map(ProfileValue::Int)
-        };
-        let right = kind("right_hand", items::DEFAULT_RIGHT_HAND);
-        let left = kind("left_hand", items::DEFAULT_LEFT_HAND);
-        rows.iter().any(|row| {
-            let ProfileValue::Record(fields) = row else {
-                return false;
-            };
-            let (Some(ProfileValue::List(classes)), Some(ProfileValue::List(kinds))) =
-                (fields.get("classes"), fields.get("weapon_kinds"))
-            else {
-                return false;
-            };
-            let matches = |kind: &Option<_>| kind.as_ref().is_some_and(|kind| kinds.contains(kind));
-            classes.contains(&ProfileValue::Int(i64::from(appearance.class)))
-                && match fields.get("hand") {
-                    Some(ProfileValue::Str(hand)) if hand == "right" => matches(&right),
-                    Some(ProfileValue::Str(hand)) if hand == "left" => matches(&left),
-                    _ => matches(&right) || matches(&left),
-                }
-        })
-    }
+        let matches = |kind: &Option<_>| kind.as_ref().is_some_and(|kind| kinds.contains(kind));
+        classes.contains(&ProfileValue::Int(i64::from(appearance.class)))
+            && match fields.get("hand") {
+                Some(ProfileValue::Str(hand)) if hand == "right" => matches(&right),
+                Some(ProfileValue::Str(hand)) if hand == "left" => matches(&left),
+                _ => matches(&right) || matches(&left),
+            }
+    })
 }
 
 pub(crate) fn key_target(
@@ -908,6 +924,10 @@ pub(crate) struct Effects {
     pub window: Option<&'static str>,
     /// An `nqp.object.far` row's text ID and colour (NQP-011).
     pub object_far: Option<(String, u32)>,
+    /// SKC-057 (Q-2289, Q-2384): the own cast with a cast time that switching auto-attack off, or on, failed before its
+    /// fire; its aim ends
+    /// after the frame's input ([`crate::front::FrontRuntime::finish_own_cast_cancel`]).
+    pub cancelled_cast: Option<u32>,
 }
 
 pub(crate) fn aim_point(
@@ -1088,7 +1108,7 @@ impl WorldEntities {
             self.targeting.attacking = true;
             // ENT-060 (Q-2316): switching on against an attackable target cuts the playing swing.
             self.targeting.swing_cut |= attackable;
-            // SKC-035 (Q-2319): switching auto-attack on empties the skill queue.
+            // SKC-035 (Q-2319, Q-2385): switching auto-attack on empties the skill queue.
             self.skills.empty_queue();
             self.targeting.battle_music = true;
             effects.lines.push(("attack_start", Some(target)));
@@ -1174,16 +1194,33 @@ impl WorldEntities {
         }
     }
 
-    /// ENT-060 (Q-2289): auto-attack is on against the selected target and the own entity may swing at it: the
-    /// target is not a dying one kept selected (HUD-050), auto-attack is not the automatic skill's, and no lock
-    /// (a main cast among them, SKC-057) forbids attacking.
+    /// ENT-060 (Q-2289): auto-attack is on against the selected target and the own entity may swing at it:
+    /// auto-attack is not the automatic skill's, and no lock (a main cast among them, SKC-057) forbids attacking. A
+    /// dying target kept selected (HUD-050) keeps it armed, so the standing repeats run on until the loss cuts the
+    /// swing (Q-2379).
     fn own_swing_armed(&self, controls: &WorldControls, rules: &Rules<'_>) -> bool {
         self.targeting.attacking
             && !controls.attack_locked()
             && !rules.automatic_skill_attack(&self.store)
+            && (self.attack_target(rules).is_some()
+                || self
+                    .selected
+                    .and_then(|id| self.store.get(id))
+                    .is_some_and(|entity| kept_while_dying(&rules.content.profile, entity)))
+    }
+
+    /// ENT-060, INP-063 (Q-2381): a dying target kept selected (HUD-050) is not attackable, so on the frame the
+    /// interval next passes the chain ends and the playing swing is cut, and the figure goes to its stance.
+    fn dying_target_cuts_swing(&self, rules: &Rules<'_>, now: f64) -> bool {
+        self.selected
+            .and_then(|id| self.store.get(id))
+            .is_some_and(|entity| kept_while_dying(&rules.content.profile, entity))
+            && self.store.own_swing_ready(now)
             && self
-                .attack_target(rules)
-                .is_some_and(|entity| !kept_while_dying(&rules.content.profile, entity))
+                .store
+                .own_entity()
+                .and_then(|own| own.animation_layers().1)
+                .is_some_and(|(name, _)| matches!(name, "attack" | "attack_moving"))
     }
 
     fn update_attack(
@@ -1318,11 +1355,18 @@ impl WorldEntities {
             if self.targeting.attacking {
                 self.targeting.stop(&mut effects);
                 controls.stop_chase();
-                // SKC-057 (Q-2289): switching auto-attack off ends the own skill action.
-                self.end_own_skill_action(controls, profile, input.time.now);
+                // SKC-057 (Q-2289, Q-2384): switching auto-attack off ends the own skill action after its fire, and
+                // fails the own cast with a cast time before it, also an item's cast still in its request and the
+                // bow's automatic shot. Only the command sends `SkillCancel`: a movement key's step is interrupted by
+                // the server itself (`moved`, whose line SKC-056 prints, Q-2378), and a stun or a vanished target
+                // is the server's to interrupt.
+                if !self.end_own_skill_action(controls, profile, input.time.now) {
+                    effects.cancelled_cast =
+                        self.cancel_own_cast_before_fire(controls, profile, &mut effects.messages);
+                }
             } else {
-                // SKC-057 (Q-2289): switching it on against an attackable target ends the own skill action first,
-                // so its cast lock does not refuse the switch.
+                // SKC-057 (Q-2289): switching it on against an attackable target ends the own skill action first, or
+                // fails the own cast with a cast time before its fire, so its cast lock does not refuse the switch.
                 let ends_action = controls.mover.locks.casting
                     && self.attack_target(rules).is_some_and(|entity| {
                         rules.combat_target(&self.store, entity, &self.targeting.party)
@@ -1334,8 +1378,9 @@ impl WorldEntities {
                                 true,
                             )
                     });
-                if ends_action {
-                    self.end_own_skill_action(controls, profile, input.time.now);
+                if ends_action && !self.end_own_skill_action(controls, profile, input.time.now) {
+                    effects.cancelled_cast =
+                        self.cancel_own_cast_before_fire(controls, profile, &mut effects.messages);
                 }
                 self.attack(controls, rules, scene, input.time.now, &mut effects);
             }
@@ -2361,11 +2406,14 @@ impl FrontRuntime {
         }
         let attackable = entities.update_attack(controls, &rules, scene, self.time.now, &mut effects);
         // ENT-060 (Q-2289): the interval's swing, its repeats and the swings of forward, backward, click-to-move
-        // and stop commands; `auto_run` starts none. Auto-attack going off or on cuts the playing swing (Q-2316).
+        // and stop commands; `auto_run` starts none. Auto-attack going off or on cuts the playing swing (Q-2316), and
+        // so does the interval passing against a dying target (Q-2381).
+        let armed = entities.own_swing_armed(controls, &rules);
+        let dying_cut = armed && entities.dying_target_cuts_swing(&rules, self.time.now);
         let swing = OwnSwingFrame {
-            armed: entities.own_swing_armed(controls, &rules),
+            armed,
             attackable,
-            cut: entities.targeting.take_swing_cut(),
+            cut: entities.targeting.take_swing_cut() || dying_cut,
             command: result
                 .movement
                 .filter(|command| !command.auto_run)
@@ -2469,6 +2517,9 @@ impl FrontRuntime {
                 style: MessageStyle::YesNo,
                 behaviour: MessageBehaviour::None,
             });
+        }
+        if let Some(token) = effects.cancelled_cast {
+            self.finish_own_cast_cancel(token);
         }
         self.cursor.set_auto_attack(self.world_auto_attack());
         if self.ground_aim().is_some_and(|aim| aim.fixed_at.is_some()) {

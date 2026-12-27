@@ -63,6 +63,7 @@ cmd.multi_word = true
 cmd.print_colour = 0xffffff00
 cmd.tooltip_colour = 0xff80ff80
 combat.damage_lines = "attack_result"
+combat.missed_skills = true
 coords.z_sign = 1
 death.killed_by_strikes_only = true
 death.line_interval = 5.0

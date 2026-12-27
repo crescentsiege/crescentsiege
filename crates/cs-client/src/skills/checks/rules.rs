@@ -29,13 +29,15 @@ impl Context<'_> {
         Self::number_field(&self.caster_rule(name)?, field)
     }
 
-    pub(super) fn timing(&self) -> (Option<f64>, Option<f64>) {
+    /// `skill_timing`'s `cast_time`, `fire_at` and `cooldown` (SKS-034, SKS-037).
+    pub(super) fn timing(&self) -> (Option<f64>, Option<f64>, Option<f64>) {
         let Some(result) = self.caster_rule("skill_timing") else {
-            return (None, None);
+            return (None, None, None);
         };
         (
             Self::number_field(&result, "cast_time"),
             Self::number_field(&result, "fire_at"),
+            Self::number_field(&result, "cooldown"),
         )
     }
 

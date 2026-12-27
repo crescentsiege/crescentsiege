@@ -722,6 +722,347 @@ async fn nqs_104_warp_modes_stale_choices_and_reply_order() {
     }
 }
 
+/// [`services_content`] with the gate warp (42, object 8, to this zone) given `lines` in place
+/// of its `to_position` line, and the rule script `rules`.
+fn gate_warp_content(lines: &str, rules: &str) -> Content {
+    let zone = OBJECTS.replacen(
+        "name='warp.gate'\nto_zone=1\nto_position=[6.0,0.0,4.0]\n",
+        &format!("name='warp.gate'\nto_zone=1\n{lines}\n"),
+        1,
+    );
+    services_content("", STAT_SUCCESS).zone(&zone).rules(rules)
+}
+
+/// Uses object 8 and returns the `Teleport` position (if any) and the `WarpResult` that ends
+/// the warp.
+async fn use_gate(bot: &mut Bot) -> (Option<[f32; 3]>, proto::WarpResult) {
+    bot.object_use(proto::ObjectUse { event_id: 8 }).unwrap();
+    let mut teleport = None;
+    loop {
+        match next(bot).await {
+            ServerMessage::Teleport(moved) => teleport = Some(moved.position),
+            ServerMessage::WarpResult(result) => return (teleport, result),
+            _ => {}
+        }
+    }
+}
+
+/// ZON-103: a warp's arrival is `to_position` plus an offset drawn per axis in
+/// [−`spread`, `spread`]: over sixteen uses of a gate with spread 1 every arrival is within
+/// 1 m of (6, 6) on each axis, the arrivals are not all one point, and each axis has offsets
+/// on both sides.
+#[tokio::test]
+async fn zon_103_a_warps_arrivals_spread_over_both_sides_of_each_axis_within_the_spread() {
+    let _timed = Timed::start("zon_103_spread");
+    let world = World::start_with(
+        gate_warp_content("to_position=[6.0,0.0,6.0]\nspread=1.0", "return {}"),
+        |config| config.worlds[0].simulation_seed = Some(13),
+    )
+    .await;
+    let id = world.player(Seed::new("Karus").at(4.0, 4.0)).await;
+    let (mut bot, _, _) = world.join("Karus", id).await;
+    let mut offsets = Vec::new();
+    for draw in 0..16 {
+        let (teleport, result) = use_gate(&mut bot).await;
+        assert_eq!(
+            (result.id, result.code),
+            (42, WarpCode::Ok),
+            "draw {draw} after {offsets:?}: {result:?}"
+        );
+        let [x, _, z] = teleport.expect("a warp within the zone teleports");
+        offsets.push([x - 6.0, z - 6.0]);
+    }
+    for axis in 0..2 {
+        let drawn: Vec<f32> = offsets.iter().map(|offset| offset[axis]).collect();
+        assert!(drawn.iter().all(|offset| offset.abs() <= 1.0 + 1e-4), "{drawn:?}");
+        assert!(drawn.iter().any(|&offset| offset > 0.0), "{drawn:?}");
+        assert!(drawn.iter().any(|&offset| offset < 0.0), "{drawn:?}");
+    }
+    assert!(offsets.iter().any(|offset| *offset != offsets[0]), "{offsets:?}");
+    world.end().await;
+}
+
+/// WLD-102 with NQS-101/NQS-104: a warp fired from an object is refused by `warp_allowed` as a
+/// moving one is: the gate's one warp, refused `closed`, answers `WarpResult { closed }` and
+/// does not move the character.
+#[tokio::test]
+async fn wld_102_an_object_warp_refused_by_warp_allowed_answers_its_code_and_stays() {
+    let _timed = Timed::start("wld_102_object");
+    let rules = "return { warp_allowed = function(character, warp) \
+                 if warp.id == 42 then return {kind = \"closed\"} end return {kind = \"ok\"} end }";
+    let world = World::start_with(gate_warp_content("to_position=[6.0,0.0,4.0]", rules), |config| {
+        config.worlds[0].simulation_seed = Some(13);
+    })
+    .await;
+    let id = world.player(Seed::new("Karus").at(4.0, 4.0)).await;
+    let (mut bot, entity, _) = world.join("Karus", id).await;
+    let (teleport, result) = use_gate(&mut bot).await;
+    assert_eq!(
+        (teleport, result.id, result.code),
+        (None, 42, WarpCode::Closed),
+        "{result:?}"
+    );
+    let seen = zone_barrier(&mut bot, entity).await;
+    assert!(
+        !seen
+            .iter()
+            .any(|message| matches!(message, ServerMessage::Teleport(_))),
+        "{seen:?}"
+    );
+    world.end().await;
+}
+
+/// The `warp_allowed` kinds with their `WarpResult` codes and args, one per warp id from 50.
+const RULE_CODES: [(&str, WarpCode, &[&str]); 13] = [
+    ("level", WarpCode::Level, &["7"]),
+    ("level_range", WarpCode::LevelRange, &["2", "9"]),
+    ("money", WarpCode::Money, &[]),
+    ("nation", WarpCode::Nation, &[]),
+    ("war", WarpCode::War, &["not_open"]),
+    ("siege", WarpCode::Siege, &["full"]),
+    ("points", WarpCode::Points, &[]),
+    ("not_allowed", WarpCode::NotAllowed, &[]),
+    ("closed", WarpCode::Closed, &[]),
+    ("busy", WarpCode::Busy, &[]),
+    ("cooldown", WarpCode::Cooldown, &[]),
+    ("too_far", WarpCode::TooFar, &[]),
+    ("full", WarpCode::Full, &[]),
+];
+
+/// WLD-102 with NQS-104 and ZON-103: each code `warp_allowed` can return (with its args) is the
+/// `WarpResult` code and args of the warp chosen from the gate's list; a warp whose `nations`
+/// holds the character's nation is listed and fires.
+#[tokio::test]
+async fn wld_102_each_warp_allowed_code_is_the_chosen_warps_result_code() {
+    use std::fmt::Write as _;
+    let _timed = Timed::start("wld_102_codes");
+    let mut warps = String::new();
+    let mut kinds = String::new();
+    for (index, (kind, _, args)) in RULE_CODES.iter().enumerate() {
+        let id = 50 + index;
+        writeln!(
+            warps,
+            "[[warp]]\nid={id}\ntrigger={{object=8}}\nto_zone=1\nto_position=[6.0,0.0,4.0]"
+        )
+        .unwrap();
+        let args = args.iter().map(|arg| format!("\"{arg}\"")).collect::<Vec<_>>();
+        let args = if args.is_empty() {
+            String::new()
+        } else {
+            format!(", args = {{{}}}", args.join(", "))
+        };
+        writeln!(kinds, "    [{id}] = {{kind = \"{kind}\"{args}}},").unwrap();
+    }
+    warps
+        .push_str("[[warp]]\nid=64\ntrigger={object=8}\nto_zone=1\nnations=[1]\nto_position=[6.0,0.0,4.0]\n");
+    let rules = format!(
+        "local refusals = {{\n{kinds}}}\nreturn {{ warp_allowed = function(character, warp) \
+         return refusals[warp.id] or {{kind = \"ok\"}} end }}"
+    );
+    let zone = OBJECTS.replacen("[[warp]]\nid=41\n", &format!("{warps}[[warp]]\nid=41\n"), 1);
+    let content = services_content("", STAT_SUCCESS).zone(&zone).rules(&rules);
+    let world = World::start_with(content, |config| {
+        config.worlds[0].simulation_seed = Some(13);
+    })
+    .await;
+    let id = world.player(Seed::new("Karus").at(4.0, 4.0)).await;
+    let (mut bot, _, _) = world.join("Karus", id).await;
+    let offer_gate = |bot: &mut Bot| {
+        bot.object_use(proto::ObjectUse { event_id: 8 }).unwrap();
+    };
+    for (index, (kind, code, args)) in RULE_CODES.iter().enumerate() {
+        let warp = 50 + u32::try_from(index).unwrap();
+        offer_gate(&mut bot);
+        let offer = message(&mut bot, |message| match message {
+            ServerMessage::WarpList(offer) => Some(offer),
+            _ => None,
+        })
+        .await;
+        let ids: Vec<u32> = offer.entries.iter().map(|entry| entry.id).collect();
+        assert!(ids.contains(&warp) && ids.contains(&64), "{ids:?}");
+        bot.warp_choose(proto::WarpChoose {
+            token: offer.token,
+            id: warp,
+        })
+        .unwrap();
+        let result = message(&mut bot, |message| match message {
+            ServerMessage::WarpResult(result) => Some(result),
+            _ => None,
+        })
+        .await;
+        assert_eq!(
+            (result.id, result.code, result.args.clone()),
+            (
+                warp,
+                *code,
+                args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>()
+            ),
+            "{kind}"
+        );
+    }
+    offer_gate(&mut bot);
+    let offer = message(&mut bot, |message| match message {
+        ServerMessage::WarpList(offer) => Some(offer),
+        _ => None,
+    })
+    .await;
+    bot.warp_choose(proto::WarpChoose {
+        token: offer.token,
+        id: 64,
+    })
+    .unwrap();
+    let (mut teleported, mut result) = (false, None);
+    while result.is_none() {
+        match next(&mut bot).await {
+            ServerMessage::Teleport(_) => teleported = true,
+            ServerMessage::WarpResult(done) => result = Some(done),
+            _ => {}
+        }
+    }
+    let result = result.unwrap();
+    assert_eq!(
+        (teleported, result.id, result.code),
+        (true, 64, WarpCode::Ok),
+        "{result:?}"
+    );
+    world.end().await;
+}
+
+/// NQS-104 with ISV-110: a `charged` warp into another zone that is no castle's fee zone takes
+/// its price before the zone change and logs it as a `fee` row: the gate, here to zone 2 at
+/// price 10, leaves 0 of 10 money and one `fee` row of 10.
+#[tokio::test]
+async fn nqs_104_a_charged_warp_to_another_zone_takes_and_logs_its_price() {
+    let _timed = Timed::start("nqs_104_other_zone_price");
+    let work = tempfile::tempdir().unwrap();
+    let db = work.path().join("cs.db");
+    let zone = OBJECTS.replacen(
+        "name='warp.gate'\nto_zone=1\n",
+        "name='warp.gate'\nto_zone=2\nprice=10\n",
+        1,
+    );
+    let content = services_content("[warp]\nprice_mode='charged'", STAT_SUCCESS).zone(&zone);
+    let world =
+        World::start_on_file(content, |config| config.worlds[0].simulation_seed = Some(13), &db).await;
+    let id = world.player(Seed::new("Karus").at(4.0, 4.0).money(10)).await;
+    let (mut bot, _, _) = world.join("Karus", id).await;
+    bot.object_use(proto::ObjectUse { event_id: 8 }).unwrap();
+    let change = message(&mut bot, |message| match message {
+        ServerMessage::ZoneChange(change) => Some(change),
+        ServerMessage::WarpResult(result) => panic!("the warp was refused: {result:?}"),
+        _ => None,
+    })
+    .await;
+    assert_eq!(change.zone, 2);
+    bot.zone_ready(2).await.unwrap();
+    let saved = world.saved(id).await;
+    assert_eq!((saved.money, saved.zone), (0, 2));
+    let sql = rusqlite::Connection::open(&db).unwrap();
+    let logged: Vec<i64> = sql
+        .prepare("SELECT money FROM item_log WHERE kind = 'fee' ORDER BY id")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(logged, [10]);
+    world.end().await;
+}
+
+/// NQS-104 with ZON-103 (Q-2174): while a committed warp waits for its item write, another warp
+/// is refused `busy` and moves nothing; the first then completes `ok`.
+#[tokio::test]
+async fn nqs_104_a_warp_while_a_warps_write_is_pending_is_answered_busy() {
+    let _timed = Timed::start("nqs_104_pending_busy");
+    let world = services_world("[warp]\nprice_mode='shown'", STAT_SUCCESS).await;
+    let id = world.player(Seed::new("Warper").at(4.0, 4.0)).await;
+    let (mut bot, _, _) = world.join("Warper", id).await;
+    let server = world.server();
+    assert_eq!(
+        server.test_item_transfers(WORLD, 1, id, Some(true)).await,
+        Some((false, false))
+    );
+    bot.object_use(proto::ObjectUse { event_id: 3 }).unwrap();
+    timeout(WATCHDOG, async {
+        while server.test_item_transfers(WORLD, 1, id, None).await != Some((true, false)) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the warp's write did not become pending");
+    let (teleport, busy) = use_gate(&mut bot).await;
+    assert_eq!(
+        (teleport, busy.id, busy.code),
+        (None, 42, WarpCode::Busy),
+        "{busy:?}"
+    );
+    assert_eq!(
+        server.test_item_transfers(WORLD, 1, id, Some(false)).await,
+        Some((true, false))
+    );
+    let done = message(&mut bot, |message| match message {
+        ServerMessage::WarpResult(result) => Some(result),
+        _ => None,
+    })
+    .await;
+    assert_eq!((done.id, done.code), (40, WarpCode::Ok), "{done:?}");
+    world.end().await;
+}
+
+/// NQS-011 with NQS-104: a `WarpList` token lives `dialogue.timeout` s and expires at its
+/// deadline, including a choice on that tick: a choice one tick before the deadline fires, and
+/// one made on the deadline tick of a new offer is ignored.
+#[tokio::test]
+async fn nqs_011_104_a_warp_choice_on_the_deadline_tick_is_ignored() {
+    let _timed = Timed::start("nqs_011_warp_deadline");
+    let world = services_world(
+        "[warp]\nalways_list=true\nprice_mode='shown'\n[dialogue]\ntimeout=10.0",
+        STAT_SUCCESS,
+    )
+    .await;
+    let id = world
+        .player(Seed::new("Operator").gm(GmLevel::GameMaster).at(4.0, 4.0))
+        .await;
+    let (mut bot, entity, _) = world.join("Operator", id).await;
+    let hz = u64::from(world.server().config().worlds[0].tick_rate_hz);
+    let server = world.server();
+    let offer = warp_offer(&mut bot).await;
+    world.tick_zone(WORLD, 1, 10 * hz - 1).await.unwrap();
+    bot.warp_choose(proto::WarpChoose {
+        token: offer.token,
+        id: 40,
+    })
+    .unwrap();
+    let fired = message(&mut bot, |message| match message {
+        ServerMessage::WarpResult(result) => Some(result),
+        _ => None,
+    })
+    .await;
+    assert_eq!((fired.id, fired.code), (40, WarpCode::Ok), "{fired:?}");
+    let offer = warp_offer(&mut bot).await;
+    world.tick_zone(WORLD, 1, 10 * hz).await.unwrap();
+    // A fired warp's write would stay pending here, so its start shows before any reply.
+    server.test_item_transfers(WORLD, 1, id, Some(true)).await;
+    bot.warp_choose(proto::WarpChoose {
+        token: offer.token,
+        id: 40,
+    })
+    .unwrap();
+    let seen = zone_barrier(&mut bot, entity).await;
+    assert!(
+        !seen
+            .iter()
+            .any(|message| matches!(message, ServerMessage::WarpResult(_))),
+        "{seen:?}"
+    );
+    assert_eq!(
+        server.test_item_transfers(WORLD, 1, id, Some(false)).await,
+        Some((false, false)),
+        "the choice on the deadline tick started a warp"
+    );
+    world.end().await;
+}
+
 async fn warp_offer(bot: &mut Bot) -> proto::WarpList {
     bot.object_use(proto::ObjectUse { event_id: 3 }).unwrap();
     message(bot, |message| match message {

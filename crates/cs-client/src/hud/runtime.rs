@@ -129,6 +129,25 @@ impl FrontRuntime {
         self.refresh_item_info(None);
     }
 
+    /// TST-051A item 4 (dev, a played sequence's event line, Q-2386): from now on the HUD keeps each own blow's
+    /// result ([`crate::hud::OwnBlow`]); [`Self::take_own_blows`] takes them.
+    #[cfg(feature = "dev")]
+    pub(crate) fn trace_own_blows(&mut self) {
+        if let Some(hud) = &mut self.hud {
+            hud.own_blows.get_or_insert_with(Vec::new);
+        }
+    }
+
+    /// TST-051A item 4 (dev): the own blows the HUD took since the last call, in order.
+    #[cfg(feature = "dev")]
+    pub(crate) fn take_own_blows(&mut self) -> Vec<crate::hud::OwnBlow> {
+        self.hud
+            .as_mut()
+            .and_then(|hud| hud.own_blows.as_mut())
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
     pub(in crate::front) fn observe_hud(&mut self, message: &ServerMessage, previous_level: Option<u16>) {
         if let ServerMessage::EnterWorld { character, zone, .. } = message {
             self.hud = Some(Box::new(Hud::new(

@@ -1741,6 +1741,83 @@ fn t_ent_07_q_2289_movement_commands_start_moving_and_stopping_swings_but_not_du
     assert_eq!(frame(&mut store, 102, Mode::Run, casting), None);
 }
 
+/// T-ENT-07 (ENT-060, Q-2289): auto-attack on, forward pressed during the interval's swing and released two frames
+/// later. The stop's `attack` plays once, though the interval passes while it plays, and the figure stands in the
+/// stance until the interval has next passed; the swing that starts then is the interval's and repeats without a gap.
+#[test]
+fn t_ent_07_q_2289_the_stop_swing_plays_once_and_the_next_interval_swing_repeats() {
+    use super::strike::{OwnSwingChain, OwnSwingFrame, SwingCommand};
+
+    let fixture = Fixture::new();
+    // The interval is the clip's length: it passes at 1 s, while the stop's swing (from 0.375 s) plays.
+    let mut store = swinging_store(&fixture, 1.0);
+    let mut runtime = fixture.runtime();
+    let mut chain = OwnSwingChain::default();
+    let command = |changed| OwnSwingFrame {
+        command: Some(SwingCommand { changed }),
+        ..ARMED
+    };
+    let mut shown = Vec::new();
+    let mut repeating = Vec::new();
+    for n in 0..=64 {
+        let (mode, swing) = match n {
+            4 => (Mode::Run, command(true)),
+            5 => (Mode::Run, command(false)),
+            6 => (Mode::Stopped, command(true)),
+            _ => (Mode::Stopped, ARMED),
+        };
+        let now = sixteenths(n);
+        store.place_own(Vec3::ZERO, 0.0, mode, 1.0);
+        store.update_own_swing(now, &mut chain, swing);
+        repeating.push(chain.repeating());
+        store.animate(1, &mut runtime, now, 1.0 / 16.0).unwrap();
+        shown.push(own_swing(&store));
+    }
+    let (name, upper, first) = shown[0].clone().unwrap();
+    assert_eq!((name.as_str(), upper), ("attack", false), "the interval's swing");
+    let (name, upper, moving) = shown[5].clone().unwrap();
+    assert_eq!((name.as_str(), upper), ("attack_moving", true), "{shown:?}");
+    assert_ne!(moving, first);
+    let (name, upper, stop) = shown[6].clone().unwrap();
+    assert_eq!((name.as_str(), upper), ("attack", false), "the stop's swing");
+    assert_ne!(stop, moving);
+    let played = shown[6..]
+        .iter()
+        .take_while(|swing| swing.as_ref().map(|swing| swing.2) == Some(stop))
+        .count();
+    assert!(
+        (14..=17).contains(&played),
+        "the stop's swing plays once: {shown:?}"
+    );
+    let ended = 6 + played;
+    assert!(ended < 32, "{shown:?}");
+    assert!(
+        shown[ended..32].iter().all(Option::is_none),
+        "it does not repeat, though the interval passed while it played: the stance until 2 s: {:?}",
+        &shown[ended..32]
+    );
+    assert!(
+        !repeating[6..32].iter().any(|&repeating| repeating),
+        "no chain holds it: {repeating:?}"
+    );
+    let (name, upper, next) = shown[32].clone().unwrap();
+    assert_eq!(
+        (name.as_str(), upper),
+        ("attack", false),
+        "the interval's swing at 2 s"
+    );
+    assert_ne!(next, stop);
+    assert!(
+        shown[32..].iter().all(Option::is_some),
+        "it repeats without a gap: {:?}",
+        &shown[32..]
+    );
+    let mut serials: Vec<_> = shown[32..].iter().flatten().map(|swing| swing.2).collect();
+    serials.dedup();
+    assert!(serials.len() >= 2, "it repeats: {serials:?}");
+    assert!(repeating[32..].iter().all(|&repeating| repeating));
+}
+
 /// ENT-060 (Q-2289): the repeats go on while the target is not attackable between intervals, and end when it is
 /// not attackable as the interval passes, or when the swings are no longer armed; without a cut (Q-2316) the swing
 /// playing then plays out.

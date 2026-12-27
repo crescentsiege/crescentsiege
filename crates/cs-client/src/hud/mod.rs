@@ -83,6 +83,58 @@ pub struct Line {
     pub colour: u32,
 }
 
+/// TST-051A item 4 (Q-2386): an own blow's result as the HUD took it: an own `AttackResult`, or an entry of an own
+/// cast's `SkillEffect` as it lands (SKC-054). The played-sequence runner reads its `miss` events from these, since
+/// a blow that did nothing may print no line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnBlow {
+    /// The result was `miss`.
+    pub missed: bool,
+    /// The hit points the target lost: the strike's damage, or the entry's hp loss (0 for none or a gain).
+    pub lost: u32,
+    /// A blow meant to take hp: every own strike, and the entries, on an entity other than the caster, of a cast of a
+    /// skill whose effects take hp as it lands ([`crate::skills::cast::takes_hp`]). Other entries (a status that took
+    /// hold, a heal, a buff) are no blow.
+    pub damaging: bool,
+    /// The HUD printed a line for it (HUD-090: a missed or a damage line), which the runner reads as its event.
+    pub printed: bool,
+}
+
+impl OwnBlow {
+    /// The blow of `message` when it is an `AttackResult` by `own`; `printed` is whether its line was printed.
+    pub(crate) fn strike(message: &ServerMessage, own: Option<EntityId>, printed: bool) -> Option<Self> {
+        match message {
+            ServerMessage::AttackResult {
+                attacker,
+                result,
+                damage,
+                ..
+            } if Some(*attacker) == own => Some(Self {
+                missed: *result == crate::session::messages::AttackOutcome::Miss,
+                lost: *damage,
+                damaging: true,
+                printed,
+            }),
+            _ => None,
+        }
+    }
+
+    /// The blow of an entry of a cast by `own`, of a skill whose effects take hp when `damaging` (SKC-054).
+    pub(crate) fn entry(
+        hit: &crate::session::messages::SkillHit,
+        own: Option<EntityId>,
+        damaging: bool,
+        printed: bool,
+    ) -> Self {
+        Self {
+            missed: hit.result == crate::session::messages::SkillHitResult::Miss,
+            lost: hit.hp.min(0).unsigned_abs(),
+            damaging: damaging && own != Some(hit.target),
+            printed,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum LineRoute {
     System,
@@ -220,6 +272,19 @@ fn npc_template_name(npcs: Option<&Table>, template: u32) -> Option<&str> {
     }
 }
 
+/// SKC-054, HUD-090: the line an own cast's entry prints: `hud.combat.missed` for a `miss` entry unless
+/// `hud.combat.missed_skills` is false (Q-2387), `hud.target.damaged` for an hp loss while the damage lines come from
+/// the results (`hud.combat.damage_lines` = `attack_result`), else none.
+fn skill_hit_string(settings: &HudSettings, hit: &crate::session::messages::SkillHit) -> Option<HudString> {
+    if hit.result == crate::session::messages::SkillHitResult::Miss {
+        settings.combat_missed_skills.then_some(HudString::Missed)
+    } else if hit.hp < 0 && settings.combat_damage_lines == hud::DamageLines::AttackResult {
+        Some(HudString::TargetDamaged)
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Alert {
     Attacked,
@@ -281,6 +346,9 @@ pub struct Hud {
     pub(crate) confirmation: Option<Confirmation>,
     /// HUD-150 (Q-1910, Q-1911): `hud.minimap.start_visible`, until this HUD's first [Self::enter] (world entry).
     start_minimap: bool,
+    /// TST-051A item 4 (Q-2386): the own blows taken since the runner last took them, while it traces them (`None`
+    /// otherwise, so nothing is kept in play).
+    pub(crate) own_blows: Option<Vec<OwnBlow>>,
 }
 
 impl Hud {
@@ -356,6 +424,7 @@ impl Hud {
             zone,
             confirmation: None,
             start_minimap,
+            own_blows: None,
         }
     }
 
@@ -618,30 +687,31 @@ impl Hud {
         entities: &EntityStore,
         npcs: Option<&Table>,
         entries: &[crate::session::messages::SkillHit],
-        now: f64,
+        (damaging, now): (bool, f64),
     ) {
         self.chat.set_time(now);
+        let own = entities.own();
         for hit in entries {
             let name = entities
                 .get(hit.target)
                 .map(|entity| text.entity_name(entity, npcs));
             let name = ("name", Value::Text(name.as_deref().unwrap_or_default()));
-            let line = if hit.result == crate::session::messages::SkillHitResult::Miss {
-                Some(Line {
+            let line = skill_hit_string(&self.settings, hit).map(|string| match string {
+                HudString::Missed => Line {
                     text: text.hud(HudString::Missed, &[name]),
                     colour: u32::MAX,
-                })
-            } else if hit.hp < 0 && self.settings.combat_damage_lines == hud::DamageLines::AttackResult {
-                Some(Line {
+                },
+                _ => Line {
                     text: text.hud(
                         HudString::TargetDamaged,
                         &[name, ("amount", Value::UInt(hit.hp.unsigned_abs().into()))],
                     ),
                     colour: self.settings.target_damaged_colour,
-                })
-            } else {
-                None
-            };
+                },
+            });
+            if let Some(blows) = &mut self.own_blows {
+                blows.push(OwnBlow::entry(hit, own, damaging, line.is_some()));
+            }
             if let Some(line) = line {
                 self.information(ui, text, line);
             }
@@ -670,7 +740,14 @@ impl Hud {
             previous_hp: self.hp.current,
             now,
         };
-        if let Some(line) = self.combat.observe(combat, message, &mut self.events) {
+        let line = self.combat.observe(combat, message, &mut self.events);
+        // TST-051A item 4 (Q-2386): an own strike's result, with whether it printed a line.
+        if let Some(blows) = &mut self.own_blows
+            && let Some(blow) = OwnBlow::strike(message, entities.own(), line.is_some())
+        {
+            blows.push(blow);
+        }
+        if let Some(line) = line {
             self.information(ui, text, line);
         }
         let frame = WorldTextContext {
@@ -1771,5 +1848,35 @@ mod tests {
         }
         assert_eq!(text.template_named("", 2, Some(&npcs)), "");
         assert_eq!(text.template_named("", 1, None), "");
+    }
+
+    /// SKC-054, HUD-090 (Q-2387): an own cast's `miss` entry prints `hud.combat.missed` while
+    /// `hud.combat.missed_skills` is true (its default) and nothing when it is false; an entry that lost hp prints its
+    /// damage line either way.
+    #[test]
+    fn skc_054_hud_090_q_2387_a_missed_entry_prints_its_line_only_with_missed_skills() {
+        use crate::session::messages::{SkillHit, SkillHitResult};
+        let entry = |result, hp| SkillHit {
+            target: 7,
+            result,
+            hp,
+            mp: 0,
+            hp_pct: 50,
+        };
+        let miss = entry(SkillHitResult::Miss, 0);
+        let damage = entry(SkillHitResult::Hit, -12);
+        let mut settings = HudSettings::default();
+        assert!(settings.combat_missed_skills, "the key's default is true");
+        assert_eq!(skill_hit_string(&settings, &miss), Some(HudString::Missed));
+        assert_eq!(
+            skill_hit_string(&settings, &damage),
+            Some(HudString::TargetDamaged)
+        );
+        settings.combat_missed_skills = false;
+        assert_eq!(skill_hit_string(&settings, &miss), None);
+        assert_eq!(
+            skill_hit_string(&settings, &damage),
+            Some(HudString::TargetDamaged)
+        );
     }
 }

@@ -22,6 +22,9 @@ pub(super) struct Flight {
     pub(super) character: Option<CharId>,
     pub(super) session: Option<ZoneSession>,
     pub(super) cooldown: Option<CooldownKey>,
+    /// The `mp` cost left to take at landing, once an effect of the cast took hold on its
+    /// target (SKS-110 `skill_cost.on_effect`, Q-2375); 0 when it was taken at fire.
+    pub(super) mp_on_effect: u32,
 }
 
 impl Flight {
@@ -62,6 +65,7 @@ impl Flight {
             character: player.map(|player| player.character.id),
             session: player.map(|player| player.session.clone()),
             cooldown,
+            mp_on_effect: 0,
         }
     }
 }

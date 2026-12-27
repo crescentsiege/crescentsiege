@@ -175,16 +175,17 @@ fn within(events: &[Event], window: [f64; 2], windows: &[[f64; 2]], steps: &[f64
 }
 
 /// A swing: an `action_start` that names its clip, with its damage or miss lines and its `action_end` (the events up
-/// to the next `action_start`).
+/// to the next `action_start`), by their indexes in the line.
 struct Swing {
     clip: Option<String>,
     members: Vec<usize>,
 }
 
-fn swings(events: &[Event]) -> Vec<Swing> {
+/// The swings of `events`, each event with its index in the line, in the line's order.
+fn swings<'a>(events: impl IntoIterator<Item = (usize, &'a Event)>) -> Vec<Swing> {
     let mut swings: Vec<Swing> = Vec::new();
     let mut open = false;
-    for (index, event) in events.iter().enumerate() {
+    for (index, event) in events {
         match event.kind.as_str() {
             "action_start" => {
                 open = event.clip.is_some();
@@ -270,56 +271,190 @@ fn earliest(difference: &Difference) -> f64 {
         .fold(f64::INFINITY, f64::min)
 }
 
-/// TST-051A item 7 (Q-2369): the CS joins of `ours` that the reference run `theirs` lacks, as the indexes of their two
-/// events. A join (its `action_end` and the `action_start` on its frame, both marked `join`) is met by a reference
-/// `action_end` followed by an `action_start` that are near it: the end within [`OTHER_LIMIT`] of the join end's span
-/// (its frame to `until`), the start within it of the join's start or up to [`START_LATENESS`] more after it. Each
-/// reference pair meets one join, first with first.
-fn unmet_joins(ours: &[(usize, &Event)], theirs: &[(usize, &Event)]) -> BTreeSet<usize> {
-    let joins: Vec<[(usize, &Event); 2]> = ours
+/// The kinds of an action's end and start, a join's two events (TST-051A item 7).
+const ACTIONS: [&str; 2] = ["action_end", "action_start"];
+
+/// The entries of `entries` of `kind`, in the line's order.
+fn of_kind<'a>(entries: &[(usize, &'a Event)], kind: &str) -> Entries<'a> {
+    entries
         .iter()
-        .filter(|(_, event)| event.join && event.kind == "action_end")
-        .filter_map(|&end| {
-            ours.iter()
-                .find(|(_, start)| {
-                    start.join && start.kind == "action_start" && (start.t - end.1.t).abs() < 1e-9
-                })
-                .map(|&start| [end, start])
-        })
-        .collect();
-    let actions: Vec<&Event> = theirs
-        .iter()
-        .map(|&(_, event)| event)
-        .filter(|event| matches!(event.kind.as_str(), "action_end" | "action_start"))
-        .collect();
-    let pairs: Vec<[&Event; 2]> = actions
-        .windows(2)
-        .filter_map(|pair| match pair {
-            [end, start] if end.kind == "action_end" && start.kind == "action_start" => Some([*end, *start]),
-            _ => None,
-        })
-        .collect();
-    let limit = OTHER_LIMIT + ROUNDING;
-    let near = |[(_, end), (_, start)]: &[(usize, &Event); 2], [their_end, their_start]: &[&Event; 2]| {
-        let until = end.until.unwrap_or(end.t).max(end.t);
-        end.t - limit <= their_end.t
-            && their_end.t <= until + limit
-            && start.t - limit <= their_start.t
-            && their_start.t <= start.t + START_LATENESS + limit
-    };
-    let mut used = vec![false; pairs.len()];
-    let mut unmet = BTreeSet::new();
-    for join in &joins {
-        let met = pairs
+        .copied()
+        .filter(|(_, event)| event.kind == kind)
+        .collect()
+}
+
+/// TST-051A item 7 (Q-2392): one way through CS's ends and starts while the joins left over are chosen: its pairs
+/// outside their limits, the time they lie outside them, the joins it leaves out (by their order in the line), and
+/// the pairs caused by input it has made (CS's time, then the reference run's), which later events are measured from.
+#[derive(Clone, Debug, Default)]
+struct Path {
+    outside: usize,
+    off: f64,
+    dropped: Vec<usize>,
+    inputs: Vec<(f64, f64)>,
+}
+
+impl Path {
+    /// Fewer pairs outside their limits than `other`, or as many and less time outside them.
+    fn better(&self, other: &Self) -> bool {
+        self.outside < other.outside || (self.outside == other.outside && self.off < other.off)
+    }
+}
+
+/// Puts `path` at `at` of `paths` unless the one there pairs as well: of equals, the first offered stays.
+fn offer(paths: &mut [Option<Path>], at: usize, path: Path) {
+    if let Some(slot) = paths.get_mut(at)
+        && slot.as_ref().is_none_or(|known| path.better(known))
+    {
+        *slot = Some(path);
+    }
+}
+
+/// TST-051A item 7 (Q-2392): the CS joins of `ours` left over once CS's ends and starts are paired with the reference
+/// run `theirs`'s like any other end and start (items 2 and 3), as the indexes of their two events. Only these are
+/// dropped from the take's comparison and its item 6 counts; a join is never dropped before the pairing. A join is CS's
+/// `action_end` and the `action_start` on its frame, both marked `join`, and a take shows some joins and not others.
+///
+/// Where CS has `n` more ends and `n` more starts than the take, `n` joins are left over: those whose leaving out lets
+/// the rest pair, first with first within the kind (item 4), with the fewest pairs outside their limits and then the
+/// least time outside them; of equals, the later joins are the ones left over (the reading of item 7 the comparison
+/// takes, Q-2392: item 7 says which joins are dropped, not how to choose among them). A join is left over whole, its
+/// end and start together. A pair is measured as the comparison measures it ([`Measure::of`]: from its step's key in
+/// `steps`, else from the last pair caused by input before it, of any kind, or the window start `from`). None is left
+/// over where the take has as many ends or as many starts as CS, or more, so a reference end and start with no CS join
+/// near them stay a difference; where leaving out joins cannot make both counts CS's, as many are left over as the
+/// smaller excess allows. The swings are matched by their clips only after this (TST-051), so the choice reads times
+/// alone.
+fn leftover_joins(
+    run: usize,
+    ours: &[(usize, &Event)],
+    theirs: &[(usize, &Event)],
+    from: f64,
+    steps: &[f64],
+) -> BTreeSet<usize> {
+    /// A step of the walk through CS's action events in time order: an end or a start by its kind (its index in
+    /// [`ACTIONS`]) and its place among CS's events of the kind, or a join by its order.
+    enum Item {
+        One(usize, usize),
+        Join(usize),
+    }
+    let cs = ACTIONS.map(|kind| of_kind(ours, kind));
+    let reference = ACTIONS.map(|kind| of_kind(theirs, kind));
+    let [cs_ends, cs_starts] = &cs;
+    // Each join by the places of its end among CS's ends and of its start among its starts.
+    let mut joins: Vec<[usize; 2]> = Vec::new();
+    for (end, (_, event)) in cs_ends.iter().enumerate().filter(|(_, (_, event))| event.join) {
+        if let Some(start) = cs_starts
             .iter()
-            .zip(used.iter_mut())
-            .find(|(pair, used)| !**used && near(join, pair));
-        match met {
-            Some((_, used)) => *used = true,
-            None => unmet.extend(join.iter().map(|&(index, _)| index)),
+            .position(|(_, start)| start.join && (start.t - event.t).abs() < 1e-9)
+            && !joins.iter().any(|&[_, known]| known == start)
+        {
+            joins.push([end, start]);
         }
     }
-    unmet
+    let more = |kind: usize| {
+        let counted = cs.get(kind).map_or(0, Vec::len);
+        counted.saturating_sub(reference.get(kind).map_or(0, Vec::len))
+    };
+    let left_over = more(0).min(more(1)).min(joins.len());
+    if left_over == 0 {
+        return BTreeSet::new();
+    }
+    let mut items: Vec<(f64, Item)> = Vec::new();
+    for (kind, entries) in cs.iter().enumerate() {
+        for (place, (_, event)) in entries.iter().enumerate() {
+            match joins.iter().position(|join| join.get(kind) == Some(&place)) {
+                Some(join) if kind == 0 => items.push((event.t, Item::Join(join))),
+                Some(_) => {}
+                None => items.push((event.t, Item::One(kind, place))),
+            }
+        }
+    }
+    // A stable sort: of one time, the ends come first.
+    items.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // The pairs caused by input of the other kinds, which leaving out a join does not change.
+    let mut inputs: Vec<(f64, f64)> = Vec::new();
+    for (pairing, [cs_side, reference_side]) in &by_pairing(ours, theirs) {
+        if ACTIONS.contains(&pairing.kind) || cs_side.len() != reference_side.len() {
+            continue;
+        }
+        inputs.extend(
+            cs_side
+                .iter()
+                .zip(reference_side)
+                .filter(|(_, (_, theirs))| theirs.step.is_some())
+                .map(|((_, ours), (_, theirs))| (ours.t, theirs.t)),
+        );
+    }
+    // CS's event of `kind` at `place`, paired with the take's at that place less the joins `path` left out before it.
+    let pair = |path: &mut Path, kind: usize, place: usize| {
+        let ours = cs.get(kind).and_then(|entries| entries.get(place));
+        let theirs = place
+            .checked_sub(path.dropped.len())
+            .and_then(|place| reference.get(kind).and_then(|entries| entries.get(place)));
+        let (Some(&(_, ours)), Some(&(_, theirs))) = (ours, theirs) else {
+            path.outside += 1;
+            return;
+        };
+        let anchor = inputs
+            .iter()
+            .chain(&path.inputs)
+            .filter(|&&(cs_t, reference_t)| {
+                // Before the pair in the comparison's order (CS's time, then the take's), and not after it in the take.
+                let before = cs_t < ours.t || (cs_t == ours.t && reference_t < theirs.t);
+                before && reference_t <= theirs.t + 1e-9
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)))
+            .map(|&(cs_t, reference_t)| (cs_t, reference_t, String::new()));
+        let measure = Measure::of(run, (ours, theirs), anchor.as_ref(), from, steps);
+        let off = measure.off();
+        path.outside += usize::from(off > measure.base + ROUNDING);
+        path.off += off;
+        if theirs.step.is_some() {
+            path.inputs.push((ours.t, theirs.t));
+        }
+    };
+    // The best way through by the number of joins left out so far.
+    let mut paths: Vec<Option<Path>> = vec![None; left_over + 1];
+    offer(&mut paths, 0, Path::default());
+    for (_, item) in &items {
+        match *item {
+            Item::One(kind, place) => {
+                for path in paths.iter_mut().flatten() {
+                    pair(path, kind, place);
+                }
+            }
+            Item::Join(join) => {
+                let Some(&[end, start]) = joins.get(join) else {
+                    continue;
+                };
+                let mut next: Vec<Option<Path>> = vec![None; left_over + 1];
+                for (dropped, path) in paths.iter().enumerate() {
+                    let Some(path) = path else { continue };
+                    if dropped < left_over {
+                        let mut left = path.clone();
+                        left.dropped.push(join);
+                        offer(&mut next, dropped + 1, left);
+                    }
+                    let mut kept = path.clone();
+                    pair(&mut kept, 0, end);
+                    pair(&mut kept, 1, start);
+                    offer(&mut next, dropped, kept);
+                }
+                paths = next;
+            }
+        }
+    }
+    let Some(path) = paths.into_iter().nth(left_over).flatten() else {
+        return BTreeSet::new();
+    };
+    path.dropped
+        .iter()
+        .filter_map(|&join| joins.get(join))
+        .flat_map(|&[end, start]| [cs_ends.get(end), cs_starts.get(start)])
+        .flatten()
+        .map(|&(index, _)| index)
+        .collect()
 }
 
 /// One reference run's measure of a CS event matched to it.
@@ -503,55 +638,49 @@ pub fn compare_delayed(
         .iter()
         .map(|run| within(&run.events, window, windows, steps))
         .collect();
-    let cs_swings = swings(&cs);
-    let run_swings: Vec<Vec<Swing>> = runs.iter().map(|run| swings(run)).collect();
-    // A swing is compared with a reference run only when the run's same swing plays the same clip; a side that does not
-    // know its clip compares with every run.
-    let eligible = |run: usize, swing: usize| {
-        let ours = cs_swings.get(swing).and_then(|swing| swing.clip.as_deref());
-        let theirs = run_swings
-            .get(run)
-            .and_then(|swings| swings.get(swing))
-            .and_then(|swing| swing.clip.as_deref());
-        match (ours, theirs) {
-            (Some(ours), Some(theirs)) => ours == theirs,
-            _ => true,
-        }
-    };
-    let mut uncovered = BTreeSet::new();
-    for (index, swing) in cs_swings.iter().enumerate() {
-        if !runs.is_empty() && (0..runs.len()).all(|run| !eligible(run, index)) {
-            uncovered.extend(swing.members.iter().copied());
-        }
-    }
+    let cs_swings = swings(cs.iter().enumerate());
     let mut takes: Vec<Take> = Vec::new();
-    for (run, (events, swings)) in runs.iter().zip(&run_swings).enumerate() {
-        let mut dropped_cs = uncovered.clone();
-        let mut dropped_reference = BTreeSet::new();
-        for (index, swing) in cs_swings.iter().enumerate() {
-            if !eligible(run, index) {
-                dropped_cs.extend(swing.members.iter().copied());
-                if let Some(theirs) = swings.get(index) {
-                    dropped_reference.extend(theirs.members.iter().copied());
-                }
-            }
-        }
-        let ours: Vec<(usize, &Event)> = cs
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| !dropped_cs.contains(index))
-            .collect();
-        let theirs: Vec<(usize, &Event)> = events
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| !dropped_reference.contains(index))
-            .collect();
-        // TST-051A item 7 (Q-2369): a CS join the take's line lacks is no difference, and is left out of its counts.
-        let unmet = unmet_joins(&ours, &theirs);
+    // By run: CS's events left out as a swing's whose clip the run's same swing does not play, and the joins left over.
+    let mut unmatched: Vec<BTreeSet<usize>> = Vec::new();
+    let mut left_out: Vec<BTreeSet<usize>> = Vec::new();
+    for (run, events) in runs.iter().enumerate() {
+        let ours: Vec<(usize, &Event)> = cs.iter().enumerate().collect();
+        let theirs: Vec<(usize, &Event)> = events.iter().enumerate().collect();
+        // TST-051A item 7 (Q-2369, Q-2392): CS's joins are first paired with the take's ends and starts like any other
+        // end and start; only the ones left over are no difference, and they are left out of its comparison and item 6
+        // counts, so a paired join counts as an end and a start.
+        let left_over = leftover_joins(run, &ours, &theirs, window[0], steps);
         let ours: Vec<(usize, &Event)> = ours
             .into_iter()
-            .filter(|(index, _)| !unmet.contains(index))
+            .filter(|(index, _)| !left_over.contains(index))
             .collect();
+        // TST-051 (Q-2392): only then are the swings matched by their order, so a join the take does not show (its two
+        // swings are one once it is out) moves the clip match of no later swing. A swing is compared with the run only
+        // when the run's swing of its order plays its clip; a side that does not know its clip compares with every run.
+        let their_swings = swings(theirs.iter().copied());
+        let mut dropped_cs = BTreeSet::new();
+        let mut dropped_reference = BTreeSet::new();
+        for (index, swing) in swings(ours.iter().copied()).iter().enumerate() {
+            let Some(theirs) = their_swings.get(index) else {
+                continue;
+            };
+            if let (Some(clip), Some(their_clip)) = (&swing.clip, &theirs.clip)
+                && clip != their_clip
+            {
+                dropped_cs.extend(swing.members.iter().copied());
+                dropped_reference.extend(theirs.members.iter().copied());
+            }
+        }
+        let ours: Vec<(usize, &Event)> = ours
+            .into_iter()
+            .filter(|(index, _)| !dropped_cs.contains(index))
+            .collect();
+        let theirs: Vec<(usize, &Event)> = theirs
+            .into_iter()
+            .filter(|(index, _)| !dropped_reference.contains(index))
+            .collect();
+        unmatched.push(dropped_cs);
+        left_out.push(left_over);
         let groups = by_pairing(&ours, &theirs);
         // TST-051A item 4 (Q-2363): within each pairing, first with first, and only where both sides have it as many
         // times: an event is never paired across a missing or an extra one.
@@ -627,6 +756,17 @@ pub fn compare_delayed(
         }
         takes.push(take);
     }
+    // A CS event is not covered where every run leaves it out, as a swing's whose clip the run's same swing does not
+    // play or as a join left over, and one run as the former.
+    let uncovered: BTreeSet<usize> = (0..cs.len())
+        .filter(|index| {
+            unmatched.iter().any(|unmatched| unmatched.contains(index))
+                && unmatched
+                    .iter()
+                    .zip(&left_out)
+                    .all(|(unmatched, left_out)| unmatched.contains(index) || left_out.contains(index))
+        })
+        .collect();
     // TST-051A item 6 (Q-2368): CS is like one take as a whole: it is compared with the takes whose count of every kind
     // is its own, by their times; when none is, with the nearest, whose differences fail the row.
     let matching: Vec<usize> = (0..takes.len())
@@ -1595,5 +1735,170 @@ mod tests {
             }
         }
         assert_eq!(outcome(&cs, &[take(2.1)]).status, Status::Fail);
+    }
+
+    /// TST-051A item 7 (Q-2392): CS's line of two standing swings joined at 1.9 s, its blend 0.1 s long.
+    fn one_join() -> Vec<Event> {
+        vec![
+            Event::new(1.0, "attack_on").with_step(0),
+            Event::new(1.0, "action_start").with_step(0).with_clip("a"),
+            Event::new(1.9, "action_end").with_until(2.0).joined(),
+            Event::new(1.9, "action_start").with_clip("a").joined(),
+            Event::new(2.8, "action_end").with_until(2.9),
+        ]
+    }
+
+    /// A take of those swings whose first start shows 0.15 s late, with an end 0.16 s after each of `joins` and a
+    /// start 3 frames after that end.
+    fn late_take(joins: &[f64]) -> Run {
+        let mut events = vec![
+            Event::new(1.0, "attack_on").with_step(0),
+            Event::new(1.15, "action_start").with_step(0).with_clip("a"),
+            Event::new(2.98, "action_end"),
+        ];
+        for &at in joins {
+            events.push(Event::new(at + 0.16, "action_end"));
+            events.push(Event::new(at + 0.26, "action_start").with_clip("a"));
+        }
+        run(events)
+    }
+
+    /// TST-051A item 7 (Q-2392): a CS join is paired with the take's end and start like any other end and start (items
+    /// 2 and 3) before any join is dropped. Measured from the late first start, as the pairing measures them, the
+    /// take's end and start lie in the join's spans, though on one clock its start comes 0.26 s after the join's frame:
+    /// the join is kept, and the counts are the take's.
+    #[test]
+    fn tst_051a_q_2392_a_join_is_paired_before_any_join_is_dropped() {
+        let result = outcome(&one_join(), &[late_take(&[1.9])]);
+        assert_eq!(result.status, Status::Pass, "{result:?}");
+        assert!(result.differences.is_empty(), "{result:?}");
+        assert_eq!((result.compared, result.nearest), (5, None));
+    }
+
+    /// TST-051A item 7: CS's line of four standing swings of one clip, joined at `joins`.
+    fn swings_joined_at(joins: &[f64]) -> Vec<Event> {
+        let mut events = vec![
+            Event::new(1.0, "attack_on").with_step(0),
+            Event::new(1.0, "action_start").with_step(0).with_clip("a"),
+            Event::new(4.6, "action_end").with_until(4.75),
+        ];
+        for &at in joins {
+            events.push(Event::new(at, "action_end").with_until(at + 0.1).joined());
+            events.push(Event::new(at, "action_start").with_clip("a").joined());
+        }
+        events
+    }
+
+    /// A take of those swings that shows the joins at `joins`, each an end 0.05 s after it and a start 0.1 s after it.
+    fn showing(joins: &[f64]) -> Run {
+        let mut events = vec![
+            Event::new(1.0, "attack_on").with_step(0),
+            Event::new(1.03, "action_start").with_step(0).with_clip("a"),
+            Event::new(4.65, "action_end"),
+        ];
+        for &at in joins {
+            events.push(Event::new(at + 0.05, "action_end"));
+            events.push(Event::new(at + 0.1, "action_start").with_clip("a"));
+        }
+        run(events)
+    }
+
+    /// TST-051A item 7 (Q-2392): of CS's three joins only the ones left over once the rest are paired are dropped:
+    /// against a take that shows the first and the last, the middle one; against one that shows the middle one, the
+    /// other two; against one that shows none, all three. A take whose middle end and start come 0.4 s after CS's
+    /// middle join has CS's counts, so none is dropped and it fails on their times.
+    #[test]
+    fn tst_051a_q_2392_only_the_joins_left_over_are_dropped() {
+        let cs = swings_joined_at(&[1.9, 2.8, 3.7]);
+        let takes = [
+            showing(&[1.9, 2.8, 3.7]),
+            showing(&[1.9, 3.7]),
+            showing(&[2.8]),
+            showing(&[]),
+        ];
+        for take in &takes {
+            let result = outcome(&cs, std::slice::from_ref(take));
+            assert_eq!(result.status, Status::Pass, "{take:?}: {result:?}");
+            assert_eq!(result.nearest, None);
+        }
+        let result = outcome(&cs, &takes);
+        assert_eq!(result.status, Status::Pass, "{result:?}");
+        assert_eq!(result.takes, [1, 2, 3, 4]);
+        let result = outcome(&cs, &[showing(&[1.9, 3.2, 3.7])]);
+        assert_eq!(result.status, Status::Fail);
+        assert_eq!(
+            kinds_of(&result),
+            [("timing", "action_end"), ("timing", "action_start")],
+            "{result:?}"
+        );
+    }
+
+    /// TST-051A items 6 and 7 (Q-2392): a take's counts are those of the pairing: a CS join paired with the take's end
+    /// and start counts as an end and a start, and one left over counts as neither. Of a take that shows the join (its
+    /// start late, as above), one that lacks it, and one that shows it and a further end and start no CS join is near,
+    /// CS is compared with the first two. A CS line without the join is compared with the take that lacks it, and
+    /// against the one that shows it alone fails on that take's counts.
+    #[test]
+    fn tst_051a_q_2392_item_6_counts_a_paired_join_as_an_end_and_a_start() {
+        let takes = [late_take(&[1.9]), late_take(&[]), late_take(&[1.9, 2.3])];
+        let result = outcome(&one_join(), &takes);
+        assert_eq!(result.status, Status::Pass, "{result:?}");
+        assert_eq!(
+            (result.takes.as_slice(), result.nearest),
+            ([1, 2].as_slice(), None)
+        );
+        let mut plain = one_join();
+        plain.retain(|event| !event.join);
+        let result = outcome(&plain, &takes);
+        assert_eq!(result.status, Status::Pass, "{result:?}");
+        assert_eq!(result.takes, [2]);
+        let result = outcome(&plain, &takes[..1]);
+        assert_eq!(result.status, Status::Fail);
+        assert_eq!(result.nearest, Some(Nearest { run: 1, counted: 2 }));
+    }
+
+    /// TST-051 and TST-051A item 7 (Q-2392): the joins left over are taken out before the swings are matched by their
+    /// clips, so a join a take does not show moves the clip match of no later swing. CS's swings play `a`, `a`, `b`,
+    /// `b`, the take's `a`, `b`, `b`, as it does not show the join between the two `a`s: once that join is left over,
+    /// CS's two `a`s are one swing, matched with the take's `a`, and its `b`s with the take's `b`s, so every event is
+    /// compared and the row passes. Matched before, CS's second `a` would be compared with the take's first `b`.
+    #[test]
+    fn tst_051a_q_2392_a_join_left_over_moves_no_later_swing_s_clip_match() {
+        let join = |t: f64, clip: &str| {
+            [
+                Event::new(t, "action_end").with_until(t + 0.1).joined(),
+                Event::new(t, "action_start").with_clip(clip).joined(),
+            ]
+        };
+        let mut cs = vec![
+            Event::new(1.0, "attack_on").with_step(0),
+            Event::new(1.0, "action_start").with_step(0).with_clip("a"),
+            Event::new(1.4, "damage"),
+            Event::new(2.3, "damage"),
+            Event::new(3.7, "damage"),
+            Event::new(5.45, "damage"),
+            Event::new(6.3, "action_end").with_until(6.45),
+        ];
+        cs.extend(join(1.9, "a"));
+        cs.extend(join(2.8, "b"));
+        cs.extend(join(4.55, "b"));
+        let take = run(vec![
+            Event::new(1.0, "attack_on").with_step(0),
+            Event::new(1.03, "action_start").with_step(0).with_clip("a"),
+            Event::new(1.42, "damage"),
+            Event::new(2.32, "damage"),
+            Event::new(2.85, "action_end"),
+            Event::new(2.9, "action_start").with_clip("b"),
+            Event::new(3.72, "damage"),
+            Event::new(4.6, "action_end"),
+            Event::new(4.65, "action_start").with_clip("b"),
+            Event::new(5.47, "damage"),
+            Event::new(6.35, "action_end"),
+        ]);
+        let result = outcome(&cs, &[take]);
+        assert_eq!(result.status, Status::Pass, "{result:?}");
+        assert!(result.differences.is_empty(), "{result:?}");
+        assert!(result.not_covered.is_empty(), "{result:?}");
+        assert_eq!(result.compared, cs.len());
     }
 }

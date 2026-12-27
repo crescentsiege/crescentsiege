@@ -10,7 +10,11 @@ use cs_profile::engine::{
 use cs_world::entities::{EntityId, anim::Bindings};
 
 use super::events::{Event, WITH_MESSAGE, canonical};
-use crate::{front::FrontRuntime, world::pick::Selection};
+use crate::{
+    front::FrontRuntime,
+    hud::OwnBlow,
+    world::{controls::ShownMarker, pick::Selection},
+};
 
 /// An event's `step` is the `[[step]]` whose key went down at most this long before it (Q-2324).
 pub const STEP_WINDOW: f64 = 0.15;
@@ -79,6 +83,15 @@ const HUD_LINES: [(&str, HudString); 8] = [
     ("hp_lost", HudString::HpLost),
     ("hp_lost", HudString::HpLostFrom),
 ];
+
+/// TST-051A item 4 (Q-2386, Q-2364): an own blow is a `miss` event when it did nothing (a `miss` result, or a blow
+/// meant to take hp that took none: an `AttackResult` with damage 0, an entry of a skill whose effects take hp that
+/// lost no hp; a status that took hold is none) and the HUD printed no line for it. A printed line is already its
+/// event (a `hud.combat.missed` line a `miss`, a damage line a `damage`, one kind in the comparison), so no blow is
+/// two events.
+fn blow_miss(blow: &OwnBlow) -> bool {
+    !blow.printed && (blow.missed || (blow.damaging && blow.lost == 0))
+}
 
 /// Stands for a placeholder's value when a string is split into its literal pieces.
 const SLOT: &str = "\u{e000}";
@@ -172,33 +185,47 @@ fn added<'a>(previous: &[String], current: &'a [String]) -> &'a [String] {
     current.get(end..).unwrap_or_default()
 }
 
-/// One frame of the own figure: its base action and its overlay, the clip a swing overlay plays, and the overlay's
-/// serial, which a new overlay changes.
+/// One frame of the own figure: its base action and its overlay, the clip a swing overlay plays, the overlay's
+/// serial, which a new overlay changes, and whether it leans into an obstacle.
 #[derive(Clone, Copy, Debug, Default)]
 struct Figure<'a> {
     base: Option<&'a str>,
     overlay: Option<&'a str>,
     clip: Option<&'a str>,
     serial: Option<u64>,
+    /// INP-093 (Q-2330): a held key's command set the moving state this frame and its blocked start stopped it, so
+    /// the standing base action, started last, shows the moving clip's first frame blended by a single frame: the
+    /// picture is the lean, not the stance (TST-051A item 2).
+    leaning: bool,
 }
 
 impl Figure<'_> {
-    /// In the stance: no overlay, and the base action standing (or none).
+    /// In the stance: no overlay, not leaning, and the base action standing (or none).
     fn stance(&self) -> bool {
-        self.overlay.is_none() && self.base.is_none_or(|base| STANCE.contains(&base))
+        self.overlay.is_none() && !self.leaning && self.base.is_none_or(|base| STANCE.contains(&base))
     }
 
-    /// Moving: no overlay, and the base action a move (running, walking, stepping back).
+    /// Moving: no overlay, and the base action a move (running, walking, stepping back) or the lean into an obstacle,
+    /// which shows a moving clip's first frame.
     fn moving(&self) -> bool {
         self.overlay.is_none()
-            && self
-                .base
-                .is_some_and(|base| !STANCE.contains(&base) && base != SITTING)
+            && (self.leaning
+                || self
+                    .base
+                    .is_some_and(|base| !STANCE.contains(&base) && base != SITTING))
     }
 
     /// An overlay plays over legs that stand.
     fn standing_overlay(&self) -> bool {
         self.overlay.is_some() && self.base.is_none_or(|base| STANCE.contains(&base))
+    }
+
+    /// TST-051A item 8 (Q-2380): sitting down, sitting and standing up, which are no action.
+    fn posture(&self) -> bool {
+        match self.overlay {
+            Some(overlay) => POSTURE.iter().any(|(posture, _)| *posture == overlay),
+            None => self.base == Some(SITTING),
+        }
     }
 
     /// The serial of a swing overlay playing over legs that stand.
@@ -214,7 +241,9 @@ impl Figure<'_> {
 /// click-to-move reading a run's arrival ends its action and the swing that follows starts another; read from the
 /// whole figure (the follow view's files), the run and that swing are one action. TST-051A item 7 (Q-2369): a standing
 /// swing that follows another on the frame it ends (a new overlay serial), a bow's shot included, is a join: the last
-/// swing's end and the next one's start on that frame, both marked `join`.
+/// swing's end and the next one's start on that frame, both marked `join`. TST-051A item 8 (Q-2380): sitting down,
+/// sitting and standing up are no action: the sit closes an open action without an `action_end`, and none starts
+/// until the stand-up has ended; `sit_start` and `stand_start` are still written.
 #[derive(Debug, Default)]
 struct Actions {
     whole_figure: bool,
@@ -236,7 +265,10 @@ impl Actions {
             });
         };
         let stance = figure.stance();
-        if !self.acting && !stance {
+        let posture = figure.posture();
+        if posture {
+            // Q-2380: the sit closes an open action, with no `action_end`; nothing starts while it lasts.
+        } else if !self.acting && !stance {
             start(&mut events);
         } else if self.acting && stance {
             events.push(Event::new(t, "action_end"));
@@ -252,7 +284,7 @@ impl Actions {
                 event.join = true;
             }
         }
-        self.swing = figure.standing_swing();
+        self.swing = figure.standing_swing().filter(|_| !posture);
         if figure.overlay != self.overlay.as_deref() {
             events.extend(
                 POSTURE
@@ -262,8 +294,8 @@ impl Actions {
             );
             self.overlay = figure.overlay.map(str::to_owned);
         }
-        self.acting = !stance;
-        self.moving = figure.moving();
+        self.acting = !stance && !posture;
+        self.moving = figure.moving() && !posture;
         events
     }
 }
@@ -322,7 +354,7 @@ pub struct EventRecorder {
     actions: Actions,
     presses: Vec<(usize, f64)>,
     bindings: Bindings,
-    marker: Option<u32>,
+    marker: Option<ShownMarker>,
     target: Option<EntityId>,
     refusals: usize,
     ends: Ends,
@@ -440,33 +472,8 @@ impl EventRecorder {
         if self.hotkeys.at_start.is_none() && t >= -1e-9 {
             self.hotkeys.at_start = Some(front.hotkey_report(&self.hotkeys.skills));
         }
-        let current = lines(front);
         let first = self.events.len();
-        // The frame's last line event, which a string's later rows continue.
-        let mut open: Option<usize> = None;
-        for line in added(&self.lines, &current) {
-            if let Some(index) = open
-                && let Some(event) = self.events.get_mut(index)
-                && self.kinds.continues(&event.kind, line)
-            {
-                if let Some(message) = &mut event.message {
-                    message.push('\n');
-                    message.push_str(line);
-                }
-                continue;
-            }
-            open = None;
-            if let Some(kind) = self.kinds.kind(line) {
-                let event = Event::new(t, kind);
-                open = Some(self.events.len());
-                self.push(if WITH_MESSAGE.contains(&kind) {
-                    event.with_message(line)
-                } else {
-                    event
-                });
-            }
-        }
-        self.lines = current;
+        self.read_lines(t, lines(front));
         // INP-063: a report that the target cannot be reached is a refusal even when the profile prints no line.
         let refusals = front.world_unreachable_reports();
         let printed = self
@@ -478,14 +485,10 @@ impl EventRecorder {
         }
         self.refusals = refusals;
         let shown = marker(front);
-        if shown != self.marker {
-            if shown.is_some() {
-                self.push(Event::new(t, "marker_on"));
-            } else {
-                self.push(Event::new(t, "marker_off"));
-            }
-            self.marker = shown;
+        if let Some(kind) = marker_event(self.marker, shown, front.front_time().now) {
+            self.push(Event::new(t, kind));
         }
+        self.marker = shown;
         // The target bar goes, or the selection moves to another entity (a click on a second monster).
         let target = target(front);
         match (self.target, target) {
@@ -515,6 +518,7 @@ impl EventRecorder {
             overlay: overlay.map(|(name, _)| name),
             clip,
             serial: own.animation_overlay_serial(),
+            leaning: leaning(front),
         };
         for event in self.actions.observe(t, figure) {
             match event.kind.as_str() {
@@ -529,6 +533,45 @@ impl EventRecorder {
                 }
                 _ => self.push(event),
             }
+        }
+    }
+
+    /// The lines of the HUD's message windows at `t`, `current`: each one added since the last frame whose string has
+    /// a kind is an event, and a later row of its string continues it.
+    fn read_lines(&mut self, t: f64, current: Vec<String>) {
+        // The frame's last line event, which a string's later rows continue.
+        let mut open: Option<usize> = None;
+        for line in added(&self.lines, &current) {
+            if let Some(index) = open
+                && let Some(event) = self.events.get_mut(index)
+                && self.kinds.continues(&event.kind, line)
+            {
+                if let Some(message) = &mut event.message {
+                    message.push('\n');
+                    message.push_str(line);
+                }
+                continue;
+            }
+            open = None;
+            if let Some(kind) = self.kinds.kind(line) {
+                let event = Event::new(t, kind);
+                open = Some(self.events.len());
+                self.push(if WITH_MESSAGE.contains(&kind) {
+                    event.with_message(line)
+                } else {
+                    event
+                });
+            }
+        }
+        self.lines = current;
+    }
+
+    /// TST-051A item 4 (Q-2386): the own blows the HUD took on the frame at `t` ([`FrontRuntime::take_own_blows`]),
+    /// after [`Self::observe`]: each that did nothing and printed no line ([`blow_miss`]) is a `miss` at `t`, the
+    /// frame a hit's line shows on (the result's arrival for a strike, the landing for a cast's entry).
+    pub fn own_blows(&mut self, t: f64, blows: &[OwnBlow]) {
+        for _ in blows.iter().filter(|blow| blow_miss(blow)) {
+            self.push(Event::new(t, "miss"));
         }
     }
 
@@ -556,13 +599,29 @@ impl EventRecorder {
     }
 }
 
-/// The serial of the move marker on show (INP-081, INP-093): a new marker has a new serial.
-fn marker(front: &FrontRuntime) -> Option<u32> {
+/// The marker event of the frame at the client's time `now` whose move marker is `shown` after `last`: a new marker
+/// (a new serial) is a `marker_on`, its going a `marker_off`. TST-051A item 8 (Q-2380): the renewal of INP-093, a new
+/// marker in the same place as the last one on the frame the last one's time ended (the feet marker of steps still
+/// blocked shown again at the feet), never left the picture: no event. A new destination clicked while a marker
+/// shows is a new `marker_on`.
+fn marker_event(last: Option<ShownMarker>, shown: Option<ShownMarker>, now: f64) -> Option<&'static str> {
+    match (last, shown) {
+        (None, Some(_)) => Some("marker_on"),
+        (Some(_), None) => Some("marker_off"),
+        (Some(last), Some(shown)) if last.serial != shown.serial => {
+            let renewed = last.until.is_some_and(|until| now >= until) && last.position == shown.position;
+            (!renewed).then_some("marker_on")
+        }
+        _ => None,
+    }
+}
+
+/// The move marker on show (INP-081, INP-093): a new marker has a new serial.
+fn marker(front: &FrontRuntime) -> Option<ShownMarker> {
     front
         .world_controls
         .as_ref()
         .and_then(|controls| controls.marker())
-        .map(|marker| marker.serial)
 }
 
 /// The entity the target bar shows, if any.
@@ -580,9 +639,19 @@ fn lines(front: &FrontRuntime) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// INP-093 (Q-2330): the own figure leans into an obstacle in this frame: the held key's blocked command passed
+/// through a moving state.
+fn leaning(front: &FrontRuntime) -> bool {
+    front
+        .world_controls
+        .as_ref()
+        .is_some_and(|controls| controls.passed_moving().is_some())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{super::events::FRAME, *};
+    use crate::session::messages::{AttackOutcome, ServerMessage, SkillHit, SkillHitResult};
 
     fn texts(lines: &[&str]) -> Vec<String> {
         lines.iter().map(|line| (*line).to_owned()).collect()
@@ -616,6 +685,7 @@ mod tests {
                         overlay,
                         clip,
                         serial: overlay.map(|_| 1),
+                        leaning: false,
                     },
                 )
             })
@@ -642,6 +712,7 @@ mod tests {
                         overlay,
                         clip,
                         serial,
+                        leaning: false,
                     },
                 )
             })
@@ -710,6 +781,37 @@ mod tests {
                 Event::new(0.3, "action_end"),
             ]
         );
+    }
+
+    /// TST-051A item 7 (Q-2392, ENT-060): a standing repeat that plays the clip of the swing it follows (`b` after `b`)
+    /// is joined like one that changes the clip: the join is read from the overlay's serial, which every repeat renews,
+    /// never from its clip. Swings `a`, `a`, `b`, `b` of 27 frames each at 30 frames a second, then the stance.
+    #[test]
+    fn tst_051a_q_2392_a_repeat_of_the_same_clip_is_joined() {
+        let at = |frame: u32| f64::from(frame) * FRAME;
+        // Each swing's first frame, its clip and its overlay's serial; the stance from frame 138.
+        let swings = [(30, "a", 1), (57, "a", 2), (84, "b", 3), (111, "b", 4)];
+        let frames: Vec<Serial<'_>> = (27..141)
+            .map(
+                |frame| match swings.iter().rev().find(|(first, _, _)| *first <= frame) {
+                    Some(&(_, clip, serial)) if frame < 138 => (
+                        at(frame),
+                        Some("stance_idle"),
+                        Some("attack"),
+                        Some(clip),
+                        Some(serial),
+                    ),
+                    _ => (at(frame), Some("stance_idle"), None, None, None),
+                },
+            )
+            .collect();
+        let mut expected = vec![Event::new(at(30), "action_start").with_clip("a")];
+        for &(first, clip, _) in &swings[1..] {
+            expected.push(Event::new(at(first), "action_end").joined());
+            expected.push(Event::new(at(first), "action_start").with_clip(clip).joined());
+        }
+        expected.push(Event::new(at(138), "action_end"));
+        assert_eq!(play_serials(&mut Actions::default(), &frames), expected);
     }
 
     #[test]
@@ -855,6 +957,67 @@ mod tests {
         );
     }
 
+    /// TST-051A items 1 and 2, INP-093 (Q-2330): forward held from 1.0 s, against an obstacle from 1.9 s and released
+    /// at 5.0 s. The leaning frames, whose last-started base action is the standing clip, are no stance, so the run's
+    /// action goes on to the release; its end is the release's frame, its span the blend into the stance after it.
+    #[test]
+    fn tst_051a_a_lean_into_an_obstacle_ends_its_action_after_the_release() {
+        // A frame's time, base action, whether the figure leans, and how long its main controller still blends.
+        let mut frames = vec![
+            (0.9, Some("stance_idle"), false, None),
+            (1.0, Some("run"), false, Some(0.1)),
+            (1.5, Some("run"), false, None),
+        ];
+        // From the contact every frame starts the run clip and then the standing clip, blended a frame from it.
+        frames.extend((0..62).map(|frame| {
+            (
+                1.9 + f64::from(frame) / 20.0,
+                Some("stance_idle"),
+                true,
+                Some(0.2),
+            )
+        }));
+        // The release: the standing clip blends on from the lean for its 0.25 s.
+        frames.extend([
+            (5.0, Some("stance_idle"), false, Some(0.25)),
+            (5.05, Some("stance_idle"), false, Some(0.2)),
+            (5.25, Some("stance_idle"), false, None),
+            (5.3, Some("stance_idle"), false, None),
+        ]);
+        let mut actions = Actions::default();
+        let mut ends = Ends::default();
+        let mut line: Vec<Event> = Vec::new();
+        for &(t, base, leaning, left) in &frames {
+            for event in actions.observe(
+                t,
+                Figure {
+                    base,
+                    leaning,
+                    ..Figure::default()
+                },
+            ) {
+                if event.kind == "action_end" {
+                    ends.open(line.len(), t);
+                    line.push(event.with_until(t));
+                } else {
+                    line.push(event);
+                }
+            }
+            // As `EventRecorder::blend` does: the span reaches to the latest blend end seen.
+            if let Some((index, until)) = ends.frame(t, left) {
+                line[index].until = Some(line[index].until.map_or(until, |known| known.max(until)));
+            }
+        }
+        assert_eq!(
+            line,
+            [
+                Event::new(1.0, "action_start"),
+                Event::new(5.0, "action_end").with_until(5.25),
+            ],
+            "the lean is no stance: the action ends at the release, its span to the blend's end"
+        );
+    }
+
     /// TST-051A (ANI-004): an `action_end`'s span reaches to the end of the main controller's blend into the clip
     /// that follows (the stance, or an action started on the end's frame), seen in the frames from the end on; an end
     /// whose blend does not start within two frames is a point, and a closed end takes no later blend.
@@ -892,6 +1055,8 @@ mod tests {
         assert_eq!(ends.frame(3.0 + FRAME, Some(0.2)), None);
     }
 
+    /// TST-050, TST-051A item 8 (Q-2380): sitting down, sitting and standing up are no action: only `sit_start` and
+    /// `stand_start`, on their overlays' first frames.
     #[test]
     fn tst_050_sitting_down_and_standing_up_start_on_their_overlay_s_first_frame() {
         let frames = [
@@ -908,14 +1073,297 @@ mod tests {
             .iter()
             .map(|event| (event.t, event.kind.as_str()))
             .collect();
+        assert_eq!(kinds, [(0.1, "sit_start"), (0.9, "stand_start")]);
+    }
+
+    fn kinds(events: &[Event]) -> Vec<(f64, &str)> {
+        events
+            .iter()
+            .map(|event| (event.t, event.kind.as_str()))
+            .collect()
+    }
+
+    /// TST-051A item 8 (Q-2380): a sit cutting a swing closes its action with no `action_end`; sitting and the
+    /// stand-up write no action event, and a swing after the stand-up has ended starts an action as usual.
+    #[test]
+    fn tst_051a_q_2380_a_sit_closes_the_action_and_none_starts_until_the_stand_up_ends() {
+        let frames = [
+            (0.0, Some("stance_idle"), None, None, None),
+            (0.1, Some("stance_idle"), Some("attack"), Some("a"), Some(1)),
+            (0.2, Some("stance_idle"), Some("attack"), Some("a"), Some(1)),
+            (0.3, Some("stance_idle"), Some("sit_down"), None, Some(2)),
+            (0.4, Some("sitting"), None, None, None),
+            (0.8, Some("sitting"), Some("stand_up"), None, Some(3)),
+            (0.9, Some("idle"), Some("stand_up"), None, Some(3)),
+            (1.0, Some("idle"), None, None, None),
+            (1.1, Some("stance_idle"), Some("attack"), Some("b"), Some(4)),
+            (1.2, Some("stance_idle"), None, None, None),
+        ];
+        let events = play_serials(&mut Actions::default(), &frames);
         assert_eq!(
-            kinds,
+            kinds(&events),
             [
                 (0.1, "action_start"),
-                (0.1, "sit_start"),
-                (0.9, "stand_start"),
-                (1.1, "action_end")
+                (0.3, "sit_start"),
+                (0.8, "stand_start"),
+                (1.1, "action_start"),
+                (1.2, "action_end"),
             ]
+        );
+        assert_eq!(events.first().and_then(|event| event.clip.as_deref()), Some("a"));
+        assert_eq!(events.get(3).and_then(|event| event.clip.as_deref()), Some("b"));
+    }
+
+    /// The markers shown over `frames` (each the client's time and the marker on show), and the marker events they
+    /// write, by frame index.
+    fn marker_events(frames: &[(f64, Option<ShownMarker>)]) -> Vec<(usize, &'static str)> {
+        let mut last = None;
+        frames
+            .iter()
+            .enumerate()
+            .filter_map(|(frame, &(now, shown))| {
+                let event = marker_event(last, shown, now).map(|kind| (frame, kind));
+                last = shown;
+                event
+            })
+            .collect()
+    }
+
+    fn shown(serial: u32, x: f32, until: Option<f64>) -> Option<ShownMarker> {
+        Some(ShownMarker {
+            serial,
+            position: cs_world::movement::Vec3::new(x, 0.0, 0.0),
+            until,
+        })
+    }
+
+    /// TST-051A item 8 (Q-2380, INP-093): the feet marker shown again at the feet on the frame its time ends (a new
+    /// serial at once) writes no event: one `marker_on` and one `marker_off` over its whole showing.
+    #[test]
+    fn tst_051a_q_2380_a_marker_renewed_within_a_frame_is_one_marker_on() {
+        let frames = [
+            (0.0, None),
+            (0.1, shown(1, 2.0, Some(0.3))),
+            (0.2, shown(1, 2.0, Some(0.3))),
+            (0.3, shown(2, 2.0, Some(0.5))),
+            (0.4, shown(2, 2.0, Some(0.5))),
+            (0.5, None),
+            (0.6, None),
+            (0.7, shown(3, 2.0, Some(0.9))),
+        ];
+        assert_eq!(
+            marker_events(&frames),
+            [(1, "marker_on"), (5, "marker_off"), (7, "marker_on")]
+        );
+    }
+
+    /// TST-051A (Q-2380): a new destination clicked while a marker shows, elsewhere or before the shown one's time
+    /// ends, is a second `marker_on`.
+    #[test]
+    fn tst_051a_q_2380_a_new_click_while_a_marker_shows_is_a_second_marker_on() {
+        let frames = [
+            (0.0, None),
+            (0.1, shown(1, 2.0, None)),
+            (0.2, shown(2, 5.0, None)),
+            (0.3, shown(3, 5.0, None)),
+            (0.4, shown(3, 5.0, Some(0.6))),
+            (0.6, shown(4, 8.0, Some(0.8))),
+        ];
+        assert_eq!(
+            marker_events(&frames),
+            [
+                (1, "marker_on"),
+                (2, "marker_on"),
+                (3, "marker_on"),
+                (5, "marker_on")
+            ]
+        );
+    }
+
+    /// A recorder with no front: the line kinds `templates`, and nothing seen yet.
+    fn bare_recorder(templates: Vec<Template>) -> EventRecorder {
+        EventRecorder {
+            kinds: LineKinds { templates },
+            lines: Vec::new(),
+            actions: Actions::default(),
+            presses: Vec::new(),
+            bindings: Bindings::new(None, 0),
+            marker: None,
+            target: None,
+            refusals: 0,
+            ends: Ends::default(),
+            events: Vec::new(),
+            hotkeys: HotkeyTrace::default(),
+        }
+    }
+
+    const OWN: EntityId = 1;
+    const WOLF: EntityId = 7;
+
+    /// An `AttackResult` by `attacker` on the wolf.
+    fn strike(attacker: EntityId, result: AttackOutcome, damage: u32) -> ServerMessage {
+        ServerMessage::AttackResult {
+            attacker,
+            target: WOLF,
+            result,
+            damage,
+            target_hp_pct: 50,
+            kind: None,
+        }
+    }
+
+    /// A cast's entry on `target`, with its hp change.
+    fn entry(target: EntityId, result: SkillHitResult, hp: i32) -> SkillHit {
+        SkillHit {
+            target,
+            result,
+            hp,
+            mp: 0,
+            hp_pct: 50,
+        }
+    }
+
+    /// TST-051A item 4 (Q-2386): an own `AttackResult` with damage 0, which prints nothing, is a `miss` at the frame
+    /// it arrives on, one per blow; one with damage is none (its damage line is its event), and nor is another's.
+    #[test]
+    fn tst_051a_q_2386_an_own_strike_with_no_damage_is_a_miss() {
+        let own = Some(OWN);
+        let unprinted = |message: &ServerMessage| OwnBlow::strike(message, own, false);
+        assert_eq!(
+            unprinted(&strike(9, AttackOutcome::Hit, 0)),
+            None,
+            "another's strike"
+        );
+        let mut recorder = bare_recorder(Vec::new());
+        let blows: Vec<OwnBlow> = [strike(OWN, AttackOutcome::Hit, 0)]
+            .iter()
+            .filter_map(unprinted)
+            .collect();
+        recorder.own_blows(1.2, &blows);
+        let blows: Vec<OwnBlow> = [strike(OWN, AttackOutcome::Hit, 14)]
+            .iter()
+            .filter_map(unprinted)
+            .collect();
+        recorder.own_blows(1.5, &blows);
+        let blows: Vec<OwnBlow> = [
+            strike(OWN, AttackOutcome::Hit, 0),
+            strike(OWN, AttackOutcome::Block, 0),
+        ]
+        .iter()
+        .filter_map(unprinted)
+        .collect();
+        recorder.own_blows(1.8, &blows);
+        assert_eq!(
+            kinds(&recorder.events()),
+            [(1.2, "miss"), (1.8, "miss"), (1.8, "miss")]
+        );
+    }
+
+    /// TST-051A item 4 (Q-2386, Q-2387): an own cast's entry that lost no hp is a `miss` at its landing: a `miss`
+    /// entry whose line `hud.combat.missed_skills` turned off, and a hit of a skill whose effects take hp that took
+    /// nothing. An entry that lost hp is none, nor is an entry of a skill whose effects take no hp (a heal) or one on
+    /// the caster.
+    #[test]
+    fn tst_051a_q_2386_an_own_cast_s_entry_that_lost_no_hp_is_a_miss() {
+        let own = Some(OWN);
+        let blows = [
+            OwnBlow::entry(&entry(WOLF, SkillHitResult::Miss, 0), own, true, false),
+            OwnBlow::entry(&entry(WOLF, SkillHitResult::Hit, 0), own, true, false),
+            OwnBlow::entry(&entry(WOLF, SkillHitResult::Hit, -30), own, true, false),
+            OwnBlow::entry(&entry(WOLF, SkillHitResult::Hit, 25), own, false, false),
+            OwnBlow::entry(&entry(OWN, SkillHitResult::Hit, 0), own, true, false),
+        ];
+        let mut recorder = bare_recorder(Vec::new());
+        recorder.own_blows(2.0, &blows);
+        assert_eq!(kinds(&recorder.events()), [(2.0, "miss"), (2.0, "miss")]);
+    }
+
+    /// TST-051A item 4 (Q-2386): a cast's entry that lost no hp is a `miss` only when its skill's effects take hp (a
+    /// `strike`, or a `spell` harming `hp`); a status that took hold, a heal and a drain of `mp` write none, while
+    /// any entry whose result is `miss` is one.
+    #[test]
+    fn tst_051a_q_2386_a_status_only_entry_with_no_hp_lost_writes_no_miss() {
+        let schemas = cs_profile::engine::engine_tables().unwrap();
+        let compiled = cs_formats::table::compile_with_schema(
+            schemas.get("skill_effects").unwrap(),
+            "tables/skill_effects.toml",
+            b"[[row]]\nskill = 10\norder = 0\nkind = 'strike'\n\
+              [[row]]\nskill = 11\norder = 0\nkind = 'status'\nduration = 10\n\
+              [[row]]\nskill = 12\norder = 0\nkind = 'status'\nduration = 10\n\
+              [[row]]\nskill = 12\norder = 1\nkind = 'spell'\namount = -20\n\
+              [[row]]\nskill = 13\norder = 0\nkind = 'spell'\namount = 15\n\
+              [[row]]\nskill = 14\norder = 0\nkind = 'spell'\nstat = 'mp'\namount = -10\n",
+            &cs_formats::table::NoResolver,
+            &Default::default(),
+        )
+        .unwrap();
+        let effects = cs_formats::table::Table::from_bytes(&compiled.bytes).unwrap();
+        let takes_hp = |skill| crate::skills::cast::takes_hp(Some(&effects), skill);
+        assert_eq!(
+            [10, 11, 12, 13, 14, 15].map(takes_hp),
+            [true, false, true, false, false, false],
+            "strike, status, status with a harmful spell, heal, mp drain, no rows"
+        );
+        let own = Some(OWN);
+        let hit = entry(WOLF, SkillHitResult::Hit, 0);
+        let took_nothing = |skill| OwnBlow::entry(&hit, own, takes_hp(skill), false);
+        let mut recorder = bare_recorder(Vec::new());
+        recorder.own_blows(1.0, &[took_nothing(11)]);
+        recorder.own_blows(2.0, &[took_nothing(13), took_nothing(14)]);
+        recorder.own_blows(3.0, &[took_nothing(10), took_nothing(12)]);
+        recorder.own_blows(
+            4.0,
+            &[OwnBlow::entry(
+                &entry(WOLF, SkillHitResult::Miss, 0),
+                own,
+                takes_hp(11),
+                false,
+            )],
+        );
+        assert_eq!(
+            kinds(&recorder.events()),
+            [(3.0, "miss"), (3.0, "miss"), (4.0, "miss")]
+        );
+    }
+
+    /// TST-051A item 4 (Q-2386): a blow that did nothing and printed a line is one event, read from its line: a
+    /// strike's `hud.combat.missed` line (results that report `miss`), a cast's `miss` entry with
+    /// `hud.combat.missed_skills` on, and a strike's damage line for 0 (`hud.combat.damage_lines` = `attack_result`).
+    #[test]
+    fn tst_051a_q_2386_a_blow_whose_line_is_printed_is_one_event() {
+        let template = |kind, pieces: &[&str]| Template {
+            kind,
+            row: 0,
+            pieces: texts(pieces),
+            literal: pieces.iter().map(|piece| piece.len()).sum(),
+        };
+        let mut recorder = bare_recorder(vec![
+            template("miss", &["", " Missed."]),
+            template("damage", &["", " takes ", " damage"]),
+        ]);
+        let own = Some(OWN);
+        let mut shown = vec!["Wolf Missed.".to_owned()];
+        recorder.read_lines(1.0, shown.clone());
+        let printed = OwnBlow::strike(&strike(OWN, AttackOutcome::Miss, 0), own, true);
+        recorder.own_blows(1.0, &printed.into_iter().collect::<Vec<_>>());
+        shown.push("Wolf Missed.".to_owned());
+        recorder.read_lines(2.0, shown.clone());
+        recorder.own_blows(
+            2.0,
+            &[OwnBlow::entry(
+                &entry(WOLF, SkillHitResult::Miss, 0),
+                own,
+                true,
+                true,
+            )],
+        );
+        shown.push("Wolf takes 0 damage".to_owned());
+        recorder.read_lines(3.0, shown.clone());
+        let printed = OwnBlow::strike(&strike(OWN, AttackOutcome::Hit, 0), own, true);
+        recorder.own_blows(3.0, &printed.into_iter().collect::<Vec<_>>());
+        assert_eq!(
+            kinds(&recorder.events()),
+            [(1.0, "miss"), (2.0, "miss"), (3.0, "damage")]
         );
     }
 

@@ -97,6 +97,7 @@ scalar_settings!(HudSettings, register_scalars, {
     balloon_per_byte: f32 = 0.2, "hud.balloon.per_byte", constant(nonnegative()), "Balloon duration per UTF-8 byte.";
     npc_shout_interval: f32 = 60.0, "hud.npc_shout.interval", constant(positive()), "Time between NPC shouts, in seconds.";
     combat_damage_lines: DamageLines = DamageLines::AttackResult, "hud.combat.damage_lines", switch(V::enumeration(&["attack_result", "target_hp"])), "Source of damage information lines.";
+    combat_missed_skills: bool = true, "hud.combat.missed_skills", switch(V::Bool), "Print the missed line for an own cast's missed entry (SKC-054, HUD-090).";
     floating_max: u32 = 39_999u32, "hud.floating.max", constant(V::int(0, U32)), "Maximum displayed floating number.";
     floating_mode: FloatingMode = FloatingMode::Effects, "hud.floating.mode", switch(V::enumeration(&["effects", "text"])), "Floating number presentation.";
     floating_rise: f32 = 1.0, "hud.floating.rise", constant(nonnegative()), "Floating number rise rate, in metres per second.";

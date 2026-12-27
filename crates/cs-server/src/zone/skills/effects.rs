@@ -85,6 +85,9 @@ struct Landing {
     warps: BTreeMap<EntityId, Placement>,
     extended: bool,
     choices: Vec<u16>,
+    /// An effect of the cast took hold on a target: its result there was `hit` or `critical`
+    /// (not `miss`, `immune`, `refused` or `resisted`), for `skill_cost.on_effect` (Q-2375).
+    took_hold: bool,
 }
 
 impl Zone {
@@ -148,6 +151,11 @@ impl Zone {
             })
             .collect();
         self.flush_familiar_wear().await;
+        // Q-2389: the held-back mp is taken after the entries are read (a caster that is also a
+        // target shows the landing's own change) and sent just before the `SkillEffect`.
+        if landing.took_hold {
+            self.take_on_effect_mp(&flight).await;
+        }
         self.send_skill_effect(flight.cast, false, &entries);
         replies.send();
         for list in landing.choices {
@@ -195,6 +203,26 @@ impl Zone {
             if self.residents.get(&target).is_some_and(|player| player.alive()) {
                 let _ = self.place(target, destination).await;
             }
+        }
+    }
+
+    /// SKS-110 `skill_cost.on_effect` (Q-2375): the cast's `mp`, checked before it fired, is
+    /// taken once, at the landing where an effect first took hold on a target, from the caster
+    /// still in the zone (a dead caster there pays). Mana spent meanwhile leaves it at 0 and the
+    /// effect stands (Q-2389). The caster's own vitals update goes after its `SkillFire` and just
+    /// before the cast's `SkillEffect` (Q-2389).
+    async fn take_on_effect_mp(&mut self, flight: &Flight) {
+        if flight.mp_on_effect == 0 {
+            return;
+        }
+        let cost = super::checks::Cost {
+            mp: flight.mp_on_effect,
+            ..Default::default()
+        };
+        if let Ok(true) = self.pay_skill_cost(flight.cast.caster, cost, None).await
+            && let Some(player) = self.residents.get(&flight.cast.caster)
+        {
+            player.send_vitals(None);
         }
     }
 
@@ -361,6 +389,7 @@ impl Zone {
                         refusal = ?additional.and_then(Result::err),
                         "skill effect target resolved"
                     );
+                    landing.took_hold |= matches!(result, SkillHitResult::Hit | SkillHitResult::Critical);
                     entry.record(result);
                 }
                 if selected == max {

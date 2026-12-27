@@ -4,7 +4,10 @@ mod visuals;
 
 use std::collections::{BTreeMap, VecDeque};
 
-use cs_formats::{strings::format::Value, table::Table};
+use cs_formats::{
+    strings::format::Value,
+    table::{KeyPart, Table, Value as Cell},
+};
 use cs_profile::{
     Profile,
     engine::{
@@ -26,6 +29,7 @@ use crate::{
 };
 
 use super::checks::{self, Picking, Skill, Trigger};
+use super::cooldown::OwnCast;
 pub(crate) use visuals::SkillEffects;
 pub use visuals::{CastVisual, FireVisual};
 
@@ -68,12 +72,17 @@ struct Cast {
     movement_stopped: bool,
     /// INP-085, SKC-057 (Q-2337): an own cast whose cast time is 0: it sends no stop and drops no run-up.
     instant: bool,
+    /// SKC-057 (Q-2384): an own item's cast whose skill has a cast time above 0 by the client's timing, so auto-attack
+    /// going off or on cancels it also while its request is unanswered.
+    item_timed: bool,
     overlay: Option<u64>,
     cast_overlay: Option<u64>,
     melee_target: Option<EntityId>,
     expires: f64,
     fire_at: Option<f64>,
     fire_fraction: f64,
+    /// SKC-060 (Q-2377): the cooldown of the row or rule a predicted own cast starts its entry with at its fire.
+    cooldown: f32,
     music_checked: bool,
     hit: Option<HitReport>,
     reported: bool,
@@ -190,6 +199,49 @@ impl Casts {
         ended
     }
 
+    /// SKC-057, SKC-056 (Q-2289, Q-2378, Q-2384): with `skills.busy_through_action`, auto-attack switching off, or on
+    /// against an attackable target, before the fire of the own main cast with a cast time fails that cast, also while
+    /// its request is unanswered, an item's cast like any other: its presentation stops at once (its overlay ends, its
+    /// cast effects stop, nothing fires), so the cast no longer counts as casting and the base action or a swing starts
+    /// on this frame. Its cast stays as a tombstone that the server's answers to the request still find, so a late
+    /// `SkillCastStart` or `SkillFire` presents nothing; the caller sends `SkillCancel` (SKS-041), whose
+    /// `SkillInterrupted { cancelled }` prints the failure line (SKC-056). The server handles an `ItemUse` and the cast
+    /// it begins before the next request, so the `SkillCancel` that follows it finds the item's cast. An instant cast
+    /// is left alone: its request stands (Q-2289). Without `busy_through_action` nothing is cancelled. Returns the
+    /// cast's token.
+    pub(crate) fn cancel_own_before_fire(
+        &mut self,
+        store: &mut EntityStore,
+        profile: &Profile,
+    ) -> Option<u32> {
+        if profile.bool("skills.busy_through_action") != Some(true) {
+            return None;
+        }
+        let own = store.own();
+        let token = self.active.iter().find_map(|(&token, cast)| {
+            (Some(cast.caster) == own
+                && cast.main
+                && !cast.instant
+                && (cast.phase == Phase::Prepare
+                    || cast.phase == Phase::Request && (!cast.local_item || cast.item_timed)))
+                .then_some(token)
+        })?;
+        let cast = self.active.get_mut(&token)?;
+        if let Some(serial) = cast.overlay.take() {
+            store.end_skill_action(cast.caster, serial);
+        }
+        cast.cast_overlay = None;
+        cast.fire_at = None;
+        cast.phase = Phase::Cancelled;
+        self.pending_landings
+            .retain(|landing| landing.token != Some(token));
+        self.visuals.push(CastVisual::Stop {
+            token,
+            flight_only: false,
+        });
+        Some(token)
+    }
+
     /// SKC-057 (Q-2319): the own main cast's `cast_action` plays where [`Self::end_own_action`] would end it.
     pub(crate) fn own_action_playing(&self, store: &EntityStore, profile: &Profile) -> bool {
         let own = store.own();
@@ -198,9 +250,21 @@ impl Casts {
             .any(|cast| cast.own_action(own, store, profile))
     }
 
-    /// SKC-035 (Q-2319): auto-attack switching on empties the queue.
+    /// SKC-035 (Q-2319, Q-2385): auto-attack switching on empties the queue.
     pub(crate) fn empty_queue(&mut self) {
         self.queued = None;
+    }
+
+    /// SKC-035 (Q-2385): whether `skill` is the own main cast's skill while that cast keeps the main slot busy or holds
+    /// the cast lock (SKC-050), so a press of it is not queued again.
+    pub(super) fn casting_own(&self, skill: u32, store: &EntityStore, profile: &Profile) -> bool {
+        let own = store.own();
+        self.active.values().any(|cast| {
+            Some(cast.caster) == own
+                && cast.main
+                && cast.skill == skill
+                && (cast.holds_main() || cast.locks_input() || cast.action_locked(store, profile))
+        })
     }
 
     pub(crate) fn preparing_main(&self, id: EntityId) -> bool {
@@ -263,6 +327,28 @@ impl Casts {
     }
 }
 
+/// TST-051A item 4 (Q-2386): whether `skill`'s effects (its `skill_effects` rows) take hp as it lands: a `strike`, or a
+/// `spell` or `over_time` whose initial `amount` harms `hp` (SKS-052 to SKS-054). An own entry of such a skill that
+/// lost no hp is a blow that did nothing; a skill with none (a status, a cure, a heal, a drain of `mp`) takes hold
+/// with no hp to lose. A `SkillHit` entry does not say which effect it carries, so the skill's rows decide.
+pub(crate) fn takes_hp(effects: Option<&Table>, skill: u32) -> bool {
+    let Some(effects) = effects else {
+        return false;
+    };
+    effects
+        .find_prefix(&[KeyPart::U32(skill)])
+        .filter_map(|index| effects.row(index))
+        .map(Skill)
+        .any(|effect| match effect.name("kind") {
+            Some("strike") => true,
+            Some("spell" | "over_time") => {
+                let harms = matches!(effect.0.get("amount"), Some(Cell::Int(amount)) if amount < 0);
+                harms && effect.name("stat").unwrap_or("hp") == "hp"
+            }
+            _ => false,
+        })
+}
+
 impl FrontRuntime {
     pub(super) fn send_checked_skill(&mut self, mut trigger: Trigger) {
         let Some(main) = self.skill(trigger.skill).map(Skill::main) else {
@@ -302,6 +388,10 @@ impl FrontRuntime {
                 return;
             }
             self.item_effects_checked(vec![effect]);
+            // SKC-057 (Q-2384): whether the item's skill has a cast time, which its request does not tell.
+            let item_timed = self
+                .skill(trigger.skill)
+                .is_some_and(|skill| self.cast_timing(skill).0 > 0.0);
             if self.hud.as_ref().is_some_and(|hud| hud.items.core.pending(seq))
                 && let Some(world) = &mut self.world_entities
                 && let Some(caster) = world.store.own()
@@ -313,6 +403,7 @@ impl FrontRuntime {
                     point: trigger.point,
                     main,
                     local_item: true,
+                    item_timed,
                     expires: self.time.now + timeout,
                     ..Cast::new()
                 });
@@ -325,9 +416,9 @@ impl FrontRuntime {
             }
             return;
         }
-        let (cast_time, fire_fraction) = self
+        let (cast_time, fire_fraction, cooldown) = self
             .skill(trigger.skill)
-            .map_or((0.0, 1.0), |skill| self.cast_timing(skill));
+            .map_or((0.0, 1.0, 0.0), |skill| self.cast_timing(skill));
         let Some(world) = &mut self.world_entities else {
             return;
         };
@@ -363,6 +454,7 @@ impl FrontRuntime {
             predicted: predict && main,
             instant: cast_time <= 0.0,
             fire_fraction,
+            cooldown,
             expires: self.time.now + timeout,
             ..Cast::new()
         });
@@ -699,13 +791,25 @@ impl FrontRuntime {
         }
         let first = active.phase != Phase::Fire;
         active.phase = Phase::Fire;
-        active.fire_at = None;
+        let predicted_fire = active.fire_at.take();
         active.confirmed_fire = landing.is_some();
         let (caster, skill_id, main, instant) = (active.caster, active.skill, active.main, !active.prepared);
         let own = world.store.own() == Some(caster);
         let target = active.target;
         let point = active.point;
         let announce = own && !std::mem::replace(&mut active.using_announced, true);
+        if first && own && active.predicted && landing.is_none() {
+            // SKC-040, SKC-060 (Q-2377): the own fire on the client's clock: an instant skill's on the frame that took
+            // its key, a timed cast's at its predicted fire.
+            let fire = OwnCast {
+                skill: skill_id,
+                seq: active.seq,
+                cast: active.id,
+                start: predicted_fire.filter(|_| !instant).unwrap_or(self.time.now),
+                cooldown: active.cooldown,
+            };
+            self.start_own_cooldown(fire);
+        }
         if first {
             if instant {
                 self.start_skill_music(token);
@@ -737,6 +841,20 @@ impl FrontRuntime {
         }
         self.flush_hit_report(token);
         self.update_skill_lock();
+    }
+
+    fn start_own_cooldown(&mut self, fire: OwnCast) {
+        let tick_rate = self.world_player().map_or(20, |player| player.tick_rate);
+        let skills = self.content.tables.get("skills");
+        if let Some(hud) = &mut self.hud {
+            hud.items.hotkey.cooldowns.start_own(
+                fire,
+                |id| super::cooldown::group(skills?.get(id)?),
+                &self.content.profile,
+                tick_rate,
+                self.time.now,
+            );
+        }
     }
 
     fn start_caster_effect(&mut self, token: u32, confirmed: bool) {
@@ -833,6 +951,13 @@ impl FrontRuntime {
         let already_struck = active
             .overlay
             .is_some_and(|serial| world.store.skill_struck_at_hit(active.caster, serial));
+        // SKC-050, SKC-057 (Q-2289): a release action that replaces the cast's `cast_action` while it plays (an
+        // instant cast's at once, at its fire) takes its place as the cast's action: the main cast stays busy while it
+        // plays, and the player's commands end it as they would the `cast_action`.
+        let continues_action = release
+            && active
+                .cast_overlay
+                .is_some_and(|serial| world.store.skill_action_active(active.caster, serial));
         let npc = caster.kind != Kind::Player;
         let caster_id = caster.id;
         let own = world.store.own() == Some(caster_id);
@@ -893,7 +1018,7 @@ impl FrontRuntime {
             }
             if let Some(active) = world.skills.active.get_mut(&token) {
                 active.overlay = Some(serial);
-                if !release && action.is_some() {
+                if !release && action.is_some() || continues_action {
                     active.cast_overlay = Some(serial);
                 }
                 active.melee_target = melee_target;
@@ -908,6 +1033,13 @@ impl FrontRuntime {
             world.skills.aim_owner = None;
             self.cancel_skill_pick();
         }
+    }
+
+    /// SKC-057 (Q-2289): the rest of [`Casts::cancel_own_before_fire`]'s stop, once the frame's input is done: the
+    /// cast's aim ends (SKC-055) and the lock follows.
+    pub(crate) fn finish_own_cast_cancel(&mut self, token: u32) {
+        self.clear_cast_aim(token);
+        self.update_skill_lock();
     }
 
     fn stop_skill(&mut self, token: u32, keep_tombstone: bool) {
@@ -1038,6 +1170,8 @@ impl FrontRuntime {
         let visual = self
             .skill(landing.skill)
             .and_then(|skill| self.skill_landing_visual(skill, &landing));
+        // TST-051A item 4 (Q-2386): an entry of a skill that takes hp as it lands is a blow.
+        let damaging = takes_hp(self.content.tables.get("skill_effects"), landing.skill);
         let Some(world) = &mut self.world_entities else {
             return;
         };
@@ -1064,7 +1198,7 @@ impl FrontRuntime {
                     &world.store,
                     self.content.tables.get(cs_profile::engine::npcs::NPC_TEMPLATES),
                     &landing.entries,
-                    self.time.now,
+                    (damaging, self.time.now),
                 );
             }
         }
@@ -1190,12 +1324,14 @@ impl Cast {
             cast_effect_started: false,
             movement_stopped: false,
             instant: false,
+            item_timed: false,
             overlay: None,
             cast_overlay: None,
             melee_target: None,
             expires: 0.0,
             fire_at: None,
             fire_fraction: 1.0,
+            cooldown: 0.0,
             music_checked: false,
             hit: None,
             reported: false,
@@ -1260,7 +1396,13 @@ impl Feedback {
             }
             ServerMessage::SkillInterrupted { caster, cast, reason } if Some(*caster) == own => {
                 let skill = self.casts.remove(cast);
-                if *reason == SkillInterruptedReason::Hit {
+                // SKC-056 (Q-2378): a hit, or the player's own move or cancel before the fire, fails the cast.
+                if matches!(
+                    reason,
+                    SkillInterruptedReason::Hit
+                        | SkillInterruptedReason::Moved
+                        | SkillInterruptedReason::Cancelled
+                ) {
                     return Some(Line {
                         text: text.optional_format(HudString::CastFailed.id(), &[])?,
                         colour: 0xffff3b3b,
@@ -1334,13 +1476,88 @@ fn failed(code: SkillCode) -> SkillString {
 
 fn interrupted(reason: SkillInterruptedReason) -> Option<SkillString> {
     Some(match reason {
-        SkillInterruptedReason::Moved => SkillString::InterruptedMoved,
         SkillInterruptedReason::Stunned => SkillString::InterruptedStunned,
         SkillInterruptedReason::Silenced => SkillString::InterruptedSilenced,
         SkillInterruptedReason::TargetLost => SkillString::InterruptedTargetLost,
-        SkillInterruptedReason::Cancelled => SkillString::InterruptedCancelled,
         SkillInterruptedReason::Died => SkillString::InterruptedDied,
         SkillInterruptedReason::Zone => SkillString::InterruptedZone,
-        SkillInterruptedReason::Hit | SkillInterruptedReason::Failed => return None,
+        // SKC-056 (Q-2378): these print `hud.combat.cast_failed`; `failed` prints nothing.
+        SkillInterruptedReason::Hit
+        | SkillInterruptedReason::Moved
+        | SkillInterruptedReason::Cancelled
+        | SkillInterruptedReason::Failed => return None,
     })
+}
+
+#[cfg(test)]
+mod feedback_tests {
+    use cs_formats::strings::{self, Catalog};
+    use cs_profile::engine::{engine_tables, profile_schema};
+
+    use super::*;
+
+    /// A catalog holding the cast-failed line and one optional interruption string.
+    fn catalog() -> Catalog {
+        let mut catalog = Catalog::new("en").unwrap();
+        for (namespace, source) in [
+            ("hud", &b"'hud.combat.cast_failed'='Casting failed'"[..]),
+            (
+                "skills",
+                &b"'skills.messages.interrupted_stunned'='Stunned out of {name}'"[..],
+            ),
+        ] {
+            let table = strings::parse_source("en", namespace, source).unwrap();
+            catalog
+                .insert(
+                    &format!("strings/en/{namespace}.csstr"),
+                    strings::write(&table).unwrap(),
+                )
+                .unwrap();
+        }
+        catalog
+    }
+
+    /// SKC-056 (Q-2378): the own player's cast interrupted by a hit, or by its own move or cancel before the fire,
+    /// prints `hud.combat.cast_failed` in red; another reason prints its `skills.messages.interrupted_<reason>`
+    /// only when that string is defined; another caster's interruption prints nothing.
+    #[test]
+    fn skc_056_q_2378_a_move_or_cancel_prints_the_cast_failed_line() {
+        let profile = Profile::defaults(&profile_schema().unwrap(), &engine_tables().unwrap());
+        let catalog = catalog();
+        let text = Text {
+            profile: &profile,
+            catalog: &catalog,
+            language: "en",
+        };
+        let interrupted = |caster: EntityId, reason| ServerMessage::SkillInterrupted {
+            caster,
+            cast: 41,
+            reason,
+        };
+        let observe = |message: &ServerMessage| {
+            Feedback::default()
+                .observe(text, None, Some(1), 1, message)
+                .map(|line| (line.text, line.colour))
+        };
+        let failed = Some(("Casting failed".to_owned(), 0xffff_3b3b));
+        for reason in [
+            SkillInterruptedReason::Hit,
+            SkillInterruptedReason::Moved,
+            SkillInterruptedReason::Cancelled,
+        ] {
+            assert_eq!(observe(&interrupted(1, reason)), failed, "{reason:?}");
+            assert_eq!(
+                observe(&interrupted(2, reason)),
+                None,
+                "{reason:?}: another caster's"
+            );
+        }
+        // The other reasons keep their own strings, printed only when defined.
+        assert_eq!(
+            observe(&interrupted(1, SkillInterruptedReason::Stunned)).map(|(text, _)| text),
+            Some("Stunned out of ".to_owned())
+        );
+        assert_eq!(observe(&interrupted(1, SkillInterruptedReason::Silenced)), None);
+        assert_eq!(observe(&interrupted(1, SkillInterruptedReason::Failed)), None);
+    }
 }

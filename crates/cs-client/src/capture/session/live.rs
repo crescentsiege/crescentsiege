@@ -2099,6 +2099,8 @@ impl<'a> Live<'a> {
                 let drawn = own.and_then(|id| self.renderer.scene.entity_clips(id));
                 recorder.observe(&self.front, t, drawn);
                 recorder.hotkey_lines(t, self.front.take_hotkey_trace());
+                // TST-051A item 4 (Q-2386): the frame's own blows, a `miss` for each that did nothing unprinted.
+                recorder.own_blows(t, &self.front.take_own_blows());
                 // TST-051A: how long the own figure's main controller still blends into its clip.
                 let left = own
                     .and_then(|id| self.renderer.scene.session_main(id))

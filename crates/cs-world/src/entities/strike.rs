@@ -101,8 +101,9 @@ impl EntityStore {
 
     /// ENT-060 (Q-2289): the own entity's swings under `predicted` for one frame, before its animation.
     /// - The interval's swing: on a frame where `attack_interval` has passed since the last one (or none came
-    ///   before), with the target attackable, a predicted swing starts; a swing still playing is not restarted but
-    ///   takes the interval's place. The target not attackable then ends the chain.
+    ///   before), with the target attackable, a predicted swing starts; a swing still playing is not restarted. When
+    ///   the interval started that swing (a reaction over it ended its repeat, Q-2292) it repeats again; a movement or
+    ///   stop command's swing does not, and plays once. The target not attackable then ends the chain.
     /// - Repeats: when the interval's swing ends while the entity is `stopped`, another starts on that frame, and so
     ///   on, until `armed` goes off, another action or a movement command takes over, a reaction plays over the
     ///   swing (Q-2292; the interval passing while it still plays takes it up again), or the target is not
@@ -187,22 +188,19 @@ impl EntityStore {
         if chain.repeat.is_some() && chain.repeat != current {
             chain.repeat = None;
             if current.is_none() && own.motion.displayed.movement == Mode::Stopped {
-                chain.repeat = own.overlay(
-                    &mut self.bindings,
-                    swing_request(own, AttackKind::Strike, None, true),
-                );
+                chain.repeat = own.overlay(&mut self.bindings, interval_swing_request(own));
             }
         }
         if ready {
             if frame.attackable {
                 // Under prediction the swing timer is the last predicted swing's start.
                 self.own_predicted_swing_at = Some(now);
-                chain.repeat = playing_swing(own).or_else(|| {
-                    own.overlay(
-                        &mut self.bindings,
-                        swing_request(own, AttackKind::Strike, None, true),
-                    )
-                });
+                // Q-2289: a swing still playing is not restarted. One the interval started (a reaction may have ended
+                // its repeat, Q-2292) repeats again; a movement or stop command's swing plays once all the same.
+                chain.repeat = match playing_swing(own) {
+                    Some(serial) => own.anim.interval_swing().filter(|&interval| interval == serial),
+                    None => own.overlay(&mut self.bindings, interval_swing_request(own)),
+                };
             } else {
                 chain.repeat = None;
             }
@@ -641,6 +639,13 @@ pub(super) fn swing_request(
     request.attack = true;
     request.attack_period = period;
     request.predicted = predicted;
+    request
+}
+
+/// ENT-060 (Q-2289): the own predicted swing the interval starts, or a repeat of one; only these repeat.
+pub(super) fn interval_swing_request(attacker: &Entity) -> Request {
+    let mut request = swing_request(attacker, AttackKind::Strike, None, true);
+    request.interval = true;
     request
 }
 

@@ -141,6 +141,22 @@ impl WorldEntities {
         true
     }
 
+    /// SKC-057 (Q-2289, Q-2384): auto-attack switching off, or on against an attackable target, before the fire of the
+    /// own main cast with a cast time fails it ([`crate::skills::cast::Casts::cancel_own_before_fire`]): `SkillCancel`
+    /// goes to the server (SKS-041) and the cast lock on `controls` follows on this frame. Returns the cast's token,
+    /// whose aim [`crate::front::FrontRuntime::finish_own_cast_cancel`] ends after the frame's input.
+    pub(crate) fn cancel_own_cast_before_fire(
+        &mut self,
+        controls: &mut super::controls::WorldControls,
+        profile: &Profile,
+        messages: &mut Vec<wire::ClientMessage>,
+    ) -> Option<u32> {
+        let token = self.skills.cancel_own_before_fire(&mut self.store, profile)?;
+        controls.mover.locks.casting = self.skills.refresh_lock(&mut self.store, profile);
+        messages.push(wire::ClientMessage::SkillCancel);
+        Some(token)
+    }
+
     pub fn zone(&self) -> u16 {
         self.zone
     }

@@ -588,6 +588,8 @@ fn play(
             .hotkey_skills(skills);
         // TST-050: the notes say what became of each hotkey press.
         live.front.trace_hotkey_presses();
+        // TST-051A item 4 (Q-2386): the event line reads a `miss` from the own blows' results.
+        live.front.trace_own_blows();
         live.draws_every_frame = true;
         live.frame_dump = frames.map(|(dir, every)| live::FrameDump::new(dir, every, &steps, end));
         live.events = Some((recorder, end));
@@ -703,6 +705,12 @@ fn difference_line(difference: &Difference) -> String {
 
 /// The report for a reader: each row's verdict, its differences with their kind, times, step and limit.
 fn summary(report: &Report) -> String {
+    // Q-2388: the played defaults the server runs with.
+    let played = server::PLAYED_DEFAULTS
+        .iter()
+        .map(|(key, value, question)| format!("{key} = {value} ({question})"))
+        .collect::<Vec<_>>()
+        .join(", ");
     let mut text = format!(
         "Played sequences (TST-050, TST-051): {} passed, {} failed, {} not covered, {} not run\n\
          Limits: an event caused by input {:.3} s (2 frames) from its step's key, any other {:.3} s from the previous \
@@ -724,6 +732,13 @@ fn summary(report: &Report) -> String {
          kind, a skill_used is paired by its skill's line and a refusal by its text where the reference run gives \
          them), and each pair is held to its limit, so two kinds may come the other way round only within their \
          limits; a kind the two lines have a different number of times is listed on both sides and not paired.\n\
+         Misses (TST-051A item 4, Q-2386): CS's miss is read from the results, an own strike with damage 0 or an \
+         own cast's entry that lost no hp where the skill's effects take hp (not a status that took hold), on the \
+         frame a hit's line would show; one the client prints a line for is read from that line instead, so a \
+         blow is one event.\n\
+         Played defaults (TST-050): a played start's server runs with {played} unless the start's own [server] sets \
+         the key; hud.combat.missed_skills waits for the release (Q-2387), as the event line reads a miss from the \
+         results either way.\n\
          Clips: {CLIP_MAPPING}\n\
          Recording delay (TST-051A): {:.3} s ({}) taken off every reference time, \
          though an event that names a step never counts before its key (Q-2374); CS's action_end matches anywhere \

@@ -948,6 +948,72 @@ async fn war_103_a_zone_change_without_the_entry_fee_is_refused_not_enough_money
     assert_eq!((saved.money, saved.zone), (10, 1));
 }
 
+/// WAR-103 with NQS-104: under `warp.price_mode = 'required'` a warp's price is needed, not
+/// taken, so the entry fee is checked against all the carried money: an administrator with 22
+/// money warps through the warp-list NPC's warp (price 5) into the keep (stored fee 20), arrives,
+/// and keeps 2.
+#[tokio::test]
+async fn war_103_nqs_104_a_required_warp_price_is_not_held_back_from_the_entry_fee() {
+    let _timed = Timed::start("war_103_required_price");
+    let players: [Player; 1] = [("Admin", 1, 1)];
+    let content = content("[]", SIEGE)
+        .part("quests_party", "")
+        .file("profile/world/quests_party.toml", "[warp]\nprice_mode='required'");
+    let (social, _) = launch(content, &players, None, |db, ids| {
+        set_money(db, ids[0], 22);
+        db.commit_castle(&CastleCommit {
+            world: WORLD,
+            castles: vec![Castle {
+                id: 1,
+                rates: vec![0, 0],
+                fee: 20,
+                ..Castle::default()
+            }],
+            ..CastleCommit::default()
+        })
+        .unwrap();
+    })
+    .await;
+    let (mut gm, npcs) = join(&social, "Admin", 0).await;
+    gm.interact(npcs[&11]).unwrap();
+    let reply = next(&mut gm, |m| matches!(m, S::ZoneChange(_) | S::WarpResult(_))).await;
+    assert!(
+        matches!(&reply, S::ZoneChange(change) if change.zone == 2),
+        "{reply:?}"
+    );
+    gm.zone_ready(2).await.unwrap();
+    drop(gm);
+    let saved = social.saved(social.ids[0]).await;
+    assert_eq!((saved.money, saved.zone), (2, 2));
+}
+
+/// WAR-020 with WLD-102: a war's entry checks run before the rule `warp_allowed`: with a rule
+/// that refuses every warp `closed`, a player's warp into the closed siege's zone is answered
+/// `WarpResult { siege }` with `not_open`, not the rule's code.
+#[tokio::test]
+async fn war_020_wld_102_a_closed_war_refuses_a_warp_before_warp_allowed() {
+    let _timed = Timed::start("war_020_before_rule");
+    let players: [Player; 2] = [("Admin", 1, 1), ("Walker", 1, 1)];
+    let rules = RULES.replacen(
+        "return {",
+        "return {\n    warp_allowed=function(character, warp) return {kind=\"closed\"} end,",
+        1,
+    );
+    let (social, _) = launch(content("[]", SIEGE).rules(&rules), &players, None, |_, _| {}).await;
+    let (mut walker, npcs) = join(&social, "Walker", 1).await;
+    walker.interact(npcs[&11]).unwrap();
+    let S::WarpResult(result) = next(&mut walker, |m| matches!(m, S::WarpResult(_))).await else {
+        unreachable!()
+    };
+    assert_eq!(
+        (result.code, result.args.as_slice()),
+        (p::WarpCode::Siege, ["not_open".to_owned()].as_slice()),
+        "{result:?}"
+    );
+    drop(walker);
+    assert_eq!(social.saved(social.ids[1]).await.zone, 1);
+}
+
 /// WAR-022, WAR-102: a member of the castle owner's clan who enters the world inside an open
 /// siege's zone is one the siege admits, so it enters there and is not sent home.
 #[tokio::test]

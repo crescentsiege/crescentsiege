@@ -879,6 +879,40 @@ async fn ixs_004_client_close_zone_change_and_logout_end_the_choice_silently() {
     f.end().await;
 }
 
+/// IXS-004 with NQS-104: a warp within the zone is no zone change, so it leaves an open choice
+/// open. The warp NPC's one warp (91, to this zone) fires at once with `WarpResult { ok }`, and
+/// the choice made after it still casts and is answered `ok`, not `stale`.
+#[tokio::test]
+async fn ixs_004_a_warp_within_the_zone_keeps_the_choice_open() {
+    let _timed = Timed::start("ixs_004_same_zone_warp");
+    let mut f = Fixture::new(true, true, false).await;
+    let open = f.form_open().await;
+    f.a.interact(f.npcs[&6]).unwrap();
+    let ServerMessage::WarpResult(warped) = receive(&mut f.a, |message| {
+        matches!(
+            message,
+            ServerMessage::WarpResult(_) | ServerMessage::FormChoiceClose(_)
+        )
+    })
+    .await
+    else {
+        panic!("the warp ended the choice with a reply")
+    };
+    assert_eq!(
+        (warped.id, warped.code),
+        (91, cs_bot::proto::WarpCode::Ok),
+        "{warped:?}"
+    );
+    f.a.form_choose(FormChoose {
+        seq: 1,
+        token: open.token,
+        row: 4,
+    })
+    .unwrap();
+    item_result(&mut f.a, 1, ItemCode::Ok).await;
+    f.end().await;
+}
+
 /// IXS-011: the menu action `fortune` opens a session for the NPC with `fortune.cards`;
 /// IXS-012's order (an accept before the draw is `wrong_state`, a pick out of range
 /// `not_allowed`, a second draw `wrong_state`); IXS-013: the accept casts the fortune's skill

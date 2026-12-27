@@ -457,6 +457,9 @@ pub(super) struct Request {
     /// ENT-060 (Q-2289): the own entity's swing chain holds this swing, so when it ends while the entity is
     /// `stopped` the animation update starts the next one on that frame (see [`State::chain`]).
     repeat: bool,
+    /// ENT-060 (Q-2289): the own swing was started by the interval, or repeats one that was; only such a swing
+    /// repeats, so a movement or stop command's swing that plays when the interval passes is not taken up.
+    pub interval: bool,
     pub skill_timing: Option<(f64, Option<f32>)>,
     melee_target: Option<super::EntityId>,
     /// ENT-050, SKC-057 (Q-2289, Q-2334): a main cast's skill action that stops no movement
@@ -474,6 +477,7 @@ impl Request {
             attack: false,
             predicted: false,
             repeat: false,
+            interval: false,
             skill_timing: None,
             melee_target: None,
             keeps_moving: false,
@@ -681,6 +685,14 @@ impl State {
         }
     }
 
+    /// ENT-060 (Q-2289): the serial of the overlay when it is an own swing the interval started, or a repeat of one.
+    pub(super) fn interval_swing(&self) -> Option<u64> {
+        self.overlay
+            .as_ref()
+            .filter(|overlay| overlay.request.interval)
+            .map(|overlay| overlay.serial)
+    }
+
     /// The serial of the overlay the own swing chain holds, when one plays.
     pub(super) fn chained(&self) -> Option<u64> {
         self.overlay
@@ -699,6 +711,16 @@ impl State {
 impl Overlay {
     pub(super) fn cast(&self) -> bool {
         self.request.cast
+    }
+
+    /// SKC-051: a skill action stretched to its cast time, whose speed factor is the clip's span ÷ the cast time "so
+    /// its last frame comes at the end of the cast time". It starts with no opening blend (a blend time of 0, the
+    /// caller's, ANI-002): a blend holds the clip's first frame while it runs (ANI-004 step 2) and so would bring the
+    /// last frame, and the overlay's end, that much past the cast time. An unstretched action keeps its clip's blend.
+    fn stretched(&self) -> bool {
+        self.request
+            .skill_timing
+            .is_some_and(|(_, duration)| duration.is_some())
     }
 }
 
@@ -1274,7 +1296,12 @@ impl Entity {
                 if !overlay.started {
                     runtime.start_main(
                         overlay.choice.clip,
-                        options(overlay.choice, reset, stunned.is_none(), true),
+                        options(
+                            overlay.choice,
+                            reset || overlay.stretched(),
+                            stunned.is_none(),
+                            true,
+                        ),
                     )?;
                 }
                 base = None;
@@ -1309,7 +1336,11 @@ impl Entity {
                     runtime.start_upper_with_blend(
                         overlay.choice.clip,
                         0.0,
-                        if reset { Some(0.0) } else { overlay.choice.blend },
+                        if reset || overlay.stretched() {
+                            Some(0.0)
+                        } else {
+                            overlay.choice.blend
+                        },
                     )?;
                 }
                 let started = std::mem::replace(&mut overlay.started, true);
@@ -1446,6 +1477,7 @@ impl Entity {
     /// ENT-060 (Q-2289): a swing of the own chain ended while the entity is `stopped`: the next starts on the main
     /// controller at its first frame in this update, so no frame shows the ended swing held; the time of this frame
     /// past the old clip's end is not carried into it. Its blend from the held frame is the ordinary one (ANI-020).
+    /// The repeat counts as the interval's swing for the chain.
     fn repeat_own_swing(
         &mut self,
         bindings: &mut Bindings,
@@ -1454,7 +1486,7 @@ impl Entity {
         if self.life != Life::Alive || self.motion.displayed.movement != Mode::Stopped {
             return Ok(());
         }
-        let mut request = super::strike::swing_request(self, super::strike::AttackKind::Strike, None, true);
+        let mut request = super::strike::interval_swing_request(self);
         request.repeat = true;
         if self.overlay(bindings, request).is_some()
             && let Some(overlay) = &mut self.anim.overlay

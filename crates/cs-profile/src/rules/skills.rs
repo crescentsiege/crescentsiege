@@ -377,6 +377,8 @@ pub(super) fn signatures(world: &[RuleSignature]) -> Vec<RuleSignature> {
                 ("cast_time", cast_time(), computed(input("skill", "cast_time"))),
                 ("cooldown", cooldown(), input("skill", "cooldown")),
                 ("fire_at", optional(number(0.0, 1.0)), D::Number { value: 1.0 }),
+                // Q-2390: the cast action's blend before its first frame moves.
+                ("fire_delay", optional(number(0.0, 5.0)), D::Number { value: 0.0 }),
                 (
                     "action_time",
                     optional(number(0.0, 60.0)),
@@ -393,6 +395,8 @@ pub(super) fn signatures(world: &[RuleSignature]) -> Vec<RuleSignature> {
                 ("hp", u32_type(), input("skill", "hp_cost")),
                 ("item", optional(u32_type()), input("skill", "item")),
                 ("item_count", u16_type(), input("skill", "item_count")),
+                // Q-2375: `mp` taken only once an effect of the skill took hold on its target.
+                ("on_effect", optional(T::Bool), D::Bool { value: false }),
             ],
         ),
         rule(

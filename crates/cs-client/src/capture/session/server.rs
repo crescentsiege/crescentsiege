@@ -293,11 +293,18 @@ impl Embedded {
             recording.is_some_and(|recording| recording.played),
             server,
         );
+        // Q-2388 (TST-050): and with the played defaults the release does not give yet.
+        let played_values = played_defaults(
+            &content,
+            recording.is_some_and(|recording| recording.played),
+            server,
+        );
         if server.is_some()
             || facings.is_some()
             || held.is_some()
             || last_winner.is_some()
             || protection.is_some()
+            || !played_values.is_empty()
         {
             let copy = server_profile(
                 &content,
@@ -307,6 +314,7 @@ impl Embedded {
                     held.as_ref(),
                     last_winner,
                     protection.as_ref(),
+                    &played_values,
                 ),
                 release,
                 &files.path().join("release"),
@@ -4457,13 +4465,15 @@ fn release_items(content: &ContentBundle) -> Result<ItemProfile> {
 }
 
 /// What [`server_profile`] writes into the copy: the start's `[server]` values, its NPC facings, its held quests, the
-/// shared setup's last war winner and (Q-2355) the played start's `respawn.protect_on` with its file.
+/// shared setup's last war winner, (Q-2355) the played start's `respawn.protect_on` with its file and (Q-2388) the
+/// played defaults that change the release's values.
 type CopyInputs<'a> = (
     Option<&'a ServerProfile>,
     Option<&'a super::facing::Facings>,
     Option<&'a super::held::Held>,
     Option<u8>,
     Option<&'a (String, toml::Value)>,
+    &'a [PlayedValue],
 );
 
 /// Q-1905 (REF-020A): the copy of a release that [`server_profile`] writes for the replay's server.
@@ -4489,10 +4499,11 @@ struct ProfileCopy {
 /// `[[npc_facing]]` headings on the spawn rows they match. Q-2002: with `held`, the copy's `quests` table gives each
 /// held quest `auto_offer = none` and its `quest_scripts` table has no row for one. Q-2066: with `last_winner`, the
 /// copy's `profile/war.toml` sets `war.start_last_winner` to it ([`set_start_last_winner`]). Q-2355: with
-/// `protection` ([`played_protection`]), the copy's file of `respawn.protect_on` holds that list.
+/// `protection` ([`played_protection`]), the copy's file of `respawn.protect_on` holds that list. Q-2388: each of
+/// `played` ([`played_defaults`]) is set in its file.
 fn server_profile(
     content: &ContentBundle,
-    (server, facings, held, last_winner, protection): CopyInputs<'_>,
+    (server, facings, held, last_winner, protection, played): CopyInputs<'_>,
     release: &Path,
     dir: &Path,
     limits: &cs_pack_core::Limits,
@@ -4555,6 +4566,28 @@ fn server_profile(
         ));
         files.entry(file.clone()).or_default().push((PROTECT_ON, value));
         values.insert(PROTECT_ON.into(), given);
+    }
+    for edit in played {
+        let key = edit.key;
+        let given = schema
+            .entry(key)
+            .ok_or_else(|| format!("the profile schema has no {key} ({})", edit.question))?
+            .ty
+            .from_toml(&edit.value)
+            .map_err(|problem| format!("{key}: {problem} ({})", edit.question))?;
+        let was = content
+            .profile
+            .get(key)
+            .map_or_else(|| "unset".to_owned(), ToString::to_string);
+        notes.push(format!(
+            "{key} = {given} (was {was}): a played start's default until the release gives it ({})",
+            edit.question
+        ));
+        files
+            .entry(edit.file.clone())
+            .or_default()
+            .push((key, &edit.value));
+        values.insert(key.into(), given);
     }
     if let Some(winner) = last_winner {
         let given = schema
@@ -4767,6 +4800,54 @@ fn played_protection(
             .collect();
         (file.clone(), toml::Value::Array(kept))
     })
+}
+
+/// TST-050: the profile values a played start's server runs with in place of the release's, until a converted
+/// release gives them itself, each with the question that set it; a start's own `[server]` value for a key wins.
+/// `hud.combat.missed_skills` (false for a converted package, Q-2387) is not here: it waits for the release, as it
+/// changes only the printed line and the event line reads a miss from the results either way (TST-051A item 4),
+/// and this copy reaches the server only.
+pub(super) const PLAYED_DEFAULTS: [(&str, bool, &str); 1] = [
+    // Q-2388 (MAP-526): a skill that missed keeps its cooldown.
+    ("skills.miss_resets_cooldown", false, "Q-2388"),
+];
+
+/// A [`PLAYED_DEFAULTS`] value that changes the release's: the profile file that sets it, its key, the value and the
+/// question that set it.
+#[derive(Debug)]
+struct PlayedValue {
+    file: String,
+    key: &'static str,
+    value: toml::Value,
+    question: &'static str,
+}
+
+/// Q-2388 (TST-050): the [`PLAYED_DEFAULTS`] a played start's copy sets: each whose key a profile file of the release
+/// sets to another value and the start's own `[server]` does not set. A key the release leaves unset keeps the
+/// schema's default, which is the played value. None for any other start, which runs with the release's values.
+fn played_defaults(
+    content: &ContentBundle,
+    played: bool,
+    server: Option<&ServerProfile>,
+) -> Vec<PlayedValue> {
+    if !played {
+        return Vec::new();
+    }
+    PLAYED_DEFAULTS
+        .iter()
+        .filter(|(key, ..)| !server.is_some_and(|server| server.values.contains_key(*key)))
+        .filter_map(|&(key, value, question)| {
+            let Some(cs_profile::Origin::File(file)) = content.profile.origin(key) else {
+                return None;
+            };
+            (content.profile.bool(key) != Some(value)).then(|| PlayedValue {
+                file: file.clone(),
+                key,
+                value: toml::Value::Boolean(value),
+                question,
+            })
+        })
+        .collect()
 }
 
 /// Q-2066 (SES-011): the server profile key giving the realm's last war winner while no war has finished.

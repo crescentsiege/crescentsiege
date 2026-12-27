@@ -142,6 +142,22 @@ keys=['KeyR']
     source
 }
 
+/// [`hotbar_source`] with `settings` added to its skills file.
+fn hotbar_source_with(settings: &str) -> cs_profile::MemorySource {
+    use cs_profile::ProfileSource;
+
+    let mut source = hotbar_source();
+    let skills = String::from_utf8(source.read("profile/skills.toml", 32768).unwrap()).unwrap();
+    source.insert(
+        "profile/skills.toml",
+        skills.replace(
+            "queue_classes = [1]\n",
+            &format!("queue_classes = [1]\n{settings}\n"),
+        ),
+    );
+    source
+}
+
 fn skill_window() -> layout::Layout {
     let mut children = node("root.children", "tab_0", "[5,27,55,47]", "kind='button'");
     for i in 0..9 {
@@ -614,11 +630,16 @@ fn t_skc_04_place_count_mouse_and_validate_mixed_slots() {
     }
 }
 
+/// T-SKC-04 (SKC-035; Q-2385): with the bow's `skills.auto_attack` row matching (kind 7 in the left hand), skills
+/// pressed during the second skill's cast are queued one at a time, the latest eligible one replacing the last: the
+/// second skill itself is not queued again, the `no_queue` skill and the one cooling down are refused, and the latest
+/// is triggered when the cast ends.
 #[test]
 fn t_skc_04_keeps_only_the_latest_eligible_queued_main_skill() {
     use cs_client::session::messages::{CooldownEntry, CooldownKey};
     let script = WorldScript::new(OWN)
         .at(0, target_spawn(OTHER, EntityKind::Monster, 0.0, 2.0, 2, 0))
+        .at(0, target_equipment(&[(9, 500)]))
         .at(
             0,
             ServerMessage::Cooldowns {
@@ -662,7 +683,10 @@ fn t_skc_04_keeps_only_the_latest_eligible_queued_main_skill() {
                 ),
             ],
         );
-    let (mut front, mut clock, log, _dir) = start_bar(script);
+    let source = hotbar_source_with("auto_attack = [{classes=[1], weapon_kinds=[7], hand='left', skill=17}]");
+    let dir = tempfile::tempdir().unwrap();
+    let (mut front, mut clock, log) =
+        start_bar_with_tables(script, &source, dir.path(), |_| {}, targeting_items);
     open_skills(&mut front, &mut clock);
     // Familiar skills are omitted, so the entries after POINTS start at slot 5.
     for index in [1, 6, 5, 7] {
@@ -690,6 +714,178 @@ fn t_skc_04_keeps_only_the_latest_eligible_queued_main_skill() {
         target_step(&mut front, &mut clock, &mut picks);
     }
     assert_eq!(skill_requests(&log), [cast(1, SECOND), cast(2, REPLACEMENT)]);
+}
+
+/// T-SKC-06 (SKC-057, SKC-050, SKS-039, SKS-041; Q-2384): under `busy_through_action`, an item's cast is cancelled
+/// like any other, also while its request is unanswered. In the `behind` view with auto-attack on against the monster,
+/// the first slot's item 101 names skill 39, which has a 1 s cast time; its `ItemUse` is answered only 15 ticks later.
+/// R switching auto-attack off before any answer releases the cast lock on that frame and sends one `SkillCancel`.
+/// The late `SkillCastStart` and the server's `SkillInterrupted { cancelled }` present nothing and lock nothing again,
+/// and a further main trigger is accepted.
+#[test]
+fn skc_057_q_2384_r_off_cancels_an_item_cast_still_in_its_request() {
+    use cs_client::{session::skills::SkillInterruptedReason, skills::cast::CastVisual};
+    const USE_ITEM: u32 = 101;
+    const TIMED: u32 = 39;
+    let use_item = ClientMessage::ItemUse {
+        seq: 0,
+        at: at(BAG, 0),
+        serial: u64::from(USE_ITEM),
+        target: None,
+        point: None,
+        status: None,
+    };
+    let script = WorldScript::new(OWN)
+        .at(0, target_spawn(OTHER, EntityKind::Monster, 0.0, 2.0, 2, 0))
+        .at(0, snapshot(0, 0, 20, vec![(at(BAG, 0), stack(USE_ITEM, 2))]))
+        .on_send(
+            use_item.clone(),
+            [
+                (
+                    15,
+                    ServerMessage::SkillCastStart {
+                        caster: OWN,
+                        cast: 60,
+                        skill: TIMED,
+                        target: None,
+                        point: None,
+                        cast_time: 1.0,
+                        seq: None,
+                    },
+                ),
+                (
+                    15,
+                    ServerMessage::ItemResult {
+                        seq: 0,
+                        code: ItemCode::Ok,
+                        detail: None,
+                    },
+                ),
+            ],
+        )
+        .on_send(
+            ClientMessage::SkillCancel,
+            [(
+                15,
+                ServerMessage::SkillInterrupted {
+                    caster: OWN,
+                    cast: 60,
+                    reason: SkillInterruptedReason::Cancelled,
+                },
+            )],
+        );
+    let mut source = hotbar_source_with("busy_through_action = true");
+    source.insert(
+        cs_profile::engine::controls::CONTROLS_FILE,
+        "[camera]\nstart_view='behind'\n[hotkeys]\npages=3",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let (mut front, mut clock, log) = start_bar_with_tables(
+        script,
+        &source,
+        dir.path(),
+        |store| {
+            store.login_ok(1).unwrap();
+            store.select_character(1, 42).unwrap();
+            store.wait_for_worker().unwrap();
+            let mut values: toml::Table =
+                format!("slots = [{{ layout=1, page=0, slot=0, ref=\"item:{USE_ITEM}\" }}]")
+                    .parse()
+                    .unwrap();
+            store
+                .commit("state.hotkeys", values.remove("slots").unwrap())
+                .unwrap();
+        },
+        |content| {
+            let engine = engine_tables().unwrap();
+            let mut items = cs_formats::table::TableBuilder::new(engine.get("items").unwrap());
+            assert!(
+                items.push_row(
+                    RowInput::new(())
+                        .with("id", USE_ITEM)
+                        .with("name", "items.fixture")
+                        .with("category", "other")
+                        .with("stack_max", 50_u32)
+                        .with("icon", ICON)
+                        .with("use_skill", TIMED)
+                )
+            );
+            content.tables.insert(
+                "items".into(),
+                cs_formats::table::Table::from_bytes(
+                    items.finish(&cs_formats::table::NoResolver).unwrap().bytes(),
+                )
+                .unwrap(),
+            );
+            let mut skills = cs_formats::table::TableBuilder::new(engine.get("skills").unwrap());
+            for (id, cast_time) in [(REPLACEMENT, 0.0), (TIMED, 1.0)] {
+                assert!(
+                    skills.push_row(
+                        RowInput::new(())
+                            .with("id", id)
+                            .with("name", "skills.fixture")
+                            .with("icon", SKILL_ICON)
+                            .with("aim", "self")
+                            .with("affects", "self")
+                            .with("cast_time", cast_time)
+                    )
+                );
+            }
+            content.tables.insert(
+                "skills".into(),
+                cs_formats::table::Table::from_bytes(
+                    skills.finish(&cs_formats::table::NoResolver).unwrap().bytes(),
+                )
+                .unwrap(),
+            );
+        },
+    );
+    let locked = |front: &FrontRuntime| front.world_controls().unwrap().mover.locks.casting;
+    let mut picks = PickFixture::default();
+    press_target(&mut front, &mut clock, &mut picks, KeyCode::KeyZ);
+    press_target(&mut front, &mut clock, &mut picks, KeyCode::KeyR);
+    assert!(front.world_auto_attack());
+    press_target(&mut front, &mut clock, &mut picks, KeyCode::Digit1);
+    let item_uses: Vec<_> = log
+        .messages()
+        .into_iter()
+        .filter(|entry| matches!(entry.message, ClientMessage::ItemUse { .. }))
+        .map(|entry| entry.message)
+        .collect();
+    assert_eq!(item_uses, [use_item]);
+    assert!(locked(&front), "the item's request holds the cast lock");
+    front.take_skill_visuals();
+    let sent = log.messages().len();
+    press_target(&mut front, &mut clock, &mut picks, KeyCode::KeyR);
+    assert!(!front.world_auto_attack());
+    assert!(!locked(&front), "going off failed the item's cast in its request");
+    let cancels = log
+        .messages()
+        .into_iter()
+        .skip(sent)
+        .filter(|entry| entry.message == ClientMessage::SkillCancel)
+        .count();
+    assert_eq!(cancels, 1);
+    let mut visuals = Vec::new();
+    for frame in 0..30 {
+        target_step(&mut front, &mut clock, &mut picks);
+        visuals.extend(front.take_skill_visuals());
+        assert!(!locked(&front), "frame {frame}: the late answer locks nothing");
+    }
+    assert!(
+        !visuals
+            .iter()
+            .any(|visual| matches!(visual, CastVisual::Fire(_) | CastVisual::Prepare { .. })),
+        "the cancelled cast presents nothing: {visuals:?}"
+    );
+    assert!(skill_requests(&log).is_empty());
+    front.request_cast(REPLACEMENT, None);
+    target_step(&mut front, &mut clock, &mut picks);
+    assert_eq!(
+        skill_requests(&log),
+        [cast(1, REPLACEMENT)],
+        "a further trigger is accepted"
+    );
 }
 
 #[test]

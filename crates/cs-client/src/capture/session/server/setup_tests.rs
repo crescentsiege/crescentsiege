@@ -8011,6 +8011,67 @@ fn tst_050_q2355_a_played_start_that_sets_protect_on_keeps_its_own_value() {
     assert!(!notes.iter().any(|note| note.contains("Q-2355")), "{notes:?}");
 }
 
+/// Q-2388 (TST-050): a release whose profile frees a missed skill's cooldown, with the skill string its `skills` part
+/// requires.
+const MISS_RESETS: [(&str, &str); 2] = [
+    ("profile/skills.toml", "miss_resets_cooldown = true\n"),
+    (
+        "strings/en/skills.toml",
+        "\"skills.class.offer\" = 'Change class?'\n",
+    ),
+];
+
+/// Starts the replay's server for the played sequence start `start` on the [`MISS_RESETS`] release, and returns the
+/// `skills.miss_resets_cooldown` its loaded profile reads, with the replay's setup notes.
+fn played_miss_resets(start: &str) -> (Option<bool>, Vec<String>) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let release = release(&root.join("content"), None, "per_level", &MISS_RESETS, &[]);
+    let folder = root.join("sequences/warrior/cooldown");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("start.toml"), start).unwrap();
+    fs::write(
+        folder.join("steps.toml"),
+        "[session]\nrate = 30\n[[step]]\nt = 1.0\naction = 'wait'\n",
+    )
+    .unwrap();
+    let (recording, _) = Recording::read_sequence(&folder, "cooldown".into()).unwrap();
+    assert!(recording.played);
+    let source = Content::open(&release).unwrap();
+    let local = Embedded::start(&recording, &source, &release, root).unwrap();
+    let value = local.content().profile.bool("skills.miss_resets_cooldown");
+    let notes = local.notes.clone();
+    local.shutdown().unwrap();
+    (value, notes)
+}
+
+/// Q-2388 (TST-050, MAP-526): a played start's server runs with `skills.miss_resets_cooldown` false, the played
+/// default, in place of the release's true, through the replay's copy of the release; the setup notes say so.
+#[test]
+fn tst_050_q2388_a_played_start_s_server_keeps_a_missed_skill_s_cooldown() {
+    let (value, notes) = played_miss_resets(&format!("[session.start]\n{CHARACTER}"));
+    assert_eq!(value, Some(false), "{notes:?}");
+    assert!(
+        notes.iter().any(
+            |note| note.starts_with("skills.miss_resets_cooldown = false (was true)")
+                && note.ends_with("(Q-2388)")
+        ),
+        "{notes:?}"
+    );
+}
+
+/// Q-2388: a played start whose own `[session.start.server]` sets `skills.miss_resets_cooldown` runs with its value.
+#[test]
+fn tst_050_q2388_a_played_start_s_own_server_value_wins() {
+    let start = format!(
+        "[session.start]\n{CHARACTER}[session.start.server]\n\"skills.miss_resets_cooldown\" = true\n\
+         server_notes = 'the recorded server freed the cooldown of a missed skill'\n"
+    );
+    let (value, notes) = played_miss_resets(&start);
+    assert_eq!(value, Some(true), "{notes:?}");
+    assert!(!notes.iter().any(|note| note.contains("Q-2388")), "{notes:?}");
+}
+
 /// Q-2355: a start that is not a played sequence's runs with the release's protection on entry.
 #[test]
 fn tst_050_q2355_a_setup_start_keeps_the_protection_on_entry() {

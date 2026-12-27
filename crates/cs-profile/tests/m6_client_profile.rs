@@ -374,6 +374,7 @@ fn t_hud_01_structured_keys_validate_rows_ranges_and_references() {
         ("chat.history", "chat.history = 51"),
         ("chat.max_input", "chat.max_input = 513"),
         ("target.hp_from_events", "target.hp_from_events = 'true'"),
+        ("combat.missed_skills", "combat.missed_skills = 'false'"),
         ("minimap.zoom_min", "minimap.zoom_min = 7"),
         ("minimap.zoom_step", "minimap.zoom_step = 257"),
         ("minimap.repeat", "minimap.repeat = 61"),

@@ -30,15 +30,22 @@ fn base_clips() -> ClipTable {
     .unwrap()
 }
 
-/// A world session with fixed frames of `1 / fps` seconds.
+/// A world session with fixed frames of `1 / fps` seconds, in the default view (`orbit`, the click-to-move view).
 fn session(fps: u32) -> (FrontRuntime, FrameLoop, Recording) {
+    session_in(fps, None)
+}
+
+/// [`session`] starting in the camera view `view`, or the default one.
+fn session_in(fps: u32, view: Option<&str>) -> (FrontRuntime, FrameLoop, Recording) {
     let step = format!("{}", 1.0 / f64::from(fps));
-    movement_session_at_step(
-        WorldScript::new(OWN),
-        &fixture::source(false, false).unwrap(),
-        &step,
-        |_| {},
-    )
+    let mut source = fixture::source(false, false).unwrap();
+    if let Some(view) = view {
+        source = source.with(
+            cs_profile::engine::controls::CONTROLS_FILE,
+            format!("[camera]\nstart_view = '{view}'"),
+        );
+    }
+    movement_session_at_step(WorldScript::new(OWN), &source, &step, |_| {})
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -155,55 +162,77 @@ fn into_fence(
 }
 
 /// INP-093, ANI-002, ENT-051 (Q-2330; crescentsiege#156): `move_forward` (running and walking) or `move_back` held
-/// against a fence for 1 s, at 30, 60 and 144 frames a second: on every frame after the contact the held key's command
-/// starts the moving clip and its blocked step the standing clip, so the figure shows the moving clip's first frame,
-/// blended toward the standing clip by one frame's time at most. Exactly one stop is reported, and nothing after it.
-/// After the release the standing clip has blended in fully once its blend time has passed.
+/// against a fence for 1 s, at 30, 60 and 144 frames a second, in the click-to-move view and in the follow view: on
+/// every frame after the contact the held key's command sets the moving state again and its blocked start takes it
+/// back to `stopped`, so the figure starts the moving clip and then the standing clip and shows the moving clip's
+/// first frame, blended toward the standing clip by one frame's time at most. Exactly one stop is reported, and nothing
+/// after it. After the release the standing clip has blended in fully once its blend time has passed.
 #[test]
 fn inp_093_held_key_against_an_obstacle_leans_into_it() {
-    for fps in [30, 60, 144] {
-        for drive in [Drive::Run, Drive::Walk, Drive::Back] {
-            let context = format!("{fps} fps, {drive:?}");
-            let (mut front, mut clock, log) = session(fps);
-            let rig = fixture_rig();
-            let clips = base_clips();
-            let layers = Layers::default();
-            let world = FenceWorld::default();
-            step_player(&mut front, &mut clock);
-            let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
-            let dt = 1.0 / fps as f32;
-            into_fence(&mut front, &mut clock, &world, &mut actor, drive);
-            assert_eq!(stop_reports(&log), 1, "{context}: the contact's stop is reported");
-            let reports = move_reports(&log);
-            let leaning = own_position(&front);
-            for frame in 1..=fps {
-                animate_step_in(&world, &mut front, &mut clock, &mut actor);
-                let context = format!("{context}, frame {frame} after the contact");
-                assert_eq!(own_mode(&front), Mode::Stopped, "{context}");
-                assert_eq!(own_position(&front), leaning, "{context}: the player stays");
-                assert_leaning(&actor, &clips, drive.clip(), dt, &context);
+    for (view, click_to_move) in [(None, true), (Some("behind"), false)] {
+        for fps in [30, 60, 144] {
+            for drive in [Drive::Run, Drive::Walk, Drive::Back] {
+                held_against_a_fence(view, click_to_move, fps, drive);
             }
-            assert_eq!(
-                move_reports(&log),
-                reports,
-                "{context}: nothing further is reported"
-            );
-            key(&mut front, drive.key(), false);
-            let frames = (STAND_BLEND / dt).ceil() as u32 + 1;
-            for _ in 0..frames {
-                animate_step_in(&world, &mut front, &mut clock, &mut actor);
-            }
-            let main = actor[0].1.main();
-            assert_eq!(main.clip, clips.index_of("idle").unwrap(), "{context}: released");
-            assert_eq!(main.blend, None, "{context}: the standing clip has blended in");
-            assert_eq!(
-                stop_reports(&log),
-                1,
-                "{context}: the release reports no second stop"
-            );
-            assert_eq!(move_reports(&log), reports, "{context}: nor anything else");
         }
     }
+}
+
+/// One case of [`inp_093_held_key_against_an_obstacle_leans_into_it`].
+fn held_against_a_fence(view: Option<&str>, click_to_move: bool, fps: u32, drive: Drive) {
+    let context = format!("{view:?} view, {fps} fps, {drive:?}");
+    let (mut front, mut clock, log) = session_in(fps, view);
+    assert_eq!(
+        front
+            .world_controls()
+            .unwrap()
+            .camera
+            .click_to_move(&front.content.profile),
+        click_to_move,
+        "{context}"
+    );
+    let rig = fixture_rig();
+    let clips = base_clips();
+    let layers = Layers::default();
+    let world = FenceWorld::default();
+    step_player(&mut front, &mut clock);
+    let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+    let dt = 1.0 / fps as f32;
+    into_fence(&mut front, &mut clock, &world, &mut actor, drive);
+    assert_eq!(stop_reports(&log), 1, "{context}: the contact's stop is reported");
+    let reports = move_reports(&log);
+    let leaning = own_position(&front);
+    for frame in 1..=fps {
+        animate_step_in(&world, &mut front, &mut clock, &mut actor);
+        let context = format!("{context}, frame {frame} after the contact");
+        assert_eq!(own_mode(&front), Mode::Stopped, "{context}");
+        assert_eq!(
+            front.world_controls().unwrap().passed_moving(),
+            Some(drive.mode()),
+            "{context}: the held key's command set the moving state, its blocked start stopped it"
+        );
+        assert_eq!(own_position(&front), leaning, "{context}: the player stays");
+        assert_leaning(&actor, &clips, drive.clip(), dt, &context);
+    }
+    assert_eq!(
+        move_reports(&log),
+        reports,
+        "{context}: nothing further is reported"
+    );
+    key(&mut front, drive.key(), false);
+    let frames = (STAND_BLEND / dt).ceil() as u32 + 1;
+    for _ in 0..frames {
+        animate_step_in(&world, &mut front, &mut clock, &mut actor);
+    }
+    let main = actor[0].1.main();
+    assert_eq!(main.clip, clips.index_of("idle").unwrap(), "{context}: released");
+    assert_eq!(main.blend, None, "{context}: the standing clip has blended in");
+    assert_eq!(
+        stop_reports(&log),
+        1,
+        "{context}: the release reports no second stop"
+    );
+    assert_eq!(move_reports(&log), reports, "{context}: nor anything else");
 }
 
 fn marker(front: &FrontRuntime) -> Option<ShownMarker> {

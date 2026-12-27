@@ -319,6 +319,140 @@ end
     a.server.shutdown().await.unwrap();
 }
 
+/// SKS-034 (Q-2390): a main cast fires at exactly the start tick + ⌈(cast time × `fire_at` +
+/// `fire_delay`) × 20⌉, never a tick earlier. With a 0.55 s cast time: `fire_at` 1 and
+/// `fire_delay` 0, or no `fire_delay`, fire after 11 ticks; `fire_delay` 0.2 after 15; `fire_at`
+/// 0.5 after 6, and 10 with the delay. `SkillCastStart` still carries the cast time alone. The
+/// delay is bounded as the other outputs are: 5 s is taken (111 ticks); above it the rule's answer
+/// is refused and the row's 2 s column decides (40 ticks). A background cast has no action to
+/// blend and fires after its 11 ticks whatever the delay, and a cast with a cast time of 0 ignores
+/// it and fires at once.
+#[tokio::test]
+async fn sks_034_q_2390_a_main_cast_fires_its_fire_delay_later() {
+    let _timed = Timed::start("sks_034_q_2390_fire_delay");
+    // Skill id, `fire_at`, `fire_delay` (absent for none), cast time, ticks to the fire.
+    let cases = [
+        (300, "1", Some("0"), 0.55, 11),
+        (301, "1", None, 0.55, 11),
+        (302, "1", Some("0.2"), 0.55, 15),
+        (303, "0.5", Some("0"), 0.55, 6),
+        (304, "0.5", Some("0.2"), 0.55, 10),
+        (305, "1", Some("5"), 0.55, 111),
+        (306, "1", Some("5.01"), 2.0, 40),
+    ];
+    let mut skills = format!(
+        "{}\n{}\n",
+        include_str!("../../zone/skills_cast.toml"),
+        include_str!("../../zone/skills_effects.toml"),
+    );
+    let mut rules = String::from("rules.skill_timing = function(caster, skill)\n");
+    for (id, fire_at, fire_delay, _, _) in cases {
+        skills.push_str(&format!(
+            "[[row]]\nid = {id}\nname = \"test.fire_delay_{id}\"\naim = \"self\"\naffects = \"self\"\ncast_time = 2\n"
+        ));
+        let delay = fire_delay.map_or(String::new(), |delay| format!(", fire_delay = {delay}"));
+        rules.push_str(&format!(
+            "    if skill.id == {id} then return {{cast_time = 0.55, cooldown = 0, fire_at = {fire_at}{delay}}} end\n"
+        ));
+    }
+    rules.push_str(
+        "    local time = if skill.id == 31 then 0 else 0.55\n    \
+         return {cast_time = time, cooldown = 0, fire_delay = 0.2}\nend\n",
+    );
+    let files = [("tables/skills.toml", skills.as_str())];
+    let extras = ArenaExtras {
+        rules: &rules,
+        files: &files,
+        ..ArenaExtras::default()
+    };
+    let mut a = Arena::configured(1, false, false, false, None, extras).await;
+    for (id, fire_at, fire_delay, cast_time, ticks) in cases {
+        let case = format!("fire_at {fire_at}, fire_delay {fire_delay:?}");
+        a.caster.skill_cast(request(id, None, None)).unwrap();
+        let main = start(&mut a.caster, id).await;
+        assert_eq!(main.cast_time, cast_time, "{case}");
+        a.tick(ticks - 1).await;
+        a.quiet_cast().await;
+        a.tick(1).await;
+        assert_eq!(fire(&mut a.caster, id).await.cast, main.cast, "{case}");
+        effect(&mut a.caster, main.cast).await;
+    }
+
+    a.caster.skill_cast(request(2, None, None)).unwrap();
+    let background = start(&mut a.caster, 2).await;
+    a.tick(10).await;
+    a.quiet_cast().await;
+    a.tick(1).await;
+    assert_eq!(fire(&mut a.caster, 2).await.cast, background.cast);
+    effect(&mut a.caster, background.cast).await;
+
+    a.caster.skill_cast(request(31, None, None)).unwrap();
+    let instant = fire(&mut a.caster, 31).await;
+    effect(&mut a.caster, instant.cast).await;
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-034, SKS-039 (Q-2390): with `skills.busy_through_action`, an automatic cast that falls due
+/// in the pause after the last one's fire is not tried (no `SkillFailed { busy }`, no other
+/// refusal) and starts on the first tick after the pause. The automatic skill takes 0.5 s with a
+/// 0.2 s `fire_delay` and a 1 s `action_time`: started on tick S it fires on S + 14, its pause
+/// runs to S + 34, and the next cast, due by the 1 s interval (cast time + the 0.5 s gap) on
+/// S + 20, starts on S + 34.
+#[tokio::test]
+async fn sks_034_039_q_2390_an_automatic_cast_due_in_the_pause_after_fire_waits_for_its_end() {
+    let _timed = Timed::start("sks_039_q_2390_automatic_pause");
+    let rules = "rules.skill_timing = function(caster, skill)
+    if skill.id == 34 then
+        return {cast_time = 0.5, cooldown = 0, fire_delay = 0.2, action_time = 1}
+    end
+    return {cast_time = skill.cast_time, cooldown = skill.cooldown}
+end
+";
+    let mut a = Arena::with_rules(1, false, false, false, rules, "busy_through_action = true").await;
+    a.command(Command::MoveNpc(a.npc, [7.0, 0.0, 4.0])).await;
+    a.caster
+        .move_item(cs_bot::proto::ItemMove {
+            seq: 80,
+            from: Pos { area: 1, index: 4 },
+            to: Pos { area: 0, index: 0 },
+            serial: 14,
+            count: 0,
+        })
+        .unwrap();
+    item_ok(&mut a.caster, 80).await;
+    a.caster.attack_start(a.npc).unwrap();
+    zone_barrier(&mut a.caster, a.npc, casting).await;
+    let started = |message: ServerMessage| match message {
+        ServerMessage::SkillCastStart(start) if start.skill == 34 => Some(start.cast_time),
+        _ => None,
+    };
+    let unwanted = |message: &ServerMessage| {
+        matches!(
+            message,
+            ServerMessage::SkillCastStart(_) | ServerMessage::SkillFire(_) | ServerMessage::SkillFailed(_)
+        )
+    };
+    for _ in 0..2 {
+        a.tick(1).await;
+        assert_eq!(world_message(&mut a.caster, started).await, 0.5);
+        a.tick(13).await;
+        zone_barrier(&mut a.caster, a.npc, unwanted).await;
+        a.tick(1).await;
+        world_message(&mut a.caster, |message| match message {
+            ServerMessage::SkillFire(fire) if fire.skill == 34 => Some(()),
+            _ => None,
+        })
+        .await;
+        zone_barrier(&mut a.caster, a.npc, unwanted).await;
+        // The interval falls due 6 ticks later, inside the 20-tick pause.
+        a.tick(19).await;
+        zone_barrier(&mut a.caster, a.npc, unwanted).await;
+    }
+    a.tick(1).await;
+    assert_eq!(world_message(&mut a.caster, started).await, 0.5);
+    a.server.shutdown().await.unwrap();
+}
+
 /// SKS-034 (Q-2367): a requested cast counts its time from its arrival, not from the tick
 /// boundary before it. A 0.75 s main cast arriving 17 ms into a tick fires on the 16th tick (the
 /// first at or after arrival + 0.75 s), never on the 15th; one arriving on the boundary fires on
@@ -1754,4 +1888,432 @@ async fn sks_039_the_automatic_interval_adds_the_cast_time_to_the_gap() {
     a.tick(6).await;
     world_message(&mut a.caster, started).await;
     a.server.shutdown().await.unwrap();
+}
+
+/// SKS-110 `skill_cost.on_effect` (Q-2375): with `on_effect` the `mp` cost is checked before the
+/// cast as always but taken only when an effect took hold on the target. A status that lands
+/// takes it once, in a vitals update after `SkillFire` and just before the cast's `SkillEffect`
+/// (Q-2389), also when two effects take hold; against an immune target the cast still fires and
+/// starts its cooldown and the mana stays; an `mp` above the caster's mana is refused `no_mp` as
+/// before. Without the field (or with a wrong-typed one,
+/// which fails the call and falls back to the columns) the mana is taken at fire, immune or not.
+#[tokio::test]
+async fn sks_110_q_2375_an_on_effect_mp_cost_is_taken_only_when_an_effect_takes_hold() {
+    let _timed = Timed::start("sks_110_q_2375");
+    let rules = "rules.skill_cost = function(caster, skill)
+    if skill.id == 290 or skill.id == 291 or skill.id == 292 then
+        return {mp = 7, hp = 0, item_count = 0, on_effect = true}
+    end
+    if skill.id == 293 then return {mp = 7, hp = 0, item_count = 0} end
+    if skill.id == 294 then return {mp = 60, hp = 0, item_count = 0, on_effect = true} end
+    if skill.id == 295 then return {mp = 7, hp = 0, item_count = 0, on_effect = 1} end
+    return {mp = 0, hp = 0, item_count = 1}
+end
+";
+    let names = [
+        (290, "test.effect_cost"),
+        (291, "test.effect_cost_twice"),
+        (292, "test.effect_cost_immune"),
+        (293, "test.fire_cost_immune"),
+        (294, "test.effect_cost_short"),
+        (295, "test.effect_cost_wrong_type"),
+    ];
+    let rows: String = names
+        .iter()
+        .map(|(id, name)| {
+            format!(
+                "[[row]]\nid = {id}\nname = \"{name}\"\naim = \"target\"\naffects = \"everyone\"\n\
+                 range_mode = \"unlimited\"\ncooldown = 5\nmp_cost = 3\n"
+            )
+        })
+        .collect();
+    let effects: String = names
+        .iter()
+        .map(|(id, _)| {
+            format!(
+                "[[row]]\nskill = {id}\norder = 0\nkind = \"status\"\nstatus = 4\nduration = -1\n\
+                 beneficial = false\n"
+            )
+        })
+        .chain([
+            "[[row]]\nskill = 291\norder = 1\nkind = \"spell\"\namount = -1\nhit_mode = \"always\"\n"
+                .to_owned(),
+        ])
+        .collect();
+    let skills = format!(
+        "{}\n{}\n{rows}",
+        include_str!("../../zone/skills_cast.toml"),
+        include_str!("../../zone/skills_effects.toml"),
+    );
+    let effects = format!(
+        "{}\n{}\n{effects}",
+        include_str!("../../zone/skills_cast_effects.toml"),
+        include_str!("../../zone/skills_effects_rows.toml"),
+    );
+    let files = [
+        ("tables/skills.toml", skills.as_str()),
+        ("tables/skill_effects.toml", effects.as_str()),
+    ];
+    let extras = ArenaExtras {
+        rules,
+        files: &files,
+        ..ArenaExtras::default()
+    };
+    let mut a = Arena::configured(1, false, false, false, None, extras).await;
+    let peer = a.peer;
+    let full = a.mp().await;
+
+    // The status takes hold: 7 mp once, in a vitals update just before the `SkillEffect` (Q-2389).
+    a.caster.skill_cast(request(290, Some(peer), None)).unwrap();
+    let paid = full - 7;
+    let order = timeout(WATCHDOG, async {
+        let mut order = Vec::new();
+        while order.len() < 3 {
+            match a.caster.recv().await.unwrap() {
+                ServerMessage::SkillFire(fire) if fire.skill == 290 => order.push("fire"),
+                ServerMessage::SkillEffect(effect) => {
+                    assert_eq!(effect.entries[0].result, SkillHitResult::Hit);
+                    order.push("effect");
+                }
+                ServerMessage::SelfStats(stats) if stats.mp == paid => order.push("cost"),
+                _ => {}
+            }
+        }
+        order
+    })
+    .await
+    .unwrap();
+    assert_eq!(order, ["fire", "cost", "effect"]);
+    assert_eq!(a.mp().await, paid);
+
+    // A status and a spell both take hold: still 7 mp, once per cast.
+    let both = land(&mut a.caster, 291, Some(peer), None).await;
+    assert_eq!(
+        (both.entries[0].result, both.entries[0].hp),
+        (SkillHitResult::Hit, -1)
+    );
+    assert_eq!(a.mp().await, paid - 7);
+
+    // Immune: nothing takes hold, so the mana stays; the cast fired and its cooldown runs.
+    a.command(Command::Protect(peer, true)).await;
+    let before = a.mp().await;
+    a.caster.skill_cast(request(292, Some(peer), None)).unwrap();
+    let shot = fire(&mut a.caster, 292).await;
+    assert_eq!(shot.cooldown, Some(5.0));
+    let immune = effect(&mut a.caster, shot.cast).await;
+    assert_eq!(immune.entries[0].result, SkillHitResult::Immune);
+    assert_eq!(a.mp().await, before);
+    a.caster.skill_cast(request(292, Some(peer), None)).unwrap();
+    failed(&mut a.caster, SkillCode::Cooldown).await;
+
+    // Without `on_effect` the cost is taken at fire, even against the immune target.
+    let plain = land(&mut a.caster, 293, Some(peer), None).await;
+    assert_eq!(plain.entries[0].result, SkillHitResult::Immune);
+    assert_eq!(a.mp().await, before - 7);
+
+    // The check before the cast is unchanged: more mp than the caster has is refused.
+    a.caster.skill_cast(request(294, Some(peer), None)).unwrap();
+    failed(&mut a.caster, SkillCode::NoMp).await;
+    assert_eq!(a.mp().await, before - 7);
+
+    // A wrong-typed `on_effect` fails the call like any wrong-typed output: the columns apply.
+    let fallback = land(&mut a.caster, 295, Some(peer), None).await;
+    assert_eq!(fallback.entries[0].result, SkillHitResult::Immune);
+    assert_eq!(a.mp().await, before - 10);
+    a.server.shutdown().await.unwrap();
+}
+
+/// The caster arena with skill 34 (instant, main slot, at a target) striking with a weapon
+/// strike and an `action_time` of 1 s (20 ticks), with `skills.busy_through_action = busy`.
+async fn melee_skill_arena(busy: bool) -> Arena {
+    let rules = r#"
+rules.skill_timing = function(caster, skill)
+    return {cast_time = skill.cast_time, cooldown = skill.cooldown,
+            action_time = if skill.id == 34 then 1 else 0}
+end
+"#;
+    let settings = format!("busy_through_action = {busy}");
+    let effects = format!(
+        "{}\n{}\n[[row]]\nskill = 34\norder = 0\nkind = \"strike\"\nhit_mode = \"always\"\n",
+        include_str!("../../zone/skills_cast_effects.toml"),
+        include_str!("../../zone/skills_effects_rows.toml"),
+    );
+    let files = [("tables/skill_effects.toml", effects.as_str())];
+    let extras = ArenaExtras {
+        rules,
+        settings: &settings,
+        files: &files,
+        ..ArenaExtras::default()
+    };
+    let a = Arena::configured(1, false, false, false, None, extras).await;
+    a.command(Command::MoveNpc(a.npc, [7.0, 0.0, 4.0])).await;
+    a
+}
+
+/// The caster's next own `AttackResult`.
+async fn own_attack(a: &mut Arena) {
+    let owner = a.owner;
+    world_message(&mut a.caster, |message| match message {
+        ServerMessage::AttackResult(hit) if hit.attacker == owner => Some(()),
+        _ => None,
+    })
+    .await;
+}
+
+/// No own `AttackResult` queued for the caster up to a zone round trip.
+async fn no_own_attack(a: &mut Arena) {
+    let (owner, npc) = (a.owner, a.npc);
+    zone_barrier(&mut a.caster, npc, own_strike(owner)).await;
+}
+
+/// Skill 34 at the arena's NPC, fired at once.
+async fn melee_skill(a: &mut Arena) {
+    let npc = a.npc;
+    a.caster.skill_cast(request(34, Some(npc), None)).unwrap();
+    let shot = fire(&mut a.caster, 34).await;
+    assert_eq!(shot.landing, 0.0);
+    effect(&mut a.caster, shot.cast).await;
+}
+
+/// How auto-attack stands around the skill in
+/// [`wld_030_sks_034_q_2289_auto_attack_switched_on_after_a_skill_strikes_on_the_first_tick`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BeforeSkill {
+    /// Auto-attack never ran.
+    Off,
+    /// Auto-attack ran and struck before the skill; `AttackStop` after it.
+    Stopped,
+    /// Auto-attack ran and struck before the skill; `AttackStop` before it.
+    StoppedFirst,
+}
+
+/// WLD-030, WLD-080, SKS-034 (Q-2289, engine#43 16063): an instant main melee skill at a monster
+/// in reach, then, after the skill's action has ended (20 ticks), `AttackStart` on the same
+/// target: the first tick after it swings, whether or not auto-attack ran before the skill (and
+/// was stopped), with `skills.busy_through_action` on and off.
+#[tokio::test]
+async fn wld_030_sks_034_q_2289_auto_attack_switched_on_after_a_skill_strikes_on_the_first_tick() {
+    let _timed = Timed::start("wld_030_switch_on_after_skill");
+    for busy in [true, false] {
+        for before in [BeforeSkill::Off, BeforeSkill::Stopped, BeforeSkill::StoppedFirst] {
+            let mut a = melee_skill_arena(busy).await;
+            let npc = a.npc;
+            if before != BeforeSkill::Off {
+                a.caster.attack_start(npc).unwrap();
+                no_own_attack(&mut a).await;
+                a.tick(1).await;
+                own_attack(&mut a).await;
+                if before == BeforeSkill::StoppedFirst {
+                    a.caster.attack_stop().unwrap();
+                    no_own_attack(&mut a).await;
+                }
+            }
+            melee_skill(&mut a).await;
+            if before == BeforeSkill::Stopped {
+                a.caster.attack_stop().unwrap();
+                no_own_attack(&mut a).await;
+            }
+            a.tick(25).await;
+            no_own_attack(&mut a).await;
+            a.caster.attack_start(npc).unwrap();
+            no_own_attack(&mut a).await;
+            a.tick(1).await;
+            own_attack(&mut a).await;
+            // The interval (5 ticks) paces the next.
+            a.tick(4).await;
+            no_own_attack(&mut a).await;
+            a.tick(1).await;
+            own_attack(&mut a).await;
+            a.server.shutdown().await.unwrap();
+        }
+    }
+}
+
+/// WLD-030, WLD-080, SKS-034 (Q-2289): auto-attack stays on through an instant main melee skill;
+/// `AttackStart` again on the same target inside the skill's action (10 ticks after its fire, the
+/// interval long passed) ends the pause and the first tick after it swings.
+#[tokio::test]
+async fn wld_030_sks_034_q_2289_attack_start_during_the_action_of_a_skill_under_auto_attack_swings() {
+    let _timed = Timed::start("wld_030_restart_in_action");
+    for busy in [true, false] {
+        let mut a = melee_skill_arena(busy).await;
+        let npc = a.npc;
+        a.caster.attack_start(npc).unwrap();
+        no_own_attack(&mut a).await;
+        a.tick(1).await;
+        own_attack(&mut a).await;
+        melee_skill(&mut a).await;
+        if busy {
+            a.tick(10).await;
+            no_own_attack(&mut a).await;
+            a.caster.attack_start(npc).unwrap();
+            no_own_attack(&mut a).await;
+        } else {
+            a.tick(4).await;
+            no_own_attack(&mut a).await;
+        }
+        a.tick(1).await;
+        own_attack(&mut a).await;
+        a.server.shutdown().await.unwrap();
+    }
+}
+
+/// WLD-030, WLD-080, SKS-034 (Q-2289, engine#43 16073): the played `warrior/auto-skills-ctm`
+/// session on the test clock (20 Hz, a 1.15 s interval of 23 ticks, a 1.34 s action): auto-attack
+/// on with five swings and off again, an instant main melee skill 1.7 s later and again 4 s after
+/// it, no swing between, then `AttackStart` 1.7 s after the second: the first tick after it swings.
+#[tokio::test]
+async fn wld_030_sks_034_q_2289_switch_on_after_two_skills_strikes_on_the_first_tick() {
+    let _timed = Timed::start("wld_030_two_skills");
+    let rules = r#"
+rules.skill_timing = function(caster, skill)
+    return {cast_time = skill.cast_time, cooldown = skill.cooldown,
+            action_time = if skill.id == 34 then 1.34 else 0}
+end
+rules.derive_stats = function(c)
+    return { hp_max = 100, mp_max = 50, attack_interval = 1.15, attack_reach = 2,
+             values = { cast_speed = 1, attack = 10 } }
+end
+rules.damage = function() return { hp = 1, mp = 0, attacker_hp = 0, attacker_mp = 0, stun = 0 } end
+"#;
+    let effects = format!(
+        "{}\n{}\n[[row]]\nskill = 34\norder = 0\nkind = \"strike\"\nhit_mode = \"always\"\n",
+        include_str!("../../zone/skills_cast_effects.toml"),
+        include_str!("../../zone/skills_effects_rows.toml"),
+    );
+    // The NPC either stays a peaceful object or fights back once struck, as a monster does.
+    let fighter = include_str!("../../zone/combat_rows.toml").replacen(
+        "id = 1\nmp_max = 10\naggression = \"peaceful\"\nflags = [\"object\"]\n",
+        "id = 1\nmp_max = 10\n",
+        1,
+    );
+    assert_ne!(fighter, include_str!("../../zone/combat_rows.toml"));
+    for (busy, fights) in [(true, false), (false, false), (true, true), (false, true)] {
+        let settings = format!("busy_through_action = {busy}");
+        let mut files = vec![("tables/skill_effects.toml", effects.as_str())];
+        if fights {
+            files.push(("tables/npc_combat.toml", fighter.as_str()));
+        }
+        let extras = ArenaExtras {
+            rules,
+            settings: &settings,
+            files: &files,
+            ..ArenaExtras::default()
+        };
+        let mut a = Arena::configured(1, false, false, false, None, extras).await;
+        let npc = a.npc;
+        a.command(Command::MoveNpc(npc, [7.0, 0.0, 4.0])).await;
+        a.caster.target(Some(npc)).unwrap();
+        a.caster.attack_start(npc).unwrap();
+        no_own_attack(&mut a).await;
+        a.tick(1).await;
+        own_attack(&mut a).await;
+        for _ in 0..4 {
+            a.tick(22).await;
+            no_own_attack(&mut a).await;
+            a.tick(1).await;
+            own_attack(&mut a).await;
+        }
+        a.tick(3).await;
+        a.caster.attack_stop().unwrap();
+        no_own_attack(&mut a).await;
+        a.tick(34).await;
+        melee_skill(&mut a).await;
+        a.tick(80).await;
+        no_own_attack(&mut a).await;
+        melee_skill(&mut a).await;
+        a.tick(34).await;
+        no_own_attack(&mut a).await;
+        a.caster.attack_start(npc).unwrap();
+        no_own_attack(&mut a).await;
+        a.tick(1).await;
+        own_attack(&mut a).await;
+        a.server.shutdown().await.unwrap();
+    }
+}
+
+/// What the player does in the middle of a swing in
+/// [`wld_030_wld_080_a_side_turn_escape_or_weapon_change_keeps_the_next_swing_on_schedule`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MidSwing {
+    /// A turn in place: two `MoveInput`s 0.1 s apart that change only the heading.
+    SideTurn,
+    /// Escape: nothing reaches the server.
+    Escape,
+    /// A weapon put in the hand.
+    WeaponChange,
+}
+
+/// WLD-030, WLD-080 (engine#43 16090, spec fb36071: "a side turn, Escape or a weapon change never
+/// skips a hit"): with a 1.15 s interval (23 ticks), a side turn, an Escape or a weapon change
+/// 0.76 s after a swing leaves the next swing on its tick, 23 ticks after the last, and the one
+/// after it 23 ticks later again.
+#[tokio::test]
+async fn wld_030_wld_080_a_side_turn_escape_or_weapon_change_keeps_the_next_swing_on_schedule() {
+    let _timed = Timed::start("wld_080_mid_swing");
+    let rules = r#"
+rules.derive_stats = function(c)
+    return { hp_max = 100, mp_max = 50, attack_interval = 1.15, attack_reach = 2,
+             values = { cast_speed = 1, attack = 10 } }
+end
+rules.damage = function() return { hp = 1, mp = 0, attacker_hp = 0, attacker_mp = 0, stun = 0 } end
+"#;
+    // Item 9005 as a weapon no `skills.auto_attack` row matches, so swings stay strikes.
+    let items = ITEMS.replacen("kind = 77", "kind = 78", 1);
+    assert_ne!(items, ITEMS);
+    let files = [("tables/items.toml", items.as_str())];
+    for mid in [MidSwing::SideTurn, MidSwing::Escape, MidSwing::WeaponChange] {
+        let extras = ArenaExtras {
+            rules,
+            files: &files,
+            ..ArenaExtras::default()
+        };
+        let mut a = Arena::configured(1, false, false, false, None, extras).await;
+        let npc = a.npc;
+        a.command(Command::MoveNpc(npc, [7.0, 0.0, 4.0])).await;
+        a.caster.target(Some(npc)).unwrap();
+        a.caster.attack_start(npc).unwrap();
+        no_own_attack(&mut a).await;
+        a.tick(1).await;
+        own_attack(&mut a).await;
+        a.tick(15).await;
+        no_own_attack(&mut a).await;
+        let turn = |seq, heading| MoveInput {
+            heading,
+            ..walk(ORIGIN, seq, MoveMode::Stop)
+        };
+        match mid {
+            MidSwing::SideTurn => {
+                a.caster.move_input(turn(1, 0.3)).unwrap();
+                no_own_attack(&mut a).await;
+                a.tick(2).await;
+                a.caster.move_input(turn(2, 0.6)).unwrap();
+            }
+            MidSwing::Escape => a.tick(2).await,
+            MidSwing::WeaponChange => {
+                a.caster
+                    .move_item(cs_bot::proto::ItemMove {
+                        seq: 80,
+                        from: Pos { area: 1, index: 4 },
+                        to: Pos { area: 0, index: 0 },
+                        serial: 14,
+                        count: 0,
+                    })
+                    .unwrap();
+                item_ok(&mut a.caster, 80).await;
+                a.tick(2).await;
+            }
+        }
+        no_own_attack(&mut a).await;
+        // 17 ticks since the swing; the next falls due at 23.
+        a.tick(5).await;
+        no_own_attack(&mut a).await;
+        a.tick(1).await;
+        own_attack(&mut a).await;
+        a.tick(22).await;
+        no_own_attack(&mut a).await;
+        a.tick(1).await;
+        own_attack(&mut a).await;
+        a.server.shutdown().await.unwrap();
+    }
 }

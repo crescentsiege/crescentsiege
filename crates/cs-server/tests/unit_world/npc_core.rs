@@ -856,3 +856,174 @@ async fn wld_072_sks_058_q_2372_a_disarmed_npc_does_not_strike_whatever_its_rule
     }
     arena.stop().await;
 }
+
+/// WLD-072 (Q-2382): the rule `npc_action` chooses only before a strike against a player. Every
+/// NPC here has a `special_skill` (102), and the rule, which counts its calls per template,
+/// always answers a skill (templates 1, 5 and 7: skill 102) or a special (3 and 6: special 23,
+/// 1 s of extra delay); a plain strike deals 2 hp plus 10 per call so far. The guards 1 and 3
+/// fighting NPC targets strike plainly, 2 hp each time, at the plain delay (`attack_interval`, 8
+/// ticks): the rule is never called and nothing is cast or shown. A disarmed guard (7) neither
+/// strikes nor casts at its NPC target. The same templates against a player (5 and 6) still cast
+/// the skill or show and resolve the special with its extra delay.
+#[tokio::test]
+async fn wld_072_q_2382_an_npc_target_gets_plain_strikes_without_npc_action() {
+    let _timed = Timed::start("wld_072_q_2382");
+    let rules = r#"
+local calls = {}
+return {
+    hit_chance = function() return "normal" end,
+    damage = function(attacker, target, action)
+        local hp = 0
+        if attacker.kind ~= "player" then
+            if action.kind == "strike" then
+                hp = 2 + 10 * (calls[attacker.template.id] or 0)
+            elseif action.kind == "special" then
+                hp = 4
+            end
+        end
+        return {hp = hp, mp = 0, attacker_hp = 0, attacker_mp = 0, stun = 0}
+    end,
+    npc_action = function(npc, target, rng)
+        local id = npc.template.id
+        calls[id] = (calls[id] or 0) + 1
+        if id == 3 or id == 6 then
+            return {kind = "special", action = 23, area = false, extra_delay = 1.0}
+        end
+        return {kind = "skill", skill = 102, area = false, extra_delay = 1.0}
+    end,
+}
+"#;
+    let guard = "aggression = 'aggressive'\nattack_range = 3.0\nsearch_range = 4.0\nattack_interval = 0.4\nflags = ['guard', 'ignore_players']\nspecial_skill = 102";
+    let fighter = "aggression = 'aggressive'\nsearch_range = 2.0\nattack_range = 3.0\nattack_interval = 0.4\nspecial_skill = 102";
+    let opponent = "aggression = 'peaceful'";
+    let still = "nation = 2\nrun_speed = 0.0";
+    let foe = "nation = 1\nrun_speed = 0.0";
+    let content = ai()
+        .rules(rules)
+        .templates(&rows(&[
+            (1, still),
+            (3, still),
+            (7, still),
+            (5, still),
+            (6, still),
+            (11, foe),
+            (13, foe),
+            (17, foe),
+        ]))
+        .combat(&rows(&[
+            (1, guard),
+            (3, guard),
+            (7, guard),
+            (5, fighter),
+            (6, fighter),
+            (11, opponent),
+            (13, opponent),
+            (17, opponent),
+        ]))
+        .zone(&spawns(&[
+            (1, 10.0, 10.0),
+            (11, 11.0, 10.0),
+            (3, 10.0, 60.0),
+            (13, 11.0, 60.0),
+            (7, 10.0, 110.0),
+            (17, 11.0, 110.0),
+            (5, 60.0, 10.0),
+            (6, 60.0, 60.0),
+        ]))
+        .file(
+            "tables/skills.toml",
+            &format!(
+                "{SKILLS}
+[[row]]
+id = 202
+name = 'test.bind'
+aim = 'target'
+affects = 'everyone'
+range_mode = 'unlimited'
+"
+            ),
+        )
+        .file(
+            "tables/skill_effects.toml",
+            "[[row]]\nskill = 202\norder = 0\nkind = 'status'\nstatus = 2\nduration = -1\n",
+        )
+        .file(
+            "tables/statuses.toml",
+            "[[row]]\nid = 2\nkey = 'bind'\nstates = ['disarmed']\n",
+        );
+    let mut arena = Arena::start(
+        content,
+        &[
+            player("Alpha", 9.0, 10.0),
+            player("Bravo", 9.0, 60.0),
+            player("Charlie", 9.0, 110.0),
+            player("Delta", 61.0, 10.0),
+            player("Echo", 61.0, 60.0),
+        ],
+    )
+    .await;
+    let bound = arena.npc(7).await;
+    arena.land_skill(2, 1, 202, bound).await;
+    for i in 0..5 {
+        arena.messages(i).await;
+    }
+    // Found at tick 2, fighting at 4, the first action by 6 (wld_071's timeline).
+    arena.tick(6).await;
+    let mut seen = Vec::new();
+    for (i, template) in [(0, 1), (1, 3), (2, 7), (3, 5), (4, 6)] {
+        let npc = arena.npc(template).await;
+        let messages = arena.messages(i).await;
+        let casts = casts_of(npc, &messages);
+        let (actions, hits) = acts_of(npc, messages);
+        let hits: Vec<_> = hits
+            .iter()
+            .map(|hit| (hit.target, hit.kind, hit.damage))
+            .collect();
+        seen.push((template, casts, actions.len(), hits));
+    }
+    let npcs = arena.npcs.clone();
+    let plain = |template| (npcs[&template], Some(AttackKind::Strike), 2);
+    assert_eq!(seen[0], (1, vec![], 0, vec![plain(11)]));
+    assert_eq!(seen[1], (3, vec![], 0, vec![plain(13)]));
+    assert_eq!(seen[2], (7, vec![], 0, vec![]));
+    assert_eq!(arena.brain(7).await.target, Some(arena.npcs[&17]));
+    assert_eq!(
+        (seen[3].1.as_slice(), seen[3].2),
+        ([102].as_slice(), 0),
+        "{:?}",
+        seen[3]
+    );
+    assert!(
+        seen[3].3.iter().all(|hit| hit.1 != Some(AttackKind::Strike)),
+        "{:?}",
+        seen[3]
+    );
+    assert_eq!(
+        (seen[4].1.len(), seen[4].2, seen[4].3.clone()),
+        (0, 1, vec![(arena.ids[4], Some(AttackKind::Special), 4)])
+    );
+    for template in [1, 3, 7] {
+        let brain = arena.brain(template).await;
+        assert_eq!((brain.state, brain.delay), ("fighting", 8), "template {template}");
+    }
+    assert_eq!(arena.brain(6).await.delay, 28);
+
+    // One attack interval later the guards strike plainly again, and the rule is still uncalled.
+    arena.tick(8).await;
+    for (i, template, opponent) in [(0, 1, 11), (1, 3, 13)] {
+        let npc = arena.npc(template).await;
+        let messages = arena.messages(i).await;
+        assert_eq!(casts_of(npc, &messages), Vec::<u32>::new(), "template {template}");
+        let (actions, hits) = acts_of(npc, messages);
+        let hits: Vec<_> = hits
+            .iter()
+            .map(|hit| (hit.target, hit.kind, hit.damage))
+            .collect();
+        assert_eq!(
+            (actions.len(), hits),
+            (0, vec![plain(opponent)]),
+            "template {template}"
+        );
+    }
+    arena.stop().await;
+}

@@ -379,9 +379,11 @@ impl Zone {
             ..input
         };
         // A requested cast counts from its arrival, not from the tick boundary before it (Q-2367).
+        // A main cast fires `fire_delay` later, the blend of its action (SKS-034, Q-2390); a
+        // background cast has no action and fires when its time has passed.
         let delay = if duration > 0.0 {
             let fire_time = match slot {
-                CastSlot::Main => duration * timing.fire_at,
+                CastSlot::Main => duration * timing.fire_at + timing.fire_delay,
                 CastSlot::Background => duration,
             };
             ticks_after(self.cast_offset(input), fire_time, self.hz)
@@ -525,13 +527,21 @@ impl Zone {
             Ok((check, (cooldown, action_time), key, speed))
         })();
         let result = match plan {
-            Ok((check, timing, key, speed)) => self
-                .pay_skill_cost(cast.caster, check.cost, cast.input.item_place)
-                .await
-                .map(|paid| (timing, key, speed, check.target, paid)),
+            Ok((mut check, timing, key, speed)) => {
+                // SKS-110 (Q-2375): an `on_effect` mp cost, checked again above, waits for an
+                // effect that takes hold; hp and items are taken now.
+                let mp_on_effect = if check.cost.on_effect {
+                    std::mem::take(&mut check.cost.mp)
+                } else {
+                    0
+                };
+                self.pay_skill_cost(cast.caster, check.cost, cast.input.item_place)
+                    .await
+                    .map(|paid| (timing, key, speed, check.target, paid, mp_on_effect))
+            }
             Err(failure) => Err(failure),
         };
-        let ((cooldown, action_time), key, speed, target, vitals_paid) = match result {
+        let ((cooldown, action_time), key, speed, target, vitals_paid, mp_on_effect) = match result {
             Ok(plan) => {
                 // WLD-098 (Q-2252): a player's own cast with a cast time is a client message again
                 // at fire, once its cost is taken; an instant cast counted once, at its request.
@@ -581,6 +591,7 @@ impl Zone {
         };
         let mut flight = Flight::new(self, cast, speed, offset, cooldown.map(|_| key));
         flight.ready = self.flights.landing_tick(&flight, self.tick);
+        flight.mp_on_effect = mp_on_effect;
         self.skill_presentation(cast.caster, |own| {
             ServerMessage::SkillFire(SkillFire {
                 caster: cast.caster,
@@ -619,7 +630,7 @@ impl Zone {
     /// Takes the cast's costs, the item from `from` first (an item cast's used place, Q-2242);
     /// `Ok(true)` when a player's hp or mp changed, whose own vitals update the caller sends after
     /// `SkillFire` (Q-2184).
-    async fn pay_skill_cost(
+    pub(super) async fn pay_skill_cost(
         &mut self,
         caster: EntityId,
         cost: checks::Cost,
@@ -1003,16 +1014,22 @@ pub(super) fn test_flight(caster: EntityId, id: u32, ready: u64) -> Flight {
         character: None,
         session: None,
         cooldown: None,
+        mp_on_effect: 0,
     }
 }
+
+/// The longest time from a cast's start to its fire: the 60 s cast time and the 5 s `fire_delay`
+/// (SKS-034, Q-2390).
+const FIRE_MAX: f64 = 65.0;
 
 /// The ticks after the current one at which a cast that started `offset` after the current
 /// tick's boundary has run `time` seconds: the first boundary at or after that moment, never
 /// rounded down, and at least one (SKS-034, Q-2367). A cast a tick starts has offset zero. The
 /// time is read on the f32 grid of its columns, as [`ticks`] reads it, so its representation is
-/// not a tick (0.15 s, even from an f32 column, is 3 ticks at 20 Hz); the offset is exact.
+/// not a tick (0.15 s, even from an f32 column, is 3 ticks at 20 Hz); the offset is exact. The
+/// time is at most [`FIRE_MAX`]: a 60 s cast time and a 5 s `fire_delay` (SKS-034, Q-2390).
 fn ticks_after(offset: Duration, time: f64, hz: u16) -> u64 {
-    let time_ticks = f64::from(time.clamp(0.0, 60.0) as f32 * f32::from(hz));
+    let time_ticks = f64::from(time.clamp(0.0, FIRE_MAX) as f32 * f32::from(hz));
     let offset_ticks = offset.as_secs_f64() * f64::from(hz);
     // A float-to-integer cast saturates.
     (time_ticks + offset_ticks).ceil().max(1.0) as u64
@@ -1064,6 +1081,7 @@ mod tests {
             character: None,
             session: None,
             cooldown: None,
+            mp_on_effect: 0,
         }
     }
 
@@ -1109,9 +1127,11 @@ mod tests {
         // Another rate: 1/30 s ticks; 0.1 s is 3 ticks on the boundary, 4 from 1 ms in.
         assert_eq!(ticks_after(Duration::ZERO, 0.1, 30), 3);
         assert_eq!(ticks_after(ms(1), 0.1, 30), 4);
-        // Out-of-range times stay within the 60 s bound and never wrap.
+        // Out-of-range times stay within the 65 s bound (a 60 s cast time and a 5 s
+        // `fire_delay`, Q-2390) and never wrap.
         assert_eq!(ticks_after(Duration::ZERO, f64::NAN, 20), 1);
-        assert_eq!(ticks_after(Duration::ZERO, 1e9, 20), 1_200);
+        assert_eq!(ticks_after(Duration::ZERO, 65.0, 20), 1_300);
+        assert_eq!(ticks_after(Duration::ZERO, 1e9, 20), 1_300);
         assert_eq!(ticks_after(Duration::MAX, 60.0, u16::MAX), u64::MAX);
     }
 

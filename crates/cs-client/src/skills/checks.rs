@@ -21,7 +21,10 @@ use cs_world::{
 };
 
 use crate::{
-    front::{FrontRuntime, item_runtime, pick::PickScene},
+    front::{
+        FrontRuntime, item_runtime,
+        pick::{PickScene, auto_attack_row_matches},
+    },
     session::messages::{ClientMessage, EntityId, state_bits},
 };
 
@@ -306,9 +309,15 @@ impl FrontRuntime {
 
     pub(crate) fn advance_skill_checks(&mut self, geometry: &impl MovementWorld, scene: &mut impl PickScene) {
         self.cancel_inactive_skill_pick();
+        // SKC-035 (Q-2385): auto-attack gone off for any cause, or a weapon change after which no `skills.auto_attack`
+        // row matches, empties the queue before a cast's end could trigger it (switching on empties it at the switch).
+        let queue_holds = self.skill_queue_open();
         let Some(world) = &mut self.world_entities else {
             return;
         };
+        if !queue_holds {
+            world.skills.empty_queue();
+        }
         let mut triggers = std::mem::take(&mut world.skills.triggers);
         let ready = world
             .skills
@@ -334,6 +343,25 @@ impl FrontRuntime {
         for trigger in triggers {
             self.dispatch_skill_trigger(trigger, Some((geometry, scene)));
         }
+    }
+
+    /// SKC-035 (Q-2385): a queued skill goes off in place of auto-attack's next shot, so the queue is open only while
+    /// auto-attack is on and a `skills.auto_attack` row matches the own player (SKS-039): with a melee weapon nothing
+    /// is queued.
+    fn skill_queue_open(&self) -> bool {
+        self.world_auto_attack()
+            && self
+                .world_entities
+                .as_ref()
+                .is_some_and(|world| auto_attack_row_matches(&self.content, &world.store))
+    }
+
+    /// SKC-035 (Q-2385): whether `skill` is the own main cast's (SKC-050), so a press of it is not queued again.
+    fn casting_own_skill(&self, skill: u32) -> bool {
+        let profile = &self.content.profile;
+        self.world_entities
+            .as_ref()
+            .is_some_and(|world| world.skills.casting_own(skill, &world.store, profile))
     }
 
     /// Whether the skill `id` is cooling down (SKC-040's `cooldown` check).
@@ -386,12 +414,16 @@ impl FrontRuntime {
                 if trigger.point.is_some() {
                     self.cancel_skill_pick();
                 }
+                // SKC-035 (Q-2319, Q-2385): a main skill refused only as `busy` is queued for auto-attack's next shot
+                // while a `skills.auto_attack` row matches, unless it is the skill being cast; otherwise, with a melee
+                // weapon among others, it is refused as `busy`.
                 if matches!(refusal, Refusal::Code(SkillString::Busy))
                     && trigger.item.is_none()
-                    && self.world_auto_attack()
+                    && self.skill_queue_open()
                     && Options::from_profile(&self.content.profile)
                         .queue_classes
                         .contains(&self.skill_class())
+                    && !self.casting_own_skill(trigger.skill)
                     && self.skill(trigger.skill).is_some_and(|skill| {
                         skill.main()
                             && !skill.flag("no_queue")
@@ -747,11 +779,14 @@ impl FrontRuntime {
             .is_some()
     }
 
-    pub(super) fn cast_timing(&self, skill: Skill<'_>) -> (f32, f64) {
-        let Some(ctx) = Context::new(self, skill) else {
-            return (skill.float("cast_time", 0.0), 1.0);
-        };
+    /// The cast time, the fire's share of it and the cooldown the client predicts an own cast with: the
+    /// `skill_timing` rule's numbers, else the row's (SKS-034, SKS-037; SKC-060, Q-2377).
+    pub(super) fn cast_timing(&self, skill: Skill<'_>) -> (f32, f64, f32) {
         let base = skill.float("cast_time", 0.0);
+        let cooldown = skill.float("cooldown", 0.0);
+        let Some(ctx) = Context::new(self, skill) else {
+            return (base, 1.0, cooldown);
+        };
         let speed = ctx.cast_speed();
         let default = if base > 0.0 {
             (base / speed).clamp(0.05, 60.0)
@@ -765,6 +800,7 @@ impl FrontRuntime {
                 .1
                 .filter(|value| (0.0..=1.0).contains(value))
                 .unwrap_or(1.0),
+            timing.2.map_or(cooldown, |time| time as f32),
         )
     }
 }

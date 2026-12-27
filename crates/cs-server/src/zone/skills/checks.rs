@@ -34,6 +34,9 @@ pub(super) struct Cost {
     pub(super) mp: u32,
     pub(super) item: Option<u32>,
     pub(super) count: u16,
+    /// SKS-110 `skill_cost.on_effect` (Q-2375): `mp` is checked before the cast as always but
+    /// taken only when an effect of the skill took hold on its target.
+    pub(super) on_effect: bool,
 }
 
 pub(super) struct Checked {
@@ -46,6 +49,9 @@ pub(super) struct Timing {
     pub(super) duration: f64,
     pub(super) cooldown: f64,
     pub(super) fire_at: f64,
+    /// The cast action's blend before its first frame moves, added to a main cast's fire time
+    /// (SKS-034, Q-2390), 0 – 5 s; 0 for a cast time of 0.
+    pub(super) fire_delay: f64,
     /// The rest of the caster's cast action after fire (SKS-034, Q-1261), 0 – 60 s.
     pub(super) action_time: f64,
 }
@@ -684,6 +690,11 @@ impl Zone {
                     .and_then(|count| u16::try_from(count).ok())
                     .unwrap_or(skill.item_count)
             },
+            // SKS-110 (Q-2375): absent, or the default rule, is false.
+            on_effect: output
+                .as_ref()
+                .and_then(|output| output.field("on_effect")?.as_bool())
+                .unwrap_or(false),
         };
         let vitals = source.vitals();
         if vitals.mp < cost.mp {
@@ -751,6 +762,13 @@ impl Zone {
             duration,
             cooldown: time("cooldown").unwrap_or(f64::from(skill.cooldown)),
             fire_at: time("fire_at").filter(|f| (0.0..=1.0).contains(f)).unwrap_or(1.0),
+            fire_delay: if duration > 0.0 {
+                time("fire_delay")
+                    .filter(|d| (0.0..=5.0).contains(d))
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            },
             action_time: time("action_time")
                 .filter(|t| (0.0..=60.0).contains(t))
                 .unwrap_or(0.0),

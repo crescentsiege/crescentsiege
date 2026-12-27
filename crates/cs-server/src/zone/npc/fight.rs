@@ -114,8 +114,11 @@ pub(super) async fn act(id: EntityId, target: EntityId, outer_ranged: bool, zone
         return;
     }
 
-    let action = if npc.tactics.special_skill.is_some()
-        || (zone.residents.contains_key(&target) && !silenced && !disarmed)
+    // WLD-072 (Q-2382): `npc_action` chooses only against a player; an NPC target gets the plain
+    // strike, with no rule call and no draw from the NPC rng. A `special_skill` template still
+    // asks while silenced or disarmed, for a `usable_silenced` skill or a skill cast unarmed.
+    let action = if zone.residents.contains_key(&target)
+        && (npc.tactics.special_skill.is_some() || (!silenced && !disarmed))
     {
         melee_action(zone, id, target)
     } else {
