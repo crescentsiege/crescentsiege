@@ -49,6 +49,8 @@ pub(in crate::front) struct SelectState {
     cursor: Option<CursorPosition>,
     /// GST-080A: how many times a `moves` path started the scene's `move_sound`.
     move_sounds: u32,
+    /// GST-100B: the `front.select.groups` paths already logged as naming no control.
+    unresolved_groups: std::collections::BTreeSet<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -246,6 +248,10 @@ impl FrontRuntime {
     /// its bottom 10 px above `exit`'s top (Q-2313), `left` and `right` on `exit`'s row, `left` ending W ÷ 40 px before
     /// `exit`'s left edge and `right` starting W ÷ 40 px after its right edge.
     fn place_select_window(&mut self) {
+        if profile_front::select_in_groups(&self.content.profile) {
+            self.place_select_groups();
+            return;
+        }
         if !self.select_corners() {
             return;
         }
@@ -293,6 +299,61 @@ impl FrontRuntime {
         place(back, &|[w, h]| [centred(w), exit_top - 10 - h]);
         place(left, &|[w, _]| [exit_left - margin - w, exit_top]);
         place(right, &|_| [exit_right + margin, exit_top]);
+    }
+
+    /// GST-100B: the window in groups covers the viewport W × H, so each part stands at its layout coordinates; then
+    /// each `front.select.groups` entry, in list order, places its control (w × h its authored size, an image with
+    /// `width` first stretched to ⌊`width` × W⌋ wide) with its top-left at x = ⌊ax × W − px × w⌋ + offset x,
+    /// y = ⌊ay × H − py × h⌋ + offset y, its children moving with it. A path naming no control is logged once.
+    fn place_select_groups(&mut self) {
+        let Some(window) = self.ui.windows.named_window("character_select") else {
+            return;
+        };
+        let viewport = self.ui.windows.viewport();
+        let [width, height] = viewport.map(|n| i32::try_from(n).unwrap_or(i32::MAX));
+        let rect = [0, 0, width, height];
+        if self.ui.windows.window(window).is_some_and(|w| w.rect() != rect) {
+            let [x, y, _, _] = self.ui.windows.window(window).map_or([0; 4], |w| w.rect());
+            self.ui.windows.offset_window(window, [-x, -y]);
+            self.ui.windows.set_region(window, rect);
+        }
+        let groups = profile_front::SelectGroup::list(&self.content.profile);
+        let Some(tree) = self.ui.windows.window_mut(window).map(|window| &mut window.tree) else {
+            return;
+        };
+        let scale = tree.scale().factor();
+        let [w_viewport, h_viewport] = viewport.map(f64::from);
+        for group in groups {
+            let Some((id, [left, top, right, bottom])) = tree
+                .find(group.path.split('/'))
+                .and_then(|id| Some((id, tree.layout_rect(id)?)))
+            else {
+                if self.select.unresolved_groups.insert(group.path.clone()) {
+                    tracing::warn!(path = %group.path, "a front.select.groups path names no select window control");
+                }
+                continue;
+            };
+            let mut w = right.saturating_sub(left);
+            let h = bottom.saturating_sub(top);
+            if let Some(share) = group.width
+                && let Some(node) = tree.node_mut(id)
+                && matches!(node.kind, cs_formats::layout::NodeKind::Image { .. })
+            {
+                w = (share * w_viewport).floor() as i32;
+                let [l, t, _, _] = node.rect;
+                node.rect = [l, t, l.saturating_add(w), t.saturating_add(h)];
+            }
+            let offset = group.offset.map(|n| (f64::from(n) * scale).round() as i32);
+            let [ax, ay] = group.at;
+            let [px, py] = group.pivot;
+            let x = (ax * w_viewport - px * f64::from(w)).floor() as i32;
+            let y = (ay * h_viewport - py * f64::from(h)).floor() as i32;
+            super::world_list::translate_to(
+                tree,
+                id,
+                [x.saturating_add(offset[0]), y.saturating_add(offset[1])],
+            );
+        }
     }
 
     /// GST-092A: the one information text is hidden while GST-080B's slot in view is not lit.

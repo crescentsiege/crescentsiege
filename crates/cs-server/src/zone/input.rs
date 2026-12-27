@@ -1,4 +1,7 @@
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 use cs_proto::MoveInput;
 use tokio::sync::mpsc;
@@ -6,47 +9,111 @@ use tokio::sync::mpsc;
 use super::simulation::TickClock;
 
 /// The sending half belongs to one world session and cannot fill other sessions' queues.
+///
+/// ARCH-082 (Q-2329): each report carries the number of the session's ordered requests sent
+/// before it (its epoch). A request whose check or effect depends on position or movement is
+/// followed by a fence (`fence`), which the zone handles after the request: until then a report
+/// sent after the request waits, so neither the tick nor the request applies it early.
 pub(crate) struct MoveReports {
-    send: mpsc::Sender<MoveInput>,
+    send: mpsc::Sender<(u64, MoveInput)>,
     clock: Arc<TickClock>,
+    epoch: AtomicU64,
 }
 
 pub(super) struct MoveInbox {
-    receive: mpsc::Receiver<MoveInput>,
+    receive: mpsc::Receiver<(u64, MoveInput)>,
+    /// A report taken from the channel that was sent after a request the zone has not handled.
+    held: Option<(u64, MoveInput)>,
+    /// The last fence handled: reports of this epoch or earlier were sent before every handled
+    /// request.
+    handled: u64,
+    /// Reports applied before requests since the last tick: they count against the tick's cap.
+    early: usize,
+}
+
+/// Which reports a batch takes, and against which cap (ARCH-082, Q-2329).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Batch {
+    /// The tick boundary: the reports sent before every handled request, up to what is left of
+    /// the cap; the next tick starts a new count.
+    Tick,
+    /// Before an ordered request: the reports sent before it, up to what is left of the cap.
+    Request,
+    /// Before the character leaves the zone: every waiting report, up to what is left of the cap.
+    Leave,
 }
 
 impl MoveReports {
     pub(super) fn channel(cap: usize, clock: Arc<TickClock>) -> (Self, MoveInbox) {
         // Leave room for a burst to exceed the per-tick cap without sharing any capacity.
         let (send, receive) = mpsc::channel(cap.saturating_mul(2));
-        (Self { send, clock }, MoveInbox { receive })
+        (
+            Self {
+                send,
+                clock,
+                epoch: AtomicU64::new(0),
+            },
+            MoveInbox {
+                receive,
+                held: None,
+                handled: 0,
+                early: 0,
+            },
+        )
     }
 
     pub(crate) fn send(&self, input: MoveInput) {
-        if let Err(mpsc::error::TrySendError::Full(_)) = self.send.try_send(input) {
+        let epoch = self.epoch.load(Ordering::Relaxed);
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.send.try_send((epoch, input)) {
             self.clock.input_overflow.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// Called after an ordered request was passed to the zone: the reports sent from now on
+    /// follow it. Returns the fence to pass to the zone after the request.
+    pub(crate) fn fence(&self) -> u64 {
+        self.epoch.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
     }
 }
 
 impl MoveInbox {
+    /// The tick's batch ([`Batch::Tick`]).
     pub(super) fn batch(&mut self, cap: usize, clock: &TickClock) -> Vec<MoveInput> {
-        let pending = self.receive.len();
-        let mut reports = Vec::with_capacity(pending.min(cap));
-        for index in 0..pending {
-            let Ok(report) = self.receive.try_recv() else {
+        self.take(cap, clock, Batch::Tick)
+    }
+
+    pub(super) fn take(&mut self, cap: usize, clock: &TickClock, batch: Batch) -> Vec<MoveInput> {
+        let budget = cap.saturating_sub(self.early);
+        let pending = self.receive.len() + usize::from(self.held.is_some());
+        let mut reports = Vec::with_capacity(pending.min(budget));
+        for _ in 0..pending {
+            let Some((epoch, report)) = self.held.take().or_else(|| self.receive.try_recv().ok()) else {
                 break;
             };
-            if index < cap {
+            if batch != Batch::Leave && epoch > self.handled {
+                self.held = Some((epoch, report));
+                break;
+            }
+            if reports.len() < budget {
                 reports.push(report);
             } else {
                 clock.dropped_inputs.fetch_add(1, Ordering::Relaxed);
             }
         }
+        match batch {
+            Batch::Tick => self.early = 0,
+            Batch::Request | Batch::Leave => self.early += reports.len(),
+        }
         reports
     }
 
+    /// The zone handled the request this fence follows.
+    pub(super) fn fenced(&mut self, fence: u64) {
+        self.handled = self.handled.max(fence);
+    }
+
     pub(super) fn discard(&mut self) {
+        self.held = None;
         for _ in 0..self.receive.len() {
             let _ = self.receive.try_recv();
         }
@@ -149,5 +216,74 @@ mod tests {
         }
         assert_eq!(seqs(inbox.batch(1, &clock)), [30]);
         assert_eq!(clock.dropped_inputs.load(Ordering::Relaxed), 5);
+    }
+
+    fn walk(seq: u16) -> MoveInput {
+        MoveInput {
+            seq,
+            tick: 0,
+            position: [0.0; 3],
+            heading: 0.0,
+            mode: MoveMode::Walk,
+            speed: None,
+        }
+    }
+
+    fn seqs(batch: Vec<MoveInput>) -> Vec<u16> {
+        batch.iter().map(|input| input.seq).collect()
+    }
+
+    /// ARCH-082 (Q-2329): an ordered request takes the reports sent before it and leaves the
+    /// ones sent after; the tick, too, holds those back until the request's fence is handled.
+    #[test]
+    fn arch_082_q_2329_a_request_applies_only_the_reports_sent_before_it() {
+        let clock = Arc::new(TickClock::default());
+        let (reports, mut inbox) = MoveReports::channel(4, clock.clone());
+        reports.send(walk(1));
+        reports.send(walk(2));
+        // The session passes a request on, then its fence; a report follows before the zone
+        // has handled either.
+        let fence = reports.fence();
+        reports.send(walk(3));
+        assert_eq!(seqs(inbox.take(4, &clock, Batch::Request)), [1, 2]);
+        // A tick before the fence is handled leaves the later report waiting, not dropped.
+        assert!(inbox.batch(4, &clock).is_empty());
+        inbox.fenced(fence);
+        assert_eq!(seqs(inbox.batch(4, &clock)), [3]);
+        assert_eq!(clock.dropped_inputs.load(Ordering::Relaxed), 0);
+
+        // A leave takes every waiting report, whatever request is still on its way.
+        reports.send(walk(4));
+        reports.fence();
+        reports.send(walk(5));
+        assert_eq!(seqs(inbox.take(4, &clock, Batch::Leave)), [4, 5]);
+    }
+
+    /// ARCH-082, LIM-012 (Q-2329): reports applied before requests count against the tick's
+    /// cap, so requests cannot let more reports through in a tick than the tick would.
+    #[test]
+    fn arch_082_q_2329_reports_applied_before_requests_share_the_tick_cap() {
+        let clock = Arc::new(TickClock::default());
+        let (reports, mut inbox) = MoveReports::channel(4, clock.clone());
+        for seq in 0..3 {
+            reports.send(walk(seq));
+        }
+        inbox.fenced(reports.fence());
+        assert_eq!(seqs(inbox.take(4, &clock, Batch::Request)), [0, 1, 2]);
+        for seq in 10..13 {
+            reports.send(walk(seq));
+        }
+        inbox.fenced(reports.fence());
+        // One left of the cap: the rest of what was sent before the request is dropped.
+        assert_eq!(seqs(inbox.take(4, &clock, Batch::Request)), [10]);
+        assert_eq!(clock.dropped_inputs.load(Ordering::Relaxed), 2);
+        reports.send(walk(20));
+        assert!(inbox.batch(4, &clock).is_empty());
+        assert_eq!(clock.dropped_inputs.load(Ordering::Relaxed), 3);
+        // The next tick starts a new count.
+        for seq in 30..34 {
+            reports.send(walk(seq));
+        }
+        assert_eq!(seqs(inbox.batch(4, &clock)), [30, 31, 32, 33]);
     }
 }

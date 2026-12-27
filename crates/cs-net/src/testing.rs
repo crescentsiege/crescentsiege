@@ -78,7 +78,8 @@ pub fn memory_pair(pair: MemoryPair) -> Result<(ClientConnection, Incoming), Con
     ))
 }
 
-/// Start the client end of a connection on an established byte stream. `server` is reported as
+/// Start the client end of a connection on an established byte stream, behind
+/// [`ConnectionConfig::link_delay`] when it is set. `server` is reported as
 /// [`ClientConnection::peer`]; nothing connects to it.
 pub fn client_over<S>(
     stream: S,
@@ -92,7 +93,7 @@ where
     let peer = peer_of(server);
     Ok(ClientConnection {
         peer: peer.client,
-        connection: connection::start(stream, config, peer, None, [None, None], false),
+        connection: crate::start_client(stream, config, peer),
         #[cfg(test)]
         socket_options: Err(io::ErrorKind::Unsupported.into()),
     })

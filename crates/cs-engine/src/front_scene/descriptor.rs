@@ -10,7 +10,7 @@ use cs_world::environment::{FogCurve, FogFrame};
 use glam::Vec3;
 use serde::Deserialize;
 
-use crate::assets::Result;
+use crate::{assets::Result, scene::Placement};
 
 #[derive(Debug, Clone)]
 pub struct SelectDescriptor {
@@ -361,6 +361,63 @@ pub struct SelectSlot {
     /// GST-080B: the point the slot's spot aims at, in metres relative to the slot.
     #[serde(default)]
     pub spot_at: [f32; 3],
+    /// GST-090A: the uniform scale of the slot's character about its own origin (default 1).
+    #[serde(default = "slot_scale")]
+    pub scale: f32,
+    /// GST-090A: where the GST-120 preview stands in this slot; `None` for `position`.
+    #[serde(default)]
+    pub create_position: Option<[f32; 3]>,
+    /// GST-090A: the GST-120 preview's uniform scale in this slot (default 1).
+    #[serde(default = "slot_scale")]
+    pub create_scale: f32,
+}
+
+fn slot_scale() -> f32 {
+    1.0
+}
+
+impl SelectSlot {
+    /// A slot at `position` with `heading` and `create_heading`, its spot from `spot_from`, and no GST-080B or
+    /// GST-090A keys.
+    pub fn new(
+        index: u8,
+        position: [f32; 3],
+        heading: f32,
+        create_heading: f32,
+        spot_from: [f32; 3],
+    ) -> Self {
+        Self {
+            index,
+            position,
+            heading,
+            create_heading,
+            spot_from,
+            spot_at: [0.0; 3],
+            scale: 1.0,
+            create_position: None,
+            create_scale: 1.0,
+        }
+    }
+
+    /// GST-091 step 4, GST-090A: where the slot's character stands: at `position` with `heading`, scaled uniformly
+    /// by `scale` about its own origin (its hand items, glow and GST-088 shadow with it).
+    pub fn placement(&self) -> Placement {
+        Placement {
+            position: Vec3::from_array(self.position),
+            heading: self.heading,
+            scale: Vec3::splat(self.scale),
+        }
+    }
+
+    /// GST-120, GST-090A: where the create preview stands in this slot: at `create_position` (else `position`)
+    /// with `create_heading`, scaled uniformly by `create_scale`. The spot (GST-087) stays relative to `position`.
+    pub fn create_placement(&self) -> Placement {
+        Placement {
+            position: Vec3::from_array(self.create_position.unwrap_or(self.position)),
+            heading: self.create_heading,
+            scale: Vec3::splat(self.create_scale),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

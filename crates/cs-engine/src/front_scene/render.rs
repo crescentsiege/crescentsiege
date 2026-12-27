@@ -266,15 +266,21 @@ impl SelectScene {
         }
     }
 
-    /// Placement used to draw a select actor or the current creation preview.
+    /// Heading used to draw a select actor or the current creation preview.
     pub fn model_heading(&self, slot: u8, creating: bool) -> Option<f32> {
+        self.model_placement(slot, creating)
+            .map(|placement| placement.heading)
+    }
+
+    /// Placement used to draw a select actor or the current creation preview (GST-091, GST-090A, GST-120).
+    pub fn model_placement(&self, slot: u8, creating: bool) -> Option<crate::scene::Placement> {
         let index = if creating {
             self.preview_index()
         } else {
             self.actors.iter().position(|actor| actor.slot == slot)?
         };
         let object = self.objects.get(index)?;
-        matches!(object.preview, Preview::Character(_)).then_some(object.placement.heading)
+        matches!(object.preview, Preview::Character(_)).then_some(object.placement)
     }
 
     /// Set the GST-120 actor without reloading the camera, backdrop or slot actors. The actor's effect plugs

@@ -37,8 +37,10 @@ select.form = "corners"
 select.draws = 2
 select.info = "front.select.info"
 select.empty_hint = "front.select.empty_hint"
+select.groups = [{ path = "start", at = [0.5, 1], pivot = [0.5, 1], offset = [0, -10] }, { path = "exit", at = [1, 0], pivot = [1, 0], width = 0.25 }]
 create.slide = { speed = 1500, min_step = 1, lead = "class_group" }
 create.help_colour = 0xff113355
+create.turn_rate = 2.5
 create.checks = ["name_empty", "name_length"]
 create.form = "overlay"
 create.preview = { fit = 1.1, margin = 0.3, pitch = 10, turn = -12, filter = "linear", light = { position = [1, 3, 9], colour = 0xFFE0E0FF, attenuation = 0.6, range = 80 } }

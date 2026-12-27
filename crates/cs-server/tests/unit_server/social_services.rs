@@ -794,6 +794,59 @@ fn stand(bot: &Bot) {
         .unwrap();
 }
 
+/// ARCH-082 (Q-2329): a stop report sent just before a `RoomEnter`, at the edge of
+/// `rooms.enter_range` (5 m), is applied first, so the entry is judged from where the player
+/// stopped, not from where the last tick left it.
+#[tokio::test]
+async fn arch_082_q_2329_a_room_enter_is_judged_after_the_stop_sent_before_it() {
+    let f = Social::launch_with(social(""), &[("Alice", 1, 1), ("Bobby", 1, 1)], |_, _| {}, |_| {}).await;
+    let (mut a, alice) = f.enter(0).await;
+    let (mut b, bobby) = f.enter(1).await;
+    a.room_create(RoomCreate {
+        name: "Room".into(),
+        limit: 2,
+        password: String::new(),
+    })
+    .unwrap();
+    f.result(&mut a, Action::RoomCreate, Code::Ok).await;
+    let [x, y, z] = alice.position;
+    let report = |seq: u16, dx: f32, mode| MoveInput {
+        seq,
+        tick: u32::MAX,
+        position: [x + dx, y, z],
+        heading: 0.0,
+        mode,
+        speed: None,
+    };
+    let enter = |bot: &Bot| {
+        bot.room_enter(RoomEnter {
+            owner: alice.entity,
+            password: String::new(),
+        })
+        .unwrap()
+    };
+    // Bobby runs 5.5 m away in two steps, a second apart, each applied at the ticks: out of range.
+    let _ = f.drain(&mut b, bobby.entity, 20).await;
+    for (seq, dx) in [(1, 2.75), (2, 5.5)] {
+        b.move_input(report(seq, dx, MoveMode::Run)).unwrap();
+        let seen = f.drain(&mut b, bobby.entity, 20).await;
+        assert!(
+            !seen
+                .iter()
+                .any(|message| matches!(message, ServerMessage::MoveCorrection(_))),
+            "{seen:?}"
+        );
+    }
+    enter(&b);
+    f.result(&mut b, Action::RoomEnter, Code::TooFar).await;
+    let _ = f.drain(&mut b, bobby.entity, 20).await;
+    // A stop 4.9 m away and the entry at once, with no tick between: the stop goes first.
+    b.move_input(report(3, 4.9, MoveMode::Stop)).unwrap();
+    enter(&b);
+    f.result(&mut b, Action::RoomEnter, Code::Ok).await;
+    f.world.harness.shutdown().await.unwrap();
+}
+
 /// CSS-130, CSS-131, CSS-132, CSS-133, CSS-134 (T-CSS-15): creation over the member limit and
 /// over the zone's room limit; the room state and locked title; wrong passwords up to the
 /// per-minute limit, a full room; lines to every member and the spam mute; movement corrected

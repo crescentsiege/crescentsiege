@@ -626,25 +626,18 @@ impl Zone {
             .and_then(|value| ZoneId::try_from(value).ok());
 
         if let Some(redirect) = redirect.filter(|&redirect| redirect != zone)
-            && let Some((map, _)) = self.respawn_zone(redirect)
+            && self.respawn_zone(redirect).is_some()
         {
-            return self
-                .table_source(redirect, player)
-                .and_then(|point| self.checked_arrival(point))
-                .or_else(|| self.checked_arrival(start(map)));
+            return self.zone_arrival(redirect, player);
         }
         self.default_home(player)
     }
 
-    /// REF-030 (capture replay): where `player` arrives in `zone` from elsewhere without a point, as
-    /// WLD-097's redirect places it in another zone: the zone's table source for the player's
-    /// nation, else its start, through the arrival check. `None` for a zone that is not available.
-    #[cfg(feature = "test-hooks")]
-    pub(super) fn zone_arrival_for_test(
-        &self,
-        zone: ZoneId,
-        player: &Resident,
-    ) -> Option<(Placement, ZoneHandle)> {
+    /// WLD-097's arrival in another zone without a given point, as its redirect places a player: the
+    /// `table` source of `zone` for the player's nation (else nation 0), else the zone's start, through
+    /// the arrival check (ZON-050). The capture replay's arrival (REF-030) uses it too. `None` for a
+    /// zone that is not available or when neither point passes the check.
+    pub(super) fn zone_arrival(&self, zone: ZoneId, player: &Resident) -> Option<(Placement, ZoneHandle)> {
         let (map, _) = self.respawn_zone(zone)?;
         self.table_source(zone, player)
             .and_then(|point| self.checked_arrival(point))

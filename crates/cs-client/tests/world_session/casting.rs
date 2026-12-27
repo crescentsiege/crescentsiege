@@ -2273,6 +2273,21 @@ fn strike_clips() -> ClipTable {
 /// body when `upper` is true, under `skills.busy_through_action`; the server answers it with its
 /// fire at once. `script` adds the world around the player.
 fn upper_strike_session(script: WorldScript, upper: bool) -> (FrontRuntime, FrameLoop, Recording) {
+    strike_session(script, upper, true)
+}
+
+/// [`upper_strike_session`] with `skills.busy_through_action = busy`.
+fn strike_session(script: WorldScript, upper: bool, busy: bool) -> (FrontRuntime, FrameLoop, Recording) {
+    strike_session_at(script, upper, busy, "0.05")
+}
+
+/// [`strike_session`] with fixed frames of `step` seconds.
+fn strike_session_at(
+    script: WorldScript,
+    upper: bool,
+    busy: bool,
+    step: &str,
+) -> (FrontRuntime, FrameLoop, Recording) {
     let fire = ServerMessage::SkillFire {
         caster: OWN,
         cast: 40,
@@ -2295,7 +2310,7 @@ fn upper_strike_session(script: WorldScript, upper: bool) -> (FrontRuntime, Fram
                 .with("cast_action", "strike_fixture"),
         ],
     );
-    let source = source("busy_through_action=true")
+    let source = source(&format!("busy_through_action={busy}"))
         .with("tables/skills.cstbl", skills.as_bytes())
         .with(
             "profile/entities/bindings.toml",
@@ -2307,7 +2322,7 @@ clips=['strike']
 upper={upper}"
             ),
         );
-    movement_session_from(script, &source, |content| {
+    movement_session_at_step(script, &source, step, |content| {
         npc_templates(content);
         content.tables.insert("skills".into(), skills);
     })
@@ -2736,14 +2751,14 @@ fn skc_057_a_ground_click_during_a_cast_action_moves_and_ends_it() {
     animate_step(&mut front, &mut clock, &mut actor);
 }
 
-/// ENT-050, SKC-050: a skill's cast action that has no upper-body clip is not started while the
-/// player runs: the run clip plays on without restarting, and with no cast action the cast holds
-/// no lock after its fire.
+/// ENT-050, SKC-050: without `skills.busy_through_action`, a skill's cast action that has no upper-body clip is not
+/// started while the player runs: the run clip plays on without restarting, and with no cast action the cast holds
+/// no lock after its fire. (With it, the own main cast's action plays on the whole body: the `skc_057_moving_` tests.)
 #[test]
 fn ent_050_cast_action_without_upper_body_clip_does_not_start_while_running() {
     for (upper_binding, upper_range) in [(false, true), (true, false)] {
         let context = format!("upper binding {upper_binding}, upper range {upper_range}");
-        let (mut front, mut clock, _) = upper_strike_session(WorldScript::new(OWN), upper_binding);
+        let (mut front, mut clock, _) = strike_session(WorldScript::new(OWN), upper_binding, false);
         let rig = fixture_rig();
         let clips = strike_clips();
         let layers = if upper_range {
@@ -4036,4 +4051,730 @@ fn q2319_a_skill_pressed_during_the_bow_cast_is_queued_and_fires_when_it_ends() 
     }
     target_step(&mut front, &mut clock, &mut picks);
     assert_eq!(casts(&log), [request(1, 3, None)]);
+}
+
+/// How the player moves when an SKC-057 moving test triggers its skill (crescentsiege#155).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MovingDrive {
+    /// `move_forward` held.
+    Forward,
+    /// `move_back` held.
+    Back,
+    /// `auto_run` pressed.
+    AutoRun,
+    /// A click on open ground in the click-to-move view: the player runs to its point.
+    Click,
+    /// The left button held on open ground: the player steers toward the cursor.
+    HeldButton,
+    /// As `Click`, with a second click on another point while the skill's action plays.
+    SecondClick,
+}
+
+impl MovingDrive {
+    fn mode(self) -> cs_world::movement::Mode {
+        if self == Self::Back {
+            cs_world::movement::Mode::Back
+        } else {
+            cs_world::movement::Mode::Run
+        }
+    }
+}
+
+fn moving_start(
+    front: &mut FrontRuntime,
+    clock: &mut FrameLoop,
+    actor: &mut [(u32, Animation<'_>)],
+    drive: MovingDrive,
+) {
+    match drive {
+        MovingDrive::Forward => key(front, KeyCode::KeyW, true),
+        MovingDrive::Back => key(front, KeyCode::KeyS, true),
+        MovingDrive::AutoRun => press(front, clock, actor, KeyCode::KeyE),
+        MovingDrive::Click | MovingDrive::SecondClick => {
+            click_button(front, RUN_CURSOR, ButtonState::Pressed);
+            animate_step(front, clock, actor);
+            click_button(front, RUN_CURSOR, ButtonState::Released);
+        }
+        MovingDrive::HeldButton => {
+            front.queue_input(InputEvent::CursorMoved(STEER_CURSOR));
+            steer_button(front, ButtonState::Pressed);
+        }
+    }
+    for _ in 0..4 {
+        animate_step(front, clock, actor);
+    }
+    assert_eq!(
+        own_mode(front),
+        drive.mode(),
+        "{drive:?} moves before the trigger"
+    );
+}
+
+/// Ground about 23 m ahead of the player in the fixture's click-to-move view, and another point about 17 m ahead and
+/// to the side: a run to either outlasts the tests' actions.
+const RUN_CURSOR: CursorPosition = CursorPosition { x: 400.0, y: 160.0 };
+const SECOND_RUN_CURSOR: CursorPosition = CursorPosition { x: 470.0, y: 180.0 };
+
+/// The left button at `cursor`, the cursor moved there first.
+fn click_button(front: &mut FrontRuntime, cursor: CursorPosition, state: ButtonState) {
+    front.queue_input(InputEvent::CursorMoved(cursor));
+    front.queue_input(InputEvent::MouseButton {
+        button: MouseButton::Left,
+        state,
+        position: cursor,
+        synthetic: false,
+    });
+}
+
+fn own_position(front: &FrontRuntime) -> Vec3 {
+    front.world_controls().unwrap().mover.position
+}
+
+/// The own skill action plays its `strike` clip on the whole body (the main controller, nothing on the upper body)
+/// and holds the cast lock, while the player keeps moving by `drive` from `from`.
+fn assert_moving_action(
+    front: &FrontRuntime,
+    actor: &[(u32, Animation<'_>); 1],
+    clips: &ClipTable,
+    drive: MovingDrive,
+    from: Vec3,
+    context: &str,
+) {
+    assert_eq!(
+        own_overlay(front).as_deref(),
+        Some("strike_fixture"),
+        "{drive:?} {context}: the skill's action is the own overlay"
+    );
+    let main = actor[0].1.main();
+    assert_eq!(
+        main.clip,
+        clips.index_of("strike").unwrap(),
+        "{drive:?} {context}: the skill's clip plays on the whole body, not the moving clip"
+    );
+    assert!(actor[0].1.upper().is_none(), "{drive:?} {context}");
+    assert!(
+        locked(front),
+        "{drive:?} {context}: the action keeps the main cast busy"
+    );
+    assert_eq!(
+        own_mode(front),
+        drive.mode(),
+        "{drive:?} {context}: the player keeps moving"
+    );
+    assert!(
+        own_position(front).distance(from) > 0.01,
+        "{drive:?} {context}: the player moved on"
+    );
+}
+
+/// SKC-050, SKC-057 (Q-2289; crescentsiege#155): an instant main skill whose `cast_action` has no upper-body row (as
+/// a two-handed weapon's), triggered while the player moves by `drive` under `skills.busy_through_action`, stops no
+/// movement: its clip plays on the whole body from its first frame while the player keeps moving, the main cast
+/// stays busy so every further press is refused until the clip has ended, and only then is a press accepted. A held
+/// key, a held button's next frames and a second click change no movement state and end nothing.
+fn moving_skill_plays_to_its_end(drive: MovingDrive) {
+    let (mut front, mut clock, log) = upper_strike_session(WorldScript::new(OWN), false);
+    let rig = fixture_rig();
+    let clips = strike_clips();
+    let layers = upper_layers();
+    step_player(&mut front, &mut clock);
+    let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+    moving_start(&mut front, &mut clock, &mut actor, drive);
+    let destination = |front: &FrontRuntime| front.world_controls().unwrap().mover.destination;
+    let first = destination(&front);
+    let mut from = own_position(&front);
+    front.request_cast(1, None);
+    animate_step(&mut front, &mut clock, &mut actor);
+    assert_moving_action(&front, &actor, &clips, drive, from, "trigger frame");
+    assert!(actor[0].1.main().frame < 22.0, "{drive:?}: from its first frame");
+    let mut steps = 1;
+    while steps < STRIKE_FRAMES / 2 {
+        from = own_position(&front);
+        if drive == MovingDrive::SecondClick && steps == 1 {
+            click_button(&mut front, SECOND_RUN_CURSOR, ButtonState::Pressed);
+        } else if drive == MovingDrive::SecondClick && steps == 2 {
+            click_button(&mut front, SECOND_RUN_CURSOR, ButtonState::Released);
+        }
+        front.request_cast(1, None);
+        animate_step(&mut front, &mut clock, &mut actor);
+        steps += 1;
+        assert_moving_action(&front, &actor, &clips, drive, from, &format!("step {steps}"));
+        assert_eq!(
+            casts(&log),
+            [request(1, 1, None)],
+            "{drive:?} step {steps}: the press is refused"
+        );
+    }
+    if drive == MovingDrive::SecondClick {
+        let (first, second) = (first.unwrap(), destination(&front).unwrap());
+        assert!(
+            first.distance(second) > 1.0,
+            "the second click gave a new destination: {first:?} -> {second:?}"
+        );
+    }
+    let frame = actor[0].1.main().frame;
+    assert!(
+        (24.0..31.0).contains(&frame),
+        "{drive:?}: at half its length the clip shows frame {frame}"
+    );
+    while locked(&front) {
+        assert_moving_action(&front, &actor, &clips, drive, from, &format!("step {steps}"));
+        assert_eq!(
+            casts(&log),
+            [request(1, 1, None)],
+            "{drive:?} step {steps}: the press is refused"
+        );
+        from = own_position(&front);
+        front.request_cast(1, None);
+        animate_step(&mut front, &mut clock, &mut actor);
+        steps += 1;
+        assert!(steps <= 2 * STRIKE_FRAMES, "{drive:?}: the action never ended");
+    }
+    assert!(
+        steps >= STRIKE_FRAMES - 1,
+        "{drive:?}: the action ended at step {steps}, before its clip's end"
+    );
+    assert_eq!(casts(&log), [request(1, 1, None)], "{drive:?}");
+    assert_ne!(
+        own_overlay(&front).as_deref(),
+        Some("strike_fixture"),
+        "{drive:?}"
+    );
+    assert_eq!(own_mode(&front), drive.mode(), "{drive:?}");
+    front.request_cast(1, None);
+    animate_step(&mut front, &mut clock, &mut actor);
+    assert_eq!(
+        casts(&log),
+        [request(1, 1, None), request(2, 1, None)],
+        "{drive:?}: a press after the clip's end is accepted"
+    );
+}
+
+/// SKC-057 (Q-2289; crescentsiege#155): as [`moving_skill_plays_to_its_end`], and then one command that changes the
+/// movement state (a key's release, or a key's press) ends the action on its frame: the whole-body clip is gone, the
+/// cast lock with it, and a further press is accepted.
+fn moving_skill_ends_at_a_change(drive: MovingDrive) {
+    let (mut front, mut clock, log) = upper_strike_session(WorldScript::new(OWN), false);
+    let rig = fixture_rig();
+    let clips = strike_clips();
+    let layers = upper_layers();
+    step_player(&mut front, &mut clock);
+    let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+    moving_start(&mut front, &mut clock, &mut actor, drive);
+    front.request_cast(1, None);
+    for step in 0..3 {
+        let from = own_position(&front);
+        if drive == MovingDrive::SecondClick && step == 1 {
+            click_button(&mut front, SECOND_RUN_CURSOR, ButtonState::Pressed);
+        } else if drive == MovingDrive::SecondClick && step == 2 {
+            click_button(&mut front, SECOND_RUN_CURSOR, ButtonState::Released);
+        }
+        animate_step(&mut front, &mut clock, &mut actor);
+        assert_moving_action(&front, &actor, &clips, drive, from, &format!("step {step}"));
+    }
+    let after = match drive {
+        MovingDrive::Forward => {
+            key(&mut front, KeyCode::KeyW, false);
+            cs_world::movement::Mode::Stopped
+        }
+        MovingDrive::Back => {
+            key(&mut front, KeyCode::KeyS, false);
+            cs_world::movement::Mode::Stopped
+        }
+        MovingDrive::AutoRun => {
+            key(&mut front, KeyCode::KeyE, true);
+            cs_world::movement::Mode::Stopped
+        }
+        MovingDrive::Click | MovingDrive::SecondClick => {
+            key(&mut front, KeyCode::KeyS, true);
+            cs_world::movement::Mode::Back
+        }
+        MovingDrive::HeldButton => {
+            steer_button(&mut front, ButtonState::Released);
+            key(&mut front, KeyCode::KeyS, true);
+            cs_world::movement::Mode::Back
+        }
+    };
+    animate_step(&mut front, &mut clock, &mut actor);
+    assert_eq!(own_mode(&front), after, "{drive:?}: the movement state changed");
+    assert!(
+        !locked(&front),
+        "{drive:?}: the change ends the action on its frame"
+    );
+    assert_eq!(own_overlay(&front), None, "{drive:?}");
+    assert_ne!(
+        actor[0].1.main().clip,
+        clips.index_of("strike").unwrap(),
+        "{drive:?}: the skill's clip is gone"
+    );
+    front.request_cast(1, None);
+    animate_step(&mut front, &mut clock, &mut actor);
+    assert_eq!(
+        casts(&log),
+        [request(1, 1, None), request(2, 1, None)],
+        "{drive:?}: a press after the change is accepted"
+    );
+}
+
+#[test]
+fn skc_057_moving_forward_held_skill_plays_whole_and_stays_busy_until_a_change() {
+    moving_skill_plays_to_its_end(MovingDrive::Forward);
+    moving_skill_ends_at_a_change(MovingDrive::Forward);
+}
+
+#[test]
+fn skc_057_moving_back_held_skill_plays_whole_and_stays_busy_until_a_change() {
+    moving_skill_plays_to_its_end(MovingDrive::Back);
+    moving_skill_ends_at_a_change(MovingDrive::Back);
+}
+
+#[test]
+fn skc_057_moving_auto_run_skill_plays_whole_and_stays_busy_until_a_change() {
+    moving_skill_plays_to_its_end(MovingDrive::AutoRun);
+    moving_skill_ends_at_a_change(MovingDrive::AutoRun);
+}
+
+#[test]
+fn skc_057_moving_click_run_skill_plays_whole_and_stays_busy_until_a_change() {
+    moving_skill_plays_to_its_end(MovingDrive::Click);
+    moving_skill_ends_at_a_change(MovingDrive::Click);
+}
+
+#[test]
+fn skc_057_moving_held_left_button_skill_plays_whole_and_stays_busy_until_a_change() {
+    moving_skill_plays_to_its_end(MovingDrive::HeldButton);
+    moving_skill_ends_at_a_change(MovingDrive::HeldButton);
+}
+
+#[test]
+fn skc_057_moving_second_click_skill_plays_whole_and_stays_busy_until_a_change() {
+    moving_skill_plays_to_its_end(MovingDrive::SecondClick);
+    moving_skill_ends_at_a_change(MovingDrive::SecondClick);
+}
+
+/// SKC-050, SKC-057, ENT-050 (crescentsiege#155): standing, the same skill's clip plays on the whole body and every
+/// press is refused until it has ended; a start from standing (`move_forward` pressed) ends it on its frame, and the
+/// running clip follows.
+#[test]
+fn skc_057_moving_standing_skill_plays_to_its_end_and_a_start_ends_it() {
+    for start in [false, true] {
+        let (mut front, mut clock, log) = upper_strike_session(WorldScript::new(OWN), false);
+        let rig = fixture_rig();
+        let clips = strike_clips();
+        let layers = upper_layers();
+        step_player(&mut front, &mut clock);
+        let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+        let strike = clips.index_of("strike").unwrap();
+        front.request_cast(1, None);
+        animate_step(&mut front, &mut clock, &mut actor);
+        let mut steps = 1;
+        while locked(&front) {
+            assert_eq!(
+                own_overlay(&front).as_deref(),
+                Some("strike_fixture"),
+                "step {steps}"
+            );
+            assert_eq!(actor[0].1.main().clip, strike, "step {steps}");
+            assert_eq!(own_mode(&front), cs_world::movement::Mode::Stopped);
+            if start && steps == STRIKE_FRAMES / 2 {
+                key(&mut front, KeyCode::KeyW, true);
+                animate_step(&mut front, &mut clock, &mut actor);
+                assert_eq!(own_mode(&front), cs_world::movement::Mode::Run);
+                assert!(
+                    !locked(&front),
+                    "a start from standing ends the action on its frame"
+                );
+                assert_eq!(own_overlay(&front), None);
+                assert_eq!(actor[0].1.main().clip, clips.index_of("run").unwrap());
+                break;
+            }
+            front.request_cast(1, None);
+            animate_step(&mut front, &mut clock, &mut actor);
+            steps += 1;
+            assert_eq!(casts(&log), [request(1, 1, None)], "step {steps}: refused");
+            assert!(steps <= 2 * STRIKE_FRAMES, "the action never ended");
+        }
+        if !start {
+            assert!(steps >= STRIKE_FRAMES - 1, "ended at step {steps}");
+        }
+        front.request_cast(1, None);
+        animate_step(&mut front, &mut clock, &mut actor);
+        assert_eq!(
+            casts(&log),
+            [request(1, 1, None), request(2, 1, None)],
+            "start {start}: accepted after the action"
+        );
+    }
+}
+
+/// Open ground with a fence: once [`FenceWorld::close`] has set it, a point farther than its limit from its centre is
+/// outside the terrain, so a step there is blocked (INP-089 step 3, INP-093).
+#[derive(Default)]
+struct FenceWorld {
+    fence: std::cell::Cell<Option<(cs_world::movement::Vec2, f32)>>,
+}
+
+impl FenceWorld {
+    /// Closes the fence just behind the player's next step from `position`, `step` long, away from `centre`.
+    fn close(&self, centre: Vec3, position: Vec3, step: f32) {
+        let centre = cs_world::movement::Vec2::new(centre.x, centre.z);
+        let here = cs_world::movement::Vec2::new(position.x, position.z);
+        self.fence.set(Some((centre, here.distance(centre) + step / 2.0)));
+    }
+}
+
+impl cs_world::movement::MovementWorld for FenceWorld {
+    fn inside(&self, point: cs_world::movement::Vec2) -> bool {
+        self.fence
+            .get()
+            .is_none_or(|(centre, limit)| point.distance(centre) <= limit)
+    }
+    fn terrain_height(&self, _: cs_world::movement::Vec2) -> Option<f32> {
+        Some(0.0)
+    }
+    fn terrain_allows(&self, _: cs_world::movement::Vec2, _: cs_world::movement::Vec2) -> bool {
+        true
+    }
+    fn surface(&self, _: cs_world::movement::Vec2, _: f32) -> Option<cs_world::collision::Hit> {
+        None
+    }
+    fn probe(&self, _: Vec3, _: Vec3, _: f32, _: Option<f32>) -> Option<cs_world::collision::Hit> {
+        None
+    }
+}
+
+/// [`animate_step`] over `world`.
+fn animate_step_in(
+    world: &FenceWorld,
+    front: &mut FrontRuntime,
+    clock: &mut FrameLoop,
+    actors: &mut [(u32, Animation<'_>)],
+) {
+    let time = clock.run(front);
+    front.step_world_with_picks(world, &mut PickFixture::default(), VIEWPORT, None);
+    for (id, animation) in actors {
+        front
+            .world_entities_mut()
+            .unwrap()
+            .animate(*id, animation, time.now, time.dt)
+            .unwrap();
+    }
+    front.advance_skill_casts();
+    front.advance_skill_landings();
+}
+
+/// The `strike` clip 1.2 s long (36 frames at the rig's 30 fps) with a 0.1 s opening blend, as the recorded skill's,
+/// with the moving clips.
+fn blended_strike_clips() -> ClipTable {
+    let mut strike = Clip::new("strike", 20.0, 56.0);
+    strike.blend_time = 0.1;
+    ClipTable::new(vec![
+        Clip::new("idle", 0.0, 1.0),
+        Clip::new("run", 2.0, 62.0),
+        Clip::new("walk", 64.0, 84.0),
+        strike,
+    ])
+    .unwrap()
+}
+
+/// [`upper_strike_session`] without an upper-body row, whose server answers each of the first `presses` requests of
+/// skill 1 with its fire at once.
+fn repeated_strike_session(presses: u16) -> (FrontRuntime, FrameLoop, Recording) {
+    let script = (2..=presses).fold(WorldScript::new(OWN), |script, seq| {
+        script.on_send(
+            request(seq, 1, None),
+            [(
+                1,
+                ServerMessage::SkillFire {
+                    caster: OWN,
+                    cast: 40 + u32::from(seq),
+                    skill: 1,
+                    target: Some(OWN),
+                    point: None,
+                    item: None,
+                    landing: 0.0,
+                    seq: Some(seq),
+                    cooldown: None,
+                },
+            )],
+        )
+    });
+    upper_strike_session(script, false)
+}
+
+/// The seconds the clip `name` plays from its start: its opening blend, during which its frame does not advance
+/// (ANI-004 step 2), and its frames.
+fn clip_seconds(clips: &ClipTable, name: &str) -> f64 {
+    let clip = clips.get(clips.index_of(name).unwrap()).unwrap();
+    f64::from(clip.blend_time + (clip.end - clip.start) / clip.rate)
+}
+
+/// SKC-050, SKC-057, INP-093 (Q-2289, Q-2330; crescentsiege#155): a synthetic run of the recorded sequence. The player
+/// holds `move_back` from 1.00 s to 5.00 s and presses an instant main skill, whose action (a 1.2 s clip with a 0.1 s
+/// opening blend, no upper-body row) plays on the whole body while it walks backward, at 1.50 s and every 0.40 s up to 4.30 s. In the open the held
+/// key ends nothing, so a press inside the action's clip is refused and the first one after it fires; at 4.10 s the
+/// player backs into a fence, which ends the action on that frame, so the press at 4.30 s fires inside what would
+/// have been the clip. The presses go: fire, three refused, fire, two refused, fire.
+#[test]
+fn skc_057_moving_back_held_presses_follow_the_recorded_sequence() {
+    let (mut front, mut clock, log) = repeated_strike_session(8);
+    let rig = fixture_rig();
+    let clips = blended_strike_clips();
+    let layers = upper_layers();
+    let world = FenceWorld::default();
+    step_player(&mut front, &mut clock);
+    let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+    let centre = own_position(&front);
+    let lock = clip_seconds(&clips, "strike");
+    // Steps of 0.05 s from 0: the key from step 20 to 100, the presses at steps 30, 38, ... 86, the fence from 82.
+    let presses: Vec<u32> = (0..8).map(|press| 30 + 8 * press).collect();
+    let mut fired = Vec::new();
+    let mut last_fire: Option<u32> = None;
+    let mut blocked_at = None;
+    let mut previous = own_position(&front);
+    for step in 0..=100u32 {
+        match step {
+            20 => key(&mut front, KeyCode::KeyS, true),
+            100 => key(&mut front, KeyCode::KeyS, false),
+            _ => {}
+        }
+        if step == 82 {
+            let position = own_position(&front);
+            world.close(centre, position, position.distance(previous));
+        }
+        let pressed = presses.contains(&step);
+        let sent = casts(&log).len();
+        if pressed {
+            front.request_cast(1, None);
+        }
+        previous = own_position(&front);
+        let playing = locked(&front);
+        animate_step_in(&world, &mut front, &mut clock, &mut actor);
+        if blocked_at.is_none() && step > 20 && own_mode(&front) == cs_world::movement::Mode::Stopped {
+            blocked_at = Some(step);
+            assert!(playing, "step {step}: the action played when the fence was met");
+            assert!(
+                !locked(&front),
+                "step {step}: backing into the fence ends the action"
+            );
+            assert_eq!(own_overlay(&front), None, "step {step}");
+        }
+        if pressed {
+            let fire = casts(&log).len() > sent;
+            if let Some(last) = last_fire.filter(|_| blocked_at.is_none()) {
+                assert_eq!(
+                    fire,
+                    f64::from(step - last) * 0.05 >= lock,
+                    "step {step}: a press {:.2} s after the last fire, the clip being {lock:.2} s",
+                    f64::from(step - last) * 0.05
+                );
+            }
+            if fire {
+                last_fire = Some(step);
+            }
+            fired.push(fire);
+        }
+        if (21..100).contains(&step) && blocked_at.is_none() {
+            assert_eq!(own_mode(&front), cs_world::movement::Mode::Back, "step {step}");
+            if last_fire.is_some_and(|last| f64::from(step - last) * 0.05 < lock - 0.1) {
+                assert_eq!(
+                    own_overlay(&front).as_deref(),
+                    Some("strike_fixture"),
+                    "step {step}: the swing shows while walking backward"
+                );
+                assert_eq!(
+                    actor[0].1.main().clip,
+                    clips.index_of("strike").unwrap(),
+                    "step {step}"
+                );
+            }
+        }
+    }
+    assert_eq!(blocked_at, Some(82), "the fence is met at 4.10 s");
+    assert_eq!(
+        fired,
+        [true, false, false, false, true, false, false, true],
+        "1.50 fires, 1.90 to 2.70 are refused, 3.10 fires, 3.50 and 3.90 are refused, 4.30 fires"
+    );
+}
+
+/// INP-093, SKC-057 (Q-2330; crescentsiege#155): against a fence a held `move_back` sets the moving state again on
+/// every frame and its blocked step stops it on the same frame; that is a change of the movement state, unlike a held
+/// key in the open (the `skc_057_moving_back_held_` test): an instant skill triggered while the player leans there
+/// fires, its action is ended by the held key's next blocked command (in this harness on the trigger's own frame, the
+/// trigger coming before the frame's movement), and the next press is accepted at once. Nothing further is reported.
+#[test]
+fn skc_057_moving_back_held_against_an_obstacle_ends_the_skill_action() {
+    let (mut front, mut clock, log) = repeated_strike_session(2);
+    let rig = fixture_rig();
+    let clips = strike_clips();
+    let layers = upper_layers();
+    let world = FenceWorld::default();
+    step_player(&mut front, &mut clock);
+    let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+    let centre = own_position(&front);
+    key(&mut front, KeyCode::KeyS, true);
+    let mut previous = own_position(&front);
+    for _ in 0..4 {
+        previous = own_position(&front);
+        animate_step_in(&world, &mut front, &mut clock, &mut actor);
+    }
+    assert_eq!(own_mode(&front), cs_world::movement::Mode::Back);
+    let position = own_position(&front);
+    world.close(centre, position, position.distance(previous));
+    for _ in 0..3 {
+        animate_step_in(&world, &mut front, &mut clock, &mut actor);
+    }
+    assert_eq!(
+        own_mode(&front),
+        cs_world::movement::Mode::Stopped,
+        "the fence stops the player"
+    );
+    let leaning = own_position(&front);
+    let reports = log
+        .messages()
+        .iter()
+        .filter(|entry| matches!(entry.message, ClientMessage::MoveInput { .. }))
+        .count();
+    front.request_cast(1, None);
+    animate_step_in(&world, &mut front, &mut clock, &mut actor);
+    assert_eq!(casts(&log), [request(1, 1, None)], "the press fires");
+    if locked(&front) {
+        // An action started after the frame's movement ends at the next frame's blocked command.
+        animate_step_in(&world, &mut front, &mut clock, &mut actor);
+    }
+    assert!(!locked(&front), "the held key's blocked command ends the action");
+    assert_eq!(own_overlay(&front), None);
+    assert_eq!(own_mode(&front), cs_world::movement::Mode::Stopped);
+    front.request_cast(1, None);
+    animate_step_in(&world, &mut front, &mut clock, &mut actor);
+    assert_eq!(
+        casts(&log),
+        [request(1, 1, None), request(2, 1, None)],
+        "the next press is accepted at once"
+    );
+    assert_eq!(own_position(&front), leaning, "the player stays at the fence");
+    assert_eq!(
+        log.messages()
+            .iter()
+            .filter(|entry| matches!(entry.message, ClientMessage::MoveInput { .. }))
+            .count(),
+        reports,
+        "nothing further is reported"
+    );
+}
+
+/// SKC-057, INP-079 (Q-2289; crescentsiege#155): the stop on arrival at a click-to-move destination changes the
+/// movement state: an instant skill's action triggered on the way, playing on the whole body, ends on the arrival's
+/// frame, before its clip's end, and the next press is accepted.
+#[test]
+fn skc_057_moving_click_run_arrival_ends_the_skill_action() {
+    let (mut front, mut clock, log) = upper_strike_session(WorldScript::new(OWN), false);
+    let rig = fixture_rig();
+    let clips = strike_clips();
+    let layers = upper_layers();
+    step_player(&mut front, &mut clock);
+    let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+    click_button(&mut front, STEER_CURSOR, ButtonState::Pressed);
+    animate_step(&mut front, &mut clock, &mut actor);
+    click_button(&mut front, STEER_CURSOR, ButtonState::Released);
+    animate_step(&mut front, &mut clock, &mut actor);
+    assert_eq!(own_mode(&front), cs_world::movement::Mode::Run);
+    front.request_cast(1, None);
+    let mut steps = 0;
+    loop {
+        let from = own_position(&front);
+        animate_step(&mut front, &mut clock, &mut actor);
+        steps += 1;
+        if own_mode(&front) == cs_world::movement::Mode::Stopped {
+            break;
+        }
+        assert_moving_action(
+            &front,
+            &actor,
+            &clips,
+            MovingDrive::Click,
+            from,
+            &format!("step {steps}"),
+        );
+        assert!(
+            steps < STRIKE_FRAMES - 2,
+            "the destination is reached before the clip's end"
+        );
+    }
+    assert!(steps > 1, "the action played on the way");
+    assert!(!locked(&front), "the arrival ends the action on its frame");
+    assert_eq!(own_overlay(&front), None);
+    front.request_cast(1, None);
+    animate_step(&mut front, &mut clock, &mut actor);
+    assert_eq!(casts(&log), [request(1, 1, None), request(2, 1, None)]);
+}
+
+/// SKC-050, SKC-057, ANI-002, ANI-004, ANI-005 (Q-2330; crescentsiege#155): the own skill action's clip starts with its
+/// 0.1 s opening blend, during which its frame does not advance, so the action, and the main cast's lock with it, ends
+/// at the blend's time plus the clip's 1.2 s, standing and walking backward alike: a press 1.25 s after the trigger is
+/// refused and one 1.32 s after it is accepted. The times come from the clip. Frames of 0.01 s.
+#[test]
+fn skc_057_moving_opening_blend_lengthens_the_lock_by_its_time() {
+    for moving in [false, true] {
+        let (mut front, mut clock, log) = strike_session_at(WorldScript::new(OWN), false, true, "0.01");
+        let rig = fixture_rig();
+        let clips = blended_strike_clips();
+        let layers = upper_layers();
+        step_player(&mut front, &mut clock);
+        let mut actor = attach_with_upper(&mut front, &rig, &clips, &layers);
+        if moving {
+            key(&mut front, KeyCode::KeyS, true);
+        }
+        // The first clip after the model became ready starts without a blend (ENT-059): the frames before the
+        // trigger take it.
+        for _ in 0..4 {
+            animate_step(&mut front, &mut clock, &mut actor);
+        }
+        let mode = if moving {
+            cs_world::movement::Mode::Back
+        } else {
+            cs_world::movement::Mode::Stopped
+        };
+        let strike = clips.get(clips.index_of("strike").unwrap()).unwrap();
+        let lock = clip_seconds(&clips, "strike");
+        let refused = ((lock - 0.05) * 100.0).round() as u32;
+        let accepted = ((lock + 0.02) * 100.0).round() as u32;
+        assert_eq!((refused, accepted), (125, 132), "the clip's own times");
+        front.request_cast(1, None);
+        animate_step(&mut front, &mut clock, &mut actor);
+        for frame in 1..=accepted {
+            let pressed = frame == refused || frame == accepted;
+            if pressed {
+                front.request_cast(1, None);
+            }
+            animate_step(&mut front, &mut clock, &mut actor);
+            let context = format!(
+                "moving {moving}, {:.2} s after the trigger",
+                f64::from(frame) / 100.0
+            );
+            assert_eq!(own_mode(&front), mode, "{context}");
+            if frame <= 9 {
+                assert_eq!(
+                    actor[0].1.main().frame,
+                    strike.start,
+                    "{context}: the frame does not advance while blending"
+                );
+            }
+            if frame == refused {
+                assert_eq!(casts(&log), [request(1, 1, None)], "{context}: refused");
+                assert!(locked(&front), "{context}");
+                assert_eq!(
+                    own_overlay(&front).as_deref(),
+                    Some("strike_fixture"),
+                    "{context}"
+                );
+            }
+        }
+        assert_eq!(
+            casts(&log),
+            [request(1, 1, None), request(2, 1, None)],
+            "moving {moving}: the press 1.32 s after the trigger is accepted"
+        );
+    }
 }

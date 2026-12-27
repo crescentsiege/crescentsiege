@@ -18,13 +18,12 @@ use cs_world::{
     items::{ItemCatalog, SlotRole, outfit::Outfit},
     looks::{Appearance, LookSource, LooksTable},
 };
-use glam::Vec3;
 
 use super::{SelectCamera, SelectSlot, descriptor::HandJoints};
 use crate::{
     assets::{Assets, LOAD_TIMEOUT, ReleaseProfile, Result, RuntimeProfile},
     scene::{
-        Character, Object, Placement, Preview,
+        Character, Object, Preview,
         character::{AnimationSource, OutfitReader, OutfitReads, PoseRequest},
     },
 };
@@ -416,11 +415,8 @@ fn place(
     actor.start(&mut character, camera.descriptor.data.chosen_blend, true)?;
     character.step_capture(0.0)?;
     let object = Object {
-        placement: Placement {
-            position: Vec3::from_array(place.position),
-            heading: place.heading,
-            ..Placement::default()
-        },
+        // GST-090A: at the slot's `scale`, its hand items, glow and shadow with it.
+        placement: place.placement(),
         pose: Some(PoseRequest::CapturePlayback),
         ..Object::from(Preview::Character(Box::new(character)))
     };

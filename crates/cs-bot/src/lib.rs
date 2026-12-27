@@ -5,6 +5,7 @@ pub mod ground;
 pub mod load;
 mod m13;
 pub mod party;
+pub mod random_play;
 pub mod reach;
 pub mod skills;
 mod social;
@@ -18,11 +19,11 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 
-pub use cs_net::ExtensionFrame;
 use cs_net::{
     ClientConnection, ClientTls, ConnectionConfig, ConnectionHandle, Event, Inbound, LimitsPhase,
     PreDecodeDecision,
 };
+pub use cs_net::{ExtensionFrame, LinkDelay};
 pub use cs_proto as proto;
 use cs_proto::{
     ClientMessage, CreateAccount, CreateAccountResult, DisconnectReason, Hello, HelloOk, HelloReject, Login,
@@ -110,6 +111,36 @@ impl Bot {
                 cs_net::ConnectError::Io(error) => BotError::SourceSocket(error),
                 error => BotError::Connect(error),
             })?;
+        Ok(Self::from_connection(connection))
+    }
+
+    /// Connect behind a simulated link delay (TST-053): each frame, both ways, waits
+    /// `delay.one_way` plus a seeded jitter, in order ([`LinkDelay`]).
+    pub async fn connect_delayed(
+        addr: SocketAddr,
+        host: &str,
+        tls: BotTls,
+        delay: LinkDelay,
+    ) -> Result<Self, BotError> {
+        let config = ConnectionConfig {
+            link_delay: Some(delay),
+            ..ConnectionConfig::default()
+        };
+        let connection = cs_net::connect_with_config(addr, host, tls.transport, config).await?;
+        Ok(Self::from_connection(connection))
+    }
+
+    /// As [`Self::over`], behind a simulated link delay (TST-053, [`LinkDelay`]).
+    #[cfg(any(test, feature = "testing"))]
+    pub fn over_delayed<S>(stream: S, server: SocketAddr, delay: LinkDelay) -> Result<Self, BotError>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let config = ConnectionConfig {
+            link_delay: Some(delay),
+            ..ConnectionConfig::default()
+        };
+        let connection = cs_net::testing::client_over(stream, config, server)?;
         Ok(Self::from_connection(connection))
     }
 

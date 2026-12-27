@@ -416,10 +416,12 @@ impl Driver {
         let mut options = FrontOptions::default();
         options.startup.developer = true;
         let requests = Requests::default();
+        // CHA-001: as many slots as the profile's `characters.slots`.
+        let slots = cs_profile::engine::front::character_slots(&profile);
         let port = RecordingPort {
             stub: StubConfig::parse(stub.as_bytes())
                 .unwrap()
-                .into_port(3, "|")
+                .into_port(slots, "|")
                 .unwrap(),
             requests: requests.clone(),
         };
@@ -846,6 +848,243 @@ groups = [
         driver.frame();
     }
     assert_eq!(driver.node("name").rect[1], 601);
+}
+
+/// GST-116A: a `left` or `right` group with `cross = "centre"` has y = ⌊H ÷ 2⌋ − ⌊h ÷ 2⌋ whatever its `cross_margin`;
+/// one with `cross = "edge"` (and one without `cross`) keeps GST-116's rule, and a `bottom` group stays centred in x.
+#[test]
+fn gst_116a_a_centred_group_stands_at_the_middle_of_the_other_axis() {
+    let mut driver = Driver::new(
+        r#"
+[create.slide]
+groups = [
+    { group = 'race_group', from = 'left', margin = 50, cross_margin = 99, cross = 'centre', pace = 'own' },
+    { group = 'class_group', from = 'right', margin = 50, cross_margin = 61, cross = 'edge', pace = 'own' },
+    { group = 'name_group', from = 'bottom', margin = 30, cross = 'centre', pace = 'with:class_group' },
+]
+"#,
+        "ok",
+        60.0,
+    );
+    driver.front.resize_ui([1000, 701], Default::default());
+    assert!(driver.front.dispatch(ScreenAction::SelectCreate));
+    for _ in 0..150 {
+        // races: 245 px high, so ⌊701 ÷ 2⌋ − ⌊245 ÷ 2⌋ = 350 − 122.
+        assert_eq!(driver.node("races").rect[1], 228);
+        assert_eq!(driver.node("classes").rect[1], 380);
+        assert_eq!(driver.node("name").rect[0], 382);
+        driver.frame();
+    }
+    assert_eq!(driver.node("races").rect[0], 50);
+    assert_eq!(driver.node("name").rect[1], 601);
+
+    // An odd height: the classes group, 260 px high, centred in 769 px, at ⌊769 ÷ 2⌋ − 130.
+    let mut driver = Driver::new(
+        "[create.slide]\ngroups = [{ group = 'class_group', from = 'right', margin = 50, cross = 'centre', pace = 'own' }]\nlead = 'class_group'",
+        "ok",
+        60.0,
+    );
+    driver.front.resize_ui([1024, 769], Default::default());
+    assert!(driver.front.dispatch(ScreenAction::SelectCreate));
+    driver.frame();
+    assert_eq!(driver.node("classes").rect[1], 254);
+}
+
+/// GST-117A, GST-118: with `class_disabled.{slot}` bound to the empty path, a slot whose class has no `creation` row
+/// with the chosen race keeps showing its class button, drawn disabled and taking no press; its area still gives the
+/// class's help. A race that may take the class enables the button again.
+#[test]
+fn gst_117a_an_empty_class_disabled_keeps_the_class_button_disabled() {
+    let source = fixture("").with(
+        "profile/ui/screens.toml",
+        "
+        [character_create]
+        'race_button.{race}' = 'races/species_{race}'
+        'class_disabled.{slot}' = ''
+    ",
+    );
+    let mut driver = Driver::with_source(&source, &cs_testdata::front::login::stub("", ""), 30.0);
+    driver.act(ScreenAction::SelectCreate);
+    for _ in 0..90 {
+        driver.frame();
+    }
+    let disabled = |driver: &Driver, path: &str| {
+        let node = driver.node(path);
+        assert_eq!(
+            node.disabled,
+            node.button_visual == ButtonVisual::Disabled,
+            "{path}"
+        );
+        node.disabled
+    };
+    for slot in 1..=3 {
+        let path = format!("classes/class_{slot}");
+        assert!(driver.visible(&path), "{path} before a race");
+        assert!(!disabled(&driver, &path), "{path} before a race");
+    }
+    driver.click("races/species_7");
+    // Race 7 takes the slot 1 classes; slot 2 has no class of this nation and slot 3's class has no row with it.
+    assert!(driver.visible("classes/class_1"));
+    assert!(!disabled(&driver, "classes/class_1"));
+    for slot in [2, 3] {
+        let path = format!("classes/class_{slot}");
+        assert!(driver.visible(&path), "{path} stays shown");
+        assert!(disabled(&driver, &path), "{path} is disabled");
+    }
+    driver.click("classes/class_3");
+    assert!(
+        !driver.checked("classes/class_3"),
+        "a disabled class takes no press"
+    );
+    assert!(driver.front.state().boxes.is_empty());
+    driver.hover("classes/class_3");
+    assert_eq!(driver.text("races/description"), "Guard class");
+    driver.click("classes/class_1");
+    assert!(driver.checked("classes/class_1"));
+
+    // Race 8 takes the guard class (slot 3) but not slot 1's.
+    driver.click("races/species_8");
+    assert!(
+        !disabled(&driver, "classes/class_3"),
+        "race 8 takes the guard class"
+    );
+    assert!(driver.visible("classes/class_1"));
+    assert!(disabled(&driver, "classes/class_1"));
+    assert!(!driver.checked("classes/class_1"), "the class is cleared");
+    assert!(disabled(&driver, "classes/class_2"));
+    driver.click("classes/class_3");
+    assert!(driver.checked("classes/class_3"));
+}
+
+/// The create fixture with root-level push buttons `turn_l` and `turn_r` bound as GST-120A's `turn_left` and
+/// `turn_right`, and `front` as the front-end values.
+fn turning_source(front: &str) -> MemorySource {
+    let mut layout = create_layout();
+    layout.root.children.push(button("turn_l", [300, 400, 340, 430]));
+    layout.root.children.push(button("turn_r", [350, 400, 390, 430]));
+    fixture(front)
+        .with("ui/create.cslayout", layout::write(&layout).unwrap())
+        .with(
+            "profile/ui/screens.toml",
+            "
+            [character_create]
+            'race_button.{race}' = 'races/species_{race}'
+            turn_left = 'turn_l'
+            turn_right = 'turn_r'
+        ",
+        )
+}
+
+impl Driver {
+    fn mouse(&mut self, state: ButtonState, position: CursorPosition) {
+        self.front.queue_input(InputEvent::MouseButton {
+            button: MouseButton::Left,
+            state,
+            position,
+            synthetic: false,
+        });
+        self.frame();
+    }
+
+    /// Holds the left button on `path` for `frames` frames (the press frame included), then releases it there.
+    fn hold(&mut self, path: &str, frames: u32) {
+        let position = self.centre(path);
+        self.mouse(ButtonState::Pressed, position);
+        for _ in 1..frames {
+            self.frame();
+        }
+        self.mouse(ButtonState::Released, position);
+    }
+}
+
+/// GST-120A: while `turn_right` (`turn_left`) is held with the cursor on it, the preview's heading grows (shrinks) by
+/// `front.create.turn_rate` × the time held, at 30 and 144 frames per second; held with the cursor off it, it does not
+/// turn. The angle is kept when the race changes and starts again at `create_heading` when create opens again.
+#[test]
+fn gst_120a_the_turn_buttons_turn_the_preview_by_turn_rate_times_the_time_held() {
+    for rate in [30.0, 144.0] {
+        let mut driver = Driver::with_source(
+            &turning_source("[create]\nturn_rate = 2.5"),
+            &cs_testdata::front::login::stub("", ""),
+            rate,
+        );
+        driver.act(ScreenAction::SelectCreate);
+        assert_eq!(driver.front.create_turn(), 0.0);
+        let dt = driver.front.front_time().dt;
+        assert!((dt - (1.0 / rate) as f32).abs() < 1e-6, "{dt}");
+        let close = |turn: f32, expected: f32| (turn - expected).abs() < 1e-4;
+
+        let right = (rate / 2.0) as u32;
+        driver.hold("turn_r", right);
+        let after_right = 2.5 * dt * right as f32;
+        assert!(
+            close(driver.front.create_turn(), after_right),
+            "{rate} Hz: {} after {right} frames",
+            driver.front.create_turn()
+        );
+        for _ in 0..5 {
+            driver.frame();
+        }
+        assert!(close(driver.front.create_turn(), after_right), "released");
+
+        let left = (rate / 5.0) as u32;
+        driver.hold("turn_l", left);
+        let after_left = after_right - 2.5 * dt * left as f32;
+        assert!(close(driver.front.create_turn(), after_left), "{rate} Hz left");
+
+        // Held, but with the cursor off the button: no turn.
+        let on = driver.centre("turn_r");
+        driver.mouse(ButtonState::Pressed, on);
+        let pressed = driver.front.create_turn();
+        assert!(close(pressed, after_left + 2.5 * dt), "{rate} Hz press frame");
+        driver.point(CursorPosition { x: 600.0, y: 600.0 });
+        for _ in 0..10 {
+            driver.frame();
+        }
+        assert!(close(driver.front.create_turn(), pressed), "{rate} Hz cursor off");
+        driver.mouse(ButtonState::Released, CursorPosition { x: 600.0, y: 600.0 });
+
+        let kept = driver.front.create_turn();
+        driver.act(ScreenAction::CreateChooseRace { race: 7 });
+        driver.act(ScreenAction::CreateChooseClass { class: SPECIAL });
+        driver.act(ScreenAction::CreateNextFace);
+        driver.act(ScreenAction::CreateNextHair);
+        driver.act(ScreenAction::CreateChooseRace { race: 8 });
+        assert_eq!(
+            driver.front.create_turn(),
+            kept,
+            "kept across race, class, face and hair"
+        );
+        driver.act(ScreenAction::CreateCancel);
+        assert_eq!(driver.front.create_turn(), 0.0);
+        driver.act(ScreenAction::SelectCreate);
+        assert_eq!(driver.front.create_turn(), 0.0, "{rate} Hz: starts again");
+    }
+
+    // The default rate is 1.5 rad/s; a profile that binds neither button has no turning.
+    let mut driver = Driver::with_source(
+        &turning_source(""),
+        &cs_testdata::front::login::stub("", ""),
+        30.0,
+    );
+    driver.act(ScreenAction::SelectCreate);
+    driver.hold("turn_r", 30);
+    assert!(
+        (driver.front.create_turn() - 1.5).abs() < 1e-4,
+        "{}",
+        driver.front.create_turn()
+    );
+    let mut unbound = Driver::with_source(
+        &turning_source("").with(
+            "profile/ui/screens.toml",
+            "[character_create]\n'race_button.{race}' = 'races/species_{race}'\n",
+        ),
+        &cs_testdata::front::login::stub("", ""),
+        30.0,
+    );
+    unbound.act(ScreenAction::SelectCreate);
+    unbound.hold("turn_r", 30);
+    assert_eq!(unbound.front.create_turn(), 0.0);
 }
 
 #[test]
@@ -1328,6 +1567,159 @@ fn gst_080_q2111_create_without_a_select_scene_creates_and_starts() {
     );
 }
 
+/// The four-slot select scene of [`four_slot_source`]: slot 3 gives GST-090A's `scale`, `create_position` and
+/// `create_scale`; the others give none.
+const FOUR_SLOTS: &str = "profile/front/scenes/four.toml";
+
+/// The create fixture with `characters.slots = 4`, an exit menu, and nation 1 selecting in [`FOUR_SLOTS`].
+fn four_slot_source() -> MemorySource {
+    let mut scene = String::new();
+    for index in 0..4 {
+        scene.push_str(&format!(
+            "[[slots]]\nindex = {index}\nposition = [{}, 0, 0]\nheading = 0\ncreate_heading = 0.5\nspot_from = [0, 1, 0]\n",
+            index * 2
+        ));
+    }
+    scene.push_str("scale = 1.2\ncreate_position = [9, 0.5, 1]\ncreate_scale = 0.9\n");
+    let tables = engine_tables().unwrap();
+    let mut nations = TableBuilder::new(tables.get("nations").unwrap());
+    assert!(
+        nations.push_row(
+            RowInput::new(())
+                .with("id", 1_u8)
+                .with("name", "ui.nation")
+                .with("create_text", "ui.nation")
+                .with("select_scene", FOUR_SLOTS),
+        )
+    );
+    assert!(nations.push_row(RowInput::new(()).with("id", 2_u8).with("name", "ui.nation")));
+    fixture("[characters]\nslots = 4")
+        .with(FOUR_SLOTS, scene)
+        .with(
+            "tables/nations.cstbl",
+            nations.finish(&NoResolver).unwrap().bytes(),
+        )
+        .with(
+            "profile/ui/windows.toml",
+            "
+            [character_create]
+            layout = 'ui/create.cslayout'
+            place = 'full_viewport'
+            [message_box]
+            layout = 'ui/message.cslayout'
+            [exit_menu]
+        ",
+        )
+}
+
+impl Driver {
+    /// Leaves the world for character selection by the exit menu, and waits for the list.
+    fn return_to_select(&mut self) {
+        assert!(self.front.dispatch(ScreenAction::ExitMenuOpen));
+        assert!(self.front.dispatch(ScreenAction::ExitMenuReturnToCharacterSelect));
+        self.front.request_screen(Screen::CharacterSelect);
+        self.until(|front| front.screen() == Screen::CharacterSelect && front.state().ui_input_enabled);
+    }
+
+    fn names(&self) -> Vec<Option<String>> {
+        self.front
+            .state()
+            .slots
+            .iter()
+            .map(|slot| slot.as_ref().map(|character| character.name.clone()))
+            .collect()
+    }
+}
+
+/// CHA-001, GST-090, GST-090A, T-GST-10: with `characters.slots = 4` the list has four slots; a character created in the
+/// fourth slot is in the list on re-entry from the world, and once deleted the re-entered list has that slot empty.
+/// The fourth slot's `scale`, `create_position` and `create_scale` reach the scene selection uses; the other slots
+/// stand as before.
+#[test]
+fn gst_090a_four_slots_create_in_the_fourth_delete_it_and_list_on_reentry() {
+    let first =
+        "[[characters]]\nslot = 0\nname = 'First'\nnation = 1\nrace = 7\nclass = 10\nlevel = 3\nzone = 1";
+    let mut driver = Driver::with_source(
+        &four_slot_source(),
+        &cs_testdata::front::login::stub(first, "[answers.create]\nresult = 'ok'\ndelay = 0.1"),
+        30.0,
+    );
+    driver.until(|front| front.screen() == Screen::CharacterSelect && front.state().ui_input_enabled);
+    assert_eq!(driver.names(), [Some("First".into()), None, None, None]);
+    let camera = driver.front.select_camera().unwrap();
+    let fourth = camera.descriptor().slot(3).unwrap();
+    let (stand, create) = (fourth.placement(), fourth.create_placement());
+    assert_eq!(stand.position.to_array(), [6.0, 0.0, 0.0]);
+    assert_eq!(stand.scale.to_array(), [1.2; 3]);
+    assert_eq!(create.position.to_array(), [9.0, 0.5, 1.0]);
+    assert_eq!(create.heading, 0.5);
+    assert_eq!(create.scale.to_array(), [0.9; 3]);
+    let third = camera.descriptor().slot(2).unwrap();
+    assert_eq!(third.placement().scale.to_array(), [1.0; 3]);
+    assert_eq!(third.create_placement().position.to_array(), [4.0, 0.0, 0.0]);
+
+    driver.act(ScreenAction::SelectMove { slot: 3 });
+    assert_eq!(driver.front.active_slot(), 3);
+    driver.act(ScreenAction::SelectCreate);
+    assert!(driver.window_shown(CREATE));
+    driver.act(ScreenAction::CreateChooseRace { race: 7 });
+    driver.act(ScreenAction::CreateChooseClass { class: SPECIAL });
+    driver.act(ScreenAction::CreateSpendPoint { stat: FOCUS });
+    driver.act(ScreenAction::CreateSpendPoint { stat: GUARD });
+    driver
+        .front
+        .queue_input(InputEvent::Text(TextEvent::Chars("Fourth".into())));
+    driver.frame();
+    driver.act(ScreenAction::CreateSubmit);
+    driver.until(|front| front.state().ui_input_enabled);
+    assert!(
+        driver.front.state().boxes.is_empty(),
+        "{:?}",
+        driver.front.state().boxes
+    );
+    assert!(matches!(
+        driver.requests.0.lock().unwrap().last(),
+        Some(ClientMessage::CreateCharacter { slot: 3, .. })
+    ));
+    assert!(!driver.window_shown(CREATE));
+    assert_eq!(
+        driver.names(),
+        [Some("First".into()), None, None, Some("Fourth".into())]
+    );
+
+    // The fourth slot's character enters the world, and is in the list again on the way back.
+    assert_eq!(driver.front.active_slot(), 3);
+    driver.act(ScreenAction::SelectStart);
+    driver.until(|front| front.screen() == Screen::World);
+    assert_eq!(
+        driver.front.world_player().unwrap().character.summary.name,
+        "Fourth"
+    );
+    driver.return_to_select();
+    assert_eq!(
+        driver.names(),
+        [Some("First".into()), None, None, Some("Fourth".into())]
+    );
+
+    // Deleted, it is gone from the list, and from the list on the next re-entry.
+    driver.act(ScreenAction::SelectMove { slot: 3 });
+    assert_eq!(driver.front.active_slot(), 3);
+    driver.act(ScreenAction::SelectDelete);
+    assert_eq!(driver.role(), "select.delete_prompt");
+    driver.act(ScreenAction::BoxAnswer {
+        role: "select.delete_prompt".into(),
+        answer: BoxAnswer::Yes,
+        text: Some("Fourth".into()),
+    });
+    driver.until(|front| front.state().slots[3].is_none());
+    assert_eq!(driver.names(), [Some("First".into()), None, None, None]);
+    driver.act(ScreenAction::SelectMove { slot: 0 });
+    driver.act(ScreenAction::SelectStart);
+    driver.until(|front| front.screen() == Screen::World);
+    driver.return_to_select();
+    assert_eq!(driver.names(), [Some("First".into()), None, None, None]);
+}
+
 #[cfg(all(feature = "dev", feature = "gpu"))]
 #[test]
 fn t_gst_11_preview_and_synthetic_dressing() {
@@ -1363,6 +1755,9 @@ fn t_gst_11_preview_and_synthetic_dressing() {
         heading = 0
         create_heading = 0
         spot_from = [0, 2, 0]
+        scale = 2
+        create_position = [4, 0.5, 2]
+        create_scale = 1.25
         [[slots]]
         index = 2
         position = [0, 0, 0]
@@ -1534,6 +1929,17 @@ fn t_gst_11_preview_and_synthetic_dressing() {
     driver.act(ScreenAction::CreateCancel);
     tick(&driver, &mut scene, &mut assets);
     assert!(scene.create_preview_mut().is_none());
+
+    // GST-090A: in a slot with `create_position` and `create_scale` the preview stands there at that scale, facing
+    // the slot's `create_heading`.
+    driver.act(ScreenAction::SelectMove { slot: 1 });
+    driver.act(ScreenAction::SelectCreate);
+    driver.act(ScreenAction::CreateChooseRace { race: 7 });
+    tick(&driver, &mut scene, &mut assets);
+    let placement = scene.model_placement(1, true).unwrap();
+    assert_eq!(placement.position.to_array(), [4.0, 0.5, 2.0]);
+    assert_eq!(placement.heading, 0.0);
+    assert_eq!(placement.scale.to_array(), [1.25; 3]);
 }
 
 #[test]

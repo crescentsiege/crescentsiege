@@ -809,6 +809,10 @@ impl FrontRuntime {
         let npc = caster.kind != Kind::Player;
         let caster_id = caster.id;
         let own = world.store.own() == Some(caster_id);
+        // SKC-050, SKC-057 (Q-2289): with `busy_through_action` the own main cast stops no movement: its action plays
+        // on the whole body while the player moves, and the player's commands end it.
+        let keeps_moving =
+            own && active.main && self.content.profile.bool("skills.busy_through_action") == Some(true);
         let action = skill
             .name(if release { "release_action" } else { "cast_action" })
             .map(str::to_owned);
@@ -840,7 +844,13 @@ impl FrontRuntime {
                 controls.turn_now(heading);
             }
         }
-        let serial = world.store.play_skill_action(
+        let play = if keeps_moving {
+            EntityStore::play_moving_skill_action
+        } else {
+            EntityStore::play_skill_action
+        };
+        let serial = play(
+            &mut world.store,
             caster_id,
             action.as_deref(),
             npc_action.as_deref(),

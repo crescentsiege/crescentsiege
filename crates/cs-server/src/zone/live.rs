@@ -157,10 +157,12 @@ impl Zone {
         self.apply_moves_early(entity, MoveSource::Leave).await;
     }
 
-    /// MCS-005: a `StallOpen` takes the stall's anchor after the move reports sent before it, so
-    /// a stop report still waiting for the tick doesn't move the owner off a stall it just
-    /// opened. The waiting reports are applied as the next tick would apply them, warps and area
-    /// events included.
+    /// ARCH-082 (Q-2329): a request whose check or effect depends on position or movement
+    /// ([`super::Command::moves_first`]) first applies the move reports the session sent before
+    /// it, as the next tick would apply them (WLD-010, warps and area events included), under
+    /// what is left of the tick's cap. So a sit after a stop is judged as stopped, a report sent
+    /// before a `SkillCast` never interrupts it (SKS-035), and a `StallOpen` takes the stall's
+    /// anchor where the owner stopped (MCS-005). Reports sent after the request still wait.
     pub(super) async fn apply_moves_before_request(&mut self, entity: EntityId) {
         self.apply_moves_early(entity, MoveSource::Request).await;
     }
@@ -177,7 +179,11 @@ impl Zone {
         else {
             return;
         };
-        let reports = resident.inbox.batch(cap, &self.clock);
+        let batch = match source {
+            MoveSource::Leave => super::input::Batch::Leave,
+            MoveSource::Tick | MoveSource::Request => super::input::Batch::Request,
+        };
+        let reports = resident.inbox.take(cap, &self.clock, batch);
         if reports.is_empty() {
             return;
         }
@@ -1192,7 +1198,7 @@ enum MoveSource {
     Tick,
     /// The reports still waiting when the character leaves the zone (SRV-003, Q-1690).
     Leave,
-    /// The reports waiting when a request that must follow them arrives (a `StallOpen`,
+    /// The reports sent before a request that must follow them (ARCH-082, Q-2329; a `StallOpen`,
     /// MCS-005): judged as the next tick would judge them, with its warps and area events.
     Request,
 }

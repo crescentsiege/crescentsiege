@@ -522,6 +522,10 @@ async fn lim_013_duplicate_and_bucket_drops_answer_rate_limited_once_a_second_an
     // A muted character's line is answered `muted`; the mute ends when the GM lifts it.
     world.advance(Duration::from_secs(60)).await.unwrap();
     tokio::time::advance(Duration::from_secs(4)).await;
+    // A paused clock jumps to the next timer whenever this runtime is idle, so while a reply waits
+    // on work off the runtime under load, the watchdog can fire before it comes. Nothing after
+    // this point depends on the paused clock, so the rest runs on the real one (TST-007).
+    tokio::time::resume();
     gm(&mut keeper, "mute Speaker 2").await;
     say(&bot, "muted");
     assert_eq!(
@@ -536,7 +540,6 @@ async fn lim_013_duplicate_and_bucket_drops_answer_rate_limited_once_a_second_an
     gm(&mut keeper, "mute Speaker 0").await;
     say(&bot, "unmuted");
     assert_eq!(chat(&session_barrier(&mut bot).await), [Ok("unmuted".to_owned())]);
-    tokio::time::resume();
     world.end().await;
 }
 

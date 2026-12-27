@@ -53,8 +53,17 @@ pub const CREATE_PREVIEW: &str = "front.create.preview";
 /// GST-114A: the create screen's role for the area its model is drawn in.
 pub const PREVIEW_AREA: &str = "preview_area";
 
-/// GST-100A: `bar` (GST-100) or `corners`, the older select window.
+/// GST-100A, GST-100B: `bar` (GST-100), `corners`, the older select window, or `groups`, a window placed part by part.
 pub const SELECT_FORM: &str = "front.select.form";
+/// GST-100B: the parts of a select window in groups, placed one by one in list order.
+pub const SELECT_GROUPS: &str = "front.select.groups";
+/// GST-100B: the most `front.select.groups` entries.
+pub const MAX_SELECT_GROUPS: u32 = 16;
+/// GST-120A: the rate, in radians a second, at which a held `turn_left` or `turn_right` turns the create preview.
+pub const CREATE_TURN_RATE: &str = "front.create.turn_rate";
+/// GST-120A: the create overlay's optional buttons that turn the preview while held.
+pub const TURN_LEFT: &str = "turn_left";
+pub const TURN_RIGHT: &str = "turn_right";
 /// GST-100 (Q-2275): how many times a frame the `character_select` window is drawn, 1 or 2.
 pub const SELECT_DRAWS: &str = "front.select.draws";
 /// GST-092A: the string of the one information text for a used slot (arguments `level`, `class`, `name`).
@@ -92,6 +101,52 @@ pub fn nation_pages(profile: &Profile) -> bool {
 /// GST-100A: whether the select window is the older one (`front.select.form = "corners"`).
 pub fn select_corners(profile: &Profile) -> bool {
     profile.str(SELECT_FORM) == Some("corners")
+}
+
+/// GST-100B: whether the select window is placed part by part (`front.select.form = "groups"`).
+pub fn select_in_groups(profile: &Profile) -> bool {
+    profile.str(SELECT_FORM) == Some("groups")
+}
+
+/// GST-100B: a `front.select.groups` entry. The control at `path` (w × h its authored size, its width first set to
+/// ⌊`width` × W⌋ for an image with `width`) goes to x = ⌊ax × W − px × w⌋ + offset x, y = ⌊ay × H − py × h⌋ +
+/// offset y, its children moving with it.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct SelectGroup {
+    pub path: String,
+    pub at: [f64; 2],
+    pub pivot: [f64; 2],
+    #[serde(default)]
+    pub offset: [i32; 2],
+    #[serde(default)]
+    pub width: Option<f64>,
+}
+
+impl SelectGroup {
+    /// The profile's `front.select.groups`, in list order (empty by default).
+    pub fn list(profile: &Profile) -> Vec<Self> {
+        super::profile_fields::read(profile, SELECT_GROUPS).unwrap_or_default()
+    }
+}
+
+fn select_group_type() -> ValueType {
+    let fraction = || ValueType::float(f32::MIN.into(), f32::MAX.into());
+    super::profile_fields::record(
+        &[
+            ("path", ValueType::string(255)),
+            ("at", ValueType::list(fraction(), 2, 2)),
+            ("pivot", ValueType::list(fraction(), 2, 2)),
+        ],
+        &[
+            ("offset", ValueType::list(ValueType::int(-4096, 4096), 2, 2)),
+            ("width", ValueType::float(0.0, 1.0)),
+        ],
+    )
+}
+
+/// GST-120A: `front.create.turn_rate`, radians a second.
+pub fn create_turn_rate(profile: &Profile) -> f32 {
+    profile.float(CREATE_TURN_RATE).unwrap_or(1.5) as f32
 }
 
 /// GST-100 (Q-2275): how many times a frame the `character_select` window is drawn (`front.select.draws`): 2 draws it
@@ -419,9 +474,16 @@ pub fn register_profile(schema: &mut ProfileSchema) -> Result<(), RegisterError>
         ),
         Entry::switch(
             SELECT_FORM,
-            ValueType::enumeration(&["bar", "corners"]),
+            ValueType::enumeration(&["bar", "corners", "groups"]),
             "bar",
-            "The select bar or the older select window with its buttons in the corners (GST-100A).",
+            "The select bar, the older select window with its buttons in the corners (GST-100A), or a window placed \
+             part by part (GST-100B).",
+        ),
+        Entry::constant(
+            SELECT_GROUPS,
+            ValueType::list(select_group_type(), 0, MAX_SELECT_GROUPS),
+            ProfileValue::List(Vec::new()),
+            "The parts of a select window in groups, placed one by one in list order (GST-100B).",
         ),
         Entry::constant(
             SELECT_DRAWS,
@@ -458,6 +520,12 @@ pub fn register_profile(schema: &mut ProfileSchema) -> Result<(), RegisterError>
             ValueType::enumeration(SLIDE_GROUPS),
             "race_group",
             "Group controlling the slide duration.",
+        ),
+        Entry::constant(
+            CREATE_TURN_RATE,
+            ValueType::float(0.0, 20.0),
+            1.5,
+            "Radians a second a held turn button turns the create preview (GST-120A).",
         ),
         Entry::constant(
             "front.create.help_colour",
@@ -1085,6 +1153,9 @@ const SCREEN_ROLES: &[(&str, &[(&str, &str)])] = &[
             ("name", "name/name"),
             // GST-114A: no default path; the screen form refuses a profile that does not map it.
             (PREVIEW_AREA, ""),
+            // GST-120A: optional, with no default paths; a profile that binds neither has no turning.
+            (TURN_LEFT, ""),
+            (TURN_RIGHT, ""),
         ],
     ),
     (
@@ -1196,7 +1267,8 @@ pub fn screen_role_mark(window: &str, role: &str) -> RoleMark {
 /// is not reported (GST-012) whatever its mark: with `front.select.select_or_create` true, Enter and a press in
 /// `start_region` start or create, and the select bar's `start` is not required.
 ///
-/// GST-114A: `preview_area` is used only by the create screen (`front.create.form = "screen"`).
+/// GST-114A: `preview_area` is used only by the create screen (`front.create.form = "screen"`), and GST-120A's
+/// `turn_left` and `turn_right` only by the overlay.
 ///
 /// GST-092A: with `info` bound, the select window's `name`, `level` and `class` are not required.
 ///
@@ -1207,6 +1279,7 @@ pub fn screen_role_unused(profile: &Profile, window: &str, role: &str) -> bool {
     match (window, role) {
         ("character_select", "start") => profile.bool("front.select.select_or_create") == Some(true),
         ("character_create", PREVIEW_AREA) => !create_screen(profile),
+        ("character_create", TURN_LEFT | TURN_RIGHT) => create_screen(profile),
         ("character_select", "name" | "level" | "class") => select_info_bound(profile),
         ("login", WORLD_PANEL | RIGHTS) => !login_classic(profile),
         ("nation_select", "back") => nation_pages(profile),
@@ -1383,6 +1456,34 @@ fn validate_create_screen(profile: &Profile) -> Checked {
             screen_path(profile, "character_create", PREVIEW_AREA).is_some_and(|path| !path.is_empty()),
             "front.create.form = \"screen\" needs a preview_area control path (GST-114A)",
         )
+}
+
+/// GST-100B: each `front.select.groups` entry names a control path, and a select window in groups needs at least one
+/// entry.
+fn validate_select_groups(profile: &Profile) -> Checked {
+    let file = |key| match profile.origin(key) {
+        Some(crate::Origin::File(file)) => file.as_str(),
+        _ => FRONT_FILE,
+    };
+    let groups = profile.list(SELECT_GROUPS).unwrap_or_default();
+    let at = Check::root(file(SELECT_GROUPS)).at("select.groups");
+    for (index, group) in groups.iter().enumerate() {
+        if let ProfileValue::Record(fields) = group
+            && let Some(ProfileValue::Str(path)) = fields.get("path")
+        {
+            at.at(index).at("path").require(
+                !path.is_empty() && valid_control_path(path),
+                "invalid control path",
+            )?;
+        }
+    }
+    if !select_in_groups(profile) {
+        return Ok(());
+    }
+    Check::root(file(SELECT_FORM)).at("select.groups").require(
+        !groups.is_empty(),
+        "front.select.form = \"groups\" needs at least one select.groups entry (GST-100B)",
+    )
 }
 
 /// GST-052B: the classic login slides the world list's group in, and that group has no default path, so a profile
@@ -1670,7 +1771,7 @@ fn validate_slide(file: &str, value: &Field) -> Checked {
     for (index, value) in check.array(value, 0, 3)?.iter().enumerate() {
         let at = check.at(index);
         let row = at.table(value)?;
-        at.fields(row, &["group", "from", "margin", "cross_margin", "pace"])?;
+        at.fields(row, &["group", "from", "margin", "cross_margin", "cross", "pace"])?;
         let group = at.named(row, "group")?;
         at.at("group")
             .require(SLIDE_GROUPS.contains(&group), "unknown create group role")?;
@@ -1679,6 +1780,10 @@ fn validate_slide(file: &str, value: &Field) -> Checked {
         at.at("margin").number(at.get(row, "margin")?, -4096.0, 4096.0)?;
         if let Some(value) = row.get("cross_margin") {
             at.at("cross_margin").number(value, -4096.0, 4096.0)?;
+        }
+        // GST-116A: `centre` centres a left or right group on the other axis.
+        if let Some(value) = row.get("cross") {
+            at.at("cross").one_of(value, &["edge", "centre"])?;
         }
         let pace = at.named(row, "pace")?;
         at.at("pace").require(
@@ -1826,6 +1931,9 @@ fn validate_scene(file: &str, doc: &Doc, slots: u8, paths: &BTreeSet<&str>) -> C
                 "create_heading",
                 "spot_from",
                 "spot_at",
+                "scale",
+                "create_position",
+                "create_scale",
             ],
         )?;
         let n = at.at("index").int(at.get(row, "index")?, 0, max_slot)?;
@@ -1834,8 +1942,17 @@ fn validate_scene(file: &str, doc: &Doc, slots: u8, paths: &BTreeSet<&str>) -> C
         for key in ["position", "spot_from"] {
             at.at(key).vector::<3>(at.get(row, key)?, -F32_MAX, F32_MAX)?;
         }
-        if let Some(value) = row.get("spot_at") {
-            at.at("spot_at").vector::<3>(value, -F32_MAX, F32_MAX)?;
+        // GST-080B: `spot_at`; GST-090A: `create_position`.
+        for key in ["spot_at", "create_position"] {
+            if let Some(value) = row.get(key) {
+                at.at(key).vector::<3>(value, -F32_MAX, F32_MAX)?;
+            }
+        }
+        // GST-090A: the slot character's and the create preview's uniform scale.
+        for key in ["scale", "create_scale"] {
+            if let Some(value) = row.get(key) {
+                at.at(key).number(value, 0.1, 10.0)?;
+            }
         }
         for key in ["heading", "create_heading"] {
             at.at(key).number(at.get(row, key)?, -F32_MAX, F32_MAX)?;
@@ -2321,6 +2438,7 @@ pub(crate) fn validate_files(
     }
     check(validate_world_list_form(profile, source, &data.windows));
     check(validate_create_screen(profile));
+    check(validate_select_groups(profile));
     check(validate_classic_login(profile));
     if let Some(doc) = document(MESSAGES_FILE) {
         check(validate_messages(doc));
@@ -3964,6 +4082,214 @@ mod tests {
         let error = load(MemorySource::new().with(FRONT_FILE, "[select]\ninfo = 'front.fixture.absent'\n"))
             .unwrap_err();
         assert!(error.to_string().contains("select.info"), "{error}");
+    }
+
+    /// GST-100B: `front.select.form = "groups"` with `front.select.groups`, a list of at most 16 `{ path, at, pivot,
+    /// offset = [0, 0], width = none }`, required and not empty with `groups`; absent, the list is empty and the form
+    /// `bar`. A bad form, an empty list with `groups`, a bad path, a width outside 0 … 1 and a 17th entry are refused.
+    #[test]
+    fn gst_100b_select_groups_are_read_and_required_with_the_groups_form() {
+        let profile = load(MemorySource::new()).unwrap();
+        assert!(!select_in_groups(&profile));
+        assert_eq!(SelectGroup::list(&profile), []);
+
+        let groups = "groups = [\n\
+            { path = 'start', at = [0.5, 1], pivot = [0.5, 1], offset = [0, -12] },\n\
+            { path = 'frame/top', at = [0, 0], pivot = [0, 0], width = 0.75 },\n]\n";
+        let profile =
+            load(MemorySource::new().with(FRONT_FILE, format!("[select]\nform = 'groups'\n{groups}")))
+                .unwrap();
+        assert!(select_in_groups(&profile));
+        assert!(!select_corners(&profile));
+        assert_eq!(
+            SelectGroup::list(&profile),
+            [
+                SelectGroup {
+                    path: "start".into(),
+                    at: [0.5, 1.0],
+                    pivot: [0.5, 1.0],
+                    offset: [0, -12],
+                    width: None,
+                },
+                SelectGroup {
+                    path: "frame/top".into(),
+                    at: [0.0, 0.0],
+                    pivot: [0.0, 0.0],
+                    offset: [0, 0],
+                    width: Some(0.75),
+                },
+            ]
+        );
+        // The list is read in any form; only `groups` places by it.
+        let profile = load(MemorySource::new().with(FRONT_FILE, format!("[select]\n{groups}"))).unwrap();
+        assert!(!select_in_groups(&profile));
+        assert_eq!(SelectGroup::list(&profile).len(), 2);
+
+        let entry = |extra: &str| format!("{{ path = 'start', at = [0, 0], pivot = [0, 0]{extra} }}");
+        let seventeen = vec![entry(""); 17].join(", ");
+        for (front, key) in [
+            ("[select]\nform = 'stacked'\n".to_owned(), "select.form"),
+            ("[select]\nform = 'groups'\n".to_owned(), "select.groups"),
+            (
+                "[select]\nform = 'groups'\ngroups = []\n".to_owned(),
+                "select.groups",
+            ),
+            (
+                format!(
+                    "[select]\nform = 'groups'\ngroups = [{}]\n",
+                    entry("").replace("'start'", "'a//b'")
+                ),
+                "select.groups.0.path",
+            ),
+            (
+                format!(
+                    "[select]\nform = 'groups'\ngroups = [{}]\n",
+                    entry("").replace("'start'", "''")
+                ),
+                "select.groups.0.path",
+            ),
+            (
+                format!(
+                    "[select]\nform = 'groups'\ngroups = [{}]\n",
+                    entry(", width = 1.5")
+                ),
+                "select.groups",
+            ),
+            (
+                format!(
+                    "[select]\nform = 'groups'\ngroups = [{}]\n",
+                    entry(", width = -0.1")
+                ),
+                "select.groups",
+            ),
+            (
+                format!(
+                    "[select]\nform = 'groups'\ngroups = [{}]\n",
+                    entry(", offset = [0]")
+                ),
+                "select.groups",
+            ),
+            (
+                "[select]\nform = 'groups'\ngroups = [{ path = 'start', at = [0, 0] }]\n".to_owned(),
+                "select.groups",
+            ),
+            (
+                format!("[select]\nform = 'groups'\ngroups = [{seventeen}]\n"),
+                "select.groups",
+            ),
+        ] {
+            let error = load(MemorySource::new().with(FRONT_FILE, front.as_str())).unwrap_err();
+            assert!(error.to_string().contains(key), "{front}: {error}");
+        }
+        let sixteen = vec![entry(""); 16].join(", ");
+        load(MemorySource::new().with(
+            FRONT_FILE,
+            format!("[select]\nform = 'groups'\ngroups = [{sixteen}]\n"),
+        ))
+        .unwrap();
+    }
+
+    /// GST-120A: `front.create.turn_rate` (rad/s, default 1.5, 0 to 20); `turn_left` and `turn_right` have no default
+    /// path and are used by the overlay form only.
+    #[test]
+    fn gst_120a_turn_rate_range_and_turn_roles() {
+        let profile = load(MemorySource::new()).unwrap();
+        assert_eq!(create_turn_rate(&profile), 1.5);
+        for role in [TURN_LEFT, TURN_RIGHT] {
+            assert_eq!(
+                screen_path(&profile, "character_create", role).as_deref(),
+                Some("")
+            );
+            assert!(!screen_role_unused(&profile, "character_create", role));
+        }
+        for (rate, expected) in [("0", 0.0), ("20", 20.0), ("2.25", 2.25)] {
+            let profile =
+                load(MemorySource::new().with(FRONT_FILE, format!("[create]\nturn_rate = {rate}\n")))
+                    .unwrap();
+            assert_eq!(create_turn_rate(&profile), expected, "{rate}");
+        }
+        for rate in ["-0.5", "20.5", "inf", "'fast'"] {
+            let error = load(MemorySource::new().with(FRONT_FILE, format!("[create]\nturn_rate = {rate}\n")))
+                .unwrap_err();
+            assert!(error.to_string().contains("create.turn_rate"), "{rate}: {error}");
+        }
+        let profile = load(
+            MemorySource::new()
+                .with(FRONT_FILE, "[create]\nform = 'screen'\n")
+                .with(
+                    SCREENS_FILE,
+                    "[character_create]\npreview_area = 'model'\nturn_left = 'left'\nturn_right = 'right'\n",
+                ),
+        )
+        .unwrap();
+        for role in [TURN_LEFT, TURN_RIGHT] {
+            assert!(screen_role_unused(&profile, "character_create", role), "{role}");
+        }
+        assert_eq!(
+            screen_path(&profile, "character_create", TURN_LEFT).as_deref(),
+            Some("left")
+        );
+    }
+
+    /// GST-116A: a `front.create.slide` group may give `cross = "centre"` (or `edge`, the default); anything else is
+    /// refused.
+    #[test]
+    fn gst_116a_slide_cross_is_edge_or_centre() {
+        let source = |cross: &str| {
+            MemorySource::new().with(
+                FRONT_FILE,
+                format!("[create.slide]\ngroups = [{{ group = 'race_group', from = 'left', margin = 50, pace = 'own'{cross} }}]"),
+            )
+        };
+        for cross in ["", ", cross = 'edge'", ", cross = 'centre'"] {
+            load(source(cross)).unwrap();
+        }
+        for cross in [", cross = 'center'", ", cross = 1"] {
+            let error = load(source(cross)).unwrap_err();
+            assert!(
+                error.to_string().contains("create.slide.groups.0.cross"),
+                "{cross}: {error}"
+            );
+        }
+    }
+
+    /// GST-090A: a slot's optional `scale` and `create_scale` lie in 0.1 … 10, and `create_position` is three numbers.
+    #[test]
+    fn gst_090a_slot_scale_and_create_place_are_checked() {
+        let file = "profile/front/scenes/sample.toml";
+        let source = |extra: &str| {
+            MemorySource::new()
+                .with(FRONT_FILE, "[characters]\nslots=1")
+                .with(file, format!("{ONE_SLOT}{extra}"))
+                .with("strings/en/front.csstr", fixture_strings())
+                .with("tables/nations.cstbl", nation_selecting_in(file))
+        };
+        load(source("")).unwrap();
+        load(source(
+            "scale = 0.1\ncreate_scale = 10\ncreate_position = [-1, 0.5, 2]\n",
+        ))
+        .unwrap();
+        load(source("scale = 2.5\ncreate_scale = 0.75\n")).unwrap();
+        for (bad, key) in [
+            ("scale = 0.05\n", "slots.0.scale"),
+            ("scale = 10.5\n", "slots.0.scale"),
+            ("scale = 'big'\n", "slots.0.scale"),
+            ("create_scale = 0\n", "slots.0.create_scale"),
+            ("create_scale = 11\n", "slots.0.create_scale"),
+            ("create_position = [1, 2]\n", "slots.0.create_position"),
+            ("create_position = [1, 2, inf]\n", "slots.0.create_position"),
+            ("create_size = 1\n", "slots.0.create_size"),
+        ] {
+            let error = load(source(bad)).unwrap_err();
+            assert!(
+                error.problems.iter().any(|problem| problem.file == file
+                    && problem
+                        .key
+                        .as_deref()
+                        .is_some_and(|at| at == key || at.starts_with(&format!("{key}.")))),
+                "{bad}: {error}"
+            );
+        }
     }
 
     /// A compiled nations table with one nation (name, history and king label `front.fixture.nation`) that selects

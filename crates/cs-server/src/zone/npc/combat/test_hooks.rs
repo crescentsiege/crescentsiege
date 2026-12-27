@@ -90,6 +90,9 @@ pub enum CombatTestCommand {
         at: [f32; 3],
     },
     PlayerVitals(EntityId),
+    /// Every running cooldown of the player, as of the zone's last tick (SKS-037); answers
+    /// `Cooldowns`.
+    PlayerCooldowns(EntityId),
     /// Why the player's last due auto-attack swing did not happen (WLD-080: `attack_centre_limit`,
     /// `out_of_reach`, ...), until one does; answers `SwingPause`.
     SwingPause(EntityId),
@@ -131,6 +134,7 @@ pub enum CombatTestReply {
     GroundPoint([f32; 3]),
     StatusLayers(Vec<u8>),
     SwingPause(Option<&'static str>),
+    Cooldowns(cs_proto::Cooldowns),
     PlayerVitals {
         hp: u32,
         mp: u32,
@@ -394,6 +398,12 @@ pub(in crate::zone) async fn run(ctx: &mut Zone, command: CombatTestCommand) -> 
                 mp: player.character.state.mp,
                 state: player.spawn.state,
             });
+        }
+        CombatTestCommand::PlayerCooldowns(id) => {
+            let player = ctx.residents.get(&id)?;
+            return Some(CombatTestReply::Cooldowns(
+                player.skill_timers.full_cooldowns(ctx.hz),
+            ));
         }
         CombatTestCommand::SwingPause(id) => {
             let player = ctx.residents.get(&id)?;

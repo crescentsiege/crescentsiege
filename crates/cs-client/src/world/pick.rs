@@ -2320,8 +2320,10 @@ impl FrontRuntime {
         );
         input.mouse.left = left;
         self.input.frame = input;
-        if result.movement.is_some_and(|command| command.changed) {
-            // SKC-057 (Q-2289): a movement command that changed the movement state ends the own skill action.
+        if result.movement_changed {
+            // SKC-057 (Q-2289, Q-2330): a movement command that changed the movement state ends the own skill action,
+            // and so does any other change of it in the movement step: a blocked step (also each held key's blocked
+            // command against an obstacle, INP-093) and the arrival at a click-to-move destination.
             entities.end_own_skill_action(controls, &self.content.profile, self.time.now);
         }
         self.player.as_mut()?.sync_placement(controls, Some(entities));

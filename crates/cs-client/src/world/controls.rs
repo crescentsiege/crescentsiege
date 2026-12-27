@@ -38,6 +38,9 @@ pub struct WorldControls {
     pub silenced: bool,
     reports: Reports,
     previous_keys: [bool; 2],
+    /// INP-093 (Q-2330): the last frame's movement was blocked, so a key still held gives its command again even
+    /// while the own main cast holds the keys (SKC-057).
+    blocked_step: bool,
     /// The left button was pressed in the world, a press INP-040 ignored included, and is still
     /// held (INP-082, Q-1573).
     left_hold: bool,
@@ -94,6 +97,11 @@ pub struct FrameResult {
     /// The player's movement command of this frame (INP-076 to INP-082), when one was given: SKC-057's end of the
     /// own skill action and ENT-060's own swings follow it (Q-2289).
     pub movement: Option<MovementCommand>,
+    /// SKC-057 (Q-2289, Q-2330): the movement state changed in this frame's movement: by a movement command, by a
+    /// command whose start was blocked (against an obstacle a held key's command sets the moving state and its blocked
+    /// step stops it again on every frame, INP-093), or by the step's own stop (a blocked step, the arrival at a
+    /// click-to-move destination). Following and `toggle_run` are none of these.
+    pub movement_changed: bool,
 }
 
 /// A movement command the player gave in a frame: forward, back or click-to-move (each frame it is given), a stop
@@ -149,6 +157,7 @@ impl WorldControls {
             silenced: false,
             reports: Reports::new(entry, now),
             previous_keys: [false; 2],
+            blocked_step: false,
             left_hold: false,
             last_click: None,
             left_started: false,
@@ -287,6 +296,7 @@ impl WorldControls {
                     .reset(self.mover.position, *heading, Mode::Stopped, now);
                 self.corrected_at = Some(now);
                 self.previous_keys = [false; 2];
+                self.blocked_step = false;
                 self.left_hold = false;
                 self.last_click = None;
                 self.left_started = false;
@@ -727,6 +737,8 @@ impl WorldControls {
         }
 
         let advanced = self.mover.advance(world, &self.settings, step);
+        result.movement_changed |= advanced.stop;
+        self.blocked_step = outcome.blocked || advanced.blocked;
         if advanced.blocked {
             // INP-093: the blocked stop also ends a follow (Q-1593).
             self.follow = None;
@@ -778,7 +790,8 @@ impl WorldControls {
 
     /// SKC-057 (Q-2289): while the own main cast counts as casting under `skills.busy_through_action` (SKC-050), a
     /// movement key held since before its trigger changes no state: its held frames give no command, so a cast's
-    /// stop (SKC-051) stands and nothing ends. Its press acted, and ended the cast's action or interrupted it.
+    /// stop (SKC-051) stands and nothing ends. Its press acted, and ended the cast's action or interrupted it. After a
+    /// blocked step the held key gives its command again (INP-093, Q-2330): see `blocked_step`.
     fn cast_holds_keys(&self, profile: &Profile) -> bool {
         self.mover.locks.casting && profile.bool("skills.busy_through_action") == Some(true)
     }
@@ -856,9 +869,11 @@ impl WorldControls {
     ) -> Outcome {
         let before = (self.mover.mode, self.mover.auto_run);
         let outcome = self.move_command(world, profile, input, frame, step, size, actions, result);
+        let changed = (self.mover.mode, self.mover.auto_run) != before;
         if let Some(command) = &mut result.movement {
-            command.changed = (self.mover.mode, self.mover.auto_run) != before;
+            command.changed = changed;
         }
+        result.movement_changed |= result.movement.is_some() && changed || outcome.blocked;
         outcome
     }
 
@@ -906,8 +921,9 @@ impl WorldControls {
             } else {
                 (Command::Back, !was_back)
             };
-            if !pressed && self.cast_holds_keys(profile) {
-                // SKC-057: a key held since before the own main cast's trigger gives no command during it.
+            if !pressed && !self.blocked_step && self.cast_holds_keys(profile) {
+                // SKC-057: a key held since before the own main cast's trigger gives no command during it, except
+                // after a blocked step, where it sets the moving state again (INP-093, Q-2330).
                 return Outcome::default();
             }
             result.movement = Some(MovementCommand {

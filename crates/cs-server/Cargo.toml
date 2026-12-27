@@ -41,6 +41,11 @@ required-features = ["test-hooks"]
 name = "unit_session"
 required-features = ["test-hooks"]
 
+# TST-053: random play with link delay against the harness, its kept sequences and the long mode.
+[[test]]
+name = "random_play"
+required-features = ["test-hooks"]
+
 [dependencies]
 clap.workspace = true
 # The harness hands out cs-bot clients on the in-memory transport; only `test-hooks` (and the

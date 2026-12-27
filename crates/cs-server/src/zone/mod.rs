@@ -65,8 +65,8 @@ use std::sync::{
 };
 
 use cs_proto::{
-    Emote, EntityDespawnReason, EntityId, EntityMove, EntitySpawn, Role, SelfStats, ServerMessage,
-    ZoneEntered,
+    ClientMessage, Emote, EntityDespawnReason, EntityId, EntityMove, EntitySpawn, Role, SelfStats,
+    ServerMessage, ZoneEntered,
 };
 use cs_storage::{CharId, Character, CharacterState, GmLevel, WorldId, ZoneId};
 pub(crate) use gm::{GmItems, GmQuests, GmSkills, GmVitals};
@@ -728,6 +728,9 @@ enum Command {
     Remove(CharId, oneshot::Sender<Result<(), ZoneError>>),
     Freeze(CharId, oneshot::Sender<()>),
     Posture(CharId, bool),
+    /// ARCH-082 (Q-2329): the session's ordered request before this one has been handled; the
+    /// move reports it sent after that request may now be applied.
+    Fence(CharId, u64),
     Emote(CharId, Emote),
     Place(CharId, Placement, oneshot::Sender<Result<(), ZoneError>>),
     /// A committed run's `take_item` or `teleport` for a member resident here (Q-2193).
@@ -822,6 +825,55 @@ enum Command {
     ),
     #[cfg(feature = "test-hooks")]
     Panic,
+}
+
+/// ARCH-082 (Q-2329): whether a client message is a request whose check or effect depends on
+/// the character's position or movement, so that it takes effect after the move reports sent
+/// before it: `Posture` (refused while moving), `SkillCast` (range, `cancel_on_move`, SKS-035),
+/// `Target`, `AttackStart` and `AttackStop` (interest, reach, WLD-030, WLD-035; not the
+/// read-only `TargetHpRequest`, nor `RespawnRequest` while dead), the ground requests (drop place and
+/// open range), the stall requests (spacing and the stall's anchor, MCS-005), the NPC window,
+/// service, transfer, quest and companion requests and `RoomEnter` (their ranges). The session
+/// follows each such request with a fence ([`MoveReports::fence`]).
+pub(crate) fn moves_first(message: &ClientMessage) -> bool {
+    matches!(
+        message,
+        ClientMessage::Posture(_)
+            | ClientMessage::SkillCast(_)
+            | ClientMessage::ItemDrop(_)
+            | ClientMessage::LootOpen(_)
+            | ClientMessage::LootTake(_)
+            | ClientMessage::ServiceRequest(_)
+            | ClientMessage::QuestRequest(_)
+            | ClientMessage::RoomEnter(_)
+    ) || CombatRequest::from_client(message)
+        .is_some_and(|request| !matches!(request, CombatRequest::Respawn | CombatRequest::QueryTargetHp(_)))
+        || stalls::Request::from_client(message).is_some()
+        || inventory::WindowRequest::from_client(message).is_some()
+        || inventory::TransferRequest::from_client(message).is_some()
+        || familiars::Request::from_client(message).is_some()
+}
+
+impl Command {
+    /// The character whose waiting move reports this command applies first: the zone's side
+    /// of [`moves_first`] (ARCH-082, Q-2329).
+    fn moves_first(&self) -> Option<CharId> {
+        match self {
+            Command::CombatRequest(_, CombatRequest::Respawn | CombatRequest::QueryTargetHp(_)) => None,
+            Command::Posture(character, _)
+            | Command::CombatRequest(character, _)
+            | Command::Ground(character, _)
+            | Command::StallRequest(character, _, _)
+            | Command::NpcWindowRequest(character, _)
+            | Command::ServiceRequest(character, _, _)
+            | Command::TransferRequest(character, _, _)
+            | Command::QuestRequest(character, _)
+            | Command::CompanionRequest(character, _)
+            | Command::SocialRequest(character, social::Request::Room(social::rooms::Request::Enter(_)))
+            | Command::SkillRequest(character, skills::Request::Cast(_)) => Some(*character),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -928,6 +980,12 @@ impl ZoneHandle {
         self.commands
             .try_send(Command::Posture(character, sitting))
             .is_ok()
+    }
+
+    /// ARCH-082 (Q-2329): passed after an ordered request ([`moves_first`]) with the fence
+    /// [`MoveReports::fence`] returned.
+    pub(crate) fn fence(&self, character: CharId, fence: u64) -> bool {
+        self.commands.try_send(Command::Fence(character, fence)).is_ok()
     }
 
     pub(crate) fn emote(&self, character: CharId, emote: Emote) -> bool {
@@ -1890,6 +1948,11 @@ impl Zone {
             };
             let Some(command) = command else { break };
             let began = Instant::now();
+            if let Some(character) = command.moves_first()
+                && let Ok(entity) = self.entity(character)
+            {
+                self.apply_moves_before_request(entity).await;
+            }
             match command {
                 Command::ReportFlag(id, value, reply) => {
                     let _ = reply.send(self.set_report_flag(id, value));
@@ -1973,11 +2036,6 @@ impl Zone {
                     counter.fetch_add(1, Ordering::Relaxed);
                 }
                 Command::StallRequest(character, request, done) => {
-                    if matches!(request, stalls::Request::Open(_))
-                        && let Ok(entity) = self.entity(character)
-                    {
-                        self.apply_moves_before_request(entity).await;
-                    }
                     self.stall_request(character, request, done)
                 }
                 Command::StallAdvert(character, advert, reply) => {
@@ -2295,6 +2353,13 @@ impl Zone {
                 Command::GmLevel(character, level, reply) => {
                     let result = self.set_gm_level(character, level);
                     let _ = reply.send(result);
+                }
+                Command::Fence(character, fence) => {
+                    if let Ok(entity) = self.entity(character)
+                        && let Some(resident) = self.residents.get_mut(&entity)
+                    {
+                        resident.inbox.fenced(fence);
+                    }
                 }
                 Command::Posture(character, sitting) => {
                     if let Ok(entity) = self.entity(character) {

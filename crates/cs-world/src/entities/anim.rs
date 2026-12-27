@@ -459,6 +459,9 @@ pub(super) struct Request {
     repeat: bool,
     pub skill_timing: Option<(f64, Option<f32>)>,
     melee_target: Option<super::EntityId>,
+    /// SKC-057 (Q-2289): the own main skill action that stops no movement
+    /// ([`super::EntityStore::play_moving_skill_action`]).
+    keeps_moving: bool,
 }
 
 impl Request {
@@ -473,6 +476,7 @@ impl Request {
             repeat: false,
             skill_timing: None,
             melee_target: None,
+            keeps_moving: false,
         }
     }
 }
@@ -503,6 +507,9 @@ pub(super) struct Overlay {
     pub hit: bool,
     pub upper: bool,
     while_moving: bool,
+    /// SKC-057 (Q-2289): a skill action started on the main controller while moving, which neither moving on nor a
+    /// stop ends.
+    through_moving: bool,
     started: bool,
     /// ENT-060 (Q-2292): the time a reaction on the own entity started; a movement command on that frame does not
     /// replace it.
@@ -698,6 +705,34 @@ impl super::EntityStore {
         duration: Option<f32>,
         now: f64,
     ) -> Option<u64> {
+        self.start_skill_action(id, action, fallback, duration, now, false)
+    }
+
+    /// SKC-050, SKC-057 (Q-2289): the own main cast's action under `skills.busy_through_action`, which stops no
+    /// movement. Started while the entity moves, with no upper-body row or range to play it on (ENT-050), it plays on
+    /// the main controller, the whole body, while the entity keeps moving; moving on does not end it, and neither
+    /// does a stop: the player's commands that change the movement state end it (SKC-057). Otherwise as
+    /// [`Self::play_skill_action`].
+    pub fn play_moving_skill_action(
+        &mut self,
+        id: super::EntityId,
+        action: Option<&str>,
+        fallback: Option<&str>,
+        duration: Option<f32>,
+        now: f64,
+    ) -> Option<u64> {
+        self.start_skill_action(id, action, fallback, duration, now, true)
+    }
+
+    fn start_skill_action(
+        &mut self,
+        id: super::EntityId,
+        action: Option<&str>,
+        fallback: Option<&str>,
+        duration: Option<f32>,
+        now: f64,
+        keeps_moving: bool,
+    ) -> Option<u64> {
         let entity = self.records.get_mut(&id)?;
         if entity.life != Life::Alive {
             return None;
@@ -707,6 +742,7 @@ impl super::EntityStore {
         let mut request = Request::named(action);
         request.cast = true;
         request.skill_timing = Some((now, duration));
+        request.keeps_moving = keeps_moving;
         if entity.anim.model.as_ref().is_none_or(|model| model.placeholder) {
             entity.anim.serial = entity.anim.serial.wrapping_add(1);
             let serial = entity.anim.serial;
@@ -919,12 +955,18 @@ impl Entity {
             && !whole_attack
             && choice.upper
             && self.anim.model.as_ref().is_some_and(|model| model.upper);
+        // SKC-057 (Q-2289): the own main skill action that stops no movement plays on the main controller instead.
+        let whole_skill = moving && !upper && !whole_attack && request.keeps_moving;
         // ENT-050: an overlay that can play neither on the main controller nor on the upper body
-        // while the character is moving is not started; a skill's action is no exception.
-        if moving && !upper && !whole_attack {
+        // while the character is moving is not started; another skill's action is no exception.
+        if moving && !upper && !whole_attack && !whole_skill {
             return None;
         }
-        Some(self.start_overlay(request, choice, upper, whole_attack))
+        let serial = self.start_overlay(request, choice, upper, whole_attack);
+        if let Some(overlay) = &mut self.anim.overlay {
+            overlay.through_moving = whole_skill;
+        }
+        Some(serial)
     }
 
     fn start_overlay(&mut self, request: Request, choice: Choice, upper: bool, while_moving: bool) -> u64 {
@@ -943,6 +985,7 @@ impl Entity {
             hit: false,
             upper,
             while_moving,
+            through_moving: false,
             started: false,
             struck_at: None,
         }
@@ -1113,7 +1156,9 @@ impl Entity {
             }
             self.anim.sitting = posture;
             if self.anim.overlay.as_ref().is_some_and(|overlay| {
-                if overlay.while_moving {
+                if overlay.through_moving {
+                    false
+                } else if overlay.while_moving {
                     !moving
                 } else {
                     // ENT-050: starting to move ends an overlay on the main controller.

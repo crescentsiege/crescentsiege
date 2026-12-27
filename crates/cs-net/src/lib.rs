@@ -7,6 +7,7 @@
 //! its optional detail in the terminal event.
 
 mod connection;
+mod delay;
 pub mod limits;
 mod listener;
 mod message;
@@ -37,6 +38,7 @@ pub use connection::{
     ConnectionStats, Event, Inbound, LimitsPhase, SendOutcome, TrySendError,
 };
 pub use cs_proto::DisconnectReason;
+pub use delay::{LinkDelay, MAX_LINK_DELAY};
 pub use listener::Listener;
 use tls::ClientMode;
 pub use tls::{ClientTls, InvalidPin, ServerTls};
@@ -73,6 +75,10 @@ pub struct ConnectionConfig {
     /// decode, before the connection closes with `ProtocolError` (LIM-004, LIM-010). Not called
     /// for a frame cut short by the peer closing, nor for a hook's own `ProtocolError` decision.
     pub on_malformed_frame: Option<PeerHook>,
+    /// Client-only, for tests (TST-053): hold each frame in both directions for a simulated link
+    /// delay with jitter, keeping each direction's order. `None` (the default) adds nothing. The
+    /// listener ignores it.
+    pub link_delay: Option<LinkDelay>,
 }
 
 impl Default for ConnectionConfig {
@@ -92,6 +98,7 @@ impl Default for ConnectionConfig {
             outbound_capacity: 128,
             inbound_capacity: 128,
             on_malformed_frame: None,
+            link_delay: None,
         }
     }
 }
@@ -113,6 +120,7 @@ impl fmt::Debug for ConnectionConfig {
             .field("outbound_capacity", &self.outbound_capacity)
             .field("inbound_capacity", &self.inbound_capacity)
             .field("on_malformed_frame", &self.on_malformed_frame.is_some())
+            .field("link_delay", &self.link_delay)
             .finish()
     }
 }
@@ -139,6 +147,9 @@ impl ConnectionConfig {
         }
         validate_capacity(self.outbound_capacity, "outbound_capacity")?;
         validate_capacity(self.inbound_capacity, "inbound_capacity")?;
+        if self.link_delay.is_some_and(|delay| !delay.is_valid()) {
+            return Err(ConnectError::InvalidConfig("link_delay"));
+        }
         let limits = self.frame_limits;
         // A Ping has four body bytes in addition to the three frame metadata bytes.
         if [
@@ -480,10 +491,10 @@ async fn connect_with_preface(
                 .await
                 .map_err(|_| ConnectError::HandshakeTimeout)?
                 .map_err(ConnectError::Tls)?;
-            connection::start(stream, config, peer, None, [None, None], false)
+            start_client(stream, config, peer)
         }
         #[cfg(feature = "dev-plaintext")]
-        ClientMode::Plaintext => connection::start(socket, config, peer, None, [None, None], false),
+        ClientMode::Plaintext => start_client(socket, config, peer),
     };
     Ok(ClientConnection {
         peer: peer.client,
@@ -491,6 +502,29 @@ async fn connect_with_preface(
         #[cfg(test)]
         socket_options,
     })
+}
+
+/// Start a client connection on `stream`, behind the simulated link delay when one is set.
+fn start_client<S>(
+    stream: S,
+    config: ConnectionConfig,
+    peer: PeerAddresses,
+) -> connection::Unsplit<ServerMessage, ClientMessage>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    match config.link_delay {
+        Some(delay) => {
+            let limits = config.frame_limits;
+            let max_frame = limits
+                .before_login
+                .max(limits.client_to_server)
+                .max(limits.server_to_client);
+            let stream = delay::relay(stream, delay, max_frame);
+            connection::start(stream, config, peer, None, [None, None], false)
+        }
+        None => connection::start(stream, config, peer, None, [None, None], false),
+    }
 }
 
 /// Write the bytes a forwarder sends before the client's own (nothing, for a direct client).

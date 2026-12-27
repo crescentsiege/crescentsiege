@@ -146,9 +146,7 @@ impl Zone {
                 if heading.is_some_and(|heading| !heading.is_finite()) {
                     return Err(ZoneError::Placement);
                 }
-                let (destination, _) = self
-                    .zone_arrival_for_test(zone, player)
-                    .ok_or(ZoneError::Placement)?;
+                let (destination, _) = self.zone_arrival(zone, player).ok_or(ZoneError::Placement)?;
                 let destination = Placement {
                     heading: heading.unwrap_or(destination.heading),
                     ..destination

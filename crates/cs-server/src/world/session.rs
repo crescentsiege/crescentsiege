@@ -405,6 +405,25 @@ impl WorldSession {
     }
 
     pub(crate) async fn dispatch(&mut self, ctx: WorldContext<'_>, message: ClientMessage) -> bool {
+        // ARCH-082 (Q-2329): an ordered request is followed by its fence, so the move reports sent
+        // after it wait for it, at the tick too.
+        let ordered = crate::zone::moves_first(&message);
+        let output = ctx.output;
+        if !self.dispatch_message(ctx, message).await {
+            return false;
+        }
+        match &self.online {
+            Some(online) if ordered => {
+                online.zone.fence(online.id, online.reports.fence()) || {
+                    output.close(DisconnectReason::Other);
+                    false
+                }
+            }
+            _ => true,
+        }
+    }
+
+    async fn dispatch_message(&mut self, ctx: WorldContext<'_>, message: ClientMessage) -> bool {
         // A TownReturn received while still in_world can race an accepted transfer.
         // Let the zone return Busy in that case, before announcing the pending ZoneChange.
         if !matches!(&message, ClientMessage::TownReturn(_)) && !self.receive_transfer(&ctx) {

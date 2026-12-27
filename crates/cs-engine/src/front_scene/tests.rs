@@ -305,6 +305,57 @@ fn t_gst_09_spot_at_30_and_144_fps_and_renderer_light_order() {
     assert!(matches!(lights[2].kind, LightKind::Spot { .. }));
 }
 
+/// GST-090A: a slot's `scale` scales its character uniformly about its own origin at `position` and `heading`;
+/// `create_position` and `create_scale` place and scale the create preview, which keeps `create_heading`; a slot
+/// without them stands as before (scale 1, the preview at `position`). The spot stays relative to `position`.
+#[test]
+fn gst_090a_a_slot_scales_its_character_and_places_the_create_preview() {
+    let descriptor = SelectDescriptor {
+        id: "synthetic".into(),
+        data: toml::from_str(
+            "spot = {}\n\
+             [[slots]]\nindex = 0\nposition = [13, 0, 11]\nspot_from = [0, 3, 0]\nheading = 0.5\ncreate_heading = 0.25\n\
+             scale = 1.25\ncreate_position = [10, 0.5, 8]\ncreate_scale = 0.8\n\
+             [[slots]]\nindex = 1\nposition = [17, 0, 11]\nspot_from = [0, 4, -1]\nheading = 0.75\ncreate_heading = 1\n",
+        )
+        .unwrap(),
+    };
+    let sized = *descriptor.slot(0).unwrap();
+    let placement = sized.placement();
+    assert_eq!(placement.position, Vec3::new(13.0, 0.0, 11.0));
+    assert_eq!(placement.heading, 0.5);
+    assert_eq!(placement.scale, Vec3::splat(1.25));
+    let create = sized.create_placement();
+    assert_eq!(create.position, Vec3::new(10.0, 0.5, 8.0));
+    assert_eq!(create.heading, 0.25);
+    assert_eq!(create.scale, Vec3::splat(0.8));
+    // Scaled about the character's own origin: the origin stays at the slot's position.
+    assert_eq!(
+        placement.matrix().transform_point3(Vec3::ZERO),
+        Vec3::new(13.0, 0.0, 11.0)
+    );
+    assert!((placement.matrix().transform_vector3(Vec3::Y) - Vec3::Y * 1.25).length() < 1e-6);
+
+    let plain = *descriptor.slot(1).unwrap();
+    let placement = plain.placement();
+    assert_eq!(
+        (placement.position, placement.heading, placement.scale),
+        (Vec3::new(17.0, 0.0, 11.0), 0.75, Vec3::ONE)
+    );
+    let create = plain.create_placement();
+    assert_eq!(
+        (create.position, create.heading, create.scale),
+        (Vec3::new(17.0, 0.0, 11.0), 1.0, Vec3::ONE)
+    );
+
+    let camera = SelectCamera::with_paths(descriptor, BTreeMap::new());
+    assert_eq!(camera.in_view(), Some(0));
+    let LightKind::Spot { position, .. } = camera.spot().unwrap().kind else {
+        panic!("missing slot spot");
+    };
+    assert_eq!(position, Vec3::new(13.0, 3.0, 11.0), "relative to position");
+}
+
 #[cfg(feature = "gpu")]
 #[test] // Q-304: the authored directional lights contribute their summed ambient.
 fn t_gst_09_select_scene_uses_both_authored_ambient_lights() {
@@ -890,6 +941,57 @@ fn t_gst_088_only_in_view_slot_characters_cast_shadows() {
         .unwrap();
     let image = output.read_back().unwrap();
     assert!(image.rgba.as_chunks::<4>().0.contains(&[32, 64, 128, 255]));
+}
+
+/// GST-090A: a slot character stands at its slot's `scale`, uniformly about its own origin at the slot's position;
+/// a slot without one stands at scale 1, as before.
+#[cfg(feature = "gpu")]
+#[test]
+fn gst_090a_a_slot_character_stands_at_its_slots_scale() {
+    let folder = tempfile::tempdir().unwrap();
+    fixture(folder.path());
+    // The scene's last slot, index 2 at [20, 0, 11], gets a scale.
+    append(folder.path(), SCENE_ID, "scale = 1.5\ncreate_scale = 0.5\n");
+    let resolver = Arc::new(
+        cs_pack::load_folder(folder.path(), None, &Limits::default(), &supported_formats()).unwrap(),
+    );
+    let profile = RuntimeProfile::load(&resolver, &[]).unwrap();
+    let descriptor = SelectDescriptor::for_nation(&profile.profile, 1)
+        .unwrap()
+        .unwrap();
+    let camera = SelectCamera::new(descriptor, &profile.profile).unwrap();
+    let registry = Registry::<cs_platform::config::Player>::new(cs_render::settings::config_keys()).unwrap();
+    let config = registry
+        .load_with_env(Default::default(), &Default::default(), &[])
+        .unwrap();
+    let render = RenderSettings::from_config(&config).unwrap();
+    let options = render.render_options(profile.render);
+    let gpu = GpuDevice::headless().unwrap();
+    let mut assets = Assets::new(gpu, resolver, profile, &render).unwrap();
+    let summary = |slot| SlotSummary {
+        slot,
+        race: 1,
+        class: 1,
+        appearance: &[7, 7],
+        equipment: &[],
+        created: false,
+    };
+    let scene = SelectScene::load(
+        &mut assets,
+        camera,
+        &[summary(0), summary(2)],
+        options,
+        PixelSize::new(64, 48),
+        SelectVideo::default(),
+    )
+    .unwrap();
+    let sized = scene.model_placement(2, false).unwrap();
+    assert_eq!(sized.position, Vec3::new(20.0, 0.0, 11.0));
+    assert_eq!(sized.heading, 0.0);
+    assert_eq!(sized.scale, Vec3::splat(1.5));
+    let plain = scene.model_placement(0, false).unwrap();
+    assert_eq!(plain.position, Vec3::new(13.0, 0.0, 11.0));
+    assert_eq!(plain.scale, Vec3::ONE);
 }
 
 /// GST-093, GST-140 (Q-2250): a chosen character whose clip table lacks the `chosen` clip keeps its current clip, and

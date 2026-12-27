@@ -33,7 +33,11 @@ use cs_profile::{
 };
 use cs_render::RenderOptions;
 use cs_ui::{
-    NodeId, UiEvent, UiFrame, controls::ControlState, input::CursorPosition, tree::UiTree, windows::WindowId,
+    NodeId, UiEvent, UiFrame,
+    controls::ControlState,
+    input::CursorPosition,
+    tree::{ButtonVisual, UiTree},
+    windows::WindowId,
 };
 
 use cs_world::{
@@ -87,6 +91,9 @@ pub(in crate::front) struct CreateDraft {
     /// [0, 360).
     turn: f32,
     turned: f32,
+    /// GST-120A: the radians the overlay's turn buttons have added to the preview's `create_heading` since create
+    /// opened.
+    heading_turn: f32,
     /// GST-114A: the text `description` keeps: the nation's `create_text`, then the last text hovered.
     help: Option<String>,
 }
@@ -103,6 +110,8 @@ struct CreateUi {
     points: Option<NodeId>,
     /// GST-114A: the area the create screen draws its model in.
     preview_area: Option<NodeId>,
+    /// GST-120A: the overlay's `turn_left` (−1) and `turn_right` (+1) buttons.
+    turns: Vec<(NodeId, f32)>,
     slide: Slide,
 }
 
@@ -116,6 +125,9 @@ struct ClassButton {
     id: Option<u16>,
     node: Option<NodeId>,
     disabled: Option<NodeId>,
+    /// GST-117A: `class_disabled.{slot}` is bound to the empty path, so the button stays shown, disabled, for a class
+    /// the race may not take.
+    kept: bool,
 }
 
 struct Stat {
@@ -165,6 +177,7 @@ impl FrontRuntime {
             screen,
             turn,
             turned: 0.0,
+            heading_turn: 0.0,
             help,
         });
         self.sync_create(0.0, false);
@@ -211,7 +224,11 @@ impl FrontRuntime {
                 // A slot of the classes table with no class of the player's nation and none without a nation holds
                 // only the other nation's classes (GST-117), so it is tied to that nation.
                 let foreign = has_classes && class.is_none();
-                (slot, class.and_then(|id| u16::try_from(id).ok()), foreign)
+                // GST-117A: `class_disabled.{slot}` bound to the empty path keeps the button.
+                let kept =
+                    front::screen_path(&self.content.profile, CREATE, &format!("class_disabled.{slot}"))
+                        .is_some_and(|path| path.is_empty());
+                (slot, class.and_then(|id| u16::try_from(id).ok()), foreign, kept)
             })
             .collect();
         let stats: Vec<_> = tables
@@ -226,6 +243,7 @@ impl FrontRuntime {
             })
             .collect();
         let mut slide = Slide::from_profile(&self.content.profile);
+        let screen = front::create_screen(&self.content.profile);
         let name_rule = fonts::name_rule(&self.content.profile);
         let quiet = |front: &Self, role: &str| window.and_then(|id| front.control_unreported(id, role));
         let foreign_races: Vec<_> = races
@@ -235,8 +253,8 @@ impl FrontRuntime {
             .collect();
         let foreign_slots: Vec<_> = classes
             .iter()
-            .filter(|&&(_, _, foreign)| by_nation && foreign)
-            .map(|&(slot, _, _)| {
+            .filter(|&&(_, _, foreign, _)| by_nation && foreign)
+            .map(|&(slot, _, _, _)| {
                 (
                     slot,
                     quiet(self, &format!("class_button.{slot}")),
@@ -253,6 +271,14 @@ impl FrontRuntime {
             preview_area: resolve(front::PREVIEW_AREA),
             ..CreateUi::default()
         };
+        // GST-120A: the turn buttons belong to the overlay form.
+        if !screen {
+            for (role, sign) in [(front::TURN_LEFT, -1.0), (front::TURN_RIGHT, 1.0)] {
+                if let Some(node) = resolve(role) {
+                    ui.turns.push((node, sign));
+                }
+            }
+        }
         for (role, action) in [
             ("create", ScreenAction::CreateSubmit),
             ("cancel", ScreenAction::CreateCancel),
@@ -272,7 +298,7 @@ impl FrontRuntime {
             };
             ui.races.push(RaceButton { id, shown, node });
         }
-        for (slot, id, _) in classes {
+        for (slot, id, _, kept) in classes {
             let (node, disabled) = match foreign_slots.iter().find(|(foreign, _, _)| *foreign == slot) {
                 Some(&(_, node, disabled)) => (node, disabled),
                 None => (
@@ -280,7 +306,12 @@ impl FrontRuntime {
                     resolve(&format!("class_disabled.{slot}")),
                 ),
             };
-            ui.classes.push(ClassButton { id, node, disabled });
+            ui.classes.push(ClassButton {
+                id,
+                node,
+                disabled,
+                kept,
+            });
         }
         for (id, key, order) in stats {
             ui.stats.push(Stat {
@@ -538,6 +569,12 @@ impl FrontRuntime {
         self.create.as_ref().is_some_and(|draft| draft.screen)
     }
 
+    /// GST-120A: the radians the overlay's turn buttons have added to the preview's `create_heading` since create
+    /// opened (0 with create closed, or none bound).
+    pub fn create_turn(&self) -> f32 {
+        self.create.as_ref().map_or(0.0, |draft| draft.heading_turn)
+    }
+
     /// GST-114A: the create screen's `preview_area` and the angle its model is turned to, once a race is chosen
     /// (nothing is drawn before); `None` in the overlay form, or while the area is not bound or hidden.
     pub fn create_screen_preview(&self) -> Option<CreateArea> {
@@ -610,6 +647,9 @@ impl FrontRuntime {
                 .ui
                 .slide
                 .place(tree, viewport, dt, advance, self.capture_create_slide_end);
+            if advance && self.boxes.is_empty() {
+                draft.turn_preview(tree, front::create_turn_rate(profile), dt);
+            }
         }
         if focused && tree.focused_entry().is_none() {
             tree.focus_entry(draft.ui.name);
@@ -737,7 +777,13 @@ impl CreateDraft {
             // GST-114A: before a race is chosen every slot of the create screen shows `class_disabled`.
             let allowed = (!self.screen && self.race.is_none())
                 || class.id.is_some_and(|id| self.class_allowed(tables, id));
-            show(tree, class.node, allowed);
+            if class.kept {
+                // GST-117A: the button stays shown, in its disabled state and taking no press.
+                show(tree, class.node, true);
+                enable(tree, class.node, allowed);
+            } else {
+                show(tree, class.node, allowed);
+            }
             show(tree, class.disabled, !allowed);
             radio(tree, class.node, class.id.is_some() && class.id == self.class);
         }
@@ -779,6 +825,21 @@ impl CreateDraft {
         self.turn - self.turned
     }
 
+    /// GST-120A: while `turn_right` or `turn_left` is held with the cursor on it, the preview's heading grows or
+    /// shrinks by `rate` radians a second for the frame's `dt`.
+    fn turn_preview(&mut self, tree: &UiTree, rate: f32, dt: f32) {
+        let Some(cursor) = self.cursor else { return };
+        for &(id, sign) in &self.ui.turns {
+            let held = tree.is_visible(id)
+                && tree
+                    .node(id)
+                    .is_some_and(|node| node.button_visual == ButtonVisual::Pressed && node.hit_test(cursor));
+            if held {
+                self.heading_turn += sign * rate * dt.max(0.0);
+            }
+        }
+    }
+
     /// GST-114A: `description` keeps the last text hovered (a race button, a class button or a `stat_area`, in
     /// GST-118's order where they overlap): leaving changes nothing, and a class slot showing `class_disabled` gives
     /// no text. A hovered control whose row has no help shows nothing.
@@ -796,7 +857,15 @@ impl CreateDraft {
             .ui
             .classes
             .iter()
-            .find(|class| class.id.is_some() && hits(class.node))
+            .find(|class| {
+                class.id.is_some()
+                    && hits(class.node)
+                    && !(class.kept
+                        && class
+                            .node
+                            .and_then(|id| tree.node(id))
+                            .is_some_and(|node| node.disabled))
+            })
             .and_then(|class| class.id)
         {
             Some(table_text(tables, "classes", u32::from(id), "help"))
@@ -1001,6 +1070,18 @@ fn radio(tree: &mut UiTree, node: Option<NodeId>, selected: bool) {
     }
 }
 
+/// GST-117A: a kept class button's disabled state: drawn disabled and taking no press, or back to normal.
+fn enable(tree: &mut UiTree, node: Option<NodeId>, enabled: bool) {
+    if let Some(node) = node.and_then(|id| tree.node_mut(id)) {
+        node.disabled = !enabled;
+        if !enabled {
+            node.button_visual = ButtonVisual::Disabled;
+        } else if node.button_visual == ButtonVisual::Disabled {
+            node.button_visual = ButtonVisual::Normal;
+        }
+    }
+}
+
 fn set_text(tree: &mut UiTree, node: Option<NodeId>, value: String) {
     if let Some(node) = node.and_then(|id| tree.node_mut(id)) {
         node.text = Some(value);
@@ -1022,6 +1103,8 @@ struct SlideGroup {
     edge: Edge,
     margin: f32,
     cross_margin: f64,
+    /// GST-116A: `cross = "centre"`, a left or right group centred on the other axis.
+    centre: bool,
     follows: Option<String>,
     node: Option<NodeId>,
 }
@@ -1053,7 +1136,7 @@ impl Slide {
                             let cross_margin = row.get("cross_margin").and_then(|value| {
                                 value.as_float().or_else(|| value.as_integer().map(|v| v as f64))
                             });
-                            Some(SlideGroup::new(
+                            let group = SlideGroup::new(
                                 row.get("group")?.as_str()?,
                                 row.get("from")?.as_str()?,
                                 margin
@@ -1061,7 +1144,11 @@ impl Slide {
                                     .or_else(|| margin.as_integer().map(|v| v as f64))?,
                                 cross_margin.unwrap_or(30.0),
                                 row.get("pace")?.as_str()?,
-                            ))
+                            );
+                            Some(SlideGroup {
+                                centre: row.get("cross").and_then(|value| value.as_str()) == Some("centre"),
+                                ..group
+                            })
                         })
                         .collect()
                 },
@@ -1157,9 +1244,14 @@ impl Slide {
                     progress.floor().min(travel)
                 } as i32;
                 let cross_margin = (group.cross_margin * scale).round() as i32;
-                let cross_y = height
-                    .saturating_sub(geometry.height)
-                    .saturating_sub(cross_margin);
+                // GST-116A: a centred group has y = ⌊H ÷ 2⌋ − ⌊h ÷ 2⌋, its `cross_margin` unused.
+                let cross_y = if group.centre {
+                    height.div_euclid(2).saturating_sub(geometry.height.div_euclid(2))
+                } else {
+                    height
+                        .saturating_sub(geometry.height)
+                        .saturating_sub(cross_margin)
+                };
                 let position = match group.edge {
                     Edge::Left => [movement.saturating_sub(geometry.width), cross_y],
                     Edge::Right => [width.saturating_sub(movement), cross_y],
@@ -1194,6 +1286,7 @@ impl SlideGroup {
             },
             margin: margin as f32,
             cross_margin,
+            centre: false,
             follows: pace.strip_prefix("with:").map(str::to_owned),
             node: None,
         }
@@ -1379,14 +1472,8 @@ impl CreatePreview {
             // GST-114A (Q-2272): the create screen draws its model at the area's own origin, so it needs no slot of the
             // select scene; the overlay form draws none without one (GST-080).
             let slot = scene.camera().descriptor().slot(key.slot).copied().or_else(|| {
-                front::create_screen(&front.content.profile).then_some(SelectSlot {
-                    index: key.slot,
-                    position: [0.0; 3],
-                    heading: 0.0,
-                    create_heading: 0.0,
-                    spot_from: [0.0; 3],
-                    spot_at: [0.0; 3],
-                })
+                front::create_screen(&front.content.profile)
+                    .then(|| SelectSlot::new(key.slot, [0.0; 3], 0.0, 0.0, [0.0; 3]))
             });
             look.zip(slot).map(|(look, slot)| ModelRequest {
                 key,
@@ -1444,6 +1531,13 @@ impl CreatePreview {
             && let Some(object) = scene.create_preview_mut()
         {
             object.placement = area_placement(area.angle);
+        } else if !front.create_screen_open()
+            && let Some(slot) = scene.camera().descriptor().slot(key.slot).copied()
+            && let Some(object) = scene.create_preview_mut()
+        {
+            // GST-120A: the overlay's preview faces `create_heading` turned by the turn buttons, whatever race, class,
+            // face or hair it was built for.
+            object.placement.heading = slot.create_heading + front.create_turn();
         }
         if let Some(object) = scene.create_preview_mut()
             && let Preview::Character(character) = &mut object.preview
@@ -1814,11 +1908,8 @@ impl PreviewCatalog {
     fn object(&self, mut character: Character, slot: SelectSlot) -> Result<Object> {
         let pose = self.pose(&mut character)?;
         Ok(Object {
-            placement: Placement {
-                position: slot.position.into(),
-                heading: slot.create_heading,
-                ..Placement::default()
-            },
+            // GST-090A: at the slot's `create_position` and `create_scale`.
+            placement: slot.create_placement(),
             pose: Some(pose),
             ..Object::from(Preview::Character(Box::new(character)))
         })
@@ -1880,11 +1971,8 @@ impl PreviewCatalog {
         assets.textures.finish_pending(LOAD_TIMEOUT)?;
         character.check()?;
         let object = Object {
-            placement: Placement {
-                position: slot.position.into(),
-                heading: slot.create_heading,
-                ..Placement::default()
-            },
+            // GST-090A: at the slot's `create_position` and `create_scale`.
+            placement: slot.create_placement(),
             pose: Some(pose),
             ..Object::from(Preview::Character(Box::new(character)))
         };
@@ -2136,14 +2224,7 @@ mod preview_tests {
                 window: None,
             },
             look,
-            slot: SelectSlot {
-                index: 0,
-                position: [1.5, 0.25, -3.0],
-                heading: 0.0,
-                create_heading: 0.8,
-                spot_from: [0.0, 2.0, 0.0],
-                spot_at: [0.0; 3],
-            },
+            slot: SelectSlot::new(0, [1.5, 0.25, -3.0], 0.0, 0.8, [0.0, 2.0, 0.0]),
             row: None,
             appearance,
         }

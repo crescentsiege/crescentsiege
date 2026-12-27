@@ -154,6 +154,8 @@ mod upgrade_content;
 mod war;
 #[path = "unit_server/war_arenas.rs"]
 mod war_arenas;
+#[path = "unit_server/war_arrival.rs"]
+mod war_arrival;
 #[path = "unit_server/war_battles.rs"]
 mod war_battles;
 #[path = "unit_server/war_command.rs"]

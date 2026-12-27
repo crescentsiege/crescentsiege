@@ -954,6 +954,171 @@ fn gst_100a_the_older_select_window_covers_the_viewport_and_places_its_buttons()
     assert_ne!(bar.window(BAR).rect(), [0, 0, 1024, 768]);
 }
 
+/// GST-100B: the `front.select.groups` of [`groups_source`]: `start` bottom-centred 10 px up; `exit` at the top-right
+/// corner 8 px in (its `width` ignored, as it is no image); `left` centred on (5/16 W, 7/16 H); `banner`, an image, a
+/// third of the width wide (0.33 W), centred at the top an eighth down; `panel` at the bottom-left corner, its child
+/// `tick` with it; then `panel/mark`, placed after its parent, at (5, 300).
+const GROUPS: &str = "groups = [
+    { path = 'start', at = [0.5, 1], pivot = [0.5, 1], offset = [0, -10] },
+    { path = 'exit', at = [1, 0], pivot = [1, 0], offset = [-8, 8], width = 0.9 },
+    { path = 'left', at = [0.3125, 0.4375], pivot = [0.5, 0.5] },
+    { path = 'banner', at = [0.5, 0.125], pivot = [0.5, 0], width = 0.33 },
+    { path = 'panel', at = [0, 1], pivot = [0, 1] },
+    { path = 'panel/mark', at = [0, 0], pivot = [0, 0], offset = [5, 300] },
+]";
+
+/// [`front_source`] with `front` as the front-end values and three more parts in the select window: an image `banner`
+/// (300 × 20) and a window `panel` (100 × 30) holding `mark` (20 × 20) and `tick` (10 × 10).
+fn groups_source(front: &str) -> MemorySource {
+    let mut fixture = front_source(front);
+    let bar = String::from_utf8(fixture.read("ui/select.cslayout", 1 << 16).unwrap()).unwrap();
+    fixture.insert(
+        "ui/select.cslayout",
+        format!(
+            "{bar}[[root.children]]\nkind = 'image'\nid = 'banner'\nuv = [0, 0, 1, 1]\nrect = [200, 50, 500, 70]\n\
+             [[root.children]]\nkind = 'window'\nid = 'panel'\nrect = [600, 40, 700, 70]\n\
+             [[root.children.children]]\nkind = 'button'\nmode = 'push'\nid = 'mark'\nrect = [10, 5, 30, 25]\n\
+             [[root.children.children]]\nkind = 'button'\nmode = 'push'\nid = 'tick'\nrect = [50, 5, 60, 15]\n"
+        ),
+    );
+    fixture
+}
+
+/// Every node rectangle of the select window, by path, with the window's own.
+fn select_rects(driver: &Driver) -> Vec<(String, [i32; 4])> {
+    let window = driver.window(BAR);
+    let tree = &window.tree;
+    let mut rects = vec![(String::new(), window.rect())];
+    let mut pending = vec![(String::new(), tree.root().unwrap())];
+    while let Some((path, id)) = pending.pop() {
+        let node = tree.node(id).unwrap();
+        rects.push((path.clone(), node.rect));
+        for &child in node.children() {
+            let id_text = &tree.node(child).unwrap().control_id;
+            let child_path = if path.is_empty() {
+                id_text.clone()
+            } else {
+                format!("{path}/{id_text}")
+            };
+            pending.push((child_path, child));
+        }
+    }
+    rects.sort();
+    rects
+}
+
+// GST-100B, T-GST-10: with `front.select.form = "groups"` the select window covers the viewport and each
+// `front.select.groups` entry places its part, in list order, with its top-left at (⌊ax × W − px × w⌋ + offset x,
+// ⌊ay × H − py × h⌋ + offset y), its children moving with it; an image's `width` first stretches it to ⌊width × W⌋.
+// Every part's rectangle is checked at 1024 × 768, 1280 × 720 and 1920 × 1080; a part no entry names stays at the
+// layout's coordinates. The placed buttons work, the window is hidden during a camera move, and a press between
+// the parts reaches `start_region` (GST-102).
+#[test]
+fn gst_100b_a_select_window_in_groups_places_each_part_at_three_viewports() {
+    let source = groups_source(&format!("[select]\nform = 'groups'\n{GROUPS}"));
+    let mut driver = Driver::with_fixture(&source, &[0], "[answers.select]\ndelay = 0.2", None);
+    driver.skip();
+    driver.frame();
+    assert!(driver.window(BAR).visible());
+    for ([width, height], expected) in [
+        (
+            [1024, 768],
+            [
+                ("start", [472, 722, 552, 758]),
+                ("exit", [936, 8, 1016, 44]),
+                ("left", [280, 318, 360, 354]),
+                ("banner", [343, 96, 680, 116]),
+                ("panel", [0, 738, 100, 768]),
+                ("panel/tick", [50, 743, 60, 753]),
+            ],
+        ),
+        (
+            [1280, 720],
+            [
+                ("start", [600, 674, 680, 710]),
+                ("exit", [1192, 8, 1272, 44]),
+                ("left", [360, 297, 440, 333]),
+                ("banner", [429, 90, 851, 110]),
+                ("panel", [0, 690, 100, 720]),
+                ("panel/tick", [50, 695, 60, 705]),
+            ],
+        ),
+        (
+            [1920, 1080],
+            [
+                ("start", [920, 1034, 1000, 1070]),
+                ("exit", [1832, 8, 1912, 44]),
+                ("left", [560, 454, 640, 490]),
+                ("banner", [643, 135, 1276, 155]),
+                ("panel", [0, 1050, 100, 1080]),
+                ("panel/tick", [50, 1055, 60, 1065]),
+            ],
+        ),
+    ] {
+        driver.resize([width as u32, height as u32]);
+        assert_eq!(driver.window(BAR).rect(), [0, 0, width, height], "{width}");
+        for (path, rect) in expected.into_iter().chain([
+            ("panel/mark", [5, 300, 25, 320]),
+            // Named by no entry: the layout's own coordinates.
+            ("right", [100, 0, 180, 36]),
+            ("create", [300, 0, 380, 36]),
+            ("delete", [400, 0, 480, 36]),
+            ("info_name", [0, 42, 150, 90]),
+        ]) {
+            assert_eq!(driver.node(BAR, path).rect, rect, "{path} at {width} × {height}");
+        }
+    }
+
+    driver.resize([1024, 768]);
+    driver.click(BAR, "exit");
+    assert_eq!(driver.front.state().boxes.last().unwrap().role, "select.exit");
+    driver.answer("select.exit", BoxAnswer::No, None);
+    assert!(driver.front.state().boxes.is_empty());
+    // Between the parts, inside the start region ([204, 192]–[768, 576]): the press starts the character in view.
+    assert!(driver.front.state().ui_input_enabled);
+    driver.click_at(600, 250);
+    assert!(
+        !driver.front.state().ui_input_enabled,
+        "the press reached start_region"
+    );
+
+    // Hidden during a camera move, as the bar is; placed again when the move ends.
+    let mut moving = Driver::with_fixture(&source, &[0], "", None);
+    moving.skip();
+    moving.frame();
+    moving.action(ScreenAction::SelectMoveRight);
+    assert!(moving.front.select_camera().unwrap().playing());
+    assert!(!moving.window(BAR).visible());
+    moving.skip();
+    moving.frame();
+    assert!(moving.window(BAR).visible());
+    assert_eq!(moving.node(BAR, "start").rect, [472, 722, 552, 758]);
+    moving.skip();
+    assert!(moving.front.state().boxes.is_empty(), "Escape does not exit");
+}
+
+// GST-100B: a profile without `form = "groups"` keeps the bar: `front.select.groups` alone moves nothing, and every
+// rectangle of the select window is the bar's at every viewport size.
+#[test]
+fn gst_100b_without_the_groups_form_the_select_window_is_placed_as_before() {
+    let mut plain = Driver::with_fixture(&groups_source(""), &[0], "", None);
+    let mut listed = Driver::with_fixture(&groups_source(&format!("[select]\n{GROUPS}")), &[0], "", None);
+    for driver in [&mut plain, &mut listed] {
+        driver.skip();
+        driver.frame();
+        assert!(driver.window(BAR).visible());
+    }
+    for viewport in [[1024, 768], [1280, 720], [1920, 1080]] {
+        plain.resize(viewport);
+        listed.resize(viewport);
+        assert_eq!(select_rects(&listed), select_rects(&plain), "{viewport:?}");
+        assert_ne!(
+            plain.window(BAR).rect(),
+            [0, 0, viewport[0] as i32, viewport[1] as i32]
+        );
+    }
+}
+
 #[cfg(feature = "gpu")]
 /// The textures of GST-100's draw test: a half-transparent black texel and an opaque coloured one.
 const SHADE_HALF: &str = "ui/fixture_shade_half.dxt";
