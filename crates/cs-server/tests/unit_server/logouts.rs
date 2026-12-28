@@ -200,6 +200,34 @@ async fn acc_008_an_unused_world_ticket_at_shutdown_logs_the_logout() {
     );
 }
 
+/// ACC-008 (#177): a ticket the world redeemed is no longer unused, so the login session that
+/// handed the player on logs no logout of its own when the server stops: the player's one
+/// `logout` stays the world's.
+#[tokio::test]
+async fn acc_008_a_redeemed_world_ticket_logs_no_login_logout_at_shutdown() {
+    let _timed = Timed::start("acc_008_redeemed_ticket_at_shutdown");
+    if !crate::test_process::alone(concat!(
+        module_path!(),
+        "::acc_008_a_redeemed_world_ticket_logs_no_login_logout_at_shutdown"
+    )) {
+        return;
+    }
+    let audit = Audit::default();
+    let world = logged(&audit, |_| ()).await;
+    let id = world.player(Seed::new("Settler")).await;
+    let (mut bot, _, _) = world.join("Settler", id).await;
+    login_ended(&audit, "Settler").await;
+    assert!(matches!(
+        bot.logout().await.unwrap(),
+        LeaveAnswer::Disconnected(_)
+    ));
+    world.released("Settler").await;
+    world.end().await;
+    let logouts = logouts(&audit, "Settler");
+    assert_eq!(logouts.len(), 1, "{}", audit.text());
+    assert!(has(&logouts[0], &["role=\"world\""]), "{logouts:?}");
+}
+
 type TapWriter = Arc<Mutex<WriteHalf<DuplexStream>>>;
 
 /// A client stream whose sending side a test closes under the client: the server reads the end

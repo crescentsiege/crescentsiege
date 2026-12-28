@@ -236,3 +236,101 @@ async fn srv_010a_a_flushing_close_gives_a_slow_reader_its_goodbye_in_place_of_t
         );
     }
 }
+
+/// NET-030, NET-031: a connection that sends nothing ends at whichever of its first-message and
+/// idle times comes first, and the close names that one: with an idle time shorter than the
+/// first-message time, the idle time.
+#[tokio::test(start_paused = true)]
+async fn net_030_net_031_the_earlier_of_the_first_message_and_idle_times_names_the_close() {
+    let config = ConnectionConfig {
+        first_message_timeout: Duration::from_secs(60),
+        idle_timeout: Duration::from_secs(5),
+        ..ConnectionConfig::default()
+    };
+    let (_handle, mut inbound, _peer) = local_transport(config, 4096);
+    assert_eq!(
+        summary(&close_info(&mut inbound).await),
+        (CloseCause::IdleTimeout, DisconnectReason::Timeout, true)
+    );
+}
+
+/// A connection whose pipe one `LoginFail` fills, with four of them sent: the writer has written
+/// the first and holds the other three, none of their bytes written yet.
+async fn first_frame_fills_the_pipe() -> (
+    ConnectionHandle<ServerMessage>,
+    Inbound<ClientMessage>,
+    DuplexStream,
+    ServerMessage,
+) {
+    let reply = ServerMessage::LoginFail(LoginFail {
+        reason: LoginFailReason::BadCredentials,
+        until: None,
+        retry_after: None,
+    });
+    let frame = {
+        let (handle, _inbound, mut probe) = local_transport(ConnectionConfig::default(), 4096);
+        assert_eq!(handle.try_send(reply.clone()).unwrap(), SendOutcome::Queued);
+        4 + probe.read_u32_le().await.unwrap() as usize
+    };
+    let config = ConnectionConfig {
+        queue_full_timeout: Duration::from_secs(60),
+        ..ConnectionConfig::default()
+    };
+    let (handle, inbound, mut peer) = local_transport(config, frame);
+    peer.write_all(&encode_client(&hello()).unwrap()).await.unwrap();
+    // The first fills the pipe; the writer takes the next three as one batch, its first write
+    // blocked before any byte.
+    for count in [1, 3] {
+        for _ in 0..count {
+            assert_eq!(handle.try_send(reply.clone()).unwrap(), SendOutcome::Queued);
+        }
+        for _ in 0..20 {
+            yield_now().await;
+        }
+    }
+    (handle, inbound, peer, reply)
+}
+
+/// The `LoginFail`s `peer` reads before the message that ends them, and that message.
+async fn replies_then(peer: &mut DuplexStream, reply: &ServerMessage) -> (usize, ServerMessage) {
+    let mut replies = 0;
+    loop {
+        match read_server(peer).await {
+            message if message == *reply => replies += 1,
+            other => return (replies, other),
+        }
+    }
+}
+
+/// SRV-010A (Q-2454), NET-033: a close after the queue keeps the frames its writer had taken but
+/// not yet begun to write: a client that reads gets all four replies, then the `Disconnect`.
+#[tokio::test(start_paused = true)]
+async fn srv_010a_a_flushing_close_keeps_frames_whose_write_had_not_begun() {
+    let (handle, mut inbound, mut peer, reply) = first_frame_fills_the_pipe().await;
+    assert!(handle.close_after_flush(DisconnectReason::Kicked));
+    assert_eq!(
+        replies_then(&mut peer, &reply).await,
+        (4, disconnect(DisconnectReason::Kicked))
+    );
+    assert_eq!(
+        summary(&close_info(&mut inbound).await),
+        (CloseCause::LocalClose, DisconnectReason::Kicked, true)
+    );
+}
+
+/// SRV-010A (Q-2454), NET-033: a close at once does not wait for frames its writer had taken but
+/// not yet begun to write: a client that reads gets the one reply already written, then the
+/// `Disconnect`.
+#[tokio::test(start_paused = true)]
+async fn srv_010a_a_close_at_once_drops_frames_whose_write_had_not_begun() {
+    let (handle, mut inbound, mut peer, reply) = first_frame_fills_the_pipe().await;
+    assert!(handle.close(DisconnectReason::Kicked));
+    assert_eq!(
+        replies_then(&mut peer, &reply).await,
+        (1, disconnect(DisconnectReason::Kicked))
+    );
+    assert_eq!(
+        summary(&close_info(&mut inbound).await),
+        (CloseCause::LocalClose, DisconnectReason::Kicked, true)
+    );
+}

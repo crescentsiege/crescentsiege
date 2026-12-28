@@ -1212,6 +1212,43 @@ async fn zon_103_q2174_moves_wait_while_a_warp_write_is_pending_and_a_failed_war
     }
 }
 
+/// ZON-103 (Q-2174), ARCH-082 (Q-2329): a request that applies the waiting move reports first
+/// applies none while a committed warp waits for its item write: after a walk and a jump that a
+/// tick would refuse, a `Posture` judges neither (no `MoveCorrection`), as the ticks do not.
+#[tokio::test]
+async fn zon_103_q2329_a_request_applies_no_held_move_while_a_warp_write_is_pending() {
+    let _timed = Timed::start("zon_103_q2329");
+    let world = services_world("[warp]\nprice_mode='shown'", STAT_SUCCESS).await;
+    let id = world.player(Seed::new("Sitter").at(4.0, 4.0)).await;
+    let (mut bot, entity, _) = world.join("Sitter", id).await;
+    world.tick_zone(WORLD, 1, 20).await.unwrap();
+    let server = world.server();
+    assert_eq!(
+        server.test_item_transfers(WORLD, 1, id, Some(true)).await,
+        Some((false, false))
+    );
+    bot.object_use(proto::ObjectUse { event_id: 3 }).unwrap();
+    timeout(WATCHDOG, async {
+        while server.test_item_transfers(WORLD, 1, id, None).await != Some((true, false)) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the warp's write did not become pending");
+    for input in held_moves() {
+        bot.move_input(input).unwrap();
+    }
+    bot.send(proto::ClientMessage::Posture(proto::Posture { sitting: true }))
+        .unwrap();
+    let held = zone_barrier(&mut bot, entity).await;
+    assert!(corrections(&held).is_empty(), "{held:?}");
+    assert_eq!(
+        server.test_item_transfers(WORLD, 1, id, Some(false)).await,
+        Some((true, false))
+    );
+    world.end().await;
+}
+
 /// CSS-110: a mail send from a sender whose committed warp waits for its item write (a warping
 /// sender) is answered `busy` at once and sends nothing; after the warp it is checked as usual.
 #[tokio::test]

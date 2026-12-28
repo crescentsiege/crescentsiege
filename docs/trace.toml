@@ -259,6 +259,8 @@ tested = [
     "cs-server/tests/random_play.rs::tst_053_cast_while_running",
     "cs-server/tests/random_play.rs::tst_053_stop_and_cast_together",
     "cs-server/tests/unit_server/social_services.rs::arch_082_q_2329_a_room_enter_is_judged_after_the_stop_sent_before_it",
+    "cs-server/tests/unit_world/crowd.rs::arch_082_q_2456_a_late_request_allows_the_cap_for_each_period_behind",
+    "cs-server/tests/unit_server/services.rs::zon_103_q2329_a_request_applies_no_held_move_while_a_warp_write_is_pending",
 ]
 
 [id."ARCH-083"]
@@ -2328,6 +2330,7 @@ tested = [
     "cs-server/tests/unit_server/services.rs::nqs_104_a_warp_while_a_warps_write_is_pending_is_answered_busy",
     "cs-server/tests/unit_server/npc_events.rs::zon_103_q2393_a_trading_characters_warp_and_warp_choice_are_refused_busy",
     "cs-server/tests/unit_server/services.rs::zon_103_q2393_a_room_members_warp_choice_is_refused_busy",
+    "cs-server/tests/unit_server/services.rs::zon_103_q2329_a_request_applies_no_held_move_while_a_warp_write_is_pending",
 ]
 
 [id."ZON-104"]
@@ -19221,6 +19224,7 @@ tested = [
     "cs-net::connection::tests::net_030_pings_after_10_s_unsent_answers_pings_and_closes_after_30_s_unreceived",
     "cs-net::connection::tests::batch::eng_094_net_030_a_pong_goes_first_and_shares_the_write_with_the_queue",
     "cs-net::connection::tests::close_causes::net_030_net_031_first_message_and_idle_timeouts_are_named_apart",
+    "cs-net::connection::tests::close_causes::net_030_net_031_the_earlier_of_the_first_message_and_idle_times_names_the_close",
 ]
 
 [id."NET-031"]
@@ -19236,6 +19240,7 @@ tested = [
     "cs-net::testing::tests::tst_007_memory_pair_keeps_the_transport_timers",
     "cs-server/tests/limits/forwarder.rs::t_lim_03_forwarded_slowloris_is_cut_at_each_timeout_and_counts_against_its_source",
     "cs-net::connection::tests::close_causes::net_030_net_031_first_message_and_idle_timeouts_are_named_apart",
+    "cs-net::connection::tests::close_causes::net_030_net_031_the_earlier_of_the_first_message_and_idle_times_names_the_close",
 ]
 
 [id."NET-032"]
@@ -19288,6 +19293,8 @@ tested = [
     "cs-net::connection::tests::close_causes::net_033_application_closes_are_local_and_say_whether_the_goodbye_was_written",
     "cs-net::connection::tests::close_causes::close_causes_are_named_in_snake_case",
     "cs-server/tests/unit_server/logouts.rs::net_033_a_world_session_ended_by_the_peer_closing_logs_peer_closed",
+    "cs-net::connection::tests::close_causes::srv_010a_a_flushing_close_keeps_frames_whose_write_had_not_begun",
+    "cs-net::connection::tests::close_causes::srv_010a_a_close_at_once_drops_frames_whose_write_had_not_begun",
 ]
 
 [file."31-session-flow.md"]
@@ -19966,7 +19973,7 @@ tested = ["cs-proto/tests/schema.rs::t_ver_02_current_schema_matches_latest_rele
 [id."VER-007"]
 file = "33-versioning.md"
 implemented = ["crates/cs-proto/src/version.rs::shared_extensions", "crates/cs-proto/src/version.rs::OPERATOR_EXTENSION_IDS", "crates/cs-net/src/lib.rs::ExtensionFrame", "crates/cs-net/src/connection/read.rs::extension_frame", "crates/cs-net/src/connection.rs::try_send_extension", "crates/cs-net/src/limits/messages.rs::check_extension", "crates/cs-server/src/extensions.rs::register", "crates/cs-server/src/extensions.rs::negotiate", "crates/cs-server/src/extensions.rs::hook", "crates/cs-server/src/extensions.rs::send", "crates/cs-server/src/net/session.rs::hello", "crates/cs-server/src/net/session.rs::run", "crates/cs-server/src/config.rs", "crates/cs-bot/src/lib.rs::send_extension"]
-tested = ["cs-proto/tests/messages.rs::t_ver_01_extensions_negotiate_same_major_and_lower_minor", "cs-server/tests/login/network.rs::ver_007_duplicate_hello_extensions_close_with_protocol_error", "cs-server/tests/login/network.rs::ver_007_operator_extensions_negotiate_dispatch_and_gate_both_directions", "cs-server::extensions::tests::ver_007_registration_checks_names_ids_and_versions", "cs-server::extensions::tests::ver_007_admits_only_negotiated_messages_at_the_negotiated_minor", "cs-net::connection::tests::ver_007_extension_hook_sees_operator_frames_in_order_with_messages", "cs-net::connection::tests::ver_007_operator_frames_without_a_hook_are_protocol_errors", "cs-net::connection::tests::ver_007_extension_frames_are_sent_in_queue_order", "cs-net::connection::tests::ver_007_extension_frames_take_only_unused_operator_ids", "cs-server/tests/limits.rs::t_lim_02_extension_messages_spend_the_everything_else_bucket", "cs-server/tests/unit_session/handshake.rs::ver_007_hello_ok_lists_the_extensions_both_sides_use"]
+tested = ["cs-proto/tests/messages.rs::t_ver_01_extensions_negotiate_same_major_and_lower_minor", "cs-server/tests/login/network.rs::ver_007_duplicate_hello_extensions_close_with_protocol_error", "cs-server/tests/login/network.rs::ver_007_operator_extensions_negotiate_dispatch_and_gate_both_directions", "cs-server::extensions::tests::ver_007_registration_checks_names_ids_and_versions", "cs-server::extensions::tests::ver_007_admits_only_negotiated_messages_at_the_negotiated_minor", "cs-net::connection::tests::ver_007_extension_hook_sees_operator_frames_in_order_with_messages", "cs-net::connection::tests::ver_007_operator_frames_without_a_hook_are_protocol_errors", "cs-net::connection::tests::ver_007_extension_frames_are_sent_in_queue_order", "cs-net::connection::tests::ver_007_extension_frames_take_only_unused_operator_ids", "cs-server/tests/limits.rs::t_lim_02_extension_messages_spend_the_everything_else_bucket", "cs-server/tests/unit_session/handshake.rs::ver_007_hello_ok_lists_the_extensions_both_sides_use", "cs-net::connection::tests::ver_007_a_hook_never_sees_an_id_that_is_neither_a_message_nor_an_operator_id"]
 
 [file."40-server.md"]
 side = "server"
@@ -20015,7 +20022,7 @@ tested = ["cs-server/tests/zone/network.rs::t_arch_07_t_srv_04_slow_storage_and_
 [id."SRV-010A"]
 file = "40-server.md"
 implemented = ["crates/cs-server/src/zone/simulation.rs::log_tick", "crates/cs-server/src/zone/simulation.rs::TickPhases", "crates/cs-server/src/zone/mod.rs::simulate_tick", "crates/cs-server/src/zone/stealth.rs::refresh_stealth_interest", "crates/cs-server/src/zone/live.rs::broadcast_moves", "crates/cs-server/src/zone/interest.rs::near", "crates/cs-net/src/connection.rs::shutdown", "crates/cs-server/src/net/session.rs::log_logout", "crates/cs-server/src/world/session.rs::hand_to_zone", "crates/cs-server/src/zone/mod.rs::queue", "crates/cs-net/src/connection.rs::closing", "crates/cs-net/src/connection.rs::try_send_batch_with_grace", "crates/cs-server/src/zone/input.rs::send", "crates/cs-server/src/zone/live.rs::input_cap_for", "crates/cs-server/src/net/session.rs::send_all", "crates/cs-server/src/login/sessions.rs::ending"]
-tested = ["cs-server::zone::simulation::tests::srv_010_tick_event_is_opt_in_at_debug_and_carries_duration_and_budget", "cs-server::zone::simulation::tests::srv_010a_phase_laps_time_consecutive_phases_only_when_on", "cs-server/tests/unit_world/crowd.rs::srv_010a_each_players_stream_in_a_crowd_is_unchanged", "cs-server/tests/unit_world/skills/effects.rs::srv_010a_sks_064_tick_moves_fade_and_reveal_a_stealth_holder_by_detect_range", "cs-server::zone::interest::tests::srv_010a_near_agrees_with_nearby_and_members_lists_the_occupied_regions", "cs-net::connection::tests::close_causes::srv_010a_net_032_a_full_queue_close_says_goodbye_to_a_client_that_reads", "cs-net::connection::tests::close_causes::srv_010a_a_flushing_close_gives_a_slow_reader_its_goodbye_in_place_of_the_queue", "cs-server/tests/unit_server/logouts.rs::net_032_a_world_session_closed_for_its_full_outbound_queue_logs_queue_full", "cs-server/tests/unit_server/logouts.rs::net_033_a_world_session_ended_by_the_peer_closing_logs_peer_closed", "cs-server/tests/unit_world/crowd.rs::srv_010a_a_zone_behind_holds_requests_back_without_closing", "cs-net::connection::tests::srv_010a_closing_resolves_once_the_connection_closes", "cs-net::connection::tests::srv_010a_a_graced_batch_admits_as_graced_sends_one_by_one", "cs-server::zone::input::tests::lim_012_srv_010a_a_flood_waits_on_its_own_queue_and_never_fills_another", "cs-server/tests/unit_world/crowd.rs::arch_082_q_2456_a_run_covering_several_periods_allows_the_cap_for_each", "cs-server/tests/unit_world/crowd.rs::srv_010a_a_ticks_moves_reach_each_viewer_in_one_wake", "cs-server/tests/unit_world/crowd.rs::srv_010a_a_400_viewer_tick_never_exhausts_the_reliable_reserve", "cs-server/tests/unit_world/crowd.rs::srv_010a_ses_006_a_session_waiting_on_its_zone_yields_to_a_newer_login_at_once", "cs-server/tests/unit_world/crowd.rs::srv_010a_gm_010_a_session_waiting_on_its_zone_is_banned_at_once"]
+tested = ["cs-server::zone::simulation::tests::srv_010_tick_event_is_opt_in_at_debug_and_carries_duration_and_budget", "cs-server::zone::simulation::tests::srv_010a_phase_laps_time_consecutive_phases_only_when_on", "cs-server/tests/unit_world/crowd.rs::srv_010a_each_players_stream_in_a_crowd_is_unchanged", "cs-server/tests/unit_world/skills/effects.rs::srv_010a_sks_064_tick_moves_fade_and_reveal_a_stealth_holder_by_detect_range", "cs-server::zone::interest::tests::srv_010a_near_agrees_with_nearby_and_members_lists_the_occupied_regions", "cs-net::connection::tests::close_causes::srv_010a_net_032_a_full_queue_close_says_goodbye_to_a_client_that_reads", "cs-net::connection::tests::close_causes::srv_010a_a_flushing_close_gives_a_slow_reader_its_goodbye_in_place_of_the_queue", "cs-server/tests/unit_server/logouts.rs::net_032_a_world_session_closed_for_its_full_outbound_queue_logs_queue_full", "cs-server/tests/unit_server/logouts.rs::net_033_a_world_session_ended_by_the_peer_closing_logs_peer_closed", "cs-server/tests/unit_world/crowd.rs::srv_010a_a_zone_behind_holds_requests_back_without_closing", "cs-net::connection::tests::srv_010a_closing_resolves_once_the_connection_closes", "cs-net::connection::tests::srv_010a_a_graced_batch_admits_as_graced_sends_one_by_one", "cs-server::zone::input::tests::lim_012_srv_010a_a_flood_waits_on_its_own_queue_and_never_fills_another", "cs-server/tests/unit_world/crowd.rs::arch_082_q_2456_a_run_covering_several_periods_allows_the_cap_for_each", "cs-server/tests/unit_world/crowd.rs::srv_010a_a_ticks_moves_reach_each_viewer_in_one_wake", "cs-server/tests/unit_world/crowd.rs::srv_010a_a_400_viewer_tick_never_exhausts_the_reliable_reserve", "cs-server/tests/unit_world/crowd.rs::srv_010a_ses_006_a_session_waiting_on_its_zone_yields_to_a_newer_login_at_once", "cs-server/tests/unit_world/crowd.rs::srv_010a_gm_010_a_session_waiting_on_its_zone_is_banned_at_once", "cs-server/tests/unit_world/crowd.rs::srv_010a_gm_010_a_ban_of_another_account_leaves_a_waiting_session_waiting", "cs-server/tests/unit_world/skills/effects.rs::srv_010a_sks_064_a_friend_receives_a_stealth_holders_tick_moves", "cs-server/tests/unit_world/skills/effects.rs::srv_010a_sks_064_a_stealth_that_ends_shows_its_holder_to_those_it_hid_from", "cs-server/tests/unit_world/skills/effects.rs::srv_010a_a_timed_tick_counts_the_updates_queued_for_viewers", "cs-server/tests/unit_world/crowd.rs::arch_082_q_2456_a_late_request_allows_the_cap_for_each_period_behind", "cs-net::connection::tests::close_causes::srv_010a_a_flushing_close_keeps_frames_whose_write_had_not_begun", "cs-net::connection::tests::close_causes::srv_010a_a_close_at_once_drops_frames_whose_write_had_not_begun"]
 
 [id."SRV-011"]
 file = "40-server.md"
@@ -20135,7 +20142,7 @@ tested = ["cs-server/tests/login/network.rs::t_acc_03_registration_quota_bans_an
 [id."ACC-008"]
 file = "41-accounts.md"
 implemented = ["crates/cs-server/src/net/session.rs", "crates/cs-server/src/net/session.rs::log_logout", "crates/cs-server/src/net/session.rs::HandedOff", "crates/cs-server/src/login/tickets.rs::unused", "crates/cs-server/src/login/audit.rs", "crates/cs-server/src/admin/account.rs", "crates/cs-storage/src/migrations/020_account_address.sql", "crates/cs-storage/src/sqlite.rs"]
-tested = ["cs-server/tests/ops/network.rs::acc_008_login_logout_failures_bans_and_gm_changes_are_attributed", "cs-server/tests/unit_server/logouts.rs::acc_008_a_login_through_the_world_to_logout_logs_one_logout", "cs-server/tests/unit_server/logouts.rs::acc_008_an_unused_world_ticket_logs_the_logout_when_it_expires", "cs-server/tests/unit_server/logouts.rs::acc_008_an_unused_world_ticket_at_shutdown_logs_the_logout", "cs-server::acc_008_failed_logins_keep_each_account_and_address_up_to_the_bound", "cs-storage/tests/storage_tests.rs::acc_008_upgrade_019_keeps_accounts_and_records_the_login_address", "cs-server/tests/acceptance.rs::t_srv_02_and_t_acc_03_validation_and_redaction_edge_cases", "cs-server::failed_login_summary_counts_every_failure_per_ip_group", "cs-server/tests/ops/moderation.rs::moderation_drill_report_mute_kick_detain_ban_live_and_offline_leave_their_audit_trail", "cs-server::admin::tests::srv_031_acc_008_admin_lines_name_the_status_socket_or_offline_path", "cs-storage::task::handle_tests::arch_081_account_operations_answer_through_the_storage_task"]
+tested = ["cs-server/tests/ops/network.rs::acc_008_login_logout_failures_bans_and_gm_changes_are_attributed", "cs-server/tests/unit_server/logouts.rs::acc_008_a_login_through_the_world_to_logout_logs_one_logout", "cs-server/tests/unit_server/logouts.rs::acc_008_an_unused_world_ticket_logs_the_logout_when_it_expires", "cs-server/tests/unit_server/logouts.rs::acc_008_an_unused_world_ticket_at_shutdown_logs_the_logout", "cs-server::acc_008_failed_logins_keep_each_account_and_address_up_to_the_bound", "cs-storage/tests/storage_tests.rs::acc_008_upgrade_019_keeps_accounts_and_records_the_login_address", "cs-server/tests/acceptance.rs::t_srv_02_and_t_acc_03_validation_and_redaction_edge_cases", "cs-server::failed_login_summary_counts_every_failure_per_ip_group", "cs-server/tests/ops/moderation.rs::moderation_drill_report_mute_kick_detain_ban_live_and_offline_leave_their_audit_trail", "cs-server::admin::tests::srv_031_acc_008_admin_lines_name_the_status_socket_or_offline_path", "cs-storage::task::handle_tests::arch_081_account_operations_answer_through_the_storage_task", "cs-server/tests/unit_server/logouts.rs::acc_008_a_redeemed_world_ticket_logs_no_login_logout_at_shutdown"]
 
 [file."42-characters.md"]
 side = "server"
@@ -20886,6 +20893,7 @@ tested = [
     "cs-server/tests/unit_server/war_people.rs::gm_003_war_087_question_requests_and_detentions_are_audited",
     "cs-server::war::questions::tests::gm_003_war_087_question_requests_read_as_command_lines_with_protocol_codes_and_reasons",
     "cs-server/tests/unit_server/moderation_lists.rs::gm_002_gm_010_mute_reaches_an_online_peer_of_the_same_level_but_not_a_higher_one",
+    "cs-server/tests/unit_world/crowd.rs::srv_010a_gm_010_a_ban_of_another_account_leaves_a_waiting_session_waiting",
 ]
 
 [id."GM-011"]
@@ -21915,7 +21923,7 @@ tested = ["cs-server::t_sks_09_forms_taunt_wear_and_script_follow_the_effect_res
 [id."SKS-064"]
 file = "47-skills-server.md"
 implemented = ["crates/cs-server/src/zone/stealth.rs::hidden_from", "crates/cs-server/src/zone/skills/effects.rs::effect_targets", "crates/cs-server/src/zone/npc/search.rs"]
-tested = ["cs-server::t_sks_09_stealth_fades_skips_area_and_npc_search_and_reveals_to_detector", "cs-server/tests/unit_world/skills/effects.rs::sks_064_stealth_fades_skips_area_and_npc_search_and_reveals_to_detector", "cs-server/tests/unit_world/skills/checks.rs::sks_064_a_friend_keeps_seeing_a_stealth_holder", "cs-server/tests/unit_world/npc_core.rs::sks_064_wld_061_an_npc_loses_an_npc_target_that_takes_stealth_at_once", "cs-server/tests/unit_world/npc_core.rs::sks_064_wld_061_a_detecting_npc_loses_its_target_when_it_moves_out_of_range"]
+tested = ["cs-server::t_sks_09_stealth_fades_skips_area_and_npc_search_and_reveals_to_detector", "cs-server/tests/unit_world/skills/effects.rs::sks_064_stealth_fades_skips_area_and_npc_search_and_reveals_to_detector", "cs-server/tests/unit_world/skills/checks.rs::sks_064_a_friend_keeps_seeing_a_stealth_holder", "cs-server/tests/unit_world/npc_core.rs::sks_064_wld_061_an_npc_loses_an_npc_target_that_takes_stealth_at_once", "cs-server/tests/unit_world/npc_core.rs::sks_064_wld_061_a_detecting_npc_loses_its_target_when_it_moves_out_of_range", "cs-server/tests/unit_world/skills/effects.rs::srv_010a_sks_064_a_friend_receives_a_stealth_holders_tick_moves", "cs-server/tests/unit_world/skills/effects.rs::srv_010a_sks_064_a_stealth_that_ends_shows_its_holder_to_those_it_hid_from"]
 
 [id."SKS-065"]
 file = "47-skills-server.md"

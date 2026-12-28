@@ -1175,6 +1175,97 @@ async fn srv_010a_sks_064_tick_moves_fade_and_reveal_a_stealth_holder_by_detect_
     a.server.shutdown().await.unwrap();
 }
 
+/// SRV-010A, SKS-064: a tick's moves of a stealth holder still reach a player it is not hidden
+/// from: a friend in range receives each of the holder's moves; only players the stealth hides
+/// it from lose them.
+#[tokio::test]
+async fn srv_010a_sks_064_a_friend_receives_a_stealth_holders_tick_moves() {
+    let _timed = Timed::start("srv_010a_stealth_friend_moves");
+    use cs_bot::proto::MoveMode;
+    let mut a = Arena::wave_b(false).await;
+    own_status(&mut a.caster, 217, a.owner).await;
+    sent_until_barrier(&mut a.observer, a.npc).await;
+    for step in 1..=3u16 {
+        let x = 6.0 + 0.2 * f32::from(step);
+        a.caster
+            .move_input(super::super::input([x, 0.0, 4.0], step, MoveMode::Run))
+            .unwrap();
+        sent_until_barrier(&mut a.caster, a.npc).await;
+        a.tick(1).await;
+    }
+    let seen = sent_until_barrier(&mut a.observer, a.npc).await;
+    let moves = seen
+        .iter()
+        .filter(|message| matches!(message, ServerMessage::EntityMove(movement) if movement.id == a.owner))
+        .count();
+    assert!(moves > 0, "{seen:?}");
+    a.server.shutdown().await.unwrap();
+}
+
+/// SKS-064, SRV-010A: a stealth that ends shows its holder again to the players it was hidden
+/// from: an observer that lost the holder (`EntityDespawn { out_of_range }`) is sent its
+/// `EntitySpawn`, without the `hidden` bit, once the holder cancels the stealth.
+#[tokio::test]
+async fn srv_010a_sks_064_a_stealth_that_ends_shows_its_holder_to_those_it_hid_from() {
+    let _timed = Timed::start("srv_010a_stealth_ends");
+    use cs_bot::proto::{EntityDespawnReason, entity_state_bits::HIDDEN};
+    let mut a = Arena::wave_b(true).await;
+    let status = own_status(&mut a.caster, 217, a.owner).await;
+    a.tick(6).await;
+    let reason = world_message(&mut a.observer, |message| match message {
+        ServerMessage::EntityDespawn(event) if event.id == a.owner => Some(event.reason),
+        _ => None,
+    })
+    .await;
+    assert_eq!(reason, EntityDespawnReason::OutOfRange);
+    a.caster.status_cancel(status.instance).unwrap();
+    let shown = world_message(&mut a.observer, |message| match message {
+        ServerMessage::EntitySpawn(event) if event.id == a.owner => Some(event.state & HIDDEN),
+        _ => None,
+    })
+    .await;
+    assert_eq!(shown, 0);
+    a.server.shutdown().await.unwrap();
+}
+
+/// SRV-010A: a timed tick reports the entity updates the zone queued for viewers since the tick
+/// before (`fanout`), and splits its time by phase. A form's looks sent to the owner's observers
+/// count, and so does a tick's move sent to each viewer.
+#[tokio::test]
+async fn srv_010a_a_timed_tick_counts_the_updates_queued_for_viewers() {
+    let _timed = Timed::start("srv_010a_fanout");
+    use cs_bot::proto::MoveMode;
+    let mut a = Arena::wave_b(false).await;
+    let timed = |reply: Reply| match reply {
+        Reply::Phases(mut ticks) if ticks.len() == 1 => ticks.remove(0),
+        other => panic!("{other:?}"),
+    };
+    timed(a.command(Command::AdvanceTicksTimed(1)).await);
+    own_status(&mut a.caster, 214, a.owner).await;
+    assert_eq!(form(&mut a.observer, a.owner).await, 5);
+    let (_, looks) = timed(a.command(Command::AdvanceTicksTimed(1)).await);
+    assert!(looks.fanout > 0, "{looks:?}");
+
+    a.caster
+        .move_input(super::super::input([6.2, 0.0, 4.0], 1, MoveMode::Run))
+        .unwrap();
+    sent_until_barrier(&mut a.caster, a.npc).await;
+    let (_, moved) = timed(a.command(Command::AdvanceTicksTimed(1)).await);
+    assert!(moved.fanout > 0, "{moved:?}");
+    let phases = [
+        moved.commands,
+        moved.before_moves,
+        moved.moves,
+        moved.move_broadcast,
+        moved.casts,
+        moved.npcs,
+        moved.after_npcs,
+        moved.npc_move_broadcast,
+    ];
+    assert!(phases.iter().any(|phase| !phase.is_zero()), "{moved:?}");
+    a.server.shutdown().await.unwrap();
+}
+
 /// SKS-008: the form columns the server applies. `clears_statuses`: casting the form on oneself
 /// first ends one's own instances; `uninterruptible`: a hit does not interrupt a main cast in the
 /// form; `classes` and `nation`: a form that excludes the caster is refused (`form`, SKS-063).

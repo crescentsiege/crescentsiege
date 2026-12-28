@@ -439,6 +439,53 @@ async fn arch_082_q_2456_a_run_covering_several_periods_allows_the_cap_for_each(
     arena.stop().await;
 }
 
+/// Sends eight Stop reports and then a `Posture` (a request that applies the waiting reports
+/// first, Q-2329) that the zone takes as arriving `offset` after its tick was due, after a tick.
+async fn reports_before_a_request(arena: &Arena, seq: &mut u16, offset: Duration, sitting: bool) {
+    arena.tick(1).await;
+    arena.apply(Command::RequestOffset(offset)).await;
+    for _ in 0..8 {
+        *seq += 1;
+        arena.bots[0]
+            .move_input(input([20.0, 0.0, 20.0], *seq, MoveMode::Stop))
+            .unwrap();
+    }
+    arena.bots[0]
+        .send(cs_bot::proto::ClientMessage::Posture(cs_bot::proto::Posture {
+            sitting,
+        }))
+        .unwrap();
+}
+
+/// ARCH-082, SRV-010A (Q-2456): a request's waiting reports count against the period it arrived
+/// in. Eight reports (the cap is 4) before a request that arrived 120 ms (two periods at 20 Hz)
+/// after its tick was due all apply; the same eight before a request 10 ms after it, within the
+/// next tick's period, lose four, dropped and counted.
+#[tokio::test]
+async fn arch_082_q_2456_a_late_request_allows_the_cap_for_each_period_behind() {
+    let names = vec![String::from("tardy")];
+    let mut arena = crowd(&names, |_| (20.0, 20.0)).await;
+    arena.messages(0).await;
+    let mut seq = 0;
+    let before = dropped_inputs(&arena);
+    reports_before_a_request(&arena, &mut seq, Duration::from_millis(120), true).await;
+    arena.messages(0).await;
+    assert_eq!(
+        dropped_inputs(&arena),
+        before,
+        "a request two periods late drops none of eight"
+    );
+
+    reports_before_a_request(&arena, &mut seq, Duration::from_millis(10), false).await;
+    arena.messages(0).await;
+    assert_eq!(
+        dropped_inputs(&arena),
+        before + 4,
+        "a request within the period keeps the cap"
+    );
+    arena.stop().await;
+}
+
 /// SRV-010A: a tick's moves go to each viewer as one batch, one wake of its connection's writer
 /// however many players moved, in the order each would have been sent alone (the recorder
 /// above pins that order). Eight players walk one step each in a viewer's area; the viewer's
@@ -634,4 +681,61 @@ async fn srv_010a_ses_006_a_session_waiting_on_its_zone_yields_to_a_newer_login_
 #[tokio::test]
 async fn srv_010a_gm_010_a_session_waiting_on_its_zone_is_banned_at_once() {
     a_waiting_session_is_ended_promptly(Ending::Ban).await;
+}
+
+/// SRV-010A, GM-010: a ban of another account does not end a session's wait for room in its
+/// zone's queue. Zone 1's actor is held for 2 s while one player floods emotes, so its session
+/// waits; another player's account is banned meanwhile. Once the zone catches up it handles
+/// every emote the waiting player sent, the one its session was waiting with included, and that
+/// player is still in the world.
+#[tokio::test]
+async fn srv_010a_gm_010_a_ban_of_another_account_leaves_a_waiting_session_waiting() {
+    let names = vec![String::from("patient"), String::from("bystander")];
+    let mut arena = crowd_with(
+        &names,
+        |index| (20.0 + index as f32, 20.0),
+        |config| {
+            config.limits.rate_other_burst = 4096;
+        },
+    )
+    .await;
+    for index in 0..names.len() {
+        arena.messages(index).await;
+    }
+    let other = arena
+        .harness
+        .storage()
+        .get_account_by_name(&names[1])
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let server = arena.harness.server();
+    let bot = &arena.bots[0];
+    let hold = server.test_combat(WORLD, 1, Command::Block(Duration::from_secs(2)));
+    let flood = async {
+        let mut sent = 0;
+        for _ in 0..200 {
+            let emote = cs_bot::proto::ClientMessage::Emote(cs_bot::proto::Emote { action: 1 });
+            if bot.send(emote).is_err() {
+                break;
+            }
+            sent += 1;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        server.ban_account(other, None, None).await.unwrap();
+        sent
+    };
+    let (held, sent) = tokio::join!(hold, flood);
+    assert!(matches!(held, Some(Reply::Applied)), "{held:?}");
+    let messages = arena.messages(0).await;
+    assert!(
+        !messages
+            .iter()
+            .any(|message| matches!(message, ServerMessage::Disconnect(_))),
+        "the waiting player was closed: {messages:?}"
+    );
+    assert_eq!(emotes_of(&messages, arena.ids[0]), sent);
+    arena.stop().await;
 }

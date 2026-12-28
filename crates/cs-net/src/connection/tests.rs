@@ -594,6 +594,32 @@ async fn ver_007_extension_hook_sees_operator_frames_in_order_with_messages() {
     ));
 }
 
+/// VER-007: an extension hook sees only operator IDs. A client frame whose ID is neither a
+/// message nor an operator ID (0x0a0d, the ID bytes of a PROXY v2 preface) is a protocol error
+/// with a hook as without one, at once, before its body has come; the hook never sees it.
+#[tokio::test(start_paused = true)]
+async fn ver_007_a_hook_never_sees_an_id_that_is_neither_a_message_nor_an_operator_id() {
+    assert!(!crate::is_extension_id(0x0a0d));
+    assert!(ClientMessage::IDS.iter().all(|&id| id != 0x0a0d));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let record = seen.clone();
+    let hook: crate::ExtensionHook = Box::new(move |frame| {
+        record.lock().unwrap().push(frame.id());
+        crate::PreDecodeDecision::Accept
+    });
+    let (_handle, mut inbound, mut peer) = extension_transport(Some(hook));
+    // Only the frame's header: the ID is refused before its body is waited for.
+    let frame = client_frame(0x0a0d, b"QUIT\nmore");
+    peer.write_all(&frame[..7]).await.unwrap();
+    assert!(matches!(
+        inbound.recv().await,
+        Some(Event::Closed {
+            reason: DisconnectReason::ProtocolError
+        })
+    ));
+    assert!(seen.lock().unwrap().is_empty());
+}
+
 #[tokio::test(start_paused = true)]
 async fn ver_007_operator_frames_without_a_hook_are_protocol_errors() {
     // VER-007 (Q-1528): the same in both directions. A server reading a client's frame...
